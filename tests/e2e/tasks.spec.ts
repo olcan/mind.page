@@ -524,9 +524,12 @@ test('a delegation enqueues one command document, marks the item, and moves it t
   // which the placeholder narrowed over the widget's whole height). A row beside the placeholder gives
   // way to it with everything it paints: its border when selected, its border and background when
   // chosen for a drag (a row's own box does not give way, so its .list-item paints them), here with
-  // the room a watched item's mark adds to the placeholder (the vault item's 18 px margin). A later
-  // row runs to the area's edge (a row is shifted 3 px to the left, which its width limit allows
-  // for). And the number stays tappable where a long first row's own box lies under it, also while
+  // the room a watched item's mark adds to the placeholder (the vault item's 18 px margin). The text
+  // of a long first row ends 5 px before the placeholder: that row's border and the 4 px of room at
+  // a row's right, which this one row cannot make up for (its box ends at the placeholder; known
+  // and told to the owner, 2026-11-28). What a later row paints ends 4 px beyond the area's edge,
+  // each row's by its sign: the room again, which its width limit allows for, so that its text still
+  // runs to the edge (a row is also shifted 3 px to the left). And the number stays tappable where a long first row's own box lies under it, also while
   // that row shows a pending command (its overlay is on the .list-item: on the row's own box it made
   // a stacking context above the number's button). Every row is made long for the measure, by a
   // filler that is removed
@@ -567,21 +570,25 @@ test('a delegation enqueues one command document, marks the item, and moves it t
         else rows[0].setAttribute('data-pending', pending)
         return hit && number.contains(hit) ? 'the number' : `${hit?.tagName}.${hit?.className}`
       }
+      // where the first row's text may run to, from the placeholder's margin edge: its box's own border stands between
+      const first = rows[0].querySelector('.list-item')!
+      const firstStyle = getComputedStyle(first)
       const result = {
         // the premise: more than one row, the first one beside the placeholder, which takes of the text area
         premise: [rows.length > 1, rows[0].getBoundingClientRect().top < spacer.getBoundingClientRect().bottom, edge < area],
         widget: Math.round(widget.getBoundingClientRect().right - area),
         selected: painted('selected'),
         chosen: painted('sortable-chosen'),
-        later: Math.max(...rows.slice(1).map(row => Math.abs(Math.round(row.getBoundingClientRect().right - area)))),
+        firstText: Math.round((first.getBoundingClientRect().right - parseFloat(firstStyle.borderRightWidth) - parseFloat(firstStyle.paddingRight) - edge) * 100) / 100,
+        later: [...new Set(rows.slice(1).map(row => Math.round(row.querySelector('.list-item')!.getBoundingClientRect().right - area)))],
         tapped: tapped(),
       }
       spacer.style.marginLeft = ''
       fillers.forEach(filler => filler.remove())
       return result
     }),
-    'the widget spans the text area; what a selected or chosen first row paints ends at the placeholder; a later row runs to the edge; a tap on the number over a pending first row gets the number'
-  ).toEqual({ premise: [true, true, true], widget: 0, selected: [0], chosen: [0], later: 0, tapped: 'the number' })
+    "the widget spans the text area; what a selected or chosen first row paints ends at the placeholder, and its text 5 px before it (its border and the room); what each later row paints ends 4 px beyond the edge (the room); a tap on the number over a pending first row gets the number"
+  ).toEqual({ premise: [true, true, true], widget: 0, selected: [0], chosen: [0], firstText: -5, later: [4], tapped: 'the number' })
   await grab(SNIPPET)
   {
     // dragged on below the second row, released: the list reorders
@@ -3360,7 +3367,7 @@ const taskShot = async (page: Page, name: string, clip?: { x: number; y: number;
 // for phase c4, which would otherwise make `(pointer: coarse)` true) so wide/narrow desktop layout
 // and mouse-sized corner buttons are genuinely exercised. The next row reuses BIN_USER on a
 // phone-sized coarse-pointer touch page.
-test('bin buttons on wide and narrow windows, j/k row keys, select-next after actions, and selected row bar', async ({ browser }) => {
+test('bin buttons on wide and narrow windows, j/k row keys, select-next after actions, and selected row frame', async ({ browser }) => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2, hasTouch: false })
   const page = await context.newPage()
   const dialogs: string[] = []
@@ -3597,11 +3604,12 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     await userSet(page, '')
     await unfocus()
 
-    // 2. Selected row bar: 4 px #6c6 bar outside left edge (`box-shadow: -4px 0 0 0 #6c6`) over a
-    //    faint green tint with square left corners and ZERO layout change (first row beside the
-    //    item's number AND a later row); opaque #1a241a tint and transparent border when grabbed or
-    //    dragged; dashed placeholder without bar/tint and round corners; bin look without bar on
-    //    #171717 with round corners over a bin; translucent tag/mark backgrounds.
+    // 2. Selected row frame: 1 px solid #6c6 frame (no box-shadow bar) over a faint green tint
+    //    with all four corners round and ZERO layout change (first row beside the item's number AND
+    //    a later row); opaque #1a241a tint and transparent border when grabbed or dragged; dashed
+    //    placeholder without frame/tint and round corners; bin look on #171717 with round corners
+    //    over a bin; 4 px of room at a row's right, for which a long row gives up no text (its
+    //    border box ends 4 px beyond the list right edge, its text is cut where it was).
     const mainWidget = page.locator('.todoer-widget').first()
     const selectedItem = '.todoer-widget .list-item-container.selected > .list-item'
     const laterIdx = rows0.indexOf('#bl_other')
@@ -3629,7 +3637,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
           itemWidth: ir.width,
           tagLeft: tr.left,
           tagLeftInList: tr.left - lr.left,
-          border: c.border,
+          borderWidth: c.borderWidth,
           margin: c.margin,
           padding: c.padding,
           menuPresent: !!menuIdx && (menuIdx.textContent ?? '').trim().length > 0,
@@ -3703,7 +3711,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         itemWidth: firstSelected.itemWidth,
         tagLeft: firstSelected.tagLeft,
         tagLeftInList: firstSelected.tagLeftInList,
-        border: firstSelected.border,
+        borderWidth: firstSelected.borderWidth,
         margin: firstSelected.margin,
         padding: firstSelected.padding,
       },
@@ -3715,7 +3723,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       itemWidth: firstUnselected.itemWidth,
       tagLeft: firstUnselected.tagLeft,
       tagLeftInList: firstUnselected.tagLeftInList,
-      border: firstUnselected.border,
+      borderWidth: firstUnselected.borderWidth,
       margin: firstUnselected.margin,
       padding: firstUnselected.padding,
     })
@@ -3727,7 +3735,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         itemWidth: laterSelected.itemWidth,
         tagLeft: laterSelected.tagLeft,
         tagLeftInList: laterSelected.tagLeftInList,
-        border: laterSelected.border,
+        borderWidth: laterSelected.borderWidth,
         margin: laterSelected.margin,
         padding: laterSelected.padding,
       },
@@ -3739,7 +3747,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       itemWidth: laterUnselected.itemWidth,
       tagLeft: laterUnselected.tagLeft,
       tagLeftInList: laterUnselected.tagLeftInList,
-      border: laterUnselected.border,
+      borderWidth: laterUnselected.borderWidth,
       margin: laterUnselected.margin,
       padding: laterUnselected.padding,
     })
@@ -3753,33 +3761,32 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       })
       .toBe(true)
     const GREEN = 'rgb(102, 204, 102)' // #6c6
-    const GREEN_BAR = `${GREEN} -4px 0px 0px 0px`
+    const GREEN_FRAME = `1px solid ${GREEN}`
     const TINT = 'rgba(102, 204, 102, 0.1)'
     const OPAQUE_TINT = 'rgb(26, 36, 26)' // #1a241a
-    const SQUARE_LEFT = ['0px', '4px', '4px', '0px']
     const ROUND_ALL = ['4px', '4px', '4px', '4px']
     const TRANSPARENT = 'rgba(0, 0, 0, 0)'
     const selStyle = (await rowStyle(selectedItem))!
-    expect(selStyle.shadow, 'selected row draws 4 px #6c6 bar outside left edge').toBe(GREEN_BAR)
+    expect(selStyle.border, 'selected row draws 1 px solid #6c6 frame').toBe(GREEN_FRAME)
+    expect(selStyle.shadow, 'selected row draws no box-shadow bar').toBe('none')
     expect(selStyle.bg, 'selected row paints faint green tint').toBe(TINT)
-    expect(selStyle.radii, 'selected row squares left corners and keeps right corners round').toEqual(SQUARE_LEFT)
-    expect(selStyle.border, 'selected row keeps unselected transparent dashed border').toBe(`1px dashed ${TRANSPARENT}`)
+    expect(selStyle.radii, 'selected row keeps all four corners round').toEqual(ROUND_ALL)
     // grabbed (sortable-chosen before drag movement — set by class, as zz_binlook does)
     await page.evaluate(() => document.querySelector('.todoer-widget .list-item-container.selected')!.classList.add('sortable-chosen'))
     const grabbedStyle = (await rowStyle(selectedItem))!
-    expect(grabbedStyle, 'grabbed selected row keeps bar, opaque #1a241a tint, square left corners, and transparent border').toEqual({
-      shadow: GREEN_BAR,
+    expect(grabbedStyle, 'grabbed selected row keeps opaque #1a241a tint, round corners, transparent border, and no shadow').toEqual({
+      shadow: 'none',
       bg: OPAQUE_TINT,
       border: `1px solid ${TRANSPARENT}`,
       borderColor: TRANSPARENT,
       color: selStyle.color,
-      radii: SQUARE_LEFT,
+      radii: ROUND_ALL,
       h: selStyle.h,
     })
     await page.evaluate(() => document.querySelector('.todoer-widget .list-item-container.selected')!.classList.remove('sortable-chosen'))
-    // real drag of selected row: verify dragged clone keeps bar/opaque tint/transparent border/square left,
-    // ghost drops bar & tint with round corners and dashed #666 border, and hovering done/snooze bins
-    // drops bar, restores #171717 background and round corners, and adopts bin colour (#6f6 / #fa4)
+    // real drag of selected row: verify dragged clone keeps opaque tint/transparent border/round corners/no shadow,
+    // ghost drops frame & tint with round corners and dashed #666 border, and hovering done/snooze bins
+    // restores #171717 background and round corners, and adopts bin colour (#6f6 / #fa4)
     await pinnedClip(true)
     let dragging = false
     for (let attempt = 0; attempt < 5 && !dragging; attempt++) {
@@ -3799,11 +3806,11 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     const ghostStyle = await rowStyle('.todoer-widget .list-item-container.selected.sortable-ghost > .list-item')
     expect(
       [dragCloneStyle?.shadow, dragCloneStyle?.bg, dragCloneStyle?.borderColor, dragCloneStyle?.radii],
-      'real dragged clone keeps bar, opaque #1a241a tint, square left corners, and transparent border',
-    ).toEqual([GREEN_BAR, OPAQUE_TINT, TRANSPARENT, SQUARE_LEFT])
+      'real dragged clone keeps opaque #1a241a tint, transparent border, round corners, and no shadow',
+    ).toEqual(['none', OPAQUE_TINT, TRANSPARENT, ROUND_ALL])
     expect(
       [ghostStyle?.border, ghostStyle?.shadow, ghostStyle?.bg, ghostStyle?.radii],
-      'real ghost placeholder shows dashed #666 border, round corners, no bar, and no tint',
+      'real ghost placeholder shows dashed #666 border, round corners, no shadow, and no tint',
     ).toEqual(['1px dashed rgb(102, 102, 102)', 'none', TRANSPARENT, ROUND_ALL])
     await taskShot(page, 'bb3_selected_dragged', await pinnedClip(false))
     const doneBinBox = (await mainWidget.locator('.bin.done').boundingBox())!
@@ -3819,7 +3826,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
             s?.radii,
           ]),
         {
-          message: 'selected clone over done bin adopts #6f6 colour, #171717 background, round corners, and drops bar',
+          message: 'selected clone over done bin adopts #6f6 colour, #171717 background, round corners, and no shadow',
           timeout: 5_000,
         },
       )
@@ -3838,7 +3845,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
             s?.radii,
           ]),
         {
-          message: 'selected clone over snooze bin adopts #fa4 colour, #171717 background, round corners, and drops bar',
+          message: 'selected clone over snooze bin adopts #fa4 colour, #171717 background, round corners, and no shadow',
           timeout: 5_000,
         },
       )
@@ -3848,6 +3855,101 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     await page.mouse.move(listBox.x + listBox.width / 2, listBox.y + listBox.height / 2, { steps: 10 })
     await page.mouse.up()
     await expect.poll(() => mainWidget.evaluate(el => el.classList.contains('dragging')), { timeout: 5_000 }).toBe(false)
+
+    // 2b. Short-row right padding and long-row clip edge: a short row (wider than min-width 260 px
+    //     so fit-content hugs its text) leaves >= 4 px inside its right border just as at its left,
+    //     both unselected and selected; a long truncated row gives up no text for it: its text is
+    //     cut 1 px inside the list's right edge, as with the released items (988 px at 1280x800,
+    //     measured there), and its border box ends 4 px beyond that edge
+    // Create #bl_long first and wait for its save before #bl_short so the newer #bl_short takes row 0
+    // and #bl_long sits below the item-number float (rowIndex >= 1), spanning the full list width
+    await page.evaluate(
+      () =>
+        void window._create(
+          '#bl_long\n#todo a very long todo row whose text runs well past the right edge of the todoer list so that it clips cleanly with an ellipsis and loses no characters',
+        ),
+    )
+    await expect.poll(() => savedId(page, '#bl_long'), { timeout: 30_000 }).toBeTruthy()
+    await page.evaluate(() => void window._create('#bl_short\n#todo check the right spacing on this short row and more'))
+    await expect.poll(() => savedId(page, '#bl_short'), { timeout: 30_000 }).toBeTruthy()
+    await expect.poll(() => mainWidget.locator('.list-item-container').count(), { timeout: 10_000 }).toBe(6)
+    const measureTextBox = (label: string) =>
+      page.evaluate(lbl => {
+        const main = [...document.querySelectorAll('.todoer-widget')].find(
+          (w: any) => !w.closest('#cache-div, .column.hidden, .super-container.hidden') && !w._snoozed && !w._delegated,
+        )!
+        const id = window._item(lbl, true)?.id
+        const list = main.querySelector('.list') as HTMLElement
+        const container = main.querySelector(`.list > .list-item-container[data-id="${id}"]`) as HTMLElement
+        const item = container.querySelector('.list-item') as HTMLElement
+        const lr = list.getBoundingClientRect()
+        const ir = item.getBoundingClientRect()
+        const range = document.createRange()
+        range.selectNodeContents(item)
+        const tr = range.getBoundingClientRect()
+        const c = getComputedStyle(item)
+        const bl = parseFloat(c.borderLeftWidth)
+        const br = parseFloat(c.borderRightWidth)
+        const pr = parseFloat(c.paddingRight)
+        const rowIndex = [...main.querySelectorAll('.list > .list-item-container')].indexOf(container)
+        return {
+          rowIndex,
+          selected: container.classList.contains('selected'),
+          truncated: item.scrollWidth > item.clientWidth,
+          fitContent: ir.width > 260 && ir.width < lr.width,
+          leftInsideBorder: tr.left - (ir.left + bl),
+          rightInsideBorder: ir.right - br - tr.right,
+          borderRightPastList: ir.right - lr.right,
+          clipEdgeX: ir.right - br - pr,
+          listRight: lr.right,
+        }
+      }, label)
+    await userSet(page, '')
+    await expect.poll(() => mainWidget.locator('.list-item-container.selected').count(), { timeout: 5_000 }).toBe(0)
+    const shortUnselected = await measureTextBox('#bl_short')
+    expect(shortUnselected.fitContent && !shortUnselected.truncated, 'unselected short row fits its text between min-width and list width').toBe(true)
+    expect(shortUnselected.leftInsideBorder, 'unselected short row text begins 4 px inside its left border').toBeCloseTo(4, 1)
+    expect(shortUnselected.rightInsideBorder, 'unselected short row text ends at least 4 px inside its right border').toBeGreaterThanOrEqual(4 - 0.1)
+
+    await userSet(page, '#bl_short')
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const id = window._item('#bl_short', true)?.id
+            return !!document.querySelector(`.todoer-widget .list-item-container[data-id="${id}"].selected`)
+          }),
+        { timeout: 5_000 },
+      )
+      .toBe(true)
+    const shortSelected = await measureTextBox('#bl_short')
+    expect(shortSelected.selected && shortSelected.fitContent && !shortSelected.truncated, 'selected short row fits its text between min-width and list width').toBe(true)
+    expect(shortSelected.leftInsideBorder, 'selected short row text begins 4 px inside its left border').toBeCloseTo(4, 1)
+    expect(shortSelected.rightInsideBorder, 'selected short row text ends at least 4 px inside its right border').toBeGreaterThanOrEqual(4 - 0.1)
+
+    await userSet(page, '#bl_long')
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const id = window._item('#bl_long', true)?.id
+            return !!document.querySelector(`.todoer-widget .list-item-container[data-id="${id}"].selected`)
+          }),
+        { timeout: 5_000 },
+      )
+      .toBe(true)
+    const longSelected = await measureTextBox('#bl_long')
+    expect(longSelected.rowIndex, 'long row stands below row 0 (clear of the item-number float)').toBeGreaterThan(0)
+    expect(longSelected.selected && longSelected.truncated, 'long row is selected and truncated with ellipsis').toBe(true)
+    expect(longSelected.clipEdgeX - longSelected.listRight, 'long row text is cut 1 px inside the list right edge, as with the released items (988 px measured there at 1280x800)').toBeCloseTo(-1, 1)
+    expect(longSelected.borderRightPastList, 'long row border box ends 4 px beyond the list right edge').toBeCloseTo(4, 1)
+
+    await page.evaluate(() => {
+      window._item('#bl_short', true)?.delete(false)
+      window._item('#bl_long', true)?.delete(false)
+    })
+    await expect.poll(() => mainWidget.locator('.list-item-container').count(), { timeout: 10_000 }).toBe(4)
+    await saved()
 
     // 3. Bell rule (Points 1 & 4): a reply row's bell removes its row and selects the next row;
     //    a todo row's bell clears its bell while keeping its row and leaving selection unchanged
@@ -7072,12 +7174,11 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
       )
       return r ? window._item(r.getAttribute('data-id')!, true)?.name ?? null : null
     })
-  const GREEN_BAR = 'rgb(102, 204, 102) -4px 0px 0px 0px'
+  const GREEN_FRAME = '1px solid rgb(102, 204, 102)'
   const GREEN_TINT = 'rgba(102, 204, 102, 0.1)'
-  const CYAN_BAR = 'rgb(102, 255, 255) -4px 0px 0px 0px'
+  const CYAN_FRAME = '1px solid rgb(102, 255, 255)'
   const CYAN_TINT = 'rgba(102, 255, 255, 0.1)'
   const CYAN_DRAG = 'rgb(26, 41, 41)'
-  const SQUARE_LEFT = ['0px', '4px', '4px', '0px']
   const ROUND_ALL = ['4px', '4px', '4px', '4px']
   const TRANSPARENT = 'rgba(0, 0, 0, 0)'
   const selectedRowStyle = (page: Page, selector = '.todoer-widget .list-item-container.selected') =>
@@ -7295,13 +7396,13 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
     const stripButtons = (page: Page) =>
       page.evaluate(() => [...document.querySelectorAll('.todoer-bin-buttons button')].map(b => [b.className.split(' ')[0], (b as HTMLElement).title]))
 
-    // Unlinked own target: selected row bar and tint are green
+    // Unlinked own target: selected row frame and tint are green
     await expect.poll(() => selectedRowStyle(a), { message: 'unlinked own target marks row green', timeout: 5_000 }).toMatchObject({
       other: false,
-      shadow: GREEN_BAR,
+      shadow: 'none',
       bg: GREEN_TINT,
-      radii: SQUARE_LEFT,
-      border: `1px dashed ${TRANSPARENT}`,
+      radii: ROUND_ALL,
+      border: GREEN_FRAME,
     })
 
     // Under a target (names[2]), the #_todo/pin snoozed list is hidden on the page
@@ -7345,31 +7446,92 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
       await resetScroll(b, headerTop)
       await taskShot(b, 'own_target', await listClip(b))
     }
-    // List window A shows cyan bar & tint; target window B shows green bar & tint on its own row
+    // List window A shows cyan frame & tint; target window B shows green frame & tint on its own row
     await expect.poll(() => selectedRowStyle(a), { message: 'list window marks row cyan', timeout: 5_000 }).toMatchObject({
       other: true,
-      shadow: CYAN_BAR,
+      shadow: 'none',
       bg: CYAN_TINT,
-      radii: SQUARE_LEFT,
-      border: `1px dashed ${TRANSPARENT}`,
+      radii: ROUND_ALL,
+      border: CYAN_FRAME,
     })
     await expect.poll(() => selectedRowStyle(b), { message: 'target window marks its own row green', timeout: 5_000 }).toMatchObject({
       other: false,
-      shadow: GREEN_BAR,
+      shadow: 'none',
       bg: GREEN_TINT,
-      radii: SQUARE_LEFT,
-      border: `1px dashed ${TRANSPARENT}`,
+      radii: ROUND_ALL,
+      border: GREEN_FRAME,
     })
-    // Grabbed cyan row keeps cyan bar, opaque cyan drag tint, transparent border, and square left corners
+    // Grabbed cyan row keeps opaque cyan drag tint, transparent border, round corners, and no shadow
     await a.evaluate(() => document.querySelector('.todoer-widget .list-item-container.selected')!.classList.add('sortable-chosen'))
-    expect(await selectedRowStyle(a), 'grabbed cyan row keeps cyan bar, opaque #1a2929 tint, transparent border, and square left corners').toMatchObject({
+    expect(await selectedRowStyle(a), 'grabbed cyan row keeps opaque #1a2929 tint, transparent border, round corners, and no shadow').toMatchObject({
       other: true,
-      shadow: CYAN_BAR,
+      shadow: 'none',
       bg: CYAN_DRAG,
       borderColor: TRANSPARENT,
-      radii: SQUARE_LEFT,
+      radii: ROUND_ALL,
     })
     await a.evaluate(() => document.querySelector('.todoer-widget .list-item-container.selected')!.classList.remove('sortable-chosen'))
+
+    // Unfocused dimming via real window focus loss (CDP minimize -> document.hasFocus() false ->
+    // app window on:blur drops .items.focused): item whose list has a selected row computes 0.95,
+    // item whose list has none (#ow_snz_list) computes 0.75; with the focus back the first computes
+    // 1 again (the rule is for a window without the focus alone)
+    await a.bringToFront()
+    await expect.poll(() => a.evaluate(() => document.querySelector('.items')!.classList.contains('focused')), { timeout: 5_000 }).toBe(true)
+    const cdpDim = await context.newCDPSession(a)
+    const { windowId: dimWindowId } = await cdpDim.send('Browser.getWindowForTarget')
+    try {
+      await cdpDim.send('Emulation.setFocusEmulationEnabled', { enabled: false })
+      await cdpDim.send('Browser.setWindowBounds', { windowId: dimWindowId, bounds: { windowState: 'minimized' } })
+      await expect.poll(() => a.evaluate(() => document.hasFocus()), { message: 'window A lost system focus', timeout: 5_000 }).toBe(false)
+      await expect
+        .poll(() => a.evaluate(() => document.querySelector('.items')!.classList.contains('focused')), {
+          message: '.items drops focused class via app blur handler',
+          timeout: 5_000,
+        })
+        .toBe(false)
+      const dimmed = await a.evaluate(() => {
+        const main = [...document.querySelectorAll('.todoer-widget')].find(
+          (w: any) => !w.closest('#cache-div, .column.hidden, .super-container.hidden') && !w._snoozed && !w._delegated,
+        )!
+        const selectedListItem = main.closest('.super-container') as HTMLElement
+        const unselectedListItem = document.getElementById('super-container-' + window._item('#ow_snz_list', true)!.id)!
+        const isPlain = (el: HTMLElement) =>
+          !el.classList.contains('target') && !el.classList.contains('target_context') && !el.classList.contains('editing')
+        return {
+          itemsFocused: document.querySelector('.items')!.classList.contains('focused'),
+          selectedPlain: isPlain(selectedListItem),
+          unselectedPlain: isPlain(unselectedListItem),
+          selectedListOpacity: getComputedStyle(selectedListItem).opacity,
+          unselectedListOpacity: getComputedStyle(unselectedListItem).opacity,
+        }
+      })
+      expect([dimmed.itemsFocused, dimmed.selectedPlain, dimmed.unselectedPlain], 'unfocused page with neither list item targeted or edited').toEqual([
+        false,
+        true,
+        true,
+      ])
+      expect(dimmed.selectedListOpacity, 'unfocused item whose list has a selected row computes opacity 0.95').toBe('0.95')
+      expect(dimmed.unselectedListOpacity, 'unfocused item whose list has no selected row computes opacity 0.75').toBe('0.75')
+    } finally {
+      await cdpDim.send('Browser.setWindowBounds', { windowId: dimWindowId, bounds: { windowState: 'normal' } })
+      await cdpDim.send('Emulation.setFocusEmulationEnabled', { enabled: true })
+      await cdpDim.detach()
+      await a.bringToFront()
+      await expect.poll(() => a.evaluate(() => document.querySelector('.items')!.classList.contains('focused')), { timeout: 5_000 }).toBe(true)
+    }
+    await expect
+      .poll(
+        () =>
+          a.evaluate(() => {
+            const main = [...document.querySelectorAll('.todoer-widget')].find(
+              (w: any) => !w.closest('#cache-div, .column.hidden, .super-container.hidden') && !w._snoozed && !w._delegated,
+            )!
+            return getComputedStyle(main.closest('.super-container') as HTMLElement).opacity
+          }),
+        { message: 'with the focus back, the item whose list has a selected row is not dimmed', timeout: 5_000 },
+      )
+      .toBe('1')
     expect(await stripButtons(a), 'list window shows strip buttons for marked row').toEqual([
       ['up', 'Previous row (k)'],
       ['down', 'Next row (j)'],
@@ -7411,8 +7573,10 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
     })
     await expect.poll(() => selectedRowStyle(a), { message: 'reloaded list window keeps cyan mark on #ow_snz', timeout: 5_000 }).toMatchObject({
       other: true,
-      shadow: CYAN_BAR,
+      shadow: 'none',
+      border: CYAN_FRAME,
       bg: CYAN_TINT,
+      radii: ROUND_ALL,
     })
     await expect
       .poll(async () => (await stripButtons(a)).find(([cls]) => cls == 'snooze'), {
@@ -7884,18 +8048,20 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
     // After role swap: list window B is cyan and target window A is green
     await expect.poll(() => selectedRowStyle(b), { message: 'after role swap, list window B marks row cyan', timeout: 5_000 }).toMatchObject({
       other: true,
-      shadow: CYAN_BAR,
+      shadow: 'none',
+      border: CYAN_FRAME,
       bg: CYAN_TINT,
-      radii: SQUARE_LEFT,
+      radii: ROUND_ALL,
     })
     await expect.poll(() => selectedRowStyle(a), { message: 'after role swap, target window A marks row green', timeout: 5_000 }).toMatchObject({
       other: false,
-      shadow: GREEN_BAR,
+      shadow: 'none',
+      border: GREEN_FRAME,
       bg: GREEN_TINT,
-      radii: SQUARE_LEFT,
+      radii: ROUND_ALL,
     })
-    // Real drag of cyan row in list window B: clone keeps cyan bar + opaque #1a2929 tint, ghost clears bar/tint,
-    // hovering done bin adopts #6f6 colour and #171717 background without bar
+    // Real drag of cyan row in list window B: clone keeps opaque #1a2929 tint + transparent border + round corners,
+    // ghost clears frame/tint, hovering done bin adopts #6f6 colour and #171717 background without shadow
     const mainWidgetB = b.locator('.todoer-widget').first()
     let cyanDragging = false
     for (let attempt = 0; attempt < 5 && !cyanDragging; attempt++) {
@@ -7915,11 +8081,11 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
     const cyanGhost = await selectedRowStyle(b, '.todoer-widget .list-item-container.selected.other.sortable-ghost')
     expect(
       [cyanClone?.shadow, cyanClone?.bg, cyanClone?.borderColor, cyanClone?.radii],
-      'dragged cyan clone keeps cyan bar, opaque #1a2929 tint, transparent border, and square left corners',
-    ).toEqual([CYAN_BAR, CYAN_DRAG, TRANSPARENT, SQUARE_LEFT])
+      'dragged cyan clone keeps opaque #1a2929 tint, transparent border, round corners, and no shadow',
+    ).toEqual(['none', CYAN_DRAG, TRANSPARENT, ROUND_ALL])
     expect(
       [cyanGhost?.border, cyanGhost?.shadow, cyanGhost?.bg, cyanGhost?.radii],
-      'cyan drag ghost clears bar and tint with dashed #666 border and round corners',
+      'cyan drag ghost clears frame and tint with dashed #666 border, round corners, and no shadow',
     ).toEqual(['1px dashed rgb(102, 102, 102)', 'none', TRANSPARENT, ROUND_ALL])
     if (TASKS_SHOTS) await taskShot(b, 'list_window_drag', await listClip(b))
     const doneBinB = (await mainWidgetB.locator('.bin.done').boundingBox())!
@@ -7935,7 +8101,7 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
             s?.radii,
           ]),
         {
-          message: 'cyan clone over done bin adopts #6f6 colour, #171717 background, round corners, and drops bar',
+          message: 'cyan clone over done bin adopts #6f6 colour, #171717 background, round corners, and no shadow',
           timeout: 5_000,
         },
       )
@@ -7960,16 +8126,20 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
     ).toBe(0)
     await expect.poll(() => selectedRowStyle(a), { message: 'unlinked target window A keeps green mark', timeout: 5_000 }).toMatchObject({
       other: false,
-      shadow: GREEN_BAR,
+      shadow: 'none',
+      border: GREEN_FRAME,
       bg: GREEN_TINT,
+      radii: ROUND_ALL,
     })
     await resetScroll(b, headerTopB)
     expect(await clickRow(b, names[5]!), 'click row in unlinked B').toBe(true)
     await expect.poll(() => boxNow(b), { message: 'unlinked B opens clicked row as own target', timeout: 5_000 }).toBe(names[5])
     await expect.poll(() => selectedRowStyle(b), { message: 'unlinked B marks its own target green', timeout: 5_000 }).toMatchObject({
       other: false,
-      shadow: GREEN_BAR,
+      shadow: 'none',
+      border: GREEN_FRAME,
       bg: GREEN_TINT,
+      radii: ROUND_ALL,
     })
     // Re-link from A before step 8 closes B
     await a.bringToFront()
