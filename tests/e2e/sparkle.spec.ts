@@ -36,7 +36,10 @@ import { customToken, firestore, install, interceptMindItems, loadUser, secretFo
 // design note, D25): what the item watcher follows is published as rules in the same value, and
 // the item marks the items the rules name (its phases are at the row). A row after it is an
 // agent's marks: the items an agent says it is about to act on are published in the same value
-// too, and each shows the app's running mark (its phases are at the row). The LAST row, on the
+// too, and each shows the app's running mark (its phases are at the row). The row after that is
+// the menu's status rows: running and marked items listed between the entries and the lines, the
+// current target first, live refresh while open, click to select named and unnamed items, and the
+// six-row cap (its phases are at the row). The LAST row, on the
 // same account as a returning device too, is the sparkle's end: (h) the item's deletion removes
 // it at the task's next look; (i) installed again and watched, a successful sign-out leaves none
 test.describe.configure({ mode: 'serial' })
@@ -1675,6 +1678,19 @@ test("an agent's marks put the running mark on the items it is about to act on",
   expect(await filled(code_id), 'the fill shows while the marked item runs').toEqual([true, '50.000%'])
   await page.evaluate(label => void ((window._item(label, true) as any).status = ''), CODE)
   await expect.poll(() => ring(CODE), { timeout: WAIT, message: 'with empty status while running and marked, the tooltip falls back to running' }).toEqual({ running: true, acting: `${AGENT}: editing`, rings: 1, says: 'running' })
+  // the sparkle's menu says of that item what its ring says (the status rows, whose own row is
+  // below): `running`, not the mark's words
+  await page.locator(NODE).click()
+  await expect(page.locator('[data-vault-sparkle="menu"]')).toBeVisible()
+  expect(
+    await page.evaluate(
+      start => [...document.querySelectorAll('[data-vault-sparkle="menu"] > [data-vault-status]')].map(row => row.textContent ?? '').filter(text => text.startsWith(start)),
+      `${CODE}: `,
+    ),
+    'the menu says of a marked item that runs and says nothing what its ring says',
+  ).toEqual([`${CODE}: running`])
+  await page.keyboard.press('Escape')
+  await expect(page.locator('[data-vault-sparkle="menu"]')).toHaveCount(0)
   await page.evaluate(() => {
     const w = window as any
     w.__e2e_act_release()
@@ -1828,6 +1844,373 @@ test("an agent's marks put the running mark on the items it is about to act on",
   expect(await held(), 'nor an acting record of this tab').toEqual([])
   await page.waitForFunction(() => (window as any).__items.every((item: any) => !item.saveTask && !item.saving && !item.unackedWrites?.length), null, { timeout: WAIT })
   expect(dialogs, 'no alert of the sparkle or the marks').toEqual([])
+})
+
+// the sparkle menu's status rows (vault.md: vault_status_rows, vault_status_text, self.open):
+// (a) marked items give rows with their texts and attributes in the page's order; (b) the named
+// item's row comes first as the target (ahead of a pinned item that precedes it in __items), bold
+// and with ::before content none (plus desktop and phone pictures when SPARKLE_SHOTS is set);
+// (c) updated mark words and a run's status with markup arrive while the menu stays open (same
+// element), with the markup shown as text and no child element made; (d) clicking a named item's
+// row names it in MindBox and closes the menu; (e) an unnamed item's row begins with its own first
+// words, takes a second line on a narrow page instead of being cut (the status is at its end), and
+// clicking it selects its id reference as target so its row comes first on reopen;
+// (f) seven marked items give six rows and "and 1 more"; (g) with nothing marked or running the
+// menu has no status row, and all fixtures and marks are cleaned up
+test('the sparkle menu lists running and marked items, with the target first', async ({ page, browser }) => {
+  const dialogs: string[] = []
+  const errors: string[] = []
+  const returning = async (target: Page) => {
+    target.on('dialog', dialog => {
+      dialogs.push(`${dialog.type()}: ${dialog.message()}`)
+      void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss())
+    })
+    target.on('pageerror', error => void errors.push(String(error)))
+    expect(await interceptMindItems(target), 'mind.items local checkout required').toBe(true)
+    await target.addInitScript(secret => {
+      localStorage.setItem('mindpage_github_token', 'e2e-local')
+      localStorage.setItem('mindpage_secret', secret)
+      localStorage.setItem('mindpage_kdf', 'off')
+    }, SECRET)
+    await loadUser(target, USER)
+    await waitForApp(target)
+    await expect.poll(() => target.evaluate(() => (window as any).__hiddenAuthoritative), { timeout: POLL_MS }).toBe(true)
+    await expect.poll(async () => (await sparkle(target)).nodes, { timeout: POLL_MS }).toBe(1)
+  }
+  await returning(page)
+
+  // per-row poll bound for pins (`E2E_STATUS_POLL_MS=5000`), leaving the setup row's bound intact
+  const WAIT = (ms => (Number.isInteger(ms) && ms > 0 && ms < POLL_MS ? ms : POLL_MS))(Number(process.env.E2E_STATUS_POLL_MS))
+  const labels = ['#e2e_st_a', '#e2e_st_b', '#e2e_st_c']
+  // the first item is pinned (#_pin) so it ranks ahead of any target in window.__items, proving
+  // vault_status_rows itself moves the target to the front
+  for (const text of [`${labels[0]} #_pin first status item`, `${labels[1]} second status item`, `${labels[2]} third status item`]) {
+    await page.evaluate(text => void window._create(text), text)
+    await expect.poll(() => savedId(page, text.split(' ')[0]), { timeout: POLL_MS }).toBeTruthy()
+  }
+  const ids = [(await savedId(page, labels[0]))!, (await savedId(page, labels[1]))!, (await savedId(page, labels[2]))!]
+  const setMarks = (entries: Array<[string, string]>) =>
+    watched(page, { name: AGENT, took: TOOK, state: 'watching', marks: entries.map(([id, what]) => ({ id, name: AGENT, what })) })
+  const node = page.locator(NODE)
+  const menu = page.locator('[data-vault-sparkle="menu"]')
+  const statusRows = (target: Page): Promise<Array<[string, string]>> =>
+    target.evaluate(() =>
+      [...document.querySelectorAll('[data-vault-sparkle="menu"] > [data-vault-status]')].map(el => [
+        (el as HTMLElement).dataset.vaultStatus ?? '',
+        el.textContent ?? '',
+      ] as [string, string]),
+    )
+  const menuChildren = (target: Page): Promise<Array<[string, string]>> =>
+    target.evaluate(() =>
+      [...(document.querySelector('[data-vault-sparkle="menu"]')?.children ?? [])].map(el => {
+        const d = (el as HTMLElement).dataset
+        const kind = d.vaultEntry ? `entry:${d.vaultEntry}` : d.vaultStatus ? `status:${d.vaultStatus}` : d.vaultTip ? `tip:${d.vaultTip}` : 'line'
+        return [kind, el.textContent ?? ''] as [string, string]
+      }),
+    )
+  const pageOrder = (matchIds: string[]): Promise<string[]> =>
+    page.evaluate(matchIds => {
+      const set = new Set(matchIds)
+      return (window as any).__items
+        .filter((item: any) => set.has(item.savedId ?? item.id))
+        .map((item: any) => (item.savedId ?? item.id) as string) as string[]
+    }, matchIds)
+  const box = () => page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value)
+  const settled = () => page.evaluate(() => (window as any)._mindboxDebounced === false)
+
+  await fresh(page)
+  await setMarks([[ids[0], 'answering'], [ids[1], 'editing'], [ids[2], 'deleting']])
+  await expect
+    .poll(() => page.evaluate(labels => labels.map(label => (window._item(label, true) as any).acting as string), labels), { timeout: WAIT })
+    .toEqual([`${AGENT}: answering`, `${AGENT}: editing`, `${AGENT}: deleting`])
+
+  // (a) nothing named: marked items give rows with their texts and attributes in the page's order
+  await page.evaluate(() => (window as any).MindBox.set(''))
+  await expect
+    .poll(
+      () => page.evaluate(ids => (window as any)._mindboxDebounced === false && !(window as any).__items.some((i: any) => ids.includes(i.savedId) && i.target), ids),
+      { timeout: WAIT },
+    )
+    .toBe(true)
+  const orderA = await pageOrder(ids)
+  expect(orderA.length, 'all three fixtures are in window.__items').toBe(3)
+  const textById: Record<string, string> = {
+    [ids[0]]: `${labels[0]}: ${AGENT}: answering`,
+    [ids[1]]: `${labels[1]}: ${AGENT}: editing`,
+    [ids[2]]: `${labels[2]}: ${AGENT}: deleting`,
+  }
+  await node.click()
+  await expect(menu).toBeVisible()
+  expect(await statusRows(page), 'marked items appear in the page order with data-vault-status="item"').toEqual(orderA.map(id => ['item', textById[id]]))
+  expect(await menuChildren(page), 'status rows sit below entries').toEqual([['entry:stop', 'Stop Watching'], ...orderA.map(id => ['status:item', textById[id]])])
+  await page.keyboard.press('Escape')
+  await expect(menu).toHaveCount(0)
+
+  // (b) the second item named: its row comes first as the target (ahead of the pinned first item),
+  // bold and with nothing drawn before it (::before content is none)
+  await page.evaluate(label => (window as any).MindBox.set(label), labels[1])
+  await expect
+    .poll(() => page.evaluate(label => (window as any)._mindboxDebounced === false && !!(window as any).__items.find((i: any) => i.name == label)?.target, labels[1]), {
+      timeout: WAIT,
+    })
+    .toBe(true)
+  const rawOrderB = await pageOrder(ids)
+  expect(rawOrderB.indexOf(ids[0]) < rawOrderB.indexOf(ids[1]), 'pinned item precedes target in window.__items').toBe(true)
+  const expectedB = [['target', textById[ids[1]]], ...rawOrderB.filter(id => id != ids[1]).map(id => ['item', textById[id]])]
+  await node.click()
+  await expect(menu).toBeVisible()
+  expect(await statusRows(page), 'target row comes first, followed by the others in page order').toEqual(expectedB)
+  const styles = await page.evaluate(() => {
+    const read = (sel: string) => {
+      const el = document.querySelector(sel) as HTMLElement
+      const s = getComputedStyle(el)
+      return { weight: Number(s.fontWeight), color: s.color, cursor: s.cursor, before: getComputedStyle(el, '::before').content }
+    }
+    return { target: read('[data-vault-sparkle="menu"] > [data-vault-status="target"]'), item: read('[data-vault-sparkle="menu"] > [data-vault-status="item"]') }
+  })
+  expect(styles.target.weight, 'target row is bold (computed weight >= 600)').toBeGreaterThanOrEqual(600)
+  expect(styles.target.weight, 'target row is bolder than a non-target row').toBeGreaterThan(styles.item.weight)
+  expect(styles.target.color, 'target row is white').toBe('rgb(255, 255, 255)')
+  expect(styles.item.color, 'non-target row is lighter grey').toBe('rgb(187, 187, 187)')
+  expect(styles.target.before, 'nothing is drawn before the target row').toBe('none')
+  expect([styles.target.cursor, styles.item.cursor], 'target and item rows take pointer cursor').toEqual(['pointer', 'pointer'])
+
+  if (SHOTS) {
+    const deskLook = await menuLook(page)
+    expect([deskLook.inside, deskLook.rows.map(r => r.reached)], 'desktop menu fits inside viewport and every row is reachable').toEqual([
+      true,
+      deskLook.rows.map(() => true),
+    ])
+    console.log('SHOT desktop_status_target_first:', JSON.stringify({ viewport: [1280, 720], menu: deskLook, styles, children: await menuChildren(page) }))
+    await shot(page, 'desktop_status_target_first')
+
+    const phoneCtx = await browser.newContext(PHONE)
+    const phone = await phoneCtx.newPage()
+    await returning(phone)
+    expect(await phone.evaluate(() => [innerWidth, matchMedia('(hover: none)').matches, matchMedia('(pointer: coarse)').matches]), 'phone viewport and non-hover pointer').toEqual([
+      375,
+      true,
+      true,
+    ])
+    await expect
+      .poll(() => phone.evaluate(labels => labels.map(label => (window._item(label, true) as any)?.acting ?? ''), labels), { timeout: WAIT })
+      .toEqual([`${AGENT}: answering`, `${AGENT}: editing`, `${AGENT}: deleting`])
+    await phone.evaluate(label => (window as any).MindBox.set(label), labels[1])
+    await expect
+      .poll(() => phone.evaluate(label => (window as any)._mindboxDebounced === false && !!(window as any).__items.find((i: any) => i.name == label)?.target, labels[1]), {
+        timeout: WAIT,
+      })
+      .toBe(true)
+    const boxNode = (await phone.locator(NODE).boundingBox())!
+    expect(await tap(phone, boxNode.x + boxNode.width / 2, boxNode.y + boxNode.height / 2), 'tap opens phone sparkle menu').toBe('node')
+    await expect.poll(async () => (await sparkle(phone)).menus, { timeout: WAIT }).toBe(1)
+    const phoneChildren = await menuChildren(phone)
+    expect(phoneChildren, 'phone menu places status rows between entries and the sparkle words').toEqual([
+      ['entry:stop', 'Stop Watching'],
+      ...expectedB.map(([kind, text]) => [`status:${kind}`, text]),
+      ['tip:sparkle', `${AGENT} is working on 3 items`],
+    ])
+    const phoneLook = await menuLook(phone)
+    const phoneRule = await phone.evaluate(() => {
+      const tip = document.querySelector('[data-vault-sparkle="menu"] > [data-vault-tip="sparkle"]') as HTMLElement
+      const target = document.querySelector('[data-vault-sparkle="menu"] > [data-vault-status="target"]') as HTMLElement
+      const ts = getComputedStyle(tip)
+      const rs = getComputedStyle(target)
+      return {
+        borderTop: `${ts.borderTopWidth} ${ts.borderTopStyle} ${ts.borderTopColor}`,
+        targetWeight: Number(rs.fontWeight),
+        targetColor: rs.color,
+        targetBefore: getComputedStyle(target, '::before').content,
+      }
+    })
+    expect([phoneLook.inside, phoneLook.rows.map(r => r.reached), phoneRule.borderTop.startsWith('1px solid')], 'phone menu inside viewport with divider below status rows').toEqual([
+      true,
+      phoneLook.rows.map(() => true),
+      true,
+    ])
+    console.log('SHOT phone_375_status_target_first:', JSON.stringify({ viewport: PHONE.viewport, menu: phoneLook, rule: phoneRule, children: phoneChildren }))
+    await shot(phone, 'phone_375_status_target_first')
+    await phoneCtx.close()
+  }
+
+  // (c) other words for a mark, and then a run's status with markup, arrive while the menu stays
+  // open (the exact same DOM element): the rows follow, and the markup is shown as TEXT with no
+  // child element made of it
+  await page.evaluate(() => {
+    ;(window as any).__e2e_status_menu = document.querySelector('[data-vault-sparkle="menu"]')
+  })
+  const sameMenu = () =>
+    page.evaluate(
+      () =>
+        document.querySelectorAll('[data-vault-sparkle="menu"]').length == 1 &&
+        document.querySelector('[data-vault-sparkle="menu"]') === (window as any).__e2e_status_menu,
+    )
+  await setMarks([[ids[0], 'answering'], [ids[1], 'writing the reply'], [ids[2], 'deleting']])
+  await expect
+    .poll(async () => (await statusRows(page))[0], { timeout: WAIT, message: 'updated mark words refresh in place while the menu is open' })
+    .toEqual(['target', `${labels[1]}: ${AGENT}: writing the reply`])
+  expect(await sameMenu(), 'menu was not closed and reopened on mark update').toBe(true)
+
+  const MARKUP = "Searching the web for 'a <b>bold</b> & c'"
+  await publish(page, '#vault', store => {
+    store._bridge.runs = { r1: { item: ids[0], status: 'Reading file docs/x.md', started: 1 } }
+    store._supervisor = { runs: { r1: { status: MARKUP, progress: 0.5 } } }
+  })
+  await expect
+    .poll(async () => (await statusRows(page)).some(([, text]) => text.includes('Searching the web')), {
+      timeout: WAIT,
+      message: 'run status arrives while the menu is open',
+    })
+    .toBe(true)
+  const runRow = await page.evaluate(label => {
+    const el = [...document.querySelectorAll('[data-vault-sparkle="menu"] > [data-vault-status]')].find(n => (n.textContent ?? '').startsWith(label + ':')) as
+      | HTMLElement
+      | undefined
+    return el ? { status: el.dataset.vaultStatus ?? '', text: el.textContent ?? '', elements: el.querySelectorAll('*').length } : null
+  }, labels[0])
+  expect(runRow, 'run status with markup is shown as literal text with no child element').toEqual({
+    status: 'item',
+    text: `${labels[0]}: ${MARKUP}`,
+    elements: 0,
+  })
+  expect(await sameMenu(), 'menu was not closed and reopened on run status update').toBe(true)
+  await publish(page, '#vault', store => {
+    store._bridge.runs = {}
+    delete store._supervisor
+  })
+  await expect
+    .poll(async () => (await statusRows(page)).find(([, text]) => text.startsWith(labels[0] + ':')), { timeout: WAIT })
+    .toEqual(['item', `${labels[0]}: ${AGENT}: answering`])
+  expect(await sameMenu(), 'menu stayed open when run ended').toBe(true)
+
+  // (d) a click on a named item's row names that item in MindBox and closes the menu
+  await menu.locator('[data-vault-status="item"]', { hasText: labels[2] }).click()
+  await expect(menu, 'clicking a named item row closes the menu').toHaveCount(0, { timeout: WAIT })
+  await expect.poll(box, { timeout: WAIT, message: 'clicking a named item row names it in MindBox' }).toBe(labels[2])
+  await expect.poll(() => page.evaluate(label => (window as any)._mindboxDebounced === false && !!(window as any).__items.find((i: any) => i.name == label)?.target, labels[2]), { timeout: WAIT }).toBe(true)
+
+  // (e) an item without a name of its own has a row beginning with its own first words, and a
+  // click on it leaves the box with that item's id reference and the item as the target, whose
+  // row then comes first when the menu is opened again
+  const UNNAMED_FIRST = 'e2e unnamed words of an item with no label of its own'
+  const UNNAMED_CUT = UNNAMED_FIRST.slice(0, 31) + '…'
+  await page.evaluate(text => void window._create(text), `${UNNAMED_FIRST}\nits second line`)
+  await expect
+    .poll(
+      () =>
+        page.evaluate(prefix => {
+          const item = (window as any).__items.find((i: any) => i.text.startsWith(prefix))
+          return item && item.savedId && !item.saving ? (item.savedId as string) : null
+        }, UNNAMED_FIRST),
+      { timeout: POLL_MS },
+    )
+    .toBeTruthy()
+  const unnamedId = (await page.evaluate(prefix => (window as any).__items.find((i: any) => i.text.startsWith(prefix)).savedId as string, UNNAMED_FIRST))!
+  await setMarks([[ids[0], 'answering'], [ids[1], 'writing the reply'], [ids[2], 'deleting'], [unnamedId, 'revising']])
+  await expect.poll(() => page.evaluate(() => (window as any).__items.filter((i: any) => i.acting).length), { timeout: WAIT }).toBe(4)
+  await page.evaluate(() => (window as any).MindBox.set(''))
+  await expect.poll(settled, { timeout: WAIT }).toBe(true)
+  // that row is longer than the menu is wide on a page as narrow as a phone's: it takes a second
+  // line instead of being cut (the status is at its end), and the menu stays inside the page
+  const size = page.viewportSize()!
+  await page.setViewportSize(PHONE.viewport)
+  await node.click()
+  await expect(menu).toBeVisible()
+  const long = await page.evaluate(words => {
+    const rows = [...document.querySelectorAll('[data-vault-sparkle="menu"] > [data-vault-status]')] as HTMLElement[]
+    const row = rows.find(row => row.textContent == words)
+    const style = row && getComputedStyle(row)
+    return {
+      lines: row && style ? Math.round((row.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)) / parseFloat(style.lineHeight)) : 0,
+      cut: rows.filter(row => row.scrollWidth > row.clientWidth).length,
+    }
+  }, `${UNNAMED_CUT}: ${AGENT}: revising`)
+  expect((await menuLook(page)).inside, 'with a long row the menu stays inside a narrow page').toBe(true)
+  expect(long.lines, 'on a narrow page a long row takes a second line').toBeGreaterThanOrEqual(2)
+  expect(long.cut, 'and no row is cut by its box').toBe(0)
+  await shot(page, 'narrow_status_long_row')
+  await page.keyboard.press('Escape')
+  await expect(menu).toHaveCount(0)
+  await page.setViewportSize(size)
+  await node.click()
+  await expect(menu).toBeVisible()
+  const rowsWithUnnamed = await statusRows(page)
+  expect(rowsWithUnnamed, 'unnamed item row begins with its own first words (cut at 32) instead of "an unnamed item"').toContainEqual([
+    'item',
+    `${UNNAMED_CUT}: ${AGENT}: revising`,
+  ])
+  expect(rowsWithUnnamed.some(([, text]) => text.startsWith('an unnamed item:')), 'unnamed item with text is not called "an unnamed item"').toBe(false)
+  await menu.locator('[data-vault-status="item"]', { hasText: 'e2e unnamed' }).click()
+  await expect(menu, 'clicking the unnamed item row closes the menu').toHaveCount(0, { timeout: WAIT })
+  await expect.poll(box, { timeout: WAIT, message: 'clicking the unnamed item row selects its id reference' }).toBe(`id:${unnamedId}`)
+  await expect
+    .poll(() => page.evaluate(id => (window as any)._mindboxDebounced === false && !!(window as any).__items.find((i: any) => i.savedId == id)?.target, unnamedId), {
+      timeout: WAIT,
+    })
+    .toBe(true)
+  const rawOrderE = await pageOrder([ids[0], unnamedId])
+  expect(rawOrderE, 'pinned item still precedes unnamed target in window.__items').toEqual([ids[0], unnamedId])
+  await node.click()
+  await expect(menu).toBeVisible()
+  expect((await statusRows(page))[0], 'reopened menu puts the unnamed target row first').toEqual(['target', `${UNNAMED_CUT}: ${AGENT}: revising`])
+  await page.keyboard.press('Escape')
+  await expect(menu).toHaveCount(0)
+
+  // (f) with seven marked items there are six rows and "and 1 more" (which takes no click)
+  const moreLabels = ['#e2e_st_d', '#e2e_st_e', '#e2e_st_f']
+  for (const label of moreLabels) {
+    await page.evaluate(text => void window._create(text), `${label} extra status item`)
+    await expect.poll(() => savedId(page, label), { timeout: POLL_MS }).toBeTruthy()
+  }
+  const moreIds = [(await savedId(page, moreLabels[0]))!, (await savedId(page, moreLabels[1]))!, (await savedId(page, moreLabels[2]))!]
+  const allIds = [...ids, unnamedId, ...moreIds]
+  await setMarks([
+    [ids[0], 'answering'],
+    [ids[1], 'writing the reply'],
+    [ids[2], 'deleting'],
+    [unnamedId, 'revising'],
+    [moreIds[0], 'checking'],
+    [moreIds[1], 'linking'],
+    [moreIds[2], 'saving'],
+  ])
+  await expect.poll(() => page.evaluate(() => (window as any).__items.filter((i: any) => i.acting).length), { timeout: WAIT }).toBe(7)
+  await node.click()
+  await expect(menu).toBeVisible()
+  const seven = await statusRows(page)
+  expect(seven.length, 'seven marked items produce six item/target rows plus one counting row').toBe(7)
+  expect(seven[0], 'unnamed target stays first among the six shown').toEqual(['target', `${UNNAMED_CUT}: ${AGENT}: revising`])
+  expect(seven.slice(1, 6).map(([kind]) => kind), 'five non-target rows follow').toEqual(['item', 'item', 'item', 'item', 'item'])
+  expect(seven[6], 'seventh row counts the remainder').toEqual(['more', 'and 1 more'])
+  await menu.locator('[data-vault-status="more"]').click()
+  expect(await menu.count(), 'clicking the counting row leaves the menu open').toBe(1)
+  expect(await box(), 'clicking the counting row leaves MindBox unchanged').toBe(`id:${unnamedId}`)
+  await page.keyboard.press('Escape')
+  await expect(menu).toHaveCount(0)
+
+  // (g) with nothing marked and nothing running the menu has no status row; clean up all fixtures
+  await watched(page, { name: AGENT, took: TOOK, state: 'watching' })
+  await expect.poll(() => page.evaluate(() => (window as any).__items.filter((i: any) => i.running || i.acting).length), { timeout: WAIT }).toBe(0)
+  await node.click()
+  await expect(menu).toBeVisible()
+  expect(await statusRows(page), 'with nothing marked or running the menu has no status row').toEqual([])
+  await page.keyboard.press('Escape')
+  await expect(menu).toHaveCount(0)
+
+  await page.evaluate(allIds => {
+    delete (window as any).__e2e_status_menu
+    for (const id of allIds) void window._item(id, true)?.delete(false)
+    ;(window as any).MindBox.set('')
+  }, allIds)
+  await expect
+    .poll(() => page.evaluate(allIds => (window as any).__items.some((i: any) => allIds.includes(i.savedId) || allIds.includes(i.id)), allIds), { timeout: POLL_MS })
+    .toBe(false)
+  await page.waitForFunction(
+    () => (window as any)._mindboxDebounced === false && (window as any).__items.every((item: any) => !item.saveTask && !item.saving && !item.unackedWrites?.length),
+    null,
+    { timeout: POLL_MS },
+  )
+  expect(dialogs, 'no alert of the sparkle or status rows').toEqual([])
+  expect(errors, 'no page error during status rows checks').toEqual([])
 })
 
 test('the app reads every text of the reading corpus as the corpus says', async ({ page }) => {
