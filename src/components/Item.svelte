@@ -409,9 +409,25 @@
     Object.assign(ring, { running: isRunning, status, progress, acting })
     ring.marks.forEach(writeRunningMark)
   }
+  // RINGS THAT TURN WHEN THEIR MARKS ARE MADE TURN TOGETHER: a ring's turn is an animation in steps
+  // (the stylesheet), and each begins when its mark is made, so rings made at different moments
+  // would step at different moments and the browser would draw at each (on a test page three rings
+  // begun about 350 ms apart drew 49 frames a second where one drew 25). the ring's own
+  // animation is given the same start on the page's clock, so such rings step at once. ONLY THAT
+  // ONE: the app's keyframes by their name (bare, or with the compiler's prefix) on the mark's
+  // ::before, while it runs. an effect that an item's own stylesheet puts on the mark, or in the
+  // ring's place under another name, keeps its own start (a short one would be moved past its end), and
+  // a ring that is paused (its item is hidden) is not set turning. NOT brought back in step: a
+  // paused ring when its item shows (it goes on from where it stopped), and a turn that begins
+  // again on a mark that stays (a run's progress fills the ring, which stops it, and is cleared)
   function runningMark(mark: HTMLElement) {
     ring.marks.add(mark)
     writeRunningMark(mark)
+    for (const turn of mark.getAnimations?.({ subtree: true }) ?? []) {
+      const effect = turn.effect as KeyframeEffect | null
+      const own = turn instanceof CSSAnimation && /^(?:svelte-\w+-)?running-mark$/.test(turn.animationName) && effect?.target === mark && effect.pseudoElement == '::before'
+      if (own && turn.playState == 'running') turn.startTime = 0
+    }
     return { destroy: () => void ring.marks.delete(mark) }
   }
   $: showOnRunningMark(!!running, status, progress, acting) // (the record's values again, whenever the route's list is evaluated)
@@ -2824,6 +2840,22 @@
     left: -100000px;
     width: 100%;
   }
+  /* NO KEYFRAME ANIMATION RUNS INSIDE A HIDDEN ITEM: it is moved far off the page, not taken
+     out of it, so an endless animation in it (a running mark, or one of the item's own
+     stylesheet: a calendar's pulsing edge) kept the browser's compositor beginning a frame at
+     every refresh for something nobody sees (2026-11-28, issues/Focused olcan.com Windows Burn
+     High CPU While Idle And Editing.md in the vault). the rule pauses the animations of the
+     hidden box, of everything in it and of their ::before and ::after; one goes on where it
+     stopped when its item shows, as long as its element stays mounted. (an item's own
+     !important on its animation would beat it) */
+  .hidden,
+  .hidden::before,
+  .hidden::after,
+  .hidden :global(*),
+  .hidden :global(*::before),
+  .hidden :global(*::after) {
+    animation-play-state: paused !important;
+  }
 
   .container {
     position: relative;
@@ -3104,7 +3136,12 @@
      the lower half of a pixel (by pixels, in Open Sans at 1x and 2x). in the editor, where no
      number shows, it is the first thing in the edit menu, left of a mark of item code and of the
      buttons (the menu's LAST child, shown first by its order), centred on the buttons and a
-     little less than their height (23px, as the sparkle there) */
+     little less than their height (23px, as the sparkle there).
+     IT TURNS IN 24 STEPS A SECOND, not at every frame: an animation that changes at every frame
+     makes the browser draw at every refresh for as long as anything runs or carries an agent's
+     mark; a ring in steps asks for a frame at each of its steps (the vault's issue named at
+     .hidden above; the owner, of 12: is there "a sweet spot where it would be hard to notice").
+     rings that turn when their marks are made step at the same moments (runningMark, in the script) */
   .running-mark {
     order: -1;
     flex: none;
@@ -3116,7 +3153,7 @@
     border: var(--running-mark-stroke) solid rgba(68, 170, 255, 0.3);
     border-top-color: #4af;
     border-radius: 50%;
-    animation: running-mark 1s linear infinite;
+    animation: running-mark 1s steps(24) infinite;
   }
   .item-menu > .index > .running-mark {
     --running-mark-stroke: 2px;

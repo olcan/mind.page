@@ -1566,8 +1566,11 @@ test('on a phone the menu says what the tooltips say, and a held finger selects 
 // the editor's step to the next item reaches a marked note and still passes over a running one;
 // (c) an item marked BEFORE it exists takes its ring when it arrives, listed whatever the page
 // shows, and other words are the same ring with another tooltip; (d) a stale bridge shows none,
-// `acting` cleared with the rings, and its return brings them back; (e) a listing without the
-// marks takes the rings and `acting` away, and the sparkle is the watcher's again
+// `acting` cleared with the rings, and its return brings them back; (d2) the ring and the
+// sparkle's pulse go in steps, a ring that turns when its mark is made from the same start (and
+// only the ring), and inside a hidden item no animation runs (its ring, and an edge its own
+// stylesheet animates), by the stylesheet and as played; (e) a listing without
+// the marks takes the rings and `acting` away, and the sparkle is the watcher's again
 test("an agent's marks put the running mark on the items it is about to act on", async ({ page }) => {
   const dialogs: string[] = []
   page.on('dialog', dialog => {
@@ -1833,8 +1836,100 @@ test("an agent's marks put the running mark on the items it is about to act on",
   await fresh(page, 4 * 60_000)
   await expect.poll(async () => [await ring(NOTED), await ring(NEW), (await sparkle(page)).shown], { timeout: WAIT }).toEqual([STILL, STILL, false])
   expect(await words([NOTED, NEW]), 'acting goes with the rings: the app holds none for an item that acts no more, on the screen or not').toEqual(['', ''])
+  // (for d2, there before the rings are made again: an effect of a stylesheet's own on every mark, and
+  // on ONE mark's ring an animation of a stylesheet's own in the turn's place, under a name that
+  // only ends as the app's does)
+  const new_own = await page.evaluate(label => window._item(label, true)!.id, NEW)
+  const fade = await page.addStyleTag({
+    content:
+      '@keyframes e2e-act-fade { from { opacity: 0.9 } } .item-menu > .index > .running-mark { animation: e2e-act-fade 300s linear }' +
+      ` @keyframes calendar-running-mark { from { opacity: 0.5 } } .container[data-item-id="${new_own}"] .item-menu > .index > .running-mark::before { animation: calendar-running-mark 300s linear }`,
+  })
   await fresh(page)
   await expect.poll(async () => [await ring(NOTED), await ring(NEW)], { timeout: WAIT }).toEqual([ACTS('editing'), ACTS('writing')])
+
+  // (d2) AN ENDLESS ANIMATION GOES IN STEPS, so the browser draws at a step, not at every screen
+  // frame, for as long as an agent works: the ring 24 a second, the sparkle's pulse six each
+  // way. RINGS THAT TURN WHEN THEIR MARKS ARE MADE TURN TOGETHER: the ring's own animation starts
+  // at the zero of the page's clock, not at the moment its mark was made, and only it: an effect
+  // that a stylesheet of its own puts on the mark (the fade above), or in the ring's place under
+  // a name that only ends as the app's does (on one of the two marks), keeps its own start. And NO
+  // ANIMATION RUNS INSIDE A HIDDEN ITEM: one the page keeps off the screen (a pin with a dot)
+  // that runs, and whose own stylesheet animates the ::after of one of its elements as the
+  // owner's calendar does, has its ring and that edge paused, by the stylesheet and as the
+  // browser plays them (a start given to a paused ring would set it turning under a stylesheet
+  // that still says paused); shown (the dots opened at the header) both run, folded again both
+  // are paused
+  const DOT = '#e2e_act_dot'
+  await page.evaluate(
+    text => void window._create(text),
+    `${DOT} #_pin/dot an item the page keeps off the screen\n` +
+      '```_html\n' +
+      '<style>\n' +
+      '@keyframes e2e-act-edge { to { opacity: 0 } }\n' +
+      "#item .e2e-act-edge::after { content: ''; animation: e2e-act-edge 1s linear infinite }\n" +
+      '</style>\n' +
+      '<span class="e2e-act-edge"></span>\n' +
+      '```',
+  )
+  await expect.poll(() => savedId(page, DOT), { timeout: POLL_MS }).toBeTruthy()
+  await page.evaluate(label => void ((window._item(label, true) as any).running = true), DOT)
+  // an item's box; its ring and, where it has one, its own animated edge, as the stylesheet
+  // computes them (name, timing, state); and the mark's animations as the browser plays them,
+  // by name: what each is on, its state, and its start on the page's clock (zero, its own, none)
+  const animated = (label: string) =>
+    page.evaluate(label => {
+      const box = document.getElementById('super-container-' + window._item(label, true)!.id)
+      const mark = box?.querySelector('.item-menu > .index > .running-mark')
+      if (!box || !mark) return null
+      const [ring, edge] = [getComputedStyle(mark, '::before'), box.querySelector('.e2e-act-edge')]
+      const turns = mark.getAnimations({ subtree: true }).map(turn => ({
+        name: ((turn as CSSAnimation).animationName ?? '').replace(/^svelte-\w+-/, ''),
+        on: (turn.effect as KeyframeEffect | null)?.pseudoElement ?? 'the mark',
+        state: turn.playState,
+        start: turn.startTime === 0 ? 'zero' : turn.startTime === null ? 'none' : 'its own',
+      }))
+      return {
+        hidden: box.classList.contains('hidden'),
+        ring: [ring.animationName.replace(/^svelte-\w+-/, ''), ring.animationTimingFunction, ring.animationPlayState],
+        edge: edge ? (style => [style.animationName, style.animationPlayState])(getComputedStyle(edge, '::after')) : null,
+        turns: turns.sort((a, b) => a.name.localeCompare(b.name)),
+      }
+    }, label)
+  const turning = (fade: string, ring: string, start?: string) => [
+    { name: 'e2e-act-fade', on: 'the mark', state: fade, start: fade == 'paused' ? 'none' : 'its own' },
+    { name: 'running-mark', on: '::before', state: ring, ...(start ? { start } : {}) },
+  ]
+  const FOLDED = { hidden: true, ring: ['running-mark', 'steps(24)', 'paused'], edge: ['e2e-act-edge', 'paused'], turns: turning('paused', 'paused', 'none') }
+  const dots = page.locator('.header .status')
+  await expect.poll(() => animated(DOT), { timeout: WAIT, message: 'inside a hidden item its ring and its own animated edge are paused, and the ring is not set turning' }).toMatchObject(FOLDED)
+  await dots.locator('.dots').click()
+  await expect
+    .poll(() => animated(DOT), { timeout: WAIT, message: 'shown, the same ring and edge run' })
+    .toMatchObject({ hidden: false, ring: ['running-mark', 'steps(24)', 'running'], edge: ['e2e-act-edge', 'running'], turns: turning('running', 'running') }) // (its start is left open: a ring shown again may one day be brought back in step)
+  await dots.locator('.triangle').click()
+  await expect.poll(() => animated(DOT), { timeout: WAIT, message: 'folded again, both are paused again' }).toMatchObject(FOLDED)
+  const SHOWN = { hidden: false, ring: ['running-mark', 'steps(24)', 'running'], edge: null, turns: turning('running', 'running', 'zero') }
+  expect(await animated(NOTED), 'a shown ring turns in 24 steps a second from the zero of the page\'s clock, and an effect of a stylesheet\'s own on its mark keeps its own start').toMatchObject(SHOWN)
+  expect(await animated(NEW), 'an animation of a stylesheet\'s own in the ring\'s place keeps its own start, whatever its name ends in').toMatchObject({
+    hidden: false,
+    ring: ['calendar-running-mark', 'linear', 'running'],
+    edge: null,
+    turns: [
+      { name: 'calendar-running-mark', on: '::before', state: 'running', start: 'its own' },
+      { name: 'e2e-act-fade', on: 'the mark', state: 'running', start: 'its own' },
+    ],
+  })
+  expect(
+    await page.evaluate(node => (style => [style.animationName, style.animationTimingFunction, style.animationPlayState])(getComputedStyle(document.querySelector(node + ' > svg')!)), NODE),
+    'the sparkle pulses in steps while an agent works',
+  ).toEqual(['vault-sparkle-pulse', 'steps(6)', 'running'])
+  await fade.evaluate(node => (node as HTMLElement).remove())
+  await page.evaluate(label => {
+    ;(window._item(label, true) as any).running = false
+    void window._item(label, true)!.delete(false)
+  }, DOT)
+  await expect.poll(() => page.evaluate(label => !window._item(label, true), DOT), { timeout: WAIT }).toBe(true)
 
   // (e) the marks end: the rings and their words go, and the sparkle is the watcher's again
   await acting(null)
