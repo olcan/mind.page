@@ -1430,7 +1430,8 @@
 
     // deletes item and every item under it in the tree (the items whose ancestry names this item's
     // label: the derived lineage, with the tag parents spliced in), confirmed as ONE batch unless
-    // confirm=false
+    // confirm=false. an item without a unique name (its label carried by other items too, or the
+    // log label) has nothing under it: that one item is deleted
     // returns true if deleted, false if declined/cancelled
     delete_subtree(confirm = true) {
       return deleteSubtree(this.index, confirm)
@@ -5574,8 +5575,11 @@
         const ids = _.pull(idsFromLabel.get(prevLabel), item.id)
         // console.debug('removed id for label', prevLabel, ids)
         if (ids.length == 1) {
+          // the one item left of a label takes the label as its name; of the log label none
+          // does (below: it is reserved for log items and never an item's name), so the last
+          // log entry keeps its id name, and with it has nothing under it (subtreeDescendants)
           let other = __item(ids[0])
-          other.labelUnique = true
+          other.labelUnique = prevLabel != '#log'
           other.name = other.labelUnique ? other.labelText : 'id:' + other.id
         } else if (ids.length == 0) {
           // delete to ensure all keys are used
@@ -8511,9 +8515,13 @@
   // and the item last, so the mindbox backs up to the item's context as a single deletion does;
   // the selection and its order are fixed before the first deletion (each deletion re-derives the
   // lineage), each index looked up by id just before deleteItem, so the undelete list holds every
-  // one, the item first (the owner's shortcut for chat subtrees, 2026-10-02)
+  // one, the item first (the owner's shortcut for chat subtrees, 2026-10-02).
+  // ONLY AN ITEM WITH A UNIQUE NAME HAS ITEMS UNDER IT: a label that several items carry is
+  // nobody's name, and the items whose ancestry names it are under none of them (the owner,
+  // 2026-11-28: every `#todo` item was asked about the items under the label `#todo`, and its
+  // subtree deletion would have taken them)
   function subtreeDescendants(item) {
-    const descendants = item?.label ? items.filter(other => (other.ancestors ?? []).includes(item.label)) : []
+    const descendants = item?.label && item.labelUnique ? items.filter(other => (other.ancestors ?? []).includes(item.label)) : []
     descendants.sort(
       (a, b) => (b.ancestors?.length ?? 0) - (a.ancestors?.length ?? 0) || a.label.localeCompare(b.label)
     )

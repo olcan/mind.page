@@ -6144,6 +6144,86 @@ test('deleting a parent with items under it asks in the app modal, lists them, o
     expect(await page.evaluate(l => window._exists(l), P5Child), 'step 9: child stays after deleting fresh parent').toBe(
       true
     )
+
+    // 10. a label that several items carry is nobody's name: none of them has items under it, though
+    //     an item's ancestry names that label (the owner's todos, which all carry `#todo`). Of three
+    //     such items one is deleted from its editor with no question, and the subtree deletion of
+    //     another takes that one item alone; the third is then the only one of that label, the
+    //     label its name again, and the item under it its own: its deletion asks
+    const SHARED = `${PREFIX}_shared`
+    const made = (texts: string[]) => page.evaluate(texts => texts.map(text => (window._create(text) as any).id as string), texts)
+    // each item by its id as the page holds it now: null once it is gone
+    const held = (ids: string[], label = '') =>
+      page.evaluate(
+        ([ids, label]) =>
+          (ids as string[]).map(id => {
+            const item = (window.__items as any[]).find(i => i.id == id)
+            return item ? { saved: (!item.saving && !!item.savedText && (item.savedId as string)) || null, label: item.label as string, name: item.name as string, unique: !!item.labelUnique, under: (item.ancestors ?? []).includes(label) } : null
+          }),
+        [ids, label] as const
+      )
+    const sharedIds = await made([`${SHARED}\nthe first of three`, `${SHARED}\nthe second of three`, `${SHARED}\nthe third of three`, `${SHARED}/under\nunder the label`])
+    const [firstId, secondId, thirdId, underId] = sharedIds
+    await expect.poll(async () => (await held(sharedIds)).map(i => !!i?.saved), { message: 'step 10: four items saved', timeout: 30_000 }).toEqual([true, true, true, true])
+    const shared = await held(sharedIds, SHARED)
+    for (const each of shared) createdIds.add(each!.saved!)
+    expect(shared.map(i => [i!.label, i!.unique, i!.under]), 'step 10: three items share the label, and a fourth is under it by its ancestry').toEqual([
+      [SHARED, false, false],
+      [SHARED, false, false],
+      [SHARED, false, false],
+      [`${SHARED}/under`, true, true],
+    ])
+    await userSet(page, SHARED, { scroll: true })
+    await blur(page)
+    await page.locator(`#item-${firstId} p`, { hasText: 'the first of three' }).click()
+    const sharedEditor = page.locator(`#textarea-${firstId}`)
+    await expect(sharedEditor, 'step 10: the editor of an item that shares its label').toBeFocused({ timeout: 10_000 })
+    await resetModalOpens()
+    await sharedEditor.press('Control+Backspace')
+    await expect.poll(async () => (await held(sharedIds)).map(i => !!i), { message: 'step 10: that item is deleted from its editor', timeout: 10_000 }).toEqual([false, true, true, true])
+    expect([await modalOpens(), await modal.isVisible()], 'step 10: with no question').toEqual([0, false])
+    expect(await page.evaluate(id => (window._item(id, true) as any).delete_subtree(false) as boolean, secondId), 'step 10: the subtree deletion of another').toBe(true)
+    await expect
+      .poll(async () => (await held(sharedIds)).map(i => i && i.unique), { message: 'step 10: takes that one item alone, and the label is the third item\'s name again', timeout: 10_000 })
+      .toEqual([null, null, true, true])
+    await target(SHARED)
+    await page.keyboard.press('Control+Backspace')
+    await expect(modal, 'step 10: the one item left of that label has the item under it, and its deletion asks').toContainText(`${SHARED} has 1 item under it that would be left behind:`, { timeout: 10_000 })
+    await modal.locator('.button.cancel', { hasText: /^Cancel$/ }).click()
+    await expect(modal, 'step 10: cancelled').toBeHidden({ timeout: 5_000 })
+    expect((await held([thirdId, underId])).map(i => !!i), 'step 10: both are still there').toEqual([true, true])
+
+    // 11. the log label is never a name: when all but one log entry is gone, the last one is still
+    //     named by its id and has nothing under it (the last item of any other label takes the
+    //     label as its name, step 10). The step needs exactly two log entries on the page. One is
+    //     the fixture's own, and nothing of it is deleted: its subtree deletion is asked WITH its
+    //     confirmation, which this row declines and which says what it would have taken. An
+    //     earlier row's log entry can still be on the account (the number row's is, though that
+    //     row's own page saw it go): an entry a test made, known by the `e2e_` of its text, is
+    //     deleted first
+    const logs = () =>
+      page.evaluate(() =>
+        (window.__items as any[]).filter(i => i.label == '#log').map(i => ({ id: i.id as string, fixture: (i.text as string).startsWith('#log This is an example'), made: (i.text as string).includes('e2e_') }))
+      )
+    for (const left of (await logs()).filter(log => log.made)) await page.evaluate(id => void (window._item(id, true) as any).delete(false), left.id)
+    expect((await logs()).map(log => log.fixture), "step 11: one log entry before this step, the fixture's").toEqual([true])
+    const fixtureLogs = (await logs()).map(log => log.id)
+    const [logId, underLogId] = await made(['#log e2e_del_ask a second log entry', '#log/e2e_del_ask_under\nunder the log label'])
+    await expect.poll(async () => (await held([logId, underLogId])).map(i => !!i?.saved), { message: 'step 11: two items saved', timeout: 30_000 }).toEqual([true, true])
+    for (const each of await held([logId, underLogId], '#log')) createdIds.add(each!.saved!)
+    expect((await held([fixtureLogs[0], logId, underLogId], '#log')).map(i => [i!.label, i!.unique, i!.under]), 'step 11: two log entries, and an item under the log label').toEqual([
+      ['#log', false, false],
+      ['#log', false, false],
+      ['#log/e2e_del_ask_under', true, true],
+    ])
+    expect(await page.evaluate(id => (window._item(id, true) as any).delete(false) as boolean, logId), 'step 11: one of the two log entries is deleted').toBe(true)
+    await expect.poll(async () => (await held([logId])).map(i => !!i), { timeout: 10_000 }).toEqual([false])
+    expect((await held([fixtureLogs[0]])).map(i => [i!.unique, i!.name]), 'step 11: the log entry that is left is still named by its id').toEqual([[false, `id:${fixtureLogs[0]}`]])
+    expect(nativeDialogs.splice(0), 'step 11: no browser dialog so far in this row').toEqual([])
+    expect(await page.evaluate(id => (window._item(id, true) as any).delete_subtree(true) as boolean, fixtureLogs[0]), 'step 11: its subtree deletion, declined').toBe(false)
+    expect(nativeDialogs.splice(0), 'step 11: would have taken that one entry, and nothing under the log label').toEqual([`Delete id:${fixtureLogs[0]}?`])
+    expect((await held([fixtureLogs[0], underLogId])).map(i => !!i), 'step 11: nothing was deleted').toEqual([true, true])
+    expect(await page.evaluate(id => (window._item(id, true) as any).delete(false) as boolean, underLogId), 'step 11: the item under the log label is removed again').toBe(true)
   } finally {
     if (origViewport) await page.setViewportSize(origViewport).catch(() => {})
     await page
