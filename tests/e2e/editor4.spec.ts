@@ -3,7 +3,7 @@ import { asUser, mindbox, focusMindbox, savedId, itemText, userSet, visible, cre
 import { firestore, loadAdmin, waitForApp } from './helpers.js'
 
 // the editor suite's last rows, on a lane of their own (playwright.config.ts: `editor4`; cut from
-// editor.spec.ts on 2026-11-21): a change of the document width, a dangling relative tag, a tall item's
+// editor.spec.ts on 2026-11-21): a change of the document width, a tag that names no item, a tall item's
 // caret, focus rings, a label's <style>, an edit through a layout that moves it, and what a reload and a
 // re-ranking add to the history. Serial over the lane's seeded anonymous account, as there: the rows build on
 // each other's items (the dangling-tag row's among them) and on the navigation row's, which the first row
@@ -323,33 +323,38 @@ test('a change of the document width scrolls the item the query names back into 
   for (const doc of ids) await expect.poll(async () => (await firestore().collection('items').doc(doc!).get()).exists, { timeout: 30_000 }).toBe(false)
 })
 
-test('a dangling relative tag neither ranks an item up nor counts as missing; an absolute missing tag still does both', async ({ page }) => {
-  // the owner's report (2026-10-04): a chat child carrying `#//why_each_row`, a sibling no item has, kept
-  // surfacing at the top of the list, as if its time were updated: the dangling tag sat in missingTags,
+test("a tag that names no item ranks its item up and marks it red where the owner's own text names it, relative or absolute; where only an agent's reply names it, it is dangling and does neither", async ({ page }) => {
+  // the owner's report (2026-10-04): a chat child whose reply carried `#//why_each_row`, a sibling no item
+  // has, kept surfacing at the top of the list, as if its time were updated: the tag sat in missingTags,
   // which ranks items by their count just before the time and gives them show-more prominence. The split
-  // (index.svelte updateMissingTags): a resolved tag no item carries is DANGLING when every occurrence is
-  // a relative token (danglingTags: the faded mark and nothing else) and MISSING when an absolute token
-  // names it (missingTags: the red mark, the error border, the rank)
+  // (index.svelte updateMissingTags) is by WHO WROTE THE TOKEN since 2026-11-28 (the owner: a missing
+  // `#/child` of their own text should be as a missing `#item`; until then every relative token was
+  // dangling by its form): a resolved tag no item carries is DANGLING when only an agent's inert section
+  // names it (danglingTags: the faded mark and nothing else) and MISSING when the owner's own text names
+  // it, by a relative token or an absolute one (missingTags: the red mark, the error border, the rank)
   await loadAdmin(page)
   const create = async (text: string, name: string) => {
     await page.evaluate(t => void window._create(t), text)
     await expect.poll(() => savedId(page, name), { timeout: 30_000 }).toBeTruthy()
   }
-  await create('#e2e_rank_c absolute #e2e_missing_rank', '#e2e_rank_c') // the oldest of the three: a missing absolute tag
-  await create('#e2e_rank_a sibling #//nowhere_rank and #///nope', '#e2e_rank_a') // older than b: a dangling relative tag (a root's sibling: `#nowhere_rank`) and a token no label resolves
+  await create("#e2e_rankdefs the chat delimiters, as values\n```js\nconst user = ''\nconst agent = (...args) => ''\n```", '#e2e_rankdefs')
+  await create('#e2e_rank_c absolute #e2e_missing_rank', '#e2e_rank_c') // the oldest of the four: a missing absolute tag
+  await create('#e2e_rank_d sibling #//nowhere_rank_d and #///nope and [a link](#///nolink)', '#e2e_rank_d') // the owner's own relative tag that names no item (a root's sibling: `#nowhere_rank_d`), and two tokens no label resolves, one of them a link's
+  await create("#e2e_rank_a #_e2e_rankdefs chat\n<<user>> q\n<<agent('vault/default · run ab12cd34 · 1s')>>\n<!--inert-->\nsee #//nowhere_rank\n<!--/inert-->", '#e2e_rank_a') // older than b: an agent's reply names a sibling no item has
   await create('#e2e_rank_b plain', '#e2e_rank_b') // the newest, nothing missing
   const state = (name: string) =>
     page.evaluate(name => {
       const item = ((window as any).__items as any[]).find(item => item.label == name)!
       return { missing: item.missingTags, dangling: item.danglingTags }
     }, name)
-  await expect.poll(() => state('#e2e_rank_a'), { message: 'a: dangling, not missing' }).toEqual({ missing: [], dangling: ['#nowhere_rank'] })
+  await expect.poll(() => state('#e2e_rank_a'), { message: "a: an agent's token, dangling, not missing" }).toEqual({ missing: [], dangling: ['#nowhere_rank'] })
+  await expect.poll(() => state('#e2e_rank_d'), { message: "d: the owner's relative token, missing" }).toEqual({ missing: ['#nowhere_rank_d'], dangling: [] })
   expect(await state('#e2e_rank_c'), 'c: missing').toEqual({ missing: ['#e2e_missing_rank'], dangling: [] })
   expect(await state('#e2e_rank_b')).toEqual({ missing: [], dangling: [] })
-  // the shown order: the missing one first (promoted over newer items), then by time, b before a (the old
-  // state promoted a too, above c by time). The newest items sit behind the show-more cut while prominent
-  // items fill it (c is pulled in by its prominence): expand until all three show
-  const names = ['#e2e_rank_c', '#e2e_rank_b', '#e2e_rank_a']
+  // the shown order: the missing ones first (promoted over newer items), then by time, b before a. The
+  // newest items sit behind the show-more cut while prominent items fill it (c and d are pulled in by
+  // their prominence): expand until all four show
+  const names = ['#e2e_rank_c', '#e2e_rank_d', '#e2e_rank_b', '#e2e_rank_a']
   const showAll = async () => {
     for (let i = 0; i < 4; i++) {
       const shown = await visible(page)
@@ -360,27 +365,35 @@ test('a dangling relative tag neither ranks an item up nor counts as missing; an
   }
   const order = await showAll()
   const at = (name: string) => order.indexOf(name)
-  expect(names.every(n => at(n) >= 0), `all three shown: ${order.join(' ')}`).toBe(true)
-  expect(at('#e2e_rank_c'), 'the missing tag promotes c').toBeLessThan(at('#e2e_rank_b'))
-  expect(at('#e2e_rank_b'), 'the dangling tag does not promote a over the newer b').toBeLessThan(at('#e2e_rank_a'))
-  // the marks and borders: a's faded dangling marks with the tokens as written (the sibling resolved by the
-  // shared resolver to `#nowhere_rank`, as the item's tags are, not to a child of a; the unresolvable `#///nope`
-  // dangling too) and no error border; c's red missing mark with the border
+  expect(names.every(n => at(n) >= 0), `all four shown: ${order.join(' ')}`).toBe(true)
+  expect(at('#e2e_rank_c'), 'the missing absolute tag promotes c').toBeLessThan(at('#e2e_rank_b'))
+  expect(at('#e2e_rank_d'), "the owner's missing relative tag promotes d").toBeLessThan(at('#e2e_rank_b'))
+  expect(at('#e2e_rank_b'), "the agent's dangling tag does not promote a over the newer b").toBeLessThan(at('#e2e_rank_a'))
+  // the marks and borders: a's reply shows the faded dangling mark with the token as written (the sibling
+  // resolved by the shared resolver to `#nowhere_rank`, as the item's tags are, not to a child of a) and
+  // no error border; d's own relative token is a red missing mark with the border, beside the tokens no
+  // label resolves, plain and a link's, which stay dangling (there is nothing to go to); c's red missing
+  // mark with the border
   const marks = (name: string) =>
     page.evaluate(name => {
       const elem = window._item(name, true)!.elem!
       return {
-        marks: [...elem.querySelectorAll('.content mark:not(.label)')].map(m => [m.textContent, m.className]),
+        marks: [...elem.querySelectorAll('.content mark:not(.label, .hidden)')].map(m => [m.textContent, m.className]),
         error: !!elem.querySelector('.container.error'),
       }
     }, name)
-  await expect.poll(() => marks('#e2e_rank_a'), { message: "a's marks" }).toEqual({ marks: [['#//nowhere_rank', 'dangling'], ['#///nope', 'dangling']], error: false })
+  await expect.poll(() => marks('#e2e_rank_a'), { message: "a's marks" }).toEqual({ marks: [['#//nowhere_rank', 'dangling']], error: false })
+  await expect.poll(() => marks('#e2e_rank_d'), { message: "d's marks" }).toEqual({ marks: [['nowhere_rank_d', 'missing'], ['#///nope', 'dangling'], ['a link', 'link dangling']], error: true })
   await expect.poll(() => marks('#e2e_rank_c'), { message: "c's marks" }).toEqual({ marks: [['e2e_missing_rank', 'missing']], error: true })
-  // once a sibling named #nowhere_rank exists, a's tag is carried: the mark goes live, nothing dangling
+  // once siblings of those names exist, the tags are carried: the marks go live, nothing dangling or
+  // missing, and d's border is gone (its unresolvable token is no error)
   await create('#nowhere_rank now here', '#nowhere_rank')
+  await create('#nowhere_rank_d now here', '#nowhere_rank_d')
   await expect.poll(() => state('#e2e_rank_a')).toEqual({ missing: [], dangling: [] })
-  await showAll() // the layout re-ran: a may sit behind the cut again
-  await expect.poll(() => marks('#e2e_rank_a').then(m => m.marks)).toEqual([['nowhere_rank', ''], ['#///nope', 'dangling']])
+  await expect.poll(() => state('#e2e_rank_d')).toEqual({ missing: [], dangling: [] })
+  await showAll() // the layout re-ran: a and d may sit behind the cut again
+  await expect.poll(() => marks('#e2e_rank_a').then(m => m.marks)).toEqual([['nowhere_rank', '']])
+  await expect.poll(() => marks('#e2e_rank_d')).toEqual({ marks: [['nowhere_rank_d', ''], ['#///nope', 'dangling'], ['a link', 'link dangling']], error: false })
 })
 
 test("ctrl+arrows in a tall item bring the caret's edge into view", async ({ page }) => {

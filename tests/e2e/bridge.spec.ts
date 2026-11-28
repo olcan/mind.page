@@ -666,6 +666,129 @@ test('Down takes an immediate integer child, not one a parent tag moved deeper i
   }
 })
 
+test("a child tag that names no item: an agent's is quiet and the arrows pass over it; the owner's own is a missing tag that the arrows walk and a click targets, and Shift+Enter then makes the child", async ({ page }) => {
+  // the owner's todo and chat (2026-11-28): "missing `#/child` tag breaks arrow navigation to other
+  // existing children", and of a missing `#/child` beside a missing `#item`: it "does not seem to
+  // handle clicks as `#item` does, which allows missing tags/items to be navigated/targeted and then
+  // quickly created with shift+enter". Since 2026-10-03 every visible relative tag that names no
+  // item was drawn dangling (as written, faded, taking no click), whoever wrote it, and the arrows
+  // still counted it: FIRST among the child tags it took Down's click and nothing happened, so no
+  // child was reached by the keys. Now WHO WROTE IT decides: in an agent's reply it stays dangling,
+  // and the arrows pass over it; in the owner's own text it is a missing tag, as an absolute one is
+  await loadAdmin(page)
+  const query = () => page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value)
+  const inert = (body: string) => `<!--inert-->\n${body}\n<!--/inert-->`
+  const [DEFS, REPLY, OWN, DEEP, ELSEWHERE] = ['#e2e_dndefs', '#e2e_dn1', '#e2e_dn2', '#e2e_dn3', '#e2e_dn4']
+  await page.evaluate(text => void window._create(text), `${DEFS} the chat delimiters, as values\n\`\`\`js\nconst user = ''\nconst agent = (...args) => ''\n\`\`\``)
+  for (const P of [REPLY, OWN]) for (const name of ['a', 'b']) await page.evaluate(text => void window._create(text), `${P}/${name} child ${name}`)
+  await page.evaluate(text => void window._create(text), `${REPLY} #_e2e_dndefs chat\n<<user>> q\n<<agent('vault/default · run ab12cd34 · 1s')>>\n${inert('see #/gone then #/a and #/b')}`)
+  await page.evaluate(text => void window._create(text), `${OWN}\n- #/gone\n- #/a\n- #/b`)
+  // (and a missing NESTED reference: neither `#e2e_dn3/absent` nor its leaf exists)
+  await page.evaluate(text => void window._create(text), `${DEEP}/live child live`)
+  await page.evaluate(text => void window._create(text), `${DEEP}\n- #/absent/leaf\n- #/live`)
+  // (and an item that is NOT above a missing name mentions it, written in full)
+  await page.evaluate(text => void window._create(text), `${ELSEWHERE} elsewhere, see ${OWN}/nope`)
+  // the tags written in an item's content, in their order (not its label, a hidden tag or a drawn
+  // child tag, nor the tags of its dependencies' line), each with its state, and whether the item
+  // carries the error border
+  const drawn = (label: string) =>
+    page.evaluate(label => {
+      const elem = window._item(label, true)?.elem
+      return {
+        tags: [...(elem?.querySelectorAll('.content mark:not(.label, .hidden, .child-tag)') ?? [])].map(m => [m.getAttribute('data-tag') ?? m.getAttribute('title'), ['dangling', 'missing'].filter(c => m.classList.contains(c)).join(' ')]),
+        error: !!elem?.querySelector('.container.error'),
+      }
+    }, label)
+  // the page has caught up with the box: the named item is the target, or, for a name that no
+  // item carries, its tag is the selected one in a shown item (a key pressed before that can find
+  // no context yet and do nothing, as one pressed before an item is the target can)
+  const caught = (name: string) =>
+    expect
+      .poll(
+        () =>
+          page.evaluate(name => {
+            const shown = (selector: string) => [...document.querySelectorAll(`.column:not(.hidden) .container${selector}`)].some(mark => (mark.getAttribute('title') ?? '').toLowerCase() == name)
+            return window._exists(name) ? shown('.target mark.label') : shown(' mark.selected:not(.label)')
+          }, name.trim()),
+        { timeout: 15_000 },
+      )
+      .toBe(true)
+  const from = async (label: string) => {
+    await page.evaluate(label => (window as any).MindBox.set(label, { scroll: true }), label)
+    await expect.poll(query).toMatch(new RegExp(`^${label} ?$`))
+    await caught(label)
+    await page.evaluate(() => (document.activeElement as HTMLElement)?.blur?.())
+  }
+  const press = async (key: string, lands: string, why: string) => {
+    await page.keyboard.press(key)
+    await expect.poll(query, { message: why }).toBe(lands)
+    await caught(lands)
+  }
+
+  // an agent's reply: the missing child's tag, FIRST in the frame, is dangling and no error; Down
+  // enters the first child that exists, and Right and Left go round the two that exist
+  await from(REPLY)
+  await expect.poll(() => drawn(REPLY), { timeout: 20_000 }).toEqual({ tags: [[`${REPLY}/gone`, 'dangling'], [`${REPLY}/a`, ''], [`${REPLY}/b`, '']], error: false })
+  await press('ArrowDown', `${REPLY}/a `, 'Down passes over the dangling tag and enters the first child that exists')
+  await press('ArrowRight', `${REPLY}/b `, 'Right goes to the other child that exists')
+  await press('ArrowRight', `${REPLY}/a `, 'and round again, never to the missing name')
+  await press('ArrowLeft', `${REPLY}/b `, 'Left likewise')
+
+  // the owner's own list: the same tag is a missing one (the error border with it); the arrows
+  // walk onto its name as onto any child's, and Up returns from it
+  await from(OWN)
+  await expect.poll(() => drawn(OWN), { timeout: 20_000 }).toEqual({ tags: [[`${OWN}/gone`, 'missing'], [`${OWN}/a`, ''], [`${OWN}/b`, '']], error: true })
+  await press('ArrowDown', `${OWN}/gone `, 'Down goes to the first child tag, the missing one')
+  await press('ArrowRight', `${OWN}/a `, 'Right goes on to the next child from a name no item carries')
+  await press('ArrowRight', `${OWN}/b `, 'and to the next')
+  await press('ArrowRight', `${OWN}/gone `, 'and round to the missing one again')
+  // the page of a name that no item carries shows the items that name it, unfolded: the first Up
+  // folds them again, as Up does wherever something is unfolded, and the second goes to the parent
+  // (until 2026-11-28 it failed there: the app looked up the item it was leaving)
+  await page.keyboard.press('ArrowUp')
+  await expect.poll(async () => [await page.locator('.toggle.hide').count(), await query()], { message: 'the first Up folds what the missing name had unfolded' }).toEqual([0, `${OWN}/gone `])
+  await press('ArrowUp', `${OWN} `, 'the second Up returns to the parent from a name no item carries')
+
+  // a missing NESTED reference (the code review of 2026-11-28): Down takes any tree descendant, so
+  // it lands on `#e2e_dn3/absent/leaf`, whose parent by name does not exist either. The context of a
+  // name that no item carries is the shown item that LISTS it: from the missing name Right reaches
+  // the child that exists, and Up, once it has folded what that page had unfolded, returns to the
+  // listing item (before, Right stayed and Up cleared the box)
+  await from(DEEP)
+  await expect.poll(() => drawn(DEEP), { timeout: 20_000 }).toEqual({ tags: [[`${DEEP}/absent/leaf`, 'missing'], [`${DEEP}/live`, '']], error: true })
+  await press('ArrowDown', `${DEEP}/absent/leaf `, 'Down goes to the first child tag, a nested name that no item carries')
+  await press('ArrowRight', `${DEEP}/live `, 'from the missing nested name Right reaches the child that exists')
+  await press('ArrowLeft', `${DEEP}/absent/leaf `, 'and Left returns to the missing nested name')
+  await page.keyboard.press('ArrowUp')
+  await expect.poll(async () => [await page.locator('.toggle.hide').count(), await query()], { message: 'the first Up folds what the missing nested name had unfolded' }).toEqual([0, `${DEEP}/absent/leaf `])
+  await press('ArrowUp', `${DEEP} `, 'the second Up returns to the item that lists the missing nested name')
+
+  // an item that mentions a missing name without being above it is no context for it: from that
+  // name Up goes to the name's parent, as the tree has it, not to the item that mentioned it. (The
+  // tag takes the arrows' own press here, which keeps its item's time. A plain click touches the
+  // item, the page ranks again a moment later, and that undoes a fold made in between, so an Up
+  // pressed right after a click only folds again: in the full gate of 2026-11-28 the fold stood
+  // for 30 ms)
+  await from(ELSEWHERE)
+  await page.evaluate(() => void document.querySelector('.column:not(.hidden) .container.target mark.missing')!.dispatchEvent(new MouseEvent('mousedown', { altKey: true })))
+  await expect.poll(query, { message: 'the press on the missing tag written in full targets its name' }).toBe(`${OWN}/nope `)
+  await caught(`${OWN}/nope `)
+  await page.keyboard.press('ArrowUp')
+  await expect.poll(async () => [await page.locator('.toggle.hide').count(), await query()], { message: 'the first Up folds what the missing name had unfolded' }).toEqual([0, `${OWN}/nope `])
+  await press('ArrowUp', `${OWN} `, "the second Up goes to the name's parent, not to the item elsewhere that mentioned it")
+
+  // back at the owner's own list: a click on the missing tag targets it, and Shift+Enter in the
+  // box makes the child: its tag is then an ordinary one and the error border is gone. (LAST in
+  // the row: the new item opens in its editor, which then holds the keys)
+  await from(OWN)
+  await page.locator('.container.target mark.missing').click()
+  await expect.poll(query, { message: 'a click on the missing relative tag targets its name' }).toBe(`${OWN}/gone `)
+  await focusMindbox(page)
+  await page.keyboard.press('Shift+Enter')
+  await expect.poll(() => page.evaluate(label => window._exists(label), `${OWN}/gone`), { message: 'Shift+Enter makes the child' }).toBe(true)
+  await expect.poll(() => drawn(OWN), { timeout: 20_000 }).toEqual({ tags: [[`${OWN}/gone`, ''], [`${OWN}/a`, ''], [`${OWN}/b`, '']], error: false })
+})
+
 test('parents draw their direct tree children as real tag marks: order, placement, no repetition, path highlight, arrows, click, live remote updates, and shown-only', async ({ page, browser }) => {
   await loadAdmin(page)
   const P = '#e2e_ct'
@@ -1076,7 +1199,8 @@ test('parents draw their direct tree children as real tag marks: order, placemen
     // duplicate parent label suppresses drawn children on both copies; resolve each record by id
     // through window._item (raw __items entries have no .elem getter), require both rendered containers,
     // and check ArrowRight from a child while the parent label is duplicated
-    await page.evaluate(text => void window._create(text), `${P} #_pin duplicate parent`)
+    // (the copy lists two names that no item carries and one that exists, for the missing names below)
+    await page.evaluate(text => void window._create(text), `${P} #_pin duplicate parent\n- #/nokid\n- #/b\n- #/a/gone`)
     await setQuery(P)
     await expect
       .poll(
@@ -1106,6 +1230,30 @@ test('parents draw their direct tree children as real tag marks: order, placemen
     await page.keyboard.press('ArrowRight')
     await page.waitForTimeout(200)
     expect((await query()).trim(), 'duplicated parent provides no nesting context for ArrowRight').toBe(`${P}/2`)
+    // NOR FOR A NAME THAT NO ITEM CARRIES (the code review of 2026-11-28, round 1): the copy that
+    // lists the missing `#e2e_ct/nokid` is one of two items of its name, so it is no context and
+    // Right stays (a first cut walked that copy's list, on to `#e2e_ct/b`); and from the missing
+    // `#e2e_ct/a/gone`, which the same copy lists, Up goes to `#e2e_ct/a`, the name's parent,
+    // whose name is its alone, not to the ambiguous `#e2e_ct` (Up first folds a hide toggle where
+    // one stands, so it is pressed until the box changes, three times at most)
+    const listed = (name: string) =>
+      expect
+        .poll(() => page.evaluate(name => [...document.querySelectorAll('.column:not(.hidden) .container mark.selected:not(.label)')].some(mark => (mark.getAttribute('title') ?? '').toLowerCase() == name), name), { message: `the page shows ${name} selected in the item that lists it` })
+        .toBe(true)
+    await setQuery(`${P}/nokid`)
+    await listed(`${P}/nokid`)
+    await blur()
+    await page.keyboard.press('ArrowRight')
+    await page.waitForTimeout(200)
+    expect((await query()).trim(), 'a duplicated parent is no context for a missing name either: Right stays').toBe(`${P}/nokid`)
+    await setQuery(`${P}/a/gone`)
+    await listed(`${P}/a/gone`)
+    for (let presses = 0; presses < 3 && (await query()).trim() == `${P}/a/gone`; presses++) {
+      await blur()
+      await page.keyboard.press('ArrowUp')
+      await page.waitForTimeout(300)
+    }
+    expect((await query()).trim(), 'from a missing name under a duplicated ancestor Up goes to its parent, whose name is its alone').toBe(`${P}/a`)
     const dupId = await page.evaluate(
       label => (window as any).__items.find((i: any) => i.label == label && i.text.includes('duplicate'))!.id,
       P,
@@ -1612,6 +1760,23 @@ test("a reply's child tags are the item's tags: marks in the frame, navigation, 
     )
   await expect.poll(() => lists(CHAT), { message: 'the mixed case: beta missing, zed dangling' }).toEqual({ missing: ['#e2e_cc/beta'], dangling: ['#e2e_cc/zed'] })
   expect(await absoluteMark(), "the owner's absolute mark").toEqual([[['missing'], '#e2e_cc/beta']])
+  // the same with the owner's token written RELATIVE (the code review of 2026-11-28): the item's own
+  // text and its reply both name a child no item carries as `#/nokid`. It is ONE missing name (the
+  // ranking counts them: the two spellings were deduplicated before the owner's was resolved, and the
+  // name stood twice), the owner's mark red and the reply's dangling
+  const BOTH = `${CHAT}/both`
+  await page.evaluate(text => void window._create(text), `${BOTH} own #/nokid\n<<user>> q\n<<agent('vault/default · run ab12cd34 · 1s')>>\n${inert('reply #/nokid')}`)
+  await expect.poll(() => page.evaluate(n => window._item(n, true)?.saved_id ?? null, BOTH), { timeout: 30_000 }).toBeTruthy()
+  await expect.poll(() => lists(BOTH), { message: "the owner's relative token and the reply's: one missing name, none dangling" }).toEqual({ missing: [`${BOTH}/nokid`], dangling: [] })
+  await page.evaluate(label => (window as any).MindBox.set(label, { scroll: true }), BOTH)
+  await expect
+    .poll(
+      () => page.evaluate(n => [...(window._item(n, true)?.elem?.querySelectorAll('.content mark:not(.label, .hidden, .child-tag)') ?? [])].map(m => [!!m.closest('.vault-result'), ['dangling', 'missing'].filter(c => m.classList.contains(c)).join(' ')]), BOTH),
+      { timeout: 15_000, message: "the owner's mark is missing, the reply's dangling" },
+    )
+    .toEqual([[false, 'missing'], [true, 'dangling']])
+  await page.evaluate(() => void (location.hash = '#e2e_cc'))
+  await expect.poll(() => marks().then(m => m.length), { timeout: 15_000 }).toBe(4)
   const chat = (await facts(CHAT))!
   const alpha = (await facts(`${CHAT}/alpha`))!
   expect(chat.tags, "the child tags are the item's; nothing from code, a link target or an unbounded token").toEqual(['#e2e_cc', '#e2e_cc/alpha', '#e2e_cc/beta', '#e2e_cc/zed'])
@@ -1651,9 +1816,10 @@ test("a reply's child tags are the item's tags: marks in the frame, navigation, 
   expect(await mindbox(page).inputValue(), 'a click on the dangling mark changes nothing').toMatch(/^#e2e_cc\/gamma ?$/)
   expect(await blocks(gammaElem), "nor does it toggle the block around the reply: the block is as it was").toEqual([[false, true]])
   expect(await page.evaluate(id => !!document.querySelector(`[id="${id}"] textarea, .container.editing`), gammaElem), 'no editor either').toBe(false)
-  // the same in OWNER-typed bodies (no frame, no macros): a relative tag no item carries is a dangling
-  // mark with the token as written and no handler, and the item has no error border; an absolute tag no
-  // item carries stays a missing mark with the error border
+  // NOT the same in OWNER-typed bodies (no frame, no macros; the owner, 2026-11-28): a relative tag no
+  // item carries is a MISSING mark there, as an absolute one is: the child's name as any relative tag
+  // shows it, the handlers of a mark that takes a click, and the error border on the item (from
+  // 2026-10-03 until then it was dangling by its form alone, as in a frame)
   await page.evaluate(text => void window._create(text), `${CHAT}/plain\nplain #//nowhere`)
   await page.evaluate(text => void window._create(text), `${CHAT}/plain_abs\nplain #e2e_nowhere_abs`)
   await expect.poll(() => page.evaluate(n => window._item(n, true)?.saved_id ?? null, `${CHAT}/plain_abs`), { timeout: 30_000 }).toBeTruthy()
@@ -1668,24 +1834,29 @@ test("a reply's child tags are the item's tags: marks in the frame, navigation, 
       )
     }, label)
   await page.evaluate(label => (window as any).MindBox.set(label, { scroll: true }), `${CHAT}/plain`)
-  await expect.poll(() => plainMarks(`${CHAT}/plain`), { timeout: 15_000 }).toEqual({ marks: [['#//nowhere', 'dangling', false, '#e2e_cc/nowhere']], error: false })
+  await expect.poll(() => plainMarks(`${CHAT}/plain`), { timeout: 15_000 }).toEqual({ marks: [['nowhere', 'missing', true, '#e2e_cc/nowhere']], error: true })
   await page.evaluate(label => (window as any).MindBox.set(label, { scroll: true }), `${CHAT}/plain_abs`)
   await expect.poll(() => plainMarks(`${CHAT}/plain_abs`), { timeout: 15_000 }).toEqual({ marks: [['e2e_nowhere_abs', 'missing', true, '#e2e_nowhere_abs']], error: true })
   // HIDDEN relative tags are dependencies and keep their missing diagnostic (review 0 B2): one absent,
-  // one whose label two items carry; both `missing hidden`, never dangling, the error border on
-  for (const text of [`${CHAT}/dup one`, `${CHAT}/dup two`, `${CHAT}/hid\nhidden deps #_//gone #_//dup`]) await page.evaluate(t => void window._create(t), text)
+  // one whose label two items carry; both `missing hidden`, never dangling, the error border on.
+  // AND A NAME THAT THE TEXT ALSO SHOWS IS ONE MISSING NAME (the code review of 2026-11-28, round 1,
+  // as the `#util` item's `#/core` beside `#_/core`): the absent one is written visibly too, its
+  // mark is `missing`, and the item's list holds each name once (the ranking counts the list)
+  for (const text of [`${CHAT}/dup one`, `${CHAT}/dup two`, `${CHAT}/hid\nhidden deps #_//gone #_//dup and shown #//gone`]) await page.evaluate(t => void window._create(t), text)
   await expect.poll(() => page.evaluate(n => window._item(n, true)?.saved_id ?? null, `${CHAT}/hid`), { timeout: 30_000 }).toBeTruthy()
   await page.evaluate(label => (window as any).MindBox.set(label, { scroll: true }), `${CHAT}/hid`)
   await expect.poll(() => plainMarks(`${CHAT}/hid`), { timeout: 15_000 }).toEqual({
     marks: [
       ['gone', 'missing hidden', true, '#e2e_cc/gone'],
       ['dup', 'missing hidden', true, '#e2e_cc/dup'],
+      ['gone', 'missing', true, '#e2e_cc/gone'],
     ],
     error: true,
   })
+  expect(await lists(`${CHAT}/hid`), 'a missing name that is shown and also a hidden dependency is in the list once').toEqual({ missing: ['#e2e_cc/dup', '#e2e_cc/gone'], dangling: [] })
   // the LINK emitter on its own: an owner body's link destinations are item tags too (the tag parser
-  // reads the whole text, `#//lost` inside `[..](#//lost)` included), so the link mark is `link dangling`
-  // with the label markup kept and no handler, like the plain mark beside it; a live one stays a handled
+  // reads the whole text, `#//lost` inside `[..](#//lost)` included), so the link mark is `link missing`
+  // with the label markup kept and its handlers, like the plain mark beside it; a live one is a handled
   // `link`. (Its own name: the hidden row above carries `gone` as a dependency, which made a first
   // cut's link live under the other-carrier rule)
   await page.evaluate(t => void window._create(t), `${CHAT}/plain_link\n#//lost [**see** here](#//lost) and [go](#//alpha)`)
@@ -1701,8 +1872,8 @@ test("a reply's child tags are the item's tags: marks in the frame, navigation, 
       { timeout: 15_000 }
     )
     .toEqual([
-      ['#//lost', 'dangling', false, '#e2e_cc/lost'],
-      ['<strong>see</strong> here', 'link dangling', false, '#e2e_cc/lost'],
+      ['lost', 'missing', true, '#e2e_cc/lost'],
+      ['<strong>see</strong> here', 'link missing', true, '#e2e_cc/lost'],
       ['go', 'link', true, '#e2e_cc/alpha'],
     ])
   await page.evaluate(() => void (location.hash = '#e2e_cc'))

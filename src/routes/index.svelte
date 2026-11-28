@@ -5233,6 +5233,34 @@
   }
   // the labels of the items whose tag parent the label's unique item is, in label order: the tree's
   // children beyond the nested ones
+  // THE SHOWN ITEM ABOVE A NAME NO ITEM CARRIES THAT LISTS IT, for the arrows (the code review of
+  // 2026-11-28): among the name's levels in the tree, the items whose label is theirs alone, that
+  // stand in a shown column and hold a walkable mark of that name; the most recently touched one
+  // where several do (by recency, as for a target that exists: it need not be the list the reader
+  // just left, since the arrows keep an item's time). The box can name such a tag (a missing tag
+  // takes a click, and Down walks onto one), and its parent by name need not exist either: `#p`
+  // listing `#/absent/leaf` puts the box on `#p/absent/leaf`, where the parent by name, `#p/absent`,
+  // is no item. The item that shows the tag is then the context: Right and Left go round ITS tags,
+  // and Up returns to it.
+  // - A LEVEL THAT TWO ITEMS CARRY IS NO CONTEXT, as for a target that exists (the route keeps
+  //   contexts to unique labels): Up would land on the ambiguous name, and Right would walk one
+  //   copy's list.
+  // - An item elsewhere that only mentions the name is none either: it is not above it.
+  // - Each candidate's OWN container is read (an item's text can hold a `.container` of its own
+  //   around a list), and the mark is found by its name, not by its selected class: the page marks
+  //   the tag selected a moment after the box names it, and a key can come before that.
+  function listingContainer(label: string): Element | null {
+    const named = (mark: Element) => ((mark as HTMLElement).title ?? '').toLowerCase() == label && isMarkWalkable(mark)
+    const listers = labelLevels(label)
+      .filter(level => idsFromLabel.get(level)?.length == 1)
+      .map(level => _item(level))
+      .filter(above => {
+        const container = above.elem?.querySelector('.container')
+        return !!container?.closest('.column:not(.hidden)') && Array.from(container.querySelectorAll('mark:not(.hidden,.label,.repeated,.deps-and-dependents *)')).some(named)
+      })
+    return _.maxBy(listers, above => item(above.id).time)?.elem.querySelector('.container') ?? null
+  }
+
   function tagChildLabels(label: string): string[] {
     const ids = idsFromLabel.get(label)
     if (ids?.length != 1) return []
@@ -5296,21 +5324,34 @@
     return resolveRelativeTag(label, tag)
   }
 
-  // the item's tags no other item carries, split by the token's form (the owner, 2026-10-04, after a chat
-  // child carrying `#//why_each_row`, a sibling no item has, kept surfacing at the top of the list): a
-  // visible tag every occurrence of which is a RELATIVE token (`#/x`, `#//x`, `#///x`, an inert body's
-  // child tags included; item.tagsRelative, resolved) is DANGLING, which only renders the faded dead mark
-  // (Item.svelte, inert_markdown.ts); a visible tag an absolute token names is MISSING (the red mark, the
-  // error border, the ranking's and the show-more cut's prominence); a hidden tag is a dependency and is
+  // the item's tags no other item carries, split by WHO WROTE THE TOKEN. A visible tag that only an
+  // agent's inert section names (its child tags, relative by construction; item.tagsInertOnly, resolved)
+  // is DANGLING, which only renders the faded dead mark (inert_markdown.ts): the owner, 2026-10-03 and
+  // 10-04, after a chat child whose reply carried `#//why_each_row`, a sibling no item has, drew an error
+  // on an item they had not written and kept surfacing at the top of the list. A visible tag that the
+  // owner's OWN text names, by an absolute token or a relative one (`#/x`, `#//x`, `#///x`), is MISSING:
+  // the red mark, the error border, the ranking's and the show-more cut's prominence, and a click that
+  // targets it so that Shift+Enter makes the item (the owner, 2026-11-28: until then a relative token of
+  // theirs was dangling too, by its form alone, and took no click). A hidden tag is a dependency and is
   // missing when not a unique label; a "special" tag toggles a feature and is neither. tagCounts include
   // prefix tags, deduplicated at item level
   function updateMissingTags(item) {
     const missing = t => t != item.label && !isSpecialTag(t) && (tagCounts.get(t) || 0) <= 1
-    const relative = new Set<string>(item.tagsRelative ?? [])
-    item.danglingTags = item.tagsVisible.filter(t => relative.has(t) && missing(t))
-    item.missingTags = item.tagsVisible
-      .filter(t => !relative.has(t) && missing(t))
-      .concat(item.tagsHidden.filter(t => t != item.label && !isSpecialTag(t) && idsFromLabel.get(t)?.length != 1))
+    const inertOnly = new Set<string>(item.tagsInertOnly ?? [])
+    const visible = item.tagsVisible as string[]
+    item.danglingTags = visible.filter(t => inertOnly.has(t) && missing(t))
+    // EACH MISSING NAME ONCE, since the ranking counts missingTags. tagsVisible can hold one twice
+    // (the owner's `#/x` and a reply's `#/x` are deduplicated by their spellings before the
+    // owner's is resolved), which doubled the weight of a missing tag that a reply repeated; and
+    // a name can be in both parts, shown in the text and carried as a hidden dependency (`#/x`
+    // beside `#_/x`, as the `#util` item's `core`). the hidden part keeps its own test: a
+    // dependency is missing where no item, or more than one, has that label. (danglingTags is
+    // read as a set, and counts for nothing: it is left as it comes)
+    item.missingTags = _.uniq(
+      visible
+        .filter(t => !inertOnly.has(t) && missing(t))
+        .concat(item.tagsHidden.filter(t => t != item.label && !isSpecialTag(t) && idsFromLabel.get(t)?.length != 1))
+    )
   }
 
   function resolveTags(label, tags) {
@@ -5398,7 +5439,7 @@
       'tagsExpanded',
       'missingTags',
       'danglingTags',
-      'tagsRelative',
+      'tagsInertOnly',
       'text',
     ])
     // derive expanded search text from the expanded scan's CASE-PRESERVING grammar
@@ -5526,9 +5567,9 @@
     const expandedPass = item.inertBodies !== undefined
     if (!expandedPass) item.childTagMarkers = childTagRegions(item.vaultScan)
     // the visible tokens as the owner wrote them, captured BEFORE an inert body's resolved child tags join
-    // tagsVisible: the relative ones resolve into item.tagsRelative below, the absolute ones keep a tag out
-    // of it (review 0 B1: captured after the join, an absolute `#chat/gone` in the owner's text was
-    // subtracted away by the reply's `#/gone`)
+    // tagsVisible: a tag one of them names, relative or absolute, is kept out of item.tagsInertOnly below
+    // (review 0 B1 of 2026-10-04: captured after the join, an absolute `#chat/gone` in the owner's text
+    // was subtracted away by the reply's `#/gone`)
     const relativeTokens = item.tagsVisible.filter(t => t.startsWith('#/'))
     const absoluteTokens = item.tagsVisible.filter(t => !t.startsWith('#/'))
     let resolvedChildTags: string[] = [] // all relative by construction (see updateMissingTags)
@@ -5563,12 +5604,9 @@
       item.tagsAlt = resolveTags(item.label, item.tagsAlt)
       item.tagsHiddenAlt = resolveTags(item.label, item.tagsHiddenAlt)
     }
-    // the visible tags named by relative tokens only (the owner's and an inert body's), resolved like the
-    // rest above; an absolute token naming the same tag keeps it out (updateMissingTags)
-    item.tagsRelative = _.difference(
-      _.uniq(resolvedChildTags.concat(item.label ? resolveTags(item.label, relativeTokens) : [])),
-      absoluteTokens
-    )
+    // the visible tags that only an inert body's child tags name, resolved like the rest above: a token
+    // of the owner's own text naming the same tag, absolute or relative, keeps it out (updateMissingTags)
+    item.tagsInertOnly = _.difference(resolvedChildTags, absoluteTokens, item.label ? resolveTags(item.label, relativeTokens) : [])
     if (item.label != prevLabel) {
       item.labelUnique = false
       if (prevLabel) {
@@ -12549,7 +12587,10 @@
       if (!lastContext && editorText.trim().match(/^#[^#\s]+$/)) {
         const targetLabel = editorText.trim().toLowerCase()
         const parentLabel = parentLabelOf(targetLabel) // the tag parent of a renamed node, else the textual parent
-        if (parentLabel != targetLabel && _exists(parentLabel, false /* allow_multiple */))
+        // a name that NO item carries: the shown item above that lists it is the context
+        // (listingContainer). a name that several carry keeps the parent by name alone, as before
+        if (!_exists(targetLabel)) lastContext = listingContainer(targetLabel)
+        if (!lastContext && parentLabel != targetLabel && _exists(parentLabel, false /* allow_multiple */))
           lastContext = _item(parentLabel).elem?.querySelector('.container')
       }
       if (lastContext) {
@@ -12813,10 +12854,29 @@
       if (!lastContext && editorText.trim().match(/^#[^#\s]+$/)) {
         const targetLabel = editorText.trim().toLowerCase()
         const parentLabel = parentLabelOf(targetLabel) // the tag parent of a renamed node, else the textual parent
-        const contextLabel = item(_item(targetLabel).id).contextLabel // closest ancestor label from context
-        if (parentLabel != targetLabel && _exists(parentLabel, false /* allow_multiple */)) {
+        // (the query can name an item that does not exist: a missing tag takes a click, and Down walks
+        // onto one. there is no context to read then, and reading it threw: the way up is the shown
+        // item above that lists the name, listingContainer, else the parent by name. a name that
+        // several items carry has no context to read either, and keeps the parent by name alone)
+        const exists = _exists(targetLabel, false /* allow_multiple */)
+        const contextLabel = exists ? item(_item(targetLabel).id).contextLabel : null // closest ancestor label from context
+        if (!_exists(targetLabel)) lastContext = listingContainer(targetLabel)
+        if (lastContext) {
+          // (the listing item of a name no item carries)
+        } else if (parentLabel != targetLabel && _exists(parentLabel, false /* allow_multiple */)) {
           lastContext = _item(parentLabel).elem?.querySelector('.container')
           // if (!lastContext?.querySelector('mark.selected:not(.deps-and-dependents *)')) lastContext = null
+          // THE PARENT OF A NAME NO ITEM CARRIES CAN BE OFF THE PAGE: it is no match of the query, so
+          // the press before, which folds what the page had unfolded, folds it away, and without
+          // its element this press fell through and cleared the box. go to it by its label, as
+          // Down and the side arrows go to a child that has no mark
+          if (!lastContext && !_exists(targetLabel)) {
+            lastEditorChangeTime = 0 // force immediate update
+            forceNewStateOnEditorChange = true // add to history like click-based nav
+            onEditorChange(parentLabel + ' ', true) // keep_times for consistency w/ mousedown w/ altKey:true
+            update_dom().then(scrollToTarget)
+            return
+          }
         } else if (contextLabel) {
           lastContext = _item(contextLabel).elem?.querySelector('.container')
         }

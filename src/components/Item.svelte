@@ -156,7 +156,7 @@
   export let headerMinimal: boolean
   export let contextLabel: string
   export let missingTags: any
-  export let danglingTags: any // the resolved relative tags no item carries (index.svelte updateMissingTags)
+  export let danglingTags: any // the resolved tags no item carries that only an agent's section names (index.svelte updateMissingTags)
   export let matchingTerms: any
   export let matchingTermsSecondary: any
   export let childrenString = ''
@@ -569,7 +569,7 @@
     contextLabel: string,
     // NOTE: passing in arrays has proven problematic (e.g. infinite render loops)
     missingTags: any, // space-separated string converted to Set
-    danglingTags: any, // space-separated string converted to Set
+    danglingTags: any, // space-separated string: not read here (the frames' marks follow the prop), kept as a reason to render again
     matchingTerms: any, // space-separated string converted to Set
     matchingTermsSecondary: any, // space-separated string converted to Set
     depsString: string,
@@ -683,7 +683,6 @@
     matchingTerms = new Set<string>(matchingTerms.split(' ').filter(t => t))
     matchingTermsSecondary = new Set<string>(matchingTermsSecondary.split(' ').filter(t => t))
     missingTags = new Set<string>(missingTags.split(' ').filter(t => t))
-    danglingTags = new Set<string>(String(danglingTags ?? '').split(' ').filter(t => t))
     if (label) {
       Array.from(matchingTerms).forEach((term: string) => {
         if (
@@ -928,10 +927,13 @@
 
             const lctag = tag.toLowerCase()
             let classNames = ''
-            // a VISIBLE relative tag no item carries is DANGLING, not missing (the owner, 2026-10-03): the
-            // token as written, styled like inline code, faded, a dim dashed border, not clickable; no error
-            // border. A hidden one (a dependency, absent or duplicated) keeps its missing diagnostic
-            const dangling = relative && !hidden && (unresolvable || danglingTags.has(lctag))
+            // a relative token of the owner's own text that names no item is MISSING, as an absolute one is
+            // (the owner, 2026-11-28: red, counted as an error, and a click targets it, so that Shift+Enter
+            // makes the child; from 2026-10-03 until then it was dangling by its form alone). DANGLING here
+            // is only a visible token that no label can resolve: the token as written, styled like inline
+            // code, faded, a dim dashed border, not clickable, no error border; there is nothing to go to.
+            // (the quiet dead form of a tag that names no item is an agent's: a frame's child tags, below)
+            const dangling = unresolvable && !hidden
             if (dangling) classNames += ' dangling'
             else if (missingTags.has(lctag)) classNames += ' missing'
             if (hidden) classNames += ' hidden'
@@ -1096,7 +1098,7 @@
         if (resolved) tag = resolved
         const lctag = tag.toLowerCase()
         let classNames = 'link'
-        const dangling = relative && (unresolvable || danglingTags.has(lctag)) // as for the plain tag marks above
+        const dangling = unresolvable // as for the plain tag marks above
         if (dangling) classNames += ' dangling'
         else if (missingTags.has(lctag)) classNames += ' missing'
         classNames = classNames.trim()
@@ -1758,9 +1760,9 @@
     // link's label must not fire the anchor); everything else in the frame stays dead. (the
     // danglingTags and missingTags PROPS are the space-separated strings the caller wires; toHTML
     // converts its own parameters, never the props). A frame's marks are relative tokens: an ABSENT
-    // target renders dangling whether the item's state calls the tag dangling (relative occurrences
-    // only) or missing (an absolute occurrence in the owner's text names it too and keeps the red
-    // mark, the border and the rank there; review 0 B1), so the frame's set is the union of both
+    // target renders dangling whether the item's state calls the tag dangling (only a frame names it)
+    // or missing (the owner's own text names it too and keeps the red mark, the border and the rank
+    // there; review 0 B1), so the frame's set is the union of both
     const absentSet = new Set<string>(
       [...String(danglingTags ?? '').split(' '), ...String(missingTags ?? '').split(' ')].filter(t => t)
     )

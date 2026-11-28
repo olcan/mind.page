@@ -41,7 +41,13 @@ export function isMarkVisible(mark: Element): boolean {
 // folded would flip the walk's order mid-way. Repeated drawn-tag deduplication
 // (`syncRepeatedChildTags`) stays purely on `isMarkVisible` so a folded reply does not hide drawn
 // children.
+// A DANGLING mark is never walkable (the owner's todo of 2026-11-28: "missing `#/child` tag breaks
+// arrow navigation to other existing children"): it is a relative tag that names no item, drawn
+// as written and taking no click (Item.svelte). Down clicks the first walkable child tag of the
+// target, so with a dangling one first it did nothing and no child was reached; Right and Left
+// enumerate the walkable tags, so they stopped on a name no item carries.
 export function isMarkWalkable(mark: Element): boolean {
+  if (mark.classList.contains('dangling')) return false
   if (isMarkVisible(mark)) return true
   const frame = mark.closest('.inert-block > .vault-result')
   return !!frame && !isMarkVisible(frame) && !!frame.parentElement && isMarkVisible(frame.parentElement)

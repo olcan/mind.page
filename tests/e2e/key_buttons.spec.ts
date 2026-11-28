@@ -1151,31 +1151,34 @@ test('navigation arrows light green or dim live, stay in place on desktop with f
   await page.evaluate(label => window._item(label, true)!.delete(false), leafChild)
   await expectDesktop({ left: 'dim', up: 'green', down: 'dim', right: 'dim' }, 'deleting that child turns down dim again live')
 
-  // 1d-dangling. A solely-relative reference (#/later) to a missing child renders dangling and dims
-  // Down; creating the child turns Down green live; deleting it with the parent reference still in
-  // place turns Down dim again; an absolute tag written in full keeps Down green even with no child
-  const danglingRoot = `${navRoot}_d`
+  // 1d-missing. The owner's own reference to a child that does not exist is a MISSING tag, whether
+  // written relative (#/later) or in full: Down is green (the key goes to its name, where
+  // Shift+Enter makes the child) before the child exists, with it, and after its deletion. Until
+  // 2026-11-28 a relative one was dangling by its form alone and dimmed Down; the dangling form is
+  // now only an agent's reply's (the #key_buttons item's table has that case, and the app's row
+  // of it is in bridge.spec.ts)
+  const relRoot = `${navRoot}_d`
   const absRoot = `${navRoot}_abs`
   await page.evaluate(
     ([d, a]) => {
       void window._create(`${d} #/later`)
       void window._create(`${a} ${a}/later`)
     },
-    [danglingRoot, absRoot] as const
+    [relRoot, absRoot] as const
   )
   await expect
-    .poll(() => page.evaluate(labels => labels.every(l => !!window._item(l, true)?.saved_id), [danglingRoot, absRoot]), { message: 'dangling and absolute fixtures saved', timeout: 30_000 })
+    .poll(() => page.evaluate(labels => labels.every(l => !!window._item(l, true)?.saved_id), [relRoot, absRoot]), { message: 'relative and absolute fixtures saved', timeout: 30_000 })
     .toBe(true)
-  await name(page, danglingRoot)
-  await expectDesktop({ left: 'dim', up: 'dim', down: 'dim', right: 'dim' }, 'parent carrying only dangling relative reference #/later dims down')
-  const danglingChild = `${danglingRoot}/later`
-  await page.evaluate(label => void window._create(`${label} child appears`), danglingChild)
-  await expectDesktop({ left: 'dim', up: 'dim', down: 'green', right: 'dim' }, 'creating the referenced child #/later turns down green live')
+  await name(page, relRoot)
+  await expectDesktop({ left: 'dim', up: 'dim', down: 'green', right: 'dim' }, 'a parent whose only child tag is the relative #/later, naming no item, lights down: a missing tag')
+  const relChild = `${relRoot}/later`
+  await page.evaluate(label => void window._create(`${label} child appears`), relChild)
+  await expectDesktop({ left: 'dim', up: 'dim', down: 'green', right: 'dim' }, 'creating the referenced child #/later keeps down green')
   await expect
-    .poll(() => page.evaluate(l => !!window._item(l, true)?.saved_id, danglingChild), { message: 'referenced child saved before deletion', timeout: 30_000 })
+    .poll(() => page.evaluate(l => !!window._item(l, true)?.saved_id, relChild), { message: 'referenced child saved before deletion', timeout: 30_000 })
     .toBe(true)
-  await page.evaluate(label => window._item(label, true)!.delete(false), danglingChild)
-  await expectDesktop({ left: 'dim', up: 'dim', down: 'dim', right: 'dim' }, 'deleting the child while parent keeps #/later turns down dim again live')
+  await page.evaluate(label => window._item(label, true)!.delete(false), relChild)
+  await expectDesktop({ left: 'dim', up: 'dim', down: 'green', right: 'dim' }, 'deleting the child while the parent keeps #/later keeps down green: a missing tag again')
   await name(page, absRoot)
   await expectDesktop({ left: 'dim', up: 'dim', down: 'green', right: 'dim' }, 'parent carrying absolute tag to missing child keeps down green')
 
