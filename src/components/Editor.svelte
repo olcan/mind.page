@@ -66,6 +66,12 @@
   // created in the place of an editor destroyed mid-edit (an Item created while editing passes it): resume
   // its textarea's state from editorStates (see the module script above)
   export let resume = false
+  // MindBox keeps `syncText = true` so external writes to `text` (tag clicks, select, history
+  // restore) update textarea.value. Item editors pass `syncText = false` so a remote update to
+  // `item.text` never overwrites unsaved typing, a merged draft, the caret, or an active IME
+  // composition on Svelte's next flush
+  export let syncText = true
+  export let onCompositionChange = (composing: boolean, value?: string) => {}
 
   const _ = globalThis['_'] // imported in client.ts
 
@@ -487,8 +493,6 @@
     })
   }
 
-  import { tick } from 'svelte'
-
   let enterStart = -1
   let enterIndentation = ''
   let lastKeyDown
@@ -765,15 +769,11 @@
 
       // run item with Alt/Option+Enter
       // not to be confused w/ alt-modified "run" click (or backquote keydown) handled in index.svelte
+      // selection preservation is handled once in the route's runItem after flushing any pending
+      // remote change (and using raw/ZWSP offsets), so we do not capture pre-merge offsets here
       if (key == 'Enter' && e.altKey && !(e.metaKey || e.ctrlKey)) {
         e.preventDefault()
-        let selectionStart = textarea.selectionStart
-        let selectionEnd = textarea.selectionEnd
         onRun()
-        tick().then(() => {
-          textarea.selectionStart = selectionStart
-          textarea.selectionEnd = selectionEnd
-        })
         return
       }
     }
@@ -1152,8 +1152,9 @@
   //   parent binds (the box's) gets no update for a selection that changed.
   // - THE ENDS LAST TOLD ARE NOT THE ONES LAST DRAWN: a text that is replaced (a run's output,
   //   a write into the open item) moves the caret to its end, this update draws there, and the
-  //   code that replaced the text puts the ends back afterwards (`tick().then`), where they
-  //   are the ones told already and bring no update (the code review of 2026-11-28: the pair
+  //   code that replaced the text puts the ends back right after it (the route's
+  //   `writeOpenEditorText`; at a tick until 2026-11-29), where they are the ones told already
+  //   and bring no update (the code review of 2026-11-28: the pair
   //   under the caret was no longer marked after Option+Enter). The selection's event sees
   //   them in a focused editor; a look on a timer, after those restores, sees them in any.
   // Otherwise only the height is kept in step, as before (the backdrop can wrap anew at
@@ -1239,13 +1240,18 @@
     // resume (the Item withdraws the resume at its session's end), or finds an entry whose draft is not this
     // editor's editorText (the ZWSPs aside; the second check of the module script), drops the entry
     const state = editorStates.get(id_suffix)
-    if (!resume || !state || removeZWSP(state.editorText) != removeZWSP(editorText)) {
+    if (
+      !resume ||
+      !state ||
+      (removeZWSP(state.editorText) != removeZWSP(editorText) && removeZWSP(state.value) != removeZWSP(editorText))
+    ) {
       editorStates.delete(id_suffix)
       // a newly created item can open with a seeded draft (e.g. a quoted page selection) in
-      // editorText while its saved text stays the bare scaffold: seed the textarea and backdrop
-      // from editorText on mount without touching text, so unsaved() stays true until saved or
-      // discarded (the MindBox does not bind editorText and leaves it '')
-      if (editorText && removeZWSP(editorText) != removeZWSP(text)) {
+      // editorText while its saved text stays the bare scaffold, or an unmounted item editor can
+      // remount after a remote merge/conflict changed `text` under a kept draft: seed the textarea
+      // and backdrop from editorText on mount without touching text, so unsaved() stays true until
+      // saved or discarded (the MindBox keeps syncText = true and leaves editorText '')
+      if ((!syncText ? editorText != null : !!editorText) && removeZWSP(editorText) != removeZWSP(text)) {
         textarea.value = insertZWSP(editorText)
         editorText = textarea.value
         updateTextDivs()
@@ -1268,8 +1274,41 @@
       })
     }
   })
+  let composing = false
+  function onCompositionStart() {
+    composing = true
+    onCompositionChange(true)
+  }
+  function onCompositionEnd() {
+    composing = false
+    editorText = insertZWSP(textarea.value)
+    onCompositionChange(false, textarea.value)
+    if (textarea) editorText = insertZWSP(textarea.value)
+    updateTextDivs()
+  }
+
+  function syncTextareaValue(node: HTMLTextAreaElement, params: { sync: boolean; text: string }) {
+    let lastText = params.text
+    node.value = insertZWSP(params.text)
+    return {
+      update(next: { sync: boolean; text: string }) {
+        if (next.text === lastText) return
+        lastText = next.text
+        if (next.sync) {
+          const val = insertZWSP(next.text)
+          if (node.value !== val) node.value = val
+        }
+      },
+    }
+  }
+
   onDestroy(() => {
     document.removeEventListener('selectionchange', onSelectionChange)
+    if (composing) {
+      composing = false
+      const value = textarea?.value
+      queueMicrotask(() => onCompositionChange(false, value))
+    }
     // the textarea's state for an editor created in this one's place (editorStates): the element is out of
     // the document by now and keeps its value and selection; `focused` is this editor's own, false on
     // Chromium once its removal blur has run (the blur handler's microtask settles it), true on a browser
@@ -1294,12 +1333,15 @@
   <textarea
     id={'textarea-' + id_suffix}
     bind:this={textarea}
+    use:syncTextareaValue={{ sync: syncText, text }}
     {placeholder}
     on:input={onInput}
     on:keydown={onKeyDown}
     on:keyup={onKeyUp}
     on:copy={onCopy}
     on:paste={onPaste}
+    on:compositionstart={onCompositionStart}
+    on:compositionend={onCompositionEnd}
     on:focus={() => onFocused((focused = true))}
     on:blur={() => {
       const wasFocused = focused
@@ -1318,7 +1360,6 @@
     {spellcheck}
     disabled={!editable}
     class:editable
-    value={insertZWSP(text)}
   ></textarea>
   {#if showButtons}
     <!-- we cancel the click at the parent (.buttons), which works if it doesn't shrink during the click -->

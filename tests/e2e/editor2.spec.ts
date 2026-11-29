@@ -159,6 +159,673 @@ test('an edit in one tab reaches another tab sharing the persistent cache', asyn
   }
 })
 
+test('an open editor keeps unsaved typing on a remote change: merges non-overlapping edits, maps the caret, warns on overlap, defers through composition, and takes incoming text when clean', async ({
+  page,
+}) => {
+  await loadAdmin(page)
+
+  // create an item, wait for its initial save to settle, select it, and open its editor
+  const createAndOpen = async (initialText: string) => {
+    const id = await page.evaluate(text => (window._create(text) as { id: string }).id, initialText)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(id => {
+            const it = (window.__items as any[]).find(i => i.id == id)
+            return it?.savedId && !it.saving && !it.saveTask && !it.unackedWrites?.length ? (it.savedId as string) : null
+          }, id),
+        { message: `item ${id} saved and idle`, timeout: 30_000 }
+      )
+      .toBeTruthy()
+    const saved = (await page.evaluate(id => (window.__items as any[]).find(i => i.id == id)?.savedId as string, id))!
+    await page.evaluate(saved => (window as any).MindBox.set(`id:${saved}`, { scroll: true }), saved)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            ([id, saved]) =>
+              (window as any)._mindboxApplied === `id:${saved}` &&
+              !(window as any).__layoutPending &&
+              !!document.querySelector(`#super-container-${id}:not(.hidden) #item-${id}`),
+            [id, saved] as const
+          ),
+        { message: `item ${id} rendered and settled in view`, timeout: 15_000 }
+      )
+      .toBe(true)
+    await settled(page)
+    await clickToEdit(id)
+    const textarea = page.locator(`#textarea-${id}`)
+    await expect(textarea).toBeFocused({ timeout: 15_000 })
+    return { id, saved, textarea }
+  }
+
+  // click plain non-tag, non-inert text inside the item to open its editor reliably
+  const clickToEdit = async (id: string) => {
+    const itemElem = page.locator(`#item-${id}`)
+    await itemElem.scrollIntoViewIfNeeded()
+    await settled(page)
+    const pt = await page.evaluate(id => {
+      const root = document.getElementById(`item-${id}`)!
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+      while (walker.nextNode()) {
+        const node = walker.currentNode
+        if (!node.nodeValue?.trim()) continue
+        const parent = node.parentElement
+        if (!parent || parent.closest('mark, a, .inert-block, .vault-result, .item-menu')) continue
+        const range = document.createRange()
+        range.selectNodeContents(node)
+        const r = range.getBoundingClientRect()
+        if (r.width > 0 && r.height > 0) return { x: r.x + Math.min(20, r.width / 2), y: r.y + r.height / 2 }
+      }
+      return null
+    }, id)
+    expect(pt, `plain text spot found in #item-${id}`).not.toBeNull()
+    await page.mouse.click(pt!.x, pt!.y)
+  }
+
+  // write from elsewhere through the emulator's admin side with a strictly newer timestamp so we
+  // can wait on `savedTime` for delivery without assuming `item.text` itself was updated
+  let remoteClock = Date.now() + 60_000
+  const remoteWrite = async (id: string, saved: string, text: string) => {
+    const nextTime = (remoteClock += 1_000)
+    await firestore().collection('items').doc(saved).update({ text, time: nextTime })
+    await expect
+      .poll(
+        () => page.evaluate(id => (window.__items as any[]).find(i => i.id == id)?.savedTime as number, id),
+        { message: `remote write (time ${nextTime}) delivered to item ${id}`, timeout: 30_000 }
+      )
+      .toBe(nextTime)
+  }
+
+  const readEditor = (id: string) =>
+    page.evaluate(id => {
+      const ta = document.getElementById(`textarea-${id}`) as HTMLTextAreaElement | null
+      const superEl = document.getElementById(`super-container-${id}`)
+      const sign = superEl?.querySelector('.remote-conflict') as HTMLElement | null
+      const region = superEl?.querySelector('[role="status"]') as HTMLElement | null
+      const backdrop = ta?.closest('.editor')?.querySelector('.backdrop > div')?.textContent ?? null
+      const raw = (window.__items as any[]).find(i => i.id == id)
+      return {
+        value: ta?.value ?? null,
+        caret: ta ? [ta.selectionStart, ta.selectionEnd] : null,
+        dir: ta?.selectionDirection ?? null,
+        focused: !!ta && document.activeElement === ta,
+        backdropSame: ta ? backdrop === ta.value + '\n' : false,
+        signVisible: !!sign && getComputedStyle(sign).display !== 'none' && sign.getBoundingClientRect().height > 0,
+        signText: sign?.textContent?.trim() ?? null,
+        statusText: region?.textContent?.trim() ?? null,
+        text: (raw?.text ?? null) as string | null,
+      }
+    }, id)
+
+  const serverText = async (saved: string) =>
+    ((await firestore().collection('items').doc(saved).get()).data()?.text ?? null) as string | null
+
+  // 1. typed text in an open editor, a block appended elsewhere: editor shows both, caret stays
+  // where it was, item stays unsaved, and save writes both
+  {
+    const BASE = '#e2e_ek_append\nfirst line\nsecond line\nclosing line'
+    const BLOCK = '\n\n```_output\nremote block\n```'
+    const { id, saved, textarea } = await createAndOpen(BASE)
+    const insertAt = BASE.indexOf('first line') + 'first line'.length
+    await textarea.evaluate((el: HTMLTextAreaElement, pos) => el.setSelectionRange(pos, pos), insertAt)
+    await page.keyboard.type(' typed here')
+    const TYPED = '#e2e_ek_append\nfirst line typed here\nsecond line\nclosing line'
+    const caretBefore = insertAt + ' typed here'.length
+    expect((await readEditor(id)).value).toBe(TYPED)
+
+    await remoteWrite(id, saved, BASE + BLOCK)
+    const after = await readEditor(id)
+    expect(after.value, 'editor merges owner typing with remotely appended block').toBe(TYPED + BLOCK)
+    expect(after.caret, 'caret stays at the same offset when the incoming block is after it').toEqual([
+      caretBefore,
+      caretBefore,
+    ])
+    expect(after.focused, 'editor keeps focus after remote merge').toBe(true)
+    expect(after.backdropSame, 'backdrop matches merged textarea value').toBe(true)
+    expect(after.signVisible, 'no overlap sign on a clean merge').toBe(false)
+
+    // item is still unsaved: Escape asks before discarding, and Cancel keeps the merged draft
+    await page.keyboard.press('Escape')
+    await expect(page.getByText(/Discard unsaved changes to #e2e_ek_append/)).toBeVisible({ timeout: 10_000 })
+    await page.locator('.modal .button.cancel', { hasText: 'Cancel' }).click()
+    await expect(page.locator('.modal')).toBeHidden({ timeout: 10_000 })
+    expect((await readEditor(id)).value, 'cancelling discard keeps merged text').toBe(TYPED + BLOCK)
+
+    await textarea.focus()
+    await page.keyboard.press('Shift+Enter')
+    await expect(textarea).toBeHidden({ timeout: 10_000 })
+    await expect
+      .poll(() => serverText(saved), { message: 'save persists both typing and remote block', timeout: 30_000 })
+      .toBe(TYPED + BLOCK)
+  }
+
+  // 2. incoming change before the caret (and a second change with a selection): caret and selection
+  // stay on the exact same characters of the owner's text
+  {
+    const BASE = '#e2e_ek_before\nline zero\nline one\nkeep line\nline three\nline four'
+    const { id, saved, textarea } = await createAndOpen(BASE)
+    const line3End = BASE.indexOf('line three') + 'line three'.length
+    await textarea.evaluate((el: HTMLTextAreaElement, pos) => el.setSelectionRange(pos, pos), line3End)
+    await page.keyboard.type(' edited')
+    const TYPED = '#e2e_ek_before\nline zero\nline one\nkeep line\nline three edited\nline four'
+    const wordPos = TYPED.indexOf('edited')
+    await textarea.evaluate((el: HTMLTextAreaElement, pos) => el.setSelectionRange(pos, pos), wordPos)
+
+    const REMOTE1 = '#e2e_ek_before\nline zero\nheader A\nheader B\nline one remote\nkeep line\nline three\nline four'
+    const EXPECTED1 =
+      '#e2e_ek_before\nline zero\nheader A\nheader B\nline one remote\nkeep line\nline three edited\nline four'
+    await remoteWrite(id, saved, REMOTE1)
+    const after1 = await readEditor(id)
+    expect(after1.value, 'incoming lines before caret merge cleanly').toBe(EXPECTED1)
+    const shiftedPos = EXPECTED1.indexOf('edited')
+    expect(shiftedPos, 'premise: incoming edit shifted the offset').toBeGreaterThan(wordPos)
+    expect(after1.caret, 'caret shifts to stay on the same character').toEqual([shiftedPos, shiftedPos])
+    expect(after1.value!.slice(after1.caret![0], after1.caret![0] + 'edited'.length)).toBe('edited')
+    expect(after1.signVisible, 'no overlap sign when changes do not touch').toBe(false)
+
+    // select `edited` and deliver a second remote change above `line zero`: selection stays on `edited`
+    await textarea.evaluate(
+      (el: HTMLTextAreaElement, [s, e]) => el.setSelectionRange(s, e),
+      [shiftedPos, shiftedPos + 'edited'.length] as const
+    )
+    const REMOTE2 =
+      '#e2e_ek_before\ntopmost\nline zero\nheader A\nheader B\nline one remote\nkeep line\nline three\nline four'
+    const EXPECTED2 =
+      '#e2e_ek_before\ntopmost\nline zero\nheader A\nheader B\nline one remote\nkeep line\nline three edited\nline four'
+    await remoteWrite(id, saved, REMOTE2)
+    const after2 = await readEditor(id)
+    expect(after2.value, 'second remote change above selection merges cleanly').toBe(EXPECTED2)
+    const selStart = EXPECTED2.indexOf('edited')
+    expect(after2.caret, 'selection range shifts with second incoming change').toEqual([
+      selStart,
+      selStart + 'edited'.length,
+    ])
+    expect(after2.value!.slice(after2.caret![0], after2.caret![1])).toBe('edited')
+
+    await page.keyboard.press('Shift+Enter')
+    await expect(textarea).toBeHidden({ timeout: 10_000 })
+    await expect.poll(() => serverText(saved), { timeout: 30_000 }).toBe(EXPECTED2)
+  }
+
+  // 3. both changed the same line (overlap): editor keeps typing verbatim, sign shows (including
+  // screen-reader status text) and stays across a follow-up merge; Escape restores incoming text
+  // and clears the sign; again with a save writing the typing
+  {
+    const BASE = '#e2e_ek_overlap\nshared line\ntail line'
+    const { id, saved, textarea } = await createAndOpen(BASE)
+    const sharedEnd = BASE.indexOf('shared line') + 'shared line'.length
+    await textarea.evaluate((el: HTMLTextAreaElement, pos) => el.setSelectionRange(pos, pos), sharedEnd)
+    await page.keyboard.type(' MINE')
+    const TYPED = '#e2e_ek_overlap\nshared line MINE\ntail line'
+    const caretMine = sharedEnd + ' MINE'.length
+
+    const REMOTE1 = '#e2e_ek_overlap\nshared line THEIRS\ntail line'
+    await remoteWrite(id, saved, REMOTE1)
+    const afterOverlap = await readEditor(id)
+    expect(afterOverlap.value, 'overlap keeps owner typing verbatim').toBe(TYPED)
+    expect(afterOverlap.caret, 'overlap leaves caret untouched').toEqual([caretMine, caretMine])
+    expect(afterOverlap.focused, 'overlap does not steal focus').toBe(true)
+    expect(afterOverlap.signVisible, 'overlap sign is visible on the item').toBe(true)
+    expect(afterOverlap.signText, 'overlap sign explains change and save consequence').toBe(
+      'Changed elsewhere while editing — saving will replace that change.'
+    )
+    expect(afterOverlap.statusText, 'screen-reader status region carries the same plain text').toBe(
+      afterOverlap.signText
+    )
+
+    // pressing the sign itself does not blur the editor
+    await page.locator(`#super-container-${id} .remote-conflict`).click()
+    expect((await readEditor(id)).focused, 'clicking the overlap sign keeps textarea focus').toBe(true)
+
+    // Escape -> Cancel keeps draft & sign; Escape -> Discard restores incoming text & clears sign
+    await page.keyboard.press('Escape')
+    await expect(page.getByText(/Discard unsaved changes to #e2e_ek_overlap/)).toBeVisible({ timeout: 10_000 })
+    await page.locator('.modal .button.cancel', { hasText: 'Cancel' }).click()
+    await expect(page.locator('.modal')).toBeHidden({ timeout: 10_000 })
+    expect((await readEditor(id)).signVisible, 'sign stays after cancelling discard').toBe(true)
+
+    await textarea.focus()
+    await page.keyboard.press('Escape')
+    await expect(page.getByText(/Discard unsaved changes to #e2e_ek_overlap/)).toBeVisible({ timeout: 10_000 })
+    await page.locator('.modal .button.confirm', { hasText: 'Discard' }).click()
+    await expect(textarea).toBeHidden({ timeout: 10_000 })
+    expect(await page.locator(`#super-container-${id} .remote-conflict`).count(), 'sign cleared after Escape').toBe(0)
+    expect(await itemText(page, '#e2e_ek_overlap'), 'Escape gives the incoming text').toBe(REMOTE1)
+
+    // open again, overlap again, and Save: saved text is the typing and sign clears
+    await clickToEdit(id)
+    await expect(textarea).toBeFocused({ timeout: 15_000 })
+    const theirsStart = REMOTE1.indexOf('THEIRS')
+    await textarea.evaluate(
+      (el: HTMLTextAreaElement, [s, e]) => el.setSelectionRange(s, e),
+      [theirsStart, theirsStart + 'THEIRS'.length] as const
+    )
+    await page.keyboard.type('SAVED_OURS')
+    const TYPED2 = REMOTE1.replace('THEIRS', 'SAVED_OURS')
+    const REMOTE2 = REMOTE1.replace('THEIRS', 'REMOTE_AGAIN')
+    await remoteWrite(id, saved, REMOTE2)
+    const beforeSave = await readEditor(id)
+    expect(beforeSave.value, 'second overlap keeps owner typing').toBe(TYPED2)
+    expect(beforeSave.signVisible, 'second overlap shows sign').toBe(true)
+
+    await page.keyboard.press('Shift+Enter')
+    await expect(textarea).toBeHidden({ timeout: 10_000 })
+    expect(await page.locator(`#super-container-${id} .remote-conflict`).count(), 'sign cleared after save').toBe(0)
+    expect(await itemText(page, '#e2e_ek_overlap'), 'item text after save is the typing').toBe(TYPED2)
+    await expect
+      .poll(() => serverText(saved), { message: 'saved text on server is the typing', timeout: 30_000 })
+      .toBe(TYPED2)
+
+    // wait for save to settle, then verify a follow-up non-overlapping append after an overlap
+    // merges in while keeping the overlap sign visible until editing ends
+    await expect
+      .poll(
+        () =>
+          page.evaluate(id => {
+            const it = (window.__items as any[]).find(i => i.id == id)
+            return !!it && !it.saving && !it.saveTask && !it.unackedWrites?.length
+          }, id),
+        { timeout: 30_000 }
+      )
+      .toBe(true)
+    await clickToEdit(id)
+    await expect(textarea).toBeFocused({ timeout: 15_000 })
+    const savedOursStart = TYPED2.indexOf('SAVED_OURS')
+    await textarea.evaluate(
+      (el: HTMLTextAreaElement, [s, e]) => el.setSelectionRange(s, e),
+      [savedOursStart, savedOursStart + 'SAVED_OURS'.length] as const
+    )
+    await page.keyboard.type('OURS_3')
+    const TYPED3 = TYPED2.replace('SAVED_OURS', 'OURS_3')
+    const REMOTE3 = TYPED2.replace('SAVED_OURS', 'REMOTE_3')
+    await remoteWrite(id, saved, REMOTE3)
+    expect((await readEditor(id)).signVisible, 'third overlap raises sign').toBe(true)
+    const REMOTE4 = REMOTE3 + '\n\nextra tail'
+    await remoteWrite(id, saved, REMOTE4)
+    const afterFollowup = await readEditor(id)
+    expect(afterFollowup.value, 'follow-up remote append merges while keeping owner line').toBe(TYPED3 + '\n\nextra tail')
+    expect(afterFollowup.signVisible, 'overlap sign stays across a later non-overlapping merge').toBe(true)
+    await page.keyboard.press('Shift+Enter')
+    await expect(textarea).toBeHidden({ timeout: 10_000 })
+    await expect.poll(() => serverText(saved), { timeout: 30_000 }).toBe(TYPED3 + '\n\nextra tail')
+  }
+
+  // 4. an editor with nothing typed takes the incoming text as now
+  {
+    const BASE = '#e2e_ek_clean\noriginal line'
+    const REMOTE = '#e2e_ek_clean\nreplaced remotely'
+    const { id, saved, textarea } = await createAndOpen(BASE)
+    await remoteWrite(id, saved, REMOTE)
+    const after = await readEditor(id)
+    expect(after.value, 'clean editor takes incoming text').toBe(REMOTE)
+    expect(after.backdropSame, 'clean editor backdrop updates to incoming text').toBe(true)
+    expect(after.signVisible, 'no sign on clean editor').toBe(false)
+    // Escape closes without a discard prompt because nothing is unsaved
+    await page.keyboard.press('Escape')
+    await expect(textarea).toBeHidden({ timeout: 10_000 })
+    await expect(page.locator('.modal'), 'no discard modal when nothing was typed').toBeHidden()
+  }
+
+  // 5. a todo whose tree region is rewritten elsewhere while a line is typed below the region
+  {
+    const BASE = '#todo fix widget (ek_todo)\n<!--inert-->\ntree v1\n- step 1\n<!--/inert-->'
+    const { id, saved, textarea } = await createAndOpen(BASE)
+    await textarea.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(el.value.length, el.value.length))
+    await page.keyboard.press('Enter')
+    await page.keyboard.type('follow-up below region')
+    const TYPED = BASE + '\nfollow-up below region'
+    expect((await readEditor(id)).value).toBe(TYPED)
+
+    const REMOTE1 = '#todo fix widget (ek_todo)\n<!--inert-->\ntree v2\n- step 1 done\n- step 2\n<!--/inert-->'
+    const EXPECTED1 = REMOTE1 + '\nfollow-up below region'
+    await remoteWrite(id, saved, REMOTE1)
+    const after1 = await readEditor(id)
+    expect(after1.value, 'todo keeps both rewritten tree region and line typed below it').toBe(EXPECTED1)
+    expect(after1.caret, 'caret stays at end of typed line below region').toEqual([EXPECTED1.length, EXPECTED1.length])
+    expect(after1.signVisible, 'no overlap sign when tree region and line below do not touch').toBe(false)
+
+    // a second consecutive rewrite of the same tree region merges against REMOTE1 as the new base
+    const REMOTE2 = '#todo fix widget (ek_todo)\n<!--inert-->\ntree v3\n- step 1 done\n- step 2 done\n<!--/inert-->'
+    const EXPECTED2 = REMOTE2 + '\nfollow-up below region'
+    await remoteWrite(id, saved, REMOTE2)
+    const after2 = await readEditor(id)
+    expect(after2.value, 'second consecutive tree rewrite merges against first remote as base').toBe(EXPECTED2)
+    expect(after2.caret, 'caret stays at end after second tree rewrite').toEqual([EXPECTED2.length, EXPECTED2.length])
+
+    await page.keyboard.press('Shift+Enter')
+    await expect(textarea).toBeHidden({ timeout: 10_000 })
+    await expect.poll(() => serverText(saved), { timeout: 30_000 }).toBe(EXPECTED2)
+  }
+
+  // 6. IME composition: while composing, textarea.value is not replaced; merge applies on compositionend
+  {
+    const BASE = '#e2e_ek_ime\nfirst line\nkeep line\nclosing line'
+    const BLOCK = '\n\n```_output\nduring ime\n```'
+    const { id, saved, textarea } = await createAndOpen(BASE)
+    const endOfLine1 = BASE.indexOf('first line') + 'first line'.length
+    await textarea.evaluate(
+      (el: HTMLTextAreaElement, pos) => {
+        el.setSelectionRange(pos, pos)
+        el.dispatchEvent(new CompositionEvent('compositionstart', { data: '' }))
+        const next = el.value.slice(0, pos) + ' かん' + el.value.slice(pos)
+        el.value = next
+        el.setSelectionRange(pos + ' かん'.length, pos + ' かん'.length)
+        el.dispatchEvent(new InputEvent('input', { inputType: 'insertCompositionText', data: ' かん', isComposing: true }))
+      },
+      endOfLine1
+    )
+    const COMPOSING = '#e2e_ek_ime\nfirst line かん\nkeep line\nclosing line'
+    await remoteWrite(id, saved, BASE + BLOCK)
+    const mid = await readEditor(id)
+    expect(mid.value, 'textarea is not replaced while IME composition is active').toBe(COMPOSING)
+
+    // commit composition: deferred merge applies at compositionend with caret after committed text
+    await textarea.evaluate(
+      (el: HTMLTextAreaElement, pos) => {
+        const committed = el.value.slice(0, pos) + ' 漢' + el.value.slice(pos + ' かん'.length)
+        el.value = committed
+        el.setSelectionRange(pos + ' 漢'.length, pos + ' 漢'.length)
+        el.dispatchEvent(new InputEvent('input', { inputType: 'insertCompositionText', data: ' 漢', isComposing: true }))
+        el.dispatchEvent(new CompositionEvent('compositionend', { data: ' 漢' }))
+      },
+      endOfLine1
+    )
+    const COMMITTED_MERGED = '#e2e_ek_ime\nfirst line 漢\nkeep line\nclosing line' + BLOCK
+    const afterCommit = await readEditor(id)
+    expect(afterCommit.value, 'deferred remote merge applies when composition ends').toBe(COMMITTED_MERGED)
+    expect(afterCommit.caret, 'caret stays right after committed characters').toEqual([
+      endOfLine1 + ' 漢'.length,
+      endOfLine1 + ' 漢'.length,
+    ])
+    expect(afterCommit.backdropSame, 'backdrop updates after deferred composition merge').toBe(true)
+
+    await page.keyboard.press('Shift+Enter')
+    await expect(textarea).toBeHidden({ timeout: 10_000 })
+    await expect.poll(() => serverText(saved), { timeout: 30_000 }).toBe(COMMITTED_MERGED)
+  }
+
+  // 7. IME composition LEFT ACTIVE (no compositionend before the action) while a remote change
+  // arrives: save-and-close, in-editor save, run from the editor, and clean save-and-close must
+  // all flush the held-back change before reading editorText
+  {
+    const startComposing = (textarea: ReturnType<Page['locator']>, pos: number, inserted: string) =>
+      textarea.evaluate(
+        (el: HTMLTextAreaElement, [p, ins]) => {
+          el.setSelectionRange(p, p)
+          el.dispatchEvent(new CompositionEvent('compositionstart', { data: '' }))
+          if (ins) {
+            const next = el.value.slice(0, p) + ins + el.value.slice(p)
+            el.value = next
+            el.setSelectionRange(p + ins.length, p + ins.length)
+            el.dispatchEvent(new InputEvent('input', { inputType: 'insertCompositionText', data: ins, isComposing: true }))
+          }
+        },
+        [pos, inserted] as const
+      )
+
+    // 7a. save-and-close (Shift+Enter -> onItemEditing) during active composition keeps both
+    {
+      const BASE = '#e2e_ek_ime_close\nfirst line\nkeep line\nclosing line'
+      const BLOCK = '\n\n```_output\nwhile composing close\n```'
+      const { id, saved, textarea } = await createAndOpen(BASE)
+      const pos = BASE.indexOf('first line') + 'first line'.length
+      await startComposing(textarea, pos, ' かん')
+      const COMPOSING = '#e2e_ek_ime_close\nfirst line かん\nkeep line\nclosing line'
+      await remoteWrite(id, saved, BASE + BLOCK)
+      expect((await readEditor(id)).value, 'premise: held back while composing before close').toBe(COMPOSING)
+
+      await page.keyboard.press('Shift+Enter')
+      await expect(textarea).toBeHidden({ timeout: 10_000 })
+      expect(await itemText(page, '#e2e_ek_ime_close'), 'end of edit during active composition merges both').toBe(
+        COMPOSING + BLOCK
+      )
+      await expect
+        .poll(() => serverText(saved), {
+          message: 'saved text after closing edit during active composition holds both',
+          timeout: 30_000,
+        })
+        .toBe(COMPOSING + BLOCK)
+    }
+
+    // 7b. in-editor save (Cmd/Ctrl+S -> onItemSave) during active composition keeps both in editor & server
+    {
+      const BASE = '#e2e_ek_ime_save\nfirst line\nkeep line\nclosing line'
+      const BLOCK = '\n\n```_output\nwhile composing save\n```'
+      const { id, saved, textarea } = await createAndOpen(BASE)
+      const pos = BASE.indexOf('first line') + 'first line'.length
+      await startComposing(textarea, pos, ' かん')
+      const COMPOSING = '#e2e_ek_ime_save\nfirst line かん\nkeep line\nclosing line'
+      await remoteWrite(id, saved, BASE + BLOCK)
+      expect((await readEditor(id)).value, 'premise: held back while composing before in-editor save').toBe(COMPOSING)
+
+      await page.keyboard.press('ControlOrMeta+s')
+      await expect(textarea, 'in-editor save keeps editor open').toBeVisible()
+      const afterSave = await readEditor(id)
+      expect(afterSave.value, 'in-editor save during active composition shows both typing and remote block').toBe(
+        COMPOSING + BLOCK
+      )
+      expect(afterSave.backdropSame, 'backdrop updates after in-editor save flush').toBe(true)
+      expect(
+        await page.evaluate(id => !!(window.__items as any[]).find(i => i.id == id)?.composing, id),
+        'item.composing stays true until the editor reports compositionend'
+      ).toBe(true)
+      await expect
+        .poll(() => serverText(saved), {
+          message: 'in-editor save during active composition persists both typing and remote block',
+          timeout: 30_000,
+        })
+        .toBe(COMPOSING + BLOCK)
+
+      // finish cleanly
+      await textarea.evaluate(el => el.dispatchEvent(new CompositionEvent('compositionend', { data: '' })))
+      await page.keyboard.press('Escape')
+      await expect(textarea).toBeHidden({ timeout: 10_000 })
+    }
+
+    // 7c. run from the editor (Alt+Enter -> runItem) during active composition with a held-back
+    // remote line arriving BEFORE the caret: flushes before capturing selection and restores once
+    // at the post-merge offset (not the stale pre-merge offset after the tick)
+    {
+      const BASE = '#e2e_ek_ime_run\nheader line\nkeep line\ntyped line\n```js_input\n2 + 2\n```'
+      const REMOTE = '#e2e_ek_ime_run\nheader line\nremote prefix line\nkeep line\ntyped line\n```js_input\n2 + 2\n```'
+      const { id, saved, textarea } = await createAndOpen(BASE)
+      const pos = BASE.indexOf('typed line') + 'typed line'.length
+      await startComposing(textarea, pos, ' かん')
+      const COMPOSING = '#e2e_ek_ime_run\nheader line\nkeep line\ntyped line かん\n```js_input\n2 + 2\n```'
+      const oldCaret = pos + ' かん'.length
+      await remoteWrite(id, saved, REMOTE)
+      const beforeRun = await readEditor(id)
+      expect(beforeRun.value, 'premise: held back while composing before run').toBe(COMPOSING)
+      expect(beforeRun.caret, 'premise: caret sits at pre-merge offset before run').toEqual([oldCaret, oldCaret])
+
+      await page.keyboard.press('Alt+Enter')
+      await expect
+        .poll(() => readEditor(id).then(r => /```_output\n4\n```/.test(r.value ?? '')), {
+          message: 'run from editor produces output',
+          timeout: 10_000,
+        })
+        .toBe(true)
+      // wait past any scheduled tick/frame restoration so a stale pre-merge restore would show up
+      await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+      const afterRun = await readEditor(id)
+      const expectedCaret = afterRun.value!.indexOf('typed line かん') + 'typed line かん'.length
+      expect(expectedCaret, 'premise: remote prefix shifted caret past old offset').toBeGreaterThan(oldCaret)
+      expect(afterRun.caret, 'caret stays at post-merge position after run during composition').toEqual([
+        expectedCaret,
+        expectedCaret,
+      ])
+      expect(afterRun.text, 'run from editor during active composition keeps both typing and remote text').toContain(
+        'typed line かん'
+      )
+      expect(afterRun.text, 'run from editor during active composition keeps remote prefix in item.text').toContain(
+        'remote prefix line'
+      )
+      expect(afterRun.value, 'editor keeps remote prefix after run during active composition').toContain(
+        'remote prefix line'
+      )
+
+      await textarea.evaluate(el => el.dispatchEvent(new CompositionEvent('compositionend', { data: '' })))
+      await page.keyboard.press('Shift+Enter')
+      await expect(textarea).toBeHidden({ timeout: 10_000 })
+    }
+
+    // 7d. end of edit with NOTHING typed against base while composition is active: takes incoming text
+    {
+      const BASE = '#e2e_ek_ime_clean\noriginal line'
+      const REMOTE = '#e2e_ek_ime_clean\nreplaced during clean composition'
+      const { id, saved, textarea } = await createAndOpen(BASE)
+      await startComposing(textarea, BASE.length, '')
+      await remoteWrite(id, saved, REMOTE)
+      expect((await readEditor(id)).value, 'premise: clean composing editor held back until edit ends').toBe(BASE)
+
+      await page.keyboard.press('Shift+Enter')
+      await expect(textarea).toBeHidden({ timeout: 10_000 })
+      expect(
+        await itemText(page, '#e2e_ek_ime_clean'),
+        'ending an edit with nothing typed during active composition keeps the incoming text'
+      ).toBe(REMOTE)
+      await expect
+        .poll(() => serverText(saved), {
+          message: 'server still holds incoming text rather than old base',
+          timeout: 30_000,
+        })
+        .toBe(REMOTE)
+    }
+  }
+
+  // 8. after a Run from an open editor (typed text and output copied into item.text without saving),
+  // a remote touch and a remote change of another line both use savedText as base: the typed line
+  // and output survive, the item stays unsaved, and saving writes the intended text
+  {
+    // 8a. Run from open editor (also checking backward selection direction survives Run) -> remote touch
+    {
+      const BASE = '#e2e_ek_run_touch\nheader line\nkeep line\ntyped line\n```js_input\n3 + 4\n```'
+      const { id, saved, textarea } = await createAndOpen(BASE)
+      const insertAt = BASE.indexOf('typed line') + 'typed line'.length
+      await textarea.evaluate((el: HTMLTextAreaElement, pos) => el.setSelectionRange(pos, pos), insertAt)
+      await page.keyboard.type(' added before run')
+      const selStart = insertAt + 1
+      const selEnd = selStart + 'added'.length
+      await textarea.evaluate(
+        (el: HTMLTextAreaElement, [s, e]) => el.setSelectionRange(s, e, 'backward'),
+        [selStart, selEnd] as const
+      )
+      await page.keyboard.press('Alt+Enter')
+      await expect
+        .poll(() => readEditor(id).then(r => /```_output\n7\n```/.test(r.value ?? '')), {
+          message: 'run from open editor appends output without closing',
+          timeout: 10_000,
+        })
+        .toBe(true)
+      await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+      const afterRun = await readEditor(id)
+      const RAN_TEXT = afterRun.value!
+      expect(RAN_TEXT, 'premise: typed line is in editor after run').toContain('typed line added before run')
+      expect(RAN_TEXT, 'premise: output is in editor after run').toContain('```_output\n7\n```')
+      expect(afterRun.caret, 'run keeps non-collapsed selection offsets').toEqual([selStart, selEnd])
+      expect(afterRun.dir, 'run keeps backward selection direction').toBe('backward')
+      expect(await serverText(saved), 'premise: run from editor did not save to server').toBe(BASE)
+
+      // mere touch from elsewhere (same persisted text BASE, newer time)
+      await remoteWrite(id, saved, BASE)
+      const afterTouch = await readEditor(id)
+      expect(afterTouch.value, 'remote touch after Run keeps typed line and output').toBe(RAN_TEXT)
+      expect(afterTouch.signVisible, 'remote touch after Run raises no overlap sign').toBe(false)
+
+      // item still counts as unsaved: Escape prompts discard, Cancel keeps draft + output
+      await page.keyboard.press('Escape')
+      await expect(page.getByText(/Discard unsaved changes to #e2e_ek_run_touch/)).toBeVisible({ timeout: 10_000 })
+      await page.locator('.modal .button.cancel', { hasText: 'Cancel' }).click()
+      await expect(page.locator('.modal')).toBeHidden({ timeout: 10_000 })
+      expect((await readEditor(id)).value, 'cancelling discard after touch keeps draft and output').toBe(RAN_TEXT)
+
+      await textarea.focus()
+      await page.keyboard.press('Shift+Enter')
+      await expect(textarea).toBeHidden({ timeout: 10_000 })
+      await expect
+        .poll(() => serverText(saved), {
+          message: 'save after Run + remote touch persists typed line and output',
+          timeout: 30_000,
+        })
+        .toBe(RAN_TEXT)
+    }
+
+    // 8b. Run from open editor -> remote change of another line (disjoint) -> merged, unsaved, saved
+    {
+      const BASE = '#e2e_ek_run_edit\nheader line\nkeep line\ntyped line\n```js_input\n5 + 6\n```'
+      const { id, saved, textarea } = await createAndOpen(BASE)
+      const insertAt = BASE.indexOf('typed line') + 'typed line'.length
+      await textarea.evaluate((el: HTMLTextAreaElement, pos) => el.setSelectionRange(pos, pos), insertAt)
+      await page.keyboard.type(' added before run')
+      await page.keyboard.press('Alt+Enter')
+      await expect
+        .poll(() => readEditor(id).then(r => /```_output\n11\n```/.test(r.value ?? '')), {
+          message: 'run from open editor appends output before remote edit',
+          timeout: 10_000,
+        })
+        .toBe(true)
+      const RAN_TEXT = (await readEditor(id)).value!
+      expect(await serverText(saved), 'premise: run from editor did not save before remote edit').toBe(BASE)
+
+      const REMOTE_EDIT = BASE.replace('header line', 'header line remote')
+      const EXPECTED = RAN_TEXT.replace('header line', 'header line remote')
+      await remoteWrite(id, saved, REMOTE_EDIT)
+      const afterRemote = await readEditor(id)
+      expect(afterRemote.value, 'remote edit of another line after Run merges with typed line and output').toBe(EXPECTED)
+      expect(afterRemote.signVisible, 'disjoint remote edit after Run raises no overlap sign').toBe(false)
+      expect(afterRemote.backdropSame, 'backdrop matches merged draft after Run + remote edit').toBe(true)
+
+      // item still counts as unsaved: Escape prompts discard, Cancel keeps merged draft
+      await textarea.focus()
+      await page.keyboard.press('Escape')
+      await expect(page.getByText(/Discard unsaved changes to #e2e_ek_run_edit/)).toBeVisible({ timeout: 10_000 })
+      await page.locator('.modal .button.cancel', { hasText: 'Cancel' }).click()
+      await expect(page.locator('.modal')).toBeHidden({ timeout: 10_000 })
+      expect((await readEditor(id)).value, 'cancelling discard keeps merged draft after Run + remote edit').toBe(
+        EXPECTED
+      )
+
+      await textarea.focus()
+      await page.keyboard.press('Shift+Enter')
+      await expect(textarea).toBeHidden({ timeout: 10_000 })
+      await expect
+        .poll(() => serverText(saved), {
+          message: 'save after Run + remote edit persists remote line, typed line, and output',
+          timeout: 30_000,
+        })
+        .toBe(EXPECTED)
+    }
+
+    // 8c. a Run of an item that HAS its output already writes the editor twice (the old output
+    // cleared, then the same one in again): a backward selection below the output, which lies
+    // beyond the shorter text in between, is the same selection afterwards (the code review of
+    // 2026-11-29: the first write cut its ends to that text, and the second kept the cut ones)
+    {
+      const BASE = '#e2e_ek_run_again\n```js_input\n"abcdefghij"\n```\n```_output\nabcdefghij\n```\nfooter'
+      const { id, textarea } = await createAndOpen(BASE)
+      const selStart = BASE.lastIndexOf('footer')
+      const selEnd = selStart + 'footer'.length
+      await textarea.evaluate(
+        (el: HTMLTextAreaElement, [s, e]) => el.setSelectionRange(s, e, 'backward'),
+        [selStart, selEnd] as const
+      )
+      const ranAt = () => page.evaluate(id => (window.__items as any[]).find(i => i.id == id)?.time as number, id)
+      const before = await ranAt()
+      await page.keyboard.press('Alt+Enter')
+      await expect.poll(ranAt, { message: "the run is done (it sets the item's time)", timeout: 10_000 }).toBeGreaterThan(before)
+      await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+      const again = await readEditor(id)
+      expect(again.value, 'premise: the run made the same text again').toBe(BASE)
+      expect(again.caret, 'a selection below the output keeps its ends through a second run').toEqual([selStart, selEnd])
+      expect(again.dir, 'and its direction').toBe('backward')
+      expect(again.value!.slice(again.caret![0], again.caret![1]), 'and so its characters').toBe('footer')
+      await page.keyboard.press('Escape')
+      await expect(textarea).toBeHidden({ timeout: 10_000 })
+    }
+  }
+})
+
 test('a data-selection over url text maps past the zero-width spaces in the editor', async ({ page }) => {
   await loadAdmin(page)
   // the todoer-shaped case: raw-domain offsets over an item whose long urls get ZWSP-augmented

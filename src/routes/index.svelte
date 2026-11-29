@@ -1339,21 +1339,6 @@
       if (text.length >= writeConfirmLength) {
         if (!confirm(`Write ${text.length} bytes (type '${type}') into ${this.name}?`)) return false // cancel write
       }
-      // maintain selection on textarea if editing and textarea is available (may not be for newly created item)
-      if (item(this.id)?.editing) {
-        let textarea = textArea(item(this.id).index)
-        if (textarea) {
-          let selectionStart = textarea.selectionStart
-          let selectionEnd = textarea.selectionEnd
-          tick().then(() => {
-            let textarea = textArea(indexFromId.get(this.id))
-            if (!textarea) return
-            textarea.selectionStart = selectionStart
-            textarea.selectionEnd = selectionEnd
-          })
-        }
-      }
-
       let __item = item(this.id) // writeable item
       if (type.trim()) {
         // typed-block writes run the block primitives over the GRAMMAR VIEW and restore
@@ -1388,8 +1373,8 @@
       if (!options['skip_save']) saveItem(this.id) // sets item.saving, which e.g. helps skip edit cancel confirmation
 
       items = items // trigger svelte render for saving state AND new text if editing
-      // if editing, we need to update both editorText and textarea value
-      if (this.editing) textArea(__item.index).value = __item.editorText = __item.text
+      // if editing, update both editorText and textarea value with ZWSPs while keeping selection
+      if (this.editing) writeOpenEditorText(__item, __item.text)
 
       // update all other item state (including dependents)
       // note this can be slow on items with many dependents, e.g. #util/core
@@ -4742,11 +4727,14 @@
   // see Editor.svelte onInput), while item.text is assigned only when editing ends
   // (onItemEditing), so the first test alone is false mid-edit. the one predicate behind the tab
   // close's discard prompt (onBeforeUnload) and the page-cache restore's (onPageShow)
+  const editorUnsaved = item =>
+    item.editing && item.editorText != null && removeZWSP(item.editorText) != removeZWSP(item.text)
+
   function unsaved(item) {
     return (
       item.text != item.savedText ||
       // both sides stripped: a legacy item's stored text can carry a ZWSP (every save path strips them now)
-      (item.editing && item.editorText != null && removeZWSP(item.editorText) != removeZWSP(item.text))
+      editorUnsaved(item)
     )
   }
 
@@ -4763,7 +4751,7 @@
   // select names such an item by (selectName: two entries of a log share the log's label)
   function unsavedEntries(lost: (item) => boolean): UnsavedEntry[] {
     return items.filter(lost).map(item => {
-      const typed = item.editing && item.editorText != null && removeZWSP(item.editorText) != removeZWSP(item.text)
+      const typed = editorUnsaved(item)
       const own = item.labelUnique ? item.labelText || item.label : ''
       return {
         name: unsavedName(own, typed ? item.editorText : item.text, own ? '' : selectName(item)),
@@ -8676,6 +8664,10 @@
     // console.debug(`item ${index} editing: ${editing}, editingItems:${editingItems}, focusedItem:${focusedItem}`);
     let item = items[index]
 
+    // if a remote change was held back during an active IME composition, apply it before reading
+    // editorText so saving/running keeps both and cancelling compares against the right draft
+    if (!editing) flushPendingRemoteToOpenEditor(item)
+
     // copy item.text to item.editorText or vice versa
     // make sure to remove any ZWSPs from editorText
     // (a cancellation or deletion that has to ask first copies nothing: the draft stays in the editor while the app
@@ -8745,6 +8737,7 @@
           })
         )
         item.editing = true // back to editing for now (the editor keeps its draft, the item its text)
+        if (item.remoteConflict) items = items
         return
       }
       if (!deleteIntent) discardEdits()
@@ -8792,6 +8785,9 @@
     if (editing) {
       // started editing
       item.editingPromoted = false
+      item.remoteConflict = false
+      item.pendingRemoteBase = null
+      item.composing = false
       editingItems.push(index)
       lastEditorChangeTime = 0 // disable debounce even if editor focused
       onEditorChange(editorText) // editing state (and possibly time) has changed
@@ -8810,6 +8806,9 @@
     } else {
       // stopped editing
       item.editingPromoted = false
+      item.remoteConflict = false
+      item.pendingRemoteBase = null
+      item.composing = false
       editingItems.splice(editingItems.indexOf(index), 1)
       // NOTE: onItemFocused may not get invoked (and item.focused may remain true) on destroyed editors
       if (focusedItem == index) {
@@ -9056,29 +9055,28 @@
       return
     }
 
-    // maintain selection on textarea if editing
-    if (item.editing) {
-      let textarea = textArea(index)
-      let selectionStart = textarea.selectionStart
-      let selectionEnd = textarea.selectionEnd
-      tick().then(() => {
-        let textarea = textArea(indexFromId.get(item.id))
-        if (!textarea) return
-        textarea.selectionStart = selectionStart
-        textarea.selectionEnd = selectionEnd
-      })
-    }
     const runItem = () => {
       const index = indexFromId.get(item.id)
       if (index === undefined) return // item deleted
-      if (item.editing) item.text = item.editorText.replace(/\u200B/g, '')
+      // ONE range for the whole run: the editor's selection as it stands once a held-back remote
+      // change is in, by raw characters and with its direction. the run writes the editor twice
+      // (the old output cleared, then the new one in), and a range read again at the second write
+      // would be the first write's, cut to the shorter text in between: a second Run collapsed a
+      // selection below the output (the code review of 2026-11-29). it is put back against the
+      // final text also where item code has written that text already
+      let range = null
+      if (item.editing) {
+        flushPendingRemoteToOpenEditor(item)
+        range = openEditorRange(item)
+        item.text = item.editorText.replace(/\u200B/g, '')
+      }
       item.text = clearRunArtifacts(item.text)
-      if (item.editing) textArea(index).value = item.editorText = item.text
+      if (item.editing) writeOpenEditorText(item, item.text, undefined, range)
       const selection = selectionOf(item) // read before the text changes the item's name
       itemTextChanged(index, item.text) // updates tags, label, deps, etc before JS eval
       const jsout = appendJSOutput(index) // can return promise
       item.time = Date.now()
-      if (item.editing) textArea(index).value = item.editorText = item.text
+      if (item.editing) writeOpenEditorText(item, item.text, undefined, range)
       // a query that selected the item follows it to its new name, unless the run's code has navigated since
       // (followSelection)
       followSelection(item, selection)
@@ -9099,8 +9097,10 @@
     if (index < 0) index = focusedItem
     const item = items[index]
     if (!item.editing) return // should not happen unless editing
+    flushPendingRemoteToOpenEditor(item)
     // fetch editor text into item.text, remove any ZWSPs
     item.text = item.editorText.replace(/\u200B/g, '')
+    item.remoteConflict = false
 
     // note we want to trigger itemTextChanged, which e.g. will trigger _on_item_change based on deephash change, NOT based on change from savedText, which can be somewhat arbitrary when saves get delayed/chained and cause user edits (to item.text) to get bundled into the delayed save without triggering itemTextChanged/_on_item_change; note coupling itemTextChanged/_on_item_change with user-triggered save is pretty intuitive even though technically it is not necessary (e.g. triggering could always get delayed until close of editing as a rule)
     // if (item.text != item.savedText) itemTextChanged(index, item.text)
@@ -9318,11 +9318,115 @@
   function editItem(index: number) {
     items[index].editing = true
     items[index].editingPromoted = false
+    items[index].remoteConflict = false
+    items[index].pendingRemoteBase = null
+    items[index].composing = false
     // as onItemEditing when a click opens the editor: the editor's text starts as the item's, and
     // unsaved() reads it as the open editor's typed text (an undefined one binds as '' and would
     // read as an edit of the whole item with nothing typed)
     items[index].editorText = items[index].text
     editingItems.push(index)
+  }
+
+  // the selection of an item's open editor: its ends by raw characters (the ZWSPs aside) and its
+  // direction, or null where the item has no textarea
+  function openEditorRange(item) {
+    const liveIndex = indexFromId.get(item.id)
+    const textarea = liveIndex === undefined ? null : textArea(liveIndex)
+    if (!textarea) return null
+    return {
+      start: rawOffset(textarea.value, textarea.selectionStart),
+      end: rawOffset(textarea.value, textarea.selectionEnd),
+      dir: textarea.selectionDirection,
+    }
+  }
+
+  // writes raw `text` into an item's open editor with ZWSP augmentation, keeping the textarea's
+  // selection on the same raw character offsets (or mapped via `mapRawOffset`) and direction
+  // without stealing focus. the selection kept is the textarea's own as it stands, or `range`
+  // where the caller gives one (openEditorRange, read before several writes of one action): that
+  // one is put back also where the textarea holds the text already
+  function writeOpenEditorText(
+    item,
+    text: string,
+    mapRawOffset?: (offset: number) => number,
+    range?: ReturnType<typeof openEditorRange>
+  ) {
+    const nextValue = insertZWSP(removeZWSP(text ?? ''))
+    item.editorText = nextValue
+    const liveIndex = indexFromId.get(item.id)
+    const textarea = liveIndex === undefined ? null : textArea(liveIndex)
+    if (!textarea || (!range && textarea.value === nextValue)) return
+    const { start: rawStart, end: rawEnd, dir } = range ?? openEditorRange(item)
+    const wasFocused = document.activeElement === textarea
+    const newStart = zwspOffset(nextValue, mapRawOffset ? mapRawOffset(rawStart) : rawStart)
+    const newEnd = zwspOffset(nextValue, mapRawOffset ? mapRawOffset(rawEnd) : rawEnd)
+    if (textarea.value !== nextValue) textarea.value = nextValue
+    textarea.setSelectionRange(newStart, newEnd, dir)
+    if (!wasFocused && document.activeElement === textarea) textarea.blur()
+  }
+
+  // keeps unsaved typing in an open editor when a remote `modified` document changes the item from
+  // the last shared server text (`baseText`, i.e. `item.savedText` before the snapshot is applied)
+  // to the incoming `item.text` (called live from the items listener, and on compositionend/flush
+  // when a remote change arrived mid-IME composition):
+  // - incoming equal to `baseText` (e.g. touch/attr update): leaves the editor untouched;
+  // - clean editor (draft equal to `baseText`): takes the incoming text as before;
+  // - non-overlapping changes: merges both and maps caret/selection through ZWSP + merge offsets;
+  // - overlapping changes: keeps the owner's whole draft verbatim and raises `item.remoteConflict`
+  //   (sticky until editing ends or Cmd+S saves over it)
+  function applyRemoteToOpenEditor(item, baseText: string, force = false) {
+    if (!force && !item.editing) return
+    if (!force && item.composing) {
+      item.pendingRemoteBase ??= baseText
+      return
+    }
+    const liveIndex = indexFromId.get(item.id)
+    const textarea = liveIndex === undefined ? null : textArea(liveIndex)
+    const prevValue = textarea ? textarea.value : item.editorText
+    const decision = decideRemoteEditorUpdate(
+      removeZWSP(baseText ?? ''),
+      prevValue == null ? null : removeZWSP(prevValue),
+      removeZWSP(item.text ?? '')
+    )
+    if (decision.kind === 'keep') return
+    if (decision.kind === 'conflict') {
+      item.remoteConflict = true
+      return
+    }
+    if (decision.kind === 'take') {
+      const nextValue = insertZWSP(removeZWSP(decision.text))
+      item.editorText = nextValue
+      if (textarea && textarea.value !== nextValue) textarea.value = nextValue
+      return
+    }
+    writeOpenEditorText(item, decision.text, decision.mapOffset)
+  }
+
+  // applies a remote change held back during an active IME composition immediately before the
+  // editor's text is read (onItemSave, runItem, or the end of editing in onItemEditing), keeping
+  // `item.composing` as the editor reports it
+  function flushPendingRemoteToOpenEditor(item) {
+    if (item.pendingRemoteBase == null) return
+    const baseText = item.pendingRemoteBase
+    item.pendingRemoteBase = null
+    applyRemoteToOpenEditor(item, baseText, true /* force */)
+  }
+
+  function onItemCompositionChange(id: string, composing: boolean, value?: string) {
+    const index = indexFromId.get(id)
+    if (index === undefined) return
+    const item = items[index]
+    item.composing = composing
+    if (!composing && item.pendingRemoteBase != null) {
+      if (value !== undefined && item.editing) item.editorText = insertZWSP(value)
+      if (item.editing) {
+        flushPendingRemoteToOpenEditor(item)
+        items = items
+      } else {
+        item.pendingRemoteBase = null
+      }
+    }
   }
 
   function restoreItemEditor(id) {
@@ -9932,7 +10036,8 @@
     PROBE_RELOAD_KEY,
     type ProbeOutcome,
   } from '../page_lifecycle'
-  import { removeZWSP } from '../zwsp'
+  import { insertZWSP, rawOffset, removeZWSP, zwspOffset } from '../zwsp'
+  import { decideRemoteEditorUpdate } from '../editor_merge'
   import {
     buildHiddenIndex,
     canonicalHolders,
@@ -11703,7 +11808,11 @@
                     if (index === undefined) return // nothing to modify
                     let item = items[index]
                     // decided BEFORE the text is replaced: an attribute-only remote update keeps the
-                    // tab's transient mark (its overwrite protection), a remote edit clears it
+                    // tab's transient mark (its overwrite protection), a remote edit clears it.
+                    // for an open editor, the merge base is the last text shared with the server
+                    // (`savedText`), not `item.text` (which Run or `_Item.write` can advance locally
+                    // without saving, and which a partial apply leaves mutated across a witness retry)
+                    const baseText = item.savedText
                     const pushable = pushableAfterRemoteModify(item, savedItem.text)
                     item.time = item.savedTime = savedItem.time
                     item.text = item.savedText = savedItem.text
@@ -11731,8 +11840,8 @@
                       true /* keep_time */,
                       true /* remote */
                     )
-                    // if editing, we need to update both editorText and textarea value
-                    if (item.editing) textArea(index).value = item.editorText = item.text
+                    // if editing, keep/merge unsaved typing instead of replacing the editor
+                    if (item.editing) applyRemoteToOpenEditor(item, baseText)
 
                     lastEditorChangeTime = 0 // disable debounce even if editor focused
                     onEditorChange(editorText) // item time/text has changed
@@ -13911,6 +14020,7 @@
                 onEditing={onItemEditing}
                 onFocused={onItemFocused}
                 onEdited={onItemEdited}
+                onCompositionChange={onItemCompositionChange}
                 onEditorKeyDown={onItemEditorKeyDown}
                 onRun={onItemRun}
                 onSave={onItemSave}
@@ -13934,6 +14044,7 @@
                 text={item.text}
                 bind:editorText={item.editorText}
                 bind:editing={item.editing}
+                remoteConflict={!!item.remoteConflict}
                 bind:focused={item.focused}
                 editable={item.editable}
                 pushable={item.pushable}

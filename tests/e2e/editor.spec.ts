@@ -1700,8 +1700,9 @@ test("the editor redraws its coloured text for a changed text, not for a moved c
   // backdrop's first node says whether the backdrop was replaced
   await loadAdmin(page)
   const LABEL = '#e2e_caret'
-  const lines = ['first (a [b] {c}) line', 'second line with plain words in it', 'third } line', '```js_input', '1 + 1', '```']
-  await page.evaluate(text => void window._create(text), `${LABEL} a note\n${lines.join('\n')}`)
+  const URL = 'https://example.com/some/very/long/path/with/segments'
+  const lines = [`first ${URL} (a [b] {c}) line`, 'second line with plain words in it', 'third } line', '```js_input', '1 + 1', '```']
+  await page.evaluate(text => void window._create(text), `${LABEL} a note\n\n${lines.join('\n')}`)
   await expect.poll(() => savedId(page, LABEL), { timeout: 30_000 }).toBeTruthy()
   const saved = (await savedId(page, LABEL))!
   await page.evaluate(label => (window as any).MindBox.set(label, { scroll: true }), LABEL)
@@ -1780,22 +1781,23 @@ test("the editor redraws its coloured text for a changed text, not for a moved c
   }, [open, open + 5])
   expect(await editor(), 'and growing on leaves the backdrop as it is').toEqual({ same: true, marks: [], kept: true })
 
-  // THE CARET PUT BACK AFTER THE TEXT WAS REPLACED keeps its marks (the code review of 2026-11-28): a
-  // run from the editor (Option+Enter) appends its output, which moves the caret to the text's end,
-  // where the pass draws; the editor then puts the ends back, the ones it had told already
+  // THE CARET PUT BACK AFTER THE TEXT WAS REPLACED keeps its marks (the code review of 2026-11-28)
+  // AND keeps the URL's ZWSP wrap points and raw character position across local writes: a run from
+  // the editor (Option+Enter) or `_Item.write` must write ZWSP-augmented text and restore raw offsets
+  expect(await textarea.evaluate((el: HTMLTextAreaElement) => el.value.includes('\u200B')), 'premise: URL ahead of bracket carries ZWSP wrap points').toBe(true)
   await at('(a [b]', 1)
   await expect.poll(editor).toMatchObject({ marks: PAIR })
   await page.keyboard.press('Alt+Enter')
-  const ran = async () => ({ ...(await editor()), ...(await textarea.evaluate((el: HTMLTextAreaElement) => ({ output: /```_output\n2\n```/.test(el.value), caret: [el.selectionStart, el.selectionEnd] }))) })
-  await expect.poll(ran, { message: "a run's output is appended, the caret is where it was, and its pair is marked" }).toMatchObject({ same: true, output: true, caret: [open, open], marks: PAIR })
+  const ran = async () => ({ ...(await editor()), ...(await textarea.evaluate((el: HTMLTextAreaElement) => ({ output: /```_output\n2\n```/.test(el.value), zwsp: el.value.includes('\u200B'), caret: [el.selectionStart, el.selectionEnd] }))) })
+  await expect.poll(ran, { message: "a run's output is appended, ZWSP wrap points stay, the caret is where it was, and its pair is marked" }).toMatchObject({ same: true, output: true, zwsp: true, caret: [open, open], marks: PAIR })
   // and where no event of the selection's can tell, the editor open and the focus elsewhere (the
   // box): a write into the item replaces its text and puts the ends back afterwards
   await focusMindbox(page)
   await page.evaluate(label => void window._item(label, true)!.write('written', '_output'), LABEL)
-  const written = async () => ({ ...(await editor()), ...(await textarea.evaluate((el: HTMLTextAreaElement) => ({ focused: document.activeElement === el, output: el.value.includes('written'), caret: [el.selectionStart, el.selectionEnd] }))) })
+  const written = async () => ({ ...(await editor()), ...(await textarea.evaluate((el: HTMLTextAreaElement) => ({ focused: document.activeElement === el, output: el.value.includes('written'), zwsp: el.value.includes('\u200B'), caret: [el.selectionStart, el.selectionEnd] }))) })
   await expect
-    .poll(written, { message: 'a write into the open item, its editor without the focus: the text is shown, the caret is where it was, and its pair is marked' })
-    .toMatchObject({ same: true, focused: false, output: true, caret: [open, open], marks: PAIR })
+    .poll(written, { message: 'a write into the open item, its editor without the focus: the text keeps ZWSPs, the caret is where it was, and its pair is marked' })
+    .toMatchObject({ same: true, focused: false, output: true, zwsp: true, caret: [open, open], marks: PAIR })
   await textarea.evaluate((el: HTMLTextAreaElement) => el.focus())
   await expect(textarea).toBeFocused()
 

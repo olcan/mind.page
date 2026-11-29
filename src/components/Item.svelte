@@ -110,6 +110,7 @@
   // for a state that renders no dom/console trace of its own
   export let failedTests = false
   export let editing = false
+  export let remoteConflict = false
   export let focused = false
   export let saving = false
   // a RUNNING item is marked by a small spinning circle left of its number, and left of the edit
@@ -203,6 +204,7 @@
   // (the callback prop itself is still read; its parent value is stable, so that read is safe)
   export let onFocused = (index: number, focused: boolean) => {}
   export let onEdited = (index: number, text: string) => {}
+  export let onCompositionChange = (id: string, composing: boolean, value?: string) => {}
   export let onEditorKeyDown = (e: KeyboardEvent) => {}
   export let onEscape = e => true // false means handled/ignore
   export let onPastedImage = (url: string, file: File, size_handler = null) => {}
@@ -300,7 +302,7 @@
     // onIndexClick, and this is the press's first listener above it)
     // the same for a mouse's press on a state circle, which pushes or previews with the focus
     // where it was
-    if (mark || (e.target as HTMLElement).closest?.('.item-menu .running-mark')) e.preventDefault()
+    if (mark || (e.target as HTMLElement).closest?.('.item-menu .running-mark, .remote-conflict')) e.preventDefault()
   }
   // whether a text selection stands in `node` (its anchor or its focus): a click there is no tap. the test of
   // the item's edit taps (onClick) and of the taps on an inert block (src/inert_blocks.ts), each of which
@@ -2779,6 +2781,16 @@
         {/if}
       </div>
 
+      <!-- always mounted while editing so a screen reader's live region announces the overlap notice
+           when it appears without moving focus out of the textarea -->
+      <div class="remote-conflict-region" role="status" aria-live="polite">
+        {#if remoteConflict}
+          <div class="remote-conflict">
+            Changed elsewhere while editing — saving will replace that change.
+          </div>
+        {/if}
+      </div>
+
       <Editor
         id_suffix={id}
         bind:this={editor}
@@ -2787,6 +2799,7 @@
         bind:focused
         bind:selectionStart
         bind:selectionEnd
+        syncText={false}
         resume={resumeEditor}
         cancelOnDelete={fixed}
         onRun={() => onRun(index, null, undefined, true) /* the editor's own key: a run from this item's editor */}
@@ -2795,6 +2808,7 @@
         {onNext}
         onFocused={focused => onFocused(focused ? index : -1, focused)}
         onEdited={text => onEdited(index, text)}
+        onCompositionChange={(composing, value) => onCompositionChange(id, composing, value)}
         {onEditorKeyDown}
         {onEscape}
         {onPastedImage}
@@ -3432,6 +3446,22 @@
   }
   .editing {
     border-color: transparent; /* border is visible but NOT updated while editing, so we hide for now */
+  }
+  /* overlap sign for an open editor whose lines changed elsewhere meanwhile: amber warning tint
+     matching .inert-invalid/.warning and compact note typography matching .running-mark.noted,
+     placed above the editor clear of .edit-menu's 4px overhang so it never steals focus or gets
+     clipped on narrow viewports */
+  .remote-conflict {
+    margin: 6px 0 4px;
+    padding: 5px 10px;
+    border: 1px solid rgba(255, 180, 60, 0.5);
+    border-radius: 4px;
+    background: rgba(255, 180, 60, 0.12);
+    color: #f2d29b;
+    font-size: 13px;
+    line-height: 1.35;
+    -webkit-user-select: none;
+    user-select: none;
   }
 
   /* .item.saving {

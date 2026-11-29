@@ -6,7 +6,7 @@ import _ from 'lodash'
 ;(globalThis as any).window = { _shortcut_hosts: [] }
 ;(globalThis as any)._ = _
 
-import { insertZWSP, removeZWSP, zwspOffset } from '../../src/zwsp.js'
+import { insertZWSP, rawOffset, removeZWSP, zwspOffset } from '../../src/zwsp.js'
 
 // the raw<->augmented offset contract (see src/zwsp.ts): the editor's textarea holds
 // insertZWSP(text), while data-selection and MindBox selection offsets index the RAW text.
@@ -56,6 +56,13 @@ test('zwspOffset maps raw offsets so sliced selections strip back to the raw ran
   expect(zwspOffset(aug, rawAtZwsp)).toBe(zwsp)
   // out-of-range raw offsets clamp to the augmented length
   expect(zwspOffset(aug, TODO.length + 100)).toBe(aug.length)
+  // rawOffset inverts zwspOffset at every raw position and collapses ZWSP boundaries cleanly
+  for (let r = 0; r <= TODO.length; r++) {
+    expect(rawOffset(aug, zwspOffset(aug, r)), `raw ${r}`).toBe(r)
+  }
+  expect(rawOffset(aug, zwsp + 1)).toBe(rawAtZwsp)
+  expect(rawOffset(aug, -5)).toBe(0)
+  expect(rawOffset(aug, aug.length + 50)).toBe(TODO.length)
 })
 
 test('a closing quote after a url is not part of it: no ZWSP lands after the quote', () => {

@@ -38,3 +38,12 @@ export function zwspOffset(value: string, raw: number): number {
   while (i < value.length && n < raw) if (value[i++] != '\u200B') n++
   return i
 }
+
+// inverse of zwspOffset: maps an offset in the ZWSP-augmented `value` to the corresponding
+// offset in the RAW text (the count of non-ZWSP characters before `offset`)
+export function rawOffset(value: string, offset: number): number {
+  const end = Math.max(0, Math.min(offset, value.length))
+  let n = 0
+  for (let i = 0; i < end; i++) if (value[i] != '\u200B') n++
+  return n
+}
