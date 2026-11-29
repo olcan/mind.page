@@ -11,33 +11,43 @@
 // cancelled the keystroke and blurred the editor after two or three characters, losing the
 // rest of the transcription (issues/Dictated Text Triggers Escape And Blurs The Editor).
 //
-// `e.key` separates the two cases exactly, but not by length: a key value is either a KEY NAME
-// (`Escape`, `Enter`, `ArrowUp`, `F5`, `Dead`, `Process` -- two or more ASCII alphanumerics,
-// starting with a letter, per the UI Events key-value tables) or the CHARACTER the key produces,
-// which can be one code unit (`T`), a surrogate pair (an emoji, `length` 2) or a base character
-// with combining marks. So the test is "not a name", never "one character long": counting code
-// units would let an emoji on the Escape keycode take the cancel branch again.
+// `e.key` tells what was sent: the CHARACTER the key produces, of any width (one code unit, `T`; a
+// surrogate pair, an emoji of `length` 2; a base character with combining marks), where a real
+// press of that keycode reports the key's own NAME. The test was never "one character long":
+// counting code units let an emoji on the Escape keycode take the cancel branch again.
+//
+// A virtual keyboard sends NAMED keys the same way, and the first of them lands on Escape's keycode
+// too: a paste by `wtype -M shift -k Insert` arrives with `code: 'Escape'` and `key: 'Insert'`, and
+// was read as Escape, so the editor cancelled and its cancel called the paste off (the desktop's
+// emoji picker; issues/Remapped Named Keys From wtype Trigger Escape In Editor). So on a guarded
+// code the event's own key is believed whenever it says something else than the code does, a
+// character or another key's name. Three named values say no more than "no key yet" and keep the
+// code: `Dead` (a dead key composing), `Process` (an input method composing) and `Unidentified`.
 //
 // Only the codes a real press reports with a NAMED key value are guarded, so every shortcut that
 // compares a physical code (`KeyS`, `Slash`, `Backquote`, `Space`, the layout keys) is untouched,
-// and a real press of a guarded key is untouched too: its `e.key` is a name (`NumpadEnter` reports
-// `Enter`, a name, so it keeps its own code as before).
+// and a real press of a guarded key is untouched too where its `e.key` is the code's own name.
+// `NumpadEnter` with `Enter` keeps its own code as before. Any other real press whose two names
+// differ is read by its key as well: a function-row key that reports a brightness or volume
+// action on an `F` code, or a guarded key that the system itself has remapped to another named key.
 const REMAPPED_AS_NAMED =
   /^(Escape|Enter|NumpadEnter|Tab|Backspace|Delete|Insert|Home|End|Page(Up|Down)|Arrow(Up|Down|Left|Right)|F\d+)$/
-const KEY_NAME = /^[A-Za-z][A-Za-z0-9]+$/
+const NO_KEY_YET = /^(Dead|Process|Unidentified)$/
 
 /**
  * The key to compare against in a keyboard handler.
  *
  * `e.code` (the physical key) as before, except when it names a key that a real press reports
- * with a NAMED `e.key` while this event's `e.key` is a character: the keycode was remapped by a
- * virtual keyboard (dictation) and the character is returned, so text is never read as a named
- * key. Falls back to `e.key` when `e.code` is empty (iOS pencil input, Android soft keyboards),
- * and to `''` for a missing event or key.
+ * with that same name as its `e.key` while this event's `e.key` says something else, a character
+ * or another key's name: the keycode was remapped by a virtual keyboard (dictation, a paste by
+ * Shift+Insert) and `e.key` is returned, so neither text nor another key is read as the key whose
+ * place it came on. `Dead`, `Process` and `Unidentified` keep the code, and `NumpadEnter` with
+ * `Enter` stays `NumpadEnter`. Falls back to `e.key` when `e.code` is empty (iOS pencil input,
+ * Android soft keyboards), and to `''` for a missing event or key.
  */
 export function eventKey(e: { code?: string; key?: string } | null | undefined): string {
   const code = e?.code || e?.key || ''
   const key = typeof e?.key === 'string' ? e.key : ''
-  if (key && REMAPPED_AS_NAMED.test(code) && !KEY_NAME.test(key)) return key
+  if (key && key !== code && REMAPPED_AS_NAMED.test(code) && !NO_KEY_YET.test(key) && !(code == 'NumpadEnter' && key == 'Enter')) return key
   return code
 }

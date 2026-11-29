@@ -52,6 +52,27 @@ test('the named key values a real press reports are kept', () => {
   expect(eventKey(event('Enter', 'Process'))).toBe('Enter') // an IME composing
 })
 
+test("a named key on another key's code is that named key, never the code's", () => {
+  // wtype puts named keys on spare keycodes as it does characters, the first on 9 (Escape): the
+  // desktop's emoji picker pastes with `wtype -M shift -k Insert`, which was read as Escape
+  expect(eventKey(event('Escape', 'Insert', { shiftKey: true }))).toBe('Insert')
+  expect(eventKey(event('Escape', 'Home'))).toBe('Home')
+  expect(eventKey(event('Escape', 'Enter'))).toBe('Enter')
+  expect(eventKey(event('Tab', 'Delete'))).toBe('Delete')
+  expect(eventKey(event('Enter', 'Escape'))).toBe('Escape')
+  expect(eventKey(event('Backspace', 'ArrowLeft'))).toBe('ArrowLeft')
+  // the named values that say no more than "no key yet" keep the code
+  expect(eventKey(event('Escape', 'Dead'))).toBe('Escape')
+  expect(eventKey(event('Enter', 'Process'))).toBe('Enter')
+  expect(eventKey(event('Escape', 'Unidentified'))).toBe('Escape')
+  // the one real press whose two names differ keeps its code, and a real press is itself
+  expect(eventKey(event('NumpadEnter', 'Enter'))).toBe('NumpadEnter')
+  expect(eventKey(event('Escape', 'Escape'))).toBe('Escape')
+  // a code that no branch reads as a name is not guarded: a later named key of one wtype call
+  // lands on a digit's keycode and is still read as that digit (a limit, as it was)
+  expect(eventKey(event('Digit1', 'Enter'))).toBe('Digit1')
+})
+
 test('an empty code falls back to key (ios pencil, android soft keyboards)', () => {
   expect(eventKey(event('', 'Unidentified'))).toBe('Unidentified')
   expect(eventKey(event('', ''))).toBe('')

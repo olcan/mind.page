@@ -842,6 +842,63 @@ test('an arrow key right after a window focus return moves the caret in the edit
   }
 })
 
+// A NAMED KEY ON ANOTHER KEY'S PLACE IS READ BY ITS NAME. A virtual keyboard sends a named key on a
+// spare physical keycode, the first of them on Escape's: the desktop's emoji picker pastes with
+// Shift+Insert through wtype, and the press arrives with `code` Escape and `key` Insert (the vault's
+// issues/Remapped Named Keys From wtype Trigger Escape In Editor.md). eventKey took it for Escape:
+// the editor cancelled, and its cancel called the paste off. The press is made here as a real key
+// event that carries the browser's paste command (what the platform's own binding of Shift+Insert
+// does where it has one; this host's has none): in an editor that has the caret, and in one whose
+// caret is still on its way back after a window's return, where the app hands the key on as a copy.
+test("a named key sent on the Escape key's place is no Escape: the editor keeps the caret and takes the paste, also right after a window's return", async ({
+  page,
+  context,
+}) => {
+  page.setDefaultTimeout(8_000) // (an action that cannot be made says why, well before the row's own limit)
+  await loadAdmin(page)
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  await page.evaluate(() => navigator.clipboard.writeText('😀'))
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('😀')
+  const { cdp, away, back, holdRestore, droppedRestores, releaseRestore, cleanup } = await windowFocusHarness(page)
+  // the box with a text of its own and the caret after its first word
+  const ready = async () => {
+    // (the box's backdrop is clicked only while the box is without the focus: it is covered otherwise)
+    if (!(await mindbox(page).evaluate(box => box === document.activeElement))) await focusMindbox(page)
+    await mindbox(page).fill('hello world')
+    await page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).setSelectionRange(5, 5))
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => r(null)))) // (the editor hears of the caret)
+  }
+  const shiftInsert = async () => {
+    const press = { key: 'Insert', code: 'Escape', windowsVirtualKeyCode: 45, modifiers: 8 }
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...press, commands: ['paste'] })
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...press })
+  }
+  try {
+    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: false })
+
+    // an editor that has the caret
+    await ready()
+    await shiftInsert()
+    await expect(mindbox(page), 'the paste arrives at the caret of the focused box').toHaveValue('hello😀 world', { timeout: 3_000 })
+    await expect(mindbox(page), 'the box keeps the caret: the press was no Escape').toBeFocused()
+
+    // an editor whose caret is on its way back: the press itself ends the wait and is handed on
+    await ready()
+    await away()
+    await expect.poll(() => page.evaluate(() => document.activeElement?.tagName)).toBe('BODY')
+    await holdRestore()
+    await back()
+    expect(await page.evaluate(() => document.activeElement?.tagName), 'premise: body active while restore held').toBe('BODY')
+    await shiftInsert()
+    await expect(mindbox(page), 'the paste arrives at the caret that the press put back').toHaveValue('hello😀 world', { timeout: 3_000 })
+    await expect(mindbox(page), 'the box has the caret back and keeps it').toBeFocused()
+    expect(await droppedRestores(), 'the press ended the wait').toBe(1)
+    await releaseRestore()
+  } finally {
+    await cleanup()
+  }
+})
+
 test('with a dialog open, the first key after a window focus return restores nothing behind it and keeps the wait', async ({
   page,
   context,
