@@ -215,7 +215,7 @@ test.afterAll(cleanup)
 test('a delegation enqueues one command document, marks the item, and moves it through the overlay', async ({ page }) => {
   page.on('dialog', dialog => {
     dialogs.push(dialog.message())
-    void dialog.dismiss()
+    void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss())
   })
   expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
   await page.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
@@ -234,6 +234,9 @@ test('a delegation enqueues one command document, marks the item, and moves it t
   await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
   await waitForApp(page)
   expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+  await expect
+    .poll(() => page.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { timeout: 60_000 })
+    .toBe(true)
   await page.reload()
   await waitForApp(page)
   await expect.poll(() => page.evaluate(() => (window as any).__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)

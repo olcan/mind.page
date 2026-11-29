@@ -742,6 +742,20 @@ test("a child tag that names no item: an agent's is quiet and the arrows pass ov
   await page.evaluate(text => void window._create(text), `${DEEP}\n- #/absent/leaf\n- #/live`)
   // (and an item that is NOT above a missing name mentions it, written in full)
   await page.evaluate(text => void window._create(text), `${ELSEWHERE} elsewhere, see ${OWN}/nope`)
+  // let the background macro-expansion pass settle while the box is empty: an expansion that runs
+  // after a query enters the box schedules a 1 s rerank whose onEditorChange snaps a folded
+  // missing-name view back to hideIndexMinimal (re-drawing .toggle.hide) between two Up presses
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() =>
+          (window as any).__items.every(
+            (i: any) => i.expanded && (i.expanded.error || (i.expanded.deephash == i.deephash && i.expanded.version == i.version)),
+          ),
+        ),
+      { message: 'background macro expansion settled before arrow navigation', timeout: 30_000 },
+    )
+    .toBe(true)
   // the tags written in an item's content, in their order (not its label, a hidden tag or a drawn
   // child tag, nor the tags of its dependencies' line), each with its state, and whether the item
   // carries the error border
@@ -778,6 +792,11 @@ test("a child tag that names no item: an agent's is quiet and the arrows pass ov
     await expect.poll(query, { message: why }).toBe(lands)
     await caught(lands)
   }
+  const fold = async (name: string, why: string) => {
+    await expect.poll(() => page.locator('.toggle.hide').count(), { message: `${name.trim()} unfolds a list before the first Up` }).toBeGreaterThan(0)
+    await page.keyboard.press('ArrowUp')
+    await expect.poll(async () => [await page.locator('.toggle.hide').count(), await query()], { message: why }).toEqual([0, name])
+  }
 
   // an agent's reply: the missing child's tag, FIRST in the frame, is dangling and no error; Down
   // enters the first child that exists, and Right and Left go round the two that exist
@@ -799,8 +818,7 @@ test("a child tag that names no item: an agent's is quiet and the arrows pass ov
   // the page of a name that no item carries shows the items that name it, unfolded: the first Up
   // folds them again, as Up does wherever something is unfolded, and the second goes to the parent
   // (until 2026-11-28 it failed there: the app looked up the item it was leaving)
-  await page.keyboard.press('ArrowUp')
-  await expect.poll(async () => [await page.locator('.toggle.hide').count(), await query()], { message: 'the first Up folds what the missing name had unfolded' }).toEqual([0, `${OWN}/gone `])
+  await fold(`${OWN}/gone `, 'the first Up folds what the missing name had unfolded')
   await press('ArrowUp', `${OWN} `, 'the second Up returns to the parent from a name no item carries')
 
   // a missing NESTED reference (the code review of 2026-11-28): Down takes any tree descendant, so
@@ -814,8 +832,7 @@ test("a child tag that names no item: an agent's is quiet and the arrows pass ov
   await press('ArrowDown', `${DEEP}/absent/leaf `, 'Down goes to the first child tag, a nested name that no item carries')
   await press('ArrowRight', `${DEEP}/live `, 'from the missing nested name Right reaches the child that exists')
   await press('ArrowLeft', `${DEEP}/absent/leaf `, 'and Left returns to the missing nested name')
-  await page.keyboard.press('ArrowUp')
-  await expect.poll(async () => [await page.locator('.toggle.hide').count(), await query()], { message: 'the first Up folds what the missing nested name had unfolded' }).toEqual([0, `${DEEP}/absent/leaf `])
+  await fold(`${DEEP}/absent/leaf `, 'the first Up folds what the missing nested name had unfolded')
   await press('ArrowUp', `${DEEP} `, 'the second Up returns to the item that lists the missing nested name')
 
   // an item that mentions a missing name without being above it is no context for it: from that
@@ -828,8 +845,7 @@ test("a child tag that names no item: an agent's is quiet and the arrows pass ov
   await page.evaluate(() => void document.querySelector('.column:not(.hidden) .container.target mark.missing')!.dispatchEvent(new MouseEvent('mousedown', { altKey: true })))
   await expect.poll(query, { message: 'the press on the missing tag written in full targets its name' }).toBe(`${OWN}/nope `)
   await caught(`${OWN}/nope `)
-  await page.keyboard.press('ArrowUp')
-  await expect.poll(async () => [await page.locator('.toggle.hide').count(), await query()], { message: 'the first Up folds what the missing name had unfolded' }).toEqual([0, `${OWN}/nope `])
+  await fold(`${OWN}/nope `, 'the first Up folds what the missing name had unfolded')
   await press('ArrowUp', `${OWN} `, "the second Up goes to the name's parent, not to the item elsewhere that mentioned it")
 
   // back at the owner's own list: a click on the missing tag targets it, and Shift+Enter in the
