@@ -1936,7 +1936,16 @@ test("an agent's marks put the running mark on the items it is about to act on",
       else delete (document as unknown as { hasFocus?: unknown }).hasFocus
       window.dispatchEvent(new Event(gone ? 'blur' : 'focus'))
     }, gone)
-  const pulse = () => page.evaluate(node => (style => [style.animationName, style.animationTimingFunction, style.animationPlayState])(getComputedStyle(document.querySelector(node + ' > svg')!)), NODE)
+  // the sparkle's pulse: its name, its steps, whether it runs, how long one takes, and where on
+  // the page's clock it began ('none' with no such animation)
+  const pulse = () =>
+    page.evaluate(node => {
+      const svg = document.querySelector(node + ' > svg')!
+      const style = getComputedStyle(svg)
+      const begun = svg.getAnimations().find(turn => (turn as CSSAnimation).animationName == 'vault-sparkle-pulse')
+      return [style.animationName, style.animationTimingFunction, style.animationPlayState, style.animationDuration, begun ? begun.startTime : 'none']
+    }, NODE)
+  const PULSE = ['vault-sparkle-pulse', 'steps(6)', 'running', '1s', 0]
   const focused = () => page.evaluate(() => document.querySelector('.items')!.classList.contains('focused'))
   expect(await focused(), 'the window has the focus').toBe(true)
   await away(true)
@@ -1944,10 +1953,10 @@ test("an agent's marks put the running mark on the items it is about to act on",
     .poll(async () => [await focused(), await animated(NOTED)], { timeout: WAIT, message: "in a window without the focus the app's ring stands still" })
     .toEqual([false, { hidden: false, ring: ['none', 'ease', 'running'], edge: null, turns: [faded('running')] }])
   expect(await animated(NEW), "there an animation of a stylesheet's own in the ring's place goes on").toEqual(OWN)
-  expect(await pulse(), "and the sparkle's pulse, which the app does not touch, goes on").toEqual(['vault-sparkle-pulse', 'steps(6)', 'running'])
+  await expect.poll(pulse, { timeout: WAIT, message: "and the sparkle's pulse, which the app does not touch, goes on: a second in steps, from the zero of the page's clock" }).toEqual(PULSE)
   await away(false)
   await expect.poll(async () => [await focused(), await animated(NOTED)], { timeout: WAIT, message: "with the focus back the ring turns from the zero of the page's clock" }).toEqual([true, SHOWN])
-  expect(await pulse(), 'the sparkle pulses in steps while an agent works').toEqual(['vault-sparkle-pulse', 'steps(6)', 'running'])
+  expect(await pulse(), 'the sparkle pulses in steps while an agent works, a second each, from the same zero as the rings: the two step together').toEqual(PULSE)
   await fade.evaluate(node => (node as HTMLElement).remove())
   await page.evaluate(label => {
     ;(window._item(label, true) as any).running = false

@@ -11367,10 +11367,13 @@
           firstPassExpansionDone = true
           init_log(`expanded macros in ${items.length} items`)
         }
-        // indicate progress on .counts div in header
-        const countsdiv = document.querySelector('.header .counts') as HTMLDivElement
-        if (countsdiv) {
-          const progress = Math.round(((index + 1) / items.length) * 100) + '%'
+        // indicate progress on .counts div in header, written where it changed (this pass comes
+        // again four times a second for as long as the page is open, and after its first round
+        // it wrote the same two styles each time)
+        const countsdiv = document.querySelector('.header .counts') as (HTMLDivElement & { _progress?: string }) | null
+        const progress = done ? 'done' : Math.round(((index + 1) / items.length) * 100) + '%'
+        if (countsdiv && countsdiv._progress !== progress) {
+          countsdiv._progress = progress
           countsdiv.style.background = done ? '#000' : `linear-gradient(90deg, #333 ${progress}, #111 ${progress})`
           countsdiv.style.opacity = done ? '1' : '.75'
         }

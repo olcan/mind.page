@@ -1603,7 +1603,7 @@ test('navigation arrows light green or dim live, stay in place on desktop with f
           })
       )
     await page.evaluate(() => {
-      const style = Object.assign(document.createElement('style'), { id: 'e2e-away-pulse', textContent: '.vault-sparkle { display: flex } @keyframes vault-sparkle-pulse { 50% { opacity: 0.3 } } .vault-sparkle.answering > svg { animation: vault-sparkle-pulse 1.2s steps(6) infinite }' })
+      const style = Object.assign(document.createElement('style'), { id: 'e2e-away-pulse', textContent: '.vault-sparkle { display: flex } @keyframes vault-sparkle-pulse { 50% { opacity: 0.3 } } .vault-sparkle.answering > svg { animation: vault-sparkle-pulse 1s steps(6) infinite }' })
       document.head.appendChild(style)
       const sparkle = document.querySelector('body > .vault-sparkle') as HTMLElement
       sparkle.style.display = ''

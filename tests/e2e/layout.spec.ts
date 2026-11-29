@@ -585,6 +585,66 @@ const fiveDigits = (page: Page, id: string) =>
     return found
   }, id)
 
+// THE HEADER'S COUNT IS RESTYLED WHERE IT CHANGED. The pass that expands macros comes again four
+// times a second for as long as a page is open and shows how far it is on the header's count (a
+// gradient while it works, plain black once it is through). It wrote those two styles again at
+// each of its rounds (the owner's third profile of 2026-11-28). The row first waits for the
+// pass's own two styles on the element (an unstyled count is as opaque, so what is computed
+// would not tell), then makes one round do work and sees it done: the expansion of the last
+// item, a plain one that is not mounted, is taken away, and the pass puts it back. That round and
+// the ones up to it write neither style (counted at the element's own style object, which the app
+// writes through; the released pass wrote both at each round).
+test("the header's count is restyled where it changed, not at each round of the macros' pass", async ({ page }) => {
+  await loadAnonymous(page)
+  const counts = page.locator('.header .counts')
+  await expect(counts, 'the header has its count').toHaveCount(1)
+  // (the last item's expansion too: the pass notes how far it is before it looks at its time, so the
+  // count can carry both styles one round before the last item is expanded)
+  await expect
+    .poll(
+      () =>
+        counts.evaluate(node => [
+          (node as HTMLElement).style.opacity,
+          (node as HTMLElement).style.backgroundColor,
+          !!(window.__items[window.__items.length - 1] as unknown as { expanded?: object | null }).expanded,
+        ]),
+      { timeout: 60_000, message: "the pass is through the items: the count carries the pass's own two styles, and the last item is expanded" }
+    )
+    .toEqual(['1', 'rgb(0, 0, 0)', true])
+  const round = await counts.evaluate(async node => {
+    type Expanding = { text: string; expanded?: object | null }
+    const style = (node as HTMLElement).style
+    const writes = { background: 0, opacity: 0 }
+    for (const name of ['background', 'opacity'] as const)
+      Object.defineProperty(style, name, {
+        configurable: true,
+        get(this: CSSStyleDeclaration) {
+          return this.getPropertyValue(name)
+        },
+        set(this: CSSStyleDeclaration, value: string) {
+          writes[name]++
+          this.setProperty(name, value)
+        },
+      })
+    const items = window.__items as unknown as Expanding[]
+    const last = items[items.length - 1]
+    const was = last.expanded
+    const plain = !last.text.includes('<<') && items.length > window.__hideIndex
+    last.expanded = null
+    const until = Date.now() + 20_000
+    while (!last.expanded && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 50))
+    const again = !!was && !!last.expanded && last.expanded !== was
+    for (const name of ['background', 'opacity'] as const) delete (style as unknown as Record<string, unknown>)[name]
+    return { plain, again, writes, styles: [style.opacity, style.backgroundColor] }
+  })
+  expect(round, 'a round that did work (the last item, plain and not mounted, expanded again) wrote neither style, and both stand').toEqual({
+    plain: true,
+    again: true,
+    writes: { background: 0, opacity: 0 },
+    styles: ['1', 'rgb(0, 0, 0)'],
+  })
+})
+
 test('a running item is marked by a circle left of its number and by nothing else: its status is the circle\'s tooltip, its progress the circle\'s fill', async ({ page }) => {
   await page.setViewportSize({ width: 700, height: 900 })
   await loadAnonymous(page)
