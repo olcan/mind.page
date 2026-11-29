@@ -8207,8 +8207,9 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
 // linked tag Shift+click (from holder and non-holder) reuses the link; a third window leaves the
 // non-selected window untouched; targeted row Shift+click links if needed, switches caller to the
 // todo list (even for the caller's own target), and shows the item in the other window; non-single
-// tags (missing, ambiguous, search) open as a search query in the other window (linking if needed,
-// keeping caller query & scroll, replacing B's history entry in place like an asked item);
+// tags (missing, ambiguous, search, and the log tag though one item is labelled so) open as a
+// search query in the other window (linking if needed, keeping caller query & scroll, replacing
+// B's history entry in place like an asked item);
 // plain/other-modifier clicks and tags inside an open editor stay regular clicks; and a silent
 // peer falls back to a regular click after SEND_ACK_MS, once (for both item and search tags).
 test('Shift+click on a tag or todoer row opens the item or search in the other window, links if needed, leaves modifiers untouched, and falls back after silence', async ({
@@ -8374,7 +8375,7 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
     await a.evaluate(() => {
       const pad = (label: string, n: number) => Array.from({ length: n }, (_, i) => `${label} filler line ${i + 1}`).join('\n')
       const inert = (body: string) => `<!--inert-->\n${body}\n<!--/inert-->`
-      window._create(`#sc_hub\n${pad('top', 24)}\n#sc_one #sc_two #sc_three #sc_par/kid #sc_missing #sc_dup #sc_search\n${pad('bot', 24)}`)
+      window._create(`#sc_hub\n${pad('top', 24)}\n#sc_one #sc_two #sc_three #sc_par/kid #sc_missing #sc_dup #sc_search #log\n${pad('bot', 24)}`)
       window._create('#sc_one\nfirst target item referencing #sc_search')
       window._create('#sc_two\nsecond target item referencing #sc_search and #sc_four')
       window._create('#sc_three\nthird target item')
@@ -8385,6 +8386,7 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
       window._create(`#sc_tagblock\n[\n${inert('block inside outer tag link')}\n](#sc_four)`)
       window._create('#sc_dup\nfirst duplicate label item')
       window._create('#sc_dup\nsecond duplicate label item')
+      window._create('#log\nthe one log entry of this account')
       window._create('#sc_t1\n#todo first todo task for shift click')
       window._create('#sc_t2\n#todo second todo task for shift click')
       window._create('#sc_t3\n#todo third todo task for shift click')
@@ -8568,7 +8570,9 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
     expect(await a.locator('.container.editing').count(), 'own-target row Shift+click does not open local editor').toBe(0)
 
     // 5. Tags that name no single item (missing, ambiguous, search) open in B as a search query,
-    //    linking A & B if unlinked, keeping A's query & scroll, and replacing B's history entry in place
+    //    linking A & B if unlinked, keeping A's query & scroll, and replacing B's history entry in place;
+    //    so does the log tag, which the app never takes as an item's name: ONE item is labelled so
+    //    here (window._item finds it), and B must show the tag's search, not that item
     await userSet(b, '#sc_three')
     await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe('#sc_three')
     await a.bringToFront()
@@ -8577,7 +8581,8 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
     await expect.poll(() => isOn(a), { message: 'unlink before step 5 non-single tags', timeout: 5_000 }).toBe(false)
     await expect.poll(() => windowButton(b), { timeout: 5_000 }).toEqual(PLAIN_BTN)
     const histBeforeQueryB = await b.evaluate(() => [(window as any)._history_index ?? 0, history.length])
-    for (const nonSingle of ['#sc_missing', '#sc_dup', '#sc_search']) {
+    expect(await a.evaluate(() => !!window._item('#log', true)), 'one item is labelled with the log tag').toBe(true)
+    for (const nonSingle of ['#sc_missing', '#sc_dup', '#sc_search', '#log']) {
       const scrollNonSingle = await placeHub(a, headerTop)
       await clickMarkAt(a, nonSingle, ['Shift'])
       await expect.poll(() => boxNow(b), { message: `non-single tag ${nonSingle} opens as search in B`, timeout: 5_000 }).toBe(nonSingle)
