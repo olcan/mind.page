@@ -8207,9 +8207,11 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
 // linked tag Shift+click (from holder and non-holder) reuses the link; a third window leaves the
 // non-selected window untouched; targeted row Shift+click links if needed, switches caller to the
 // todo list (even for the caller's own target), and shows the item in the other window; non-single
-// tags (missing, ambiguous, search), plain/other-modifier clicks, and tags inside an open editor
-// stay regular clicks; and a silent peer falls back to a regular click after SEND_ACK_MS, once.
-test('Shift+click on a tag or todoer row opens the item in the other window, links if needed, leaves non-single tags and modifiers untouched, and falls back after silence', async ({
+// tags (missing, ambiguous, search) open as a search query in the other window (linking if needed,
+// keeping caller query & scroll, replacing B's history entry in place like an asked item);
+// plain/other-modifier clicks and tags inside an open editor stay regular clicks; and a silent
+// peer falls back to a regular click after SEND_ACK_MS, once (for both item and search tags).
+test('Shift+click on a tag or todoer row opens the item or search in the other window, links if needed, leaves modifiers untouched, and falls back after silence', async ({
   browser,
 }) => {
   const PLAIN_D = 'M1.5 3.5h5.5v9h-5.5zM9 3.5h5.5v9H9z'
@@ -8409,6 +8411,7 @@ test('Shift+click on a tag or todoer row opens the item in the other window, lin
     // 1. Unlinked windows: Shift+click on #sc_one in A -> links A & B, B shows #sc_one, A keeps #sc_hub & its scroll place
     await userSet(b, '#sc_three')
     await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe('#sc_three')
+    const histBeforeItemB = await b.evaluate(() => [(window as any)._history_index ?? 0, history.length])
     await a.bringToFront()
     const savedScroll = await placeHub(a, headerTop)
     expect(savedScroll, 'A is genuinely scrolled past headerTop').toBeGreaterThan(headerTop + 100)
@@ -8419,6 +8422,10 @@ test('Shift+click on a tag or todoer row opens the item in the other window, lin
     await expect.poll(() => windowButton(a), { message: 'A link button turns cyan', timeout: 5_000 }).toEqual(LIT_BTN)
     await expect.poll(() => windowButton(b), { message: 'B link button turns cyan', timeout: 5_000 }).toEqual(LIT_BTN)
     await expect.poll(() => boxNow(b), { message: 'B opens #sc_one', timeout: 5_000 }).toBe('#sc_one')
+    expect(
+      await b.evaluate(() => [(window as any)._history_index ?? 0, history.length, history.state?.editorText ?? null]),
+      'asked item take replaces B history entry in place with #sc_one',
+    ).toEqual([...histBeforeItemB, '#sc_one'])
     await a.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
     expect(await boxNow(a), 'A keeps its query on tag Shift+click').toBe('#sc_hub')
     expect(Math.abs((await top(a)) - savedScroll), 'A keeps its scroll place on tag Shift+click').toBeLessThanOrEqual(2)
@@ -8560,17 +8567,33 @@ test('Shift+click on a tag or todoer row opens the item in the other window, lin
     await expect.poll(() => boxNow(b), { message: 'own-target row Shift+click shows #sc_t1 in B', timeout: 5_000 }).toBe('#sc_t1')
     expect(await a.locator('.container.editing').count(), 'own-target row Shift+click does not open local editor').toBe(0)
 
-    // 5. Tags that name no single item stay regular clicks (missing, ambiguous, search)
+    // 5. Tags that name no single item (missing, ambiguous, search) open in B as a search query,
+    //    linking A & B if unlinked, keeping A's query & scroll, and replacing B's history entry in place
     await userSet(b, '#sc_three')
     await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe('#sc_three')
+    await a.bringToFront()
+    await unfocus(a)
+    await a.keyboard.press('w')
+    await expect.poll(() => isOn(a), { message: 'unlink before step 5 non-single tags', timeout: 5_000 }).toBe(false)
+    await expect.poll(() => windowButton(b), { timeout: 5_000 }).toEqual(PLAIN_BTN)
+    const histBeforeQueryB = await b.evaluate(() => [(window as any)._history_index ?? 0, history.length])
     for (const nonSingle of ['#sc_missing', '#sc_dup', '#sc_search']) {
-      await placeHub(a, headerTop)
+      const scrollNonSingle = await placeHub(a, headerTop)
       await clickMarkAt(a, nonSingle, ['Shift'])
-      await expect.poll(() => boxNow(a), { message: `non-single tag ${nonSingle} navigates locally`, timeout: 5_000 }).toBe(nonSingle)
-      expect(await boxRaw(a), `non-single tag ${nonSingle} uses app regular tag click (trailing space)`).toBe(`${nonSingle} `)
-      await b.waitForTimeout(150)
-      expect(await boxNow(b), `non-single tag ${nonSingle} leaves B untouched`).toBe('#sc_three')
+      await expect.poll(() => boxNow(b), { message: `non-single tag ${nonSingle} opens as search in B`, timeout: 5_000 }).toBe(nonSingle)
+      await expect.poll(() => isOn(a), { message: `non-single tag ${nonSingle} links A`, timeout: 5_000 }).toBe(true)
+      await expect.poll(() => windowButton(a), { message: `non-single tag ${nonSingle} lights A link button`, timeout: 5_000 }).toEqual(LIT_BTN)
+      await expect.poll(() => windowButton(b), { message: `non-single tag ${nonSingle} lights B link button`, timeout: 5_000 }).toEqual(LIT_BTN)
+      expect(
+        await b.evaluate(() => [(window as any)._history_index ?? 0, history.length, history.state?.editorText ?? null]),
+        `non-single tag ${nonSingle} replaces B history entry in place with ${nonSingle}`,
+      ).toEqual([...histBeforeQueryB, nonSingle])
+      await a.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+      expect(await boxNow(a), `non-single tag ${nonSingle} keeps A on #sc_hub`).toBe('#sc_hub')
+      expect(Math.abs((await top(a)) - scrollNonSingle), `non-single tag ${nonSingle} keeps A scroll`).toBeLessThanOrEqual(2)
     }
+    await userSet(b, '#sc_three')
+    await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe('#sc_three')
 
     // 6. Plain click, click with another modifier (Shift+Alt, Shift+Control), and Shift+click inside an editor:
     //    all reach the app untouched
@@ -8833,6 +8856,26 @@ test('Shift+click on a tag or todoer row opens the item in the other window, lin
     expect(await a.evaluate(() => (window as any).__sc_app_tag_clicks), 'redrawn-item fallback ran exactly once').toBe(3)
     expect(await isOn(a), 'ask-opened link dropped after redrawn-item silence').toBe(false)
     await allSaved(a)
+
+    // (d) Silent window for a tag that names no single item (#sc_search): regular click here, once
+    await announceAndMuteB()
+    await placeHub(a, headerTop)
+    const histBeforeSearchA = await a.evaluate(() => (window as any)._history_index ?? 0)
+    const tSearch = Date.now()
+    await clickMarkAt(a, '#sc_search', ['Shift'])
+    await a.waitForTimeout(400)
+    expect(await boxNow(a), 'during SEND_ACK_MS wait for search tag, A has not navigated yet').toBe('#sc_hub')
+    expect(await a.evaluate(() => (window as any).__sc_app_tag_clicks), 'during wait for search tag, app tag handler has not fired').toBe(3)
+    await expect
+      .poll(() => boxNow(a), { message: 'after SEND_ACK_MS silence (search tag), fallback navigates A to #sc_search', timeout: 8_000 })
+      .toBe('#sc_search')
+    expect(Date.now() - tSearch, 'search-tag fallback waited for SEND_ACK_MS').toBeGreaterThanOrEqual(2_700)
+    expect(await boxRaw(a), 'search-tag fallback ran app regular tag click (trailing space)').toBe('#sc_search ')
+    expect(await a.evaluate(() => (window as any)._history_index ?? 0), 'search-tag fallback pushed a user history entry').toBe(histBeforeSearchA + 1)
+    await a.waitForTimeout(400)
+    expect(await a.evaluate(() => (window as any).__sc_app_tag_clicks), 'search-tag fallback ran exactly once').toBe(4)
+    expect(await isOn(a), 'ask-opened link dropped after search-tag silence').toBe(false)
+    expect(await boxNow(b), 'silent B stayed on #sc_three after search-tag silence').toBe('#sc_three')
 
     expect(dialogs, 'no unexpected dialogs in Shift+click row').toEqual([])
     expect(errors, 'no console errors or pageerrors in Shift+click row').toEqual([])
