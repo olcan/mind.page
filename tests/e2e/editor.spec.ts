@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { asUser, mindbox, focusMindbox, savedId, itemText, userSet, visible, SOURCE_TEXT, scrollTop, headerTop, entries, scrollDown, nearTop, asSet, expand, focusMindboxInPlace, blur, noWritePending, settled } from './editor_helpers.js'
-import { firestore, loadAdmin, waitForApp } from './helpers.js'
+import { firestore, install, interceptMindItems, loadAdmin, signIn, waitForApp, type TestUser } from './helpers.js'
 
 // editor flows driven by keyboard and mouse, as admin on the anonymous account: creating items from
 // the mindbox, searching and url state, tag navigation and history, editing items in place, undelete
@@ -197,6 +197,80 @@ test('dictated text types into the mindbox: a character on a remapped keycode is
   await expect(mindbox(page)).not.toBeFocused()
 })
 
+// CDP window minimize/restore + 250 ms focus-restore timer interception, shared by the system-blur
+// and early-restore rows below
+async function windowFocusHarness(page: Page) {
+  const cdp = await page.context().newCDPSession(page)
+  const { windowId } = await cdp.send('Browser.getWindowForTarget')
+  const away = async () => {
+    await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } })
+    await expect.poll(() => page.evaluate(() => document.hasFocus()), { message: 'no system focus' }).toBe(false)
+  }
+  const back = async () => {
+    await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } })
+    await expect.poll(() => page.evaluate(() => document.hasFocus()), { message: 'system focus back' }).toBe(true)
+  }
+  // real-clock wait from the window's focus event (no fake timers): resolves right after `ms` has
+  // elapsed since `window` received focus, avoiding Playwright poll backoff pushing past 250 ms
+  const backAfter = async (ms: number) => {
+    await page.evaluate(delay => {
+      const w = window as any
+      w.__waitedAfterFocus = false
+      window.addEventListener('focus', () => setTimeout(() => (w.__waitedAfterFocus = true), delay), { once: true })
+    }, ms)
+    await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } })
+    await page.waitForFunction(() => (window as any).__waitedAfterFocus === true)
+  }
+  const holdRestore = () =>
+    page.evaluate(() => {
+      const w = window as any
+      const held: { id: number; cb: () => void }[] = (w.__heldRestore = [])
+      w.__droppedRestore = 0
+      const setTimeout_ = (w.__setTimeout = window.setTimeout)
+      const clearTimeout_ = (w.__clearTimeout = window.clearTimeout)
+      w.__fakeTimerId ??= 1 << 30 // unique across a row's holds (a stale id cleared later matches nothing held)
+      ;(window as any).setTimeout = (cb: () => void, ms?: number, ...args: unknown[]) =>
+        ms == 250 ? (held.push({ id: ++w.__fakeTimerId, cb }), w.__fakeTimerId) : setTimeout_(cb, ms, ...args)
+      ;(window as any).clearTimeout = (id?: number) => {
+        const i = held.findIndex(h => h.id == id)
+        if (i >= 0) {
+          held.splice(i, 1)
+          w.__droppedRestore++
+        } else clearTimeout_(id)
+      }
+    })
+  const heldRestores = () => page.evaluate(() => (window as any).__heldRestore.length as number)
+  const droppedRestores = () => page.evaluate(() => (window as any).__droppedRestore as number)
+  const releaseRestore = () =>
+    page.evaluate(() => {
+      const w = window as any
+      if (w.__setTimeout) window.setTimeout = w.__setTimeout
+      if (w.__clearTimeout) window.clearTimeout = w.__clearTimeout
+      delete w.__setTimeout
+      delete w.__clearTimeout
+      const late = (w.__heldRestore?.splice(0) ?? []) as { cb: () => void }[]
+      late.forEach(h => h.cb())
+      return late.length
+    })
+  const cleanup = async () => {
+    await page
+      .evaluate(() => {
+        const w = window as any
+        if (w.__setTimeout) window.setTimeout = w.__setTimeout
+        if (w.__clearTimeout) window.clearTimeout = w.__clearTimeout
+        delete w.__setTimeout
+        delete w.__clearTimeout
+        delete w.__heldRestore
+        delete w.__droppedRestore
+      })
+      .catch(() => {})
+    await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } }).catch(() => {})
+    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {})
+    await cdp.detach().catch(() => {})
+  }
+  return { cdp, away, back, backAfter, holdRestore, heldRestores, droppedRestores, releaseRestore, cleanup }
+}
+
 test('a focus Chrome dispatches no event for leaves the mindbox painted as it is', async ({ page }) => {
   // The textarea is hidden behind its backdrop until focused, so the Editor's focus wrapper makes it
   // visible before the native focus and the focus event then sets the state behind every
@@ -239,16 +313,8 @@ test('a focus Chrome dispatches no event for leaves the mindbox painted as it is
   const focused = { root: true, backdrop: true, buttons: true, textarea: 'visible', active: true }
   await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
   expect(await painted(), 'the box before').toEqual(unfocused)
-  const cdp = await page.context().newCDPSession(page)
-  const { windowId } = await cdp.send('Browser.getWindowForTarget')
-  const away = async () => {
-    await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } })
-    await expect.poll(() => page.evaluate(() => document.hasFocus()), { message: 'no system focus' }).toBe(false)
-  }
-  const back = async () => {
-    await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } })
-    await expect.poll(() => page.evaluate(() => document.hasFocus()), { message: 'system focus back' }).toBe(true)
-  }
+  const { cdp, away, back, holdRestore, heldRestores, droppedRestores, releaseRestore, cleanup } =
+    await windowFocusHarness(page)
   try {
     await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: false })
     // the app's own moves while away: the wrapped focus (activeElement set, no event) then a blur
@@ -312,37 +378,7 @@ test('a focus Chrome dispatches no event for leaves the mindbox painted as it is
     // captured two) and the page's own periodic work (expandMacros, rescheduled every 250 ms) may add a held
     // timer at any moment, so the assertion is the count of held timers a clearTimeout REMOVED (lane_races
     // review 2 B1: a queue length read twice is not that count), and the release shows the box unfocused
-    const holdRestore = () =>
-      page.evaluate(() => {
-        const w = window as any
-        const held: { id: number; cb: () => void }[] = (w.__heldRestore = [])
-        w.__droppedRestore = 0
-        const setTimeout_ = (w.__setTimeout = window.setTimeout)
-        const clearTimeout_ = (w.__clearTimeout = window.clearTimeout)
-        w.__fakeTimerId ??= 1 << 30 // unique across the row's holds (a stale id cleared later must match nothing held)
-        ;(window as any).setTimeout = (cb: () => void, ms?: number, ...args: unknown[]) =>
-          ms == 250 ? (held.push({ id: ++w.__fakeTimerId, cb }), w.__fakeTimerId) : setTimeout_(cb, ms, ...args)
-        ;(window as any).clearTimeout = (id?: number) => {
-          const i = held.findIndex(h => h.id == id)
-          if (i >= 0) {
-            held.splice(i, 1)
-            w.__droppedRestore++
-          } else clearTimeout_(id)
-        }
-      })
-    const heldRestores = () => page.evaluate(() => (window as any).__heldRestore.length as number)
-    const droppedRestores = () => page.evaluate(() => (window as any).__droppedRestore as number)
     const activeIs = (selector: string) => page.evaluate(selector => (document.activeElement as HTMLElement | null)?.matches(selector) ?? false, selector)
-    // the hold ends: the wrappers removed, whatever is still captured fires
-    const releaseRestore = () =>
-      page.evaluate(() => {
-        const w = window as any
-        window.setTimeout = w.__setTimeout
-        window.clearTimeout = w.__clearTimeout
-        const late = w.__heldRestore.splice(0) as { cb: () => void }[]
-        late.forEach(h => h.cb())
-        return late.length
-      })
     await focusMindbox(page)
     await away() // the box recorded at this blur
     await expect.poll(painted, { message: 'the box after the blur before the quick switch' }).toEqual(unfocused)
@@ -397,8 +433,7 @@ test('a focus Chrome dispatches no event for leaves the mindbox painted as it is
       button.removeAttribute('tabindex')
     })
   } finally {
-    await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } })
-    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true })
+    await cleanup()
   }
   // the real path: a click focuses the box, escape blurs it, every class following
   await focusMindbox(page)
@@ -406,6 +441,619 @@ test('a focus Chrome dispatches no event for leaves the mindbox painted as it is
   await page.keyboard.press('Escape')
   await expect(mindbox(page)).not.toBeFocused()
   expect(await painted(), 'the box blurred').toEqual(unfocused)
+})
+
+test('a paste 150 ms after a window focus return and keys right after it act in the editor, while a click keeps its target and restore keeps scroll', async ({
+  page,
+  context,
+}) => {
+  // On window focus, onFocus() defers restoring lastFocusedElem by 250 ms so a click that brought the
+  // window back can place the caret in the backdrop or focus another control first. The first keydown
+  // arriving while the restore is pending ends the wait in the capture phase (onKeyDownCapture),
+  // restores the caret, stops the body-targeted event, and dispatches a copy on the restored element
+  // so Editor.svelte's own handlers (Tab, Escape, spaced-tab Backspace) run and the original's default
+  // (paste, typed letters, caret moves) acts in the restored element while preventScroll holds.
+  await loadAdmin(page)
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  const writeClipboard = async (text: string) => {
+    await page.evaluate(t => navigator.clipboard.writeText(t), text)
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(text)
+  }
+  const { cdp, away, back, backAfter, holdRestore, droppedRestores, releaseRestore, cleanup } =
+    await windowFocusHarness(page)
+  const caret = (id = 'textarea-mindbox') =>
+    page.evaluate(elId => {
+      const ta = document.getElementById(elId) as HTMLTextAreaElement
+      return [ta.selectionStart, ta.selectionEnd] as const
+    }, id)
+  const setCaret = async (pos: number, id = 'textarea-mindbox') => {
+    await page.evaluate(
+      ([elId, p]) => {
+        const ta = document.getElementById(elId) as HTMLTextAreaElement
+        ta.setSelectionRange(p, p)
+      },
+      [id, pos] as const
+    )
+    // let selectionchange update Editor.svelte's internal selectionStart/End before blurring
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => r(null))))
+    expect(await caret(id), 'premise: caret placed before blur').toEqual([pos, pos])
+  }
+  const readItemSave = (id: string) =>
+    page.evaluate(itemId => {
+      const it = (window.__items as any[]).find(x => x.id == itemId)!
+      return { saveSeq: (it.saveSeq ?? 0) as number, savedTime: it.savedTime as number, saving: !!it.saving }
+    }, id)
+
+  try {
+    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: false })
+
+    // 1. One real-clock 150 ms reproduction into MindBox; clipboard includes a tab so Editor.svelte's
+    //    onPaste (tab -> two spaces) is distinguished from native browser insertion
+    await writeClipboard('🎉\t!')
+    await focusMindbox(page)
+    await mindbox(page).fill('hello world')
+    await setCaret(5)
+    await away()
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => ({
+            vis: getComputedStyle(document.getElementById('textarea-mindbox')!).visibility,
+            active: document.activeElement?.tagName,
+          })),
+        { message: 'mindbox hidden and dropped from activeElement on system blur' }
+      )
+      .toEqual({ vis: 'hidden', active: 'BODY' })
+    await backAfter(150)
+    await page.keyboard.press('ControlOrMeta+v')
+    await expect(mindbox(page), 'paste 150 ms after return lands through Editor onPaste (tab -> 2 spaces)').toHaveValue(
+      'hello🎉  ! world',
+      { timeout: 3_000 }
+    )
+    await expect(mindbox(page), 'mindbox is focused after 150 ms paste').toBeFocused()
+    expect(await caret(), 'caret sits right after pasted text').toEqual([5 + '🎉  !'.length, 5 + '🎉  !'.length])
+
+    // 2. Held-timer paste into an item editor (#beta), closed without saving (put original text back
+    //    before Escape so ordinary cancel closes an unchanged draft; assert saveSeq and savedTime unchanged)
+    await page.keyboard.press('Escape')
+    await userSet(page, '#beta ', { keep_times: true })
+    await expect.poll(() => page.evaluate(() => !!window._item('#beta', true)?.elem), { timeout: 10_000 }).toBe(true)
+    const betaId = await page.evaluate(() => window._item('#beta')!.id)
+    const betaBefore = await readItemSave(betaId)
+    const betaTextarea = page.locator(`#textarea-${betaId}`)
+    await page.locator(`#item-${betaId} p`).first().click()
+    await expect(betaTextarea, 'item editor opened').toBeVisible()
+    await expect(betaTextarea, 'item editor focused').toBeFocused()
+    const origBeta = await betaTextarea.inputValue()
+    await setCaret(5, `textarea-${betaId}`)
+    await away()
+    await expect
+      .poll(() => page.evaluate(() => document.activeElement?.tagName), { message: 'item editor blurred on system blur' })
+      .toBe('BODY')
+    await holdRestore()
+    await back()
+    expect(await page.evaluate(() => document.activeElement?.tagName), 'premise: body active while restore held').toBe(
+      'BODY'
+    )
+    await page.keyboard.press('ControlOrMeta+v')
+    await expect(betaTextarea, 'held-timer paste lands through Editor onPaste in item editor').toHaveValue(
+      origBeta.slice(0, 5) + '🎉  !' + origBeta.slice(5),
+      { timeout: 3_000 }
+    )
+    await expect(betaTextarea, 'item editor is focused after early paste').toBeFocused()
+    expect(await droppedRestores(), 'item-editor paste dropped the pending 250 ms timer').toBe(1)
+    await releaseRestore()
+    await betaTextarea.fill(origBeta)
+    await page.keyboard.press('Escape')
+    await expect(betaTextarea, 'unchanged item editor closed on Escape without Discard modal').toBeHidden()
+    expect(await readItemSave(betaId), '#beta saveSeq and savedTime untouched after closing unchanged draft').toEqual(
+      betaBefore
+    )
+
+    // 3. Deterministic held-timer paste via single KeyV keydown (no prior modifier keydown):
+    //    proves KeyV's own keydown restoring focus (with original stopped) still runs Editor onPaste
+    await writeClipboard('a\tb')
+    await focusMindbox(page)
+    await mindbox(page).fill('hello world')
+    await setCaret(5)
+    await away()
+    await expect.poll(() => page.evaluate(() => document.activeElement?.tagName)).toBe('BODY')
+    await holdRestore()
+    await back()
+    expect(await page.evaluate(() => document.activeElement?.tagName), 'premise: body active while restore held').toBe(
+      'BODY'
+    )
+    const pasteMod = process.platform === 'darwin' ? 4 : 2
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key: 'v',
+      code: 'KeyV',
+      windowsVirtualKeyCode: 86,
+      modifiers: pasteMod,
+      commands: ['paste'],
+    })
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: 'v',
+      code: 'KeyV',
+      windowsVirtualKeyCode: 86,
+      modifiers: pasteMod,
+    })
+    await expect(mindbox(page), 'single KeyV keydown restores focus and expands tab via Editor onPaste').toHaveValue(
+      'helloa  b world',
+      { timeout: 3_000 }
+    )
+    expect(await droppedRestores(), 'early paste dropped the pending 250 ms timer').toBe(1)
+    await releaseRestore()
+
+    // 4. Three letters typed right after window return land at the caret in order (with timer held)
+    await mindbox(page).fill('hello world')
+    await setCaret(5)
+    await away()
+    await expect.poll(() => page.evaluate(() => document.activeElement?.tagName)).toBe('BODY')
+    await holdRestore()
+    await back()
+    expect(await page.evaluate(() => document.activeElement?.tagName), 'premise: body active before typing').toBe('BODY')
+    await page.keyboard.type('abc')
+    await expect(mindbox(page), 'three letters typed right after return land in order at caret').toHaveValue(
+      'helloabc world'
+    )
+    await expect(mindbox(page), 'mindbox focused after rapid typing').toBeFocused()
+    expect(await caret(), 'caret sits after the three typed letters').toEqual([8, 8])
+    expect(await droppedRestores(), 'first typed letter dropped the pending 250 ms timer').toBe(1)
+    await releaseRestore()
+
+    // 5. Tab as the first key indents in Editor.svelte and cancels native focus traversal, so a
+    //    following letter lands in the editor right after the indent
+    await mindbox(page).fill('hello')
+    await setCaret(0)
+    await away()
+    await expect.poll(() => page.evaluate(() => document.activeElement?.tagName)).toBe('BODY')
+    await holdRestore()
+    await back()
+    await page.keyboard.press('Tab')
+    await page.keyboard.type('x')
+    await expect(mindbox(page), 'Tab as first key keeps focus in mindbox (native Tab traversal cancelled)').toBeFocused({
+      timeout: 3_000,
+    })
+    await expect(mindbox(page), 'Tab as first key indents line and following letter lands in editor').toHaveValue(
+      '  xhello',
+      { timeout: 3_000 }
+    )
+    expect(await caret(), 'caret sits after indent and typed letter').toEqual([3, 3])
+    expect(await droppedRestores(), 'Tab dropped the pending 250 ms timer').toBe(1)
+    await releaseRestore()
+
+    // 6. Backspace after two spaces of indentation removes both spaces via Editor.svelte and cancels
+    //    native Backspace (so the preceding newline is NOT also deleted)
+    await mindbox(page).fill('x\n  hello')
+    await setCaret(4)
+    await away()
+    await expect.poll(() => page.evaluate(() => document.activeElement?.tagName)).toBe('BODY')
+    await holdRestore()
+    await back()
+    await page.keyboard.press('Backspace')
+    await expect(mindbox(page), 'mindbox focused after indented Backspace').toBeFocused()
+    await expect(mindbox(page), 'Backspace after two spaces removes both spaces and nothing more').toHaveValue(
+      'x\nhello'
+    )
+    expect(await caret(), 'caret sits right after newline').toEqual([2, 2])
+    expect(await droppedRestores(), 'Backspace dropped the pending 250 ms timer').toBe(1)
+    await releaseRestore()
+
+    // 7. Escape as the first key cancels in the editor as a later Escape does (blurs, clears a
+    //    command, and writes a history entry because the original trusted keydown counts for userInput())
+    await page.keyboard.press('Escape')
+    await userSet(page, '#MindPage/core ', { keep_times: true })
+    await expect
+      .poll(() => page.evaluate(() => (document.querySelector('.container.target mark.label') as HTMLElement | null)?.title))
+      .toBe('#MindPage/core')
+    const histBeforeEsc = await entries(page)
+    await focusMindbox(page)
+    await mindbox(page).fill('/e2e_cmd')
+    await away()
+    await expect.poll(() => page.evaluate(() => document.activeElement?.tagName)).toBe('BODY')
+    await holdRestore()
+    await back()
+    await page.keyboard.press('Escape')
+    await expect(mindbox(page), 'Escape as first key blurs mindbox').not.toBeFocused()
+    await expect(mindbox(page), 'Escape as first key clears command text via Editor onDone').toHaveValue('')
+    expect(await entries(page), 'Escape as first key counts as userInput() and pushes history').toEqual([
+      histBeforeEsc[0] + 1,
+      histBeforeEsc[1] + 1,
+    ])
+    expect(await droppedRestores(), 'Escape dropped the pending 250 ms timer').toBe(1)
+    await releaseRestore()
+
+    // 8a. Return by a click into the SAME editor places the caret where clicked and keeps it past the timer
+    await focusMindbox(page)
+    await mindbox(page).fill('hello world')
+    await setCaret(11)
+    await away()
+    await expect.poll(() => page.evaluate(() => document.activeElement?.tagName)).toBe('BODY')
+    await holdRestore()
+    await back()
+    const clickPt = await page.evaluate(() => {
+      const backdrop = document.querySelector('.header .backdrop')!
+      const walker = document.createTreeWalker(backdrop, NodeFilter.SHOW_TEXT)
+      let node: Node | null = null
+      let left = 2
+      while ((node = walker.nextNode())) {
+        const len = node.nodeValue?.length ?? 0
+        if (left <= len) {
+          const range = document.createRange()
+          range.setStart(node, left)
+          range.setEnd(node, left)
+          const r = range.getBoundingClientRect()
+          return { x: r.x + 0.5, y: r.y + r.height / 2 }
+        }
+        left -= len
+      }
+      return null
+    })
+    expect(clickPt, 'premise: backdrop coordinate for offset 2 found').toBeTruthy()
+    await page.mouse.click(clickPt!.x, clickPt!.y)
+    await expect(mindbox(page), 'click into backdrop focuses mindbox').toBeFocused()
+    expect(await caret(), 'click places caret at clicked offset 2, not old offset 11').toEqual([2, 2])
+    await releaseRestore()
+    expect(await caret(), 'releasing the 250 ms restore timer keeps the clicked caret at offset 2').toEqual([2, 2])
+    await page.keyboard.type('X')
+    await expect(mindbox(page), 'typing after click inserts at clicked offset 2').toHaveValue('heXllo world')
+
+    // 8b. Return by clicking a SECOND control while restore is held: releasing the timer keeps focus there
+    await page.keyboard.press('Escape')
+    await userSet(page, '#beta ', { keep_times: true })
+    await expect.poll(() => page.evaluate(() => !!window._item('#beta', true)?.elem), { timeout: 10_000 }).toBe(true)
+    await focusMindbox(page) // MindBox will be recorded in lastFocusedElem on blur
+    await away()
+    await expect.poll(() => page.evaluate(() => document.activeElement?.tagName)).toBe('BODY')
+    await holdRestore()
+    await back()
+    await page.locator(`#item-${betaId} p`).first().click()
+    await expect(betaTextarea, 'clicking a second control focuses its editor').toBeFocused()
+    await releaseRestore()
+    await expect(betaTextarea, 'releasing the 250 ms timer keeps focus on the second control').toBeFocused()
+    await expect(mindbox(page), 'MindBox does not steal focus back from the second control').not.toBeFocused()
+    await page.keyboard.press('Escape')
+    await expect(betaTextarea, 'second control editor closed unchanged').toBeHidden()
+    expect(await readItemSave(betaId), '#beta still untouched after second-control click').toEqual(betaBefore)
+
+    // 9. Early restore keeps preventScroll when the MindBox is scrolled out of view
+    await focusMindbox(page)
+    await mindbox(page).fill('')
+    await expect(mindbox(page)).toBeFocused()
+    const scrolled = await scrollDown(page)
+    await expect(mindbox(page), 'premise: mindbox still focused after scroll down').toBeFocused()
+    await away()
+    await expect.poll(() => page.evaluate(() => document.activeElement?.tagName)).toBe('BODY')
+    await holdRestore()
+    await back()
+    const beforeScroll = await scrollTop(page)
+    expect(beforeScroll, 'premise: still scrolled down before early restore').toBeGreaterThanOrEqual(scrolled - 2)
+    await page.keyboard.press('Shift')
+    await expect(mindbox(page), 'early restore on Shift focuses scrolled-away mindbox').toBeFocused()
+    expect(await scrollTop(page), 'early restore keeps page scroll position (preventScroll)').toBe(beforeScroll)
+    expect(await droppedRestores(), 'early restore dropped the pending 250 ms timer').toBe(1)
+    await releaseRestore()
+    await page.keyboard.press('Escape')
+  } finally {
+    await cleanup()
+  }
+})
+
+test('an arrow key right after a window focus return moves the caret in the editor without navigating the page; with no restore pending it navigates as before', async ({
+  page,
+}) => {
+  await loadAdmin(page)
+  // select #MindPage/core and step into #MindPage/core/functions via its tag mark so #MindPage/core
+  // is the active target_context and an unhandled ArrowRight navigates to #MindPage/core/commands
+  await userSet(page, '#MindPage/core ', { keep_times: true })
+  await expect
+    .poll(() => page.evaluate(() => (document.querySelector('.container.target mark.label') as HTMLElement | null)?.title))
+    .toBe('#MindPage/core')
+  await page.locator('.container.target mark[title="#MindPage/core/functions"]').first().click({ modifiers: ['Alt'] })
+  await expect(mindbox(page)).toHaveValue('#MindPage/core/functions ')
+  await expect
+    .poll(() => page.evaluate(() => (document.querySelector('.container.target mark.label') as HTMLElement | null)?.title))
+    .toBe('#MindPage/core/functions')
+  await expect
+    .poll(() =>
+      page.evaluate(() => !!document.querySelector('.container.target_context mark.selected[title="#MindPage/core/functions"]'))
+    )
+    .toBe(true)
+
+  const { cdp, away, back, holdRestore, droppedRestores, releaseRestore, cleanup } = await windowFocusHarness(page)
+  const targetLabel = () =>
+    page.evaluate(() => (document.querySelector('.container.target mark.label') as HTMLElement | null)?.title ?? null)
+
+  try {
+    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: false })
+    await focusMindbox(page)
+    await page.evaluate(() => {
+      const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      ta.setSelectionRange(10, 10)
+    })
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => r(null))))
+    await away()
+    await expect.poll(() => page.evaluate(() => document.activeElement?.tagName)).toBe('BODY')
+    await holdRestore()
+    await back()
+    expect(await page.evaluate(() => document.activeElement?.tagName), 'premise: body active while restore held').toBe(
+      'BODY'
+    )
+
+    // A key made by code is no press to put the caret back for: the key buttons' strip sends its arrows
+    // to the body at a click (key_buttons_press in the shipped item: bubbling, cancelable, composed),
+    // as the page's own command. With the restore still held, its Right goes on to the next sibling and
+    // its Left comes back, and the restore waits on: the body stays active and the held restore is not
+    // dropped (the press after these, which the restore answers, is the proof that it still stood; the
+    // number of held timers says nothing, the page's own quarter-second timers are held with it)
+    const strip = (key: string) =>
+      page.evaluate(key => {
+        for (const type of ['keydown', 'keyup'])
+          document.body.dispatchEvent(new KeyboardEvent(type, { key, code: key, bubbles: true, cancelable: true, composed: true }))
+      }, key)
+    const waiting = async () => [await page.evaluate(() => document.activeElement?.tagName), await droppedRestores()]
+    await strip('ArrowRight')
+    await expect.poll(targetLabel, { message: "the strip's ArrowRight goes on to the next sibling while the restore waits" }).toBe('#MindPage/core/commands')
+    await expect(mindbox(page), "the query follows the strip's ArrowRight").toHaveValue('#MindPage/core/commands ')
+    expect(await waiting(), "the strip's ArrowRight restored nothing: the body is active and the restore still waits").toEqual(['BODY', 0])
+    await strip('ArrowLeft')
+    await expect.poll(targetLabel, { message: "the strip's ArrowLeft comes back to the sibling before" }).toBe('#MindPage/core/functions')
+    await expect(mindbox(page), "the query follows the strip's ArrowLeft").toHaveValue('#MindPage/core/functions ')
+    expect(await waiting(), "the strip's ArrowLeft restored nothing either").toEqual(['BODY', 0])
+    // (the page wrote the query twice, which puts the caret at its end: back to where the press below expects it)
+    await page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).setSelectionRange(10, 10))
+    expect(await page.evaluate(() => document.activeElement?.tagName), 'premise: placing the caret gave no focus').toBe('BODY')
+
+    // First key after return is ArrowRight: restores caret in MindBox, stops the body-targeted event,
+    // moves caret 10 -> 11, and changes neither the MindBox query nor the page's target selection
+    await page.keyboard.press('ArrowRight')
+    await expect(mindbox(page), 'ArrowRight as first key restores MindBox focus').toBeFocused()
+    expect(
+      await page.evaluate(() => {
+        const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+        return [ta.selectionStart, ta.selectionEnd]
+      }),
+      'ArrowRight moves caret from 10 to 11 inside MindBox'
+    ).toEqual([11, 11])
+    await expect(mindbox(page), 'ArrowRight as first key keeps MindBox query unchanged').toHaveValue(
+      '#MindPage/core/functions '
+    )
+    expect(await targetLabel(), 'ArrowRight as first key keeps page target selection unchanged').toBe(
+      '#MindPage/core/functions'
+    )
+    expect(await droppedRestores(), 'ArrowRight dropped the pending 250 ms restore timer').toBe(1)
+    await releaseRestore()
+
+    // With no restore pending, the exact same ArrowRight on the exact same page state navigates as before
+    await page.keyboard.press('Escape')
+    await expect(mindbox(page), 'Escape blurs MindBox').not.toBeFocused()
+    await page.keyboard.press('ArrowRight')
+    await expect
+      .poll(targetLabel, { message: 'ArrowRight with no restore pending navigates to next sibling' })
+      .toBe('#MindPage/core/commands')
+    await expect(mindbox(page), 'query updated by ArrowRight with no restore pending').toHaveValue(
+      '#MindPage/core/commands '
+    )
+    await expect(mindbox(page), 'MindBox stays blurred after unfocused ArrowRight').not.toBeFocused()
+  } finally {
+    await cleanup()
+  }
+})
+
+test('with a dialog open, the first key after a window focus return restores nothing behind it and keeps the wait', async ({
+  page,
+  context,
+}) => {
+  await loadAdmin(page)
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  await page.evaluate(() => navigator.clipboard.writeText('BEHIND'))
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('BEHIND')
+
+  const { cdp, away, back, holdRestore, droppedRestores, releaseRestore, cleanup } = await windowFocusHarness(page)
+  const modal = page.locator('.background.visible .modal')
+
+  try {
+    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: false })
+
+    // 1. MindBox focused before blur; dialog stays open past timer release (activeElement is BODY so
+    //    the dialog condition alone guards MindBox): first key must not refocus behind it, and timer
+    //    release while dialog is still open must not refocus either
+    await focusMindbox(page)
+    await mindbox(page).fill('keep me')
+    await away() // records mindbox in lastFocusedElem
+    await expect.poll(() => page.evaluate(() => document.activeElement?.tagName)).toBe('BODY')
+    await holdRestore()
+    await back() // arms the 250 ms restore timer (held)
+    await page.evaluate(
+      () =>
+        void (window as any)._modal('dialog open during pending restore', {
+          confirm: 'OK',
+          cancel: 'Cancel',
+        })
+    )
+    await expect(modal, 'dialog opened while focus restore is pending').toBeVisible({ timeout: 5_000 })
+    expect(
+      await page.evaluate(() => document.activeElement?.tagName),
+      'premise: activeElement is BODY so only the dialog guard stands between key and MindBox'
+    ).toBe('BODY')
+    await page.keyboard.press('ControlOrMeta+v')
+    await expect(mindbox(page), 'first key (paste) with dialog open must not focus MindBox behind it').not.toBeFocused({
+      timeout: 3_000,
+    })
+    await expect(mindbox(page), 'first key (paste) with dialog open must not paste into MindBox behind it').toHaveValue(
+      'keep me'
+    )
+    await expect(modal, 'dialog stays visible').toBeVisible()
+    await releaseRestore()
+    await expect(mindbox(page), 'MindBox stays unfocused when timer expires while dialog is still open').not.toBeFocused()
+    await page.keyboard.press('Escape')
+    await expect(modal, 'Escape closes dialog').toBeHidden({ timeout: 5_000 })
+
+    // 2. Kept wait: a key while the dialog is open does not consume the remembered element or timer,
+    //    so closing the dialog with Escape before the 250 ms timer fires still lets the timer restore MindBox
+    await focusMindbox(page)
+    await away()
+    await expect.poll(() => page.evaluate(() => document.activeElement?.tagName)).toBe('BODY')
+    await holdRestore()
+    await back()
+    await page.evaluate(
+      () =>
+        void (window as any)._modal('dialog closed before restore timer fires', {
+          confirm: 'OK',
+          cancel: 'Cancel',
+        })
+    )
+    await expect(modal).toBeVisible({ timeout: 5_000 })
+    await page.keyboard.press('a')
+    await expect(mindbox(page), 'first letter key with dialog open must not focus MindBox behind it').not.toBeFocused()
+    await expect(mindbox(page), 'first letter key must not alter MindBox behind dialog').toHaveValue('keep me')
+    await page.keyboard.press('Escape')
+    await expect(modal, 'Escape closes dialog before timer fires').toBeHidden({ timeout: 5_000 })
+    await expect(mindbox(page), 'premise: MindBox not yet focused before timer fires (modal saved BODY)').not.toBeFocused()
+    await releaseRestore()
+    await expect(mindbox(page), 'kept wait: timer firing after dialog closed restores MindBox').toBeFocused({
+      timeout: 3_000,
+    })
+    expect(await droppedRestores(), 'neither key while dialog was open dropped the restore timer').toBe(0)
+
+    // 3. A control INSIDE an active dialog still restores on the first key (both plain letter and paste)
+    await page.evaluate(
+      () =>
+        void (window as any)._modal('dialog input restore', {
+          input: 'hello',
+          confirm: 'OK',
+          cancel: 'Cancel',
+        })
+    )
+    const modalInput = page.locator('#modal-input')
+    await expect(modalInput, 'dialog input focused').toBeFocused({ timeout: 5_000 })
+    await page.evaluate(() => {
+      const inp = document.getElementById('modal-input') as HTMLInputElement
+      inp.setSelectionRange(5, 5)
+    })
+    await away() // records #modal-input in lastFocusedElem
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur()) // silent while away
+    expect(await page.evaluate(() => document.activeElement?.tagName)).toBe('BODY')
+    await holdRestore()
+    await back()
+    await expect(modalInput, 'premise: dialog input not focused before first key').not.toBeFocused()
+    await page.keyboard.press('ControlOrMeta+v')
+    await expect(modalInput, 'first key restores focus to control inside active dialog').toBeFocused()
+    await expect(modalInput, 'paste lands in restored dialog input').toHaveValue('helloBEHIND', { timeout: 3_000 })
+    await releaseRestore()
+    // plain letter into blurred dialog input also lands (copy target is #modal-input, inside .modal)
+    await away()
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+    expect(await page.evaluate(() => document.activeElement?.tagName)).toBe('BODY')
+    await holdRestore()
+    await back()
+    await page.keyboard.press('KeyX')
+    await expect(modalInput, 'plain letter restores dialog input').toBeFocused()
+    await expect(modalInput, 'plain letter lands in restored dialog input').toHaveValue('helloBEHINDx')
+    await releaseRestore()
+    await page.keyboard.press('Escape')
+    await expect(modal).toBeHidden({ timeout: 5_000 })
+  } finally {
+    await cleanup()
+  }
+})
+
+test('a first ? right after a window focus return with #shortcuts installed types into the editor without opening the menu', async ({
+  browser,
+}) => {
+  // Runs in a dedicated personal account context so installing #shortcuts never mutates the shared
+  // anonymous account used by the rest of the editor lane.
+  const SHORTCUTS_USER: TestUser = {
+    uid: 'focus_shortcuts_e2e',
+    displayName: 'Focus Shortcuts',
+    email: 'focus_shortcuts@e2e.test',
+  }
+  const PHRASE = 'focus shortcuts e2e phrase'
+  const ctx = await browser.newContext()
+  const p = await ctx.newPage()
+  const enterPhrase = async (prompt: RegExp, button: string) => {
+    await expect(p.getByText(prompt)).toBeVisible({ timeout: 60_000 })
+    await p.fill('#modal-input', PHRASE)
+    await p.locator('.modal .button.confirm', { hasText: button }).click()
+  }
+  let harness: Awaited<ReturnType<typeof windowFocusHarness>> | null = null
+  try {
+    expect(await interceptMindItems(p), 'mind.items local checkout required').toBe(true)
+    await p.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(p, SHORTCUTS_USER)
+    await enterPhrase(/Choose a .*secret phrase/, 'Continue')
+    await enterPhrase(/Confirm your new secret phrase/, 'Confirm')
+    await waitForApp(p)
+    expect(await install(p, 'shortcuts'), '/_install shortcuts').toBeNull()
+    await expect
+      .poll(() => p.evaluate(() => typeof (window as any)._shortcuts_menu?.show), {
+        message: '#shortcuts controller active after install',
+        timeout: 30_000,
+      })
+      .toBe('function')
+
+    harness = await windowFocusHarness(p)
+    const { cdp, away, back, holdRestore, droppedRestores, releaseRestore } = harness
+    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: false })
+
+    // Premise: with MindBox blurred and no restore pending, ? opens the shortcuts menu
+    await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+    await expect(mindbox(p)).not.toBeFocused()
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key: '?',
+      code: 'Slash',
+      text: '?',
+      unmodifiedText: '?',
+      modifiers: 8,
+    })
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: '?', code: 'Slash', modifiers: 8 })
+    await expect(p.locator('.shortcuts-menu'), 'premise: ? opens #shortcuts menu when unfocused').toBeVisible({
+      timeout: 5_000,
+    })
+    await p.keyboard.press('Escape')
+    await expect(p.locator('.shortcuts-menu'), 'Escape closes #shortcuts menu').toBeHidden({ timeout: 5_000 })
+
+    // Main check: MindBox focused before blur; single ? arrives as the first keydown after return
+    // (as with Shift already held): window capture restores MindBox before #shortcuts's document
+    // capture listener runs, so no menu opens and ? is typed into MindBox
+    await focusMindbox(p)
+    await mindbox(p).fill('hello')
+    await p.evaluate(() => {
+      const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      ta.setSelectionRange(5, 5)
+    })
+    await away()
+    await expect.poll(() => p.evaluate(() => document.activeElement?.tagName)).toBe('BODY')
+    await holdRestore()
+    await back()
+    expect(await p.evaluate(() => document.activeElement?.tagName), 'premise: body active while restore held').toBe(
+      'BODY'
+    )
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key: '?',
+      code: 'Slash',
+      text: '?',
+      unmodifiedText: '?',
+      modifiers: 8,
+    })
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: '?', code: 'Slash', modifiers: 8 })
+    await expect(mindbox(p), 'first ? restores MindBox focus').toBeFocused()
+    await expect(mindbox(p), 'first ? is typed into MindBox').toHaveValue('hello?')
+    await expect(p.locator('.shortcuts-menu'), 'first ? opens no #shortcuts menu').toBeHidden()
+    await expect(p.locator('.background.visible .modal'), 'no modal opened on first ?').toHaveCount(0)
+    expect(await p.evaluate(() => !!(window as any)._shortcuts_menu?.open?.()), 'shortcuts controller stays closed').toBe(
+      false
+    )
+    expect(await droppedRestores(), 'first ? dropped the pending 250 ms restore timer').toBe(1)
+    await releaseRestore()
+  } finally {
+    if (harness) await harness.cleanup()
+    await ctx.close().catch(() => {})
+  }
 })
 
 test('searching filters items and puts the tag in the url; escape and shift+backspace clear', async ({ page }) => {

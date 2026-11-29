@@ -4472,8 +4472,8 @@
   // textarea, takes every key until it is dismissed and gives the focus back with a plain focus(), which
   // scrolls a MindBox out of view back into it (review 6 of scroll_history). But the MindBox keeps the focus
   // once it has been typed in or reached by a key from the window (Escape; by the code also Up, Tab,
-  // Backspace), through tag clicks, Back and Forward, a window switch (restored 250 ms after the window's
-  // focus) and a scroll that takes it out of view, so those stops were silent (a probe for the owner's report
+  // Backspace), through tag clicks, Back and Forward, a window switch (restored at the first key or 250 ms
+  // after the window's focus) and a scroll that takes it out of view, so those stops were silent (a probe for the owner's report
   // of 2026-11-19, a stop at the start without its note, which was not reproduced as such).
   // The words follow the SIDE of the held entry the browser landed on (stopReturn): after moves in between
   // (a jump by a long press, a second press before the first return landed) that can differ from the button
@@ -12475,6 +12475,46 @@
     }
   }
 
+  function onKeyDownCapture(e: KeyboardEvent) {
+    // only a press of the user's ends the wait: a key made by code is a command of the page's own (the key
+    // buttons' strip dispatches its arrows on the body so that they reach onKeyDown) and goes on as it was sent
+    if (!e.isTrusted) return
+    if (!restoreFocusTimer || (document.activeElement && document.activeElement != document.body)) return
+    const elem = restoreFocus(true)
+    if (!elem) return
+    // a key arriving while the delayed window-focus restore is still pending ends the 250 ms wait for
+    // a click and puts the caret back in the capture phase (before document-capture listeners like
+    // #shortcuts and before bubbling window handlers like onKeyDown and onMount's noteReaderScroll):
+    // stop the original body-targeted event for every other listener and dispatch a copy on the
+    // restored element so its own handler (Editor.svelte Tab, Escape, spaced-tab Backspace) runs while
+    // the original trusted keydown still counts for userInput(); propagate cancellation back to e, and
+    // otherwise let e's native default act in the now-focused element (2026-11-28)
+    e.stopImmediatePropagation()
+    const copy = new KeyboardEvent(e.type, {
+      key: e.key,
+      code: e.code,
+      location: e.location,
+      repeat: e.repeat,
+      isComposing: e.isComposing,
+      ctrlKey: e.ctrlKey,
+      shiftKey: e.shiftKey,
+      altKey: e.altKey,
+      metaKey: e.metaKey,
+      keyCode: e.keyCode,
+      which: e.which,
+      charCode: e.charCode,
+      modifierCapsLock: e.getModifierState('CapsLock'),
+      modifierNumLock: e.getModifierState('NumLock'),
+      modifierScrollLock: e.getModifierState('ScrollLock'),
+      modifierAltGraph: e.getModifierState('AltGraph'),
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: e.view,
+    })
+    if (!elem.dispatchEvent(copy)) e.preventDefault()
+  }
+
   function onKeyDown(e: KeyboardEvent) {
     if (!e.metaKey) focus() // focus on keydown, except when cmd-modified, e.g. for cmd-tilde
     const key = eventKey(e) // physical code, except a character on a remapped keycode
@@ -13083,6 +13123,26 @@
 
   let lastFocusedElem
   let restoreFocusTimer = null // the delayed restore below, pending since the last window focus
+  // completes a pending window-focus restore (from the 250 ms timer, or early in onKeyDownCapture with
+  // keepWait=true); when keepWait is true and a visible or pending dialog blocks a background element,
+  // keeps the timer and remembered element armed so closing the dialog within 250 ms still restores
+  function restoreFocus(keepWait = false): HTMLElement | null {
+    const elem = lastFocusedElem
+    // do not refocus an element behind a visible or pending dialog (a control inside an active dialog still restores)
+    const modalOpen = modal?.visible()
+    const blockedByDialog = !((!modalOpen && !deleteConfirmPending) || (modalOpen && modal.contains(elem)))
+    if (keepWait && blockedByDialog) return null
+    clearTimeout(restoreFocusTimer)
+    restoreFocusTimer = null
+    lastFocusedElem = null
+    if (!elem || elem == document.body || (document.activeElement && document.activeElement != document.body))
+      return null
+    if (!blockedByDialog) {
+      elem.focus({ preventScroll: true })
+      if (document.activeElement === elem) return elem
+    }
+    return null
+  }
   function onFocus() {
     // NOTE: on ios (also android presumably), windows do not defocus when switching among split-screen windows
     if (ios || android) return // focus handled in focus/checkFocus below
@@ -13108,18 +13168,11 @@
     if (focused && !was_focused) {
       onFocused() // handle change to focused=true
       // note delayed dispatch seems necessary in case there is a pending click that will update focus, e.g. when clicking inside editor after a find-on-page that temporarily removes focus from the page (to the browser)
+      // the wait ends early on the first keydown (onKeyDownCapture -> restoreFocus) so overlay pastes and fast typing land in the editor
       // the restore keeps the caret only: a native focus scrolls the element into view (centered), which
       // threw away the scroll position of a page scrolled with the caret in the MindBox (2026-09-28)
       clearTimeout(restoreFocusTimer)
-      restoreFocusTimer = setTimeout(() => {
-        restoreFocusTimer = null
-        // do not refocus an element behind a visible or pending dialog (a control inside an active dialog still restores)
-        const modalOpen = modal?.visible()
-        if ((!modalOpen && !deleteConfirmPending) || (modalOpen && modal.contains(lastFocusedElem))) {
-          lastFocusedElem?.focus({ preventScroll: true })
-        }
-        lastFocusedElem = null
-      }, 250)
+      restoreFocusTimer = setTimeout(() => restoreFocus(), 250)
     }
     // retreat to minimal hide index when window is defocused
     // if (was_focused && !focused) hideIndex = hideIndexMinimal;
@@ -13952,6 +14005,7 @@
 
 <svelte:window
   on:keydown|capture={endStopNote}
+  on:keydown|capture={onKeyDownCapture}
   on:pointerdown|capture={endStopNote}
   on:keyup|capture={onKeyUpCapture}
   on:keydown={onKeyDown}
