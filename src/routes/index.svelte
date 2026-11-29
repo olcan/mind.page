@@ -4299,6 +4299,20 @@
     const y = targetScrollPosition()
     if (y != null) scrollTo(y)
   }
+  // A NEW TARGET IS SCROLLED TO IN THE FRAME THAT FIRST SHOWS IT (the owner, 2026-11-28, of Up from a
+  // child to its parent: "the child is removed and items below are shifted up and flicker momentarily
+  // before the scroll up"). The page re-ranks at once, and the scroll came two animation frames later
+  // (update_dom), so for those frames the rearranged list stood at the old position: on a test page
+  // the parent was 3,000 px above the window for two frames. After the tick the DOM is updated and
+  // nothing is painted yet: the target is scrolled to there, where it stands in a shown column (one
+  // that is still being measured, in the hidden column, has no place yet), and again two frames later
+  // as before, which moves nothing where the first scroll was right
+  function scrollToNewTarget() {
+    tick().then(() => {
+      if (document.querySelector('.column:not(.hidden) .super-container.target')) scrollToTarget()
+    })
+    return update_dom().then(scrollToTarget)
+  }
 
   function onTagClick(id: string, tag: string, reltag: string, e: MouseEvent) {
     focus() // ensure window focus on tag click (mousedown)
@@ -4374,7 +4388,7 @@
 
     if (narrating) return
     // scroll to target item if needed
-    if (items.some(item => item.target)) update_dom().then(scrollToTarget)
+    if (items.some(item => item.target)) scrollToNewTarget()
   }
 
   function onLinkClick(id: string, href: string, e: MouseEvent) {
@@ -4437,7 +4451,7 @@
       onEditorChange(fragment + ' ')
     } else return false // the fragment names no item
     // if fragment matches a unique item, scroll to that item if needed
-    if (unique) update_dom().then(scrollToTarget)
+    if (unique) scrollToNewTarget()
     return true
   }
 
@@ -5324,12 +5338,13 @@
     return resolveRelativeTag(label, tag)
   }
 
-  // the item's tags no other item carries, split by WHO WROTE THE TOKEN. A visible tag that only an
-  // agent's inert section names (its child tags, relative by construction; item.tagsInertOnly, resolved)
+  // the item's tags no other item carries, split by THE PLACE OF THE TOKEN (not by who wrote it:
+  // plain text that an agent writes as an item is visible text). A visible tag that only a reply's
+  // child marks name (the relative tokens of an inert section; item.tagsInertOnly, resolved)
   // is DANGLING, which only renders the faded dead mark (inert_markdown.ts): the owner, 2026-10-03 and
   // 10-04, after a chat child whose reply carried `#//why_each_row`, a sibling no item has, drew an error
   // on an item they had not written and kept surfacing at the top of the list. A visible tag that the
-  // owner's OWN text names, by an absolute token or a relative one (`#/x`, `#//x`, `#///x`), is MISSING:
+  // item's OWN text names, by an absolute token or a relative one (`#/x`, `#//x`, `#///x`), is MISSING:
   // the red mark, the error border, the ranking's and the show-more cut's prominence, and a click that
   // targets it so that Shift+Enter makes the item (the owner, 2026-11-28: until then a relative token of
   // theirs was dangling too, by its form alone, and took no click). A hidden tag is a dependency and is
@@ -9216,7 +9231,7 @@
       lastEditorChangeTime = 0 // disable debounce even if editor focused
       onEditorChange(selectName(item))
     }
-    if (!narrating) update_dom().then(scrollToTarget)
+    if (!narrating) scrollToNewTarget()
     return true
   }
 
@@ -12678,7 +12693,7 @@
             forceNewStateOnEditorChange = true // add to history like click-based nav
             onEditorChange(childLabel + ' ', true) // keep_times for consistency w/ mousedown w/ altKey:true
             // note since we are using onEditorChange, we need to handle scrolling as needed
-            update_dom().then(scrollToTarget)
+            scrollToNewTarget()
             return
           }
         }
@@ -12707,7 +12722,7 @@
           forceNewStateOnEditorChange = true // add to history like click-based nav
           onEditorChange(integerChild + ' ', true) // keep_times for consistency w/ mousedown w/ altKey:true
           // note since we are using onEditorChange, we need to handle scrolling as needed
-          update_dom().then(scrollToTarget)
+          scrollToNewTarget()
           return
         }
         // we require nested children unless target is marked _context, because otherwise going "down" into non-nested children gets confusing since the target would not appear as context; note however target may not be treated as context if there are multiple nested children with the same label
@@ -12747,7 +12762,7 @@
             forceNewStateOnEditorChange = true // add to history like click-based nav
             onEditorChange(childLabel + ' ', true) // keep_times for consistency w/ mousedown w/ altKey:true
             // note since we are using onEditorChange, we need to handle scrolling as needed
-            update_dom().then(scrollToTarget)
+            scrollToNewTarget()
             return
           }
 
@@ -12818,7 +12833,7 @@
         tick().then(() => editor.setSelection(editorText.length, editorText.length))
         onEditorChange(walk.query, true) // keep_times for consistency w/ mousedown w/ altKey:true
         // note since we are using onEditorChange, we need to handle scrolling as needed
-        update_dom().then(scrollToTarget)
+        scrollToNewTarget()
       }
       if (isRecentDownKey(key, e)) {
         const { item: next, walk } = stepRecentWalk(items, editorText, recentWalk, queryOf, hasUniqueLabel, selectedId)
@@ -12874,7 +12889,7 @@
             lastEditorChangeTime = 0 // force immediate update
             forceNewStateOnEditorChange = true // add to history like click-based nav
             onEditorChange(parentLabel + ' ', true) // keep_times for consistency w/ mousedown w/ altKey:true
-            update_dom().then(scrollToTarget)
+            scrollToNewTarget()
             return
           }
         } else if (contextLabel) {

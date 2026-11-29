@@ -637,6 +637,60 @@ test('a _context parent: Down enters the smallest integer child and Right/Left e
   await expect.poll(query).toBe('#e2e_icx/b ')
 })
 
+test('Up from a child and Down to it show the new target in its place at once: no frame holds the rearranged list at the old scroll position', async ({ page }) => {
+  // the owner (2026-11-28): "when i navigate to `#parent/child` and then hit up to go back up to
+  // `#parent`, it seems the child is removed and items below are shifted up and flicker momentarily
+  // before the scroll up to `#parent`". The page re-ranked at once and scrolled to the new target two
+  // animation frames later, so for those frames the rearranged list stood at the old position (with
+  // these fixtures the parent 3,000 px above the window). The scroll is now made in the frame that
+  // first shows the target. Every animation frame across each key is recorded: the box's target
+  // and where it stands in the window
+  await loadAdmin(page)
+  const query = () => page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value)
+  const [P, C] = ['#e2e_sf', '#e2e_sf/a']
+  const tall = Array.from({ length: 50 }, (_, i) => `line ${i + 1}`).join('\n\n')
+  // a tall parent, so that its child stands far below its top, and a tall child
+  for (const text of [`${C} child a\n\n${tall}`, `${P}\n\n${tall}\n\n- #/a`]) await page.evaluate(text => void window._create(text), text)
+  await expect.poll(() => page.evaluate(label => window._item(label, true)?.saved_id ?? null, P), { timeout: 30_000 }).toBeTruthy()
+  await page.evaluate(label => (window as any).MindBox.set(label, { scroll: true }), P)
+  await expect.poll(query).toMatch(new RegExp(`^${P} ?$`))
+  await page.evaluate(() => (document.activeElement as HTMLElement)?.blur?.())
+  // the frames from now on, each [the target's label, its top in the window, the window's height],
+  // begun once the target of the moment stands inside the window (the page has come to rest there)
+  const record = async () => {
+    await expect
+      .poll(() => page.evaluate(() => (top => top !== undefined && top >= 0 && top <= innerHeight)(document.querySelector('.column:not(.hidden) .super-container.target')?.getBoundingClientRect().top)), { timeout: 15_000 })
+      .toBe(true)
+    await page.evaluate(() => {
+      const w = window as any
+      w.__e2e_frames = []
+      const step = () => {
+        const target = document.querySelector('.column:not(.hidden) .super-container.target') as HTMLElement | null
+        w.__e2e_frames.push([target?.querySelector('mark.label')?.getAttribute('title') ?? null, target ? Math.round(target.getBoundingClientRect().top) : null, innerHeight])
+        if (w.__e2e_frames.length < 30) requestAnimationFrame(step)
+      }
+      requestAnimationFrame(step)
+    })
+  }
+  // the frames that show the new target, and of those the ones where its top is outside the window
+  const shown = async (label: string) => {
+    await expect.poll(() => page.evaluate(() => (window as any).__e2e_frames.length), { timeout: 10_000 }).toBe(30)
+    const frames = ((await page.evaluate(() => (window as any).__e2e_frames)) as [string | null, number | null, number][]).filter(([target]) => target == label)
+    return { frames: frames.length > 0, outside: frames.filter(([, top, height]) => top === null || top < 0 || top > height).length }
+  }
+  for (const round of [1, 2]) {
+    await record()
+    await page.keyboard.press('ArrowDown')
+    await expect.poll(query).toBe(`${C} `)
+    expect(await shown(C), `Down (round ${round}): every frame that shows the child as the target has it inside the window`).toEqual({ frames: true, outside: 0 })
+    await record()
+    await page.keyboard.press('ArrowUp')
+    await expect.poll(query).toBe(`${P} `)
+    expect(await shown(P), `Up (round ${round}): every frame that shows the parent as the target has it inside the window`).toEqual({ frames: true, outside: 0 })
+  }
+  await page.evaluate(() => void delete (window as any).__e2e_frames)
+})
+
 test('Down takes an immediate integer child, not one a parent tag moved deeper in the subtree', async ({ page }) => {
   // int_children review 0 B2: /1 carries a parent tag naming /branch, so its tree parent is the branch
   // (its ancestors: the branch, then the root); the root's immediate children are /2 and /branch, and
@@ -753,7 +807,8 @@ test("a child tag that names no item: an agent's is quiet and the arrows pass ov
   // it lands on `#e2e_dn3/absent/leaf`, whose parent by name does not exist either. The context of a
   // name that no item carries is the shown item that LISTS it: from the missing name Right reaches
   // the child that exists, and Up, once it has folded what that page had unfolded, returns to the
-  // listing item (before, Right stayed and Up cleared the box)
+  // listing item (in the released app Right stayed there and Up threw: both looked for the parent
+  // by name, which is no item)
   await from(DEEP)
   await expect.poll(() => drawn(DEEP), { timeout: 20_000 }).toEqual({ tags: [[`${DEEP}/absent/leaf`, 'missing'], [`${DEEP}/live`, '']], error: true })
   await press('ArrowDown', `${DEEP}/absent/leaf `, 'Down goes to the first child tag, a nested name that no item carries')
