@@ -602,14 +602,15 @@ test('the watched mark is on the items an agent follows, and the menu says what 
     await page.evaluate(text => void window._create(text), text)
     await expect.poll(() => savedId(page, text.split(' ')[0]), { timeout: POLL_MS }).toBeTruthy()
   }
-  // the items the marks' stylesheet names, by label, and the menu's lines
+  // the items marked by the last look, by label, and the fixed stylesheet (which names no item ids
+  // on an app with window._set_item_marks)
   const marks = () =>
     page.evaluate(() => {
-      const sheet = document.querySelector('[data-vault-sparkle="watched"]')?.textContent ?? ''
-      return [...new Set([...sheet.matchAll(/data-item-id="([^"]+)"/g)].map(m => m[1]))].map(id => ((window._item(id, true) as any)?.label as string | undefined) ?? id).sort()
+      const ids: string[] = (window as any)._vault_sparkle?.found?.ids ?? []
+      return ids.map(id => ((window._item(id, true) as any)?.label as string | undefined) ?? id).sort()
     })
   const sheet = () => page.evaluate(() => document.querySelector('[data-vault-sparkle="watched"]')?.textContent ?? '')
-  const EVERY = /^\.container\[data-item-id\] / // the one form that names no item: every item's box
+  const FIXED = /^\.container\.item-marked / // one fixed rule, naming no item id
   const lines = async () => {
     await page.locator(NODE).click()
     const said = await page.locator('[data-vault-sparkle="menu"] > div').allTextContents()
@@ -633,15 +634,19 @@ test('the watched mark is on the items an agent follows, and the menu says what 
   const look = (label: string, part: string) =>
     page.evaluate(([label, part]) => {
       const box = document.querySelector(`.container[data-item-id="${window._item(label, true)!.id}"] ${part}`)
-      const style = box ? getComputedStyle(box, '::before') : null
-      return style ? [style.content.slice(0, 26), style.width, style.backgroundImage.slice(0, 26)] : null
+      const mark = box?.querySelector(':scope > .item-mark') as HTMLElement | null
+      if (!mark) return ['none', 'auto', 'none']
+      const style = getComputedStyle(mark)
+      const before = getComputedStyle(mark, '::before')
+      return [part.includes('.index') ? before.content.slice(0, 26) : '""', style.width, style.backgroundImage.slice(0, 26)]
     }, [label, part])
-  // every computed property of that mark, as one string: what the two forms of the stylesheet must draw alike
+  // every computed property of that mark, as one string: what per-item and all-items marks must draw alike
   const drawn = (label: string, part: string) =>
     page.evaluate(([label, part]) => {
-      const box = document.querySelector(`.container[data-item-id="${window._item(label, true)!.id}"] ${part}`)
-      const style = box ? getComputedStyle(box, '::before') : null
-      return style ? [...style].map(name => `${name}: ${style.getPropertyValue(name)}`).join('; ') : null
+      const mark = document.querySelector(`.container[data-item-id="${window._item(label, true)!.id}"] ${part} > .item-mark`) as HTMLElement | null
+      if (!mark) return null
+      const dump = (style: CSSStyleDeclaration) => [...style].map(name => `${name}: ${style.getPropertyValue(name)}`).join('; ')
+      return part.includes('.index') ? dump(getComputedStyle(mark)) + ' || ' + dump(getComputedStyle(mark, '::before')) : dump(getComputedStyle(mark))
     }, [label, part])
   const shows = async (label: string) => {
     await page.evaluate(label => (window as any).MindBox.set(label), label)
@@ -658,13 +663,14 @@ test('the watched mark is on the items an agent follows, and the menu says what 
     page.evaluate(label => {
       const box = document.querySelector(`.container[data-item-id="${window._item(label, true)!.id}"]`)!
       const [menu, index, spacer] = ['.item-menu', '.item-menu > .button.index', '.item > [id^="menu-"]'].map(part => box.querySelector(part) as HTMLElement)
-      const mark = getComputedStyle(index, '::before')
+      const el = index.querySelector(':scope > .item-mark') as HTMLElement | null
+      const mark = el ? getComputedStyle(el) : null
       return {
         digits: index.textContent!.trim().length,
         menu: menu.clientWidth,
         said: getComputedStyle(box).getPropertyValue('--item-mark-room').trim(), // the room as the item says it to the app
         placeholder: [spacer === spacer.parentElement!.firstElementChild, getComputedStyle(spacer).marginLeft],
-        mark: mark.content == 'none' ? null : [mark.marginLeft, mark.marginRight],
+        mark: mark ? [mark.marginLeft, mark.marginRight] : null,
       }
     }, label)
   await shows(TAG)
@@ -708,13 +714,19 @@ test('the watched mark is on the items an agent follows, and the menu says what 
   await fresh(page)
   await expect.poll(marks, { timeout: POLL_MS }).toEqual(['#e2e_mark_a', '#e2e_mark_p', '#e2e_mark_r', TAG])
 
-  // (d) a watch of all items: every item is marked, by a stylesheet that names none. The item a
-  // rule named is drawn exactly as it was under that rule; the hidden form's carrier, which no
-  // rule ever named, has the same sparkle by its number and in its edit menu; the menu and the
-  // sparkle say it; and a stale bridge clears these marks as it clears any
+  // (d) a watch of all items: every item is marked, by a fixed stylesheet that names none. Pure
+  // all-items scans no items; mixed all-items + scoped scans the scoped rule so matching items keep
+  // their scoped watchers too while menu lines still omit counts under all-items. The item a rule
+  // named is drawn exactly as it was under that rule; the hidden form's carrier, which no rule ever
+  // named, has the same sparkle by its number and in its edit menu; and a stale bridge clears all
+  expect(await sheet(), 'per-item marks use the fixed stylesheet with no item ids').not.toMatch(/data-item-id/)
+  await follows([{ ...RULE, watch: 'sweep', all: true }])
+  await expect.poll(() => page.evaluate(() => (window as any)._vault_sparkle?.all === true), { timeout: POLL_MS }).toBe(true)
+  expect(await sheet()).toMatch(FIXED)
+  expect(await marks(), 'pure all-items watch scans no items').toEqual([])
   await follows([{ ...RULE, tags: [TAG] }, { ...RULE, watch: 'sweep', all: true }])
-  await expect.poll(sheet, { timeout: POLL_MS }).toMatch(EVERY)
-  expect(await marks(), 'the stylesheet names no item').toEqual([])
+  await expect.poll(marks, { timeout: POLL_MS }).toEqual(['#e2e_mark_a', '#e2e_mark_p', TAG])
+  expect(await sheet()).toMatch(FIXED)
   await expect.poll(async () => (await sparkle(page)).title, { timeout: POLL_MS }).toBe(`${AGENT} is watching\nwatched: ${TAG} · all items`)
   expect(await lines()).toEqual([`watched: ${TAG}`, 'watched: all items'])
   expect(await drawn('#e2e_mark_p', NUMBER), 'by the number, every computed property as under the rule that named the item').toBe(by_number)
@@ -731,7 +743,7 @@ test('the watched mark is on the items an agent follows, and the menu says what 
   await expect.poll(sheet, { timeout: POLL_MS }).toBe('')
   expect((await look('#e2e_mark_h', NUMBER))![0]).toBe('none')
   await fresh(page)
-  await expect.poll(sheet, { timeout: POLL_MS }).toMatch(EVERY)
+  await expect.poll(sheet, { timeout: POLL_MS }).toMatch(FIXED)
 
   // (e) the menu is never taller than the window (review 54, B2). Eight follows of eight long
   // tags are within the bridge's bounds (its own `rule` and `_bounded` publish them unchanged, 3,872
@@ -833,7 +845,11 @@ test('the watched mark is on the items an agent follows, and the menu says what 
       const shown = () => document.querySelector(`.column:not(.hidden) .container[data-item-id="${id}"]`) as HTMLElement | null
       const sheet = document.querySelector('[data-vault-sparkle="watched"]')!
       const written = sheet.textContent!
-      if (older) sheet.textContent = written.split('\n').filter(rule => !rule.includes('{ --item-mark-room')).join('\n').replaceAll('var(--item-mark-room)', '18px')
+      if (older) {
+        ;(window as any)._set_item_marks(null)
+        const legacy: string = (window._item('#vault', true) as any).eval(`vault_watched_css([${JSON.stringify(id)}])`)
+        sheet.textContent = legacy.split('\n').filter(rule => !rule.includes('{ --item-mark-room')).join('\n').replaceAll('var(--item-mark-room)', '18px')
+      }
       // (the ring is measured standing still: a hit test reads a turning box up to 2 px wide of it)
       // (the state circles are one box in the menu, `.state-marks`, each circle an element in it: tests/e2e/layout.spec.ts)
       const hide = document.head.appendChild(Object.assign(document.createElement('style'), { textContent: '.running-mark::before { animation: none !important }' + (without ? ` .item-menu > .index${without} { display: none !important }` : '') }))
@@ -843,7 +859,11 @@ test('the watched mark is on the items an agent follows, and the menu says what 
       const [index, spacer, run] = ['.item-menu > .index', '.item > [id^="menu-"]', '.item-menu > .run'].map(part => box?.querySelector(part) as HTMLElement | null)
       if (!box || !index?.firstChild || !spacer || !run) {
         hide.remove()
-        if (older) sheet.textContent = written
+        if (older) {
+          sheet.textContent = written
+          ;(window as any)._vault_sparkle.marks_key = ''
+          ;(window as any)._vault_sparkle.mark()
+        }
         return null
       }
       const digits = document.createRange()
@@ -879,7 +899,11 @@ test('the watched mark is on the items an agent follows, and the menu says what 
         at: [Math.round(own.left), Math.round(y), innerWidth, innerHeight], // where the measure was made, for a failure's message
       }
       hide.remove()
-      if (older) sheet.textContent = written
+      if (older) {
+        sheet.textContent = written
+        ;(window as any)._vault_sparkle.marks_key = ''
+        ;(window as any)._vault_sparkle.mark()
+      }
       return result
     }, [runId, options.without ?? '', !!options.older] as const)
   type Beside = NonNullable<Awaited<ReturnType<typeof measured>>>
@@ -1054,14 +1078,15 @@ test('the watched mark is on the items an agent follows, and the menu says what 
       const box = document.querySelector(`.column:not(.hidden) .container[data-item-id="${id}"]`) as HTMLElement
       const menu = box.querySelector('.edit-menu') as HTMLElement
       const running = menu.querySelector(':scope > .running-mark') as HTMLElement | null // the ring's element: the menu's last child, shown first
-      const [ring, mark] = [running && getComputedStyle(running), getComputedStyle(menu, '::before')]
+      const itemMark = menu.querySelector(':scope > .item-mark') as HTMLElement | null
+      const [ring, mark] = [running && getComputedStyle(running), itemMark && getComputedStyle(itemMark)]
       const [own, item, editor] = [menu, box, box.querySelector('.editor')!].map(part => part.getBoundingClientRect())
       const buttons = [...menu.querySelectorAll('.button')].map(button => button.getBoundingClientRect())
       const stored = (window.__items.find(item => item.id == id) as unknown as { height: number }).height
       return {
         before: Math.round(buttons[0].left - own.left), // the marks' room: the menu is as wide as its row
         ring: ring ? [ring.order, ring.width, ring.marginRight, getComputedStyle(running!, '::before').borderTopColor] : null,
-        mark: mark.content == 'none' ? null : [mark.order, mark.width, mark.marginRight, mark.backgroundImage.slice(0, 26)],
+        mark: mark ? [mark.order, mark.width, mark.marginRight, mark.backgroundImage.slice(0, 26)] : null,
         states: (circles => (circles.content == 'none' ? null : [circles.order, circles.width, circles.height, circles.marginRight]))(getComputedStyle(menu, '::after')),
         buttons: buttons.length,
         rows: new Set(buttons.map(button => Math.round(button.top))).size,
@@ -2432,6 +2457,230 @@ test('the sparkle shows the wake delay, offers Poke, sends the poke command, and
   )
   expect(rowDialogs, 'no alert during poke browser row').toEqual([])
   expect(errors, 'no page error during poke browser row').toEqual([])
+})
+
+test('the item sparkle shows who watches and its delay in its tooltip, and clicking it pokes that watcher', async ({ page }) => {
+  const rowDialogs: string[] = []
+  const errors: string[] = []
+  page.on('dialog', dialog => {
+    rowDialogs.push(`${dialog.type()}: ${dialog.message()}`)
+    void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss())
+  })
+  page.on('pageerror', error => errors.push(String(error)))
+  expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+  await page.addInitScript(secret => {
+    localStorage.setItem('mindpage_github_token', 'e2e-local')
+    localStorage.setItem('mindpage_secret', secret)
+    localStorage.setItem('mindpage_kdf', 'off')
+  }, SECRET)
+  await loadUser(page, USER)
+  await waitForApp(page)
+  await expect.poll(() => page.evaluate(() => (window as any).__hiddenAuthoritative), { timeout: POLL_MS }).toBe(true)
+  await expect.poll(async () => (await sparkle(page)).nodes, { timeout: POLL_MS }).toBe(1)
+
+  const TAG_A = '#e2e_ip_a'
+  const TAG_B = '#e2e_ip_b'
+  const LABEL_A = '#e2e_item_poke_a'
+  const LABEL_B = '#e2e_item_poke_b'
+  for (const text of [`${LABEL_A} watched without delay ${TAG_A}`, `${LABEL_B} watched with delay ${TAG_B}`]) {
+    await page.evaluate(text => void window._create(text), text)
+    await expect.poll(() => savedId(page, text.split(' ')[0]), { timeout: POLL_MS }).toBeTruthy()
+  }
+  const [idA, idB] = await page.evaluate(
+    ([a, b]) => [window._item(a, true)!.id, window._item(b, true)!.id] as [string, string],
+    [LABEL_A, LABEL_B] as const,
+  )
+  const shows = async (query: string, id: string) => {
+    await page.evaluate(q => (window as any).MindBox.set(q), query)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            id => (window as any)._mindboxDebounced === false && !!document.querySelector(`.column:not(.hidden) .container[data-item-id="${id}"] .item-menu > .index`),
+            id,
+          ),
+        { timeout: POLL_MS },
+      )
+      .toBe(true)
+  }
+  const markTitle = (id: string, where: 'index' | 'edit') =>
+    page.evaluate(
+      ([id, where]) =>
+        document
+          .querySelector(`.column:not(.hidden) .container[data-item-id="${id}"] ${where == 'index' ? '.item-menu > .index > .item-mark' : '.edit-menu > .item-mark'}`)
+          ?.getAttribute('title') ?? null,
+      [id, where] as const,
+    )
+  const OTHER = 'other-watcher'
+  const SINCE = new Date().toISOString()
+  const ruleNoDelay = { watch: 'watch_a', name: AGENT, since: SINCE, tags: [TAG_A] }
+  const ruleDelayed = { watch: 'watch_b', name: OTHER, since: SINCE, tags: [TAG_B], delay: 120 }
+
+  await fresh(page)
+  await watched(page, { name: AGENT, took: TOOK, state: 'watching', follows: [ruleNoDelay, ruleDelayed] })
+
+  // 1) Watched WITHOUT delay: tooltip omits delay and "click to poke"; click does nothing
+  await shows('e2e_item_poke_a', idA)
+  await expect.poll(() => markTitle(idA, 'index'), { timeout: POLL_MS }).toBe(`${AGENT} is watching`)
+  const beforeA = await page.evaluate(id => ({
+    hist: (window as any)._history_index as number,
+    time: (window.__items as any[]).find(it => it.id == id).time as number,
+    cmds: document.querySelectorAll('.modal').length,
+  }), idA)
+  const ptA = await page.evaluate(id => {
+    const el = document.querySelector(`.column:not(.hidden) .container[data-item-id="${id}"] .item-menu > .index > .item-mark`)!
+    el.scrollIntoView({ block: 'center' })
+    const r = el.getBoundingClientRect()
+    return [r.left + r.width / 2, r.top + r.height / 2] as [number, number]
+  }, idA)
+  await page.mouse.click(ptA[0], ptA[1])
+  await page.evaluate(() => new Promise(r => setTimeout(r, 150)))
+  expect(
+    await page.evaluate(id => ({
+      modal: (window as any)._modal_visible(),
+      poking: !!(window as any)._vault_sparkle?.marks?.poking,
+      hist: (window as any)._history_index as number,
+      time: (window.__items as any[]).find(it => it.id == id).time as number,
+      editing: !!document.querySelector(`#textarea-${id}`),
+    }), idA),
+    'clicking an item sparkle without delay does nothing',
+  ).toEqual({ modal: false, poking: false, hist: beforeA.hist, time: beforeA.time, editing: false })
+
+  // 2) Watched WITH delay by OTHER (not active account watcher): tooltip names OTHER + (2m delay) + click to poke;
+  // clicking pokes OTHER, opens Poking modal at once, pulses sparkle, and updates in place when taken
+  await shows('e2e_item_poke_b', idB)
+  await expect.poll(() => markTitle(idB, 'index'), { timeout: POLL_MS }).toBe(`${OTHER} is watching (2m delay)\nclick to poke`)
+  const seen = await heartbeat(page)
+  const beforeB = await page.evaluate(id => ({
+    hist: (window as any)._history_index as number,
+    time: (window.__items as any[]).find(it => it.id == id).time as number,
+  }), idB)
+  const ptB = await page.evaluate(id => {
+    const el = document.querySelector(`.column:not(.hidden) .container[data-item-id="${id}"] .item-menu > .index > .item-mark`)!
+    el.scrollIntoView({ block: 'center' })
+    const r = el.getBoundingClientRect()
+    return [r.left + r.width / 2, r.top + r.height / 2] as [number, number]
+  }, idB)
+  await page.mouse.click(ptB[0], ptB[1])
+  await expect.poll(() => page.evaluate(() => (window as any)._modal_visible()), { timeout: POLL_MS }).toBe(true)
+  await expect(page.locator('.modal')).toContainText(`Poking ${OTHER}`)
+  await page.evaluate(() => {
+    ;(window as any).__itemPokeModal = (window as any)._vault_sparkle?.marks?.poking?.modal
+  })
+  expect(await page.evaluate(() => (window as any)._modal_visible((window as any).__itemPokeModal))).toBe(true)
+  await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toMatchObject({ answering: true })
+  expect((await sparkle(page)).title.split('\n')[0]).toBe(`Poking ${OTHER}`)
+  expect(
+    await page.evaluate(id => ({
+      hist: (window as any)._history_index as number,
+      time: (window.__items as any[]).find(it => it.id == id).time as number,
+      editing: !!document.querySelector(`#textarea-${id}`),
+    }), idB),
+    'item sparkle click does not select, move, or open editor',
+  ).toEqual({ hist: beforeB.hist, time: beforeB.time, editing: false })
+  const poke = await sent('poke')
+  expect(poke.wrapper.item.name).toBe(OTHER)
+  expect(poke.wrapper.item.seen).toBe(seen)
+  const pokeId = poke.wrapper.item.id as string
+
+  await watched(page, {
+    name: AGENT,
+    took: TOOK,
+    state: 'watching',
+    follows: [ruleNoDelay, { ...ruleDelayed, delay: 3 }],
+    poke: { id: pokeId, written: true, taken: true, by: OTHER },
+  })
+  await expect(page.locator('.modal')).toContainText(`${OTHER} took the poke (last reported delay 3s).`)
+  expect(await page.evaluate(() => (window as any)._modal_visible((window as any).__itemPokeModal))).toBe(true)
+  await expect.poll(() => markTitle(idB, 'index'), { timeout: POLL_MS }).toBe(`${OTHER} is watching (3s delay)\nclick to poke`)
+  await page.locator('.modal .button.confirm', { hasText: 'OK' }).click()
+  await expect.poll(() => page.evaluate(() => (window as any)._modal_visible()), { timeout: POLL_MS }).toBe(false)
+
+  // 3) Multiple watchers on the same item + clicking in the editor: active account watcher AGENT
+  // wins over OTHER (as the menu's Poke chooses among them), and editor keeps draft & focus
+  const ruleActiveB = { watch: 'watch_b_active', name: AGENT, since: SINCE, tags: [TAG_B], delay: 30 }
+  await watched(page, { name: AGENT, took: TOOK, state: 'watching', follows: [ruleDelayed, ruleActiveB] })
+  await expect
+    .poll(() => markTitle(idB, 'index'), { timeout: POLL_MS })
+    .toBe(`${OTHER} is watching (2m delay)\n${AGENT} is watching (30s delay)\nclick to poke`)
+  await page.locator(`#item-${idB} p`).first().click()
+  const textarea = page.locator(`#textarea-${idB}`)
+  await expect(textarea).toBeVisible()
+  await textarea.fill('unsaved draft kept across editor sparkle poke')
+  expect(await markTitle(idB, 'edit')).toBe(`${OTHER} is watching (2m delay)\n${AGENT} is watching (30s delay)\nclick to poke`)
+  const editPt = await page.evaluate(id => {
+    const el = document.querySelector(`.column:not(.hidden) .container[data-item-id="${id}"] .edit-menu > .item-mark`)!
+    const r = el.getBoundingClientRect()
+    return [r.left + r.width / 2, r.top + r.height / 2] as [number, number]
+  }, idB)
+  await page.mouse.click(editPt[0], editPt[1])
+  await expect.poll(() => page.evaluate(() => (window as any)._modal_visible()), { timeout: POLL_MS }).toBe(true)
+  await expect(page.locator('.modal')).toContainText(`Poking ${AGENT}`)
+  const poke2 = await sent('poke')
+  expect(poke2.wrapper.item.name).toBe(AGENT)
+  await page.locator('.modal .button.confirm', { hasText: 'OK' }).click()
+  await expect.poll(() => page.evaluate(() => (window as any)._modal_visible()), { timeout: POLL_MS }).toBe(false)
+  await expect(textarea, 'editor stays open with its unsaved draft').toHaveValue('unsaved draft kept across editor sparkle poke')
+  await expect(textarea, 'editor gets focus back after modal dismissal').toBeFocused()
+  await textarea.fill(`${LABEL_B} watched with delay ${TAG_B}`)
+  await page.keyboard.press('Escape')
+  await expect(textarea).toBeHidden()
+
+  // 4) Mixed watch (undelayed all-items + delayed scoped): unrelated item shows all-items watcher
+  // alone and does not poke; matching item shows both watchers in rule order and pokes the scoped watcher
+  const ALL_W = 'all-watcher'
+  const ruleAllNoDelay = { watch: 'watch_all', name: ALL_W, since: SINCE, all: true }
+  await watched(page, {
+    name: AGENT,
+    took: TOOK,
+    state: 'watching',
+    follows: [ruleAllNoDelay, ruleDelayed],
+    poke: { id: poke2.wrapper.item.id as string, written: true, taken: true, by: AGENT },
+  })
+  await shows('e2e_item_poke_a', idA)
+  await expect.poll(() => markTitle(idA, 'index'), { timeout: POLL_MS }).toBe(`${ALL_W} is watching`)
+  const ptAMix = await page.evaluate(id => {
+    const el = document.querySelector(`.column:not(.hidden) .container[data-item-id="${id}"] .item-menu > .index > .item-mark`)!
+    el.scrollIntoView({ block: 'center' })
+    const r = el.getBoundingClientRect()
+    return [r.left + r.width / 2, r.top + r.height / 2] as [number, number]
+  }, idA)
+  await page.mouse.click(ptAMix[0], ptAMix[1])
+  await page.evaluate(() => new Promise(r => setTimeout(r, 150)))
+  expect(await page.evaluate(() => (window as any)._modal_visible()), 'unrelated item under undelayed all-items does not poke').toBe(false)
+
+  await shows('e2e_item_poke_b', idB)
+  await expect
+    .poll(() => markTitle(idB, 'index'), { timeout: POLL_MS })
+    .toBe(`${ALL_W} is watching\n${OTHER} is watching (2m delay)\nclick to poke`)
+  const ptBMix = await page.evaluate(id => {
+    const el = document.querySelector(`.column:not(.hidden) .container[data-item-id="${id}"] .item-menu > .index > .item-mark`)!
+    el.scrollIntoView({ block: 'center' })
+    const r = el.getBoundingClientRect()
+    return [r.left + r.width / 2, r.top + r.height / 2] as [number, number]
+  }, idB)
+  await page.mouse.click(ptBMix[0], ptBMix[1])
+  await expect.poll(() => page.evaluate(() => (window as any)._modal_visible()), { timeout: POLL_MS }).toBe(true)
+  await expect(page.locator('.modal')).toContainText(`Poking ${OTHER}`)
+  const poke3 = await sent('poke')
+  expect(poke3.wrapper.item.name).toBe(OTHER)
+  await page.locator('.modal .button.confirm', { hasText: 'OK' }).click()
+  await expect.poll(() => page.evaluate(() => (window as any)._modal_visible()), { timeout: POLL_MS }).toBe(false)
+
+  await watched(page, {
+    name: AGENT,
+    took: TOOK,
+    state: 'watching',
+    poke: { id: poke3.wrapper.item.id as string, written: true, taken: true, by: OTHER },
+  })
+  await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`${AGENT} is watching`))
+  await page.waitForFunction(
+    () => (window as any).__items.every((item: any) => !item.saveTask && !item.saving && !item.unackedWrites?.length),
+    null,
+    { timeout: POLL_MS },
+  )
+  expect(rowDialogs, 'no alert during item sparkle poke row').toEqual([])
+  expect(errors, 'no page error during item sparkle poke row').toEqual([])
 })
 
 test('the app reads every text of the reading corpus as the corpus says', async ({ page }) => {

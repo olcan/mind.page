@@ -39,6 +39,7 @@
   import Modal from '../components/Modal.svelte'
   import { eventKey } from '../event_key'
   import { stripAttrToken } from '../item_attr'
+  import { itemMarks } from '../item_marks'
   import { comparePinTerm } from '../pin_sort'
   import { parseWikiLinksConfig, wikiLinkHtml, wikiLinkRegExp } from '../wiki_links'
   import { reloadQuestion, unsavedName, unsavedNotice, type UnsavedEntry } from '../unsaved_list'
@@ -454,6 +455,19 @@
     window['_wiki_link_html'] = (target: string, text?: string | null, options?: { refs?: boolean }) =>
       wikiLinkHtml(window['_wiki_links'], target, text, options)
     window['_wiki_link_regexp'] = wikiLinkRegExp
+    // marks that item code puts left of items' numbers and in their edit menus (src/item_marks.ts):
+    // null/undefined clears, a string marks every item with that tooltip, `[defaultTitle, overrides]`
+    // marks every item with per-item exceptions, and a plain id -> tooltip map marks those items
+    // alone. Replaces the previous call; equal calls notify nothing; changes no ranking, layout
+    // measurement or save. The click entry's closure-free no-op default is installed beside it so
+    // item code can compose with it at startup in either load order
+    window['_set_item_marks'] = (value: unknown) => {
+      const changed = itemMarks.set(value)
+      if (changed === undefined) console.error('item marks: refused value', value)
+      return changed
+    }
+    if (!window['_handleItemMarkClick'])
+      window['_handleItemMarkClick'] = (_id: string, _e: MouseEvent = null) => {}
     // the vault routing predicate (bridge design §2.1): the TRUSTED framework consults
     // this before any web-provider work and again before web publication -- a vault
     // marker suppresses web dispatch, and an in-flight web run must not publish into a
@@ -5018,6 +5032,7 @@
     // in-flight derivation (review 85 §2.5) — SYNCHRONOUSLY, before firebase signOut, so the
     // clearing happens even if the network sign-out fails
     clearAllKeyState('sign-out')
+    itemMarks.set(null)
     // mark this document left, remove the origin-shared notification account record, and ask the
     // service worker to close outgoing notifications and drop stored clicks (ordinary same-account
     // reloads keep all three)

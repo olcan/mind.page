@@ -102,6 +102,7 @@
   import { insertInlineChildTags, isMarkVisible, isNameOnlyContent, renderChildMarks } from '../child_tags'
   import { forgetSelection, inertBlocks, sayExpanded } from '../inert_blocks'
   import { typesetInertMath } from '../inert_math'
+  import { itemMarks } from '../item_marks'
   export let editable = true
   export let pushable = false
   export let previewable = false
@@ -266,9 +267,16 @@
   let pushableMark: HTMLElement = null
   let previewableMark: HTMLElement = null
   let pressedMark: HTMLElement = null // the circle a mouse's single press is on, until the click that follows
+  let pressedItemMark: HTMLElement | null = null // this item's own .item-mark in .button.index, until the click that follows
   function ownStateMark(e: Event): HTMLElement | null {
     const target = e.target as HTMLElement
     return target && (target === pushableMark || target === previewableMark) ? target : null
+  }
+  // ONLY THIS ITEM'S OWN ITEM-CODE MARK: the node mounted by itemMarkIndex, never a class selector,
+  // so item-authored content carrying `.item-menu .item-mark` keeps its own focus and click behavior
+  function ownItemMark(e: Event): HTMLElement | null {
+    const target = e.target as HTMLElement
+    return target && indexItemMark && target === indexItemMark ? indexItemMark : null
   }
   // the hand and the tooltip of a circle are a mouse's: written on the circle when a mouse's
   // pointer comes over it, and taken away when another pointer's does (a pen that hovers).
@@ -289,8 +297,10 @@
     mousePress = null
     const own = e.button == 0 ? ownStateMark(e) : null
     const mark = own && own === pressed ? own : null
+    const itemMark = e.button == 0 ? ownItemMark(e) : null
     pressedMark = mark && e.detail < 2 ? mark : null
-    mouseDownTime = mark ? 0 : Date.now()
+    pressedItemMark = itemMark
+    mouseDownTime = mark || itemMark ? 0 : Date.now()
     // a text selection that stands in this item at the press: a press beside it ends it, and the
     // browser has collapsed it before the click comes, which is then no edit tap (onClick)
     selectionPressed = selectedIn(container)
@@ -300,9 +310,10 @@
     // shows or takes away the note is even made.
     // (the edit menu's mark prevents it itself; here the mark has no listener of its own, see
     // onIndexClick, and this is the press's first listener above it)
-    // the same for a mouse's press on a state circle, which pushes or previews with the focus
-    // where it was
-    if (mark || (e.target as HTMLElement).closest?.('.item-menu .running-mark, .remote-conflict')) e.preventDefault()
+    // the same for a mouse's press on a state circle, this item's own .item-mark node, or the
+    // remote-conflict strip
+    if (mark || itemMark || (e.target as HTMLElement).closest?.('.item-menu .running-mark, .remote-conflict'))
+      e.preventDefault()
   }
   // whether a text selection stands in `node` (its anchor or its focus): a click there is no tap. the test of
   // the item's edit taps (onClick) and of the taps on an inert block (src/inert_blocks.ts), each of which
@@ -319,6 +330,11 @@
     // that says otherwise acts on no circle, whatever armed one)
     const pressed = pressedMark
     pressedMark = null
+    const pressedItem = pressedItemMark
+    pressedItemMark = null
+    // a press that began on this item's own .item-mark and was released over the item body is
+    // consumed: never opens the editor or preview
+    if (pressedItem) return
     const mark = ownStateMark(e)
     if (mark && mark === pressed && !(e.pointerType && e.pointerType != 'mouse')) {
       e.stopPropagation()
@@ -368,7 +384,18 @@
     // a click on the running mark, the number's child, is the mark's (below). the mark has NO
     // listener of its own here: with one, a touch browser gave it every tap on the digits that a
     // finger's area reached it from (Chromium's touch adjustment prefers a clickable child to its
-    // clickable parent), and the number of a running item could not be tapped on a phone
+    // clickable parent), and the number of a running item could not be tapped on a phone. the same
+    // holds for .item-mark, the element of item code's mark. A press that began on this item's own
+    // .item-mark and was released off it (e.g. on the adjacent digits) is consumed here rather than
+    // acting as a number click
+    const pressed = pressedItemMark
+    pressedItemMark = null
+    const itemMark = ownItemMark(e)
+    if (itemMark) {
+      if (!pressed || pressed === itemMark) window['_handleItemMarkClick']?.(id, e)
+      return
+    }
+    if (pressed) return
     if ((e.target as HTMLElement).closest('.running-mark')) return onRunningMarkClick(e)
     window['_handleNumberClick'](id, e)
   }
@@ -435,6 +462,9 @@
     ring.marks.add(mark)
     writeRunningMark(mark)
     alignRunningMark(mark)
+    // keep .item-mark after .running-mark in .button.index DOM order so both share order: -1
+    // with the ring always left of the item's mark while the digits stay firstChild
+    if (indexItemMark && indexItemMark.parentElement === mark.parentElement) mark.after(indexItemMark)
     const begun = () => alignRunningMark(mark)
     mark.addEventListener('animationstart', begun)
     return {
@@ -525,6 +555,105 @@
     window['_handleNumberClick'] = (id: string, e: MouseEvent = null) => {
       onNumberClick(id, e)
     }
+
+  // THE ITEM CODE'S MARK (.item-mark, window._set_item_marks): maintained directly on the mounted
+  // nodes outside Svelte's state (like ring above), so changing marks invalidates no component,
+  // queues no afterUpdate/onResized pass, changes no ranking and asks for no save. By the number
+  // the element has NO listener of its own (onIndexClick tells it by target, for the running
+  // mark's touch-adjustment reason); in the edit menu it prevents mousedown default (keeping the
+  // editor's focus) and routes click to window._handleItemMarkClick(id, e)
+  let itemMarkBoxEl: HTMLElement | null = null
+  let itemMarkIndexHost: HTMLElement | null = null
+  let itemMarkEditHost: HTMLElement | null = null
+  let indexItemMark: HTMLElement | null = null
+  let editItemMark: HTMLElement | null = null
+  let itemMarkUnsub: (() => void) | null = null
+  let itemMarkSubscribedId: string | null = null
+
+  function onEditItemMarkMouseDown(e: MouseEvent) {
+    e.preventDefault()
+  }
+  function onEditItemMarkClick(e: MouseEvent) {
+    e.stopPropagation()
+    e.preventDefault()
+    window['_handleItemMarkClick']?.(id, e)
+  }
+  function syncItemMark(title: string | null) {
+    const has = title !== null
+    if (itemMarkBoxEl) itemMarkBoxEl.classList.toggle('item-marked', has)
+    if (itemMarkIndexHost) {
+      if (has) {
+        if (!indexItemMark) {
+          indexItemMark = document.createElement('span')
+          indexItemMark.className = 'item-mark'
+        }
+        if (indexItemMark.title !== title) indexItemMark.title = title
+        if (indexItemMark.parentElement !== itemMarkIndexHost) itemMarkIndexHost.appendChild(indexItemMark)
+      } else if (indexItemMark) {
+        indexItemMark.remove()
+        indexItemMark = null
+      }
+    }
+    if (itemMarkEditHost) {
+      if (has) {
+        if (!editItemMark) {
+          editItemMark = document.createElement('div')
+          editItemMark.className = 'item-mark'
+          editItemMark.addEventListener('mousedown', onEditItemMarkMouseDown)
+          editItemMark.addEventListener('click', onEditItemMarkClick)
+        }
+        if (editItemMark.title !== title) editItemMark.title = title
+        if (editItemMark.parentElement !== itemMarkEditHost)
+          itemMarkEditHost.insertBefore(editItemMark, itemMarkEditHost.firstChild)
+      } else if (editItemMark) {
+        editItemMark.remove()
+        editItemMark = null
+      }
+    }
+  }
+  function itemMarkBox(el: HTMLElement, itemId: string) {
+    itemMarkBoxEl = el
+    const bind = (nextId: string) => {
+      if (itemMarkSubscribedId === nextId) return
+      itemMarkUnsub?.()
+      itemMarkSubscribedId = nextId
+      itemMarkUnsub = itemMarks.subscribe(nextId, syncItemMark)
+      syncItemMark(itemMarks.get(nextId))
+    }
+    bind(itemId)
+    return {
+      update: bind,
+      destroy: () => {
+        itemMarkUnsub?.()
+        itemMarkUnsub = null
+        itemMarkSubscribedId = null
+        itemMarkBoxEl = null
+        pressedItemMark = null
+      },
+    }
+  }
+  function itemMarkIndex(el: HTMLElement) {
+    itemMarkIndexHost = el
+    syncItemMark(itemMarks.get(id))
+    return {
+      destroy: () => {
+        if (itemMarkIndexHost === el) itemMarkIndexHost = null
+        indexItemMark?.remove()
+        indexItemMark = null
+      },
+    }
+  }
+  function itemMarkEdit(el: HTMLElement) {
+    itemMarkEditHost = el
+    syncItemMark(itemMarks.get(id))
+    return {
+      destroy: () => {
+        if (itemMarkEditHost === el) itemMarkEditHost = null
+        editItemMark?.remove()
+        editItemMark = null
+      },
+    }
+  }
 
   export let onTagClick = (id: string, tag: string, reltag: string, e: MouseEvent) => {}
   export let onCommandClick = (cmd: string, e: MouseEvent) => {}
@@ -2714,6 +2843,7 @@
   {/if}
   <div
     bind:this={container}
+    use:itemMarkBox={id}
     on:pointerover={onPointerOver}
     on:mousedown={onMouseDown}
     on:click={onClick}
@@ -2740,7 +2870,7 @@
     data-item-id={id}
   >
     {#if editing}
-      <div class="edit-menu">
+      <div class="edit-menu" use:itemMarkEdit>
         {#if runnable}
           <div class="button run" on:click={onRunClick}>run</div>
         {/if}
@@ -2820,8 +2950,8 @@
         {#if runnable}
           <div class="button run" on:click={onRunClick}>run</div>
         {/if}
-        <!-- (the running mark comes after the digits, which stay the number's first child, and is shown before them by its order; its clicks are told from the number's in onIndexClick) -->
-        <div class="button index" class:leader class:matching class:reserved={menuDigits(index) > 0} style:--index-digits={menuDigits(index)} on:click={onIndexClick}>
+        <!-- (the running mark and item code's .item-mark come after the digits, which stay the number's first child, and are shown before them by their order; their clicks are told from the number's in onIndexClick) -->
+        <div class="button index" class:leader class:matching class:reserved={menuDigits(index) > 0} style:--index-digits={menuDigits(index)} use:itemMarkIndex on:click={onIndexClick}>
           {index + 1}{#if running || acting}<span class="running-mark" class:noted={runningNote} use:runningMark></span>{/if}
         </div>
         <!-- (the state circles: the menu's last child, shown before the number by its order. no listener of their own: their presses and clicks are told from the item's by these two elements, see ownStateMark) -->
@@ -3103,9 +3233,12 @@
      whatever comes and goes, and a run begins and ends at the outer end. a mark that comes moves
      what stands left of it: a circle that appears during a run moves the still-running ring left
      by its room, and a run button steps left by the room of every mark.
-     the means: a mark of item code is the `::before` of the number and stands nearest it, the
-     running mark is an element after the digits, moved to the front of the number's line (order),
-     left of it, and the state circles are one box, the last child of the MENU, moved in the
+     the means: a mark of item code is an element (.item-mark, window._set_item_marks; or the
+     number's ::before for an older item) after the digits, moved before them by its order
+     (after the running mark in DOM order so both share order: -1) and standing nearest the
+     digits, the running mark is an element after the digits, moved to the front of the number's
+     line (order), left of it, and the state circles are one box, the last child of the MENU,
+     moved in the
      menu's line to right before the number's box (THE STATE CIRCLES, below): it steps left by the room the item's
      mark SAYS (--item-mark-room), and the ring steps left of it by the circles' rooms, by its
      margins (a translate would make the ring the containing block of its note).
@@ -3148,7 +3281,12 @@
     right: var(--item-mark-room, 0px);
     translate: calc(-1 * (var(--running-mark-room) + var(--pushable-mark-room) + var(--previewable-mark-room))) 0;
   }
-  .container:is(.running, .acting) .item-menu > .index.reserved::before {
+  .item-menu > .index > :global(.item-mark) {
+    order: -1;
+    flex: none;
+  }
+  .container:is(.running, .acting) .item-menu > .index.reserved::before,
+  .container:is(.running, .acting) .item-menu > .index.reserved > :global(.item-mark) {
     margin-left: 0 !important;
   }
   .item-menu > .index:not(.reserved) > .running-mark {
@@ -3225,6 +3363,11 @@
   .edit-menu > .running-mark::before {
     display: block;
     height: 100%;
+  }
+  /* (the edit menu's first button keeps its left corners when an item mark precedes it) */
+  .edit-menu :global(> .item-mark + .button) {
+    border-top-left-radius: 5px;
+    border-bottom-left-radius: 5px;
   }
   /* (the edit menu's last button keeps its corners: the mark after it takes :last-child from it) */
   .edit-menu > .button:has(+ .running-mark) {
