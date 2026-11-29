@@ -560,6 +560,8 @@ test('an item being edited keeps its unsaved text, its selection and its focus t
       fresh: !(t as any).__stamped,
     }))
   const stamp = () => textarea.evaluate((t: HTMLTextAreaElement) => void ((t as any).__stamped = true))
+  // the delimiter marks that the editor's backdrop shows for the caret
+  const marks = () => textarea.evaluate((t: HTMLTextAreaElement) => [...t.closest('.editor')!.querySelectorAll('.backdrop span.highlight')].map(span => [span.className, span.textContent]))
   expect(await columns()).toBe(2)
   expect(await column(), 'the leaf opens column 1 at two columns (the premise)').toBe(1)
   // the live item's paragraph (the measuring column is hidden), clicked at its center, past its label tag
@@ -571,10 +573,16 @@ test('an item being edited keeps its unsaved text, its selection and its focus t
   await expect(textarea).toBeFocused()
   await stamp()
   await textarea.press('ControlOrMeta+a')
-  await textarea.pressSequentially('#e2e_remount/leaf draft survives typed')
-  for (let i = 0; i < 3; i++) await textarea.press('Shift+ArrowLeft') // a backward selection over "ped"
+  // (the draft ends with an opening bracket: with the caret after it the editor marks it, and with a
+  // selection it marks nothing. The editor that a remount creates draws its text before the selection
+  // is back, the caret then at the text's end: its marks must be the selection's, none, and they were
+  // that bracket's, the code review of 2026-11-28 of the editor's highlight pass)
+  await textarea.pressSequentially('#e2e_remount/leaf draft survives typed (')
+  await expect.poll(marks, { message: 'the caret after the trailing bracket marks it' }).toEqual([['highlight unmatched', '(']])
+  for (let i = 0; i < 3; i++) await textarea.press('Shift+ArrowLeft') // a backward selection over "d ("
+  await expect.poll(marks, { message: 'a selection: no marks' }).toEqual([])
   const typed = await state()
-  expect(typed).toEqual({ value: '#e2e_remount/leaf draft survives typed', start: 35, end: 38, direction: 'backward', focused: true, fresh: false })
+  expect(typed).toEqual({ value: '#e2e_remount/leaf draft survives typed (', start: 37, end: 40, direction: 'backward', focused: true, fresh: false })
   for (const [width, count, target] of [
     [900, 1, 0],
     [1600, 2, 1],
@@ -583,11 +591,36 @@ test('an item being edited keeps its unsaved text, its selection and its focus t
     await expect.poll(columns, { message: `${count} column(s) at ${width}`, timeout: 15_000 }).toBe(count)
     await expect.poll(column, { message: `the leaf moved to column ${target} at ${width}`, timeout: 15_000 }).toBe(target)
     await expect.poll(state, { message: `the editor's state at ${width}`, timeout: 5_000 }).toEqual({ ...typed, fresh: true })
+    await expect.poll(marks, { message: `the new editor's marks at ${width} are the selection's: none` }).toEqual([])
     await stamp()
   }
+  // THE MARKS OF AN EDITOR CREATED ANEW ARE THOSE OF THE SELECTION IT PUTS BACK, also where no event
+  // of the selection's repairs them: with the caret at the text's start, which is where the new
+  // Item's own selection begins (0, 0), so that the event tells nothing new; and in an editor without
+  // the focus (the focus in the box), which hears no such event at all. The new editor used to draw
+  // before it put the selection back, the caret then at the text's end: the trailing bracket's mark
+  await textarea.evaluate((t: HTMLTextAreaElement) => t.setSelectionRange(0, 0))
+  await expect.poll(state).toMatchObject({ start: 0, end: 0, focused: true })
+  for (const [width, count, target, focused] of [
+    [900, 1, 0, true],
+    [1600, 2, 1, false],
+  ] as const) {
+    if (!focused) await focusMindbox(page)
+    await page.setViewportSize({ width, height: 900 })
+    await expect.poll(columns, { message: `${count} column(s) at ${width}`, timeout: 15_000 }).toBe(count)
+    await expect.poll(column, { message: `the leaf moved to column ${target} at ${width}`, timeout: 15_000 }).toBe(target)
+    await expect
+      .poll(state, { message: `the editor's state at ${width}, the caret at the start`, timeout: 5_000 })
+      .toEqual({ ...typed, start: 0, end: 0, direction: expect.any(String), focused, fresh: true })
+    expect(await marks(), `the new editor at ${width} has no mark of the text's end`).toEqual([])
+    await stamp()
+  }
+  // (back in the editor, with the selection that the rest of the row goes on from)
+  await textarea.evaluate((t: HTMLTextAreaElement) => (t.focus(), t.setSelectionRange(37, 40, 'backward')))
+  await expect.poll(state).toEqual(typed)
   await page.keyboard.press('Shift+Enter') // save
   await expect(textarea).toBeHidden()
-  const saved = '#e2e_remount/leaf draft survives typed'
+  const saved = '#e2e_remount/leaf draft survives typed ('
   await expect.poll(() => itemText(page, '#e2e_remount/leaf')).toBe(saved)
   // the save persisted before the discard below: a cancel while the item is still saving discards without
   // the prompt (onItemEditing), which the lane's load made ordinary
@@ -608,7 +641,7 @@ test('an item being edited keeps its unsaved text, its selection and its focus t
   // next re-edit shows the SAVED text with a collapsed caret, not the entry's draft and backward range
   await clickParagraph()
   await expect(textarea).toBeFocused()
-  await expect.poll(state).toEqual({ value: saved, start: 35, end: 38, direction: expect.any(String), focused: true, fresh: true })
+  await expect.poll(state).toEqual({ value: saved, start: 37, end: 40, direction: expect.any(String), focused: true, fresh: true })
   await stamp()
   await textarea.press('ArrowRight') // collapses the selection to its end (End scrolls on a Mac)
   await textarea.pressSequentially(' discarded')
@@ -619,7 +652,7 @@ test('an item being edited keeps its unsaved text, its selection and its focus t
   await expect.poll(() => itemText(page, '#e2e_remount/leaf')).toBe(saved)
   await clickParagraph()
   await expect(textarea).toBeFocused()
-  await expect.poll(state, { message: 'the re-edit after the discard' }).toEqual({ value: saved, start: 38, end: 38, direction: expect.any(String), focused: true, fresh: true })
+  await expect.poll(state, { message: 'the re-edit after the discard' }).toEqual({ value: saved, start: 40, end: 40, direction: expect.any(String), focused: true, fresh: true })
   expect((await state()).direction, 'not the entry\'s backward range').not.toBe('backward')
   await page.keyboard.press('Escape') // nothing to discard
   await expect(textarea).toBeHidden()

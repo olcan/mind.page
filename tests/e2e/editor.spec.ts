@@ -911,6 +911,140 @@ test("a click on an item's number selects the item while the number is plain and
   await expect.poll(() => page.evaluate(() => window._items().filter(item => item.text.includes('e2e_number_')).length), { timeout: 30_000 }).toBe(0)
 })
 
+test("the editor redraws its coloured text for a changed text, not for a moved caret; the caret's delimiter marks still come and go, also where the caret is put back after the text was replaced", async ({ page }) => {
+  // the vault's issue on the windows' idle CPU (2026-11-28): the pass that colours an editor's whole
+  // text and replaces its backdrop ran after every update of the component, and a move of the caret is
+  // one (the selection's ends are the component's state). Now it runs for a changed text, and for the
+  // caret's marks where they are not those of the selection as it is: a mark of the test's own on the
+  // backdrop's first node says whether the backdrop was replaced
+  await loadAdmin(page)
+  const LABEL = '#e2e_caret'
+  const lines = ['first (a [b] {c}) line', 'second line with plain words in it', 'third } line', '```js_input', '1 + 1', '```']
+  await page.evaluate(text => void window._create(text), `${LABEL} a note\n${lines.join('\n')}`)
+  await expect.poll(() => savedId(page, LABEL), { timeout: 30_000 }).toBeTruthy()
+  const saved = (await savedId(page, LABEL))!
+  await page.evaluate(label => (window as any).MindBox.set(label, { scroll: true }), LABEL)
+  await expect.poll(() => page.evaluate(label => !!window._item(label, true)?.elem, LABEL), { timeout: 15_000 }).toBe(true)
+  const id = await page.evaluate(label => window._item(label, true)!.id, LABEL)
+  const paragraph = page.locator(`#item-${id} p`).first()
+  const box = (await paragraph.boundingBox())!
+  await paragraph.click({ position: { x: Math.min(260, box.width / 2), y: box.height / 2 } })
+  const textarea = page.locator(`#textarea-${id}`)
+  await expect(textarea).toBeFocused({ timeout: 15_000 })
+  // the editor as the page has it: whether the backdrop shows the textarea's text (it ends with a
+  // line break of its own), the caret's marks, and whether the backdrop still holds the node that
+  // the test stamped
+  const editor = (of: Locator = textarea) =>
+    of.evaluate((el: HTMLTextAreaElement) => {
+      const shown = el.closest('.editor')!.querySelector('.backdrop > div')!
+      return {
+        same: shown.textContent == el.value + '\n',
+        marks: [...shown.querySelectorAll('span.highlight')].map(span => [span.className, span.textContent]),
+        kept: !!(shown.firstChild as any)?.__e2e_kept,
+      }
+    })
+  const stamp = () => textarea.evaluate((el: HTMLTextAreaElement) => void ((el.closest('.editor')!.querySelector('.backdrop > div')!.firstChild as any).__e2e_kept = true))
+  const place = (text: string, offset = 0, of: Locator = textarea) => of.evaluate((el: HTMLTextAreaElement, [text, offset]) => el.value.indexOf(text as string) + (offset as number), [text, offset] as const)
+  const at = async (text: string, offset = 0) => textarea.evaluate((el: HTMLTextAreaElement, to) => el.setSelectionRange(to, to), await place(text, offset))
+  // `move` is made, and the editor's handler of a selection's change has run for the ends it leaves:
+  // a listener of the test's own, added BEFORE the move and so called after the editor's (added at
+  // its mount), sees the textarea at `ends`; a turn of the timers later the component's update,
+  // which the handler asked for, is through
+  const moved = async (move: () => Promise<unknown>, ends: readonly [number, number], of: Locator = textarea) => {
+    await of.evaluate((el: HTMLTextAreaElement, ends) => {
+      ;(window as any).__e2e_moved = new Promise<void>(done => {
+        const check = () => {
+          if (el.selectionStart != ends[0] || el.selectionEnd != ends[1]) return
+          document.removeEventListener('selectionchange', check)
+          setTimeout(done, 0)
+        }
+        document.addEventListener('selectionchange', check)
+      })
+    }, ends)
+    await move()
+    await page.evaluate(() => (window as any).__e2e_moved)
+  }
+  const PAIR = [['highlight matched', '('], ['highlight matched', ')']]
+  await expect.poll(editor, { message: 'the opened editor shows its text on the backdrop' }).toMatchObject({ same: true, marks: [] })
+
+  // a caret that moves through plain words, and a selection that grows there: no redraw
+  const plain = await place('second line', 3)
+  await moved(() => at('second line', 3), [plain, plain])
+  await stamp()
+  await moved(async () => {
+    for (let n = 0; n < 8; n++) await page.keyboard.press('ArrowRight')
+    await page.keyboard.press('ArrowDown')
+    await page.keyboard.press('ArrowUp')
+    for (let n = 0; n < 5; n++) await page.keyboard.press('Shift+ArrowRight')
+  }, [plain + 8, plain + 13])
+  expect(await editor(), 'the caret moved and a selection grew in plain words: the backdrop is the one that was there').toEqual({ same: true, marks: [], kept: true })
+
+  // the caret after an opening delimiter: it and its partner are marked; away from it, the marks go
+  await at('(a [b]', 1)
+  await expect.poll(editor, { message: 'the caret after an opening bracket marks the pair' }).toMatchObject({ same: true, marks: PAIR })
+  await at('second line', 3)
+  await expect.poll(editor, { message: 'away from a delimiter the marks go' }).toMatchObject({ same: true, marks: [] })
+  // before a closing one that has no partner: marked as unmatched
+  await at('} line')
+  await expect.poll(editor, { message: 'the caret before a closing bracket without a partner marks it unmatched' }).toMatchObject({ marks: [['highlight unmatched', '}']] })
+  // a selection takes the caret's mark away, and growing on does not redraw
+  const open = await place('(a [b]', 1)
+  await at('(a [b]', 1)
+  await expect.poll(editor).toMatchObject({ marks: PAIR })
+  await page.keyboard.press('Shift+ArrowRight')
+  await expect.poll(editor, { message: "a selection takes the caret's marks away" }).toMatchObject({ same: true, marks: [] })
+  await stamp()
+  await moved(async () => {
+    for (let n = 0; n < 4; n++) await page.keyboard.press('Shift+ArrowRight')
+  }, [open, open + 5])
+  expect(await editor(), 'and growing on leaves the backdrop as it is').toEqual({ same: true, marks: [], kept: true })
+
+  // THE CARET PUT BACK AFTER THE TEXT WAS REPLACED keeps its marks (the code review of 2026-11-28): a
+  // run from the editor (Option+Enter) appends its output, which moves the caret to the text's end,
+  // where the pass draws; the editor then puts the ends back, the ones it had told already
+  await at('(a [b]', 1)
+  await expect.poll(editor).toMatchObject({ marks: PAIR })
+  await page.keyboard.press('Alt+Enter')
+  const ran = async () => ({ ...(await editor()), ...(await textarea.evaluate((el: HTMLTextAreaElement) => ({ output: /```_output\n2\n```/.test(el.value), caret: [el.selectionStart, el.selectionEnd] }))) })
+  await expect.poll(ran, { message: "a run's output is appended, the caret is where it was, and its pair is marked" }).toMatchObject({ same: true, output: true, caret: [open, open], marks: PAIR })
+  // and where no event of the selection's can tell, the editor open and the focus elsewhere (the
+  // box): a write into the item replaces its text and puts the ends back afterwards
+  await focusMindbox(page)
+  await page.evaluate(label => void window._item(label, true)!.write('written', '_output'), LABEL)
+  const written = async () => ({ ...(await editor()), ...(await textarea.evaluate((el: HTMLTextAreaElement) => ({ focused: document.activeElement === el, output: el.value.includes('written'), caret: [el.selectionStart, el.selectionEnd] }))) })
+  await expect
+    .poll(written, { message: 'a write into the open item, its editor without the focus: the text is shown, the caret is where it was, and its pair is marked' })
+    .toMatchObject({ same: true, focused: false, output: true, caret: [open, open], marks: PAIR })
+  await textarea.evaluate((el: HTMLTextAreaElement) => el.focus())
+  await expect(textarea).toBeFocused()
+
+  // a typed letter is on the backdrop; and a delimiter in what was typed past the saved text's end
+  // is found by the caret as any other (the caret's own test used to stop at the saved text's length)
+  await textarea.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(el.value.length, el.value.length))
+  await page.keyboard.type('\n(tail)')
+  await expect.poll(editor, { message: 'what is typed is on the backdrop' }).toMatchObject({ same: true })
+  await at('second line', 3)
+  await expect.poll(editor).toMatchObject({ marks: [] })
+  await at('tail)', 4)
+  await expect.poll(editor, { message: 'a bracket typed past the end of the saved text is marked with its partner' }).toMatchObject({ same: true, marks: PAIR })
+  // (the edit is left: Escape, and the app's question about the unsaved text answered)
+  await page.keyboard.press('Escape')
+  await page.locator('.modal .button.confirm', { hasText: 'Discard' }).click()
+  await expect(textarea).toBeHidden()
+
+  // and at the very start of a text (the box's own editor): a closing bracket before which the caret stands
+  await focusMindbox(page)
+  await mindbox(page).fill(') e2e caret')
+  await moved(() => mindbox(page).evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(1, 1)), [1, 1], mindbox(page))
+  await mindbox(page).evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(0, 0))
+  await expect.poll(() => editor(mindbox(page)), { message: "a closing bracket as a text's first character, the caret before it" }).toMatchObject({ same: true, marks: [['highlight unmatched', ')']] })
+  await mindbox(page).fill('')
+
+  // the fixture goes, by its saved id: the rows after this one find the account's items as before
+  await page.evaluate(id => void window._item(id)!.delete(false), id)
+  await expect.poll(async () => (await firestore().collection('items').doc(saved).get()).exists, { timeout: 30_000 }).toBe(false)
+})
+
 test('an item is edited in place with shift+enter, and escape discards an edit', async ({ page }) => {
   await loadAdmin(page)
   await focusMindbox(page)

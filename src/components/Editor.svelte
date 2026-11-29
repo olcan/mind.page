@@ -371,6 +371,8 @@
     // block-delimiter and section passes are done (180 §1.2)
     for (const [marker, span] of markerSpans) html = html.split(marker).join(span)
     highlights.innerHTML = html
+    shownValue = textarea.value
+    shownEnds = [textarea.selectionStart, textarea.selectionEnd]
 
     // linkify urls & tags in comments (regexes from util.js)
     // we allow semi-colon in tail of url to avoid breaking html entities (which are ok for display in editor)
@@ -407,7 +409,12 @@
     highlightPositions(matched_positions, 'matched')
     highlightPositions(unmatched_positions, 'unmatched')
 
-    textarea.style.height = backdrop.scrollHeight + 'px'
+    syncHeight()
+  }
+  // the textarea is as tall as the backdrop that shows its text (written only where it differs)
+  function syncHeight() {
+    const height = backdrop.scrollHeight + 'px'
+    if (textarea.style.height != height) textarea.style.height = height
   }
 
   function cleanTextForDelimiterMatching(text) {
@@ -1039,7 +1046,7 @@
   let lastInputInsertText
   let lastInputInsertTextTime = 0
   function onInput(e = null) {
-    onSelectionChange() // workaround for missing selectionchange events; see comment in onSelectionChange
+    onSelectionChange(false) // workaround for missing selectionchange events; see comment in onSelectionChange
     if (e?.inputType == 'insertText' || e?.inputType == 'insertCompositionText') {
       // to help disambiguate some "Unidentified" keys (e.g. "Space") for some android keyboards, in particular gboard which is said to do this to allow content-dependent "compositions", but this seems non-standard and requires further research
       // NOTE: this is a limited experiment and not extended to many other problematic keys, e.g. Enter, which seem to be content-sensitive (e.g. key is Enter after a space, but Unidentified otherwise)
@@ -1125,39 +1132,59 @@
   }
 
   import { afterUpdate, onMount, onDestroy } from 'svelte'
+  // THE BACKDROP IS REDRAWN FOR A CHANGED TEXT, NOT FOR A MOVED CARET. updateTextDivs colours the
+  // whole text again and replaces the backdrop's content, and it ran here after EVERY update of
+  // the component. A move of the caret is such an update, since onSelectionChange writes the
+  // selection's ends into the component's state, which an item's editor has bound by its
+  // parent: so the pass ran at every plain move, and at every step of a growing selection (the
+  // vault's issue on the windows' idle CPU, 2026-11-28: on a test page, in an item of 17,000
+  // characters, 206 ms of the pass's own time and 78 layouts for 60 moves; and twice at each
+  // typed letter, once from onInput and once from here). Now it runs where the backdrop is not
+  // what it should be:
+  // - THE TEXT, here: the textarea's value is not the one the backdrop shows (shownValue). Not
+  //   seen: a change of what colours a text while an editor is open (the hosts of bare links,
+  //   a grammar registered anew), which shows at the next pass.
+  // - THE CARET'S MARKS, where the selection changes (onSelectionChange): the pass draws them
+  //   for the selection as it is then (shownEnds), and they are off where the textarea's ends
+  //   are others now AND a mark stands (it has to go or to move) or a delimiter is at the
+  //   caret, as the pass itself looks for one: a closing one after it, an opening one before
+  //   it, anywhere in the textarea's value (marksOff). Not here: an editor whose selection no
+  //   parent binds (the box's) gets no update for a selection that changed.
+  // - THE ENDS LAST TOLD ARE NOT THE ONES LAST DRAWN: a text that is replaced (a run's output,
+  //   a write into the open item) moves the caret to its end, this update draws there, and the
+  //   code that replaced the text puts the ends back afterwards (`tick().then`), where they
+  //   are the ones told already and bring no update (the code review of 2026-11-28: the pair
+  //   under the caret was no longer marked after Option+Enter). The selection's event sees
+  //   them in a focused editor; a look on a timer, after those restores, sees them in any.
+  // Otherwise only the height is kept in step, as before (the backdrop can wrap anew at
+  // another width)
+  let shownValue: string | null = null
+  let shownEnds: [number, number] | null = null
+  function marksOff() {
+    if (!textarea || !highlights) return false
+    const [start, end, value] = [textarea.selectionStart, textarea.selectionEnd, textarea.value]
+    if (shownEnds && shownEnds[0] == start && shownEnds[1] == end) return false
+    if (highlights.querySelector('span.highlight')) return true
+    return start == end && ((start < value.length && ')]}'.includes(value[start])) || (start > 0 && '([{'.includes(value[start - 1])))
+  }
   afterUpdate(() => {
     if (!textarea) return // can happen occasionally during destruction at end of editing
+    if (textarea.value === shownValue) return syncHeight()
     updateTextDivs()
+    setTimeout(() => marksOff() && updateTextDivs())
   })
 
-  const highlightDebounceTime = 0
-  let highlightPending = false
-  function onSelectionChange() {
+  // `marks`: whether the caret's marks are redrawn here where they are off. Not from onInput,
+  // whose own pass follows; the document's selectionchange passes its event, which is a yes
+  function onSelectionChange(marks: Event | boolean = true) {
     // NOTE: onSelectionChange can get invoked repeatedly for multiple textareas on the page (e.g. mindbox editor and item editors) even though the focus is on a specific textarea and the selection is not really changing for other textareas. We can easily filter such spurious calls by filtering by document.activeElement and textarea.selectionStart/End. Another more important problem is that onSelectionChange may fail to get invoked in certain situations in a browser and content dependent way: e.g. tail newline insertions can fail in Safari, and newlines preceding tail spaces on nonempty lines can fail in Chrome). This latter issue we can work around by invoking onSelectionChange from onInput, which is of course harmless if selection has not changed.
     if (!document.activeElement.isSameNode(textarea)) return
-    if (selectionStart == textarea.selectionStart && selectionEnd == textarea.selectionEnd) return
-    // console.debug('onSelectionChange', textarea.selectionStart, textarea.selectionEnd)
-
-    selectionStart = textarea.selectionStart
-    selectionEnd = textarea.selectionEnd
-    if (textarea.selectionStart != textarea.selectionEnd) return
-    if (highlightPending) return
-    highlightPending = true
-    setTimeout(() => {
-      highlightPending = false
-      if (!highlights) return
-      if (
-        highlights.querySelector('span.highlight') ||
-        (textarea.selectionStart > 0 &&
-          textarea.selectionStart < text.length &&
-          ')]}'.includes(textarea.value[textarea.selectionStart])) ||
-        (textarea.selectionStart > 0 &&
-          textarea.selectionStart < text.length &&
-          '([{'.includes(textarea.value[textarea.selectionStart - 1]))
-      ) {
-        updateTextDivs()
-      }
-    }, highlightDebounceTime)
+    if (selectionStart != textarea.selectionStart || selectionEnd != textarea.selectionEnd) {
+      // console.debug('onSelectionChange', textarea.selectionStart, textarea.selectionEnd)
+      selectionStart = textarea.selectionStart
+      selectionEnd = textarea.selectionEnd
+    }
+    if (marks && marksOff()) updateTextDivs()
   }
   // the textarea is `visibility: hidden` behind its backdrop until the editor is focused (find-in-page
   // must not match its text twice, see onBackdropClick), so it cannot take a programmatic focus on its
@@ -1225,8 +1252,10 @@
       }
     } else {
       textarea.value = state.value
-      updateTextDivs() // the overlay follows the value (as after an input)
       textarea.setSelectionRange(state.selectionStart, state.selectionEnd, state.selectionDirection)
+      // the overlay follows the value (as after an input), and the caret's marks the selection as
+      // it is put back: drawn before it, they were those of the text's end
+      updateTextDivs()
       // as setSelection (Safari can focus on a selection change), unconditional where setSelection blurs
       // only an element that was not focused before: the same for a fresh element; the focus is resumed below
       textarea.blur()
