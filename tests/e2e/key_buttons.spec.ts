@@ -1540,6 +1540,67 @@ test('navigation arrows light green or dim live, stay in place on desktop with f
   }, SPARKLE)
   try {
     expect((await readBackdrop(page)).right.display, '.key-buttons-bg-right stays hidden even when .vault-sparkle is visible').toBe('none')
+    // A WINDOW WITHOUT THE FOCUS SHOWS NO BAR (the owner, 2026-11-28: "the rest of the bar is also not
+    // useful unless window is focused"): while the app's window has no focus, as the app learns of it
+    // (its window's blur and document.hasFocus), the strip, the reload button, the frosted piece and
+    // the sparkle that stands in it have NO BOX (another item measures the strip to keep a row clear
+    // of it), the sparkle has no pulse, and a press where the bar's glass was is the PAGE's: one
+    // mousedown, one click (a first cut only made the bar invisible, and its glass went on taking
+    // presses that showed nothing: the code review of 2026-11-28). With the focus back all of it
+    // shows again, and the glass takes its presses again. (The stand-in is as the vault item's
+    // sparkle for this: displayed by a rule of a stylesheet, not by its own style attribute, and
+    // pulsing as while an agent answers; the presses go to a cover of the test's own, under the
+    // bar, as the presses outside the glass above do)
+    const awayLook = () =>
+      page.evaluate(
+        ([strip, reload, backdrop]) => ({
+          away: document.documentElement.classList.contains('key-buttons-away'),
+          focused: (window as any)._focused,
+          boxes: [strip, reload, `${backdrop} > .key-buttons-bg-pane`, 'body > .vault-sparkle'].map(selector => (box => box.width > 0 && box.height > 0)(document.querySelector(selector)!.getBoundingClientRect())),
+          pulse: getComputedStyle(document.querySelector('body > .vault-sparkle > svg')!).animationName,
+        }),
+        [NAV_STRIP, RELOAD, BACKDROP] as const
+      )
+    const leave = (gone: boolean) =>
+      page.evaluate(gone => {
+        if (gone) Object.defineProperty(document, 'hasFocus', { value: () => false, configurable: true })
+        else delete (document as unknown as { hasFocus?: unknown }).hasFocus
+        window.dispatchEvent(new Event(gone ? 'blur' : 'focus'))
+      }, gone)
+    const gapPress = async () => {
+      await watchTarget(page, gapX, gapY)
+      await page.mouse.click(gapX, gapY)
+      return readWatch(page)
+    }
+    await page.evaluate(() => {
+      const style = Object.assign(document.createElement('style'), { id: 'e2e-away-pulse', textContent: '.vault-sparkle { display: flex } @keyframes vault-sparkle-pulse { 50% { opacity: 0.3 } } .vault-sparkle.answering > svg { animation: vault-sparkle-pulse 1.2s steps(6) infinite }' })
+      document.head.appendChild(style)
+      const sparkle = document.querySelector('body > .vault-sparkle') as HTMLElement
+      sparkle.style.display = ''
+      sparkle.classList.add('answering')
+      const cover = document.createElement('div')
+      cover.id = 'e2e-away-cover'
+      cover.style.cssText = `position:fixed;inset:0;z-index:${Number(getComputedStyle(document.querySelector('.key-buttons-bg')!).zIndex) - 1}`
+      document.body.append(cover)
+    })
+    const SHOWN = { away: false, focused: true, boxes: [true, true, true, true], pulse: 'vault-sparkle-pulse' }
+    expect(await awayLook(), 'with the focus the bar and the sparkle have their boxes, and the sparkle pulses').toEqual(SHOWN)
+    expect(await gapPress(), 'with the focus a press in the glass between two groups is the glass\'s').toEqual({ underPage: true, mousedown: 0, click: 0 })
+    await leave(true)
+    await expect
+      .poll(awayLook, { message: 'in a window without the focus no piece of the bar has a box, nor the sparkle, which has no pulse' })
+      .toEqual({ away: true, focused: false, boxes: [false, false, false, false], pulse: 'none' })
+    expect(await gapPress(), 'there a press where the glass was is the page\'s: one mousedown, one click').toEqual({ underPage: true, mousedown: 1, click: 1 })
+    await leave(false)
+    await expect.poll(awayLook, { message: 'with the focus back all of it shows again' }).toEqual(SHOWN)
+    expect(await gapPress(), 'and the glass takes its presses again').toEqual({ underPage: true, mousedown: 0, click: 0 })
+    await page.evaluate(() => {
+      document.getElementById('e2e-away-pulse')!.remove()
+      document.getElementById('e2e-away-cover')!.remove()
+      const sparkle = document.querySelector('body > .vault-sparkle') as HTMLElement
+      sparkle.style.display = 'flex'
+      sparkle.classList.remove('answering')
+    })
     const [sparkleBox, paneBox, reloadBoxNow] = [
       (await page.locator('body > .vault-sparkle').boundingBox())!,
       (await page.locator(`${BACKDROP} > .key-buttons-bg-pane`).boundingBox())!,

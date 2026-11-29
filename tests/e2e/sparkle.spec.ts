@@ -1849,17 +1849,21 @@ test("an agent's marks put the running mark on the items it is about to act on",
   await expect.poll(async () => [await ring(NOTED), await ring(NEW)], { timeout: WAIT }).toEqual([ACTS('editing'), ACTS('writing')])
 
   // (d2) AN ENDLESS ANIMATION GOES IN STEPS, so the browser draws at a step, not at every screen
-  // frame, for as long as an agent works: the ring 24 a second, the sparkle's pulse six each
-  // way. RINGS THAT TURN WHEN THEIR MARKS ARE MADE TURN TOGETHER: the ring's own animation starts
-  // at the zero of the page's clock, not at the moment its mark was made, and only it: an effect
-  // that a stylesheet of its own puts on the mark (the fade above), or in the ring's place under
-  // a name that only ends as the app's does (on one of the two marks), keeps its own start. And NO
-  // ANIMATION RUNS INSIDE A HIDDEN ITEM: one the page keeps off the screen (a pin with a dot)
-  // that runs, and whose own stylesheet animates the ::after of one of its elements as the
-  // owner's calendar does, has its ring and that edge paused, by the stylesheet and as the
-  // browser plays them (a start given to a paused ring would set it turning under a stylesheet
-  // that still says paused); shown (the dots opened at the header) both run, folded again both
-  // are paused
+  // frame, for as long as an agent works: the ring 12 a second (the owner, 2026-11-28, after 24),
+  // the sparkle's pulse six each way. RINGS TURN TOGETHER, WHENEVER EACH BEGAN: the ring's own
+  // animation starts at the zero of the page's clock, not at the moment it began, and only it: an
+  // effect that a stylesheet of its own puts on the mark (the fade above), or in the ring's place
+  // under a name that only ends as the app's does (on one of the two marks), keeps its own start.
+  // A RING THAT NOBODY SEES TURN HAS NO ANIMATION, and what begins again begins in step:
+  // - inside a hidden item (one the page keeps off the screen, a pin with a dot, that runs): no
+  //   turn, and what its own stylesheet animates (the ::after of one of its elements, as the
+  //   owner's calendar does) is paused; shown (the dots opened at the header), the ring turns in
+  //   step and the edge runs; folded again, as before
+  // - while a run's progress fills the ring: it stands still; cleared, the turn begins in step
+  // - in a window without the focus: the app's rings stand still (the owner, 2026-11-28: "this is
+  //   fine"); an animation of a stylesheet's own in the ring's place goes on, and so does the
+  //   sparkle's pulse as far as the app goes (the key buttons' item hides the bar it stands in);
+  //   with the focus back the rings turn in step
   const DOT = '#e2e_act_dot'
   await page.evaluate(
     text => void window._create(text),
@@ -1896,22 +1900,25 @@ test("an agent's marks put the running mark on the items it is about to act on",
         turns: turns.sort((a, b) => a.name.localeCompare(b.name)),
       }
     }, label)
-  const turning = (fade: string, ring: string, start?: string) => [
-    { name: 'e2e-act-fade', on: 'the mark', state: fade, start: fade == 'paused' ? 'none' : 'its own' },
-    { name: 'running-mark', on: '::before', state: ring, ...(start ? { start } : {}) },
-  ]
-  const FOLDED = { hidden: true, ring: ['running-mark', 'steps(24)', 'paused'], edge: ['e2e-act-edge', 'paused'], turns: turning('paused', 'paused', 'none') }
+  const faded = (state: string) => ({ name: 'e2e-act-fade', on: 'the mark', state, start: state == 'paused' ? 'none' : 'its own' })
+  const TURN = { name: 'running-mark', on: '::before', state: 'running', start: 'zero' }
+  const TURNS = ['running-mark', 'steps(12)', 'running']
+  const FOLDED = { hidden: true, ring: ['none', 'ease', 'paused'], edge: ['e2e-act-edge', 'paused'], turns: [faded('paused')] }
   const dots = page.locator('.header .status')
-  await expect.poll(() => animated(DOT), { timeout: WAIT, message: 'inside a hidden item its ring and its own animated edge are paused, and the ring is not set turning' }).toMatchObject(FOLDED)
+  await expect.poll(() => animated(DOT), { timeout: WAIT, message: 'inside a hidden item its ring has no animation, and its own animated edge is paused' }).toEqual(FOLDED)
   await dots.locator('.dots').click()
   await expect
-    .poll(() => animated(DOT), { timeout: WAIT, message: 'shown, the same ring and edge run' })
-    .toMatchObject({ hidden: false, ring: ['running-mark', 'steps(24)', 'running'], edge: ['e2e-act-edge', 'running'], turns: turning('running', 'running') }) // (its start is left open: a ring shown again may one day be brought back in step)
+    .poll(() => animated(DOT), { timeout: WAIT, message: "shown, the ring turns from the zero of the page's clock, though it begins only now, and the edge runs" })
+    .toEqual({ hidden: false, ring: TURNS, edge: ['e2e-act-edge', 'running'], turns: [faded('running'), TURN] })
+  const progress = (value: number) => page.evaluate(([label, value]) => void ((window._item(label, true) as any).progress = value), [DOT, value] as const)
+  await progress(0.5)
+  await expect.poll(() => animated(DOT), { timeout: WAIT, message: 'a progress fills the ring: it stands still' }).toMatchObject({ ring: ['none', 'ease', 'running'], turns: [faded('running')] })
+  await progress(0)
+  await expect.poll(() => animated(DOT), { timeout: WAIT, message: "the progress cleared, the turn begins again from the zero of the page's clock" }).toMatchObject({ ring: TURNS, turns: [faded('running'), TURN] })
   await dots.locator('.triangle').click()
-  await expect.poll(() => animated(DOT), { timeout: WAIT, message: 'folded again, both are paused again' }).toMatchObject(FOLDED)
-  const SHOWN = { hidden: false, ring: ['running-mark', 'steps(24)', 'running'], edge: null, turns: turning('running', 'running', 'zero') }
-  expect(await animated(NOTED), 'a shown ring turns in 24 steps a second from the zero of the page\'s clock, and an effect of a stylesheet\'s own on its mark keeps its own start').toMatchObject(SHOWN)
-  expect(await animated(NEW), 'an animation of a stylesheet\'s own in the ring\'s place keeps its own start, whatever its name ends in').toMatchObject({
+  await expect.poll(() => animated(DOT), { timeout: WAIT, message: 'folded again, no turn and a paused edge again' }).toEqual(FOLDED)
+  const SHOWN = { hidden: false, ring: TURNS, edge: null, turns: [faded('running'), TURN] }
+  const OWN = {
     hidden: false,
     ring: ['calendar-running-mark', 'linear', 'running'],
     edge: null,
@@ -1919,11 +1926,28 @@ test("an agent's marks put the running mark on the items it is about to act on",
       { name: 'calendar-running-mark', on: '::before', state: 'running', start: 'its own' },
       { name: 'e2e-act-fade', on: 'the mark', state: 'running', start: 'its own' },
     ],
-  })
-  expect(
-    await page.evaluate(node => (style => [style.animationName, style.animationTimingFunction, style.animationPlayState])(getComputedStyle(document.querySelector(node + ' > svg')!)), NODE),
-    'the sparkle pulses in steps while an agent works',
-  ).toEqual(['vault-sparkle-pulse', 'steps(6)', 'running'])
+  }
+  expect(await animated(NOTED), "a shown ring turns in 12 steps a second from the zero of the page's clock, and an effect of a stylesheet's own on its mark keeps its own start").toEqual(SHOWN)
+  expect(await animated(NEW), "an animation of a stylesheet's own in the ring's place keeps its own start, whatever its name ends in").toEqual(OWN)
+  // a window without the focus, as the app learns of it (its window's blur and document.hasFocus)
+  const away = (gone: boolean) =>
+    page.evaluate(gone => {
+      if (gone) Object.defineProperty(document, 'hasFocus', { value: () => false, configurable: true })
+      else delete (document as unknown as { hasFocus?: unknown }).hasFocus
+      window.dispatchEvent(new Event(gone ? 'blur' : 'focus'))
+    }, gone)
+  const pulse = () => page.evaluate(node => (style => [style.animationName, style.animationTimingFunction, style.animationPlayState])(getComputedStyle(document.querySelector(node + ' > svg')!)), NODE)
+  const focused = () => page.evaluate(() => document.querySelector('.items')!.classList.contains('focused'))
+  expect(await focused(), 'the window has the focus').toBe(true)
+  await away(true)
+  await expect
+    .poll(async () => [await focused(), await animated(NOTED)], { timeout: WAIT, message: "in a window without the focus the app's ring stands still" })
+    .toEqual([false, { hidden: false, ring: ['none', 'ease', 'running'], edge: null, turns: [faded('running')] }])
+  expect(await animated(NEW), "there an animation of a stylesheet's own in the ring's place goes on").toEqual(OWN)
+  expect(await pulse(), "and the sparkle's pulse, which the app does not touch, goes on").toEqual(['vault-sparkle-pulse', 'steps(6)', 'running'])
+  await away(false)
+  await expect.poll(async () => [await focused(), await animated(NOTED)], { timeout: WAIT, message: "with the focus back the ring turns from the zero of the page's clock" }).toEqual([true, SHOWN])
+  expect(await pulse(), 'the sparkle pulses in steps while an agent works').toEqual(['vault-sparkle-pulse', 'steps(6)', 'running'])
   await fade.evaluate(node => (node as HTMLElement).remove())
   await page.evaluate(label => {
     ;(window._item(label, true) as any).running = false

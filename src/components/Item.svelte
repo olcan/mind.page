@@ -409,26 +409,38 @@
     Object.assign(ring, { running: isRunning, status, progress, acting })
     ring.marks.forEach(writeRunningMark)
   }
-  // RINGS THAT TURN WHEN THEIR MARKS ARE MADE TURN TOGETHER: a ring's turn is an animation in steps
-  // (the stylesheet), and each begins when its mark is made, so rings made at different moments
-  // would step at different moments and the browser would draw at each (on a test page three rings
-  // begun about 350 ms apart drew 49 frames a second where one drew 25). the ring's own
-  // animation is given the same start on the page's clock, so such rings step at once. ONLY THAT
-  // ONE: the app's keyframes by their name (bare, or with the compiler's prefix) on the mark's
-  // ::before, while it runs. an effect that an item's own stylesheet puts on the mark, or in the
-  // ring's place under another name, keeps its own start (a short one would be moved past its end), and
-  // a ring that is paused (its item is hidden) is not set turning. NOT brought back in step: a
-  // paused ring when its item shows (it goes on from where it stopped), and a turn that begins
-  // again on a mark that stays (a run's progress fills the ring, which stops it, and is cleared)
-  function runningMark(mark: HTMLElement) {
-    ring.marks.add(mark)
-    writeRunningMark(mark)
+  // RINGS TURN TOGETHER: a ring's turn is an animation in steps (the stylesheet), and each begins
+  // at its own moment, so rings begun at different moments would step at different moments and
+  // the browser would draw at each (on a test page three rings begun about 350 ms apart drew 49
+  // frames a second where one drew 25; the owner's windows showed the same with one ring out of
+  // step, the second profile of 2026-11-28). the ring's own animation is given the same start on
+  // the page's clock WHENEVER IT BEGINS: when its mark is made, and at each `animationstart` after
+  // that. a ring has no animation while nobody can see it turn (its item is hidden, its window
+  // has no focus) or while a progress fills it (the stylesheet: `animation: none`), so each of
+  // those ends with a new animation and its event; a pause would go on from where it stopped,
+  // out of step, and no event tells of that. ONLY THE APP'S OWN TURN: its keyframes by their name
+  // (bare, or with the compiler's prefix) on the mark's ::before, while it runs. an effect that an
+  // item's own stylesheet puts on the mark, or in the ring's place under another name, keeps its
+  // own start (a short one would be moved past its end)
+  function alignRunningMark(mark: HTMLElement) {
     for (const turn of mark.getAnimations?.({ subtree: true }) ?? []) {
       const effect = turn.effect as KeyframeEffect | null
       const own = turn instanceof CSSAnimation && /^(?:svelte-\w+-)?running-mark$/.test(turn.animationName) && effect?.target === mark && effect.pseudoElement == '::before'
-      if (own && turn.playState == 'running') turn.startTime = 0
+      if (own && turn.playState == 'running' && turn.startTime !== 0) turn.startTime = 0
     }
-    return { destroy: () => void ring.marks.delete(mark) }
+  }
+  function runningMark(mark: HTMLElement) {
+    ring.marks.add(mark)
+    writeRunningMark(mark)
+    alignRunningMark(mark)
+    const begun = () => alignRunningMark(mark)
+    mark.addEventListener('animationstart', begun)
+    return {
+      destroy: () => {
+        mark.removeEventListener('animationstart', begun)
+        ring.marks.delete(mark)
+      },
+    }
   }
   $: showOnRunningMark(!!running, status, progress, acting) // (the record's values again, whenever the route's list is evaluated)
   // where no pointer hovers (a phone) a tooltip never shows: there a tap on the mark shows the
@@ -3139,11 +3151,12 @@
      number shows, it is the first thing in the edit menu, left of a mark of item code and of the
      buttons (the menu's LAST child, shown first by its order), centred on the buttons and a
      little less than their height (23px, as the sparkle there).
-     IT TURNS IN 24 STEPS A SECOND, not at every frame: an animation that changes at every frame
+     IT TURNS IN 12 STEPS A SECOND, not at every frame: an animation that changes at every frame
      makes the browser draw at every refresh for as long as anything runs or carries an agent's
      mark; a ring in steps asks for a frame at each of its steps (the vault's issue named at
-     .hidden above; the owner, of 12: is there "a sweet spot where it would be hard to notice").
-     rings that turn when their marks are made step at the same moments (runningMark, in the script) */
+     .hidden above). it had 24 at first, by a guess at where steps stop showing; the owner, who
+     saw those: "i'm okay with trying 12 for the rings" (2026-11-28).
+     rings step at the same moments, whenever each began (runningMark, in the script) */
   .running-mark {
     order: -1;
     flex: none;
@@ -3155,7 +3168,22 @@
     border: var(--running-mark-stroke) solid rgba(68, 170, 255, 0.3);
     border-top-color: #4af;
     border-radius: 50%;
-    animation: running-mark 1s steps(24) infinite;
+    animation: running-mark 1s steps(12) infinite;
+  }
+  /* A RING THAT NOBODY SEES TURN DOES NOT TURN: in a hidden item (the page keeps it off the
+     screen), and in a window without the focus, where the list is dimmed and the ring stands
+     still, its bright part at the top, until the window has the focus again (the owner,
+     2026-11-28: "this is fine"). the dimming is the cost there: an item at an opacity below one
+     is drawn by itself first, and so is its menu, so a window with three turning rings cost the
+     browser seven drawings a frame (one, and two for each ring) where a focused window needs one
+     (the vault's issue, its second profile: 336 of 386 a second). NO ANIMATION
+     rather than a paused one (the rule of .hidden above still pauses whatever else animates in a
+     hidden item): a paused ring would go on from where it stopped, out of step with the others,
+     and one that begins again is put in step as it begins (runningMark, in the script). the
+     window's state is the route's (.items.focused, index.svelte) */
+  .hidden .running-mark::before,
+  :global(.items:not(.focused)) .running-mark::before {
+    animation: none;
   }
   .item-menu > .index > .running-mark {
     --running-mark-stroke: 2px;
