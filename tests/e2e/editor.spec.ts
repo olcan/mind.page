@@ -1216,16 +1216,16 @@ test('clicking a tag navigates to it, and the browser back button returns', asyn
   await expect.poll(() => page.evaluate(() => location.hash)).toBe('#e2e_source')
 })
 
-// A CLICK ON AN ITEM'S NUMBER (the owner, 2026-11-18; the decisions' own table is tests/unit/number_click.spec.ts).
-// The number is green while its item matches the query, and that state says what a plain click does: on a
-// green number it moves the item (its time set to now and saved), as every plain click did before; on a
-// plain one it SELECTS the item, which an unnamed item had no good way to be: the query becomes the item's
-// label when that is unique, else its id reference by its SAVED id (the one an address resolves after a
-// reload or in another tab), in a history entry of its own, final like a tag's click, with the place the
-// page is left at, and no save is asked for. Shift+click selects whatever the number shows; Option and Cmd
-// move as before, under both views; a #log item's question comes before a move and before no select. The
-// fixtures are deleted at the end
-test("a click on an item's number selects the item while the number is plain and moves it up while it is green; shift+click always selects, option and cmd move as before, and a log item asks only before a move", async ({ page, browser }) => {
+// A CLICK ON AN ITEM'S NUMBER (the owner, 2026-11-18, changed 2026-11-29; the decisions' own table is
+// tests/unit/number_click.spec.ts). The number is still green while its item matches the query, and that
+// colour no longer decides what a plain click does: a plain click SELECTS any item that is not already the
+// window's selection, whatever the number's colour (the query becomes the item's label when that is unique,
+// else its id reference by its SAVED id — the one an address resolves after a reload or in another tab — in
+// a history entry of its own, final like a tag's click, with the place the page is left at, and no save is
+// asked for), and MOVES only the item that is already selected (its time set to now and saved). Shift+click
+// always selects; Option and Cmd move as before, under both views; a #log item's question comes before a
+// move and before no select. The fixtures are deleted at the end
+test("a click on an item's number selects the item unless it is already selected, when a plain click moves it up; shift+click always selects, option and cmd move as before, and a log item asks only before a move", async ({ page, browser }) => {
   await loadAdmin(page)
   const QUESTION = 'confirm: Modify time for #log item?\ncreation time/ordering will be lost'
   const dialogs: string[] = []
@@ -1433,20 +1433,26 @@ test("a click on an item's number selects the item while the number is plain and
     await expect(mindbox(page)).toHaveValue('')
   })
 
-  await test.step("a tag's view: a green number moves its item up and keeps the query; shift+click selects, in an entry of its own", async () => {
+  await test.step("a tag's view: a green number of an unselected item selects without saving; clicking it again once selected moves it up; shift+click selects; option and cmd move", async () => {
     await userSet(page, TAG)
     await expect(number(taggedA), 'the items under the label match the query: green').toHaveClass(/matching/)
     await expect(number(taggedB)).toHaveClass(/matching/)
     const [tagIndex, , final] = await entry()
     expect(final, "the tag's view is a typed query's entry here: not final, so a select that was not forced would replace it").toBe(false)
-    // the lower of the two is moved up
+    // plain click on a green number that is NOT the selection selects it, with no save, and Back undoes the soft touch
     const [upper, lower] = (await read(taggedA)).index < (await read(taggedB)).index ? [taggedA, taggedB] : [taggedB, taggedA]
     const before = await read(lower)
+    const lowerName = `id:${await savedOf(lower)}`
     await number(lower).click()
-    await moved(lower, before).toBeGreaterThan(before.time)
-    expect((await read(lower)).index, 'the item moved above the other').toBeLessThan((await read(upper)).index)
-    expect([await mindbox(page).inputValue(), (await entry())[0]], 'the query is unchanged, in the same entry').toEqual([TAG, tagIndex])
-    // shift+click on the other green number
+    await expect(mindbox(page), 'plain click on a green non-selected number selects its item').toHaveValue(lowerName)
+    expect(await read(lower), 'the item is the target, and no save was asked of it').toMatchObject({ target: true, savedTime: before.savedTime, saves: before.saves, saving: false })
+    expect(await entry(), "in an entry of its own: the tag's view is kept behind it").toEqual([tagIndex + 1, lowerName, true])
+    await page.goBack()
+    await expect(mindbox(page), "Back returns to the tag's view").toHaveValue(TAG)
+    expect([(await read(lower)).time, (await read(lower)).saves], 'its time and order are unchanged after Back').toEqual([before.time, before.saves])
+    expect((await read(lower)).index, 'the item did not move above the other').toBeGreaterThan((await read(upper)).index)
+
+    // shift+click on the other green number selects it in an entry of its own
     const other = await read(upper)
     const name = `id:${await savedOf(upper)}`
     await number(upper).click({ modifiers: ['Shift'] })
@@ -1457,6 +1463,17 @@ test("a click on an item's number selects the item while the number is plain and
     await page.goBack()
     await expect(mindbox(page), "Back returns to the tag's view").toHaveValue(TAG)
     await expect(number(lower)).toHaveClass(/matching/)
+
+    // once selected, a plain click on its own number MOVES it up (time set to now and saved)
+    await number(lower).click()
+    await expect(mindbox(page)).toHaveValue(lowerName)
+    const [selIndex] = await entry()
+    await number(lower).click()
+    await moved(lower, before).toBeGreaterThan(before.time)
+    expect([await mindbox(page).inputValue(), (await entry())[0]], 'moving the selected item keeps the query and entry').toEqual([lowerName, selIndex])
+    await userSet(page, TAG)
+    await expect(number(lower)).toHaveClass(/matching/)
+    expect((await read(lower)).index, 'the moved item now stands above the other').toBeLessThan((await read(upper)).index)
 
     // Option: one place down (the time just under the next item's); Cmd: one place up again
     const top = await read(lower)
@@ -1471,28 +1488,80 @@ test("a click on an item's number selects the item while the number is plain and
     expect([(await read(lower)).index, await mindbox(page).inputValue()], 'cmd+click moved it one place up; the query is unchanged').toEqual([top.index, TAG])
   })
 
-  await test.step('an item the query names already: shift+click adds no entry', async () => {
-    // a tag's click leaves a space after the name it sets
+  await test.step('the selection boundary: plain click moves when already selected, and selects when another query or pending typing stands; shift+click adds no entry when already selected', async () => {
+    // a tag's click leaves a space after the name it sets: already selected
     await userSet(page, NAMED + ' ')
     await expect(number(named)).toHaveClass(/matching/)
     const [index] = await entry()
+    const beforeNamed = await read(named)
     await number(named).click({ modifiers: ['Shift'] })
     await settled(page)
-    expect([await mindbox(page).inputValue(), (await entry())[0]], 'the box and the entry as they were').toEqual([NAMED + ' ', index])
-    // an id reference in the tab's own spelling is the same selection as the saved one: no entry either
+    expect([await mindbox(page).inputValue(), (await entry())[0]], 'shift+click keeps the box and the entry as they were').toEqual([NAMED + ' ', index])
+    expect(await read(named), 'shift+click on the selected item does not move or save it').toMatchObject({ time: beforeNamed.time, savedTime: beforeNamed.savedTime, saves: beforeNamed.saves })
+    await number(named).click()
+    await moved(named, beforeNamed).toBeGreaterThanOrEqual(beforeNamed.time)
+    expect([await mindbox(page).inputValue(), (await entry())[0]], 'plain click on the selected item moves it and keeps box and entry').toEqual([NAMED + ' ', index])
+
+    // an id reference in the tab's own spelling is the same selection as the saved one: shift+click adds no entry, plain click moves
     await userSet(page, `id:${plain}`)
     await expect(number(plain)).toHaveClass(/matching/)
     const [tabIndex] = await entry()
+    const beforeTab = await read(plain)
     await number(plain).click({ modifiers: ['Shift'] })
     await settled(page)
     expect([await mindbox(page).inputValue(), (await entry())[0]], "the tab's own spelling of the id is left as it is").toEqual([`id:${plain}`, tabIndex])
-    // a labeled item's id reference is another view (no children under it): a select gives the label's, in a new entry
+    expect(await read(plain)).toMatchObject({ savedTime: beforeTab.savedTime, saves: beforeTab.saves })
+    await number(plain).click()
+    await moved(plain, beforeTab).toBeGreaterThanOrEqual(beforeTab.time)
+    expect([await mindbox(page).inputValue(), (await entry())[0]], 'plain click under tab id spelling moves it and keeps spelling').toEqual([`id:${plain}`, tabIndex])
+
+    // a labeled item's id reference is another view (not its selection): plain click selects the label in a new entry without saving
     await userSet(page, `id:${savedNamed}`)
     await expect(number(named)).toHaveClass(/matching/)
     const [idIndex] = await entry()
-    await number(named).click({ modifiers: ['Shift'] })
-    await expect(mindbox(page), "a labeled item's id view is not its selection").toHaveValue(NAMED)
+    const beforeIdNamed = await read(named)
+    await number(named).click()
+    await expect(mindbox(page), "a labeled item's id view is not its selection: plain click selects the label").toHaveValue(NAMED)
     expect(await entry()).toEqual([idIndex + 1, NAMED, true])
+    expect(await read(named), 'plain click from id view does not save').toMatchObject({ savedTime: beforeIdNamed.savedTime, saves: beforeIdNamed.saves, saving: false })
+
+    // a query naming the item together with other words is not the selection: plain click selects the item without saving
+    await userSet(page, `${NAMED} named`)
+    await expect(number(named)).toHaveClass(/matching/)
+    const [wordsIndex] = await entry()
+    const beforeWords = await read(named)
+    expect(beforeWords.target, 'premise: item is the target under the compound query').toBe(true)
+    await number(named).click()
+    await expect(mindbox(page), 'compound query is not the selection: plain click selects the item').toHaveValue(NAMED)
+    expect(await entry()).toEqual([wordsIndex + 1, NAMED, true])
+    expect(await read(named), 'plain click from compound query does not save').toMatchObject({ savedTime: beforeWords.savedTime, saves: beforeWords.saves, saving: false })
+
+    // a pending typed change is not the selection even when selectsAlready and target hold: plain click selects and disarms debounce without saving
+    await userSet(page, NAMED + ' ')
+    const beforePending = await read(named)
+    await focusMindboxInPlace(page)
+    const pendingTurn = await asUser(
+      page,
+      ([id, text]) => {
+        const w = window as any
+        const box = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+        box.value = text
+        box.dispatchEvent(new Event('input'))
+        const pending = w._editor_change_pending as boolean
+        document.querySelector(`.container[data-item-id="${id}"] .item-menu > .index`)!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+        const item = w.__items.find((it: any) => it.id == id)
+        return { pending, still: w._editor_change_pending as boolean, state: history.state.editorText as string, saves: (item.saveSeq ?? 0) as number, saving: !!item.saving }
+      },
+      [named, NAMED] as const,
+    )
+    expect(pendingTurn, 'pending typed change is not the selection: plain click selects and disarms debounce without saving').toEqual({
+      pending: true,
+      still: false,
+      state: NAMED,
+      saves: beforePending.saves,
+      saving: false,
+    })
+    await expect(mindbox(page)).toHaveValue(NAMED)
   })
 
   await test.step('the first view again: option and cmd move a plain number as before, and select nothing', async () => {
@@ -1512,7 +1581,7 @@ test("a click on an item's number selects the item while the number is plain and
     expect([(await read(plain)).index, await mindbox(page).inputValue()], 'cmd+click moved it one place up; no query').toEqual([top.index, ''])
   })
 
-  await test.step('a log item: no question on a select, the question on a move', async () => {
+  await test.step('a log item: no question on a select (plain or green non-selected), the question on a move of the selected item', async () => {
     await reveal(log)
     const before = await read(log)
     await expect(number(log)).not.toHaveClass(/matching/)
@@ -1520,12 +1589,19 @@ test("a click on an item's number selects the item while the number is plain and
     await expect(mindbox(page), 'a plain number selects the log item, by its id reference').toHaveValue(`id:${savedLog}`)
     expect(dialogs, 'a select asks nothing').toEqual([])
     expect(await read(log), "the target, its time as it was (a log item's is never touched)").toMatchObject({ target: true, time: before.time, saves: before.saves })
-    // selected, its number is green: a plain click is the move, which asks first; the row declines
+    // under #log, the log item's number is green but not the selection: a plain click still selects and asks nothing
+    await userSet(page, '#log')
+    await expect(number(log)).toHaveClass(/matching/)
+    await number(log).click()
+    await expect(mindbox(page), 'a green non-selected number selects the log item by its id reference').toHaveValue(`id:${savedLog}`)
+    expect(dialogs, 'a select under #log asks nothing').toEqual([])
+    expect(await read(log)).toMatchObject({ target: true, time: before.time, saves: before.saves })
+    // selected, a plain click is the move, which asks first; the row declines
     await expect(number(log)).toHaveClass(/matching/)
     const [index] = await entry()
     await number(log).click()
-    await expect.poll(() => dialogs, { message: 'a move asks first' }).toEqual([QUESTION])
-    // shift+click on the green number is a select again: no second question, and no entry for the item already selected
+    await expect.poll(() => dialogs, { message: 'a move of the selected log item asks first' }).toEqual([QUESTION])
+    // shift+click on the selected item's number is a select again: no second question, and no entry
     await number(log).click({ modifiers: ['Shift'] })
     await settled(page)
     expect([dialogs, (await entry())[0]], 'a select of the item already selected asks nothing and adds no entry').toEqual([[QUESTION], index])
@@ -3189,9 +3265,7 @@ test('time rows: the arrows navigate through a query change, which regroups noth
   const ROOT = '#e2e_trn'
   const ITEM = `${ROOT}/0`
   const CHILD = `${ITEM}/0`
-  // `#/0` makes ROOT match ITEM so the final plain click on ROOT's index button is an explicit touch (since 2026-11-18 a
-  // non-matching number selects instead, which passed only while 1-line ROOT stayed in view; drawn #/0 made ROOT taller)
-  for (const text of [`${ROOT} root #/0`, `${ITEM} the item being read`, `${CHILD} its child`]) await page.evaluate(text => void window._create(text), text)
+  for (const text of [`${ROOT} root`, `${ITEM} the item being read`, `${CHILD} its child`]) await page.evaluate(text => void window._create(text), text)
   await userSet(page, ROOT, { scroll: true })
   const query = () => page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value)
   await expect.poll(query).toMatch(/^#e2e_trn ?$/)
@@ -3279,14 +3353,19 @@ test('time rows: the arrows navigate through a query change, which regroups noth
   await page.evaluate(label => window._item(label, true)!.elem!.querySelector('mark.label')!.dispatchEvent(new MouseEvent('mousedown', { altKey: true })), ITEM)
   await expect.poll(query).toBe(`${ITEM} `)
   await expect.poll(groups, { timeout: 15_000 }).toEqual(['1h', 'now', '1h'])
-  // the explicit touch is forced: the root touched to now through its index button with the item, the
-  // target, in the band; the regroup drops the item's row (its text lifted) and runs regardless
-  await settleScroll(await page.evaluate(label => window._item(label, true)!.elem!.offsetTop - 100, ITEM))
-  const inside = await band(ITEM)
-  expect(inside.inside, `the item in the band before the touch: ${JSON.stringify(inside)}`).toBe(true)
-  await page.evaluate(label => window._item(label, true)!.elem!.querySelector('.button.index')!.dispatchEvent(new MouseEvent('click', { bubbles: true })), ROOT)
-  await expect.poll(() => page.evaluate(label => Date.now() - (window as any).__items.find((i: any) => i.label == label).time < 60_000, ROOT)).toBe(true)
-  await expect.poll(groups, { timeout: 15_000 }).toEqual(['now', null, '1h'])
+  // the explicit touch is forced: the child (selected, keeping its 1h time via Alt on its label) touched
+  // to now through a plain click on its own index button while it stands in the band; the regroup drops
+  // the child's 1h row (its text lifted) and runs regardless
+  await reveal(CHILD)
+  await page.evaluate(label => window._item(label, true)!.elem!.querySelector('mark.label')!.dispatchEvent(new MouseEvent('mousedown', { altKey: true })), CHILD)
+  await expect.poll(query).toBe(`${CHILD} `)
+  await expect.poll(groups, { timeout: 15_000 }).toEqual(['1h', 'now', '1h'])
+  await settleScroll(await page.evaluate(label => window._item(label, true)!.elem!.offsetTop - 100, CHILD))
+  const inside = await band(CHILD)
+  expect(inside.inside, `the child in the band before the touch: ${JSON.stringify(inside)}`).toBe(true)
+  await page.evaluate(label => window._item(label, true)!.elem!.querySelector('.button.index')!.dispatchEvent(new MouseEvent('click', { bubbles: true })), CHILD)
+  await expect.poll(() => page.evaluate(label => Date.now() - (window as any).__items.find((i: any) => i.label == label).time < 60_000, CHILD)).toBe(true)
+  await expect.poll(groups, { timeout: 15_000 }).toEqual(['1h', 'now', null])
 })
 
 test('time rows: the side arrows swap a sibling into the place of the item being read, which takes over the row of the place: no row for a sibling grouped apart from the parent, and the regroup runs for one whose grouping agrees', async ({ page }) => {

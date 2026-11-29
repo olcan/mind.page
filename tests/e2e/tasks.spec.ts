@@ -8202,16 +8202,19 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
   }
 })
 
-// Shift+click on tags and todoer rows across windows of one account:
+// Shift+click on tags, todoer rows, and item numbers across windows of one account:
 // unlinked tag Shift+click links and opens in the other window keeping caller query & scroll;
 // linked tag Shift+click (from holder and non-holder) reuses the link; a third window leaves the
 // non-selected window untouched; targeted row Shift+click links if needed, switches caller to the
 // todo list (even for the caller's own target), and shows the item in the other window; non-single
 // tags (missing, ambiguous, search, and the log tag though one item is labelled so) open as a
 // search query in the other window (linking if needed, keeping caller query & scroll, replacing
-// B's history entry in place like an asked item);
+// B's history entry in place like an asked item); Shift+click on an unnamed item's number opens
+// it by id reference in the other window (linking if needed, keeping caller query & scroll,
+// surviving a later Item mount), while plain clicks on numbers stay untouched by the todoer;
 // plain/other-modifier clicks and tags inside an open editor stay regular clicks; and a silent
-// peer falls back to a regular click after SEND_ACK_MS, once (for both item and search tags).
+// peer falls back once after SEND_ACK_MS (for item/search tags, and for numbers with Shift alone
+// so an already-selected item is never moved by the fallback).
 test('Shift+click on a tag or todoer row opens the item or search in the other window, links if needed, leaves modifiers untouched, and falls back after silence', async ({
   browser,
 }) => {
@@ -8748,6 +8751,130 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
     await b.waitForTimeout(200)
     expect([await boxNow(a), await boxNow(b)], 'block toggle inside outer tag link sends nothing').toEqual(['#sc_tagblock', '#sc_three'])
 
+    // 6c. Shift+click and plain click on an UNNAMED item's number across two live windows:
+    //     creating the unnamed todo here also mounts a fresh <Item> AFTER _start_windows() wrapped
+    //     window._handleNumberClick, witnessing that a later mount never replaces the wrapper.
+    const readItem = (page: Page, id: string) =>
+      page.evaluate(itemId => {
+        const it = (window as any).__items.find((x: any) => x.id == itemId)
+        return { time: it.time as number, savedTime: it.savedTime as number, saves: (it.saveSeq ?? 0) as number, saving: !!it.saving, target: !!it.target }
+      }, id)
+    const clickNumber = async (page: Page, id: string, shift = false) => {
+      const pt = await page.evaluate(itemId => {
+        const btn = document.querySelector(`.column:not(.hidden) .container[data-item-id="${itemId}"] .item-menu > .index`) as HTMLElement | null
+        if (!btn) return null
+        const r = btn.getBoundingClientRect()
+        const x = r.left + r.width / 2
+        const y = r.top + r.height / 2
+        return { x, y, top: r.top, bottom: r.bottom, ih: window.innerHeight, hit: !!document.elementFromPoint(x, y)?.closest('.item-menu > .index') }
+      }, id)
+      expect(pt, `visible item number for ${id}`).not.toBeNull()
+      expect(pt!.top >= 0 && pt!.bottom <= pt!.ih && pt!.hit, `item number ${id} is in viewport and clickable`).toBe(true)
+      if (shift) await page.keyboard.down('Shift')
+      await page.mouse.click(pt!.x, pt!.y)
+      if (shift) await page.keyboard.up('Shift')
+    }
+    const placeTodoNumber = async (page: Page, id: string) => {
+      await userSet(page, '#todo')
+      await expect.poll(() => boxNow(page), { timeout: 5_000 }).toBe('#todo')
+      await expect
+        .poll(
+          () =>
+            page.evaluate(itemId => {
+              const btn = document.querySelector(`.column:not(.hidden) .container[data-item-id="${itemId}"] .item-menu > .index`) as HTMLElement | null
+              return !!btn && btn.getBoundingClientRect().width > 0
+            }, id),
+          { timeout: 10_000 },
+        )
+        .toBe(true)
+      await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+      const targetY = await page.evaluate(
+        ([itemId, hTop]) => {
+          const btn = document.querySelector(`.column:not(.hidden) .container[data-item-id="${itemId}"] .item-menu > .index`) as HTMLElement | null
+          if (!btn) return null
+          const pageY = btn.getBoundingClientRect().top + document.body.scrollTop
+          const maxY = Math.max(0, document.body.scrollHeight - window.innerHeight)
+          return Math.min(maxY, Math.min(Math.round(pageY - 60), Math.max(hTop + 60, Math.round(pageY - 180))))
+        },
+        [id, headerTop] as const,
+      )
+      expect(targetY, 'unnamed todo number scroll position').not.toBeNull()
+      await page.evaluate(y => void (document.body.scrollTop = y), targetY!)
+      await expect.poll(() => top(page), { timeout: 3_000 }).toBe(targetY!)
+      await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+      return targetY!
+    }
+
+    const UNNAMED_PREFIX = 'unnamed todo for number shift click #todo'
+    await a.evaluate(prefix => {
+      const pad = Array.from({ length: 24 }, (_, i) => `unnamed number filler line ${i + 1}`).join('\n')
+      window._create(`${prefix}\n${pad}`)
+    }, UNNAMED_PREFIX)
+    await expect
+      .poll(
+        () =>
+          a.evaluate(prefix => {
+            const it = (window as any).__items.find((x: any) => x.text.startsWith(prefix))
+            return it && it.savedId && !it.saving ? { id: it.id as string, savedId: it.savedId as string } : null
+          }, UNNAMED_PREFIX),
+        { message: 'unnamed todo created and saved in A', timeout: 30_000 },
+      )
+      .not.toBeNull()
+    const { id: unnamedId, savedId: unnamedSaved } = (await a.evaluate(prefix => {
+      const it = (window as any).__items.find((x: any) => x.text.startsWith(prefix))
+      return { id: it.id as string, savedId: it.savedId as string }
+    }, UNNAMED_PREFIX))!
+    await allSaved(a)
+    await expect
+      .poll(() => b.evaluate(sid => !!window._item('id:' + sid, true)?.saved_id, unnamedSaved), { message: 'unnamed todo synced to B', timeout: 15_000 })
+      .toBe(true)
+
+    await userSet(b, '#sc_three')
+    await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe('#sc_three')
+    await a.bringToFront()
+    await unfocus(a)
+    if (await isOn(a)) {
+      await a.keyboard.press('w')
+      await expect.poll(() => isOn(a), { message: 'unlink before number Shift+click step', timeout: 5_000 }).toBe(false)
+      await expect.poll(() => windowButton(b), { timeout: 5_000 }).toEqual(PLAIN_BTN)
+    }
+    const histBeforeNumB = await b.evaluate(() => [(window as any)._history_index ?? 0, history.length])
+    const numScroll = await placeTodoNumber(a, unnamedId)
+    expect(numScroll, 'A is genuinely scrolled past headerTop on #todo').toBeGreaterThan(headerTop)
+    const unnamedBefore = await readItem(a, unnamedId)
+    await clickNumber(a, unnamedId, true)
+    await expect.poll(() => isOn(a), { message: 'unlinked number Shift+click links A', timeout: 5_000 }).toBe(true)
+    await expect.poll(() => windowButton(a), { message: 'A link button turns cyan on number Shift+click', timeout: 5_000 }).toEqual(LIT_BTN)
+    await expect.poll(() => windowButton(b), { message: 'B link button turns cyan on number Shift+click', timeout: 5_000 }).toEqual(LIT_BTN)
+    await expect.poll(() => boxNow(b), { message: 'B shows unnamed item by its id reference', timeout: 5_000 }).toBe(`id:${unnamedSaved}`)
+    expect(
+      await b.evaluate(() => [(window as any)._history_index ?? 0, history.length, history.state?.editorText ?? null]),
+      'asked item from number Shift+click replaces B history entry in place',
+    ).toEqual([...histBeforeNumB, `id:${unnamedSaved}`])
+    await a.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+    expect(await boxNow(a), 'A keeps #todo on number Shift+click').toBe('#todo')
+    expect(Math.abs((await top(a)) - numScroll), 'A keeps its scroll on number Shift+click').toBeLessThanOrEqual(2)
+    expect(await readItem(a, unnamedId), 'number Shift+click leaves item time and saves untouched in A').toMatchObject({
+      time: unnamedBefore.time,
+      savedTime: unnamedBefore.savedTime,
+      saves: unnamedBefore.saves,
+      saving: false,
+    })
+
+    // Plain click on a number is untouched by the todoer (even while linked): selects in A immediately, B untouched
+    await userSet(b, '#sc_three')
+    await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe('#sc_three')
+    await a.bringToFront()
+    await clickNumber(a, unnamedId, false)
+    await expect.poll(() => boxNow(a), { message: 'plain click on unselected number selects in A untouched by todoer', timeout: 5_000 }).toBe(`id:${unnamedSaved}`)
+    await b.waitForTimeout(250)
+    expect(await boxNow(b), 'plain click on number leaves B untouched').toBe('#sc_three')
+    expect(await readItem(a, unnamedId), 'plain click select asks for no save').toMatchObject({
+      savedTime: unnamedBefore.savedTime,
+      saves: unnamedBefore.saves,
+      saving: false,
+    })
+
     // 7. Silent window fallback on the parent half of #sc_par/kid in all three states:
     //    (a) mark where it was, (b) mark moved so old coordinates land on child half, (c) source item drawn anew
     await a.bringToFront()
@@ -8761,6 +8888,12 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
       w._todoer_windows.tag_orig = function (...args: any[]) {
         w.__sc_app_tag_clicks++
         return orig.apply(this, args)
+      }
+      w.__sc_app_num_clicks = 0
+      const numOrig = w._todoer_windows.num_orig
+      w._todoer_windows.num_orig = function (...args: any[]) {
+        w.__sc_app_num_clicks++
+        return numOrig.apply(this, args)
       }
     })
     await b.evaluate(() => {
@@ -8881,6 +9014,67 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
     expect(await a.evaluate(() => (window as any).__sc_app_tag_clicks), 'search-tag fallback ran exactly once').toBe(4)
     expect(await isOn(a), 'ask-opened link dropped after search-tag silence').toBe(false)
     expect(await boxNow(b), 'silent B stayed on #sc_three after search-tag silence').toBe('#sc_three')
+
+    // (e) Silent window for Shift+click on an unnamed item's number (unselected in A): selects here once after wait, no save
+    await announceAndMuteB()
+    await placeTodoNumber(a, unnamedId)
+    const histBeforeNumA = await a.evaluate(() => (window as any)._history_index ?? 0)
+    const beforeSilentNum = await readItem(a, unnamedId)
+    const tNum = Date.now()
+    await clickNumber(a, unnamedId, true)
+    await a.waitForTimeout(400)
+    expect(await boxNow(a), 'during SEND_ACK_MS wait for number, A stays on #todo').toBe('#todo')
+    expect(await a.evaluate(() => (window as any).__sc_app_num_clicks), 'during wait for number, app number handler has not fired').toBe(0)
+    await expect
+      .poll(() => boxNow(a), { message: 'after SEND_ACK_MS silence, number fallback selects unnamed item in A', timeout: 8_000 })
+      .toBe(`id:${unnamedSaved}`)
+    expect(Date.now() - tNum, 'number fallback waited for SEND_ACK_MS').toBeGreaterThanOrEqual(2_700)
+    expect(await a.evaluate(() => (window as any)._history_index ?? 0), 'number fallback pushed a history entry').toBe(histBeforeNumA + 1)
+    await a.waitForTimeout(400)
+    expect(await a.evaluate(() => (window as any).__sc_app_num_clicks), 'number fallback ran app handler exactly once').toBe(1)
+    expect(await isOn(a), 'ask-opened link dropped after number silence').toBe(false)
+    expect(await boxNow(b), 'silent B stayed on #sc_three after number silence').toBe('#sc_three')
+    expect(await readItem(a, unnamedId), 'number fallback asked for no save').toMatchObject({
+      savedTime: beforeSilentNum.savedTime,
+      saves: beforeSilentNum.saves,
+      saving: false,
+    })
+
+    // (f) Silent window for Shift+click on the ALREADY-SELECTED item's number: fallback reaches the app
+    //     with Shift alone (NEVER as a plain click, which would move the selected item and change its time)
+    await announceAndMuteB()
+    await expect
+      .poll(
+        () =>
+          a.evaluate(itemId => {
+            const btn = document.querySelector(`.column:not(.hidden) .container[data-item-id="${itemId}"] .item-menu > .index`) as HTMLElement | null
+            if (!btn) return false
+            btn.scrollIntoView({ block: 'center' })
+            const r = btn.getBoundingClientRect()
+            return r.width > 0 && r.top >= 0 && r.bottom <= window.innerHeight
+          }, unnamedId),
+        { timeout: 5_000 },
+      )
+      .toBe(true)
+    const beforeSelectedSilent = await readItem(a, unnamedId)
+    const tSel = Date.now()
+    await clickNumber(a, unnamedId, true)
+    await a.waitForTimeout(400)
+    expect(await a.evaluate(() => (window as any).__sc_app_num_clicks), 'during wait for already-selected number, app handler has not fired again').toBe(1)
+    await expect
+      .poll(() => a.evaluate(() => (window as any).__sc_app_num_clicks), { message: 'after SEND_ACK_MS silence, already-selected number fallback runs app handler once', timeout: 8_000 })
+      .toBe(2)
+    expect(Date.now() - tSel, 'already-selected number fallback waited for SEND_ACK_MS').toBeGreaterThanOrEqual(2_700)
+    await a.waitForTimeout(400)
+    expect(await a.evaluate(() => (window as any).__sc_app_num_clicks), 'already-selected number fallback ran exactly once').toBe(2)
+    expect(await boxNow(a), 'A stays on the already-selected item').toBe(`id:${unnamedSaved}`)
+    expect(await isOn(a), 'ask-opened link dropped after already-selected number silence').toBe(false)
+    expect(await readItem(a, unnamedId), 'already-selected number fallback reached app with Shift alone: time and saves unchanged').toMatchObject({
+      time: beforeSelectedSilent.time,
+      savedTime: beforeSelectedSilent.savedTime,
+      saves: beforeSelectedSilent.saves,
+      saving: false,
+    })
 
     expect(dialogs, 'no unexpected dialogs in Shift+click row').toEqual([])
     expect(errors, 'no console errors or pageerrors in Shift+click row').toEqual([])

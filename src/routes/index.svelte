@@ -1545,8 +1545,9 @@
       if (save) saveItem(this.id)
     }
 
-    // selects item: the view of this item, as a click on its number gives while the number is not green
-    // (see selectItem: the query becomes the item's unique label, else its id reference by its saved id,
+    // selects item: the view of this item, as a plain click on its number gives while the item is not
+    // already selected (see selectItem: the query becomes the item's unique label, else its id reference
+    // by its saved id,
     // in a history entry of its own; the page scrolls to the item and the MindBox gives up the focus; no
     // save is asked for)
     // returns true, or false where nothing is selected (a shared page; an item deleted meanwhile)
@@ -9113,17 +9114,29 @@
     onEditorChange(editorText)
   }
 
-  // a click on an item's number (Item.svelte's onIndexClick), and a run's touch (onItemRun, without an
-  // event). What the click asks for is decided in src/number_click.ts, from the modifiers held and from the
-  // number's own state, green when the item matches the query (`matching`, the value the button's class is
-  // rendered from): a plain click MOVES a matching item, as every plain click did before (its time set to
-  // now and saved: the item goes up as far as its time takes it, since the ranking reads its other criteria
-  // first), and SELECTS any other (the owner, 2026-11-18: an unnamed item, as most todos are, had no good
-  // way to be selected, and an item whose label is being navigated counts as selected already); Shift+click
+  // whether `item` is the window's selection already (shared by onItemTouch and selectItem: a query with
+  // extra terms, a labeled item's id reference, or a pending typed change is not this selection)
+  const isSelected = (item): boolean => selectsAlready(editorText, item) && !!item.target && !editorChangePending
+
+  // the app's single click entry for an item's number (Item.svelte's window._handleNumberClick -> here):
+  // maps the item id to its current index and delegates to onItemTouch (nothing for an id that is gone)
+  function onNumberClick(id: string, e: MouseEvent = null) {
+    const index = indexFromId.get(id)
+    if (index === undefined) return
+    onItemTouch(index, e)
+  }
+
+  // a click on an item's number (Item.svelte's onIndexClick via window._handleNumberClick -> onNumberClick),
+  // and a run's touch (onItemRun, without an event). What the click asks for is decided in
+  // src/number_click.ts, from the modifiers held and whether this item is already the window's selection
+  // (`isSelected`, above; the button's green `matching` class still means the item matches the query and no
+  // longer says what a click does): a plain click SELECTS any other item whatever its number's colour, and
+  // MOVES only the item that is already selected (its time set to now and saved: the item goes up as far as
+  // its time takes it, since the ranking reads its other criteria first; the owner, 2026-11-29); Shift+click
   // always selects; Option, Cmd and Option+Cmd move as before. A select asks for no save, so it comes
   // before the #log question, which only a click that moves the item asks
   function onItemTouch(index: number, e: MouseEvent = null) {
-    const action = numberClick(e, items[index].matching)
+    const action = numberClick(e, isSelected(items[index]))
     if (action == 'select') {
       selectItem(items[index].id)
       return
@@ -9212,18 +9225,19 @@
   //   has taken the focus from it already, as every click outside an editor does.
   // Whatever the item is doing (being edited, saving, running), and on a visitor's page, where nothing is
   // saved: a select changes the view alone.
-  // A SHARED (fixed) page selects nothing: it shows no MindBox, its matching is off (no number is ever green
-  // there) and a query that names an item shows that item alone only for some names (onEditorChange looks
-  // the lowercased query up among the names as written), so a select would add a history entry that changes
-  // nothing on the page for the others. (A plain click on a number there used to set the item's time, which
-  // moves nothing on a page in the sharer's order, and to save it when the visitor was the sharer.)
+  // A SHARED (fixed) page selects nothing: it shows no MindBox, its matching and target are off (no item is
+  // ever selected there, and no number is ever green) and a query that names an item shows that item alone
+  // only for some names (onEditorChange looks the lowercased query up among the names as written), so a
+  // select would add a history entry that changes nothing on the page for the others. (A plain click on a
+  // number there used to set the item's time, which moves nothing on a page in the sharer's order, and to
+  // save it when the visitor was the sharer.)
   // Returns whether the item was selected: false on a shared page and for an item deleted meanwhile
   function selectItem(id: string): boolean {
     const index = indexFromId.get(id)
     if (index === undefined || fixed) return false
     const item = items[index]
     textArea(-1)?.blur()
-    if (!(selectsAlready(editorText, item) && item.target && !editorChangePending)) {
+    if (!isSelected(item)) {
       if (headerScrolled && !popStateScrollPending) updateState({ scrollPosition: document.body.scrollTop })
       forceNewStateOnEditorChange = true // a new entry, like a tag's click
       finalizeStateOnEditorChange = true // kept by a reload and by a query typed afterwards
@@ -13900,7 +13914,7 @@
                 onEditorKeyDown={onItemEditorKeyDown}
                 onRun={onItemRun}
                 onSave={onItemSave}
-                onTouch={onItemTouch}
+                {onNumberClick}
                 onUpdate={onItemUpdate}
                 onPush={onItemPush}
                 onPreview={onItemPreview}

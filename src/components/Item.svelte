@@ -208,7 +208,7 @@
   export let onPastedImage = (url: string, file: File, size_handler = null) => {}
   export let onRun = (index: number = -1, e: MouseEvent = null, touch_first?: boolean, own_editor: boolean = false) => {}
   export let onSave = (index: number = -1, e: MouseEvent = null) => {}
-  export let onTouch = (index: number, e: MouseEvent = null) => {}
+  export let onNumberClick = (id: string, e: MouseEvent = null) => {}
   export let onUpdate = (index: number) => {}
   export let onPush = (index: number) => {}
   export let onPreview = (index: number) => {}
@@ -368,7 +368,7 @@
     // finger's area reached it from (Chromium's touch adjustment prefers a clickable child to its
     // clickable parent), and the number of a running item could not be tapped on a phone
     if ((e.target as HTMLElement).closest('.running-mark')) return onRunningMarkClick(e)
-    onTouch(index, e)
+    window['_handleNumberClick'](id, e)
   }
 
   // THE RUNNING MARK'S TOOLTIP is the item's status as plain text, or `running` alone: the status
@@ -518,6 +518,11 @@
     e._deleteClick = true // indicates deletion via edit menu (keeps text intact while confirming)
     onEditing(index, (editing = false), false /* cancelled */, false /* run */, e)
   }
+
+  if (!window['_handleNumberClick'])
+    window['_handleNumberClick'] = (id: string, e: MouseEvent = null) => {
+      onNumberClick(id, e)
+    }
 
   export let onTagClick = (id: string, tag: string, reltag: string, e: MouseEvent) => {}
   export let onCommandClick = (cmd: string, e: MouseEvent) => {}

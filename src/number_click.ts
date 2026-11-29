@@ -1,30 +1,31 @@
-// what a click on an item's number asks for (index.svelte's onItemTouch; the owner, 2026-11-18), kept pure
-// so its table runs without a browser (tests/unit/number_click.spec.ts).
+// what a click on an item's number asks for (index.svelte's onItemTouch; the owner, 2026-11-18, changed
+// 2026-11-29), kept pure so its table runs without a browser (tests/unit/number_click.spec.ts).
 //
-// The number is green when the item matches the query (`matching`: the value Item.svelte's `matching` class
-// on the button is rendered from, set per item by onEditorChange), and that state alone says what a plain
-// click does:
-// - `touch`: a green number moves its item: its time is set to now and saved, as every plain click did
-//   before (the item goes up as far as its time takes it: the ranking reads its other criteria first, so a
-//   green item can stay where it is). Green: the item whose label or id the query names, every item of a
-//   tag's view, the results of a search;
-// - `select`: a plain number selects its item (index.svelte's selectItem: the query becomes the item's
-//   select name, below, in a history entry of its own, and the page scrolls to the item; no save is asked
-//   for). With no query every number is plain. Shift+click selects whatever the number shows;
-// - `down`, `up`, `back`: Option, Cmd and Option+Cmd keep their jobs whatever the number shows, with or
-//   without Shift (one place down, one place up, a day back in time: thirty with Shift, which onItemTouch
-//   reads off the event).
+// The number's green colour (`matching` class in Item.svelte, set per item by onEditorChange) still means
+// the item matches the query, and no longer decides what a click does. Instead, `selected` (whether this
+// item is the window's selection already — index.svelte's `isSelected`, shared with selectItem) says what
+// a plain click does:
+// - `select`: a plain click on any other item selects it, whatever the number's colour (index.svelte's
+//   selectItem: the query becomes the item's select name, below, in a history entry of its own, and the
+//   page scrolls to the item; no save is asked for). Shift+click always selects;
+// - `touch`: a plain click on the item that is already the window's selection moves it: its time is set to
+//   now and saved, as a green number's plain click did before (the item goes up as far as its time takes
+//   it: the ranking reads its other criteria first, so the item can stay where it is; a #log item asks
+//   first);
+// - `down`, `up`, `back`: Option, Cmd and Option+Cmd keep their jobs whether or not the item is selected,
+//   with or without Shift (one place down, one place up, a day back in time: thirty with Shift, which
+//   onItemTouch reads off the event).
 // A call without an event is no click: a run's touch (onItemRun), which moves the item up as before.
 // Ctrl is not read, as before (on a Mac a Ctrl+click is the context menu's, and no click).
 export type NumberClick = 'select' | 'touch' | 'down' | 'up' | 'back'
 export type ClickModifiers = { altKey?: boolean; metaKey?: boolean; shiftKey?: boolean }
 
-export function numberClick(e: ClickModifiers | null | undefined, matching: boolean): NumberClick {
+export function numberClick(e: ClickModifiers | null | undefined, selected: boolean): NumberClick {
   if (!e) return 'touch'
   if (e.altKey && e.metaKey) return 'back'
   if (e.altKey) return 'down'
   if (e.metaKey) return 'up'
-  return e.shiftKey || !matching ? 'select' : 'touch'
+  return e.shiftKey || !selected ? 'select' : 'touch'
 }
 
 // THE NAME A SELECT GIVES AN ITEM (index.svelte's selectItem): what the query becomes.
