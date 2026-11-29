@@ -2341,6 +2341,99 @@ test('the sparkle menu lists running and marked items, with the target first', a
   expect(errors, 'no page error during status rows checks').toEqual([])
 })
 
+test('the sparkle shows the wake delay, offers Poke, sends the poke command, and shows its modal when taken', async ({ page }) => {
+  const rowDialogs: string[] = []
+  const errors: string[] = []
+  page.on('dialog', dialog => {
+    rowDialogs.push(`${dialog.type()}: ${dialog.message()}`)
+    void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss())
+  })
+  page.on('pageerror', error => errors.push(String(error)))
+  expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+  await page.addInitScript(secret => {
+    localStorage.setItem('mindpage_github_token', 'e2e-local')
+    localStorage.setItem('mindpage_secret', secret)
+    localStorage.setItem('mindpage_kdf', 'off')
+  }, SECRET)
+  await loadUser(page, USER)
+  await waitForApp(page)
+  await expect.poll(() => page.evaluate(() => (window as any).__hiddenAuthoritative), { timeout: POLL_MS }).toBe(true)
+  await expect.poll(async () => (await sparkle(page)).nodes, { timeout: POLL_MS }).toBe(1)
+
+  const TAG = '#e2e_poke_tag'
+  const RULE = { watch: 'poke_watch', name: AGENT, since: new Date().toISOString(), tags: [TAG] }
+  await fresh(page)
+  await watched(page, { name: AGENT, took: TOOK, state: 'watching', follows: [RULE] })
+  await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`${AGENT} is watching\nwatched: ${TAG} (0 items)`))
+  await page.locator(NODE).click()
+  expect(await entries(page), 'no Poke entry without a delay').toEqual(['Stop Watching'])
+  await page.keyboard.press('Escape')
+
+  // rule with 120s delay: title shows "(2m delay)", watched tooltip carries it, menu offers Poke
+  await watched(page, { name: AGENT, took: TOOK, state: 'watching', follows: [{ ...RULE, delay: 120 }] })
+  await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`${AGENT} is watching (2m delay)\nwatched: ${TAG} (0 items)`))
+  await page.locator(NODE).click()
+  expect(await entries(page)).toEqual(['Poke', 'Stop Watching'])
+  const rowTitle = await page.locator('[data-vault-sparkle="menu"] > div').first().getAttribute('title')
+  expect(rowTitle).toContain('(2m delay)')
+
+  // clicking Poke opens the modal at once saying "Poking <name>", writes one named poke command, and pulses
+  const seen = await heartbeat(page)
+  await page.locator(ENTRY, { hasText: 'Poke' }).click()
+  await expect.poll(() => page.evaluate(() => (window as any)._modal_visible()), { timeout: POLL_MS }).toBe(true)
+  await expect(page.locator('.modal')).toContainText(`Poking ${AGENT}`)
+  // save the original modal promise: _modal_visible(originalPromise) proves in-place update
+  // (a DOM marker on .modal would survive closing and reopening because Modal.svelte reuses it)
+  await page.evaluate(() => {
+    ;(window as any).__pokeOriginalModal = (window as any)._vault_sparkle?.marks?.poking?.modal
+  })
+  expect(await page.evaluate(() => Boolean((window as any).__pokeOriginalModal))).toBe(true)
+  expect(await page.evaluate(() => (window as any)._modal_visible((window as any).__pokeOriginalModal))).toBe(true)
+  await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`Poking ${AGENT}\nwatched: ${TAG} (0 items)`, { answering: true }))
+  const poke = await sent('poke')
+  expect(poke.wrapper.item.name).toBe(AGENT)
+  expect(poke.wrapper.item.seen).toBe(seen)
+  expect(typeof poke.wrapper.item.at).toBe('number')
+  const pokeId = poke.wrapper.item.id as string
+
+  // marker written, not yet taken: stays pulsing and modal still says "Poking <name>"
+  await watched(page, { name: AGENT, took: TOOK, state: 'watching', follows: [{ ...RULE, delay: 120 }], poke: { id: pokeId, written: true, taken: false } })
+  await expect.poll(() => page.evaluate(() => (window as any)._vault_sparkle?.marks?.poking?.confirmed === true), { timeout: POLL_MS }).toBe(true)
+  expect((await sparkle(page)).answering).toBe(true)
+  await expect(page.locator('.modal')).toContainText(`Poking ${AGENT}`)
+
+  // wake takes the poke: the SAME modal promise updates in place with taker name and bridge's delay
+  await watched(page, { name: AGENT, took: TOOK, state: 'watching', follows: [{ ...RULE, delay: 3 }], poke: { id: pokeId, written: true, taken: true, by: AGENT } })
+  await expect(page.locator('.modal')).toContainText(`${AGENT} took the poke (last reported delay 3s).`)
+  expect(await page.evaluate(() => (window as any)._modal_visible((window as any).__pokeOriginalModal))).toBe(true)
+  await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`${AGENT} is watching (3s delay)\nwatched: ${TAG} (0 items)`))
+  await page.locator('.modal .button.confirm', { hasText: 'OK' }).click()
+  await expect.poll(() => page.evaluate(() => (window as any)._modal_visible((window as any).__pokeOriginalModal)), { timeout: POLL_MS }).toBe(false)
+
+  // dismissing the Poking modal before a taken outcome keeps the modal closed when taken
+  await page.locator(NODE).click()
+  await page.locator(ENTRY, { hasText: 'Poke' }).click()
+  await expect.poll(() => page.evaluate(() => (window as any)._modal_visible()), { timeout: POLL_MS }).toBe(true)
+  const poke2 = await sent('poke')
+  expect(poke2.wrapper.item.name).toBe(AGENT)
+  const poke2Id = poke2.wrapper.item.id as string
+  await page.locator('.modal .button.confirm', { hasText: 'OK' }).click()
+  await expect.poll(() => page.evaluate(() => (window as any)._modal_visible()), { timeout: POLL_MS }).toBe(false)
+  await watched(page, { name: AGENT, took: TOOK, state: 'watching', follows: [{ ...RULE, delay: 3 }], poke: { id: poke2Id, written: true, taken: true, by: AGENT } })
+  await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`${AGENT} is watching (3s delay)\nwatched: ${TAG} (0 items)`))
+  expect(await page.evaluate(() => (window as any)._modal_visible())).toBe(false)
+
+  await watched(page, { name: AGENT, took: TOOK, state: 'watching' })
+  await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`${AGENT} is watching`))
+  await page.waitForFunction(
+    () => (window as any).__items.every((item: any) => !item.saveTask && !item.saving && !item.unackedWrites?.length),
+    null,
+    { timeout: POLL_MS },
+  )
+  expect(rowDialogs, 'no alert during poke browser row').toEqual([])
+  expect(errors, 'no page error during poke browser row').toEqual([])
+})
+
 test('the app reads every text of the reading corpus as the corpus says', async ({ page }) => {
   page.on('dialog', dialog => void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss()))
   expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
