@@ -67,6 +67,8 @@ const BIN_SECRET = secretFor(BIN_USER, PHRASE)
 const SHORTCUTS_USER: TestUser = { uid: 'tasks_shortcuts_e2e', displayName: 'Tasks Shortcuts', email: 'tasks_shortcuts@e2e.test' }
 // the two-windows linked-selection row's account
 const WINDOW_USER: TestUser = { uid: 'tasks_window_e2e', displayName: 'Tasks Window', email: 'tasks_window@e2e.test' }
+// the Shift+click across windows row's account
+const SHIFT_CLICK_USER: TestUser = { uid: 'tasks_shift_click_e2e', displayName: 'Tasks Shift Click', email: 'tasks_shift_click@e2e.test' }
 // the inline /vault command-link row's account: #chat/vault installed alone (no #todoer drag)
 const VAULT_LINK_USER: TestUser = { uid: 'tasks_vault_link_e2e', displayName: 'Tasks Vault Link', email: 'tasks_vault_link@e2e.test' }
 // the shared _chat_command row's account: #chat installed alone with a made-up #chat/stub command
@@ -78,7 +80,7 @@ type Command = { doc: string; wrapper: { name: string; item: Record<string, any>
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, NOTIFY_SW_USER, BIN_USER, SHORTCUTS_USER, WINDOW_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, NOTIFY_SW_USER, BIN_USER, SHORTCUTS_USER, WINDOW_USER, SHIFT_CLICK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER]) {
     const docs = await db.collection('items').where('user', '==', uid).get()
     for (const doc of docs.docs) await doc.ref.delete()
     await db.collection('users').doc(uid).delete()
@@ -8195,6 +8197,645 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
 
     expect(dialogs, 'no unexpected dialogs in two-windows row').toEqual([])
     expect(errors, 'no console errors or pageerrors in two-windows row').toEqual([])
+  } finally {
+    await context.close()
+  }
+})
+
+// Shift+click on tags and todoer rows across windows of one account:
+// unlinked tag Shift+click links and opens in the other window keeping caller query & scroll;
+// linked tag Shift+click (from holder and non-holder) reuses the link; a third window leaves the
+// non-selected window untouched; targeted row Shift+click links if needed, switches caller to the
+// todo list (even for the caller's own target), and shows the item in the other window; non-single
+// tags (missing, ambiguous, search), plain/other-modifier clicks, and tags inside an open editor
+// stay regular clicks; and a silent peer falls back to a regular click after SEND_ACK_MS, once.
+test('Shift+click on a tag or todoer row opens the item in the other window, links if needed, leaves non-single tags and modifiers untouched, and falls back after silence', async ({
+  browser,
+}) => {
+  const PLAIN_D = 'M1.5 3.5h5.5v9h-5.5zM9 3.5h5.5v9H9z'
+  const PLAIN_BTN = {
+    title: 'Link with the other window (w)',
+    d: PLAIN_D,
+    color: 'rgba(255, 255, 255, 0.25)',
+  }
+  const LIT_BTN = {
+    title: 'Linked with the other window. Unlink (w)',
+    d: PLAIN_D,
+    color: 'rgb(102, 255, 255)',
+  }
+  const context = await browser.newContext({ viewport: { width: 1100, height: 680 }, deviceScaleFactor: 1, hasTouch: false })
+  const a = await context.newPage()
+  a.setDefaultTimeout(8_000)
+  const errors: string[] = []
+  const dialogs: string[] = []
+  const watch = (page: Page, tag: string) => {
+    page.on('dialog', dialog => {
+      if (dialog.type() != 'beforeunload') dialogs.push(`${tag} ${dialog.type()}: ${dialog.message()}`)
+      void dialog.accept()
+    })
+    page.on(
+      'console',
+      msg =>
+        void (
+          msg.type() == 'error' &&
+          !/ERR_NAME_NOT_RESOLVED|#template\/example|\[#sc_hub\] error indication due to: 1 missing tag: #sc_missing/.test(msg.text()) &&
+          errors.push(`${tag}: ${msg.text()}`)
+        ),
+    )
+    page.on('pageerror', err => void errors.push(`${tag} pageerror: ${err.message}`))
+  }
+  watch(a, 'A')
+
+  const boxRaw = (page: Page) => page.evaluate(() => (window as any).MindBox.get() as string)
+  const boxNow = (page: Page) => page.evaluate(() => ((window as any).MindBox.get() as string).trim())
+  const top = (page: Page) => page.evaluate(() => Math.round(document.body.scrollTop))
+  const unfocus = (page: Page) => page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+  const peers = (page: Page) => page.evaluate(() => (window as any)._todoer_windows?.peers?.size ?? -1)
+  const myId = (page: Page) => page.evaluate(() => (window as any)._todoer_windows?.me as string)
+  const on = (page: Page) => page.evaluate(() => sessionStorage.getItem('mindpage_todoer_send'))
+  const isOn = async (page: Page) => {
+    const raw = await on(page)
+    if (!raw) return false
+    try {
+      const p = JSON.parse(raw)
+      return p?.uid === SHIFT_CLICK_USER.uid && Number(p?.since) > 0
+    } catch {
+      return false
+    }
+  }
+  const windowButton = (page: Page) =>
+    page.evaluate(() => {
+      const btn = document.querySelector('.todoer-bin-buttons button.window') as HTMLElement | null
+      if (!btn) return null
+      return {
+        title: btn.title,
+        d: btn.querySelector('path')?.getAttribute('d') ?? '',
+        color: getComputedStyle(btn).color,
+      }
+    })
+  const rowNames = (page: Page) =>
+    page.evaluate(() => {
+      const main = [...document.querySelectorAll('.todoer-widget')].find(
+        (w: any) => !w.closest('#cache-div, .column.hidden, .super-container.hidden') && !w._snoozed && !w._delegated,
+      )
+      return [...(main?.querySelectorAll('.list .list-item-container[data-id]') ?? [])].map(r => window._item(r.getAttribute('data-id')!, true)?.name ?? null)
+    })
+  const allSaved = (page: Page) =>
+    expect.poll(() => page.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { message: 'all items saved', timeout: 60_000 }).toBe(true)
+
+  // Press at horizontal fraction `frac` of a visible mark inside the current target item without auto-scrolling
+  const clickMarkAt = async (page: Page, title: string, modifiers: Array<'Shift' | 'Alt' | 'Control' | 'Meta'> = [], frac = 0.5) => {
+    const pt = await page.evaluate(
+      ([tag, f]) => {
+        const marks = [...document.querySelectorAll(`.column:not(.hidden) .container.target mark[title="${tag}"]`)] as HTMLElement[]
+        const mark = marks.find(m => !m.closest('.todoer-widget, .editor') && m.getBoundingClientRect().width > 0)
+        if (!mark) return null
+        const r = mark.getBoundingClientRect()
+        return { x: r.left + r.width * f, y: r.top + r.height / 2, top: r.top, bottom: r.bottom, ih: window.innerHeight, width: r.width }
+      },
+      [title, frac] as const,
+    )
+    expect(pt, `visible mark for ${title}`).not.toBeNull()
+    expect(pt!.top >= 0 && pt!.bottom <= pt!.ih, `mark ${title} is in viewport before click`).toBe(true)
+    for (const m of modifiers) await page.keyboard.down(m)
+    await page.mouse.click(pt!.x, pt!.y)
+    for (const m of [...modifiers].reverse()) await page.keyboard.up(m)
+    return pt!
+  }
+
+  // Click the text body of a todoer row (clear of its leading marks) without auto-scrolling
+  const clickRowText = async (page: Page, name: string, shift = false) => {
+    const pt = await page.evaluate(label => {
+      const id = window._item(label, true)?.id
+      const row = [...document.querySelectorAll('.todoer-widget .list-item-container')].find(
+        r => !r.closest('#cache-div, .column.hidden, .super-container.hidden') && r.getAttribute('data-id') == id,
+      )
+      const li = row?.querySelector('.list-item') as HTMLElement | null
+      if (!li) return null
+      const r = li.getBoundingClientRect()
+      const marks = [...li.querySelectorAll('mark')].map(m => m.getBoundingClientRect().right)
+      const left = Math.max(r.left + 8, ...(marks.length ? marks.map(x => x + 12) : []))
+      const x = Math.min(r.right - 8, left + 20)
+      const y = r.top + r.height / 2
+      const hit = document.elementFromPoint(x, y)
+      return { x, y, top: r.top, bottom: r.bottom, ih: window.innerHeight, onMark: !!hit?.closest?.('mark') }
+    }, name)
+    expect(pt, `visible todoer row for ${name}`).not.toBeNull()
+    expect(pt!.top >= 0 && pt!.bottom <= pt!.ih, `row ${name} is in viewport before click`).toBe(true)
+    expect(pt!.onMark, `row ${name} click lands on row text, not on a tag mark`).toBe(false)
+    if (shift) await page.keyboard.down('Shift')
+    await page.mouse.click(pt!.x, pt!.y)
+    if (shift) await page.keyboard.up('Shift')
+  }
+
+  // Scroll page so #sc_hub's tag line sits comfortably inside the viewport well past headerTop
+  const placeHub = async (page: Page, headerTop: number) => {
+    await userSet(page, '#sc_hub')
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const m = document.querySelector('.column:not(.hidden) .container.target mark[title="#sc_one"]') as HTMLElement | null
+            return !!document.querySelector('.column:not(.hidden) .container.target mark.label[title="#sc_hub"]') && !!m && m.getBoundingClientRect().width > 0
+          }),
+        { timeout: 5_000 },
+      )
+      .toBe(true)
+    await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+    const targetY = await page.evaluate(hTop => {
+      const mark = document.querySelector('.column:not(.hidden) .container.target mark[title="#sc_one"]') as HTMLElement | null
+      if (!mark) return null
+      const pageY = mark.getBoundingClientRect().top + document.body.scrollTop
+      return Math.max(hTop + 140, Math.round(pageY - 220))
+    }, headerTop)
+    expect(targetY, '#sc_hub tag line position').not.toBeNull()
+    await page.evaluate(y => void (document.body.scrollTop = y), targetY!)
+    await expect.poll(() => top(page), { timeout: 3_000 }).toBe(targetY!)
+    await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+    return targetY!
+  }
+
+  try {
+    expect(await interceptMindItems(a), 'mind.items local checkout required').toBe(true)
+    await a.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(a, SHIFT_CLICK_USER)
+    await enterPhrase(a, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(a, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(a)
+    expect(await install(a, 'todoer'), '/_install todoer').toBeNull()
+    await allSaved(a)
+    await a.reload()
+    await loaded(a)
+    await a.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => a.locator('.todoer-widget').count(), { timeout: 30_000 }).toBe(2)
+
+    await a.evaluate(() => {
+      const pad = (label: string, n: number) => Array.from({ length: n }, (_, i) => `${label} filler line ${i + 1}`).join('\n')
+      const inert = (body: string) => `<!--inert-->\n${body}\n<!--/inert-->`
+      window._create(`#sc_hub\n${pad('top', 24)}\n#sc_one #sc_two #sc_three #sc_par/kid #sc_missing #sc_dup #sc_search\n${pad('bot', 24)}`)
+      window._create('#sc_one\nfirst target item referencing #sc_search')
+      window._create('#sc_two\nsecond target item referencing #sc_search and #sc_four')
+      window._create('#sc_three\nthird target item')
+      window._create('#sc_four\nfourth target item')
+      window._create('#sc_par\nparent item of nested tag')
+      window._create('#sc_par/kid\nchild item of nested tag')
+      window._create(`#sc_frame\n${inert('see #sc_one and #sc_two here')}`)
+      window._create(`#sc_tagblock\n[\n${inert('block inside outer tag link')}\n](#sc_four)`)
+      window._create('#sc_dup\nfirst duplicate label item')
+      window._create('#sc_dup\nsecond duplicate label item')
+      window._create('#sc_t1\n#todo first todo task for shift click')
+      window._create('#sc_t2\n#todo second todo task for shift click')
+      window._create('#sc_t3\n#todo third todo task for shift click')
+    })
+    await expect.poll(() => savedId(a, '#sc_t3'), { timeout: 60_000 }).toBeTruthy()
+    await allSaved(a)
+    await a.reload()
+    await loaded(a)
+    await expect.poll(async () => (await rowNames(a)).length, { timeout: 30_000 }).toBe(3)
+    errors.length = 0
+
+    const headerTop = await a.evaluate(() => Math.round((document.querySelector('.header') as HTMLElement).offsetTop))
+
+    // Open second window B of the same account
+    const b = await context.newPage()
+    b.setDefaultTimeout(8_000)
+    watch(b, 'B')
+    expect(await interceptMindItems(b), 'mind.items local checkout on B').toBe(true)
+    await b.goto(a.url().replace(/[?#].*$/, ''))
+    await loaded(b)
+    await expect.poll(async () => (await rowNames(b)).length, { timeout: 30_000 }).toBe(3)
+    await expect.poll(async () => [await peers(a), await peers(b)], { message: 'A and B discover each other', timeout: 15_000 }).toEqual([1, 1])
+
+    // 1. Unlinked windows: Shift+click on #sc_one in A -> links A & B, B shows #sc_one, A keeps #sc_hub & its scroll place
+    await userSet(b, '#sc_three')
+    await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe('#sc_three')
+    await a.bringToFront()
+    const savedScroll = await placeHub(a, headerTop)
+    expect(savedScroll, 'A is genuinely scrolled past headerTop').toBeGreaterThan(headerTop + 100)
+    expect([await isOn(a), await isOn(b)], 'A and B start unlinked').toEqual([false, false])
+
+    await clickMarkAt(a, '#sc_one', ['Shift'])
+    await expect.poll(() => isOn(a), { message: 'unlinked Shift+click links A', timeout: 5_000 }).toBe(true)
+    await expect.poll(() => windowButton(a), { message: 'A link button turns cyan', timeout: 5_000 }).toEqual(LIT_BTN)
+    await expect.poll(() => windowButton(b), { message: 'B link button turns cyan', timeout: 5_000 }).toEqual(LIT_BTN)
+    await expect.poll(() => boxNow(b), { message: 'B opens #sc_one', timeout: 5_000 }).toBe('#sc_one')
+    await a.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+    expect(await boxNow(a), 'A keeps its query on tag Shift+click').toBe('#sc_hub')
+    expect(Math.abs((await top(a)) - savedScroll), 'A keeps its scroll place on tag Shift+click').toBeLessThanOrEqual(2)
+
+    // 2. Link made a moment before: Shift+click on #sc_two in A reuses link, B opens #sc_two, A keeps query & scroll;
+    //    then Shift+click on #sc_four in non-holder B opens #sc_four in A keeping B on #sc_two
+    await unfocus(a)
+    await a.keyboard.press('w')
+    await expect.poll(() => isOn(a), { message: 'unlink before step 2', timeout: 5_000 }).toBe(false)
+    await expect.poll(() => windowButton(b), { timeout: 5_000 }).toEqual(PLAIN_BTN)
+    await a.keyboard.press('w')
+    await expect.poll(() => isOn(a), { message: 'fresh link made a moment before Shift+click', timeout: 5_000 }).toBe(true)
+    await expect.poll(() => windowButton(b), { timeout: 5_000 }).toEqual(LIT_BTN)
+    const linkRecord = await on(a)
+
+    await clickMarkAt(a, '#sc_two', ['Shift'])
+    await expect.poll(() => boxNow(b), { message: 'already-linked B opens #sc_two', timeout: 5_000 }).toBe('#sc_two')
+    await a.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+    expect(await boxNow(a), 'already-linked A keeps its query').toBe('#sc_hub')
+    expect(Math.abs((await top(a)) - savedScroll), 'already-linked A keeps its scroll place').toBeLessThanOrEqual(2)
+    expect(await on(a), 'already-linked A reuses existing link record').toBe(linkRecord)
+
+    // Non-holder B Shift+clicks #sc_four -> A opens #sc_four, B stays on #sc_two
+    await b.bringToFront()
+    await expect
+      .poll(
+        () =>
+          b.evaluate(() => {
+            const m = [...document.querySelectorAll('.column:not(.hidden) .container.target mark[title="#sc_four"]')].find(
+              el => !el.closest('.todoer-widget, .editor'),
+            )
+            return m ? m.getBoundingClientRect().width > 0 : false
+          }),
+        { timeout: 5_000 },
+      )
+      .toBe(true)
+    await clickMarkAt(b, '#sc_four', ['Shift'])
+    await expect.poll(() => boxNow(a), { message: 'non-holder B Shift+click opens #sc_four in A', timeout: 5_000 }).toBe('#sc_four')
+    expect(await boxNow(b), 'non-holder B keeps its own query').toBe('#sc_two')
+
+    // 3. With a third window C open: the peer the channel would use (B, used more recently than C) takes it, C does not move
+    await a.bringToFront()
+    await unfocus(a)
+    await a.keyboard.press('w')
+    await expect.poll(() => isOn(a), { message: 'unlink before opening third window C', timeout: 5_000 }).toBe(false)
+    const c = await context.newPage()
+    c.setDefaultTimeout(8_000)
+    watch(c, 'C')
+    expect(await interceptMindItems(c), 'mind.items local checkout on C').toBe(true)
+    await c.goto(a.url().replace(/[?#].*$/, ''))
+    await loaded(c)
+    await expect.poll(async () => (await rowNames(c)).length, { timeout: 30_000 }).toBe(3)
+    await expect.poll(async () => [await peers(a), await peers(b), await peers(c)], { message: 'all three windows discover each other', timeout: 15_000 }).toEqual([2, 2, 2])
+
+    await userSet(b, '#sc_three')
+    await userSet(c, '#sc_four')
+    await expect.poll(async () => [await boxNow(b), await boxNow(c)], { timeout: 5_000 }).toEqual(['#sc_three', '#sc_four'])
+    const idB = await myId(b)
+    const idC = await myId(c)
+    // Make B strictly more recently used than C in A's peer table (used broadcasts at most once per second)
+    await c.bringToFront()
+    await c.waitForTimeout(1_100)
+    await b.bringToFront()
+    await b.mouse.click(20, 20)
+    await expect
+      .poll(
+        () =>
+          a.evaluate(
+            ([bId, cId]) => {
+              const p = (window as any)._todoer_windows?.peers
+              return (p?.get(bId)?.used ?? 0) > (p?.get(cId)?.used ?? 0)
+            },
+            [idB, idC],
+          ),
+        { message: 'A sees B as more recently used than C', timeout: 10_000 },
+      )
+      .toBe(true)
+
+    await a.bringToFront()
+    const scroll3 = await placeHub(a, headerTop)
+    await clickMarkAt(a, '#sc_one', ['Shift'])
+    await expect.poll(() => boxNow(b), { message: 'third window: channel peer B takes #sc_one', timeout: 5_000 }).toBe('#sc_one')
+    await expect.poll(() => windowButton(b), { timeout: 5_000 }).toEqual(LIT_BTN)
+    await c.waitForTimeout(250)
+    expect(await boxNow(c), 'third window: non-selected window C does not move').toBe('#sc_four')
+    expect(await windowButton(c), 'third window: C stays unlinked').toEqual(PLAIN_BTN)
+    expect(await boxNow(a), 'third window: A keeps #sc_hub').toBe('#sc_hub')
+    expect(Math.abs((await top(a)) - scroll3), 'third window: A keeps its scroll').toBeLessThanOrEqual(2)
+    await c.close()
+    await expect.poll(async () => [await peers(a), await peers(b)], { timeout: 10_000 }).toEqual([1, 1])
+
+    // 4. Shift+click on a row in a window that has a target:
+    //    (a) unlinked, A has target #sc_one, B has NO target (#todo, known to A) -> links, A switches to #todo, B shows #sc_t2
+    //    (b) linked, A has target #sc_t1 (row's own item!), B has NO target (#todo) -> no edit, A switches to #todo, B shows #sc_t1
+    await userSet(b, '#todo')
+    await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe('#todo')
+    await expect
+      .poll(() => a.evaluate(bId => (window as any)._todoer_windows?.peers?.get(bId)?.target ?? null, idB), { timeout: 5_000 })
+      .toBeNull()
+    await a.bringToFront()
+    await unfocus(a)
+    await a.keyboard.press('w')
+    await expect.poll(() => isOn(a), { timeout: 5_000 }).toBe(false)
+    await userSet(a, '#sc_one')
+    await expect.poll(() => boxNow(a), { timeout: 5_000 }).toBe('#sc_one')
+    await a.evaluate(y => void (document.body.scrollTop = y), headerTop)
+    await expect.poll(() => top(a), { timeout: 3_000 }).toBe(headerTop)
+
+    await clickRowText(a, '#sc_t2', true)
+    await expect.poll(() => isOn(a), { message: 'row Shift+click links unlinked windows', timeout: 5_000 }).toBe(true)
+    await expect.poll(() => boxNow(a), { message: 'targeted A becomes list window (#todo) on row Shift+click', timeout: 5_000 }).toBe('#todo')
+    await expect.poll(() => boxNow(b), { message: 'other window B shows row item #sc_t2', timeout: 5_000 }).toBe('#sc_t2')
+    await expect
+      .poll(
+        () =>
+          a.evaluate(() => {
+            const id = window._item('#sc_t2', true)?.id
+            const r = [...document.querySelectorAll('.todoer-widget .list-item-container')].find(
+              el => !el.closest('#cache-div, .column.hidden, .super-container.hidden') && el.getAttribute('data-id') == id,
+            )
+            return r ? [r.classList.contains('selected'), r.classList.contains('other')] : null
+          }),
+        { message: 'A marks #sc_t2 row in cyan as other-window selection', timeout: 5_000 },
+      )
+      .toEqual([true, true])
+
+    // (b) Linked, A has target #sc_t1, B has NO target (#todo): Shift+click row #sc_t1 (A's own target)
+    await userSet(b, '#todo')
+    await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe('#todo')
+    await expect
+      .poll(() => a.evaluate(bId => (window as any)._todoer_windows?.peers?.get(bId)?.target ?? null, idB), { timeout: 5_000 })
+      .toBeNull()
+    await userSet(a, '#sc_t1')
+    await expect.poll(() => boxNow(a), { timeout: 5_000 }).toBe('#sc_t1')
+    await a.evaluate(y => void (document.body.scrollTop = y), headerTop)
+    await expect.poll(() => top(a), { timeout: 3_000 }).toBe(headerTop)
+    await clickRowText(a, '#sc_t1', true)
+    await expect.poll(() => boxNow(a), { message: 'own-target row Shift+click still switches A to #todo', timeout: 5_000 }).toBe('#todo')
+    await expect.poll(() => boxNow(b), { message: 'own-target row Shift+click shows #sc_t1 in B', timeout: 5_000 }).toBe('#sc_t1')
+    expect(await a.locator('.container.editing').count(), 'own-target row Shift+click does not open local editor').toBe(0)
+
+    // 5. Tags that name no single item stay regular clicks (missing, ambiguous, search)
+    await userSet(b, '#sc_three')
+    await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe('#sc_three')
+    for (const nonSingle of ['#sc_missing', '#sc_dup', '#sc_search']) {
+      await placeHub(a, headerTop)
+      await clickMarkAt(a, nonSingle, ['Shift'])
+      await expect.poll(() => boxNow(a), { message: `non-single tag ${nonSingle} navigates locally`, timeout: 5_000 }).toBe(nonSingle)
+      expect(await boxRaw(a), `non-single tag ${nonSingle} uses app regular tag click (trailing space)`).toBe(`${nonSingle} `)
+      await b.waitForTimeout(150)
+      expect(await boxNow(b), `non-single tag ${nonSingle} leaves B untouched`).toBe('#sc_three')
+    }
+
+    // 6. Plain click, click with another modifier (Shift+Alt, Shift+Control), and Shift+click inside an editor:
+    //    all reach the app untouched
+    await placeHub(a, headerTop)
+    await clickMarkAt(a, '#sc_one', [])
+    await expect.poll(() => boxNow(a), { message: 'plain click on tag navigates locally', timeout: 5_000 }).toBe('#sc_one')
+    expect(await boxRaw(a), 'plain click sets trailing space').toBe('#sc_one ')
+    expect(await boxNow(b), 'plain click leaves B untouched').toBe('#sc_three')
+
+    await placeHub(a, headerTop)
+    await clickMarkAt(a, '#sc_one', ['Shift', 'Alt'])
+    await expect.poll(() => boxNow(a), { message: 'Shift+Alt click on tag navigates locally', timeout: 5_000 }).toBe('#sc_one')
+    expect(await boxNow(b), 'Shift+Alt click leaves B untouched').toBe('#sc_three')
+
+    await placeHub(a, headerTop)
+    await clickMarkAt(a, '#sc_one', ['Shift', 'Control'])
+    await expect.poll(() => boxNow(a), { message: 'Shift+Control click on tag navigates locally', timeout: 5_000 }).toBe('#sc_one')
+    expect(await boxNow(b), 'Shift+Control click leaves B untouched').toBe('#sc_three')
+
+    // Shift+click on a tag inside an open item editor (unfocused backdrop) reaches the editor untouched
+    await placeHub(a, headerTop)
+    await a.evaluate(() => {
+      const target = document.querySelector('.container.target') as HTMLElement | null
+      target?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+      target?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    await expect.poll(() => a.locator('.container.editing .editor').count(), { timeout: 5_000 }).toBe(1)
+    await unfocus(a) // expose editor backdrop with <mark>#sc_one</mark>
+    const edMark = await a.evaluate(() => {
+      const marks = [...document.querySelectorAll('.container.editing .editor .backdrop mark')] as HTMLElement[]
+      const m = marks.find(el => el.textContent?.trim() == '#sc_one')
+      if (!m) return null
+      m.scrollIntoView({ block: 'center' })
+      const r = m.getBoundingClientRect()
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+    })
+    expect(edMark, 'editor backdrop renders #sc_one mark').not.toBeNull()
+    await a.keyboard.down('Shift')
+    await a.mouse.click(edMark!.x, edMark!.y)
+    await a.keyboard.up('Shift')
+    await b.waitForTimeout(200)
+    expect(await boxNow(b), 'Shift+click inside editor leaves B untouched').toBe('#sc_three')
+    expect(await a.locator('.container.editing .editor').count(), 'editor stays open after Shift+click on its tag').toBe(1)
+    await a.keyboard.press('Escape')
+    await expect.poll(() => a.locator('.container.editing').count(), { timeout: 5_000 }).toBe(0)
+
+    // 6b. Real app handlers:
+    //     (i) Shift+click on PARENT part of nested tag #sc_par/kid opens #sc_par in B (child part opens #sc_par/kid)
+    //     (ii) Frame code[data-tag-link]: drag and selection-ending click send nothing; completed tap sends item
+    //     (iii) Inert block toggle inside uniquely named outer tag link (#sc_four): toggles block and sends nothing
+    await a.bringToFront()
+    const scrollNest = await placeHub(a, headerTop)
+    await clickMarkAt(a, '#sc_par/kid', ['Shift'], 0.2)
+    await expect.poll(() => boxNow(b), { message: 'Shift+click on parent half of #sc_par/kid opens #sc_par in B', timeout: 5_000 }).toBe('#sc_par')
+    expect(await boxNow(a), 'parent-prefix Shift+click keeps A on #sc_hub').toBe('#sc_hub')
+    expect(Math.abs((await top(a)) - scrollNest), 'parent-prefix Shift+click keeps A scroll').toBeLessThanOrEqual(2)
+    await clickMarkAt(a, '#sc_par/kid', ['Shift'], 0.85)
+    await expect.poll(() => boxNow(b), { message: 'Shift+click on child half of #sc_par/kid opens #sc_par/kid in B', timeout: 5_000 }).toBe('#sc_par/kid')
+
+    // (ii) Frame code[data-tag-link] in #sc_frame
+    await userSet(b, '#sc_three')
+    await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe('#sc_three')
+    await userSet(a, '#sc_frame')
+    await expect.poll(() => boxNow(a), { timeout: 5_000 }).toBe('#sc_frame')
+    const frameSel = `.column:not(.hidden) .container.target .vault-result`
+    const link1 = a.locator(`${frameSel} code.tag-link[data-tag-link="#sc_one"]`)
+    const link2 = a.locator(`${frameSel} code.tag-link[data-tag-link="#sc_two"]`)
+    await expect(link1, 'frame tag link #sc_one visible').toBeVisible()
+    await expect(link2, 'frame tag link #sc_two visible').toBeVisible()
+    await a.evaluate(() => getSelection()!.removeAllRanges())
+
+    // Drag across #sc_one with Shift held selects text and sends nothing to B
+    const l1Box = (await link1.boundingBox())!
+    await a.keyboard.down('Shift')
+    await a.mouse.move(l1Box.x + 6, l1Box.y + l1Box.height / 2)
+    await a.mouse.down()
+    await a.mouse.move(l1Box.x + l1Box.width - 6, l1Box.y + l1Box.height / 2, { steps: 5 })
+    await a.mouse.up()
+    await a.keyboard.up('Shift')
+    const selAfterDrag = await a.evaluate(() => {
+      const s = getSelection()!
+      return { type: s.type, collapsed: s.isCollapsed, text: s.toString() }
+    })
+    expect([selAfterDrag.type, selAfterDrag.collapsed], 'Shift+drag on frame tag link selects text').toEqual(['Range', false])
+    await b.waitForTimeout(200)
+    expect([await boxNow(a), await boxNow(b)], 'drag from frame tag link sends nothing').toEqual(['#sc_frame', '#sc_three'])
+
+    // Shift+click on #sc_two while selection stands in the block leaves the browser's press native
+    // (Item.svelte keeps mousedown native and blocks click when selection stood or stands):
+    // Shift+click extends the standing Range into #sc_two and sends nothing to B
+    const l2Box = (await link2.boundingBox())!
+    await a.keyboard.down('Shift')
+    await a.mouse.click(l2Box.x + l2Box.width / 2, l2Box.y + l2Box.height / 2)
+    await a.keyboard.up('Shift')
+    await b.waitForTimeout(200)
+    const selAfterShiftExtend = await a.evaluate(sel => {
+      const s = getSelection()!
+      const l2 = document.querySelector(`${sel} code.tag-link[data-tag-link="#sc_two"]`)
+      return {
+        type: s.type,
+        collapsed: s.isCollapsed,
+        text: s.toString(),
+        focusInLink2: !!l2 && l2.contains(s.focusNode),
+      }
+    }, frameSel)
+    expect([selAfterShiftExtend.type, selAfterShiftExtend.collapsed, selAfterShiftExtend.focusInLink2], 'Shift+click with standing selection extends Range into #sc_two').toEqual([
+      'Range',
+      false,
+      true,
+    ])
+    expect(selAfterShiftExtend.text.length, 'Shift+click extends selection past dragged #sc_one').toBeGreaterThan(selAfterDrag.text.length)
+    expect([await boxNow(a), await boxNow(b)], 'Shift+click with standing selection in block sends nothing').toEqual(['#sc_frame', '#sc_three'])
+
+    // Plain click on #sc_two ending the standing selection collapses it and sends nothing
+    await a.mouse.click(l2Box.x + l2Box.width / 2, l2Box.y + l2Box.height / 2)
+    await b.waitForTimeout(200)
+    const selAfterPlainEnd = await a.evaluate(() => {
+      const s = getSelection()!
+      return { type: s.type, collapsed: s.isCollapsed }
+    })
+    expect(selAfterPlainEnd.collapsed, 'plain click ending a standing selection collapses it').toBe(true)
+    expect(selAfterPlainEnd.type, 'collapsed selection is no longer a Range').not.toBe('Range')
+    expect([await boxNow(a), await boxNow(b)], 'plain click ending standing selection sends nothing').toEqual(['#sc_frame', '#sc_three'])
+
+    // With selection collapsed: genuine completed Shift+tap on #sc_two sends #sc_two to B
+    await a.keyboard.down('Shift')
+    await a.mouse.click(l2Box.x + l2Box.width / 2, l2Box.y + l2Box.height / 2)
+    await a.keyboard.up('Shift')
+    await expect.poll(() => boxNow(b), { message: 'completed Shift+tap on frame code[data-tag-link] opens #sc_two in B', timeout: 5_000 }).toBe('#sc_two')
+    expect(await boxNow(a), 'frame tag link tap keeps A on #sc_frame').toBe('#sc_frame')
+
+    // (iii) Block toggle inside uniquely named outer tag link (#sc_four)
+    await userSet(b, '#sc_three')
+    await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe('#sc_three')
+    await userSet(a, '#sc_tagblock')
+    await expect.poll(() => boxNow(a), { timeout: 5_000 }).toBe('#sc_tagblock')
+    const blockState = () =>
+      a.evaluate(() => {
+        const block = document.querySelector('.column:not(.hidden) .container.target .inert-block')
+        return block && { inTag: !!block.closest('mark.link[onmousedown][title="#sc_four"]'), closed: block.classList.contains('closed') }
+      })
+    await expect.poll(blockState, 'block stands open inside outer #sc_four tag link').toEqual({ inTag: true, closed: false })
+    await a.keyboard.down('Shift')
+    await a.locator('.column:not(.hidden) .container.target .inert-block').click({ position: { x: 3, y: 3 } })
+    await a.keyboard.up('Shift')
+    await expect.poll(blockState, 'Shift+click on block toggle closes the block').toEqual({ inTag: true, closed: true })
+    await b.waitForTimeout(200)
+    expect([await boxNow(a), await boxNow(b)], 'block toggle inside outer tag link sends nothing').toEqual(['#sc_tagblock', '#sc_three'])
+
+    // 7. Silent window fallback on the parent half of #sc_par/kid in all three states:
+    //    (a) mark where it was, (b) mark moved so old coordinates land on child half, (c) source item drawn anew
+    await a.bringToFront()
+    await unfocus(a)
+    await a.keyboard.press('w')
+    await expect.poll(() => isOn(a), { message: 'unlink before silent-peer step', timeout: 5_000 }).toBe(false)
+    await a.evaluate(() => {
+      const w = window as any
+      w.__sc_app_tag_clicks = 0
+      const orig = w._todoer_windows.tag_orig
+      w._todoer_windows.tag_orig = function (...args: any[]) {
+        w.__sc_app_tag_clicks++
+        return orig.apply(this, args)
+      }
+    })
+    await b.evaluate(() => {
+      const ch = (window as any)._todoer_windows.channel
+      ;(window as any).__sc_orig_ch = { onmessage: ch.onmessage, postMessage: ch.postMessage.bind(ch) }
+    })
+    const muteB = async () => {
+      await b.evaluate(() => {
+        const ch = (window as any)._todoer_windows.channel
+        ch.onmessage = null
+        ch.postMessage = () => {}
+      })
+    }
+    const announceAndMuteB = async () => {
+      await b.evaluate(() => {
+        const w = window as any
+        w._todoer_windows.channel.postMessage = w.__sc_orig_ch.postMessage
+        w._todoer_windows.say('hello')
+        w._todoer_windows.channel.onmessage = null
+        w._todoer_windows.channel.postMessage = () => {}
+      })
+      await expect.poll(() => peers(a), { timeout: 5_000 }).toBe(1)
+    }
+
+    // (a) Mark where it was
+    await muteB()
+    await placeHub(a, headerTop)
+    const histBeforeA = await a.evaluate(() => (window as any)._history_index ?? 0)
+    const t0 = Date.now()
+    await clickMarkAt(a, '#sc_par/kid', ['Shift'], 0.2)
+    await a.waitForTimeout(400)
+    expect(await boxNow(a), 'during SEND_ACK_MS wait, A has not navigated yet').toBe('#sc_hub')
+    expect(await a.evaluate(() => (window as any).__sc_app_tag_clicks), 'during wait, app tag handler has not fired').toBe(0)
+    await expect
+      .poll(() => boxNow(a), { message: 'after SEND_ACK_MS silence (mark in place), fallback navigates A to #sc_par', timeout: 8_000 })
+      .toBe('#sc_par')
+    expect(Date.now() - t0, 'fallback waited for SEND_ACK_MS').toBeGreaterThanOrEqual(2_700)
+    expect(await boxRaw(a), 'fallback ran app regular tag click (trailing space)').toBe('#sc_par ')
+    expect(await a.evaluate(() => (window as any)._history_index ?? 0), 'fallback pushed a user history entry').toBe(histBeforeA + 1)
+    await a.waitForTimeout(400)
+    expect(await a.evaluate(() => (window as any).__sc_app_tag_clicks), 'fallback ran exactly once (mark in place)').toBe(1)
+    expect(await isOn(a), 'ask-opened link is dropped after no answer').toBe(false)
+    expect(await boxNow(b), 'silent B stayed on #sc_three').toBe('#sc_three')
+
+    // (b) Mark moved during the wait so the original coordinates now sit over `kid`
+    await announceAndMuteB()
+    await placeHub(a, headerTop)
+    const ptMoved = await clickMarkAt(a, '#sc_par/kid', ['Shift'], 0.2)
+    const shiftedToKid = await a.evaluate(
+      ([x, y, w]) => {
+        const mark = document.querySelector('.column:not(.hidden) .container.target mark[title="#sc_par/kid"]') as HTMLElement | null
+        if (!mark) return null
+        mark.style.position = 'relative'
+        mark.style.left = `${-Math.round(w * 0.6)}px`
+        const range = document.caretRangeFromPoint(x, y)
+        if (!range || !mark.contains(range.startContainer)) return false
+        const before = document.createRange()
+        before.setStart(mark, 0)
+        before.setEnd(range.startContainer, range.startOffset)
+        return before.toString().includes('/')
+      },
+      [ptMoved.x, ptMoved.y, ptMoved.width] as const,
+    )
+    expect(shiftedToKid, 'mark moved so original press coordinates now land inside child segment').toBe(true)
+    await expect
+      .poll(() => boxNow(a), { message: 'after SEND_ACK_MS silence (mark moved), fallback still navigates A to #sc_par', timeout: 8_000 })
+      .toBe('#sc_par')
+    expect(await boxRaw(a), 'moved-mark fallback keeps trailing space').toBe('#sc_par ')
+    expect(await a.evaluate(() => (window as any).__sc_app_tag_clicks), 'moved-mark fallback ran exactly once').toBe(2)
+
+    // (c) Source item drawn anew during the wait (original mark detached from document)
+    await announceAndMuteB()
+    await placeHub(a, headerTop)
+    await a.evaluate(() => {
+      ;(window as any).__sc_old_mark = document.querySelector('.column:not(.hidden) .container.target mark[title="#sc_par/kid"]')
+    })
+    await clickMarkAt(a, '#sc_par/kid', ['Shift'], 0.2)
+    await a.evaluate(() => {
+      const it = window._item('#sc_hub')!
+      it.write(it.text + '\nrerendered during silent wait', '')
+    })
+    await expect
+      .poll(
+        () =>
+          a.evaluate(() => ({
+            detached: (window as any).__sc_old_mark?.isConnected === false,
+            box: ((window as any).MindBox.get() as string).trim(),
+            calls: (window as any).__sc_app_tag_clicks,
+          })),
+        { message: 'source item re-rendered and replaced original mark while A stayed on #sc_hub before fallback', timeout: 5_000 },
+      )
+      .toEqual({ detached: true, box: '#sc_hub', calls: 2 })
+    await expect
+      .poll(() => boxNow(a), { message: 'after SEND_ACK_MS silence (item drawn anew), fallback still navigates A to #sc_par', timeout: 8_000 })
+      .toBe('#sc_par')
+    expect(await boxRaw(a), 'redrawn-item fallback keeps trailing space').toBe('#sc_par ')
+    await a.waitForTimeout(400)
+    expect(await a.evaluate(() => (window as any).__sc_app_tag_clicks), 'redrawn-item fallback ran exactly once').toBe(3)
+    expect(await isOn(a), 'ask-opened link dropped after redrawn-item silence').toBe(false)
+    await allSaved(a)
+
+    expect(dialogs, 'no unexpected dialogs in Shift+click row').toEqual([])
+    expect(errors, 'no console errors or pageerrors in Shift+click row').toEqual([])
   } finally {
     await context.close()
   }
