@@ -1540,14 +1540,24 @@ test('navigation arrows light green or dim live, stay in place on desktop with f
   }, SPARKLE)
   try {
     expect((await readBackdrop(page)).right.display, '.key-buttons-bg-right stays hidden even when .vault-sparkle is visible').toBe('none')
-    // A WINDOW WITHOUT THE FOCUS SHOWS NO BAR (the owner, 2026-11-28: "the rest of the bar is also not
-    // useful unless window is focused"): while the app's window has no focus, as the app learns of it
-    // (its window's blur and document.hasFocus), the strip, the reload button, the frosted piece and
-    // the sparkle that stands in it have NO BOX (another item measures the strip to keep a row clear
-    // of it), the sparkle has no pulse, and a press where the bar's glass was is the PAGE's: one
-    // mousedown, one click (a first cut only made the bar invisible, and its glass went on taking
-    // presses that showed nothing: the code review of 2026-11-28). With the focus back all of it
-    // shows again, and the glass takes its presses again. (The stand-in is as the vault item's
+    // A WINDOW BESIDE THE ONE WITH THE FOCUS SHOWS NO BAR (the owner, 2026-11-28: "the rest of the
+    // bar is also not useful unless window is focused"): there the strip, the reload button, the
+    // frosted piece and the sparkle that stands in it have NO BOX (another item measures the strip
+    // to keep a row clear of it), the sparkle has no pulse, and a press where the bar's glass was
+    // is the PAGE's: one mousedown, one click (a first cut only made the bar invisible, and its
+    // glass went on taking presses that showed nothing: the code review of 2026-11-28). With the
+    // focus back all of it shows again, and the glass takes its presses again. WHEN THE BAR GOES:
+    // only where another window of the app says that it got the focus (the switch between two
+    // windows side by side), at once. A window that loses the focus to anything else keeps its
+    // bar (the owner's choice, 2026-11-28, of the bar that went at the blur and "flickers into
+    // view (looks like it goes show->hide->show->hide->show) when switching back to workspace with
+    // app windows": a recording in their two windows showed that the page of a window on a
+    // workspace that is away runs on, and that what it draws there is first seen at the return;
+    // "it is totally fine to keep the toolbar on"). So a loss of the focus moves nothing, a
+    // second and more on either, and the glass goes on taking its presses. The one other case:
+    // the app says the window is not in use while the system's focus is with it (a phone's or a
+    // tablet's windows side by side). (The stand-in is as
+    // the vault item's
     // sparkle for this: displayed by a rule of a stylesheet, not by its own style attribute, and
     // pulsing as while an agent answers; the presses go to a cover of the test's own, under the
     // bar, as the presses outside the glass above do)
@@ -1572,6 +1582,26 @@ test('navigation arrows light green or dim live, stay in place on desktop with f
       await page.mouse.click(gapX, gapY)
       return readWatch(page)
     }
+    // another window of the app says that it got the focus
+    const sibling = () =>
+      page.evaluate(() => {
+        const channel = new BroadcastChannel('mindpage_key_buttons_focus')
+        channel.postMessage({ focus: true })
+        channel.close()
+      })
+    // what this window says on that channel when it gets the focus (null: nothing within a second)
+    const saidAtFocus = () =>
+      page.evaluate(
+        () =>
+          new Promise<unknown>(done => {
+            const channel = new BroadcastChannel('mindpage_key_buttons_focus')
+            const end = (heard: unknown) => (channel.close(), done(heard))
+            channel.onmessage = e => end(e.data)
+            setTimeout(() => end(null), 1000)
+            delete (document as unknown as { hasFocus?: unknown }).hasFocus
+            window.dispatchEvent(new Event('focus'))
+          })
+      )
     await page.evaluate(() => {
       const style = Object.assign(document.createElement('style'), { id: 'e2e-away-pulse', textContent: '.vault-sparkle { display: flex } @keyframes vault-sparkle-pulse { 50% { opacity: 0.3 } } .vault-sparkle.answering > svg { animation: vault-sparkle-pulse 1.2s steps(6) infinite }' })
       document.head.appendChild(style)
@@ -1586,14 +1616,30 @@ test('navigation arrows light green or dim live, stay in place on desktop with f
     const SHOWN = { away: false, focused: true, boxes: [true, true, true, true], pulse: 'vault-sparkle-pulse' }
     expect(await awayLook(), 'with the focus the bar and the sparkle have their boxes, and the sparkle pulses').toEqual(SHOWN)
     expect(await gapPress(), 'with the focus a press in the glass between two groups is the glass\'s').toEqual({ underPage: true, mousedown: 0, click: 0 })
+    const AWAY = { away: true, focused: false, boxes: [false, false, false, false], pulse: 'none' }
     await leave(true)
-    await expect
-      .poll(awayLook, { message: 'in a window without the focus no piece of the bar has a box, nor the sparkle, which has no pulse' })
-      .toEqual({ away: true, focused: false, boxes: [false, false, false, false], pulse: 'none' })
-    expect(await gapPress(), 'there a press where the glass was is the page\'s: one mousedown, one click').toEqual({ underPage: true, mousedown: 1, click: 1 })
+    await page.waitForTimeout(1300)
+    expect(await awayLook(), 'the focus lost to anything else, 1.3 s on: the bar is still there').toEqual({ ...SHOWN, focused: false })
+    expect(await gapPress(), 'and its glass takes a press as it shows').toEqual({ underPage: true, mousedown: 0, click: 0 })
+    // a phone or a tablet: windows side by side all keep the system's focus, and the app alone says
+    // which is in use. Here: the app was told of the loss above, and now the system's focus reads
+    // as kept (no word of another window has come so far)
+    await page.evaluate(() => delete (document as unknown as { hasFocus?: unknown }).hasFocus)
+    await expect.poll(awayLook, { message: 'the app says the window is not in use while the system\'s focus is with it: no piece of the bar has a box, nor the sparkle, which has no pulse' }).toEqual(AWAY)
     await leave(false)
+    await expect.poll(awayLook, { message: 'and it shows again once the app says otherwise' }).toEqual(SHOWN)
+    await leave(true)
+    await sibling()
+    await expect.poll(awayLook, { message: 'another window of the app got the focus: the bar goes' }).toEqual(AWAY)
+    expect(await gapPress(), 'there a press where the glass was is the page\'s: one mousedown, one click').toEqual({ underPage: true, mousedown: 1, click: 1 })
+    expect(await saidAtFocus(), 'a window that gets the focus says so to the app\'s other windows').toEqual({ focus: true })
     await expect.poll(awayLook, { message: 'with the focus back all of it shows again' }).toEqual(SHOWN)
     expect(await gapPress(), 'and the glass takes its presses again').toEqual({ underPage: true, mousedown: 0, click: 0 })
+    await sibling()
+    await leave(true)
+    await expect.poll(awayLook, { message: 'the other window\'s word and this window\'s loss, one right after the other: the bar goes' }).toEqual(AWAY)
+    await leave(false)
+    await expect.poll(awayLook, { message: 'and with the focus back it shows again' }).toEqual(SHOWN)
     await page.evaluate(() => {
       document.getElementById('e2e-away-pulse')!.remove()
       document.getElementById('e2e-away-cover')!.remove()
