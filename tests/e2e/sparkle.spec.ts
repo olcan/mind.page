@@ -627,9 +627,9 @@ test('the watched mark is on the items an agent follows, and the menu says what 
   await fresh(page)
   await follows([{ ...RULE, tags: [TAG, KID] }])
   await expect.poll(marks, { timeout: POLL_MS }).toEqual(['#e2e_mark_a', '#e2e_mark_r', TAG])
-  expect(await lines()).toEqual([`watched: ${TAG}, ${KID} (3 items)`])
+  expect(await lines()).toEqual([`watching ${TAG}, ${KID} (3 items)`])
   // the sparkle's tooltip says it too, on a second line below who watches (the owner, 2026-11-18)
-  expect((await sparkle(page)).title).toBe(`${AGENT} is watching\nwatched: ${TAG}, ${KID} (3 items)`)
+  expect((await sparkle(page)).title).toBe(`${AGENT} is watching\nwatching ${TAG}, ${KID} (3 items)`)
   // the look, in the page: the plain item is shown alone and unmarked; the tag's own item is marked
   const look = (label: string, part: string) =>
     page.evaluate(([label, part]) => {
@@ -700,7 +700,7 @@ test('the watched mark is on the items an agent follows, and the menu says what 
   await expect(page.locator(`#textarea-${id}`)).toBeHidden()
   await expect.poll(marks, { timeout: POLL_MS }).toEqual(['#e2e_mark_a', '#e2e_mark_p', '#e2e_mark_r', TAG])
   expect(await look('#e2e_mark_p', NUMBER)).toEqual([SPARKLE, '15px', 'none'])
-  expect(await lines()).toEqual([`watched: ${TAG}, ${KID} (4 items)`])
+  expect(await lines()).toEqual([`watching ${TAG}, ${KID} (4 items)`])
   const by_number = await drawn('#e2e_mark_p', NUMBER)
   await edit(id)
   expect(await look('#e2e_mark_p', '.edit-menu')).toEqual(['""', '23px', SPARKLE])
@@ -727,8 +727,8 @@ test('the watched mark is on the items an agent follows, and the menu says what 
   await follows([{ ...RULE, tags: [TAG] }, { ...RULE, watch: 'sweep', all: true }])
   await expect.poll(marks, { timeout: POLL_MS }).toEqual(['#e2e_mark_a', '#e2e_mark_p', TAG])
   expect(await sheet()).toMatch(FIXED)
-  await expect.poll(async () => (await sparkle(page)).title, { timeout: POLL_MS }).toBe(`${AGENT} is watching\nwatched: ${TAG} · all items`)
-  expect(await lines()).toEqual([`watched: ${TAG}`, 'watched: all items'])
+  await expect.poll(async () => (await sparkle(page)).title, { timeout: POLL_MS }).toBe(`${AGENT} is watching\nwatching ${TAG} · all items`)
+  expect(await lines()).toEqual([`watching ${TAG}`, 'watching all items'])
   expect(await drawn('#e2e_mark_p', NUMBER), 'by the number, every computed property as under the rule that named the item').toBe(by_number)
   await edit(id)
   expect(await drawn('#e2e_mark_p', '.edit-menu'), 'and in the edit menu').toBe(in_editor)
@@ -800,7 +800,7 @@ test('the watched mark is on the items an agent follows, and the menu says what 
   await follows([{ ...RULE, tags: [TAG] }])
   await looked(1)
   const [counted, took] = await lines()
-  expect([counted, /^marking took (\d+) ms$/.test(took) && Number(took.match(/\d+/)![0]) >= 80], took).toEqual([`watched: ${TAG} (3 items)`, true])
+  expect([counted, /^marking took (\d+) ms$/.test(took) && Number(took.match(/\d+/)![0]) >= 80], took).toEqual([`watching ${TAG} (3 items)`, true])
   expect(warnings.length, warnings.join(' | ')).toBe(1)
   expect(warnings[0]).toMatch(/^vault: marking the watched items took \d+ ms \(3 items marked, 1 rule\)$/)
   await page.evaluate(() => {
@@ -809,7 +809,7 @@ test('the watched mark is on the items an agent follows, and the menu says what 
   })
   await follows([{ ...RULE, tags: [TAG, KID] }])
   await looked(2)
-  expect(await lines()).toEqual([`watched: ${TAG}, ${KID} (4 items)`])
+  expect(await lines()).toEqual([`watching ${TAG}, ${KID} (4 items)`])
   expect(warnings.length, 'no second warning').toBe(1)
 
   // (g) the two marks together. A runnable item that carries the tag, in a narrow window, where
@@ -1409,7 +1409,7 @@ test('on a phone the menu says what the tooltips say, and a held finger selects 
   const OTHER = 'gpt-6-astra-ultra'
   const follows = (rules: Record<string, any>[], more: Record<string, any> = {}) => watched(phone, { name: AGENT, took: TOOK, state: 'watching', tab: true, follows: rules, ...more })
   const WATCHING = `${AGENT} is watching`
-  const LINE = `watched: ${TAG} (2 items)`
+  const LINE = `watching ${TAG} (2 items)`
   const DETAILS = `${AGENT} follows ${TAG} since ${since}`
   const ENTRIES = [['stop', 'Stop Watching', ''], ['close', 'Close Agent Session', '']]
   await fresh(phone)
@@ -1527,8 +1527,8 @@ test('on a phone the menu says what the tooltips say, and a held finger selects 
   const oneId = await savedId(phone, ONE)
   const THREE = [{ ...RULE, tags: [TAG] }, { ...RULE, watch: 'phones', labels: [`${TAG}*`] }, { watch: 'one', name: OTHER, since: SINCE, ids: [oneId] }]
   await follows(THREE)
-  const LINES = [LINE, `watched: ${TAG}* (2 items)`, `watched: ${ONE}`]
-  await expect.poll(async () => (await sparkle(phone)).title, { timeout: POLL_MS }).toBe(`${WATCHING}\nwatched: ${LINES.map(line => line.slice('watched: '.length)).join(' · ')}`)
+  const LINES = [LINE, `watching ${TAG}* (2 items)`, `watching ${ONE}`]
+  await expect.poll(async () => (await sparkle(phone)).title, { timeout: POLL_MS }).toBe(`${WATCHING}\nwatching ${LINES.map(line => line.slice('watching '.length)).join(' · ')}`)
   await tapSparkle()
   const THREE_WATCHES = [
     ...ENTRIES,
@@ -2550,14 +2550,14 @@ test('the sparkle shows the wake delay, offers Poke, sends the poke command, and
   const RULE = { watch: 'poke_watch', name: AGENT, since: new Date().toISOString(), tags: [TAG] }
   await fresh(page)
   await watched(page, { name: AGENT, took: TOOK, state: 'watching', follows: [RULE] })
-  await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`${AGENT} is watching\nwatched: ${TAG} (0 items)`))
+  await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`${AGENT} is watching\nwatching ${TAG} (0 items)`))
   await page.locator(NODE).click()
   expect(await entries(page), 'no Poke entry without a delay').toEqual(['Stop Watching'])
   await page.keyboard.press('Escape')
 
   // rule with 120s delay: title shows "(2m delay)", watched tooltip carries it, menu offers Poke
   await watched(page, { name: AGENT, took: TOOK, state: 'watching', follows: [{ ...RULE, delay: 120 }] })
-  await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`${AGENT} is watching (2m delay)\nwatched: ${TAG} (0 items)`))
+  await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`${AGENT} is watching (2m delay)\nwatching ${TAG} (0 items)`))
   await page.locator(NODE).click()
   expect(await entries(page)).toEqual(['Poke', 'Stop Watching'])
   const rowTitle = await page.locator('[data-vault-sparkle="menu"] > div').first().getAttribute('title')
@@ -2575,7 +2575,7 @@ test('the sparkle shows the wake delay, offers Poke, sends the poke command, and
   })
   expect(await page.evaluate(() => Boolean((window as any).__pokeOriginalModal))).toBe(true)
   expect(await page.evaluate(() => (window as any)._modal_visible((window as any).__pokeOriginalModal))).toBe(true)
-  await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`Poking ${AGENT}\nwatched: ${TAG} (0 items)`, { answering: true }))
+  await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`Poking ${AGENT}\nwatching ${TAG} (0 items)`, { answering: true }))
   const poke = await sent('poke')
   expect(poke.wrapper.item.name).toBe(AGENT)
   expect(poke.wrapper.item.seen).toBe(seen)
@@ -2592,7 +2592,7 @@ test('the sparkle shows the wake delay, offers Poke, sends the poke command, and
   await watched(page, { name: AGENT, took: TOOK, state: 'watching', follows: [{ ...RULE, delay: 3 }], poke: { id: pokeId, written: true, taken: true, by: AGENT } })
   await expect(page.locator('.modal')).toContainText(`${AGENT} took the poke (last reported delay 3s).`)
   expect(await page.evaluate(() => (window as any)._modal_visible((window as any).__pokeOriginalModal))).toBe(true)
-  await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`${AGENT} is watching (3s delay)\nwatched: ${TAG} (0 items)`))
+  await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`${AGENT} is watching (3s delay)\nwatching ${TAG} (0 items)`))
   await page.locator('.modal .button.confirm', { hasText: 'OK' }).click()
   await expect.poll(() => page.evaluate(() => (window as any)._modal_visible((window as any).__pokeOriginalModal)), { timeout: POLL_MS }).toBe(false)
 
@@ -2606,7 +2606,7 @@ test('the sparkle shows the wake delay, offers Poke, sends the poke command, and
   await page.locator('.modal .button.confirm', { hasText: 'OK' }).click()
   await expect.poll(() => page.evaluate(() => (window as any)._modal_visible()), { timeout: POLL_MS }).toBe(false)
   await watched(page, { name: AGENT, took: TOOK, state: 'watching', follows: [{ ...RULE, delay: 3 }], poke: { id: poke2Id, written: true, taken: true, by: AGENT } })
-  await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`${AGENT} is watching (3s delay)\nwatched: ${TAG} (0 items)`))
+  await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`${AGENT} is watching (3s delay)\nwatching ${TAG} (0 items)`))
   expect(await page.evaluate(() => (window as any)._modal_visible())).toBe(false)
 
   await watched(page, { name: AGENT, took: TOOK, state: 'watching' })
