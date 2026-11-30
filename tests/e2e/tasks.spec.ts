@@ -8147,12 +8147,191 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
       bg: GREEN_TINT,
       radii: ROUND_ALL,
     })
-    // Re-link from A before step 8 closes B
+    // Re-link from A before step 7d and step 8
     await a.bringToFront()
     await unfocus(a)
     await a.keyboard.press('w')
-    await expect.poll(() => isOn(a), { message: 're-link A before closing B', timeout: 5_000 }).toBe(true)
+    await expect.poll(() => isOn(a), { message: 're-link A before step 7d', timeout: 5_000 }).toBe(true)
     await expect.poll(() => windowButton(b), { timeout: 5_000 }).toEqual(LIT_BTN)
+
+    // 7d. History in the showing window for linked asks, its negatives, and the asking window's row fallback:
+    //     row A then row B selected in list window A -> Back in showing window B returns to A, Forward to B,
+    //     each entry final; list window A's own history stays as before; selecting row B again (already shown)
+    //     adds no step; a bare timer select and a timer select through `_carry_channel_input` in B add no step
+    //     and keep Forward; a non-user ask from a timer in A (`user: false`) adds no step and keeps Forward;
+    //     an unasked selection from B writes nothing to A's history; and a row ask whose peer is silent falls
+    //     back in A as a final user step after SEND_ACK_MS
+    await userSet(a, '#todo')
+    await expect.poll(() => boxNow(a), { timeout: 5_000 }).toBe('#todo')
+    await asUser(b, n => void (window._item(n, true) as any)?.select(), names[10]!)
+    await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe(names[10])
+    await expect.poll(() => historyHead(b), { timeout: 5_000 }).toMatchObject({ editorText: names[10], final: true })
+    await a.bringToFront()
+    await resetScroll(a, headerTop)
+    const histA0 = await historyHead(a)
+    const histB0 = await historyHead(b)
+    const rowA = names[1]!
+    const rowB = names[2]!
+    await pointerClickRow(a, rowA)
+    await expect.poll(() => boxNow(b), { message: 'showing window B opens row A from list click', timeout: 5_000 }).toBe(rowA)
+    await pointerClickRow(a, rowB)
+    await expect.poll(() => boxNow(b), { message: 'showing window B opens row B from list click', timeout: 5_000 }).toBe(rowB)
+    await b.goBack()
+    await expect.poll(() => boxNow(b), { message: 'Back in showing window returns to row A', timeout: 5_000 }).toBe(rowA)
+    expect(await historyHead(b), 'row A is a final history step in showing window').toEqual({
+      index: histB0.index + 1,
+      editorText: rowA,
+      final: true,
+    })
+    await b.goForward()
+    await expect.poll(() => boxNow(b), { message: 'Forward in showing window returns to row B', timeout: 5_000 }).toBe(rowB)
+    expect(await historyHead(b), 'row B is a final history step in showing window').toEqual({
+      index: histB0.index + 2,
+      editorText: rowB,
+      final: true,
+    })
+    expect(await historyHead(a), 'list window history stays untouched by row clicks sent to B').toEqual(histA0)
+
+    // Selecting the row whose item is shown already adds no step (wait for matching `took` acknowledgement)
+    const histBBeforeSame = await historyHead(b)
+    await a.evaluate(() => {
+      const w = window as any
+      const ch = w._todoer_windows.channel
+      const origPost = ch.postMessage.bind(ch)
+      const origOnMsg = ch.onmessage
+      w.__ow_same_ask_n = null
+      w.__ow_same_took_n = null
+      w.__ow_same_restore = () => {
+        ch.postMessage = origPost
+        ch.onmessage = origOnMsg
+      }
+      ch.postMessage = (msg: any) => {
+        if (msg?.type == 'selected' && msg?.n) w.__ow_same_ask_n = msg.n
+        return origPost(msg)
+      }
+      ch.onmessage = (ev: any) => {
+        if (ev?.data?.type == 'took' && ev?.data?.n === w.__ow_same_ask_n) w.__ow_same_took_n = ev.data.n
+        return origOnMsg?.(ev)
+      }
+    })
+    await pointerClickRow(a, rowB)
+    await expect
+      .poll(
+        () => a.evaluate(() => { const w = window as any; return !!w.__ow_same_ask_n && w.__ow_same_took_n === w.__ow_same_ask_n }),
+        { message: 're-selecting already-shown row received matching took acknowledgement', timeout: 5_000 },
+      )
+      .toBe(true)
+    await a.evaluate(() => (window as any).__ow_same_restore?.())
+    expect(await historyHead(b), 'selecting already-shown row adds no history step in showing window').toEqual(histBBeforeSame)
+    expect(await historyHead(a), 'selecting already-shown row leaves list window history untouched').toEqual(histA0)
+
+    // Negatives in showing window B (with rowB ahead in Forward so any stray push would also prune it):
+    await b.goBack()
+    await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe(rowA)
+    const histBBeforeNeg = await historyHead(b)
+    // (i) Bare timer select in B adds no step
+    await b.evaluate(
+      n => new Promise<void>(r => setTimeout(() => { (window._item(n, true) as any)?.select(); r() }, 0)),
+      names[11]!,
+    )
+    await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe(names[11])
+    expect(await historyHead(b), 'bare timer select in showing window adds no step and keeps final').toEqual({
+      index: histBBeforeNeg.index,
+      editorText: names[11],
+      final: true,
+    })
+    // (ii) Timer select calling `_carry_channel_input` outside a BroadcastChannel message adds no step
+    await b.evaluate(
+      n =>
+        new Promise<void>(r =>
+          setTimeout(() => {
+            ;(window as any)._carry_channel_input(() => (window._item(n, true) as any)?.select())()
+            r()
+          }, 0),
+        ),
+      names[12]!,
+    )
+    await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe(names[12])
+    expect(await historyHead(b), 'timer select through _carry_channel_input adds no step and keeps final').toEqual({
+      index: histBBeforeNeg.index,
+      editorText: names[12],
+      final: true,
+    })
+    // (iii) Ask made from a timer in A (not within user input) reports `user: false` and adds no step in B
+    const nonUserFlag = await a.evaluate(
+      n =>
+        new Promise<boolean | undefined>(resolve => {
+          const ch = (window as any)._todoer_windows.channel
+          const orig = ch.postMessage.bind(ch)
+          let saw: boolean | undefined
+          ch.postMessage = (msg: any) => {
+            if (msg?.type == 'selected' && msg?.n) saw = msg.user
+            return orig(msg)
+          }
+          setTimeout(() => {
+            void (window as any)._todoer_windows.show(n)
+            ch.postMessage = orig
+            resolve(saw)
+          }, 0)
+        }),
+      names[13]!,
+    )
+    await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe(names[13])
+    expect(
+      { user: nonUserFlag, head: await historyHead(b) },
+      'non-user ask from asking window carries user: false and adds no step in showing window',
+    ).toEqual({
+      user: false,
+      head: {
+        index: histBBeforeNeg.index,
+        editorText: names[13],
+        final: true,
+      },
+    })
+    await b.goForward()
+    await expect.poll(() => boxNow(b), { message: 'Forward entry survived timer selects and non-user ask', timeout: 5_000 }).toBe(rowB)
+
+    // (iv) Unasked selection from target window B moves list window A's mark and writes nothing to A's history
+    const histABeforeUnasked = await historyHead(a)
+    const histLenABeforeUnasked = await a.evaluate(() => history.length)
+    await asUser(b, n => void (window._item(n, true) as any)?.select(), names[5]!)
+    await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe(names[5])
+    await expect.poll(() => selectedRowName(a), { message: 'unasked selection moves list window A mark', timeout: 5_000 }).toBe(names[5])
+    expect(await historyHead(a), 'unasked selection leaves list window history head untouched').toEqual(histABeforeUnasked)
+    expect(await a.evaluate(() => history.length), 'unasked selection adds no entry to list window history').toBe(histLenABeforeUnasked)
+    expect(await boxNow(a), 'unasked selection keeps #todo in list window box').toBe('#todo')
+
+    // (v) Row ask fallback when showing window is silent: asking window opens the row locally as a final step
+    await b.evaluate(() => {
+      const ch = (window as any)._todoer_windows.channel
+      ;(window as any).__ow_orig_ch = { onmessage: ch.onmessage, postMessage: ch.postMessage.bind(ch) }
+      ch.onmessage = null
+      ch.postMessage = () => {}
+    })
+    await a.bringToFront()
+    await resetScroll(a, headerTop)
+    const histABeforeFallback = await historyHead(a)
+    await pointerClickRow(a, names[4]!)
+    await expect.poll(() => boxNow(a), { message: 'silent peer: row ask fallback opens item locally in A', timeout: 8_000 }).toBe(names[4])
+    expect(await historyHead(a), 'row ask fallback pushes a final step in asking window').toEqual({
+      index: histABeforeFallback.index + 1,
+      editorText: names[4],
+      final: true,
+    })
+    await a.goBack()
+    await expect.poll(() => boxNow(a), { message: 'Back after row ask fallback returns A to #todo', timeout: 5_000 }).toBe('#todo')
+    expect((await historyHead(a)).index, 'Back restores _history_index before row ask fallback').toBe(histABeforeFallback.index)
+    await a.goForward()
+    await expect.poll(() => boxNow(a), { message: 'Forward after row ask fallback returns A to item', timeout: 5_000 }).toBe(names[4])
+    await b.evaluate(() => {
+      const w = window as any
+      const ch = w._todoer_windows.channel
+      ch.onmessage = w.__ow_orig_ch.onmessage
+      ch.postMessage = w.__ow_orig_ch.postMessage
+      w._todoer_windows.say('hello')
+    })
+    await expect.poll(() => peers(a), { message: 'A rediscovers B before step 8', timeout: 5_000 }).toBe(1)
+    expect(await isOn(a), 'pre-existing link stays on after row ask fallback').toBe(true)
 
     // 8. Close B: selection shown in A after all; button stays whole-lit while on; timestamp survives reload; w turns off & hides button
     await allSaved(a)
@@ -8212,8 +8391,8 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
 // non-selected window untouched; targeted row Shift+click links if needed, switches caller to the
 // todo list (even for the caller's own target), and shows the item in the other window; non-single
 // tags (missing, ambiguous, search, and the log tag though one item is labelled so) open as a
-// search query in the other window (linking if needed, keeping caller query & scroll, replacing
-// B's history entry in place like an asked item); Shift+click on an unnamed item's number opens
+// search query in the other window (linking if needed, keeping caller query & scroll, pushing
+// a final history step in B like an asked item); Shift+click on an unnamed item's number opens
 // it by id reference in the other window (linking if needed, keeping caller query & scroll,
 // surviving a later Item mount), while plain clicks on numbers stay untouched by the todoer;
 // plain/other-modifier clicks and tags inside an open editor stay regular clicks; and a silent
@@ -8432,12 +8611,16 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
     await expect.poll(() => windowButton(b), { message: 'B link button turns cyan', timeout: 5_000 }).toEqual(LIT_BTN)
     await expect.poll(() => boxNow(b), { message: 'B opens #sc_one', timeout: 5_000 }).toBe('#sc_one')
     expect(
-      await b.evaluate(() => [(window as any)._history_index ?? 0, history.length, history.state?.editorText ?? null]),
-      'asked item take replaces B history entry in place with #sc_one',
-    ).toEqual([...histBeforeItemB, '#sc_one'])
+      await b.evaluate(() => [(window as any)._history_index ?? 0, history.length, history.state?.editorText ?? null, !!history.state?.final]),
+      'asked item take pushes a final step in B with #sc_one',
+    ).toEqual([histBeforeItemB[0] + 1, histBeforeItemB[1] + 1, '#sc_one', true])
     await a.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
     expect(await boxNow(a), 'A keeps its query on tag Shift+click').toBe('#sc_hub')
     expect(Math.abs((await top(a)) - savedScroll), 'A keeps its scroll place on tag Shift+click').toBeLessThanOrEqual(2)
+    await b.goBack()
+    await expect.poll(() => boxNow(b), { message: 'Back in B after Shift+click item returns to #sc_three', timeout: 5_000 }).toBe('#sc_three')
+    await b.goForward()
+    await expect.poll(() => boxNow(b), { message: 'Forward in B returns to #sc_one', timeout: 5_000 }).toBe('#sc_one')
 
     // 2. Link made a moment before: Shift+click on #sc_two in A reuses link, B opens #sc_two, A keeps query & scroll;
     //    then Shift+click on #sc_four in non-holder B opens #sc_four in A keeping B on #sc_two
@@ -8577,7 +8760,7 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
     expect(await a.locator('.container.editing').count(), 'own-target row Shift+click does not open local editor').toBe(0)
 
     // 5. Tags that name no single item (missing, ambiguous, search) open in B as a search query,
-    //    linking A & B if unlinked, keeping A's query & scroll, and replacing B's history entry in place;
+    //    linking A & B if unlinked, keeping A's query & scroll, and pushing a final history step in B;
     //    so does the log tag, which the app never takes as an item's name: ONE item is labelled so
     //    here (window._item finds it), and B must show the tag's search, not that item
     await userSet(b, '#sc_three')
@@ -8589,7 +8772,9 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
     await expect.poll(() => windowButton(b), { timeout: 5_000 }).toEqual(PLAIN_BTN)
     const histBeforeQueryB = await b.evaluate(() => [(window as any)._history_index ?? 0, history.length])
     expect(await a.evaluate(() => !!window._item('#log', true)), 'one item is labelled with the log tag').toBe(true)
-    for (const nonSingle of ['#sc_missing', '#sc_dup', '#sc_search', '#log']) {
+    const nonSingleTags = ['#sc_missing', '#sc_dup', '#sc_search', '#log']
+    for (let i = 0; i < nonSingleTags.length; i++) {
+      const nonSingle = nonSingleTags[i]!
       const scrollNonSingle = await placeHub(a, headerTop)
       await clickMarkAt(a, nonSingle, ['Shift'])
       await expect.poll(() => boxNow(b), { message: `non-single tag ${nonSingle} opens as search in B`, timeout: 5_000 }).toBe(nonSingle)
@@ -8597,12 +8782,21 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
       await expect.poll(() => windowButton(a), { message: `non-single tag ${nonSingle} lights A link button`, timeout: 5_000 }).toEqual(LIT_BTN)
       await expect.poll(() => windowButton(b), { message: `non-single tag ${nonSingle} lights B link button`, timeout: 5_000 }).toEqual(LIT_BTN)
       expect(
-        await b.evaluate(() => [(window as any)._history_index ?? 0, history.length, history.state?.editorText ?? null]),
-        `non-single tag ${nonSingle} replaces B history entry in place with ${nonSingle}`,
-      ).toEqual([...histBeforeQueryB, nonSingle])
+        await b.evaluate(() => [(window as any)._history_index ?? 0, history.length, history.state?.editorText ?? null, !!history.state?.final]),
+        `non-single tag ${nonSingle} pushes a final history step in B with ${nonSingle}`,
+      ).toEqual([histBeforeQueryB[0] + i + 1, histBeforeQueryB[1] + i + 1, nonSingle, true])
       await a.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
       expect(await boxNow(a), `non-single tag ${nonSingle} keeps A on #sc_hub`).toBe('#sc_hub')
       expect(Math.abs((await top(a)) - scrollNonSingle), `non-single tag ${nonSingle} keeps A scroll`).toBeLessThanOrEqual(2)
+    }
+    // Back walks every Shift+clicked tag search in B back to #sc_three, and Forward walks forward again
+    for (const prev of ['#sc_search', '#sc_dup', '#sc_missing', '#sc_three']) {
+      await b.goBack()
+      await expect.poll(() => boxNow(b), { message: `Back in B walks tag searches to ${prev}`, timeout: 5_000 }).toBe(prev)
+    }
+    for (const next of nonSingleTags) {
+      await b.goForward()
+      await expect.poll(() => boxNow(b), { message: `Forward in B walks tag searches to ${next}`, timeout: 5_000 }).toBe(next)
     }
     await userSet(b, '#sc_three')
     await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe('#sc_three')
@@ -8852,12 +9046,16 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
     await expect.poll(() => windowButton(b), { message: 'B link button turns cyan on number Shift+click', timeout: 5_000 }).toEqual(LIT_BTN)
     await expect.poll(() => boxNow(b), { message: 'B shows unnamed item by its id reference', timeout: 5_000 }).toBe(`id:${unnamedSaved}`)
     expect(
-      await b.evaluate(() => [(window as any)._history_index ?? 0, history.length, history.state?.editorText ?? null]),
-      'asked item from number Shift+click replaces B history entry in place',
-    ).toEqual([...histBeforeNumB, `id:${unnamedSaved}`])
+      await b.evaluate(() => [(window as any)._history_index ?? 0, history.length, history.state?.editorText ?? null, !!history.state?.final]),
+      'asked item from number Shift+click pushes a final step in B',
+    ).toEqual([histBeforeNumB[0] + 1, histBeforeNumB[1] + 1, `id:${unnamedSaved}`, true])
     await a.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
     expect(await boxNow(a), 'A keeps #todo on number Shift+click').toBe('#todo')
     expect(Math.abs((await top(a)) - numScroll), 'A keeps its scroll on number Shift+click').toBeLessThanOrEqual(2)
+    await b.goBack()
+    await expect.poll(() => boxNow(b), { message: 'Back in B after number Shift+click returns to #sc_three', timeout: 5_000 }).toBe('#sc_three')
+    await b.goForward()
+    await expect.poll(() => boxNow(b), { message: 'Forward in B returns to unnamed item', timeout: 5_000 }).toBe(`id:${unnamedSaved}`)
     expect(await readItem(a, unnamedId), 'number Shift+click leaves item time and saves untouched in A').toMatchObject({
       time: unnamedBefore.time,
       savedTime: unnamedBefore.savedTime,
@@ -8869,6 +9067,7 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
     await userSet(b, '#sc_three')
     await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe('#sc_three')
     await a.bringToFront()
+    await placeTodoNumber(a, unnamedId)
     await clickNumber(a, unnamedId, false)
     await expect.poll(() => boxNow(a), { message: 'plain click on unselected number selects in A untouched by todoer', timeout: 5_000 }).toBe(`id:${unnamedSaved}`)
     await b.waitForTimeout(250)

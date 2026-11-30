@@ -1225,6 +1225,55 @@ test("Back after a reloaded page is initialized and before its launch fragment i
   expect(rearmed, "a scroll arms its history write again, once the keep has ended").toBe(true)
   await recorded()
   expect(await page.evaluate(() => [history.state.scrollPosition === document.body.scrollTop, history.state.editorText, history.state.final]), "the scroll's write, on the entry as it is now").toEqual([true, '#e2e_source', true])
+
+  // A LINKED SEARCH OVER A KEPT ENTRY KEEPS THE KEPT ENTRY'S POSITION (review 0 of linked_step_1129):
+  // reload on the final entry saved at `keptAt`, scroll the launch's temporary view to a different position,
+  // supersede the address with typing so the launch fragment finishes while `launchQueryKept` still holds in
+  // the debounce, and open a linked search through a real BroadcastChannel callback (`_carry_channel_input`).
+  // The departure position must NOT overwrite the kept entry with the temporary viewport
+  const keptAt = await page.evaluate(() => history.state.scrollPosition as number)
+  await gated('a seventh reload on the final entry for a linked search')
+  const tempY = Math.max(0, top - 250)
+  const [keptSaved, tempPos, keptArmed] = await page.evaluate(async y => {
+    const box = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+    box.focus({ preventScroll: true })
+    const heard = new Promise(resolve => document.body.addEventListener('scroll', () => setTimeout(resolve), { once: true }))
+    document.body.scrollTo(0, y)
+    await heard
+    return [history.state.scrollPosition as number, document.body.scrollTop, (window as any)._history_update_pending as boolean] as const
+  }, tempY)
+  expect([keptSaved, Math.abs(tempPos - keptAt) > 100, keptArmed], 'premise: kept entry holds its own position, far from the temporary viewport, with no write armed').toEqual([keptAt, true, false])
+  await page.evaluate(() => {
+    const w = window as any
+    const sendLinked = () => {
+      if (!w._launch_fragment_done) return void setTimeout(sendLinked)
+      w.__e2e_linked_before = [w._editor_change_pending, document.body.scrollTop, history.state.scrollPosition]
+      const name = 'e2e_linked_kept_' + Math.random()
+      const rx = new BroadcastChannel(name)
+      const tx = new BroadcastChannel(name)
+      rx.onmessage = () => {
+        rx.close()
+        tx.close()
+        w._carry_channel_input(() => {
+          w.MindBox.elem?.blur?.()
+          w.MindBox.set('#e2e_linked')
+        })()
+      }
+      tx.postMessage('#e2e_linked')
+    }
+    addEventListener('input', () => setTimeout(() => (w._release_launch_fragment(), setTimeout(sendLinked))), { once: true, capture: true })
+  })
+  await page.keyboard.insertText('e2e draft')
+  await expect.poll(stored, { message: 'linked search over kept entry pushes a final entry of its own', timeout: 10_000 }).toEqual([index + 2, '#e2e_linked', true])
+  expect(await page.evaluate(() => (window as any).__e2e_linked_before), 'premise: typing still debounced over the kept entry after launch release when the channel message arrived').toEqual([true, tempPos, keptAt])
+  expect(
+    await page.evaluate(i => (window as any)._history[i]?.scrollPosition, index + 1),
+    'the kept entry keeps its saved position rather than the temporary viewport'
+  ).toBe(keptAt)
+  await page.goBack()
+  await shows('#e2e_source', keptAt, 'Back from the linked search restores the kept entry at its saved position')
+  expect(await page.evaluate(() => history.state.scrollPosition), 'the restored kept entry still stores its saved position').toBe(keptAt)
+
   // (an entry ahead again, for what follows: a select of the user's, within a key press)
   await asUser(page, () => void (window._item('#e2e_target/sub') as any).select())
   await expect(mindbox(page)).toHaveValue('#e2e_target/sub')
@@ -2042,6 +2091,74 @@ test("while a stop's return is on its way an edit, a re-ranking and a due scroll
   const atLast = await page.evaluate(() => (window as any).__run((window as any).__due))
   expect(await page.evaluate(() => [history.state.index, history.state.scrollPosition]), 'due after the arrival: the same entry').toEqual([1, atLast])
   expect(atLast).not.toBe(atNew)
+
+  // (11) TWO LINKED SEARCHES DURING A HELD RETURN (review 0 of linked_step_1129): with entry A (`#e2e_target `)
+  // held, open linked search B (`#e2e_source`) at `posB0`, scroll B to `posB1` (before any scroll timer fires),
+  // then ask for A (`#e2e_target `) over a real BroadcastChannel before the return lands. Comparing against the
+  // held entry A would treat A as unchanged and leave B at `posB0`; deciding the departure write in `record`
+  // immediately before pushing A saves `posB1` on B so Back restores B at `posB1`
+  const linkedSearch = (tag: string) =>
+    page.evaluate(
+      tag =>
+        new Promise<void>(resolve => {
+          const name = 'e2e_linked_return_' + Math.random()
+          const rx = new BroadcastChannel(name)
+          const tx = new BroadcastChannel(name)
+          rx.onmessage = () => {
+            rx.close()
+            tx.close()
+            const w = window as any
+            w._carry_channel_input(() => {
+              w.MindBox.elem?.blur?.()
+              w.MindBox.set(tag)
+            })()
+            resolve()
+          }
+          tx.postMessage(tag)
+        }),
+      tag
+    )
+  const scrollNow = async (y: number) => {
+    await page.evaluate(y => {
+      const w = window as any
+      w.__scrolled = false
+      document.body.addEventListener('scroll', () => (w.__scrolled = true), { once: true })
+      document.body.scrollTo(0, y)
+    }, y)
+    await expect.poll(() => page.evaluate(target => (window as any).__scrolled && document.body.scrollTop === target, y), { message: `viewport reached ${y}` }).toBe(true)
+    return scrollTop(page)
+  }
+  await page.goBack()
+  await shown('#e2e_target ')
+  await expect.poll(() => page.evaluate(() => !(window as any)._popstate_scroll_pending), { message: 'Back to held entry A finished restoring scroll' }).toBe(true)
+  await page.evaluate(() => void ((window as any).__due.length = 0))
+  await page.goBack()
+  await held('Back onto the cleared position: the return held for linked searches')
+  const posB0 = await scrollNow(Math.max(0, base - 200))
+  await page.evaluate(() => void ((window as any).__due.length = 0))
+  await linkedSearch('#e2e_source')
+  await expect(mindbox(page)).toHaveValue('#e2e_source')
+  const posB1 = await scrollNow(Math.max(0, base - 40))
+  expect(Math.abs(posB1 - posB0) > 100, 'premise: linked search B was scrolled far from its opening position').toBe(true)
+  await linkedSearch('#e2e_target ')
+  await expect(mindbox(page)).toHaveValue('#e2e_target ')
+  await page.evaluate(() => void ((window as any).__due.length = 0))
+  await release('go')
+  await arrived('nothing to go back to', 'the return arrives for the two linked searches')
+  expect(
+    await page.evaluate(() => [
+      history.state.index,
+      history.state.editorText,
+      history.state.final,
+      (window as any)._history[1]?.editorText,
+      (window as any)._history[1]?.final,
+      (window as any)._history[1]?.scrollPosition,
+    ]),
+    'replaying A -> B -> A records the scrolled departure position on B before pushing A'
+  ).toEqual([2, '#e2e_target ', true, '#e2e_source', true, posB1])
   await page.evaluate(() => (window as any).__timers())
+  await page.goBack()
+  await shows('#e2e_source', posB1, 'Back from the second linked search restores B at the position it was scrolled to during the held return')
+  expect(await page.evaluate(() => history.state.scrollPosition), 'restored linked search B holds posB1').toBe(posB1)
   expect(warnings).toEqual([])
 })

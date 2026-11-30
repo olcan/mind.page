@@ -158,6 +158,20 @@ export const INPUT_EVENTS = [
 export type InputLike = { isTrusted?: boolean; type?: string; eventPhase?: number } | null | undefined
 export const inputActive = (e: InputLike): boolean => !!e && e.isTrusted === true && INPUT_EVENTS.includes(e.type ?? '') && e.eventPhase !== 0
 
+// A RELAYED CHANNEL MESSAGE (index.svelte's carryChannelInput): a trusted `message` event of a
+// BroadcastChannel, for as long as its dispatch lasts. `eventPhase` is 2 (AT_TARGET) during dispatch and
+// 0 (NONE) before and after, so an event kept past dispatch is not active, and a script's dispatchEvent is
+// untrusted. Unlike INPUT_EVENTS, this does NOT enter userInput() on its own: it only gates the explicit
+// carry seam for cooperating cross-window item code
+export type ChannelMessageLike = { isTrusted?: boolean; type?: string; eventPhase?: number; target?: unknown } | null | undefined
+export const channelMessageActive = (e: ChannelMessageLike): boolean =>
+  !!e &&
+  e.isTrusted === true &&
+  e.type === 'message' &&
+  e.eventPhase === 2 &&
+  typeof BroadcastChannel == 'function' &&
+  e.target instanceof BroadcastChannel
+
 // HOW A VIEW IS WRITTEN (index.svelte's record in onEditorChange asks; the owner, 2026-11-19: "changes that are
 // not triggered by a user action should not add new steps"). What is asked, when the view differs from the entry
 // the browser is on (its query or its order) or a native fragment's position awaits its entry:

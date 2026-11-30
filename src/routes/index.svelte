@@ -3129,10 +3129,26 @@
   // message (`notificationClickActive`), a trusted `message` event establishes browser delivery, NOT proof of
   // a physical click (the worker's IndexedDB store shares the origin with page code, and this check inspects
   // target and message type rather than the sending worker): treat it as an application history convention
-  // among cooperating code; browser focus and `openWindow` still enforce their own activation rules. The rows
-  // ran in Chromium alone
+  // among cooperating code; browser focus and `openWindow` still enforce their own activation rules.
+  // For a linked window's BroadcastChannel ask (`carryChannelInput`, exposed as `window._carry_channel_input`;
+  // asking windows read `window._user_input()`): `channelMessageActive(window.event)` establishes ONLY that
+  // this window is synchronously handling a trusted `message` event of some `BroadcastChannel` (`eventPhase`
+  // is 2 during dispatch and reset to 0 afterwards, so independent timers, snapshots, scheduled hooks and
+  // synthetic `dispatchEvent` calls capture `false`, whereas a synchronous callback invoked during a real
+  // channel listener can still capture its event), and does NOT enter `userInput()` on its own (unasked marks,
+  // heartbeats and non-partner or non-user asks stay passive unless item code explicitly opens through the
+  // seam). It does NOT prove a physical click in the sending window (same-origin code in another tab can post
+  // any payload, and the sender self-reports `user` via `window._user_input()`), nor which channel or partner
+  // sent it (the item validates partner, account, deadline and `user === true`), nor that a captured wrapper is
+  // invoked only once (a deliberately retained wrapper can be reused; one capture for the one delayed open,
+  // such as `_send_take`'s 2 s wait, is a convention of use, as with `window._carry_input`). Treat it as the
+  // same application history convention among cooperating code. A query change made inside a carried channel
+  // call (`channelStepCarried`, e.g. `MindBox.set` for a relayed tag search) is forced and finalized like
+  // `selectItem` when the query differs from the current entry's, recording an eligible departure scroll
+  // position immediately before the push. The rows ran in Chromium alone
   let inputEvents: Event[] = []
   let inputCarried = false
+  let channelStepCarried = false
   const notificationClickActive = (e: Event | null | undefined): boolean =>
     !!e &&
     e.isTrusted === true &&
@@ -3156,6 +3172,21 @@
       }
     }
   }
+  const carryChannelInput = <A extends unknown[], R>(f: (...args: A) => R) => {
+    const carried = channelMessageActive(window.event)
+    return (...args: A): R => {
+      const outer = inputCarried
+      const outerStep = channelStepCarried
+      inputCarried = carried
+      channelStepCarried = carried
+      try {
+        return f(...args)
+      } finally {
+        inputCarried = outer
+        channelStepCarried = outerStep
+      }
+    }
+  }
   if (isClient) {
     for (const type of INPUT_EVENTS)
       window.addEventListener(type, e => void (eventInputActive(e) && (inputEvents = [...inputEvents.filter(eventInputActive), e])), { capture: true })
@@ -3173,7 +3204,9 @@
     for (const type of ['keydown', 'pointerdown', 'mousedown']) window.addEventListener(type, () => void (toggleResized = false), { capture: true }) // (see toggleResized)
     // reader's own scroll input (wheel, touchmove; scroll keys in onMount and app key scrolls in onKeyDown)
     for (const type of ['wheel', 'touchmove']) window.addEventListener(type, noteReaderScroll, { capture: true, passive: true })
+    window['_user_input'] = userInput
     window['_carry_input'] = carryInput
+    window['_carry_channel_input'] = carryChannelInput
   }
   // THE LAUNCH'S QUERY (reviews 0 and 1 of phantom_steps, blocker 3): a non-empty address has its query applied
   // after the welcome and the frames that follow initialization, and the page shows its first view until then
@@ -4055,6 +4088,17 @@
     // whether the view is asked for within the user's input, or applies a change of theirs that the debounce
     // held (see userInput)
     const input = userInput() || typedInput
+    const channelStep = channelStepCarried
+    // for a relayed query change (e.g. a Shift+clicked tag search via MindBox.set inside carryChannelInput),
+    // capture the departed view's live scroll position WHILE the previous view's launch-keep and traversal
+    // guards still apply (before `launchQueryKept` clears below, and leaving `selectItem`'s own write single
+    // via `!forceNewStateOnEditorChange`). `record` writes it onto the entry actually being left immediately
+    // before pushing a differing linked query, so both a kept entry across reload and a view queued in
+    // `stopWork` during a pending return preserve the right scroll position (review 0 of linked_step_1129)
+    const channelDepartureScroll =
+      channelStep && !forceNewStateOnEditorChange && !replaceStateOnEditorChange && !launchStateOnEditorChange && !launchKeeps() && headerScrolled && !popStateScrollPending
+        ? document.body.scrollTop
+        : undefined
     // a launch's keep of its entry ends HERE, where the query that replaces the address's is APPLIED (accepted
     // as the page's view), and not at the user's input: a typed query waits in the debounce, and until one is
     // applied the entry holds what it held, its position included (review 2 of phantom_steps). The query applied
@@ -4069,6 +4113,7 @@
       // the view as it is now, and how it asks to be written (a tag click and the like force a new entry)
       const text = editorText
       const force = forceNewStateOnEditorChange
+      const final = finalizeStateOnEditorChange
       const replace = replaceStateOnEditorChange
       const launch = launchStateOnEditorChange
       // whether a traversal's restore has yet to scroll (onPopState): until it does the viewport is the
@@ -4089,7 +4134,7 @@
         // top, far above the MindBox (the owner, 2026-11-17). an entry without a position restores to the
         // header (onPopState)
         scrollPosition: headerScrolled ? document.body.scrollTop : undefined,
-        final: finalizeStateOnEditorChange,
+        final,
         intro,
       })
       // THE DECISION IS MADE FROM THE ENTRY THE BROWSER IS ON WHEN THE WRITE IS MADE (`state`: the view kept
@@ -4136,10 +4181,15 @@
           // phantom_steps: recognized by run and index alone, the launch's entry under a shared label that a
           // timer had set took the user's re-ordering as a replacement, and Back could not restore the order)
           const same = text == shown?.editorText
+          const step = channelStep && !launch && !replace && !same
           const first = !launch && !positionUnknown && !!shown?.final && same && text === '' && !!launchView && shown?.run === launchView.run && shown?.index === launchView.index
-          const mode = writeMode({ user: input, launch, force, replace, same, final: !!shown?.final, first, unknown: positionUnknown, fragment: fragmentPosition })
+          const mode = writeMode({ user: input, launch, force: force || step, replace, same, final: !!shown?.final, first, unknown: positionUnknown, fragment: fragmentPosition })
           const next = state ?? view()
-          if (mode == 'push') pushState(next)
+          if (step) next.final = true
+          if (mode == 'push') {
+            if (step && channelDepartureScroll !== undefined && !historyOffEntry()) replaceState(updatedEntry(currentState(), { scrollPosition: channelDepartureScroll }))
+            pushState(next)
+          }
           else if (mode != 'none') {
             // a re-ranking written over the entry it is on (the same query), proposed while a traversal's
             // restore had yet to scroll: the position stays the one the entry holds, none included (it is
@@ -10007,7 +10057,7 @@
     stepRecentWalkBack,
     type RecentWalk,
   } from '../recent_descendant'
-  import { SessionEntries, decodedFragment, launchAnchor, launchIdentity, ownEntry, startupPlace, stopReturn, updatedEntry, INPUT_EVENTS, inputActive, launchQuery, writeMode } from '../history_entries'
+  import { SessionEntries, decodedFragment, launchAnchor, launchIdentity, ownEntry, startupPlace, stopReturn, updatedEntry, INPUT_EVENTS, inputActive, channelMessageActive, launchQuery, writeMode } from '../history_entries'
   import {
     NOTIFICATION_CLICK_TYPE,
     attachNotificationRelayHandshake,

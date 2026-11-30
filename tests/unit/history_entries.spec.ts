@@ -3,6 +3,7 @@ import { expect, test } from '@playwright/test'
 import {
   INPUT_EVENTS,
   SessionEntries,
+  channelMessageActive,
   decodedFragment,
   inputActive,
   launchAnchor,
@@ -328,4 +329,25 @@ test("the user's input is a trusted input event in dispatch: not one kept afterw
   expect(inputActive({ isTrusted: true, type: 'scroll', eventPhase: 2 }), "a scroll (a script's scroll makes one too)").toBe(false)
   expect(inputActive(undefined)).toBe(false)
   expect(INPUT_EVENTS, 'a native drag ends with dragend').toContain('dragend')
+})
+
+test('a relayed channel message is a trusted BroadcastChannel message in dispatch: not kept afterwards, not synthetic, not another target or type', () => {
+  const ch = new BroadcastChannel('history_entries_unit')
+  try {
+    expect(channelMessageActive({ isTrusted: true, type: 'message', eventPhase: 2, target: ch })).toBe(true)
+    expect(channelMessageActive({ isTrusted: true, type: 'message', eventPhase: 0, target: ch }), 'kept after its dispatch').toBe(false)
+    expect(channelMessageActive({ isTrusted: true, type: 'message', eventPhase: 1, target: ch }), 'not AT_TARGET').toBe(false)
+    expect(channelMessageActive({ isTrusted: true, type: 'message', eventPhase: 3, target: ch }), 'not AT_TARGET').toBe(false)
+    expect(channelMessageActive({ isTrusted: true, type: 'message', eventPhase: undefined, target: ch }), 'missing phase').toBe(false)
+    expect(channelMessageActive({ isTrusted: false, type: 'message', eventPhase: 2, target: ch }), 'dispatched by a script').toBe(false)
+    expect(channelMessageActive({ isTrusted: true, type: 'messageerror', eventPhase: 2, target: ch }), 'wrong event type').toBe(false)
+    expect(channelMessageActive({ isTrusted: true, type: 'click', eventPhase: 2, target: ch }), 'input event, not message').toBe(false)
+    expect(channelMessageActive({ isTrusted: true, type: 'message', eventPhase: 2, target: new EventTarget() }), 'another EventTarget').toBe(false)
+    expect(channelMessageActive({ isTrusted: true, type: 'message', eventPhase: 2, target: {} }), 'plain object target').toBe(false)
+    expect(channelMessageActive({ isTrusted: true, type: 'message', eventPhase: 2, target: null }), 'null target').toBe(false)
+    expect(channelMessageActive(null)).toBe(false)
+    expect(channelMessageActive(undefined)).toBe(false)
+  } finally {
+    ch.close()
+  }
 })
