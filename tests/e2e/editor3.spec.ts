@@ -1247,11 +1247,11 @@ test("Back after a reloaded page is initialized and before its launch fragment i
     const w = window as any
     const sendLinked = () => {
       if (!w._launch_fragment_done) return void setTimeout(sendLinked)
-      w.__e2e_linked_before = [w._editor_change_pending, document.body.scrollTop, history.state.scrollPosition]
       const name = 'e2e_linked_kept_' + Math.random()
       const rx = new BroadcastChannel(name)
       const tx = new BroadcastChannel(name)
       rx.onmessage = () => {
+        w.__e2e_linked_before = [w._editor_change_pending, document.body.scrollTop, history.state.scrollPosition]
         rx.close()
         tx.close()
         w._carry_channel_input(() => {

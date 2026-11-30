@@ -8869,10 +8869,46 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
     const link2 = a.locator(`${frameSel} code.tag-link[data-tag-link="#sc_two"]`)
     await expect(link1, 'frame tag link #sc_one visible').toBeVisible()
     await expect(link2, 'frame tag link #sc_two visible').toBeVisible()
+    const settledInViewport = async (locator: ReturnType<Page['locator']>, label: string) => {
+      type Box = { x: number; y: number; width: number; height: number }
+      let prev: Box | null = null
+      let settled: Box | null = null
+      await expect
+        .poll(
+          async () => {
+            const box = await locator.boundingBox()
+            const { iw, ih } = await a.evaluate(() => ({ iw: window.innerWidth, ih: window.innerHeight }))
+            const inView =
+              !!box &&
+              box.width > 0 &&
+              box.height > 0 &&
+              box.x >= 0 &&
+              box.x + box.width <= iw &&
+              box.y >= 0 &&
+              box.y + box.height <= ih
+            if (!inView) {
+              prev = null
+              return false
+            }
+            const same =
+              !!prev &&
+              box.x === prev.x &&
+              box.y === prev.y &&
+              box.width === prev.width &&
+              box.height === prev.height
+            prev = box
+            if (same) settled = box
+            return same
+          },
+          { message: `${label} stands in viewport and at rest`, timeout: 5_000 },
+        )
+        .toBe(true)
+      return settled!
+    }
     await a.evaluate(() => getSelection()!.removeAllRanges())
 
     // Drag across #sc_one with Shift held selects text and sends nothing to B
-    const l1Box = (await link1.boundingBox())!
+    const l1Box = await settledInViewport(link1, 'frame tag link #sc_one')
     await a.keyboard.down('Shift')
     await a.mouse.move(l1Box.x + 6, l1Box.y + l1Box.height / 2)
     await a.mouse.down()
@@ -8890,7 +8926,7 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
     // Shift+click on #sc_two while selection stands in the block leaves the browser's press native
     // (Item.svelte keeps mousedown native and blocks click when selection stood or stands):
     // Shift+click extends the standing Range into #sc_two and sends nothing to B
-    const l2Box = (await link2.boundingBox())!
+    const l2Box = await settledInViewport(link2, 'frame tag link #sc_two')
     await a.keyboard.down('Shift')
     await a.mouse.click(l2Box.x + l2Box.width / 2, l2Box.y + l2Box.height / 2)
     await a.keyboard.up('Shift')

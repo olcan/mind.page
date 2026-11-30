@@ -2349,8 +2349,21 @@ test('unnamed creation selects the new item by its tab id, upgrades the box to i
   // (7c)'s item: a text of its own, outside the bulk cleanup's `e2e_bc` prefix and not in
   // createdEmptyIds: the teardown deletes it through the app (review 1 of kept_times)
   const KEPT_PEND = 'e2e_kept pending ack'
+  // Graphviz (@hpcc-js/wasm) lazily fetches graphvizlib.wasm on each document's first layout()
+  // call without catching a network error. If enough recent items stand above the seeded corpus,
+  // initial renderRange skips the graph items and a later offline search (step (7c) matching
+  // #webppl/examples/hmm/model) fetches the wasm while offline and raises TypeError: Failed to fetch.
+  // Warm (or await) the library while online on each document before going offline.
+  const warmGraphviz = async () => {
+    const svg = await page.evaluate(async () => {
+      const g = (window as any).graphviz ?? (window as any)['@hpcc-js/wasm']?.graphviz
+      return (await g.layout('digraph{}', 'svg', 'dot')) as string
+    })
+    expect(svg, 'graphviz wasm loaded before offline phase').toContain('<svg')
+  }
   const createdEmptyIds: string[] = []
   try {
+    await warmGraphviz()
     await page.evaluate(text => void window._create(text), `${PRIOR} prior target`)
     await saved(page, [PRIOR])
     await asUser(page, label => (window._item(label) as any).select(), PRIOR)
@@ -2422,6 +2435,7 @@ test('unnamed creation selects the new item by its tab id, upgrades the box to i
       .toEqual({ text: PLAIN, target: true })
     await page.goBack()
     await expect(mindbox(page), 'after reload: Back still reaches prior view in one step').toHaveValue(PRIOR)
+    await warmGraphviz()
 
     // non-editing creation (Control+Alt+S leaves focus in MindBox): MindBox keeps focus, mapped end, and backward
     // selection across save upgrade; clicking header Create without typing reads the visible id (naming dialog, no dup)
@@ -2476,8 +2490,28 @@ test('unnamed creation selects the new item by its tab id, upgrades the box to i
     const [, idxB] = await entries(page)
     expect(idxB, 'selecting B pushed an entry after A').toBe(idxA + 1)
 
+    await expect
+      .poll(() => page.evaluate(() => !(window as any).__layoutPending), { timeout: 10_000 })
+      .toBe(true)
+    await settled(page)
     const numberA = page.locator(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${tabIdA}"] .item-menu > .index`)
-    if (!(await numberA.count())) await page.locator('.toggle.show').first().click()
+    while (!(await numberA.count())) {
+      const before = await page.evaluate(() => (window as any).__hideIndex as number)
+      const toggle = page.locator('.column:not(.hidden) .toggle.show').first()
+      if ((await toggle.count()) === 0) break
+      await toggle.click()
+      await expect
+        .poll(
+          () =>
+            page.evaluate(
+              prev => ((window as any).__hideIndex as number) > prev && !(window as any).__layoutPending,
+              before
+            ),
+          { message: 'Show line expanded list for pending item A', timeout: 5_000 }
+        )
+        .toBe(true)
+      await settled(page)
+    }
     await expect(numberA).toBeVisible()
     await numberA.click({ modifiers: ['Shift'] })
     await expect(mindbox(page), 'Shift+click selects pending A by its tab id').toHaveValue(`id:${tabIdA}`)
