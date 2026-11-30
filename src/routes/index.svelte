@@ -8284,13 +8284,20 @@
   // the one exception: a positive progress written while the item does NOT run is the shown one
   // from then on, and the next run's mark begins filled with it (nothing ends a run that has not
   // begun)
+  // an item began or ended running or carrying an agent's mark, or left the page while it did:
+  // an event on the window says so to item code that shows those items wherever they are (the
+  // #vault item's sparkle counts them), since such an item need not have an element on the page
+  // and nothing else tells of it. a status or a progress is no such change
+  const notifyRunningChange = () => window.dispatchEvent(new Event('mindpage-running-change'))
   function itemShowStatus(id: string, shown: { status?: string; progress?: number; acting?: string }) {
     const record = items[indexFromId.get(id)]
     if (!record) return
+    const acted = !!record.acting
     if ('status' in shown) record.status = shown.status
     if ('progress' in shown) record.progress = record.shownProgress = shown.progress
     if ('acting' in shown) record.acting = shown.acting
     window['_item_hooks']?.[id]?.running_mark(!!record.running, record.status, record.shownProgress, record.acting)
+    if (acted != !!record.acting) notifyRunningChange()
   }
   function itemRunEnded(id: string) {
     const record = items[indexFromId.get(id)]
@@ -8316,6 +8323,7 @@
     if (!record.running) itemRunEnded(record.id)
     else if (!was && record.acting)
       window['_item_hooks']?.[record.id]?.running_mark(true, record.status, record.shownProgress, record.acting)
+    if (was != !!record.running) notifyRunningChange()
   }
 
   // a status as the status line held it, which is what the status getter gave back until
@@ -8544,6 +8552,7 @@
     }
     lastEditorChangeTime = 0 // disable debounce even if editor focused
     onEditorChange(editorText)
+    if (item.running || item.acting) notifyRunningChange()
     if (
       selectedBefore &&
       contextLabel &&
@@ -11854,6 +11863,7 @@
                     // change to trigger reclassification — mark cleanup owed (see
                     // requestHiddenCleanup); an ADD can likewise un-orphan a retained store
                     requestHiddenCleanup()
+                    if (item.running || item.acting) notifyRunningChange()
                   } else if (change.type == 'modified') {
                     if (savedItem.hidden) {
                       const wrapper = parseHiddenWrapper(doc.id, savedItem.text)

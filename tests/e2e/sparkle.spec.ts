@@ -1655,7 +1655,9 @@ test("an agent's marks put the running mark on the items it is about to act on",
   expect([await ring(NOTED), await ring(PLAIN)].map(held => [held?.running, held?.acting]), 'nothing runs or acts before a mark').toEqual([[false, ''], [false, '']])
   expect(await on_screen(NOTED), 'the item to be marked has no element: the page shows another').toBe(false)
   await acting([act(noted, 'reading')])
-  await expect.poll(() => sparkle(page), { timeout: WAIT }).toEqual(shown(`${AGENT} is working on 1 item`, { answering: true }))
+  await expect
+    .poll(() => sparkle(page), { timeout: WAIT })
+    .toEqual(shown(`${AGENT} is working on 1 item\n${NOTED}: ${AGENT}: reading`, { answering: true }))
   await expect.poll(() => words([NOTED]), { timeout: WAIT, message: 'a marked item keeps its acting words while hidden under the closed line of another target' }).toEqual([`${AGENT}: reading`])
   expect(await on_screen(NOTED), 'under another target a marked item stays hidden behind the closed line').toBe(false)
   await acting([act(noted, 'answering')])
@@ -1686,7 +1688,18 @@ test("an agent's marks put the running mark on the items it is about to act on",
   const ran = () => page.evaluate(() => ((window as any).__e2e_act_ran as number | undefined) ?? 0)
   const already = await ran()
   await acting([act(noted, 'answering'), act((await savedId(page, CODE))!, 'editing')])
-  await expect.poll(() => sparkle(page), { timeout: WAIT }).toEqual(shown(`${AGENT} is working on 2 items`, { answering: true }))
+  // (the two items' lines stand in the list's order, which the marks' own times can turn while
+  // the box names neither: an unordered pair here; the target's place is the status rows' row's)
+  await expect
+    .poll(
+      async () => {
+        const { title, ...rest } = await sparkle(page)
+        const [words, ...rows] = title.split('\n')
+        return { ...rest, title: words, rows: rows.sort() }
+      },
+      { timeout: WAIT },
+    )
+    .toEqual({ ...shown(`${AGENT} is working on 2 items`, { answering: true }), rows: [`${CODE}: ${AGENT}: editing`, `${NOTED}: ${AGENT}: answering`].sort() })
   await shows(CODE)
   const code_id = await page.evaluate(label => window._item(label, true)!.id, CODE)
   await expect.poll(() => ring(CODE), { timeout: WAIT, message: 'the marked runnable item shows its ring with running false' }).toEqual(ACTS('editing'))
@@ -1730,7 +1743,9 @@ test("an agent's marks put the running mark on the items it is about to act on",
   await expect.poll(() => ring(CODE), { timeout: WAIT, message: 'when the run ends, the ring shows the mark\'s words again' }).toEqual(ACTS('editing'))
   expect(await filled(code_id), 'and the fill is gone once the run ends').toEqual([false, ''])
   await acting([act(noted, 'answering')])
-  await expect.poll(() => sparkle(page), { timeout: WAIT }).toEqual(shown(`${AGENT} is working on 1 item`, { answering: true }))
+  await expect
+    .poll(() => sparkle(page), { timeout: WAIT })
+    .toEqual(shown(`${AGENT} is working on 1 item\n${NOTED}: ${AGENT}: answering`, { answering: true }))
   await expect.poll(() => ring(CODE), { timeout: WAIT }).toEqual(STILL)
 
   // (a4) THE APP TELLS EVERY LISTENER OF A STORE'S CHANGE ONCE, whatever a mark does to the
@@ -1874,7 +1889,9 @@ test("an agent's marks put the running mark on the items it is about to act on",
   // its ring is there when it arrives; and other words on a marked item
   const CREATED = 'e2e-act-new'
   await acting([act(noted, 'editing'), act(CREATED, 'writing')])
-  await expect.poll(() => sparkle(page), { timeout: WAIT }).toEqual(shown(`${AGENT} is working on 2 items`, { answering: true }))
+  await expect
+    .poll(() => sparkle(page), { timeout: WAIT })
+    .toEqual(shown(`${AGENT} is working on 2 items\n${NOTED}: ${AGENT}: editing`, { answering: true }))
   await expect.poll(() => ring(NOTED), { timeout: WAIT }).toEqual(ACTS('editing'))
   const cipher = await encryptWithSecret(JSON.stringify({ text: NEW, attr: null }), SECRET)
   await firestore().collection('items').doc(CREATED).set({ user: USER.uid, time: Date.now(), hidden: false, text: null, attr: null, cipher })
@@ -2388,6 +2405,126 @@ test('the sparkle menu lists running and marked items, with the target first', a
   )
   expect(dialogs, 'no alert of the sparkle or status rows').toEqual([])
   expect(errors, 'no page error during status rows checks').toEqual([])
+})
+
+// THE BADGE (the owner, 2026-11-29: "indicate a running count as a solid-blue-circle-white-text
+// badge on the sparkle button on lower right", and of the menu's rows: "indicate the running
+// states ... in the tooltip as well"): the number of items that run or carry a mark, in view on
+// the sparkle while there is one, wherever those items are, and the tooltip says them. A count
+// past the menu's six rows, hostile text, the dim sparkle and the stale bridge are the item's
+// own table's; a phone's sizes are not asserted (the sparkle's own are in the phone's menu row)
+test('the sparkle carries a badge with the number of running and marked items, and its tooltip says them', async ({ page }) => {
+  const dialogs: string[] = []
+  const errors: string[] = []
+  page.on('dialog', dialog => {
+    dialogs.push(`${dialog.type()}: ${dialog.message()}`)
+    void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss())
+  })
+  page.on('pageerror', error => void errors.push(String(error)))
+  expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+  await page.addInitScript(secret => {
+    localStorage.setItem('mindpage_github_token', 'e2e-local')
+    localStorage.setItem('mindpage_secret', secret)
+    localStorage.setItem('mindpage_kdf', 'off')
+  }, SECRET)
+  await loadUser(page, USER)
+  await waitForApp(page)
+  await expect.poll(() => page.evaluate(() => (window as any).__hiddenAuthoritative), { timeout: POLL_MS }).toBe(true)
+  await expect.poll(async () => (await sparkle(page)).nodes, { timeout: POLL_MS }).toBe(1)
+  const WAIT = (ms => (Number.isInteger(ms) && ms > 0 && ms < POLL_MS ? ms : POLL_MS))(Number(process.env.E2E_STATUS_POLL_MS))
+  const BADGE = '[data-vault-sparkle="badge"]'
+  const badge = page.locator(BADGE)
+  const lines = async () => (await sparkle(page)).title.split('\n')
+  const place = () =>
+    page.evaluate(selector => {
+      const box = document.querySelector(selector)!.getBoundingClientRect()
+      return [document.documentElement.clientWidth - box.right, window.innerHeight - box.bottom, box.width, box.height]
+    }, NODE)
+  await fresh(page)
+  await watched(page, { name: AGENT, took: TOOK, state: 'watching' })
+  await expect.poll(() => sparkle(page), { timeout: WAIT }).toEqual(shown(`${AGENT} is watching`))
+  await expect(badge, 'the badge is one element of the sparkle').toHaveCount(1)
+  await expect(badge, 'and not in view while nothing runs').toBeHidden()
+  const at_rest = await place()
+
+  // three items, and the box names the first: the other two have no element on the page
+  const [TARGET, RUNS, MARKED] = ['#e2e_bdg_target', '#e2e_bdg_runs', '#e2e_bdg_marked']
+  for (const label of [TARGET, RUNS, MARKED]) {
+    await page.evaluate(text => void window._create(text), `${label} an item for the badge`)
+    await expect.poll(() => savedId(page, label), { timeout: POLL_MS }).toBeTruthy()
+  }
+  const ids = await Promise.all([TARGET, RUNS, MARKED].map(async label => (await savedId(page, label))!))
+  await page.evaluate(label => (window as any).MindBox.set(label), TARGET)
+  await expect
+    .poll(() => page.evaluate(label => (window as any)._mindboxDebounced === false && !!(window as any).__items.find((item: any) => item.name == label)?.target, TARGET), { timeout: WAIT })
+    .toBe(true)
+  const on_page = (label: string) => page.evaluate(label => !!window._item(label, true)?.elem?.querySelector(':scope > .container'), label)
+  expect([await on_page(RUNS), await on_page(MARKED)], 'the two items are out of view').toEqual([false, false])
+
+  // A RUN BEGINS ON AN ITEM THAT IS OUT OF VIEW: the badge is in view and says 1 by the end of
+  // that turn of the page, where no look of the sparkle's own (it looks every fifteen seconds)
+  // can come between: it is the app's event that says it. The tooltip says the item
+  expect(
+    await page.evaluate(
+      async ([label, selector]) => {
+        const item = window._item(label, true) as any
+        item.running = true
+        item.status = 'step 1'
+        await null // the sparkle says it once, at the end of the turn
+        return (document.querySelector(selector) as HTMLElement).hidden
+      },
+      [RUNS, BADGE] as const,
+    ),
+    'the badge is shown in the turn in which the run began',
+  ).toBe(false)
+  await expect(badge, 'a run out of view shows the badge').toBeVisible()
+  await expect(badge).toHaveText('1')
+  expect(await lines()).toEqual([`${AGENT} is watching`, `${RUNS}: step 1`])
+
+  // a mark on the second item: 2, each item on a line of the tooltip. The sparkle stands where
+  // it stood, and the badge is a solid blue circle with white text
+  await watched(page, { name: AGENT, took: TOOK, state: 'watching', marks: [{ id: ids[2], name: AGENT, what: 'editing' }] })
+  await expect(badge).toHaveText('2', { timeout: WAIT })
+  await expect.poll(async () => (await lines()).slice(1).sort(), { timeout: WAIT }).toEqual([`${MARKED}: ${AGENT}: editing`, `${RUNS}: step 1`])
+  expect(await place(), 'the sparkle has the place and the size it had without the badge').toEqual(at_rest)
+  expect(
+    await badge.evaluate(node => {
+      const [style, box] = [getComputedStyle(node), node.getBoundingClientRect()]
+      return [style.backgroundColor, style.color, box.width, box.height]
+    }),
+    'a solid blue circle, white text',
+  ).toEqual(['rgb(29, 118, 216)', 'rgb(255, 255, 255)', 14, 14])
+  await shot(page, 'desktop_badge_two')
+
+  // an item that both runs and carries a mark is counted once, and its line says its run
+  await page.evaluate(label => {
+    const item = window._item(label, true) as any
+    item.running = true
+    item.status = 'both'
+  }, MARKED)
+  await expect.poll(async () => (await lines()).slice(1).sort(), { timeout: WAIT }).toEqual([`${MARKED}: both`, `${RUNS}: step 1`])
+  await expect(badge).toHaveText('2')
+
+  // the runs and the mark end: the badge is out of view and the tooltip is its one line again
+  await page.evaluate(labels => {
+    for (const label of labels) (window._item(label, true) as any).running = false
+  }, [RUNS, MARKED])
+  await watched(page, { name: AGENT, took: TOOK, state: 'watching' })
+  await expect(badge).toBeHidden({ timeout: WAIT })
+  await expect.poll(() => sparkle(page), { timeout: WAIT }).toEqual(shown(`${AGENT} is watching`))
+
+  // the row's items go, through the app
+  await page.evaluate(ids => {
+    for (const id of ids) void window._item(id, true)?.delete(false)
+    ;(window as any).MindBox.set('')
+  }, ids)
+  await expect.poll(() => page.evaluate(ids => (window as any).__items.some((item: any) => ids.includes(item.savedId) || ids.includes(item.id)), ids), { timeout: POLL_MS }).toBe(false)
+  await page.waitForFunction(
+    () => (window as any)._mindboxDebounced === false && (window as any).__items.every((item: any) => !item.saveTask && !item.saving && !item.unackedWrites?.length),
+    null,
+    { timeout: POLL_MS },
+  )
+  expect([dialogs, errors], 'no alert and no page error').toEqual([[], []])
 })
 
 test('the sparkle shows the wake delay, offers Poke, sends the poke command, and shows its modal when taken', async ({ page }) => {

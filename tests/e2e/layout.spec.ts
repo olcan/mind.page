@@ -4236,3 +4236,41 @@ test('target with children: a running child and an unrelated running item stay h
   await expect.poll(() => markOf(otherId), { timeout: 15_000 }).toBe('unrelated run')
   await page.evaluate(ids => ids.forEach(id => void ((window._item(id) as unknown as RunHandle).running = false)), [childB, otherId])
 })
+
+// THE APP SAYS ON THE WINDOW WHEN AN ITEM BEGINS OR ENDS RUNNING OR CARRYING A MARK, or is
+// deleted while it does (`mindpage-running-change`): item code that shows those items wherever
+// they are (the #vault item's badge on the sparkle) hears it, where such an item need not have
+// an element on the page. Each step's number is how often the event came, in that same turn
+test('the app says on the window when an item begins or ends running or carrying a mark, or is deleted while it does', async ({ page }) => {
+  await loadAnonymous(page)
+  const report = await page.evaluate(async () => {
+    type Handle = { id: string; running: boolean; acting: string; status: string; progress: number; delete: (confirm?: boolean) => void }
+    const a = (await window._create('#e2e_rc_a an item that runs and is marked')) as unknown as Handle
+    const b = (await window._create('#e2e_rc_b an item deleted while it runs')) as unknown as Handle
+    let heard = 0
+    let listed: boolean | null = null // whether the second item was in the list when the event last came
+    const hear = () => {
+      heard++
+      listed = window.__items.some(item => item.id == b.id)
+    }
+    window.addEventListener('mindpage-running-change', hear)
+    const count = (step: () => void) => {
+      const before = heard
+      step()
+      return heard - before
+    }
+    const counts = [
+      // a run: its beginning and its end, not a run begun or ended within it
+      [count(() => void (a.running = true)), count(() => void (a.running = true)), count(() => void (a.running = false)), count(() => void (a.running = false))],
+      // a mark: put and taken, not its words changing, nor taken twice
+      [count(() => void (a.acting = 'claude: editing')), count(() => void (a.acting = 'claude: writing')), count(() => void (a.acting = '')), count(() => void (a.acting = ''))],
+      // a status or a progress is no such change, before a run or within it
+      [count(() => void (a.status = 'idle')), count(() => void (a.running = true)), count(() => void (a.status = 'step 1')), count(() => void (a.progress = 0.5)), count(() => void (a.running = false))],
+      // a deletion: of an item that runs, and by then the item is off the list
+      [count(() => a.delete(false)), count(() => void (b.running = true)), count(() => b.delete(false))],
+    ]
+    window.removeEventListener('mindpage-running-change', hear)
+    return { counts, listed }
+  })
+  expect(report).toEqual({ counts: [[1, 0, 0, 1], [1, 0, 1, 0], [0, 1, 0, 0, 1], [0, 1, 1]], listed: false })
+})
