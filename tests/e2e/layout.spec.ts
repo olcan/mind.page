@@ -903,8 +903,9 @@ test('a running item is marked by a circle left of its number and by nothing els
   await expect.poll(onMark, { timeout: 15_000 }).toBeNull()
   // OFF THE PAGE the same holds, on the item's record: a progress reported by an item that has no
   // element is on its ring when it gets one, and a run that ended while it had none left nothing
-  // for the next
-  const [reporting, ended] = await page.evaluate(async id => {
+  // for the next. Running items stay under the closed line rather than jumping above the target,
+  // so they remain unmounted until their closed line (which counts `(2 running)`) is opened
+  const [reporting, ended] = await page.evaluate(id => {
     const away = (window._items() as unknown as { id: string }[]).map(item => item.id).filter(other => other != id && !document.getElementById('super-container-' + other))
     const [reporting, ended] = [away[0], away[1]].map(other => window._item(other) as unknown as Runs)
     reporting.running = true
@@ -913,9 +914,23 @@ test('a running item is marked by a circle left of its number and by nothing els
     ended.show_status('off the page', 1)
     ended.running = false
     ended.running = true
-    for (const item of [reporting, ended]) await (window._render_item as unknown as (item: Runs) => Promise<unknown>)(item)
     return [away[0], away[1]]
   }, plain)
+  // open closed lines until the session line holding both running items appears (counting `(2 running)`)
+  for (let step = 0; step < 5; step++) {
+    const visible = await page.evaluate(
+      ids => ids.every(id => !!document.querySelector(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${id}"]`)),
+      [reporting, ended],
+    )
+    if (visible) break
+    const showLine = page.locator('.column:not(.hidden) .toggle.show').first()
+    const text = (await showLine.textContent()) ?? ''
+    if (text.includes('(2 running)')) {
+      await showLine.click()
+      break
+    }
+    await showLine.click()
+  }
   await expect.poll(async () => [await onMark(reporting), await onMark(ended)], { message: 'given their elements: the reporting run\'s half, and a turning ring for the run after the one that ended', timeout: 15_000 }).toEqual([['off the page', true, '50.000%', false], ['off the page', false, '', true]])
   await page.evaluate(ids => ids.forEach(id => void ((window._item(id) as unknown as Runs).running = false)), [reporting, ended])
   // AN OPTION-RUN TAKES ONE RUNNING REFERENCE OF EACH DEPENDENCY, AND RELEASES THAT ONE (review 1
@@ -4003,4 +4018,236 @@ test('coalesced overlay readiness waits for sibling resize reports before cleari
 
   await runOrder('plain-first', '2')
   await runOrder('image-first', '3')
+})
+
+test('empty box: a hidden older item that starts running comes up first under the first line, folds with it, and is counted on the closed line', async ({ page }) => {
+  await page.setViewportSize({ width: 700, height: 900 })
+  await loadAnonymous(page)
+
+  type RunHandle = { running: boolean; acting: string; status: string; progress: number }
+  const isMounted = (id: string) =>
+    page.evaluate(
+      id => !!document.querySelector(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${id}"]`),
+      id,
+    )
+  const markOf = (id: string) =>
+    page.evaluate(id => {
+      const mark = document.querySelector(`.column:not(.hidden) .container[data-item-id="${id}"] .item-menu > .index > .running-mark`) as HTMLElement | null
+      return mark ? [mark.title, mark.classList.contains('filled'), mark.style.getPropertyValue('--running-mark-fill')] : null
+    }, id)
+
+  // Seed one session note and enter the empty box (from a target view) so the session line is open by default,
+  // and pick two hidden older plain items beyond the session cut
+  const sessId = await page.evaluate(async () => {
+    const sess = (await window._create('#e2e_rt_empty_sess touched in this session')) as unknown as { id: string }
+    ;(window as unknown as { MindBox: { set: (s: string) => void } }).MindBox.set('#e2e_rt_empty_sess')
+    return sess.id
+  })
+  await expect.poll(() => isMounted(sessId), { timeout: 15_000 }).toBe(true)
+  await page.evaluate(() => (window as unknown as { MindBox: { set: (s: string) => void } }).MindBox.set(''))
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          id =>
+            (window as unknown as { _mindboxDebounced: boolean })._mindboxDebounced === false &&
+            !!document.querySelector(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${id}"]`) &&
+            !!document.querySelector('.column:not(.hidden) .toggle.hide'),
+          sessId,
+        ),
+      { timeout: 15_000, message: 'entering empty box opens the session line showing the session note' },
+    )
+    .toBe(true)
+  const { oldId, old2Id } = await page.evaluate(sessId => {
+    type RawItem = {
+      id: string
+      pinned?: boolean
+      log?: boolean
+      editing?: boolean
+      hasError?: boolean
+      missingTags?: string[]
+      pushable?: boolean
+      previewable?: boolean
+    }
+    const hidden = (window.__items as unknown as RawItem[]).filter(
+      it =>
+        it.id != sessId &&
+        !it.pinned &&
+        !it.log &&
+        !it.editing &&
+        !it.hasError &&
+        !it.missingTags?.length &&
+        !it.pushable &&
+        !it.previewable &&
+        !document.getElementById('super-container-' + it.id),
+    )
+    return { oldId: hidden[0].id, old2Id: hidden[1].id }
+  }, sessId)
+  expect([await isMounted(oldId), await isMounted(old2Id)], 'premise: both older items start hidden').toEqual([false, false])
+  await expect(page.locator('.column:not(.hidden) .toggle.show').first()).not.toContainText('running')
+
+  // Starting a run on the hidden older item brings it up FIRST under the first `.toggle.hide` line (ahead of sessId)
+  await page.evaluate(id => {
+    const h = window._item(id) as unknown as RunHandle
+    h.running = true
+    h.status = 'working in empty box'
+    h.progress = 0.5
+  }, oldId)
+  await expect
+    .poll(
+      () =>
+        page.evaluate(([oldId, sessId]) => {
+          const oldIdx = window.__items.findIndex(it => it.id == oldId)
+          const sessIdx = window.__items.findIndex(it => it.id == sessId)
+          // first `.toggle.hide` precedes the item at its start; check DOM order directly
+          const firstHide = document.querySelector('.column:not(.hidden) .toggle.hide')
+          const nextContainer = firstHide?.nextElementSibling?.querySelector('.container') as HTMLElement | null
+          return {
+            oldIdx,
+            sessIdx,
+            firstUnderHide: nextContainer?.dataset.itemId ?? null,
+            mounted: !!document.querySelector(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${oldId}"]`),
+          }
+        }, [oldId, sessId] as const),
+      { timeout: 15_000, message: 'running older item rises first under the first toggle line, ahead of the session note' },
+    )
+    .toMatchObject({ firstUnderHide: oldId, mounted: true })
+  const orderBeforeFold = await page.evaluate(([a, b]) => [window.__items.findIndex(i => i.id == a), window.__items.findIndex(i => i.id == b)], [oldId, sessId] as const)
+  expect(orderBeforeFold[0], 'running item precedes earlier session note').toBeLessThan(orderBeforeFold[1])
+  expect(await markOf(oldId)).toEqual(['working in empty box', true, '50.000%'])
+
+  // Folding the first line hides the running item with the session note, and the closed line counts it
+  await page.locator('.column:not(.hidden) .toggle.hide').first().click()
+  await expect.poll(() => isMounted(oldId), { timeout: 15_000 }).toBe(false)
+  const showLine = page.locator('.column:not(.hidden) .toggle.show').first()
+  const busy = showLine.locator('.busy')
+  await expect(showLine.locator('.count')).toHaveText('show 2 items')
+  await expect(busy, 'the count of running items is in view on the closed line').toBeVisible()
+  await expect(busy).toHaveText('(1 running)')
+
+  // While folded (off-screen): status/progress update, adding acting on the same item still counts once,
+  // and marking a second older item raises the closed line's count to `(2 running)`
+  await page.evaluate(([a, b]) => {
+    const ha = window._item(a) as unknown as RunHandle
+    ha.status = 'updated while folded'
+    ha.progress = 0.75
+    ha.acting = 'agent: editing'
+    const hb = window._item(b) as unknown as RunHandle
+    hb.acting = 'agent: reading'
+  }, [oldId, old2Id] as const)
+  await expect(showLine.locator('.count')).toHaveText('show 3 items')
+  await expect(busy).toHaveText('(2 running)')
+  expect([await isMounted(oldId), await isMounted(old2Id)], 'still hidden while folded').toEqual([false, false])
+
+  // Opening the line mounts both with their updated ring state
+  await page.locator('.column:not(.hidden) .toggle.show').first().click()
+  await expect.poll(async () => [await markOf(oldId), await markOf(old2Id)], { timeout: 15_000 }).toEqual([
+    ['updated while folded', true, '75.000%'],
+    ['agent: reading', false, ''],
+  ])
+
+  // Fold again, end both runs/marks off-screen -> closed line drops `(N running)` and next run starts turning cleanly
+  await page.locator('.column:not(.hidden) .toggle.hide').first().click()
+  await expect.poll(() => isMounted(oldId), { timeout: 15_000 }).toBe(false)
+  await page.evaluate(([a, b]) => {
+    const ha = window._item(a) as unknown as RunHandle
+    ha.running = false
+    ha.acting = ''
+    ;(window._item(b) as unknown as RunHandle).acting = ''
+  }, [oldId, old2Id] as const)
+  await expect(showLine.locator('.count')).toHaveText('show 3 items')
+  await expect(busy, 'no count on the closed line once nothing under it runs').toHaveCount(0)
+  await page.evaluate(a => void ((window._item(a) as unknown as RunHandle).running = true), oldId)
+  await page.locator('.column:not(.hidden) .toggle.show').first().click()
+  await expect.poll(() => markOf(oldId), { timeout: 15_000 }).toEqual(['updated while folded', false, ''])
+  await page.evaluate(a => void ((window._item(a) as unknown as RunHandle).running = false), oldId)
+})
+
+test('target with children: a running child and an unrelated running item stay hidden with the rest, and each closed line counts its own hidden range', async ({ page }) => {
+  await page.setViewportSize({ width: 700, height: 900 })
+  await loadAnonymous(page)
+
+  type RunHandle = { running: boolean; status: string }
+  const isMounted = (id: string) =>
+    page.evaluate(
+      id => !!document.querySelector(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${id}"]`),
+      id,
+    )
+  const markOf = (id: string) =>
+    page.evaluate(id => {
+      const mark = document.querySelector(`.column:not(.hidden) .container[data-item-id="${id}"] .item-menu > .index > .running-mark`) as HTMLElement | null
+      return mark ? mark.title : null
+    }, id)
+
+  const { parentId, childA, childB, otherId } = await page.evaluate(async () => {
+    const mk = async (text: string) => ((await window._create(text)) as unknown as { id: string }).id
+    const parentId = await mk('#e2e_rt_parent target with two children')
+    const childA = await mk('#e2e_rt_parent/a first child')
+    const childB = await mk('#e2e_rt_parent/b second child')
+    const otherId = await mk('#e2e_rt_other unrelated background item')
+    // Age children and unrelated item so only the target stands above the first line on entry
+    const now = Date.now()
+    const age = (id: string, ms: number) => void ((window.__items.find(it => it.id == id) as unknown as { time: number }).time = now - ms)
+    age(childA, 5 * 3600 * 1000)
+    age(childB, 6 * 3600 * 1000)
+    age(otherId, 7 * 3600 * 1000)
+    ;(window as unknown as { MindBox: { set: (s: string) => void } }).MindBox.set('#e2e_rt_parent')
+    return { parentId, childA, childB, otherId }
+  })
+
+  await expect.poll(() => isMounted(parentId), { timeout: 15_000 }).toBe(true)
+  expect([await isMounted(childA), await isMounted(childB), await isMounted(otherId)], 'premise: target visible, children and unrelated item hidden').toEqual([
+    false,
+    false,
+    false,
+  ])
+  await expect(page.locator('.column:not(.hidden) .toggle.show').first()).toHaveText(/show 2 items$/)
+
+  // 1. Start a run on the unrelated item: stays hidden behind the ranked children (in the session slice),
+  //    so the children's closed line still reads `show 2 items` (no running children yet)
+  await page.evaluate(id => {
+    const h = window._item(id) as unknown as RunHandle
+    h.running = true
+    h.status = 'unrelated run'
+  }, otherId)
+  await expect
+    .poll(() =>
+      page.evaluate(([a, b, o]) => {
+        const [ia, ib, io] = [a, b, o].map(id => window.__items.findIndex(it => it.id == id))
+        return ia >= 0 && ib >= 0 && io > Math.max(ia, ib)
+      }, [childA, childB, otherId] as const),
+    )
+    .toBe(true)
+  expect(await isMounted(otherId), 'unrelated running item stays hidden under target with children').toBe(false)
+  await expect(page.locator('.column:not(.hidden) .toggle.show').first()).toHaveText(/show 2 items$/)
+
+  // 2. Start a run on childB: stays hidden with the children (not above target), rises ahead of childA,
+  //    and the children's closed line now counts `(1 running)`
+  await page.evaluate(id => {
+    const h = window._item(id) as unknown as RunHandle
+    h.running = true
+    h.status = 'child run'
+  }, childB)
+  const showLine = page.locator('.column:not(.hidden) .toggle.show').first()
+  await expect(showLine.locator('.count')).toHaveText('show 2 items')
+  await expect(showLine.locator('.busy'), "the children's closed line shows its count").toBeVisible()
+  await expect(showLine.locator('.busy')).toHaveText('(1 running)')
+  expect([await isMounted(childB), await isMounted(otherId)], 'both running items stay hidden while closed').toEqual([false, false])
+
+  // 3. Opening the children's line shows childB ahead of childA (with its ring); the unrelated runner stays
+  //    hidden behind the session closed line, which now counts `(1 running)` for it
+  await page.locator('.column:not(.hidden) .toggle.show').first().click()
+  await expect.poll(async () => [await markOf(childB), await isMounted(childA), await isMounted(otherId)], { timeout: 15_000 }).toEqual([
+    'child run',
+    true,
+    false,
+  ])
+  const childOrder = await page.evaluate(([a, b]) => [window.__items.findIndex(i => i.id == b), window.__items.findIndex(i => i.id == a)], [childA, childB] as const)
+  expect(childOrder[0], 'running child ranks ahead of idle sibling').toBeLessThan(childOrder[1])
+  await expect(showLine.locator('.busy')).toHaveText('(1 running)')
+
+  // 4. Opening the session line reveals the unrelated runner with its ring
+  await page.locator('.column:not(.hidden) .toggle.show').first().click()
+  await expect.poll(() => markOf(otherId), { timeout: 15_000 }).toBe('unrelated run')
+  await page.evaluate(ids => ids.forEach(id => void ((window._item(id) as unknown as RunHandle).running = false)), [childB, otherId])
 })

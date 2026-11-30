@@ -1656,10 +1656,13 @@ test("an agent's marks put the running mark on the items it is about to act on",
   expect(await on_screen(NOTED), 'the item to be marked has no element: the page shows another').toBe(false)
   await acting([act(noted, 'reading')])
   await expect.poll(() => sparkle(page), { timeout: WAIT }).toEqual(shown(`${AGENT} is working on 1 item`, { answering: true }))
-  await expect.poll(() => ring(NOTED), { timeout: WAIT, message: 'a marked item is listed, with its ring and running false, whatever the page shows' }).toEqual(ACTS('reading'))
+  await expect.poll(() => words([NOTED]), { timeout: WAIT, message: 'a marked item keeps its acting words while hidden under the closed line of another target' }).toEqual([`${AGENT}: reading`])
+  expect(await on_screen(NOTED), 'under another target a marked item stays hidden behind the closed line').toBe(false)
+  await expect(page.locator('.column:not(.hidden) .toggle.show').first().locator('.busy')).toHaveText('(1 running)')
   await acting([act(noted, 'answering')])
-  await expect.poll(() => ring(NOTED), { timeout: WAIT, message: 'other words for a mark that was set off the screen' }).toEqual(ACTS('answering'))
-  expect(await words([NOTED]), 'as the app holds them').toEqual([`${AGENT}: answering`])
+  await expect.poll(() => words([NOTED]), { timeout: WAIT, message: 'other words for a mark that was set off the screen' }).toEqual([`${AGENT}: answering`])
+  await page.locator('.column:not(.hidden) .toggle.show').first().click()
+  await expect.poll(() => ring(NOTED), { timeout: WAIT, message: 'opening the closed line shows the marked item with its ring and updated words' }).toEqual(ACTS('answering'))
   expect(await ring(PLAIN)).toEqual(STILL)
   // this tab's record of its acting marks: the #vault item's in-tab state, by the marked item's
   // own id (the #todoer item, which holds an agent's alert for an item while its mark stands,
@@ -1767,9 +1770,14 @@ test("an agent's marks put the running mark on the items it is about to act on",
   })
   expect(named, 'acting is set and cleared on it, with no error').toEqual(['agent: reading', ''])
   await acting([act(noted, 'answering'), act('constructor', 'editing')])
-  await expect.poll(() => ring(NAMED), { timeout: WAIT, message: 'a standing mark on that item: it is drawn, with its ring and the mark\'s words' }).toEqual(ACTS('editing'))
+  await expect.poll(() => words([NAMED]), { timeout: WAIT }).toEqual([`${AGENT}: editing`])
+  await expect(page.locator('.column:not(.hidden) .toggle.show').first().locator('.busy')).toHaveText('(2 running)')
+  await page.locator('.column:not(.hidden) .toggle.show').first().click()
+  await expect.poll(() => ring(NAMED), { timeout: WAIT, message: 'a standing mark on that item: once the line opens, it is drawn with its ring and the mark\'s words' }).toEqual(ACTS('editing'))
   await acting([act(noted, 'answering')])
-  await expect.poll(async () => [await ring(NAMED), await on_screen(NAMED)], { timeout: WAIT, message: 'its mark cleared, the page lists it no longer: its element is taken down' }).toEqual([STILL, false])
+  await expect.poll(() => ring(NAMED), { timeout: WAIT, message: 'its mark cleared, the ring is gone while the opened group stays open' }).toEqual(STILL)
+  await page.locator('.column:not(.hidden) .toggle.hide').first().click()
+  await expect.poll(() => on_screen(NAMED), { timeout: WAIT, message: 'folding the line takes its element and constructor-keyed hook down cleanly' }).toBe(false)
   await firestore().collection('items').doc('constructor').delete()
   await expect.poll(() => savedId(page, NAMED), { timeout: POLL_MS }).toBeNull()
   expect(thrown, 'no error on the page through that item\'s mark, its drawing and its removal').toEqual([])
@@ -1779,8 +1787,16 @@ test("an agent's marks put the running mark on the items it is about to act on",
   // order this phase needs is asserted below, as the page has it)
   const [HEARD, OLD, HEARD_ID, OLD_ID] = ['#e2e_act_heard', '#e2e_act_old', 'e2e-act-heard', 'e2e-act-old']
   await written(HEARD_ID, vault_time - 0.5, `${HEARD} #_listen hears each change of a store, as the proposals do\n` + '```js\nfunction _on_global_store_change(id, remote) {\n  if (remote) window.__e2e_act_heard = (window.__e2e_act_heard || []).concat([id])\n}\n```')
-  await written(OLD_ID, vault_time - 0.75, `${OLD} an old item that can run\n` + '```js_input\n1\n```')
+  await written(OLD_ID, vault_time - 0.75, `${OLD} an old item that can run, as the proposals do\n` + '```js_input\n1\n```')
   for (const [label, id] of [[HEARD, HEARD_ID], [OLD, OLD_ID]]) await expect.poll(() => savedId(page, label), { timeout: POLL_MS }).toBe(id)
+  // clear transient pushable left on #vault by (a2)'s Run preview and soft-touch #vault ahead of
+  // HEARD before OLD is marked: without a separate comparator rank for acting, all three match
+  // 'proposals' and order by time (`OLD` > `#vault` > `HEARD`)
+  await page.evaluate(() => {
+    const v = window._item('#vault', true) as any
+    if (v?.pushable) v.pushable = false
+    v?.touch()
+  })
   await acting([act(noted, 'answering'), act(OLD_ID, 'editing')])
   await expect.poll(async () => (await ring(OLD))?.acting, { timeout: WAIT }).toBe(`${AGENT}: editing`)
   await page.evaluate(() => (window as any).MindBox.set('proposals'))
@@ -1790,10 +1806,19 @@ test("an agent's marks put the running mark on the items it is about to act on",
     .toEqual([true, 1])
   const heard = () => page.evaluate(id => (((window as any).__e2e_act_heard ?? []) as string[]).filter(from => from == id).length, vault_id)
   await page.evaluate(() => void ((window as any).__e2e_act_heard = []))
-  await acting([act(noted, 'answering')]) // the old item's mark clears: it falls behind the listener
+  // clear OLD's mark while marking #vault and HEARD: #vault and HEARD advance to now and OLD drops
+  // behind both during #vault's hook (shift-left on an in-place sort would skip HEARD)
+  await acting([act(noted, 'answering'), act(vault_id, 'watching'), act(HEARD_ID, 'reading')])
   await expect.poll(() => ring(OLD), { timeout: WAIT }).toEqual(STILL)
-  expect(await heard(), 'the listener behind #vault hears the delivery that cleared a mark ahead of them, once').toBe(1)
-  await page.evaluate(() => void ((window as any).__e2e_act_heard = []))
+  await expect.poll(async () => (([old, vault, heard]) => old > vault && old > heard)(await places([OLD_ID, vault_id, HEARD_ID])), { timeout: WAIT }).toBe(true)
+  expect(await heard(), 'the listener behind #vault hears the delivery that dropped an item ahead of them behind them, once').toBe(1)
+  await acting([act(noted, 'answering')])
+  await expect.poll(() => ring(HEARD), { timeout: WAIT }).toEqual(STILL)
+  await page.evaluate(() => {
+    ;(window._item('#vault', true) as any)?.touch()
+    ;(window as any).__e2e_act_heard = []
+  })
+  await expect.poll(async () => (([vault, heard]) => vault >= 0 && vault < heard)(await places([vault_id, HEARD_ID])), { timeout: WAIT }).toBe(true)
   await acting([act(noted, 'answering'), act(HEARD_ID, 'reading')]) // a mark on the listener itself: it moves ahead of #vault
   await expect.poll(() => ring(HEARD), { timeout: WAIT }).toEqual(ACTS('reading'))
   expect((([marked, vault]) => marked < vault)(await places([HEARD_ID, vault_id])), 'the marked listener is ahead of #vault').toBe(true)
@@ -1816,9 +1841,10 @@ test("an agent's marks put the running mark on the items it is about to act on",
   expect(await savedId(page, NOTED), 'the saved id a mark names is the item\'s still').toBe(noted)
 
   // (b2) the editor's step to the next item reaches a marked note (and still passes over a
-  // running one): on the unfiltered view the marked note ranks first with other visible items
-  // right after it; step down from the MindBox with Control+ArrowDown
-  await page.evaluate(() => (window as any).MindBox.set(''))
+  // running one): in a targetless search matching this row's items (so row 2's missing-tag
+  // diagnostic stays out of the way and remote writes in (c) do not fold NOTED/NEW behind
+  // sessionTime), the marked note ranks first with other visible items right after it
+  await page.evaluate(() => (window as any).MindBox.set('e2e_act'))
   await expect.poll(() => page.evaluate(([notedId]) => (window as any)._mindboxDebounced === false && (window as any).__items[0]?.id === notedId && !(window as any).__items[0]?.saving && !(window as any).__items[0]?.editing && document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden)').length >= 2, [id] as const), { timeout: POLL_MS }).toBe(true)
   const focusMindboxEnd = async () => {
     const mb = page.locator('#textarea-mindbox')

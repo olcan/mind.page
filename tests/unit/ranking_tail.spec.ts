@@ -52,7 +52,9 @@ const item = (id: string, time: number, state: object = {}) => ({
   editing: false,
   editingPromoted: false,
   running: 0, // a count (the _Item setter adds one per holder)
+  acting: '',
   hasError: false,
+  failedTests: false,
   previewable: false,
   pushable: false,
   target_nesting: -Infinity,
@@ -66,6 +68,7 @@ const item = (id: string, time: number, state: object = {}) => ({
   matchingTerms: [],
   matchingTermsSecondary: [],
   missingTags: [],
+  danglingTags: [],
   ...state,
 })
 // the item the query names, an item marked running (onEditorChange sets its time to now before the step)
@@ -112,32 +115,29 @@ function rank(
   return { tailIndex, lastRankedQuery: nextRankedQuery as string, errors, dummy: made.dummy, compare: made.compare! }
 }
 
-test('the dummy ranks below a running item, as an item ranked by time alone does', () => {
+test('a running item ranks by time in the tail with no comparator rank of its own', () => {
   const { dummy, compare } = rank([running()])
-  expect(compare(running(), item('by time', NOW - HOUR)), 'above an item ranked by time').toBeLessThan(0)
-  expect(compare(running(), dummy), 'and above the dummy').toBeLessThan(0)
-  // the cycle the missing attribute made: the dummy above the running item, which ranks above the child,
-  // which ranks above the dummy
-  expect([compare(running(), child()), compare(child(), dummy)].map(Math.sign)).toEqual([-1, -1])
+  expect(compare(running(), item('by time', NOW - HOUR)), 'above an older item ranked by time').toBeLessThan(0)
+  expect(compare(dummy, running()), 'below the tail dummy (time now + 1000)').toBeLessThan(0)
+  expect([compare(child(), running()), compare(child(), dummy)].map(Math.sign), 'below query-ranked children, no cycle').toEqual([
+    -1,
+    -1,
+  ])
 })
 
 test('the tail starts after the items the query ranks while an item is running', () => {
-  // a corpus in the order the query's last ranking left it, as at a re-ranking of the same query with nothing
-  // relevant changed (the scroll shortcut's Back): fourteen pinned items, the named item, the running item at
-  // index 15, the two ranked items, then the items ranked by time alone. As observed, V8 looked for the
-  // dummy's place among 64 or more sorted items at the indices 1, 3, 7, 15, ...: at 15 it met the running
-  // item and put the dummy above it, so the tail started at 16 with the two ranked items in it, the older
-  // one first
+  // fourteen pinned items, the named item, the two ranked children, then the running item first in the time
+  // tail (time = NOW) ahead of older items ranked by time alone
   const pin = (i: number) => ({ pinned: true, pinTerm: `#_pin/${10 + i}` })
   const pinned = _.times(14, i => item(`pinned ${i}`, NOW - 1000 * HOUR, pin(i)))
   const byTime = _.times(46, i => item(`by time ${i}`, NOW - (i + 1) * HOUR))
   const items = [...pinned, named(), running(), child(), grandchild(), ...byTime]
-  const order = items.map(item => item.id)
+  const expected = [...pinned, named(), child(), grandchild(), running(), ...byTime].map(it => it.id)
   const { tailIndex, errors } = rank(items)
-  const ranked = items.map(item => item.id)
+  const ranked = items.map(it => it.id)
   expect(errors).toEqual([])
-  expect(ranked, 'the order is the one the query ranked').toEqual(order)
-  expect([tailIndex, items[tailIndex].id]).toEqual([18, 'by time 0'])
+  expect(ranked, 'query-ranked children precede the running item, which leads the time tail').toEqual(expected)
+  expect([tailIndex, items[tailIndex].id, items[tailIndex + 1].id]).toEqual([17, 'running', 'by time 0'])
 })
 
 test('an edited log item stays in place while the ranked query is unchanged', () => {
@@ -203,7 +203,7 @@ test('an edited log item moves up with the edited items once the ranked query ch
   expect(atOther.errors).toEqual([])
   expect(atOther.compare(editedLog, atOther.dummy), 'promoted edited log ranks above dummy under another query').toBeLessThan(0)
   expect([editedLog.editingPromoted, editedLog.time]).toEqual([true, OLD_TIME])
-  expect(atOtherItems.map(i => i.id)).toEqual(['named', 'edited-non-log', 'edited-log', 'running', 'child', 'old-log'])
+  expect(atOtherItems.map(i => i.id)).toEqual(['named', 'edited-non-log', 'edited-log', 'child', 'running', 'old-log'])
 
   // returning to the original query (and re-ranking it): stays promoted until the edit ends
   const backItems = [newLog, running(), editedLog]
@@ -1256,4 +1256,917 @@ test('an in-place log pinned above a newly unique target stays in time order aft
     { passes: s2.passes, promoted: draft.editingPromoted, draftIdx, targetIdx, hideIndex: s2.hideIndex },
     'target trimming raises cutoff to 53 before filtering, leaving pinned draft unpromoted at index 51',
   ).toEqual({ passes: 1, promoted: false, draftIdx: 51, targetIdx: 52, hideIndex: 53 })
+})
+
+// --- The route's full ranking, lines and cut, and the oracle for running and acting items ---
+
+const timeTouchStep = source.match(
+  /\n {4}let now = Date\.now\(\)\n[\s\S]*?\n {6}idMatchItemIndices\.forEach\(index => \{\n {8}if \(!items\[index\]\.log\) items\[index\]\.time = now \+ 1 \/\/ prioritize\n {6}\}\)\n {4}\}\n/,
+)?.[0]
+if (!timeTouchStep) throw new Error('timeTouchStep not found in index.svelte')
+
+const fullSortStep = source.match(/\n {6}items = \[\.\.\.items\]\n[\s\S]*?\n {6}hideIndexFromRanking = tailIndex\n/)?.[0]
+if (!fullSortStep) throw new Error('fullSortStep not found in index.svelte')
+
+const fullToggleStep = source.match(
+  /\n {6}toggles = \[\]\n[\s\S]*?\n {8}console\.error\('invalid hideIndex', hideIndex, items\.length\)\n {6}\}\n/,
+)?.[0]
+if (!fullToggleStep) throw new Error('fullToggleStep not found in index.svelte')
+
+const hiddenRunningSrc = source.match(/\n {2}function hiddenRunning\([\s\S]*?\n {2}\}\n/)?.[0]
+if (!hiddenRunningSrc) throw new Error('hiddenRunning not found in index.svelte')
+const hiddenRunning = new Function('list', 'end', 'cutoff', `${hiddenRunningSrc}\nreturn hiddenRunning(list, end, cutoff)`) as (
+  list: any[],
+  end: number,
+  cutoff: number,
+) => number
+// a closed line in words: what its count says (the stylesheet hides it) and, beside it, the route's count
+// of the running or acting items the line hides; how the page shows the two is the browser rows' to check
+const renderClosedShowLabel = (items: any[], toggle: { start: number; end: number }, hideIndex: number) => {
+  const running = hiddenRunning(items, toggle.end, hideIndex)
+  return `show ${toggle.end - hideIndex} items` + (running ? ` (${running} running)` : '')
+}
+
+type ToggleEntry = { start: number; end: number; positionBased?: boolean; type?: string }
+type FullInput = {
+  items: any[]
+  text: string
+  context?: string[]
+  listing?: string[]
+  listingItemId?: string | null
+  idMatchIds?: string[]
+  keep_times?: boolean
+  lastRankedQuery?: string | null
+  hideIndex?: number
+  itemIdsOnLastEditorChange?: string[]
+  editorTextModified?: boolean
+  sessionTime?: number
+  restoredHideIndex?: number
+  now?: number
+}
+type FullResult = {
+  items: any[]
+  toggles: ToggleEntry[]
+  hideIndex: number
+  hideIndexMinimal: number
+  hideIndexFromRanking: number
+  hideIndexForSession: number
+  itemIdsOnLastEditorChange: string[]
+  lastRankedQuery: string
+  errors: string[]
+  passes: number
+}
+
+const liveFullPass = new Function(
+  'items',
+  'text',
+  'context',
+  'listing',
+  'listingItemIndex',
+  'idMatchItemIndices',
+  'keep_times',
+  'lastRankedQuery',
+  'hideIndex',
+  'itemIdsOnLastEditorChange',
+  'editorTextModified',
+  'sessionTime',
+  'restoredHideIndex',
+  'curNow',
+  '_',
+  'console',
+  'comparePinTerm',
+  'restart',
+  `const Date = { now: () => curNow }
+let regroupTimeRowsPending = false
+let hideIndexFromRanking = 0
+let hideIndexMinimal = 0
+let hideIndexForSession = 0
+let toggles = []
+let editingItems = []
+let oldestTime = Infinity
+let lastEditorChangeTime = Infinity
+let editorChangeInput = null
+let restartTextModified = false
+const typedInput = false
+const editorText = text
+const target = items.find(i => i.target) ?? null
+const updateItemLayout = () => {
+  editingItems = []
+  oldestTime = Infinity
+  for (let i = 0; i < items.length; i++) {
+    if (items[i].editing) editingItems.push(i)
+    if (items[i].time < oldestTime) oldestTime = items[i].time
+  }
+}
+const onEditorChange = (nextText, nextKeep) =>
+  restart(items, nextText, nextKeep, lastRankedQuery, restartTextModified)
+${timeTouchStep}
+${fullSortStep}
+      updateItemLayout()
+${fullToggleStep}
+return {
+  items,
+  toggles,
+  hideIndex,
+  hideIndexMinimal,
+  hideIndexFromRanking,
+  hideIndexForSession,
+  itemIdsOnLastEditorChange,
+  lastRankedQuery,
+}`,
+)
+
+function runLiveFull(state: FullInput): FullResult {
+  let passes = 0
+  const errors: string[] = []
+  const log = { error: (...args: unknown[]) => void errors.push(args.join(' ')) }
+  const curNow = state.now ?? NOW
+  const context = state.context ?? (state.text == '#log' || !state.text ? [] : [state.text])
+  const listing = state.listing ?? (state.text == '#log' || !state.text ? [] : [state.text])
+  const exec = (
+    curItems: any[],
+    curText: string,
+    curKeep: boolean,
+    curLastQ: string | null,
+    curModified: boolean,
+  ): Omit<FullResult, 'errors' | 'passes'> => {
+    passes++
+    if (passes > 5) throw new Error('runLiveFull exceeded 5 passes')
+    const listingItemIndex = state.listingItemId ? curItems.findIndex(i => i.id == state.listingItemId) : -1
+    const idMatchItemIndices = (state.idMatchIds ?? [])
+      .map(id => curItems.findIndex(i => i.id == id))
+      .filter(idx => idx >= 0)
+    return liveFullPass(
+      curItems,
+      curText,
+      context,
+      listing,
+      listingItemIndex,
+      idMatchItemIndices,
+      curKeep,
+      curLastQ,
+      state.hideIndex ?? 0,
+      state.itemIdsOnLastEditorChange ?? [],
+      curModified,
+      state.sessionTime ?? curNow + 1,
+      state.restoredHideIndex ?? 0,
+      curNow,
+      _,
+      log,
+      comparePinTerm,
+      (nextItems: any[], nextText: string, nextKeep: boolean, nextLastQ: string, carriedModified: boolean) =>
+        exec(nextItems, nextText, nextKeep, nextLastQ, carriedModified),
+    )
+  }
+  const res = exec(
+    state.items,
+    state.text,
+    state.keep_times ?? false,
+    state.lastRankedQuery ?? state.text.trim().toLowerCase(),
+    state.editorTextModified ?? false,
+  )
+  return { ...res, errors, passes }
+}
+
+// The oracle: running and acting have no rank of their own, so a list ranks exactly as the same list
+// with its active non-log items idle and their time set to now (the time `onEditorChange` gives them).
+// Both sides run the route's real pipeline; the comparison with the release before this rule is not kept here.
+const cloneItems = (list: any[]) =>
+  list.map(it => ({
+    ...it,
+    matchingTerms: [...it.matchingTerms],
+    matchingTermsSecondary: [...it.matchingTermsSecondary],
+    missingTags: [...it.missingTags],
+    danglingTags: [...(it.danglingTags ?? [])],
+  }))
+
+const asTouchedIdle = (list: any[], now = NOW) =>
+  cloneItems(list).map(it => ({
+    ...it,
+    running: 0,
+    acting: '',
+    time: (it.running || it.acting) && !it.log ? now : it.time,
+  }))
+
+const shapeOf = (res: FullResult) => ({
+  order: res.items.map(i => i.id),
+  times: res.items.map(i => i.time),
+  toggles: res.toggles.map(t => ({
+    start: t.start,
+    end: t.end,
+    positionBased: Boolean(t.positionBased),
+    type: t.type ?? null,
+  })),
+  hideIndex: res.hideIndex,
+  hideIndexMinimal: res.hideIndexMinimal,
+  hideIndexFromRanking: res.hideIndexFromRanking,
+  hideIndexForSession: res.hideIndexForSession,
+  errors: res.errors,
+})
+
+const closedShowLabelOf = (res: FullResult): string | null => {
+  const closed = res.toggles.find(t => t.start <= res.hideIndex && res.hideIndex < t.end)
+  return closed ? renderClosedShowLabel(res.items, closed, res.hideIndex) : null
+}
+
+function assertMatchesOracle(input: FullInput, label: string) {
+  const now = input.now ?? NOW
+  const live = runLiveFull({ ...input, items: cloneItems(input.items) })
+  const oracle = runLiveFull({ ...input, items: asTouchedIdle(input.items, now) })
+  expect(shapeOf(live), `${label}: order, lines, and cut match the same list with its active non-log items idle and touched now`).toEqual(
+    shapeOf(oracle),
+  )
+  return { live, oracle }
+}
+
+function mulberry32(seed: number) {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = Math.imul(a ^ (a >>> 15), 1 | a)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+const VIEW_MODES = [
+  'empty',
+  'search_match',
+  'search_no_match',
+  'target_leaf',
+  'target_children',
+  'target_listing',
+  'multi_target',
+  'log_view',
+] as const
+
+function generateViewCase(rng: () => number, mode: (typeof VIEW_MODES)[number]): FullInput {
+  const DAY = 24 * HOUR
+  const now = NOW + Math.floor(rng() * 100_000)
+  const sessionTime = now - Math.floor(rng() * 30 * 60 * 1000)
+  const count = 4 + Math.floor(rng() * 16)
+  const items: any[] = []
+  let text = ''
+  let context: string[] = []
+  let listing: string[] = []
+  let listingItemId: string | null = null
+  const idMatchIds: string[] = []
+
+  const randTime = () => {
+    const bucket = rng()
+    if (bucket < 0.25) return sessionTime + Math.floor(rng() * Math.max(1, now - sessionTime))
+    if (bucket < 0.55) return sessionTime - Math.floor(rng() * 6 * HOUR) - 1000
+    if (bucket < 0.85) return now - (1 + Math.floor(rng() * 15)) * DAY
+    return now - (30 + Math.floor(rng() * 180)) * DAY
+  }
+
+  for (let i = 0; i < count; i++) {
+    const log = rng() < (mode == 'log_view' ? 0.55 : 0.18)
+    const dotted = !log && rng() < 0.04
+    const pinned = !dotted && !log && rng() < 0.12
+    const editing = rng() < 0.07
+    const editingPromoted = editing && log && rng() < 0.4
+    const actRoll = rng()
+    items.push(
+      item(`i_${i}`, randTime(), {
+        log,
+        dotted,
+        dotTerm: dotted ? `#_pin/dot/${i}` : '',
+        pinned,
+        pinTerm: pinned ? `#_pin/${i}` : '',
+        editing,
+        editingPromoted,
+        hasError: rng() < 0.08,
+        previewable: rng() < 0.07,
+        pushable: rng() < 0.09,
+        missingTags: rng() < 0.1 ? ['#missing_x'] : [],
+        running: actRoll < 0.2 ? (rng() < 0.25 ? 2 : 1) : 0,
+        acting: actRoll >= 0.12 && actRoll < 0.28 ? 'agent: working' : '',
+        aboveFold: i < 4 ? rng() < 0.7 : rng() < 0.15,
+      }),
+    )
+  }
+
+  if (mode == 'search_match') {
+    text = 'needle'
+    for (let i = 0; i < items.length; i++) {
+      if (i == 0 || rng() < 0.35) {
+        const secondary = i > 0 && rng() < 0.25
+        items[i].matching = !secondary
+        if (secondary) items[i].matchingTermsSecondary = ['needle']
+        else {
+          items[i].matchingTerms = ['needle']
+          items[i].prefixMatch = rng() < 0.4
+          items[i].tagMatches = rng() < 0.3 ? 1 : 0
+        }
+      }
+    }
+  } else if (mode == 'search_no_match') {
+    text = 'nomatch'
+  } else if (mode == 'target_leaf' || mode == 'target_children') {
+    text = '#t'
+    context = ['#t']
+    listing = ['#t']
+    Object.assign(items[0], {
+      pinned: false,
+      dotted: false,
+      target: true,
+      uniqueLabel: '#t',
+      target_nesting: 0,
+      firstTagMatch: true,
+      tagMatches: 1,
+      labelMatch: true,
+      prefixMatch: true,
+      matching: true,
+      matchingTerms: ['#t'],
+    })
+    listingItemId = items[0].id
+    if (mode == 'target_leaf' && items.length > 1 && rng() < 0.4) {
+      items[1].target_context = true
+      items[1].uniqueLabel = '#ctx'
+      context = ['#t', '#ctx']
+    }
+    if (mode == 'target_children') {
+      for (let i = 1; i < items.length; i++) {
+        if (i <= 2 || rng() < 0.3) {
+          items[i].uniqueLabel = i % 2 == 0 ? `#t/c${i}` : `#t/c/d${i}`
+          items[i].target_nesting = i % 2 == 0 ? -1 : -2
+          items[i].firstTagMatch = rng() < 0.5
+          items[i].tagMatches = 1
+          items[i].matching = true
+          items[i].matchingTerms = ['#t']
+          if (rng() < 0.2) {
+            items[i].pinnedMatch = true
+            items[i].pinnedMatchTerm = `#_t/pin/${i}`
+          }
+        }
+      }
+    }
+  } else if (mode == 'target_listing') {
+    text = '#agenda'
+    context = ['#agenda']
+    Object.assign(items[0], {
+      pinned: false,
+      dotted: false,
+      target: true,
+      uniqueLabel: '#agenda',
+      target_nesting: 0,
+      firstTagMatch: true,
+      tagMatches: 1,
+      labelMatch: true,
+      prefixMatch: true,
+      matching: true,
+      matchingTerms: ['#agenda'],
+    })
+    listingItemId = items[0].id
+    const listed: string[] = []
+    for (let i = 1; i < Math.min(items.length, 4); i++) {
+      if (i == 1 || rng() < 0.5) {
+        items[i].uniqueLabel = `#remote_${i}`
+        listed.push(`#remote_${i}`)
+        if (rng() < 0.3) {
+          items[i].matching = true
+          items[i].matchingTerms = ['#agenda']
+        }
+      }
+    }
+    listing = [...listed.reverse(), '#agenda']
+  } else if (mode == 'multi_target') {
+    text = 'id:i_0 id:i_1 needle'
+    const numTargets = Math.min(items.length, rng() < 0.5 ? 2 : 3)
+    for (let i = 0; i < numTargets; i++) {
+      Object.assign(items[i], {
+        pinned: false,
+        dotted: false,
+        target: true,
+        matching: true,
+        matchingTerms: rng() < 0.5 ? [`id:i_${i}`, 'needle'] : [`id:i_${i}`],
+      })
+      idMatchIds.push(items[i].id)
+    }
+    for (let i = numTargets; i < items.length; i++) {
+      if (rng() < 0.25) {
+        items[i].matching = true
+        items[i].matchingTerms = ['needle']
+      }
+    }
+  } else if (mode == 'log_view') {
+    text = '#log'
+    for (const it of items) {
+      if (it.log) {
+        it.matching = true
+        it.firstTagMatch = true
+        it.tagMatches = 1
+        it.matchingTerms = ['#log']
+      }
+    }
+  }
+
+  if (!items.some(it => it.running || it.acting)) {
+    const idx = Math.floor(rng() * items.length)
+    if (rng() < 0.5) items[idx].running = 1
+    else items[idx].acting = 'agent: acting'
+  }
+
+  const editorTextModified = rng() < 0.6
+  const hideIndex = editorTextModified ? 0 : Math.floor(rng() * (items.length + 1))
+  const priorIds = items.map(i => i.id)
+  if (!editorTextModified && rng() < 0.5 && priorIds.length >= 2) {
+    const a = Math.floor(rng() * priorIds.length)
+    const b = Math.floor(rng() * priorIds.length)
+    ;[priorIds[a], priorIds[b]] = [priorIds[b], priorIds[a]]
+  }
+  return {
+    items,
+    text,
+    context,
+    listing,
+    listingItemId,
+    idMatchIds,
+    keep_times: rng() < 0.2,
+    lastRankedQuery: editorTextModified ? (rng() < 0.5 ? '' : 'prev') : text.trim().toLowerCase(),
+    hideIndex,
+    itemIdsOnLastEditorChange: editorTextModified ? [] : priorIds,
+    editorTextModified,
+    sessionTime,
+    now,
+    restoredHideIndex: rng() < 0.15 ? Math.floor(rng() * (items.length + 1)) : 0,
+  }
+}
+
+test('a closed line counts each running or acting item of its hidden range once', () => {
+  const list = [
+    item('above', NOW, { running: 1 }), // above cutoff: not counted
+    item('plain', NOW - HOUR),
+    item('nested', NOW - 2 * HOUR, { running: 2 }), // running > 1: counted once
+    item('acting', NOW - 3 * HOUR, { acting: 'agent: editing' }), // acting alone: counted once
+    item('both', NOW - 4 * HOUR, { running: 1, acting: 'agent: writing' }), // running && acting: counted once
+    item('beyond', NOW - 5 * HOUR, { running: 1 }), // past toggle.end: not counted
+  ]
+  expect(renderClosedShowLabel(list, { start: 1, end: 2 }, 1), 'no running items in hidden range').toBe('show 1 items')
+  expect(renderClosedShowLabel(list, { start: 1, end: 5 }, 1), 'three distinct running/acting items in [1, 5)').toBe(
+    'show 4 items (3 running)',
+  )
+  expect(renderClosedShowLabel(list, { start: 1, end: 5 }, 3), 'partial slice [3, 5) counts only items from cutoff').toBe(
+    'show 2 items (2 running)',
+  )
+})
+
+test('oracle: generated lists across all eight views rank as the same lists with their active non-log items idle and touched now', () => {
+  const rng = mulberry32(20261130)
+  for (const mode of VIEW_MODES) {
+    for (let t = 0; t < 50; t++) {
+      const c = generateViewCase(rng, mode)
+      const { live } = assertMatchesOracle(c, `${mode}#${t}`)
+      const closed = live.toggles.find(tg => tg.start <= live.hideIndex && live.hideIndex < tg.end)
+      if (closed) {
+        let wantRunning = 0
+        for (let i = live.hideIndex; i < closed.end; i++) {
+          if (live.items[i]?.running || live.items[i]?.acting) wantRunning++
+        }
+        const want =
+          wantRunning > 0
+            ? `show ${closed.end - live.hideIndex} items (${wantRunning} running)`
+            : `show ${closed.end - live.hideIndex} items`
+        expect(renderClosedShowLabel(live.items, closed, live.hideIndex), `${mode}#${t} closed label`).toBe(want)
+      }
+    }
+  }
+})
+
+// --- The eight sequences of the three reviews (plus R0 #5 listing and R1 #2 multi-target) ---
+
+test('review 0 #1: empty box with two runs (and folded companion) matches oracle', () => {
+  const SESSION = NOW - 10 * 60 * 1000
+  const mkCorpus = () => [
+    item('R', NOW - 1000, { aboveFold: true }),
+    item('S', NOW - 5 * HOUR),
+    item('T', NOW - 6 * HOUR),
+  ]
+
+  // Open empty box: R is touched in session, S and T are older.
+  // R starts running (T1), then S starts running at the same timestamp T1 (R stays index 0):
+  // visible prefix ['R'] is unchanged, so hideIndex stays 1 and closed line offers `show 1 items (1 running)` for S.
+  const list = mkCorpus()
+  const s0 = assertMatchesOracle({ items: list, text: '', sessionTime: SESSION, editorTextModified: true, now: NOW }, 'R0#1 s0').live
+  expect([s0.items.slice(0, s0.hideIndex).map(i => i.id), closedShowLabelOf(s0)]).toEqual([['R'], 'show 2 items'])
+
+  s0.items.find(i => i.id == 'R').running = 1
+  const s1 = assertMatchesOracle(
+    {
+      items: s0.items,
+      text: '',
+      sessionTime: SESSION,
+      hideIndex: s0.hideIndex,
+      itemIdsOnLastEditorChange: s0.itemIdsOnLastEditorChange,
+      now: NOW + 100,
+    },
+    'R0#1 s1 (R starts)',
+  ).live
+  expect([s1.items.slice(0, s1.hideIndex).map(i => i.id), closedShowLabelOf(s1)]).toEqual([['R'], 'show 2 items'])
+
+  s1.items.find(i => i.id == 'S').running = 1
+  const s2 = assertMatchesOracle(
+    {
+      items: s1.items,
+      text: '',
+      sessionTime: SESSION,
+      hideIndex: s1.hideIndex,
+      itemIdsOnLastEditorChange: s1.itemIdsOnLastEditorChange,
+      now: NOW + 100,
+    },
+    'R0#1 s2 (S starts at same ms)',
+  ).live
+  expect([s2.items.slice(0, s2.hideIndex).map(i => i.id), closedShowLabelOf(s2)]).toEqual([
+    ['R'],
+    'show 1 items (1 running)',
+  ])
+
+  // Contrast: R is idle (earlier touch), S starts running later (NOW + 100 > R.time): S jumps to index 0,
+  // visible prefix changes ['R'] -> ['S'], so both S and R show under the open session line.
+  const idleS = mkCorpus()
+  const i0 = assertMatchesOracle({ items: idleS, text: '', sessionTime: SESSION, editorTextModified: true, now: NOW }, 'R0#1 idle s0').live
+  i0.items.find(i => i.id == 'S').running = 1
+  const i1 = assertMatchesOracle(
+    {
+      items: i0.items,
+      text: '',
+      sessionTime: SESSION,
+      hideIndex: i0.hideIndex,
+      itemIdsOnLastEditorChange: i0.itemIdsOnLastEditorChange,
+      now: NOW + 100,
+    },
+    'R0#1 idle s1 (S jumps ahead of idle R)',
+  ).live
+  expect([i1.items.slice(0, i1.hideIndex).map(i => i.id), closedShowLabelOf(i1)]).toEqual([['S', 'R'], 'show 1 items'])
+
+  // Folded companion: user folds the session line (hideIndex = 0), then R and S start running.
+  // Stays closed at 0 with `show 2 items (2 running)`.
+  const f1Items = cloneItems(s0.items)
+  f1Items.find(i => i.id == 'R').running = 1
+  const f1 = assertMatchesOracle(
+    {
+      items: f1Items,
+      text: '',
+      sessionTime: SESSION,
+      hideIndex: 0,
+      itemIdsOnLastEditorChange: s0.itemIdsOnLastEditorChange,
+      now: NOW + 100,
+    },
+    'R0#1 folded R starts',
+  ).live
+  f1.items.find(i => i.id == 'S').running = 1
+  const f2 = assertMatchesOracle(
+    {
+      items: f1.items,
+      text: '',
+      sessionTime: SESSION,
+      hideIndex: f1.hideIndex,
+      itemIdsOnLastEditorChange: f1.itemIdsOnLastEditorChange,
+      now: NOW + 200,
+    },
+    'R0#1 folded S starts',
+  ).live
+  expect([f2.hideIndex, closedShowLabelOf(f2)]).toEqual([0, 'show 2 items (2 running)'])
+})
+
+test('review 0 #2: leaf target with touched note, hidden run starts then finishes matches oracle', () => {
+  const SESSION = NOW - 10 * 60 * 1000
+  const list = [
+    item('T', NOW, { target: true, uniqueLabel: '#t', target_nesting: 0, matching: true, aboveFold: true }),
+    item('S', NOW - 1000, { aboveFold: true }),
+    item('R', NOW - 5 * HOUR),
+  ]
+  const s0 = assertMatchesOracle(
+    { items: list, text: '#t', listingItemId: 'T', sessionTime: SESSION, editorTextModified: true, now: NOW },
+    'R0#2 s0',
+  ).live
+  expect(s0.items.slice(0, s0.hideIndex).map(i => i.id)).toEqual(['T', 'S'])
+
+  s0.items.find(i => i.id == 'R').running = 1
+  const s1 = assertMatchesOracle(
+    {
+      items: s0.items,
+      text: '#t',
+      listingItemId: 'T',
+      sessionTime: SESSION,
+      hideIndex: s0.hideIndex,
+      itemIdsOnLastEditorChange: s0.itemIdsOnLastEditorChange,
+      now: NOW + 100,
+    },
+    'R0#2 s1 (R starts)',
+  ).live
+  expect(s1.items.slice(0, s1.hideIndex).map(i => i.id), 'visible count grows 2 -> 3 with S still visible').toEqual([
+    'T',
+    'R',
+    'S',
+  ])
+
+  s1.items.find(i => i.id == 'R').running = 0
+  const s2 = assertMatchesOracle(
+    {
+      items: s1.items,
+      text: '#t',
+      listingItemId: 'T',
+      sessionTime: SESSION,
+      hideIndex: s1.hideIndex,
+      itemIdsOnLastEditorChange: s1.itemIdsOnLastEditorChange,
+      now: NOW + 200,
+    },
+    'R0#2 s2 (R finishes)',
+  ).live
+  expect(s2.items.slice(0, s2.hideIndex).map(i => i.id), 'visible count stays 3 after run ends').toEqual(['T', 'R', 'S'])
+})
+
+test('review 0 #3: visible diagnostics (missing tag under leaf target, non-log error under #log) match oracle', () => {
+  const SESSION = NOW - 10 * 60 * 1000
+  // (3a) Leaf target T + missing-tag diagnostic D + older R starts running: D stays prominent above R.
+  const leafList = [
+    item('T', NOW, { target: true, uniqueLabel: '#t', target_nesting: 0, matching: true, aboveFold: true }),
+    item('D', NOW - 10 * HOUR, { missingTags: ['#missing'], aboveFold: true }),
+    item('R', NOW - 5 * HOUR),
+    item('O', NOW - 8 * HOUR),
+  ]
+  const l0 = assertMatchesOracle(
+    { items: leafList, text: '#t', listingItemId: 'T', sessionTime: SESSION, editorTextModified: true, now: NOW },
+    'R0#3a s0',
+  ).live
+  expect(l0.items.slice(0, l0.hideIndex).map(i => i.id)).toEqual(['T', 'D'])
+  l0.items.find(i => i.id == 'R').running = 1
+  const l1 = assertMatchesOracle(
+    {
+      items: l0.items,
+      text: '#t',
+      listingItemId: 'T',
+      sessionTime: SESSION,
+      hideIndex: l0.hideIndex,
+      itemIdsOnLastEditorChange: l0.itemIdsOnLastEditorChange,
+      now: NOW + 100,
+    },
+    'R0#3a s1 (R starts)',
+  ).live
+  // D stays above the first line (hideIndexFromRanking == 2), R sits in the session line [2, 3) below D.
+  expect([l1.hideIndexFromRanking, l1.items.map(i => i.id)]).toEqual([2, ['T', 'D', 'R', 'O']])
+  expect(renderClosedShowLabel(l1.items, { start: 2, end: 3 }, 2)).toBe('show 1 items (1 running)')
+
+  // (3b) #log with running log L, non-log ERROR: E, touched note N: L precedes E; [L, E] open by default.
+  const logList = [
+    item('L', NOW - 2 * HOUR, { log: true, running: 1, matching: true, firstTagMatch: true, tagMatches: 1, aboveFold: true }),
+    item('E', NOW - 3 * HOUR, { hasError: true, aboveFold: true }),
+    item('N', NOW - 1000),
+  ]
+  const g0 = assertMatchesOracle(
+    { items: logList, text: '#log', context: [], listing: [], sessionTime: SESSION, editorTextModified: true, now: NOW },
+    'R0#3b #log',
+  ).live
+  expect([g0.items.slice(0, g0.hideIndex).map(i => i.id), g0.toggles[0]]).toEqual([
+    ['L', 'E'],
+    { start: 0, end: 2, positionBased: true, type: 'unpinned' },
+  ])
+  expect(renderClosedShowLabel(g0.items, g0.toggles[0], 0)).toBe('show 2 items (1 running)')
+})
+
+test('review 0 #4: empty box with open in-place #_log editor and older item running matches oracle', () => {
+  const SESSION = NOW - 10 * 60 * 1000
+  const list = [
+    item('D', NOW - 1000, { log: true, editing: true, aboveFold: true }),
+    item('O', NOW - 2000, { aboveFold: true }),
+    item('R', NOW - 5 * HOUR),
+  ]
+  const s0 = assertMatchesOracle(
+    { items: list, text: '', sessionTime: SESSION, editorTextModified: true, now: NOW },
+    'R0#4 s0',
+  ).live
+  expect(s0.items.slice(0, s0.hideIndex).map(i => i.id)).toEqual(['D', 'O'])
+
+  s0.items.find(i => i.id == 'R').running = 1
+  const s1 = assertMatchesOracle(
+    {
+      items: s0.items,
+      text: '',
+      sessionTime: SESSION,
+      hideIndex: s0.hideIndex,
+      itemIdsOnLastEditorChange: s0.itemIdsOnLastEditorChange,
+      now: NOW + 100,
+    },
+    'R0#4 s1 (R starts)',
+  ).live
+  // R moves to index 0 (time = NOW + 100 > D.time); D stays unpromoted and visible in [0, 2); O sits behind [2, 3).
+  expect([s1.items.map(i => i.id), s1.hideIndex]).toEqual([['R', 'D', 'O'], 2])
+  expect(s1.toggles[0]).toMatchObject({ start: 0, end: 2, positionBased: true })
+  expect(s1.items.find(i => i.id == 'D').editingPromoted).toBe(false)
+})
+
+test('review 0 #5: target #agenda listing #remote with unrelated touched note matches oracle', () => {
+  const SESSION = NOW - 10 * 60 * 1000
+  const list = [
+    item('agenda', NOW, { target: true, uniqueLabel: '#agenda', target_nesting: 0, matching: true, aboveFold: true }),
+    item('remote', NOW - 5 * HOUR, { uniqueLabel: '#remote', running: 1 }),
+    item('N', NOW - 1000),
+    item('O', NOW - 8 * HOUR),
+  ]
+  const s0 = assertMatchesOracle(
+    {
+      items: list,
+      text: '#agenda',
+      context: ['#agenda'],
+      listing: ['#remote', '#agenda'],
+      listingItemId: 'agenda',
+      sessionTime: SESSION,
+      editorTextModified: true,
+      now: NOW,
+    },
+    'R0#5 listing',
+  ).live
+  // Only #remote sits in the first closed line [1, 2); opening it reveals #remote alone, keeping N hidden behind [2, 3).
+  expect([s0.items.slice(0, s0.hideIndex).map(i => i.id), closedShowLabelOf(s0)]).toEqual([
+    ['agenda'],
+    'show 1 items (1 running)',
+  ])
+  expect(s0.toggles[0]).toMatchObject({ start: 1, end: 2, positionBased: true })
+})
+
+test('review 1 #1a: leaf target pushable+running P clears pushable while folded matches oracle', () => {
+  const SESSION = NOW - 10 * 60 * 1000
+  const list = [
+    item('T', NOW, { target: true, uniqueLabel: '#t', target_nesting: 0, matching: true, aboveFold: true }),
+    item('P', NOW - 2000, { pushable: true, running: 1, aboveFold: true }),
+    item('R', NOW - 3000, { running: 1 }),
+    item('N', NOW - 4000),
+    item('O', NOW - 8 * HOUR),
+  ]
+  const s0 = assertMatchesOracle(
+    { items: list, text: '#t', listingItemId: 'T', sessionTime: SESSION, editorTextModified: true, now: NOW },
+    'R1#1a s0',
+  ).live
+  // Fold session toggle [2, 4) -> hideIndex = 2 ([T, P] visible, [R, N] hidden behind `show 2 items (1 running)`).
+  const foldedHide = 2
+  expect(renderClosedShowLabel(s0.items, { start: 2, end: 4 }, foldedHide)).toBe('show 2 items (1 running)')
+
+  s0.items.find(i => i.id == 'P').pushable = false
+  const s1 = assertMatchesOracle(
+    {
+      items: s0.items,
+      text: '#t',
+      listingItemId: 'T',
+      sessionTime: SESSION,
+      hideIndex: foldedHide,
+      itemIdsOnLastEditorChange: s0.itemIdsOnLastEditorChange,
+      now: NOW + 100,
+    },
+    'R1#1a s1 (P.pushable clears)',
+  ).live
+  // Order stays [T, P, R, N, O], visible prefix [T, P] unchanged: cut stays 2 and N is NOT revealed.
+  expect([s1.items.slice(0, s1.hideIndex).map(i => i.id), closedShowLabelOf(s1)]).toEqual([
+    ['T', 'P'],
+    'show 2 items (1 running)',
+  ])
+})
+
+test('review 1 #1b: empty box with running R and pushable P clears pushable while folded matches oracle', () => {
+  const SESSION = NOW - 10 * 60 * 1000
+  const list = [
+    item('P', NOW - 1000, { pushable: true, aboveFold: true }),
+    item('R', NOW - 5 * HOUR, { running: 1 }),
+    item('N', NOW - 2000),
+    item('O', NOW - 8 * HOUR),
+  ]
+  const s0 = assertMatchesOracle(
+    { items: list, text: '', sessionTime: SESSION, editorTextModified: true, now: NOW },
+    'R1#1b s0',
+  ).live
+  // Fold session line [1, 3) -> hideIndex = 1 ([P] visible; [R, N] hidden behind `show 2 items (1 running)`).
+  const foldedHide = 1
+  expect(renderClosedShowLabel(s0.items, { start: 1, end: 3 }, foldedHide)).toBe('show 2 items (1 running)')
+
+  // Clear P.pushable: R (time = NOW + 100 > P.time) moves ahead of P, changing visible prefix ['P'] -> ['R'],
+  // so hideIndex resets to hideIndexForSession (3 -> [R, P, N]), matching release with R saved to now.
+  s0.items.find(i => i.id == 'P').pushable = false
+  const s1 = assertMatchesOracle(
+    {
+      items: s0.items,
+      text: '',
+      sessionTime: SESSION,
+      hideIndex: foldedHide,
+      itemIdsOnLastEditorChange: s0.itemIdsOnLastEditorChange,
+      now: NOW + 100,
+    },
+    'R1#1b s1 (P.pushable clears)',
+  ).live
+  expect([s1.items.slice(0, s1.hideIndex).map(i => i.id), closedShowLabelOf(s1)]).toEqual([['R', 'P', 'N'], 'show 1 items'])
+})
+
+test('review 1 #1c: leaf target pinned P deleted while runner R is visible matches oracle', () => {
+  const SESSION = NOW - 10 * 60 * 1000
+  const list = [
+    item('P', NOW - 10 * HOUR, { pinned: true, pinTerm: '#_pin/a', aboveFold: true }),
+    item('T', NOW, { target: true, uniqueLabel: '#t', target_nesting: 0, matching: true, aboveFold: true }),
+    item('R', NOW - 5 * HOUR, { running: 1 }),
+    item('O', NOW - 8 * HOUR),
+  ]
+  const s0 = assertMatchesOracle(
+    { items: list, text: '#t', listingItemId: 'T', sessionTime: SESSION, editorTextModified: true, now: NOW },
+    'R1#1c s0',
+  ).live
+  expect(s0.items.slice(0, s0.hideIndex).map(i => i.id)).toEqual(['P', 'T', 'R'])
+
+  // Delete P at index 0 (route decrements hideIndex 3 -> 2 before re-ranking)
+  const afterDelete = cloneItems(s0.items)
+  afterDelete.splice(0, 1)
+  const s1 = assertMatchesOracle(
+    {
+      items: afterDelete,
+      text: '#t',
+      listingItemId: 'T',
+      sessionTime: SESSION,
+      hideIndex: s0.hideIndex - 1,
+      itemIdsOnLastEditorChange: s0.itemIdsOnLastEditorChange,
+      now: NOW + 100,
+    },
+    'R1#1c s1 (P deleted)',
+  ).live
+  // Reader keeps [T, R] visible; R is never hidden by deleting P.
+  expect([s1.items.slice(0, s1.hideIndex).map(i => i.id), closedShowLabelOf(s1)]).toEqual([['T', 'R'], 'show 1 items'])
+})
+
+test('review 1 #2: multi-target query id:a id:b needle keeps target order idle and with runner', () => {
+  const SESSION = NOW - 10 * 60 * 1000
+  const mk = (runningR: number) => [
+    item('a', NOW - 5 * HOUR, { target: true, matching: true, matchingTerms: ['id:a', 'needle'], aboveFold: true }),
+    item('b', NOW - 4 * HOUR, { target: true, matching: true, matchingTerms: ['id:b'], missingTags: ['#m'], aboveFold: true }),
+    item('R', NOW - 8 * HOUR, { running: runningR }),
+    item('O', NOW - 9 * HOUR),
+  ]
+  const idle = assertMatchesOracle(
+    { items: mk(0), text: 'id:a id:b needle', context: [], listing: [], idMatchIds: ['a', 'b'], sessionTime: SESSION, editorTextModified: true, now: NOW },
+    'R1#2 idle',
+  ).live
+  expect(idle.items.slice(0, 2).map(i => i.id)).toEqual(['a', 'b'])
+
+  const active = assertMatchesOracle(
+    { items: mk(1), text: 'id:a id:b needle', context: [], listing: [], idMatchIds: ['a', 'b'], sessionTime: SESSION, editorTextModified: true, now: NOW },
+    'R1#2 active',
+  ).live
+  expect([active.items.slice(0, active.hideIndex).map(i => i.id), closedShowLabelOf(active)]).toEqual([
+    ['a', 'b', 'R'],
+    'show 1 items',
+  ])
+})
+
+test('review 2: Back to leaf target with saved cut 2 after 1 or 2 runs started while away matches oracle', () => {
+  const SESSION = NOW - 10 * 60 * 1000
+  for (const runners of [['R1'], ['R1', 'R2']] as const) {
+    const list = [
+      item('T', NOW, { target: true, uniqueLabel: '#t', target_nesting: 0, matching: true, aboveFold: true }),
+      item('S', NOW - 1000, { aboveFold: true }),
+      item('R1', NOW - 5 * HOUR),
+      item('R2', NOW - 6 * HOUR),
+      item('O', NOW - 8 * HOUR),
+    ]
+    const beforeLeave = assertMatchesOracle(
+      { items: list, text: '#t', listingItemId: 'T', sessionTime: SESSION, editorTextModified: true, now: NOW },
+      `R2 (${runners.length}) before leave`,
+    ).live
+    const savedCut = beforeLeave.hideIndex
+    expect([savedCut, beforeLeave.items.slice(0, savedCut).map(i => i.id)]).toEqual([2, ['T', 'S']])
+
+    // Away from T, start 1 (or 2) runs, then press Back to T: onEditorChange ranks T (editorTextModified: true),
+    // then onPopState applies hideIndex = Math.max(hideIndex, savedCut), followed by an unchanged passive ranking.
+    const returning = cloneItems(beforeLeave.items)
+    for (const id of runners) returning.find(i => i.id == id).running = 1
+    const backInput: FullInput = {
+      items: returning,
+      text: '#t',
+      listingItemId: 'T',
+      sessionTime: SESSION,
+      editorTextModified: true,
+      now: NOW + 100,
+    }
+    const { live: atBack, oracle: oracleBack } = assertMatchesOracle(backInput, `R2 (${runners.length}) Back ranking`)
+    atBack.hideIndex = Math.max(atBack.hideIndex, savedCut)
+    oracleBack.hideIndex = Math.max(oracleBack.hideIndex, savedCut)
+    expect(shapeOf(atBack)).toEqual(shapeOf(oracleBack))
+
+    const expectedVisible = ['T', ...runners, 'S']
+    expect(atBack.items.slice(0, atBack.hideIndex).map(i => i.id), 'immediately after Back: no split').toEqual(
+      expectedVisible,
+    )
+
+    // Unchanged passive ranking immediately after Back: visible list does not change.
+    const afterPassive = assertMatchesOracle(
+      {
+        items: atBack.items,
+        text: '#t',
+        listingItemId: 'T',
+        sessionTime: SESSION,
+        hideIndex: atBack.hideIndex,
+        itemIdsOnLastEditorChange: atBack.itemIdsOnLastEditorChange,
+        now: NOW + 100,
+      },
+      `R2 (${runners.length}) passive after Back`,
+    ).live
+    expect(afterPassive.items.slice(0, afterPassive.hideIndex).map(i => i.id), 'unchanged after passive ranking').toEqual(
+      expectedVisible,
+    )
+  }
 })

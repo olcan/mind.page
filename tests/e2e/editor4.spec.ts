@@ -1229,8 +1229,8 @@ test("a change that no user action triggered adds no history entry: a re-orderin
   // (the mark set on the launch's entry first: a pushable item ranks under the target whatever its time)
   await onEntry(() => quiet('pushable'), "a pushable mark taken off by a timer of item code on a tag click's entry")
   await onEntry(() => quiet('touch'), "a touch from a timer of item code on a tag click's entry")
-  await onEntry(() => quiet('running'), "a running mark from a timer of item code on a tag click's entry")
   await onEntry(remote, "a change from another client on a tag click's entry")
+  await onEntry(() => quiet('running'), "a running mark from a timer of item code on a tag click's entry")
   // ITEM CODE THAT CHANGES THE QUERY BY ITSELF: accepted, written over the entry, which keeps its place, its
   // index and its `final`; nothing pushed, so the entry ahead stays
   // a keystroke of the user's into the focused MindBox (one trusted input event), and a timer of item code armed

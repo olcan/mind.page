@@ -3819,8 +3819,6 @@
           (b.editing && (!b.log || b.editingPromoted) ? 1 : 0) - (a.editing && (!a.log || a.editingPromoted) ? 1 : 0) ||
           // log items matching #log query ordered by time
           (text == '#log' && b.log ? b.time : 0) - (text == '#log' && a.log ? a.time : 0) ||
-          // running or acting items (acting ranks where an item with one running reference is)
-          (b.running || (b.acting ? 1 : 0)) - (a.running || (a.acting ? 1 : 0)) ||
           // errors
           b.hasError - a.hasError ||
           // previewables
@@ -3863,8 +3861,6 @@
         item.editing ||
         item.hasError ||
         item.missingTags.length ||
-        item.running ||
-        item.acting ||
         item.pushable ||
         item.previewable
 
@@ -4311,6 +4307,14 @@
     hideIndex = index
     checkIfRenderingVisibleItems()
     updateState({ hideIndex })
+  }
+
+  // how many of the items a closed `.toggle.show` line hides are running or acting (each item counted
+  // once): the line shows that count beside its arrow, since those items have no ring in view
+  function hiddenRunning(list, end, cutoff) {
+    let running = 0
+    for (let i = cutoff; i < end; i++) if (list[i]?.running || list[i]?.acting) running++
+    return running
   }
 
   // cutoff for keyboard retreat: keep hideIndexMinimal, and also keep any visible editor opened
@@ -14059,11 +14063,12 @@
               {#if item.index == hideIndex}
                 {#each toggles as toggle}
                   {#if toggle.start <= hideIndex && hideIndex < toggle.end}
+                    {@const busy = hiddenRunning(items, toggle.end, hideIndex)}
                     <div class="toggle show" on:click={() => toggleItems(toggle.end)}>
                       ▼ {toggle.positionBased
                         ? ''
                         : item.timeString || itemTimeString(item.time)}
-                      <span class="count">show {toggle.end - hideIndex} items</span>
+                      <span class="count">show {toggle.end - hideIndex} items</span>{#if busy}<span class="busy">({busy} running)</span>{/if}
                     </div>
                   {/if}
                 {/each}
@@ -14921,6 +14926,12 @@
     font-weight: 400;
     color: #777;
     display: none;
+  }
+  .toggle .busy {
+    font-size: 80%;
+    font-weight: 400;
+    color: #777;
+    margin-left: 15px;
   }
   .toggle.show {
     font-size: 20px;
