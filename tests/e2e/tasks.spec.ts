@@ -5055,11 +5055,12 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     )
     await runInMindbox('#chat/vault/1', '#chat/vault/1/0', '#chat/vault/1/0\n<<user>> ', 'chat child Shift+Enter keeps editor focused with caret collapsed at end')
 
-    // 9b. Plain /vault via Control+Enter: box shows the new chat's name on the first frame with no
-    // intermediate old query or debounce; the loading overlay clears immediately when the last
-    // visible item finishes rendering (cancelling any already-scheduled 250 ms tryLayout timer
-    // without running an extra layout); Back/Forward navigate between the prior view and the new
-    // chat; and recent item-editor typing still holds the overlay via lastEditTime.
+    // 9b. /vault with a message via Control+Enter (non-editing creation): box shows the new chat's
+    // name on the first frame with no intermediate old query or debounce; the loading overlay clears
+    // immediately when the last visible item finishes rendering (cancelling any already-scheduled
+    // 250 ms tryLayout timer without running an extra layout); Back/Forward navigate between the
+    // prior view and the new chat; and recent item-editor typing still holds the overlay via
+    // lastEditTime.
     await userSet(page, '')
     await expect
       .poll(
@@ -5085,8 +5086,8 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     })
     expect(beforeCtrlHist.todoerId, 'premise: a visible item is mounted for pre-scheduled resize timer').toBeTruthy()
     await focusMindbox(page)
-    await page.keyboard.type('/vault')
-    await expect(mindbox(page)).toHaveValue('/vault')
+    await page.keyboard.type('/vault ping')
+    await expect(mindbox(page)).toHaveValue('/vault ping')
     await expect.poll(() => page.evaluate(() => !(window as any)._editor_change_pending), { timeout: 5_000 }).toBe(true)
 
     try {
@@ -5198,7 +5199,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       }, beforeCtrlHist.todoerId!)
 
       await page.keyboard.press('Control+Enter')
-      await expect.poll(() => savedId(page, '#chat/vault/3'), { message: 'Ctrl+Enter /vault creates #chat/vault/3', timeout: 30_000 }).toBeTruthy()
+      await expect.poll(() => savedId(page, '#chat/vault/3'), { message: 'Ctrl+Enter /vault ping creates #chat/vault/3', timeout: 30_000 }).toBeTruthy()
       await expect
         .poll(
           () =>
@@ -5229,7 +5230,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         }
       })
 
-      expect(ctrlSnap.firstFrame, 'Ctrl+Enter /vault sets MindBox to #chat/vault/3 on first frame with no debounce').toEqual({
+      expect(ctrlSnap.firstFrame, 'Ctrl+Enter /vault ping sets MindBox to #chat/vault/3 on first frame with no debounce').toEqual({
         boxVal: '#chat/vault/3',
         debounced: false,
         targetId: ctrlSnap.chat3Id,
@@ -5237,8 +5238,8 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       })
       expect(ctrlSnap.countOfChat3, '#chat/vault/3 is created once').toBe(1)
       expect(ctrlSnap.boxValue, 'MindBox holds #chat/vault/3').toBe('#chat/vault/3')
-      expect(ctrlSnap.activeId, 'MindBox is blurred after Ctrl+Enter /vault').not.toBe('textarea-mindbox')
-      expect(await activeItemEditor(), 'Ctrl+Enter /vault opens no editor').toBeNull()
+      expect(ctrlSnap.activeId, 'MindBox is blurred after Ctrl+Enter /vault ping').not.toBe('textarea-mindbox')
+      expect(await activeItemEditor(), 'Ctrl+Enter /vault ping opens no editor').toBeNull()
       expect(ctrlSnap.sawOverlay, 'premise: loading overlay was raised for unrendered #chat/vault/3').toBe(true)
       expect(ctrlSnap.preTimerId, 'premise: a 250ms delayed tryLayout timer was already scheduled').toBeTruthy()
       expect(
@@ -5266,9 +5267,9 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         .toBe(true)
     }
 
-    // Back and Forward after Ctrl+Enter /vault: returns to the prior view and forward to #chat/vault/3
+    // Back and Forward after Ctrl+Enter /vault ping: returns to the prior view and forward to #chat/vault/3
     await expect.poll(() => page.evaluate(() => !(window as any)._history_update_pending), { timeout: 5_000 }).toBe(true)
-    expect(await page.evaluate(() => (window as any)._history_index), 'one history step added for /vault').toBe(
+    expect(await page.evaluate(() => (window as any)._history_index), 'one history step added for /vault ping').toBe(
       beforeCtrlHist.idx + 1,
     )
     await page.goBack()
@@ -9232,7 +9233,7 @@ test('clicking a rendered /vault command link while another item is selected nav
   }
 })
 
-test('shared _chat_command sets mindbox_text on first frame, targets and scrolls to the new chat, moves caret to end on Shift, and still navigates from an inline command link', async ({
+test('shared _chat_command sets mindbox_text on first frame, targets and scrolls to the new chat, opens empty commands in editor by default (two modifiers skip), and still navigates from an inline command link', async ({
   browser,
 }) => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: false })
@@ -9339,8 +9340,9 @@ test('shared _chat_command sets mindbox_text on first frame, targets and scrolls
       })
     await expect.poll(() => savedId(page, '#chat/stub/0'), { timeout: 30_000 }).toBeTruthy()
 
-    // 2. Typed `/stub` via Control+Enter: MindBox shows #chat/stub/1 on the first frame with no
-    // debounce, the item is created once, MindBox blurs, and the page scrolls to #chat/stub/1.
+    // 2. Typed `/stub hello` (with a message) via Control+Enter: MindBox shows #chat/stub/1 on the
+    // first frame with no debounce, the item is created once without opening the editor, MindBox
+    // blurs, and the page scrolls to #chat/stub/1.
     await userSet(page, '')
     await expect
       .poll(
@@ -9359,8 +9361,8 @@ test('shared _chat_command sets mindbox_text on first frame, targets and scrolls
       document.body.scrollTop = 0
     })
     await focusMindbox(page)
-    await page.keyboard.type('/stub')
-    await expect(mindbox(page)).toHaveValue('/stub')
+    await page.keyboard.type('/stub hello')
+    await expect(mindbox(page)).toHaveValue('/stub hello')
     await expect.poll(() => page.evaluate(() => !(window as any)._editor_change_pending), { timeout: 5_000 }).toBe(true)
     await page.evaluate(() => {
       const w = window as any
@@ -9383,7 +9385,7 @@ test('shared _chat_command sets mindbox_text on first frame, targets and scrolls
     await page.keyboard.press('Control+Enter')
     await expect
       .poll(() => page.evaluate(() => (window as any).__cc_ctrl_first), {
-        message: 'Ctrl+Enter /stub sets #chat/stub/1 on first frame with no debounce',
+        message: 'Ctrl+Enter /stub hello sets #chat/stub/1 on first frame with no debounce',
         timeout: 15_000,
       })
       .toEqual({
@@ -9393,7 +9395,7 @@ test('shared _chat_command sets mindbox_text on first frame, targets and scrolls
         itemId: expect.any(String),
       })
     const ctrlFirst = await page.evaluate(() => (window as any).__cc_ctrl_first)
-    expect(ctrlFirst.targetId, 'Ctrl+Enter /stub targets #chat/stub/1 on first frame').toBe(ctrlFirst.itemId)
+    expect(ctrlFirst.targetId, 'Ctrl+Enter /stub hello targets #chat/stub/1 on first frame').toBe(ctrlFirst.itemId)
 
     await expect
       .poll(
@@ -9415,12 +9417,12 @@ test('shared _chat_command sets mindbox_text on first frame, targets and scrolls
               inView: !!rect && rect.top >= -5 && rect.top < window.innerHeight - 50,
             }
           }),
-        { message: 'Ctrl+Enter /stub settles with #chat/stub/1 created once, blurred box, targeted and scrolled into view', timeout: 15_000 },
+        { message: 'Ctrl+Enter /stub hello settles with #chat/stub/1 created once, blurred box, targeted and scrolled into view', timeout: 15_000 },
       )
       .toEqual({
         settled: true,
         chats: ['#chat/stub/0', '#chat/stub/1'],
-        text: '#chat/stub/1\n<<user>> ',
+        text: '#chat/stub/1\n<<user>> hello',
         editing: false,
         box: '#chat/stub/1',
         boxFocused: false,
@@ -9511,8 +9513,145 @@ test('shared _chat_command sets mindbox_text on first frame, targets and scrolls
       await page.evaluate(() => (document.activeElement as HTMLTextAreaElement | null)?.value ?? null),
       'typed character after Shift+Enter /stub lands at the end',
     ).toBe('#chat/stub/2\n<<user>> x')
+    await page.keyboard.press('Backspace') // the draft as it was: Escape then closes it with no question, whether the first write has ended or not
     await page.keyboard.press('Escape')
     await expect.poll(() => savedId(page, '#chat/stub/2'), { timeout: 30_000 }).toBeTruthy()
+
+    // 4a. Empty `/stub` via Cmd+Enter (Meta+Enter, without Shift): handler leaves edit unset, so
+    // the app's new-item rule opens #chat/stub/3 in the editor with the caret collapsed at the end
+    // by the first frame after editor focus (after the user macro and its space).
+    await userSet(page, '')
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            () =>
+              (window as any).MindBox.get() === '' &&
+              !(window as any).__layoutPending &&
+              !(window as any)._editor_change_pending &&
+              !document.querySelector('#sapper > .loading.visible'),
+          ),
+        { timeout: 10_000 },
+      )
+      .toBe(true)
+    await focusMindbox(page)
+    await page.keyboard.type('/stub')
+    await expect(mindbox(page)).toHaveValue('/stub')
+    await expect.poll(() => page.evaluate(() => !(window as any)._editor_change_pending), { timeout: 5_000 }).toBe(true)
+    await page.evaluate(() => {
+      const w = window as any
+      w.__cc_cmd_caret = null
+      const seen = (e: FocusEvent) => {
+        const field = e.target as HTMLTextAreaElement | null
+        if (field?.tagName != 'TEXTAREA' || field.id == 'textarea-mindbox') return
+        document.removeEventListener('focusin', seen, true)
+        requestAnimationFrame(() => {
+          w.__cc_cmd_caret = [field.id, field.selectionStart, field.selectionEnd, field.value.length]
+        })
+      }
+      document.addEventListener('focusin', seen, true)
+    })
+    await page.keyboard.press('Meta+Enter')
+    const cmdExpected = '#chat/stub/3\n<<user>> '
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const it = window._item('#chat/stub/3', true) as { id: string; editing: boolean } | null
+            const ta = document.activeElement as HTMLTextAreaElement | null
+            return it && ta?.id === 'textarea-' + it.id
+              ? {
+                  chats: (window.__items as { label?: string }[]).map(i => i.label ?? '').filter(l => /^#chat\/stub\/\d+$/.test(l)).sort(),
+                  editing: !!it.editing,
+                  box: (window as any).MindBox.get(),
+                  value: ta.value,
+                  end: ta.selectionStart === ta.value.length && ta.selectionEnd === ta.value.length,
+                }
+              : null
+          }),
+        { message: 'Cmd+Enter on empty /stub opens #chat/stub/3 editor focused with caret at end', timeout: 15_000 },
+      )
+      .toEqual({
+        chats: ['#chat/stub/0', '#chat/stub/1', '#chat/stub/2', '#chat/stub/3'],
+        editing: true,
+        box: '#chat/stub/3',
+        value: cmdExpected,
+        end: true,
+      })
+    const stub3EditorId = await page.evaluate(() => 'textarea-' + window._item('#chat/stub/3', true)!.id)
+    await expect
+      .poll(() => page.evaluate(() => (window as any).__cc_cmd_caret), {
+        message: 'Cmd+Enter on empty /stub places caret at end by the first frame after editor focus',
+        timeout: 10_000,
+      })
+      .toEqual([stub3EditorId, cmdExpected.length, cmdExpected.length, cmdExpected.length])
+    await page.keyboard.type('y')
+    expect(
+      await page.evaluate(() => (document.activeElement as HTMLTextAreaElement | null)?.value ?? null),
+      'typed character after Cmd+Enter /stub lands at the end',
+    ).toBe('#chat/stub/3\n<<user>> y')
+    await page.keyboard.press('Backspace') // as above: the draft as it was before Escape
+    await page.keyboard.press('Escape')
+    await expect
+      .poll(() => page.evaluate(() => !(window._item('#chat/stub/3', true) as { editing?: boolean } | null)?.editing), {
+        message: '#chat/stub/3 editor closes on Escape',
+        timeout: 10_000,
+      })
+      .toBe(true)
+    await expect.poll(() => savedId(page, '#chat/stub/3'), { timeout: 30_000 }).toBeTruthy()
+
+    // 4b. Empty `/stub` with two modifiers (Meta+Alt+Enter, avoiding Ctrl+Alt which browsers may
+    // block): the app's new-item rule creates #chat/stub/4 without opening the editor.
+    await userSet(page, '')
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            () =>
+              (window as any).MindBox.get() === '' &&
+              !(window as any).__layoutPending &&
+              !(window as any)._editor_change_pending &&
+              !document.querySelector('#sapper > .loading.visible'),
+          ),
+        { timeout: 10_000 },
+      )
+      .toBe(true)
+    await focusMindbox(page)
+    await page.keyboard.type('/stub')
+    await expect(mindbox(page)).toHaveValue('/stub')
+    await expect.poll(() => page.evaluate(() => !(window as any)._editor_change_pending), { timeout: 5_000 }).toBe(true)
+    await page.keyboard.press('Meta+Alt+Enter')
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const chat = window._item('#chat/stub/4', true) as { id: string; text: string; editing: boolean } | null
+            const targetId = document.querySelector('.container.target')?.getAttribute('data-item-id') ?? null
+            const active = document.activeElement
+            return {
+              settled: !(window as any).__layoutPending && !document.querySelector('#sapper > .loading.visible'),
+              chats: (window.__items as { label?: string }[]).map(i => i.label ?? '').filter(l => /^#chat\/stub\/\d+$/.test(l)).sort(),
+              text: chat?.text ?? null,
+              editing: chat?.editing ?? null,
+              box: (window as any).MindBox.get() as string,
+              boxFocused: active?.id === 'textarea-mindbox',
+              itemEditorActive: active?.tagName === 'TEXTAREA' && active.id.startsWith('textarea-') && active.id !== 'textarea-mindbox',
+              targetMatchesChat: !!chat && targetId === chat.id,
+            }
+          }),
+        { message: 'Meta+Alt+Enter on empty /stub creates #chat/stub/4 without opening the editor', timeout: 15_000 },
+      )
+      .toEqual({
+        settled: true,
+        chats: ['#chat/stub/0', '#chat/stub/1', '#chat/stub/2', '#chat/stub/3', '#chat/stub/4'],
+        text: '#chat/stub/4\n<<user>> ',
+        editing: false,
+        box: '#chat/stub/4',
+        boxFocused: false,
+        itemEditorActive: false,
+        targetMatchesChat: true,
+      })
+    await expect.poll(() => savedId(page, '#chat/stub/4'), { timeout: 30_000 }).toBeTruthy()
 
     expect(errors, 'no console errors or pageerrors in _chat_command row').toEqual([])
   } finally {
