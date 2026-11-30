@@ -904,7 +904,7 @@ test('a running item is marked by a circle left of its number and by nothing els
   // OFF THE PAGE the same holds, on the item's record: a progress reported by an item that has no
   // element is on its ring when it gets one, and a run that ended while it had none left nothing
   // for the next. Running items stay under the closed line rather than jumping above the target,
-  // so they remain unmounted until their closed line (which counts `(2 running)`) is opened
+  // so they remain unmounted until their closed line is opened
   const [reporting, ended] = await page.evaluate(id => {
     const away = (window._items() as unknown as { id: string }[]).map(item => item.id).filter(other => other != id && !document.getElementById('super-container-' + other))
     const [reporting, ended] = [away[0], away[1]].map(other => window._item(other) as unknown as Runs)
@@ -916,20 +916,14 @@ test('a running item is marked by a circle left of its number and by nothing els
     ended.running = true
     return [away[0], away[1]]
   }, plain)
-  // open closed lines until the session line holding both running items appears (counting `(2 running)`)
+  // open closed lines until both running items are mounted
   for (let step = 0; step < 5; step++) {
     const visible = await page.evaluate(
       ids => ids.every(id => !!document.querySelector(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${id}"]`)),
       [reporting, ended],
     )
     if (visible) break
-    const showLine = page.locator('.column:not(.hidden) .toggle.show').first()
-    const text = (await showLine.textContent()) ?? ''
-    if (text.includes('(2 running)')) {
-      await showLine.click()
-      break
-    }
-    await showLine.click()
+    await page.locator('.column:not(.hidden) .toggle.show').first().click()
   }
   await expect.poll(async () => [await onMark(reporting), await onMark(ended)], { message: 'given their elements: the reporting run\'s half, and a turning ring for the run after the one that ended', timeout: 15_000 }).toEqual([['off the page', true, '50.000%', false], ['off the page', false, '', true]])
   await page.evaluate(ids => ids.forEach(id => void ((window._item(id) as unknown as Runs).running = false)), [reporting, ended])
@@ -4020,7 +4014,7 @@ test('coalesced overlay readiness waits for sibling resize reports before cleari
   await runOrder('image-first', '3')
 })
 
-test('empty box: a hidden older item that starts running comes up first under the first line, folds with it, and is counted on the closed line', async ({ page }) => {
+test('empty box: a hidden older item that starts running comes up first under the first line and folds with it', async ({ page }) => {
   await page.setViewportSize({ width: 700, height: 900 })
   await loadAnonymous(page)
 
@@ -4116,17 +4110,15 @@ test('empty box: a hidden older item that starts running comes up first under th
   expect(orderBeforeFold[0], 'running item precedes earlier session note').toBeLessThan(orderBeforeFold[1])
   expect(await markOf(oldId)).toEqual(['working in empty box', true, '50.000%'])
 
-  // Folding the first line hides the running item with the session note, and the closed line counts it
+  // Folding the first line hides the running item with the session note; the closed line says nothing of it
+  // (its text is the app's own, hidden by the stylesheet: how many items one press opens)
   await page.locator('.column:not(.hidden) .toggle.hide').first().click()
   await expect.poll(() => isMounted(oldId), { timeout: 15_000 }).toBe(false)
   const showLine = page.locator('.column:not(.hidden) .toggle.show').first()
-  const busy = showLine.locator('.busy')
-  await expect(showLine.locator('.count')).toHaveText('show 2 items')
-  await expect(busy, 'the count of running items is in view on the closed line').toBeVisible()
-  await expect(busy).toHaveText('(1 running)')
+  await expect(showLine).toHaveText(/show 2 items$/)
 
-  // While folded (off-screen): status/progress update, adding acting on the same item still counts once,
-  // and marking a second older item raises the closed line's count to `(2 running)`
+  // While folded (off-screen): status/progress update, a mark on the same item, and a mark on a second
+  // older item, which joins the folded group
   await page.evaluate(([a, b]) => {
     const ha = window._item(a) as unknown as RunHandle
     ha.status = 'updated while folded'
@@ -4135,8 +4127,7 @@ test('empty box: a hidden older item that starts running comes up first under th
     const hb = window._item(b) as unknown as RunHandle
     hb.acting = 'agent: reading'
   }, [oldId, old2Id] as const)
-  await expect(showLine.locator('.count')).toHaveText('show 3 items')
-  await expect(busy).toHaveText('(2 running)')
+  await expect(showLine).toHaveText(/show 3 items$/)
   expect([await isMounted(oldId), await isMounted(old2Id)], 'still hidden while folded').toEqual([false, false])
 
   // Opening the line mounts both with their updated ring state
@@ -4146,7 +4137,7 @@ test('empty box: a hidden older item that starts running comes up first under th
     ['agent: reading', false, ''],
   ])
 
-  // Fold again, end both runs/marks off-screen -> closed line drops `(N running)` and next run starts turning cleanly
+  // Fold again, end both runs/marks off-screen -> the next run starts turning cleanly
   await page.locator('.column:not(.hidden) .toggle.hide').first().click()
   await expect.poll(() => isMounted(oldId), { timeout: 15_000 }).toBe(false)
   await page.evaluate(([a, b]) => {
@@ -4155,15 +4146,14 @@ test('empty box: a hidden older item that starts running comes up first under th
     ha.acting = ''
     ;(window._item(b) as unknown as RunHandle).acting = ''
   }, [oldId, old2Id] as const)
-  await expect(showLine.locator('.count')).toHaveText('show 3 items')
-  await expect(busy, 'no count on the closed line once nothing under it runs').toHaveCount(0)
+  await expect(showLine).toHaveText(/show 3 items$/)
   await page.evaluate(a => void ((window._item(a) as unknown as RunHandle).running = true), oldId)
   await page.locator('.column:not(.hidden) .toggle.show').first().click()
   await expect.poll(() => markOf(oldId), { timeout: 15_000 }).toEqual(['updated while folded', false, ''])
   await page.evaluate(a => void ((window._item(a) as unknown as RunHandle).running = false), oldId)
 })
 
-test('target with children: a running child and an unrelated running item stay hidden with the rest, and each closed line counts its own hidden range', async ({ page }) => {
+test('target with children: a running child and an unrelated running item stay hidden with the rest', async ({ page }) => {
   await page.setViewportSize({ width: 700, height: 900 })
   await loadAnonymous(page)
 
@@ -4221,21 +4211,17 @@ test('target with children: a running child and an unrelated running item stay h
   expect(await isMounted(otherId), 'unrelated running item stays hidden under target with children').toBe(false)
   await expect(page.locator('.column:not(.hidden) .toggle.show').first()).toHaveText(/show 2 items$/)
 
-  // 2. Start a run on childB: stays hidden with the children (not above target), rises ahead of childA,
-  //    and the children's closed line now counts `(1 running)`
+  // 2. Start a run on childB: stays hidden with the children (not above target) and rises ahead of childA
   await page.evaluate(id => {
     const h = window._item(id) as unknown as RunHandle
     h.running = true
     h.status = 'child run'
   }, childB)
-  const showLine = page.locator('.column:not(.hidden) .toggle.show').first()
-  await expect(showLine.locator('.count')).toHaveText('show 2 items')
-  await expect(showLine.locator('.busy'), "the children's closed line shows its count").toBeVisible()
-  await expect(showLine.locator('.busy')).toHaveText('(1 running)')
+  await expect(page.locator('.column:not(.hidden) .toggle.show').first()).toHaveText(/show 2 items$/)
   expect([await isMounted(childB), await isMounted(otherId)], 'both running items stay hidden while closed').toEqual([false, false])
 
   // 3. Opening the children's line shows childB ahead of childA (with its ring); the unrelated runner stays
-  //    hidden behind the session closed line, which now counts `(1 running)` for it
+  //    hidden behind the session's closed line
   await page.locator('.column:not(.hidden) .toggle.show').first().click()
   await expect.poll(async () => [await markOf(childB), await isMounted(childA), await isMounted(otherId)], { timeout: 15_000 }).toEqual([
     'child run',
@@ -4244,7 +4230,6 @@ test('target with children: a running child and an unrelated running item stay h
   ])
   const childOrder = await page.evaluate(([a, b]) => [window.__items.findIndex(i => i.id == b), window.__items.findIndex(i => i.id == a)], [childA, childB] as const)
   expect(childOrder[0], 'running child ranks ahead of idle sibling').toBeLessThan(childOrder[1])
-  await expect(showLine.locator('.busy')).toHaveText('(1 running)')
 
   // 4. Opening the session line reveals the unrelated runner with its ring
   await page.locator('.column:not(.hidden) .toggle.show').first().click()

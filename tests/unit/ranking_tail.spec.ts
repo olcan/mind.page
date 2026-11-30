@@ -1273,19 +1273,8 @@ const fullToggleStep = source.match(
 )?.[0]
 if (!fullToggleStep) throw new Error('fullToggleStep not found in index.svelte')
 
-const hiddenRunningSrc = source.match(/\n {2}function hiddenRunning\([\s\S]*?\n {2}\}\n/)?.[0]
-if (!hiddenRunningSrc) throw new Error('hiddenRunning not found in index.svelte')
-const hiddenRunning = new Function('list', 'end', 'cutoff', `${hiddenRunningSrc}\nreturn hiddenRunning(list, end, cutoff)`) as (
-  list: any[],
-  end: number,
-  cutoff: number,
-) => number
-// a closed line in words: what its count says (the stylesheet hides it) and, beside it, the route's count
-// of the running or acting items the line hides; how the page shows the two is the browser rows' to check
-const renderClosedShowLabel = (items: any[], toggle: { start: number; end: number }, hideIndex: number) => {
-  const running = hiddenRunning(items, toggle.end, hideIndex)
-  return `show ${toggle.end - hideIndex} items` + (running ? ` (${running} running)` : '')
-}
+// a closed line in words, as its (hidden) count element says it: how many items one press of it opens
+const showLabel = (toggle: { start: number; end: number }, hideIndex: number) => `show ${toggle.end - hideIndex} items`
 
 type ToggleEntry = { start: number; end: number; positionBased?: boolean; type?: string }
 type FullInput = {
@@ -1466,7 +1455,7 @@ const shapeOf = (res: FullResult) => ({
 
 const closedShowLabelOf = (res: FullResult): string | null => {
   const closed = res.toggles.find(t => t.start <= res.hideIndex && res.hideIndex < t.end)
-  return closed ? renderClosedShowLabel(res.items, closed, res.hideIndex) : null
+  return closed ? showLabel(closed, res.hideIndex) : null
 }
 
 function assertMatchesOracle(input: FullInput, label: string) {
@@ -1694,42 +1683,12 @@ function generateViewCase(rng: () => number, mode: (typeof VIEW_MODES)[number]):
   }
 }
 
-test('a closed line counts each running or acting item of its hidden range once', () => {
-  const list = [
-    item('above', NOW, { running: 1 }), // above cutoff: not counted
-    item('plain', NOW - HOUR),
-    item('nested', NOW - 2 * HOUR, { running: 2 }), // running > 1: counted once
-    item('acting', NOW - 3 * HOUR, { acting: 'agent: editing' }), // acting alone: counted once
-    item('both', NOW - 4 * HOUR, { running: 1, acting: 'agent: writing' }), // running && acting: counted once
-    item('beyond', NOW - 5 * HOUR, { running: 1 }), // past toggle.end: not counted
-  ]
-  expect(renderClosedShowLabel(list, { start: 1, end: 2 }, 1), 'no running items in hidden range').toBe('show 1 items')
-  expect(renderClosedShowLabel(list, { start: 1, end: 5 }, 1), 'three distinct running/acting items in [1, 5)').toBe(
-    'show 4 items (3 running)',
-  )
-  expect(renderClosedShowLabel(list, { start: 1, end: 5 }, 3), 'partial slice [3, 5) counts only items from cutoff').toBe(
-    'show 2 items (2 running)',
-  )
-})
-
 test('oracle: generated lists across all eight views rank as the same lists with their active non-log items idle and touched now', () => {
   const rng = mulberry32(20261130)
   for (const mode of VIEW_MODES) {
     for (let t = 0; t < 50; t++) {
       const c = generateViewCase(rng, mode)
-      const { live } = assertMatchesOracle(c, `${mode}#${t}`)
-      const closed = live.toggles.find(tg => tg.start <= live.hideIndex && live.hideIndex < tg.end)
-      if (closed) {
-        let wantRunning = 0
-        for (let i = live.hideIndex; i < closed.end; i++) {
-          if (live.items[i]?.running || live.items[i]?.acting) wantRunning++
-        }
-        const want =
-          wantRunning > 0
-            ? `show ${closed.end - live.hideIndex} items (${wantRunning} running)`
-            : `show ${closed.end - live.hideIndex} items`
-        expect(renderClosedShowLabel(live.items, closed, live.hideIndex), `${mode}#${t} closed label`).toBe(want)
-      }
+      assertMatchesOracle(c, `${mode}#${t}`)
     }
   }
 })
@@ -1746,7 +1705,7 @@ test('review 0 #1: empty box with two runs (and folded companion) matches oracle
 
   // Open empty box: R is touched in session, S and T are older.
   // R starts running (T1), then S starts running at the same timestamp T1 (R stays index 0):
-  // visible prefix ['R'] is unchanged, so hideIndex stays 1 and closed line offers `show 1 items (1 running)` for S.
+  // visible prefix ['R'] is unchanged, so hideIndex stays 1 and closed line offers `show 1 items` for S.
   const list = mkCorpus()
   const s0 = assertMatchesOracle({ items: list, text: '', sessionTime: SESSION, editorTextModified: true, now: NOW }, 'R0#1 s0').live
   expect([s0.items.slice(0, s0.hideIndex).map(i => i.id), closedShowLabelOf(s0)]).toEqual([['R'], 'show 2 items'])
@@ -1779,7 +1738,7 @@ test('review 0 #1: empty box with two runs (and folded companion) matches oracle
   ).live
   expect([s2.items.slice(0, s2.hideIndex).map(i => i.id), closedShowLabelOf(s2)]).toEqual([
     ['R'],
-    'show 1 items (1 running)',
+    'show 1 items',
   ])
 
   // Contrast: R is idle (earlier touch), S starts running later (NOW + 100 > R.time): S jumps to index 0,
@@ -1801,7 +1760,7 @@ test('review 0 #1: empty box with two runs (and folded companion) matches oracle
   expect([i1.items.slice(0, i1.hideIndex).map(i => i.id), closedShowLabelOf(i1)]).toEqual([['S', 'R'], 'show 1 items'])
 
   // Folded companion: user folds the session line (hideIndex = 0), then R and S start running.
-  // Stays closed at 0 with `show 2 items (2 running)`.
+  // Stays closed at 0 with `show 2 items`.
   const f1Items = cloneItems(s0.items)
   f1Items.find(i => i.id == 'R').running = 1
   const f1 = assertMatchesOracle(
@@ -1827,7 +1786,7 @@ test('review 0 #1: empty box with two runs (and folded companion) matches oracle
     },
     'R0#1 folded S starts',
   ).live
-  expect([f2.hideIndex, closedShowLabelOf(f2)]).toEqual([0, 'show 2 items (2 running)'])
+  expect([f2.hideIndex, closedShowLabelOf(f2)]).toEqual([0, 'show 2 items'])
 })
 
 test('review 0 #2: leaf target with touched note, hidden run starts then finishes matches oracle', () => {
@@ -1907,7 +1866,7 @@ test('review 0 #3: visible diagnostics (missing tag under leaf target, non-log e
   ).live
   // D stays above the first line (hideIndexFromRanking == 2), R sits in the session line [2, 3) below D.
   expect([l1.hideIndexFromRanking, l1.items.map(i => i.id)]).toEqual([2, ['T', 'D', 'R', 'O']])
-  expect(renderClosedShowLabel(l1.items, { start: 2, end: 3 }, 2)).toBe('show 1 items (1 running)')
+  expect(showLabel({ start: 2, end: 3 }, 2)).toBe('show 1 items')
 
   // (3b) #log with running log L, non-log ERROR: E, touched note N: L precedes E; [L, E] open by default.
   const logList = [
@@ -1923,7 +1882,7 @@ test('review 0 #3: visible diagnostics (missing tag under leaf target, non-log e
     ['L', 'E'],
     { start: 0, end: 2, positionBased: true, type: 'unpinned' },
   ])
-  expect(renderClosedShowLabel(g0.items, g0.toggles[0], 0)).toBe('show 2 items (1 running)')
+  expect(showLabel(g0.toggles[0], 0)).toBe('show 2 items')
 })
 
 test('review 0 #4: empty box with open in-place #_log editor and older item running matches oracle', () => {
@@ -1981,7 +1940,7 @@ test('review 0 #5: target #agenda listing #remote with unrelated touched note ma
   // Only #remote sits in the first closed line [1, 2); opening it reveals #remote alone, keeping N hidden behind [2, 3).
   expect([s0.items.slice(0, s0.hideIndex).map(i => i.id), closedShowLabelOf(s0)]).toEqual([
     ['agenda'],
-    'show 1 items (1 running)',
+    'show 1 items',
   ])
   expect(s0.toggles[0]).toMatchObject({ start: 1, end: 2, positionBased: true })
 })
@@ -1999,9 +1958,9 @@ test('review 1 #1a: leaf target pushable+running P clears pushable while folded 
     { items: list, text: '#t', listingItemId: 'T', sessionTime: SESSION, editorTextModified: true, now: NOW },
     'R1#1a s0',
   ).live
-  // Fold session toggle [2, 4) -> hideIndex = 2 ([T, P] visible, [R, N] hidden behind `show 2 items (1 running)`).
+  // Fold session toggle [2, 4) -> hideIndex = 2 ([T, P] visible, [R, N] hidden behind `show 2 items`).
   const foldedHide = 2
-  expect(renderClosedShowLabel(s0.items, { start: 2, end: 4 }, foldedHide)).toBe('show 2 items (1 running)')
+  expect(showLabel({ start: 2, end: 4 }, foldedHide)).toBe('show 2 items')
 
   s0.items.find(i => i.id == 'P').pushable = false
   const s1 = assertMatchesOracle(
@@ -2019,7 +1978,7 @@ test('review 1 #1a: leaf target pushable+running P clears pushable while folded 
   // Order stays [T, P, R, N, O], visible prefix [T, P] unchanged: cut stays 2 and N is NOT revealed.
   expect([s1.items.slice(0, s1.hideIndex).map(i => i.id), closedShowLabelOf(s1)]).toEqual([
     ['T', 'P'],
-    'show 2 items (1 running)',
+    'show 2 items',
   ])
 })
 
@@ -2035,9 +1994,9 @@ test('review 1 #1b: empty box with running R and pushable P clears pushable whil
     { items: list, text: '', sessionTime: SESSION, editorTextModified: true, now: NOW },
     'R1#1b s0',
   ).live
-  // Fold session line [1, 3) -> hideIndex = 1 ([P] visible; [R, N] hidden behind `show 2 items (1 running)`).
+  // Fold session line [1, 3) -> hideIndex = 1 ([P] visible; [R, N] hidden behind `show 2 items`).
   const foldedHide = 1
-  expect(renderClosedShowLabel(s0.items, { start: 1, end: 3 }, foldedHide)).toBe('show 2 items (1 running)')
+  expect(showLabel({ start: 1, end: 3 }, foldedHide)).toBe('show 2 items')
 
   // Clear P.pushable: R (time = NOW + 100 > P.time) moves ahead of P, changing visible prefix ['P'] -> ['R'],
   // so hideIndex resets to hideIndexForSession (3 -> [R, P, N]), matching release with R saved to now.
