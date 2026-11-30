@@ -4330,6 +4330,183 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     await expect.poll(() => findByText(UNNAMED_DEL), { message: 'accepted delete removes unnamed todo', timeout: 15_000 }).toBeNull()
     await expect.poll(selectedId, { message: 'accepted delete of unnamed todo selects next row', timeout: 10_000 }).toBe(expectedAfterDelId)
 
+    // a todo with items under it: the list's deletion asks the APP'S OWN question, the one its shortcut asks (the
+    // owner, 2026-11-30: the list's deletion "does not ask about children that would be left behind and suggest
+    // deleting subtree"), and no browser confirm. Cancel keeps every item, the row and the selection, and the
+    // button is taken again afterwards. A subtree whose item holds, in its open editor, MORE THAN AN UNDELETE BRINGS
+    // BACK is not deleted (the list_delete reviews 0 and 1: the record holds the saved text alone), by a REAL DRAG
+    // of the row onto the delete bin: the item is named, nothing goes, and the row is back in the list. The item
+    // is the SECOND in the deletion's order, typed into and then RUN from its editor: a Run copies the typing into
+    // the item's own text, so the app's test for an unsaved editor alone says nothing of it, and a check item by
+    // item would have deleted the clean first one. With no more in that editor than its saved text, Delete subtree
+    // takes the todo and the items under it and selects the next row. The app's function itself answers at once
+    // for an item with nothing under it, as its delete does; and its `before` is called first, so that code
+    // which moves the list there does not make the deletion take another item
+    const DEL_PARENT = '#bl_del_parent'
+    const DEL_KID = `${DEL_PARENT}/kid`
+    const DEL_SIB = `${DEL_PARENT}/sib`
+    const DEL_PLAIN = '#bl_del_plain'
+    const DEL_SIB_TEXT = `${DEL_SIB}\na second item under it\n\`\`\`js_input\n3 + 4\n\`\`\``
+    for (const text of [`${DEL_PARENT}\n#todo delete with items under it`, `${DEL_KID}\nan item under the todo`, DEL_SIB_TEXT, `${DEL_PLAIN}\nnothing under it`]) {
+      await page.evaluate(text => void window._create(text), text)
+    }
+    for (const name of [DEL_PARENT, DEL_KID, DEL_SIB, DEL_PLAIN]) await expect.poll(() => savedId(page, name), { timeout: 30_000 }).toBeTruthy()
+    expect(
+      await page.evaluate(name => {
+        const out = window._item(name, true)!.delete_asking(false)
+        return [typeof out, out, !!window._item(name, true)]
+      }, DEL_PLAIN),
+      'delete_asking on an item with nothing under it deletes at once, as delete does'
+    ).toEqual(['boolean', true, false])
+    const question = page.locator('.background.visible .modal')
+    const under = () => page.evaluate(names => names.map(name => !!window._item(name, true)), [DEL_PARENT, DEL_KID, DEL_SIB])
+    const delParentId = (await page.evaluate(name => window._item(name, true)?.id ?? null, DEL_PARENT))!
+    const delParentRow = mainWidget.locator(`.list-item-container[data-id="${delParentId}"]`)
+    await userSet(page, DEL_PARENT)
+    await expect.poll(() => guestState().then(s => s.names.includes('cancel')), { timeout: 5_000 }).toBe(true)
+    await expect.poll(() => mainWidget.locator('.list-item-container.selected').count(), { timeout: 5_000 }).toBe(1)
+    const askedDlg0 = dialogs.length
+    await guest('cancel').click()
+    await expect(question, "delete button on a todo with items under it opens the app's question").toBeVisible({ timeout: 10_000 })
+    const questionText = await question.innerText()
+    expect(questionText, 'the question names the todo and counts what is under it').toContain(`${DEL_PARENT} has 2 items under it that would be left behind:`)
+    expect(questionText, 'the question lists the items under it').toContain(`${DEL_KID}\n${DEL_SIB}`)
+    await expect(question.locator('.button.extra', { hasText: /^Delete subtree$/ }), 'the question offers the subtree').toBeVisible()
+    expect(await under(), 'nothing is deleted while the question is open').toEqual([true, true, true])
+    await question.locator('.button.cancel', { hasText: /^Cancel$/ }).click()
+    await expect(question, 'Cancel closes the question').toBeHidden({ timeout: 5_000 })
+    expect(await under(), 'Cancel keeps the todo and the items under it').toEqual([true, true, true])
+    expect(await boxNow(), 'Cancel keeps the selection on the todo').toBe(DEL_PARENT)
+    expect(await delParentRow.count(), 'Cancel keeps the row in the list').toBe(1)
+
+    // the second item under the todo is opened in its editor, typed into and RUN, nothing saved; then the todo's
+    // row is dragged onto the delete bin
+    await userSet(page, DEL_SIB)
+    await expect(page.locator('.container.target')).toBeVisible({ timeout: 5_000 })
+    await unfocus()
+    await page.keyboard.press('Enter')
+    const sibEditor = page.locator('.super-container .container.editing textarea').first()
+    await expect(sibEditor, "the second item's editor opened").toBeVisible({ timeout: 5_000 })
+    await sibEditor.focus()
+    await sibEditor.evaluate((el, at) => (el as HTMLTextAreaElement).setSelectionRange(at, at), DEL_SIB_TEXT.indexOf('under it') + 'under it'.length)
+    await page.keyboard.type(' typed since')
+    await page.keyboard.press('Alt+Enter')
+    await expect(sibEditor, 'the Run leaves the typing and its output in the open editor').toHaveValue(/ typed since[^]*```_output\n7\n```/, { timeout: 10_000 })
+    expect((await itemText(DEL_SIB))?.saved, 'premise: the Run saved nothing').toBe(DEL_SIB_TEXT)
+    expect(
+      await page.evaluate(name => {
+        const it = (window as any).__items.find((i: any) => i.name == name)
+        const bare = (text: string) => text.replace(/\u200B/g, '')
+        return bare(it.editorText) == bare(it.text)
+      }, DEL_SIB),
+      "premise: after the Run the editor's text is the item's own, which the app's test for an unsaved editor compares"
+    ).toBe(true)
+    await pinnedClip(true)
+    let delDragDone = false
+    for (let attempt = 0; attempt < 5 && !delDragDone; attempt++) {
+      const box = await delParentRow.boundingBox()
+      if (!box) {
+        await page.waitForTimeout(200)
+        continue
+      }
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+      await page.mouse.down()
+      await page.waitForTimeout(400)
+      await page.mouse.move(box.x + box.width / 2 + 8, box.y + box.height / 2 + 4, { steps: 5 })
+      delDragDone = /dragging/.test((await mainWidget.getAttribute('class')) ?? '')
+      if (!delDragDone) {
+        await page.mouse.up()
+        await page.waitForTimeout(400)
+      }
+    }
+    expect(delDragDone, 'the todo with items under it entered drag for the delete bin').toBe(true)
+    const cancelBox = (await mainWidget.locator('.bin.cancel').boundingBox())!
+    await page.mouse.move(cancelBox.x + cancelBox.width / 2, cancelBox.y + cancelBox.height / 2, { steps: 15 })
+    await expect.poll(() => mainWidget.locator('.bin.cancel .list-item-container').count(), { message: 'the row hovered over the delete bin', timeout: 5_000 }).toBe(1)
+    await page.mouse.up()
+    await expect(question, "a real drop on the delete bin opens the app's question").toBeVisible({ timeout: 10_000 })
+    expect(await delParentRow.count(), 'the dropped row is out of the list while the question is open').toBe(0)
+    await question.locator('.button.extra', { hasText: /^Delete subtree$/ }).click()
+    await expect(question, "the subtree is refused over what the second item's editor holds, and the item is named").toContainText(
+      `can not delete the items under ${DEL_PARENT}: ${DEL_SIB} has unsaved changes (save or cancel that edit first)`,
+      { timeout: 10_000 }
+    )
+    expect(await under(), 'nothing of the subtree is deleted: the clean item that stands first in its order neither').toEqual([true, true, true])
+    await page.evaluate(() => (window as any)._modal_close())
+    await expect(question).toBeHidden({ timeout: 5_000 })
+    await expect.poll(() => delParentRow.count(), { message: 'the refused drop puts the row back in the list', timeout: 5_000 }).toBe(1)
+    await expect(sibEditor, "the second item's editor keeps what was typed and the Run's output").toHaveValue(/ typed since[^]*```_output\n7\n```/)
+    expect((await itemText(DEL_SIB))?.saved, "the second item's saved text is as it was").toBe(DEL_SIB_TEXT)
+
+    // with no more in that open editor than the saved text the subtree goes, and the next row is selected
+    // (an open editor's textarea is hidden while it lacks the focus, and the driver's own focus() leaves it there:
+    // the focus goes through the page)
+    const delSibId = (await page.evaluate(name => window._item(name, true)?.id ?? null, DEL_SIB))!
+    await page.evaluate(id => (document.getElementById('textarea-' + id) as HTMLTextAreaElement).focus(), delSibId)
+    await expect(page.locator(`#textarea-${delSibId}`), "the second item's editor has the focus again").toBeFocused()
+    await page.keyboard.press('ControlOrMeta+a')
+    await page.keyboard.insertText(DEL_SIB_TEXT) // (as one input: typed keys would run the editor's own handling of Enter and of a tag)
+    await expect
+      .poll(() => page.evaluate(name => {
+        const it = (window as any).__items.find((i: any) => i.name == name)
+        const bare = (text: string) => text.replace(/\u200B/g, '')
+        return !!it?.editing && bare(it.editorText) == bare(it.savedText)
+      }, DEL_SIB), { message: "the second item's editor is open and holds its saved text", timeout: 5_000 })
+      .toBe(true)
+    await userSet(page, DEL_PARENT)
+    await expect.poll(() => guestState().then(s => s.names.includes('cancel')), { timeout: 5_000 }).toBe(true)
+    const rowsBeforeAsked = await mainRowIds()
+    const askedIdx = rowsBeforeAsked.indexOf(delParentId)
+    const expectedAfterAskedId = rowsBeforeAsked[askedIdx + 1] ?? rowsBeforeAsked[askedIdx - 1]
+    await guest('cancel').click()
+    await expect(question, 'the button is taken again: the question opens').toBeVisible({ timeout: 10_000 })
+    await question.locator('.button.extra', { hasText: /^Delete subtree$/ }).click()
+    await expect.poll(under, { message: 'Delete subtree takes the todo and the items under it, the open one too', timeout: 15_000 }).toEqual([false, false, false])
+    await expect.poll(selectedId, { message: "the subtree's deletion selects the next row", timeout: 10_000 }).toBe(expectedAfterAskedId)
+    expect(dialogs.length, "the app's questions alone were asked: no browser confirm or alert").toBe(askedDlg0)
+
+    // the app's function calls `before` FIRST at an answer that asks for a deletion: a caller's code that deletes an
+    // item standing before the root there moves every index after it, and the deletion still takes the root, and
+    // with Delete subtree the items under it, and nothing else (review 1: called later, it took an unrelated item
+    // and left the root). One that throws leaves everything, and the promise is false
+    const CB = '#bl_cb'
+    const CB_ALL = [`${CB}_a`, `${CB}_a/kid`, `${CB}_b`, `${CB}_b/kid`, `${CB}_c`, `${CB}_c/kid`, `${CB}_other`, `${CB}_p1`, `${CB}_p2`]
+    for (const name of CB_ALL) await page.evaluate(text => void window._create(text), `${name}\nplain words`)
+    for (const name of CB_ALL) await expect.poll(() => savedId(page, name), { timeout: 30_000 }).toBeTruthy()
+    const cbThere = () => page.evaluate(names => names.filter(name => !!window._item(name, true)), CB_ALL)
+    const cbIndex = (name: string) => page.evaluate(name => ((window as any).__items.find((i: any) => i.name == name)?.index as number | undefined) ?? -1, name)
+    const cbAsk = (root: string, gone: string | null) =>
+      page.evaluate(
+        ([root, gone]) =>
+          Promise.resolve(
+            window._item(root!, true)!.delete_asking(false, () => {
+              if (!gone) throw new Error('bl_cb: a callback that throws')
+              window._item(gone, true)!.delete(false)
+            })
+          ),
+        [root, gone] as const
+      )
+    for (const [root, prev] of [[`${CB}_a`, `${CB}_p1`], [`${CB}_b`, `${CB}_p2`]]) {
+      expect(await cbIndex(prev), `premise: ${prev} stands before ${root} in the list`).toBeLessThan(await cbIndex(root))
+    }
+    const subtreeAnswer = cbAsk(`${CB}_a`, `${CB}_p1`)
+    await expect(question).toBeVisible({ timeout: 10_000 })
+    await question.locator('.button.extra', { hasText: /^Delete subtree$/ }).click()
+    expect(await subtreeAnswer, 'Delete subtree with a callback that moves the list: deleted').toBe(true)
+    expect(await cbThere(), 'the root and the item under it went, with the item the callback deleted, and no other').toEqual([`${CB}_b`, `${CB}_b/kid`, `${CB}_c`, `${CB}_c/kid`, `${CB}_other`, `${CB}_p2`])
+    const itemAnswer = cbAsk(`${CB}_b`, `${CB}_p2`)
+    await expect(question).toBeVisible({ timeout: 10_000 })
+    await question.locator('.button.confirm', { hasText: /^Delete item$/ }).click()
+    expect(await itemAnswer, 'Delete item with a callback that moves the list: deleted').toBe(true)
+    expect(await cbThere(), 'the root alone went, with the item the callback deleted').toEqual([`${CB}_b/kid`, `${CB}_c`, `${CB}_c/kid`, `${CB}_other`])
+    const thrownAnswer = cbAsk(`${CB}_c`, null)
+    await expect(question).toBeVisible({ timeout: 10_000 })
+    await question.locator('.button.extra', { hasText: /^Delete subtree$/ }).click()
+    expect(await thrownAnswer, 'a callback that throws: nothing is deleted').toBe(false)
+    expect(await cbThere(), 'everything is as it was after the thrown callback').toEqual([`${CB}_b/kid`, `${CB}_c`, `${CB}_c/kid`, `${CB}_other`])
+    expect(errors.splice(0), 'the thrown callback is logged, once').toEqual([expect.stringContaining('bl_cb: a callback that throws')])
+    for (const name of await cbThere()) expect(await page.evaluate(name => window._item(name, true)!.delete(false), name), `clean-up: ${name}`).toBe(true)
+
     // real drag of #bl_drag_b to done bin selects its following/previous row
     const dragBId = (await page.evaluate(() => window._item('#bl_drag_b', true)?.id ?? null))!
     const rowsBeforeDrag = await mainRowIds()

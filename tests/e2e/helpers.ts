@@ -29,6 +29,7 @@ declare global {
       write: (text: string, type?: string) => boolean | void
       delete: (confirm?: boolean) => boolean
       delete_subtree: (confirm?: boolean) => boolean
+      delete_asking: (confirm?: boolean, before?: () => void) => boolean | Promise<boolean>
       share: (key: string, index?: number) => void
       unshare: (key: string) => void
     } | null

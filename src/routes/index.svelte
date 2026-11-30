@@ -1427,6 +1427,23 @@
       return deleteItem(this.index, confirm)
     }
 
+    // deletes item after asking what the app's own deletion asks (the shortcut's): an item with
+    // items under it in the tree gets the app's question (delete the item alone, its subtree, or
+    // nothing), any other item is deleted as delete(confirm) deletes it, asked or not by `confirm`
+    // returns true if deleted, false if declined/cancelled: at once where the app's question is
+    // not asked, and as a promise where it is (true if the item went, alone or with its subtree;
+    // false also where the question could not be asked: another one is open, and where a subtree
+    // holds unsaved typing: see confirmDeleteWithDescendants)
+    // `before`, where given, is called at each answer of the question that asks for a deletion
+    // (never for a deletion made at once or for a Cancel), BEFORE the app looks anything up or
+    // changes anything: the deletion itself changes the page (the query backs up from a deleted
+    // target), so item code that asks what its user did while the question was open reads the
+    // page there. The answer it sees can still be refused (unsaved typing in the subtree) or
+    // asked again (the items under the item changed); where it throws, nothing is deleted
+    delete_asking(confirm, before) {
+      return deleteAsking(this.index, confirm, before)
+    }
+
     // deletes item and every item under it in the tree (the items whose ancestry names this item's
     // label: the derived lineage, with the tag parents spliced in), confirmed as ONE batch unless
     // confirm=false. an item without a unique name (its label carried by other items too, or the
@@ -8649,11 +8666,19 @@
   // before Modal.svelte's show() microtask flips modal.visible() to true
   let deleteConfirmPending = false
 
-  function confirmDeleteWithDescendants(index: number, { fromEditor = false, descendants = null } = {}) {
-    if (deleteConfirmPending || modal.visible()) return
+  // (the promise is of whether the item was deleted, alone or with its subtree: false for a Cancel, for an item
+  // that went meanwhile, for a subtree that holds unsaved typing, and where nothing was asked: a question of this
+  // kind is open or pending. Behind another modal that is still to show, this one queues and the promise waits for
+  // its own answer. The app's own callers do not wait for it: deleteAsking does, and passes `before`, which is
+  // called first at every answer that asks for a deletion: see apply)
+  function confirmDeleteWithDescendants(
+    index: number,
+    { fromEditor = false, descendants = null, before = null } = {}
+  ): Promise<boolean> {
+    if (deleteConfirmPending || modal.visible()) return Promise.resolve(false)
     const item = items[index]
     const shown = descendants ?? subtreeDescendants(item)
-    if (!shown.length) return
+    if (!shown.length) return Promise.resolve(false)
     const { id } = item
     const shownIds = new Set(shown.map(other => other.id))
     const count = `${shown.length} item${shown.length == 1 ? '' : 's'}`
@@ -8661,28 +8686,58 @@
     const list = literalText(formatSubtreeList(shown)).replace(/\n/g, '<br>')
     const content = `${heading}\n\n<div class="delete-list">${list}</div>`
     deleteConfirmPending = true
-    const apply = carryInput((choice: boolean | 'extra' | undefined) => {
+    const apply = carryInput((choice: boolean | 'extra' | undefined): boolean | Promise<boolean> => {
       deleteConfirmPending = false
+      // the caller's `before` first, at an answer that asks for a deletion: its code can change the page (a selection
+      // reorders the list, so no index read before it holds after it), and where it throws nothing is deleted or
+      // changed (the vault's list_delete review 1: called later, it made the deletion take another item)
+      if ((choice === true || choice === 'extra') && before) {
+        try {
+          before()
+        } catch (e) {
+          console.error(e)
+          return false
+        }
+      }
       const i = indexFromId.get(id)
-      if (i === undefined) return
+      if (i === undefined) return false
       if (choice === true || choice === 'extra') {
         const current = subtreeDescendants(items[i])
         if (current.length && (current.length != shownIds.size || current.some(other => !shownIds.has(other.id)))) {
           // descendant membership changed while the question was open: delete nothing and ask again
-          confirmDeleteWithDescendants(i, { fromEditor, descendants: current })
-          return
+          // (where every descendant went meanwhile, nothing is left to ask about: the item alone is deleted)
+          return confirmDeleteWithDescendants(i, { fromEditor, descendants: current, before })
+        }
+        // a subtree's deletion would take what the open editor of an item under this one holds beyond what an
+        // undelete brings back, the text last saved or being saved (deleteItem's record): typed and not saved, or
+        // left there by a Run from that editor, which copies the typing into the item's own text too, so that
+        // editorUnsaved alone is false for it (the vault's list_delete reviews 0 and 1). Nothing is deleted, and
+        // the item is named. An open editor that holds no more than that record stands in no one's way
+        const typed =
+          choice === 'extra'
+            ? current.find(
+                other =>
+                  other.editing &&
+                  other.editorText != null &&
+                  removeZWSP(other.editorText) != removeZWSP(other.savingText ?? other.savedText ?? '')
+              )
+            : undefined
+        if (typed) {
+          _modal(literalText(`can not delete the items under ${items[i].name}: ${typed.name} has unsaved changes (save or cancel that edit first)`))
+          return false
         }
         items[i].editing = false
         items[i].focused = false
         const ta = textArea(i)
         if (ta && document.activeElement == ta) ta.blur()
-        if (choice === 'extra' && current.length) deleteSubtree(i, false /* confirmed in modal */, current)
-        else deleteItem(i, false /* confirmed in modal */)
+        if (choice === 'extra' && current.length) return deleteSubtree(i, false /* confirmed in modal */, current)
+        return deleteItem(i, false /* confirmed in modal */)
       } else if (fromEditor && items[i].editing) {
         textArea(i)?.focus()
       }
+      return false
     })
-    _modal(content, {
+    return _modal(content, {
       confirm: 'Delete item',
       extra: 'Delete subtree',
       cancel: 'Cancel',
@@ -8691,7 +8746,21 @@
     }).then(apply, err => {
       deleteConfirmPending = false
       console.error(err)
+      return false
     })
+  }
+
+  // a deletion asked for by item code (Item.delete_asking) that asks what the app's own asks, as the shortcut
+  // does: an item with items under it gets the question above, and its answer is awaited; any other is
+  // deleted as Item.delete deletes it, at once (item code that acts on the outcome within its gesture still can)
+  function deleteAsking(index: number, confirm_delete = null, before: (() => void) | null = null): boolean | Promise<boolean> {
+    if (fixed) {
+      _modal('can not delete item when viewing shared items')
+      return false
+    }
+    const descendants = subtreeDescendants(items[index])
+    if (!descendants.length) return deleteItem(index, confirm_delete)
+    return confirmDeleteWithDescendants(index, { descendants, before })
   }
 
   function deleteSubtree(index: number, confirm_delete = true, preselected = null): boolean {
