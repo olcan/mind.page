@@ -1348,8 +1348,12 @@
         return false
       }
       text = typeof text == 'string' ? text : '' + stringify(text)
-      // confirm if write is too big
-      const writeConfirmLength = 256 * 1024
+      // confirm if write is too big: a WHOLE-ITEM write (no block type) from 512 KB on since 2026-11-30 (the owner:
+      // "let's double the item size limit (that todoer now exceeds)": an installed item's update is such a write, and
+      // the todoer's text had passed the 256 KB that stood here, so every update of it asked); a typed block's write
+      // from 256 KB on, as before (a Run's asynchronous output reaches the item through it: _this.start). The count
+      // is of the text's characters, not of the bytes it is stored in
+      const writeConfirmLength = (type.trim() ? 256 : 512) * 1024
       if (text.length >= writeConfirmLength) {
         if (!confirm(`Write ${text.length} bytes (type '${type}') into ${this.name}?`)) return false // cancel write
       }
@@ -7166,8 +7170,8 @@
               // keeps the command in the box; confirmed, each item is written as an edit of its
               // whole text (write: the save and its history row are queued, the change hooks run)
               // with its time kept, so no item gets a fresh edit time (a renamed label can still
-              // regroup it), and the box is cleared. a write that is declined (write's prompt at
-              // 256 KB) is not reported, and a partly done rename is not undone by entering the
+              // regroup it), and the box is cleared. a write that is declined (write's question
+              // before a large whole-item write) is not reported, and a partly done rename is not undone by entering the
               // command again: with the new tag under the old one (`#a` to `#a/b`), a second run
               // renames the items the first already changed
               // the raw arguments (`args` above is escaped for a handler's template literal)

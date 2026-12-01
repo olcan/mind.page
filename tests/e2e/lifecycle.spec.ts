@@ -753,3 +753,56 @@ test("the browser's discard box, cancelled, is followed by the app's list of the
     for (const doc of [namedDoc, plainDoc, logADoc, logBDoc]) await firestore().collection('items').doc(doc).delete()
   }
 })
+
+// THE QUESTION BEFORE A LARGE WRITE INTO AN ITEM (Item.write: "Write N bytes ... into ...?") stands at 512 KB
+// since 2026-11-30 (the owner: "let's double the item size limit (that todoer now exceeds)"): an installed item's
+// update is such a write, and the todoer's text, about 347,000 characters, was asked about at every update while
+// the line stood at 256 KB. A text of the old line's length and one a character under the new line are written
+// without a question; one AT the line is asked about, and a refusal writes nothing. The new line is the WHOLE-ITEM
+// write's alone: a typed block's write (the default type is a Run's output, which an asynchronous Run writes through
+// this same function) is asked about at 256 KB as before
+test('a write of 256 KB into an item is not asked about; one of 512 KB asks first, and a refusal writes nothing', async ({ page }) => {
+  await loadAdmin(page)
+  const asked: string[] = []
+  page.on('dialog', dialog => {
+    asked.push(`${dialog.type()}: ${dialog.message()}`)
+    void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss())
+  })
+  const BIG = '#e2e_big_write'
+  await page.evaluate(text => void window._create(text), `${BIG}\na small item`)
+  await expect.poll(() => savedId(page, BIG), { timeout: 30_000 }).toBeTruthy()
+  // a text of exactly `length` characters under the item's label, in short lines, ending in a letter; what the
+  // write answered, and whether the item then holds that text or the one it held before
+  const write = (length: number) =>
+    page.evaluate(
+      ([name, length]) => {
+        const item = window._item(name, true)!
+        const before = item.text
+        const head = `${name}\n`
+        const text = head + ('x'.repeat(63) + '\n').repeat(Math.ceil(length / 64)).slice(0, length - head.length - 1) + 'x'
+        const accepted = item.write(text, '')
+        return [text.length, accepted, item.text === text ? 'written' : item.text === before ? 'as before' : 'other']
+      },
+      [BIG, length] as const
+    )
+  expect(await write(256 * 1024), '256 KB, where the line stood: written, nothing asked').toEqual([262144, true, 'written'])
+  expect(await write(512 * 1024 - 1), 'one character under 512 KB: written, nothing asked').toEqual([524287, true, 'written'])
+  expect(asked, 'no question so far').toEqual([])
+  expect(await write(512 * 1024), '512 KB: asked first, and the refusal writes nothing').toEqual([524288, false, 'as before'])
+  expect(asked, 'the one question, with the size and the item').toEqual([`confirm: Write 524288 bytes (type '') into ${BIG}?`])
+  // a block's write of 256 KB, with the default type: asked about as before, and the refusal writes nothing
+  expect(
+    await page.evaluate(
+      ([name, length]) => {
+        const item = window._item(name, true)!
+        const before = item.text
+        return [item.write('y'.repeat(length)), item.text === before]
+      },
+      [BIG, 256 * 1024] as const
+    ),
+    "a block's write of 256 KB: refused at its question, the item as it was"
+  ).toEqual([false, true])
+  expect(asked.slice(1), "the block's own question, at the old line").toEqual([`confirm: Write 262144 bytes (type '_output') into ${BIG}?`])
+  await deleteSettled(page, BIG)
+})
+
