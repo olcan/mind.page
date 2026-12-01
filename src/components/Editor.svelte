@@ -1431,6 +1431,14 @@
     resize: none;
     visibility: hidden; /* see onBackdropClick for comments */
   }
+  /* keep inner text width at (N + 0.5)ch on both layers so per-run subpixel rounding
+     in .backdrop never wraps a full line earlier than textarea; separate from padding: 10px
+     above so CSS minification does not fold mod() into the shorthand and drop fallback padding */
+  .backdrop,
+  textarea {
+    padding-right: 10px;
+    padding-right: calc(10px + mod(100% - 22px - 0.5ch, 1ch));
+  }
   .editor.focused > textarea {
     visibility: visible; /* see onBackdropClick for comments */
   }

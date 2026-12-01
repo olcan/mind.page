@@ -1,4 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
+import { readFileSync } from 'fs'
+import { resolve } from 'path'
 import { asUser, mindbox, focusMindbox, savedId, itemText, userSet, visible, SOURCE_TEXT, scrollTop, headerTop, entries, scrollDown, nearTop, asSet, expand, focusMindboxInPlace, blur, noWritePending, settled } from './editor_helpers.js'
 import { firestore, install, interceptMindItems, loadAdmin, signIn, waitForApp, type TestUser } from './helpers.js'
 
@@ -1692,7 +1694,7 @@ test("a click on an item's number selects the item unless it is already selected
   await expect.poll(() => page.evaluate(() => window._items().filter(item => item.text.includes('e2e_number_')).length), { timeout: 30_000 }).toBe(0)
 })
 
-test("the editor redraws its coloured text for a changed text, not for a moved caret; the caret's delimiter marks still come and go, also where the caret is put back after the text was replaced", async ({ page }) => {
+test("the editor redraws its coloured text for a changed text, not for a moved caret; the caret's delimiter marks still come and go, also where the caret is put back after the text was replaced; and backdrop and textarea wrap identically", async ({ page }) => {
   // the vault's issue on the windows' idle CPU (2026-11-28): the pass that colours an editor's whole
   // text and replaces its backdrop ran after every update of the component, and a move of the caret is
   // one (the selection's ends are the component's state). Now it runs for a changed text, and for the
@@ -1810,6 +1812,175 @@ test("the editor redraws its coloured text for a changed text, not for a moved c
   await expect.poll(editor).toMatchObject({ marks: [] })
   await at('tail)', 4)
   await expect.poll(editor, { message: 'a bracket typed past the end of the saved text is marked with its partner' }).toMatchObject({ same: true, marks: PAIR })
+
+  // BACKDROP AND TEXTAREA WRAP IDENTICALLY at integer-character widths (2026-11-30):
+  // when inner text width equals N * charAdvance (e.g. 714 px = 85 * 8.4 px at 1502 px 2-column
+  // desktop, or 330 px = 50 * 6.6 px at 354 px small-screen 11 px), Blink's per-run LayoutUnit
+  // ceiling across split DOM text nodes in .backdrop wraps one word earlier than textarea's single
+  // text node. Load JetBrains Mono 300/600 locally so advance is exact 8.4 / 6.6 px everywhere
+  const jbLight = readFileSync(resolve('static/jetbrains-mono/fonts/webfonts/JetBrainsMono-Light.woff2')).toString('base64')
+  const jbSemi = readFileSync(resolve('static/jetbrains-mono/fonts/webfonts/JetBrainsMono-SemiBold.woff2')).toString('base64')
+  await page.evaluate(
+    async ([light, semi]) => {
+      document.fonts.add(await new FontFace('JetBrains Mono', `url(data:font/woff2;base64,${light})`, { weight: '300' }).load())
+      document.fonts.add(await new FontFace('JetBrains Mono', `url(data:font/woff2;base64,${semi})`, { weight: '600' }).load())
+      await document.fonts.ready
+    },
+    [jbLight, jbSemi] as const,
+  )
+  const origViewport = page.viewportSize()!
+  const measureWrap = async (vpWidth: number, expectedEditorW: number, expectedFontSize: string, text: string) => {
+    await page.setViewportSize({ width: vpWidth, height: 900 })
+    await expect
+      .poll(() =>
+        textarea.evaluate((el: HTMLTextAreaElement) => {
+          const ed = el.closest('.editor') as HTMLElement
+          return {
+            editorW: Math.round(ed.getBoundingClientRect().width),
+            fontSize: getComputedStyle(ed.querySelector('.backdrop') as HTMLElement).fontSize,
+          }
+        }),
+      )
+      .toEqual({ editorW: expectedEditorW, fontSize: expectedFontSize })
+    await textarea.evaluate((el: HTMLTextAreaElement) => el.focus())
+    await expect(textarea).toBeFocused()
+    await textarea.fill(text)
+    await expect.poll(editor).toMatchObject({ same: true })
+    return textarea.evaluate((el: HTMLTextAreaElement) => {
+      const ed = el.closest('.editor') as HTMLElement
+      const bd = ed.querySelector('.backdrop') as HTMLElement
+      const hl = bd.querySelector('div') as HTMLElement
+      const csBd = getComputedStyle(bd)
+      const csTa = getComputedStyle(el)
+      const lineH = parseFloat(csBd.lineHeight)
+      const bdR = bd.getBoundingClientRect()
+      const taR = el.getBoundingClientRect()
+      const bdPadR = parseFloat(csBd.paddingRight)
+      const taPadR = parseFloat(csTa.paddingRight)
+      const bdTextW = bdR.width - parseFloat(csBd.borderLeftWidth) - parseFloat(csBd.borderRightWidth) - parseFloat(csBd.paddingLeft) - bdPadR
+      const taTextW = taR.width - parseFloat(csTa.borderLeftWidth) - parseFloat(csTa.borderRightWidth) - parseFloat(csTa.paddingLeft) - taPadR
+      // read textarea's natural wrapped line count without touching its shadow tree
+      const savedH = el.style.height
+      el.style.height = '0px'
+      const taNaturalSH = el.scrollHeight
+      el.style.height = savedH
+      const taLines = Math.round((taNaturalSH - parseFloat(csTa.paddingTop) - parseFloat(csTa.paddingBottom)) / lineH)
+      const bdLines = Math.round(hl.getBoundingClientRect().height / lineH)
+      let bdLine2Start = -1
+      const walker = document.createTreeWalker(hl, NodeFilter.SHOW_TEXT)
+      let node: Node | null
+      let off = 0
+      let top0: number | null = null
+      while ((node = walker.nextNode())) {
+        const val = node.nodeValue || ''
+        for (let i = 0; i < val.length; i++) {
+          if (val[i] === '\n') {
+            off += 1
+            continue
+          }
+          const r = document.createRange()
+          r.setStart(node, i)
+          r.setEnd(node, i + 1)
+          const rect = r.getBoundingClientRect()
+          if (top0 === null) top0 = rect.top
+          if (rect.top > top0 + lineH * 0.4) {
+            bdLine2Start = off
+            break
+          }
+          off += 1
+        }
+        if (bdLine2Start !== -1) break
+      }
+      return {
+        editorW: Math.round(ed.getBoundingClientRect().width),
+        fontSize: csBd.fontSize,
+        boxSame: Math.abs(bdR.left - taR.left) < 0.01 && Math.abs(bdR.width - taR.width) < 0.01,
+        bdPadR: +bdPadR.toFixed(4),
+        taPadR: +taPadR.toFixed(4),
+        bdTextW: +bdTextW.toFixed(4),
+        taTextW: +taTextW.toFixed(4),
+        syncHeight: el.style.height === bd.scrollHeight + 'px',
+        taLines,
+        bdLines,
+        bdLine2Start,
+        hljsSpans: hl.querySelectorAll('span[class*="hljs-"]').length,
+      }
+    })
+  }
+  try {
+    // Witness 1: 1502 px 2-column desktop -> 736 px editor (714 px = 85 * 8.4 px unadjusted);
+    // line starting with a tag and a second tag (4 DOM text runs, 85 chars) plus second-line text
+    const tagLine85 = '#tag/a/b/c/0/0/0 #second/tag ' + 'a'.repeat(53) + ' do'
+    const tag1 = await measureWrap(1502, 736, '14px', tagLine85)
+    expect(tag1.boxSame, 'backdrop and textarea share identical left/width box').toBe(true)
+    expect(tag1.taPadR, 'backdrop and textarea share identical right padding').toBe(tag1.bdPadR)
+    expect(tag1.taTextW, 'backdrop and textarea share identical inner text width').toBe(tag1.bdTextW)
+    expect(tag1.syncHeight, 'syncHeight matches backdrop.scrollHeight').toBe(true)
+    expect(tag1.bdLines, 'single 85-char tagged line wraps identically in backdrop and textarea').toBe(tag1.taLines)
+
+    // full first line + more text: both layers break line 2 at the same character offset
+    const tagLine95 = tagLine85 + ' you have '
+    const tag2 = await measureWrap(1502, 736, '14px', tagLine95)
+    await textarea.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(el.value.length, el.value.length))
+    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+ArrowLeft' : 'Home')
+    const taLine2Start = await textarea.evaluate((el: HTMLTextAreaElement) => el.selectionStart)
+    expect(tag2.bdLines, '95-char tagged line count matches').toBe(tag2.taLines)
+    expect(tag2.bdLine2Start, 'wrapped second line starts at the same character offset in both layers').toBe(taLine2Start)
+
+    // unfocused textarea stays hidden and onBackdropClick maps a click on wrapped line 2 accurately
+    await textarea.evaluate((el: HTMLTextAreaElement) => el.blur())
+    expect(await textarea.evaluate((el: HTMLTextAreaElement) => getComputedStyle(el).visibility), 'unfocused textarea is hidden').toBe('hidden')
+    const targetOff = tagLine95.indexOf('you') + 1 // 'o' in 'you' on line 2
+    const clickPt = await textarea.evaluate((el: HTMLTextAreaElement, target: number) => {
+      const bd = el.closest('.editor')!.querySelector('.backdrop') as HTMLElement
+      bd.scrollIntoView({ block: 'center' })
+      const walker = document.createTreeWalker(bd, NodeFilter.SHOW_TEXT)
+      let node: Node | null
+      let off = 0
+      while ((node = walker.nextNode())) {
+        const len = node.nodeValue?.length ?? 0
+        if (target < off + len) {
+          const r = document.createRange()
+          r.setStart(node, target - off)
+          r.setEnd(node, target - off + 1)
+          const rect = r.getBoundingClientRect()
+          return { x: rect.left + rect.width * 0.25, y: rect.top + rect.height / 2 }
+        }
+        off += len
+      }
+      return null
+    }, targetOff)
+    expect(clickPt, 'premise: line-2 character rect found in backdrop').toBeTruthy()
+    await page.mouse.click(clickPt!.x, clickPt!.y)
+    await expect(textarea, 'clicking unfocused backdrop focuses textarea').toBeFocused()
+    expect(await textarea.evaluate((el: HTMLTextAreaElement) => getComputedStyle(el).visibility)).toBe('visible')
+    expect(await textarea.evaluate((el: HTMLTextAreaElement) => el.selectionStart), 'onBackdropClick maps wrapped line-2 click to exact offset').toBe(targetOff)
+
+    // Witness 2: highlighted code block line with 10+ .hljs-* spans filling the 85-char width
+    const codeLine85 = "const x = 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 + 'abcde' + true + false + null + 11"
+    const code = await measureWrap(1502, 736, '14px', '```js\n' + codeLine85 + '\n```')
+    expect(code.hljsSpans, 'premise: highlighted code line splits into 10+ hljs spans').toBeGreaterThanOrEqual(10)
+    expect(code.taPadR).toBe(code.bdPadR)
+    expect(code.syncHeight).toBe(true)
+    expect(code.bdLines, 'multi-span code line wraps identically in backdrop and textarea').toBe(code.taLines)
+
+    // fine width (1510 px -> 740 px editor, 718 px unadjusted) and small-screen 11 px (354 px -> 352 px editor, 330 px = 50 * 6.6 px unadjusted)
+    const fine = await measureWrap(1510, 740, '14px', tagLine85)
+    expect(fine.taPadR).toBe(fine.bdPadR)
+    expect(fine.taTextW).toBe(fine.bdTextW)
+    expect(fine.bdLines, 'tagged line wraps identically at 740 px editor width').toBe(fine.taLines)
+
+    const tagLine50 = '#tag/a/b/c/0/0/0 #second/tag ' + 'a'.repeat(18) + ' do'
+    const small = await measureWrap(354, 352, '11px', tagLine50)
+    expect(small.taPadR).toBe(small.bdPadR)
+    expect(small.taTextW).toBe(small.bdTextW)
+    expect(small.syncHeight).toBe(true)
+    expect(small.bdLines, 'small-screen 11 px 50-char line wraps identically in backdrop and textarea').toBe(small.taLines)
+  } finally {
+    await page.setViewportSize(origViewport)
+    await expect.poll(() => page.evaluate(() => window.innerWidth)).toBe(origViewport.width)
+    await textarea.evaluate((el: HTMLTextAreaElement) => el.focus())
+  }
   // (the edit is left: Escape, and the app's question about the unsaved text answered)
   await page.keyboard.press('Escape')
   await page.locator('.modal .button.confirm', { hasText: 'Discard' }).click()
