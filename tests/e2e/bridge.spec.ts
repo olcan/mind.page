@@ -35,6 +35,9 @@ test('a canonical reply renders as inert markdown: structure, admitted links, li
     '',
     'Plain <<not_a_macro>> and #not_a_tag text.',
     '',
+    '##### Level five',
+    '###### Level six with `#not_a_tag`',
+    '',
     '```js',
     'const x = 1 // note',
     '```',
@@ -60,8 +63,15 @@ test('a canonical reply renders as inert markdown: structure, admitted links, li
       marks: frame.querySelectorAll('mark').length, // no tag links from the frame's text
       pwned: (window as any)._pwned ?? null,
       tags: (item?.tags ?? []).join(' '),
+      sizes: ['p', 'h5', 'h6', 'h6 code'].map(selector => parseFloat(getComputedStyle(frame.querySelector(selector)!).fontSize)),
     }
   })
+  // a heading of the two lowest levels is drawn at the text's size (the browser's own sizes for
+  // them are 0.83 and 0.67 of it), so the code inside one, a tag link here, is not larger than
+  // the heading's own words (the owner, 2026-12-01)
+  const [textSize, fiveSize, sixSize, codeInSix] = shape.sizes
+  expect([fiveSize, sixSize], 'levels five and six at the size of the text').toEqual([textSize, textSize])
+  expect(codeInSix, 'code inside a heading is not larger than the heading').toBeLessThanOrEqual(sixSize)
   expect(shape.heading).toBe('Findings')
   expect(shape.items).toBe(3)
   expect(shape.anchors, 'only the https link is an anchor, with noopener; javascript: is shown as text').toEqual([

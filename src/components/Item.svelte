@@ -3643,6 +3643,12 @@
   .item > :global(.content :is(h1, h2, h3, h4, h5, h6)) {
     margin-bottom: 5px;
   }
+  /* in an inert section no heading is smaller than the text (the owner, 2026-12-01): the browser
+     draws the two lowest levels at 0.83 and 0.67 of it, and replies use them for their section
+     headings, where the code and the tag links inside (14px) then stood larger than the words */
+  .item > :global(.content .inert-markdown :is(h5, h6)) {
+    font-size: 1em;
+  }
   .item > :global(.content :is(ul, ol)) {
     padding-left: 20px;
     color: #999;
