@@ -26,10 +26,13 @@ service cloud.firestore {
 										(resource.data.user == "anonymous" ||
 			      				  ('shared' in resource.data.attr && resource.data.attr.shared != null) ||
 						 	      	request.auth.uid == resource.data.user) && user_not_blocked();
+			// a repeat of an items delete that already landed must succeed (resource == null),
+			// or the client treats PERMISSION_DENIED as final and undoes the delete locally
 			allow delete: if collection in ['items', 'history', 'instances'] &&
-										((request.auth.uid == "y2swh7JY2ScO5soV7mJMHVltAOX2" &&
+										((request.auth != null && collection == 'items' && resource == null) ||
+										 ((request.auth.uid == "y2swh7JY2ScO5soV7mJMHVltAOX2" &&
 							          resource.data.user == "anonymous") ||
-							          request.auth.uid == resource.data.user) && user_not_blocked();
+							          request.auth.uid == resource.data.user)) && user_not_blocked();
 			allow create: if collection in ['items', 'history', 'instances'] &&
 										((request.auth.uid == "y2swh7JY2ScO5soV7mJMHVltAOX2" &&
 							          request.resource.data.user == "anonymous") ||

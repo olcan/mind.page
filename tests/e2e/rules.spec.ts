@@ -97,6 +97,46 @@ test('a direct get of a MISSING id is denied: the rule reads fields off a resour
   await assertFails(getDoc(doc(db, 'items/rules-does-not-exist')))
 })
 
+test('deleting a MISSING id succeeds for signed-in unblocked users in items only', async () => {
+  // a repeat of an items delete that already landed must succeed (resource == null), or the
+  // Firestore client treats PERMISSION_DENIED as final and undoes the delete locally; history
+  // and instances stay denied because the client never deletes them and instance ids are
+  // predictable (uid + initTime)
+  const anon = env.unauthenticatedContext().firestore()
+  const alice = env.authenticatedContext('alice').firestore()
+  const bob = env.authenticatedContext('bob').firestore()
+  const mallory = env.authenticatedContext('mallory').firestore()
+  await assertSucceeds(deleteDoc(doc(alice, 'items/rules-missing-del')))
+  await assertSucceeds(setDoc(doc(alice, 'items/rules-repeat-del'), { user: 'alice', text: 'r', time: 1, attr: null }))
+  await assertSucceeds(deleteDoc(doc(alice, 'items/rules-repeat-del')))
+  await assertSucceeds(deleteDoc(doc(alice, 'items/rules-repeat-del')))
+  await assertFails(deleteDoc(doc(anon, 'items/rules-missing-del')))
+  await assertFails(deleteDoc(doc(mallory, 'items/rules-missing-del')))
+  const nonItemMissing = await Promise.all(
+    (['history', 'instances'] as const).map(async col => [
+      col,
+      await deleteDoc(doc(alice, `${col}/rules-missing-del`)).then(
+        () => 'succeeded',
+        (e: { code?: string }) => e.code ?? 'failed'
+      ),
+    ])
+  )
+  expect(Object.fromEntries(nonItemMissing), 'missing deletes in history and instances stay denied').toEqual({
+    history: 'permission-denied',
+    instances: 'permission-denied',
+  })
+  for (const col of ['history', 'instances']) {
+    await assertFails(deleteDoc(doc(anon, `${col}/rules-missing-del`)))
+    await assertFails(deleteDoc(doc(mallory, `${col}/rules-missing-del`)))
+  }
+  // deleting another user's EXISTING document is still refused, and collections outside the
+  // allowlist remain denied even for a missing id
+  await assertFails(deleteDoc(doc(bob, 'items/rules-alice')))
+  await assertFails(deleteDoc(doc(bob, 'items/rules-anon')))
+  for (const col of ['surprise', 'webhooks', 'github_webhooks', 'users'])
+    await assertFails(deleteDoc(doc(alice, `${col}/rules-missing-del`)))
+})
+
 test('the OWNER HIDDEN-SET query answers TARGET-ID absence in a NONEMPTY set, through the real adapter', async () => {
   // the shape the app reads hidden documents with, driven through the REAL membership adapter
   // (readHiddenMembership): "is this id currently hidden?" is the whole question a delivery asks.

@@ -1,7 +1,8 @@
+import { EventEmitter } from 'events'
 import http from 'http'
 import { expect, test, type Page } from '@playwright/test'
 import { FieldValue } from 'firebase-admin/firestore'
-import { isolateEmulatorWebChannelPosts } from './emulator_webchannel.js'
+import { isolateEmulatorWebChannelPosts, type WebChannelTransport } from './emulator_webchannel.js'
 import { ALICE, customToken, firestore, loadUser, secretFor, waitForApp, lanePort, laneProjectId } from './helpers.js'
 // @ts-expect-error host.js is plain js shared with the node server, without a declaration file
 import { SHARED_LOCAL_HOST } from '../../src/host.js'
@@ -1853,22 +1854,73 @@ test('an item deleted in this tab takes its store with it, with no warning of th
     // (2) A REFUSED OWNER DELETE NEVER CASCADES, and the store it leaves is reported when the
     // refusal ends its cascade, not at the delete: once by then (like any invalid record it is
     // named again at each later run of the reporter). the document is deleted first by a write
-    // of this tab's own client behind the app (what a twin tab's delete amounts to), so the app's
-    // delete, queued right behind it, is refused by the rules: they read fields off a resource
-    // that does not exist (the get pinned in rules.spec.ts). a third delete, queued behind the
-    // app's, shows that refusal and, since writes settle in order, returns only once the app's
-    // own has settled
+    // of this tab's own client behind the app (so its acknowledgment writes NoDocument to the
+    // tab's cache, keeping the later rejected deletes out of limbo). because deleting a missing
+    // document is now allowed for idempotent retries, we recreate that id under another user
+    // once the first delete has been acknowledged and before the app's delete POST is forwarded,
+    // so firestore.rules refuses the app's delete and a third delete queued behind it
     await expect.poll(authority, { timeout: 30_000 }).toBe(true)
-    const refusal = await page.evaluate(async label => {
-      const { getFirestore, doc, deleteDoc } = window.firebase.firestore as any
-      const item = window._item(label)!
-      const ref = doc(getFirestore(window.firebase), 'items', item.saved_id)
-      const first = deleteDoc(ref).then(() => 'deleted', (e: any) => e.code)
-      const deleted = item.delete(false) // synchronous, as before: the item is gone when it returns
-      const gone = !window._item(label, true)
-      const third = await deleteDoc(ref).then(() => 'deleted', (e: any) => e.code)
-      return { deleted, gone, first: await first, third }
-    }, REFUSED)
+    const refusedId = owners[REFUSED]!
+    const deletePattern = new RegExp(`"delete"\\s*:\\s*"[^"]*/documents/items/${refusedId}"`, 'g')
+    let sawFirstPost = false
+    let firstPostDeletes = 0
+    let recreated: Promise<void> | null = null
+    const holdRefusedDelete = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+      const req = route.request()
+      if (req.method() == 'POST') {
+        let body = req.postData() ?? ''
+        try {
+          body = decodeURIComponent(body)
+        } catch {}
+        const matches = body.match(deletePattern)
+        if (matches) {
+          if (!sawFirstPost) {
+            sawFirstPost = true
+            firstPostDeletes = matches.length
+          } else {
+            recreated ??= (async () => {
+              await expect
+                .poll(() => page.evaluate(() => !!(window as any).__e2eFirstRefusedDone), { timeout: 30_000 })
+                .toBe(true)
+              await firestore()
+                .collection('items')
+                .doc(refusedId)
+                .set({ user: 'other_e2e', text: 'foreign', time: Date.now(), attr: null })
+            })()
+            await recreated
+          }
+        }
+      }
+      await route.fallback()
+    }
+    const writeChannelPattern = /\/google\.firestore\.v1\.Firestore\/Write\/channel(?:\?|$)/
+    await page.route(writeChannelPattern, holdRefusedDelete)
+    let refusal: { deleted: boolean; gone: boolean; first: string; third: string }
+    try {
+      refusal = await page.evaluate(async label => {
+        const { getFirestore, doc, deleteDoc } = window.firebase.firestore as any
+        const item = window._item(label)!
+        const ref = doc(getFirestore(window.firebase), 'items', item.saved_id)
+        ;(window as any).__e2eFirstRefusedDone = false
+        const first = deleteDoc(ref).then(
+          () => {
+            ;(window as any).__e2eFirstRefusedDone = true
+            return 'deleted'
+          },
+          (e: any) => {
+            ;(window as any).__e2eFirstRefusedDone = true
+            return e.code
+          }
+        )
+        const deleted = item.delete(false) // synchronous, as before: the item is gone when it returns
+        const gone = !window._item(label, true)
+        const third = await deleteDoc(ref).then(() => 'deleted', (e: any) => e.code)
+        return { deleted, gone, first: await first, third }
+      }, REFUSED)
+    } finally {
+      await page.unroute(writeChannelPattern, holdRefusedDelete)
+    }
+    expect(firstPostDeletes, 'first delete sent in its own Write POST before the app delete').toBe(1)
     expect(refusal).toEqual({ deleted: true, gone: true, first: 'deleted', third: 'permission-denied' })
     await expect
       .poll(async () => ({ kept: await exists(stores[REFUSED]!), reported: reports(REFUSED) }), {
@@ -2002,10 +2054,10 @@ test('an item deleted in this tab takes its store with it, with no warning of th
     // left are still there, and nothing was ever reported of a store that went with its item
     await expect.poll(() => tookIn(lines, BLIND), { message: 'the tab took the last removal in', timeout: 30_000 }).toBe(true)
     markers.push(await takenIn([page], '#e2e_cascade_done'))
-    for (const label of [REFUSED, OWED]) {
-      expect(await exists(owners[label]!), `${label} deleted`).toBe(false)
+    expect(await exists(owners[REFUSED]!), `${REFUSED} kept after refused delete`).toBe(true)
+    expect(await exists(owners[OWED]!), `${OWED} deleted`).toBe(false)
+    for (const label of [REFUSED, OWED])
       expect(await exists(stores[label]!), `the store of ${label} left for /_gc`).toBe(true)
-    }
     expect(await exists(added.id), 'the record that took a waiting name is still there').toBe(true)
     expect(
       [SINGLE, TREE, ...KIDS, BLIND].filter(label => reports(label)),
@@ -2132,6 +2184,262 @@ test('a second tab of the profile that deletes an item takes its store with it t
   } finally {
     await twin.close()
     for (const id of [marker, owner, store]) if (id) await firestore().collection('items').doc(id).delete().catch(() => {})
+  }
+})
+
+test('a subtree delete whose first Write ACK is dropped and retried deletes every item and store and does not come back in either tab', async ({ page }) => {
+  // witness for idempotent allow-delete on missing documents (firestore.rules): when the first
+  // delete commits on the server but its Write ACK is dropped, the Firestore client retries that
+  // delete on reconnect against resource == null. on the old rule, PERMISSION_DENIED rejected the
+  // batch, re-inserted the cached items in the secondary tab (until reload, b/217189216) and the
+  // primary tab (stale tempIdFromSavedId), and skipped cascadeStoreDelete, leaving every store
+  await withSecret(page)
+  await loadUser(page, ALICE)
+  await waitForApp(page)
+  const cdp = await page.context().newCDPSession(page)
+  let armedIds: string[] = []
+  let droppedId: string | null = null
+  let firstSid: string | null = null
+  let firstDropPromise: Promise<void> | null = null
+  let dropError: Error | null = null
+  let firstDeleteConfirmedAbsent = false
+  let dropping = false
+  let retryCount = 0
+  let reopenedRetrySid: string | null = null
+  let retryAnswered = false
+  const transport: WebChannelTransport = (options, callback) => {
+    const path = String(options.path ?? '')
+    if (!path.includes('/Write/channel')) return http.request(options, callback)
+    const sid = new URL(path, 'http://localhost').searchParams.get('SID')
+    const proxy = new EventEmitter() as EventEmitter & {
+      end(chunk?: Buffer): void
+      destroy(error?: Error): void
+    }
+    let realReq: http.ClientRequest | null = null
+    let destroyed = false
+    proxy.destroy = err => {
+      destroyed = true
+      realReq?.destroy(err)
+      proxy.emit('close')
+    }
+    proxy.end = chunk => {
+      let decoded = (chunk ?? Buffer.alloc(0)).toString('utf8')
+      try {
+        decoded = decodeURIComponent(decoded)
+      } catch {}
+      const deletes = (id: string) => new RegExp(`"delete"\\s*:\\s*"[^"]*/documents/items/${id}"`).test(decoded)
+      const hit = armedIds.find(deletes) ?? null
+      if (hit && !droppedId) {
+        // ONE-SHOT DROP: take the primary tab offline to sever its Write GET backchannel before
+        // forwarding the POST to the emulator, require HTTP 2xx and an affirmative emulator read
+        // showing the doc absent while any retry is still held, abort the browser's POST, then
+        // bring the primary tab back online so the SDK reopens Write/channel and retries the delete
+        droppedId = hit
+        firstSid = sid
+        dropping = true
+        firstDropPromise = (async () => {
+          const backchannelDown = new Promise<void>(resolve => {
+            const done = () => {
+              clearTimeout(fallback)
+              page.off('requestfailed', onEnd)
+              page.off('requestfinished', onEnd)
+              resolve()
+            }
+            const onEnd = (req: { method(): string; url(): string }) => {
+              if (req.method() == 'GET' && req.url().includes('/Write/channel')) done()
+            }
+            const fallback = setTimeout(done, 1_000)
+            page.on('requestfailed', onEnd)
+            page.on('requestfinished', onEnd)
+          })
+          try {
+            if (!firstSid) throw new Error(`first delete POST for ${hit} had no WebChannel SID`)
+            await cdp.send('Network.emulateNetworkConditions', {
+              offline: true,
+              latency: 0,
+              downloadThroughput: -1,
+              uploadThroughput: -1,
+            })
+            const status = await new Promise<number>((resolve, reject) => {
+              realReq = http.request(options, res => {
+                const code = res.statusCode ?? 0
+                res.resume()
+                res.on('end', () => resolve(code))
+                res.on('error', reject)
+              })
+              realReq.on('error', reject)
+              realReq.end(chunk)
+            })
+            if (status < 200 || status >= 300)
+              throw new Error(`forwarded first delete POST for ${hit} returned HTTP ${status}`)
+            const deadline = Date.now() + 10_000
+            let absent = false
+            while (!destroyed && Date.now() < deadline) {
+              if (!(await firestore().collection('items').doc(hit).get()).exists) {
+                absent = true
+                break
+              }
+              await new Promise(r => setTimeout(r, 20))
+            }
+            if (!absent)
+              throw new Error(`first forwarded delete of ${hit} did not remove the document in emulator within 10s`)
+            if (retryCount !== 0) throw new Error(`retry observed before first delete confirmed absent (${retryCount})`)
+            firstDeleteConfirmedAbsent = true
+          } catch (e) {
+            dropError = e instanceof Error ? e : new Error(String(e))
+          } finally {
+            proxy.emit('error', new Error('dropped delete write ack'))
+            proxy.emit('close')
+            await backchannelDown
+            dropping = false
+            await cdp
+              .send('Network.emulateNetworkConditions', {
+                offline: false,
+                latency: 0,
+                downloadThroughput: -1,
+                uploadThroughput: -1,
+              })
+              .catch(() => {})
+          }
+        })()
+        return
+      }
+      if (dropping) {
+        proxy.emit('error', new Error('primary tab offline during ack drop'))
+        proxy.emit('close')
+        return
+      }
+      const isReopenedRetry = !!droppedId && deletes(droppedId) && !!sid && sid !== firstSid
+      realReq = http.request(options, res => {
+        if (isReopenedRetry) {
+          const code = res.statusCode ?? 0
+          retryCount++
+          reopenedRetrySid = sid
+          res.once('end', () => {
+            if (code >= 200 && code < 300) retryAnswered = true
+          })
+        }
+        callback(res)
+      })
+      realReq.on('close', () => proxy.emit('close'))
+      realReq.on('error', err => proxy.emit('error', err))
+      realReq.end(chunk)
+    }
+    return proxy
+  }
+  await isolateEmulatorWebChannelPosts(page, undefined, transport)
+
+  const ROOT = '#e2e_retry_del'
+  const BARRIER = '#e2e_retry_del_settled'
+  const labels = [ROOT, `${ROOT}/a`, `${ROOT}/b`, `${ROOT}/a/c`]
+  const exist = async (ids: (string | null)[]) =>
+    (await Promise.all(ids.map(id => firestore().collection('items').doc(id!).get()))).filter(doc => doc.exists).length
+  const permErrors: string[] = []
+  const watchPerm = (name: string, tab: Page) =>
+    tab.on('console', m => {
+      if (m.text().includes('PERMISSION_DENIED') || m.text().includes('permission-denied')) permErrors.push(`${name}: ${m.text()}`)
+    })
+  watchPerm('primary', page)
+  const twin = await page.context().newPage()
+  watchPerm('secondary', twin)
+  await isolateEmulatorWebChannelPosts(twin)
+  try {
+    let owners: (string | null)[] = []
+    const stores: (string | null)[] = []
+    await page.evaluate(ls => ls.forEach(l => void window._create(`${l} retry delete witness`)), labels)
+    await expect
+      .poll(
+        async () => (owners = await page.evaluate(ls => ls.map(l => window._item(l, true)?.saved_id ?? null), labels)).every(Boolean),
+        { message: 'subtree items saved', timeout: 30_000 }
+      )
+      .toBe(true)
+    await page.evaluate(ls => ls.forEach(l => void (window._item(l)!.global_store._e2e = 1)), labels)
+    for (const [i, owner] of owners.entries())
+      await expect.poll(async () => (stores[i] = await findStoreDoc(`global_store_${owner}`)), { timeout: 30_000 }).not.toBeNull()
+
+    await twin.goto('/')
+    await waitForApp(twin)
+    for (const tab of [page, twin]) {
+      await expect
+        .poll(
+          () =>
+            tab.evaluate(
+              ls =>
+                ls.every(l => {
+                  const it = window._item(l, true) as any
+                  return !!it?.saved_id && it._global_store?._e2e == 1
+                }) &&
+                window._server_confirmed &&
+                (window as any).__hiddenAuthoritative,
+              labels
+            ),
+          { message: 'both tabs hold all subtree items, stores, and authority', timeout: 30_000 }
+        )
+        .toBe(true)
+    }
+
+    // arm the one-shot Write ACK drop on the primary tab, then delete the subtree from the secondary tab
+    armedIds = owners as string[]
+    expect(await twin.evaluate(label => window._item(label)!.delete_subtree(false), ROOT)).toBe(true)
+    await expect
+      .poll(() => !!firstDropPromise, { message: 'first delete Write POST intercepted', timeout: 30_000 })
+      .toBe(true)
+    await firstDropPromise
+    if (dropError) throw dropError
+    expect(droppedId, 'first delete Write ACK was dropped once').toBeTruthy()
+    expect(
+      firstDeleteConfirmedAbsent,
+      'emulator affirmatively confirmed first delete absent while retry was held'
+    ).toBe(true)
+    await expect
+      .poll(() => retryAnswered, { message: 'dropped delete was retried on reopened Write stream and answered', timeout: 30_000 })
+      .toBe(true)
+    expect(retryCount, 'dropped delete was retried over reopened Write/channel').toBeGreaterThanOrEqual(1)
+    expect(firstSid, 'first delete POST carried a WebChannel SID').toBeTruthy()
+    expect(reopenedRetrySid, 'retry POST carried a WebChannel SID').toBeTruthy()
+    expect(reopenedRetrySid, 'retry travelled on a reopened Write stream (new SID)').not.toBe(firstSid)
+
+    // queue one barrier item from the deleting tab strictly after the deletes in the FIFO write
+    // queue: once the server acknowledges it in the secondary tab and delivers it to the primary
+    // tab, the retry's server answer (ack or rejection) has been processed by both tabs
+    await twin.evaluate(text => void window._create(text), `${BARRIER} barrier`)
+    let barrierId: string | null = null
+    await expect.poll(async () => (barrierId = await savedId(twin, BARRIER)), { message: 'barrier saved in secondary', timeout: 30_000 }).toBeTruthy()
+    await expect.poll(() => savedId(page, BARRIER), { message: 'barrier received in primary', timeout: 30_000 }).toBe(barrierId)
+
+    const held = async () => ({
+      primary: await page.evaluate(ls => ls.filter(l => window._exists(l)), labels),
+      secondary: await twin.evaluate(ls => ls.filter(l => window._exists(l)), labels),
+    })
+    expect(
+      await held(),
+      `neither tab holds any deleted item after the retry was answered (stores remaining: ${await exist(stores)}/${stores.length})`
+    ).toEqual({ primary: [], secondary: [] })
+    expect(permErrors, 'no PERMISSION_DENIED errors in either tab').toEqual([])
+    await expect.poll(() => exist(owners), { message: 'every subtree document deleted in emulator', timeout: 30_000 }).toBe(0)
+    await expect.poll(() => exist(stores), { message: 'every subtree store deleted in emulator', timeout: 30_000 }).toBe(0)
+
+    // delete the barrier through the app itself so the row leaves no account residue behind the page's back,
+    // and re-check both tabs after that extra server round-trip
+    expect(await twin.evaluate(label => window._item(label)!.delete(false), BARRIER)).toBe(true)
+    await expect.poll(async () => (await firestore().collection('items').doc(barrierId!).get()).exists, { timeout: 30_000 }).toBe(false)
+    for (const tab of [page, twin])
+      await expect.poll(() => tab.evaluate(label => window._exists(label), BARRIER), { timeout: 30_000 }).toBe(false)
+    expect(await held(), 'no tab holds any deleted item after stores and barrier settled').toEqual({
+      primary: [],
+      secondary: [],
+    })
+  } finally {
+    await cdp
+      .send('Network.emulateNetworkConditions', {
+        offline: false,
+        latency: 0,
+        downloadThroughput: -1,
+        uploadThroughput: -1,
+      })
+      .catch(() => {})
+    await cdp.detach().catch(() => {})
+    if (!twin.isClosed()) await twin.close()
   }
 })
 
