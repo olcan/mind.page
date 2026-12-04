@@ -2425,7 +2425,7 @@
       widthChangeTime = Date.now()
       reflowScrollTop = null
     }
-    const minColumnWidth = 750 // minimum column width for multiple columns (columns grow to .column max-width)
+    const minColumnWidth = 700 // the column-count divisor: one column per 700 px of document width (columns grow to .column max-width)
     columnCount = Math.max(1, Math.floor(documentWidth / minColumnWidth))
     let target = null
     lastLayoutTime = Date.now()
@@ -14855,7 +14855,7 @@
     flex: 1;
     /* NOTE: BOTH min/max width are necessary to get proper flexing behavior */
     min-width: 0px;
-    max-width: 1000px; /* see minColumnWidth (750) for the effective min-width in multi-column layouts */
+    max-width: 1000px; /* see minColumnWidth (700), the column-count divisor, for the widths of multi-column layouts */
     /* allow absolute-positioned .hidden items */
     position: relative;
     /* prevents content height going below 100%, which can trigger odd zooming/scrolling effects in iOS  */

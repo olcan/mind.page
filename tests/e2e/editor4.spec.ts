@@ -38,7 +38,7 @@ test('a change of the document width scrolls the item the query names back into 
   // middle item to below the 6000 px root, 1180 px up. The root's block is read at every width (the
   // premise), and so is each layout (window.__layoutCount)
   const S = 2000 // two columns of 1000 px (the column's maximum width)
-  const N = 1500 // two columns of 750 px (the minimum)
+  const N = 1500 // two columns (about 738 px each, measured; one column per 700 px of width)
   await page.setViewportSize({ width: S, height: 900 })
   await loadAdmin(page)
   const names = ['#e2e_reflow', '#e2e_reflow/mid', '#e2e_reflow/mid/leaf'] as const
@@ -536,8 +536,8 @@ test('an item being edited keeps its unsaved text, its selection and its focus t
   // THE FIXTURE: a root with a 1200 px block and a short leaf, the query naming the leaf (the root lists
   // above it): at two columns the root fills column 0 past the balancing threshold (layoutItems: half a
   // screen height over the other column), so the leaf opens column 1; at one column every item is in
-  // column 0. The viewport crosses the two-column threshold (750 px a column) both ways.
-  await page.setViewportSize({ width: 1600, height: 900 }) // floor(1600 / 750) = 2 columns
+  // column 0. The viewport crosses the two-column threshold (700 px a column) both ways.
+  await page.setViewportSize({ width: 1600, height: 900 }) // floor(1600 / 700) = 2 columns
   await loadAdmin(page)
   await page.evaluate(() => void window._create('#e2e_remount\n\n<div style="height: 1200px"></div>'))
   await page.evaluate(() => void window._create('#e2e_remount/leaf draft survives'))

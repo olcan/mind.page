@@ -3,7 +3,7 @@ import { readFileSync } from 'fs'
 import { resolve } from 'path'
 import { firestore, loadAnonymous, waitForApp } from './helpers.js'
 
-// column layout (see updateItemLayout in index.svelte): columnCount is max(1, floor(width / 750)),
+// column layout (see updateItemLayout in index.svelte): columnCount is max(1, floor(width / 700)),
 // every visible item is rendered exactly once with per-column order following index order, and the
 // hidden render column and element cache track the first column's width; this pins the layout
 // math ahead of its extraction from index.svelte
@@ -66,7 +66,7 @@ test('column layout follows viewport width, keeping items unique, ordered and co
 }) => {
   const settle = (count: number) => expect.poll(() => columns(page), { timeout: 15_000 }).toBe(count)
 
-  await page.setViewportSize({ width: 1600, height: 900 }) // floor(1600 / 750) = 2 columns
+  await page.setViewportSize({ width: 1600, height: 900 }) // floor(1600 / 700) = 2 columns
   await loadAnonymous(page)
   await settle(2)
   const ids = await expectConsistentColumns(page)
@@ -88,6 +88,31 @@ test('column layout follows viewport width, keeping items unique, ordered and co
     const sizes = await widths(page)
     expect(sizes.hidden, `hidden column tracks the first at ${width}`).toBe(sizes.first)
     expect(sizes.cache, `element cache tracks the first at ${width}`).toBe(sizes.first)
+  }
+})
+
+test('column count crosses the 700 px threshold at 1399/1400 and 2099/2100', async ({ page }) => {
+  const settle = (count: number, width: number) =>
+    expect.poll(() => columns(page), { message: `${count} column(s) at ${width} px`, timeout: 15_000 }).toBe(count)
+
+  await page.setViewportSize({ width: 1399, height: 900 })
+  await loadAnonymous(page)
+  expect(await page.evaluate(() => document.documentElement.clientWidth)).toBe(1399)
+  await settle(1, 1399)
+  const ids = await expectConsistentColumns(page)
+
+  // every step changes the column count (1 -> 2 -> 3 -> 2 -> 1), so each poll waits for a
+  // transition the page shows: a count left over from the width before cannot pass a step
+  for (const [width, count] of [
+    [1400, 2],
+    [2100, 3],
+    [2099, 2],
+    [1399, 1],
+  ] as const) {
+    await page.setViewportSize({ width, height: 900 })
+    expect(await page.evaluate(() => document.documentElement.clientWidth)).toBe(width)
+    await settle(count, width)
+    expect(await expectConsistentColumns(page)).toEqual(ids)
   }
 })
 
@@ -1215,7 +1240,7 @@ async function accessorStates([docs, pause]: readonly [string, number]) {
 // fills column 0 and the leaf opens column 1, at one column both are in column 0). The status
 // line was that element's, and what it held went with it
 async function statusAfterRemount(page: Page, pause: number) {
-  await page.setViewportSize({ width: 1600, height: 900 }) // floor(1600 / 750) = 2 columns
+  await page.setViewportSize({ width: 1600, height: 900 }) // floor(1600 / 700) = 2 columns
   const id = await page.evaluate(async () => {
     await window._create('#e2e_status_remount\n\n<div style="height: 1200px"></div>')
     const leaf = (await window._create('#e2e_status_remount/leaf what is set outlives the element')) as unknown as { id: string }
