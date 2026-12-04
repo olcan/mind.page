@@ -2129,3 +2129,108 @@ test('review 2: Back to leaf target with saved cut 2 after 1 or 2 runs started w
     )
   }
 })
+
+test('fresh load with closed session fold: a newly prominent item (pushable or missing tag) rises above the fold without opening it, while a reorder within the visible prefix still opens it', () => {
+  const SESSION = NOW - 1
+  const openToggles = (res: FullResult) => res.toggles.filter(t => t.start < res.hideIndex)
+
+  // 1. Fresh empty-box load: pinned A visible, unpinned R marked running (or acting) at welcome,
+  //    then distinct unpinned X marked pushable -> X rises above the fold, session fold stays closed (`show 1 items`).
+  for (const active of [{ running: 1 }, { acting: 'agent: reading' }] as const) {
+    const list = [
+      item('A', NOW - 10 * HOUR, { pinned: true, pinTerm: '#_pin', aboveFold: true }),
+      item('R', NOW - 2 * HOUR),
+      item('X', NOW - 3 * HOUR),
+      item('O', NOW - 4 * HOUR),
+    ]
+    const s0 = assertMatchesOracle(
+      { items: list, text: '', sessionTime: SESSION, editorTextModified: true, now: NOW },
+      `fresh-fold init (${'running' in active ? 'running' : 'acting'})`,
+    ).live
+    expect([s0.items.slice(0, s0.hideIndex).map(i => i.id), openToggles(s0)]).toEqual([['A'], []])
+
+    Object.assign(s0.items.find(i => i.id == 'R'), active)
+    const s1 = assertMatchesOracle(
+      {
+        items: s0.items,
+        text: '',
+        sessionTime: SESSION,
+        hideIndex: s0.hideIndex,
+        itemIdsOnLastEditorChange: s0.itemIdsOnLastEditorChange,
+        now: NOW + 100,
+      },
+      `fresh-fold welcome active (${'running' in active ? 'running' : 'acting'})`,
+    ).live
+    expect([s1.items.slice(0, s1.hideIndex).map(i => i.id), closedShowLabelOf(s1), openToggles(s1)]).toEqual([
+      ['A'],
+      'show 1 items',
+      [],
+    ])
+
+    s1.items.find(i => i.id == 'X').pushable = true
+    const s2 = assertMatchesOracle(
+      {
+        items: s1.items,
+        text: '',
+        sessionTime: SESSION,
+        hideIndex: s1.hideIndex,
+        itemIdsOnLastEditorChange: s1.itemIdsOnLastEditorChange,
+        now: NOW + 200,
+      },
+      `fresh-fold X.pushable (${'running' in active ? 'running' : 'acting'})`,
+    ).live
+    expect([s2.items.slice(0, s2.hideIndex).map(i => i.id), closedShowLabelOf(s2), openToggles(s2)]).toEqual([
+      ['A', 'X'],
+      'show 1 items',
+      [],
+    ])
+
+    // Contrast: a real reorder WITHIN the already-visible prefix ['A', 'X'] (error item O entering at index 1
+    // ahead of X inside prevHideIndex = 2) still trips visibleRankingModified and opens the session fold.
+    s2.items.find(i => i.id == 'O').hasError = true
+    const s3 = assertMatchesOracle(
+      {
+        items: s2.items,
+        text: '',
+        sessionTime: SESSION,
+        hideIndex: s2.hideIndex,
+        itemIdsOnLastEditorChange: s2.itemIdsOnLastEditorChange,
+        now: NOW + 300,
+      },
+      `fresh-fold visible-prefix reorder (${'running' in active ? 'running' : 'acting'})`,
+    ).live
+    expect(s3.items.slice(0, s3.hideIndex).map(i => i.id)).toEqual(['A', 'O', 'X', 'R'])
+  }
+
+  // 2. Startup missing tag (populated after initialize()'s first onEditorChange('') -> V19):
+  //    older M with missing tag rises above the fold on welcome's running update without opening the session fold.
+  const listV19 = [
+    item('A', NOW - 10 * HOUR, { pinned: true, pinTerm: '#_pin', aboveFold: true }),
+    item('O', NOW - 1 * HOUR),
+    item('R', NOW - 2 * HOUR),
+    item('M', NOW - 3 * HOUR),
+  ]
+  const m0 = assertMatchesOracle(
+    { items: listV19, text: '', sessionTime: SESSION, editorTextModified: true, now: NOW },
+    'fresh-fold V19 init (before updateMissingTags)',
+  ).live
+  expect(m0.itemIdsOnLastEditorChange).toEqual(['A', 'O', 'R', 'M'])
+  m0.items.find(i => i.id == 'M').missingTags = ['#missing']
+  m0.items.find(i => i.id == 'R').running = 1
+  const m1 = assertMatchesOracle(
+    {
+      items: m0.items,
+      text: '',
+      sessionTime: SESSION,
+      hideIndex: m0.hideIndex,
+      itemIdsOnLastEditorChange: m0.itemIdsOnLastEditorChange,
+      now: NOW + 100,
+    },
+    'fresh-fold V19 welcome running + startup missing tag',
+  ).live
+  expect([m1.items.slice(0, m1.hideIndex).map(i => i.id), closedShowLabelOf(m1), openToggles(m1)]).toEqual([
+    ['A', 'M'],
+    'show 1 items',
+    [],
+  ])
+})

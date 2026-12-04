@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { readFileSync } from 'fs'
 import { resolve } from 'path'
-import { firestore, loadAnonymous, waitForApp } from './helpers.js'
+import { firestore, loadAnonymous, secretFor, signIn, waitForApp, type TestUser } from './helpers.js'
 
 // column layout (see updateItemLayout in index.svelte): columnCount is max(1, floor(width / 700)),
 // every visible item is rendered exactly once with per-column order following index order, and the
@@ -4176,6 +4176,117 @@ test('empty box: a hidden older item that starts running comes up first under th
   await page.locator('.column:not(.hidden) .toggle.show').first().click()
   await expect.poll(() => markOf(oldId), { timeout: 15_000 }).toEqual(['updated while folded', false, ''])
   await page.evaluate(a => void ((window._item(a) as unknown as RunHandle).running = false), oldId)
+})
+
+test('fresh empty-box load: a newly prominent item (pushable or startup missing tag) rises above the first fold while a welcome runner stays behind it', async ({ browser }) => {
+  const { encryptWithSecret } = await import('../../src/crypto.js')
+  const db = firestore()
+  const PHRASE = 'layout fresh fold phrase'
+  const USER_PUSH: TestUser = {
+    uid: 'layout_fresh_fold_push_e2e',
+    displayName: 'Fresh Fold Push',
+    email: 'layout_fresh_fold_push@e2e.test',
+  }
+  const USER_MISSING: TestUser = {
+    uid: 'layout_fresh_fold_missing_e2e',
+    displayName: 'Fresh Fold Missing',
+    email: 'layout_fresh_fold_missing@e2e.test',
+  }
+  const now = Date.now()
+  const seededIds: string[] = []
+  const seedDocs = async (user: TestUser, specs: Array<{ id: string; time: number; text: string }>) => {
+    const secret = secretFor(user, PHRASE)
+    for (const s of specs) {
+      seededIds.push(s.id)
+      const cipher = await encryptWithSecret(JSON.stringify({ text: s.text, attr: null }), secret)
+      await db.collection('items').doc(s.id).set({ user: user.uid, time: s.time, cipher, hidden: false })
+    }
+    return secret
+  }
+
+  const visibleBox = (p: Page, id: string) =>
+    p.locator(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${id}"]`)
+
+  const assertAboveClosedFold = async (p: Page, prominentId: string, runnerId: string, label: string) => {
+    const prominent = visibleBox(p, prominentId)
+    const showLine = p.locator('.column:not(.hidden) .toggle.show').first()
+    await expect(prominent, `${label}: newly prominent item is visible`).toBeVisible({ timeout: 15_000 })
+    await expect(showLine, `${label}: first fold stays closed`).toBeVisible({ timeout: 15_000 })
+    await expect.soft(showLine, `${label}: first closed fold reads show 1 items`).toHaveText(/show 1 items$/, { timeout: 5_000 })
+    await expect.soft(p.locator('.column:not(.hidden) .toggle.hide'), `${label}: no fold is open`).toHaveCount(0)
+    await expect.soft(visibleBox(p, runnerId), `${label}: welcome runner stays behind the closed fold`).toHaveCount(0)
+    const [promRect, foldRect] = await Promise.all([prominent.boundingBox(), showLine.boundingBox()])
+    expect.soft(promRect && foldRect && promRect.y + promRect.height <= foldRect.y, `${label}: prominent item stands above the closed fold`).toBe(true)
+  }
+
+  const welcomeText = (label: string, runnerLabel: string) =>
+    `${label}\n\`\`\`js\nfunction _on_welcome() {\n  _item('${runnerLabel}').running = true\n  window.__ff_welcome_done = true\n}\n\`\`\`\n#_welcome`
+
+  const secretPush = await seedDocs(USER_PUSH, [
+    { id: 'ff1_pin', time: now - 60_000, text: '#ff1_pin pinned first item #_pin' },
+    { id: 'ff1_older', time: now - 120_000, text: '#ff1_older older note' },
+    { id: 'ff1_runner', time: now - 180_000, text: '#ff1_runner background agent work' },
+    { id: 'ff1_diff', time: now - 240_000, text: '#ff1_diff differs from repo' },
+    { id: 'ff1_welcome', time: now - 300_000, text: welcomeText('#ff1_welcome', '#ff1_runner') },
+  ])
+  const secretMissing = await seedDocs(USER_MISSING, [
+    { id: 'ff2_pin', time: now - 60_000, text: '#ff2_pin pinned first item #_pin' },
+    { id: 'ff2_older', time: now - 120_000, text: '#ff2_older older note' },
+    { id: 'ff2_runner', time: now - 180_000, text: '#ff2_runner background agent work' },
+    { id: 'ff2_missing', time: now - 240_000, text: '#ff2_missing carries #ff2_missing_tag_e2e' },
+    { id: 'ff2_welcome', time: now - 300_000, text: welcomeText('#ff2_welcome', '#ff2_runner') },
+  ])
+
+  const openFresh = async (user: TestUser, secret: string) => {
+    const ctx = await browser.newContext({ viewport: { width: 700, height: 900 } })
+    await ctx.addInitScript(sec => {
+      localStorage.setItem('mindpage_secret', sec)
+      localStorage.setItem('mindpage_kdf', 'off')
+    }, secret)
+    const p = await ctx.newPage()
+    await signIn(p, user, '/')
+    await waitForApp(p)
+    await expect
+      .poll(() => p.evaluate(() => Boolean((window as unknown as { __ff_welcome_done?: boolean }).__ff_welcome_done)), {
+        timeout: 30_000,
+        message: 'welcome hook marked the unpinned runner',
+      })
+      .toBe(true)
+    await expect(p.locator('#textarea-mindbox')).toHaveValue('')
+    return { ctx, p }
+  }
+
+  let ctx1: Awaited<ReturnType<typeof browser.newContext>> | null = null
+  let ctx2: Awaited<ReturnType<typeof browser.newContext>> | null = null
+  try {
+    // Case 1: welcome marks an unpinned item running, then a second unpinned item becomes pushable
+    // via the same `_Item.pushable` setter `#pusher` calls (avoiding a GitHub stub in this lane)
+    const run1 = await openFresh(USER_PUSH, secretPush)
+    ctx1 = run1.ctx
+    const p1 = run1.p
+    await expect(visibleBox(p1, 'ff1_pin')).toBeVisible({ timeout: 15_000 })
+    await expect(p1.locator('.column:not(.hidden) .toggle.show').first()).toHaveText(/show 1 items$/, { timeout: 15_000 })
+    await expect(p1.locator('.column:not(.hidden) .toggle.hide')).toHaveCount(0)
+    await expect(visibleBox(p1, 'ff1_diff')).toHaveCount(0)
+
+    await p1.evaluate(() => {
+      ;(window._item('#ff1_diff') as unknown as { pushable: boolean }).pushable = true
+    })
+    await assertAboveClosedFold(p1, 'ff1_diff', 'ff1_runner', 'pushable after welcome runner')
+    await expect(visibleBox(p1, 'ff1_diff').locator('.pushable-mark')).toBeVisible()
+
+    // Case 2: startup missing tag populated after initialize()'s first ranking (V19) + welcome runner
+    const run2 = await openFresh(USER_MISSING, secretMissing)
+    ctx2 = run2.ctx
+    const p2 = run2.p
+    await expect(visibleBox(p2, 'ff2_pin')).toBeVisible({ timeout: 15_000 })
+    await assertAboveClosedFold(p2, 'ff2_missing', 'ff2_runner', 'startup missing tag with welcome runner')
+    await expect(visibleBox(p2, 'ff2_missing').locator('mark.missing')).toBeVisible()
+  } finally {
+    await ctx1?.close()
+    await ctx2?.close()
+    await Promise.all(seededIds.map(id => db.collection('items').doc(id).delete().catch(() => {})))
+  }
 })
 
 test('target with children: a running child and an unrelated running item stay hidden with the rest', async ({ page }) => {

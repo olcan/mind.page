@@ -3996,6 +3996,7 @@
       }
 
       // enforce minimal hide index
+      const prevHideIndex = hideIndex
       if (hideIndex < hideIndexMinimal) hideIndex = hideIndexMinimal
 
       // if ranking while unfocused, force retreat to minimal index
@@ -4013,9 +4014,11 @@
       // reset hide index to ideal if query was modified OR if visible item ranking is modified
       // (vs highlighting-only updates, e.g. via itemExpansionChanged)
       const itemIds = items.map(item => item.id)
+      // compare over prevHideIndex so raising hideIndex solely for a newly prominent item
+      // (e.g. pushable, missing tags) is not mistaken for a reorder that opens the session fold
       const visibleRankingModified = !_.isEqual(
-        itemIds.slice(0, hideIndex),
-        itemIdsOnLastEditorChange.slice(0, hideIndex)
+        itemIds.slice(0, prevHideIndex),
+        itemIdsOnLastEditorChange.slice(0, prevHideIndex)
       )
       if (editorTextModified || visibleRankingModified) hideIndex = hideIndexIdeal
       itemIdsOnLastEditorChange = itemIds
