@@ -4050,6 +4050,193 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       574,
       [6, 6, 6, 6, 18, 6],
     ])
+
+    // 3b. History button and h key for every selected saved item: plain item alone (visible,
+    //     press calls stubbed window.open once with exact pusher address), belled main-list todo
+    //     with history right after bell (visible), and fullest strip at 420 px whole and inside
+    expect(await install(page, 'pusher'), '/_install pusher for history checks').toBeNull()
+    await expect.poll(() => savedId(page, '#pusher'), { message: '#pusher saved', timeout: 30_000 }).toBeTruthy()
+    const pusherId = (await savedId(page, '#pusher'))!
+    const pusherStoreDoc = (await storeDocId(`global_store_${pusherId}`, BIN_USER, BIN_SECRET)) ?? 'e2e-bin-store-pusher'
+    await page.evaluate(() => {
+      const w = window as any
+      w.__hb_orig_open = window.open
+      w.__hb_opened = []
+      window.open = ((url?: string | URL) => {
+        w.__hb_opened.push(String(url ?? ''))
+        return null
+      }) as typeof window.open
+    })
+    try {
+      await writeStore(pusherStoreDoc, `global_store_${pusherId}`, { dest: 'e2e-owner/e2e-repo' }, BIN_USER, BIN_SECRET)
+      await expect
+        .poll(() => page.evaluate(() => (window._item('#pusher', true) as any)?._global_store?.dest ?? null), {
+          message: '#pusher destination loaded in store',
+          timeout: 30_000,
+        })
+        .toBe('e2e-owner/e2e-repo')
+
+      // plain item selected -> history button alone, visible; press calls stubbed window.open once with exact address
+      const noteSavedId = (await savedId(page, '#bl_note'))!
+      const expectedNoteUrl = `https://github.com/e2e-owner/e2e-repo/commits/master/items/${noteSavedId}.md`
+      await userSet(page, '#bl_note')
+      await expect
+        .poll(() => guestState().then(s => [s.hidden, s.names, s.titles]), {
+          message: 'plain item selected shows history button alone',
+          timeout: 5_000,
+        })
+        .toEqual([false, ['history'], ['Open item history (h)']])
+      await expect(guest('history'), 'history button visible on selected plain item').toBeVisible()
+      await guest('history').click()
+      await expect
+        .poll(() => page.evaluate(() => [...(window as any).__hb_opened]), {
+          message: 'pressing history button on plain item calls window.open once with exact address',
+          timeout: 5_000,
+        })
+        .toEqual([expectedNoteUrl])
+      expect(await boxNow(), 'pressing history button leaves plain item selected').toBe('#bl_note')
+      await unfocus()
+      await page.keyboard.press('h')
+      await expect
+        .poll(() => page.evaluate(() => [...(window as any).__hb_opened]), {
+          message: 'pressing h on plain item calls window.open with exact address',
+          timeout: 5_000,
+        })
+        .toEqual([expectedNoteUrl, expectedNoteUrl])
+
+      // main-list todo row with bell -> history right after bell, visible
+      await userSet(page, '#bl_task')
+      await expect
+        .poll(() => guestState().then(s => s.names), {
+          message: 'belled main-list todo row shows history right after bell',
+          timeout: 5_000,
+        })
+        .toEqual(['bell', 'history', 'agent', 'done', 'snooze', 'cancel', 'up', 'down'])
+      await expect(guest('history'), 'history button visible on belled todo row').toBeVisible()
+      await page.evaluate(() => void ((window as any).__hb_opened.length = 0))
+      await guest('history').click()
+      await expect
+        .poll(() => page.evaluate(() => [...(window as any).__hb_opened]), {
+          message: 'pressing history button on todo row opens its exact address',
+          timeout: 5_000,
+        })
+        .toEqual([`https://github.com/e2e-owner/e2e-repo/commits/master/items/${taskSavedId}.md`])
+      await expect(taskRow.locator('mark.waits'), 'history click leaves todo bell intact').toHaveText('question')
+
+      // at 420 px, the fullest strip's buttons stand on the second row, every button visible, whole, and inside
+      await page.setViewportSize({ width: 420, height: 800 })
+      await expect
+        .poll(() => guestState().then(s => [s.cls, s.bgCls, s.floorShown, s.names]), {
+          message: 'at 420 px, fullest strip moves to second row with all 8 buttons',
+          timeout: 5_000,
+        })
+        .toEqual([
+          'key-buttons-guests floor',
+          'key-buttons-bg desktop floor',
+          true,
+          ['bell', 'history', 'agent', 'done', 'snooze', 'cancel', 'up', 'down'],
+        ])
+      for (const name of ['up', 'down', 'bell', 'history', 'agent', 'done', 'snooze', 'cancel']) {
+        await expect(guest(name), `at 420 px, ${name} button is visible`).toBeVisible()
+      }
+      const fit420 = await page.evaluate(() => {
+        const g = document.querySelector('.key-buttons-guests') as HTMLElement
+        const floor = document.querySelector('.key-buttons-bg > .key-buttons-bg-floor') as HTMLElement
+        const btns = [...g.children]
+          .map(el => {
+            const r = el.getBoundingClientRect()
+            return { name: (el as HTMLElement).dataset.guest ?? '', left: r.left, right: r.right, top: r.top, bottom: r.bottom, w: r.width, h: r.height }
+          })
+          .sort((a, b) => a.left - b.left)
+        return {
+          visual: btns.map(b => b.name),
+          allWholeInside: btns.every(b => b.w === 24 && b.h === 24 && b.left >= 0 && b.right <= window.innerWidth && b.top >= 0 && b.bottom <= window.innerHeight),
+          noOverlap: btns.slice(1).every((b, i) => b.left >= btns[i]!.right - 0.1),
+          floorRight: Math.round(floor.getBoundingClientRect().right),
+          innerWidth: window.innerWidth,
+        }
+      })
+      expect(fit420, 'at 420 px, every button in the fullest strip is whole, non-overlapping, and inside the window').toEqual({
+        visual: ['up', 'down', 'bell', 'history', 'agent', 'done', 'snooze', 'cancel'],
+        allWholeInside: true,
+        noOverlap: true,
+        floorRight: 274,
+        innerWidth: 420,
+      })
+
+      // newly created labelled item kept selected in MindBox: empty while save is held, then
+      // history button appears automatically once saved_id arrives (no keypress or reselect)
+      await page.setViewportSize({ width: 1280, height: 800 })
+      await userSet(page, '')
+      await expect.poll(boxNow, { timeout: 5_000 }).toBe('')
+      const WRITES = /Firestore\/Write\/channel/
+      let releaseCreate = () => {}
+      const createGate = new Promise<void>(resolve => (releaseCreate = resolve))
+      await page.route(WRITES, async route => {
+        if (route.request().method() == 'POST') await createGate
+        await route.continue()
+      })
+      try {
+        await focusMindbox(page)
+        await page.keyboard.type('#bl_new_hist freshly saved note')
+        await expect(mindbox(page)).toHaveValue('#bl_new_hist freshly saved note')
+        await page.keyboard.press('Control+Enter')
+        await expect
+          .poll(
+            () =>
+              page.evaluate(() => {
+                const it = window._item('#bl_new_hist', true)
+                const drawn = (window as any)._key_buttons_guests?.drawn ?? null
+                const drawnTarget = drawn ? JSON.parse(drawn)[1] : null
+                return [!!it, it?.saved_id ?? null, (window as any).MindBox.get(), !!it && drawnTarget === it.id]
+              }),
+            { message: 'newly created item exists unsaved with its label kept in MindBox and guests drawn for its session id', timeout: 10_000 },
+          )
+          .toEqual([true, null, '#bl_new_hist ', true])
+        await expect
+          .poll(() => guestState().then(s => [s.hidden, s.names]), {
+            message: 'unsaved newly created labelled item shows empty guest strip before acknowledgement',
+            timeout: 5_000,
+          })
+          .toEqual([true, []])
+      } finally {
+        releaseCreate()
+        await page.unroute(WRITES)
+      }
+      await expect.poll(() => savedId(page, '#bl_new_hist'), { message: '#bl_new_hist saved', timeout: 30_000 }).toBeTruthy()
+      const newHistId = (await savedId(page, '#bl_new_hist'))!
+      await expect(
+        guest('history'),
+        'history button appears visibly once newly created labelled item saves, with no keypress or reselect',
+      ).toBeVisible({ timeout: 5_000 })
+      expect(await boxNow(), 'newly created label stayed selected in MindBox').toBe('#bl_new_hist')
+      await page.evaluate(() => void ((window as any).__hb_opened.length = 0))
+      await guest('history').click()
+      await expect
+        .poll(() => page.evaluate(() => [...(window as any).__hb_opened]), {
+          message: 'clicking history on newly saved item opens its saved-id address',
+          timeout: 5_000,
+        })
+        .toEqual([`https://github.com/e2e-owner/e2e-repo/commits/master/items/${newHistId}.md`])
+    } finally {
+      await page.evaluate(() => {
+        const w = window as any
+        if (w.__hb_orig_open) window.open = w.__hb_orig_open
+        delete w.__hb_orig_open
+        delete w.__hb_opened
+        window._item('#bl_new_hist', true)?.delete(false)
+      })
+      await page.setViewportSize({ width: 1280, height: 800 })
+      await page.evaluate(() => void window._item('#pusher', true)?.delete(false))
+      await expect.poll(() => page.evaluate(() => !window._item('#pusher', true) && !window._item('#bl_new_hist', true)), { timeout: 10_000 }).toBe(true)
+      await firestore().collection('items').doc(pusherStoreDoc).delete()
+      await userSet(page, '#bl_task')
+      await expect.poll(() => guestState().then(s => [s.cls, s.names]), { timeout: 5_000 }).toEqual([
+        'key-buttons-guests',
+        ['bell', 'agent', 'done', 'snooze', 'cancel', 'up', 'down'],
+      ])
+    }
+
     await guest('bell').click()
     await expect(taskRow.locator('mark.waits'), 'bell button clears todo bell').toHaveCount(0, { timeout: 15_000 })
     await expect(taskRow, 'todo row stays in main list after bell clear').toHaveCount(1)
@@ -4161,7 +4348,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       'rgba(255, 255, 255, 0.07)',
       'rgba(255, 255, 255, 0.04)',
     ])
-    // intermediate desktop window (538 px): below w_piece(8, split)=604 px, so even the 4-button
+    // intermediate desktop window (538 px): below w_piece(9, split)=634 px, so even the 4-button
     // delegated row stands on the second row (same row as the 6-button main row, with full-width
     // lower strip glass, clip and frame) and Down stays under the same point across steps
     await page.setViewportSize({ width: 538, height: 800 })
@@ -4188,7 +4375,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       [6, 18, 6],
       14,
       154,
-      { paneWidth: 538, clipPath: 'path("M 0 0 H 604 V 44 H 0 Z")', borderWidth: 604 },
+      { paneWidth: 538, clipPath: 'path("M 0 0 H 634 V 44 H 0 Z")', borderWidth: 634 },
     ])
     const hitAt = (box: { left: number; top: number; width: number; height: number }) =>
       page.evaluate(({ x, y }) => {
@@ -6884,7 +7071,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
       'j\tthe next row (a row is selected: through every list on the page, round and round)',
     )
     expect(windowRows, 'reference view lists h history entry with its condition').toContain(
-      'h\topen item history (a row of an item an agent wrote is selected, and the pusher has a destination)',
+      'h\topen item history (a saved item is selected, and the pusher has a destination)',
     )
     expect(windowRows.slice(-2), 'reference view lists role-agnostic w entries').toEqual([
       'w\tlink with the other window (another window of the app is open, and this window is not linked)',
