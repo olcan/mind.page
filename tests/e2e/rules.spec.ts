@@ -91,10 +91,31 @@ test('admin can write anonymous items; blocked users are denied', async () => {
 // HOW A CLIENT ESTABLISHES ABSENCE (review 75). A delivery whose payload cannot speak for the
 // hidden side takes one fresh read, and "the document is gone" has to be a real answer rather than
 // a denial it cannot tell apart from a failure — a denied read blocks the delivery, and nothing is
-// guaranteed to heal it
-test('a direct get of a MISSING id is denied: the rule reads fields off a resource that does not exist', async () => {
-  const db = env.authenticatedContext('alice').firestore()
-  await assertFails(getDoc(doc(db, 'items/rules-does-not-exist')))
+// guaranteed to heal it. Signed-in unblocked users now have narrow `allow get` on missing `items`
+// documents for Firestore's limbo checks; `list` queries constrained by `documentId()` stay denied
+// below, so the hidden membership adapter keeps the owner hidden-set query.
+test('getting a MISSING id succeeds for signed-in unblocked users in items only', async () => {
+  // the client's limbo listen on a deleted item must answer absent (resource == null), or
+  // PERMISSION_DENIED writes a readTime-0 sentinel that sibling tabs never read; signed-out and
+  // blocked gets, non-items collections, existing foreign items, and list queries stay refused
+  const anon = env.unauthenticatedContext().firestore()
+  const alice = env.authenticatedContext('alice').firestore()
+  const bob = env.authenticatedContext('bob').firestore()
+  const mallory = env.authenticatedContext('mallory').firestore()
+  const missing = await assertSucceeds(getDoc(doc(alice, 'items/rules-does-not-exist')))
+  expect(missing.exists(), 'missing items get returns no document').toBe(false)
+  await assertFails(getDoc(doc(anon, 'items/rules-does-not-exist')))
+  await assertFails(getDoc(doc(mallory, 'items/rules-does-not-exist')))
+  await assertFails(getDoc(doc(bob, 'items/rules-alice')))
+  for (const col of ['history', 'instances'])
+    for (const db of [alice, anon, mallory])
+      await assertFails(getDoc(doc(db, `${col}/rules-does-not-exist`)))
+  for (const col of ['surprise', 'webhooks', 'users'])
+    await assertFails(getDoc(doc(alice, `${col}/rules-does-not-exist`)))
+  // list queries stay refused (if the new rule were written on `read` instead of `get`, a
+  // documentId() list query on a missing items id would pass)
+  await assertFails(getDocs(query(collection(alice, 'items'), where(documentId(), '==', 'rules-does-not-exist'))))
+  await assertFails(getDocs(collection(alice, 'items')))
 })
 
 test('deleting a MISSING id succeeds for signed-in unblocked users in items only', async () => {

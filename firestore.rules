@@ -26,6 +26,9 @@ service cloud.firestore {
 										(resource.data.user == "anonymous" ||
 			      				  ('shared' in resource.data.attr && resource.data.attr.shared != null) ||
 						 	      	request.auth.uid == resource.data.user) && user_not_blocked();
+			// the client's limbo check on a deleted item must answer absent (resource == null),
+			// or PERMISSION_DENIED writes a readTime-0 sentinel that other tabs never read
+			allow get: if collection == 'items' && request.auth != null && resource == null && user_not_blocked();
 			// a repeat of an items delete that already landed must succeed (resource == null),
 			// or the client treats PERMISSION_DENIED as final and undoes the delete locally
 			allow delete: if collection in ['items', 'history', 'instances'] &&

@@ -2443,6 +2443,280 @@ test('a subtree delete whose first Write ACK is dropped and retried deletes ever
   }
 })
 
+test('items deleted from outside disappear in sibling tabs and stay gone after the primary tab closes', async ({ page }) => {
+  // witness for allow get on missing items documents (firestore.rules): an outside deletion puts
+  // the doc into limbo on the primary tab; on the old rules PERMISSION_DENIED wrote a readTime-0
+  // sentinel (b/217189216) that secondary tabs never read and that also survived primary lease
+  // handoff (SyncEngine applyPrimaryState ordering). phase 1 checks 2 tabs, phase 2 checks 3 tabs
+  // with primary closed 10 s after the last outside deletion (probe variant v24)
+  const { encryptWithSecret } = await import('../../src/crypto.js')
+  const secret = secretFor(ALICE, PHRASE)
+  const createdIds: string[] = []
+  const writeOutsideItem = async (text: string) => {
+    const time = Date.now()
+    const ref = firestore().collection('items').doc()
+    const cipher = await encryptWithSecret(JSON.stringify({ user: ALICE.uid, time, text, attr: null }), secret)
+    await ref.set({ user: ALICE.uid, time, hidden: false, text: null, attr: null, cipher })
+    createdIds.push(ref.id)
+    return ref.id
+  }
+  const writeOutsideStore = async (ownerId: string, value: unknown) => {
+    const time = Date.now()
+    const ref = firestore().collection('items').doc()
+    const text = JSON.stringify({ name: `global_store_${ownerId}`, item: value })
+    const cipher = await encryptWithSecret(JSON.stringify({ user: ALICE.uid, time, hidden: true, text, attr: null }), secret)
+    await ref.set({ user: ALICE.uid, time, hidden: true, text: null, attr: null, cipher })
+    createdIds.push(ref.id)
+    return ref.id
+  }
+  // tool's two-transaction delete shape (lib/mindpage_item.py delete_captured + _delete_store)
+  const deleteOutsideToolShape = async (itemId: string, storeId?: string) => {
+    const db = firestore()
+    const itemRef = db.collection('items').doc(itemId)
+    const itemDeleted = await db.runTransaction(async tx => {
+      const snap = await tx.get(itemRef)
+      if (!snap.exists) return false
+      tx.delete(itemRef)
+      return true
+    })
+    if (itemDeleted && storeId) {
+      const storeRef = db.collection('items').doc(storeId)
+      await db.runTransaction(async tx => {
+        const [itemSnap, storeSnap] = await Promise.all([tx.get(itemRef), tx.get(storeRef)])
+        if (itemSnap.exists || !storeSnap.exists) return false
+        tx.delete(storeRef)
+        return true
+      })
+    }
+  }
+  const waitHolding = async (tabs: Page[], labels: string[], withStores: string[]) => {
+    for (const tab of tabs) {
+      await expect
+        .poll(
+          () =>
+            tab.evaluate(
+              ({ ls, st }) =>
+                ls.every(l => window._exists(l)) &&
+                st.every(l => (window._item(l, true) as any)?._global_store?._e2e == 1) &&
+                window._server_confirmed &&
+                (window as any).__hiddenAuthoritative,
+              { ls: labels, st: withStores }
+            ),
+          { message: `tab holds ${labels.join(', ')} with authority`, timeout: 30_000 }
+        )
+        .toBe(true)
+    }
+  }
+
+  // capture Firestore SDK debug logs before persistence starts (as editor2.spec.ts) to prove all
+  // tabs share one persistent cache (tried=true), P1 alone holds the primary lease & Watch during
+  // all deletions, and a surviving tab takes the lease & opens Watch after P1 closes
+  const sdkLogs = (tab: Page) =>
+    tab.addInitScript(() => {
+      const timer = setInterval(() => {
+        const fb = (window as any).firebase
+        if (!fb?.onLog || !fb?.firestore?.setLogLevel) return
+        clearInterval(timer)
+        const sdk: string[] = ((window as any).__sdk_logs = [])
+        fb.firestore.setLogLevel('debug')
+        fb.onLog((e: { message: string }) => sdk.push(e.message), { level: 'debug' })
+      }, 1)
+    })
+  const leaseState = (tab: Page) =>
+    tab.evaluate(() => {
+      const sdk: string[] = (window as any).__sdk_logs ?? []
+      return {
+        tried: sdk.some(m => /updateClientMetadataAndTryBecomePrimary/.test(m)),
+        leaseCount: sdk.filter(m => /Client is eligible for a primary lease/.test(m)).length,
+        watched: sdk.some(m => /RPC 'Listen' stream .* sending:/.test(m)),
+      }
+    })
+  const heldByTab = async (tabs: ReadonlyArray<readonly [string, Page]>, labels: string[]) =>
+    Object.fromEntries(
+      await Promise.all(
+        tabs.map(async ([name, tab]) => [name, await tab.evaluate(ls => ls.filter(l => window._exists(l)), labels)])
+      )
+    )
+
+  const permErrors: string[] = []
+  const watchPerm = (name: string, tab: Page) =>
+    tab.on('console', m => {
+      const t = m.text()
+      // debug Listen logs echo anonymous seed document text (e.g. #gapi docs mentioning PERMISSION_DENIED)
+      if (t.includes('received: {"documentChange":')) return
+      if (/PERMISSION_DENIED|permission-denied|"targetChangeType":"REMOVE".*"code":7/.test(t)) permErrors.push(`${name}: ${t}`)
+    })
+
+  // keep the fixture page unused so closing the primary tab (p1) leaves Playwright's fixture intact
+  const p1 = await page.context().newPage()
+  let p2: Page | null = null
+  let p3: Page | null = null
+  watchPerm('P1', p1)
+  try {
+    await sdkLogs(p1)
+    await isolateEmulatorWebChannelPosts(p1)
+    await withSecret(p1)
+    await loadUser(p1, ALICE)
+    await waitForApp(p1)
+    await expect
+      .poll(() => p1.evaluate(() => window._server_confirmed && (window as any).__hiddenAuthoritative), { timeout: 30_000 })
+      .toBe(true)
+
+    // phase 1: two tabs in one browser context; P1 holds primary & Watch, P2 shares the persistent
+    // cache as secondary; one outside deletion drops the item in BOTH tabs under one bounded poll
+    p2 = await page.context().newPage()
+    watchPerm('P2', p2)
+    await sdkLogs(p2)
+    await isolateEmulatorWebChannelPosts(p2)
+    await p2.goto('/')
+    await waitForApp(p2)
+
+    const P1_LABEL = '#e2e_ext_del_p1'
+    const p1ItemId = await writeOutsideItem(`${P1_LABEL} outside item`)
+    const p1StoreId = await writeOutsideStore(p1ItemId, { _e2e: 1 })
+    await waitHolding([p1, p2], [P1_LABEL], [P1_LABEL])
+    expect(
+      { P1: await leaseState(p1), P2: await leaseState(p2) },
+      'P1 alone holds the primary lease and Watch while P2 shares the persistent cache as secondary'
+    ).toEqual({
+      P1: { tried: true, leaseCount: 1, watched: true },
+      P2: { tried: true, leaseCount: 0, watched: false },
+    })
+
+    await deleteOutsideToolShape(p1ItemId, p1StoreId)
+    await expect
+      .poll(() => heldByTab([['P1', p1], ['P2', p2!]], [P1_LABEL]), {
+        message: 'both tabs dropped outside-deleted item in phase 1',
+        timeout: 15_000,
+      })
+      .toEqual({ P1: [], P2: [] })
+
+    // phase 2: three tabs in the same browser context; outside deletions drop in all three tabs
+    // BEFORE closing primary P1 at +10 s (v24), then a survivor takes the primary lease & opens
+    // Watch and both survivors sync a post-close outside barrier while holding none of the items
+    p3 = await page.context().newPage()
+    watchPerm('P3', p3)
+    await sdkLogs(p3)
+    await isolateEmulatorWebChannelPosts(p3)
+    await p3.goto('/')
+    await waitForApp(p3)
+
+    const PHASE2_LABELS = ['#e2e_ext_del_a', '#e2e_ext_del_b', '#e2e_ext_del_c']
+    const idA = await writeOutsideItem(`${PHASE2_LABELS[0]} outside a`)
+    const storeA = await writeOutsideStore(idA, { _e2e: 1 })
+    const idB = await writeOutsideItem(`${PHASE2_LABELS[1]} outside b`)
+    await p1.evaluate(text => void window._create(text), `${PHASE2_LABELS[2]} page c`)
+    let idC: string | null = null
+    await expect.poll(async () => (idC = await savedId(p1, PHASE2_LABELS[2])), { timeout: 30_000 }).toBeTruthy()
+    createdIds.push(idC!)
+    await p1.evaluate(l => void (window._item(l)!.global_store._e2e = 1), PHASE2_LABELS[2])
+    let storeC: string | null = null
+    await expect.poll(async () => (storeC = await findStoreDoc(`global_store_${idC}`)), { timeout: 30_000 }).not.toBeNull()
+    createdIds.push(storeC!)
+    await waitHolding([p1, p2, p3], PHASE2_LABELS, [PHASE2_LABELS[0], PHASE2_LABELS[2]])
+    expect(
+      { P1: await leaseState(p1), P2: await leaseState(p2), P3: await leaseState(p3) },
+      'P1 alone holds the primary lease and Watch before phase-2 outside deletions'
+    ).toEqual({
+      P1: { tried: true, leaseCount: 1, watched: true },
+      P2: { tried: true, leaseCount: 0, watched: false },
+      P3: { tried: true, leaseCount: 0, watched: false },
+    })
+
+    await Promise.all([
+      deleteOutsideToolShape(idA, storeA),
+      deleteOutsideToolShape(idB),
+      deleteOutsideToolShape(idC!, storeC!),
+    ])
+    const lastDelAt = Date.now()
+
+    // use the 10 s pre-close window to prove P2 and P3 already dropped all three items BEFORE P1
+    // closes (one deadline polling all three tabs together and naming any tab still holding items)
+    await expect
+      .poll(() => heldByTab([['P1', p1], ['P2', p2!], ['P3', p3!]], PHASE2_LABELS), {
+        message: 'all three tabs dropped phase-2 outside-deleted items before primary P1 closed',
+        timeout: 10_000,
+      })
+      .toEqual({ P1: [], P2: [], P3: [] })
+
+    const remMs = 10_000 - (Date.now() - lastDelAt)
+    if (remMs > 0) await new Promise(r => setTimeout(r, remMs))
+
+    const beforeClose = new Map(
+      await Promise.all([p1, p2, p3].map(async tab => [tab, await leaseState(tab)] as const))
+    )
+    expect(
+      { P1: beforeClose.get(p1), P2: beforeClose.get(p2), P3: beforeClose.get(p3) },
+      'P1 alone held the primary lease and Watch through all phase-2 deletions'
+    ).toEqual({
+      P1: { tried: true, leaseCount: 1, watched: true },
+      P2: { tried: true, leaseCount: 0, watched: false },
+      P3: { tried: true, leaseCount: 0, watched: false },
+    })
+
+    const closed = p1
+    const survivors: readonly (readonly [string, Page])[] = [
+      ['P2', p2],
+      ['P3', p3],
+    ]
+    await closed.close()
+
+    // prove a surviving secondary took the primary lease and opened Watch after the close
+    await expect
+      .poll(
+        async () => {
+          const states = await Promise.all(
+            survivors.map(async ([, tab]) => {
+              const prev = beforeClose.get(tab)!
+              const cur = await leaseState(tab)
+              return {
+                gainedLease: cur.leaseCount > prev.leaseCount,
+                openedWatch: cur.watched && !prev.watched,
+                watched: cur.watched,
+              }
+            })
+          )
+          return {
+            handedOff: states.filter(s => s.gainedLease && s.openedWatch).length,
+            watching: states.filter(s => s.watched).length,
+          }
+        },
+        { message: 'a surviving tab took the primary lease and opened Watch after close', timeout: 15_000 }
+      )
+      .toEqual({ handedOff: 1, watching: 1 })
+
+    // a post-close outside write reaches both survivors over the new primary's Watch stream while
+    // neither holds any of the deleted items
+    const BARRIER = '#e2e_ext_del_barrier'
+    const barrierId = await writeOutsideItem(`${BARRIER} post-close sync witness`)
+    await expect
+      .poll(() => heldByTab(survivors, [BARRIER]), {
+        message: 'both surviving tabs synced post-close outside barrier after primary handoff',
+        timeout: 15_000,
+      })
+      .toEqual(Object.fromEntries(survivors.map(([name]) => [name, [BARRIER]])))
+    expect(
+      await heldByTab(survivors, PHASE2_LABELS),
+      'neither surviving tab holds any outside-deleted item after primary handoff and barrier'
+    ).toEqual(Object.fromEntries(survivors.map(([name]) => [name, []])))
+
+    const deletedIds = [p1ItemId, p1StoreId, idA, storeA, idB, idC!, storeC!]
+    const leftInEmulator = (await Promise.all(deletedIds.map(id => firestore().collection('items').doc(id).get()))).filter(d => d.exists).length
+    expect(leftInEmulator, 'all outside-deleted items and stores are absent in emulator').toBe(0)
+    expect(permErrors, 'no PERMISSION_DENIED errors across tabs').toEqual([])
+
+    // clean up the barrier through a surviving tab so no residue remains for later serial rows
+    expect(await survivors[0][1].evaluate(l => window._item(l)!.delete(false), BARRIER)).toBe(true)
+    await expect.poll(async () => (await firestore().collection('items').doc(barrierId).get()).exists, { timeout: 30_000 }).toBe(false)
+    await expect
+      .poll(() => heldByTab(survivors, [BARRIER]), { timeout: 15_000 })
+      .toEqual(Object.fromEntries(survivors.map(([name]) => [name, []])))
+  } finally {
+    for (const tab of [p3, p2, p1]) if (tab && !tab.isClosed()) await tab.close().catch(() => {})
+    for (const id of createdIds) await firestore().collection('items').doc(id).delete().catch(() => {})
+  }
+})
+
 test('signed-in global_store wake: startup child stays parked before initialized and saves on retry; post-init child persists on savedId while its 1 s timer stays held', async ({ page }) => {
   await withSecret(page)
   await loadUser(page, ALICE)
