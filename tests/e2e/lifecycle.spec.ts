@@ -754,6 +754,145 @@ test("the browser's discard box, cancelled, is followed by the app's list of the
   }
 })
 
+// RELOAD HOLDS (window._hold_reload in index.svelte, pushing state in src/unsaved_list.ts): while a
+// hold stands (taken here by the test standing in for #pusher), beforeunload answers with "Leave with
+// pushes pending?" and the kept page shows the pending pushes; window._reload() asks before reloading
+// with the same list; mixed lists show each held item that is also unsaved once; and once every hold
+// is released and nothing is unsaved, beforeunload stays quiet and window._reload() reloads at once
+test('reload holds ask on beforeunload and window._reload(), show markup as text, deduplicate with unsaved items, and release cleanly', async ({
+  page,
+}) => {
+  const HELD_LABEL = '#e2e_hold_saved'
+  const OTHER_LABEL = '#e2e_hold_other'
+  const HELD_TEXT = `${HELD_LABEL} a saved item with a pending push`
+  const OTHER_TEXT = `${OTHER_LABEL} another saved item`
+  const GONE_NAME = '<img src=x onerror="window.__hit=1"> <b>gone</b> https://evil.example/a'
+  await loadAdmin(page)
+  const before = await page.evaluate(() => window._init_time)
+  const seen: string[] = []
+  page.on('dialog', dialog => {
+    seen.push(dialog.type())
+    void dialog.dismiss()
+  })
+  const errors: string[] = []
+  page.on('pageerror', err => void errors.push(err.message))
+  await page.evaluate(texts => texts.forEach(text => void window._create(text)), [HELD_TEXT, OTHER_TEXT])
+  const records = () =>
+    page.evaluate(
+      texts =>
+        texts.map(text => {
+          const item = (window.__items as any[]).find(item => item.text == text)
+          return item && !item.saving && item.savedId && item.savedText == text ? ([item.id, item.savedId] as [string, string]) : null
+        }),
+      [HELD_TEXT, OTHER_TEXT]
+    )
+  await expect.poll(async () => (await records()).every(Boolean), { message: 'the two items saved', timeout: 30_000 }).toBe(true)
+  const [[heldId, heldDoc], [otherId, otherDoc]] = (await records()) as [string, string][]
+  const ask = () =>
+    page.evaluate(() => {
+      const event = document.createEvent('BeforeUnloadEvent')
+      event.initEvent('beforeunload', false, true)
+      window.dispatchEvent(event)
+      return event.returnValue
+    })
+  const modal = page.locator('.modal')
+  const list = modal.locator('.unsaved-items')
+  const ok = modal.locator('.button.confirm', { hasText: /^OK$/ })
+  const rows = async () => (await list.locator('li').allTextContents()).sort()
+  try {
+    expect(await page.evaluate(() => typeof (window as any)._hold_reload), 'the app exposes window._hold_reload').toBe('function')
+    // take two holds on the saved item (must appear once) and one on a gone id whose name has markup
+    await page.evaluate(
+      ([id, gone]) => {
+        const hold = (window as any)._hold_reload
+        ;(window as any).__e2e_holds = [hold(id, 'fallback-ignored'), hold(id, 'duplicate-ignored'), hold('e2e_missing_item_id', gone)]
+      },
+      [heldId, GONE_NAME] as const
+    )
+
+    // 1. pushes only: beforeunload asks "Leave with pushes pending?" and the kept page shows both names
+    expect(await ask(), 'beforeunload asks for pending pushes').toBe('Leave with pushes pending?')
+    await expect(list, 'the kept-page notice lists the pending pushes').toBeVisible({ timeout: 10_000 })
+    await expect(modal).toContainText('When the page was about to go, 2 pushes were pending:')
+    expect(await rows(), 'both held items listed once each as not pushed yet').toEqual(
+      [`${HELD_LABEL} (not pushed yet)`, `${GONE_NAME} (not pushed yet)`].sort()
+    )
+    expect(
+      await page.evaluate(() => [document.querySelectorAll('.modal a, .modal img, .modal script, .modal b, .modal code').length, (window as any).__hit ?? null]),
+      'markup and address in a hold name are shown as characters'
+    ).toEqual([0, null])
+    await ok.click()
+    await expect(modal).toBeHidden()
+
+    // 2. releasing the first token of the saved item twice leaves its sibling token standing;
+    // window._reload() still asks "Reload with 2 pushes pending?" with the same list, and Cancel keeps the page
+    await page.evaluate(() => {
+      const holds = (window as any).__e2e_holds as (() => void)[]
+      holds[0]()
+      holds[0]() // releasing twice is harmless and must not release the second token for the same item
+    })
+    const firstReload = page.evaluate(() => (window as any)._reload() as Promise<boolean>)
+    await expect(modal).toContainText('Reload with 2 pushes pending?')
+    expect(await rows(), 'saved item stays listed under its second token').toEqual(
+      [`${HELD_LABEL} (not pushed yet)`, `${GONE_NAME} (not pushed yet)`].sort()
+    )
+    await modal.locator('.button.cancel', { hasText: /^Cancel$/ }).click()
+    expect(await firstReload, 'cancelled reload keeps the page').toBe(false)
+    await expect(modal).toBeHidden()
+    expect(await page.evaluate(() => window._init_time), 'page did not reload').toBe(before)
+
+    // 3. mixed: make both the held item and the other item unsaved; the held item that is also unsaved is listed once
+    await page.evaluate(
+      ids => ids.forEach(id => void ((window.__items as any[]).find(item => item.id == id).text += ' (changed)')),
+      [heldId, otherId]
+    )
+    expect(await ask(), 'beforeunload uses the unsaved string when text is unsaved').toBe('Discard unsaved changes?')
+    await expect(list).toBeVisible({ timeout: 10_000 })
+    await expect(modal).toContainText('When the page was about to go, 3 items had unsaved changes or pending pushes:')
+    expect(await rows(), 'mixed list names the held+unsaved item once').toEqual(
+      [`${HELD_LABEL} (not saved)`, `${OTHER_LABEL} (not saved)`, `${GONE_NAME} (not pushed yet)`].sort()
+    )
+    await ok.click()
+    await expect(modal).toBeHidden()
+
+    const mixedReload = page.evaluate(() => (window as any)._reload() as Promise<boolean>)
+    await expect(modal).toContainText('Reload and discard unsaved changes?')
+    expect(await rows()).toEqual(
+      [`${HELD_LABEL} (not saved)`, `${OTHER_LABEL} (not saved)`, `${GONE_NAME} (not pushed yet)`].sort()
+    )
+    await modal.locator('.button.cancel', { hasText: /^Cancel$/ }).click()
+    expect(await mixedReload, 'cancelled mixed reload keeps the page').toBe(false)
+    await expect(modal).toBeHidden()
+
+    // 4. restore unsaved texts and release the remaining holds: beforeunload stays quiet and
+    // window._reload() reloads at once
+    await page.evaluate(
+      ids => {
+        for (const id of ids) {
+          const item = (window.__items as any[]).find(item => item.id == id)
+          item.text = item.savedText
+        }
+        const holds = (window as any).__e2e_holds as (() => void)[]
+        holds[1]()
+        holds[2]()
+      },
+      [heldId, otherId]
+    )
+    expect(await ask(), 'beforeunload is not answered once all holds are released').toBe('')
+    await page.evaluate(() => void setTimeout(() => void (window as any)._reload()))
+    await expect
+      .poll(() => page.evaluate(since => window._init_time > since, before).catch(() => false), {
+        message: 'window._reload() reloaded at once',
+        timeout: 30_000,
+      })
+      .toBe(true)
+    await waitForApp(page)
+    expect([seen, errors], 'no browser dialog and no uncaught error').toEqual([[], []])
+  } finally {
+    for (const doc of [heldDoc, otherDoc]) await firestore().collection('items').doc(doc).delete()
+  }
+})
+
 // THE QUESTION BEFORE A LARGE WRITE INTO AN ITEM (Item.write: "Write N bytes ... into ...?") stands at 512 KB
 // since 2026-11-30 (the owner: "let's double the item size limit (that todoer now exceeds)"): an installed item's
 // update is such a write, and the todoer's text, about 347,000 characters, was asked about at every update while

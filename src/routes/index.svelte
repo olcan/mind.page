@@ -416,6 +416,7 @@
     window['_update_dom'] = update_dom
     window['_scroll_to'] = scrollTo
     window['_reload'] = reloadOnRequest
+    window['_hold_reload'] = holdReload
     window['_encrypt'] = encrypt
     window['_decrypt'] = decrypt
     window['_encrypt_bytes'] = encrypt_bytes
@@ -4826,22 +4827,50 @@
   // the discard was confirmed in the app's modal, or there was nothing to lose
   let reloading_after_restore = false
 
+  // in-memory register of reload holds taken by item code (window._hold_reload: e.g. #pusher while a
+  // push or deletion waits or runs); releasing a hold twice is harmless
+  const reloadHolds = new Set<{ id: string; name: string }>()
+  function holdReload(id: string, name = ''): () => void {
+    const hold = { id: String(id ?? ''), name: String(name ?? '') }
+    reloadHolds.add(hold)
+    return () => {
+      reloadHolds.delete(hold)
+    }
+  }
+
   // what would be lost of each such item, by name, for the two lists below (src/unsaved_list.ts). its
   // state: text typed into its open editor; else a save that is not finished; else an open editor whose
   // text differs from the saved one with nothing typed since (an item just created, or one that was
   // written while it is edited); else a text that differs from the saved one. its name: a label of its
   // own (labelUnique; the label of the item's text as it stands, also where the typed text would change
   // it), else the first words of its text, of the typed text where there is one, with the reference a
-  // select names such an item by (selectName: two entries of a log share the log's label)
+  // select names such an item by (selectName: two entries of a log share the log's label). followed by
+  // one `pushing` entry per held item not listed already (several holds of one item make one entry)
   function unsavedEntries(lost: (item) => boolean): UnsavedEntry[] {
-    return items.filter(lost).map(item => {
+    const listed = new Set<string>()
+    const entries: UnsavedEntry[] = []
+    const nameOf = item => {
       const typed = editorUnsaved(item)
       const own = item.labelUnique ? item.labelText || item.label : ''
-      return {
-        name: unsavedName(own, typed ? item.editorText : item.text, own ? '' : selectName(item)),
+      return unsavedName(own, typed ? item.editorText : item.text, own ? '' : selectName(item))
+    }
+    for (const item of items) {
+      if (!lost(item)) continue
+      listed.add(item.id)
+      const typed = editorUnsaved(item)
+      entries.push({
+        name: nameOf(item),
         state: typed ? 'editing' : hasLocalIntent(item) ? 'saving' : item.editing ? 'editing' : 'unsaved',
-      }
-    })
+      })
+    }
+    for (const hold of reloadHolds) {
+      if (hold.id && listed.has(hold.id)) continue
+      if (hold.id) listed.add(hold.id)
+      const index = hold.id ? indexFromId.get(hold.id) : undefined
+      const item = index != null ? items[index] : undefined
+      entries.push({ name: item ? nameOf(item) : unsavedName(hold.name, ''), state: 'pushing' })
+    }
+    return entries
   }
 
   // AFTER THE BROWSER'S OWN BOX (the owner, 2026-11-25: "let's just show the list right after
@@ -4869,11 +4898,13 @@
 
   function onBeforeUnload(e) {
     if (reloading_after_restore) return // no browser discard prompt on top of the restore's own
-    if (!items.some(unsaved)) return
-    // (the box is asked for by an unsaved text alone, as before; once it is, the list for a kept page
-    // names what the app's own reload question names: a save that is not finished too)
+    const hasUnsaved = items.some(unsaved)
+    if (!hasUnsaved && !reloadHolds.size) return
+    // (the box is asked for by an unsaved text or a standing reload hold; once it is, the list for a
+    // kept page names what the app's own reload question names: saves that are not finished and held
+    // pushes too)
     listUnsavedIfKept(unsavedEntries(item => unsaved(item) || hasLocalIntent(item)))
-    const msg = 'Discard unsaved changes?'
+    const msg = hasUnsaved ? 'Discard unsaved changes?' : 'Leave with pushes pending?'
     // see https://stackoverflow.com/a/7317311
     e.returnValue = msg // gecko + ie
     return msg // gecko + webkit, safari, chrome, etc
@@ -4896,7 +4927,7 @@
       return true
     }
     const lost = item => unsaved(item) || hasLocalIntent(item)
-    if (!items.some(lost)) return Promise.resolve(reload())
+    if (!items.some(lost) && !reloadHolds.size) return Promise.resolve(reload())
     // (the question lists what would be lost, by name: the owner, 2026-11-23: "Can the reload prompt be a
     // modal that lists items?")
     return _modal(reloadQuestion(unsavedEntries(lost)), { confirm: 'Reload', cancel: 'Cancel' }).then(ok => ok === true && reload())

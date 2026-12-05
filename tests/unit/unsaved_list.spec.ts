@@ -122,3 +122,43 @@ test("the reload question keeps its words, with the list under them; the notice 
   expect(unsavedNotice(one)).toBe(`When the page was about to go, one item had unsaved changes:\n\n${unsavedListHtml(one)}`)
   expect(unsavedNotice(two)).toBe(`When the page was about to go, 2 items had unsaved changes:\n\n${unsavedListHtml(two)}`)
 })
+
+test('a pending push reads as not pushed yet, and its name with markup stays text', () => {
+  const hostile = [
+    '<img src=x onerror="window.__hit=1"> https://evil.example/b',
+    '<script>window.__hit=1</script> <b>b</b> & "q" \'q\' `c`',
+    '</li></ul><a href="https://evil.example">out</a>',
+  ]
+  const entries = hostile.map(name => entry(name, 'pushing'))
+  const html = unsavedListHtml(entries)
+  expect(html.includes('\n'), 'one line').toBe(false)
+  expect(html.includes('://'), 'no address left for a link').toBe(false)
+  expect(tags(html)).toEqual(['ul', ...hostile.flatMap(() => ['li', 'span', '/span', 'span', '/span', '/li']), '/ul'])
+  expect([...html.matchAll(/<span class="state"[^>]*>([^<]*)<\/span>/g)].map(m => m[1])).toEqual(
+    hostile.map(() => '(not pushed yet)')
+  )
+  for (const name of hostile) expect(html, name).toContain(`<span class="name">${unsavedText(name)}</span>`)
+})
+
+test('the reload question and the kept-page notice distinguish unsaved changes, pending pushes, and mixed lists', () => {
+  const unsavedOne = [entry('#a', 'unsaved')]
+  const unsavedTwo = [entry('#a', 'editing'), entry('#b', 'saving')]
+  const pushOne = [entry('#p1', 'pushing')]
+  const pushTwo = [entry('#p1', 'pushing'), entry('#p2', 'pushing')]
+  const mixedTwo = [entry('#a', 'unsaved'), entry('#p1', 'pushing')]
+  const mixedThree = [entry('#a', 'editing'), entry('#b', 'saving'), entry('#p1', 'pushing')]
+
+  expect(reloadQuestion(unsavedOne)).toBe(`Reload and discard unsaved changes?\n\n${unsavedListHtml(unsavedOne)}`)
+  expect(reloadQuestion(unsavedTwo)).toBe(`Reload and discard unsaved changes?\n\n${unsavedListHtml(unsavedTwo)}`)
+  expect(reloadQuestion(pushOne)).toBe(`Reload with one push pending?\n\n${unsavedListHtml(pushOne)}`)
+  expect(reloadQuestion(pushTwo)).toBe(`Reload with 2 pushes pending?\n\n${unsavedListHtml(pushTwo)}`)
+  expect(reloadQuestion(mixedTwo)).toBe(`Reload and discard unsaved changes?\n\n${unsavedListHtml(mixedTwo)}`)
+  expect(reloadQuestion(mixedThree)).toBe(`Reload and discard unsaved changes?\n\n${unsavedListHtml(mixedThree)}`)
+
+  expect(unsavedNotice(unsavedOne)).toBe(`When the page was about to go, one item had unsaved changes:\n\n${unsavedListHtml(unsavedOne)}`)
+  expect(unsavedNotice(unsavedTwo)).toBe(`When the page was about to go, 2 items had unsaved changes:\n\n${unsavedListHtml(unsavedTwo)}`)
+  expect(unsavedNotice(pushOne)).toBe(`When the page was about to go, one push was pending:\n\n${unsavedListHtml(pushOne)}`)
+  expect(unsavedNotice(pushTwo)).toBe(`When the page was about to go, 2 pushes were pending:\n\n${unsavedListHtml(pushTwo)}`)
+  expect(unsavedNotice(mixedTwo)).toBe(`When the page was about to go, 2 items had unsaved changes or pending pushes:\n\n${unsavedListHtml(mixedTwo)}`)
+  expect(unsavedNotice(mixedThree)).toBe(`When the page was about to go, 3 items had unsaved changes or pending pushes:\n\n${unsavedListHtml(mixedThree)}`)
+})

@@ -14,14 +14,20 @@
 // kept on one line, the colon of an address written as an entity so that no link is made of it.
 
 // what would be lost of an item: text typed into its open editor (`editing`), a save that is not
-// finished (`saving`), or a text that differs from the saved one with neither (`unsaved`)
-export type UnsavedState = 'editing' | 'saving' | 'unsaved'
+// finished (`saving`), a text that differs from the saved one with neither (`unsaved`), or a
+// pending mirror push held through `window._hold_reload` (`pushing`)
+export type UnsavedState = 'editing' | 'saving' | 'unsaved' | 'pushing'
 export type UnsavedEntry = { name: string; state: UnsavedState }
 
 export const UNSAVED_NAME_MAX = 60 // characters of an item's first line that stand for its name
 export const UNSAVED_LIST_MAX = 12 // items listed by name; the rest are counted
 
-const STATE_WORDS: Record<UnsavedState, string> = { editing: 'being edited', saving: 'being saved', unsaved: 'not saved' }
+const STATE_WORDS: Record<UnsavedState, string> = {
+  editing: 'being edited',
+  saving: 'being saved',
+  unsaved: 'not saved',
+  pushing: 'not pushed yet',
+}
 const ZWSP = String.fromCharCode(0x200b) // the editor adds these to long addresses (src/zwsp.ts)
 
 // an item's name for the list. `label`: the item's label where it is the item's OWN (no other
@@ -61,13 +67,24 @@ export function unsavedListHtml(entries: UnsavedEntry[], max = UNSAVED_LIST_MAX)
   return `<ul class="unsaved-items" style="text-align:left;margin:10px 0 0 0;padding-left:22px;max-height:40vh;overflow-y:auto">${rows}${more}</ul>`
 }
 
-// the app's own reload question, with the list under it (the question's words are as they were)
+// the app's own reload question, with the list under it
 export function reloadQuestion(entries: UnsavedEntry[]): string {
-  return `Reload and discard unsaved changes?\n\n${unsavedListHtml(entries)}`
+  const pushingOnly = entries.length > 0 && entries.every(e => e.state == 'pushing')
+  const head = pushingOnly
+    ? `Reload with ${entries.length == 1 ? 'one push' : `${entries.length} pushes`} pending?`
+    : 'Reload and discard unsaved changes?'
+  return `${head}\n\n${unsavedListHtml(entries)}`
 }
 
 // what the app shows on a page that was kept after the browser's own box: the items the box was
 // about, as they were when it was asked for (one of them may have been saved since)
 export function unsavedNotice(entries: UnsavedEntry[]): string {
-  return `When the page was about to go, ${entries.length == 1 ? 'one item' : `${entries.length} items`} had unsaved changes:\n\n${unsavedListHtml(entries)}`
+  const pushingOnly = entries.length > 0 && entries.every(e => e.state == 'pushing')
+  const hasPushing = entries.some(e => e.state == 'pushing')
+  const head = pushingOnly
+    ? `When the page was about to go, ${entries.length == 1 ? 'one push was' : `${entries.length} pushes were`} pending:`
+    : hasPushing
+      ? `When the page was about to go, ${entries.length} items had unsaved changes or pending pushes:`
+      : `When the page was about to go, ${entries.length == 1 ? 'one item' : `${entries.length} items`} had unsaved changes:`
+  return `${head}\n\n${unsavedListHtml(entries)}`
 }
