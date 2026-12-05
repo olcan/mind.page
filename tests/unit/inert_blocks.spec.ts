@@ -166,7 +166,8 @@ function staged(doc = new Doc(), id = 'item') {
   }
   // an event of the window's (a release, a drag's end, a cancelled pointer, a blur: the window's own, or `of`'s)
   const release = (type = 'mouseup', of: unknown = doc) => doc.heard.filter(entry => entry[0] == type).forEach(entry => entry[1]({ type, target: of }))
-  const click = () => block.heard.get('click')!({ target: { closest: () => null }, preventDefault() {}, stopPropagation() {} })
+  // (`detail`: a pointer's click counts its presses, 1 or more; a scripted click has none)
+  const click = (detail?: number) => block.heard.get('click')!({ detail, target: { closest: () => null }, preventDefault() {}, stopPropagation() {} })
   const key = () => block.children[0].children[0].heard.get('keydown')!({ key: 'Enter', preventDefault() {}, stopPropagation() {} })
   const hold = () => void (doc.activeElement = editor)
   return { doc, block, editor, press, release, click, key, hold, flips: () => flips }
@@ -210,6 +211,32 @@ test('the note of what had the focus is gone when the gesture ends, whatever end
   s.click()
   s.key()
   expect([s.flips(), s.editor.focused], 'activations without a press').toEqual([2, []])
+})
+
+test("a pointer's click toggles only after a press that reached the block: one whose press was taken inside it toggles nothing", async () => {
+  const s = staged()
+  // the press was another handler's, which stopped it (a child tag's mark, a tag link's Shift-press): its click
+  // still comes when the release slips off the mark, or goes straight to the block from a sibling frame
+  s.click(1)
+  expect(s.flips(), 'a click whose press never reached the block').toBe(0)
+  s.press()
+  s.release()
+  s.click(1)
+  expect(s.flips(), 'a press of the block, then its click').toBe(1)
+  await later()
+  s.click(1)
+  expect(s.flips(), 'the press is spent with its gesture').toBe(1)
+  // a press on another block is not this block's
+  const other = staged(s.doc, 'other')
+  other.press()
+  other.release()
+  s.click(1)
+  expect([s.flips(), other.flips()], "a click after another block's press").toEqual([1, 0])
+  await later()
+  // a click that no pointer made toggles as ever (a scripted one; the marker's key has its own listener)
+  s.click()
+  s.click(0)
+  expect(s.flips(), 'scripted clicks').toBe(3)
 })
 
 test("only the block of the press gives the focus back, only to an element still in the document, and an older gesture's end leaves a newer note", async () => {

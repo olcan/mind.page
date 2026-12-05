@@ -9217,7 +9217,7 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
       window._create('#sc_four\nfourth target item')
       window._create('#sc_par\nparent item of nested tag')
       window._create('#sc_par/kid\nchild item of nested tag')
-      window._create(`#sc_frame\n${inert('see #sc_one and #sc_two here')}`)
+      window._create(`#sc_frame\nanchor sentence above inert block\n\n${inert('see #sc_one and #sc_two here')}`)
       window._create(`#sc_tagblock\n[\n${inert('block inside outer tag link')}\n](#sc_four)`)
       window._create('#sc_dup\nfirst duplicate label item')
       window._create('#sc_dup\nsecond duplicate label item')
@@ -9549,72 +9549,284 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
             if (same) settled = box
             return same
           },
-          { message: `${label} stands in viewport and at rest`, timeout: 5_000 },
+          { message: `${label} stands in viewport and at rest`, timeout: 5_000, intervals: [25, 50, 100] },
         )
         .toBe(true)
       return settled!
     }
-    await a.evaluate(() => getSelection()!.removeAllRanges())
-
-    // Drag across #sc_one with Shift held selects text and sends nothing to B
-    const l1Box = await settledInViewport(link1, 'frame tag link #sc_one')
-    await a.keyboard.down('Shift')
-    await a.mouse.move(l1Box.x + 6, l1Box.y + l1Box.height / 2)
-    await a.mouse.down()
-    await a.mouse.move(l1Box.x + l1Box.width - 6, l1Box.y + l1Box.height / 2, { steps: 5 })
-    await a.mouse.up()
-    await a.keyboard.up('Shift')
-    const selAfterDrag = await a.evaluate(() => {
-      const s = getSelection()!
-      return { type: s.type, collapsed: s.isCollapsed, text: s.toString() }
+    const placeFrameSelection = async (end?: number) => {
+      await a.evaluate(endOffset => {
+        const p = document.querySelector('.column:not(.hidden) .container.target .content p')!
+        const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT)
+        let node: Node | null = null
+        while ((node = walker.nextNode())) if ((node.textContent ?? '').includes('anchor sentence above inert block')) break
+        if (!node) throw new Error('anchor sentence text node missing')
+        const r = document.createRange()
+        r.setStart(node, 7)
+        if (endOffset == null) r.collapse(true)
+        else r.setEnd(node, endOffset)
+        const s = getSelection()!
+        s.removeAllRanges()
+        s.addRange(r)
+        ;(window as any).__sc_frame_caret = { node, offset: 7 }
+      }, end)
+    }
+    const targetInB = (snippet: string) => b.locator('.column:not(.hidden) .container.target .content', { hasText: snippet })
+    await a.evaluate(() => {
+      const w = window as any
+      w.__sc_tag_orig = w._handleTagClick
+      w.__sc_tag_calls = 0
+      w._handleTagClick = function (...args: any[]) {
+        w.__sc_tag_calls++
+        return w.__sc_tag_orig.apply(this, args)
+      }
     })
-    expect([selAfterDrag.type, selAfterDrag.collapsed], 'Shift+drag on frame tag link selects text').toEqual(['Range', false])
-    await b.waitForTimeout(200)
-    expect([await boxNow(a), await boxNow(b)], 'drag from frame tag link sends nothing').toEqual(['#sc_frame', '#sc_three'])
+    const resetTagCalls = () => a.evaluate(() => void ((window as any).__sc_tag_calls = 0))
+    const readCaretAndCalls = () =>
+      a.evaluate(() => {
+        const s = getSelection()!
+        const c = (window as any).__sc_frame_caret
+        return {
+          calls: (window as any).__sc_tag_calls as number,
+          type: s.type,
+          collapsed: s.isCollapsed,
+          text: s.toString(),
+          sameAnchor: s.anchorNode === c.node && s.anchorOffset === c.offset,
+        }
+      })
+    const readField = (taSel: string | null) =>
+      a.evaluate(sel => {
+        const ta = (sel ? document.querySelector(sel) : (window as any).MindBox.elem) as HTMLTextAreaElement
+        return [document.activeElement === ta, ta.value, ta.selectionStart, ta.selectionEnd, ta.selectionDirection]
+      }, taSel)
 
-    // Shift+click on #sc_two while selection stands in the block leaves the browser's press native
-    // (Item.svelte keeps mousedown native and blocks click when selection stood or stands):
-    // Shift+click extends the standing Range into #sc_two and sends nothing to B
+    const l1Box = await settledInViewport(link1, 'frame tag link #sc_one')
     const l2Box = await settledInViewport(link2, 'frame tag link #sc_two')
+    const scrollFrame = await top(a)
+
+    // Shift-press on #sc_two from a caret placed in the sentence above: opens #sc_two once in B,
+    // keeps A's query and scroll, selects nothing, and leaves the caret at its placed anchor
+    await placeFrameSelection()
+    await resetTagCalls()
     await a.keyboard.down('Shift')
     await a.mouse.click(l2Box.x + l2Box.width / 2, l2Box.y + l2Box.height / 2)
     await a.keyboard.up('Shift')
-    await b.waitForTimeout(200)
+    await expect(targetInB('second target item'), 'Shift+press from caret above shows #sc_two on screen in B').toBeInViewport({ timeout: 5_000 })
+    expect(await boxNow(a), 'Shift+press from caret above keeps A on #sc_frame').toBe('#sc_frame')
+    expect(Math.abs((await top(a)) - scrollFrame), 'Shift+press from caret above keeps A scroll').toBeLessThanOrEqual(2)
+    expect(await readCaretAndCalls(), 'Shift+press from caret above opens once, selects nothing, and keeps the caret').toEqual({
+      calls: 1,
+      type: 'Caret',
+      collapsed: true,
+      text: '',
+      sameAnchor: true,
+    })
+
+    // Shift-press that goes on as an out-and-back drag (20px right, then back to 1px from press):
+    // acts at press (nothing selected mid-drag or after release), opens #sc_one once, keeps caret
+    await placeFrameSelection()
+    await resetTagCalls()
+    const x0 = Math.round(l1Box.x + l1Box.width / 2)
+    const y0 = Math.round(l1Box.y + l1Box.height / 2)
+    await a.keyboard.down('Shift')
+    await a.mouse.move(x0, y0)
+    await a.mouse.down()
+    await a.mouse.move(x0 + 20, y0, { steps: 4 })
+    expect(await readCaretAndCalls(), 'out-and-back Shift+drag acts at press and selects nothing mid-drag').toEqual({
+      calls: 1,
+      type: 'Caret',
+      collapsed: true,
+      text: '',
+      sameAnchor: true,
+    })
+    await a.mouse.move(x0 + 1, y0, { steps: 4 })
+    await a.mouse.up()
+    await a.keyboard.up('Shift')
+    await expect(targetInB('first target item'), 'out-and-back Shift+drag shows #sc_one on screen in B').toBeInViewport({ timeout: 5_000 })
+    expect(await readCaretAndCalls(), 'out-and-back Shift+drag opens #sc_one once with nothing selected and caret intact').toEqual({
+      calls: 1,
+      type: 'Caret',
+      collapsed: true,
+      text: '',
+      sameAnchor: true,
+    })
+
+    // Shift-press just inside #sc_two's right edge, released just beside it on the prose: the click goes to
+    // what holds both ends (the paragraph), past the tag. The tag opened once at the press; the click that
+    // slipped off it is nobody's tap, and the block around the frame stays open (its press was the tag's)
+    const blockOpen = () =>
+      a.evaluate(sel => document.querySelector(sel)!.closest('.inert-block')!.querySelector('.inert-toggle')!.getAttribute('aria-expanded'), frameSel)
+    expect(await blockOpen(), "the frame's block is open before the slip").toBe('true')
+    await placeFrameSelection()
+    await resetTagCalls()
+    await a.evaluate(() => {
+      const w = window as any
+      w.__sc_clicks = []
+      w.__sc_click_note = (e: MouseEvent) => w.__sc_clicks.push(!!(e.target as Element).closest('code.tag-link'))
+      window.addEventListener('click', w.__sc_click_note, true)
+    })
+    await a.keyboard.down('Shift')
+    await a.mouse.move(l2Box.x + l2Box.width - 3, l2Box.y + l2Box.height / 2)
+    await a.mouse.down()
+    await a.mouse.move(l2Box.x + l2Box.width + 6, l2Box.y + l2Box.height / 2, { steps: 3 })
+    await a.mouse.up()
+    await a.keyboard.up('Shift')
+    const slipped = await a.evaluate(() => {
+      const w = window as any
+      window.removeEventListener('click', w.__sc_click_note, true)
+      const clicks = w.__sc_clicks
+      delete w.__sc_clicks
+      delete w.__sc_click_note
+      return clicks
+    })
+    expect(slipped, 'the release beside the tag makes one click, and not on the tag').toEqual([false])
+    await expect(targetInB('second target item'), 'Shift+press released beside the tag shows #sc_two on screen in B').toBeInViewport({ timeout: 5_000 })
+    expect(await readCaretAndCalls(), 'Shift+press released beside the tag opens #sc_two once with nothing selected and caret intact').toEqual({
+      calls: 1,
+      type: 'Caret',
+      collapsed: true,
+      text: '',
+      sameAnchor: true,
+    })
+    expect(await blockOpen(), 'the click that slipped off the tag leaves the block open').toBe('true')
+
+    // Shift-press with a Range already selected extends that range natively and opens nothing
+    await userSet(b, '#sc_three')
+    await expect(targetInB('third target item')).toBeVisible({ timeout: 5_000 })
+    await placeFrameSelection(22)
+    await resetTagCalls()
+    await a.keyboard.down('Shift')
+    await a.mouse.click(l2Box.x + l2Box.width / 2, l2Box.y + l2Box.height / 2)
+    await a.keyboard.up('Shift')
     const selAfterShiftExtend = await a.evaluate(sel => {
       const s = getSelection()!
+      const c = (window as any).__sc_frame_caret
       const l2 = document.querySelector(`${sel} code.tag-link[data-tag-link="#sc_two"]`)
       return {
+        calls: (window as any).__sc_tag_calls as number,
         type: s.type,
         collapsed: s.isCollapsed,
         text: s.toString(),
+        sameAnchor: s.anchorNode === c.node && s.anchorOffset === c.offset,
         focusInLink2: !!l2 && l2.contains(s.focusNode),
       }
     }, frameSel)
-    expect([selAfterShiftExtend.type, selAfterShiftExtend.collapsed, selAfterShiftExtend.focusInLink2], 'Shift+click with standing selection extends Range into #sc_two').toEqual([
-      'Range',
-      false,
-      true,
-    ])
-    expect(selAfterShiftExtend.text.length, 'Shift+click extends selection past dragged #sc_one').toBeGreaterThan(selAfterDrag.text.length)
-    expect([await boxNow(a), await boxNow(b)], 'Shift+click with standing selection in block sends nothing').toEqual(['#sc_frame', '#sc_three'])
+    expect(
+      [selAfterShiftExtend.calls, selAfterShiftExtend.type, selAfterShiftExtend.collapsed, selAfterShiftExtend.sameAnchor, selAfterShiftExtend.focusInLink2],
+      'Shift+press with standing Range extends natively into #sc_two and dispatches nothing',
+    ).toEqual([0, 'Range', false, true, true])
+    expect(selAfterShiftExtend.text, 'extended standing Range spans intervening sentence through #sc_two').toContain('sentence above inert block')
+    expect([await boxNow(a), await boxNow(b)], 'Shift+press with standing Range keeps both windows unchanged').toEqual(['#sc_frame', '#sc_three'])
 
-    // Plain click on #sc_two ending the standing selection collapses it and sends nothing
+    // Plain click on #sc_two ending the standing selection collapses it and sends nothing (as released)
     await a.mouse.click(l2Box.x + l2Box.width / 2, l2Box.y + l2Box.height / 2)
-    await b.waitForTimeout(200)
-    const selAfterPlainEnd = await a.evaluate(() => {
-      const s = getSelection()!
-      return { type: s.type, collapsed: s.isCollapsed }
-    })
-    expect(selAfterPlainEnd.collapsed, 'plain click ending a standing selection collapses it').toBe(true)
-    expect(selAfterPlainEnd.type, 'collapsed selection is no longer a Range').not.toBe('Range')
+    const selAfterPlainEnd = await readCaretAndCalls()
+    expect(
+      [selAfterPlainEnd.calls, selAfterPlainEnd.collapsed, selAfterPlainEnd.type != 'Range'],
+      'plain click ending a standing selection collapses it and dispatches nothing',
+    ).toEqual([0, true, true])
     expect([await boxNow(a), await boxNow(b)], 'plain click ending standing selection sends nothing').toEqual(['#sc_frame', '#sc_three'])
 
-    // With selection collapsed: genuine completed Shift+tap on #sc_two sends #sc_two to B
+    // With no selection at all: Shift-press on #sc_two opens it once in B and selects nothing
+    await a.evaluate(() => getSelection()!.removeAllRanges())
+    await resetTagCalls()
     await a.keyboard.down('Shift')
     await a.mouse.click(l2Box.x + l2Box.width / 2, l2Box.y + l2Box.height / 2)
     await a.keyboard.up('Shift')
-    await expect.poll(() => boxNow(b), { message: 'completed Shift+tap on frame code[data-tag-link] opens #sc_two in B', timeout: 5_000 }).toBe('#sc_two')
-    expect(await boxNow(a), 'frame tag link tap keeps A on #sc_frame').toBe('#sc_frame')
+    await expect(targetInB('second target item'), 'Shift+press with no selection shows #sc_two on screen in B').toBeInViewport({ timeout: 5_000 })
+    expect(
+      await a.evaluate(() => [(window as any).__sc_tag_calls, getSelection()!.rangeCount, getSelection()!.type]),
+      'Shift+press with no selection opens once and selects nothing',
+    ).toEqual([1, 0, 'None'])
+    expect(await boxNow(a), 'Shift+press with no selection keeps A on #sc_frame').toBe('#sc_frame')
+    await a.evaluate(() => getSelection()!.removeAllRanges())
+
+    // Focused search box (MindBox) and focused open item editor with a draft and selection offsets:
+    // Shift-press on an inert tag opens the target in B and keeps focus, draft, and selection offsets
+    const scFrameId = await a.evaluate(() => window._item('#sc_frame', true)!.id)
+    await userSet(a, '#sc_frame here')
+    await expect.poll(() => boxNow(a), { timeout: 5_000 }).toBe('#sc_frame here')
+    const draftLink1 = a.locator(`.column:not(.hidden) .container[data-item-id="${scFrameId}"] .vault-result code.tag-link[data-tag-link="#sc_one"]`)
+    await draftLink1.scrollIntoViewIfNeeded()
+    const l1FocusedBox = await settledInViewport(draftLink1, '#sc_frame #sc_one with MindBox focused')
+    await a.evaluate(() => {
+      const ta = (window as any).MindBox.elem as HTMLTextAreaElement
+      ta.focus({ preventScroll: true })
+      ta.setSelectionRange(1, 12, 'forward')
+    })
+    await resetTagCalls()
+    await a.keyboard.down('Shift')
+    await a.mouse.click(l1FocusedBox.x + l1FocusedBox.width / 2, l1FocusedBox.y + l1FocusedBox.height / 2)
+    await a.keyboard.up('Shift')
+    await expect(targetInB('first target item'), 'Shift+press with MindBox focused shows #sc_one on screen in B').toBeInViewport({ timeout: 5_000 })
+    expect(await a.evaluate(() => (window as any).__sc_tag_calls), 'Shift+press with MindBox focused dispatches once').toBe(1)
+    expect(await readField(null), 'MindBox keeps focus, draft, and selection offsets across Shift+press').toEqual([true, '#sc_frame here', 1, 12, 'forward'])
+
+    // Open #sc_two's item editor while #sc_frame's matched inert block stands open below it
+    await userSet(a, 'sc_two')
+    await expect.poll(() => boxNow(a), { timeout: 5_000 }).toBe('sc_two')
+    const scTwoId = await a.evaluate(() => window._item('#sc_two', true)!.id)
+    const scTwoTargetP = a.locator(`.column:not(.hidden) .container[data-item-id="${scTwoId}"] .content p`).first()
+    await expect(scTwoTargetP, '#sc_two visible before opening editor').toBeVisible()
+    await scTwoTargetP.scrollIntoViewIfNeeded()
+    const scTwoPlainPt = await a.evaluate(id => {
+      const p = document.querySelector(`.column:not(.hidden) .container[data-item-id="${id}"] .content p`) as HTMLElement
+      const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT)
+      let node: Node | null = null
+      while ((node = walker.nextNode())) {
+        if ((node.textContent ?? '').includes('second target item') && !node.parentElement?.closest('mark')) break
+      }
+      if (!node) throw new Error('#sc_two plain text node missing')
+      const r = document.createRange()
+      r.selectNodeContents(node)
+      const rect = r.getBoundingClientRect()
+      return { x: rect.left + Math.min(20, rect.width / 2), y: rect.top + rect.height / 2 }
+    }, scTwoId)
+    await a.mouse.click(scTwoPlainPt.x, scTwoPlainPt.y)
+    const editorTa = a.locator(`#textarea-${scTwoId}`)
+    await expect(editorTa, '#sc_two item editor opens').toBeVisible({ timeout: 5_000 })
+    const origDraft = await a.evaluate(id => {
+      const ta = document.getElementById(`textarea-${id}`) as HTMLTextAreaElement
+      const orig = ta.value
+      ta.focus({ preventScroll: true })
+      ta.value = orig + ' draft'
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
+      ta.setSelectionRange(2, 9, 'forward')
+      return orig
+    }, scTwoId)
+    const matchedTwo = a.locator(`.column:not(.hidden) .container[data-item-id="${scFrameId}"] .vault-result code.tag-link[data-tag-link="#sc_two"]`)
+    await matchedTwo.scrollIntoViewIfNeeded()
+    const m2Box = await settledInViewport(matchedTwo, '#sc_frame #sc_two beside open #sc_two editor')
+    await resetTagCalls()
+    await a.keyboard.down('Shift')
+    await a.mouse.click(m2Box.x + m2Box.width / 2, m2Box.y + m2Box.height / 2)
+    await a.keyboard.up('Shift')
+    await expect(targetInB('second target item'), 'Shift+press with item editor focused shows #sc_two on screen in B').toBeInViewport({ timeout: 5_000 })
+    expect(await a.evaluate(() => (window as any).__sc_tag_calls), 'Shift+press with item editor focused dispatches once').toBe(1)
+    expect(await readField(`#textarea-${scTwoId}`), 'open item editor stays open and keeps focus, draft, and selection offsets across Shift+press').toEqual([
+      true,
+      origDraft + ' draft',
+      2,
+      9,
+      'forward',
+    ])
+    await a.evaluate(
+      ([id, orig]) => {
+        const w = window as any
+        w._handleTagClick = w.__sc_tag_orig
+        delete w.__sc_tag_orig
+        delete w.__sc_tag_calls
+        const ta = document.getElementById(`textarea-${id}`) as HTMLTextAreaElement
+        ta.focus()
+        ta.value = orig
+        ta.dispatchEvent(new Event('input', { bubbles: true }))
+      },
+      [scTwoId, origDraft] as const,
+    )
+    await a.keyboard.press('Escape')
+    await expect.poll(() => a.locator('.container.editing').count(), { timeout: 5_000 }).toBe(0)
+    await expect.poll(() => a.evaluate(id => !!(window as any).__items.find((x: any) => x.id == id)?.rendered, scTwoId), { timeout: 5_000 }).toBe(true)
+    await a.evaluate(() => getSelection()!.removeAllRanges())
 
     // (iii) Block toggle inside uniquely named outer tag link (#sc_four)
     await userSet(b, '#sc_three')
@@ -9665,7 +9877,7 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
           () =>
             page.evaluate(itemId => {
               const btn = document.querySelector(`.column:not(.hidden) .container[data-item-id="${itemId}"] .item-menu > .index`) as HTMLElement | null
-              return !!btn && btn.getBoundingClientRect().width > 0
+              return !!btn && btn.getBoundingClientRect().width > 0 && !document.querySelector('.loading.visible')
             }, id),
           { timeout: 10_000 },
         )

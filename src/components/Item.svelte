@@ -1954,9 +1954,15 @@
           // of the item's and no mark. both act on a completed primary CLICK that is a tap by the section's
           // own test (src/inert_blocks.ts: no selection made by the gesture, none that stood in the block at
           // its press); their PRESS is the browser's (a drag selects text, a secondary press opens the context
-          // menu) and their click stops here, tap or not (no toggle, no editor). a command link also notes
-          // what had focus at its primary press and gives it back on a tap before running the command, so a
-          // focused MindBox keeps focus across the press while an unfocused one gets none)
+          // menu) and their click stops here, tap or not (no toggle, no editor). ONE press is the app's: a
+          // tag link's primary press with Shift alone while nothing is selected acts at the press, as a child
+          // mark's does, because the browser would extend the selection from the caret to the tag and the
+          // click would then be no tap; the tag handler cancels that press, so nothing is selected and the
+          // focus stays where it was, and the press is the tag's alone: a click that follows it beside the
+          // tag toggles no block (src/inert_blocks.ts: no press reached it) and opens no editor (the item's
+          // recent press is forgotten). a command link also notes what had focus at its primary press and gives
+          // it back on a tap before running the command, so a focused MindBox keeps focus across the press
+          // while an unfocused one gets none)
           let selection = false // a selection stood in the frame's block at a tag or command link's press
           const childMark = (e: Event) => {
             const mark = (e.target as Element | null)?.closest?.('mark[data-tag], code[data-tag-link], code[data-command-link]')
@@ -1967,6 +1973,14 @@
             (e: MouseEvent) => {
               const mark = childMark(e)
               if (mark?.hasAttribute('data-tag-link') || mark?.hasAttribute('data-command-link')) {
+                // Shift-press on a tag link with collapsed selection acts at press (as on a tag mark)
+                const link = mark.getAttribute('data-tag-link')
+                if (link && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.button == 0 && getSelection()?.isCollapsed) {
+                  selection = true
+                  mouseDownTime = 0 // (nor is its click an edit tap of the item's, whatever press armed that before)
+                  window['_handleTagClick'](id, link, '', e)
+                  return
+                }
                 selection = selectedIn(elem.closest('.inert-block') ?? elem)
                 if (!fixed && mark.hasAttribute('data-command-link') && e.button == 0) {
                   commandFocus?.over.abort()

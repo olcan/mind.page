@@ -377,7 +377,15 @@ export function inertBlocks(
     // SELECTION is no tap, by the item's own test for its edit taps (`selecting`), read twice:
     // at the click (a drag that selects ends in a click on what holds the selection), and at the
     // PRESS (`ended`: a press beside a selection that stands in the block ends that selection,
-    // which the browser has collapsed before the click comes)
+    // which the browser has collapsed before the click comes).
+    // A POINTER'S CLICK NEEDS A PRESS THAT REACHED THE BLOCK (`own`: the note below, taken at a
+    // primary press and gone with its gesture). a press that a handler inside takes and stops is
+    // not the block's (a child tag's mark, and a tag link's Shift-press, go to the tag at the
+    // press: Item.svelte), yet its click can still come here: released beside the mark, it goes
+    // to what holds both ends, past the frame's listener, or straight to the block from a sibling
+    // frame, and it toggled the block on top of the tag's own action (the code review of
+    // 2026-12-05). a click that no pointer made (`detail` 0: a scripted one) has no press and
+    // toggles as ever
     let ended = false
     // THE KEYBOARD FOCUS IS GIVEN BACK BY THE TAP THAT TOGGLES (`note`). the press is an ordinary
     // one on text: its default takes the focus from whatever has it (another item's editor, the
@@ -400,7 +408,8 @@ export function inertBlocks(
     block.addEventListener('click', (e: MouseEvent) => {
       const spent = ended
       ended = false
-      const had = note?.block === block ? note.had : null
+      const own = note?.block === block
+      const had = own ? note!.had : null
       note = null
       const link = (e.target as Element).closest('a')
       if (link && block.contains(link)) {
@@ -408,7 +417,7 @@ export function inertBlocks(
         return
       }
       if (enclosed) e.preventDefault(), e.stopPropagation() // nothing of the owner's link is followed from the block
-      if (spent || selecting(e.target as Node)) return
+      if (spent || (e.detail && !own) || selecting(e.target as Node)) return
       flip()
       if (had instanceof HTMLElement && had.isConnected && had !== doc.activeElement) had.focus({ preventScroll: true })
     })
