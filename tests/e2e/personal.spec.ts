@@ -4,6 +4,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { FieldValue } from 'firebase-admin/firestore'
 import { isolateEmulatorWebChannelPosts, type WebChannelTransport } from './emulator_webchannel.js'
 import { ALICE, customToken, firestore, loadUser, secretFor, waitForApp, lanePort, laneProjectId } from './helpers.js'
+import { isPermissionError } from './permission_lines.js'
 // @ts-expect-error host.js is plain js shared with the node server, without a declaration file
 import { SHARED_LOCAL_HOST } from '../../src/host.js'
 
@@ -2541,10 +2542,8 @@ test('items deleted from outside disappear in sibling tabs and stay gone after t
   const permErrors: string[] = []
   const watchPerm = (name: string, tab: Page) =>
     tab.on('console', m => {
-      const t = m.text()
-      // debug Listen logs echo anonymous seed document text (e.g. #gapi docs mentioning PERMISSION_DENIED)
-      if (t.includes('received: {"documentChange":')) return
-      if (/PERMISSION_DENIED|permission-denied|"targetChangeType":"REMOVE".*"code":7/.test(t)) permErrors.push(`${name}: ${t}`)
+      // (the debug logs echo the anonymous seed's documents, whose text can hold the words: permission_lines.ts)
+      if (isPermissionError(m.text())) permErrors.push(`${name}: ${m.text()}`)
     })
 
   // keep the fixture page unused so closing the primary tab (p1) leaves Playwright's fixture intact
