@@ -399,7 +399,21 @@ test('invalidateAdopters finds adopters that are absent from byId as targets', a
 // rows arrive PARSED (id, name) from the coordinated scan, which fails closed on indeterminate
 // rows and excludes admitted ids (pinned in hidden_scan.spec.ts) -- that is why no unreadable
 // row can reach this projection
-import { gcCandidates, gcIntersect } from '../../src/hidden_gc.js'
+import {
+  OWED_STORE_CLEANUPS_KEY,
+  addOwedStoreCleanup,
+  gcCandidates,
+  gcIntersect,
+  owedCleanupVerdict,
+  owedStoreCleanupsForUser,
+  parseOwedStoreCleanups,
+  readOwedStoreCleanups,
+  removeOwedStoreCleanups,
+  updateOwedStoreCleanups,
+  type OwedCleanupOutcome,
+  type OwedCleanupStorage,
+  type OwedCleanupVerdict,
+} from '../../src/hidden_gc.js'
 
 test('gc candidates: unique canonical ownerless stores only', () => {
   const rows = [
@@ -425,4 +439,95 @@ test('gc intersection: the modal authorizes an exact (id, name) preview', () => 
     { id: 'c1', name: 'global_store_new' }, // appeared while the modal was open: not previewed
   ]
   expect(gcIntersect(preview, execution)).toEqual([{ id: 'b1', name: 'global_store_y' }])
+})
+
+test('owed store cleanup note: damaged values parse to [], never throw, and valid entries deduplicate', () => {
+  for (const raw of [null, undefined, '', '{not json', 'null', '42', '"str"', '{}', '[null, 1, {}, {"name":""}]'])
+    expect(parseOwedStoreCleanups(raw)).toEqual([])
+  const a = { name: 'global_store_a:1|2', id: 's1', user: 'u1' }
+  const b = { name: 'global_store_b', id: 's2', user: 'u2' }
+  expect(
+    parseOwedStoreCleanups(JSON.stringify([a, null, { name: 'x', id: 2, user: 'u1' }, a, b, { name: 'x', id: 's3' }]))
+  ).toEqual([a, b])
+})
+
+test('owed store cleanup note: add, remove, and per-user filtering keep other users untouched', () => {
+  const a1 = { name: 'global_store_a', id: 's1', user: 'alice' }
+  const a2 = { name: 'global_store_a', id: 's2', user: 'alice' }
+  const b1 = { name: 'global_store_a', id: 's1', user: 'bob' } // same name + id, different user
+  let list = addOwedStoreCleanup([], a1)
+  expect(addOwedStoreCleanup(list, a1)).toBe(list) // deduplicated: same reference
+  list = addOwedStoreCleanup(addOwedStoreCleanup(list, a2), b1)
+  expect(owedStoreCleanupsForUser(list, 'alice')).toEqual([a1, a2])
+  expect(owedStoreCleanupsForUser(list, 'bob')).toEqual([b1])
+  expect(owedStoreCleanupsForUser(list, 'carol')).toEqual([])
+  // removing alice's entry leaves bob's identical (name, id) entry and alice's other id untouched
+  const after = removeOwedStoreCleanups(list, [a1])
+  expect(after).toEqual([a2, b1])
+  // removing an absent entry returns the exact same reference (avoids unnecessary writes)
+  expect(removeOwedStoreCleanups(after, [a1])).toBe(after)
+})
+
+test('owed store cleanup storage helpers tolerate throwing storage and clear the key when emptied', () => {
+  const data = new Map<string, string>()
+  let writes = 0
+  const mem: OwedCleanupStorage = {
+    getItem: k => data.get(k) ?? null,
+    setItem: (k, v) => {
+      writes++
+      data.set(k, v)
+    },
+    removeItem: k => {
+      writes++
+      data.delete(k)
+    },
+  }
+  const alice = { name: 'global_store_x', id: 'sx', user: 'alice' }
+  const bob = { name: 'global_store_y', id: 'sy', user: 'bob' }
+  expect(updateOwedStoreCleanups(() => mem, list => addOwedStoreCleanup(list, alice))).toBe(true)
+  expect(updateOwedStoreCleanups(() => mem, list => addOwedStoreCleanup(list, bob))).toBe(true)
+  expect(readOwedStoreCleanups(() => mem)).toEqual([alice, bob])
+  // no-op removal does not touch storage
+  const writesBefore = writes
+  expect(updateOwedStoreCleanups(() => mem, list => removeOwedStoreCleanups(list, [{ ...alice, id: 'other' }]))).toBe(
+    true
+  )
+  expect(writes).toBe(writesBefore)
+  // removing alice leaves bob intact; removing bob removes the key cleanly
+  expect(updateOwedStoreCleanups(() => mem, list => removeOwedStoreCleanups(list, [alice]))).toBe(true)
+  expect(readOwedStoreCleanups(() => mem)).toEqual([bob])
+  expect(updateOwedStoreCleanups(() => mem, list => removeOwedStoreCleanups(list, [bob]))).toBe(true)
+  expect(data.has(OWED_STORE_CLEANUPS_KEY)).toBe(false)
+  // throwing storage getter and methods never throw
+  const broken = (): OwedCleanupStorage => {
+    throw new Error('storage blocked')
+  }
+  expect(readOwedStoreCleanups(broken)).toEqual([])
+  expect(updateOwedStoreCleanups(broken, list => addOwedStoreCleanup(list, alice))).toBe(false)
+  const throwingWrite: OwedCleanupStorage = {
+    getItem: () => 'not json',
+    setItem: () => {
+      throw new Error('quota exceeded')
+    },
+    removeItem: () => {
+      throw new Error('quota exceeded')
+    },
+  }
+  expect(readOwedStoreCleanups(() => throwingWrite)).toEqual([])
+  expect(updateOwedStoreCleanups(() => throwingWrite, list => addOwedStoreCleanup(list, alice))).toBe(false)
+})
+
+test('owed store cleanup verdicts: gone, reclassified, duplicate, owner-present and failed outcomes', () => {
+  const cases: [string, OwedCleanupOutcome, OwedCleanupVerdict][] = [
+    ['deleted', { kind: 'tx', result: 'deleted' }, { retireNote: true, clearInvalid: true, warn: 'none' }],
+    ['gone before scan', { kind: 'not-candidate', presentOnServer: false }, { retireNote: true, clearInvalid: true, warn: 'none' }],
+    ['gone in transaction', { kind: 'tx', result: 'gone' }, { retireNote: true, clearInvalid: true, warn: 'none' }],
+    ['withdrawn before transaction', { kind: 'withdrawn' }, { retireNote: false, clearInvalid: false, warn: 'orphan' }],
+    ['reclassified in transaction', { kind: 'tx', result: 'revalidated' }, { retireNote: true, clearInvalid: false, warn: 'orphan' }],
+    ['duplicate / still present non-candidate', { kind: 'not-candidate', presentOnServer: true }, { retireNote: true, clearInvalid: false, warn: 'orphan' }],
+    ['owner present in transaction', { kind: 'tx', result: 'owner-present' }, { retireNote: true, clearInvalid: false, warn: 'none' }],
+    ['scan failed', { kind: 'scan-failed' }, { retireNote: false, clearInvalid: false, warn: 'unconfirmed' }],
+    ['transaction failed', { kind: 'tx-failed' }, { retireNote: false, clearInvalid: false, warn: 'unconfirmed' }],
+  ]
+  for (const [label, outcome, expected] of cases) expect(owedCleanupVerdict(outcome), label).toEqual(expected)
 })

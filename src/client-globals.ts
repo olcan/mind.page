@@ -105,6 +105,7 @@ import {
   orderBy,
   limit,
   onSnapshot,
+  waitForPendingWrites,
   terminate,
   clearIndexedDbPersistence,
   setLogLevel, // the SDK's own log level: setLogLevel('debug') shows its lease and stream decisions (a tethered Web Inspector on a phone)
@@ -127,6 +128,7 @@ Object.assign((firebase['firestore'] = {}), {
   orderBy,
   limit,
   onSnapshot,
+  waitForPendingWrites,
   terminate,
   clearIndexedDbPersistence,
   setLogLevel,

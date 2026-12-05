@@ -29,6 +29,7 @@
     where,
     orderBy,
     onSnapshot,
+    waitForPendingWrites,
     terminate,
     clearIndexedDbPersistence,
   } = firebase?.firestore ?? {}
@@ -353,6 +354,15 @@
     Object.defineProperty(window, '__layout', { value: () => updateItemLayout() }) // a layout pass on demand (tests: a geometry layout at a chosen moment)
     // hidden-index authority (see hiddenAuthorityUsable), asserted by cache/authority e2e tests
     Object.defineProperty(window, '__hiddenAuthoritative', { get: () => hiddenAuthorityUsable() })
+    // whether this tab holds a SETTLED record under a hidden name and owes it no save: deleteItem's
+    // condition for noting the store's cleanup (see runOwedStoreCleanups). e2e rows wait for it,
+    // since the server can hold the record before this tab has taken its own write's acknowledgment in
+    Object.defineProperty(window, '__hiddenSettled', {
+      value: (name: string) => {
+        const holder = canonicalHolders(hiddenIndex()).get(name)
+        return !!holder && !holder.pending_create && !holder.adopt_id && !hiddenPersistence.owes(name)
+      },
+    })
     // v1 reader readiness (reviews 85-88): the rollout checklist's per-device observable — true
     // only once this session holds the COMPLETE BOUND state (the v0 secret and the v1 key one
     // establishment produced together)
@@ -7116,25 +7126,7 @@
                 const principal = user.uid
                 const live = () => !readonly && !anonymous && user?.uid === principal
                 const errmsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
-                // ONE serialized corpus turn per acquisition (reviews 130-131 §2.1-2.2): the
-                // coordinated scanner supplies the bounded prefix, membership, point-read
-                // precedence, fail-closed indeterminate rows and admitted evidence — and the
-                // CANDIDATES are derived inside the turn, before the serialization boundary is
-                // released, with the scan queries bound to the captured principal
-                const acquireCandidates = async (): Promise<GcTarget[]> =>
-                  hiddenCorpus.run(async run => {
-                    if (!live()) throw new Error('principal changed or signed out')
-                    if (!hiddenAuthorityUsable()) throw new Error('hidden-index authority is not usable')
-                    const result = await scanHiddenDocuments(hiddenScanDeps(run, undefined, principal))
-                    if (result.admittedIds.length)
-                      throw new Error(`admitted deliveries own ${result.admittedIds.length} scanned id(s)`)
-                    if (!live()) throw new Error('principal changed or signed out')
-                    if (!hiddenAuthorityUsable()) throw new Error('hidden-index authority was lost during the scan')
-                    return gcCandidates(
-                      result.apply.map(row => ({ id: row.id, name: row.name })),
-                      id => _exists(tempIdFromSavedId.get(id) ?? id)
-                    )
-                  })
+                const acquireCandidates = async () => (await acquireGcCandidates(principal, live)).candidates
                 // phase-local failure handling (review 130 §2.4): an acquisition failure BEFORE
                 // any transaction reports that nothing was deleted; transaction failures below
                 // belong in the settled outcome summary instead
@@ -7178,12 +7170,12 @@
                   if (outcome.status != 'fulfilled')
                     return void failed.push(`${targets[i].name} (${targets[i].id}): ${errmsg(outcome.reason)}`)
                   if (outcome.value == 'deleted') deleted.push(targets[i])
-                  else skipped.push(targets[i]) // 'revalidated': identity no longer established
+                  else skipped.push(targets[i]) // 'revalidated' or 'gone': identity not established
                 })
                 // ledger: deleted records are definitively absent — listener removal clears only
                 // indexed records, which startup orphans never were. (a target that DISAPPEARED
-                // before its transaction read rejects under the rules — a read of a missing
-                // document is denied — and is reported as a failure to retry, not cleared)
+                // before its transaction read answers 'gone': the rules answer the read of a missing
+                // document since 2026-12-03. counted with the skipped, not cleared)
                 const absent = new Set(deleted.map(t => t.id))
                 hiddenItemsInvalid = (hiddenItemsInvalid ?? []).filter(entry => !absent.has(entry.wrapper.id))
                 const summary =
@@ -8649,13 +8641,22 @@
       const db = getFirestore(firebase)
       const principal = user?.uid
       const store = 'global_store_' + savedId
+      // record a settled store that this tab does not owe a save to BEFORE issuing the owner
+      // delete, so if this window goes away before the cascade finishes, the next load removes it
+      // (storage access can throw; the note never keeps a deletion from happening)
+      const holder = canonicalHolders(hiddenIndex()).get(store)
+      const note =
+        !anonymous && principal && holder && !holder.pending_create && !holder.adopt_id && !hiddenPersistence.owes(store)
+          ? { name: store, id: holder.id, user: principal }
+          : null
+      if (note) updateOwedStoreCleanups(() => localStorage, entries => addOwedStoreCleanup(entries, note))
       cascadingStores.set(store, null)
       deleteDoc(doc(db, 'items', savedId))
         .then(
-          () => cascadeStoreDelete(db, savedId, principal),
+          () => cascadeStoreDelete(db, savedId, principal, 0, undefined, note),
           e => {
             console.error(e)
-            settleStoreCascade(store, canonicalHolders(hiddenIndex()).has(store))
+            settleStoreCascade(store, canonicalHolders(hiddenIndex()).has(store), note)
           }
         )
         .catch(console.error)
@@ -10152,7 +10153,19 @@
   import { autodepParent } from '../install_deps'
   import { Lineage, compareIntegerChildren, integerSuffix, levelsMatch } from '../lineage'
   import { isMarkWalkable, labelTextOf } from '../child_tags'
-  import { gcCandidates, gcIntersect, type GcTarget } from '../hidden_gc'
+  import {
+    addOwedStoreCleanup,
+    gcCandidates,
+    gcIntersect,
+    owedCleanupVerdict,
+    owedStoreCleanupsForUser,
+    readOwedStoreCleanups,
+    removeOwedStoreCleanups,
+    updateOwedStoreCleanups,
+    type GcTarget,
+    type OwedCleanupOutcome,
+    type OwedStoreCleanup,
+  } from '../hidden_gc'
   import { renamableTag, renameConflicts, renamedTag, renameTag } from '../tag_rename'
   import { numberClick, selectName, selectsAlready } from '../number_click'
   import { stepKeptTimes } from '../kept_times'
@@ -10661,6 +10674,7 @@
     void lease.done.then(() => {
       if (!hiddenAuthorityUsable()) return
       retryStoreCascades()
+      runOwedStoreCleanups().catch(console.error)
       if (hiddenCleanupPending) reportInvalidHiddenCandidates()
     })
     const settle = async ({ failed }: { failed: boolean }) => {
@@ -10700,24 +10714,65 @@
   }
 
 
+  // ONE serialized corpus turn per GC candidate acquisition (reviews 130-131 §2.1-2.2): shared by
+  // /_gc (preview + execution) and next-load owed store cleanups. the coordinated scanner supplies
+  // the bounded prefix, membership, point-read precedence, fail-closed indeterminate rows and
+  // admitted evidence — and the CANDIDATES are derived inside the turn, before the serialization
+  // boundary is released, with the scan queries bound to the captured principal
+  async function acquireGcCandidates(
+    principal: string,
+    live: () => boolean = () => !readonly && !anonymous && user?.uid === principal
+  ): Promise<{ candidates: GcTarget[]; scannedIds: Set<string> }> {
+    return hiddenCorpus.run(async run => {
+      if (!live()) throw new Error('principal changed or signed out')
+      if (!hiddenAuthorityUsable()) throw new Error('hidden-index authority is not usable')
+      const result = await scanHiddenDocuments(hiddenScanDeps(run, undefined, principal))
+      if (result.admittedIds.length)
+        throw new Error(`admitted deliveries own ${result.admittedIds.length} scanned id(s)`)
+      if (!live()) throw new Error('principal changed or signed out')
+      if (!hiddenAuthorityUsable()) throw new Error('hidden-index authority was lost during the scan')
+      return {
+        candidates: gcCandidates(
+          result.apply.map(row => ({ id: row.id, name: row.name })),
+          id => _exists(tempIdFromSavedId.get(id) ?? id)
+        ),
+        scannedIds: new Set(result.apply.map(row => row.id)),
+      }
+    })
+  }
+
   // deletes ONE hidden record iff its exact (id, name, owner-uid) hidden-store IDENTITY is
-  // still established: rereads and decrypts INSIDE the transaction; a changed name, a
-  // hidden->visible transition, unclassifiable plaintext, or a document no longer owned by the
-  // captured principal returns 'revalidated' (identity no longer established — a same-id
-  // same-name content replacement remains the exact target and is deleted). rejects on real
-  // failures — including a target that DISAPPEARED, since the rules deny reading a missing
-  // document, which the caller reports as a retryable failure. the principal check is the
-  // command's identity fence across transaction retries; the rules stay the authorization layer.
-  // used by /_gc and by deleteItem's store cascade (cascadeStoreDelete below; design §5)
-  async function gcDeleteExact(db, target: { id: string; name: string }, principal: string) {
+  // still established: rereads and decrypts INSIDE the transaction; a target that no longer exists
+  // returns 'gone' (since 2026-12-03 the rules answer a signed-in, unblocked user's read of a
+  // missing items document); a changed name, a hidden->visible transition, unclassifiable
+  // plaintext, or a document no longer owned by the captured principal returns 'revalidated'
+  // (identity no longer established — a same-id same-name content replacement remains the exact
+  // target and is deleted). with `requireOwnerAbsent` (the automatic path alone:
+  // runOwedStoreCleanups) the transaction also reads the owner's document, by the same rule, and
+  // returns 'owner-present' without deleting where it exists on the server.
+  // the principal check is the command's identity fence across transaction retries; the rules stay
+  // the authorization layer. used by /_gc, by deleteItem's store cascade (cascadeStoreDelete below;
+  // design §5) and by runOwedStoreCleanups
+  async function gcDeleteExact(
+    db,
+    target: { id: string; name: string },
+    principal: string,
+    { requireOwnerAbsent = false }: { requireOwnerAbsent?: boolean } = {}
+  ): Promise<'deleted' | 'gone' | 'revalidated' | 'owner-present'> {
     return runTransaction(db, async tx => {
       const ref = doc(db, 'items', target.id)
       const snap = await tx.get(ref)
-      if (!snap.exists()) return 'revalidated' // unreachable under current rules; fail-safe
+      if (!snap.exists()) return 'gone'
       if (snap.data().user !== principal) return 'revalidated'
       const item = await decryptItem(Object.assign(snap.data(), { id: target.id }))
       const c = classifyHiddenDocument(target.id, !!item.hidden, item.text)
       if (c.kind != 'hidden' || c.wrapper.name != target.name) return 'revalidated'
+      if (requireOwnerAbsent) {
+        const ownerId = target.name.match(/^global_store_(.+)$/)?.[1]
+        if (!ownerId) return 'revalidated'
+        const ownerSnap = await tx.get(doc(db, 'items', ownerId))
+        if (ownerSnap.exists()) return 'owner-present'
+      }
       tx.delete(ref)
       return 'deleted'
     })
@@ -10762,21 +10817,35 @@
   // says nothing on success; a deferral and a skip give their reason at debug, a failed
   // transaction warns (a refused OWNER delete never gets here: deleteItem logs its error only)
   const cascadingStores = new Map<string, string | null>() // name -> null, then the deleted record's id
-  let deferredCascades: { db: any; savedId: string; principal: string; tries: number; target: string }[] = []
+  let deferredCascades: {
+    db: any
+    savedId: string
+    principal: string
+    tries: number
+    target: string
+    note?: OwedStoreCleanup | null
+  }[] = []
   const CASCADE_RETRIES = 3
-  async function cascadeStoreDelete(db, savedId: string, principal: string, tries = 0, target?: string) {
+  async function cascadeStoreDelete(
+    db,
+    savedId: string,
+    principal: string,
+    tries = 0,
+    target?: string,
+    note?: OwedStoreCleanup | null
+  ) {
     const name = 'global_store_' + savedId
     const holder = canonicalHolders(hiddenIndex()).get(name)
-    if (!holder) return settleStoreCascade(name, false) // no record held under the name (most items have none)
+    if (!holder) return settleStoreCascade(name, false, note) // no record held under the name (most items have none)
     const left = (why: string) => {
       console.debug(`hidden store ${name} left for /_gc: ${why}`)
-      settleStoreCascade(name, true)
+      settleStoreCascade(name, true, note)
     }
     if (readonly || anonymous || !principal || user?.uid !== principal)
       return left('requires the signed-in owner that deleted the item')
     // its item is back, under the id this tab knows it by (a later try, and tooling; what this
     // does not see is said above): the store is no orphan
-    if (_exists(tempIdFromSavedId.get(savedId) ?? savedId)) return settleStoreCascade(name, false)
+    if (_exists(tempIdFromSavedId.get(savedId) ?? savedId)) return settleStoreCascade(name, false, note)
     if (hiddenPersistence.owes(name)) return left('this tab owes it a save')
     // a deferred run keeps to the record its first try saw (target), and only a settled one is deferred
     if (target && holder.id != target) return left(`another record holds the name (${holder.id}, not ${target})`)
@@ -10784,20 +10853,24 @@
     if (!hiddenAuthorityUsable()) {
       const unusable = 'hidden-index authority is not usable'
       if (tries >= CASCADE_RETRIES) return left(`${unusable}, still after ${tries} retries`)
-      deferredCascades.push({ db, savedId, principal, tries: tries + 1, target: holder.id })
+      deferredCascades.push({ db, savedId, principal, tries: tries + 1, target: holder.id, note })
       return console.debug(`hidden store ${name} deferred to the next authority grant: ${unusable}`)
     }
     try {
       const outcome = await gcDeleteExact(db, { id: holder.id, name }, principal)
-      if (outcome == 'deleted') cascadingStores.set(name, holder.id)
+      if (outcome == 'deleted') {
+        if (note) updateOwedStoreCleanups(() => localStorage, entries => removeOwedStoreCleanups(entries, [note]))
+        cascadingStores.set(name, holder.id)
+      } else if (outcome == 'gone') settleStoreCascade(name, false, note)
       else left(`the record ${holder.id} changed identity`)
     } catch (e) {
       console.warn(`hidden store ${name} (${holder.id}) left for /_gc: delete failed:`, e)
-      settleStoreCascade(name, true)
+      settleStoreCascade(name, true, note)
     }
   }
-  // a cascade's last word: its name can be reported again, and a store that stayed is reported now
-  function settleStoreCascade(name: string, left: boolean) {
+  // a cascade's last word: retire its device note, let its name be reported again, and report a store that stayed
+  function settleStoreCascade(name: string, left: boolean, note?: OwedStoreCleanup | null) {
+    if (note) updateOwedStoreCleanups(() => localStorage, entries => removeOwedStoreCleanups(entries, [note]))
     cascadingStores.delete(name)
     if (left) requestHiddenCleanup()
   }
@@ -10805,8 +10878,121 @@
   function retryStoreCascades() {
     const deferred = deferredCascades
     deferredCascades = []
-    for (const { db, savedId, principal, tries, target } of deferred)
-      cascadeStoreDelete(db, savedId, principal, tries, target).catch(console.error)
+    for (const { db, savedId, principal, tries, target, note } of deferred)
+      cascadeStoreDelete(db, savedId, principal, tries, target, note).catch(console.error)
+  }
+
+  // THE CLEANUPS A WINDOW STILL OWED WHEN IT WENT (section 8 of notes/design/mind_page_hidden_gc.md in
+  // the vault repo; the owner, 2026-12-05: "i also still occasionally get hidden item warnings which go
+  // away with /_gc"). deleteItem notes on the device, BEFORE it issues the owner delete, a settled
+  // store record that this tab does not owe a save to; the cascade retires that note at every last
+  // word (deleted, left, or refused owner delete), so a note stays only while a cascade is deferred or
+  // its window went away. the next load reads its user's notes once (initialize), keeps the startup
+  // warning of those exact (id, name) pairs pending (and leaves those exact pairs out of the live
+  // reporter while their verdict is pending; on an offline cached load that never grants authority,
+  // the startup warning stays pending for the session), and at its first usable authority awaits
+  // waitForPendingWrites outside the serialized turn (a locally deleted item has already left the
+  // query result, so hasPendingWrites can be false before the old window's delete reaches the server),
+  // then runs /_gc's own acquisition ONCE, intersected with the notes. immediately before launching any
+  // transaction it re-reads the signed-in user's notes once from the device and acts only on entries
+  // whose exact (user, name, id) still stand in both copies (a note another window withdrew starts no
+  // transaction, writes nothing to the note, and releases its held-back warning). each remaining target
+  // is deleted through gcDeleteExact with requireOwnerAbsent. one verdict per entry
+  // (owedCleanupVerdict): deleted or gone retires the note and clears hiddenItemsInvalid quietly; a
+  // surviving non-candidate (duplicate), withdrawn, or revalidated record releases its held-back
+  // startup warning (retiring the note except when already withdrawn); owner-present retires the note
+  // quietly; scan or transaction failure keeps the note for the next load and warns that cleanup is
+  // unconfirmed. nothing here touches a record that has no note of this user's
+  const STARTUP_HIDDEN_WARNINGS = {
+    duplicate: 'found invalid hidden item under duplicate name',
+    anonymous: 'found invalid hidden item on anonymous account',
+    orphaned: 'found invalid hidden global_store_* item associated with missing/deleted item',
+    malformed: 'found malformed hidden item (unparseable; quarantined, not deleted)',
+  }
+  let owedStoreCleanups: OwedStoreCleanup[] = [] // awaiting their verdict in this load (initialize -> settled)
+  let owedStoreCleanupsStarted = false // run once per load, at the first usable authority grant
+  async function runOwedStoreCleanups() {
+    if (owedStoreCleanupsStarted || !owedStoreCleanups.length || readonly || anonymous || fixed || !user?.uid) return
+    owedStoreCleanupsStarted = true
+    const owed = owedStoreCleanups
+    const principal = user.uid
+    const live = () => !readonly && !anonymous && !fixed && user?.uid === principal
+    const db = getFirestore(firebase)
+    const settled: OwedStoreCleanup[] = [] // their notes leave the device
+    const clearInvalidIds = new Set<string>()
+    let reportLive = false
+    const applyVerdict = (entry: OwedStoreCleanup, outcome: OwedCleanupOutcome, why: string, error?: unknown) => {
+      const verdict = owedCleanupVerdict(outcome)
+      if (verdict.clearInvalid) {
+        clearInvalidIds.add(entry.id)
+        if (hiddenItems.has(entry.id)) cascadingStores.set(entry.name, entry.id)
+      }
+      if (verdict.retireNote && (verdict.clearInvalid || !cascadingStores.has(entry.name))) settled.push(entry)
+      if (verdict.warn == 'unconfirmed') {
+        console.warn(`owed cleanup of hidden store ${entry.name} (${entry.id}) is unconfirmed (${why}):`, error)
+        return
+      }
+      console.debug(`owed cleanup of hidden store ${entry.name} (${entry.id}): ${why}`)
+      if (verdict.warn != 'orphan') return
+      if (hiddenItems.has(entry.id)) {
+        reportLive = true
+        return
+      }
+      const owner = entry.name.replace(/^global_store_/, '')
+      if (_exists(tempIdFromSavedId.get(owner) ?? owner)) return
+      const invalid = (hiddenItemsInvalid ?? []).find(
+        e => e.reason == 'orphaned' && e.wrapper.id === entry.id && e.wrapper.name === entry.name
+      )
+      if (invalid) console.warn(STARTUP_HIDDEN_WARNINGS.orphaned, invalid.wrapper.name, invalid.wrapper.id, invalid.wrapper)
+    }
+    try {
+      let candidates: GcTarget[]
+      let scannedIds: Set<string>
+      try {
+        await waitForPendingWrites(db)
+        ;({ candidates, scannedIds } = await acquireGcCandidates(principal, live))
+      } catch (e) {
+        for (const entry of owed) applyVerdict(entry, { kind: 'scan-failed' }, 'no conclusive corpus', e)
+        return
+      }
+      const targets = gcIntersect(owed, candidates)
+      // re-read the signed-in user's notes ONCE immediately before launching any transaction:
+      // another window whose cascade settled and left the store for /_gc may have withdrawn the
+      // note while this load waited at waitForPendingWrites or in its scan
+      const fresh = targets.length
+        ? owedStoreCleanupsForUser(readOwedStoreCleanups(() => localStorage), principal)
+        : []
+      await Promise.all(
+        owed.map(async entry => {
+          if (!targets.some(t => t.id === entry.id && t.name === entry.name)) {
+            const presentOnServer = scannedIds.has(entry.id)
+            return applyVerdict(
+              entry,
+              { kind: 'not-candidate', presentOnServer },
+              presentOnServer ? 'no candidate, left to /_gc' : 'already gone'
+            )
+          }
+          if (!fresh.some(f => f.id === entry.id && f.name === entry.name && f.user === entry.user))
+            return applyVerdict(entry, { kind: 'withdrawn' }, 'withdrawn before delete')
+          try {
+            const result = await gcDeleteExact(db, entry, principal, { requireOwnerAbsent: true })
+            applyVerdict(entry, { kind: 'tx', result }, result == 'revalidated' ? 'revalidated, left to /_gc' : result)
+          } catch (e) {
+            applyVerdict(entry, { kind: 'tx-failed' }, 'delete failed', e)
+          }
+        })
+      )
+      if (clearInvalidIds.size)
+        hiddenItemsInvalid = (hiddenItemsInvalid ?? []).filter(e => !clearInvalidIds.has(e.wrapper.id))
+      if (settled.length)
+        updateOwedStoreCleanups(
+          () => localStorage,
+          entries => removeOwedStoreCleanups(entries, settled)
+        )
+    } finally {
+      owedStoreCleanups = []
+      if (reportLive) requestHiddenCleanup()
+    }
   }
 
   // recomputes and REPORTS invalid hidden records from CURRENT state — runs INSIDE the
@@ -10864,10 +11050,14 @@
     quarantineNonCanonical(hiddenIndex(), invalid)
     // a store whose cascade is in flight in this tab is left out of the report: it goes with its
     // item, or the cascade's last word requests this report again (see cascadingStores). so is
-    // the exact record a cascade deleted, until its removal has come in and it is forgotten here
+    // the exact record a cascade deleted, until its removal has come in and it is forgotten here,
+    // and any exact (id, name) pair awaiting its owed-cleanup verdict in this load (a different id
+    // under the same name is still reported as today)
     for (const [name, id] of cascadingStores) if (id && !hiddenItems.has(id)) cascadingStores.delete(name)
     const reported = invalid.filter(({ wrapper, reason }) => {
-      const cascade = reason == 'orphaned' ? cascadingStores.get(wrapper.name) : undefined
+      if (reason != 'orphaned') return true
+      if (owedStoreCleanups.some(e => e.id === wrapper.id && e.name === wrapper.name)) return false
+      const cascade = cascadingStores.get(wrapper.name)
       return cascade !== null && cascade !== wrapper.id
     })
     if (reported.length)
@@ -10999,21 +11189,21 @@
     hiddenItemsByName = new Map()
     hiddenQuarantined = new Set<string>()
     hiddenItemsInvalid = []
+    // the cleanups that an earlier page on this device still owed (see runOwedStoreCleanups): read
+    // once, here, so that the startup warning of exactly those records waits for their verdict
+    owedStoreCleanups =
+      readonly || anonymous || fixed || !user?.uid ? [] : owedStoreCleanupsForUser(readOwedStoreCleanups(() => localStorage), user.uid)
+    owedStoreCleanupsStarted = false
     // index transitions are extracted and table-tested (see buildHiddenIndex in src/hidden.ts):
     // ascending-id order resolves duplicate names to the minimum id, and orphan classification
     // is skipped on fixed pages, which load only the shared subset of the account's items
-    const warnings = {
-      duplicate: 'found invalid hidden item under duplicate name',
-      anonymous: 'found invalid hidden item on anonymous account',
-      orphaned: 'found invalid hidden global_store_* item associated with missing/deleted item',
-      malformed: 'found malformed hidden item (unparseable; quarantined, not deleted)',
-    }
     for (const entry of buildHiddenIndex(
       hiddenIndex(),
       items.filter(item => item.hidden),
       { anonymous, checkOrphans: !fixed, existingIds: existing_ids }
     )) {
-      console.warn(warnings[entry.reason], entry.wrapper.name, entry.wrapper.id, entry.wrapper)
+      const owed = entry.reason == 'orphaned' && owedStoreCleanups.some(e => e.id === entry.wrapper.id && e.name === entry.wrapper.name)
+      if (!owed) console.warn(STARTUP_HIDDEN_WARNINGS[entry.reason], entry.wrapper.name, entry.wrapper.id, entry.wrapper)
       hiddenItemsInvalid.push(entry) // { wrapper, reason } — deletion is gated on authority below
     }
     items = items.filter(item => !item.hidden)

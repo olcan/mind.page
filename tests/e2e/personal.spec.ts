@@ -3,6 +3,7 @@ import http from 'http'
 import { expect, test, type Page } from '@playwright/test'
 import { FieldValue } from 'firebase-admin/firestore'
 import { isolateEmulatorWebChannelPosts, type WebChannelTransport } from './emulator_webchannel.js'
+import { OWED_STORE_CLEANUPS_KEY, parseOwedStoreCleanups } from '../../src/hidden_gc.js'
 import { ALICE, customToken, firestore, loadUser, secretFor, waitForApp, lanePort, laneProjectId } from './helpers.js'
 import { isPermissionError } from './permission_lines.js'
 // @ts-expect-error host.js is plain js shared with the node server, without a declaration file
@@ -56,19 +57,28 @@ async function findStoreDoc(name: string) {
   return (await findStore(name))?.id ?? null
 }
 
-// the account's hidden document holding a store NAME together with its decrypted state, or null
-async function findStore(name: string): Promise<{ id: string; item: any } | null> {
+// all hidden documents of ALICE holding a store NAME together with their decrypted state
+async function findStores(name: string): Promise<{ id: string; item: any }[]> {
   const { decryptWithSecret } = await import('../../src/crypto.js')
   const snap = await firestore().collection('items').where('user', '==', ALICE.uid).where('hidden', '==', true).get()
+  const found: { id: string; item: any }[] = []
   for (const doc of snap.docs) {
     try {
       const plain = JSON.parse(await decryptWithSecret(doc.data().cipher, secretFor(ALICE, PHRASE)))
       const wrapper = JSON.parse(plain.text)
-      if (wrapper.name == name) return { id: doc.id, item: wrapper.item }
+      if (wrapper.name == name) found.push({ id: doc.id, item: wrapper.item })
     } catch {} // an unrelated corrupt or foreign-keyed record: not ours to identify
   }
-  return null
+  return found
 }
+
+// the account's hidden document holding a store NAME together with its decrypted state, or null
+async function findStore(name: string): Promise<{ id: string; item: any } | null> {
+  return (await findStores(name))[0] ?? null
+}
+
+const readOwedNote = async (page: Page) =>
+  parseOwedStoreCleanups(await page.evaluate(key => localStorage.getItem(key), OWED_STORE_CLEANUPS_KEY))
 
 test('first sign-in copies the welcome item and sets up a secret phrase that encrypts items', async ({ page }) => {
   await loadUser(page, ALICE)
@@ -1985,6 +1995,18 @@ test('an item deleted in this tab takes its store with it, with no warning of th
         { timeout: 30_000 }
       )
       .toEqual([stores[OWED], 1])
+    // the owed-save cascade leaves no device note, so a later reload keeps that exact record and
+    // its saved payload untouched on the server
+    const noteAfterOwed = await readOwedNote(page)
+    await page.reload()
+    await waitForApp(page)
+    await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+    markers.push(await takenIn([page], '#e2e_cascade_owed_reloaded'))
+    expect(await findStore(name(OWED)), 'owed store and saved payload survive a reload').toEqual({
+      id: stores[OWED],
+      item: { _e2e: 1, _owed: 1 },
+    })
+    expect(noteAfterOwed, 'refused-delete and owed-save cascades leave no cleanup note').toEqual([])
 
     // (5) UNUSABLE AUTHORITY ONLY DELAYS THE CASCADE, AND A DELAYED ONE KEEPS TO THE RECORD IT
     // SAW: an undecryptable hidden change blocks the gate (as in the corrupt-change row above)
@@ -2185,6 +2207,712 @@ test('a second tab of the profile that deletes an item takes its store with it t
   } finally {
     await twin.close()
     for (const id of [marker, owner, store]) if (id) await firestore().collection('items').doc(id).delete().catch(() => {})
+  }
+})
+
+// Shared setup for the next-load owed-store-cleanup rows: creates an item with a settled store,
+// holds its store transaction's documents:commit POST so it cannot commit before reload, deletes
+// the item in-page, and waits until the owner is gone on the server while the store commit is held.
+async function deleteWithHeldStoreCommit(page: Page, label: string, payload: unknown = 1) {
+  await withSecret(page)
+  await loadUser(page, ALICE)
+  await waitForApp(page)
+  await isolateEmulatorWebChannelPosts(page)
+  await page.evaluate(key => localStorage.removeItem(key), OWED_STORE_CLEANUPS_KEY)
+  const authority = () => page.evaluate(() => (window as any).__hiddenAuthoritative)
+  const exists = async (id: string) => (await firestore().collection('items').doc(id).get()).exists
+  await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+
+  let ownerId: string | null = null
+  let storeId: string | null = null
+  let heldCommit = false
+  let armed = true
+  const abortFns: (() => void)[] = []
+  const abortHeld = () => {
+    while (abortFns.length) abortFns.shift()!()
+  }
+  const holdCommit = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    const req = route.request()
+    const body = req.postData() ?? ''
+    if (armed && storeId && req.method() == 'POST' && body.includes(storeId)) {
+      armed = false
+      heldCommit = true
+      await new Promise<void>(resolve =>
+        abortFns.push(() => {
+          void route.abort().catch(() => {}).finally(resolve)
+        })
+      )
+      return
+    }
+    await route.continue().catch(() => {})
+  }
+
+  try {
+    await page.evaluate(l => void window._create(`${l} owed cleanup owner`), label)
+    await expect.poll(async () => (ownerId = await savedId(page, label)), { timeout: 30_000 }).toBeTruthy()
+    await page.evaluate(([l, v]) => void (window._item(l as string)!.global_store._e2e = v), [label, payload])
+    await expect
+      .poll(async () => (storeId = await findStoreDoc(`global_store_${ownerId}`)), { timeout: 30_000 })
+      .not.toBeNull()
+    await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+    // the PAGE must hold the record settled and owe it no save before the delete, or deleteItem writes
+    // no note: the server can hold the record before the page has taken its own acknowledgment in
+    await expect
+      .poll(() => page.evaluate(n => (window as any).__hiddenSettled(n), `global_store_${ownerId}`), {
+        message: 'the page holds the store settled, with no save owed',
+        timeout: 30_000,
+      })
+      .toBe(true)
+    const ownerDoc = (await firestore().collection('items').doc(ownerId!).get()).data()!
+
+    await page.route(/\/documents:commit/, holdCommit)
+    expect(await page.evaluate(l => window._item(l)!.delete(false), label)).toBe(true)
+    await expect.poll(() => heldCommit, { message: 'store transaction commit held', timeout: 30_000 }).toBe(true)
+    expect(await exists(ownerId!), 'owner confirmed deleted on server before reload').toBe(false)
+    expect(await exists(storeId!), 'store still on server while commit is held').toBe(true)
+    const noteBeforeReload = await readOwedNote(page)
+    await page.unroute(/\/documents:commit/, holdCommit)
+    return { ownerId: ownerId!, storeId: storeId!, ownerDoc, noteBeforeReload, abortHeld, authority, exists }
+  } catch (e) {
+    abortHeld()
+    await page.unroute(/\/documents:commit/, holdCommit).catch(() => {})
+    for (const id of [ownerId, storeId]) if (id) await firestore().collection('items').doc(id).delete().catch(() => {})
+    throw e
+  }
+}
+
+test('owed store cleanup: next load deletes a noted store quietly while keeping an unnoted orphan and another user entry intact', async ({
+  page,
+}) => {
+  // exercises selection and preservation while a real deletion runs: one noted store of ALICE goes
+  // quietly, while an unnoted orphan and an orphan named only under another user's note both keep
+  // their server payloads and are reported as today, and the other user's note survives untouched
+  const { ownerId, storeId, noteBeforeReload, abortHeld, authority, exists } = await deleteWithHeldStoreCommit(
+    page,
+    '#e2e_owed_1',
+    'owed'
+  )
+  const unnotedOwner = 'e2e_owed_unnoted_missing'
+  const foreignOwner = 'e2e_owed_foreign_missing'
+  let unnotedStore: string | null = null
+  let foreignStore: string | null = null
+  let marker: string | null = null
+  const lines: { type: string; text: string }[] = []
+  try {
+    const { encryptWithSecret } = await import('../../src/crypto.js')
+    const seedOrphanStore = async (owner: string, payload: string) => {
+      const envelope = JSON.stringify({
+        hidden: true,
+        attr: null,
+        text: JSON.stringify({ name: `global_store_${owner}`, item: { _e2e: payload } }),
+      })
+      const ref = firestore().collection('items').doc()
+      await ref.set({
+        user: ALICE.uid,
+        time: Date.now(),
+        hidden: true,
+        attr: null,
+        text: null,
+        cipher: await encryptWithSecret(envelope, secretFor(ALICE, PHRASE)),
+      })
+      return ref.id
+    }
+    unnotedStore = await seedOrphanStore(unnotedOwner, 'unnoted')
+    foreignStore = await seedOrphanStore(foreignOwner, 'foreign')
+    const aliceEntry = { name: `global_store_${ownerId}`, id: storeId, user: ALICE.uid }
+    const foreignEntry = { name: `global_store_${foreignOwner}`, id: foreignStore, user: 'other_user_e2e' }
+    await page.evaluate(
+      ([key, extra]) => {
+        const cur = JSON.parse(localStorage.getItem(key as string) ?? '[]')
+        localStorage.setItem(key as string, JSON.stringify([...cur, extra]))
+      },
+      [OWED_STORE_CLEANUPS_KEY, foreignEntry]
+    )
+    page.on('console', m => void lines.push({ type: m.type(), text: m.text() }))
+    page.once('framenavigated', abortHeld)
+    await page.reload()
+    await waitForApp(page)
+    await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+    await expect
+      .poll(() => exists(storeId), { message: 'noted store gone on server after next load', timeout: 15_000 })
+      .toBe(false)
+    expect(noteBeforeReload, 'owed cleanup note recorded before reload').toEqual([aliceEntry])
+    await expect
+      .poll(() => readOwedNote(page), { message: 'Alice entry retired while other user entry survives', timeout: 15_000 })
+      .toEqual([foreignEntry])
+    marker = await takenIn([page], '#e2e_owed_1_seen')
+    expect(await findStore(`global_store_${unnotedOwner}`), 'unnoted orphan payload survives on server').toEqual({
+      id: unnotedStore,
+      item: { _e2e: 'unnoted' },
+    })
+    expect(await findStore(`global_store_${foreignOwner}`), 'other-user-noted orphan payload survives on server').toEqual({
+      id: foreignStore,
+      item: { _e2e: 'foreign' },
+    })
+    const warnsFor = (owner: string, id: string) =>
+      lines.some(l => l.type == 'warning' && l.text.includes(`global_store_${owner}`) && l.text.includes(id))
+    expect(warnsFor(unnotedOwner, unnotedStore), 'unnoted orphan reported by warning').toBe(true)
+    expect(warnsFor(foreignOwner, foreignStore), 'other-user-noted orphan reported by warning').toBe(true)
+    expect(
+      lines
+        .filter(
+          l =>
+            ['warning', 'error'].includes(l.type) &&
+            (l.text.includes(storeId) || l.text.includes(`global_store_${ownerId}`))
+        )
+        .map(l => l.text),
+      'next load printed no warning naming the cleaned store'
+    ).toEqual([])
+  } finally {
+    abortHeld()
+    await page.evaluate(key => localStorage.removeItem(key), OWED_STORE_CLEANUPS_KEY).catch(() => {})
+    for (const id of [marker, ownerId, storeId, unnotedStore, foreignStore])
+      if (id) await firestore().collection('items').doc(id).delete().catch(() => {})
+  }
+})
+
+test('owed store cleanup: waits for a replayed owner deletion held across the first grant before deleting the store quietly', async ({
+  page,
+}) => {
+  // a locally deleted item leaves the query result, so the next load's first snapshot can grant
+  // authority (fromCache=false, hasPendingWrites=false) BEFORE the old window's replayed delete
+  // reaches the server; runOwedStoreCleanups awaits waitForPendingWrites before acquiring
+  await withSecret(page)
+  await loadUser(page, ALICE)
+  await waitForApp(page)
+  await isolateEmulatorWebChannelPosts(page)
+  await page.evaluate(key => localStorage.removeItem(key), OWED_STORE_CLEANUPS_KEY)
+  const authority = () => page.evaluate(() => (window as any).__hiddenAuthoritative)
+  const exists = async (id: string) => (await firestore().collection('items').doc(id).get()).exists
+  await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+
+  let ownerId: string | null = null
+  let storeId: string | null = null
+  const markers: string[] = []
+  let phase: 'before-reload' | 'after-reload' | 'released' = 'before-reload'
+  let oldDeleteHeld = false
+  let replayedDeleteHeld = false
+  const abortOld: (() => void)[] = []
+  let releaseReplay!: () => void
+  const replayGate = new Promise<void>(resolve => (releaseReplay = resolve))
+  const writeChannelPattern = /\/google\.firestore\.v1\.Firestore\/Write\/channel(?:\?|$)/
+  const holdDeleteWrite = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    const req = route.request()
+    if (req.method() == 'POST' && ownerId && phase != 'released') {
+      let body = req.postData() ?? ''
+      try {
+        body = decodeURIComponent(body)
+      } catch {}
+      if (new RegExp(`"delete"\\s*:\\s*"[^"]*/documents/items/${ownerId}"`).test(body)) {
+        if (phase == 'before-reload') {
+          oldDeleteHeld = true
+          await new Promise<void>(resolve =>
+            abortOld.push(() => {
+              void route.abort().catch(() => {}).finally(resolve)
+            })
+          )
+          return
+        }
+        replayedDeleteHeld = true
+        await replayGate
+      }
+    }
+    await route.fallback().catch(() => {})
+  }
+  const lines: { type: string; text: string }[] = []
+  try {
+    await page.evaluate(() => void window._create('#e2e_owed_replay replayed delete owner'))
+    await expect.poll(async () => (ownerId = await savedId(page, '#e2e_owed_replay')), { timeout: 30_000 }).toBeTruthy()
+    await page.evaluate(() => void (window._item('#e2e_owed_replay')!.global_store._e2e = 'replay'))
+    await expect
+      .poll(async () => (storeId = await findStoreDoc(`global_store_${ownerId}`)), { timeout: 30_000 })
+      .not.toBeNull()
+    await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+    const entry = { name: `global_store_${ownerId}`, id: storeId!, user: ALICE.uid }
+
+    await page.route(writeChannelPattern, holdDeleteWrite)
+    // the PAGE must hold the record settled and owe it no save before the delete, or deleteItem writes
+    // no note: the server can hold the record before the page has taken its own acknowledgment in
+    await expect
+      .poll(() => page.evaluate(n => (window as any).__hiddenSettled(n), `global_store_${ownerId}`), {
+        message: 'the page holds the store settled, with no save owed',
+        timeout: 30_000,
+      })
+      .toBe(true)
+    expect(await page.evaluate(() => window._item('#e2e_owed_replay')!.delete(false))).toBe(true)
+    await expect.poll(() => oldDeleteHeld, { message: 'initial owner delete held', timeout: 30_000 }).toBe(true)
+    expect(await exists(ownerId!), 'owner still on server before reload').toBe(true)
+    expect(await readOwedNote(page), 'owed cleanup note written before reload').toEqual([entry])
+
+    page.on('console', m => void lines.push({ type: m.type(), text: m.text() }))
+    page.once('framenavigated', () => {
+      phase = 'after-reload'
+      while (abortOld.length) abortOld.shift()!()
+    })
+    await page.reload()
+    await waitForApp(page)
+    await expect.poll(authority, { message: 'first grant arrives while replayed delete is held', timeout: 30_000 }).toBe(true)
+    await expect.poll(() => replayedDeleteHeld, { message: 'replayed owner delete held at network', timeout: 30_000 }).toBe(true)
+    // reads still pass: a server-written marker reaches the tab while the replayed write is held
+    markers.push(await takenIn([page], '#e2e_owed_replay_held'))
+    expect(await exists(ownerId!), 'owner still on server while replayed delete is held').toBe(true)
+    expect(await findStore(`global_store_${ownerId}`), 'store payload untouched while write is held').toEqual({
+      id: storeId,
+      item: { _e2e: 'replay' },
+    })
+    expect(await readOwedNote(page), 'note stays while replayed delete is held').toEqual([entry])
+
+    // release the replayed write: owner delete commits, waitForPendingWrites resolves, store and note go quietly
+    phase = 'released'
+    releaseReplay()
+    await page.unroute(writeChannelPattern, holdDeleteWrite)
+    await expect.poll(() => exists(ownerId!), { message: 'owner gone after write released', timeout: 30_000 }).toBe(false)
+    await expect.poll(() => exists(storeId!), { message: 'store gone after write released', timeout: 30_000 }).toBe(false)
+    await expect.poll(() => readOwedNote(page), { message: 'note emptied after store deleted', timeout: 15_000 }).toEqual([])
+    markers.push(await takenIn([page], '#e2e_owed_replay_done'))
+    expect(
+      lines
+        .filter(
+          l =>
+            ['warning', 'error'].includes(l.type) &&
+            (l.text.includes(storeId!) || l.text.includes(`global_store_${ownerId}`))
+        )
+        .map(l => l.text),
+      'load printed no warning naming the store'
+    ).toEqual([])
+  } finally {
+    phase = 'released'
+    releaseReplay()
+    while (abortOld.length) abortOld.shift()!()
+    await page.unroute(writeChannelPattern, holdDeleteWrite).catch(() => {})
+    await page.evaluate(key => localStorage.removeItem(key), OWED_STORE_CLEANUPS_KEY).catch(() => {})
+    for (const id of [...markers, ownerId, storeId]) if (id) await firestore().collection('items').doc(id).delete().catch(() => {})
+  }
+})
+
+test('owed store cleanup: a note withdrawn while recovery waits sends no store delete, keeps the store and payload, and warns', async ({
+  page,
+}) => {
+  // two-window withdrawal: recovery pauses at waitForPendingWrites while a write is held, and
+  // another window's cascade leaves the store for /_gc and retires the note; once the write is
+  // released, the fresh pre-transaction read sees the note withdrawn, sends no request deleting
+  // the store, preserves the store and its payload, prints the held-back orphan warning, and
+  // leaves the note empty
+  await withSecret(page)
+  await loadUser(page, ALICE)
+  await waitForApp(page)
+  await isolateEmulatorWebChannelPosts(page)
+  await page.evaluate(key => localStorage.removeItem(key), OWED_STORE_CLEANUPS_KEY)
+  const authority = () => page.evaluate(() => (window as any).__hiddenAuthoritative)
+  const exists = async (id: string) => (await firestore().collection('items').doc(id).get()).exists
+  await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+
+  let ownerId: string | null = null
+  let storeId: string | null = null
+  const markers: string[] = []
+  let phase: 'before-reload' | 'after-reload' | 'released' = 'before-reload'
+  let oldDeleteHeld = false
+  let replayedDeleteHeld = false
+  const abortOld: (() => void)[] = []
+  let releaseReplay!: () => void
+  const replayGate = new Promise<void>(resolve => (releaseReplay = resolve))
+  const writeChannelPattern = /\/google\.firestore\.v1\.Firestore\/Write\/channel(?:\?|$)/
+  const holdDeleteWrite = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    const req = route.request()
+    if (req.method() == 'POST' && ownerId && phase != 'released') {
+      let body = req.postData() ?? ''
+      try {
+        body = decodeURIComponent(body)
+      } catch {}
+      if (new RegExp(`"delete"\\s*:\\s*"[^"]*/documents/items/${ownerId}"`).test(body)) {
+        if (phase == 'before-reload') {
+          oldDeleteHeld = true
+          await new Promise<void>(resolve =>
+            abortOld.push(() => {
+              void route.abort().catch(() => {}).finally(resolve)
+            })
+          )
+          return
+        }
+        replayedDeleteHeld = true
+        await replayGate
+      }
+    }
+    await route.fallback().catch(() => {})
+  }
+  const storeDeleteRequests: string[] = []
+  const trackStoreDeletes = (req: { method(): string; url(): string; postData(): string | null }) => {
+    if (phase == 'before-reload' || req.method() != 'POST' || !storeId) return
+    let body = req.postData() ?? ''
+    try {
+      body = decodeURIComponent(body)
+    } catch {}
+    if (new RegExp(`"delete"\\s*:\\s*"[^"]*/documents/items/${storeId}"`).test(body))
+      storeDeleteRequests.push(`${req.method()} ${req.url()}`)
+  }
+  const lines: { type: string; text: string }[] = []
+  try {
+    await page.evaluate(() => void window._create('#e2e_owed_withdrawn withdrawn note owner'))
+    await expect.poll(async () => (ownerId = await savedId(page, '#e2e_owed_withdrawn')), { timeout: 30_000 }).toBeTruthy()
+    await page.evaluate(() => void (window._item('#e2e_owed_withdrawn')!.global_store._e2e = 'withdrawn'))
+    await expect
+      .poll(async () => (storeId = await findStoreDoc(`global_store_${ownerId}`)), { timeout: 30_000 })
+      .not.toBeNull()
+    await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+    const entry = { name: `global_store_${ownerId}`, id: storeId!, user: ALICE.uid }
+
+    await page.route(writeChannelPattern, holdDeleteWrite)
+    await expect
+      .poll(() => page.evaluate(n => (window as any).__hiddenSettled(n), `global_store_${ownerId}`), {
+        message: 'the page holds the store settled, with no save owed',
+        timeout: 30_000,
+      })
+      .toBe(true)
+    expect(await page.evaluate(() => window._item('#e2e_owed_withdrawn')!.delete(false))).toBe(true)
+    await expect.poll(() => oldDeleteHeld, { message: 'initial owner delete held', timeout: 30_000 }).toBe(true)
+    expect(await readOwedNote(page), 'owed cleanup note written before reload').toEqual([entry])
+
+    page.on('console', m => void lines.push({ type: m.type(), text: m.text() }))
+    page.on('request', trackStoreDeletes)
+    page.once('framenavigated', () => {
+      phase = 'after-reload'
+      while (abortOld.length) abortOld.shift()!()
+    })
+    await page.reload()
+    await waitForApp(page)
+    await expect.poll(authority, { message: 'first grant arrives while replayed delete is held', timeout: 30_000 }).toBe(true)
+    await expect.poll(() => replayedDeleteHeld, { message: 'replayed owner delete held at network', timeout: 30_000 }).toBe(true)
+    markers.push(await takenIn([page], '#e2e_owed_withdrawn_held'))
+
+    // withdraw the note while recovery is waiting at waitForPendingWrites (standing in for the
+    // other window whose cascade retired the note and left the store for /_gc)
+    await page.evaluate(key => localStorage.removeItem(key), OWED_STORE_CLEANUPS_KEY)
+    expect(await readOwedNote(page), 'note withdrawn while recovery waits').toEqual([])
+
+    phase = 'released'
+    releaseReplay()
+    await page.unroute(writeChannelPattern, holdDeleteWrite)
+    await expect.poll(() => exists(ownerId!), { message: 'owner gone after write released', timeout: 30_000 }).toBe(false)
+    await expect
+      .poll(
+        () =>
+          lines.some(
+            l =>
+              l.text.includes('owed cleanup of hidden store') &&
+              l.text.includes(`global_store_${ownerId}`) &&
+              l.text.includes(storeId!)
+          ),
+        { message: 'recovery reached its verdict on the withdrawn record', timeout: 30_000 }
+      )
+      .toBe(true)
+    await page.evaluate(() => {})
+    markers.push(await takenIn([page], '#e2e_owed_withdrawn_done'))
+
+    expect(await findStore(`global_store_${ownerId}`), 'withdrawn store and payload survive on server').toEqual({
+      id: storeId,
+      item: { _e2e: 'withdrawn' },
+    })
+    expect(storeDeleteRequests, 'no request deleting the store was sent').toEqual([])
+    expect(
+      lines.some(l => l.type == 'warning' && l.text.includes(`global_store_${ownerId}`) && l.text.includes(storeId!)),
+      'held-back orphan warning printed once note was withdrawn'
+    ).toBe(true)
+    expect(await readOwedNote(page), 'note stays empty').toEqual([])
+  } finally {
+    phase = 'released'
+    releaseReplay()
+    while (abortOld.length) abortOld.shift()!()
+    page.off('request', trackStoreDeletes)
+    await page.unroute(writeChannelPattern, holdDeleteWrite).catch(() => {})
+    await page.evaluate(key => localStorage.removeItem(key), OWED_STORE_CLEANUPS_KEY).catch(() => {})
+    for (const id of [...markers, ownerId, storeId]) if (id) await firestore().collection('items').doc(id).delete().catch(() => {})
+  }
+})
+
+test('owed store cleanup: two pages taking the same note leave the store gone and the second prints no warning naming it', async ({
+  page,
+}) => {
+  // two tabs of the profile pick up the same owed note; the second tab scans while the store is
+  // still present and pauses before its transaction read (documents:batchGet); the first tab
+  // reloads and deletes the store; when the second tab's transaction read proceeds, gcDeleteExact
+  // returns 'gone' and the second tab retires quietly without printing a stale orphan warning
+  const { ownerId, storeId, abortHeld, authority, exists } = await deleteWithHeldStoreCommit(page, '#e2e_owed_two', 'two')
+  const twin = await page.context().newPage()
+  await isolateEmulatorWebChannelPosts(twin)
+  const pageLines: { type: string; text: string }[] = []
+  const twinLines: { type: string; text: string }[] = []
+  twin.on('console', m => void twinLines.push({ type: m.type(), text: m.text() }))
+  let twinReadHeld = false
+  let twinArmed = true
+  let releaseTwinRead!: () => void
+  const twinReadGate = new Promise<void>(resolve => (releaseTwinRead = resolve))
+  const holdTwinRead = async (route: Parameters<Parameters<typeof twin.route>[1]>[0]) => {
+    const req = route.request()
+    const body = req.postData() ?? ''
+    if (twinArmed && req.method() == 'POST' && body.includes(storeId)) {
+      twinArmed = false
+      twinReadHeld = true
+      await twinReadGate
+    }
+    await route.continue().catch(() => {})
+  }
+  let marker: string | null = null
+  try {
+    await twin.route(/\/documents:batchGet/, holdTwinRead)
+    await twin.goto('/')
+    await waitForApp(twin)
+    await expect
+      .poll(() => twinReadHeld, { message: 'second page reached gcDeleteExact transaction read after scan', timeout: 30_000 })
+      .toBe(true)
+
+    // now the first page reloads, picks up the same note, and deletes the store on the server
+    page.on('console', m => void pageLines.push({ type: m.type(), text: m.text() }))
+    page.once('framenavigated', abortHeld)
+    await page.reload()
+    await waitForApp(page)
+    await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+    await expect.poll(() => exists(storeId), { message: 'first page deleted the store', timeout: 15_000 }).toBe(false)
+    await expect.poll(() => readOwedNote(page), { message: 'note emptied by first page', timeout: 15_000 }).toEqual([])
+
+    // release the second page's transaction read and wait for its own verdict on the exact record
+    // before checking its console: store is now gone, so it must retire quietly with no warning
+    releaseTwinRead()
+    await twin.unroute(/\/documents:batchGet/, holdTwinRead)
+    await expect
+      .poll(
+        () =>
+          twinLines.some(
+            l =>
+              l.text.includes('owed cleanup of hidden store') &&
+              l.text.includes(`global_store_${ownerId}`) &&
+              l.text.includes(storeId)
+          ),
+        { message: 'second page reached its verdict on the exact record', timeout: 30_000 }
+      )
+      .toBe(true)
+    await twin.evaluate(() => {})
+    marker = await takenIn([page, twin], '#e2e_owed_two_seen')
+    expect(await exists(storeId), 'store stays gone on server').toBe(false)
+    expect(await readOwedNote(twin), 'note remains empty').toEqual([])
+    const warningsFor = (log: { type: string; text: string }[]) =>
+      log
+        .filter(
+          l =>
+            ['warning', 'error'].includes(l.type) &&
+            (l.text.includes(storeId) || l.text.includes(`global_store_${ownerId}`))
+        )
+        .map(l => l.text)
+    expect(warningsFor(pageLines), 'first page printed no warning naming the store').toEqual([])
+    expect(warningsFor(twinLines), 'second page printed no warning naming the already-gone store').toEqual([])
+  } finally {
+    twinArmed = false
+    releaseTwinRead()
+    abortHeld()
+    await twin.unroute(/\/documents:batchGet/, holdTwinRead).catch(() => {})
+    if (!twin.isClosed()) await twin.close()
+    await page.evaluate(key => localStorage.removeItem(key), OWED_STORE_CLEANUPS_KEY).catch(() => {})
+    for (const id of [marker, ownerId, storeId]) if (id) await firestore().collection('items').doc(id).delete().catch(() => {})
+  }
+})
+
+test('owed store cleanup: recreating the owner after acquisition while the cleanup commit is held keeps the store and payload', async ({
+  page,
+}) => {
+  // exercises gcDeleteExact's transactional owner-absence guard (requireOwnerAbsent): the owner is
+  // still absent during the next load's acquisition, then recreated under its exact old id while
+  // the cleanup transaction's documents:commit is held; releasing commits a retry that sees the
+  // owner present, keeps the store and its payload, and lets the recreated item read it
+  const { ownerId, storeId, ownerDoc, abortHeld, authority } = await deleteWithHeldStoreCommit(
+    page,
+    '#e2e_owed_race',
+    'race-payload'
+  )
+  let nextCommitArmed = false
+  let nextCommitHeld = false
+  let releaseNextCommit!: () => void
+  const nextCommitGate = new Promise<void>(resolve => (releaseNextCommit = resolve))
+  const holdNextCommit = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    const req = route.request()
+    const body = req.postData() ?? ''
+    if (nextCommitArmed && req.method() == 'POST' && body.includes(storeId)) {
+      nextCommitArmed = false
+      nextCommitHeld = true
+      await nextCommitGate
+    }
+    await route.continue().catch(() => {})
+  }
+  let marker: string | null = null
+  const lines: { type: string; text: string }[] = []
+  try {
+    await page.route(/\/documents:commit/, holdNextCommit)
+    page.on('console', m => void lines.push({ type: m.type(), text: m.text() }))
+    page.once('framenavigated', () => {
+      abortHeld()
+      nextCommitArmed = true
+    })
+    await page.reload()
+    await waitForApp(page)
+    await expect
+      .poll(() => nextCommitHeld, { message: 'cleanup transaction commit held after acquisition', timeout: 30_000 })
+      .toBe(true)
+
+    // recreate the owner under its exact old id AFTER acquisition, while the tx commit is held
+    await firestore().collection('items').doc(ownerId).set(ownerDoc)
+    releaseNextCommit()
+    await page.unroute(/\/documents:commit/, holdNextCommit)
+
+    await expect
+      .poll(() => page.evaluate(id => window.__items.some(i => i.savedId == id), ownerId), { timeout: 30_000 })
+      .toBe(true)
+    await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+    await expect
+      .poll(() => readOwedNote(page), { message: 'note retired after owner-present verdict', timeout: 15_000 })
+      .toEqual([])
+    marker = await takenIn([page], '#e2e_owed_race_seen')
+    expect(await findStore(`global_store_${ownerId}`), 'store and payload survive on server').toEqual({
+      id: storeId,
+      item: { _e2e: 'race-payload' },
+    })
+    await expect
+      .poll(() => page.evaluate(() => (window._item('#e2e_owed_race', true) as any)?._global_store?._e2e ?? null), {
+        message: 'recreated item reads its surviving store payload',
+        timeout: 15_000,
+      })
+      .toBe('race-payload')
+    expect(
+      lines
+        .filter(
+          l =>
+            l.type == 'warning' &&
+            l.text.includes('found invalid hidden global_store_*') &&
+            (l.text.includes(storeId) || l.text.includes(`global_store_${ownerId}`))
+        )
+        .map(l => l.text),
+      'no orphan warning for store whose owner was present'
+    ).toEqual([])
+  } finally {
+    nextCommitArmed = false
+    releaseNextCommit()
+    abortHeld()
+    await page.unroute(/\/documents:commit/, holdNextCommit).catch(() => {})
+    await page.evaluate(key => localStorage.removeItem(key), OWED_STORE_CLEANUPS_KEY).catch(() => {})
+    for (const id of [marker, ownerId, storeId]) if (id) await firestore().collection('items').doc(id).delete().catch(() => {})
+  }
+})
+
+test('owed store cleanup: recreating the deleted item under its id before the next load keeps the store and payload and empties the note', async ({
+  page,
+}) => {
+  const { ownerId, storeId, ownerDoc, noteBeforeReload, abortHeld, authority } = await deleteWithHeldStoreCommit(
+    page,
+    '#e2e_owed_2',
+    'restored'
+  )
+  let marker: string | null = null
+  const lines: { type: string; text: string }[] = []
+  try {
+    expect(noteBeforeReload, 'owed cleanup note recorded before reload').toEqual([
+      { name: `global_store_${ownerId}`, id: storeId, user: ALICE.uid },
+    ])
+    // recreate the owner under its EXACT old id before the next load (as admin tooling would)
+    await firestore().collection('items').doc(ownerId).set(ownerDoc)
+    page.on('console', m => void lines.push({ type: m.type(), text: m.text() }))
+    page.once('framenavigated', abortHeld)
+    await page.reload()
+    await waitForApp(page)
+    await expect
+      .poll(() => page.evaluate(id => window.__items.some(i => i.savedId == id), ownerId), { timeout: 30_000 })
+      .toBe(true)
+    await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+    await expect
+      .poll(() => readOwedNote(page), { message: 'owed cleanup note emptied once owner is back', timeout: 15_000 })
+      .toEqual([])
+    marker = await takenIn([page], '#e2e_owed_2_seen')
+    expect(await findStore(`global_store_${ownerId}`), 'store payload kept on server for recreated owner').toEqual({
+      id: storeId,
+      item: { _e2e: 'restored' },
+    })
+    expect(
+      await page.evaluate(() => (window._item('#e2e_owed_2', true) as any)?._global_store?._e2e ?? null),
+      'recreated owner still reads its store payload'
+    ).toBe('restored')
+    expect(
+      lines
+        .filter(
+          l =>
+            l.type == 'warning' &&
+            l.text.includes('found invalid hidden global_store_*') &&
+            (l.text.includes(storeId) || l.text.includes(`global_store_${ownerId}`))
+        )
+        .map(l => l.text),
+      'no orphan warning for restored owner store'
+    ).toEqual([])
+  } finally {
+    abortHeld()
+    await page.evaluate(key => localStorage.removeItem(key), OWED_STORE_CLEANUPS_KEY).catch(() => {})
+    for (const id of [marker, ownerId, storeId]) if (id) await firestore().collection('items').doc(id).delete().catch(() => {})
+  }
+})
+
+test('owed store cleanup: a second record holding the store name keeps both payloads, empties the note, and reports both', async ({
+  page,
+}) => {
+  const { ownerId, storeId, noteBeforeReload, abortHeld, authority } = await deleteWithHeldStoreCommit(
+    page,
+    '#e2e_owed_3',
+    'first'
+  )
+  let dupStoreId: string | null = null
+  let marker: string | null = null
+  const lines: { type: string; text: string }[] = []
+  try {
+    expect(noteBeforeReload, 'owed cleanup note recorded before reload').toEqual([
+      { name: `global_store_${ownerId}`, id: storeId, user: ALICE.uid },
+    ])
+    const { encryptWithSecret } = await import('../../src/crypto.js')
+    const envelope = JSON.stringify({
+      hidden: true,
+      attr: null,
+      text: JSON.stringify({ name: `global_store_${ownerId}`, item: { _e2e: 'second' } }),
+    })
+    const dupRef = firestore().collection('items').doc()
+    dupStoreId = dupRef.id
+    await dupRef.set({
+      user: ALICE.uid,
+      time: Date.now(),
+      hidden: true,
+      attr: null,
+      text: null,
+      cipher: await encryptWithSecret(envelope, secretFor(ALICE, PHRASE)),
+    })
+    page.on('console', m => void lines.push({ type: m.type(), text: m.text() }))
+    page.once('framenavigated', abortHeld)
+    await page.reload()
+    await waitForApp(page)
+    await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+    await expect
+      .poll(() => readOwedNote(page), { message: 'owed cleanup note emptied when duplicate holds the name', timeout: 15_000 })
+      .toEqual([])
+    const warnsFor = (id: string) =>
+      lines.some(l => l.type == 'warning' && l.text.includes(`global_store_${ownerId}`) && l.text.includes(id))
+    await expect
+      .poll(() => [warnsFor(storeId), warnsFor(dupStoreId!)], {
+        message: 'report names both surviving duplicate-name orphan records',
+        timeout: 15_000,
+      })
+      .toEqual([true, true])
+    marker = await takenIn([page], '#e2e_owed_3_seen')
+    const surviving = (await findStores(`global_store_${ownerId}`)).sort((a, b) => a.id.localeCompare(b.id))
+    const expected = [
+      { id: storeId, item: { _e2e: 'first' } },
+      { id: dupStoreId!, item: { _e2e: 'second' } },
+    ].sort((a, b) => a.id.localeCompare(b.id))
+    expect(surviving, 'both duplicate store records and payloads survive on server').toEqual(expected)
+  } finally {
+    abortHeld()
+    await page.evaluate(key => localStorage.removeItem(key), OWED_STORE_CLEANUPS_KEY).catch(() => {})
+    for (const id of [marker, ownerId, storeId, dupStoreId])
+      if (id) await firestore().collection('items').doc(id).delete().catch(() => {})
   }
 })
 

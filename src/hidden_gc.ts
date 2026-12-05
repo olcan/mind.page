@@ -27,3 +27,110 @@ export function gcCandidates(rows: GcRow[], ownerExists: (id: string) => boolean
 export function gcIntersect(preview: GcTarget[], execution: GcTarget[]): GcTarget[] {
   return execution.filter(t => preview.some(p => p.id === t.id && p.name === t.name))
 }
+
+// device-local note of hidden stores owed cleanup after a deleteItem whose window may go away
+// before the store transaction commits: JSON list of { name, id, user } under one localStorage key
+export const OWED_STORE_CLEANUPS_KEY = 'mindpage_owed_store_cleanups'
+export type OwedStoreCleanup = { name: string; id: string; user: string }
+export type OwedCleanupStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
+
+const sameOwedCleanup = (a: OwedStoreCleanup, b: OwedStoreCleanup) =>
+  a.name === b.name && a.id === b.id && a.user === b.user
+
+// parses the stored JSON list; any damaged value yields [] and never throws
+export function parseOwedStoreCleanups(raw: string | null | undefined): OwedStoreCleanup[] {
+  if (!raw) return []
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return []
+  }
+  if (!Array.isArray(parsed)) return []
+  const entries: OwedStoreCleanup[] = []
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object') continue
+    const { name, id, user } = item as Record<string, unknown>
+    if (typeof name !== 'string' || !name || typeof id !== 'string' || !id || typeof user !== 'string' || !user)
+      continue
+    const entry = { name, id, user }
+    if (!entries.some(e => sameOwedCleanup(e, entry))) entries.push(entry)
+  }
+  return entries
+}
+
+export function addOwedStoreCleanup(entries: OwedStoreCleanup[], entry: OwedStoreCleanup): OwedStoreCleanup[] {
+  if (entries.some(e => sameOwedCleanup(e, entry))) return entries
+  return [...entries, { name: entry.name, id: entry.id, user: entry.user }]
+}
+
+export function removeOwedStoreCleanups(
+  entries: OwedStoreCleanup[],
+  remove: readonly OwedStoreCleanup[]
+): OwedStoreCleanup[] {
+  if (!remove.length) return entries
+  const next = entries.filter(e => !remove.some(r => sameOwedCleanup(e, r)))
+  return next.length === entries.length ? entries : next
+}
+
+export function owedStoreCleanupsForUser(entries: readonly OwedStoreCleanup[], user: string): OwedStoreCleanup[] {
+  return entries.filter(e => e.user === user)
+}
+
+export function readOwedStoreCleanups(getStorage: () => OwedCleanupStorage): OwedStoreCleanup[] {
+  try {
+    return parseOwedStoreCleanups(getStorage().getItem(OWED_STORE_CLEANUPS_KEY))
+  } catch {
+    return []
+  }
+}
+
+export function updateOwedStoreCleanups(
+  getStorage: () => OwedCleanupStorage,
+  transform: (entries: OwedStoreCleanup[]) => OwedStoreCleanup[]
+): boolean {
+  try {
+    const storage = getStorage()
+    const current = parseOwedStoreCleanups(storage.getItem(OWED_STORE_CLEANUPS_KEY))
+    const next = transform(current)
+    if (next === current) return true
+    if (next.length) storage.setItem(OWED_STORE_CLEANUPS_KEY, JSON.stringify(next))
+    else storage.removeItem(OWED_STORE_CLEANUPS_KEY)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export type OwedCleanupOutcome =
+  | { kind: 'scan-failed' }
+  | { kind: 'withdrawn' }
+  | { kind: 'not-candidate'; presentOnServer: boolean }
+  | { kind: 'tx'; result: 'deleted' | 'gone' | 'revalidated' | 'owner-present' }
+  | { kind: 'tx-failed' }
+
+export type OwedCleanupVerdict = {
+  retireNote: boolean
+  clearInvalid: boolean
+  warn: 'none' | 'orphan' | 'unconfirmed'
+}
+
+// one verdict per noted store cleanup: deleted or gone retires the note and clears startup-invalid
+// state quietly; a note withdrawn before its transaction starts writes nothing to the note, claims
+// nothing absent, and releases its held-back startup warning; a surviving non-candidate (duplicate)
+// or revalidated record retires the note and releases its held-back startup warning; owner-present
+// retires the note quietly; any scan or transaction failure keeps the note for the next load and
+// warns that cleanup is unconfirmed
+export function owedCleanupVerdict(outcome: OwedCleanupOutcome): OwedCleanupVerdict {
+  if (outcome.kind == 'scan-failed' || outcome.kind == 'tx-failed')
+    return { retireNote: false, clearInvalid: false, warn: 'unconfirmed' }
+  if (outcome.kind == 'withdrawn') return { retireNote: false, clearInvalid: false, warn: 'orphan' }
+  if (outcome.kind == 'not-candidate')
+    return outcome.presentOnServer
+      ? { retireNote: true, clearInvalid: false, warn: 'orphan' }
+      : { retireNote: true, clearInvalid: true, warn: 'none' }
+  if (outcome.result == 'deleted' || outcome.result == 'gone')
+    return { retireNote: true, clearInvalid: true, warn: 'none' }
+  if (outcome.result == 'owner-present') return { retireNote: true, clearInvalid: false, warn: 'none' }
+  return { retireNote: true, clearInvalid: false, warn: 'orphan' }
+}
