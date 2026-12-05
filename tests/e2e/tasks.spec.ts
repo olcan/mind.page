@@ -75,12 +75,15 @@ const VAULT_LINK_USER: TestUser = { uid: 'tasks_vault_link_e2e', displayName: 'T
 const CHAT_CMD_USER: TestUser = { uid: 'tasks_chat_cmd_e2e', displayName: 'Tasks Chat Cmd', email: 'tasks_chat_cmd@e2e.test' }
 // the snooze-last-choice row's own account: #todoer installed alone for immediate s+Enter & reload
 const SNOOZE_LAST_USER: TestUser = { uid: 'tasks_snooze_last_e2e', displayName: 'Tasks Snooze Last', email: 'tasks_snooze_last@e2e.test' }
+// the in-place last-change toggle row's own account: #todoer alone (no #pusher)
+const LAST_CHANGE_USER: TestUser = { uid: 'tasks_last_change_e2e', displayName: 'Tasks Last Change', email: 'tasks_last_change@e2e.test' }
+const LAST_CHANGE_SECRET = secretFor(LAST_CHANGE_USER, PHRASE)
 
 type Command = { doc: string; wrapper: { name: string; item: Record<string, any> }; raw: Record<string, any> }
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, NOTIFY_SW_USER, BIN_USER, SHORTCUTS_USER, WINDOW_USER, SHIFT_CLICK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, NOTIFY_SW_USER, BIN_USER, SHORTCUTS_USER, WINDOW_USER, SHIFT_CLICK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, LAST_CHANGE_USER]) {
     const docs = await db.collection('items').where('user', '==', uid).get()
     for (const doc of docs.docs) await doc.ref.delete()
     await db.collection('users').doc(uid).delete()
@@ -2577,8 +2580,8 @@ test('waiting reply rows, a chat-todo question and its selection, todo bells, an
   // (the walk of j and k goes round at its ends: with a neighbor on either side both keys are active)
   expect(
     shortcutSnap.active,
-    'shortcuts menu lists navigation and b:clear the bell alone for a selected item row without #pusher',
-  ).toEqual(['j:the next row', 'k:the previous row', 'b:clear the bell'])
+    'shortcuts menu lists navigation, b:clear the bell, and h:show last change for a selected saved item row',
+  ).toEqual(['j:the next row', 'k:the previous row', 'b:clear the bell', 'h:show last change'])
   const stripButtons = () =>
     page.evaluate(() =>
       [...document.querySelectorAll('.todoer-bin-buttons > button')].map(b => [
@@ -2590,15 +2593,16 @@ test('waiting reply rows, a chat-todo question and its selection, todo bells, an
   const onHistoryPageError = (err: Error) => void historyPageErrors.push(err.message)
   page.on('pageerror', onHistoryPageError)
   await expect
-    .poll(stripButtons, { message: 'without #pusher, item row strip holds up, down, bell only', timeout: 5_000 })
+    .poll(stripButtons, { message: 'without #pusher, item row strip holds up, down, bell, and history', timeout: 5_000 })
     .toEqual([
       ['up', 'Previous row (k)'],
       ['down', 'Next row (j)'],
       ['bell', 'Clear the notification (b)'],
+      ['history', 'Show last change (h)'],
     ])
-  // Install real #pusher (without reloading, so init_pusher does not run or prompt offline)
-  // and verify no history button shows and no store is created before a destination exists, then
-  // write dest to #pusher's Firestore store so _on_global_store_change adds the history button live
+  // Install real #pusher (without reloading, so init_pusher does not run or prompt offline):
+  // toggle works without a destination (no store created, no GitHub link in header), then writing
+  // dest to #pusher's Firestore store adds the GitHub history link to the in-place header live
   expect(await install(page, 'pusher'), '/_install pusher').toBeNull()
   await expect.poll(() => savedId(page, '#pusher'), { message: '#pusher saved', timeout: 30_000 }).toBeTruthy()
   const pusherId = (await savedId(page, '#pusher'))!
@@ -2614,21 +2618,26 @@ test('waiting reply rows, a chat-todo question and its selection, todo bells, an
     ;(document.activeElement as HTMLElement | null)?.blur?.()
   })
   try {
-    expect(await stripButtons(), '#pusher without destination still shows no history button').toEqual([
+    expect(await stripButtons(), '#pusher without destination still offers history toggle button').toEqual([
       ['up', 'Previous row (k)'],
       ['down', 'Next row (j)'],
       ['bell', 'Clear the notification (b)'],
+      ['history', 'Show last change (h)'],
     ])
     await page.keyboard.press('h')
+    await expect(page.locator('.last-change-view'), 'h turns on in-place change view without pusher dest').toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('.last-change-view .lc-github'), 'no GitHub link while #pusher has no destination').toHaveCount(0)
     expect(
       await page.evaluate(() => (window as any).__openedHistory),
-      'h opens nothing while #pusher has no destination',
+      'h opens no window while #pusher has no destination',
     ).toEqual([])
     expect(
       await serverStore(`global_store_${pusherId}`, WAITS_USER, WAITS_SECRET),
       'checking #pusher for history creates no store on the server',
     ).toBeNull()
 
+    // Leave the change view OPEN while #pusher's destination arrives: its header acquires the exact GitHub link live
+    const expectedHistoryUrl = `https://github.com/e2e-owner/e2e-repo/commits/master/items/${agentItemId}.md`
     const pusherStoreDoc = (await storeDocId(`global_store_${pusherId}`, WAITS_USER, WAITS_SECRET)) ?? 'e2e-waits-store-pusher'
     await writeStore(
       pusherStoreDoc,
@@ -2637,31 +2646,41 @@ test('waiting reply rows, a chat-todo question and its selection, todo bells, an
       WAITS_USER,
       WAITS_SECRET,
     )
-    await expect
-      .poll(stripButtons, { message: 'item row strip adds history button right after bell once #pusher has dest', timeout: 30_000 })
-      .toEqual([
-        ['up', 'Previous row (k)'],
-        ['down', 'Next row (j)'],
-        ['bell', 'Clear the notification (b)'],
-        ['history', 'Open item history (h)'],
-      ])
-    const activeWithPusher = await page.evaluate(() =>
+    await expect(
+      page.locator('.last-change-view .lc-github'),
+      'open change view header acquires exact GitHub link when #pusher destination arrives',
+    ).toHaveAttribute('href', expectedHistoryUrl, { timeout: 30_000 })
+    const activeOpen = await page.evaluate(() =>
       ((window as any)._shortcuts?.todoer ?? []).filter((e: any) => e.active()).map((e: any) => `${e.keys}:${e.does}`),
     )
-    expect(activeWithPusher, 'shortcuts menu activates h:open item history alongside j, k, b').toEqual([
+    expect(activeOpen, 'shortcuts menu activates h:hide last change while view is open').toEqual([
       'j:the next row',
       'k:the previous row',
       'b:clear the bell',
-      'h:open item history',
+      'h:hide last change',
     ])
-    const expectedHistoryUrl = `https://github.com/e2e-owner/e2e-repo/commits/master/items/${agentItemId}.md`
+    // Click history button to toggle off and back on, verifying MindBox, row, bell, and no window.open
     await page.locator('.todoer-bin-buttons > button.history').click()
-    await expect
-      .poll(() => page.evaluate(() => [...(window as any).__openedHistory]), {
-        message: 'clicking history button opens the pusher commit-history URL for the item',
-        timeout: 5_000,
-      })
-      .toEqual([expectedHistoryUrl])
+    await expect(page.locator('.last-change-view'), 'clicking history button turns toggle off').toHaveCount(0, { timeout: 5_000 })
+    const activeWithPusher = await page.evaluate(() =>
+      ((window as any)._shortcuts?.todoer ?? []).filter((e: any) => e.active()).map((e: any) => `${e.keys}:${e.does}`),
+    )
+    expect(activeWithPusher, 'shortcuts menu activates h:show last change alongside j, k, b').toEqual([
+      'j:the next row',
+      'k:the previous row',
+      'b:clear the bell',
+      'h:show last change',
+    ])
+    await page.locator('.todoer-bin-buttons > button.history').click()
+    await expect(page.locator('.last-change-view .lc-github'), 'clicking history button shows GitHub link in view header').toHaveAttribute(
+      'href',
+      expectedHistoryUrl,
+      { timeout: 10_000 },
+    )
+    expect(
+      await page.evaluate(() => [...(window as any).__openedHistory]),
+      'clicking history button opens no window itself',
+    ).toEqual([])
     expect(
       await page.evaluate(() => (window as any).MindBox.get().trim()),
       'clicking history button leaves MindBox unchanged',
@@ -2671,18 +2690,25 @@ test('waiting reply rows, a chat-todo question and its selection, todo bells, an
 
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
     await page.keyboard.press('h')
-    await expect
-      .poll(() => page.evaluate(() => [...(window as any).__openedHistory]), {
-        message: 'pressing h opens the same pusher commit-history URL for the item',
-        timeout: 5_000,
-      })
-      .toEqual([expectedHistoryUrl, expectedHistoryUrl])
+    await expect(page.locator('.last-change-view'), 'h switches toggle off').toHaveCount(0, { timeout: 5_000 })
+    await page.keyboard.press('h')
+    await expect(page.locator('.last-change-view .lc-github'), 'pressing h again restores view header link to pusher commit-history URL').toHaveAttribute(
+      'href',
+      expectedHistoryUrl,
+      { timeout: 10_000 },
+    )
+    expect(
+      await page.evaluate(() => [...(window as any).__openedHistory]),
+      'pressing h opens no window itself',
+    ).toEqual([])
     expect(
       await page.evaluate(() => (window as any).MindBox.get().trim()),
       'pressing h leaves MindBox unchanged',
     ).toBe('#waits_item')
     await expect(itemRow, 'pressing h leaves the item row standing').toHaveCount(1)
     await expect(itemRow.locator('mark.waits'), 'pressing h leaves the item bell intact').toHaveText('item')
+    await page.keyboard.press('h')
+    await expect(page.locator('.last-change-view'), 'turn toggle back off before clearing bell').toHaveCount(0, { timeout: 5_000 })
     expect(
       (await serverStore(`global_store_${agentItemId}`, WAITS_USER, WAITS_SECRET))?._todoer?.cleared_items ?? null,
       'history button and h do not clear the item stamp',
@@ -3588,9 +3614,9 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     ])
     await page.keyboard.press('j')
     await expect.poll(boxNow, { message: 'j at bottom wraps round to first row', timeout: 5_000 }).toBe(rows0[0])
-    // unlisted item in box -> treated as no row selected for j/k; guests hidden
+    // unlisted saved item in box -> treated as no row selected for j/k; shows history button alone
     await userSet(page, '#bl_note')
-    await expect.poll(() => guestState().then(s => s.hidden), { message: 'unlisted item shows no bin buttons', timeout: 5_000 }).toBe(true)
+    await expect.poll(() => guestState().then(s => [s.hidden, s.names]), { message: 'unlisted saved item shows history button alone', timeout: 5_000 }).toEqual([false, ['history']])
     await unfocus()
     await page.keyboard.press('j')
     await expect.poll(boxNow, { message: 'j with unlisted item selects first row of main list', timeout: 5_000 }).toBe(rows0[0])
@@ -3959,38 +3985,38 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     // 3. Bell rule (Points 1 & 4): a reply row's bell removes its row and selects the next row;
     //    a todo row's bell clears its bell while keeping its row and leaving selection unchanged
     await userSet(page, '#bl_reply/0')
-    await expect.poll(() => guestState().then(s => [s.names, s.titles]), { message: 'reply row gets bell then fixed-end up, down', timeout: 5_000 }).toEqual([
-      ['bell', 'up', 'down'],
-      ['Clear the notification (b)', 'Previous row (k)', 'Next row (j)'],
+    await expect.poll(() => guestState().then(s => [s.names, s.titles]), { message: 'reply row gets bell, history, then fixed-end up, down', timeout: 5_000 }).toEqual([
+      ['bell', 'history', 'up', 'down'],
+      ['Clear the notification (b)', 'Show last change (h)', 'Previous row (k)', 'Next row (j)'],
     ])
     expect((await guestState()).colors.bell, 'bell button is yellow #ff6').toBe('rgb(255, 255, 102)')
     await expect.poll(() => mainWidget.locator('.list-item-container.selected').count(), { timeout: 5_000 }).toBe(1)
 
-    // Wide window fixed-end stability: stepping Down from few buttons (reply: 3) to more (todo: 6) and back
+    // Wide window fixed-end stability: stepping Down from few buttons (reply: 4) to more (todo: 7) and back
     // with Up leaves up/down boxes frozen to the pixel while the group's left edge moves; 18 px group gap before up
     const wideFew = await guestBoxes()
     expect([wideFew.visual, wideFew.gaps, wideFew.paneWidth, wideFew.gapToStrip], 'wide reply row has 18 px group gap before up/down').toEqual([
-      ['bell', 'up', 'down'],
-      [18, 6],
-      454,
+      ['bell', 'history', 'up', 'down'],
+      [6, 18, 6],
+      484,
       18,
     ])
     await guest('down').click()
     await expect.poll(() => guestState().then(s => s.names), { message: 'down button steps from reply row to todo row with more buttons', timeout: 5_000 }).toEqual([
-      'agent', 'done', 'snooze', 'cancel', 'up', 'down',
+      'history', 'agent', 'done', 'snooze', 'cancel', 'up', 'down',
     ])
     const wideMore = await guestBoxes()
     expect(
       [wideMore.visual, wideMore.gaps, wideMore.up, wideMore.down, wideMore.groupLeft, wideMore.paneLeft, wideMore.paneWidth, wideMore.gapToStrip],
       'wide todo row keeps up/down fixed to the pixel while group left edge shifts left and gap before up stays 18 px',
     ).toEqual([
-      ['agent', 'done', 'snooze', 'cancel', 'up', 'down'],
-      [6, 6, 6, 18, 6],
+      ['history', 'agent', 'done', 'snooze', 'cancel', 'up', 'down'],
+      [6, 6, 6, 6, 18, 6],
       wideFew.up,
       wideFew.down,
       wideFew.groupLeft! - 90,
       wideFew.paneLeft! - 90,
-      544,
+      574,
       18,
     ])
     // clicking bare glass in the wider 18 px gap before up never reaches the page
@@ -4010,13 +4036,13 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     })
     await guest('up').click()
     await expect.poll(boxNow, { message: 'up button steps back to reply row', timeout: 5_000 }).toBe('#bl_reply/0')
-    await expect.poll(() => guestState().then(s => s.names), { timeout: 5_000 }).toEqual(['bell', 'up', 'down'])
+    await expect.poll(() => guestState().then(s => s.names), { timeout: 5_000 }).toEqual(['bell', 'history', 'up', 'down'])
     const wideBack = await guestBoxes()
     expect([wideBack.up, wideBack.down, wideBack.groupLeft, wideBack.gaps], 'stepping back with up keeps up/down fixed and restores group left edge').toEqual([
       wideFew.up,
       wideFew.down,
       wideFew.groupLeft,
-      [18, 6],
+      [6, 18, 6],
     ])
 
     const rowsBeforeReplyBell = await mainRowNames()
@@ -4039,21 +4065,21 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     const taskRow = mainWidget.locator('.list-item-container', { hasText: 'fix the cache' })
     await expect(taskRow.locator('mark.waits'), 'todo row shows question bell').toHaveText('question', { timeout: 30_000 })
     await userSet(page, '#bl_task')
-    await expect.poll(() => guestState().then(s => s.names), { message: 'todo with bell shows bell button before bins and up/down last', timeout: 5_000 }).toEqual([
-      'bell', 'agent', 'done', 'snooze', 'cancel', 'up', 'down',
+    await expect.poll(() => guestState().then(s => s.names), { message: 'todo with bell shows bell, history, bins, and up/down last', timeout: 5_000 }).toEqual([
+      'bell', 'history', 'agent', 'done', 'snooze', 'cancel', 'up', 'down',
     ])
     const wideBell = await guestBoxes()
-    expect([wideBell.up, wideBell.down, wideBell.groupLeft, wideBell.paneWidth, wideBell.gaps], '7-button belled todo keeps up/down fixed and widens glass to 574').toEqual([
+    expect([wideBell.up, wideBell.down, wideBell.groupLeft, wideBell.paneWidth, wideBell.gaps], '8-button belled todo keeps up/down fixed and widens glass to 604').toEqual([
       wideFew.up,
       wideFew.down,
       wideFew.groupLeft! - 120,
-      574,
-      [6, 6, 6, 6, 18, 6],
+      604,
+      [6, 6, 6, 6, 6, 18, 6],
     ])
 
-    // 3b. History button and h key for every selected saved item: plain item alone (visible,
-    //     press calls stubbed window.open once with exact pusher address), belled main-list todo
-    //     with history right after bell (visible), and fullest strip at 420 px whole and inside
+    // 3b. History button and h key for every selected saved item: toggle turns on and shows the
+    //     in-place view whose header links to the exact pusher address without calling window.open,
+    //     belled main-list todo keeps history right after bell, fullest strip fits at 420 px
     expect(await install(page, 'pusher'), '/_install pusher for history checks').toBeNull()
     await expect.poll(() => savedId(page, '#pusher'), { message: '#pusher saved', timeout: 30_000 }).toBeTruthy()
     const pusherId = (await savedId(page, '#pusher'))!
@@ -4076,7 +4102,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         })
         .toBe('e2e-owner/e2e-repo')
 
-      // plain item selected -> history button alone, visible; press calls stubbed window.open once with exact address
+      // plain item selected -> history button alone, visible; toggle shows view with GitHub header link and opens no window
       const noteSavedId = (await savedId(page, '#bl_note'))!
       const expectedNoteUrl = `https://github.com/e2e-owner/e2e-repo/commits/master/items/${noteSavedId}.md`
       await userSet(page, '#bl_note')
@@ -4085,24 +4111,28 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
           message: 'plain item selected shows history button alone',
           timeout: 5_000,
         })
-        .toEqual([false, ['history'], ['Open item history (h)']])
+        .toEqual([false, ['history'], ['Show last change (h)']])
       await expect(guest('history'), 'history button visible on selected plain item').toBeVisible()
       await guest('history').click()
-      await expect
-        .poll(() => page.evaluate(() => [...(window as any).__hb_opened]), {
-          message: 'pressing history button on plain item calls window.open once with exact address',
-          timeout: 5_000,
-        })
-        .toEqual([expectedNoteUrl])
+      await expect(page.locator('.last-change-view .lc-github'), 'pressing history button shows GitHub link in view header').toHaveAttribute(
+        'href',
+        expectedNoteUrl,
+        { timeout: 10_000 },
+      )
+      expect(await page.evaluate(() => [...(window as any).__hb_opened]), 'history button opens no window itself').toEqual([])
       expect(await boxNow(), 'pressing history button leaves plain item selected').toBe('#bl_note')
       await unfocus()
       await page.keyboard.press('h')
-      await expect
-        .poll(() => page.evaluate(() => [...(window as any).__hb_opened]), {
-          message: 'pressing h on plain item calls window.open with exact address',
-          timeout: 5_000,
-        })
-        .toEqual([expectedNoteUrl, expectedNoteUrl])
+      await expect(page.locator('.last-change-view'), 'pressing h toggles view off').toHaveCount(0, { timeout: 5_000 })
+      await page.keyboard.press('h')
+      await expect(page.locator('.last-change-view .lc-github'), 'pressing h toggles view on with exact address in header').toHaveAttribute(
+        'href',
+        expectedNoteUrl,
+        { timeout: 10_000 },
+      )
+      expect(await page.evaluate(() => [...(window as any).__hb_opened]), 'h opens no window itself').toEqual([])
+      await page.keyboard.press('h')
+      await expect(page.locator('.last-change-view')).toHaveCount(0, { timeout: 5_000 })
 
       // main-list todo row with bell -> history right after bell, visible
       await userSet(page, '#bl_task')
@@ -4115,13 +4145,15 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       await expect(guest('history'), 'history button visible on belled todo row').toBeVisible()
       await page.evaluate(() => void ((window as any).__hb_opened.length = 0))
       await guest('history').click()
-      await expect
-        .poll(() => page.evaluate(() => [...(window as any).__hb_opened]), {
-          message: 'pressing history button on todo row opens its exact address',
-          timeout: 5_000,
-        })
-        .toEqual([`https://github.com/e2e-owner/e2e-repo/commits/master/items/${taskSavedId}.md`])
+      await expect(page.locator('.last-change-view .lc-github'), 'pressing history button on todo row shows exact GitHub link in header').toHaveAttribute(
+        'href',
+        `https://github.com/e2e-owner/e2e-repo/commits/master/items/${taskSavedId}.md`,
+        { timeout: 10_000 },
+      )
+      expect(await page.evaluate(() => [...(window as any).__hb_opened]), 'history click on todo row opens no window').toEqual([])
       await expect(taskRow.locator('mark.waits'), 'history click leaves todo bell intact').toHaveText('question')
+      await guest('history').click()
+      await expect(page.locator('.last-change-view')).toHaveCount(0, { timeout: 5_000 })
 
       // at 420 px, the fullest strip's buttons stand on the second row, every button visible, whole, and inside
       await page.setViewportSize({ width: 420, height: 800 })
@@ -4213,14 +4245,22 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       await page.evaluate(() => void ((window as any).__hb_opened.length = 0))
       await guest('history').click()
       await expect
-        .poll(() => page.evaluate(() => [...(window as any).__hb_opened]), {
-          message: 'clicking history on newly saved item opens its saved-id address',
-          timeout: 5_000,
-        })
-        .toEqual([`https://github.com/e2e-owner/e2e-repo/commits/master/items/${newHistId}.md`])
+        .poll(() => guestState().then(s => s.titles), { message: 'clicking history on newly saved item switches toggle on while editor stays open', timeout: 5_000 })
+        .toEqual(['Showing last change. Hide (h)'])
+      await page.keyboard.press('Escape') // close #bl_new_hist's open editor so the in-place view shows
+      await expect(page.locator('.last-change-view .lc-github'), 'closing newly saved item editor reveals its saved-id address in view header').toHaveAttribute(
+        'href',
+        `https://github.com/e2e-owner/e2e-repo/commits/master/items/${newHistId}.md`,
+        { timeout: 10_000 },
+      )
+      expect(await page.evaluate(() => [...(window as any).__hb_opened]), 'clicking history on newly saved item opens no window').toEqual([])
+      await guest('history').click()
+      await expect(page.locator('.last-change-view')).toHaveCount(0, { timeout: 5_000 })
     } finally {
       await page.evaluate(() => {
         const w = window as any
+        w._todoer_last_change = false
+        w._show_last_change?.(null)
         if (w.__hb_orig_open) window.open = w.__hb_orig_open
         delete w.__hb_orig_open
         delete w.__hb_opened
@@ -4233,7 +4273,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       await userSet(page, '#bl_task')
       await expect.poll(() => guestState().then(s => [s.cls, s.names]), { timeout: 5_000 }).toEqual([
         'key-buttons-guests',
-        ['bell', 'agent', 'done', 'snooze', 'cancel', 'up', 'down'],
+        ['bell', 'history', 'agent', 'done', 'snooze', 'cancel', 'up', 'down'],
       ])
     }
 
@@ -4241,15 +4281,15 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     await expect(taskRow.locator('mark.waits'), 'bell button clears todo bell').toHaveCount(0, { timeout: 15_000 })
     await expect(taskRow, 'todo row stays in main list after bell clear').toHaveCount(1)
     await expect.poll(() => guestState().then(s => s.names), { message: 'bell button disappears once cleared', timeout: 5_000 }).toEqual([
-      'agent', 'done', 'snooze', 'cancel', 'up', 'down',
+      'history', 'agent', 'done', 'snooze', 'cancel', 'up', 'down',
     ])
     expect(await boxNow(), 'clearing a todo row bell leaves that todo selected').toBe('#bl_task')
 
     // 4. Wide desktop todo bin buttons, snooze picker cancel, open-editor draft guard, and done button + select-next
     await userSet(page, '#bl_task')
     await expect.poll(() => guestState().then(s => [s.names, s.titles]), { message: 'todo row tooltips name their keys', timeout: 5_000 }).toEqual([
-      ['agent', 'done', 'snooze', 'cancel', 'up', 'down'],
-      ['Delegate to the agent (a)', 'Done (d)', 'Snooze (s)', 'Delete (x)', 'Previous row (k)', 'Next row (j)'],
+      ['history', 'agent', 'done', 'snooze', 'cancel', 'up', 'down'],
+      ['Show last change (h)', 'Delegate to the agent (a)', 'Done (d)', 'Snooze (s)', 'Delete (x)', 'Previous row (k)', 'Next row (j)'],
     ])
     const wideTodo = await guestState()
     expect(
@@ -4301,7 +4341,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     await expect.poll(boxNow, { timeout: 5_000 }).toBe('#bl_note')
     await userSet(page, '#bl_other')
     await expect.poll(boxNow, { timeout: 5_000 }).toBe('#bl_other')
-    await expect.poll(() => guestState().then(s => s.names), { timeout: 5_000 }).toEqual(['agent', 'done', 'snooze', 'cancel', 'up', 'down'])
+    await expect.poll(() => guestState().then(s => s.names), { timeout: 5_000 }).toEqual(['history', 'agent', 'done', 'snooze', 'cancel', 'up', 'down'])
     const histIdxBeforeDelegate = await page.evaluate(() => (history.state?.index as number | undefined) ?? -1)
     // yield one macrotask before enqueue resolves so the click event dispatch has finished
     // (eventPhase === 0) when _select_next settles, just as WebCrypto v1 / real async waits do
@@ -4333,8 +4373,8 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     ).toBeGreaterThan(histIdxBeforeDelegate)
     await page.goBack()
     await expect.poll(boxNow, { message: 'Back returns to the delegated item (#bl_other)', timeout: 10_000 }).toBe('#bl_other')
-    await expect.poll(() => guestState().then(s => [s.names, s.titles[1]]), { message: 'delegated row has take-back button', timeout: 5_000 }).toEqual([
-      ['agent', 'owner', 'up', 'down'],
+    await expect.poll(() => guestState().then(s => [s.names, s.titles[s.names.indexOf('owner')]]), { message: 'delegated row has take-back button', timeout: 5_000 }).toEqual([
+      ['history', 'agent', 'owner', 'up', 'down'],
       'Take back from the agent (u)',
     ])
     // translucent white backgrounds on a row's tag (0.07) and age mark (0.04) so they adapt to the tint
@@ -4369,12 +4409,12 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     })
     expect(
       [narrowFew.visual, narrowFew.gaps, narrowFew.groupLeft, narrowFew.floorWidth, stripSpan538],
-      '538 px second row puts up/down first at left 14 with 18 px group gap, 154 px floor, and lower strip spanning >= 538 px',
+      '538 px second row puts up/down first at left 14 with 18 px group gap, 184 px floor, and lower strip spanning >= 538 px',
     ).toEqual([
-      ['up', 'down', 'agent', 'owner'],
-      [6, 18, 6],
+      ['up', 'down', 'history', 'agent', 'owner'],
+      [6, 18, 6, 6],
       14,
-      154,
+      184,
       { paneWidth: 538, clipPath: 'path("M 0 0 H 634 V 44 H 0 Z")', borderWidth: 634 },
     ])
     const hitAt = (box: { left: number; top: number; width: number; height: number }) =>
@@ -4385,22 +4425,22 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     const downBefore = narrowFew.down!
     const upBefore = narrowFew.up!
     await guest('down').click()
-    await expect.poll(() => guestState().then(s => s.names), { message: '538 px down steps to main row with 6 buttons', timeout: 5_000 }).toEqual([
-      'agent', 'done', 'snooze', 'cancel', 'up', 'down',
+    await expect.poll(() => guestState().then(s => s.names), { message: '538 px down steps to main row with 7 buttons', timeout: 5_000 }).toEqual([
+      'history', 'agent', 'done', 'snooze', 'cancel', 'up', 'down',
     ])
     const narrowMore = await guestBoxes()
     expect(
       [narrowMore.visual, narrowMore.gaps, narrowMore.up, narrowMore.down, narrowMore.floorWidth, await hitAt(downBefore)],
-      '538 px second row keeps up/down fixed at left, widens floor to 214 px, and keeps original Down point on Down',
-    ).toEqual([['up', 'down', 'agent', 'done', 'snooze', 'cancel'], [6, 18, 6, 6, 6], upBefore, downBefore, 214, 'down'])
+      '538 px second row keeps up/down fixed at left, widens floor to 244 px, and keeps original Down point on Down',
+    ).toEqual([['up', 'down', 'history', 'agent', 'done', 'snooze', 'cancel'], [6, 18, 6, 6, 6, 6], upBefore, downBefore, 244, 'down'])
     await guest('up').click()
     await expect.poll(boxNow, { message: '538 px up steps back to delegated row', timeout: 5_000 }).toBe('#bl_other')
-    await expect.poll(() => guestState().then(s => s.names), { timeout: 5_000 }).toEqual(['agent', 'owner', 'up', 'down'])
+    await expect.poll(() => guestState().then(s => s.names), { timeout: 5_000 }).toEqual(['history', 'agent', 'owner', 'up', 'down'])
     const narrowBack = await guestBoxes()
     expect(
       [narrowBack.up, narrowBack.down, narrowBack.floorWidth, await hitAt(downBefore), await hitAt(upBefore)],
-      '538 px up back keeps up/down fixed under their original points and restores 154 px floor',
-    ).toEqual([upBefore, downBefore, 154, 'down', 'up'])
+      '538 px up back keeps up/down fixed under their original points and restores 184 px floor',
+    ).toEqual([upBefore, downBefore, 184, 'down', 'up'])
     const floorHit = await page.evaluate(() => {
       const b = document.querySelector('.key-buttons-guests > button[data-guest="owner"]')!.getBoundingClientRect()
       const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2) as HTMLElement | null
@@ -4415,9 +4455,9 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       true,
     ])
     const narrow430 = await guestBoxes()
-    expect([narrow430.visual, narrow430.floorWidth, narrow430.paneWidth], '430 px second row keeps pair first with 154 px floor and 430 px lower strip').toEqual([
-      ['up', 'down', 'agent', 'owner'],
-      154,
+    expect([narrow430.visual, narrow430.floorWidth, narrow430.paneWidth], '430 px second row keeps pair first with 184 px floor and 430 px lower strip').toEqual([
+      ['up', 'down', 'history', 'agent', 'owner'],
+      184,
       430,
     ])
     await page.setViewportSize({ width: 1280, height: 800 })
@@ -4440,7 +4480,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     })
     expect(delRowNames.length, 'two rows in delegated list').toBe(2)
     await userSet(page, delRowNames[0]!)
-    await expect.poll(() => guestState().then(s => s.names), { timeout: 5_000 }).toEqual(['agent', 'owner', 'up', 'down'])
+    await expect.poll(() => guestState().then(s => s.names), { timeout: 5_000 }).toEqual(['history', 'agent', 'owner', 'up', 'down'])
     await page.evaluate(() => {
       const w = window as any
       const orig = w._enqueue_hidden_document
@@ -4786,7 +4826,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     ])
 
     await selectRow('#rk_one')
-    await expect.poll(() => guestState().then(s => s.names), { timeout: 5_000 }).toEqual(['agent', 'done', 'snooze', 'cancel', 'up', 'down'])
+    await expect.poll(() => guestState().then(s => s.names), { timeout: 5_000 }).toEqual(['history', 'agent', 'done', 'snooze', 'cancel', 'up', 'down'])
     await keys()
     await priorKeys()
     await page.keyboard.press('Shift+D')
@@ -5057,11 +5097,11 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     ])
     expect((await itemText(heldNext))?.saved ?? '', 'the next todo row was NOT completed by held d repeats').toContain('#todo')
 
-    // 7f. Reply row: only up/down/bell shown; d and x leave the row (no confirm dialog) and forward to prior hook; b clears the row
+    // 7f. Reply row: only up/down/bell/history shown; d and x leave the row (no confirm dialog) and forward to prior hook; b clears the row
     await selectRow('#rk_reply/0')
-    await expect.poll(() => guestState().then(s => [s.names, s.titles]), { message: 'reply row shows bell, up, and down only', timeout: 5_000 }).toEqual([
-      ['bell', 'up', 'down'],
-      ['Clear the notification (b)', 'Previous row (k)', 'Next row (j)'],
+    await expect.poll(() => guestState().then(s => [s.names, s.titles]), { message: 'reply row shows bell, history, up, and down only', timeout: 5_000 }).toEqual([
+      ['bell', 'history', 'up', 'down'],
+      ['Clear the notification (b)', 'Show last change (h)', 'Previous row (k)', 'Next row (j)'],
     ])
     const dlgReply = dialogs.length
     await keys()
@@ -5090,7 +5130,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     await expect.poll(boxNow, { message: 'a selects the next row', timeout: 10_000 }).toBe(afterA)
     expect(await priorKeys(), 'a did not forward to prior hook').toEqual([])
     await selectRow(delTarget)
-    await expect.poll(() => guestState().then(s => s.names), { timeout: 5_000 }).toEqual(['agent', 'owner', 'up', 'down'])
+    await expect.poll(() => guestState().then(s => s.names), { timeout: 5_000 }).toEqual(['history', 'agent', 'owner', 'up', 'down'])
     await keys()
     await priorKeys()
     await page.keyboard.press('d')
@@ -5854,7 +5894,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         timeout: 5_000,
       })
       .toEqual({
-        names: ['agent', 'done', 'snooze', 'cancel', 'up', 'down'],
+        names: ['history', 'agent', 'done', 'snooze', 'cancel', 'up', 'down'],
         snooze: 'Unsnooze (s)',
         nav: [LIT_COLOR, LIT_COLOR],
       })
@@ -5879,7 +5919,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       })
       .toEqual({
         hidden: false,
-        names: ['agent', 'done', 'snooze', 'cancel', 'up', 'down'],
+        names: ['history', 'agent', 'done', 'snooze', 'cancel', 'up', 'down'],
         snooze: 'Unsnooze (s)',
         nav: [LIT_COLOR, LIT_COLOR],
       })
@@ -5917,7 +5957,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       })
       .toEqual({
         hidden: false,
-        names: ['agent', 'done', 'snooze', 'cancel', 'up', 'down'],
+        names: ['history', 'agent', 'done', 'snooze', 'cancel', 'up', 'down'],
         snooze: 'Snooze (s)',
         nav: [DIM_COLOR, DIM_COLOR],
       })
@@ -5932,7 +5972,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         return (window._item(name, true) as any)?.read?.('log') ?? ''
       })
     await expect.poll(todayLog, { message: '#logger recorded solo done entry in daily log', timeout: 10_000 }).toContain('done #todo solo main todo')
-    await expect.poll(() => guestState().then(s => [s.hidden, s.names]), { message: 'completed solo todo hides bin buttons', timeout: 10_000 }).toEqual([true, []])
+    await expect.poll(() => guestState().then(s => [s.hidden, s.names]), { message: 'completed solo todo drops todo bin buttons leaving history alone', timeout: 10_000 }).toEqual([false, ['history']])
     expect(await boxNow(), 'solo completed todo stays selected after #logger logs directly').toBe('#sb_main')
     await page.evaluate(() => (window as any)._update_dom?.())
     expect(await boxNow(), 'solo completed todo stays selected after page update').toBe('#sb_main')
@@ -5966,7 +6006,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         message: 'visible #_pin/dot list lights up/down for selected #sb_snz',
         timeout: 5_000,
       })
-      .toEqual({ names: ['agent', 'done', 'snooze', 'cancel', 'up', 'down'], nav: [LIT_COLOR, LIT_COLOR] })
+      .toEqual({ names: ['history', 'agent', 'done', 'snooze', 'cancel', 'up', 'down'], nav: [LIT_COLOR, LIT_COLOR] })
     await page.keyboard.press('j')
     await expect.poll(() => boxNow().then(b => b !== '#sb_snz' && b !== ''), { message: 'j advances when #_pin/dot list is visible', timeout: 5_000 }).toBe(true)
     await page.keyboard.press('k')
@@ -5980,7 +6020,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         message: 'folding #_pin/dot list refreshes same selected item arrows to dim while keeping bins',
         timeout: 5_000,
       })
-      .toEqual({ names: ['agent', 'done', 'snooze', 'cancel', 'up', 'down'], nav: [DIM_COLOR, DIM_COLOR] })
+      .toEqual({ names: ['history', 'agent', 'done', 'snooze', 'cancel', 'up', 'down'], nav: [DIM_COLOR, DIM_COLOR] })
     await unfocus()
     await page.keyboard.press('j')
     await page.evaluate(() => (window as any)._update_dom?.())
@@ -5993,7 +6033,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         message: 'unfolding #_pin/dot list refreshes same selected item arrows back to lit',
         timeout: 5_000,
       })
-      .toEqual({ names: ['agent', 'done', 'snooze', 'cancel', 'up', 'down'], nav: [LIT_COLOR, LIT_COLOR] })
+      .toEqual({ names: ['history', 'agent', 'done', 'snooze', 'cancel', 'up', 'down'], nav: [LIT_COLOR, LIT_COLOR] })
     await unfocus()
     await page.keyboard.press('j')
     await expect.poll(() => boxNow().then(b => b !== '#sb_snz' && b !== ''), { message: 'j advances again after unfolding', timeout: 5_000 }).toBe(true)
@@ -6039,7 +6079,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         message: 'snoozed #sb_bell has no bell button and shows Unsnooze',
         timeout: 5_000,
       })
-      .toEqual({ names: ['agent', 'done', 'snooze', 'cancel', 'up', 'down'], snooze: 'Unsnooze (s)' })
+      .toEqual({ names: ['history', 'agent', 'done', 'snooze', 'cancel', 'up', 'down'], snooze: 'Unsnooze (s)' })
     await userSet(page, '#sb_snz_list')
     await expect.poll(() => snoozedRowNames().then(r => r.includes('#sb_bell')), { message: '#sb_bell sits in snoozed list', timeout: 10_000 }).toBe(true)
     const sbSnzWidget = page.locator('.column:not(.hidden) .todoer-widget').filter({ has: page.locator('.list-item-container', { hasText: 'snoozed todo two' }) })
@@ -6214,8 +6254,8 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         timeout: 5_000,
       })
       .toEqual({
-        names: ['agent', 'owner', 'up', 'down'],
-        titles: ['Delegate to the agent (a)', 'Take back from the agent (u)', 'Previous row (k)', 'Next row (j)'],
+        names: ['history', 'agent', 'owner', 'up', 'down'],
+        titles: ['Show last change (h)', 'Delegate to the agent (a)', 'Take back from the agent (u)', 'Previous row (k)', 'Next row (j)'],
         nav: [LIT_COLOR, LIT_COLOR],
       })
     await keys()
@@ -6253,8 +6293,8 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         timeout: 5_000,
       })
       .toEqual({
-        names: ['agent', 'owner', 'up', 'down'],
-        titles: ['Delegate to the agent (a)', 'Take back from the agent (u)', 'Previous row (k)', 'Next row (j)'],
+        names: ['history', 'agent', 'owner', 'up', 'down'],
+        titles: ['Show last change (h)', 'Delegate to the agent (a)', 'Take back from the agent (u)', 'Previous row (k)', 'Next row (j)'],
         nav: [LIT_COLOR, LIT_COLOR],
       })
     await pressAndRead('j', delRows11[3] ?? mainRows11[0]!, 'j from unbelled delegated row steps to next row in page order')
@@ -6852,7 +6892,7 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
       cls: 'key-buttons-guests floor touch',
       linedUp: true,
       bottom: 50,
-      btnSizes: Array(6).fill([32, 32]),
+      btnSizes: Array(7).fill([32, 32]),
       floorShown: true,
       floorBottom: 44,
       floorHeight: 44,
@@ -6880,8 +6920,8 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
     const phoneP1 = await phoneBoxes()
     expect(
       [phoneP1.visual, phoneP1.gaps, phoneP1.up.left, phoneP1.floorWidth],
-      'phone second row places up/down first at left 10 with 18 px group gap and 254 px floor',
-    ).toEqual([['up', 'down', 'agent', 'done', 'snooze', 'cancel'], [6, 18, 6, 6, 6], 10, 254])
+      'phone second row places up/down first at left 10 with 18 px group gap and 292 px floor',
+    ).toEqual([['up', 'down', 'history', 'agent', 'done', 'snooze', 'cancel'], [6, 18, 6, 6, 6, 6], 10, 292])
     const lastMain = (await rowsNow()).filter((n): n is string => !!n).slice(-1)[0]!
     await userSet(page, lastMain)
     await expect.poll(() => phoneBoxes().then(b => b.visual.length), { timeout: 5_000 }).toBeGreaterThanOrEqual(6)
@@ -7013,7 +7053,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await page.evaluate(() => void window._create('#sm_two\n#todo second shortcuts todo'))
     await expect.poll(() => savedId(page, '#sm_two'), { timeout: 30_000 }).toBeTruthy()
     await expect.poll(() => page.locator('.todoer-widget').first().locator('.list-item-container').count(), { timeout: 30_000 }).toBe(3)
-    await expect.poll(() => page.evaluate(() => ((window as any)._shortcuts?.todoer ?? []).length), { timeout: 30_000 }).toBe(14)
+    await expect.poll(() => page.evaluate(() => ((window as any)._shortcuts?.todoer ?? []).length), { timeout: 30_000 }).toBe(15)
 
     const mainRows = () =>
       page.evaluate(() => {
@@ -7065,13 +7105,16 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await menu.locator('.tabs > button', { hasText: 'window' }).click()
     await expect
       .poll(() => shown().then(s => s && [s.view, s.on, s.where, s.sections]), { message: 'window tab switches view and keeps menu open', timeout: 5_000 })
-      .toEqual(['window', ['window'], null, [['todoer', 14]]])
+      .toEqual(['window', ['window'], null, [['todoer', 15]]])
     const windowRows = await rowsShown()
     expect(windowRows[0], 'reference view includes condition in brackets').toBe(
       'j\tthe next row (a row is selected: through every list on the page, round and round)',
     )
-    expect(windowRows, 'reference view lists h history entry with its condition').toContain(
-      'h\topen item history (a saved item is selected, and the pusher has a destination)',
+    expect(windowRows, 'reference view lists h show/hide last change entries with their conditions').toEqual(
+      expect.arrayContaining([
+        'h\tshow last change (a saved item is selected, and last change is off)',
+        'h\thide last change (a saved item is selected, and last change is on)',
+      ]),
     )
     expect(windowRows.slice(-2), 'reference view lists role-agnostic w entries').toEqual([
       'w\tlink with the other window (another window of the app is open, and this window is not linked)',
@@ -7091,7 +7134,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await menu.locator('.tabs > button', { hasText: 'all' }).click()
     await expect
       .poll(() => shown().then(s => s && [s.view, s.on, s.sections]), { message: 'all tab switches view and keeps menu open', timeout: 5_000 })
-      .toEqual(['all', ['all'], [['todoer', 14]]])
+      .toEqual(['all', ['all'], [['todoer', 15]]])
 
     await menu.locator('.tabs > button', { hasText: 'now' }).click()
     await expect
@@ -7106,31 +7149,33 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await page.keyboard.press('Shift+Slash')
     await expect(menu, 'same key closes shortcuts menu').toBeHidden({ timeout: 5_000 })
 
-    // 3. First todo row selected: both j and k (cycling), plus its button keys (a, d, s, x)
+    // 3. First todo row selected: both j and k (cycling), plus its button keys (a, d, s, x, h)
     await page.keyboard.press('j')
     await expect.poll(() => boxNow().then(b => b.trim()), { timeout: 5_000 }).toBe('#sm_two')
     await page.keyboard.press('Shift+Slash')
     await expect(menu).toBeVisible({ timeout: 5_000 })
-    expect(await rowsShown(), 'first todo row selected: j, k (cycling), a, d, s, x').toEqual([
+    expect(await rowsShown(), 'first todo row selected: j, k (cycling), a, d, s, x, h').toEqual([
       'j\tthe next row',
       'k\tthe previous row',
       'a\tdelegate to the agent',
       'd\tdone',
       's\tsnooze',
       'x\tdelete, after a question',
+      'h\tshow last change',
     ])
     await page.keyboard.press('Escape')
     await expect(menu).toBeHidden({ timeout: 5_000 })
 
-    // 4. Reply row in the middle (with bell): j, k, and b alone
+    // 4. Reply row in the middle (with bell): j, k, b, and h
     await page.keyboard.press('j')
     await expect.poll(() => boxNow().then(b => b.trim()), { timeout: 5_000 }).toBe('#sm_reply/0')
     await page.keyboard.press('Shift+Slash')
     await expect(menu).toBeVisible({ timeout: 5_000 })
-    expect(await rowsShown(), 'reply row in middle with bell: j, k, b alone').toEqual([
+    expect(await rowsShown(), 'reply row in middle with bell: j, k, b, h').toEqual([
       'j\tthe next row',
       'k\tthe previous row',
       'b\tclear the bell',
+      'h\tshow last change',
     ])
     await page.keyboard.press('Shift+Slash')
     await expect(menu).toBeHidden({ timeout: 5_000 })
@@ -7140,13 +7185,14 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await expect.poll(() => boxNow().then(b => b.trim()), { message: 'j moves from middle reply to last row #sm_one', timeout: 5_000 }).toBe('#sm_one')
     await page.keyboard.press('Shift+Slash')
     await expect(menu).toBeVisible({ timeout: 5_000 })
-    expect(await rowsShown(), 'last row of main list lists j (wraps round) along with k and bins').toEqual([
+    expect(await rowsShown(), 'last row of main list lists j (wraps round) along with k, bins, and h').toEqual([
       'j\tthe next row',
       'k\tthe previous row',
       'a\tdelegate to the agent',
       'd\tdone',
       's\tsnooze',
       'x\tdelete, after a question',
+      'h\tshow last change',
     ])
     await page.keyboard.press('Escape')
     await expect(menu).toBeHidden({ timeout: 5_000 })
@@ -7456,10 +7502,11 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
       .not.toBe('TEXTAREA')
     await page.keyboard.press('Shift+Slash')
     await expect(menu).toBeVisible({ timeout: 5_000 })
-    expect(await rowsShown(), 'dirty unfocused todo editor hides a, d, x and keeps j, k, and s').toEqual([
+    expect(await rowsShown(), 'dirty unfocused todo editor hides a, d, x and keeps j, k, s, and h').toEqual([
       'j\tthe next row',
       'k\tthe previous row',
       's\tsnooze',
+      'h\tshow last change',
     ])
     await page.keyboard.press('Escape')
     await expect(menu).toBeHidden({ timeout: 5_000 })
@@ -7480,6 +7527,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
       'd\tdone',
       's\tsnooze',
       'x\tdelete, after a question',
+      'h\tshow last change',
     ])
     await page.keyboard.press('Escape')
     await expect(menu).toBeHidden({ timeout: 5_000 })
@@ -7500,13 +7548,14 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await unfocus()
     await page.keyboard.press('Shift+Slash')
     await expect(menu).toBeVisible({ timeout: 5_000 })
-    expect(await rowsShown(), 'off-list snoozed todo opens menu on walk first/last and a, d, s (unsnooze), x').toEqual([
+    expect(await rowsShown(), 'off-list snoozed todo opens menu on walk first/last and a, d, s (unsnooze), x, h').toEqual([
       'j\tthe first row',
       'k\tthe last row',
       'a\tdelegate to the agent',
       'd\tdone',
       's\tunsnooze',
       'x\tdelete, after a question',
+      'h\tshow last change',
     ])
     await page.keyboard.press('Escape')
     await expect(menu).toBeHidden({ timeout: 5_000 })
@@ -7592,7 +7641,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     ])
     await menu.locator('.tabs > button', { hasText: 'window' }).click()
     await expect.poll(() => shown().then(s => s?.sections), { timeout: 5_000 }).toEqual([
-      ['todoer', 14],
+      ['todoer', 15],
       ['extra item', 3],
     ])
     await menu.locator('.tabs > button', { hasText: 'box' }).click()
@@ -8190,6 +8239,7 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
     expect(await stripButtons(a), 'list window shows strip buttons for marked row').toEqual([
       ['up', 'Previous row (k)'],
       ['down', 'Next row (j)'],
+      ['history', 'Show last change (h)'],
       ['agent', 'Delegate to the agent (a)'],
       ['done', 'Done (d)'],
       ['snooze', 'Snooze (s)'],
@@ -8272,11 +8322,41 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
       'second click on selected row opens no editor and holds scroll',
     ).toEqual([false, headerTop])
 
-    // j moves to next row in B while A stays on #todo at headerTop with no scrollTo shadow
+    // Linked last-change toggle (point 3): clicking history in list window A toggles B's view in place
+    // (A keeps #todo, headerTop, and zero change views); j in A moves B's change view to names[5] while
+    // holding A's scroll; clicking B's close button turns the toggle off in both B and A
+    const histBtnA = a.locator('.todoer-bin-buttons button.history')
+    const histBoxA = (await histBtnA.boundingBox())!
+    const bId4 = await b.evaluate(n => window._item(n, true)?.id ?? null, names[4]!)
+    const bId5 = await b.evaluate(n => window._item(n, true)?.id ?? null, names[5]!)
+    await a.mouse.click(histBoxA.x + histBoxA.width / 2, histBoxA.y + histBoxA.height / 2)
+    await expect
+      .poll(() => histBtnA.evaluate(el => [getComputedStyle(el).color, el.getAttribute('title')]), {
+        message: 'list window history button lights up when toggled on',
+        timeout: 5_000,
+      })
+      .toEqual(['rgb(102, 255, 255)', 'Showing last change. Hide (h)'])
+    await expect(
+      b.locator(`#super-container-${bId4} .last-change-view .lc-header`),
+      'item window B shows last-change view on names[4] after history click in A',
+    ).toBeVisible({ timeout: 10_000 })
+    await expect(a.locator('.last-change-view'), 'list window A does not open an off-screen change view').toHaveCount(0)
+    expect(Math.abs((await top(a)) - headerTop) <= 2, 'list window A keeps headerTop on history click').toBe(true)
+
+    // j moves to next row in B (change view follows to names[5]) while A stays on #todo at headerTop with no scrollTo shadow
     await unfocus(a)
     await a.keyboard.press('j')
     await expect.poll(() => boxNow(b), { message: 'B follows j in A', timeout: 5_000 }).toBe(names[5])
     await expect.poll(() => selectedRowName(a), { message: 'A marks next row on j', timeout: 5_000 }).toBe(names[5])
+    await expect(
+      b.locator(`#super-container-${bId5} .last-change-view .lc-header`),
+      'B last-change view follows j in A onto names[5]',
+    ).toBeVisible({ timeout: 10_000 })
+    await expect(
+      b.locator(`#super-container-${bId4} .last-change-view`),
+      'B clears names[4] last-change view when selection steps to names[5]',
+    ).toHaveCount(0, { timeout: 5_000 })
+    await expect(a.locator('.last-change-view'), 'list window A still opens no change view after j').toHaveCount(0)
     await a.waitForTimeout(200)
     expect(
       [
@@ -8286,6 +8366,17 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
       ],
       'list window keeps #todo, headerTop, and zero scrollTo shadow on j',
     ).toEqual(['#todo', true, false])
+
+    // Closing the view in B turns the linked toggle off in both B and A
+    await b.locator(`#super-container-${bId5} .last-change-view .lc-close`).click()
+    await expect(b.locator('.last-change-view'), 'closing view in B clears B change view').toHaveCount(0, { timeout: 5_000 })
+    await expect(b.locator(`#super-container-${bId5} .item > .content`), 'B returns names[5] to own drawing').toBeVisible({ timeout: 5_000 })
+    await expect
+      .poll(() => histBtnA.evaluate(el => [getComputedStyle(el).color, el.getAttribute('title')]), {
+        message: 'closing view in B syncs toggle off back to list window A',
+        timeout: 5_000,
+      })
+      .toEqual(['rgb(204, 204, 204)', 'Show last change (h)'])
 
     // Wheel moves A freely; clicking a row still in view keeps A right where it was, with zero scroll events
     await a.mouse.move(400, 300)
@@ -11011,6 +11102,405 @@ test('snooze dialog remembers the last choice across immediate s+Enter and page 
     expect(thirdSnoozed.storedChoice, 'localStorage remembers 1h').toEqual({ label: '1h' })
 
     expect(errors, 'no console errors or pageerrors in snooze-last-choice row').toEqual([])
+  } finally {
+    await context.close()
+  }
+})
+
+// IN-PLACE LAST-CHANGE VIEW AND PERSISTENT TOGGLE:
+// h and the history button toggle last-change on/off (also without #pusher); the view draws in
+// place on the selected item with added lines green, removed lines struck in red, unchanged
+// stretches folded, and its own drawing gone; j moves selection and moves the view; an outside
+// admin save updates the shown view; opening and closing the editor restores the view; h again
+// restores both items; a single-save item says no earlier version is stored; hostile copy+text
+// (macro, raw HTML, command link, address) stays strictly inert; zero requests go to GitHub.
+test('last-change persistent toggle renders in place across j/k, outside saves, editor open/close, single-save, and hostile text with no GitHub requests', async ({ browser }) => {
+  const db = firestore()
+  for (const col of ['items', 'history']) {
+    const stale = await db.collection(col).where('user', '==', LAST_CHANGE_USER.uid).get()
+    for (const doc of stale.docs) await doc.ref.delete()
+  }
+  await db.collection('users').doc(LAST_CHANGE_USER.uid).delete()
+
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: false })
+  const page = await context.newPage()
+  const errors: string[] = []
+  const blockedNetwork: string[] = []
+  let watchNetwork = false
+  page.on('dialog', dialog => void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss()))
+  page.on('console', msg => void (msg.type() == 'error' && !/ERR_NAME_NOT_RESOLVED|#template\/example/.test(msg.text()) && errors.push(msg.text())))
+  page.on('pageerror', err => void errors.push(`pageerror: ${err.message}`))
+  page.on('request', req => {
+    if (watchNetwork && /github\.com|githubusercontent\.com|evil\.example/i.test(req.url())) {
+      blockedNetwork.push(req.url())
+    }
+  })
+
+  try {
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+    await page.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(page, LAST_CHANGE_USER)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+    expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+    const saved = () =>
+      expect
+        .poll(() => page.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { message: 'all items saved', timeout: 60_000 })
+        .toBe(true)
+    await saved()
+    await page.reload()
+    await loaded(page)
+    errors.length = 0
+
+    // No GitHub (or evil.example) requests allowed anywhere after install/reload
+    watchNetwork = true
+
+    await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => page.locator('.todoer-widget').count(), { message: 'todoer widgets mounted', timeout: 30_000 }).toBe(2)
+
+    const historyCount = async (itemSavedId: string) =>
+      (await db.collection('history').where('user', '==', LAST_CHANGE_USER.uid).where('item', '==', itemSavedId).get()).size
+
+    // Two todo items saved twice each (plus a single-save plain item and a placeholder for hostile text)
+    const TWO_V1 = '#lc_two\n#todo Update deployment checklist\n- check emulator rules\n- old staging step\n- verify metrics'
+    const TWO_V2 = '#lc_two\n#todo Update deployment checklist\n- check emulator rules\n- new production rollout step\n- verify metrics'
+    const TWO_V3 = '#lc_two\n#todo Update deployment checklist\n- check emulator rules\n- agent verified rollout step\n- verify metrics'
+
+    const ONE_V1 = [
+      '#lc_one',
+      '#todo Ship the in-place last-change view',
+      '- Design decisions',
+      '    - [ ] Render panel in modal dialog',
+      '    - [x] Probe history copy ordering',
+      '    - [x] Cap history reads at 20 copies',
+      '- Implementation notes',
+      '    - Keep existing Firestore index',
+      '    - Use server timestamp field `saved_at`',
+      '    - Pre-scan code fences before folding',
+      '    - Preserve nested list indentation',
+      '    - Render inline **Markdown** inertly',
+      '    - Skip linkifying bare addresses',
+      '- Verification',
+      '    - [x] Unit table for diff, fold, and ordering',
+      '    - [ ] Capture desktop and phone screenshots',
+      '    - [ ] Run three separate browser invocations',
+    ].join('\n')
+    const ONE_V2 = [
+      '#lc_one',
+      '#todo Ship the in-place last-change view',
+      '- Design decisions',
+      '    - [x] Render change view **in place** with persistent toggle',
+      '    - [x] Probe history copy ordering',
+      '    - [x] Cap history reads at 20 copies',
+      '- Implementation notes',
+      '    - Keep existing Firestore index',
+      '    - Use server timestamp field `saved_at`',
+      '    - Pre-scan code fences before folding',
+      '    - Preserve nested list indentation',
+      '    - Render inline **Markdown** inertly',
+      '    - Skip linkifying bare addresses',
+      '- Verification',
+      '    - [x] Unit table for diff, fold, and ordering',
+      '    - [x] Capture **desktop** and **phone** screenshots',
+      '    - [x] Verify hostile text stays inert',
+      '    - [ ] Run three separate browser invocations',
+    ].join('\n')
+
+    const SINGLE_V1 = '#lc_single\nPlain item saved only once.'
+
+    // Create #lc_two first so #lc_one sits above it in the main todo list (j steps #lc_one -> #lc_two)
+    await page.evaluate(t => void window._create(t), TWO_V1)
+    await saved()
+    const twoId = (await savedId(page, '#lc_two'))!
+    await expect.poll(() => historyCount(twoId), { message: '#lc_two v1 history written', timeout: 15_000 }).toBe(1)
+    await page.evaluate(t => void window._item('#lc_two')!.write(t, ''), TWO_V2)
+    await saved()
+    await expect.poll(() => historyCount(twoId), { message: '#lc_two v2 history written', timeout: 15_000 }).toBe(2)
+
+    await page.evaluate(t => void window._create(t), ONE_V1)
+    await saved()
+    const oneId = (await savedId(page, '#lc_one'))!
+    await expect.poll(() => historyCount(oneId), { message: '#lc_one v1 history written', timeout: 15_000 }).toBe(1)
+    await page.evaluate(t => void window._item('#lc_one')!.write(t, ''), ONE_V2)
+    await saved()
+    await expect.poll(() => historyCount(oneId), { message: '#lc_one v2 history written', timeout: 15_000 }).toBe(2)
+
+    // Verify app-written history documents carry serverTimestamp `saved_at`
+    const oneHistSnap = await db.collection('history').where('user', '==', LAST_CHANGE_USER.uid).where('item', '==', oneId).get()
+    expect(
+      oneHistSnap.docs.every(d => typeof d.data().saved_at?.toMillis === 'function'),
+      'app-written history docs carry server saved_at Timestamp',
+    ).toBe(true)
+
+    await page.evaluate(t => void window._create(t), SINGLE_V1)
+    await saved()
+    const singleId = (await savedId(page, '#lc_single'))!
+    await expect.poll(() => historyCount(singleId), { message: '#lc_single history written', timeout: 15_000 }).toBe(1)
+
+    await page.evaluate(t => void window._create(t), '#lc_hostile\nplaceholder text')
+    await saved()
+    const hostileId = (await savedId(page, '#lc_hostile'))!
+    await expect.poll(() => historyCount(hostileId), { message: '#lc_hostile placeholder history written', timeout: 15_000 }).toBe(1)
+
+    const itemSessionId = (name: string) => page.evaluate(n => window._item(n, true)?.id ?? null, name)
+    const oneDomId = (await itemSessionId('#lc_one'))!
+    const twoDomId = (await itemSessionId('#lc_two'))!
+    const singleDomId = (await itemSessionId('#lc_single'))!
+    const hostileDomId = (await itemSessionId('#lc_hostile'))!
+    const oneBox = page.locator(`#super-container-${oneDomId}`)
+    const twoBox = page.locator(`#super-container-${twoDomId}`)
+    const singleBox = page.locator(`#super-container-${singleDomId}`)
+    const hostileBox = page.locator(`#super-container-${hostileDomId}`)
+
+    const boxNow = () => page.evaluate(() => ((window as any).MindBox.get() as string).trim())
+    const selectItem = async (name: string) => {
+      await userSet(page, name)
+      await expect.poll(boxNow, { message: `selected ${name}`, timeout: 5_000 }).toBe(name)
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    }
+    const histButton = () => page.locator('.todoer-bin-buttons > button.history')
+
+    await test.step('toggle on without #pusher, render marks, and verify desktop + 375 px phone fit', async () => {
+      await selectItem('#lc_one')
+      await expect(oneBox.locator('.item > .content'), '#lc_one draws itself before toggle').toBeVisible({ timeout: 5_000 })
+      await expect(oneBox.locator('.last-change-view'), 'no change view before h').toHaveCount(0)
+      await expect(histButton(), 'history button offered without #pusher').toBeVisible({ timeout: 5_000 })
+      await expect
+        .poll(() => histButton().evaluate(el => [getComputedStyle(el).color, el.getAttribute('title')]), { timeout: 5_000 })
+        .toEqual(['rgb(204, 204, 204)', 'Show last change (h)'])
+
+      await page.keyboard.press('h')
+      await expect(oneBox.locator('.last-change-view .lc-body'), '#lc_one shows diff body in place').toBeVisible({ timeout: 10_000 })
+      await expect(oneBox.locator('.item > .content'), '#lc_one own drawing is gone while in change view').toHaveCount(0)
+      await expect(oneBox.locator('.lc-when'), 'stamped copy header says since <time>').toContainText(/^since /)
+      await expect
+        .poll(() => histButton().evaluate(el => [getComputedStyle(el).color, el.getAttribute('title')]), { timeout: 5_000 })
+        .toEqual(['rgb(102, 255, 255)', 'Showing last change. Hide (h)'])
+
+      const oneAdded = oneBox.locator('.lc-line.lc-added').filter({ hasText: 'Render change view in place with persistent toggle' })
+      const oneRemoved = oneBox.locator('.lc-line.lc-removed').filter({ hasText: 'Render panel in modal dialog' })
+      await expect(oneAdded, 'added line in #lc_one is visible').toBeVisible()
+      await expect(oneRemoved, 'removed line in #lc_one is visible').toBeVisible()
+      await expect(oneBox.locator('.lc-fold'), 'unchanged middle stretch is folded').toHaveCount(1)
+      const oneMarks = await oneBox.evaluate(root => {
+        const added = root.querySelector('.lc-line.lc-added') as HTMLElement
+        const removed = root.querySelector('.lc-line.lc-removed') as HTMLElement
+        const removedText = removed.querySelector('.lc-text') as HTMLElement
+        const header = root.querySelector('.lc-header')!.getBoundingClientRect()
+        const menu = root.querySelector('.item-menu')!.getBoundingClientRect()
+        const closeBtn = root.querySelector('.lc-close')!.getBoundingClientRect()
+        return {
+          addedBg: getComputedStyle(added).backgroundColor,
+          addedBorder: getComputedStyle(added).borderLeftColor,
+          removedBg: getComputedStyle(removed).backgroundColor,
+          removedLine: getComputedStyle(removedText).textDecorationLine,
+          closeClearsMenu: closeBtn.right <= menu.left + 1 || closeBtn.top >= menu.bottom - 1,
+          headerVisible: header.height > 0,
+        }
+      })
+      expect(oneMarks.addedBg, 'added line carries green tint').toContain('64, 192, 96')
+      expect(oneMarks.addedBorder, 'added line carries green border').toBe('rgb(76, 159, 98)')
+      expect(oneMarks.removedBg, 'removed line carries red tint').toContain('224, 82, 82')
+      expect(oneMarks.removedLine, 'removed line is struck through').toContain('line-through')
+      expect(oneMarks.closeClearsMenu, 'header close control does not collide with item-menu at desktop width').toBe(true)
+
+      // 375 px phone fit is ALWAYS asserted; screenshots are saved when LAST_CHANGE_SHOTS_DIR or tmp/shots exists
+      const shotsDir = process.env.LAST_CHANGE_SHOTS_DIR || resolve('../../tmp/shots')
+      const saveShots = !!process.env.LAST_CHANGE_SHOTS_DIR || existsSync(shotsDir)
+      if (saveShots) {
+        mkdirSync(shotsDir, { recursive: true })
+        await page.evaluate(() => (window as any)._update_dom())
+        await page.screenshot({ path: resolve(shotsDir, 'last_change_desktop.png') })
+      }
+      await page.setViewportSize({ width: 375, height: 812 })
+      await page.evaluate(() => (window as any)._update_dom())
+      await expect
+        .poll(
+          () =>
+            oneBox.evaluate(root => {
+              const item = root.querySelector('.last-change-item') as HTMLElement
+              const closeBtn = root.querySelector('.lc-close')!.getBoundingClientRect()
+              const menu = root.querySelector('.item-menu')!.getBoundingClientRect()
+              return {
+                fitsWidth: item.scrollWidth <= item.clientWidth + 1,
+                closeClearsMenu: closeBtn.right <= menu.left + 1 || closeBtn.top >= menu.bottom - 1,
+              }
+            }),
+          { message: 'change view fits 375 px phone width without overflow or menu collision', timeout: 5_000 },
+        )
+        .toEqual({ fitsWidth: true, closeClearsMenu: true })
+      if (saveShots) {
+        await page.screenshot({ path: resolve(shotsDir, 'last_change_phone.png') })
+      }
+      await page.setViewportSize({ width: 1280, height: 800 })
+      await page.evaluate(() => (window as any)._update_dom())
+    })
+
+    const showMore = page.locator('.toggle.show').first()
+
+    await test.step('j moves view to #lc_two and restores #lc_one', async () => {
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+      await page.keyboard.press('j')
+      await expect.poll(boxNow, { message: 'j moved selection to #lc_two', timeout: 5_000 }).toBe('#lc_two')
+      await expect(twoBox.locator('.last-change-view .lc-body'), '#lc_two enters change view on j').toBeVisible({ timeout: 10_000 })
+      await expect(twoBox.locator('.item > .content'), '#lc_two own drawing is gone while in change view').toHaveCount(0)
+      await expect(twoBox.locator('.lc-line.lc-added').filter({ hasText: 'new production rollout step' })).toBeVisible()
+      await expect(twoBox.locator('.lc-line.lc-removed').filter({ hasText: 'old staging step' })).toBeVisible()
+      if ((await showMore.count()) > 0) await showMore.click()
+      await expect(oneBox.locator('.item > .content'), '#lc_one returns to its own drawing on j').toBeVisible({ timeout: 10_000 })
+      await expect(oneBox.locator('.last-change-view'), '#lc_one leaves change view on j').toHaveCount(0)
+    })
+
+    await test.step('three same-time saves pick v2 -> v3 via saved_at DESC with no approximate note', async () => {
+      await page.evaluate(() => void window._create('#lc_log #_log\nkeep-time step one'))
+      await saved()
+      const logId = (await savedId(page, '#lc_log'))!
+      await expect.poll(() => historyCount(logId), { message: '#lc_log v1 history written', timeout: 15_000 }).toBe(1)
+      await page.evaluate(() => void (window._item('#lc_log') as any).write('#lc_log #_log\nkeep-time step two', '', { keep_time: true }))
+      await saved()
+      await expect.poll(() => historyCount(logId), { message: '#lc_log v2 history written', timeout: 15_000 }).toBe(2)
+      await page.evaluate(() => void (window._item('#lc_log') as any).write('#lc_log #_log\nkeep-time step three', '', { keep_time: true }))
+      await saved()
+      await expect.poll(() => historyCount(logId), { message: '#lc_log v3 history written', timeout: 15_000 }).toBe(3)
+      const logHistSnap = await db.collection('history').where('user', '==', LAST_CHANGE_USER.uid).where('item', '==', logId).get()
+      const logTimes = new Set(logHistSnap.docs.map(d => d.data().time))
+      expect(logTimes.size, 'all three #lc_log history copies share the same item time').toBe(1)
+      const logDomId = (await itemSessionId('#lc_log'))!
+      const logBox = page.locator(`#super-container-${logDomId}`)
+      await selectItem('#lc_log')
+      await expect(logBox.locator('.last-change-view .lc-body'), '#lc_log enters change view').toBeVisible({ timeout: 15_000 })
+      const logLines = await logBox.evaluate(root => ({
+        removed: [...root.querySelectorAll('.lc-line.lc-removed .lc-text')].map(el => el.textContent ?? ''),
+        added: [...root.querySelectorAll('.lc-line.lc-added .lc-text')].map(el => el.textContent ?? ''),
+        uncertain: root.querySelectorAll('.lc-uncertain').length,
+      }))
+      expect(logLines.removed, 'three same-time saves show step two (not stale step one) as the removed line').toEqual(['keep-time step two'])
+      expect(logLines.added, 'three same-time saves show step three as the added line').toEqual(['keep-time step three'])
+      expect(logLines.uncertain, 'server-ordered stamped copies carry no approximate note').toBe(0)
+    })
+
+    await test.step('outside admin save refreshes view, editor handoff, h/close off, and single-save message', async () => {
+      await selectItem('#lc_two')
+      await expect(twoBox.locator('.last-change-view .lc-body'), '#lc_two re-enters change view before outside save').toBeVisible({ timeout: 10_000 })
+      await rewriteText(twoId, () => TWO_V3, LAST_CHANGE_SECRET)
+      await expect(
+        twoBox.locator('.lc-line.lc-added').filter({ hasText: 'agent verified rollout step' }),
+        'change view refreshes on outside admin save',
+      ).toBeVisible({ timeout: 15_000 })
+      await expect(
+        twoBox.locator('.lc-line.lc-removed').filter({ hasText: 'new production rollout step' }),
+        'previous saved text becomes removed line after outside save',
+      ).toBeVisible({ timeout: 15_000 })
+
+      await twoBox.locator('.lc-body').click()
+      const twoEditor = twoBox.locator('textarea')
+      await expect(twoEditor, 'clicking diff body opens the item editor').toBeVisible({ timeout: 5_000 })
+      await expect(twoBox.locator('.last-change-view'), 'change view yields to open editor').toHaveCount(0)
+      await page.keyboard.press('Escape')
+      await expect(twoEditor, 'Escape closes the item editor').toHaveCount(0, { timeout: 5_000 })
+      await expect(twoBox.locator('.last-change-view .lc-body'), 'change view returns after editor closes').toBeVisible({ timeout: 10_000 })
+      await expect(twoBox.locator('.lc-line.lc-added').filter({ hasText: 'agent verified rollout step' })).toBeVisible()
+
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+      await page.keyboard.press('h')
+      await expect(page.locator('.last-change-view'), 'h off removes all change views').toHaveCount(0, { timeout: 5_000 })
+      if ((await showMore.count()) > 0) await showMore.click()
+      await expect(oneBox.locator('.item > .content'), '#lc_one draws itself when toggle off').toBeVisible({ timeout: 5_000 })
+      await expect(twoBox.locator('.item > .content'), '#lc_two draws itself when toggle off').toBeVisible({ timeout: 5_000 })
+      await expect
+        .poll(() => histButton().evaluate(el => getComputedStyle(el).color), { timeout: 5_000 })
+        .toBe('rgb(204, 204, 204)')
+
+      await page.keyboard.press('h')
+      await expect(twoBox.locator('.last-change-view .lc-close')).toBeVisible({ timeout: 10_000 })
+      await twoBox.locator('.lc-close').click()
+      await expect(twoBox.locator('.last-change-view'), 'header close clears view').toHaveCount(0, { timeout: 5_000 })
+      await expect(twoBox.locator('.item > .content'), '#lc_two returns to own drawing after header close').toBeVisible({ timeout: 5_000 })
+      await expect
+        .poll(() => histButton().evaluate(el => getComputedStyle(el).color), { timeout: 5_000 })
+        .toBe('rgb(204, 204, 204)')
+
+      await selectItem('#lc_single')
+      await page.keyboard.press('h')
+      await expect(singleBox.locator('.last-change-view .lc-message'), 'single-save item reports no different version in recent history').toHaveText(
+        'No different version found in recent history.',
+        { timeout: 10_000 },
+      )
+    })
+
+    await test.step('hostile stored copy and current text stay strictly inert without idle-scan race', async () => {
+      // Counter macro lives ONLY in the stored history copy (removed side) so the route's idle macro
+      // scanner over current items cannot race it; current-text macro inertness is covered in the pure
+      // renderer unit table, while DOM inertness assertions cover BOTH sides here.
+      await selectItem('#lc_hostile')
+      await expect(hostileBox.locator('.last-change-view'), '#lc_hostile enters change view').toBeVisible({ timeout: 10_000 })
+      await page.evaluate(() => {
+        const w = window as any
+        w.__lc_macro_runs = 0
+        w.__lc_script_runs = 0
+      })
+
+      const { encryptWithSecret } = await import('../../src/crypto.js')
+      const HOSTILE_V1 = [
+        '#lc_hostile',
+        'old << (window.__lc_macro_runs = (window.__lc_macro_runs || 0) + 1) >>',
+        'old <img src="https://evil.example/old.png" onerror="window.__lc_script_runs++"> <b data-hostile="1">old-bold</b>',
+        'old `/delete` and https://evil.example/old and [old link](https://evil.example/old2)',
+      ].join('\n')
+      const HOSTILE_V2 = [
+        '#lc_hostile',
+        'new <script>window.__lc_script_runs = (window.__lc_script_runs || 0) + 1</script> <a href="https://evil.example/raw">raw</a>',
+        'new `/vault hostile` and https://evil.example/new and [new link](https://evil.example/new2)',
+      ].join('\n')
+      const nowMs = Date.now()
+      await db.collection('history').add({
+        item: hostileId,
+        user: LAST_CHANGE_USER.uid,
+        time: nowMs + 1000,
+        saved_at: new Date(nowMs + 1000),
+        cipher: await encryptWithSecret(JSON.stringify({ time: nowMs + 1000, text: HOSTILE_V1, attr: {} }), LAST_CHANGE_SECRET),
+      })
+      await rewriteText(hostileId, () => HOSTILE_V2, LAST_CHANGE_SECRET)
+
+      await expect(
+        hostileBox.locator('.lc-line.lc-added').filter({ hasText: 'https://evil.example/new' }),
+        'hostile added text renders visibly as plain text',
+      ).toBeVisible({ timeout: 15_000 })
+      await expect(
+        hostileBox.locator('.lc-line.lc-removed').filter({ hasText: 'https://evil.example/old2' }),
+        'hostile removed text renders visibly as plain text',
+      ).toBeVisible({ timeout: 15_000 })
+
+      const hostileAudit = await hostileBox.evaluate(root => {
+        const body = root.querySelector('.lc-body')!
+        const w = window as any
+        return {
+          liveNodes: body.querySelectorAll('a, img, svg, script, b, [data-hostile], .command-link, [data-command-link], .tag-link, [data-tag-link], [data-wiki-link]').length,
+          macroRuns: w.__lc_macro_runs,
+          scriptRuns: w.__lc_script_runs,
+          text: body.textContent ?? '',
+        }
+      })
+      expect(hostileAudit.liveNodes, 'diff body contains zero anchors, images, scripts, raw HTML, command links, or tag links').toBe(0)
+      expect(hostileAudit.macroRuns, 'hostile macro in stored copy did not execute').toBe(0)
+      expect(hostileAudit.scriptRuns, 'hostile markup/script did not execute').toBe(0)
+      expect(hostileAudit.text).toContain('<< (window.__lc_macro_runs')
+      expect(hostileAudit.text).toContain('<script>')
+      expect(hostileAudit.text).toContain('/delete')
+      expect(hostileAudit.text).toContain('/vault hostile')
+      expect(hostileAudit.text).toContain('https://evil.example/new')
+
+      // Restore benign text on #lc_hostile before switching toggle off so normal view never evaluates hostile text
+      await rewriteText(hostileId, () => '#lc_hostile\ncleaned up', LAST_CHANGE_SECRET)
+      await expect(hostileBox.locator('.lc-line.lc-added').filter({ hasText: 'cleaned up' })).toBeVisible({ timeout: 15_000 })
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+      await page.keyboard.press('h')
+      await expect(page.locator('.last-change-view')).toHaveCount(0, { timeout: 5_000 })
+    })
+
+    expect(blockedNetwork, 'zero network requests made to GitHub or evil.example by the view').toEqual([])
+    expect(errors, 'no console errors or pageerrors in last-change row').toEqual([])
   } finally {
     await context.close()
   }

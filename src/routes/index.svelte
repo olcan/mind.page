@@ -28,6 +28,9 @@
     query,
     where,
     orderBy,
+    limit,
+    startAfter,
+    serverTimestamp,
     onSnapshot,
     waitForPendingWrites,
     terminate,
@@ -44,6 +47,7 @@
   import { comparePinTerm } from '../pin_sort'
   import { parseWikiLinksConfig, wikiLinkHtml, wikiLinkRegExp } from '../wiki_links'
   import { reloadQuestion, unsavedName, unsavedNotice, type UnsavedEntry } from '../unsaved_list'
+  import { createLastChangeController, findPreviousCopy, type LastChangeView } from '../last_change'
   import Editor from '../components/Editor.svelte'
   import Item from '../components/Item.svelte'
   export let items = []
@@ -434,6 +438,7 @@
     window['_encrypt_item'] = encryptItem
     window['_decrypt_item'] = decryptItem
     window['_render_item'] = renderItem
+    window['_show_last_change'] = (id, options) => lastChangeController.show(id, options)
     window['_parse_tags'] = parseTags
     // wiki links (src/wiki_links.ts; design: the vault's notes/design/wiki_links.md): the
     // account's setting, applied through the setter alone (an item's #_init hook before the
@@ -5096,7 +5101,45 @@
     }
   }
 
+  let lastChange: LastChangeView | null = null
+  // (the signed-in user's own copies alone: on a shared page the rules would also answer for
+  // copies of the sharer's shared items, and showing a visitor an item's earlier text is a
+  // decision that was not made here)
+  const lastChangeController = createLastChangeController({
+    canShow: () => !fixed && !anonymous && !!user?.uid && !(typeof window !== 'undefined' && (window as any)._notification_account_left),
+    resolveItem: id => items[indexFromId.get(tempIdFromSavedId.get(id) ?? id)] ?? null,
+    findPrevious: async (savedId, currentText, cancelled) => {
+      const historyUser = fixed || anonymous ? null : user?.uid
+      if (!historyUser) return null
+      const histCol = collection(getFirestore(firebase), 'history')
+      const base = [where('user', '==', historyUser), where('item', '==', savedId)]
+      const read = async (...extra: any[]) =>
+        (await getDocsFromServer(query(histCol, ...base, ...extra))).docs.map((d: any) => {
+          const data = d.data()
+          return { doc: d, time: data.time, saved_at: data.saved_at, data }
+        })
+      return findPreviousCopy(currentText, {
+        cancelled,
+        readStampedPage: (pageSize, after) =>
+          read(orderBy('saved_at', 'desc'), ...(after ? [startAfter(after)] : []), limit(pageSize)),
+        readLegacy: limitCount => read(orderBy('time', 'desc'), limit(limitCount)),
+        decryptText: async entry => {
+          const copyObj = { ...(entry as any).data }
+          await decryptItem(copyObj)
+          return typeof copyObj.text === 'string' ? copyObj.text : null
+        },
+        onStampedError: e => console.debug('last change stamped query failed, falling back to time order:', e),
+      })
+    },
+    onChange: next => {
+      lastChange = next
+    },
+    locale: () => (typeof navigator !== 'undefined' ? navigator.language : undefined),
+    onError: e => console.error('last change error:', e),
+  })
+
   function resetUser() {
+    lastChangeController.clear()
     user = null
     // NOTE: we do not modify secret since resetUser() is used for initialization in onAuthStateChanged
     localStorage.removeItem('mindpage_user')
@@ -5964,6 +6007,7 @@
         dep.styleDepsString = itemStyleDepsString(dep)
       })
     }
+    if (!expandedPass) lastChangeController.onItemText(item.id, text, remote)
   }
 
   // NOTE: secret phrase is initialized OR retrieved only ONCE PER SESSION so that it can not be tampered with after having been used to decrypt existing items; otherwise account can contain items encrypted using different secret phrases, which would make the account unusable
@@ -6980,7 +7024,9 @@
                 item: item.savedId ?? item.id,
                 user: user.uid,
                 ...payload,
+                saved_at: serverTimestamp(),
               })
+              lastChangeController.onHistoryStored(item.id, item.savedId ?? item.id)
               console.debug(`added ${++added} of ${items.length} items to history`)
             })().catch(console.error)
           })
@@ -8083,9 +8129,13 @@
             // also save to history (using persistent doc.id) ...
             if (!readonly) {
               fenceV1Item(itemToSave) // the SECOND enqueue of the create payload (review 93 §2.2)
-              addDoc(collection(getFirestore(firebase), 'history'), { item: doc.id, ...itemToSave }).catch(
-                console.error
-              )
+              addDoc(collection(getFirestore(firebase), 'history'), {
+                item: doc.id,
+                ...itemToSave,
+                saved_at: serverTimestamp(),
+              })
+                .then(() => lastChangeController.onHistoryStored(item.id, doc.id))
+                .catch(console.error)
             }
           })
           .catch(e => {
@@ -8531,7 +8581,9 @@
           item: item.savedId,
           user: user.uid,
           ...itemToSave,
+          saved_at: serverTimestamp(),
         })
+        lastChangeController.onHistoryStored(item.id, item.savedId)
       })
       .finally(() => {
         if (item.saveTask == task) {
@@ -11661,6 +11713,7 @@
             win: window as unknown as RelayWindowLike,
             documentUid: confirmedUid,
             invalidateKeys: () => invalidateKeyState('external auth transition'),
+            onAccountLeft: () => lastChangeController.leaveAccount(),
             clearRelay,
             reload: () => location.reload(),
           })
@@ -14461,6 +14514,8 @@
                 aboveFold={item.aboveFold}
                 leader={item.leader}
                 runnable={item.runnable}
+                lastChangeHtml={lastChange?.id === item.id ? lastChange.html : ''}
+                onLastChangeClose={() => lastChangeController.close()}
               />
               {#if item.nextColumn >= 0 && item.index < hideIndex && (!fixed || item.index < hideIndexFixed - 1)}
                 <div class="section-separator">

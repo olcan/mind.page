@@ -459,12 +459,14 @@ export function createExternalAuthReloader(deps: {
   invalidateKeys: () => void
   clearRelay: (wanted: () => boolean) => Promise<unknown> | unknown
   reload: () => void
+  onAccountLeft?: () => void
 }): (confirmedUid: string | null | undefined) => Promise<void> | void {
   let clearInFlight: Promise<void> | null = null
   return (confirmedUid: string | null | undefined): Promise<void> | void => {
     deps.invalidateKeys()
     if (hasNotificationAccountChanged(deps.documentUid, confirmedUid)) {
       markNotificationAccountLeft(deps.win)
+      deps.onAccountLeft?.()
     }
     const needsClear = reconcileNotificationRelayAccount(deps.storage, confirmedUid)
     if (needsClear) {

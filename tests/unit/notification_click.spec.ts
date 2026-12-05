@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { createLastChangeController, type PreviousCopy } from '../../src/last_change.js'
 import {
   NOTIFICATION_CLICK_CLEAR,
   NOTIFICATION_CLICK_HELLO,
@@ -650,6 +651,82 @@ test('external auth reloader: after a canceled reload, a later callback for anot
   clearGates[2].resolve()
   await p4
   expect(reloads).toBe(4)
+})
+
+test('external auth reloader (point 5): leaving the account clears last-change view, voids in-flight read before navigation, and refuses later opens after a canceled reload', async () => {
+  const storage = memoryStorage({ [NOTIFICATION_RELAY_ACCOUNT_KEY]: 'uid-a' })
+  const win: RelayWindowLike = {}
+  const clearGate = deferred<void>()
+  let reloads = 0
+  let reads = 0
+  let pendingRead = deferred<PreviousCopy | null>()
+  const live = { id: 'it1', savedId: 's1', text: 'B' }
+  const ctrl = createLastChangeController({
+    canShow: () => !win._notification_account_left,
+    resolveItem: id => (id === live.id ? { ...live } : null),
+    findPrevious: () => {
+      reads++
+      pendingRead = deferred<PreviousCopy | null>()
+      return pendingRead.promise
+    },
+    onChange: () => {},
+  })
+
+  // Load A -> B, then start an in-flight refresh for C
+  expect(ctrl.show('it1')).toBe(true)
+  pendingRead.resolve({ text: 'A', storedAt: 1000, approximate: false })
+  await expect.poll(() => ctrl.current()?.html.includes('lc-removed')).toBe(true)
+  live.text = 'C'
+  ctrl.onItemText('it1', 'C')
+  const inFlight = pendingRead
+  expect(reads).toBe(2)
+
+  const reloader = createExternalAuthReloader({
+    storage,
+    win,
+    documentUid: 'uid-a',
+    invalidateKeys: () => {},
+    onAccountLeft: () => ctrl.leaveAccount(),
+    clearRelay: () => clearGate.promise,
+    reload: () => {
+      reloads++
+    },
+  })
+
+  // External sign-out in another tab: clears view and marks account left BEFORE clearRelay or reload
+  const p = reloader(null)
+  expect(ctrl.current()).toBeNull()
+  expect(win._notification_account_left).toBe(true)
+  expect(reloads).toBe(0)
+
+  // Resolving the previously in-flight read must NOT repopulate the view
+  inFlight.resolve({ text: 'B', storedAt: 2000, approximate: false })
+  await Promise.resolve()
+  expect(ctrl.current()).toBeNull()
+
+  // Reload is requested and canceled to keep a draft; later show() attempts must return false with zero reads
+  clearGate.resolve()
+  await p
+  expect(reloads).toBe(1)
+  expect(ctrl.show('it1')).toBe(false)
+  expect(ctrl.current()).toBeNull()
+  expect(reads).toBe(2)
+
+  // Same-account external transition must NOT invoke onAccountLeft
+  let sameLeft = 0
+  const sameReloader = createExternalAuthReloader({
+    storage: memoryStorage({ [NOTIFICATION_RELAY_ACCOUNT_KEY]: 'uid-a' }),
+    win: {},
+    documentUid: 'uid-a',
+    invalidateKeys: () => {},
+    onAccountLeft: () => {
+      sameLeft++
+    },
+    clearRelay: () => {},
+    reload: () => {},
+  })
+  sameReloader('uid-a')
+  expect(sameLeft).toBe(0)
 })
 
 test('external auth reloader: overlapping callback during in-flight cleanup waits for cleanup before one reload, then releases guard before navigation', async () => {

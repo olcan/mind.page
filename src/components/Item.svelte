@@ -187,6 +187,8 @@
   let warning = false
   export let target = false
   export let target_context = false
+  export let lastChangeHtml = ''
+  export let onLastChangeClose = () => {}
   let saveable = false
   // (what a save would write: the editor's draft while the item is edited, else its text. empty is as the end
   // of an edit reads it, nothing but whitespace and zero-width spaces)
@@ -349,6 +351,8 @@
     if ((e.target as HTMLElement).closest('.loading')) return
     // ignore clicks on inputs or buttons
     if (e.target.closest('input, button')) return
+    // ignore clicks in the last-change header bar (title, timestamp, GitHub link, close control)
+    if (e.target.closest('.lc-header, .lc-uncertain')) return
     // ignore clicks inside an inert frame (a canonical reply's dead frame, src/inert.ts): its
     // text is read and selected, its links are wired, and a click on it opens no editor (the
     // owner, 2026-09-27: a stray click in a long reply kept opening the item's editor). the same
@@ -1635,6 +1639,7 @@
   import { afterUpdate, onDestroy } from 'svelte'
   let container: HTMLDivElement
   let itemdiv: HTMLDivElement
+  let lastChangeDiv: HTMLDivElement
   // decoded vault-result values by marker (undefined for a malformed candidate): a canonical
   // body is rendered into its dead frame as inert markdown, a malformed one shows the fixed
   // placeholder as a text node (bridge design §2.2a, amended 2026-09-05)
@@ -2073,7 +2078,32 @@
     // replacement, and a retired chart/timer must not stay active for the whole editing session
     reapRetiredElems(id)
 
-    // itemdiv or its parent can be null, e.g. if we are editing, and if so we immediately adopt any cached elements
+    // in-place last-change view: wire its header controls and size the menu clearance without
+    // running any of the normal item's DOM passes (scripts, linkifiers, math, checkboxes, caches)
+    if (lastChangeDiv?.parentElement) {
+      const menu = lastChangeDiv.parentElement.querySelector('.item-menu') as HTMLElement | null
+      if (menu) {
+        const digits = menuDigits(index)
+        const zoom = (lastChangeDiv.closest('.items') as HTMLElement | null)?.style.zoom ?? ''
+        const size = menuSize(menu, zoom, digits)
+        const pad = menu.firstElementChild?.classList.contains('index') ? MENU_INDEX_PAD : 0
+        lastChangeDiv.style.setProperty('--lc-menu-room', Math.max(0, size.width - pad + 4) + 'px')
+      }
+      const closeBtn = lastChangeDiv.querySelector('.lc-close') as HTMLButtonElement | null
+      if (closeBtn) {
+        closeBtn.onmousedown = e => e.preventDefault()
+        closeBtn.onclick = e => {
+          e.stopPropagation()
+          onLastChangeClose()
+        }
+      }
+      const ghLink = lastChangeDiv.querySelector('.lc-github') as HTMLAnchorElement | null
+      if (ghLink) {
+        ghLink.onclick = e => e.stopPropagation()
+      }
+    }
+
+    // itemdiv or its parent can be null, e.g. if we are editing or showing last change, and if so we immediately adopt any cached elements
     if (!itemdiv?.parentElement) {
       window['_elem_cache'][id]?.forEach(adoptCachedElem)
       return
@@ -2973,26 +3003,39 @@
           <div class="state-marks">{#if previewable}<span class="state-mark previewable-mark" bind:this={previewableMark}></span>{/if}{#if pushable}<span class="state-mark pushable-mark" bind:this={pushableMark}></span>{/if}</div>
         {/if}
       </div>
-      <!-- NOTE: id for .item can be used to style specific items using #$id selector -->
-      <!-- capturing `toggle` listener (native `toggle` does not bubble) re-syncs drawn child tags when a `<details>` inside the item opens or closes -->
-      <div id={'item-' + id} class="item {styleDepsString}" bind:this={itemdiv} class:saving class:headerMinimal class:fixed on:toggle|capture={syncRepeatedChildTags}>
-        <!-- NOTE: arguments to toHTML (e.g. deephash) determine dependencies for (re)rendering -->
-        {@html toHTML(
-          text || placeholder,
-          id,
-          deephash,
-          labelUnique,
-          contextLabel,
-          missingTags,
-          danglingTags,
-          matchingTerms,
-          matchingTermsSecondary,
-          depsString,
-          dependentsString,
-          version,
-          childrenString
-        )}
-      </div>
+      {#if lastChangeHtml}
+        <div
+          id={'item-' + id}
+          class="item last-change-item"
+          bind:this={lastChangeDiv}
+          class:saving
+          class:headerMinimal
+          class:fixed
+        >
+          {@html lastChangeHtml}
+        </div>
+      {:else}
+        <!-- NOTE: id for .item can be used to style specific items using #$id selector -->
+        <!-- capturing `toggle` listener (native `toggle` does not bubble) re-syncs drawn child tags when a `<details>` inside the item opens or closes -->
+        <div id={'item-' + id} class="item {styleDepsString}" bind:this={itemdiv} class:saving class:headerMinimal class:fixed on:toggle|capture={syncRepeatedChildTags}>
+          <!-- NOTE: arguments to toHTML (e.g. deephash) determine dependencies for (re)rendering -->
+          {@html toHTML(
+            text || placeholder,
+            id,
+            deephash,
+            labelUnique,
+            contextLabel,
+            missingTags,
+            danglingTags,
+            matchingTerms,
+            matchingTermsSecondary,
+            depsString,
+            dependentsString,
+            version,
+            childrenString
+          )}
+        </div>
+      {/if}
     {/if}
     <div class="loading">
       {#if saving}
@@ -4522,6 +4565,247 @@
       font-weight: 700;
     } */
   }
+  /* in-place last-change view (src/last_change.ts): compact header clearing .item-menu plus
+     inert line-by-line diff body styled for dark item cards at desktop and phone widths */
+  .last-change-item > :global(.last-change-view) {
+    font-size: 16px;
+    line-height: 24px;
+  }
+  .last-change-item :global(.lc-header) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    font-size: 13px;
+    line-height: 20px;
+    color: #999;
+    padding-bottom: 6px;
+    margin-bottom: 6px;
+    padding-right: calc(
+      var(--lc-menu-room, 44px) + var(--item-mark-room, 0px) + var(--running-mark-room) +
+        var(--pushable-mark-room) + var(--previewable-mark-room)
+    );
+    border-bottom: 1px solid #262626;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  .last-change-item :global(.lc-title) {
+    color: #ddd;
+    font-weight: 600;
+  }
+  .last-change-item :global(.lc-when) {
+    color: #999;
+  }
+  .last-change-item :global(.lc-github) {
+    color: #79e;
+    text-decoration: none;
+    padding: 0 4px;
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.06);
+  }
+  .last-change-item :global(.lc-github:hover) {
+    text-decoration: underline;
+    background: rgba(255, 255, 255, 0.12);
+  }
+  .last-change-item :global(.lc-close) {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 1px solid #3a3a3a;
+    border-radius: 4px;
+    background: #222;
+    color: #ccc;
+    font-size: 15px;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .last-change-item :global(.lc-close:hover) {
+    background: #333;
+    color: #fff;
+  }
+  .last-change-item :global(.lc-uncertain) {
+    margin: 0 0 6px;
+    padding: 4px 8px;
+    border: 1px solid rgba(255, 180, 60, 0.45);
+    border-radius: 4px;
+    background: rgba(255, 180, 60, 0.12);
+    color: #f2d29b;
+    font-size: 12px;
+    line-height: 18px;
+  }
+  .last-change-item :global(.lc-message) {
+    padding: 6px 2px;
+    color: #aaa;
+    font-size: 14px;
+    line-height: 22px;
+  }
+  .last-change-item :global(.lc-message.lc-error) {
+    color: #f3b8b8;
+  }
+  .last-change-item :global(.lc-body) {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .last-change-item :global(.lc-line) {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    padding: 1px 6px 1px calc(6px + var(--lc-indent, 0) * 5px);
+    margin: 0 -6px;
+    border-left: 2px solid transparent;
+    border-radius: 3px;
+  }
+  .last-change-item :global(.lc-kept) {
+    color: #ccc;
+  }
+  .last-change-item :global(.lc-added) {
+    background: rgba(64, 192, 96, 0.16);
+    border-left-color: #4c9f62;
+    color: #c8f5d4;
+  }
+  .last-change-item :global(.lc-removed) {
+    background: rgba(224, 82, 82, 0.16);
+    border-left-color: #d45b5b;
+    color: #f3b8b8;
+  }
+  .last-change-item :global(.lc-removed > .lc-text) {
+    text-decoration: line-through;
+    text-decoration-color: rgba(240, 120, 120, 0.78);
+  }
+  .last-change-item :global(.lc-gutter) {
+    flex: none;
+    width: 12px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 13px;
+    line-height: 20px;
+    text-align: center;
+    -webkit-user-select: none;
+    user-select: none;
+    opacity: 0.9;
+  }
+  .last-change-item :global(.lc-added > .lc-gutter) {
+    color: #6de08a;
+  }
+  .last-change-item :global(.lc-removed > .lc-gutter) {
+    color: #f07878;
+  }
+  .last-change-item :global(.lc-text) {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .last-change-item :global(.lc-fold) {
+    margin: 4px -6px;
+    padding: 2px 8px;
+    font-size: 12px;
+    line-height: 18px;
+    color: #777;
+    border-top: 1px dashed #2a2a2a;
+    border-bottom: 1px dashed #2a2a2a;
+    text-align: center;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  .last-change-item :global(.lc-bullet) {
+    display: inline-block;
+    width: 12px;
+    color: #888;
+  }
+  .last-change-item :global(.lc-ol) {
+    display: inline-block;
+    margin-right: 5px;
+    color: #888;
+  }
+  .last-change-item :global(.lc-check) {
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    margin-right: 6px;
+    border: 1px solid #888;
+    border-radius: 3px;
+    vertical-align: -2px;
+    color: #ddd;
+    font-family: 'Open Sans', system-ui, sans-serif;
+    font-weight: 700;
+    font-size: 11px;
+    line-height: 1;
+  }
+  .last-change-item :global(.lc-check:not(.checked)) {
+    opacity: 0.65;
+  }
+  .last-change-item :global(.lc-check.checked::after) {
+    content: var(--tick);
+  }
+  .last-change-item :global(.lc-h) {
+    font-weight: 600;
+  }
+  .last-change-item :global(.lc-h1) {
+    font-size: 1.2em;
+  }
+  .last-change-item :global(.lc-h2) {
+    font-size: 1.12em;
+  }
+  .last-change-item :global(.lc-h3) {
+    font-size: 1.05em;
+  }
+  .last-change-item :global(.lc-quote) {
+    display: inline-block;
+    padding-left: 8px;
+    border-left: 2px solid #444;
+    color: #bbb;
+  }
+  .last-change-item :global(.lc-hr) {
+    display: block;
+    height: 1px;
+    margin: 10px 0;
+    background: #333;
+  }
+  .last-change-item :global(.lc-code),
+  .last-change-item :global(.lc-code-line),
+  .last-change-item :global(.lc-html) {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 13px;
+    line-height: 21px;
+    background: rgba(255, 255, 255, 0.075);
+    padding: 1px 4px;
+    border-radius: 3px;
+  }
+  .last-change-item :global(.lc-code-line) {
+    display: block;
+    white-space: pre-wrap;
+    background: rgba(255, 255, 255, 0.04);
+    padding: 0 6px;
+  }
+  .last-change-item :global(.lc-img) {
+    color: #999;
+    font-size: 13px;
+    font-style: italic;
+  }
+  @media only screen and (max-width: 600px) {
+    .last-change-item > :global(.last-change-view) {
+      font-size: 14px;
+      line-height: 21px;
+    }
+    .last-change-item :global(.lc-line) {
+      padding: 1px 4px 1px calc(4px + var(--lc-indent, 0) * 3.5px);
+      gap: 4px;
+    }
+    .last-change-item :global(.lc-code),
+    .last-change-item :global(.lc-code-line),
+    .last-change-item :global(.lc-html) {
+      font-size: 11.5px;
+      line-height: 18px;
+    }
+  }
+
   /* adapt to smaller iPhones (e.g. iPhone 12 mini) and Androids (even large ones like Galaxy S21 Ultra) */
   @media only screen and (max-width: 400px) {
     .item {
