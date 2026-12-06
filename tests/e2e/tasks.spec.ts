@@ -57,6 +57,9 @@ const SWITCH_USER: TestUser = { uid: 'tasks_switch_e2e', displayName: 'Tasks Swi
 // the waiting-rows and bells row's own account: #todoer installed from mind.items, both widgets
 const WAITS_USER: TestUser = { uid: 'tasks_waits_e2e', displayName: 'Tasks Waits', email: 'tasks_waits@e2e.test' }
 const WAITS_SECRET = secretFor(WAITS_USER, PHRASE)
+// the departed-row order row's own account: #todoer installed from mind.items, two windows
+const ORDER_USER: TestUser = { uid: 'tasks_order_e2e', displayName: 'Tasks Order', email: 'tasks_order@e2e.test' }
+const ORDER_SECRET = secretFor(ORDER_USER, PHRASE)
 // the service-worker notifications row's own account: real notification permission + active SW
 const NOTIFY_SW_USER: TestUser = { uid: 'tasks_notify_sw_e2e', displayName: 'Tasks Notify SW', email: 'tasks_notify_sw@e2e.test' }
 const NOTIFY_SW_SECRET = secretFor(NOTIFY_SW_USER, PHRASE)
@@ -83,7 +86,7 @@ type Command = { doc: string; wrapper: { name: string; item: Record<string, any>
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, NOTIFY_SW_USER, BIN_USER, SHORTCUTS_USER, WINDOW_USER, SHIFT_CLICK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, LAST_CHANGE_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, BIN_USER, SHORTCUTS_USER, WINDOW_USER, SHIFT_CLICK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, LAST_CHANGE_USER]) {
     const docs = await db.collection('items').where('user', '==', uid).get()
     for (const doc of docs.docs) await doc.ref.delete()
     await db.collection('users').doc(uid).delete()
@@ -2760,6 +2763,239 @@ test('waiting reply rows, a chat-todo question and its selection, todo bells, an
   await expect(targetArea, 'Shift+Enter saves and closes the editor').toHaveCount(0, { timeout: 15_000 })
   await expect(itemRow, 'editing the item by the user takes the waiting row away').toHaveCount(0, { timeout: 15_000 })
   await saved()
+})
+
+// DEPARTED ROWS FORGET THEIR SAVED PLACE (2026-12-06): dragging a waiting reply row into the
+// middle and clearing it drops its id from the saved order, so a new reply enters at the top in
+// both windows; completing a middle todo and making it a todo again enters at the top in both too.
+test('a cleared waiting reply and a completed todo leave the saved order and return at the top, in a second window too', async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1100, height: 700 }, deviceScaleFactor: 1, hasTouch: false })
+  const errors: string[] = []
+  const pageErrors: string[] = []
+  const rowDialogs: string[] = []
+  const watch = (p: Page, tag: string) => {
+    p.on('dialog', dialog => {
+      if (dialog.type() != 'beforeunload') rowDialogs.push(`${tag} ${dialog.type()}: ${dialog.message()}`)
+      void dialog.accept()
+    })
+    p.on(
+      'console',
+      msg =>
+        void (
+          msg.type() == 'error' &&
+          !/ERR_NAME_NOT_RESOLVED|#template\/example|missing (?:hidden tag: #)?(?:dependencies: )?agent\/vault/.test(msg.text()) &&
+          errors.push(`${tag}: ${msg.text()}`)
+        ),
+    )
+    p.on('pageerror', err => void pageErrors.push(`${tag} pageerror: ${err.message}`))
+  }
+  const a = await context.newPage()
+  watch(a, 'A')
+  const allSaved = (p: Page) =>
+    expect.poll(() => p.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { message: 'all items saved', timeout: 60_000 }).toBe(true)
+  const mainRowNames = (p: Page) =>
+    p.evaluate(() => {
+      const main = [...document.querySelectorAll('.todoer-widget')].find(
+        (w: any) => !w.closest('#cache-div, .column.hidden, .super-container.hidden') && !w._snoozed && !w._delegated,
+      )
+      return [...(main?.querySelectorAll('.list .list-item-container[data-id]') ?? [])].map(r => window._item(r.getAttribute('data-id')!, true)?.name ?? null)
+    })
+  const mainWidget = (p: Page) => p.locator('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget').first()
+
+  try {
+    expect(await interceptMindItems(a), 'mind.items local checkout required').toBe(true)
+    await a.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(a, ORDER_USER)
+    await enterPhrase(a, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(a, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(a)
+    expect(await install(a, 'todoer'), '/_install todoer').toBeNull()
+    await allSaved(a)
+    const todoerId = (await savedId(a, '#todoer'))!
+    await a.reload()
+    await loaded(a)
+    errors.length = 0
+    await a.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => a.locator('.todoer-widget').count(), { message: 'both todoer widgets mounted', timeout: 30_000 }).toBe(2)
+    await allSaved(a)
+    await expect
+      .poll(async () => {
+        const store = await serverStore(`global_store_${todoerId}`, ORDER_USER, ORDER_SECRET)
+        return [store?.rows_since > 0, !!store?.bells_base, !!store?.items_base]
+      }, { message: 'todoer baselines written on server', timeout: 60_000 })
+      .toEqual([true, true, true])
+
+    const FOOTER1 = "<<agent('vault/default · run aa11bb22 · 1s')>>"
+    const FOOTER2 = "<<agent('vault/default · run cc33dd44 · 2s')>>"
+    const CHAT_TEXT = `#ord_chat/0 #_agent/vault\n<<user>> first question\n${FOOTER1}\n<!--inert-->\nFirst answer.\n<!--/inert-->`
+    await a.evaluate(() => {
+      window._create('#done completed items')
+      window._create('#ord_1\n#todo first order todo')
+      window._create('#ord_2\n#todo second order todo')
+      window._create('#ord_3\n#todo third order todo')
+    })
+    await a.evaluate(text => void window._create(text), CHAT_TEXT)
+    await allSaved(a)
+    const ord1Id = (await savedId(a, '#ord_1'))!
+    const ord2Id = (await savedId(a, '#ord_2'))!
+    const ord3Id = (await savedId(a, '#ord_3'))!
+    const chatId = (await savedId(a, '#ord_chat/0'))!
+    const pinId = (await a.evaluate(() => {
+      const container = document.querySelector('.todoer-widget')?.closest('[data-item-id]')
+      return window._item('id:' + container?.getAttribute('data-item-id'), true)?.saved_id ?? null
+    }))!
+    const PIN = `global_store_${pinId}`
+    const pinOrder = async () => ((await serverStore(PIN, ORDER_USER, ORDER_SECRET))?._todoer?.['#todo'] ?? '') as string
+
+    await expect.poll(async () => (await mainRowNames(a)).length, { message: 'all four rows drawn in window A', timeout: 30_000 }).toBe(4)
+    await expect
+      .poll(async () => (await pinOrder()).split(',').filter(Boolean).sort(), { message: 'all four saved ids persisted in main order', timeout: 30_000 })
+      .toEqual([ord1Id, ord2Id, ord3Id, chatId].sort())
+
+    // Open a second window B on the same account and wait for it to show the same four rows
+    const b = await context.newPage()
+    watch(b, 'B')
+    expect(await interceptMindItems(b), 'mind.items local checkout on B').toBe(true)
+    await b.goto(a.url().replace(/[?#].*$/, ''))
+    await loaded(b)
+    await expect.poll(async () => mainRowNames(b), { message: 'window B shows the same four rows as window A', timeout: 30_000 }).toEqual(await mainRowNames(a))
+
+    // 1. Drag #ord_chat/0 from top into the middle of window A's main list and wait for both windows & server
+    await a.bringToFront()
+    const mainA = mainWidget(a)
+    const chatRowA = mainA.locator('.list-item-container[data-waits="reply"]', { hasText: '#ord_chat/0' })
+    const initialA = await mainRowNames(a)
+    expect(initialA[0], 'new waiting reply starts at top before drag').toBe('#ord_chat/0')
+    let chatMidIdx = 0
+    for (let attempt = 0; attempt < 5 && !(chatMidIdx > 0 && chatMidIdx < 3); attempt++) {
+      await mainA.scrollIntoViewIfNeeded()
+      const fromBox = (await chatRowA.locator('.list-item').boundingBox())!
+      const rows = mainA.locator('.list .list-item-container')
+      const targetBox = (await rows.nth(2).locator('.list-item').boundingBox())!
+      await a.mouse.move(fromBox.x + fromBox.width / 2, fromBox.y + fromBox.height / 2)
+      await a.mouse.down()
+      await a.mouse.move(fromBox.x + fromBox.width / 2, fromBox.y + fromBox.height / 2 + 10, { steps: 4 })
+      await a.waitForTimeout(100)
+      await a.mouse.move(targetBox.x + targetBox.width / 2, targetBox.y + targetBox.height * 0.8, { steps: 15 })
+      await a.waitForTimeout(250)
+      await a.mouse.up()
+      await a.waitForTimeout(200)
+      chatMidIdx = (await mainRowNames(a)).indexOf('#ord_chat/0')
+    }
+    expect(chatMidIdx > 0 && chatMidIdx < 3, `drag placed #ord_chat/0 in the middle (index ${chatMidIdx})`).toBe(true)
+    const draggedNames = await mainRowNames(a)
+    const nameToId: Record<string, string> = { '#ord_1': ord1Id, '#ord_2': ord2Id, '#ord_3': ord3Id, '#ord_chat/0': chatId }
+    const expectedDraggedOrder = draggedNames.map(n => nameToId[n!]).join(',')
+    await expect.poll(pinOrder, { message: 'dragged middle order saved on server', timeout: 30_000 }).toBe(expectedDraggedOrder)
+    await expect.poll(() => mainRowNames(b), { message: 'window B shows dragged order with reply in the middle', timeout: 30_000 }).toEqual(draggedNames)
+
+    // Synchronized reload of window A with welcome held by _launch_fragment_gate:
+    // the pre-welcome save runs against the confirmed corpus while reply_seen is still unset
+    // (the waiting reply is not drawn yet) and must not drop chatId; once welcome is released,
+    // #ord_chat/0 returns at its dragged middle place and the saved order stays intact in both windows.
+    const withoutChat = draggedNames.filter(n => n != '#ord_chat/0')
+    await allSaved(a)
+    await a.addInitScript(() => void ((window as any)._launch_fragment_gate = new Promise<void>(resolve => void ((window as any)._release_launch_fragment = resolve))))
+    await a.reload()
+    await loaded(a)
+    await expect.poll(() => mainRowNames(a), { message: 'pre-welcome draw omits waiting reply while gate holds welcome', timeout: 30_000 }).toEqual(withoutChat)
+    await expect
+      .poll(
+        () =>
+          a.evaluate(pid => {
+            const w = window as any
+            if (!w._server_confirmed || !w._server_current) return false
+            const pin = w.__items?.find((it: any) => it.savedId === pid)
+            if (!pin) return false
+            if (w.__items.some((it: any) => Object.keys(it.tasks ?? {}).some(k => k.startsWith('save.')))) return false
+            return Boolean(pin.store?._todoer?.was?.['#todo'])
+          }, pinId),
+        { message: 'pre-welcome save ran and retired while welcome was held', timeout: 15_000 },
+      )
+      .toBe(true)
+    expect(await a.evaluate(() => Boolean((window as any)._item('#todoer', true)?.store?.reply_seen)), 'welcome still held: reply_seen unset').toBe(false)
+    expect(await pinOrder(), 'pre-welcome save preserved waiting reply id on server').toBe(expectedDraggedOrder)
+    await a.evaluate(() => (window as any)._release_launch_fragment())
+    await expect.poll(() => mainRowNames(a), { message: 'post-welcome draw restores waiting reply in the middle', timeout: 30_000 }).toEqual(draggedNames)
+    await expect
+      .poll(
+        () =>
+          a.evaluate(
+            ([pid, cid]) => {
+              const w = window as any
+              const pin = w.__items?.find((it: any) => it.savedId === pid)
+              if (!pin) return false
+              if (w.__items.some((it: any) => Object.keys(it.tasks ?? {}).some(k => k.startsWith('save.')))) return false
+              return Boolean(pin.store?._todoer?.was?.['#todo']?.has(cid))
+            },
+            [pinId, chatId] as const,
+          ),
+        { message: 'post-welcome save ran and recorded waiting reply in saved membership', timeout: 15_000 },
+      )
+      .toBe(true)
+    expect(await pinOrder(), 'post-welcome save preserved dragged middle order on server').toBe(expectedDraggedOrder)
+    await expect.poll(() => mainRowNames(b), { message: 'window B still shows dragged middle order after reload', timeout: 15_000 }).toEqual(draggedNames)
+
+    // Clear the reply's bell in window A -> row leaves both windows and chatId leaves the saved order
+    const bellA = chatRowA.locator('mark.waits')
+    await bellA.scrollIntoViewIfNeeded()
+    await bellA.click()
+    await expect.poll(() => mainRowNames(a), { message: 'cleared reply row leaves window A', timeout: 15_000 }).toEqual(withoutChat)
+    await expect.poll(() => mainRowNames(b), { message: 'cleared reply row leaves window B', timeout: 30_000 }).toEqual(withoutChat)
+    const expectedAfterClear = withoutChat.map(n => nameToId[n!]).join(',')
+    await expect.poll(pinOrder, { message: 'cleared reply id is dropped from saved order on server', timeout: 15_000 }).toBe(expectedAfterClear)
+
+    // A new reply arrives on #ord_chat/0 -> enters at the TOP in both windows and in saved order
+    await rewriteText(chatId, text => `${text}\n<<user>> second question\n${FOOTER2}\n<!--inert-->\nSecond answer.\n<!--/inert-->`, ORDER_SECRET)
+    const expectedAfterNewReply = ['#ord_chat/0', ...withoutChat]
+    await expect.poll(() => mainRowNames(a), { message: 'new reply returns at the top in window A', timeout: 30_000 }).toEqual(expectedAfterNewReply)
+    await expect.poll(() => mainRowNames(b), { message: 'new reply returns at the top in window B', timeout: 30_000 }).toEqual(expectedAfterNewReply)
+    await expect
+      .poll(pinOrder, { message: 'saved order records returning reply at the top', timeout: 30_000 })
+      .toBe(expectedAfterNewReply.map(n => nameToId[n!]).join(','))
+
+    // 2. Todo case: pick the todo standing in the middle (index 2 of 4), mark it done, then make it #todo again -> top in both windows
+    const midTodoName = expectedAfterNewReply[2]!
+    const midTodoId = nameToId[midTodoName]!
+    const midRowA = mainA.locator('.list-item-container', { hasText: midTodoName })
+    const midItemA = midRowA.locator('.list-item')
+    await midItemA.scrollIntoViewIfNeeded()
+    const midBox = (await midItemA.boundingBox())!
+    await midItemA.click({ position: { x: midBox.width - 12, y: midBox.height / 2 } })
+    await expect
+      .poll(() => a.evaluate(name => document.querySelector('.container.target')?.getAttribute('data-item-id') === window._item(name, true)?.id, midTodoName), {
+        message: 'middle todo selected in window A',
+        timeout: 15_000,
+      })
+      .toBe(true)
+    await expect
+      .poll(() => a.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-selection') ?? ''), {
+        message: 'todo line data-selection applied before pressing d',
+        timeout: 5_000,
+      })
+      .toBeTruthy()
+    await a.keyboard.press('d')
+    const withoutMidTodo = expectedAfterNewReply.filter(n => n != midTodoName)
+    await expect.poll(() => mainRowNames(a), { message: 'completed todo leaves window A', timeout: 15_000 }).toEqual(withoutMidTodo)
+    await expect.poll(() => mainRowNames(b), { message: 'completed todo leaves window B', timeout: 30_000 }).toEqual(withoutMidTodo)
+    await expect
+      .poll(pinOrder, { message: 'completed todo id is dropped from saved order on server', timeout: 15_000 })
+      .toBe(withoutMidTodo.map(n => nameToId[n!]).join(','))
+
+    await rewriteText(midTodoId, text => text.replace('#done', '#todo'), ORDER_SECRET)
+    const expectedAfterReTodo = [midTodoName, ...withoutMidTodo]
+    await expect.poll(() => mainRowNames(a), { message: 're-opened todo returns at the top in window A', timeout: 30_000 }).toEqual(expectedAfterReTodo)
+    await expect.poll(() => mainRowNames(b), { message: 're-opened todo returns at the top in window B', timeout: 30_000 }).toEqual(expectedAfterReTodo)
+    await expect
+      .poll(pinOrder, { message: 'saved order records returning todo at the top', timeout: 30_000 })
+      .toBe(expectedAfterReTodo.map(n => nameToId[n!]).join(','))
+
+    expect(pageErrors, 'no page errors').toEqual([])
+    expect(errors, 'no console errors').toEqual([])
+    expect(rowDialogs, 'no unexpected dialogs').toEqual([])
+  } finally {
+    await context.close()
+  }
 })
 
 // SERVICE-WORKER DESKTOP NOTIFICATIONS (protocol v2: hello handshake; outlive page reload;
