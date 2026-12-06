@@ -439,6 +439,7 @@
     window['_decrypt_item'] = decryptItem
     window['_render_item'] = renderItem
     window['_show_last_change'] = (id, options) => lastChangeController.show(id, options)
+    window['_prefetch_last_change'] = ids => lastChangeController.prefetch(Array.isArray(ids) ? ids : [])
     window['_parse_tags'] = parseTags
     // wiki links (src/wiki_links.ts; design: the vault's notes/design/wiki_links.md): the
     // account's setting, applied through the setter alone (an item's #_init hook before the
@@ -5011,6 +5012,7 @@
       endStopNote() // its timer can be held while hidden (see noteStop)
       endRecentWalk() // a release while hidden is not seen
     }
+    lastChangeController.onVisibilityChange()
     if (!instance) return
     if (document.visibilityState == 'hidden') {
       instance.hidden_time = Date.now()
@@ -5105,12 +5107,27 @@
   // (the signed-in user's own copies alone: on a shared page the rules would also answer for
   // copies of the sharer's shared items, and showing a visitor an item's earlier text is a
   // decision that was not made here)
+  function lastChangeLabelFor(it: any) {
+    const text = it?.labelText || it?.label || ''
+    if (!text) return null
+    const lc = (it.label || text).toLowerCase()
+    const selected = it.matchingTerms?.includes(lc)
+      ? ('primary' as const)
+      : it.matchingTermsSecondary?.includes(lc)
+        ? ('secondary' as const)
+        : null
+    return { text, unique: !!it.labelUnique, selected }
+  }
+
   const lastChangeController = createLastChangeController({
     canShow: () => !fixed && !anonymous && !!user?.uid && !(typeof window !== 'undefined' && (window as any)._notification_account_left),
-    resolveItem: id => items[indexFromId.get(tempIdFromSavedId.get(id) ?? id)] ?? null,
-    findPrevious: async (savedId, currentText, cancelled) => {
+    resolveItem: id => {
+      const it = items[indexFromId.get(tempIdFromSavedId.get(id) ?? id)]
+      return it ? { id: it.id, savedId: it.savedId, text: it.text, label: lastChangeLabelFor(it) } : null
+    },
+    findPrevious: async (savedId, currentText, cancelled, options) => {
       const historyUser = fixed || anonymous ? null : user?.uid
-      if (!historyUser) return null
+      if (!historyUser) return { cancelled: true }
       const histCol = collection(getFirestore(firebase), 'history')
       const base = [where('user', '==', historyUser), where('item', '==', savedId)]
       const read = async (...extra: any[]) =>
@@ -5120,6 +5137,7 @@
         })
       return findPreviousCopy(currentText, {
         cancelled,
+        speculativeLegacy: !options?.background,
         readStampedPage: (pageSize, after) =>
           read(orderBy('saved_at', 'desc'), ...(after ? [startAfter(after)] : []), limit(pageSize)),
         readLegacy: limitCount => read(orderBy('time', 'desc'), limit(limitCount)),
@@ -5134,12 +5152,13 @@
     onChange: next => {
       lastChange = next
     },
+    isHidden: () => typeof document !== 'undefined' && document.hidden,
     locale: () => (typeof navigator !== 'undefined' ? navigator.language : undefined),
     onError: e => console.error('last change error:', e),
   })
 
   function resetUser() {
-    lastChangeController.clear()
+    lastChangeController.reset()
     user = null
     // NOTE: we do not modify secret since resetUser() is used for initialization in onAuthStateChanged
     localStorage.removeItem('mindpage_user')
@@ -14515,7 +14534,9 @@
                 leader={item.leader}
                 runnable={item.runnable}
                 lastChangeHtml={lastChange?.id === item.id ? lastChange.html : ''}
+                lastChangeShowNormal={lastChange?.id === item.id && !!lastChange.showNormal}
                 onLastChangeClose={() => lastChangeController.close()}
+                onLastChangeFold={idx => lastChangeController.toggleFold(idx)}
               />
               {#if item.nextColumn >= 0 && item.index < hideIndex && (!fixed || item.index < hideIndexFixed - 1)}
                 <div class="section-separator">

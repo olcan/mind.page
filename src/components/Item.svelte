@@ -188,7 +188,10 @@
   export let target = false
   export let target_context = false
   export let lastChangeHtml = ''
+  export let lastChangeShowNormal = false
   export let onLastChangeClose = () => {}
+  export let onLastChangeFold = (_index: number) => {}
+  let pendingFoldFocus: number | null = null
   let saveable = false
   // (what a save would write: the editor's draft while the item is edited, else its text. empty is as the end
   // of an edit reads it, nothing but whitespace and zero-width spaces)
@@ -2078,8 +2081,10 @@
     // replacement, and a retired chart/timer must not stay active for the whole editing session
     reapRetiredElems(id)
 
-    // in-place last-change view: wire its header controls and size the menu clearance without
-    // running any of the normal item's DOM passes (scripts, linkifiers, math, checkboxes, caches)
+    // in-place last-change view: wire header controls and menu clearance (and folds in diff mode);
+    // when showing a diff/loading/error frame, itemdiv is unmounted so the early return below skips
+    // all normal item passes, whereas when lastChangeShowNormal is true, itemdiv stays mounted below
+    // the banner and runs its normal DOM passes unchanged
     if (lastChangeDiv?.parentElement) {
       const menu = lastChangeDiv.parentElement.querySelector('.item-menu') as HTMLElement | null
       if (menu) {
@@ -2100,6 +2105,46 @@
       const ghLink = lastChangeDiv.querySelector('.lc-github') as HTMLAnchorElement | null
       if (ghLink) {
         ghLink.onclick = e => e.stopPropagation()
+      }
+      const labelMark = lastChangeDiv.querySelector('.lc-header mark.label') as HTMLElement | null
+      if (labelMark) {
+        const lc = (labelMark.getAttribute('title') ?? label ?? '').toLowerCase()
+        const primarySet = new Set<string>(String(matchingTerms ?? '').split(' ').filter(Boolean))
+        const secondarySet = new Set<string>(String(matchingTermsSecondary ?? '').split(' ').filter(Boolean))
+        const selected = !!lc && primarySet.has(lc)
+        const secondarySelected = !!lc && !selected && secondarySet.has(lc)
+        labelMark.classList.toggle('unique', !!labelUnique)
+        labelMark.classList.toggle('selected', selected)
+        labelMark.classList.toggle('secondary-selected', secondarySelected)
+      }
+      lastChangeDiv.querySelectorAll('button.lc-fold[data-lc-fold]').forEach(el => {
+        const btn = el as HTMLButtonElement
+        const idx = Number(btn.getAttribute('data-lc-fold'))
+        btn.onmousedown = e => e.preventDefault()
+        btn.onclick = e => {
+          e.stopPropagation()
+          onLastChangeFold(idx)
+        }
+        btn.onkeydown = e => {
+          if ((e.key === 'Enter' || e.key === ' ') && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+            e.preventDefault()
+            e.stopPropagation()
+            if (!e.repeat) {
+              pendingFoldFocus = idx
+              onLastChangeFold(idx)
+            }
+          }
+        }
+        btn.onkeyup = e => {
+          if (e.key === 'Enter' || e.key === ' ') e.stopPropagation()
+        }
+      })
+      if (pendingFoldFocus !== null) {
+        const focusBtn = lastChangeDiv.querySelector(
+          `button.lc-fold[data-lc-fold="${pendingFoldFocus}"]`
+        ) as HTMLButtonElement | null
+        pendingFoldFocus = null
+        focusBtn?.focus({ preventScroll: true })
       }
     }
 
@@ -3005,16 +3050,17 @@
       </div>
       {#if lastChangeHtml}
         <div
-          id={'item-' + id}
-          class="item last-change-item"
+          id={lastChangeShowNormal ? undefined : 'item-' + id}
+          class={lastChangeShowNormal ? 'last-change-item last-change-banner' : 'item last-change-item'}
           bind:this={lastChangeDiv}
-          class:saving
-          class:headerMinimal
-          class:fixed
+          class:saving={!lastChangeShowNormal && saving}
+          class:headerMinimal={!lastChangeShowNormal && headerMinimal}
+          class:fixed={!lastChangeShowNormal && fixed}
         >
           {@html lastChangeHtml}
         </div>
-      {:else}
+      {/if}
+      {#if !lastChangeHtml || lastChangeShowNormal}
         <!-- NOTE: id for .item can be used to style specific items using #$id selector -->
         <!-- capturing `toggle` listener (native `toggle` does not bubble) re-syncs drawn child tags when a `<details>` inside the item opens or closes -->
         <div id={'item-' + id} class="item {styleDepsString}" bind:this={itemdiv} class:saving class:headerMinimal class:fixed on:toggle|capture={syncRepeatedChildTags}>
@@ -3916,7 +3962,7 @@
     hyphens: auto; /* url links can get long and cause undesirable wrapping */
     hyphenate-character: '-'; /* '' is same as word-break:all */
   }
-  .item > :global(:is(.content, .child-tags, .deps-and-dependents) mark) {
+  :is(.item, .last-change-item) > :global(:is(.content, .child-tags, .deps-and-dependents, .last-change-view) mark) {
     color: black;
     background: #999;
     font-weight: 600;
@@ -3994,13 +4040,13 @@
     vertical-align: middle;
   }
 
-  .item > :global(:is(.content, .deps-and-dependents) mark.label) {
+  :is(.item, .last-change-item) > :global(:is(.content, .deps-and-dependents, .last-change-view) mark.label) {
     background: #ddd;
   }
-  .container.hideLabel .item > :global(:is(.content, .deps-and-dependents) mark.label) {
+  .container.hideLabel :is(.item, .last-change-item) > :global(:is(.content, .deps-and-dependents, .last-change-view) mark.label) {
     display: none !important;
   }
-  .item > :global(:is(.content, .deps-and-dependents) mark.label.unique) {
+  :is(.item, .last-change-item) > :global(:is(.content, .deps-and-dependents, .last-change-view) mark.label.unique) {
     font-weight: 700;
   }
   .item > :global(:is(.content, .deps-and-dependents) mark.missing) {
@@ -4038,10 +4084,10 @@
     padding-top: 0;
     padding-bottom: 0;
   }
-  .item > :global(:is(.content, .child-tags, .deps-and-dependents) mark.selected) {
+  :is(.item, .last-change-item) > :global(:is(.content, .child-tags, .deps-and-dependents, .last-change-view) mark.selected) {
     background: #9f9;
   }
-  .item > :global(:is(.content, .child-tags, .deps-and-dependents) mark.secondary-selected) {
+  :is(.item, .last-change-item) > :global(:is(.content, .child-tags, .deps-and-dependents, .last-change-view) mark.secondary-selected) {
     background: #9b9;
   }
 
@@ -4571,6 +4617,21 @@
     font-size: 16px;
     line-height: 24px;
   }
+  .last-change-banner {
+    width: 100%;
+    padding: 10px 10px 0 10px;
+    box-sizing: border-box;
+  }
+  .last-change-banner :global(.lc-header) {
+    margin-bottom: 0;
+  }
+  .last-change-banner + .item {
+    padding-top: 6px;
+    min-height: 0;
+  }
+  .last-change-banner + .item > :global([id^='menu-']:first-child) {
+    display: none;
+  }
   .last-change-item :global(.lc-header) {
     display: flex;
     flex-wrap: wrap;
@@ -4579,15 +4640,31 @@
     font-size: 13px;
     line-height: 20px;
     color: #999;
+    margin: 0 -10px 6px;
+    padding-left: 10px;
     padding-bottom: 6px;
-    margin-bottom: 6px;
     padding-right: calc(
-      var(--lc-menu-room, 44px) + var(--item-mark-room, 0px) + var(--running-mark-room) +
+      10px + var(--lc-menu-room, 44px) + var(--item-mark-room, 0px) + var(--running-mark-room) +
         var(--pushable-mark-room) + var(--previewable-mark-room)
     );
     border-bottom: 1px solid #262626;
     -webkit-user-select: none;
     user-select: none;
+  }
+  .last-change-item :global(.lc-header:has(+ .lc-body > .lc-fold:first-child)) {
+    margin-bottom: 0;
+  }
+  .last-change-item :global(.lc-header mark.label) {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 17px;
+    line-height: 24px;
+    margin-right: 6px;
+    cursor: default;
   }
   .last-change-item :global(.lc-title) {
     color: #ddd;
@@ -4596,18 +4673,15 @@
   .last-change-item :global(.lc-when) {
     color: #999;
   }
-  .last-change-item :global(.lc-github) {
-    color: #79e;
-    text-decoration: none;
-    padding: 0 4px;
-    border-radius: 3px;
-    background: rgba(255, 255, 255, 0.06);
+  .last-change-item :global(.lc-actions) {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
   }
-  .last-change-item :global(.lc-github:hover) {
-    text-decoration: underline;
-    background: rgba(255, 255, 255, 0.12);
-  }
+  .last-change-item :global(.lc-github),
   .last-change-item :global(.lc-close) {
+    box-sizing: border-box;
     flex: none;
     display: inline-flex;
     align-items: center;
@@ -4619,9 +4693,27 @@
     border-radius: 4px;
     background: #222;
     color: #ccc;
-    font-size: 15px;
     line-height: 1;
     cursor: pointer;
+  }
+  .last-change-item :global(.lc-github) {
+    color: #79e;
+    border-color: #79e;
+    text-decoration: none;
+  }
+  .last-change-item :global(.lc-github .lc-ext) {
+    width: 13px;
+    height: 13px;
+    flex: none;
+    display: block;
+  }
+  .last-change-item :global(.lc-github:hover) {
+    background: rgba(119, 153, 238, 0.16);
+    color: #9cf;
+    border-color: #9cf;
+  }
+  .last-change-item :global(.lc-close) {
+    font-size: 15px;
   }
   .last-change-item :global(.lc-close:hover) {
     background: #333;
@@ -4654,11 +4746,20 @@
   .last-change-item :global(.lc-line) {
     display: flex;
     align-items: baseline;
-    gap: 6px;
     padding: 1px 6px 1px calc(6px + var(--lc-indent, 0) * 5px);
     margin: 0 -6px;
     border-left: 2px solid transparent;
     border-radius: 3px;
+  }
+  .last-change-item :global(.lc-sr) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    -webkit-user-select: none;
+    user-select: none;
   }
   .last-change-item :global(.lc-kept) {
     color: #ccc;
@@ -4673,43 +4774,48 @@
     border-left-color: #d45b5b;
     color: #f3b8b8;
   }
-  .last-change-item :global(.lc-removed > .lc-text) {
-    text-decoration: line-through;
-    text-decoration-color: rgba(240, 120, 120, 0.78);
-  }
-  .last-change-item :global(.lc-gutter) {
-    flex: none;
-    width: 12px;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 13px;
-    line-height: 20px;
-    text-align: center;
-    -webkit-user-select: none;
-    user-select: none;
-    opacity: 0.9;
-  }
-  .last-change-item :global(.lc-added > .lc-gutter) {
-    color: #6de08a;
-  }
-  .last-change-item :global(.lc-removed > .lc-gutter) {
-    color: #f07878;
-  }
   .last-change-item :global(.lc-text) {
     flex: 1;
     min-width: 0;
     overflow-wrap: anywhere;
   }
   .last-change-item :global(.lc-fold) {
-    margin: 4px -6px;
-    padding: 2px 8px;
+    display: block;
+    box-sizing: border-box;
+    width: calc(100% + 20px);
+    margin: 4px -10px;
+    padding: 2px 10px;
+    font-family: inherit;
     font-size: 12px;
     line-height: 18px;
-    color: #777;
+    color: #888;
+    background: transparent;
+    border: 0;
     border-top: 1px dashed #2a2a2a;
     border-bottom: 1px dashed #2a2a2a;
     text-align: center;
     -webkit-user-select: none;
     user-select: none;
+  }
+  .last-change-item :global(.lc-header + .lc-body > .lc-fold:first-child) {
+    margin-top: 0;
+    border-top: 0;
+  }
+  .last-change-item :global(button.lc-fold) {
+    cursor: pointer;
+  }
+  .last-change-item :global(button.lc-fold:hover) {
+    color: #bbb;
+    background: rgba(255, 255, 255, 0.04);
+  }
+  .last-change-item :global(button.lc-fold:focus-visible) {
+    outline: 1px solid #79e;
+    outline-offset: -1px;
+  }
+  .last-change-item :global(button.lc-fold.lc-fold-open) {
+    margin-bottom: 2px;
+    color: #999;
+    background: rgba(255, 255, 255, 0.025);
   }
   .last-change-item :global(.lc-bullet) {
     display: inline-block;
@@ -4769,8 +4875,7 @@
     background: #333;
   }
   .last-change-item :global(.lc-code),
-  .last-change-item :global(.lc-code-line),
-  .last-change-item :global(.lc-html) {
+  .last-change-item :global(.lc-code-line) {
     font-family: 'JetBrains Mono', monospace;
     font-size: 13px;
     line-height: 21px;
@@ -4794,13 +4899,15 @@
       font-size: 14px;
       line-height: 21px;
     }
+    .last-change-item :global(.lc-header mark.label) {
+      font-size: 15px;
+      line-height: 22px;
+    }
     .last-change-item :global(.lc-line) {
       padding: 1px 4px 1px calc(4px + var(--lc-indent, 0) * 3.5px);
-      gap: 4px;
     }
     .last-change-item :global(.lc-code),
-    .last-change-item :global(.lc-code-line),
-    .last-change-item :global(.lc-html) {
+    .last-change-item :global(.lc-code-line) {
       font-size: 11.5px;
       line-height: 18px;
     }
@@ -4812,6 +4919,10 @@
       font-size: 14px;
       line-height: 23px;
       min-height: 45px; /* single line height */
+    }
+    .last-change-item :global(.lc-header mark.label) {
+      font-size: 14px;
+      line-height: 21px;
     }
     .item > :global(.content a) {
       line-height: 19px;

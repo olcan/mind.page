@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
+import * as lc from '../../src/last_change.js'
 import {
   APPROXIMATE_NOTE,
-  NO_DIFF_MESSAGE,
   createLastChangeController,
   diffLines,
   findPreviousCopy,
@@ -106,7 +106,7 @@ test('findPreviousCopy reads stamped copies in pages [2, 6, 10] newest-first and
     approximate: false,
   })
   expect(pair.stampedCalls).toEqual([{ pageSize: 2, after: null }])
-  expect(pair.legacyCalls).toEqual([])
+  expect(pair.legacyCalls).toEqual([6]) // started concurrently with page 1, result unused
   expect(pair.decrypted).toBe(2)
 
   // Paginates 2 -> 6 -> 10 across duplicate-text copies and stops at the first differing copy (doc #10)
@@ -124,11 +124,11 @@ test('findPreviousCopy reads stamped copies in pages [2, 6, 10] newest-first and
     { pageSize: 6, after: 'd_19' },
     { pageSize: 10, after: 'd_13' },
   ])
-  expect(paged.legacyCalls).toEqual([])
+  expect(paged.legacyCalls).toEqual([6]) // started once concurrently with page 1, result unused
   expect(paged.decrypted).toBe(10)
 })
 
-test('findPreviousCopy catches only the stamped query error (not decryption) and marks legacy fallback approximate', async () => {
+test('findPreviousCopy catches only the stamped query error (not decryption) and falls back to time order', async () => {
   const errors: unknown[] = []
   const indexErr = new Error('FAILED_PRECONDITION: The query requires an index')
   const fallback = makeCommonReader(
@@ -141,7 +141,7 @@ test('findPreviousCopy catches only the stamped query error (not decryption) and
   const found = await findPreviousCopy('current', fallback.reader)
   expect(errors).toEqual([indexErr])
   expect(fallback.legacyCalls).toEqual([6])
-  expect(found).toEqual({ text: 'prev', storedAt: null, approximate: true })
+  expect(found).toEqual({ text: 'prev', storedAt: null, approximate: false })
 
   // Decryption error inside stamped read propagates directly — never mistaken for missing index
   const decryptErrors: unknown[] = []
@@ -155,7 +155,8 @@ test('findPreviousCopy catches only the stamped query error (not decryption) and
   )
   await expect(findPreviousCopy('current', badDecrypt.reader)).rejects.toThrow('decrypt failed: bad key')
   expect(decryptErrors).toEqual([])
-  expect(badDecrypt.legacyCalls).toEqual([])
+  expect(badDecrypt.legacyCalls).toEqual([6]) // started concurrently, unused when stamped decrypt throws
+  expect(badDecrypt.decrypted).toBe(1)
 })
 
 test('findPreviousCopy covers stamped-then-unstamped, lowered-time legacy rank, and 6/18 duplicate-copy bounds', async () => {
@@ -170,9 +171,10 @@ test('findPreviousCopy covers stamped-then-unstamped, lowered-time legacy rank, 
     storedAt: 1500,
     approximate: false,
   })
-  expect(stampedThenUnstamped.legacyCalls).toEqual([])
+  expect(stampedThenUnstamped.legacyCalls).toEqual([6]) // started concurrently, unused when stamped differs
+  expect(stampedThenUnstamped.decrypted).toBe(1)
 
-  // 2. Older copy ranked first in legacy read by time (lowered item time): always approximate, no storedAt
+  // 2. Distinct times in legacy read by time: highest time differing from current, no storedAt, not approximate
   const loweredTime = makeCommonReader([
     { id: 'v1', time: 3000, text: 'v1' },
     { id: 'v2', time: 2000, text: 'v2' },
@@ -181,19 +183,19 @@ test('findPreviousCopy covers stamped-then-unstamped, lowered-time legacy rank, 
   expect(await findPreviousCopy('v3', loweredTime.reader)).toEqual({
     text: 'v1',
     storedAt: null,
-    approximate: true,
+    approximate: false,
   })
 
-  // 3a. Six identical legacy copies before a different 7th -> null (bounded at 6)
+  // 3a. Six identical legacy copies before a different 7th -> bounded (exhausted: false)
   const sixEqualLegacy = makeCommonReader([
     ...Array.from({ length: 6 }, (_, i) => ({ id: `l${i}`, time: 2000 - i, text: 'same' })),
     { id: 'l_old', time: 1000, text: 'different' },
   ])
-  expect(await findPreviousCopy('same', sixEqualLegacy.reader)).toBeNull()
+  expect(await findPreviousCopy('same', sixEqualLegacy.reader)).toEqual({ text: null, exhausted: false })
   expect(sixEqualLegacy.legacyCalls).toEqual([6])
 
-  // 3b. Eighteen identical stamped copies before a different 19th -> null (bounded at 2 + 6 + 10 = 18;
-  //     legacy read skips stamped docs when stamped query worked)
+  // 3b. Eighteen identical stamped copies before a different 19th -> bounded at 2 + 6 + 10 = 18
+  //     (exhausted: false; legacy read skips stamped docs when stamped query worked)
   const eighteenEqualStamped = makeCommonReader([
     ...Array.from({ length: 18 }, (_, i) => ({
       id: `s${String(30 - i).padStart(2, '0')}`,
@@ -203,7 +205,7 @@ test('findPreviousCopy covers stamped-then-unstamped, lowered-time legacy rank, 
     })),
     { id: 's00', time: 9000, saved_at: 1000, text: 'different-19th' },
   ])
-  expect(await findPreviousCopy('same', eighteenEqualStamped.reader)).toBeNull()
+  expect(await findPreviousCopy('same', eighteenEqualStamped.reader)).toEqual({ text: null, exhausted: false })
   expect(eighteenEqualStamped.stampedCalls.map(c => c.pageSize)).toEqual([2, 6, 10])
   expect(eighteenEqualStamped.legacyCalls).toEqual([6])
 
@@ -221,7 +223,8 @@ test('findPreviousCopy covers stamped-then-unstamped, lowered-time legacy rank, 
     storedAt: 5000 - 170,
     approximate: false,
   })
-  expect(diffAt18.legacyCalls).toEqual([])
+  expect(diffAt18.legacyCalls).toEqual([6]) // started concurrently with page 1, unused when stamped differs
+  expect(diffAt18.decrypted).toBe(18)
 })
 
 test('controller (point 1): held save B followed by C settles open view on B -> C when B history lands without touching toggle', async () => {
@@ -434,7 +437,7 @@ test('foldDiff folds stretches of 2+ hidden lines while keeping context and sing
   afterLines[16] = 'line 16 changed'
   const entries = foldDiff(diffLines(before, afterLines.join('\n')))
 
-  expect(entries.filter(e => e.kind === 'fold')).toEqual([{ kind: 'fold', count: 10 }])
+  expect(entries.filter(e => e.kind === 'fold')).toEqual([{ kind: 'fold', count: 10, start: 5, end: 15 }])
   expect(entries[0]).toEqual({ kind: 'line', line: { kind: 'kept', text: 'line 0', beforeIndex: 0, afterIndex: 0 } })
   expect(entries[entries.length - 1]).toEqual({
     kind: 'line',
@@ -541,6 +544,12 @@ test('header wording: since <time> for stamped copy, fixed approximate note with
   expect(decodeNumericRefs(stripTags(stamped))).not.toContain('vs ')
   expect(stamped).not.toContain('lc-uncertain')
   expect(stamped).toContain('class="lc-github"')
+  expect(stamped).toContain('aria-label="History (shift+h)"')
+  expect(stamped).toContain('title="History (shift+h)"')
+  expect(stamped).toContain('><svg class="lc-ext"')
+  expect(stamped).toContain('fill="currentColor"')
+  expect(stamped).not.toContain('GitHub history')
+  expect(stamped).not.toContain('>history<')
   expect(stamped).toContain('target="_blank"')
   expect(stamped).toContain('rel="noopener noreferrer"')
   expect(stamped).toContain('class="lc-close"')
@@ -566,9 +575,10 @@ test('header wording: since <time> for stamped copy, fixed approximate note with
   const nonGithub = renderLastChangeHtml('a', 'b', { historyUrl: 'https://evil.example/commits' })
   expect(nonGithub).not.toContain('lc-github')
 
-  const noEarlier = renderLastChangeMessageHtml(NO_DIFF_MESSAGE)
-  expect(decodeNumericRefs(noEarlier)).toContain('No different version found in recent history.')
-  expect(noEarlier).toContain('class="lc-close"')
+  const errMsg = renderLastChangeMessageHtml('Could not load last change.', { isError: true })
+  expect(decodeNumericRefs(errMsg)).toContain('Could not load last change.')
+  expect(errMsg).toContain('lc-error')
+  expect(errMsg).toContain('class="lc-close"')
 })
 
 test('large rewrites cap drawn lines at 2,000 and append one count line for the remainder', () => {
@@ -643,4 +653,1147 @@ test('stamped copy with undecodable saved_at returns storedAt null (never item t
     ['removed', '129997'],
     ['added', 'z'],
   ])
+})
+
+test('escaped macros, unescaped macros, and inline HTML tags render as plain text without code/tag styling', () => {
+  const escaped = renderInertLine('Say \\<<user>> and \\<<agent(`vault`)>> now', false)
+  expect(escaped.html).not.toContain('lc-html')
+  expect(escaped.html).not.toContain('lc-code')
+  expect(escaped.html).not.toContain('<user>')
+  expect(decodeNumericRefs(stripTags(escaped.html))).toBe('Say <<user>> and <<agent(`vault`)>> now')
+
+  const unescaped = renderInertLine('Run <<user>> and <<foo *bar* `baz`>> here', false)
+  expect(unescaped.html).not.toContain('lc-html')
+  expect(unescaped.html).not.toContain('lc-code')
+  expect(unescaped.html).not.toContain('<em>')
+  expect(unescaped.html).not.toContain('<user>')
+  expect(decodeNumericRefs(stripTags(unescaped.html))).toBe('Run <<user>> and <<foo *bar* `baz`>> here')
+
+  // Double backslash before a macro keeps one literal backslash before the plain macro text
+  const doubleEsc = renderInertLine('keep \\\\<<user>> ok', false)
+  expect(doubleEsc.html).not.toContain('lc-html')
+  expect(decodeNumericRefs(stripTags(doubleEsc.html))).toBe('keep \\<<user>> ok')
+
+  // Real inline HTML tags render as plain text without lc-html or live markup
+  const inlineTag = renderInertLine('inline <b>bold</b> and <span class="x">hi</span>', false)
+  expect(inlineTag.html).not.toContain('lc-html')
+  expect(inlineTag.html).not.toContain('<b>')
+  expect(inlineTag.html).not.toContain('<span')
+  expect(decodeNumericRefs(stripTags(inlineTag.html))).toBe('inline <b>bold</b> and <span class="x">hi</span>')
+})
+
+test('legacy uncertain mark covers all four cases: no tie, tie with current text, tie with third text, and full-page tail', async () => {
+  // 1. No tie -> certain (approximate: false), no storedAt
+  const noTie = makeCommonReader([
+    { id: 'c2', time: 2000, text: 'current' },
+    { id: 'c1', time: 1000, text: 'previous' },
+    { id: 'c0', time: 500, text: 'older' },
+  ])
+  expect(await findPreviousCopy('current', noTie.reader)).toEqual({
+    text: 'previous',
+    storedAt: null,
+    approximate: false,
+  })
+
+  // 2. Tie with the item's own current text only -> certain (as mind_item.py's pre/post pair at one time)
+  const tieWithCurrent = makeCommonReader([
+    { id: 'c5', time: 2000, saved_at: 5000, text: 'current' },
+    { id: 'c4', time: 2000, text: 'previous' },
+    { id: 'c3', time: 1500, text: 'old-1' },
+    { id: 'c2', time: 1400, text: 'old-2' },
+    { id: 'c1', time: 1300, text: 'old-3' },
+    { id: 'c0', time: 1200, text: 'old-4' },
+  ])
+  expect(await findPreviousCopy('current', tieWithCurrent.reader)).toEqual({
+    text: 'previous',
+    storedAt: null,
+    approximate: false,
+  })
+
+  // 3. Tie with a third text differing from both hit and current -> uncertain (approximate: true)
+  const tieWithThird = makeCommonReader([
+    { id: 'c3', time: 2000, text: 'current' },
+    { id: 'c2', time: 2000, text: 'prev-A' },
+    { id: 'c1', time: 2000, text: 'prev-B' },
+    { id: 'c0', time: 1000, text: 'older' },
+  ])
+  expect(await findPreviousCopy('current', tieWithThird.reader)).toEqual({
+    text: 'prev-A',
+    storedAt: null,
+    approximate: true,
+  })
+
+  // 4a. Hit is the last copy of a full legacy page (6 copies) -> uncertain (tie may continue beyond page)
+  const fullPageTail = makeCommonReader([
+    { id: 'c5', time: 2000, text: 'current' },
+    { id: 'c4', time: 1900, text: 'current' },
+    { id: 'c3', time: 1800, text: 'current' },
+    { id: 'c2', time: 1700, text: 'current' },
+    { id: 'c1', time: 1600, text: 'current' },
+    { id: 'c0', time: 1500, text: 'previous' },
+  ])
+  expect(await findPreviousCopy('current', fullPageTail.reader)).toEqual({
+    text: 'previous',
+    storedAt: null,
+    approximate: true,
+  })
+
+  // 4b. Contrast: hit is the last copy of a NON-full legacy page (5 copies < 6) -> certain
+  const shortPageTail = makeCommonReader([
+    { id: 'c4', time: 2000, text: 'current' },
+    { id: 'c3', time: 1900, text: 'current' },
+    { id: 'c2', time: 1800, text: 'current' },
+    { id: 'c1', time: 1700, text: 'current' },
+    { id: 'c0', time: 1600, text: 'previous' },
+  ])
+  expect(await findPreviousCopy('current', shortPageTail.reader)).toEqual({
+    text: 'previous',
+    storedAt: null,
+    approximate: false,
+  })
+
+  // 4c. Tie extending to the last copy of a full page -> uncertain (7th copy off-page may share hitTime)
+  const tieToFullEnd = makeCommonReader([
+    { id: 'c5', time: 2000, text: 'current' },
+    { id: 'c4', time: 2000, text: 'previous' },
+    { id: 'c3', time: 2000, text: 'current' },
+    { id: 'c2', time: 2000, text: 'previous' },
+    { id: 'c1', time: 2000, text: 'current' },
+    { id: 'c0', time: 2000, text: 'previous' },
+  ])
+  expect(await findPreviousCopy('current', tieToFullEnd.reader)).toEqual({
+    text: 'previous',
+    storedAt: null,
+    approximate: true,
+  })
+})
+
+test('header renders item name tag with app label classes on loading and diff frames without extra reads', async () => {
+  const htmlSelected = renderLastChangeHtml('a', 'b', {
+    label: { text: '#My_Note', unique: true, selected: 'primary' },
+  })
+  expect(decodeNumericRefs(htmlSelected)).toContain('<mark class="label unique selected" title="#My_Note">My_Note</mark><span class="lc-title">Last change</span>')
+
+  const htmlSecondary = renderLastChangeHtml('a', 'b', {
+    label: { text: '#Parent/Child', unique: false, selected: 'secondary' },
+  })
+  expect(decodeNumericRefs(htmlSecondary)).toContain('<mark class="label secondary-selected" title="#Parent/Child">Parent/Child</mark>')
+
+  const htmlUnnamed = renderLastChangeHtml('a', 'b', { label: null })
+  expect(htmlUnnamed).not.toContain('<mark ')
+
+  const gate = deferred<PreviousCopy | null>()
+  let reads = 0
+  const published: Array<LastChangeView | null> = []
+  const live = {
+    id: 'it1',
+    savedId: 's1',
+    text: 'after',
+    label: { text: '#lc_named', unique: true, selected: 'primary' as 'primary' | 'secondary' | null },
+  }
+  const ctrl = createLastChangeController({
+    canShow: () => true,
+    resolveItem: id => (id === live.id ? { ...live, label: { ...live.label } } : null),
+    findPrevious: () => {
+      reads++
+      return gate.promise
+    },
+    onChange: v => published.push(v),
+  })
+
+  expect(ctrl.show('it1')).toBe(true)
+  expect(reads).toBe(1)
+  expect(published.length).toBe(1)
+  // Loading frame already carries the name tag
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('<mark class="label unique selected" title="#lc_named">lc_named</mark>')
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('Loading last change...')
+
+  gate.resolve({ text: 'before', storedAt: 1000, approximate: false })
+  await expect.poll(() => published.length).toBe(2)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('<mark class="label unique selected" title="#lc_named">lc_named</mark>')
+
+  // Same label -> zero renders and zero fetches
+  expect(ctrl.show('it1')).toBe(true)
+  expect(reads).toBe(1)
+  expect(published.length).toBe(2)
+
+  // Highlight change alone re-renders header without re-fetching
+  live.label.selected = null
+  expect(ctrl.show('it1')).toBe(true)
+  expect(reads).toBe(1)
+  expect(published.length).toBe(3)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('<mark class="label unique" title="#lc_named">lc_named</mark>')
+})
+
+test('folds open and collapse lazily in place, enforce the 2,000-line cap, and reset when comparison changes', async () => {
+  const beforeLines = Array.from({ length: 16 }, (_, i) => `row ${i}`)
+  const afterLines = beforeLines.slice()
+  afterLines[0] = 'row 0 edited'
+  afterLines[15] = 'row 15 edited'
+  const live = { id: 'it1', savedId: 's1', text: afterLines.join('\n') }
+  let prevText = beforeLines.join('\n')
+  const published: Array<LastChangeView | null> = []
+
+  const ctrl = createLastChangeController({
+    canShow: () => true,
+    resolveItem: id => (id === live.id ? { ...live } : null),
+    findPrevious: async () => ({ text: prevText, storedAt: 1000, approximate: false }),
+    onChange: v => published.push(v),
+  })
+
+  expect(ctrl.show('it1')).toBe(true)
+  await expect.poll(() => published.length).toBe(2)
+
+  // Initially folded: button present, hidden rows NOT rendered into HTML
+  const closedHtml = ctrl.current()!.html
+  expect(closedHtml).toContain('<button type="button" class="lc-fold" data-lc-fold="0" aria-expanded="false">10 unchanged lines</button>')
+  expect(closedHtml).not.toContain('row 7')
+
+  // Invalid fold indices do nothing
+  expect(ctrl.toggleFold(-1)).toBe(false)
+  expect(ctrl.toggleFold(1)).toBe(false)
+  expect(published.length).toBe(2)
+
+  // Open fold 0 -> shows collapse control and all 10 hidden rows in place
+  expect(ctrl.toggleFold(0)).toBe(true)
+  expect(published.length).toBe(3)
+  const openHtml = ctrl.current()!.html
+  expect(openHtml).toContain('<button type="button" class="lc-fold lc-fold-open" data-lc-fold="0" aria-expanded="true">Hide 10 unchanged lines</button>')
+  expect(openHtml).toContain('row 7')
+  expect(openHtml).toContain('lc-unfolded')
+
+  // Toggle again -> folds back cleanly
+  expect(ctrl.toggleFold(0)).toBe(true)
+  expect(published.length).toBe(4)
+  expect(ctrl.current()!.html).not.toContain('row 7')
+  expect(ctrl.current()!.html).toContain('aria-expanded="false">10 unchanged lines</button>')
+
+  // Open fold 0, then change comparison -> folds reset to closed
+  expect(ctrl.toggleFold(0)).toBe(true)
+  expect(ctrl.current()!.html).toContain('row 7')
+  prevText = afterLines.join('\n')
+  const v3 = afterLines.slice()
+  v3[0] = 'row 0 v3'
+  live.text = v3.join('\n')
+  ctrl.onItemText('it1', live.text)
+  await expect.poll(() => ctrl.current()!.html.includes('row 0 v3')).toBe(true)
+  expect(ctrl.current()!.html).not.toContain('row 7')
+
+  // Cap check: a large fold of 2,500 lines is NOT rendered when closed and caps at 2,000 drawn lines when opened
+  const bigBefore = Array.from({ length: 2510 }, (_, i) => `big line ${i}`)
+  const bigAfter = bigBefore.slice()
+  bigAfter[0] = 'big line 0 edited'
+  bigAfter[2509] = 'big line 2509 edited'
+  const bigClosed = renderLastChangeHtml(bigBefore.join('\n'), bigAfter.join('\n'))
+  expect((bigClosed.match(/class="lc-line /g) ?? []).length).toBe(8)
+  expect(bigClosed).not.toContain('big line 1000')
+  expect(bigClosed).toContain('2504 unchanged lines</button>')
+
+  const bigOpened = renderLastChangeHtml(bigBefore.join('\n'), bigAfter.join('\n'), { expandedFolds: [0] })
+  expect((bigOpened.match(/class="lc-line /g) ?? []).length).toBe(2000)
+  expect(bigOpened).toContain('Hide 2504 unchanged lines</button>')
+  expect(bigOpened).toContain('<div class="lc-fold">512 more lines not shown</div>')
+})
+
+test('hostile name in first line and hostile lines inside an opened fold stay strictly text-only', () => {
+  const hostileLabel = '#<script>window.__pwn=1</script><img src=x onerror="window.__pwn=2"><<window.__pwn=3>>'
+  const lines = [
+    '#ok_start',
+    'ctx 1',
+    'ctx 2',
+    'hidden <script>window.__pwn=4</script>',
+    'hidden <img src="https://evil.example/a.png" onerror="window.__pwn=5">',
+    'hidden <<window.__pwn=6>> and \\<<window.__pwn=7>>',
+    'ctx 3',
+    'ctx 4',
+    'end',
+  ]
+  const before = lines.join('\n')
+  const after = ['changed start', ...lines.slice(1, -1), 'changed end'].join('\n')
+
+  const closed = renderLastChangeHtml(before, after, {
+    label: { text: hostileLabel, unique: true, selected: 'primary' },
+  })
+  expect(closed).not.toContain('<script')
+  expect(closed).not.toContain('<img')
+  expect(closed).not.toContain('onerror=')
+  expect(closed).not.toContain('window.__pwn=4') // folded lines not emitted before open
+  const closedText = decodeNumericRefs(stripTags(closed))
+  expect(closedText).toContain('<script>window.__pwn=1</script><img src=x onerror="window.__pwn=2"><<window.__pwn=3>>')
+
+  const opened = renderLastChangeHtml(before, after, {
+    label: { text: hostileLabel, unique: true, selected: 'primary' },
+    expandedFolds: [0],
+  })
+  expect(opened).not.toContain('<script')
+  expect(opened).not.toContain('<img')
+  expect(opened).not.toContain('onerror=')
+  expect(opened).not.toContain('<a ')
+  const openedText = decodeNumericRefs(stripTags(opened))
+  expect(openedText).toContain('<script>window.__pwn=4</script>')
+  expect(openedText).toContain('<img src="https://evil.example/a.png" onerror="window.__pwn=5">')
+  expect(openedText).toContain('<<window.__pwn=6>> and <<window.__pwn=7>>')
+})
+
+test('both reads start concurrently; legacy result is unused when a stamped copy differs and used without a second call otherwise', async () => {
+  // 1. Stamped differs while legacy is still pending (and later rejects): resolves immediately with
+  //    stamped copy, never decrypts legacy docs, and produces no unhandled rejection
+  const stampedGate = deferred<HistoryEntry<FakeDoc>[]>()
+  const legacyGate = deferred<HistoryEntry<FakeDoc>[]>()
+  const started: string[] = []
+  const decryptedIds: string[] = []
+  const p = findPreviousCopy('current', {
+    readStampedPage: () => {
+      started.push('stamped')
+      return stampedGate.promise
+    },
+    readLegacy: () => {
+      started.push('legacy')
+      return legacyGate.promise
+    },
+    decryptText: async entry => {
+      decryptedIds.push(entry.doc.id)
+      return entry.doc.text
+    },
+  })
+  // Both reads started synchronously BEFORE either resolves
+  expect(started.sort()).toEqual(['legacy', 'stamped'])
+
+  stampedGate.resolve([
+    { doc: { id: 's2', time: 2000, saved_at: 2000, text: 'current' }, time: 2000, saved_at: 2000 },
+    { doc: { id: 's1', time: 1000, saved_at: 1000, text: 'stamped-prev' }, time: 1000, saved_at: 1000 },
+  ])
+  expect(await p).toEqual({ text: 'stamped-prev', storedAt: 1000, approximate: false })
+  expect(decryptedIds).toEqual(['s2', 's1'])
+
+  // Rejecting the unused legacy promise afterwards must be absorbed cleanly
+  legacyGate.reject(new Error('late legacy failure'))
+  await Promise.resolve()
+
+  // 2. Stamped empty -> uses the ALREADY-started legacy read (1 legacy call total)
+  const stampedEmpty = deferred<HistoryEntry<FakeDoc>[]>()
+  const legacyReady = deferred<HistoryEntry<FakeDoc>[]>()
+  let legacyCalls = 0
+  const p2 = findPreviousCopy('current', {
+    readStampedPage: () => stampedEmpty.promise,
+    readLegacy: () => {
+      legacyCalls++
+      return legacyReady.promise
+    },
+    decryptText: async entry => entry.doc.text,
+  })
+  expect(legacyCalls).toBe(1)
+  legacyReady.resolve([
+    { doc: { id: 'l2', time: 2000, text: 'current' }, time: 2000 },
+    { doc: { id: 'l1', time: 1000, text: 'legacy-prev' }, time: 1000 },
+  ])
+  stampedEmpty.resolve([])
+  expect(await p2).toEqual({ text: 'legacy-prev', storedAt: null, approximate: false })
+  expect(legacyCalls).toBe(1)
+
+  // 3. Pre-cancelled reader issues zero reads and returns explicit cancellation value
+  let preCalls = 0
+  expect(
+    await findPreviousCopy('current', {
+      cancelled: () => true,
+      readStampedPage: async () => (preCalls++, []),
+      readLegacy: async () => (preCalls++, []),
+      decryptText: async () => null,
+    })
+  ).toEqual({ cancelled: true })
+  expect(preCalls).toBe(0)
+})
+
+test('in-page memory: cache hits draw immediately without Loading, drop on text change or stored copy, and empty on leaveAccount/reset', async () => {
+  const items = new Map<string, { id: string; savedId: string; text: string }>([
+    ['a', { id: 'a', savedId: 'sa', text: 'A2' }],
+    ['b', { id: 'b', savedId: 'sb', text: 'B2' }],
+  ])
+  const prevBySaved = new Map<string, PreviousCopy | null>([
+    ['sa', { text: 'A1', storedAt: 1000, approximate: false }],
+    ['sb', { text: 'B1', storedAt: 2000, approximate: false }],
+  ])
+  const reads: Array<{ savedId: string; text: string }> = []
+  const published: Array<LastChangeView | null> = []
+
+  const ctrl = createLastChangeController({
+    canShow: () => true,
+    resolveItem: id => {
+      const it = items.get(id) ?? [...items.values()].find(x => x.savedId === id)
+      return it ? { ...it } : null
+    },
+    findPrevious: async (savedId, text) => {
+      reads.push({ savedId, text })
+      return prevBySaved.get(savedId) ?? null
+    },
+    onChange: v => published.push(v),
+  })
+
+  // Initial read of A -> loading frame, then diff
+  expect(ctrl.show('a')).toBe(true)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('Loading last change...')
+  await expect.poll(() => published.length).toBe(2)
+  expect(reads).toEqual([{ savedId: 'sa', text: 'A2' }])
+  expect(ctrl.current()!.html).toMatch(/lc-removed[^>]*>.*?A1<\/span>/)
+
+  // Switch to B -> reads B
+  expect(ctrl.show('b')).toBe(true)
+  await expect.poll(() => published.length).toBe(4)
+  expect(reads.length).toBe(2)
+
+  // Switch BACK to A -> CACHE HIT: draws diff synchronously in ONE publish with NO Loading frame and NO read!
+  const pubBeforeHit = published.length
+  expect(ctrl.show('a')).toBe(true)
+  expect(reads.length).toBe(2)
+  expect(published.length).toBe(pubBeforeHit + 1)
+  expect(decodeNumericRefs(ctrl.current()!.html)).not.toContain('Loading')
+  expect(ctrl.current()!.html).toMatch(/lc-removed[^>]*>.*?A1<\/span>/)
+
+  // Explicit close (clear) and reopen B -> cache was emptied so reopening reads fresh
+  ctrl.clear()
+  expect(ctrl.show('b')).toBe(true)
+  expect(reads.length).toBe(3)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('Loading last change...')
+  await expect.poll(() => ctrl.current()!.html.includes('B1')).toBe(true)
+
+  // Drop non-target A on text change -> next show('a') MUST read fresh
+  items.get('a')!.text = 'A3'
+  prevBySaved.set('sa', { text: 'A2', storedAt: 3000, approximate: false })
+  ctrl.onItemText('a', 'A3')
+  expect(ctrl.show('a')).toBe(true)
+  expect(reads.length).toBe(4)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('Loading last change...')
+  await expect.poll(() => ctrl.current()!.html.includes('A3')).toBe(true)
+  expect(ctrl.current()!.html).toMatch(/lc-removed[^>]*>.*?A2<\/span>/)
+
+  // Drop non-target B on stored copy (by savedId) -> next show('b') MUST read fresh even though B.text is unchanged
+  prevBySaved.set('sb', { text: 'B1-newer', storedAt: 4000, approximate: false })
+  ctrl.onHistoryStored('b', 'sb')
+  expect(ctrl.show('b')).toBe(true)
+  expect(reads.length).toBe(5)
+  await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('B1-newer')).toBe(true)
+
+  // reset() empties the cache without permanently locking the document
+  ctrl.reset()
+  expect(ctrl.show('a')).toBe(true)
+  expect(reads.length).toBe(6)
+  await expect.poll(() => ctrl.current()!.html.includes('A3')).toBe(true)
+
+  // leaveAccount() empties cache, clears view, and permanently refuses future opens
+  ctrl.leaveAccount()
+  expect(ctrl.current()).toBeNull()
+  expect(ctrl.show('a')).toBe(false)
+  expect(reads.length).toBe(6)
+})
+
+test('background prefetch obeys concurrency 2, cap 60, list order, visibility pause/resume, invalidation re-warm, and in-flight join', async () => {
+  const items = new Map<string, { id: string; savedId: string; text: string }>()
+  for (let i = 0; i < 65; i++) {
+    items.set(`r${i}`, { id: `r${i}`, savedId: `sr${i}`, text: `v2-${i}` })
+  }
+  let canShowFlag = true
+  let hidden = false
+  let active = 0
+  let maxActive = 0
+  const startedIds: string[] = []
+  const gates = new Map<string, ReturnType<typeof deferred<PreviousCopy | null>>>()
+
+  const ctrl = createLastChangeController({
+    canShow: () => canShowFlag,
+    isHidden: () => hidden,
+    resolveItem: id => {
+      const it = items.get(id) ?? [...items.values()].find(x => x.savedId === id)
+      return it ? { ...it } : null
+    },
+    findPrevious: (savedId, currentText) => {
+      startedIds.push(`${savedId}:${currentText}`)
+      active++
+      if (active > maxActive) maxActive = active
+      const g = deferred<PreviousCopy | null>()
+      gates.set(`${savedId}:${currentText}`, g)
+      return g.promise.finally(() => {
+        active--
+      })
+    },
+    onChange: () => {},
+  })
+
+  // Prefetch does NOTHING while view is off
+  ctrl.prefetch(['r1', 'r2', 'r3'])
+  expect(startedIds).toEqual([])
+
+  // Open target r0, queue 65 rows while r0 is still loading: prefetch waits until r0 settles so it
+  // does not compete with the visible item, then starts r1 and r2 (concurrency 2, cap 60)
+  expect(ctrl.show('r0')).toBe(true)
+  const all65 = Array.from({ length: 65 }, (_, i) => `r${i}`)
+  ctrl.prefetch(all65)
+  expect(startedIds).toEqual(['sr0:v2-0'])
+
+  gates.get('sr0:v2-0')!.resolve({ text: 'v1-0', storedAt: 1000, approximate: false })
+  await expect.poll(() => startedIds.length).toBe(3)
+  expect(startedIds).toEqual(['sr0:v2-0', 'sr1:v2-1', 'sr2:v2-2'])
+  expect(maxActive).toBe(2)
+
+  // Switching to in-flight r1 JOINS the existing prefetch (no duplicate read!)
+  expect(ctrl.show('r1')).toBe(true)
+  expect(startedIds).toEqual(['sr0:v2-0', 'sr1:v2-1', 'sr2:v2-2'])
+
+  // Pause while page is hidden: resolving r1 and r2 starts NO new prefetches while hidden
+  hidden = true
+  gates.get('sr1:v2-1')!.resolve({ text: 'v1-1', storedAt: 1001, approximate: false })
+  gates.get('sr2:v2-2')!.resolve({ text: 'v1-2', storedAt: 1002, approximate: false })
+  await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('v1-1')).toBe(true)
+  expect(startedIds).toEqual(['sr0:v2-0', 'sr1:v2-1', 'sr2:v2-2'])
+
+  // Resume on visibilitychange -> starts r3 and r4 (concurrency 2)
+  hidden = false
+  ctrl.onVisibilityChange()
+  expect(startedIds).toEqual(['sr0:v2-0', 'sr1:v2-1', 'sr2:v2-2', 'sr3:v2-3', 'sr4:v2-4'])
+
+  // Drain all remaining prefetches -> stops at cap 60 (r0..r59, never r60..r64)
+  for (let round = 0; round < 80; round++) {
+    let resolvedAny = false
+    for (const [k, g] of [...gates.entries()]) {
+      gates.delete(k)
+      const n = k.split(':')[0].slice(2)
+      g.resolve({ text: `v1-${n}`, storedAt: 1000, approximate: false })
+      resolvedAny = true
+    }
+    if (!resolvedAny) break
+    await new Promise(r => setTimeout(r, 0))
+  }
+  expect(maxActive).toBe(2)
+  expect(startedIds.length).toBe(60)
+  expect(startedIds.some(s => s.startsWith('sr60:'))).toBe(false)
+
+  // Tracked row r2 changes text while view is ON -> cache invalidated and re-prefetched automatically
+  items.get('r2')!.text = 'v3-2'
+  ctrl.onItemText('r2', 'v3-2')
+  expect(startedIds[startedIds.length - 1]).toBe('sr2:v3-2')
+  gates.get('sr2:v3-2')!.resolve({ text: 'v2-2', storedAt: 2000, approximate: false })
+  await new Promise(r => setTimeout(r, 0))
+
+  // Switching to r2 now hits the fresh cache synchronously with zero extra reads
+  const countBeforeHit = startedIds.length
+  expect(ctrl.show('r2')).toBe(true)
+  expect(startedIds.length).toBe(countBeforeHit)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toMatch(/lc-removed[^>]*>.*?v2-2<\/span>/)
+
+  // Shared/anonymous page (`canShow() === false`) blocks prefetch
+  canShowFlag = false
+  ctrl.prefetch(['r5', 'r6'])
+  expect(startedIds.length).toBe(countBeforeHit)
+})
+
+test('diff lines omit the +/- gutter element while keeping visually hidden Added/Removed markers for screen readers', () => {
+  const html = renderLastChangeHtml('keep line\nold line', 'keep line\nnew line')
+  expect(html).not.toContain('lc-gutter')
+  expect(html).not.toContain('&#8722;')
+  // Kept line carries no screen-reader prefix; removed and added lines carry visually hidden words
+  expect(html).toContain('<div class="lc-line lc-kept" style="--lc-indent:0"><span class="lc-text">keep line</span></div>')
+  expect(html).toContain(
+    '<div class="lc-line lc-removed" style="--lc-indent:0"><span class="lc-sr">Removed: </span><span class="lc-text">old line</span></div>'
+  )
+  expect(html).toContain(
+    '<div class="lc-line lc-added" style="--lc-indent:0"><span class="lc-sr">Added: </span><span class="lc-text">new line</span></div>'
+  )
+})
+
+test('history control is a glyph-only anchor directly before close with History (shift+h) tooltip/label, absent without address', () => {
+  const url = 'https://github.com/owner/repo/commits/master/items/abc.md'
+  const withUrl = renderLastChangeHtml('old', 'new', { historyUrl: url })
+  const anchorMatch = /<a\b[^>]*class="lc-github"[^>]*>([\s\S]*?)<\/a>/.exec(withUrl)
+  expect(anchorMatch).not.toBeNull()
+  const [fullAnchor, inner] = anchorMatch!
+  expect(fullAnchor).toContain('target="_blank"')
+  expect(fullAnchor).toContain('rel="noopener noreferrer"')
+  expect(fullAnchor).toContain('aria-label="History (shift+h)"')
+  expect(fullAnchor).toContain('title="History (shift+h)"')
+  // Glyph alone: no visible word inside the anchor
+  expect(stripTags(inner).trim()).toBe('')
+  expect(inner).toContain('<svg class="lc-ext"')
+  expect(inner).toContain('fill="currentColor"')
+  // Stands directly before the close button inside the action pair
+  expect(withUrl).toMatch(/<span class="lc-actions"><a class="lc-github"[\s\S]*?<\/a><button type="button" class="lc-close"/)
+
+  const withoutUrl = renderLastChangeHtml('old', 'new', { historyUrl: null })
+  expect(withoutUrl).not.toContain('lc-github')
+  expect(withoutUrl).not.toContain('<a ')
+  expect(withoutUrl).toContain('<span class="lc-actions"><button type="button" class="lc-close"')
+})
+
+test('no earlier version: findPreviousCopy and controller distinguish new item (history exhausted) from no change in recent copies (bounded)', async () => {
+  // 1. Empty history -> exhausted: true -> `new item`
+  const empty = makeCommonReader([])
+  expect(await findPreviousCopy('fresh', empty.reader)).toEqual({ text: null, exhausted: true })
+
+  // 2. Single stamped copy equal to current (page 1 shorter than 2, legacy shorter than 6) -> exhausted: true
+  const singleStamped = makeCommonReader([{ id: 's1', time: 1000, saved_at: 1000, text: 'fresh' }])
+  expect(await findPreviousCopy('fresh', singleStamped.reader)).toEqual({ text: null, exhausted: true })
+
+  // 3. Three unstamped copies all equal to current (0 stamped < 2, 3 legacy < 6) -> exhausted: true
+  const shortLegacy = makeCommonReader([
+    { id: 'l1', time: 3000, text: 'fresh' },
+    { id: 'l2', time: 2000, text: 'fresh' },
+    { id: 'l3', time: 1000, text: 'fresh' },
+  ])
+  expect(await findPreviousCopy('fresh', shortLegacy.reader)).toEqual({ text: null, exhausted: true })
+
+  // 4. Six identical legacy copies (stopped at 6-copy legacy bound) -> exhausted: false
+  const boundedLegacy = makeCommonReader(Array.from({ length: 6 }, (_, i) => ({ id: `l${i}`, time: 2000 - i, text: 'fresh' })))
+  expect(await findPreviousCopy('fresh', boundedLegacy.reader)).toEqual({ text: null, exhausted: false })
+
+  // 5. Six identical stamped copies -> stamped exhausted (< 2+6), but legacy returned full page of 6
+  //    so an older unstamped copy could still exist beyond slot 6 -> exhausted: false
+  const sixStamped = makeCommonReader(
+    Array.from({ length: 6 }, (_, i) => ({ id: `s${i}`, time: 2000 - i, saved_at: 2000 - i, text: 'fresh' }))
+  )
+  expect(await findPreviousCopy('fresh', sixStamped.reader)).toEqual({ text: null, exhausted: false })
+
+  // 6. Eighteen identical stamped copies (stopped at 2+6+10 bound) -> exhausted: false
+  const boundedStamped = makeCommonReader(
+    Array.from({ length: 18 }, (_, i) => ({ id: `s${i}`, time: 2000 - i, saved_at: 5000 - i, text: 'fresh' }))
+  )
+  expect(await findPreviousCopy('fresh', boundedStamped.reader)).toEqual({ text: null, exhausted: false })
+
+  // 7. Unreadable copy (decryptText -> null) on a short history -> NOT exhausted (cannot assert new item)
+  const unreadable = await findPreviousCopy('fresh', {
+    async readStampedPage() {
+      return [{ doc: 'u1', time: 1000, saved_at: 1000 }]
+    },
+    async readLegacy() {
+      return [{ doc: 'u1', time: 1000, saved_at: 1000 }]
+    },
+    async decryptText() {
+      return null
+    },
+  })
+  expect(unreadable).toEqual({ text: null, exhausted: false })
+
+  // 8. Stamped query fails with short legacy page -> stamped never completed, so exhausted: false
+  const stampedFailed = await findPreviousCopy('fresh', {
+    async readStampedPage() {
+      throw new Error('failed-precondition')
+    },
+    async readLegacy() {
+      return [{ doc: 'l1', time: 1000 }]
+    },
+    async decryptText() {
+      return 'fresh'
+    },
+  })
+  expect(stampedFailed).toEqual({ text: null, exhausted: false })
+
+  // Controller behavior: `new item` and `no change in recent copies` emit showNormal: true with
+  // header-only HTML (no .lc-message or .lc-body), cached immediately on revisit; errors keep
+  // showNormal: false with .lc-error.
+  const items = new Map([
+    ['n1', { id: 'n1', savedId: 'sn1', text: '#n1\nhello', label: { text: '#n1', unique: true, selected: 'primary' as const } }],
+    ['b1', { id: 'b1', savedId: 'sb1', text: '#b1\nsame', label: { text: '#b1', unique: true, selected: null } }],
+    ['e1', { id: 'e1', savedId: 'se1', text: '#e1\nboom', label: { text: '#e1', unique: true, selected: null } }],
+  ])
+  const reads: string[] = []
+  const published: Array<LastChangeView | null> = []
+  const ctrl = createLastChangeController({
+    canShow: () => true,
+    resolveItem: id => items.get(id) ?? null,
+    findPrevious: async savedId => {
+      reads.push(savedId)
+      if (savedId === 'sn1') return { text: null, exhausted: true }
+      if (savedId === 'sb1') return { text: null, exhausted: false }
+      throw new Error('network down')
+    },
+    onChange: v => published.push(v),
+    onError: () => {},
+  })
+
+  expect(ctrl.show('n1', { history_url: 'https://github.com/o/r/commits/master/items/sn1.md' })).toBe(true)
+  // While loading, showNormal is false so normal item does not flash before lookup settles
+  expect(ctrl.current()!.showNormal).toBe(false)
+  await expect.poll(() => ctrl.current()!.showNormal).toBe(true)
+  const newView = ctrl.current()!
+  expect(decodeNumericRefs(stripTags(newView.html))).toContain(lc.NEW_ITEM_STATUS)
+  expect(newView.html).toContain('class="lc-when">new item<')
+  expect(newView.html).toContain('class="lc-github"')
+  expect(newView.html).toContain('class="lc-close"')
+  expect(newView.html).toContain('<mark class="label unique selected"')
+  expect(newView.html).not.toContain('lc-message')
+  expect(newView.html).not.toContain('lc-body')
+
+  // Bounded item -> `no change in recent copies` with showNormal: true
+  expect(ctrl.show('b1')).toBe(true)
+  await expect.poll(() => ctrl.current()!.showNormal).toBe(true)
+  expect(ctrl.current()!.html).toContain('class="lc-when">no change in recent copies<')
+  expect(ctrl.current()!.html).not.toContain('lc-message')
+
+  // Cached revisit of n1 draws synchronously with zero extra reads and showNormal: true right away
+  const readsBeforeHit = reads.length
+  expect(ctrl.show('n1', { history_url: 'https://github.com/o/r/commits/master/items/sn1.md' })).toBe(true)
+  expect(reads.length).toBe(readsBeforeHit)
+  expect(ctrl.current()!.showNormal).toBe(true)
+  expect(ctrl.current()!.html).toContain('new item')
+
+  // When a `new item`'s text changes (locally or remotely), showNormal drops synchronously to false
+  // before the fresh read finishes so the changed text never mounts into the live normal item
+  items.get('n1')!.text = '#n1\nremote changed'
+  ctrl.onItemText('n1', '#n1\nremote changed', true)
+  expect(ctrl.current()!.showNormal).toBe(false)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('Loading last change...')
+
+  // Error still replaces item drawing with showNormal: false and .lc-error message
+  expect(ctrl.show('e1')).toBe(true)
+  await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('Could not load last change.')).toBe(true)
+  expect(ctrl.current()!.showNormal).toBe(false)
+  expect(ctrl.current()!.html).toContain('lc-error')
+})
+
+test('macro inline rule stays near linear on long lines of unclosed opening pairs (10k, 30k, 100k)', () => {
+  // Warm up JIT and inlineMarked singleton
+  renderInertLine('<<ok>> and \\<<escaped>>', false)
+
+  const measure = (line: string) => {
+    const t0 = performance.now()
+    const out = renderInertLine(line, false)
+    return { ms: performance.now() - t0, out }
+  }
+
+  const open10k = measure('<<'.repeat(5_000))
+  const open30k = measure('<<'.repeat(15_000))
+  const open100k = measure('<<'.repeat(50_000))
+  expect(open100k.out.html.length).toBe(500_000)
+  expect(open100k.ms, `unclosed << 100k took ${open100k.ms.toFixed(1)}ms (10k=${open10k.ms.toFixed(1)}ms, 30k=${open30k.ms.toFixed(1)}ms)`).toBeLessThan(400)
+  expect(open100k.ms / Math.max(open10k.ms, 1), 'unclosed << scaling stays near linear').toBeLessThan(25)
+
+  const esc10k = measure('\\<<'.repeat(3_333))
+  const esc30k = measure('\\<<'.repeat(10_000))
+  const esc100k = measure('\\<<'.repeat(33_333))
+  expect(esc100k.ms, `unclosed \\<< 100k took ${esc100k.ms.toFixed(1)}ms (10k=${esc10k.ms.toFixed(1)}ms, 30k=${esc30k.ms.toFixed(1)}ms)`).toBeLessThan(400)
+  expect(esc100k.ms / Math.max(esc10k.ms, 1), 'unclosed \\<< scaling stays near linear').toBeLessThan(25)
+
+  // A real closed macro followed by 100k unclosed pairs, and nested bold unclosed followed by a real macro
+  const tail100k = measure('<<ok>> ' + '<<'.repeat(50_000))
+  expect(tail100k.ms, `closed+unclosed 100k took ${tail100k.ms.toFixed(1)}ms`).toBeLessThan(400)
+  expect(decodeNumericRefs(stripTags(tail100k.out.html)).startsWith('<<ok>> <<')).toBe(true)
+
+  const nested = renderInertLine('**' + '<<'.repeat(10_000) + '** \\<<keep>>', false)
+  expect(nested.html).toContain('<strong>')
+  expect(decodeNumericRefs(stripTags(nested.html))).toContain('<<keep>>')
+  expect(decodeNumericRefs(stripTags(nested.html))).not.toContain('\\<<keep>>')
+})
+
+test('review point 1: cancelled reads never cache or show false no-change banner, and unchanged local onItemText preserves in-flight read', async () => {
+  type QueryGate = ReturnType<typeof deferred<HistoryEntry<FakeDoc>[]>>
+  const items = new Map([
+    ['a', { id: 'a', savedId: 'sa', text: 'A2' }],
+    ['b', { id: 'b', savedId: 'sb', text: 'B2' }],
+    ['c', { id: 'c', savedId: 'sc', text: 'C2' }],
+  ])
+  const stampedGates: Array<{ savedId: string; pageSize: number; gate: QueryGate }> = []
+  const legacyGates: Array<{ savedId: string; gate: QueryGate }> = []
+  let lookupCount = 0
+
+  const ctrl = createLastChangeController({
+    canShow: () => true,
+    resolveItem: id => {
+      const it = items.get(id)
+      return it ? { ...it } : null
+    },
+    findPrevious: (savedId, currentText, cancelled, options) => {
+      lookupCount++
+      return findPreviousCopy(currentText, {
+        cancelled,
+        speculativeLegacy: !options?.background,
+        readStampedPage: pageSize => {
+          const gate = deferred<HistoryEntry<FakeDoc>[]>()
+          stampedGates.push({ savedId, pageSize, gate })
+          return gate.promise
+        },
+        readLegacy: () => {
+          const gate = deferred<HistoryEntry<FakeDoc>[]>()
+          legacyGates.push({ savedId, gate })
+          return gate.promise
+        },
+        decryptText: async entry => entry.doc.text,
+      })
+    },
+    onChange: () => {},
+  })
+
+  // Sequence 1A: open uncached A, switch to B while A's first page is pending, resolve both,
+  // then return to A -> A must NOT show cached `no change in recent copies` / `showNormal: true`
+  expect(ctrl.show('a')).toBe(true)
+  expect(stampedGates.length).toBe(1)
+  expect(stampedGates[0].savedId).toBe('sa')
+
+  expect(ctrl.show('b')).toBe(true)
+  expect(stampedGates.length).toBe(2)
+  expect(stampedGates[1].savedId).toBe('sb')
+
+  // Resolve A's now-cancelled page 1 and legacy, and B's active page 1
+  stampedGates[0].gate.resolve([{ doc: { id: 'a1', time: 1000, saved_at: 1000, text: 'A1' }, time: 1000, saved_at: 1000 }])
+  legacyGates[0].gate.resolve([{ doc: { id: 'a1', time: 1000, saved_at: 1000, text: 'A1' }, time: 1000, saved_at: 1000 }])
+  stampedGates[1].gate.resolve([{ doc: { id: 'b1', time: 2000, saved_at: 2000, text: 'B1' }, time: 2000, saved_at: 2000 }])
+  legacyGates[1].gate.resolve([{ doc: { id: 'b1', time: 2000, saved_at: 2000, text: 'B1' }, time: 2000, saved_at: 2000 }])
+
+  await expect.poll(() => ctrl.current()!.html.includes('B1')).toBe(true)
+  expect(ctrl.current()!.showNormal).toBe(false)
+
+  // Return to A: cache must be clean, so A shows Loading and issues a fresh lookup -> real diff A1 -> A2
+  const lookupsBeforeReturn = lookupCount
+  expect(ctrl.show('a')).toBe(true)
+  expect(lookupCount).toBe(lookupsBeforeReturn + 1)
+  expect(ctrl.current()!.showNormal).toBe(false)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('Loading last change...')
+  expect(ctrl.current()!.html).not.toContain('no change in recent copies')
+
+  const freshAIdx = stampedGates.length - 1
+  stampedGates[freshAIdx].gate.resolve([{ doc: { id: 'a1', time: 1000, saved_at: 1000, text: 'A1' }, time: 1000, saved_at: 1000 }])
+  legacyGates[legacyGates.length - 1].gate.resolve([])
+  await expect.poll(() => ctrl.current()!.html.includes('A1')).toBe(true)
+  expect(ctrl.current()!.showNormal).toBe(false)
+
+  // Sequence 1B: local unchanged `onItemText('c', 'C2', false)` during pending read preserves
+  // the in-flight read and finishes on C1 -> C2 without false banner or extra read
+  expect(ctrl.show('c')).toBe(true)
+  const cGateIdx = stampedGates.length - 1
+  const lookupsOnC = lookupCount
+  ctrl.onItemText('c', 'C2', false)
+  expect(lookupCount).toBe(lookupsOnC)
+  stampedGates[cGateIdx].gate.resolve([{ doc: { id: 'c1', time: 3000, saved_at: 3000, text: 'C1' }, time: 3000, saved_at: 3000 }])
+  legacyGates[legacyGates.length - 1].gate.resolve([])
+  await expect.poll(() => ctrl.current()!.html.includes('C1')).toBe(true)
+  expect(ctrl.current()!.showNormal).toBe(false)
+  expect(ctrl.current()!.html).not.toContain('no change in recent copies')
+
+  // Sequence 1C: remote unchanged `onItemText('c', 'C2', true)` STILL invalidates and starts a fresh read
+  ctrl.onItemText('c', 'C2', true)
+  expect(lookupCount).toBe(lookupsOnC + 1)
+  const cRemoteIdx = stampedGates.length - 1
+  stampedGates[cRemoteIdx].gate.resolve([{ doc: { id: 'c0', time: 2500, saved_at: 2500, text: 'C0-remote' }, time: 2500, saved_at: 2500 }])
+  legacyGates[legacyGates.length - 1].gate.resolve([])
+  await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('C0-remote')).toBe(true)
+})
+
+test('review point 2: explicit off/on empties cache to recover from late history copy and one-shot stamped failure while row switches stay warm', async () => {
+  const items = new Map([
+    ['a', { id: 'a', savedId: 'sa', text: 'A2' }],
+    ['b', { id: 'b', savedId: 'sb', text: 'B2' }],
+    ['x', { id: 'x', savedId: 'sx', text: 'C' }],
+  ])
+  const docsBySaved = new Map<string, FakeDoc[]>([
+    ['sa', [{ id: 'a1', time: 1000, saved_at: 1000, text: 'A1' }]],
+    // Late copy case: B initially has only B2 in history when prefetched
+    ['sb', [{ id: 'b2', time: 2000, saved_at: 2000, text: 'B2' }]],
+    // Transient stamped failure case: stored order C, B, A; item-time order C, A, B
+    [
+      'sx',
+      [
+        { id: 'x3', time: 3000, saved_at: 3000, text: 'C' },
+        { id: 'x2', time: 1000, saved_at: 2000, text: 'B' },
+        { id: 'x1', time: 2000, saved_at: 1000, text: 'A' },
+      ],
+    ],
+  ])
+  let failNextStampedForX = true
+  let reads = 0
+  let xStampedAttempts = 0
+
+  const ctrl = createLastChangeController({
+    canShow: () => true,
+    resolveItem: id => {
+      const it = items.get(id)
+      return it ? { ...it } : null
+    },
+    findPrevious: (savedId, currentText, cancelled, options) => {
+      reads++
+      const base = makeCommonReader(docsBySaved.get(savedId) ?? [], {
+        stampedError: savedId === 'sx' && failNextStampedForX ? new Error('transient-unavailable') : undefined,
+      })
+      if (savedId === 'sx') {
+        xStampedAttempts++
+        if (failNextStampedForX) failNextStampedForX = false
+      }
+      return findPreviousCopy(currentText, {
+        ...base.reader,
+        cancelled,
+        speculativeLegacy: !options?.background,
+      })
+    },
+    onChange: () => {},
+  })
+
+  // Case 2A: prefetch B before another device's B1 history copy lands
+  expect(ctrl.show('a')).toBe(true)
+  await expect.poll(() => ctrl.current()!.html.includes('A1')).toBe(true)
+  ctrl.prefetch(['b'])
+  await expect.poll(() => reads).toBe(2)
+
+  // Now B1 lands in Firestore (no local item-text notification); switching to B while ON uses warm cache
+  docsBySaved.get('sb')!.push({ id: 'b1', time: 1500, saved_at: 1500, text: 'B1-late' })
+  const readsBeforeWarmSwitch = reads
+  expect(ctrl.show('b')).toBe(true)
+  expect(reads).toBe(readsBeforeWarmSwitch)
+  expect(ctrl.current()!.showNormal).toBe(true)
+  expect(ctrl.current()!.html).toContain('new item')
+
+  // Row switch B -> A stays warm (zero extra reads)
+  expect(ctrl.show('a')).toBe(true)
+  expect(reads).toBe(readsBeforeWarmSwitch)
+
+  // Explicit OFF then ON empties cache -> B now reads fresh and finds late copy B1-late!
+  ctrl.clear()
+  expect(ctrl.show('b')).toBe(true)
+  await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('B1-late')).toBe(true)
+  expect(ctrl.current()!.showNormal).toBe(false)
+
+  // Warm entry survives row switches while view stays ON
+  expect(ctrl.show('a')).toBe(true)
+  await expect.poll(() => ctrl.current()!.html.includes('A1')).toBe(true)
+  const readsBeforeWarmReturn = reads
+  expect(ctrl.show('b')).toBe(true)
+  expect(reads).toBe(readsBeforeWarmReturn)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('B1-late')
+
+  // Case 2B: one-shot stamped failure on X gives legacy A -> C; after recovery, OFF/ON gives stamped B -> C
+  expect(ctrl.show('x')).toBe(true)
+  await expect.poll(() => ctrl.current()!.html.includes('lc-removed')).toBe(true)
+  expect(ctrl.current()!.html).toMatch(/lc-removed[^>]*>.*?A<\/span>/)
+  expect(xStampedAttempts).toBe(1)
+
+  // Explicit close (OFF) then ON recovers the true stored order B -> C
+  ctrl.close()
+  expect(ctrl.show('x')).toBe(true)
+  await expect.poll(() => /lc-removed[^>]*>.*?B<\/span>/.test(ctrl.current()!.html)).toBe(true)
+  expect(xStampedAttempts).toBe(2)
+})
+
+test('review point 3: background prefetch bounds outstanding queries to concurrency 2 without speculative legacy, issues no follow-on pages while hidden, and does not retry failed rows until selection or input change', async () => {
+  type QueryGate = ReturnType<typeof deferred<HistoryEntry<FakeDoc>[]>>
+  const items = new Map<string, { id: string; savedId: string; text: string }>([
+    ['fg', { id: 'fg', savedId: 'sfg', text: 'fg-v2' }],
+  ])
+  const rowIds: string[] = []
+  for (let i = 0; i < 60; i++) {
+    const id = `r${i}`
+    rowIds.push(id)
+    items.set(id, { id, savedId: `s${id}`, text: `v2-${i}` })
+  }
+
+  let hidden = false
+  let bgOutstanding = 0
+  let bgMaxOutstanding = 0
+  let bgLegacyIssued = 0
+  let fgLegacyIssued = 0
+  const bgPending: Array<{ savedId: string; kind: 'stamped' | 'legacy'; pageSize?: number; gate: QueryGate }> = []
+  const bgAttemptsBySaved = new Map<string, number>()
+  let mode: 'stamped_hit' | 'multi_page' | 'fail_all' | 'recover' = 'stamped_hit'
+
+  const ctrl = createLastChangeController({
+    canShow: () => true,
+    isHidden: () => hidden,
+    resolveItem: id => {
+      const it = items.get(id)
+      return it ? { ...it } : null
+    },
+    findPrevious: (savedId, currentText, cancelled, options) => {
+      const isRow = savedId !== 'sfg'
+      if (isRow) bgAttemptsBySaved.set(savedId, (bgAttemptsBySaved.get(savedId) ?? 0) + 1)
+      return findPreviousCopy(currentText, {
+        cancelled,
+        speculativeLegacy: !options?.background,
+        readStampedPage: pageSize => {
+          if (!isRow) {
+            return Promise.resolve([{ doc: { id: 'fg1', time: 1000, saved_at: 1000, text: 'fg-v1' }, time: 1000, saved_at: 1000 }])
+          }
+          if (mode === 'fail_all') return Promise.reject(new Error('stamped-boom'))
+          if (mode === 'recover') {
+            return Promise.resolve([{ doc: { id: 'ok', time: 1000, saved_at: 1000, text: 'recovered-prev' }, time: 1000, saved_at: 1000 }])
+          }
+          bgOutstanding++
+          if (bgOutstanding > bgMaxOutstanding) bgMaxOutstanding = bgOutstanding
+          const gate = deferred<HistoryEntry<FakeDoc>[]>()
+          bgPending.push({ savedId, kind: 'stamped', pageSize, gate })
+          return gate.promise.finally(() => {
+            bgOutstanding--
+          })
+        },
+        readLegacy: () => {
+          if (!isRow) {
+            fgLegacyIssued++
+            return Promise.resolve([])
+          }
+          if (mode === 'fail_all') return Promise.reject(new Error('legacy-boom'))
+          bgLegacyIssued++
+          bgOutstanding++
+          if (bgOutstanding > bgMaxOutstanding) bgMaxOutstanding = bgOutstanding
+          const gate = deferred<HistoryEntry<FakeDoc>[]>()
+          bgPending.push({ savedId, kind: 'legacy', gate })
+          return gate.promise.finally(() => {
+            bgOutstanding--
+          })
+        },
+        decryptText: async entry => entry.doc.text,
+      })
+    },
+    onChange: () => {},
+    onError: () => {},
+  })
+
+  // Subcase 3A: 60 background rows with stamped hits -> never > 2 outstanding, zero background legacy queries
+  expect(ctrl.show('fg')).toBe(true)
+  await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('fg-v1')).toBe(true)
+  expect(fgLegacyIssued).toBe(1) // foreground keeps concurrent speculative legacy read
+
+  ctrl.prefetch(rowIds)
+  let drained = 0
+  while (drained < 60) {
+    expect(bgPending.length).toBeGreaterThan(0)
+    expect(bgMaxOutstanding).toBeLessThanOrEqual(2)
+    const next = bgPending.shift()!
+    next.gate.resolve([{ doc: { id: 'p1', time: 1000, saved_at: 1000, text: `v1-${next.savedId}` }, time: 1000, saved_at: 1000 }])
+    drained++
+    await new Promise(r => setTimeout(r, 0))
+  }
+  expect(bgMaxOutstanding).toBe(2)
+  expect(bgOutstanding).toBe(0)
+  expect(bgLegacyIssued).toBe(0)
+
+  // Subcase 3B: hiding the page stops follow-on stamped pages (6/10) and legacy fallback
+  ctrl.clear()
+  mode = 'multi_page'
+  expect(ctrl.show('fg')).toBe(true)
+  await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('fg-v1')).toBe(true)
+  ctrl.prefetch(['r0'])
+  expect(bgPending.length).toBe(1)
+  expect(bgPending[0].pageSize).toBe(2)
+
+  // Hide page BEFORE page 1 resolves with 2 identical copies -> must NOT issue page 2 (size 6) or legacy!
+  hidden = true
+  const page1 = bgPending.shift()!
+  page1.gate.resolve([
+    { doc: { id: 'd2', time: 2000, saved_at: 2000, text: 'v2-0' }, time: 2000, saved_at: 2000 },
+    { doc: { id: 'd1', time: 1000, saved_at: 1000, text: 'v2-0' }, time: 1000, saved_at: 1000 },
+  ])
+  await new Promise(r => setTimeout(r, 10))
+  expect(bgPending.length, 'no follow-on stamped page or legacy query issued while hidden').toBe(0)
+  expect(bgLegacyIssued).toBe(0)
+
+  // Unhide + visibility change resumes cleanly
+  hidden = false
+  ctrl.onVisibilityChange()
+  expect(bgPending.length).toBe(1)
+  bgPending.shift()!.gate.resolve([{ doc: { id: 'd0', time: 500, saved_at: 500, text: 'v1-0' }, time: 500, saved_at: 500 }])
+  await new Promise(r => setTimeout(r, 10))
+
+  // Subcase 3C: failing background rows are attempted ONCE per unchanged input across repeated list
+  // submissions and visibility flips, while explicit selection or input change retries afresh
+  ctrl.clear()
+  bgAttemptsBySaved.clear()
+  mode = 'fail_all'
+  expect(ctrl.show('fg')).toBe(true)
+  await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('fg-v1')).toBe(true)
+
+  ctrl.prefetch(rowIds)
+  await expect.poll(() => bgAttemptsBySaved.size).toBe(60)
+  const totalAfterFirst = [...bgAttemptsBySaved.values()].reduce((a, b) => a + b, 0)
+  expect(totalAfterFirst).toBe(60)
+
+  // Resubmit the exact same 60-row list twice more + visibility toggle -> ZERO additional retries!
+  ctrl.prefetch(rowIds)
+  ctrl.prefetch(rowIds)
+  ctrl.onVisibilityChange()
+  await new Promise(r => setTimeout(r, 20))
+  const totalAfterResubmits = [...bgAttemptsBySaved.values()].reduce((a, b) => a + b, 0)
+  expect(totalAfterResubmits).toBe(60)
+
+  // Explicit foreground selection of failed row r0 retries afresh and succeeds once store recovers
+  mode = 'recover'
+  expect(ctrl.show('r0')).toBe(true)
+  await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('recovered-prev')).toBe(true)
+
+  // Stored history notification on failed row r1 clears its background failure and re-warms it once
+  ctrl.onHistoryStored('r1', 'sr1')
+  await expect.poll(() => bgAttemptsBySaved.get('sr1')).toBe(2)
+})
+
+test('review point 4: freeing an older prefetch slot starts the current queue with no other event', async () => {
+  type QueryGate = ReturnType<typeof deferred<HistoryEntry<FakeDoc>[]>>
+  const items = new Map([
+    ['fg', { id: 'fg', savedId: 'sfg', text: 'fg-v2' }],
+    ['old1', { id: 'old1', savedId: 'sold1', text: 'o1-v2' }],
+    ['old2', { id: 'old2', savedId: 'sold2', text: 'o2-v2' }],
+    ['new1', { id: 'new1', savedId: 'snew1', text: 'n1-v2' }],
+    ['new2', { id: 'new2', savedId: 'snew2', text: 'n2-v2' }],
+  ])
+  const bgStarted: string[] = []
+  const gates = new Map<string, QueryGate>()
+
+  const ctrl = createLastChangeController({
+    canShow: () => true,
+    isHidden: () => false,
+    resolveItem: id => {
+      const it = items.get(id)
+      return it ? { ...it } : null
+    },
+    findPrevious: (savedId, currentText, cancelled, options) => {
+      if (savedId !== 'sfg') bgStarted.push(savedId)
+      return findPreviousCopy(currentText, {
+        cancelled,
+        speculativeLegacy: !options?.background,
+        readStampedPage: () => {
+          if (savedId === 'sfg') {
+            return Promise.resolve([{ doc: { id: 'f1', time: 1000, saved_at: 1000, text: 'fg-v1' }, time: 1000, saved_at: 1000 }])
+          }
+          const g = deferred<HistoryEntry<FakeDoc>[]>()
+          gates.set(savedId, g)
+          return g.promise
+        },
+        readLegacy: () => Promise.resolve([]),
+        decryptText: async entry => entry.doc.text,
+      })
+    },
+    onChange: () => {},
+  })
+
+  // Open fg, settle it, and fill both background slots with held reads old1 and old2
+  expect(ctrl.show('fg')).toBe(true)
+  await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('fg-v1')).toBe(true)
+  ctrl.prefetch(['old1', 'old2'])
+  expect(bgStarted).toEqual(['sold1', 'sold2'])
+
+  // Toggle OFF and back ON, settle fg, and submit a brand-new row list while old1/old2 still hold both slots
+  ctrl.clear()
+  expect(ctrl.show('fg')).toBe(true)
+  await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('fg-v1')).toBe(true)
+  ctrl.prefetch(['new1', 'new2'])
+  expect(bgStarted).toEqual(['sold1', 'sold2']) // both slots still occupied by old work
+
+  // Settle old1 -> with NO other event, new1 starts immediately!
+  gates.get('sold1')!.resolve([{ doc: { id: 'o1', time: 1000, saved_at: 1000, text: 'o1-v1' }, time: 1000, saved_at: 1000 }])
+  await expect.poll(() => bgStarted).toEqual(['sold1', 'sold2', 'snew1'])
+
+  // Settle old2 -> new2 starts immediately!
+  gates.get('sold2')!.resolve([{ doc: { id: 'o2', time: 1000, saved_at: 1000, text: 'o2-v1' }, time: 1000, saved_at: 1000 }])
+  await expect.poll(() => bgStarted).toEqual(['sold1', 'sold2', 'snew1', 'snew2'])
+
+  // Finish new1/new2 cleanly
+  gates.get('snew1')!.resolve([{ doc: { id: 'n1', time: 1000, saved_at: 1000, text: 'n1-v1' }, time: 1000, saved_at: 1000 }])
+  gates.get('snew2')!.resolve([{ doc: { id: 'n2', time: 1000, saved_at: 1000, text: 'n2-v1' }, time: 1000, saved_at: 1000 }])
+  await new Promise(r => setTimeout(r, 10))
+})
+
+test('macro inline rule stays linear on a line of consecutive closed macros (100k, 200k, 400k)', () => {
+  renderInertLine('<<a>><<b>>', false)
+  const measure = (count: number) => {
+    const t0 = performance.now()
+    const out = renderInertLine('<<a>>'.repeat(count), false)
+    return { ms: performance.now() - t0, out }
+  }
+  const m100k = measure(20_000)
+  const m200k = measure(40_000)
+  const m400k = measure(80_000)
+  expect(m100k.out.html.length).toBe(420_000)
+  expect(m400k.out.html.length).toBe(1_680_000)
+  expect(m400k.ms, `400k closed macros took ${m400k.ms.toFixed(1)}ms (100k=${m100k.ms.toFixed(1)}ms, 200k=${m200k.ms.toFixed(1)}ms)`).toBeLessThan(200)
+  expect(m400k.ms / Math.max(m100k.ms, 1), '4x closed macros stays near linear').toBeLessThan(8)
 })

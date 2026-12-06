@@ -16,12 +16,23 @@ const DEFAULT_FOLD_CONTEXT = 2
 const MAX_MYERS_D = 1000
 const MAX_DRAWN_LINES = 2000
 const MAX_INDENT_SPACES = 24
+const MAX_CACHE_ENTRIES = 100
+const PREFETCH_CONCURRENCY = 2
+const PREFETCH_CAP = 60
 // eslint-disable-next-line no-control-regex
 const C0_CONTROLS = /[\u0000-\u0008\u000b-\u001f\u007f]/g
 const REPLACEMENT = '\uFFFD'
 
-export const NO_DIFF_MESSAGE = 'No different version found in recent history.'
+export const NEW_ITEM_STATUS = 'new item'
+export const NO_RECENT_CHANGE_STATUS = 'no change in recent copies'
 export const APPROXIMATE_NOTE = 'Save order is uncertain for this comparison.'
+
+// Exact shape of static/external-link.svg drawn inline with currentColor so the glyph shares
+// the link's blue styling in both dark and inverted light themes without an extra asset fetch.
+const EXTERNAL_LINK_SVG =
+  '<svg class="lc-ext" viewBox="0 0 16 16" aria-hidden="true">' +
+  '<path fill="currentColor" d="M 9 2 L 9 3 L 12.292969 3 L 6.023438 9.273438 L 6.726563 9.976563 L 13 3.707031 L 13 7 L 14 7 L 14 2 Z M 4 4 C 2.894531 4 2 4.894531 2 6 L 2 12 C 2 13.105469 2.894531 14 4 14 L 10 14 C 11.105469 14 12 13.105469 12 12 L 12 7 L 11 8 L 11 12 C 11 12.550781 10.550781 13 10 13 L 4 13 C 3.449219 13 3 12.550781 3 12 L 3 6 C 3 5.449219 3.449219 5 4 5 L 8 5 L 9 4 Z"/>' +
+  '</svg>'
 
 export interface HistoryEntry<TDoc = unknown> {
   doc: TDoc
@@ -35,13 +46,13 @@ export interface HistoryReader<TDoc = unknown> {
   decryptText(entry: HistoryEntry<TDoc>): Promise<string | null>
   onStampedError?(error: unknown): void
   cancelled?(): boolean
+  speculativeLegacy?: boolean
 }
 
-export interface PreviousCopy {
-  text: string
-  storedAt: number | null
-  approximate: boolean
-}
+export type PreviousCopy =
+  | { text: string; storedAt: number | null; approximate: boolean }
+  | { text: null; exhausted: boolean }
+  | { cancelled: true }
 
 export interface DiffLine {
   kind: 'kept' | 'removed' | 'added'
@@ -50,32 +61,59 @@ export interface DiffLine {
   afterIndex?: number
 }
 
-export type DiffEntry = { kind: 'line'; line: DiffLine } | { kind: 'fold'; count: number }
+export type DiffEntry =
+  | { kind: 'line'; line: DiffLine }
+  | { kind: 'fold'; count: number; start: number; end: number }
+
+export interface LastChangeLabel {
+  text: string
+  unique?: boolean
+  selected?: 'primary' | 'secondary' | null
+}
 
 export interface RenderLastChangeOptions {
   storedAt?: number | null
+  status?: string | null
   historyUrl?: string | null
   approximate?: boolean
   context?: number
   locale?: string
+  label?: LastChangeLabel | null
+  expandedFolds?: ReadonlySet<number> | readonly number[]
+}
+
+export interface PreparedLastChangeDiff {
+  lines: DiffLine[]
+  beforeFence: boolean[]
+  afterFence: boolean[]
+  entries: DiffEntry[]
+  foldCount: number
 }
 
 export interface LastChangeItem {
   id: string
   savedId: string | null | undefined
   text: string
+  label?: LastChangeLabel | null
 }
 
 export interface LastChangeView {
   id: string
   html: string
+  showNormal: boolean
 }
 
 export interface LastChangeControllerDeps {
   canShow(): boolean
   resolveItem(id: string): LastChangeItem | null
-  findPrevious(savedId: string, currentText: string, cancelled: () => boolean): Promise<PreviousCopy | null>
+  findPrevious(
+    savedId: string,
+    currentText: string,
+    cancelled: () => boolean,
+    options?: { background?: boolean }
+  ): Promise<PreviousCopy | null>
   onChange(view: LastChangeView | null): void
+  isHidden?: () => boolean
   locale?: () => string | undefined
   onError?: (error: unknown) => void
 }
@@ -104,31 +142,68 @@ function savedAtMillis(raw: unknown): number | null {
   return null
 }
 
-// Reads stamped copies newest-first (pages 2, 6, 10; at most 18). Only the stamped query itself
-// is caught for missing/building-index fallback; decryption errors propagate. If no stamped copy
-// differs (or the stamped query failed), reads one legacy `time DESC` page of 6, skipping stamped
-// copies when the stamped query worked, and always marks a legacy hit approximate with no time.
+// Starts the first stamped page (`saved_at DESC`) and the legacy `time DESC` read concurrently so
+// unstamped or single-stamped items take one server round trip instead of two; the legacy read's
+// result is used ONLY when the stamped pages (2, 6, 10; at most 18) find no differing copy or fail.
+// Only the stamped query itself is caught for missing/building-index fallback; decryption errors
+// propagate. A legacy hit is marked approximate only when its order is genuinely in doubt:
+// missing/non-finite `time`, another copy in the page sharing that `time` with a third text
+// (differing from both hit and current), or a full page whose last copy is the hit (or shares the
+// hit's `time`, so the tie may continue past the page). No item `time` is ever substituted for a
+// stored `saved_at`.
 export async function findPreviousCopy<TDoc>(
   currentText: string,
   reader: HistoryReader<TDoc>
-): Promise<PreviousCopy | null> {
+): Promise<PreviousCopy> {
+  if (reader.cancelled?.()) return { cancelled: true }
+
+  // Foreground comparisons (`speculativeLegacy !== false`) start page 1 of stamped copies FIRST
+  // and the legacy `time DESC` read right beside it in the same synchronous turn so unstamped
+  // items take one round trip. Background comparisons pass `speculativeLegacy: false` and issue
+  // queries sequentially so no orphaned legacy reads outlive a prefetch slot.
+  const speculativeLegacy = reader.speculativeLegacy !== false
+  let firstStampedRaw: Promise<HistoryEntry<TDoc>[]>
+  try {
+    firstStampedRaw = reader.readStampedPage(STAMPED_PAGE_SIZES[0], null)
+  } catch (error) {
+    firstStampedRaw = Promise.reject(error)
+  }
+  let legacyPromise: Promise<{ ok: boolean; entries?: HistoryEntry<TDoc>[]; error?: unknown }> | null = null
+  if (speculativeLegacy) {
+    let legacyRaw: Promise<HistoryEntry<TDoc>[]>
+    try {
+      legacyRaw = reader.readLegacy(LEGACY_LIMIT)
+    } catch (error) {
+      legacyRaw = Promise.reject(error)
+    }
+    legacyPromise = legacyRaw.then(
+      entries => ({ ok: true, entries }),
+      error => ({ ok: false, error })
+    )
+  }
+
   let stampedWorked = true
+  let stampedExhausted = false
+  let sawUnreadable = false
   let cursor: TDoc | null = null
-  for (const pageSize of STAMPED_PAGE_SIZES) {
-    if (reader.cancelled?.()) return null
+  for (let pageIdx = 0; pageIdx < STAMPED_PAGE_SIZES.length; pageIdx++) {
+    const pageSize = STAMPED_PAGE_SIZES[pageIdx]
+    if (reader.cancelled?.()) return { cancelled: true }
     let entries: HistoryEntry<TDoc>[]
     try {
-      entries = await reader.readStampedPage(pageSize, cursor)
+      entries = await (pageIdx === 0 ? firstStampedRaw : reader.readStampedPage(pageSize, cursor))
     } catch (error) {
       stampedWorked = false
       reader.onStampedError?.(error)
       break
     }
-    if (reader.cancelled?.()) return null
+    if (reader.cancelled?.()) return { cancelled: true }
     for (const entry of entries) {
       const text = await reader.decryptText(entry)
-      if (reader.cancelled?.()) return null
-      if (text !== null && text !== currentText) {
+      if (reader.cancelled?.()) return { cancelled: true }
+      if (text === null) {
+        sawUnreadable = true
+      } else if (text !== currentText) {
         return {
           text,
           storedAt: savedAtMillis(entry.saved_at),
@@ -136,22 +211,72 @@ export async function findPreviousCopy<TDoc>(
         }
       }
     }
-    if (entries.length < pageSize) break
+    if (entries.length < pageSize) {
+      stampedExhausted = true
+      break
+    }
     cursor = entries[entries.length - 1].doc
   }
 
-  if (reader.cancelled?.()) return null
-  const legacy = await reader.readLegacy(LEGACY_LIMIT)
-  if (reader.cancelled?.()) return null
-  for (const entry of legacy) {
+  if (reader.cancelled?.()) return { cancelled: true }
+  let legacy: HistoryEntry<TDoc>[]
+  if (legacyPromise) {
+    const legacyOutcome = await legacyPromise
+    if (reader.cancelled?.()) return { cancelled: true }
+    if (!legacyOutcome.ok) throw legacyOutcome.error
+    legacy = legacyOutcome.entries ?? []
+  } else {
+    legacy = await reader.readLegacy(LEGACY_LIMIT)
+    if (reader.cancelled?.()) return { cancelled: true }
+  }
+  const decrypted = new Map<number, string | null>()
+  let hitIndex = -1
+  let hitText = ''
+  for (let i = 0; i < legacy.length; i++) {
+    const entry = legacy[i]
     if (stampedWorked && entry.saved_at != null) continue
     const text = await reader.decryptText(entry)
-    if (reader.cancelled?.()) return null
-    if (text !== null && text !== currentText) {
-      return { text, storedAt: null, approximate: true }
+    if (reader.cancelled?.()) return { cancelled: true }
+    decrypted.set(i, text)
+    if (text === null) {
+      sawUnreadable = true
+    } else if (text !== currentText) {
+      hitIndex = i
+      hitText = text
+      break
     }
   }
-  return null
+  if (hitIndex < 0) {
+    return { text: null, exhausted: stampedExhausted && legacy.length < LEGACY_LIMIT && !sawUnreadable }
+  }
+
+  const hitTime = finiteNum(legacy[hitIndex].time)
+  let approximate = hitTime === null
+  if (!approximate) {
+    for (let j = 0; j < legacy.length; j++) {
+      if (j === hitIndex) continue
+      const other = legacy[j]
+      if (finiteNum(other.time) !== hitTime) continue
+      if (stampedWorked && stampedExhausted && other.saved_at != null) continue
+      let otherText: string | null
+      if (decrypted.has(j)) {
+        otherText = decrypted.get(j) ?? null
+      } else {
+        otherText = await reader.decryptText(other)
+        if (reader.cancelled?.()) return { cancelled: true }
+        decrypted.set(j, otherText)
+      }
+      if (otherText !== null && otherText !== hitText && otherText !== currentText) {
+        approximate = true
+        break
+      }
+    }
+  }
+  if (!approximate && legacy.length >= LEGACY_LIMIT) {
+    const lastTime = finiteNum(legacy[legacy.length - 1].time)
+    if (hitIndex === legacy.length - 1 || lastTime === hitTime) approximate = true
+  }
+  return { text: hitText, storedAt: null, approximate }
 }
 
 function splitLines(text: string): string[] {
@@ -296,7 +421,7 @@ export function foldDiff(lines: readonly DiffLine[], context = DEFAULT_FOLD_CONT
       if (end - i < 2) {
         for (let k = i; k < end; k++) out.push({ kind: 'line', line: lines[k] })
       } else {
-        out.push({ kind: 'fold', count: end - i })
+        out.push({ kind: 'fold', count: end - i, start: i, end })
       }
       i = end
     }
@@ -351,11 +476,42 @@ function formatStoredAt(millis: number | null | undefined, locale?: string): str
 }
 
 let inlineMarked: Marked | null = null
+let macroEnabled = false
+let noCloseTokens = new WeakSet<object>()
 
 function getInlineMarked(): Marked {
   if (inlineMarked) return inlineMarked
   const marked = new Marked({ gfm: true, breaks: false, pedantic: false })
   marked.use({
+    extensions: [
+      {
+        name: 'macro',
+        level: 'inline',
+        // Marked's built-in inline text rule already stops at `\` and `<`, so no `start` scan is
+        // needed; per-line `macroEnabled` and per-token-list `noCloseTokens` keep unclosed `<<`
+        // runs strictly linear instead of rescanning the tail at every opening pair.
+        tokenizer(src: string, tokens: Tokens.Generic[]) {
+          if (!macroEnabled || noCloseTokens.has(tokens)) return undefined
+          const openLen = src.startsWith('<<') ? 2 : src.startsWith('\\<<') ? 3 : 0
+          if (!openLen) return undefined
+          const close = src.indexOf('>>', openLen)
+          if (close < 0) {
+            noCloseTokens.add(tokens)
+            return undefined
+          }
+          const inner = src.slice(openLen, close)
+          if (inner.includes('\n')) return undefined
+          return {
+            type: 'macro',
+            raw: src.slice(0, close + 2),
+            text: '<<' + inner + '>>',
+          }
+        },
+        renderer(token: Tokens.Generic) {
+          return grammarRefs(String(token.text ?? ''))
+        },
+      },
+    ],
     renderer: {
       text(token: Tokens.Text | Tokens.Escape) {
         const inner = (token as Tokens.Text).tokens
@@ -374,7 +530,7 @@ function getInlineMarked(): Marked {
         return '<code class="lc-code">' + grammarRefs(token.text) + '</code>'
       },
       html(token: Tokens.HTML | Tokens.Tag) {
-        return '<span class="lc-html">' + grammarRefs(token.raw ?? token.text ?? '') + '</span>'
+        return grammarRefs(token.raw ?? token.text ?? '')
       },
       link(token: Tokens.Link) {
         const href = decodeEntities(token.href ?? '')
@@ -395,7 +551,17 @@ function getInlineMarked(): Marked {
 
 function renderInertInline(text: string): string {
   const clean = text.replace(C0_CONTROLS, REPLACEMENT)
-  return clean ? (getInlineMarked().parseInline(clean) as string) : ''
+  if (!clean) return ''
+  const prevEnabled = macroEnabled
+  const prevNoClose = noCloseTokens
+  macroEnabled = clean.includes('<<') && clean.includes('>>')
+  noCloseTokens = new WeakSet<object>()
+  try {
+    return getInlineMarked().parseInline(clean) as string
+  } finally {
+    macroEnabled = prevEnabled
+    noCloseTokens = prevNoClose
+  }
 }
 
 export function renderInertLine(line: string, inFence: boolean): { indent: number; html: string } {
@@ -435,63 +601,153 @@ export function renderInertLine(line: string, inFence: boolean): { indent: numbe
   return { indent, html: renderInertInline(rest) }
 }
 
+function displayLabel(raw: string): string {
+  return raw.replace(/^#_?\/*(?=[^/])/, '')
+}
+
+function sameLabel(a: LastChangeLabel | null | undefined, b: LastChangeLabel | null | undefined): boolean {
+  if (!a && !b) return true
+  if (!a || !b) return false
+  return a.text === b.text && !!a.unique === !!b.unique && (a.selected ?? null) === (b.selected ?? null)
+}
+
 function renderHeader(options: {
   storedAt?: number | null
+  status?: string | null
   historyUrl?: string | null
   approximate?: boolean
   locale?: string
+  label?: LastChangeLabel | null
 }): string {
-  const when = options.approximate ? '' : formatStoredAt(options.storedAt, options.locale)
+  const when = options.status || options.approximate ? '' : formatStoredAt(options.storedAt, options.locale)
   const github = safeHistoryUrl(options.historyUrl)
-  const parts: string[] = ['<span class="lc-title">Last change</span>']
-  if (when) {
+  const parts: string[] = []
+  if (options.label?.text) {
+    const cls = ['label']
+    if (options.label.unique) cls.push('unique')
+    if (options.label.selected === 'primary') cls.push('selected')
+    else if (options.label.selected === 'secondary') cls.push('secondary-selected')
+    parts.push(
+      `<mark class="${cls.join(' ')}" title="${grammarRefs(options.label.text)}">${grammarRefs(displayLabel(options.label.text))}</mark>`
+    )
+  }
+  parts.push('<span class="lc-title">Last change</span>')
+  if (options.status) {
+    parts.push(`<span class="lc-when">${grammarRefs(options.status)}</span>`)
+  } else if (when) {
     const fullTitle =
       finiteNum(options.storedAt) !== null ? grammarRefs(new Date(options.storedAt as number).toLocaleString(options.locale)) : ''
     parts.push(`<span class="lc-when"${fullTitle ? ` title="${fullTitle}"` : ''}>since ${grammarRefs(when)}</span>`)
   }
+  const actions: string[] = []
   if (github) {
-    parts.push(`<a class="lc-github" href="${grammarRefs(github)}" target="_blank" rel="noopener noreferrer">GitHub history</a>`)
+    actions.push(
+      `<a class="lc-github" href="${grammarRefs(github)}" target="_blank" rel="noopener noreferrer" aria-label="History (shift+h)" title="History (shift+h)">${EXTERNAL_LINK_SVG}</a>`
+    )
   }
-  parts.push('<button type="button" class="lc-close" aria-label="Close last change" title="Close last change (h)">&#215;</button>')
+  actions.push('<button type="button" class="lc-close" aria-label="Close last change" title="Close last change (h)">&#215;</button>')
+  parts.push(`<span class="lc-actions">${actions.join('')}</span>`)
   const note = options.approximate ? `<div class="lc-uncertain">${APPROXIMATE_NOTE}</div>` : ''
   return `<div class="lc-header">${parts.join('')}</div>${note}`
 }
 
-export function renderLastChangeMessageHtml(
-  message: string,
-  options: { historyUrl?: string | null; isError?: boolean } = {}
+export function renderLastChangeHeaderHtml(
+  options: { status?: string | null; historyUrl?: string | null; label?: LastChangeLabel | null } = {}
 ): string {
-  const cls = options.isError ? 'lc-message lc-error' : 'lc-message'
-  return `<div class="last-change-view">${renderHeader({ historyUrl: options.historyUrl })}<div class="${cls}">${grammarRefs(message)}</div></div>`
+  return `<div class="last-change-view">${renderHeader(options)}</div>`
 }
 
-export function renderLastChangeHtml(before: string, after: string, options: RenderLastChangeOptions = {}): string {
+export function renderLastChangeMessageHtml(
+  message: string,
+  options: { historyUrl?: string | null; isError?: boolean; label?: LastChangeLabel | null } = {}
+): string {
+  const cls = options.isError ? 'lc-message lc-error' : 'lc-message'
+  return `<div class="last-change-view">${renderHeader({ historyUrl: options.historyUrl, label: options.label })}<div class="${cls}">${grammarRefs(message)}</div></div>`
+}
+
+export function prepareLastChangeDiff(
+  before: string,
+  after: string,
+  context = DEFAULT_FOLD_CONTEXT
+): PreparedLastChangeDiff {
   const beforeLines = splitLines(before)
   const afterLines = splitLines(after)
   const beforeFence = scanCodeFences(beforeLines)
   const afterFence = scanCodeFences(afterLines)
-  const entries = foldDiff(diffLines(before, after), options.context ?? DEFAULT_FOLD_CONTEXT)
+  const lines = diffLines(before, after)
+  const entries = foldDiff(lines, context)
+  let foldCount = 0
+  for (const entry of entries) if (entry.kind === 'fold') foldCount++
+  return { lines, beforeFence, afterFence, entries, foldCount }
+}
 
-  const totalLines = entries.reduce((n, e) => n + (e.kind === 'line' ? 1 : 0), 0)
+function renderDiffLineHtml(
+  line: DiffLine,
+  beforeFence: readonly boolean[],
+  afterFence: readonly boolean[],
+  extraClass = ''
+): string {
+  const inFence =
+    line.kind === 'removed'
+      ? line.beforeIndex !== undefined && !!beforeFence[line.beforeIndex]
+      : line.afterIndex !== undefined && !!afterFence[line.afterIndex]
+  const rendered = renderInertLine(line.text, inFence)
+  const sr =
+    line.kind === 'added'
+      ? '<span class="lc-sr">Added: </span>'
+      : line.kind === 'removed'
+        ? '<span class="lc-sr">Removed: </span>'
+        : ''
+  return `<div class="lc-line lc-${line.kind}${extraClass}" style="--lc-indent:${rendered.indent}">${sr}<span class="lc-text">${rendered.html}</span></div>`
+}
+
+export function renderPreparedLastChangeHtml(
+  prepared: PreparedLastChangeDiff,
+  options: RenderLastChangeOptions = {}
+): string {
+  const expanded =
+    options.expandedFolds instanceof Set
+      ? options.expandedFolds
+      : options.expandedFolds
+        ? new Set(options.expandedFolds)
+        : null
+
+  let totalLines = 0
+  let countFoldIdx = 0
+  for (const entry of prepared.entries) {
+    if (entry.kind === 'line') totalLines++
+    else {
+      const idx = countFoldIdx++
+      if (expanded?.has(idx)) totalLines += entry.count
+    }
+  }
+
   let drawn = 0
+  let foldIdx = 0
   const bodyParts: string[] = []
-  for (const entry of entries) {
+  for (const entry of prepared.entries) {
     if (totalLines > MAX_DRAWN_LINES && drawn >= MAX_DRAWN_LINES) break
     if (entry.kind === 'fold') {
-      bodyParts.push(`<div class="lc-fold">${entry.count} unchanged ${entry.count === 1 ? 'line' : 'lines'}</div>`)
+      const idx = foldIdx++
+      const noun = entry.count === 1 ? 'line' : 'lines'
+      if (!expanded?.has(idx)) {
+        bodyParts.push(
+          `<button type="button" class="lc-fold" data-lc-fold="${idx}" aria-expanded="false">${entry.count} unchanged ${noun}</button>`
+        )
+        continue
+      }
+      bodyParts.push(
+        `<button type="button" class="lc-fold lc-fold-open" data-lc-fold="${idx}" aria-expanded="true">Hide ${entry.count} unchanged ${noun}</button>`
+      )
+      for (let k = entry.start; k < entry.end; k++) {
+        if (totalLines > MAX_DRAWN_LINES && drawn >= MAX_DRAWN_LINES) break
+        drawn++
+        bodyParts.push(renderDiffLineHtml(prepared.lines[k], prepared.beforeFence, prepared.afterFence, ' lc-unfolded'))
+      }
       continue
     }
     drawn++
-    const { line } = entry
-    const inFence =
-      line.kind === 'removed'
-        ? line.beforeIndex !== undefined && !!beforeFence[line.beforeIndex]
-        : line.afterIndex !== undefined && !!afterFence[line.afterIndex]
-    const rendered = renderInertLine(line.text, inFence)
-    const gutter = line.kind === 'added' ? '+' : line.kind === 'removed' ? '&#8722;' : ' '
-    bodyParts.push(
-      `<div class="lc-line lc-${line.kind}" style="--lc-indent:${rendered.indent}"><span class="lc-gutter" aria-hidden="true">${gutter}</span><span class="lc-text">${rendered.html}</span></div>`
-    )
+    bodyParts.push(renderDiffLineHtml(entry.line, prepared.beforeFence, prepared.afterFence))
   }
   if (totalLines > MAX_DRAWN_LINES) {
     const more = totalLines - MAX_DRAWN_LINES
@@ -500,18 +756,57 @@ export function renderLastChangeHtml(before: string, after: string, options: Ren
   return `<div class="last-change-view">${renderHeader(options)}<div class="lc-body">${bodyParts.join('')}</div></div>`
 }
 
-// Separates the target (item, link, close callback) from the completed comparison result so that:
+export function renderLastChangeHtml(before: string, after: string, options: RenderLastChangeOptions = {}): string {
+  const prepared = prepareLastChangeDiff(before, after, options.context ?? DEFAULT_FOLD_CONTEXT)
+  return renderPreparedLastChangeHtml(prepared, options)
+}
+
+interface CachedComparison {
+  savedId: string
+  afterText: string
+  beforeText: string | null
+  prepared: PreparedLastChangeDiff | null
+  storedAt: number | null
+  approximate: boolean
+  status: string | null
+  showNormal: boolean
+}
+
+interface InFlightRead {
+  savedId: string
+  text: string
+  gen: number
+  globalGen: number
+  promise: Promise<PreviousCopy | null>
+  aborted: boolean
+  cancelled: boolean
+  showReqId: number | null
+  prefetchRun: number | null
+}
+
+interface FailedBackgroundRead {
+  savedId: string
+  text: string
+  gen: number
+}
+
+// Separates the target (item, link, close callback) from the completed comparison result, with an
+// in-page per-item cache and bounded background prefetch while the view is on:
 // - callback-only updates replace `onClose` without rendering or fetching;
+// - a cached hit for an item's current text renders immediately with no "Loading" frame;
+// - cache entries are dropped on EVERY text change or stored history copy of that item (even when
+//   it is not the shown target) and emptied on account reset/leave;
+// - while the view is on (and allowed and visible), list rows supplied via `prefetch(ids)` warm
+//   the cache up to 60 items at concurrency 2, re-warming a tracked row when it changes;
 // - in-flight refreshes keep the last completed comparison (its own two texts) or loading line;
-// - HTML is built only when a result arrives, a new target starts loading, or `historyUrl` changes;
-// - history writes settling for the shown item force a fresh read even when `text` is unchanged;
-// - leaving the document's account clears the view, voids reads in flight, and permanently refuses
-//   future opens in that document.
+// - leaving the document's account clears the view and cache, voids reads in flight, and
+//   permanently refuses future opens in that document.
 export function createLastChangeController(deps: LastChangeControllerDeps) {
   let target: {
     id: string
     savedId: string
     text: string
+    label: LastChangeLabel | null
     historyUrl: string | null
     onClose: (() => void) | null
   } | null = null
@@ -519,18 +814,204 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
     itemId: string
     afterText: string
     beforeText: string | null
+    prepared: PreparedLastChangeDiff | null
+    expandedFolds: Set<number>
     storedAt: number | null
     approximate: boolean
+    status: string | null
+    showNormal: boolean
     message: string | null
     isError: boolean
   } | null = null
   let view: LastChangeView | null = null
   let requestId = 0
   let leftAccount = false
+  let globalGen = 0
+  const itemGens = new Map<string, number>()
+  const cache = new Map<string, CachedComparison>()
+  const inFlight = new Map<string, InFlightRead>()
+  const failedBg = new Map<string, FailedBackgroundRead>()
+  let prefetchList: string[] = []
+  let prefetchSet = new Set<string>()
+  let prefetchQueue: string[] = []
+  let prefetchActive = 0
+  let prefetchRunId = 0
 
   const publish = (next: LastChangeView | null) => {
     view = next
     deps.onChange(next)
+  }
+
+  const getCached = (item: LastChangeItem): CachedComparison | null => {
+    const entry = cache.get(item.id)
+    if (!entry || entry.savedId !== item.savedId || entry.afterText !== item.text) return null
+    cache.delete(item.id)
+    cache.set(item.id, entry)
+    return entry
+  }
+
+  const putCache = (itemId: string, entry: CachedComparison) => {
+    cache.delete(itemId)
+    cache.set(itemId, entry)
+    while (cache.size > MAX_CACHE_ENTRIES) {
+      const oldest = cache.keys().next().value
+      if (oldest === undefined) break
+      cache.delete(oldest)
+    }
+  }
+
+  const isFailedBg = (item: LastChangeItem): boolean => {
+    const fail = failedBg.get(item.id)
+    if (!fail) return false
+    return fail.savedId === item.savedId && fail.text === item.text && fail.gen === (itemGens.get(item.id) ?? 0)
+  }
+
+  const bumpItem = (itemId: string) => {
+    const tracked = cache.has(itemId) || inFlight.has(itemId) || failedBg.has(itemId) || itemGens.has(itemId)
+    if (tracked) itemGens.set(itemId, (itemGens.get(itemId) ?? 0) + 1)
+    cache.delete(itemId)
+    failedBg.delete(itemId)
+    const flight = inFlight.get(itemId)
+    if (flight) {
+      flight.aborted = true
+      inFlight.delete(itemId)
+    }
+  }
+
+  const invalidateItem = (itemId: string, savedId?: string | null) => {
+    if (itemId) bumpItem(itemId)
+    if (savedId) {
+      for (const [key, entry] of cache) {
+        if (entry.savedId === savedId && key !== itemId) bumpItem(key)
+      }
+      for (const [key, flight] of inFlight) {
+        if (flight.savedId === savedId && key !== itemId) bumpItem(key)
+      }
+      for (const [key, fail] of failedBg) {
+        if (fail.savedId === savedId && key !== itemId) bumpItem(key)
+      }
+    }
+  }
+
+  const fetchItem = (
+    itemId: string,
+    savedId: string,
+    currentText: string,
+    opts: { showReqId?: number; prefetchRun?: number }
+  ): Promise<PreviousCopy | null> => {
+    const gen = itemGens.get(itemId) ?? 0
+    const gGen = globalGen
+    const existing = inFlight.get(itemId)
+    const existingLive =
+      !!existing &&
+      !existing.aborted &&
+      !existing.cancelled &&
+      existing.savedId === savedId &&
+      existing.text === currentText &&
+      existing.gen === gen &&
+      existing.globalGen === gGen &&
+      ((existing.showReqId !== null && existing.showReqId === requestId) ||
+        (existing.prefetchRun !== null && existing.prefetchRun === prefetchRunId && !deps.isHidden?.()))
+    if (existingLive && existing) {
+      if (opts.showReqId !== undefined) existing.showReqId = opts.showReqId
+      if (opts.prefetchRun !== undefined) existing.prefetchRun = opts.prefetchRun
+      return existing.promise
+    }
+
+    const entry: InFlightRead = {
+      savedId,
+      text: currentText,
+      gen,
+      globalGen: gGen,
+      promise: Promise.resolve({ cancelled: true }),
+      aborted: false,
+      cancelled: false,
+      showReqId: opts.showReqId ?? null,
+      prefetchRun: opts.prefetchRun ?? null,
+    }
+    const isCancelled = () => {
+      const activeShow = entry.showReqId !== null && entry.showReqId === requestId
+      const activePrefetch = entry.prefetchRun !== null && entry.prefetchRun === prefetchRunId && !deps.isHidden?.()
+      if (
+        leftAccount ||
+        entry.aborted ||
+        globalGen !== entry.globalGen ||
+        (itemGens.get(itemId) ?? 0) !== entry.gen ||
+        (!activeShow && !activePrefetch)
+      ) {
+        entry.cancelled = true
+        return true
+      }
+      return false
+    }
+
+    let rawPromise: Promise<PreviousCopy | null>
+    try {
+      rawPromise = deps.findPrevious(savedId, currentText, isCancelled, {
+        background: opts.showReqId === undefined,
+      })
+    } catch (error) {
+      rawPromise = Promise.reject(error)
+    }
+    const promise = rawPromise
+      .then(found => {
+        if (inFlight.get(itemId) === entry) inFlight.delete(itemId)
+        if (!found || 'cancelled' in found) return { cancelled: true as const }
+        const stillValid =
+          !leftAccount &&
+          !entry.aborted &&
+          !entry.cancelled &&
+          globalGen === entry.globalGen &&
+          (itemGens.get(itemId) ?? 0) === entry.gen
+        if (stillValid) {
+          const live = deps.resolveItem(itemId)
+          if (live && live.savedId === savedId && live.text === currentText) {
+            failedBg.delete(itemId)
+            if ('storedAt' in found) {
+              putCache(itemId, {
+                savedId,
+                afterText: currentText,
+                beforeText: found.text,
+                prepared: prepareLastChangeDiff(found.text, currentText),
+                storedAt: found.storedAt,
+                approximate: found.approximate,
+                status: null,
+                showNormal: false,
+              })
+            } else if ('exhausted' in found) {
+              putCache(itemId, {
+                savedId,
+                afterText: currentText,
+                beforeText: null,
+                prepared: null,
+                storedAt: null,
+                approximate: false,
+                status: found.exhausted ? NEW_ITEM_STATUS : NO_RECENT_CHANGE_STATUS,
+                showNormal: true,
+              })
+            }
+          }
+        }
+        return found
+      })
+      .catch(error => {
+        if (inFlight.get(itemId) === entry) inFlight.delete(itemId)
+        if (
+          entry.prefetchRun !== null &&
+          !leftAccount &&
+          !entry.aborted &&
+          !entry.cancelled &&
+          globalGen === entry.globalGen &&
+          (itemGens.get(itemId) ?? 0) === entry.gen
+        ) {
+          failedBg.set(itemId, { savedId, text: currentText, gen: entry.gen })
+        }
+        throw error
+      })
+
+    entry.promise = promise
+    inFlight.set(itemId, entry)
+    return promise
   }
 
   const render = () => {
@@ -538,42 +1019,150 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
       publish(null)
       return
     }
+    if (result && result.itemId === target.id && result.showNormal) {
+      publish({
+        id: target.id,
+        html: renderLastChangeHeaderHtml({
+          status: result.status,
+          historyUrl: target.historyUrl,
+          label: target.label,
+        }),
+        showNormal: true,
+      })
+      return
+    }
     const html =
       result && result.itemId === target.id
         ? result.message !== null
-          ? renderLastChangeMessageHtml(result.message, { historyUrl: target.historyUrl, isError: result.isError })
-          : renderLastChangeHtml(result.beforeText ?? '', result.afterText, {
-              storedAt: result.storedAt,
+          ? renderLastChangeMessageHtml(result.message, {
               historyUrl: target.historyUrl,
-              approximate: result.approximate,
-              locale: deps.locale?.(),
+              isError: result.isError,
+              label: target.label,
             })
-        : renderLastChangeMessageHtml('Loading last change...', { historyUrl: target.historyUrl })
-    publish({ id: target.id, html })
+          : renderPreparedLastChangeHtml(
+              result.prepared ?? prepareLastChangeDiff(result.beforeText ?? '', result.afterText),
+              {
+                storedAt: result.storedAt,
+                historyUrl: target.historyUrl,
+                approximate: result.approximate,
+                locale: deps.locale?.(),
+                label: target.label,
+                expandedFolds: result.expandedFolds,
+              }
+            )
+        : renderLastChangeMessageHtml('Loading last change...', {
+            historyUrl: target.historyUrl,
+            label: target.label,
+          })
+    publish({ id: target.id, html, showNormal: false })
+  }
+
+  const stopPrefetch = () => {
+    prefetchRunId++
+    prefetchList = []
+    prefetchSet = new Set()
+    prefetchQueue = []
   }
 
   const clear = () => {
     requestId++
+    globalGen++
+    stopPrefetch()
+    cache.clear()
+    failedBg.clear()
+    itemGens.clear()
+    for (const flight of inFlight.values()) flight.aborted = true
+    inFlight.clear()
     target = null
     result = null
     if (view !== null) publish(null)
   }
 
+  const reset = () => {
+    clear()
+  }
+
+  const pumpPrefetch = () => {
+    // Wait until the visible target has a completed result so background prefetch never competes
+    // with the item the user is actively waiting to see on screen.
+    if (leftAccount || !target || !result || result.itemId !== target.id || !deps.canShow() || deps.isHidden?.()) return
+    while (prefetchActive < PREFETCH_CONCURRENCY && prefetchQueue.length > 0) {
+      const nextId = prefetchQueue.shift()!
+      if (target && nextId === target.id) continue
+      const item = deps.resolveItem(nextId)
+      if (!item || !item.savedId || !item.text || getCached(item) || isFailedBg(item)) continue
+      const existing = inFlight.get(item.id)
+      if (
+        existing &&
+        !existing.aborted &&
+        !existing.cancelled &&
+        existing.savedId === item.savedId &&
+        existing.text === item.text
+      ) {
+        continue
+      }
+      prefetchActive++
+      const runId = prefetchRunId
+      void fetchItem(item.id, item.savedId, item.text, { prefetchRun: runId })
+        .catch(() => {})
+        .finally(() => {
+          prefetchActive--
+          pumpPrefetch()
+        })
+    }
+  }
+
+  const enqueuePrefetchId = (itemId: string) => {
+    if (leftAccount || !target || !deps.canShow()) return
+    if (itemId === target.id || !prefetchSet.has(itemId)) return
+    if (!prefetchQueue.includes(itemId)) prefetchQueue.push(itemId)
+    pumpPrefetch()
+  }
+
   const startRead = async (itemId: string, savedId: string, currentText: string) => {
     const reqId = ++requestId
     try {
-      const found = await deps.findPrevious(savedId, currentText, () => reqId !== requestId)
+      const found = await fetchItem(itemId, savedId, currentText, { showReqId: reqId })
       if (reqId !== requestId || leftAccount || !target || target.id !== itemId) return
-      result = {
-        itemId,
-        afterText: currentText,
-        beforeText: found?.text ?? null,
-        storedAt: found?.storedAt ?? null,
-        approximate: found?.approximate ?? false,
-        message: found ? null : NO_DIFF_MESSAGE,
-        isError: false,
+      if (!found || 'cancelled' in found) return
+      const cached = cache.get(itemId)
+      if ('storedAt' in found) {
+        const prepared =
+          cached && cached.savedId === savedId && cached.afterText === currentText
+            ? cached.prepared
+            : prepareLastChangeDiff(found.text, currentText)
+        result = {
+          itemId,
+          afterText: currentText,
+          beforeText: found.text,
+          prepared,
+          expandedFolds: new Set(),
+          storedAt: found.storedAt,
+          approximate: found.approximate,
+          status: null,
+          showNormal: false,
+          message: null,
+          isError: false,
+        }
+      } else if ('exhausted' in found) {
+        result = {
+          itemId,
+          afterText: currentText,
+          beforeText: null,
+          prepared: null,
+          expandedFolds: new Set(),
+          storedAt: null,
+          approximate: false,
+          status: found.exhausted ? NEW_ITEM_STATUS : NO_RECENT_CHANGE_STATUS,
+          showNormal: true,
+          message: null,
+          isError: false,
+        }
+      } else {
+        return
       }
       render()
+      pumpPrefetch()
     } catch (error) {
       deps.onError?.(error)
       if (reqId !== requestId || leftAccount || !target || target.id !== itemId) return
@@ -581,12 +1170,17 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
         itemId,
         afterText: currentText,
         beforeText: null,
+        prepared: null,
+        expandedFolds: new Set(),
         storedAt: null,
         approximate: false,
+        status: null,
+        showNormal: false,
         message: 'Could not load last change.',
         isError: true,
       }
       render()
+      pumpPrefetch()
     }
   }
 
@@ -605,20 +1199,46 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
     }
     const historyUrl = typeof options?.history_url === 'string' ? options.history_url : null
     const onClose = typeof options?.on_close === 'function' ? options.on_close : null
+    const label = item.label?.text ? { ...item.label } : null
     if (target && target.id === item.id && target.savedId === item.savedId && target.text === item.text) {
       const urlChanged = target.historyUrl !== historyUrl
+      const labelChanged = !sameLabel(target.label, label)
       target.historyUrl = historyUrl
+      target.label = label
       target.onClose = onClose
-      if (urlChanged) render()
+      if (urlChanged || labelChanged) render()
+      return true
+    }
+    const cached = getCached(item)
+    if (cached) {
+      requestId++
+      target = { id: item.id, savedId: item.savedId, text: item.text, label, historyUrl, onClose }
+      result = {
+        itemId: item.id,
+        afterText: cached.afterText,
+        beforeText: cached.beforeText,
+        prepared: cached.prepared,
+        expandedFolds: new Set(),
+        storedAt: cached.storedAt,
+        approximate: cached.approximate,
+        status: cached.status,
+        showNormal: cached.showNormal,
+        message: null,
+        isError: false,
+      }
+      render()
+      pumpPrefetch()
       return true
     }
     const sameItem = target?.id === item.id
+    const textChanged = target?.text !== item.text
     const urlChanged = target?.historyUrl !== historyUrl
-    target = { id: item.id, savedId: item.savedId, text: item.text, historyUrl, onClose }
-    if (!sameItem) {
+    const labelChanged = !sameLabel(target?.label, label)
+    target = { id: item.id, savedId: item.savedId, text: item.text, label, historyUrl, onClose }
+    if (!sameItem || (textChanged && result?.showNormal)) {
       result = null
       render()
-    } else if (urlChanged) {
+    } else if (urlChanged || labelChanged) {
       render()
     }
     void startRead(item.id, item.savedId, item.text)
@@ -628,9 +1248,51 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
   return {
     show,
     clear,
+    reset,
+    prefetch(ids: readonly string[]) {
+      if (leftAccount || !target || !deps.canShow()) {
+        stopPrefetch()
+        return
+      }
+      const nextList: string[] = []
+      const nextSet = new Set<string>()
+      for (const raw of ids) {
+        if (nextList.length >= PREFETCH_CAP) break
+        if (typeof raw !== 'string' || !raw) continue
+        const resolved = deps.resolveItem(raw)
+        if (!resolved || !resolved.savedId || !resolved.text || nextSet.has(resolved.id)) continue
+        nextSet.add(resolved.id)
+        nextList.push(resolved.id)
+      }
+      prefetchList = nextList
+      prefetchSet = nextSet
+      prefetchQueue = nextList.filter(id => {
+        if (target && id === target.id) return false
+        const item = deps.resolveItem(id)
+        return !!item && !!item.savedId && !!item.text && !getCached(item) && !isFailedBg(item)
+      })
+      pumpPrefetch()
+    },
+    onVisibilityChange() {
+      if (leftAccount || !target || !deps.canShow() || deps.isHidden?.()) return
+      for (const id of prefetchList) {
+        if (id === target.id || prefetchQueue.includes(id)) continue
+        const item = deps.resolveItem(id)
+        if (item && item.savedId && item.text && !getCached(item) && !isFailedBg(item)) prefetchQueue.push(id)
+      }
+      pumpPrefetch()
+    },
+    toggleFold(foldIndex: number): boolean {
+      if (leftAccount || !target || !result || result.itemId !== target.id || !result.prepared) return false
+      if (!Number.isInteger(foldIndex) || foldIndex < 0 || foldIndex >= result.prepared.foldCount) return false
+      if (result.expandedFolds.has(foldIndex)) result.expandedFolds.delete(foldIndex)
+      else result.expandedFolds.add(foldIndex)
+      render()
+      return true
+    },
     leaveAccount() {
       leftAccount = true
-      clear()
+      reset()
     },
     close() {
       const onClose = target?.onClose ?? null
@@ -644,17 +1306,50 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
       }
     },
     onItemText(itemId: string, text: string, remote = false) {
-      if (leftAccount || !target || target.id !== itemId) return
+      if (leftAccount) return
+      if (!remote) {
+        if (target && target.id === itemId) {
+          if (!text) {
+            invalidateItem(itemId)
+            clear()
+            return
+          }
+          if (target.text === text) return
+          invalidateItem(itemId)
+          show(itemId, { history_url: target.historyUrl, on_close: target.onClose })
+          return
+        }
+        if (
+          text &&
+          (cache.get(itemId)?.afterText === text ||
+            inFlight.get(itemId)?.text === text ||
+            failedBg.get(itemId)?.text === text)
+        ) {
+          return
+        }
+        invalidateItem(itemId)
+        if (target && text) enqueuePrefetchId(itemId)
+        return
+      }
+      invalidateItem(itemId)
+      if (!target || target.id !== itemId) {
+        if (target && text) enqueuePrefetchId(itemId)
+        return
+      }
       if (!text) {
         clear()
         return
       }
-      if (remote) this.onHistoryStored(itemId, target.savedId)
-      else if (target.text !== text) show(itemId, { history_url: target.historyUrl, on_close: target.onClose })
+      this.onHistoryStored(itemId, target.savedId)
     },
     onHistoryStored(itemId: string, savedId?: string | null) {
+      invalidateItem(itemId, savedId)
       if (leftAccount || !target) return
-      if (target.id !== itemId && (!savedId || target.savedId !== savedId)) return
+      if (target.id !== itemId && (!savedId || target.savedId !== savedId)) {
+        const liveOther = (itemId && deps.resolveItem(itemId)) || (savedId && deps.resolveItem(savedId)) || null
+        if (liveOther && liveOther.text) enqueuePrefetchId(liveOther.id)
+        return
+      }
       if (!deps.canShow()) {
         clear()
         return
@@ -664,8 +1359,14 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
         clear()
         return
       }
+      const textChanged = target.text !== live.text
       target.savedId = live.savedId
       target.text = live.text
+      target.label = live.label?.text ? { ...live.label } : null
+      if (textChanged && result?.showNormal) {
+        result = null
+        render()
+      }
       void startRead(live.id, live.savedId, live.text)
     },
     current: () => view,
