@@ -78,6 +78,9 @@ const VAULT_LINK_USER: TestUser = { uid: 'tasks_vault_link_e2e', displayName: 'T
 const CHAT_CMD_USER: TestUser = { uid: 'tasks_chat_cmd_e2e', displayName: 'Tasks Chat Cmd', email: 'tasks_chat_cmd@e2e.test' }
 // the snooze-last-choice row's own account: #todoer installed alone for immediate s+Enter & reload
 const SNOOZE_LAST_USER: TestUser = { uid: 'tasks_snooze_last_e2e', displayName: 'Tasks Snooze Last', email: 'tasks_snooze_last@e2e.test' }
+// the snooze count + someday row's own account: #todoer with pinned snoozed widget
+const SNOOZE_PAIR_USER: TestUser = { uid: 'tasks_snooze_pair_e2e', displayName: 'Tasks Snooze Pair', email: 'tasks_snooze_pair@e2e.test' }
+const SNOOZE_PAIR_SECRET = secretFor(SNOOZE_PAIR_USER, PHRASE)
 // the in-place last-change toggle row's own account: #todoer alone (no #pusher)
 const LAST_CHANGE_USER: TestUser = { uid: 'tasks_last_change_e2e', displayName: 'Tasks Last Change', email: 'tasks_last_change@e2e.test' }
 const LAST_CHANGE_SECRET = secretFor(LAST_CHANGE_USER, PHRASE)
@@ -95,7 +98,7 @@ type Command = { doc: string; wrapper: { name: string; item: Record<string, any>
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, BIN_USER, SHORTCUTS_USER, WINDOW_USER, SHIFT_CLICK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, LAST_CHANGE_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, BIN_USER, SHORTCUTS_USER, WINDOW_USER, SHIFT_CLICK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER]) {
     const docs = await db.collection('items').where('user', '==', uid).get()
     for (const doc of docs.docs) await doc.ref.delete()
     await db.collection('users').doc(uid).delete()
@@ -11349,6 +11352,234 @@ test('snooze dialog remembers the last choice across immediate s+Enter and page 
     expect(thirdSnoozed.storedChoice, 'localStorage remembers 1h').toEqual({ label: '1h' })
 
     expect(errors, 'no console errors or pageerrors in snooze-last-choice row').toEqual([])
+  } finally {
+    await context.close()
+  }
+})
+
+// SNOOZE COUNT AND "SOMEDAY": the dialog shows "someday" below the notify box; choosing it omits
+// notify from saved state and puts the todo at the bottom of the snoozed list labelled "someday";
+// a second snooze of another todo shows its count in mark.age while persisted state keeps both
+// snooze_count and snooze_first across unsnoozes and re-snoozes
+test('snooze dialog offers someday, puts someday rows at the bottom of the snoozed list, and tracks snooze count and first time', async ({ browser }) => {
+  const db = firestore()
+  const stale = await db.collection('items').where('user', '==', SNOOZE_PAIR_USER.uid).get()
+  for (const doc of stale.docs) await doc.ref.delete()
+  await db.collection('users').doc(SNOOZE_PAIR_USER.uid).delete()
+
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: false })
+  const page = await context.newPage()
+  const errors: string[] = []
+  page.on('dialog', dialog => void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss()))
+  page.on('console', msg => void (msg.type() == 'error' && !/ERR_NAME_NOT_RESOLVED|#template\/example/.test(msg.text()) && errors.push(msg.text())))
+  page.on('pageerror', err => void errors.push(`pageerror: ${err.message}`))
+  try {
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+    await page.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(page, SNOOZE_PAIR_USER)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+    expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+    const saved = () =>
+      expect
+        .poll(() => page.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { message: 'all items saved', timeout: 60_000 })
+        .toBe(true)
+    await saved()
+    await page.reload()
+    await loaded(page)
+    errors.length = 0
+
+    await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await page.evaluate(() => void window._create('#sp_snz_list #_pin #_menu\n<<todoer_widget({snoozed: true})>>\n#_todoer'))
+    for (const text of [
+      '#sp_later\n#todo revisit this old idea someday',
+      '#sp_dated\n#todo follow up on deployment',
+      '#sp_repeat\n#todo pay quarterly tax bill',
+    ]) {
+      await page.evaluate(t => void window._create(t), text)
+    }
+    await saved()
+    await expect.poll(() => page.locator('.column:not(.hidden) .todoer-widget').count(), { message: 'main, delegated, and snoozed widgets mounted', timeout: 30_000 }).toBe(3)
+
+    const widgetRows = (wantSnoozed: boolean) =>
+      page.evaluate(isSnoozed => {
+        const w = [...document.querySelectorAll('.column:not(.hidden) .todoer-widget')].find(
+          (el: any) => !el.closest('#cache-div, .super-container.hidden') && !!el._snoozed === isSnoozed && !el._delegated,
+        )
+        return [...(w?.querySelectorAll('.list > .list-item-container[data-id]') ?? [])].map(r => {
+          const it = window._item(r.getAttribute('data-id')!, true) as any
+          const mark = r.querySelector('.list-item > mark.age:first-child') as HTMLElement | null
+          return {
+            name: it?.name ?? null,
+            markText: mark?.textContent ?? null,
+            markTitle: mark?.getAttribute('title') ?? null,
+          }
+        })
+      }, wantSnoozed)
+    const mainRowNames = () => widgetRows(false).then(rows => rows.map(r => r.name))
+    const snoozedRows = () => widgetRows(true)
+    const boxNow = () => page.evaluate(() => ((window as any).MindBox.get() as string).trim())
+    const selectRow = async (name: string) => {
+      await userSet(page, name)
+      await expect.poll(boxNow, { message: `selected ${name}`, timeout: 5_000 }).toBe(name)
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    }
+    const persistedTodoer = async (name: string) => {
+      const id = await savedId(page, name)
+      return id ? ((await serverStore(`global_store_${id}`, SNOOZE_PAIR_USER, SNOOZE_PAIR_SECRET))?._todoer ?? null) : null
+    }
+
+    await expect
+      .poll(() => mainRowNames().then(r => ['#sp_later', '#sp_dated', '#sp_repeat'].every(n => r.includes(n))), {
+        message: 'all three todos listed in main widget',
+        timeout: 15_000,
+      })
+      .toBe(true)
+
+    const snoozeDlg = page.locator('.snooze-modal')
+    const somedayBtn = snoozeDlg.locator('.someday .button', { hasText: /^someday$/ })
+
+    // 1. Open dialog on #sp_later: "someday" is visible; even with notify checked, choosing it omits notify
+    await selectRow('#sp_later')
+    const beforeLater = Date.now()
+    await page.keyboard.press('s')
+    await expect(snoozeDlg, 's opens snooze dialog on #sp_later').toBeVisible({ timeout: 5_000 })
+    await expect(somedayBtn, 'snooze dialog shows someday button').toBeVisible({ timeout: 5_000 })
+    await snoozeDlg.locator('.notify input[type=checkbox]').check()
+    await somedayBtn.click()
+    await expect(snoozeDlg, 'clicking someday closes snooze dialog').toBeHidden({ timeout: 5_000 })
+    await expect.poll(() => page.evaluate(() => !(window as any)._todoer_bin_busy), { timeout: 5_000 }).toBe(true)
+    const afterLater = Date.now()
+
+    await expect.poll(() => mainRowNames().then(r => !r.includes('#sp_later')), { message: '#sp_later left main list', timeout: 15_000 }).toBe(true)
+    await expect.poll(() => snoozedRows().then(r => r.map(x => [x.name, x.markText, x.markTitle])), { message: '#sp_later in snoozed list labelled someday', timeout: 15_000 }).toEqual([
+      ['#sp_later', 'someday', 'someday'],
+    ])
+    let laterFirst = 0
+    await expect
+      .poll(
+        async () => {
+          const s = await persistedTodoer('#sp_later')
+          if (!s) return null
+          laterFirst = s.snooze_first
+          return {
+            snoozed: s.snoozed,
+            someday: s.someday ?? null,
+            notify: s.notify ?? null,
+            count: s.snooze_count ?? null,
+            firstInRange: typeof s.snooze_first == 'number' && s.snooze_first >= beforeLater - 5_000 && s.snooze_first <= afterLater + 5_000,
+          }
+        },
+        { message: '#sp_later saved state persists someday, count 1, first time, and no notify', timeout: 30_000 },
+      )
+      .toEqual({ snoozed: Number.MAX_SAFE_INTEGER, someday: null, notify: null, count: 1, firstInRange: true })
+
+    // 2. Snooze #sp_dated for 28d (opening lights remembered someday first) and #sp_repeat for 3h:
+    //    #sp_later stands at the bottom below even 28d; first snoozes show no count
+    await selectRow('#sp_dated')
+    await page.keyboard.press('s')
+    await expect(snoozeDlg, 's opens snooze dialog on #sp_dated').toBeVisible({ timeout: 5_000 })
+    await expect
+      .poll(() => page.evaluate(() => [...document.querySelectorAll('.snooze-modal .lit')].map(el => el.textContent?.trim() ?? '')), {
+        message: 'remembered someday choice opens lit',
+        timeout: 5_000,
+      })
+      .toEqual(['someday'])
+    await snoozeDlg.locator('.button', { hasText: /^28d$/ }).click()
+    await expect(snoozeDlg).toBeHidden({ timeout: 5_000 })
+    await expect.poll(() => page.evaluate(() => !(window as any)._todoer_bin_busy), { timeout: 5_000 }).toBe(true)
+
+    await selectRow('#sp_repeat')
+    const beforeRepeat1 = Date.now()
+    await page.keyboard.press('s')
+    await expect(snoozeDlg).toBeVisible({ timeout: 5_000 })
+    await snoozeDlg.locator('.button', { hasText: /^3h$/ }).click()
+    await expect(snoozeDlg).toBeHidden({ timeout: 5_000 })
+    await expect.poll(() => page.evaluate(() => !(window as any)._todoer_bin_busy), { timeout: 5_000 }).toBe(true)
+    const afterRepeat1 = Date.now()
+
+    await expect
+      .poll(() => snoozedRows().then(r => r.map(x => [x.name, x.markText])), {
+        message: 'snoozed list puts 3h, 28d, then someday at bottom, with no count on 1st snooze',
+        timeout: 15_000,
+      })
+      .toEqual([
+        ['#sp_repeat', '3h'],
+        ['#sp_dated', '28d'],
+        ['#sp_later', 'someday'],
+      ])
+    let repeatFirst = 0
+    await expect
+      .poll(
+        async () => {
+          const s = await persistedTodoer('#sp_repeat')
+          if (!s) return null
+          repeatFirst = s.snooze_first
+          return {
+            count: s.snooze_count ?? null,
+            firstInRange: typeof s.snooze_first == 'number' && s.snooze_first >= beforeRepeat1 - 5_000 && s.snooze_first <= afterRepeat1 + 5_000,
+          }
+        },
+        { message: '#sp_repeat saved state after 1st snooze holds count 1 and first time', timeout: 30_000 },
+      )
+      .toEqual({ count: 1, firstInRange: true })
+
+    // 3. Bring #sp_repeat back with s and snooze it a second time (6h): row shows "6h ×2" and saved
+    //    state holds snooze_count 2 with the original snooze_first unchanged
+    await selectRow('#sp_repeat')
+    await page.keyboard.press('s')
+    await expect.poll(() => mainRowNames().then(r => r.includes('#sp_repeat')), { message: '#sp_repeat unsnoozed back to main list', timeout: 15_000 }).toBe(true)
+    await expect.poll(() => page.evaluate(() => !(window as any)._todoer_bin_busy), { timeout: 5_000 }).toBe(true)
+
+    await selectRow('#sp_repeat')
+    await page.keyboard.press('s')
+    await expect(snoozeDlg).toBeVisible({ timeout: 5_000 })
+    await snoozeDlg.locator('.button', { hasText: /^6h$/ }).click()
+    await expect(snoozeDlg).toBeHidden({ timeout: 5_000 })
+    await expect.poll(() => page.evaluate(() => !(window as any)._todoer_bin_busy), { timeout: 5_000 }).toBe(true)
+
+    await expect
+      .poll(
+        () =>
+          snoozedRows().then(r =>
+            r.map(x => ({ name: x.name, text: x.markText, hasHistoryTitle: /snoozed 2 times since /.test(x.markTitle ?? '') })),
+          ),
+        { message: '2nd snooze shows count in mark.age and keeps someday at bottom', timeout: 15_000 },
+      )
+      .toEqual([
+        { name: '#sp_repeat', text: '6h ×2', hasHistoryTitle: true },
+        { name: '#sp_dated', text: '28d', hasHistoryTitle: false },
+        { name: '#sp_later', text: 'someday', hasHistoryTitle: false },
+      ])
+    await expect
+      .poll(
+        async () => {
+          const s = await persistedTodoer('#sp_repeat')
+          return s && { count: s.snooze_count ?? null, firstUnchanged: s.snooze_first === repeatFirst }
+        },
+        { message: '#sp_repeat saved state holds snooze_count 2 and original snooze_first', timeout: 30_000 },
+      )
+      .toEqual({ count: 2, firstUnchanged: true })
+
+    // 4. Bring #sp_later back via s: leaves snoozed list, returns to main, clears someday, keeps count & first time
+    const snoozedWidget = page.locator('.column:not(.hidden) .todoer-widget').filter({ has: page.locator('.list-item-container', { hasText: 'revisit this old idea someday' }) })
+    await snoozedWidget.locator('.list-item-container', { hasText: 'revisit this old idea someday' }).locator('.list-item mark.age').click()
+    await expect.poll(boxNow, { message: 'clicking someday row selects #sp_later', timeout: 5_000 }).toBe('#sp_later')
+    await page.evaluate(() => (window as any)._update_dom())
+    await page.keyboard.press('s')
+    await expect.poll(() => mainRowNames().then(r => r.includes('#sp_later')), { message: '#sp_later restored to main list via s', timeout: 15_000 }).toBe(true)
+    await expect
+      .poll(
+        async () => {
+          const s = await persistedTodoer('#sp_later')
+          return s && { snoozed: s.snoozed, someday: s.someday ?? null, count: s.snooze_count ?? null, firstUnchanged: s.snooze_first === laterFirst }
+        },
+        { message: '#sp_later unsnooze clears someday and preserves count and first time', timeout: 30_000 },
+      )
+      .toEqual({ snoozed: 0, someday: null, count: 1, firstUnchanged: true })
+
+    expect(errors, 'no console errors or pageerrors in snooze count + someday row').toEqual([])
   } finally {
     await context.close()
   }
