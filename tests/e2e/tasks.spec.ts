@@ -14460,7 +14460,11 @@ test('do-not-disturb mode: toolbar button turns on, holds new waiting row behind
       const list = main?.querySelector(':scope > .list') as HTMLElement | null
       if (!main || !row || !inner) return null
       const rect = inner.getBoundingClientRect()
+      const first = list?.querySelector(':scope > .list-item-container > .list-item')
       return {
+        // the room between the banner's border and the first row's, and at its left to the item's edge
+        below: first ? Math.round(first.getBoundingClientRect().top - rect.bottom) : null,
+        left: Math.round(rect.left - main.closest('.item')!.getBoundingClientRect().left),
         isFirstChild: main.firstElementChild === row,
         outsideList: !!list && !list.contains(row),
         count: row.getAttribute('data-dnd-count'),
@@ -14561,6 +14565,8 @@ test('do-not-disturb mode: toolbar button turns on, holds new waiting row behind
       'turning DND on writes nothing to todoer global store',
     ).toBeUndefined()
     await expect.poll(() => dndRowInfo(a), { message: 'orange row shown first above .list on A with 0 waiting', timeout: 10_000 }).toMatchObject({
+      below: 7,
+      left: 7,
       isFirstChild: true,
       outsideList: true,
       count: '0',
