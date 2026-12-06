@@ -11357,7 +11357,8 @@ test('snooze dialog remembers the last choice across immediate s+Enter and page 
   }
 })
 
-// SNOOZE COUNT AND "SOMEDAY": the dialog shows "someday" below the notify box; choosing it omits
+// SNOOZE COUNT AND "SOMEDAY": the dialog shows "someday" beside the notify box, on its line (a
+// device that shows no notification says so in a small note under the box's words); choosing it omits
 // notify from saved state and puts the todo at the bottom of the snoozed list labelled "someday";
 // a second snooze of another todo shows its count in mark.age while persisted state keeps both
 // snooze_count and snooze_first across unsnoozes and re-snoozes
@@ -11438,7 +11439,7 @@ test('snooze dialog offers someday, puts someday rows at the bottom of the snooz
       .toBe(true)
 
     const snoozeDlg = page.locator('.snooze-modal')
-    const somedayBtn = snoozeDlg.locator('.someday .button', { hasText: /^someday$/ })
+    const somedayBtn = snoozeDlg.locator('.notify .button', { hasText: /^someday$/ })
 
     // 1. Open dialog on #sp_later: "someday" is visible; even with notify checked, choosing it omits notify
     await selectRow('#sp_later')
@@ -11446,7 +11447,38 @@ test('snooze dialog offers someday, puts someday rows at the bottom of the snooz
     await page.keyboard.press('s')
     await expect(snoozeDlg, 's opens snooze dialog on #sp_later').toBeVisible({ timeout: 5_000 })
     await expect(somedayBtn, 'snooze dialog shows someday button').toBeVisible({ timeout: 5_000 })
+    // on the notify box's line
+    const lineOf = async (locator: any) => {
+      const box = await locator.boundingBox()
+      return box ? Math.round(box.y + box.height / 2) : null
+    }
+    expect(
+      Math.abs(((await lineOf(somedayBtn)) ?? -99) - ((await lineOf(snoozeDlg.locator('.notify label'))) ?? 99)),
+      'someday stands on the notify box\'s line'
+    ).toBeLessThanOrEqual(1)
+    // the note under the box's words, by the dialog's own path: a device whose permission prompt is
+    // dismissed (asked at the box's check, still not granted) shows its longest note. The note is a
+    // second line of the label that starts where the words start (a note wider than the words must
+    // not push them off the box), stands under the box's line, and the box with its two lines is
+    // centred against someday
+    await page.evaluate(() => {
+      Object.defineProperty(Notification, 'permission', { get: () => 'default', configurable: true })
+      Notification.requestPermission = async () => 'default'
+    })
     await snoozeDlg.locator('.notify input[type=checkbox]').check()
+    await expect(snoozeDlg.locator('.notify .hint'), 'a dismissed prompt is told under the box\'s words').toHaveText('(not allowed yet on this device)')
+    await expect(snoozeDlg.locator('.notify .hint')).toBeVisible()
+    const noteGeo = await snoozeDlg.locator('.notify label').evaluate(label => {
+      const words = [...label.childNodes].find(n => n.nodeType == Node.TEXT_NODE && n.textContent?.trim()) as Text
+      const range = document.createRange()
+      range.selectNodeContents(words)
+      const [w, h, box] = [range.getBoundingClientRect(), label.querySelector('.hint')!.getBoundingClientRect(), label.querySelector('input')!.getBoundingClientRect()]
+      return { left: Math.abs(h.left - w.left), wider: h.width > w.width, under: h.top >= box.bottom - 1, boxOnWords: Math.abs(box.top + box.height / 2 - (w.top + w.height / 2)) }
+    })
+    expect(
+      [noteGeo.wider, noteGeo.left <= 1, noteGeo.under, noteGeo.boxOnWords <= 1.5, Math.abs(((await lineOf(snoozeDlg.locator('.notify label'))) ?? -99) - ((await lineOf(somedayBtn)) ?? 99)) <= 1],
+      'the note (wider than the words) starts where the words start, under the box\'s line; the box stays on the words\' line; the group is centred against someday'
+    ).toEqual([true, true, true, true, true])
     await somedayBtn.click()
     await expect(snoozeDlg, 'clicking someday closes snooze dialog').toBeHidden({ timeout: 5_000 })
     await expect.poll(() => page.evaluate(() => !(window as any)._todoer_bin_busy), { timeout: 5_000 }).toBe(true)
