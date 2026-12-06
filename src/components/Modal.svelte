@@ -56,6 +56,11 @@
   let promise_pending // promise for all modals (visible AND pending)
   let promise_visible // promise for currently visible modal
   let resolve_visible // resolve callback for visible promise
+  // restore prior focus without scrolling an out-of-view MindBox or editor back into the viewport
+  function restoreFocus() {
+    lastActiveElement?.focus({ preventScroll: true })
+    lastActiveElement = null
+  }
   export function show(options) {
     const promise = (promise_pending = Promise.allSettled([promise_pending]).then(
       () =>
@@ -69,8 +74,7 @@
           if (!options) {
             const output = pending_outputs.get(promise)
             pending_outputs.delete(promise)
-            lastActiveElement?.focus()
-            lastActiveElement = null
+            restoreFocus()
             _visible = false
             promise_visible = null
             resolve_visible(output)
@@ -204,8 +208,7 @@
     }
     // resolve and close any visible modal
     if (_visible) {
-      lastActiveElement?.focus()
-      lastActiveElement = null
+      restoreFocus()
       _visible = false
       promise_visible = null
       resolve_visible(output)
@@ -229,8 +232,7 @@
     onConfirm(output)
     // resolve and close visible modal (unless alredy closed in onConfirm)
     if (_visible) {
-      lastActiveElement?.focus()
-      lastActiveElement = null
+      restoreFocus()
       _visible = false
       promise_visible = null
       resolve_visible(output)
@@ -245,8 +247,7 @@
     onCancel()
     // resolve and close visible modal
     const output = images ? [] : input != null ? null : false
-    lastActiveElement?.focus()
-    lastActiveElement = null
+    restoreFocus()
     _visible = false
     promise_visible = null
     resolve_visible(output)

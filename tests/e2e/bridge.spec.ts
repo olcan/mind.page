@@ -19,7 +19,7 @@ import {
   waitForApp,
   waitWritesSettled,
 } from './helpers.js'
-import { focusMindbox, mindbox, savedId, visible } from './editor_helpers.js'
+import { focusMindbox, focusMindboxInPlace, mindbox, savedId, settled, userSet, visible } from './editor_helpers.js'
 
 test('a canonical reply renders as inert markdown: structure, admitted links, literal grammar', async ({ page }) => {
   // design §2.2a amended 2026-09-05 (owner): the dead frame shows the decoded body as Markdown
@@ -6012,6 +6012,290 @@ test('erroring macros, start, and invoke on items with cached math drop cache en
     }, labels)
     await expect
       .poll(() => page.evaluate(ls => ls.every(l => !window._item(l, true)), labels), { message: 'error-loop fixtures removed', timeout: 15_000 })
+      .toBe(true)
+  }
+})
+
+test('clicking a command link with MindBox focused keeps the link in view across dialog Cancel, confirmed Run, and one-tap update', async ({
+  page,
+}) => {
+  // the owner, 2026-12-05: closing Modal.svelte with an off-screen MindBox focused must restore
+  // focus with preventScroll so the clicked command link stays within 2 px of its viewport top.
+  // Cases where the command's own layout effect moves the page (full-list Run/update, 2-column
+  // Run, or selecting an already-first item) stay out of scope here.
+  await loadAdmin(page)
+  const errors: string[] = []
+  page.on('pageerror', err => void errors.push(err.message))
+  const CMD_ITEM = '#commands/e2e_cmd_scroll_noop'
+  const ITEM = '#e2e_cmd_scroll'
+  const NOOP_CMD = '/e2e_cmd_scroll_noop'
+  const UPDATE_CMD = '/_update mind_sync'
+  const modal = page.locator('.modal')
+  const linkSelector = (cmd: string) =>
+    `.column:not(.hidden) .super-container:not(.hidden) code.command-link[data-command-link="${cmd}"]`
+  const measure = (cmd: string) =>
+    page.evaluate(sel => {
+      const link = document.querySelector(sel) as HTMLElement | null
+      const box = document.getElementById('textarea-mindbox') as HTMLElement | null
+      const rect = link?.getBoundingClientRect() ?? null
+      const boxRect = box?.getBoundingClientRect() ?? null
+      const ae = document.activeElement as HTMLElement | null
+      return {
+        linkTop: rect ? Math.round(rect.top * 100) / 100 : null,
+        mindboxBottom: boxRect ? Math.round(boxRect.bottom * 100) / 100 : null,
+        active: ae ? `${ae.tagName}${ae.id ? '#' + ae.id : ''}` : null,
+      }
+    }, linkSelector(cmd))
+  const clickAt = async (sel: string) => {
+    const box = (await page.locator(sel).boundingBox())!
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
+  }
+  const assertWithin2px = (actual: number | null, expected: number, msg: string) => {
+    expect(actual, `${msg}: link is still drawn`).not.toBeNull()
+    expect(Math.abs(actual! - expected), `${msg} (got ${actual}, expected ${expected})`).toBeLessThanOrEqual(2)
+  }
+  const placeAndFocus = async (cmd: string, label: string) => {
+    const sel = linkSelector(cmd)
+    await expect(page.locator(sel)).toBeVisible({ timeout: 10_000 })
+    await expect
+      .poll(
+        async () => {
+          await page.evaluate(s => {
+            const el = document.querySelector(s) as HTMLElement | null
+            if (!el) return
+            const r = el.getBoundingClientRect()
+            const mid = window.innerHeight / 2
+            if (Math.abs(r.top - mid) > 5) {
+              document.body.scrollTop = Math.max(0, document.body.scrollTop + (r.top - mid))
+            }
+          }, sel)
+          await settled(page)
+          return page.evaluate(s => {
+            const el = document.querySelector(s) as HTMLElement | null
+            const box = document.getElementById('textarea-mindbox') as HTMLElement | null
+            if (!el || !box) return false
+            const r = el.getBoundingClientRect()
+            const br = box.getBoundingClientRect()
+            return !(window as any).__layoutPending && Math.abs(r.top - window.innerHeight / 2) <= 10 && br.bottom < 0
+          }, sel)
+        },
+        { message: `${label}: link ${cmd} centered with MindBox above viewport`, timeout: 10_000 },
+      )
+      .toBe(true)
+    await focusMindboxInPlace(page)
+    await settled(page)
+    const snap = await measure(cmd)
+    expect(snap.linkTop, `${label} premise: link is drawn`).not.toBeNull()
+    expect(snap.mindboxBottom, `${label} premise: MindBox is above the viewport`).toBeLessThan(0)
+    expect(snap.active, `${label} premise: MindBox focused immediately before tap`).toBe('TEXTAREA#textarea-mindbox')
+    return snap
+  }
+  const waitMindSyncStale = async () => {
+    await page.evaluate(() => {
+      const it = window._item('#mind_sync') as any
+      it.write('#mind_sync stale', '')
+      it.pushable = false
+    })
+    await waitWritesSettled(page, '#mind_sync')
+    await expect
+      .poll(() => page.evaluate(() => !(window as any)._editor_change_pending && !(window as any).__layoutPending), {
+        timeout: 10_000,
+      })
+      .toBe(true)
+    await settled(page)
+  }
+
+  try {
+    // an earlier row in this lane can leave `#mind_sync` installed on the shared anonymous
+    // notebook (an unawaited `delete(false)` before context close); reuse a matching default-repo
+    // install as bridge.spec.ts's `#template` row does, or clear any stray `#mind_sync` before
+    // installing so `/_install mind_sync` never stops on "Replace existing #mind_sync?"
+    const mindSyncState = await page.evaluate(() => {
+      const matches = ((window as any).__items as any[]).filter(i => i.label === '#mind_sync')
+      const one = matches.length === 1 ? matches[0] : null
+      const ready =
+        !!one &&
+        one.shared == null &&
+        one.attr?.shared == null &&
+        one.attr?.owner === 'olcan' &&
+        one.attr?.repo === 'mind.items' &&
+        one.attr?.path === 'mind_sync.md' &&
+        one.attr?.branch === 'master'
+      return { ready, ids: matches.map(i => i.savedId as string | null).filter((x): x is string => !!x) }
+    })
+    if (!mindSyncState.ready) {
+      if (mindSyncState.ids.length) {
+        const db = firestore()
+        for (const id of mindSyncState.ids) await db.collection('items').doc(id).delete()
+        await expect
+          .poll(() => page.evaluate(() => ((window as any).__items as any[]).every(i => i.label !== '#mind_sync')), {
+            message: 'stray #mind_sync removed before install',
+            timeout: 15_000,
+          })
+          .toBe(true)
+      }
+      expect(await install(page, 'mind_sync'), '/_install mind_sync').toBeNull()
+      await waitWritesSettled(page, '#mind_sync')
+    }
+    const origMindSync = await page.evaluate(() => (window._item('#mind_sync', true) as any)?.text as string)
+    expect(origMindSync, 'installed #mind_sync text').toBeTruthy()
+    const filler = (tag: string, n: number) =>
+      Array.from({ length: n }, (_, i) => `- ${tag} filler line ${i + 1}: body text for scroll height`).join('\n')
+    const cmdText = [
+      CMD_ITEM,
+      '```js',
+      'function run() {',
+      '  window.__e2e_cmd_scroll_ran = (window.__e2e_cmd_scroll_ran || 0) + 1',
+      '  return null',
+      '}',
+      '```',
+    ].join('\n')
+    const itemText = [
+      `${ITEM} Long agent output item`,
+      '<!--inert-->',
+      'agent summary',
+      filler('top', 45),
+      `- \`${NOOP_CMD}\``,
+      `- \`${UPDATE_CMD}\``,
+      filler('bottom', 45),
+      '<!--/inert-->',
+    ].join('\n')
+    await page.evaluate(
+      ({ cmdText, itemText }) => {
+        ;(window as any).__e2e_cmd_scroll_ran = 0
+        window._create(cmdText)
+        window._create(itemText)
+      },
+      { cmdText, itemText },
+    )
+    for (const label of [CMD_ITEM, ITEM]) {
+      await expect.poll(() => savedId(page, label), { message: `${label} saved`, timeout: 15_000 }).toBeTruthy()
+    }
+    await userSet(page, ITEM)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            q => (window as any)._mindboxApplied === q && !(window as any)._editor_change_pending && !(window as any).__layoutPending,
+            ITEM,
+          ),
+        { timeout: 10_000 },
+      )
+      .toBe(true)
+    await settled(page)
+
+    let expectedRuns = 0
+    const runCases = async (sizeLabel: string) => {
+      // 1. Real Cancel: link stays in place and MindBox keeps off-screen focus
+      const cancelBefore = await placeAndFocus(NOOP_CMD, `${sizeLabel} Cancel`)
+      await clickAt(linkSelector(NOOP_CMD))
+      await expect(modal).toBeVisible({ timeout: 5_000 })
+      await expect(modal).toContainText('Run this command?', { timeout: 5_000 })
+      await settled(page)
+      const cancelOpen = await measure(NOOP_CMD)
+      assertWithin2px(cancelOpen.linkTop, cancelBefore.linkTop!, `${sizeLabel} Cancel while dialog open`)
+      await clickAt('.modal .button.cancel')
+      await expect(modal).toBeHidden({ timeout: 5_000 })
+      await settled(page)
+      const cancelAfter = await measure(NOOP_CMD)
+      assertWithin2px(cancelAfter.linkTop, cancelBefore.linkTop!, `${sizeLabel} Cancel after dialog closes`)
+      expect(cancelAfter.mindboxBottom, `${sizeLabel} Cancel keeps MindBox above viewport`).toBeLessThan(0)
+      expect(cancelAfter.active, `${sizeLabel} Cancel restores MindBox focus`).toBe('TEXTAREA#textarea-mindbox')
+      expect(await page.evaluate(() => (window as any).__e2e_cmd_scroll_ran), `${sizeLabel} Cancel runs nothing`).toBe(expectedRuns)
+
+      // 2. Confirmed command with no layout effect: link stays in place and MindBox keeps focus
+      const runBefore = await placeAndFocus(NOOP_CMD, `${sizeLabel} Run`)
+      await clickAt(linkSelector(NOOP_CMD))
+      await expect(modal).toBeVisible({ timeout: 5_000 })
+      await expect(modal).toContainText('Run this command?', { timeout: 5_000 })
+      await settled(page)
+      const runOpen = await measure(NOOP_CMD)
+      assertWithin2px(runOpen.linkTop, runBefore.linkTop!, `${sizeLabel} Run while dialog open`)
+      await clickAt('.modal .button.confirm')
+      await expect(modal).toBeHidden({ timeout: 5_000 })
+      expectedRuns++
+      await expect
+        .poll(() => page.evaluate(() => (window as any).__e2e_cmd_scroll_ran), { message: `${sizeLabel} Run executed command`, timeout: 5_000 })
+        .toBe(expectedRuns)
+      await settled(page)
+      const runAfter = await measure(NOOP_CMD)
+      assertWithin2px(runAfter.linkTop, runBefore.linkTop!, `${sizeLabel} Run after dialog closes`)
+      expect(runAfter.mindboxBottom, `${sizeLabel} Run keeps MindBox above viewport`).toBeLessThan(0)
+      expect(runAfter.active, `${sizeLabel} Run restores MindBox focus`).toBe('TEXTAREA#textarea-mindbox')
+
+      // 3. One-tap `/_update mind_sync`: MindBox focus asserted immediately before tap; both the
+      //    progress dialog close and the Updated OK close keep the link in place
+      await waitMindSyncStale()
+      const tapBefore = await placeAndFocus(UPDATE_CMD, `${sizeLabel} one-tap update`)
+      await clickAt(linkSelector(UPDATE_CMD))
+      await expect(modal).toBeVisible({ timeout: 15_000 })
+      await expect(modal).toContainText('Updated #mind_sync', { timeout: 15_000 })
+      await settled(page)
+      const tapModal = await measure(UPDATE_CMD)
+      assertWithin2px(tapModal.linkTop, tapBefore.linkTop!, `${sizeLabel} one-tap update after progress dialog closes`)
+      await clickAt('.modal .button.confirm')
+      const skip = modal.locator('.button.cancel', { hasText: 'Skip' })
+      await expect.poll(async () => (await modal.isHidden()) || (await skip.isVisible()), { timeout: 5_000 }).toBe(true)
+      if (await skip.isVisible()) {
+        await settled(page)
+        assertWithin2px((await measure(UPDATE_CMD)).linkTop, tapBefore.linkTop!, `${sizeLabel} one-tap update before Skip`)
+        await clickAt('.modal .button.cancel')
+      }
+      await expect(modal).toBeHidden({ timeout: 5_000 })
+      await page.evaluate(() => (window as any)._mindbox_return)
+      await expect
+        .poll(() => page.evaluate(() => !(window as any)._editor_change_pending && !(window as any).__layoutPending), {
+          timeout: 10_000,
+        })
+        .toBe(true)
+      await settled(page)
+      const tapAfter = await measure(UPDATE_CMD)
+      assertWithin2px(tapAfter.linkTop, tapBefore.linkTop!, `${sizeLabel} one-tap update after Updated dialog closes`)
+      expect(tapAfter.mindboxBottom, `${sizeLabel} one-tap update keeps MindBox above viewport`).toBeLessThan(0)
+      expect(tapAfter.active, `${sizeLabel} one-tap update restores MindBox focus`).toBe('TEXTAREA#textarea-mindbox')
+      expect(await page.evaluate(() => (window._item('#mind_sync', true) as any)?.text), `${sizeLabel} one-tap restored #mind_sync`).toBe(
+        origMindSync,
+      )
+      await waitWritesSettled(page, '#mind_sync')
+    }
+
+    // Desktop (1280x800) and phone width (390x844) on the same signed-in page
+    await runCases('desktop')
+    const prevLayouts = await page.evaluate(() => (window as any).__layoutCount as number)
+    await page.setViewportSize({ width: 390, height: 844 })
+    await expect
+      .poll(() => page.evaluate(n => ((window as any).__layoutCount as number) > n && !(window as any).__layoutPending, prevLayouts), {
+        message: 'phone-width layout completed',
+        timeout: 10_000,
+      })
+      .toBe(true)
+    await settled(page)
+    await runCases('phone')
+
+    expect(errors, 'no pageerror during command-link dialog checks').toEqual([])
+  } finally {
+    const labels = [ITEM, CMD_ITEM, '#mind_sync']
+    const ids = await page.evaluate(ls => {
+      const out: string[] = []
+      for (const l of ls) {
+        const it = window._item(l, true) as any
+        if (it?.saved_id) out.push(it.saved_id)
+        it?.delete(false)
+      }
+      return out
+    }, labels)
+    await expect
+      .poll(() => page.evaluate(ls => ls.every(l => !window._item(l, true)), labels), {
+        message: 'command-link scroll fixtures removed locally',
+        timeout: 15_000,
+      })
+      .toBe(true)
+    const db = firestore()
+    await expect
+      .poll(async () => (await Promise.all(ids.map(id => db.collection('items').doc(id).get()))).every(s => !s.exists), {
+        message: 'command-link scroll fixtures deleted on server',
+        timeout: 15_000,
+      })
       .toBe(true)
   }
 })

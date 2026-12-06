@@ -6858,7 +6858,7 @@
       const was_focused = document.activeElement == textArea(-1)
       if (return_alerts)
         return msg // return alert message string
-      else _modal_alert(literalText(msg), () => was_focused && textArea(-1).focus())
+      else _modal_alert(literalText(msg), () => was_focused && textArea(-1).focus({ preventScroll: true }))
     }
 
     if (!ignore_command) {
