@@ -12275,7 +12275,7 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
     const ruleId = (await savedId(page, '#lc_fb_rule'))!
     await expect.poll(() => historyCount(ruleId), { timeout: 15_000 }).toBe(1)
 
-    // 1c. Item whose diff BEGINS with a fold of unchanged leading lines (no doubled line under header)
+    // 1c. Item whose diff BEGINS with a fold of unchanged leading lines (its dotted top line stands under the header, which has none)
     const LEAD_FOLD_V1 = [
       '#lc_fb_lead_fold',
       '#lc_fb_one',
@@ -12697,6 +12697,7 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
           headerBottomBorder: parseFloat(hs.borderBottomWidth),
           headerBottomStyle: hs.borderBottomStyle,
           foldTopBorder: parseFloat(fs.borderTopWidth),
+          foldTopStyle: fs.borderTopStyle,
           foldBottomBorder: parseFloat(fs.borderBottomWidth),
           gapBetween: Math.abs(fr.top - hr.bottom),
           foldFullWidth: Math.abs(fr.width - ir.width),
@@ -12705,14 +12706,15 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
       })
       expect(leadClosedAudit.headerBottomBorder, 'header omits bottom border').toBe(0)
       expect(leadClosedAudit.headerBottomStyle, 'header bottom border style is none').toBe('none')
-      expect(leadClosedAudit.foldTopBorder, 'first-child fold omits top border so no line stands under header').toBe(0)
+      expect(leadClosedAudit.foldTopBorder, 'first-child fold draws its dotted top line under the header, which has no line').toBe(1)
+      expect(leadClosedAudit.foldTopStyle, 'first-child fold top line is dashed').toBe('dashed')
       expect(leadClosedAudit.foldBottomBorder, 'first-child fold keeps its bottom line').toBe(1)
       expect(leadClosedAudit.gapBetween, 'first-child fold sits flush under header line with no gap').toBeLessThanOrEqual(1)
       expect(leadClosedAudit.foldFullWidth, 'leading fold spans full item inner width').toBeLessThanOrEqual(1)
       expect(leadClosedAudit.headerFullWidth, 'leading-fold header spans full item inner width').toBeLessThanOrEqual(1)
       await clipCard(leadFoldBox, 'dfe_lead_fold_closed.png')
 
-      // Opened leading fold still keeps single top line, flush hide control, and visible unfolded lines
+      // Opened leading fold keeps its top line, flush hide control, and visible unfolded lines
       await leadFoldBtn.click()
       await expect(leadFoldBtn).toHaveText('Hide 6 unchanged lines')
       await expect(leadFoldBox.locator('.lc-line.lc-unfolded').filter({ hasText: 'lead unchanged 1' })).toBeVisible()
@@ -12725,7 +12727,7 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
           gapBetween: Math.abs(fold.getBoundingClientRect().top - header.getBoundingClientRect().bottom),
         }
       })
-      expect(leadOpenAudit.foldTopBorder, 'opened leading fold still omits top border').toBe(0)
+      expect(leadOpenAudit.foldTopBorder, 'opened leading fold keeps its dotted top line').toBe(1)
       expect(leadOpenAudit.foldBottomBorder, 'opened leading fold keeps bottom divider above lines').toBe(1)
       expect(leadOpenAudit.gapBetween, 'opened leading fold stays flush under header line').toBeLessThanOrEqual(1)
       await clipCard(leadFoldBox, 'dfe_lead_fold_open.png')

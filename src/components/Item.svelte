@@ -4856,7 +4856,6 @@
   }
   .last-change-item :global(.lc-header + .lc-body > .lc-fold:first-child) {
     margin-top: 0;
-    border-top: 0;
   }
   .last-change-item :global(button.lc-fold) {
     cursor: pointer;
