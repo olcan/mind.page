@@ -12246,6 +12246,41 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
       cipher: await encryptWithSecret(JSON.stringify({ time: tBase + 5000, text: '#lc_fb_tied_legacy\nolder tie B', attr: {} }), LAST_CHANGE_FEEDBACK_SECRET),
     })
 
+    // 4. Nested parent + child item for shortened header name and monospace markup verification
+    const NESTED_PARENT = '#lc_fb_proj'
+    const NESTED_CHILD = '#lc_fb_proj/sub/item'
+    await page.evaluate(t => void window._create(t), `${NESTED_PARENT}\nProject parent`)
+    await saved()
+    const nestedParentId = (await savedId(page, NESTED_PARENT))!
+    await expect.poll(() => historyCount(nestedParentId), { timeout: 15_000 }).toBe(1)
+    const NESTED_V1 = [
+      NESTED_CHILD,
+      '<!-- review marker -->',
+      `- old note on ${NESTED_PARENT} and #_lc_fb_proj`,
+      '- see [release notes](https://example.test/old) or https://example.test/prev',
+      '```js',
+      'const count = 1',
+      '```',
+      "- kept macro <<'ok'>> and \\<<agent('vault')>>",
+    ].join('\n')
+    const NESTED_V2 = [
+      NESTED_CHILD,
+      '<!-- review marker -->',
+      `- updated note on ${NESTED_PARENT} and #_lc_fb_proj`,
+      '- see [release notes](https://example.test/docs) or https://example.test/status',
+      '```js',
+      'const count = 42',
+      '```',
+      "- kept macro <<'ok'>> and \\<<agent('vault')>>",
+    ].join('\n')
+    await page.evaluate(t => void window._create(t), NESTED_V1)
+    await saved()
+    const nestedChildId = (await savedId(page, NESTED_CHILD))!
+    await expect.poll(() => historyCount(nestedChildId), { timeout: 15_000 }).toBe(1)
+    await page.evaluate(([lbl, t]) => void window._item(lbl)!.write(t, ''), [NESTED_CHILD, NESTED_V2])
+    await saved()
+    await expect.poll(() => historyCount(nestedChildId), { timeout: 15_000 }).toBe(2)
+
     const itemSessionId = (name: string) => page.evaluate(n => window._item(n, true)?.id ?? null, name)
     const oneDomId = (await itemSessionId('#lc_fb_one'))!
     const ruleDomId = (await itemSessionId('#lc_fb_rule'))!
@@ -12254,6 +12289,7 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
     const longDomId = (await itemSessionId(LONG_LABEL))!
     const cleanLegDomId = (await itemSessionId('#lc_fb_clean_legacy'))!
     const tiedLegDomId = (await itemSessionId('#lc_fb_tied_legacy'))!
+    const nestedDomId = (await itemSessionId(NESTED_CHILD))!
     const oneBox = page.locator(`#super-container-${oneDomId}`)
     const ruleBox = page.locator(`#super-container-${ruleDomId}`)
     const leadFoldBox = page.locator(`#super-container-${leadFoldDomId}`)
@@ -12261,6 +12297,7 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
     const longBox = page.locator(`#super-container-${longDomId}`)
     const cleanLegBox = page.locator(`#super-container-${cleanLegDomId}`)
     const tiedLegBox = page.locator(`#super-container-${tiedLegDomId}`)
+    const nestedBox = page.locator(`#super-container-${nestedDomId}`)
     const boxNow = () => page.evaluate(() => ((window as any).MindBox.get() as string).trim())
     const selectItem = async (name: string) => {
       await userSet(page, name)
@@ -12579,15 +12616,49 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
       await page.setViewportSize({ width: 1280, height: 800 })
       await page.evaluate(() => (window as any)._update_dom())
 
-      // Point 6: distinct-time unstamped legacy copies show NO uncertain note
+      // Point 6: distinct-time unstamped legacy copies show NO uncertain note and show dim unknown-time phrase
       await selectItem('#lc_fb_clean_legacy')
       await expect(cleanLegBox.locator('.lc-line.lc-removed').filter({ hasText: 'older clean legacy' })).toBeVisible({ timeout: 10_000 })
       await expect(cleanLegBox.locator('.lc-uncertain'), 'distinct-time legacy hit shows no uncertain note').toHaveCount(0)
+      const unknownWhen = cleanLegBox.locator('.lc-header .lc-when.lc-when-unknown')
+      await expect(unknownWhen, 'copy without stored time shows unknown-time phrase').toBeVisible()
+      await expect(unknownWhen).toHaveText('save time unknown')
+      await expect(unknownWhen).toHaveAttribute(
+        'title',
+        'The save time of the earlier version is unavailable for this comparison.',
+      )
+      const unknownContrast = await unknownWhen.evaluate(el => {
+        const parseRgb = (s: string) => {
+          const m = s.match(/[\d.]+/g)
+          return m ? m.slice(0, 3).map(Number) : [0, 0, 0]
+        }
+        const lum = (rgb: number[]) => {
+          const lin = rgb.map(v => {
+            const c = v / 255
+            return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+          })
+          return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+        }
+        const ratio = (a: number[], b: number[]) => {
+          const la = lum(a)
+          const lb = lum(b)
+          return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+        }
+        const fg = parseRgb(getComputedStyle(el).color)
+        const bg = [17, 17, 17]
+        return {
+          dark: ratio(fg, bg),
+          light: ratio(fg.map(c => 255 - c), bg.map(c => 255 - c)),
+        }
+      })
+      expect(unknownContrast.dark, 'unknown-time header meets >= 4.5:1 contrast in dark theme').toBeGreaterThanOrEqual(4.5)
+      expect(unknownContrast.light, 'unknown-time header meets >= 4.5:1 contrast in light theme').toBeGreaterThanOrEqual(4.5)
 
-      // Point 6: tied third-text unstamped legacy copies DO show the uncertain note
+      // Point 6: tied third-text unstamped legacy copies DO show the uncertain note and omit unknown-time phrase
       await selectItem('#lc_fb_tied_legacy')
       await expect(tiedLegBox.locator('.lc-line.lc-added').filter({ hasText: 'current tied legacy' })).toBeVisible({ timeout: 10_000 })
       await expect(tiedLegBox.locator('.lc-uncertain'), 'tied third-text legacy hit shows uncertain note').toBeVisible()
+      await expect(tiedLegBox.locator('.lc-header .lc-when'), 'uncertain legacy hit omits unknown-time phrase').toHaveCount(0)
 
       // Hostile folded stretch: populated ONLY while #lc_fb_hostile is already in change view, then
       // opened by click and verified strictly inert, then restored before turning change view off
@@ -12633,6 +12704,147 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
       expect(foldSafety.liveHostile, 'opened fold body contains zero live HTML/scripts/images/lc-html').toBe(0)
       await rewriteText(fbHostileId, () => '#lc_fb_hostile\ncleaned up', LAST_CHANGE_FEEDBACK_SECRET)
       await expect(fbHostileBox.locator('.lc-line.lc-added').filter({ hasText: 'cleaned up' })).toBeVisible({ timeout: 15_000 })
+      await page.keyboard.press('h')
+      await expect(page.locator('.last-change-view')).toHaveCount(0, { timeout: 5_000 })
+    })
+
+    await test.step('nested selected header name matches item tag, and markup tokens render visible monospace', async () => {
+      // With view OFF, read the normal item's own shortened tag text for nested selected item
+      await selectItem(NESTED_CHILD)
+      const ownLabel = nestedBox.locator('.item > .content mark.label').first()
+      await expect(ownLabel, 'normal item tag is visible when change view is off').toBeVisible({ timeout: 5_000 })
+      const ownTagText = ((await ownLabel.textContent()) ?? '').trim()
+      expect(ownTagText, 'normal nested selected tag is shortened with …/').toBe('…/sub/item')
+      await expect(ownLabel).toHaveAttribute('title', NESTED_CHILD)
+
+      // Toggle view ON: header name text must equal the normal item's own tag text, full name in title
+      await page.keyboard.press('h')
+      await expect(nestedBox.locator('.last-change-view .lc-body'), 'nested item enters change view').toBeVisible({ timeout: 10_000 })
+      const hdrLabel = nestedBox.locator('.lc-header mark.label')
+      await expect(hdrLabel, 'header name tag is visible').toBeVisible()
+      await expect(hdrLabel, 'header name matches normal item shortened tag').toHaveText(ownTagText)
+      await expect(hdrLabel, 'header title keeps full label').toHaveAttribute('title', NESTED_CHILD)
+      const hdrClasses = await hdrLabel.evaluate(el => [...el.classList])
+      expect(hdrClasses).toEqual(expect.arrayContaining(['label', 'unique', 'selected']))
+
+      // Markup tokens in view body are visible and computed as monospace; prose stays non-monospace and inert
+      const tagToken = nestedBox.locator('.lc-body .lc-syntax', { hasText: NESTED_PARENT }).first()
+      const hiddenTagToken = nestedBox.locator('.lc-body .lc-syntax', { hasText: '#_lc_fb_proj' }).first()
+      const commentToken = nestedBox.locator('.lc-body .lc-syntax', { hasText: '<!-- review marker -->' }).first()
+      const fenceToken = nestedBox.locator('.lc-body .lc-syntax', { hasText: '```js' }).first()
+      const linkAddrToken = nestedBox.locator('.lc-body .lc-syntax', { hasText: '(https://example.test/docs)' }).first()
+      const bareUrlToken = nestedBox.locator('.lc-body .lc-syntax', { hasText: 'https://example.test/status' }).first()
+      const macroToken = nestedBox.locator('.lc-body .lc-syntax', { hasText: "<<'ok'>>" }).first()
+      for (const [desc, loc] of [
+        ['tag token', tagToken],
+        ['hidden tag token', hiddenTagToken],
+        ['comment line', commentToken],
+        ['fence line', fenceToken],
+        ['link address', linkAddrToken],
+        ['bare address', bareUrlToken],
+        ['macro token', macroToken],
+      ] as const) {
+        await expect(loc, `${desc} is visible`).toBeVisible()
+        const font = await loc.evaluate(el => getComputedStyle(el).fontFamily)
+        expect(font, `${desc} uses monospace font`).toMatch(/monospace/i)
+      }
+
+      const bodyAudit = await nestedBox.evaluate(root => {
+        const body = root.querySelector('.lc-body') as HTMLElement
+        const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT)
+        let proseNode: Text | null = null
+        let node: Node | null
+        while ((node = walker.nextNode())) {
+          if ((node.nodeValue ?? '').includes('release notes')) {
+            proseNode = node as Text
+            break
+          }
+        }
+        const proseParent = proseNode?.parentElement ?? null
+        const parseRgba = (s: string) => {
+          const m = s.match(/[\d.]+/g)
+          if (!m) return [0, 0, 0, 1]
+          return [Number(m[0]), Number(m[1]), Number(m[2]), m.length >= 4 ? Number(m[3]) : 1]
+        }
+        const blend = (fg: number[], bg: number[], a: number) => fg.map((c, i) => Math.round(c * a + bg[i] * (1 - a)))
+        const lum = (rgb: number[]) => {
+          const lin = rgb.map(v => {
+            const c = v / 255
+            return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+          })
+          return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+        }
+        const ratio = (a: number[], b: number[]) => {
+          const la = lum(a)
+          const lb = lum(b)
+          return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+        }
+        const remLine = body.querySelector('.lc-line.lc-removed') as HTMLElement | null
+        const remSyn = remLine?.querySelector('.lc-syntax') as HTMLElement | null
+        let remSyntaxDark = 0
+        let remSyntaxLight = 0
+        if (remLine && remSyn) {
+          const cardBg = [17, 17, 17]
+          const lineBgRaw = parseRgba(getComputedStyle(remLine).backgroundColor)
+          const lineBg = blend(lineBgRaw.slice(0, 3), cardBg, lineBgRaw[3])
+          const synFg = parseRgba(getComputedStyle(remSyn).color).slice(0, 3)
+          const synOp = Number(getComputedStyle(remSyn).opacity)
+          const comp = blend(synFg, lineBg, synOp)
+          remSyntaxDark = ratio(comp, lineBg)
+          remSyntaxLight = ratio(comp.map(c => 255 - c), lineBg.map(c => 255 - c))
+        }
+        return {
+          proseFound: !!proseNode,
+          proseInSyntax: !!proseParent?.closest('.lc-syntax'),
+          proseFont: proseParent ? getComputedStyle(proseParent).fontFamily : '',
+          remSyntaxDark,
+          remSyntaxLight,
+          liveInteractive: body.querySelectorAll('a, mark, img, script').length,
+          codeLines: body.querySelectorAll('.lc-code-line').length,
+        }
+      })
+      expect(bodyAudit.proseFound, 'link prose text node "release notes" is present in diff body').toBe(true)
+      expect(bodyAudit.proseInSyntax, 'link prose text node is not inside .lc-syntax').toBe(false)
+      expect(bodyAudit.proseFont.length, 'prose parent has non-empty computed fontFamily').toBeGreaterThan(0)
+      expect(bodyAudit.proseFont, 'prose / link text stays non-monospace').not.toMatch(/monospace/i)
+      expect(bodyAudit.remSyntaxDark, 'removed-line syntax meets >= 4.5:1 contrast in dark theme').toBeGreaterThanOrEqual(4.5)
+      expect(bodyAudit.remSyntaxLight, 'removed-line syntax meets >= 4.5:1 contrast in light theme').toBeGreaterThanOrEqual(4.5)
+      expect(bodyAudit.liveInteractive, 'change body contains zero live links, marks, images, or scripts').toBe(0)
+      expect(bodyAudit.codeLines, 'fenced code lines stay lc-code-line').toBeGreaterThanOrEqual(2)
+
+      // Exercise live prefix/context shortening on the SAME mounted header mark (Item.svelte owns live updates)
+      await selectItem(`#lc_fb_proj/sub id:${nestedChildId}`)
+      await expect(hdrLabel, 'prefix-matching query shortens header name to …/item').toHaveText('…/item', { timeout: 5_000 })
+      await expect(hdrLabel).toHaveAttribute('title', NESTED_CHILD)
+      expect(await hdrLabel.evaluate(el => el.classList.contains('selected'))).toBe(false)
+      await hdrLabel.evaluate(el => {
+        ;(el as any).__same_hdr_mark = true
+      })
+
+      await selectItem(`id:${nestedChildId}`)
+      await expect(hdrLabel, 'non-prefix query restores full display name on same header mark').toHaveText('lc_fb_proj/sub/item', {
+        timeout: 5_000,
+      })
+      expect(
+        await hdrLabel.evaluate(el => !!(el as any).__same_hdr_mark),
+        'live prefix removal updates the same mounted header mark without remounting',
+      ).toBe(true)
+
+      await selectItem(`#lc_fb_proj/sub id:${nestedChildId}`)
+      await expect(hdrLabel, 'restoring prefix query shortens same mounted header mark back to …/item').toHaveText('…/item', {
+        timeout: 5_000,
+      })
+      expect(
+        await hdrLabel.evaluate(el => !!(el as any).__same_hdr_mark),
+        'live prefix restoration updates the same mounted header mark without remounting',
+      ).toBe(true)
+
+      await selectItem(NESTED_CHILD)
+      await expect(hdrLabel, 're-selecting nested item restores …/sub/item with selected styling').toHaveText('…/sub/item', {
+        timeout: 5_000,
+      })
+      expect(await hdrLabel.evaluate(el => el.classList.contains('selected'))).toBe(true)
+
       await page.keyboard.press('h')
       await expect(page.locator('.last-change-view')).toHaveCount(0, { timeout: 5_000 })
     })
@@ -12968,7 +13180,7 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
       (await db.collection('history').where('user', '==', LAST_CHANGE_PARTC_USER.uid).where('item', '==', itemSavedId).get()).size
 
     // Create todo rows in reverse so main list order is: #pc_diff, #pc_new, #pc_bounded
-    await page.evaluate(() => void window._create('#pc_bounded\n#todo #pc_bounded\n- [ ] bounded copy task'))
+    await page.evaluate(() => void window._create('#pc_bounded\n#todo bounded task\n- [ ] bounded copy task'))
     await saved()
     const boundedSavedId = (await savedId(page, '#pc_bounded'))!
     await expect.poll(() => histCount(boundedSavedId), { timeout: 15_000 }).toBe(1)
@@ -12982,7 +13194,7 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
     await expect.poll(() => histCount(boundedSavedId), { timeout: 15_000 }).toBe(6)
 
     await page.evaluate(() =>
-      void window._create('#pc_new\n#todo #pc_new\n- [ ] tick me in normal view\n- see [example site](https://example.test/normal-link)'),
+      void window._create('#pc_new\n#todo new task\n- [ ] tick me in normal view\n- see [example site](https://example.test/normal-link)'),
     )
     await saved()
     const newSavedId = (await savedId(page, '#pc_new'))!
@@ -13033,50 +13245,95 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
       }
     }
 
-    const startWatch = async (targetDomId: string) => {
-      await page.evaluate(tid => {
-        const w = window as any
-        const events: Array<{
-          kind: string
-          isTarget: boolean
-          hasContent: boolean
-          hasBanner: boolean
-          hasDiffBody: boolean
-          hasLoading: boolean
-          hasLastChange: boolean
-        }> = []
-        let active = true
-        const record = (kind: string) => {
-          const box = document.getElementById('super-container-' + tid)
-          const container = box?.querySelector('.container')
-          events.push({
-            kind,
-            isTarget: !!container?.classList.contains('target'),
-            hasContent: !!box?.querySelector('.item > .content'),
-            hasBanner: !!box?.querySelector('.last-change-banner'),
-            hasDiffBody: !!box?.querySelector('.last-change-view .lc-body'),
-            hasLoading: !!(box?.querySelector('.lc-message')?.textContent ?? '').includes('Loading'),
-            hasLastChange: !!box?.querySelector('.last-change-view'),
-          })
+    const visibleMatchingLabels = (box: ReturnType<Page['locator']>, expectedTitle: string) =>
+      box.evaluate((root, title) => {
+        const want = title.toLowerCase()
+        const isVis = (el: Element) => {
+          const h = el as HTMLElement
+          if (typeof h.checkVisibility === 'function') {
+            return h.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+          }
+          return (
+            h.getClientRects().length > 0 &&
+            getComputedStyle(h).visibility === 'visible' &&
+            parseFloat(getComputedStyle(h).opacity) > 0
+          )
         }
-        record('start')
-        const root = document.querySelector('.items') || document.body
-        const mo = new MutationObserver(() => record('mut'))
-        mo.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] })
-        let frames = 0
-        const onFrame = () => {
-          if (!active) return
-          record('raf')
-          if (++frames < 30) requestAnimationFrame(onFrame)
+        const visible = [...root.querySelectorAll('mark.label')].filter(
+          el => (el.getAttribute('title') ?? '').toLowerCase() === want && isVis(el),
+        )
+        return {
+          count: visible.length,
+          inBanner: visible.filter(el => !!el.closest('.last-change-banner')).length,
+          inBody: visible.filter(el => !!el.closest('.item > .content')).length,
+          texts: visible.map(el => (el.textContent ?? '').trim()),
         }
-        requestAnimationFrame(onFrame)
-        w.__pc_stop = () => {
-          active = false
-          mo.disconnect()
-          record('end')
-          return events
-        }
-      }, targetDomId)
+      }, expectedTitle)
+
+    const startWatch = async (targetDomId: string, expectedTitle: string) => {
+      await page.evaluate(
+        ([tid, title]) => {
+          const w = window as any
+          const want = title.toLowerCase()
+          const isVis = (el: Element) => {
+            const h = el as HTMLElement
+            if (typeof h.checkVisibility === 'function') {
+              return h.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+            }
+            return (
+              h.getClientRects().length > 0 &&
+              getComputedStyle(h).visibility === 'visible' &&
+              parseFloat(getComputedStyle(h).opacity) > 0
+            )
+          }
+          const events: Array<{
+            kind: string
+            isTarget: boolean
+            hasContent: boolean
+            hasBanner: boolean
+            hasDiffBody: boolean
+            hasLoading: boolean
+            hasLastChange: boolean
+            visibleMatchingLabelCount: number
+          }> = []
+          let active = true
+          const record = (kind: string) => {
+            const box = document.getElementById('super-container-' + tid)
+            const container = box?.querySelector('.container')
+            const visLabels = [...(box?.querySelectorAll('mark.label') ?? [])].filter(
+              el => (el.getAttribute('title') ?? '').toLowerCase() === want && isVis(el),
+            )
+            events.push({
+              kind,
+              isTarget: !!container?.classList.contains('target'),
+              hasContent: !!box?.querySelector('.item > .content'),
+              hasBanner: !!box?.querySelector('.last-change-banner'),
+              hasDiffBody: !!box?.querySelector('.last-change-view .lc-body'),
+              hasLoading: !!(box?.querySelector('.lc-message')?.textContent ?? '').includes('Loading'),
+              hasLastChange: !!box?.querySelector('.last-change-view'),
+              visibleMatchingLabelCount: visLabels.length,
+            })
+          }
+          record('start')
+          const root = document.querySelector('.items') || document.body
+          const mo = new MutationObserver(() => record('mut'))
+          mo.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] })
+          let frames = 0
+          const onFrame = () => {
+            if (!active) return
+            record('raf')
+            if (++frames < 30) requestAnimationFrame(onFrame)
+          }
+          requestAnimationFrame(onFrame)
+          w.__pc_stop = () => {
+            active = false
+            mo.disconnect()
+            record('end')
+            return events
+          }
+        },
+        [targetDomId, expectedTitle] as const,
+      )
     }
     const stopWatch = () =>
       page.evaluate(
@@ -13089,6 +13346,7 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
             hasDiffBody: boolean
             hasLoading: boolean
             hasLastChange: boolean
+            visibleMatchingLabelCount: number
           }>,
       )
 
@@ -13178,20 +13436,37 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
     })
 
     await test.step('new item shows normal interactive drawing under header, switches cleanly to/from diff, and bounded shows recent-copies note', async () => {
-      // Switch diff (#pc_diff) -> cached new item (#pc_new): zero wrong-drawing frames
-      await startWatch(newDomId)
+      // Switch diff (#pc_diff) -> cached new item (#pc_new): check sampled mutations and frames
+      await startWatch(newDomId, '#pc_new')
       await page.keyboard.press('j')
       await expect(newBox.locator('.last-change-banner .lc-when'), 'header says new item').toHaveText('new item', { timeout: 10_000 })
       await expect(newBox.locator('.item > .content'), 'normal drawing stands below header').toBeVisible({ timeout: 5_000 })
       const evToNew = await stopWatch()
       expect(
         evToNew.filter(e => e.isTarget && (e.hasDiffBody || e.hasLoading)),
-        'switching to prefetched new item shows neither diff body nor Loading frame',
+        'sampled mutations/frames switching to prefetched new item show neither diff body nor Loading frame',
       ).toEqual([])
       expect(
         evToNew.filter(e => e.isTarget && e.hasContent && !e.hasBanner),
-        'new item never shows normal drawing without its banner while target',
+        'sampled mutations/frames never show new item normal drawing without its banner while target',
       ).toEqual([])
+      expect(
+        evToNew.filter(e => e.isTarget && e.visibleMatchingLabelCount !== 1),
+        'sampled mutations/frames switching to cached new item show exactly one visible matching label',
+      ).toEqual([])
+
+      // Banner fallback name tag is suppressed when the plain item body visibly shows its own label
+      await expect(newBox.locator('.last-change-banner .lc-header mark.label'), 'banner fallback label is hidden for plain new item').toBeHidden()
+      const newOwnLabel = newBox.locator('.item > .content mark.label')
+      await expect(newOwnLabel, 'plain new item own label is visible under banner').toBeVisible()
+      await expect(newOwnLabel).toHaveAttribute('title', '#pc_new')
+      await expect(newOwnLabel).toHaveText('pc_new')
+      expect(await visibleMatchingLabels(newBox, '#pc_new'), 'exactly one visible #pc_new label (in body)').toEqual({
+        count: 1,
+        inBanner: 0,
+        inBody: 1,
+        texts: ['pc_new'],
+      })
 
       // Verify single #item-{id}, real interactive checkbox + real anchor link, and header controls
       const newAudit = await newBox.evaluate((root, id) => {
@@ -13201,7 +13476,8 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
         const checkbox = item?.querySelector('input[type="checkbox"]') as HTMLInputElement | null
         const link = item?.querySelector('a[href="https://example.test/normal-link"]') as HTMLAnchorElement | null
         const gh = banner?.querySelector('a.lc-github') as HTMLAnchorElement | null
-        const mark = banner?.querySelector('mark.label') as HTMLElement | null
+        const bannerMark = banner?.querySelector('.lc-header mark.label') as HTMLElement | null
+        const itemMark = item?.querySelector('.content mark.label') as HTMLElement | null
         return {
           idCount: ids.length,
           idOnItem: ids[0] === item,
@@ -13212,8 +13488,9 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
           hasMsg: root.querySelectorAll('.lc-message').length,
           hasBody: root.querySelectorAll('.lc-body').length,
           ghHref: gh?.getAttribute('href') ?? null,
-          labelText: mark?.textContent ?? '',
-          labelBg: mark ? getComputedStyle(mark).backgroundColor : '',
+          bannerLabelVisible: bannerMark ? bannerMark.checkVisibility() : false,
+          itemLabelText: itemMark?.textContent ?? '',
+          itemLabelBg: itemMark ? getComputedStyle(itemMark).backgroundColor : '',
         }
       }, newDomId)
       expect(newAudit.idCount, 'element id is not duplicated between banner and normal item').toBe(1)
@@ -13225,8 +13502,9 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
       expect(newAudit.hasMsg).toBe(0)
       expect(newAudit.hasBody).toBe(0)
       expect(newAudit.ghHref).toBe(expectedNewUrl)
-      expect(newAudit.labelText).toBe('pc_new')
-      expect(newAudit.labelBg, 'banner label carries normal green highlight').toBe('rgb(153, 255, 153)')
+      expect(newAudit.bannerLabelVisible, 'banner fallback name tag is hidden when body label is visible').toBe(false)
+      expect(newAudit.itemLabelText).toBe('pc_new')
+      expect(newAudit.itemLabelBg, 'item own label carries normal green highlight').toBe('rgb(153, 255, 153)')
 
       await clipCard(newBox, 'dfc_new_item_dark.png')
       await page.evaluate(() => void window._create('/_invert', { command: true }))
@@ -13239,8 +13517,8 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
         .poll(() => page.evaluate(() => getComputedStyle(document.documentElement).filter), { timeout: 5_000 })
         .toBe('none')
 
-      // Switch new item (#pc_new) BACK to comparison (#pc_diff): zero flash of #pc_diff normal drawing
-      await startWatch(diffDomId)
+      // Switch new item (#pc_new) BACK to comparison (#pc_diff): check sampled mutations/frames
+      await startWatch(diffDomId, '#pc_diff')
       await page.keyboard.press('k')
       await expect(diffBox.locator('.lc-line.lc-added').filter({ hasText: 'new indented step' })).toBeVisible({ timeout: 10_000 })
       const evBackDiff = await stopWatch()
@@ -13258,6 +13536,16 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
         { timeout: 10_000 },
       )
       await expect(boundedBox.locator('.item > .content'), 'bounded item renders normal drawing below header').toBeVisible({ timeout: 5_000 })
+      await expect(boundedBox.locator('.last-change-banner .lc-header mark.label'), 'bounded banner fallback label is hidden for plain item').toBeHidden()
+      const boundedOwnLabel = boundedBox.locator('.item > .content mark.label')
+      await expect(boundedOwnLabel).toBeVisible()
+      await expect(boundedOwnLabel).toHaveAttribute('title', '#pc_bounded')
+      expect(await visibleMatchingLabels(boundedBox, '#pc_bounded'), 'exactly one visible #pc_bounded label (in body)').toEqual({
+        count: 1,
+        inBanner: 0,
+        inBody: 1,
+        texts: ['pc_bounded'],
+      })
 
       // Close on #pc_new leaves the normal .item element untouched (no remount)
       await page.keyboard.press('k')
@@ -13272,10 +13560,10 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
         'closing banner leaves normal item DOM element intact without remounting',
       ).toBe(true)
 
-      // Cold transition: clear #pc_cold from cache by reopening after a text change? Better: turn view on
-      // while gating #pc_cold after turning off & updating? Actually, test ticking the real checkbox on #pc_new!
+      // Ticking the live checkbox on #pc_new transitions banner -> Loading -> diff cleanly
       await page.keyboard.press('h')
       await expect(newBox.locator('.last-change-banner .lc-when')).toHaveText('new item', { timeout: 5_000 })
+      await startWatch(newDomId, '#pc_new')
       await newBox.locator('.item > .content input[type="checkbox"]').click()
       await saved()
       // Ticking the checkbox mutated the item and saved a second copy -> transitions smoothly into diff view!
@@ -13283,12 +13571,20 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
         timeout: 15_000,
       })
       await expect(newBox.locator('.last-change-banner')).toHaveCount(0)
+      await expect(newBox.locator('.lc-header mark.label'), 'diff header shows item name tag').toBeVisible()
+      await expect(newBox.locator('.lc-header mark.label')).toHaveAttribute('title', '#pc_new')
+      await expect(newBox.locator('.lc-header mark.label')).toHaveText('pc_new')
+      const evToDiff = await stopWatch()
+      expect(
+        evToDiff.filter(e => e.isTarget && e.visibleMatchingLabelCount !== 1),
+        'sampled mutations/frames during banner -> diff transition show exactly one visible matching label',
+      ).toEqual([])
 
       // Also verify a cold uncached new item transitions Loading -> new item with zero premature normal flash:
       // close view, rewrite #pc_cold to a fresh single-history state? Instead add #pc_cold2 fresh right now!
       await page.keyboard.press('h')
       await expect(page.locator('.last-change-view')).toHaveCount(0, { timeout: 5_000 })
-      await page.evaluate(() => void window._create('#pc_cold2\n#todo #pc_cold2\n- [ ] cold fresh task'))
+      await page.evaluate(() => void window._create('#pc_cold2\n#todo cold fresh task\n- [ ] cold fresh task'))
       await saved()
       const cold2SavedId = (await savedId(page, '#pc_cold2'))!
       await expect.poll(() => histCount(cold2SavedId), { timeout: 15_000 }).toBe(1)
@@ -13304,12 +13600,15 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
       })
       await page.keyboard.press('h')
       await expect(diffBox.locator('.lc-line.lc-added').filter({ hasText: 'new indented step' })).toBeVisible({ timeout: 5_000 })
-      await startWatch(cold2DomId)
+      await startWatch(cold2DomId, '#pc_cold2')
       // #pc_cold2 was created last so it sits at the top of the main list (k from #pc_diff -> #pc_cold2, or selectAndBlur)
       await page.keyboard.press('k')
       await expect(cold2Box.locator('.lc-message').filter({ hasText: 'Loading last change...' }), 'uncached new item shows Loading while read is pending').toBeVisible({
         timeout: 5_000,
       })
+      await expect(cold2Box.locator('.lc-header mark.label'), 'Loading header shows item name tag while normal item is unmounted').toBeVisible()
+      await expect(cold2Box.locator('.lc-header mark.label')).toHaveAttribute('title', '#pc_cold2')
+      await expect(cold2Box.locator('.lc-header mark.label')).toHaveText('pc_cold2')
       await expect(cold2Box.locator('.item > .content'), 'normal item stays unmounted while read is pending').toHaveCount(0)
       releaseGate()
       gateHistory = null
@@ -13317,17 +13616,272 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
       await expect(cold2Box.locator('.last-change-banner .lc-when'), 'uncached new item settles on new item header').toHaveText('new item', {
         timeout: 10_000,
       })
+      await expect(cold2Box.locator('.last-change-banner .lc-header mark.label'), 'settled banner suppresses fallback label for plain item').toBeHidden()
+      const coldOwnLabel = cold2Box.locator('.item > .content mark.label')
+      await expect(coldOwnLabel).toBeVisible()
+      await expect(coldOwnLabel).toHaveAttribute('title', '#pc_cold2')
+      expect(await visibleMatchingLabels(cold2Box, '#pc_cold2'), 'exactly one visible #pc_cold2 label (in body)').toEqual({
+        count: 1,
+        inBanner: 0,
+        inBody: 1,
+        texts: ['pc_cold2'],
+      })
       await expect(cold2Box.locator('.item > .content input[type="checkbox"]'), 'normal item mounts with live checkbox once settled').toBeVisible({
         timeout: 5_000,
       })
       const evCold = await stopWatch()
       expect(
         evCold.filter(e => e.isTarget && e.hasContent && !e.hasBanner),
-        'cold switch from diff to new item never flashes bare normal drawing',
+        'sampled mutations/frames switching cold diff -> new item show no bare normal drawing',
+      ).toEqual([])
+      expect(
+        evCold.filter(e => e.isTarget && e.visibleMatchingLabelCount !== 1),
+        'sampled mutations/frames during cold Loading -> banner show exactly one visible matching label',
       ).toEqual([])
       expect(evCold.some(e => e.hasLoading), 'cold switch observed Loading frame before settling').toBe(true)
     })
 
+    await test.step('banner keeps visible name tag when body label is hidden, removed, or inside closed details, and follows live toggle', async () => {
+      await page.keyboard.press('h')
+      await expect(page.locator('.last-change-view')).toHaveCount(0, { timeout: 5_000 })
+
+      // 1. Hidden-label new item (`<!--hidden-->` around label -> body mark is display:none)
+      await page.evaluate(() =>
+        void window._create('<!--hidden-->\n#pc_hidden_lbl\n<!--/hidden-->\nVisible hidden-label body'),
+      )
+      await saved()
+      const hiddenSavedId = (await savedId(page, '#pc_hidden_lbl'))!
+      await expect.poll(() => histCount(hiddenSavedId), { timeout: 15_000 }).toBe(1)
+      const hiddenDomId = (await domId('#pc_hidden_lbl'))!
+      const hiddenBox = page.locator(`#super-container-${hiddenDomId}`)
+
+      await selectAndBlur('#pc_hidden_lbl')
+      await expect(hiddenBox.locator('.container.target')).toBeVisible({ timeout: 5_000 })
+      await expect(page.locator('.todoer-bin-buttons > button.history')).toBeVisible({ timeout: 5_000 })
+      await page.keyboard.press('h')
+      await expect(hiddenBox.locator('.last-change-banner .lc-when')).toHaveText('new item', { timeout: 10_000 })
+      await expect(hiddenBox.locator('.item > .content mark.label'), 'body label inside hidden block is hidden').toBeHidden()
+      const hiddenBannerLabel = hiddenBox.locator('.last-change-banner .lc-header mark.label')
+      await expect(hiddenBannerLabel, 'banner keeps visible name tag when body label is hidden').toBeVisible()
+      await expect(hiddenBannerLabel).toHaveAttribute('title', '#pc_hidden_lbl')
+      await expect(hiddenBannerLabel).toHaveText('pc_hidden_lbl')
+      expect(await visibleMatchingLabels(hiddenBox, '#pc_hidden_lbl')).toEqual({
+        count: 1,
+        inBanner: 1,
+        inBody: 0,
+        texts: ['pc_hidden_lbl'],
+      })
+
+      // 2. Removed-label bounded item (`<!--removed-->` around label -> body has zero mark.label, 6 identical copies)
+      await page.evaluate(() =>
+        void window._create('<!--removed-->\n#pc_bounded_rem\n<!--/removed-->\nVisible bounded removed-label body'),
+      )
+      await saved()
+      const remSavedId = (await savedId(page, '#pc_bounded_rem'))!
+      await expect.poll(() => histCount(remSavedId), { timeout: 15_000 }).toBe(1)
+      const remSnap = await db.collection('history').where('user', '==', LAST_CHANGE_PARTC_USER.uid).where('item', '==', remSavedId).get()
+      const remBaseData = remSnap.docs[0].data()
+      const remBaseMs = Date.now() - 10_000
+      for (let i = 1; i <= 5; i++) {
+        await db.collection('history').add({ ...remBaseData, time: remBaseMs - i * 1000, saved_at: new Date(remBaseMs - i * 1000) })
+      }
+      await expect.poll(() => histCount(remSavedId), { timeout: 15_000 }).toBe(6)
+      const remDomId = (await domId('#pc_bounded_rem'))!
+      const remBox = page.locator(`#super-container-${remDomId}`)
+
+      await selectAndBlur('#pc_bounded_rem')
+      await expect(remBox.locator('.container.target')).toBeVisible({ timeout: 5_000 })
+      await expect(remBox.locator('.last-change-banner .lc-when')).toHaveText('no change in recent copies', { timeout: 10_000 })
+      await expect(remBox.locator('.item > .content mark.label'), 'body has no label when removed').toHaveCount(0)
+      const remBannerLabel = remBox.locator('.last-change-banner .lc-header mark.label')
+      await expect(remBannerLabel, 'bounded banner keeps visible name tag when body label is removed').toBeVisible()
+      await expect(remBannerLabel).toHaveAttribute('title', '#pc_bounded_rem')
+      await expect(remBannerLabel).toHaveText('pc_bounded_rem')
+      expect(await visibleMatchingLabels(remBox, '#pc_bounded_rem')).toEqual({
+        count: 1,
+        inBanner: 1,
+        inBody: 0,
+        texts: ['pc_bounded_rem'],
+      })
+
+      // 3. `<details>`-wrapped label new item (label visibility toggles live as `<details>` opens/closes)
+      await page.evaluate(() =>
+        void window._create('<details><summary _clickable>reveal label</summary>\n\n#pc_details_lbl\n</details>\nVisible details body'),
+      )
+      await saved()
+      const detailsSavedId = (await savedId(page, '#pc_details_lbl'))!
+      await expect.poll(() => histCount(detailsSavedId), { timeout: 15_000 }).toBe(1)
+      const detailsDomId = (await domId('#pc_details_lbl'))!
+      const detailsBox = page.locator(`#super-container-${detailsDomId}`)
+
+      await selectAndBlur('#pc_details_lbl')
+      await expect(detailsBox.locator('.container.target')).toBeVisible({ timeout: 5_000 })
+      await expect(detailsBox.locator('.last-change-banner .lc-when')).toHaveText('new item', { timeout: 10_000 })
+      const detailsBannerLabel = detailsBox.locator('.last-change-banner .lc-header mark.label')
+      const detailsBodyLabel = detailsBox.locator('.item > .content mark.label')
+      await expect(detailsBodyLabel, 'body label inside closed details is hidden').toBeHidden()
+      await expect(detailsBannerLabel, 'banner keeps visible name tag while details is closed').toBeVisible()
+      await expect(detailsBannerLabel).toHaveAttribute('title', '#pc_details_lbl')
+      expect(await visibleMatchingLabels(detailsBox, '#pc_details_lbl')).toEqual({
+        count: 1,
+        inBanner: 1,
+        inBody: 0,
+        texts: ['pc_details_lbl'],
+      })
+
+      await detailsBox.locator('.item > .content details > summary').click()
+      await expect(detailsBodyLabel, 'opening details makes body label visible').toBeVisible({ timeout: 5_000 })
+      await expect(detailsBannerLabel, 'opening details suppresses banner fallback label').toBeHidden({ timeout: 5_000 })
+      expect(await visibleMatchingLabels(detailsBox, '#pc_details_lbl')).toEqual({
+        count: 1,
+        inBanner: 0,
+        inBody: 1,
+        texts: ['pc_details_lbl'],
+      })
+
+      await detailsBox.locator('.item > .content details > summary').click()
+      await expect(detailsBodyLabel, 'closing details hides body label again').toBeHidden({ timeout: 5_000 })
+      await expect(detailsBannerLabel, 'closing details restores banner fallback label').toBeVisible({ timeout: 5_000 })
+      expect(await visibleMatchingLabels(detailsBox, '#pc_details_lbl')).toEqual({
+        count: 1,
+        inBanner: 1,
+        inBody: 0,
+        texts: ['pc_details_lbl'],
+      })
+
+      // 4. Off-screen `.column.hidden` (inherited `visibility: hidden; opacity: 0`): running
+      //    `syncBannerLabel()` via a native toggle while the column is hidden must still suppress
+      //    the banner fallback so unhiding the column later never shows the label twice.
+      await detailsBox.evaluate(root => {
+        const col = root.closest('.column') as HTMLElement
+        const det = root.querySelector('.item > .content details') as HTMLDetailsElement
+        col.classList.add('hidden')
+        det.open = true
+      })
+      await expect
+        .poll(() =>
+          detailsBox.evaluate(
+            root => root.querySelector('.last-change-banner .lc-header mark.label')?.classList.contains('lc-label-suppressed') ?? false,
+          ),
+        )
+        .toBe(true)
+      await detailsBox.evaluate(root => {
+        ;(root.closest('.column') as HTMLElement).classList.remove('hidden')
+      })
+      await expect(detailsBodyLabel, 'body label visible after off-screen column returns').toBeVisible({ timeout: 5_000 })
+      await expect(detailsBannerLabel, 'banner fallback stays suppressed after off-screen column returns').toBeHidden({ timeout: 5_000 })
+      expect(await visibleMatchingLabels(detailsBox, '#pc_details_lbl')).toEqual({
+        count: 1,
+        inBanner: 0,
+        inBody: 1,
+        texts: ['pc_details_lbl'],
+      })
+
+      // 5. Item-scoped CSS hiding (`#item mark.label { visibility: hidden }`): body label keeps its
+      //    layout box, so default checkVisibility() returns true, yet the reader sees no body label;
+      //    the banner must keep its fallback name tag visible.
+      await page.evaluate(() =>
+        void window._create('#note\n<style>#item mark.label { visibility: hidden }</style>\nVisible body'),
+      )
+      await saved()
+      const cssVisSavedId = (await savedId(page, '#note'))!
+      await expect.poll(() => histCount(cssVisSavedId), { timeout: 15_000 }).toBe(1)
+      const cssVisDomId = (await domId('#note'))!
+      const cssVisBox = page.locator(`#super-container-${cssVisDomId}`)
+
+      await selectAndBlur('#note')
+      await expect(cssVisBox.locator('.container.target')).toBeVisible({ timeout: 5_000 })
+      await expect(cssVisBox.locator('.last-change-banner .lc-when')).toHaveText('new item', { timeout: 10_000 })
+      const cssBodyLabel = cssVisBox.locator('.item > .content mark.label')
+      await expect(cssBodyLabel, 'CSS-hidden body label remains attached in DOM').toHaveCount(1)
+      expect(
+        await cssBodyLabel.evaluate(el => getComputedStyle(el).visibility),
+        'body label computed visibility is hidden',
+      ).toBe('hidden')
+      const cssBannerLabel = cssVisBox.locator('.last-change-banner .lc-header mark.label')
+      await expect(cssBannerLabel, 'banner keeps visible name tag when item CSS hides body label').toBeVisible()
+      await expect(cssBannerLabel).toHaveAttribute('title', '#note')
+      await expect(cssBannerLabel).toHaveText('note')
+      expect(await visibleMatchingLabels(cssVisBox, '#note')).toEqual({
+        count: 1,
+        inBanner: 1,
+        inBody: 0,
+        texts: ['note'],
+      })
+    })
+
+    await test.step('literal ellipsis parent keeps repeated label text and click handler reltag when sibling and prefix rules compose in Item.svelte', async () => {
+      await page.keyboard.press('h')
+      await expect(page.locator('.last-change-view')).toHaveCount(0, { timeout: 5_000 })
+
+      await page.evaluate(() => void window._create('#…\nLiteral ellipsis parent'))
+      await saved()
+      const ellParentDomId = (await domId('#…'))!
+      const ellParentBox = page.locator(`#super-container-${ellParentDomId}`)
+      await page.evaluate(() => void window._create('#…/X\n#…/x\nLiteral ellipsis repeated label'))
+      await saved()
+      const ellChildSavedId = (await savedId(page, '#…/X'))!
+      const ellChildDomId = (await domId('#…/X'))!
+      const ellChildBox = page.locator(`#super-container-${ellChildDomId}`)
+
+      const readSecondBadge = () =>
+        ellChildBox.evaluate(root => {
+          const marks = [...root.querySelectorAll('.item > .content mark.label')] as HTMLElement[]
+          const second = marks[1]
+          let clickArgs: { tag: string; reltag: string } | null = null
+          const w = window as any
+          const orig = w._handleTagClick
+          w._handleTagClick = (_id: string, tag: string, reltag: string, ev: Event) => {
+            clickArgs = { tag, reltag }
+            ev.preventDefault()
+            ev.stopPropagation()
+          }
+          try {
+            second.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }))
+          } finally {
+            w._handleTagClick = orig
+          }
+          return {
+            count: marks.length,
+            firstText: (marks[0]?.textContent ?? '').trim(),
+            secondText: (second?.textContent ?? '').trim(),
+            secondTitle: second?.getAttribute('title') ?? '',
+            clickArgs,
+          }
+        })
+
+      // Searching `#…`: prefix rule matches and legitimately returns `#…/x`, overriding sibling `#/x`
+      await selectAndBlur('#…')
+      await expect(ellParentBox.locator('.container.target')).toBeVisible({ timeout: 5_000 })
+      const showMore = page.locator('.column:not(.hidden) .toggle.show').first()
+      if (await showMore.isVisible()) await showMore.click()
+      await expect(ellChildBox.locator('.item > .content mark.label')).toHaveCount(2, { timeout: 5_000 })
+      expect(
+        await readSecondBadge(),
+        'prefix match on literal ellipsis parent displays …/x and passes #…/x to click handler',
+      ).toEqual({
+        count: 2,
+        firstText: '…/X',
+        secondText: '…/x',
+        secondTitle: '#…/x',
+        clickArgs: { tag: '#…/x', reltag: '#…/x' },
+      })
+
+      // Selecting by `id:`: no shortening rule matches, so the sibling rule's `#/x` (`x`) stays intact
+      await selectAndBlur(`id:${ellChildSavedId}`)
+      await expect(ellChildBox.locator('.container.target')).toBeVisible({ timeout: 5_000 })
+      await expect(ellChildBox.locator('.item > .content mark.label').nth(1)).toHaveText('x', { timeout: 5_000 })
+      expect(
+        await readSecondBadge(),
+        'without prefix/selected match sibling rule keeps x and passes #/x to click handler',
+      ).toEqual({
+        count: 2,
+        firstText: '…/X',
+        secondText: 'x',
+        secondTitle: '#…/x',
+        clickArgs: { tag: '#…/x', reltag: '#/x' },
+      })
+    })
     expect(errors, 'no console errors or pageerrors in Part C row').toEqual([])
   } finally {
     await context.close()

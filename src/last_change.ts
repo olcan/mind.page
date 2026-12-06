@@ -1,6 +1,7 @@
 // In-place last-change view for MindPage items:
 // - Reads server-ordered `saved_at DESC` history copies (pages 2, 6, 10; at most 18), falling back
-//   to one legacy `time DESC` read (6 copies, always marked approximate with no timestamp shown).
+//   to one legacy `time DESC` read (6 copies, no timestamp shown; marked approximate only when
+//   save order is genuinely ambiguous).
 // - Computes a minimal line diff (Myers with prefix/suffix trimming and bounded fallback), folds
 //   unchanged stretches, caps drawn lines at 2,000, and renders line by line inside one inert HTML
 //   block (pre-scanning code fences across full texts before folding).
@@ -26,6 +27,8 @@ const REPLACEMENT = '\uFFFD'
 export const NEW_ITEM_STATUS = 'new item'
 export const NO_RECENT_CHANGE_STATUS = 'no change in recent copies'
 export const APPROXIMATE_NOTE = 'Save order is uncertain for this comparison.'
+export const UNKNOWN_TIME_LABEL = 'save time unknown'
+export const UNKNOWN_TIME_TITLE = 'The save time of the earlier version is unavailable for this comparison.'
 
 // Exact shape of static/external-link.svg drawn inline with currentColor so the glyph shares
 // the link's blue styling in both dark and inverted light themes without an extra asset fetch.
@@ -82,10 +85,12 @@ export interface RenderLastChangeOptions {
   expandedFolds?: ReadonlySet<number> | readonly number[]
 }
 
+export type FenceLineKind = 'none' | 'fence' | 'code'
+
 export interface PreparedLastChangeDiff {
   lines: DiffLine[]
-  beforeFence: boolean[]
-  afterFence: boolean[]
+  beforeFence: FenceLineKind[]
+  afterFence: FenceLineKind[]
   entries: DiffEntry[]
   foldCount: number
 }
@@ -429,29 +434,35 @@ export function foldDiff(lines: readonly DiffLine[], context = DEFAULT_FOLD_CONT
   return out
 }
 
-export function scanCodeFences(lines: readonly string[]): boolean[] {
-  const flags = new Array<boolean>(lines.length).fill(false)
+function scanCodeFenceKinds(lines: readonly string[]): FenceLineKind[] {
+  const kinds = new Array<FenceLineKind>(lines.length).fill('none')
   let openChar = ''
   let openLen = 0
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
     if (!openChar) {
-      const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
-      if (m && (m[1][0] === '~' || !m[2].includes('`'))) {
+      const m = /^ {0,3}(`{3,}|~{3,})/.exec(line)
+      if (m && (m[1][0] === '~' || !line.includes('`', m[0].length))) {
         openChar = m[1][0]
         openLen = m[1].length
-        flags[i] = true
+        kinds[i] = 'fence'
       }
     } else {
-      flags[i] = true
-      const m = (openChar === '`' ? /^ {0,3}(`{3,})[ \t]*$/ : /^ {0,3}(~{3,})[ \t]*$/).exec(line)
-      if (m && m[1].length >= openLen) {
+      const m = (openChar === '`' ? /^ {0,3}(`{3,})/ : /^ {0,3}(~{3,})/).exec(line)
+      if (m && m[1].length >= openLen && /^[ \t]*$/.test(line.slice(m[0].length))) {
+        kinds[i] = 'fence'
         openChar = ''
         openLen = 0
+      } else {
+        kinds[i] = 'code'
       }
     }
   }
-  return flags
+  return kinds
+}
+
+export function scanCodeFences(lines: readonly string[]): boolean[] {
+  return scanCodeFenceKinds(lines).map(kind => kind !== 'none')
 }
 
 function safeHistoryUrl(url: unknown): string | null {
@@ -473,6 +484,57 @@ function formatStoredAt(millis: number | null | undefined, locale?: string): str
   } catch {
     return new Date(millis).toISOString().slice(0, 16).replace('T', ' ')
   }
+}
+
+// Tag characters mirror `tagRegex` in src/util.js; scanning post-lex inside text tokens adds zero
+// `start(src)` callbacks to Marked so long lines with unclosed brackets or many tags stay linear.
+const TAG_CHAR = '[^#\\s<>&?!,.;:"\'`(){}\\[\\]]'
+const TAG_START_RE = new RegExp(`(^|[\\s(])(#${TAG_CHAR}+)`, 'g')
+const TAG_MID_RE = new RegExp(`([\\s(])(#${TAG_CHAR}+)`, 'g')
+
+function syntaxSpan(text: string): string {
+  return '<span class="lc-syntax">' + grammarRefs(text) + '</span>'
+}
+
+function renderTextWithTags(raw: string, startBoundary: boolean): string {
+  if (!raw.includes('#')) return grammarRefs(decodeEntities(raw))
+  const re = startBoundary ? TAG_START_RE : TAG_MID_RE
+  re.lastIndex = 0
+  let out = ''
+  let at = 0
+  let m: RegExpExecArray | null
+  while ((m = re.exec(raw)) !== null) {
+    const tagStart = m.index + m[1].length
+    const tagEnd = tagStart + m[2].length
+    if (raw[tagEnd] === '#') continue
+    if (tagStart > at) out += grammarRefs(decodeEntities(raw.slice(at, tagStart)))
+    out += syntaxSpan(m[2])
+    at = tagEnd
+  }
+  if (at < raw.length) out += grammarRefs(decodeEntities(raw.slice(at)))
+  return out
+}
+
+function annotateTagBoundaries(tokens: Tokens.Generic[], parentBoundary: boolean): void {
+  let boundary = parentBoundary
+  for (const t of tokens) {
+    if (t.type === 'text' && !t.tokens) {
+      t.lcTagBoundary = boundary
+    } else if (Array.isArray(t.tokens)) {
+      annotateTagBoundaries(t.tokens, t.type === 'link' ? true : boundary)
+    }
+    const raw = String(t.raw ?? '')
+    if (raw.length > 0) {
+      const last = raw[raw.length - 1]
+      boundary = last === '(' || /\s/.test(last)
+    }
+  }
+}
+
+function isHtmlCommentLine(rest: string): boolean {
+  if (!rest.startsWith('<!--')) return false
+  const close = rest.indexOf('-->', 4)
+  return close >= 4 && rest.slice(close + 3).trim() === ''
 }
 
 let inlineMarked: Marked | null = null
@@ -508,14 +570,17 @@ function getInlineMarked(): Marked {
           }
         },
         renderer(token: Tokens.Generic) {
-          return grammarRefs(String(token.text ?? ''))
+          return syntaxSpan(String(token.text ?? ''))
         },
       },
     ],
     renderer: {
       text(token: Tokens.Text | Tokens.Escape) {
         const inner = (token as Tokens.Text).tokens
-        return inner ? this.parser.parseInline(inner) : grammarRefs(decodeEntities(token.text ?? token.raw ?? ''))
+        if (inner) return this.parser.parseInline(inner)
+        const raw = token.text ?? token.raw ?? ''
+        if (token.type !== 'text') return grammarRefs(decodeEntities(raw))
+        return renderTextWithTags(raw, (token as Tokens.Generic).lcTagBoundary !== false)
       },
       strong(token: Tokens.Strong) {
         return '<strong>' + this.parser.parseInline(token.tokens) + '</strong>'
@@ -533,10 +598,17 @@ function getInlineMarked(): Marked {
         return grammarRefs(token.raw ?? token.text ?? '')
       },
       link(token: Tokens.Link) {
+        const raw = token.raw ?? ''
         const href = decodeEntities(token.href ?? '')
         const rawText = decodeEntities(token.text ?? '')
-        if (!token.tokens?.length || rawText === href || token.raw === href) return grammarRefs(href || rawText)
-        return this.parser.parseInline(token.tokens) + ' &#40;' + grammarRefs(href) + '&#41;'
+        if (raw.startsWith('<') && raw.endsWith('>')) {
+          return syntaxSpan(rawText || decodeEntities(raw.slice(1, -1)))
+        }
+        if (!raw.startsWith('[')) {
+          return syntaxSpan(rawText || decodeEntities(raw))
+        }
+        if (!token.tokens?.length) return syntaxSpan(href)
+        return this.parser.parseInline(token.tokens) + ' ' + syntaxSpan('(' + href + ')')
       },
       image(token: Tokens.Image) {
         return '<span class="lc-img">&#91;image&#58; ' + grammarRefs(decodeEntities(token.text || token.href || '')) + '&#93;</span>'
@@ -557,17 +629,27 @@ function renderInertInline(text: string): string {
   macroEnabled = clean.includes('<<') && clean.includes('>>')
   noCloseTokens = new WeakSet<object>()
   try {
-    return getInlineMarked().parseInline(clean) as string
+    const marked = getInlineMarked()
+    const tokens = marked.Lexer.lexInline(clean, marked.defaults) as Tokens.Generic[]
+    if (clean.includes('#')) annotateTagBoundaries(tokens, true)
+    return marked.Parser.parseInline(tokens, marked.defaults)
   } finally {
     macroEnabled = prevEnabled
     noCloseTokens = prevNoClose
   }
 }
 
-export function renderInertLine(line: string, inFence: boolean): { indent: number; html: string } {
+export function renderInertLine(
+  line: string,
+  fence: FenceLineKind | boolean = 'none'
+): { indent: number; html: string } {
   const clean = line.replace(C0_CONTROLS, REPLACEMENT)
-  if (inFence) {
+  const kind: FenceLineKind = typeof fence === 'boolean' ? (fence ? 'code' : 'none') : fence
+  if (kind === 'code') {
     return { indent: 0, html: '<code class="lc-code-line">' + (clean ? grammarRefs(clean) : '&#160;') + '</code>' }
+  }
+  if (kind === 'fence') {
+    return { indent: 0, html: syntaxSpan(clean) }
   }
   let spaces = 0
   let pos = 0
@@ -577,6 +659,7 @@ export function renderInertLine(line: string, inFence: boolean): { indent: numbe
   const indent = Math.min(spaces, MAX_INDENT_SPACES)
   const rest = clean.slice(pos)
   if (!rest) return { indent: 0, html: '<span class="lc-empty">&#160;</span>' }
+  if (isHtmlCommentLine(rest)) return { indent, html: syntaxSpan(rest) }
   if (/^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$/.test(rest)) return { indent, html: '<span class="lc-hr"></span>' }
 
   const heading = /^(#{1,6})\s+(.*)$/.exec(rest)
@@ -601,6 +684,32 @@ export function renderInertLine(line: string, inFence: boolean): { indent: numbe
   return { indent, html: renderInertInline(rest) }
 }
 
+// Shared label shortening rule used by both Item.svelte's tag rendering and the last-change
+// header: shortens a selected label to its contextLabel (matching the released normal-item rule)
+// and a prefix-matching label to its firstTerm, keeping short (2-digit or less) numeric suffixes
+// while collapsing leading /0 chains.
+export function shortenLabelTag(
+  tag: string,
+  options: {
+    contextLabel?: string | null
+    selected?: boolean
+    firstTerm?: string | null
+    fallback?: string
+  } = {}
+): string {
+  const lctag = tag.toLowerCase()
+  const shortened = (base: string) =>
+    '#…' + tag.substring(base.replace(/(?:\/\d\d?)+$/, '').length).replace(/^(?:\/0)+(?=\/)/, '')
+  let reltag = options.fallback ?? tag
+  const contextLabel = options.contextLabel ?? ''
+  if (contextLabel && options.selected) reltag = shortened(contextLabel)
+  const lcFirst = options.firstTerm?.toLowerCase() ?? ''
+  if (lcFirst && lctag.length > lcFirst.length && lctag[lcFirst.length] === '/' && lctag.startsWith(lcFirst)) {
+    reltag = shortened(lcFirst)
+  }
+  return reltag
+}
+
 function displayLabel(raw: string): string {
   return raw.replace(/^#_?\/*(?=[^/])/, '')
 }
@@ -618,6 +727,7 @@ function renderHeader(options: {
   approximate?: boolean
   locale?: string
   label?: LastChangeLabel | null
+  showUnknownTime?: boolean
 }): string {
   const when = options.status || options.approximate ? '' : formatStoredAt(options.storedAt, options.locale)
   const github = safeHistoryUrl(options.historyUrl)
@@ -638,6 +748,10 @@ function renderHeader(options: {
     const fullTitle =
       finiteNum(options.storedAt) !== null ? grammarRefs(new Date(options.storedAt as number).toLocaleString(options.locale)) : ''
     parts.push(`<span class="lc-when"${fullTitle ? ` title="${fullTitle}"` : ''}>since ${grammarRefs(when)}</span>`)
+  } else if (options.showUnknownTime && !options.approximate) {
+    parts.push(
+      `<span class="lc-when lc-when-unknown" title="${grammarRefs(UNKNOWN_TIME_TITLE)}">${grammarRefs(UNKNOWN_TIME_LABEL)}</span>`
+    )
   }
   const actions: string[] = []
   if (github) {
@@ -651,6 +765,9 @@ function renderHeader(options: {
   return `<div class="lc-header">${parts.join('')}</div>${note}`
 }
 
+// Banner header drawn above the item's own normal view (`showNormal: true`): keeps the item's
+// name tag as a fallback so Item.svelte can suppress it only when the mounted body visibly shows
+// a matching label mark.
 export function renderLastChangeHeaderHtml(
   options: { status?: string | null; historyUrl?: string | null; label?: LastChangeLabel | null } = {}
 ): string {
@@ -672,8 +789,8 @@ export function prepareLastChangeDiff(
 ): PreparedLastChangeDiff {
   const beforeLines = splitLines(before)
   const afterLines = splitLines(after)
-  const beforeFence = scanCodeFences(beforeLines)
-  const afterFence = scanCodeFences(afterLines)
+  const beforeFence = scanCodeFenceKinds(beforeLines)
+  const afterFence = scanCodeFenceKinds(afterLines)
   const lines = diffLines(before, after)
   const entries = foldDiff(lines, context)
   let foldCount = 0
@@ -683,15 +800,14 @@ export function prepareLastChangeDiff(
 
 function renderDiffLineHtml(
   line: DiffLine,
-  beforeFence: readonly boolean[],
-  afterFence: readonly boolean[],
+  prepared: PreparedLastChangeDiff,
   extraClass = ''
 ): string {
-  const inFence =
-    line.kind === 'removed'
-      ? line.beforeIndex !== undefined && !!beforeFence[line.beforeIndex]
-      : line.afterIndex !== undefined && !!afterFence[line.afterIndex]
-  const rendered = renderInertLine(line.text, inFence)
+  const isRemoved = line.kind === 'removed'
+  const idx = isRemoved ? line.beforeIndex : line.afterIndex
+  const kinds = isRemoved ? prepared.beforeFence : prepared.afterFence
+  const kind: FenceLineKind = idx !== undefined ? (kinds[idx] ?? 'none') : 'none'
+  const rendered = renderInertLine(line.text, kind)
   const sr =
     line.kind === 'added'
       ? '<span class="lc-sr">Added: </span>'
@@ -742,18 +858,18 @@ export function renderPreparedLastChangeHtml(
       for (let k = entry.start; k < entry.end; k++) {
         if (totalLines > MAX_DRAWN_LINES && drawn >= MAX_DRAWN_LINES) break
         drawn++
-        bodyParts.push(renderDiffLineHtml(prepared.lines[k], prepared.beforeFence, prepared.afterFence, ' lc-unfolded'))
+        bodyParts.push(renderDiffLineHtml(prepared.lines[k], prepared, ' lc-unfolded'))
       }
       continue
     }
     drawn++
-    bodyParts.push(renderDiffLineHtml(entry.line, prepared.beforeFence, prepared.afterFence))
+    bodyParts.push(renderDiffLineHtml(entry.line, prepared))
   }
   if (totalLines > MAX_DRAWN_LINES) {
     const more = totalLines - MAX_DRAWN_LINES
     bodyParts.push(`<div class="lc-fold">${more} more ${more === 1 ? 'line' : 'lines'} not shown</div>`)
   }
-  return `<div class="last-change-view">${renderHeader(options)}<div class="lc-body">${bodyParts.join('')}</div></div>`
+  return `<div class="last-change-view">${renderHeader({ ...options, showUnknownTime: true })}<div class="lc-body">${bodyParts.join('')}</div></div>`
 }
 
 export function renderLastChangeHtml(before: string, after: string, options: RenderLastChangeOptions = {}): string {

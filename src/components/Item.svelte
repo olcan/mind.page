@@ -103,6 +103,7 @@
   import { forgetSelection, inertBlocks, sayExpanded } from '../inert_blocks'
   import { typesetInertMath } from '../inert_math'
   import { itemMarks } from '../item_marks'
+  import { shortenLabelTag } from '../last_change'
   export let editable = true
   export let pushable = false
   export let previewable = false
@@ -230,7 +231,7 @@
   let showDebugString = false
   let debugString
   // NOTE: the debugString also helps get rid of the "unused property" warning
-  $: debugString = `${height} ${time} ${matchingTerms} ${matchingTermsSecondary}`
+  $: debugString = `${height} ${time} ${matchingTerms} ${matchingTermsSecondary} ${contextLabel}`
 
   function onDone(editorText: string, e: KeyboardEvent, cancelled: boolean, run: boolean) {
     if (run && !cancelled) {
@@ -1127,24 +1128,14 @@
             )
               reltag = '#' + tag.substring(grandParentLabel.length)
 
-            // shorten selected label to its context label (i.e. closest existing ancestor name)
-            // always include short (2-digits or less) numeric label suffixes (e.g. .../99/9/9) to help disambiguate,
-            // but collapse the leading run of /0 segments (the main branch of a chain) to the last one: a
-            // chain of continuations reads #…/0 at any depth, a branch keeps its deviation, #…/1/0/0
-            const shortened = (base: string) =>
-              '#…' + tag.substring(base.replace(/(?:\/\d\d?)+$/, '').length).replace(/^(?:\/0)+(?=\/)/, '')
-            if (lctag == label && contextLabel && (matchingTerms.has(lctag) || matchingTermsSecondary.has(lctag)))
-              reltag = shortened(contextLabel)
-
-            // shorten prefix-matching labels, including short numeric suffix (see comment above)
-            if (
-              lctag == label &&
-              label.includes('/') &&
-              label.length > firstTerm.length &&
-              label[firstTerm.length] == '/' &&
-              label.substring(0, firstTerm.length) == firstTerm
-            )
-              reltag = shortened(firstTerm)
+            if (lctag == label) {
+              reltag = shortenLabelTag(tag, {
+                contextLabel,
+                selected: matchingTerms.has(lctag) || matchingTermsSecondary.has(lctag),
+                firstTerm,
+                fallback: reltag,
+              })
+            }
             if (dangling) return `${pfx}<mark${classNames} title="${_.escape(tag)}">${_.escape(raw)}</mark>`
             return (
               `${pfx}<mark${classNames} title="${_.escape(tag)}" onmousedown=` +
@@ -1681,6 +1672,50 @@
     })
   }
 
+  // whether a body `mark.label` is visible within `itemdiv` (leaves shared `isMarkVisible`
+  // untouched so off-screen `.column.hidden` measuring stays intact): compares `visibility`
+  // against `host` (`.container`, shared with the banner) so inherited `.column.hidden` keeps
+  // today's suppression decision while item-scoped CSS (`#item mark.label { visibility: hidden }`)
+  // keeps the banner fallback visible, and checks `opacity: 0` strictly inside `itemdiv`.
+  function isBodyLabelVisible(mark: Element, host: Element, hostVis: string): boolean {
+    if (!isMarkVisible(mark)) return false
+    const markVis = getComputedStyle(mark).visibility
+    if (markVis !== 'visible' && markVis !== hostVis) return false
+    for (let el: Element | null = mark; el && el !== host; el = el.parentElement) {
+      if (parseFloat(getComputedStyle(el).opacity) === 0) return false
+    }
+    return true
+  }
+
+  // suppress the last-change banner's fallback name tag when the mounted item body already shows
+  // a matching visible label mark, and restore it whenever the body's label is absent or hidden
+  // (`<!--hidden-->`, `<!--removed-->`, closed `<details>`, `#template` toggle, item-scoped CSS)
+  function syncBannerLabel() {
+    const labelMark = lastChangeDiv?.querySelector('.lc-header mark.label') as HTMLElement | null
+    if (!labelMark) return
+    if (!lastChangeShowNormal || !itemdiv?.parentElement) {
+      labelMark.classList.remove('lc-label-suppressed')
+      return
+    }
+    const want = (labelMark.getAttribute('title') || labelText || label || '').toLowerCase()
+    let shown = false
+    if (want) {
+      const host = itemdiv.parentElement
+      const hostVis = getComputedStyle(host).visibility
+      itemdiv.querySelectorAll('mark.label:not(.deps-and-dependents *)').forEach(mark => {
+        if (!shown && (mark.getAttribute('title') ?? '').toLowerCase() === want && isBodyLabelVisible(mark, host, hostVis)) {
+          shown = true
+        }
+      })
+    }
+    labelMark.classList.toggle('lc-label-suppressed', shown)
+  }
+
+  function handleItemToggle() {
+    syncRepeatedChildTags()
+    syncBannerLabel()
+  }
+
   // light or unlight drawn `mark.child-tag` marks for the active path from root without running
   // the full afterUpdate pass (which wraps custom link onclick handlers and sets up DOM controls)
   function syncChildHighlights() {
@@ -2108,14 +2143,26 @@
       }
       const labelMark = lastChangeDiv.querySelector('.lc-header mark.label') as HTMLElement | null
       if (labelMark) {
-        const lc = (labelMark.getAttribute('title') ?? label ?? '').toLowerCase()
-        const primarySet = new Set<string>(String(matchingTerms ?? '').split(' ').filter(Boolean))
+        const rawLabel = labelMark.getAttribute('title') || labelText || label || ''
+        const lc = rawLabel.toLowerCase()
+        const primaryList = String(matchingTerms ?? '').split(' ').filter(Boolean)
+        const primarySet = new Set<string>(primaryList)
         const secondarySet = new Set<string>(String(matchingTermsSecondary ?? '').split(' ').filter(Boolean))
         const selected = !!lc && primarySet.has(lc)
         const secondarySelected = !!lc && !selected && secondarySet.has(lc)
         labelMark.classList.toggle('unique', !!labelUnique)
         labelMark.classList.toggle('selected', selected)
         labelMark.classList.toggle('secondary-selected', secondarySelected)
+        if (rawLabel) {
+          const nextText = renderTag(
+            shortenLabelTag(rawLabel, {
+              contextLabel,
+              selected: selected || secondarySelected,
+              firstTerm: primaryList[0] ?? '',
+            })
+          )
+          if (labelMark.textContent !== nextText) labelMark.textContent = nextText
+        }
       }
       lastChangeDiv.querySelectorAll('button.lc-fold[data-lc-fold]').forEach(el => {
         const btn = el as HTMLButtonElement
@@ -2150,6 +2197,7 @@
 
     // itemdiv or its parent can be null, e.g. if we are editing or showing last change, and if so we immediately adopt any cached elements
     if (!itemdiv?.parentElement) {
+      syncBannerLabel()
       window['_elem_cache'][id]?.forEach(adoptCachedElem)
       return
     }
@@ -2218,6 +2266,7 @@
       // DOM elements): only re-check repeated marks when selection flipped or inert frames populated,
       // and only toggle drawn highlight classes when childHighlightKey changed
       if (turned || framesPopulated) syncRepeatedChildTags()
+      syncBannerLabel()
       if (childHighlightKey != (itemdiv.firstElementChild.getAttribute('_childHighlight') ?? '')) {
         itemdiv.firstElementChild.setAttribute('_childHighlight', childHighlightKey)
         syncChildHighlights()
@@ -2244,7 +2293,7 @@
       mark.classList.toggle('selected', selected)
       mark.classList.toggle('secondary-selected', secondary_selected)
     })
-    syncRepeatedChildTags()
+    handleItemToggle()
     syncChildHighlights()
 
     // highlight matching terms in item text
@@ -2312,7 +2361,7 @@
         // also note shortening of label can be based on contextLabel or a prefix matching term (see toHTML)
         let collapsed_prefix
         const rendered = (itemdiv.querySelector('mark.label') as HTMLElement)?.innerText
-        if (rendered.startsWith('…')) {
+        if (rendered?.startsWith('…')) {
           collapsed_prefix = label.substring(0, label.length - rendered.length + 1)
           terms = _.uniq([...terms, ...terms.map(term => term.replace(collapsed_prefix, '#…')), '#…'])
         }
@@ -2820,7 +2869,7 @@
   // registry by the PASSED item's id
   const itemHooks = {
     resize: (trigger: string) => {
-      if (trigger == 'toggle') syncRepeatedChildTags()
+      if (trigger == 'toggle') handleItemToggle()
       onResized(id, container, trigger)
     },
     render_images: (elems: NodeListOf<Element>) => renderImages(id, elems),
@@ -3063,7 +3112,7 @@
       {#if !lastChangeHtml || lastChangeShowNormal}
         <!-- NOTE: id for .item can be used to style specific items using #$id selector -->
         <!-- capturing `toggle` listener (native `toggle` does not bubble) re-syncs drawn child tags when a `<details>` inside the item opens or closes -->
-        <div id={'item-' + id} class="item {styleDepsString}" bind:this={itemdiv} class:saving class:headerMinimal class:fixed on:toggle|capture={syncRepeatedChildTags}>
+        <div id={'item-' + id} class="item {styleDepsString}" bind:this={itemdiv} class:saving class:headerMinimal class:fixed on:toggle|capture={handleItemToggle}>
           <!-- NOTE: arguments to toHTML (e.g. deephash) determine dependencies for (re)rendering -->
           {@html toHTML(
             text || placeholder,
@@ -4666,12 +4715,18 @@
     margin-right: 6px;
     cursor: default;
   }
+  .last-change-item :global(.lc-header mark.label.lc-label-suppressed) {
+    display: none;
+  }
   .last-change-item :global(.lc-title) {
     color: #ddd;
     font-weight: 600;
   }
   .last-change-item :global(.lc-when) {
     color: #999;
+  }
+  .last-change-item :global(.lc-when-unknown) {
+    color: #959595;
   }
   .last-change-item :global(.lc-actions) {
     display: inline-flex;
@@ -4888,6 +4943,12 @@
     white-space: pre-wrap;
     background: rgba(255, 255, 255, 0.04);
     padding: 0 6px;
+  }
+  .last-change-item :global(.lc-syntax) {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.85em;
+    opacity: 0.85;
+    white-space: pre-wrap;
   }
   .last-change-item :global(.lc-img) {
     color: #999;

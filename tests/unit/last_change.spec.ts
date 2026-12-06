@@ -14,6 +14,8 @@ import {
   type LastChangeView,
   type PreviousCopy,
 } from '../../src/last_change.js'
+// @ts-expect-error src/util.js is plain js without a declaration file
+import { renderTag } from '../../src/util.js'
 
 const decodeNumericRefs = (html: string) =>
   html.replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)))
@@ -564,8 +566,13 @@ test('header wording: since <time> for stamped copy, fixed approximate note with
   expect(approx).toContain('Save order is uncertain for this comparison.')
 
   // Stamped copy whose saved_at cannot be decoded omits the date instead of substituting item time
+  // and shows the dim unknown-time phrase with its explanatory title
   const undecodable = renderLastChangeHtml('a', 'b', { storedAt: null, approximate: false, locale: 'en-US' })
-  expect(undecodable).not.toContain('lc-when')
+  expect(undecodable).toContain('class="lc-when lc-when-unknown"')
+  expect(decodeNumericRefs(undecodable)).toContain(lc.UNKNOWN_TIME_LABEL)
+  expect(lc.UNKNOWN_TIME_TITLE).toBe('The save time of the earlier version is unavailable for this comparison.')
+  expect(decodeNumericRefs(undecodable)).toContain(`title="${lc.UNKNOWN_TIME_TITLE}"`)
+  expect(decodeNumericRefs(stripTags(undecodable))).not.toContain('since ')
   expect(undecodable).not.toContain('lc-uncertain')
 
   const badLink = renderLastChangeHtml('a', 'b', { historyUrl: 'javascript:alert(1)' })
@@ -1308,8 +1315,10 @@ test('no earlier version: findPreviousCopy and controller distinguish new item (
   })
 
   expect(ctrl.show('n1', { history_url: 'https://github.com/o/r/commits/master/items/sn1.md' })).toBe(true)
-  // While loading, showNormal is false so normal item does not flash before lookup settles
+  // While loading, showNormal is false so normal item does not flash before lookup settles,
+  // and the loading header keeps the item's name tag
   expect(ctrl.current()!.showNormal).toBe(false)
+  expect(ctrl.current()!.html).toContain('<mark class="label unique selected"')
   await expect.poll(() => ctrl.current()!.showNormal).toBe(true)
   const newView = ctrl.current()!
   expect(decodeNumericRefs(stripTags(newView.html))).toContain(lc.NEW_ITEM_STATUS)
@@ -1334,10 +1343,12 @@ test('no earlier version: findPreviousCopy and controller distinguish new item (
   expect(ctrl.current()!.html).toContain('new item')
 
   // When a `new item`'s text changes (locally or remotely), showNormal drops synchronously to false
-  // before the fresh read finishes so the changed text never mounts into the live normal item
+  // before the fresh read finishes so the changed text never mounts into the live normal item,
+  // and the Loading header restores the item's name tag
   items.get('n1')!.text = '#n1\nremote changed'
   ctrl.onItemText('n1', '#n1\nremote changed', true)
   expect(ctrl.current()!.showNormal).toBe(false)
+  expect(ctrl.current()!.html).toContain('<mark class="label unique selected"')
   expect(decodeNumericRefs(ctrl.current()!.html)).toContain('Loading last change...')
 
   // Error still replaces item drawing with showNormal: false and .lc-error message
@@ -1792,8 +1803,615 @@ test('macro inline rule stays linear on a line of consecutive closed macros (100
   const m100k = measure(20_000)
   const m200k = measure(40_000)
   const m400k = measure(80_000)
-  expect(m100k.out.html.length).toBe(420_000)
-  expect(m400k.out.html.length).toBe(1_680_000)
+  expect(m100k.out.html.length).toBe(1_040_000)
+  expect(m400k.out.html.length).toBe(4_160_000)
   expect(m400k.ms, `400k closed macros took ${m400k.ms.toFixed(1)}ms (100k=${m100k.ms.toFixed(1)}ms, 200k=${m200k.ms.toFixed(1)}ms)`).toBeLessThan(200)
   expect(m400k.ms / Math.max(m100k.ms, 1), '4x closed macros stays near linear').toBeLessThan(8)
+})
+
+test('shared shortenLabelTag matches released normal-item rule across nested, macro-context, numeric, and plain labels', () => {
+  expect(typeof lc.shortenLabelTag, 'shared shortenLabelTag helper is exported').toBe('function')
+  const cases: Array<{
+    name: string
+    tag: string
+    options: { contextLabel?: string | null; selected?: boolean; firstTerm?: string | null; fallback?: string }
+    expectedShort: string
+    expectedShown: string
+  }> = [
+    {
+      name: 'selected nested label',
+      tag: '#Project/Sub/Task',
+      options: { contextLabel: '#project/sub', selected: true },
+      expectedShort: '#…/Task',
+      expectedShown: '…/Task',
+    },
+    {
+      name: 'unselected nested label keeps full name when no prefix matches',
+      tag: '#Project/Sub/Task',
+      options: { contextLabel: '#project/sub', selected: false },
+      expectedShort: '#Project/Sub/Task',
+      expectedShown: 'Project/Sub/Task',
+    },
+    {
+      name: 'prefix-matching label shortens to firstTerm even when unselected',
+      tag: '#Project/Sub/Task',
+      options: { firstTerm: '#project', selected: false },
+      expectedShort: '#…/Sub/Task',
+      expectedShown: '…/Sub/Task',
+    },
+    {
+      name: 'non-segment prefix does not shorten',
+      tag: '#Project/Sub',
+      options: { firstTerm: '#pro', selected: false },
+      expectedShort: '#Project/Sub',
+      expectedShown: 'Project/Sub',
+    },
+    {
+      name: 'selected label with non-prefix contextLabel keeps released rule (macro-expanded context)',
+      tag: '#raw/item',
+      options: { contextLabel: '#foo', selected: true, firstTerm: '#foo' },
+      expectedShort: '#…/item',
+      expectedShown: '…/item',
+    },
+    {
+      name: 'numeric continuation collapses leading /0 run to one /0',
+      tag: '#Chat/Topic/0/0/0',
+      options: { contextLabel: '#chat/topic/0/0', selected: true },
+      expectedShort: '#…/0',
+      expectedShown: '…/0',
+    },
+    {
+      name: 'numeric branch keeps deviation and trailing /0 segments',
+      tag: '#Chat/Topic/0/1/0/0',
+      options: { contextLabel: '#chat/topic/0/1/0', selected: true },
+      expectedShort: '#…/1/0/0',
+      expectedShown: '…/1/0/0',
+    },
+    {
+      name: 'short 2-digit numeric suffix is kept in shortened form',
+      tag: '#Chat/Topic/99/9',
+      options: { contextLabel: '#chat/topic/99', selected: true },
+      expectedShort: '#…/99/9',
+      expectedShown: '…/99/9',
+    },
+    {
+      name: '3-digit numeric segment is not stripped as short suffix',
+      tag: '#Chat/Topic/123/4',
+      options: { contextLabel: '#chat/topic/123', selected: true },
+      expectedShort: '#…/4',
+      expectedShown: '…/4',
+    },
+    {
+      name: 'prefix-matching numeric continuation uses same rule',
+      tag: '#Chat/Topic/0/0',
+      options: { firstTerm: '#chat/topic/0', selected: false },
+      expectedShort: '#…/0',
+      expectedShown: '…/0',
+    },
+    {
+      name: 'plain label stays unshortened',
+      tag: '#Plain',
+      options: { firstTerm: '#plain', selected: true },
+      expectedShort: '#Plain',
+      expectedShown: 'Plain',
+    },
+    {
+      name: 'literal ellipsis parent overrides sibling fallback when prefix matches even though result equals raw tag',
+      tag: '#…/x',
+      options: { contextLabel: '#…', selected: false, firstTerm: '#…', fallback: '#/x' },
+      expectedShort: '#…/x',
+      expectedShown: '…/x',
+    },
+    {
+      name: 'literal ellipsis parent preserves sibling fallback when no shortening rule matches',
+      tag: '#…/x',
+      options: { contextLabel: '#…', selected: false, firstTerm: '', fallback: '#/x' },
+      expectedShort: '#/x',
+      expectedShown: 'x',
+    },
+  ]
+
+  for (const c of cases) {
+    const short = lc.shortenLabelTag(c.tag, c.options)
+    expect(short, `${c.name}: shortenLabelTag`).toBe(c.expectedShort)
+    expect(renderTag(short), `${c.name}: renderTag`).toBe(c.expectedShown)
+  }
+
+  // Header HTML emits the full display name and title; Item.svelte applies live shortening from props
+  const extractHeaderMark = (html: string) => {
+    const m = /<mark class="([^"]+)" title="([^"]*)">([^<]*)<\/mark>/.exec(html)
+    expect(m, 'header mark present').not.toBeNull()
+    return {
+      classes: m![1].split(' '),
+      title: decodeNumericRefs(m![2]),
+      text: decodeNumericRefs(m![3]),
+    }
+  }
+  const primary = extractHeaderMark(
+    renderLastChangeHtml('old', 'new', { label: { text: '#Project/Sub/Task', unique: true, selected: 'primary' } })
+  )
+  expect(primary).toEqual({
+    classes: ['label', 'unique', 'selected'],
+    title: '#Project/Sub/Task',
+    text: 'Project/Sub/Task',
+  })
+  const secondary = extractHeaderMark(
+    renderLastChangeHtml('old', 'new', { label: { text: '#Project/Sub/Task', unique: false, selected: 'secondary' } })
+  )
+  expect(secondary).toEqual({
+    classes: ['label', 'secondary-selected'],
+    title: '#Project/Sub/Task',
+    text: 'Project/Sub/Task',
+  })
+})
+test('unknown save time phrase shows only for a diff without status, uncertainty note, or stored time', async () => {
+  const noTime = renderLastChangeHtml('old', 'new', { storedAt: null, approximate: false })
+  expect(noTime).toContain('class="lc-when lc-when-unknown"')
+  expect(lc.UNKNOWN_TIME_TITLE).toBe('The save time of the earlier version is unavailable for this comparison.')
+  expect(decodeNumericRefs(noTime)).toContain(`title="${lc.UNKNOWN_TIME_TITLE}">${lc.UNKNOWN_TIME_LABEL}</span>`)
+  expect(decodeNumericRefs(stripTags(noTime))).not.toContain('since ')
+  expect(noTime).not.toContain('lc-uncertain')
+
+  const omittedTime = renderLastChangeHtml('old', 'new')
+  expect(omittedTime).toContain('lc-when-unknown')
+  expect(decodeNumericRefs(omittedTime)).toContain(lc.UNKNOWN_TIME_LABEL)
+
+  const nanTime = renderLastChangeHtml('old', 'new', { storedAt: Number.NaN, approximate: false })
+  expect(nanTime).toContain('lc-when-unknown')
+
+  // Never shown when storedAt is present
+  const withTime = renderLastChangeHtml('old', 'new', {
+    storedAt: Date.UTC(2026, 11, 5, 19, 0, 0),
+    approximate: false,
+    locale: 'en-US',
+  })
+  expect(withTime).not.toContain('lc-when-unknown')
+  expect(decodeNumericRefs(withTime)).not.toContain(lc.UNKNOWN_TIME_LABEL)
+  expect(decodeNumericRefs(stripTags(withTime))).toContain('since ')
+
+  // Never shown when approximate (uncertain note) is set
+  const approx = renderLastChangeHtml('old', 'new', { storedAt: null, approximate: true })
+  expect(approx).not.toContain('lc-when')
+  expect(decodeNumericRefs(approx)).not.toContain(lc.UNKNOWN_TIME_LABEL)
+  expect(approx).toContain(APPROXIMATE_NOTE)
+
+  // Never shown when a status is set
+  for (const status of [lc.NEW_ITEM_STATUS, lc.NO_RECENT_CHANGE_STATUS]) {
+    const banner = lc.renderLastChangeHeaderHtml({ status })
+    expect(banner).not.toContain('lc-when-unknown')
+    expect(decodeNumericRefs(banner)).not.toContain(lc.UNKNOWN_TIME_LABEL)
+    expect(banner).toContain(`class="lc-when">${status}</span>`)
+  }
+  const diffWithStatus = renderLastChangeHtml('old', 'new', { status: lc.NEW_ITEM_STATUS, storedAt: null })
+  expect(diffWithStatus).not.toContain('lc-when-unknown')
+  expect(decodeNumericRefs(diffWithStatus)).not.toContain(lc.UNKNOWN_TIME_LABEL)
+
+  // Never shown on bare header, loading frame, or error frame
+  expect(lc.renderLastChangeHeaderHtml({})).not.toContain('lc-when')
+  expect(renderLastChangeMessageHtml('Loading last change...')).not.toContain('lc-when')
+  expect(renderLastChangeMessageHtml('Could not load last change.', { isError: true })).not.toContain('lc-when')
+
+  // End-to-end through controller for a certain legacy copy without saved_at
+  const published: Array<LastChangeView | null> = []
+  const ctrl = createLastChangeController({
+    canShow: () => true,
+    resolveItem: id => (id === 'i1' ? { id: 'i1', savedId: 's1', text: 'after' } : null),
+    findPrevious: async () => ({ text: 'before', storedAt: null, approximate: false }),
+    onChange: v => published.push(v),
+  })
+  expect(ctrl.show('i1')).toBe(true)
+  expect(published[0]!.html).not.toContain('lc-when')
+  await expect.poll(() => published.length).toBe(2)
+  expect(ctrl.current()!.html).toContain('lc-when-unknown')
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain(lc.UNKNOWN_TIME_LABEL)
+})
+
+test('markup tokens get the single lc-syntax class and stay strictly inert while prose, link text, and code keep their roles', () => {
+  const syntaxTokens = (html: string) =>
+    [...html.matchAll(/<span class="lc-syntax">([\s\S]*?)<\/span>/g)].map(m => decodeNumericRefs(m[1]))
+  const assertInert = (html: string) => {
+    expect(html).not.toContain('<a ')
+    expect(html).not.toContain('<mark')
+    expect(html).not.toContain('<img')
+    expect(html).not.toContain('<script')
+    expect(html).not.toMatch(/\son[a-z]+\s*=/i)
+    expect(html).not.toContain('tag-link')
+    expect(html).not.toContain('command-link')
+    expect(html).not.toContain('data-tag')
+  }
+
+  // Tags: plain, nested, hidden, relative, parenthesized, and inside formatting; non-boundary stays plain
+  const tags = renderInertLine('See #name, #a/b/c, (#_hidden), #_a/b, #/child and **#bold_tag**.', false)
+  assertInert(tags.html)
+  expect(syntaxTokens(tags.html)).toEqual(['#name', '#a/b/c', '#_hidden', '#_a/b', '#/child', '#bold_tag'])
+  expect(decodeNumericRefs(stripTags(tags.html))).toBe('See #name, #a/b/c, (#_hidden), #_a/b, #/child and #bold_tag.')
+  expect(tags.html).toContain('<strong><span class="lc-syntax">')
+
+  const nonTags = renderInertLine('foo#bar #a#b ##nope `#in_code` `code`#after <b>#after</b> \\#esc &#35;ent', false)
+  assertInert(nonTags.html)
+  expect(syntaxTokens(nonTags.html)).toEqual([])
+  expect(decodeNumericRefs(nonTags.html)).toContain('<code class="lc-code">#in_code</code>')
+
+  // Links: identify form before decoding; explicit labels stay prose with syntax-styled parenthesized
+  // destination, while bare and angle addresses render once as written.
+  const linkCases: Array<{
+    name: string
+    input: string
+    visible: string
+    syntax: string[]
+  }> = [
+    {
+      name: 'explicit markdown link with formatting',
+      input: 'Read [the **docs**](https://example.test/a?x=1) and [item](#target/sub).',
+      visible: 'Read the docs (https://example.test/a?x=1) and item (#target/sub).',
+      syntax: ['(https://example.test/a?x=1)', '(#target/sub)'],
+    },
+    {
+      name: 'explicit email link preserves authored label as prose',
+      input: 'Mail [sam@example.org](mailto:sam@example.org) today.',
+      visible: 'Mail sam@example.org (mailto:sam@example.org) today.',
+      syntax: ['(mailto:sam@example.org)'],
+    },
+    {
+      name: 'explicit link whose label matches destination keeps explicit form',
+      input: 'Open [https://example.org](https://example.org) now.',
+      visible: 'Open https://example.org (https://example.org) now.',
+      syntax: ['(https://example.org)'],
+    },
+    {
+      name: 'explicit link with entities in label and destination',
+      input: '[a &amp; b](https://example.org?x=1&amp;y=2)',
+      visible: 'a & b (https://example.org?x=1&y=2)',
+      syntax: ['(https://example.org?x=1&y=2)'],
+    },
+    {
+      name: 'empty explicit label shows destination once',
+      input: '[](https://example.org/empty)',
+      visible: 'https://example.org/empty',
+      syntax: ['https://example.org/empty'],
+    },
+    {
+      name: 'angle email autolink adds no mailto prefix',
+      input: 'Ping <sam@example.org>.',
+      visible: 'Ping sam@example.org.',
+      syntax: ['sam@example.org'],
+    },
+    {
+      name: 'angle mailto autolink keeps authored mailto',
+      input: 'Ping <mailto:sam@example.org>.',
+      visible: 'Ping mailto:sam@example.org.',
+      syntax: ['mailto:sam@example.org'],
+    },
+    {
+      name: 'angle URL autolink with escaped ampersand renders once',
+      input: 'See <https://example.org/a?x=1&amp;y=2>.',
+      visible: 'See https://example.org/a?x=1&y=2.',
+      syntax: ['https://example.org/a?x=1&y=2'],
+    },
+    {
+      name: 'bare www address with escaped ampersand adds no inferred http destination',
+      input: 'Visit www.example.org?a=1&amp;b=2 now.',
+      visible: 'Visit www.example.org?a=1&b=2 now.',
+      syntax: ['www.example.org?a=1&b=2'],
+    },
+    {
+      name: 'bare https, http, www, and email addresses render once',
+      input: 'Try https://example.test/p#frag or http://localhost:3000/x or www.example.test/y or sam@example.org.',
+      visible: 'Try https://example.test/p#frag or http://localhost:3000/x or www.example.test/y or sam@example.org.',
+      syntax: ['https://example.test/p#frag', 'http://localhost:3000/x', 'www.example.test/y', 'sam@example.org'],
+    },
+  ]
+  for (const c of linkCases) {
+    const out = renderInertLine(c.input, false)
+    assertInert(out.html)
+    expect(decodeNumericRefs(stripTags(out.html)), `${c.name}: complete visible text`).toBe(c.visible)
+    expect(syntaxTokens(out.html), `${c.name}: lc-syntax substrings`).toEqual(c.syntax)
+  }
+  expect(renderInertLine('Read [the **docs**](https://example.test/a?x=1).', false).html).toContain(
+    'Read the <strong>docs</strong> <span class="lc-syntax">'
+  )
+
+  // Fence classification comes strictly from full-text pre-scan (one classification):
+  // - real delimiters (0..3 spaces) get 'fence' with literal leading whitespace and indent 0
+  // - interior lines get 'code' (lc-code-line)
+  // - 4-space lines are NOT fences and leave following lines as prose
+  const fenceOpen = renderInertLine('```ts', 'fence')
+  const fenceBare = renderInertLine('```', 'fence')
+  const fenceTilde = renderInertLine('  ~~~py', 'fence')
+  const fourSpaceNotFence = renderInertLine('    ~~~js', 'none')
+  const inlineTriple = renderInertLine('```inline```', false)
+  expect(fenceOpen.indent).toBe(0)
+  expect(syntaxTokens(fenceOpen.html)).toEqual(['```ts'])
+  expect(syntaxTokens(fenceBare.html)).toEqual(['```'])
+  expect(fenceTilde.indent).toBe(0)
+  expect(syntaxTokens(fenceTilde.html)).toEqual(['  ~~~py'])
+  expect(fourSpaceNotFence.indent).toBe(4)
+  expect(syntaxTokens(fourSpaceNotFence.html)).toEqual([])
+  expect(syntaxTokens(inlineTriple.html)).toEqual([])
+  expect(inlineTriple.html).toContain('<code class="lc-code">inline</code>')
+
+  const fenceDiff = renderLastChangeHtml(
+    ['```js', 'const a = 1', '<!-- not a comment line inside code -->', '```', '~~~', '```', '~~~'].join('\n'),
+    ['```js', 'const a = 2', '<!-- not a comment line inside code -->', '```', '~~~', '```', '~~~'].join('\n'),
+    { context: 5 }
+  )
+  assertInert(fenceDiff)
+  expect(syntaxTokens(fenceDiff)).toEqual(['```js', '```', '~~~', '~~~'])
+  expect(fenceDiff).toContain('<code class="lc-code-line">const a &#61; 2</code>')
+  expect(fenceDiff).toContain('<code class="lc-code-line">&#96;&#96;&#96;</code>')
+
+
+
+  // HTML comment lines get lc-syntax without nesting; mixed prose/inline HTML does not
+  const hiddenStart = renderInertLine('<!--hidden-->', false)
+  const indentedComment = renderInertLine('  <!-- note with #tag and <<m>> -->  ', false)
+  expect(syntaxTokens(hiddenStart.html)).toEqual(['<!--hidden-->'])
+  expect(indentedComment.indent).toBe(2)
+  expect(syntaxTokens(indentedComment.html)).toEqual(['<!-- note with #tag and <<m>> -->  '])
+  expect(indentedComment.html.match(/lc-syntax/g)?.length).toBe(1)
+
+  const mixedComment = renderInertLine('<!-- a --> prose <!-- b -->', false)
+  expect(syntaxTokens(mixedComment.html)).toEqual([])
+  const overlapComment = renderInertLine('<!-->', false)
+  expect(syntaxTokens(overlapComment.html)).toEqual([])
+
+  // Macros and escaped macros get lc-syntax without nesting or lc-html/lc-code
+  const macros = renderInertLine('Run <<user>> and \\<<agent(`vault`)>> and <<#tag>> ok', false)
+  assertInert(macros.html)
+  expect(syntaxTokens(macros.html)).toEqual(['<<user>>', '<<agent(`vault`)>>', '<<#tag>>'])
+  expect(macros.html).not.toContain('lc-html')
+  expect(macros.html).not.toContain('lc-code')
+
+  // Hostile markup tokens stay strictly inert
+  const hostile = renderLastChangeHtml(
+    ['#t<script>1</script>', '<!-- <img src=x onerror=1> -->', '```<script>2</script>', '```'].join('\n'),
+    ['[bad](javascript:alert(1))', '\\<<alert(2)>>', '<<alert(3)>>', '#_x"onclick="alert(4)'].join('\n')
+  )
+  assertInert(hostile)
+  expect(syntaxTokens(hostile)).toEqual([
+    '#t',
+    '<!-- <img src=x onerror=1> -->',
+    '```<script>2</script>',
+    '```',
+    '(javascript:alert(1))',
+    '<<alert(2)>>',
+    '<<alert(3)>>',
+    '#_x',
+  ])
+})
+
+test('fence classification uses pre-scanned kind, keeps 4-space lines as prose, and preserves delimiter whitespace', () => {
+  const syntaxTokens = (html: string) =>
+    [...html.matchAll(/<span class="lc-syntax">([\s\S]*?)<\/span>/g)].map(m => decodeNumericRefs(m[1]))
+
+  // Four leading spaces before ~~~js is NOT a fence: no lc-syntax, next line stays prose
+  const fourSpacePrepared = lc.prepareLastChangeDiff(
+    ['    ~~~js', '**before**', '    ~~~'].join('\n'),
+    ['    ~~~js', '**after**', '    ~~~'].join('\n'),
+    5
+  )
+  expect(fourSpacePrepared.beforeFence).toEqual(['none', 'none', 'none'])
+  expect(fourSpacePrepared.afterFence).toEqual(['none', 'none', 'none'])
+  const fourSpaceHtml = renderLastChangeHtml(
+    ['    ~~~js', '**before**', '    ~~~'].join('\n'),
+    ['    ~~~js', '**after**', '    ~~~'].join('\n'),
+    { context: 5 }
+  )
+  expect(syntaxTokens(fourSpaceHtml)).toEqual([])
+  expect(fourSpaceHtml).not.toContain('lc-code-line')
+  expect(fourSpaceHtml).toContain('<strong>after</strong>')
+
+  // Real delimiter changing from 2 to 3 leading spaces preserves its exact whitespace in both rows
+  const indentChangePrepared = lc.prepareLastChangeDiff(
+    ['  ~~~js', 'const x = 1', '  ~~~'].join('\n'),
+    ['   ~~~js', 'const x = 1', '   ~~~'].join('\n'),
+    5
+  )
+  expect(indentChangePrepared.beforeFence).toEqual(['fence', 'code', 'fence'])
+  expect(indentChangePrepared.afterFence).toEqual(['fence', 'code', 'fence'])
+  const indentChangeHtml = renderLastChangeHtml(
+    ['  ~~~js', 'const x = 1', '  ~~~'].join('\n'),
+    ['   ~~~js', 'const x = 1', '   ~~~'].join('\n'),
+    { context: 5 }
+  )
+  expect(syntaxTokens(indentChangeHtml)).toEqual(['  ~~~js', '   ~~~js', '  ~~~', '   ~~~'])
+  expect(indentChangeHtml).toContain(
+    '<div class="lc-line lc-removed" style="--lc-indent:0"><span class="lc-sr">Removed: </span><span class="lc-text"><span class="lc-syntax">  &#126;&#126;&#126;js</span></span></div>'
+  )
+  expect(indentChangeHtml).toContain(
+    '<div class="lc-line lc-added" style="--lc-indent:0"><span class="lc-sr">Added: </span><span class="lc-text"><span class="lc-syntax">   &#126;&#126;&#126;js</span></span></div>'
+  )
+})
+
+test('markup inline rules stay linear on long lines of tags, unclosed brackets, links, comments, and fences (10k, 30k, 100k)', () => {
+  renderInertLine('#tag [a](https://x.test) <<m>> <!-- c -->', false)
+  const measure = (line: string) => {
+    const t0 = performance.now()
+    const out = renderInertLine(line, false)
+    return { ms: performance.now() - t0, out }
+  }
+
+  const checkLinear = (label: string, s10k: string, s30k: string, s100k: string, expectedMatches100k: number) => {
+    const m10 = measure(s10k)
+    const m30 = measure(s30k)
+    const m100 = measure(s100k)
+    expect(m100.out.html.match(/class="lc-syntax"/g)?.length ?? 0, `${label}: match count`).toBe(expectedMatches100k)
+    expect(
+      m100.ms,
+      `${label} 100k took ${m100.ms.toFixed(1)}ms (10k=${m10.ms.toFixed(1)}ms, 30k=${m30.ms.toFixed(1)}ms)`
+    ).toBeLessThan(400)
+    expect(m100.ms / Math.max(m10.ms, 1), `${label} scaling stays near linear`).toBeLessThan(25)
+  }
+
+  checkLinear('tags', '#tag '.repeat(2_000), '#tag '.repeat(6_000), '#tag '.repeat(20_000), 20_000)
+  checkLinear('nested tags', '#a/b/c '.repeat(1_428), '#a/b/c '.repeat(4_285), '#a/b/c '.repeat(14_285), 14_285)
+  checkLinear('unclosed [', '['.repeat(10_000), '['.repeat(30_000), '['.repeat(100_000), 0)
+  checkLinear(
+    'unclosed [ + tag',
+    '[text '.repeat(1_666) + '#tag',
+    '[text '.repeat(5_000) + '#tag',
+    '[text '.repeat(16_666) + '#tag',
+    1
+  )
+  checkLinear(
+    'links',
+    '[go](https://x.test) '.repeat(476),
+    '[go](https://x.test) '.repeat(1_428),
+    '[go](https://x.test) '.repeat(4_761),
+    4_761
+  )
+  checkLinear(
+    'bare urls',
+    'https://example.test/a '.repeat(434),
+    'https://example.test/a '.repeat(1_304),
+    'https://example.test/a '.repeat(4_347),
+    4_347
+  )
+  checkLinear(
+    'html comment line',
+    '<!-- ' + 'x'.repeat(10_000) + ' -->',
+    '<!-- ' + 'x'.repeat(30_000) + ' -->',
+    '<!-- ' + 'x'.repeat(100_000) + ' -->',
+    1
+  )
+  // Bounded regression check for fence scanning + rendering (warm median of 3 calls), including
+  // the U+2028 line-separator inputs that triggered quadratic backtracking in a second fence regex.
+  const medianMs = (fn: () => string) => {
+    fn()
+    const samples: number[] = []
+    for (let i = 0; i < 3; i++) {
+      const t0 = performance.now()
+      fn()
+      samples.push(performance.now() - t0)
+    }
+    samples.sort((a, b) => a - b)
+    return samples[1]
+  }
+  const fourSpaceTildes = '    ' + '~'.repeat(16_000) + '\u2028tail'
+  const fourSpaceMs = medianMs(() => renderLastChangeHtml('before', fourSpaceTildes))
+  expect(
+    fourSpaceMs,
+    `4-space 16k tildes + U+2028 took ${fourSpaceMs.toFixed(2)}ms (expected bounded < 25ms)`
+  ).toBeLessThan(25)
+  expect(renderLastChangeHtml('before', fourSpaceTildes)).not.toContain('lc-syntax')
+
+  const openTildes = '~'.repeat(16_000) + '\u2028tail'
+  const openTildesMs = medianMs(() => renderLastChangeHtml('before', openTildes + '\ncode\n' + '~'.repeat(16_000)))
+  expect(
+    openTildesMs,
+    `0-space 16k tildes + U+2028 fence took ${openTildesMs.toFixed(2)}ms (expected bounded < 25ms)`
+  ).toBeLessThan(25)
+
+  const badClose = '~~~\n' + '~'.repeat(16_000) + 'x\n~~~'
+  const badCloseMs = medianMs(() => renderLastChangeHtml('before', badClose))
+  expect(
+    badCloseMs,
+    `non-closing 16k tildes inside fence took ${badCloseMs.toFixed(2)}ms (expected bounded < 25ms)`
+  ).toBeLessThan(25)
+})
+
+test('banner header keeps fallback item name tag for hidden/removed-label items while comparison, loading, message, and transitions keep it', async () => {
+  const label = { text: '#Parent/Note', unique: true, selected: 'primary' as const }
+  const historyUrl = 'https://github.com/owner/repo/commits/master/items/s1.md'
+
+  // Direct banner renders include fallback <mark> when label is supplied (Item.svelte suppresses it
+  // only when the mounted normal body visibly renders a matching mark.label)
+  for (const status of [lc.NEW_ITEM_STATUS, lc.NO_RECENT_CHANGE_STATUS]) {
+    const banner = lc.renderLastChangeHeaderHtml({ status, historyUrl, label })
+    expect(decodeNumericRefs(banner), `banner (${status}) carries fallback name tag`).toContain(
+      '<mark class="label unique selected" title="#Parent/Note">Parent/Note</mark>'
+    )
+    expect(banner).toContain('class="lc-title">Last change<')
+    expect(banner).toContain(`class="lc-when">${status}<`)
+    expect(banner).toContain('class="lc-github"')
+    expect(banner).toContain('class="lc-close"')
+    // Without a label, no mark is emitted
+    expect(lc.renderLastChangeHeaderHtml({ status, historyUrl })).not.toContain('<mark')
+  }
+
+  // Comparison, loading frame, and error message all keep the item's name tag
+  const diffHtml = renderLastChangeHtml('old', 'new', { label, historyUrl })
+  expect(decodeNumericRefs(diffHtml)).toContain('<mark class="label unique selected" title="#Parent/Note">Parent/Note</mark>')
+  const loadHtml = renderLastChangeMessageHtml('Loading last change...', { label, historyUrl })
+  expect(decodeNumericRefs(loadHtml)).toContain('<mark class="label unique selected" title="#Parent/Note">Parent/Note</mark>')
+  const errHtml = renderLastChangeMessageHtml('Could not load last change.', { isError: true, label, historyUrl })
+  expect(decodeNumericRefs(errHtml)).toContain('<mark class="label unique selected" title="#Parent/Note">Parent/Note</mark>')
+
+  // Controller transitions:
+  // 1. Cold open -> Loading (name tag) -> banner (fallback name tag kept)
+  // 2. Label selection update while banner shows updates fallback mark without re-fetching
+  // 3. Same-text refresh on banner -> stays banner while read runs -> diff arrives
+  // 4. Reverse transition diff -> refresh in flight keeps diff -> bounded banner arrives with fallback mark
+  let gate = deferred<PreviousCopy | null>()
+  let reads = 0
+  const published: Array<LastChangeView | null> = []
+  const live = {
+    id: 'it1',
+    savedId: 's1',
+    text: '#Parent/Note\nv1',
+    label: {
+      text: '#Parent/Note',
+      unique: true,
+      selected: 'primary' as 'primary' | 'secondary' | null,
+    },
+  }
+  const ctrl = createLastChangeController({
+    canShow: () => true,
+    resolveItem: id => (id === live.id ? { ...live, label: { ...live.label } } : null),
+    findPrevious: () => {
+      reads++
+      return gate.promise
+    },
+    onChange: v => published.push(v),
+  })
+
+  // 1. Cold open: Loading replaces item drawing, so header carries name tag
+  expect(ctrl.show('it1', { history_url: historyUrl })).toBe(true)
+  expect(ctrl.current()!.showNormal).toBe(false)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('<mark class="label unique selected" title="#Parent/Note">Parent/Note</mark>')
+
+  // Settles on `new item` banner: showNormal flips true and banner keeps fallback name tag
+  gate.resolve({ text: null, exhausted: true })
+  await expect.poll(() => published.length).toBe(2)
+  expect(ctrl.current()!.showNormal).toBe(true)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('<mark class="label unique selected" title="#Parent/Note">Parent/Note</mark>')
+  expect(ctrl.current()!.html).toContain('class="lc-when">new item<')
+
+  // 2. Label highlight change on banner updates fallback mark without re-fetching
+  live.label.selected = 'secondary'
+  expect(ctrl.show('it1', { history_url: historyUrl })).toBe(true)
+  expect(reads).toBe(1)
+  expect(published.length).toBe(3)
+  expect(ctrl.current()!.showNormal).toBe(true)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain(
+    '<mark class="label unique secondary-selected" title="#Parent/Note">Parent/Note</mark>'
+  )
+
+  // 3. Same-text history refresh while showing banner: keeps banner while read runs
+  gate = deferred<PreviousCopy | null>()
+  ctrl.onHistoryStored('it1', 's1')
+  expect(published.length).toBe(3)
+  expect(ctrl.current()!.showNormal).toBe(true)
+
+  // Comparison arrives: flips atomically to diff with updated header name tag
+  gate.resolve({ text: '#Parent/Note\nv0', storedAt: 1000, approximate: false })
+  await expect.poll(() => published.length).toBe(4)
+  expect(ctrl.current()!.showNormal).toBe(false)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain(
+    '<mark class="label unique secondary-selected" title="#Parent/Note">Parent/Note</mark>'
+  )
+
+  // 4. Reverse transition (diff -> banner): keeps diff while read runs, then settles on bounded banner with fallback mark
+  gate = deferred<PreviousCopy | null>()
+  ctrl.onHistoryStored('it1', 's1')
+  expect(published.length).toBe(4)
+  expect(ctrl.current()!.showNormal).toBe(false)
+
+  gate.resolve({ text: null, exhausted: false })
+  await expect.poll(() => published.length).toBe(5)
+  expect(ctrl.current()!.showNormal).toBe(true)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain(
+    '<mark class="label unique secondary-selected" title="#Parent/Note">Parent/Note</mark>'
+  )
+  expect(ctrl.current()!.html).toContain('class="lc-when">no change in recent copies<')
 })
