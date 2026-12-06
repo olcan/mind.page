@@ -11907,21 +11907,35 @@ test('last-change persistent toggle renders in place across j/k, outside saves, 
         const added = root.querySelector('.lc-line.lc-added') as HTMLElement
         const removed = root.querySelector('.lc-line.lc-removed') as HTMLElement
         const removedText = removed.querySelector('.lc-text') as HTMLElement
-        const header = root.querySelector('.lc-header')!.getBoundingClientRect()
+        const headerEl = root.querySelector('.lc-header') as HTMLElement
+        const header = headerEl.getBoundingClientRect()
         const menu = root.querySelector('.item-menu')!.getBoundingClientRect()
         const closeBtn = root.querySelector('.lc-close')!.getBoundingClientRect()
+        const hs = getComputedStyle(headerEl)
+        const as = getComputedStyle(added)
+        const rs = getComputedStyle(removed)
         return {
-          addedBg: getComputedStyle(added).backgroundColor,
-          addedBorder: getComputedStyle(added).borderLeftColor,
-          removedBg: getComputedStyle(removed).backgroundColor,
+          addedBg: as.backgroundColor,
+          addedBorderW: as.borderLeftWidth,
+          addedBorderStyle: as.borderLeftStyle,
+          removedBg: rs.backgroundColor,
+          removedBorderW: rs.borderLeftWidth,
+          removedBorderStyle: rs.borderLeftStyle,
+          headerBorderW: hs.borderBottomWidth,
+          headerBorderStyle: hs.borderBottomStyle,
           removedLine: getComputedStyle(removedText).textDecorationLine,
           closeClearsMenu: closeBtn.right <= menu.left + 1 || closeBtn.top >= menu.bottom - 1,
           headerVisible: header.height > 0,
         }
       })
       expect(oneMarks.addedBg, 'added line carries green tint').toContain('64, 192, 96')
-      expect(oneMarks.addedBorder, 'added line carries green border').toBe('rgb(76, 159, 98)')
+      expect(oneMarks.addedBorderW, 'added line has no left border').toBe('0px')
+      expect(oneMarks.addedBorderStyle, 'added line left border style is none').toBe('none')
       expect(oneMarks.removedBg, 'removed line carries red tint').toContain('224, 82, 82')
+      expect(oneMarks.removedBorderW, 'removed line has no left border').toBe('0px')
+      expect(oneMarks.removedBorderStyle, 'removed line left border style is none').toBe('none')
+      expect(oneMarks.headerBorderW, 'header has no bottom border').toBe('0px')
+      expect(oneMarks.headerBorderStyle, 'header bottom border style is none').toBe('none')
       expect(oneMarks.removedLine, 'removed line has no strike-through').toBe('none')
       expect(oneMarks.closeClearsMenu, 'header close control does not collide with item-menu at desktop width').toBe(true)
 
@@ -12372,6 +12386,12 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
       'const count = 1',
       '```',
       "- kept macro <<'ok'>> and \\<<agent('vault')>>",
+      '1. old ordered step',
+      '- [ ] xoxo old unchecked task',
+      '- [x] xoxo old checked task',
+      '> old quoted note',
+      '***',
+      '![old pic](/external-link.svg)',
     ].join('\n')
     const NESTED_V2 = [
       NESTED_CHILD,
@@ -12382,6 +12402,14 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
       'const count = 42',
       '```',
       "- kept macro <<'ok'>> and \\<<agent('vault')>>",
+      '1. new ordered step with [[https://example.test/wiki|wiki prose #lc_fb_one]] and [[docs/bare_wiki]] and `[[docs/code_wiki|in code]]`',
+      '- [ ] xoxo new unchecked task',
+      '- [x] xoxo new checked task',
+      '- [ ] xoxo wrapped unchecked line carrying enough lower-case words to wrap onto a second line cleanly even inside a wide desktop column with plenty of horizontal room across a full twelve-eighty window width here',
+      '- [x] xoxo wrapped checked line carrying enough lower-case words to wrap onto a second line cleanly even inside a wide desktop column with plenty of horizontal room across a full twelve-eighty window width here',
+      '> new quoted note',
+      '---',
+      '![new pic](/external-link.svg)',
     ].join('\n')
     await page.evaluate(t => void window._create(t), NESTED_V1)
     await saved()
@@ -12667,6 +12695,7 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
         const ir = item.getBoundingClientRect()
         return {
           headerBottomBorder: parseFloat(hs.borderBottomWidth),
+          headerBottomStyle: hs.borderBottomStyle,
           foldTopBorder: parseFloat(fs.borderTopWidth),
           foldBottomBorder: parseFloat(fs.borderBottomWidth),
           gapBetween: Math.abs(fr.top - hr.bottom),
@@ -12674,8 +12703,9 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
           headerFullWidth: Math.abs(hr.width - ir.width),
         }
       })
-      expect(leadClosedAudit.headerBottomBorder, 'header draws its bottom line').toBe(1)
-      expect(leadClosedAudit.foldTopBorder, 'first-child fold omits top border so lines never double').toBe(0)
+      expect(leadClosedAudit.headerBottomBorder, 'header omits bottom border').toBe(0)
+      expect(leadClosedAudit.headerBottomStyle, 'header bottom border style is none').toBe('none')
+      expect(leadClosedAudit.foldTopBorder, 'first-child fold omits top border so no line stands under header').toBe(0)
       expect(leadClosedAudit.foldBottomBorder, 'first-child fold keeps its bottom line').toBe(1)
       expect(leadClosedAudit.gapBetween, 'first-child fold sits flush under header line with no gap').toBeLessThanOrEqual(1)
       expect(leadClosedAudit.foldFullWidth, 'leading fold spans full item inner width').toBeLessThanOrEqual(1)
@@ -12955,6 +12985,296 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
       })
       expect(await hdrLabel.evaluate(el => el.classList.contains('selected'))).toBe(true)
 
+      // Round 3 feedback (points 2, 4, 5): no borders, tinted marks visible, double-bracket addresses monospace
+      const wikiAddr = nestedBox.locator('.lc-body .lc-syntax', { hasText: '[[https://example.test/wiki|' }).first()
+      const wikiBare = nestedBox.locator('.lc-body .lc-syntax', { hasText: '[[docs/bare_wiki]]' }).first()
+      const wikiTag = nestedBox.locator('.lc-body .lc-syntax', { hasText: '#lc_fb_one' }).first()
+      const wikiCode = nestedBox.locator('.lc-body code.lc-code', { hasText: '[[docs/code_wiki|in code]]' }).first()
+      for (const [desc, loc] of [
+        ['double-bracket address', wikiAddr],
+        ['bare double-bracket link', wikiBare],
+        ['tag inside double-bracket text', wikiTag],
+      ] as const) {
+        await expect(loc, `${desc} is visible`).toBeVisible()
+        expect(await loc.evaluate(el => getComputedStyle(el).fontFamily), `${desc} uses monospace font`).toMatch(/monospace/i)
+      }
+      await expect(wikiCode, 'double-bracket link in inline code stays code').toBeVisible()
+      expect(await wikiCode.locator('.lc-syntax').count(), 'inline code holds no lc-syntax').toBe(0)
+      const wikiProseFont = await nestedBox.evaluate(root => {
+        const body = root.querySelector('.lc-body') as HTMLElement
+        const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT)
+        let n: Node | null
+        while ((n = walker.nextNode())) {
+          if ((n.nodeValue ?? '').includes('wiki prose')) {
+            const p = n.parentElement
+            return { inSyntax: !!p?.closest('.lc-syntax'), font: p ? getComputedStyle(p).fontFamily : '' }
+          }
+        }
+        return null
+      })
+      expect(wikiProseFont, 'double-bracket link prose text node found').not.toBeNull()
+      expect(wikiProseFont!.inSyntax, 'double-bracket prose is not inside lc-syntax').toBe(false)
+      expect(wikiProseFont!.font, 'double-bracket prose stays non-monospace').not.toMatch(/monospace/i)
+
+      for (const sel of [
+        '.lc-line.lc-added .lc-bullet',
+        '.lc-line.lc-removed .lc-bullet',
+        '.lc-line.lc-added .lc-ol',
+        '.lc-line.lc-removed .lc-ol',
+        '.lc-line.lc-added .lc-check:not(.checked)',
+        '.lc-line.lc-added .lc-check.checked',
+        '.lc-line.lc-removed .lc-check:not(.checked)',
+        '.lc-line.lc-removed .lc-check.checked',
+        '.lc-line.lc-added .lc-quote',
+        '.lc-line.lc-removed .lc-quote',
+        '.lc-line.lc-added .lc-hr',
+        '.lc-line.lc-removed .lc-hr',
+        '.lc-line.lc-added .lc-img',
+        '.lc-line.lc-removed .lc-img',
+      ]) {
+        await expect(nestedBox.locator(sel).first(), `${sel} is visible`).toBeVisible()
+      }
+
+      const styleAudit = await nestedBox.evaluate(root => {
+        const parseColor = (raw: string): [number, number, number, number] => {
+          const srgb = raw.match(/^color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+))?\)$/)
+          if (srgb) return [Math.round(+srgb[1] * 255), Math.round(+srgb[2] * 255), Math.round(+srgb[3] * 255), srgb[4] ? +srgb[4] : 1]
+          const m = raw.match(/[\d.]+/g)
+          return m && m.length >= 3 ? [+m[0], +m[1], +m[2], m.length >= 4 ? +m[3] : 1] : [0, 0, 0, 0]
+        }
+        const read = (sel: string, prop: 'color' | 'borderTopColor' | 'borderLeftColor' | 'backgroundColor', pseudo?: string) =>
+          parseColor(getComputedStyle(root.querySelector(sel) as HTMLElement, pseudo)[prop])
+        const hdr = getComputedStyle(root.querySelector('.lc-header') as HTMLElement)
+        const addLine = getComputedStyle(root.querySelector('.lc-line.lc-added') as HTMLElement)
+        const remLine = getComputedStyle(root.querySelector('.lc-line.lc-removed') as HTMLElement)
+        return {
+          hdrBottom: [hdr.borderBottomWidth, hdr.borderBottomStyle],
+          addLeft: [addLine.borderLeftWidth, addLine.borderLeftStyle],
+          remLeft: [remLine.borderLeftWidth, remLine.borderLeftStyle],
+          addTickContent: getComputedStyle(root.querySelector('.lc-line.lc-added .lc-check.checked') as HTMLElement, '::after').content,
+          remTickContent: getComputedStyle(root.querySelector('.lc-line.lc-removed .lc-check.checked') as HTMLElement, '::after').content,
+          keptBullet: read('.lc-line.lc-kept .lc-bullet', 'color'),
+          green: [
+            ['added bullet', read('.lc-line.lc-added .lc-bullet', 'color')],
+            ['added ordered number', read('.lc-line.lc-added .lc-ol', 'color')],
+            ['added checked checkbox border', read('.lc-line.lc-added .lc-check.checked', 'borderTopColor')],
+            ['added checked checkbox tick ::after', read('.lc-line.lc-added .lc-check.checked', 'color', '::after')],
+            ['added unchecked checkbox border', read('.lc-line.lc-added .lc-check:not(.checked)', 'borderTopColor')],
+            ['added quote text', read('.lc-line.lc-added .lc-quote', 'color')],
+            ['added quote bar', read('.lc-line.lc-added .lc-quote', 'borderLeftColor')],
+            ['added rule background', read('.lc-line.lc-added .lc-hr', 'backgroundColor')],
+            ['added image label', read('.lc-line.lc-added .lc-img', 'color')],
+          ] as Array<[string, [number, number, number, number]]>,
+          red: [
+            ['removed bullet', read('.lc-line.lc-removed .lc-bullet', 'color')],
+            ['removed ordered number', read('.lc-line.lc-removed .lc-ol', 'color')],
+            ['removed checked checkbox border', read('.lc-line.lc-removed .lc-check.checked', 'borderTopColor')],
+            ['removed checked checkbox tick ::after', read('.lc-line.lc-removed .lc-check.checked', 'color', '::after')],
+            ['removed unchecked checkbox border', read('.lc-line.lc-removed .lc-check:not(.checked)', 'borderTopColor')],
+            ['removed quote text', read('.lc-line.lc-removed .lc-quote', 'color')],
+            ['removed quote bar', read('.lc-line.lc-removed .lc-quote', 'borderLeftColor')],
+            ['removed rule background', read('.lc-line.lc-removed .lc-hr', 'backgroundColor')],
+            ['removed image label', read('.lc-line.lc-removed .lc-img', 'color')],
+          ] as Array<[string, [number, number, number, number]]>,
+        }
+      })
+      expect(styleAudit.hdrBottom, 'header has no bottom border').toEqual(['0px', 'none'])
+      expect(styleAudit.addLeft, 'added line has no left border').toEqual(['0px', 'none'])
+      expect(styleAudit.remLeft, 'removed line has no left border').toEqual(['0px', 'none'])
+      expect(styleAudit.addTickContent, 'added tick ::after rendered').not.toMatch(/^(none|""|)$/)
+      expect(styleAudit.remTickContent, 'removed tick ::after rendered').not.toMatch(/^(none|""|)$/)
+      for (const [name, rgba] of styleAudit.green) {
+        expect(rgba[1] - rgba[0], `${name} is green-dominant over red (${rgba})`).toBeGreaterThanOrEqual(20)
+        expect(rgba[1] - rgba[2], `${name} is green-dominant over blue (${rgba})`).toBeGreaterThanOrEqual(15)
+        expect(rgba[3], `${name} alpha visible`).toBeGreaterThanOrEqual(0.35)
+      }
+      for (const [name, rgba] of styleAudit.red) {
+        expect(rgba[0] - rgba[1], `${name} is red-dominant over green (${rgba})`).toBeGreaterThanOrEqual(30)
+        expect(rgba[0] - rgba[2], `${name} is red-dominant over blue (${rgba})`).toBeGreaterThanOrEqual(30)
+        expect(rgba[3], `${name} alpha visible`).toBeGreaterThanOrEqual(0.35)
+      }
+      expect(Math.abs(styleAudit.keptBullet[0] - styleAudit.keptBullet[1]), 'kept bullet stays neutral').toBeLessThanOrEqual(2)
+
+      // Round 3 feedback (point 3): compare checkbox rectangles across states/widths + one ink measurement
+      const readDiffCheckRects = () =>
+        nestedBox.evaluate(root =>
+          [...root.querySelectorAll('.lc-line.lc-added:has(.lc-check)')].map(el => {
+            const box = el.querySelector('.lc-check') as HTMLElement
+            const textEl = el.querySelector('.lc-text') as HTMLElement
+            const tn = [...textEl.childNodes].find(n => n.nodeType === 3 && (n.nodeValue ?? '').includes('xoxo'))!
+            const pos = tn.nodeValue!.indexOf('xoxo')
+            const r = document.createRange()
+            r.setStart(tn, pos)
+            r.setEnd(tn, pos + 4)
+            const br = box.getBoundingClientRect()
+            const tr = r.getBoundingClientRect()
+            return {
+              checked: box.classList.contains('checked'),
+              wrapped: textEl.getBoundingClientRect().height > 30,
+              rel: br.top + br.height / 2 - (tr.top + tr.height / 2),
+            }
+          }),
+        )
+      const desktopRects = await readDiffCheckRects()
+      expect(desktopRects.length, 'desktop: 4 added checkbox lines').toBe(4)
+      expect(desktopRects.some(o => o.wrapped), 'desktop: includes wrapped checkbox lines').toBe(true)
+      for (const wrapped of [false, true]) {
+        const u = desktopRects.find(o => !o.checked && o.wrapped === wrapped)!
+        const c = desktopRects.find(o => o.checked && o.wrapped === wrapped)!
+        expect(Math.abs(c.rel - u.rel), `desktop wrap=${wrapped} checked vs unchecked delta`).toBeLessThanOrEqual(0.25)
+      }
+
+      // One representative desktop ink check for absolute offset vs inked lower-case xoxo middle
+      const repRow = nestedBox.locator('.lc-line.lc-added:has(.lc-check:not(.checked))').first()
+      await repRow.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }))
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+      const repGeom = await repRow.evaluate(el => {
+        const box = el.querySelector('.lc-check') as HTMLElement
+        const textEl = el.querySelector('.lc-text') as HTMLElement
+        const tn = [...textEl.childNodes].find(n => n.nodeType === 3 && (n.nodeValue ?? '').includes('xoxo'))!
+        const pos = tn.nodeValue!.indexOf('xoxo')
+        const r = document.createRange()
+        r.setStart(tn, pos)
+        r.setEnd(tn, pos + 4)
+        const br = box.getBoundingClientRect()
+        const tr = r.getBoundingClientRect()
+        return {
+          boxMid: br.top + br.height / 2,
+          clip: { x: Math.floor(tr.left), y: Math.floor(tr.top), width: Math.ceil(tr.width), height: Math.ceil(tr.height) },
+        }
+      })
+      const repB64 = (await page.screenshot({ clip: repGeom.clip })).toString('base64')
+      const repInkMid = await page.evaluate(
+        async ({ b64, clip }) => {
+          const img = new Image()
+          img.src = 'data:image/png;base64,' + b64
+          await img.decode()
+          const c = document.createElement('canvas')
+          c.width = img.width
+          c.height = img.height
+          const ctx = c.getContext('2d')!
+          ctx.drawImage(img, 0, 0)
+          const d = ctx.getImageData(0, 0, img.width, img.height).data
+          let minG = 255
+          let bg = [24, 45, 30]
+          for (let k = 0; k < d.length; k += 4) {
+            if (d[k + 1] < minG) {
+              minG = d[k + 1]
+              bg = [d[k], d[k + 1], d[k + 2]]
+            }
+          }
+          const rm = Array.from({ length: img.height }, (_, y) => {
+            let m = 0
+            for (let x = 0; x < img.width; x++) {
+              const k = (y * img.width + x) * 4
+              const v = Math.abs(d[k] - bg[0]) + Math.abs(d[k + 1] - bg[1]) + Math.abs(d[k + 2] - bg[2])
+              if (v > m) m = v
+            }
+            return m
+          })
+          const th = Math.max(40, Math.max(...rm) * 0.25)
+          const top = rm.findIndex(v => v >= th)
+          let bot = -1
+          for (let y = rm.length - 1; y >= 0; y--) {
+            if (rm[y] >= th) {
+              bot = y
+              break
+            }
+          }
+          return top < 0 ? null : clip.y + (top + bot + 1) / 2
+        },
+        { b64: repB64, clip: repGeom.clip },
+      )
+      expect(repInkMid, 'representative xoxo inked middle').not.toBeNull()
+      expect(Math.abs(repGeom.boxMid - repInkMid!), `desktop-1280 representative offset=${(repGeom.boxMid - repInkMid!).toFixed(2)}px within 0.75px`).toBeLessThanOrEqual(0.75)
+
+      await page.setViewportSize({ width: 375, height: 812 })
+      await page.evaluate(() => (window as any)._update_dom())
+      await expect
+        .poll(() => nestedBox.locator('.last-change-view').evaluate(el => getComputedStyle(el).fontSize), { timeout: 5_000 })
+        .toBe('14px')
+      const phoneRects = await readDiffCheckRects()
+      expect(phoneRects.some(o => o.wrapped), 'phone: includes wrapped checkbox lines').toBe(true)
+      for (const wrapped of [false, true]) {
+        const u = phoneRects.find(o => !o.checked && o.wrapped === wrapped)!
+        const c = phoneRects.find(o => o.checked && o.wrapped === wrapped)!
+        expect(Math.abs(c.rel - u.rel), `phone wrap=${wrapped} checked vs unchecked delta`).toBeLessThanOrEqual(0.25)
+      }
+      await page.setViewportSize({ width: 1280, height: 800 })
+      await page.evaluate(() => (window as any)._update_dom())
+
+      // Round 3 feedback (point 1): header name tag has pointer cursor, inert HTML, and matches item's own tag press
+      const hdrMeta = await hdrLabel.evaluate(el => ({
+        cursor: getComputedStyle(el).cursor,
+        inlineDown: el.getAttribute('onmousedown'),
+        inlineClick: el.getAttribute('onclick'),
+      }))
+      expect(hdrMeta.cursor, 'header name tag uses pointer cursor').toBe('pointer')
+      expect(hdrMeta.inlineDown, 'header name tag carries no inline onmousedown attribute').toBeNull()
+      expect(hdrMeta.inlineClick, 'header name tag carries no inline onclick attribute').toBeNull()
+
+      const subCenter = async (loc: ReturnType<Page['locator']>, part: string) => {
+        await loc.evaluate(el => el.scrollIntoView({ block: 'center' }))
+        return await loc.evaluate((el, p) => {
+          const tn = el.firstChild
+          if (!tn || tn.nodeType !== 3) return null
+          const idx = (tn.nodeValue ?? '').indexOf(p)
+          if (idx < 0) return null
+          const r = document.createRange()
+          r.setStart(tn, idx)
+          r.setEnd(tn, idx + p.length)
+          const rect = r.getBoundingClientRect()
+          return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+        }, part)
+      }
+
+      // Turn view off: compare desktop diff checkbox offsets against the normal item's own checkboxes, then test own tag press
+      await page.keyboard.press('h')
+      await expect(page.locator('.last-change-view')).toHaveCount(0, { timeout: 5_000 })
+      const normRel = await nestedBox.evaluate(root => {
+        const input = root.querySelector('.item > .content input[type="checkbox"]') as HTMLElement
+        const li = input.closest('li')!
+        const w = document.createTreeWalker(li, NodeFilter.SHOW_TEXT)
+        let tn: Node | null
+        while ((tn = w.nextNode())) if ((tn.nodeValue ?? '').includes('xoxo')) break
+        const pos = tn!.nodeValue!.indexOf('xoxo')
+        const r = document.createRange()
+        r.setStart(tn!, pos)
+        r.setEnd(tn!, pos + 4)
+        const br = input.getBoundingClientRect()
+        const tr = r.getBoundingClientRect()
+        return br.top + br.height / 2 - (tr.top + tr.height / 2)
+      })
+      for (const o of desktopRects) {
+        expect(Math.abs(o.rel - normRel), `desktop chk=${o.checked} wrap=${o.wrapped} matches normal checkbox (16px vs 17px range)`).toBeLessThanOrEqual(1)
+      }
+      const ownSubPt = (await subCenter(ownLabel, 'sub'))!
+      expect(ownSubPt, 'normal tag sub component box').not.toBeNull()
+      await page.mouse.click(ownSubPt.x, ownSubPt.y)
+      await expect.poll(boxNow, { timeout: 5_000 }).toBe('#lc_fb_proj/sub')
+      const expectedPrefixQuery = await boxNow()
+
+      // Now re-select NESTED_CHILD, open change view, and press `sub` on the header mark.label
+      await selectItem(NESTED_CHILD)
+      await page.keyboard.press('h')
+      await expect(hdrLabel).toHaveText('…/sub/item', { timeout: 5_000 })
+      const hdrSubPt = (await subCenter(hdrLabel, 'sub'))!
+      expect(hdrSubPt, 'header tag sub component box').not.toBeNull()
+      await page.mouse.click(hdrSubPt.x, hdrSubPt.y)
+      await expect.poll(boxNow, { message: 'header tag prefix click matches own tag', timeout: 5_000 }).toBe(expectedPrefixQuery)
+      await expect(nestedBox.locator('textarea'), 'header tag prefix click opens no editor').toHaveCount(0)
+
+      // Pressing the selected final component `item` toggles/clears the query, matching the normal item's own tag
+      await selectItem(NESTED_CHILD)
+      await expect(hdrLabel).toHaveText('…/sub/item', { timeout: 5_000 })
+      const hdrEndPt = (await subCenter(hdrLabel, 'item'))!
+      expect(hdrEndPt, 'header tag final component box').not.toBeNull()
+      await page.mouse.click(hdrEndPt.x, hdrEndPt.y)
+      await expect.poll(boxNow, { message: 'header tag full click clears selected query', timeout: 5_000 }).toBe('')
+      await expect(nestedBox.locator('textarea'), 'header tag click opens no editor').toHaveCount(0)
+
+      await selectItem(NESTED_CHILD)
+      await expect(nestedBox.locator('.last-change-view')).toBeVisible({ timeout: 5_000 })
       await page.keyboard.press('h')
       await expect(page.locator('.last-change-view')).toHaveCount(0, { timeout: 5_000 })
     })
@@ -12990,6 +13310,8 @@ test('last-change feedback part B: zero flicker on single and linked row switche
 
   // Route short Listen/channel POSTs (never GET RID=rpc) to count history queries and optionally gate one item
   let historyQueries = 0
+  const savedIds: Record<string, string> = {}
+  const seenHistoryReqs = new Map<string, ReturnType<import('@playwright/test').Route['request']>>()
   let gateHistory: Promise<void> | null = null
   let gateSavedId: string | null = null
   const attachRoute = async (p: Page) => {
@@ -13000,6 +13322,9 @@ test('last-change feedback part B: zero flicker on single and linked row switche
         const post = req.postData() ?? ''
         if (req.method() === 'POST' && /history/.test(post) && /addTarget/.test(post)) {
           historyQueries++
+          for (const sid of Object.values(savedIds)) {
+            if (post.includes(sid)) seenHistoryReqs.set(sid, req)
+          }
           if (gateHistory && (!gateSavedId || post.includes(gateSavedId))) await gateHistory
         }
         await route.continue()
@@ -13037,7 +13362,6 @@ test('last-change feedback part B: zero flicker on single and linked row switche
       ['#pb_row_2', 'v1 legacy two', 'v2 legacy two'],
       ['#pb_row_1', 'v1 one', 'v2 one'],
     ] as const
-    const savedIds: Record<string, string> = {}
     for (const [lbl, v1, v2] of rows) {
       await page.evaluate(t => void window._create(t), `${lbl}\n#todo ${lbl}\n- ${v1}`)
       await saved()
@@ -13129,6 +13453,73 @@ test('last-change feedback part B: zero flicker on single and linked row switche
       expect(historyQueries, 'prefetched row issues zero server history queries on switch').toBe(0)
     })
 
+    await test.step('off and on for the same item shows remembered view before server answer and triggers a re-read', async () => {
+      await page.keyboard.press('k')
+      await expect(page.locator(`#super-container-${id1} .lc-line.lc-added`).filter({ hasText: 'v2 one' })).toBeVisible({ timeout: 5_000 })
+      await page.keyboard.press('h')
+      await expect(page.locator('.last-change-view')).toHaveCount(0, { timeout: 5_000 })
+
+      seenHistoryReqs.clear()
+      let releaseReval!: () => void
+      gateSavedId = savedIds['#pb_row_1']
+      gateHistory = new Promise<void>(r => { releaseReval = r })
+      await startWatch(page, id1)
+      await page.keyboard.press('h')
+
+      // Remembered comparison is already visible while the server re-read is held
+      await expect(page.locator(`#super-container-${id1} .lc-line.lc-added`).filter({ hasText: 'v2 one' }), 'remembered comparison renders at once after off and on').toBeVisible({ timeout: 5_000 })
+      await expect.poll(() => seenHistoryReqs.has(savedIds['#pb_row_1']), { message: 're-read request issued for #pb_row_1', timeout: 5_000 }).toBe(true)
+      const revalReq = seenHistoryReqs.get(savedIds['#pb_row_1'])!
+      releaseReval()
+      gateHistory = null
+      gateSavedId = null
+      await revalReq.response()
+      await expect.poll(() => seenHistoryReqs.has(savedIds['#pb_row_3']), { message: 'background queue re-reads earlier-sitting #pb_row_3', timeout: 10_000 }).toBe(true)
+      const evOffOn = await stopWatch(page)
+      expect(evOffOn.some(e => e.hasLoading), 'loading line never shows on off/on cache hit').toBe(false)
+    })
+
+    await test.step('back to a query without a target and forward again shows remembered view before server answer and triggers a re-read', async () => {
+      const hdrMark = page.locator(`#super-container-${id1} .lc-header mark.label`)
+      const mr = (await hdrMark.boundingBox())!
+      await page.mouse.click(mr.x + mr.width / 2, mr.y + mr.height / 2)
+      await expect.poll(() => page.evaluate(() => ((window as any).MindBox.get() as string).trim()), { timeout: 5_000 }).toBe('')
+      await expect(page.locator('.last-change-view')).toHaveCount(0, { timeout: 5_000 })
+      expect(await page.evaluate(() => !!(window as any)._todoer_last_change), 'toggle stays on with no target').toBe(true)
+
+      const row1 = page.locator('.todoer-widget .list-item').filter({ hasText: 'pb_row_1' }).first()
+      await expect(row1).toBeVisible({ timeout: 5_000 })
+      const rr = (await row1.boundingBox())!
+      await page.mouse.click(rr.x + rr.width - 8, rr.y + rr.height / 2)
+      await expect.poll(() => page.evaluate(() => ((window as any).MindBox.get() as string).trim()), { timeout: 5_000 }).toBe('#pb_row_1')
+      await expect(page.locator(`#super-container-${id1} .lc-line.lc-added`).filter({ hasText: 'v2 one' })).toBeVisible({ timeout: 5_000 })
+
+      await page.goBack()
+      await expect.poll(() => page.evaluate(() => ((window as any).MindBox.get() as string).trim()), { timeout: 5_000 }).toBe('')
+      await expect(page.locator('.last-change-view')).toHaveCount(0, { timeout: 5_000 })
+
+      seenHistoryReqs.clear()
+      let releaseFwd!: () => void
+      gateSavedId = savedIds['#pb_row_1']
+      gateHistory = new Promise<void>(r => { releaseFwd = r })
+      await startWatch(page, id1)
+      await page.goForward()
+      await expect.poll(() => page.evaluate(() => ((window as any).MindBox.get() as string).trim()), { timeout: 5_000 }).toBe('#pb_row_1')
+      await expect(page.locator(`#super-container-${id1} .lc-line.lc-added`).filter({ hasText: 'v2 one' }), 'remembered comparison renders at once after Back/Forward').toBeVisible({ timeout: 5_000 })
+      await expect.poll(() => seenHistoryReqs.has(savedIds['#pb_row_1']), { message: 'Forward issues re-read request for #pb_row_1', timeout: 5_000 }).toBe(true)
+      const fwdReq = seenHistoryReqs.get(savedIds['#pb_row_1'])!
+      releaseFwd()
+      gateHistory = null
+      gateSavedId = null
+      await fwdReq.response()
+      const evFwd = await stopWatch(page)
+      expect(evFwd.some(e => e.hasLoading), 'loading line never shows on Back/Forward cache hit').toBe(false)
+
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+      await page.keyboard.press('j')
+      await expect(page.locator(`#super-container-${id2} .lc-line.lc-added`).filter({ hasText: 'v2 legacy two' })).toBeVisible({ timeout: 10_000 })
+    })
+
     await test.step('one window cache miss: Loading frame carries item name tag in the same step with zero item-drawing flicker', async () => {
       // Turn view OFF, update #pb_row_3 outside the page (drops its cache while off), then hold its history read
       await page.keyboard.press('h')
@@ -13203,7 +13594,7 @@ test('last-change feedback part B: zero flicker on single and linked row switche
 })
 
 // LAST-CHANGE FEEDBACK (SECOND SITTING — PART C):
-// - Drops the +/- gutter while keeping red/green tint, left border, indent, and visually hidden SR text.
+// - Drops the +/- gutter while keeping red/green tint, indent, and visually hidden SR text (no left border).
 // - History button matches the close button's exact box directly before it, glyph-only with blue
 //   link tint on glyph and border, tooltip/accessible name "History (shift+h)", same URL as Shift+h.
 // - Items with no earlier version render their normal interactive drawing (checkbox, link, unique
@@ -13482,10 +13873,14 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
         return {
           gutters: root.querySelectorAll('.lc-gutter').length,
           addedIndent: added.style.getPropertyValue('--lc-indent'),
+          headerBottomW: getComputedStyle(root.querySelector('.lc-header') as HTMLElement).borderBottomWidth,
+          headerBottomStyle: getComputedStyle(root.querySelector('.lc-header') as HTMLElement).borderBottomStyle,
           addedBg: getComputedStyle(added).backgroundColor,
-          addedBorder: getComputedStyle(added).borderLeftColor,
+          addedBorderW: getComputedStyle(added).borderLeftWidth,
+          addedBorderStyle: getComputedStyle(added).borderLeftStyle,
           removedBg: getComputedStyle(removed).backgroundColor,
-          removedBorder: getComputedStyle(removed).borderLeftColor,
+          removedBorderW: getComputedStyle(removed).borderLeftWidth,
+          removedBorderStyle: getComputedStyle(removed).borderLeftStyle,
           srAddedText: srAdded?.textContent ?? '',
           srRemovedText: srRemoved?.textContent ?? '',
           srAddedW: srAdded ? srAdded.getBoundingClientRect().width : -1,
@@ -13510,10 +13905,14 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
 
       expect(audit.gutters, 'no +/- gutter elements rendered').toBe(0)
       expect(audit.addedIndent, 'line indent preserved without gutter').toBe('2')
+      expect(audit.headerBottomW).toBe('0px')
+      expect(audit.headerBottomStyle).toBe('none')
       expect(audit.addedBg).toContain('64, 192, 96')
-      expect(audit.addedBorder).toBe('rgb(76, 159, 98)')
+      expect(audit.addedBorderW).toBe('0px')
+      expect(audit.addedBorderStyle).toBe('none')
       expect(audit.removedBg).toContain('224, 82, 82')
-      expect(audit.removedBorder).toBe('rgb(212, 91, 91)')
+      expect(audit.removedBorderW).toBe('0px')
+      expect(audit.removedBorderStyle).toBe('none')
       expect(audit.srAddedText).toBe('Added: ')
       expect(audit.srRemovedText).toBe('Removed: ')
       expect(audit.srAddedW, 'SR marker is visually hidden (<= 1px)').toBeLessThanOrEqual(1)

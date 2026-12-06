@@ -2154,14 +2154,21 @@
         labelMark.classList.toggle('selected', selected)
         labelMark.classList.toggle('secondary-selected', secondarySelected)
         if (rawLabel) {
-          const nextText = renderTag(
-            shortenLabelTag(rawLabel, {
-              contextLabel,
-              selected: selected || secondarySelected,
-              firstTerm: primaryList[0] ?? '',
-            })
-          )
+          const reltag = shortenLabelTag(rawLabel, {
+            contextLabel,
+            selected: selected || secondarySelected,
+            firstTerm: primaryList[0] ?? '',
+          })
+          const nextText = renderTag(reltag)
           if (labelMark.textContent !== nextText) labelMark.textContent = nextText
+          labelMark.onmousedown = e => window['_handleTagClick']?.(id, _.escape(rawLabel), _.escape(reltag), e)
+          labelMark.onclick = e => {
+            e.preventDefault()
+            e.stopPropagation()
+          }
+        } else {
+          labelMark.onmousedown = null
+          labelMark.onclick = null
         }
       }
       lastChangeDiv.querySelectorAll('button.lc-fold[data-lc-fold]').forEach(el => {
@@ -4696,7 +4703,6 @@
       10px + var(--lc-menu-room, 44px) + var(--item-mark-room, 0px) + var(--running-mark-room) +
         var(--pushable-mark-room) + var(--previewable-mark-room)
     );
-    border-bottom: 1px solid #262626;
     -webkit-user-select: none;
     user-select: none;
   }
@@ -4713,7 +4719,6 @@
     font-size: 17px;
     line-height: 24px;
     margin-right: 6px;
-    cursor: default;
   }
   .last-change-item :global(.lc-header mark.label.lc-label-suppressed) {
     display: none;
@@ -4803,7 +4808,6 @@
     align-items: baseline;
     padding: 1px 6px 1px calc(6px + var(--lc-indent, 0) * 5px);
     margin: 0 -6px;
-    border-left: 2px solid transparent;
     border-radius: 3px;
   }
   .last-change-item :global(.lc-sr) {
@@ -4821,12 +4825,10 @@
   }
   .last-change-item :global(.lc-added) {
     background: rgba(64, 192, 96, 0.16);
-    border-left-color: #4c9f62;
     color: #c8f5d4;
   }
   .last-change-item :global(.lc-removed) {
     background: rgba(224, 82, 82, 0.16);
-    border-left-color: #d45b5b;
     color: #f3b8b8;
   }
   .last-change-item :global(.lc-text) {
@@ -4875,12 +4877,12 @@
   .last-change-item :global(.lc-bullet) {
     display: inline-block;
     width: 12px;
-    color: #888;
+    opacity: 0.7;
   }
   .last-change-item :global(.lc-ol) {
     display: inline-block;
     margin-right: 5px;
-    color: #888;
+    opacity: 0.8;
   }
   .last-change-item :global(.lc-check) {
     box-sizing: border-box;
@@ -4890,10 +4892,10 @@
     width: 15px;
     height: 15px;
     margin-right: 6px;
-    border: 1px solid #888;
+    border: 1px solid currentColor; /* stays where the browser has no color-mix */
+    border-color: color-mix(in srgb, currentColor 70%, transparent);
     border-radius: 3px;
-    vertical-align: -2px;
-    color: #ddd;
+    vertical-align: middle;
     font-family: 'Open Sans', system-ui, sans-serif;
     font-weight: 700;
     font-size: 11px;
@@ -4920,14 +4922,16 @@
   .last-change-item :global(.lc-quote) {
     display: inline-block;
     padding-left: 8px;
-    border-left: 2px solid #444;
-    color: #bbb;
+    border-left: 2px solid currentColor; /* stays where the browser has no color-mix */
+    border-left-color: color-mix(in srgb, currentColor 40%, transparent);
+    opacity: 0.9;
   }
   .last-change-item :global(.lc-hr) {
     display: block;
     height: 1px;
     margin: 10px 0;
-    background: #333;
+    background: currentColor;
+    opacity: 0.25;
   }
   .last-change-item :global(.lc-code),
   .last-change-item :global(.lc-code-line) {
@@ -4951,7 +4955,7 @@
     white-space: pre-wrap;
   }
   .last-change-item :global(.lc-img) {
-    color: #999;
+    opacity: 0.8;
     font-size: 13px;
     font-style: italic;
   }

@@ -521,7 +521,7 @@ function annotateTagBoundaries(tokens: Tokens.Generic[], parentBoundary: boolean
     if (t.type === 'text' && !t.tokens) {
       t.lcTagBoundary = boundary
     } else if (Array.isArray(t.tokens)) {
-      annotateTagBoundaries(t.tokens, t.type === 'link' ? true : boundary)
+      annotateTagBoundaries(t.tokens, t.type === 'link' || t.type === 'wikilink' ? true : boundary)
     }
     const raw = String(t.raw ?? '')
     if (raw.length > 0) {
@@ -540,6 +540,7 @@ function isHtmlCommentLine(rest: string): boolean {
 let inlineMarked: Marked | null = null
 let macroEnabled = false
 let noCloseTokens = new WeakSet<object>()
+let wikiEnabled = false
 
 function getInlineMarked(): Marked {
   if (inlineMarked) return inlineMarked
@@ -571,6 +572,59 @@ function getInlineMarked(): Marked {
         },
         renderer(token: Tokens.Generic) {
           return syntaxSpan(String(token.text ?? ''))
+        },
+      },
+      {
+        name: 'wikilink',
+        level: 'inline',
+        // Marked's built-in inline text rule already stops at `[`, so no `start` scan is needed.
+        // Give Marked's own inline link tokenizer first chance so links with bracketed labels
+        // (e.g. `[[PDF] guide](/guide)`) keep precedence; otherwise skip `[[[` and stop at the
+        // first `[[`, `]]`, or newline so the scan stays linear in the line's length.
+        tokenizer(src: string) {
+          if (!wikiEnabled || !src.startsWith('[[') || src[2] === '[') {
+            return undefined
+          }
+          const mdLink = this.lexer.options.tokenizer?.link(src)
+          if (mdLink) return mdLink
+          let close = -1
+          for (let i = 2; i < src.length - 1; i++) {
+            const ch = src[i]
+            if (ch === '\n' || ch === '\r') return undefined
+            if (ch === '[' && src[i + 1] === '[') return undefined
+            if (ch === ']' && src[i + 1] === ']') {
+              close = i
+              break
+            }
+          }
+          if (close < 0) return undefined
+          const inner = src.slice(2, close)
+          if (!inner) return undefined
+          const pipe = inner.indexOf('|')
+          if (pipe === 0 || pipe === inner.length - 1) return undefined
+          const raw = src.slice(0, close + 2)
+          if (pipe < 0) {
+            return {
+              type: 'wikilink',
+              raw,
+              address: inner,
+            }
+          }
+          const address = inner.slice(0, pipe)
+          const label = inner.slice(pipe + 1)
+          return {
+            type: 'wikilink',
+            raw,
+            address,
+            tokens: this.lexer.inlineTokens(label),
+          }
+        },
+        renderer(token: Tokens.Generic) {
+          const address = String(token.address ?? '')
+          if (Array.isArray(token.tokens)) {
+            return syntaxSpan('[[' + address + '|') + this.parser.parseInline(token.tokens) + syntaxSpan(']]')
+          }
+          return syntaxSpan('[[' + address + ']]')
         },
       },
     ],
@@ -626,8 +680,10 @@ function renderInertInline(text: string): string {
   if (!clean) return ''
   const prevEnabled = macroEnabled
   const prevNoClose = noCloseTokens
+  const prevWikiEnabled = wikiEnabled
   macroEnabled = clean.includes('<<') && clean.includes('>>')
   noCloseTokens = new WeakSet<object>()
+  wikiEnabled = clean.includes('[[') && clean.includes(']]')
   try {
     const marked = getInlineMarked()
     const tokens = marked.Lexer.lexInline(clean, marked.defaults) as Tokens.Generic[]
@@ -636,6 +692,7 @@ function renderInertInline(text: string): string {
   } finally {
     macroEnabled = prevEnabled
     noCloseTokens = prevNoClose
+    wikiEnabled = prevWikiEnabled
   }
 }
 
@@ -877,15 +934,19 @@ export function renderLastChangeHtml(before: string, after: string, options: Ren
   return renderPreparedLastChangeHtml(prepared, options)
 }
 
-interface CachedComparison {
-  savedId: string
+interface ComparisonFields {
   afterText: string
   beforeText: string | null
-  prepared: PreparedLastChangeDiff | null
   storedAt: number | null
   approximate: boolean
   status: string | null
   showNormal: boolean
+}
+
+interface CachedComparison extends ComparisonFields {
+  savedId: string
+  prepared: PreparedLastChangeDiff | null
+  globalGen: number
 }
 
 interface InFlightRead {
@@ -900,6 +961,41 @@ interface InFlightRead {
   prefetchRun: number | null
 }
 
+function sameComparison(a: ComparisonFields, b: ComparisonFields): boolean {
+  return (
+    a.afterText === b.afterText &&
+    a.beforeText === b.beforeText &&
+    a.storedAt === b.storedAt &&
+    a.approximate === b.approximate &&
+    a.status === b.status &&
+    a.showNormal === b.showNormal
+  )
+}
+
+function comparisonFromFound(found: PreviousCopy, currentText: string): ComparisonFields | null {
+  if ('storedAt' in found) {
+    return {
+      afterText: currentText,
+      beforeText: found.text,
+      storedAt: found.storedAt,
+      approximate: found.approximate,
+      status: null,
+      showNormal: false,
+    }
+  }
+  if ('exhausted' in found) {
+    return {
+      afterText: currentText,
+      beforeText: null,
+      storedAt: null,
+      approximate: false,
+      status: found.exhausted ? NEW_ITEM_STATUS : NO_RECENT_CHANGE_STATUS,
+      showNormal: true,
+    }
+  }
+  return null
+}
+
 interface FailedBackgroundRead {
   savedId: string
   text: string
@@ -909,9 +1005,11 @@ interface FailedBackgroundRead {
 // Separates the target (item, link, close callback) from the completed comparison result, with an
 // in-page per-item cache and bounded background prefetch while the view is on:
 // - callback-only updates replace `onClose` without rendering or fetching;
-// - a cached hit for an item's current text renders immediately with no "Loading" frame;
-// - cache entries are dropped on EVERY text change or stored history copy of that item (even when
-//   it is not the shown target) and emptied on account reset/leave;
+// - a cached hit for an item's current text renders immediately with no "Loading" frame; an entry
+//   from an earlier sitting is re-read in the background and replaced only if it differs;
+// - cache entries survive close/target loss (each beginning a new sitting), are dropped on EVERY
+//   text change or stored history copy of that item, and are emptied only on reset, leave, or
+//   when the page may not show the view at all;
 // - while the view is on (and allowed and visible), list rows supplied via `prefetch(ids)` warm
 //   the cache up to 60 items at concurrency 2, re-warming a tracked row when it changes;
 // - in-flight refreshes keep the last completed comparison (its own two texts) or loading line;
@@ -966,6 +1064,16 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
     return entry
   }
 
+  const isFreshCached = (item: LastChangeItem): boolean => {
+    const entry = cache.get(item.id)
+    return (
+      !!entry &&
+      entry.savedId === item.savedId &&
+      entry.afterText === item.text &&
+      entry.globalGen === globalGen
+    )
+  }
+
   const putCache = (itemId: string, entry: CachedComparison) => {
     cache.delete(itemId)
     cache.set(itemId, entry)
@@ -1013,7 +1121,7 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
     itemId: string,
     savedId: string,
     currentText: string,
-    opts: { showReqId?: number; prefetchRun?: number }
+    opts: { showReqId?: number; prefetchRun?: number; background?: boolean }
   ): Promise<PreviousCopy | null> => {
     const gen = itemGens.get(itemId) ?? 0
     const gGen = globalGen
@@ -1033,6 +1141,7 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
       if (opts.prefetchRun !== undefined) existing.prefetchRun = opts.prefetchRun
       return existing.promise
     }
+    if (existing) existing.aborted = true
 
     const entry: InFlightRead = {
       savedId,
@@ -1064,7 +1173,7 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
     let rawPromise: Promise<PreviousCopy | null>
     try {
       rawPromise = deps.findPrevious(savedId, currentText, isCancelled, {
-        background: opts.showReqId === undefined,
+        background: opts.background ?? opts.showReqId === undefined,
       })
     } catch (error) {
       rawPromise = Promise.reject(error)
@@ -1083,28 +1192,22 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
           const live = deps.resolveItem(itemId)
           if (live && live.savedId === savedId && live.text === currentText) {
             failedBg.delete(itemId)
-            if ('storedAt' in found) {
-              putCache(itemId, {
-                savedId,
-                afterText: currentText,
-                beforeText: found.text,
-                prepared: prepareLastChangeDiff(found.text, currentText),
-                storedAt: found.storedAt,
-                approximate: found.approximate,
-                status: null,
-                showNormal: false,
-              })
-            } else if ('exhausted' in found) {
-              putCache(itemId, {
-                savedId,
-                afterText: currentText,
-                beforeText: null,
-                prepared: null,
-                storedAt: null,
-                approximate: false,
-                status: found.exhausted ? NEW_ITEM_STATUS : NO_RECENT_CHANGE_STATUS,
-                showNormal: true,
-              })
+            const nextBase = comparisonFromFound(found, currentText)
+            if (nextBase) {
+              const prev = cache.get(itemId)
+              if (prev && prev.savedId === savedId && sameComparison(prev, nextBase)) {
+                prev.globalGen = entry.globalGen
+                putCache(itemId, prev)
+              } else {
+                const prepared =
+                  nextBase.beforeText !== null ? prepareLastChangeDiff(nextBase.beforeText, currentText) : null
+                putCache(itemId, {
+                  savedId,
+                  ...nextBase,
+                  prepared,
+                  globalGen: entry.globalGen,
+                })
+              }
             }
           }
         }
@@ -1184,7 +1287,6 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
     requestId++
     globalGen++
     stopPrefetch()
-    cache.clear()
     failedBg.clear()
     itemGens.clear()
     for (const flight of inFlight.values()) flight.aborted = true
@@ -1196,6 +1298,7 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
 
   const reset = () => {
     clear()
+    cache.clear()
   }
 
   const pumpPrefetch = () => {
@@ -1206,7 +1309,7 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
       const nextId = prefetchQueue.shift()!
       if (target && nextId === target.id) continue
       const item = deps.resolveItem(nextId)
-      if (!item || !item.savedId || !item.text || getCached(item) || isFailedBg(item)) continue
+      if (!item || !item.savedId || !item.text || isFreshCached(item) || isFailedBg(item)) continue
       const existing = inFlight.get(item.id)
       if (
         existing &&
@@ -1235,53 +1338,54 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
     pumpPrefetch()
   }
 
-  const startRead = async (itemId: string, savedId: string, currentText: string) => {
+  const startRead = async (itemId: string, savedId: string, currentText: string, revalidate = false) => {
     const reqId = ++requestId
     try {
-      const found = await fetchItem(itemId, savedId, currentText, { showReqId: reqId })
+      const found = await fetchItem(itemId, savedId, currentText, {
+        showReqId: reqId,
+        background: revalidate,
+      })
       if (reqId !== requestId || leftAccount || !target || target.id !== itemId) return
       if (!found || 'cancelled' in found) return
-      const cached = cache.get(itemId)
-      if ('storedAt' in found) {
-        const prepared =
-          cached && cached.savedId === savedId && cached.afterText === currentText
-            ? cached.prepared
-            : prepareLastChangeDiff(found.text, currentText)
-        result = {
-          itemId,
-          afterText: currentText,
-          beforeText: found.text,
-          prepared,
-          expandedFolds: new Set(),
-          storedAt: found.storedAt,
-          approximate: found.approximate,
-          status: null,
-          showNormal: false,
-          message: null,
-          isError: false,
-        }
-      } else if ('exhausted' in found) {
-        result = {
-          itemId,
-          afterText: currentText,
-          beforeText: null,
-          prepared: null,
-          expandedFolds: new Set(),
-          storedAt: null,
-          approximate: false,
-          status: found.exhausted ? NEW_ITEM_STATUS : NO_RECENT_CHANGE_STATUS,
-          showNormal: true,
-          message: null,
-          isError: false,
-        }
-      } else {
+      const nextBase = comparisonFromFound(found, currentText)
+      if (!nextBase) return
+      if (
+        revalidate &&
+        result &&
+        result.itemId === itemId &&
+        result.message === null &&
+        sameComparison(result, nextBase)
+      ) {
+        pumpPrefetch()
         return
+      }
+      const cached = cache.get(itemId)
+      const prepared =
+        nextBase.beforeText !== null
+          ? cached &&
+            cached.savedId === savedId &&
+            cached.afterText === currentText &&
+            cached.beforeText === nextBase.beforeText
+            ? cached.prepared
+            : prepareLastChangeDiff(nextBase.beforeText, currentText)
+          : null
+      result = {
+        itemId,
+        ...nextBase,
+        prepared,
+        expandedFolds: new Set(),
+        message: null,
+        isError: false,
       }
       render()
       pumpPrefetch()
     } catch (error) {
       deps.onError?.(error)
       if (reqId !== requestId || leftAccount || !target || target.id !== itemId) return
+      if (revalidate) {
+        pumpPrefetch()
+        return
+      }
       result = {
         itemId,
         afterText: currentText,
@@ -1305,7 +1409,7 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
     options?: { history_url?: string | null; on_close?: (() => void) | null }
   ): boolean => {
     if (leftAccount || !deps.canShow()) {
-      clear()
+      reset()
       return false
     }
     const item = typeof id === 'string' && id ? deps.resolveItem(id) : null
@@ -1327,6 +1431,7 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
     }
     const cached = getCached(item)
     if (cached) {
+      const stale = cached.globalGen !== globalGen
       requestId++
       target = { id: item.id, savedId: item.savedId, text: item.text, label, historyUrl, onClose }
       result = {
@@ -1343,7 +1448,8 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
         isError: false,
       }
       render()
-      pumpPrefetch()
+      if (stale) void startRead(item.id, item.savedId, item.text, true)
+      else pumpPrefetch()
       return true
     }
     const sameItem = target?.id === item.id
@@ -1366,7 +1472,11 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
     clear,
     reset,
     prefetch(ids: readonly string[]) {
-      if (leftAccount || !target || !deps.canShow()) {
+      if (leftAccount || !deps.canShow()) {
+        reset()
+        return
+      }
+      if (!target) {
         stopPrefetch()
         return
       }
@@ -1385,16 +1495,20 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
       prefetchQueue = nextList.filter(id => {
         if (target && id === target.id) return false
         const item = deps.resolveItem(id)
-        return !!item && !!item.savedId && !!item.text && !getCached(item) && !isFailedBg(item)
+        return !!item && !!item.savedId && !!item.text && !isFreshCached(item) && !isFailedBg(item)
       })
       pumpPrefetch()
     },
     onVisibilityChange() {
-      if (leftAccount || !target || !deps.canShow() || deps.isHidden?.()) return
+      if (leftAccount || !deps.canShow()) {
+        reset()
+        return
+      }
+      if (!target || deps.isHidden?.()) return
       for (const id of prefetchList) {
         if (id === target.id || prefetchQueue.includes(id)) continue
         const item = deps.resolveItem(id)
-        if (item && item.savedId && item.text && !getCached(item) && !isFailedBg(item)) prefetchQueue.push(id)
+        if (item && item.savedId && item.text && !isFreshCached(item) && !isFailedBg(item)) prefetchQueue.push(id)
       }
       pumpPrefetch()
     },
@@ -1467,7 +1581,7 @@ export function createLastChangeController(deps: LastChangeControllerDeps) {
         return
       }
       if (!deps.canShow()) {
-        clear()
+        reset()
         return
       }
       const live = deps.resolveItem(target.id)

@@ -1056,12 +1056,14 @@ test('in-page memory: cache hits draw immediately without Loading, drop on text 
   expect(decodeNumericRefs(ctrl.current()!.html)).not.toContain('Loading')
   expect(ctrl.current()!.html).toMatch(/lc-removed[^>]*>.*?A1<\/span>/)
 
-  // Explicit close (clear) and reopen B -> cache was emptied so reopening reads fresh
+  // Explicit close (clear) and reopen B -> keeps remembered comparison without Loading and re-reads
   ctrl.clear()
   expect(ctrl.show('b')).toBe(true)
   expect(reads.length).toBe(3)
-  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('Loading last change...')
-  await expect.poll(() => ctrl.current()!.html.includes('B1')).toBe(true)
+  expect(decodeNumericRefs(ctrl.current()!.html)).not.toContain('Loading')
+  expect(ctrl.current()!.html).toContain('B1')
+  await new Promise(r => setTimeout(r, 0))
+  expect(ctrl.current()!.html).toContain('B1')
 
   // Drop non-target A on text change -> next show('a') MUST read fresh
   items.get('a')!.text = 'A3'
@@ -1485,7 +1487,7 @@ test('review point 1: cancelled reads never cache or show false no-change banner
   await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('C0-remote')).toBe(true)
 })
 
-test('review point 2: explicit off/on empties cache to recover from late history copy and one-shot stamped failure while row switches stay warm', async () => {
+test('review point 2: explicit off/on revalidates cache to recover from late history copy and one-shot stamped failure while row switches stay warm', async () => {
   const items = new Map([
     ['a', { id: 'a', savedId: 'sa', text: 'A2' }],
     ['b', { id: 'b', savedId: 'sb', text: 'B2' }],
@@ -1551,7 +1553,7 @@ test('review point 2: explicit off/on empties cache to recover from late history
   expect(ctrl.show('a')).toBe(true)
   expect(reads).toBe(readsBeforeWarmSwitch)
 
-  // Explicit OFF then ON empties cache -> B now reads fresh and finds late copy B1-late!
+  // Explicit OFF then ON revalidates cache -> B reads fresh in background and finds late copy B1-late!
   ctrl.clear()
   expect(ctrl.show('b')).toBe(true)
   await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('B1-late')).toBe(true)
@@ -2414,4 +2416,687 @@ test('banner header keeps fallback item name tag for hidden/removed-label items 
     '<mark class="label unique secondary-selected" title="#Parent/Note">Parent/Note</mark>'
   )
   expect(ctrl.current()!.html).toContain('class="lc-when">no change in recent copies<')
+})
+
+test('double-bracket links style brackets, address, and bar as lc-syntax while keeping text prose, tags active, code untouched, and markup inert', () => {
+  const syntaxTokens = (html: string) =>
+    [...html.matchAll(/<span class="lc-syntax">([\s\S]*?)<\/span>/g)].map(m => decodeNumericRefs(m[1]))
+  const assertInert = (html: string) => {
+    expect(html).not.toContain('<a ')
+    expect(html).not.toContain('<mark')
+    expect(html).not.toContain('<img')
+    expect(html).not.toContain('<script')
+    expect(html).not.toMatch(/\son[a-z]+\s*=/i)
+  }
+
+  const pathLink = renderInertLine('Read [[docs/mind_page|mind page guide]] now.', false)
+  assertInert(pathLink.html)
+  expect(syntaxTokens(pathLink.html)).toEqual(['[[docs/mind_page|', ']]'])
+  expect(decodeNumericRefs(stripTags(pathLink.html))).toBe('Read [[docs/mind_page|mind page guide]] now.')
+  expect(decodeNumericRefs(pathLink.html)).toContain('</span>mind page guide<span class="lc-syntax">]]</span>')
+
+  // URL inside [[url|text]] must not let GFM autolink swallow |text
+  const urlLink = renderInertLine('See [[https://example.test/a?x=1&y=2|old notes]] today.', false)
+  assertInert(urlLink.html)
+  expect(syntaxTokens(urlLink.html)).toEqual(['[[https://example.test/a?x=1&y=2|', ']]'])
+  expect(decodeNumericRefs(stripTags(urlLink.html))).toBe('See [[https://example.test/a?x=1&y=2|old notes]] today.')
+  expect(decodeNumericRefs(urlLink.html)).toContain('</span>old notes<span class="lc-syntax">]]</span>')
+
+  // Bare [[address]] is all lc-syntax
+  const bare = renderInertLine('Open [[docs/worktree_pipeline]] and [[docs/page#diff]].', false)
+  assertInert(bare.html)
+  expect(syntaxTokens(bare.html)).toEqual(['[[docs/worktree_pipeline]]', '[[docs/page#diff]]'])
+  expect(decodeNumericRefs(stripTags(bare.html))).toBe('Open [[docs/worktree_pipeline]] and [[docs/page#diff]].')
+
+  // Tags inside the text part (both immediately after | and mid-text) stay tags; non-boundary stays prose
+  const withTags = renderInertLine('[[docs/a|#lead and #mid/sub, not#tag, (#paren)]]', false)
+  assertInert(withTags.html)
+  expect(syntaxTokens(withTags.html)).toEqual(['[[docs/a|', '#lead', '#mid/sub', '#paren', ']]'])
+  expect(decodeNumericRefs(stripTags(withTags.html))).toBe('[[docs/a|#lead and #mid/sub, not#tag, (#paren)]]')
+
+  // Formatting, inline code, macros, and extra pipe inside text part
+  const rich = renderInertLine('[[docs/a|see **bold**, `code`, <<m>>, and x | y]]', false)
+  assertInert(rich.html)
+  expect(syntaxTokens(rich.html)).toEqual(['[[docs/a|', '<<m>>', ']]'])
+  expect(decodeNumericRefs(rich.html)).toContain('<strong>bold</strong>')
+  expect(decodeNumericRefs(rich.html)).toContain('<code class="lc-code">code</code>')
+  expect(decodeNumericRefs(stripTags(rich.html))).toBe('[[docs/a|see bold, code, <<m>>, and x | y]]')
+
+  // Tag boundary after closing ]]
+  const after = renderInertLine('[[docs/a]]#notatag [[docs/a]] #isatag', false)
+  assertInert(after.html)
+  expect(syntaxTokens(after.html)).toEqual(['[[docs/a]]', '[[docs/a]]', '#isatag'])
+
+  // Inline code and fenced code lines remain unchanged with zero lc-syntax
+  const inCode = renderInertLine('`[[https://example.test|in code]]` and `[[docs/a]]`', false)
+  assertInert(inCode.html)
+  expect(syntaxTokens(inCode.html)).toEqual([])
+  expect(decodeNumericRefs(inCode.html)).toContain('<code class="lc-code">[[https://example.test|in code]]</code>')
+
+  const fenceCode = renderInertLine('[[docs/a|in fence]]', 'code')
+  assertInert(fenceCode.html)
+  expect(syntaxTokens(fenceCode.html)).toEqual([])
+  expect(decodeNumericRefs(fenceCode.html)).toBe('<code class="lc-code-line">[[docs/a|in fence]]</code>')
+
+  // Empty/malformed, escaped, unclosed prefix, triple brackets, and hostile content
+  const malformed = renderInertLine('[[]] [[|nope]] [[nope|]] \\[[docs/a|esc]]', false)
+  assertInert(malformed.html)
+  expect(syntaxTokens(malformed.html)).toEqual([])
+
+  const nested = renderInertLine('[[a[[b|ok]] and [[[docs/a]]]', false)
+  assertInert(nested.html)
+  expect(syntaxTokens(nested.html)).toEqual(['[[b|', ']]', '[[docs/a]]'])
+
+  const hostile = renderInertLine('[[a<script>alert(1)</script>|x<img src=x onerror=alert(1)><a href="https://evil.test">y</a>]]', false)
+  assertInert(hostile.html)
+  expect(syntaxTokens(hostile.html)).toEqual(['[[a<script>alert(1)</script>|', ']]'])
+})
+
+test('markdown links with bracketed labels take precedence over double-bracket links while true double-bracket forms stay unchanged', () => {
+  const syntaxTokens = (html: string) =>
+    [...html.matchAll(/<span class="lc-syntax">([\s\S]*?)<\/span>/g)].map(m => decodeNumericRefs(m[1]))
+  const assertInert = (html: string) => {
+    expect(html).not.toContain('<a ')
+    expect(html).not.toContain('<mark')
+    expect(html).not.toMatch(/\son[a-z]+\s*=/i)
+  }
+
+  const twoLinks = renderInertLine('[[PDF] guide](/guide) and **read** [section [2]](/section)', false)
+  assertInert(twoLinks.html)
+  expect(syntaxTokens(twoLinks.html)).toEqual(['(/guide)', '(/section)'])
+  expect(twoLinks.html).toContain('<strong>read</strong>')
+  expect(decodeNumericRefs(stripTags(twoLinks.html))).toBe('[PDF] guide (/guide) and read section [2] (/section)')
+
+  const withCode = renderInertLine('[[PDF] guide](/guide) shows `arr[i[j]]`', false)
+  assertInert(withCode.html)
+  expect(syntaxTokens(withCode.html)).toEqual(['(/guide)'])
+  expect(decodeNumericRefs(withCode.html)).toContain('<code class="lc-code">arr[i[j]]</code>')
+
+  const formatted = renderInertLine('[[**api**]](/guide "API")', false)
+  assertInert(formatted.html)
+  expect(syntaxTokens(formatted.html)).toEqual(['(/guide)'])
+  expect(decodeNumericRefs(formatted.html)).toContain('[<strong>api</strong>]')
+
+  const trueWiki = renderInertLine('[[docs/a|label #tag]] and [[docs/b]]', false)
+  assertInert(trueWiki.html)
+  expect(syntaxTokens(trueWiki.html)).toEqual(['[[docs/a|', '#tag', ']]', '[[docs/b]]'])
+})
+
+test('double-bracket inline rule stays linear on long lines of links and unclosed opening brackets (10k, 30k, 100k)', () => {
+  renderInertLine('[[https://example.test/p|text]] [[docs/a]] [[', false)
+  const medianMs = (line: string) => {
+    const samples: number[] = []
+    let out = renderInertLine(line, false)
+    for (let i = 0; i < 3; i++) {
+      const t0 = performance.now()
+      out = renderInertLine(line, false)
+      samples.push(performance.now() - t0)
+    }
+    samples.sort((a, b) => a - b)
+    return { ms: samples[1], out }
+  }
+  const checkLinear = (label: string, s10k: string, s30k: string, s100k: string, spans30k: number, spans100k: number) => {
+    const m10 = medianMs(s10k)
+    const m30 = medianMs(s30k)
+    const m100 = medianMs(s100k)
+    expect(m30.out.html.match(/class="lc-syntax"/g)?.length ?? 0, `${label}: 30k lc-syntax count`).toBe(spans30k)
+    expect(m100.out.html.match(/class="lc-syntax"/g)?.length ?? 0, `${label}: 100k lc-syntax count`).toBe(spans100k)
+    expect(m30.ms, `${label} 30k=${m30.ms.toFixed(1)}ms (10k=${m10.ms.toFixed(1)}ms)`).toBeLessThan(200)
+    expect(m100.ms, `${label} 100k=${m100.ms.toFixed(1)}ms (30k=${m30.ms.toFixed(1)}ms)`).toBeLessThan(400)
+    expect(m30.ms / Math.max(m10.ms, 1), `${label} 30k/10k scaling`).toBeLessThan(12)
+    expect(m100.ms / Math.max(m10.ms, 1), `${label} 100k/10k scaling`).toBeLessThan(25)
+  }
+
+  checkLinear('labelled url wikilinks', '[[https://example.test/p|text]] '.repeat(312), '[[https://example.test/p|text]] '.repeat(937), '[[https://example.test/p|text]] '.repeat(3_125), 1_874, 6_250)
+  checkLinear('labelled path wikilinks', '[[docs/mind_page|mind page]] '.repeat(344), '[[docs/mind_page|mind page]] '.repeat(1_034), '[[docs/mind_page|mind page]] '.repeat(3_448), 2_068, 6_896)
+  checkLinear('bare wikilinks', '[[docs/mind_page]] '.repeat(526), '[[docs/mind_page]] '.repeat(1_578), '[[docs/mind_page]] '.repeat(5_263), 1_578, 5_263)
+  checkLinear('unclosed [[', '[['.repeat(5_000), '[['.repeat(15_000), '[['.repeat(50_000), 0, 0)
+  checkLinear('unclosed [[ + words', '[[word '.repeat(1_428), '[[word '.repeat(4_285), '[[word '.repeat(14_285), 0, 0)
+  checkLinear('unclosed [[ + trailing ]]', '[[a'.repeat(3_333) + ']]', '[[a'.repeat(10_000) + ']]', '[[a'.repeat(33_333) + ']]', 1, 1)
+})
+
+test('close keeps remembered comparison: reopening draws at once with no loading frame and starts one background read', async () => {
+  const flush = () => new Promise<void>(r => setTimeout(r, 0))
+  const reads: Array<{ savedId: string; background: boolean; gate: ReturnType<typeof deferred<PreviousCopy | null>> }> = []
+  const published: Array<LastChangeView | null> = []
+  const ctrl = createLastChangeController({
+    canShow: () => true,
+    resolveItem: id => (id === 'a' ? { id: 'a', savedId: 'sa', text: 'A2' } : null),
+    findPrevious: (savedId, _text, _cancelled, options) => {
+      const gate = deferred<PreviousCopy | null>()
+      reads.push({ savedId, background: !!options?.background, gate })
+      return gate.promise
+    },
+    onChange: v => published.push(v),
+  })
+
+  expect(ctrl.show('a')).toBe(true)
+  expect(reads.length).toBe(1)
+  expect(reads[0].background).toBe(false)
+  reads[0].gate.resolve({ text: 'A1', storedAt: 1000, approximate: false })
+  await flush()
+  expect(ctrl.current()!.html).toContain('A1')
+
+  ctrl.close()
+  expect(ctrl.current()).toBeNull()
+
+  const pubBefore = published.length
+  expect(ctrl.show('a')).toBe(true)
+  expect(published.length, 'draws remembered comparison synchronously in one publish').toBe(pubBefore + 1)
+  expect(decodeNumericRefs(ctrl.current()!.html)).not.toContain('Loading')
+  expect(ctrl.current()!.html).toContain('A1')
+  expect(reads.length, 'starts exactly one background re-read').toBe(2)
+  expect(reads[1].background).toBe(true)
+
+  reads[1].gate.resolve({ text: 'A1', storedAt: 1000, approximate: false })
+  await flush()
+  expect(reads.length).toBe(2)
+})
+
+test('unchanged background re-read after close causes no second draw, keeps opened fold, and avoids re-reads in present sitting', async () => {
+  const flush = () => new Promise<void>(r => setTimeout(r, 0))
+  const before = ['h1', 'k1', 'k2', 'f1', 'f2', 'f3', 'f4', 'k3', 'k4', 'old'].join('\n')
+  const after = ['h1', 'k1', 'k2', 'f1', 'f2', 'f3', 'f4', 'k3', 'k4', 'new'].join('\n')
+  const items = new Map([
+    ['a', { id: 'a', savedId: 'sa', text: after }],
+    ['b', { id: 'b', savedId: 'sb', text: 'B2' }],
+  ])
+  const gates: Array<{ savedId: string; gate: ReturnType<typeof deferred<PreviousCopy | null>> }> = []
+  const published: Array<LastChangeView | null> = []
+  const ctrl = createLastChangeController({
+    canShow: () => true,
+    resolveItem: id => items.get(id) ?? null,
+    findPrevious: savedId => {
+      const gate = deferred<PreviousCopy | null>()
+      gates.push({ savedId, gate })
+      return gate.promise
+    },
+    onChange: v => published.push(v),
+  })
+
+  expect(ctrl.show('a')).toBe(true)
+  gates[0].gate.resolve({ text: before, storedAt: 1000, approximate: false })
+  await flush()
+  ctrl.close()
+
+  expect(ctrl.show('a')).toBe(true)
+  expect(gates.length).toBe(2)
+  expect(ctrl.toggleFold(0)).toBe(true)
+  expect(ctrl.current()!.html).toContain('aria-expanded="true"')
+  expect(ctrl.current()!.html).toContain('f2')
+  const pubAfterFold = published.length
+
+  // Same result settles: zero extra publish and fold remains open
+  gates[1].gate.resolve({ text: before, storedAt: 1000, approximate: false })
+  await flush()
+  expect(published.length, 'equal re-read triggers no second draw').toBe(pubAfterFold)
+  expect(ctrl.current()!.html).toContain('aria-expanded="true"')
+  expect(ctrl.current()!.html).toContain('f2')
+
+  // Switching to B and back to A in the same sitting starts no read for A
+  expect(ctrl.show('b')).toBe(true)
+  gates[2].gate.resolve({ text: 'B1', storedAt: 1000, approximate: false })
+  await flush()
+  const readsBeforeReturn = gates.length
+  expect(ctrl.show('a')).toBe(true)
+  expect(gates.length, 'present-sitting entry starts no read').toBe(readsBeforeReturn)
+  expect(decodeNumericRefs(ctrl.current()!.html)).not.toContain('Loading')
+})
+
+test('differing background re-read after close causes one draw and replaces entry across text, time, status, and uncertainty', async () => {
+  const flush = () => new Promise<void>(r => setTimeout(r, 0))
+  const items = new Map([
+    ['a', { id: 'a', savedId: 'sa', text: 'A2' }],
+    ['b', { id: 'b', savedId: 'sb', text: 'B2' }],
+  ])
+  let pending: ReturnType<typeof deferred<PreviousCopy | null>> | null = null
+  let readCount = 0
+  const published: Array<LastChangeView | null> = []
+  const ctrl = createLastChangeController({
+    canShow: () => true,
+    resolveItem: id => items.get(id) ?? null,
+    findPrevious: () => {
+      readCount++
+      pending = deferred<PreviousCopy | null>()
+      return pending.promise
+    },
+    onChange: v => published.push(v),
+    locale: () => 'en-US',
+  })
+
+  const cases: Array<{ label: string; next: PreviousCopy; check: (v: LastChangeView) => void }> = [
+    {
+      label: 'beforeText',
+      next: { text: 'A1-late', storedAt: 1000, approximate: false },
+      check: v => expect(decodeNumericRefs(v.html)).toContain('A1-late'),
+    },
+    {
+      label: 'storedAt',
+      next: { text: 'A1-late', storedAt: 7_200_000, approximate: false },
+      check: v => expect(v.html).toContain('since '),
+    },
+    {
+      label: 'approximate on',
+      next: { text: 'A1-late', storedAt: null, approximate: true },
+      check: v => expect(decodeNumericRefs(v.html)).toContain(APPROXIMATE_NOTE),
+    },
+    {
+      label: 'approximate off (storedAt still null)',
+      next: { text: 'A1-late', storedAt: null, approximate: false },
+      check: v => {
+        expect(decodeNumericRefs(v.html)).not.toContain(APPROXIMATE_NOTE)
+        expect(v.html).toContain('lc-when-unknown')
+      },
+    },
+    {
+      label: 'showNormal new item',
+      next: { text: null, exhausted: true },
+      check: v => {
+        expect(v.showNormal).toBe(true)
+        expect(v.html).toContain(lc.NEW_ITEM_STATUS)
+      },
+    },
+    {
+      label: 'status bounded vs exhausted',
+      next: { text: null, exhausted: false },
+      check: v => {
+        expect(v.showNormal).toBe(true)
+        expect(v.html).toContain(lc.NO_RECENT_CHANGE_STATUS)
+      },
+    },
+  ]
+
+  expect(ctrl.show('a')).toBe(true)
+  pending!.resolve({ text: 'A1', storedAt: 1000, approximate: false })
+  await flush()
+
+  for (const c of cases) {
+    ctrl.close()
+    const prevPub = published.length
+    expect(ctrl.show('a'), c.label).toBe(true)
+    expect(published.length, `${c.label}: immediate remembered draw`).toBe(prevPub + 1)
+    const htmlBefore = ctrl.current()!.html
+    expect(decodeNumericRefs(htmlBefore), `${c.label}: shows remembered view, not Loading`).not.toContain('Loading')
+    pending!.resolve(c.next)
+    await flush()
+    expect(published.length, `${c.label}: exactly one replacement draw`).toBe(prevPub + 2)
+    expect(ctrl.current()!.html, `${c.label}: html updated`).not.toBe(htmlBefore)
+    c.check(ctrl.current()!)
+
+    // Cache entry was replaced: switching to B and back in same sitting yields updated entry with 0 reads
+    expect(ctrl.show('b')).toBe(true)
+    pending!.resolve({ text: 'B1', storedAt: 1000, approximate: false })
+    await flush()
+    const countBeforeBack = readCount
+    expect(ctrl.show('a')).toBe(true)
+    expect(readCount, `${c.label}: replaced entry is fresh in sitting`).toBe(countBeforeBack)
+    c.check(ctrl.current()!)
+  }
+})
+
+test('failed background re-read after close leaves remembered comparison and opened fold standing', async () => {
+  const flush = () => new Promise<void>(r => setTimeout(r, 0))
+  const before = ['h', 'k1', 'k2', 'f1', 'f2', 'f3', 'k3', 'k4', 'old'].join('\n')
+  const after = ['h', 'k1', 'k2', 'f1', 'f2', 'f3', 'k3', 'k4', 'new'].join('\n')
+  const errors: unknown[] = []
+  const published: Array<LastChangeView | null> = []
+  let pending: ReturnType<typeof deferred<PreviousCopy | null>> | null = null
+  const ctrl = createLastChangeController({
+    canShow: () => true,
+    resolveItem: id => (id === 'a' ? { id: 'a', savedId: 'sa', text: after } : null),
+    findPrevious: () => {
+      pending = deferred<PreviousCopy | null>()
+      return pending.promise
+    },
+    onChange: v => published.push(v),
+    onError: e => errors.push(e),
+  })
+
+  expect(ctrl.show('a')).toBe(true)
+  pending!.resolve({ text: before, storedAt: 1000, approximate: false })
+  await flush()
+
+  ctrl.close()
+  expect(ctrl.show('a')).toBe(true)
+  expect(ctrl.toggleFold(0)).toBe(true)
+  const pubBeforeErr = published.length
+
+  pending!.reject(new Error('offline'))
+  await flush()
+  expect(errors.length).toBe(1)
+  expect(published.length, 'failed re-read triggers no error redraw').toBe(pubBeforeErr)
+  expect(ctrl.current()!.html).not.toContain('Could not load')
+  expect(ctrl.current()!.html).toContain('old')
+  expect(ctrl.current()!.html).toContain('aria-expanded="true"')
+})
+
+test('row switch to an earlier-sitting entry draws at once and revalidates, while present-sitting entry starts no read', async () => {
+  const flush = () => new Promise<void>(r => setTimeout(r, 0))
+  const items = new Map([
+    ['a', { id: 'a', savedId: 'sa', text: 'A2' }],
+    ['b', { id: 'b', savedId: 'sb', text: 'B2' }],
+  ])
+  const reads: Array<{ savedId: string; background: boolean; gate: ReturnType<typeof deferred<PreviousCopy | null>> }> = []
+  const published: Array<LastChangeView | null> = []
+  const ctrl = createLastChangeController({
+    canShow: () => true,
+    resolveItem: id => items.get(id) ?? null,
+    findPrevious: (savedId, _text, _cancelled, options) => {
+      const gate = deferred<PreviousCopy | null>()
+      reads.push({ savedId, background: !!options?.background, gate })
+      return gate.promise
+    },
+    onChange: v => published.push(v),
+  })
+
+  // Warm both A and B in sitting 0
+  expect(ctrl.show('a')).toBe(true)
+  reads[0].gate.resolve({ text: 'A1', storedAt: 1000, approximate: false })
+  await flush()
+  expect(ctrl.show('b')).toBe(true)
+  reads[1].gate.resolve({ text: 'B1', storedAt: 2000, approximate: false })
+  await flush()
+
+  // Close begins sitting 1; reopen A and finish its re-read
+  ctrl.close()
+  expect(ctrl.show('a')).toBe(true)
+  reads[2].gate.resolve({ text: 'A1', storedAt: 1000, approximate: false })
+  await flush()
+
+  // Switch to B (still from sitting 0): instant draw, no Loading, 1 background re-read
+  const pubBeforeB = published.length
+  expect(ctrl.show('b')).toBe(true)
+  expect(published.length).toBe(pubBeforeB + 1)
+  expect(decodeNumericRefs(ctrl.current()!.html)).not.toContain('Loading')
+  expect(ctrl.current()!.html).toContain('B1')
+  expect(reads.length).toBe(4)
+  expect(reads[3].savedId).toBe('sb')
+  expect(reads[3].background).toBe(true)
+
+  // B's re-read returns a fresher copy -> replaces in one draw
+  reads[3].gate.resolve({ text: 'B1-fresh', storedAt: 2500, approximate: false })
+  await flush()
+  expect(published.length).toBe(pubBeforeB + 2)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('B1-fresh')
+
+  // Switch back to A (already refreshed in sitting 1): instant draw, ZERO reads
+  expect(ctrl.show('a')).toBe(true)
+  expect(reads.length).toBe(4)
+  expect(ctrl.current()!.html).toContain('A1')
+})
+
+test('background queue re-reads earlier-sitting entries within cap 60, concurrency 2, and hidden guard, and close forgets failed bg reads', async () => {
+  const flush = () => new Promise<void>(r => setTimeout(r, 0))
+  const items = new Map<string, { id: string; savedId: string; text: string }>([
+    ['fg', { id: 'fg', savedId: 'sfg', text: 'fg-v2' }],
+  ])
+  const ids: string[] = []
+  for (let i = 0; i < 65; i++) {
+    const id = `r${i}`
+    ids.push(id)
+    items.set(id, { id, savedId: `s${id}`, text: `v2-${i}` })
+  }
+  let hidden = false
+  let activeBg = 0
+  let maxActiveBg = 0
+  let failRow0 = true
+  const seenBg = new Map<string, number>()
+  const pendingBg: Array<{ savedId: string; gate: ReturnType<typeof deferred<PreviousCopy | null>> }> = []
+  const ctrl = createLastChangeController({
+    canShow: () => true,
+    isHidden: () => hidden,
+    resolveItem: id => items.get(id) ?? null,
+    findPrevious: (savedId, _text, _cancelled, options) => {
+      if (savedId === 'sfg') return Promise.resolve({ text: 'fg-v1', storedAt: 1000, approximate: false })
+      expect(options?.background).toBe(true)
+      seenBg.set(savedId, (seenBg.get(savedId) ?? 0) + 1)
+      if (savedId === 'sr0' && failRow0) return Promise.reject(new Error('transient'))
+      activeBg++
+      if (activeBg > maxActiveBg) maxActiveBg = activeBg
+      const gate = deferred<PreviousCopy | null>()
+      pendingBg.push({ savedId, gate })
+      return gate.promise.finally(() => {
+        activeBg--
+      })
+    },
+    onChange: () => {},
+  })
+
+  // Sitting 0: warm all 60 capped rows (r0 fails once and is remembered as failed)
+  expect(ctrl.show('fg')).toBe(true)
+  await flush()
+  ctrl.prefetch(ids)
+  while (pendingBg.length > 0) {
+    expect(maxActiveBg).toBeLessThanOrEqual(2)
+    const next = pendingBg.shift()!
+    next.gate.resolve({ text: `v1-${next.savedId}`, storedAt: 1000, approximate: false })
+    await flush()
+  }
+  expect(seenBg.size).toBe(60)
+  expect(seenBg.has('sr60')).toBe(false)
+  expect(seenBg.get('sr0')).toBe(1)
+
+  // Resubmitting in the same sitting does NOT re-read fresh rows or retry failed r0
+  ctrl.prefetch(ids)
+  await flush()
+  expect(pendingBg.length).toBe(0)
+  expect(seenBg.get('sr0')).toBe(1)
+
+  // Close begins sitting 1 and forgets failedBg; keep page hidden first
+  ctrl.close()
+  failRow0 = false
+  seenBg.clear()
+  maxActiveBg = 0
+  hidden = true
+  expect(ctrl.show('fg')).toBe(true)
+  expect(decodeNumericRefs(ctrl.current()!.html), 'reopened fg shows remembered view without Loading').toContain('fg-v1')
+  expect(decodeNumericRefs(ctrl.current()!.html)).not.toContain('Loading')
+  await flush()
+  ctrl.prefetch(ids)
+  expect(pendingBg.length, 'hidden page runs zero background re-reads').toBe(0)
+
+  // Unhide: queue re-reads all 60 earlier-sitting entries (including previously failed r0) at concurrency <= 2
+  hidden = false
+  ctrl.onVisibilityChange()
+  expect(pendingBg.length).toBe(2)
+  while (pendingBg.length > 0) {
+    expect(maxActiveBg).toBeLessThanOrEqual(2)
+    const next = pendingBg.shift()!
+    next.gate.resolve({ text: `v1b-${next.savedId}`, storedAt: 2000, approximate: false })
+    await flush()
+  }
+  expect(seenBg.size).toBe(60)
+  expect(seenBg.get('sr0'), 'close forgot failed background read for r0').toBe(1)
+  expect(seenBg.has('sr60'), 'cap 60 still enforced').toBe(false)
+  expect(maxActiveBg).toBe(2)
+})
+
+test('lost target without owner close keeps memory and revalidates on return, while canShow false, reset, and leaveAccount empty it', async () => {
+  const flush = () => new Promise<void>(r => setTimeout(r, 0))
+  let allowed = true
+  const items = new Map<string, { id: string; savedId: string | null; text: string }>([
+    ['a', { id: 'a', savedId: 'sa', text: 'A2' }],
+    ['b', { id: 'b', savedId: 'sb', text: 'B2' }],
+    ['u', { id: 'u', savedId: null, text: 'unsaved' }],
+  ])
+  const reads: Array<{ savedId: string; background: boolean; gate: ReturnType<typeof deferred<PreviousCopy | null>> }> = []
+  const ctrl = createLastChangeController({
+    canShow: () => allowed,
+    resolveItem: id => items.get(id) ?? null,
+    findPrevious: (savedId, _text, _cancelled, options) => {
+      const gate = deferred<PreviousCopy | null>()
+      reads.push({ savedId, background: !!options?.background, gate })
+      return gate.promise
+    },
+    onChange: () => {},
+  })
+
+  // Warm A and B
+  expect(ctrl.show('a')).toBe(true)
+  reads[0].gate.resolve({ text: 'A1', storedAt: 1000, approximate: false })
+  await flush()
+  expect(ctrl.show('b')).toBe(true)
+  reads[1].gate.resolve({ text: 'B1', storedAt: 1000, approximate: false })
+  await flush()
+
+  // Lost target via show(null) (e.g. Back to query with no target): clears view, keeps memory, starts new sitting
+  expect(ctrl.show(null)).toBe(false)
+  expect(ctrl.current()).toBeNull()
+  expect(ctrl.show('a')).toBe(true)
+  expect(decodeNumericRefs(ctrl.current()!.html)).not.toContain('Loading')
+  expect(ctrl.current()!.html).toContain('A1')
+  expect(reads.length).toBe(3)
+  expect(reads[2].background).toBe(true)
+  reads[2].gate.resolve({ text: 'A1', storedAt: 1000, approximate: false })
+  await flush()
+
+  // Lost target via unsaved item keeps memory too
+  expect(ctrl.show('u')).toBe(false)
+  expect(ctrl.show('a')).toBe(true)
+  expect(decodeNumericRefs(ctrl.current()!.html)).not.toContain('Loading')
+  expect(reads.length).toBe(4)
+  reads[3].gate.resolve({ text: 'A1', storedAt: 1000, approximate: false })
+  await flush()
+
+  // Emptied target drops that item's own entry while keeping B's memory
+  items.get('a')!.text = ''
+  ctrl.onItemText('a', '', false)
+  expect(ctrl.current()).toBeNull()
+  expect(ctrl.show('b')).toBe(true)
+  expect(decodeNumericRefs(ctrl.current()!.html)).not.toContain('Loading')
+  expect(ctrl.current()!.html).toContain('B1')
+  expect(reads.length).toBe(5)
+  reads[4].gate.resolve({ text: 'B1', storedAt: 1000, approximate: false })
+  await flush()
+
+  // Remote emptied target drops that item while keeping B's memory
+  items.get('a')!.text = 'A2'
+  expect(ctrl.show('a')).toBe(true)
+  reads[5].gate.resolve({ text: 'A1', storedAt: 1000, approximate: false })
+  await flush()
+  items.get('a')!.text = ''
+  ctrl.onItemText('a', '', true)
+  expect(ctrl.current()).toBeNull()
+  expect(ctrl.show('b')).toBe(true)
+  expect(decodeNumericRefs(ctrl.current()!.html)).not.toContain('Loading')
+  expect(reads.length).toBe(7)
+  reads[6].gate.resolve({ text: 'B1', storedAt: 1000, approximate: false })
+  await flush()
+
+  // Page that may not show the view empties memory (via show, onHistoryStored, prefetch, onVisibilityChange)
+  allowed = false
+  expect(ctrl.show('b')).toBe(false)
+  allowed = true
+  expect(ctrl.show('b')).toBe(true)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('Loading last change...')
+  expect(reads.length).toBe(8)
+  expect(reads[7].background).toBe(false)
+  reads[7].gate.resolve({ text: 'B1', storedAt: 1000, approximate: false })
+  await flush()
+
+  allowed = false
+  ctrl.onHistoryStored('b', 'sb')
+  allowed = true
+  expect(ctrl.show('b')).toBe(true)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('Loading last change...')
+  expect(reads.length).toBe(9)
+  reads[8].gate.resolve({ text: 'B1', storedAt: 1000, approximate: false })
+  await flush()
+
+  allowed = false
+  ctrl.prefetch(['b'])
+  allowed = true
+  expect(ctrl.show('b')).toBe(true)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('Loading last change...')
+  expect(reads.length).toBe(10)
+  reads[9].gate.resolve({ text: 'B1', storedAt: 1000, approximate: false })
+  await flush()
+
+  // reset() empties memory
+  ctrl.reset()
+  expect(ctrl.show('b')).toBe(true)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('Loading last change...')
+  expect(reads.length).toBe(11)
+  reads[10].gate.resolve({ text: 'B1', storedAt: 1000, approximate: false })
+  await flush()
+
+  // leaveAccount() empties memory and permanently refuses future opens
+  ctrl.leaveAccount()
+  expect(ctrl.current()).toBeNull()
+  expect(ctrl.show('b')).toBe(false)
+  expect(reads.length).toBe(11)
+})
+
+test('superseded hidden-tab prefetch with deferred decryption does not overwrite newer cached comparison', async () => {
+  const flush = () => new Promise<void>(r => setTimeout(r, 0))
+  const items = new Map([
+    ['a', { id: 'a', savedId: 'sa', text: 'A2' }],
+    ['b', { id: 'b', savedId: 'sb', text: 'B2' }],
+  ])
+  const docsBySaved = new Map<string, FakeDoc[]>([
+    ['sa', [{ id: 'a1', time: 1000, saved_at: 1000, text: 'A1-old' }]],
+    ['sb', [{ id: 'b1', time: 1000, saved_at: 1000, text: 'B1' }]],
+  ])
+  let hidden = false
+  let holdNextPrefetchDecrypt = false
+  let heldDecrypt: ReturnType<typeof deferred<string | null>> | null = null
+  let totalReads = 0
+
+  const ctrl = createLastChangeController({
+    canShow: () => true,
+    isHidden: () => hidden,
+    resolveItem: id => items.get(id) ?? null,
+    findPrevious: (savedId, currentText, cancelled, options) => {
+      totalReads++
+      const base = makeCommonReader(docsBySaved.get(savedId) ?? [])
+      const holdThis = savedId === 'sa' && !!options?.background && holdNextPrefetchDecrypt
+      if (holdThis) holdNextPrefetchDecrypt = false
+      return findPreviousCopy(currentText, {
+        ...base.reader,
+        cancelled,
+        speculativeLegacy: !options?.background,
+        decryptText: async entry => {
+          if (holdThis) {
+            heldDecrypt = deferred<string | null>()
+            return heldDecrypt.promise
+          }
+          return base.reader.decryptText(entry)
+        },
+      })
+    },
+    onChange: () => {},
+  })
+
+  // Warm A and B, close, reopen B, and start prefetching A with decryption held on A1-old
+  expect(ctrl.show('a')).toBe(true)
+  await flush()
+  expect(ctrl.show('b')).toBe(true)
+  await flush()
+  expect(totalReads).toBe(2)
+
+  ctrl.close()
+  expect(ctrl.show('b')).toBe(true)
+  await flush()
+  holdNextPrefetchDecrypt = true
+  ctrl.prefetch(['a'])
+  await flush()
+  expect(heldDecrypt, 'prefetch decryption of A1-old is held').not.toBeNull()
+  expect(totalReads).toBe(4)
+
+  // Hide tab, land newer copy A1-new (item text unchanged), select A while hidden
+  hidden = true
+  docsBySaved.get('sa')!.push({ id: 'a2', time: 1500, saved_at: 1500, text: 'A1-new' })
+  expect(ctrl.show('a')).toBe(true)
+  await flush()
+  expect(decodeNumericRefs(ctrl.current()!.html), 'replacement read shows A1-new').toContain('A1-new')
+  expect(totalReads).toBe(5)
+
+  // Unhide tab, release superseded A1-old decryption, then switch B -> A
+  hidden = false
+  heldDecrypt!.resolve('A1-old')
+  await flush()
+  expect(ctrl.show('b')).toBe(true)
+  expect(ctrl.show('a')).toBe(true)
+  expect(decodeNumericRefs(ctrl.current()!.html), 'superseded read did not overwrite A1-new').toContain('A1-new')
+  expect(totalReads, 'B -> A uses fresh A1-new entry with zero extra reads').toBe(5)
 })
