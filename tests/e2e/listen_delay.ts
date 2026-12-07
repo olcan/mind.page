@@ -160,7 +160,13 @@ export async function loseFirstListenAck(page: Page, armed: () => boolean): Prom
       consumed = true
       resolveConsumed()
     }
-    if (taken || !armed() || req.method() !== 'GET' || params.get('AID') !== '0' || params.get('CI') !== '0') return route.continue()
+    if (taken || req.method() !== 'GET' || params.get('AID') !== '0' || params.get('CI') !== '0') return route.continue()
+    // a first burst asked for before `armed()` is HELD, never answered: the page before the
+    // sign-in's own reload must not receive the query's documents. The persistent cache would keep
+    // them, the reloaded page would ask with a resume token and start from the cache, and nothing
+    // would stall (a red gate of 2026-12-07, on a busy machine). The reload ends that page and its
+    // request; the reloaded page's own request comes after the line that arms (`armed`)
+    if (!armed()) return
     taken = true
     const reqHeaders: Record<string, string> = {}
     for (const [k, v] of Object.entries(req.headers())) if (k.toLowerCase() !== 'accept-encoding') reqHeaders[k] = v
