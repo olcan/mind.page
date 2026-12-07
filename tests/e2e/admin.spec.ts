@@ -10,6 +10,7 @@ import {
   interceptMindItems,
   itemRecord as readItemRecord,
   loadAdmin,
+  loadAdminRecovering,
   loadAnonymous,
   laneProjectId,
   readItemState,
@@ -20,7 +21,7 @@ import {
   type TestUser,
 } from './helpers.js'
 import { savedId } from './editor_helpers.js'
-import { delayFirstListen } from './listen_delay.js'
+import { delayFirstListen, loseFirstListenAck } from './listen_delay.js'
 
 // write-path tests: signed in as the admin uid with ?user=anonymous, the app acts on the seeded
 // anonymous account with write access (as on mindbox.io); these run after the baseline project
@@ -55,6 +56,29 @@ test('admin signs in and acts on the anonymous account with write access', async
     await page.evaluate(async () => await (window._create('/_gc', { command: true, return_alerts: true }) as any)),
     '/_gc anonymous refusal'
   ).toContain('signed-in owner')
+})
+
+test('a sign-in whose Listen stream lost its acknowledgement is recovered by one reload of the signed-in page', async ({ page }) => {
+  // the emulator's fault behind this lane's rare 90 s sign-in stall, made on purpose
+  // (loseFirstListenAck in listen_delay.ts): the signed-in page's first Listen burst comes without
+  // the listen's acknowledgement. The page takes it whole (it asks on with the burst's last id) and
+  // stays uninitialized; the recovering sign-in (signInRecovering in helpers.ts), its stall clock
+  // started at that request, reloads the page once, and the new document gets its items. It runs
+  // BEFORE the install, on the seeded account: the emulator's own burst there is far under the 200
+  // envelopes at which a replay has lost its beginning by itself, so its acknowledgement is there
+  // to take out
+  let resumed = false
+  page.on('console', m => void (/resuming signin/.test(m.text()) && (resumed = true)))
+  const loss = await loseFirstListenAck(page, () => resumed)
+  try {
+    let tookBurst: boolean | null = null
+    const reloaded = await loadAdminRecovering(page, { stallMs: 3_000, armed: loss.consumed, beforeReload: () => void (tookBurst = loss.wasConsumed()) })
+    expect(loss.lost, "the signed-in page's first Listen burst was answered without its acknowledgement").toBe(true)
+    expect(tookBurst, 'the stalled page had taken that burst whole before the reload').toBe(true)
+    expect(reloaded, 'the recovering sign-in reloaded the stalled page').toBe(true)
+  } finally {
+    await loss.stop()
+  }
 })
 
 test('installs mind.items with tests', async ({ page }) => {
@@ -1121,7 +1145,10 @@ test('the autodep tag applies to descendants only, order-independently, before a
   // moment the root's tag goes, regains it when the tag returns, drops it when the root is
   // renamed (the old label's subtree recomputed too) and regains it when the name returns; a
   // reload agrees
-  await loadAdmin(page)
+  // (this row's sign-in timed out after 90 s in three full gates; the two whose traces kept the
+  // stream show it without the listen's acknowledgement. The recovering load reloads such a page
+  // once and logs it, see signInRecovering in helpers.ts)
+  await loadAdminRecovering(page)
   const idOf = (name: string) => page.evaluate(n => (window._item(n, true) as any)?.id ?? null, name)
   const depsOf = (name: string) => page.evaluate(n => (window._item(n, true) as any)?.dependencies ?? null, name)
   const create = async (text: string) => {

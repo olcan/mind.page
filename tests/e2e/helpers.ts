@@ -6,6 +6,7 @@ import { getApps, initializeApp } from 'firebase-admin/app'
 import { getAuth } from 'firebase-admin/auth'
 import { getFirestore } from 'firebase-admin/firestore'
 import { createHash } from 'crypto'
+import { awaitSignedIn, signInLookOf, type SignInLook } from './signin_recovery.js'
 
 // app globals used via page.evaluate (see window._* in index.svelte and client.ts)
 declare global {
@@ -171,9 +172,9 @@ export async function loadAnonymous(page: Page) {
   await waitForApp(page)
 }
 
-// signs in as a test user on the given url and waits for the reloaded app to be signed in; the
-// sign-in is not awaited in-page since the app reloads itself when the auth state changes
-export async function signIn(page: Page, user: TestUser, url = '/') {
+// submits a test user's sign-in on the given url; it is not awaited in-page since the app reloads
+// itself when the auth state changes
+async function submitSignIn(page: Page, user: TestUser, url: string) {
   const token = await customToken(user)
   await page.goto(url)
   // fails fast if the served build predates the signInWithCustomToken export in client.ts
@@ -183,13 +184,61 @@ export async function signIn(page: Page, user: TestUser, url = '/') {
     // an anonymous visitor (whose welcome prompt would otherwise stay open, queueing later modals)
     sessionStorage.setItem('mindpage_signin_pending', '1')
     document.cookie = '__session=signin_pending;max-age=600'
+    ;(window as any).__e2e_signin_submitted = true // (this document's mark: the app's own reload replaces it, see signInLookOf)
     void window.firebase.auth.signInWithCustomToken(window.firebase.auth.getAuth(window.firebase), token)
   }, token)
+}
+
+// signs in as a test user on the given url and waits for the reloaded app to be signed in
+export async function signIn(page: Page, user: TestUser, url = '/') {
+  await submitSignIn(page, user, url)
   await expect
     .poll(() => page.evaluate(() => window._init_time > 0 && window._readonly === false).catch(() => false), {
       timeout: 90_000,
     })
     .toBe(true)
+}
+
+export type SignInRecovery = {
+  stallMs?: number // how long an eligible document may stay as it is before the one reload (30 s)
+  armed?: Promise<unknown> // where given, that clock starts only once this has resolved (a row that makes the fault on purpose)
+  beforeReload?: () => void // called right before the one reload
+}
+
+// signIn for a row whose sign-in has met the Firestore emulator's lost Listen acknowledgement: in
+// the kept traces of two red gates the stream that reached the signed-in page began at its third
+// and at its fourth message and had no ADD for its target, where a healthy stream begins with it.
+// The SDK disregards a target's documents while its add is unacknowledged, so the app got no first
+// snapshot and never began to initialize (the vault's issue "E2E Sign In Got No Items For 90
+// Seconds In A Full Gate"; why the emulator does it is open). Here a document that signInLookOf
+// calls eligible (a replacement of the submitting one, with the expected user, uninitialized, no
+// dialog) is reloaded ONCE where it stays so for `stallMs`; the one budget of 90 s covers the
+// app's own navigation, the stall, the reload and every look. Any other page fails as with
+// signIn. Resolves to whether the page was reloaded; the reload is logged
+export async function signInRecovering(page: Page, user: TestUser, url = '/', recovery: SignInRecovery = {}): Promise<boolean> {
+  await submitSignIn(page, user, url)
+  const look = `(${signInLookOf.toString()})(window, ${JSON.stringify(user.uid)})`
+  // settles with `late` where the work does not settle within the time
+  const within = <T>(work: Promise<T>, ms: number, late: T) =>
+    new Promise<T>(resolve => {
+      const timer = setTimeout(() => resolve(late), Math.max(0, ms))
+      const settle = (value: T) => (clearTimeout(timer), resolve(value))
+      work.then(settle, () => settle(late))
+    })
+  return awaitSignedIn({
+    who: user.email,
+    look: timeoutMs => within<SignInLook>(page.evaluate(look), timeoutMs, null),
+    reload: async timeoutMs => {
+      recovery.beforeReload?.()
+      await page.reload({ waitUntil: 'commit', timeout: Math.max(1, timeoutMs) })
+    },
+    now: Date.now,
+    sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+    log: line => console.warn(line),
+    budgetMs: 90_000,
+    stallMs: recovery.stallMs ?? 30_000,
+    armed: recovery.armed,
+  })
 }
 
 // signs in as the admin uid and loads the anonymous account with write access (see ADMIN).
@@ -200,15 +249,29 @@ export async function signIn(page: Page, user: TestUser, url = '/') {
 // LOCAL-ONLY, fail-fast: the gate requires the mind.items checkout and always uses the fake
 // token -- there is no real-github mode (an ambient GITHUB_TOKEN must never leak into a traced
 // browser context, and a post-navigation token swap could not establish one reliably anyway)
-export async function loadAdmin(page: Page): Promise<void> {
+async function prepareAdminLoad(page: Page): Promise<void> {
   const local = await interceptMindItems(page)
   if (!local)
     throw new Error(
       'mind.items local checkout required (default ../mind.items, override with MIND_ITEMS_DIR): the mind.items install path never uses real github'
     )
   await useGithubToken(page)
+}
+
+// the admin load itself (its rules are above, at its preparation)
+export async function loadAdmin(page: Page): Promise<void> {
+  await prepareAdminLoad(page)
   await signIn(page, ADMIN, '/?user=anonymous')
   await waitForApp(page)
+}
+
+// loadAdmin with signInRecovering, for the one row whose sign-in stalled in full gates (and the
+// row that makes that stall on purpose); resolves to whether the page was reloaded
+export async function loadAdminRecovering(page: Page, recovery?: SignInRecovery): Promise<boolean> {
+  await prepareAdminLoad(page)
+  const reloaded = await signInRecovering(page, ADMIN, '/?user=anonymous', recovery)
+  await waitForApp(page)
+  return reloaded
 }
 
 // signs in as a regular user and loads their personal account
