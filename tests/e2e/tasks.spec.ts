@@ -15133,6 +15133,129 @@ test('do-not-disturb mode: toolbar button turns on, holds new waiting row behind
       'turning DND off writes nothing to todoer global store',
     ).toBeUndefined()
 
+    // 4. A todo held for a matched timer wake stays held in the open window after another
+    //    device's order save clears `unsnoozed` and `wake` behind the pages, then shows once
+    //    the mode is turned off
+    const oneStoreName = `global_store_${oneId}`
+    const oneState = (p: Page) =>
+      p.evaluate(
+        ([id, name]) => {
+          const it = window._item('id:' + id, true) as any
+          const t = it?._global_store?._todoer
+          return {
+            snoozed: typeof t?.snoozed == 'number' ? (t.snoozed > 0 ? 'future' : t.snoozed) : null,
+            hasUnsnoozed: !!t && Object.hasOwn(t, 'unsnoozed'),
+            hasWake: !!t && Object.hasOwn(t, 'wake'),
+            by: t?.wake?.by ?? null,
+            matched: typeof t?.unsnoozed == 'number' && t?.wake?.at === t?.unsnoozed,
+            settled: !!it && !it.pending_task('save_global_store') && (window as any).__hiddenSettled(name) === true,
+          }
+        },
+        [oneId, oneStoreName],
+      )
+    const clearedQuiet = { snoozed: 0, hasUnsnoozed: false, hasWake: false, by: null, matched: false, settled: true }
+    await expect
+      .poll(async () => [await oneState(a), await oneState(b)], {
+        message: 'both pages cleared #dnd_one wake record after release and owe no save',
+        timeout: 30_000,
+      })
+      .toEqual([clearedQuiet, clearedQuiet])
+    await a.bringToFront()
+    await a.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+    await a.locator('.key-buttons-guests > button[data-guest="dnd"]').click({ timeout: 15_000 })
+    await expect.poll(() => dndRowInfo(a), { message: 'orange row returns on A with 0 waiting', timeout: 10_000 }).toMatchObject({
+      count: '0',
+      text: 'do not disturb 0 waiting',
+    })
+    await expect.poll(() => dndRowInfo(b), { message: 'orange row returns on B with 0 waiting', timeout: 30_000 }).toMatchObject({
+      count: '0',
+      text: 'do not disturb 0 waiting',
+    })
+    await primary.evaluate(
+      ([id, future]) => {
+        const todoer = window._item('#todoer') as any
+        todoer.eval(`_snooze(_item(${JSON.stringify('id:' + id)}), { time: ${future}, notify: false })`)
+        todoer.eval('_rerender_todoer_widgets()')
+      },
+      [oneId, Date.now() + 3_600_000] as const,
+    )
+    await expect
+      .poll(async () => [(await mainRowNames(a)).includes('#dnd_one'), (await mainRowNames(b)).includes('#dnd_one')], {
+        message: '#dnd_one leaves main list on both pages when snoozed',
+        timeout: 30_000,
+      })
+      .toEqual([false, false])
+    await expect
+      .poll(async () => [await oneState(a), await oneState(b)], {
+        message: 'both pages hold snoozed #dnd_one and owe no save',
+        timeout: 30_000,
+      })
+      .toEqual([
+        { snoozed: 'future', hasUnsnoozed: false, hasWake: false, by: null, matched: false, settled: true },
+        { snoozed: 'future', hasUnsnoozed: false, hasWake: false, by: null, matched: false, settled: true },
+      ])
+    await primary.evaluate(id => void ((window._item('id:' + id, true) as any).global_store._todoer.snoozed = Date.now() - 1000), oneId)
+    await primary.evaluate(() => (window._item('#todoer') as any).eval('_on_welcome()'))
+    await expect.poll(() => dndRowInfo(a), { message: 'orange row on A holds woken #dnd_one (1 waiting)', timeout: 30_000 }).toMatchObject({
+      count: '1',
+      text: 'do not disturb 1 waiting',
+    })
+    await expect.poll(() => dndRowInfo(b), { message: 'orange row on B holds woken #dnd_one (1 waiting)', timeout: 30_000 }).toMatchObject({
+      count: '1',
+      text: 'do not disturb 1 waiting',
+    })
+    const wokenQuiet = { snoozed: 0, hasUnsnoozed: true, hasWake: true, by: 'timer', matched: true, settled: true }
+    await expect
+      .poll(async () => [await oneState(a), await oneState(b)], {
+        message: 'both pages hold #dnd_one timer wake and owe no save',
+        timeout: 30_000,
+      })
+      .toEqual([wokenQuiet, wokenQuiet])
+    const oneDoc = (await storeDocId(oneStoreName, DND_USER, DND_SECRET))!
+    const oneStore = await serverStore(oneStoreName, DND_USER, DND_SECRET)
+    expect(oneStore?._todoer?.wake?.by, 'server store carries timer wake before clearing').toBe('timer')
+    const clearedTodoer = { ...oneStore._todoer }
+    delete clearedTodoer.unsnoozed
+    delete clearedTodoer.wake
+    await writeStore(oneDoc, oneStoreName, { ...oneStore, _todoer: clearedTodoer }, DND_USER, DND_SECRET)
+    await expect
+      .poll(async () => [await oneState(a), await oneState(b)], {
+        message: 'both pages took the cleared #dnd_one store without unsnoozed or wake',
+        timeout: 30_000,
+      })
+      .toEqual([clearedQuiet, clearedQuiet])
+    expect(await dndRowInfo(a), 'orange row on A keeps holding #dnd_one after record is cleared').toMatchObject({
+      count: '1',
+      text: 'do not disturb 1 waiting',
+    })
+    expect(await dndRowInfo(b), 'orange row on B keeps holding #dnd_one after record is cleared').toMatchObject({
+      count: '1',
+      text: 'do not disturb 1 waiting',
+    })
+    expect(await mainRowNames(a), '#dnd_one stays out of A main list after record is cleared').not.toContain('#dnd_one')
+    expect(await mainRowNames(b), '#dnd_one stays out of B main list after record is cleared').not.toContain('#dnd_one')
+    await a.evaluate(() => (window._item('#todoer') as any).eval('_rerender_todoer_widgets()'))
+    await b.evaluate(() => (window._item('#todoer') as any).eval('_rerender_todoer_widgets()'))
+    expect(await dndRowInfo(a), 'orange row on A still holds #dnd_one after a subsequent redraw').toMatchObject({
+      count: '1',
+      text: 'do not disturb 1 waiting',
+    })
+    expect(await dndRowInfo(b), 'orange row on B still holds #dnd_one after a subsequent redraw').toMatchObject({
+      count: '1',
+      text: 'do not disturb 1 waiting',
+    })
+    expect(await mainRowNames(a), '#dnd_one stays out of A main list after redraw').not.toContain('#dnd_one')
+    expect(await mainRowNames(b), '#dnd_one stays out of B main list after redraw').not.toContain('#dnd_one')
+    await mainWidget(a).locator(':scope > .dnd-row').click({ timeout: 15_000 })
+    await expect(mainWidget(a).locator(':scope > .dnd-row'), 'orange row disappears on A after step 4 release').toHaveCount(0, { timeout: 10_000 })
+    await expect(mainWidget(b).locator(':scope > .dnd-row'), 'orange row disappears on B after step 4 release').toHaveCount(0, { timeout: 30_000 })
+    await expect
+      .poll(() => mainRowNames(a).then(rows => [...rows].sort()), { message: '#dnd_one shows on A when DND turns off', timeout: 15_000 })
+      .toEqual(['#dnd_one', '#dnd_reply/0', '#dnd_task', '#dnd_two'])
+    await expect
+      .poll(() => mainRowNames(b).then(rows => [...rows].sort()), { message: '#dnd_one shows on B when DND turns off', timeout: 30_000 })
+      .toEqual(['#dnd_one', '#dnd_reply/0', '#dnd_task', '#dnd_two'])
+
     expect(rowDialogs, 'no unexpected dialogs in DND row').toEqual([])
     expect(errors, 'no console errors in DND row').toEqual([])
     expect(pageErrors, 'no pageerrors in DND row').toEqual([])
