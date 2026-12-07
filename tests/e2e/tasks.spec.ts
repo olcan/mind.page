@@ -5442,8 +5442,9 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       cmdRows.every(r => !r.expanded && r.moreHidden && r.height <= 45 && Math.abs(r.height - singleLineHeight) <= 2),
       `each closed command row is one line high (rows: ${JSON.stringify(cmdRows)})`,
     ).toBe(true)
-    expect(fnRows.map(r => r.name), '#todoer functions table lists only todoer_widget and create_pinned_item').toEqual([
+    expect(fnRows.map(r => r.name), '#todoer functions table lists only todoer_widget, snooze_group and create_pinned_item').toEqual([
       'todoer_widget',
+      'snooze_group',
       'create_pinned_item',
     ])
     expect(fnRows.filter(r => /^[A-Z]/.test(r.name)), '#todoer functions table lists no names in capitals').toEqual([])
@@ -11720,6 +11721,36 @@ test('snooze dialog offers someday, puts someday rows at the bottom of the snooz
         { message: '#sp_later unsnooze clears someday and preserves count and first time', timeout: 30_000 },
       )
       .toEqual({ snoozed: 0, someday: null, count: 1, firstUnchanged: true })
+
+    // 5. A group todo's "snooze all" link (a javascript link to the todoer's window function; here past
+    //    the 200 characters that a row takes for its own text, so the row has no link): one press sends
+    //    the todos that it names to someday, a dated one too (its count goes up), and leaves the group
+    //    todo selected; the group todo itself and the todo that it does not name stay as they are
+    await page.evaluate(
+      () =>
+        void window._create(
+          '#sp_group #todo two old ideas, kept as a group so that this line alone comes back to the main list while they wait in the snoozed list until one is brought back\n' +
+            '- #sp_later an old idea to revisit\n- #sp_dated a deployment to follow up on\n[snooze all](javascript:_snooze_group("sp_group"))',
+        ),
+    )
+    await saved()
+    await selectRow('#sp_group')
+    const snoozeAll = page.locator('.column:not(.hidden) .item a', { hasText: /^snooze all$/ })
+    await expect(snoozeAll, 'group todo shows its snooze all link, in the item alone').toBeVisible({ timeout: 10_000 })
+    await snoozeAll.click()
+    await expect
+      .poll(
+        async () => {
+          const of = async (name: string) => {
+            const s = await persistedTodoer(name)
+            return [s?.snoozed === Number.MAX_SAFE_INTEGER, s?.snooze_count ?? null]
+          }
+          return [await of('#sp_later'), await of('#sp_dated'), await of('#sp_repeat'), await of('#sp_group'), await mainRowNames()]
+        },
+        { message: 'snooze all sends the two named todos to someday and leaves the rest', timeout: 30_000 },
+      )
+      .toEqual([[true, 2], [true, 2], [false, 2], [false, null], ['#sp_group']])
+    expect(await boxNow(), 'the press leaves the group todo selected').toBe('#sp_group')
 
     expect(errors, 'no console errors or pageerrors in snooze count + someday row').toEqual([])
   } finally {
