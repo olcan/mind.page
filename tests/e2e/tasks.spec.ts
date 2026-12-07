@@ -5452,6 +5452,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       ['/delegate', 3],
       ['/notify', 7],
       ['todoer_widget', 5],
+      ['snooze_group', 3],
     ] as const) {
       const row = todoerItem.locator('.core_js_table .function', { has: page.locator('.usage .name', { hasText: name }) }).first()
       await row.locator('.desc').click({ position: { x: 20, y: 10 } })
@@ -11724,8 +11725,9 @@ test('snooze dialog offers someday, puts someday rows at the bottom of the snooz
 
     // 5. A group todo's "snooze all" link (a javascript link to the todoer's window function; here past
     //    the 200 characters that a row takes for its own text, so the row has no link): one press sends
-    //    the todos that it names to someday, a dated one too (its count goes up), and leaves the group
-    //    todo selected; the group todo itself and the todo that it does not name stay as they are
+    //    the todos that it names to someday, a dated one too (its count goes up), says so in the app's
+    //    message box, and leaves the group todo selected; the group todo itself and the todo that it
+    //    does not name stay as they are; a second press says that nothing was left
     await page.evaluate(
       () =>
         void window._create(
@@ -11737,7 +11739,15 @@ test('snooze dialog offers someday, puts someday rows at the bottom of the snooz
     await selectRow('#sp_group')
     const snoozeAll = page.locator('.column:not(.hidden) .item a', { hasText: /^snooze all$/ })
     await expect(snoozeAll, 'group todo shows its snooze all link, in the item alone').toBeVisible({ timeout: 10_000 })
+    const said = page.locator('.modal')
+    const closeSaid = async () => {
+      await page.locator('.background.visible').click({ position: { x: 4, y: 4 } }) // an alert has no buttons: its background closes it
+      await expect(said).toBeHidden()
+    }
     await snoozeAll.click()
+    await expect(said, 'the press says what it did').toBeVisible({ timeout: 10_000 })
+    await expect(said).toHaveText('snoozed 2 todos of #sp_group to someday')
+    await closeSaid()
     await expect
       .poll(
         async () => {
@@ -11751,6 +11761,11 @@ test('snooze dialog offers someday, puts someday rows at the bottom of the snooz
       )
       .toEqual([[true, 2], [true, 2], [false, 2], [false, null], ['#sp_group']])
     expect(await boxNow(), 'the press leaves the group todo selected').toBe('#sp_group')
+    await snoozeAll.click()
+    await expect(said, 'a second press says that nothing was left').toBeVisible({ timeout: 10_000 })
+    await expect(said).toHaveText('nothing to snooze in #sp_group')
+    await closeSaid()
+    expect(await boxNow(), 'the second press leaves the group todo selected too').toBe('#sp_group')
 
     expect(errors, 'no console errors or pageerrors in snooze count + someday row').toEqual([])
   } finally {
