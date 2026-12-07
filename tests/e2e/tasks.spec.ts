@@ -87,6 +87,8 @@ const LAST_CHANGE_SECRET = secretFor(LAST_CHANGE_USER, PHRASE)
 // the last-change feedback row's own account: #todoer + #pusher
 const LAST_CHANGE_FEEDBACK_USER: TestUser = { uid: 'tasks_last_change_fb_e2e', displayName: 'Tasks Last Change Feedback', email: 'tasks_last_change_fb@e2e.test' }
 const LAST_CHANGE_FEEDBACK_SECRET = secretFor(LAST_CHANGE_FEEDBACK_USER, PHRASE)
+// the inline-diff and ticked-box row's own account (uses window._show_last_change directly)
+const LAST_CHANGE_INLINE_USER: TestUser = { uid: 'tasks_last_change_idf_e2e', displayName: 'Tasks Last Change Inline', email: 'tasks_last_change_idf@e2e.test' }
 // the Part B flicker/cache/prefetch row's own account: #todoer alone (single + linked pair)
 const LAST_CHANGE_PARTB_USER: TestUser = { uid: 'tasks_last_change_pb_e2e', displayName: 'Tasks Last Change PartB', email: 'tasks_last_change_pb@e2e.test' }
 const LAST_CHANGE_PARTB_SECRET = secretFor(LAST_CHANGE_PARTB_USER, PHRASE)
@@ -101,9 +103,15 @@ type Command = { doc: string; wrapper: { name: string; item: Record<string, any>
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, BIN_USER, SHORTCUTS_USER, WINDOW_USER, SHIFT_CLICK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER]) {
-    const docs = await db.collection('items').where('user', '==', uid).get()
-    for (const doc of docs.docs) await doc.ref.delete()
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, BIN_USER, SHORTCUTS_USER, WINDOW_USER, SHIFT_CLICK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER]) {
+    // (in batches: deleted one by one, the 600 documents that the file leaves took 30 to 120 ms each
+    // on a quiet machine, the best part of a minute in all, and this hook has two)
+    const docs = (await db.collection('items').where('user', '==', uid).get()).docs
+    for (let i = 0; i < docs.length; i += 400) {
+      const batch = db.batch()
+      for (const doc of docs.slice(i, i + 400)) batch.delete(doc.ref)
+      await batch.commit()
+    }
     await db.collection('users').doc(uid).delete()
   }
 }
@@ -13334,6 +13342,184 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
   }
 })
 
+test('last-change inline diff: marks changed stretch in one-against-one bullet and collapses ticked box to one line', async ({ browser }) => {
+  const db = firestore()
+  for (const col of ['items', 'history']) {
+    const stale = await db.collection(col).where('user', '==', LAST_CHANGE_INLINE_USER.uid).get()
+    for (const doc of stale.docs) await doc.ref.delete()
+  }
+  await db.collection('users').doc(LAST_CHANGE_INLINE_USER.uid).delete()
+
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: false })
+  const page = await context.newPage()
+  const errors: string[] = []
+  page.on('dialog', d => void (d.type() == 'beforeunload' ? d.accept() : d.dismiss()))
+  page.on('console', msg => void (msg.type() == 'error' && !/ERR_NAME_NOT_RESOLVED|#template\/example/.test(msg.text()) && errors.push(msg.text())))
+  page.on('pageerror', err => void errors.push(`pageerror: ${err.message}`))
+
+  try {
+    await signIn(page, LAST_CHANGE_INLINE_USER)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+    const saved = async () =>
+      await expect
+        .poll(() => page.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { timeout: 60_000 })
+        .toBe(true)
+    const histCount = async (itemSavedId: string) =>
+      (await db.collection('history').where('user', '==', LAST_CHANGE_INLINE_USER.uid).where('item', '==', itemSavedId).get()).size
+
+    const v1 = [
+      '#lc_idf_item',
+      'Release checklist',
+      '- Fix teh login redirect after sign-out',
+      '- Keep session timeout unchanged',
+      '- Review the changelog draft',
+      '- Share summary with reviewers',
+      '- [ ] Tag the preview build',
+      '- Confirm emulator stays clean',
+      '- [x] Reopen the draft milestone',
+    ].join('\n')
+    const v2 = [
+      '#lc_idf_item',
+      'Release checklist',
+      '- Fix the login redirect after sign-out',
+      '- Keep session timeout unchanged',
+      '- Review the changelog draft before Friday',
+      '- Share summary with reviewers',
+      '- [x] Tag the preview build',
+      '- Confirm emulator stays clean',
+      '- [ ] Reopen the draft milestone',
+    ].join('\n')
+
+    await page.evaluate(t => void window._create(t), v1)
+    await saved()
+    const itemSaved = (await savedId(page, '#lc_idf_item'))!
+    await expect.poll(() => histCount(itemSaved), { timeout: 15_000 }).toBe(1)
+    await page.evaluate(t => void window._item('#lc_idf_item')!.write(t, ''), v2)
+    await saved()
+    await expect.poll(() => histCount(itemSaved), { timeout: 15_000 }).toBe(2)
+
+    const domId = await page.evaluate(() => (window._item('#lc_idf_item', true) as any)?.id ?? null)
+    expect(domId).not.toBeNull()
+    const opened = await page.evaluate(id => (window as any)._show_last_change(id), domId)
+    expect(opened).toBe(true)
+
+    const box = page.locator(`#super-container-${domId}`)
+    await expect(box.locator('.last-change-view .lc-body')).toBeVisible({ timeout: 10_000 })
+
+    // Fixed typo bullet: two lines, one visible .lc-chg each with distinct background, no border, unchanged height
+    const typoRem = box.locator('.lc-line.lc-removed').filter({ hasText: 'Fix teh login redirect' })
+    const typoAdd = box.locator('.lc-line.lc-added').filter({ hasText: 'Fix the login redirect' })
+    await expect(typoRem).toHaveCount(1)
+    await expect(typoAdd).toHaveCount(1)
+    const remChg = typoRem.locator('.lc-chg')
+    const addChg = typoAdd.locator('.lc-chg')
+    await expect(remChg).toHaveCount(1)
+    await expect(addChg).toHaveCount(1)
+    await expect(remChg).toHaveText('eh')
+    await expect(addChg).toHaveText('he')
+    await expect(remChg).toBeVisible()
+    await expect(addChg).toBeVisible()
+
+    // Words added at end: span on added line alone
+    const tailRem = box.locator('.lc-line.lc-removed').filter({ hasText: 'Review the changelog draft' })
+    const tailAdd = box.locator('.lc-line.lc-added').filter({ hasText: 'Review the changelog draft before Friday' })
+    await expect(tailRem.locator('.lc-chg')).toHaveCount(0)
+    await expect(tailAdd.locator('.lc-chg')).toHaveCount(1)
+    await expect(tailAdd.locator('.lc-chg')).toHaveText(' before Friday')
+    await expect(tailAdd.locator('.lc-chg')).toBeVisible()
+
+    // Ticked and unticked boxes each render once as an untinted kept line with only the box marked
+    const tickedRow = box.locator('.lc-line').filter({ hasText: 'Tag the preview build' })
+    await expect(tickedRow).toHaveCount(1)
+    await expect(tickedRow).toHaveClass(/lc-kept/)
+    await expect(tickedRow.locator('.lc-sr')).toHaveText('Ticked: ')
+    await expect(tickedRow.locator('.lc-check.checked.lc-check-added')).toBeVisible()
+
+    const untickedRow = box.locator('.lc-line').filter({ hasText: 'Reopen the draft milestone' })
+    await expect(untickedRow).toHaveCount(1)
+    await expect(untickedRow).toHaveClass(/lc-kept/)
+    await expect(untickedRow.locator('.lc-sr')).toHaveText('Unticked: ')
+    await expect(untickedRow.locator('.lc-check.lc-check-removed:not(.checked)')).toBeVisible()
+
+    const styles = await box.evaluate(root => {
+      const remL = [...root.querySelectorAll('.lc-line.lc-removed')].find(e => e.textContent?.includes('Fix teh')) as HTMLElement
+      const addL = [...root.querySelectorAll('.lc-line.lc-added')].find(e => e.textContent?.includes('Fix the')) as HTMLElement
+      const keptL = [...root.querySelectorAll('.lc-line.lc-kept')].find(e => e.textContent?.includes('Keep session')) as HTMLElement
+      const remS = remL.querySelector('.lc-chg') as HTMLElement
+      const addS = addL.querySelector('.lc-chg') as HTMLElement
+      const tickBox = root.querySelector('.lc-check.lc-check-added') as HTMLElement
+      const untickBox = root.querySelector('.lc-check.lc-check-removed') as HTMLElement
+      return {
+        remLineBg: getComputedStyle(remL).backgroundColor,
+        remChgBg: getComputedStyle(remS).backgroundColor,
+        remChgBorder: getComputedStyle(remS).borderTopStyle,
+        addLineBg: getComputedStyle(addL).backgroundColor,
+        addChgBg: getComputedStyle(addS).backgroundColor,
+        addChgBorder: getComputedStyle(addS).borderTopStyle,
+        keptH: keptL.getBoundingClientRect().height,
+        remH: remL.getBoundingClientRect().height,
+        addH: addL.getBoundingClientRect().height,
+        tickBg: getComputedStyle(tickBox).backgroundColor,
+        untickBg: getComputedStyle(untickBox).backgroundColor,
+        untickOpacity: getComputedStyle(untickBox).opacity,
+      }
+    })
+    expect(styles.remChgBg).not.toBe(styles.remLineBg)
+    expect(styles.addChgBg).not.toBe(styles.addLineBg)
+    expect(styles.remChgBg).not.toBe('rgba(0, 0, 0, 0)') // a mark without a tint would differ from its row too
+    expect(styles.addChgBg).not.toBe('rgba(0, 0, 0, 0)')
+    expect(styles.remChgBorder).toBe('none')
+    expect(styles.addChgBorder).toBe('none')
+    expect(Math.abs(styles.remH - styles.keptH)).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(styles.addH - styles.keptH)).toBeLessThanOrEqual(0.5)
+    expect(styles.tickBg).not.toBe('rgba(0, 0, 0, 0)')
+    expect(styles.untickBg).not.toBe('rgba(0, 0, 0, 0)')
+    expect(styles.untickOpacity).toBe('1')
+
+    const shotsDir = process.env.LAST_CHANGE_SHOTS_DIR || resolve('../../tmp/shots')
+    const saveShots = !!process.env.LAST_CHANGE_SHOTS_DIR || existsSync(shotsDir)
+    const saveClip = async (file: string) => {
+      if (!saveShots) return
+      mkdirSync(shotsDir, { recursive: true })
+      await box.scrollIntoViewIfNeeded()
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+      const rect = await box.boundingBox()
+      if (!rect || rect.width <= 0 || rect.height <= 0) return
+      const vp = page.viewportSize()!
+      const x = Math.max(0, Math.floor(rect.x))
+      const y = Math.max(0, Math.floor(rect.y))
+      await page.screenshot({
+        path: resolve(shotsDir, file),
+        clip: { x, y, width: Math.min(Math.ceil(rect.width), vp.width - x), height: Math.min(Math.ceil(rect.height), vp.height - y) },
+      })
+    }
+
+    await saveClip('idf_after_desktop.png')
+
+    if (saveShots) {
+      await page.evaluate(() => void window._create('/_invert', { command: true }))
+      await expect.poll(() => page.evaluate(() => getComputedStyle(document.documentElement).filter), { timeout: 5_000 }).toContain('invert(1)')
+      await saveClip('idf_after_light.png')
+      await page.evaluate(() => void window._create('/_invert', { command: true }))
+      await expect.poll(() => page.evaluate(() => getComputedStyle(document.documentElement).filter), { timeout: 5_000 }).not.toContain('invert(1)')
+    }
+
+    await page.setViewportSize({ width: 375, height: 812 })
+    await page.evaluate(() => (window as any)._update_dom())
+    await expect.poll(() => box.locator('.last-change-view').evaluate(el => getComputedStyle(el).fontSize), { timeout: 5_000 }).toBe('14px')
+    const overflow = await box.locator('.last-change-item').evaluate(el => el.scrollWidth - el.clientWidth)
+    expect(overflow, 'no horizontal overflow at 375 px phone width').toBeLessThanOrEqual(1)
+    await saveClip('idf_after_phone.png')
+
+    await page.evaluate(() => (window as any)._show_last_change(null))
+    expect(errors, 'no console errors or pageerrors in inline diff row').toEqual([])
+  } finally {
+    await context.close()
+  }
+})
+
 // LAST-CHANGE FEEDBACK (PART B):
 // - Row switch with the view on never mounts or paints the next item's own drawing in between,
 //   both in one window and in a linked pair (Window A list -> Window B item).
@@ -13501,6 +13687,18 @@ test('last-change feedback part B: zero flicker on single and linked row switche
       expect(historyQueries, 'prefetched row issues zero server history queries on switch').toBe(0)
     })
 
+    // a newer history copy of a row's item, written behind the page (its time ahead of every copy so far)
+    const addCopy = async (name: string, line: string) => {
+      const { encryptWithSecret } = await import('../../src/crypto.js')
+      const at = Date.now() + 10_000
+      await db.collection('history').add({
+        item: savedIds[name],
+        user: LAST_CHANGE_PARTB_USER.uid,
+        time: at,
+        saved_at: new Date(at),
+        cipher: await encryptWithSecret(JSON.stringify({ time: at, text: `${name}\n#todo ${name}\n${line}`, attr: {} }), LAST_CHANGE_PARTB_SECRET),
+      })
+    }
     await test.step('off and on for the same item shows remembered view before server answer and triggers a re-read', async () => {
       await page.keyboard.press('k')
       await expect(page.locator(`#super-container-${id1} .lc-line.lc-added`).filter({ hasText: 'v2 one' })).toBeVisible({ timeout: 5_000 })
@@ -13518,33 +13716,47 @@ test('last-change feedback part B: zero flicker on single and linked row switche
       await expect(page.locator(`#super-container-${id1} .lc-line.lc-added`).filter({ hasText: 'v2 one' }), 'remembered comparison renders at once after off and on').toBeVisible({ timeout: 5_000 })
       await expect.poll(() => seenHistoryReqs.has(savedIds['#pb_row_1']), { message: 're-read request issued for #pb_row_1', timeout: 5_000 }).toBe(true)
       const revalReq = seenHistoryReqs.get(savedIds['#pb_row_1'])!
+      // (a newer copy written while this re-read is held shows once the re-read is applied: the
+      // step ends with its own read done, not with the response of its request)
+      await addCopy('#pb_row_1', '- v1a held one')
       releaseReval()
       gateHistory = null
       gateSavedId = null
       await revalReq.response()
+      await expect(page.locator(`#super-container-${id1} .lc-line.lc-removed`).filter({ hasText: 'v1a held one' }), 'off/on re-read applied').toBeVisible({ timeout: 10_000 })
       await expect.poll(() => seenHistoryReqs.has(savedIds['#pb_row_3']), { message: 'background queue re-reads earlier-sitting #pb_row_3', timeout: 10_000 }).toBe(true)
       const evOffOn = await stopWatch(page)
       expect(evOffOn.some(e => e.hasLoading), 'loading line never shows on off/on cache hit').toBe(false)
     })
 
     await test.step('back to a query without a target and forward again shows remembered view before server answer and triggers a re-read', async () => {
+      // (the todoer hears of a new selection in a timer and tells the view's controller before it
+      // redraws its own buttons; a gesture that follows the empty query at once can overtake it, and
+      // the controller, still on the same target, then reads nothing. its history button going away
+      // shows that the empty selection was taken)
+      const historyButton = page.locator('.todoer-bin-buttons > button.history')
+      await expect(historyButton, 'a todo is selected before the header click').toHaveCount(1, { timeout: 5_000 })
       const hdrMark = page.locator(`#super-container-${id1} .lc-header mark.label`)
       const mr = (await hdrMark.boundingBox())!
       await page.mouse.click(mr.x + mr.width / 2, mr.y + mr.height / 2)
       await expect.poll(() => page.evaluate(() => ((window as any).MindBox.get() as string).trim()), { timeout: 5_000 }).toBe('')
       await expect(page.locator('.last-change-view')).toHaveCount(0, { timeout: 5_000 })
+      await expect(historyButton, 'the todoer took the empty selection').toHaveCount(0, { timeout: 5_000 })
       expect(await page.evaluate(() => !!(window as any)._todoer_last_change), 'toggle stays on with no target').toBe(true)
 
+      await addCopy('#pb_row_1', '- v1b settled one')
       const row1 = page.locator('.todoer-widget .list-item').filter({ hasText: 'pb_row_1' }).first()
       await expect(row1).toBeVisible({ timeout: 5_000 })
       const rr = (await row1.boundingBox())!
       await page.mouse.click(rr.x + rr.width - 8, rr.y + rr.height / 2)
       await expect.poll(() => page.evaluate(() => ((window as any).MindBox.get() as string).trim()), { timeout: 5_000 }).toBe('#pb_row_1')
-      await expect(page.locator(`#super-container-${id1} .lc-line.lc-added`).filter({ hasText: 'v2 one' })).toBeVisible({ timeout: 5_000 })
+      await expect(page.locator(`#super-container-${id1} .lc-line.lc-removed`).filter({ hasText: 'v1b settled one' }), 'row click re-read applied before Back').toBeVisible({ timeout: 10_000 })
+      await expect(historyButton, 'the todo is selected again before Back').toHaveCount(1, { timeout: 5_000 })
 
       await page.goBack()
       await expect.poll(() => page.evaluate(() => ((window as any).MindBox.get() as string).trim()), { timeout: 5_000 }).toBe('')
       await expect(page.locator('.last-change-view')).toHaveCount(0, { timeout: 5_000 })
+      await expect(historyButton, 'the todoer took the empty selection after Back').toHaveCount(0, { timeout: 5_000 })
 
       seenHistoryReqs.clear()
       let releaseFwd!: () => void
@@ -13554,6 +13766,7 @@ test('last-change feedback part B: zero flicker on single and linked row switche
       await page.goForward()
       await expect.poll(() => page.evaluate(() => ((window as any).MindBox.get() as string).trim()), { timeout: 5_000 }).toBe('#pb_row_1')
       await expect(page.locator(`#super-container-${id1} .lc-line.lc-added`).filter({ hasText: 'v2 one' }), 'remembered comparison renders at once after Back/Forward').toBeVisible({ timeout: 5_000 })
+      await expect(page.locator(`#super-container-${id1} .lc-line.lc-removed`).filter({ hasText: 'v1b settled one' }), 'the remembered comparison is the latest one').toBeVisible({ timeout: 5_000 })
       await expect.poll(() => seenHistoryReqs.has(savedIds['#pb_row_1']), { message: 'Forward issues re-read request for #pb_row_1', timeout: 5_000 }).toBe(true)
       const fwdReq = seenHistoryReqs.get(savedIds['#pb_row_1'])!
       releaseFwd()
@@ -14124,7 +14337,7 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
       await newBox.locator('.item > .content input[type="checkbox"]').click()
       await saved()
       // Ticking the checkbox mutated the item and saved a second copy -> transitions smoothly into diff view!
-      await expect(newBox.locator('.lc-line.lc-added').filter({ hasText: 'tick me in normal view' }), 'ticking live checkbox produces diff').toBeVisible({
+      await expect(newBox.locator('.lc-line.lc-kept:has(.lc-check.checked.lc-check-added)').filter({ hasText: 'tick me in normal view' }), 'ticking live checkbox produces diff').toBeVisible({
         timeout: 15_000,
       })
       await expect(newBox.locator('.last-change-banner')).toHaveCount(0)

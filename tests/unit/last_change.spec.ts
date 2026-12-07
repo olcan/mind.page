@@ -883,7 +883,7 @@ test('folds open and collapse lazily in place, enforce the 2,000-line cap, and r
   v3[0] = 'row 0 v3'
   live.text = v3.join('\n')
   ctrl.onItemText('it1', live.text)
-  await expect.poll(() => ctrl.current()!.html.includes('row 0 v3')).toBe(true)
+  await expect.poll(() => stripTags(ctrl.current()!.html).includes('row 0 v3')).toBe(true)
   expect(ctrl.current()!.html).not.toContain('row 7')
 
   // Cap check: a large fold of 2,500 lines is NOT rendered when closed and caps at 2,000 drawn lines when opened
@@ -1151,7 +1151,7 @@ test('background prefetch obeys concurrency 2, cap 60, list order, visibility pa
   hidden = true
   gates.get('sr1:v2-1')!.resolve({ text: 'v1-1', storedAt: 1001, approximate: false })
   gates.get('sr2:v2-2')!.resolve({ text: 'v1-2', storedAt: 1002, approximate: false })
-  await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('v1-1')).toBe(true)
+  await expect.poll(() => stripTags(decodeNumericRefs(ctrl.current()!.html)).includes('v1-1')).toBe(true)
   expect(startedIds).toEqual(['sr0:v2-0', 'sr1:v2-1', 'sr2:v2-2'])
 
   // Resume on visibilitychange -> starts r3 and r4 (concurrency 2)
@@ -1186,7 +1186,7 @@ test('background prefetch obeys concurrency 2, cap 60, list order, visibility pa
   const countBeforeHit = startedIds.length
   expect(ctrl.show('r2')).toBe(true)
   expect(startedIds.length).toBe(countBeforeHit)
-  expect(decodeNumericRefs(ctrl.current()!.html)).toMatch(/lc-removed[^>]*>.*?v2-2<\/span>/)
+  expect(stripTags(decodeNumericRefs(lineHtml(ctrl.current()!.html, 'removed')[0] ?? ''))).toBe('Removed: v2-2')
 
   // Shared/anonymous page (`canShow() === false`) blocks prefetch
   canShowFlag = false
@@ -1201,10 +1201,10 @@ test('diff lines omit the +/- gutter element while keeping visually hidden Added
   // Kept line carries no screen-reader prefix; removed and added lines carry visually hidden words
   expect(html).toContain('<div class="lc-line lc-kept" style="--lc-indent:0"><span class="lc-text">keep line</span></div>')
   expect(html).toContain(
-    '<div class="lc-line lc-removed" style="--lc-indent:0"><span class="lc-sr">Removed: </span><span class="lc-text">old line</span></div>'
+    '<div class="lc-line lc-removed" style="--lc-indent:0"><span class="lc-sr">Removed: </span><span class="lc-text"><span class="lc-chg">old</span> line</span></div>'
   )
   expect(html).toContain(
-    '<div class="lc-line lc-added" style="--lc-indent:0"><span class="lc-sr">Added: </span><span class="lc-text">new line</span></div>'
+    '<div class="lc-line lc-added" style="--lc-indent:0"><span class="lc-sr">Added: </span><span class="lc-text"><span class="lc-chg">new</span> line</span></div>'
   )
 })
 
@@ -1654,7 +1654,7 @@ test('review point 3: background prefetch bounds outstanding queries to concurre
 
   // Subcase 3A: 60 background rows with stamped hits -> never > 2 outstanding, zero background legacy queries
   expect(ctrl.show('fg')).toBe(true)
-  await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('fg-v1')).toBe(true)
+  await expect.poll(() => stripTags(decodeNumericRefs(ctrl.current()!.html)).includes('fg-v1')).toBe(true)
   expect(fgLegacyIssued).toBe(1) // foreground keeps concurrent speculative legacy read
 
   ctrl.prefetch(rowIds)
@@ -1675,7 +1675,7 @@ test('review point 3: background prefetch bounds outstanding queries to concurre
   ctrl.clear()
   mode = 'multi_page'
   expect(ctrl.show('fg')).toBe(true)
-  await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('fg-v1')).toBe(true)
+  await expect.poll(() => stripTags(decodeNumericRefs(ctrl.current()!.html)).includes('fg-v1')).toBe(true)
   ctrl.prefetch(['r0'])
   expect(bgPending.length).toBe(1)
   expect(bgPending[0].pageSize).toBe(2)
@@ -1704,7 +1704,7 @@ test('review point 3: background prefetch bounds outstanding queries to concurre
   bgAttemptsBySaved.clear()
   mode = 'fail_all'
   expect(ctrl.show('fg')).toBe(true)
-  await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('fg-v1')).toBe(true)
+  await expect.poll(() => stripTags(decodeNumericRefs(ctrl.current()!.html)).includes('fg-v1')).toBe(true)
 
   ctrl.prefetch(rowIds)
   await expect.poll(() => bgAttemptsBySaved.size).toBe(60)
@@ -1770,14 +1770,14 @@ test('review point 4: freeing an older prefetch slot starts the current queue wi
 
   // Open fg, settle it, and fill both background slots with held reads old1 and old2
   expect(ctrl.show('fg')).toBe(true)
-  await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('fg-v1')).toBe(true)
+  await expect.poll(() => stripTags(decodeNumericRefs(ctrl.current()!.html)).includes('fg-v1')).toBe(true)
   ctrl.prefetch(['old1', 'old2'])
   expect(bgStarted).toEqual(['sold1', 'sold2'])
 
   // Toggle OFF and back ON, settle fg, and submit a brand-new row list while old1/old2 still hold both slots
   ctrl.clear()
   expect(ctrl.show('fg')).toBe(true)
-  await expect.poll(() => decodeNumericRefs(ctrl.current()!.html).includes('fg-v1')).toBe(true)
+  await expect.poll(() => stripTags(decodeNumericRefs(ctrl.current()!.html)).includes('fg-v1')).toBe(true)
   ctrl.prefetch(['new1', 'new2'])
   expect(bgStarted).toEqual(['sold1', 'sold2']) // both slots still occupied by old work
 
@@ -2889,7 +2889,7 @@ test('background queue re-reads earlier-sitting entries within cap 60, concurren
   maxActiveBg = 0
   hidden = true
   expect(ctrl.show('fg')).toBe(true)
-  expect(decodeNumericRefs(ctrl.current()!.html), 'reopened fg shows remembered view without Loading').toContain('fg-v1')
+  expect(stripTags(decodeNumericRefs(ctrl.current()!.html)), 'reopened fg shows remembered view without Loading').toContain('fg-v1')
   expect(decodeNumericRefs(ctrl.current()!.html)).not.toContain('Loading')
   await flush()
   ctrl.prefetch(ids)
@@ -3099,4 +3099,264 @@ test('superseded hidden-tab prefetch with deferred decryption does not overwrite
   expect(ctrl.show('a')).toBe(true)
   expect(decodeNumericRefs(ctrl.current()!.html), 'superseded read did not overwrite A1-new').toContain('A1-new')
   expect(totalReads, 'B -> A uses fresh A1-new entry with zero extra reads').toBe(5)
+})
+
+const extractChgSpans = (html: string) =>
+  [...html.matchAll(/<span class="lc-chg">([^<]*)<\/span>/g)].map(m => decodeNumericRefs(m[1]))
+
+const lineHtml = (html: string, kind: 'removed' | 'added' | 'kept') =>
+  [...html.matchAll(new RegExp(`<div class="lc-line lc-${kind}"[^>]*>.*?<\/div>`, 'g'))].map(m => m[0])
+
+test('inline diff marks a fixed typo in one-against-one lines with matching leads', () => {
+  const html = renderLastChangeHtml('- Fix teh typo here', '- Fix the typo here')
+  const rem = lineHtml(html, 'removed')
+  const add = lineHtml(html, 'added')
+  expect(rem).toHaveLength(1)
+  expect(add).toHaveLength(1)
+  expect(extractChgSpans(rem[0])).toEqual(['eh'])
+  expect(extractChgSpans(add[0])).toEqual(['he'])
+  expect(rem[0]).toContain('<span class="lc-sr">Removed: </span>')
+  expect(add[0]).toContain('<span class="lc-sr">Added: </span>')
+  expect(html.match(/<span[^>]*lc-chg[^>]*>/g)).toEqual(['<span class="lc-chg">', '<span class="lc-chg">'])
+
+  // Same-state task box, heading, quote, and ordered item
+  for (const [before, after, wantRem, wantAdd] of [
+    ['- [x] Ship teh build', '- [x] Ship the build', ['eh'], ['he']],
+    ['## Release teh notes', '## Release the notes', ['eh'], ['he']],
+    ['> Quote teh line', '> Quote the line', ['eh'], ['he']],
+    ['1. Check teh step', '1. Check the step', ['eh'], ['he']],
+    ['1. [ ] Check teh step', '1. [ ] Check the step', ['eh'], ['he']], // a numbered box is marker, not text
+  ] as const) {
+    const out = renderLastChangeHtml(before, after)
+    expect(extractChgSpans(lineHtml(out, 'removed')[0]), before).toEqual([...wantRem])
+    expect(extractChgSpans(lineHtml(out, 'added')[0]), after).toEqual([...wantAdd])
+  }
+})
+
+test('inline diff marks only the non-empty side when words are added or removed', () => {
+  const added = renderLastChangeHtml('- Review the draft', '- Review the draft before Friday')
+  expect(extractChgSpans(lineHtml(added, 'removed')[0])).toEqual([])
+  expect(extractChgSpans(lineHtml(added, 'added')[0])).toEqual([' before Friday'])
+
+  const removed = renderLastChangeHtml('- Review the draft before Friday', '- Review the draft')
+  expect(extractChgSpans(lineHtml(removed, 'removed')[0])).toEqual([' before Friday'])
+  expect(extractChgSpans(lineHtml(removed, 'added')[0])).toEqual([])
+
+  // After inline syntax token, and overlapping prefix/suffix on repeated characters
+  const afterBold = renderLastChangeHtml('- See **bold**', '- See **bold** soon')
+  expect(extractChgSpans(lineHtml(afterBold, 'removed')[0])).toEqual([])
+  expect(extractChgSpans(lineHtml(afterBold, 'added')[0])).toEqual([' soon'])
+
+  const rep = renderLastChangeHtml('- aaaa', '- aaaaa')
+  expect(extractChgSpans(lineHtml(rep, 'removed')[0])).toEqual([])
+  expect(extractChgSpans(lineHtml(rep, 'added')[0])).toEqual(['a'])
+})
+
+test('inline diff leaves non-qualifying pairs unmarked and byte-identical to renderInertLine', () => {
+  const cases: Array<[string, string, string]> = [
+    ['link address', '- See [docs](https://example.test/v1)', '- See [docs](https://example.test/v2)'],
+    ['link label', '- See [old guide](https://example.test)', '- See [new guide](https://example.test)'],
+    ['bare autolink', '- See https://example.test/v1 now', '- See https://example.test/v2 now'],
+    ['angle autolink', '- See <https://example.test/v1> now', '- See <https://example.test/v2> now'],
+    ['link brackets', '- See [docs](https://example.test) here', '- See docs (https://example.test) here'],
+    ['bare wikilink', '- See [[docs/v1]] here', '- See [[docs/v2]] here'],
+    ['wikilink address', '- See [[docs/v1|guide]] here', '- See [[docs/v2|guide]] here'],
+    ['wikilink label', '- See [[docs/p|old label]]', '- See [[docs/p|new label]]'],
+    ['code span', '- Run `npm run v1` now', '- Run `npm run v2` now'],
+    ['tag edit', '- Check #tag1 soon', '- Check #tag2 soon'],
+    ['across unchanged tag', '- Prefix check foo #tag bar suffix check', '- Prefix check baz #tag qux suffix check'],
+    ['tag merge (empty stretch inside tag)', '- Check #tag foo', '- Check #tagfoo'],
+    ['tag demotion by trailing hash', '- Check #tag', '- Check #tag#'],
+    ['macro edit', '- Run <<old>> now', '- Run <<new>> now'],
+    ['escaped macro edit', '- Run \\<<old>> now', '- Run \\<<new>> now'],
+    ['inside entity', '- Keep a &amp; b', '- Keep a &lt; b'],
+    ['across entity', '- Keep a &amp; b', '- Keep a and b'],
+    ['space inside entity', '- Keep a &amp; b', '- Keep a & amp; b'],
+    ['inside bold', '- Fix **teh** typo', '- Fix **the** typo'],
+    ['inside italics', '- Fix *teh* typo', '- Fix *the* typo'],
+    ['inside strike', '- Fix ~~teh~~ typo', '- Fix ~~the~~ typo'],
+    ['across bold stars', '- Keep **bold** word', '- Keep bold word'],
+    ['bold to italic stars', '- Keep **bold** word', '- Keep *bold* word'],
+    ['space breaking italics', '- Keep *word* here', '- Keep * word* here'],
+    ['escape token', '- Keep \\* here', '- Keep \\+ here'],
+    ['different bullet marker', '- Fix teh typo', '* Fix the typo'],
+    ['different indentation', '  - Fix teh typo', '    - Fix the typo'],
+    ['tab vs spaces indent', '\t- Fix teh typo', '    - Fix the typo'],
+    ['marker spacing changed', '- Fix teh typo', '-  Fix the typo'],
+    ['different ordered number', '1. Fix teh typo', '2. Fix the typo'],
+    ['different heading level', '## Fix teh typo', '### Fix the typo'],
+    ['different quote depth', '> Fix teh typo', '>> Fix the typo'],
+    ['bullet vs plain', '- Fix teh typo', 'Fix the typo'],
+    ['different box state with edit', '- [ ] Fix teh typo', '- [x] Fix the typo'],
+    ['numbered box, unrelated text', '1. [ ] Buy', '1. [ ] Run'],
+    ['numbered box state with edit', '1. [ ] Fix long report today', '1. [x] Mix long report today'],
+    ['comment line', '<!-- old note -->', '<!-- new note -->'],
+    ['unrelated shared prefix', '- Render panel in modal dialog', '- Render change view in place with persistent toggle'],
+    ['unrelated shared ends', '- Buy groceries today', '- Book dentist Monday'],
+    ['single shared char insertion', '- a', '- apple pie recipe'],
+  ]
+  for (const [name, before, after] of cases) {
+    const html = renderLastChangeHtml(before, after)
+    expect(html, `${name}: no lc-chg`).not.toContain('lc-chg')
+    const r = renderInertLine(before, 'none')
+    const a = renderInertLine(after, 'none')
+    expect(html, `${name}: removed unchanged`).toContain(
+      `<div class="lc-line lc-removed" style="--lc-indent:${r.indent}"><span class="lc-sr">Removed: </span><span class="lc-text">${r.html}</span></div>`
+    )
+    expect(html, `${name}: added unchanged`).toContain(
+      `<div class="lc-line lc-added" style="--lc-indent:${a.indent}"><span class="lc-sr">Added: </span><span class="lc-text">${a.html}</span></div>`
+    )
+  }
+
+  // Two removed lines against one added (and 1 vs 2), with the similar pair adjacent
+  const twoVsOne = renderLastChangeHtml('- Extra line\n- Fix teh typo', '- Fix the typo')
+  expect(twoVsOne).not.toContain('lc-chg')
+  const oneVsTwo = renderLastChangeHtml('- Fix teh typo', '- Fix the typo\n- Extra line')
+  expect(oneVsTwo).not.toContain('lc-chg')
+
+  // Fenced code line and fence line itself
+  const code = renderLastChangeHtml('```js\nconst teh = 1\n```', '```js\nconst the = 1\n```')
+  expect(code).not.toContain('lc-chg')
+  const fence = renderLastChangeHtml('```js\nconst x = 1\n```', '```ts\nconst x = 1\n```')
+  expect(fence).not.toContain('lc-chg')
+})
+
+test('inline diff escapes angle brackets and ampersands and keeps surrogate pairs whole', () => {
+  const esc = renderLastChangeHtml(
+    '- Compare values: keep here for sure',
+    '- Compare values: a < b & c > d here for sure'
+  )
+  const addLine = lineHtml(esc, 'added')[0]
+  expect(addLine).toContain('<span class="lc-chg">a &#60; b &#38; c &#62; d</span>')
+  expect(addLine.match(/<[^>]+>/g)?.every(tag => /^<\/?(?:div|span)(?:\s[^>]*)?>$/.test(tag))).toBe(true)
+
+  // Shared high surrogate (0xD83D) at prefix edge: 😀 (U+1F600) vs 😁 (U+1F601)
+  const high = renderLastChangeHtml('- Mood 😀 today', '- Mood 😁 today')
+  expect(lineHtml(high, 'removed')[0]).toContain('<span class="lc-chg">&#128512;</span>')
+  expect(lineHtml(high, 'added')[0]).toContain('<span class="lc-chg">&#128513;</span>')
+
+  // Shared low surrogate (0xDE00) at suffix edge: U+1F600 vs U+1FA00
+  const low = renderLastChangeHtml('- Icon \uD83D\uDE00', '- Icon \uD83E\uDE00')
+  expect(lineHtml(low, 'removed')[0]).toContain('<span class="lc-chg">&#128512;</span>')
+  expect(lineHtml(low, 'added')[0]).toContain('<span class="lc-chg">&#129536;</span>')
+
+  // The rule counts code points on EACH side: two shared against two changed on either side
+  // marks both lines; two shared against three added marks neither (each in both directions)
+  for (const [before, after, wantRem, wantAdd] of [
+    ['ab12', 'ab\u{1F600}\u{1F602}', ['12'], ['\u{1F600}\u{1F602}']],
+    ['ab\u{1F600}\u{1F602}', 'ab12', ['\u{1F600}\u{1F602}'], ['12']],
+    ['ab\u{1F600}', 'abxyz', [], []],
+    ['abxyz', 'ab\u{1F600}', [], []],
+  ] as const) {
+    const out = renderLastChangeHtml(before, after)
+    expect(extractChgSpans(lineHtml(out, 'removed')[0]), before).toEqual([...wantRem])
+    expect(extractChgSpans(lineHtml(out, 'added')[0]), after).toEqual([...wantAdd])
+  }
+})
+
+test('ticked and unticked task boxes collapse to one untinted line and stay outside folds', () => {
+  const ticked = renderLastChangeHtml('  - [ ] Ship **release**', '  - [x] Ship **release**')
+  expect(lineHtml(ticked, 'removed')).toHaveLength(0)
+  expect(lineHtml(ticked, 'added')).toHaveLength(0)
+  expect(ticked).toContain(
+    '<div class="lc-line lc-kept" style="--lc-indent:2"><span class="lc-sr">Ticked: </span><span class="lc-text"><span class="lc-check checked lc-check-added" aria-hidden="true"></span>Ship <strong>release</strong></span></div>'
+  )
+
+  const capX = renderLastChangeHtml('- [ ] Ship release', '- [X] Ship release')
+  expect(lineHtml(capX, 'kept')).toHaveLength(1)
+  expect(capX).toContain('<span class="lc-sr">Ticked: </span>')
+  expect(capX).toContain('class="lc-check checked lc-check-added"')
+
+  const unticked = renderLastChangeHtml('- [X] Ship release', '- [ ] Ship release')
+  expect(lineHtml(unticked, 'removed')).toHaveLength(0)
+  expect(lineHtml(unticked, 'added')).toHaveLength(0)
+  expect(unticked).toContain(
+    '<div class="lc-line lc-kept" style="--lc-indent:0"><span class="lc-sr">Unticked: </span><span class="lc-text"><span class="lc-check lc-check-removed" aria-hidden="true"></span>Ship release</span></div>'
+  )
+
+  const emptyBox = renderLastChangeHtml('- [ ]', '- [x]')
+  expect(lineHtml(emptyBox, 'kept')).toHaveLength(1)
+  expect(emptyBox).toContain('class="lc-check checked lc-check-added"')
+
+  // A numbered box, which the item ticks at a click too (a period marker), keeps its number
+  const numTicked = renderLastChangeHtml('1. [ ] Ship **release**', '1. [x] Ship **release**')
+  expect(lineHtml(numTicked, 'removed')).toHaveLength(0)
+  expect(lineHtml(numTicked, 'added')).toHaveLength(0)
+  expect(numTicked).toContain(
+    '<div class="lc-line lc-kept" style="--lc-indent:0"><span class="lc-sr">Ticked: </span><span class="lc-text"><span class="lc-ol" aria-hidden="true">1&#46;</span><span class="lc-check checked lc-check-added" aria-hidden="true"></span>Ship <strong>release</strong></span></div>'
+  )
+  const numUnticked = renderLastChangeHtml('  12. [X] Ship', '  12. [ ] Ship')
+  expect(lineHtml(numUnticked, 'removed')).toHaveLength(0)
+  expect(lineHtml(numUnticked, 'added')).toHaveLength(0)
+  expect(numUnticked).toContain(
+    '<div class="lc-line lc-kept" style="--lc-indent:2"><span class="lc-sr">Unticked: </span><span class="lc-text"><span class="lc-ol" aria-hidden="true">12&#46;</span><span class="lc-check lc-check-removed" aria-hidden="true"></span>Ship</span></div>'
+  )
+  // Renumbered with its tick, and a marker that the item does not toggle, stay two lines
+  for (const [before, after] of [
+    ['1. [ ] Ship', '2. [x] Ship'],
+    ['1) [ ] Ship', '1) [x] Ship'],
+  ]) {
+    const out = renderLastChangeHtml(before, after)
+    expect(lineHtml(out, 'removed'), before).toHaveLength(1)
+    expect(lineHtml(out, 'added'), before).toHaveLength(1)
+    expect(out, before).not.toContain('Ticked:')
+  }
+
+  // Capitalization-only, text+box change, code-fence box, and 2-vs-2 group stay two/four lines
+  expect(lineHtml(renderLastChangeHtml('- [x] Same', '- [X] Same'), 'added')).toHaveLength(1)
+  const bothChanged = renderLastChangeHtml('- [ ] Ship alpha', '- [x] Ship beta')
+  expect(lineHtml(bothChanged, 'removed')).toHaveLength(1)
+  expect(lineHtml(bothChanged, 'added')).toHaveLength(1)
+  expect(bothChanged).not.toContain('Ticked:')
+  expect(bothChanged).not.toContain('lc-chg')
+  const fenced = renderLastChangeHtml('```\n- [ ] code\n```', '```\n- [x] code\n```')
+  expect(lineHtml(fenced, 'removed')).toHaveLength(1)
+  expect(fenced).not.toContain('Ticked:')
+  const ctrlBox = renderLastChangeHtml('- [ ] item\u0001', '- [x] item\u0002')
+  expect(lineHtml(ctrlBox, 'removed')).toHaveLength(1)
+  expect(ctrlBox).not.toContain('Ticked:')
+  const twoBoxes = renderLastChangeHtml('- [ ] one\n- [ ] two', '- [x] one\n- [x] two')
+  expect(lineHtml(twoBoxes, 'removed')).toHaveLength(2)
+  expect(lineHtml(twoBoxes, 'added')).toHaveLength(2)
+
+  // Counts as a change for folding and never folds away
+  const pad = Array.from({ length: 6 }, (_, i) => `keep ${i}`)
+  const folded = renderLastChangeHtml([...pad, '- [ ] target', ...pad].join('\n'), [...pad, '- [x] target', ...pad].join('\n'), { context: 0 })
+  expect(folded.match(/class="lc-fold"/g)).toHaveLength(2)
+  expect(folded).toContain('<span class="lc-sr">Ticked: </span>')
+  expect(folded).toContain('target')
+
+  // Counts as 1 drawn line (not 2) against the 2,000-line cap (d = 200 <= MAX_MYERS_D)
+  const bLines: string[] = []
+  const aLines: string[] = []
+  for (let i = 0; i < 100; i++) {
+    bLines.push(`- [ ] box ${i}`)
+    aLines.push(`- [x] box ${i}`)
+    for (let k = 0; k < 19; k++) {
+      bLines.push(`sep ${i}-${k}`)
+      aLines.push(`sep ${i}-${k}`)
+    }
+  }
+  const capped = renderLastChangeHtml(bLines.join('\n'), aLines.join('\n'), { context: 20 })
+  expect(capped).not.toContain('not shown')
+  expect(capped.match(/lc-check-added/g)).toHaveLength(100)
+  const over = renderLastChangeHtml([...bLines, 'sep-extra'].join('\n'), [...aLines, 'sep-extra'].join('\n'), { context: 20 })
+  expect(over).toContain('1 more line not shown')
+})
+
+test('inline diff draws 2,000 one-against-one pairs of 2,000-character lines within its time budget', () => {
+  const pad = 'word '.repeat(200)
+  const pairs = Array.from({ length: 2000 }, (_, i) => [
+    '- ' + pad + 'teh' + String(i).padStart(4, '0') + ' ' + pad.slice(0, 990),
+    '- ' + pad + 'the' + String(i).padStart(4, '0') + ' ' + pad.slice(0, 990),
+  ])
+  const t0 = performance.now()
+  let spans = 0
+  for (const [b, a] of pairs) {
+    const html = renderLastChangeHtml(b, a)
+    if (html.includes('<span class="lc-chg">eh</span>') && html.includes('<span class="lc-chg">he</span>')) spans++
+  }
+  const elapsed = performance.now() - t0
+  expect(spans).toBe(2000)
+  expect(elapsed, `2,000 x 2,000-char pairs took ${elapsed.toFixed(1)}ms`).toBeLessThan(5000)
 })

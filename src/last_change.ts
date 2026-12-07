@@ -496,8 +496,31 @@ function syntaxSpan(text: string): string {
   return '<span class="lc-syntax">' + grammarRefs(text) + '</span>'
 }
 
-function renderTextWithTags(raw: string, startBoundary: boolean): string {
-  if (!raw.includes('#')) return grammarRefs(decodeEntities(raw))
+const INLINE_ENTITY_RE = /&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});/g
+const CHG_OPEN = '<span class="lc-chg">'
+const CHG_CLOSE = '</span>'
+let chgMatched = false
+
+function renderPlainSeg(seg: string, at: number, chg?: readonly [number, number]): string {
+  const esc = (t: string) => grammarRefs(decodeEntities(t))
+  if (!chg) return esc(seg)
+  const s = chg[0] - at
+  const e = chg[1] - at
+  if (s < 0 || e > seg.length) return esc(seg)
+  if (seg.includes('&')) {
+    INLINE_ENTITY_RE.lastIndex = 0
+    let m: RegExpExecArray | null
+    while ((m = INLINE_ENTITY_RE.exec(seg)) !== null) {
+      if (m.index >= e) break
+      if (s < e ? m.index + m[0].length > s : m.index < s && s < m.index + m[0].length) return esc(seg)
+    }
+  }
+  chgMatched = true
+  return s < e ? esc(seg.slice(0, s)) + CHG_OPEN + esc(seg.slice(s, e)) + CHG_CLOSE + esc(seg.slice(e)) : esc(seg)
+}
+
+function renderTextWithTags(raw: string, startBoundary: boolean, chg?: readonly [number, number]): string {
+  if (!raw.includes('#')) return renderPlainSeg(raw, 0, chg)
   const re = startBoundary ? TAG_START_RE : TAG_MID_RE
   re.lastIndex = 0
   let out = ''
@@ -507,11 +530,11 @@ function renderTextWithTags(raw: string, startBoundary: boolean): string {
     const tagStart = m.index + m[1].length
     const tagEnd = tagStart + m[2].length
     if (raw[tagEnd] === '#') continue
-    if (tagStart > at) out += grammarRefs(decodeEntities(raw.slice(at, tagStart)))
+    if (tagStart > at) out += renderPlainSeg(raw.slice(at, tagStart), at, chg)
     out += syntaxSpan(m[2])
     at = tagEnd
   }
-  if (at < raw.length) out += grammarRefs(decodeEntities(raw.slice(at)))
+  if (at < raw.length) out += renderPlainSeg(raw.slice(at), at, chg)
   return out
 }
 
@@ -634,7 +657,7 @@ function getInlineMarked(): Marked {
         if (inner) return this.parser.parseInline(inner)
         const raw = token.text ?? token.raw ?? ''
         if (token.type !== 'text') return grammarRefs(decodeEntities(raw))
-        return renderTextWithTags(raw, (token as Tokens.Generic).lcTagBoundary !== false)
+        return renderTextWithTags(raw, (token as Tokens.Generic).lcTagBoundary !== false, (token as Tokens.Generic).lcChg as readonly [number, number] | undefined)
       },
       strong(token: Tokens.Strong) {
         return '<strong>' + this.parser.parseInline(token.tokens) + '</strong>'
@@ -675,7 +698,7 @@ function getInlineMarked(): Marked {
   return (inlineMarked = marked)
 }
 
-function renderInertInline(text: string): string {
+function renderInertInline(text: string, stretch?: readonly [number, number]): string {
   const clean = text.replace(C0_CONTROLS, REPLACEMENT)
   if (!clean) return ''
   const prevEnabled = macroEnabled
@@ -688,6 +711,10 @@ function renderInertInline(text: string): string {
     const marked = getInlineMarked()
     const tokens = marked.Lexer.lexInline(clean, marked.defaults) as Tokens.Generic[]
     if (clean.includes('#')) annotateTagBoundaries(tokens, true)
+    if (stretch) {
+      chgMatched = false
+      if (tokens.reduce((n, c) => n + String(c.raw ?? '').length, 0) === clean.length) markStretch(tokens, stretch[0], stretch[1])
+    }
     return marked.Parser.parseInline(tokens, marked.defaults)
   } finally {
     macroEnabled = prevEnabled
@@ -696,49 +723,52 @@ function renderInertInline(text: string): string {
   }
 }
 
+type ParsedLine = { kind: string; indent: number; staticHtml?: string; bodyStart: number; body: string; open: string; close: string; empty?: string; checked?: boolean; statePos?: number; task?: string; taskStart?: number }
+
+function parseInertLine(line: string, kind: FenceLineKind): ParsedLine {
+  const clean = line.replace(C0_CONTROLS, REPLACEMENT)
+  const stat = (indent: number, staticHtml: string): ParsedLine => ({ kind: 's', indent, staticHtml, bodyStart: 0, body: '', open: '', close: '' })
+  if (kind === 'code') return stat(0, '<code class="lc-code-line">' + (clean ? grammarRefs(clean) : '&#160;') + '</code>')
+  if (kind === 'fence') return stat(0, syntaxSpan(clean))
+  let spaces = 0
+  let pos = 0
+  while (pos < clean.length && (clean[pos] === ' ' || clean[pos] === '\t')) spaces += clean[pos++] === '\t' ? 4 : 1
+  const indent = Math.min(spaces, MAX_INDENT_SPACES)
+  const rest = clean.slice(pos)
+  if (!rest) return stat(0, '<span class="lc-empty">&#160;</span>')
+  if (isHtmlCommentLine(rest)) return stat(indent, syntaxSpan(rest))
+  if (/^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$/.test(rest)) return stat(indent, '<span class="lc-hr"></span>')
+  const h = /^(#{1,6})(\s+)(.*)$/.exec(rest)
+  if (h) return { kind: 'h', indent, bodyStart: pos + h[1].length + h[2].length, body: h[3], open: `<span class="lc-h lc-h${h[1].length}">`, close: '</span>', empty: '&#160;' }
+  const q = /^(>(?:\s*>)*)(\s?)(.*)$/.exec(rest)
+  if (q) return { kind: 'q', indent, bodyStart: pos + q[1].length + q[2].length, body: q[3], open: '<span class="lc-quote">', close: '</span>', empty: '&#160;' }
+  const t = /^([-*+])(\s+)\[([ xX])\](?:(\s+)(.*))?$/.exec(rest)
+  if (t) {
+    const checked = t[3] !== ' '
+    const statePos = pos + t[1].length + t[2].length + 1
+    return { kind: 't', indent, bodyStart: statePos + 2 + (t[4]?.length ?? 0), body: t[5] ?? '', open: `<span class="${checked ? 'lc-check checked' : 'lc-check'}" aria-hidden="true"></span>`, close: '', checked, statePos, task: t[5] ?? '' }
+  }
+  const b = /^([-*+])(\s+)(.*)$/.exec(rest)
+  if (b) return { kind: 'b', indent, bodyStart: pos + b[1].length + b[2].length, body: b[3], open: '<span class="lc-bullet" aria-hidden="true">&#8226;</span>', close: '' }
+  const o = /^(\d+[.)])(\s+)(.*)$/.exec(rest)
+  if (o) {
+    // a numbered box as the item toggles it (a period marker): drawn as text here, as before. its
+    // state's place and the text after it are for toggledBox, and where that text starts is where
+    // the lead ends for the comparison of two lines (the box is marker, not text)
+    const box = o[1].endsWith('.') ? /^\[([ xX])\](?:(\s+)(.*))?$/.exec(o[3]) : null
+    const boxAt = pos + o[1].length + o[2].length
+    const boxed = box ? { checked: box[1] !== ' ', statePos: boxAt + 1, task: box[3] ?? '', taskStart: boxAt + 3 + (box[2]?.length ?? 0) } : {}
+    return { kind: 'o', indent, bodyStart: pos + o[1].length + o[2].length, body: o[3], open: `<span class="lc-ol" aria-hidden="true">${grammarRefs(o[1])}</span>`, close: '', ...boxed }
+  }
+  return { kind: 'p', indent, bodyStart: pos, body: rest, open: '', close: '' }
+}
+
 export function renderInertLine(
   line: string,
   fence: FenceLineKind | boolean = 'none'
 ): { indent: number; html: string } {
-  const clean = line.replace(C0_CONTROLS, REPLACEMENT)
-  const kind: FenceLineKind = typeof fence === 'boolean' ? (fence ? 'code' : 'none') : fence
-  if (kind === 'code') {
-    return { indent: 0, html: '<code class="lc-code-line">' + (clean ? grammarRefs(clean) : '&#160;') + '</code>' }
-  }
-  if (kind === 'fence') {
-    return { indent: 0, html: syntaxSpan(clean) }
-  }
-  let spaces = 0
-  let pos = 0
-  while (pos < clean.length && (clean[pos] === ' ' || clean[pos] === '\t')) {
-    spaces += clean[pos++] === '\t' ? 4 : 1
-  }
-  const indent = Math.min(spaces, MAX_INDENT_SPACES)
-  const rest = clean.slice(pos)
-  if (!rest) return { indent: 0, html: '<span class="lc-empty">&#160;</span>' }
-  if (isHtmlCommentLine(rest)) return { indent, html: syntaxSpan(rest) }
-  if (/^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$/.test(rest)) return { indent, html: '<span class="lc-hr"></span>' }
-
-  const heading = /^(#{1,6})\s+(.*)$/.exec(rest)
-  if (heading) {
-    return { indent, html: `<span class="lc-h lc-h${heading[1].length}">${heading[2] ? renderInertInline(heading[2]) : '&#160;'}</span>` }
-  }
-  const quote = /^(>(?:\s*>)*)\s?(.*)$/.exec(rest)
-  if (quote) return { indent, html: `<span class="lc-quote">${quote[2] ? renderInertInline(quote[2]) : '&#160;'}</span>` }
-
-  const task = /^[-*+]\s+\[([ xX])\](?:\s+(.*))?$/.exec(rest)
-  if (task) {
-    const cls = task[1] !== ' ' ? 'lc-check checked' : 'lc-check'
-    return { indent, html: `<span class="${cls}" aria-hidden="true"></span>${task[2] ? renderInertInline(task[2]) : ''}` }
-  }
-  const bullet = /^[-*+]\s+(.*)$/.exec(rest)
-  if (bullet) return { indent, html: '<span class="lc-bullet" aria-hidden="true">&#8226;</span>' + renderInertInline(bullet[1]) }
-
-  const ordered = /^(\d+[.)])\s+(.*)$/.exec(rest)
-  if (ordered) {
-    return { indent, html: `<span class="lc-ol" aria-hidden="true">${grammarRefs(ordered[1])}</span>${renderInertInline(ordered[2])}` }
-  }
-  return { indent, html: renderInertInline(rest) }
+  const p = parseInertLine(line, typeof fence === 'boolean' ? (fence ? 'code' : 'none') : fence)
+  return { indent: p.indent, html: p.staticHtml ?? p.open + (p.body ? renderInertInline(p.body) : (p.empty ?? '')) + p.close }
 }
 
 // Shared label shortening rule used by both Item.svelte's tag rendering and the last-change
@@ -855,23 +885,90 @@ export function prepareLastChangeDiff(
   return { lines, beforeFence, afterFence, entries, foldCount }
 }
 
-function renderDiffLineHtml(
-  line: DiffLine,
-  prepared: PreparedLastChangeDiff,
-  extraClass = ''
-): string {
+const isPairAt = (s: string, i: number) =>
+  i > 0 && i < s.length && s.charCodeAt(i - 1) >= 0xd800 && s.charCodeAt(i - 1) <= 0xdbff && s.charCodeAt(i) >= 0xdc00 && s.charCodeAt(i) <= 0xdfff
+
+function cpLen(s: string, start: number, end: number): number {
+  let n = 0
+  for (let i = start; i < end; i++) {
+    if (i + 1 < end && isPairAt(s, i + 1)) i++
+    n++
+  }
+  return n
+}
+
+// Same-line rule: common prefix + suffix >= 2 code points, and either one stretch is empty or
+// common >= max(removed, added) in code points; never cuts a UTF-16 surrogate pair.
+function changedStretch(a: string, b: string): [number, number, number] | null {
+  const minLen = Math.min(a.length, b.length)
+  let p = 0
+  while (p < minLen && a.charCodeAt(p) === b.charCodeAt(p)) p++
+  if (isPairAt(a, p) || isPairAt(b, p)) p--
+  let q = 0
+  while (q < minLen - p && a.charCodeAt(a.length - 1 - q) === b.charCodeAt(b.length - 1 - q)) q++
+  if (q > 0 && (isPairAt(a, a.length - q) || isPairAt(b, b.length - q))) q--
+  const ae = a.length - q
+  const be = b.length - q
+  if (p === ae && p === be) return null
+  const common = cpLen(a, 0, p) + cpLen(a, ae, a.length)
+  const al = cpLen(a, p, ae)
+  const bl = cpLen(b, p, be)
+  return common >= 2 && (al === 0 || bl === 0 || common >= Math.max(al, bl)) ? [p, ae, be] : null
+}
+
+function markStretch(tokens: Tokens.Generic[], s: number, e: number): void {
+  let pos = 0
+  if (s === e && s === 0) return void (chgMatched = true)
+  for (const t of tokens) {
+    const raw = String(t.raw ?? '')
+    const end = pos + raw.length
+    if (s === e && s === end) return void (chgMatched = true)
+    if (s >= pos && e <= end) {
+      if (t.type === 'text' && !t.tokens && raw === String(t.text ?? '')) t.lcChg = [s - pos, e - pos]
+      return
+    }
+    pos = end
+  }
+}
+
+function cutChg(html: string, keepInner: boolean): [number, string] {
+  const open = html.indexOf(CHG_OPEN)
+  if (open < 0) return [-1, html]
+  const close = html.indexOf(CHG_CLOSE, open + CHG_OPEN.length)
+  return [open, html.slice(0, open) + (keepInner ? html.slice(open + CHG_OPEN.length, close) : '') + html.slice(close + CHG_CLOSE.length)]
+}
+
+function fenceKindFor(line: DiffLine, prepared: PreparedLastChangeDiff): FenceLineKind {
   const isRemoved = line.kind === 'removed'
   const idx = isRemoved ? line.beforeIndex : line.afterIndex
-  const kinds = isRemoved ? prepared.beforeFence : prepared.afterFence
-  const kind: FenceLineKind = idx !== undefined ? (kinds[idx] ?? 'none') : 'none'
-  const rendered = renderInertLine(line.text, kind)
-  const sr =
-    line.kind === 'added'
-      ? '<span class="lc-sr">Added: </span>'
-      : line.kind === 'removed'
-        ? '<span class="lc-sr">Removed: </span>'
-        : ''
-  return `<div class="lc-line lc-${line.kind}${extraClass}" style="--lc-indent:${rendered.indent}">${sr}<span class="lc-text">${rendered.html}</span></div>`
+  return idx !== undefined ? ((isRemoved ? prepared.beforeFence : prepared.afterFence)[idx] ?? 'none') : 'none'
+}
+
+function pairAt(prepared: PreparedLastChangeDiff, i: number): [DiffLine, DiffLine] | null {
+  const entries = prepared.entries
+  if (i + 1 >= entries.length) return null
+  const a = entries[i]
+  const b = entries[i + 1]
+  if (a.kind !== 'line' || a.line.kind !== 'removed' || b.kind !== 'line' || b.line.kind !== 'added') return null
+  if (i > 0 && entries[i - 1].kind === 'line' && (entries[i - 1] as { kind: 'line'; line: DiffLine }).line.kind !== 'kept') return null
+  if (i + 2 < entries.length && entries[i + 2].kind === 'line' && (entries[i + 2] as { kind: 'line'; line: DiffLine }).line.kind !== 'kept') return null
+  return fenceKindFor(a.line, prepared) === 'none' && fenceKindFor(b.line, prepared) === 'none' ? [a.line, b.line] : null
+}
+
+function toggledBox(a: DiffLine, b: DiffLine, ra: ParsedLine, rb: ParsedLine): ParsedLine | null {
+  if (ra.statePos === undefined || ra.kind !== rb.kind || ra.checked === rb.checked || ra.statePos !== rb.statePos) return null
+  const p = ra.statePos
+  return a.text.length === b.text.length && a.text.slice(0, p) === b.text.slice(0, p) && a.text.slice(p + 1) === b.text.slice(p + 1) ? rb : null
+}
+
+function lineDiv(kind: DiffLine['kind'], indent: number, html: string, sr?: string, extra = ''): string {
+  const label = sr ?? (kind === 'added' ? '<span class="lc-sr">Added: </span>' : kind === 'removed' ? '<span class="lc-sr">Removed: </span>' : '')
+  return `<div class="lc-line lc-${kind}${extra}" style="--lc-indent:${indent}">${label}<span class="lc-text">${html}</span></div>`
+}
+
+function renderDiffLineHtml(line: DiffLine, prepared: PreparedLastChangeDiff, extraClass = ''): string {
+  const rendered = renderInertLine(line.text, fenceKindFor(line, prepared))
+  return lineDiv(line.kind, rendered.indent, rendered.html, undefined, extraClass)
 }
 
 export function renderPreparedLastChangeHtml(
@@ -887,9 +984,13 @@ export function renderPreparedLastChangeHtml(
 
   let totalLines = 0
   let countFoldIdx = 0
-  for (const entry of prepared.entries) {
-    if (entry.kind === 'line') totalLines++
-    else {
+  for (let i = 0; i < prepared.entries.length; i++) {
+    const entry = prepared.entries[i]
+    if (entry.kind === 'line') {
+      const pair = pairAt(prepared, i)
+      if (pair && pair[0].text.length === pair[1].text.length && pair[0].text.includes('[') && toggledBox(pair[0], pair[1], parseInertLine(pair[0].text, 'none'), parseInertLine(pair[1].text, 'none'))) i++
+      totalLines++
+    } else {
       const idx = countFoldIdx++
       if (expanded?.has(idx)) totalLines += entry.count
     }
@@ -898,8 +999,9 @@ export function renderPreparedLastChangeHtml(
   let drawn = 0
   let foldIdx = 0
   const bodyParts: string[] = []
-  for (const entry of prepared.entries) {
+  for (let i = 0; i < prepared.entries.length; i++) {
     if (totalLines > MAX_DRAWN_LINES && drawn >= MAX_DRAWN_LINES) break
+    const entry = prepared.entries[i]
     if (entry.kind === 'fold') {
       const idx = foldIdx++
       const noun = entry.count === 1 ? 'line' : 'lines'
@@ -918,6 +1020,48 @@ export function renderPreparedLastChangeHtml(
         bodyParts.push(renderDiffLineHtml(prepared.lines[k], prepared, ' lc-unfolded'))
       }
       continue
+    }
+    const pair = pairAt(prepared, i)
+    if (pair) {
+      const [removedLine, addedLine] = pair
+      const removed = parseInertLine(removedLine.text, 'none')
+      const added = parseInertLine(addedLine.text, 'none')
+      const box = toggledBox(removedLine, addedLine, removed, added)
+      if (box) {
+        const sr = box.checked ? '<span class="lc-sr">Ticked: </span>' : '<span class="lc-sr">Unticked: </span>'
+        const cls = box.checked ? 'lc-check checked lc-check-added' : 'lc-check lc-check-removed'
+        const number = box.kind === 'o' ? box.open : '' // a numbered box keeps its number before the box
+        bodyParts.push(lineDiv('kept', box.indent, `${number}<span class="${cls}" aria-hidden="true"></span>${box.task ? renderInertInline(box.task) : ''}`, sr))
+        drawn++
+        i++
+        continue
+      }
+      // the same lead: one kind of line, with the same indentation and marker before its text (on a
+      // numbered task line through the box and its spacing, though its body keeps the box as text)
+      const leadEnd = removed.taskStart ?? removed.bodyStart
+      const sameLead =
+        removed.kind !== 's' &&
+        removed.kind === added.kind &&
+        leadEnd === (added.taskStart ?? added.bodyStart) &&
+        removedLine.text.slice(0, leadEnd) === addedLine.text.slice(0, leadEnd)
+      if (sameLead && (totalLines <= MAX_DRAWN_LINES || drawn + 2 <= MAX_DRAWN_LINES)) {
+        const st = changedStretch(removedLine.text.slice(leadEnd), addedLine.text.slice(leadEnd))
+        if (st) {
+          const inBody = leadEnd - removed.bodyStart // the box's width in a numbered task's body, else 0
+          const aHtml = renderInertInline(removed.body, [st[0] + inBody, st[1] + inBody])
+          const aOk = chgMatched
+          const bHtml = renderInertInline(added.body, [st[0] + inBody, st[2] + inBody])
+          const bOk = chgMatched
+          const [aOpen, aStrip] = cutChg(aHtml, false)
+          const [bOpen, bStrip] = cutChg(bHtml, false)
+          const keep = aOk && bOk && aStrip === bStrip && (aOpen < 0 || bOpen < 0 || aOpen === bOpen)
+          bodyParts.push(lineDiv('removed', removed.indent, removed.open + (keep ? aHtml : cutChg(aHtml, true)[1]) + removed.close))
+          bodyParts.push(lineDiv('added', added.indent, added.open + (keep ? bHtml : cutChg(bHtml, true)[1]) + added.close))
+          drawn += 2
+          i++
+          continue
+        }
+      }
     }
     drawn++
     bodyParts.push(renderDiffLineHtml(entry.line, prepared))

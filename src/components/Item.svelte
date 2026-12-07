@@ -4831,6 +4831,15 @@
     background: rgba(224, 82, 82, 0.16);
     color: #f3b8b8;
   }
+  .last-change-item :global(.lc-chg) {
+    border-radius: 2px;
+  }
+  .last-change-item :global(.lc-added .lc-chg) {
+    background: rgba(64, 192, 96, 0.34);
+  }
+  .last-change-item :global(.lc-removed .lc-chg) {
+    background: rgba(224, 82, 82, 0.34);
+  }
   .last-change-item :global(.lc-text) {
     flex: 1;
     min-width: 0;
@@ -4902,6 +4911,17 @@
   }
   .last-change-item :global(.lc-check:not(.checked)) {
     opacity: 0.65;
+  }
+  .last-change-item :global(.lc-check.lc-check-added) {
+    color: #c8f5d4;
+    background: rgba(64, 192, 96, 0.34);
+    border-color: rgba(64, 192, 96, 0.8);
+  }
+  .last-change-item :global(.lc-check.lc-check-removed) {
+    color: #f3b8b8;
+    background: rgba(224, 82, 82, 0.34);
+    border-color: rgba(224, 82, 82, 0.8);
+    opacity: 1;
   }
   .last-change-item :global(.lc-check.checked::after) {
     content: var(--tick);
