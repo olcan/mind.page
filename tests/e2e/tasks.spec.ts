@@ -14914,19 +14914,86 @@ test('do-not-disturb mode: toolbar button turns on, holds new waiting row behind
     await a.setViewportSize({ width: 1280, height: 800 })
     await expect(mainWidget(a).locator(':scope > .dnd-row'), 'orange row visible back at desktop width').toBeVisible({ timeout: 10_000 })
 
-    // 3. Click the orange row on A -> turns DND off across both pages (via storage event) and both
-    //    unstored held rows return at the top ahead of the standing rows
+    // 2c. A todo that the list HAS HAD comes back from a snooze while DND is on. The saved order is
+    //     how the list tells a row it has shown from a new one, and it can keep the id of a todo that
+    //     left: a page drops an id only where it had the row at its own last save and sees it gone, so
+    //     an order saved by a window that had not seen the todo leave still has it (the owner's held
+    //     1,033 ids on 2026-12-06). #dnd_one is snoozed far ahead behind the pages; once BOTH pages have
+    //     saved an order without it and owe no save (neither will drop the id again), such an order is
+    //     written in place, once; then the snooze's time is moved into the past and the primary page's
+    //     sweep is run. The todo is held all the same (3 waiting) on both pages, and the order keeps its id
+    await writeStore('e2e-dnd-one-store', `global_store_${oneId}`, { _todoer: { snoozed: Date.now() + 3_600_000 } }, DND_USER, DND_SECRET)
+    await expect.poll(() => mainRowNames(a), { message: '#dnd_one, snoozed behind the page, leaves the main list on A', timeout: 30_000 }).toEqual(['#dnd_two'])
+    await expect.poll(() => mainRowNames(b), { message: '#dnd_one leaves the main list on B', timeout: 30_000 }).toEqual(['#dnd_two'])
+    const pinStoreName = `global_store_${pinId}`
+    const pinDoc = (await storeDocId(pinStoreName, DND_USER, DND_SECRET))!
+    // (a page that still owes a save of the list's order puts its own order back after the write
+    // below and takes no delivery for that store, as page A did in a full gate of this change. so
+    // each page must hold the order without #dnd_one, with its own last save of exactly the standing
+    // todo, no save of the store queued, and the store settled with no write owed)
+    const pinState = (p: Page) =>
+      p.evaluate(
+        ([one, two, name]) => {
+          const container = document.querySelector('.todoer-widget')?.closest('[data-item-id]')
+          const pin = window._item('id:' + container?.getAttribute('data-item-id'), true) as any
+          const was = pin?.store?._todoer?.was?.['#todo']
+          return {
+            order: pin?._global_store?._todoer?.['#todo'] ?? null,
+            saved: typeof was?.has == 'function' && was.has(two) && !was.has(one),
+            settled: !!pin && !pin.pending_task('save_global_store') && (window as any).__hiddenSettled(name) === true,
+          }
+        },
+        [oneId, twoId, pinStoreName],
+      )
+    const quiet = { order: twoId, saved: true, settled: true }
+    await expect
+      .poll(async () => [await pinState(a), await pinState(b)], { message: 'both pages hold the order without #dnd_one, saved and settled', timeout: 30_000 })
+      .toEqual([quiet, quiet])
+    expect(await pinOrder(), 'the saved order is without the snoozed todo').toBe(twoId)
+    const staleOrder = `${twoId},${oneId}`
+    const pinStore = await serverStore(pinStoreName, DND_USER, DND_SECRET)
+    await writeStore(pinDoc, pinStoreName, { ...pinStore, _todoer: { ...pinStore._todoer, '#todo': staleOrder } }, DND_USER, DND_SECRET)
+    await expect.poll(async () => (await pinState(a)).order, { message: 'A has the order with the snoozed todo', timeout: 30_000 }).toBe(staleOrder)
+    await expect.poll(async () => (await pinState(b)).order, { message: 'B has the order with the snoozed todo', timeout: 30_000 }).toBe(staleOrder)
+    const primary = (await a.evaluate(() => (window as any)._primary)) ? a : b
+    expect(await primary.evaluate(() => (window as any)._primary), 'one of the two pages is the primary instance (the only one that sweeps)').toBe(true)
+    await primary.evaluate(id => void ((window._item('id:' + id, true) as any).global_store._todoer.snoozed = Date.now() - 1000), oneId)
+    await primary.evaluate(() => (window._item('#todoer') as any).eval('_on_welcome()'))
+    await expect.poll(() => dndRowInfo(a), { message: 'orange row on A shows 3 waiting with the woken todo', timeout: 30_000 }).toMatchObject({
+      count: '3',
+      text: 'do not disturb 3 waiting',
+    })
+    await expect.poll(() => dndRowInfo(b), { message: 'orange row on B shows 3 waiting with the woken todo', timeout: 30_000 }).toMatchObject({
+      count: '3',
+      text: 'do not disturb 3 waiting',
+    })
+    // (the wake's own record stands, since no list took the todo into its order: a list that draws it clears the marks at its save)
+    await expect
+      .poll(
+        async () => {
+          const t = (await serverStore(`global_store_${oneId}`, DND_USER, DND_SECRET))?._todoer
+          return t ? { snoozed: t.snoozed, by: t.wake?.by ?? null, matched: typeof t.unsnoozed == 'number' && t.wake?.at === t.unsnoozed } : null
+        },
+        { message: "the sweep woke #dnd_one: a zero snooze beside its time, and the timer's mark", timeout: 30_000 },
+      )
+      .toEqual({ snoozed: 0, by: 'timer', matched: true })
+    expect(await mainRowNames(a), 'the woken todo is not in A main list').toEqual(['#dnd_two'])
+    expect(await mainRowNames(b), 'the woken todo is not in B main list').toEqual(['#dnd_two'])
+    expect(await pinOrder(), 'the saved order still has the woken todo').toBe(`${twoId},${oneId}`)
+
+    // 3. Click the orange row on A -> turns DND off across both pages (via storage event) and the
+    //    three held rows return at the top ahead of the standing row
     await mainWidget(a).locator(':scope > .dnd-row').click({ timeout: 15_000 })
     await expect(mainWidget(a).locator(':scope > .dnd-row'), 'orange row disappears on A').toHaveCount(0, { timeout: 10_000 })
     await expect
       .poll(
         () =>
           mainRowNames(a).then(rows =>
-            rows.length === 4 ? [[...rows.slice(0, 2)].sort(), rows.slice(2)] : rows,
+            rows.length === 4 ? [[...rows.slice(0, 3)].sort(), rows.slice(3)] : rows,
           ),
-        { message: 'both held rows stand at top of A main list above standing rows', timeout: 15_000 },
+        { message: 'the three held rows stand at top of A main list above the standing row', timeout: 15_000 },
       )
-      .toEqual([['#dnd_reply/0', '#dnd_task'], ['#dnd_two', '#dnd_one']])
+      .toEqual([['#dnd_one', '#dnd_reply/0', '#dnd_task'], ['#dnd_two']])
     await expect.poll(() => dndButtonState(a), { message: 'toolbar dnd button returns to dim off on A', timeout: 10_000 }).toEqual({
       title: 'Do not disturb (z)',
       color: 'rgba(255, 255, 255, 0.25)',
@@ -14936,11 +15003,11 @@ test('do-not-disturb mode: toolbar button turns on, holds new waiting row behind
       .poll(
         () =>
           mainRowNames(b).then(rows =>
-            rows.length === 4 ? [[...rows.slice(0, 2)].sort(), rows.slice(2)] : rows,
+            rows.length === 4 ? [[...rows.slice(0, 3)].sort(), rows.slice(3)] : rows,
           ),
-        { message: 'both held rows stand at top of B main list above standing rows', timeout: 30_000 },
+        { message: 'the three held rows stand at top of B main list above the standing row', timeout: 30_000 },
       )
-      .toEqual([['#dnd_reply/0', '#dnd_task'], ['#dnd_two', '#dnd_one']])
+      .toEqual([['#dnd_one', '#dnd_reply/0', '#dnd_task'], ['#dnd_two']])
     await expect.poll(() => dndButtonState(b), { message: 'toolbar dnd button returns to dim off on B', timeout: 10_000 }).toEqual({
       title: 'Do not disturb (z)',
       color: 'rgba(255, 255, 255, 0.25)',
