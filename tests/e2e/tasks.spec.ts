@@ -13382,9 +13382,15 @@ test('last-change inline diff: marks changed stretch in one-against-one bullet a
       '- Keep session timeout unchanged',
       '- Review the changelog draft',
       '- Share summary with reviewers',
+      '- Check **teh** bold heading note',
       '- [ ] Tag the preview build',
+      '- Triage #tag1 before merge',
       '- Confirm emulator stays clean',
+      '- Run `npm run v1` locally',
       '- [x] Reopen the draft milestone',
+      '- See [old guide](https://example.test)',
+      '- Hold release notes steady',
+      '- Keep plain token here',
     ].join('\n')
     const v2 = [
       '#lc_idf_item',
@@ -13393,11 +13399,35 @@ test('last-change inline diff: marks changed stretch in one-against-one bullet a
       '- Keep session timeout unchanged',
       '- Review the changelog draft before Friday',
       '- Share summary with reviewers',
+      '- Check **teh** bold heading note',
       '- [x] Tag the preview build',
+      '- Triage #tag1 before merge',
       '- Confirm emulator stays clean',
+      '- Run `npm run v1` locally',
       '- [ ] Reopen the draft milestone',
+      '- See [old guide](https://example.test)',
+      '- Hold release notes steady',
+      '- Keep plain token here',
+    ].join('\n')
+    const v3 = [
+      '#lc_idf_item',
+      'Release checklist',
+      '- Fix the login redirect after sign-out',
+      '- Keep session timeout unchanged',
+      '- Review the changelog draft before Friday #urgent',
+      '- Share summary with reviewers',
+      '- Check **the** bold heading note',
+      '- [x] Tag the preview build',
+      '- Triage #tag2 before merge',
+      '- Confirm emulator stays clean',
+      '- Run `npm run v2` locally',
+      '- [ ] Reopen the draft milestone',
+      '- See [new guide](https://example.test)',
+      '- Hold release notes steady',
+      '- Keep `flag` token here',
     ].join('\n')
 
+    await page.evaluate(() => ['#urgent', '#tag1', '#tag2'].forEach(tag => void window._create(tag)))
     await page.evaluate(t => void window._create(t), v1)
     await saved()
     const itemSaved = (await savedId(page, '#lc_idf_item'))!
@@ -13518,6 +13548,86 @@ test('last-change inline diff: marks changed stretch in one-against-one bullet a
     const overflow = await box.locator('.last-change-item').evaluate(el => el.scrollWidth - el.clientWidth)
     expect(overflow, 'no horizontal overflow at 375 px phone width').toBeLessThanOrEqual(1)
     await saveClip('idf_after_phone.png')
+
+    // Widened within-line marks (v2 -> v3): added tag, typo inside bold, edited tag, edited code span, edited link label, whole code span
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await page.evaluate(() => (window as any)._update_dom())
+    await page.evaluate(t => void window._item('#lc_idf_item')!.write(t, ''), v3)
+    await saved()
+    await expect.poll(() => histCount(itemSaved), { timeout: 15_000 }).toBe(3)
+
+    const wmTagRem = box.locator('.lc-line.lc-removed').filter({ hasText: 'Review the changelog draft before Friday' })
+    const wmTagAdd = box.locator('.lc-line.lc-added').filter({ hasText: 'Review the changelog draft before Friday #urgent' })
+    const wmLinkAdd = box.locator('.lc-line.lc-added').filter({ hasText: 'See new guide' })
+    await expect(wmTagAdd).toHaveCount(1, { timeout: 10_000 })
+    await expect(wmLinkAdd).toHaveCount(1, { timeout: 10_000 })
+    await saveClip('wm_after_desktop.png')
+
+    await expect(wmTagRem).toHaveCount(1)
+    await expect(wmTagRem.locator('.lc-chg')).toHaveCount(0)
+    await expect(wmTagAdd.locator('.lc-chg')).toHaveCount(1)
+    await expect(wmTagAdd.locator('.lc-chg')).toBeVisible()
+    await expect(wmTagAdd.locator('.lc-chg')).toHaveText(' #urgent')
+    await expect(wmTagAdd.locator('.lc-chg .lc-syntax')).toHaveCount(1)
+    await expect(wmTagAdd.locator('.lc-chg .lc-syntax')).toHaveText('#urgent')
+
+    const wmBoldRem = box.locator('.lc-line.lc-removed').filter({ hasText: 'Check teh bold heading note' })
+    const wmBoldAdd = box.locator('.lc-line.lc-added').filter({ hasText: 'Check the bold heading note' })
+    await expect(wmBoldRem.locator('.lc-chg')).toHaveCount(1)
+    await expect(wmBoldAdd.locator('.lc-chg')).toHaveCount(1)
+    await expect(wmBoldRem.locator('strong .lc-chg')).toHaveText('eh')
+    await expect(wmBoldAdd.locator('strong .lc-chg')).toHaveText('he')
+    await expect(wmBoldRem.locator('.lc-chg')).toBeVisible()
+    await expect(wmBoldAdd.locator('.lc-chg')).toBeVisible()
+
+    const wmTagEditRem = box.locator('.lc-line.lc-removed').filter({ hasText: 'Triage #tag1 before merge' })
+    const wmTagEditAdd = box.locator('.lc-line.lc-added').filter({ hasText: 'Triage #tag2 before merge' })
+    await expect(wmTagEditRem.locator('.lc-chg')).toHaveCount(1)
+    await expect(wmTagEditAdd.locator('.lc-chg')).toHaveCount(1)
+    await expect(wmTagEditRem.locator('.lc-syntax .lc-chg')).toHaveText('1')
+    await expect(wmTagEditAdd.locator('.lc-syntax .lc-chg')).toHaveText('2')
+    await expect(wmTagEditRem.locator('.lc-chg')).toBeVisible()
+    await expect(wmTagEditAdd.locator('.lc-chg')).toBeVisible()
+
+    const wmCodeRem = box.locator('.lc-line.lc-removed').filter({ hasText: 'Run npm run v1 locally' })
+    const wmCodeAdd = box.locator('.lc-line.lc-added').filter({ hasText: 'Run npm run v2 locally' })
+    await expect(wmCodeRem.locator('.lc-chg')).toHaveCount(1)
+    await expect(wmCodeAdd.locator('.lc-chg')).toHaveCount(1)
+    await expect(wmCodeRem.locator('.lc-code .lc-chg')).toHaveText('1')
+    await expect(wmCodeAdd.locator('.lc-code .lc-chg')).toHaveText('2')
+    await expect(wmCodeRem.locator('.lc-chg')).toBeVisible()
+    await expect(wmCodeAdd.locator('.lc-chg')).toBeVisible()
+
+    const wmLinkRem = box.locator('.lc-line.lc-removed').filter({ hasText: 'See old guide' })
+    await expect(wmLinkRem.locator('.lc-chg')).toHaveCount(1)
+    await expect(wmLinkAdd.locator('.lc-chg')).toHaveCount(1)
+    await expect(wmLinkRem.locator('.lc-chg')).toHaveText('old')
+    await expect(wmLinkAdd.locator('.lc-chg')).toHaveText('new')
+    await expect(wmLinkRem.locator('.lc-chg')).toBeVisible()
+    await expect(wmLinkAdd.locator('.lc-chg')).toBeVisible()
+
+    const wmWholeCodeRem = box.locator('.lc-line.lc-removed').filter({ hasText: 'Keep plain token here' })
+    const wmWholeCodeAdd = box.locator('.lc-line.lc-added').filter({ hasText: 'Keep flag token here' })
+    await expect(wmWholeCodeRem.locator('.lc-chg')).toHaveCount(1)
+    await expect(wmWholeCodeAdd.locator('.lc-chg')).toHaveCount(1)
+    await expect(wmWholeCodeRem.locator('.lc-chg')).toHaveText('plain')
+    await expect(wmWholeCodeAdd.locator('.lc-chg .lc-code')).toHaveText('flag')
+    await expect(wmWholeCodeAdd.locator('.lc-chg')).toBeVisible()
+
+    if (saveShots) {
+      await page.evaluate(() => void window._create('/_invert', { command: true }))
+      await expect.poll(() => page.evaluate(() => getComputedStyle(document.documentElement).filter), { timeout: 5_000 }).toContain('invert(1)')
+      await saveClip('wm_after_light.png')
+      await page.evaluate(() => void window._create('/_invert', { command: true }))
+      await expect.poll(() => page.evaluate(() => getComputedStyle(document.documentElement).filter), { timeout: 5_000 }).not.toContain('invert(1)')
+    }
+
+    await page.setViewportSize({ width: 375, height: 812 })
+    await page.evaluate(() => (window as any)._update_dom())
+    await expect.poll(() => box.locator('.last-change-view').evaluate(el => getComputedStyle(el).fontSize), { timeout: 5_000 }).toBe('14px')
+    const wmOverflow = await box.locator('.last-change-item').evaluate(el => el.scrollWidth - el.clientWidth)
+    expect(wmOverflow, 'no horizontal overflow for widened marks at 375 px phone width').toBeLessThanOrEqual(1)
+    await saveClip('wm_after_phone.png')
 
     await page.evaluate(() => (window as any)._show_last_change(null))
     expect(errors, 'no console errors or pageerrors in inline diff row').toEqual([])

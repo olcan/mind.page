@@ -501,41 +501,93 @@ const CHG_OPEN = '<span class="lc-chg">'
 const CHG_CLOSE = '</span>'
 let chgMatched = false
 
-function renderPlainSeg(seg: string, at: number, chg?: readonly [number, number]): string {
-  const esc = (t: string) => grammarRefs(decodeEntities(t))
-  if (!chg) return esc(seg)
-  const s = chg[0] - at
-  const e = chg[1] - at
-  if (s < 0 || e > seg.length) return esc(seg)
-  if (seg.includes('&')) {
-    INLINE_ENTITY_RE.lastIndex = 0
-    let m: RegExpExecArray | null
-    while ((m = INLINE_ENTITY_RE.exec(seg)) !== null) {
-      if (m.index >= e) break
-      if (s < e ? m.index + m[0].length > s : m.index < s && s < m.index + m[0].length) return esc(seg)
-    }
+type TextPiece = { tag: boolean; start: number; end: number; text: string }
+type InlineParser = { parseInline(tokens: Tokens.Generic[]): string }
+const escPlain = (t: string) => grammarRefs(decodeEntities(t))
+const wrapSlice = (t: string, s: number, e: number, esc: (x: string) => string) =>
+  esc(t.slice(0, s)) + CHG_OPEN + esc(t.slice(s, e)) + CHG_CLOSE + esc(t.slice(e))
+
+function plainTouchesEntity(seg: string, s: number, e: number): boolean {
+  if (!seg.includes('&')) return false
+  INLINE_ENTITY_RE.lastIndex = 0
+  let m: RegExpExecArray | null
+  while ((m = INLINE_ENTITY_RE.exec(seg)) !== null) {
+    if (m.index >= e) break
+    if (s < e ? m.index + m[0].length > s : m.index < s && s < m.index + m[0].length) return true
   }
-  chgMatched = true
-  return s < e ? esc(seg.slice(0, s)) + CHG_OPEN + esc(seg.slice(s, e)) + CHG_CLOSE + esc(seg.slice(e)) : esc(seg)
+  return false
 }
 
-function renderTextWithTags(raw: string, startBoundary: boolean, chg?: readonly [number, number]): string {
-  if (!raw.includes('#')) return renderPlainSeg(raw, 0, chg)
+function splitTextTags(raw: string, startBoundary: boolean): TextPiece[] {
+  if (!raw.includes('#')) return [{ tag: false, start: 0, end: raw.length, text: raw }]
   const re = startBoundary ? TAG_START_RE : TAG_MID_RE
   re.lastIndex = 0
-  let out = ''
+  const pieces: TextPiece[] = []
   let at = 0
   let m: RegExpExecArray | null
   while ((m = re.exec(raw)) !== null) {
     const tagStart = m.index + m[1].length
     const tagEnd = tagStart + m[2].length
     if (raw[tagEnd] === '#') continue
-    if (tagStart > at) out += renderPlainSeg(raw.slice(at, tagStart), at, chg)
-    out += syntaxSpan(m[2])
+    if (tagStart > at) pieces.push({ tag: false, start: at, end: tagStart, text: raw.slice(at, tagStart) })
+    pieces.push({ tag: true, start: tagStart, end: tagEnd, text: m[2] })
     at = tagEnd
   }
-  if (at < raw.length) out += renderPlainSeg(raw.slice(at), at, chg)
+  if (at < raw.length) pieces.push({ tag: false, start: at, end: raw.length, text: raw.slice(at) })
+  return pieces
+}
+
+const renderPieces = (pieces: TextPiece[], innerTag?: TextPiece, s = 0, e = 0) =>
+  pieces
+    .map(p =>
+      p === innerTag
+        ? '<span class="lc-syntax">' + wrapSlice(p.text, s - p.start, e - p.start, grammarRefs) + '</span>'
+        : p.tag ? syntaxSpan(p.text) : escPlain(p.text)
+    )
+    .join('')
+
+function renderTextMarked(raw: string, startBoundary: boolean, openAt: number, closeAt: number): string | null {
+  const pieces = splitTextTags(raw, startBoundary)
+  if (openAt >= 0 && openAt === closeAt) {
+    for (const p of pieces) {
+      if (openAt === p.start || openAt === p.end) return renderPieces(pieces)
+      if (openAt < p.end) return p.tag || !plainTouchesEntity(p.text, openAt - p.start, openAt - p.start) ? renderPieces(pieces) : null
+    }
+    return null
+  }
+  if (openAt >= 0 && closeAt >= 0) {
+    const innerTag = pieces.find(p => p.tag && openAt >= p.start && closeAt <= p.end && (openAt > p.start || closeAt < p.end))
+    if (innerTag) return renderPieces(pieces, innerTag, openAt, closeAt)
+  }
+  const rs = openAt >= 0 ? openAt : 0
+  const re = closeAt >= 0 ? closeAt : raw.length
+  for (const p of pieces) {
+    if (p.tag && ((openAt > p.start && openAt < p.end) || (closeAt > p.start && closeAt < p.end))) return null
+    const os = Math.max(rs, p.start)
+    const oe = Math.min(re, p.end)
+    if (!p.tag && os < oe && plainTouchesEntity(p.text, os - p.start, oe - p.start)) return null
+  }
+  let out = ''
+  for (const p of pieces) {
+    if (openAt === p.start) out += CHG_OPEN
+    if (p.tag) out += syntaxSpan(p.text)
+    else {
+      const o = openAt > p.start && openAt < p.end ? openAt - p.start : -1
+      const c = closeAt > p.start && closeAt < p.end ? closeAt - p.start : -1
+      if (o >= 0 && c >= 0) out += wrapSlice(p.text, o, c, escPlain)
+      else if (o >= 0) out += escPlain(p.text.slice(0, o)) + CHG_OPEN + escPlain(p.text.slice(o))
+      else if (c >= 0) out += escPlain(p.text.slice(0, c)) + CHG_CLOSE + escPlain(p.text.slice(c))
+      else out += escPlain(p.text)
+    }
+    if (closeAt === p.end) out += CHG_CLOSE
+  }
   return out
+}
+
+const renderKids = (parser: InlineParser, token: Tokens.Generic) => {
+  const sub = token.lcStretch as readonly [number, number] | undefined
+  const kids = token.tokens as Tokens.Generic[]
+  return sub ? renderMarked(parser, kids, sub) : parser.parseInline(kids)
 }
 
 function annotateTagBoundaries(tokens: Tokens.Generic[], parentBoundary: boolean): void {
@@ -645,7 +697,7 @@ function getInlineMarked(): Marked {
         renderer(token: Tokens.Generic) {
           const address = String(token.address ?? '')
           if (Array.isArray(token.tokens)) {
-            return syntaxSpan('[[' + address + '|') + this.parser.parseInline(token.tokens) + syntaxSpan(']]')
+            return syntaxSpan('[[' + address + '|') + renderKids(this.parser, token) + syntaxSpan(']]')
           }
           return syntaxSpan('[[' + address + ']]')
         },
@@ -657,19 +709,20 @@ function getInlineMarked(): Marked {
         if (inner) return this.parser.parseInline(inner)
         const raw = token.text ?? token.raw ?? ''
         if (token.type !== 'text') return grammarRefs(decodeEntities(raw))
-        return renderTextWithTags(raw, (token as Tokens.Generic).lcTagBoundary !== false, (token as Tokens.Generic).lcChg as readonly [number, number] | undefined)
+        return raw.includes('#') ? renderPieces(splitTextTags(raw, (token as Tokens.Generic).lcTagBoundary !== false)) : escPlain(raw)
       },
       strong(token: Tokens.Strong) {
-        return '<strong>' + this.parser.parseInline(token.tokens) + '</strong>'
+        return '<strong>' + renderKids(this.parser, token) + '</strong>'
       },
       em(token: Tokens.Em) {
-        return '<em>' + this.parser.parseInline(token.tokens) + '</em>'
+        return '<em>' + renderKids(this.parser, token) + '</em>'
       },
       del(token: Tokens.Del) {
-        return '<del>' + this.parser.parseInline(token.tokens) + '</del>'
+        return '<del>' + renderKids(this.parser, token) + '</del>'
       },
       codespan(token: Tokens.Codespan) {
-        return '<code class="lc-code">' + grammarRefs(token.text) + '</code>'
+        const chg = (token as Tokens.Generic).lcChg as readonly [number, number] | undefined
+        return '<code class="lc-code">' + (chg ? wrapSlice(token.text, chg[0], chg[1], grammarRefs) : grammarRefs(token.text)) + '</code>'
       },
       html(token: Tokens.HTML | Tokens.Tag) {
         return grammarRefs(token.raw ?? token.text ?? '')
@@ -685,7 +738,7 @@ function getInlineMarked(): Marked {
           return syntaxSpan(rawText || decodeEntities(raw))
         }
         if (!token.tokens?.length) return syntaxSpan(href)
-        return this.parser.parseInline(token.tokens) + ' ' + syntaxSpan('(' + href + ')')
+        return renderKids(this.parser, token) + ' ' + syntaxSpan('(' + href + ')')
       },
       image(token: Tokens.Image) {
         return '<span class="lc-img">&#91;image&#58; ' + grammarRefs(decodeEntities(token.text || token.href || '')) + '&#93;</span>'
@@ -711,11 +764,12 @@ function renderInertInline(text: string, stretch?: readonly [number, number]): s
     const marked = getInlineMarked()
     const tokens = marked.Lexer.lexInline(clean, marked.defaults) as Tokens.Generic[]
     if (clean.includes('#')) annotateTagBoundaries(tokens, true)
+    const parser = new marked.Parser(marked.defaults)
     if (stretch) {
       chgMatched = false
-      if (tokens.reduce((n, c) => n + String(c.raw ?? '').length, 0) === clean.length) markStretch(tokens, stretch[0], stretch[1])
+      if (sumRawLen(tokens) === clean.length) return renderMarked(parser, tokens, stretch)
     }
-    return marked.Parser.parseInline(tokens, marked.defaults)
+    return parser.parseInline(tokens)
   } finally {
     macroEnabled = prevEnabled
     noCloseTokens = prevNoClose
@@ -897,9 +951,17 @@ function cpLen(s: string, start: number, end: number): number {
   return n
 }
 
+type Stretch = readonly [number, number, number]
+const WORD_CHAR = /[\p{L}\p{N}_]/u
+
 // Same-line rule: common prefix + suffix >= 2 code points, and either one stretch is empty or
-// common >= max(removed, added) in code points; never cuts a UTF-16 surrogate pair.
-function changedStretch(a: string, b: string): [number, number, number] | null {
+// common >= max(removed, added) in code points; never cuts a UTF-16 surrogate pair. A one-sided
+// stretch that does not begin at a word start has a second placement where sliding it left (while
+// it stays the same change) reaches one (after white space or at index 0): both are returned, the
+// one to try first in front. The computed placement goes first where it begins with white space
+// and does not end inside a word (` second draft`); else the slid one (`#new ` before `#tag`,
+// `bar ` before `barcode`). No such slide, or a surrogate in it: the computed placement alone.
+function changedStretch(a: string, b: string): [Stretch, Stretch?] | null {
   const minLen = Math.min(a.length, b.length)
   let p = 0
   while (p < minLen && a.charCodeAt(p) === b.charCodeAt(p)) p++
@@ -913,29 +975,150 @@ function changedStretch(a: string, b: string): [number, number, number] | null {
   const common = cpLen(a, 0, p) + cpLen(a, ae, a.length)
   const al = cpLen(a, p, ae)
   const bl = cpLen(b, p, be)
-  return common >= 2 && (al === 0 || bl === 0 || common >= Math.max(al, bl)) ? [p, ae, be] : null
+  if (common < 2 || (al > 0 && bl > 0 && common < Math.max(al, bl))) return null
+  const raw: Stretch = [p, ae, be]
+  if (p === ae || p === be) {
+    const s = p === ae ? b : a
+    const e = p === ae ? be : ae
+    let sp = p
+    let se = e
+    if (sp > 0 && !/\s/.test(s[sp - 1])) {
+      while (sp > 0 && s.charCodeAt(sp - 1) === s.charCodeAt(se - 1)) {
+        const ch = s.charCodeAt(sp - 1)
+        if (ch >= 0xd800 && ch <= 0xdfff) return [raw]
+        sp--
+        se--
+        if (sp === 0 || /\s/.test(s[sp - 1])) {
+          const slid: Stretch = p === ae ? [sp, sp, se] : [sp, se, sp]
+          const rawFirst = /\s/.test(s[p]) && !(e < s.length && WORD_CHAR.test(s[e - 1]) && WORD_CHAR.test(String.fromCodePoint(s.codePointAt(e)!)))
+          return rawFirst ? [raw, slid] : [slid, raw]
+        }
+      }
+    }
+  }
+  return [raw]
 }
 
-function markStretch(tokens: Tokens.Generic[], s: number, e: number): void {
+const sumRawLen = (tokens: Tokens.Generic[]) => tokens.reduce((n, c) => n + String(c.raw ?? '').length, 0)
+const isPlainText = (t: Tokens.Generic) => t.type === 'text' && !t.tokens && String(t.raw ?? '') === String(t.text ?? '')
+
+function isPlainCodespan(t: Tokens.Generic): boolean {
+  if (t.type !== 'codespan') return false
+  const raw = String(t.raw ?? '')
+  const text = String(t.text ?? '')
+  return raw.length >= 2 && raw[0] === '`' && raw[raw.length - 1] === '`' && raw[1] !== '`' && raw[raw.length - 2] !== '`' && text.length === raw.length - 2 && raw.startsWith(text, 1)
+}
+
+function innerRange(t: Tokens.Generic): [number, number, Tokens.Generic[]] | null {
+  const kids = t.tokens
+  if (!Array.isArray(kids)) return null
+  const raw = String(t.raw ?? '')
+  const text = String(t.text ?? '')
+  const pair = (m: string) => raw.length >= m.length * 2 && raw.startsWith(m) && raw.endsWith(m) && text.length === raw.length - m.length * 2
+  if (t.type === 'strong') return pair('**') || pair('__') ? [2, raw.length - 2, kids] : null
+  if (t.type === 'em') return pair('*') || pair('_') ? [1, raw.length - 1, kids] : null
+  if (t.type === 'del') return pair('~~') ? [2, raw.length - 2, kids] : pair('~') ? [1, raw.length - 1, kids] : null
+  if (t.type === 'link') return kids.length > 0 && raw.startsWith('[') && raw.startsWith(text, 1) && raw.startsWith('](', 1 + text.length) ? [1, 1 + text.length, kids] : null
+  if (t.type === 'wikilink') {
+    const start = 3 + String(t.address ?? '').length
+    return raw.startsWith('[[') && raw.endsWith(']]') && start <= raw.length - 2 && raw[start - 1] === '|' ? [start, raw.length - 2, kids] : null
+  }
+  return null
+}
+
+function renderMarked(parser: InlineParser, tokens: Tokens.Generic[], stretch: readonly [number, number]): string {
+  const [s, e] = stretch
+  if (s === e && s === 0) {
+    chgMatched = true
+    return parser.parseInline(tokens)
+  }
   let pos = 0
-  if (s === e && s === 0) return void (chgMatched = true)
-  for (const t of tokens) {
-    const raw = String(t.raw ?? '')
-    const end = pos + raw.length
-    if (s === e && s === end) return void (chgMatched = true)
-    if (s >= pos && e <= end) {
-      if (t.type === 'text' && !t.tokens && raw === String(t.text ?? '')) t.lcChg = [s - pos, e - pos]
-      return
+  let fi = -1
+  let fp = 0
+  let li = -1
+  let lp = 0
+  for (let i = 0; i < tokens.length; i++) {
+    const end = pos + String(tokens[i].raw ?? '').length
+    if (s === e && s === end) {
+      chgMatched = true
+      return parser.parseInline(tokens)
+    }
+    if (fi < 0 && end > s) {
+      fi = i
+      fp = pos
+    }
+    if (end >= e) {
+      li = i
+      lp = pos
+      break
     }
     pos = end
   }
+  if (fi < 0 || li < 0) return parser.parseInline(tokens)
+  const first = tokens[fi]
+  const fRaw = String(first.raw ?? '')
+  const slice = (a: number, b: number) => (a < b ? parser.parseInline(tokens.slice(a, b)) : '')
+  if (fi === li) {
+    const rs = s - fp
+    const re = e - fp
+    if (isPlainText(first)) {
+      const marked = renderTextMarked(fRaw, first.lcTagBoundary !== false, rs, re)
+      if (marked === null) return parser.parseInline(tokens)
+      chgMatched = true
+      return slice(0, fi) + marked + slice(fi + 1, tokens.length)
+    }
+    if (rs === 0 && re === fRaw.length) {
+      chgMatched = true
+      return slice(0, fi) + CHG_OPEN + parser.parseInline([first]) + CHG_CLOSE + slice(fi + 1, tokens.length)
+    }
+    if (isPlainCodespan(first) && rs >= 1 && re <= fRaw.length - 1) {
+      if (rs < re) first.lcChg = [rs - 1, re - 1]
+      chgMatched = true
+    } else {
+      const inner = innerRange(first)
+      if (inner && rs >= inner[0] && re <= inner[1] && sumRawLen(inner[2]) === inner[1] - inner[0]) {
+        first.lcStretch = [rs - inner[0], re - inner[0]]
+      }
+    }
+    return parser.parseInline(tokens)
+  }
+  const last = tokens[li]
+  const lRaw = String(last.raw ?? '')
+  const firstHtml = isPlainText(first)
+    ? renderTextMarked(fRaw, first.lcTagBoundary !== false, s - fp, -1)
+    : s === fp ? CHG_OPEN + parser.parseInline([first]) : null
+  if (firstHtml === null) return parser.parseInline(tokens)
+  for (let i = fi + 1; i < li; i++) {
+    const mid = tokens[i]
+    if (isPlainText(mid) && plainTouchesEntity(String(mid.raw ?? ''), 0, String(mid.raw ?? '').length)) return parser.parseInline(tokens)
+  }
+  const lastHtml = isPlainText(last)
+    ? renderTextMarked(lRaw, last.lcTagBoundary !== false, -1, e - lp)
+    : e === lp + lRaw.length ? parser.parseInline([last]) + CHG_CLOSE : null
+  if (lastHtml === null) return parser.parseInline(tokens)
+  chgMatched = true
+  return slice(0, fi) + firstHtml + slice(fi + 1, li) + lastHtml + slice(li + 1, tokens.length)
 }
 
 function cutChg(html: string, keepInner: boolean): [number, string] {
   const open = html.indexOf(CHG_OPEN)
   if (open < 0) return [-1, html]
-  const close = html.indexOf(CHG_CLOSE, open + CHG_OPEN.length)
-  return [open, html.slice(0, open) + (keepInner ? html.slice(open + CHG_OPEN.length, close) : '') + html.slice(close + CHG_CLOSE.length)]
+  let depth = 1
+  let i = open + CHG_OPEN.length
+  while (depth > 0) {
+    const no = html.indexOf('<span', i)
+    const nc = html.indexOf(CHG_CLOSE, i)
+    if (nc < 0) return [-1, html]
+    if (no >= 0 && no < nc) {
+      if (html[no + 5] === ' ' || html[no + 5] === '>') depth++
+      i = no + 5
+    } else if (--depth === 0) {
+      return [open, html.slice(0, open) + (keepInner ? html.slice(open + CHG_OPEN.length, nc) : '') + html.slice(nc + CHG_CLOSE.length)]
+    } else {
+      i = nc + CHG_CLOSE.length
+    }
+  }
+  return [-1, html]
 }
 
 function fenceKindFor(line: DiffLine, prepared: PreparedLastChangeDiff): FenceLineKind {
@@ -1048,13 +1231,18 @@ export function renderPreparedLastChangeHtml(
         const st = changedStretch(removedLine.text.slice(leadEnd), addedLine.text.slice(leadEnd))
         if (st) {
           const inBody = leadEnd - removed.bodyStart // the box's width in a numbered task's body, else 0
-          const aHtml = renderInertInline(removed.body, [st[0] + inBody, st[1] + inBody])
-          const aOk = chgMatched
-          const bHtml = renderInertInline(added.body, [st[0] + inBody, st[2] + inBody])
-          const bOk = chgMatched
-          const [aOpen, aStrip] = cutChg(aHtml, false)
-          const [bOpen, bStrip] = cutChg(bHtml, false)
-          const keep = aOk && bOk && aStrip === bStrip && (aOpen < 0 || bOpen < 0 || aOpen === bOpen)
+          const tryStretch = (s: Stretch): [boolean, string, string] => {
+            const aHtml = renderInertInline(removed.body, [s[0] + inBody, s[1] + inBody])
+            const aOk = chgMatched
+            const bHtml = renderInertInline(added.body, [s[0] + inBody, s[2] + inBody])
+            const bOk = chgMatched
+            const [aOpen, aStrip] = cutChg(aHtml, false)
+            const [bOpen, bStrip] = cutChg(bHtml, false)
+            const keep = aOk && bOk && aStrip === bStrip && (aOpen < 0 || bOpen < 0 || aOpen === bOpen)
+            return [keep, aHtml, bHtml]
+          }
+          let [keep, aHtml, bHtml] = tryStretch(st[0])
+          if (!keep && st[1]) [keep, aHtml, bHtml] = tryStretch(st[1])
           bodyParts.push(lineDiv('removed', removed.indent, removed.open + (keep ? aHtml : cutChg(aHtml, true)[1]) + removed.close))
           bodyParts.push(lineDiv('added', added.indent, added.open + (keep ? bHtml : cutChg(bHtml, true)[1]) + added.close))
           drawn += 2

@@ -3101,8 +3101,35 @@ test('superseded hidden-tab prefetch with deferred decryption does not overwrite
   expect(totalReads, 'B -> A uses fresh A1-new entry with zero extra reads').toBe(5)
 })
 
+const extractChgRaw = (html: string): string[] => {
+  const out: string[] = []
+  const openTag = '<span class="lc-chg">'
+  let from = 0
+  while (true) {
+    const open = html.indexOf(openTag, from)
+    if (open < 0) break
+    let depth = 1
+    let i = open + openTag.length
+    while (depth > 0) {
+      const no = html.indexOf('<span', i)
+      const nc = html.indexOf('</span>', i)
+      if (nc < 0) return [...out, 'UNBALANCED']
+      if (no >= 0 && no < nc) {
+        if (html[no + 5] === ' ' || html[no + 5] === '>') depth++
+        i = no + 5
+      } else if (--depth === 0) {
+        out.push(html.slice(open + openTag.length, nc))
+        from = nc + 7
+      } else {
+        i = nc + 7
+      }
+    }
+  }
+  return out
+}
+
 const extractChgSpans = (html: string) =>
-  [...html.matchAll(/<span class="lc-chg">([^<]*)<\/span>/g)].map(m => decodeNumericRefs(m[1]))
+  extractChgRaw(html).map(inner => decodeNumericRefs(inner.replace(/<[^>]+>/g, '')))
 
 const lineHtml = (html: string, kind: 'removed' | 'added' | 'kept') =>
   [...html.matchAll(new RegExp(`<div class="lc-line lc-${kind}"[^>]*>.*?<\/div>`, 'g'))].map(m => m[0])
@@ -3115,6 +3142,8 @@ test('inline diff marks a fixed typo in one-against-one lines with matching lead
   expect(add).toHaveLength(1)
   expect(extractChgSpans(rem[0])).toEqual(['eh'])
   expect(extractChgSpans(add[0])).toEqual(['he'])
+  expect(extractChgRaw(rem[0])).toEqual(['eh'])
+  expect(extractChgRaw(add[0])).toEqual(['he'])
   expect(rem[0]).toContain('<span class="lc-sr">Removed: </span>')
   expect(add[0]).toContain('<span class="lc-sr">Added: </span>')
   expect(html.match(/<span[^>]*lc-chg[^>]*>/g)).toEqual(['<span class="lc-chg">', '<span class="lc-chg">'])
@@ -3155,16 +3184,11 @@ test('inline diff marks only the non-empty side when words are added or removed'
 test('inline diff leaves non-qualifying pairs unmarked and byte-identical to renderInertLine', () => {
   const cases: Array<[string, string, string]> = [
     ['link address', '- See [docs](https://example.test/v1)', '- See [docs](https://example.test/v2)'],
-    ['link label', '- See [old guide](https://example.test)', '- See [new guide](https://example.test)'],
     ['bare autolink', '- See https://example.test/v1 now', '- See https://example.test/v2 now'],
     ['angle autolink', '- See <https://example.test/v1> now', '- See <https://example.test/v2> now'],
     ['link brackets', '- See [docs](https://example.test) here', '- See docs (https://example.test) here'],
     ['bare wikilink', '- See [[docs/v1]] here', '- See [[docs/v2]] here'],
     ['wikilink address', '- See [[docs/v1|guide]] here', '- See [[docs/v2|guide]] here'],
-    ['wikilink label', '- See [[docs/p|old label]]', '- See [[docs/p|new label]]'],
-    ['code span', '- Run `npm run v1` now', '- Run `npm run v2` now'],
-    ['tag edit', '- Check #tag1 soon', '- Check #tag2 soon'],
-    ['across unchanged tag', '- Prefix check foo #tag bar suffix check', '- Prefix check baz #tag qux suffix check'],
     ['tag merge (empty stretch inside tag)', '- Check #tag foo', '- Check #tagfoo'],
     ['tag demotion by trailing hash', '- Check #tag', '- Check #tag#'],
     ['macro edit', '- Run <<old>> now', '- Run <<new>> now'],
@@ -3172,13 +3196,34 @@ test('inline diff leaves non-qualifying pairs unmarked and byte-identical to ren
     ['inside entity', '- Keep a &amp; b', '- Keep a &lt; b'],
     ['across entity', '- Keep a &amp; b', '- Keep a and b'],
     ['space inside entity', '- Keep a &amp; b', '- Keep a & amp; b'],
-    ['inside bold', '- Fix **teh** typo', '- Fix **the** typo'],
-    ['inside italics', '- Fix *teh* typo', '- Fix *the* typo'],
-    ['inside strike', '- Fix ~~teh~~ typo', '- Fix ~~the~~ typo'],
-    ['across bold stars', '- Keep **bold** word', '- Keep bold word'],
     ['bold to italic stars', '- Keep **bold** word', '- Keep *bold* word'],
     ['space breaking italics', '- Keep *word* here', '- Keep * word* here'],
     ['escape token', '- Keep \\* here', '- Keep \\+ here'],
+    ['plain into bold', '- Prefix one **two three** suffix', '- Prefix four **five three** suffix'],
+    ['link label to outside', '- Long shared prefix check [old label](https://a.test) tail long shared suffix check', '- Long shared prefix check [old other](https://a.test) next long shared suffix check'],
+    ['across two bold spans', '- Prefix **a b** and **c d** suffix', '- Prefix **a x** and **y d** suffix'],
+    ['across two tags', '- Prefix #tag1 and #tag2 suffix', '- Prefix #tag3 and #tag4 suffix'],
+    ['plain into tag', '- Prefix foo #atag suffix', '- Prefix bar #btag suffix'],
+    ['shared suffix ending inside tag', '- Well this is the old part ok', '- Well this is the #changed part ok'],
+    ['word turned into tag', '- Check foo soon', '- Check #foo soon'],
+    ['space removed before tag', '- Check foo #bar now', '- Check foo#bar now'],
+    ['space removed before bold tag', '- Keep **#tag** now', '- Keep**#tag** now'],
+    ['double backtick code span', '- Run ``npm run v1`` now', '- Run ``npm run v2`` now'],
+    ['padded single backtick code span', '- Run ` npm run v1 ` now', '- Run ` npm run v2 ` now'],
+    ['padding added to code span', '- Run `a` now', '- Run ` a ` now'],
+    ['entity inside cross-tag stretch', '- Long prefix check foo &amp; #tag bar long suffix check', '- Long prefix check baz long suffix check'],
+    ['entity inside middle text token', '- Long prefix check **a** &amp; **b** long suffix check', '- Long prefix check plain long suffix check'],
+    ['entity inside bold', '- Fix **a &amp; b** typo', '- Fix **a and b** typo'],
+    ['image alt', '- See ![old pic](https://example.test/x.png) now', '- See ![new pic](https://example.test/x.png) now'],
+    ['raw html attribute', '- Keep <span class="a">hi</span> now', '- Keep <span class="b">hi</span> now'],
+    ['inline html comment', '- Keep <!-- old --> now', '- Keep <!-- new --> now'],
+    ['escaped bracket in link label', '- See [a \\] old](https://example.test)', '- See [a \\] new](https://example.test)'],
+    ['link title change', '- See [doc](https://example.test "v1") now', '- See [doc](https://example.test "v2") now'],
+    ['space inside strong marker', '- Fix **bold** now', '- Fix * *bold** now'],
+    ['bold to bold italic', '- Fix **bold** now', '- Fix ***bold*** now'],
+    ['single to double tilde', '- Fix ~strike~ now', '- Fix ~~strike~~ now'],
+    ['nested-span mark paired with entity', '- Prefix foo #tag bar suffix', '- Prefix baz &amp; qux suffix'],
+    ['nested-span mark with demoted trailing tag', '- Prefix foo #tag #keep', '- Prefix baz #tag#keep'],
     ['different bullet marker', '- Fix teh typo', '* Fix the typo'],
     ['different indentation', '  - Fix teh typo', '    - Fix the typo'],
     ['tab vs spaces indent', '\t- Fix teh typo', '    - Fix the typo'],
@@ -3219,6 +3264,381 @@ test('inline diff leaves non-qualifying pairs unmarked and byte-identical to ren
   expect(code).not.toContain('lc-chg')
   const fence = renderLastChangeHtml('```js\nconst x = 1\n```', '```ts\nconst x = 1\n```')
   expect(fence).not.toContain('lc-chg')
+})
+
+test('inline diff marks the nine previously unmarked inline unit cases with exact HTML', () => {
+  const cases: Array<[string, string, string, string, string, string, string]> = [
+    ['link label', '- See [old guide](https://example.test)', '- See [new guide](https://example.test)', 'old', 'new', 'old', 'new'],
+    ['wikilink label', '- See [[docs/p|old label]]', '- See [[docs/p|new label]]', 'old', 'new', 'old', 'new'],
+    ['code span', '- Run `npm run v1` now', '- Run `npm run v2` now', '1', '2', '1', '2'],
+    ['tag edit', '- Check #tag1 soon', '- Check #tag2 soon', '1', '2', '1', '2'],
+    [
+      'across unchanged tag',
+      '- Prefix check foo #tag bar suffix check',
+      '- Prefix check baz #tag qux suffix check',
+      'foo #tag bar',
+      'baz #tag qux',
+      'foo <span class="lc-syntax">&#35;tag</span> bar',
+      'baz <span class="lc-syntax">&#35;tag</span> qux',
+    ],
+    ['inside bold', '- Fix **teh** typo', '- Fix **the** typo', 'eh', 'he', 'eh', 'he'],
+    ['inside italics', '- Fix *teh* typo', '- Fix *the* typo', 'eh', 'he', 'eh', 'he'],
+    ['inside strike', '- Fix ~~teh~~ typo', '- Fix ~~the~~ typo', 'eh', 'he', 'eh', 'he'],
+    ['across bold stars', '- Keep **bold** word', '- Keep bold word', 'bold', 'bold', '<strong>bold</strong>', 'bold'],
+  ]
+  for (const [name, before, after, textRem, textAdd, rawRem, rawAdd] of cases) {
+    const html = renderLastChangeHtml(before, after)
+    const rem = lineHtml(html, 'removed')[0]
+    const add = lineHtml(html, 'added')[0]
+    expect(extractChgSpans(rem), `${name}: rem text`).toEqual([textRem])
+    expect(extractChgSpans(add), `${name}: add text`).toEqual([textAdd])
+    expect(extractChgRaw(rem), `${name}: rem raw`).toEqual([rawRem])
+    expect(extractChgRaw(add), `${name}: add raw`).toEqual([rawAdd])
+  }
+  expect(lineHtml(renderLastChangeHtml('- Run `npm run v1` now', '- Run `npm run v2` now'), 'added')[0]).toContain(
+    '<code class="lc-code">npm run v<span class="lc-chg">2</span></code>'
+  )
+  expect(lineHtml(renderLastChangeHtml('- Check #tag1 soon', '- Check #tag2 soon'), 'added')[0]).toContain(
+    '<span class="lc-syntax">&#35;tag<span class="lc-chg">2</span></span>'
+  )
+  expect(lineHtml(renderLastChangeHtml('- Fix **teh** typo', '- Fix **the** typo'), 'added')[0]).toContain(
+    '<strong>t<span class="lc-chg">he</span></strong>'
+  )
+})
+
+test('inline diff marks tags added at line edges, as a second tag, removed, and inside a phrase', () => {
+  const cases: Array<[string, string, string, string[], string[], string[], string[]]> = [
+    ['tag at end', '- Review draft', '- Review draft #urgent', [], [' #urgent'], [], [' <span class="lc-syntax">&#35;urgent</span>']],
+    ['second tag', '- Check #one', '- Check #one #two', [], [' #two'], [], [' <span class="lc-syntax">&#35;two</span>']],
+    ['tag at start', '- Review draft', '- #urgent Review draft', [], ['#urgent '], [], ['<span class="lc-syntax">&#35;urgent</span> ']],
+    ['tag in middle', '- Review draft soon', '- Review #urgent draft soon', [], ['#urgent '], [], ['<span class="lc-syntax">&#35;urgent</span> ']],
+    ['tag removed', '- Review draft #urgent', '- Review draft', [' #urgent'], [], [' <span class="lc-syntax">&#35;urgent</span>'], []],
+    [
+      'whole tag inside added phrase',
+      '- Keep intro here keep end here',
+      '- Keep intro here this is the #changed part keep end here',
+      [],
+      ['this is the #changed part '],
+      [],
+      ['this is the <span class="lc-syntax">&#35;changed</span> part '],
+    ],
+    [
+      'whole tag inside replaced phrase',
+      '- Keep intro here this is the original tail keep end here',
+      '- Keep intro here this is the #changed part keep end here',
+      ['original tail'],
+      ['#changed part'],
+      ['original tail'],
+      ['<span class="lc-syntax">&#35;changed</span> part'],
+    ],
+  ]
+  for (const [name, before, after, textRem, textAdd, rawRem, rawAdd] of cases) {
+    const html = renderLastChangeHtml(before, after)
+    const rem = lineHtml(html, 'removed')[0]
+    const add = lineHtml(html, 'added')[0]
+    expect(extractChgSpans(rem), `${name}: rem text`).toEqual(textRem)
+    expect(extractChgSpans(add), `${name}: add text`).toEqual(textAdd)
+    expect(extractChgRaw(rem), `${name}: rem raw`).toEqual(rawRem)
+    expect(extractChgRaw(add), `${name}: add raw`).toEqual(rawAdd)
+  }
+})
+
+test('inline diff marks stretches across whole units and exact single units', () => {
+  const cross: Array<[string, string, string, string, string]> = [
+    [
+      'across whole link',
+      '- Long prefix check before [doc](https://a.test) after long suffix check',
+      '- Long prefix check one [doc](https://a.test) two long suffix check',
+      'before doc <span class="lc-syntax">&#40;https&#58;&#47;&#47;a&#46;test&#41;</span> after',
+      'one doc <span class="lc-syntax">&#40;https&#58;&#47;&#47;a&#46;test&#41;</span> two',
+    ],
+    [
+      'across whole code span',
+      '- Long prefix check before `cmd` after long suffix check',
+      '- Long prefix check one `cmd` two long suffix check',
+      'before <code class="lc-code">cmd</code> after',
+      'one <code class="lc-code">cmd</code> two',
+    ],
+    [
+      'across whole bold',
+      '- Long prefix check before **mid** after long suffix check',
+      '- Long prefix check one **mid** two long suffix check',
+      'before <strong>mid</strong> after',
+      'one <strong>mid</strong> two',
+    ],
+    ['single tag unit', '- Keep #old word', '- Keep plain word', '<span class="lc-syntax">&#35;old</span>', 'plain'],
+    ['single code unit', '- Keep `code` word', '- Keep code word', '<code class="lc-code">code</code>', 'code'],
+    [
+      'single link unit',
+      '- Prefix [doc](https://a.test) suffix now here ok',
+      '- Prefix plain suffix now here ok',
+      'doc <span class="lc-syntax">&#40;https&#58;&#47;&#47;a&#46;test&#41;</span>',
+      'plain',
+    ],
+    [
+      'single wikilink unit',
+      '- Prefix [[docs/a|doc]] suffix',
+      '- Prefix plain suffix',
+      '<span class="lc-syntax">&#91;&#91;docs&#47;a&#124;</span>doc<span class="lc-syntax">&#93;&#93;</span>',
+      'plain',
+    ],
+    ['single macro unit', '- Prefix <<mac>> suffix', '- Prefix plain suffix', '<span class="lc-syntax">&#60;&#60;mac&#62;&#62;</span>', 'plain'],
+    [
+      'single image unit',
+      '- Long prefix check ![pic](https://a.test/x.png) long suffix check',
+      '- Long prefix check plain long suffix check',
+      '<span class="lc-img">&#91;image&#58; pic&#93;</span>',
+      'plain',
+    ],
+  ]
+  for (const [name, before, after, rawRem, rawAdd] of cross) {
+    const html = renderLastChangeHtml(before, after)
+    expect(extractChgRaw(lineHtml(html, 'removed')[0]), `${name}: rem`).toEqual([rawRem])
+    expect(extractChgRaw(lineHtml(html, 'added')[0]), `${name}: add`).toEqual([rawAdd])
+  }
+})
+
+test('inline diff marks edits inside bold, link labels, tags, code spans, and nested units', () => {
+  const cases: Array<[string, string, string, string[], string[]]> = [
+    ['typo in underscore bold', '- Fix __teh__ typo', '- Fix __the__ typo', ['eh'], ['he']],
+    ['typo in underscore italic', '- Fix _teh_ typo', '- Fix _the_ typo', ['eh'], ['he']],
+    ['typo in single-tilde strike', '- Fix ~teh~ typo', '- Fix ~the~ typo', ['eh'], ['he']],
+    ['typo in link label', '- See [fix teh guide](https://example.test)', '- See [fix the guide](https://example.test)', ['eh'], ['he']],
+    ['typo in tag', '- Check #tga soon', '- Check #tag soon', ['ga'], ['ag']],
+    ['insert inside tag', '- Check #tg soon', '- Check #tag soon', [], ['a']],
+    ['suffix inside tag', '- Check #tag soon', '- Check #tag/sub soon', [], ['/sub']],
+    ['typo in code span', '- Run `npm rnu v1` now', '- Run `npm run v1` now', ['nu'], ['un']],
+    ['insert inside code span', '- Run `npm v1` now', '- Run `npm run v1` now', [], ['run ']],
+    ['tag added inside bold', '- Keep **bold text** here', '- Keep **bold #new text** here', [], ['#new ']],
+    ['tag edited inside bold', '- Keep **#tag1 note** here', '- Keep **#tag2 note** here', ['1'], ['2']],
+    ['bold typo inside link label', '- See [fix **teh** doc](https://a.test)', '- See [fix **the** doc](https://a.test)', ['eh'], ['he']],
+    ['nested bold inside italic', '- Fix ***teh*** typo', '- Fix ***the*** typo', ['eh'], ['he']],
+  ]
+  for (const [name, before, after, wantRem, wantAdd] of cases) {
+    const html = renderLastChangeHtml(before, after)
+    expect(extractChgSpans(lineHtml(html, 'removed')[0]), `${name}: rem`).toEqual(wantRem)
+    expect(extractChgSpans(lineHtml(html, 'added')[0]), `${name}: add`).toEqual(wantAdd)
+  }
+  const tagInBold = lineHtml(renderLastChangeHtml('- Keep **bold text** here', '- Keep **bold #new text** here'), 'added')[0]
+  expect(tagInBold).toContain('<strong>bold <span class="lc-chg"><span class="lc-syntax">&#35;new</span> </span>text</strong>')
+})
+
+test('inline diff escapes angle brackets and ampersands beside a tag and keeps surrogate pairs whole in widened marks', () => {
+  const esc = renderLastChangeHtml(
+    '- Compare values: keep here for sure',
+    '- Compare values: a < b & #tag > d here for sure'
+  )
+  const addLine = lineHtml(esc, 'added')[0]
+  expect(extractChgRaw(addLine)).toEqual(['a &#60; b &#38; <span class="lc-syntax">&#35;tag</span> &#62; d'])
+  expect(extractChgSpans(addLine)).toEqual(['a < b & #tag > d'])
+  expect(addLine.match(/<[^>]+>/g)?.every(tag => /^<\/?(?:div|span)(?:\s[^>]*)?>$/.test(tag))).toBe(true)
+
+  const spoof = renderLastChangeHtml(
+    '- Check item with long prefix plain and long suffix tail here',
+    '- Check item with long prefix <span class="lc-chg"></span> #tag and long suffix tail here'
+  )
+  const spoofAdd = lineHtml(spoof, 'added')[0]
+  expect(extractChgSpans(spoofAdd)).toEqual(['<span class="lc-chg"></span> #tag'])
+  expect(spoofAdd.match(/<span class="lc-chg">/g)).toHaveLength(1)
+
+  const pairs: Array<[string, string, string, string, string]> = [
+    ['beside tag', '- Mood 😀 #tag today ok', '- Mood 😁 #new today ok', '&#128512; <span class="lc-syntax">&#35;tag</span>', '&#128513; <span class="lc-syntax">&#35;new</span>'],
+    ['inside bold', '- Mood **😀** today', '- Mood **😁** today', '&#128512;', '&#128513;'],
+    ['inside tag', '- Mood #face😀 today', '- Mood #face😁 today', '&#128512;', '&#128513;'],
+    ['inside code span', '- Mood `😀` today', '- Mood `😁` today', '&#128512;', '&#128513;'],
+    ['low surrogate in tag', '- Icon #k\uD83D\uDE00', '- Icon #k\uD83E\uDE00', '&#128512;', '&#129536;'],
+  ]
+  for (const [name, before, after, rawRem, rawAdd] of pairs) {
+    const html = renderLastChangeHtml(before, after)
+    expect(extractChgRaw(lineHtml(html, 'removed')[0]), `${name}: rem`).toEqual([rawRem])
+    expect(extractChgRaw(lineHtml(html, 'added')[0]), `${name}: add`).toEqual([rawAdd])
+  }
+})
+
+test('inline diff slides a one-sided tag addition or removal left to a word start without crossing the lead', () => {
+  const cases: Array<[string, string, string, string[], string[], string[], string[]]> = [
+    ['tag before tag', '- Check #tag', '- Check #new #tag', [], ['#new '], [], ['<span class="lc-syntax">&#35;new</span> ']],
+    ['tag before tag after tab', '- Check\t#tag', '- Check\t#new #tag', [], ['#new '], [], ['<span class="lc-syntax">&#35;new</span> ']],
+    ['tag between two tags', '- Check #one #two', '- Check #one #mid #two', [], ['#mid '], [], ['<span class="lc-syntax">&#35;mid</span> ']],
+    ['tag between tags sharing letter', '- Check #alpha #beta', '- Check #alpha #bar #beta', [], ['#bar '], [], ['<span class="lc-syntax">&#35;bar</span> ']],
+    ['tag removed between two tags', '- Check #one #mid #two', '- Check #one #two', ['#mid '], [], ['<span class="lc-syntax">&#35;mid</span> '], []],
+    ['tag at start after bullet', '- #tag', '- #new #tag', [], ['#new '], [], ['<span class="lc-syntax">&#35;new</span> ']],
+    ['tag at start after numbered box', '1. [ ] #tag', '1. [ ] #new #tag', [], ['#new '], [], ['<span class="lc-syntax">&#35;new</span> ']],
+    ['tag at start after heading', '## #tag', '## #new #tag', [], ['#new '], [], ['<span class="lc-syntax">&#35;new</span> ']],
+    ['bold added before bold', '- Review **bold**', '- Review **new** **bold**', [], ['new '], [], ['<strong>new</strong> ']],
+  ]
+  for (const [name, before, after, textRem, textAdd, rawRem, rawAdd] of cases) {
+    const html = renderLastChangeHtml(before, after)
+    const rem = lineHtml(html, 'removed')[0]
+    const add = lineHtml(html, 'added')[0]
+    expect(extractChgSpans(rem), `${name}: rem text`).toEqual(textRem)
+    expect(extractChgSpans(add), `${name}: add text`).toEqual(textAdd)
+    expect(extractChgRaw(rem), `${name}: rem raw`).toEqual(rawRem)
+    expect(extractChgRaw(add), `${name}: add raw`).toEqual(rawAdd)
+  }
+  const bulletStart = lineHtml(renderLastChangeHtml('- #tag', '- #new #tag'), 'added')[0]
+  expect(bulletStart).toContain('<span class="lc-bullet" aria-hidden="true">&#8226;</span><span class="lc-chg"><span class="lc-syntax">&#35;new</span> </span><span class="lc-syntax">&#35;tag</span>')
+  const numBoxStart = lineHtml(renderLastChangeHtml('1. [ ] #tag', '1. [ ] #new #tag'), 'added')[0]
+  expect(numBoxStart).toContain('<span class="lc-ol" aria-hidden="true">1&#46;</span>&#91; &#93; <span class="lc-chg"><span class="lc-syntax">&#35;new</span> </span><span class="lc-syntax">&#35;tag</span>')
+})
+
+test('inline diff slides one-sided plain-text edits left while keeping tail edits, repeated letters, and no-boundary fallback', () => {
+  const ins = renderLastChangeHtml('- foo bar', '- foo baz bar')
+  expect(extractChgSpans(lineHtml(ins, 'removed')[0])).toEqual([])
+  expect(extractChgSpans(lineHtml(ins, 'added')[0])).toEqual(['baz '])
+  expect(lineHtml(ins, 'added')[0]).toContain('foo <span class="lc-chg">baz </span>bar')
+
+  const del = renderLastChangeHtml('- foo baz bar', '- foo bar')
+  expect(extractChgSpans(lineHtml(del, 'removed')[0])).toEqual(['baz '])
+  expect(extractChgSpans(lineHtml(del, 'added')[0])).toEqual([])
+
+  const rep = renderLastChangeHtml('- aaaa', '- aaaaa')
+  expect(extractChgSpans(lineHtml(rep, 'removed')[0])).toEqual([])
+  expect(extractChgSpans(lineHtml(rep, 'added')[0])).toEqual(['a'])
+  expect(lineHtml(rep, 'added')[0]).toContain('<span class="lc-bullet" aria-hidden="true">&#8226;</span><span class="lc-chg">a</span>aaaa')
+
+  const tailAdd = renderLastChangeHtml('- Review the draft', '- Review the draft before Friday')
+  expect(extractChgSpans(lineHtml(tailAdd, 'added')[0])).toEqual([' before Friday'])
+  const tailRem = renderLastChangeHtml('- Review the draft before Friday', '- Review the draft')
+  expect(extractChgSpans(lineHtml(tailRem, 'removed')[0])).toEqual([' before Friday'])
+  const tailSharedChar = renderLastChangeHtml('- Review draft', '- Review draft #urgent')
+  expect(extractChgSpans(lineHtml(tailSharedChar, 'added')[0])).toEqual([' #urgent'])
+
+  const noWordStart = renderLastChangeHtml('- Check foobar', '- Check foobazbar')
+  expect(extractChgSpans(lineHtml(noWordStart, 'added')[0])).toEqual(['zba'])
+
+  const twoSided = renderLastChangeHtml('- Well this is the old part ok', '- Well this is the #changed part ok')
+  expect(twoSided).not.toContain('lc-chg')
+})
+
+test('inline diff keeps surrogate pairs whole when evaluating one-sided left slides', () => {
+  const afterHash = renderLastChangeHtml('- Check #😀', '- Check #new #😀')
+  expect(extractChgRaw(lineHtml(afterHash, 'added')[0])).toEqual(['<span class="lc-syntax">&#35;new</span> '])
+  expect(lineHtml(afterHash, 'added')[0]).toContain('<span class="lc-syntax">&#35;&#128512;</span>')
+
+  const beforeSpace = renderLastChangeHtml('- Check 😀 #tag', '- Check 😀 #new #tag')
+  expect(extractChgRaw(lineHtml(beforeSpace, 'added')[0])).toEqual(['<span class="lc-syntax">&#35;new</span> '])
+  expect(lineHtml(beforeSpace, 'added')[0]).toContain('&#128512; <span class="lc-chg">')
+
+  const pairInSlide = renderLastChangeHtml('- Mood 😀', '- Mood 😀 😀')
+  expect(extractChgRaw(lineHtml(pairInSlide, 'added')[0])).toEqual([' &#128512;'])
+
+  const pairWordSlide = renderLastChangeHtml('- Mood 😀bar', '- Mood 😀foo 😀bar')
+  expect(extractChgRaw(lineHtml(pairWordSlide, 'added')[0])).toEqual(['foo &#128512;'])
+
+  const sharedLow = renderLastChangeHtml('- Check \uD83D\uDE00', '- Check \uD83D\uDE00x\uD83E\uDE00')
+  expect(extractChgRaw(lineHtml(sharedLow, 'added')[0])).toEqual(['x&#129536;'])
+
+  const partialThenPair = renderLastChangeHtml('- Check 😀a', '- Check 😀ab😀a')
+  expect(extractChgRaw(lineHtml(partialThenPair, 'added')[0])).toEqual(['b&#128512;a'])
+})
+
+test('inline diff keeps whitespace-led stretches and falls back when a slid placement fails to mark', () => {
+  const bullet = '<span class="lc-bullet" aria-hidden="true">&#8226;</span>'
+  const cases: Array<[string, string, string, 'added' | 'removed', string, string, string]> = [
+    ['prose repeated end word (period)', '- Read first draft.', '- Read first draft second draft.', 'added', 'Read first draft', ' second draft', ' second draft'],
+    ['prose repeated end word (period, rev)', '- Read first draft second draft.', '- Read first draft.', 'removed', 'Read first draft', ' second draft', ' second draft'],
+    ['prose repeated end word (line end)', '- Read first draft', '- Read first draft second draft', 'added', 'Read first draft', ' second draft', ' second draft'],
+    ['prose repeated end word (line end, rev)', '- Read first draft second draft', '- Read first draft', 'removed', 'Read first draft', ' second draft', ' second draft'],
+    [
+      'bold repeated end word (period)',
+      '- See **first draft**.',
+      '- See **first draft** **second draft**.',
+      'added',
+      'See <strong>first draft</strong>',
+      ' <strong>second draft</strong>',
+      ' second draft',
+    ],
+    [
+      'bold repeated end word (period, rev)',
+      '- See **first draft** **second draft**.',
+      '- See **first draft**.',
+      'removed',
+      'See <strong>first draft</strong>',
+      ' <strong>second draft</strong>',
+      ' second draft',
+    ],
+    [
+      'bold repeated end word (line end)',
+      '- See **first draft**',
+      '- See **first draft** **second draft**',
+      'added',
+      'See <strong>first draft</strong>',
+      ' <strong>second draft</strong>',
+      ' second draft',
+    ],
+    [
+      'bold repeated end word (line end, rev)',
+      '- See **first draft** **second draft**',
+      '- See **first draft**',
+      'removed',
+      'See <strong>first draft</strong>',
+      ' <strong>second draft</strong>',
+      ' second draft',
+    ],
+    [
+      'slid placement cuts tag hash (fallback)',
+      '- Review book today',
+      '- Review books #book today',
+      'added',
+      'Review book',
+      's <span class="lc-syntax">&#35;book</span>',
+      's #book',
+    ],
+    [
+      'slid placement cuts tag hash (fallback, rev)',
+      '- Review books #book today',
+      '- Review book today',
+      'removed',
+      'Review book',
+      's <span class="lc-syntax">&#35;book</span>',
+      's #book',
+    ],
+    // review 1: the computed placement begins with white space, but ends inside a tag or a word
+    ['tag that is a prefix of the next tag', '- Check #work/urgent', '- Check #work #work/urgent', 'added', 'Check ', '<span class="lc-syntax">&#35;work</span> ', '#work '],
+    ['tag that is a prefix of the next tag (rev)', '- Check #work #work/urgent', '- Check #work/urgent', 'removed', 'Check ', '<span class="lc-syntax">&#35;work</span> ', '#work '],
+    ['bold phrase before a bold phrase with the same first word', '- Use **draft**', '- Use **draft notes** **draft**', 'added', 'Use ', '<strong>draft notes</strong> ', 'draft notes '],
+    ['bold phrase before a bold phrase with the same first word (rev)', '- Use **draft notes** **draft**', '- Use **draft**', 'removed', 'Use ', '<strong>draft notes</strong> ', 'draft notes '],
+    ['word that is a prefix of the next word', '- Scan barcode', '- Scan bar barcode', 'added', 'Scan ', 'bar ', 'bar '],
+    ['word that is a prefix of the next word (rev)', '- Scan bar barcode', '- Scan barcode', 'removed', 'Scan ', 'bar ', 'bar '],
+    // review 2: the letter behind the computed end is a supplementary one (two code units)
+    ['word before a word that ends in a supplementary letter', '- Compare log\u{1d465}', '- Compare log log\u{1d465}', 'added', 'Compare ', 'log ', 'log '],
+    ['word before a word that ends in a supplementary letter (rev)', '- Compare log log\u{1d465}', '- Compare log\u{1d465}', 'removed', 'Compare ', 'log ', 'log '],
+    ['control: tag before tag', '- Check #tag', '- Check #new #tag', 'added', 'Check ', '<span class="lc-syntax">&#35;new</span> ', '#new '],
+    ['control: plain word before word', '- foo bar', '- foo baz bar', 'added', 'foo ', 'baz ', 'baz '],
+    ['control: bold before bold with slash', '- **bold**', '- **new text**/**bold**', 'added', '', '<strong>new text</strong>&#47;', 'new text/'],
+    ['control: bold before bold with slash after word', '- See **bold**', '- See **new text**/**bold**', 'added', 'See ', '<strong>new text</strong>&#47;', 'new text/'],
+  ]
+  for (const [name, before, after, side, wantBefore, wantRaw, wantText] of cases) {
+    const html = renderLastChangeHtml(before, after)
+    const marked = lineHtml(html, side)[0]
+    const other = lineHtml(html, side === 'added' ? 'removed' : 'added')[0]
+    const bodyStart = marked.indexOf(bullet) + bullet.length
+    const chgAt = marked.indexOf('<span class="lc-chg">', bodyStart)
+    expect(chgAt, `${name}: has mark`).toBeGreaterThanOrEqual(bodyStart)
+    expect(marked.slice(bodyStart, chgAt), `${name}: text before mark`).toBe(wantBefore)
+    expect(extractChgRaw(marked), `${name}: raw mark`).toEqual([wantRaw])
+    expect(extractChgSpans(marked), `${name}: stripped mark`).toEqual([wantText])
+    expect(extractChgRaw(other), `${name}: empty side`).toEqual([])
+  }
+
+  // Literal full-line oracle for a nested-span mark (independent of span-counting helpers)
+  const bookHtml = renderLastChangeHtml('- Review book today', '- Review books #book today')
+  expect(lineHtml(bookHtml, 'added')[0]).toBe(
+    '<div class="lc-line lc-added" style="--lc-indent:0"><span class="lc-sr">Added: </span><span class="lc-text"><span class="lc-bullet" aria-hidden="true">&#8226;</span>Review book<span class="lc-chg">s <span class="lc-syntax">&#35;book</span></span> today</span></div>'
+  )
+
+  // Both slid and computed placements fail (entity touched in both): stays unmarked and byte-identical
+  const bothFail = renderLastChangeHtml('- Check #a &amp;b', '- Check #a &amp;bc &amp;b')
+  expect(bothFail).not.toContain('lc-chg')
+  const failRemoved = renderInertLine('- Check #a &amp;b', 'none')
+  const failAdded = renderInertLine('- Check #a &amp;bc &amp;b', 'none')
+  expect(bothFail, 'both placements fail: removed unchanged').toContain(
+    `<div class="lc-line lc-removed" style="--lc-indent:${failRemoved.indent}"><span class="lc-sr">Removed: </span><span class="lc-text">${failRemoved.html}</span></div>`
+  )
+  expect(bothFail, 'both placements fail: added unchanged').toContain(
+    `<div class="lc-line lc-added" style="--lc-indent:${failAdded.indent}"><span class="lc-sr">Added: </span><span class="lc-text">${failAdded.html}</span></div>`
+  )
 })
 
 test('inline diff escapes angle brackets and ampersands and keeps surrogate pairs whole', () => {
