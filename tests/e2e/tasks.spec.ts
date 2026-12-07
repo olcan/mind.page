@@ -98,12 +98,15 @@ const LAST_CHANGE_PARTC_SECRET = secretFor(LAST_CHANGE_PARTC_USER, PHRASE)
 // the do-not-disturb row's own account: #todoer + #agent/vault + #key_buttons across two pages
 const DND_USER: TestUser = { uid: 'tasks_dnd_e2e', displayName: 'Tasks DND', email: 'tasks_dnd@e2e.test' }
 const DND_SECRET = secretFor(DND_USER, PHRASE)
+// the wait button + drop-on-dnd-row row's own account
+const WAIT_USER: TestUser = { uid: 'tasks_wait_e2e', displayName: 'Tasks Wait', email: 'tasks_wait@e2e.test' }
+const WAIT_SECRET = secretFor(WAIT_USER, PHRASE)
 
 type Command = { doc: string; wrapper: { name: string; item: Record<string, any> }; raw: Record<string, any> }
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, BIN_USER, SHORTCUTS_USER, WINDOW_USER, SHIFT_CLICK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, BIN_USER, SHORTCUTS_USER, WINDOW_USER, SHIFT_CLICK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
     // (in batches: deleted one by one, the 600 documents that the file leaves took 30 to 120 ms each
     // on a quiet machine, the best part of a minute in all, and this hook has two)
     const docs = (await db.collection('items').where('user', '==', uid).get()).docs
@@ -124,14 +127,14 @@ async function enterPhrase(page: Page, prompt: RegExp, phrase: string, button: s
 
 // every command document of the account (the wrapper names start with the command prefix),
 // decrypted with the account's stored secret (the app writes v0 under its default write gate)
-async function commands(): Promise<Command[]> {
+async function commands(user = USER, secret = SECRET): Promise<Command[]> {
   const { decryptWithSecret } = await import('../../src/crypto.js')
-  const snap = await firestore().collection('items').where('user', '==', USER.uid).where('hidden', '==', true).get()
+  const snap = await firestore().collection('items').where('user', '==', user.uid).where('hidden', '==', true).get()
   const out: Command[] = []
   for (const doc of snap.docs) {
     try {
       const raw = doc.data()
-      const plain = JSON.parse(await decryptWithSecret(raw.cipher, SECRET))
+      const plain = JSON.parse(await decryptWithSecret(raw.cipher, secret))
       const wrapper = JSON.parse(plain.text)
       if (typeof wrapper.name == 'string' && wrapper.name.startsWith('task_command_')) out.push({ doc: doc.id, wrapper, raw })
     } catch {} // an unrelated or differently keyed record
@@ -5196,6 +5199,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     await page.keyboard.press('s')
     await expect(snoozeDlg, 's opens snooze picker for arrow + Enter').toBeVisible({ timeout: 5_000 })
     expect(await snoozeDlg.locator('.lit').count(), 'reopened snooze picker starts with nothing lit').toBe(0)
+    await page.keyboard.press('ArrowRight') // wait
     await page.keyboard.press('ArrowRight') // 1h
     await page.keyboard.press('ArrowRight') // 3h
     await page.keyboard.press('ArrowRight') // 6h
@@ -5203,7 +5207,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       const el = document.querySelector('.snooze-modal .lit') as HTMLElement | null
       return { text: el?.innerText?.trim() ?? null, bg: el ? getComputedStyle(el).backgroundColor : null }
     })
-    expect(litBtn, 'three right arrows light 6h in hover blue').toEqual({ text: '6h', bg: 'rgb(85, 153, 255)' })
+    expect(litBtn, 'four right arrows light 6h in hover blue').toEqual({ text: '6h', bg: 'rgb(85, 153, 255)' })
     const beforeSnooze = Date.now()
     await page.keyboard.press('Enter')
     await expect(snoozeDlg, 'Enter on lit 6h closes snooze picker').toBeHidden({ timeout: 5_000 })
@@ -11320,11 +11324,12 @@ test('snooze dialog remembers the last choice across immediate s+Enter and page 
     await expect(snoozeDlg, 's opens snooze dialog on first todo').toBeVisible({ timeout: 5_000 })
     await page.evaluate(() => (window as any)._update_dom())
     expect(await snoozeDlg.locator('.lit').count(), 'fresh device opens with nothing lit').toBe(0)
+    await page.keyboard.press('ArrowRight') // wait
     await page.keyboard.press('ArrowRight') // 1h
     await page.keyboard.press('ArrowRight') // 3h
     await page.keyboard.press('ArrowRight') // 6h
     await page.keyboard.press('ArrowRight') // 1d
-    expect(await snoozePaintState(), 'four right arrows light and paint 1d').toEqual({
+    expect(await snoozePaintState(), 'five right arrows light and paint 1d').toEqual({
       lit: ['1d'],
       painted: ['1d'],
       notifyChecked: false,
@@ -11413,7 +11418,7 @@ test('snooze dialog remembers the last choice across immediate s+Enter and page 
         const rects = btns.map(el => {
           const r = el.getBoundingClientRect()
           return {
-            label: el.textContent?.trim() ?? '',
+            label: el.getAttribute('data-label') || el.textContent?.trim() || '',
             left: r.left,
             right: r.right,
             top: r.top,
@@ -11425,16 +11430,16 @@ test('snooze dialog remembers the last choice across immediate s+Enter and page 
         return { vw, rects }
       })
       expect(narrowRow.vw, 'viewport width is 360 px').toBe(360)
-      expect(narrowRow.rects.map(r => r.label), 'first row has all seven buttons in order').toEqual(['1h', '3h', '6h', '1d', '3d', '7d', '28d'])
+      expect(narrowRow.rects.map(r => r.label), 'first row has all eight buttons in order').toEqual(['wait', '1h', '3h', '6h', '1d', '3d', '7d', '28d'])
       const top0 = narrowRow.rects[0].top
       const bot0 = narrowRow.rects[0].bottom
       expect(
         narrowRow.rects.every(r => r.width > 0 && r.height > 0 && Math.abs(r.top - top0) <= 1 && Math.abs(r.bottom - bot0) <= 1),
-        `all seven first-row buttons stand on one line at 360 px: ${JSON.stringify(narrowRow.rects)}`,
+        `all eight first-row buttons stand on one line at 360 px: ${JSON.stringify(narrowRow.rects)}`,
       ).toBe(true)
       expect(
         narrowRow.rects.every((r, i) => r.left >= 0 && r.right <= narrowRow.vw && (i == 0 || r.left >= narrowRow.rects[i - 1].right)),
-        `all seven first-row buttons fit in order inside the ${narrowRow.vw} px window: ${JSON.stringify(narrowRow.rects)}`,
+        `all eight first-row buttons fit in order inside the ${narrowRow.vw} px window: ${JSON.stringify(narrowRow.rects)}`,
       ).toBe(true)
       await page.keyboard.press('Escape')
       await expect(snoozeDlg, 'Escape closes narrow snooze dialog').toBeHidden({ timeout: 5_000 })
@@ -11443,14 +11448,15 @@ test('snooze dialog remembers the last choice across immediate s+Enter and page 
       await page.setViewportSize({ width: 1280, height: 800 })
     }
 
-    // 5. From nothing lit: ONE Right lights 1h and Enter snoozes for about 60 minutes
+    // 5. From nothing lit: TWO Rights pass wait to light 1h and Enter snoozes for about 60 minutes
     await selectRow(third)
     await page.keyboard.press('s')
     await expect(snoozeDlg, 's opens snooze dialog with nothing lit').toBeVisible({ timeout: 5_000 })
     await page.evaluate(() => (window as any)._update_dom())
     expect(await snoozeDlg.locator('.lit').count(), 'nothing is lit after clearing remembered choice').toBe(0)
+    await page.keyboard.press('ArrowRight') // wait
     await page.keyboard.press('ArrowRight') // 1h
-    expect(await snoozePaintState(), 'one right arrow from nothing lit lights and paints 1h').toEqual({
+    expect(await snoozePaintState(), 'two right arrows from nothing lit light and paint 1h').toEqual({
       lit: ['1h'],
       painted: ['1h'],
       notifyChecked: false,
@@ -15020,6 +15026,447 @@ test('do-not-disturb mode: toolbar button turns on, holds new waiting row behind
     expect(rowDialogs, 'no unexpected dialogs in DND row').toEqual([])
     expect(errors, 'no console errors in DND row').toEqual([])
     expect(pageErrors, 'no pageerrors in DND row').toEqual([])
+  } finally {
+    await context.close()
+  }
+})
+
+test('wait button and drag onto do-not-disturb row hold standing todos behind the orange row and return both at the top on release', async ({ browser }) => {
+  const db = firestore()
+  const stale = await db.collection('items').where('user', '==', WAIT_USER.uid).get()
+  for (const doc of stale.docs) await doc.ref.delete()
+  await db.collection('users').doc(WAIT_USER.uid).delete()
+
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1, hasTouch: false })
+  const errors: string[] = []
+  const pageErrors: string[] = []
+  const rowDialogs: string[] = []
+  const page = await context.newPage()
+  page.on('dialog', dialog => {
+    if (dialog.type() != 'beforeunload') rowDialogs.push(`${dialog.type()}: ${dialog.message()}`)
+    void dialog.accept()
+  })
+  page.on(
+    'console',
+    msg =>
+      void (
+        msg.type() == 'error' &&
+        !/ERR_NAME_NOT_RESOLVED|#template\/example|missing (?:hidden tag: #)?(?:dependencies: )?agent\/vault/.test(msg.text()) &&
+        errors.push(msg.text())
+      ),
+  )
+  page.on('pageerror', err => void pageErrors.push(err.message))
+  const shotsDir = resolve('../../tmp/shots')
+  const saveShot = async (name: string) => {
+    if (!existsSync(shotsDir)) return
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+    await page.screenshot({ path: resolve(shotsDir, name) })
+  }
+  const allSaved = () =>
+    expect.poll(() => page.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { message: 'all items saved', timeout: 60_000 }).toBe(true)
+  const mainWidget = page.locator('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget').first()
+  const delWidget = page.locator('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget').nth(1)
+  const delRowNames = () =>
+    page.evaluate(() => {
+      const del = [...document.querySelectorAll('.todoer-widget')].find(
+        (w: any) => !w.closest('#cache-div, .column.hidden, .super-container.hidden') && w._delegated,
+      )
+      return [...(del?.querySelectorAll('.list > .list-item-container[data-id]') ?? [])].map(
+        r => window._item(r.getAttribute('data-id')!, true)?.name ?? null,
+      )
+    })
+  const mainRowNames = () =>
+    page.evaluate(() => {
+      const main = [...document.querySelectorAll('.todoer-widget')].find(
+        (w: any) => !w.closest('#cache-div, .column.hidden, .super-container.hidden') && !w._snoozed && !w._delegated,
+      )
+      return [...(main?.querySelectorAll('.list > .list-item-container[data-id]') ?? [])].map(
+        r => window._item(r.getAttribute('data-id')!, true)?.name ?? null,
+      )
+    })
+  const dndInfo = () =>
+    page.evaluate(() => {
+      const main = [...document.querySelectorAll('.todoer-widget')].find(
+        (w: any) => !w.closest('#cache-div, .column.hidden, .super-container.hidden') && !w._snoozed && !w._delegated,
+      )
+      const row = main?.querySelector(':scope > .dnd-row') as HTMLElement | null
+      const inner = row?.querySelector(':scope > .list-item') as HTMLElement | null
+      if (!row || !inner) return null
+      return {
+        count: row.getAttribute('data-dnd-count'),
+        text: inner.textContent?.trim() ?? '',
+        kids: row.children.length,
+      }
+    })
+  const selectRow = async (name: string) => {
+    await userSet(page, name)
+    await expect.poll(() => page.evaluate(() => ((window as any).MindBox.get() as string).trim()), { timeout: 5_000 }).toBe(name)
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+  }
+
+  try {
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+    await page.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(page, WAIT_USER)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+    expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+    await allSaved()
+    const todoerId = (await savedId(page, '#todoer'))!
+    await page.reload()
+    await loaded(page)
+    errors.length = 0
+
+    await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => page.locator('.todoer-widget').count(), { message: 'todoer widgets mounted', timeout: 30_000 }).toBe(2)
+    await allSaved()
+    await expect
+      .poll(
+        async () => {
+          const store = await serverStore(`global_store_${todoerId}`, WAIT_USER, WAIT_SECRET)
+          return [store?.rows_since > 0, !!store?.bells_base, !!store?.items_base]
+        },
+        { message: 'todoer baselines written on server', timeout: 60_000 },
+      )
+      .toEqual([true, true, true])
+    const REPLY_CHAT =
+      "#wb_reply/0 #_agent/vault\n<<user>> check the build status\n<<agent('vault/default · run aa22bb33 · 2s')>>\n<!--inert-->\nReady for review.\n<!--/inert-->"
+    await page.evaluate(replyText => {
+      window._create('#wb_one\n#todo review quarterly plan')
+      window._create('#wb_two\n#todo reply to design note')
+      window._create('#wb_three\n#todo check build queue')
+      window._create('#wb_del\n#todo delegated follow-up')
+      window._create(replyText)
+    }, REPLY_CHAT)
+    await allSaved()
+    const oneId = (await savedId(page, '#wb_one'))!
+    const twoId = (await savedId(page, '#wb_two'))!
+    const threeId = (await savedId(page, '#wb_three'))!
+    const delId = (await savedId(page, '#wb_del'))!
+    const replyId = (await savedId(page, '#wb_reply/0'))!
+    const delStoreDoc = (await storeDocId(`global_store_${delId}`, WAIT_USER, WAIT_SECRET)) ?? 'e2e-wb-store-del'
+    await writeStore(
+      delStoreDoc,
+      `global_store_${delId}`,
+      { _agent: { state: { held: 'agent', reason: 'delegated', epoch: 0, rev: 1, updated: Date.now(), worktree: null, phase: 'idle', acked: {} } } },
+      WAIT_USER,
+      WAIT_SECRET,
+    )
+    await expect.poll(delRowNames, { message: '#wb_del shown in delegated widget', timeout: 30_000 }).toEqual(['#wb_del'])
+    const pinId = (await page.evaluate(() => {
+      const container = document.querySelector('.todoer-widget')?.closest('[data-item-id]')
+      return window._item('id:' + container?.getAttribute('data-item-id'), true)?.saved_id ?? null
+    }))!
+    const pinOrder = async () => ((await serverStore(`global_store_${pinId}`, WAIT_USER, WAIT_SECRET))?._todoer?.['#todo'] ?? '') as string
+
+    await expect.poll(mainRowNames, { message: 'standing todos and reply row drawn', timeout: 30_000 }).toEqual([
+      '#wb_reply/0',
+      '#wb_three',
+      '#wb_two',
+      '#wb_one',
+    ])
+    await expect.poll(pinOrder, { message: 'standing order persisted', timeout: 30_000 }).toBe(`${replyId},${threeId},${twoId},${oneId}`)
+
+    await selectRow('#wb_one')
+    await saveShot('wb_list_before.png')
+
+    // 1. Snooze dialog shows the wait moon button first in row 1 at desktop and 375 px widths
+    await page.keyboard.press('s')
+    const waitBtn = page.locator('.snooze-modal .row:first-child .button.wait[data-label="wait"][title="wait: behind do not disturb"]')
+    await expect(waitBtn, 'wait button visible in snooze dialog').toBeVisible({ timeout: 5_000 })
+    await saveShot('wb_dialog_desktop.png')
+
+    await page.setViewportSize({ width: 375, height: 812 })
+    await expect(waitBtn, 'wait button visible at 375 px').toBeVisible({ timeout: 5_000 })
+    const row375 = await page.evaluate(() => {
+      const row = document.querySelector('.snooze-modal .row:first-child') as HTMLElement
+      const rr = row.getBoundingClientRect()
+      const btns = [...row.querySelectorAll('.button')].map(el => {
+        const r = el.getBoundingClientRect()
+        return { label: el.getAttribute('data-label') || el.textContent?.trim() || '', left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width }
+      })
+      return { clientW: row.clientWidth, scrollW: row.scrollWidth, rowLeft: rr.left, rowRight: rr.right, vw: window.innerWidth, btns }
+    })
+    expect(row375.btns.map(b => b.label), 'all eight first-row buttons in order at 375 px').toEqual(['wait', '1h', '3h', '6h', '1d', '3d', '7d', '28d'])
+    expect(row375.scrollW, 'first row does not overflow at 375 px').toBeLessThanOrEqual(row375.clientW)
+    expect(
+      row375.btns.every(b => Math.abs(b.top - row375.btns[0].top) <= 1 && Math.abs(b.bottom - row375.btns[0].bottom) <= 1 && b.left >= row375.rowLeft && b.right <= row375.rowRight),
+      `all eight buttons sit on one line inside row at 375 px: ${JSON.stringify(row375)}`,
+    ).toBe(true)
+    await saveShot('wb_dialog_375.png')
+
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await waitBtn.click()
+    await expect(page.locator('.snooze-modal'), 'wait button closes snooze dialog').toBeHidden({ timeout: 5_000 })
+    await expect.poll(dndInfo, { message: 'wait turns DND on and counts #wb_one', timeout: 15_000 }).toEqual({
+      count: '1',
+      text: 'do not disturb 1 waiting',
+      kids: 1,
+    })
+    await expect.poll(mainRowNames, { message: '#wb_one left main list', timeout: 15_000 }).toEqual(['#wb_reply/0', '#wb_three', '#wb_two'])
+    await expect
+      .poll(async () => (await serverStore(`global_store_${oneId}`, WAIT_USER, WAIT_SECRET))?._todoer ?? null, { timeout: 15_000 })
+      .toMatchObject({ snoozed: 0, wake: { by: 'wait' } })
+    const oneStore = (await serverStore(`global_store_${oneId}`, WAIT_USER, WAIT_SECRET))?._todoer
+    expect(oneStore.wake.at, 'wait mark matches unsnoozed').toBe(oneStore.unsnoozed)
+    expect(oneStore.snooze_count, 'wait does not raise snooze_count').toBeUndefined()
+    expect(oneStore.notify, 'wait omits notify').toBeUndefined()
+    await saveShot('wb_list_after.png')
+
+    const readHover = () =>
+      page.evaluate(() => {
+        const main = [...document.querySelectorAll('.todoer-widget')].find(
+          (w: any) => !w.closest('#cache-div, .column.hidden, .super-container.hidden') && !w._snoozed && !w._delegated,
+        )
+        const row = main?.querySelector(':scope > .dnd-row') as HTMLElement | null
+        const inner = row?.querySelector(':scope > .list-item') as HTMLElement | null
+        const done = main?.querySelector(':scope > .done.bin') as HTMLElement | null
+        const clone = main?.querySelector('.list > .list-item-container.sortable-drag') as HTMLElement | null
+        if (!main || !row || !inner) return null
+        return {
+          dragging: main.classList.contains('dragging'),
+          ghost: !!row.querySelector(':scope > .list-item-container'),
+          doneKids: done?.children.length ?? 0,
+          bg: getComputedStyle(inner).backgroundColor,
+          border: getComputedStyle(inner).borderColor,
+          outerHeight: Math.round(row.getBoundingClientRect().height),
+          cloneColor: clone ? getComputedStyle(clone).color : null,
+        }
+      })
+
+    // 2a. Detour: todo #wb_two crosses the orange row and is released over empty space below the list -> stays, no wait mark
+    const dndBox = (await mainWidget.locator(':scope > .dnd-row > .list-item').boundingBox())!
+    const twoBox0 = (await mainWidget.locator('.list > .list-item-container', { hasText: '#wb_two' }).locator(':scope > .list-item').boundingBox())!
+    await page.mouse.move(twoBox0.x + 24, twoBox0.y + twoBox0.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(twoBox0.x + 24, twoBox0.y + twoBox0.height / 2 - 8, { steps: 4 })
+    await expect.poll(() => readHover().then(h => h?.dragging), { message: 'drag started for #wb_two detour', timeout: 5_000 }).toBe(true)
+    await page.mouse.move(dndBox.x + dndBox.width / 2, dndBox.y + dndBox.height / 2, { steps: 12 })
+    await expect.poll(() => readHover().then(h => h?.ghost), { message: '#wb_two placeholder entered orange row', timeout: 5_000 }).toBe(true)
+    // move outside the widget to empty space below the list without crossing .list so Sortable keeps e.to === dnd_row
+    await page.mouse.move(1220, dndBox.y + dndBox.height / 2, { steps: 8 })
+    await page.mouse.move(1220, 620, { steps: 8 })
+    await page.mouse.move(dndBox.x + 40, 620, { steps: 8 })
+    expect((await readHover())?.ghost, 'placeholder still in orange row at release over empty space').toBe(true)
+    await page.mouse.up()
+    await expect.poll(() => readHover().then(h => h?.dragging), { timeout: 5_000 }).toBe(false)
+    await expect.poll(mainRowNames, { message: '#wb_two stays after off-banner release', timeout: 10_000 }).toEqual([
+      '#wb_reply/0',
+      '#wb_three',
+      '#wb_two',
+    ])
+    expect(await dndInfo(), 'orange row count unchanged after off-banner release').toEqual({
+      count: '1',
+      text: 'do not disturb 1 waiting',
+      kids: 1,
+    })
+    expect(
+      await page.evaluate(() => (window._item('#wb_two', true) as any)?._global_store?._todoer?.wake ?? null),
+      '#wb_two local store has no wake mark after off-banner release',
+    ).toBeNull()
+    expect(
+      (await serverStore(`global_store_${twoId}`, WAIT_USER, WAIT_SECRET))?._todoer?.wake ?? null,
+      '#wb_two server store has no wake mark after off-banner release',
+    ).toBeNull()
+
+    // 2b. Detour: reply row #wb_reply/0 crosses the done bin and is released over the orange row -> stays, reply not cleared
+    const replyBox = (await mainWidget.locator('.list > .list-item-container[data-waits="reply"] > .list-item').boundingBox())!
+    await page.mouse.move(replyBox.x + 24, replyBox.y + replyBox.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(replyBox.x + 34, replyBox.y + replyBox.height / 2, { steps: 4 })
+    await expect.poll(() => readHover().then(h => h?.dragging), { message: 'drag started for reply detour', timeout: 5_000 }).toBe(true)
+    const doneBox = (await mainWidget.locator(':scope > .done.bin').boundingBox())!
+    await page.mouse.move(doneBox.x + doneBox.width / 2, doneBox.y + doneBox.height / 2, { steps: 12 })
+    await expect.poll(() => readHover().then(h => h?.doneKids), { message: 'reply placeholder entered done bin', timeout: 5_000 }).toBe(1)
+    // move straight up above the bins and left onto the orange row without re-entering .list
+    await page.mouse.move(doneBox.x + doneBox.width / 2, dndBox.y + dndBox.height / 2, { steps: 8 })
+    await page.mouse.move(dndBox.x + dndBox.width / 2, dndBox.y + dndBox.height / 2, { steps: 10 })
+    expect(await readHover().then(h => [h?.doneKids, h?.ghost]), 'done bin stays Sortable target while pointer hovers orange row').toEqual([1, false])
+    await page.mouse.up()
+    await expect.poll(() => readHover().then(h => h?.dragging), { timeout: 5_000 }).toBe(false)
+    await expect.poll(mainRowNames, { message: '#wb_reply/0 stays after release over orange row', timeout: 10_000 }).toEqual([
+      '#wb_reply/0',
+      '#wb_three',
+      '#wb_two',
+    ])
+    expect((await readHover())?.doneKids, 'done bin empty after refused reply release').toBe(0)
+    expect(
+      await page.evaluate(() => (window._item('#wb_reply/0', true) as any)?._global_store?._todoer?.cleared ?? null),
+      '#wb_reply/0 local store not cleared',
+    ).toBeNull()
+    expect(
+      (await serverStore(`global_store_${replyId}`, WAIT_USER, WAIT_SECRET))?._todoer?.cleared ?? null,
+      '#wb_reply/0 server store not cleared',
+    ).toBeNull()
+
+    // 2b2. Cross-widget detour: delegated #wb_del crosses its Owner bin and is released on the main widget's orange row -> stays delegated
+    const readDelHover = () =>
+      page.evaluate(() => {
+        const del = [...document.querySelectorAll('.todoer-widget')].find(
+          (w: any) => !w.closest('#cache-div, .column.hidden, .super-container.hidden') && w._delegated,
+        )
+        const owner = del?.querySelector(':scope > .owner.bin') as HTMLElement | null
+        return del ? { dragging: del.classList.contains('dragging'), ownerKids: owner?.children.length ?? 0 } : null
+      })
+    const delBox = (await delWidget.locator('.list > .list-item-container', { hasText: '#wb_del' }).locator(':scope > .list-item').boundingBox())!
+    await page.mouse.move(delBox.x + 24, delBox.y + delBox.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(delBox.x + 34, delBox.y + delBox.height / 2, { steps: 4 })
+    await expect.poll(() => readDelHover().then(h => h?.dragging), { message: 'drag started for #wb_del cross-widget detour', timeout: 5_000 }).toBe(true)
+    const ownerBox = (await delWidget.locator(':scope > .owner.bin').boundingBox())!
+    const mainDndBox = (await mainWidget.locator(':scope > .dnd-row > .list-item').boundingBox())!
+    await page.mouse.move(ownerBox.x + ownerBox.width / 2, ownerBox.y + ownerBox.height / 2, { steps: 12 })
+    await expect.poll(() => readDelHover().then(h => h?.ownerKids), { message: '#wb_del placeholder entered Owner bin', timeout: 5_000 }).toBe(1)
+    await page.mouse.move(ownerBox.x + ownerBox.width / 2, mainDndBox.y + mainDndBox.height / 2, { steps: 10 })
+    await page.mouse.move(mainDndBox.x + mainDndBox.width / 2, mainDndBox.y + mainDndBox.height / 2, { steps: 10 })
+    expect(
+      [await readDelHover().then(h => h?.ownerKids), await readHover().then(h => h?.ghost)],
+      'Owner bin stays Sortable target while pointer hovers main orange banner',
+    ).toEqual([1, false])
+    await page.mouse.up()
+    await expect.poll(() => readDelHover().then(h => h?.dragging), { timeout: 5_000 }).toBe(false)
+    await expect.poll(delRowNames, { message: '#wb_del stays in delegated list after cross-widget release', timeout: 10_000 }).toEqual(['#wb_del'])
+    await expect.poll(mainRowNames, { message: 'main list unchanged after cross-widget release', timeout: 10_000 }).toEqual([
+      '#wb_reply/0',
+      '#wb_three',
+      '#wb_two',
+    ])
+    expect((await readDelHover())?.ownerKids, 'Owner bin empty after refused cross-widget release').toBe(0)
+    expect(
+      await page.evaluate(() => {
+        const it = window._item('#wb_del', true) as any
+        const pending = (window._item('#todoer', true) as any)?.eval?.('_pending_commands()') ?? {}
+        return { held: it?._global_store?._agent?.state?.held ?? null, pending: it ? (pending[it.id] ?? null) : null }
+      }),
+      '#wb_del local store stays agent-held with no pending take-back command',
+    ).toEqual({ held: 'agent', pending: null })
+    const delServer = await serverStore(`global_store_${delId}`, WAIT_USER, WAIT_SECRET)
+    expect(delServer?._agent?.state?.held ?? null, '#wb_del server store stays agent-held').toBe('agent')
+    expect(delServer?._todoer?.wake ?? null, '#wb_del server store has no wake mark').toBeNull()
+    expect(await commands(WAIT_USER, WAIT_SECRET), 'no take-back command enqueued on server').toEqual([])
+
+    // 2c. Direct drop: dragging #wb_two onto the orange row lights it up without growing the OUTER .dnd-row height
+    const twoBox = (await mainWidget.locator('.list > .list-item-container', { hasText: '#wb_two' }).locator(':scope > .list-item').boundingBox())!
+    await page.mouse.move(twoBox.x + 24, twoBox.y + twoBox.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(twoBox.x + 24, twoBox.y + twoBox.height / 2 - 8, { steps: 4 })
+    await expect.poll(() => readHover().then(h => [h?.dragging, h?.ghost]), { message: 'drag started before hovering orange row', timeout: 5_000 }).toEqual([true, false])
+    const dndOuterBefore = (await readHover())!.outerHeight
+    await page.mouse.move(dndBox.x + dndBox.width / 2, dndBox.y + dndBox.height / 2, { steps: 16 })
+    await expect
+      .poll(readHover, { message: 'orange row lights up under dragged todo without growing outer row', timeout: 10_000 })
+      .toMatchObject({
+        ghost: true,
+        bg: 'rgba(255, 170, 68, 0.28)',
+        border: 'rgb(255, 204, 102)',
+        outerHeight: dndOuterBefore,
+        cloneColor: 'rgb(255, 170, 68)',
+      })
+    await saveShot('wb_drag_over.png')
+    await page.mouse.up()
+
+    await expect.poll(dndInfo, { message: 'orange row counts #wb_two and keeps only its banner child', timeout: 15_000 }).toEqual({
+      count: '2',
+      text: 'do not disturb 2 waiting',
+      kids: 1,
+    })
+    await expect.poll(mainRowNames, { message: '#wb_two left main list', timeout: 15_000 }).toEqual(['#wb_reply/0', '#wb_three'])
+    await expect.poll(pinOrder, { message: 'order save excludes waited todos and orange row', timeout: 15_000 }).toBe(`${replyId},${threeId}`)
+
+    // 3. Turning DND off brings both back at the top and clears their wake marks on order save
+    await mainWidget.locator(':scope > .dnd-row').click({ timeout: 15_000 })
+    await expect(mainWidget.locator(':scope > .dnd-row'), 'orange row hidden after release').toHaveCount(0, { timeout: 10_000 })
+    await expect.poll(mainRowNames, { message: 'both waited todos return at top above #wb_reply/0 and #wb_three', timeout: 15_000 }).toEqual([
+      '#wb_two',
+      '#wb_one',
+      '#wb_reply/0',
+      '#wb_three',
+    ])
+    await expect.poll(pinOrder, { message: 'released order saved with waited todos on top', timeout: 15_000 }).toBe(`${twoId},${oneId},${replyId},${threeId}`)
+    await expect
+      .poll(
+        async () => [
+          (await serverStore(`global_store_${oneId}`, WAIT_USER, WAIT_SECRET))?._todoer?.wake ?? null,
+          (await serverStore(`global_store_${twoId}`, WAIT_USER, WAIT_SECRET))?._todoer?.wake ?? null,
+        ],
+        { message: 'order save clears wait marks', timeout: 15_000 },
+      )
+      .toEqual([null, null])
+
+    expect(await commands(WAIT_USER, WAIT_SECRET), 'still no task commands after release').toEqual([])
+    expect(await delRowNames(), '#wb_del still delegated after release').toEqual(['#wb_del'])
+
+    // 4. Stacked main lists: upper list's only todo into its red bin, released near bottom of lower orange banner, refuses delete
+    const topText = 'keep upper #todo #wb_top'
+    const { stackId, topId } = await page.evaluate(txt => ({
+      stackId: (window._create('#wb_top\n<<todoer_widget({tags: "wb_top"})>>\n<<todoer_widget()>>\n#_todoer') as any).id as string,
+      topId: (window._create(txt) as any).id as string,
+    }), topText)
+    await allSaved()
+    const [topSavedId, stackSavedId] = await page.evaluate(
+      ([tid, sid]) => [window._item('id:' + tid, true)?.saved_id ?? null, window._item('id:' + sid, true)?.saved_id ?? null],
+      [topId, stackId],
+    )
+    expect(topSavedId && stackSavedId, 'upper todo and stack item saved').toBeTruthy()
+    await selectRow('#wb_top')
+    await page.evaluate(() => (window._item('#todoer') as any).eval('_dnd_toggle(true)'))
+    const stackItem = page.locator(`.column:not(.hidden) .super-container#super-container-${stackId}:not(.hidden)`)
+    const upperWidget = stackItem.locator('.todoer-widget').nth(0)
+    const lowerWidget = stackItem.locator('.todoer-widget').nth(1)
+    await expect(upperWidget.locator(':scope > .dnd-row > .list-item'), 'upper orange banner visible').toBeVisible({ timeout: 15_000 })
+    await expect(lowerWidget.locator(':scope > .dnd-row > .list-item'), 'lower orange banner visible').toBeVisible({ timeout: 15_000 })
+    const upperRowIds = () =>
+      upperWidget.evaluate(w => [...w.querySelectorAll('.list > .list-item-container[data-id]')].map(r => window._item(r.getAttribute('data-id')!, true)?.saved_id ?? null))
+    const stackOrder = async () => ((await serverStore(`global_store_${stackSavedId}`, WAIT_USER, WAIT_SECRET))?._todoer?.['#todo,#wb_top'] ?? '') as string
+    await expect.poll(upperRowIds, { message: 'upper list holds only its single todo', timeout: 15_000 }).toEqual([topSavedId])
+    await expect.poll(stackOrder, { message: 'upper list order persisted', timeout: 30_000 }).toBe(topSavedId)
+    await lowerWidget.locator(':scope > .dnd-row > .list-item').scrollIntoViewIfNeeded()
+    const readUpperHover = () =>
+      upperWidget.evaluate(w => ({
+        dragging: w.classList.contains('dragging'),
+        cancelKids: w.querySelector(':scope > .cancel.bin')?.children.length ?? 0,
+        listNonDragKids: w.querySelectorAll('.list > .list-item-container:not(.sortable-drag)').length,
+      }))
+    const upperRowBox = (await upperWidget.locator('.list > .list-item-container > .list-item').boundingBox())!
+    const upperDndBox = (await upperWidget.locator(':scope > .dnd-row > .list-item').boundingBox())!
+    await page.mouse.move(upperRowBox.x + 24, upperRowBox.y + upperRowBox.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(upperRowBox.x + 34, upperRowBox.y + upperRowBox.height / 2, { steps: 4 })
+    await expect.poll(() => readUpperHover().then(h => h.dragging), { message: 'drag started for upper-list todo', timeout: 5_000 }).toBe(true)
+    const upperCancelBox = (await upperWidget.locator(':scope > .cancel.bin').boundingBox())!
+    await page.mouse.move(upperCancelBox.x + upperCancelBox.width / 2, upperCancelBox.y + upperCancelBox.height / 2, { steps: 12 })
+    await expect.poll(readUpperHover, { message: 'upper todo in red bin with source list empty aside from fallback copy', timeout: 5_000 }).toEqual({ dragging: true, cancelKids: 1, listNonDragKids: 0 })
+    const lowerDndBox = (await lowerWidget.locator(':scope > .dnd-row > .list-item').boundingBox())!
+    expect(lowerDndBox.y, 'lower orange banner sits below upper orange banner').toBeGreaterThan(upperDndBox.y)
+    const relX = lowerDndBox.x + 24
+    const relY = lowerDndBox.y + lowerDndBox.height - 2
+    await page.mouse.move(upperCancelBox.x + upperCancelBox.width / 2, relY, { steps: 10 })
+    await page.mouse.move(relX, relY, { steps: 10 })
+    const preRelease = await lowerWidget.evaluate((lw, pt) => {
+      const banner = lw.querySelector(':scope > .dnd-row > .list-item')
+      const hit = document.elementFromPoint(pt.x, pt.y)
+      return { inBanner: !!(banner && hit && (hit === banner || banner.contains(hit))), lowerGhost: !!lw.querySelector(':scope > .dnd-row > .list-item-container') }
+    }, { x: relX, y: relY })
+    expect(preRelease, 'element under release point is inside lower orange banner').toEqual({ inBanner: true, lowerGhost: false })
+    expect(await readUpperHover(), 'red bin holds dragged row right before mouse-up').toEqual({ dragging: true, cancelKids: 1, listNonDragKids: 0 })
+    await page.mouse.up()
+    await expect.poll(() => readUpperHover().then(h => h.dragging), { timeout: 5_000 }).toBe(false)
+    await allSaved()
+    await expect.poll(upperRowIds, { message: 'upper todo stands in its list again after release', timeout: 10_000 }).toEqual([topSavedId])
+    expect((await readUpperHover()).cancelKids, 'red bin empty after refused release').toBe(0)
+    expect(
+      await page.evaluate(id => { const it = window._item('id:' + id, true) as any; return it ? { text: it.text, wake: it._global_store?._todoer?.wake ?? null } : null }, topSavedId),
+      'upper todo still exists locally with no wake mark',
+    ).toEqual({ text: topText, wake: null })
+    expect((await db.collection('items').doc(topSavedId!).get()).exists, 'upper todo document still exists on server').toBe(true)
+    expect(await serverText(topSavedId!, WAIT_SECRET), 'upper todo text unchanged on server').toBe(topText)
+    expect((await serverStore(`global_store_${topSavedId}`, WAIT_USER, WAIT_SECRET))?._todoer?.wake ?? null, 'upper todo server store has no wake mark').toBeNull()
+    expect(await stackOrder(), 'upper list order store unchanged on server').toBe(topSavedId)
+
+    expect(rowDialogs, 'no unexpected dialogs').toEqual([])
+    expect(errors, 'no console errors').toEqual([])
+    expect(pageErrors, 'no pageerrors').toEqual([])
   } finally {
     await context.close()
   }
