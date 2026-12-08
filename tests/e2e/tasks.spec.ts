@@ -70,6 +70,8 @@ const BIN_SECRET = secretFor(BIN_USER, PHRASE)
 const SHORTCUTS_USER: TestUser = { uid: 'tasks_shortcuts_e2e', displayName: 'Tasks Shortcuts', email: 'tasks_shortcuts@e2e.test' }
 // the two-windows linked-selection row's account
 const WINDOW_USER: TestUser = { uid: 'tasks_window_e2e', displayName: 'Tasks Window', email: 'tasks_window@e2e.test' }
+// the three-windows linked-selection row's account
+const THREE_WINDOW_USER: TestUser = { uid: 'tasks_three_window_e2e', displayName: 'Tasks Three Window', email: 'tasks_three_window@e2e.test' }
 // the Shift+click across windows row's account
 const SHIFT_CLICK_USER: TestUser = { uid: 'tasks_shift_click_e2e', displayName: 'Tasks Shift Click', email: 'tasks_shift_click@e2e.test' }
 // the inline /vault command-link row's account: #chat/vault installed alone (no #todoer drag)
@@ -106,7 +108,7 @@ type Command = { doc: string; wrapper: { name: string; item: Record<string, any>
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, BIN_USER, SHORTCUTS_USER, WINDOW_USER, SHIFT_CLICK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, BIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, SHIFT_CLICK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
     // (in batches: deleted one by one, the 600 documents that the file leaves took 30 to 120 ms each
     // on a quiet machine, the best part of a minute in all, and this hook has two)
     const docs = (await db.collection('items').where('user', '==', uid).get()).docs
@@ -9549,6 +9551,156 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
   }
 })
 
+// Three windows share one link: cyan row appears in every window without an item, a row selected
+// in the third page opens in the page that shows an item with the third page's query untouched,
+// and clicking the link button in the third page turns the link off for all three.
+test('three windows share one link: third page marks cyan row, routes clicks to showing page, and unlinks all three', async ({ browser }) => {
+  const PLAIN_D = 'M1.5 3.5h5.5v9h-5.5zM9 3.5h5.5v9H9z'
+  const PLAIN_BTN = { title: 'Link with the other window (w)', d: PLAIN_D, color: 'rgba(255, 255, 255, 0.25)' }
+  const LIT_BTN = { title: 'Linked with the other window. Unlink (w)', d: PLAIN_D, color: 'rgb(102, 255, 255)' }
+  const GREEN_FRAME = '1px solid rgb(102, 204, 102)'
+  const GREEN_TINT = 'rgba(102, 204, 102, 0.1)'
+  const CYAN_FRAME = '1px solid rgb(102, 255, 255)'
+  const CYAN_TINT = 'rgba(102, 255, 255, 0.1)'
+  const context = await browser.newContext({ viewport: { width: 1100, height: 600 }, deviceScaleFactor: 1, hasTouch: false })
+  const errors: string[] = []
+  const rowDialogs: string[] = []
+  const watch = (page: Page, tag: string) => {
+    page.on('dialog', dialog => {
+      if (dialog.type() != 'beforeunload') rowDialogs.push(`${tag} ${dialog.type()}: ${dialog.message()}`)
+      void dialog.accept()
+    })
+    page.on('console', msg => void (msg.type() == 'error' && !/ERR_NAME_NOT_RESOLVED|#template\/example/.test(msg.text()) && errors.push(`${tag}: ${msg.text()}`)))
+    page.on('pageerror', err => void errors.push(`${tag} pageerror: ${err.message}`))
+  }
+  const boxNow = (page: Page) => page.evaluate(() => (window as any).MindBox.get().trim())
+  const peers = (page: Page) => page.evaluate(() => (window as any)._todoer_windows?.peers?.size ?? -1)
+  const on = (page: Page) => page.evaluate(() => sessionStorage.getItem('mindpage_todoer_send'))
+  const windowButton = (page: Page) =>
+    page.evaluate(() => {
+      const btn = document.querySelector('.todoer-bin-buttons button.window') as HTMLElement | null
+      if (!btn) return null
+      return { title: btn.title, d: btn.querySelector('path')?.getAttribute('d') ?? '', color: getComputedStyle(btn).color }
+    })
+  const clickWindowButton = (page: Page) =>
+    page.evaluate(() => {
+      const btn = document.querySelector('.todoer-bin-buttons button.window') as HTMLElement | null
+      btn?.click()
+      return !!btn
+    })
+  const rowNames = (page: Page) =>
+    page.evaluate(() => {
+      const main = [...document.querySelectorAll('.todoer-widget')].find(
+        (w: any) => !w.closest('#cache-div, .column.hidden, .super-container.hidden') && !w._snoozed && !w._delegated,
+      )
+      return [...(main?.querySelectorAll('.list .list-item-container[data-id]') ?? [])].map(r => window._item(r.getAttribute('data-id')!, true)?.name ?? null)
+    })
+  const selectedRow = (page: Page) =>
+    page.evaluate(() => {
+      const r = [...document.querySelectorAll('.todoer-widget .list-item-container.selected')].find(
+        el => !el.closest('#cache-div, .column.hidden, .super-container.hidden'),
+      )
+      const li = r?.querySelector(':scope > .list-item') as HTMLElement | null
+      if (!r || !li) return null
+      const c = getComputedStyle(li)
+      return {
+        name: window._item(r.getAttribute('data-id')!, true)?.name ?? null,
+        other: r.classList.contains('other'),
+        bg: c.backgroundColor,
+        border: c.border,
+      }
+    })
+  const clickRow = (page: Page, name: string) =>
+    page.evaluate(n => {
+      const id = window._item(n, true)?.id
+      const row = [...document.querySelectorAll('.todoer-widget .list-item-container')].find(
+        r => !r.closest('#cache-div, .column.hidden, .super-container.hidden') && r.getAttribute('data-id') == id,
+      )
+      ;(row?.querySelector('.list-item') as HTMLElement | null)?.click()
+      return !!row
+    }, name)
+  const allSaved = (page: Page) =>
+    expect.poll(() => page.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { message: 'all items saved', timeout: 60_000 }).toBe(true)
+
+  const a = await context.newPage()
+  a.setDefaultTimeout(8_000)
+  watch(a, 'A')
+  try {
+    expect(await interceptMindItems(a), 'mind.items local checkout on A').toBe(true)
+    await a.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(a, THREE_WINDOW_USER)
+    await enterPhrase(a, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(a, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(a)
+    expect(await install(a, 'todoer'), '/_install todoer').toBeNull()
+    await allSaved(a)
+    await a.reload()
+    await loaded(a)
+    await a.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => a.locator('.todoer-widget').count(), { timeout: 30_000 }).toBe(2)
+    await a.evaluate(() => {
+      for (let i = 1; i <= 3; i++) window._create(`#tw_${i}\n#todo three-window todo ${i}`)
+    })
+    await expect.poll(() => savedId(a, '#tw_3'), { timeout: 60_000 }).toBeTruthy()
+    await allSaved(a)
+    await expect.poll(async () => (await rowNames(a)).length, { timeout: 30_000 }).toBe(3)
+    await a.reload()
+    await loaded(a)
+    await expect.poll(async () => (await rowNames(a)).length, { timeout: 30_000 }).toBe(3)
+    const baseUrl = a.url().replace(/[?#].*$/, '')
+
+    const openPeer = async (tag: string) => {
+      const p = await context.newPage()
+      p.setDefaultTimeout(8_000)
+      watch(p, tag)
+      expect(await interceptMindItems(p), `mind.items local checkout on ${tag}`).toBe(true)
+      await p.goto(baseUrl)
+      await loaded(p)
+      await expect.poll(async () => (await rowNames(p)).length, { timeout: 30_000 }).toBe(3)
+      return p
+    }
+    const b = await openPeer('B')
+    const c = await openPeer('C')
+    await expect.poll(async () => [await peers(a), await peers(b), await peers(c)], { message: 'all three pages discover each other', timeout: 15_000 }).toEqual([2, 2, 2])
+    errors.length = 0
+
+    await userSet(a, '#todo')
+    await userSet(b, '#tw_1')
+    await userSet(c, '#todo')
+    await expect.poll(async () => [await boxNow(a), await boxNow(b), await boxNow(c)], { timeout: 5_000 }).toEqual(['#todo', '#tw_1', '#todo'])
+
+    // Link from A -> all three buttons light cyan, A and third page C mark #tw_1 cyan while B marks #tw_1 green
+    expect(await clickWindowButton(a), 'click link button in A').toBe(true)
+    await expect.poll(async () => [await windowButton(a), await windowButton(b), await windowButton(c)], { message: 'link button lit in all three pages', timeout: 5_000 }).toEqual([LIT_BTN, LIT_BTN, LIT_BTN])
+    await expect.poll(() => selectedRow(a), { message: 'A marks #tw_1 cyan', timeout: 5_000 }).toEqual({ name: '#tw_1', other: true, bg: CYAN_TINT, border: CYAN_FRAME })
+    await expect.poll(() => selectedRow(b), { message: 'B marks #tw_1 green', timeout: 5_000 }).toEqual({ name: '#tw_1', other: false, bg: GREEN_TINT, border: GREEN_FRAME })
+    await expect.poll(() => selectedRow(c), { message: 'third page C marks #tw_1 cyan', timeout: 5_000 }).toEqual({ name: '#tw_1', other: true, bg: CYAN_TINT, border: CYAN_FRAME })
+    expect(await boxNow(c), 'third page C query untouched').toBe('#todo')
+
+    // Click #tw_2 in third page C -> opens in showing page B, A and C stay on #todo and mark #tw_2 cyan
+    await c.bringToFront()
+    expect(await clickRow(c, '#tw_2'), 'click #tw_2 in third page C').toBe(true)
+    await expect.poll(() => boxNow(b), { message: 'showing page B opens #tw_2 clicked in C', timeout: 5_000 }).toBe('#tw_2')
+    expect(await boxNow(a), 'A keeps #todo').toBe('#todo')
+    expect(await boxNow(c), 'third page C keeps #todo').toBe('#todo')
+    await expect.poll(() => selectedRow(a), { message: 'A cyan moves to #tw_2', timeout: 5_000 }).toEqual({ name: '#tw_2', other: true, bg: CYAN_TINT, border: CYAN_FRAME })
+    await expect.poll(() => selectedRow(b), { message: 'B green moves to #tw_2', timeout: 5_000 }).toEqual({ name: '#tw_2', other: false, bg: GREEN_TINT, border: GREEN_FRAME })
+    await expect.poll(() => selectedRow(c), { message: 'C cyan moves to #tw_2', timeout: 5_000 }).toEqual({ name: '#tw_2', other: true, bg: CYAN_TINT, border: CYAN_FRAME })
+
+    // Click link button in third page C (non-holder) -> turns link off for all three and clears cyan marks
+    expect(await clickWindowButton(c), 'click link button in third page C to unlink all').toBe(true)
+    await expect.poll(async () => [await windowButton(a), await windowButton(b), await windowButton(c)], { message: 'all three buttons return plain', timeout: 5_000 }).toEqual([PLAIN_BTN, PLAIN_BTN, PLAIN_BTN])
+    await expect.poll(async () => [await on(a), await on(b), await on(c)], { message: 'stored switch cleared everywhere', timeout: 5_000 }).toEqual([null, null, null])
+    await expect.poll(async () => [await selectedRow(a), await selectedRow(c)], { message: 'cyan marks cleared in A and C', timeout: 5_000 }).toEqual([null, null])
+    expect(await selectedRow(b), 'B keeps own green mark #tw_2').toEqual({ name: '#tw_2', other: false, bg: GREEN_TINT, border: GREEN_FRAME })
+
+    expect(rowDialogs, 'no unexpected dialogs in three-windows row').toEqual([])
+    expect(errors, 'no console errors or pageerrors in three-windows row').toEqual([])
+  } finally {
+    await context.close()
+  }
+})
+
 // Shift+click on tags, todoer rows, and item numbers across windows of one account:
 // unlinked tag Shift+click links and opens in the other window keeping caller query & scroll;
 // linked tag Shift+click (from holder and non-holder) reuses the link; a third window leaves the
@@ -9867,7 +10019,7 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
     await expect.poll(() => windowButton(b), { timeout: 5_000 }).toEqual(LIT_BTN)
     await c.waitForTimeout(250)
     expect(await boxNow(c), 'third window: non-selected window C does not move').toBe('#sc_four')
-    expect(await windowButton(c), 'third window: C stays unlinked').toEqual(PLAIN_BTN)
+    await expect.poll(() => windowButton(c), { message: 'third window: C is linked once confirmed', timeout: 5_000 }).toEqual(LIT_BTN)
     expect(await boxNow(a), 'third window: A keeps #sc_hub').toBe('#sc_hub')
     expect(Math.abs((await top(a)) - scroll3), 'third window: A keeps its scroll').toBeLessThanOrEqual(2)
     await c.close()
