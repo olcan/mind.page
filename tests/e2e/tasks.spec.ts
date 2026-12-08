@@ -74,6 +74,8 @@ const WINDOW_USER: TestUser = { uid: 'tasks_window_e2e', displayName: 'Tasks Win
 const THREE_WINDOW_USER: TestUser = { uid: 'tasks_three_window_e2e', displayName: 'Tasks Three Window', email: 'tasks_three_window@e2e.test' }
 // the Shift+click across windows row's account
 const SHIFT_CLICK_USER: TestUser = { uid: 'tasks_shift_click_e2e', displayName: 'Tasks Shift Click', email: 'tasks_shift_click@e2e.test' }
+// the Shift+j/k across windows row's account
+const SHIFT_JK_USER: TestUser = { uid: 'tasks_shift_jk_e2e', displayName: 'Tasks Shift JK', email: 'tasks_shift_jk@e2e.test' }
 // the inline /vault command-link row's account: #chat/vault installed alone (no #todoer drag)
 const VAULT_LINK_USER: TestUser = { uid: 'tasks_vault_link_e2e', displayName: 'Tasks Vault Link', email: 'tasks_vault_link@e2e.test' }
 // the shared _chat_command row's account: #chat installed alone with a made-up #chat/stub command
@@ -108,7 +110,7 @@ type Command = { doc: string; wrapper: { name: string; item: Record<string, any>
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, BIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, SHIFT_CLICK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, BIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
     // (in batches: deleted one by one, the 600 documents that the file leaves took 30 to 120 ms each
     // on a quiet machine, the best part of a minute in all, and this hook has two)
     const docs = (await db.collection('items').where('user', '==', uid).get()).docs
@@ -2666,8 +2668,8 @@ test('waiting reply rows, a chat-todo question and its selection, todo bells, an
   await expect
     .poll(stripButtons, { message: 'without #pusher, item row strip holds up, down, bell, history, and dnd', timeout: 5_000 })
     .toEqual([
-      ['up', 'Previous row (k)'],
-      ['down', 'Next row (j)'],
+      ['up', 'Previous row (k; Shift+k in other window)'],
+      ['down', 'Next row (j; Shift+j in other window)'],
       ['bell', 'Clear the notification (b)'],
       ['history', 'Show last change (h)'],
       ['dnd', 'Do not disturb (z)'],
@@ -2691,8 +2693,8 @@ test('waiting reply rows, a chat-todo question and its selection, todo bells, an
   })
   try {
     expect(await stripButtons(), '#pusher without destination still offers history toggle button').toEqual([
-      ['up', 'Previous row (k)'],
-      ['down', 'Next row (j)'],
+      ['up', 'Previous row (k; Shift+k in other window)'],
+      ['down', 'Next row (j; Shift+j in other window)'],
       ['bell', 'Clear the notification (b)'],
       ['history', 'Show last change (h)'],
       ['dnd', 'Do not disturb (z)'],
@@ -3943,7 +3945,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     await userSet(page, '')
     await expect.poll(boxNow, { timeout: 5_000 }).toBe('')
     await unfocus()
-    await page.keyboard.press('Shift+J')
+    await page.keyboard.press('Shift+Alt+KeyJ')
     await page.keyboard.press('Control+j')
     await page.waitForTimeout(200)
     expect(await boxNow(), 'modified j/k do not select a row').toBe('')
@@ -4306,7 +4308,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     await userSet(page, '#bl_reply/0')
     await expect.poll(() => guestState().then(s => [s.names, s.titles]), { message: 'reply row gets bell, history, dnd, then fixed-end up, down', timeout: 5_000 }).toEqual([
       ['bell', 'history', 'dnd', 'up', 'down'],
-      ['Clear the notification (b)', 'Show last change (h)', 'Do not disturb (z)', 'Previous row (k)', 'Next row (j)'],
+      ['Clear the notification (b)', 'Show last change (h)', 'Do not disturb (z)', 'Previous row (k; Shift+k in other window)', 'Next row (j; Shift+j in other window)'],
     ])
     expect((await guestState()).colors.bell, 'bell button is yellow #ff6').toBe('rgb(255, 255, 102)')
     await expect.poll(() => mainWidget.locator('.list-item-container.selected').count(), { timeout: 5_000 }).toBe(1)
@@ -4430,7 +4432,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
           message: 'plain item selected shows history, dnd, and global up/down buttons',
           timeout: 5_000,
         })
-        .toEqual([false, ['history', 'dnd', 'up', 'down'], ['Show last change (h)', 'Do not disturb (z)', 'Previous row (k)', 'Next row (j)']])
+        .toEqual([false, ['history', 'dnd', 'up', 'down'], ['Show last change (h)', 'Do not disturb (z)', 'Previous row (k; Shift+k in other window)', 'Next row (j; Shift+j in other window)']])
       await expect(guest('history'), 'history button visible on selected plain item').toBeVisible()
       await guest('history').click()
       await expect(page.locator('.last-change-view .lc-github'), 'pressing history button shows GitHub link in view header').toHaveAttribute(
@@ -4565,7 +4567,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       await guest('history').click()
       await expect
         .poll(() => guestState().then(s => s.titles), { message: 'clicking history on newly saved item switches toggle on while editor stays open', timeout: 5_000 })
-        .toEqual(['Showing last change. Hide (h)', 'Do not disturb (z)', 'Previous row (k)', 'Next row (j)'])
+        .toEqual(['Showing last change. Hide (h)', 'Do not disturb (z)', 'Previous row (k; Shift+k in other window)', 'Next row (j; Shift+j in other window)'])
       await page.keyboard.press('Escape') // close #bl_new_hist's open editor so the in-place view shows
       await expect(page.locator('.last-change-view .lc-github'), 'closing newly saved item editor reveals its saved-id address in view header').toHaveAttribute(
         'href',
@@ -4608,7 +4610,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     await userSet(page, '#bl_task')
     await expect.poll(() => guestState().then(s => [s.names, s.titles]), { message: 'todo row tooltips name their keys', timeout: 5_000 }).toEqual([
       ['history', 'agent', 'done', 'snooze', 'cancel', 'dnd', 'up', 'down'],
-      ['Show last change (h)', 'Delegate to the agent (a)', 'Done (d)', 'Snooze (s)', 'Delete (x)', 'Do not disturb (z)', 'Previous row (k)', 'Next row (j)'],
+      ['Show last change (h)', 'Delegate to the agent (a)', 'Done (d)', 'Snooze (s)', 'Delete (x)', 'Do not disturb (z)', 'Previous row (k; Shift+k in other window)', 'Next row (j; Shift+j in other window)'],
     ])
     const wideTodo = await guestState()
     expect(
@@ -5420,7 +5422,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     await selectRow('#rk_reply/0')
     await expect.poll(() => guestState().then(s => [s.names, s.titles]), { message: 'reply row shows bell, history, dnd, up, and down', timeout: 5_000 }).toEqual([
       ['bell', 'history', 'dnd', 'up', 'down'],
-      ['Clear the notification (b)', 'Show last change (h)', 'Do not disturb (z)', 'Previous row (k)', 'Next row (j)'],
+      ['Clear the notification (b)', 'Show last change (h)', 'Do not disturb (z)', 'Previous row (k; Shift+k in other window)', 'Next row (j; Shift+j in other window)'],
     ])
     const dlgReply = dialogs.length
     await keys()
@@ -6576,7 +6578,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       })
       .toEqual({
         names: ['history', 'agent', 'owner', 'dnd', 'up', 'down'],
-        titles: ['Show last change (h)', 'Delegate to the agent (a)', 'Take back from the agent (u)', 'Do not disturb (z)', 'Previous row (k)', 'Next row (j)'],
+        titles: ['Show last change (h)', 'Delegate to the agent (a)', 'Take back from the agent (u)', 'Do not disturb (z)', 'Previous row (k; Shift+k in other window)', 'Next row (j; Shift+j in other window)'],
         nav: [LIT_COLOR, LIT_COLOR],
       })
     await keys()
@@ -6615,7 +6617,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       })
       .toEqual({
         names: ['history', 'agent', 'owner', 'dnd', 'up', 'down'],
-        titles: ['Show last change (h)', 'Delegate to the agent (a)', 'Take back from the agent (u)', 'Do not disturb (z)', 'Previous row (k)', 'Next row (j)'],
+        titles: ['Show last change (h)', 'Delegate to the agent (a)', 'Take back from the agent (u)', 'Do not disturb (z)', 'Previous row (k; Shift+k in other window)', 'Next row (j; Shift+j in other window)'],
         nav: [LIT_COLOR, LIT_COLOR],
       })
     await pressAndRead('j', delRows11[3] ?? mainRows11[0]!, 'j from unbelled delegated row steps to next row in page order')
@@ -7467,7 +7469,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await page.evaluate(() => void window._create('#sm_two\n#todo second shortcuts todo'))
     await expect.poll(() => savedId(page, '#sm_two'), { timeout: 30_000 }).toBeTruthy()
     await expect.poll(() => page.locator('.todoer-widget').first().locator('.list-item-container').count(), { timeout: 30_000 }).toBe(3)
-    await expect.poll(() => page.evaluate(() => ((window as any)._shortcuts?.todoer ?? []).length), { timeout: 30_000 }).toBe(18)
+    await expect.poll(() => page.evaluate(() => ((window as any)._shortcuts?.todoer ?? []).length), { timeout: 30_000 }).toBe(20)
 
     const mainRows = () =>
       page.evaluate(() => {
@@ -7520,7 +7522,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await menu.locator('.tabs > button', { hasText: 'window' }).click()
     await expect
       .poll(() => shown().then(s => s && [s.view, s.on, s.where, s.sections]), { message: 'window tab switches view and keeps menu open', timeout: 5_000 })
-      .toEqual(['window', ['window'], null, [['todoer', 18]]])
+      .toEqual(['window', ['window'], null, [['todoer', 20]]])
     const windowRows = await rowsShown()
     expect(windowRows[0], 'reference view includes condition in brackets').toBe(
       'j\tthe next row (a row is selected: through every list on the page, round and round)',
@@ -7549,7 +7551,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await menu.locator('.tabs > button', { hasText: 'all' }).click()
     await expect
       .poll(() => shown().then(s => s && [s.view, s.on, s.sections]), { message: 'all tab switches view and keeps menu open', timeout: 5_000 })
-      .toEqual(['all', ['all'], [['todoer', 18]]])
+      .toEqual(['all', ['all'], [['todoer', 20]]])
 
     await menu.locator('.tabs > button', { hasText: 'now' }).click()
     await expect
@@ -8063,7 +8065,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     ])
     await menu.locator('.tabs > button', { hasText: 'window' }).click()
     await expect.poll(() => shown().then(s => s?.sections), { timeout: 5_000 }).toEqual([
-      ['todoer', 18],
+      ['todoer', 20],
       ['extra item', 3],
     ])
     await menu.locator('.tabs > button', { hasText: 'box' }).click()
@@ -8659,8 +8661,8 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
       )
       .toBe('1')
     expect(await stripButtons(a), 'list window shows strip buttons for marked row').toEqual([
-      ['up', 'Previous row (k)'],
-      ['down', 'Next row (j)'],
+      ['up', 'Previous row (k; Shift+k in other window)'],
+      ['down', 'Next row (j; Shift+j in other window)'],
       ['history', 'Show last change (h)'],
       ['agent', 'Delegate to the agent (a)'],
       ['done', 'Done (d)'],
@@ -9028,8 +9030,8 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
     await expect.poll(() => selectedRowName(a), { message: 'plain search in B tells none and clears A mark', timeout: 5_000 }).toBeNull()
     expect([await boxNow(b), await boxNow(a)], 'plain search text stays in B and #todo stays in A').toEqual(['plain search words', '#todo'])
     expect(await stripButtons(a), 'clearing partner target drops row buttons in A leaving up, down, dnd, and window buttons').toEqual([
-      ['up', 'Previous row (k)'],
-      ['down', 'Next row (j)'],
+      ['up', 'Previous row (k; Shift+k in other window)'],
+      ['down', 'Next row (j; Shift+j in other window)'],
       ['dnd', 'Do not disturb (z)'],
       ['window', 'Linked with the other window. Unlink (w)'],
     ])
@@ -10848,6 +10850,229 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
   } finally {
     await context.close()
   }
+})
+
+test('Shift+j and Shift+k link unlinked windows, step the other page across rows, and keep the first page list and search', async ({
+  browser,
+}) => {
+  const PLAIN_D = 'M1.5 3.5h5.5v9h-5.5zM9 3.5h5.5v9H9z'
+  const PLAIN_BTN = {
+    title: 'Link with the other window (w)',
+    d: PLAIN_D,
+    color: 'rgba(255, 255, 255, 0.25)',
+  }
+  const LIT_BTN = {
+    title: 'Linked with the other window. Unlink (w)',
+    d: PLAIN_D,
+    color: 'rgb(102, 255, 255)',
+  }
+  const LABELS = ['#sjk_t1', '#sjk_t2', '#sjk_t3', '#sjk_other']
+  const createdIds = new Set<string>()
+  let undeleted = 0
+
+  const context = await browser.newContext({ viewport: { width: 1100, height: 680 }, deviceScaleFactor: 1, hasTouch: false })
+  const a = await context.newPage()
+  a.setDefaultTimeout(8_000)
+  const errors: string[] = []
+  const dialogs: string[] = []
+  const watch = (page: Page, tag: string) => {
+    page.on('dialog', dialog => {
+      if (dialog.type() != 'beforeunload') dialogs.push(`${tag} ${dialog.type()}: ${dialog.message()}`)
+      void dialog.accept()
+    })
+    page.on(
+      'console',
+      msg =>
+        void (
+          msg.type() == 'error' &&
+          !/ERR_NAME_NOT_RESOLVED|#template\/example/.test(msg.text()) &&
+          errors.push(`${tag}: ${msg.text()}`)
+        ),
+    )
+    page.on('pageerror', err => void errors.push(`${tag} pageerror: ${err.message}`))
+  }
+  watch(a, 'A')
+
+  const boxNow = (page: Page) => page.evaluate(() => ((window as any).MindBox.get() as string).trim())
+  const unfocus = (page: Page) => page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+  const peers = (page: Page) => page.evaluate(() => (window as any)._todoer_windows?.peers?.size ?? -1)
+  const linkBtn = (page: Page) => page.locator('.todoer-bin-buttons button.window')
+  const windowButton = (page: Page) =>
+    page.evaluate(() => {
+      const btn = document.querySelector('.todoer-bin-buttons button.window') as HTMLElement | null
+      if (!btn) return null
+      return {
+        title: btn.title,
+        d: btn.querySelector('path')?.getAttribute('d') ?? '',
+        color: getComputedStyle(btn).color,
+      }
+    })
+  const mainWidget = (page: Page) => page.locator('.column:not(.hidden) .todoer-widget').first()
+  const rowNames = (page: Page) =>
+    page.evaluate(() => {
+      const main = [...document.querySelectorAll('.todoer-widget')].find(
+        (w: any) => !w.closest('#cache-div, .column.hidden, .super-container.hidden') && !w._snoozed && !w._delegated,
+      )
+      return [...(main?.querySelectorAll('.list .list-item-container[data-id]') ?? [])].map(r => window._item(r.getAttribute('data-id')!, true)?.name ?? null)
+    })
+  const selectedOtherRow = (page: Page) =>
+    page.evaluate(() => {
+      const r = [...document.querySelectorAll('.todoer-widget .list-item-container.selected.other')].find(
+        el => !el.closest('#cache-div, .column.hidden, .super-container.hidden'),
+      )
+      if (!r) return null
+      return window._item(r.getAttribute('data-id')!, true)?.name ?? null
+    })
+  const targetLabel = (page: Page, label: string) =>
+    page.locator(`.column:not(.hidden) .container.target mark.label[title="${label}"]`).first()
+  const allSaved = (page: Page) =>
+    expect.poll(() => page.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { message: 'all items saved', timeout: 60_000 }).toBe(true)
+
+  try {
+    expect(await interceptMindItems(a), 'mind.items local checkout required').toBe(true)
+    await a.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(a, SHIFT_JK_USER)
+    await enterPhrase(a, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(a, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(a)
+
+    expect(await install(a, 'todoer'), '/_install todoer').toBeNull()
+    await allSaved(a)
+    await a.reload()
+    await loaded(a)
+    await a.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => a.locator('.todoer-widget').count(), { timeout: 30_000 }).toBe(2)
+
+    await a.evaluate(() => {
+      window._create('#sjk_t1\n#todo #sjk_find first shift jk task')
+      window._create('#sjk_t2\n#todo #sjk_find second shift jk task')
+      window._create('#sjk_t3\n#todo #sjk_find third shift jk task')
+      window._create('#sjk_other\nother item shown in second window')
+    })
+    await expect.poll(() => savedId(a, '#sjk_other'), { timeout: 60_000 }).toBeTruthy()
+    await allSaved(a)
+
+    const initialIds = await a.evaluate(labels => {
+      return ((window as any).__items as any[])
+        .filter(i => labels.includes(i.label) || (i.tags?.includes('#pin') && /todoer_widget\(\)/.test(i.text ?? '')))
+        .map(i => i.savedId)
+        .filter(Boolean) as string[]
+    }, LABELS)
+    for (const id of initialIds) createdIds.add(id)
+    expect(createdIds.size, 'recorded saved ids for all created fixture items').toBeGreaterThanOrEqual(5)
+
+    await a.reload()
+    await loaded(a)
+    await expect(mainWidget(a), 'main todoer list is visible in A').toBeVisible({ timeout: 30_000 })
+    await expect.poll(async () => (await rowNames(a)).length, { message: 'three rows rendered in A', timeout: 30_000 }).toBe(3)
+    const rows = (await rowNames(a)) as string[]
+    expect(rows.slice().sort(), 'all three fixture todos are listed').toEqual(['#sjk_t1', '#sjk_t2', '#sjk_t3'])
+    for (let i = 0; i < 3; i++) {
+      await expect(mainWidget(a).locator('.list .list-item-container[data-id]').nth(i), `row ${i} is visible in A`).toBeVisible()
+    }
+    errors.length = 0
+
+    // Open second unlinked window B of the same account
+    const b = await context.newPage()
+    b.setDefaultTimeout(8_000)
+    watch(b, 'B')
+    expect(await interceptMindItems(b), 'mind.items local checkout on B').toBe(true)
+    await b.goto(a.url().replace(/[?#].*$/, ''))
+    await loaded(b)
+    await expect.poll(async () => [await peers(a), await peers(b)], { message: 'A and B discover each other', timeout: 15_000 }).toEqual([1, 1])
+
+    await userSet(b, '#sjk_other')
+    await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe('#sjk_other')
+    await expect(targetLabel(b, '#sjk_other'), 'B initially shows #sjk_other').toBeVisible({ timeout: 5_000 })
+
+    await a.bringToFront()
+    await userSet(a, '#sjk_find')
+    await expect(a.locator('.header .backdrop').first(), 'MindBox backdrop is visible in A').toBeVisible()
+    await expect.poll(() => boxNow(a), { timeout: 5_000 }).toBe('#sjk_find')
+    await unfocus(a)
+    await expect(mindbox(a), 'MindBox is unfocused before Shift+j').not.toBeFocused()
+
+    await expect(linkBtn(a), 'link button visible in A before Shift+j').toBeVisible({ timeout: 5_000 })
+    await expect(linkBtn(b), 'link button visible in B before Shift+j').toBeVisible({ timeout: 5_000 })
+    await expect.poll(() => windowButton(a), { message: 'A starts unlinked', timeout: 5_000 }).toEqual(PLAIN_BTN)
+    await expect.poll(() => windowButton(b), { message: 'B starts unlinked', timeout: 5_000 }).toEqual(PLAIN_BTN)
+
+    // First Shift+j with no row selected: links windows, opens first row in B, keeps list & search in A
+    await a.keyboard.press('Shift+KeyJ')
+    await expect(linkBtn(a), 'link button visible in A after first Shift+j').toBeVisible()
+    await expect(linkBtn(b), 'link button visible in B after first Shift+j').toBeVisible()
+    await expect.poll(() => windowButton(a), { message: 'A link button turns cyan (linked)', timeout: 5_000 }).toEqual(LIT_BTN)
+    await expect.poll(() => windowButton(b), { message: 'B link button turns cyan (linked)', timeout: 5_000 }).toEqual(LIT_BTN)
+    await expect.poll(() => boxNow(b), { message: 'B opens first row on Shift+j', timeout: 5_000 }).toBe(rows[0])
+    await expect(targetLabel(b, rows[0]), 'first row item is visible in B').toBeVisible({ timeout: 5_000 })
+    await expect(mainWidget(a), 'A keeps its visible list after first Shift+j').toBeVisible()
+    expect(await rowNames(a), 'A keeps all three rows after first Shift+j').toEqual(rows)
+    expect(await boxNow(a), 'A keeps its search after first Shift+j').toBe('#sjk_find')
+    await expect.poll(() => selectedOtherRow(a), { message: 'A marks first row cyan', timeout: 5_000 }).toBe(rows[0])
+    await expect(mainWidget(a).locator('.list .list-item-container.selected.other').first(), 'cyan mark visible in A').toBeVisible()
+
+    // Second Shift+j: steps B to the next row, keeping A linked with its list and search
+    await a.keyboard.press('Shift+KeyJ')
+    await expect.poll(() => boxNow(b), { message: 'B opens next row on Shift+j', timeout: 5_000 }).toBe(rows[1])
+    await expect(targetLabel(b, rows[1]), 'second row item is visible in B').toBeVisible({ timeout: 5_000 })
+    await expect.poll(() => windowButton(a), { message: 'A stays linked', timeout: 5_000 }).toEqual(LIT_BTN)
+    await expect.poll(() => windowButton(b), { message: 'B stays linked', timeout: 5_000 }).toEqual(LIT_BTN)
+    await expect(mainWidget(a), 'A keeps its visible list after second Shift+j').toBeVisible()
+    expect(await rowNames(a), 'A keeps all three rows after second Shift+j').toEqual(rows)
+    expect(await boxNow(a), 'A keeps its search after second Shift+j').toBe('#sjk_find')
+    await expect.poll(() => selectedOtherRow(a), { message: 'A marks second row cyan', timeout: 5_000 }).toBe(rows[1])
+    await expect(mainWidget(a).locator('.list .list-item-container.selected.other').first(), 'second row cyan mark visible in A').toBeVisible()
+
+    // Shift+k: steps B back to the row before, keeping A linked with its list and search
+    await a.keyboard.press('Shift+KeyK')
+    await expect.poll(() => boxNow(b), { message: 'B returns to previous row on Shift+k', timeout: 5_000 }).toBe(rows[0])
+    await expect(targetLabel(b, rows[0]), 'first row item visible again in B after Shift+k').toBeVisible({ timeout: 5_000 })
+    await expect.poll(() => windowButton(a), { message: 'A stays linked after Shift+k', timeout: 5_000 }).toEqual(LIT_BTN)
+    await expect.poll(() => windowButton(b), { message: 'B stays linked after Shift+k', timeout: 5_000 }).toEqual(LIT_BTN)
+    await expect(mainWidget(a), 'A keeps its visible list after Shift+k').toBeVisible()
+    expect(await rowNames(a), 'A keeps all three rows after Shift+k').toEqual(rows)
+    expect(await boxNow(a), 'A keeps its search after Shift+k').toBe('#sjk_find')
+    await expect.poll(() => selectedOtherRow(a), { message: 'A marks first row cyan again after Shift+k', timeout: 5_000 }).toBe(rows[0])
+  } finally {
+    const left = await a
+      .evaluate(labels => {
+        const mine = ((window as any).__items as any[]).filter(
+          i => labels.includes(i.label) || (i.tags?.includes('#pin') && /todoer_widget\(\)/.test(i.text ?? '')),
+        )
+        const ids = mine.map(i => i.savedId).filter(Boolean) as string[]
+        for (const i of mine) window._item(i.id, true)?.delete(false)
+        return ids
+      }, LABELS)
+      .catch(() => [] as string[])
+    for (const id of left) createdIds.add(id)
+    await expect
+      .poll(
+        () =>
+          a
+            .evaluate(
+              labels =>
+                ((window as any).__items as any[]).some(
+                  i => labels.includes(i.label) || (i.tags?.includes('#pin') && /todoer_widget\(\)/.test(i.text ?? '')),
+                ),
+              LABELS,
+            )
+            .catch(() => false),
+        { timeout: 10_000 },
+      )
+      .toBe(false)
+      .catch(() => {})
+    await context.close().catch(() => {})
+    for (const id of createdIds) {
+      await firestore()
+        .collection('items')
+        .doc(id)
+        .delete()
+        .catch(() => void undeleted++)
+    }
+  }
+  expect(undeleted, 'the fixtures are deleted on the server').toBe(0)
+  expect(dialogs, 'no unexpected dialogs in Shift+j/k row').toEqual([])
+  expect(errors, 'no console errors or pageerrors in Shift+j/k row').toEqual([])
 })
 
 test('clicking a rendered /vault command link while another item is selected navigates to the new chat, and typed /vault applies mindbox_text without debounce', async ({
@@ -12738,8 +12963,8 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
         .toEqual([[expectedOneUrl, '_blank', 'noopener,noreferrer']])
       await expect(oneBox.locator('.last-change-view'), 'Shift+h does not toggle in-place view').toHaveCount(0)
 
-      // Shift+j does not steal shifted navigation key
-      await page.keyboard.press('Shift+KeyJ')
+      // Shift+d does not steal another shifted row key
+      await page.keyboard.press('Shift+KeyD')
       expect(await boxNow()).toBe('#lc_fb_one')
 
       // Toggle last-change view ON
