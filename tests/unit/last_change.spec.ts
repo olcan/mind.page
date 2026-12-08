@@ -22,6 +22,27 @@ const decodeNumericRefs = (html: string) =>
 
 const stripTags = (html: string) => html.replace(/<[^>]*>/g, '')
 
+const TIMING_SAMPLES = 7
+
+// Smallest of several samples per input, interleaved across rounds so sizes share cache/GC state
+// and transient scheduler preemptions on a busy host do not fall on one size alone.
+function measureMin<T>(...fns: Array<() => T>): Array<{ ms: number; out: T }> {
+  const best = fns.map(fn => {
+    const t0 = performance.now()
+    const out = fn()
+    return { ms: performance.now() - t0, out }
+  })
+  for (let i = 1; i < TIMING_SAMPLES; i++) {
+    for (let j = 0; j < fns.length; j++) {
+      const t0 = performance.now()
+      const out = fns[j]()
+      const elapsed = performance.now() - t0
+      if (elapsed < best[j].ms) best[j] = { ms: elapsed, out }
+    }
+  }
+  return best
+}
+
 type FakeDoc = { id: string; time?: number; saved_at?: unknown; text: string; decryptError?: Error }
 
 function savedAtKey(raw: unknown): number | null {
@@ -1364,27 +1385,19 @@ test('macro inline rule stays near linear on long lines of unclosed opening pair
   // Warm up JIT and inlineMarked singleton
   renderInertLine('<<ok>> and \\<<escaped>>', false)
 
-  const measure = (line: string) => {
-    const t0 = performance.now()
-    const out = renderInertLine(line, false)
-    return { ms: performance.now() - t0, out }
-  }
+  const measure = (...lines: string[]) => measureMin(...lines.map(line => () => renderInertLine(line, false)))
 
-  const open10k = measure('<<'.repeat(5_000))
-  const open30k = measure('<<'.repeat(15_000))
-  const open100k = measure('<<'.repeat(50_000))
+  const [open10k, open30k, open100k] = measure('<<'.repeat(5_000), '<<'.repeat(15_000), '<<'.repeat(50_000))
   expect(open100k.out.html.length).toBe(500_000)
   expect(open100k.ms, `unclosed << 100k took ${open100k.ms.toFixed(1)}ms (10k=${open10k.ms.toFixed(1)}ms, 30k=${open30k.ms.toFixed(1)}ms)`).toBeLessThan(400)
   expect(open100k.ms / Math.max(open10k.ms, 1), 'unclosed << scaling stays near linear').toBeLessThan(25)
 
-  const esc10k = measure('\\<<'.repeat(3_333))
-  const esc30k = measure('\\<<'.repeat(10_000))
-  const esc100k = measure('\\<<'.repeat(33_333))
+  const [esc10k, esc30k, esc100k] = measure('\\<<'.repeat(3_333), '\\<<'.repeat(10_000), '\\<<'.repeat(33_333))
   expect(esc100k.ms, `unclosed \\<< 100k took ${esc100k.ms.toFixed(1)}ms (10k=${esc10k.ms.toFixed(1)}ms, 30k=${esc30k.ms.toFixed(1)}ms)`).toBeLessThan(400)
   expect(esc100k.ms / Math.max(esc10k.ms, 1), 'unclosed \\<< scaling stays near linear').toBeLessThan(25)
 
   // A real closed macro followed by 100k unclosed pairs, and nested bold unclosed followed by a real macro
-  const tail100k = measure('<<ok>> ' + '<<'.repeat(50_000))
+  const [tail100k] = measure('<<ok>> ' + '<<'.repeat(50_000))
   expect(tail100k.ms, `closed+unclosed 100k took ${tail100k.ms.toFixed(1)}ms`).toBeLessThan(400)
   expect(decodeNumericRefs(stripTags(tail100k.out.html)).startsWith('<<ok>> <<')).toBe(true)
 
@@ -1797,14 +1810,14 @@ test('review point 4: freeing an older prefetch slot starts the current queue wi
 
 test('macro inline rule stays linear on a line of consecutive closed macros (100k, 200k, 400k)', () => {
   renderInertLine('<<a>><<b>>', false)
-  const measure = (count: number) => {
-    const t0 = performance.now()
-    const out = renderInertLine('<<a>>'.repeat(count), false)
-    return { ms: performance.now() - t0, out }
-  }
-  const m100k = measure(20_000)
-  const m200k = measure(40_000)
-  const m400k = measure(80_000)
+  const measure = (...counts: number[]) =>
+    measureMin(
+      ...counts.map(count => {
+        const line = '<<a>>'.repeat(count)
+        return () => renderInertLine(line, false)
+      })
+    )
+  const [m100k, m200k, m400k] = measure(20_000, 40_000, 80_000)
   expect(m100k.out.html.length).toBe(1_040_000)
   expect(m400k.out.html.length).toBe(4_160_000)
   expect(m400k.ms, `400k closed macros took ${m400k.ms.toFixed(1)}ms (100k=${m100k.ms.toFixed(1)}ms, 200k=${m200k.ms.toFixed(1)}ms)`).toBeLessThan(200)
@@ -2227,16 +2240,10 @@ test('fence classification uses pre-scanned kind, keeps 4-space lines as prose, 
 
 test('markup inline rules stay linear on long lines of tags, unclosed brackets, links, comments, and fences (10k, 30k, 100k)', () => {
   renderInertLine('#tag [a](https://x.test) <<m>> <!-- c -->', false)
-  const measure = (line: string) => {
-    const t0 = performance.now()
-    const out = renderInertLine(line, false)
-    return { ms: performance.now() - t0, out }
-  }
+  const measure = (...lines: string[]) => measureMin(...lines.map(line => () => renderInertLine(line, false)))
 
   const checkLinear = (label: string, s10k: string, s30k: string, s100k: string, expectedMatches100k: number) => {
-    const m10 = measure(s10k)
-    const m30 = measure(s30k)
-    const m100 = measure(s100k)
+    const [m10, m30, m100] = measure(s10k, s30k, s100k)
     expect(m100.out.html.match(/class="lc-syntax"/g)?.length ?? 0, `${label}: match count`).toBe(expectedMatches100k)
     expect(
       m100.ms,
@@ -2276,21 +2283,10 @@ test('markup inline rules stay linear on long lines of tags, unclosed brackets, 
     '<!-- ' + 'x'.repeat(100_000) + ' -->',
     1
   )
-  // Bounded regression check for fence scanning + rendering (warm median of 3 calls), including
-  // the U+2028 line-separator inputs that triggered quadratic backtracking in a second fence regex.
-  const medianMs = (fn: () => string) => {
-    fn()
-    const samples: number[] = []
-    for (let i = 0; i < 3; i++) {
-      const t0 = performance.now()
-      fn()
-      samples.push(performance.now() - t0)
-    }
-    samples.sort((a, b) => a - b)
-    return samples[1]
-  }
+  // Bounded regression check for fence scanning + rendering (smallest of TIMING_SAMPLES calls),
+  // including the U+2028 line-separator inputs that triggered quadratic backtracking in a second fence regex.
   const fourSpaceTildes = '    ' + '~'.repeat(16_000) + '\u2028tail'
-  const fourSpaceMs = medianMs(() => renderLastChangeHtml('before', fourSpaceTildes))
+  const fourSpaceMs = measureMin(() => renderLastChangeHtml('before', fourSpaceTildes))[0].ms
   expect(
     fourSpaceMs,
     `4-space 16k tildes + U+2028 took ${fourSpaceMs.toFixed(2)}ms (expected bounded < 25ms)`
@@ -2298,14 +2294,14 @@ test('markup inline rules stay linear on long lines of tags, unclosed brackets, 
   expect(renderLastChangeHtml('before', fourSpaceTildes)).not.toContain('lc-syntax')
 
   const openTildes = '~'.repeat(16_000) + '\u2028tail'
-  const openTildesMs = medianMs(() => renderLastChangeHtml('before', openTildes + '\ncode\n' + '~'.repeat(16_000)))
+  const openTildesMs = measureMin(() => renderLastChangeHtml('before', openTildes + '\ncode\n' + '~'.repeat(16_000)))[0].ms
   expect(
     openTildesMs,
     `0-space 16k tildes + U+2028 fence took ${openTildesMs.toFixed(2)}ms (expected bounded < 25ms)`
   ).toBeLessThan(25)
 
   const badClose = '~~~\n' + '~'.repeat(16_000) + 'x\n~~~'
-  const badCloseMs = medianMs(() => renderLastChangeHtml('before', badClose))
+  const badCloseMs = measureMin(() => renderLastChangeHtml('before', badClose))[0].ms
   expect(
     badCloseMs,
     `non-closing 16k tildes inside fence took ${badCloseMs.toFixed(2)}ms (expected bounded < 25ms)`
@@ -2524,21 +2520,9 @@ test('markdown links with bracketed labels take precedence over double-bracket l
 
 test('double-bracket inline rule stays linear on long lines of links and unclosed opening brackets (10k, 30k, 100k)', () => {
   renderInertLine('[[https://example.test/p|text]] [[docs/a]] [[', false)
-  const medianMs = (line: string) => {
-    const samples: number[] = []
-    let out = renderInertLine(line, false)
-    for (let i = 0; i < 3; i++) {
-      const t0 = performance.now()
-      out = renderInertLine(line, false)
-      samples.push(performance.now() - t0)
-    }
-    samples.sort((a, b) => a - b)
-    return { ms: samples[1], out }
-  }
+  const measure = (...lines: string[]) => measureMin(...lines.map(line => () => renderInertLine(line, false)))
   const checkLinear = (label: string, s10k: string, s30k: string, s100k: string, spans30k: number, spans100k: number) => {
-    const m10 = medianMs(s10k)
-    const m30 = medianMs(s30k)
-    const m100 = medianMs(s100k)
+    const [m10, m30, m100] = measure(s10k, s30k, s100k)
     expect(m30.out.html.match(/class="lc-syntax"/g)?.length ?? 0, `${label}: 30k lc-syntax count`).toBe(spans30k)
     expect(m100.out.html.match(/class="lc-syntax"/g)?.length ?? 0, `${label}: 100k lc-syntax count`).toBe(spans100k)
     expect(m30.ms, `${label} 30k=${m30.ms.toFixed(1)}ms (10k=${m10.ms.toFixed(1)}ms)`).toBeLessThan(200)
