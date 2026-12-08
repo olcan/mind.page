@@ -1113,6 +1113,46 @@ test('a delegation enqueues one command document, marks the item, and moves it t
   const LEGACY_CHILD = `${LEGACY}/0/0 #_${LEGACY.slice(1)}/0\n<<user>> `
   expect(legacyChild, 'no autodep ancestor: the parent named').toEqual({ value: LEGACY_CHILD, start: LEGACY_CHILD.length, end: LEGACY_CHILD.length })
   await page.keyboard.press('Escape')
+  // a first vault chat that the owner also tags as a todo (2026-12-07: "shift+enter is behaving differently
+  // on `105` because it is also a todo item"): directly under #chat/vault with no other chat parent, a
+  // line-start turn, no hidden tag to another todo/done item, an unambiguous route, and no other retained
+  // task binding, its child continues it with the turn alone
+  const BOTH = '#chat/vault/7'
+  await page.evaluate(text => void window._create(text), `${BOTH} #_agent/vault\n<<user>> #todo keep this chat in the list`)
+  await expect.poll(() => savedId(page, BOTH), { timeout: 30_000 }).toBeTruthy()
+  const bothChild = await createChild(BOTH)
+  const BOTH_CHILD = `${BOTH}/0\n<<user>> `
+  expect(bothChild, 'a chat that is also a todo: continued').toEqual({ value: BOTH_CHILD, start: BOTH_CHILD.length, end: BOTH_CHILD.length })
+  await page.keyboard.press('Escape')
+  // a filed todo without a turn under an untagged vault chat adopts the chat by autodep, yet stays a task chat
+  const PLAIN_CHAT = '#chat/vault/8'
+  const ERRAND = `${PLAIN_CHAT}/errand`
+  await page.evaluate(text => void window._create(text), `${PLAIN_CHAT} #_agent/vault\n<<user>> plain chat`)
+  await expect.poll(() => savedId(page, PLAIN_CHAT), { timeout: 30_000 }).toBeTruthy()
+  await page.evaluate(text => void window._create(text), `${ERRAND}\n#todo book the room`)
+  await expect.poll(() => savedId(page, ERRAND), { timeout: 30_000 }).toBeTruthy()
+  const errandDeps = await page.evaluate(name => (window._item(name, true) as any)?.dependencies ?? null, ERRAND)
+  expect(errandDeps, 'the filed todo adopts the chat by autodep').toContain(await idOf(PLAIN_CHAT))
+  const errandChild = await createChild(ERRAND)
+  const ERRAND_CHILD = `${ERRAND}/0 #_chat/vault #_autodep\n<<user>> `
+  expect(errandChild, 'a filed todo without a turn under a chat: a task chat').toEqual({
+    value: ERRAND_CHILD,
+    start: ERRAND_CHILD.length,
+    end: ERRAND_CHILD.length,
+  })
+  await page.keyboard.press('Escape')
+  // a todo that mentions a chat by a visible tag: visible tags make no dependency, so its dependencies
+  // hold no chat (empty here because #agent/vault is not installed; with stock agent items, only the
+  // agent chain)
+  const MADE = '#e2e_made'
+  await page.evaluate(text => void window._create(text), `${MADE} #todo made from a chat ${BOTH}\n#_agent/vault`)
+  await expect.poll(() => savedId(page, MADE), { timeout: 30_000 }).toBeTruthy()
+  const madeDeps = await page.evaluate(name => (window._item(name, true) as any)?.dependencies ?? null, MADE)
+  expect(madeDeps, 'a visible chat mention produces no dependency').toEqual([])
+  const madeChild = await createChild(MADE)
+  const MADE_CHILD = `${MADE}/0 #_chat/vault #_autodep\n<<user>> `
+  expect(madeChild, 'a todo that mentions a chat: a task chat, as before').toEqual({ value: MADE_CHILD, start: MADE_CHILD.length, end: MADE_CHILD.length })
+  await page.keyboard.press('Escape')
   // an UNNAMED todo, which its row selects by id as in (k) (the owner, 2026-11-16: a chat under such a
   // todo): the create key first asks for the todo's name, the next free `thread_<n>` offered (index.svelte,
   // onEditorDone; the dialog's own rows are in editor2.spec.ts); accepted, the label stands before the
