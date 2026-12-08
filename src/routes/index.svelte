@@ -3348,6 +3348,7 @@
   function onEditorChange(text: string, keep_times?: boolean) {
     // console.debug('onEditorChange', text, keep_times)
     if (ignoreEditorChanges) return
+    if (channelStepCarried) forgetMindboxRestore()
     // a click or an edit of the user's supersedes the launch's query that is yet to be applied (see
     // launchQueryPending); the entry the launch keeps stays kept until the query that replaces it is applied
     // (below), which a typed one is when its debounce ends
@@ -9486,6 +9487,7 @@
     if (index === undefined || fixed) return false
     const item = items[index]
     textArea(-1)?.blur()
+    forgetMindboxRestore()
     if (!isSelected(item)) {
       if (headerScrolled && !popStateScrollPending) updateState({ scrollPosition: document.body.scrollTop })
       forceNewStateOnEditorChange = true // a new entry, like a tag's click
@@ -13685,6 +13687,11 @@
   }
 
   let lastFocusedElem
+  // clears a remembered MindBox across desktop restoreFocus and mobile/tablet checkFocus/focus
+  function forgetMindboxRestore() {
+    const box = textArea(-1)
+    if (box && lastFocusedElem === box) lastFocusedElem = null
+  }
   let restoreFocusTimer = null // the delayed restore below, pending since the last window focus
   // completes a pending window-focus restore (from the 250 ms timer, or early in onKeyDownCapture with
   // keepWait=true); when keepWait is true and a visible or pending dialog blocks a background element,

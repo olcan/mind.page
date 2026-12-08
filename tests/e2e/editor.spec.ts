@@ -1115,6 +1115,348 @@ test('a first ? right after a window focus return with #shortcuts installed type
   }
 })
 
+test('a target set while the window is away does not restore focus to the mindbox on return, on either the timer or the first key', async ({
+  page,
+}) => {
+  await loadAdmin(page)
+  const pageErrors: string[] = []
+  page.on('pageerror', err => {
+    pageErrors.push(String(err))
+  })
+  const ITEM = '#e2e_caret_away_item'
+  const TAGGED = '#e2e_caret_away_tagged'
+  const TAG = '#e2e_caret_away_tag'
+  const UNMATCHED = '#e2e_caret_away_unmatched'
+  const UNNAMED = 'e2e caret away unnamed note'
+  await page.evaluate(
+    ([itemText, taggedText]) => {
+      void window._create(itemText)
+      void window._create(taggedText)
+    },
+    [`${ITEM} caretawayalpha caretawaybeta`, `${TAGGED} carries ${TAG}`] as const
+  )
+  const createdIds = new Set<string>()
+  let undeleted = 0
+  const waitSaved = async (label: string) => {
+    await expect.poll(() => savedId(page, label), { message: `${label} saved`, timeout: 30_000 }).toBeTruthy()
+    createdIds.add((await savedId(page, label))!)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(name => {
+            const it = (window.__items as any[]).find(x => x.labelText == name)
+            return !!it && !it.saveTask && !it.saving && !it.unackedWrites?.length
+          }, label),
+        { message: `${label} save settled`, timeout: 30_000 }
+      )
+      .toBe(true)
+  }
+  await waitSaved(ITEM)
+  await waitSaved(TAGGED)
+  const itemId = await page.evaluate(label => window._item(label, true)!.id, ITEM)
+  const taggedId = await page.evaluate(label => window._item(label, true)!.id, TAGGED)
+  expect(await page.evaluate(label => !!window._item(label, true), UNMATCHED), 'premise: unmatched tag names no item').toBe(
+    false
+  )
+  await expect(mindbox(page)).not.toBeFocused()
+
+  const { cdp, away, back, holdRestore, droppedRestores, releaseRestore, cleanup } = await windowFocusHarness(page)
+  const typeQuery = async (query: string) => {
+    await expect(page.locator('.header .backdrop').first()).toBeVisible()
+    await focusMindbox(page)
+    await mindbox(page).fill('')
+    await mindbox(page).pressSequentially(query)
+    await expect(mindbox(page)).toHaveValue(query)
+  }
+  const activeTag = () => page.evaluate(() => document.activeElement?.tagName)
+  const activeIsMindbox = () =>
+    page.evaluate(() => document.activeElement === document.getElementById('textarea-mindbox'))
+  const pressAndReadWindowKey = async (key: string) => {
+    await page.evaluate(() => {
+      const w = window as any
+      w.__caKeys = []
+      w.__caListener = (e: KeyboardEvent) => {
+        w.__caKeys.push({
+          key: e.key,
+          isTrusted: e.isTrusted,
+          target: (e.target as HTMLElement | null)?.tagName ?? null,
+        })
+      }
+      window.addEventListener('keydown', w.__caListener)
+    })
+    await page.keyboard.press(key)
+    return page.evaluate(() => {
+      const w = window as any
+      window.removeEventListener('keydown', w.__caListener)
+      delete w.__caListener
+      const out = w.__caKeys
+      delete w.__caKeys
+      return out
+    })
+  }
+  const deliverChannelQuery = (tag: string) =>
+    page.evaluate(
+      query =>
+        new Promise<void>(resolve => {
+          const w = window as any
+          const name = 'e2e_caret_away_' + Math.random()
+          const rx = new BroadcastChannel(name)
+          const tx = new BroadcastChannel(name)
+          rx.onmessage = () => {
+            rx.close()
+            tx.close()
+            w._carry_channel_input(() => {
+              w.MindBox.elem?.blur?.()
+              w.MindBox.set(query, { scroll: true })
+            })()
+            resolve()
+          }
+          tx.postMessage(query)
+        }),
+      tag
+    )
+
+  try {
+    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: false })
+
+    // 1. item.select() while away: 250 ms timer restore leaves mindbox unfocused and typed key out
+    await typeQuery('typed query')
+    await away()
+    await expect.poll(activeTag, { message: 'mindbox blurred on system blur (select)' }).toBe('BODY')
+    const selected = await page.evaluate(label => (window._item(label, true) as any).select(), ITEM)
+    expect(selected, 'item.select() returned true').toBe(true)
+    await expect(mindbox(page)).toHaveValue(ITEM)
+    await expect(page.locator(`#item-${itemId}`)).toBeVisible()
+    await holdRestore()
+    await back()
+    expect(await activeTag(), 'premise: body active while restore held (select)').toBe('BODY')
+    await releaseRestore()
+    expect(await activeIsMindbox(), 'item.select() while away: mindbox stays unfocused after timer restore').toBe(false)
+    await page.keyboard.type('k')
+    expect(await activeIsMindbox(), 'item.select() while away: typing keeps mindbox unfocused').toBe(false)
+    await expect(mindbox(page), 'item.select() while away: typed key does not enter mindbox').toHaveValue(ITEM)
+
+    // 2. Relayed BroadcastChannel tag query while away: timer restore leaves mindbox unfocused
+    await typeQuery('typed query')
+    await away()
+    await expect.poll(activeTag, { message: 'mindbox blurred on system blur (channel query)' }).toBe('BODY')
+    await deliverChannelQuery(TAG)
+    await expect(mindbox(page)).toHaveValue(TAG)
+    await expect(page.locator(`#item-${taggedId}`)).toBeVisible()
+    await holdRestore()
+    await back()
+    expect(await activeTag(), 'premise: body active while restore held (channel query)').toBe('BODY')
+    await releaseRestore()
+    expect(await activeIsMindbox(), 'channel query while away: mindbox stays unfocused after timer restore').toBe(false)
+    await page.keyboard.type('k')
+    expect(await activeIsMindbox(), 'channel query while away: typing keeps mindbox unfocused').toBe(false)
+    await expect(mindbox(page), 'channel query while away: typed key does not enter mindbox').toHaveValue(TAG)
+
+    // 3. Same item selected again while away (text unchanged): timer restore leaves mindbox unfocused
+    await page.evaluate(label => (window._item(label, true) as any).select(), ITEM)
+    await expect(mindbox(page)).toHaveValue(ITEM)
+    await expect(page.locator(`#item-${itemId}`)).toBeVisible()
+    await expect
+      .poll(() =>
+        page.evaluate(() => (document.querySelector('.container.target mark.label') as HTMLElement | null)?.title ?? null)
+      )
+      .toBe(ITEM)
+    await expect(page.locator('.header .backdrop').first()).toBeVisible()
+    await focusMindbox(page)
+    await expect(mindbox(page)).toHaveValue(ITEM)
+    await away()
+    await expect.poll(activeTag, { message: 'mindbox blurred on system blur (same item)' }).toBe('BODY')
+    const reselected = await page.evaluate(label => (window._item(label, true) as any).select(), ITEM)
+    expect(reselected, 'same-item item.select() returned true').toBe(true)
+    await expect(mindbox(page), 'same-item select leaves mindbox text unchanged').toHaveValue(ITEM)
+    await holdRestore()
+    await back()
+    expect(await activeTag(), 'premise: body active while restore held (same item)').toBe('BODY')
+    await releaseRestore()
+    expect(await activeIsMindbox(), 'same item selected while away: mindbox stays unfocused after timer restore').toBe(
+      false
+    )
+    await page.keyboard.type('k')
+    expect(await activeIsMindbox(), 'same item selected while away: typing keeps mindbox unfocused').toBe(false)
+    await expect(mindbox(page), 'same item selected while away: typed key does not enter mindbox').toHaveValue(ITEM)
+
+    // 4. Two linked tag queries returning to the original text (#log -> unmatched -> #log) across a quick switch:
+    //    neither calls selectItem, yet the first key arrives once, trusted, on BODY, and flushing keeps BODY active
+    await typeQuery('#log')
+    await away()
+    await expect.poll(activeTag, { message: 'mindbox blurred on system blur (two-query)' }).toBe('BODY')
+    await deliverChannelQuery(UNMATCHED)
+    await expect(mindbox(page)).toHaveValue(UNMATCHED)
+    await deliverChannelQuery('#log')
+    await expect(mindbox(page)).toHaveValue('#log')
+    await holdRestore()
+    await back()
+    await away()
+    expect(await droppedRestores(), 'quick blur dropped the pending restore timer').toBe(1)
+    await releaseRestore()
+    await holdRestore()
+    await back()
+    expect(await activeTag(), 'premise: body active before early key (two-query)').toBe('BODY')
+    const seenKeys = await pressAndReadWindowKey('k')
+    expect.soft(await activeIsMindbox(), 'two-query sequence across quick switch: early key does not focus mindbox').toBe(
+      false
+    )
+    expect
+      .soft(await mindbox(page).inputValue(), 'two-query sequence across quick switch: early key does not enter mindbox')
+      .toBe('#log')
+    expect
+      .soft(seenKeys, 'two-query sequence across quick switch: early key arrives once, trusted, on BODY')
+      .toEqual([{ key: 'k', isTrusted: true, target: 'BODY' }])
+    expect(await droppedRestores(), 'two-query sequence across quick switch: early key cleared pending restore timer').toBe(
+      1
+    )
+    await releaseRestore()
+    expect.soft(await activeIsMindbox(), 'two-query sequence across quick switch: timer flush leaves focus on BODY').toBe(
+      false
+    )
+    expect
+      .soft(await mindbox(page).inputValue(), 'two-query sequence across quick switch: value stays #log after flush')
+      .toBe('#log')
+    await blur(page)
+    await expect(mindbox(page)).not.toBeFocused()
+
+    // 5. Unnamed item created offline (Ctrl+Alt+S) and acknowledged while away: query upgrades from tab id to
+    //    saved id without any linked target, so the mindbox regains focus on return
+    await page.context().setOffline(true)
+    await focusMindboxInPlace(page)
+    await expect(mindbox(page)).toBeFocused()
+    await mindbox(page).fill(UNNAMED)
+    await page.keyboard.press('Control+Alt+s')
+    let tabId = ''
+    await expect
+      .poll(
+        async () => {
+          const found = await page.evaluate(t => {
+            const it = ((window as any).__items as any[]).find(i => i.text === t)
+            return it
+              ? {
+                  id: it.id as string,
+                  savedId: (it.savedId ?? null) as string | null,
+                  target: !!it.target,
+                  editing: !!it.editing,
+                }
+              : null
+          }, UNNAMED)
+          if (found) tabId = found.id
+          return found
+        },
+        { message: 'unnamed item created locally while offline', timeout: 10_000 }
+      )
+      .toMatchObject({ savedId: null, editing: false, target: true })
+    expect(tabId, 'premise: tab id exists').toBeTruthy()
+    await expect(mindbox(page), 'before save: mindbox holds id:<tabId>').toHaveValue(`id:${tabId}`)
+    await expect(mindbox(page), 'before save: mindbox keeps focus').toBeFocused()
+    await away()
+    await expect.poll(activeTag, { message: 'mindbox blurred on system blur (offline save)' }).toBe('BODY')
+    await page.context().setOffline(false)
+    let savedDocId = ''
+    await expect
+      .poll(
+        async () => {
+          const state = await page.evaluate(id => {
+            const it = ((window as any).__items as any[]).find(i => i.id === id)
+            return it
+              ? {
+                  savedId: (it.savedId ?? null) as string | null,
+                  settled: !it.saveTask && !it.saving && !it.unackedWrites?.length,
+                }
+              : null
+          }, tabId)
+          if (state?.savedId) savedDocId = state.savedId
+          return !!state?.savedId && state.settled
+        },
+        { message: 'unnamed item save acknowledged while away', timeout: 30_000 }
+      )
+      .toBe(true)
+    createdIds.add(savedDocId)
+    expect(savedDocId, 'premise: saved id differs from tab id').not.toBe(tabId)
+    await expect(mindbox(page), 'after save while away: mindbox upgraded to id:<savedId>').toHaveValue(`id:${savedDocId}`)
+    await holdRestore()
+    await back()
+    expect(await activeTag(), 'premise: body active while restore held (offline save)').toBe('BODY')
+    await releaseRestore()
+    expect.soft(await activeIsMindbox(), 'unnamed save acknowledged while away: mindbox regains focus on return').toBe(true)
+    await page.keyboard.type('k')
+    expect
+      .soft(await mindbox(page).inputValue(), 'unnamed save acknowledged while away: typed letter lands in mindbox')
+      .toBe(`id:${savedDocId}k`)
+    await blur(page)
+    await expect(mindbox(page)).not.toBeFocused()
+
+    // 6. Control: nothing set while away (text unchanged) restores focus to mindbox and takes a typed letter
+    await typeQuery('keep query')
+    await away()
+    await expect.poll(activeTag, { message: 'mindbox blurred on system blur (control)' }).toBe('BODY')
+    await holdRestore()
+    await back()
+    expect(await activeTag(), 'premise: body active while restore held (control)').toBe('BODY')
+    await releaseRestore()
+    await expect(mindbox(page), 'unchanged query restores mindbox focus').toBeFocused()
+    await page.keyboard.type('k')
+    await expect(mindbox(page), 'typed letter lands in restored mindbox').toHaveValue('keep queryk')
+    await page.keyboard.press('Escape')
+    await expect(mindbox(page)).not.toBeFocused()
+
+    // 7. Control: an item editor focused before blur still restores when a relayed channel query runs while away
+    await page.evaluate(() => {
+      ;(window as any).MindBox.set('caretawayalpha')
+    })
+    await expect(mindbox(page)).toHaveValue('caretawayalpha')
+    const itemParagraph = page.locator(`#item-${itemId} p`).first()
+    await expect(itemParagraph).toBeVisible()
+    await itemParagraph.click()
+    const itemTextarea = page.locator(`#textarea-${itemId}`)
+    await expect(itemTextarea).toBeVisible()
+    await expect(itemTextarea).toBeFocused()
+    await away()
+    await expect.poll(activeTag, { message: 'item editor blurred on system blur' }).toBe('BODY')
+    await deliverChannelQuery('caretawayalpha caretawaybeta')
+    await expect(mindbox(page)).toHaveValue('caretawayalpha caretawaybeta')
+    await holdRestore()
+    await back()
+    expect(await activeTag(), 'premise: body active while item-editor restore held').toBe('BODY')
+    await releaseRestore()
+    await expect(itemTextarea).toBeVisible()
+    await expect(itemTextarea, 'item editor keeps focus restore when channel query runs away').toBeFocused()
+    expect(await activeIsMindbox(), 'mindbox stays unfocused when item editor restores').toBe(false)
+    await page.keyboard.press('Escape')
+    await expect(itemTextarea).toBeHidden()
+  } finally {
+    await page.context().setOffline(false).catch(() => {})
+    await cleanup()
+    // clean up fixtures so later rows see a tidy account (the Option+Down row reads the newest labeled item):
+    // the page's own deletes, then the server's copies, since the page's deletes alone did not reach the
+    // server before the row ended (2026-12-07: the Option+Down row then found the tagged item)
+    const left = await page
+      .evaluate(
+        ([labels, unnamed]) => {
+          const mine = ((window as any).__items as any[]).filter(i => labels.includes(i.label) || i.text == unnamed)
+          const ids = mine.map(i => i.savedId).filter(Boolean) as string[]
+          for (const i of mine) window._item(i.id, true)?.delete(false)
+          return ids
+        },
+        [[ITEM, TAGGED], UNNAMED] as const
+      )
+      .catch(() => [] as string[])
+    // (every known id is attempted; a delete of an absent document succeeds, and a refused one fails the row below)
+    for (const id of left) createdIds.add(id)
+    for (const id of createdIds) {
+      await firestore()
+        .collection('items')
+        .doc(id)
+        .delete()
+        .catch(() => void undeleted++)
+    }
+  }
+  expect(undeleted, 'the fixtures are deleted on the server').toBe(0)
+  expect(pageErrors, 'no pageerror during window focus restore checks').toEqual([])
+})
+
 test('searching filters items and puts the tag in the url; escape and shift+backspace clear', async ({ page }) => {
   await loadAdmin(page)
   await focusMindbox(page)
