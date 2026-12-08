@@ -66,10 +66,14 @@ const NOTIFY_SW_SECRET = secretFor(NOTIFY_SW_USER, PHRASE)
 // the bin-buttons, j/k row shortcuts, select-next, touch corner-size, and selected-row-border rows' account
 const BIN_USER: TestUser = { uid: 'tasks_bin_e2e', displayName: 'Tasks Bin Buttons', email: 'tasks_bin@e2e.test' }
 const BIN_SECRET = secretFor(BIN_USER, PHRASE)
+// the empty-list clear-and-scroll row's own account: #todoer installed from mind.items
+const EMPTY_LIST_USER: TestUser = { uid: 'tasks_empty_list_e2e', displayName: 'Tasks Empty List', email: 'tasks_empty_list@e2e.test' }
 // the shortcuts-menu row's own account: #todoer + #shortcuts installed from mind.items
 const SHORTCUTS_USER: TestUser = { uid: 'tasks_shortcuts_e2e', displayName: 'Tasks Shortcuts', email: 'tasks_shortcuts@e2e.test' }
 // the two-windows linked-selection row's account
 const WINDOW_USER: TestUser = { uid: 'tasks_window_e2e', displayName: 'Tasks Window', email: 'tasks_window@e2e.test' }
+// the two-windows linked empty-list clear row's account
+const LINKED_EMPTY_USER: TestUser = { uid: 'tasks_linked_empty_e2e', displayName: 'Tasks Linked Empty', email: 'tasks_linked_empty@e2e.test' }
 // the three-windows linked-selection row's account
 const THREE_WINDOW_USER: TestUser = { uid: 'tasks_three_window_e2e', displayName: 'Tasks Three Window', email: 'tasks_three_window@e2e.test' }
 // the Shift+click across windows row's account
@@ -7394,6 +7398,202 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
   }
 })
 
+// EMPTY LIST AUTO-ADVANCE: when `d` takes the sole row out of a list, MindBox clears and the page
+// scrolls to the header top (pushing a finalized empty-query history entry so Back returns to the
+// completed item and its scroll position); with two rows the first `d` advances and the second clears.
+test('completing the last row by key clears MindBox and scrolls to the top; with two rows the first advances and the second clears', async ({ browser }) => {
+  const db = firestore()
+  const stale = await db.collection('items').where('user', '==', EMPTY_LIST_USER.uid).get()
+  for (const doc of stale.docs) await doc.ref.delete()
+  await db.collection('users').doc(EMPTY_LIST_USER.uid).delete()
+
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: false })
+  const page = await context.newPage()
+  const errors: string[] = []
+  const createdIds = new Set<string>()
+  let undeleted = 0
+  page.on('dialog', dialog => void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss()))
+  page.on('console', msg => void (msg.type() == 'error' && !/ERR_NAME_NOT_RESOLVED|#template\/example/.test(msg.text()) && errors.push(msg.text())))
+  page.on('pageerror', err => void errors.push(`pageerror: ${err.message}`))
+
+  const recordSavedIds = async () => {
+    const ids = await page.evaluate(() =>
+      ((window as any).__items as any[]).map(i => i.savedId).filter(Boolean) as string[],
+    )
+    for (const id of ids) createdIds.add(id)
+  }
+  const saved = async () => {
+    await expect
+      .poll(
+        () => page.evaluate(() => window.__items.every((item: any) => item.savedId && !item.saving && !item.saveTask && !item.unackedWrites?.length)),
+        { message: 'all items saved and settled', timeout: 60_000 },
+      )
+      .toBe(true)
+    await recordSavedIds()
+  }
+  const mainRowNames = () =>
+    page.evaluate(() => {
+      const main = [...document.querySelectorAll('.todoer-widget')].find(
+        (w: any) => !w.closest('#cache-div, .column.hidden, .super-container.hidden') && !w._snoozed && !w._delegated,
+      )
+      return [...(main?.querySelectorAll('.list > .list-item-container[data-id]') ?? [])].map(
+        r => window._item(r.getAttribute('data-id')!, true)?.name ?? null,
+      )
+    })
+  const rowLocator = (label: string) =>
+    page.locator('.todoer-widget').first().locator('.list > .list-item-container', { hasText: label }).locator('.list-item')
+  const tallBody = (prefix: string) => Array.from({ length: 40 }, (_, i) => `${prefix} line ${i + 1}`).join('\n')
+  const scrollDown = async (headerTop: number, label: string) => {
+    const want = headerTop + 400
+    await expect
+      .poll(() => page.evaluate(() => document.body.scrollHeight - document.body.clientHeight), {
+        message: `${label}: page tall enough to scroll past header`,
+        timeout: 10_000,
+      })
+      .toBeGreaterThanOrEqual(want)
+    await page.evaluate(() => (window as any)._update_dom?.())
+    await expect
+      .poll(
+        async () => {
+          const now = await top(page)
+          if (Math.abs(now - want) <= 2) return 'there'
+          await page.evaluate(y => document.body.scrollTo(0, y), want)
+          return `at ${now}, not ${want}`
+        },
+        { message: `${label}: scrolled below header`, timeout: 10_000 },
+      )
+      .toBe('there')
+    await recorded(page)
+    await at(page, async () => want, `${label}: stayed below header`)
+  }
+  const itemSavedText = (label: string) =>
+    page.evaluate(name => ((window as any).__items as any[]).find(i => i.labelText == name)?.savedText ?? '', label)
+
+  try {
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+    await page.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(page, EMPTY_LIST_USER)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+    expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+    await saved()
+    await page.reload()
+    await loaded(page)
+    errors.length = 0
+
+    await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => page.locator('.todoer-widget').count(), { message: 'both todoer widgets mounted', timeout: 30_000 }).toBe(2)
+    await expect(page.locator('.todoer-widget').first(), 'main todoer widget visible').toBeVisible({ timeout: 10_000 })
+
+    await page.evaluate(() => void window._create('#done completed items'))
+    // tall non-todo fillers keep the document scrollable past headerTop even after MindBox clears
+    for (const label of ['#el_pad1', '#el_pad2', '#el_pad3']) {
+      await page.evaluate(t => void window._create(t), `${label}\n${tallBody(label)}`)
+    }
+    await page.evaluate(t => void window._create(t), `#el_solo\n#todo solo item\n${tallBody('solo')}`)
+    await saved()
+
+    const headerTop = await header(page)
+    await expect.poll(mainRowNames, { message: 'main list holds only #el_solo', timeout: 10_000 }).toEqual(['#el_solo'])
+    await expect(rowLocator('#el_solo'), '#el_solo row visible').toBeVisible({ timeout: 10_000 })
+    await rowLocator('#el_solo').click()
+    await expect(mindbox(page), 'MindBox shows #el_solo').toHaveValue('#el_solo', { timeout: 10_000 })
+    await expect(page.locator('.container.target'), '#el_solo target visible').toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('.todoer-bin-buttons button.done'), 'done button visible for #el_solo').toBeVisible({ timeout: 10_000 })
+    await scrollDown(headerTop, 'before solo done')
+    const soloScroll = await top(page)
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await page.keyboard.press('d')
+
+    await expect.poll(() => itemSavedText('#el_solo'), { message: '#el_solo marked #done', timeout: 15_000 }).toContain('#done')
+    await expect.poll(mainRowNames, { message: 'main list emptied after solo done', timeout: 10_000 }).toEqual([])
+    await expect.poll(() => page.evaluate(() => !(window as any)._todoer_bin_busy), { message: 'solo press settled', timeout: 10_000 }).toBe(true)
+    await expect(mindbox(page), 'MindBox cleared after completing sole row').toHaveValue('', { timeout: 10_000 })
+    await at(page, () => header(page), 'page scrolled to header top after completing sole row')
+    await recorded(page)
+    expect(
+      await page.evaluate(() => document.body.scrollHeight - document.body.clientHeight),
+      'document remains scrollable past header after clearing (not browser clamping)',
+    ).toBeGreaterThanOrEqual(headerTop + 400)
+    const clearedEntry = await page.evaluate(() => {
+      const h = (window as any)._history
+      const idx = (window as any)._history_index
+      return { text: h[idx]?.editorText, final: h[idx]?.final, scroll: h[idx]?.scrollPosition }
+    })
+    expect([clearedEntry.text, clearedEntry.final], 'cleared view is a finalized empty-query history entry').toEqual(['', true])
+    expect(Math.abs(clearedEntry.scroll - headerTop), 'cleared entry recorded header top').toBeLessThanOrEqual(2)
+
+    // Back returns to the completed item's entry and its saved scroll position
+    await page.goBack()
+    await expect(mindbox(page), 'Back restores #el_solo query').toHaveValue('#el_solo', { timeout: 10_000 })
+    await at(page, async () => soloScroll, 'Back restores pre-clear scroll position')
+    await page.goForward()
+    await expect(mindbox(page), 'Forward returns to cleared MindBox').toHaveValue('', { timeout: 10_000 })
+    await at(page, () => header(page), 'Forward restores header top')
+
+    // two-row list: first `d` advances to the second row without clearing; second `d` clears and scrolls to top
+    await page.evaluate(t => void window._create(t), `#el_first\n#todo first pair item\n${tallBody('first')}`)
+    await page.evaluate(t => void window._create(t), `#el_second\n#todo second pair item\n${tallBody('second')}`)
+    await saved()
+
+    await expect.poll(() => mainRowNames().then(r => r.length), { message: 'main list holds two rows', timeout: 10_000 }).toBe(2)
+    const [first, second] = (await mainRowNames()) as [string, string]
+    await expect(rowLocator(first), `${first} row visible`).toBeVisible({ timeout: 10_000 })
+    await expect(rowLocator(second), `${second} row visible`).toBeVisible({ timeout: 10_000 })
+    await rowLocator(first).click()
+    await expect(mindbox(page), `MindBox shows ${first}`).toHaveValue(first, { timeout: 10_000 })
+    await expect(page.locator('.container.target'), `${first} target visible`).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('.todoer-bin-buttons button.done'), `done button visible for ${first}`).toBeVisible({ timeout: 10_000 })
+    await scrollDown(headerTop, 'before first pair done')
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await page.keyboard.press('d')
+
+    await expect.poll(() => itemSavedText(first), { message: `${first} marked #done`, timeout: 15_000 }).toContain('#done')
+    await expect.poll(mainRowNames, { message: `only ${second} remains`, timeout: 10_000 }).toEqual([second])
+    await expect(mindbox(page), `first press advances MindBox to ${second}`).toHaveValue(second, { timeout: 10_000 })
+    await expect(page.locator('.container.target'), `${second} target visible`).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('.todoer-bin-buttons button.done'), `done button visible for ${second}`).toBeVisible({ timeout: 10_000 })
+
+    await scrollDown(headerTop, 'before second pair done')
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await page.keyboard.press('d')
+
+    await expect.poll(() => itemSavedText(second), { message: `${second} marked #done`, timeout: 15_000 }).toContain('#done')
+    await expect.poll(mainRowNames, { message: 'main list emptied after second done', timeout: 10_000 }).toEqual([])
+    await expect.poll(() => page.evaluate(() => !(window as any)._todoer_bin_busy), { message: 'second press settled', timeout: 10_000 }).toBe(true)
+    await expect(mindbox(page), 'MindBox cleared after completing second row').toHaveValue('', { timeout: 10_000 })
+    await at(page, () => header(page), 'page scrolled to header top after completing second row')
+    await saved()
+  } finally {
+    const left = await page
+      .evaluate(() => {
+        const all = ((window as any).__items as any[]) ?? []
+        const ids = all.map(i => i.savedId).filter(Boolean) as string[]
+        const ordered = [...all].sort((a, b) => (a.labelText == '#done' ? 1 : 0) - (b.labelText == '#done' ? 1 : 0))
+        for (const id of ordered.map(i => i.id)) window._item(id, true)?.delete(false)
+        return ids
+      })
+      .catch(() => [] as string[])
+    for (const id of left) createdIds.add(id)
+    for (const id of createdIds) {
+      await firestore()
+        .collection('items')
+        .doc(id)
+        .delete()
+        .catch(() => void undeleted++)
+    }
+    await firestore()
+      .collection('users')
+      .doc(EMPTY_LIST_USER.uid)
+      .delete()
+      .catch(() => void undeleted++)
+    await context.close()
+  }
+  expect(undeleted, 'known item docs and user doc deleted on the server').toBe(0)
+  expect(errors, 'no console errors or pageerrors on empty-list row').toEqual([])
+})
+
 // SHORTCUTS MENU (#shortcuts + #todoer): self-contained account verifying plain `?` in the window
 // (no row, todo first row, reply row with bell), all five tab buttons (keeping the dialog open),
 // box & item editor typing vs modifier-open and caret restoration on `?` and Escape, yielding to
@@ -9551,6 +9751,301 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
   } finally {
     await context.close()
   }
+})
+
+// Two linked windows, empty list: completing the sole row by `d` in the list page clears and
+// scrolls the viewer page to its header top (pushing a finalized history entry via channel carry,
+// without `scroll_to_target: target missing!` warnings) while the list page keeps `#todo` and its
+// scroll position and drops its cyan mark.
+test('linked windows: completing the last row by key in the list page clears and scrolls the viewer while the list keeps its query and place', async ({ browser }) => {
+  const db = firestore()
+  const stale = await db.collection('items').where('user', '==', LINKED_EMPTY_USER.uid).get()
+  for (const doc of stale.docs) await doc.ref.delete()
+  await db.collection('users').doc(LINKED_EMPTY_USER.uid).delete()
+
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1, hasTouch: false })
+  const errors: string[] = []
+  const warningsB: string[] = []
+  const dialogs: string[] = []
+  const createdIds = new Set<string>()
+  let undeleted = 0
+  const watch = (page: Page, tag: string) => {
+    page.on('dialog', dialog => {
+      if (dialog.type() != 'beforeunload') dialogs.push(`${tag} ${dialog.type()}: ${dialog.message()}`)
+      void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss())
+    })
+    page.on('console', msg => {
+      if (msg.type() == 'error' && !/ERR_NAME_NOT_RESOLVED|#template\/example/.test(msg.text())) errors.push(`${tag}: ${msg.text()}`)
+      if (tag == 'B' && msg.type() == 'warning' && msg.text().includes('scroll_to_target')) warningsB.push(msg.text())
+    })
+    page.on('pageerror', err => void errors.push(`${tag} pageerror: ${err.message}`))
+  }
+  const recordSavedIds = async (page: Page) => {
+    const ids = await page.evaluate(() =>
+      ((window as any).__items as any[]).map(i => i.savedId).filter(Boolean) as string[],
+    )
+    for (const id of ids) createdIds.add(id)
+  }
+  const saved = async (page: Page) => {
+    await expect
+      .poll(
+        () => page.evaluate(() => window.__items.every((item: any) => item.savedId && !item.saving && !item.saveTask && !item.unackedWrites?.length)),
+        { message: 'all items saved and settled', timeout: 60_000 },
+      )
+      .toBe(true)
+    await recordSavedIds(page)
+  }
+  const peers = (page: Page) => page.evaluate(() => (window as any)._todoer_windows?.peers?.size ?? -1)
+  const mainRowNames = (page: Page) =>
+    page.evaluate(() => {
+      const main = [...document.querySelectorAll('.todoer-widget')].find(
+        (w: any) => !w.closest('#cache-div, .column.hidden, .super-container.hidden') && !w._snoozed && !w._delegated,
+      )
+      return [...(main?.querySelectorAll('.list > .list-item-container[data-id]') ?? [])].map(
+        r => window._item(r.getAttribute('data-id')!, true)?.name ?? null,
+      )
+    })
+  const rowLocator = (page: Page, label: string) =>
+    page.locator('.todoer-widget').first().locator('.list > .list-item-container', { hasText: label }).locator('.list-item')
+  const tallBody = (prefix: string) => Array.from({ length: 45 }, (_, i) => `${prefix} line ${i + 1}`).join('\n')
+  const scrollDown = async (page: Page, headerTop: number, offset: number, label: string) => {
+    const want = headerTop + offset
+    await expect
+      .poll(() => page.evaluate(() => document.body.scrollHeight - document.body.clientHeight), {
+        message: `${label}: page tall enough to scroll past header`,
+        timeout: 10_000,
+      })
+      .toBeGreaterThanOrEqual(want)
+    await page.evaluate(() => (window as any)._update_dom?.())
+    await expect
+      .poll(
+        async () => {
+          const now = await top(page)
+          if (Math.abs(now - want) <= 2) return 'there'
+          await page.evaluate(y => document.body.scrollTo(0, y), want)
+          return `at ${now}, not ${want}`
+        },
+        { message: `${label}: scrolled below header`, timeout: 10_000 },
+      )
+      .toBe('there')
+    await recorded(page)
+    await at(page, async () => want, `${label}: stayed below header`)
+  }
+  const itemSavedText = (page: Page, label: string) =>
+    page.evaluate(name => ((window as any).__items as any[]).find(i => i.labelText == name)?.savedText ?? '', label)
+
+  const a = await context.newPage()
+  let bPage: Page | null = null
+  watch(a, 'A')
+  try {
+    expect(await interceptMindItems(a), 'mind.items local checkout on A').toBe(true)
+    await a.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(a, LINKED_EMPTY_USER)
+    await enterPhrase(a, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(a, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(a)
+    expect(await install(a, 'todoer'), '/_install todoer').toBeNull()
+    await saved(a)
+    await a.reload()
+    await loaded(a)
+
+    // tall pinned non-todo fillers keep both `#todo` (list) and `''` (viewer) scrollable past headerTop
+    for (const label of ['#lke_pad1', '#lke_pad2']) {
+      await a.evaluate(t => void window._create(t), `${label} #_pin\n${tallBody(label)}`)
+    }
+    await a.evaluate(() => void window._create('#done completed items'))
+    await a.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => a.locator('.todoer-widget').count(), { message: 'both todoer widgets mounted on A', timeout: 30_000 }).toBe(2)
+    await a.evaluate(t => void window._create(t), `#lke_solo\n#todo linked solo item\n${tallBody('solo')}`)
+    await saved(a)
+    await expect.poll(() => mainRowNames(a), { message: 'A lists only #lke_solo', timeout: 10_000 }).toEqual(['#lke_solo'])
+
+    const baseUrl = a.url().replace(/[?#].*$/, '')
+    const b = (bPage = await context.newPage())
+    watch(b, 'B')
+    expect(await interceptMindItems(b), 'mind.items local checkout on B').toBe(true)
+    await b.goto(baseUrl)
+    await loaded(b)
+    await expect.poll(() => mainRowNames(b), { message: 'B lists only #lke_solo', timeout: 30_000 }).toEqual(['#lke_solo'])
+    await expect.poll(async () => [await peers(a), await peers(b)], { message: 'A and B discover each other', timeout: 15_000 }).toEqual([1, 1])
+    errors.length = 0
+    warningsB.length = 0
+
+    // A is the list window (`#todo`), link on via `w`, click row in A to open `#lke_solo` in viewer B
+    await userSet(a, '#todo')
+    await expect(mindbox(a), 'A holds #todo list query').toHaveValue('#todo', { timeout: 10_000 })
+    await a.bringToFront()
+    await a.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await a.keyboard.press('w')
+    await expect.poll(() => a.evaluate(() => !!sessionStorage.getItem('mindpage_todoer_send')), { message: 'link enabled on A', timeout: 5_000 }).toBe(true)
+
+    await expect(rowLocator(a, '#lke_solo'), '#lke_solo row visible on A').toBeVisible({ timeout: 10_000 })
+    await rowLocator(a, '#lke_solo').click()
+    await expect(mindbox(b), 'viewer B opens #lke_solo').toHaveValue('#lke_solo', { timeout: 10_000 })
+    await expect(b.locator('.container.target'), '#lke_solo target visible on B').toBeVisible({ timeout: 10_000 })
+    await expect(mindbox(a), 'list A keeps #todo after row click').toHaveValue('#todo', { timeout: 5_000 })
+    await expect(a.locator('.todoer-widget .list-item-container.selected.other'), 'A marks #lke_solo cyan').toHaveCount(1, { timeout: 10_000 })
+    await expect(a.locator('.todoer-bin-buttons button.done'), 'done button visible on A').toBeVisible({ timeout: 10_000 })
+
+    // scroll both pages below their header tops so neither is at top before `d`
+    const headerTopB = await header(b)
+    await scrollDown(b, headerTopB, 350, 'viewer B before done')
+    const viewerScroll = await top(b)
+
+    await a.bringToFront()
+    const headerTopA = await header(a)
+    await scrollDown(a, headerTopA, 200, 'list A before done')
+    const listScroll = await top(a)
+
+    await a.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await a.keyboard.press('d')
+
+    await expect.poll(() => itemSavedText(a, '#lke_solo'), { message: '#lke_solo marked #done on A', timeout: 15_000 }).toContain('#done')
+    await expect.poll(() => itemSavedText(b, '#lke_solo'), { message: '#lke_solo marked #done on B', timeout: 15_000 }).toContain('#done')
+    await expect.poll(() => mainRowNames(a), { message: 'A main list emptied', timeout: 10_000 }).toEqual([])
+    await expect.poll(() => a.evaluate(() => !(window as any)._todoer_bin_busy), { message: 'done press settled on A', timeout: 10_000 }).toBe(true)
+
+    // viewer B is cleared and scrolled to its header top (without browser clamping)
+    await expect(mindbox(b), 'viewer B MindBox cleared').toHaveValue('', { timeout: 10_000 })
+    await at(b, () => header(b), 'viewer B scrolled to header top')
+    await recorded(b)
+    expect(
+      await b.evaluate(() => document.body.scrollHeight - document.body.clientHeight),
+      'viewer B remains scrollable past header after clear',
+    ).toBeGreaterThanOrEqual(headerTopB + 350)
+    const clearedEntryB = await b.evaluate(() => {
+      const h = (window as any)._history
+      const idx = (window as any)._history_index
+      return { text: h[idx]?.editorText, final: h[idx]?.final, scroll: h[idx]?.scrollPosition }
+    })
+    expect([clearedEntryB.text, clearedEntryB.final], 'viewer B pushed finalized empty-query history entry').toEqual(['', true])
+    expect(Math.abs(clearedEntryB.scroll - headerTopB), 'viewer B cleared entry recorded header top').toBeLessThanOrEqual(2)
+
+    // list A keeps `#todo`, keeps its scroll place, drops its cyan mark and item bin buttons
+    await expect(mindbox(a), 'list A keeps #todo').toHaveValue('#todo')
+    expect(
+      await a.evaluate(() => document.body.scrollHeight - document.body.clientHeight),
+      'list A remains scrollable past saved scroll position',
+    ).toBeGreaterThanOrEqual(listScroll)
+    await at(a, async () => listScroll, 'list A stayed at its scroll position')
+    await expect(a.locator('.todoer-widget').first(), 'list A main widget still visible').toBeVisible()
+    await expect(a.locator('.todoer-widget .list-item-container.selected'), 'list A dropped cyan mark').toHaveCount(0)
+    await expect.poll(() => a.evaluate(() => (window as any)._todoer_windows?.shown ?? null), { message: 'list A cleared windows.shown', timeout: 5_000 }).toBeNull()
+    await expect(a.locator('.todoer-bin-buttons button.done'), 'list A dropped done button').toHaveCount(0)
+
+    // Back in viewer B returns to `#lke_solo` and its pre-clear scroll position (carried channel input)
+    await b.bringToFront()
+    await b.goBack()
+    await expect(mindbox(b), 'Back in viewer B restores #lke_solo').toHaveValue('#lke_solo', { timeout: 10_000 })
+    await at(b, async () => viewerScroll, 'Back in viewer B restores pre-clear scroll position')
+
+    // Viewer-side press: create a hidden-tagged `#_todo` result (`#lke_mover`, matched by `#todo`
+    // search without entering the todoer widget) ranked below a fresh sole todo `#lke_solo2`.
+    // Completing `#lke_solo2` from viewer B must clear B and keep scrolled passive list A steady
+    // even as `#lke_mover` moves up above A's viewport.
+    await a.evaluate(t => void window._create(t), `#lke_pad3\n#_todo bottom filler\n${tallBody('pad3')}\n${tallBody('pad3b')}`)
+    await saved(a)
+    await a.evaluate(t => void window._create(t), `#lke_mover\n#_todo mover result\n${tallBody('mover')}`)
+    await saved(a)
+    await a.evaluate(t => void window._create(t), `#lke_solo2\n#todo linked viewer solo item\n${tallBody('solo2')}`)
+    await saved(a)
+    await expect.poll(() => mainRowNames(a), { message: 'A lists only #lke_solo2', timeout: 10_000 }).toEqual(['#lke_solo2'])
+    await expect.poll(() => mainRowNames(b), { message: 'B lists only #lke_solo2', timeout: 15_000 }).toEqual(['#lke_solo2'])
+    await a.bringToFront()
+    await expect(rowLocator(a, '#lke_solo2'), '#lke_solo2 row visible on A').toBeVisible({ timeout: 10_000 })
+    await rowLocator(a, '#lke_solo2').click()
+    await expect(mindbox(b), 'viewer B opens #lke_solo2').toHaveValue('#lke_solo2', { timeout: 10_000 })
+    await expect(b.locator('.container.target'), '#lke_solo2 target visible on B').toBeVisible({ timeout: 10_000 })
+    await expect(mindbox(a), 'list A keeps #todo before viewer press').toHaveValue('#todo', { timeout: 5_000 })
+    await expect(a.locator('.todoer-widget .list-item-container.selected.other'), 'A marks #lke_solo2 cyan').toHaveCount(1, { timeout: 10_000 })
+
+    const resultTopOnA = (label: string) =>
+      a.evaluate(name => {
+        const it = ((window as any).__items as any[]).find(i => i.labelText == name)
+        const el = it ? (document.querySelector('#super-container-' + it.id) as HTMLElement | null) : null
+        return el && !el.closest('#cache-div, .column.hidden') && !el.classList.contains('hidden') ? el.offsetTop : -1
+      }, label)
+    await expect.poll(() => resultTopOnA('#lke_solo2'), { message: '#lke_solo2 rendered in A #todo results', timeout: 10_000 }).toBeGreaterThanOrEqual(0)
+    await expect.poll(() => resultTopOnA('#lke_mover'), { message: '#lke_mover rendered in A #todo results', timeout: 10_000 }).toBeGreaterThanOrEqual(0)
+    const solo2TopBefore = await resultTopOnA('#lke_solo2')
+    const moverTopBefore = await resultTopOnA('#lke_mover')
+    expect(moverTopBefore, '#lke_mover starts below #lke_solo2 on A').toBeGreaterThan(solo2TopBefore)
+
+    // Scroll A just above #lke_mover's initial top so #lke_mover jumps well above A's viewport when #lke_solo2 leaves `#todo`
+    const targetOffsetA = Math.max(300, moverTopBefore - headerTopA - 150)
+    await scrollDown(a, headerTopA, targetOffsetA, 'passive list A before viewer done')
+    const listScroll2 = await top(a)
+    expect(listScroll2, 'list A scrolled past #lke_solo2 slot').toBeGreaterThan(solo2TopBefore)
+
+    await b.bringToFront()
+    await scrollDown(b, headerTopB, 350, 'viewer B before viewer done')
+    await b.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await b.keyboard.press('d')
+
+    await expect.poll(() => itemSavedText(b, '#lke_solo2'), { message: '#lke_solo2 marked #done on B', timeout: 15_000 }).toContain('#done')
+    await expect.poll(() => itemSavedText(a, '#lke_solo2'), { message: '#lke_solo2 marked #done on A', timeout: 15_000 }).toContain('#done')
+    await expect.poll(() => mainRowNames(b), { message: 'B main list emptied after viewer press', timeout: 10_000 }).toEqual([])
+    await expect.poll(() => mainRowNames(a), { message: 'A main list emptied after viewer press', timeout: 10_000 }).toEqual([])
+    await expect.poll(() => b.evaluate(() => !(window as any)._todoer_bin_busy), { message: 'viewer done press settled on B', timeout: 10_000 }).toBe(true)
+
+    await expect(mindbox(b), 'viewer B cleared after viewer press').toHaveValue('', { timeout: 10_000 })
+    await at(b, () => header(b), 'viewer B scrolled to header top after viewer press')
+
+    // Confirm #lke_mover stayed visible and moved above both its initial top and list A's viewport in one reading
+    const moverLimit = Math.min(moverTopBefore, listScroll2)
+    await expect
+      .poll(
+        async () => {
+          const y = await resultTopOnA('#lke_mover')
+          return y >= 0 && y < moverLimit ? 'moved' : `top=${y}, want 0 <= top < ${moverLimit}`
+        },
+        { message: '#lke_mover visible and moved above both initial top and list A viewport', timeout: 10_000 },
+      )
+      .toBe('moved')
+    await a.evaluate(() => (window as any)._update_dom?.())
+    await expect
+      .poll(() => a.evaluate(() => !(window as any)._todoer_windows?.hold), { message: 'list A scroll hold settled', timeout: 10_000 })
+      .toBe(true)
+    await expect(mindbox(a), 'passive list A keeps #todo after viewer press').toHaveValue('#todo')
+    expect(
+      await a.evaluate(() => document.body.scrollHeight - document.body.clientHeight),
+      'passive list A remains scrollable past saved scroll position',
+    ).toBeGreaterThanOrEqual(listScroll2)
+    await at(a, async () => listScroll2, 'passive list A stayed at its scroll position through remote re-rank')
+    await expect(a.locator('.todoer-widget .list-item-container.selected'), 'passive list A dropped cyan mark').toHaveCount(0)
+    await expect.poll(() => a.evaluate(() => (window as any)._todoer_windows?.shown ?? null), { message: 'passive list A cleared windows.shown', timeout: 5_000 }).toBeNull()
+    await expect(a.locator('.todoer-bin-buttons button.done'), 'passive list A dropped done button').toHaveCount(0)
+    await saved(a)
+  } finally {
+    await bPage?.close().catch(() => {})
+    const left = await a
+      .evaluate(() => {
+        const all = ((window as any).__items as any[]) ?? []
+        const ids = all.map(i => i.savedId).filter(Boolean) as string[]
+        const ordered = [...all].sort((x, y) => (x.labelText == '#done' ? 1 : 0) - (y.labelText == '#done' ? 1 : 0))
+        for (const id of ordered.map(i => i.id)) window._item(id, true)?.delete(false)
+        return ids
+      })
+      .catch(() => [] as string[])
+    for (const id of left) createdIds.add(id)
+    for (const id of createdIds) {
+      await firestore()
+        .collection('items')
+        .doc(id)
+        .delete()
+        .catch(() => void undeleted++)
+    }
+    await firestore()
+      .collection('users')
+      .doc(LINKED_EMPTY_USER.uid)
+      .delete()
+      .catch(() => void undeleted++)
+    await context.close()
+  }
+  expect(undeleted, 'known item docs and user doc deleted on the server').toBe(0)
+  expect(warningsB, 'no scroll_to_target warnings on viewer B').toEqual([])
+  expect(dialogs, 'no unexpected dialogs on linked empty-list row').toEqual([])
+  expect(errors, 'no console errors or pageerrors on linked empty-list row').toEqual([])
 })
 
 // Three windows share one link: cyan row appears in every window without an item, a row selected
