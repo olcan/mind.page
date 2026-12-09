@@ -7657,13 +7657,26 @@ test('voice button click starts window._voice with decoded canonical section ren
   await db.collection('users').doc(VOICE_USER.uid).delete()
 
   const phrase = 'Ready for the owner to review the canary patch.'
-  const replyBody = [
+  const sharedPhrase = 'Check the shared canary summary.'
+  const requestPhrase = 'Focus on the timing regression in the request.'
+  const treeBody = [
     phrase,
+    sharedPhrase,
     '<img src=x onerror="alert(1)">',
     '<script>alert(2)</script>',
     '<<alert(3)>>',
     'Quoted closer: <!--/inert-->',
   ].join('\n')
+  const treeSection = `agent\n${treeBody}`
+  const requestBody = [
+    requestPhrase,
+    sharedPhrase,
+    '<img src=x onerror="alert(1)">',
+    '<script>alert(2)</script>',
+    '<<alert(3)>>',
+    'Quoted request closer: <!--/inert-->',
+  ].join('\n')
+  const requestSection = `request\n${requestBody}`
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: false })
   const page = await context.newPage()
   let page2: Page | null = null
@@ -7743,9 +7756,11 @@ test('voice button click starts window._voice with decoded canonical section ren
     await expect.poll(() => page.locator('.todoer-widget').count(), { message: 'todoer widgets mounted', timeout: 30_000 }).toBe(2)
     await expect(page.locator('.todoer-widget').first(), 'main todoer widget visible').toBeVisible({ timeout: 10_000 })
 
-    const encoded = encodeInert(replyBody)
-    expect(encoded, 'writer escapes quoted closer on the wire').toContain('<!--\\/inert-->')
-    const itemText = `#vo_item\n#todo voice check\n${encoded}`
+    const encodedTree = encodeInert(treeSection)
+    const encodedRequest = encodeInert(requestSection)
+    expect(encodedTree, 'writer escapes quoted closer in tree on the wire').toContain('<!--\\/inert-->')
+    expect(encodedRequest, 'writer escapes quoted closer in request on the wire').toContain('<!--\\/inert-->')
+    const itemText = `#vo_item\n#todo voice check\n${encodedTree}\n${encodedRequest}`
     await page.evaluate(t => void window._create(t), itemText)
     await saved()
     const voSavedId = await savedId(page, '#vo_item')
@@ -7757,10 +7772,15 @@ test('voice button click starts window._voice with decoded canonical section ren
     await row.locator('mark').first().click()
     await expect(mindbox(page), 'MindBox shows #vo_item').toHaveValue('#vo_item', { timeout: 10_000 })
     await expect(page.locator('.container.target'), '#vo_item target visible').toBeVisible({ timeout: 10_000 })
-    const vaultResult = page.locator('.container.target .vault-result')
-    await expect(vaultResult, 'rendered canonical .vault-result visible').toBeVisible({ timeout: 10_000 })
-    await expect(vaultResult, '.vault-result shows the distinctive reply phrase').toContainText(phrase)
-    await expect(vaultResult, '.vault-result is not the invalid-inert-region placeholder').not.toContainText(/invalid inert region/i)
+    const inertBlocks = page.locator('.container.target .inert-block')
+    await expect(inertBlocks, 'tree and request drawn in one .inert-block').toHaveCount(1, { timeout: 10_000 })
+    const vaultResults = inertBlocks.locator('.vault-result')
+    await expect(vaultResults, 'one .inert-block holds two .vault-result frames').toHaveCount(2, { timeout: 10_000 })
+    await expect(vaultResults.first(), 'tree .vault-result shows the distinctive tree phrase').toContainText(phrase)
+    await expect(vaultResults.first(), 'tree .vault-result shows the shared phrase').toContainText(sharedPhrase)
+    await expect(vaultResults.last(), 'request .vault-result shows the distinctive request phrase').toContainText(requestPhrase)
+    await expect(vaultResults.last(), 'request .vault-result shows the shared phrase').toContainText(sharedPhrase)
+    await expect(inertBlocks, '.inert-block is not the invalid-inert-region placeholder').not.toContainText(/invalid inert region/i)
 
     const voiceBtn = page.locator('.key-buttons-guests > button[data-guest="voice"]')
     await expect(voiceBtn, 'voice button visible in key_buttons strip').toBeVisible({ timeout: 10_000 })
@@ -7789,18 +7809,26 @@ test('voice button click starts window._voice with decoded canonical section ren
     const callInfo = await page.evaluate(() => {
       const c = (window as any).__voiceCalls[0]
       const it = window._item('#vo_item', true) as any
+      const frames = c.element ? [...c.element.querySelectorAll('.vault-result')] : []
+      const lastFrame = frames.length ? frames[frames.length - 1] : null
       return {
         keys: Object.keys(c).sort(),
         item: c.item,
         expectedItem: { id: it.id, saved_id: it.saved_id, label: it.label, name: it.name },
         text: c.text,
         sections: c.sections,
+        asked: c.asked,
         own: c.own,
         contextIsArray: Array.isArray(c.context),
         context: c.context,
         prompt: typeof c.prompt == 'string' ? c.prompt : null,
         elementConnected: !!c.element && c.element.isConnected === true,
         elementIsTarget: c.element === it.elem,
+        sectionConnected: !!c.section && c.section.isConnected === true,
+        sectionInElement: !!c.element && !!c.section && c.element.contains(c.section),
+        sectionText: c.section?.textContent ?? null,
+        sectionIsFirstFrame: frames.length === 2 && c.section === frames[0],
+        sectionIsNotLastFrame: !!c.section && !!lastFrame && c.section !== lastFrame,
         isAbortSignal: c.signal instanceof AbortSignal,
         aborted: c.signal?.aborted ?? null,
       }
@@ -7809,20 +7837,39 @@ test('voice button click starts window._voice with decoded canonical section ren
     expect(callInfo.prompt!, 'voice prompt holds the default template first line').toContain(
       'You are the voice of an agent that works for one person on their notes. Below is what the agent last wrote into one of their notes. Turn it into a short spoken message for that person, as the agent would say it to them in person.',
     )
-    expect(callInfo.prompt!, 'voice prompt holds the decoded section body without wire backslash').toContain(replyBody)
+    const askedAt = callInfo.prompt!.indexOf('What was asked for')
+    const wroteAt = callInfo.prompt!.indexOf('What the agent wrote (turn THIS into speech):')
+    expect(askedAt, 'voice prompt contains "What was asked for"').toBeGreaterThan(-1)
+    expect(wroteAt, 'voice prompt places "What the agent wrote" after "What was asked for"').toBeGreaterThan(askedAt)
+    const askedSlot = callInfo.prompt!.slice(askedAt, wroteAt)
+    expect(askedSlot, 'voice prompt holds request own phrase after "What was asked for"').toContain(requestPhrase)
+    expect(askedSlot, 'voice prompt holds decoded request body without wire backslash').toContain(requestBody)
+    expect(callInfo.prompt!.slice(wroteAt), 'voice prompt holds decoded tree body after "What the agent wrote"').toContain(treeBody)
     expect(callInfo.text, 'decoded text drops writer backslash on quoted closer').not.toContain('<!--\\/inert-->')
-    expect({ ...callInfo, prompt: undefined }, 'voice payload matches item, decoded reply text, own, context array, connected element, and live signal').toEqual({
-      keys: ['background', 'context', 'element', 'item', 'own', 'prompt', 'sections', 'signal', 'text'],
+    expect(callInfo.asked?.[0] ?? '', 'decoded asked drops writer backslash on quoted closer').not.toContain('<!--\\/inert-->')
+    expect(callInfo.sectionText ?? '', 'section frame shows tree distinctive phrase').toContain(phrase)
+    expect(callInfo.sectionText ?? '', 'section frame does not hold request distinctive phrase').not.toContain(requestPhrase)
+    expect(
+      { ...callInfo, prompt: undefined, sectionText: undefined },
+      'voice payload matches 11 members, decoded tree text, asked, sections, own, context, connected element, spoken section frame, and live signal',
+    ).toEqual({
+      keys: ['asked', 'background', 'context', 'element', 'item', 'own', 'prompt', 'section', 'sections', 'signal', 'text'],
       item: callInfo.expectedItem,
       expectedItem: callInfo.expectedItem,
-      text: replyBody,
-      sections: [replyBody],
+      text: treeBody,
+      sections: [treeSection, requestSection],
+      asked: [requestBody],
       own: '#vo_item\n#todo voice check',
       contextIsArray: true,
       context: [],
       prompt: undefined,
       elementConnected: true,
       elementIsTarget: true,
+      sectionConnected: true,
+      sectionInElement: true,
+      sectionText: undefined,
+      sectionIsFirstFrame: true,
+      sectionIsNotLastFrame: true,
       isAbortSignal: true,
       aborted: false,
     })
@@ -7849,8 +7896,81 @@ test('voice button click starts window._voice with decoded canonical section ren
       })
       .toEqual({ title: 'Voice (v)', color: 'rgb(204, 204, 204)' })
 
-    // Settle aborted promise cleanly and assert hostile text rendered no dialog or elements
+    // Settle aborted promise cleanly
     await page.evaluate(() => void (window as any).__voiceSettles[0]?.resolve?.())
+
+    // Plain Escape (held with a repeat) with voice on and no field focused stops voice and keeps #vo_item selected; fresh Escape clears MindBox
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await voiceBtn.click()
+    await expect
+      .poll(() => page.evaluate(() => (window as any).__voiceCalls.length), { message: 'stand-in called second time for Escape check', timeout: 5_000 })
+      .toBe(2)
+    await expect
+      .poll(() => voiceBtn.evaluate(el => ({ title: (el as HTMLButtonElement).title, color: getComputedStyle(el).color })), {
+        message: 'voice button cyan on before Escape',
+        timeout: 5_000,
+      })
+      .toEqual({ title: 'Stop the voice (v)', color: 'rgb(102, 255, 255)' })
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await page.keyboard.down('Escape')
+    try {
+      await expect
+        .poll(() => page.evaluate(() => [(window as any).__voiceCalls.length, (window as any).__voiceCalls[1].signal.aborted]), {
+          message: 'Escape aborts voice without calling _voice again',
+          timeout: 5_000,
+        })
+        .toEqual([2, true])
+      await expect
+        .poll(() => voiceBtn.evaluate(el => ({ title: (el as HTMLButtonElement).title, color: getComputedStyle(el).color })), {
+          message: 'voice button returns to off grey state after Escape',
+          timeout: 5_000,
+        })
+        .toEqual({ title: 'Voice (v)', color: 'rgb(204, 204, 204)' })
+      await expect(mindbox(page), 'first Escape keeps #vo_item in MindBox while stopping voice').toHaveValue('#vo_item')
+      await expect(page.locator('.container.target'), '#vo_item target stays visible after first Escape').toBeVisible()
+      await page.keyboard.down('Escape')
+      await expect(mindbox(page), 'held Escape repeat keeps #vo_item in MindBox').toHaveValue('#vo_item')
+      await expect(page.locator('.container.target'), '#vo_item target stays visible after held Escape repeat').toBeVisible()
+    } finally {
+      await page.keyboard.up('Escape')
+    }
+    await expect(mindbox(page), 'releasing held Escape keeps #vo_item in MindBox').toHaveValue('#vo_item')
+    await expect(page.locator('.container.target'), '#vo_item target stays visible after releasing held Escape').toBeVisible()
+    await page.evaluate(() => void (window as any).__voiceSettles[1]?.resolve?.())
+
+    await page.keyboard.press('Escape')
+    await expect(mindbox(page), 'second Escape clears MindBox once voice is off').toHaveValue('', { timeout: 10_000 })
+
+    // Start voice again on #vo_item, focus MindBox, press Escape: voice stops AND Escape passes through to MindBox editor
+    // (onEditorDone in index.svelte blurs MindBox on Escape and keeps non-command text; a subsequent Escape clears it)
+    await row.locator('mark').first().click()
+    await expect(mindbox(page), 'MindBox shows #vo_item again').toHaveValue('#vo_item', { timeout: 10_000 })
+    await expect(page.locator('.container.target'), '#vo_item target visible again').toBeVisible({ timeout: 10_000 })
+    await expect(voiceBtn, 'voice button visible again').toBeVisible({ timeout: 10_000 })
+    await voiceBtn.click()
+    await expect
+      .poll(() => page.evaluate(() => (window as any).__voiceCalls.length), { message: 'stand-in called third time for focused-MindBox Escape', timeout: 5_000 })
+      .toBe(3)
+    await focusMindbox(page)
+    expect(await page.evaluate(() => (window as any).__voiceCalls[2].signal.aborted), 'voice still active after focusing MindBox').toBe(false)
+    await page.keyboard.press('Escape')
+    await expect
+      .poll(() => page.evaluate(() => [(window as any).__voiceCalls.length, (window as any).__voiceCalls[2].signal.aborted]), {
+        message: 'Escape from focused MindBox aborts voice',
+        timeout: 5_000,
+      })
+      .toEqual([3, true])
+    await expect
+      .poll(() => voiceBtn.evaluate(el => ({ title: (el as HTMLButtonElement).title, color: getComputedStyle(el).color })), {
+        message: 'voice button returns to off grey state after focused-MindBox Escape',
+        timeout: 5_000,
+      })
+      .toEqual({ title: 'Voice (v)', color: 'rgb(204, 204, 204)' })
+    await expect(mindbox(page), 'Escape from focused MindBox passes through to blur it').not.toBeFocused({ timeout: 5_000 })
+    await expect(mindbox(page), 'app keeps non-command #vo_item on Escape inside focused MindBox').toHaveValue('#vo_item')
+    await page.evaluate(() => void (window as any).__voiceSettles[2]?.resolve?.())
+    await page.keyboard.press('Escape')
+    await expect(mindbox(page), 'next Escape after blur clears MindBox').toHaveValue('', { timeout: 10_000 })
     await assertNoHostileDom(page, 'p1')
 
     // Second page without window._voice shows the strip for #vo_item with no voice button
