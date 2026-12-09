@@ -2,8 +2,10 @@ import { chromium, expect, test, type BrowserContext, type Page } from '@playwri
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { resolve } from 'path'
 import { OFFLINE_BROWSER_ARGS } from '../../src/e2e_lanes.js'
+import { encodeInert } from '../../src/inert.js'
 import { asUser, focusMindbox, mindbox, userSet } from './editor_helpers.js'
-import { customToken, firestore, install, interceptMindItems, loadAnonymous, secretFor, signIn, waitForApp, type TestUser } from './helpers.js'
+import { customToken, firestore, install, interceptMindItems, laneProjectId, loadAnonymous, secretFor, signIn, waitForApp, type TestUser } from './helpers.js'
+import { isEmulatorChannel400 } from './lifecycle_helpers.js'
 
 // the task-agents todoer (vault design notes/design/mind_task_agents.md, 2.2-2.4, 6; slice 3):
 // one self-contained personal account with #todoer installed from the local mind.items checkout
@@ -68,6 +70,8 @@ const BIN_USER: TestUser = { uid: 'tasks_bin_e2e', displayName: 'Tasks Bin Butto
 const BIN_SECRET = secretFor(BIN_USER, PHRASE)
 // the empty-list clear-and-scroll row's own account: #todoer installed from mind.items
 const EMPTY_LIST_USER: TestUser = { uid: 'tasks_empty_list_e2e', displayName: 'Tasks Empty List', email: 'tasks_empty_list@e2e.test' }
+// the voice button and v shortcut row's own account: #todoer + #key_buttons installed from mind.items
+const VOICE_USER: TestUser = { uid: 'tasks_voice_e2e', displayName: 'Tasks Voice', email: 'tasks_voice@e2e.test' }
 // the shortcuts-menu row's own account: #todoer + #shortcuts installed from mind.items
 const SHORTCUTS_USER: TestUser = { uid: 'tasks_shortcuts_e2e', displayName: 'Tasks Shortcuts', email: 'tasks_shortcuts@e2e.test' }
 // the two-windows linked-selection row's account
@@ -114,7 +118,7 @@ type Command = { doc: string; wrapper: { name: string; item: Record<string, any>
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, BIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, BIN_USER, VOICE_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
     // (in batches: deleted one by one, the 600 documents that the file leaves took 30 to 120 ms each
     // on a quiet machine, the best part of a minute in all, and this hook has two)
     const docs = (await db.collection('items').where('user', '==', uid).get()).docs
@@ -7303,7 +7307,7 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
     // Maximum 10-button selection on phone (belled saved todo + history + second window peer):
     // 10 buttons (406 px) exceed 390 px and 375 px viewports, so `dnd` drops first while all 9
     // released controls stay whole inside the viewport (368 px); with no row selected, `dnd` returns
-    await page.evaluate(() => void window._create('#bl_phone_max\n#todo max selection phone check'))
+    await page.evaluate(t => void window._create(t), `#bl_phone_max\n#todo max selection phone check\n${encodeInert('Phone voice check.')}`)
     await expect.poll(() => savedId(page, '#bl_phone_max'), { timeout: 30_000 }).toBeTruthy()
     const maxId = (await savedId(page, '#bl_phone_max'))!
     await writeStore(
@@ -7380,6 +7384,57 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
         mkdirSync(shotsDir, { recursive: true })
         await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
         await page.screenshot({ path: resolve(shotsDir, 'dnd3_phone_max.png') })
+      }
+      // With voice enabled (11 buttons = 444 px): voice carries optional: true before dnd, so at 410 px
+      // voice alone drops (keeping dnd, 406 px), and at 390 px / 375 px both voice and dnd drop, keeping
+      // the exact 9 released buttons and 368 px width inside the viewport
+      await page.evaluate(() => {
+        ;(window as any)._voice = () => new Promise(() => {})
+      })
+      await userSet(page, '')
+      await userSet(page, '#bl_phone_max')
+      try {
+        await expect
+          .poll(phoneMaxState, { message: 'at 375 px with voice enabled, drops voice then dnd and keeps released 9 buttons (368 px)', timeout: 15_000 })
+          .toEqual({
+            total: 11,
+            visNames: ['up', 'down', 'bell', 'history', 'agent', 'done', 'snooze', 'cancel', 'window'],
+            hidNames: ['voice', 'dnd'],
+            all32: true,
+            inside: true,
+            nonOverlap: true,
+            floorWidth: 368,
+            innerWidth: 375,
+          })
+        await page.setViewportSize({ width: 390, height: 844 })
+        await expect
+          .poll(phoneMaxState, { message: 'at 390 px with voice enabled, drops voice then dnd and keeps released 9 buttons (368 px)', timeout: 10_000 })
+          .toEqual({
+            total: 11,
+            visNames: ['up', 'down', 'bell', 'history', 'agent', 'done', 'snooze', 'cancel', 'window'],
+            hidNames: ['voice', 'dnd'],
+            all32: true,
+            inside: true,
+            nonOverlap: true,
+            floorWidth: 368,
+            innerWidth: 390,
+          })
+        await page.setViewportSize({ width: 410, height: 844 })
+        await expect
+          .poll(phoneMaxState, { message: 'at 410 px with voice enabled, drops voice before dnd (10 buttons, 406 px)', timeout: 10_000 })
+          .toEqual({
+            total: 11,
+            visNames: ['up', 'down', 'bell', 'history', 'agent', 'done', 'snooze', 'cancel', 'dnd', 'window'],
+            hidNames: ['voice'],
+            all32: true,
+            inside: true,
+            nonOverlap: true,
+            floorWidth: 406,
+            innerWidth: 410,
+          })
+      } finally {
+        await page.evaluate(() => void delete (window as any)._voice)
+        await page.setViewportSize({ width: 375, height: 812 })
       }
       // With no row selected on 375 px phone, strip holds up, down, dnd, window (178 px) and dnd is visible again
       await userSet(page, '')
@@ -7594,6 +7649,259 @@ test('completing the last row by key clears MindBox and scrolls to the top; with
   expect(errors, 'no console errors or pageerrors on empty-list row').toEqual([])
 })
 
+
+test('voice button click starts window._voice with decoded canonical section rendered in .vault-result, v stops it, absent without _voice, hostile text inert', async ({ browser }) => {
+  const db = firestore()
+  const stale = await db.collection('items').where('user', '==', VOICE_USER.uid).get()
+  for (const doc of stale.docs) await doc.ref.delete()
+  await db.collection('users').doc(VOICE_USER.uid).delete()
+
+  const phrase = 'Ready for the owner to review the canary patch.'
+  const replyBody = [
+    phrase,
+    '<img src=x onerror="alert(1)">',
+    '<script>alert(2)</script>',
+    '<<alert(3)>>',
+    'Quoted closer: <!--/inert-->',
+  ].join('\n')
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: false })
+  const page = await context.newPage()
+  let page2: Page | null = null
+  const dialogs: string[] = []
+  const errors: string[] = []
+  const createdIds = new Set<string>()
+  let undeleted = 0
+  const watch = (p: Page, tag: string) => {
+    p.on('dialog', dialog => {
+      if (dialog.type() == 'beforeunload') void dialog.accept()
+      else {
+        dialogs.push(`${tag}: ${dialog.type()}: ${dialog.message()}`)
+        void dialog.dismiss()
+      }
+    })
+    const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+    const projectId = laneProjectId()
+    p.on('console', msg => {
+      if (msg.type() != 'error' || /ERR_NAME_NOT_RESOLVED|#template\/example/.test(msg.text())) return
+      const loc = msg.location()
+      if (isEmulatorChannel400({ text: msg.text(), location: loc, argsCount: msg.args().length }, { emulatorHost, projectId })) return
+      errors.push(loc.url ? `${tag}: ${msg.text()} (${loc.url})` : `${tag}: ${msg.text()}`)
+    })
+    p.on('pageerror', err => void errors.push(`${tag}: pageerror: ${err.message}`))
+  }
+  watch(page, 'p1')
+
+  const recordSavedIds = async (p: Page) => {
+    const ids = await p.evaluate(() => ((window as any).__items as any[]).map(i => i.savedId).filter(Boolean) as string[])
+    for (const id of ids) createdIds.add(id)
+  }
+  const saved = async () => {
+    await expect
+      .poll(
+        () => page.evaluate(() => window.__items.every((item: any) => item.savedId && !item.saving && !item.saveTask && !item.unackedWrites?.length)),
+        { message: 'all items saved and settled', timeout: 60_000 },
+      )
+      .toBe(true)
+    await recordSavedIds(page)
+  }
+  const assertNoHostileDom = async (p: Page, tag: string) => {
+    await expect(p.locator('img[src="x"], img[onerror]'), `${tag}: no hostile img element`).toHaveCount(0)
+    const badScripts = await p.evaluate(() =>
+      [...document.querySelectorAll('script')].filter(s => (s.textContent ?? '').includes('alert(2)')).length,
+    )
+    expect(badScripts, `${tag}: no hostile script element`).toBe(0)
+  }
+
+  try {
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+    await page.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(page, VOICE_USER)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+    expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+    expect(await install(page, 'key_buttons'), '/_install key_buttons').toBeNull()
+    await saved()
+
+    // Attach stand-in window._voice on page 1 before reload (before the list is used)
+    await page.addInitScript(() => {
+      const w = window as any
+      const calls: any[] = []
+      const settles: Array<{ resolve: (v?: unknown) => void; reject: (e?: unknown) => void }> = []
+      w.__voiceCalls = calls
+      w.__voiceSettles = settles
+      w._voice = (arg: any) => {
+        calls.push(arg)
+        return new Promise((resolve, reject) => settles.push({ resolve, reject }))
+      }
+    })
+    await page.reload()
+    await loaded(page)
+    errors.length = 0
+
+    await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => page.locator('.todoer-widget').count(), { message: 'todoer widgets mounted', timeout: 30_000 }).toBe(2)
+    await expect(page.locator('.todoer-widget').first(), 'main todoer widget visible').toBeVisible({ timeout: 10_000 })
+
+    const encoded = encodeInert(replyBody)
+    expect(encoded, 'writer escapes quoted closer on the wire').toContain('<!--\\/inert-->')
+    const itemText = `#vo_item\n#todo voice check\n${encoded}`
+    await page.evaluate(t => void window._create(t), itemText)
+    await saved()
+    const voSavedId = await savedId(page, '#vo_item')
+    expect(voSavedId, '#vo_item saved').toBeTruthy()
+    createdIds.add(voSavedId!)
+
+    const row = page.locator('.todoer-widget').first().locator('.list > .list-item-container', { hasText: '#vo_item' }).locator('.list-item')
+    await expect(row, '#vo_item row visible').toBeVisible({ timeout: 10_000 })
+    await row.locator('mark').first().click()
+    await expect(mindbox(page), 'MindBox shows #vo_item').toHaveValue('#vo_item', { timeout: 10_000 })
+    await expect(page.locator('.container.target'), '#vo_item target visible').toBeVisible({ timeout: 10_000 })
+    const vaultResult = page.locator('.container.target .vault-result')
+    await expect(vaultResult, 'rendered canonical .vault-result visible').toBeVisible({ timeout: 10_000 })
+    await expect(vaultResult, '.vault-result shows the distinctive reply phrase').toContainText(phrase)
+    await expect(vaultResult, '.vault-result is not the invalid-inert-region placeholder').not.toContainText(/invalid inert region/i)
+
+    const voiceBtn = page.locator('.key-buttons-guests > button[data-guest="voice"]')
+    await expect(voiceBtn, 'voice button visible in key_buttons strip').toBeVisible({ timeout: 10_000 })
+    const btnLook = () =>
+      voiceBtn.evaluate(el => ({
+        title: (el as HTMLButtonElement).title,
+        color: getComputedStyle(el).color,
+        optional: (el as HTMLElement).dataset.optional ?? null,
+        order: [...(el.parentElement?.children ?? [])].map(c => (c as HTMLElement).dataset.guest ?? ''),
+      }))
+    await expect
+      .poll(btnLook, { message: 'voice button starts off in grey, optional, right after history', timeout: 5_000 })
+      .toEqual({
+        title: 'Voice (v)',
+        color: 'rgb(204, 204, 204)',
+        optional: '1',
+        order: ['history', 'voice', 'agent', 'done', 'snooze', 'cancel', 'dnd', 'up', 'down'],
+      })
+
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await voiceBtn.click()
+
+    await expect
+      .poll(() => page.evaluate(() => (window as any).__voiceCalls.length), { message: 'stand-in called once on speaker click', timeout: 5_000 })
+      .toBe(1)
+    const callInfo = await page.evaluate(() => {
+      const c = (window as any).__voiceCalls[0]
+      const it = window._item('#vo_item', true) as any
+      return {
+        keys: Object.keys(c).sort(),
+        item: c.item,
+        expectedItem: { id: it.id, saved_id: it.saved_id, label: it.label, name: it.name },
+        text: c.text,
+        sections: c.sections,
+        own: c.own,
+        contextIsArray: Array.isArray(c.context),
+        context: c.context,
+        prompt: typeof c.prompt == 'string' ? c.prompt : null,
+        elementConnected: !!c.element && c.element.isConnected === true,
+        elementIsTarget: c.element === it.elem,
+        isAbortSignal: c.signal instanceof AbortSignal,
+        aborted: c.signal?.aborted ?? null,
+      }
+    })
+    expect(callInfo.prompt, 'voice prompt is a string').not.toBeNull()
+    expect(callInfo.prompt!, 'voice prompt holds the default template first line').toContain(
+      'You are the voice of an agent that works for one person on their notes. Below is what the agent last wrote into one of their notes. Turn it into a short spoken message for that person, as the agent would say it to them in person.',
+    )
+    expect(callInfo.prompt!, 'voice prompt holds the decoded section body without wire backslash').toContain(replyBody)
+    expect(callInfo.text, 'decoded text drops writer backslash on quoted closer').not.toContain('<!--\\/inert-->')
+    expect({ ...callInfo, prompt: undefined }, 'voice payload matches item, decoded reply text, own, context array, connected element, and live signal').toEqual({
+      keys: ['background', 'context', 'element', 'item', 'own', 'prompt', 'sections', 'signal', 'text'],
+      item: callInfo.expectedItem,
+      expectedItem: callInfo.expectedItem,
+      text: replyBody,
+      sections: [replyBody],
+      own: '#vo_item\n#todo voice check',
+      contextIsArray: true,
+      context: [],
+      prompt: undefined,
+      elementConnected: true,
+      elementIsTarget: true,
+      isAbortSignal: true,
+      aborted: false,
+    })
+    await expect(voiceBtn, 'voice button stays visible while on').toBeVisible()
+    await expect
+      .poll(() => voiceBtn.evaluate(el => ({ title: (el as HTMLButtonElement).title, color: getComputedStyle(el).color, optional: (el as HTMLElement).dataset.optional ?? null })), {
+        message: 'voice button shows cyan non-optional on state',
+        timeout: 5_000,
+      })
+      .toEqual({ title: 'Stop the voice (v)', color: 'rgb(102, 255, 255)', optional: null })
+
+    await page.keyboard.press('v')
+    await expect
+      .poll(() => page.evaluate(() => [(window as any).__voiceCalls.length, (window as any).__voiceCalls[0].signal.aborted]), {
+        message: 'v aborts signal without calling _voice again',
+        timeout: 5_000,
+      })
+      .toEqual([1, true])
+    await expect(voiceBtn, 'voice button visible after abort').toBeVisible()
+    await expect
+      .poll(() => voiceBtn.evaluate(el => ({ title: (el as HTMLButtonElement).title, color: getComputedStyle(el).color })), {
+        message: 'voice button returns to off grey state',
+        timeout: 5_000,
+      })
+      .toEqual({ title: 'Voice (v)', color: 'rgb(204, 204, 204)' })
+
+    // Settle aborted promise cleanly and assert hostile text rendered no dialog or elements
+    await page.evaluate(() => void (window as any).__voiceSettles[0]?.resolve?.())
+    await assertNoHostileDom(page, 'p1')
+
+    // Second page without window._voice shows the strip for #vo_item with no voice button
+    page2 = await context.newPage()
+    watch(page2, 'p2')
+    expect(await interceptMindItems(page2), 'mind.items local checkout on p2').toBe(true)
+    await page2.goto(page.url().replace(/[?#].*$/, ''))
+    await loaded(page2)
+    expect(await page2.evaluate(() => typeof (window as any)._voice), 'p2 has no window._voice').toBe('undefined')
+    const row2 = page2.locator('.todoer-widget').first().locator('.list > .list-item-container', { hasText: '#vo_item' }).locator('.list-item')
+    await expect(row2, 'p2 #vo_item row visible').toBeVisible({ timeout: 15_000 })
+    await row2.locator('mark').first().click()
+    await expect(mindbox(page2), 'p2 MindBox shows #vo_item').toHaveValue('#vo_item', { timeout: 10_000 })
+    await expect(page2.locator('.container.target'), 'p2 #vo_item target visible').toBeVisible({ timeout: 10_000 })
+    await expect(page2.locator('.key-buttons-guests > button[data-guest="history"]'), 'p2 strip shows history button').toBeVisible({ timeout: 10_000 })
+    await expect(page2.locator('.key-buttons-guests > button[data-guest="voice"]'), 'p2 shows no voice button without window._voice').toHaveCount(0)
+    await assertNoHostileDom(page2, 'p2')
+    // read before the cleanup: deleting the account's documents on the server under two open
+    // pages can draw the emulator's own 400 on a channel, which is no error of the row
+    expect(dialogs, 'no unexpected dialogs from hostile text').toEqual([])
+    expect(errors, 'no console errors or pageerrors on voice row').toEqual([])
+  } finally {
+    for (const p of [page2, page]) {
+      if (!p) continue
+      const left = await p
+        .evaluate(() => {
+          const all = ((window as any).__items as any[]) ?? []
+          const ids = all.map(i => i.savedId).filter(Boolean) as string[]
+          for (const id of all.map(i => i.id)) window._item(id, true)?.delete(false)
+          return ids
+        })
+        .catch(() => [] as string[])
+      for (const id of left) createdIds.add(id)
+    }
+    for (const id of createdIds) {
+      await firestore()
+        .collection('items')
+        .doc(id)
+        .delete()
+        .catch(() => void undeleted++)
+    }
+    await firestore()
+      .collection('users')
+      .doc(VOICE_USER.uid)
+      .delete()
+      .catch(() => void undeleted++)
+    await context.close()
+  }
+  expect(undeleted, 'known item docs and user doc deleted on the server').toBe(0)
+})
+
 // SHORTCUTS MENU (#shortcuts + #todoer): self-contained account verifying plain `?` in the window
 // (no row, todo first row, reply row with bell), all five tab buttons (keeping the dialog open),
 // box & item editor typing vs modifier-open and caret restoration on `?` and Escape, yielding to
@@ -7669,7 +7977,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await page.evaluate(() => void window._create('#sm_two\n#todo second shortcuts todo'))
     await expect.poll(() => savedId(page, '#sm_two'), { timeout: 30_000 }).toBeTruthy()
     await expect.poll(() => page.locator('.todoer-widget').first().locator('.list-item-container').count(), { timeout: 30_000 }).toBe(3)
-    await expect.poll(() => page.evaluate(() => ((window as any)._shortcuts?.todoer ?? []).length), { timeout: 30_000 }).toBe(20)
+    await expect.poll(() => page.evaluate(() => ((window as any)._shortcuts?.todoer ?? []).length), { timeout: 30_000 }).toBe(22)
 
     const mainRows = () =>
       page.evaluate(() => {
@@ -7722,7 +8030,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await menu.locator('.tabs > button', { hasText: 'window' }).click()
     await expect
       .poll(() => shown().then(s => s && [s.view, s.on, s.where, s.sections]), { message: 'window tab switches view and keeps menu open', timeout: 5_000 })
-      .toEqual(['window', ['window'], null, [['todoer', 20]]])
+      .toEqual(['window', ['window'], null, [['todoer', 22]]])
     const windowRows = await rowsShown()
     expect(windowRows[0], 'reference view includes condition in brackets').toBe(
       'j\tthe next row (a row is selected: through every list on the page, round and round)',
@@ -7751,7 +8059,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await menu.locator('.tabs > button', { hasText: 'all' }).click()
     await expect
       .poll(() => shown().then(s => s && [s.view, s.on, s.sections]), { message: 'all tab switches view and keeps menu open', timeout: 5_000 })
-      .toEqual(['all', ['all'], [['todoer', 20]]])
+      .toEqual(['all', ['all'], [['todoer', 22]]])
 
     await menu.locator('.tabs > button', { hasText: 'now' }).click()
     await expect
@@ -8265,7 +8573,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     ])
     await menu.locator('.tabs > button', { hasText: 'window' }).click()
     await expect.poll(() => shown().then(s => s?.sections), { timeout: 5_000 }).toEqual([
-      ['todoer', 20],
+      ['todoer', 22],
       ['extra item', 3],
     ])
     await menu.locator('.tabs > button', { hasText: 'box' }).click()
