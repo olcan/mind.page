@@ -72,6 +72,8 @@ const BIN_SECRET = secretFor(BIN_USER, PHRASE)
 const EMPTY_LIST_USER: TestUser = { uid: 'tasks_empty_list_e2e', displayName: 'Tasks Empty List', email: 'tasks_empty_list@e2e.test' }
 // the voice button and v shortcut row's own account: #todoer + #key_buttons installed from mind.items
 const VOICE_USER: TestUser = { uid: 'tasks_voice_e2e', displayName: 'Tasks Voice', email: 'tasks_voice@e2e.test' }
+// the voice chat button and Shift+V shortcut row's own account: #todoer + #key_buttons installed from mind.items
+const VOICE_TALK_USER: TestUser = { uid: 'tasks_voice_talk_e2e', displayName: 'Tasks Voice Talk', email: 'tasks_voice_talk@e2e.test' }
 // the shortcuts-menu row's own account: #todoer + #shortcuts installed from mind.items
 const SHORTCUTS_USER: TestUser = { uid: 'tasks_shortcuts_e2e', displayName: 'Tasks Shortcuts', email: 'tasks_shortcuts@e2e.test' }
 // the two-windows linked-selection row's account
@@ -118,7 +120,7 @@ type Command = { doc: string; wrapper: { name: string; item: Record<string, any>
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, BIN_USER, VOICE_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
     // (in batches: deleted one by one, the 600 documents that the file leaves took 30 to 120 ms each
     // on a quiet machine, the best part of a minute in all, and this hook has two)
     const docs = (await db.collection('items').where('user', '==', uid).get()).docs
@@ -8022,6 +8024,282 @@ test('voice button click starts window._voice with decoded canonical section ren
   expect(undeleted, 'known item docs and user doc deleted on the server').toBe(0)
 })
 
+test('voice chat button and Shift+V call window._voice_talk for named todo or new chat, hold on unnamed todo, absent without _voice_talk', async ({ browser }) => {
+  const db = firestore()
+  const stale = await db.collection('items').where('user', '==', VOICE_TALK_USER.uid).get()
+  for (const doc of stale.docs) await doc.ref.delete()
+  await db.collection('users').doc(VOICE_TALK_USER.uid).delete()
+
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2, hasTouch: false })
+  const page = await context.newPage()
+  let page2: Page | null = null
+  const dialogs: string[] = []
+  const errors: string[] = []
+  const createdIds = new Set<string>()
+  let undeleted = 0
+  const watch = (p: Page, tag: string) => {
+    p.on('dialog', dialog => {
+      if (dialog.type() == 'beforeunload') void dialog.accept()
+      else {
+        dialogs.push(`${tag}: ${dialog.type()}: ${dialog.message()}`)
+        void dialog.dismiss()
+      }
+    })
+    const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+    const projectId = laneProjectId()
+    p.on('console', msg => {
+      if (msg.type() != 'error' || /ERR_NAME_NOT_RESOLVED|#template\/example/.test(msg.text())) return
+      const loc = msg.location()
+      if (isEmulatorChannel400({ text: msg.text(), location: loc, argsCount: msg.args().length }, { emulatorHost, projectId })) return
+      errors.push(loc.url ? `${tag}: ${msg.text()} (${loc.url})` : `${tag}: ${msg.text()}`)
+    })
+    p.on('pageerror', err => void errors.push(`${tag}: pageerror: ${err.message}`))
+  }
+  watch(page, 'p1')
+
+  const recordSavedIds = async (p: Page) => {
+    const ids = await p.evaluate(() => ((window as any).__items as any[]).map(i => i.savedId).filter(Boolean) as string[])
+    for (const id of ids) createdIds.add(id)
+  }
+  const saved = async () => {
+    await expect
+      .poll(
+        () => page.evaluate(() => window.__items.every((item: any) => item.savedId && !item.saving && !item.saveTask && !item.unackedWrites?.length)),
+        { message: 'all items saved and settled', timeout: 60_000 },
+      )
+      .toBe(true)
+    await recordSavedIds(page)
+  }
+  const installKeyProbe = async (p: Page) => {
+    await p.evaluate(() => {
+      const w = window as any
+      w.__vtKeys = []
+      window.addEventListener('keydown', e => {
+        if (e.code == 'KeyV' && e.shiftKey) w.__vtKeys.push({ code: e.code, shiftKey: e.shiftKey, defaultPrevented: e.defaultPrevented })
+      })
+    })
+  }
+
+  try {
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+    await page.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(page, VOICE_TALK_USER)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+    expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+    expect(await install(page, 'key_buttons'), '/_install key_buttons').toBeNull()
+    await saved()
+
+    // Attach stand-in window._voice_talk before reload (before the list is used)
+    await page.addInitScript(() => {
+      const w = window as any
+      const calls: any[] = []
+      w.__talkCalls = calls
+      w._voice_talk = (arg: any) => {
+        calls.push(arg)
+      }
+    })
+    await page.reload()
+    await loaded(page)
+    await installKeyProbe(page)
+    errors.length = 0
+
+    await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => page.locator('.todoer-widget').count(), { message: 'todoer widgets mounted', timeout: 30_000 }).toBe(2)
+    await expect(page.locator('.todoer-widget').first(), 'main todoer widget visible').toBeVisible({ timeout: 10_000 })
+
+    const namedText = `#vt_item\n#todo voice talk check\n${encodeInert('agent\nReady for a voice chat reply.')}`
+    await page.evaluate(t => void window._create(t), namedText)
+    await page.evaluate(() => void window._create('unnamed talk check #todo'))
+    await saved()
+    const vtSavedId = await savedId(page, '#vt_item')
+    expect(vtSavedId, '#vt_item saved').toBeTruthy()
+    const unnamedInfo = await page.evaluate(() => {
+      const raw = ((window as any).__items as any[]).find(i => String(i.text ?? '').includes('unnamed talk check'))
+      const it = raw ? (window._item(raw.id, true) as any) : null
+      return raw ? { savedId: raw.savedId as string, label: (it?.label ?? '') as string } : null
+    })
+    expect(unnamedInfo?.savedId, 'unnamed todo saved').toBeTruthy()
+    expect(unnamedInfo?.label, 'unnamed todo has empty label').toBe('')
+
+    const namedRow = page.locator('.todoer-widget').first().locator('.list > .list-item-container', { hasText: '#vt_item' }).locator('.list-item')
+    const unnamedRow = page.locator('.todoer-widget').first().locator('.list > .list-item-container', { hasText: 'unnamed talk check' }).locator('.list-item')
+    await expect(namedRow, '#vt_item row visible').toBeVisible({ timeout: 10_000 })
+    await expect(unnamedRow, 'unnamed todo row visible').toBeVisible({ timeout: 10_000 })
+
+    // Named todo: talk button visible beside the other strip controls; click calls stand-in once with the 4 item fields
+    await namedRow.locator('mark').first().click()
+    await expect(mindbox(page), 'MindBox shows #vt_item').toHaveValue('#vt_item', { timeout: 10_000 })
+    await expect(page.locator('.container.target'), '#vt_item target visible').toBeVisible({ timeout: 10_000 })
+    const talkBtn = page.locator('.key-buttons-guests > button[data-guest="talk"]')
+    await expect(talkBtn, 'talk button visible in key_buttons strip').toBeVisible({ timeout: 10_000 })
+    await expect
+      .poll(
+        () =>
+          talkBtn.evaluate(el => ({
+            title: (el as HTMLButtonElement).title,
+            color: getComputedStyle(el).color,
+            optional: (el as HTMLElement).dataset.optional ?? null,
+            order: [...(el.parentElement?.children ?? [])].map(c => (c as HTMLElement).dataset.guest ?? ''),
+          })),
+        { message: 'talk button carries expected tooltip, grey colour, optional mark, and strip order', timeout: 5_000 },
+      )
+      .toEqual({
+        title: 'Voice chat (Shift+v)',
+        color: 'rgb(204, 204, 204)',
+        optional: '1',
+        order: ['history', 'talk', 'agent', 'done', 'snooze', 'cancel', 'dnd', 'up', 'down'],
+      })
+
+    const expectedItem = await page.evaluate(() => {
+      const it = window._item('#vt_item', true) as any
+      return { id: it.id, saved_id: it.saved_id, label: it.label, name: it.name }
+    })
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await talkBtn.click()
+    await expect.poll(() => page.evaluate(() => (window as any).__talkCalls.length), { message: 'click calls _voice_talk once', timeout: 5_000 }).toBe(1)
+    expect(await page.evaluate(() => (window as any).__talkCalls[0]), 'click passes exact { item }').toEqual({ item: expectedItem })
+    expect(
+      await page.evaluate(() => {
+        const c = (window as any).__talkCalls[0]
+        return [Object.keys(c), Object.keys(c.item).sort()]
+      }),
+      'click argument has only item and its four members',
+    ).toEqual([['item'], ['id', 'label', 'name', 'saved_id']])
+
+    // Shift+V on named todo calls stand-in once more with the same argument
+    await page.keyboard.press('Shift+V')
+    await expect.poll(() => page.evaluate(() => (window as any).__talkCalls.length), { message: 'Shift+V calls _voice_talk on named todo', timeout: 5_000 }).toBe(2)
+    expect(await page.evaluate(() => (window as any).__talkCalls[1]), 'Shift+V passes same { item }').toEqual({ item: expectedItem })
+    expect(await page.evaluate(() => (window as any).__vtKeys.at(-1)?.defaultPrevented), 'Shift+V on named todo prevented').toBe(true)
+
+    // Unnamed todo: kind held -> no talk button and Shift+V calls nothing
+    await page.evaluate(id => (window._item(id, true) as any).select(), unnamedInfo!.savedId)
+    await expect(mindbox(page), 'MindBox selects unnamed todo by saved id').toHaveValue(`id:${unnamedInfo!.savedId}`, { timeout: 10_000 })
+    await expect(page.locator('.key-buttons-guests > button[data-guest="history"]'), 'strip drawn for unnamed todo').toBeVisible({ timeout: 10_000 })
+    await expect(talkBtn, 'no talk button for unnamed todo').toHaveCount(0)
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    const keysBeforeHeld = await page.evaluate(() => (window as any).__vtKeys.length)
+    await page.keyboard.press('Shift+V')
+    await expect.poll(() => page.evaluate(() => (window as any).__vtKeys.length), { message: 'Shift+V keydown delivered on unnamed todo', timeout: 5_000 }).toBe(keysBeforeHeld + 1)
+    expect(
+      await page.evaluate(() => [(window as any).__talkCalls.length, (window as any).__vtKeys.at(-1)?.defaultPrevented]),
+      'Shift+V on unnamed todo calls nothing and is not prevented',
+    ).toEqual([2, false])
+
+    // Nothing selected: Shift+V calls stand-in once with { item: null }
+    await page.keyboard.press('Escape')
+    await expect(mindbox(page), 'MindBox cleared').toHaveValue('', { timeout: 10_000 })
+    await expect(page.locator('.container.target'), 'no target item selected').toHaveCount(0, { timeout: 10_000 })
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await page.keyboard.press('Shift+V')
+    await expect.poll(() => page.evaluate(() => (window as any).__talkCalls.length), { message: 'Shift+V calls _voice_talk for new chat', timeout: 5_000 }).toBe(3)
+    expect(await page.evaluate(() => (window as any).__talkCalls[2]), 'new chat passes { item: null }').toEqual({ item: null })
+    expect(await page.evaluate(() => Object.keys((window as any).__talkCalls[2])), 'new chat argument has only item').toEqual(['item'])
+
+    // With both voice functions present, talk stands immediately before voice; optional screenshots under TALK_SHOTS_DIR
+    const shotsDir = process.env.TALK_SHOTS_DIR
+    await page.evaluate(() => {
+      ;(window as any)._voice = () => new Promise(() => {})
+    })
+    try {
+      await namedRow.locator('mark').first().click()
+      await expect(mindbox(page), 'MindBox shows #vt_item with both voice functions').toHaveValue('#vt_item', { timeout: 10_000 })
+      await expect(talkBtn, 'talk button visible with both functions').toBeVisible({ timeout: 10_000 })
+      await expect(page.locator('.key-buttons-guests > button[data-guest="voice"]'), 'voice button visible with both functions').toBeVisible({ timeout: 10_000 })
+      await expect
+        .poll(() => talkBtn.evaluate(el => (el.nextElementSibling as HTMLElement | null)?.dataset.guest ?? null), {
+          message: 'talk button immediately precedes voice button when both show',
+          timeout: 5_000,
+        })
+        .toBe('voice')
+      if (shotsDir) {
+        mkdirSync(shotsDir, { recursive: true })
+        await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+        const box = await page.locator('.key-buttons-guests').boundingBox()
+        expect(box, 'guest strip bounding box available').toBeTruthy()
+        await page.screenshot({
+          path: resolve(shotsDir, 'vt1_strip.png'),
+          clip: {
+            x: Math.max(0, box!.x - 20),
+            y: Math.max(0, box!.y - 20),
+            width: Math.min(1280 - Math.max(0, box!.x - 20), box!.width + 40),
+            height: Math.min(800 - Math.max(0, box!.y - 20), box!.height + 36),
+          },
+        })
+        await page.setViewportSize({ width: 390, height: 844 })
+        await expect(page.locator('.key-buttons-guests.floor'), 'guest strip moves to second floor at 390 px').toBeVisible({ timeout: 10_000 })
+        await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+        await page.screenshot({
+          path: resolve(shotsDir, 'vt1_strip_phone.png'),
+          clip: { x: 0, y: 734, width: 390, height: 110 },
+        })
+      }
+    } finally {
+      await page.evaluate(() => void delete (window as any)._voice)
+      if (shotsDir) await page.setViewportSize({ width: 1280, height: 800 })
+    }
+
+    // Second page without window._voice_talk: no talk button and Shift+V is not claimed
+    page2 = await context.newPage()
+    watch(page2, 'p2')
+    expect(await interceptMindItems(page2), 'mind.items local checkout on p2').toBe(true)
+    await page2.goto(page.url().replace(/[?#].*$/, ''))
+    await loaded(page2)
+    await installKeyProbe(page2)
+    expect(await page2.evaluate(() => typeof (window as any)._voice_talk), 'p2 has no window._voice_talk').toBe('undefined')
+    const row2 = page2.locator('.todoer-widget').first().locator('.list > .list-item-container', { hasText: '#vt_item' }).locator('.list-item')
+    await expect(row2, 'p2 #vt_item row visible').toBeVisible({ timeout: 15_000 })
+    await row2.locator('mark').first().click()
+    await expect(mindbox(page2), 'p2 MindBox shows #vt_item').toHaveValue('#vt_item', { timeout: 10_000 })
+    await expect(page2.locator('.key-buttons-guests > button[data-guest="history"]'), 'p2 strip shows history').toBeVisible({ timeout: 10_000 })
+    await expect(page2.locator('.key-buttons-guests > button[data-guest="talk"]'), 'p2 shows no talk button').toHaveCount(0)
+    await page2.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await page2.keyboard.press('Shift+V')
+    await expect.poll(() => page2!.evaluate(() => (window as any).__vtKeys.length), { message: 'p2 Shift+V delivered on #vt_item', timeout: 5_000 }).toBe(1)
+    await page2.keyboard.press('Escape')
+    await expect(mindbox(page2), 'p2 MindBox cleared').toHaveValue('', { timeout: 10_000 })
+    await page2.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await page2.keyboard.press('Shift+V')
+    await expect.poll(() => page2!.evaluate(() => (window as any).__vtKeys.length), { message: 'p2 Shift+V delivered with no selection', timeout: 5_000 }).toBe(2)
+    expect(
+      await page2.evaluate(() => (window as any).__vtKeys.map((k: any) => k.defaultPrevented)),
+      'p2 Shift+V not prevented without window._voice_talk',
+    ).toEqual([false, false])
+
+    expect(dialogs, 'no unexpected dialogs on voice talk row').toEqual([])
+    expect(errors, 'no console errors or pageerrors on voice talk row').toEqual([])
+  } finally {
+    for (const p of [page2, page]) {
+      if (!p) continue
+      const left = await p
+        .evaluate(() => {
+          const all = ((window as any).__items as any[]) ?? []
+          const ids = all.map(i => i.savedId).filter(Boolean) as string[]
+          for (const id of all.map(i => i.id)) window._item(id, true)?.delete(false)
+          return ids
+        })
+        .catch(() => [] as string[])
+      for (const id of left) createdIds.add(id)
+    }
+    for (const id of createdIds) {
+      await firestore()
+        .collection('items')
+        .doc(id)
+        .delete()
+        .catch(() => void undeleted++)
+    }
+    await firestore()
+      .collection('users')
+      .doc(VOICE_TALK_USER.uid)
+      .delete()
+      .catch(() => void undeleted++)
+    await context.close()
+  }
+  expect(undeleted, 'known item docs and user doc deleted on the server').toBe(0)
+})
+
 // SHORTCUTS MENU (#shortcuts + #todoer): self-contained account verifying plain `?` in the window
 // (no row, todo first row, reply row with bell), all five tab buttons (keeping the dialog open),
 // box & item editor typing vs modifier-open and caret restoration on `?` and Escape, yielding to
@@ -8097,7 +8375,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await page.evaluate(() => void window._create('#sm_two\n#todo second shortcuts todo'))
     await expect.poll(() => savedId(page, '#sm_two'), { timeout: 30_000 }).toBeTruthy()
     await expect.poll(() => page.locator('.todoer-widget').first().locator('.list-item-container').count(), { timeout: 30_000 }).toBe(3)
-    await expect.poll(() => page.evaluate(() => ((window as any)._shortcuts?.todoer ?? []).length), { timeout: 30_000 }).toBe(22)
+    await expect.poll(() => page.evaluate(() => ((window as any)._shortcuts?.todoer ?? []).length), { timeout: 30_000 }).toBe(24)
 
     const mainRows = () =>
       page.evaluate(() => {
@@ -8150,7 +8428,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await menu.locator('.tabs > button', { hasText: 'window' }).click()
     await expect
       .poll(() => shown().then(s => s && [s.view, s.on, s.where, s.sections]), { message: 'window tab switches view and keeps menu open', timeout: 5_000 })
-      .toEqual(['window', ['window'], null, [['todoer', 22]]])
+      .toEqual(['window', ['window'], null, [['todoer', 24]]])
     const windowRows = await rowsShown()
     expect(windowRows[0], 'reference view includes condition in brackets').toBe(
       'j\tthe next row (a row is selected: through every list on the page, round and round)',
@@ -8179,7 +8457,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await menu.locator('.tabs > button', { hasText: 'all' }).click()
     await expect
       .poll(() => shown().then(s => s && [s.view, s.on, s.sections]), { message: 'all tab switches view and keeps menu open', timeout: 5_000 })
-      .toEqual(['all', ['all'], [['todoer', 22]]])
+      .toEqual(['all', ['all'], [['todoer', 24]]])
 
     await menu.locator('.tabs > button', { hasText: 'now' }).click()
     await expect
@@ -8693,7 +8971,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     ])
     await menu.locator('.tabs > button', { hasText: 'window' }).click()
     await expect.poll(() => shown().then(s => s?.sections), { timeout: 5_000 }).toEqual([
-      ['todoer', 22],
+      ['todoer', 24],
       ['extra item', 3],
     ])
     await menu.locator('.tabs > button', { hasText: 'box' }).click()
