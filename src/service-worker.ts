@@ -12,7 +12,8 @@ import { createIdbPendingStore, createNotificationClickRelay } from './notificat
 // NOTIFICATION CLICK CONTRACT (protocol v2; page-agnostic; never reads inside notification.data):
 // - On non-shared origins (`durableNotificationRelay(location.hostname)`), the worker answers
 //   `{ type: 'mindpage:notificationclick:hello' }` with
-//   `{ type: 'mindpage:notificationclick:relay', version: 2, talk: true }` to the sender, and persists clicks
+//   `{ type: 'mindpage:notificationclick:relay', version: 2, talk: true, quietActions: ['talk', 'done', 'bell'] }`
+//   to the sender, and persists clicks
 //   in IndexedDB (`mindpage-notification-clicks`, v1, single `pending` store, 5-minute TTL) until
 //   a document acknowledges them with `{ type: 'mindpage:notificationclick:received', id }` or an
 //   account clear sends `{ type: 'mindpage:notificationclick:clear' }`. On isolated shared-page
@@ -45,11 +46,14 @@ import { createIdbPendingStore, createNotificationClickRelay } from './notificat
 //   (`clients.openWindow(registration.scope)`), sharing one
 //   in-memory opening across overlapping clicks, writes the opened window's id onto unassigned
 //   clicks, and leaves clicks stored unassigned on a refused or null open.
-// - Exception: `action === 'talk'` closes the notification and probes currently open eligible
-//   windows using the same selection order on dedicated message types
-//   (`mindpage:notificationclick:talk:query` and `mindpage:notificationclick:talk`). A talk click
-//   is not stored in IndexedDB (a late acknowledgement after the deadline can still reach the
-//   store's removal path), does not focus any window, wait behind a cold open, or call `openWindow`.
+// - Exception: quiet actions (`'talk'`, `'done'`, `'bell'`) close the notification and use per-action
+//   message types (`mindpage:notificationclick:<action>:query` and
+//   `mindpage:notificationclick:<action>`). `'talk'` probes open eligible windows in the usual order;
+//   mutating `'done'` and `'bell'` run discovery (even with one window) and post at most once to the
+//   first ranked `canHandle: true` window (no retry to another window once `postMessage` succeeds).
+//   Quiet clicks are not stored in IndexedDB (a late acknowledgement after the deadline can still reach
+//   the store's removal path), do not focus any window, wait behind a cold open, or call `openWindow`.
+//   Non-quiet actions and body clicks keep the ordinary stored focusing path with `action` kept.
 // - On `{ type: 'mindpage:notificationclick:ready' }`, for every stored click (oldest first,
 //   without deleting until `received`) addressed to the sender, unassigned, or addressed to a client
 //   no longer among live window clients, the worker takes a turn if a handler currently owns that

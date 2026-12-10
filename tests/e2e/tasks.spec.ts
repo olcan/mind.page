@@ -68,6 +68,10 @@ const NOTIFY_SW_SECRET = secretFor(NOTIFY_SW_USER, PHRASE)
 // the service-worker notification 'Talk about this' button row's own account
 const NOTIFY_TALK_USER: TestUser = { uid: 'tasks_notify_talk_e2e', displayName: 'Tasks Notify Talk', email: 'tasks_notify_talk@e2e.test' }
 const NOTIFY_TALK_SECRET = secretFor(NOTIFY_TALK_USER, PHRASE)
+const NOTIFY_DONE_USER: TestUser = { uid: 'tasks_notify_done_e2e', displayName: 'Tasks Notify Done', email: 'tasks_notify_done@e2e.test' }
+const NOTIFY_DONE_SECRET = secretFor(NOTIFY_DONE_USER, PHRASE)
+const NOTIFY_BELL_USER: TestUser = { uid: 'tasks_notify_bell_e2e', displayName: 'Tasks Notify Bell', email: 'tasks_notify_bell@e2e.test' }
+const NOTIFY_BELL_SECRET = secretFor(NOTIFY_BELL_USER, PHRASE)
 // the bin-buttons, j/k row shortcuts, select-next, touch corner-size, and selected-row-border rows' account
 const BIN_USER: TestUser = { uid: 'tasks_bin_e2e', displayName: 'Tasks Bin Buttons', email: 'tasks_bin@e2e.test' }
 const BIN_SECRET = secretFor(BIN_USER, PHRASE)
@@ -123,7 +127,7 @@ type Command = { doc: string; wrapper: { name: string; item: Record<string, any>
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
     // (in batches: deleted one by one, the 600 documents that the file leaves took 30 to 120 ms each
     // on a quiet machine, the best part of a minute in all, and this hook has two)
     const docs = (await db.collection('items').where('user', '==', uid).get()).docs
@@ -3889,8 +3893,8 @@ test('worker notification "Talk about this" relays action without focusing while
     // 1. Function present with supportsText === true but supportsBackgroundText !== true: no action button or reason
     await writeStore('e2e-sw-talk-store', `global_store_${todoId}`, state('question', 1), NOTIFY_TALK_USER, NOTIFY_TALK_SECRET)
     await expect
-      .poll(() => swNotifications(`todoer:${todoId}`), { message: 'notification without supportsBackgroundText has no talk action', timeout: 30_000 })
-      .toEqual([{ title: '[question] review the release notes', tag: `todoer:${todoId}`, body: TALK_TODO, requireInteraction: true, actions: [], data: { source: 'todoer', item: todoId } }])
+      .poll(() => swNotifications(`todoer:${todoId}`), { message: 'notification without supportsBackgroundText has no talk action (done stands alone)', timeout: 30_000 })
+      .toEqual([{ title: '[question] review the release notes', tag: `todoer:${todoId}`, body: TALK_TODO, requireInteraction: true, actions: [{ action: 'done', title: 'Done' }], data: { source: 'todoer', item: todoId } }])
 
     // 2. With both supportsText and supportsBackgroundText true: notification offers "Talk about this" carrying only reason (no text)
     await page.evaluate(() => {
@@ -3907,7 +3911,7 @@ test('worker notification "Talk about this" relays action without focusing while
         tag: `todoer:${todoId}`,
         body: TALK_TODO,
         requireInteraction: true,
-        actions: [{ action: 'talk', title: 'Talk about this' }],
+        actions: [{ action: 'talk', title: 'Talk about this' }, { action: 'done', title: 'Done' }],
         data: { source: 'todoer', item: todoId, reason: 'blocked' },
       }])
 
@@ -3936,7 +3940,7 @@ test('worker notification "Talk about this" relays action without focusing while
         tag: `todoer:${todoId}`,
         body: TALK_TODO,
         requireInteraction: true,
-        actions: [{ action: 'talk', title: 'Talk about this' }],
+        actions: [{ action: 'talk', title: 'Talk about this' }, { action: 'done', title: 'Done' }],
         data: { source: 'todoer', item: todoId, reason: 'proposal' },
       }])
     expect(await dispatchClick(`todoer:${todoId}`), 'worker handled body click').toEqual({ count: 1, waits: 1 })
@@ -4008,6 +4012,343 @@ test('worker notification "Talk about this" relays action without focusing while
       .catch(() => void undeleted++)
   }
   expect(undeleted, 'no server-side cleanup delete refused').toBe(0)
+})
+
+async function withSwNotifyActionEnv(
+  laneContext: BrowserContext,
+  baseURL: string | undefined,
+  user: TestUser,
+  seedIds: string[],
+  run: (ctx: {
+    page: Page
+    createdIds: Set<string>
+    rowDialogs: string[]
+    saved: () => Promise<void>
+    swNotifications: (tag: string) => Promise<Array<{ title: string; tag: string; body: string; requireInteraction: boolean; actions: Array<{ action: string; title: string }>; data: Record<string, unknown> }>>
+    dispatchClick: (tag: string, action?: string) => Promise<{ count: number; waits: number }>
+    swCounts: () => Promise<{ focus: number; open: number }>
+    pageFocusCalls: () => Promise<number>
+    pendingCount: () => Promise<number>
+  }) => Promise<void>,
+) {
+  const swBrowser = await chromium.launch({ channel: 'chromium', args: OFFLINE_BROWSER_ARGS })
+  const createdIds = new Set<string>(seedIds)
+  let undeleted = 0
+  let page: Page | null = null
+  let sw: { evaluate: <R, Arg = void>(fn: (arg: Arg) => R | Promise<R>, arg?: Arg) => Promise<R> } | null = null
+  try {
+    const context = await swBrowser.newContext({
+      baseURL,
+      storageState: await laneContext.storageState(),
+      permissions: ['notifications'],
+    })
+    page = await context.newPage()
+    const rowDialogs: string[] = []
+    const errors: string[] = []
+    let installingTodoer = false
+    const INSTALL_CORE_DEP_RE =
+      /^\[#util\/core\/(?:types|array|hash|item)\] error indication due to: macro error: eval missing dependencies: util\/core \(ensure each named dependency has one uniquely labelled item: install or restore missing items, or resolve duplicate labels; dependencies can be transitive\); 1 missing hidden tag: #util\/core \(a hidden tag is a dependency and needs one uniquely labelled item\)$/
+    const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+    const projectId = laneProjectId()
+    page.on('dialog', dialog => {
+      if (dialog.type() === 'beforeunload') void dialog.accept()
+      else {
+        rowDialogs.push(dialog.message())
+        void dialog.accept()
+      }
+    })
+    page.on('console', msg => {
+      if (msg.type() !== 'error' || /ERR_NAME_NOT_RESOLVED|#template\/example/.test(msg.text())) return
+      if (installingTodoer && INSTALL_CORE_DEP_RE.test(msg.text())) return
+      const loc = msg.location()
+      if (isEmulatorChannel400({ text: msg.text(), location: loc, argsCount: msg.args().length }, { emulatorHost, projectId })) return
+      errors.push(loc.url ? `${msg.text()} (${loc.url})` : msg.text())
+    })
+    page.on('pageerror', err => void errors.push(`pageerror: ${err.message}`))
+
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+    await page.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(page, user)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+    const saved = async () => {
+      await expect
+        .poll(() => page!.evaluate(() => window.__items.every(item => item.savedId && !item.saving && !(item as any).saving_global_store)), {
+          message: 'all items and stores saved',
+          timeout: 60_000,
+        })
+        .toBe(true)
+    }
+    installingTodoer = true
+    try {
+      expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+      await saved()
+    } finally {
+      installingTodoer = false
+    }
+    await page.reload()
+    await loaded(page)
+    await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => page!.locator('.todoer-widget').count(), { message: 'both todoer widgets mounted', timeout: 30_000 }).toBe(2)
+    await saved()
+    await expect
+      .poll(
+        () =>
+          page!.evaluate(() => {
+            const w = window as unknown as {
+              _notification_click_relay?: string
+              _notification_click_talk?: boolean
+              _notification_click_quiet_actions?: readonly string[]
+            }
+            return {
+              relay: w._notification_click_relay ?? null,
+              talk: w._notification_click_talk === true,
+              quietActions: w._notification_click_quiet_actions ? [...w._notification_click_quiet_actions] : null,
+            }
+          }),
+        { message: 'active worker answered hello with quietActions', timeout: 10_000 },
+      )
+      .toEqual({ relay: 'mindpage:notificationclick', talk: true, quietActions: ['talk', 'done', 'bell'] })
+
+    expect(await command(page, '/notify on'), '/notify on succeeds').toBeNull()
+    await expect
+      .poll(() => rowDialogs.at(-1) ?? '', { message: '/notify on reports granted permission', timeout: 10_000 })
+      .toBe('notifications: on for question, blocked, proposal, budget, done, reply, item; this device: granted')
+
+    const worker = context.serviceWorkers().find(w => w.url().endsWith('/service-worker.js')) ?? (await context.waitForEvent('serviceworker'))
+    sw = worker
+    await worker.evaluate(() => {
+      const g = globalThis as any
+      g.__swFocusCalls = 0
+      g.__swOpenCalls = 0
+      g.__origClientFocus = g.WindowClient.prototype.focus
+      g.__origOpenWindow = g.clients.openWindow
+      g.WindowClient.prototype.focus = function (...args: unknown[]) {
+        g.__swFocusCalls++
+        return g.__origClientFocus.apply(this, args)
+      }
+      g.clients.openWindow = function (...args: unknown[]) {
+        g.__swOpenCalls++
+        return g.__origOpenWindow.apply(this, args)
+      }
+    })
+    await page.evaluate(() => {
+      const w = window as any
+      w.__pageFocusCalls = 0
+      const origFocus = w.focus.bind(w)
+      w.focus = () => {
+        w.__pageFocusCalls++
+        return origFocus()
+      }
+    })
+    const swNotifications = (tag: string) =>
+      worker.evaluate(async t => {
+        const list = await (globalThis as any).registration.getNotifications({ tag: t })
+        return list.map((n: any) => ({
+          title: n.title,
+          tag: n.tag,
+          body: n.body,
+          requireInteraction: n.requireInteraction,
+          actions: Array.from(n.actions ?? [], (a: any) => ({ action: a.action, title: a.title })),
+          data: n.data,
+        }))
+      }, tag)
+    const dispatchClick = (tag: string, action?: string) =>
+      worker.evaluate(async ({ t, a }) => {
+        const g = globalThis as any
+        const list = await g.registration.getNotifications({ tag: t })
+        if (list.length !== 1) return { count: list.length, waits: 0 }
+        const ev = new g.NotificationEvent('notificationclick', a ? { notification: list[0], action: a } : { notification: list[0] })
+        const waits: Promise<unknown>[] = []
+        Object.defineProperty(ev, 'waitUntil', {
+          configurable: true,
+          value: (p: Promise<unknown>) => {
+            waits.push(Promise.resolve(p))
+          },
+        })
+        g.dispatchEvent(ev)
+        await Promise.all(waits)
+        return { count: list.length, waits: waits.length }
+      }, { t: tag, a: action })
+    const swCounts = () => worker.evaluate(() => ({ focus: (globalThis as any).__swFocusCalls as number, open: (globalThis as any).__swOpenCalls as number }))
+    const pageFocusCalls = () => page!.evaluate(() => (window as any).__pageFocusCalls as number)
+    const pendingCount = () =>
+      worker.evaluate(async () => {
+        const db = await new Promise<IDBDatabase>((resolve, reject) => {
+          const req = indexedDB.open('mindpage-notification-clicks', 1)
+          req.onupgradeneeded = () => {
+            if (!req.result.objectStoreNames.contains('pending')) req.result.createObjectStore('pending', { keyPath: 'seq', autoIncrement: true })
+          }
+          req.onsuccess = () => resolve(req.result)
+          req.onerror = () => reject(req.error)
+        })
+        try {
+          return await new Promise<number>((resolve, reject) => {
+            const tx = db.transaction('pending', 'readonly')
+            const req = tx.objectStore('pending').count()
+            req.onsuccess = () => resolve(req.result)
+            tx.onerror = () => reject(tx.error)
+          })
+        } finally {
+          db.close()
+        }
+      })
+
+    await run({ page, createdIds, rowDialogs, saved, swNotifications, dispatchClick, swCounts, pageFocusCalls, pendingCount })
+    expect(errors, 'no console errors or pageerrors').toEqual([])
+  } finally {
+    if (sw) {
+      await sw
+        .evaluate(() => {
+          const g = globalThis as any
+          if (g.__origClientFocus) g.WindowClient.prototype.focus = g.__origClientFocus
+          if (g.__origOpenWindow) g.clients.openWindow = g.__origOpenWindow
+          delete g.__origClientFocus
+          delete g.__origOpenWindow
+          delete g.__swFocusCalls
+          delete g.__swOpenCalls
+        })
+        .catch(() => {})
+    }
+    if (page) {
+      const left = await page
+        .evaluate(() => {
+          const all = ((window as any).__items as any[]) ?? []
+          const ids = all.map(i => i.savedId).filter(Boolean) as string[]
+          for (const id of all.map(i => i.id)) window._item(id, true)?.delete(false)
+          return ids
+        })
+        .catch(() => [] as string[])
+      for (const id of left) createdIds.add(id)
+    }
+    await swBrowser.close()
+    const userDocs = await firestore()
+      .collection('items')
+      .where('user', '==', user.uid)
+      .get()
+      .then(s => s.docs.map(d => d.id))
+      .catch(() => {
+        undeleted++
+        return [] as string[]
+      })
+    for (const id of userDocs) createdIds.add(id)
+    for (const id of createdIds) {
+      await firestore()
+        .collection('items')
+        .doc(id)
+        .delete()
+        .catch(() => void undeleted++)
+    }
+    await firestore()
+      .collection('users')
+      .doc(user.uid)
+      .delete()
+      .catch(() => void undeleted++)
+  }
+  expect(undeleted, 'no server-side cleanup delete refused').toBe(0)
+}
+
+test('worker notification "Done" completes an emulator todo quietly without focusing', async ({ context: laneContext }, testInfo) => {
+  await withSwNotifyActionEnv(laneContext, testInfo.project.use.baseURL, NOTIFY_DONE_USER, ['e2e-sw-done-store'], async ({ page, createdIds, rowDialogs, saved, swNotifications, dispatchClick, swCounts, pageFocusCalls, pendingCount }) => {
+    const LABEL = '#e2e_sw_done'
+    await page.evaluate(text => { window._create('#done'); window._create(text) }, `${LABEL}\n#todo close out the checklist`)
+    await expect.poll(() => savedId(page, LABEL), { message: 'todo saved', timeout: 30_000 }).toBeTruthy()
+    const todoId = (await savedId(page, LABEL))!
+    createdIds.add(todoId)
+    await saved()
+    await expect
+      .poll(() => page.evaluate(id => (window._item('#todoer') as any)?.store?.notify_seen?.[window._item('id:' + id, true)?.id ?? ''] ?? null, todoId), {
+        message: 'notifier recorded initial todo state',
+        timeout: 30_000,
+      })
+      .toBe('|main')
+
+    await writeStore(
+      'e2e-sw-done-store',
+      `global_store_${todoId}`,
+      { _agent: { state: { held: 'owner', reason: 'question', epoch: 1, rev: 1, surfaced: 1, updated: Date.now(), worktree: null, phase: 'idle', acked: {} } } },
+      NOTIFY_DONE_USER,
+      NOTIFY_DONE_SECRET,
+    )
+    await expect
+      .poll(() => swNotifications(`todoer:${todoId}`), { message: 'question notification offers standalone Done button', timeout: 30_000 })
+      .toEqual([{ title: '[question] close out the checklist', tag: `todoer:${todoId}`, body: LABEL, requireInteraction: true, actions: [{ action: 'done', title: 'Done' }], data: { source: 'todoer', item: todoId } }])
+
+    expect(await dispatchClick(`todoer:${todoId}`, 'done'), 'worker handled quiet done action').toEqual({ count: 1, waits: 1 })
+    expect(await swNotifications(`todoer:${todoId}`), 'done click closed notification').toEqual([])
+    await expect
+      .poll(() => page.evaluate(id => { const it = (window.__items as any[]).find(x => x.savedId === id); return it ? { text: it.text, savedText: it.savedText, saving: !!it.saving || !!it.saveTask || !!it.unackedWrites?.length } : null }, todoId), {
+        message: 'todo rewritten to #done and saved without deletion',
+        timeout: 30_000,
+      })
+      .toEqual({ text: `${LABEL}\n#done close out the checklist`, savedText: `${LABEL}\n#done close out the checklist`, saving: false })
+    expect(await swCounts(), 'done action neither focused nor opened a window').toEqual({ focus: 0, open: 0 })
+    expect(await pageFocusCalls(), 'done action did not call window.focus').toBe(0)
+    expect(await page.evaluate(() => (window as any).MindBox.get()), 'MindBox unchanged on done action').toBe('')
+    expect(await pendingCount(), 'done action left no stored pending click').toBe(0)
+    expect(rowDialogs, 'only /notify on confirmation dialog fired').toHaveLength(1)
+  })
+})
+
+test('worker notification "Clear bell" clears a waiting item row quietly without focusing and clips body at 200 chars', async ({ context: laneContext }, testInfo) => {
+  await withSwNotifyActionEnv(laneContext, testInfo.project.use.baseURL, NOTIFY_BELL_USER, [], async ({ page, createdIds, rowDialogs, saved, swNotifications, dispatchClick, swCounts, pageFocusCalls, pendingCount }) => {
+    const LABEL = '#e2e_sw_bell'
+    const longBody = 'b'.repeat(220)
+    await page.evaluate(text => void window._create(text), `${LABEL}\n${longBody}`)
+    await expect.poll(() => savedId(page, LABEL), { message: 'note saved', timeout: 30_000 }).toBeTruthy()
+    const noteId = (await savedId(page, LABEL))!
+    createdIds.add(noteId)
+    await saved()
+    await expect
+      .poll(() => page.evaluate(() => { const td = window._item('#todoer', true) as any; return !!td?.store?.item_seen && !!td?._global_store?.items_base && !td?.saving_global_store }), {
+        message: 'item notifier baseline and items_base stand',
+        timeout: 30_000,
+      })
+      .toBe(true)
+    const { localId, noteHash } = await page.evaluate(id => {
+      const it = window._item('id:' + id, true) as any
+      return { localId: it.id as string, noteHash: String(it.hash) }
+    }, noteId)
+    const todoerId = (await savedId(page, '#todoer'))!
+    const todoerStoreName = `global_store_${todoerId}`
+    const todoerDoc = (await storeDocId(todoerStoreName, NOTIFY_BELL_USER, NOTIFY_BELL_SECRET))!
+    createdIds.add(todoerDoc)
+    const todoerStore = await serverStore(todoerStoreName, NOTIFY_BELL_USER, NOTIFY_BELL_SECRET)
+    const stampAt = Date.now()
+    await writeStore(
+      todoerDoc,
+      todoerStoreName,
+      { ...todoerStore, _agent: { ...todoerStore?._agent, wrote: { [noteId]: { by: 'watcher', at: stampAt, hash: noteHash } } } },
+      NOTIFY_BELL_USER,
+      NOTIFY_BELL_SECRET,
+    )
+    await expect
+      .poll(async () => {
+        const list = await swNotifications(`todoer:${noteId}`)
+        if (list.length !== 1) return null
+        const n = list[0]
+        return { title: n.title, body: n.body, actions: n.actions, source: n.data.source, item: n.data.item, bellOk: typeof n.data.bell === 'string' && /^i:[0-9a-f]{1,8}:[0-9a-f]{1,8}$/.test(n.data.bell) }
+      }, { message: 'item notification clips body at 200 chars and offers Clear bell', timeout: 30_000 })
+      .toEqual({ title: `[item] ${LABEL}`, body: 'b'.repeat(199) + '…', actions: [{ action: 'bell', title: 'Clear bell' }], source: 'todoer', item: noteId, bellOk: true })
+    await expect(page.locator(`.todoer-widget .list-item-container[data-id="${localId}"][data-waits="item"]`), 'waiting item row shown').toHaveCount(1, { timeout: 15_000 })
+
+    expect(await dispatchClick(`todoer:${noteId}`, 'bell'), 'worker handled quiet bell action').toEqual({ count: 1, waits: 1 })
+    expect(await swNotifications(`todoer:${noteId}`), 'bell click closed notification').toEqual([])
+    await expect(page.locator(`.todoer-widget .list-item-container[data-id="${localId}"][data-waits="item"]`), 'waiting item row cleared').toHaveCount(0, { timeout: 15_000 })
+    await saved()
+    await expect
+      .poll(async () => (await serverStore(`global_store_${noteId}`, NOTIFY_BELL_USER, NOTIFY_BELL_SECRET))?._todoer?.cleared_items ?? null, {
+        message: 'stamp wait key persisted server-side',
+        timeout: 30_000,
+      })
+      .toEqual([`item|${stampAt}|${noteHash}`])
+    expect(await swCounts(), 'bell action neither focused nor opened a window').toEqual({ focus: 0, open: 0 })
+    expect(await pageFocusCalls(), 'bell action did not call window.focus').toBe(0)
+    expect(await page.evaluate(() => (window as any).MindBox.get()), 'MindBox unchanged on bell action').toBe('')
+    expect(await pendingCount(), 'bell action left no stored pending click').toBe(0)
+    expect(rowDialogs, 'only /notify on confirmation dialog fired').toHaveLength(1)
+  })
 })
 
 // pictures of selected-row states, written only where TASKS_SHOTS names a directory for them

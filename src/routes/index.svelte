@@ -170,6 +170,9 @@
     }
   }
 
+  const WRITE_CONFIRM_BLOCK_LENGTH = 256 * 1024
+  const WRITE_CONFIRM_WHOLE_LENGTH = 512 * 1024
+
   // creates a new item with the given text and options
   // third argument (attr) is used internally for installed and shared items
   // default mindbox_text == undefined maintains existing mindbox text, sensible for programmatic creation
@@ -524,6 +527,7 @@
       routed: window['_vault_routed'],
       containsOpaqueMarker,
     }
+    window['_write_confirm_length'] = Object.freeze({ whole: WRITE_CONFIRM_WHOLE_LENGTH, block: WRITE_CONFIRM_BLOCK_LENGTH })
     window['_parse_label'] = parseLabel
     window['_replace_tags'] = replaceTags
     window['_resolve_tags'] = resolveTags
@@ -1371,7 +1375,7 @@
       // the todoer's text had passed the 256 KB that stood here, so every update of it asked); a typed block's write
       // from 256 KB on, as before (a Run's asynchronous output reaches the item through it: _this.start). The count
       // is of the text's characters, not of the bytes it is stored in
-      const writeConfirmLength = (type.trim() ? 256 : 512) * 1024
+      const writeConfirmLength = type.trim() ? WRITE_CONFIRM_BLOCK_LENGTH : WRITE_CONFIRM_WHOLE_LENGTH
       if (text.length >= writeConfirmLength) {
         if (!confirm(`Write ${text.length} bytes (type '${type}') into ${this.name}?`)) return false // cancel write
       }
