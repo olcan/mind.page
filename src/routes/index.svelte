@@ -400,6 +400,7 @@
     window['_items'] = _items
     window['_exists'] = _exists
     window['_create'] = _create
+    window['_name_item'] = (id: string) => nameItemAsking(id)
     // item-land seam for the install-time autodep parent decision — ONE implementation (see
     // installTimeAutodepParent): lets #updater close the same runtime-graph edge the app's
     // install loops do when applying item updates. token falls back to the stored github token
@@ -6782,6 +6783,35 @@
     return removeZWSP(sel.toString()).replace(/\s+/g, ' ').trim()
   }
 
+  // prompt for a unique label on an unnamed item and prepend it under its last acknowledged time
+  function nameItemAsking(ref: string, refuse?: (msg: string) => void): Promise<string | null> {
+    const id = typeof ref == 'string' ? (_item(ref, true /* silent */)?.id ?? null) : null, raw = id != null ? __item(id) : null
+    if (fixed) return Promise.resolve(null) // a shared view names nothing (onEditorDone refuses there before it asks)
+    if (!raw || raw.labelUnique) return Promise.resolve(raw ? raw.name : null)
+    const err = raw.editing ? 'can not name an item while editing it' : !raw.editable ? 'can not name an item that is not editable' : ''
+    if (err) {
+      const was_focused = document.activeElement == textArea(-1)
+      if (refuse) refuse(err)
+      else _modal_alert(literalText(err), () => was_focused && textArea(-1).focus({ preventScroll: true }))
+      return Promise.resolve(null)
+    }
+    return (async () => {
+      await _modal_close() // close/cancel all modals
+      let typed = freeName(_labels()), refusal = '', target
+      do {
+        typed = await _modal_prompt('The selected item is unnamed. Name it (a unique label) to create a child under it:' + (refusal && '\n\n' + refusal), typed)
+        const index = typed != null ? indexFromId.get(id) : undefined
+        target = index !== undefined ? items[index] : null
+        // cancelled, deleted, uniquely named, opened in an editor, or locked meanwhile: end without writing or alerting
+        if (!target || target.labelUnique || target.editing || !target.editable) return null
+        refusal = nameRefusal(nameLabel(typed), _labels())
+      } while (refusal)
+      const name = nameLabel(typed)
+      // the last acknowledged time, not the query's soft touch (as the editor's alt+cmd save); known limit: it also replaces the time of a save still pending
+      if (target.savedTime) target.time = target.savedTime
+      return _item(id).write(labeledText(target.text, name), '' /* whole item */, { keep_time: true }) ? name : null
+    })()
+  }
   function onEditorDone(
     text: string,
     e: any = null,
@@ -7789,9 +7819,6 @@
     const unnamed =
       e && text == editorText && text.trim().startsWith('id:') ? _item(text.trim(), true /* silent */) : null
     if (unnamed && !__item(unnamed.id).labelUnique) {
-      const { id } = unnamed
-      if (__item(id).editing) return alert('can not name an item while editing it')
-      if (!__item(id).editable) return alert('can not name an item that is not editable')
       // capture any selected page text immediately BEFORE the naming dialog opens and replaces it;
       // creations that open no editor (editing == false) or carry no key quote nothing (see below)
       const quote = editing ? (quoted ?? (key ? selectionQuote() : '')) : ''
@@ -7799,26 +7826,9 @@
       const named = carryInput((name: string) =>
         onEditorDone(name, e, false, run, save, editing, attr, ignore_command, return_alerts, mindbox, quote)
       )
-      return (window['_mindbox_return'] = (async () => {
-        await _modal_close() // close/cancel all modals
-        let typed = freeName(_labels())
-        let refusal = ''
-        do {
-          typed = await _modal_prompt(
-            'The selected item is unnamed. Name it (a unique label) to create a child under it:' +
-              (refusal && '\n\n' + refusal),
-            typed
-          )
-          if (typed == null || !_exists(id)) return // cancelled, or the item deleted meanwhile: nothing to name
-          refusal = nameRefusal(nameLabel(typed), _labels())
-        } while (refusal)
-        const name = nameLabel(typed)
-        const target = __item(id)
-        // the last acknowledged time, not the query's soft touch (as the editor's alt+cmd save); known limit: it also replaces the time of a save still pending
-        if (target.savedTime) target.time = target.savedTime
-        if (!_item(id).write(labeledText(target.text, name), '' /* whole item */, { keep_time: true })) return
-        return named(name)
-      })())
+      let refused = false, alertRet: any
+      const asked = nameItemAsking(unnamed.id, msg => { refused = true; alertRet = alert(msg) })
+      return refused ? alertRet : (window['_mindbox_return'] = asked.then(name => (name ? named(name) : undefined)))
     }
 
     // if item text matches an existing _unique_ label, then we append '/# ' to avoid conflict w/ target item

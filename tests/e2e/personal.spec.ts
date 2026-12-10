@@ -281,6 +281,7 @@ test('shared items are stored in the clear and visible to anonymous visitors by 
     expect(await visitor.evaluate(() => window._readonly)).toBe(true)
     expect(await visitor.evaluate(() => window._items().map(item => item.name))).toEqual(['#e2e_shared'])
     expect(await visitor.evaluate(() => window.__hideIndex)).toBe(1) // shown, not just accessible
+    expect(await visitor.evaluate(() => (window as any)._name_item('#e2e_shared')), 'shared view resolves _name_item to null').toBeNull()
     // the header names the sharer via /user/<uid> (the display name of the signed-in profile)
     await expect(visitor.locator('.header .status .center .subtitle')).toHaveText(/shared by Alice/)
   } finally {

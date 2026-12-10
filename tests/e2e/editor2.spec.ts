@@ -1666,6 +1666,164 @@ test('deferred _create naming dialog applies mindbox_text while pending, keeps i
   }
 })
 
+test('window._name_item names an unnamed item without creating a child, returns null on cancel, reopens on refused names, alerts while editing, returns an existing unique name immediately, and returns null for an unknown id', async ({ page }) => {
+  await deleteNamed()
+  await loadAdmin(page)
+  const errors: string[] = []
+  page.on('pageerror', error => errors.push(String(error)))
+  const TAKEN = '#e2e_cn_ni_taken'
+  const texts = [
+    'e2e_cn ni accept',
+    'e2e_cn ni cancel',
+    'e2e_cn ni refuse',
+    'e2e_cn ni editing',
+    `${TAKEN} already named`,
+    'e2e_cn ni renamed',
+    'e2e_cn ni locked',
+  ]
+  let created: { id: string; saved: string }[] = []
+  try {
+    created = await createdItems(page, texts)
+    const [acc, can, ref, edt, taken, ren, lck] = created
+    await expect.poll(async () => (await stored(created.map(c => c.saved))).map(([t]) => t), { timeout: 30_000 }).toEqual(texts)
+    const countBefore = await page.evaluate(() => window.__items.length)
+    const [[, accTime], [, canTime]] = await stored([acc.saved, can.saved])
+
+    // (a) accept: promise resolves to the written label, text starts with it, name equals it, time kept, no child created
+    await page.evaluate(id => { ;(window as any).__ni = (window as any)._name_item(id) }, acc.id)
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_0'))
+    await page.keyboard.press('Enter')
+    await expect(page.locator('.modal')).toBeHidden()
+    expect(await page.evaluate(async () => await (window as any).__ni), 'accept resolves with #thread_0').toBe('#thread_0')
+    expect(
+      await page.evaluate(id => {
+        const it = window._item(id, true)!
+        return [it.text, it.name, window.__items.length, window._exists('#thread_0/0')]
+      }, acc.id),
+      'accept prepends label without creating a child',
+    ).toEqual([`#thread_0 ${texts[0]}`, '#thread_0', countBefore, false])
+    await expect.poll(() => stored([acc.saved]), { timeout: 30_000 }).toEqual([[`#thread_0 ${texts[0]}`, accTime]])
+
+    // (b) cancel: resolves strictly to null and writes nothing
+    await page.evaluate(id => { ;(window as any).__ni = (window as any)._name_item(id) }, can.id)
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_1'))
+    await page.keyboard.press('Escape')
+    await expect(page.locator('.modal')).toBeHidden()
+    expect(await page.evaluate(async () => (await (window as any).__ni) === null), 'cancel resolves strictly to null').toBe(true)
+    expect(
+      await page.evaluate(id => [window._item(id, true)!.text, window._item(id, true)!.name, window._exists('#thread_1'), window.__items.length], can.id),
+      'cancel leaves item and count untouched',
+    ).toEqual([texts[1], `id:${can.id}`, false, countBefore])
+    expect(await stored([can.saved]), 'cancel writes nothing to server').toEqual([[texts[1], canTime]])
+
+    // (c) refused name reopens dialog with the reason, then valid name accepts without creating a child
+    await page.evaluate(id => { ;(window as any).__ni = (window as any)._name_item(id) }, ref.id)
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_1'))
+    await page.keyboard.type(TAKEN.slice(1))
+    await page.keyboard.press('Enter')
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered(TAKEN.slice(1)))
+    expect(await dialog(page), 'taken name shows refusal reason').toEqual([NAME_PROMPT, `An item is already labeled ${TAKEN}.`])
+    await page.keyboard.type('e2e_cn_ni_ok')
+    await page.keyboard.press('Enter')
+    await expect(page.locator('.modal')).toBeHidden()
+    expect(await page.evaluate(async () => await (window as any).__ni), 'accept after refusal resolves with label').toBe('#e2e_cn_ni_ok')
+    expect(
+      await page.evaluate(id => [window._item(id, true)!.text, window._item(id, true)!.name, window.__items.length, window._exists('#e2e_cn_ni_ok/0')], ref.id),
+      'accept after refusal writes label without creating a child',
+    ).toEqual([`#e2e_cn_ni_ok ${texts[2]}`, '#e2e_cn_ni_ok', countBefore, false])
+    await expect.poll(async () => (await stored([ref.saved]))[0][0], { timeout: 30_000 }).toBe(`#e2e_cn_ni_ok ${texts[2]}`)
+
+    // (d) item open in an editor: shows app's alert and resolves strictly to null
+    await selected(page, `id:${edt.id}`)
+    await expect.poll(() => page.evaluate(id => !!window._item(id, true)?.elem, edt.id), { timeout: 10_000 }).toBe(true)
+    await page.locator(`.column:not(.hidden) #item-${edt.id} p`).first().click()
+    await expect(page.locator(`#textarea-${edt.id}`)).toBeFocused()
+    await page.evaluate(id => { ;(window as any).__ni = (window as any)._name_item(id) }, edt.id)
+    await expect.poll(() => dialog(page), { timeout: 30_000 }).toEqual(['can not name an item while editing it'])
+    await page.keyboard.press('Escape')
+    await expect(page.locator('.modal')).toBeHidden()
+    expect(await page.evaluate(async () => (await (window as any).__ni) === null), 'editing refusal resolves strictly to null').toBe(true)
+    expect(await page.evaluate(id => window._item(id, true)!.text, edt.id), 'editing item text unchanged').toBe(texts[3])
+    await page.locator(`#textarea-${edt.id}`).press('Escape')
+
+    // (e) already uniquely named item: resolves with its name at once, without a dialog
+    const existing = await page.evaluate(async id => {
+      const p = (window as any)._name_item(id)
+      const visBefore = (window as any)._modal_visible()
+      const res = await p
+      return { res, visBefore, visAfter: (window as any)._modal_visible(), text: window._item(id, true)!.text }
+    }, taken.id)
+    expect(existing, 'already named item returns its name with no dialog').toEqual({ res: TAKEN, visBefore: false, visAfter: false, text: texts[4] })
+
+    // (f) unknown id: resolves strictly to null, without a dialog
+    const missing = await page.evaluate(async () => {
+      const p = (window as any)._name_item('e2e_cn_ni_missing')
+      const visBefore = (window as any)._modal_visible()
+      const res = await p
+      return { isNull: res === null, visBefore, visAfter: (window as any)._modal_visible() }
+    })
+    expect(missing, 'unknown id returns null with no dialog').toEqual({ isNull: true, visBefore: false, visAfter: false })
+
+    // (g) item acquires a unique label while the prompt is open: accepting another name ends cleanly with null and preserves the newer label and text
+    const REMOTE_TEXT = '#remote fresh #todo'
+    await page.evaluate(id => { ;(window as any).__ni = (window as any)._name_item(id) }, ren.id)
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_1'))
+    expect(
+      await page.evaluate(([id, text]) => [window._item(id, true)!.write(text, ''), window._item(id, true)!.name], [ren.id, REMOTE_TEXT] as const),
+      'writing unique label via real item API while prompt is open updates item name to #remote',
+    ).toEqual([true, '#remote'])
+    await page.keyboard.type('e2e_cn_ni_mine')
+    await page.keyboard.press('Enter')
+    await expect(page.locator('.modal')).toBeHidden()
+    expect(await page.evaluate(async () => await (window as any).__ni), 'concurrently named item resolves strictly to null').toBeNull()
+    expect(
+      await page.evaluate(id => {
+        const it = window._item(id, true)!
+        return [it.text, it.name, window._exists('#e2e_cn_ni_mine'), window.__items.length, (window as any)._modal_visible()]
+      }, ren.id),
+      'first unique label and text survive with no extra label or alert',
+    ).toEqual([REMOTE_TEXT, '#remote', false, countBefore, false])
+    await expect.poll(async () => (await stored([ren.saved]))[0][0], { timeout: 30_000 }).toBe(REMOTE_TEXT)
+
+    // (h) item locked while the prompt is open via _Item's editable setter (same setter /_unedit invokes, keeping editing false to isolate !editable): accept resolves strictly to null and writes nothing
+    await page.evaluate(id => { ;(window as any).__ni = (window as any)._name_item(id) }, lck.id)
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_1'))
+    const lockState = await page.evaluate(id => {
+      const it = window._item(id, true) as any
+      it.editable = false
+      return { editable: it.editable, editing: it.editing, name: it.name }
+    }, lck.id)
+    expect(lockState, 'item is locked while not editing and still unnamed').toEqual({ editable: false, editing: false, name: `id:${lck.id}` })
+    await expect.poll(
+      () => page.evaluate(() => window.__items.every((item: any) => !item.saving && !item.saveTask && !item.unackedWrites?.length)),
+      { timeout: 30_000 },
+    ).toBe(true)
+    const lckBeforeConfirm = await stored([lck.saved])
+    const lckHistBefore = (await firestore().collection('history').where('item', '==', lck.saved).get()).size
+    await page.keyboard.type('e2e_cn_ni_locked')
+    await page.keyboard.press('Enter')
+    await expect(page.locator('.modal')).toBeHidden()
+    expect(await page.evaluate(async () => await (window as any).__ni), 'locked-while-open item resolves strictly to null').toBeNull()
+    expect(
+      await page.evaluate(id => {
+        const it = window._item(id, true)!
+        return [it.text, it.name, window._exists('#e2e_cn_ni_locked'), window.__items.length, (window as any)._modal_visible()]
+      }, lck.id),
+      'locked-while-open item stays unwritten with no alert',
+    ).toEqual([texts[6], `id:${lck.id}`, false, countBefore, false])
+    await expect.poll(
+      () => page.evaluate(() => window.__items.every((item: any) => !item.saving && !item.saveTask && !item.unackedWrites?.length)),
+      { timeout: 30_000 },
+    ).toBe(true)
+    expect(await stored([lck.saved]), 'locked-while-open item text and time unchanged on server after confirm').toEqual(lckBeforeConfirm)
+    expect((await firestore().collection('history').where('item', '==', lck.saved).get()).size, 'locked-while-open confirm adds no history row').toBe(lckHistBefore)
+    expect(errors, 'no pageerrors during window._name_item checks').toEqual([])
+  } finally {
+    for (const item of created) await firestore().collection('items').doc(item.saved).delete().catch(() => {})
+    await deleteNamed()
+  }
+})
+
 test('the create key seeds non-collapsed page text selected outside editable fields as an unsaved draft in a new child editor, leaving the initial stored document at the scaffold, preserving characters verbatim on save, skipping macro eval while open, and quoting nothing for editable fields, empty selections, non-child or non-editing creations', async ({ page }) => {
   await deleteNamed()
   await loadAdmin(page)

@@ -8024,7 +8024,7 @@ test('voice button click starts window._voice with decoded canonical section ren
   expect(undeleted, 'known item docs and user doc deleted on the server').toBe(0)
 })
 
-test('voice chat button and Shift+V call window._voice_talk for named todo or new chat, hold on unnamed todo, absent without _voice_talk', async ({ browser }) => {
+test('voice chat button and Shift+V call window._voice_talk for named todo, name unnamed todo first via dialog, show globally for new chat, absent without _voice_talk', async ({ browser }) => {
   const db = firestore()
   const stale = await db.collection('items').where('user', '==', VOICE_TALK_USER.uid).get()
   for (const doc of stale.docs) await doc.ref.delete()
@@ -8095,9 +8095,12 @@ test('voice chat button and Shift+V call window._voice_talk for named todo or ne
     await page.addInitScript(() => {
       const w = window as any
       const calls: any[] = []
+      const active: (boolean | null)[] = []
       w.__talkCalls = calls
+      w.__talkActive = active
       w._voice_talk = (arg: any) => {
         calls.push(arg)
+        active.push(navigator.userActivation?.isActive ?? null)
       }
     })
     await page.reload()
@@ -8112,16 +8115,22 @@ test('voice chat button and Shift+V call window._voice_talk for named todo or ne
     const namedText = `#vt_item\n#todo voice talk check\n${encodeInert('agent\nReady for a voice chat reply.')}`
     await page.evaluate(t => void window._create(t), namedText)
     await page.evaluate(() => void window._create('unnamed talk check #todo'))
+    await page.evaluate(() => void window._create('unnamed talk cancel #todo'))
     await saved()
     const vtSavedId = await savedId(page, '#vt_item')
     expect(vtSavedId, '#vt_item saved').toBeTruthy()
     const unnamedInfo = await page.evaluate(() => {
-      const raw = ((window as any).__items as any[]).find(i => String(i.text ?? '').includes('unnamed talk check'))
-      const it = raw ? (window._item(raw.id, true) as any) : null
-      return raw ? { savedId: raw.savedId as string, label: (it?.label ?? '') as string } : null
+      const find = (needle: string) => {
+        const raw = ((window as any).__items as any[]).find(i => String(i.text ?? '').includes(needle))
+        const it = raw ? (window._item(raw.id, true) as any) : null
+        return raw ? { id: raw.id as string, savedId: raw.savedId as string, label: (it?.label ?? '') as string } : null
+      }
+      return { accept: find('unnamed talk check'), cancel: find('unnamed talk cancel') }
     })
-    expect(unnamedInfo?.savedId, 'unnamed todo saved').toBeTruthy()
-    expect(unnamedInfo?.label, 'unnamed todo has empty label').toBe('')
+    expect(unnamedInfo.accept?.savedId, 'unnamed todo saved').toBeTruthy()
+    expect(unnamedInfo.accept?.label, 'unnamed todo has empty label').toBe('')
+    expect(unnamedInfo.cancel?.savedId, 'second unnamed todo saved').toBeTruthy()
+    expect(unnamedInfo.cancel?.label, 'second unnamed todo has empty label').toBe('')
 
     const namedRow = page.locator('.todoer-widget').first().locator('.list > .list-item-container', { hasText: '#vt_item' }).locator('.list-item')
     const unnamedRow = page.locator('.todoer-widget').first().locator('.list > .list-item-container', { hasText: 'unnamed talk check' }).locator('.list-item')
@@ -8174,29 +8183,85 @@ test('voice chat button and Shift+V call window._voice_talk for named todo or ne
     expect(await page.evaluate(() => (window as any).__talkCalls[1]), 'Shift+V passes same { item }').toEqual({ item: expectedItem })
     expect(await page.evaluate(() => (window as any).__vtKeys.at(-1)?.defaultPrevented), 'Shift+V on named todo prevented').toBe(true)
 
-    // Unnamed todo: kind held -> no talk button and Shift+V calls nothing
-    await page.evaluate(id => (window._item(id, true) as any).select(), unnamedInfo!.savedId)
-    await expect(mindbox(page), 'MindBox selects unnamed todo by saved id').toHaveValue(`id:${unnamedInfo!.savedId}`, { timeout: 10_000 })
-    await expect(page.locator('.key-buttons-guests > button[data-guest="history"]'), 'strip drawn for unnamed todo').toBeVisible({ timeout: 10_000 })
-    await expect(talkBtn, 'no talk button for unnamed todo').toHaveCount(0)
-    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
-    const keysBeforeHeld = await page.evaluate(() => (window as any).__vtKeys.length)
-    await page.keyboard.press('Shift+V')
-    await expect.poll(() => page.evaluate(() => (window as any).__vtKeys.length), { message: 'Shift+V keydown delivered on unnamed todo', timeout: 5_000 }).toBe(keysBeforeHeld + 1)
-    expect(
-      await page.evaluate(() => [(window as any).__talkCalls.length, (window as any).__vtKeys.at(-1)?.defaultPrevented]),
-      'Shift+V on unnamed todo calls nothing and is not prevented',
-    ).toEqual([2, false])
+    const modalInput = () =>
+      page.evaluate(() => {
+        const input = document.querySelector('#modal-input') as HTMLInputElement | null
+        return input && { value: input.value, start: input.selectionStart, end: input.selectionEnd, focused: document.activeElement === input }
+      })
 
-    // Nothing selected: Shift+V calls stand-in once with { item: null }
+    // Unnamed todo: talk button opens naming dialog with free name offered; Enter names item and starts voice chat with active user gesture
+    await page.evaluate(id => (window._item(id, true) as any).select(), unnamedInfo.accept!.savedId)
+    await expect(mindbox(page), 'MindBox selects unnamed todo by saved id').toHaveValue(`id:${unnamedInfo.accept!.savedId}`, { timeout: 10_000 })
+    await expect(talkBtn, 'talk button visible for unnamed todo').toBeVisible({ timeout: 10_000 })
+    await expect.poll(() => talkBtn.getAttribute('title'), { message: 'unnamed todo tooltip explains naming first', timeout: 5_000 }).toBe('Ask for a name, then voice chat (Shift+v)')
+    await talkBtn.click()
+    await expect.poll(modalInput, { message: 'naming dialog offers thread_0 selected', timeout: 10_000 }).toEqual({ value: 'thread_0', start: 0, end: 8, focused: true })
+    await page.keyboard.press('Enter')
+    await expect(page.locator('.modal'), 'naming dialog closed on Enter').toBeHidden({ timeout: 10_000 })
+    await expect.poll(() => page.evaluate(() => (window as any).__talkCalls.length), { message: 'Enter invokes _voice_talk once after naming', timeout: 5_000 }).toBe(3)
+    const namedAfter = await page.evaluate(id => {
+      const it = window._item(id, true) as any
+      return { id: it.id, saved_id: it.saved_id, label: it.label, name: it.name, text: it.text, hasChild: window._exists('#thread_0/0') }
+    }, unnamedInfo.accept!.savedId)
+    expect(namedAfter, 'unnamed todo received #thread_0 with no child created').toEqual({
+      id: unnamedInfo.accept!.id,
+      saved_id: unnamedInfo.accept!.savedId,
+      label: '#thread_0',
+      name: '#thread_0',
+      text: '#thread_0 unnamed talk check #todo',
+      hasChild: false,
+    })
+    expect(await page.evaluate(() => (window as any).__talkCalls[2]), 'voice talk receives newly named item fields').toEqual({
+      item: { id: namedAfter.id, saved_id: namedAfter.saved_id, label: '#thread_0', name: '#thread_0' },
+    })
+    expect(await page.evaluate(() => (window as any).__talkActive[2]), 'userActivation.isActive is true inside _voice_talk after Enter').toBe(true)
+
+    // Second unnamed todo: unfocused Shift+V opens naming dialog; Escape writes nothing and does not call _voice_talk
+    await page.evaluate(id => (window._item(id, true) as any).select(), unnamedInfo.cancel!.savedId)
+    await expect(mindbox(page), 'MindBox selects second unnamed todo by saved id').toHaveValue(`id:${unnamedInfo.cancel!.savedId}`, { timeout: 10_000 })
+    await expect(page.locator(`.container.target #item-${unnamedInfo.cancel!.id}`), 'second unnamed todo target visible').toBeVisible({ timeout: 10_000 })
+    await expect.poll(() => page.evaluate(() => !(window as any)._mindboxDebounced), { message: 'selection settled before Shift+V', timeout: 5_000 }).toBe(true)
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await page.keyboard.press('Shift+V')
+    await expect.poll(modalInput, { message: 'naming dialog opened by Shift+V offers thread_1 selected', timeout: 10_000 }).toEqual({ value: 'thread_1', start: 0, end: 8, focused: true })
+    expect(await page.evaluate(() => (window as any).__vtKeys.at(-1)?.defaultPrevented), 'Shift+V on unnamed todo prevented').toBe(true)
+    await page.keyboard.press('Escape')
+    await expect(page.locator('.modal'), 'naming dialog closed on Escape').toBeHidden({ timeout: 10_000 })
+    expect(
+      await page.evaluate(id => {
+        const it = window._item(id, true) as any
+        return [(window as any).__talkCalls.length, it.text, it.name, window._exists('#thread_1')]
+      }, unnamedInfo.cancel!.savedId),
+      'Escape leaves second unnamed todo unchanged with no _voice_talk call',
+    ).toEqual([3, 'unnamed talk cancel #todo', `id:${unnamedInfo.cancel!.id}`, false])
+    await saved()
+
+    // Nothing selected: talk button visible in global view (click calls with { item: null }), and Shift+V calls stand-in once with { item: null }
     await page.keyboard.press('Escape')
     await expect(mindbox(page), 'MindBox cleared').toHaveValue('', { timeout: 10_000 })
     await expect(page.locator('.container.target'), 'no target item selected').toHaveCount(0, { timeout: 10_000 })
+    await expect(talkBtn, 'talk button visible globally with no selection').toBeVisible({ timeout: 10_000 })
+    await expect
+      .poll(
+        () =>
+          talkBtn.evaluate(el => ({
+            title: (el as HTMLButtonElement).title,
+            optional: (el as HTMLElement).dataset.optional ?? null,
+            order: [...(el.parentElement?.children ?? [])].map(c => (c as HTMLElement).dataset.guest ?? ''),
+          })),
+        { message: 'global talk button tooltip, optional mark, and placement before fixed buttons', timeout: 5_000 },
+      )
+      .toEqual({ title: 'Start a new voice chat (Shift+v)', optional: '1', order: ['talk', 'dnd', 'up', 'down'] })
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await talkBtn.click()
+    await expect.poll(() => page.evaluate(() => (window as any).__talkCalls.length), { message: 'global talk button calls _voice_talk once with null item', timeout: 5_000 }).toBe(4)
+    expect(await page.evaluate(() => (window as any).__talkCalls[3]), 'global button passes { item: null }').toEqual({ item: null })
+    expect(await page.evaluate(() => Object.keys((window as any).__talkCalls[3])), 'global button argument has only item').toEqual(['item'])
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
     await page.keyboard.press('Shift+V')
-    await expect.poll(() => page.evaluate(() => (window as any).__talkCalls.length), { message: 'Shift+V calls _voice_talk for new chat', timeout: 5_000 }).toBe(3)
-    expect(await page.evaluate(() => (window as any).__talkCalls[2]), 'new chat passes { item: null }').toEqual({ item: null })
-    expect(await page.evaluate(() => Object.keys((window as any).__talkCalls[2])), 'new chat argument has only item').toEqual(['item'])
+    await expect.poll(() => page.evaluate(() => (window as any).__talkCalls.length), { message: 'Shift+V calls _voice_talk for new chat', timeout: 5_000 }).toBe(5)
+    expect(await page.evaluate(() => (window as any).__talkCalls[4]), 'new chat passes { item: null }').toEqual({ item: null })
+    expect(await page.evaluate(() => Object.keys((window as any).__talkCalls[4])), 'new chat argument has only item').toEqual(['item'])
 
     // With both voice functions present, talk stands immediately before voice; optional screenshots under TALK_SHOTS_DIR
     const shotsDir = process.env.TALK_SHOTS_DIR
@@ -8375,7 +8440,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await page.evaluate(() => void window._create('#sm_two\n#todo second shortcuts todo'))
     await expect.poll(() => savedId(page, '#sm_two'), { timeout: 30_000 }).toBeTruthy()
     await expect.poll(() => page.locator('.todoer-widget').first().locator('.list-item-container').count(), { timeout: 30_000 }).toBe(3)
-    await expect.poll(() => page.evaluate(() => ((window as any)._shortcuts?.todoer ?? []).length), { timeout: 30_000 }).toBe(24)
+    await expect.poll(() => page.evaluate(() => ((window as any)._shortcuts?.todoer ?? []).length), { timeout: 30_000 }).toBe(25)
 
     const mainRows = () =>
       page.evaluate(() => {
@@ -8428,7 +8493,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await menu.locator('.tabs > button', { hasText: 'window' }).click()
     await expect
       .poll(() => shown().then(s => s && [s.view, s.on, s.where, s.sections]), { message: 'window tab switches view and keeps menu open', timeout: 5_000 })
-      .toEqual(['window', ['window'], null, [['todoer', 24]]])
+      .toEqual(['window', ['window'], null, [['todoer', 25]]])
     const windowRows = await rowsShown()
     expect(windowRows[0], 'reference view includes condition in brackets').toBe(
       'j\tthe next row (a row is selected: through every list on the page, round and round)',
@@ -8457,7 +8522,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await menu.locator('.tabs > button', { hasText: 'all' }).click()
     await expect
       .poll(() => shown().then(s => s && [s.view, s.on, s.sections]), { message: 'all tab switches view and keeps menu open', timeout: 5_000 })
-      .toEqual(['all', ['all'], [['todoer', 24]]])
+      .toEqual(['all', ['all'], [['todoer', 25]]])
 
     await menu.locator('.tabs > button', { hasText: 'now' }).click()
     await expect
@@ -8971,7 +9036,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     ])
     await menu.locator('.tabs > button', { hasText: 'window' }).click()
     await expect.poll(() => shown().then(s => s?.sections), { timeout: 5_000 }).toEqual([
-      ['todoer', 24],
+      ['todoer', 25],
       ['extra item', 3],
     ])
     await menu.locator('.tabs > button', { hasText: 'box' }).click()
