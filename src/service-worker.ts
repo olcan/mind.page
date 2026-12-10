@@ -12,7 +12,7 @@ import { createIdbPendingStore, createNotificationClickRelay } from './notificat
 // NOTIFICATION CLICK CONTRACT (protocol v2; page-agnostic; never reads inside notification.data):
 // - On non-shared origins (`durableNotificationRelay(location.hostname)`), the worker answers
 //   `{ type: 'mindpage:notificationclick:hello' }` with
-//   `{ type: 'mindpage:notificationclick:relay', version: 2 }` to the sender, and persists clicks
+//   `{ type: 'mindpage:notificationclick:relay', version: 2, talk: true }` to the sender, and persists clicks
 //   in IndexedDB (`mindpage-notification-clicks`, v1, single `pending` store, 5-minute TTL) until
 //   a document acknowledges them with `{ type: 'mindpage:notificationclick:received', id }` or an
 //   account clear sends `{ type: 'mindpage:notificationclick:clear' }`. On isolated shared-page
@@ -45,6 +45,11 @@ import { createIdbPendingStore, createNotificationClickRelay } from './notificat
 //   (`clients.openWindow(registration.scope)`), sharing one
 //   in-memory opening across overlapping clicks, writes the opened window's id onto unassigned
 //   clicks, and leaves clicks stored unassigned on a refused or null open.
+// - Exception: `action === 'talk'` closes the notification and probes currently open eligible
+//   windows using the same selection order on dedicated message types
+//   (`mindpage:notificationclick:talk:query` and `mindpage:notificationclick:talk`). A talk click
+//   is not stored in IndexedDB (a late acknowledgement after the deadline can still reach the
+//   store's removal path), does not focus any window, wait behind a cold open, or call `openWindow`.
 // - On `{ type: 'mindpage:notificationclick:ready' }`, for every stored click (oldest first,
 //   without deleting until `received`) addressed to the sender, unassigned, or addressed to a client
 //   no longer among live window clients, the worker takes a turn if a handler currently owns that

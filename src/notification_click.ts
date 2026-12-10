@@ -3,11 +3,12 @@
 // CONTRACT between the app's service worker and page/item code:
 // - page -> worker (`registration.active.postMessage`):
 //     { type: 'mindpage:notificationclick:hello' }
-//   answered to the sender with `{ type: 'mindpage:notificationclick:relay', version: 2 }` on
-//   non-shared origins; the page accepts the answer ONLY from the specific worker it asked (no
-//   answer without a source, none before a worker was asked), sets `window._notification_click_relay`
-//   and `window._notification_click_worker`, and dispatches a `mindpage:notificationclick:relay`
-//   event on `window`.
+//   answered to the sender with `{ type: 'mindpage:notificationclick:relay', version: 2, talk: true }`
+//   on non-shared origins (`talk` is additive; released pages ignore it); the page accepts the answer
+//   ONLY from the specific worker it asked (no answer without a source, none before a worker was asked),
+//   sets `window._notification_click_relay`, `window._notification_click_worker`, and (when `talk === true`)
+//   `window._notification_click_talk = true`, and dispatches a `mindpage:notificationclick:relay` event
+//   on `window`.
 //     { type: 'mindpage:notificationclick:ready' }
 //   sent by a window once its listener stands and its items are loaded (and again whenever a new
 //   worker is confirmed); for every stored click eligible for that sender (oldest first, without
@@ -63,6 +64,12 @@
 //   originally eligible windows are tried in released order (a `canHandle: false` answer removes
 //   nobody) with the full `ACK_TOTAL_BUDGET_MS` budget (time spent waiting for a `ready` turn is
 //   not charged to that budget). Single-window and cold-open paths skip discovery.
+//   Exception: `action === 'talk'` (`NOTIFICATION_CLICK_TALK_ACTION`) closes the notification and
+//   probes currently eligible windows in the same order using dedicated message types
+//   (`mindpage:notificationclick:talk:query` and `mindpage:notificationclick:talk`, ignored by older
+//   list code). A talk click is not stored in IndexedDB (though a late acknowledgement arriving after
+//   the deadline can still reach the store's removal path), does not focus any window, does not wait
+//   behind a cold open, and does not call `openWindow` when no window is open.
 // - storage: single IndexedDB object store (`mindpage-notification-clicks`, v1, store `pending`
 //   with autoIncrement `seq`, 5-minute TTL checked at next store use; disabled on isolated
 //   shared-page hosts). Clicks nobody answered stay unassigned (`clientId: null`) so any app
@@ -127,6 +134,9 @@ export const NOTIFICATION_CLICK_RELAY_VERSION = 2
 export const NOTIFICATION_CLICK_READY = 'mindpage:notificationclick:ready'
 export const NOTIFICATION_CLICK_RECEIVED = 'mindpage:notificationclick:received'
 export const NOTIFICATION_CLICK_CLEAR = 'mindpage:notificationclick:clear'
+export const NOTIFICATION_CLICK_TALK_ACTION = 'talk'
+export const NOTIFICATION_CLICK_TALK_TYPE = 'mindpage:notificationclick:talk'
+export const NOTIFICATION_CLICK_TALK_QUERY = 'mindpage:notificationclick:talk:query'
 export const NOTIFICATION_RELAY_ACCOUNT_KEY = 'mindpage_notification_account'
 export const CLEAR_RELAY_WAIT_MS = 500
 
@@ -145,7 +155,7 @@ export const PENDING_DB_VERSION = 1
 export const PENDING_STORE_NAME = 'pending'
 
 export type NotificationClickMessage = {
-  type: typeof NOTIFICATION_CLICK_TYPE
+  type: typeof NOTIFICATION_CLICK_TYPE | typeof NOTIFICATION_CLICK_TALK_TYPE
   id: string
   tag: string
   data: unknown
@@ -153,7 +163,7 @@ export type NotificationClickMessage = {
 }
 
 export type NotificationClickQueryMessage = {
-  type: typeof NOTIFICATION_CLICK_QUERY
+  type: typeof NOTIFICATION_CLICK_QUERY | typeof NOTIFICATION_CLICK_TALK_QUERY
   id: string
   tag: string
   data: unknown
@@ -170,6 +180,7 @@ export type NotificationClickStatusMessage = {
 export type NotificationRelayHelloAnswer = {
   type: typeof NOTIFICATION_CLICK_RELAY
   version: typeof NOTIFICATION_CLICK_RELAY_VERSION
+  talk: true
 }
 
 export type PendingClickRecord = {
@@ -263,6 +274,7 @@ export type ClearNotificationRelayResult = 'posted' | 'no_worker' | 'timed_out' 
 export type RelayWindowLike = {
   _notification_click_relay?: string
   _notification_click_worker?: RelayWorkerLike
+  _notification_click_talk?: boolean
   _notification_account_left?: boolean
   dispatchEvent?(event: Event): boolean
 }
@@ -294,6 +306,7 @@ export function markNotificationAccountLeft(win: RelayWindowLike | null | undefi
   win._notification_account_left = true
   delete win._notification_click_relay
   delete win._notification_click_worker
+  delete win._notification_click_talk
 }
 
 // Posts `{ type: 'mindpage:notificationclick:clear' }` to the page's service worker: at once to a
@@ -512,6 +525,7 @@ export function attachNotificationRelayHandshake(sw: RelayContainerLike, win: Re
   const clearConfirmed = () => {
     delete win._notification_click_relay
     delete win._notification_click_worker
+    delete win._notification_click_talk
   }
 
   const probeWorker = (worker: RelayWorkerLike | null | undefined) => {
@@ -539,7 +553,7 @@ export function attachNotificationRelayHandshake(sw: RelayContainerLike, win: Re
     })
   }
 
-  sw.addEventListener('message', (e: { isTrusted?: boolean; target?: unknown; source?: unknown; data?: { type?: unknown; version?: unknown } }) => {
+  sw.addEventListener('message', (e: { isTrusted?: boolean; target?: unknown; source?: unknown; data?: { type?: unknown; version?: unknown; talk?: unknown } }) => {
     if (win._notification_account_left) return
     if (
       e.isTrusted === true &&
@@ -549,11 +563,20 @@ export function attachNotificationRelayHandshake(sw: RelayContainerLike, win: Re
       e.data?.type === NOTIFICATION_CLICK_RELAY &&
       e.data?.version === NOTIFICATION_CLICK_RELAY_VERSION
     ) {
-      if (win._notification_click_worker === probedWorker && win._notification_click_relay === NOTIFICATION_CLICK_TYPE) return
+      const talk = e.data?.talk === true
+      if (
+        win._notification_click_worker === probedWorker &&
+        win._notification_click_relay === NOTIFICATION_CLICK_TYPE &&
+        (win._notification_click_talk === true) === talk
+      ) return
       win._notification_click_relay = NOTIFICATION_CLICK_TYPE
       win._notification_click_worker = probedWorker
+      if (talk) win._notification_click_talk = true
+      else delete win._notification_click_talk
       if (typeof win.dispatchEvent === 'function') {
-        const detail = { worker: probedWorker, version: NOTIFICATION_CLICK_RELAY_VERSION }
+        const detail = talk
+          ? { worker: probedWorker, version: NOTIFICATION_CLICK_RELAY_VERSION, talk: true }
+          : { worker: probedWorker, version: NOTIFICATION_CLICK_RELAY_VERSION }
         const ev =
           typeof CustomEvent === 'function'
             ? new CustomEvent(NOTIFICATION_CLICK_RELAY, { detail })
@@ -870,7 +893,8 @@ export function createNotificationClickRelay(store: PendingClickStore | null, op
   ): Promise<void> {
     clickState.showing = new Map()
     if (ordered.length < 2 || waitMs <= 0) return
-    const query: NotificationClickQueryMessage = { ...message, type: NOTIFICATION_CLICK_QUERY }
+    const queryType = message.type === NOTIFICATION_CLICK_TALK_TYPE ? NOTIFICATION_CLICK_TALK_QUERY : NOTIFICATION_CLICK_QUERY
+    const query: NotificationClickQueryMessage = { ...message, type: queryType }
     const expectedIds = new Set(ordered.map(c => c.id))
     const answered = new Set<string>()
     const isDecided = () => {
@@ -1084,16 +1108,26 @@ export function createNotificationClickRelay(store: PendingClickStore | null, op
   async function onNotificationClick(event: NotificationClickEventLike, sw: ServiceWorkerScopeLike): Promise<void> {
     const notification = event.notification
     notification.close()
-    const message = buildClickMessage(notification, event.action, makeId())
+    const silent = event.action === NOTIFICATION_CLICK_TALK_ACTION
+    const base = buildClickMessage(notification, event.action, makeId())
+    const message: NotificationClickMessage = silent ? { ...base, type: NOTIFICATION_CLICK_TALK_TYPE } : base
     const clickAt = now()
     const clickState: ClickState = {
-      acked: false, cleared: false, senderId: null, senderClient: null, removal: null,
+      acked: false, cleared: false, senderId: null, senderClient: null, removal: silent ? Promise.resolve() : null,
       busy: false, waiting: [], showing: new Map(), idleWaiters: [], activeTurn: null, releaseWhenIdle: false,
     }
     inFlightClicks.set(message.id, clickState)
 
     let stored = false
     try {
+      if (silent) {
+        const ordered = orderWindowClients(await sw.clients.matchAll({ type: 'window', includeUncontrolled: true }))
+        if (ordered.length > 0) {
+          await probeWindows(ordered, message, clickState)
+          await waitForTurns(clickState)
+        }
+        return
+      }
       // 1. Store the click FIRST (on non-shared origins; shared-page origins pass store = null).
       if (store) {
         try {
@@ -1171,6 +1205,7 @@ export function createNotificationClickRelay(store: PendingClickStore | null, op
       const answer: NotificationRelayHelloAnswer = {
         type: NOTIFICATION_CLICK_RELAY,
         version: NOTIFICATION_CLICK_RELAY_VERSION,
+        talk: true,
       }
       try {
         source.postMessage(answer)

@@ -65,6 +65,9 @@ const ORDER_SECRET = secretFor(ORDER_USER, PHRASE)
 // the service-worker notifications row's own account: real notification permission + active SW
 const NOTIFY_SW_USER: TestUser = { uid: 'tasks_notify_sw_e2e', displayName: 'Tasks Notify SW', email: 'tasks_notify_sw@e2e.test' }
 const NOTIFY_SW_SECRET = secretFor(NOTIFY_SW_USER, PHRASE)
+// the service-worker notification 'Talk about this' button row's own account
+const NOTIFY_TALK_USER: TestUser = { uid: 'tasks_notify_talk_e2e', displayName: 'Tasks Notify Talk', email: 'tasks_notify_talk@e2e.test' }
+const NOTIFY_TALK_SECRET = secretFor(NOTIFY_TALK_USER, PHRASE)
 // the bin-buttons, j/k row shortcuts, select-next, touch corner-size, and selected-row-border rows' account
 const BIN_USER: TestUser = { uid: 'tasks_bin_e2e', displayName: 'Tasks Bin Buttons', email: 'tasks_bin@e2e.test' }
 const BIN_SECRET = secretFor(BIN_USER, PHRASE)
@@ -120,7 +123,7 @@ type Command = { doc: string; wrapper: { name: string; item: Record<string, any>
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
     // (in batches: deleted one by one, the 600 documents that the file leaves took 30 to 120 ms each
     // on a quiet machine, the best part of a minute in all, and this hook has two)
     const docs = (await db.collection('items').where('user', '==', uid).get()).docs
@@ -3705,6 +3708,306 @@ test('a worker notification survives reload, holds clicks across startup and col
   } finally {
     await swBrowser.close()
   }
+})
+
+test('worker notification "Talk about this" relays action without focusing while body click still selects and focuses', async ({ context: laneContext }, testInfo) => {
+  const swBrowser = await chromium.launch({ channel: 'chromium', args: OFFLINE_BROWSER_ARGS })
+  const createdIds = new Set<string>(['e2e-sw-talk-store'])
+  let undeleted = 0
+  let page: Page | null = null
+  let sw: { evaluate: <R, Arg = void>(fn: (arg: Arg) => R | Promise<R>, arg?: Arg) => Promise<R> } | null = null
+  try {
+    const context = await swBrowser.newContext({
+      baseURL: testInfo.project.use.baseURL,
+      storageState: await laneContext.storageState(),
+      permissions: ['notifications'],
+    })
+    page = await context.newPage()
+    const rowDialogs: string[] = []
+    const errors: string[] = []
+    let installingTodoer = false
+    const INSTALL_CORE_DEP_RE =
+      /^\[#util\/core\/(?:types|array|hash|item)\] error indication due to: macro error: eval missing dependencies: util\/core \(ensure each named dependency has one uniquely labelled item: install or restore missing items, or resolve duplicate labels; dependencies can be transitive\); 1 missing hidden tag: #util\/core \(a hidden tag is a dependency and needs one uniquely labelled item\)$/
+    const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+    const projectId = laneProjectId()
+    page.on('dialog', dialog => {
+      if (dialog.type() === 'beforeunload') void dialog.accept()
+      else {
+        rowDialogs.push(dialog.message())
+        void dialog.accept()
+      }
+    })
+    page.on('console', msg => {
+      if (msg.type() !== 'error' || /ERR_NAME_NOT_RESOLVED|#template\/example/.test(msg.text())) return
+      if (installingTodoer && INSTALL_CORE_DEP_RE.test(msg.text())) return
+      const loc = msg.location()
+      if (isEmulatorChannel400({ text: msg.text(), location: loc, argsCount: msg.args().length }, { emulatorHost, projectId })) return
+      errors.push(loc.url ? `${msg.text()} (${loc.url})` : msg.text())
+    })
+    page.on('pageerror', err => void errors.push(`pageerror: ${err.message}`))
+
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+    await page.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(page, NOTIFY_TALK_USER)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+    const saved = () =>
+      expect.poll(() => page!.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { message: 'all items saved', timeout: 60_000 }).toBe(true)
+
+    installingTodoer = true
+    try {
+      expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+      await saved()
+    } finally {
+      installingTodoer = false
+    }
+    await page.reload()
+    await loaded(page)
+    await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => page!.locator('.todoer-widget').count(), { message: 'both todoer widgets mounted', timeout: 30_000 }).toBe(2)
+    await saved()
+    await expect
+      .poll(
+        () =>
+          page!.evaluate(() => {
+            const w = window as unknown as { _notification_click_relay?: string; _notification_click_talk?: boolean }
+            return { relay: w._notification_click_relay ?? null, talk: w._notification_click_talk === true }
+          }),
+        { message: 'active worker answered hello with talk capability', timeout: 10_000 },
+      )
+      .toEqual({ relay: 'mindpage:notificationclick', talk: true })
+
+    expect(await command(page, '/notify on'), '/notify on succeeds').toBeNull()
+    await expect
+      .poll(() => rowDialogs.at(-1) ?? '', { message: '/notify on reports granted permission', timeout: 10_000 })
+      .toBe('notifications: on for question, blocked, proposal, budget, done, reply, item; this device: granted')
+
+    const TALK_TODO = '#e2e_sw_talk'
+    await page.evaluate(text => void window._create(text), `${TALK_TODO}\n#todo review the release notes`)
+    await expect.poll(() => savedId(page!, TALK_TODO), { message: 'todo saved', timeout: 30_000 }).toBeTruthy()
+    const todoId = (await savedId(page, TALK_TODO))!
+    createdIds.add(todoId)
+    await saved()
+    const liveIds = await page.evaluate(() => ((window as any).__items as any[]).map(i => i.savedId).filter(Boolean) as string[])
+    for (const id of liveIds) createdIds.add(id)
+    await expect
+      .poll(() => page!.evaluate(id => (window._item('#todoer') as any)?.store?.notify_seen?.[window._item('id:' + id, true)?.id ?? ''] ?? null, todoId), {
+        message: 'notifier recorded initial todo state',
+        timeout: 30_000,
+      })
+      .toBe('|main')
+
+    const worker = context.serviceWorkers().find(w => w.url().endsWith('/service-worker.js')) ?? (await context.waitForEvent('serviceworker'))
+    sw = worker
+    await worker.evaluate(() => {
+      const g = globalThis as any
+      g.__swFocusCalls = 0
+      g.__swOpenCalls = 0
+      g.__origClientFocus = g.WindowClient.prototype.focus
+      g.__origOpenWindow = g.clients.openWindow
+      g.WindowClient.prototype.focus = function (...args: unknown[]) {
+        g.__swFocusCalls++
+        return g.__origClientFocus.apply(this, args)
+      }
+      g.clients.openWindow = function (...args: unknown[]) {
+        g.__swOpenCalls++
+        return g.__origOpenWindow.apply(this, args)
+      }
+    })
+    await page.evaluate(() => {
+      const w = window as any
+      w.__talkCalls = []
+      w.__pageFocusCalls = 0
+      const origFocus = w.focus.bind(w)
+      w.focus = () => {
+        w.__pageFocusCalls++
+        return origFocus()
+      }
+      const fn = (arg: unknown) => {
+        w.__talkCalls.push({ arg, isActive: navigator.userActivation.isActive })
+      }
+      fn.supportsText = true
+      fn.supportsBackgroundText = false
+      w._voice_talk = fn
+    })
+
+    const swNotifications = (tag: string) =>
+      worker.evaluate(async t => {
+        const list = await (globalThis as any).registration.getNotifications({ tag: t })
+        return list.map((n: any) => ({
+          title: n.title,
+          tag: n.tag,
+          body: n.body,
+          requireInteraction: n.requireInteraction,
+          actions: Array.from(n.actions ?? [], (a: any) => ({ action: a.action, title: a.title })),
+          data: n.data,
+        }))
+      }, tag)
+    const dispatchClick = (tag: string, action?: string) =>
+      worker.evaluate(async ({ t, a }) => {
+        const g = globalThis as any
+        const list = await g.registration.getNotifications({ tag: t })
+        if (list.length !== 1) return { count: list.length, waits: 0 }
+        const ev = new g.NotificationEvent('notificationclick', a ? { notification: list[0], action: a } : { notification: list[0] })
+        const waits: Promise<unknown>[] = []
+        Object.defineProperty(ev, 'waitUntil', {
+          configurable: true,
+          value: (p: Promise<unknown>) => {
+            waits.push(Promise.resolve(p))
+          },
+        })
+        g.dispatchEvent(ev)
+        await Promise.all(waits)
+        return { count: list.length, waits: waits.length }
+      }, { t: tag, a: action })
+    const pendingCount = () =>
+      worker.evaluate(async () => {
+        const db = await new Promise<IDBDatabase>((resolve, reject) => {
+          const req = indexedDB.open('mindpage-notification-clicks', 1)
+          req.onupgradeneeded = () => {
+            if (!req.result.objectStoreNames.contains('pending')) req.result.createObjectStore('pending', { keyPath: 'seq', autoIncrement: true })
+          }
+          req.onsuccess = () => resolve(req.result)
+          req.onerror = () => reject(req.error)
+        })
+        try {
+          return await new Promise<number>((resolve, reject) => {
+            const tx = db.transaction('pending', 'readonly')
+            const req = tx.objectStore('pending').count()
+            req.onsuccess = () => resolve(req.result)
+            tx.onerror = () => reject(tx.error)
+          })
+        } finally {
+          db.close()
+        }
+      })
+    const state = (reason: string, epoch: number) => ({
+      _agent: { state: { held: 'owner', reason, epoch, rev: epoch, surfaced: epoch, updated: Date.now(), worktree: null, phase: 'idle', acked: {} } },
+    })
+
+    // 1. Function present with supportsText === true but supportsBackgroundText !== true: no action button or reason
+    await writeStore('e2e-sw-talk-store', `global_store_${todoId}`, state('question', 1), NOTIFY_TALK_USER, NOTIFY_TALK_SECRET)
+    await expect
+      .poll(() => swNotifications(`todoer:${todoId}`), { message: 'notification without supportsBackgroundText has no talk action', timeout: 30_000 })
+      .toEqual([{ title: '[question] review the release notes', tag: `todoer:${todoId}`, body: TALK_TODO, requireInteraction: true, actions: [], data: { source: 'todoer', item: todoId } }])
+
+    // 2. With both supportsText and supportsBackgroundText true: notification offers "Talk about this" carrying only reason (no text)
+    await page.evaluate(() => {
+      (window as any)._voice_talk.supportsBackgroundText = true
+    })
+    const storeDoc = (await storeDocId(`global_store_${todoId}`, NOTIFY_TALK_USER, NOTIFY_TALK_SECRET)) ?? 'e2e-sw-talk-store'
+    createdIds.add(storeDoc)
+    const expectedTalk = `[voice] (from a notification's button, not spoken) Tell me about this: [blocked] ${TALK_TODO.slice(1)}`
+    await writeStore(storeDoc, `global_store_${todoId}`, state('blocked', 2), NOTIFY_TALK_USER, NOTIFY_TALK_SECRET)
+    await expect
+      .poll(() => swNotifications(`todoer:${todoId}`), { message: 'notification with both flags carries talk action and reason only', timeout: 30_000 })
+      .toEqual([{
+        title: '[blocked] review the release notes',
+        tag: `todoer:${todoId}`,
+        body: TALK_TODO,
+        requireInteraction: true,
+        actions: [{ action: 'talk', title: 'Talk about this' }],
+        data: { source: 'todoer', item: todoId, reason: 'blocked' },
+      }])
+
+    // 3. Pressing "Talk about this": wait for Playwright's CDP userGesture activation to expire so userActivation.isActive reflects the worker relay alone
+    await page.waitForFunction(() => !navigator.userActivation.isActive && (window as any).MindBox.get() === '', null, { timeout: 10_000 })
+    expect(await dispatchClick(`todoer:${todoId}`, 'talk'), 'worker handled talk action click').toEqual({ count: 1, waits: 1 })
+    expect(await swNotifications(`todoer:${todoId}`), 'talk click closed notification').toEqual([])
+    const talkCalls = await page.evaluate(() => (window as any).__talkCalls as Array<{ arg: unknown; isActive: boolean }>)
+    expect(talkCalls.map(c => c.arg), '_voice_talk called once with item null and expected text').toEqual([{ item: null, text: expectedTalk }])
+    expect(typeof talkCalls[0]?.isActive, 'recorded navigator.userActivation.isActive boolean').toBe('boolean')
+    testInfo.annotations.push({ type: 'userActivation.isActive', description: String(talkCalls[0].isActive) })
+    expect(
+      await worker.evaluate(() => ({ focus: (globalThis as any).__swFocusCalls, open: (globalThis as any).__swOpenCalls })),
+      'worker neither focused nor opened a window on talk action',
+    ).toEqual({ focus: 0, open: 0 })
+    expect(await page.evaluate(() => (window as any).__pageFocusCalls), 'page did not call window.focus on talk action').toBe(0)
+    expect(await page.evaluate(() => (window as any).MindBox.get()), 'MindBox unchanged on talk action').toBe('')
+    expect(await pendingCount(), 'talk action left no stored pending click').toBe(0)
+
+    // 4. Body click on a notification carrying the talk action still selects and focuses without calling _voice_talk
+    await writeStore(storeDoc, `global_store_${todoId}`, state('proposal', 3), NOTIFY_TALK_USER, NOTIFY_TALK_SECRET)
+    await expect
+      .poll(() => swNotifications(`todoer:${todoId}`), { message: 'proposal notification carries talk action before body click', timeout: 30_000 })
+      .toEqual([{
+        title: '[proposal] review the release notes',
+        tag: `todoer:${todoId}`,
+        body: TALK_TODO,
+        requireInteraction: true,
+        actions: [{ action: 'talk', title: 'Talk about this' }],
+        data: { source: 'todoer', item: todoId, reason: 'proposal' },
+      }])
+    expect(await dispatchClick(`todoer:${todoId}`), 'worker handled body click').toEqual({ count: 1, waits: 1 })
+    expect(await swNotifications(`todoer:${todoId}`), 'body click closed notification').toEqual([])
+    await expect
+      .poll(() => page!.evaluate(() => (window as any).MindBox.get()), { message: 'body click selected todo', timeout: 15_000 })
+      .toMatch(new RegExp(`^${TALK_TODO} ?$`))
+    expect(
+      await page.evaluate(id => document.querySelector('.container.target')?.getAttribute('data-item-id') === window._item('id:' + id, true)?.id, todoId),
+      'body click targeted the todo item',
+    ).toBe(true)
+    expect(
+      await worker.evaluate(() => ({ focus: (globalThis as any).__swFocusCalls, open: (globalThis as any).__swOpenCalls })),
+      'body click focused the window once and opened none',
+    ).toEqual({ focus: 1, open: 0 })
+    expect(await page.evaluate(() => (window as any).__pageFocusCalls), 'body click called window.focus once').toBe(1)
+    expect(await page.evaluate(() => (window as any).__talkCalls.length), 'body click did not call _voice_talk').toBe(1)
+    expect(await pendingCount(), 'body click deleted pending click after ack').toBe(0)
+
+    expect(rowDialogs, 'only the /notify on confirmation dialog fired').toHaveLength(1)
+    expect(errors, 'no console errors or pageerrors').toEqual([])
+  } finally {
+    if (sw) {
+      await sw
+        .evaluate(() => {
+          const g = globalThis as any
+          if (g.__origClientFocus) g.WindowClient.prototype.focus = g.__origClientFocus
+          if (g.__origOpenWindow) g.clients.openWindow = g.__origOpenWindow
+          delete g.__origClientFocus
+          delete g.__origOpenWindow
+          delete g.__swFocusCalls
+          delete g.__swOpenCalls
+        })
+        .catch(() => {})
+    }
+    if (page) {
+      const left = await page
+        .evaluate(() => {
+          const all = ((window as any).__items as any[]) ?? []
+          const ids = all.map(i => i.savedId).filter(Boolean) as string[]
+          for (const id of all.map(i => i.id)) window._item(id, true)?.delete(false)
+          return ids
+        })
+        .catch(() => [] as string[])
+      for (const id of left) createdIds.add(id)
+    }
+    await swBrowser.close()
+    const userDocs = await firestore()
+      .collection('items')
+      .where('user', '==', NOTIFY_TALK_USER.uid)
+      .get()
+      .then(s => s.docs.map(d => d.id))
+      .catch(() => {
+        undeleted++
+        return [] as string[]
+      })
+    for (const id of userDocs) createdIds.add(id)
+    for (const id of createdIds) {
+      await firestore()
+        .collection('items')
+        .doc(id)
+        .delete()
+        .catch(() => void undeleted++)
+    }
+    await firestore()
+      .collection('users')
+      .doc(NOTIFY_TALK_USER.uid)
+      .delete()
+      .catch(() => void undeleted++)
+  }
+  expect(undeleted, 'no server-side cleanup delete refused').toBe(0)
 })
 
 // pictures of selected-row states, written only where TASKS_SHOTS names a directory for them
