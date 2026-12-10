@@ -4,7 +4,8 @@
 // - page -> worker (`registration.active.postMessage`):
 //     { type: 'mindpage:notificationclick:hello' }
 //   answered to the sender with
-//   `{ type: 'mindpage:notificationclick:relay', version: 2, talk: true, quietActions: ['talk', 'done', 'bell'] }`
+//   `{ type: 'mindpage:notificationclick:relay', version: 2, talk: true, quietActions: ['talk', 'done', 'bell', 'snooze'] }`
+//   (`quietActions` lists every action routed under its own message types; `'snooze'` is the one of them that focuses)
 //   on non-shared origins (both `talk` and `quietActions` are additive; older pages ignore unknown fields);
 //   the page accepts the answer ONLY from the specific worker it asked (no answer without a source, none
 //   before a worker was asked), sets `window._notification_click_relay`, `window._notification_click_worker`,
@@ -66,19 +67,31 @@
 //   originally eligible windows are tried in released order (a `canHandle: false` answer removes
 //   nobody) with the full `ACK_TOTAL_BUDGET_MS` budget (time spent waiting for a `ready` turn is
 //   not charged to that budget). Single-window and cold-open paths skip discovery.
-//   Exception: actions in `NOTIFICATION_CLICK_QUIET_ACTIONS` (`'talk'`, `'done'`, `'bell'`) close the
-//   notification and use per-action message types (`mindpage:notificationclick:<action>:query` and
-//   `mindpage:notificationclick:<action>`, ignored by older list code so newer quiet actions never
-//   trigger an older tab's `talk` or body handler). `'talk'` keeps probing eligible windows via
-//   `probeWindows`. Mutating quiet actions (`'done'` and `'bell'`) always run side-effect-free
+//   Exception: actions in `NOTIFICATION_CLICK_QUIET_ACTIONS` (`'talk'`, `'done'`, `'bell'`, `'snooze'`)
+//   close the notification and use per-action message types (`mindpage:notificationclick:<action>:query`
+//   and `mindpage:notificationclick:<action>`, ignored by older list code so newer actions never
+//   trigger an older tab's `talk` or body handler); `'snooze'` is the one entry that focuses. `'talk'`
+//   keeps probing eligible windows via `probeWindows`. `'done'` and `'bell'` always run side-effect-free
 //   discovery (even with a single window) to choose one window that answered `canHandle: true`
 //   (preferring `showing: true` in worker order, then worker order) and post the click at most once:
 //   only a synchronous `postMessage` throw advances to the next capable window; a missing or late
-//   acknowledgement after a successful post never sends the click to another window. Quiet clicks are
-//   not stored in IndexedDB (though a late acknowledgement arriving after the deadline can still reach
-//   the store's removal path), do not focus any window, do not wait behind a cold open, and do not
-//   call `openWindow` when no window is open. Non-quiet actions (and body clicks) keep the ordinary
-//   stored focusing path above with `action` preserved on query and click messages.
+//   acknowledgement after a successful post never sends the click to another window. Quiet clicks
+//   (`'talk'`, `'done'`, `'bell'`) are not stored in IndexedDB (though a late acknowledgement arriving
+//   after the deadline can still reach the store's removal path), do not focus any window, do not wait
+//   behind a cold open, and do not call `openWindow` when no window is open. `'snooze'` runs the same
+//   single-post `deliverOnce` BEFORE anything is stored using `mindpage:notificationclick:snooze:query`
+//   and `mindpage:notificationclick:snooze`, focusing the chosen window once `postMessage` succeeds
+//   (nothing else is sent after a successful post, whatever the acknowledgement does); in every other
+//   case (no window open, no capable answer in time whether declined or silent, or `postMessage` threw
+//   for every capable window; a `ready` that arrives during typed discovery does not itself cause the
+//   fallback, since nothing is stored yet), it clears discovery state and falls through with the same
+//   `id` as an ordinary body click (`mindpage:notificationclick`, no `action`). The ordinary fallback
+//   is best effort: because `mindpage:notificationclick:status` is matched by `id` alone, a late answer
+//   to the `snooze` query can be taken as the answer of the ordinary discovery under the same `id`, and
+//   a window that would have taken the click can then be missed. This worker itself never stores a click
+//   with the `snooze` type or action; a row that a rolled-back worker left stored with the action is
+//   forwarded as it is by the new worker and ignored by updated lists. Other actions (and body clicks)
+//   keep the ordinary stored focusing path above.
 // - storage: single IndexedDB object store (`mindpage-notification-clicks`, v1, store `pending`
 //   with autoIncrement `seq`, 5-minute TTL checked at next store use; disabled on isolated
 //   shared-page hosts). Clicks nobody answered stay unassigned (`clientId: null`) so any app
@@ -144,10 +157,15 @@ export const NOTIFICATION_CLICK_READY = 'mindpage:notificationclick:ready'
 export const NOTIFICATION_CLICK_RECEIVED = 'mindpage:notificationclick:received'
 export const NOTIFICATION_CLICK_CLEAR = 'mindpage:notificationclick:clear'
 export const NOTIFICATION_CLICK_TALK_ACTION = 'talk'
-export const NOTIFICATION_CLICK_QUIET_ACTIONS = ['talk', 'done', 'bell'] as const
+export const NOTIFICATION_CLICK_SNOOZE_ACTION = 'snooze'
+// Actions advertised in `hello`'s `quietActions` list with per-action message types; `'snooze'` is the
+// one entry that focuses the recipient (falling through to an ordinary body click when not taken live).
+export const NOTIFICATION_CLICK_QUIET_ACTIONS = ['talk', 'done', 'bell', 'snooze'] as const
 export type NotificationClickQuietAction = (typeof NOTIFICATION_CLICK_QUIET_ACTIONS)[number]
 export const NOTIFICATION_CLICK_TALK_TYPE = 'mindpage:notificationclick:talk'
 export const NOTIFICATION_CLICK_TALK_QUERY = 'mindpage:notificationclick:talk:query'
+export const NOTIFICATION_CLICK_SNOOZE_TYPE = 'mindpage:notificationclick:snooze'
+export const NOTIFICATION_CLICK_SNOOZE_QUERY = 'mindpage:notificationclick:snooze:query'
 const QUIET_ACTION_SET: ReadonlySet<string> = new Set(NOTIFICATION_CLICK_QUIET_ACTIONS)
 export const NOTIFICATION_RELAY_ACCOUNT_KEY = 'mindpage_notification_account'
 export const CLEAR_RELAY_WAIT_MS = 500
@@ -1027,26 +1045,28 @@ export function createNotificationClickRelay(store: PendingClickStore | null, op
     return winner
   }
 
-  // At-most-once delivery for mutating quiet actions (`done`, `bell`): uses side-effect-free
-  // discovery answers to pick one capable window (earliest showing+capable in worker order, else
-  // earliest capable), closes discovery before posting, and stops once `postMessage` succeeds so a
-  // missing or late acknowledgement can never send the write to a second window.
+  // At-most-once delivery for actions that must go to a single live window (`done`, `bell`, and
+  // focusing `snooze`): uses side-effect-free discovery answers to pick one capable window (earliest
+  // showing+capable in worker order, else earliest capable), closes discovery before posting, calls
+  // `onSent` synchronously once `postMessage` succeeds, and stops so a missing or late
+  // acknowledgement can never send the press to a second window.
   async function deliverOnce(
     ordered: WindowClientLike[],
     message: NotificationClickMessage,
-    clickState: ClickState
-  ): Promise<void> {
+    clickState: ClickState,
+    onSent?: (client: WindowClientLike) => void
+  ): Promise<WindowClientLike | null> {
     const waitMs = Math.min(ackTimeoutMs, totalAckBudgetMs)
     const capable = new Set<string>()
     await discoverWindows(ordered, message, waitMs, clickState, capable)
     pendingQueries.get(message.id)?.cancel()
-    if (clickState.acked || clickState.cleared) return
+    if (clickState.acked || clickState.cleared) return null
     const candidates = [
       ...ordered.filter(c => clickState.showing.has(c.id)),
       ...ordered.filter(c => capable.has(c.id) && !clickState.showing.has(c.id)),
     ]
     for (const client of candidates) {
-      if (clickState.acked || clickState.cleared) return
+      if (clickState.acked || clickState.cleared) return null
       let sent = false
       await new Promise<void>(resolve => {
         let settled = false
@@ -1062,6 +1082,7 @@ export function createNotificationClickRelay(store: PendingClickStore | null, op
         try {
           client.postMessage(message)
           sent = true
+          onSent?.(client)
         } catch {
           finish()
           return
@@ -1069,8 +1090,9 @@ export function createNotificationClickRelay(store: PendingClickStore | null, op
         if (clickState.acked || clickState.cleared) finish()
         else timer = setTimer(finish, ackTimeoutMs)
       })
-      if (sent) return
+      if (sent) return client
     }
+    return null
   }
 
   async function settleAfterOpen(outcome: OpenOutcome, message: NotificationClickMessage, clickState: ClickState): Promise<boolean> {
@@ -1200,12 +1222,13 @@ export function createNotificationClickRelay(store: PendingClickStore | null, op
     const notification = event.notification
     notification.close()
     const typedAction = isQuietNotificationAction(event.action) ? event.action : null
-    const silent = typedAction !== null
-    const base = buildClickMessage(notification, event.action, makeId())
+    const isSnooze = typedAction === NOTIFICATION_CLICK_SNOOZE_ACTION
+    const silent = typedAction !== null && !isSnooze
+    const base = buildClickMessage(notification, isSnooze ? undefined : event.action, makeId())
     const message: NotificationClickMessage = silent ? { ...base, type: `${NOTIFICATION_CLICK_TYPE}:${typedAction}` } : base
     const clickAt = now()
     const clickState: ClickState = {
-      acked: false, cleared: false, senderId: null, senderClient: null, removal: silent ? Promise.resolve() : null,
+      acked: false, cleared: false, senderId: null, senderClient: null, removal: silent || isSnooze ? Promise.resolve() : null,
       busy: false, waiting: [], showing: new Map(), idleWaiters: [], activeTurn: null, releaseWhenIdle: false,
     }
     inFlightClicks.set(message.id, clickState)
@@ -1223,6 +1246,21 @@ export function createNotificationClickRelay(store: PendingClickStore | null, op
           }
         }
         return
+      }
+      if (isSnooze) {
+        const ordered = orderWindowClients(await sw.clients.matchAll({ type: 'window', includeUncontrolled: true }))
+        if (ordered.length > 0 && !clickState.acked && !clickState.cleared) {
+          const snoozeMsg: NotificationClickMessage = { ...base, type: NOTIFICATION_CLICK_SNOOZE_TYPE, action: NOTIFICATION_CLICK_SNOOZE_ACTION }
+          let focusPromise: Promise<void> | null = null
+          const recipient = await deliverOnce(ordered, snoozeMsg, clickState, client => {
+            focusPromise = focusBestEffort(client)
+          })
+          if (focusPromise) await focusPromise
+          if (recipient || clickState.acked || clickState.cleared) return
+        }
+        if (clickState.acked || clickState.cleared) return
+        clickState.showing.clear()
+        clickState.removal = null
       }
       // 1. Store the click FIRST (on non-shared origins; shared-page origins pass store = null).
       if (store) {

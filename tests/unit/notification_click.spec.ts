@@ -11,6 +11,8 @@ import {
   NOTIFICATION_CLICK_STATUS,
   NOTIFICATION_CLICK_QUIET_ACTIONS,
   NOTIFICATION_CLICK_TALK_ACTION,
+  NOTIFICATION_CLICK_SNOOZE_QUERY,
+  NOTIFICATION_CLICK_SNOOZE_TYPE,
   NOTIFICATION_CLICK_TALK_QUERY,
   NOTIFICATION_CLICK_TALK_TYPE,
   NOTIFICATION_CLICK_TYPE,
@@ -283,7 +285,7 @@ test('hello handshake (worker side): answered with protocol v2 to sender on dura
 
   await durable.onMessage({ data: { type: NOTIFICATION_CLICK_HELLO }, source: sender }, sw)
   expect(sender.posted).toEqual([{ type: NOTIFICATION_CLICK_RELAY, version: NOTIFICATION_CLICK_RELAY_VERSION, talk: true, quietActions: [...NOTIFICATION_CLICK_QUIET_ACTIONS] }])
-  expect(NOTIFICATION_CLICK_QUIET_ACTIONS).toEqual(['talk', 'done', 'bell'])
+  expect(NOTIFICATION_CLICK_QUIET_ACTIONS).toEqual(['talk', 'done', 'bell', 'snooze'])
   expect(NOTIFICATION_CLICK_RELAY_VERSION).toBe(2)
 
   // shared-page host passes store = null: hello is NOT answered
@@ -4531,18 +4533,18 @@ test('page handshake handles quietActions across new/older workers, filtering, d
     type: NOTIFICATION_CLICK_RELAY,
     version: NOTIFICATION_CLICK_RELAY_VERSION,
     talk: true,
-    quietActions: ['talk', 42, 'unknown', 'done', 'talk', null, 'bell'],
+    quietActions: ['talk', 42, 'unknown', 'done', 'talk', null, 'bell', 'snooze'],
   })
   expect(win._notification_click_talk).toBe(true)
-  expect(win._notification_click_quiet_actions).toEqual(['talk', 'done', 'bell'])
+  expect(win._notification_click_quiet_actions).toEqual(['talk', 'done', 'bell', 'snooze'])
   expect(Object.isFrozen(win._notification_click_quiet_actions)).toBe(true)
   expect(events).toHaveLength(countBefore + 1)
-  expect(events.at(-1)).toEqual({ worker: wNew, version: NOTIFICATION_CLICK_RELAY_VERSION, talk: true, quietActions: ['talk', 'done', 'bell'] })
+  expect(events.at(-1)).toEqual({ worker: wNew, version: NOTIFICATION_CLICK_RELAY_VERSION, talk: true, quietActions: ['talk', 'done', 'bell', 'snooze'] })
   fire(wNew, {
     type: NOTIFICATION_CLICK_RELAY,
     version: NOTIFICATION_CLICK_RELAY_VERSION,
     talk: true,
-    quietActions: ['talk', 'done', 'bell'],
+    quietActions: ['talk', 'done', 'bell', 'snooze'],
   })
   expect(events).toHaveLength(countBefore + 1)
 
@@ -4578,11 +4580,11 @@ test('page handshake handles quietActions across new/older workers, filtering, d
   expect(reply.type).toBe(NOTIFICATION_CLICK_RELAY)
   expect(reply.version).toBe(2)
   expect(reply.talk).toBe(true)
-  expect(reply.quietActions).toEqual(['talk', 'done', 'bell'])
+  expect(reply.quietActions).toEqual(['talk', 'done', 'bell', 'snooze'])
 })
 
 test('quiet action set (talk, done, bell): each uses per-action query/click types without focusing, storing, or opening a window', async () => {
-  for (const action of NOTIFICATION_CLICK_QUIET_ACTIONS) {
+  for (const action of ['talk', 'done', 'bell'] as const) {
     const clock = makeFakeClock()
     const store = memoryStore()
     const expectedType = `${NOTIFICATION_CLICK_TYPE}:${action}`
@@ -4924,3 +4926,306 @@ test('mutating quiet actions (done, bell): choose one capable window from discov
   }
 })
 
+const SNOOZE_PAYLOAD = { source: 'todoer', item: 's-sn', snooze: { count: 1, surfaced: 0 } }
+const assertNoStoredSnooze = (rows: { message: { type: string; action?: string } }[]) => {
+  for (const r of rows) {
+    expect(r.message.type).toBe(NOTIFICATION_CLICK_TYPE)
+    expect(r.message.action).toBeUndefined()
+  }
+}
+
+test('focusing action snooze: live capable showing window receives snooze type once and is focused with nothing stored', async () => {
+  const clock = makeFakeClock()
+  const store = memoryStore()
+  let relay!: ReturnType<typeof createNotificationClickRelay>
+  const makeWin = (id: string, focused: boolean, showing: boolean) => {
+    const c = fakeClient(id, {
+      focused,
+      onPost(msg) {
+        const m = msg as { type?: string; id?: string }
+        if (m.type === NOTIFICATION_CLICK_SNOOZE_QUERY && m.id) {
+          void relay.onMessage({ data: { type: NOTIFICATION_CLICK_STATUS, id: m.id, showing, canHandle: true }, source: c }, sw)
+        } else if (m.type === NOTIFICATION_CLICK_SNOOZE_TYPE && m.id) {
+          void relay.onMessage({ data: { type: NOTIFICATION_CLICK_RECEIVED, id: m.id }, source: c }, sw)
+        }
+      },
+    })
+    return c
+  }
+  const w1 = makeWin('w1', true, false)
+  const w2 = makeWin('w2', false, true)
+  const sw: ServiceWorkerScopeLike = {
+    registration: { scope: 'https://mind.page/' },
+    clients: { async matchAll() { return [w1, w2] }, async openWindow() { return null } },
+  }
+  relay = createNotificationClickRelay(store, { now: clock.now, makeId: seqIds(), ackTimeoutMs: 30, totalAckBudgetMs: 300, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  await relay.onNotificationClick({ notification: fakeNotification({ tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD }), action: 'snooze' }, sw)
+  expect(w1.posted).toEqual([{ type: NOTIFICATION_CLICK_SNOOZE_QUERY, id: 'click-1', tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD, action: 'snooze' }])
+  expect(w2.posted).toEqual([
+    { type: NOTIFICATION_CLICK_SNOOZE_QUERY, id: 'click-1', tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD, action: 'snooze' },
+    { type: NOTIFICATION_CLICK_SNOOZE_TYPE, id: 'click-1', tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD, action: 'snooze' },
+  ])
+  expect([w1.focusCalls(), w2.focusCalls()]).toEqual([0, 1])
+  expect(store.rows).toEqual([])
+})
+
+test('focusing action snooze: slow first window never acknowledges sends snooze once and focuses only w1 with no body fallback', async () => {
+  const clock = makeFakeClock()
+  const store = memoryStore()
+  let relay!: ReturnType<typeof createNotificationClickRelay>
+  const makeWin = (id: string, focused: boolean) => {
+    const c = fakeClient(id, {
+      focused,
+      onPost(msg) {
+        const m = msg as { type?: string; id?: string }
+        if (m.type === NOTIFICATION_CLICK_SNOOZE_QUERY && m.id) {
+          void relay.onMessage({ data: { type: NOTIFICATION_CLICK_STATUS, id: m.id, showing: false, canHandle: true }, source: c }, sw)
+        }
+      },
+    })
+    return c
+  }
+  const w1 = makeWin('w1', true)
+  const w2 = makeWin('w2', false)
+  let opens = 0
+  const sw: ServiceWorkerScopeLike = {
+    registration: { scope: 'https://mind.page/' },
+    clients: { async matchAll() { return [w1, w2] }, async openWindow() { opens++; return null } },
+  }
+  relay = createNotificationClickRelay(store, { now: clock.now, makeId: seqIds(), ackTimeoutMs: 30, totalAckBudgetMs: 300, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  const pClick = relay.onNotificationClick({ notification: fakeNotification({ tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD }), action: 'snooze' }, sw)
+  await clock.runUntilIdle()
+  await pClick
+  await relay.onMessage({ data: { type: NOTIFICATION_CLICK_READY }, source: w2 }, sw)
+  expect(w1.posted.map(m => (m as { type: string }).type)).toEqual([NOTIFICATION_CLICK_SNOOZE_QUERY, NOTIFICATION_CLICK_SNOOZE_TYPE])
+  expect(w2.posted.map(m => (m as { type: string }).type)).toEqual([NOTIFICATION_CLICK_SNOOZE_QUERY])
+  expect([w1.focusCalls(), w2.focusCalls(), opens]).toEqual([1, 0, 0])
+  expect(store.rows).toEqual([])
+})
+
+test('focusing action snooze: synchronous throw on w1 snooze post advances to capable w2 once and focuses only w2', async () => {
+  const clock = makeFakeClock()
+  const store = memoryStore()
+  let relay!: ReturnType<typeof createNotificationClickRelay>
+  const w1 = fakeClient('w1', {
+    focused: true,
+    onPost(msg) {
+      const m = msg as { type?: string; id?: string }
+      if (m.type === NOTIFICATION_CLICK_SNOOZE_QUERY && m.id) {
+        void relay.onMessage({ data: { type: NOTIFICATION_CLICK_STATUS, id: m.id, showing: false, canHandle: true }, source: w1 }, sw)
+      } else if (m.type === NOTIFICATION_CLICK_SNOOZE_TYPE) {
+        throw new Error('detached')
+      }
+    },
+  })
+  const makeCap = (id: string) => {
+    const c = fakeClient(id, {
+      onPost(msg) {
+        const m = msg as { type?: string; id?: string }
+        if (m.type === NOTIFICATION_CLICK_SNOOZE_QUERY && m.id) {
+          void relay.onMessage({ data: { type: NOTIFICATION_CLICK_STATUS, id: m.id, showing: false, canHandle: true }, source: c }, sw)
+        }
+      },
+    })
+    return c
+  }
+  const w2 = makeCap('w2')
+  const w3 = makeCap('w3')
+  const sw: ServiceWorkerScopeLike = {
+    registration: { scope: 'https://mind.page/' },
+    clients: { async matchAll() { return [w1, w2, w3] }, async openWindow() { return null } },
+  }
+  relay = createNotificationClickRelay(store, { now: clock.now, makeId: seqIds(), ackTimeoutMs: 30, totalAckBudgetMs: 300, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  const pClick = relay.onNotificationClick({ notification: fakeNotification({ tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD }), action: 'snooze' }, sw)
+  await clock.runUntilIdle()
+  await pClick
+  expect(w2.posted.map(m => (m as { type: string }).type)).toEqual([NOTIFICATION_CLICK_SNOOZE_QUERY, NOTIFICATION_CLICK_SNOOZE_TYPE])
+  expect(w3.posted.map(m => (m as { type: string }).type)).toEqual([NOTIFICATION_CLICK_SNOOZE_QUERY])
+  expect([w1.focusCalls(), w2.focusCalls(), w3.focusCalls()]).toEqual([0, 1, 0])
+})
+
+test('focusing action snooze fallback: no window open performs cold open with ordinary stored body click', async () => {
+  const clock = makeFakeClock()
+  const store = memoryStore()
+  const opened = fakeClient('w-open')
+  let opens = 0
+  const sw: ServiceWorkerScopeLike = {
+    registration: { scope: 'https://mind.page/' },
+    clients: { async matchAll() { return [] }, async openWindow() { opens++; return opened } },
+  }
+  const relay = createNotificationClickRelay(store, { now: clock.now, makeId: seqIds(), ackTimeoutMs: 30, totalAckBudgetMs: 300, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  await relay.onNotificationClick({ notification: fakeNotification({ tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD }), action: 'snooze' }, sw)
+  expect(opens).toBe(1)
+  assertNoStoredSnooze(store.rows)
+  expect(store.rows.map(r => ({ clientId: r.clientId, message: r.message }))).toEqual([
+    { clientId: 'w-open', message: { type: NOTIFICATION_CLICK_TYPE, id: 'click-1', tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD } },
+  ])
+})
+
+test('focusing action snooze fallback: all open windows decline snooze query sends ordinary body click with same id and no action', async () => {
+  const clock = makeFakeClock()
+  const store = memoryStore()
+  let relay!: ReturnType<typeof createNotificationClickRelay>
+  const wOnly = fakeClient('w-only', {
+    focused: true,
+    onPost(msg) {
+      const m = msg as { type?: string; id?: string }
+      if (m.type === NOTIFICATION_CLICK_SNOOZE_QUERY && m.id) {
+        void relay.onMessage({ data: { type: NOTIFICATION_CLICK_STATUS, id: m.id, showing: false, canHandle: false }, source: wOnly }, sw)
+      } else if (m.type === NOTIFICATION_CLICK_TYPE && m.id) {
+        void relay.onMessage({ data: { type: NOTIFICATION_CLICK_RECEIVED, id: m.id }, source: wOnly }, sw)
+      }
+    },
+  })
+  let opens = 0
+  const sw: ServiceWorkerScopeLike = {
+    registration: { scope: 'https://mind.page/' },
+    clients: { async matchAll() { return [wOnly] }, async openWindow() { opens++; return null } },
+  }
+  relay = createNotificationClickRelay(store, { now: clock.now, makeId: seqIds(), ackTimeoutMs: 30, totalAckBudgetMs: 300, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  await relay.onNotificationClick({ notification: fakeNotification({ tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD }), action: 'snooze' }, sw)
+  expect(wOnly.posted).toEqual([
+    { type: NOTIFICATION_CLICK_SNOOZE_QUERY, id: 'click-1', tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD, action: 'snooze' },
+    { type: NOTIFICATION_CLICK_TYPE, id: 'click-1', tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD },
+  ])
+  expect([wOnly.focusCalls(), opens]).toEqual([1, 0])
+  expect(store.rows).toEqual([])
+})
+
+test('focusing action snooze fallback: silent windows store ordinary body click and replay it on ready across restart without snooze action', async () => {
+  const clock = makeFakeClock()
+  const store = memoryStore()
+  const w1 = fakeClient('w1', { focused: true })
+  const w2 = fakeClient('w2', { focused: false })
+  let opens = 0
+  const sw: ServiceWorkerScopeLike = {
+    registration: { scope: 'https://mind.page/' },
+    clients: { async matchAll() { return [w1, w2] }, async openWindow() { opens++; return null } },
+  }
+  const relay = createNotificationClickRelay(store, { now: clock.now, makeId: seqIds(), ackTimeoutMs: 30, totalAckBudgetMs: 90, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  const pClick = relay.onNotificationClick({ notification: fakeNotification({ tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD }), action: 'snooze' }, sw)
+  await clock.runUntilIdle()
+  await pClick
+  expect([opens, w1.focusCalls()]).toEqual([0, 1])
+  expect(store.rows).toHaveLength(1)
+  assertNoStoredSnooze(store.rows)
+  expect(store.rows[0].message).toEqual({ type: NOTIFICATION_CLICK_TYPE, id: 'click-1', tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD })
+  w1.posted.length = 0
+  w2.posted.length = 0
+  const relayAfterRestart = createNotificationClickRelay(store, { now: clock.now, makeId: seqIds(), ackTimeoutMs: 30, totalAckBudgetMs: 90, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  await relayAfterRestart.onMessage({ data: { type: NOTIFICATION_CLICK_READY }, source: w1 }, sw)
+  await relayAfterRestart.onMessage({ data: { type: NOTIFICATION_CLICK_READY }, source: w2 }, sw)
+  expect(w1.posted).toEqual([{ type: NOTIFICATION_CLICK_TYPE, id: 'click-1', tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD }])
+  expect(w2.posted).toEqual([{ type: NOTIFICATION_CLICK_TYPE, id: 'click-1', tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD }])
+})
+
+for (const mode of ['throw', 'silent'] as const) {
+  test(`focusing action snooze fallback: sole window closes during snooze discovery (${mode}) triggers cold open with ordinary body click`, async () => {
+    const clock = makeFakeClock()
+    const store = memoryStore()
+    const dying = fakeClient('w-dead', mode === 'throw' ? { onPost() { throw new Error('gone') } } : {})
+    const opened = fakeClient('w-open')
+    let matchCount = 0
+    let opens = 0
+    const sw: ServiceWorkerScopeLike = {
+      registration: { scope: 'https://mind.page/' },
+      clients: {
+        async matchAll() { return ++matchCount === 1 ? [dying] : [] },
+        async openWindow() { opens++; return opened },
+      },
+    }
+    const relay = createNotificationClickRelay(store, { now: clock.now, makeId: seqIds(), ackTimeoutMs: 30, totalAckBudgetMs: 300, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+    const pClick = relay.onNotificationClick({ notification: fakeNotification({ tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD }), action: 'snooze' }, sw)
+    await clock.runUntilIdle()
+    await pClick
+    expect(opens).toBe(1)
+    assertNoStoredSnooze(store.rows)
+    expect(store.rows.map(r => ({ clientId: r.clientId, message: r.message }))).toEqual([
+      { clientId: 'w-open', message: { type: NOTIFICATION_CLICK_TYPE, id: 'click-1', tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD } },
+    ])
+  })
+}
+
+test('focusing action snooze fallback: cold open with rejected assignUnassigned posts only ordinary body click', async () => {
+  const clock = makeFakeClock()
+  const base = memoryStore()
+  base.assignUnassigned = async () => { throw new Error('idb fail') }
+  const opened = fakeClient('w-open')
+  const sw: ServiceWorkerScopeLike = {
+    registration: { scope: 'https://mind.page/' },
+    clients: { async matchAll() { return [] }, async openWindow() { return opened } },
+  }
+  const relay = createNotificationClickRelay(base, { now: clock.now, makeId: seqIds(), ackTimeoutMs: 30, totalAckBudgetMs: 300, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  await relay.onNotificationClick({ notification: fakeNotification({ tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD }), action: 'snooze' }, sw)
+  assertNoStoredSnooze(base.rows)
+  expect(opened.posted).toEqual([{ type: NOTIFICATION_CLICK_TYPE, id: 'click-1', tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD }])
+})
+
+test('focusing action snooze fallback: every capable window throwing synchronously on snooze post falls back to ordinary body click', async () => {
+  const clock = makeFakeClock()
+  const store = memoryStore()
+  let relay!: ReturnType<typeof createNotificationClickRelay>
+  const w1 = fakeClient('w1', {
+    focused: true,
+    onPost(msg) {
+      const m = msg as { type?: string; id?: string }
+      if (m.type === NOTIFICATION_CLICK_SNOOZE_QUERY && m.id) {
+        void relay.onMessage({ data: { type: NOTIFICATION_CLICK_STATUS, id: m.id, showing: true, canHandle: true }, source: w1 }, sw)
+      } else if (m.type === NOTIFICATION_CLICK_SNOOZE_TYPE) {
+        throw new Error('transient')
+      } else if (m.type === NOTIFICATION_CLICK_TYPE && m.id) {
+        void relay.onMessage({ data: { type: NOTIFICATION_CLICK_RECEIVED, id: m.id }, source: w1 }, sw)
+      }
+    },
+  })
+  const sw: ServiceWorkerScopeLike = {
+    registration: { scope: 'https://mind.page/' },
+    clients: { async matchAll() { return [w1] }, async openWindow() { return null } },
+  }
+  relay = createNotificationClickRelay(store, { now: clock.now, makeId: seqIds(), ackTimeoutMs: 30, totalAckBudgetMs: 300, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  await relay.onNotificationClick({ notification: fakeNotification({ tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD }), action: 'snooze' }, sw)
+  expect(w1.posted).toEqual([
+    { type: NOTIFICATION_CLICK_SNOOZE_QUERY, id: 'click-1', tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD, action: 'snooze' },
+    { type: NOTIFICATION_CLICK_SNOOZE_TYPE, id: 'click-1', tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD, action: 'snooze' },
+    { type: NOTIFICATION_CLICK_TYPE, id: 'click-1', tag: 'todoer:s-sn', data: SNOOZE_PAYLOAD },
+  ])
+  expect(w1.focusCalls()).toBe(1)
+  expect(store.rows).toEqual([])
+})
+
+test('focusing action snooze: ordinary body click still retries w2 when w1 does not acknowledge', async () => {
+  const clock = makeFakeClock()
+  const store = memoryStore()
+  let relay!: ReturnType<typeof createNotificationClickRelay>
+  const w1 = fakeClient('w1', {
+    focused: true,
+    onPost(msg) {
+      const m = msg as { type?: string; id?: string }
+      if (m.type === NOTIFICATION_CLICK_QUERY && m.id) {
+        void relay.onMessage({ data: { type: NOTIFICATION_CLICK_STATUS, id: m.id, showing: false, canHandle: true }, source: w1 }, sw)
+      }
+    },
+  })
+  const w2 = fakeClient('w2', {
+    focused: false,
+    onPost(msg) {
+      const m = msg as { type?: string; id?: string }
+      if (m.type === NOTIFICATION_CLICK_QUERY && m.id) {
+        void relay.onMessage({ data: { type: NOTIFICATION_CLICK_STATUS, id: m.id, showing: false, canHandle: true }, source: w2 }, sw)
+      } else if (m.type === NOTIFICATION_CLICK_TYPE && m.id) {
+        void relay.onMessage({ data: { type: NOTIFICATION_CLICK_RECEIVED, id: m.id }, source: w2 }, sw)
+      }
+    },
+  })
+  const sw: ServiceWorkerScopeLike = {
+    registration: { scope: 'https://mind.page/' },
+    clients: { async matchAll() { return [w1, w2] }, async openWindow() { return null } },
+  }
+  relay = createNotificationClickRelay(store, { now: clock.now, makeId: seqIds(), ackTimeoutMs: 30, totalAckBudgetMs: 300, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  const pClick = relay.onNotificationClick({ notification: fakeNotification({ tag: 'todoer:s-sn', data: { source: 'todoer', item: 's-sn' } }) }, sw)
+  await clock.runUntilIdle()
+  await pClick
+  expect(w1.posted.map(m => (m as { type: string }).type)).toEqual([NOTIFICATION_CLICK_QUERY, NOTIFICATION_CLICK_TYPE])
+  expect(w2.posted.map(m => (m as { type: string }).type)).toEqual([NOTIFICATION_CLICK_QUERY, NOTIFICATION_CLICK_TYPE])
+  expect(w2.focusCalls()).toBe(1)
+})

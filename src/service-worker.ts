@@ -12,7 +12,7 @@ import { createIdbPendingStore, createNotificationClickRelay } from './notificat
 // NOTIFICATION CLICK CONTRACT (protocol v2; page-agnostic; never reads inside notification.data):
 // - On non-shared origins (`durableNotificationRelay(location.hostname)`), the worker answers
 //   `{ type: 'mindpage:notificationclick:hello' }` with
-//   `{ type: 'mindpage:notificationclick:relay', version: 2, talk: true, quietActions: ['talk', 'done', 'bell'] }`
+//   `{ type: 'mindpage:notificationclick:relay', version: 2, talk: true, quietActions: ['talk', 'done', 'bell', 'snooze'] }`
 //   to the sender, and persists clicks
 //   in IndexedDB (`mindpage-notification-clicks`, v1, single `pending` store, 5-minute TTL) until
 //   a document acknowledges them with `{ type: 'mindpage:notificationclick:received', id }` or an
@@ -53,7 +53,18 @@ import { createIdbPendingStore, createNotificationClickRelay } from './notificat
 //   first ranked `canHandle: true` window (no retry to another window once `postMessage` succeeds).
 //   Quiet clicks are not stored in IndexedDB (a late acknowledgement after the deadline can still reach
 //   the store's removal path), do not focus any window, wait behind a cold open, or call `openWindow`.
-//   Non-quiet actions and body clicks keep the ordinary stored focusing path with `action` kept.
+//   `'snooze'` is the one entry in `quietActions` that focuses: before anything is stored, it runs
+//   discovery with `mindpage:notificationclick:snooze:query` (even with one window), posts
+//   `mindpage:notificationclick:snooze` at most once to the first ranked `canHandle: true` window, and
+//   focuses it (no further post after `postMessage` succeeds). In every other case (no window open, no
+//   capable reply in time whether declined or silent, or every post throws; a `ready` that arrives
+//   during typed discovery does not itself cause the fallback), it falls through with the same `id` as
+//   an ordinary body click (`mindpage:notificationclick`, no `action`). The ordinary fallback is best
+//   effort: a late answer to the `snooze` query can be taken as the answer of the ordinary discovery
+//   under the same `id`, and a window that would have taken the click can then be missed. This worker
+//   itself never stores a click as `snooze`; a row that a rolled-back worker left stored with the action
+//   is forwarded as it is by the new worker and ignored by updated lists. Other actions and body clicks
+//   keep the ordinary stored focusing path.
 // - On `{ type: 'mindpage:notificationclick:ready' }`, for every stored click (oldest first,
 //   without deleting until `received`) addressed to the sender, unassigned, or addressed to a client
 //   no longer among live window clients, the worker takes a turn if a handler currently owns that

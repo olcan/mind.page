@@ -72,6 +72,8 @@ const NOTIFY_DONE_USER: TestUser = { uid: 'tasks_notify_done_e2e', displayName: 
 const NOTIFY_DONE_SECRET = secretFor(NOTIFY_DONE_USER, PHRASE)
 const NOTIFY_BELL_USER: TestUser = { uid: 'tasks_notify_bell_e2e', displayName: 'Tasks Notify Bell', email: 'tasks_notify_bell@e2e.test' }
 const NOTIFY_BELL_SECRET = secretFor(NOTIFY_BELL_USER, PHRASE)
+const NOTIFY_SNOOZE_USER: TestUser = { uid: 'tasks_notify_snooze_e2e', displayName: 'Tasks Notify Snooze', email: 'tasks_notify_snooze@e2e.test' }
+const NOTIFY_SNOOZE_SECRET = secretFor(NOTIFY_SNOOZE_USER, PHRASE)
 // the bin-buttons, j/k row shortcuts, select-next, touch corner-size, and selected-row-border rows' account
 const BIN_USER: TestUser = { uid: 'tasks_bin_e2e', displayName: 'Tasks Bin Buttons', email: 'tasks_bin@e2e.test' }
 const BIN_SECRET = secretFor(BIN_USER, PHRASE)
@@ -127,7 +129,7 @@ type Command = { doc: string; wrapper: { name: string; item: Record<string, any>
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
     // (in batches: deleted one by one, the 600 documents that the file leaves took 30 to 120 ms each
     // on a quiet machine, the best part of a minute in all, and this hook has two)
     const docs = (await db.collection('items').where('user', '==', uid).get()).docs
@@ -4109,7 +4111,7 @@ async function withSwNotifyActionEnv(
           }),
         { message: 'active worker answered hello with quietActions', timeout: 10_000 },
       )
-      .toEqual({ relay: 'mindpage:notificationclick', talk: true, quietActions: ['talk', 'done', 'bell'] })
+      .toEqual({ relay: 'mindpage:notificationclick', talk: true, quietActions: ['talk', 'done', 'bell', 'snooze'] })
 
     expect(await command(page, '/notify on'), '/notify on succeeds').toBeNull()
     await expect
@@ -4291,10 +4293,10 @@ test('worker notification "Done" completes an emulator todo quietly without focu
   })
 })
 
-test('worker notification "Clear bell" clears a waiting item row quietly without focusing and clips body at 200 chars', async ({ context: laneContext }, testInfo) => {
+test('worker notification "Clear bell" clears a waiting item row quietly without focusing and clips body at 500 chars', async ({ context: laneContext }, testInfo) => {
   await withSwNotifyActionEnv(laneContext, testInfo.project.use.baseURL, NOTIFY_BELL_USER, [], async ({ page, createdIds, rowDialogs, saved, swNotifications, dispatchClick, swCounts, pageFocusCalls, pendingCount }) => {
     const LABEL = '#e2e_sw_bell'
-    const longBody = 'b'.repeat(220)
+    const longBody = 'b'.repeat(520)
     await page.evaluate(text => void window._create(text), `${LABEL}\n${longBody}`)
     await expect.poll(() => savedId(page, LABEL), { message: 'note saved', timeout: 30_000 }).toBeTruthy()
     const noteId = (await savedId(page, LABEL))!
@@ -4329,8 +4331,8 @@ test('worker notification "Clear bell" clears a waiting item row quietly without
         if (list.length !== 1) return null
         const n = list[0]
         return { title: n.title, body: n.body, actions: n.actions, source: n.data.source, item: n.data.item, bellOk: typeof n.data.bell === 'string' && /^i:[0-9a-f]{1,8}:[0-9a-f]{1,8}$/.test(n.data.bell) }
-      }, { message: 'item notification clips body at 200 chars and offers Clear bell', timeout: 30_000 })
-      .toEqual({ title: `[item] ${LABEL}`, body: 'b'.repeat(199) + '…', actions: [{ action: 'bell', title: 'Clear bell' }], source: 'todoer', item: noteId, bellOk: true })
+      }, { message: 'item notification clips body at 500 chars and offers Clear bell', timeout: 30_000 })
+      .toEqual({ title: `[item] ${LABEL}`, body: 'b'.repeat(499) + '…', actions: [{ action: 'bell', title: 'Clear bell' }], source: 'todoer', item: noteId, bellOk: true })
     await expect(page.locator(`.todoer-widget .list-item-container[data-id="${localId}"][data-waits="item"]`), 'waiting item row shown').toHaveCount(1, { timeout: 15_000 })
 
     expect(await dispatchClick(`todoer:${noteId}`, 'bell'), 'worker handled quiet bell action').toEqual({ count: 1, waits: 1 })
@@ -4347,6 +4349,53 @@ test('worker notification "Clear bell" clears a waiting item row quietly without
     expect(await pageFocusCalls(), 'bell action did not call window.focus').toBe(0)
     expect(await page.evaluate(() => (window as any).MindBox.get()), 'MindBox unchanged on bell action').toBe('')
     expect(await pendingCount(), 'bell action left no stored pending click').toBe(0)
+    expect(rowDialogs, 'only /notify on confirmation dialog fired').toHaveLength(1)
+  })
+})
+
+test('worker notification "Snooze" focuses window, selects todo, and opens the snooze dialog', async ({ context: laneContext }, testInfo) => {
+  await withSwNotifyActionEnv(laneContext, testInfo.project.use.baseURL, NOTIFY_SNOOZE_USER, ['e2e-sw-snooze-store'], async ({ page, createdIds, rowDialogs, saved, swNotifications, dispatchClick, swCounts, pageFocusCalls, pendingCount }) => {
+    const LABEL = '#e2e_sw_snooze'
+    await page.evaluate(text => void window._create(text), `${LABEL}\n#todo revisit tomorrow`)
+    await expect.poll(() => savedId(page, LABEL), { message: 'todo saved', timeout: 30_000 }).toBeTruthy()
+    const todoId = (await savedId(page, LABEL))!
+    createdIds.add(todoId)
+    await saved()
+    const due = Date.now() + 20_000
+    await writeStore('e2e-sw-snooze-store', `global_store_${todoId}`, { _todoer: { snoozed: due, notify: true, snooze_count: 1 } }, NOTIFY_SNOOZE_USER, NOTIFY_SNOOZE_SECRET)
+    await expect
+      .poll(() => page.evaluate(id => (window._item('#todoer') as any)?.store?.snooze_seen?.[window._item('id:' + id, true)?.id ?? ''] ?? 0, todoId), {
+        message: 'notifier recorded active snooze deadline',
+        timeout: 30_000,
+      })
+      .toBe(due)
+    const wokeAt = Date.now()
+    const storeDoc = (await storeDocId(`global_store_${todoId}`, NOTIFY_SNOOZE_USER, NOTIFY_SNOOZE_SECRET)) ?? 'e2e-sw-snooze-store'
+    createdIds.add(storeDoc)
+    await writeStore(storeDoc, `global_store_${todoId}`, { _todoer: { snoozed: 0, unsnoozed: wokeAt, notify: true, snooze_count: 1, wake: { by: 'timer', at: wokeAt } } }, NOTIFY_SNOOZE_USER, NOTIFY_SNOOZE_SECRET)
+    await expect
+      .poll(() => swNotifications(`todoer:${todoId}`), { message: 'unsnoozed notification offers Snooze button', timeout: 30_000 })
+      .toEqual([{ title: '[unsnoozed] revisit tomorrow', tag: `todoer:${todoId}`, body: LABEL, requireInteraction: true, actions: [{ action: 'snooze', title: 'Snooze' }], data: { source: 'todoer', item: todoId, snooze: { count: 1, surfaced: 0 } } }])
+
+    expect(await dispatchClick(`todoer:${todoId}`, 'snooze'), 'worker handled focusing snooze action').toEqual({ count: 1, waits: 1 })
+    expect(await swNotifications(`todoer:${todoId}`), 'snooze click closed notification').toEqual([])
+    await expect
+      .poll(() => page.evaluate(() => (window as any).MindBox.get()), { message: 'snooze click selected todo', timeout: 15_000 })
+      .toMatch(new RegExp(`^${LABEL} ?$`))
+    expect(await swCounts(), 'snooze action focused the window once and opened none').toEqual({ focus: 1, open: 0 })
+    expect(await pageFocusCalls(), 'snooze action called window.focus once').toBe(1)
+    expect(await pendingCount(), 'snooze action deleted pending click after ack').toBe(0)
+    await expect(page.locator('.snooze-modal'), 'snooze dialog opened after selection').toBeVisible({ timeout: 10_000 })
+    const beforePick = Date.now()
+    await page.locator('.snooze-modal .button', { hasText: /^1h$/ }).click()
+    await expect(page.locator('.snooze-modal'), 'snooze dialog closed after choosing 1h').toBeHidden({ timeout: 10_000 })
+    await saved()
+    await expect
+      .poll(async () => (await serverStore(`global_store_${todoId}`, NOTIFY_SNOOZE_USER, NOTIFY_SNOOZE_SECRET))?._todoer?.snoozed ?? 0, {
+        message: 'todo snoozed in emulator store',
+        timeout: 30_000,
+      })
+      .toBeGreaterThan(beforePick + 30 * 60_000)
     expect(rowDialogs, 'only /notify on confirmation dialog fired').toHaveLength(1)
   })
 })
