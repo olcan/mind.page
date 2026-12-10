@@ -3898,7 +3898,7 @@ test('worker notification "Talk about this" relays action without focusing while
     })
     const storeDoc = (await storeDocId(`global_store_${todoId}`, NOTIFY_TALK_USER, NOTIFY_TALK_SECRET)) ?? 'e2e-sw-talk-store'
     createdIds.add(storeDoc)
-    const expectedTalk = `[voice] (from a notification's button, not spoken) Tell me about this: [blocked] ${TALK_TODO.slice(1)}`
+    const expectedTalk = `[voice] Tell me about this: [blocked] ${TALK_TODO.slice(1)}`
     await writeStore(storeDoc, `global_store_${todoId}`, state('blocked', 2), NOTIFY_TALK_USER, NOTIFY_TALK_SECRET)
     await expect
       .poll(() => swNotifications(`todoer:${todoId}`), { message: 'notification with both flags carries talk action and reason only', timeout: 30_000 })
