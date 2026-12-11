@@ -32,6 +32,28 @@ self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" # resolved before the cd 
 cd "$(dirname "$0")/../.."
 [ -d /opt/homebrew/opt/openjdk/bin ] && export PATH="/opt/homebrew/opt/openjdk/bin:$PATH"
 export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--dns-result-order=ipv4first" # see deploy_mind_page.sh
+# On macOS, raise the Firestore emulator JVM heap cap unless the caller set JAVA_TOOL_OPTIONS
+# (2026-12-11): on this Mac the JVM's default maximum heap was about 30 GiB, and two full gates
+# exhausted it (`java.lang.OutOfMemoryError: Java heap space`), surfacing in a lane's last row
+# `afterAll` clean-up; see docs/mind_page_testing.md.
+# Other systems stay on the JVM default because host RAM ignores container limits and was not measured.
+if [ -z "${JAVA_TOOL_OPTIONS+x}" ] && [ "$(uname -s 2>/dev/null || true)" = "Darwin" ]; then
+  e2e_heap_gb=0
+  if command -v sysctl >/dev/null 2>&1; then
+    e2e_mem_bytes="$(sysctl -n hw.memsize 2>/dev/null || true)"
+    case "$e2e_mem_bytes" in
+      ''|*[!0-9]*) ;;
+      *) e2e_heap_gb=$(( e2e_mem_bytes / 2147483648 )) ;;
+    esac
+  fi
+  if [ "$e2e_heap_gb" -gt 64 ]; then
+    e2e_heap_gb=64
+  fi
+  if [ "$e2e_heap_gb" -ge 4 ]; then
+    export JAVA_TOOL_OPTIONS="-Xmx${e2e_heap_gb}g"
+  fi
+  unset e2e_heap_gb e2e_mem_bytes
+fi
 # ONE emulator stack per machine (vault design mind_task_agents 9.7): the fixed ports (the
 # emulators 8080/9099/4400/9150, the lane servers 3100-3112) are shared by every session and
 # every worker sandbox on this host, so the whole run holds a kernel advisory lock (held by
