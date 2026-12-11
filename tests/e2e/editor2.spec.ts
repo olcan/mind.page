@@ -1824,6 +1824,206 @@ test('window._name_item names an unnamed item without creating a child, returns 
   }
 })
 
+test('window._name_item_default silently assigns the next free thread_<n> without creating a child, showing or closing a modal, or moving focus, returns an existing unique name, and returns null while editing, locked, or missing', async ({ page }) => {
+  await deleteNamed()
+  await loadAdmin(page)
+  const errors: string[] = []
+  page.on('pageerror', error => errors.push(String(error)))
+  const TAKEN = '#e2e_cn_nid_taken'
+  const texts = [
+    'e2e_cn nid first',
+    'e2e_cn nid second',
+    'e2e_cn nid editing',
+    `${TAKEN} already named`,
+    'e2e_cn nid locked',
+  ]
+  let created: { id: string; saved: string }[] = []
+  try {
+    created = await createdItems(page, texts)
+    const [u1, u2, edt, taken, lck] = created
+    await expect.poll(async () => (await stored(created.map(c => c.saved))).map(([t]) => t), { timeout: 30_000 }).toEqual(texts)
+    const countBefore = await page.evaluate(() => window.__items.length)
+    const [[, u1Time]] = await stored([u1.saved])
+
+    await page.evaluate(() => {
+      const w = window as any
+      w.__nidAlerts = 0
+      w.__nidConfirms = 0
+      w.__origAlert = w.alert
+      w.__origConfirm = w.confirm
+      w.alert = () => { w.__nidAlerts++ }
+      w.confirm = () => { w.__nidConfirms++; return false }
+    })
+
+    // (a) unnamed item: receives #thread_0, keeps saved time, creates no child, shows no modal, leaves MindBox text and focus untouched
+    await selected(page, 'e2e_cn keep draft', { focus: true })
+    await page.evaluate(() => {
+      const box = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      box.setSelectionRange(2, 6)
+    })
+    const first = await page.evaluate(async id => {
+      const p = (window as any)._name_item_default(id)
+      const visBefore = (window as any)._modal_visible()
+      const res = await p
+      const it = window._item(id, true)!
+      const box = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      return {
+        res,
+        visBefore,
+        visAfter: (window as any)._modal_visible(),
+        text: it.text,
+        name: it.name,
+        count: window.__items.length,
+        childExists: window._exists('#thread_0/0'),
+        focusedId: document.activeElement?.id ?? null,
+        boxValue: box.value,
+        sel: [box.selectionStart, box.selectionEnd],
+      }
+    }, u1.id)
+    expect(first, 'first unnamed item gets #thread_0 silently without moving focus or selection').toEqual({
+      res: '#thread_0',
+      visBefore: false,
+      visAfter: false,
+      text: `#thread_0 ${texts[0]}`,
+      name: '#thread_0',
+      count: countBefore,
+      childExists: false,
+      focusedId: 'textarea-mindbox',
+      boxValue: 'e2e_cn keep draft',
+      sel: [2, 6],
+    })
+    await expect.poll(() => stored([u1.saved]), { timeout: 30_000 }).toEqual([[`#thread_0 ${texts[0]}`, u1Time]])
+
+    // (b) second unnamed item with another modal already open: receives #thread_1 without closing the open modal or stealing its focus
+    await page.evaluate(() => {
+      const w = window as any
+      w.__keepModalSettled = false
+      w.__keepModal = w._modal_prompt('keep open', 'stay').then((v: unknown) => {
+        w.__keepModalSettled = true
+        return v
+      })
+    })
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('stay'))
+    const second = await page.evaluate(async id => {
+      const w = window as any
+      const res = await w._name_item_default(id)
+      const it = window._item(id, true)!
+      const input = document.querySelector('#modal-input') as HTMLInputElement | null
+      return {
+        res,
+        text: it.text,
+        name: it.name,
+        count: window.__items.length,
+        modalVisible: w._modal_visible(),
+        modalSettled: w.__keepModalSettled,
+        inputFocused: document.activeElement === input,
+        inputValue: input?.value ?? null,
+      }
+    }, u2.id)
+    expect(second, 'second unnamed item gets #thread_1 while leaving an open modal and its focus intact').toEqual({
+      res: '#thread_1',
+      text: `#thread_1 ${texts[1]}`,
+      name: '#thread_1',
+      count: countBefore,
+      modalVisible: true,
+      modalSettled: false,
+      inputFocused: true,
+      inputValue: 'stay',
+    })
+    await page.keyboard.press('Escape')
+    await expect(page.locator('.modal')).toBeHidden()
+    expect(await page.evaluate(async () => await (window as any).__keepModal), 'pre-existing modal dismissed cleanly afterwards').toBeNull()
+    await expect.poll(async () => (await stored([u2.saved]))[0][0], { timeout: 30_000 }).toBe(`#thread_1 ${texts[1]}`)
+
+    // (c) item open in an editor: resolves strictly to null with no modal and keeps editor focus and text
+    await selected(page, `id:${edt.id}`)
+    await expect.poll(() => page.evaluate(id => !!window._item(id, true)?.elem, edt.id), { timeout: 10_000 }).toBe(true)
+    await page.locator(`.column:not(.hidden) #item-${edt.id} p`).first().click()
+    await expect(page.locator(`#textarea-${edt.id}`)).toBeFocused()
+    const editingRes = await page.evaluate(async id => {
+      const res = await (window as any)._name_item_default(id)
+      return {
+        isNull: res === null,
+        modalVisible: (window as any)._modal_visible(),
+        focusedId: document.activeElement?.id ?? null,
+        text: window._item(id, true)!.text,
+        name: window._item(id, true)!.name,
+      }
+    }, edt.id)
+    expect(editingRes, 'editing item silently resolves to null without moving focus').toEqual({
+      isNull: true,
+      modalVisible: false,
+      focusedId: `textarea-${edt.id}`,
+      text: texts[2],
+      name: `id:${edt.id}`,
+    })
+    await page.locator(`#textarea-${edt.id}`).press('Escape')
+
+    // (d) locked item: resolves strictly to null with no modal and writes nothing
+    await page.evaluate(id => { ;(window._item(id, true) as any).editable = false }, lck.id)
+    // wait for _update_attr_async('editable') to copy editable: false into attr and finish its save before snapshotting
+    await expect.poll(
+      () => page.evaluate(id => (window._item(id, true) as any).attr?.editable === false && window.__items.every((item: any) => !item.saving && !item.saveTask && !item.unackedWrites?.length), lck.id),
+      { timeout: 30_000 },
+    ).toBe(true)
+    const lckBefore = await stored([lck.saved])
+    const lckHistBefore = (await firestore().collection('history').where('item', '==', lck.saved).get()).size
+    const lockedRes = await page.evaluate(async id => {
+      const res = await (window as any)._name_item_default(id)
+      const it = window._item(id, true)!
+      return { isNull: res === null, modalVisible: (window as any)._modal_visible(), text: it.text, name: it.name, count: window.__items.length }
+    }, lck.id)
+    expect(lockedRes, 'locked item silently resolves to null without writing').toEqual({
+      isNull: true,
+      modalVisible: false,
+      text: texts[4],
+      name: `id:${lck.id}`,
+      count: countBefore,
+    })
+    await expect.poll(
+      () => page.evaluate(() => window.__items.every((item: any) => !item.saving && !item.saveTask && !item.unackedWrites?.length)),
+      { timeout: 30_000 },
+    ).toBe(true)
+    expect(await stored([lck.saved]), 'locked item unchanged on server').toEqual(lckBefore)
+    expect((await firestore().collection('history').where('item', '==', lck.saved).get()).size, 'locked item adds no history row').toBe(lckHistBefore)
+
+    // (e) missing id: resolves strictly to null with no modal
+    const missingRes = await page.evaluate(async () => {
+      const res = await (window as any)._name_item_default('e2e_cn_nid_missing')
+      return { isNull: res === null, modalVisible: (window as any)._modal_visible() }
+    })
+    expect(missingRes, 'missing id silently resolves to null').toEqual({ isNull: true, modalVisible: false })
+
+    // (f) already uniquely named item: resolves to its existing name with no modal or rewrite
+    const namedRes = await page.evaluate(async id => {
+      const res = await (window as any)._name_item_default(id)
+      return { res, modalVisible: (window as any)._modal_visible(), text: window._item(id, true)!.text }
+    }, taken.id)
+    expect(namedRes, 'already named item returns its unique name without rewriting').toEqual({ res: TAKEN, modalVisible: false, text: texts[3] })
+
+    await expect.poll(
+      () => page.evaluate(() => window.__items.every((item: any) => !item.saving && !item.saveTask && !item.unackedWrites?.length)),
+      { timeout: 30_000 },
+    ).toBe(true)
+    expect(await page.evaluate(() => {
+      const w = window as any
+      const out = { alerts: w.__nidAlerts, confirms: w.__nidConfirms }
+      w.alert = w.__origAlert
+      w.confirm = w.__origConfirm
+      return out
+    }), 'no browser alert or confirm fired').toEqual({ alerts: 0, confirms: 0 })
+    expect(errors, 'no pageerrors during window._name_item_default checks').toEqual([])
+  } finally {
+    await page.evaluate(() => {
+      const w = window as any
+      if (w.__origAlert) w.alert = w.__origAlert
+      if (w.__origConfirm) w.confirm = w.__origConfirm
+    }).catch(() => {})
+    for (const item of created) await firestore().collection('items').doc(item.saved).delete().catch(() => {})
+    await deleteNamed()
+  }
+})
+
 test('the create key seeds non-collapsed page text selected outside editable fields as an unsaved draft in a new child editor, leaving the initial stored document at the scaffold, preserving characters verbatim on save, skipping macro eval while open, and quoting nothing for editable fields, empty selections, non-child or non-editing creations', async ({ page }) => {
   await deleteNamed()
   await loadAdmin(page)

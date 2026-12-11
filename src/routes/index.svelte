@@ -404,6 +404,7 @@
     window['_exists'] = _exists
     window['_create'] = _create
     window['_name_item'] = (id: string) => nameItemAsking(id)
+    window['_name_item_default'] = (id: string) => nameItemDefault(id)
     // item-land seam for the install-time autodep parent decision — ONE implementation (see
     // installTimeAutodepParent): lets #updater close the same runtime-graph edge the app's
     // install loops do when applying item updates. token falls back to the stored github token
@@ -6787,6 +6788,21 @@
     return removeZWSP(sel.toString()).replace(/\s+/g, ' ').trim()
   }
 
+  // silently prepend the next free default unique label on an unnamed item under its last acknowledged time
+  async function nameItemDefault(ref: string): Promise<string | null> {
+    const id = typeof ref == 'string' ? (_item(ref, true /* silent */)?.id ?? null) : null, raw = id != null ? __item(id) : null
+    if (fixed) return null
+    if (!raw || raw.labelUnique) return raw ? raw.name : null
+    if (raw.editing || !raw.editable) return null
+    const labels = _labels()
+    const name = nameLabel(freeName(labels))
+    if (nameRefusal(name, labels)) return null
+    const next = labeledText(raw.text, name)
+    if (next.length >= WRITE_CONFIRM_WHOLE_LENGTH) return null // avoid write()'s blocking confirm dialog
+    // the last acknowledged time, not the query's soft touch (as in nameItemAsking)
+    if (raw.savedTime) raw.time = raw.savedTime
+    return _item(id).write(next, '' /* whole item */, { keep_time: true }) ? name : null
+  }
   // prompt for a unique label on an unnamed item and prepend it under its last acknowledged time
   function nameItemAsking(ref: string, refuse?: (msg: string) => void): Promise<string | null> {
     const id = typeof ref == 'string' ? (_item(ref, true /* silent */)?.id ?? null) : null, raw = id != null ? __item(id) : null

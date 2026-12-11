@@ -12,7 +12,7 @@ import { createIdbPendingStore, createNotificationClickRelay } from './notificat
 // NOTIFICATION CLICK CONTRACT (protocol v2; page-agnostic; never reads inside notification.data):
 // - On non-shared origins (`durableNotificationRelay(location.hostname)`), the worker answers
 //   `{ type: 'mindpage:notificationclick:hello' }` with
-//   `{ type: 'mindpage:notificationclick:relay', version: 2, talk: true, quietActions: ['talk', 'done', 'bell', 'snooze'] }`
+//   `{ type: 'mindpage:notificationclick:relay', version: 2, talk: true, talkOnce: true, quietActions: ['talk', 'done', 'bell', 'snooze'] }`
 //   to the sender, and persists clicks
 //   in IndexedDB (`mindpage-notification-clicks`, v1, single `pending` store, 5-minute TTL) until
 //   a document acknowledges them with `{ type: 'mindpage:notificationclick:received', id }` or an
@@ -48,8 +48,8 @@ import { createIdbPendingStore, createNotificationClickRelay } from './notificat
 //   clicks, and leaves clicks stored unassigned on a refused or null open.
 // - Exception: quiet actions (`'talk'`, `'done'`, `'bell'`) close the notification and use per-action
 //   message types (`mindpage:notificationclick:<action>:query` and
-//   `mindpage:notificationclick:<action>`). `'talk'` probes open eligible windows in the usual order;
-//   mutating `'done'` and `'bell'` run discovery (even with one window) and post at most once to the
+//   `mindpage:notificationclick:<action>`). All three (`'talk'`, `'done'`, and `'bell'`) run discovery
+//   (even with one window) and post at most once to the
 //   first ranked `canHandle: true` window (no retry to another window once `postMessage` succeeds).
 //   Quiet clicks are not stored in IndexedDB (a late acknowledgement after the deadline can still reach
 //   the store's removal path), do not focus any window, wait behind a cold open, or call `openWindow`.

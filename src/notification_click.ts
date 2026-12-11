@@ -4,12 +4,12 @@
 // - page -> worker (`registration.active.postMessage`):
 //     { type: 'mindpage:notificationclick:hello' }
 //   answered to the sender with
-//   `{ type: 'mindpage:notificationclick:relay', version: 2, talk: true, quietActions: ['talk', 'done', 'bell', 'snooze'] }`
-//   (`quietActions` lists every action routed under its own message types; `'snooze'` is the one of them that focuses)
-//   on non-shared origins (both `talk` and `quietActions` are additive; older pages ignore unknown fields);
+//   `{ type: 'mindpage:notificationclick:relay', version: 2, talk: true, talkOnce: true, quietActions: ['talk', 'done', 'bell', 'snooze'] }`
+//   (`talkOnce` guarantees at-most-once `deliverOnce` posting for `'talk'`; `quietActions` lists every action routed under its own message types; `'snooze'` is the one of them that focuses)
+//   on non-shared origins (`talk`, `talkOnce`, and `quietActions` are additive; older pages ignore unknown fields);
 //   the page accepts the answer ONLY from the specific worker it asked (no answer without a source, none
 //   before a worker was asked), sets `window._notification_click_relay`, `window._notification_click_worker`,
-//   (when `talk === true`) `window._notification_click_talk = true`, and (when `quietActions` is an array)
+//   (when `talk === true`) `window._notification_click_talk = true`, (when `talkOnce === true`) `window._notification_click_talk_once = true`, and (when `quietActions` is an array)
 //   `window._notification_click_quiet_actions` (frozen copy filtered to `NOTIFICATION_CLICK_QUIET_ACTIONS`),
 //   and dispatches a `mindpage:notificationclick:relay` event on `window`.
 //     { type: 'mindpage:notificationclick:ready' }
@@ -70,10 +70,13 @@
 //   Exception: actions in `NOTIFICATION_CLICK_QUIET_ACTIONS` (`'talk'`, `'done'`, `'bell'`, `'snooze'`)
 //   close the notification and use per-action message types (`mindpage:notificationclick:<action>:query`
 //   and `mindpage:notificationclick:<action>`, ignored by older list code so newer actions never
-//   trigger an older tab's `talk` or body handler); `'snooze'` is the one entry that focuses. `'talk'`
-//   keeps probing eligible windows via `probeWindows`. `'done'` and `'bell'` always run side-effect-free
+//   trigger an older tab's `talk` or body handler); `'snooze'` is the one entry that focuses. `'talk'`,
+//   `'done'`, and `'bell'` all run side-effect-free
 //   discovery (even with a single window) to choose one window that answered `canHandle: true`
-//   (preferring `showing: true` in worker order, then worker order) and post the click at most once:
+//   (preferring `showing: true` in worker order, then worker order) and post the click at most once
+//   (for `'talk'`, if a sole open window leaves the query unanswered rather than replying `canHandle: false`,
+//   it still receives that one post after the wait, since a slow window would otherwise lose a press that was
+//   posted to it before discovery was used for `'talk'`):
 //   only a synchronous `postMessage` throw advances to the next capable window; a missing or late
 //   acknowledgement after a successful post never sends the click to another window. Quiet clicks
 //   (`'talk'`, `'done'`, `'bell'`) are not stored in IndexedDB (though a late acknowledgement arriving
@@ -214,6 +217,7 @@ export type NotificationRelayHelloAnswer = {
   type: typeof NOTIFICATION_CLICK_RELAY
   version: typeof NOTIFICATION_CLICK_RELAY_VERSION
   talk: true
+  talkOnce: true
   quietActions: NotificationClickQuietAction[]
 }
 
@@ -309,6 +313,7 @@ export type RelayWindowLike = {
   _notification_click_relay?: string
   _notification_click_worker?: RelayWorkerLike
   _notification_click_talk?: boolean
+  _notification_click_talk_once?: boolean
   _notification_click_quiet_actions?: readonly NotificationClickQuietAction[]
   _notification_account_left?: boolean
   dispatchEvent?(event: Event): boolean
@@ -342,6 +347,7 @@ export function markNotificationAccountLeft(win: RelayWindowLike | null | undefi
   delete win._notification_click_relay
   delete win._notification_click_worker
   delete win._notification_click_talk
+  delete win._notification_click_talk_once
   delete win._notification_click_quiet_actions
 }
 
@@ -578,6 +584,7 @@ export function attachNotificationRelayHandshake(sw: RelayContainerLike, win: Re
     delete win._notification_click_relay
     delete win._notification_click_worker
     delete win._notification_click_talk
+    delete win._notification_click_talk_once
     delete win._notification_click_quiet_actions
   }
 
@@ -606,7 +613,7 @@ export function attachNotificationRelayHandshake(sw: RelayContainerLike, win: Re
     })
   }
 
-  sw.addEventListener('message', (e: { isTrusted?: boolean; target?: unknown; source?: unknown; data?: { type?: unknown; version?: unknown; talk?: unknown; quietActions?: unknown } }) => {
+  sw.addEventListener('message', (e: { isTrusted?: boolean; target?: unknown; source?: unknown; data?: { type?: unknown; version?: unknown; talk?: unknown; talkOnce?: unknown; quietActions?: unknown } }) => {
     if (win._notification_account_left) return
     if (
       e.isTrusted === true &&
@@ -617,17 +624,21 @@ export function attachNotificationRelayHandshake(sw: RelayContainerLike, win: Re
       e.data?.version === NOTIFICATION_CLICK_RELAY_VERSION
     ) {
       const talk = e.data?.talk === true
+      const talkOnce = e.data?.talkOnce === true
       const quietActions = parseQuietActions(e.data?.quietActions)
       if (
         win._notification_click_worker === probedWorker &&
         win._notification_click_relay === NOTIFICATION_CLICK_TYPE &&
         (win._notification_click_talk === true) === talk &&
+        (win._notification_click_talk_once === true) === talkOnce &&
         sameQuietActions(win._notification_click_quiet_actions, quietActions)
       ) return
       win._notification_click_relay = NOTIFICATION_CLICK_TYPE
       win._notification_click_worker = probedWorker
       if (talk) win._notification_click_talk = true
       else delete win._notification_click_talk
+      if (talkOnce) win._notification_click_talk_once = true
+      else delete win._notification_click_talk_once
       if (quietActions) win._notification_click_quiet_actions = quietActions
       else delete win._notification_click_quiet_actions
       if (typeof win.dispatchEvent === 'function') {
@@ -635,6 +646,7 @@ export function attachNotificationRelayHandshake(sw: RelayContainerLike, win: Re
           worker: probedWorker,
           version: NOTIFICATION_CLICK_RELAY_VERSION,
           ...(talk ? { talk: true } : {}),
+          ...(talkOnce ? { talkOnce: true } : {}),
           ...(quietActions ? { quietActions: [...quietActions] } : {}),
         }
         const ev =
@@ -950,7 +962,8 @@ export function createNotificationClickRelay(store: PendingClickStore | null, op
     message: NotificationClickMessage,
     waitMs: number,
     clickState: ClickState,
-    capable?: Set<string>
+    capable?: Set<string>,
+    declined?: Set<string>
   ): Promise<void> {
     clickState.showing = new Map()
     if ((!capable && ordered.length < 2) || ordered.length === 0 || waitMs <= 0) return
@@ -994,6 +1007,7 @@ export function createNotificationClickRelay(store: PendingClickStore | null, op
           answered.add(clientId)
           // known to the turn line at once, also while discovery still waits for a window ahead of this one
           if (answer.canHandle) capable?.add(clientId)
+          else declined?.add(clientId)
           if (answer.showing && answer.canHandle) clickState.showing.set(clientId, ordered.findIndex(c => c.id === clientId))
           if (answered.size >= expectedIds.size) close()
           else if (isDecided()) decide()
@@ -1045,26 +1059,34 @@ export function createNotificationClickRelay(store: PendingClickStore | null, op
     return winner
   }
 
-  // At-most-once delivery for actions that must go to a single live window (`done`, `bell`, and
+  // At-most-once delivery for actions that must go to a single live window (`talk`, `done`, `bell`, and
   // focusing `snooze`): uses side-effect-free discovery answers to pick one capable window (earliest
-  // showing+capable in worker order, else earliest capable), closes discovery before posting, calls
-  // `onSent` synchronously once `postMessage` succeeds, and stops so a missing or late
-  // acknowledgement can never send the press to a second window.
+  // showing+capable in worker order, else earliest capable; when `soleUnanswered` is true for `'talk'` and
+  // a sole open window leaves the query unanswered rather than replying `canHandle: false`, posts once to
+  // that window after the wait so a slow window does not lose a press that was posted to it before
+  // discovery was used for `'talk'`), closes discovery before posting, calls `onSent` synchronously once
+  // `postMessage` succeeds, and stops so a missing or late acknowledgement can never send the press to a
+  // second window.
   async function deliverOnce(
     ordered: WindowClientLike[],
     message: NotificationClickMessage,
     clickState: ClickState,
-    onSent?: (client: WindowClientLike) => void
+    onSent?: (client: WindowClientLike) => void,
+    soleUnanswered = false
   ): Promise<WindowClientLike | null> {
     const waitMs = Math.min(ackTimeoutMs, totalAckBudgetMs)
     const capable = new Set<string>()
-    await discoverWindows(ordered, message, waitMs, clickState, capable)
+    const declined = new Set<string>()
+    await discoverWindows(ordered, message, waitMs, clickState, capable, declined)
     pendingQueries.get(message.id)?.cancel()
     if (clickState.acked || clickState.cleared) return null
     const candidates = [
       ...ordered.filter(c => clickState.showing.has(c.id)),
       ...ordered.filter(c => capable.has(c.id) && !clickState.showing.has(c.id)),
     ]
+    if (soleUnanswered && candidates.length === 0 && ordered.length === 1 && !declined.has(ordered[0].id)) {
+      candidates.push(ordered[0])
+    }
     for (const client of candidates) {
       if (clickState.acked || clickState.cleared) return null
       let sent = false
@@ -1238,12 +1260,7 @@ export function createNotificationClickRelay(store: PendingClickStore | null, op
       if (silent) {
         const ordered = orderWindowClients(await sw.clients.matchAll({ type: 'window', includeUncontrolled: true }))
         if (ordered.length > 0) {
-          if (typedAction !== NOTIFICATION_CLICK_TALK_ACTION) {
-            await deliverOnce(ordered, message, clickState)
-          } else {
-            await probeWindows(ordered, message, clickState)
-            await waitForTurns(clickState)
-          }
+          await deliverOnce(ordered, message, clickState, undefined, typedAction === NOTIFICATION_CLICK_TALK_ACTION)
         }
         return
       }
@@ -1340,6 +1357,7 @@ export function createNotificationClickRelay(store: PendingClickStore | null, op
         type: NOTIFICATION_CLICK_RELAY,
         version: NOTIFICATION_CLICK_RELAY_VERSION,
         talk: true,
+        talkOnce: true,
         quietActions: [...NOTIFICATION_CLICK_QUIET_ACTIONS],
       }
       try {

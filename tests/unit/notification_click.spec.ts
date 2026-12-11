@@ -284,7 +284,7 @@ test('hello handshake (worker side): answered with protocol v2 to sender on dura
   }
 
   await durable.onMessage({ data: { type: NOTIFICATION_CLICK_HELLO }, source: sender }, sw)
-  expect(sender.posted).toEqual([{ type: NOTIFICATION_CLICK_RELAY, version: NOTIFICATION_CLICK_RELAY_VERSION, talk: true, quietActions: [...NOTIFICATION_CLICK_QUIET_ACTIONS] }])
+  expect(sender.posted).toEqual([{ type: NOTIFICATION_CLICK_RELAY, version: NOTIFICATION_CLICK_RELAY_VERSION, talk: true, talkOnce: true, quietActions: [...NOTIFICATION_CLICK_QUIET_ACTIONS] }])
   expect(NOTIFICATION_CLICK_QUIET_ACTIONS).toEqual(['talk', 'done', 'bell', 'snooze'])
   expect(NOTIFICATION_CLICK_RELAY_VERSION).toBe(2)
 
@@ -4311,7 +4311,9 @@ test('talk action: delivers to one open window without focus, openWindow, or sto
     focused: false,
     onPost(msg) {
       const m = msg as { type?: string; id?: string }
-      if ((m.type === NOTIFICATION_CLICK_TYPE || m.type === NOTIFICATION_CLICK_TALK_TYPE) && m.id) {
+      if (m.type === NOTIFICATION_CLICK_TALK_QUERY && m.id) {
+        void relay.onMessage({ data: { type: NOTIFICATION_CLICK_STATUS, id: m.id, showing: false, canHandle: true }, source: w1 }, sw)
+      } else if ((m.type === NOTIFICATION_CLICK_TYPE || m.type === NOTIFICATION_CLICK_TALK_TYPE) && m.id) {
         void relay.onMessage({ data: { type: NOTIFICATION_CLICK_RECEIVED, id: m.id }, source: w1 }, sw)
       }
     },
@@ -4339,7 +4341,10 @@ test('talk action: delivers to one open window without focus, openWindow, or sto
   const nTalk = fakeNotification({ tag: 'todoer:s1', data: talkData })
   await relay.onNotificationClick({ notification: nTalk, action: NOTIFICATION_CLICK_TALK_ACTION }, sw)
   expect(nTalk.closed()).toBe(true)
-  expect(w1.posted).toEqual([{ type: NOTIFICATION_CLICK_TALK_TYPE, id: 'click-1', tag: 'todoer:s1', data: talkData, action: 'talk' }])
+  expect(w1.posted).toEqual([
+    { type: NOTIFICATION_CLICK_TALK_QUERY, id: 'click-1', tag: 'todoer:s1', data: talkData, action: 'talk' },
+    { type: NOTIFICATION_CLICK_TALK_TYPE, id: 'click-1', tag: 'todoer:s1', data: talkData, action: 'talk' },
+  ])
   expect(w1.focusCalls()).toBe(0)
   expect(openCalls).toBe(0)
   expect(putCalls).toBe(0)
@@ -4443,21 +4448,21 @@ test('talk action: closes notification and does not focus, openWindow, or store 
   expect(nested.posted).toEqual([])
   expect(openCalls).toBe(0)
 
-  // open window that never acks
+  // sole open window that never answers query or acks: receives query then one talk click after discovery wait
   windows = [silentWin]
   const nUnacked = fakeNotification({ tag: 'todoer:u', data: { source: 'todoer', item: 'u', talk: 'x' } })
   const pUnacked = relay.onNotificationClick({ notification: nUnacked, action: 'talk' }, sw)
   await clock.runUntilIdle()
   await pUnacked
   expect(nUnacked.closed()).toBe(true)
-  expect(silentWin.posted).toHaveLength(1)
+  expect(silentWin.posted.map(m => (m as { type: string }).type)).toEqual([NOTIFICATION_CLICK_TALK_QUERY, NOTIFICATION_CLICK_TALK_TYPE])
   expect(silentWin.focusCalls()).toBe(0)
   expect(openCalls).toBe(0)
   expect(store.rows).toEqual([])
 
   // ready replay afterwards posts nothing because talk clicks are not stored
   await relay.onMessage({ data: { type: NOTIFICATION_CLICK_READY }, source: silentWin }, sw)
-  expect(silentWin.posted).toHaveLength(1)
+  expect(silentWin.posted).toHaveLength(2)
 
   // a late acknowledgement arriving after the in-flight entry was released still hits store.remove
   const removesBefore = store.removeCalls
@@ -4580,7 +4585,35 @@ test('page handshake handles quietActions across new/older workers, filtering, d
   expect(reply.type).toBe(NOTIFICATION_CLICK_RELAY)
   expect(reply.version).toBe(2)
   expect(reply.talk).toBe(true)
+  expect(reply.talkOnce).toBe(true)
   expect(reply.quietActions).toEqual(['talk', 'done', 'bell', 'snooze'])
+
+  // talkOnce flag: ignored unless strictly true, exposed and dispatched on change, cleared on downgrade and account-leave
+  const winOnce: RelayWindowLike = { dispatchEvent(ev) { events.push((ev as CustomEvent).detail); return true } }
+  attachNotificationRelayHandshake(sw, winOnce)
+  const wNoOnce = mkWorker()
+  switchTo(wNoOnce)
+  fire(wNoOnce, { type: NOTIFICATION_CLICK_RELAY, version: NOTIFICATION_CLICK_RELAY_VERSION, talk: true, quietActions: ['talk'] })
+  expect(winOnce._notification_click_talk_once).toBeUndefined()
+  const wStrOnce = mkWorker()
+  switchTo(wStrOnce)
+  fire(wStrOnce, { type: NOTIFICATION_CLICK_RELAY, version: NOTIFICATION_CLICK_RELAY_VERSION, talk: true, talkOnce: 'yes' })
+  expect(winOnce._notification_click_talk_once).toBeUndefined()
+  const wYesOnce = mkWorker()
+  switchTo(wYesOnce)
+  const beforeOnce = events.length
+  fire(wYesOnce, { type: NOTIFICATION_CLICK_RELAY, version: NOTIFICATION_CLICK_RELAY_VERSION, talk: true, talkOnce: true })
+  expect(winOnce._notification_click_talk_once).toBe(true)
+  expect(events.at(-1)).toEqual({ worker: wYesOnce, version: NOTIFICATION_CLICK_RELAY_VERSION, talk: true, talkOnce: true })
+  fire(wYesOnce, { type: NOTIFICATION_CLICK_RELAY, version: NOTIFICATION_CLICK_RELAY_VERSION, talk: true, talkOnce: true })
+  expect(events).toHaveLength(beforeOnce + 1)
+  fire(wYesOnce, { type: NOTIFICATION_CLICK_RELAY, version: NOTIFICATION_CLICK_RELAY_VERSION, talk: true })
+  expect(winOnce._notification_click_talk_once).toBeUndefined()
+  expect(events).toHaveLength(beforeOnce + 2)
+  fire(wYesOnce, { type: NOTIFICATION_CLICK_RELAY, version: NOTIFICATION_CLICK_RELAY_VERSION, talk: true, talkOnce: true })
+  expect(winOnce._notification_click_talk_once).toBe(true)
+  markNotificationAccountLeft(winOnce)
+  expect(winOnce._notification_click_talk_once).toBeUndefined()
 })
 
 test('quiet action set (talk, done, bell): each uses per-action query/click types without focusing, storing, or opening a window', async () => {
@@ -4705,8 +4738,8 @@ test('unknown non-typed action takes the stored focusing path with action preser
   }
 })
 
-test('mutating quiet actions (done, bell): choose one capable window from discovery and never post to a second window after a successful post; talk keeps retry', async () => {
-  for (const action of ['done', 'bell'] as const) {
+test('quiet actions (talk, done, bell): choose one capable window from discovery and never post to a second window after a successful post', async () => {
+  for (const action of ['talk', 'done', 'bell'] as const) {
     const clickType = `${NOTIFICATION_CLICK_TYPE}:${action}`
     const queryType = `${clickType}:query`
     const payload = { source: 'todoer', item: 's1', ...(action === 'bell' ? { bell: 2 } : {}) }
@@ -4888,17 +4921,23 @@ test('mutating quiet actions (done, bell): choose one capable window from discov
     }
   }
 
-  // 6. talk keeps its existing retry-next-window behavior when w1 fails to acknowledge
+  // 6. talk with w1 click delivery delayed 300 ms past the 250 ms ack timeout never posts the click to w2
   {
     const clock = makeFakeClock()
     const store = memoryStore()
     let relay!: ReturnType<typeof createNotificationClickRelay>
+    const delivered: string[] = []
     const w1 = fakeClient('w1', {
       focused: true,
       onPost(msg) {
         const m = msg as { type?: string; id?: string }
         if (m.type === NOTIFICATION_CLICK_TALK_QUERY && m.id) {
           void relay.onMessage({ data: { type: NOTIFICATION_CLICK_STATUS, id: m.id, showing: false, canHandle: true }, source: w1 }, sw)
+        } else if (m.type === NOTIFICATION_CLICK_TALK_TYPE && m.id) {
+          clock.setTimeout(() => {
+            delivered.push('w1')
+            void relay.onMessage({ data: { type: NOTIFICATION_CLICK_RECEIVED, id: m.id }, source: w1 }, sw)
+          }, 300)
         }
       },
     })
@@ -4909,6 +4948,7 @@ test('mutating quiet actions (done, bell): choose one capable window from discov
         if (m.type === NOTIFICATION_CLICK_TALK_QUERY && m.id) {
           void relay.onMessage({ data: { type: NOTIFICATION_CLICK_STATUS, id: m.id, showing: false, canHandle: true }, source: w2 }, sw)
         } else if (m.type === NOTIFICATION_CLICK_TALK_TYPE && m.id) {
+          delivered.push('w2')
           void relay.onMessage({ data: { type: NOTIFICATION_CLICK_RECEIVED, id: m.id }, source: w2 }, sw)
         }
       },
@@ -4917,12 +4957,119 @@ test('mutating quiet actions (done, bell): choose one capable window from discov
       registration: { scope: 'https://mind.page/' },
       clients: { async matchAll() { return [w1, w2] }, async openWindow() { return null } },
     }
-    relay = createNotificationClickRelay(store, { now: clock.now, makeId: seqIds(), ackTimeoutMs: 30, totalAckBudgetMs: 300, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+    relay = createNotificationClickRelay(store, { now: clock.now, makeId: seqIds(), ackTimeoutMs: 250, totalAckBudgetMs: 1500, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
     const pClick = relay.onNotificationClick({ notification: fakeNotification({ tag: 'todoer:s1', data: { source: 'todoer', item: 's1' } }), action: 'talk' }, sw)
     await clock.runUntilIdle()
     await pClick
     expect(w1.posted.map(m => (m as { type: string }).type)).toEqual([NOTIFICATION_CLICK_TALK_QUERY, NOTIFICATION_CLICK_TALK_TYPE])
-    expect(w2.posted.map(m => (m as { type: string }).type)).toEqual([NOTIFICATION_CLICK_TALK_QUERY, NOTIFICATION_CLICK_TALK_TYPE])
+    expect(w2.posted.map(m => (m as { type: string }).type)).toEqual([NOTIFICATION_CLICK_TALK_QUERY])
+    expect(delivered).toEqual(['w1'])
+  }
+})
+
+test('talk sole-window unanswered fallback: late 300 ms canHandle: true gets query at 0 ms and one click at 250 ms with no second post and nothing stored', async () => {
+  const clock = makeFakeClock()
+  const store = memoryStore()
+  let putCalls = 0
+  const origPut = store.put.bind(store)
+  store.put = (row, at) => {
+    putCalls++
+    return origPut(row, at)
+  }
+  let relay!: ReturnType<typeof createNotificationClickRelay>
+  const t0 = clock.now()
+  const events: Array<{ at: number; type: string }> = []
+  let lateStatusSent = false
+  const w1 = fakeClient('w1', {
+    focused: true,
+    onPost(msg) {
+      const m = msg as { type: string; id?: string }
+      events.push({ at: clock.now() - t0, type: m.type })
+      if (m.type === NOTIFICATION_CLICK_TALK_QUERY && m.id) {
+        clock.setTimeout(() => {
+          lateStatusSent = true
+          void relay.onMessage({ data: { type: NOTIFICATION_CLICK_STATUS, id: m.id, showing: false, canHandle: true }, source: w1 }, sw)
+        }, 300)
+      }
+    },
+  })
+  const sw: ServiceWorkerScopeLike = {
+    registration: { scope: 'https://mind.page/' },
+    clients: { async matchAll() { return [w1] }, async openWindow() { return null } },
+  }
+  relay = createNotificationClickRelay(store, { now: clock.now, makeId: seqIds(), ackTimeoutMs: 250, totalAckBudgetMs: 1500, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  const pClick = relay.onNotificationClick({ notification: fakeNotification({ tag: 'todoer:s1', data: { source: 'todoer', item: 's1' } }), action: 'talk' }, sw)
+  await clock.runUntilIdle()
+  await pClick
+  expect(lateStatusSent).toBe(true)
+  expect(events).toEqual([
+    { at: 0, type: NOTIFICATION_CLICK_TALK_QUERY },
+    { at: 250, type: NOTIFICATION_CLICK_TALK_TYPE },
+  ])
+  expect(putCalls).toBe(0)
+  expect(store.rows).toEqual([])
+})
+
+test('talk sole-window unanswered fallback: explicit canHandle: false in time posts no click', async () => {
+  const clock = makeFakeClock()
+  const store = memoryStore()
+  let relay!: ReturnType<typeof createNotificationClickRelay>
+  const w1 = fakeClient('w1', {
+    focused: true,
+    onPost(msg) {
+      const m = msg as { type?: string; id?: string }
+      if (m.type === NOTIFICATION_CLICK_TALK_QUERY && m.id) {
+        void relay.onMessage({ data: { type: NOTIFICATION_CLICK_STATUS, id: m.id, showing: false, canHandle: false }, source: w1 }, sw)
+      }
+    },
+  })
+  const sw: ServiceWorkerScopeLike = {
+    registration: { scope: 'https://mind.page/' },
+    clients: { async matchAll() { return [w1] }, async openWindow() { return null } },
+  }
+  relay = createNotificationClickRelay(store, { now: clock.now, makeId: seqIds(), ackTimeoutMs: 250, totalAckBudgetMs: 1500, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  const pClick = relay.onNotificationClick({ notification: fakeNotification({ tag: 'todoer:s1', data: { source: 'todoer', item: 's1' } }), action: 'talk' }, sw)
+  await clock.runUntilIdle()
+  await pClick
+  expect(w1.posted.map(m => (m as { type: string }).type)).toEqual([NOTIFICATION_CLICK_TALK_QUERY])
+  expect(store.rows).toEqual([])
+})
+
+test('talk sole-window unanswered fallback: two silent windows receive no click on either', async () => {
+  const clock = makeFakeClock()
+  const store = memoryStore()
+  const w1 = fakeClient('w1', { focused: true })
+  const w2 = fakeClient('w2', { focused: false })
+  const sw: ServiceWorkerScopeLike = {
+    registration: { scope: 'https://mind.page/' },
+    clients: { async matchAll() { return [w1, w2] }, async openWindow() { return null } },
+  }
+  const relay = createNotificationClickRelay(store, { now: clock.now, makeId: seqIds(), ackTimeoutMs: 250, totalAckBudgetMs: 1500, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  const pClick = relay.onNotificationClick({ notification: fakeNotification({ tag: 'todoer:s1', data: { source: 'todoer', item: 's1' } }), action: 'talk' }, sw)
+  await clock.runUntilIdle()
+  await pClick
+  expect(w1.posted.map(m => (m as { type: string }).type)).toEqual([NOTIFICATION_CLICK_TALK_QUERY])
+  expect(w2.posted.map(m => (m as { type: string }).type)).toEqual([NOTIFICATION_CLICK_TALK_QUERY])
+  expect(store.rows).toEqual([])
+})
+
+test('quiet actions done and bell: one silent window receives no click', async () => {
+  for (const action of ['done', 'bell'] as const) {
+    const clock = makeFakeClock()
+    const store = memoryStore()
+    const queryType = `${NOTIFICATION_CLICK_TYPE}:${action}:query`
+    const payload = { source: 'todoer', item: 's1', ...(action === 'bell' ? { bell: 2 } : {}) }
+    const w1 = fakeClient('w1', { focused: true })
+    const sw: ServiceWorkerScopeLike = {
+      registration: { scope: 'https://mind.page/' },
+      clients: { async matchAll() { return [w1] }, async openWindow() { return null } },
+    }
+    const relay = createNotificationClickRelay(store, { now: clock.now, makeId: seqIds(), ackTimeoutMs: 250, totalAckBudgetMs: 1500, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+    const pClick = relay.onNotificationClick({ notification: fakeNotification({ tag: 'todoer:s1', data: payload }), action }, sw)
+    await clock.runUntilIdle()
+    await pClick
+    expect(w1.posted.map(m => (m as { type: string }).type)).toEqual([queryType])
+    expect(store.rows).toEqual([])
   }
 })
 

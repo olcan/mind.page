@@ -3777,12 +3777,12 @@ test('worker notification "Talk about this" relays action without focusing while
       .poll(
         () =>
           page!.evaluate(() => {
-            const w = window as unknown as { _notification_click_relay?: string; _notification_click_talk?: boolean }
-            return { relay: w._notification_click_relay ?? null, talk: w._notification_click_talk === true }
+            const w = window as unknown as { _notification_click_relay?: string; _notification_click_talk?: boolean; _notification_click_talk_once?: boolean }
+            return { relay: w._notification_click_relay ?? null, talk: w._notification_click_talk === true, talkOnce: w._notification_click_talk_once === true }
           }),
-        { message: 'active worker answered hello with talk capability', timeout: 10_000 },
+        { message: 'active worker answered hello with talk and talkOnce capabilities', timeout: 10_000 },
       )
-      .toEqual({ relay: 'mindpage:notificationclick', talk: true })
+      .toEqual({ relay: 'mindpage:notificationclick', talk: true, talkOnce: true })
 
     expect(await command(page, '/notify on'), '/notify on succeeds').toBeNull()
     await expect
@@ -3904,7 +3904,7 @@ test('worker notification "Talk about this" relays action without focusing while
     })
     const storeDoc = (await storeDocId(`global_store_${todoId}`, NOTIFY_TALK_USER, NOTIFY_TALK_SECRET)) ?? 'e2e-sw-talk-store'
     createdIds.add(storeDoc)
-    const expectedTalk = `[voice] Tell me about this: [blocked] ${TALK_TODO.slice(1)}`
+    const expectedTalk = '[voice] Tell me about this: [blocked]'
     await writeStore(storeDoc, `global_store_${todoId}`, state('blocked', 2), NOTIFY_TALK_USER, NOTIFY_TALK_SECRET)
     await expect
       .poll(() => swNotifications(`todoer:${todoId}`), { message: 'notification with both flags carries talk action and reason only', timeout: 30_000 })
@@ -3921,8 +3921,14 @@ test('worker notification "Talk about this" relays action without focusing while
     await page.waitForFunction(() => !navigator.userActivation.isActive && (window as any).MindBox.get() === '', null, { timeout: 10_000 })
     expect(await dispatchClick(`todoer:${todoId}`, 'talk'), 'worker handled talk action click').toEqual({ count: 1, waits: 1 })
     expect(await swNotifications(`todoer:${todoId}`), 'talk click closed notification').toEqual([])
+    await expect
+      .poll(() => page!.evaluate(() => (window as any).__talkCalls.length), { message: '_voice_talk called once for named todo', timeout: 10_000 })
+      .toBe(1)
     const talkCalls = await page.evaluate(() => (window as any).__talkCalls as Array<{ arg: unknown; isActive: boolean }>)
-    expect(talkCalls.map(c => c.arg), '_voice_talk called once with item null and expected text').toEqual([{ item: null, text: expectedTalk }])
+    const todoTempId = await page.evaluate(id => window._item('id:' + id, true)!.id, todoId)
+    expect(talkCalls.map(c => c.arg), '_voice_talk called once with named item and child text').toEqual([
+      { item: { id: todoTempId, saved_id: todoId, label: TALK_TODO, name: TALK_TODO }, text: expectedTalk },
+    ])
     expect(typeof talkCalls[0]?.isActive, 'recorded navigator.userActivation.isActive boolean').toBe('boolean')
     testInfo.annotations.push({ type: 'userActivation.isActive', description: String(talkCalls[0].isActive) })
     expect(
@@ -3961,6 +3967,77 @@ test('worker notification "Talk about this" relays action without focusing while
     expect(await page.evaluate(() => (window as any).__pageFocusCalls), 'body click called window.focus once').toBe(1)
     expect(await page.evaluate(() => (window as any).__talkCalls.length), 'body click did not call _voice_talk').toBe(1)
     expect(await pendingCount(), 'body click deleted pending click after ack').toBe(0)
+
+    // 5. Relayed talk press on an unnamed todo silently names it with the default thread_<n> label and calls _voice_talk with the named item and child text
+    const UNNAMED_TEXT = 'ship the silent name #todo'
+    await page.evaluate(text => void window._create(text), UNNAMED_TEXT)
+    await expect
+      .poll(
+        () => page!.evaluate(t => {
+          const it = window._items().find(i => i.text === t)
+          return it ? (window._item(it.id, true)?.saved_id ?? null) : null
+        }, UNNAMED_TEXT),
+        { message: 'unnamed todo saved', timeout: 30_000 },
+      )
+      .toBeTruthy()
+    const unnamed = await page.evaluate(t => {
+      const it = window._items().find(i => i.text === t)!
+      const live = window._item(it.id, true)!
+      return { id: live.id as string, saved: live.saved_id as string, name: live.name as string }
+    }, UNNAMED_TEXT)
+    expect(unnamed.name, 'new todo starts unnamed').toBe(`id:${unnamed.id}`)
+    createdIds.add(unnamed.saved)
+    createdIds.add('e2e-sw-talk-unnamed-store')
+    await saved()
+    await expect
+      .poll(() => page!.evaluate(id => (window._item('#todoer') as any)?.store?.notify_seen?.[window._item('id:' + id, true)?.id ?? ''] ?? null, unnamed.saved), {
+        message: 'notifier recorded initial unnamed todo state',
+        timeout: 30_000,
+      })
+      .toBe('|main')
+    await writeStore('e2e-sw-talk-unnamed-store', `global_store_${unnamed.saved}`, state('done', 1), NOTIFY_TALK_USER, NOTIFY_TALK_SECRET)
+    await expect
+      .poll(() => swNotifications(`todoer:${unnamed.saved}`), { message: 'unnamed todo notification carries talk action and done reason', timeout: 30_000 })
+      .toMatchObject([{
+        tag: `todoer:${unnamed.saved}`,
+        actions: [{ action: 'talk', title: 'Talk about this' }, { action: 'done', title: 'Done' }],
+        data: { source: 'todoer', item: unnamed.saved, reason: 'done' },
+      }])
+    const mindboxBeforeUnnamed = await page.evaluate(() => (window as any).MindBox.get())
+    expect(await dispatchClick(`todoer:${unnamed.saved}`, 'talk'), 'worker handled talk action click on unnamed todo').toEqual({ count: 1, waits: 1 })
+    expect(await swNotifications(`todoer:${unnamed.saved}`), 'unnamed todo talk click closed notification').toEqual([])
+    await expect
+      .poll(() => page!.evaluate(() => (window as any).__talkCalls.length), { message: '_voice_talk called once for unnamed todo after naming', timeout: 10_000 })
+      .toBe(2)
+    const unnamedAfter = await page.evaluate(id => {
+      const live = window._item('id:' + id, true) as any
+      const calls = (window as any).__talkCalls as Array<{ arg: unknown }>
+      return {
+        name: live.name,
+        label: live.label,
+        text: live.text,
+        arg: calls[1].arg,
+        modalVisible: (window as any)._modal_visible(),
+        mindbox: (window as any).MindBox.get(),
+        pageFocusCalls: (window as any).__pageFocusCalls,
+      }
+    }, unnamed.saved)
+    expect(unnamedAfter.name, 'unnamed todo received default thread_<n> label').toBe('#thread_0')
+    expect(unnamedAfter, 'relayed talk press named the todo silently and passed named item with child text').toEqual({
+      name: '#thread_0',
+      label: '#thread_0',
+      text: `#thread_0 ${UNNAMED_TEXT}`,
+      arg: { item: { id: unnamed.id, saved_id: unnamed.saved, label: '#thread_0', name: '#thread_0' }, text: '[voice] Tell me about this: [done]' },
+      modalVisible: false,
+      mindbox: mindboxBeforeUnnamed,
+      pageFocusCalls: 1,
+    })
+    expect(
+      await worker.evaluate(() => ({ focus: (globalThis as any).__swFocusCalls, open: (globalThis as any).__swOpenCalls })),
+      'worker neither focused nor opened a window on unnamed todo talk action',
+    ).toEqual({ focus: 1, open: 0 })
+    expect(await pendingCount(), 'unnamed todo talk action left no stored pending click').toBe(0)
+    await saved()
 
     expect(rowDialogs, 'only the /notify on confirmation dialog fired').toHaveLength(1)
     expect(errors, 'no console errors or pageerrors').toEqual([])
