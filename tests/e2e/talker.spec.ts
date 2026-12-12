@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 import { mkdirSync } from 'fs'
-import { resolve } from 'path'
+import { dirname, resolve } from 'path'
 import { encodeInert } from '../../src/inert.js'
 import {
   customToken,
@@ -31,6 +31,8 @@ const SONIOX_URL = 'wss://stt-rt.soniox.com/transcribe-websocket'
 const XAI_TTS_URL = 'https://api.x.ai/v1/tts'
 const SAVE_SHOTS = process.env.TALKER_SAVE_SHOTS === '1'
 const SHOTS_DIR = resolve(process.cwd(), '../../tmp/voice_talker_shots')
+const IDLE_SHOT_PATH = process.env.TALKER_IDLE_SHOT_PATH || ''
+const LISTENING_SHOT_PATH = process.env.TALKER_LISTENING_SHOT_PATH || ''
 
 type SonioxRecord = {
   url: string
@@ -521,6 +523,65 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
   await expect(transcript).toContainText('check the deploy')
   await expect(transcript).toBeVisible()
   await expect(transcript).not.toContainText('<end>')
+  const assertWeightedRow = async (
+    expectedLabels: string[],
+    expectedAccNames: string[],
+    expectedWeights: number[]
+  ) => {
+    for (const accName of expectedAccNames) {
+      await expect(panel.getByRole('button', { name: accName, exact: true })).toBeVisible()
+    }
+    const layout = await page.evaluate(() => {
+      const row = document.querySelector('.talker-actions') as HTMLElement | null
+      const btns = Array.from(document.querySelectorAll('.talker-actions > button')) as HTMLButtonElement[]
+      const style = row ? getComputedStyle(row) : null
+      const gap = style ? parseFloat(style.columnGap || style.gap || '0') : 0
+      return {
+        labels: btns.map(b => b.textContent),
+        tops: btns.map(b => Math.round(b.getBoundingClientRect().top)),
+        widths: btns.map(b => b.getBoundingClientRect().width),
+        heights: btns.map(b => Math.round(b.getBoundingClientRect().height)),
+        scrolls: btns.map(b => ({ sw: b.scrollWidth, cw: b.clientWidth })),
+        rowWidth: row ? row.getBoundingClientRect().width : 0,
+        gap,
+      }
+    })
+    expect(layout.labels).toEqual(expectedLabels)
+    expect(new Set(layout.tops).size, 'action buttons must share one row at 390 px').toBe(1)
+    const sum = layout.widths.reduce((a, b) => a + b, 0)
+    expect(
+      Math.abs(sum - (layout.rowWidth - (layout.widths.length - 1) * layout.gap)),
+      'action buttons must fill the actions row width minus gaps'
+    ).toBeLessThanOrEqual(4)
+    const unitWidths = layout.widths.filter((_, i) => expectedWeights[i] === 1)
+    const doubleWidths = layout.widths.filter((_, i) => expectedWeights[i] === 2)
+    if (unitWidths.length > 1) {
+      expect(
+        Math.max(...unitWidths) - Math.min(...unitWidths),
+        'equal-weight buttons must have equal widths within 2 px'
+      ).toBeLessThanOrEqual(2)
+    }
+    for (const dw of doubleWidths) {
+      for (const uw of unitWidths) {
+        expect(Math.abs(dw - 2 * uw), 'weight-2 button must be twice as wide as each weight-1 button').toBeLessThanOrEqual(4)
+      }
+    }
+    for (let i = 0; i < layout.scrolls.length; i++) {
+      expect(
+        layout.scrolls[i].sw,
+        `button "${expectedLabels[i]}" must not overflow or ellipsize at 390 px`
+      ).toBeLessThanOrEqual(layout.scrolls[i].cw)
+    }
+    for (const h of layout.heights) {
+      expect(h, 'coarse action buttons must be twice as tall as fine (72 px)').toBeGreaterThanOrEqual(72)
+    }
+  }
+  await expect(panel.getByRole('button', { name: 'New chat', exact: true })).toHaveCount(0)
+  await assertWeightedRow(['Stop and send', 'Cancel'], ['Stop and send', 'Cancel'], [2, 1])
+  if (LISTENING_SHOT_PATH) {
+    mkdirSync(dirname(LISTENING_SHOT_PATH), { recursive: true })
+    await panel.screenshot({ path: LISTENING_SHOT_PATH })
+  }
   if (SAVE_SHOTS) await page.screenshot({ path: resolve(SHOTS_DIR, 'panel_listening.png') })
 
   // Stop and send creates #chat/vault/0 with label line and narrowed `[voice] ` user line.
@@ -564,13 +625,52 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
 
   // Round 2: follow-up turn through #todoer's real _customize_child hook with hostile + link tokens.
   const idsBeforeHostile = await page.evaluate(() => window._items().map(it => it.id).sort())
+  const talkBtn = panel.getByRole('button', { name: 'Talk', exact: true })
+  const tellMeBtn = panel.getByRole('button', { name: 'Tell me about this', exact: true })
   const newChatBtn = panel.getByRole('button', { name: 'New chat', exact: true })
+  const closeBtn = panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true })
+  const keysBtn = panel.locator('.talker-options').getByRole('button', { name: 'Keys', exact: true })
+  await expect(talkBtn).toBeVisible()
+  await expect(tellMeBtn).toBeVisible()
   await expect(newChatBtn).toBeVisible()
-  await expect(newChatBtn).toHaveAttribute('aria-pressed', 'false')
+  await expect(newChatBtn).not.toHaveAttribute('aria-pressed', /.*/)
+  await expect(closeBtn).toBeVisible()
+  await expect(keysBtn).toBeVisible()
+  const idleLayout = await page.evaluate(() => {
+    const close = document.querySelector('.talker-head .talker-close') as HTMLButtonElement | null
+    const keys = document.querySelector('.talker-options .talker-keys') as HTMLButtonElement | null
+    const switches = Array.from(document.querySelectorAll('.talker-options > .talker-switch')) as HTMLButtonElement[]
+    return {
+      coarse: matchMedia('(pointer: coarse)').matches,
+      closeBox: close ? { w: Math.round(close.getBoundingClientRect().width), h: Math.round(close.getBoundingClientRect().height) } : null,
+      switchHeights: switches.map(b => Math.round(b.getBoundingClientRect().height)),
+      keysInOptions: !!keys,
+    }
+  })
+  expect(idleLayout.coarse, 'phone viewport with hasTouch must match pointer: coarse').toBe(true)
+  await assertWeightedRow(
+    ['Talk', 'Tell', 'New', 'Replay'],
+    ['Talk', 'Tell me about this', 'New chat', 'Replay'],
+    [2, 1, 1, 1]
+  )
+  expect(idleLayout.closeBox?.w).toBeGreaterThanOrEqual(44)
+  expect(idleLayout.closeBox?.h).toBeGreaterThanOrEqual(44)
+  expect(idleLayout.closeBox?.w).toBe(idleLayout.closeBox?.h)
+  expect(idleLayout.switchHeights.length).toBeGreaterThanOrEqual(2)
+  for (const h of idleLayout.switchHeights) {
+    expect(h, 'coarse switches (including Keys) must be at least 44 px tall').toBeGreaterThanOrEqual(44)
+  }
+  expect(idleLayout.keysInOptions).toBe(true)
+  if (IDLE_SHOT_PATH) {
+    mkdirSync(dirname(IDLE_SHOT_PATH), { recursive: true })
+    await panel.screenshot({ path: IDLE_SHOT_PATH })
+  }
 
   expect(await page.evaluate(() => (window as unknown as { _shortcut_hosts?: string[] })._shortcut_hosts)).toBeUndefined()
   await panel.getByRole('button', { name: 'Talk', exact: true }).click()
   await expect(phase).toHaveText('Listening')
+  await expect(panel.getByRole('button', { name: 'New chat', exact: true })).toHaveCount(0)
+  await assertWeightedRow(['Stop and send', 'Cancel'], ['Stop and send', 'Cancel'], [2, 1])
   await expect(transcript).toContainText('hello <<user>>')
   await expect(transcript).toBeVisible()
   expect(await transcript.locator('b').count(), 'live transcript must render as plain text').toBe(0)
@@ -656,6 +756,118 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
   await expect(phase).toHaveText('Voice')
   await expect(phase).toBeVisible()
 
+  // Round 3 (Sitting 7 Point 1): real selection-to-write walk on unnamed todos via launcher + Tell me.
+  await panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(panel).toBeHidden()
+  const unnamedIds = await page.evaluate(() => {
+    const mk = (text: string) =>
+      window._create(text, { command: false, edit: false, save: true }) as { id: string } | null
+    const a = mk('Buy milk #todo')
+    const b = mk('Walk dog #todo')
+    const c = mk('Fix roof #todo')
+    return { a: a?.id ?? '', b: b?.id ?? '', c: c?.id ?? '' }
+  })
+  expect(unnamedIds.a).not.toBe('')
+  expect(unnamedIds.b).not.toBe('')
+  expect(unnamedIds.c).not.toBe('')
+  await waitAllSaved(page)
+
+  const selectUnnamedTodo = async (id: string) => {
+    await page.evaluate(targetId => {
+      ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('id:' + targetId)
+    }, id)
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const fn = (window as unknown as { _voice_talk_target?: () => { id: string; unnamed?: boolean } | null })
+            ._voice_talk_target
+          return typeof fn == 'function' ? fn() : null
+        })
+      )
+      .toMatchObject({ id, unnamed: true })
+  }
+
+  // Select unnamed todo A, open via round button, press Tell me -> A gets default label and one child chat.
+  await selectUnnamedTodo(unnamedIds.a)
+  await launcher.click()
+  await expect(panel).toBeVisible()
+  await expect(target).toHaveText('item selected on open')
+  await expect(panel.getByRole('button', { name: 'Tell me about this', exact: true })).toBeVisible()
+  expect(
+    await page.evaluate(id => window._item(id, true)?.name ?? '', unnamedIds.a),
+    'opening launcher must not name the item yet'
+  ).not.toMatch(/^#/)
+
+  await panel.getByRole('button', { name: 'Tell me about this', exact: true }).click()
+  await expect(phase).toHaveText('Waiting')
+  await expect
+    .poll(() =>
+      page.evaluate(id => {
+        const it = window._item(id, true)
+        const name = it?.name ?? ''
+        const children = name.startsWith('#')
+          ? window._items().filter(x => x.label.startsWith(name + '/'))
+          : []
+        return {
+          name,
+          text: it?.text ?? '',
+          childCount: children.length,
+          childExactZero: children.length === 1 && children[0]?.label === name + '/0',
+          childText: children[0]?.text ?? '',
+        }
+      }, unnamedIds.a)
+    )
+    .toMatchObject({
+      name: expect.stringMatching(/^#/),
+      text: expect.stringContaining('Buy milk #todo'),
+      childCount: 1,
+      childExactZero: true,
+      childText: expect.stringContaining('[voice] Tell me about this'),
+    })
+  await waitAllSaved(page)
+  await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(phase).toHaveText('Voice')
+  await panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(panel).toBeHidden()
+
+  // Select unnamed todo B, open via round button, change selection to C before Tell me -> nothing named, zero children.
+  await selectUnnamedTodo(unnamedIds.b)
+  await launcher.click()
+  await expect(panel).toBeVisible()
+  await expect(target).toHaveText('item selected on open')
+  const countBeforeChanged = await page.evaluate(() => window._items().length)
+  await selectUnnamedTodo(unnamedIds.c)
+  await panel.getByRole('button', { name: 'Tell me about this', exact: true }).click()
+  await expect(phase).toHaveText('Voice')
+  await expect(statusEl).toHaveText("This item could not be given a label. Use the list's talk button.")
+  const afterChanged = await page.evaluate(
+    ({ b, c }) => ({
+      bText: window._item(b, true)?.text ?? '',
+      bName: window._item(b, true)?.name ?? '',
+      cText: window._item(c, true)?.text ?? '',
+      cName: window._item(c, true)?.name ?? '',
+      count: window._items().length,
+    }),
+    { b: unnamedIds.b, c: unnamedIds.c }
+  )
+  expect(afterChanged).toEqual({
+    bText: 'Walk dog #todo',
+    bName: expect.not.stringMatching(/^#/),
+    cText: 'Fix roof #todo',
+    cName: expect.not.stringMatching(/^#/),
+    count: countBeforeChanged,
+  })
+  // Close drops the unnamed pin; reopening with empty selection does not show selected item or Tell me.
+  await panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(panel).toBeHidden()
+  await page.evaluate(() => {
+    ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('')
+  })
+  await launcher.click()
+  await expect(panel).toBeVisible()
+  await expect(target).toHaveText('new chat')
+  await expect(panel.getByRole('button', { name: 'Tell me about this', exact: true })).toHaveCount(0)
+
   // Verify what both stand-ins recorded and that neither fake key leaked elsewhere.
   const harness = await page.evaluate(() => (window as unknown as { __talkerE2E: TalkerHarness }).__talkerE2E)
   expect(harness.micCalls).toBe(2)
@@ -668,6 +880,7 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
     sample_rate: 16000,
     num_channels: 1,
     enable_endpoint_detection: true,
+    context: { terms: ['send message', 'cancel message'] },
   })
   expect(harness.soniox[0].audioFrames).toBeGreaterThan(0)
   expect(harness.soniox[0].audioBytes).toBeGreaterThan(0)
@@ -864,7 +1077,7 @@ test('earbuds try dispatches media commands to start and send a voice message an
       }
     })
     expect(activeMedia).toEqual({
-      actions: ['nexttrack', 'pause', 'play', 'previoustrack'],
+      actions: ['nexttrack', 'pause', 'play', 'previoustrack', 'togglemicrophone'],
       title: 'Voice chat',
       audioCount: 2,
       keepaliveLoop: true,
