@@ -1705,6 +1705,240 @@ test('/_gc deletes exactly the previewed orphans, and an owner restored mid-conf
   }
 })
 
+test('/_gc names duplicate hidden records in preview, summary and alert without deleting any of them', async ({ page }) => {
+  // duplicate naming without deletion (design §9 of notes/design/mind_page_hidden_gc.md in the
+  // vault): two owners stay present, each with a store and a server-side copy under a larger id;
+  // the second owner's store then changes from the page so its copy differs, and a third owner is
+  // deleted server-side to produce one orphan so the confirm modal appears. after reload, both
+  // duplicate warnings print; /_gc's modal lists the orphan and names both duplicates (one
+  // identical, one differs, each with its smallest id, never claiming "in use"); after confirm,
+  // the orphan is durably gone, all four duplicate store documents remain 200, and the summary
+  // reports two duplicates left alone; a second /_gc then opens no modal and returns the alert
+  // naming both duplicates
+  await withSecret(page)
+  await loadUser(page, ALICE)
+  await waitForApp(page)
+  // register WebChannel POST isolation ONCE for the page (persists across reloads)
+  await isolateEmulatorWebChannelPosts(page)
+  const authority = () => page.evaluate(() => (window as any).__hiddenAuthoritative)
+  const waitPageWrites = async () => {
+    await page.evaluate(async () => {
+      const { getFirestore, waitForPendingWrites } = window.firebase.firestore as any
+      await waitForPendingWrites(getFirestore(window.firebase))
+    })
+  }
+  await expect.poll(authority, { timeout: 15_000 }).toBe(true)
+  // cleanup scope opens BEFORE the first fixture creation (reviews 130-132; docs/mind_page_testing.md)
+  const LABEL_A = '#e2e_gc_dup_a'
+  const LABEL_B = '#e2e_gc_dup_b'
+  const LABEL_O = '#e2e_gc_dup_orphan'
+  let ownerA: string | null = null
+  let ownerB: string | null = null
+  let ownerO: string | null = null
+  let storeA: string | null = null
+  let storeB: string | null = null
+  let storeO: string | null = null
+  let extraA: string | null = null
+  let extraB: string | null = null
+  const markers: string[] = []
+  let cleanupErrors = 0
+  const lines: { type: string; text: string }[] = []
+  page.on('console', m => void lines.push({ type: m.type(), text: m.text() }))
+  try {
+    await page.evaluate(
+      ([a, b, o]) => {
+        void window._create(`${a} dup owner a`)
+        void window._create(`${b} dup owner b`)
+        void window._create(`${o} orphan owner`)
+      },
+      [LABEL_A, LABEL_B, LABEL_O]
+    )
+    await expect.poll(async () => (ownerA = await savedId(page, LABEL_A)), { timeout: 30_000 }).toBeTruthy()
+    await expect.poll(async () => (ownerB = await savedId(page, LABEL_B)), { timeout: 30_000 }).toBeTruthy()
+    await expect.poll(async () => (ownerO = await savedId(page, LABEL_O)), { timeout: 30_000 }).toBeTruthy()
+    await page.evaluate(
+      ([a, b, o]) => {
+        void (window._item(a)!.global_store._dup = 'a1')
+        void (window._item(b)!.global_store._dup = 'b1')
+        void (window._item(o)!.global_store._dup = 'o1')
+      },
+      [LABEL_A, LABEL_B, LABEL_O]
+    )
+    await expect
+      .poll(async () => (storeA = await findStoreDoc(`global_store_${ownerA}`)), { timeout: 30_000 })
+      .not.toBeNull()
+    await expect
+      .poll(async () => (storeB = await findStoreDoc(`global_store_${ownerB}`)), { timeout: 30_000 })
+      .not.toBeNull()
+    await expect
+      .poll(async () => (storeO = await findStoreDoc(`global_store_${ownerO}`)), { timeout: 30_000 })
+      .not.toBeNull()
+    // copy both live stores server-side under strictly larger ids by compareIds
+    const storeDocA = (await firestore().collection('items').doc(storeA!).get()).data()!
+    const storeDocB = (await firestore().collection('items').doc(storeB!).get()).data()!
+    extraA = `${storeA!}z`
+    extraB = `${storeB!}z`
+    await firestore().collection('items').doc(extraA).set(storeDocA)
+    await firestore().collection('items').doc(extraB).set(storeDocB)
+    await expect
+      .poll(
+        () =>
+          lines.some(l => l.type == 'debug' && l.text.includes(`added hidden ${extraA}`)) &&
+          lines.some(l => l.type == 'debug' && l.text.includes(`added hidden ${extraB}`)),
+        { message: 'live page received both server-copied duplicate records', timeout: 30_000 }
+      )
+      .toBe(true)
+    // change the second owner's store from the page so extraB now differs, then wait for both
+    // server persistence and the page's own pending writes before reloading
+    await page.evaluate(label => {
+      void (window._item(label)!.global_store._dup = 'b2')
+    }, LABEL_B)
+    await expect
+      .poll(
+        async () => (await findStores(`global_store_${ownerB}`)).find(s => s.id == storeB)?.item?._dup ?? null,
+        { message: 'storeB holds the updated value b2', timeout: 30_000 }
+      )
+      .toBe('b2')
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            label => window.__items.every(i => !i.saving) && !(window._item(label, true) as any)?.saving_global_store,
+            LABEL_B
+          ),
+        { message: 'page finished saving local store change', timeout: 30_000 }
+      )
+      .toBe(true)
+    await waitPageWrites()
+    await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+    // delete the third owner server-side so /_gc has one startup orphan to preview and delete
+    await firestore().collection('items').doc(ownerO!).delete()
+    // reload: both duplicate warnings print (startup and quarantined report)
+    const beforeReload = lines.length
+    await page.reload()
+    await waitForApp(page)
+    await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+    markers.push(await takenIn([page], '#e2e_gc_dup_reloaded'))
+    const reloadWarns = () => lines.slice(beforeReload).filter(l => l.type == 'warning')
+    await expect
+      .poll(
+        () =>
+          [
+            [ownerA!, extraA!],
+            [ownerB!, extraB!],
+          ].every(([owner, extra]) =>
+            reloadWarns().some(
+              l =>
+                l.text.includes('found invalid hidden item under duplicate name') &&
+                l.text.includes(`global_store_${owner}`) &&
+                l.text.includes(extra)
+            )
+          ),
+        { message: 'reload prints startup duplicate warnings for both pairs', timeout: 15_000 }
+      )
+      .toBe(true)
+    await expect
+      .poll(
+        () =>
+          reloadWarns().some(
+            l =>
+              l.text.includes('invalid hidden record(s) reported and quarantined') &&
+              l.text.includes(`duplicate global_store_${ownerA} (${extraA})`) &&
+              l.text.includes(`duplicate global_store_${ownerB} (${extraB})`)
+          ),
+        { message: 'reload reporter warns and quarantines both duplicate records', timeout: 15_000 }
+      )
+      .toBe(true)
+    // first /_gc: modal shows the orphan and names both duplicates in its trailing paragraph
+    const firstResult = page.evaluate(
+      async () => await (window._create('/_gc', { command: true, return_alerts: true }) as any)
+    )
+    const modal = page.locator('.modal')
+    await expect(modal.getByText(/Permanently delete \d+ orphaned hidden store record\(s\)\?/)).toBeVisible({
+      timeout: 30_000,
+    })
+    await expect(modal.locator('p').filter({ hasText: storeO! }).first()).toBeVisible()
+    const dupParagraph = modal.locator('p').last()
+    const dupText = await dupParagraph.innerText()
+    expect(dupText, 'modal ends with duplicate not-deleted paragraph').toContain(
+      'Not deleted: 2 duplicate hidden record(s):'
+    )
+    expect(dupText, 'pair A named as identical with its smallest id').toContain(
+      `global_store_${ownerA} (${extraA}, smallest id: ${storeA}, identical)`
+    )
+    expect(dupText, 'pair B named as differs with its smallest id').toContain(
+      `global_store_${ownerB} (${extraB}, smallest id: ${storeB}, differs)`
+    )
+    expect(dupText, 'wording never claims a record is in use').not.toContain('in use')
+    await modal.getByText('Delete', { exact: true }).click()
+    const summary = String(await firstResult)
+    const split = summary.match(/deleted (\d+) of (\d+) previewed/)
+    expect(split, `summary shape: ${summary}`).toBeTruthy()
+    expect(+split![1], `all previewed orphans deleted: ${summary}`).toBe(+split![2])
+    expect(+split![1], `at least this row's orphan deleted: ${summary}`).toBeGreaterThanOrEqual(1)
+    expect(summary, `two duplicates reported left alone: ${summary}`).toContain('left 2 duplicate(s) alone')
+    expect(summary, `no skipped: ${summary}`).not.toContain('skipped')
+    expect(summary, `no failures: ${summary}`).not.toContain('FAILED')
+    const status = (id: string) =>
+      fetch(`http://localhost:8080/v1/projects/${laneProjectId()}/databases/(default)/documents/items/${id}`, {
+        headers: { Authorization: 'Bearer owner' },
+      }).then(r => r.status)
+    await expect.poll(() => status(storeO!), { message: 'orphan store durably deleted', timeout: 30_000 }).toBe(404)
+    for (const [label, id] of [
+      ['storeA', storeA!],
+      ['extraA', extraA!],
+      ['storeB', storeB!],
+      ['extraB', extraB!],
+    ]) {
+      expect(await status(id), `${label} remains untouched (200)`).toBe(200)
+    }
+    // second /_gc: no orphans remain, so no modal opens and the alert names both duplicates. the
+    // orphan's removal must have reached the page before authority is read: a cached revision or
+    // a pending delivery could otherwise invalidate the second scan (review 1 of the change)
+    await expect
+      .poll(() => lines.some(l => l.type == 'debug' && l.text.includes(`removed hidden ${storeO}`)), {
+        message: 'the page took in the removal of the orphan store',
+        timeout: 30_000,
+      })
+      .toBe(true)
+    await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+    const secondAlert = String(
+      await page.evaluate(async () => await (window._create('/_gc', { command: true, return_alerts: true }) as any))
+    )
+    expect(secondAlert, 'no-orphan alert prefix').toContain(
+      '/_gc: no eligible orphaned hidden store records found; not deleted: 2 duplicate hidden record(s):'
+    )
+    expect(secondAlert, 'no-orphan alert names identical pair A').toContain(
+      `\`global_store_${ownerA}\` (${extraA}, smallest id: ${storeA}, identical)`
+    )
+    expect(secondAlert, 'no-orphan alert names differing pair B').toContain(
+      `\`global_store_${ownerB}\` (${extraB}, smallest id: ${storeB}, differs)`
+    )
+    expect(secondAlert, 'alert wording never claims a record is in use').not.toContain('in use')
+  } finally {
+    ownerA ??= await savedId(page, LABEL_A).catch(() => null)
+    ownerB ??= await savedId(page, LABEL_B).catch(() => null)
+    ownerO ??= await savedId(page, LABEL_O).catch(() => null)
+    const ids = new Set<string>()
+    for (const id of [ownerA, ownerB, ownerO, storeA, storeB, storeO, extraA, extraB, ...markers])
+      if (id) ids.add(id)
+    for (const owner of [ownerA, ownerB, ownerO]) {
+      if (!owner) continue
+      for (const s of await findStores(`global_store_${owner}`).catch(() => [])) ids.add(s.id)
+    }
+    for (const id of ids) {
+      await firestore()
+        .collection('items')
+        .doc(id)
+        .delete()
+        .catch(() => {
+          cleanupErrors++
+        })
+    }
+  }
+  expect(cleanupErrors, 'server-side cleanup deleted every fixture without refusal').toBe(0)
+})
+
 test('/device names this browser profile for the instances listing, in every open tab, at once and across a reload', async ({ page }) => {
   // the instance record's device_name (the #status item shows it in place of the public ip): set
   // with /device per browser profile (localStorage, shared by every tab of the origin), re-read at

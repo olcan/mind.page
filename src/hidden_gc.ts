@@ -1,11 +1,18 @@
 // explicit /_gc maintenance (design: notes/design/mind_page_hidden_gc.md in the vault repo;
-// reviews 129-130): candidate projection over a COORDINATED scan's classified rows, and the
-// exact preview/execution intersection the confirm modal authorizes. pure — the scan has
-// already fail-closed indeterminate rows and excluded admitted ids (scanHiddenDocuments), so
-// rows arrive parsed as (id, name); deletion stays in the command's transactional helper
+// reviews 129-130, and §9 for duplicate naming): candidate projection over a COORDINATED scan's
+// classified rows — unique ownerless global_store_* orphans (gcCandidates) and the exact
+// preview/execution intersection the confirm modal authorizes (gcIntersect) — plus pure naming
+// of duplicated hidden records (gcDuplicates, sameHiddenContent) and preview/alert/summary
+// formatting (formatGcPreview, formatGcEmptyAlert, formatGcSummary). duplicates are named and
+// never deleted. pure — the scan has already fail-closed indeterminate rows and excluded
+// admitted ids (scanHiddenDocuments); deletion stays in the command's transactional helper
+
+import { compareIds } from './hidden.js'
 
 export type GcRow = { id: string; name: string }
 export type GcTarget = { id: string; name: string }
+export type GcScanRow = { id: string; name: string; wrapper: unknown }
+export type GcDuplicate = { id: string; name: string; smallestId: string; identical: boolean }
 
 // unique canonical ownerless global_store_* records only (design §2.4): a name held by MORE
 // than one server document is excluded entirely — deleting the canonical beside a same-name
@@ -26,6 +33,125 @@ export function gcCandidates(rows: GcRow[], ownerExists: (id: string) => boolean
 // stored names are constrained to exclude any delimiter character)
 export function gcIntersect(preview: GcTarget[], execution: GcTarget[]): GcTarget[] {
   return execution.filter(t => preview.some(p => p.id === t.id && p.name === t.name))
+}
+
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (typeof a == 'number' && typeof b == 'number' && Number.isNaN(a) && Number.isNaN(b)) return true
+  if (a == null || b == null || typeof a != 'object' || typeof b != 'object') return false
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length != b.length) return false
+    for (let i = 0; i < a.length; i++) if (!deepEqual(a[i], b[i])) return false
+    return true
+  }
+  const ao = a as Record<string, unknown>
+  const bo = b as Record<string, unknown>
+  const aKeys = Object.keys(ao)
+  const bKeys = Object.keys(bo)
+  if (aKeys.length != bKeys.length) return false
+  for (const k of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(bo, k)) return false
+    if (!deepEqual(ao[k], bo[k])) return false
+  }
+  return true
+}
+
+// compares parsed `name` and `item` directly without copying the wrapper (classifyHiddenDocument
+// projects every hidden document to `{ id, name, item }`). equal means equal parsed JSON values
+// with numbers as JavaScript parses them (integers beyond 2^53 that differ in stored text can
+// compare equal)
+export function sameHiddenContent(a: unknown, b: unknown): boolean {
+  if (a && b && typeof a == 'object' && typeof b == 'object' && !Array.isArray(a) && !Array.isArray(b)) {
+    const ao = a as Record<string, unknown>
+    const bo = b as Record<string, unknown>
+    return ao.name === bo.name && deepEqual(ao.item, bo.item)
+  }
+  return deepEqual(a, b)
+}
+
+// names every larger-id duplicate hidden record for any hidden name held by more than one
+// scanned row (any name, not only global_store_*; design §9): the minimum id by compareIds is
+// the comparison id (the record a fresh load indexes while the name's owner item exists; with
+// no owner item a load classifies every record of the name as orphaned and indexes none);
+// every other row is listed with its id, that smallest id, and whether its parsed (name, item)
+// equals the smallest id's. nothing is excluded for this window's own index, and nothing
+// returned here is deleted
+export function gcDuplicates(rows: readonly GcScanRow[]): GcDuplicate[] {
+  const byName = new Map<string, GcScanRow[]>()
+  for (const row of rows) {
+    const group = byName.get(row.name)
+    if (group) group.push(row)
+    else byName.set(row.name, [row])
+  }
+  const duplicates: GcDuplicate[] = []
+  for (const [name, group] of byName) {
+    if (group.length < 2) continue
+    const sorted = [...group].sort((a, b) => compareIds(a.id, b.id))
+    const smallest = sorted[0]
+    for (let i = 1; i < sorted.length; i++) {
+      const row = sorted[i]
+      if (row.id === smallest.id) continue
+      duplicates.push({
+        id: row.id,
+        name,
+        smallestId: smallest.id,
+        identical: sameHiddenContent(row.wrapper, smallest.wrapper),
+      })
+    }
+  }
+  return duplicates
+}
+
+const formatDuplicateList = (duplicates: readonly GcDuplicate[], joiner: string) =>
+  duplicates
+    .map(d => `\`${d.name}\` (${d.id}, smallest id: ${d.smallestId}, ${d.identical ? 'identical' : 'differs'})`)
+    .join(joiner)
+
+// preview modal body for /_gc: with no duplicates, character-for-character identical to the
+// orphan-only text; with duplicates, appends one paragraph naming each duplicate as not deleted
+export function formatGcPreview(orphans: readonly GcTarget[], duplicates: readonly GcDuplicate[] = []): string {
+  const base =
+    `Permanently delete ${orphans.length} orphaned hidden store record(s)?\n\n` +
+    orphans.map(t => `\`${t.name}\` (${t.id})`).join('  \n')
+  if (!duplicates.length) return base
+  return (
+    base +
+    `\n\nNot deleted: ${duplicates.length} duplicate hidden record(s):  \n` +
+    formatDuplicateList(duplicates, '  \n')
+  )
+}
+
+// alert text when /_gc finds no orphans to delete (no Delete confirmation modal): with no
+// duplicates, character-for-character identical to the orphan-only alert; with duplicates,
+// says that no ELIGIBLE orphan was found (an ownerless duplicated name is an orphan that the
+// candidates exclude) and names the duplicates the same way as the modal
+export function formatGcEmptyAlert(cmd: string, duplicates: readonly GcDuplicate[] = []): string {
+  if (!duplicates.length) return `${cmd}: no orphaned hidden store records found`
+  return (
+    `${cmd}: no eligible orphaned hidden store records found; ` +
+    `not deleted: ${duplicates.length} duplicate hidden record(s):\n` +
+    formatDuplicateList(duplicates, '\n')
+  )
+}
+
+// summary line after a confirmed /_gc run: with no duplicates, character-for-character identical
+// to the orphan-only summary; with duplicates, notes how many were left alone
+export function formatGcSummary(
+  cmd: string,
+  {
+    deleted,
+    previewed,
+    skipped,
+    duplicates,
+    failed,
+  }: { deleted: number; previewed: number; skipped: number; duplicates: number; failed: readonly string[] }
+): string {
+  return (
+    `${cmd}: deleted ${deleted} of ${previewed} previewed` +
+    (skipped ? `, skipped ${skipped} revalidated` : '') +
+    (duplicates ? `, left ${duplicates} duplicate(s) alone` : '') +
+    (failed.length ? `, FAILED ${failed.length}: ${failed.join('; ')}` : '')
+  )
 }
 
 // device-local note of hidden stores owed cleanup after a deleteItem whose window may go away

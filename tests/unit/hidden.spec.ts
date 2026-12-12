@@ -402,14 +402,20 @@ test('invalidateAdopters finds adopters that are absent from byId as targets', a
 import {
   OWED_STORE_CLEANUPS_KEY,
   addOwedStoreCleanup,
+  formatGcEmptyAlert,
+  formatGcPreview,
+  formatGcSummary,
   gcCandidates,
+  gcDuplicates,
   gcIntersect,
   owedCleanupVerdict,
   owedStoreCleanupsForUser,
   parseOwedStoreCleanups,
   readOwedStoreCleanups,
   removeOwedStoreCleanups,
+  sameHiddenContent,
   updateOwedStoreCleanups,
+  type GcDuplicate,
   type OwedCleanupOutcome,
   type OwedCleanupStorage,
   type OwedCleanupVerdict,
@@ -439,6 +445,103 @@ test('gc intersection: the modal authorizes an exact (id, name) preview', () => 
     { id: 'c1', name: 'global_store_new' }, // appeared while the modal was open: not previewed
   ]
   expect(gcIntersect(preview, execution)).toEqual([{ id: 'b1', name: 'global_store_y' }])
+})
+
+test('gc duplicates: names larger-id duplicates of any name in compareIds order without excluding any window holder, and gcCandidates stays unchanged', () => {
+  const rows = [
+    // unique names give nothing
+    { id: 'u1', name: 'global_store_only', wrapper: { id: 'u1', name: 'global_store_only', item: { v: 1 } } },
+    { id: 'u2', name: 'unique_non_store', wrapper: { id: 'u2', name: 'unique_non_store', item: { v: 1 } } },
+    // pair with identical content (different object key order, unsorted input order)
+    { id: 'p2', name: 'global_store_same', wrapper: { id: 'p2', name: 'global_store_same', item: { b: 2, a: 1 } } },
+    { id: 'p1', name: 'global_store_same', wrapper: { id: 'p1', name: 'global_store_same', item: { a: 1, b: 2 } } },
+    // pair with differing content
+    { id: 'd1', name: 'global_store_diff', wrapper: { id: 'd1', name: 'global_store_diff', item: { v: 'min' } } },
+    { id: 'd2', name: 'global_store_diff', wrapper: { id: 'd2', name: 'global_store_diff', item: { v: 'other' } } },
+    // group of three under one name: two duplicates, both naming the minimum id
+    { id: 't3', name: 'global_store_tri', wrapper: { id: 't3', name: 'global_store_tri', item: { n: 2 } } },
+    { id: 't1', name: 'global_store_tri', wrapper: { id: 't1', name: 'global_store_tri', item: { n: 1 } } },
+    { id: 't2', name: 'global_store_tri', wrapper: { id: 't2', name: 'global_store_tri', item: { n: 1 } } },
+    // non-global_store_* name is included
+    { id: 'f2', name: 'focus', wrapper: { id: 'f2', name: 'focus', item: { index: 1 } } },
+    { id: 'f1', name: 'focus', wrapper: { id: 'f1', name: 'focus', item: { index: 1 } } },
+    // compareIds vs localeCompare: 'Zb' < 'aa' in UTF-16 code units, so 'Zb' is smallest and 'aa' is duplicate
+    { id: 'aa', name: 'mixed_case', wrapper: { id: 'aa', name: 'mixed_case', item: { ok: true } } },
+    { id: 'Zb', name: 'mixed_case', wrapper: { id: 'Zb', name: 'mixed_case', item: { ok: true } } },
+  ]
+  expect(gcDuplicates(rows)).toEqual([
+    { id: 'p2', name: 'global_store_same', smallestId: 'p1', identical: true },
+    { id: 'd2', name: 'global_store_diff', smallestId: 'd1', identical: false },
+    { id: 't2', name: 'global_store_tri', smallestId: 't1', identical: true },
+    { id: 't3', name: 'global_store_tri', smallestId: 't1', identical: false },
+    { id: 'f2', name: 'focus', smallestId: 'f1', identical: true },
+    { id: 'aa', name: 'mixed_case', smallestId: 'Zb', identical: true },
+  ])
+  // gcCandidates still excludes duplicated ownerless names so one run never deletes them
+  expect(gcCandidates(rows.map(({ id, name }) => ({ id, name })), () => false)).toEqual([
+    { id: 'u1', name: 'global_store_only' },
+  ])
+})
+
+test('sameHiddenContent: compares parsed name and item directly across key order and nested ids', () => {
+  expect(
+    sameHiddenContent(
+      { id: 'a1', name: 'x', item: { a: 1, b: [2, { id: 'nested', k: 3 }] } },
+      { id: 'b2', name: 'x', item: { b: [2, { k: 3, id: 'nested' }], a: 1 } }
+    )
+  ).toBe(true)
+  expect(sameHiddenContent({ id: 'a1', name: 'x', item: { id: 'one' } }, { id: 'b2', name: 'x', item: { id: 'two' } })).toBe(false)
+  expect(sameHiddenContent({ id: 'a1', name: 'x', item: [1, 2] }, { id: 'b2', name: 'x', item: [2, 1] })).toBe(false)
+  expect(sameHiddenContent({ id: 'a1', name: 'x', item: undefined }, { id: 'b2', name: 'x' })).toBe(true)
+  expect(sameHiddenContent({ id: 'a1', name: 'x', item: {} }, { id: 'b2', name: 'x', item: undefined })).toBe(false)
+  expect(sameHiddenContent({ id: 'a1', name: 'x', item: null }, { id: 'b2', name: 'x', item: {} })).toBe(false)
+  expect(sameHiddenContent({ id: 'a1', name: 'x', item: { v: 1 } }, { id: 'b2', name: 'y', item: { v: 1 } })).toBe(false)
+})
+
+test('gc texts: exact master strings when there are no duplicates, and duplicate naming in preview, empty alert and summary', () => {
+  const orphans = [
+    { id: 'o1', name: 'global_store_gone1' },
+    { id: 'o2', name: 'global_store_gone2' },
+  ]
+  const dups: GcDuplicate[] = [
+    { id: 'b2', name: 'global_store_x', smallestId: 'a1', identical: true },
+    { id: 'd2', name: 'focus', smallestId: 'd1', identical: false },
+  ]
+  // with NO duplicates, every text is character-for-character identical to master d1e7ecf
+  expect(formatGcPreview(orphans, [])).toBe(
+    'Permanently delete 2 orphaned hidden store record(s)?\n\n`global_store_gone1` (o1)  \n`global_store_gone2` (o2)'
+  )
+  expect(formatGcEmptyAlert('/_gc', [])).toBe('/_gc: no orphaned hidden store records found')
+  expect(formatGcSummary('/_gc', { deleted: 2, previewed: 2, skipped: 0, duplicates: 0, failed: [] })).toBe(
+    '/_gc: deleted 2 of 2 previewed'
+  )
+  expect(
+    formatGcSummary('/_gc', { deleted: 1, previewed: 2, skipped: 1, duplicates: 0, failed: ['n (id): boom'] })
+  ).toBe('/_gc: deleted 1 of 2 previewed, skipped 1 revalidated, FAILED 1: n (id): boom')
+  // with duplicates, all three texts name/count them without claiming any record is "in use"
+  const previewWithDups = formatGcPreview([orphans[0]], dups)
+  expect(previewWithDups).toBe(
+    'Permanently delete 1 orphaned hidden store record(s)?\n\n' +
+      '`global_store_gone1` (o1)\n\n' +
+      'Not deleted: 2 duplicate hidden record(s):  \n' +
+      '`global_store_x` (b2, smallest id: a1, identical)  \n' +
+      '`focus` (d2, smallest id: d1, differs)'
+  )
+  expect(previewWithDups).not.toContain('in use')
+  const emptyWithDups = formatGcEmptyAlert('/_gc', dups)
+  expect(emptyWithDups).toBe(
+    '/_gc: no eligible orphaned hidden store records found; ' +
+      'not deleted: 2 duplicate hidden record(s):\n' +
+      '`global_store_x` (b2, smallest id: a1, identical)\n' +
+      '`focus` (d2, smallest id: d1, differs)'
+  )
+  expect(emptyWithDups).not.toContain('in use')
+  expect(formatGcSummary('/_gc', { deleted: 1, previewed: 1, skipped: 0, duplicates: 2, failed: [] })).toBe(
+    '/_gc: deleted 1 of 1 previewed, left 2 duplicate(s) alone'
+  )
+  expect(
+    formatGcSummary('/_gc', { deleted: 1, previewed: 2, skipped: 1, duplicates: 2, failed: ['n (id): err'] })
+  ).toBe('/_gc: deleted 1 of 2 previewed, skipped 1 revalidated, left 2 duplicate(s) alone, FAILED 1: n (id): err')
 })
 
 test('owed store cleanup note: damaged values parse to [], never throw, and valid entries deduplicate', () => {

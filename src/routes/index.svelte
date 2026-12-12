@@ -7232,7 +7232,13 @@
               // owner-accepted (2026-08-29, informed of all three races) for this
               // manual, preview-confirmed command, run with other writing sessions quiescent.
               // the reporter's report-only contract is unchanged; this is the explicit
-              // maintenance path it reserves
+              // maintenance path it reserves.
+              // DUPLICATE HIDDEN RECORDS (§9, 2026-12-11): /_gc names any larger-id duplicates
+              // found in the scan (each with the smallest id of its name and whether parsed
+              // content matches) in the preview and the no-orphan alert, counts them in the
+              // summary (the console object lists them), and deletes NONE of them; removal
+              // stays with the manual console procedure pending an owner decision on the two
+              // cross-window/offline residuals recorded in §9
               clearMindbox()
               return (window['_mindbox_return'] = (async () => {
                 // ONE liveness predicate for the whole command: the component-level `anonymous`
@@ -7242,23 +7248,21 @@
                 const principal = user.uid
                 const live = () => !readonly && !anonymous && user?.uid === principal
                 const errmsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
-                const acquireCandidates = async () => (await acquireGcCandidates(principal, live)).candidates
+                const acquire = async () => await acquireGcCandidates(principal, live, { includeDuplicates: true })
                 // phase-local failure handling (review 130 §2.4): an acquisition failure BEFORE
                 // any transaction reports that nothing was deleted; transaction failures below
                 // belong in the settled outcome summary instead
-                let preview: GcTarget[]
+                let preview: { candidates: GcTarget[]; duplicates: GcDuplicate[] }
                 try {
-                  preview = await acquireCandidates()
+                  preview = await acquire()
                 } catch (e) {
                   console.error(`${cmd} preview scan failed:`, e)
                   return alert(`${cmd}: no conclusive corpus (${errmsg(e)}); nothing was deleted — retry or reload`)
                 }
-                if (!preview.length) return alert(`${cmd}: no orphaned hidden store records found`)
+                if (!preview.candidates.length) return alert(formatGcEmptyAlert(cmd, preview.duplicates))
                 await _modal_close() // close/cancel all modals
                 const confirmed = await _modal({
-                  content:
-                    `Permanently delete ${preview.length} orphaned hidden store record(s)?\n\n` +
-                    preview.map(t => `\`${t.name}\` (${t.id})`).join('  \n'),
+                  content: formatGcPreview(preview.candidates, preview.duplicates),
                   confirm: 'Delete',
                   cancel: 'Cancel',
                   background: 'cancel', // destructive: background click cancels
@@ -7267,8 +7271,11 @@
                 // the modal authorized an EXACT preview: recompute inside a second turn and
                 // target only the (id, name) intersection
                 let targets: GcTarget[]
+                let duplicates: GcDuplicate[]
                 try {
-                  targets = gcIntersect(preview, await acquireCandidates())
+                  const execution = await acquire()
+                  targets = gcIntersect(preview.candidates, execution.candidates)
+                  duplicates = execution.duplicates
                 } catch (e) {
                   console.error(`${cmd} execution scan failed:`, e)
                   return alert(`${cmd}: no conclusive corpus (${errmsg(e)}); nothing was deleted — retry`)
@@ -7277,7 +7284,7 @@
                 // previewed targets the recomputation no longer classifies are preview-time
                 // skips (e.g. an owner restored while the modal was open); transaction-time
                 // identity failures join them below
-                const skipped = preview.filter(p => !targets.some(t => t.id === p.id && t.name === p.name))
+                const skipped = preview.candidates.filter(p => !targets.some(t => t.id === p.id && t.name === p.name))
                 const db = getFirestore(firebase)
                 const outcomes = await Promise.allSettled(targets.map(target => gcDeleteExact(db, target, principal)))
                 const deleted: GcTarget[] = []
@@ -7294,11 +7301,14 @@
                 // document since 2026-12-03. counted with the skipped, not cleared)
                 const absent = new Set(deleted.map(t => t.id))
                 hiddenItemsInvalid = (hiddenItemsInvalid ?? []).filter(entry => !absent.has(entry.wrapper.id))
-                const summary =
-                  `${cmd}: deleted ${deleted.length} of ${preview.length} previewed` +
-                  (skipped.length ? `, skipped ${skipped.length} revalidated` : '') +
-                  (failed.length ? `, FAILED ${failed.length}: ${failed.join('; ')}` : '')
-                console.warn(summary, { deleted, skipped })
+                const summary = formatGcSummary(cmd, {
+                  deleted: deleted.length,
+                  previewed: preview.candidates.length,
+                  skipped: skipped.length,
+                  duplicates: duplicates.length,
+                  failed,
+                })
+                console.warn(summary, { deleted, skipped, ...(duplicates.length ? { duplicates } : {}) })
                 return alert(summary)
               })())
             } else if (cmd == '/_rename') {
@@ -10258,13 +10268,18 @@
   import { isMarkWalkable, labelTextOf } from '../child_tags'
   import {
     addOwedStoreCleanup,
+    formatGcEmptyAlert,
+    formatGcPreview,
+    formatGcSummary,
     gcCandidates,
+    gcDuplicates,
     gcIntersect,
     owedCleanupVerdict,
     owedStoreCleanupsForUser,
     readOwedStoreCleanups,
     removeOwedStoreCleanups,
     updateOwedStoreCleanups,
+    type GcDuplicate,
     type GcTarget,
     type OwedCleanupOutcome,
     type OwedStoreCleanup,
@@ -10824,8 +10839,9 @@
   // boundary is released, with the scan queries bound to the captured principal
   async function acquireGcCandidates(
     principal: string,
-    live: () => boolean = () => !readonly && !anonymous && user?.uid === principal
-  ): Promise<{ candidates: GcTarget[]; scannedIds: Set<string> }> {
+    live: () => boolean = () => !readonly && !anonymous && user?.uid === principal,
+    { includeDuplicates = false }: { includeDuplicates?: boolean } = {}
+  ): Promise<{ candidates: GcTarget[]; duplicates: GcDuplicate[]; scannedIds: Set<string> }> {
     return hiddenCorpus.run(async run => {
       if (!live()) throw new Error('principal changed or signed out')
       if (!hiddenAuthorityUsable()) throw new Error('hidden-index authority is not usable')
@@ -10839,6 +10855,7 @@
           result.apply.map(row => ({ id: row.id, name: row.name })),
           id => _exists(tempIdFromSavedId.get(id) ?? id)
         ),
+        duplicates: includeDuplicates ? gcDuplicates(result.apply) : [],
         scannedIds: new Set(result.apply.map(row => row.id)),
       }
     })
@@ -10880,6 +10897,7 @@
       return 'deleted'
     })
   }
+
 
   // deleteItem's STORE CASCADE (design §5 of notes/design/mind_page_hidden_gc.md in the vault
   // repo): the deleted item's global_store_<savedId> record is deleted with it, through /_gc's
