@@ -696,3 +696,282 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
   expect(unexpectedDialogs).toEqual([])
   expect(pageErrors).toEqual([])
 })
+
+test('earbuds try dispatches media commands to start and send a voice message and logs both on Taps:', async ({
+  page,
+}) => {
+  const earbudsUser: TestUser = {
+    uid: 'talker_e2e_earbuds',
+    displayName: 'Talker Earbuds',
+    email: 'talker-earbuds@e2e.test',
+  }
+  const cleanEarbudsUser = async () => {
+    const db = firestore()
+    for (const col of ['items', 'history']) {
+      const snap = await db.collection(col).where('user', '==', earbudsUser.uid).get()
+      for (let i = 0; i < snap.docs.length; i += 400) {
+        const batch = db.batch()
+        for (const doc of snap.docs.slice(i, i + 400)) batch.delete(doc.ref)
+        await batch.commit()
+      }
+    }
+    await db.collection('users').doc(earbudsUser.uid).delete()
+  }
+
+  let cleanupRefusals = 0
+  await cleanEarbudsUser()
+  try {
+    const pageErrors: string[] = []
+    const unexpectedDialogs: string[] = []
+    const networkLeaks: LeakRecord[] = []
+
+    page.on('pageerror', err => pageErrors.push(String(err)))
+    page.on('dialog', dialog => {
+      const leaving = dialog.type() === 'beforeunload'
+      if (!leaving) unexpectedDialogs.push(`${dialog.type()}: ${dialog.message()}`)
+      void (leaving ? dialog.accept() : dialog.dismiss())
+    })
+    page.on('request', req => {
+      const url = req.url()
+      const haystack = [url, JSON.stringify(req.headers()), req.postData() ?? ''].join('\n')
+      if (haystack.includes(FAKE_SONIOX_KEY) || haystack.includes(FAKE_XAI_KEY)) {
+        networkLeaks.push({ kind: 'playwright-request', url })
+      }
+    })
+
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+
+    await page.addInitScript(() => {
+      if (window !== window.top || !location.protocol.startsWith('http')) return
+      const handlers: Record<string, MediaSessionActionHandler | undefined> = {}
+      const audios: HTMLAudioElement[] = []
+      const keepalives = new WeakSet<HTMLAudioElement>()
+      const spy = { handlers, audios, keepalivePlaying: 0, keepalivePauseCalls: 0 }
+      const origCreate = document.createElement.bind(document)
+      document.createElement = ((tag: string, options?: ElementCreationOptions) => {
+        const el = origCreate(tag, options)
+        if (tag.toLowerCase() === 'audio') {
+          const media = el as HTMLAudioElement
+          audios.push(media)
+          const origPause = media.pause.bind(media)
+          media.pause = () => {
+            if (keepalives.has(media)) spy.keepalivePauseCalls++
+            return origPause()
+          }
+          media.addEventListener('playing', () => {
+            if (media.loop && !media.muted && media.src.startsWith('data:audio/wav;base64,')) {
+              keepalives.add(media)
+              spy.keepalivePlaying++
+            }
+          })
+        }
+        return el
+      }) as typeof document.createElement
+      const ms = navigator.mediaSession
+      if (ms && typeof ms.setActionHandler === 'function') {
+        const origSet = ms.setActionHandler.bind(ms)
+        ms.setActionHandler = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
+          origSet(action, handler)
+          if (handler === null) delete handlers[action]
+          else handlers[action] = handler
+        }
+      }
+      ;(window as unknown as { __talkerMediaSpy: typeof spy }).__talkerMediaSpy = spy
+    })
+
+    await installStandIns(page)
+
+    const token = await customToken(earbudsUser)
+    await page.goto('/')
+    await page.waitForFunction(() => !!window.firebase?.auth?.signInWithCustomToken, null, { timeout: 30_000 })
+    await page.evaluate(tok => {
+      sessionStorage.setItem('mindpage_signin_pending', '1')
+      document.cookie = '__session=signin_pending;max-age=600'
+      void window.firebase.auth.signInWithCustomToken(window.firebase.auth.getAuth(window.firebase), tok)
+    }, token)
+    await expect
+      .poll(() => page.evaluate(() => window._init_time > 0 && window._readonly === false).catch(() => false), {
+        timeout: 90_000,
+      })
+      .toBe(true)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+
+    expect(await install(page, 'chat/vault'), '/_install chat/vault').toBeNull()
+    expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+    expect(await install(page, 'talker'), '/_install talker').toBeNull()
+    await waitWritesSettled(page, '#chat/vault')
+    await waitWritesSettled(page, '#todoer')
+    await waitWritesSettled(page, '#talker')
+    await waitAllSaved(page)
+
+    await page.reload({ timeout: 60_000 })
+    await waitForApp(page)
+
+    await page.evaluate(
+      ({ sonioxKey, xaiKey }) => {
+        localStorage.setItem('mindpage_soniox_api_key', sonioxKey)
+        localStorage.setItem('mindpage_xai_api_key', xaiKey)
+      },
+      { sonioxKey: FAKE_SONIOX_KEY, xaiKey: FAKE_XAI_KEY }
+    )
+
+    const launcher = page.locator('[data-talker="launcher"]')
+    const panel = page.locator('.talker-panel')
+    const phase = panel.locator('.talker-phase')
+    const target = panel.locator('.talker-target')
+    const transcript = panel.locator('.talker-transcript')
+    const tapsLine = panel.locator('.talker-taps')
+    const soundsBtn = panel.getByRole('button', { name: 'Sounds', exact: true })
+    const earbudsBtn = panel.getByRole('button', { name: 'Earbuds (try)', exact: true })
+
+    await launcher.click()
+    await expect(panel).toBeVisible()
+    await expect(soundsBtn).toHaveAttribute('aria-pressed', 'true')
+    await expect(earbudsBtn).toHaveAttribute('aria-pressed', 'false')
+    await expect(tapsLine).toBeHidden()
+
+    await earbudsBtn.click()
+    await expect(earbudsBtn).toHaveAttribute('aria-pressed', 'true')
+    await expect(tapsLine).toBeVisible()
+    await expect(tapsLine).toHaveText('Taps: none')
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () => (window as unknown as { __talkerMediaSpy: { keepalivePlaying: number } }).__talkerMediaSpy.keepalivePlaying
+        )
+      )
+      .toBeGreaterThanOrEqual(1)
+
+    const activeMedia = await page.evaluate(() => {
+      const spy = (
+        window as unknown as {
+          __talkerMediaSpy: {
+            handlers: Record<string, MediaSessionActionHandler | undefined>
+            audios: HTMLAudioElement[]
+          }
+        }
+      ).__talkerMediaSpy
+      const ka = spy.audios[spy.audios.length - 1]
+      return {
+        actions: Object.keys(spy.handlers).sort(),
+        title: navigator.mediaSession?.metadata?.title ?? null,
+        audioCount: spy.audios.length,
+        keepaliveLoop: !!ka?.loop,
+        keepaliveMuted: ka?.muted ?? null,
+        keepaliveIsDataWav: !!ka?.src?.startsWith('data:audio/wav;base64,'),
+      }
+    })
+    expect(activeMedia).toEqual({
+      actions: ['nexttrack', 'pause', 'play', 'previoustrack'],
+      title: 'Voice chat',
+      audioCount: 2,
+      keepaliveLoop: true,
+      keepaliveMuted: false,
+      keepaliveIsDataWav: true,
+    })
+
+    // Dispatch media `play` -> starts listening via the existing oscillator + Soniox stand-ins.
+    await page.evaluate(() => {
+      const spy = (
+        window as unknown as {
+          __talkerMediaSpy: {
+            handlers: Record<string, MediaSessionActionHandler | undefined>
+          }
+        }
+      ).__talkerMediaSpy
+      spy.handlers.play?.({ action: 'play' })
+    })
+    await expect(phase).toHaveText('Listening')
+    await expect(transcript).toContainText('check the deploy')
+    await expect(tapsLine).toHaveText(/^Taps: \d\d:\d\d:\d\d play idle visible started$/)
+
+    // Dispatch media `pause` -> triggers Stop and send, creating #chat/vault/0 and logging both taps newest first.
+    await page.evaluate(() => {
+      const spy = (
+        window as unknown as {
+          __talkerMediaSpy: {
+            handlers: Record<string, MediaSessionActionHandler | undefined>
+          }
+        }
+      ).__talkerMediaSpy
+      spy.handlers.pause?.({ action: 'pause' })
+    })
+    await expect(phase).toHaveText('Waiting')
+    await expect(target).toHaveText('#chat/vault/0')
+    await waitWritesSettled(page, '#chat/vault/0')
+
+    const createdText = await page.evaluate(() => window._item('#chat/vault/0', true)?.text ?? '')
+    expect(createdText.split('\n').slice(0, 2)).toEqual([
+      '#chat/vault/0 #_agent/vault',
+      '<<user>> [voice] check the deploy status',
+    ])
+
+    await expect(tapsLine).toHaveText(
+      /^Taps: \d\d:\d\d:\d\d pause listening visible sent; \d\d:\d\d:\d\d play idle visible started$/
+    )
+    const tapsCheck = await page.evaluate(() => {
+      const el = document.querySelector('.talker-taps')
+      return {
+        text: el?.textContent ?? '',
+        childElements: el?.childElementCount ?? -1,
+      }
+    })
+    expect(tapsCheck.childElements).toBe(0)
+    expect(tapsCheck.text).not.toContain(FAKE_SONIOX_KEY)
+    expect(tapsCheck.text).not.toContain(FAKE_XAI_KEY)
+    expect(tapsCheck.text).not.toContain('check the deploy')
+
+    await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await expect(phase).toHaveText('Voice')
+
+    // Turning Earbuds (try) off releases the silent element and clears all Media Session handlers.
+    await earbudsBtn.click()
+    await expect(earbudsBtn).toHaveAttribute('aria-pressed', 'false')
+    await expect(tapsLine).toBeHidden()
+    const released = await page.evaluate(() => {
+      const spy = (
+        window as unknown as {
+          __talkerMediaSpy: {
+            handlers: Record<string, MediaSessionActionHandler | undefined>
+            audios: HTMLAudioElement[]
+            keepalivePauseCalls: number
+          }
+        }
+      ).__talkerMediaSpy
+      const ka = spy.audios[spy.audios.length - 1]
+      return {
+        actions: Object.keys(spy.handlers).sort(),
+        metadata: navigator.mediaSession?.metadata ?? null,
+        keepaliveLoop: !!ka?.loop,
+        keepaliveSrcAttr: ka?.getAttribute('src') ?? null,
+        keepalivePaused: !!ka?.paused && spy.keepalivePauseCalls > 0,
+      }
+    })
+    expect(released).toEqual({
+      actions: [],
+      metadata: null,
+      keepaliveLoop: false,
+      keepaliveSrcAttr: null,
+      keepalivePaused: true,
+    })
+
+    const harness = await page.evaluate(() => (window as unknown as { __talkerE2E: TalkerHarness }).__talkerE2E)
+    expect(harness.micCalls).toBe(1)
+    expect(harness.soniox.length).toBe(1)
+    expect(harness.soniox[0].sawFinalize).toBe(true)
+    expect(harness.soniox[0].sawEmpty).toBe(true)
+    expect(harness.leaks).toEqual([])
+    expect(networkLeaks).toEqual([])
+    expect(unexpectedDialogs).toEqual([])
+    expect(pageErrors).toEqual([])
+  } finally {
+    try {
+      await cleanEarbudsUser()
+    } catch {
+      cleanupRefusals++
+    }
+  }
+  expect(cleanupRefusals).toBe(0)
+})
