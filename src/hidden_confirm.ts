@@ -16,7 +16,7 @@ import { compareIds } from './hidden.js'
 export type ParsedWrapper = { id: string; name: string; item?: unknown }
 
 export type Classification =
-  | { kind: 'hidden'; wrapper: ParsedWrapper }
+  | { kind: 'hidden'; wrapper: ParsedWrapper; time?: unknown }
   // unparseable, or missing a usable name. NOT the same as absent: the document exists and this
   // read simply cannot say which name it belongs to, so a confirmation must fail closed rather
   // than treat it as target-side absence
@@ -173,6 +173,6 @@ export function planTargetSlice({
 // generalized to keep it (review 73/74).
 
 export type PointAnswer =
-  | { kind: 'hidden'; name: string; wrapper: unknown }
+  | { kind: 'hidden'; name: string; wrapper: unknown; time?: unknown }
   // shared-visible, absent, or nonshared. all three mean the same thing here
   | { kind: 'not-hidden' }

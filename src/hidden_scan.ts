@@ -27,7 +27,7 @@ import { compareIds } from './hidden.js'
 import type { Classification, ParsedWrapper, PointAnswer } from './hidden_confirm.js'
 import type { ListenerPrefix, ListenerRecord } from './hidden_listener_records.js'
 
-export type ScanRow = { id: string; name: string; wrapper: unknown }
+export type ScanRow = { id: string; name: string; wrapper: unknown; time?: unknown }
 
 export type HiddenScan = {
   // hidden rows the read establishes, in CANONICAL id order even when the point reads completed
@@ -114,7 +114,12 @@ export async function scanHiddenDocuments(deps: ScanDeps): Promise<HiddenScan> {
         pointAnswers.set(
           id,
           fresh.kind == 'hidden'
-            ? { kind: 'hidden', name: fresh.wrapper.name, wrapper: fresh.wrapper }
+            ? {
+                kind: 'hidden',
+                name: fresh.wrapper.name,
+                wrapper: fresh.wrapper,
+                ...(fresh.time !== undefined ? { time: fresh.time } : {}),
+              }
             : { kind: 'not-hidden' }
         )
       })
@@ -134,13 +139,32 @@ export async function scanHiddenDocuments(deps: ScanDeps): Promise<HiddenScan> {
         // (2) a point answer REPLACES the raw row entirely — applying the older row after the
         // fresher answer moves the index backward again
         if (point) {
-          if (point.kind == 'hidden') rows.push({ id: d.id, name: point.name, wrapper: point.wrapper })
+          if (point.kind == 'hidden')
+            rows.push({
+              id: d.id,
+              name: point.name,
+              wrapper: point.wrapper,
+              ...(point.time !== undefined ? { time: point.time } : {}),
+            })
           return // not-hidden SUPPRESSES, with zero production-body calls
         }
         // (3) only now is the raw row the best evidence there is
         const c = await deps.classify(d.id, d.data)
         if (c.kind == 'indeterminate') throw new Error(`hidden document ${d.id} could not be classified: ${c.reason}`)
-        if (c.kind == 'hidden') rows.push({ id: d.id, name: c.wrapper.name, wrapper: c.wrapper })
+        if (c.kind == 'hidden') {
+          const time =
+            c.time !== undefined
+              ? c.time
+              : d.data && typeof d.data == 'object'
+                ? (d.data as Record<string, unknown>).time
+                : undefined
+          rows.push({
+            id: d.id,
+            name: c.wrapper.name,
+            wrapper: c.wrapper,
+            ...(time !== undefined ? { time } : {}),
+          })
+        }
       })
     )
     deps.assertLive()

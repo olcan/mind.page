@@ -1863,8 +1863,11 @@ test('/_gc names duplicate hidden records in preview, summary and alert without 
     expect(dupText, 'modal ends with duplicate not-deleted paragraph').toContain(
       'Not deleted: 2 duplicate hidden record(s):'
     )
-    expect(dupText, 'pair A named as identical with its smallest id').toContain(
-      `global_store_${ownerA} (${extraA}, smallest id: ${storeA}, identical)`
+    expect(dupText, 'pair A named as identical with recent-window reason').toContain(
+      `global_store_${ownerA} (${extraA}, smallest id: ${storeA}, identical; seen in the last 5 minutes:`
+    )
+    expect(dupText, 'recent-window reason advises reload and retry time').toMatch(
+      /: if open, reload; then run \/_gc again after \d{2}:\d{2}\)/
     )
     expect(dupText, 'pair B named as differs with its smallest id').toContain(
       `global_store_${ownerB} (${extraB}, smallest id: ${storeB}, differs)`
@@ -1908,8 +1911,11 @@ test('/_gc names duplicate hidden records in preview, summary and alert without 
     expect(secondAlert, 'no-orphan alert prefix').toContain(
       '/_gc: no eligible orphaned hidden store records found; not deleted: 2 duplicate hidden record(s):'
     )
-    expect(secondAlert, 'no-orphan alert names identical pair A').toContain(
-      `\`global_store_${ownerA}\` (${extraA}, smallest id: ${storeA}, identical)`
+    expect(secondAlert, 'no-orphan alert names identical pair A with recent-window reason').toContain(
+      `\`global_store_${ownerA}\` (${extraA}, smallest id: ${storeA}, identical; seen in the last 5 minutes:`
+    )
+    expect(secondAlert, 'no-orphan alert recent-window reason advises reload and retry time').toMatch(
+      /: if open, reload; then run \/_gc again after \d{2}:\d{2}\)/
     )
     expect(secondAlert, 'no-orphan alert names differing pair B').toContain(
       `\`global_store_${ownerB}\` (${extraB}, smallest id: ${storeB}, differs)`
@@ -1930,6 +1936,492 @@ test('/_gc names duplicate hidden records in preview, summary and alert without 
       await firestore()
         .collection('items')
         .doc(id)
+        .delete()
+        .catch(() => {
+          cleanupErrors++
+        })
+    }
+  }
+  expect(cleanupErrors, 'server-side cleanup deleted every fixture without refusal').toBe(0)
+})
+
+test('/_gc deletes identical duplicate extras after window checks, skips mid-confirm new-window and mid-commit kept-changed copies, scrolls in a short viewport with literal device labels, and keeps the live store quiet', async ({
+  page,
+}) => {
+  // identical duplicate removal with window net, preparation notice, scrolling confirmation and
+  // literal device labels (design §9 of notes/design/mind_page_hidden_gc.md in the vault): four
+  // owners stay present, each with an identical server-side copy under a larger id and fixed past
+  // write times on both copies hours before any test page started:
+  // - I: identical, with an older hint instance whose device label holds HTML/Markdown punctuation
+  //   `<laptop> *a* \`b\` [c]` -> listed literally in preview, confirmed in a short (320px) viewport
+  //   with a fast Delete click timeout, durably deleted (404), keptI 200, materialized store intact,
+  //   later save lands on keptI, no unexpected warnings, quiet reload
+  // - D: identical, listed as a preview target with no hint window -> while the confirmation modal
+  //   is open, a server-side instance record relevant ONLY to D is written -> second look skips D
+  //   (both records stay 200)
+  // - R: identical, with a recent instance (`<desktop> *r*`) -> kept in Not deleted with
+  //   `seen in the last 5 minutes:` and retry time, both records 200
+  // - K: identical, previewed as target -> documents:commit held by exact document path while keptK
+  //   changes server-side -> retry revalidates and extraK survives (200)
+  await withSecret(page)
+  await loadUser(page, ALICE)
+  await waitForApp(page)
+  // register WebChannel POST isolation ONCE for the page (persists across reloads)
+  await isolateEmulatorWebChannelPosts(page)
+  const authority = () => page.evaluate(() => (window as any).__hiddenAuthoritative)
+  const waitPageWrites = async () => {
+    await page.evaluate(async () => {
+      const { getFirestore, waitForPendingWrites } = window.firebase.firestore as any
+      await waitForPendingWrites(getFirestore(window.firebase))
+    })
+  }
+  await expect.poll(authority, { timeout: 15_000 }).toBe(true)
+  // cleanup scope opens BEFORE the first fixture creation (reviews 130-132; docs/mind_page_testing.md)
+  const LABEL_I = '#e2e_gc_dup_rm_i'
+  const LABEL_R = '#e2e_gc_dup_rm_r'
+  const LABEL_D = '#e2e_gc_dup_rm_d'
+  const LABEL_K = '#e2e_gc_dup_rm_k'
+  let ownerI: string | null = null
+  let ownerR: string | null = null
+  let ownerD: string | null = null
+  let ownerK: string | null = null
+  let keptI: string | null = null
+  let keptR: string | null = null
+  let keptD: string | null = null
+  let keptK: string | null = null
+  let extraI: string | null = null
+  let extraR: string | null = null
+  let extraD: string | null = null
+  let extraK: string | null = null
+  const MIN = 60 * 1000
+  const HOUR = 60 * MIN
+  const baseNow = Date.now()
+  // 1-2h spacing gives >=30m margin between every pair's relevance window: instRecentR (started
+  // at timeR - 20m = -4h20m) is well after timeD + START_MARGIN (-4h50m), so it is relevant ONLY
+  // to R; instMidD (started at timeD - 20m = -5h20m, last seen timeD + 2m = -4h58m) is well after
+  // timeK + START_MARGIN (-5h50m) and well before timeR - ALIVE_MARGIN (-4h05m), so it is relevant
+  // ONLY to D. every real instance record written by this test or earlier serial rows started hours
+  // after all four pairs
+  const timeI = baseNow - 8 * HOUR
+  const timeK = baseNow - 6 * HOUR
+  const timeD = baseNow - 5 * HOUR
+  const timeR = baseNow - 4 * HOUR
+  const instHintI = `${ALICE.uid}-${timeI - 20 * MIN}`
+  const instRecentR = `${ALICE.uid}-${timeR - 20 * MIN}`
+  const instMidD = `${ALICE.uid}-${timeD - 20 * MIN}`
+  const DEVICE_HINT_I = '<laptop> *a* `b` [c]'
+  const DEVICE_RECENT_R = '<desktop> *r*'
+  const origViewport = page.viewportSize()
+  const markers: string[] = []
+  let cleanupErrors = 0
+  let commitKArmed = false
+  let commitKHeld = false
+  let releaseCommitK!: () => void
+  const commitKGate = new Promise<void>(resolve => (releaseCommitK = resolve))
+  const isExactDeleteCommit = (body: string, id: string): boolean => {
+    try {
+      const parsed = JSON.parse(body)
+      return (
+        Array.isArray(parsed?.writes) &&
+        parsed.writes.some((w: any) => typeof w?.delete == 'string' && w.delete.endsWith(`/documents/items/${id}`))
+      )
+    } catch {
+      return body.includes(`/documents/items/${id}"`)
+    }
+  }
+  const holdCommitK = async (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    const req = route.request()
+    const body = req.postData() ?? ''
+    if (commitKArmed && extraK && req.method() == 'POST' && isExactDeleteCommit(body, extraK)) {
+      commitKArmed = false
+      commitKHeld = true
+      await commitKGate
+    }
+    await route.continue().catch(() => {})
+  }
+  const lines: { type: string; text: string }[] = []
+  page.on('console', m => void lines.push({ type: m.type(), text: m.text() }))
+  try {
+    await page.evaluate(
+      ([i, r, d, k]) => {
+        void window._create(`${i} dup rm i`)
+        void window._create(`${r} dup rm r`)
+        void window._create(`${d} dup rm d`)
+        void window._create(`${k} dup rm k`)
+      },
+      [LABEL_I, LABEL_R, LABEL_D, LABEL_K]
+    )
+    await expect.poll(async () => (ownerI = await savedId(page, LABEL_I)), { timeout: 30_000 }).toBeTruthy()
+    await expect.poll(async () => (ownerR = await savedId(page, LABEL_R)), { timeout: 30_000 }).toBeTruthy()
+    await expect.poll(async () => (ownerD = await savedId(page, LABEL_D)), { timeout: 30_000 }).toBeTruthy()
+    await expect.poll(async () => (ownerK = await savedId(page, LABEL_K)), { timeout: 30_000 }).toBeTruthy()
+    // write initial stores; K starts at 'k2' to capture a genuine encrypted alternate payload for
+    // the mid-commit server-side change, then returns to 'k1' before duplicating
+    await page.evaluate(
+      ([i, r, d, k]) => {
+        void (window._item(i)!.global_store._dup = 'i1')
+        void (window._item(r)!.global_store._dup = 'r1')
+        void (window._item(d)!.global_store._dup = 'd1')
+        void (window._item(k)!.global_store._dup = 'k2')
+      },
+      [LABEL_I, LABEL_R, LABEL_D, LABEL_K]
+    )
+    await expect.poll(async () => (keptI = await findStoreDoc(`global_store_${ownerI}`)), { timeout: 30_000 }).not.toBeNull()
+    await expect.poll(async () => (keptR = await findStoreDoc(`global_store_${ownerR}`)), { timeout: 30_000 }).not.toBeNull()
+    await expect.poll(async () => (keptD = await findStoreDoc(`global_store_${ownerD}`)), { timeout: 30_000 }).not.toBeNull()
+    await expect.poll(async () => (keptK = await findStoreDoc(`global_store_${ownerK}`)), { timeout: 30_000 }).not.toBeNull()
+    await expect
+      .poll(async () => (await findStores(`global_store_${ownerK}`)).find(s => s.id == keptK)?.item?._dup ?? null, {
+        timeout: 30_000,
+      })
+      .toBe('k2')
+    const keptDocK_v2 = (await firestore().collection('items').doc(keptK!).get()).data()!
+    await page.evaluate(label => {
+      void (window._item(label)!.global_store._dup = 'k1')
+    }, LABEL_K)
+    await expect
+      .poll(async () => (await findStores(`global_store_${ownerK}`)).find(s => s.id == keptK)?.item?._dup ?? null, {
+        timeout: 30_000,
+      })
+      .toBe('k1')
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            labels =>
+              window.__items.every(i => !i.saving) &&
+              labels.every(l => !(window._item(l, true) as any)?.saving_global_store),
+            [LABEL_I, LABEL_R, LABEL_D, LABEL_K]
+          ),
+        { message: 'page finished saving local store changes', timeout: 30_000 }
+      )
+      .toBe(true)
+    await waitPageWrites()
+    await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+    // stamp fixed past write times on BOTH kept and extra copies so max(row.time, kept.time) is
+    // hours before any test page started
+    const keptDocI = (await firestore().collection('items').doc(keptI!).get()).data()!
+    const keptDocR = (await firestore().collection('items').doc(keptR!).get()).data()!
+    const keptDocD = (await firestore().collection('items').doc(keptD!).get()).data()!
+    const keptDocK = (await firestore().collection('items').doc(keptK!).get()).data()!
+    extraI = `${keptI!}z`
+    extraR = `${keptR!}z`
+    extraD = `${keptD!}z`
+    extraK = `${keptK!}z`
+    await firestore().collection('items').doc(keptI!).set({ ...keptDocI, time: timeI })
+    await firestore().collection('items').doc(extraI).set({ ...keptDocI, time: timeI })
+    await firestore().collection('items').doc(keptR!).set({ ...keptDocR, time: timeR })
+    await firestore().collection('items').doc(extraR).set({ ...keptDocR, time: timeR })
+    await firestore().collection('items').doc(keptD!).set({ ...keptDocD, time: timeD })
+    await firestore().collection('items').doc(extraD).set({ ...keptDocD, time: timeD })
+    await firestore().collection('items').doc(keptK!).set({ ...keptDocK, time: timeK })
+    await firestore().collection('items').doc(extraK).set({ ...keptDocK, time: timeK })
+    // write server-side instance fixtures with HTML/Markdown punctuation in device labels
+    await firestore().collection('instances').doc(instHintI).set({
+      user: ALICE.uid,
+      init_time: timeI - 20 * MIN,
+      update_time: timeI + 2 * MIN,
+      device_name: DEVICE_HINT_I,
+    })
+    await firestore().collection('instances').doc(instRecentR).set({
+      user: ALICE.uid,
+      init_time: timeR - 20 * MIN,
+      update_time: Date.now(),
+      device_name: DEVICE_RECENT_R,
+    })
+    await expect
+      .poll(
+        () =>
+          [extraI!, extraR!, extraD!, extraK!].every(id =>
+            lines.some(l => l.type == 'debug' && l.text.includes(`added hidden ${id}`))
+          ),
+        { message: 'live page received all four server-copied extra records', timeout: 30_000 }
+      )
+      .toBe(true)
+    // reload so all four duplicate warnings print and quarantine runs on a clean full load
+    const beforeReload = lines.length
+    await page.reload()
+    await waitForApp(page)
+    await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+    markers.push(await takenIn([page], '#e2e_gc_dup_rm_reloaded'))
+    const reloadWarns = () => lines.slice(beforeReload).filter(l => l.type == 'warning')
+    await expect
+      .poll(
+        () =>
+          [
+            [ownerI!, extraI!],
+            [ownerR!, extraR!],
+            [ownerD!, extraD!],
+            [ownerK!, extraK!],
+          ].every(([owner, extra]) =>
+            reloadWarns().some(
+              l =>
+                l.text.includes('found invalid hidden item under duplicate name') &&
+                l.text.includes(`global_store_${owner}`) &&
+                l.text.includes(extra)
+            )
+          ),
+        { message: 'reload prints startup duplicate warnings for all four pairs', timeout: 15_000 }
+      )
+      .toBe(true)
+    await expect
+      .poll(
+        () =>
+          reloadWarns().some(
+            l =>
+              l.text.includes('invalid hidden record(s) reported and quarantined') &&
+              l.text.includes(`duplicate global_store_${ownerI} (${extraI})`) &&
+              l.text.includes(`duplicate global_store_${ownerR} (${extraR})`) &&
+              l.text.includes(`duplicate global_store_${ownerD} (${extraD})`) &&
+              l.text.includes(`duplicate global_store_${ownerK} (${extraK})`)
+          ),
+        { message: 'reload reporter warns and quarantines all four duplicate extras', timeout: 15_000 }
+      )
+      .toBe(true)
+    // materialize pair I's store BEFORE confirming so post-delete check tests live state, not lazy init
+    expect(
+      await page.evaluate(label => window._item(label)!.global_store._dup, LABEL_I),
+      'pair I store materialized before /_gc'
+    ).toBe('i1')
+    // shrink viewport height so the confirmation modal MUST scroll to reach Delete
+    await page.setViewportSize({ width: 1280, height: 320 })
+    await page.route(/\/documents:commit/, holdCommitK)
+    // /_gc preview: I, D, K are targets; hint window for I shows literal punctuation; safety-net
+    // preparation paragraph appears; R is in Not deleted with literal punctuation and retry time
+    const gcResult = page.evaluate(
+      async () => await (window._create('/_gc', { command: true, return_alerts: true }) as any)
+    )
+    const modal = page.locator('.modal')
+    await expect(
+      modal.getByText('Permanently delete 3 identical duplicate hidden record(s)? The smallest id of each name is kept.')
+    ).toBeVisible({ timeout: 30_000 })
+    const modalMetrics = await modal.evaluate(el => ({
+      height: el.getBoundingClientRect().height,
+      clientHeight: el.clientHeight,
+      scrollHeight: el.scrollHeight,
+    }))
+    expect(modalMetrics.height, 'modal height stays bounded inside 320px viewport').toBeLessThanOrEqual(320)
+    expect(modalMetrics.scrollHeight, 'modal overflows and scrolls in 320px viewport').toBeGreaterThan(
+      modalMetrics.clientHeight
+    )
+    const modalText = await modal.innerText()
+    expect(modalText, 'targets list names pair I with kept id').toContain(
+      `global_store_${ownerI} (${extraI}, keeping ${keptI})`
+    )
+    expect(modalText, 'targets list names pair D with kept id').toContain(
+      `global_store_${ownerD} (${extraD}, keeping ${keptD})`
+    )
+    expect(modalText, 'targets list names pair K with kept id').toContain(
+      `global_store_${ownerK} (${extraK}, keeping ${keptK})`
+    )
+    const hintParagraph = modal
+      .locator('p')
+      .filter({ hasText: 'Older window records to check for unsent changes:' })
+    await expect(hintParagraph).toBeVisible()
+    const hintText = await hintParagraph.innerText()
+    expect(hintText, 'hint device label with HTML/Markdown punctuation renders literally').toContain(DEVICE_HINT_I)
+    expect(hintText, 'recent window is not in hint list').not.toContain(DEVICE_RECENT_R)
+    expect(modalText, 'confirmation omits old "Your Delete says they are closed" phrasing').not.toContain(
+      'Your Delete says'
+    )
+    expect(modalText, 'confirmation carries the exact safety-net preparation paragraph').toContain(
+      'This check can miss a window. Deleting a copy can leave its store empty in another window until reload. ' +
+        'Unsent edits can be lost even from a closed browser profile. Before Delete, pause edits and other writers. ' +
+        'Open MindPage online with this account in every browser profile you use on each device. Wait for all saves to ' +
+        'reach the server. Close the other windows, reload this one and wait for current server data. If you skipped a ' +
+        'step or are unsure, cancel.'
+    )
+    const notDeletedParagraph = modal.locator('p').last()
+    const notDeletedText = await notDeletedParagraph.innerText()
+    expect(notDeletedText, 'Not deleted paragraph counts R alone').toContain('Not deleted: 1 duplicate hidden record(s):')
+    expect(notDeletedText, 'R kept as seen in last 5 minutes with literal device label').toContain(
+      `global_store_${ownerR} (${extraR}, smallest id: ${keptR}, identical; seen in the last 5 minutes: ${DEVICE_RECENT_R} (started`
+    )
+    expect(notDeletedText, 'R reason includes last seen and retry-after time').toMatch(
+      /last seen \d{4}-\d{2}-\d{2} \d{2}:\d{2}\): if open, reload; then run \/_gc again after \d{2}:\d{2}\)/
+    )
+    expect(notDeletedText, 'targets I, D, K are not in Not deleted').not.toContain(extraI!)
+    expect(notDeletedText, 'targets I, D, K are not in Not deleted').not.toContain(extraD!)
+    expect(notDeletedText, 'targets I, D, K are not in Not deleted').not.toContain(extraK!)
+    expect(modalText, 'modal never claims a record is in use').not.toContain('in use')
+    // while the confirmation is open, write a server-side instance record relevant ONLY to D so
+    // the second look must skip D (proving execution re-reads instances and checks hint coverage)
+    await firestore().collection('instances').doc(instMidD).set({
+      user: ALICE.uid,
+      init_time: timeD - 20 * MIN,
+      update_time: timeD + 2 * MIN,
+      device_name: 'e2e-mid-confirm-D',
+    })
+    // arm the held documents:commit for K, then click Delete with a short local timeout so a
+    // clipped button fails fast
+    const removalFrom = lines.length
+    commitKArmed = true
+    await modal.getByText('Delete', { exact: true }).click({ timeout: 5_000 })
+    if (origViewport) await page.setViewportSize(origViewport)
+    await expect
+      .poll(() => commitKHeld, { message: 'K transaction documents:commit held by exact document path', timeout: 30_000 })
+      .toBe(true)
+    // change K's kept record server-side to genuine alternate ciphertext while commit is held, then release
+    await firestore().collection('items').doc(keptK!).set(keptDocK_v2)
+    releaseCommitK()
+    await page.unroute(/\/documents:commit/, holdCommitK)
+    const summary = String(await gcResult)
+    expect(summary, `summary reports 1 of 3 deleted: ${summary}`).toContain('/_gc: deleted 1 of 3 previewed')
+    expect(summary, `summary reports D and K skipped: ${summary}`).toContain('skipped 2 revalidated')
+    expect(summary, `summary reports R left alone: ${summary}`).toContain('left 1 duplicate(s) alone')
+    expect(summary, `no failures: ${summary}`).not.toContain('FAILED')
+    // durable server state checks
+    const status = (id: string) =>
+      fetch(`http://localhost:8080/v1/projects/${laneProjectId()}/databases/(default)/documents/items/${id}`, {
+        headers: { Authorization: 'Bearer owner' },
+      }).then(r => r.status)
+    await expect.poll(() => status(extraI!), { message: 'I extra durably deleted (404)', timeout: 30_000 }).toBe(404)
+    for (const [label, id] of [
+      ['keptI', keptI!],
+      ['keptR', keptR!],
+      ['extraR', extraR!],
+      ['keptD', keptD!],
+      ['extraD', extraD!],
+      ['keptK', keptK!],
+      ['extraK', extraK!],
+    ]) {
+      expect(await status(id), `${label} remains 200`).toBe(200)
+    }
+    const storesK = await findStores(`global_store_${ownerK}`)
+    expect(storesK.find(s => s.id == keptK)?.item?._dup, 'keptK holds updated k2').toBe('k2')
+    expect(storesK.find(s => s.id == extraK)?.item?._dup, 'extraK survived with k1').toBe('k1')
+    // deleting page takes in removal of extraI quietly with I's store intact and saving to keptI
+    await expect
+      .poll(() => lines.slice(removalFrom).some(l => l.type == 'debug' && l.text.includes(`removed hidden ${extraI}`)), {
+        message: 'deleting page took in removal of extraI',
+        timeout: 30_000,
+      })
+      .toBe(true)
+    markers.push(await takenIn([page], '#e2e_gc_dup_rm_after'))
+    expect(
+      await page.evaluate(label => (window._item(label, true) as any)?._global_store?._dup ?? null, LABEL_I),
+      'pair I materialized global_store in page still holds i1'
+    ).toBe('i1')
+    const isDeliberateKContention = (l: { type: string; text: string }) =>
+      (l.type == 'warning' &&
+        l.text.includes("RestConnection RPC 'Commit'") &&
+        l.text.includes('failed-precondition') &&
+        l.text.includes(extraK!)) ||
+      (l.type == 'error' &&
+        l.text == 'Failed to load resource: the server responded with a status of 400 (Bad Request)')
+    const removalAlerts = lines
+      .slice(removalFrom)
+      .filter(
+        l =>
+          ['warning', 'error'].includes(l.type) &&
+          !l.text.startsWith('/_gc: deleted ') &&
+          !l.text.includes('hidden-index authority revoked: cached revision') &&
+          !isDeliberateKContention(l)
+      )
+      .map(l => `${l.type}: ${l.text}`)
+    expect(removalAlerts, 'no unexpected warnings or errors over extraI removal').toEqual([])
+    expect(
+      lines.slice(removalFrom).filter(l => l.type == 'error' && l.text.includes('status of 400')).length,
+      'at most the one 400 from the deliberate held-commit contention on K'
+    ).toBeLessThanOrEqual(1)
+    await page.evaluate(label => {
+      void (window._item(label)!.global_store._dup = 'i2')
+    }, LABEL_I)
+    await expect
+      .poll(async () => (await findStores(`global_store_${ownerI}`)).find(s => s.id == keptI)?.item?._dup ?? null, {
+        message: 'save after extraI removal lands on keptI',
+        timeout: 30_000,
+      })
+      .toBe('i2')
+    expect(
+      (await findStores(`global_store_${ownerI}`)).map(s => s.id),
+      'only keptI holds global_store_<ownerI> after save'
+    ).toEqual([keptI])
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            label => window.__items.every(i => !i.saving) && !(window._item(label, true) as any)?.saving_global_store,
+            LABEL_I
+          ),
+        { message: 'page finished saving i2', timeout: 30_000 }
+      )
+      .toBe(true)
+    await waitPageWrites()
+    await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+    // reload: no duplicate warning names pair I, while R, D and K still warn
+    const beforeSecondReload = lines.length
+    await page.reload()
+    await waitForApp(page)
+    await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+    markers.push(await takenIn([page], '#e2e_gc_dup_rm_after_reload'))
+    const secondReloadWarns = lines.slice(beforeSecondReload).filter(l => l.type == 'warning')
+    const pairIWarns = secondReloadWarns
+      .filter(
+        l =>
+          (l.text.includes('duplicate') || l.text.includes('invalid hidden')) &&
+          (l.text.includes(`global_store_${ownerI}`) || l.text.includes(keptI!) || l.text.includes(extraI!))
+      )
+      .map(l => l.text)
+    expect(pairIWarns, 'reload prints no duplicate warning naming pair I').toEqual([])
+    for (const [label, owner, extra] of [
+      ['R', ownerR!, extraR!],
+      ['D', ownerD!, extraD!],
+      ['K', ownerK!, extraK!],
+    ]) {
+      expect(
+        secondReloadWarns.some(
+          l =>
+            l.text.includes('found invalid hidden item under duplicate name') &&
+            l.text.includes(`global_store_${owner}`) &&
+            l.text.includes(extra)
+        ),
+        `reload still prints startup duplicate warning for pair ${label}`
+      ).toBe(true)
+    }
+  } finally {
+    if (origViewport) await page.setViewportSize(origViewport).catch(() => {})
+    commitKArmed = false
+    releaseCommitK()
+    await page.unroute(/\/documents:commit/, holdCommitK).catch(() => {})
+    ownerI ??= await savedId(page, LABEL_I).catch(() => null)
+    ownerR ??= await savedId(page, LABEL_R).catch(() => null)
+    ownerD ??= await savedId(page, LABEL_D).catch(() => null)
+    ownerK ??= await savedId(page, LABEL_K).catch(() => null)
+    const ids = new Set<string>()
+    for (const id of [
+      ownerI,
+      ownerR,
+      ownerD,
+      ownerK,
+      keptI,
+      keptR,
+      keptD,
+      keptK,
+      extraI,
+      extraR,
+      extraD,
+      extraK,
+      ...markers,
+    ])
+      if (id) ids.add(id)
+    for (const owner of [ownerI, ownerR, ownerD, ownerK]) {
+      if (!owner) continue
+      for (const s of await findStores(`global_store_${owner}`).catch(() => [])) ids.add(s.id)
+    }
+    for (const id of ids) {
+      await firestore()
+        .collection('items')
+        .doc(id)
+        .delete()
+        .catch(() => {
+          cleanupErrors++
+        })
+    }
+    for (const instId of [instHintI, instRecentR, instMidD]) {
+      await firestore()
+        .collection('instances')
+        .doc(instId)
         .delete()
         .catch(() => {
           cleanupErrors++

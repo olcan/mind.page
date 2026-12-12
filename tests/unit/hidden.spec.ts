@@ -400,14 +400,26 @@ test('invalidateAdopters finds adopters that are absent from byId as targets', a
 // rows and excludes admitted ids (pinned in hidden_scan.spec.ts) -- that is why no unreadable
 // row can reach this projection
 import {
+  ALIVE_MARGIN,
+  GC_DUPLICATE_CONFIRM_NOTICE,
+  LIVE,
   OWED_STORE_CLEANUPS_KEY,
+  START_MARGIN,
   addOwedStoreCleanup,
   formatGcEmptyAlert,
   formatGcPreview,
   formatGcSummary,
+  formatLocalHourMinute,
+  formatLocalMinute,
+  retryAfterMinute,
   gcCandidates,
   gcDuplicates,
+  gcEvaluateDuplicatesLocal,
+  gcExtraDeleteDecision,
   gcIntersect,
+  gcIntersectDuplicates,
+  gcResolveDuplicateWindows,
+  hasUnsafeInteger,
   owedCleanupVerdict,
   owedStoreCleanupsForUser,
   parseOwedStoreCleanups,
@@ -416,6 +428,14 @@ import {
   sameHiddenContent,
   updateOwedStoreCleanups,
   type GcDuplicate,
+  type GcDuplicateTarget,
+  type GcExtraDecision,
+  type GcExtraDoc,
+  type GcInstance,
+  type GcKeptDuplicate,
+  type GcLocalHolder,
+  type GcScanRow,
+  type GcWindow,
   type OwedCleanupOutcome,
   type OwedCleanupStorage,
   type OwedCleanupVerdict,
@@ -508,7 +528,7 @@ test('gc texts: exact master strings when there are no duplicates, and duplicate
     { id: 'd2', name: 'focus', smallestId: 'd1', identical: false },
   ]
   // with NO duplicates, every text is character-for-character identical to master d1e7ecf
-  expect(formatGcPreview(orphans, [])).toBe(
+  expect(formatGcPreview(orphans, {})).toBe(
     'Permanently delete 2 orphaned hidden store record(s)?\n\n`global_store_gone1` (o1)  \n`global_store_gone2` (o2)'
   )
   expect(formatGcEmptyAlert('/_gc', [])).toBe('/_gc: no orphaned hidden store records found')
@@ -519,7 +539,7 @@ test('gc texts: exact master strings when there are no duplicates, and duplicate
     formatGcSummary('/_gc', { deleted: 1, previewed: 2, skipped: 1, duplicates: 0, failed: ['n (id): boom'] })
   ).toBe('/_gc: deleted 1 of 2 previewed, skipped 1 revalidated, FAILED 1: n (id): boom')
   // with duplicates, all three texts name/count them without claiming any record is "in use"
-  const previewWithDups = formatGcPreview([orphans[0]], dups)
+  const previewWithDups = formatGcPreview([orphans[0]], { left: dups })
   expect(previewWithDups).toBe(
     'Permanently delete 1 orphaned hidden store record(s)?\n\n' +
       '`global_store_gone1` (o1)\n\n' +
@@ -542,6 +562,908 @@ test('gc texts: exact master strings when there are no duplicates, and duplicate
   expect(
     formatGcSummary('/_gc', { deleted: 1, previewed: 2, skipped: 1, duplicates: 2, failed: ['n (id): err'] })
   ).toBe('/_gc: deleted 1 of 2 previewed, skipped 1 revalidated, left 2 duplicate(s) alone, FAILED 1: n (id): err')
+})
+
+test('gc duplicate local evaluation (point 1): each reason, unsafe integers, write time, group rules, and local holders', () => {
+  const row = (id: string, name: string, item: unknown, time?: unknown): GcScanRow => ({
+    id,
+    name,
+    wrapper: { id, name, item },
+    ...(time !== undefined ? { time } : {}),
+  })
+  // unsafe-integer boundary helper
+  expect(hasUnsafeInteger({ a: Number.MAX_SAFE_INTEGER, b: -Number.MAX_SAFE_INTEGER, c: 1.5, d: [0, '9007199254740992'] })).toBe(false)
+  expect(hasUnsafeInteger({ a: 9007199254740992 })).toBe(true)
+  expect(hasUnsafeInteger({ nested: [{ n: -9007199254740992 }] })).toBe(true)
+  expect(hasUnsafeInteger({ big: 1e20 })).toBe(true)
+
+  const T1 = 1_700_000_000_000
+  const T2 = 1_700_000_100_000
+
+  // each Point 1 reason on its own group + eligible safe-integer/float pair + no-holder ownerless pair
+  const rows: GcScanRow[] = [
+    // differing pair
+    row('d1', 'global_store_diff', { v: 1 }, T1),
+    row('d2', 'global_store_diff', { v: 2 }, T2),
+    // identical pair with an unsafe integer (2^53)
+    row('u1', 'global_store_unsafe', { v: 9007199254740992 }, T1),
+    row('u2', 'global_store_unsafe', { v: 9007199254740992 }, T2),
+    // kept copy WITHOUT a write time changes nothing: larger-id copy still passes with its own time
+    row('m1', 'global_store_kept_notime', { v: 1 }),
+    row('m2', 'global_store_kept_notime', { v: 1 }, T2),
+    // non-finite write time on the larger-id copy itself -> no-write-time
+    row('n1', 'global_store_notime_row', { v: 1 }, T1),
+    row('n2', 'global_store_notime_row', { v: 1 }, Number.NaN),
+    // 3-record group: one identical row has time, another identical row lacks time, kept copy has a later time
+    row('g1', 'global_store_tri_time', { v: 1 }, T2 + 9_999_999),
+    row('g2', 'global_store_tri_time', { v: 1 }, T2),
+    row('g3', 'global_store_tri_time', { v: 1 }),
+    // eligible pair held by smallest id with a LATER time on the kept copy (safe boundary int + float allowed)
+    row('ok1', 'global_store_ok', { safe: Number.MAX_SAFE_INTEGER, frac: 1.5 }, T2 + 5_000_000),
+    row('ok2', 'global_store_ok', { frac: 1.5, safe: Number.MAX_SAFE_INTEGER }, T2),
+    // eligible pair with NO holder (ownerless startup case)
+    row('o1', 'global_store_ownerless', { v: 1 }, T1 - 5000),
+    row('o2', 'global_store_ownerless', { v: 1 }, T1),
+  ]
+  const holders = new Map<string, GcLocalHolder>([
+    ['global_store_ok', { id: 'ok1', pending_create: false, adopt_id: null }],
+  ])
+  const plan = gcEvaluateDuplicatesLocal(rows, name => holders.get(name))
+  expect(plan.pending).toEqual([
+    { id: 'm2', name: 'global_store_kept_notime', smallestId: 'm1', time: T2, startBound: null },
+    { id: 'g2', name: 'global_store_tri_time', smallestId: 'g1', time: T2, startBound: T2 + 9_999_999 },
+    { id: 'ok2', name: 'global_store_ok', smallestId: 'ok1', time: T2, startBound: T2 + 5_000_000 },
+    { id: 'o2', name: 'global_store_ownerless', smallestId: 'o1', time: T1, startBound: T1 },
+  ])
+  expect(plan.minTime).toBe(T1)
+  expect(plan.kept).toEqual([
+    { id: 'd2', name: 'global_store_diff', smallestId: 'd1', identical: false, reason: { kind: 'differs' } },
+    {
+      id: 'u2',
+      name: 'global_store_unsafe',
+      smallestId: 'u1',
+      identical: true,
+      reason: { kind: 'unsafe-integer' },
+    },
+    {
+      id: 'n2',
+      name: 'global_store_notime_row',
+      smallestId: 'n1',
+      identical: true,
+      reason: { kind: 'no-write-time' },
+    },
+    {
+      id: 'g3',
+      name: 'global_store_tri_time',
+      smallestId: 'g1',
+      identical: true,
+      reason: { kind: 'no-write-time' },
+    },
+  ])
+
+  // local-holder conflict rules on two-record and three-record groups
+  const pair = [row('a1', 'global_store_x', { v: 1 }, T1), row('b2', 'global_store_x', { v: 1 }, T2)]
+  expect(gcEvaluateDuplicatesLocal(pair, () => undefined).pending, 'no holder is no conflict').toHaveLength(1)
+  expect(gcEvaluateDuplicatesLocal(pair, () => ({ id: 'a1' })).pending, 'settled smallest id is no conflict').toHaveLength(1)
+  for (const [label, holder] of [
+    ['holder uses larger id', { id: 'b2' }],
+    ['holder is pending_create (even with smallest id)', { id: 'a1', pending_create: true }],
+    ['holder has adopt_id (even with smallest id)', { id: 'a1', adopt_id: 'b2' }],
+  ] as [string, GcLocalHolder][]) {
+    const res = gcEvaluateDuplicatesLocal(pair, () => holder)
+    expect(res.pending, label).toEqual([])
+    expect(res.minTime, label).toBeNull()
+    expect(res.kept, label).toEqual([
+      { id: 'b2', name: 'global_store_x', smallestId: 'a1', identical: true, reason: { kind: 'local-holder' } },
+    ])
+  }
+
+  // 3-record group: two identical copies, window holds b2 -> WHOLE group kept
+  const triSame = [
+    row('a1', 'global_store_tri', { v: 1 }, T1),
+    row('b2', 'global_store_tri', { v: 1 }, T1 + 1000),
+    row('c3', 'global_store_tri', { v: 1 }, T2),
+  ]
+  const triSameConflict = gcEvaluateDuplicatesLocal(triSame, () => ({ id: 'b2' }))
+  expect(triSameConflict.pending).toEqual([])
+  expect(triSameConflict.kept).toEqual([
+    { id: 'b2', name: 'global_store_tri', smallestId: 'a1', identical: true, reason: { kind: 'local-holder' } },
+    { id: 'c3', name: 'global_store_tri', smallestId: 'a1', identical: true, reason: { kind: 'local-holder' } },
+  ])
+
+  // 3-record group: b2 identical, c3 differs, window holds c3 -> b2 kept (local-holder), c3 named differs
+  const triMixed = [
+    row('a1', 'global_store_mix', { v: 1 }, T1),
+    row('b2', 'global_store_mix', { v: 1 }, T1 + 1000),
+    row('c3', 'global_store_mix', { v: 2 }, T2),
+  ]
+  const triMixConflict = gcEvaluateDuplicatesLocal(triMixed, () => ({ id: 'c3' }))
+  expect(triMixConflict.pending).toEqual([])
+  expect(triMixConflict.kept).toEqual([
+    { id: 'b2', name: 'global_store_mix', smallestId: 'a1', identical: true, reason: { kind: 'local-holder' } },
+    { id: 'c3', name: 'global_store_mix', smallestId: 'a1', identical: false, reason: { kind: 'differs' } },
+  ])
+  // with settled smallest holder a1: b2 becomes pending using its OWN time (T1+1000, not c3's T2), c3 differs
+  const triMixOk = gcEvaluateDuplicatesLocal(triMixed, () => ({ id: 'a1' }))
+  expect(triMixOk.pending).toEqual([{ id: 'b2', name: 'global_store_mix', smallestId: 'a1', time: T1 + 1000, startBound: T1 + 1000 }])
+  expect(triMixOk.kept).toEqual([
+    { id: 'c3', name: 'global_store_mix', smallestId: 'a1', identical: false, reason: { kind: 'differs' } },
+  ])
+})
+
+test('gc duplicate window resolution (point 2): boundaries of START_MARGIN, ALIVE_MARGIN and LIVE, self exclusion, missing init_time, failed read, and multiple groups', () => {
+  expect(START_MARGIN).toBe(10 * 60 * 1000)
+  expect(ALIVE_MARGIN).toBe(5 * 60 * 1000)
+  expect(LIVE).toBe(5 * 60 * 1000)
+
+  const NOW = 1_700_100_000_000
+  const PAIR = NOW - 60 * 60 * 1000 // 1 hour ago
+  const makePairPlan = (pairTime = PAIR, name = 'global_store_x') =>
+    gcEvaluateDuplicatesLocal([
+      { id: 'a1', name, wrapper: { id: 'a1', name, item: { v: 1 } }, time: pairTime - 1000 },
+      { id: 'b2', name, wrapper: { id: 'b2', name, item: { v: 1 } }, time: pairTime },
+    ])
+
+  // START_MARGIN boundaries (with update_time well inside relevant + closed)
+  const startIn: GcInstance = {
+    id: 'u-start-in',
+    init_time: PAIR + START_MARGIN,
+    update_time: PAIR + START_MARGIN + 1000,
+    device_name: 'start-in',
+  }
+  const startOut: GcInstance = {
+    id: 'u-start-out',
+    init_time: PAIR + START_MARGIN + 1,
+    update_time: PAIR + START_MARGIN + 1000,
+    device_name: 'start-out',
+  }
+  expect(
+    gcResolveDuplicateWindows(makePairPlan(), { ok: true, instances: [startIn, startOut] }, { now: NOW }).targets[0]
+      .hintWindows.map(w => w.id),
+    'init_time <= max(row.time, kept.time) + START_MARGIN inclusive'
+  ).toEqual(['u-start-in'])
+
+  // ALIVE_MARGIN boundaries (with init_time well before pairTime, older)
+  const aliveIn: GcInstance = {
+    id: 'u-alive-in',
+    init_time: PAIR - 30 * 60 * 1000,
+    update_time: PAIR - ALIVE_MARGIN,
+    device_name: 'alive-in',
+  }
+  const aliveOut: GcInstance = {
+    id: 'u-alive-out',
+    init_time: PAIR - 30 * 60 * 1000,
+    update_time: PAIR - ALIVE_MARGIN - 1,
+    device_name: 'alive-out',
+  }
+  expect(
+    gcResolveDuplicateWindows(makePairPlan(), { ok: true, instances: [aliveIn, aliveOut] }, { now: NOW }).targets[0]
+      .hintWindows.map(w => w.id),
+    'update_time >= row.time - ALIVE_MARGIN inclusive'
+  ).toEqual(['u-alive-in'])
+
+  // LIVE boundaries (relevant window at exact boundary vs 1ms older)
+  const liveRecent: GcInstance = {
+    id: 'u-live-at',
+    init_time: PAIR - 1000,
+    update_time: NOW - LIVE,
+    device_name: 'live-at',
+  }
+  const liveOlder: GcInstance = {
+    id: 'u-live-past',
+    init_time: PAIR - 1000,
+    update_time: NOW - LIVE - 1,
+    device_name: 'live-past',
+  }
+  const resRecent = gcResolveDuplicateWindows(
+    makePairPlan(),
+    { ok: true, instances: [liveRecent, liveOlder] },
+    { now: NOW }
+  )
+  expect(resRecent.targets, 'update_time >= now - LIVE keeps group').toEqual([])
+  expect(resRecent.left).toEqual([
+    {
+      id: 'b2',
+      name: 'global_store_x',
+      smallestId: 'a1',
+      identical: true,
+      reason: {
+        kind: 'seen-recently',
+        windows: [{ id: 'u-live-at', deviceName: 'live-at', initTime: PAIR - 1000, updateTime: NOW - LIVE }],
+      },
+    },
+  ])
+  const resOlder = gcResolveDuplicateWindows(makePairPlan(), { ok: true, instances: [liveOlder] }, { now: NOW })
+  expect(resOlder.left).toEqual([])
+  expect(resOlder.targets[0].hintWindows).toEqual([
+    { id: 'u-live-past', deviceName: 'live-past', initTime: PAIR - 1000, updateTime: NOW - LIVE - 1 },
+  ])
+
+  // this window's own record is left out even when relevant and recent
+  const selfRec: GcInstance = {
+    id: 'u-self',
+    init_time: PAIR - 5000,
+    update_time: NOW,
+    device_name: 'this-mac',
+  }
+  const resSelf = gcResolveDuplicateWindows(
+    makePairPlan(),
+    { ok: true, instances: [selfRec] },
+    { selfInstanceId: 'u-self', now: NOW }
+  )
+  expect(resSelf.left).toEqual([])
+  expect(resSelf.targets).toEqual([{ id: 'b2', name: 'global_store_x', keptId: 'a1', time: PAIR, hintWindows: [] }])
+
+  // record without finite init_time counts as started before (both older hint and seen-recently)
+  const noInitOlder: GcInstance = { id: 'u-noinit-c', update_time: PAIR, device_name: null }
+  const noInitRecent: GcInstance = { id: 'u-noinit-r', init_time: Number.NaN, update_time: NOW, device_name: 'mystery' }
+  expect(
+    gcResolveDuplicateWindows(makePairPlan(), { ok: true, instances: [noInitOlder] }, { now: NOW }).targets[0]
+      .hintWindows
+  ).toEqual([{ id: 'u-noinit-c', deviceName: null, initTime: null, updateTime: PAIR }])
+  expect(
+    gcResolveDuplicateWindows(makePairPlan(), { ok: true, instances: [noInitRecent] }, { now: NOW }).left[0].reason
+  ).toEqual({
+    kind: 'seen-recently',
+    windows: [{ id: 'u-noinit-r', deviceName: 'mystery', initTime: null, updateTime: NOW }],
+  })
+
+  // failed instance read keeps pending groups with instances-unavailable while preserving earlier kept reasons
+  const multiPlan = gcEvaluateDuplicatesLocal([
+    { id: 'a1', name: 'global_store_old', wrapper: { id: 'a1', name: 'global_store_old', item: { v: 1 } }, time: NOW - 6 * 3600_000 },
+    { id: 'a2', name: 'global_store_old', wrapper: { id: 'a2', name: 'global_store_old', item: { v: 1 } }, time: NOW - 6 * 3600_000 },
+    { id: 'd1', name: 'global_store_diff', wrapper: { id: 'd1', name: 'global_store_diff', item: { v: 1 } }, time: NOW - 5 * 3600_000 },
+    { id: 'd2', name: 'global_store_diff', wrapper: { id: 'd2', name: 'global_store_diff', item: { v: 2 } }, time: NOW - 5 * 3600_000 },
+    { id: 'r1', name: 'global_store_new', wrapper: { id: 'r1', name: 'global_store_new', item: { v: 1 } }, time: NOW - 4 * 3600_000 },
+    { id: 'r2', name: 'global_store_new', wrapper: { id: 'r2', name: 'global_store_new', item: { v: 1 } }, time: NOW - 4 * 3600_000 },
+  ])
+  const failedRead = gcResolveDuplicateWindows(multiPlan, { ok: false }, { now: NOW })
+  expect(failedRead.targets).toEqual([])
+  expect(failedRead.left.map(d => `${d.id}:${d.reason.kind}`)).toEqual([
+    'a2:instances-unavailable',
+    'd2:differs',
+    'r2:instances-unavailable',
+  ])
+
+  // several groups with different times: each judged against its own bounds
+  const instOldHint: GcInstance = {
+    id: 'u-old-hint',
+    init_time: NOW - 6 * 3600_000 - 20 * 60_000,
+    update_time: NOW - 6 * 3600_000 + 2 * 60_000,
+    device_name: 'old-laptop',
+  }
+  const instNewRecent: GcInstance = {
+    id: 'u-new-recent',
+    init_time: NOW - 4 * 3600_000 - 20 * 60_000,
+    update_time: NOW - 10_000,
+    device_name: 'new-desktop',
+  }
+  const multiRes = gcResolveDuplicateWindows(
+    multiPlan,
+    { ok: true, instances: [instOldHint, instNewRecent] },
+    { now: NOW }
+  )
+  expect(multiRes.targets).toEqual([
+    {
+      id: 'a2',
+      name: 'global_store_old',
+      keptId: 'a1',
+      time: NOW - 6 * 3600_000,
+      hintWindows: [
+        {
+          id: 'u-old-hint',
+          deviceName: 'old-laptop',
+          initTime: instOldHint.init_time as number,
+          updateTime: instOldHint.update_time as number,
+        },
+      ],
+    },
+  ])
+  expect(multiRes.left.map(d => `${d.id}:${d.reason.kind}`)).toEqual(['d2:differs', 'r2:seen-recently'])
+
+  // second order (review 0 blocking 1): Z was built offline 20m ago while kept A was written now;
+  // window P started 1m ago (after Z.time + START_MARGIN, before A.time) and beats now -> kept!
+  // AND a later kept.time only widens the upper bound (never drops an older hint window at Z.time)
+  const secondOrderPlan = gcEvaluateDuplicatesLocal([
+    { id: 'A', name: 'global_store_order2', wrapper: { id: 'A', name: 'global_store_order2', item: { x: 1 } }, time: NOW },
+    { id: 'Z', name: 'global_store_order2', wrapper: { id: 'Z', name: 'global_store_order2', item: { x: 1 } }, time: NOW - 20 * 60_000 },
+  ])
+  const pSecondOrder: GcInstance = {
+    id: 'u-p-order2',
+    init_time: NOW - 60_000,
+    update_time: NOW,
+    device_name: 'p-online',
+  }
+  const xOldHint: GcInstance = {
+    id: 'u-x-old',
+    init_time: NOW - 25 * 60_000,
+    update_time: NOW - 19 * 60_000,
+    device_name: 'x-offline',
+  }
+  const order2Running = gcResolveDuplicateWindows(
+    secondOrderPlan,
+    { ok: true, instances: [xOldHint, pSecondOrder] },
+    { now: NOW }
+  )
+  expect(order2Running.targets, 'second-order window P keeps Z while beating').toEqual([])
+  expect(order2Running.left[0].reason).toEqual({
+    kind: 'seen-recently',
+    windows: [{ id: 'u-p-order2', deviceName: 'p-online', initTime: NOW - 60_000, updateTime: NOW }],
+  })
+  // when P is not present, xOldHint is STILL included (later kept.time did NOT move the lower bound)
+  const order2Hint = gcResolveDuplicateWindows(
+    secondOrderPlan,
+    { ok: true, instances: [xOldHint] },
+    { now: NOW }
+  )
+  expect(order2Hint.targets.map(t => t.hintWindows.map(w => w.id))).toEqual([['u-x-old']])
+
+  // kept copy WITHOUT a finite time gives NO upper bound on init_time (every other window with
+  // update_time >= row.time - ALIVE_MARGIN passes, both recent and older)
+  const keptMissingPlan = gcEvaluateDuplicatesLocal([
+    { id: 'km1', name: 'global_store_kept_missing', wrapper: { id: 'km1', name: 'global_store_kept_missing', item: { v: 1 } } },
+    { id: 'km2', name: 'global_store_kept_missing', wrapper: { id: 'km2', name: 'global_store_kept_missing', item: { v: 1 } }, time: PAIR },
+  ])
+  const winLateRecent: GcInstance = {
+    id: 'u-late-recent',
+    init_time: NOW - 2 * 60_000,
+    update_time: NOW - 1000,
+    device_name: 'late-live',
+  }
+  const winLateOlder: GcInstance = {
+    id: 'u-late-older',
+    init_time: PAIR + START_MARGIN + 60_000,
+    update_time: PAIR + START_MARGIN + 120_000,
+    device_name: 'late-older',
+  }
+  expect(
+    gcResolveDuplicateWindows(keptMissingPlan, { ok: true, instances: [winLateRecent] }, { now: NOW }).left[0].reason.kind,
+    'kept without time has no upper bound: late recent window keeps group'
+  ).toBe('seen-recently')
+  expect(
+    gcResolveDuplicateWindows(keptMissingPlan, { ok: true, instances: [winLateOlder] }, { now: NOW }).targets[0]
+      .hintWindows.map(w => w.id),
+    'kept without time has no upper bound: late older window appears in hint list'
+  ).toEqual(['u-late-older'])
+
+  // post-instance-read local-holder recheck (hardening): a holder that became conflicting during
+  // the instance read moves the group out of targets into left with reason 'local-holder'
+  const recheckRes = gcResolveDuplicateWindows(
+    makePairPlan(),
+    { ok: true, instances: [] },
+    { now: NOW, holderFor: () => ({ id: 'b2' }) }
+  )
+  expect(recheckRes.targets).toEqual([])
+  expect(recheckRes.left).toEqual([
+    { id: 'b2', name: 'global_store_x', smallestId: 'a1', identical: true, reason: { kind: 'local-holder' } },
+  ])
+
+  // group of three whose two larger rows have DIFFERENT times (t2 at -6h, t3 at -4h, kept at -6h):
+  // a window relevant to ONLY one of them still keeps BOTH (if recent) or is listed for BOTH (if older)
+  const T_OLD = NOW - 6 * 3600_000
+  const T_NEW = NOW - 4 * 3600_000
+  const triDiffTimesPlan = gcEvaluateDuplicatesLocal([
+    { id: 't1', name: 'global_store_tri_times', wrapper: { id: 't1', name: 'global_store_tri_times', item: { v: 1 } }, time: T_OLD },
+    { id: 't2', name: 'global_store_tri_times', wrapper: { id: 't2', name: 'global_store_tri_times', item: { v: 1 } }, time: T_OLD },
+    { id: 't3', name: 'global_store_tri_times', wrapper: { id: 't3', name: 'global_store_tri_times', item: { v: 1 } }, time: T_NEW },
+  ])
+  expect(triDiffTimesPlan.minTime).toBe(T_OLD)
+  const hintOldOnly: GcInstance = {
+    id: 'u-tri-old-hint',
+    init_time: T_OLD - 15 * 60_000,
+    update_time: T_OLD + 60_000,
+    device_name: 'tri-old',
+  }
+  const hintNewOnly: GcInstance = {
+    id: 'u-tri-new-hint',
+    init_time: T_NEW - 15 * 60_000,
+    update_time: T_NEW + 60_000,
+    device_name: 'tri-new',
+  }
+  const recentNewOnly: GcInstance = {
+    id: 'u-tri-new-recent',
+    init_time: T_NEW - 15 * 60_000,
+    update_time: NOW - 5000,
+    device_name: 'tri-recent',
+  }
+  // recent window relevant ONLY to t3 keeps BOTH t2 and t3
+  const triRecentRes = gcResolveDuplicateWindows(
+    triDiffTimesPlan,
+    { ok: true, instances: [hintOldOnly, recentNewOnly] },
+    { now: NOW }
+  )
+  expect(triRecentRes.targets, 'recent window on t3 keeps both t2 and t3').toEqual([])
+  expect(triRecentRes.left.map(d => d.id)).toEqual(['t2', 't3'])
+  expect(triRecentRes.left.map(d => d.reason)).toEqual([
+    {
+      kind: 'seen-recently',
+      windows: [
+        {
+          id: 'u-tri-new-recent',
+          deviceName: 'tri-recent',
+          initTime: recentNewOnly.init_time as number,
+          updateTime: recentNewOnly.update_time as number,
+        },
+      ],
+    },
+    {
+      kind: 'seen-recently',
+      windows: [
+        {
+          id: 'u-tri-new-recent',
+          deviceName: 'tri-recent',
+          initTime: recentNewOnly.init_time as number,
+          updateTime: recentNewOnly.update_time as number,
+        },
+      ],
+    },
+  ])
+  // older hint window relevant ONLY to t2 is listed for BOTH t2 and t3
+  const triHintOneRes = gcResolveDuplicateWindows(
+    triDiffTimesPlan,
+    { ok: true, instances: [hintOldOnly] },
+    { now: NOW }
+  )
+  expect(triHintOneRes.left).toEqual([])
+  expect(triHintOneRes.targets.map(t => ({ id: t.id, hints: t.hintWindows.map(w => w.id) }))).toEqual([
+    { id: 't2', hints: ['u-tri-old-hint'] },
+    { id: 't3', hints: ['u-tri-old-hint'] },
+  ])
+  // older hint windows relevant to t2 only and t3 only form the union for BOTH
+  const triHintUnionRes = gcResolveDuplicateWindows(
+    triDiffTimesPlan,
+    { ok: true, instances: [hintOldOnly, hintNewOnly] },
+    { now: NOW }
+  )
+  expect(triHintUnionRes.targets.map(t => ({ id: t.id, hints: t.hintWindows.map(w => w.id) }))).toEqual([
+    { id: 't2', hints: ['u-tri-new-hint', 'u-tri-old-hint'] },
+    { id: 't3', hints: ['u-tri-new-hint', 'u-tri-old-hint'] },
+  ])
+})
+
+test('gc duplicate window limit (first order): a record whose last beat is older than ALIVE_MARGIN before the copy time is not seen', () => {
+  // stated limit of the window net (review 0 blocking 1, first order): a focused window whose
+  // previous heartbeat landed while offline at -7m and then reconnected and wrote Z at 0m before
+  // its next heartbeat is omitted by `update_time >= row.time - ALIVE_MARGIN`
+  const NOW = 1_700_100_000_000
+  const plan = gcEvaluateDuplicatesLocal([
+    { id: 'A', name: 'global_store_lim', wrapper: { id: 'A', name: 'global_store_lim', item: { x: 1 } }, time: NOW - 6000 },
+    { id: 'Z', name: 'global_store_lim', wrapper: { id: 'Z', name: 'global_store_lim', item: { x: 1 } }, time: NOW - 5000 },
+  ])
+  const staleBeatP: GcInstance = {
+    id: 'u-p-stale-beat',
+    init_time: NOW - 30 * 60_000,
+    update_time: NOW - 5000 - ALIVE_MARGIN - 2 * 60_000, // 7 minutes before Z.time
+    device_name: 'p-reconnected',
+  }
+  const res = gcResolveDuplicateWindows(plan, { ok: true, instances: [staleBeatP] }, { now: NOW })
+  expect(res.left).toEqual([])
+  expect(res.targets).toEqual([
+    { id: 'Z', name: 'global_store_lim', keptId: 'A', time: NOW - 5000, hintWindows: [] },
+  ])
+})
+
+test('gc duplicate texts (point 4): preview blocks, hint list, safety-net notice, literal device labels, retry-after rounding, empty alert, summary and exact no-duplicate strings', () => {
+  const orphan = { id: 'o1', name: 'global_store_gone' }
+  const tStart = new Date(2026, 11, 12, 6, 5).getTime()
+  const tSeen = new Date(2026, 11, 12, 6, 35).getTime()
+  const tRunStart = new Date(2026, 11, 12, 7, 10).getTime()
+  const tRunSeenExact = new Date(2026, 11, 12, 8, 55, 0, 0).getTime() // +5m = 09:00:00.000 -> strictly after = 09:01
+  const tRunSeenMid = new Date(2026, 11, 12, 8, 54, 30, 0).getTime() // +5m = 08:59:30.000 -> strictly after = 09:00
+  const tRunSeenEnd = new Date(2026, 11, 12, 8, 54, 59, 999).getTime() // +5m = 08:59:59.999 -> strictly after = 09:00
+  expect(formatLocalMinute(tStart)).toBe('2026-12-12 06:05')
+  expect(formatLocalMinute(null)).toBe('unknown')
+  expect(formatLocalHourMinute(tRunSeenExact)).toBe('08:55')
+  expect(
+    retryAfterMinute([{ id: 'w', deviceName: null, initTime: null, updateTime: tRunSeenExact }]),
+    'exact minute cutoff rounds up to next whole minute because equality still blocks'
+  ).toBe('09:01')
+  expect(
+    retryAfterMinute([{ id: 'w', deviceName: null, initTime: null, updateTime: tRunSeenMid }]),
+    'mid-minute cutoff rounds up past cutoff minute'
+  ).toBe('09:00')
+  expect(
+    retryAfterMinute([{ id: 'w', deviceName: null, initTime: null, updateTime: tRunSeenEnd }]),
+    'end-of-minute cutoff rounds up past cutoff minute'
+  ).toBe('09:00')
+
+  const winNamed: GcWindow = { id: 'w1', deviceName: 'gen14', initTime: tStart, updateTime: tSeen }
+  const winUnnamed: GcWindow = { id: 'w2', deviceName: null, initTime: null, updateTime: tSeen - 60_000 }
+  const winRecent: GcWindow = { id: 'w3', deviceName: 'workMac', initTime: tRunStart, updateTime: tRunSeenExact }
+  const winPunct: GcWindow = {
+    id: 'w4',
+    deviceName: '<laptop> *a* `b` [c]',
+    initTime: tStart,
+    updateTime: tSeen,
+  }
+
+  // with NO duplicates at all, exact master strings hold via object form too
+  expect(formatGcPreview([orphan], { targets: [], left: [] })).toBe(
+    'Permanently delete 1 orphaned hidden store record(s)?\n\n`global_store_gone` (o1)'
+  )
+  expect(formatGcEmptyAlert('/_gc', [])).toBe('/_gc: no orphaned hidden store records found')
+  expect(formatGcSummary('/_gc', { deleted: 1, previewed: 1, skipped: 0, duplicates: 0, failed: [] })).toBe(
+    '/_gc: deleted 1 of 1 previewed'
+  )
+
+  // targets ONLY, no hint windows, no left: standing preparation paragraph STILL appears
+  const targetBare: GcDuplicateTarget = { id: 'x2', name: 'global_store_x', keptId: 'x1', time: tSeen, hintWindows: [] }
+  expect(formatGcPreview([], { targets: [targetBare], left: [] })).toBe(
+    'Permanently delete 1 identical duplicate hidden record(s)? The smallest id of each name is kept.\n\n' +
+      '`global_store_x` (x2, keeping x1)\n\n' +
+      GC_DUPLICATE_CONFIRM_NOTICE
+  )
+
+  // targets ONLY with hint windows (deduplicating a window shared across two targets, no "Your Delete says")
+  const targetA: GcDuplicateTarget = {
+    id: 'a2',
+    name: 'global_store_a',
+    keptId: 'a1',
+    time: tSeen,
+    hintWindows: [winNamed, winUnnamed],
+  }
+  const targetB: GcDuplicateTarget = {
+    id: 'b2',
+    name: 'global_store_b',
+    keptId: 'b1',
+    time: tSeen,
+    hintWindows: [winNamed],
+  }
+  const targetsWithHints = formatGcPreview([], { targets: [targetA, targetB], left: [] })
+  expect(targetsWithHints).toBe(
+    'Permanently delete 2 identical duplicate hidden record(s)? The smallest id of each name is kept.\n\n' +
+      '`global_store_a` (a2, keeping a1)  \n' +
+      '`global_store_b` (b2, keeping b1)\n\n' +
+      'Older window records to check for unsent changes:  \n' +
+      'gen14 (started 2026-12-12 06:05, last seen 2026-12-12 06:35)  \n' +
+      'unnamed device (started unknown, last seen 2026-12-12 06:34)\n\n' +
+      GC_DUPLICATE_CONFIRM_NOTICE
+  )
+  expect(targetsWithHints).not.toContain('Your Delete says')
+
+  // orphans + targets + hint window + all six left-alone reasons
+  const allLeft: GcKeptDuplicate[] = [
+    { id: 'd2', name: 'global_store_d', smallestId: 'd1', identical: false, reason: { kind: 'differs' } },
+    { id: 'u2', name: 'global_store_u', smallestId: 'u1', identical: true, reason: { kind: 'unsafe-integer' } },
+    { id: 't2', name: 'global_store_t', smallestId: 't1', identical: true, reason: { kind: 'no-write-time' } },
+    { id: 'l2', name: 'global_store_l', smallestId: 'l1', identical: true, reason: { kind: 'local-holder' } },
+    { id: 'e2', name: 'global_store_e', smallestId: 'e1', identical: true, reason: { kind: 'instances-unavailable' } },
+    {
+      id: 'r2',
+      name: 'global_store_r',
+      smallestId: 'r1',
+      identical: true,
+      reason: { kind: 'seen-recently', windows: [winRecent] },
+    },
+  ]
+  const combined = formatGcPreview([orphan], { targets: [targetB], left: allLeft })
+  expect(combined).toBe(
+    'Permanently delete 1 orphaned hidden store record(s)?\n\n' +
+      '`global_store_gone` (o1)\n\n' +
+      'Also delete 1 identical duplicate hidden record(s) (the smallest id of each name is kept):  \n' +
+      '`global_store_b` (b2, keeping b1)\n\n' +
+      'Older window records to check for unsent changes:  \n' +
+      'gen14 (started 2026-12-12 06:05, last seen 2026-12-12 06:35)\n\n' +
+      GC_DUPLICATE_CONFIRM_NOTICE +
+      '\n\n' +
+      'Not deleted: 6 duplicate hidden record(s):  \n' +
+      '`global_store_d` (d2, smallest id: d1, differs)  \n' +
+      '`global_store_u` (u2, smallest id: u1, identical; a number beyond 2^53)  \n' +
+      '`global_store_t` (t2, smallest id: t1, identical; no write time)  \n' +
+      '`global_store_l` (l2, smallest id: l1, identical; this window uses another copy)  \n' +
+      '`global_store_e` (e2, smallest id: e1, identical; the instance records could not be read)  \n' +
+      '`global_store_r` (r2, smallest id: r1, identical; seen in the last 5 minutes: workMac (started 2026-12-12 07:10, last seen 2026-12-12 08:55): if open, reload; then run /_gc again after 09:01)'
+  )
+  expect(combined).not.toContain('in use')
+
+  // empty alert stays plain text with all six reasons
+  expect(formatGcEmptyAlert('/_gc', allLeft)).toBe(
+    '/_gc: no eligible orphaned hidden store records found; not deleted: 6 duplicate hidden record(s):\n' +
+      '`global_store_d` (d2, smallest id: d1, differs)\n' +
+      '`global_store_u` (u2, smallest id: u1, identical; a number beyond 2^53)\n' +
+      '`global_store_t` (t2, smallest id: t1, identical; no write time)\n' +
+      '`global_store_l` (l2, smallest id: l1, identical; this window uses another copy)\n' +
+      '`global_store_e` (e2, smallest id: e1, identical; the instance records could not be read)\n' +
+      '`global_store_r` (r2, smallest id: r1, identical; seen in the last 5 minutes: workMac (started 2026-12-12 07:10, last seen 2026-12-12 08:55): if open, reload; then run /_gc again after 09:01)'
+  )
+
+  // device labels with Markdown/HTML punctuation are escaped literally in modal preview, plain in returned alert
+  const targetPunct: GcDuplicateTarget = {
+    id: 'p2',
+    name: 'global_store_p',
+    keptId: 'p1',
+    time: tSeen,
+    hintWindows: [winPunct],
+  }
+  const leftPunct: GcKeptDuplicate = {
+    id: 'q2',
+    name: 'global_store_q',
+    smallestId: 'q1',
+    identical: true,
+    reason: { kind: 'seen-recently', windows: [{ ...winPunct, updateTime: tRunSeenMid }] },
+  }
+  const modalPunct = formatGcPreview([], { targets: [targetPunct], left: [leftPunct] })
+  expect(modalPunct, 'modal preview encodes HTML/Markdown punctuation via character refs').toContain(
+    '&#60;laptop&#62; &#42;a&#42; &#96;b&#96; &#91;c&#93; (started 2026-12-12 06:05, last seen 2026-12-12 06:35)'
+  )
+  expect(modalPunct, 'modal Not deleted also encodes device label literally').toContain(
+    'seen in the last 5 minutes: &#60;laptop&#62; &#42;a&#42; &#96;b&#96; &#91;c&#93; (started 2026-12-12 06:05, last seen 2026-12-12 08:54): if open, reload; then run /_gc again after 09:00'
+  )
+  expect(modalPunct).not.toContain('<laptop>')
+  const alertPunct = formatGcEmptyAlert('/_gc', [leftPunct])
+  expect(alertPunct, 'returned alert stays plain text without character refs').toContain(
+    'seen in the last 5 minutes: <laptop> *a* `b` [c] (started 2026-12-12 06:05, last seen 2026-12-12 08:54): if open, reload; then run /_gc again after 09:00'
+  )
+  expect(alertPunct).not.toContain('&#60;')
+
+  // >3 recent windows caps inline listing at 3 plus "and N more", using newest updateTime for retry time
+  const fiveRecent: GcWindow[] = [1, 2, 3, 4, 5].map(i => ({
+    id: `r${i}`,
+    deviceName: `dev${i}`,
+    initTime: tRunStart,
+    updateTime: tRunSeenExact - i * 1000, // newest is 08:54:59 -> +5m = 08:59:59 -> strictly after = 09:00
+  }))
+  expect(
+    formatGcEmptyAlert('/_gc', [
+      {
+        id: 'm2',
+        name: 'global_store_m',
+        smallestId: 'm1',
+        identical: true,
+        reason: { kind: 'seen-recently', windows: fiveRecent },
+      },
+    ])
+  ).toBe(
+    '/_gc: no eligible orphaned hidden store records found; not deleted: 1 duplicate hidden record(s):\n' +
+      '`global_store_m` (m2, smallest id: m1, identical; seen in the last 5 minutes: ' +
+      'dev1 (started 2026-12-12 07:10, last seen 2026-12-12 08:54), ' +
+      'dev2 (started 2026-12-12 07:10, last seen 2026-12-12 08:54), ' +
+      'dev3 (started 2026-12-12 07:10, last seen 2026-12-12 08:54) ' +
+      'and 2 more: if open, reload; then run /_gc again after 09:00)'
+  )
+})
+
+test('gc duplicate intersection (point 5): id, name, keptId and hint-window coverage', () => {
+  const w1: GcWindow = { id: 'w1', deviceName: 'laptop', initTime: 1000, updateTime: 2000 }
+  const w2: GcWindow = { id: 'w2', deviceName: 'phone', initTime: 1100, updateTime: 2100 }
+  const w3: GcWindow = { id: 'w3', deviceName: 'tablet', initTime: 1200, updateTime: 2200 }
+  const base: GcDuplicateTarget = { id: 'b2', name: 'global_store_x', keptId: 'a1', time: 1500, hintWindows: [w1, w2] }
+  const other: GcDuplicateTarget = { id: 'y2', name: 'global_store_y', keptId: 'y1', time: 1600, hintWindows: [w3] }
+  const noWin: GcDuplicateTarget = { id: 'z2', name: 'global_store_z', keptId: 'z1', time: 1700, hintWindows: [] }
+  const preview = [base, other, noWin]
+  const execution: GcDuplicateTarget[] = [
+    { ...base, id: 'b3' }, // id changed: miss
+    { ...base, name: 'global_store_other' }, // name changed: miss
+    { ...base, keptId: 'a0' }, // keptId changed: miss
+    { id: 'n2', name: 'global_store_new', keptId: 'n1', time: 1800, hintWindows: [] }, // newcomer mid-modal: miss
+    { ...base, hintWindows: [w1, w2, w3] }, // hint window w3 listed only for another group, not for base: miss
+    { ...base, hintWindows: [{ ...w1, updateTime: 2500 }] }, // hint window updated since preview: miss
+    { ...noWin, hintWindows: [w1] }, // preview had no hint windows, execution found one: miss
+    { ...base, hintWindows: [w1] }, // strict subset of previewed hint windows: hit
+    { ...other }, // exact match with hint window: hit
+  ]
+  expect(gcIntersectDuplicates(preview, execution)).toEqual([
+    { ...base, hintWindows: [w1] },
+    other,
+  ])
+})
+
+test('gc extra delete decision (point 6): every clause of the two-document transaction', () => {
+  const principal = 'alice'
+  const T = 1_700_000_000_000
+  const baseTarget = { id: 'b2', name: 'global_store_x', keptId: 'a1', time: T }
+  const validTargetDoc: GcExtraDoc = {
+    exists: true,
+    user: principal,
+    time: T,
+    classification: { kind: 'hidden', wrapper: { id: 'b2', name: 'global_store_x', item: { a: 1, b: 2 } } },
+  }
+  const validKeptDoc: GcExtraDoc = {
+    exists: true,
+    user: principal,
+    time: T,
+    classification: { kind: 'hidden', wrapper: { id: 'a1', name: 'global_store_x', item: { b: 2, a: 1 } } },
+  }
+  const changedTargetDoc: GcExtraDoc = {
+    exists: true,
+    user: principal,
+    time: T,
+    classification: { kind: 'hidden', wrapper: { id: 'b2', name: 'global_store_x', item: { a: 9 } } },
+  }
+  const changedKeptDoc: GcExtraDoc = {
+    exists: true,
+    user: principal,
+    time: T,
+    classification: { kind: 'hidden', wrapper: { id: 'a1', name: 'global_store_x', item: { a: 1, b: 9 } } },
+  }
+  const unsafeDoc = (id: string): GcExtraDoc => ({
+    exists: true,
+    user: principal,
+    time: T,
+    classification: { kind: 'hidden', wrapper: { id, name: 'global_store_x', item: { n: 9007199254740992 } } },
+  })
+  const safeBoundaryDoc = (id: string): GcExtraDoc => ({
+    exists: true,
+    user: principal,
+    time: T,
+    classification: {
+      kind: 'hidden',
+      wrapper: { id, name: 'global_store_x', item: { n: Number.MAX_SAFE_INTEGER, f: 1.5 } },
+    },
+  })
+  const cases: [
+    string,
+    GcExtraDoc,
+    GcExtraDoc,
+    { id: string; name: string; keptId: string; time: number },
+    GcExtraDecision,
+  ][] = [
+    ['valid identical extra deletes', validTargetDoc, validKeptDoc, baseTarget, 'delete'],
+    ['safe boundary integer and float delete', safeBoundaryDoc('b2'), safeBoundaryDoc('a1'), baseTarget, 'delete'],
+    ['target missing -> gone', { exists: false }, validKeptDoc, baseTarget, 'gone'],
+    [
+      'target belongs to another user -> revalidated',
+      { ...validTargetDoc, user: 'bob' },
+      validKeptDoc,
+      baseTarget,
+      'revalidated',
+    ],
+    [
+      'target write time changed -> revalidated',
+      { ...validTargetDoc, time: T + 1 },
+      validKeptDoc,
+      baseTarget,
+      'revalidated',
+    ],
+    [
+      'target write time missing -> revalidated',
+      { ...validTargetDoc, time: undefined },
+      validKeptDoc,
+      baseTarget,
+      'revalidated',
+    ],
+    [
+      'target is not hidden -> revalidated',
+      { exists: true, user: principal, time: T, classification: { kind: 'not-hidden' } },
+      validKeptDoc,
+      baseTarget,
+      'revalidated',
+    ],
+    [
+      'target is unclassifiable -> revalidated',
+      { exists: true, user: principal, time: T, classification: { kind: 'indeterminate', reason: 'unparseable' } },
+      validKeptDoc,
+      baseTarget,
+      'revalidated',
+    ],
+    [
+      'target has another name -> revalidated',
+      {
+        exists: true,
+        user: principal,
+        time: T,
+        classification: { kind: 'hidden', wrapper: { id: 'b2', name: 'global_store_other', item: { a: 1, b: 2 } } },
+      },
+      validKeptDoc,
+      baseTarget,
+      'revalidated',
+    ],
+    ['kept missing -> revalidated', validTargetDoc, { exists: false }, baseTarget, 'revalidated'],
+    [
+      'kept belongs to another user -> revalidated',
+      validTargetDoc,
+      { ...validKeptDoc, user: 'bob' },
+      baseTarget,
+      'revalidated',
+    ],
+    [
+      'kept is not hidden -> revalidated',
+      validTargetDoc,
+      { exists: true, user: principal, time: T, classification: { kind: 'not-hidden' } },
+      baseTarget,
+      'revalidated',
+    ],
+    [
+      'kept is unclassifiable -> revalidated',
+      validTargetDoc,
+      { exists: true, user: principal, time: T, classification: { kind: 'indeterminate', reason: 'missing name' } },
+      baseTarget,
+      'revalidated',
+    ],
+    [
+      'kept has another name -> revalidated',
+      validTargetDoc,
+      {
+        exists: true,
+        user: principal,
+        time: T,
+        classification: { kind: 'hidden', wrapper: { id: 'a1', name: 'global_store_other', item: { a: 1, b: 2 } } },
+      },
+      baseTarget,
+      'revalidated',
+    ],
+    [
+      'both target and kept renamed to another name -> revalidated',
+      {
+        exists: true,
+        user: principal,
+        time: T,
+        classification: { kind: 'hidden', wrapper: { id: 'b2', name: 'global_store_other', item: { a: 1, b: 2 } } },
+      },
+      {
+        exists: true,
+        user: principal,
+        time: T,
+        classification: { kind: 'hidden', wrapper: { id: 'a1', name: 'global_store_other', item: { a: 1, b: 2 } } },
+      },
+      baseTarget,
+      'revalidated',
+    ],
+    [
+      'kept id equal to target id -> revalidated',
+      validTargetDoc,
+      validTargetDoc,
+      { id: 'b2', name: 'global_store_x', keptId: 'b2', time: T },
+      'revalidated',
+    ],
+    [
+      'kept id larger than target id by compareIds (aa vs Zb) -> revalidated',
+      {
+        exists: true,
+        user: principal,
+        time: T,
+        classification: { kind: 'hidden', wrapper: { id: 'Zb', name: 'global_store_x', item: { a: 1 } } },
+      },
+      {
+        exists: true,
+        user: principal,
+        time: T,
+        classification: { kind: 'hidden', wrapper: { id: 'aa', name: 'global_store_x', item: { a: 1 } } },
+      },
+      { id: 'Zb', name: 'global_store_x', keptId: 'aa', time: T },
+      'revalidated',
+    ],
+    [
+      'kept id smaller than target id by compareIds (Zb vs aa) -> delete',
+      {
+        exists: true,
+        user: principal,
+        time: T,
+        classification: { kind: 'hidden', wrapper: { id: 'aa', name: 'global_store_x', item: { a: 1 } } },
+      },
+      {
+        exists: true,
+        user: principal,
+        time: T,
+        classification: { kind: 'hidden', wrapper: { id: 'Zb', name: 'global_store_x', item: { a: 1 } } },
+      },
+      { id: 'aa', name: 'global_store_x', keptId: 'Zb', time: T },
+      'delete',
+    ],
+    [
+      'target content diverged from kept -> revalidated',
+      changedTargetDoc,
+      validKeptDoc,
+      baseTarget,
+      'revalidated',
+    ],
+    [
+      'kept content diverged from target -> revalidated',
+      validTargetDoc,
+      changedKeptDoc,
+      baseTarget,
+      'revalidated',
+    ],
+    [
+      'unsafe integer in both parsed values -> revalidated',
+      unsafeDoc('b2'),
+      unsafeDoc('a1'),
+      baseTarget,
+      'revalidated',
+    ],
+  ]
+  for (const [label, targetDoc, keptDoc, target, expected] of cases)
+    expect(gcExtraDeleteDecision(targetDoc, keptDoc, target, principal), label).toBe(expected)
 })
 
 test('owed store cleanup note: damaged values parse to [], never throw, and valid entries deduplicate', () => {

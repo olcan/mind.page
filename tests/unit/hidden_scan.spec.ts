@@ -370,3 +370,47 @@ test('a point answer that says HIDDEN survives a query row classified otherwise'
   const result = await scan
   expect(result.apply.map(r => `${r.id}:${r.name}`)).toEqual(['a:fresh'])
 })
+
+test('scan carries write time from raw rows and replaces it from point reads without leaking stale time', async () => {
+  const allocator = createRecordAllocator({ onBlindError: () => {} })
+  const query = deferred<{ id: string; data: unknown }[]>()
+  const cancellation = deferred<never>()
+  cancellation.promise.catch(() => {})
+  const deps: ScanDeps = {
+    openPrefix: () => allocator.openPrefix(),
+    queryHidden: () => query.promise,
+    publishMembership: () => {},
+    assertLive: () => {},
+    cancellation: cancellation.promise,
+    classify: async id =>
+      id == 'a'
+        ? { kind: 'hidden', wrapper: { id, name: 'n1' }, time: 1111 }
+        : { kind: 'hidden', wrapper: { id, name: 'n2' } },
+    pointRead: async id =>
+      id == 'c'
+        ? { kind: 'hidden', wrapper: { id, name: 'n3' }, time: 3333 }
+        : { kind: 'hidden', wrapper: { id, name: 'n4' } },
+  }
+  const scan = scanHiddenDocuments(deps)
+  const batch = allocator.allocate(
+    [
+      { kind: 'blind', id: 'c' },
+      { kind: 'blind', id: 'd' },
+    ],
+    () => {}
+  )
+  batch.records.forEach(r => r.finish())
+  query.resolve([
+    { id: 'a', data: { time: 999 } },
+    { id: 'b', data: { time: 2222 } },
+    { id: 'c', data: { time: 1000 } },
+    { id: 'd', data: { time: 4444 } },
+  ])
+  const result = await scan
+  expect(result.apply).toEqual([
+    { id: 'a', name: 'n1', wrapper: { id: 'a', name: 'n1' }, time: 1111 },
+    { id: 'b', name: 'n2', wrapper: { id: 'b', name: 'n2' }, time: 2222 },
+    { id: 'c', name: 'n3', wrapper: { id: 'c', name: 'n3' }, time: 3333 },
+    { id: 'd', name: 'n4', wrapper: { id: 'd', name: 'n4' } },
+  ])
+})

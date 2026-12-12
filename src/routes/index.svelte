@@ -7233,12 +7233,31 @@
               // manual, preview-confirmed command, run with other writing sessions quiescent.
               // the reporter's report-only contract is unchanged; this is the explicit
               // maintenance path it reserves.
-              // DUPLICATE HIDDEN RECORDS (§9, 2026-12-11): /_gc names any larger-id duplicates
-              // found in the scan (each with the smallest id of its name and whether parsed
-              // content matches) in the preview and the no-orphan alert, counts them in the
-              // summary (the console object lists them), and deletes NONE of them; removal
-              // stays with the manual console procedure pending an owner decision on the two
-              // cross-window/offline residuals recorded in §9
+              // DUPLICATE HIDDEN RECORDS (§9; the owner answered yes on 2026-12-12 to removal with
+              // the window check as a safety net and their own preparation as the condition): a
+              // duplicated name is still excluded from orphan collection in that run, and differing
+              // copies are named and left alone. an identical larger-id copy is a target only when
+              // neither parsed value holds an unsafe integer (|n| >= 2^53), that copy itself
+              // carries a finite numeric write time, this window's canonical holder does not
+              // conflict (a pending create, an adopt_id, or id != smallestId keeps the whole group;
+              // no holder is no conflict), and ONE server read of the principal's instance records
+              // since the smallest eligible copy's time minus ALIVE_MARGIN finds no relevant other
+              // window seen within LIVE for any eligible copy of the group (upper bound
+              // max(row.time, kept.time) + START_MARGIN, or unbounded when kept has no finite time;
+              // lower bound row.time - ALIVE_MARGIN; a failed instances read keeps those groups
+              // without failing the orphan path). after the instance read, liveness, hidden
+              // authority and this window's canonical holders are rechecked. the window check is a
+              // safety net and CANNOT find every window using a removed copy: the confirmation
+              // always states the required preparation (pause edits and other writers; open
+              // MindPage online with this account in every browser profile on each device; wait for
+              // all saves to reach the server; close the other windows, reload this one and wait
+              // for current server data) and lists older relevant windows as hints. execution
+              // reads again and acts only on previewed targets whose (id, name, keptId) still match
+              // and whose execution hint windows were all listed for that target in preview. each
+              // removal is ONE two-document transaction reading both target and kept record before
+              // any write (gcDeleteExtra -> gcExtraDeleteDecision), also skipping if the target's
+              // write time changed or went missing. GUARANTEE: only the equality of the two parsed
+              // server values at the commit, with a smaller record of that name present.
               clearMindbox()
               return (window['_mindbox_return'] = (async () => {
                 // ONE liveness predicate for the whole command: the component-level `anonymous`
@@ -7248,67 +7267,147 @@
                 const principal = user.uid
                 const live = () => !readonly && !anonymous && user?.uid === principal
                 const errmsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
-                const acquire = async () => await acquireGcCandidates(principal, live, { includeDuplicates: true })
+                const db = getFirestore(firebase)
+                const acquire = async (): Promise<{
+                  candidates: GcTarget[]
+                  targets: GcDuplicateTarget[]
+                  left: GcKeptDuplicate[]
+                }> => {
+                  const { candidates, duplicatePlan } = await acquireGcCandidates(principal, live, {
+                    includeDuplicates: true,
+                  })
+                  if (!duplicatePlan || duplicatePlan.minTime === null) {
+                    return { candidates, targets: [], left: duplicatePlan?.kept ?? [] }
+                  }
+                  const now = Date.now()
+                  let instancesRead: GcInstancesRead
+                  try {
+                    const snap = await getDocsFromServer(
+                      query(
+                        collection(db, 'instances'),
+                        where('user', '==', principal),
+                        where('update_time', '>=', duplicatePlan.minTime - ALIVE_MARGIN),
+                        orderBy('update_time', 'desc')
+                      )
+                    )
+                    instancesRead = {
+                      ok: true,
+                      instances: snap.docs.map(d => {
+                        const data = d.data()
+                        return {
+                          id: d.id,
+                          init_time: data.init_time,
+                          update_time: data.update_time,
+                          device_name: data.device_name,
+                        }
+                      }),
+                    }
+                  } catch (e) {
+                    console.warn(`${cmd} instance records read failed:`, e)
+                    instancesRead = { ok: false }
+                  }
+                  if (!live()) throw new Error('principal changed or signed out')
+                  if (!hiddenAuthorityUsable()) throw new Error('hidden-index authority was lost during the scan')
+                  const postHolders = canonicalHolders(hiddenIndex())
+                  const { targets, left } = gcResolveDuplicateWindows(duplicatePlan, instancesRead, {
+                    selfInstanceId: instanceId || null,
+                    now,
+                    holderFor: name => postHolders.get(name),
+                  })
+                  return { candidates, targets, left }
+                }
                 // phase-local failure handling (review 130 §2.4): an acquisition failure BEFORE
                 // any transaction reports that nothing was deleted; transaction failures below
                 // belong in the settled outcome summary instead
-                let preview: { candidates: GcTarget[]; duplicates: GcDuplicate[] }
+                let preview: { candidates: GcTarget[]; targets: GcDuplicateTarget[]; left: GcKeptDuplicate[] }
                 try {
                   preview = await acquire()
                 } catch (e) {
                   console.error(`${cmd} preview scan failed:`, e)
                   return alert(`${cmd}: no conclusive corpus (${errmsg(e)}); nothing was deleted — retry or reload`)
                 }
-                if (!preview.candidates.length) return alert(formatGcEmptyAlert(cmd, preview.duplicates))
+                if (!live()) return alert(`${cmd}: principal changed; nothing was deleted`)
+                const previewCount = preview.candidates.length + preview.targets.length
+                if (!previewCount) return alert(formatGcEmptyAlert(cmd, preview.left))
                 await _modal_close() // close/cancel all modals
                 const confirmed = await _modal({
-                  content: formatGcPreview(preview.candidates, preview.duplicates),
+                  content: formatGcPreview(preview.candidates, {
+                    targets: preview.targets,
+                    left: preview.left,
+                  }),
                   confirm: 'Delete',
                   cancel: 'Cancel',
                   background: 'cancel', // destructive: background click cancels
+                  style: 'max-height: calc(100vh - 20px); max-height: calc(100dvh - 20px); overflow-y: auto',
                 })
                 if (!confirmed) return
-                // the modal authorized an EXACT preview: recompute inside a second turn and
-                // target only the (id, name) intersection
-                let targets: GcTarget[]
-                let duplicates: GcDuplicate[]
+                // the modal authorized an EXACT preview: recompute inside a second turn (and a
+                // second instances read) and target only the exact (id, name) intersection for
+                // orphans and the exact (id, name, keptId, hint-window subset) intersection for
+                // identical duplicate targets
+                let orphanTargets: GcTarget[]
+                let duplicateTargets: GcDuplicateTarget[]
+                let executionLeft: GcKeptDuplicate[]
                 try {
                   const execution = await acquire()
-                  targets = gcIntersect(preview.candidates, execution.candidates)
-                  duplicates = execution.duplicates
+                  orphanTargets = gcIntersect(preview.candidates, execution.candidates)
+                  duplicateTargets = gcIntersectDuplicates(preview.targets, execution.targets)
+                  executionLeft = execution.left
                 } catch (e) {
                   console.error(`${cmd} execution scan failed:`, e)
                   return alert(`${cmd}: no conclusive corpus (${errmsg(e)}); nothing was deleted — retry`)
                 }
                 if (!live()) return alert(`${cmd}: principal changed; nothing was deleted`)
                 // previewed targets the recomputation no longer classifies are preview-time
-                // skips (e.g. an owner restored while the modal was open); transaction-time
-                // identity failures join them below
-                const skipped = preview.candidates.filter(p => !targets.some(t => t.id === p.id && t.name === p.name))
-                const db = getFirestore(firebase)
-                const outcomes = await Promise.allSettled(targets.map(target => gcDeleteExact(db, target, principal)))
-                const deleted: GcTarget[] = []
+                // skips (e.g. an owner restored, a kept copy gone, a window seen within LIVE or an
+                // unlisted hint window appearing while the modal was open); transaction-time
+                // identity/equality failures join them below
+                const skipped: (GcTarget | GcDuplicateTarget)[] = [
+                  ...preview.candidates.filter(p => !orphanTargets.some(t => t.id === p.id && t.name === p.name)),
+                  ...preview.targets.filter(p => !duplicateTargets.some(t => sameDuplicateTargetIdentity(t, p))),
+                ]
+                const actions: (
+                  | { kind: 'orphan'; target: GcTarget }
+                  | { kind: 'extra'; target: GcDuplicateTarget }
+                )[] = [
+                  ...orphanTargets.map(target => ({ kind: 'orphan' as const, target })),
+                  ...duplicateTargets.map(target => ({ kind: 'extra' as const, target })),
+                ]
+                const outcomes = await Promise.allSettled(
+                  actions.map(action =>
+                    action.kind == 'orphan'
+                      ? gcDeleteExact(db, action.target, principal)
+                      : gcDeleteExtra(db, action.target, principal)
+                  )
+                )
+                const deleted: (GcTarget | GcDuplicateTarget)[] = []
                 const failed: string[] = []
                 outcomes.forEach((outcome, i) => {
+                  const target = actions[i].target
                   if (outcome.status != 'fulfilled')
-                    return void failed.push(`${targets[i].name} (${targets[i].id}): ${errmsg(outcome.reason)}`)
-                  if (outcome.value == 'deleted') deleted.push(targets[i])
-                  else skipped.push(targets[i]) // 'revalidated' or 'gone': identity not established
+                    return void failed.push(`${target.name} (${target.id}): ${errmsg(outcome.reason)}`)
+                  if (outcome.value == 'deleted') deleted.push(target)
+                  else skipped.push(target) // 'revalidated' or 'gone': identity or equality not established
                 })
                 // ledger: deleted records are definitively absent — listener removal clears only
-                // indexed records, which startup orphans never were. (a target that DISAPPEARED
-                // before its transaction read answers 'gone': the rules answer the read of a missing
-                // document since 2026-12-03. counted with the skipped, not cleared)
+                // indexed records, which startup orphans and quarantined duplicates never were.
+                // (a target that DISAPPEARED before its transaction read answers 'gone': the rules
+                // answer the read of a missing document since 2026-12-03. counted with the skipped,
+                // not cleared)
                 const absent = new Set(deleted.map(t => t.id))
                 hiddenItemsInvalid = (hiddenItemsInvalid ?? []).filter(entry => !absent.has(entry.wrapper.id))
                 const summary = formatGcSummary(cmd, {
                   deleted: deleted.length,
-                  previewed: preview.candidates.length,
+                  previewed: previewCount,
                   skipped: skipped.length,
-                  duplicates: duplicates.length,
+                  duplicates: executionLeft.length,
                   failed,
                 })
-                console.warn(summary, { deleted, skipped, ...(duplicates.length ? { duplicates } : {}) })
+                console.warn(summary, {
+                  deleted,
+                  skipped,
+                  ...(executionLeft.length ? { duplicates: executionLeft } : {}),
+                })
                 return alert(summary)
               })())
             } else if (cmd == '/_rename') {
@@ -10267,19 +10366,28 @@
   import { Lineage, compareIntegerChildren, integerSuffix, levelsMatch } from '../lineage'
   import { isMarkWalkable, labelTextOf } from '../child_tags'
   import {
+    ALIVE_MARGIN,
     addOwedStoreCleanup,
     formatGcEmptyAlert,
     formatGcPreview,
     formatGcSummary,
     gcCandidates,
-    gcDuplicates,
+    gcEvaluateDuplicatesLocal,
+    gcExtraDeleteDecision,
     gcIntersect,
+    gcIntersectDuplicates,
+    gcResolveDuplicateWindows,
     owedCleanupVerdict,
     owedStoreCleanupsForUser,
     readOwedStoreCleanups,
     removeOwedStoreCleanups,
+    sameDuplicateTargetIdentity,
     updateOwedStoreCleanups,
-    type GcDuplicate,
+    type GcDuplicateLocalPlan,
+    type GcDuplicateTarget,
+    type GcExtraDoc,
+    type GcInstancesRead,
+    type GcKeptDuplicate,
     type GcTarget,
     type OwedCleanupOutcome,
     type OwedStoreCleanup,
@@ -10598,7 +10706,8 @@
   ): ScanDeps {
     const classify = async (id: string, data: any) => {
       const item = await decrypt(data, id)
-      return classifyHiddenDocument(id, !!item.hidden, item.text)
+      const c = classifyHiddenDocument(id, !!item.hidden, item.text)
+      return c.kind == 'hidden' ? { ...c, time: item.time } : c
     }
     return {
       openPrefix: () => recordAllocator.openPrefix(),
@@ -10620,7 +10729,9 @@
       classify,
       pointRead: async id => {
         const m = await readHiddenMembership(id, { queryHiddenSet: () => queryHiddenSet(uid), stopped: () => ingressStopped, decrypt })
-        return m.kind == 'hidden' ? { kind: 'hidden' as const, wrapper: m.wrapper } : { kind: 'not-hidden' as const }
+        return m.kind == 'hidden'
+          ? { kind: 'hidden' as const, wrapper: m.wrapper, time: m.item?.time }
+          : { kind: 'not-hidden' as const }
       },
     }
   }
@@ -10841,7 +10952,7 @@
     principal: string,
     live: () => boolean = () => !readonly && !anonymous && user?.uid === principal,
     { includeDuplicates = false }: { includeDuplicates?: boolean } = {}
-  ): Promise<{ candidates: GcTarget[]; duplicates: GcDuplicate[]; scannedIds: Set<string> }> {
+  ): Promise<{ candidates: GcTarget[]; duplicatePlan: GcDuplicateLocalPlan | null; scannedIds: Set<string> }> {
     return hiddenCorpus.run(async run => {
       if (!live()) throw new Error('principal changed or signed out')
       if (!hiddenAuthorityUsable()) throw new Error('hidden-index authority is not usable')
@@ -10850,12 +10961,17 @@
         throw new Error(`admitted deliveries own ${result.admittedIds.length} scanned id(s)`)
       if (!live()) throw new Error('principal changed or signed out')
       if (!hiddenAuthorityUsable()) throw new Error('hidden-index authority was lost during the scan')
+      let duplicatePlan: GcDuplicateLocalPlan | null = null
+      if (includeDuplicates) {
+        const holders = canonicalHolders(hiddenIndex())
+        duplicatePlan = gcEvaluateDuplicatesLocal(result.apply, name => holders.get(name))
+      }
       return {
         candidates: gcCandidates(
           result.apply.map(row => ({ id: row.id, name: row.name })),
           id => _exists(tempIdFromSavedId.get(id) ?? id)
         ),
-        duplicates: includeDuplicates ? gcDuplicates(result.apply) : [],
+        duplicatePlan,
         scannedIds: new Set(result.apply.map(row => row.id)),
       }
     })
@@ -10894,6 +11010,42 @@
         if (ownerSnap.exists()) return 'owner-present'
       }
       tx.delete(ref)
+      return 'deleted'
+    })
+  }
+
+  // deletes ONE identical extra duplicate hidden record in ONE transaction that reads both the
+  // target and its kept record before any write, classifies them, and delegates every policy
+  // clause (including parsed-value equality and safe integers) to pure gcExtraDeleteDecision
+  // (design §9). GUARANTEE: only the equality of the two parsed server values at the commit, with
+  // a smaller record of that name present
+  async function gcDeleteExtra(
+    db,
+    target: GcDuplicateTarget,
+    principal: string
+  ): Promise<'deleted' | 'gone' | 'revalidated'> {
+    return runTransaction(db, async tx => {
+      const targetRef = doc(db, 'items', target.id)
+      const keptRef = doc(db, 'items', target.keptId)
+      const targetSnap = await tx.get(targetRef)
+      const keptSnap = await tx.get(keptRef)
+      const readDoc = async (snap, id: string): Promise<GcExtraDoc> => {
+        if (!snap.exists()) return { exists: false }
+        const data = snap.data()
+        if (data.user !== principal) return { exists: true, user: data.user }
+        const item = await decryptItem(Object.assign(data, { id }))
+        return {
+          exists: true,
+          user: data.user,
+          time: data.time,
+          classification: classifyHiddenDocument(id, !!item.hidden, item.text),
+        }
+      }
+      const targetDoc = await readDoc(targetSnap, target.id)
+      const keptDoc = await readDoc(keptSnap, target.keptId)
+      const decision = gcExtraDeleteDecision(targetDoc, keptDoc, target, principal)
+      if (decision != 'delete') return decision
+      tx.delete(targetRef)
       return 'deleted'
     })
   }
