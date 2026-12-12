@@ -3904,7 +3904,7 @@ test('worker notification "Talk about this" relays action without focusing while
     })
     const storeDoc = (await storeDocId(`global_store_${todoId}`, NOTIFY_TALK_USER, NOTIFY_TALK_SECRET)) ?? 'e2e-sw-talk-store'
     createdIds.add(storeDoc)
-    const expectedTalk = '[voice] Tell me about this: [blocked]'
+    const expectedTalk = '[voice] Tell me what blocks this'
     await writeStore(storeDoc, `global_store_${todoId}`, state('blocked', 2), NOTIFY_TALK_USER, NOTIFY_TALK_SECRET)
     await expect
       .poll(() => swNotifications(`todoer:${todoId}`), { message: 'notification with both flags carries talk action and reason only', timeout: 30_000 })
@@ -4027,7 +4027,7 @@ test('worker notification "Talk about this" relays action without focusing while
       name: '#thread_0',
       label: '#thread_0',
       text: `#thread_0 ${UNNAMED_TEXT}`,
-      arg: { item: { id: unnamed.id, saved_id: unnamed.saved, label: '#thread_0', name: '#thread_0' }, text: '[voice] Tell me about this: [done]' },
+      arg: { item: { id: unnamed.id, saved_id: unnamed.saved, label: '#thread_0', name: '#thread_0' }, text: '[voice] Tell me what was done here' },
       modalVisible: false,
       mindbox: mindboxBeforeUnnamed,
       pageFocusCalls: 1,
@@ -4038,6 +4038,75 @@ test('worker notification "Talk about this" relays action without focusing while
     ).toEqual({ focus: 1, open: 0 })
     expect(await pendingCount(), 'unnamed todo talk action left no stored pending click').toBe(0)
     await saved()
+
+    // 6. Alt+v on the selected named todo runs the same path without a notification or reason, and does nothing inside a field; a plain todo's test card carries no reason tag
+    await page.evaluate(() => {
+      const w = window as any
+      w.__altTalkKeys = []
+      window.addEventListener('keydown', e => {
+        if (e.code == 'KeyV' && e.altKey) w.__altTalkKeys.push({ code: e.code, altKey: e.altKey, defaultPrevented: e.defaultPrevented })
+      })
+    })
+    await expect.poll(() => page!.evaluate(() => !(window as any)._mindboxDebounced), { message: 'selection settled before Alt+v', timeout: 5_000 }).toBe(true)
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await page.keyboard.press('Alt+KeyV')
+    await expect
+      .poll(() => page!.evaluate(() => (window as any).__talkCalls.length), { message: 'Alt+v called _voice_talk once for selected named todo', timeout: 5_000 })
+      .toBe(3)
+    expect(await page.evaluate(() => (window as any).__talkCalls[2].arg), 'Alt+v passes selected todo with bare text (no colon or tag)').toEqual({
+      item: { id: todoTempId, saved_id: todoId, label: TALK_TODO, name: TALK_TODO },
+      text: '[voice] Tell me about this',
+    })
+    expect(await page.evaluate(() => (window as any).__altTalkKeys.at(-1)), 'Alt+v outside a field prevented default').toEqual({
+      code: 'KeyV',
+      altKey: true,
+      defaultPrevented: true,
+    })
+
+    // Inside a field (MindBox): Alt+v does nothing and is not prevented
+    await page.evaluate(() => {
+      const w = window as any
+      w.__altFieldKeys = []
+      document.getElementById('textarea-mindbox')?.addEventListener('keydown', e => {
+        if (e.code == 'KeyV' && e.altKey) w.__altFieldKeys.push({ code: e.code, altKey: e.altKey, defaultPrevented: e.defaultPrevented })
+      })
+    })
+    await page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
+    await expect(mindbox(page), 'MindBox focused before Alt+v in-field check').toBeFocused()
+    await page.keyboard.press('Alt+KeyV')
+    expect(await page.evaluate(() => (window as any).__talkCalls.length), 'Alt+v inside MindBox did not call _voice_talk').toBe(3)
+    expect(await page.evaluate(() => (window as any).__altFieldKeys), 'Alt+v inside MindBox was delivered without preventDefault').toEqual([
+      { code: 'KeyV', altKey: true, defaultPrevented: false },
+    ])
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+
+    // Plain todo test card carries no data.reason and clicking Talk about this sends bare text without colon
+    const PLAIN_TEST_TODO = '#e2e_sw_plain_test'
+    await page.evaluate(text => void window._create(text), `${PLAIN_TEST_TODO}\n#todo plain test card`)
+    await expect.poll(() => savedId(page!, PLAIN_TEST_TODO), { message: 'plain test todo saved', timeout: 30_000 }).toBeTruthy()
+    const plainId = (await savedId(page, PLAIN_TEST_TODO))!
+    createdIds.add(plainId)
+    await saved()
+    const plainTempId = await page.evaluate(id => window._item('id:' + id, true)!.id, plainId)
+    await page.evaluate(id => (window._item('#todoer') as any).eval(`_notify_test(_item(${JSON.stringify('id:' + id)}))`), plainId)
+    await expect
+      .poll(() => swNotifications(`todoer:${plainId}`), { message: 'plain todo test notification omits data.reason', timeout: 15_000 })
+      .toEqual([{
+        title: '[question] plain test card',
+        tag: `todoer:${plainId}`,
+        body: PLAIN_TEST_TODO,
+        requireInteraction: true,
+        actions: [{ action: 'talk', title: 'Talk about this' }, { action: 'done', title: 'Done' }],
+        data: { source: 'todoer', item: plainId },
+      }])
+    expect(await dispatchClick(`todoer:${plainId}`, 'talk'), 'worker handled talk click on plain todo test card').toEqual({ count: 1, waits: 1 })
+    await expect
+      .poll(() => page!.evaluate(() => (window as any).__talkCalls.length), { message: 'plain todo test card talk click called _voice_talk', timeout: 10_000 })
+      .toBe(4)
+    expect(await page.evaluate(() => (window as any).__talkCalls[3].arg), 'plain todo test card talk click sends bare text without colon').toEqual({
+      item: { id: plainTempId, saved_id: plainId, label: PLAIN_TEST_TODO, name: PLAIN_TEST_TODO },
+      text: '[voice] Tell me about this',
+    })
 
     expect(rowDialogs, 'only the /notify on confirmation dialog fired').toHaveLength(1)
     expect(errors, 'no console errors or pageerrors').toEqual([])
@@ -9210,7 +9279,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await page.evaluate(() => void window._create('#sm_two\n#todo second shortcuts todo'))
     await expect.poll(() => savedId(page, '#sm_two'), { timeout: 30_000 }).toBeTruthy()
     await expect.poll(() => page.locator('.todoer-widget').first().locator('.list-item-container').count(), { timeout: 30_000 }).toBe(3)
-    await expect.poll(() => page.evaluate(() => ((window as any)._shortcuts?.todoer ?? []).length), { timeout: 30_000 }).toBe(25)
+    await expect.poll(() => page.evaluate(() => ((window as any)._shortcuts?.todoer ?? []).length), { timeout: 30_000 }).toBe(28)
 
     const mainRows = () =>
       page.evaluate(() => {
@@ -9263,7 +9332,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await menu.locator('.tabs > button', { hasText: 'window' }).click()
     await expect
       .poll(() => shown().then(s => s && [s.view, s.on, s.where, s.sections]), { message: 'window tab switches view and keeps menu open', timeout: 5_000 })
-      .toEqual(['window', ['window'], null, [['todoer', 25]]])
+      .toEqual(['window', ['window'], null, [['todoer', 28]]])
     const windowRows = await rowsShown()
     expect(windowRows[0], 'reference view includes condition in brackets').toBe(
       'j\tthe next row (a row is selected: through every list on the page, round and round)',
@@ -9292,7 +9361,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     await menu.locator('.tabs > button', { hasText: 'all' }).click()
     await expect
       .poll(() => shown().then(s => s && [s.view, s.on, s.sections]), { message: 'all tab switches view and keeps menu open', timeout: 5_000 })
-      .toEqual(['all', ['all'], [['todoer', 25]]])
+      .toEqual(['all', ['all'], [['todoer', 28]]])
 
     await menu.locator('.tabs > button', { hasText: 'now' }).click()
     await expect
@@ -9806,7 +9875,7 @@ test('shortcuts menu: now and reference views, box and editor contexts, caret re
     ])
     await menu.locator('.tabs > button', { hasText: 'window' }).click()
     await expect.poll(() => shown().then(s => s?.sections), { timeout: 5_000 }).toEqual([
-      ['todoer', 25],
+      ['todoer', 28],
       ['extra item', 3],
     ])
     await menu.locator('.tabs > button', { hasText: 'box' }).click()
