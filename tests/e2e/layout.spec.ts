@@ -1072,7 +1072,7 @@ test('a running item is marked by a circle left of its number and by nothing els
   const natural = await fiveDigits(page, runnable)
   expect([natural.reserved, natural.menu > still.placeholder[1], natural.marks, natural.run], 'a five-digit number: no reserved width, a wider menu, no mark').toEqual(['normal', true, [], 4])
   const box = `.container[data-item-id="${runnable}"]`
-  await page.addStyleTag({ content: `${box} { --item-mark-room: 22px }\n${box} .item-menu > .button.index::before { content: ''; flex: none; width: 19px; height: 15px; margin: 0 3px 0 -22px; background: #f5e389 }` })
+  await page.addStyleTag({ content: `${box} { --item-mark-room: 22px }\n${box} .item-menu > .button.index::before { content: ''; flex: none; width: 19px; height: 15px; margin: 0 3px 0 -22px; background: #6af }` })
   const marked = await runningLook(page, runnable)
   expect([marksAre(marked.marks, [[22, 4]]), marked.run, marked.room, marked.placeholder], `a mark of item code (${JSON.stringify(marked.marks)}): its 22 px kept free by the app`).toEqual([true, still.run!.map(edge => edge + 22), ['22px', '0px'], still.placeholder])
   const five = await fiveDigits(page, runnable)
@@ -2006,7 +2006,7 @@ test('an item that can be pushed or previewed is marked by a still circle left o
   // the circle stands left of it, and while the item runs the ring left of the circle. The same
   // beside a number beyond four digits, whose menu keeps its natural width
   const box = `.container[data-item-id="${runnable}"]`
-  await page.addStyleTag({ content: `${box} { --item-mark-room: 22px }\n${box} .item-menu > .button.index::before { content: ''; flex: none; width: 19px; height: 15px; margin: 0 3px 0 -22px; background: #f5e389 }` })
+  await page.addStyleTag({ content: `${box} { --item-mark-room: 22px }\n${box} .item-menu > .button.index::before { content: ''; flex: none; width: 19px; height: 15px; margin: 0 3px 0 -22px; background: #6af }` })
   const beside = await marked(runnable, true)
   expect([marksAre(beside.marks, [[22, 4]]), marksAre(beside.circles!.box, [[43, 25]]), beside.run, beside.room, beside.placeholder], `a mark of item code nearest the digits and the circle left of it (${JSON.stringify(beside.marks)}, ${JSON.stringify(beside.circles!.box)})`).toEqual([true, true, still.run!.map(edge => edge + 40), ['22px', '18px'], still.placeholder])
   const five = await fiveDigits(page, runnable)

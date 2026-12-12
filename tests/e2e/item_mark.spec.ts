@@ -64,15 +64,15 @@ async function diffPixels(page: Page, pngA: string, pngB: string) {
       }
       const [ia, ib] = [await decode(a), await decode(b)]
       if (ia.width !== ib.width || ia.height !== ib.height)
-        return { sameSize: false, sizeA: [ia.width, ia.height], sizeB: [ib.width, ib.height], diff: -1, maxDelta: -1, yellowA: 0, yellowB: 0 }
+        return { sameSize: false, sizeA: [ia.width, ia.height], sizeB: [ib.width, ib.height], diff: -1, maxDelta: -1, sparkleA: 0, sparkleB: 0 }
       let diff = 0
       let maxDelta = 0
-      let yellowA = 0
-      let yellowB = 0
+      let sparkleA = 0
+      let sparkleB = 0
       const samples: unknown[] = []
       for (let i = 0; i < ia.data.length; i += 4) {
-        if (ia.data[i] - ia.data[i + 2] > 50 && ia.data[i + 1] >= 0.7 * ia.data[i]) yellowA++
-        if (ib.data[i] - ib.data[i + 2] > 50 && ib.data[i + 1] >= 0.7 * ib.data[i]) yellowB++
+        if (ia.data[i + 2] - ia.data[i] > 25 && ia.data[i + 2] - ia.data[i + 1] > ia.data[i + 1] - ia.data[i]) sparkleA++
+        if (ib.data[i + 2] - ib.data[i] > 25 && ib.data[i + 2] - ib.data[i + 1] > ib.data[i + 1] - ib.data[i]) sparkleB++
         const d = Math.max(
           Math.abs(ia.data[i] - ib.data[i]),
           Math.abs(ia.data[i + 1] - ib.data[i + 1]),
@@ -93,7 +93,7 @@ async function diffPixels(page: Page, pngA: string, pngB: string) {
           }
         }
       }
-      return { sameSize: true, sizeA: [ia.width, ia.height], sizeB: [ib.width, ib.height], diff, maxDelta, yellowA, yellowB, samples }
+      return { sameSize: true, sizeA: [ia.width, ia.height], sizeB: [ib.width, ib.height], diff, maxDelta, sparkleA, sparkleB, samples }
     },
     [pngA, pngB] as const,
   )
@@ -725,9 +725,9 @@ test('the element pairing matches the released pseudo-element pairing pixel by p
       }
       const cmp = await diffPixels(pageA, bufA.toString('base64'), bufB.toString('base64'))
       expect(
-        { sameSize: cmp.sameSize, diff: cmp.diff, hasYellow: cmp.yellowA > 0 && cmp.yellowB > 0 },
+        { sameSize: cmp.sameSize, diff: cmp.diff, hasSparkle: cmp.sparkleA > 0 && cmp.sparkleB > 0 },
         `${cfg.tag} ${name} at ${cfg.scale}x: pixel-by-pixel parity (${JSON.stringify(cmp)})`,
-      ).toEqual({ sameSize: true, diff: 0, hasYellow: true })
+      ).toEqual({ sameSize: true, diff: 0, hasSparkle: true })
     }
 
     // 1. plain (whole pixel and half pixel lower)

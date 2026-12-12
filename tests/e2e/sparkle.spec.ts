@@ -380,11 +380,11 @@ test('the sparkle shows who watches the account, and its menu stops that watch',
       const style = getComputedStyle(node)
       return { ring: node.matches(':focus-visible'), star: style.color, circle: `${style.backgroundColor} ${style.opacity}`, outline: `${style.outlineWidth} ${style.outlineStyle}` }
     }, NODE)
-  const DIM = 'rgba(245, 227, 137, 0.45)'
+  const DIM = 'rgba(102, 170, 255, 0.45)'
   const CIRCLE = 'rgb(34, 34, 34) 1'
   expect(await look()).toEqual({ ring: true, star: DIM, circle: CIRCLE, outline: '1px solid' })
   await page.locator(NODE).hover()
-  expect([(await look()).star, (await look()).circle]).toEqual(['rgba(245, 227, 137, 0.9)', CIRCLE])
+  expect([(await look()).star, (await look()).circle]).toEqual(['rgba(102, 170, 255, 0.9)', CIRCLE])
   await page.mouse.move(20, 20)
   expect((await look()).star).toBe(DIM)
   const beat = await heartbeat(page)
@@ -936,7 +936,7 @@ test('the watched mark is on the items an agent follows, and the menu says what 
   // THE TWO MARKS AT THE SAME HEIGHT, by pixels (the owner, 2026-11-19: the circle "seems off, a
   // bit too high; can you match it to the sparkle's alignment?"). The ring stands as the sparkle
   // does, an inline box on the number's baseline lowered 2px, so the two are rounded to the pixel
-  // grid together: the rows the ring inks (blue) and the rows the sparkle inks (yellow) have the
+  // grid together: the rows the ring inks (#4af) and the rows the sparkle inks (#6af) have the
   // same middle, where the item sits and with the item half a pixel lower. Read off a screenshot
   // of the 40px left of the digits (or as many as asked: the state circles' step, below, which
   // reads their orange and pink too), with the ring standing still
@@ -965,10 +965,10 @@ test('the watched mark is on the items an agent follows, and the menu says what 
       for (let y = 0; y < height; y++)
         for (let x = 0; x < width; x++) {
           const [r, g, b] = [0, 1, 2].map(channel => data[4 * (y * width + x) + channel])
-          if (b - r > 25) rows.ring.push(y)
-          else if (r - b > 50 && g < 0.7 * r) rows.pushable.push(y) // the orange #a52 (the sparkle's yellow keeps its green)
+          if (b - r > 25 && g - r > b - g) rows.ring.push(y) // the ring #4af (g - r > b - g)
+          else if (b - r > 25 && b - g > g - r) rows.sparkle.push(y) // the sparkle #6af (b - g > g - r)
+          else if (r - b > 50 && g < 0.7 * r) rows.pushable.push(y) // the orange #a52
           else if (r - g > 40 && b - g > 40) rows.previewable.push(y) // the pink #c7c
-          else if (r - b > 50) rows.sparkle.push(y)
         }
       return Object.fromEntries(Object.entries(rows).map(([mark, inked]) => [mark, [Math.min(...inked), Math.max(...inked) + 1]]))
     }, png)
@@ -1123,8 +1123,8 @@ test('the watched mark is on the items an agent follows, and the menu says what 
   // sparkle are; in neither state there is none, and the row is as it was. The item, pushable,
   // has one button more (push). What the row draws is read by its INK (`menuInk`): a screenshot of
   // the edit menu from its left edge to its first button, with the ring standing still, each mark
-  // by its colour (the ring's blue, the previewable pink, the pushable orange, the sparkle's
-  // yellow, told apart as `inked` tells them) as its columns from the menu's left edge and its rows
+  // by its colour (the ring's #4af, the previewable pink, the pushable orange, the sparkle's
+  // #6af, told apart as `inked` tells them) as its columns from the menu's left edge and its rows
   const menuInk = async () => {
     const still = await page.addStyleTag({ content: '.running-mark::before { animation: none !important }' })
     const clip = await page.evaluate(async id => {
@@ -1147,10 +1147,10 @@ test('the watched mark is on the items an agent follows, and the menu says what 
       for (let y = 0; y < height; y++)
         for (let x = 0; x < width; x++) {
           const [r, g, b] = [0, 1, 2].map(channel => data[4 * (y * width + x) + channel])
-          if (b - r > 25) inked.ring.push([x, y])
+          if (b - r > 25 && g - r > b - g) inked.ring.push([x, y])
+          else if (b - r > 25 && b - g > g - r) inked.sparkle.push([x, y])
           else if (r - b > 50 && g < 0.7 * r) inked.pushable.push([x, y])
           else if (r - g > 40 && b - g > 40) inked.previewable.push([x, y])
-          else if (r - b > 50) inked.sparkle.push([x, y])
         }
       return Object.fromEntries(Object.entries(inked).map(([mark, pixels]) => [mark, pixels.length ? { cols: [Math.min(...pixels.map(p => p[0])), Math.max(...pixels.map(p => p[0])) + 1], rows: [Math.min(...pixels.map(p => p[1])), Math.max(...pixels.map(p => p[1])) + 1] } : null]))
     }, png)
@@ -2408,7 +2408,8 @@ test('the sparkle menu lists running and marked items, with the target first', a
 })
 
 // THE BADGE (the owner, 2026-11-29: "indicate a running count as a solid-blue-circle-white-text
-// badge on the sparkle button on lower right", and of the menu's rows: "indicate the running
+// badge on the sparkle button on lower right", revised 2026-12-11 to a bare #6af number with no
+// background matching the sparkle; and of the menu's rows: "indicate the running
 // states ... in the tooltip as well"): the number of items that run or carry a mark, in view on
 // the sparkle while there is one, wherever those items are, and the tooltip says them. A count
 // past the menu's six rows, hostile text, the dim sparkle and the stale bridge are the item's
@@ -2482,7 +2483,7 @@ test('the sparkle carries a badge with the number of running and marked items, a
   expect(await lines()).toEqual([`${AGENT} is watching`, `${RUNS}: step 1`])
 
   // a mark on the second item: 2, each item on a line of the tooltip. The sparkle stands where
-  // it stood, and the badge is a solid blue circle with white text
+  // it stood, and the badge is a bare blue number with no background
   await watched(page, { name: AGENT, took: TOOK, state: 'watching', marks: [{ id: ids[2], name: AGENT, what: 'editing' }] })
   await expect(badge).toHaveText('2', { timeout: WAIT })
   await expect.poll(async () => (await lines()).slice(1).sort(), { timeout: WAIT }).toEqual([`${MARKED}: ${AGENT}: editing`, `${RUNS}: step 1`])
@@ -2492,8 +2493,8 @@ test('the sparkle carries a badge with the number of running and marked items, a
       const [style, box] = [getComputedStyle(node), node.getBoundingClientRect()]
       return [style.backgroundColor, style.color, box.width, box.height]
     }),
-    'a solid blue circle, white text',
-  ).toEqual(['rgb(29, 118, 216)', 'rgb(255, 255, 255)', 14, 14])
+    'a bare blue number, no background',
+  ).toEqual(['rgba(0, 0, 0, 0)', 'rgb(102, 170, 255)', 14, 14])
   await shot(page, 'desktop_badge_two')
 
   // an item that both runs and carries a mark is counted once, and its line says its run
