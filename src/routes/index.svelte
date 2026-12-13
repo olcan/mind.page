@@ -4390,6 +4390,19 @@
     return Math.max(headerdiv.offsetTop, target.offsetTop - visualViewport.height / 4)
   }
   function scrollToTarget() {
+    // Sync a shown target's lastVisible with post-ranking hideIndex through a local record
+    // reference (avoiding items[index] list invalidation): onEditorChange lays out before raising
+    // hideIndex, so a newly revealed target otherwise keeps lastVisible=false and becomes a mover
+    // on the next background layout even with unchanged geometry. Leave lastScrolledTarget alone so
+    // real moves still scroll, and leave targets still measuring in .column.hidden untouched.
+    const shownTarget = document.querySelector('.column:not(.hidden) .super-container.target') as HTMLElement | null
+    if (shownTarget?.id.startsWith('super-container-')) {
+      const index = indexFromId.get(shownTarget.id.slice('super-container-'.length))
+      if (index !== undefined) {
+        const record = items[index]
+        if (record) record.lastVisible = index < hideIndex
+      }
+    }
     const y = targetScrollPosition()
     if (y != null) scrollTo(y)
   }

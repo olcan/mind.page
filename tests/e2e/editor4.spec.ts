@@ -1574,3 +1574,564 @@ test("what the user starts keeps its origin across the app's own waits and lends
   await page.clock.runFor(1_100)
   expect([await pending(), await browserKey(), await stored(), (await keys()).includes(lastKey)], "the query item code set last is item code's, though it is the text the user had typed: written over the entry, final as it was, the entry ahead kept").toEqual([false, aheadKey, ['e2e typed b', true], true])
 })
+
+// Selecting an item whose new rank stands at or past the preceding hideIndex (as in tasks.spec.ts
+// when a linked viewer selects #lke_solo below tall pinned fillers): onEditorChange lays out before
+// raising hideIndex (leaving lastVisible=false and lastScrolledTarget unset), then scrollToNewTarget()
+// scrolls directly to the target. After the reader scrolls away and records the new position, a
+// subsequent background layout pass (e.g. a deferred tryLayout or window.__layout()) must NOT treat
+// the already-shown target as an unscrolled mover and yank the viewport back, overwriting the entry
+// that Back later restores
+test("a background layout after scrolling away from a newly selected previously-hidden target keeps the reader's position for Back", async ({ page }) => {
+  await loadAdmin(page)
+  const PAD1 = '#e2e_sel_pad1'
+  // An unpinned tall parent keeps TARGET's post-select rank at pinnedCount + 1 (>= pre-select hideIndex
+  // even when an earlier serial row leaves one prominent missing-tag item above the cutoff)
+  const PARENT = '#e2e_sel_parent'
+  const TARGET = '#e2e_sel_parent/target'
+  const tallBody = (prefix: string) => Array.from({ length: 45 }, (_, i) => `${prefix} line ${i + 1}`).join('\n')
+  await page.evaluate(
+    ([p1, parent, tgt, b1, bp, bt]) => {
+      void window._create(`${p1} #_pin\n${b1}`)
+      void window._create(`${parent}\n${bp}`)
+      void window._create(`${tgt}\n${bt}`)
+    },
+    [PAD1, PARENT, TARGET, tallBody('pad1'), tallBody('parent'), tallBody('target')] as const,
+  )
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          labels =>
+            labels.every(l => {
+              const it = ((window as any).__items as any[]).find(i => i.labelText == l)
+              return !!it && !!it.savedId && !it.saving && !it.saveTask && !it.unackedWrites?.length
+            }),
+          [PAD1, PARENT, TARGET],
+        ),
+      { message: 'fixtures saved with no write in flight before reload', timeout: 30_000 },
+    )
+    .toBe(true)
+  const [savedPad1, savedParent, savedTarget] = await page.evaluate(
+    ([p1, parent, tgt]) =>
+      [window._item(p1, true)!.saved_id!, window._item(parent, true)!.saved_id!, window._item(tgt, true)!.saved_id!] as const,
+    [PAD1, PARENT, TARGET] as const,
+  )
+
+  try {
+    // Reload so sessionTime > target.time and PARENT/TARGET start measured (< 100) yet folded past hideIndex
+    // on the empty query (fresh page with lastScrolledTarget unset, matching viewer B in tasks.spec.ts)
+    await page.reload()
+    await waitForApp(page)
+
+    const premise = await page.evaluate(label => {
+      const items = (window as any).__items as any[]
+      const targetIndex = items.findIndex(i => i.labelText == label)
+      return {
+        targetIndex,
+        hideIndex: (window as any).__hideIndex as number,
+        targetId: targetIndex >= 0 ? (items[targetIndex].id as string) : null,
+      }
+    }, TARGET)
+    expect(premise.targetId, 'premise: target item exists after reload').toBeTruthy()
+    expect(
+      premise.targetIndex,
+      `premise: target sits at or past hideIndex on empty query (index=${premise.targetIndex}, hideIndex=${premise.hideIndex})`,
+    ).toBeGreaterThanOrEqual(premise.hideIndex)
+
+    // Select the previously-hidden target (same select() path as todoer's linked _open_here)
+    await asUser(page, id => void (window._item(id) as any).select(), premise.targetId!)
+    await expect(mindbox(page)).toHaveValue(TARGET)
+    await expect(page.locator('.column:not(.hidden) .super-container.target')).toBeVisible({ timeout: 10_000 })
+    await page.evaluate(() => (window as any)._update_dom())
+    await settled(page)
+
+    const geom = await page.evaluate(id => {
+      const items = (window as any).__items as any[]
+      const targetIndex = items.findIndex(i => i.id == id)
+      const header = (document.querySelector('.header') as HTMLElement).offsetTop
+      const el = document.getElementById('super-container-' + id) as HTMLElement
+      const vh = visualViewport!.height
+      const scrollTop = document.body.scrollTop
+      return {
+        targetIndex,
+        hideIndex: (window as any).__hideIndex as number,
+        header,
+        scrollTop,
+        targetTop: el.offsetTop,
+        inBand: el.offsetTop >= scrollTop && el.offsetTop <= scrollTop + vh - 200,
+        targetDest: Math.max(header, el.offsetTop - vh / 4),
+        maxScroll: document.body.scrollHeight - document.body.clientHeight,
+      }
+    }, premise.targetId!)
+    expect(
+      geom.targetIndex,
+      `premise: target's new index (${geom.targetIndex}) stays at or past pre-select hideIndex (${premise.hideIndex})`,
+    ).toBeGreaterThanOrEqual(premise.hideIndex)
+    expect(
+      geom.targetIndex,
+      `premise: target's new index (${geom.targetIndex}) is now shown (< ${geom.hideIndex})`,
+    ).toBeLessThan(geom.hideIndex)
+    expect(
+      geom.inBand,
+      `premise: direct scroll landed target in the viewport band (targetTop=${geom.targetTop}, scrollTop=${geom.scrollTop})`,
+    ).toBe(true)
+    const savedY = geom.header + 350
+    expect(geom.maxScroll, 'premise: page scrollable past savedY').toBeGreaterThanOrEqual(savedY)
+    expect(geom.targetDest - savedY, `premise: targetDest (${geom.targetDest}) sits far below savedY (${savedY})`).toBeGreaterThan(500)
+
+    // Reader scrolls up away from the target and records savedY on TARGET's history entry
+    await page.evaluate(y => document.body.scrollTo(0, y), savedY)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(y => {
+            const st = (window as any)._history?.[(window as any)._history_index]
+            return !(window as any)._history_update_pending && st && Math.abs(st.scrollPosition - y) <= 2 && Math.abs(document.body.scrollTop - y) <= 2
+          }, savedY),
+        { message: `savedY (${savedY}) recorded on TARGET entry`, timeout: 15_000 },
+      )
+      .toBe(true)
+
+    // Trigger a background layout pass (as a deferred tryLayout does once 500 ms pass after scroll)
+    await page.evaluate(() => (window as any).__layout())
+    await page.evaluate(() => (window as any)._update_dom())
+    await settled(page)
+    await expect
+      .poll(() => page.evaluate(() => !(window as any)._history_update_pending), { message: 'any scroll write settled after layout', timeout: 10_000 })
+      .toBe(true)
+
+    const afterLayout = await page.evaluate(() => ({
+      live: document.body.scrollTop,
+      stored: (window as any)._history?.[(window as any)._history_index]?.scrollPosition as number,
+    }))
+    expect(
+      Math.abs(afterLayout.live - savedY),
+      `background layout did not yank viewport back to targetDest (${geom.targetDest}): expected ${savedY}, got ${afterLayout.live}`,
+    ).toBeLessThanOrEqual(2)
+    expect(
+      Math.abs(afterLayout.stored - savedY),
+      `background layout did not overwrite stored scrollPosition: expected ${savedY}, got ${afterLayout.stored}`,
+    ).toBeLessThanOrEqual(2)
+
+    // Clear to empty query (pushing header-top entry), then Back must restore savedY
+    await asUser(page, () => void (window as any).MindBox.clear())
+    await expect(mindbox(page)).toHaveValue('')
+    await page.evaluate(y => document.body.scrollTo(0, y), geom.header)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(y => {
+            const st = (window as any)._history?.[(window as any)._history_index]
+            return !(window as any)._history_update_pending && st && Math.abs(st.scrollPosition - y) <= 2
+          }, geom.header),
+        { message: 'cleared entry recorded at header top', timeout: 10_000 },
+      )
+      .toBe(true)
+
+    await page.goBack()
+    await expect(mindbox(page)).toHaveValue(TARGET, { timeout: 10_000 })
+    await expect
+      .poll(() => page.evaluate(() => !(window as any)._popstate_scroll_pending), { message: 'Back restore settled', timeout: 10_000 })
+      .toBe(true)
+    await settled(page)
+    const afterBack = await scrollTop(page)
+    expect(Math.abs(afterBack - savedY), `Back restored savedY (${savedY}, got ${afterBack})`).toBeLessThanOrEqual(2)
+  } finally {
+    for (const label of [PAD1, PARENT, TARGET]) {
+      await page.evaluate(l => void window._item(l, true)?.delete(false), label)
+    }
+    const db = firestore()
+    const del = db.batch()
+    for (const id of [savedPad1, savedParent, savedTarget]) del.delete(db.collection('items').doc(id))
+    await del.commit()
+  }
+})
+
+// Positive control (case 1): opening an unmeasured child of an unmeasured tall parent in a wide
+// window lands in the parent's column on the direct scroll, then moves to the other column on the
+// first measured layout at unchanged width. Because scrollToTarget() syncs only lastVisible and
+// leaves lastScrolledTarget unset, that real column move still scrolls the reader to the child even
+// after the final size report clears renderingVisibleItems before updateItemLayout tests it.
+test('a target that moves to another column on its first measured layout at unchanged width is still scrolled into view', async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 900 })
+  const IMG_URL = 'https://e2e-held.invalid/target_mark_case1.svg'
+  let releaseImg: () => void = () => {}
+  let imgRequested: () => void = () => {}
+  const imgRequestedP = new Promise<void>(r => {
+    imgRequested = r
+  })
+  const imgReleaseP = new Promise<void>(r => {
+    releaseImg = r
+  })
+  const smallSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#48f"/></svg>'
+  await page.route(IMG_URL, async route => {
+    imgRequested()
+    await imgReleaseP
+    await route.fulfill({ status: 200, contentType: 'image/svg+xml', headers: { 'Cache-Control': 'no-store' }, body: smallSvg })
+  })
+
+  const SRC_ID = 'e2e-tm-c1-src'
+  const PARENT_ID = 'e2e-tm-c1-p'
+  const CHILD_ID = 'e2e-tm-c1-c'
+  const createdIds = [SRC_ID, PARENT_ID, CHILD_ID]
+  const db = firestore()
+  let refused = 0
+  try {
+    // Seed directly in Firestore with timestamps older than the 121 seeded items so both parent and
+    // child sit past the first 100 items measured at startup (height === 0, rendered === false).
+    // The pinned source (#_pin/2, after the seeded pinned items) puts a small spacer so the column
+    // balance keeps the tall parent in its initial column on both the unmeasured and measured passes.
+    const batch = db.batch()
+    batch.set(db.collection('items').doc(SRC_ID), {
+      user: 'anonymous',
+      time: 1600000000003,
+      text: '#e2e_tm_c1_src #_pin/2\n\n[open child](#e2e_tm_c1_p/c)\n\n<div style="height:180px"></div>',
+    })
+    batch.set(db.collection('items').doc(PARENT_ID), {
+      user: 'anonymous',
+      time: 1600000000002,
+      text: '#e2e_tm_c1_p\n\n<div style="height:3600px">tall parent for case 1</div>',
+    })
+    batch.set(db.collection('items').doc(CHILD_ID), {
+      user: 'anonymous',
+      time: 1600000000001,
+      text: `#e2e_tm_c1_p/c\n\nchild body\n\n<img src="${IMG_URL}" _uncached width="24" height="24" style="display:block">`,
+    })
+    await batch.commit()
+
+    await loadAdmin(page)
+    const link = page.locator(`#super-container-${SRC_ID} mark`, { hasText: 'open child' })
+    await expect(link).toBeVisible({ timeout: 10_000 })
+
+    const premise = await page.evaluate(
+      ([pid, cid]) => {
+        const items = (window as any).__items as any[]
+        const pIdx = items.findIndex(i => i.id == pid)
+        const cIdx = items.findIndex(i => i.id == cid)
+        const p = items[pIdx]
+        const c = items[cIdx]
+        return {
+          columns: document.querySelectorAll('.column:not(.hidden)').length,
+          width: document.documentElement.clientWidth,
+          header: (document.querySelector('.header') as HTMLElement).offsetTop,
+          hideIndex: (window as any).__hideIndex as number,
+          pIdx,
+          cIdx,
+          pHeight: p?.height ?? -1,
+          cHeight: c?.height ?? -1,
+          pRendered: !!p?.rendered,
+          cRendered: !!c?.rendered,
+        }
+      },
+      [PARENT_ID, CHILD_ID] as const,
+    )
+    expect(premise.columns, 'premise: wide viewport lays out two shown columns').toBe(2)
+    expect(premise.pIdx, 'premise: parent past initial 100-item startup render').toBeGreaterThanOrEqual(100)
+    expect(premise.cIdx, 'premise: child past initial 100-item startup render').toBeGreaterThanOrEqual(100)
+    expect([premise.pHeight, premise.cHeight, premise.pRendered, premise.cRendered], 'premise: parent and child start unmeasured').toEqual([
+      0,
+      0,
+      false,
+      false,
+    ])
+
+    // Click the link to #e2e_tm_c1_p/c; the held image orders the final size report strictly after
+    // both direct scrollToNewTarget() callbacks (tick + update_dom) without any timed sleep.
+    await link.click()
+    await imgRequestedP
+    const beforeRelease = await page.evaluate(
+      async ([pid, cid]) => {
+        await (window as any)._update_dom()
+        const items = (window as any).__items as any[]
+        const cIdx = items.findIndex(i => i.id == cid)
+        const p = items.find(i => i.id == pid)
+        const c = items[cIdx]
+        const shownCols = [...document.querySelectorAll('.column:not(.hidden)')]
+        const pEl = document.getElementById('super-container-' + pid) as HTMLElement | null
+        const cEl = document.getElementById('super-container-' + cid) as HTMLElement | null
+        const vh = visualViewport!.height
+        const scrollTop = document.body.scrollTop
+        return {
+          cIdx,
+          hideIndex: (window as any).__hideIndex as number,
+          layoutCount: (window as any).__layoutCount as number,
+          width: document.documentElement.clientWidth,
+          pCol: pEl ? shownCols.indexOf(pEl.closest('.column')!) : -1,
+          cCol: cEl ? shownCols.indexOf(cEl.closest('.column')!) : -1,
+          pModelCol: p?.column as number,
+          cModelCol: c?.column as number,
+          cRendered: !!c?.rendered,
+          cTop: cEl?.offsetTop ?? -1,
+          scrollTop,
+          inBand: !!cEl && cEl.offsetTop >= scrollTop && cEl.offsetTop <= scrollTop + vh - 200,
+        }
+      },
+      [PARENT_ID, CHILD_ID] as const,
+    )
+    releaseImg()
+
+    expect(
+      beforeRelease.cIdx,
+      `premise: child's post-rank index (${beforeRelease.cIdx}) stays at or past pre-click hideIndex (${premise.hideIndex})`,
+    ).toBeGreaterThanOrEqual(premise.hideIndex)
+    expect(beforeRelease.cIdx, 'premise: child is now shown').toBeLessThan(beforeRelease.hideIndex)
+    expect(beforeRelease.cRendered, 'premise: held image keeps child unrendered until release').toBe(false)
+    expect(
+      beforeRelease.cCol,
+      `premise: direct scroll lands child in parent's column (${beforeRelease.pCol}) before measured layout`,
+    ).toBe(beforeRelease.pCol)
+    expect(
+      beforeRelease.inBand,
+      `first landing puts child in the viewport band (cTop=${beforeRelease.cTop}, scrollTop=${beforeRelease.scrollTop})`,
+    ).toBe(true)
+    expect(
+      beforeRelease.scrollTop - premise.header,
+      `first landing scrolled far down below tall parent (scrollTop=${beforeRelease.scrollTop}, header=${premise.header})`,
+    ).toBeGreaterThan(1500)
+
+    // Wait for the final size report (img.onload) and the measured layout it triggers to finish
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            ([cid, prevLayouts]) => {
+              const c = ((window as any).__items as any[]).find(i => i.id == cid)
+              return (
+                !!c?.rendered &&
+                (window as any).__layoutCount > prevLayouts &&
+                !(window as any).__layoutPending &&
+                !document.querySelector('#sapper > .loading.visible')
+              )
+            },
+            [CHILD_ID, beforeRelease.layoutCount] as const,
+          ),
+        { message: 'final size report and measured layout settled', timeout: 15_000 },
+      )
+      .toBe(true)
+    await expect(page.locator(`#super-container-${CHILD_ID}`)).toBeVisible({ timeout: 10_000 })
+    await page.evaluate(() => (window as any)._update_dom())
+    await settled(page)
+
+    const afterLayout = await page.evaluate(
+      ([pid, cid]) => {
+        const shownCols = [...document.querySelectorAll('.column:not(.hidden)')]
+        const pEl = document.getElementById('super-container-' + pid) as HTMLElement
+        const cEl = document.getElementById('super-container-' + cid) as HTMLElement
+        const vh = visualViewport!.height
+        const scrollTop = document.body.scrollTop
+        return {
+          width: document.documentElement.clientWidth,
+          pCol: shownCols.indexOf(pEl.closest('.column')!),
+          cCol: shownCols.indexOf(cEl.closest('.column')!),
+          cTop: cEl.offsetTop,
+          scrollTop,
+          inBand: cEl.offsetTop >= scrollTop && cEl.offsetTop <= scrollTop + vh - 200,
+        }
+      },
+      [PARENT_ID, CHILD_ID] as const,
+    )
+    expect(afterLayout.width, 'viewport width stayed unchanged').toBe(beforeRelease.width)
+    expect(
+      afterLayout.cCol,
+      `measured layout moved child from column ${beforeRelease.cCol} to the other column`,
+    ).not.toBe(beforeRelease.cCol)
+    expect(afterLayout.cCol, 'child moved out of tall parent column').not.toBe(afterLayout.pCol)
+    expect(
+      beforeRelease.cTop - afterLayout.cTop,
+      `child moved far up the page (${beforeRelease.cTop} -> ${afterLayout.cTop})`,
+    ).toBeGreaterThan(1500)
+    expect(
+      afterLayout.inBand,
+      `final position after column move keeps child in viewport band (cTop=${afterLayout.cTop}, scrollTop=${afterLayout.scrollTop})`,
+    ).toBe(true)
+  } finally {
+    releaseImg()
+    await page.unroute(IMG_URL).catch(() => {})
+    for (const id of createdIds) {
+      try {
+        await db.collection('items').doc(id).delete()
+      } catch {
+        refused++
+      }
+    }
+  }
+  expect(refused, 'server cleanup deleted every created fixture').toBe(0)
+})
+
+// Positive control (case 2): after a direct visit to a previously-folded child below a tall parent
+// and an intervening no-target search that raises hideIndex and folds the child away, pasting the
+// child's name into the MindBox relies on updateItemLayout's scroll alone. Syncing only lastVisible
+// leaves lastScrolledTarget unset across the intervening search so that return visit still scrolls.
+test('searching for a previously directly-opened target again in the MindBox after an intervening no-target search still scrolls it into view', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 })
+  const PARENT_ID = 'e2e-tm-c2-p'
+  const CHILD_ID = 'e2e-tm-c2-c'
+  const NOTE_IDS = Array.from({ length: 8 }, (_, i) => `e2e-tm-c2-n${i}`)
+  const createdIds = [PARENT_ID, CHILD_ID, ...NOTE_IDS]
+  const db = firestore()
+  let refused = 0
+  try {
+    // Seed with timestamps newer than the seeded items (so startup measures all 10 within the first
+    // 100 items) yet strictly before loadAdmin's sessionTime (so all start folded past hideIndex).
+    const baseTime = Date.now() - 60_000
+    const batch = db.batch()
+    batch.set(db.collection('items').doc(PARENT_ID), {
+      user: 'anonymous',
+      time: baseTime,
+      text: '#e2e_tm_c2_p\n\n<div style="height:3000px">tall parent for case 2</div>',
+    })
+    batch.set(db.collection('items').doc(CHILD_ID), {
+      user: 'anonymous',
+      time: baseTime - 1000,
+      text: '#e2e_tm_c2_p/c\n\nchild body for case 2',
+    })
+    NOTE_IDS.forEach((id, i) => {
+      batch.set(db.collection('items').doc(id), {
+        user: 'anonymous',
+        time: baseTime - (i + 2) * 1000,
+        text: `#e2e_tm_c2_n${i} e2e_tm_c2_note body ${i}`,
+      })
+    })
+    await batch.commit()
+
+    await loadAdmin(page)
+    await expect
+      .poll(() => page.evaluate(() => !(window as any).__layoutPending), { message: 'startup background layout settled', timeout: 15_000 })
+      .toBe(true)
+    const premise = await page.evaluate(
+      ([pid, cid]) => {
+        const items = (window as any).__items as any[]
+        const p = items.find(i => i.id == pid)
+        const cIdx = items.findIndex(i => i.id == cid)
+        const c = items[cIdx]
+        return {
+          hideIndex: (window as any).__hideIndex as number,
+          header: (document.querySelector('.header') as HTMLElement).offsetTop,
+          cIdx,
+          pHeight: p?.height ?? 0,
+          cHeight: c?.height ?? 0,
+          pRendered: !!p?.rendered,
+          cRendered: !!c?.rendered,
+        }
+      },
+      [PARENT_ID, CHILD_ID] as const,
+    )
+    expect(premise.pHeight, 'premise: parent measured at startup').toBeGreaterThan(2500)
+    expect(premise.cHeight, 'premise: child measured at startup').toBeGreaterThan(0)
+    expect([premise.pRendered, premise.cRendered], 'premise: parent and child rendered at startup').toEqual([true, true])
+    expect(premise.cIdx, 'premise: child starts folded past hideIndex').toBeGreaterThanOrEqual(premise.hideIndex)
+
+    // 1. Open the previously-folded child directly (no intervening layout follows)
+    await asUser(page, id => void (window._item(id) as any).select(), CHILD_ID)
+    await expect(mindbox(page)).toHaveValue('#e2e_tm_c2_p/c')
+    await expect(page.locator(`#super-container-${CHILD_ID}.target`)).toBeVisible({ timeout: 10_000 })
+    await page.evaluate(() => (window as any)._update_dom())
+    await settled(page)
+
+    const afterDirect = await page.evaluate(cid => {
+      const items = (window as any).__items as any[]
+      const cIdx = items.findIndex(i => i.id == cid)
+      const cEl = document.getElementById('super-container-' + cid) as HTMLElement
+      const vh = visualViewport!.height
+      const scrollTop = document.body.scrollTop
+      return {
+        cIdx,
+        hideIndex: (window as any).__hideIndex as number,
+        layoutCount: (window as any).__layoutCount as number,
+        layoutPending: !!(window as any).__layoutPending,
+        cTop: cEl.offsetTop,
+        scrollTop,
+        inBand: cEl.offsetTop >= scrollTop && cEl.offsetTop <= scrollTop + vh - 200,
+      }
+    }, CHILD_ID)
+    expect(afterDirect.cIdx, 'premise: direct visit ranked child at or past pre-select hideIndex').toBeGreaterThanOrEqual(premise.hideIndex)
+    expect(afterDirect.inBand, 'premise: direct visit landed child in viewport band').toBe(true)
+    expect(afterDirect.scrollTop - premise.header, 'premise: direct visit scrolled far down below tall parent').toBeGreaterThan(1500)
+    expect(afterDirect.layoutPending, 'premise: no background layout pending after direct visit').toBe(false)
+
+    // 2. Return to the header and apply a no-target search that raises hideIndex and folds the child
+    await page.evaluate(y => document.body.scrollTo(0, y), premise.header)
+    await focusMindbox(page)
+    await mindbox(page).fill('e2e_tm_c2_note')
+    await expect
+      .poll(
+        () =>
+          page.evaluate(cid => {
+            const items = (window as any).__items as any[]
+            const cIdx = items.findIndex(i => i.id == cid)
+            return !(window as any)._editor_change_pending && (window as any)._mindboxApplied === 'e2e_tm_c2_note' && cIdx >= (window as any).__hideIndex
+          }, CHILD_ID),
+        { message: 'intervening no-target search applied and folded child away', timeout: 10_000 },
+      )
+      .toBe(true)
+    await page.evaluate(() => (window as any)._update_dom())
+    await settled(page)
+
+    const afterSearch = await page.evaluate(cid => {
+      const items = (window as any).__items as any[]
+      const cIdx = items.findIndex(i => i.id == cid)
+      return {
+        hideIndex: (window as any).__hideIndex as number,
+        cIdx,
+        hasTarget: !!document.querySelector('.super-container.target'),
+        scrollTop: document.body.scrollTop,
+        layoutCount: (window as any).__layoutCount as number,
+      }
+    }, CHILD_ID)
+    expect(afterSearch.hasTarget, 'premise: intervening search has no target').toBe(false)
+    expect(afterSearch.hideIndex, 'premise: intervening search raised hideIndex past child rank').toBeGreaterThan(afterDirect.cIdx)
+    expect(afterSearch.cIdx, 'premise: child is folded again after search').toBeGreaterThanOrEqual(afterSearch.hideIndex)
+    expect(Math.abs(afterSearch.scrollTop - premise.header), 'premise: viewport is at the header').toBeLessThanOrEqual(2)
+    expect(afterSearch.layoutCount, 'premise: no extra background layout ran between direct visit and search').toBe(afterDirect.layoutCount + 1)
+
+    // 3. Paste the child's name into the focused MindBox (layout-only path, no select())
+    await expect(mindbox(page)).toBeFocused()
+    await mindbox(page).fill('#e2e_tm_c2_p/c')
+    await expect
+      .poll(
+        () =>
+          page.evaluate(cid => {
+            const el = document.querySelector('.column:not(.hidden) .super-container.target')
+            return !(window as any)._editor_change_pending && (window as any)._mindboxApplied === '#e2e_tm_c2_p/c' && el?.id === 'super-container-' + cid
+          }, CHILD_ID),
+        { message: 'MindBox query for child applied', timeout: 10_000 },
+      )
+      .toBe(true)
+    await expect(page.locator(`#super-container-${CHILD_ID}.target`)).toBeVisible({ timeout: 10_000 })
+    await page.evaluate(() => (window as any)._update_dom())
+    await settled(page)
+
+    const afterRevisit = await page.evaluate(cid => {
+      const items = (window as any).__items as any[]
+      const cIdx = items.findIndex(i => i.id == cid)
+      const cEl = document.getElementById('super-container-' + cid) as HTMLElement
+      const vh = visualViewport!.height
+      const scrollTop = document.body.scrollTop
+      return {
+        cIdx,
+        cTop: cEl.offsetTop,
+        scrollTop,
+        inBand: cEl.offsetTop >= scrollTop && cEl.offsetTop <= scrollTop + vh - 200,
+      }
+    }, CHILD_ID)
+    expect(
+      afterRevisit.cIdx,
+      `premise: child returned at index ${afterRevisit.cIdx} inside preceding cutoff ${afterSearch.hideIndex}`,
+    ).toBeLessThan(afterSearch.hideIndex)
+    expect(afterRevisit.cTop - premise.header, 'premise: child stands far down below tall parent').toBeGreaterThan(1500)
+    expect(
+      afterRevisit.inBand,
+      `searching for the same child again in the MindBox scrolls it into the viewport band (cTop=${afterRevisit.cTop}, scrollTop=${afterRevisit.scrollTop})`,
+    ).toBe(true)
+  } finally {
+    for (const id of createdIds) {
+      try {
+        await db.collection('items').doc(id).delete()
+      } catch {
+        refused++
+      }
+    }
+  }
+  expect(refused, 'server cleanup deleted every created fixture').toBe(0)
+})
