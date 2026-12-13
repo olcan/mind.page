@@ -1047,7 +1047,7 @@ const moveUp = async (page: Page) => {
   const pair = () =>
     page.evaluate(() => {
       const items = (window as any).__items as any[]
-      const plain = (item: any) => !item.pinned && !item.log && !item.hasError && !item.missingTags.length && !item.running && !item.pushable && !item.previewable && !item.editing && !!document.querySelector(`.column:not(.hidden) .container[data-item-id="${item.id}"] .button.index`)
+      const plain = (item: any) => !item.pinned && !item.log && !item.hasError && !item.missingTags.length && !item.pushable && !item.previewable && !item.editing && !!document.querySelector(`.column:not(.hidden) .container[data-item-id="${item.id}"] .button.index`)
       return (items[items.findIndex((item, k) => k > 0 && plain(item) && plain(items[k - 1]) && item.time < items[k - 1].time)]?.id as string) ?? null
     })
   await settled(page)
@@ -1086,8 +1086,9 @@ const writes = (page: Page) => page.evaluate(() => (window as any).__writes as {
 // - A re-ordering: on the LAUNCH'S OWN first view, item code at `_init` and at `_on_welcome` (a reload each), then
 //   in one document the missing tags the launch counts after its first ranking (a touch of the item that leads,
 //   which moves nothing of its own), a touch and a `pushable` mark from a timer of item code and a change from
-//   another client; on a TAG CLICK'S entry a timer's touch, `pushable` taken off, `running` and a change from
-//   another client. Each is written over the entry: the browser's positions, the one it is on and the entry's
+//   another client; on a TAG CLICK'S entry a timer's touch, `pushable` taken off, and a change from
+//   another client (while a timer's `running` flip leaves both order and history untouched since 2026-12-13).
+//   Each re-ordering is written over the entry: the browser's positions, the one it is on and the entry's
 //   own fields as they were, every write since a replacement.
 // - ITEM CODE THAT CHANGES THE QUERY BY ITSELF (review 0, blocker 1), on that final entry with an entry ahead: a
 //   timer's `MindBox.set`, a timer's `select()`, and the selected item deleted by a timer. The query is accepted
@@ -1139,7 +1140,7 @@ test("a change that no user action triggered adds no history entry: a re-orderin
     await firestore().collection('items').doc(saved).update({ time: Date.now() })
   }
   // whether the fixture leads the unpinned items that rank by their times (an old item: only a touch puts it there)
-  const leads = () => page.evaluate(label => (window as any).__items.find((item: any) => !item.pinned && !item.log && !item.missingTags.length && !item.hasError && !item.running && !item.pushable)?.label == label, QUIET)
+  const leads = () => page.evaluate(label => (window as any).__items.find((item: any) => !item.pinned && !item.log && !item.missingTags.length && !item.hasError && !item.pushable)?.label == label, QUIET)
   // the change written over the entry the browser is on: the positions, the one the browser is on and the entry
   // as they were but for the order, which is the one shown; nothing pushed in the writes from `since` on; after a
   // reload (`since` 0) another order among them, the launch's (the order the source changed)
@@ -1232,7 +1233,36 @@ test("a change that no user action triggered adds no history entry: a re-orderin
   await onEntry(() => quiet('pushable'), "a pushable mark taken off by a timer of item code on a tag click's entry")
   await onEntry(() => quiet('touch'), "a touch from a timer of item code on a tag click's entry")
   await onEntry(remote, "a change from another client on a tag click's entry")
-  await onEntry(() => quiet('running'), "a running mark from a timer of item code on a tag click's entry")
+  // since 2026-12-13 `running` keeps the item's time and place, so flipping it from a timer neither reorders
+  // the list nor writes a history entry
+  {
+    await settled(page)
+    const [before, since, order, layoutBefore] = [
+      await places(page),
+      (await writes(page)).length,
+      await orderShown(page),
+      await page.evaluate(() => (window as any).__layoutCount as number),
+    ]
+    await quiet('running')
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            ([label, prev]) =>
+              Boolean((window._item(label, true) as any)?.running) &&
+              (window as any).__layoutCount > prev &&
+              !(window as any)._editor_change_pending &&
+              !(window as any).__layoutPending,
+            [QUIET, layoutBefore] as const,
+          ),
+        { message: "a running mark from a timer of item code on a tag click's entry, premise: running flipped and layout settled", timeout: 15_000 },
+      )
+      .toBe(true)
+    await settled(page)
+    expect(await orderShown(page), "a running mark from a timer keeps order unchanged on a tag click's entry").toBe(order)
+    expect(await places(page), "a running mark from a timer adds no history entry").toEqual(before)
+    expect((await writes(page)).slice(since), "a running mark from a timer performs no history write").toEqual([])
+  }
   // ITEM CODE THAT CHANGES THE QUERY BY ITSELF: accepted, written over the entry, which keeps its place, its
   // index and its `final`; nothing pushed, so the entry ahead stays
   // a keystroke of the user's into the focused MindBox (one trusted input event), and a timer of item code armed

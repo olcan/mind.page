@@ -39,7 +39,7 @@ import { customToken, firestore, install, interceptMindItems, loadUser, secretFo
 // too, and each shows the app's running mark (its phases are at the row). The row after that is
 // the menu's status rows: running and marked items listed between the entries and the lines, the
 // current target first, live refresh while open, click to select named and unnamed items, and the
-// six-row cap (its phases are at the row). The LAST row, on the
+// six-row cap that opens in full on click or tap (its phases are at the row). The LAST row, on the
 // same account as a returning device too, is the sparkle's end: (h) the item's deletion removes
 // it at the task's next look; (i) installed again and watched, a successful sign-out leaves none
 test.describe.configure({ mode: 'serial' })
@@ -1688,8 +1688,8 @@ test("an agent's marks put the running mark on the items it is about to act on",
   const ran = () => page.evaluate(() => ((window as any).__e2e_act_ran as number | undefined) ?? 0)
   const already = await ran()
   await acting([act(noted, 'answering'), act((await savedId(page, CODE))!, 'editing')])
-  // (the two items' lines stand in the list's order, which the marks' own times can turn while
-  // the box names neither: an unordered pair here; the target's place is the status rows' row's)
+  // (the two items' lines stand in the list's order: an unordered pair here; the target's place
+  // is the status rows' row's)
   await expect
     .poll(
       async () => {
@@ -1748,16 +1748,16 @@ test("an agent's marks put the running mark on the items it is about to act on",
     .toEqual(shown(`${AGENT} is working on 1 item\n${NOTED}: ${AGENT}: answering`, { answering: true }))
   await expect.poll(() => ring(CODE), { timeout: WAIT }).toEqual(STILL)
 
-  // (a4) THE APP TELLS EVERY LISTENER OF A STORE'S CHANGE ONCE, whatever a mark does to the
-  // order of the items meanwhile. The #vault item's hook sets and clears `acting` in the middle
-  // of the app's walk over the items, and each such change ranks them at once. Under a query
-  // that #vault and a listener right behind it match, and no marked item: a mark that CLEARS on
-  // an item ahead of them drops that item behind the listener, and a mark that ARRIVES on the
-  // listener moves it ahead of #vault; the listener hears each of the two deliveries once (the
-  // walk, sorted under itself, passed over it). First: an item whose id is a name every object
-  // carries, and that can run: it takes `acting` while it has no element (its hooks are looked
-  // up by that id), and a standing mark on it is drawn with its ring, cleared, and the item
-  // removed, with no error on the page (the app's caches by an item's id have no prototype)
+  // (a4) THE APP TELLS EVERY LISTENER OF A STORE'S CHANGE ONCE, whatever a hook does to the
+  // order of the items meanwhile, while `acting` itself keeps every item's own time and place
+  // (2026-12-13). First: an item whose id is a name every object carries, and that can run:
+  // it takes `acting` while it has no element (its hooks are looked up by that id), and a
+  // standing mark on it is drawn with its ring once its fold opens, cleared, and the item
+  // removed, with no error on the page (the app's caches by an item's id have no prototype).
+  // Second: under a query that #vault, a listener (`HEARD`) and an older item (`OLD`) match,
+  // setting/clearing `acting` leaves their order and times unchanged while `HEARD` hears each
+  // delivery once; then a hook that DOES reorder mid-walk (`pushable` cleared to shift left,
+  // and `touch()` on `HEARD` to move it ahead) still delivers once to `HEARD` (`items = [...items]`).
   const { encryptWithSecret } = await import('../../src/crypto.js')
   const vault_id = await page.evaluate(() => window._item('#vault', true)!.id)
   const vault_time = await page.evaluate(id => (window as any).__item(id).time as number, vault_id)
@@ -1785,7 +1785,14 @@ test("an agent's marks put the running mark on the items it is about to act on",
   expect(named, 'acting is set and cleared on it, with no error').toEqual(['agent: reading', ''])
   await acting([act(noted, 'answering'), act('constructor', 'editing')])
   await expect.poll(() => words([NAMED]), { timeout: WAIT }).toEqual([`${AGENT}: editing`])
-  await page.locator('.column:not(.hidden) .toggle.show').first().click()
+  // since 2026-12-13 `acting` keeps constructor's own older time (vault_time - 1), so it stays
+  // in its own time fold behind any session fold; open closed folds until it mounts
+  for (let clicks = 0; clicks < 4 && !(await on_screen(NAMED)); clicks++) {
+    const show = page.locator('.column:not(.hidden) .toggle.show').first()
+    if ((await show.count()) === 0) break
+    await show.click()
+    await expect.poll(() => page.evaluate(() => !(window as any).__layoutPending), { timeout: WAIT }).toBe(true)
+  }
   await expect.poll(() => ring(NAMED), { timeout: WAIT, message: 'a standing mark on that item: once the line opens, it is drawn with its ring and the mark\'s words' }).toEqual(ACTS('editing'))
   await acting([act(noted, 'answering')])
   await expect.poll(() => ring(NAMED), { timeout: WAIT, message: 'its mark cleared, the ring is gone while the opened group stays open' }).toEqual(STILL)
@@ -1800,42 +1807,68 @@ test("an agent's marks put the running mark on the items it is about to act on",
   // order this phase needs is asserted below, as the page has it)
   const [HEARD, OLD, HEARD_ID, OLD_ID] = ['#e2e_act_heard', '#e2e_act_old', 'e2e-act-heard', 'e2e-act-old']
   await written(HEARD_ID, vault_time - 0.5, `${HEARD} #_listen hears each change of a store, as the proposals do\n` + '```js\nfunction _on_global_store_change(id, remote) {\n  if (remote) window.__e2e_act_heard = (window.__e2e_act_heard || []).concat([id])\n}\n```')
-  await written(OLD_ID, vault_time - 0.75, `${OLD} an old item that can run, as the proposals do\n` + '```js_input\n1\n```')
+  await written(OLD_ID, vault_time - 0.75, `${OLD} #_listen an old item that can run, as the proposals do\n` + '```js\nfunction _on_global_store_change(id, remote) {\n  if (remote && window.__e2e_act_move) { const fn = window.__e2e_act_move; window.__e2e_act_move = null; fn(id) }\n}\n```\n```js_input\n1\n```')
   for (const [label, id] of [[HEARD, HEARD_ID], [OLD, OLD_ID]]) await expect.poll(() => savedId(page, label), { timeout: POLL_MS }).toBe(id)
-  // clear transient pushable left on #vault by (a2)'s Run preview and soft-touch #vault ahead of
-  // HEARD before OLD is marked: without a separate comparator rank for acting, all three match
-  // 'proposals' and order by time (`OLD` > `#vault` > `HEARD`)
-  await page.evaluate(() => {
+  // clear transient pushable left on #vault by (a2)'s Run preview and set distinct times so the three
+  // items matching 'proposals' order by their own times: `#vault` > `HEARD` > `OLD`
+  const places = (ids: string[]) => page.evaluate(ids => ids.map(id => (window as any).__items.findIndex((item: any) => item.id == id) as number), ids)
+  const times = (ids: string[]) => page.evaluate(ids => ids.map(id => (window as any).__items.find((item: any) => item.id == id)?.time as number), ids)
+  await page.evaluate(([heardId, oldId]) => {
     const v = window._item('#vault', true) as any
     if (v?.pushable) v.pushable = false
-    v?.touch()
-  })
-  await acting([act(noted, 'answering'), act(OLD_ID, 'editing')])
-  await expect.poll(async () => (await ring(OLD))?.acting, { timeout: WAIT }).toBe(`${AGENT}: editing`)
-  await page.evaluate(() => (window as any).MindBox.set('proposals'))
-  const places = (ids: string[]) => page.evaluate(ids => ids.map(id => (window as any).__items.findIndex((item: any) => item.id == id) as number), ids)
+    const now = Date.now()
+    const setTime = (id: string, t: number) => void ((window as any).__items.find((item: any) => item.id == id).time = t)
+    setTime(v.id, now - 10_000)
+    setTime(heardId, now - 20_000)
+    setTime(oldId, now - 30_000)
+    ;(window as any).MindBox.set('proposals')
+  }, [HEARD_ID, OLD_ID] as const)
   await expect
-    .poll(async () => (([old, vault, heard]) => [old >= 0 && old < vault, heard - vault])(await places([OLD_ID, vault_id, HEARD_ID])), { timeout: WAIT, message: 'the marked item ahead of #vault, the listener right behind it' })
-    .toEqual([true, 1])
+    .poll(async () => (([vault, heard, old]) => vault >= 0 && vault < heard && heard < old)(await places([vault_id, HEARD_ID, OLD_ID])), { timeout: WAIT, message: 'ordered #vault, HEARD, OLD by their own times' })
+    .toBe(true)
+  const baselinePlaces = await places([vault_id, HEARD_ID, OLD_ID])
+  const baselineTimes = await times([vault_id, HEARD_ID, OLD_ID])
   const heard = () => page.evaluate(id => (((window as any).__e2e_act_heard ?? []) as string[]).filter(from => from == id).length, vault_id)
   await page.evaluate(() => void ((window as any).__e2e_act_heard = []))
-  // clear OLD's mark while marking #vault and HEARD: #vault and HEARD advance to now and OLD drops
-  // behind both during #vault's hook (shift-left on an in-place sort would skip HEARD)
+  // marking OLD keeps order and times unchanged while its ring shows and HEARD hears the delivery once
+  await acting([act(noted, 'answering'), act(OLD_ID, 'editing')])
+  await expect.poll(async () => (await ring(OLD))?.acting, { timeout: WAIT }).toBe(`${AGENT}: editing`)
+  expect(await places([vault_id, HEARD_ID, OLD_ID]), 'marking OLD does not move it ahead of #vault or HEARD').toEqual(baselinePlaces)
+  expect(await times([vault_id, HEARD_ID, OLD_ID]), 'marking OLD does not touch its time').toEqual(baselineTimes)
+  expect(await heard(), 'HEARD hears the delivery once').toBe(1)
+  // mid-walk reorder guard (`items = [...items]`): put OLD ahead of #vault and HEARD via pushable,
+  // then drop OLD.pushable inside OLD's hook during the store delivery (shift-left would skip #vault)
+  await page.evaluate(oldId => {
+    ;(window._item(oldId, true) as any).pushable = true
+    ;(window as any).__e2e_act_heard = []
+    ;(window as any).__e2e_act_move = () => void ((window._item(oldId, true) as any).pushable = false)
+  }, OLD_ID)
+  await expect
+    .poll(async () => (([old, vault, heard]) => old >= 0 && old < vault && vault < heard)(await places([OLD_ID, vault_id, HEARD_ID])), { timeout: WAIT, message: 'pushable OLD ahead of #vault and HEARD' })
+    .toBe(true)
   await acting([act(noted, 'answering'), act(vault_id, 'watching'), act(HEARD_ID, 'reading')])
   await expect.poll(() => ring(OLD), { timeout: WAIT }).toEqual(STILL)
+  await expect.poll(() => ring(HEARD), { timeout: WAIT }).toEqual(ACTS('reading'))
   await expect.poll(async () => (([old, vault, heard]) => old > vault && old > heard)(await places([OLD_ID, vault_id, HEARD_ID])), { timeout: WAIT }).toBe(true)
   expect(await heard(), 'the listener behind #vault hears the delivery that dropped an item ahead of them behind them, once').toBe(1)
+  // mid-walk reorder guard (shift-right): put OLD ahead of #vault and HEARD via pushable again, then
+  // touch HEARD inside OLD's hook so HEARD moves ahead of #vault mid-walk
   await acting([act(noted, 'answering')])
   await expect.poll(() => ring(HEARD), { timeout: WAIT }).toEqual(STILL)
-  await page.evaluate(() => {
-    ;(window._item('#vault', true) as any)?.touch()
+  await page.evaluate(([oldId, heardId]) => {
+    ;(window._item(oldId, true) as any).pushable = true
     ;(window as any).__e2e_act_heard = []
-  })
-  await expect.poll(async () => (([vault, heard]) => vault >= 0 && vault < heard)(await places([vault_id, HEARD_ID])), { timeout: WAIT }).toBe(true)
-  await acting([act(noted, 'answering'), act(HEARD_ID, 'reading')]) // a mark on the listener itself: it moves ahead of #vault
+    ;(window as any).__e2e_act_move = () => {
+      ;(window._item(oldId, true) as any).pushable = false
+      ;(window._item(heardId, true) as any).touch()
+    }
+  }, [OLD_ID, HEARD_ID] as const)
+  await expect.poll(async () => (([old, vault, heard]) => old >= 0 && old < vault && vault < heard)(await places([OLD_ID, vault_id, HEARD_ID])), { timeout: WAIT }).toBe(true)
+  await acting([act(noted, 'answering'), act(HEARD_ID, 'reading')])
   await expect.poll(() => ring(HEARD), { timeout: WAIT }).toEqual(ACTS('reading'))
-  expect((([marked, vault]) => marked < vault)(await places([HEARD_ID, vault_id])), 'the marked listener is ahead of #vault').toBe(true)
-  expect(await heard(), 'the listener that a mark moved ahead of #vault hears that delivery, once').toBe(1)
+  expect((([moved, vault]) => moved < vault)(await places([HEARD_ID, vault_id])), 'touched HEARD moved ahead of #vault mid-walk').toBe(true)
+  expect(await heard(), 'the listener moved ahead of #vault mid-walk hears that delivery, once').toBe(1)
+  await page.evaluate(() => { delete (window as any).__e2e_act_move })
   await acting([act(noted, 'answering')])
   await expect.poll(() => ring(HEARD), { timeout: WAIT }).toEqual(STILL)
 
@@ -1856,7 +1889,8 @@ test("an agent's marks put the running mark on the items it is about to act on",
   // (b2) the editor's step to the next item reaches a marked note (and still passes over a
   // running one): in a targetless search matching this row's items (so row 2's missing-tag
   // diagnostic stays out of the way and remote writes in (c) do not fold NOTED/NEW behind
-  // sessionTime), the marked note ranks first with other visible items right after it
+  // sessionTime), NOTED (just edited in (b), so newest by its own time) ranks first with
+  // other visible items right after it
   await page.evaluate(() => (window as any).MindBox.set('e2e_act'))
   await expect.poll(() => page.evaluate(([notedId]) => (window as any)._mindboxDebounced === false && (window as any).__items[0]?.id === notedId && !(window as any).__items[0]?.saving && !(window as any).__items[0]?.editing && document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden)').length >= 2, [id] as const), { timeout: POLL_MS }).toBe(true)
   const focusMindboxEnd = async () => {
@@ -2056,8 +2090,12 @@ test("an agent's marks put the running mark on the items it is about to act on",
 // row names it in MindBox and closes the menu; (e) an unnamed item's row begins with its own first
 // words, takes a second line on a narrow page instead of being cut (the status is at its end), and
 // clicking it selects its id reference as target so its row comes first on reopen;
-// (f) seven marked items give six rows and "and 1 more"; (g) with nothing marked or running the
-// menu has no status row, and all fixtures and marks are cleaned up
+// (f) seven marked items give six rows and "and 1 more", whose click or tap opens all seven in
+// that menu (while the tooltip keeps six), clicking/tapping the seventh closes and selects it,
+// and reopening starts at six again (checked on desktop and in the non-hover touch context);
+// (f2) 40 marked items in a 600 px high window expand within the window, scroll inside, and keep
+// the first entry in view; (g) with nothing marked or running the menu has no status row, and all
+// fixtures and marks are cleaned up
 test('the sparkle menu lists running and marked items, with the target first', async ({ page, browser }) => {
   const dialogs: string[] = []
   const errors: string[] = []
@@ -2357,7 +2395,9 @@ test('the sparkle menu lists running and marked items, with the target first', a
   await page.keyboard.press('Escape')
   await expect(menu).toHaveCount(0)
 
-  // (f) with seven marked items there are six rows and "and 1 more" (which takes no click)
+  // (f) with seven marked items there are six rows and "and 1 more", whose click opens all seven
+  // in that menu (while the tooltip keeps six); clicking the seventh closes and selects it, and
+  // reopening starts capped at six again (checked on desktop and in the non-hover touch context)
   const moreLabels = ['#e2e_st_d', '#e2e_st_e', '#e2e_st_f']
   for (const label of moreLabels) {
     await page.evaluate(text => void window._create(text), `${label} extra status item`)
@@ -2365,51 +2405,277 @@ test('the sparkle menu lists running and marked items, with the target first', a
   }
   const moreIds = [(await savedId(page, moreLabels[0]))!, (await savedId(page, moreLabels[1]))!, (await savedId(page, moreLabels[2]))!]
   const allIds = [...ids, unnamedId, ...moreIds]
-  await setMarks([
-    [ids[0], 'answering'],
-    [ids[1], 'writing the reply'],
-    [ids[2], 'deleting'],
-    [unnamedId, 'revising'],
-    [moreIds[0], 'checking'],
-    [moreIds[1], 'linking'],
-    [moreIds[2], 'saving'],
-  ])
-  await expect.poll(() => page.evaluate(() => (window as any).__items.filter((i: any) => i.acting).length), { timeout: WAIT }).toBe(7)
-  await node.click()
-  await expect(menu).toBeVisible()
-  const seven = await statusRows(page)
-  expect(seven.length, 'seven marked items produce six item/target rows plus one counting row').toBe(7)
-  expect(seven[0], 'unnamed target stays first among the six shown').toEqual(['target', `${UNNAMED_CUT}: ${AGENT}: revising`])
-  expect(seven.slice(1, 6).map(([kind]) => kind), 'five non-target rows follow').toEqual(['item', 'item', 'item', 'item', 'item'])
-  expect(seven[6], 'seventh row counts the remainder').toEqual(['more', 'and 1 more'])
-  await menu.locator('[data-vault-status="more"]').click()
-  expect(await menu.count(), 'clicking the counting row leaves the menu open').toBe(1)
-  expect(await box(), 'clicking the counting row leaves MindBox unchanged').toBe(`id:${unnamedId}`)
-  await page.keyboard.press('Escape')
-  await expect(menu).toHaveCount(0)
+  const extraIds = Array.from({ length: 33 }, (_, n) => `e2e-st-m${String(n).padStart(2, '0')}`)
+  const boxValueById: Record<string, string> = {
+    [ids[0]]: labels[0],
+    [ids[1]]: labels[1],
+    [ids[2]]: labels[2],
+    [unnamedId]: `id:${unnamedId}`,
+    [moreIds[0]]: moreLabels[0],
+    [moreIds[1]]: moreLabels[1],
+    [moreIds[2]]: moreLabels[2],
+  }
+  const rowTextById: Record<string, string> = {
+    [ids[0]]: `${labels[0]}: ${AGENT}: answering`,
+    [ids[1]]: `${labels[1]}: ${AGENT}: writing the reply`,
+    [ids[2]]: `${labels[2]}: ${AGENT}: deleting`,
+    [unnamedId]: `${UNNAMED_CUT}: ${AGENT}: revising`,
+    [moreIds[0]]: `${moreLabels[0]}: ${AGENT}: checking`,
+    [moreIds[1]]: `${moreLabels[1]}: ${AGENT}: linking`,
+    [moreIds[2]]: `${moreLabels[2]}: ${AGENT}: saving`,
+  }
+  let serverCleanupRefused = 0
+  try {
+    await setMarks([
+      [ids[0], 'answering'],
+      [ids[1], 'writing the reply'],
+      [ids[2], 'deleting'],
+      [unnamedId, 'revising'],
+      [moreIds[0], 'checking'],
+      [moreIds[1], 'linking'],
+      [moreIds[2], 'saving'],
+    ])
+    await expect.poll(() => page.evaluate(() => (window as any).__items.filter((i: any) => i.acting).length), { timeout: WAIT }).toBe(7)
+    const rawOrderF = await pageOrder(allIds)
+    expect(rawOrderF.length, 'all seven fixtures are in window.__items').toBe(7)
+    const expectedOrderF = [unnamedId, ...rawOrderF.filter(id => id != unnamedId)]
+    const seventhId = expectedOrderF[6]
+    await node.click()
+    await expect(menu).toBeVisible()
+    await page.evaluate(() => {
+      ;(window as any).__e2e_status_menu = document.querySelector('[data-vault-sparkle="menu"]')
+    })
+    const seven = await statusRows(page)
+    expect(seven.length, 'seven marked items produce six item/target rows plus one counting row').toBe(7)
+    expect(seven[0], 'unnamed target stays first among the six shown').toEqual(['target', rowTextById[unnamedId]])
+    expect(seven.slice(1, 6).map(([kind]) => kind), 'five non-target rows follow').toEqual(['item', 'item', 'item', 'item', 'item'])
+    expect(seven[6], 'seventh row counts the remainder').toEqual(['more', 'and 1 more'])
+    const moreStyle = await page.evaluate(() => {
+      const el = document.querySelector('[data-vault-sparkle="menu"] > [data-vault-status="more"]') as HTMLElement
+      const s = getComputedStyle(el)
+      return { cursor: s.cursor, color: s.color }
+    })
+    expect(moreStyle, 'counting row takes pointer cursor and keeps its muted color').toEqual({ cursor: 'pointer', color: 'rgb(153, 153, 153)' })
+    await menu.locator('[data-vault-status="more"]').click()
+    expect(await menu.count(), 'clicking the counting row leaves the menu open').toBe(1)
+    expect(await sameMenu(), 'clicking the counting row keeps the same menu element open').toBe(true)
+    expect(await box(), 'clicking the counting row leaves MindBox unchanged').toBe(`id:${unnamedId}`)
+    expect(await statusRows(page), 'clicking the counting row shows all seven item/target rows and no counting row').toEqual(
+      expectedOrderF.map((id, i) => [i == 0 ? 'target' : 'item', rowTextById[id]]),
+    )
+    expect(await menu.locator('[data-vault-status="more"]').count(), 'no counting row remains after expanding').toBe(0)
+    expect((await sparkle(page)).title.split('\n').slice(1), 'sparkle tooltip still caps at six rows plus the count').toEqual(seven.map(([, text]) => text))
+    await menu.locator('[data-vault-status="item"]').last().click()
+    await expect(menu, 'clicking the seventh item row closes the menu').toHaveCount(0, { timeout: WAIT })
+    await expect.poll(box, { timeout: WAIT, message: 'clicking the seventh item row selects it in MindBox' }).toBe(boxValueById[seventhId])
+    await expect
+      .poll(() => page.evaluate(id => (window as any)._mindboxDebounced === false && !!(window as any).__items.find((i: any) => i.savedId == id)?.target, seventhId), {
+        timeout: WAIT,
+      })
+      .toBe(true)
+    await node.click()
+    await expect(menu).toBeVisible()
+    const reopened = await statusRows(page)
+    expect(reopened.length, 'reopened menu starts capped at six rows plus counting row').toBe(7)
+    expect(reopened[0], 'selected seventh item is now first as target').toEqual(['target', rowTextById[seventhId]])
+    expect(reopened.slice(1, 6).map(([kind]) => kind), 'five non-target rows follow on reopen').toEqual(['item', 'item', 'item', 'item', 'item'])
+    expect(reopened[6], 'reopened menu restores "and 1 more"').toEqual(['more', 'and 1 more'])
+    await page.keyboard.press('Escape')
+    await expect(menu).toHaveCount(0)
 
-  // (g) with nothing marked and nothing running the menu has no status row; clean up all fixtures
-  await watched(page, { name: AGENT, took: TOOK, state: 'watching' })
-  await expect.poll(() => page.evaluate(() => (window as any).__items.filter((i: any) => i.running || i.acting).length), { timeout: WAIT }).toBe(0)
-  await node.click()
-  await expect(menu).toBeVisible()
-  expect(await statusRows(page), 'with nothing marked or running the menu has no status row').toEqual([])
-  await page.keyboard.press('Escape')
-  await expect(menu).toHaveCount(0)
+    // non-hover touch context (PHONE: isMobile + hasTouch): a tap on `and 1 more` does the same
+    const phoneCtx = await browser.newContext(PHONE)
+    try {
+      const phone = await phoneCtx.newPage()
+      await returning(phone)
+      expect(await phone.evaluate(() => [matchMedia('(hover: none)').matches, matchMedia('(pointer: coarse)').matches]), 'phone context is non-hover coarse touch').toEqual([
+        true,
+        true,
+      ])
+      await expect.poll(() => phone.evaluate(() => (window as any).__items.filter((i: any) => i.acting).length), { timeout: WAIT }).toBe(7)
+      await phone.evaluate(() => (window as any).MindBox.set(''))
+      await expect
+        .poll(
+          () => phone.evaluate(ids => (window as any)._mindboxDebounced === false && !(window as any).__items.some((i: any) => ids.includes(i.savedId) && i.target), allIds),
+          { timeout: WAIT },
+        )
+        .toBe(true)
+      const phoneOrder = await phone.evaluate(matchIds => {
+        const set = new Set(matchIds)
+        return (window as any).__items
+          .filter((item: any) => set.has(item.savedId ?? item.id))
+          .map((item: any) => (item.savedId ?? item.id) as string) as string[]
+      }, allIds)
+      expect(phoneOrder.length, 'phone page sees all seven marked fixtures').toBe(7)
+      const phoneSeventhId = phoneOrder[6]
+      const phoneSpark = (await phone.locator(NODE).boundingBox())!
+      expect(await tap(phone, phoneSpark.x + phoneSpark.width / 2, phoneSpark.y + phoneSpark.height / 2), 'tap opens phone menu').toBe('node')
+      await expect.poll(async () => (await sparkle(phone)).menus, { timeout: WAIT }).toBe(1)
+      await phone.evaluate(() => {
+        ;(window as any).__e2e_phone_menu = document.querySelector('[data-vault-sparkle="menu"]')
+      })
+      expect(await statusRows(phone), 'phone menu starts with six rows and "and 1 more"').toEqual([
+        ...phoneOrder.slice(0, 6).map(id => ['item', rowTextById[id]]),
+        ['more', 'and 1 more'],
+      ])
+      const moreBox = (await phone.locator('[data-vault-sparkle="menu"] > [data-vault-status="more"]').boundingBox())!
+      expect(await tap(phone, moreBox.x + moreBox.width / 2, moreBox.y + moreBox.height / 2), 'tap lands on the counting row').toBe('and 1 more')
+      expect(
+        await phone.evaluate(
+          () =>
+            document.querySelectorAll('[data-vault-sparkle="menu"]').length == 1 &&
+            document.querySelector('[data-vault-sparkle="menu"]') === (window as any).__e2e_phone_menu,
+        ),
+        'tapping the counting row keeps the same phone menu open',
+      ).toBe(true)
+      expect(await statusRows(phone), 'tapping the counting row shows all seven items and no counting row').toEqual(phoneOrder.map(id => ['item', rowTextById[id]]))
+      expect((await menuChildren(phone)).at(-1), 'sparkle words stay below expanded status rows on phone').toEqual(['tip:sparkle', `${AGENT} is working on 7 items`])
+      const phoneSeventh = phone.locator('[data-vault-sparkle="menu"] > [data-vault-status="item"]').last()
+      await phoneSeventh.scrollIntoViewIfNeeded()
+      const seventhBox = (await phoneSeventh.boundingBox())!
+      expect(await tap(phone, seventhBox.x + seventhBox.width / 2, seventhBox.y + seventhBox.height / 2), 'tap lands on the seventh item row').toBe(rowTextById[phoneSeventhId])
+      await expect.poll(async () => (await sparkle(phone)).menus, { timeout: WAIT }).toBe(0)
+      await expect
+        .poll(() => phone.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value), { timeout: WAIT })
+        .toBe(boxValueById[phoneSeventhId])
+      await expect
+        .poll(() => phone.evaluate(id => (window as any)._mindboxDebounced === false && !!(window as any).__items.find((i: any) => i.savedId == id)?.target, phoneSeventhId), {
+          timeout: WAIT,
+        })
+        .toBe(true)
+      const phoneSparkAgain = (await phone.locator(NODE).boundingBox())!
+      expect(await tap(phone, phoneSparkAgain.x + phoneSparkAgain.width / 2, phoneSparkAgain.y + phoneSparkAgain.height / 2), 'second tap reopens phone menu').toBe('node')
+      await expect.poll(async () => (await sparkle(phone)).menus, { timeout: WAIT }).toBe(1)
+      const phoneReopened = await statusRows(phone)
+      expect(phoneReopened.length, 'reopened phone menu starts at six rows plus counting row').toBe(7)
+      expect(phoneReopened[0], 'selected seventh item is now first on phone').toEqual(['target', rowTextById[phoneSeventhId]])
+      expect(phoneReopened[6], 'reopened phone menu restores "and 1 more"').toEqual(['more', 'and 1 more'])
+    } finally {
+      await phoneCtx.close()
+    }
 
-  await page.evaluate(allIds => {
-    delete (window as any).__e2e_status_menu
-    for (const id of allIds) void window._item(id, true)?.delete(false)
-    ;(window as any).MindBox.set('')
-  }, allIds)
-  await expect
-    .poll(() => page.evaluate(allIds => (window as any).__items.some((i: any) => allIds.includes(i.savedId) || allIds.includes(i.id)), allIds), { timeout: POLL_MS })
-    .toBe(false)
-  await page.waitForFunction(
-    () => (window as any)._mindboxDebounced === false && (window as any).__items.every((item: any) => !item.saveTask && !item.saving && !item.unackedWrites?.length),
-    null,
-    { timeout: POLL_MS },
-  )
+    // (f2) 40 marked items in a 600 px high window: after clicking `and 34 more`, all 40 rows
+    // show, the menu stays within the window, scrolls inside, and keeps its first entry in view
+    const { encryptWithSecret } = await import('../../src/crypto.js')
+    const baseTime = Date.now() - 10_000
+    const createBatch = firestore().batch()
+    for (let n = 0; n < extraIds.length; n++) {
+      const id = extraIds[n]
+      const text = `#e2e_st_m${String(n).padStart(2, '0')} extra batch status item`
+      const cipher = await encryptWithSecret(JSON.stringify({ text, attr: null }), SECRET)
+      createBatch.set(firestore().collection('items').doc(id), { user: USER.uid, time: baseTime - n, hidden: false, text: null, attr: null, cipher })
+    }
+    await createBatch.commit()
+    await expect.poll(() => page.evaluate(ids => ids.every(id => !!window._item(id, true)), extraIds), { timeout: POLL_MS }).toBe(true)
+    await page.evaluate(
+      ([ids, agent]) => {
+        for (let n = 0; n < ids.length; n++) (window._item(ids[n], true) as any).acting = `${agent}: batch ${n}`
+      },
+      [extraIds, AGENT] as const,
+    )
+    await expect.poll(() => page.evaluate(() => (window as any).__items.filter((i: any) => i.acting).length), { timeout: WAIT }).toBe(40)
+    await page.setViewportSize({ width: size.width, height: 600 })
+    await node.click()
+    await expect(menu).toBeVisible()
+    await page.evaluate(() => {
+      ;(window as any).__e2e_status_menu = document.querySelector('[data-vault-sparkle="menu"]')
+    })
+    const before40 = await statusRows(page)
+    expect([before40.length, before40[6]], '40 marked items start with six rows and "and 34 more"').toEqual([7, ['more', 'and 34 more']])
+    await menu.locator('[data-vault-status="more"]').click()
+    expect(await sameMenu(), 'clicking "and 34 more" keeps the same menu open').toBe(true)
+    const after40 = await statusRows(page)
+    expect([after40.length, after40.every(([kind]) => kind == 'item' || kind == 'target')], 'all 40 rows show with no counting row').toEqual([40, true])
+    const fit40 = await page.evaluate(() => {
+      const menu = document.querySelector('[data-vault-sparkle="menu"]') as HTMLElement
+      const menuBox = menu.getBoundingClientRect()
+      const entry = menu.querySelector('button') as HTMLElement
+      const entryBox = entry.getBoundingClientRect()
+      const rows = [...menu.querySelectorAll('[data-vault-status]')] as HTMLElement[]
+      const insideWindow = (box: DOMRect) => box.top >= 0 && box.left >= 0 && box.bottom <= window.innerHeight && box.right <= window.innerWidth
+      const insideMenu = (box: DOMRect) => box.top >= menuBox.top && box.bottom <= menuBox.bottom
+      const entryInView =
+        insideWindow(entryBox) &&
+        insideMenu(entryBox) &&
+        document.elementFromPoint(entryBox.left + entryBox.width / 2, entryBox.top + entryBox.height / 2) === entry
+      const beforeScroll = {
+        innerHeight: window.innerHeight,
+        menuWithinWindow: menuBox.height <= window.innerHeight && insideWindow(menuBox),
+        scrollsInside: menu.scrollHeight > menu.clientHeight && ['auto', 'scroll'].includes(getComputedStyle(menu).overflowY),
+        scrollTopAtStart: menu.scrollTop,
+        entryIsFirst: menu.firstElementChild === entry,
+        entryInView,
+        rowCount: rows.length,
+      }
+      menu.scrollTop = menu.scrollHeight
+      const lastRow = rows[rows.length - 1]
+      const lastBox = lastRow.getBoundingClientRect()
+      const lastInView =
+        menu.scrollTop > 0 &&
+        insideWindow(lastBox) &&
+        insideMenu(lastBox) &&
+        document.elementFromPoint(lastBox.left + lastBox.width / 2, lastBox.top + lastBox.height / 2) === lastRow
+      return { ...beforeScroll, lastInView }
+    })
+    expect(fit40, 'with 40 rows in a 600 px window, the menu fits inside the window, scrolls inside, keeps its first entry in view, and reaches the 40th row on scroll').toEqual({
+      innerHeight: 600,
+      menuWithinWindow: true,
+      scrollsInside: true,
+      scrollTopAtStart: 0,
+      entryIsFirst: true,
+      entryInView: true,
+      rowCount: 40,
+      lastInView: true,
+    })
+    await page.keyboard.press('Escape')
+    await expect(menu).toHaveCount(0)
+    await page.setViewportSize(size)
+    await page.evaluate(ids => {
+      for (const id of ids) {
+        const item = window._item(id, true) as any
+        if (item) item.acting = ''
+      }
+    }, extraIds)
+    const delExtra = firestore().batch()
+    for (const id of extraIds) delExtra.delete(firestore().collection('items').doc(id))
+    await delExtra.commit()
+    await expect
+      .poll(() => page.evaluate(ids => (window as any).__items.some((i: any) => ids.includes(i.savedId) || ids.includes(i.id)), extraIds), { timeout: POLL_MS })
+      .toBe(false)
+
+    // (g) with nothing marked and nothing running the menu has no status row; clean up all fixtures
+    await watched(page, { name: AGENT, took: TOOK, state: 'watching' })
+    await expect.poll(() => page.evaluate(() => (window as any).__items.filter((i: any) => i.running || i.acting).length), { timeout: WAIT }).toBe(0)
+    await node.click()
+    await expect(menu).toBeVisible()
+    expect(await statusRows(page), 'with nothing marked or running the menu has no status row').toEqual([])
+    await page.keyboard.press('Escape')
+    await expect(menu).toHaveCount(0)
+
+    await page.evaluate(allIds => {
+      delete (window as any).__e2e_status_menu
+      for (const id of allIds) void window._item(id, true)?.delete(false)
+      ;(window as any).MindBox.set('')
+    }, allIds)
+    await expect
+      .poll(() => page.evaluate(allIds => (window as any).__items.some((i: any) => allIds.includes(i.savedId) || allIds.includes(i.id)), allIds), { timeout: POLL_MS })
+      .toBe(false)
+    await page.waitForFunction(
+      () => (window as any)._mindboxDebounced === false && (window as any).__items.every((item: any) => !item.saveTask && !item.saving && !item.unackedWrites?.length),
+      null,
+      { timeout: POLL_MS },
+    )
+  } finally {
+    await page.setViewportSize(size).catch(() => {})
+    for (const id of [...extraIds, ...allIds]) {
+      try {
+        await firestore().collection('items').doc(id).delete()
+      } catch {
+        serverCleanupRefused++
+      }
+    }
+  }
+  expect(serverCleanupRefused, 'all fixture items deleted on the server with zero refusals').toBe(0)
   expect(dialogs, 'no alert of the sparkle or status rows').toEqual([])
   expect(errors, 'no page error during status rows checks').toEqual([])
 })

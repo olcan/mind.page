@@ -3712,8 +3712,9 @@ test('up with two modifiers scrolls to the top from every context, with a histor
 
 test('time rows regroup on a query change, not on every layout: a passive re-ranking inserts no row above the item being read; the next query change regroups', async ({ page }) => {
   // the owner (2026-10-05): reading an item with its children below, a time row ("now") appeared above it
-  // and pushed everything down whenever a passive re-ranking (an item's running state, a remote change)
-  // soft-touched the named item to now; a reload showed it at once. The geometry: the item's ancestor is
+  // and pushed everything down whenever a passive re-ranking (a remote change, an item's running-state
+  // refresh) soft-touched the named item to now (since 2026-12-13 running itself no longer touches a
+  // running item's time, though its setter still triggers onEditorChange); a reload showed it at once. The geometry: the item's ancestor is
   // listed above it as context, in the same time group, so the item had no row of its own until its
   // bucket changed. The layout now regroups the time rows on a query change (the input a reader expects
   // to re-lay the page out); every other layout keeps each row as it is, its text refreshed
@@ -3749,8 +3750,8 @@ test('time rows regroup on a query change, not on every layout: a passive re-ran
   const [rootIndex, itemIndex] = await order()
   expect(rootIndex, 'the root listed above the item, as context').toBeLessThan(itemIndex)
   const before = await gap()
-  // the passive re-ranking: the item soft-touched to now (as a running-state change or a remote change does
-  // through onEditorChange); before the fix a "now" row appeared above it; now the rows stay, the item unmoved
+  // the passive re-ranking: the item soft-touched to now (as a remote change or other passive onEditorChange
+  // did to the named item on an ordinary visit); before the fix a "now" row appeared above it; now the rows stay, the item unmoved
   await page.evaluate(label => (window._item(label, true) as any).touch(), ITEM)
   await expect.poll(() => page.evaluate(label => Date.now() - (window as any).__items.find((i: any) => i.label == label).time < 60_000, ITEM)).toBe(true)
   expect(await rows(), 'no row above the item being read').toEqual(['1h', null])
@@ -3880,8 +3881,8 @@ test('time rows: the arrows navigate through a query change, which regroups noth
   // the query change
   const gap = () => page.evaluate(labels => labels.map(label => window._item(label, true)!.elem!.querySelector(':scope > .container')!.getBoundingClientRect().top).reduce((a, b) => b - a), [ROOT, ITEM])
   const before = await gap()
-  // the passive re-ranking: the item soft-touched to now (as a running-state change or a remote change does
-  // through onEditorChange); the rows kept, the child shown still (revealed again should the count hide it)
+  // the passive re-ranking: the item soft-touched to now (as a remote change or other passive onEditorChange
+  // did to the named item on an ordinary visit); the rows kept, the child shown still (revealed again should the count hide it)
   await page.evaluate(label => (window._item(label, true) as any).touch(), ITEM)
   await expect.poll(() => page.evaluate(label => Date.now() - (window as any).__items.find((i: any) => i.label == label).time < 60_000, ITEM)).toBe(true)
   await reveal(CHILD)
@@ -7770,9 +7771,10 @@ test('deleting a parent with items under it asks in the app modal, lists them, o
 
 test('kept times survive passive re-rankings while the box holds the query, for Option+PageDown and Option-click, while plain clicks and leaving the query touch as before', async ({ page }) => {
   // the owner (2026-11-27): Option+PageDown (and Option-click / arrow navigation / Back) keeps
-  // times, so later passive re-rankings (remote change, running state, unrelated touch, etc.) must
-  // not soft-touch the named item while the box holds that query; a plain click or leaving the
-  // query ends the kept visit and touches as before
+  // times, so later passive re-rankings (remote change, running-state refresh, unrelated touch, etc.)
+  // must not soft-touch the named item while the box holds that query (since 2026-12-13 running no
+  // longer soft-touches the running item either); a plain click or leaving the query ends the kept
+  // visit and touches as before
   const pageErrors: string[] = []
   page.on('pageerror', err => pageErrors.push(String(err)))
   await loadAdmin(page)

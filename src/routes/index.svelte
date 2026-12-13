@@ -794,7 +794,7 @@
       countRunning(_item, running) // update running count (and at 0, the end of what the mark showed of the run)
       if (change) {
         lastEditorChangeTime = 0 // disable debounce even if editor focused
-        onEditorChange(editorText) // trigger re-ranking since running can affect it
+        onEditorChange(editorText) // refresh items and layout (running does not affect rank or time)
       }
     }
     get saving(): boolean {
@@ -1533,8 +1533,9 @@
     // AN AGENT ABOUT TO ACT ON THIS ITEM: its words (html, as status is stored, through
     // statusHtml), or '' when none. in-tab state, never saved or synced. unlike status, the
     // getter always reads the record, whether the item has an element on the page or not; an
-    // empty or missing value clears it. a change between none and some re-ranks the items as
-    // `running` does; a change of the words alone updates the ring in place without re-ranking
+    // empty or missing value clears it. a change between none and some refreshes items and layout
+    // via onEditorChange as `running` does (without affecting the item's rank or time); a change
+    // of the words alone updates the ring in place
     get acting(): string {
       return items[indexFromId.get(this.id)]?.acting ?? ''
     }
@@ -1547,7 +1548,7 @@
       itemShowStatus(this.id, { acting: next })
       if (change) {
         lastEditorChangeTime = 0 // disable debounce even if editor focused
-        onEditorChange(editorText) // trigger re-ranking since acting can affect it
+        onEditorChange(editorText) // refresh items and layout (acting does not affect rank or time)
       }
     }
 
@@ -3757,11 +3758,12 @@
       logFailedTests(item, failedTests) // always: the empty case clears the memo
     })
 
-    // Update (but not save yet) times for editing, running, and acting non-log items to maintain
-    // ordering among running/acting/editing items within their sort level (see ordering logic below)
+    // Update (but not save yet) times for editing non-log items to maintain ordering among
+    // editing items within their sort level (see ordering logic below); running and acting items
+    // keep their own time and place in the list
     let now = Date.now()
     items.forEach(item => {
-      if ((item.editing || item.running || item.acting) && !item.log) item.time = now
+      if (item.editing && !item.log) item.time = now
     })
 
     if (!keep_times) {
