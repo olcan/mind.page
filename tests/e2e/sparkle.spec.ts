@@ -1867,6 +1867,13 @@ test("an agent's marks put the running mark on the items it is about to act on",
       const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
       ta.selectionStart = ta.selectionEnd = ta.value.length
     })
+    // the step key steps only with the page at its top: scrolled, the editor takes Ctrl/Cmd with
+    // an arrow as "bring the top back into view" (Editor.svelte, onScrollTop) and does nothing
+    // else. A click earlier in this row can leave the page scrolled, since the driver scrolls a
+    // target that is partly below the window into view (the group's toggle, by 45 px, once the
+    // #vault item's text got shorter on 2026-12-13), and nothing brings the page back
+    await page.evaluate(() => void (document.body.scrollTop = (document.querySelector('.header') as HTMLElement).offsetTop))
+    await expect.poll(() => page.evaluate(() => document.body.scrollTop <= (document.querySelector('.header') as HTMLElement).offsetTop + 2), { timeout: WAIT, message: 'the page is at its top before the step key' }).toBe(true)
   }
   await focusMindboxEnd()
   await page.keyboard.press('Control+ArrowDown')
