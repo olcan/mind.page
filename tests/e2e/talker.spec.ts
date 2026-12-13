@@ -35,6 +35,7 @@ const IDLE_SHOT_PATH = process.env.TALKER_IDLE_SHOT_PATH || ''
 const LISTENING_SHOT_PATH = process.env.TALKER_LISTENING_SHOT_PATH || ''
 const POCKET_SHOT_PATH = process.env.TALKER_POCKET_SHOT_PATH || ''
 const PILL_SHOTS_DIR = process.env.TALKER_PILL_SHOTS_DIR || ''
+const MEDIA_SHOT_PATH = process.env.TALKER_MEDIA_SHOT_PATH || ''
 
 type SonioxRecord = {
   url: string
@@ -1598,6 +1599,280 @@ test('voice pill in lower toolbar at 420x912 docks full-width glass sheet and fa
     await ctx.close()
     try {
       await cleanPillUser()
+    } catch {
+      cleanupRefusals++
+    }
+  }
+  expect(cleanupRefusals).toBe(0)
+})
+
+test('media switch fits in one row at 420x912 under coarse pointer and turns off earbuds on tap', async ({
+  browser,
+}) => {
+  const mediaUser: TestUser = {
+    uid: 'talker_e2e_media',
+    displayName: 'Talker Media',
+    email: 'talker-media@e2e.test',
+  }
+  const cleanMediaUser = async () => {
+    const db = firestore()
+    for (const col of ['items', 'history']) {
+      const snap = await db.collection(col).where('user', '==', mediaUser.uid).get()
+      for (let i = 0; i < snap.docs.length; i += 400) {
+        const batch = db.batch()
+        for (const doc of snap.docs.slice(i, i + 400)) batch.delete(doc.ref)
+        await batch.commit()
+      }
+    }
+    await db.collection('users').doc(mediaUser.uid).delete()
+  }
+
+  let cleanupRefusals = 0
+  await cleanMediaUser()
+  const ctx = await browser.newContext({
+    viewport: { width: 420, height: 912 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+  })
+  const page = await ctx.newPage()
+  try {
+    const pageErrors: string[] = []
+    page.on('pageerror', err => pageErrors.push(String(err)))
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+
+    await page.addInitScript(() => {
+      if (window !== window.top || !location.protocol.startsWith('http')) return
+      const handlers: Record<string, MediaSessionActionHandler | undefined> = {}
+      const keepalives: HTMLAudioElement[] = []
+      const spy = { handlers, keepalives, keepalivePlaying: 0, keepalivePauseCalls: 0 }
+      const origCreate = document.createElement.bind(document)
+      document.createElement = ((tag: string, options?: ElementCreationOptions) => {
+        const el = origCreate(tag, options)
+        if (tag.toLowerCase() === 'audio') {
+          const media = el as HTMLAudioElement
+          const origPause = media.pause.bind(media)
+          media.pause = () => {
+            if (keepalives.includes(media)) spy.keepalivePauseCalls++
+            return origPause()
+          }
+          media.addEventListener('playing', () => {
+            if (media.loop && !media.muted && media.src.startsWith('data:audio/wav;base64,')) {
+              if (!keepalives.includes(media)) keepalives.push(media)
+              spy.keepalivePlaying++
+            }
+          })
+        }
+        return el
+      }) as typeof document.createElement
+      const ms = navigator.mediaSession
+      if (ms && typeof ms.setActionHandler === 'function') {
+        const origSet = ms.setActionHandler.bind(ms)
+        ms.setActionHandler = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
+          origSet(action, handler)
+          if (handler === null) delete handlers[action]
+          else handlers[action] = handler
+        }
+      }
+      ;(window as unknown as { __talkerMediaSwitchSpy: typeof spy }).__talkerMediaSwitchSpy = spy
+    })
+
+    await installStandIns(page)
+
+    const token = await customToken(mediaUser)
+    await page.goto('/')
+    await page.waitForFunction(() => !!window.firebase?.auth?.signInWithCustomToken, null, { timeout: 30_000 })
+    await page.evaluate(tok => {
+      sessionStorage.setItem('mindpage_signin_pending', '1')
+      document.cookie = '__session=signin_pending;max-age=600'
+      void window.firebase.auth.signInWithCustomToken(window.firebase.auth.getAuth(window.firebase), tok)
+    }, token)
+    await expect
+      .poll(() => page.evaluate(() => window._init_time > 0 && window._readonly === false).catch(() => false), {
+        timeout: 90_000,
+      })
+      .toBe(true)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+
+    expect(await install(page, 'key_buttons'), '/_install key_buttons').toBeNull()
+    expect(await install(page, 'talker'), '/_install talker').toBeNull()
+    await waitWritesSettled(page, '#key_buttons')
+    await waitWritesSettled(page, '#talker')
+    await waitAllSaved(page)
+
+    await page.reload({ timeout: 60_000 })
+    await waitForApp(page)
+    await page.evaluate(
+      ({ sonioxKey, xaiKey }) => {
+        localStorage.setItem('mindpage_soniox_api_key', sonioxKey)
+        localStorage.setItem('mindpage_xai_api_key', xaiKey)
+      },
+      { sonioxKey: FAKE_SONIOX_KEY, xaiKey: FAKE_XAI_KEY }
+    )
+    expect(pageErrors).toEqual([])
+
+    const pill = page.locator('[data-key-buttons="pill"]')
+    const panel = page.locator('.talker-panel')
+    const soundsBtn = panel.locator('.talker-options').getByRole('button', { name: 'Sounds', exact: true })
+    const earbudsBtn = panel.locator('.talker-options').getByRole('button', { name: 'Earbuds', exact: true })
+    const pocketBtn = panel.locator('.talker-options').getByRole('button', { name: 'Pocket', exact: true })
+    const mediaBtn = panel.locator('.talker-options').getByRole('button', { name: 'Media', exact: true })
+
+    await expect(pill).toBeVisible()
+    const pillBox = (await pill.boundingBox())!
+    await page.touchscreen.tap(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2)
+    await expect(panel).toBeVisible()
+    await expect(soundsBtn).toBeVisible()
+    await expect(earbudsBtn).toBeVisible()
+    await expect(pocketBtn).toBeVisible()
+    await expect(mediaBtn).toBeVisible()
+
+    const geom = await page.evaluate(() => {
+      const p = document.querySelector('.talker-panel') as HTMLElement
+      const pr = p.getBoundingClientRect()
+      const switches = ['sounds', 'earbuds', 'pocket', 'media'].map(id => {
+        const el = p.querySelector(`[data-talker-switch="${id}"]`) as HTMLElement
+        const r = el.getBoundingClientRect()
+        return {
+          id,
+          text: el.textContent ?? '',
+          left: Math.round(r.left * 10) / 10,
+          right: Math.round(r.right * 10) / 10,
+          top: Math.round(r.top * 10) / 10,
+          bottom: Math.round(r.bottom * 10) / 10,
+          width: Math.round(r.width * 10) / 10,
+          height: Math.round(r.height * 10) / 10,
+        }
+      })
+      const keysEl = p.querySelector('.talker-options .talker-keys') as HTMLElement | null
+      const kr = keysEl ? keysEl.getBoundingClientRect() : null
+      return {
+        coarse: matchMedia('(pointer: coarse)').matches,
+        vw: window.innerWidth,
+        docScrollW: document.documentElement.scrollWidth,
+        panelLeft: Math.round(pr.left * 10) / 10,
+        panelRight: Math.round(pr.right * 10) / 10,
+        panelClientW: p.clientWidth,
+        panelScrollW: p.scrollWidth,
+        switches,
+        keys: kr
+          ? {
+              left: Math.round(kr.left * 10) / 10,
+              right: Math.round(kr.right * 10) / 10,
+              top: Math.round(kr.top * 10) / 10,
+              bottom: Math.round(kr.bottom * 10) / 10,
+              width: Math.round(kr.width * 10) / 10,
+              height: Math.round(kr.height * 10) / 10,
+            }
+          : null,
+      }
+    })
+    expect(geom.coarse).toBe(true)
+    expect(geom.vw).toBe(420)
+    expect(geom.docScrollW).toBeLessThanOrEqual(geom.vw)
+    expect(geom.panelScrollW).toBeLessThanOrEqual(geom.panelClientW)
+    for (let i = 0; i < geom.switches.length; i++) {
+      const sw = geom.switches[i]
+      expect(sw.height, `${sw.id} coarse touch height >= 44 px`).toBeGreaterThanOrEqual(44)
+      expect(sw.left, `${sw.id} inside panel left`).toBeGreaterThanOrEqual(geom.panelLeft)
+      expect(sw.right, `${sw.id} inside panel right`).toBeLessThanOrEqual(geom.panelRight)
+      expect(Math.abs(sw.top - geom.switches[0].top), `${sw.id} on same row top`).toBeLessThanOrEqual(1)
+      expect(Math.abs(sw.bottom - geom.switches[0].bottom), `${sw.id} on same row bottom`).toBeLessThanOrEqual(1)
+      if (i > 0) {
+        expect(sw.left, `${sw.id} right of ${geom.switches[i - 1].id} without overlap`).toBeGreaterThan(
+          geom.switches[i - 1].right
+        )
+      }
+    }
+    expect(geom.keys).not.toBeNull()
+    expect(geom.keys!.left).toBeGreaterThan(geom.switches[3].right)
+    expect(geom.keys!.right).toBeLessThanOrEqual(geom.panelRight)
+    expect(Math.abs(geom.keys!.top - geom.switches[0].top)).toBeLessThanOrEqual(1)
+
+    // 1. Tap Media directly -> turns on and persists
+    await expect(mediaBtn).toHaveAttribute('aria-pressed', 'false')
+    await expect(earbudsBtn).toHaveAttribute('aria-pressed', 'false')
+    const mediaBox = (await mediaBtn.boundingBox())!
+    await page.touchscreen.tap(mediaBox.x + mediaBox.width / 2, mediaBox.y + mediaBox.height / 2)
+    await expect(mediaBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(await page.evaluate(() => localStorage.getItem('mindpage_talker_media'))).toBe('1')
+    if (MEDIA_SHOT_PATH) {
+      mkdirSync(dirname(MEDIA_SHOT_PATH), { recursive: true })
+      await page.screenshot({ path: MEDIA_SHOT_PATH })
+    }
+
+    // 2. Tap Media again -> turns off
+    await page.touchscreen.tap(mediaBox.x + mediaBox.width / 2, mediaBox.y + mediaBox.height / 2)
+    await expect(mediaBtn).toHaveAttribute('aria-pressed', 'false')
+    expect(await page.evaluate(() => localStorage.getItem('mindpage_talker_media'))).toBe('0')
+
+    // 3. Turn Earbuds on, then tap Media -> Media turns on and Earbuds turns off (UI, storage, handlers, keepalive)
+    const earbudsBox = (await earbudsBtn.boundingBox())!
+    await page.touchscreen.tap(earbudsBox.x + earbudsBox.width / 2, earbudsBox.y + earbudsBox.height / 2)
+    await expect(earbudsBtn).toHaveAttribute('aria-pressed', 'true')
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const spy = (
+            window as unknown as {
+              __talkerMediaSwitchSpy?: {
+                handlers: Record<string, unknown>
+                keepalives: HTMLAudioElement[]
+                keepalivePlaying: number
+              }
+            }
+          ).__talkerMediaSwitchSpy
+          return {
+            handlers: Object.keys(spy?.handlers ?? {}).sort(),
+            playing: spy?.keepalivePlaying ?? 0,
+            paused: spy?.keepalives.every(el => el.paused) ?? true,
+          }
+        })
+      )
+      .toEqual({
+        handlers: ['nexttrack', 'pause', 'play', 'previoustrack', 'togglemicrophone'],
+        playing: 1,
+        paused: false,
+      })
+
+    const mediaBoxAfterEb = (await mediaBtn.boundingBox())!
+    await page.touchscreen.tap(mediaBoxAfterEb.x + mediaBoxAfterEb.width / 2, mediaBoxAfterEb.y + mediaBoxAfterEb.height / 2)
+    await expect(mediaBtn).toHaveAttribute('aria-pressed', 'true')
+    await expect(mediaBtn).toHaveClass(/\bon\b/)
+    await expect(earbudsBtn).toHaveAttribute('aria-pressed', 'false')
+    await expect(earbudsBtn).not.toHaveClass(/\bon\b/)
+    const afterMedia = await page.evaluate(() => {
+      const spy = (
+        window as unknown as {
+          __talkerMediaSwitchSpy?: {
+            handlers: Record<string, unknown>
+            keepalives: HTMLAudioElement[]
+            keepalivePauseCalls: number
+          }
+        }
+      ).__talkerMediaSwitchSpy
+      return {
+        mediaStore: localStorage.getItem('mindpage_talker_media'),
+        earbudsStore: localStorage.getItem('mindpage_talker_earbuds'),
+        handlers: Object.keys(spy?.handlers ?? {}).sort(),
+        allPaused: spy?.keepalives.every(el => el.paused) ?? false,
+        pauseCalls: spy?.keepalivePauseCalls ?? 0,
+      }
+    })
+    expect(afterMedia).toEqual({
+      mediaStore: '1',
+      earbudsStore: '0',
+      handlers: [],
+      allPaused: true,
+      pauseCalls: 1,
+    })
+    expect(pageErrors).toEqual([])
+  } finally {
+    await ctx.close()
+    try {
+      await cleanMediaUser()
     } catch {
       cleanupRefusals++
     }
