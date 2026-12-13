@@ -1649,6 +1649,7 @@
       )
 
       const evaljs_orig = evaljs // original evaljs passed to eval()
+      const context_binding = 'const __eval_context = window._item_eval_context[window._item_eval_context.length - 1];'
       let deps_unreplaced = '' // a token-free dependency part, spliced in at DEPS_MARK after the replacement passes
 
       // no wrapping or context prefix in debug mode (since already self-contained and wrapped)
@@ -1759,6 +1760,9 @@
           !options['read_only'] ? [] : ['const _item = (n,s,ro) => window._item(n,s,ro,_id);'],
           'const _this = _item(_id);',
           'const __this = __item(_id);',
+          // capture options.context synchronously at script entry (only when requested by
+          // bind_context) so async items/deps still see their arguments after eval() pops the stack
+          !options['bind_context'] ? [] : [context_binding],
           evaljs,
         ]
           .flat()
@@ -1813,8 +1817,23 @@
       // evaluation was a fifth of an evaluation's cost, tmp/init_perf): an enumerable getter, so
       // the store lists its triggers and reads as before
       const debug_text = evaljs
+      const debug_context = !options['debug'] && options['bind_context'] ? options['context'] : undefined
       Object.defineProperty(this.debug_store, options['trigger'] || 'other', {
-        get: () => appendBlock(`\`eval(…)\` on ${stack}`, 'js_input', addLineNumbers(debug_text)),
+        get: () => {
+          let text = debug_text
+          if (debug_context !== undefined) {
+            // inline the serialized tuple only in the lazy debug script so /debug remains
+            // self-contained on Run (which passes no context); escape $ and @ because debug runs
+            // still repeat the macro and $token passes above
+            const literal = JSON.stringify(debug_context)
+              .replace(/\$/g, '\\u0024')
+              .replace(/@/g, '\\u0040')
+              .replace(/\u2028/g, '\\u2028')
+              .replace(/\u2029/g, '\\u2029')
+            text = text.replace(context_binding, () => `const __eval_context = ${literal};`)
+          }
+          return appendBlock(`\`eval(…)\` on ${stack}`, 'js_input', addLineNumbers(text))
+        },
         enumerable: true,
         configurable: true,
       })
@@ -5983,15 +6002,18 @@
           items.forEach(item => {
             if (!item.listen && item.id != id) return // must be listener or self
             if (!itemDefinesFunction(item, '_on_item_change')) return
+            // pass the six notification arguments through options.context instead of interpolating
+            // them into the call text, so a fixed listener with a fixed expanded prefix can reuse
+            // compiled code (code macros still run per evaluation, and identical source alone does
+            // not guarantee a single retained script or cache entry)
             Promise.resolve(
-              _item(item.id).eval(
-                `_on_item_change('${id}','${label}','${prev_label}',${deleted},${remote},${dependency})`,
-                {
-                  trigger: item.listen ? 'listen' : 'change',
-                  async: item.deepasync, // run async if item is async or has async deps
-                  async_simple: true, // use simple wrapper (e.g. no output/logging into item) if async
-                }
-              )
+              _item(item.id).eval('_on_item_change(...__eval_context)', {
+                trigger: item.listen ? 'listen' : 'change',
+                async: item.deepasync, // run async if item is async or has async deps
+                async_simple: true, // use simple wrapper (e.g. no output/logging into item) if async
+                context: [id, label, prev_label, deleted, remote, dependency],
+                bind_context: true,
+              })
             ).catch(e => {}) // already logged
           })
         })

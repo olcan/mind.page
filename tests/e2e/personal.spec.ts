@@ -4757,3 +4757,684 @@ test('isolating emulator WebChannel POSTs forwards Listen and Write on distinct 
     await new Promise<void>(resolve => server.close(() => resolve()))
   }
 })
+
+test('a remote change to an item with 150 dependents notifies listeners once per affected item with one script text per listener', async ({ page, browser }) => {
+  const { encryptWithSecret } = await import('../../src/crypto.js')
+  const secret = secretFor(ALICE, PHRASE)
+  const ROOT = '#e2e_lh_root'
+  const DEP_COUNT = 150
+  const LISTENER_COUNT = 3
+  const depLabels = Array.from({ length: DEP_COUNT }, (_, i) => `#e2e_lh_dep_${String(i).padStart(3, '0')}`)
+  const listenerLabels = Array.from({ length: LISTENER_COUNT }, (_, i) => `#e2e_lh_listen_${i + 1}`)
+  const makeListenerText = (idx: number) => {
+    const lines: string[] = []
+    let chars = 0
+    let k = 0
+    while (chars < 50_000) {
+      const line = `function _lh_pad_${idx}_${k}(a, b) { const x = a + b; return x > 0 ? x : "—${idx}_${k}"; }`
+      lines.push(line)
+      chars += line.length + 1
+      k++
+    }
+    return [
+      `#e2e_lh_listen_${idx} #_listen`,
+      '```js',
+      ...lines,
+      'function _on_item_change(id, label, prev_label, deleted, remote, dependency) {',
+      `  ;(window.__lh_calls ??= []).push([${idx}, id, label, prev_label, deleted, remote, dependency])`,
+      '}',
+      '```',
+    ].join('\n')
+  }
+
+  const db = firestore()
+  const createdIds: string[] = []
+  const baseTime = Date.now() - 60_000
+  const batch = db.batch()
+  const seedDoc = async (text: string, offset: number) => {
+    const ref = db.collection('items').doc()
+    const time = baseTime + offset
+    const cipher = await encryptWithSecret(JSON.stringify({ user: ALICE.uid, time, text, attr: null }), secret)
+    batch.set(ref, { user: ALICE.uid, time, hidden: false, text: null, attr: null, cipher })
+    createdIds.push(ref.id)
+    return ref.id
+  }
+
+  const rootId = await seedDoc(`${ROOT} v1`, 1)
+  const depIds: string[] = []
+  for (let i = 0; i < DEP_COUNT; i++) depIds.push(await seedDoc(`${depLabels[i]} #_${ROOT.slice(1)}`, 10 + i))
+  for (let i = 0; i < LISTENER_COUNT; i++) await seedDoc(makeListenerText(i + 1), 200 + i)
+  await batch.commit()
+
+  const elsewhere = await browser.newContext()
+  const other = await elsewhere.newPage()
+  let cleanupErr: unknown = null
+  try {
+    await Promise.all([
+      (async () => {
+        await withSecret(page)
+        await loadUser(page, ALICE)
+        await waitForApp(page)
+      })(),
+      (async () => {
+        await withSecret(other)
+        await loadUser(other, ALICE)
+        await waitForApp(other)
+      })(),
+    ])
+    for (const tab of [page, other]) {
+      await expect
+        .poll(
+          () =>
+            tab.evaluate(
+              ({ root, listeners, depCount }) => {
+                const r = window._item(root, true) as any
+                return (
+                  !!r &&
+                  Array.isArray(r.dependents) &&
+                  r.dependents.length == depCount &&
+                  listeners.every(l => window._exists(l)) &&
+                  window._server_confirmed === true
+                )
+              },
+              { root: ROOT, listeners: listenerLabels, depCount: DEP_COUNT }
+            ),
+          { timeout: 30_000 }
+        )
+        .toBe(true)
+    }
+
+    // temporarily wrap window.eval on the receiving page, filtered strictly to the three fixture
+    // listeners, to count distinct listen script texts reaching eval.call(window, ...)
+    await page.evaluate(listeners => {
+      const w = window as any
+      w.__lh_calls = []
+      const fixtureIds = new Set(listeners.map(l => w._item(l)!.id as string))
+      const listenScripts = new Set<string>()
+      w.__lh_eval = { listenCalls: 0, listenScripts }
+      const origEval = w.eval
+      w.__lh_restore_eval = () => {
+        w.eval = origEval
+      }
+      w.eval = function (code: string) {
+        const stack = w._stack as string[] | undefined
+        if (stack && stack.length > 0 && fixtureIds.has(stack[stack.length - 1]) && typeof code == 'string') {
+          const m = code.slice(0, 400).match(/const __trigger = '([^']*)';/)
+          if (m && m[1] == 'listen') {
+            w.__lh_eval.listenCalls++
+            listenScripts.add(code)
+          }
+        }
+        return origEval.call(this, code)
+      }
+    }, listenerLabels)
+
+    expect(await other.evaluate(label => window._item(label)!.write(`${label} v2`, ''), ROOT)).toBe(true)
+
+    const expectedTotalCalls = (DEP_COUNT + 1) * LISTENER_COUNT
+    await expect
+      .poll(() => page.evaluate(() => ((window as any).__lh_calls?.length ?? 0) as number), { timeout: 30_000 })
+      .toBe(expectedTotalCalls)
+    // wait for other's save/history write to settle before reading final state and cleaning up
+    await expect
+      .poll(
+        () =>
+          other.evaluate(label => {
+            const raw = (window.__items as any[]).find(i => i.label == label)
+            return !!raw && !raw.saving && !raw.saveTask && !raw.unackedWrites?.length
+          }, ROOT),
+        { timeout: 30_000 }
+      )
+      .toBe(true)
+
+    const result = await page.evaluate(
+      ({ rootId, rootLabel, depIds, depLabels }) => {
+        const w = window as any
+        const listenScripts = Array.from(w.__lh_eval.listenScripts as Set<string>)
+        const leakedIntoListenScript = listenScripts.some(
+          s =>
+            s.includes(rootId) ||
+            s.includes(rootLabel) ||
+            depIds.some(id => s.includes(id)) ||
+            depLabels.some(l => s.includes(l))
+        )
+        return {
+          calls: w.__lh_calls as [number, string, string, string, boolean, boolean, boolean][],
+          listenCalls: w.__lh_eval.listenCalls as number,
+          distinctListenScripts: listenScripts.length,
+          leakedIntoListenScript,
+        }
+      },
+      { rootId, rootLabel: ROOT, depIds, depLabels }
+    )
+
+    expect(result.calls.length).toBe(expectedTotalCalls)
+    const expectedEntries: [string, string, string, boolean, boolean, boolean][] = [
+      [rootId, ROOT, ROOT, false, true, false],
+      ...depIds.map((id, i) => [id, depLabels[i], depLabels[i], false, true, true] as [string, string, string, boolean, boolean, boolean]),
+    ]
+    const sortEntries = (rows: [string, string, string, boolean, boolean, boolean][]) =>
+      [...rows].sort((a, b) => a[0].localeCompare(b[0]))
+    const expectedSorted = sortEntries(expectedEntries)
+    for (let idx = 1; idx <= LISTENER_COUNT; idx++) {
+      const got = result.calls.filter(c => c[0] == idx).map(c => c.slice(1) as [string, string, string, boolean, boolean, boolean])
+      expect(got.length, `listener ${idx} call count`).toBe(DEP_COUNT + 1)
+      expect(sortEntries(got), `listener ${idx} arguments`).toEqual(expectedSorted)
+    }
+    expect(result.listenCalls, 'fixture listen eval count').toBe(expectedTotalCalls)
+    expect(result.distinctListenScripts, 'one distinct listen script text per fixture listener').toBe(LISTENER_COUNT)
+    expect(result.leakedIntoListenScript, 'no changed item id or label enters listen script text').toBe(false)
+  } finally {
+    await page.evaluate(() => (window as any).__lh_restore_eval?.()).catch(() => {})
+    await elsewhere.close().catch(() => {})
+    try {
+      const delBatch = db.batch()
+      for (const id of createdIds) delBatch.delete(db.collection('items').doc(id))
+      const hist = await db.collection('history').where('item', '==', rootId).get()
+      for (const d of hist.docs) delBatch.delete(d.ref)
+      await delBatch.commit()
+    } catch (e) {
+      cleanupErr ??= e
+    }
+  }
+  if (cleanupErr) throw cleanupErr
+})
+
+test('item-change listeners preserve contract for tricky labels, self change trigger, async await hooks, debug replay, live-state checks, and errors', async ({ page }) => {
+  await withSecret(page)
+  await loadUser(page, ALICE)
+  await waitForApp(page)
+  await expect.poll(() => page.evaluate(() => window._server_confirmed === true), { timeout: 30_000 }).toBe(true)
+
+  const db = firestore()
+  const createdIds = new Set<string>()
+  const consoleErrors: string[] = []
+  const pageErrors: string[] = []
+  const onConsole = (m: { type: () => string; text: () => string }) => {
+    if (m.type() == 'error') consoleErrors.push(m.text())
+  }
+  const onPageError = (e: Error) => pageErrors.push(String(e))
+  page.on('console', onConsole)
+  page.on('pageerror', onPageError)
+
+  const L_ERR_SYNC = '#e2e_lh_c_throw_sync'
+  const L_SENTINEL = '#e2e_lh_c_sentinel'
+  const L_ERR_ASYNC = '#e2e_lh_c_throw_async'
+  const L_SELF_PREV = '#e2e_lh_c_self_prev_$name'
+  const L_SELF = '#e2e_lh_c_self'
+  const L_ASYNC_DEP = '#e2e_lh_c_async_dep'
+  const L_ASYNC = '#e2e_lh_c_async'
+  const L_SYNC = '#e2e_lh_c_listen'
+  const L_DYNAMIC = '#e2e_lh_c_dynamic'
+  const STORE_ROOT = '#e2e_lh_c_store_root'
+  const STORE_CHILD = '#e2e_lh_c_store_child'
+  const AFTER_MARK = '#e2e_lh_c_after'
+  const TARGET = '#e2e_lh_c_target'
+  // allowed tricky labels with BARE $id/$name tokens (not preceded by a backslash, so debug replay
+  // exercises the $ escape against skipEscaped) plus literal backslashes including a trailing backslash
+  const BS1 = '#e2e_lh_bs_$id_\\n\\'
+  const BS2 = '#e2e_lh_bs_$name_\\t\\'
+
+  const waitSaved = async (label: string) => {
+    await expect.poll(() => savedId(page, label), { timeout: 30_000 }).toBeTruthy()
+    const id = (await savedId(page, label))!
+    createdIds.add(id)
+    return id
+  }
+  const waitSentinel = async (id: string, count: number) => {
+    await expect
+      .poll(() => page.evaluate(targetId => ((window as any).__lh_c_sentinel as string[]).filter(x => x == targetId).length, id))
+      .toBe(count)
+  }
+
+  let cleanupErr: unknown = null
+  try {
+    // 1. Verify the app's own tag parser rules: quotes (', ", `), line breaks (\n, \r), and
+    //    </script> (<, >) are forbidden by tagRegex in src/util.js; backslashes and $ are allowed.
+    const parsed = await page.evaluate(
+      ({ bs1, bs2 }) => {
+        const firstTag = (s: string) => ((window as any)._parse_tags(s.toLowerCase()).visible[0] as string) ?? ''
+        return {
+          singleQuote: firstTag("#e2e_lh'q"),
+          doubleQuote: firstTag('#e2e_lh"q'),
+          backtick: firstTag('#e2e_lh`q'),
+          newline: firstTag('#e2e_lh\nx'),
+          cr: firstTag('#e2e_lh\rx'),
+          scriptClose: firstTag('#e2e_lh</script>x'),
+          bs1: firstTag(`${bs1} body`),
+          bs2: firstTag(`${bs2} body`),
+        }
+      },
+      { bs1: BS1, bs2: BS2 }
+    )
+    expect(parsed).toEqual({
+      singleQuote: '#e2e_lh',
+      doubleQuote: '#e2e_lh',
+      backtick: '#e2e_lh',
+      newline: '#e2e_lh',
+      cr: '#e2e_lh',
+      scriptClose: '#e2e_lh',
+      bs1: BS1,
+      bs2: BS2,
+    })
+
+    // 2. Create fixture listeners in reverse dispatch order (since _create prepends to items[]):
+    //    items[] order is [L_DYNAMIC, L_SYNC, L_ASYNC, L_ASYNC_DEP, L_SELF, L_ERR_ASYNC, L_SENTINEL, L_ERR_SYNC].
+    //    L_DYNAMIC sits before L_SYNC and L_SENTINEL; L_SENTINEL runs after all non-throwing listeners
+    //    as a deterministic completion signal; L_ERR_SYNC sits last so its sync throw does not cut off others.
+    await page.evaluate(
+      ({ lErrSync, lSentinel, lErrAsync, lSelfPrev, lAsyncDep, lAsync, lSync, lDynamic, storeRoot }) => {
+        const w = window as any
+        w.__lh_c_sync = []
+        w.__lh_c_async = []
+        w.__lh_c_self = []
+        w.__lh_c_sentinel = []
+        w.__lh_c_throw_on = false
+        void w._create(
+          [
+            `${lErrSync} #_listen`,
+            '```js',
+            'function _on_item_change(id, label) {',
+            "  if (window.__lh_c_throw_on && label == '#e2e_lh_c_target') throw new Error('lh_sync_boom')",
+            '}',
+            '```',
+          ].join('\n')
+        )
+        void w._create(
+          [
+            `${lSentinel} #_listen`,
+            '```js',
+            'function _on_item_change(id) {',
+            '  ;(window.__lh_c_sentinel ??= []).push(id)',
+            '}',
+            '```',
+          ].join('\n')
+        )
+        void w._create(
+          [
+            `${lErrAsync} #_listen #_async`,
+            '```js',
+            'async function _on_item_change(id, label) {',
+            "  if (window.__lh_c_throw_on && label == '#e2e_lh_c_target') { await Promise.resolve(); throw new Error('lh_async_boom') }",
+            '}',
+            '```',
+          ].join('\n')
+        )
+        void w._create(
+          [
+            `${lSelfPrev} self only`,
+            '```js',
+            'function _on_item_change(id, label, prev_label, deleted, remote, dependency) {',
+            '  ;(window.__lh_c_self ??= []).push([__trigger, id, label, prev_label, deleted, remote, dependency])',
+            '}',
+            '```',
+          ].join('\n')
+        )
+        // #_async dependency with top-level await (like #gapi): await Promise.resolve() suspends
+        // the outer async wrapper so eval() returns and pops window._item_eval_context BEFORE
+        // _on_item_change runs; inner await checks survival across suspension inside the hook too
+        void w._create(
+          [
+            `${lAsyncDep} #_async`,
+            '```js',
+            'await Promise.resolve()',
+            'const _lh_async_dep_ready = true',
+            '```',
+          ].join('\n')
+        )
+        void w._create(
+          [
+            `${lAsync} #_listen #_${lAsyncDep.slice(1)}`,
+            '```js',
+            'async function _on_item_change(id, label, prev_label, deleted, remote, dependency) {',
+            '  await Promise.resolve()',
+            '  if (!_lh_async_dep_ready) throw new Error("missing async dep")',
+            '  ;(window.__lh_c_async ??= []).push([__trigger, id, label, prev_label, deleted, remote, dependency])',
+            '}',
+            '```',
+          ].join('\n')
+        )
+        void w._create(
+          [
+            `${lSync} #_listen`,
+            '```js',
+            'function _on_item_change(id, label, prev_label, deleted, remote, dependency) {',
+            '  ;(window.__lh_c_sync ??= []).push([__trigger, id, label, prev_label, deleted, remote, dependency, [typeof id, typeof label, typeof prev_label, typeof deleted, typeof remote, typeof dependency]])',
+            '}',
+            '```',
+          ].join('\n')
+        )
+        void w._create(
+          [
+            `${lDynamic} #_listen`,
+            '```js',
+            'const _on_item_change = _this.store.done ? undefined : (id, label) => {',
+            `  if (label === '${storeRoot}') _this.store.done = true`,
+            '}',
+            '```',
+          ].join('\n')
+        )
+      },
+      {
+        lErrSync: L_ERR_SYNC,
+        lSentinel: L_SENTINEL,
+        lErrAsync: L_ERR_ASYNC,
+        lSelfPrev: L_SELF_PREV,
+        lAsyncDep: L_ASYNC_DEP,
+        lAsync: L_ASYNC,
+        lSync: L_SYNC,
+        lDynamic: L_DYNAMIC,
+        storeRoot: STORE_ROOT,
+      }
+    )
+    const setupLabels = [L_ERR_SYNC, L_SENTINEL, L_ERR_ASYNC, L_SELF_PREV, L_ASYNC_DEP, L_ASYNC, L_SYNC, L_DYNAMIC]
+    for (const l of setupLabels) await waitSaved(l)
+    const dynamicLocalId = await page.evaluate(l => window._item(l)!.id, L_DYNAMIC)
+    // wait until the last setup item's creation notification has reached the trailing sentinel
+    await waitSentinel(dynamicLocalId, 1)
+    await expect
+      .poll(() => page.evaluate(id => ((window as any).__lh_c_async as any[]).filter(r => r[1] == id).length, dynamicLocalId))
+      .toBe(1)
+
+    await page.evaluate(
+      ({ lSync, lAsync, lSelfPrev }) => {
+        const w = window as any
+        w.__lh_c_sync = []
+        w.__lh_c_async = []
+        w.__lh_c_self = []
+        w.__lh_c_sentinel = []
+        const watched = new Set([w._item(lSync)!.id, w._item(lAsync)!.id, w._item(lSelfPrev)!.id] as string[])
+        w.__lh_c_eval_scripts = [] as { itemId: string; trigger: string; code: string }[]
+        const origEval = w.eval
+        w.__lh_c_restore_eval = () => {
+          w.eval = origEval
+        }
+        w.eval = function (code: string) {
+          const stack = w._stack as string[] | undefined
+          if (stack && stack.length > 0 && watched.has(stack[stack.length - 1]) && typeof code == 'string') {
+            const m = code.slice(0, 400).match(/const __trigger = '([^']*)';/)
+            w.__lh_c_eval_scripts.push({ itemId: stack[stack.length - 1], trigger: m ? m[1] : 'other', code })
+          }
+          return origEval.call(this, code)
+        }
+      },
+      { lSync: L_SYNC, lAsync: L_ASYNC, lSelfPrev: L_SELF_PREV }
+    )
+
+    // 3. Create, rename, debug-replay (with bare $id/$name + trailing backslashes), and delete BS1 -> BS2
+    await page.evaluate(bs1 => void window._create(`${bs1} body1`), BS1)
+    const bsSavedId = await waitSaved(BS1)
+    const bsLocalId = await page.evaluate(bs1 => window._item(bs1)!.id, BS1)
+    await waitSentinel(bsLocalId, 1)
+    await expect
+      .poll(() => page.evaluate(id => ((window as any).__lh_c_async as any[]).filter(r => r[1] == id).length, bsLocalId))
+      .toBe(1)
+
+    expect(await page.evaluate(({ bs1, bs2 }) => window._item(bs1)!.write(`${bs2} body2`, ''), { bs1: BS1, bs2: BS2 })).toBe(true)
+    await waitSentinel(bsLocalId, 2)
+    await expect
+      .poll(() => page.evaluate(id => ((window as any).__lh_c_async as any[]).filter(r => r[1] == id).length, bsLocalId))
+      .toBe(2)
+
+    // Replay /debug #e2e_lh_c_listen listen through the app's Run path (_create with { run: true, save: false }
+    // runs appendJSOutput -> extractBlock('js_input') -> eval(..., { debug: true, trigger: 'run' }) with no context)
+    const listenReplay = await page.evaluate(
+      ({ lSync, id }) => {
+        const w = window as any
+        const beforeLen = (w.__lh_c_sync as any[]).filter(r => r[1] == id).length
+        const debugText = String((w._item(lSync) as any).debug_store?.listen ?? '')
+        const beforeIds = new Set((w.__items as any[]).map(i => i.id))
+        w._create('#_debug ' + debugText, { run: true, save: false })
+        const created = (w.__items as any[]).find(i => !beforeIds.has(i.id))
+        if (created) w._item(created.id, true)?.delete(false)
+        const afterRows = (w.__lh_c_sync as any[]).filter(r => r[1] == id).slice(beforeLen)
+        return { afterRows, createdId: created?.id ?? null }
+      },
+      { lSync: L_SYNC, id: bsLocalId }
+    )
+    expect(
+      listenReplay.afterRows.map((r: any[]) => r.slice(0, 7)),
+      'replaying debug_store.listen runs self-contained without context and preserves bare $id/$name and trailing backslashes'
+    ).toEqual([['listen', bsLocalId, BS2, BS1, false, false, false]])
+
+    expect(await page.evaluate(bs2 => window._item(bs2)!.delete(false), BS2)).toBe(true)
+    await waitSentinel(bsLocalId, 3)
+    await expect
+      .poll(() => page.evaluate(id => ((window as any).__lh_c_async as any[]).filter(r => r[1] == id).length, bsLocalId))
+      .toBe(3)
+
+    const bsCheck = await page.evaluate(
+      ({ id, bs1, bs2 }) => {
+        const w = window as any
+        const syncRows = (w.__lh_c_sync as any[]).filter(r => r[1] == id)
+        const asyncRows = (w.__lh_c_async as any[]).filter(r => r[1] == id)
+        const listenScripts = (w.__lh_c_eval_scripts as { trigger: string; code: string }[]).filter(e => e.trigger == 'listen')
+        const leaked = listenScripts.some(e => e.code.includes(id) || e.code.includes('#e2e_lh_bs') || e.code.includes(bs1) || e.code.includes(bs2))
+        return { syncRows, asyncRows, leaked }
+      },
+      { id: bsLocalId, bs1: BS1, bs2: BS2 }
+    )
+    const expectedBsRows = [
+      ['listen', bsLocalId, BS1, '', false, false, false],
+      ['listen', bsLocalId, BS2, BS1, false, false, false],
+      ['listen', bsLocalId, '', BS2, true, false, false],
+    ]
+    // syncRows includes the extra replay of the rename between rename and delete
+    expect(bsCheck.syncRows.map((r: any[]) => r.slice(0, 7)), 'sync listener got unchanged bare-$ / backslash labels + replay').toEqual([
+      expectedBsRows[0],
+      expectedBsRows[1],
+      expectedBsRows[1],
+      expectedBsRows[2],
+    ])
+    expect(
+      bsCheck.syncRows.every(
+        (r: any[]) => JSON.stringify(r[7]) == JSON.stringify(['string', 'string', 'string', 'boolean', 'boolean', 'boolean'])
+      ),
+      'argument types preserved'
+    ).toBe(true)
+    expect(bsCheck.asyncRows, 'async listener with #_async dep await + inner await got exact arguments after stack pop').toEqual(expectedBsRows)
+    expect(bsCheck.leaked, 'no label or id text reached any listen script').toBe(false)
+    createdIds.add(bsSavedId)
+
+    // 4. Direct bind_context check with hostile characters (', ", \, \n, </script>, @{1+1}@, $id, $name, ```)
+    //    and non-bind_context isolation with a cyclic null-prototype context object
+    const hostileLabel = "#a'b\"c\\d\ne</script>@{1+1}@$id```"
+    const hostilePrev = "#prev'\"\\\n</script>@{2+2}@$name```"
+    const hostileCheck = await page.evaluate(
+      ({ lSync, label, prev }) => {
+        const w = window as any
+        const item = w._item(lSync)
+        const beforeScripts = w.__lh_c_eval_scripts.length
+        item.eval('_on_item_change(...__eval_context)', {
+          trigger: 'listen',
+          context: ['hostile-id', label, prev, false, true, false],
+          bind_context: true,
+        })
+        const added = (w.__lh_c_eval_scripts as { trigger: string; code: string }[]).slice(beforeScripts)
+        const debugText = String(item.debug_store?.listen ?? '')
+        const beforeIds = new Set((w.__items as any[]).map(i => i.id))
+        w._create('#_debug ' + debugText, { run: true, save: false })
+        const created = (w.__items as any[]).find(i => !beforeIds.has(i.id))
+        if (created) w._item(created.id, true)?.delete(false)
+        const hostileRows = (w.__lh_c_sync as any[]).filter(r => r[1] == 'hostile-id').map(r => r.slice(0, 7))
+
+        // caller passing context WITHOUT bind_context keeps published script text and never serializes context
+        const cyc = Object.create(null)
+        cyc.self = cyc
+        const beforeOther = w.__lh_c_eval_scripts.length
+        const otherOut = item.eval('1 + 1', { trigger: 'e2e_lh_other_ctx', context: cyc })
+        const otherScript = (w.__lh_c_eval_scripts as { code: string }[]).slice(beforeOther).map(e => e.code).join('\n')
+        const otherDebug = String(item.debug_store?.e2e_lh_other_ctx ?? '')
+        return {
+          hostileRows,
+          leaked: added.some(e => e.code.includes('hostile-id') || e.code.includes('</script>') || e.code.includes("#a'b") || e.code.includes('#prev')),
+          otherOut,
+          otherHasBinding: otherScript.includes('__eval_context') || otherDebug.includes('__eval_context'),
+        }
+      },
+      { lSync: L_SYNC, label: hostileLabel, prev: hostilePrev }
+    )
+    const expectedHostile = ['listen', 'hostile-id', hostileLabel, hostilePrev, false, true, false]
+    expect(hostileCheck.hostileRows, 'hostile characters survive live dispatch and debug replay without fence or macro corruption').toEqual([
+      expectedHostile,
+      expectedHostile,
+    ])
+    expect(hostileCheck.leaked, 'hostile label text never enters live script').toBe(false)
+    expect(hostileCheck.otherOut, 'non-bind_context eval with cyclic null-prototype context succeeds').toBe(2)
+    expect(hostileCheck.otherHasBinding, 'non-bind_context eval omits __eval_context and skips debug serialization').toBe(false)
+
+    // 5. Self-listener ('change' trigger, non-#_listen) with bare $name in prev_label + runnable debug_store.change replay
+    const selfLocalId = await page.evaluate(lSelfPrev => window._item(lSelfPrev)!.id, L_SELF_PREV)
+    expect(await page.evaluate(() => (window as any).__lh_c_self.length), 'self listener ignores other items').toBe(0)
+    expect(
+      await page.evaluate(
+        ({ lSelfPrev, lSelf }) =>
+          window._item(lSelfPrev)!.write(
+            [
+              `${lSelf} updated`,
+              '```js',
+              'function _on_item_change(id, label, prev_label, deleted, remote, dependency) {',
+              '  ;(window.__lh_c_self ??= []).push([__trigger, id, label, prev_label, deleted, remote, dependency])',
+              '}',
+              '```',
+            ].join('\n'),
+            ''
+          ),
+        { lSelfPrev: L_SELF_PREV, lSelf: L_SELF }
+      )
+    ).toBe(true)
+    await expect.poll(() => page.evaluate(() => (window as any).__lh_c_self.length)).toBe(1)
+    const changeReplay = await page.evaluate(lSelf => {
+      const w = window as any
+      const debugText = String((w._item(lSelf) as any).debug_store?.change ?? '')
+      const beforeIds = new Set((w.__items as any[]).map(i => i.id))
+      w._create('#_debug ' + debugText, { run: true, save: false })
+      const created = (w.__items as any[]).find(i => !beforeIds.has(i.id))
+      if (created) w._item(created.id, true)?.delete(false)
+      return w.__lh_c_self as any[]
+    }, L_SELF)
+    const expectedSelf = ['change', selfLocalId, L_SELF, L_SELF_PREV, false, false, false]
+    expect(changeReplay, 'self change trigger delivers and replays with bare $name in prev_label').toEqual([
+      expectedSelf,
+      expectedSelf,
+    ])
+
+    // 6. Live-state itemDefinesFunction check across a single change burst:
+    //    L_DYNAMIC disables its own _on_item_change via _this.store.done on STORE_ROOT's timer
+    //    (hash and debug unchanged); STORE_CHILD's timer in the SAME burst must re-check
+    //    itemDefinesFunction, skip L_DYNAMIC without throwing, and deliver STORE_CHILD to L_SYNC.
+    await page.evaluate(
+      ({ storeRoot, storeChild, afterMark }) => {
+        void window._create(`${storeRoot} v1`)
+        void window._create(`${storeChild} #_${storeRoot.slice(1)}`)
+        void window._create(`${afterMark} v1`)
+      },
+      { storeRoot: STORE_ROOT, storeChild: STORE_CHILD, afterMark: AFTER_MARK }
+    )
+    for (const l of [STORE_ROOT, STORE_CHILD, AFTER_MARK]) await waitSaved(l)
+    const { storeRootId, storeChildId, afterMarkId } = await page.evaluate(
+      ({ storeRoot, storeChild, afterMark }) => ({
+        storeRootId: window._item(storeRoot)!.id,
+        storeChildId: window._item(storeChild)!.id,
+        afterMarkId: window._item(afterMark)!.id,
+      }),
+      { storeRoot: STORE_ROOT, storeChild: STORE_CHILD, afterMark: AFTER_MARK }
+    )
+    await expect
+      .poll(() =>
+        page.evaluate(
+          ({ storeRoot, storeChildId }) =>
+            ((window._item(storeRoot) as any).dependents as string[]).includes(storeChildId),
+          { storeRoot: STORE_ROOT, storeChildId }
+        )
+      )
+      .toBe(true)
+    // wait for all three setup creations to pass the trailing sentinel before resetting done
+    await waitSentinel(storeRootId, 1)
+    await waitSentinel(storeChildId, 1)
+    await waitSentinel(afterMarkId, 1)
+
+    const syncBeforeStoreBurst = await page.evaluate(
+      lDynamic => {
+        ;(window._item(lDynamic) as any).store.done = false
+        return (window as any).__lh_c_sync.length as number
+      },
+      L_DYNAMIC
+    )
+    // edit STORE_ROOT once (queuing root + child timers), then edit AFTER_MARK (queuing a later
+    // timer in a fresh burst so L_SENTINEL seeing afterMarkId=2 guarantees both timers finished)
+    expect(await page.evaluate(r => window._item(r)!.write(`${r} v2`, ''), STORE_ROOT)).toBe(true)
+    expect(await page.evaluate(m => window._item(m)!.write(`${m} v2`, ''), AFTER_MARK)).toBe(true)
+    await waitSentinel(afterMarkId, 2)
+
+    const storeBurstRows = await page.evaluate(
+      ({ since, rootId, childId }) =>
+        ((window as any).__lh_c_sync as any[])
+          .slice(since)
+          .filter(r => r[1] == rootId || r[1] == childId)
+          .map(r => r.slice(0, 7)),
+      { since: syncBeforeStoreBurst, rootId: storeRootId, childId: storeChildId }
+    )
+    expect(storeBurstRows, 'live-state listener disabling itself on root does not block child delivery to later listeners').toEqual([
+      ['listen', storeRootId, STORE_ROOT, STORE_ROOT, false, false, false],
+      ['listen', storeChildId, STORE_CHILD, STORE_CHILD, false, false, true],
+    ])
+
+    // 7. Sync and async hook throws (final action before asserting errors):
+    //    _Item.eval logs throws via console.error and rethrows synchronously; invoke_listeners_for_changed_item
+    //    passes the return value to Promise.resolve(...).catch(), which swallows async rejections
+    //    (lh_async_boom) while the synchronous throw (lh_sync_boom) escapes the setTimeout callback
+    //    and produces the one expected pageerror below.
+    await page.evaluate(() => {
+      ;(window as any).__lh_c_throw_on = true
+    })
+    await page.evaluate(t => void window._create(`${t} v1`), TARGET)
+    await waitSaved(TARGET)
+    const targetLocalId = await page.evaluate(t => window._item(t)!.id, TARGET)
+    await waitSentinel(targetLocalId, 1)
+    await expect.poll(() => consoleErrors.some(m => m.includes('lh_sync_boom'))).toBe(true)
+    await expect.poll(() => consoleErrors.some(m => m.includes('lh_async_boom'))).toBe(true)
+    await page.evaluate(() => {
+      ;(window as any).__lh_c_throw_on = false
+    })
+
+    // verify errors after the last action: exactly the one expected synchronous lh_sync_boom pageerror
+    expect(pageErrors.length, `expected exactly one synchronous lh_sync_boom pageerror, got: ${JSON.stringify(pageErrors)}`).toBe(1)
+    expect(pageErrors[0]).toContain('lh_sync_boom')
+
+    // wait for in-flight saves to settle before cleanup
+    await expect
+      .poll(() =>
+        page.evaluate(
+          ls =>
+            ls.every(l => {
+              const raw = (window.__items as any[]).find(i => i.label == l)
+              return !raw || (!raw.saving && !raw.saveTask && !raw.unackedWrites?.length)
+            }),
+          [...setupLabels, L_SELF, STORE_ROOT, STORE_CHILD, AFTER_MARK, TARGET]
+        )
+      )
+      .toBe(true)
+  } finally {
+    page.off('console', onConsole)
+    page.off('pageerror', onPageError)
+    await page
+      .evaluate(ls => {
+        const w = window as any
+        w.__lh_c_restore_eval?.()
+        w.__lh_c_throw_on = false
+        for (const l of ls) w._item(l, true)?.delete(false)
+      }, [L_ERR_SYNC, L_SENTINEL, L_ERR_ASYNC, L_SELF_PREV, L_SELF, L_ASYNC_DEP, L_ASYNC, L_SYNC, L_DYNAMIC, STORE_ROOT, STORE_CHILD, AFTER_MARK, TARGET, BS1, BS2])
+      .catch(() => {})
+    for (const id of createdIds) {
+      try {
+        await db.collection('items').doc(id).delete()
+        const hist = await db.collection('history').where('item', '==', id).get()
+        for (const d of hist.docs) await d.ref.delete()
+      } catch (e) {
+        cleanupErr ??= e
+      }
+    }
+  }
+  if (cleanupErr) throw cleanupErr
+})
