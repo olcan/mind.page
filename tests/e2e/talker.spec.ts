@@ -33,6 +33,7 @@ const SAVE_SHOTS = process.env.TALKER_SAVE_SHOTS === '1'
 const SHOTS_DIR = resolve(process.cwd(), '../../tmp/voice_talker_shots')
 const IDLE_SHOT_PATH = process.env.TALKER_IDLE_SHOT_PATH || ''
 const LISTENING_SHOT_PATH = process.env.TALKER_LISTENING_SHOT_PATH || ''
+const POCKET_SHOT_PATH = process.env.TALKER_POCKET_SHOT_PATH || ''
 
 type SonioxRecord = {
   url: string
@@ -665,6 +666,139 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
     mkdirSync(dirname(IDLE_SHOT_PATH), { recursive: true })
     await panel.screenshot({ path: IDLE_SHOT_PATH })
   }
+
+  // Pocket mode walk at 390 px under coarse pointer while idle on thread #chat/vault/0.
+  const pocketBtn = panel.locator('.talker-options').getByRole('button', { name: 'Pocket', exact: true })
+  await expect(pocketBtn).toBeVisible()
+  await expect(pocketBtn).toHaveAttribute('aria-pressed', 'false')
+  const listItemEl = page.locator(`#super-container-${chat0!.id}`)
+  await expect(listItemEl).toBeVisible()
+  const talkBox = await talkBtn.boundingBox()
+  const closeBox = await closeBtn.boundingBox()
+  const itemBox = await listItemEl.boundingBox()
+  expect(talkBox).not.toBeNull()
+  expect(closeBox).not.toBeNull()
+  expect(itemBox).not.toBeNull()
+  const talkPt = { x: talkBox!.x + talkBox!.width / 2, y: talkBox!.y + talkBox!.height / 2 }
+  const closePt = { x: closeBox!.x + closeBox!.width / 2, y: closeBox!.y + closeBox!.height / 2 }
+  const itemPt = { x: itemBox!.x + itemBox!.width / 2, y: Math.max(4, itemBox!.y + Math.min(itemBox!.height / 2, 24)) }
+
+  await pocketBtn.click()
+  const pocketCover = page.locator('.talker-pocket-cover')
+  const pocketPhase = pocketCover.locator('.talker-pocket-phase')
+  const pocketLeaveBtn = pocketCover.getByRole('button', { name: 'Hold or swipe up to leave pocket mode', exact: true })
+  await expect(pocketCover).toBeVisible()
+  await expect(pocketPhase).toBeVisible()
+  await expect(pocketPhase).toHaveText('Voice')
+  await expect(pocketLeaveBtn).toBeVisible()
+  await expect(pocketLeaveBtn).toHaveText('Hold or swipe up to leave')
+  const coverGeom = await page.evaluate(() => {
+    const c = document.querySelector('.talker-pocket-cover') as HTMLElement | null
+    const b = document.querySelector('.talker-pocket-leave') as HTMLElement | null
+    const r = c?.getBoundingClientRect() ?? null
+    const br = b?.getBoundingClientRect() ?? null
+    return {
+      vw: window.innerWidth,
+      vh: window.innerHeight,
+      box: r ? { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) } : null,
+      leaveHeight: br ? Math.round(br.height) : 0,
+      text: c?.textContent ?? '',
+    }
+  })
+  expect(coverGeom.box).toEqual({ x: 0, y: 0, w: coverGeom.vw, h: coverGeom.vh })
+  expect(coverGeom.leaveHeight, 'coarse leave button must be at least 44 px tall').toBeGreaterThanOrEqual(44)
+  expect(coverGeom.text).not.toContain('#chat/vault/0')
+  expect(coverGeom.text).not.toContain('check the deploy')
+  if (POCKET_SHOT_PATH) {
+    mkdirSync(dirname(POCKET_SHOT_PATH), { recursive: true })
+    await page.screenshot({ path: POCKET_SHOT_PATH })
+  }
+
+  // At the positions of Talk, Close, and the list item, elementFromPoint lands inside the cover.
+  const coverHits = await page.evaluate(
+    pts => {
+      const c = document.querySelector('.talker-pocket-cover')
+      return pts.map(({ name, x, y }) => {
+        const hit = document.elementFromPoint(x, y)
+        return { name, inCover: !!(c && hit && (c === hit || c.contains(hit))) }
+      })
+    },
+    [
+      { name: 'talk', ...talkPt },
+      { name: 'close', ...closePt },
+      { name: 'item', ...itemPt },
+    ]
+  )
+  expect(coverHits).toEqual([
+    { name: 'talk', inCover: true },
+    { name: 'close', inCover: true },
+    { name: 'item', inCover: true },
+  ])
+
+  // Real tap at Talk's position is swallowed and leaves the phase at Voice.
+  await page.touchscreen.tap(talkPt.x, talkPt.y)
+  await expect(pocketCover).toBeVisible()
+  await expect(pocketPhase).toHaveText('Voice')
+  await expect(phase).toHaveText('Voice')
+  expect(await page.evaluate(() => (window as unknown as { __talkerE2E: TalkerHarness }).__talkerE2E.micCalls)).toBe(1)
+
+  // Short press on Hold or swipe up to leave preserves button width while held and leaves the cover up on immediate release.
+  const leaveBox = await pocketLeaveBtn.boundingBox()
+  expect(leaveBox).not.toBeNull()
+  const leavePt = { x: leaveBox!.x + leaveBox!.width / 2, y: leaveBox!.y + leaveBox!.height / 2 }
+  await page.mouse.move(leavePt.x, leavePt.y)
+  await page.mouse.down()
+  await expect(pocketLeaveBtn).toHaveText('Keep holding...')
+  const heldBox = await pocketLeaveBtn.boundingBox()
+  expect(heldBox).not.toBeNull()
+  expect(Math.abs(heldBox!.width - leaveBox!.width), 'Leave button must keep its width while held').toBeLessThanOrEqual(1)
+  await page.mouse.up()
+  await expect(pocketCover).toBeVisible()
+  await expect(pocketLeaveBtn).toHaveText('Hold or swipe up to leave')
+
+  // Pass 1: wait for the cover to disappear while still pressed (no fixed sleep).
+  await page.mouse.move(leavePt.x, leavePt.y)
+  await page.mouse.down()
+  await expect(pocketLeaveBtn).toHaveText('Keep holding...')
+  await expect(pocketCover).toHaveCount(0, { timeout: 5_000 })
+  await page.mouse.up()
+  await expect(pocketBtn).toHaveAttribute('aria-pressed', 'false')
+
+  // Pass 2: turn Pocket on again; touch drag starting just beyond Leave stays covered, same touch drag starting on Leave exits.
+  await pocketBtn.click()
+  await expect(pocketCover).toBeVisible()
+  await expect(pocketLeaveBtn).toBeVisible()
+  const leaveBox2 = await pocketLeaveBtn.boundingBox()
+  expect(leaveBox2).not.toBeNull()
+  const leavePt2 = { x: leaveBox2!.x + leaveBox2!.width / 2, y: leaveBox2!.y + leaveBox2!.height / 2 }
+  const cdp = await page.context().newCDPSession(page)
+  const touchDragUp = async (startX: number, startY: number, distance: number, steps: number, id: number) => {
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x: startX, y: startY, id }],
+    })
+    for (let i = 1; i <= steps; i++) {
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchMove',
+        touchPoints: [{ x: startX, y: Math.round(startY - (distance * i) / steps), id }],
+      })
+    }
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchEnd',
+      touchPoints: [],
+    })
+  }
+  try {
+    await touchDragUp(Math.max(1, Math.floor(leaveBox2!.x) - 2), Math.round(leavePt2.y), 240, 8, 1)
+    await expect(pocketCover).toBeVisible()
+    // Same real touch drag (160 px upward) starting on the button removes the cover and panel buttons work again (Round 2 clicks Talk right below).
+    await touchDragUp(Math.round(leavePt2.x), Math.round(leavePt2.y), 160, 10, 2)
+  } finally {
+    await cdp.detach()
+  }
+  await expect(pocketCover).toHaveCount(0)
+  await expect(pocketBtn).toHaveAttribute('aria-pressed', 'false')
+  await expect(talkBtn).toBeVisible()
 
   expect(await page.evaluate(() => (window as unknown as { _shortcut_hosts?: string[] })._shortcut_hosts)).toBeUndefined()
   await panel.getByRole('button', { name: 'Talk', exact: true }).click()
