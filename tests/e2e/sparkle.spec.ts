@@ -1806,8 +1806,8 @@ test("an agent's marks put the running mark on the items it is about to act on",
   // page can give an item that arrives a time of its own, so the times promise no order: the
   // order this phase needs is asserted below, as the page has it)
   const [HEARD, OLD, HEARD_ID, OLD_ID] = ['#e2e_act_heard', '#e2e_act_old', 'e2e-act-heard', 'e2e-act-old']
-  await written(HEARD_ID, vault_time - 0.5, `${HEARD} #_listen hears each change of a store, as the proposals do\n` + '```js\nfunction _on_global_store_change(id, remote) {\n  if (remote) window.__e2e_act_heard = (window.__e2e_act_heard || []).concat([id])\n}\n```')
-  await written(OLD_ID, vault_time - 0.75, `${OLD} #_listen an old item that can run, as the proposals do\n` + '```js\nfunction _on_global_store_change(id, remote) {\n  if (remote && window.__e2e_act_move) { const fn = window.__e2e_act_move; window.__e2e_act_move = null; fn(id) }\n}\n```\n```js_input\n1\n```')
+  await written(HEARD_ID, vault_time - 0.5, `${HEARD} #_listen hears each change of a store, as the proposals do\n` + '```js\nfunction _on_global_store_change(id, remote) {\n  if (remote) window.__e2e_act_calls = (window.__e2e_act_calls || []).concat([[id, ' + JSON.stringify(HEARD) + ']])\n}\n```')
+  await written(OLD_ID, vault_time - 0.75, `${OLD} #_listen an old item that can run, as the proposals do\n` + '```js\nfunction _on_global_store_change(id, remote) {\n  if (remote) {\n    window.__e2e_act_calls = (window.__e2e_act_calls || []).concat([[id, ' + JSON.stringify(OLD) + ']])\n    if (window.__e2e_act_move) { const fn = window.__e2e_act_move; window.__e2e_act_move = null; fn(id) }\n  }\n}\n```\n```js_input\n1\n```')
   for (const [label, id] of [[HEARD, HEARD_ID], [OLD, OLD_ID]]) await expect.poll(() => savedId(page, label), { timeout: POLL_MS }).toBe(id)
   // clear transient pushable left on #vault by (a2)'s Run preview and set distinct times so the three
   // items matching 'proposals' order by their own times: `#vault` > `HEARD` > `OLD`
@@ -1828,36 +1828,37 @@ test("an agent's marks put the running mark on the items it is about to act on",
     .toBe(true)
   const baselinePlaces = await places([vault_id, HEARD_ID, OLD_ID])
   const baselineTimes = await times([vault_id, HEARD_ID, OLD_ID])
-  const heard = () => page.evaluate(id => (((window as any).__e2e_act_heard ?? []) as string[]).filter(from => from == id).length, vault_id)
-  await page.evaluate(() => void ((window as any).__e2e_act_heard = []))
-  // marking OLD keeps order and times unchanged while its ring shows and HEARD hears the delivery once
+  const calls = () => page.evaluate(id => (((window as any).__e2e_act_calls ?? []) as [string, string][]).filter(([from]) => from == id).map(([, who]) => who), vault_id)
+  await page.evaluate(() => void ((window as any).__e2e_act_calls = []))
+  // marking OLD keeps order and times unchanged while its ring shows and both listeners hear the delivery once in order
   await acting([act(noted, 'answering'), act(OLD_ID, 'editing')])
   await expect.poll(async () => (await ring(OLD))?.acting, { timeout: WAIT }).toBe(`${AGENT}: editing`)
   expect(await places([vault_id, HEARD_ID, OLD_ID]), 'marking OLD does not move it ahead of #vault or HEARD').toEqual(baselinePlaces)
   expect(await times([vault_id, HEARD_ID, OLD_ID]), 'marking OLD does not touch its time').toEqual(baselineTimes)
-  expect(await heard(), 'HEARD hears the delivery once').toBe(1)
+  expect(await calls(), 'marking OLD delivers to HEARD then OLD, each once').toEqual([HEARD, OLD])
   // mid-walk reorder guard (`items = [...items]`): put OLD ahead of #vault and HEARD via pushable,
-  // then drop OLD.pushable inside OLD's hook during the store delivery (shift-left would skip #vault)
+  // then drop OLD.pushable inside OLD's hook during the store delivery (an in-place sort shifts
+  // #vault left and moves OLD to the end, visiting OLD, HEARD, OLD)
   await page.evaluate(oldId => {
     ;(window._item(oldId, true) as any).pushable = true
-    ;(window as any).__e2e_act_heard = []
+    ;(window as any).__e2e_act_calls = []
     ;(window as any).__e2e_act_move = () => void ((window._item(oldId, true) as any).pushable = false)
   }, OLD_ID)
   await expect
     .poll(async () => (([old, vault, heard]) => old >= 0 && old < vault && vault < heard)(await places([OLD_ID, vault_id, HEARD_ID])), { timeout: WAIT, message: 'pushable OLD ahead of #vault and HEARD' })
     .toBe(true)
   await acting([act(noted, 'answering'), act(vault_id, 'watching'), act(HEARD_ID, 'reading')])
+  await expect.poll(async () => (([old, vault, heard]) => old > vault && old > heard)(await places([OLD_ID, vault_id, HEARD_ID])), { timeout: WAIT }).toBe(true)
+  expect(await calls(), 'shift-left mid-walk visits OLD then HEARD once each in starting order').toEqual([OLD, HEARD])
   await expect.poll(() => ring(OLD), { timeout: WAIT }).toEqual(STILL)
   await expect.poll(() => ring(HEARD), { timeout: WAIT }).toEqual(ACTS('reading'))
-  await expect.poll(async () => (([old, vault, heard]) => old > vault && old > heard)(await places([OLD_ID, vault_id, HEARD_ID])), { timeout: WAIT }).toBe(true)
-  expect(await heard(), 'the listener behind #vault hears the delivery that dropped an item ahead of them behind them, once').toBe(1)
   // mid-walk reorder guard (shift-right): put OLD ahead of #vault and HEARD via pushable again, then
   // touch HEARD inside OLD's hook so HEARD moves ahead of #vault mid-walk
   await acting([act(noted, 'answering')])
   await expect.poll(() => ring(HEARD), { timeout: WAIT }).toEqual(STILL)
   await page.evaluate(([oldId, heardId]) => {
     ;(window._item(oldId, true) as any).pushable = true
-    ;(window as any).__e2e_act_heard = []
+    ;(window as any).__e2e_act_calls = []
     ;(window as any).__e2e_act_move = () => {
       ;(window._item(oldId, true) as any).pushable = false
       ;(window._item(heardId, true) as any).touch()
@@ -1865,10 +1866,10 @@ test("an agent's marks put the running mark on the items it is about to act on",
   }, [OLD_ID, HEARD_ID] as const)
   await expect.poll(async () => (([old, vault, heard]) => old >= 0 && old < vault && vault < heard)(await places([OLD_ID, vault_id, HEARD_ID])), { timeout: WAIT }).toBe(true)
   await acting([act(noted, 'answering'), act(HEARD_ID, 'reading')])
+  await expect.poll(async () => (([moved, vault]) => moved < vault)(await places([HEARD_ID, vault_id])), { timeout: WAIT, message: 'touched HEARD moved ahead of #vault mid-walk' }).toBe(true)
+  expect(await calls(), 'shift-right mid-walk visits OLD then HEARD once each in starting order').toEqual([OLD, HEARD])
   await expect.poll(() => ring(HEARD), { timeout: WAIT }).toEqual(ACTS('reading'))
-  expect((([moved, vault]) => moved < vault)(await places([HEARD_ID, vault_id])), 'touched HEARD moved ahead of #vault mid-walk').toBe(true)
-  expect(await heard(), 'the listener moved ahead of #vault mid-walk hears that delivery, once').toBe(1)
-  await page.evaluate(() => { delete (window as any).__e2e_act_move })
+  await page.evaluate(() => { delete (window as any).__e2e_act_move; delete (window as any).__e2e_act_calls })
   await acting([act(noted, 'answering')])
   await expect.poll(() => ring(HEARD), { timeout: WAIT }).toEqual(STILL)
 

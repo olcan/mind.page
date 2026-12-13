@@ -4201,14 +4201,24 @@ test('empty box: a hidden older item that starts running stays hidden at its own
       })
     }, ids)
 
-  // Seed one session note and enter the empty box (from a target view) so the session line is open by default,
-  // and pick two hidden older plain items beyond the session cut
-  const sessId = await page.evaluate(async () => {
-    const sess = (await window._create('#e2e_rt_empty_sess touched in this session')) as unknown as { id: string }
+  // Seed one session note plus two local older notes aged to 5h and 6h so both always share the first
+  // closed (< 1d) time row beneath the session line regardless of the calendar or seed-item timestamps
+  const { sessId, oldId, old2Id } = await page.evaluate(async () => {
+    const mk = async (text: string) => ((await window._create(text)) as unknown as { id: string }).id
+    const sessId = await mk('#e2e_rt_empty_sess touched in this session')
+    const oldId = await mk('#e2e_rt_empty_old1 older hidden note')
+    const old2Id = await mk('#e2e_rt_empty_old2 second older hidden note')
+    const now = Date.now()
+    const age = (id: string, ms: number) => void ((window.__items.find(it => it.id == id) as unknown as { time: number }).time = now - ms)
+    age(oldId, 5 * 3600 * 1000)
+    age(old2Id, 6 * 3600 * 1000)
     ;(window as unknown as { MindBox: { set: (s: string) => void } }).MindBox.set('#e2e_rt_empty_sess')
-    return sess.id
+    return { sessId, oldId, old2Id }
   })
   await expect.poll(() => isMounted(sessId), { timeout: 15_000 }).toBe(true)
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as { _mindboxDebounced: boolean })._mindboxDebounced === false), { timeout: 15_000 })
+    .toBe(true)
   await page.evaluate(() => (window as unknown as { MindBox: { set: (s: string) => void } }).MindBox.set(''))
   await expect
     .poll(
@@ -4223,37 +4233,13 @@ test('empty box: a hidden older item that starts running stays hidden at its own
       { timeout: 15_000, message: 'entering empty box opens the session line showing the session note' },
     )
     .toBe(true)
-  const { oldId, old2Id } = await page.evaluate(sessId => {
-    type RawItem = {
-      id: string
-      pinned?: boolean
-      log?: boolean
-      editing?: boolean
-      hasError?: boolean
-      missingTags?: string[]
-      pushable?: boolean
-      previewable?: boolean
-    }
-    const hidden = (window.__items as unknown as RawItem[]).filter(
-      it =>
-        it.id != sessId &&
-        !it.pinned &&
-        !it.log &&
-        !it.editing &&
-        !it.hasError &&
-        !it.missingTags?.length &&
-        !it.pushable &&
-        !it.previewable &&
-        !document.getElementById('super-container-' + it.id),
-    )
-    return { oldId: hidden[0].id, old2Id: hidden[1].id }
-  }, sessId)
   expect([await isMounted(oldId), await isMounted(old2Id)], 'premise: both older items start hidden').toEqual([false, false])
   const showLine = page.locator('.column:not(.hidden) .toggle.show').first()
-  const initialShowText = await showLine.textContent()
-  expect(initialShowText).not.toContain('running')
+  await expect(showLine.locator('.count'), 'premise: both aged notes share the first closed time row').toHaveText('show 2 items')
+  await expect(showLine, 'premise: closed time row does not mention running').not.toContainText(/running/i)
   const beforeStates = await stateOf([sessId, oldId, old2Id])
   expect(beforeStates[1].idx, 'premise: older item sits below session note').toBeGreaterThan(beforeStates[0].idx)
+  expect(beforeStates[2].idx, 'premise: second older item immediately follows the first').toBe(beforeStates[1].idx + 1)
 
   // Starting a run on the hidden older item keeps it hidden at its own time and index (sessId stays first under .toggle.hide)
   const beforeStart = await layoutCount()
@@ -4270,7 +4256,8 @@ test('empty box: a hidden older item that starts running stays hidden at its own
     () => (document.querySelector('.column:not(.hidden) .toggle.hide')?.nextElementSibling?.querySelector('.container') as HTMLElement | null)?.dataset.itemId ?? null,
   )
   expect(firstUnderHide, 'session note stays first under the first toggle line').toBe(sessId)
-  await expect(showLine).toHaveText(initialShowText!)
+  await expect(showLine.locator('.count'), 'closed time row keeps its 2-item count while oldId runs').toHaveText('show 2 items')
+  await expect(showLine, 'closed time row does not mention running while oldId runs').not.toContainText(/running/i)
 
   // Off-screen updates while hidden: status/progress update, acting on oldId, and acting on old2Id keep both hidden at their own times
   const beforeActing = await layoutCount()
@@ -4285,6 +4272,8 @@ test('empty box: a hidden older item that starts running stays hidden at its own
   await settledRank(beforeActing)
   expect([await isMounted(oldId), await isMounted(old2Id)], 'both stay hidden behind their time row').toEqual([false, false])
   expect(await stateOf([sessId, oldId, old2Id]), 'indices and times are unchanged with acting set').toEqual(beforeStates)
+  await expect(showLine.locator('.count'), 'closed time row keeps its 2-item count with both notes marked').toHaveText('show 2 items')
+  await expect(showLine, 'closed time row does not mention running with both notes marked').not.toContainText(/running/i)
 
   // Opening the closed time row mounts both at their own places with their updated ring state
   await showLine.click()
