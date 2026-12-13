@@ -32,10 +32,12 @@ const XAI_TTS_URL = 'https://api.x.ai/v1/tts'
 const SAVE_SHOTS = process.env.TALKER_SAVE_SHOTS === '1'
 const SHOTS_DIR = resolve(process.cwd(), '../../tmp/voice_talker_shots')
 const IDLE_SHOT_PATH = process.env.TALKER_IDLE_SHOT_PATH || ''
+const FLOATING_SHOT_PATH = process.env.TALKER_FLOATING_SHOT_PATH || ''
 const LISTENING_SHOT_PATH = process.env.TALKER_LISTENING_SHOT_PATH || ''
 const POCKET_SHOT_PATH = process.env.TALKER_POCKET_SHOT_PATH || ''
 const PILL_SHOTS_DIR = process.env.TALKER_PILL_SHOTS_DIR || ''
 const MEDIA_SHOT_PATH = process.env.TALKER_MEDIA_SHOT_PATH || ''
+const MEDIA_390_SHOT_PATH = process.env.TALKER_MEDIA_390_SHOT_PATH || ''
 
 type SonioxRecord = {
   url: string
@@ -632,25 +634,69 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
   const tellMeBtn = panel.getByRole('button', { name: 'Tell me about this', exact: true })
   const newChatBtn = panel.getByRole('button', { name: 'New chat', exact: true })
   const closeBtn = panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true })
+  const soundsBtn = panel.locator('.talker-options').getByRole('button', { name: 'Sounds', exact: true })
+  const earbudsBtn = panel.locator('.talker-options').getByRole('button', { name: 'Earbuds', exact: true })
+  const mediaBtn = panel.locator('.talker-options').getByRole('button', { name: 'Media', exact: true })
   const keysBtn = panel.locator('.talker-options').getByRole('button', { name: 'Keys', exact: true })
+  const pocketBtn = panel.locator('.talker-options').getByRole('button', { name: 'Pocket', exact: true })
   await expect(talkBtn).toBeVisible()
   await expect(tellMeBtn).toBeVisible()
   await expect(newChatBtn).toBeVisible()
   await expect(newChatBtn).not.toHaveAttribute('aria-pressed', /.*/)
   await expect(closeBtn).toBeVisible()
+  await expect(soundsBtn).toBeVisible()
+  await expect(earbudsBtn).toBeVisible()
+  await expect(mediaBtn).toBeVisible()
   await expect(keysBtn).toBeVisible()
+  await expect(pocketBtn).toBeVisible()
+  if (FLOATING_SHOT_PATH) {
+    mkdirSync(dirname(FLOATING_SHOT_PATH), { recursive: true })
+    await page.screenshot({ path: FLOATING_SHOT_PATH })
+  }
   const idleLayout = await page.evaluate(() => {
+    const p = document.querySelector('.talker-panel') as HTMLElement
+    const opts = p.querySelector('.talker-options') as HTMLElement
     const close = document.querySelector('.talker-head .talker-close') as HTMLButtonElement | null
-    const keys = document.querySelector('.talker-options .talker-keys') as HTMLButtonElement | null
-    const switches = Array.from(document.querySelectorAll('.talker-options > .talker-switch')) as HTMLButtonElement[]
+    const keys = opts.querySelector('.talker-keys') as HTMLButtonElement | null
+    const switches = Array.from(opts.querySelectorAll('.talker-switch')) as HTMLButtonElement[]
+    const rectOf = (el: HTMLElement | null) => {
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      return {
+        left: Math.round(r.left * 10) / 10,
+        right: Math.round(r.right * 10) / 10,
+        top: Math.round(r.top * 10) / 10,
+        bottom: Math.round(r.bottom * 10) / 10,
+        width: Math.round(r.width * 10) / 10,
+        height: Math.round(r.height * 10) / 10,
+      }
+    }
+    const or = opts.getBoundingClientRect()
     return {
       coarse: matchMedia('(pointer: coarse)').matches,
+      docked: p.classList.contains('docked'),
+      vw: window.innerWidth,
+      docScrollW: document.documentElement.scrollWidth,
+      panelClientW: p.clientWidth,
+      panelScrollW: p.scrollWidth,
       closeBox: close ? { w: Math.round(close.getBoundingClientRect().width), h: Math.round(close.getBoundingClientRect().height) } : null,
       switchHeights: switches.map(b => Math.round(b.getBoundingClientRect().height)),
+      domOrder: Array.from(opts.querySelectorAll('button')).map(b => b.textContent ?? ''),
       keysInOptions: !!keys,
+      optionsLeft: Math.round(or.left * 10) / 10,
+      optionsRight: Math.round(or.right * 10) / 10,
+      sounds: rectOf(opts.querySelector('[data-talker-switch="sounds"]')),
+      earbuds: rectOf(opts.querySelector('[data-talker-switch="earbuds"]')),
+      media: rectOf(opts.querySelector('[data-talker-switch="media"]')),
+      keys: rectOf(keys),
+      pocket: rectOf(opts.querySelector('[data-talker-switch="pocket"]')),
     }
   })
   expect(idleLayout.coarse, 'phone viewport with hasTouch must match pointer: coarse').toBe(true)
+  expect(idleLayout.docked, 'launcher case opens the floating panel').toBe(false)
+  expect(idleLayout.vw).toBe(390)
+  expect(idleLayout.docScrollW).toBeLessThanOrEqual(idleLayout.vw)
+  expect(idleLayout.panelScrollW).toBeLessThanOrEqual(idleLayout.panelClientW)
   await assertWeightedRow(
     ['Talk', 'Tell', 'New', 'Replay'],
     ['Talk', 'Tell me about this', 'New chat', 'Replay'],
@@ -659,18 +705,42 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
   expect(idleLayout.closeBox?.w).toBeGreaterThanOrEqual(44)
   expect(idleLayout.closeBox?.h).toBeGreaterThanOrEqual(44)
   expect(idleLayout.closeBox?.w).toBe(idleLayout.closeBox?.h)
-  expect(idleLayout.switchHeights.length).toBeGreaterThanOrEqual(2)
+  expect(idleLayout.domOrder).toEqual(['Sounds', 'Earbuds', 'Media', 'Keys', 'Pocket'])
+  expect(idleLayout.switchHeights.length).toBe(5)
   for (const h of idleLayout.switchHeights) {
     expect(h, 'coarse switches (including Keys) must be at least 44 px tall').toBeGreaterThanOrEqual(44)
   }
   expect(idleLayout.keysInOptions).toBe(true)
+  expect(idleLayout.sounds).not.toBeNull()
+  expect(idleLayout.earbuds).not.toBeNull()
+  expect(idleLayout.keys).not.toBeNull()
+  expect(idleLayout.pocket).not.toBeNull()
+  const floatingOrdinaryGap = idleLayout.earbuds!.left - idleLayout.sounds!.right
+  expect(
+    Math.abs(idleLayout.keys!.top - idleLayout.pocket!.top),
+    'Keys and Pocket stay on the same flex line in floating panel'
+  ).toBeLessThanOrEqual(1)
+  expect(
+    Math.abs(idleLayout.keys!.bottom - idleLayout.pocket!.bottom),
+    'Keys and Pocket share the same bottom edge in floating panel'
+  ).toBeLessThanOrEqual(1)
+  expect(idleLayout.pocket!.left, 'Pocket stands right of Keys in floating panel').toBeGreaterThan(
+    idleLayout.keys!.right
+  )
+  expect(
+    Math.abs(idleLayout.pocket!.left - idleLayout.keys!.right - floatingOrdinaryGap),
+    'Keys sits directly left of Pocket at the row ordinary gap in floating panel'
+  ).toBeLessThanOrEqual(1)
+  expect(
+    Math.abs(idleLayout.pocket!.right - idleLayout.optionsRight),
+    'Pocket right edge sits within 1 px of .talker-options right edge in floating panel'
+  ).toBeLessThanOrEqual(1)
   if (IDLE_SHOT_PATH) {
     mkdirSync(dirname(IDLE_SHOT_PATH), { recursive: true })
     await panel.screenshot({ path: IDLE_SHOT_PATH })
   }
 
   // Pocket mode walk at 390 px under coarse pointer while idle on thread #chat/vault/0.
-  const pocketBtn = panel.locator('.talker-options').getByRole('button', { name: 'Pocket', exact: true })
   await expect(pocketBtn).toBeVisible()
   await expect(pocketBtn).toHaveAttribute('aria-pressed', 'false')
   const listItemEl = page.locator(`#super-container-${chat0!.id}`)
@@ -1483,6 +1553,28 @@ test('voice pill in lower toolbar at 420x912 docks full-width glass sheet and fa
     await panel.getByRole('button', { name: 'Talk', exact: true }).click()
     await expect(phase).toHaveText('Listening')
     await expect(transcript).toBeVisible()
+    const listenKeysBtn = panel.locator('.talker-options').getByRole('button', { name: 'Keys', exact: true })
+    const listenPocketBtn = panel.locator('.talker-options').getByRole('button', { name: 'Pocket', exact: true })
+    await expect(listenKeysBtn).toHaveCount(0)
+    await expect(listenPocketBtn).toBeVisible()
+    const listenOpts = await page.evaluate(() => {
+      const opts = document.querySelector('.talker-options') as HTMLElement
+      const pocket = opts.querySelector('[data-talker-switch="pocket"]') as HTMLElement
+      const or = opts.getBoundingClientRect()
+      const pr = pocket.getBoundingClientRect()
+      return {
+        keysCount: opts.querySelectorAll('.talker-keys').length,
+        domOrder: Array.from(opts.querySelectorAll('button')).map(b => b.textContent ?? ''),
+        pocketRight: Math.round(pr.right * 10) / 10,
+        optionsRight: Math.round(or.right * 10) / 10,
+      }
+    })
+    expect(listenOpts.keysCount).toBe(0)
+    expect(listenOpts.domOrder).toEqual(['Sounds', 'Earbuds', 'Media', 'Pocket'])
+    expect(
+      Math.abs(listenOpts.pocketRight - listenOpts.optionsRight),
+      'Pocket right edge sits within 1 px of .talker-options right edge while listening'
+    ).toBeLessThanOrEqual(1)
     if (PILL_SHOTS_DIR) await page.screenshot({ path: resolve(PILL_SHOTS_DIR, 'vt1_420_open_listening.png') })
     await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
     await expect(phase).toHaveText('Voice')
@@ -1717,8 +1809,9 @@ test('media switch fits in one row at 420x912 under coarse pointer and turns off
     const panel = page.locator('.talker-panel')
     const soundsBtn = panel.locator('.talker-options').getByRole('button', { name: 'Sounds', exact: true })
     const earbudsBtn = panel.locator('.talker-options').getByRole('button', { name: 'Earbuds', exact: true })
-    const pocketBtn = panel.locator('.talker-options').getByRole('button', { name: 'Pocket', exact: true })
     const mediaBtn = panel.locator('.talker-options').getByRole('button', { name: 'Media', exact: true })
+    const keysBtn = panel.locator('.talker-options').getByRole('button', { name: 'Keys', exact: true })
+    const pocketBtn = panel.locator('.talker-options').getByRole('button', { name: 'Pocket', exact: true })
 
     await expect(pill).toBeVisible()
     const pillBox = (await pill.boundingBox())!
@@ -1726,70 +1819,92 @@ test('media switch fits in one row at 420x912 under coarse pointer and turns off
     await expect(panel).toBeVisible()
     await expect(soundsBtn).toBeVisible()
     await expect(earbudsBtn).toBeVisible()
-    await expect(pocketBtn).toBeVisible()
     await expect(mediaBtn).toBeVisible()
+    await expect(keysBtn).toBeVisible()
+    await expect(pocketBtn).toBeVisible()
 
-    const geom = await page.evaluate(() => {
-      const p = document.querySelector('.talker-panel') as HTMLElement
-      const pr = p.getBoundingClientRect()
-      const switches = ['sounds', 'earbuds', 'pocket', 'media'].map(id => {
-        const el = p.querySelector(`[data-talker-switch="${id}"]`) as HTMLElement
-        const r = el.getBoundingClientRect()
+    const readRowGeom = () =>
+      page.evaluate(() => {
+        const p = document.querySelector('.talker-panel') as HTMLElement
+        const opts = p.querySelector('.talker-options') as HTMLElement
+        const pr = p.getBoundingClientRect()
+        const or = opts.getBoundingClientRect()
+        const measure = (id: string, el: HTMLElement | null) => {
+          if (!el) return null
+          const r = el.getBoundingClientRect()
+          return {
+            id,
+            text: el.textContent ?? '',
+            left: Math.round(r.left * 10) / 10,
+            right: Math.round(r.right * 10) / 10,
+            top: Math.round(r.top * 10) / 10,
+            bottom: Math.round(r.bottom * 10) / 10,
+            width: Math.round(r.width * 10) / 10,
+            height: Math.round(r.height * 10) / 10,
+          }
+        }
+        const row = [
+          measure('sounds', opts.querySelector('[data-talker-switch="sounds"]')),
+          measure('earbuds', opts.querySelector('[data-talker-switch="earbuds"]')),
+          measure('media', opts.querySelector('[data-talker-switch="media"]')),
+          measure('keys', opts.querySelector('.talker-keys')),
+          measure('pocket', opts.querySelector('[data-talker-switch="pocket"]')),
+        ]
+        const domOrder = Array.from(opts.querySelectorAll('button')).map(el => el.textContent ?? '')
         return {
-          id,
-          text: el.textContent ?? '',
-          left: Math.round(r.left * 10) / 10,
-          right: Math.round(r.right * 10) / 10,
-          top: Math.round(r.top * 10) / 10,
-          bottom: Math.round(r.bottom * 10) / 10,
-          width: Math.round(r.width * 10) / 10,
-          height: Math.round(r.height * 10) / 10,
+          coarse: matchMedia('(pointer: coarse)').matches,
+          vw: window.innerWidth,
+          docScrollW: document.documentElement.scrollWidth,
+          panelLeft: Math.round(pr.left * 10) / 10,
+          panelRight: Math.round(pr.right * 10) / 10,
+          panelClientW: p.clientWidth,
+          panelScrollW: p.scrollWidth,
+          optionsRight: Math.round(or.right * 10) / 10,
+          domOrder,
+          row,
         }
       })
-      const keysEl = p.querySelector('.talker-options .talker-keys') as HTMLElement | null
-      const kr = keysEl ? keysEl.getBoundingClientRect() : null
-      return {
-        coarse: matchMedia('(pointer: coarse)').matches,
-        vw: window.innerWidth,
-        docScrollW: document.documentElement.scrollWidth,
-        panelLeft: Math.round(pr.left * 10) / 10,
-        panelRight: Math.round(pr.right * 10) / 10,
-        panelClientW: p.clientWidth,
-        panelScrollW: p.scrollWidth,
-        switches,
-        keys: kr
-          ? {
-              left: Math.round(kr.left * 10) / 10,
-              right: Math.round(kr.right * 10) / 10,
-              top: Math.round(kr.top * 10) / 10,
-              bottom: Math.round(kr.bottom * 10) / 10,
-              width: Math.round(kr.width * 10) / 10,
-              height: Math.round(kr.height * 10) / 10,
-            }
-          : null,
+
+    const assertRowGeom = (geom: Awaited<ReturnType<typeof readRowGeom>>, expectedVw: number) => {
+      const expectedLabels = ['Sounds', 'Earbuds', 'Media', 'Keys', 'Pocket']
+      expect(geom.coarse).toBe(true)
+      expect(geom.vw).toBe(expectedVw)
+      expect(geom.docScrollW).toBeLessThanOrEqual(geom.vw)
+      expect(geom.panelScrollW).toBeLessThanOrEqual(geom.panelClientW)
+      expect(geom.row.every(b => b !== null)).toBe(true)
+      const row = geom.row as NonNullable<(typeof geom.row)[number]>[]
+      for (let i = 0; i < row.length; i++) {
+        const btn = row[i]
+        expect(btn.text, `${btn.id} label`).toBe(expectedLabels[i])
+        expect(btn.height, `${btn.id} coarse touch height >= 44 px`).toBeGreaterThanOrEqual(44)
+        expect(btn.left, `${btn.id} inside panel left`).toBeGreaterThanOrEqual(geom.panelLeft)
+        expect(btn.right, `${btn.id} inside panel right`).toBeLessThanOrEqual(geom.panelRight)
+        expect(Math.abs(btn.top - row[0].top), `${btn.id} on same row top`).toBeLessThanOrEqual(1)
+        expect(Math.abs(btn.bottom - row[0].bottom), `${btn.id} on same row bottom`).toBeLessThanOrEqual(1)
+        if (i > 0) {
+          expect(btn.left, `${btn.id} right of ${row[i - 1].id} without overlap`).toBeGreaterThan(row[i - 1].right)
+        }
       }
-    })
-    expect(geom.coarse).toBe(true)
-    expect(geom.vw).toBe(420)
-    expect(geom.docScrollW).toBeLessThanOrEqual(geom.vw)
-    expect(geom.panelScrollW).toBeLessThanOrEqual(geom.panelClientW)
-    for (let i = 0; i < geom.switches.length; i++) {
-      const sw = geom.switches[i]
-      expect(sw.height, `${sw.id} coarse touch height >= 44 px`).toBeGreaterThanOrEqual(44)
-      expect(sw.left, `${sw.id} inside panel left`).toBeGreaterThanOrEqual(geom.panelLeft)
-      expect(sw.right, `${sw.id} inside panel right`).toBeLessThanOrEqual(geom.panelRight)
-      expect(Math.abs(sw.top - geom.switches[0].top), `${sw.id} on same row top`).toBeLessThanOrEqual(1)
-      expect(Math.abs(sw.bottom - geom.switches[0].bottom), `${sw.id} on same row bottom`).toBeLessThanOrEqual(1)
-      if (i > 0) {
-        expect(sw.left, `${sw.id} right of ${geom.switches[i - 1].id} without overlap`).toBeGreaterThan(
-          geom.switches[i - 1].right
-        )
-      }
+      const [soundsRect, earbudsRect, mediaRect, keysRect, pocketRect] = row
+      expect(
+        Math.abs(pocketRect.right - geom.optionsRight),
+        'Pocket right edge sits at .talker-options right edge'
+      ).toBeLessThanOrEqual(1)
+      const ordinaryGap = earbudsRect.left - soundsRect.right
+      expect(
+        Math.abs(pocketRect.left - keysRect.right - ordinaryGap),
+        'Keys sits directly left of Pocket at the row ordinary gap'
+      ).toBeLessThanOrEqual(1)
+      expect(
+        keysRect.left - mediaRect.right,
+        'gap between Media and Keys is at least the row ordinary gap'
+      ).toBeGreaterThanOrEqual(ordinaryGap - 1)
+      expect(geom.domOrder).toEqual(expectedLabels)
     }
-    expect(geom.keys).not.toBeNull()
-    expect(geom.keys!.left).toBeGreaterThan(geom.switches[3].right)
-    expect(geom.keys!.right).toBeLessThanOrEqual(geom.panelRight)
-    expect(Math.abs(geom.keys!.top - geom.switches[0].top)).toBeLessThanOrEqual(1)
+
+    const geom = await readRowGeom()
+    assertRowGeom(geom, 420)
+    expect(geom.row[3]!.left - geom.row[2]!.right).toBeGreaterThan(geom.row[1]!.left - geom.row[0]!.right + 1)
 
     // 1. Tap Media directly -> turns on and persists
     await expect(mediaBtn).toHaveAttribute('aria-pressed', 'false')
@@ -1868,6 +1983,23 @@ test('media switch fits in one row at 420x912 under coarse pointer and turns off
       allPaused: true,
       pauseCalls: 1,
     })
+
+    await page.setViewportSize({ width: 390, height: 844 })
+    await expect
+      .poll(() =>
+        page.evaluate(() => Math.round(document.querySelector('.talker-panel')!.getBoundingClientRect().width))
+      )
+      .toBe(390)
+    await expect(soundsBtn).toBeVisible()
+    await expect(earbudsBtn).toBeVisible()
+    await expect(mediaBtn).toBeVisible()
+    await expect(keysBtn).toBeVisible()
+    await expect(pocketBtn).toBeVisible()
+    assertRowGeom(await readRowGeom(), 390)
+    if (MEDIA_390_SHOT_PATH) {
+      mkdirSync(dirname(MEDIA_390_SHOT_PATH), { recursive: true })
+      await page.screenshot({ path: MEDIA_390_SHOT_PATH })
+    }
     expect(pageErrors).toEqual([])
   } finally {
     await ctx.close()
