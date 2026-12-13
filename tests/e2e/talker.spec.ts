@@ -34,6 +34,7 @@ const SHOTS_DIR = resolve(process.cwd(), '../../tmp/voice_talker_shots')
 const IDLE_SHOT_PATH = process.env.TALKER_IDLE_SHOT_PATH || ''
 const LISTENING_SHOT_PATH = process.env.TALKER_LISTENING_SHOT_PATH || ''
 const POCKET_SHOT_PATH = process.env.TALKER_POCKET_SHOT_PATH || ''
+const PILL_SHOTS_DIR = process.env.TALKER_PILL_SHOTS_DIR || ''
 
 type SonioxRecord = {
   url: string
@@ -1044,7 +1045,7 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
   expect(pageErrors).toEqual([])
 })
 
-test('earbuds try dispatches media commands to start and send a voice message and logs both on Taps:', async ({
+test('earbuds dispatches media commands to start and send a voice message without a Taps: line', async ({
   page,
 }) => {
   const earbudsUser: TestUser = {
@@ -1169,20 +1170,18 @@ test('earbuds try dispatches media commands to start and send a voice message an
     const phase = panel.locator('.talker-phase')
     const target = panel.locator('.talker-target')
     const transcript = panel.locator('.talker-transcript')
-    const tapsLine = panel.locator('.talker-taps')
     const soundsBtn = panel.getByRole('button', { name: 'Sounds', exact: true })
-    const earbudsBtn = panel.getByRole('button', { name: 'Earbuds (try)', exact: true })
+    const earbudsBtn = panel.getByRole('button', { name: 'Earbuds', exact: true })
 
     await launcher.click()
     await expect(panel).toBeVisible()
     await expect(soundsBtn).toHaveAttribute('aria-pressed', 'true')
     await expect(earbudsBtn).toHaveAttribute('aria-pressed', 'false')
-    await expect(tapsLine).toBeHidden()
+    await expect(panel.locator('.talker-taps')).toHaveCount(0)
 
     await earbudsBtn.click()
     await expect(earbudsBtn).toHaveAttribute('aria-pressed', 'true')
-    await expect(tapsLine).toBeVisible()
-    await expect(tapsLine).toHaveText('Taps: none')
+    await expect(panel.locator('.talker-taps')).toHaveCount(0)
     await expect
       .poll(() =>
         page.evaluate(
@@ -1232,9 +1231,8 @@ test('earbuds try dispatches media commands to start and send a voice message an
     })
     await expect(phase).toHaveText('Listening')
     await expect(transcript).toContainText('check the deploy')
-    await expect(tapsLine).toHaveText(/^Taps: \d\d:\d\d:\d\d play idle visible started$/)
 
-    // Dispatch media `pause` -> triggers Stop and send, creating #chat/vault/0 and logging both taps newest first.
+    // Dispatch media `pause` -> triggers Stop and send, creating #chat/vault/0.
     await page.evaluate(() => {
       const spy = (
         window as unknown as {
@@ -1255,28 +1253,14 @@ test('earbuds try dispatches media commands to start and send a voice message an
       '<<user>> [voice] check the deploy status',
     ])
 
-    await expect(tapsLine).toHaveText(
-      /^Taps: \d\d:\d\d:\d\d pause listening visible sent; \d\d:\d\d:\d\d play idle visible started$/
-    )
-    const tapsCheck = await page.evaluate(() => {
-      const el = document.querySelector('.talker-taps')
-      return {
-        text: el?.textContent ?? '',
-        childElements: el?.childElementCount ?? -1,
-      }
-    })
-    expect(tapsCheck.childElements).toBe(0)
-    expect(tapsCheck.text).not.toContain(FAKE_SONIOX_KEY)
-    expect(tapsCheck.text).not.toContain(FAKE_XAI_KEY)
-    expect(tapsCheck.text).not.toContain('check the deploy')
+    await expect(panel.locator('.talker-taps')).toHaveCount(0)
 
     await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
     await expect(phase).toHaveText('Voice')
 
-    // Turning Earbuds (try) off releases the silent element and clears all Media Session handlers.
+    // Turning Earbuds off releases the silent element and clears all Media Session handlers.
     await earbudsBtn.click()
     await expect(earbudsBtn).toHaveAttribute('aria-pressed', 'false')
-    await expect(tapsLine).toBeHidden()
     const released = await page.evaluate(() => {
       const spy = (
         window as unknown as {
@@ -1316,6 +1300,304 @@ test('earbuds try dispatches media commands to start and send a voice message an
   } finally {
     try {
       await cleanEarbudsUser()
+    } catch {
+      cleanupRefusals++
+    }
+  }
+  expect(cleanupRefusals).toBe(0)
+})
+
+test('voice pill in lower toolbar at 420x912 docks full-width glass sheet and falls back without key_buttons', async ({
+  browser,
+}) => {
+  const pillUser: TestUser = {
+    uid: 'talker_e2e_pill',
+    displayName: 'Talker Pill',
+    email: 'talker-pill@e2e.test',
+  }
+  const cleanPillUser = async () => {
+    const db = firestore()
+    for (const col of ['items', 'history']) {
+      const snap = await db.collection(col).where('user', '==', pillUser.uid).get()
+      for (let i = 0; i < snap.docs.length; i += 400) {
+        const batch = db.batch()
+        for (const doc of snap.docs.slice(i, i + 400)) batch.delete(doc.ref)
+        await batch.commit()
+      }
+    }
+    await db.collection('users').doc(pillUser.uid).delete()
+  }
+
+  let cleanupRefusals = 0
+  await cleanPillUser()
+  const ctx = await browser.newContext({
+    viewport: { width: 420, height: 912 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+  })
+  const page = await ctx.newPage()
+  try {
+    const pageErrors: string[] = []
+    page.on('pageerror', err => pageErrors.push(String(err)))
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+    await installStandIns(page)
+
+    const token = await customToken(pillUser)
+    await page.goto('/')
+    await page.waitForFunction(() => !!window.firebase?.auth?.signInWithCustomToken, null, { timeout: 30_000 })
+    await page.evaluate(tok => {
+      sessionStorage.setItem('mindpage_signin_pending', '1')
+      document.cookie = '__session=signin_pending;max-age=600'
+      void window.firebase.auth.signInWithCustomToken(window.firebase.auth.getAuth(window.firebase), tok)
+    }, token)
+    await expect
+      .poll(() => page.evaluate(() => window._init_time > 0 && window._readonly === false).catch(() => false), {
+        timeout: 90_000,
+      })
+      .toBe(true)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+
+    expect(await install(page, 'key_buttons'), '/_install key_buttons').toBeNull()
+    expect(await install(page, 'talker'), '/_install talker').toBeNull()
+    await waitWritesSettled(page, '#key_buttons')
+    await waitWritesSettled(page, '#talker')
+    await waitAllSaved(page)
+
+    await page.reload({ timeout: 60_000 })
+    await waitForApp(page)
+    await page.evaluate(
+      ({ sonioxKey, xaiKey }) => {
+        localStorage.setItem('mindpage_soniox_api_key', sonioxKey)
+        localStorage.setItem('mindpage_xai_api_key', xaiKey)
+      },
+      { sonioxKey: FAKE_SONIOX_KEY, xaiKey: FAKE_XAI_KEY }
+    )
+    expect(pageErrors).toEqual([])
+
+    const pill = page.locator('[data-key-buttons="pill"]')
+    const reload = page.locator('[data-key-buttons="reload"]')
+    const bar = page.locator('[data-key-buttons="bar"]')
+    const launcher = page.locator('[data-talker="launcher"]')
+    const panel = page.locator('.talker-panel')
+    const phase = panel.locator('.talker-phase')
+    const transcript = panel.locator('.talker-transcript')
+    const closeSvg = panel.locator('.talker-close > svg')
+    const earbudsBtn = panel.getByRole('button', { name: 'Earbuds', exact: true })
+    const guests = page.locator('[data-key-buttons="guests"]')
+
+    // 1. 420x912 closed: pill lies between reload and bar without overlap and fills free space (60 px)
+    await expect(pill).toBeVisible()
+    await expect(reload).toBeVisible()
+    await expect(bar).toBeVisible()
+    await expect(launcher).toBeHidden()
+    await expect(panel).toBeHidden()
+
+    const closedGeom = await page.evaluate(() => {
+      const r = (sel: string) => {
+        const b = document.querySelector(sel)!.getBoundingClientRect()
+        return { left: Math.round(b.left), right: Math.round(b.right), top: Math.round(b.top), bottom: Math.round(b.bottom), width: Math.round(b.width), height: Math.round(b.height) }
+      }
+      return {
+        coarse: matchMedia('(pointer: coarse)').matches,
+        reload: r('[data-key-buttons="reload"]'),
+        pill: r('[data-key-buttons="pill"]'),
+        bar: r('[data-key-buttons="bar"]'),
+        pane: r('.key-buttons-bg-pane'),
+      }
+    })
+    expect(closedGeom.coarse).toBe(true)
+    expect(closedGeom.pill.left).toBe(48)
+    expect(closedGeom.pill.right).toBe(108)
+    expect(closedGeom.pill.width).toBe(60)
+    expect(closedGeom.pill.left).toBeGreaterThan(closedGeom.reload.right)
+    expect(closedGeom.pill.right).toBeLessThan(closedGeom.bar.left)
+    if (PILL_SHOTS_DIR) {
+      mkdirSync(PILL_SHOTS_DIR, { recursive: true })
+      await page.screenshot({ path: resolve(PILL_SHOTS_DIR, 'vt1_420_closed.png') })
+    }
+
+    // 2. Tap pill -> opens docked full-width glass sheet meeting toolbar top edge within 1 px; pill lights up
+    await page.touchscreen.tap(closedGeom.pill.left + closedGeom.pill.width / 2, closedGeom.pill.top + closedGeom.pill.height / 2)
+    await expect(panel).toBeVisible()
+    await expect(phase).toHaveText('Voice')
+    await expect(closeSvg).toBeVisible()
+    await expect(earbudsBtn).toBeVisible()
+    await expect(panel.locator('.talker-taps')).toHaveCount(0)
+    await expect(pill).toHaveAttribute('aria-pressed', 'true')
+
+    const openIdle = await page.evaluate(() => {
+      const p = document.querySelector('.talker-panel') as HTMLElement
+      const pane = document.querySelector('.key-buttons-bg-pane') as HTMLElement
+      const pillEl = document.querySelector('[data-key-buttons="pill"]') as HTMLElement
+      const closeBtn = document.querySelector('.talker-close') as HTMLElement
+      const closeIcon = closeBtn.querySelector('svg') as SVGSVGElement
+      const opts = document.querySelector('.talker-options') as HTMLElement
+      const pr = p.getBoundingClientRect()
+      const br = pane.getBoundingClientRect()
+      const cr = closeBtn.getBoundingClientRect()
+      const ir = closeIcon.getBoundingClientRect()
+      const ps = getComputedStyle(p)
+      const bs = getComputedStyle(pane)
+      return {
+        panelLeft: Math.round(pr.left),
+        panelWidth: Math.round(pr.width),
+        vw: window.innerWidth,
+        bottomGapPx: Math.abs(pr.bottom - br.top),
+        bgMatches: ps.backgroundColor === bs.backgroundColor,
+        blurMatches: (ps.backdropFilter || (ps as unknown as { webkitBackdropFilter?: string }).webkitBackdropFilter) === (bs.backdropFilter || (bs as unknown as { webkitBackdropFilter?: string }).webkitBackdropFilter),
+        borderTopMatches: ps.borderTopColor === bs.borderTopColor && ps.borderTopWidth === '1px',
+        sideBordersZero: ps.borderLeftWidth === '0px' && ps.borderRightWidth === '0px' && ps.borderBottomWidth === '0px',
+        pillLit: pillEl.classList.contains('on') && getComputedStyle(pillEl).backgroundColor === 'rgb(85, 85, 85)',
+        pillFocused: document.activeElement === pillEl,
+        closeTextEmpty: closeBtn.textContent === '',
+        closeCenteredY: Math.abs((ir.top + ir.bottom) / 2 - (cr.top + cr.bottom) / 2) <= 1,
+        closeCenteredX: Math.abs((ir.left + ir.right) / 2 - (cr.left + cr.right) / 2) <= 1,
+        optionsBorderTop: getComputedStyle(opts).borderTopWidth,
+        optionsSpacing: [getComputedStyle(opts).marginTop, getComputedStyle(opts).paddingTop],
+      }
+    })
+    expect(openIdle).toEqual({
+      panelLeft: 0,
+      panelWidth: 420,
+      vw: 420,
+      bottomGapPx: 0,
+      bgMatches: true,
+      blurMatches: true,
+      borderTopMatches: true,
+      sideBordersZero: true,
+      pillLit: true,
+      pillFocused: false,
+      closeTextEmpty: true,
+      closeCenteredY: true,
+      closeCenteredX: true,
+      optionsBorderTop: '0px',
+      optionsSpacing: ['8px', '8px'],
+    })
+    if (PILL_SHOTS_DIR) await page.screenshot({ path: resolve(PILL_SHOTS_DIR, 'vt1_420_open_idle.png') })
+
+    // 3. Listening state inside docked full-width sheet
+    await panel.getByRole('button', { name: 'Talk', exact: true }).click()
+    await expect(phase).toHaveText('Listening')
+    await expect(transcript).toBeVisible()
+    if (PILL_SHOTS_DIR) await page.screenshot({ path: resolve(PILL_SHOTS_DIR, 'vt1_420_open_listening.png') })
+    await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await expect(phase).toHaveText('Voice')
+
+    // 4. Second floor of guests -> panel bottom rises to meet second floor's top edge within 1 px
+    await page.evaluate(() => {
+      ;(window as unknown as { _key_buttons_guests?: unknown; _key_buttons?: { guest?: () => void } })._key_buttons_guests = {
+        buttons: [
+          { name: 'a', title: 'Action A', icon: 'M3 8h10', press: () => {} },
+          { name: 'b', title: 'Action B', icon: 'M8 3v10', press: () => {} },
+          { name: 'c', title: 'Action C', icon: 'M4 4l8 8', press: () => {} },
+          { name: 'd', title: 'Action D', icon: 'M12 4l-8 8', press: () => {} },
+        ],
+      }
+      ;(window as unknown as { _key_buttons?: { guest?: () => void } })._key_buttons?.guest?.()
+    })
+    await expect(guests).toBeVisible()
+    const twoFloor = await page.evaluate(() => {
+      const pr = document.querySelector('.talker-panel')!.getBoundingClientRect()
+      const fr = document.querySelector('.key-buttons-bg-floor')!.getBoundingClientRect()
+      return {
+        panelBottom: Math.round(pr.bottom),
+        floorTop: Math.round(fr.top),
+        gap: Math.abs(pr.bottom - fr.top),
+        panelWidth: Math.round(pr.width),
+      }
+    })
+    expect(twoFloor).toEqual({ panelBottom: 824, floorTop: 824, gap: 0, panelWidth: 420 })
+    if (PILL_SHOTS_DIR) await page.screenshot({ path: resolve(PILL_SHOTS_DIR, 'vt1_420_guests_open.png') })
+
+    // Verify Pocket leave button clears the 2-floor toolbar (88 px) and stays above everything
+    await panel.getByRole('button', { name: 'Pocket', exact: true }).click()
+    const leaveBtn = page.locator('[data-talker="pocket-leave"]')
+    await expect(leaveBtn).toBeVisible()
+    const pocketClear = await page.evaluate(() => {
+      const lr = document.querySelector('[data-talker="pocket-leave"]')!.getBoundingClientRect()
+      const fr = document.querySelector('.key-buttons-bg-floor')!.getBoundingClientRect()
+      return { leaveBottom: Math.round(lr.bottom), floorTop: Math.round(fr.top), clears: lr.bottom < fr.top }
+    })
+    expect(pocketClear.clears).toBe(true)
+    // Swipe up >= 120 px from leave button to exit pocket mode
+    const lbBox = (await leaveBtn.boundingBox())!
+    await page.mouse.move(lbBox.x + lbBox.width / 2, lbBox.y + lbBox.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(lbBox.x + lbBox.width / 2, lbBox.y + lbBox.height / 2 - 140, { steps: 6 })
+    await page.mouse.up()
+    await expect(page.locator('[data-talker="pocket-cover"]')).toHaveCount(0)
+
+    // Clear guests -> panel returns to 1-floor toolbar height (44 px)
+    await page.evaluate(() => {
+      ;(window as unknown as { _key_buttons_guests?: unknown; _key_buttons?: { guest?: () => void } })._key_buttons_guests = { buttons: [] }
+      ;(window as unknown as { _key_buttons?: { guest?: () => void } })._key_buttons?.guest?.()
+      delete (window as unknown as { _key_buttons_guests?: unknown })._key_buttons_guests
+    })
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const pr = document.querySelector('.talker-panel')!.getBoundingClientRect()
+          const br = document.querySelector('.key-buttons-bg-pane')!.getBoundingClientRect()
+          return Math.abs(pr.bottom - br.top)
+        })
+      )
+      .toBeLessThanOrEqual(1)
+
+    // 5. Second tap on pill closes panel by same path as Close and unlights pill
+    await page.touchscreen.tap(closedGeom.pill.left + closedGeom.pill.width / 2, closedGeom.pill.top + closedGeom.pill.height / 2)
+    await expect(panel).toBeHidden()
+    await expect(pill).toHaveAttribute('aria-pressed', 'false')
+    await expect(launcher).toBeHidden()
+
+    // 6. 390x844 closed: pill becomes a 32x32 round button between reload (42) and bar (84) without overlap
+    await page.setViewportSize({ width: 390, height: 844 })
+    await expect
+      .poll(() => page.evaluate(() => Math.round(document.querySelector('[data-key-buttons="pill"]')!.getBoundingClientRect().width)))
+      .toBe(32)
+    await expect(pill).toBeVisible()
+    const geom390 = await page.evaluate(() => {
+      const r = (sel: string) => {
+        const b = document.querySelector(sel)!.getBoundingClientRect()
+        return { left: Math.round(b.left), right: Math.round(b.right), width: Math.round(b.width), height: Math.round(b.height) }
+      }
+      return {
+        reload: r('[data-key-buttons="reload"]'),
+        pill: r('[data-key-buttons="pill"]'),
+        bar: r('[data-key-buttons="bar"]'),
+      }
+    })
+    expect(geom390.pill).toEqual({ left: 47, right: 79, width: 32, height: 32 })
+    expect(geom390.pill.left).toBeGreaterThan(geom390.reload.right)
+    expect(geom390.pill.right).toBeLessThan(geom390.bar.left)
+    if (PILL_SHOTS_DIR) await page.screenshot({ path: resolve(PILL_SHOTS_DIR, 'vt1_390_closed.png') })
+
+    // 7. Without key_buttons (disposed): talker restores its own round launcher and floating card in toolbar glass
+    await page.setViewportSize({ width: 420, height: 912 })
+    await page.evaluate(() => {
+      ;(window as unknown as { _key_buttons?: { dispose?: () => void } })._key_buttons?.dispose?.()
+    })
+    await expect(pill).toHaveCount(0)
+    await expect(launcher).toBeVisible()
+    await launcher.click()
+    await expect(panel).toBeVisible()
+    const floating = await page.evaluate(() => {
+      const p = document.querySelector('.talker-panel') as HTMLElement
+      const r = p.getBoundingClientRect()
+      return {
+        docked: p.classList.contains('docked'),
+        width: Math.round(r.width),
+        bg: getComputedStyle(p).backgroundColor,
+      }
+    })
+    expect(floating).toEqual({ docked: false, width: 396, bg: 'rgba(17, 17, 17, 0.65)' })
+    expect(pageErrors).toEqual([])
+  } finally {
+    await ctx.close()
+    try {
+      await cleanPillUser()
     } catch {
       cleanupRefusals++
     }

@@ -2411,3 +2411,225 @@ test('guest action buttons stand inline when wide, move to a second row when nar
     })
   }
 })
+
+test('pill registry draws a dynamic-width pill in the full-width strip, follows width and second-floor guests, takes no focus, and hides on wide desktop or keyboard', async ({
+  page,
+  browser,
+}) => {
+  const createdIds: string[] = []
+  let cleanupRefusals = 0
+  await loadAdmin(page)
+  const origSize = page.viewportSize()!
+  try {
+    if (!(await page.evaluate(() => !!window._item('#key_buttons', true)))) {
+      expect(await install(page, 'key_buttons'), '/_install key_buttons').toBeNull()
+      await waitWritesSettled(page, '#key_buttons')
+      const saved = await page.evaluate(() => window._item('#key_buttons', true)?.saved_id ?? null)
+      expect(saved, '#key_buttons installed by this row has a saved_id').toBeTruthy()
+      createdIds.push(saved!)
+    }
+    await expect
+      .poll(() => page.evaluate(() => (window as any)._key_buttons?.disposed === false), {
+        message: '#key_buttons live',
+        timeout: 10_000,
+      })
+      .toBe(true)
+
+    const PILL = '[data-key-buttons="pill"]'
+    const PILL_LABEL = '.key-buttons-pill-label'
+    const GUESTS = '[data-key-buttons="guests"]'
+    const errors: string[] = []
+    page.on('pageerror', err => void errors.push(`desktop: ${err.message}`))
+
+    const registerPill = async (target: Page) => {
+      await target.evaluate(() => {
+        ;(window as any).__pill_changes = []
+        ;(window as any).__pill_presses = 0
+        const reg = {
+          name: 'voice',
+          icon: 'M8 2.2a2.1 2.1 0 0 1 2.1 2.1v3.4a2.1 2.1 0 1 1-4.2 0V4.3A2.1 2.1 0 0 1 8 2.2zM4.4 7.7a3.6 3.6 0 0 0 7.2 0M8 11.3v2.5M6 13.8h4',
+          box: 16,
+          label: 'Voice',
+          title: 'Open voice chat',
+          on: false,
+          press: () => {
+            ;(window as any).__pill_presses++
+            reg.on = !reg.on
+            reg.title = reg.on ? 'Close voice chat' : 'Open voice chat'
+            ;(window as any)._key_buttons?.pill?.()
+          },
+          change: (info: { drawn: boolean; height: number; glass?: { fill: string; blur: string } }) => {
+            ;(window as any).__pill_changes.push({ drawn: info.drawn, height: info.height, fill: info.glass?.fill ?? null })
+          },
+        }
+        ;(window as any)._key_buttons_pill = reg
+        ;(window as any)._key_buttons.pill()
+      })
+    }
+
+    // 1. Wide desktop (1280 px, fine pointer, desktop-split): pill stays hidden and reports drawn: false
+    await page.setViewportSize({ width: 1280, height: origSize.height })
+    await registerPill(page)
+    await expect(page.locator(PILL)).toBeHidden()
+    expect(await page.evaluate(() => (window as any).__pill_changes.at(-1))).toMatchObject({ drawn: false, height: 0 })
+
+    // 2. Phone context at 420x912 under coarse pointer
+    const phoneCtx = await browser.newContext({
+      viewport: { width: 420, height: 912 },
+      deviceScaleFactor: 2,
+      isMobile: true,
+      hasTouch: true,
+    })
+    const phone = await phoneCtx.newPage()
+    try {
+      await loadAdmin(phone)
+      await expect(phone.locator(BAR)).toBeVisible()
+      phone.on('pageerror', err => void errors.push(`phone: ${err.message}`))
+      await registerPill(phone)
+
+      const pill = phone.locator(PILL)
+      const label = phone.locator(PILL_LABEL)
+      await expect(pill).toBeVisible()
+      await expect(label).toBeHidden() // 60 px < icon+gap+label+pad
+
+      const box420 = await phone.evaluate(() => {
+        const r = (sel: string) => document.querySelector(sel)!.getBoundingClientRect()
+        const rel = r('[data-key-buttons="reload"]')
+        const p = r('[data-key-buttons="pill"]')
+        const b = r('[data-key-buttons="bar"]')
+        return {
+          relRight: Math.round(rel.right),
+          pillLeft: Math.round(p.left),
+          pillRight: Math.round(p.right),
+          pillW: Math.round(p.width),
+          pillH: Math.round(p.height),
+          barLeft: Math.round(b.left),
+          lastChange: (window as any).__pill_changes.at(-1),
+        }
+      })
+      expect(box420).toEqual({
+        relRight: 42,
+        pillLeft: 48,
+        pillRight: 108,
+        pillW: 60,
+        pillH: 32,
+        barLeft: 114,
+        lastChange: { drawn: true, height: 44, fill: 'rgba(17, 17, 17, 0.65)' },
+      })
+
+      // Bare glass tap in the 6 px gap between reload and pill does not fire press; real tap fires press, lights .on, takes no focus
+      await phone.touchscreen.tap(45, 890)
+      expect(await phone.evaluate(() => (window as any).__pill_presses)).toBe(0)
+      await phone.touchscreen.tap(78, 890)
+      await expect(pill).toHaveAttribute('aria-pressed', 'true')
+      const afterTap = await phone.evaluate(() => {
+        const p = document.querySelector('[data-key-buttons="pill"]') as HTMLButtonElement
+        return {
+          presses: (window as any).__pill_presses,
+          hasOn: p.classList.contains('on'),
+          bg: getComputedStyle(p).backgroundColor,
+          focusedPill: document.activeElement === p,
+        }
+      })
+      expect(afterTap).toEqual({ presses: 1, hasOn: true, bg: 'rgb(85, 85, 85)', focusedPill: false })
+
+      // Second-floor guests raise reported toolbar height to 88 and clearing returns it to 44
+      await phone.evaluate(() => {
+        ;(window as any)._key_buttons_guests = {
+          buttons: [
+            { name: 'a', title: 'A', icon: 'M3 8h10', press: () => {} },
+            { name: 'b', title: 'B', icon: 'M3 8h10', press: () => {} },
+          ],
+        }
+        ;(window as any)._key_buttons.guest()
+      })
+      await expect(phone.locator(GUESTS)).toBeVisible()
+      expect(await phone.evaluate(() => (window as any).__pill_changes.at(-1))).toMatchObject({ drawn: true, height: 88 })
+      await phone.evaluate(() => {
+        ;(window as any)._key_buttons_guests = { buttons: [] }
+        ;(window as any)._key_buttons.guest()
+        delete (window as any)._key_buttons_guests
+      })
+      expect(await phone.evaluate(() => (window as any).__pill_changes.at(-1))).toMatchObject({ drawn: true, height: 44 })
+
+      // Widths 390 (round 32), 430 (70, labeled), 844 (484, labeled), 320 (hidden, drawn:false)
+      await phone.setViewportSize({ width: 390, height: 844 })
+      await expect
+        .poll(() => phone.evaluate(() => Math.round(document.querySelector('[data-key-buttons="pill"]')!.getBoundingClientRect().width)))
+        .toBe(32)
+      await expect(pill).toBeVisible()
+      await expect(label).toBeHidden()
+
+      await phone.setViewportSize({ width: 430, height: 912 })
+      await expect
+        .poll(() => phone.evaluate(() => Math.round(document.querySelector('[data-key-buttons="pill"]')!.getBoundingClientRect().width)))
+        .toBe(70)
+      await expect(pill).toBeVisible()
+      await expect(label).toBeVisible()
+      const at430 = await phone.evaluate(() => {
+        const p = document.querySelector('[data-key-buttons="pill"]') as HTMLElement
+        return { w: Math.round(p.getBoundingClientRect().width), fits: p.scrollWidth <= p.clientWidth }
+      })
+      expect(at430).toEqual({ w: 70, fits: true })
+
+      await phone.setViewportSize({ width: 844, height: 390 })
+      await expect
+        .poll(() => phone.evaluate(() => Math.round(document.querySelector('[data-key-buttons="pill"]')!.getBoundingClientRect().width)))
+        .toBe(484)
+      await expect(pill).toBeVisible()
+      await expect(label).toBeVisible()
+
+      await phone.setViewportSize({ width: 320, height: 568 })
+      await expect(pill).toBeHidden()
+      await expect
+        .poll(() => phone.evaluate(() => (window as any).__pill_changes.at(-1)))
+        .toMatchObject({ drawn: false, height: 0 })
+
+      // Back to 420 -> drawn again; on-screen keyboard hides pill and notifies drawn:false
+      await phone.setViewportSize({ width: 420, height: 912 })
+      await expect(pill).toBeVisible()
+      await phone.locator('.header .backdrop').first().click()
+      await expect(phone.locator('#textarea-mindbox')).toBeFocused()
+      await keyboard(phone, 'up')
+      await expect(pill).toBeHidden()
+      expect(await phone.evaluate(() => (window as any).__pill_changes.at(-1))).toMatchObject({ drawn: false, height: 0 })
+      await keyboard(phone, 'down')
+      await blur(phone)
+      await expect(pill).toBeVisible()
+      expect(await phone.evaluate(() => (window as any).__pill_changes.at(-1))).toMatchObject({ drawn: true, height: 44 })
+
+      // Withdrawal hides pill and notifies drawn:false
+      await phone.evaluate(() => {
+        delete (window as any)._key_buttons_pill
+        ;(window as any)._key_buttons.pill()
+      })
+      await expect(pill).toBeHidden()
+      expect(await phone.evaluate(() => (window as any).__pill_changes.at(-1))).toMatchObject({ drawn: false, height: 0 })
+    } finally {
+      await phoneCtx.close()
+    }
+    expect(errors).toEqual([])
+  } finally {
+    await page.setViewportSize(origSize).catch(() => {})
+    await page
+      .evaluate(ids => {
+        delete (window as any)._key_buttons_pill
+        ;(window as any)._key_buttons?.pill?.()
+        delete (window as any).__pill_changes
+        delete (window as any).__pill_presses
+        if (ids.length) {
+          ;(window as any)._key_buttons?.dispose?.()
+          window._item('#key_buttons', true)?.delete(false)
+        }
+      }, createdIds)
+      .catch(() => {})
+    for (const id of createdIds) {
+      try {
+        await firestore().collection('items').doc(id).delete()
+      } catch {
+        cleanupRefusals++
+      }
+    }
+  }
+  expect(cleanupRefusals, 'server cleanup deletes every item installed by this row').toBe(0)
+})
