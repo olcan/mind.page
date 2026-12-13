@@ -2166,15 +2166,20 @@ test('guest action buttons stand inline when wide, move to a second row when nar
           const bg = document.querySelector(bgSel) as HTMLElement
           const pane = bg.querySelector('.key-buttons-bg-pane') as HTMLElement
           const floor = bg.querySelector('.key-buttons-bg-floor') as HTMLElement
-          const border = bg.querySelector('.key-buttons-bg-svg.strip > path[fill="none"]') as SVGPathElement | null
+          const floorSvg = bg.querySelector('.key-buttons-bg-svg.floor') as SVGSVGElement | null
+          const border = floorSvg?.querySelector('path[fill="none"]') as SVGPathElement | null
           const gr = g.getBoundingClientRect()
           const fr = floor.getBoundingClientRect()
           const first = g.children[0].getBoundingClientRect()
           const hit = document.elementFromPoint(first.left + first.width / 2, first.top + first.height / 2)
           const clipPath = getComputedStyle(pane).clipPath
           const borderD = border?.getAttribute('d') ?? ''
-          const clipW = Number(clipPath.match(/\bH\s*([0-9.]+)/)?.[1] ?? NaN)
-          const borderW = Number(borderD.match(/\bH\s*([0-9.]+)/)?.[1] ?? NaN)
+          const maxH = (s: string) => {
+            const hits = [...s.matchAll(/\bH\s*([0-9.]+)/g)].map(m => Number(m[1]))
+            return hits.length ? Math.max(...hits) : NaN
+          }
+          const clipW = maxH(clipPath)
+          const borderW = maxH(borderD)
           return {
             innerWidth: window.innerWidth,
             bgCls: bg.className,
@@ -2617,6 +2622,294 @@ test('pill registry draws a dynamic-width pill in the full-width strip, follows 
         ;(window as any)._key_buttons?.pill?.()
         delete (window as any).__pill_changes
         delete (window as any).__pill_presses
+        if (ids.length) {
+          ;(window as any)._key_buttons?.dispose?.()
+          window._item('#key_buttons', true)?.delete(false)
+        }
+      }, createdIds)
+      .catch(() => {})
+    for (const id of createdIds) {
+      try {
+        await firestore().collection('items').doc(id).delete()
+      } catch {
+        cleanupRefusals++
+      }
+    }
+  }
+  expect(cleanupRefusals, 'server cleanup deletes every item installed by this row').toBe(0)
+})
+
+test('seamless lower toolbar at 420x912 draws one outline with inward curve, widens second floor and drops top border while pill is on, and rejects glass taps on widened floor', async ({
+  page,
+  browser,
+}) => {
+  const createdIds: string[] = []
+  let cleanupRefusals = 0
+  await loadAdmin(page)
+  try {
+    if (!(await page.evaluate(() => !!window._item('#key_buttons', true)))) {
+      expect(await install(page, 'key_buttons'), '/_install key_buttons').toBeNull()
+      await waitWritesSettled(page, '#key_buttons')
+      const saved = await page.evaluate(() => window._item('#key_buttons', true)?.saved_id ?? null)
+      expect(saved, '#key_buttons installed by this row has a saved_id').toBeTruthy()
+      createdIds.push(saved!)
+    }
+    await expect
+      .poll(() => page.evaluate(() => (window as any)._key_buttons?.disposed === false), {
+        message: '#key_buttons live',
+        timeout: 10_000,
+      })
+      .toBe(true)
+
+    const PILL = '[data-key-buttons="pill"]'
+    const GUESTS = '[data-key-buttons="guests"]'
+    const errors: string[] = []
+    page.on('pageerror', err => void errors.push(`desktop: ${err.message}`))
+
+    const phoneCtx = await browser.newContext({
+      viewport: { width: 420, height: 912 },
+      deviceScaleFactor: 2,
+      isMobile: true,
+      hasTouch: true,
+    })
+    const phone = await phoneCtx.newPage()
+    try {
+      await loadAdmin(phone)
+      await expect(phone.locator(BAR)).toBeVisible()
+      await expect(phone.locator(RELOAD)).toBeVisible()
+      phone.on('pageerror', err => void errors.push(`phone: ${err.message}`))
+
+      // Register a pill whose press toggles `on` in place (same registration object)
+      await phone.evaluate(() => {
+        const reg = {
+          name: 'voice',
+          icon: 'M8 2.2a2.1 2.1 0 0 1 2.1 2.1v3.4a2.1 2.1 0 1 1-4.2 0V4.3A2.1 2.1 0 0 1 8 2.2zM4.4 7.7a3.6 3.6 0 0 0 7.2 0M8 11.3v2.5M6 13.8h4',
+          box: 16,
+          label: 'Voice',
+          title: 'Open voice chat',
+          on: false,
+          press: () => {
+            reg.on = !reg.on
+            reg.title = reg.on ? 'Close voice chat' : 'Open voice chat'
+            ;(window as any)._key_buttons?.pill?.()
+          },
+          change: () => {},
+        }
+        ;(window as any)._key_buttons_pill = reg
+        ;(window as any)._key_buttons.pill()
+      })
+      const pill = phone.locator(PILL)
+      const guests = phone.locator(GUESTS)
+      await expect(pill).toBeVisible()
+
+      const readBar = () =>
+        phone.evaluate(() => {
+          const bg = document.querySelector('[data-key-buttons="backdrop"]') as HTMLElement
+          const pane = bg.querySelector('.key-buttons-bg-pane') as HTMLElement
+          const floor = bg.querySelector('.key-buttons-bg-floor') as HTMLElement
+          const frame = bg.querySelector('.key-buttons-bg-frame') as HTMLElement
+          const ps = getComputedStyle(pane)
+          const fs = getComputedStyle(floor)
+          const frs = getComputedStyle(frame)
+          const pr = pane.getBoundingClientRect()
+          const fr = floor.getBoundingClientRect()
+          const svgs = [...frame.querySelectorAll('.key-buttons-bg-svg')] as SVGSVGElement[]
+          const visibleBorders =
+            frs.display == 'none'
+              ? []
+              : svgs
+                  .filter(svg => getComputedStyle(svg).display != 'none')
+                  .map(svg => ({
+                    cls: svg.getAttribute('class') ?? '',
+                    d: svg.querySelector('path[fill="none"]')?.getAttribute('d') ?? '',
+                    strokeWidth: svg.querySelector('path[fill="none"]')?.getAttribute('stroke-width') ?? '',
+                  }))
+          // Every element belonging to the bar background with a non-zero CSS top border
+          const topBordered = [...bg.querySelectorAll('*'), bg]
+            .filter(el => {
+              const s = getComputedStyle(el)
+              return s.display != 'none' && parseFloat(s.borderTopWidth) > 0 && s.borderTopStyle != 'none'
+            })
+            .map(el => el.className)
+          return {
+            vw: window.innerWidth,
+            bgCls: bg.className,
+            paneRect: [Math.round(pr.left), Math.round(pr.top), Math.round(pr.width), Math.round(pr.height)],
+            paneBorderTopWidth: ps.borderTopWidth,
+            paneShadow: ps.boxShadow,
+            paneClip: ps.clipPath,
+            floorDisplay: fs.display,
+            floorRect: [Math.round(fr.left), Math.round(fr.top), Math.round(fr.width), Math.round(fr.height)],
+            floorBorderTopWidth: fs.borderTopWidth,
+            floorBorderRightWidth: fs.borderRightWidth,
+            frameDisplay: frs.display,
+            visibleBorders,
+            topBordered,
+          }
+        })
+
+      // (d) 1 floor, pill off: today's 44 px strip with 1 px top border and hidden SVG frame
+      const stateD = await readBar()
+      expect(stateD).toMatchObject({
+        vw: 420,
+        bgCls: 'key-buttons-bg',
+        paneRect: [0, 868, 420, 44],
+        paneBorderTopWidth: '1px',
+        paneClip: 'none',
+        floorDisplay: 'none',
+        frameDisplay: 'none',
+        visibleBorders: [],
+        topBordered: ['key-buttons-bg-pane'],
+      })
+
+      // (c) 1 floor, pill on: tap pill -> no element of the bar has a top border and no outer shadow
+      const pillBox = (await pill.boundingBox())!
+      await phone.touchscreen.tap(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2)
+      await expect(pill).toHaveAttribute('aria-pressed', 'true')
+      const stateC = await readBar()
+      expect(stateC).toMatchObject({
+        bgCls: 'key-buttons-bg pill-on',
+        paneRect: [0, 868, 420, 44],
+        paneBorderTopWidth: '0px',
+        paneShadow: 'none',
+        paneClip: 'none',
+        frameDisplay: 'none',
+        visibleBorders: [],
+        topBordered: [],
+      })
+
+      // Return pill to off and hand over 4 guest buttons -> second floor piece of 166 px
+      await phone.touchscreen.tap(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2)
+      await expect(pill).toHaveAttribute('aria-pressed', 'false')
+      await phone.evaluate(() => {
+        ;(window as any)._key_buttons_guests = {
+          buttons: [
+            { name: 'a', title: 'Action A', icon: 'M3 8h10', press: () => {} },
+            { name: 'b', title: 'Action B', icon: 'M8 3v10', press: () => {} },
+            { name: 'c', title: 'Action C', icon: 'M4 4l8 8', press: () => {} },
+            { name: 'd', title: 'Action D', icon: 'M12 4l-8 8', press: () => {} },
+          ],
+        }
+        ;(window as any)._key_buttons.guest()
+      })
+      await expect(guests).toBeVisible()
+
+      // Cover under the bar (z-index 80 < backdrop 87) to observe whether taps right of the second-floor piece reach the page
+      await phone.evaluate(() => {
+        const cover = document.createElement('div')
+        cover.dataset.sbCover = '1'
+        cover.style.cssText = 'position:fixed;inset:0;z-index:80;background:transparent'
+        ;(window as any).__sb_cover_clicks = 0
+        cover.addEventListener('click', () => {
+          ;(window as any).__sb_cover_clicks++
+        })
+        document.body.appendChild(cover)
+      })
+      const guestBoxesOff = await phone.evaluate(() =>
+        [...document.querySelectorAll('[data-key-buttons="guests"] > button')].map(el => {
+          const r = el.getBoundingClientRect()
+          return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]
+        })
+      )
+
+      // (a) 2 floors, pill off: piece is narrower than window (166 < 420), one unified 88 px pane with inward curve,
+      //     no top border on first floor under the piece, and tap right of the piece (300, 846) reaches the page
+      const stateA = await readBar()
+      expect(stateA.floorRect[2], 'second-floor piece is narrower than window while pill is off').toBeLessThan(stateA.vw)
+      expect(stateA).toMatchObject({
+        vw: 420,
+        bgCls: 'key-buttons-bg floor',
+        paneRect: [0, 824, 420, 88],
+        paneBorderTopWidth: '0px',
+        paneShadow: 'none',
+        paneClip: 'path("M 0 0 H 154 A 12 12 0 0 1 166 12 V 32 A 12 12 0 0 0 178 44 H 420 V 88 H 0 Z")',
+        floorDisplay: 'block',
+        floorRect: [0, 824, 166, 44],
+        floorBorderTopWidth: '0px',
+        floorBorderRightWidth: '0px',
+        frameDisplay: 'block',
+        visibleBorders: [
+          {
+            cls: 'key-buttons-bg-svg floor',
+            d: 'M 0 36.5 H 154 A 11.5 11.5 0 0 1 165.5 48 V 68 A 12.5 12.5 0 0 0 178 80.5 H 420',
+            strokeWidth: '1',
+          },
+        ],
+        topBordered: [],
+      })
+      await phone.touchscreen.tap(300, 846)
+      expect(await phone.evaluate(() => (window as any).__sb_cover_clicks), 'tap right of second-floor piece reaches page while pill is off').toBe(1)
+
+      // (b) 2 floors, pill on: tap pill -> piece box spans the window (420 px), pane unclips to full 420x88,
+      //     no element of the bar has a top border (nor any visible SVG border), guest buttons stay put,
+      //     and a tap right of the piece on the second floor (300, 846) is rejected as glass
+      await phone.touchscreen.tap(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2)
+      await expect(pill).toHaveAttribute('aria-pressed', 'true')
+      await expect(guests).toBeVisible()
+      const stateB = await readBar()
+      expect(stateB.floorRect[2], 'second-floor piece spans the window while pill is on').toBe(stateB.vw)
+      expect(stateB).toMatchObject({
+        vw: 420,
+        bgCls: 'key-buttons-bg floor pill-on',
+        paneRect: [0, 824, 420, 88],
+        paneBorderTopWidth: '0px',
+        paneShadow: 'none',
+        paneClip: 'none',
+        floorDisplay: 'block',
+        floorRect: [0, 824, 420, 44],
+        floorBorderTopWidth: '0px',
+        floorBorderRightWidth: '0px',
+        frameDisplay: 'none',
+        visibleBorders: [],
+        topBordered: [],
+      })
+      const guestBoxesOn = await phone.evaluate(() =>
+        [...document.querySelectorAll('[data-key-buttons="guests"] > button')].map(el => {
+          const r = el.getBoundingClientRect()
+          return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]
+        })
+      )
+      expect(guestBoxesOn, 'second-floor buttons keep their exact positions while pill is on').toEqual(guestBoxesOff)
+      await phone.touchscreen.tap(300, 846)
+      expect(await phone.evaluate(() => (window as any).__sb_cover_clicks), 'tap right of second-floor buttons is rejected by widened glass while pill is on').toBe(1)
+
+      // Toggling pill back off narrows the piece to 166 px, restores the stepped outline, and opens (300, 846) again
+      await phone.touchscreen.tap(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2)
+      await expect(pill).toHaveAttribute('aria-pressed', 'false')
+      const stateBackOff = await readBar()
+      expect(stateBackOff.floorRect).toEqual([0, 824, 166, 44])
+      expect(stateBackOff.visibleBorders.length).toBe(1)
+      await phone.touchscreen.tap(300, 846)
+      expect(await phone.evaluate(() => (window as any).__sb_cover_clicks), 'tap right of second-floor piece reaches page again once pill turns off').toBe(2)
+
+      // Expanding to 6 guest buttons shifts the stepped outline's turn from 166 px to 242 px
+      await phone.evaluate(() => {
+        ;(window as any)._key_buttons_guests = {
+          buttons: ['a', 'b', 'c', 'd', 'e', 'f'].map(n => ({ name: n, title: n, icon: 'M3 8h10', press: () => {} })),
+        }
+        ;(window as any)._key_buttons.guest()
+      })
+      const stateA6 = await readBar()
+      expect(stateA6.floorRect).toEqual([0, 824, 242, 44])
+      expect(stateA6.visibleBorders).toEqual([
+        {
+          cls: 'key-buttons-bg-svg floor',
+          d: 'M 0 36.5 H 230 A 11.5 11.5 0 0 1 241.5 48 V 68 A 12.5 12.5 0 0 0 254 80.5 H 420',
+          strokeWidth: '1',
+        },
+      ])
+    } finally {
+      await phoneCtx.close()
+    }
+    expect(errors).toEqual([])
+  } finally {
+    await page
+      .evaluate(ids => {
+        delete (window as any)._key_buttons_pill
+        ;(window as any)._key_buttons?.pill?.()
+        ;(window as any)._key_buttons_guests = { buttons: [] }
+        ;(window as any)._key_buttons?.guest?.()
+        delete (window as any)._key_buttons_guests
         if (ids.length) {
           ;(window as any)._key_buttons?.dispose?.()
           window._item('#key_buttons', true)?.delete(false)

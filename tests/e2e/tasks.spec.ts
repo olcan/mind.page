@@ -5558,11 +5558,11 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       'rgba(255, 255, 255, 0.07)',
       'rgba(255, 255, 255, 0.04)',
     ])
-    // intermediate desktop window (538 px): below w_piece(9, split)=634 px, so even the 4-button
-    // delegated row stands on the second row (same row as the 6-button main row, with full-width
+    // intermediate desktop window (538 px): below w_piece(10, split)=664 px, so even the 6-button
+    // delegated row stands on the second row (same row as the 8-button main row, with full-width
     // lower strip glass, clip and frame) and Down stays under the same point across steps
     await page.setViewportSize({ width: 538, height: 800 })
-    await expect.poll(() => guestState().then(s => [s.cls, s.bgCls, s.floorShown]), { message: 'intermediate 538 px window puts 4-button delegated row on second row', timeout: 5_000 }).toEqual([
+    await expect.poll(() => guestState().then(s => [s.cls, s.bgCls, s.floorShown]), { message: 'intermediate 538 px window puts 6-button delegated row on second row', timeout: 5_000 }).toEqual([
       'key-buttons-guests floor',
       'key-buttons-bg desktop floor',
       true,
@@ -5570,7 +5570,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     const narrowFew = await guestBoxes()
     const stripSpan538 = await page.evaluate(() => {
       const pane = document.querySelector('.key-buttons-bg-pane') as HTMLElement | null
-      const border = document.querySelector('.key-buttons-bg-svg.strip > path:last-of-type') as SVGPathElement | null
+      const border = document.querySelector('.key-buttons-bg-svg.floor > path:last-of-type') as SVGPathElement | null
       return {
         paneWidth: pane ? Math.round(pane.getBoundingClientRect().width) : null,
         clipPath: pane ? getComputedStyle(pane).clipPath : null,
@@ -5579,13 +5579,17 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     })
     expect(
       [narrowFew.visual, narrowFew.gaps, narrowFew.groupLeft, narrowFew.floorWidth, stripSpan538],
-      '538 px second row puts up/down first at left 14 with 18 px group gap, 214 px floor, and lower strip spanning >= 538 px',
+      '538 px second row puts up/down first at left 14 with 18 px group gap, 214 px floor, and unified two-floor strip spanning >= 538 px',
     ).toEqual([
       ['up', 'down', 'history', 'agent', 'owner', 'dnd'],
       [6, 18, 6, 6, 6],
       14,
       214,
-      { paneWidth: 538, clipPath: 'path("M 0 0 H 664 V 44 H 0 Z")', borderWidth: 664 },
+      {
+        paneWidth: 538,
+        clipPath: 'path("M 0 0 H 202 A 12 12 0 0 1 214 12 V 32 A 12 12 0 0 0 226 44 H 664 V 88 H 0 Z")',
+        borderWidth: 664,
+      },
     ])
     const hitAt = (box: { left: number; top: number; width: number; height: number }) =>
       page.evaluate(({ x, y }) => {
