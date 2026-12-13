@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { readFileSync } from 'fs'
 import { resolve } from 'path'
+import { restoreDone } from './editor_helpers.js'
 import { firestore, loadAnonymous, secretFor, signIn, waitForApp, type TestUser } from './helpers.js'
 
 // column layout (see updateItemLayout in index.svelte): columnCount is max(1, floor(width / 700)),
@@ -2587,6 +2588,7 @@ test('in a phone\'s window a tap on a state circle, with the MindBox focused, is
     if (after.entry != before.entry) {
       await page.goBack()
       await expect.poll(async () => (await pressState(page, id)).entry, { timeout: 15_000 }).toBe(before.entry)
+      await restoreDone(page)
     }
     if (pushable || previewable) await circlesStated(page, id, false)
     return found

@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
-import { asUser, mindbox, focusMindbox, savedId, itemText, userSet, visible, createNavigationItems, scrollTop, headerTop, entries, scrollDown, nearTop, expand, focusMindboxInPlace, blur, settled, historyReads } from './editor_helpers.js'
-import { firestore, loadAdmin, waitForApp } from './helpers.js'
+import { asUser, mindbox, focusMindbox, savedId, itemText, userSet, visible, createNavigationItems, scrollTop, headerTop, entries, scrollDown, nearTop, expand, focusMindboxInPlace, blur, restoreDone, settled, historyReads } from './editor_helpers.js'
+import { firestore, loadAdmin, loadAnonymous, waitForApp } from './helpers.js'
 
 // the editor suite's last rows, on a lane of their own (playwright.config.ts: `editor4`; cut from
 // editor.spec.ts on 2026-11-21): a change of the document width, a tag that names no item, a tall item's
@@ -227,6 +227,7 @@ test('a change of the document width scrolls the item the query names back into 
   await page.goBack()
   await expect(mindbox(page)).toHaveValue('#e2e_reflow/mid/leaf')
   await targeted(id)
+  await restoreDone(page)
   await quiet()
   expect(await inBand(), 'Back restored the leaf in view').toBe(true)
   // 1. the owner's case, one column: the leaf lies far below the position left (the premise) and the layout
@@ -907,6 +908,7 @@ test("a change from another client is written over a final first view, the launc
   const launched = await places(page)
   await page.goBack()
   await expect(mindbox(page)).toHaveValue('#e2e_target ')
+  await restoreDone(page)
   await label.scrollIntoViewIfNeeded()
   await recorded()
   await label.click()
@@ -1271,6 +1273,7 @@ test("a change that no user action triggered adds no history entry: a re-orderin
   await page.goBack()
   await expect.poll(async () => (await places(page)).at).toBe(tag.at)
   await expect(mindbox(page)).toHaveValue('')
+  await restoreDone(page)
   // THE SAME KEYSTROKE, APPLIED EARLY BY A RE-RANKING, keeps its origin (the other side of the case above): the
   // typed query is the user's whoever applies it, a new entry after the final one it was typed on
   await typedThen('touch', 'e2e_typed_query')
@@ -1283,6 +1286,7 @@ test("a change that no user action triggered adds no history entry: a re-orderin
   await page.goBack()
   await expect.poll(async () => (await places(page)).at).toBe(tag.at)
   await expect(mindbox(page)).toHaveValue('')
+  await restoreDone(page)
 
   // WHAT THE USER DOES, on that entry: the empty query by now, final, and not the launch's. A Cmd+click on an
   // item's number moves the item one place up (an item of the list ranked by its time just below another's): a
@@ -1295,6 +1299,7 @@ test("a change that no user action triggered adds no history entry: a re-orderin
     expect([after.keys.indexOf(after.at), after.state.editorText, after.state.final], `${message}: a new entry right after the list`).toEqual([after.keys.indexOf(here.at) + 1, '', false])
     await page.goBack()
     await expect.poll(async () => (await places(page)).at, { message: `${message}: Back from it reaches the list in one step` }).toBe(here.at)
+    await restoreDone(page)
   }
   await moveUp(page)
   await stepped("the user's re-ranking on a first view that is not the launch's")
@@ -1399,6 +1404,7 @@ test("a reload with a query in the box adds no history entry: a typed tag, a tag
     await expect(mindbox(page), `${message}: Forward reaches the entry ahead, kept`).toHaveValue(ahead)
     await page.goBack()
     await expect(mindbox(page)).toHaveValue(query.trim() + ' ')
+    await restoreDone(page)
   }
 
   // a TYPED tag (its entry not final), the tag click's entry from its item ahead of it, Back onto the typed one
@@ -1420,6 +1426,7 @@ test("a reload with a query in the box adds no history entry: a typed tag, a tag
   // a tag CLICK's entry (final), a query ahead of it
   await page.goForward()
   await expect(mindbox(page)).toHaveValue('#e2e_target ')
+  await restoreDone(page)
   await blur(page)
   await userSet(page, '#e2e_target/sub')
   await expect(mindbox(page)).toHaveValue('#e2e_target/sub')
@@ -1499,6 +1506,7 @@ test("what the user starts keeps its origin across the app's own waits and lends
   expect([cleared.keys.indexOf(cleared.at), cleared.state.editorText], "the clear is the command's, the user's: a new entry right after the one that holds the command").toEqual([cleared.keys.indexOf(upKey) + 1, ''])
   await page.goBack()
   await expect(mindbox(page), "Back restores the command's entry").toHaveValue(COMMAND)
+  await restoreDone(page)
   expect([await browserKey(), await stored()], 'the entry the command was entered on, as it was').toEqual([upKey, [COMMAND, true]])
 
   // the debounce, on the row's clock, held from here. The box focused on a final entry (the Up's)
@@ -2134,4 +2142,432 @@ test('searching for a previously directly-opened target again in the MindBox aft
     }
   }
   expect(refused, 'server cleanup deleted every created fixture').toBe(0)
+})
+
+// BACK AND FORWARD RESTORE THE POSITION BEFORE THE FIRST PAINT (the owner, 2026-12-12: "on iphone,
+// the back gesture (swipe from lefy edge) works but causes a brief flicker. in the case where back
+// is near top, it seems to momentarily (maybe within 150ms or so) scroll down a couple screens
+// around where the first toggle is and then back up to where it should be"). Before this fix
+// onPopState scrolled only after update_dom() (tick + two animation frames), so after Svelte
+// flushed the reached entry's list into the DOM, Frame 1 sampled that list at the departed view's
+// scroll position (or clamped to the bottom of the shorter list, beside its .toggle.show) before
+// Frame 2 snapped it to the entry's saved position. Built on the phone-width probe: records from
+// popstate through settlement plus one frame, asserts the reached list is in a shown column on the
+// first and last samples, NO sample showing the reached list sits more than 50 px from its target
+// position, and the final sample lands within 2 px, across Back (mid and deep/clamped against A's
+// returned maximum), Forward, Back to an entry not near the top, and a history link traversal
+test("Back and Forward at phone width restore the entry's scroll position before the first paint: no recorded frame shows the reached list at the departed position, and a history link still skips the scroll", async ({ browser }) => {
+  const IPHONE = {
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18_0 Mobile/15E148 Safari/604.1',
+  }
+  const db = firestore()
+  const now = Date.now()
+  const filler = (tag: string, n: number) =>
+    Array.from({ length: 10 }, (_, k) => `Paragraph ${k + 1} for ${tag} item ${n}: lorem ipsum dolor sit amet.`).join('\n\n')
+  const seededIds: string[] = []
+  const batch = db.batch()
+  const aItems = [
+    { id: 'e2e_bf_only_a', text: `#e2e_bf_only_a Unique to entry A.\n\n${filler('A-only', 0)}`, time: now + 7000 },
+    ...Array.from({ length: 6 }, (_, i) => ({
+      id: `e2e_bf_a_${i + 1}`,
+      text: `#e2e_bf_a_${i + 1} Recent item ${i + 1} for entry A.\n\n${filler('A', i + 1)}`,
+      time: now + (6 - i) * 1000,
+    })),
+  ]
+  const oldBase = now - 30 * 86400 * 1000
+  const bItems = Array.from({ length: 12 }, (_, i) => ({
+    id: `e2e_bf_b_${i + 1}`,
+    text: `#e2e_bf_b_${i + 1} #e2e_bf_b Target list item ${i + 1}.\n\n${filler('B', i + 1)}`,
+    time: oldBase - i * 1000,
+  }))
+  for (const it of [...aItems, ...bItems]) {
+    seededIds.push(it.id)
+    batch.set(db.collection('items').doc(it.id), { user: 'anonymous', text: it.text, time: it.time })
+  }
+  await batch.commit()
+
+  const context = await browser.newContext(IPHONE)
+  await context.addInitScript(() => Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' }))
+  const phone = await context.newPage()
+  try {
+    await loadAnonymous(phone)
+    const aInit = await phone.evaluate(() => ({
+      isIOS: !!document.querySelector('.top-edge'),
+      scrollRestoration: history.scrollRestoration,
+      headerTop: (document.querySelector('.header') as HTMLElement).offsetTop,
+      scrollHeight: document.body.scrollHeight,
+      clientHeight: document.body.clientHeight,
+      firstToggleTop: (document.querySelector('.toggle') as HTMLElement | null)?.offsetTop ?? null,
+      onlyA: !!document.querySelector('.column:not(.hidden) #super-container-e2e_bf_only_a'),
+      onlyB: !!document.querySelector('.column:not(.hidden) #super-container-e2e_bf_b_1'),
+    }))
+    expect(aInit.isIOS, 'premise: phone context runs iOS branch').toBe(true)
+    expect(aInit.scrollRestoration, 'premise: SvelteKit keeps history.scrollRestoration manual').toBe('manual')
+    expect([aInit.onlyA, aInit.onlyB], 'premise: Entry A shows only A items in a shown column').toEqual([true, false])
+    expect(aInit.firstToggleTop, 'premise: Entry A has a toggle below the header').toBeGreaterThan(aInit.headerTop)
+
+    const top = aInit.headerTop
+    const scrollAndRecord = async (targetY: number) => {
+      await phone.evaluate(y => document.body.scrollTo(0, y), targetY)
+      await expect
+        .poll(
+          () =>
+            phone.evaluate(() => {
+              const st = (window as any)._history?.[(window as any)._history_index]
+              return !(window as any)._history_update_pending && st ? Math.abs(st.scrollPosition - document.body.scrollTop) <= 2 : false
+            }),
+          { message: `scroll position near ${targetY} recorded on current entry`, timeout: 15_000 },
+        )
+        .toBe(true)
+      const actual = await scrollTop(phone)
+      expect(Math.abs(actual - targetY), `scroll reached ${targetY}`).toBeLessThanOrEqual(2)
+      return actual
+    }
+    await scrollAndRecord(top)
+
+    // Entry B ("#e2e_bf_b"): distinct list, expanded tall enough to scroll both within and past A's returned maxScroll
+    await asUser(phone, q => (window as any).MindBox.set(q), '#e2e_bf_b')
+    await expect(mindbox(phone)).toHaveValue('#e2e_bf_b')
+    await expect
+      .poll(
+        () =>
+          phone.evaluate(() => ({
+            onlyA: !!document.querySelector('.column:not(.hidden) #super-container-e2e_bf_only_a'),
+            onlyB: !!document.querySelector('.column:not(.hidden) #super-container-e2e_bf_b_1'),
+          })),
+        { message: 'Entry B list replaced Entry A in DOM', timeout: 15_000 },
+      )
+      .toEqual({ onlyA: false, onlyB: true })
+    for (let k = 0; k < 2; k++) {
+      const sh = await phone.evaluate(() => document.body.scrollHeight)
+      if (sh > aInit.scrollHeight + 2500) break
+      const btn = phone.locator('.toggle.show').first()
+      if ((await btn.count()) === 0) break
+      const prevSh = sh
+      await btn.click()
+      await expect
+        .poll(() => phone.evaluate(() => document.body.scrollHeight), { message: 'Entry B expanded', timeout: 15_000 })
+        .toBeGreaterThan(prevSh)
+    }
+    const bScrollHeight = await phone.evaluate(() => document.body.scrollHeight)
+    const aMaxScroll = aInit.scrollHeight - aInit.clientHeight
+    const bMid = Math.min(aMaxScroll - 200, top + 1700)
+    expect(bMid - top, 'premise: bMid sits ~2 screens below header').toBeGreaterThan(1000)
+
+    type Frame = { frame: number; scrollTop: number; onlyA: boolean; onlyB: boolean; pending: boolean }
+    const measureTraversal = async (
+      trigger: () => Promise<unknown>,
+      isReached: (f: Frame) => boolean,
+      targetY: number,
+      label: string,
+    ) => {
+      await phone.evaluate(() => {
+        const w = window as any
+        w.__bf_frames = [] as Frame[]
+        w.__bf_done = false
+        window.addEventListener(
+          'popstate',
+          () => {
+            let n = 0
+            let settledSeen = false
+            const step = () => {
+              n++
+              const pending = !!w._popstate_scroll_pending
+              w.__bf_frames.push({
+                frame: n,
+                scrollTop: Math.round(document.body.scrollTop * 10) / 10,
+                onlyA: !!document.querySelector('.column:not(.hidden) #super-container-e2e_bf_only_a'),
+                onlyB: !!document.querySelector('.column:not(.hidden) #super-container-e2e_bf_b_1'),
+                pending,
+              })
+              if (settledSeen) {
+                w.__bf_done = true
+                return
+              }
+              if (!pending) settledSeen = true
+              if (n < 120) requestAnimationFrame(step)
+              else w.__bf_done = true
+            }
+            requestAnimationFrame(step)
+          },
+          { once: true },
+        )
+      })
+      await trigger()
+      await expect
+        .poll(() => phone.evaluate(() => !!(window as any).__bf_done && !(window as any)._popstate_scroll_pending), {
+          message: `${label}: recorded through settlement plus one frame`,
+          timeout: 15_000,
+        })
+        .toBe(true)
+      const frames = (await phone.evaluate(() => {
+        const w = window as any
+        const out = w.__bf_frames as Frame[]
+        delete w.__bf_frames
+        delete w.__bf_done
+        return out
+      })) as Frame[]
+      expect(frames.length, `${label}: recorded at least settlement + 1 frame`).toBeGreaterThanOrEqual(2)
+      expect(isReached(frames[0]), `${label}: first sample shows reached list in a shown column`).toBe(true)
+      expect(isReached(frames[frames.length - 1]), `${label}: last sample still shows reached list in a shown column`).toBe(true)
+      const reached = frames.filter(isReached)
+      const wrong = reached.filter(f => Math.abs(f.scrollTop - targetY) > 50)
+      expect(wrong, `${label}: no frame showing reached list may sit > 50 px from ${targetY}`).toEqual([])
+      expect(
+        Math.abs(frames[frames.length - 1].scrollTop - targetY),
+        `${label}: final offset within 2 px of ${targetY} (got ${frames[frames.length - 1].scrollTop})`,
+      ).toBeLessThanOrEqual(2)
+    }
+
+    // 1. Back to Entry A (at top) from Entry B scrolled ~2 screens down (within A's maxScroll)
+    await scrollAndRecord(bMid)
+    await measureTraversal(
+      () => phone.evaluate(() => history.back()),
+      f => f.onlyA && !f.onlyB,
+      top,
+      'Back to Entry A (near top) from Entry B (~2 screens down)',
+    )
+    // Read Entry A's returned maximum scroll after returning to A (A can grow slightly on return)
+    const aReturnedMax = await phone.evaluate(() => document.body.scrollHeight - document.body.clientHeight)
+
+    // 2. Forward to Entry B (saved at bMid) from Entry A (at top)
+    await measureTraversal(
+      () => phone.evaluate(() => history.forward()),
+      f => f.onlyB && !f.onlyA,
+      bMid,
+      'Forward to Entry B (~2 screens down) from Entry A (near top)',
+    )
+
+    // 3. Back to Entry A (at top) from Entry B scrolled past A's returned maxScroll (browser clamps beside A's .toggle.show)
+    const bDeep = Math.min(bScrollHeight - aInit.clientHeight - 50, Math.max(aInit.scrollHeight, aReturnedMax + aInit.clientHeight) + 800)
+    expect(bDeep, 'premise: bDeep exceeds Entry A initial and returned maxScroll').toBeGreaterThan(Math.max(aMaxScroll, aReturnedMax) + 200)
+    await scrollAndRecord(bDeep)
+    await measureTraversal(
+      () => phone.evaluate(() => history.back()),
+      f => f.onlyA && !f.onlyB,
+      top,
+      'Back to Entry A (near top) from deep Entry B (clamped)',
+    )
+    const aAfterDeepMax = await phone.evaluate(() => document.body.scrollHeight - document.body.clientHeight)
+    expect(bDeep, 'premise: bDeep also exceeded Entry A returned maxScroll on the deep Back').toBeGreaterThan(aAfterDeepMax + 200)
+
+    // 4. Back to Entry A NOT near top (aNotTop) from Entry B at top
+    const aNotTop = Math.min(aMaxScroll - 100, top + 1500)
+    await scrollAndRecord(aNotTop)
+    await phone.evaluate(() => history.forward())
+    await expect(mindbox(phone)).toHaveValue('#e2e_bf_b')
+    await expect
+      .poll(() => phone.evaluate(() => !(window as any)._popstate_scroll_pending), { timeout: 15_000 })
+      .toBe(true)
+    await scrollAndRecord(top)
+    await measureTraversal(
+      () => phone.evaluate(() => history.back()),
+      f => f.onlyA && !f.onlyB,
+      aNotTop,
+      'Back to Entry A (not near top) from Entry B (near top)',
+    )
+
+    // 5. History link traversal (skipScrollForPopState): skips scrolling to the target entry's saved position
+    await phone.evaluate(() => history.forward())
+    await expect(mindbox(phone)).toHaveValue('#e2e_bf_b')
+    await expect
+      .poll(() => phone.evaluate(() => !(window as any)._popstate_scroll_pending), { timeout: 15_000 })
+      .toBe(true)
+    await scrollAndRecord(bMid)
+    await asUser(phone, () => void (window._item('#e2e_bf_only_a') as any).select())
+    await expect(mindbox(phone)).toHaveValue('#e2e_bf_only_a')
+    await expect
+      .poll(() => phone.evaluate(() => !!document.querySelector('.column:not(.hidden) #super-container-e2e_bf_only_a') && !document.querySelector('.column:not(.hidden) #super-container-e2e_bf_b_1')), { timeout: 15_000 })
+      .toBe(true)
+    // let select()'s own update_dom().then(scrollToTarget) finish before scrolling above the header
+    await phone.evaluate(() => (window as any)._update_dom())
+    await settled(phone)
+    const aboveHeader = top - 150
+    await scrollAndRecord(aboveHeader)
+    const link = phone.locator('.history-item:not(.current)', { hasText: '#e2e_bf_b' }).first()
+    await expect(link, 'premise: history link to #e2e_bf_b is rendered above the header').toHaveCount(1)
+    await measureTraversal(
+      () => link.dispatchEvent('mousedown'),
+      f => f.onlyB && !f.onlyA,
+      aboveHeader,
+      'History link to Entry B skips scroll restore',
+    )
+  } finally {
+    await context.close()
+    const del = db.batch()
+    for (const id of seededIds) del.delete(db.collection('items').doc(id))
+    await del.commit()
+  }
+})
+
+// B1 (back_flicker review 0): selecting B right before going Back to a tall named item A queues
+// B's update_dom().then(scrollToTarget), which looks up the CURRENT .super-container.target (now A)
+// in Frame 2 and yanks A up to its heading. Because no reader input intervened (readerScrollSeq is
+// unchanged), Back's late pass must correct that yank back to A's saved scroll position so both the
+// live viewport and the stored history entry keep A's saved position
+test("a prior selection's queued target scroll does not overwrite Back's saved position on a tall named item", async ({ page }) => {
+  await loadAdmin(page)
+  const A = '#e2e_b1_a'
+  const B = '#e2e_b1_b'
+  const tallBody = Array.from({ length: 65 }, (_, i) => `B1 paragraph ${i + 1}: filler text to keep heading far above saved viewport.`).join('\n\n')
+  await page.evaluate(([a, b, body]) => {
+    void window._create(`${a}\n\n${body}`)
+    void window._create(`${b} short target`)
+  }, [A, B, tallBody] as const)
+  await expect.poll(() => savedId(page, A), { timeout: 30_000 }).toBeTruthy()
+  await expect.poll(() => savedId(page, B), { timeout: 30_000 }).toBeTruthy()
+  const [idA, idB] = await page.evaluate(([a, b]) => [window._item(a, true)!.id, window._item(b, true)!.id] as const, [A, B] as const)
+  const [savedIdA, savedIdB] = await page.evaluate(([a, b]) => [window._item(a, true)!.saved_id!, window._item(b, true)!.saved_id!] as const, [A, B] as const)
+
+  try {
+    await asUser(page, id => void (window._item(id) as any).select(), idA)
+    await expect(mindbox(page)).toHaveValue(A)
+    await page.evaluate(() => (window as any)._update_dom())
+    await settled(page)
+
+    const geom = await page.evaluate(id => {
+      const header = (document.querySelector('.header') as HTMLElement).offsetTop
+      const el = document.getElementById('super-container-' + id) as HTMLElement
+      const maxScroll = document.body.scrollHeight - document.body.clientHeight
+      return { header, headingTop: el.offsetTop, maxScroll, vh: visualViewport!.height }
+    }, idA)
+    const savedA = Math.min(geom.maxScroll - 50, geom.headingTop + 900)
+    expect(savedA - geom.headingTop, "premise: A's heading sits well above its saved viewport").toBeGreaterThan(500)
+    const targetDest = Math.max(geom.header, geom.headingTop - geom.vh / 4)
+    expect(savedA - targetDest, 'premise: scrolling to A heading moves > 400 px away from savedA').toBeGreaterThan(400)
+
+    await page.evaluate(y => document.body.scrollTo(0, y), savedA)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(y => {
+            const st = (window as any)._history?.[(window as any)._history_index]
+            return !(window as any)._history_update_pending && st && Math.abs(st.scrollPosition - y) <= 2 && Math.abs(document.body.scrollTop - y) <= 2
+          }, savedA),
+        { message: 'savedA recorded on Entry A', timeout: 15_000 },
+      )
+      .toBe(true)
+
+    // Hold animation frames in a single FIFO queue across BOTH a real selection of B and Back to A,
+    // then release Frame 1 and Frame 2 in registration order
+    await page.evaluate(() => {
+      const w = window as any
+      w.__b1_origRaf = window.requestAnimationFrame.bind(window)
+      w.__b1_q = [] as FrameRequestCallback[]
+      window.requestAnimationFrame = (cb => {
+        w.__b1_q.push(cb)
+        return w.__b1_q.length
+      }) as typeof requestAnimationFrame
+    })
+
+    // Real selection of B while frames are held (records savedA on A and queues B's update_dom().then(scrollToTarget))
+    await asUser(page, id => void (window._item(id) as any).select(), idB)
+    await expect(mindbox(page)).toHaveValue(B)
+    const afterSelectB = await page.evaluate(
+      () => new Promise<number>(resolve => setTimeout(() => resolve((window as any).__b1_q.length as number), 0)),
+    )
+    expect(afterSelectB, "premise: selecting B queued its update_dom() frame callback before Back").toBeGreaterThan(0)
+
+    // Go Back to A before B's first frame runs; Back's early scroll and update_dom() append AFTER B's callback
+    await page.goBack()
+    await expect(mindbox(page)).toHaveValue(A)
+    const frameResult = await page.evaluate(
+      () =>
+        new Promise<{
+          f1Count: number
+          afterF1: number
+          f2Count: number
+          scrollCallsDuringF2: number[]
+          afterF2: number
+          pendingAfterF2: boolean
+        }>(resolve =>
+          setTimeout(async () => {
+            const w = window as any
+            const q = w.__b1_q as FrameRequestCallback[]
+            // Frame 1 in registration order: B's 1st rAF queues B's 2nd rAF first; Back's early scroll lands at savedA; Back's 1st rAF queues Back's 2nd rAF second
+            const f1 = q.splice(0)
+            for (const cb of f1) cb(performance.now())
+            await Promise.resolve()
+            await Promise.resolve()
+            const afterF1 = document.body.scrollTop
+
+            // Frame 2 in registration order: B's 2nd rAF runs scrollToTarget() (yanking up to A's heading), then Back's 2nd rAF corrects back to savedA
+            const scrollCallsDuringF2: number[] = []
+            const origBodyScrollTo = document.body.scrollTo.bind(document.body)
+            document.body.scrollTo = function (...args: any[]) {
+              const res = origBodyScrollTo(...(args as [number, number]))
+              scrollCallsDuringF2.push(Math.round(document.body.scrollTop))
+              return res
+            }
+            const f2 = q.splice(0)
+            for (const cb of f2) cb(performance.now())
+            await Promise.resolve()
+            await Promise.resolve()
+            document.body.scrollTo = origBodyScrollTo
+
+            // Restore real rAF and drain any remaining queued callbacks
+            const orig = w.__b1_origRaf as typeof requestAnimationFrame
+            window.requestAnimationFrame = orig
+            for (const cb of q.splice(0)) orig(cb)
+            delete w.__b1_origRaf
+            delete w.__b1_q
+            resolve({
+              f1Count: f1.length,
+              afterF1,
+              f2Count: f2.length,
+              scrollCallsDuringF2,
+              afterF2: document.body.scrollTop,
+              pendingAfterF2: !!w._popstate_scroll_pending,
+            })
+          }, 0),
+        ),
+    )
+
+    expect(Math.abs(frameResult.afterF1 - savedA), `premise: Frame 1 restored savedA (${savedA})`).toBeLessThanOrEqual(2)
+    expect(
+      frameResult.scrollCallsDuringF2.some(y => Math.abs(y - targetDest) <= 20),
+      `premise: B's stale Frame 2 callback actually yanked toward A's heading (~${Math.round(targetDest)}; calls=${JSON.stringify(frameResult.scrollCallsDuringF2)})`,
+    ).toBe(true)
+    expect(frameResult.pendingAfterF2, 'Back restore settled after Frame 2').toBe(false)
+    expect(Math.abs(frameResult.afterF2 - savedA), `Back's late pass corrected Frame 2 back to savedA (${savedA}, got ${frameResult.afterF2})`).toBeLessThanOrEqual(2)
+
+    // Wait for the 250 ms history scroll write to settle, then verify BOTH live and stored positions equal savedA
+    // (two real frames and the timers due first: the correction's scroll event must reach onScroll before the poll)
+    await settled(page)
+    await expect
+      .poll(() => page.evaluate(() => !(window as any)._history_update_pending && !(window as any)._popstate_scroll_pending), {
+        message: 'callbacks and scroll write settled',
+        timeout: 15_000,
+      })
+      .toBe(true)
+    const final = await page.evaluate(() => ({
+      live: document.body.scrollTop,
+      historyState: history.state?.scrollPosition as number,
+      sessionEntry: (window as any)._history[(window as any)._history_index]?.scrollPosition as number,
+    }))
+    expect(Math.abs(final.live - savedA), `live scrollTop stays at savedA (${savedA}, got ${final.live})`).toBeLessThanOrEqual(2)
+    expect(Math.abs(final.historyState - savedA), `history.state.scrollPosition stays at savedA (${savedA}, got ${final.historyState})`).toBeLessThanOrEqual(2)
+    expect(Math.abs(final.sessionEntry - savedA), `session entry scrollPosition stays at savedA (${savedA}, got ${final.sessionEntry})`).toBeLessThanOrEqual(2)
+  } finally {
+    await page.evaluate(() => {
+      const w = window as any
+      if (w.__b1_origRaf) {
+        window.requestAnimationFrame = w.__b1_origRaf
+        delete w.__b1_origRaf
+        delete w.__b1_q
+      }
+    })
+    for (const label of [A, B]) {
+      await page.evaluate(l => void window._item(l, true)?.delete(false), label)
+    }
+    // the page's deletes can still be in flight: both fixtures also go on the server, and a failed commit fails the row
+    const db = firestore()
+    const del = db.batch()
+    for (const id of [savedIdA, savedIdB]) del.delete(db.collection('items').doc(id))
+    await del.commit()
+  }
 })

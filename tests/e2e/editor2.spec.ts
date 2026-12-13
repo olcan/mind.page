@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { mindbox, focusMindbox, focusMindboxInPlace, savedId, itemText, visible, asUser, entries, settled, blur, headerTop, noWritePending } from './editor_helpers.js'
+import { mindbox, focusMindbox, focusMindboxInPlace, savedId, itemText, visible, asUser, entries, restoreDone, settled, blur, headerTop, noWritePending } from './editor_helpers.js'
 import { firestore, loadAdmin, waitForApp } from './helpers.js'
 
 // the editor lane's longest rows, on their own lane (playwright.config.ts: `editor2`) so the two
@@ -2944,6 +2944,7 @@ test('unnamed creation selects the new item by its tab id, upgrades the box to i
       .toEqual({ text: PLAIN, target: true })
     await page.goBack()
     await expect(mindbox(page), 'after reload: Back still reaches prior view in one step').toHaveValue(PRIOR)
+    await restoreDone(page)
     await warmGraphviz()
 
     // non-editing creation (Control+Alt+S leaves focus in MindBox): MindBox keeps focus, mapped end, and backward
@@ -3039,6 +3040,7 @@ test('unnamed creation selects the new item by its tab id, upgrades the box to i
     await expect(mindbox(page), 'first Back from reselected A returns to B').toHaveValue(PRIOR)
     await page.goBack()
     await expect(mindbox(page), 'second Back reaches creation entry, which kept the tab id').toHaveValue(`id:${tabIdA}`)
+    await restoreDone(page)
     expect(
       await page.evaluate(() => ({ hash: location.hash, stateText: history.state?.editorText, index: history.state?.index })),
       'creation entry still holds id:<tabIdA>'
@@ -3820,6 +3822,7 @@ test('unnamed creation selects the new item by its tab id, upgrades the box to i
     expect((await entries(page))[1], 'premise: selecting PRIOR pushed an entry after unnamed creation').toBe(idxKeptCreated + 1)
     await page.goBack()
     await expect(mindbox(page), 'Back returns to exact id:<tabId> kept entry').toHaveValue(`id:${keptTabId}`)
+    await restoreDone(page)
     await waitQueryReady()
     const keptBefore = await page.evaluate(id => {
       const it = ((window as any).__items as any[]).find(i => i.id === id)
@@ -4751,6 +4754,7 @@ test('the show-more cutoff stays below an open editor ranked below search-specif
     await expect
       .poll(() => page.evaluate(() => history.state?.editorText), { message: 'returned to pinned #topic via Back' })
       .toBe('#e2e_cutoff_c_topic')
+    await restoreDone(page)
     const afterBack = await page.evaluate(() => ({
       hideIndex: (window as any).__hideIndex as number,
       toggles: ((window as any).__toggles as Array<{ start: number; end: number }>).map(t => ({
@@ -5224,6 +5228,7 @@ test('removing a leading space before a slash via typed keys promotes a hidden i
         { message: 'twin: Back returns to the leading-space query entry', timeout: 10_000 }
       )
       .toEqual({ editorText: SEARCH_QUERY, index: twinBefore.historyIndex })
+    await restoreDone(page)
 
     // 2. Restart path (old log open in place with a draft): removing the leading space drops it far past
     // the cutoff, triggering promotion + synchronous restart while preserving typedInput through debounce
@@ -5432,6 +5437,7 @@ test('Back onto an expanded vs shallow slash query keeps an in-place log unpromo
     await expect
       .poll(async () => (await readState()).historyEditorText, { message: 'deep Back returned to slash query', timeout: 10_000 })
       .toBe(NEEDLE)
+    await restoreDone(page)
     await waitForRenderOverlayGone(page)
     await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => setTimeout(r, 120))))
 

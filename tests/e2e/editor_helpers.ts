@@ -141,19 +141,39 @@ export const noWritePending = (page: Page) =>
 // (a restore scrolls from a later frame, and a modal is shown from a promise's callback: two frames and the
 // timers due, no fixed wait)
 export const settled = (page: Page) => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve)))))
+// a traversal's scroll restore (onPopState's early frame and update_dom() late pass) has finished
+export const restoreDone = (page: Page) =>
+  expect
+    .poll(() => page.evaluate(() => !(window as any)._popstate_scroll_pending), {
+      message: 'traversal scroll restore finished',
+      timeout: 10_000,
+    })
+    .toBe(true)
 
 // what the reload rows read off the page: the history handler's warnings, collected from the first call on,
 // and the readers below
 export const historyReads = (page: Page) => {
   const warnings: string[] = []
   page.on('console', msg => void (msg.type() == 'warning' && msg.text().includes('onPopState') && warnings.push(msg.text())))
-  // the current entry holds the position shown, the scroll listener's write done
+  // the current entry holds the position shown, any traversal restore and the scroll listener's write done
+  // (waiting on !_popstate_scroll_pending too: the early restore frame reaches scrollPosition before the
+  // second frame delivers its scroll event and runs the late pass, so without it recorded() can return
+  // between Frame 1 and Frame 2 while both are still queued)
   const recorded = () =>
     expect
-      .poll(() => page.evaluate(() => !(window as any)._history_update_pending && (window as any)._history[(window as any)._history_index].scrollPosition === document.body.scrollTop), {
-        message: 'the position shown is recorded',
-        timeout: 10_000,
-      })
+      .poll(
+        () =>
+          page.evaluate(
+            () =>
+              !(window as any)._popstate_scroll_pending &&
+              !(window as any)._history_update_pending &&
+              (window as any)._history[(window as any)._history_index].scrollPosition === document.body.scrollTop,
+          ),
+        {
+          message: 'the position shown is recorded',
+          timeout: 10_000,
+        },
+      )
       .toBe(true)
   // a position of the entry's own: set until it holds (a navigation's own scroll can land after the first), then recorded
   const place = async (below: number) => {

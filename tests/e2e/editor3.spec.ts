@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { readFileSync } from 'fs'
 import { dirname, resolve } from 'path'
 import { fileURLToPath } from 'url'
-import { asUser, mindbox, focusMindbox, savedId, userSet, visible, createNavigationItems, scrollTop, headerTop, entries, scrollDown, nearTop, asSet, expand, focusMindboxInPlace, blur, noWritePending, settled, historyReads } from './editor_helpers.js'
+import { asUser, mindbox, focusMindbox, savedId, userSet, visible, createNavigationItems, scrollTop, headerTop, entries, scrollDown, nearTop, asSet, expand, focusMindboxInPlace, blur, noWritePending, restoreDone, settled, historyReads } from './editor_helpers.js'
 import { firestore, loadAdmin, waitForApp } from './helpers.js'
 
 // the editor suite's rows from Down with two modifiers to the stops, on a lane of their own
@@ -42,6 +42,7 @@ test('down with two modifiers undoes a scroll to the top: Back to the position w
   expect(await entries(page)).toEqual([length + 1, index + 1])
   await down()
   await atPosition(pos, 'back at the position')
+  await restoreDone(page)
   expect(await entries(page)).toEqual([length + 1, index])
   await expect(mindbox(page), 'the MindBox not focused').not.toBeFocused()
   expect(asSet(await visible(page))).toEqual(asSet(expanded))
@@ -83,6 +84,7 @@ test('down with two modifiers undoes a scroll to the top: Back to the position w
   expect(await entries(page)).toEqual([length + 3, index + 3])
   await down()
   await atPosition(pos2, 'back at the position from the MindBox')
+  await restoreDone(page)
   expect(await entries(page)).toEqual([length + 3, index + 2])
   await expect(mindbox(page)).toBeFocused()
   await expect(mindbox(page)).toHaveValue('#e2e')
@@ -348,6 +350,7 @@ test('down with two modifiers, when Back does not apply, scrolls to the item the
   expect(await noBack(), 'Back applies at the top of an Up').toBe(false)
   await down()
   await atPosition(pos2, 'Back to the position, not to the item')
+  await restoreDone(page)
   expect(await entries(page)).toEqual([length + 4, index + 3])
   await up()
   await nearTop(page, 'scrolled to the top again')
@@ -435,6 +438,7 @@ test('down with two modifiers, when Back does not apply, scrolls to the item the
   await atPosition(dest, "Back to the jump's entry")
   await page.goBack()
   await nearTop(page, 'Back to the departed Up entry at its top')
+  await restoreDone(page)
   await noWritePending(page)
   expect(await page.evaluate(() => [(window as any)._history_index, (window as any)._history[(window as any)._history_index].scrolledToTop]), 'the departed entry revisited, its mark cleared').toEqual([indexA, false])
   await down()
@@ -458,6 +462,89 @@ test('down with two modifiers, when Back does not apply, scrolls to the item the
   await down()
   await atPosition(dest, 'the fallback after the persisted departure')
   expect(await entries(page)).toEqual([lengthQ + 1, indexQ + 1])
+  // B2 (back_flicker review 0): Up -> Back -> Forward onto the marked entry; one small reader scroll away
+  // AFTER the early frame lands at the header and BEFORE the second animation frame clears the Up mark at
+  // the scroll event itself (while _popstate_scroll_pending is still true), so returning to the header by
+  // hand does not revive Down's undo (both staying departed through Frame 2 and a quick return before Frame 2)
+  await noWritePending(page)
+  for (const quickReturn of [false, true]) {
+    await up()
+    await nearTop(page, `B2 (${quickReturn ? 'quick return' : 'depart and stop'}): Up pushed marked entry`)
+    await noWritePending(page)
+    await page.goBack()
+    await atPosition(dest, `B2 (${quickReturn ? 'quick return' : 'depart and stop'}): Back to scrolled entry`)
+    await expect.poll(() => page.evaluate(() => !(window as any)._popstate_scroll_pending), { timeout: 10_000 }).toBe(true)
+    await noWritePending(page)
+    const header = await headerTop(page)
+    const step = await page.evaluate(
+      ({ header, quickReturn }) =>
+        new Promise<{
+          landedAtHeader: boolean
+          pendingAfterEarly: boolean
+          markBeforeDepart: boolean
+          markAfterDepart: boolean
+          queuedLate: number
+        }>(resolve => {
+          const w = window as any
+          const orig = window.requestAnimationFrame.bind(window)
+          const q: FrameRequestCallback[] = []
+          window.requestAnimationFrame = (cb => {
+            q.push(cb)
+            return q.length
+          }) as typeof requestAnimationFrame
+          window.addEventListener(
+            'popstate',
+            () => {
+              setTimeout(() => {
+                // Step Frame 1: early scroll lands at header, update_dom queues Frame 2
+                for (const cb of q.splice(0)) cb(performance.now())
+                const landedAtHeader = Math.abs(document.body.scrollTop - header) <= 2
+                const pendingAfterEarly = !!w._popstate_scroll_pending
+                const markBeforeDepart = !!w._history[w._history_index]?.scrolledToTop
+                const queuedLate = q.length
+                // Reader scrolls 60 px away while _popstate_scroll_pending is STILL true
+                window.dispatchEvent(new WheelEvent('wheel', { deltaY: 60, bubbles: true }))
+                document.body.scrollTo(0, header + 60)
+                document.body.dispatchEvent(new Event('scroll'))
+                if (quickReturn) {
+                  document.body.scrollTo(0, header)
+                  document.body.dispatchEvent(new Event('scroll'))
+                }
+                const markAfterDepart = !!w._history[w._history_index]?.scrolledToTop
+                // Release Frame 2 and restore real rAF
+                window.requestAnimationFrame = orig
+                for (const cb of q.splice(0)) orig(cb)
+                resolve({ landedAtHeader, pendingAfterEarly, markBeforeDepart, markAfterDepart, queuedLate })
+              }, 0)
+            },
+            { once: true }
+          )
+          history.forward()
+        }),
+      { header, quickReturn }
+    )
+    expect(step, `B2 (${quickReturn ? 'quick return' : 'depart and stop'}): departure after early scroll cleared Up mark while pending`).toEqual({
+      landedAtHeader: true,
+      pendingAfterEarly: true,
+      markBeforeDepart: true,
+      markAfterDepart: false,
+      queuedLate: 1,
+    })
+    await expect.poll(() => page.evaluate(() => !(window as any)._popstate_scroll_pending), { timeout: 10_000 }).toBe(true)
+    await noWritePending(page)
+    if (!quickReturn) {
+      expect(await scrollTop(page), 'B2: late pass respected reader scroll away from header').toBeGreaterThan(header + 40)
+      await page.evaluate(y => document.body.scrollTo(0, y), header)
+      await nearTop(page, 'B2: returned to header by hand')
+      await noWritePending(page)
+    }
+    expect(await page.evaluate(() => (window as any)._history[(window as any)._history_index].scrolledToTop), 'B2: Up mark stays cleared after restore and write').toBe(false)
+    expect(await noBack(), 'B2: Down undo is gone').toBe(true)
+    const [lenB2, idxB2] = await entries(page)
+    await down()
+    await atPosition(dest, `B2 (${quickReturn ? 'quick return' : 'depart and stop'}): Down runs fallback, does not go Back`)
+    expect(await entries(page), 'B2: Down pushed fallback entry instead of going Back').toEqual([lenB2 + 1, idxB2 + 1])
+  }
   // a query naming no item (a term the tall items carry): a long page, no target, so Down changes nothing
   await focusMindboxInPlace(page)
   await mindbox(page).fill('line')
@@ -696,6 +783,7 @@ test('Back while a reloaded page is still starting shows the entry it reaches on
   await shows('#e2e_target ', atTarget, 'Forward')
   await page.goForward()
   await shows('#e2e_target/sub', atSub, 'Forward again')
+  await restoreDone(page)
   // the list above the header names the two earlier queries; the link to the first one is two entries back
   const links = page.locator('.history-item')
   await expect(links).toHaveText(['#e2e_source', '#e2e_target'])
@@ -823,6 +911,7 @@ test('history links above the header keep their clickable box tight around their
   await page.goForward()
   await expect(mindbox(page)).toHaveValue('#e2e_target/sub')
   await expect.poll(() => page.evaluate(() => history.state.index)).toBe(index + 2)
+  await restoreDone(page)
   const longQuery = '#e2e_long_history_entry_' + 'segment_'.repeat(30)
   await userSet(page, longQuery)
   await expect.poll(() => page.evaluate(() => history.state.editorText), { timeout: 10_000 }).toBe(longQuery)
@@ -1064,6 +1153,7 @@ test("Back after a reloaded page is initialized and before its launch fragment i
   await expect(note(page), 'the note of a stop after Back').toHaveText('nothing to go back to')
   await passNote(page)
   await shows('#e2e_target ', atTarget, 'the stop returned to the reloaded entry and restored it: its query, where it was left')
+  await restoreDone(page)
   await release()
   await kept('after the release: the visible query, the stored one and the position')
   await page.evaluate(() => void (window._item(window.__items[window.__items.length - 1].id) as any).touch())
@@ -1082,6 +1172,7 @@ test("Back after a reloaded page is initialized and before its launch fragment i
   await expect(note(page), 'the note of a stop after the jump').toHaveText('nothing to go back to')
   await passNote(page)
   await shows('#e2e_target ', atTarget, 'the stop returned to the reloaded entry and restored it, past the fragment that named nothing')
+  await restoreDone(page)
   await release()
   await kept('after the jump and the release: the visible query, the stored one and the position')
   await page.evaluate(() => void (window._item(window.__items[window.__items.length - 1].id) as any).touch())
@@ -1272,6 +1363,7 @@ test("Back after a reloaded page is initialized and before its launch fragment i
   ).toBe(keptAt)
   await page.goBack()
   await shows('#e2e_source', keptAt, 'Back from the linked search restores the kept entry at its saved position')
+  await restoreDone(page)
   expect(await page.evaluate(() => history.state.scrollPosition), 'the restored kept entry still stores its saved position').toBe(keptAt)
 
   // (an entry ahead again, for what follows: a select of the user's, within a key press)
@@ -1306,6 +1398,7 @@ test("Back after a reloaded page is initialized and before its launch fragment i
   expect(await page.evaluate(() => [history.state.index, history.state.run])).toEqual([index + 2, run])
   await page.goForward()
   await expect(mindbox(page), "Forward: the fragment's entry").toHaveValue('#e2e_source ')
+  await restoreDone(page)
   expect(await page.evaluate(() => [history.state.index, history.length])).toEqual([0, length + 1])
   // the same item by its ALIAS, its id: the query and the order are the ones shown, and the browser's new
   // position is the query's entry all the same, the first of another run (left to the writer's test for a
@@ -1329,6 +1422,7 @@ test("Back after a reloaded page is initialized and before its launch fragment i
   await expect(mindbox(page)).toHaveValue('#e2e_target ')
   await page.goBack()
   await expect(mindbox(page)).toHaveValue('#e2e_source ')
+  await restoreDone(page)
   await expect(links).toHaveText(['#e2e_source', '#e2e_target'])
   await links.nth(1).click()
   await expect(mindbox(page), 'the link lands on the entry it names').toHaveValue('#e2e_target ')
@@ -1377,6 +1471,7 @@ test("Back after a reloaded page is initialized and before its launch fragment i
   await expect.poll(() => page.evaluate(() => location.hash)).toBe('#100%')
   await page.goBack()
   await expect.poll(() => page.evaluate(() => [history.state?.index, location.hash]), { timeout: 10_000 }).toEqual([1, '#e2e_target'])
+  await restoreDone(page)
   await userSet(page, '#e2e_source')
   await expect.poll(() => page.evaluate(() => [history.state?.index, history.state?.editorText]), { timeout: 10_000 }).toEqual([2, '#e2e_source'])
   await page.goBack()
@@ -1543,6 +1638,7 @@ test('Back onto an entry of older code stops: the browser returns at once to the
   await page.goForward()
   await expect.poll(() => page.evaluate(() => (window as any).__noteAtLanding), { message: 'no note once the entry ahead has landed' }).toBe(null)
   await shows('#e2e_target/sub', atSub, 'Forward: the entry ahead, kept')
+  await restoreDone(page)
   expect(await reads.place(200), 'the entry ahead, at a position of its own').not.toBe(atTarget)
   await moves()
   await page.evaluate(() => void window.addEventListener('popstate', () => history.back(), { once: true }))
@@ -1738,6 +1834,7 @@ test('Back while a reloaded page is still starting, onto an entry of older code,
   // rendered all it renders at a load; the two start together, and a failure of either ends the wait)
   await Promise.all([expect(note(page), 'the note of the stop, once the page is ready').toHaveText('nothing to go back to', { timeout: 90_000 }), waitForApp(page)])
   await shows('#e2e_target ', atTarget, 'the entry the page was reloaded on, shown where it was left')
+  await restoreDone(page)
   expect(await page.evaluate(() => [(window as any).__moves, (window as any).__returnsAsked]), 'one return, to that entry').toEqual([['older', `own ${index + 1}`], 1])
   expect(await page.evaluate(() => [history.state.index, history.state.editorText, history.state.scrollPosition, location.hash]), "the browser's entry is that one, as it was").toEqual([index + 1, '#e2e_target ', atTarget, '#e2e_target'])
   expect(await entries(page), 'the session is on it').toEqual([index + 2, index + 1])

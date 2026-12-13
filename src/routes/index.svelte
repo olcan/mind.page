@@ -2276,12 +2276,15 @@
   let scrollBackPending = false
   let scrollBackTimer: ReturnType<typeof setTimeout> | undefined
   // a traversal's restore pending (onPopState): the page still shows the departed view under the
-  // destination's index, so the scroll listener reads no departure from an Up's top meanwhile
+  // destination's index until the early frame lands, so the scroll listener reads no departure from
+  // an Up's top before then (after the early frame lands, new reader input clears the Up mark at once)
   let popStateScrollPending = false
   let popStateScrollToken = 0
+  let popStateEarlySeq: number | null = null
   function cancelPopStateScroll() {
     popStateScrollToken++
     popStateScrollPending = false
+    popStateEarlySeq = null
   }
   function scrollBackWithHistory() {
     if (scrollBackPending) return true
@@ -4837,16 +4840,31 @@
     if (!skipScroll) {
       // scroll to state.scrollPosition (unless toTop was captured at entry from scrollToTopOnPopState);
       // the position is read NOW, since the state object is shared with history.state and a writer could
-      // reach it before the frames below (see onScroll)
+      // reach it before the frames below (see onScroll). Apply in one animation frame after tick() — after
+      // popstate listeners finish (so a listener re-ranking before the scroll still sees the departed
+      // viewport while popStateScrollPending holds the entry's position) and before the reached list's
+      // first paint — then run the two-frame update_dom() pass afterwards to correct late-arriving layouts
+      // or stale queued scrolls unless new reader scroll input intervened (readerScrollSeq)
       const scrollPosition = state.scrollPosition
       const token = popStateScrollToken
-      popStateScrollPending = true // no departure is read off the departed view meanwhile (onScroll)
+      popStateScrollPending = true // no departure is read off the departed view before the early scroll lands (onScroll)
+      const applyScroll = () => scrollTo(toTop ? headerdiv.offsetTop : (scrollPosition ?? headerdiv.offsetTop))
+      tick().then(() => {
+        if (token != popStateScrollToken) return
+        requestAnimationFrame(() => {
+          if (token != popStateScrollToken) return
+          applyScroll()
+          popStateEarlySeq = readerScrollSeq
+        })
+      })
       update_dom().then(() => {
         if (token != popStateScrollToken) return // a newer entry or traversal took over (cancelPopStateScroll)
-        // scroll to last recorded scroll position at this state; an entry that never recorded one (written
-        // before the page's first-load scroll, see onEditorChange) is at the header, where that scroll left it
-        scrollTo(toTop ? headerdiv.offsetTop : (scrollPosition ?? headerdiv.offsetTop))
+        // scroll to last recorded scroll position at this state unless new reader input moved the page
+        // after the early scroll landed; an entry that never recorded one (written before the page's
+        // first-load scroll, see onEditorChange) is at the header, where that scroll left it
+        if (popStateEarlySeq === null || readerScrollSeq === popStateEarlySeq) applyScroll()
         popStateScrollPending = false
+        popStateEarlySeq = null
       })
     }
   }
@@ -9995,7 +10013,8 @@
     // a remembered index was reset by a later Up while the entry survived). Not while a traversal's restore
     // is pending: the page still shows the departed view under the destination's index
     const scrolledEntry = sessionStateHistory.get(sessionStateHistoryIndex)
-    if (!popStateScrollPending && scrolledEntry?.scrolledToTop && !scrolledToTop())
+    const popStateReaderMoved = popStateEarlySeq !== null && readerScrollSeq !== popStateEarlySeq
+    if ((!popStateScrollPending || popStateReaderMoved) && scrolledEntry?.scrolledToTop && !scrolledToTop())
       updateState({ scrolledToTop: false })
     // (no write is ARMED for a launch's temporary first view: the entry it keeps holds its own position until
     // the launch's query or the user's write is recorded there. Checked only when the timer fired, a scroll of

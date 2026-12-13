@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { readFileSync } from 'fs'
 import { resolve } from 'path'
-import { asUser, mindbox, focusMindbox, savedId, itemText, userSet, visible, SOURCE_TEXT, scrollTop, headerTop, entries, scrollDown, nearTop, asSet, expand, focusMindboxInPlace, blur, noWritePending, settled } from './editor_helpers.js'
+import { asUser, mindbox, focusMindbox, savedId, itemText, userSet, visible, SOURCE_TEXT, scrollTop, headerTop, entries, scrollDown, nearTop, asSet, expand, focusMindboxInPlace, blur, noWritePending, restoreDone, settled } from './editor_helpers.js'
 import { firestore, install, interceptMindItems, loadAdmin, signIn, waitForApp, type TestUser } from './helpers.js'
 
 // editor flows driven by keyboard and mouse, as admin on the anonymous account: creating items from
@@ -1528,6 +1528,7 @@ test('clicking a tag navigates to it, and the browser back button returns', asyn
     await page.goBack()
     await expect(mindbox(page)).toHaveValue('#e2e_source')
     await expect.poll(() => page.evaluate(() => !!window._item('#e2e_source')!.elem)).toBe(true)
+    await restoreDone(page)
   }
   const quick = { timeout: 5_000 } // a wrong value is already there; no need to wait the default out
   await clickEnd(links.nth(0)) // the plain trailing component, at the mark's right edge
@@ -1745,6 +1746,7 @@ test("a click on an item's number selects the item unless it is already selected
     expect(await read(named)).toMatchObject({ target: true, savedTime: before.savedTime, saves: before.saves })
     await page.goBack()
     await expect(mindbox(page)).toHaveValue('')
+    await restoreDone(page)
   })
 
   await test.step("a name typed into the box and its item selected before the query applies (item code's select, as a todo's row makes it): the select applies at once, in an entry of its own, and the box gives up the focus", async () => {
@@ -1773,6 +1775,7 @@ test("a click on an item's number selects the item unless it is already selected
     expect(turn, 'the typed name was pending; the select applied at once: B the target, the debounce disarmed, the box blurred, an entry of its own').toEqual({ pending: true, selected: true, target: true, still: false, focused: false, entry: [index + 1, NAMED, true] })
     await page.goBack()
     await expect(mindbox(page), 'Back reaches A').toHaveValue(`id:${savedPlain}`)
+    await restoreDone(page)
     await userSet(page, '')
     await expect(mindbox(page)).toHaveValue('')
   })
@@ -1793,6 +1796,7 @@ test("a click on an item's number selects the item unless it is already selected
     expect(await entry(), "in an entry of its own: the tag's view is kept behind it").toEqual([tagIndex + 1, lowerName, true])
     await page.goBack()
     await expect(mindbox(page), "Back returns to the tag's view").toHaveValue(TAG)
+    await restoreDone(page)
     expect([(await read(lower)).time, (await read(lower)).saves], 'its time and order are unchanged after Back').toEqual([before.time, before.saves])
     expect((await read(lower)).index, 'the item did not move above the other').toBeGreaterThan((await read(upper)).index)
 
@@ -1806,6 +1810,7 @@ test("a click on an item's number selects the item unless it is already selected
     expect(await page.evaluate(() => getSelection()!.toString()), 'shift+click selected no text on the page').toBe('')
     await page.goBack()
     await expect(mindbox(page), "Back returns to the tag's view").toHaveValue(TAG)
+    await restoreDone(page)
     await expect(number(lower)).toHaveClass(/matching/)
 
     // once selected, a plain click on its own number MOVES it up (time set to now and saved)
@@ -3284,16 +3289,53 @@ test('cmd/ctrl+arrows in the MindBox scroll a scrolled page to the top with a hi
     await noWritePending(page)
   }
   await settledWrites()
-  await page.evaluate(() => {
-    const raf = window.requestAnimationFrame
-    const held: FrameRequestCallback[] = []
-    window.requestAnimationFrame = cb => held.push(cb)
-    document.body.dispatchEvent(new Event('scroll'))
-    history.back()
-    setTimeout(() => {
-      window.requestAnimationFrame = raf
-      held.forEach(cb => cb(performance.now()))
-    }, 400)
+  const holdOverlap = await page.evaluate(
+    ({ header, destIndex }) =>
+      new Promise<{ armed: number; atHeader: boolean; destCurrent: boolean; pendingRestore: boolean; firedDueWrite: number }>(resolve => {
+        const raf = window.requestAnimationFrame
+        const setTimeout_ = window.setTimeout
+        const clearTimeout_ = window.clearTimeout
+        const heldRaf: FrameRequestCallback[] = []
+        const heldWrite: { id: number; cb: () => void }[] = []
+        const w = window as any
+        w.__fakeTimerId ??= 1 << 30
+        window.requestAnimationFrame = cb => heldRaf.push(cb)
+        ;(window as any).setTimeout = (cb: () => void, ms?: number, ...args: unknown[]) =>
+          ms == 250 ? (heldWrite.push({ id: ++w.__fakeTimerId, cb }), w.__fakeTimerId) : setTimeout_(cb, ms, ...args)
+        ;(window as any).clearTimeout = (id?: number) => {
+          const i = heldWrite.findIndex(h => h.id == id)
+          i >= 0 ? heldWrite.splice(i, 1) : clearTimeout_(id)
+        }
+        document.body.dispatchEvent(new Event('scroll'))
+        window.setTimeout = setTimeout_
+        const armed = heldWrite.length
+        window.addEventListener(
+          'popstate',
+          () => {
+            setTimeout_(() => {
+              const destCurrent = w._history_index === destIndex
+              const atHeader = Math.abs(document.body.scrollTop - header) <= 2
+              const pendingRestore = !!w._popstate_scroll_pending
+              window.clearTimeout = clearTimeout_
+              const due = heldWrite.splice(0)
+              due.forEach(h => h.cb())
+              window.requestAnimationFrame = raf
+              heldRaf.splice(0).forEach(cb => raf(cb))
+              resolve({ armed, atHeader, destCurrent, pendingRestore, firedDueWrite: due.length })
+            }, 0)
+          },
+          { once: true }
+        )
+        history.back()
+      }),
+    { header: await headerTop(page), destIndex: index }
+  )
+  expect(holdOverlap, 'departed 250 ms write came due with destination current and body still at header').toEqual({
+    armed: 1,
+    atHeader: true,
+    destCurrent: true,
+    pendingRestore: true,
+    firedDueWrite: 1,
   })
   await expect.poll(async () => Math.abs((await scrollTop(page)) - before) <= 2, { message: 'Back returns to the position' }).toBe(true)
   expect(await entries(page)).toEqual([length + 1, index])
@@ -3304,6 +3346,7 @@ test('cmd/ctrl+arrows in the MindBox scroll a scrolled page to the top with a hi
   expect(asSet(await visible(page))).toEqual(asSet(expanded))
   await page.goForward()
   await nearTop(page, 'Forward returns to the top')
+  await restoreDone(page)
   expect(await entries(page)).toEqual([length + 1, index + 1])
   expect(asSet(await visible(page))).toEqual(asSet(expanded))
   // a fresh scroll on the destination while the departed view's write is pending (review 2 B2): one turn
@@ -3339,6 +3382,7 @@ test('cmd/ctrl+arrows in the MindBox scroll a scrolled page to the top with a hi
         const fresh = () => {
           if (Math.abs(document.body.scrollTop - at) > 2) return requestAnimationFrame(fresh) // the restore landed
           const pendingAtFresh = (window as any)._history_update_pending as boolean
+          window.dispatchEvent(new WheelEvent('wheel', { deltaY: 100, bubbles: true }))
           document.body.scrollTo(0, y)
           // the scroll event is dispatched a frame later; the departed write is released after it
           requestAnimationFrame(() =>
@@ -3409,6 +3453,7 @@ test("cmd/ctrl+arrows in the MindBox on a query: the text and caret stay, typing
   await page.goBack()
   await expect(mindbox(page)).toHaveValue('#e2e_scroll')
   await nearTop(page, 'Back: the top entry')
+  await restoreDone(page)
   // a new scroll from the top entry truncates the forward entry, as a tag click would
   await scrollDown(page)
   await focusMindboxInPlace(page, 4)
@@ -3532,6 +3577,7 @@ test('cmd/ctrl+arrows from the window scroll a scrolled page to the top with a h
   expect(asSet(await visible(page))).toEqual(asSet(expanded))
   await page.goForward()
   await nearTop(page, 'Forward returns to the top')
+  await restoreDone(page)
   expect(asSet(await visible(page))).toEqual(asSet(expanded))
   // a plain ↑ from the window keeps its documented steps and pushes no entry: on an expanded page it
   // hides the expanded items (no scroll), and with nothing left to hide it scrolls to the top and
@@ -4157,6 +4203,7 @@ test('Option+Down selects the newest descendant at any depth, walks consecutive 
   await expect.poll(query, { message: 'Back 2 returns to grandchild deep' }).toBe(`${DEEP} `)
   await page.goBack()
   await expect.poll(query, { message: 'Back 3 returns to parent' }).toMatch(/^#e2e_od ?$/)
+  await restoreDone(page)
 
   // 2. Plain Down is as before, and a click during a hold starts the walk anew
   await blur(page)
@@ -4204,6 +4251,7 @@ test('Option+Down selects the newest descendant at any depth, walks consecutive 
   await nearTop(page, 'Control+Alt+ArrowUp scrolls to top')
   await page.keyboard.press('Control+Alt+ArrowDown')
   await expect.poll(() => scrollTop(page), { message: 'Control+Alt+ArrowDown keeps scroll-back shortcut' }).toBeGreaterThan(scrolled - 100)
+  await restoreDone(page)
   expect(await query(), 'Control+Alt+ArrowDown does not trigger Option+Down navigation').toMatch(/^#e2e_od ?$/)
 
   // Shift+Alt+ArrowDown in MindBox (at end edge) must NOT propagate or trigger Option+Down
@@ -4340,6 +4388,7 @@ test('Option+Down selects the newest descendant at any depth, walks consecutive 
   await expect.poll(query, { message: 'Back restores the parent as typed' }).toBe(PARENT)
   await page.goForward()
   await expect.poll(query, { message: 'Forward restores the child' }).toBe(`${DEEP} `)
+  await restoreDone(page)
   // a press on the restored child (a leaf) stays there, though the walk that selected it had a sibling left
   // to visit: the history's restore ended that walk
   await blur(page)
@@ -4581,6 +4630,7 @@ test('Option+Up steps back through an Option+Down walk to its start, stops there
     await page.goBack()
     await expect.poll(query, { message: 'Back 7 returns to initial start entry' }).toMatch(/^#e2e_ou\/p ?$/)
     await expect.poll(targetId, { message: 'Back 7 target' }).toBe(startId)
+    await restoreDone(page)
 
     // 2. Plain Up after a released hold goes to parent (not former walk-previous); Option+Up outside a walk does nothing (and plain Up from the same place still goes to parent); Option+Down does nothing where box names no starting point
     await blur(page)
@@ -5756,6 +5806,7 @@ test('a stale Back scroll restore is cancelled by a later select or a second Bac
         () => {
           const orig = window.requestAnimationFrame.bind(window)
           const held: FrameRequestCallback[] = []
+          ;(window as any).__heldRafCount = () => held.length
           ;(window as any).__releaseHeldRaf = () => {
             window.requestAnimationFrame = orig
             for (const cb of held.splice(0)) orig(cb)
@@ -5771,6 +5822,8 @@ test('a stale Back scroll restore is cancelled by a later select or a second Bac
     await page.goBack()
     await expect(mindbox(page)).toHaveValue('')
     expect(await page.evaluate(() => !!(window as any)._popstate_scroll_pending), 'Back armed _popstate_scroll_pending while its frames are held').toBe(true)
+    // Back's first scroll and update_dom's first rAF are both held (neither has run yet)
+    await expect.poll(() => page.evaluate(() => (window as any).__heldRafCount() as number), { message: 'Back queued both early and late frames while held' }).toBeGreaterThanOrEqual(2)
 
     await asUser(
       page,
@@ -5825,25 +5878,47 @@ test('a stale Back scroll restore is cancelled by a later select or a second Bac
     })
     await page.goBack() // Back #1: B -> A (posB)
     await expect(mindbox(page)).toHaveValue(A)
-    // wait one macrotask so tick().then(() => rAF(...)) has queued Back #1's 1st rAF in __q1, fire it so
-    // Back #1's 2nd (final) rAF lands in __q1, then switch capture to __q2 before Back #2
+    // wait one macrotask so tick().then(...) has queued Back #1's 1st-frame callbacks (early scroll +
+    // update_dom's 1st rAF) in __q1; fire them so Back #1 reaches posB on frame 1 and queues its 2nd (final)
+    // rAF in __q1, then switch capture to __q2 before Back #2
     const stepped = await page.evaluate(
       () =>
-        new Promise<{ first: number; queuedSecond: number }>(resolve =>
+        new Promise<{ first: number; queuedSecond: number; atPosB: number }>(resolve =>
           setTimeout(() => {
             const w = window as any
             const first = w.__q1.splice(0)
             for (const cb of first) cb(performance.now())
             const queuedSecond = w.__q1.length as number
             w.__activeQ = w.__q2
-            resolve({ first: first.length, queuedSecond })
+            resolve({ first: first.length, queuedSecond, atPosB: document.body.scrollTop })
           }, 0)
         )
     )
     expect(stepped.queuedSecond, `premise: Back #1 queued its 2nd rAF (stepped=${JSON.stringify(stepped)})`).toBeGreaterThan(0)
+    expect(Math.abs(stepped.atPosB - posB), `premise: Back #1 early frame landed at posB (${posB})`).toBeLessThanOrEqual(2)
     await page.goBack() // Back #2: A -> '' (posA)
     await expect(mindbox(page)).toHaveValue('')
-    // fire Back #1's stale final callback BEFORE Back #2's frames run
+    // step Back #2 to its first frame (lands at posA and queues its 2nd rAF in __q2, restore still pending),
+    // then fire Back #1's stale final callback BEFORE Back #2's remaining callbacks run
+    const stepped2 = await page.evaluate(
+      () =>
+        new Promise<{ first: number; queuedSecond: number; scrollAfterFirst: number; pendingAfterFirst: boolean }>(resolve =>
+          setTimeout(() => {
+            const w = window as any
+            const first = w.__q2.splice(0)
+            for (const cb of first) cb(performance.now())
+            resolve({
+              first: first.length,
+              queuedSecond: w.__q2.length as number,
+              scrollAfterFirst: document.body.scrollTop,
+              pendingAfterFirst: !!w._popstate_scroll_pending,
+            })
+          }, 0)
+        )
+    )
+    expect(stepped2.queuedSecond, `premise: Back #2 queued its 2nd rAF (stepped2=${JSON.stringify(stepped2)})`).toBeGreaterThan(0)
+    expect(Math.abs(stepped2.scrollAfterFirst - posA), `Back #2 early frame landed at posA (${posA})`).toBeLessThanOrEqual(2)
+    expect(stepped2.pendingAfterFirst, 'Back #2 is still pending after its first frame').toBe(true)
     const midDoubleBack = await page.evaluate(async () => {
       const w = window as any
       await Promise.resolve()
@@ -5860,7 +5935,7 @@ test('a stale Back scroll restore is cancelled by a later select or a second Bac
     })
     expect(midDoubleBack.staleFired, 'premise: Back #1 had a queued final rAF callback').toBeGreaterThan(0)
     expect(midDoubleBack.pendingAfterStale, 'stale Back #1 callback must not clear _popstate_scroll_pending while Back #2 is pending').toBe(true)
-    expect(Math.abs(midDoubleBack.scrollAfterStale - posB) > 20, `stale Back #1 callback must not scroll to posB (${posB})`).toBe(true)
+    expect(Math.abs(midDoubleBack.scrollAfterStale - posA), `stale Back #1 callback must leave Back #2 at posA (${posA}, not posB=${posB})`).toBeLessThanOrEqual(2)
     // now flush Back #2's frames and restore real rAF
     await page.evaluate(() => {
       const w = window as any
@@ -6008,6 +6083,7 @@ test('a stale Back scroll restore is cancelled by a later select or a second Bac
       await expect
         .poll(() => nPage.evaluate(() => (window as any)._history_index), { message: 'Back returns to entry 0 before PageUp check' })
         .toBe(0)
+      await restoreDone(nPage)
       await blur(nPage)
       await withAlt(nPage, async () => {
         await nPage.keyboard.press('ArrowDown')
@@ -6043,6 +6119,7 @@ test('a stale Back scroll restore is cancelled by a later select or a second Bac
       await expect
         .poll(() => nPage.evaluate(() => (window as any)._history_index), { message: 'premise: Back returns to entry 0 before pending-draft tag click' })
         .toBe(0)
+      await restoreDone(nPage)
       await nPage.evaluate(q => void (window as any).MindBox.set(q), `${A} `)
       await expect(mindbox(nPage)).toHaveValue(`${A} `)
       await settled(nPage)

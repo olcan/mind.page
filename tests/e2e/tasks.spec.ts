@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { resolve } from 'path'
 import { OFFLINE_BROWSER_ARGS } from '../../src/e2e_lanes.js'
 import { encodeInert } from '../../src/inert.js'
-import { asUser, focusMindbox, mindbox, userSet } from './editor_helpers.js'
+import { asUser, focusMindbox, mindbox, restoreDone, userSet } from './editor_helpers.js'
 import { customToken, firestore, install, interceptMindItems, laneProjectId, loadAnonymous, secretFor, signIn, waitForApp, type TestUser } from './helpers.js'
 import { isEmulatorChannel400 } from './lifecycle_helpers.js'
 
@@ -1653,13 +1653,25 @@ const at = (page: Page, y: () => Promise<number>, message: string) =>
     .poll(async () => ((now, want) => (Math.abs(now - want) <= 2 ? 'there' : `at ${now}, not ${want}`))(await top(page), await y()), { message, timeout: 10_000 })
     .toBe('there')
 const entries = (page: Page) => page.evaluate(() => [(window as any)._history.length, (window as any)._history_index])
-// the current entry holds the position shown, the scroll listener's write done
+// the current entry holds the position shown, any traversal restore and the scroll listener's write done
+// (waiting on !_popstate_scroll_pending too: the early restore frame reaches scrollPosition before the
+// second frame delivers its scroll event and runs the late pass, so without it recorded() can return
+// between Frame 1 and Frame 2 while both are still queued)
 const recorded = (page: Page) =>
   expect
-    .poll(() => page.evaluate(() => !(window as any)._history_update_pending && (window as any)._history[(window as any)._history_index].scrollPosition === document.body.scrollTop), {
-      message: 'the position shown is recorded',
-      timeout: 10_000,
-    })
+    .poll(
+      () =>
+        page.evaluate(
+          () =>
+            !(window as any)._popstate_scroll_pending &&
+            !(window as any)._history_update_pending &&
+            (window as any)._history[(window as any)._history_index].scrollPosition === document.body.scrollTop,
+        ),
+      {
+        message: 'the position shown is recorded',
+        timeout: 10_000,
+      },
+    )
     .toBe(true)
 const box = (page: Page) => page.evaluate(() => (window as any).MindBox.get())
 // the todo's row in the main list (a click at its right end, past its text, selects the item and scrolls to it)
@@ -1854,6 +1866,7 @@ test("after a sign-out in the same tab, Back onto the account's entries keeps it
   await page.evaluate(() => (document.activeElement as HTMLElement)?.blur?.())
   await page.goBack()
   await expect(mindbox(page)).toHaveValue('#e2e_switch_tag ', { timeout: 10_000 })
+  await restoreDone(page)
 
   // the sign-out, by the header's own control: the same tab reloads as the anonymous notebook, a visitor's
   await page.locator('img.user').click()
@@ -1892,6 +1905,7 @@ test("after a sign-out in the same tab, Back onto the account's entries keeps it
   await expect.poll(() => page.evaluate(() => JSON.stringify(history.state)), { message: "the account's entry ahead was cleared by the stop; without the Navigation API the browser stays on it" }).toBe(CLEARED)
   await page.goBack()
   await expect.poll(() => page.evaluate(() => history.state?.index), { timeout: 10_000 }).toBe(0)
+  await restoreDone(page)
   // the visitor's first view, left 120 px below the header (the position it is restored at, further down)
   const left = (await header(page)) + 120
   // (set until it holds: the scroll of the entry just restored can land after the first)
@@ -1998,6 +2012,7 @@ test("after a sign-out in the same tab, Back onto the account's entries keeps it
   await expect.poll(() => page.evaluate(() => history.state?.index), { timeout: 10_000 }).toBe(0)
   await expect(mindbox(page)).toHaveValue('')
   await at(page, async () => left, "Forward onto the visitor's first view restores it where it was left")
+  await restoreDone(page)
   expect(await entries(page)).toEqual([3, 0])
   await expect(links).toHaveText(['#e2e_switch_listener'])
   await links.first().click()
@@ -2008,6 +2023,7 @@ test("after a sign-out in the same tab, Back onto the account's entries keeps it
   // position is from the visitor's earlier entries is not known, and the browser drops what lay ahead of it
   await page.goBack()
   await expect(mindbox(page)).toHaveValue('')
+  await restoreDone(page)
   await page.goBack()
   await settled()
   expect((await place())[0]).toBe(CLEARED)
@@ -5543,6 +5559,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     ).toBeGreaterThan(histIdxBeforeDelegate)
     await page.goBack()
     await expect.poll(boxNow, { message: 'Back returns to the delegated item (#bl_other)', timeout: 10_000 }).toBe('#bl_other')
+    await restoreDone(page)
     await expect.poll(() => guestState().then(s => [s.names, s.titles[s.names.indexOf('owner')]]), { message: 'delegated row has take-back button', timeout: 5_000 }).toEqual([
       ['history', 'agent', 'owner', 'dnd', 'up', 'down'],
       'Take back from the agent (u)',
@@ -6876,6 +6893,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         { message: 'Forward returns to #chat/vault/3', timeout: 10_000 },
       )
       .toEqual({ idx: beforeCtrlHist.idx + 1, box: '#chat/vault/3', targeted: true })
+    await restoreDone(page)
 
     // Recent typing in an item's editor keeps the lastEditTime guard (does not clear overlay early)
     const chat3Id = await page.evaluate(() => window._item('#chat/vault/3', true)!.id)
@@ -8431,6 +8449,7 @@ test('completing the last row by key clears MindBox and scrolls to the top; with
     await page.goForward()
     await expect(mindbox(page), 'Forward returns to cleared MindBox').toHaveValue('', { timeout: 10_000 })
     await at(page, () => header(page), 'Forward restores header top')
+    await restoreDone(page)
 
     // two-row list: first `d` advances to the second row without clearing; second `d` clears and scrolls to top
     await page.evaluate(t => void window._create(t), `#el_first\n#todo first pair item\n${tallBody('first')}`)
@@ -10938,6 +10957,7 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
     // Back in A returns A to the distinct finalized prior target
     await a.goBack()
     await expect.poll(() => boxNow(a), { message: 'Back in A returns to prior finalized target item', timeout: 5_000 }).toBe(priorFinal)
+    await restoreDone(a)
     expect((await historyHead(a)).index, 'Back returns _history_index to prior finalized target').toBe(idxBeforeFinalDrop)
     // Typed, unfinalized target in A: giving it up via row click replaces that history entry (no new step, per app writeMode)
     await focusMindbox(a)
@@ -11167,6 +11187,7 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
     })
     await b.goForward()
     await expect.poll(() => boxNow(b), { message: 'Forward in showing window returns to row B', timeout: 5_000 }).toBe(rowB)
+    await restoreDone(b)
     expect(await historyHead(b), 'row B is a final history step in showing window').toEqual({
       index: histB0.index + 2,
       editorText: rowB,
@@ -11210,6 +11231,7 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
     // Negatives in showing window B (with rowB ahead in Forward so any stray push would also prune it):
     await b.goBack()
     await expect.poll(() => boxNow(b), { timeout: 5_000 }).toBe(rowA)
+    await restoreDone(b)
     const histBBeforeNeg = await historyHead(b)
     // (i) Bare timer select in B adds no step
     await b.evaluate(
@@ -11272,6 +11294,7 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
     })
     await b.goForward()
     await expect.poll(() => boxNow(b), { message: 'Forward entry survived timer selects and non-user ask', timeout: 5_000 }).toBe(rowB)
+    await restoreDone(b)
 
     // (iv) Unasked selection from target window B moves list window A's mark and writes nothing to A's history
     const histABeforeUnasked = await historyHead(a)
@@ -11305,6 +11328,7 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
     expect((await historyHead(a)).index, 'Back restores _history_index before row ask fallback').toBe(histABeforeFallback.index)
     await a.goForward()
     await expect.poll(() => boxNow(a), { message: 'Forward after row ask fallback returns A to item', timeout: 5_000 }).toBe(names[4])
+    await restoreDone(a)
     await b.evaluate(() => {
       const w = window as any
       const ch = w._todoer_windows.channel
