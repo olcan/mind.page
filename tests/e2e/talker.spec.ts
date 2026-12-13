@@ -36,6 +36,7 @@ const FLOATING_SHOT_PATH = process.env.TALKER_FLOATING_SHOT_PATH || ''
 const LISTENING_SHOT_PATH = process.env.TALKER_LISTENING_SHOT_PATH || ''
 const POCKET_SHOT_PATH = process.env.TALKER_POCKET_SHOT_PATH || ''
 const PILL_SHOTS_DIR = process.env.TALKER_PILL_SHOTS_DIR || ''
+const QUOTE_SHOT_PATH = process.env.TALKER_QUOTE_SHOT_PATH || ''
 const MEDIA_SHOT_PATH = process.env.TALKER_MEDIA_SHOT_PATH || ''
 const MEDIA_390_SHOT_PATH = process.env.TALKER_MEDIA_390_SHOT_PATH || ''
 const SHEET_SHOTS_DIR = process.env.TALKER_SHEET_SHOTS_DIR || ''
@@ -2659,6 +2660,292 @@ test('unified single sheet of glass at 420x912 spans open docked panel and 1- or
     await ctx.close()
     try {
       await cleanSheetUser()
+    } catch {
+      cleanupRefusals++
+    }
+  }
+  expect(cleanupRefusals).toBe(0)
+})
+
+test('Tell at 420x912 touch quotes hostile selection safely without running macros or tags, and matches unquoted text without a selection', async ({
+  browser,
+}) => {
+  const quoteUser: TestUser = {
+    uid: 'talker_e2e_quote',
+    displayName: 'Talker Quote',
+    email: 'talker-quote@e2e.test',
+  }
+  const cleanQuoteUser = async () => {
+    const db = firestore()
+    for (const col of ['items', 'history']) {
+      const snap = await db.collection(col).where('user', '==', quoteUser.uid).get()
+      for (let i = 0; i < snap.docs.length; i += 400) {
+        const batch = db.batch()
+        for (const doc of snap.docs.slice(i, i + 400)) batch.delete(doc.ref)
+        await batch.commit()
+      }
+    }
+    await db.collection('users').doc(quoteUser.uid).delete()
+  }
+
+  let cleanupRefusals = 0
+  await cleanQuoteUser()
+  const ctx = await browser.newContext({
+    viewport: { width: 420, height: 912 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+  })
+  const page = await ctx.newPage()
+  try {
+    const pageErrors: string[] = []
+    page.on('pageerror', err => pageErrors.push(String(err)))
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+    await installStandIns(page)
+
+    const token = await customToken(quoteUser)
+    await page.goto('/')
+    await page.waitForFunction(() => !!window.firebase?.auth?.signInWithCustomToken, null, { timeout: 30_000 })
+    await page.evaluate(tok => {
+      sessionStorage.setItem('mindpage_signin_pending', '1')
+      document.cookie = '__session=signin_pending;max-age=600'
+      void window.firebase.auth.signInWithCustomToken(window.firebase.auth.getAuth(window.firebase), tok)
+    }, token)
+    await expect
+      .poll(() => page.evaluate(() => window._init_time > 0 && window._readonly === false).catch(() => false), {
+        timeout: 90_000,
+      })
+      .toBe(true)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+
+    expect(await install(page, 'chat/vault'), '/_install chat/vault').toBeNull()
+    expect(await install(page, 'key_buttons'), '/_install key_buttons').toBeNull()
+    expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+    expect(await install(page, 'talker'), '/_install talker').toBeNull()
+    await waitWritesSettled(page, '#chat/vault')
+    await waitWritesSettled(page, '#key_buttons')
+    await waitWritesSettled(page, '#todoer')
+    await waitWritesSettled(page, '#talker')
+    await waitAllSaved(page)
+
+    await page.reload({ timeout: 60_000 })
+    await waitForApp(page)
+    await page.evaluate(
+      ({ sonioxKey, xaiKey }) => {
+        localStorage.setItem('mindpage_soniox_api_key', sonioxKey)
+        localStorage.setItem('mindpage_xai_api_key', xaiKey)
+        ;(window as unknown as { __vq_macro_ran?: number }).__vq_macro_ran = 0
+      },
+      { sonioxKey: FAKE_SONIOX_KEY, xaiKey: FAKE_XAI_KEY }
+    )
+    expect(pageErrors).toEqual([])
+
+    const SRC_LABEL = '#vq_src'
+    const HOSTILE_TEXT = 'check <<window.__vq_macro_ran=1>> and #vq_evil_tag at www.evil.org 3.14'
+    const EXPECTED_PLAIN = 'check window vq macro ran=1 and vq evil tag at www evil org 3.14'
+    const srcText = `${SRC_LABEL} #todo\n\n${encodeInert('```text\n' + HOSTILE_TEXT + '\n```')}`
+
+    const srcId = await page.evaluate(t => {
+      const it = window._create(t, { command: false, edit: false, save: true }) as { id: string } | null
+      return it?.id ?? ''
+    }, srcText)
+    expect(srcId).not.toBe('')
+    await waitWritesSettled(page, SRC_LABEL)
+    await waitAllSaved(page)
+
+    // Select #vq_src so todoer offers it as the voice target and read the exact child hook prefix
+    await page.evaluate(label => {
+      ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set(label)
+    }, SRC_LABEL)
+    await expect(page.locator(`.column:not(.hidden) #item-${srcId} .vault-result code`)).toBeVisible({
+      timeout: 10_000,
+    })
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const fn = (window as unknown as { _voice_talk_target?: () => { label?: string } | null })._voice_talk_target
+          return typeof fn == 'function' ? fn()?.label ?? null : null
+        })
+      )
+      .toBe(SRC_LABEL)
+
+    const hookPrefix = await page.evaluate(label => {
+      const parent = window._item(label, true)
+      const fn = (window as unknown as { _customize_child?: (p: unknown, pref: string) => string })._customize_child
+      const added = fn ? fn(parent, label + '/0 ') : ''
+      return /^\s/.test(added) ? added : '\n' + added
+    }, SRC_LABEL)
+    expect(hookPrefix, 'child hook returned non-empty prefix').not.toBe('')
+
+    const tapLocator = async (selector: string) => {
+      const box = await page.locator(selector).boundingBox()
+      expect(box, `bounding box for ${selector}`).not.toBeNull()
+      await page.touchscreen.tap(box!.x + box!.width / 2, box!.y + box!.height / 2)
+    }
+
+    // 1. Select the hostile text on the page, tap the toolbar pill with a finger, verify selection survives, tap Tell
+    const selRaw = await page.evaluate(id => {
+      const el = document.querySelector(`.column:not(.hidden) #item-${id} .vault-result code`)
+      if (!el) return null
+      ;(document.activeElement as HTMLElement | null)?.blur()
+      const range = document.createRange()
+      range.selectNodeContents(el)
+      const sel = window.getSelection()!
+      sel.removeAllRanges()
+      sel.addRange(range)
+      return sel.toString()
+    }, srcId)
+    expect(selRaw, 'premise: hostile item text is selected').toBe(HOSTILE_TEXT)
+
+    const pill = page.locator('[data-key-buttons="pill"]')
+    const panel = page.locator('.talker-panel')
+    const phase = panel.locator('.talker-phase')
+    const transcript = panel.locator('.talker-transcript')
+    await expect(pill).toBeVisible()
+    await tapLocator('[data-key-buttons="pill"]')
+    await expect(panel).toBeVisible()
+    await expect(phase).toHaveText('Voice')
+    expect(
+      await page.evaluate(() => (window as unknown as { _selection_quote: () => string })._selection_quote()),
+      'tapping the toolbar pill kept the page selection alive'
+    ).toBe(EXPECTED_PLAIN)
+
+    const tellBtn = panel.getByRole('button', { name: 'Tell me about this', exact: true })
+    await expect(tellBtn).toBeVisible()
+    const tellBox = await tellBtn.boundingBox()
+    expect(tellBox).not.toBeNull()
+    await page.touchscreen.tap(tellBox!.x + tellBox!.width / 2, tellBox!.y + tellBox!.height / 2)
+    await expect(phase).toHaveText('Waiting')
+
+    const child0Label = `${SRC_LABEL}/0`
+    await expect
+      .poll(() => page.evaluate(l => window._item(l, true)?.text ?? null, child0Label), { timeout: 15_000 })
+      .toBe(`${child0Label}${hookPrefix}[voice] "${EXPECTED_PLAIN}" Tell me about this`)
+    await waitWritesSettled(page, child0Label)
+
+    // Wait for the app's background macro expansion pass on the new child
+    await expect
+      .poll(
+        () =>
+          page.evaluate(l => {
+            const it = (window.__items as Array<{ labelText?: string; expanded?: { error?: unknown; deephash?: unknown; version?: unknown }; deephash?: unknown; version?: unknown }>).find(
+              x => x.labelText === l
+            )
+            return !!it?.expanded && !it.expanded.error && it.expanded.deephash === it.deephash && it.expanded.version === it.version
+          }, child0Label),
+        { message: 'background macro pass completed on quoted child', timeout: 20_000 }
+      )
+      .toBe(true)
+
+    const child0Id = await page.evaluate(async l => {
+      const it = window._item(l, true)
+      if (!it) return ''
+      await window._render_item(it)
+      return it.id
+    }, child0Label)
+    expect(child0Id, 'quoted child item exists').not.toBe('')
+    const rendered0 = page.locator(`.column:not(.hidden) #item-${child0Id} .content`)
+    await expect(rendered0, 'quoted child content is visible').toBeVisible({ timeout: 10_000 })
+    await expect(rendered0, 'quoted child renders the plain quote and Tell text').toContainText(
+      `[voice] "${EXPECTED_PLAIN}" Tell me about this`
+    )
+    expect(await rendered0.locator('a').count(), 'quoted child renders no links').toBe(0)
+    expect(await rendered0.locator('.macro-error').count(), 'quoted child renders no macro errors').toBe(0)
+
+    const child0Safety = await page.evaluate(l => {
+      const it = window._item(l, true) as { tags?: string[]; tags_raw?: string[] } | null
+      return {
+        flag: (window as unknown as { __vq_macro_ran?: number }).__vq_macro_ran,
+        hasEvilTag: (it?.tags ?? []).includes('#vq_evil_tag') || (it?.tags_raw ?? []).includes('#vq_evil_tag'),
+        micCalls: (window as unknown as { __talkerE2E: TalkerHarness }).__talkerE2E.micCalls,
+      }
+    }, child0Label)
+    expect(child0Safety, 'quoted child ran no macro, indexed no tag from quote, used no mic').toEqual({
+      flag: 0,
+      hasEvilTag: false,
+      micCalls: 0,
+    })
+
+    // 2. Without a selection: Tell produces byte-for-byte today's unquoted text
+    await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await expect(phase).toHaveText('Voice')
+    await panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true }).click()
+    await expect(panel).toBeHidden()
+    await page.evaluate(label => {
+      window.getSelection()?.removeAllRanges()
+      ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set(label)
+    }, SRC_LABEL)
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const fn = (window as unknown as { _voice_talk_target?: () => { label?: string } | null })._voice_talk_target
+          return typeof fn == 'function' ? fn()?.label ?? null : null
+        })
+      )
+      .toBe(SRC_LABEL)
+    await tapLocator('[data-key-buttons="pill"]')
+    await expect(panel).toBeVisible()
+    const tellBox2 = await tellBtn.boundingBox()
+    expect(tellBox2).not.toBeNull()
+    await page.touchscreen.tap(tellBox2!.x + tellBox2!.width / 2, tellBox2!.y + tellBox2!.height / 2)
+    await expect(phase).toHaveText('Waiting')
+
+    const child1Label = `${SRC_LABEL}/1`
+    await expect
+      .poll(() => page.evaluate(l => window._item(l, true)?.text ?? null, child1Label), { timeout: 15_000 })
+      .toBe(`${child1Label}${hookPrefix}[voice] Tell me about this`)
+    await waitWritesSettled(page, child1Label)
+    expect(await page.evaluate(() => (window as unknown as { __talkerE2E: TalkerHarness }).__talkerE2E.micCalls)).toBe(0)
+
+    // 3. Optional 420x912 picture of the panel showing a quote as text before words
+    await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await expect(phase).toHaveText('Voice')
+    await panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true }).click()
+    await expect(panel).toBeHidden()
+    await page.evaluate(label => {
+      ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set(label)
+    }, SRC_LABEL)
+    await expect(page.locator(`.column:not(.hidden) #item-${srcId} .vault-result code`)).toBeVisible({
+      timeout: 10_000,
+    })
+    await page.evaluate(id => {
+      const el = document.querySelector(`.column:not(.hidden) #item-${id} .vault-result code`)!
+      ;(document.activeElement as HTMLElement | null)?.blur()
+      const range = document.createRange()
+      range.selectNodeContents(el)
+      const sel = window.getSelection()!
+      sel.removeAllRanges()
+      sel.addRange(range)
+    }, srcId)
+    await tapLocator('[data-key-buttons="pill"]')
+    await expect(panel).toBeVisible()
+    const talkBtn = panel.getByRole('button', { name: 'Talk', exact: true })
+    const talkBox = await talkBtn.boundingBox()
+    expect(talkBox).not.toBeNull()
+    await page.touchscreen.tap(talkBox!.x + talkBox!.width / 2, talkBox!.y + talkBox!.height / 2)
+    await expect(phase).toHaveText('Listening')
+    await expect(transcript).toHaveText(`"${EXPECTED_PLAIN}" check the deploy`, { timeout: 15_000 })
+    const transcriptChildren = await page.evaluate(() => {
+      const el = document.querySelector('.talker-transcript')!
+      return {
+        childTags: Array.from(el.children).map(c => c.tagName),
+        innerTags: el.querySelectorAll('a, img, script, mark').length,
+      }
+    })
+    expect(transcriptChildren).toEqual({ childTags: ['SPAN', 'SPAN'], innerTags: 0 })
+    if (QUOTE_SHOT_PATH) {
+      mkdirSync(dirname(QUOTE_SHOT_PATH), { recursive: true })
+      await page.screenshot({ path: QUOTE_SHOT_PATH })
+    }
+    await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await expect(phase).toHaveText('Voice')
+    expect(pageErrors).toEqual([])
+  } finally {
+    await ctx.close()
+    try {
+      await cleanQuoteUser()
     } catch {
       cleanupRefusals++
     }

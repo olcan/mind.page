@@ -45,6 +45,7 @@
   import { stripAttrToken } from '../item_attr'
   import { itemMarks } from '../item_marks'
   import { comparePinTerm } from '../pin_sort'
+  import { plainQuote } from '../plain_quote'
   import { parseWikiLinksConfig, wikiLinkHtml, wikiLinkRegExp } from '../wiki_links'
   import { reloadQuestion, unsavedName, unsavedNotice, type UnsavedEntry } from '../unsaved_list'
   import { createLastChangeController, findPreviousCopy, type LastChangeView } from '../last_change'
@@ -405,6 +406,13 @@
     window['_create'] = _create
     window['_name_item'] = (id: string) => nameItemAsking(id)
     window['_name_item_default'] = (id: string) => nameItemDefault(id)
+    window['_selection_quote'] = () => {
+      try {
+        return plainQuote(selectionQuote())
+      } catch {
+        return ''
+      }
+    }
     // item-land seam for the install-time autodep parent decision — ONE implementation (see
     // installTimeAutodepParent): lets #updater close the same runtime-graph edge the app's
     // install loops do when applying item updates. token falls back to the stored github token

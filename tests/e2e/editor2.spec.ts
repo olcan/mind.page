@@ -2640,6 +2640,157 @@ test('the create key seeds non-collapsed page text selected outside editable fie
   }
 })
 
+test('window._selection_quote narrows hostile item selections to plain text and returns empty for editors, MindBox, dialogs, and no selection', async ({
+  page,
+}) => {
+  await deleteNamed()
+  await loadAdmin(page)
+  const pageErrors: string[] = []
+  page.on('pageerror', err => pageErrors.push(String(err)))
+  const HOSTILE_LABEL = '#e2e_cn_sq_hostile'
+  const EDIT_LABEL = '#e2e_cn_sq_edit'
+  const HOSTILE =
+    '<<window.__e2e_sq_pwn=1>> <img src=x onerror=1> #todo #_init [[a/b]] [l](https://x.com) www.evil.org 3.14 a\u202Eb'
+  const EXPECTED_PLAIN = 'window e2e sq pwn=1 img src=x onerror=1 todo init a b l (https: x com) www evil org 3.14 a b'
+  const texts = [
+    `${HOSTILE_LABEL}\n\n<!--inert-->\n\`\`\`text\n${HOSTILE}\n\`\`\`\n<!--/inert-->`,
+    `${EDIT_LABEL} editable body words`,
+  ]
+  const readQuote = () =>
+    page.evaluate(() => (window as unknown as { _selection_quote: () => string })._selection_quote())
+  try {
+    const [hostileItem, editItem] = await createdItems(page, texts)
+
+    // 1. No selection -> empty string
+    await page.evaluate(() => window.getSelection()?.removeAllRanges())
+    expect(await readQuote(), 'no selection returns empty string').toBe('')
+
+    // 2. Hostile item text selected -> narrowed plain quote, no macro executed
+    await selected(page, HOSTILE_LABEL)
+    await expect(page.locator(`.column:not(.hidden) #item-${hostileItem.id} .vault-result code`)).toBeVisible({
+      timeout: 10_000,
+    })
+    const selectedRaw = await page.evaluate(id => {
+      const el = document.querySelector(`.column:not(.hidden) #item-${id} .vault-result code`)
+      if (!el) return null
+      ;(document.activeElement as HTMLElement | null)?.blur()
+      const range = document.createRange()
+      range.selectNodeContents(el)
+      const sel = window.getSelection()!
+      sel.removeAllRanges()
+      sel.addRange(range)
+      return sel.toString()
+    }, hostileItem.id)
+    expect(selectedRaw, 'premise: raw selection holds hostile signs').toBe(HOSTILE)
+    expect(await readQuote(), 'hostile item text narrows to plain quote').toBe(EXPECTED_PLAIN)
+    expect(await page.evaluate(() => (window as unknown as { __e2e_sq_pwn?: unknown }).__e2e_sq_pwn)).toBeUndefined()
+
+    // 3. Selection inside an open item editor -> empty string
+    await selected(page, EDIT_LABEL)
+    await expect(page.locator(`.column:not(.hidden) #item-${editItem.id} p`)).toBeVisible({ timeout: 10_000 })
+    await page.locator(`.column:not(.hidden) #item-${editItem.id} p`, { hasText: 'editable body words' }).click()
+    await expect(page.locator(`#textarea-${editItem.id}`)).toBeFocused({ timeout: 10_000 })
+    const taCheck = await page.evaluate(id => {
+      const ta = document.getElementById(`textarea-${id}`) as HTMLTextAreaElement
+      ta.setSelectionRange(0, ta.value.length)
+      const sel = window.getSelection()!
+      return {
+        type: sel.type,
+        raw: sel.toString(),
+        quote: (window as unknown as { _selection_quote: () => string })._selection_quote(),
+      }
+    }, editItem.id)
+    expect(taCheck, 'focused item editor textarea selection returns empty string').toMatchObject({
+      type: 'Range',
+      quote: '',
+    })
+    expect(taCheck.raw, 'premise: item editor textarea had selected text').toContain('editable body words')
+    await page.locator(`#textarea-${editItem.id}`).blur()
+    await expect(page.locator(`#textarea-${editItem.id}`)).not.toBeFocused()
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+    const editorCheck = await page.evaluate(id => {
+      const bd = document.querySelector(`#super-container-${id} .editor .backdrop`)!
+      const walker = document.createTreeWalker(bd, NodeFilter.SHOW_TEXT)
+      while (walker.nextNode()) {
+        const val = walker.currentNode.nodeValue ?? ''
+        const at = val.indexOf('editable body words')
+        if (at < 0) continue
+        const sel = window.getSelection()!
+        sel.setBaseAndExtent(walker.currentNode, at, walker.currentNode, at + 'editable body words'.length)
+        return {
+          raw: sel.toString(),
+          collapsed: sel.isCollapsed,
+          quote: (window as unknown as { _selection_quote: () => string })._selection_quote(),
+        }
+      }
+      return null
+    }, editItem.id)
+    expect(editorCheck, 'selection inside an open item editor returns empty string').toEqual({
+      raw: 'editable body words',
+      collapsed: false,
+      quote: '',
+    })
+    await page.locator(`#textarea-${editItem.id}`).focus()
+    await page.keyboard.press('Escape')
+    await expect(page.locator(`#textarea-${editItem.id}`)).toBeHidden({ timeout: 10_000 })
+
+    // 4. Selection inside MindBox -> empty string
+    await selected(page, EDIT_LABEL, { focus: true })
+    const boxCheck = await page.evaluate(() => {
+      const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      ta.setSelectionRange(0, ta.value.length)
+      const sel = window.getSelection()!
+      return {
+        type: sel.type,
+        raw: sel.toString(),
+        quote: (window as unknown as { _selection_quote: () => string })._selection_quote(),
+      }
+    })
+    expect(boxCheck, 'selection inside MindBox returns empty string').toEqual({
+      type: 'Range',
+      raw: EDIT_LABEL,
+      quote: '',
+    })
+
+    // 5. Selection inside a modal dialog -> empty string
+    await page.evaluate(() => {
+      void (window as unknown as { _modal: (s: string) => Promise<unknown> })._modal('dialog words to select')
+    })
+    await expect(page.locator('.modal')).toContainText('dialog words to select', { timeout: 10_000 })
+    const modalCheck = await page.evaluate(() => {
+      const modal = document.querySelector('.modal')!
+      const walker = document.createTreeWalker(modal, NodeFilter.SHOW_TEXT)
+      while (walker.nextNode()) {
+        const val = walker.currentNode.nodeValue ?? ''
+        const at = val.indexOf('dialog words to select')
+        if (at < 0) continue
+        const sel = window.getSelection()!
+        sel.setBaseAndExtent(walker.currentNode, at, walker.currentNode, at + 'dialog words to select'.length)
+        return {
+          raw: sel.toString(),
+          collapsed: sel.isCollapsed,
+          quote: (window as unknown as { _selection_quote: () => string })._selection_quote(),
+        }
+      }
+      return null
+    })
+    expect(modalCheck, 'selection inside a dialog returns empty string').toEqual({
+      raw: 'dialog words to select',
+      collapsed: false,
+      quote: '',
+    })
+    await page.evaluate(() => (window as unknown as { _modal_close: () => void })._modal_close())
+    await expect(page.locator('.modal')).toBeHidden({ timeout: 10_000 })
+
+    // 6. Cleared selection -> empty string again
+    await page.evaluate(() => window.getSelection()?.removeAllRanges())
+    expect(await readQuote(), 'cleared selection returns empty string').toBe('')
+    expect(pageErrors, 'no pageerrors during window._selection_quote checks').toEqual([])
+  } finally {
+    await deleteNamed()
+  }
+})
+
 async function deleteBoxAfterCreation() {
   const docs = await firestore().collection('items').where('user', '==', 'anonymous').get()
   for (const doc of docs.docs) if (/^\s*#?e2e_bc/.test(doc.data().text ?? '')) await doc.ref.delete()
