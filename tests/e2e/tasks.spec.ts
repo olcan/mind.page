@@ -3943,7 +3943,7 @@ test('worker notification "Talk about this" relays action without focusing while
     const talkCalls = await page.evaluate(() => (window as any).__talkCalls as Array<{ arg: unknown; isActive: boolean }>)
     const todoTempId = await page.evaluate(id => window._item('id:' + id, true)!.id, todoId)
     expect(talkCalls.map(c => c.arg), '_voice_talk called once with named item and child text').toEqual([
-      { item: { id: todoTempId, saved_id: todoId, label: TALK_TODO, name: TALK_TODO }, text: expectedTalk },
+      { item: { id: todoTempId, saved_id: todoId, label: TALK_TODO, name: TALK_TODO, preview: 'review the release notes' }, text: expectedTalk },
     ])
     expect(typeof talkCalls[0]?.isActive, 'recorded navigator.userActivation.isActive boolean').toBe('boolean')
     testInfo.annotations.push({ type: 'userActivation.isActive', description: String(talkCalls[0].isActive) })
@@ -4043,7 +4043,7 @@ test('worker notification "Talk about this" relays action without focusing while
       name: '#thread_0',
       label: '#thread_0',
       text: `#thread_0 ${UNNAMED_TEXT}`,
-      arg: { item: { id: unnamed.id, saved_id: unnamed.saved, label: '#thread_0', name: '#thread_0' }, text: '[voice] Tell me what was done here' },
+      arg: { item: { id: unnamed.id, saved_id: unnamed.saved, label: '#thread_0', name: '#thread_0', preview: 'ship the silent name' }, text: '[voice] Tell me what was done here' },
       modalVisible: false,
       mindbox: mindboxBeforeUnnamed,
       pageFocusCalls: 1,
@@ -4070,7 +4070,7 @@ test('worker notification "Talk about this" relays action without focusing while
       .poll(() => page!.evaluate(() => (window as any).__talkCalls.length), { message: 'Alt+v called _voice_talk once for selected named todo', timeout: 5_000 })
       .toBe(3)
     expect(await page.evaluate(() => (window as any).__talkCalls[2].arg), 'Alt+v passes selected todo with bare text (no colon or tag)').toEqual({
-      item: { id: todoTempId, saved_id: todoId, label: TALK_TODO, name: TALK_TODO },
+      item: { id: todoTempId, saved_id: todoId, label: TALK_TODO, name: TALK_TODO, preview: 'review the release notes' },
       text: '[voice] Tell me about this',
     })
     expect(await page.evaluate(() => (window as any).__altTalkKeys.at(-1)), 'Alt+v outside a field prevented default').toEqual({
@@ -4120,7 +4120,7 @@ test('worker notification "Talk about this" relays action without focusing while
       .poll(() => page!.evaluate(() => (window as any).__talkCalls.length), { message: 'plain todo test card talk click called _voice_talk', timeout: 10_000 })
       .toBe(4)
     expect(await page.evaluate(() => (window as any).__talkCalls[3].arg), 'plain todo test card talk click sends bare text without colon').toEqual({
-      item: { id: plainTempId, saved_id: plainId, label: PLAIN_TEST_TODO, name: PLAIN_TEST_TODO },
+      item: { id: plainTempId, saved_id: plainId, label: PLAIN_TEST_TODO, name: PLAIN_TEST_TODO, preview: 'plain test card' },
       text: '[voice] Tell me about this',
     })
 
@@ -9025,19 +9025,27 @@ test('voice chat button and Shift+V call window._voice_talk for named todo, name
 
     const expectedItem = await page.evaluate(() => {
       const it = window._item('#vt_item', true) as any
-      return { id: it.id, saved_id: it.saved_id, label: it.label, name: it.name }
+      return { id: it.id, saved_id: it.saved_id, label: it.label, name: it.name, preview: 'voice talk check' }
+    })
+    expect(await page.evaluate(() => (window as any)._voice_talk_selected?.()), '_voice_talk_selected returns named todo with preview').toEqual({
+      id: expectedItem.id,
+      saved_id: expectedItem.saved_id,
+      name: expectedItem.name,
+      label: expectedItem.label,
+      canAutoName: false,
+      preview: 'voice talk check',
     })
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
     await talkBtn.click()
     await expect.poll(() => page.evaluate(() => (window as any).__talkCalls.length), { message: 'click calls _voice_talk once', timeout: 5_000 }).toBe(1)
-    expect(await page.evaluate(() => (window as any).__talkCalls[0]), 'click passes exact { item }').toEqual({ item: expectedItem })
+    expect(await page.evaluate(() => (window as any).__talkCalls[0]), 'click passes exact { item } with preview').toEqual({ item: expectedItem })
     expect(
       await page.evaluate(() => {
         const c = (window as any).__talkCalls[0]
         return [Object.keys(c), Object.keys(c.item).sort()]
       }),
-      'click argument has only item and its four members',
-    ).toEqual([['item'], ['id', 'label', 'name', 'saved_id']])
+      'click argument has only item and its five members',
+    ).toEqual([['item'], ['id', 'label', 'name', 'preview', 'saved_id']])
 
     // Shift+V on named todo calls stand-in once more with the same argument
     await page.keyboard.press('Shift+V')
@@ -9073,8 +9081,8 @@ test('voice chat button and Shift+V call window._voice_talk for named todo, name
       text: '#thread_0 unnamed talk check #todo',
       hasChild: false,
     })
-    expect(await page.evaluate(() => (window as any).__talkCalls[2]), 'voice talk receives newly named item fields').toEqual({
-      item: { id: namedAfter.id, saved_id: namedAfter.saved_id, label: '#thread_0', name: '#thread_0' },
+    expect(await page.evaluate(() => (window as any).__talkCalls[2]), 'voice talk receives newly named item fields with preview').toEqual({
+      item: { id: namedAfter.id, saved_id: namedAfter.saved_id, label: '#thread_0', name: '#thread_0', preview: 'unnamed talk check' },
     })
     expect(await page.evaluate(() => (window as any).__talkActive[2]), 'userActivation.isActive is true inside _voice_talk after Enter').toBe(true)
 

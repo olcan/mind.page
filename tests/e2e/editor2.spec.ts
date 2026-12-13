@@ -1382,6 +1382,21 @@ async function deleteNamed() {
   const docs = await firestore().collection('items').where('user', '==', 'anonymous').get()
   for (const doc of docs.docs) if (/^(?:#?e2e_cn|#thread_\d|id:\d)/.test(doc.data().text ?? '')) await doc.ref.delete()
 }
+// takes the focus off an item's open editor and makes sure it stays off. Opening an editor
+// can focus it twice: on the next tick (onItemEditing), and again after update_dom, a tick and
+// two frames later (restoreItemEditor, which does not look whether the focus is still there;
+// a scroll or a dialog in between cancels it).
+// A blur between the two is undone, and nothing blurs again: so blur, let that deferred update
+// pass, and blur again if the focus came back (the selection-quote row failed 3 of 10 runs alone
+// on 2026-12-13 with its textarea focused again for the whole wait; no layout count tells when
+// the second focus has passed)
+const blurEditor = (page: Page, id: string) =>
+  expect(async () => {
+    await page.locator(`#textarea-${id}`).blur()
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 0)))))
+    expect(await page.evaluate(id => document.activeElement === document.getElementById(`textarea-${id}`), id), 'the editor stays blurred').toBe(false)
+  }).toPass({ timeout: 15_000 })
+
 // the box set to a name as a todo's row sets it (MindBox.set: the query applies at once, the box
 // without the focus), for the key from the window; `focus` puts the caret in the box, for the key there
 async function selected(page: Page, name: string, { focus = false } = {}) {
@@ -2341,8 +2356,7 @@ test('the create key seeds non-collapsed page text selected outside editable fie
     await page.locator(`.column:not(.hidden) #item-${other.id} p`, { hasText: 'plain paragraph' }).click()
     await expect(page.locator(`#textarea-${other.id}`)).toBeVisible({ timeout: 10_000 })
     // blur first and wait for Editor's post-blur DOM update before selecting inside its backdrop
-    await page.locator(`#textarea-${other.id}`).blur()
-    await expect(page.locator(`#textarea-${other.id}`)).not.toBeFocused()
+    await blurEditor(page, other.id)
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     // the selection is set and the key sent in ONE script run: the editor redraws its backdrop on a schedule of
     // its own, which collapsed a selection inside it between two calls once (a loaded full gate, 2026-11-24). The
@@ -2705,8 +2719,7 @@ test('window._selection_quote narrows hostile item selections to plain text and 
       quote: '',
     })
     expect(taCheck.raw, 'premise: item editor textarea had selected text').toContain('editable body words')
-    await page.locator(`#textarea-${editItem.id}`).blur()
-    await expect(page.locator(`#textarea-${editItem.id}`)).not.toBeFocused()
+    await blurEditor(page, editItem.id)
     await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
     const editorCheck = await page.evaluate(id => {
       const bd = document.querySelector(`#super-container-${id} .editor .backdrop`)!
@@ -2720,14 +2733,16 @@ test('window._selection_quote narrows hostile item selections to plain text and 
         return {
           raw: sel.toString(),
           collapsed: sel.isCollapsed,
+          active: document.activeElement?.tagName,
           quote: (window as unknown as { _selection_quote: () => string })._selection_quote(),
         }
       }
       return null
     }, editItem.id)
-    expect(editorCheck, 'selection inside an open item editor returns empty string').toEqual({
+    expect(editorCheck, 'selection inside an open item editor returns empty string, the focus still off the editor').toEqual({
       raw: 'editable body words',
       collapsed: false,
+      active: 'BODY',
       quote: '',
     })
     await page.locator(`#textarea-${editItem.id}`).focus()
