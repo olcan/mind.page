@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { mkdirSync } from 'fs'
+import { mkdirSync, writeFileSync } from 'fs'
 import { dirname, resolve } from 'path'
 import { encodeInert } from '../../src/inert.js'
 import {
@@ -38,6 +38,9 @@ const POCKET_SHOT_PATH = process.env.TALKER_POCKET_SHOT_PATH || ''
 const PILL_SHOTS_DIR = process.env.TALKER_PILL_SHOTS_DIR || ''
 const MEDIA_SHOT_PATH = process.env.TALKER_MEDIA_SHOT_PATH || ''
 const MEDIA_390_SHOT_PATH = process.env.TALKER_MEDIA_390_SHOT_PATH || ''
+const SHEET_SHOTS_DIR = process.env.TALKER_SHEET_SHOTS_DIR || ''
+const SHEET_SHOT_PREFIX = process.env.TALKER_SHEET_SHOT_PREFIX || 'og2_'
+const OLD_BAR_MODE = process.env.TALKER_OLD_BAR_MODE === '1'
 
 type SonioxRecord = {
   url: string
@@ -1502,6 +1505,7 @@ test('voice pill in lower toolbar at 420x912 docks full-width glass sheet and fa
     const openIdle = await page.evaluate(() => {
       const p = document.querySelector('.talker-panel') as HTMLElement
       const pane = document.querySelector('.key-buttons-bg-pane') as HTMLElement
+      const sheet = document.querySelector('.talker-sheet') as HTMLElement
       const pillEl = document.querySelector('[data-key-buttons="pill"]') as HTMLElement
       const closeBtn = document.querySelector('.talker-close') as HTMLElement
       const closeIcon = closeBtn.querySelector('svg') as SVGSVGElement
@@ -1512,15 +1516,33 @@ test('voice pill in lower toolbar at 420x912 docks full-width glass sheet and fa
       const ir = closeIcon.getBoundingClientRect()
       const ps = getComputedStyle(p)
       const bs = getComputedStyle(pane)
+      const ss = getComputedStyle(sheet)
+      const bfOf = (s: CSSStyleDeclaration) =>
+        s.backdropFilter && s.backdropFilter !== 'none'
+          ? s.backdropFilter
+          : (s as unknown as { webkitBackdropFilter?: string }).webkitBackdropFilter || 'none'
       return {
         panelLeft: Math.round(pr.left),
         panelWidth: Math.round(pr.width),
         vw: window.innerWidth,
         bottomGapPx: Math.abs(pr.bottom - br.top),
-        bgMatches: ps.backgroundColor === bs.backgroundColor,
-        blurMatches: (ps.backdropFilter || (ps as unknown as { webkitBackdropFilter?: string }).webkitBackdropFilter) === (bs.backdropFilter || (bs as unknown as { webkitBackdropFilter?: string }).webkitBackdropFilter),
-        borderTopMatches: ps.borderTopColor === bs.borderTopColor && ps.borderTopWidth === '1px',
-        sideBordersZero: ps.borderLeftWidth === '0px' && ps.borderRightWidth === '0px' && ps.borderBottomWidth === '0px',
+        bgMatches:
+          ss.backgroundColor === 'rgba(17, 17, 17, 0.65)' &&
+          ps.backgroundColor === 'rgba(0, 0, 0, 0)' &&
+          bs.backgroundColor === 'rgba(0, 0, 0, 0)',
+        blurMatches: bfOf(ss) === 'blur(4px)' && bfOf(ps) === 'none' && bfOf(bs) === 'none',
+        borderTopMatches:
+          ss.borderTopColor === 'rgba(255, 255, 255, 0.09)' &&
+          ss.borderTopWidth === '1px' &&
+          ps.borderTopWidth === '0px' &&
+          bs.borderTopWidth === '0px',
+        sideBordersZero:
+          ss.borderLeftWidth === '0px' &&
+          ss.borderRightWidth === '0px' &&
+          ss.borderBottomWidth === '0px' &&
+          ps.borderLeftWidth === '0px' &&
+          ps.borderRightWidth === '0px' &&
+          ps.borderBottomWidth === '0px',
         pillLit: pillEl.classList.contains('on') && getComputedStyle(pillEl).backgroundColor === 'rgb(85, 85, 85)',
         pillFocused: document.activeElement === pillEl,
         closeTextEmpty: closeBtn.textContent === '',
@@ -2005,6 +2027,638 @@ test('media switch fits in one row at 420x912 under coarse pointer and turns off
     await ctx.close()
     try {
       await cleanMediaUser()
+    } catch {
+      cleanupRefusals++
+    }
+  }
+  expect(cleanupRefusals).toBe(0)
+})
+
+test('unified single sheet of glass at 420x912 spans open docked panel and 1- or 2-floor toolbar without a blur seam', async ({
+  browser,
+}) => {
+  const sheetUser: TestUser = {
+    uid: 'talker_e2e_sheet',
+    displayName: 'Talker Sheet',
+    email: 'talker-sheet@e2e.test',
+  }
+  const cleanSheetUser = async () => {
+    const db = firestore()
+    for (const col of ['items', 'history']) {
+      const snap = await db.collection(col).where('user', '==', sheetUser.uid).get()
+      for (let i = 0; i < snap.docs.length; i += 400) {
+        const batch = db.batch()
+        for (const doc of snap.docs.slice(i, i + 400)) batch.delete(doc.ref)
+        await batch.commit()
+      }
+    }
+    await db.collection('users').doc(sheetUser.uid).delete()
+  }
+
+  let cleanupRefusals = 0
+  await cleanSheetUser()
+  const ctx = await browser.newContext({
+    viewport: { width: 420, height: 912 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+  })
+  const page = await ctx.newPage()
+  try {
+    const pageErrors: string[] = []
+    page.on('pageerror', err => pageErrors.push(String(err)))
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+    await installStandIns(page)
+
+    const token = await customToken(sheetUser)
+    await page.goto('/')
+    await page.waitForFunction(() => !!window.firebase?.auth?.signInWithCustomToken, null, { timeout: 30_000 })
+    await page.evaluate(tok => {
+      sessionStorage.setItem('mindpage_signin_pending', '1')
+      document.cookie = '__session=signin_pending;max-age=600'
+      void window.firebase.auth.signInWithCustomToken(window.firebase.auth.getAuth(window.firebase), tok)
+    }, token)
+    await expect
+      .poll(() => page.evaluate(() => window._init_time > 0 && window._readonly === false).catch(() => false), {
+        timeout: 90_000,
+      })
+      .toBe(true)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+
+    expect(await install(page, 'key_buttons'), '/_install key_buttons').toBeNull()
+    expect(await install(page, 'talker'), '/_install talker').toBeNull()
+    await waitWritesSettled(page, '#key_buttons')
+    await waitWritesSettled(page, '#talker')
+    await waitAllSaved(page)
+
+    await page.reload({ timeout: 60_000 })
+    await waitForApp(page)
+    await page.evaluate(
+      ({ sonioxKey, xaiKey }) => {
+        localStorage.setItem('mindpage_soniox_api_key', sonioxKey)
+        localStorage.setItem('mindpage_xai_api_key', xaiKey)
+      },
+      { sonioxKey: FAKE_SONIOX_KEY, xaiKey: FAKE_XAI_KEY }
+    )
+    expect(pageErrors).toEqual([])
+
+    const pill = page.locator('[data-key-buttons="pill"]')
+    const reload = page.locator('[data-key-buttons="reload"]')
+    const bar = page.locator('[data-key-buttons="bar"]')
+    const guests = page.locator('[data-key-buttons="guests"]')
+    const panel = page.locator('.talker-panel')
+    const sheet = page.locator('[data-talker="sheet"]')
+    const stripes = page.locator('[data-og1-stripes="1"]')
+
+    await expect(pill).toBeVisible()
+    await expect(reload).toBeVisible()
+    await expect(bar).toBeVisible()
+    expect(await page.evaluate(() => matchMedia('(pointer: coarse)').matches), 'coarse touch pointer').toBe(true)
+
+    // Mount a high-contrast 44 px horizontal striped surface (22 px white / 22 px black from bottom: 0)
+    // directly under the glass (z-index 80 < sheet 87): a sharp white-to-black edge falls exactly at
+    // both the 1-floor joint (y = 868) and the 2-floor joint (y = 824), with identical stripe edges
+    // 22 px above and 22 px below each joint for direct comparison inside the blurred zone.
+    await page.evaluate(() => {
+      const bg = document.createElement('div')
+      bg.dataset.og1Stripes = '1'
+      bg.style.cssText = [
+        'position:fixed',
+        'inset:0',
+        'z-index:80',
+        'pointer-events:none',
+        'background:repeating-linear-gradient(to top,#ffffff 0px,#ffffff 22px,#000000 22px,#000000 44px)',
+      ].join(';')
+      document.body.appendChild(bg)
+    })
+    await expect(stripes).toBeVisible()
+
+    const inspectGlass = () =>
+      page.evaluate(() => {
+        const roots = [...document.querySelectorAll('[data-key-buttons], [data-talker], .talker-panel')] as HTMLElement[]
+        const seen = new Set<Element>()
+        for (const root of roots) {
+          seen.add(root)
+          for (const child of root.querySelectorAll('*')) seen.add(child)
+        }
+        const bfVal = (s: CSSStyleDeclaration) => {
+          const std = s.backdropFilter
+          const wk = (s as unknown as { webkitBackdropFilter?: string }).webkitBackdropFilter
+          if (std && std !== 'none') return std
+          if (wk && wk !== 'none') return wk
+          return 'none'
+        }
+        const insetBottom = (cp: string): number => {
+          const m = cp.match(/^inset\(([^)]+)\)/)
+          if (!m) return 0
+          const vals = m[1]
+            .trim()
+            .split(/\s+/)
+            .map(v => parseFloat(v))
+            .filter(v => Number.isFinite(v))
+          if (vals.length === 0) return 0
+          if (vals.length === 1 || vals.length === 2) return vals[0]
+          return vals[2]
+        }
+        const blurred: Array<{
+          cls: string
+          bf: string
+          z: number
+          left: number
+          top: number
+          right: number
+          bottom: number
+          paintedBottom: number
+          clipBottom: number
+          width: number
+          height: number
+        }> = []
+        for (const el of seen) {
+          const s = getComputedStyle(el)
+          if (s.display === 'none' || s.visibility === 'hidden') continue
+          const bf = bfVal(s)
+          if (bf === 'none') continue
+          const r = el.getBoundingClientRect()
+          if (r.width <= 0 || r.height <= 0) continue
+          const cb = insetBottom(s.clipPath)
+          blurred.push({
+            cls: typeof el.className === 'string' ? el.className : '',
+            bf,
+            z: Number(s.zIndex),
+            left: Math.round(r.left * 10) / 10,
+            top: Math.round(r.top * 10) / 10,
+            right: Math.round(r.right * 10) / 10,
+            bottom: Math.round(r.bottom * 10) / 10,
+            paintedBottom: Math.round((r.bottom - cb) * 10) / 10,
+            clipBottom: Math.round(cb * 10) / 10,
+            width: Math.round(r.width * 10) / 10,
+            height: Math.round(r.height * 10) / 10,
+          })
+        }
+        const p = document.querySelector('.talker-panel') as HTMLElement
+        const sh = document.querySelector('[data-talker="sheet"]') as HTMLElement
+        const bgEl = document.querySelector('[data-key-buttons="backdrop"]') as HTMLElement
+        const pane = document.querySelector('.key-buttons-bg-pane') as HTMLElement
+        const frame = document.querySelector('.key-buttons-bg-frame') as HTMLElement
+        const pillEl = document.querySelector('[data-key-buttons="pill"]') as HTMLElement
+        const pr = p.getBoundingClientRect()
+        const sr = sh.getBoundingClientRect()
+        const ps = getComputedStyle(p)
+        const bs = getComputedStyle(pane)
+        const ss = getComputedStyle(sh)
+        const sheetClipBottom = Math.round(insetBottom(ss.clipPath) * 10) / 10
+        return {
+          vw: window.innerWidth,
+          vh: window.innerHeight,
+          away: document.documentElement.classList.contains('key-buttons-away'),
+          bgCls: bgEl.className,
+          blurred,
+          panelRect: { top: pr.top, bottom: pr.bottom, left: pr.left, right: pr.right, width: pr.width, height: pr.height },
+          sheetRect: { top: sr.top, bottom: sr.bottom, left: sr.left, right: sr.right, width: sr.width, height: sr.height },
+          sheetClipBottom,
+          sheetPaintedBottom: Math.round((sr.bottom - sheetClipBottom) * 10) / 10,
+          layers: {
+            sheet: Number(ss.zIndex),
+            panel: Number(ps.zIndex),
+            pill: Number(getComputedStyle(pillEl).zIndex),
+          },
+          panelGlass: {
+            bg: ps.backgroundColor,
+            bf: bfVal(ps),
+            borderTopW: ps.borderTopWidth,
+            shadow: ps.boxShadow,
+          },
+          barGlass: {
+            bg: bs.backgroundColor,
+            bf: bfVal(bs),
+            borderTopW: bs.borderTopWidth,
+            shadow: bs.boxShadow,
+            frameDisplay: getComputedStyle(frame).display,
+          },
+        }
+      })
+
+    // Decode a narrow unobstructed column (CSS x=407..411, inside panel's 14 px right padding and
+    // well past the nav bar at x=374 and guest buttons at x=156) from a full-viewport screenshot via
+    // Image + canvas (no Node decoder; full-viewport capture keeps Chromium's backdrop-filter blur
+    // intact, whereas CDP clipped capture drops backdrop-filter). Returns continuity metrics across
+    // the joint plus separate luminance/gradient summaries for the panel band above the joint and
+    // the toolbar band below the joint (including the pure white bottom stripe at CSS y=902..910).
+    const measureColumn = async (jointY: number, panelTop: number, vw: number, vh: number, shotPath?: string) => {
+      const colTop = Math.ceil(panelTop) + 16
+      const colBottom = vh - 2
+      const png = await page.screenshot()
+      if (shotPath) {
+        mkdirSync(dirname(shotPath), { recursive: true })
+        writeFileSync(shotPath, png)
+      }
+      const b64 = png.toString('base64')
+      return page.evaluate(
+        async ({ dataUrl, clipX, clipW, clipY, clipH, fullW, fullH, jY }) => {
+          const img = new Image()
+          img.src = dataUrl
+          await img.decode()
+          const sxScale = img.width / fullW
+          const syScale = img.height / fullH
+          const sx = Math.round(clipX * sxScale)
+          const sy = Math.round(clipY * syScale)
+          const sw = Math.round(clipW * sxScale)
+          const sh = Math.round(clipH * syScale)
+          const c = document.createElement('canvas')
+          c.width = sw
+          c.height = sh
+          const ctx2d = c.getContext('2d')!
+          ctx2d.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh)
+          const data = ctx2d.getImageData(0, 0, sw, sh).data
+          const rows: number[] = []
+          for (let y = 0; y < sh; y++) {
+            let sum = 0
+            for (let x = 0; x < sw; x++) {
+              const i = (y * sw + x) * 4
+              sum += 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]
+            }
+            rows.push(sum / sw)
+          }
+          const rowOf = (cssY: number) => Math.max(0, Math.min(rows.length - 1, Math.round((cssY - clipY) * syScale)))
+          const bandStats = (yStart: number, yEnd: number) => {
+            const r0 = rowOf(yStart)
+            const r1 = rowOf(yEnd)
+            let minL = 255
+            let maxL = 0
+            let maxJump = 0
+            let sum = 0
+            let count = 0
+            for (let r = r0; r <= r1; r++) {
+              if (rows[r] < minL) minL = rows[r]
+              if (rows[r] > maxL) maxL = rows[r]
+              sum += rows[r]
+              count++
+              if (r > r0) {
+                const d = Math.abs(rows[r] - rows[r - 1])
+                if (d > maxJump) maxJump = d
+              }
+            }
+            return {
+              min: Math.round(minL * 100) / 100,
+              max: Math.round(maxL * 100) / 100,
+              mean: count ? Math.round((sum / count) * 100) / 100 : 0,
+              contrast: Math.round((maxL - minL) * 100) / 100,
+              maxJump: Math.round(maxJump * 100) / 100,
+            }
+          }
+          const contStart = rowOf(Math.max(clipY, jY - 40))
+          const contEnd = rowOf(Math.min(fullH - 4, jY + 40))
+          const jointRow = rowOf(jY)
+          const jointBand = Math.round(3 * syScale)
+          const farBand = Math.round(6 * syScale)
+          let jointMax = 0
+          let jointAtY = jY
+          let elsewhereMax = 0
+          let elsewhereAtY = clipY
+          let minL = 255
+          let maxL = 0
+          for (let r = contStart; r <= contEnd; r++) {
+            if (rows[r] < minL) minL = rows[r]
+            if (rows[r] > maxL) maxL = rows[r]
+            if (r === contStart) continue
+            const diff = Math.abs(rows[r] - rows[r - 1])
+            const d = Math.abs(r - jointRow)
+            if (d <= jointBand) {
+              if (diff > jointMax) {
+                jointMax = diff
+                jointAtY = clipY + r / syScale
+              }
+            } else if (d >= farBand) {
+              if (diff > elsewhereMax) {
+                elsewhereMax = diff
+                elsewhereAtY = clipY + r / syScale
+              }
+            }
+          }
+          return {
+            continuity: {
+              scale: syScale,
+              jointRow: jointRow - contStart,
+              jointMax: Math.round(jointMax * 100) / 100,
+              jointAtY: Math.round(jointAtY * 10) / 10,
+              elsewhereMax: Math.round(elsewhereMax * 100) / 100,
+              elsewhereAtY: Math.round(elsewhereAtY * 10) / 10,
+              contrast: Math.round((maxL - minL) * 100) / 100,
+            },
+            panelBand: bandStats(clipY, jY - 6),
+            belowBand: bandStats(jY + 6, fullH - 4),
+            bottomWhiteStripe: bandStats(fullH - 10, fullH - 2),
+          }
+        },
+        {
+          dataUrl: 'data:image/png;base64,' + b64,
+          clipX: 407,
+          clipW: 4,
+          clipY: colTop,
+          clipH: colBottom - colTop,
+          fullW: vw,
+          fullH: vh,
+          jY: jointY,
+        }
+      )
+    }
+
+    const assertUnifiedFloor = async (label: string, jointY: number, shotPath?: string) => {
+      const g = await inspectGlass()
+      // Verify panel bottom actually aligns with the intended stripe edge before sampling at jointY
+      expect
+        .soft(Math.round(g.panelRect.bottom), `${label} panel bottom aligns with stripe edge ${jointY}`)
+        .toBe(jointY)
+      const m = await measureColumn(jointY, g.panelRect.top, g.vw, g.vh, shotPath)
+      const c = m.continuity
+      // Tolerance: 2.0 gray levels accommodates 8-bit channel rounding across an identical Gaussian-blurred
+      // 22 px white/black edge (~5 gray levels per 2x row; unblurred cliff would be ~89) while catching
+      // any overlapping-glass or blur-drop discontinuity across the joint.
+      expect.soft(c.contrast, `${label} striped surface visible behind glass (contrast=${c.contrast})`).toBeGreaterThanOrEqual(50)
+      expect
+        .soft(c.elsewhereMax, `${label} backdrop-filter blurred the stripes (elsewhereMax=${c.elsewhereMax}, unblurred would be ~89)`)
+        .toBeLessThan(20)
+      expect
+        .soft(
+          c.jointMax,
+          `${label} blur continuity across joint y=${jointY} (jointMax=${c.jointMax} at y=${c.jointAtY}, elsewhereMax=${c.elsewhereMax} at y=${c.elsewhereAtY})`
+        )
+        .toBeLessThanOrEqual(c.elsewhereMax + 2)
+      expect
+        .soft(g.blurred.length, `${label} exactly one backdrop-filter element (found: ${JSON.stringify(g.blurred)})`)
+        .toBe(1)
+      expect.soft(g.blurred[0]?.cls, `${label} single glass element is .talker-sheet`).toBe('talker-sheet')
+      expect.soft(g.sheetRect.left, `${label} sheet left === 0`).toBe(0)
+      expect.soft(g.sheetRect.right, `${label} sheet right === viewport width`).toBe(g.vw)
+      expect
+        .soft(Math.abs(g.sheetRect.top - g.panelRect.top), `${label} sheet top matches panel top`)
+        .toBeLessThanOrEqual(1)
+      expect
+        .soft(Math.abs(g.sheetRect.bottom - g.vh), `${label} sheet reaches window bottom (${g.sheetRect.bottom} vs ${g.vh})`)
+        .toBeLessThanOrEqual(1)
+      expect.soft(g.sheetClipBottom, `${label} sheet clip bottom inset is 0 px while focused`).toBe(0)
+      expect
+        .soft(Math.abs(g.sheetPaintedBottom - g.vh), `${label} sheet painted bottom reaches window bottom`)
+        .toBeLessThanOrEqual(1)
+      expect.soft(g.layers, `${label} z-index order: sheet 87 < panel 88 == bar buttons 88`).toEqual({
+        sheet: 87,
+        panel: 88,
+        pill: 88,
+      })
+      expect.soft(g.panelGlass, `${label} docked panel has no fill, blur, border, or shadow of its own`).toEqual({
+        bg: 'rgba(0, 0, 0, 0)',
+        bf: 'none',
+        borderTopW: '0px',
+        shadow: 'none',
+      })
+      expect.soft(g.barGlass, `${label} bar backdrop has no fill, blur, border, shadow, or frame`).toEqual({
+        bg: 'rgba(0, 0, 0, 0)',
+        bf: 'none',
+        borderTopW: '0px',
+        shadow: 'none',
+        frameDisplay: 'none',
+      })
+      return { g, m }
+    }
+
+    const assertOldBarFloor = async (label: string, jointY: number, barH: number, shotPath?: string) => {
+      const g = await inspectGlass()
+      expect
+        .soft(Math.round(g.panelRect.bottom), `${label} panel bottom aligns with stripe edge ${jointY}`)
+        .toBe(jointY)
+      const m = await measureColumn(jointY, g.panelRect.top, g.vw, g.vh, shotPath)
+      expect.soft(g.barGlass.bf, `${label} released bar keeps its own blur(4px)`).toBe('blur(4px)')
+      expect.soft(g.bgCls.includes('pill-on') && !g.bgCls.includes('pill-sheet'), `${label} released bar has pill-on without pill-sheet (${g.bgCls})`).toBe(true)
+      expect.soft(g.sheetClipBottom, `${label} sheet clips bottom inset to bar height ${barH} px`).toBe(barH)
+      expect
+        .soft(Math.abs(g.sheetPaintedBottom - g.panelRect.bottom), `${label} sheet painted bottom ends at panel bottom (${g.sheetPaintedBottom} vs ${g.panelRect.bottom})`)
+        .toBeLessThanOrEqual(1)
+      const coveringBar = g.blurred.filter(b => b.paintedBottom > jointY + 1)
+      expect
+        .soft(coveringBar.map(b => b.cls), `${label} exactly one glass covers bar area (the bar's own)`)
+        .toEqual(['key-buttons-bg-pane'])
+      // Over pure white (#fff) behind the bar: 1 glass (rgba(17,17,17,0.65)) renders ~100, 2 overlapping would render ~46
+      expect
+        .soft(m.bottomWhiteStripe.mean, `${label} white stripe under bar shows single-glass luminance ~100 (2 glasses would be ~46)`)
+        .toBeGreaterThanOrEqual(85)
+      expect.soft(m.bottomWhiteStripe.mean, `${label} white stripe under bar is tinted (not raw 255)`).toBeLessThanOrEqual(115)
+      expect.soft(m.belowBand.maxJump, `${label} bar area is blurred (maxJump=${m.belowBand.maxJump})`).toBeLessThan(20)
+      expect.soft(m.panelBand.contrast, `${label} panel above shows striped contrast`).toBeGreaterThanOrEqual(50)
+      expect.soft(m.panelBand.max, `${label} panel above is tinted`).toBeLessThanOrEqual(115)
+      expect.soft(m.panelBand.maxJump, `${label} panel above is blurred`).toBeLessThan(20)
+      return { g, m }
+    }
+
+    const addFourGuests = async () => {
+      await page.evaluate(() => {
+        ;(window as unknown as { _key_buttons_guests?: unknown; _key_buttons?: { guest?: () => void } })._key_buttons_guests = {
+          buttons: [
+            { name: 'a', title: 'Action A', icon: 'M3 8h10', press: () => {} },
+            { name: 'b', title: 'Action B', icon: 'M8 3v10', press: () => {} },
+            { name: 'c', title: 'Action C', icon: 'M4 4l8 8', press: () => {} },
+            { name: 'd', title: 'Action D', icon: 'M12 4l-8 8', press: () => {} },
+          ],
+        }
+        ;(window as unknown as { _key_buttons?: { guest?: () => void } })._key_buttons?.guest?.()
+      })
+      await expect(guests).toBeVisible()
+      await expect(sheet).toBeVisible()
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+    }
+
+    // 1. Open voice panel by tapping the toolbar pill (1-floor bar, joint at y = 868)
+    const pillBox = (await pill.boundingBox())!
+    await page.touchscreen.tap(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2)
+    await expect(panel).toBeVisible()
+    await expect(sheet).toBeVisible()
+    await expect(pill).toHaveAttribute('aria-pressed', 'true')
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+
+    if (OLD_BAR_MODE) {
+      const f1 = await assertOldBarFloor('old-bar 1-floor', 868, 44)
+      await addFourGuests()
+      const f2 = await assertOldBarFloor(
+        'old-bar 2-floor',
+        824,
+        88,
+        SHEET_SHOTS_DIR ? resolve(SHEET_SHOTS_DIR, `${SHEET_SHOT_PREFIX}two_floors.png`) : undefined
+      )
+      console.log('og2 old-bar metrics:', JSON.stringify({
+        oneFloor: { ...f1.m, sheetClipBottom: f1.g.sheetClipBottom, sheetPaintedBottom: f1.g.sheetPaintedBottom, blurred: f1.g.blurred },
+        twoFloors: { ...f2.m, sheetClipBottom: f2.g.sheetClipBottom, sheetPaintedBottom: f2.g.sheetPaintedBottom, blurred: f2.g.blurred },
+      }))
+    } else {
+      const f1 = await assertUnifiedFloor('1-floor', 868)
+
+      // Verify sheet top follows both panel growth (Talk) and shrink (Cancel) synchronously
+      await panel.getByRole('button', { name: 'Talk', exact: true }).click()
+      await expect(panel.locator('.talker-transcript')).toBeVisible()
+      const readPanelSheet = () =>
+        page.evaluate(() => {
+          const pr = document.querySelector('.talker-panel')!.getBoundingClientRect()
+          const sr = document.querySelector('[data-talker="sheet"]')!.getBoundingClientRect()
+          return { panelTop: pr.top, sheetTop: sr.top, sheetBottom: sr.bottom, vh: window.innerHeight }
+        })
+      const grown = await readPanelSheet()
+      expect.soft(grown.panelTop, 'listening transcript raises panel top').toBeLessThan(f1.g.panelRect.top - 5)
+      expect.soft(Math.abs(grown.sheetTop - grown.panelTop), 'sheet top follows taller panel').toBeLessThanOrEqual(1)
+      expect.soft(Math.abs(grown.sheetBottom - grown.vh), 'sheet bottom stays at window bottom').toBeLessThanOrEqual(1)
+      await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
+      await expect(panel.locator('.talker-transcript')).toBeHidden()
+      const shrunk = await readPanelSheet()
+      expect.soft(shrunk.panelTop, 'closing transcript lowers panel top back down').toBeGreaterThan(grown.panelTop + 5)
+      expect.soft(Math.abs(shrunk.sheetTop - shrunk.panelTop), 'sheet top follows shrunk panel').toBeLessThanOrEqual(1)
+      expect.soft(Math.abs(shrunk.sheetBottom - shrunk.vh), 'sheet bottom stays at window bottom after shrink').toBeLessThanOrEqual(1)
+
+      // 2. Add 4 guest buttons -> 2-floor bar (height 88 px, joint at y = 824)
+      await addFourGuests()
+      const f2 = await assertUnifiedFloor(
+        '2-floor',
+        824,
+        SHEET_SHOTS_DIR ? resolve(SHEET_SHOTS_DIR, `${SHEET_SHOT_PREFIX}two_floors.png`) : undefined
+      )
+
+      // 3. Focus simulation with 2-floor guests (same mechanism as key_buttons.spec.ts lines 1564-1642):
+      //    plain blur to another app keeps bar + full sheet; sibling MindPage window hides bar, clips
+      //    sheet off below the panel (exposing raw unblurred page + clicks), and focus return restores both.
+      const leave = (gone: boolean) =>
+        page.evaluate(gone => {
+          if (gone) Object.defineProperty(document, 'hasFocus', { value: () => false, configurable: true })
+          else delete (document as unknown as { hasFocus?: unknown }).hasFocus
+          window.dispatchEvent(new Event(gone ? 'blur' : 'focus'))
+        }, gone)
+      const sibling = () =>
+        page.evaluate(() => {
+          const channel = new BroadcastChannel('mindpage_key_buttons_focus')
+          channel.postMessage({ focus: true })
+          channel.close()
+        })
+      const readTargetHits = () =>
+        page.evaluate(() => ({ ...((window as unknown as { __og2TargetHits?: { mousedown: number; click: number } }).__og2TargetHits ?? { mousedown: 0, click: 0 }) }))
+
+      await page.evaluate(() => {
+        const t = document.createElement('div')
+        t.dataset.og2Target = '1'
+        t.style.cssText = 'position:fixed;left:0;right:0;bottom:0;height:88px;z-index:81;background:transparent'
+        const hits = { mousedown: 0, click: 0 }
+        ;(window as unknown as { __og2TargetHits?: { mousedown: number; click: number } }).__og2TargetHits = hits
+        t.addEventListener('mousedown', () => hits.mousedown++)
+        t.addEventListener('click', () => hits.click++)
+        document.body.appendChild(t)
+      })
+      const target = page.locator('[data-og2-target="1"]')
+      await expect(target).toBeVisible()
+
+      // Focused: click on bare glass right of 2nd-floor guests is stopped
+      await page.mouse.click(409, 840)
+      expect.soft(await readTargetHits(), 'focused: click on 2nd-floor bare glass is stopped').toEqual({ mousedown: 0, click: 0 })
+
+      // Blur to another app (no sibling word): bar and full sheet stay, click still stopped
+      await leave(true)
+      await page.waitForTimeout(350)
+      const blurG = await inspectGlass()
+      expect.soft(blurG.away, 'blur to another app does not set key-buttons-away').toBe(false)
+      expect.soft(blurG.sheetClipBottom, 'blur to another app keeps full sheet unclipped').toBe(0)
+      await expect(pill).toBeVisible()
+      await expect(guests).toBeVisible()
+      await page.mouse.click(409, 840)
+      expect.soft(await readTargetHits(), 'blur to another app still stops bare-glass clicks').toEqual({ mousedown: 0, click: 0 })
+
+      // Sibling MindPage window gets focus -> away hides bar, trims sheet to panel bottom, exposes raw stripes & clicks
+      await sibling()
+      await expect.poll(() => page.evaluate(() => document.documentElement.classList.contains('key-buttons-away'))).toBe(true)
+      await expect(pill).toBeHidden()
+      await expect(guests).toBeHidden()
+      await expect(panel).toBeVisible()
+      await expect(sheet).toBeVisible()
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+
+      const awayG = await inspectGlass()
+      const awayM = await measureColumn(
+        824,
+        awayG.panelRect.top,
+        awayG.vw,
+        awayG.vh,
+        SHEET_SHOTS_DIR ? resolve(SHEET_SHOTS_DIR, `${SHEET_SHOT_PREFIX}away_two_floors.png`) : undefined
+      )
+      expect.soft(awayG.sheetClipBottom, 'away: sheet clips bottom inset to 88 px (2-floor bar height)').toBe(88)
+      expect
+        .soft(Math.abs(awayG.sheetPaintedBottom - awayG.panelRect.bottom), `away: sheet painted bottom matches panel bottom (${awayG.sheetPaintedBottom} vs ${awayG.panelRect.bottom})`)
+        .toBeLessThanOrEqual(1)
+      expect.soft(awayM.panelBand.contrast, 'away: panel glass above joint still shows blurred stripes').toBeGreaterThanOrEqual(50)
+      expect.soft(awayM.panelBand.max, 'away: panel glass above joint stays tinted').toBeLessThanOrEqual(115)
+      expect.soft(awayM.panelBand.maxJump, 'away: panel glass above joint stays blurred').toBeLessThan(20)
+      expect.soft(awayM.belowBand.min, 'away: former bar area exposes raw black stripe (<= 5)').toBeLessThanOrEqual(5)
+      expect.soft(awayM.belowBand.max, 'away: former bar area exposes raw white stripe (>= 250)').toBeGreaterThanOrEqual(250)
+      expect.soft(awayM.belowBand.maxJump, 'away: former bar area is unblurred (sharp >= 200 jump)').toBeGreaterThanOrEqual(200)
+      expect.soft(awayM.bottomWhiteStripe.mean, 'away: bottom white stripe is raw untinted page (>= 245)').toBeGreaterThanOrEqual(245)
+
+      await page.mouse.click(409, 840)
+      await page.mouse.click(409, 890)
+      expect.soft(await readTargetHits(), 'away: clicks on former 2-floor and 1-floor toolbar areas reach target underneath').toEqual({
+        mousedown: 2,
+        click: 2,
+      })
+
+      // Return focus -> delayed return brings back bar, full sheet blur down to window bottom, and glass rejection
+      await leave(false)
+      await expect.poll(() => page.evaluate(() => document.documentElement.classList.contains('key-buttons-away'))).toBe(false)
+      await expect(pill).toBeVisible()
+      await expect(guests).toBeVisible()
+      await expect(sheet).toBeVisible()
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+      const fRet = await assertUnifiedFloor('2-floor-returned', 824)
+      await page.mouse.click(409, 840)
+      await page.mouse.click(409, 890)
+      expect.soft(await readTargetHits(), 'returned: bare-glass clicks are stopped again').toEqual({ mousedown: 2, click: 2 })
+
+      if (SHEET_SHOTS_DIR || process.env.TALKER_SHEET_LOG === '1') {
+        console.log('og2 metrics:', JSON.stringify({
+          oneFloor: { continuity: f1.m.continuity, blurred: f1.g.blurred, sheetRect: f1.g.sheetRect, panelRect: f1.g.panelRect },
+          twoFloors: { continuity: f2.m.continuity, blurred: f2.g.blurred, sheetRect: f2.g.sheetRect, panelRect: f2.g.panelRect },
+          away: {
+            sheetClipBottom: awayG.sheetClipBottom,
+            sheetPaintedBottom: awayG.sheetPaintedBottom,
+            panelBand: awayM.panelBand,
+            belowBand: awayM.belowBand,
+            bottomWhiteStripe: awayM.bottomWhiteStripe,
+          },
+          returned: { continuity: fRet.m.continuity, sheetClipBottom: fRet.g.sheetClipBottom },
+        }))
+      }
+    }
+
+    // 4. Close panel and clean up injected DOM + guests -> sheet disappears, bar regains its own glass
+    await page.touchscreen.tap(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2)
+    await expect(panel).toBeHidden()
+    await expect(sheet).toHaveCount(0)
+    const afterClosePaneBf = await page.evaluate(() => {
+      const s = getComputedStyle(document.querySelector('.key-buttons-bg-pane') as HTMLElement)
+      return s.backdropFilter && s.backdropFilter !== 'none'
+        ? s.backdropFilter
+        : (s as unknown as { webkitBackdropFilter?: string }).webkitBackdropFilter || 'none'
+    })
+    expect.soft(afterClosePaneBf, 'bar regains blur(4px) once panel closes').toBe('blur(4px)')
+
+    await page.evaluate(() => {
+      document.querySelector('[data-og1-stripes="1"]')?.remove()
+      document.querySelector('[data-og2-target="1"]')?.remove()
+      delete (window as unknown as { __og2TargetHits?: unknown }).__og2TargetHits
+      delete (document as unknown as { hasFocus?: unknown }).hasFocus
+      ;(window as unknown as { _key_buttons_guests?: unknown; _key_buttons?: { guest?: () => void } })._key_buttons_guests = { buttons: [] }
+      ;(window as unknown as { _key_buttons?: { guest?: () => void } })._key_buttons?.guest?.()
+      delete (window as unknown as { _key_buttons_guests?: unknown })._key_buttons_guests
+    })
+    await expect(stripes).toHaveCount(0)
+    await expect(page.locator('[data-og2-target="1"]')).toHaveCount(0)
+    await expect(guests).toBeHidden()
+    expect(pageErrors).toEqual([])
+  } finally {
+    await ctx.close()
+    try {
+      await cleanSheetUser()
     } catch {
       cleanupRefusals++
     }
