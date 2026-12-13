@@ -14532,14 +14532,39 @@
     ;(e.target as HTMLElement).classList.toggle('intro')
   }
 
+  // iOS top-edge strip: keeps the header's color only while `.header-container` still covers the
+  // top 12 px of the viewport; once its bottom edge rises above 12 px, the strip switches to the
+  // page's background color so it cannot leak below the header's bottom border or into gaps between
+  // items. Observed with a Svelte action on `.header-container` (set up when the header mounts,
+  // disconnected on teardown; no work on every scroll event)
+  const TOP_EDGE_HEIGHT = 12 // matches .top-edge height in px
+  let topEdgeHeaderCovered = true
+  function observeHeaderTopEdge(node: HTMLElement) {
+    if (!ios || typeof IntersectionObserver == 'undefined') return
+    const observer = new IntersectionObserver(
+      entries => {
+        const entry = entries[entries.length - 1]
+        if (entry) topEdgeHeaderCovered = entry.isIntersecting
+      },
+      { rootMargin: `-${TOP_EDGE_HEIGHT}px 0px 0px 0px` },
+    )
+    observer.observe(node)
+    return {
+      destroy() {
+        observer.disconnect()
+        topEdgeHeaderCovered = true
+      },
+    }
+  }
+
   // favicon version to force updates, especially on iOS
   const favicon_version = 1
 </script>
 
 {#if user && processed}
   {#if ios}
-    <!-- the top edge on iOS: a strip in the header's color under the header (see .top-edge in the styles) -->
-    <div class="top-edge" aria-hidden="true"></div>
+    <!-- the top edge on iOS: a strip under the header in the header's color while covered, then the page's background (see .top-edge in the styles) -->
+    <div class="top-edge" class:scrolled={!topEdgeHeaderCovered} class:focused aria-hidden="true"></div>
   {/if}
   <div
     class="items"
@@ -14559,7 +14584,7 @@
         <div class="column-padding" on:mousedown={onColumnPaddingMouseDown}></div>
         {#if column == 0}
           <div class="header" bind:this={headerdiv} on:click={() => textArea(-1).focus()}>
-            <div class="header-container" class:focused={editorFocused}>
+            <div class="header-container" class:focused={editorFocused} use:observeHeaderTopEdge>
               <div class="editor">
                 <Editor
                   id_suffix="mindbox"
@@ -15053,6 +15078,7 @@
 
 <style>
   :global(html) {
+    --page-focused-background: rgb(10, 10, 10);
     font-family: 'Open Sans', sans-serif;
     font-weight: 400;
     /* Safari renders heavier fonts under default subpixel-antialiasing */
@@ -15187,19 +15213,25 @@
   }
   /* the top edge on iOS (the owner's iPhone, iOS 27.2.1, the app run from the Home Screen, 2026-11-17):
      the system blurs the top of the page there, the tops of the header's buttons and picture with it.
-     this strip is the app's answer: fixed along the top edge in the header's color, at the page's own
-     layer (no z-index) and before .items in the document, so the header and every positioned box that
-     follows paint over it and take the taps: it covers nothing. the evidence is the owner's two trials
-     on the phone with an item's switches (the vault's changelog entries of the `mobile_app` run), and
-     they do not agree about a strip painted OVER the header: in one trial the on-top 12 px strip was
-     reported to work, while covering the tops of the buttons and the picture; in the later trial only
-     three forms worked, a strip UNDER the header (this one), a strip with the header's controls raised
-     over it, and a sticky header (which would make the header a stacking context and put its console
-     under the items). the app's row (tests/e2e/top_edge.spec.ts) holds this placement and that the strip
-     covers nothing. it establishes neither WebKit's mechanism (its source was read, never run:
-     LocalFrameView::fixedContainerEdges looks 4 px below the edge and takes a box's own color only above
-     10 px, hence 12 px) nor the result of this app-rendered strip on the phone, which had not been seen
-     there when this was written. the color is the unfocused header's */
+     this strip is the app's answer: fixed along the top edge, at the page's own layer (no z-index) and
+     before .items in the document, so the header and every positioned box that follows paint over it
+     and take the taps: it covers nothing. while .header-container covers the top 12 px the strip holds
+     the unfocused header's color (#171717); once .header-container's bottom edge rises above 12 px
+     (observed via observeHeaderTopEdge with rootMargin -12px), .top-edge.scrolled takes the page's own
+     background color (body's via #sapper when unfocused, .items.focused's --page-focused-background
+     when focused), so no gray band leaks below the header's bottom border (into .status) or through
+     gaps between scrolling items (the owner's report of 2026-12-13). the evidence for the strip itself
+     is the owner's two trials on the phone with an item's switches (the vault's changelog entries of
+     the `mobile_app` run), and they do not agree about a strip painted OVER the header: in one trial
+     the on-top 12 px strip was reported to work, while covering the tops of the buttons and the
+     picture; in the later trial only three forms worked, a strip UNDER the header (this one), a strip
+     with the header's controls raised over it, and a sticky header (which would make the header a
+     stacking context and put its console under the items). the app's row (tests/e2e/top_edge.spec.ts)
+     holds this placement, both color states and that the strip covers nothing. it establishes neither
+     WebKit's mechanism (its source was read, never run: LocalFrameView::fixedContainerEdges looks 4 px
+     below the edge and takes a box's own color only above 10 px, hence 12 px) nor this second state on
+     a phone, which has NOT been seen on a phone yet (whether the phone's top area follows the strip's
+     color change and whether the blur stays away while the strip holds the page's background color) */
   .top-edge {
     position: fixed;
     top: 0;
@@ -15207,6 +15239,12 @@
     width: 100%;
     height: 12px;
     background: #171717; /* matches .header-container unfocused background */
+  }
+  .top-edge.scrolled {
+    background-color: inherit; /* matches body background (static/global.css) via #sapper */
+  }
+  .top-edge.scrolled.focused {
+    background-color: var(--page-focused-background); /* matches .items.focused */
   }
   .header {
     max-width: 100%;
@@ -15371,12 +15409,13 @@
     padding-bottom: 0;
   } */
   .items.focused {
-    background: rgb(10, 10, 10);
+    background: var(--page-focused-background);
     /* border-left: 1px solid #333; */
     /* border-right: 1px solid #333; */
   }
   :global(#sapper) {
     min-height: 100%;
+    background-color: inherit; /* propagates body background from static/global.css to .top-edge.scrolled */
   }
 
   .column {

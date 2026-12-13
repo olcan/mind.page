@@ -1,5 +1,54 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
+import { mkdirSync, writeFileSync } from 'fs'
+import { resolve } from 'path'
 import { loadAnonymous } from './helpers.js'
+
+// pictures of the top-edge states, written only where TOP_EDGE_SHOTS names a directory for them
+const SHOTS = process.env.TOP_EDGE_SHOTS
+const SHOT_PREFIX = process.env.TOP_EDGE_SHOT_PREFIX || ''
+
+// reads the distinct RGB triples of horizontal CSS-pixel bands inside a clipped screenshot
+// (handling deviceScaleFactor > 1 via image.width / clip.width)
+const bandColors = async (
+  page: Page,
+  clip: { x: number; y: number; width: number; height: number },
+  bands: { x0: number; x1: number; y0: number; y1: number }[],
+  saveName?: string,
+) => {
+  const buf = await page.screenshot({ clip })
+  if (SHOTS && saveName) {
+    mkdirSync(SHOTS, { recursive: true })
+    writeFileSync(resolve(SHOTS, `${SHOT_PREFIX}${saveName}.png`), buf)
+  }
+  const png = buf.toString('base64')
+  return page.evaluate(
+    async ([png, clipW, clipH, bands]) => {
+      const image = new Image()
+      image.src = 'data:image/png;base64,' + png
+      await image.decode()
+      const canvas = Object.assign(document.createElement('canvas'), { width: image.width, height: image.height })
+      const ctx = canvas.getContext('2d')!
+      ctx.drawImage(image, 0, 0)
+      const { data, width } = ctx.getImageData(0, 0, image.width, image.height)
+      const sx = image.width / clipW
+      const sy = image.height / clipH
+      return bands.map(({ x0, x1, y0, y1 }) => {
+        const px0 = Math.round(x0 * sx)
+        const px1 = Math.round(x1 * sx)
+        const py0 = Math.round(y0 * sy)
+        const py1 = Math.round(y1 * sy)
+        const seen = new Set<string>()
+        for (let y = py0; y < py1; y++)
+          for (let x = px0; x < px1; x++) {
+            const i = 4 * (y * width + x)
+            seen.add(`rgb(${data[i]}, ${data[i + 1]}, ${data[i + 2]})`)
+          }
+        return Array.from(seen).sort()
+      })
+    },
+    [png, clip.width, clip.height, bands] as const,
+  )
+}
 
 // the top edge on an iPhone (the owner's phone, iOS 27.2.1, the app run from the Home Screen,
 // 2026-11-17): the system blurred the top of the page, the tops of the header's buttons and
@@ -9,16 +58,24 @@ import { loadAnonymous } from './helpers.js'
 // painted over the header was reported to work too, while covering the tops of the buttons and
 // the picture. WHY (WebKit's rule for the edge was read from its source, never run) is not
 // verified, and neither is the app's own form of the first, which had not been on the phone
-// when this row was written: `.top-edge` in index.svelte, a 12 px strip in the header's color,
-// fixed along the top edge, before `.items` in the document and at the page's own layer, on iOS
-// alone. Chromium cannot show the blur. What this row holds is the form that was tried, as far
-// as a desktop lane can tell, and that the strip touches nothing: it is there on iOS and nowhere else;
-// at the top edge, in the header's color; under the header at the middle of the top edge, 4 px
-// down (where WebKit's own test looks), and over the page's plain flow; the header's buttons
-// and picture are hit at their tops as before; a tap on the header's top still focuses the
-// box; the header's console still opens over the items (a sticky header, the other form that
-// worked on the phone, would put it under them); and scrolled into the items the strip is
-// still at the top edge, under an item's own box. Every stack below is read with no loading
+// when this row was written: `.top-edge` in index.svelte, a 12 px strip fixed along the top edge,
+// before `.items` in the document and at the page's own layer, on iOS alone. While `.header-container`
+// covers the top 12 px it takes the unfocused header's color (`#171717`); once `.header-container`'s
+// bottom edge rises above 12 px (observed via `IntersectionObserver` with `rootMargin: '-12px 0px 0px 0px'`),
+// it takes the page's own background color (`.items.focused` when focused, `body` via `#sapper` when
+// unfocused) so no gray band leaks below the header's bottom border or through gaps between items
+// (the owner's report of 2026-12-13; this second state has NOT been seen on a phone). Chromium cannot
+// show the blur. What this row holds is the form that was tried, both color states and that the strip
+// touches nothing: it is there on iOS and nowhere else; at the top edge, in the header's color; under
+// the header at the middle of the top edge, 4 px down (where WebKit's own test looks), and over the
+// page's plain flow; the header's buttons and picture are hit at their tops as before; a tap on the
+// header's top still focuses the box; the header's console still opens over the items (a sticky header,
+// the other form that worked on the phone, would put it under them); scrolled so the header is gone
+// and a gap between two tall items lies under the top edge, the strip takes the page's color and the
+// gap's top 12 px pixels match the page's own; with the header's bottom border inside the top 12 px
+// the strip has already switched; scrolled into an item the strip is still at the top edge under the
+// item's own box; scrolled back to the top it has the header's color again; and when unfocused while
+// scrolled off the header it inherits `body`'s background. Every stack below is read with no loading
 // layer of the app's in it: the row says nothing of the page under that cover
 const IPHONE = {
   viewport: { width: 390, height: 844 },
@@ -73,13 +130,14 @@ test('on iOS a strip in the header\'s color lies under the header at the top edg
     return stack
   }
   const middle = async (selector: string) => (at => at.x + at.width / 2)((await phone.locator(selector).first().boundingBox())!)
+  const hasStrip = (entries: string[]) => entries.some(entry => entry.split('.')[0] == 'div' && entry.split('.').includes('top-edge'))
   const stack = await hit(IPHONE.viewport.width / 2, 4)
   const layer = (name: string) => stack.findIndex(entry => entry.startsWith(name))
   expect([layer('div.header-container'), layer('div.top-edge') > layer('div.header-container'), layer('div.items') > layer('div.top-edge')], `under the header, over the page's flow (${stack.join(' < ')})`).toEqual([0, true, true])
   // it covers nothing: the header's buttons and picture are hit at their tops, the strip under them
   const [create, picture] = [await middle('.header .buttons .create'), await middle('.header img.user')]
   const [on_button, on_picture] = [await hit(create, 6), await hit(picture, 9)]
-  expect([on_button[0], on_button.includes('div.top-edge'), on_picture[0].split('.').slice(0, 2).join('.'), on_picture.includes('div.top-edge')]).toEqual(['div.button.create', true, 'img.user', true])
+  expect([on_button[0], hasStrip(on_button), on_picture[0].split('.').slice(0, 2).join('.'), hasStrip(on_picture)]).toEqual(['div.button.create', true, 'img.user', true])
   // a tap on the header's top, over the strip, is the header's as before: the box takes the focus
   await phone.touchscreen.tap(IPHONE.viewport.width / 2, 4)
   await expect(phone.locator('#textarea-mindbox')).toBeFocused()
@@ -102,19 +160,181 @@ test('on iOS a strip in the header\'s color lies under the header at the top edg
   await phone.locator('.header .console').click()
   await expect(phone.locator('.header .console')).toBeHidden()
 
-  // scrolled into the items: the strip is still at the window's top edge, and an item lies over
-  // it. The first item in the window's width that is tall enough is brought 24 px above the
-  // window's top, and what is hit 4 px down at its middle must be of that item's own box (an
-  // empty stretch of its column is none), with the strip in the stack under it
+  // the page's own background color: `.items.focused` when focused, else `body`
+  const pageInfo = await phone.evaluate(() => {
+    const items = document.querySelector('.items')!
+    const itemsBg = getComputedStyle(items).backgroundColor
+    const bodyBg = getComputedStyle(document.body).backgroundColor
+    const transparent = itemsBg == 'rgba(0, 0, 0, 0)' || itemsBg == 'transparent'
+    return {
+      focused: items.classList.contains('focused'),
+      itemsBg,
+      bodyBg,
+      pageBg: transparent ? bodyBg : itemsBg,
+      stripParent: document.querySelector('.top-edge')?.parentElement?.id || document.querySelector('.top-edge')?.parentElement?.tagName,
+    }
+  })
+  const pageBg = pageInfo.pageBg
+  expect(pageBg, 'page background differs from header color').not.toBe('rgb(23, 23, 23)')
+  expect([pageInfo.focused, pageBg != pageInfo.bodyBg], 'the page starts focused, in a color that is not the body\'s').toEqual([true, true])
+  const settleFrames = () =>
+    phone.evaluate(
+      () => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))),
+    )
+
+  // scrolled so the header is gone and a gap between two tall items lies first below the
+  // top 12 px (the page's own rendered pixels for that gap) and then inside the top 12 px
+  // (over the strip): the strip takes the page's background color so the pixels in the gap
+  // under the top edge equal the page's own, with no gray band leaking through
+  const gapPair = await phone.evaluate(() => {
+    const headerBox = document.querySelector('.header-container')!.getBoundingClientRect()
+    const containers = Array.from(document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden) > .container'))
+      .map(el => ({ el, box: el.getBoundingClientRect() }))
+      .filter(({ box }) => box.width > 100 && box.left >= 0 && box.right <= window.innerWidth)
+    for (let i = 0; i + 1 < containers.length; i++) {
+      const a = containers[i].box
+      const b = containers[i + 1].box
+      if (a.height > 60 && b.height > 60 && b.top - a.bottom >= 6 && a.bottom - headerBox.bottom > 80) {
+        const aId = containers[i].el.getAttribute('data-item-id')
+        const bId = containers[i + 1].el.getAttribute('data-item-id')
+        // place the gap at y = 22..30 first (below the 12 px strip) to read the page's own pixels
+        document.body.scrollBy(0, Math.round(a.bottom) - 22)
+        return { aId, bId, gapHeight: Math.round(b.top - a.bottom) }
+      }
+    }
+    return null
+  })
+  expect(gapPair, 'found a gap between two tall items below the header').not.toBeNull()
+  await settleFrames()
+  const measureGap = () =>
+    phone.evaluate(([aId, bId]) => {
+      const headerBottom = document.querySelector('.header-container')!.getBoundingClientRect().bottom
+      const a = document.querySelector(`.column:not(.hidden) .container[data-item-id="${aId}"]`)!.getBoundingClientRect()
+      const bEl = document.querySelector(`.column:not(.hidden) .container[data-item-id="${bId}"]`)!
+      const b = bEl.getBoundingClientRect()
+      const timeEl = bEl.parentElement?.querySelector('.time')
+      const timeRight = timeEl ? Math.ceil(timeEl.getBoundingClientRect().right) : 0
+      const x0 = Math.max(40, timeRight + 16)
+      const x1 = Math.floor(b.right) - 16
+      const y0 = Math.ceil(a.bottom) + 1
+      const y1 = Math.floor(b.top) - 1
+      const midY = (a.bottom + b.top) / 2
+      const stack = document
+        .elementsFromPoint((x0 + x1) / 2, midY)
+        .map(e => [e.tagName.toLowerCase(), ...Array.from(e.classList).filter(name => !name.startsWith('svelte-'))].join('.'))
+      return {
+        headerBottom: Math.round(headerBottom),
+        prevBottom: Math.round(a.bottom),
+        nextTop: Math.round(b.top),
+        x0,
+        x1,
+        y0,
+        y1,
+        stack,
+      }
+    }, [gapPair!.aId!, gapPair!.bId!] as const)
+
+  const refPos = await measureGap()
+  expect([refPos.y0 >= 14, refPos.y1 > refPos.y0, refPos.x1 - refPos.x0 >= 80], `reference gap lies below 12 px (${JSON.stringify(refPos)})`).toEqual([true, true, true])
+  const [gapRefPixels] = await bandColors(
+    phone,
+    { x: 0, y: 0, width: IPHONE.viewport.width, height: 120 },
+    [{ x0: refPos.x0, x1: refPos.x1, y0: refPos.y0, y1: refPos.y1 }],
+  )
+  expect(gapRefPixels, 'gap pixels below 12 px equal the page background').toEqual([pageBg])
+
+  // now scroll the same gap into the top 12 px (y = 2..10, framed by item A above and item B below)
+  await phone.evaluate(aId => {
+    const a = document.querySelector(`.column:not(.hidden) .container[data-item-id="${aId}"]`)!.getBoundingClientRect()
+    document.body.scrollBy(0, Math.round(a.bottom) - 2)
+  }, gapPair!.aId!)
+  await settleFrames()
+  const gapPos = await measureGap()
+  expect(gapPos.headerBottom, 'header has scrolled completely off screen').toBeLessThan(0)
+  expect([gapPos.y0 >= 0, gapPos.y1 <= 12, gapPos.y1 > gapPos.y0, hasStrip(gapPos.stack)], `gap sits inside the top 12 px over the strip (${JSON.stringify(gapPos)})`).toEqual([true, true, true, true])
+  const [gapTopPixels] = await bandColors(
+    phone,
+    { x: 0, y: 0, width: IPHONE.viewport.width, height: 120 },
+    [{ x0: gapPos.x0, x1: gapPos.x1, y0: gapPos.y0, y1: Math.min(12, gapPos.y1) }],
+    'gap',
+  )
+  const scrolledStrip = await strip()
+  if (SHOTS) {
+    console.log('TOP_EDGE_DIAG', JSON.stringify({ pageInfo, refPos, gapRefPixels, gapPos, scrolledStrip, gapTopPixels }))
+  }
+  expect(gapTopPixels, 'top 12 px in the gap match the page background with no gray band').toEqual([pageBg])
+  expect(scrolledStrip, 'strip keeps its placement and takes the page background once header leaves').toEqual({ ...there, color: pageBg })
+
+  // when the header's bottom border is inside the top 12 px (0 < bottom < 12), the strip has
+  // already switched to the page's color so no gray band leaks below the header's bottom border
+  // into `.status`; once the header's bottom edge returns past 12 px, the strip is gray again
+  await phone.evaluate(() => {
+    const box = document.querySelector('.header-container')!.getBoundingClientRect()
+    document.body.scrollBy(0, Math.round(box.bottom - 6))
+  })
+  await settleFrames()
+  const partialBottom = await phone.evaluate(() => Math.round(document.querySelector('.header-container')!.getBoundingClientRect().bottom))
+  expect(partialBottom, 'header bottom edge sits inside the top 12 px').toBeGreaterThan(0)
+  expect(partialBottom, 'header bottom edge sits inside the top 12 px').toBeLessThan(12)
+  expect((await strip()).color, 'strip switches before header bottom rises above 12 px').toBe(pageBg)
+  await phone.evaluate(() => {
+    const box = document.querySelector('.header-container')!.getBoundingClientRect()
+    document.body.scrollBy(0, Math.round(box.bottom - 16))
+  })
+  await settleFrames()
+  expect((await strip()).color, 'strip returns to header color once header covers top 12 px again').toBe('rgb(23, 23, 23)')
+
+  // scrolled into the items: the strip is still at the window's top edge (now in the page's
+  // color), and an item lies over it. The first item in the window's width that is tall enough
+  // is brought 24 px above the window's top, and what is hit 4 px down at its middle must be
+  // of that item's own box (an empty stretch of its column is none), with the strip in the stack
+  // under it
   const column = await phone.evaluate(() => {
+    const header = document.querySelector('.header') as HTMLElement
+    document.body.scrollTop = header.offsetTop
     const item = Array.from(document.querySelectorAll('.super-container'), item => item.getBoundingClientRect()).find(box => box.height > 60 && box.width > 100 && box.left >= 0 && box.right <= window.innerWidth)!
     document.body.scrollBy(0, item.top + 24)
     return item.left + item.width / 2
   })
+  await settleFrames()
   await expect.poll(async () => !(await rested()), { message: 'scrolled off the header' }).toBe(true)
-  expect(await strip()).toEqual(there)
+  expect(await strip()).toEqual({ ...there, color: pageBg })
   const under = await hit(column, 4)
   const owned = await phone.evaluate(([x, y]) => !!document.elementFromPoint(x, y)?.closest('.super-container'), [column, 4])
-  expect([owned, under.slice(1).includes('div.top-edge')], `an item's own box at ${column}, 4, the strip under it (${under.join(' < ')})`).toEqual([true, true])
+  expect([owned, hasStrip(under.slice(1))], `an item's own box at ${column}, 4, the strip under it (${under.join(' < ')})`).toEqual([true, true])
+
+  // scrolled back to the top: the strip has the header's color again
+  await phone.evaluate(() => {
+    document.body.scrollTop = (document.querySelector('.header') as HTMLElement).offsetTop
+  })
+  await settleFrames()
+  await expect.poll(rested, { message: 'back at the header' }).toBe(true)
+  expect(await strip(), 'back at top: strip has the header color again').toEqual(there)
+  if (SHOTS) await bandColors(phone, { x: 0, y: 0, width: IPHONE.viewport.width, height: 120 }, [], 'top')
+
+  // when the window loses focus while scrolled off the header, `.items` drops `.focused` (exposing
+  // `body`'s background from static/global.css) and `.top-edge.scrolled` inherits `body`'s color too
+  await phone.evaluate(() => {
+    const box = document.querySelector('.header-container')!.getBoundingClientRect()
+    document.body.scrollBy(0, Math.round(box.bottom) + 100)
+  })
+  // the scroll's own event is delivered first (the strip's change shows that it was): a scroll event
+  // that arrives after the focus is taken away would take the focus back (the page's scroll handler)
+  await expect(phone.locator('.top-edge')).toHaveCSS('background-color', pageBg)
+  await phone.evaluate(() => {
+    localStorage.setItem('mindpage_focus_index', String(Date.now() + 60_000))
+    window.dispatchEvent(new Event('storage'))
+  })
+  await settleFrames()
+  const unfocused = await phone.evaluate(() => ({
+    focused: document.querySelector('.items')!.classList.contains('focused'),
+    stripColor: getComputedStyle(document.querySelector('.top-edge')!).backgroundColor,
+    bodyBg: getComputedStyle(document.body).backgroundColor,
+  }))
+  expect(unfocused, 'unfocused scrolled strip inherits body background').toEqual({
+    focused: false,
+    stripColor: pageInfo.bodyBg,
+    bodyBg: pageInfo.bodyBg,
+  })
   await context.close()
 })
