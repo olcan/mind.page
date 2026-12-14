@@ -2612,7 +2612,7 @@ test('unified single sheet of glass at 420x912 spans open docked panel and 1- or
       await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
     }
 
-    // 1. Open voice panel by tapping the toolbar pill (1-floor bar, joint at y = 868)
+    // 1. Open voice panel by tapping the toolbar pill (default: 2-floor bar with lone reset button, y = 824; OLD_BAR_MODE: 1-floor bar, y = 868)
     const pillBox = (await pill.boundingBox())!
     await page.touchscreen.tap(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2)
     await expect(panel).toBeVisible()
@@ -2634,7 +2634,7 @@ test('unified single sheet of glass at 420x912 spans open docked panel and 1- or
         twoFloors: { ...f2.m, sheetClipBottom: f2.g.sheetClipBottom, sheetPaintedBottom: f2.g.sheetPaintedBottom, blurred: f2.g.blurred },
       }))
     } else {
-      const f1 = await assertUnifiedFloor('1-floor', 868)
+      const f1 = await assertUnifiedFloor('2-floor (no guests)', 824)
 
       // Verify sheet top follows both panel growth (Talk) and shrink (Cancel) synchronously
       await panel.getByRole('button', { name: 'Talk', exact: true }).click()

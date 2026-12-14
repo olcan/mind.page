@@ -67,6 +67,7 @@ const TEXT = `${LIST}\n- one\n- two`
 const BAR = '[data-key-buttons="bar"]'
 const ABOVE = '[data-key-buttons="keyboard"]'
 const RELOAD = '[data-key-buttons="reload"]'
+const RESET = '[data-key-buttons="reset"]'
 const NAV_STRIP = '[data-key-buttons="nav-strip"]'
 const NAV_V = '[data-key-buttons="nav-vertical"]'
 const NAV_H = '[data-key-buttons="nav-horizontal"]'
@@ -1805,8 +1806,8 @@ test('navigation arrows light green or dim live, stay in place on desktop with f
       phoneBg.frame.display,
       phoneBg.right.display,
     ],
-    'phone shows full-width unrounded frosted strip with 4 px blur, 9% top edge and 12 px black shadow, and no desktop frame or right piece'
-  ).toEqual([false, `${PHONE.viewport.width}px`, `${LOOK.size + 2 * LOOK.bottom}px`, '0px', '0px', expectedBlur, '1px', expectedBorder, expectedShadowCss, 'none', 'none', 'none'])
+    'phone shows full-width unrounded two-floor frosted strip (reset tab on second floor) with 4 px blur, SVG frame and no right piece'
+  ).toEqual([false, `${PHONE.viewport.width}px`, `${2 * (LOOK.size + 2 * LOOK.bottom)}px`, '0px', '0px', expectedBlur, '0px', expectedBorder, 'none', 'none', 'block', 'none'])
 
   // phone strip rejects a real tap at the midpoint of the 6 px gap between Left and Up even when
   // Chromium touch-adjusts the target onto a neighbouring button: zero keys dispatched and query
@@ -1986,7 +1987,7 @@ test('navigation arrows light green or dim live, stay in place on desktop with f
       const bg = await readBackdrop(phone)
       return [bg.hidden, bg.display, bg.pane.height]
     }, { message: 'phone frosted strip returns with main row', timeout: 3_000 })
-    .toEqual([false, 'block', `${LOOK.size + 2 * LOOK.bottom}px`])
+    .toEqual([false, 'block', `${2 * (LOOK.size + 2 * LOOK.bottom)}px`])
   await context.close()
 })
 
@@ -2276,13 +2277,13 @@ test('guest action buttons stand inline when wide, move to a second row when nar
       const touchGrow = (LOOK.size - SPARKLE[2]) / 2
       const touchLeft = LOOK.reload.left - touchGrow
       const phoneRowH = LOOK.size + 2 * LOOK.bottom
-      expect(phoneGeom, 'phone touch reload is 32 px at 10/6 and second-row guests line up with it at 32 px').toEqual({
-        cls: 'key-buttons-guests floor touch',
+      expect(phoneGeom, 'phone touch reload is 32 px at 10/6 and second-row guests sit past the reset button + spacer at 32 px').toEqual({
+        cls: 'key-buttons-guests floor touch spaced',
         reload: [touchLeft, LOOK.reload.bottom - touchGrow, LOOK.size, LOOK.size],
-        guestsLeft: touchLeft,
+        guestsLeft: touchLeft + LOOK.size + LOOK.group,
         guestsBottom: LOOK.size + 3 * LOOK.bottom,
         btnSizes: Array(6).fill([LOOK.size, LOOK.size]),
-        floorRect: [0, phoneRowH, 2 * touchLeft + 6 * LOOK.size + 5 * LOOK.gap, phoneRowH],
+        floorRect: [0, phoneRowH, 2 * touchLeft + 7 * LOOK.size + 6 * LOOK.gap + (LOOK.group - LOOK.gap), phoneRowH],
       })
       // tap in the 6 px gap between two guest buttons on phone delivers zero press calls and logs
       // one dropped-tap warning where the browser adjusts the click onto a neighboring button;
@@ -2519,7 +2520,7 @@ test('pill registry draws a dynamic-width pill in the full-width strip, follows 
         pillW: 60,
         pillH: 32,
         barLeft: 114,
-        lastChange: { drawn: true, height: 44, fill: 'rgba(17, 17, 17, 0.65)' },
+        lastChange: { drawn: true, height: 88, fill: 'rgba(17, 17, 17, 0.65)' },
       })
 
       // Bare glass tap in the 6 px gap between reload and pill does not fire press; real tap fires press, lights .on, takes no focus
@@ -2538,7 +2539,7 @@ test('pill registry draws a dynamic-width pill in the full-width strip, follows 
       })
       expect(afterTap).toEqual({ presses: 1, hasOn: true, bg: 'rgb(85, 85, 85)', focusedPill: false })
 
-      // Second-floor guests raise reported toolbar height to 88 and clearing returns it to 44
+      // Second-floor guests keep reported toolbar height at 88 (reset button already occupies the second floor)
       await phone.evaluate(() => {
         ;(window as any)._key_buttons_guests = {
           buttons: [
@@ -2555,7 +2556,7 @@ test('pill registry draws a dynamic-width pill in the full-width strip, follows 
         ;(window as any)._key_buttons.guest()
         delete (window as any)._key_buttons_guests
       })
-      expect(await phone.evaluate(() => (window as any).__pill_changes.at(-1))).toMatchObject({ drawn: true, height: 44 })
+      expect(await phone.evaluate(() => (window as any).__pill_changes.at(-1))).toMatchObject({ drawn: true, height: 88 })
 
       // Widths 390 (round 32), 430 (70, labeled), 844 (484, labeled), 320 (hidden, drawn:false)
       await phone.setViewportSize({ width: 390, height: 844 })
@@ -2601,7 +2602,7 @@ test('pill registry draws a dynamic-width pill in the full-width strip, follows 
       await keyboard(phone, 'down')
       await blur(phone)
       await expect(pill).toBeVisible()
-      expect(await phone.evaluate(() => (window as any).__pill_changes.at(-1))).toMatchObject({ drawn: true, height: 44 })
+      expect(await phone.evaluate(() => (window as any).__pill_changes.at(-1))).toMatchObject({ drawn: true, height: 88 })
 
       // Withdrawal hides pill and notifies drawn:false
       await phone.evaluate(() => {
@@ -2748,28 +2749,36 @@ test('seamless lower toolbar at 420x912 draws one outline with inward curve, wid
           }
         })
 
-      // (d) 1 floor, pill off: today's 44 px strip with 1 px top border and hidden SVG frame
+      // (d) 0 guests on phone, pill off: 52 px second-floor tab for the reset button, unified 88 px pane
       const stateD = await readBar()
       expect(stateD).toMatchObject({
         vw: 420,
-        bgCls: 'key-buttons-bg',
-        paneRect: [0, 868, 420, 44],
-        paneBorderTopWidth: '1px',
-        paneClip: 'none',
-        floorDisplay: 'none',
-        frameDisplay: 'none',
-        visibleBorders: [],
-        topBordered: ['key-buttons-bg-pane'],
+        bgCls: 'key-buttons-bg floor',
+        paneRect: [0, 824, 420, 88],
+        paneBorderTopWidth: '0px',
+        paneShadow: 'none',
+        paneClip: 'path("M 0 0 H 40 A 12 12 0 0 1 52 12 V 32 A 12 12 0 0 0 64 44 H 420 V 88 H 0 Z")',
+        floorDisplay: 'block',
+        floorRect: [0, 824, 52, 44],
+        frameDisplay: 'block',
+        visibleBorders: [
+          {
+            cls: 'key-buttons-bg-svg floor',
+            d: 'M 0 36.5 H 40 A 11.5 11.5 0 0 1 51.5 48 V 68 A 12.5 12.5 0 0 0 64 80.5 H 420',
+            strokeWidth: '1',
+          },
+        ],
+        topBordered: [],
       })
 
-      // (c) 1 floor, pill on: tap pill -> no element of the bar has a top border and no outer shadow
+      // (c) 0 guests on phone, pill on: tap pill -> full-width 88 px pane, no top border and no outer shadow
       const pillBox = (await pill.boundingBox())!
       await phone.touchscreen.tap(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2)
       await expect(pill).toHaveAttribute('aria-pressed', 'true')
       const stateC = await readBar()
       expect(stateC).toMatchObject({
-        bgCls: 'key-buttons-bg pill-on',
-        paneRect: [0, 868, 420, 44],
+        bgCls: 'key-buttons-bg floor pill-on',
+        paneRect: [0, 824, 420, 88],
         paneBorderTopWidth: '0px',
         paneShadow: 'none',
         paneClip: 'none',
@@ -2778,7 +2787,7 @@ test('seamless lower toolbar at 420x912 draws one outline with inward curve, wid
         topBordered: [],
       })
 
-      // Return pill to off and hand over 4 guest buttons -> second floor piece of 166 px
+      // Return pill to off and hand over 4 guest buttons -> second floor piece of 216 px (reset + spacer + 4 guests)
       await phone.touchscreen.tap(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2)
       await expect(pill).toHaveAttribute('aria-pressed', 'false')
       await phone.evaluate(() => {
@@ -2812,7 +2821,7 @@ test('seamless lower toolbar at 420x912 draws one outline with inward curve, wid
         })
       )
 
-      // (a) 2 floors, pill off: piece is narrower than window (166 < 420), one unified 88 px pane with inward curve,
+      // (a) 2 floors, pill off: piece is narrower than window (216 < 420), one unified 88 px pane with inward curve,
       //     no top border on first floor under the piece, and tap right of the piece (300, 846) reaches the page
       const stateA = await readBar()
       expect(stateA.floorRect[2], 'second-floor piece is narrower than window while pill is off').toBeLessThan(stateA.vw)
@@ -2822,16 +2831,16 @@ test('seamless lower toolbar at 420x912 draws one outline with inward curve, wid
         paneRect: [0, 824, 420, 88],
         paneBorderTopWidth: '0px',
         paneShadow: 'none',
-        paneClip: 'path("M 0 0 H 154 A 12 12 0 0 1 166 12 V 32 A 12 12 0 0 0 178 44 H 420 V 88 H 0 Z")',
+        paneClip: 'path("M 0 0 H 204 A 12 12 0 0 1 216 12 V 32 A 12 12 0 0 0 228 44 H 420 V 88 H 0 Z")',
         floorDisplay: 'block',
-        floorRect: [0, 824, 166, 44],
+        floorRect: [0, 824, 216, 44],
         floorBorderTopWidth: '0px',
         floorBorderRightWidth: '0px',
         frameDisplay: 'block',
         visibleBorders: [
           {
             cls: 'key-buttons-bg-svg floor',
-            d: 'M 0 36.5 H 154 A 11.5 11.5 0 0 1 165.5 48 V 68 A 12.5 12.5 0 0 0 178 80.5 H 420',
+            d: 'M 0 36.5 H 204 A 11.5 11.5 0 0 1 215.5 48 V 68 A 12.5 12.5 0 0 0 228 80.5 H 420',
             strokeWidth: '1',
           },
         ],
@@ -2873,16 +2882,16 @@ test('seamless lower toolbar at 420x912 draws one outline with inward curve, wid
       await phone.touchscreen.tap(300, 846)
       expect(await phone.evaluate(() => (window as any).__sb_cover_clicks), 'tap right of second-floor buttons is rejected by widened glass while pill is on').toBe(1)
 
-      // Toggling pill back off narrows the piece to 166 px, restores the stepped outline, and opens (300, 846) again
+      // Toggling pill back off narrows the piece to 216 px, restores the stepped outline, and opens (300, 846) again
       await phone.touchscreen.tap(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2)
       await expect(pill).toHaveAttribute('aria-pressed', 'false')
       const stateBackOff = await readBar()
-      expect(stateBackOff.floorRect).toEqual([0, 824, 166, 44])
+      expect(stateBackOff.floorRect).toEqual([0, 824, 216, 44])
       expect(stateBackOff.visibleBorders.length).toBe(1)
       await phone.touchscreen.tap(300, 846)
       expect(await phone.evaluate(() => (window as any).__sb_cover_clicks), 'tap right of second-floor piece reaches page again once pill turns off').toBe(2)
 
-      // Expanding to 6 guest buttons shifts the stepped outline's turn from 166 px to 242 px
+      // Expanding to 6 guest buttons shifts the stepped outline's turn from 216 px to 292 px
       await phone.evaluate(() => {
         ;(window as any)._key_buttons_guests = {
           buttons: ['a', 'b', 'c', 'd', 'e', 'f'].map(n => ({ name: n, title: n, icon: 'M3 8h10', press: () => {} })),
@@ -2890,11 +2899,11 @@ test('seamless lower toolbar at 420x912 draws one outline with inward curve, wid
         ;(window as any)._key_buttons.guest()
       })
       const stateA6 = await readBar()
-      expect(stateA6.floorRect).toEqual([0, 824, 242, 44])
+      expect(stateA6.floorRect).toEqual([0, 824, 292, 44])
       expect(stateA6.visibleBorders).toEqual([
         {
           cls: 'key-buttons-bg-svg floor',
-          d: 'M 0 36.5 H 230 A 11.5 11.5 0 0 1 241.5 48 V 68 A 12.5 12.5 0 0 0 254 80.5 H 420',
+          d: 'M 0 36.5 H 280 A 11.5 11.5 0 0 1 291.5 48 V 68 A 12.5 12.5 0 0 0 304 80.5 H 420',
           strokeWidth: '1',
         },
       ])
@@ -2925,4 +2934,362 @@ test('seamless lower toolbar at 420x912 draws one outline with inward curve, wid
     }
   }
   expect(cleanupRefusals, 'server cleanup deletes every item installed by this row').toBe(0)
+})
+
+test('phone second-row reset button clears the query and scrolls to the top in one tap, and keeps a spacer only where it fits', async ({
+  page,
+  browser,
+}) => {
+  const createdIds: string[] = []
+  let installedKeyButtons = false
+  let cleanupRefusals = 0
+  const resetLabel = '#e2e_reset'
+  await loadAdmin(page)
+  try {
+    if (!(await page.evaluate(() => !!window._item('#key_buttons', true)))) {
+      expect(await install(page, 'key_buttons'), '/_install key_buttons').toBeNull()
+      await waitWritesSettled(page, '#key_buttons')
+      const saved = await page.evaluate(() => window._item('#key_buttons', true)?.saved_id ?? null)
+      expect(saved, '#key_buttons installed by this row has a saved_id').toBeTruthy()
+      createdIds.push(saved!)
+      installedKeyButtons = true
+    }
+    await expect
+      .poll(() => page.evaluate(() => (window as any)._key_buttons?.disposed === false), {
+        message: '#key_buttons live',
+        timeout: 10_000,
+      })
+      .toBe(true)
+
+    // Desktop (keyboard device) never shows the phone clear-and-top button
+    await expect(page.locator(RESET), 'desktop does not show the phone reset button').toBeHidden()
+
+    // Create one tall fixture item so the page is scrollable even when that item alone matches the query
+    const bodyLines = Array.from({ length: 40 }, (_, i) => `- line ${i + 1}`).join('\n')
+    await page.evaluate(
+      ([label, lines]) => void window._create(`${label} a reset fixture\n\n${lines}`),
+      [resetLabel, bodyLines]
+    )
+    await expect
+      .poll(() => page.evaluate(label => window._item(label, true)?.saved_id ?? null, resetLabel), {
+        message: 'reset fixture item saved',
+        timeout: 30_000,
+      })
+      .toBeTruthy()
+    const fixtureId = await page.evaluate(label => window._item(label, true)!.saved_id!, resetLabel)
+    createdIds.push(fixtureId)
+
+    const errors: string[] = []
+    page.on('pageerror', err => void errors.push(`desktop: ${err.message}`))
+
+    const phoneCtx = await browser.newContext(PHONE)
+    const phone = await phoneCtx.newPage()
+    try {
+      await loadAdmin(phone)
+      await expect(phone.locator(BAR)).toBeVisible()
+      const reset = phone.locator(RESET)
+      await expect(reset, 'phone shows the second-row reset button').toBeVisible()
+      phone.on('pageerror', err => void errors.push(`phone: ${err.message}`))
+
+      const LOOK: Look = await phone.evaluate(() => (window._item('#key_buttons', true) as any).eval('KEY_BUTTONS_LOOK'))
+      const touchGrow = (LOOK.size - SPARKLE[2]) / 2
+      const touchLeft = LOOK.reload.left - touchGrow
+
+      // Place, size, round shape, distinct icon from `top`, and hit-testing at centre
+      const btnLook = await phone.evaluate(
+        ([resetSel, barSel]) => {
+          const btn = document.querySelector(resetSel) as HTMLElement
+          const topBtn = document.querySelector(`${barSel} > button[data-key="top"]`) as HTMLElement
+          const box = btn.getBoundingClientRect()
+          const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)
+          return {
+            left: Math.round(box.left),
+            bottom: Math.round(window.innerHeight - box.bottom),
+            width: Math.round(box.width),
+            height: Math.round(box.height),
+            radius: getComputedStyle(btn).borderRadius,
+            hit: hit === btn || btn.contains(hit),
+            labelled: !!btn.getAttribute('aria-label') && !!btn.title,
+            distinctIcon:
+              (btn.querySelector('svg path')?.getAttribute('d') ?? '') !==
+              (topBtn.querySelector('svg path')?.getAttribute('d') ?? ''),
+          }
+        },
+        [RESET, BAR] as const
+      )
+      expect(btnLook, 'reset button sits at second row far left with distinct icon').toEqual({
+        left: touchLeft,
+        bottom: LOOK.size + 3 * LOOK.bottom,
+        width: LOOK.size,
+        height: LOOK.size,
+        radius: '50%',
+        hit: true,
+        labelled: true,
+        distinctIcon: true,
+      })
+
+      // Name the fixture item in the box (unfocused) and scroll well below the header
+      await name(phone, resetLabel)
+      const top = await headerTop(phone)
+      await expect
+        .poll(
+          async () => {
+            await phone.evaluate(y => document.body.scrollTo(0, y), top + 600)
+            await phone.waitForTimeout(150)
+            return scrollTop(phone)
+          },
+          { message: 'phone page scrolled below the header' }
+        )
+        .toBeGreaterThan(top + 300)
+
+      // One tap on the reset button clears the box and scrolls to the top without focusing MindBox
+      const resetBox = (await reset.boundingBox())!
+      await phone.touchscreen.tap(resetBox.x + resetBox.width / 2, resetBox.y + resetBox.height / 2)
+      await expect
+        .poll(() => query(phone), { message: 'reset tap clears the MindBox', timeout: 5_000 })
+        .toBe('')
+      await expect
+        .poll(async () => Math.abs((await scrollTop(phone)) - top) <= 2, {
+          message: 'reset tap scrolls the page to its top',
+          timeout: 5_000,
+        })
+        .toBe(true)
+      await phone.waitForTimeout(300)
+      expect(
+        [
+          await query(phone),
+          Math.abs((await scrollTop(phone)) - top) <= 2,
+          await phone.evaluate(() => document.activeElement?.id === 'textarea-mindbox'),
+        ],
+        'settled state: box empty, page at top, MindBox unfocused'
+      ).toEqual(['', true, false])
+
+      // Focused MindBox with keyboard down: one tap still clears the query (unlike Escape) and scrolls to top
+      await name(phone, resetLabel)
+      await expect
+        .poll(
+          async () => {
+            await phone.evaluate(y => document.body.scrollTo(0, y), top + 600)
+            await phone.waitForTimeout(150)
+            return scrollTop(phone)
+          },
+          { message: 'phone page scrolled below the header before focused-box reset tap' }
+        )
+        .toBeGreaterThan(top + 300)
+      await phone.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
+      await expect(phone.locator('#textarea-mindbox'), 'MindBox focused with keyboard down').toBeFocused()
+      await expect(reset, 'reset button stays visible with MindBox focused and keyboard down').toBeVisible()
+      const resetBoxFocused = (await reset.boundingBox())!
+      await phone.touchscreen.tap(resetBoxFocused.x + resetBoxFocused.width / 2, resetBoxFocused.y + resetBoxFocused.height / 2)
+      await expect
+        .poll(() => query(phone), { message: 'focused-box reset tap clears the MindBox', timeout: 5_000 })
+        .toBe('')
+      await expect
+        .poll(async () => Math.abs((await scrollTop(phone)) - top) <= 2, {
+          message: 'focused-box reset tap scrolls the page to its top',
+          timeout: 5_000,
+        })
+        .toBe(true)
+      await phone.waitForTimeout(600)
+      expect(
+        [
+          await query(phone),
+          await phone.evaluate(() => (window as any)._mindboxApplied ?? ''),
+          Math.abs((await scrollTop(phone)) - top) <= 2,
+        ],
+        'settled focused-box state: query and applied search empty, page at top'
+      ).toEqual(['', '', true])
+      await blur(phone)
+
+      // Open item editor with a save of older text B held and a newer draft C (keyboard dismissed so
+      // the toolbar shows): one tap on reset clears the query and scrolls to the top while keeping
+      // the item editor open with draft C intact and showing no discard prompt
+      const editId = await phone.evaluate(label => window._item(label, true)!.id, resetLabel)
+      const editOrig = await phone.evaluate(label => window._item(label, true)!.text, resetLabel)
+      const editTextB = `${editOrig} B`
+      const editTextC = `${editTextB} C`
+      const editTextarea = phone.locator(`#textarea-${editId}`)
+      const editSaves = () =>
+        phone.evaluate(
+          id =>
+            ((it: any) => ({
+              editing: !!it.editing,
+              text: it.text,
+              saved: it.savedText,
+              saving: !!it.saving,
+              out: (it.unackedWrites ?? []).map((w: any) => w.text),
+            }))(((window as any).__items as any[]).find(it => it.id == id)),
+          editId
+        )
+      let releaseEdit = () => {}
+      const editGate = new Promise<void>(resolve => (releaseEdit = resolve))
+      await phone.route(WRITES, async route => {
+        if (route.request().method() == 'POST') await editGate
+        await route.continue()
+      })
+      try {
+        await name(phone, resetLabel)
+        await phone.keyboard.press('Enter')
+        await expect(editTextarea, 'item editor opens and takes focus').toBeFocused()
+        await phone.evaluate(id => {
+          const ta = document.getElementById('textarea-' + id) as HTMLTextAreaElement
+          ta.setSelectionRange(ta.value.length, ta.value.length)
+        }, editId)
+        await phone.keyboard.type(' B')
+        await phone.keyboard.press('Control+s')
+        await expect
+          .poll(editSaves, { message: 'save of B is in flight and held at the network', timeout: 10_000 })
+          .toEqual({ editing: true, text: editTextB, saved: editOrig, saving: true, out: [editTextB] })
+        await phone.evaluate(id => {
+          const ta = document.getElementById('textarea-' + id) as HTMLTextAreaElement
+          ta.setSelectionRange(ta.value.length, ta.value.length)
+        }, editId)
+        await phone.keyboard.type(' C')
+        await expect(editTextarea, 'editor holds newer draft C while save of B is still in flight').toHaveValue(editTextC)
+        await blur(phone)
+        await expect(reset, 'reset button visible with editor open and keyboard dismissed').toBeVisible()
+        await expect
+          .poll(
+            async () => {
+              await phone.evaluate(y => document.body.scrollTo(0, y), top + 600)
+              await phone.waitForTimeout(150)
+              return scrollTop(phone)
+            },
+            { message: 'phone page scrolled below the header with open item editor' }
+          )
+          .toBeGreaterThan(top + 300)
+        const resetBoxEdit = (await reset.boundingBox())!
+        await phone.touchscreen.tap(resetBoxEdit.x + resetBoxEdit.width / 2, resetBoxEdit.y + resetBoxEdit.height / 2)
+        await expect
+          .poll(() => query(phone), { message: 'reset tap with open editor clears the MindBox', timeout: 5_000 })
+          .toBe('')
+        await expect
+          .poll(async () => Math.abs((await scrollTop(phone)) - top) <= 2, {
+            message: 'reset tap with open editor scrolls the page to its top',
+            timeout: 5_000,
+          })
+          .toBe(true)
+        await phone.waitForTimeout(300)
+        expect(
+          [
+            await query(phone),
+            await phone.evaluate(() => (window as any)._mindboxApplied ?? ''),
+            Math.abs((await scrollTop(phone)) - top) <= 2,
+            await phone.evaluate(id => (window._item(id, true) as any).editing, editId),
+          ],
+          'settled open-editor state: box empty, applied search empty, page at top, editor still open'
+        ).toEqual(['', '', true, true])
+        await expect(editTextarea, 'newer draft C stays intact in the open editor').toHaveValue(editTextC)
+        await expect(phone.locator('.modal'), 'no discard prompt shown by reset tap').toBeHidden()
+      } finally {
+        releaseEdit()
+        await phone.unroute(WRITES)
+      }
+      await expect
+        .poll(editSaves, { message: 'held save of B finishes cleanly after release', timeout: 30_000 })
+        .toEqual({ editing: true, text: editTextB, saved: editTextB, saving: false, out: [] })
+      await phone.locator(`[data-item-id="${editId}"] .edit-menu .button.cancel`).click()
+      const discardModal = phone.locator('.modal')
+      await expect(discardModal, 'closing draft C asks before discarding').toContainText('Discard unsaved changes to')
+      await discardModal.locator('.button.confirm').click()
+      await expect(discardModal).toBeHidden()
+      await expect
+        .poll(() => phone.evaluate(id => (window._item(id, true) as any).editing, editId), { timeout: 5_000 })
+        .toBe(false)
+
+      // Spacer rule on the phone second row: 8 split guests need 380 px with spacer and 368 px without
+      const GUESTS = '[data-key-buttons="guests"]'
+      await phone.evaluate(() => {
+        const mk = (name: string, fixed = false) => ({
+          name,
+          title: name,
+          icon: 'M3 8h10',
+          ...(fixed ? { fixed: true } : {}),
+          press: () => {},
+        })
+        ;(window as any)._key_buttons_guests = {
+          buttons: [
+            mk('bell'),
+            mk('history'),
+            mk('agent'),
+            mk('done'),
+            mk('snooze'),
+            mk('cancel'),
+            mk('up', true),
+            mk('down', true),
+          ],
+        }
+        ;(window as any)._key_buttons.guest()
+      })
+      const readGap = () =>
+        phone.evaluate(
+          ([resetSel, guestsSel]) => {
+            const r = document.querySelector(resetSel)!.getBoundingClientRect()
+            const g = document.querySelector(guestsSel) as HTMLElement
+            const gr = g.getBoundingClientRect()
+            return {
+              cls: g.className,
+              gap: Math.round(gr.left - r.right),
+              visibleGuests: [...g.children].filter(c => !(c as HTMLElement).hidden).length,
+            }
+          },
+          [RESET, GUESTS] as const
+        )
+      // At 390 px: 380 <= 390 -> group spacer (18 px) shown
+      await expect.poll(readGap, { message: '390 px keeps 18 px spacer after reset', timeout: 3_000 }).toEqual({
+        cls: 'key-buttons-guests floor touch spaced',
+        gap: LOOK.group,
+        visibleGuests: 8,
+      })
+      // At 375 px: 368 <= 375 < 380 -> spacer dropped to 6 px while all 8 guests stay visible
+      await phone.setViewportSize({ width: 375, height: 844 })
+      await expect.poll(readGap, { message: '375 px drops spacer to 6 px while keeping all 8 guests', timeout: 3_000 }).toEqual({
+        cls: 'key-buttons-guests floor touch beside',
+        gap: LOOK.gap,
+        visibleGuests: 8,
+      })
+      await phone.setViewportSize(PHONE.viewport)
+      await phone.evaluate(() => {
+        ;(window as any)._key_buttons_guests = { buttons: [] }
+        ;(window as any)._key_buttons.guest()
+        delete (window as any)._key_buttons_guests
+      })
+      await expect(phone.locator(GUESTS)).toBeHidden()
+      await expect(reset).toBeVisible()
+
+      // On-screen keyboard up hides the reset button; closing the keyboard restores it
+      await phone.locator('.header .backdrop').first().click()
+      await expect(phone.locator('#textarea-mindbox')).toBeFocused()
+      await keyboard(phone, 'up')
+      await expect(reset, 'keyboard up hides reset button').toBeHidden()
+      await keyboard(phone, 'down')
+      await blur(phone)
+      await expect(reset, 'keyboard down restores reset button').toBeVisible()
+    } finally {
+      await phoneCtx.close()
+    }
+    expect(errors).toEqual([])
+  } finally {
+    await page
+      .evaluate(
+        ([label, disposeKeyButtons]) => {
+          delete (window as any)._key_buttons_guests
+          window._item(label, true)?.delete(false)
+          if (disposeKeyButtons) {
+            ;(window as any)._key_buttons?.dispose?.()
+            window._item('#key_buttons', true)?.delete(false)
+          }
+        },
+        [resetLabel, installedKeyButtons] as const
+      )
+      .catch(() => {})
+    for (const id of createdIds) {
+      try {
+        await firestore().collection('items').doc(id).delete()
+      } catch {
+        cleanupRefusals++
+      }
+    }
+  }
+  expect(cleanupRefusals, 'server cleanup deletes every item created by this row').toBe(0)
 })

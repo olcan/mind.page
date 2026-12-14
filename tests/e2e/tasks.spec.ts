@@ -8121,12 +8121,13 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
     const phoneLayout = await page.evaluate(() => {
       const g = document.querySelector('.key-buttons-guests') as HTMLElement
       const r = document.querySelector('[data-key-buttons="reload"]')!.getBoundingClientRect()
+      const reset = document.querySelector('[data-key-buttons="reset"]')!.getBoundingClientRect()
       const gr = g.getBoundingClientRect()
       const floor = document.querySelector('.key-buttons-bg > .key-buttons-bg-floor') as HTMLElement
       const fr = floor.getBoundingClientRect()
       return {
         cls: g.className,
-        linedUp: Math.round(gr.left) === Math.round(r.left) && Math.round(gr.left) === 10,
+        linedUp: Math.round(reset.left) === Math.round(r.left) && Math.round(reset.left) === 10 && Math.round(gr.left) === 60,
         bottom: Math.round(window.innerHeight - gr.bottom),
         btnSizes: [...g.children].map(b => [Math.round(b.getBoundingClientRect().width), Math.round(b.getBoundingClientRect().height)]),
         floorShown: getComputedStyle(floor).display != 'none',
@@ -8134,8 +8135,8 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
         floorHeight: Math.round(fr.height),
       }
     })
-    expect(phoneLayout, 'phone second row lines up with 32 px reload button at left 10, bottom 50, with 32 px buttons and glass floor').toEqual({
-      cls: 'key-buttons-guests floor touch',
+    expect(phoneLayout, 'phone second row lines reset up with 32 px reload at left 10 and places guests at left 60 (past 18 px spacer), bottom 50, with 32 px buttons and glass floor').toEqual({
+      cls: 'key-buttons-guests floor touch spaced',
       linedUp: true,
       bottom: 50,
       btnSizes: Array(8).fill([32, 32]),
@@ -8166,8 +8167,8 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
     const phoneP1 = await phoneBoxes()
     expect(
       [phoneP1.visual, phoneP1.gaps, phoneP1.up.left, phoneP1.floorWidth],
-      'phone second row places up/down first at left 10 with 18 px group gap and 330 px floor',
-    ).toEqual([['up', 'down', 'history', 'agent', 'done', 'snooze', 'cancel', 'dnd'], [6, 18, 6, 6, 6, 6, 6], 10, 330])
+      'phone second row places up/down at left 60 (after reset + 18 px spacer) with 18 px group gap and 380 px floor',
+    ).toEqual([['up', 'down', 'history', 'agent', 'done', 'snooze', 'cancel', 'dnd'], [6, 18, 6, 6, 6, 6, 6], 60, 380])
     const lastMain = (await rowsNow()).filter((n): n is string => !!n).slice(-1)[0]!
     await userSet(page, lastMain)
     await expect.poll(() => phoneBoxes().then(b => b.visual.length), { timeout: 5_000 }).toBeGreaterThanOrEqual(6)
@@ -8176,7 +8177,7 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
     await page.locator('.key-buttons-guests > button[data-guest="down"]').tap({ timeout: 5_000 })
     await expect.poll(() => phoneBoxes().then(b => b.visual.includes('owner')), { message: 'tap on down steps from last main row to first delegated row', timeout: 5_000 }).toBe(true)
     const phoneDel = await phoneBoxes()
-    const expectedDelFloor = 20 + phoneDel.visual.length * 32 + (phoneDel.visual.length - 1) * 6 + 12
+    const expectedDelFloor = 20 + (phoneDel.visual.length + 1) * 32 + phoneDel.visual.length * 6 + 12 + 12
     expect(phoneDel.visual.length, 'delegated row has fewer buttons than main row').toBeLessThan(phoneMain.visual.length)
     expect(
       [phoneDel.visual.slice(0, 2), phoneDel.gaps.slice(0, 2), phoneDel.up, phoneDel.down, phoneDel.floorWidth],
@@ -8300,9 +8301,9 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
         await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
         await page.screenshot({ path: resolve(shotsDir, 'dnd3_phone_max.png') })
       }
-      // With voice enabled (11 buttons = 444 px): voice carries optional: true before dnd, so at 410 px
-      // voice alone drops (keeping dnd, 406 px), and at 390 px / 375 px both voice and dnd drop, keeping
-      // the exact 9 released buttons and 368 px width inside the viewport
+      // With voice enabled (11 buttons): optional voice and dnd drop before reset, so at 410 px both
+      // drop leaving reset + the 9 required guests unspaced (406 px), and at 390 px / 375 px reset
+      // also steps aside, keeping the exact 9 released buttons and 368 px width inside the viewport
       await page.evaluate(() => {
         ;(window as any)._voice = () => new Promise(() => {})
       })
@@ -8336,11 +8337,11 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
           })
         await page.setViewportSize({ width: 410, height: 844 })
         await expect
-          .poll(phoneMaxState, { message: 'at 410 px with voice enabled, drops voice before dnd (10 buttons, 406 px)', timeout: 10_000 })
+          .poll(phoneMaxState, { message: 'at 410 px with voice enabled, drops optional voice and dnd before reset (reset + 9 required guests unspaced, 406 px)', timeout: 10_000 })
           .toEqual({
             total: 11,
-            visNames: ['up', 'down', 'bell', 'history', 'agent', 'done', 'snooze', 'cancel', 'dnd', 'window'],
-            hidNames: ['voice'],
+            visNames: ['up', 'down', 'bell', 'history', 'agent', 'done', 'snooze', 'cancel', 'window'],
+            hidNames: ['voice', 'dnd'],
             all32: true,
             inside: true,
             nonOverlap: true,
@@ -8351,14 +8352,14 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
         await page.evaluate(() => void delete (window as any)._voice)
         await page.setViewportSize({ width: 375, height: 812 })
       }
-      // With no row selected on 375 px phone, strip holds up, down, dnd, window (178 px) and dnd is visible again
+      // With no row selected on 375 px phone, strip holds reset + spacer + up, down, dnd, window (228 px) and dnd is visible again
       await userSet(page, '')
       await expect
         .poll(() => phoneMaxState().then(s => (s ? [s.visNames, s.hidNames, s.inside, s.floorWidth] : null)), {
           message: 'with no row selected on 375 px phone, dnd button returns beside global up/down',
           timeout: 10_000,
         })
-        .toEqual([['up', 'down', 'dnd', 'window'], [], true, 178])
+        .toEqual([['up', 'down', 'dnd', 'window'], [], true, 228])
     } finally {
       await peerPage.close()
     }
