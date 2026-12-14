@@ -110,15 +110,17 @@ export type HiddenPersistenceDeps = {
     wrapper: HiddenWrapper,
     mergeAdopted: (pending: HiddenWrapper, found: HiddenWrapper) => undefined
   ) => undefined
-  // MERGE ONLY: merges the found document's state under the pending wrapper's changes, in place
-  // (production: _.defaultsDeep(pending.item, found.item)). rebasing the wrapper first and
-  // publishing the result to the owner are the CONTROLLER's job (see mergeAdopted): keeping merge
-  // mechanics here and ownership there is what lets every registration path share one contract
-  // EXACTLY `undefined`, not `void`: TypeScript accepts an async function where `() => void` is
-  // expected, and this merge is consumed SYNCHRONOUSLY inside the commit turn — a promise-returning
-  // adopt would type-check and silently merge after the registration that depended on it.
-  // production's `_.defaultsDeep` returns its object, so the wiring must discard it explicitly
-  adopt: (pending: HiddenWrapper, found: HiddenWrapper) => undefined
+  // reads the normalized owner state last accepted or published for `name`, or undefined when
+  // untracked: `save()` derives its 3-way deletion base (`mergeBase`) and non-JSON rollback
+  // baseline from what the owner actually saw rather than from a stale or post-delivery index.
+  // optional: harnesses without owner-baseline tracking fall back to the applied index
+  knownOwner?: (name: string) => unknown
+  // records the owner state accepted by `save()` (before any build runs) and brings owner in step
+  // on writable saves when foreign keys or JSON normalization differ from live memory. optional
+  noteOwner?: (name: string, state: unknown, readOnly?: boolean, normalized?: boolean) => void
+  // the released two-way merge for pairs with a list (or other non-plain object) on either side:
+  // passed from the route (`_.defaultsDeep`) so this module never imports lodash statically
+  fillDefaults: (target: any, found: any) => void
   // THE COORDINATOR'S GLOBAL GATE: 'writable' means no delivery is open, ready or running
   // anywhere and no unhealed block is retained. every refuse-and-requeue decision reads this —
   // never a per-name predicate (see the design's v1 gate)
@@ -135,10 +137,11 @@ export type HiddenPersistenceDeps = {
   whenWritable: () => { promise: Promise<void>; cancel(): void }
   // publishes an EXACT state to whatever owns a name (the owner item's in-memory global_store),
   // as a clone, never an alias. the owner saves fresh full-state snapshots, so a merge it never
-  // sees is erased on its next save — this is how it sees one
-  // `undefined`, not `void`, for the same reason as `adopt`: publication is part of the atomic
-  // commit turn, and an async implementation would type-check while publishing after it
-  syncOwner: (name: string, state: any) => undefined
+  // sees is erased on its next save — this is how it sees one. `force` is true on a pre-acceptance
+  // rejection rollback, where the owner holds a rejected value even though `state` equals the last
+  // known good owner state. `undefined`, not `void`: publication is synchronous inside the commit
+  // turn, and an async implementation must not type-check
+  syncOwner: (name: string, state: any, force?: boolean) => undefined
   // synchronizes whatever owns a name's state (the owner item's in-memory global_store) with the
   // record that now holds it. called once when a generation SETTLES, ON THE NAME'S CHAIN: while a
   // name owes a change, deliveries deliberately do not touch the owner (they would roll it back
@@ -189,8 +192,86 @@ export type HiddenPersistenceDeps = {
 // a legal own `__proto__` key survives as a data property (JSON.parse never invokes the setter).
 // throws on state JSON cannot serialize (BigInt, a throwing toJSON) — save() normalizes FIRST and
 // routes that through notifyFailure before anything is mutated
-function cloneState<T>(value: T): T {
+export function normalizeStoreState<T>(value: T): T {
   return JSON.parse(JSON.stringify({ item: value })).item
+}
+
+const cloneState = normalizeStoreState
+
+const own = (obj: Record<string, any>, key: string) => Object.prototype.hasOwnProperty.call(obj, key)
+
+export const isPlainObject = (v: unknown): v is Record<string, any> => {
+  if (!v || typeof v != 'object' || Array.isArray(v)) return false
+  const proto = Object.getPrototypeOf(v)
+  return proto === Object.prototype || proto === null
+}
+
+function setOwn(obj: Record<string, any>, key: string, value: any) {
+  if (key === '__proto__')
+    Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true })
+  else obj[key] = value
+}
+
+function safeClone<T>(value: T): T | undefined {
+  if (value === undefined) return undefined
+  try {
+    return cloneState(value)
+  } catch {
+    return undefined
+  }
+}
+
+// 3-way adoption merge over the keys of plain objects; a pair with a list on either side is merged
+// by the released function (`fillDefaults`), by position, with no base.
+// - for plain objects on both sides, keys present in both recurse three ways with `base[k]`
+// - for any other pair of JS objects (a list on at least one side), delegate to `fillDefaults`
+// - a scalar or null on either side leaves `target[k]` as it is
+// - a key of `found` absent from `target` is copied ONLY when `base` lacked it too: a key present
+//   in `base` was explicitly deleted locally and stays deleted
+export function mergeUnseen(
+  target: any,
+  found: any,
+  base: any,
+  fillDefaults: (target: any, found: any) => void
+): undefined {
+  if (!isPlainObject(target) || !isPlainObject(found)) return undefined
+  const baseObj = isPlainObject(base) ? base : undefined
+  for (const k of Object.keys(found)) {
+    const fVal = found[k]
+    if (fVal === undefined) continue
+    if (own(target, k)) {
+      const tVal = target[k]
+      if (isPlainObject(tVal) && isPlainObject(fVal)) {
+        mergeUnseen(tVal, fVal, baseObj && own(baseObj, k) ? baseObj[k] : undefined, fillDefaults)
+      } else if (tVal && typeof tVal == 'object' && fVal && typeof fVal == 'object') {
+        fillDefaults(tVal, fVal)
+      }
+      continue
+    }
+    if (baseObj && own(baseObj, k)) continue // explicitly deleted against known base
+    setOwn(target, k, cloneState(fVal))
+  }
+  return undefined
+}
+
+// accumulates the union of known keys across superseding saves still awaiting issue, so a field
+// deleted by save 1 stays remembered as deleted after save 2 supersedes it (and a field added by
+// save 1 then deleted by save 2 is also remembered). both inputs are immutable snapshots that are
+// only read by mergeUnseen, so build one fresh shallow object per merged level and share every
+// unmodified subtree (0 JSON round-trips). when one side holds a plain object and the other a
+// non-plain value at key `k`, keep the plain object so both removal of `k` and keys inside it match
+export function unionMergeBase(a: any, b: any): any {
+  if (a === b) return a
+  if (!isPlainObject(a)) return isPlainObject(b) ? b : a !== undefined ? a : b
+  if (!isPlainObject(b)) return a
+  const out: Record<string, any> = {}
+  for (const k of Object.keys(a)) setOwn(out, k, a[k])
+  for (const k of Object.keys(b)) {
+    if (!own(out, k)) setOwn(out, k, b[k])
+    else if (isPlainObject(out[k]) && isPlainObject(b[k])) setOwn(out, k, unionMergeBase(out[k], b[k]))
+    else if (isPlainObject(b[k])) setOwn(out, k, b[k])
+  }
+  return out
 }
 
 // a document snapshot of the wrapper's current state (name + item only)
@@ -217,7 +298,7 @@ const isCancellation = (e: any) => e?.cancelled === true || String(e?.message ??
 export function overlayForeignKeys(target: any, source: any, keys: string[]): boolean {
   let changed = false
   for (const key of keys) {
-    if (source && key in source) {
+    if (source && typeof source == 'object' && key in source) {
       const value = source[key]
       if (!(key in target) || JSON.stringify(target[key]) !== JSON.stringify(value)) {
         target[key] = value === undefined ? undefined : JSON.parse(JSON.stringify(value))
@@ -264,6 +345,10 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
   type Owed = {
     generation: number
     localIntent: any
+    // normalized key-structure the owner knew before this owed chain's edits (accumulated across
+    // superseding saves via unionMergeBase); drives 3-way mergeUnseen so explicit deletions stay
+    // deleted while genuinely unseen remote keys are still adopted
+    mergeBase?: any
     phase: Phase
     reportedStop?: boolean
     reportedBlocked?: boolean
@@ -292,13 +377,13 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
   // adopts `found` under `pending`: REBASES the projection from a clone of the immutable local
   // intent when this name owes one, merges the found state underneath, and publishes the exact
   // result to the owner. rebasing here — at selection time, not at the next write attempt — is
-  // what makes an invalidate-then-readopt discard the stale merge: defaultsDeep never overwrites a
+  // what makes an invalidate-then-readopt discard the stale merge: mergeUnseen never overwrites a
   // filled-in key, so merging into an old projection would keep the replaced document's values
   function mergeAdopted(pending: HiddenWrapper, found: HiddenWrapper): undefined {
     const op = owed.get(pending.name)
     if (op) pending.item = cloneState(op.localIntent)
-    deps.adopt(pending, found)
-    // the found document's FOREIGN keys win (adopt only defaults the missing ones)
+    mergeUnseen(pending.item, found.item, op?.mergeBase, deps.fillDefaults)
+    // the found document's FOREIGN keys win (mergeUnseen only fills unseen non-foreign keys)
     overlayForeignKeys(pending.item, found.item, deps.foreignKeys?.(pending.name) ?? [])
     deps.syncOwner(pending.name, cloneState(pending.item)) // a CLONE: no adapter may alias the projection
     return undefined
@@ -686,12 +771,10 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
     // that has only been received is about to be applied, and writing our state into that object
     // would make its own application carry our change instead of what arrived
     const merged = { ...holder, item: { ...(holder.item ?? {}) } }
-    // deps.adopt DIRECTLY, not mergeAdopted: the merge must land in `state` itself (adopt mutates
-    // its first argument's item in place), because the payload below is built from `state`.
-    // mergeAdopted's rebase would swap in a fresh object and the merge would be discarded with the
-    // temp wrapper. the rebase is moot here anyway — `state` IS a fresh clone of the baseline —
-    // and the owner publication follows explicitly
-    deps.adopt({ ...merged, item: state }, merged) // may hold fields the owner never saw
+    // 3-way merge into `state` directly (not mergeAdopted, whose rebase would discard into a temp
+    // wrapper): adopts genuinely unseen keys from the holder without restoring plain-object keys
+    // deleted from `mergeBase`, while delegating pairs with a list to `fillDefaults` by position
+    mergeUnseen(state, merged.item, current()!.mergeBase, deps.fillDefaults) // may hold fields the owner never saw
     // the foreign keys are the holder's (the applied state, or what this name last accepted
     // for it under the same rule), whatever the caller's copy says (see deps.foreignKeys)
     overlayForeignKeys(state, merged.item, deps.foreignKeys?.(name) ?? [])
@@ -768,7 +851,7 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
         // attempt must not issue its already-encrypted old payload against the newer selection
         const projection = wrapper.item
         const stamp = targetFrontier(adoptId) // what we believe the target is, before we build for it
-        const data = await deps.encryptState(payload(wrapper)) // merged state (see deps.adopt)
+        const data = await deps.encryptState(payload(wrapper)) // merged state (see mergeUnseen)
         if (!current()) return true
         if (!gateWritable()) return false // refuse, do not await (see the ordinary path)
         // a NEWER selection (pointer moved or projection rebased): refuse and clear NOTHING — the
@@ -1022,14 +1105,19 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
           // rejection, and never let the replacement error escape save() (round 40)
           const op = owed.get(name)
           let baseline: any = {}
-          if (op) baseline = cloneState(op.localIntent)
-          else
-            try {
-              baseline = cloneState(deps.index().byName.get(name)?.item ?? {})
-            } catch {
-              baseline = {}
+          if (op) {
+            baseline = cloneState(op.localIntent)
+            const holder = deps.index().byName.get(name)
+            if (holder) overlayForeignKeys(baseline, holder.item, deps.foreignKeys?.(name) ?? [])
+          } else {
+            const known = deps.knownOwner?.(name)
+            if (known !== undefined) {
+              baseline = safeClone(known) ?? {}
+            } else {
+              baseline = safeClone(deps.index().byName.get(name)?.item ?? {}) ?? {}
             }
-          deps.syncOwner(name, baseline)
+          }
+          deps.syncOwner(name, baseline, true)
           deps.notifyFailure(name, e)
           return false
         }
@@ -1046,6 +1134,9 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
       // for an object no longer in the live index
       const claimed = index.byName.get(name)
       let holder = claimed && index.byId.get(claimed.id) === claimed && claimed.name == name ? claimed : undefined
+      // capture the owner's prior remembered baseline BEFORE advancing `knownOwner`. only a
+      // tracked `knownOwner` proves what the owner actually saw (read-only immutable snapshot)
+      const priorKnown = !readOnly ? deps.knownOwner?.(name) : undefined
       if (holder) {
         // the caller's snapshot never carries the FOREIGN keys of a name that already has a holder:
         // what the holder has (an applied delivery, or the last accepted state under this same
@@ -1068,8 +1159,21 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
         index.byName.set(name, holder)
       }
       holder.item = item
-      if (readOnly) return true // the index is updated; nothing is persisted
+      if (readOnly) {
+        deps.noteOwner?.(name, item, true)
+        return true // the index is updated; nothing is persisted
+      }
       const op = owed.get(name)
+      // union only across generations still awaiting issue: superseding an already-issued write
+      // starts afresh from `priorKnown` so keys deleted in that issued write and re-added remotely
+      // after it are not dropped by the superseding build
+      const mergeBase =
+        op && op.phase != 'issued'
+          ? unionMergeBase(op.mergeBase, priorKnown !== undefined ? priorKnown : op.localIntent)
+          : priorKnown
+      // record what this tab accepted (immutable JSON-normalized `intent` + foreign keys);
+      // `noteOwner` also brings owner memory in step if foreign keys or JS normalization differed
+      deps.noteOwner?.(name, intent, false, true)
       if (op) {
         // the outgoing generation's echo waiter dies WITH it: nothing will ever read its outcome
         // again (every reader checks currentOwed), and on a fixed page the echo it waits for may
@@ -1078,6 +1182,7 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
         op.cancelEcho?.()
         // CLONE: the baseline must stay immutable under later caller mutations and adoption merges
         op.localIntent = intent // supersede: this is what the name owes now
+        op.mergeBase = mergeBase
         op.generation = ++generationSeq
         op.reportedStop = false // a new generation reports its own outcome (see Owed)
         op.reportedBlocked = false
@@ -1093,7 +1198,7 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
         // to take — and report — its own generation's stopped outcome
         if (!stopped && op.phase == 'queued') return true
         op.phase = 'queued'
-      } else owed.set(name, { generation: ++generationSeq, localIntent: intent, phase: 'queued' })
+      } else owed.set(name, { generation: ++generationSeq, localIntent: intent, mergeBase, phase: 'queued' })
       // STOPPED: the intent is RETAINED (owes() stays true, and a reload recovers it) but nothing
       // is scheduled. enqueueing would take a chain turn and persistOwed would await
       // acquireSecret() — prompting for a phrase, no less — before attemptWrite finally noticed

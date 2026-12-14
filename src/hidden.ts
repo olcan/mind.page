@@ -150,7 +150,7 @@ export function registerHidden(
 // name), a re-registration under the minimum-id rule, and a removal. Without this, a same-id
 // same-name replacement can fully apply before an adopting write retries, and the retry settles a
 // merge computed against state that no longer exists — silently keeping the OLD values, because
-// defaultsDeep will not overwrite keys the first merge already filled in.
+// mergeUnseen will not overwrite keys the first merge already filled in.
 //
 // The adopter is NOT `byId.get(id)`: an adoption target is absent from byId until finalization
 // (see registerHidden's 'adopted' branch), so it can only be found by scanning for the pointer.

@@ -1066,6 +1066,10 @@
     // always dispatched as a task with configurable delay (default 0)
     // redirects to save_local_store() for anonymous user
     save_global_store({ delay = 0, invalidate_elem_cache = true, force_render = true, render_delay = 1000 } = {}) {
+      if (!anonymous && initialized) {
+        const __item = item(this.id)
+        if (__item.savedId) storePublisher.seedOwner('global_store_' + __item.savedId)
+      }
       this.dispatch_task(
         'save_global_store',
         () => {
@@ -1089,24 +1093,31 @@
             else if (modified) this.local_store['_anonymous_global_store'] = _.cloneDeep(__item.global_store)
           } else {
             const name = 'global_store_' + __item.savedId
-            modified = !_.isEqual(__item.global_store, hiddenItemsByName.get(name)?.item || {})
-            if (modified && invalidate_elem_cache) this.invalidate_elem_cache({ force_render, render_delay })
+            const check = storePublisher.checkOwnerChange(name, __item.global_store)
+            modified = check.modified
             // an empty store is SAVED as empty, not physically deleted. emptying is an ordinary
             // state change and travels the same write path as any other, so it needs
             // no deletion tombstone, no causally-later-save bookkeeping and no discovery drain —
             // and it cannot race a concurrent rename into deleting a live record. a store that
             // never existed is simply not created
             if (modified) {
-              if (_.isEmpty(__item.global_store) && !hiddenItemsByName.has(name)) return // nothing to record
+              if (check.empty && !hiddenItemsByName.has(name) && !hiddenPersistence.owes(name)) {
+                if (invalidate_elem_cache) this.invalidate_elem_cache({ force_render, render_delay })
+                storePublisher.noteOwner(name, {}, false, true)
+                return // nothing to record
+              }
               // a REJECTED save (non-JSON state) is settled INSIDE the controller, which owns
-              // the rollback baseline — the owed localIntent when a valid generation is still
-              // owed (the applied index may hold remote state the owner never saw while owes()
-              // suppresses sync), else a CLONEABLE applied state, otherwise {} — read-only mode
-              // can index raw non-JSON state. RETURN, deliberately: rejection means
-              // "not accepted", so the local-change listeners below must not run for it — they
-              // would observe the restored baseline and could immediately resave it. this early
-              // return is documented intended behavior (round 40)
-              if (!saveHiddenItem(name, _.cloneDeep(__item.global_store))) return
+              // the rollback baseline — the owed localIntent (with live foreign keys) when a valid
+              // generation is still owed, else the remembered owner baseline (or cloneable applied
+              // state, otherwise {}). RETURN, deliberately: rejection means "not accepted", so the
+              // local-change listeners below must not run for it. guard cloneDeep so a throwing
+              // getter still reaches saveHiddenItem and rolls back through the same failure path
+              let snapshot = __item.global_store
+              try {
+                snapshot = _.cloneDeep(__item.global_store)
+              } catch {}
+              if (!saveHiddenItem(name, snapshot)) return
+              if (invalidate_elem_cache) this.invalidate_elem_cache({ force_render, render_delay })
             }
           }
 
@@ -8915,6 +8926,7 @@
       const db = getFirestore(firebase)
       const principal = user?.uid
       const store = 'global_store_' + savedId
+      storePublisher.forgetOwner(store)
       // record a settled store that this tab does not owe a save to BEFORE issuing the owner
       // delete, so if this window goes away before the cascade finishes, the next load removes it
       // (storage access can throw; the note never keeps a deletion from happening)
@@ -10548,7 +10560,7 @@
   import { createV0Provenance } from '../v0_provenance'
   import Webcam from '../components/Webcam.svelte'
   import { prefetchThenInstall, runInitializationAttempt, settleAuthorityLease } from '../startup'
-  import { createHiddenPersistence, overlayForeignKeys } from '../hidden_persistence'
+  import { createHiddenPersistence } from '../hidden_persistence'
   import { authStateAction } from '../session'
   import { layoutItems, regroupMovesReader } from '../layout'
 
@@ -11367,7 +11379,7 @@
       const owner = wrapper.name.replace(/^global_store_/, '')
       if (ownerExists(owner)) {
         console.warn('registering startup-orphaned hidden item whose owner arrived', wrapper.name, wrapper.id)
-        // the CONTROLLER's merge, like every registration path: a bare defaultsDeep bypasses the
+        // the CONTROLLER's merge, like every registration path: a bare mergeUnseen bypasses the
         // baseline rebase and keeps the projection's identity, which defeats the selection CAS
         // (round 36). the manual owner sync below covers only the NON-adopted outcomes — for
         // 'adopted' mergeAdoptedStore has already published the projection, and syncing again from
@@ -11524,6 +11536,7 @@
     })
     hiddenItems = new Map()
     hiddenItemsByName = new Map()
+    storePublisher.clear()
     hiddenQuarantined = new Set<string>()
     hiddenItemsInvalid = []
     // the cleanups that an earlier page on this device still owed (see runOwedStoreCleanups): read
@@ -12494,6 +12507,7 @@
                       attr: _.cloneDeep(item.savedAttr),
                       text: item.savedText,
                     }) // for /undelete
+                    if (item.savedId) storePublisher.forgetOwner('global_store_' + item.savedId)
                     // this item's global_store (if any) just became an ORPHAN, with no hidden
                     // change to trigger reclassification — mark cleanup owed (see
                     // requestHiddenCleanup); an ADD can likewise un-orphan a retained store
@@ -14071,7 +14085,7 @@
   // the adoption merge for registration paths, OWNED BY THE CONTROLLER (round 35): it rebases the
   // projection from the immutable local-intent baseline when the name owes one, merges the found
   // state underneath, and publishes the exact result to the owner as a clone. registration paths
-  // must not merge into a possibly stale projection themselves — defaultsDeep never overwrites a
+  // must not merge into a possibly stale projection themselves — mergeUnseen never overwrites a
   // filled-in key, so that kept a replaced document's values
   // `: undefined` is the contract registerHidden requires (see its mergeAdopted dep): the merge is
   // consumed synchronously inside the commit turn, and `void` would accept an async one
@@ -14121,6 +14135,8 @@
     invalidate: (id: string) => _item(id).invalidate_elem_cache({ force_render: true }),
     equal: (a: unknown, b: unknown) => _.isEqual(a, b),
     clone: (state: unknown) => _.cloneDeep(state),
+    readonly: () => readonly,
+    foreignKeys: (name: string) => foreignStoreKeys(name),
   })
 
   // top-level store keys another writer owns: the vault bridge's `_agent` (its task projection,
@@ -14185,15 +14201,14 @@
     // polling, and a BLOCKED gate is reported once rather than retried forever
     whenActionable: () => hiddenIngress.whenActionable(),
     whenWritable: () => hiddenIngress.whenWritable(),
-    // MERGE ONLY (see the dep's docstring): rebase and owner publication live in the controller
-    // the returned object is DISCARDED explicitly: lodash returns its target, and letting that
-    // escape past an `any` would defeat the dep's exact `=> undefined` contract
-    adopt: (pending, found) => void _.defaultsDeep(pending.item, found.item),
+    knownOwner: name => storePublisher.knownOwner(name),
+    noteOwner: (name, state, readOnly, normalized) => storePublisher.noteOwner(name, state, readOnly, normalized),
+    fillDefaults: (target, found) => void _.defaultsDeep(target, found),
     // no cloneDeep: the controller clones at its boundary (see mergeAdopted/cloneState), so
     // `state` is already this call's private copy — a second full-state clone per publication
     // bought nothing (round 38). a changed publication re-renders the owner AND its dependents
-    // (see storePublisher); an unchanged one assigns nothing
-    syncOwner: (name, state): undefined => void storePublisher.syncOwner(name, state),
+    // (see storePublisher); an unchanged one assigns nothing (unless forced for rollback)
+    syncOwner: (name, state, force): undefined => void storePublisher.syncOwner(name, state, force),
     invalidateAuthority: reason => revokeHiddenAuthority(reason),
     // ONE fresh complete hidden read for `name`, through the serialized corpus seam. the ADAPTER
     // fetches, decrypts and purely classifies; the CONTROLLER commits synchronously inside this
@@ -14342,37 +14357,34 @@
         // a REMOVED store whose item is gone is what deleteItem's cascade (in this tab or in
         // another) and /_gc leave behind them: nothing to say (the applied change is logged like
         // any other). a store added or modified for a missing item still warns
-        if (change_type != 'removed') console.warn(`missing local item for remote-${change_type} hidden item ${name}`)
+        if (change_type == 'removed') storePublisher.forgetOwner(name)
+        else console.warn(`missing local item for remote-${change_type} hidden item ${name}`)
         return
       }
       // the owner's dependents re-render for EVERY applied delivery, before the two early returns
       // below: a local save invalidates only the owner (save_global_store), so its own echo (equal
-      // to the owner's memory) or a foreign delivery while that save is owed would otherwise leave
-      // an item that embeds the owner rendered from a stale cache. one pass, each dependent once
+      // to the owner's remembered baseline) or a foreign delivery while that save is owed would
+      // otherwise leave an item that embeds the owner rendered from a stale cache. one pass, once
       storePublisher.deliver(id)
       // every delivery is applied now, INCLUDING the echo of this tab's own write (see
-      // isOwnPendingChange). so "changed remotely" is decided by the STATE, not by the delivery:
-      // an echo that carries what the item already holds changes nothing and must not fire the
-      // callback, or a handler that reacts to remote changes by saving would trigger itself
+      // isOwnPendingChange). so "changed remotely" is decided against the remembered owner
+      // baseline, not the delivery itself: an echo that matches what this tab last accepted or
+      // published changes nothing and must not clobber a newer unsaved edit or fire the callback.
       // a NEWER local change for this name is still queued: the delivery has been applied to the
       // index, but copying it onto the owner and announcing it as a remote change would roll the
       // owner backwards — and a handler that reacts by saving would then persist that older
       // state over the queued one. the owner is synchronized when the queued change executes
       if (hiddenPersistence.owes(name)) {
-        // ... except the FOREIGN keys (another writer's, e.g. the bridge's `_agent`): the owner's
-        // copy of those is never newer than the delivery, so it takes them now (no callback: the
-        // owner's own change is still the one it will announce), the owed save carries them, and
-        // a render that reads them is invalidated
+        // ... except the FOREIGN keys (another writer's, e.g. the bridge's `_agent`, `_task_chat`):
+        // the owner's copy of those is never newer than the delivery, so both owner and remembered
+        // baseline take them now (no callback: the owner's own change is still the one it will
+        // announce), the owed save carries them, and a render that reads them is invalidated
         const delivered = hiddenItemsByName.get(name)?.item ?? {}
-        const owner = item(id).global_store
-        if (owner && overlayForeignKeys(owner, delivered, foreignStoreKeys(name)))
+        if (storePublisher.overlayForeign(name, delivered))
           _item(id).invalidate_elem_cache({ force_render: true })
         return
       }
-      const applied = hiddenItemsByName.get(name)?.item
-      if (_.isEqual(item(id).global_store ?? {}, applied ?? {})) return // nothing actually changed
-      // console.debug("hiddenItemChangedRemotely", name, change_type, hiddenItemsByName.get(name)?.item);
-      item(id).global_store = _.cloneDeep(applied) || {} // sync global_store on item
+      if (!storePublisher.applyDelivery(name)) return // equal to remembered baseline
 
       // invoke _on_global_store_change(id, true) on all listener (or self) items
       // NOTE: "deletions" of hidden item correspond to a change to empty store {}

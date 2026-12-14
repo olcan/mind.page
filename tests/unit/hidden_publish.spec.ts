@@ -144,3 +144,70 @@ test('deliver schedules only the local owner dependents', () => {
   createStorePublisher(deps).deliver('b')
   expect(events).toEqual(['invalidate:a:null', 'invalidate:p:null'])
 })
+
+test('knownOwner: equal-skip, foreign-key rule (tracked vs untracked/lazy), ordinary advance, forced syncOwner, forgetOwner and clear', () => {
+  const applied: Record<string, unknown> = {
+    global_store_b: { v: 1, _agent: { rev: 1 } },
+    global_store_lazy: { _agent: { rev: 1 } },
+  }
+  const { deps, events, stores } = harness(
+    { b: { v: 1, _agent: { rev: 1 } }, lazy: undefined },
+    { b: ['a'], lazy: [] },
+    applied
+  )
+  const pub = createStorePublisher({
+    ...deps,
+    foreignKeys: name => (name.startsWith('global_store_') ? ['_agent'] : []),
+  })
+
+  // Untracked/lazy store holding only foreign keys falls through to ordinary commit so it initializes.
+  expect(pub.applyDelivery('global_store_lazy')).toBe(true)
+  expect(stores.lazy).toEqual({ _agent: { rev: 1 } })
+  expect(pub.knownOwner('global_store_lazy')).toEqual({ _agent: { rev: 1 } })
+
+  pub.seedOwner('global_store_b')
+  expect(pub.knownOwner('global_store_b')).toEqual({ v: 1, _agent: { rev: 1 } })
+
+  // Equal delivery against `known` is a no-op even when an unsaved edit sits in memory.
+  stores.b = { v: 2, _agent: { rev: 1 } }
+  expect(pub.applyDelivery('global_store_b')).toBe(false)
+  expect(stores.b).toEqual({ v: 2, _agent: { rev: 1 } })
+
+  // Foreign-only change on a tracked plain-object owner overlays `_agent` onto owner and `known`,
+  // leaves the unsaved ordinary edit intact, and reports true so the delivery announces once.
+  applied.global_store_b = { v: 1, _agent: { rev: 2 } }
+  expect(pub.applyDelivery('global_store_b')).toBe(true)
+  expect(stores.b).toEqual({ v: 2, _agent: { rev: 2 } })
+  expect(pub.knownOwner('global_store_b')).toEqual({ v: 1, _agent: { rev: 2 } })
+
+  // Even if `owner` already dropped `_agent` locally, a remote removal of `_agent` changes `known`
+  // and still returns true for a delivery announcement.
+  stores.b = { v: 2 }
+  applied.global_store_b = { v: 1 }
+  expect(pub.applyDelivery('global_store_b')).toBe(true)
+  expect(stores.b).toEqual({ v: 2 })
+  expect(pub.knownOwner('global_store_b')).toEqual({ v: 1 })
+
+  // Ordinary-field difference publishes normally and advances `known` (replacing unsaved edit).
+  applied.global_store_b = { v: 9, _agent: { rev: 3 } }
+  expect(pub.applyDelivery('global_store_b')).toBe(true)
+  expect(stores.b).toEqual({ v: 9, _agent: { rev: 3 } })
+  expect(pub.knownOwner('global_store_b')).toEqual({ v: 9, _agent: { rev: 3 } })
+
+  // Forced syncOwner (rejection rollback) restores even when state matches `knownOwner`.
+  stores.b = { v: 99 }
+  events.length = 0
+  pub.syncOwner('global_store_b', { v: 9, _agent: { rev: 3 } }, true)
+  expect(stores.b).toEqual({ v: 9, _agent: { rev: 3 } })
+  expect(events).toEqual(['assign:b', 'invalidate:b:{"v":9,"_agent":{"rev":3}}', 'invalidate:a:null'])
+
+  // Non-store names are never tracked; forgetOwner / clear drop remembered state.
+  pub.noteOwner('focus', { index: 0 })
+  expect(pub.knownOwner('focus')).toBeUndefined()
+  pub.forgetOwner('global_store_b')
+  expect(pub.knownOwner('global_store_b')).toBeUndefined()
+  pub.seedOwner('global_store_b')
+  expect(pub.knownOwner('global_store_b')).toEqual({ v: 9, _agent: { rev: 3 } })
+  pub.clear()
+  expect(pub.knownOwner('global_store_b')).toBeUndefined()
+})

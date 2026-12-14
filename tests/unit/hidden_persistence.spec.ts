@@ -1,5 +1,12 @@
 import { expect, test } from '@playwright/test'
-import { createHiddenPersistence, type HiddenPersistenceDeps, overlayForeignKeys } from '../../src/hidden_persistence.js'
+import _ from 'lodash'
+import {
+  createHiddenPersistence,
+  type HiddenPersistenceDeps,
+  mergeUnseen,
+  overlayForeignKeys,
+  unionMergeBase,
+} from '../../src/hidden_persistence.js'
 import { createHiddenIngress } from '../../src/hidden_ingress.js'
 import { planTargetSlice, type Marker } from '../../src/hidden_confirm.js'
 import {
@@ -81,7 +88,7 @@ function harness(overrides: Partial<HiddenPersistenceDeps> = {}) {
       return hooks.commit(answer, hooks.captureReadMarker())
     },
     registerTargetRow: (wrapper, mergeAdoptedFor) => void registerHidden(idx, wrapper, mergeAdoptedFor),
-    adopt: (pending, found) => Object.assign(pending.item, { ...found.item, ...pending.item }),
+    fillDefaults: (target, found) => void _.defaultsDeep(target, found),
     syncOwner: () => {}, // owner publication is index.svelte's side; schedules assert via calls
     invalidateAuthority: reason => void calls.push({ op: 'invalidate', id: reason }),
     newTempId: () => 'temp' + ++ids,
@@ -3677,4 +3684,148 @@ test('adoption: the found document\'s foreign keys win over the local snapshot',
   expect(calls.filter(c => c.op == 'create')).toHaveLength(0)
   expect(updates).toHaveLength(1)
   expect(itemOf(updates[0].text), 'the owner\'s key, the found foreign key').toEqual({ _todoer: { a: 2 }, _agent: { rev: 2 } })
+})
+
+test('mergeUnseen and unionMergeBase: 3-way deletions, arrays, falsey base values, nested objects, and own __proto__', () => {
+  // Explicit deletions of falsey base keys (false, 0, '', null) stay deleted while unseen keys copy.
+  const target: any = { keep: 2, list: [1, 2], nested: {} }
+  const found: any = {
+    keep: 1,
+    flag: false,
+    count: 0,
+    note: '',
+    empty: null,
+    list: [1, 2, 3],
+    nested: { a: 1, unseen: 9 },
+    added: { x: 1 },
+  }
+  const fillDefaults = (t: any, f: any) => void _.defaultsDeep(t, f)
+  const base: any = { keep: 1, flag: false, count: 0, note: '', empty: null, list: [1, 2, 3], nested: { a: 1 } }
+  mergeUnseen(target, found, base, fillDefaults)
+  expect(target).toEqual({ keep: 2, list: [1, 2, 3], nested: { unseen: 9 }, added: { x: 1 } })
+  expect(target.added).not.toBe(found.added) // detached clone
+
+  // Own __proto__ key survives as a data property when unseen, and stays deleted when present in base.
+  const protoFound = JSON.parse('{"__proto__":{"legal":true},"ok":1}')
+  const t1: any = {}
+  mergeUnseen(t1, protoFound, {}, fillDefaults)
+  expect(Object.getOwnPropertyDescriptor(t1, '__proto__')?.value).toEqual({ legal: true })
+  expect(t1.ok).toBe(1)
+  const t2: any = {}
+  mergeUnseen(t2, protoFound, JSON.parse('{"__proto__":{"legal":true}}'), fillDefaults)
+  expect(Object.prototype.hasOwnProperty.call(t2, '__proto__')).toBe(false)
+  expect(t2.ok).toBe(1)
+
+  // unionMergeBase keeps plain-object structure when one side has a primitive and the other a plain object.
+  const u1 = unionMergeBase({ x: 1, drop1: true }, { x: { y: 1 }, drop2: true })
+  const u2 = unionMergeBase({ x: { y: 1 } }, { x: 1 })
+  expect(u1).toEqual({ x: { y: 1 }, drop1: true, drop2: true })
+  expect(u2).toEqual({ x: { y: 1 } })
+  const t3: any = { x: {} }
+  mergeUnseen(t3, { x: { y: 1, z: 2 }, drop1: true, drop2: true }, u1, fillDefaults)
+  expect(t3).toEqual({ x: { z: 2 } })
+
+  // unionMergeBase never clones immutable inputs: identical inputs return `a`, shared subtrees stay shared.
+  const sub = { k: 1 }
+  const a = { same: sub, aOnly: 1 }
+  const b = { same: sub, bOnly: 2 }
+  expect(unionMergeBase(a, a)).toBe(a)
+  const merged = unionMergeBase(a, b)
+  expect(merged).toEqual({ same: { k: 1 }, aOnly: 1, bOnly: 2 })
+  expect(merged.same).toBe(sub)
+
+})
+
+test('mergeUnseen differential: equals released _.defaultsDeep minus base-known deleted plain-object keys', () => {
+  const fillDefaults = (t: any, f: any) => void _.defaultsDeep(t, f)
+  const isPlain = (v: unknown): v is Record<string, any> =>
+    !!v && typeof v == 'object' && !Array.isArray(v) && [Object.prototype, null].includes(Object.getPrototypeOf(v))
+
+  // Independent oracle: run released _.defaultsDeep on a clone, then delete — in plain-object
+  // positions only — each key absent from original target and present in base.
+  const expectedWithBase = (origTarget: any, found: any, base: any) => {
+    const res = _.defaultsDeep(_.cloneDeep(origTarget), _.cloneDeep(found))
+    const strip = (t: any, f: any, b: any, r: any) => {
+      if (!isPlain(t) || !isPlain(f) || !isPlain(b) || !isPlain(r)) return
+      for (const k of Object.keys(b)) {
+        if (!Object.prototype.hasOwnProperty.call(t, k)) {
+          delete r[k]
+        } else if (isPlain(t[k]) && isPlain(f[k]) && isPlain(r[k])) {
+          strip(t[k], f[k], b[k], r[k])
+        }
+      }
+    }
+    strip(origTarget, found, base, res)
+    return res
+  }
+
+  const checkPair = (label: string, target: any, found: any, base?: any) => {
+    const noBaseActual = _.cloneDeep(target)
+    mergeUnseen(noBaseActual, found, undefined, fillDefaults)
+    expect(noBaseActual, `${label} (no base)`).toEqual(_.defaultsDeep(_.cloneDeep(target), _.cloneDeep(found)))
+
+    if (base !== undefined) {
+      const withBaseActual = _.cloneDeep(target)
+      mergeUnseen(withBaseActual, found, base, fillDefaults)
+      expect(withBaseActual, `${label} (with base)`).toEqual(expectedWithBase(target, found, base))
+    }
+  }
+
+  const table: Array<{ label: string; target: any; found: any; base: any }> = [
+    { label: 'extension', target: { a: [1] }, found: { a: [1, 2], drop: 1 }, base: { a: [1], drop: 1 } },
+    { label: 'shortened list', target: { a: [1, 2] }, found: { a: [1, 2, 3], drop: 1 }, base: { a: [1, 2, 3], drop: 1 } },
+    { label: 'differing prefix', target: { a: [1, 9] }, found: { a: [1, 2, 3] }, base: { a: [1, 2] } },
+    { label: 'shorter found list', target: { a: [1, 2, 3] }, found: { a: [9] }, base: { a: [1, 2, 3] } },
+    { label: 'plain vs list', target: { a: { k: 1 } }, found: { a: [10, 20], drop: 1 }, base: { a: { k: 1, 0: 10 }, drop: 1 } },
+    { label: 'list vs plain', target: { a: [10] }, found: { a: { 0: 1, 1: 2, extra: 'x' } }, base: { a: { extra: 'x' } } },
+    { label: 'nested lists', target: { a: [[1], [2]] }, found: { a: [[9, 10], [8], [3]] }, base: { a: [[1, 10], [2]] } },
+    {
+      label: 'list of records with differing keys',
+      target: { a: [{ k: 1 }] },
+      found: { a: [{ k: 2, extra: 9 }, { m: 3 }], gone: true },
+      base: { a: [{ k: 1, extra: 9 }], gone: true },
+    },
+    {
+      label: 'null and scalars inside lists',
+      target: { a: [null, 0, '', false] },
+      found: { a: [{ x: 1 }, 1, 'y', true, null] },
+      base: { a: [null, 0] },
+    },
+    { label: 'empty list on target', target: { a: [] }, found: { a: [{ t: 2 }], b: 1 }, base: { a: [], b: 1 } },
+    { label: 'empty list on found', target: { a: [1, 2] }, found: { a: [], b: 1 }, base: { a: [1, 2], b: 1 } },
+    { label: 'deleted whole list key', target: { keep: 1 }, found: { keep: 2, a: [1, 2], add: [3] }, base: { keep: 1, a: [1] } },
+  ]
+  for (const row of table) checkPair(row.label, row.target, row.found, row.base)
+
+  // Seeded generator of 300 JSON triples (depth <= 3) checking both invariants on these samples.
+  let seed = 0x5f6a1234
+  const nextInt = (n: number) => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return Math.floor((seed / 0x100000000) * n) // the high bits: `seed % n` repeats the low ones
+  }
+  const keys = ['a', 'b', 'c', 'd']
+  const genVal = (depth: number): any => {
+    const kind = nextInt(depth >= 3 ? 5 : 8)
+    if (kind == 0) return null
+    if (kind == 1) return nextInt(2) == 0
+    if (kind == 2) return nextInt(4)
+    if (kind == 3) return ['s0', 's1', ''][nextInt(3)]
+    if (kind == 4) return []
+    if (kind == 5) return Array.from({ length: nextInt(4) }, () => genVal(depth + 1))
+    const obj: Record<string, any> = {}
+    for (const k of keys) if (nextInt(3) == 0) obj[k] = genVal(depth + 1)
+    return obj
+  }
+  const genRoot = () => {
+    const obj: Record<string, any> = {}
+    for (const k of keys) if (nextInt(2) == 0) obj[k] = genVal(1)
+    return obj
+  }
+  const seen = new Set<string>()
+  for (let i = 0; i < 300; i++) {
+    const triple = [genRoot(), genRoot(), genRoot()]
+    seen.add(JSON.stringify(triple))
+    checkPair(`gen#${i}`, triple[0], triple[1], triple[2])
+  }
+  expect(seen.size, 'the generator must not repeat itself').toBeGreaterThan(250)
 })

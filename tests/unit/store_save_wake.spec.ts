@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import _ from 'lodash'
 import ts from 'typescript'
+import { createStorePublisher } from '../../src/hidden_publish.js'
 
 // exercises the REAL store-save, task-scheduler and wakeStoreSaves code extracted from
 // src/routes/index.svelte with controlled timers, listeners and a stub hidden writer (as
@@ -54,7 +55,9 @@ const factory = new Function(
   'invalidateElemCache',
   'itemStore',
   'hiddenItemsByName',
+  'storePublisher',
   'saveHiddenItem',
+  'hiddenPersistence',
   'itemDefinesFunction',
   'onInvalidate',
   'onEval',
@@ -106,10 +109,22 @@ function createHarness(opts: { anonymous: boolean; initialized: boolean }) {
       localWrites.push({ key, value: null })
     },
   }
+  const storePublisher = createStorePublisher({
+    exists: (id: string) => _exists(id),
+    localId: (savedId: string) => items.find(i => i.savedId == savedId)?.id ?? savedId,
+    applied: (name: string) => hiddenItemsByName.get(name)?.item,
+    current: (id: string) => item(id).global_store,
+    assign: (id: string, state: unknown) => void (item(id).global_store = state),
+    dependents: () => [],
+    invalidate: () => {},
+    equal: (a: unknown, b: unknown) => _.isEqual(a, b),
+    clone: (state: unknown) => _.cloneDeep(state),
+  })
   const saveHiddenItem = (name: string, data: any) => {
     if (!initialized) throw new Error('saveHiddenItem called before initialized')
     if (anonymous) throw new Error('saveHiddenItem called on anonymous account')
     hiddenItemsByName.set(name, { item: _.cloneDeep(data) })
+    storePublisher.noteOwner(name, data)
     hiddenWrites.push({ name, value: _.cloneDeep(data) })
     return true
   }
@@ -143,7 +158,9 @@ function createHarness(opts: { anonymous: boolean; initialized: boolean }) {
     () => {},
     itemStore,
     hiddenItemsByName,
+    storePublisher,
     saveHiddenItem,
+    { owes: () => false },
     itemDefinesFunction,
     onInvalidate,
     onEval,
