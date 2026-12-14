@@ -6233,17 +6233,67 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       lit: ['3d'],
       painted: ['3d'],
     })
-    expect(
-      await page.evaluate(() => document.activeElement === document.querySelector('.snooze-modal .custom input')),
-      'hovering 3d leaves the focused date field focused',
-    ).toBe(true)
+    // with the focus check, the todo's store state just before the snooze, for the message of the
+    // read below should it give 0 (the pending task and the settled record are two facts: a settled
+    // record can stand beside a save task that has not run yet)
+    const beforeEnter = await page.evaluate(() => {
+      const it = window._item('#rk_one', true) as any
+      const savedId = (it?.saved_id ?? null) as string | null
+      return {
+        focused: document.activeElement === document.querySelector('.snooze-modal .custom input'),
+        store: {
+          id: (it?.id ?? null) as string | null,
+          savedId,
+          snoozed: (it?._global_store?._todoer?.snoozed ?? 0) as number,
+          pendingSave: !!it?.pending_task('save_global_store'),
+          settled: savedId ? (window as any).__hiddenSettled('global_store_' + savedId) === true : null,
+        },
+      }
+    })
+    expect(beforeEnter.focused, 'hovering 3d leaves the focused date field focused').toBe(true)
     const beforePointerSnooze = Date.now()
     await page.keyboard.press('Enter')
     await expect(snoozeDlg, 'Enter on pointer-lit 3d closes snooze picker').toBeHidden({ timeout: 5_000 })
     await expect.poll(() => page.evaluate(() => !(window as any)._todoer_bin_busy), { timeout: 5_000 }).toBe(true)
     await expect.poll(() => mainRowNames().then(r => !r.includes('#rk_one')), { message: '#rk_one snoozed out of main list via pointer + Enter', timeout: 15_000 }).toBe(true)
-    const pointerSnoozedAt = await page.evaluate(() => ((window._item('#rk_one', true) as any)?._global_store?._todoer?.snoozed ?? 0) as number)
-    expect(Math.abs(pointerSnoozedAt - (beforePointerSnooze + 3 * 86_400_000)), `pointer+Enter snooze time (${pointerSnoozedAt}) is within 1 minute of 3d`).toBeLessThan(60_000)
+    // this read gave 0 once (2026-12-14, a full gate; no cause found, see the vault's issue note).
+    // the read is the original one; ONLY on a 0 the step freezes what it sees at once (the todo as
+    // resolved, how many items carry its label, its save state, its whole store), then notes the
+    // first truthy time it sees over about three seconds, and fails as before with both in its message
+    const pointerSnooze = await page.evaluate(async () => {
+      const time = () => ((window._item('#rk_one', true) as any)?._global_store?._todoer?.snoozed ?? 0) as number
+      const at = time()
+      if (at !== 0) return { at, seen: '' }
+      const snapshot = () => {
+        const it = window._item('#rk_one', true) as any
+        const savedId = (it?.saved_id ?? null) as string | null
+        return {
+          found: !!it,
+          labelled: ((window as any).__items as any[]).filter(i => (i.label ?? '') == '#rk_one').length,
+          id: (it?.id ?? null) as string | null,
+          savedId,
+          saving: !!it?.saving,
+          pendingSave: !!it?.pending_task('save_global_store'),
+          settled: savedId ? (window as any).__hiddenSettled('global_store_' + savedId) === true : null,
+          store: (it ? JSON.parse(JSON.stringify(it._global_store ?? null)) : null) as unknown,
+        }
+      }
+      const first = snapshot()
+      const t0 = performance.now()
+      let later: unknown = null
+      while (!later) {
+        await new Promise(r => setTimeout(r, 25))
+        const afterMs = Math.round(performance.now() - t0)
+        if (time() !== 0) later = { afterMs, ...snapshot() }
+        else if (afterMs >= 3000) later = { afterMs, stillZero: true, ...snapshot() }
+      }
+      return { at, seen: JSON.stringify({ first, later }) }
+    })
+    const pointerSnoozedAt = pointerSnooze.at
+    expect(
+      Math.abs(pointerSnoozedAt - (beforePointerSnooze + 3 * 86_400_000)),
+      `pointer+Enter snooze time (${pointerSnoozedAt}) is within 1 minute of 3d${pointerSnooze.seen && '; before Enter: ' + JSON.stringify(beforeEnter.store) + '; seen: ' + pointerSnooze.seen}`
+    ).toBeLessThan(60_000)
     await page.mouse.move(0, 0)
     await selectRow('#rk_one')
     await page.keyboard.press('s')
