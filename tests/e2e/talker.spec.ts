@@ -66,6 +66,7 @@ type XaiRecord = {
     text?: string
     voice_id?: string
     language?: string
+    with_timestamps?: boolean
     output_format?: { codec?: string; sample_rate?: number; bit_rate?: number }
   }
 }
@@ -150,6 +151,20 @@ async function installStandIns(page: Page) {
       const noteIfLeak = (kind: string, url: string, value: string) => {
         if (hasSecret(value)) harness.leaks.push({ kind, url })
       }
+
+      const makeSilentMp3Base64 = (frames = 160) => {
+        const frame = new Uint8Array(417)
+        frame[0] = 0xff
+        frame[1] = 0xfb
+        frame[2] = 0x90
+        frame[3] = 0x00
+        const out = new Uint8Array(frame.length * frames)
+        for (let i = 0; i < frames; i++) out.set(frame, i * frame.length)
+        let bin = ''
+        for (let i = 0; i < out.length; i++) bin += String.fromCharCode(out[i])
+        return btoa(bin)
+      }
+      const mp3Base64 = makeSilentMp3Base64(160)
 
       const makeSilentWav = (durationMs: number, sampleRate = 8000) => {
         const samples = Math.max(8, Math.round((sampleRate * durationMs) / 1000))
@@ -379,14 +394,33 @@ async function installStandIns(page: Page) {
         const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
         const bodyText = typeof init?.body === 'string' ? init.body : ''
         if (href === xaiUrl) {
+          const parsedBody = JSON.parse(bodyText) as XaiRecord['body']
           harness.xai.push({
             url: href,
             method: (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase(),
             authorization: headers.get('authorization'),
             contentType: headers.get('content-type'),
             bodyText,
-            body: JSON.parse(bodyText) as XaiRecord['body'],
+            body: parsedBody,
           })
+          if (parsedBody.with_timestamps) {
+            const spoken = String(parsedBody.text ?? '')
+            const chars = Array.from(spoken)
+            const duration = 4.18
+            const step = chars.length ? duration / chars.length : 0.1
+            const times = chars.map((_, i) => [+(i * step).toFixed(3), +((i + 1) * step).toFixed(3)])
+            return new Response(
+              JSON.stringify({
+                audio: mp3Base64,
+                duration,
+                audio_timestamps: { graph_chars: chars, graph_times: times },
+              }),
+              {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              }
+            )
+          }
           return new Response(makeSilentWav(1500), {
             status: 200,
             headers: { 'Content-Type': 'audio/wav' },
@@ -615,22 +649,128 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
   // Wait for creation write settlement via the app's helper before writing the publisher-shaped reply.
   await waitWritesSettled(page, '#chat/vault/0')
   const replyBody =
-    'All deploys are green with **zero** errors.\n---\nInternal trace details that must never be spoken.'
+    'All deploys are green with **zero** errors. Latency looks steady.\n---\nInternal trace details that must never be spoken.'
   const replyText = `${chat0!.text}\n<<agent('vault/default · run 12345678 · $0.01 · 1s')>>\n${encodeInert(replyBody)}`
   await writeEncryptedItem(chat0!.savedId, chat0!.time + 1000, replyText)
 
-  // Panel transitions through Speaking to idle with Replay visible and native audio events fired.
-  await expect(phase).toHaveText('Speaking')
+  // Live reply enters unified Reading through the list with highlight, 5 controls on one row at 390 px, and no Replay button.
+  await expect(phase).toHaveText('Reading')
   await expect(phase).toBeVisible()
-  const replayBtn = panel.getByRole('button', { name: 'Replay', exact: true })
+  const pauseBtn = panel.getByRole('button', { name: 'Pause', exact: true })
+  const backBtn = panel.getByRole('button', { name: 'Back', exact: true })
+  const nextBtn = panel.getByRole('button', { name: 'Next', exact: true })
+  const stopBtn = panel.getByRole('button', { name: 'Stop', exact: true })
+  const liveTalkBtn = panel.getByRole('button', { name: 'Talk', exact: true })
+  await expect(pauseBtn).toBeVisible()
+  await expect(backBtn).toBeVisible()
+  await expect(nextBtn).toBeVisible()
+  await expect(stopBtn).toBeVisible()
+  await expect(liveTalkBtn).toBeVisible()
+  await expect(panel.getByRole('button', { name: 'Replay', exact: true })).toHaveCount(0)
+  await assertWeightedRow(
+    ['Pause', 'Back', 'Next', 'Stop', 'Talk'],
+    ['Pause', 'Back', 'Next', 'Stop', 'Talk'],
+    [2, 1, 1, 1, 1]
+  )
+
+  const readLiveHighlight = async () =>
+    page.evaluate(id => {
+      const md = document.querySelector(`.column:not(.hidden) #item-${id} .vault-result > .inert-markdown`)
+      const hl = (CSS as unknown as { highlights?: Map<string, Set<Range>> }).highlights?.get('talker-voice-dim-soft')
+      const ranges = hl ? Array.from(hl) : []
+      return {
+        hasHl: !!hl,
+        count: ranges.length,
+        allInside: !!md && ranges.length > 0 && ranges.every(r => md.contains(r.commonAncestorContainer)),
+        dimmedText: ranges.map(r => r.toString()).join(''),
+        dimAttr: md?.getAttribute('data-talker-voice-dim') ?? null,
+        voiceActive: md?.classList.contains('voice-active') ?? false,
+      }
+    }, chat0!.id)
+
+  await expect.poll(async () => (await readLiveHighlight()).hasHl).toBe(true)
+  const liveHl1 = await readLiveHighlight()
+  expect(liveHl1.allInside).toBe(true)
+  expect(liveHl1.dimAttr).toBe('soft')
+  expect(liveHl1.voiceActive).toBe(true)
+  expect(liveHl1.dimmedText).toContain('Latency looks steady.')
+  expect(liveHl1.dimmedText).not.toContain('All deploys are green')
+
+  // Wait for native audio playback start, then exercise Pause/Resume, Next, Back, and Talk interruption.
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (window as unknown as { __talkerE2E: TalkerHarness }).__talkerE2E.audioEvents.includes('playing')
+      )
+    )
+    .toBe(true)
+
+  await pauseBtn.click()
+  const resumeBtn = panel.getByRole('button', { name: 'Resume', exact: true })
+  await expect(resumeBtn).toBeVisible()
+  await expect(statusEl).toHaveText('Paused.')
+  await resumeBtn.click()
+  await expect(pauseBtn).toBeVisible()
+
+  await nextBtn.click()
+  await expect.poll(async () => (await readLiveHighlight()).dimmedText).toContain('All deploys are green')
+  expect((await readLiveHighlight()).dimmedText).not.toContain('Latency looks steady.')
+
+  await backBtn.click()
+  await expect.poll(async () => (await readLiveHighlight()).dimmedText).toContain('Latency looks steady.')
+  expect((await readLiveHighlight()).dimmedText).not.toContain('All deploys are green')
+
+  // Tapping Talk during a live reply stops reading cleanly (removing highlights) and enters Listening.
+  await liveTalkBtn.click()
+  await expect(phase).toHaveText('Listening')
+  await expect.poll(async () => (await readLiveHighlight()).hasHl).toBe(false)
+  expect((await readLiveHighlight()).voiceActive).toBe(false)
+  await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
   await expect(phase).toHaveText('Voice')
   await expect(phase).toBeVisible()
-  await expect(replayBtn).toBeVisible()
-  await expect(statusEl).toBeHidden()
-  expect(await page.evaluate(() => (window as unknown as { __talkerE2E: TalkerHarness }).__talkerE2E.audioEvents)).toEqual([
-    'playing',
-    'ended',
-  ])
+  await expect(panel.getByRole('button', { name: 'Replay', exact: true })).toHaveCount(0)
+
+  // Play with nothing readable selected replays the cached live reply from memory with zero new xAI requests.
+  const xaiCountBeforeReplay = await page.evaluate(
+    () => (window as unknown as { __talkerE2E: TalkerHarness }).__talkerE2E.xai.length
+  )
+  await page.evaluate(() => {
+    ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('')
+  })
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as unknown as { _voice_ready?: () => boolean })._voice_ready?.() ?? false)
+    )
+    .toBe(false)
+  const playBtn = panel.getByRole('button', { name: 'Play', exact: true })
+  await expect(playBtn).toBeVisible()
+  await playBtn.click()
+  await expect(phase).toHaveText('Reading')
+  await expect(pauseBtn).toBeVisible()
+  await expect(backBtn).toBeVisible()
+  await expect(nextBtn).toBeVisible()
+  await expect(stopBtn).toBeVisible()
+  await expect(panel.getByRole('button', { name: 'Talk', exact: true })).toHaveCount(0)
+  await expect(panel.getByRole('button', { name: 'Replay', exact: true })).toHaveCount(0)
+  expect(
+    await page.evaluate(() => (window as unknown as { __talkerE2E: TalkerHarness }).__talkerE2E.xai.length)
+  ).toBe(xaiCountBeforeReplay)
+  await stopBtn.click()
+  await expect(phase).toHaveText('Voice')
+  await expect(panel.getByRole('button', { name: 'Replay', exact: true })).toHaveCount(0)
+
+  // Restore #chat/vault/0 selection (scrolled into view) for the idle layout, Pocket, and Round 2 follow-up checks.
+  await page.evaluate(() => {
+    ;(window as unknown as { MindBox: { set: (q: string, opts?: { scroll?: boolean }) => void } }).MindBox.set(
+      '#chat/vault/0',
+      { scroll: true }
+    )
+  })
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as unknown as { _voice_ready?: () => boolean })._voice_ready?.() ?? false)
+    )
+    .toBe(true)
 
   // Round 2: follow-up turn through #todoer's real _customize_child hook with hostile + link tokens.
   const idsBeforeHostile = await page.evaluate(() => window._items().map(it => it.id).sort())
@@ -702,10 +842,11 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
   expect(idleLayout.docScrollW).toBeLessThanOrEqual(idleLayout.vw)
   expect(idleLayout.panelScrollW).toBeLessThanOrEqual(idleLayout.panelClientW)
   await assertWeightedRow(
-    ['Talk', 'Tell', 'New', 'Replay'],
-    ['Talk', 'Tell me about this', 'New chat', 'Replay'],
+    ['Talk', 'Play', 'Tell', 'New'],
+    ['Talk', 'Play', 'Tell me about this', 'New chat'],
     [2, 1, 1, 1]
   )
+  await expect(panel.getByRole('button', { name: 'Replay', exact: true })).toHaveCount(0)
   expect(idleLayout.closeBox?.w).toBeGreaterThanOrEqual(44)
   expect(idleLayout.closeBox?.h).toBeGreaterThanOrEqual(44)
   expect(idleLayout.closeBox?.w).toBe(idleLayout.closeBox?.h)
@@ -749,6 +890,7 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
   await expect(pocketBtn).toHaveAttribute('aria-pressed', 'false')
   const listItemEl = page.locator(`#super-container-${chat0!.id}`)
   await expect(listItemEl).toBeVisible()
+  await listItemEl.scrollIntoViewIfNeeded()
   const talkBox = await talkBtn.boundingBox()
   const closeBox = await closeBtn.boundingBox()
   const itemBox = await listItemEl.boundingBox()
@@ -816,7 +958,7 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
   await expect(pocketCover).toBeVisible()
   await expect(pocketPhase).toHaveText('Voice')
   await expect(phase).toHaveText('Voice')
-  expect(await page.evaluate(() => (window as unknown as { __talkerE2E: TalkerHarness }).__talkerE2E.micCalls)).toBe(1)
+  expect(await page.evaluate(() => (window as unknown as { __talkerE2E: TalkerHarness }).__talkerE2E.micCalls)).toBe(2)
 
   // Short press on Hold or swipe up to leave preserves button width while held and leaves the cover up on immediate release.
   const leaveBox = await pocketLeaveBtn.boundingBox()
@@ -1080,8 +1222,8 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
 
   // Verify what both stand-ins recorded and that neither fake key leaked elsewhere.
   const harness = await page.evaluate(() => (window as unknown as { __talkerE2E: TalkerHarness }).__talkerE2E)
-  expect(harness.micCalls).toBe(2)
-  expect(harness.soniox.length).toBe(2)
+  expect(harness.micCalls).toBe(3)
+  expect(harness.soniox.length).toBe(3)
   expect(harness.soniox[0].protocols).toEqual(['soniox-api-key', FAKE_SONIOX_KEY])
   expect(harness.soniox[0].rawFrames[0]).not.toContain(FAKE_SONIOX_KEY)
   expect(harness.soniox[0].config).toEqual({
@@ -1097,16 +1239,17 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
   expect(harness.soniox[0].sawFinalize).toBe(true)
   expect(harness.soniox[0].sawEmpty).toBe(true)
   expect(harness.soniox[0].finishFrames).toBe(3)
-  expect(harness.soniox[1].finishFrames).toBe(3)
+  expect(harness.soniox[2].finishFrames).toBe(3)
   expect(JSON.stringify(harness.soniox)).not.toContain(FAKE_XAI_KEY)
 
   expect(harness.xai.length).toBe(1)
   expect(harness.xai[0].method).toBe('POST')
   expect(harness.xai[0].authorization).toBe(`Bearer ${FAKE_XAI_KEY}`)
   expect(harness.xai[0].body).toEqual({
-    text: 'All deploys are green with zero errors.',
+    text: 'All deploys are green with zero errors. Latency looks steady.',
     voice_id: 'eve',
     language: 'auto',
+    with_timestamps: true,
     output_format: { codec: 'mp3', sample_rate: 24000, bit_rate: 128000 },
   })
   expect(harness.xai[0].bodyText).not.toContain('Internal trace details')
@@ -2946,6 +3089,612 @@ test('Tell at 420x912 touch quotes hostile selection safely without running macr
     await ctx.close()
     try {
       await cleanQuoteUser()
+    } catch {
+      cleanupRefusals++
+    }
+  }
+  expect(cleanupRefusals).toBe(0)
+})
+
+test('window._voice reads voice and plain items aloud with CSS highlights, playback controls, and desktop v toggle', async ({
+  browser,
+}) => {
+  const voiceUser: TestUser = {
+    uid: 'talker_e2e_voice_read',
+    displayName: 'Talker Voice Read',
+    email: 'talker-voice-read@e2e.test',
+  }
+  const cleanVoiceUser = async () => {
+    const db = firestore()
+    for (const col of ['items', 'history']) {
+      const snap = await db.collection(col).where('user', '==', voiceUser.uid).get()
+      for (let i = 0; i < snap.docs.length; i += 400) {
+        const batch = db.batch()
+        for (const doc of snap.docs.slice(i, i + 400)) batch.delete(doc.ref)
+        await batch.commit()
+      }
+    }
+    await db.collection('users').doc(voiceUser.uid).delete()
+  }
+
+  // Generate valid silent MPEG-1 Layer 3 audio (44.1 kHz, 32 kbps mono, 104 bytes/frame; ~26.12 ms/frame)
+  const makeSilentMp3Base64 = (frames = 160) => {
+    const frame = new Uint8Array(104)
+    frame[0] = 0xff
+    frame[1] = 0xfb
+    frame[2] = 0x10
+    frame[3] = 0xc4
+    const buf = new Uint8Array(frame.length * frames)
+    for (let i = 0; i < frames; i++) buf.set(frame, i * frame.length)
+    return Buffer.from(buf).toString('base64')
+  }
+  const mp3LongBase64 = makeSilentMp3Base64(160) // ~4.2 s for interactive controls
+  const mp3ShortBase64 = makeSilentMp3Base64(90) // ~2.35 s so play-to-natural-end finishes quickly
+
+  const makeCharTimings = (spoken: string, duration = 4.2) => {
+    const chars = Array.from(spoken)
+    const step = chars.length ? duration / chars.length : 0
+    const times = chars.map((_, i) => [
+      Math.round(i * step * 1000) / 1000,
+      Math.round((i + 1) * step * 1000) / 1000,
+    ])
+    return { graph_chars: chars, graph_times: times, duration }
+  }
+
+  const FAKE_GEMINI_KEY = 'e2e-fake-gemini-key'
+  let cleanupRefusals = 0
+  await cleanVoiceUser()
+  const ctx = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+  })
+  const page = await ctx.newPage()
+  try {
+    const pageErrors: string[] = []
+    page.on('pageerror', err => pageErrors.push(String(err)))
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+
+    // Track real audio element created by #talker so assertions can inspect currentTime/paused/ended
+    await page.addInitScript(() => {
+      localStorage.setItem('mindpage_github_token', 'e2e-local')
+      const origCreate = document.createElement.bind(document)
+      const audios: HTMLAudioElement[] = []
+      const w = window as unknown as { __vrAudios: HTMLAudioElement[]; __vrEndedCount: number }
+      w.__vrAudios = audios
+      w.__vrEndedCount = 0
+      document.createElement = ((tag: string, options?: ElementCreationOptions) => {
+        const el = origCreate(tag, options)
+        if (tag.toLowerCase() === 'audio') {
+          audios.push(el as HTMLAudioElement)
+          el.addEventListener('ended', () => {
+            w.__vrEndedCount++
+          })
+        }
+        return el
+      }) as typeof document.createElement
+    })
+
+    type GeminiCall = {
+      url: string
+      apiKey: string | null
+      auth: string | null
+      body: Record<string, unknown>
+    }
+    type TtsCall = {
+      url: string
+      auth: string | null
+      googKey: string | null
+      body: Record<string, unknown>
+    }
+    const geminiCalls: GeminiCall[] = []
+    const xaiChatCalls: string[] = []
+    const ttsCalls: TtsCall[] = []
+    let useShortTts = false
+
+    await page.route('https://api.x.ai/v1/chat/completions', async route => {
+      xaiChatCalls.push(route.request().url())
+      await route.abort()
+    })
+    await page.route('https://generativelanguage.googleapis.com/v1beta/models/*', async route => {
+      const req = route.request()
+      const body = JSON.parse(req.postData() || '{}') as Record<string, unknown>
+      geminiCalls.push({
+        url: req.url(),
+        apiKey: req.headers()['x-goog-api-key'] ?? null,
+        auth: req.headers()['authorization'] ?? null,
+        body,
+      })
+      const script = [
+        'SHOW: Deployment finished cleanly',
+        'The deployment finished cleanly.',
+        'SHOW: Follow up on latency metrics.',
+        'Please follow up on latency metrics.',
+      ].join('\n')
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                role: 'model',
+                parts: [
+                  { thought: true, text: 'Internal thought must not be spoken.' },
+                  { text: script },
+                ],
+              },
+            },
+          ],
+        }),
+      })
+    })
+    await page.route('https://api.x.ai/v1/tts', async route => {
+      const req = route.request()
+      const body = JSON.parse(req.postData() || '{}') as Record<string, unknown>
+      ttsCalls.push({
+        url: req.url(),
+        auth: req.headers()['authorization'] ?? null,
+        googKey: req.headers()['x-goog-api-key'] ?? null,
+        body,
+      })
+      const spoken = String(body.text ?? '')
+      const dur = useShortTts ? 2.35 : 4.2
+      const ts = makeCharTimings(spoken, dur)
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          audio: useShortTts ? mp3ShortBase64 : mp3LongBase64,
+          duration: ts.duration,
+          audio_timestamps: { graph_chars: ts.graph_chars, graph_times: ts.graph_times },
+        }),
+      })
+    })
+
+    const token = await customToken(voiceUser)
+    await page.goto('/')
+    await page.waitForFunction(() => !!window.firebase?.auth?.signInWithCustomToken, null, { timeout: 30_000 })
+    await page.evaluate(tok => {
+      sessionStorage.setItem('mindpage_signin_pending', '1')
+      document.cookie = '__session=signin_pending;max-age=600'
+      void window.firebase.auth.signInWithCustomToken(window.firebase.auth.getAuth(window.firebase), tok)
+    }, token)
+    await expect
+      .poll(() => page.evaluate(() => window._init_time > 0 && window._readonly === false).catch(() => false), {
+        timeout: 90_000,
+      })
+      .toBe(true)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+
+    expect(await install(page, 'chat/vault'), '/_install chat/vault').toBeNull()
+    expect(await install(page, 'key_buttons'), '/_install key_buttons').toBeNull()
+    expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+    expect(await install(page, 'talker'), '/_install talker').toBeNull()
+    await waitWritesSettled(page, '#chat/vault')
+    await waitWritesSettled(page, '#key_buttons')
+    await waitWritesSettled(page, '#todoer')
+    await waitWritesSettled(page, '#talker')
+    await waitAllSaved(page)
+
+    await page.reload({ timeout: 60_000 })
+    await waitForApp(page)
+    // Set ONLY the xAI key (no Soniox key, no Gemini key) to confirm direct reading needs xAI alone.
+    await page.evaluate(xaiKey => {
+      localStorage.removeItem('mindpage_soniox_api_key')
+      localStorage.removeItem('mindpage_gemini_api_key')
+      localStorage.setItem('mindpage_xai_api_key', xaiKey)
+    }, FAKE_XAI_KEY)
+    expect(pageErrors).toEqual([])
+
+    const tapLocator = async (selector: string) => {
+      const box = await page.locator(selector).boundingBox()
+      expect(box, `bounding box for ${selector}`).not.toBeNull()
+      await page.touchscreen.tap(box!.x + box!.width / 2, box!.y + box!.height / 2)
+    }
+
+    // 1. Voice item (direct mode) at 390x844 touch with xAI key alone
+    const VOICE_LABEL = '#vr_voice'
+    const voiceReplyBody =
+      'Alpha sentence is first. Beta sentence is second. Gamma sentence is third.\n---\nDetails below dashes stay unspoken.'
+    const voiceText = [
+      `${VOICE_LABEL} #_agent/vault`,
+      '<<user>> [voice] summarize the build',
+      "<<agent('vault/default · run ab12cd34 · $0.01 · 1s')>>",
+      encodeInert(voiceReplyBody),
+    ].join('\n')
+    const voiceId = await page.evaluate(t => {
+      const it = window._create(t, { command: false, edit: false, save: true }) as { id: string } | null
+      return it?.id ?? ''
+    }, voiceText)
+    expect(voiceId).not.toBe('')
+    await waitWritesSettled(page, VOICE_LABEL)
+    await waitAllSaved(page)
+
+    await page.evaluate(label => {
+      ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set(label)
+    }, VOICE_LABEL)
+    await expect(page.locator(`.column:not(.hidden) #item-${voiceId} .vault-result`)).toBeVisible({ timeout: 10_000 })
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const fn = (window as unknown as { _voice_ready?: () => boolean })._voice_ready
+          return typeof fn == 'function' && fn()
+        })
+      )
+      .toBe(true)
+
+    // Observe the item subtree for any DOM node mutations during reading
+    await page.evaluate(id => {
+      const root = document.querySelector(`.column:not(.hidden) #item-${id}`)!
+      const records: Array<{ type: string; attributeName: string | null; isMd: boolean }> = []
+      const obs = new MutationObserver(list => {
+        for (const m of list) {
+          records.push({
+            type: m.type,
+            attributeName: m.attributeName,
+            isMd: (m.target as Element)?.classList?.contains('inert-markdown') ?? false,
+          })
+        }
+      })
+      obs.observe(root, { childList: true, subtree: true, characterData: true, attributes: true })
+      ;(window as unknown as { __vrObs: { records: typeof records; disconnect: () => void } }).__vrObs = {
+        records,
+        disconnect: () => obs.disconnect(),
+      }
+    }, voiceId)
+
+    const panel = page.locator('.talker-panel')
+    const phase = panel.locator('.talker-phase')
+    const statusEl = panel.locator('.talker-status')
+
+    await tapLocator('[data-key-buttons="pill"]')
+    await expect(panel).toBeVisible()
+    const playBtn = panel.getByRole('button', { name: 'Play', exact: true })
+    await expect(playBtn).toBeVisible()
+
+    const playBox = await playBtn.boundingBox()
+    expect(playBox).not.toBeNull()
+    await page.touchscreen.tap(playBox!.x + playBox!.width / 2, playBox!.y + playBox!.height / 2)
+
+    const pauseBtn = panel.getByRole('button', { name: 'Pause', exact: true })
+    const backBtn = panel.getByRole('button', { name: 'Back', exact: true })
+    const nextBtn = panel.getByRole('button', { name: 'Next', exact: true })
+    const stopBtn = panel.getByRole('button', { name: 'Stop', exact: true })
+    await expect(phase).toHaveText('Reading')
+    await expect(statusEl).toHaveText('Playing...')
+    await expect(pauseBtn).toBeVisible()
+    await expect(backBtn).toBeVisible()
+    await expect(nextBtn).toBeVisible()
+    await expect(stopBtn).toBeVisible()
+
+    expect(geminiCalls.length, 'direct mode sends zero Gemini requests').toBe(0)
+    expect(xaiChatCalls.length, 'never calls xAI chat completions').toBe(0)
+    expect(ttsCalls.length, 'direct mode sends one speech request').toBe(1)
+    expect(ttsCalls[0].auth).toBe(`Bearer ${FAKE_XAI_KEY}`)
+    expect(ttsCalls[0].googKey).toBeNull()
+    expect(ttsCalls[0].url).toBe('https://api.x.ai/v1/tts')
+    expect(ttsCalls[0].body).toEqual({
+      text: 'Alpha sentence is first. Beta sentence is second. Gamma sentence is third.',
+      voice_id: 'eve',
+      language: 'auto',
+      with_timestamps: true,
+      output_format: { codec: 'mp3', sample_rate: 24000, bit_rate: 128000 },
+    })
+
+    const readHighlight = async (hlName: string, itemId: string) =>
+      page.evaluate(
+        ({ name, id }) => {
+          const md = document.querySelector(`.column:not(.hidden) #item-${id} .vault-result > .inert-markdown`)
+          const hl = (CSS as unknown as { highlights?: Map<string, Set<Range>> }).highlights?.get(name)
+          const ranges = hl ? Array.from(hl) : []
+          return {
+            hasHl: !!hl,
+            count: ranges.length,
+            allInside: !!md && ranges.length > 0 && ranges.every(r => md.contains(r.commonAncestorContainer)),
+            allTextBoundaries:
+              ranges.length > 0 &&
+              ranges.every(r => r.startContainer.nodeType === Node.TEXT_NODE && r.endContainer.nodeType === Node.TEXT_NODE),
+            allNonEmpty: ranges.length > 0 && ranges.every(r => r.toString().trim().length > 0),
+            texts: ranges.map(r => r.toString()),
+            dimAttr: md?.getAttribute('data-talker-voice-dim') ?? null,
+            voiceActive: md?.classList.contains('voice-active') ?? false,
+          }
+        },
+        { name: hlName, id: itemId }
+      )
+
+    // First sentence: exactly 1 dimmed range (the tail), non-empty, text-node boundaries only
+    const hlBeforeNext = await readHighlight('talker-voice-dim-soft', voiceId)
+    expect(hlBeforeNext.hasHl).toBe(true)
+    expect(hlBeforeNext.count).toBe(1)
+    expect(hlBeforeNext.allInside).toBe(true)
+    expect(hlBeforeNext.allTextBoundaries).toBe(true)
+    expect(hlBeforeNext.allNonEmpty).toBe(true)
+    expect(hlBeforeNext.dimAttr).toBe('soft')
+    expect(hlBeforeNext.voiceActive).toBe(true)
+    const dimmedText1 = hlBeforeNext.texts.join('')
+    expect(dimmedText1).toContain('Beta sentence is second.')
+    expect(dimmedText1).toContain('Gamma sentence is third.')
+    expect(dimmedText1).not.toContain('Alpha sentence is first.')
+
+    // Next -> middle (second) sentence: 2 dimmed ranges, non-empty, text-node boundaries
+    const nextBox = await nextBtn.boundingBox()
+    expect(nextBox).not.toBeNull()
+    await page.touchscreen.tap(nextBox!.x + nextBox!.width / 2, nextBox!.y + nextBox!.height / 2)
+    await expect
+      .poll(async () => {
+        const cur = await readHighlight('talker-voice-dim-soft', voiceId)
+        return cur.texts.join('')
+      })
+      .toContain('Alpha sentence is first.')
+    const hlAfterNext = await readHighlight('talker-voice-dim-soft', voiceId)
+    expect(hlAfterNext.count).toBe(2)
+    expect(hlAfterNext.allInside).toBe(true)
+    expect(hlAfterNext.allTextBoundaries).toBe(true)
+    expect(hlAfterNext.allNonEmpty).toBe(true)
+    expect(hlAfterNext.texts.join('')).toContain('Gamma sentence is third.')
+    expect(hlAfterNext.texts.join('')).not.toContain('Beta sentence is second.')
+
+    // Next again -> last (third) sentence, then Pause so playback stays settled while inspecting:
+    // exactly 1 dimmed range (preceding sentences), non-empty, text-node boundaries only
+    await page.touchscreen.tap(nextBox!.x + nextBox!.width / 2, nextBox!.y + nextBox!.height / 2)
+    const pauseBox = await pauseBtn.boundingBox()
+    expect(pauseBox).not.toBeNull()
+    await page.touchscreen.tap(pauseBox!.x + pauseBox!.width / 2, pauseBox!.y + pauseBox!.height / 2)
+    const resumeBtn = panel.getByRole('button', { name: 'Resume', exact: true })
+    await expect(statusEl).toHaveText('Paused.')
+    await expect(resumeBtn).toBeVisible()
+    expect(await page.evaluate(() => (window as unknown as { __vrAudios: HTMLAudioElement[] }).__vrAudios[0].paused)).toBe(true)
+
+    const hlAtLast = await readHighlight('talker-voice-dim-soft', voiceId)
+    expect(hlAtLast.hasHl).toBe(true)
+    // #vr_voice renders `Details below dashes stay unspoken.` after <hr>, so Gamma has 2 non-empty dimmed ranges
+    expect(hlAtLast.count).toBe(2)
+    expect(hlAtLast.allInside).toBe(true)
+    expect(hlAtLast.allTextBoundaries).toBe(true)
+    expect(hlAtLast.allNonEmpty).toBe(true)
+    expect(hlAtLast.texts.join('')).toContain('Alpha sentence is first.')
+    expect(hlAtLast.texts.join('')).toContain('Beta sentence is second.')
+    expect(hlAtLast.texts.join('')).toContain('Details below dashes stay unspoken.')
+    expect(hlAtLast.texts.join('')).not.toContain('Gamma sentence is third.')
+
+    // Resume -> Back twice to return to the first sentence, then Stop
+    const resumeBox = await resumeBtn.boundingBox()
+    expect(resumeBox).not.toBeNull()
+    await page.touchscreen.tap(resumeBox!.x + resumeBox!.width / 2, resumeBox!.y + resumeBox!.height / 2)
+    await expect(statusEl).toHaveText('Playing...')
+    await expect(pauseBtn).toBeVisible()
+
+    const backBox = await backBtn.boundingBox()
+    expect(backBox).not.toBeNull()
+    await page.touchscreen.tap(backBox!.x + backBox!.width / 2, backBox!.y + backBox!.height / 2)
+    await page.touchscreen.tap(backBox!.x + backBox!.width / 2, backBox!.y + backBox!.height / 2)
+    await expect
+      .poll(async () => {
+        const cur = await readHighlight('talker-voice-dim-soft', voiceId)
+        return cur.texts.join('')
+      })
+      .not.toContain('Alpha sentence is first.')
+    const hlBackFirst = await readHighlight('talker-voice-dim-soft', voiceId)
+    expect(hlBackFirst.count).toBe(1)
+    expect(hlBackFirst.allTextBoundaries).toBe(true)
+    expect(hlBackFirst.allNonEmpty).toBe(true)
+
+    const stopBox = await stopBtn.boundingBox()
+    expect(stopBox).not.toBeNull()
+    await page.touchscreen.tap(stopBox!.x + stopBox!.width / 2, stopBox!.y + stopBox!.height / 2)
+    await expect(phase).toHaveText('Voice')
+    await expect(playBtn).toBeVisible()
+    const hlAfterStop = await readHighlight('talker-voice-dim-soft', voiceId)
+    expect(hlAfterStop.hasHl).toBe(false)
+    expect(hlAfterStop.dimAttr).toBeNull()
+    expect(hlAfterStop.voiceActive).toBe(false)
+
+    const domMuts = await page.evaluate(() => {
+      const obs = (window as unknown as {
+        __vrObs: { records: Array<{ type: string; attributeName: string | null; isMd: boolean }>; disconnect: () => void }
+      }).__vrObs
+      obs.disconnect()
+      return obs.records
+    })
+    const badMuts = domMuts.filter(
+      m => m.type !== 'attributes' || !m.isMd || (m.attributeName !== 'class' && m.attributeName !== 'data-talker-voice-dim')
+    )
+    expect(badMuts, 'zero DOM node mutations and only allowed attribute marks on .inert-markdown').toEqual([])
+
+    // 2. Plain #todo item at 390 px whose bar has NO room for its own voice button:
+    //    prompts only for missing Gemini key, calls Gemini then xAI TTS, survives strip hide via
+    //    ownsControls === true, and plays all the way to natural `ended`.
+    const PLAIN_LABEL = '#vr_plain'
+    const plainText = `${PLAIN_LABEL} #todo\n${encodeInert('agent\nDeployment finished cleanly. Follow up on latency metrics.')}`
+    const plainId = await page.evaluate(t => {
+      const it = window._create(t, { command: false, edit: false, save: true }) as { id: string } | null
+      return it?.id ?? ''
+    }, plainText)
+    expect(plainId).not.toBe('')
+    await waitWritesSettled(page, PLAIN_LABEL)
+    await waitAllSaved(page)
+
+    // Give the #todo a genuine ringing bell so todoer hands 11 buttons at 390 px, leaving no room
+    // for its optional `voice` button on the second floor of #key_buttons.
+    await page.evaluate(id => {
+      type ItemLike = { global_store: Record<string, unknown> }
+      const itemFn = (window as unknown as { _item: (ref: string) => ItemLike | null })._item
+      const todoerItem = itemFn('#todoer')
+      if (todoerItem) todoerItem.global_store.bells_base ??= {}
+      const plainItem = itemFn(id)
+      if (plainItem) plainItem.global_store._agent = { state: { surfaced: 1, held: 'owner', reason: 'question' } }
+    }, plainId)
+    await waitWritesSettled(page, PLAIN_LABEL)
+    await waitAllSaved(page)
+
+    await panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true }).click()
+    await expect(panel).toBeHidden()
+    await page.evaluate(label => {
+      ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set(label)
+    }, PLAIN_LABEL)
+    await expect(page.locator(`.column:not(.hidden) #item-${plainId} .vault-result`)).toBeVisible({ timeout: 10_000 })
+
+    // Verify at 390 px the list's bar dropped its own `voice` button (hidden === true) due to width
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const g = document.querySelector('.key-buttons-guests') as HTMLElement | null
+          const btns = g ? Array.from(g.querySelectorAll('button')) : []
+          const v = g?.querySelector('button[data-guest="voice"]') as HTMLElement | null
+          return { total: btns.length, hasVoice: !!v, voiceHidden: v?.hidden ?? false }
+        })
+      )
+      .toEqual({ total: 11, hasVoice: true, voiceHidden: true })
+
+    await tapLocator('[data-key-buttons="pill"]')
+    await expect(panel).toBeVisible()
+    await expect(playBtn).toBeVisible()
+
+    // First Play with xAI saved and Gemini missing -> prompts ONLY for Gemini key (aistudio.google.com/app/apikey)
+    const playBox2a = await playBtn.boundingBox()
+    expect(playBox2a).not.toBeNull()
+    await page.touchscreen.tap(playBox2a!.x + playBox2a!.width / 2, playBox2a!.y + playBox2a!.height / 2)
+    const modal = page.locator('.modal')
+    await expect(modal).toContainText(/Gemini API key/i)
+    await expect(modal.locator('a[href="https://aistudio.google.com/app/apikey"]')).toBeVisible()
+    const modalInput = page.locator('#modal-input')
+    await expect(modalInput).not.toHaveAttribute('type', 'password')
+    await expect(modalInput).toHaveAttribute('autocomplete', 'off')
+    await modalInput.fill(FAKE_GEMINI_KEY)
+    await modal.locator('.button.confirm', { hasText: 'Save' }).click()
+    await expect(modal).toBeHidden()
+    await expect(phase).toHaveText('Voice')
+    await expect(statusEl).toHaveText('Key saved. Tap Play to start.')
+    expect(geminiCalls.length, 'saving key does not fetch before fresh Play tap').toBe(0)
+
+    // Second Play starts summarized reading (short ~2.35 s clip so it plays all the way to natural end)
+    useShortTts = true
+    const playBox2b = await playBtn.boundingBox()
+    expect(playBox2b).not.toBeNull()
+    await page.touchscreen.tap(playBox2b!.x + playBox2b!.width / 2, playBox2b!.y + playBox2b!.height / 2)
+
+    await expect(phase).toHaveText('Reading')
+    await expect(statusEl).toHaveText('Playing...')
+    expect(geminiCalls.length, 'plain item sends one Gemini generateContent request').toBe(1)
+    expect(xaiChatCalls.length, 'never calls xAI chat completions').toBe(0)
+    expect(ttsCalls.length, 'plain item sends one xAI TTS request after Gemini').toBe(2)
+
+    expect(geminiCalls[0].url).toBe('https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent')
+    expect(geminiCalls[0].url).not.toContain(FAKE_GEMINI_KEY)
+    expect(geminiCalls[0].url).not.toContain(FAKE_XAI_KEY)
+    expect(geminiCalls[0].url).not.toContain('key=')
+    expect(geminiCalls[0].apiKey).toBe(FAKE_GEMINI_KEY)
+    expect(geminiCalls[0].auth).toBeNull()
+    expect(Object.keys(geminiCalls[0].body).sort()).toEqual(['contents', 'generationConfig'])
+    const contents = geminiCalls[0].body.contents as Array<{ role: string; parts: Array<{ text: string }> }>
+    expect(contents.length).toBe(1)
+    expect(contents[0].role).toBe('user')
+    expect(contents[0].parts.length).toBe(1)
+    expect(contents[0].parts[0].text).toContain('Deployment finished cleanly')
+    expect(geminiCalls[0].body.generationConfig).toEqual({ thinkingConfig: { thinkingLevel: 'LOW' } })
+
+    expect(ttsCalls[1].auth).toBe(`Bearer ${FAKE_XAI_KEY}`)
+    expect(ttsCalls[1].googKey).toBeNull()
+    expect(ttsCalls[1].body.text).toBe('The deployment finished cleanly. Please follow up on latency metrics.')
+
+    // First sentence of #vr_plain (summarized mode waits for native audio `playing` before lighting cue 0):
+    // 1 dimmed range (tail), non-empty, text-node boundaries
+    await expect.poll(async () => (await readHighlight('talker-voice-dim', plainId)).hasHl).toBe(true)
+    const plainHl = await readHighlight('talker-voice-dim', plainId)
+    expect(plainHl.hasHl).toBe(true)
+    expect(plainHl.count).toBe(1)
+    expect(plainHl.allInside).toBe(true)
+    expect(plainHl.allTextBoundaries).toBe(true)
+    expect(plainHl.allNonEmpty).toBe(true)
+    expect(plainHl.texts.join('')).toContain('Follow up on latency metrics')
+    expect(plainHl.texts.join('')).not.toContain('Deployment finished cleanly')
+    expect(plainHl.dimAttr).toBe('hard')
+    expect(plainHl.voiceActive).toBe(true)
+
+    // Next -> very last sentence of #vr_plain (nothing after it in DOM): 1 dimmed range (head), text-node boundaries
+    const nextBoxPlain = await nextBtn.boundingBox()
+    expect(nextBoxPlain).not.toBeNull()
+    await page.touchscreen.tap(nextBoxPlain!.x + nextBoxPlain!.width / 2, nextBoxPlain!.y + nextBoxPlain!.height / 2)
+    await expect
+      .poll(async () => {
+        const cur = await readHighlight('talker-voice-dim', plainId)
+        return cur.texts.join('')
+      })
+      .toContain('Deployment finished cleanly')
+    const plainHlLast = await readHighlight('talker-voice-dim', plainId)
+    expect(plainHlLast.hasHl).toBe(true)
+    expect(plainHlLast.count).toBe(1)
+    expect(plainHlLast.allInside).toBe(true)
+    expect(plainHlLast.allTextBoundaries).toBe(true)
+    expect(plainHlLast.allNonEmpty).toBe(true)
+    expect(plainHlLast.texts.join('')).toContain('Deployment finished cleanly')
+    expect(plainHlLast.texts.join('')).not.toContain('Follow up on latency metrics')
+
+    // Hide the list's guest strip mid-playback (simulated on-screen keyboard on focused MindBox at 390 px):
+    // todoer's focusin/resize runs _bin_buttons_room -> _voice_check_strip, and ownsControls === true keeps playback alive!
+    await page.evaluate(() => {
+      ;(window as unknown as { MindBox: { focus: () => void } }).MindBox.focus()
+    })
+    await page.setViewportSize({ width: 390, height: 500 })
+    await expect
+      .poll(() => page.evaluate(() => (document.querySelector('.key-buttons-guests') as HTMLElement | null)?.hidden ?? false))
+      .toBe(true)
+    await expect(phase).toHaveText('Reading')
+    expect(await page.evaluate(() => Boolean((window as unknown as { _todoer_voice?: unknown })._todoer_voice))).toBe(true)
+
+    await page.evaluate(() => {
+      ;(document.activeElement as HTMLElement | null)?.blur()
+    })
+    await page.setViewportSize({ width: 390, height: 844 })
+
+    // Wait for playback to reach its natural end (`ended` event) with no Stop/Close press
+    await expect(phase).toHaveText('Voice', { timeout: 10_000 })
+    await expect(playBtn).toBeVisible()
+    await expect(statusEl).toHaveText('')
+    expect(await page.evaluate(() => (window as unknown as { __vrEndedCount: number }).__vrEndedCount)).toBe(1)
+    await expect
+      .poll(() => page.evaluate(() => Boolean((window as unknown as { _todoer_voice?: unknown })._todoer_voice)))
+      .toBe(false)
+    const plainHlAfterEnd = await readHighlight('talker-voice-dim', plainId)
+    expect(plainHlAfterEnd.hasHl).toBe(false)
+    expect(plainHlAfterEnd.dimAttr).toBeNull()
+    expect(plainHlAfterEnd.voiceActive).toBe(false)
+
+    await panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true }).click()
+    await expect(panel).toBeHidden()
+
+    // 3. Wide desktop viewport: list's own `v` key starts and stops reading with the in-page provider
+    useShortTts = false
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await page.evaluate(() => {
+      ;(document.activeElement as HTMLElement | null)?.blur()
+    })
+    await page.keyboard.press('v')
+    await expect(panel).toBeVisible()
+    await expect(phase).toHaveText('Reading')
+    await expect(statusEl).toHaveText('Playing...')
+    await expect
+      .poll(() => page.evaluate(() => Boolean((window as unknown as { _todoer_voice?: unknown })._todoer_voice)))
+      .toBe(true)
+
+    await page.keyboard.press('v')
+    await expect(phase).toHaveText('Voice')
+    await expect(statusEl).toHaveText('Stopped.')
+    await expect
+      .poll(() => page.evaluate(() => Boolean((window as unknown as { _todoer_voice?: unknown })._todoer_voice)))
+      .toBe(false)
+    expect(xaiChatCalls).toEqual([])
+    expect(pageErrors).toEqual([])
+  } finally {
+    await ctx.close()
+    try {
+      await cleanVoiceUser()
     } catch {
       cleanupRefusals++
     }
