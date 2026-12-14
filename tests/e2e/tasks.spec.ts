@@ -83,6 +83,8 @@ const EMPTY_LIST_USER: TestUser = { uid: 'tasks_empty_list_e2e', displayName: 'T
 const VOICE_USER: TestUser = { uid: 'tasks_voice_e2e', displayName: 'Tasks Voice', email: 'tasks_voice@e2e.test' }
 // the voice chat button and Shift+V shortcut row's own account: #todoer + #key_buttons installed from mind.items
 const VOICE_TALK_USER: TestUser = { uid: 'tasks_voice_talk_e2e', displayName: 'Tasks Voice Talk', email: 'tasks_voice_talk@e2e.test' }
+// the Alt+V on plain named item row's own account: #chat/vault + #todoer installed from mind.items; stand-in window._voice_talk provider
+const ALT_TALK_PLAIN_USER: TestUser = { uid: 'tasks_alt_talk_plain_e2e', displayName: 'Tasks Alt Talk Plain', email: 'tasks_alt_talk_plain@e2e.test' }
 // the shortcuts-menu row's own account: #todoer + #shortcuts installed from mind.items
 const SHORTCUTS_USER: TestUser = { uid: 'tasks_shortcuts_e2e', displayName: 'Tasks Shortcuts', email: 'tasks_shortcuts@e2e.test' }
 // the two-windows linked-selection row's account
@@ -129,7 +131,7 @@ type Command = { doc: string; wrapper: { name: string; item: Record<string, any>
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, ALT_TALK_PLAIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
     // (in batches: deleted one by one, the 600 documents that the file leaves took 30 to 120 ms each
     // on a quiet machine, the best part of a minute in all, and this hook has two)
     const docs = (await db.collection('items').where('user', '==', uid).get()).docs
@@ -9230,6 +9232,286 @@ test('voice chat button and Shift+V call window._voice_talk for named todo, name
       .doc(VOICE_TALK_USER.uid)
       .delete()
       .catch(() => void undeleted++)
+    await context.close()
+  }
+  expect(undeleted, 'known item docs and user doc deleted on the server').toBe(0)
+})
+
+// Alt+V on a plain named item with an explicit stand-in window._voice_talk provider (no #talker
+// installed; stock #talker does not advertise supportsBackgroundText, so Alt+V does nothing there):
+// the stand-in implements the desktop extension contract (supportsText, supportsBackgroundText,
+// supportsChatChild, re-reading the live item by its ids and calling window._voice_talk_child_header).
+test('Alt+V with stand-in provider on a plain named item (incl. hostile label) creates standalone chat and continuation while Shift+Enter stays plain', async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2, hasTouch: false })
+  const page = await context.newPage()
+  const rowDialogs: string[] = []
+  const errors: string[] = []
+  const createdIds = new Set<string>()
+  let undeleted = 0
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+  const projectId = laneProjectId()
+  page.on('dialog', dialog => {
+    if (dialog.type() == 'beforeunload') void dialog.accept()
+    else {
+      rowDialogs.push(`${dialog.type()}: ${dialog.message()}`)
+      void dialog.dismiss()
+    }
+  })
+  page.on('console', msg => {
+    if (msg.type() != 'error' || /ERR_NAME_NOT_RESOLVED|#template\/example/.test(msg.text())) return
+    const loc = msg.location()
+    if (isEmulatorChannel400({ text: msg.text(), location: loc, argsCount: msg.args().length }, { emulatorHost, projectId })) return
+    errors.push(loc.url ? `${msg.text()} (${loc.url})` : msg.text())
+  })
+  page.on('pageerror', err => void errors.push(`pageerror: ${err.message}`))
+
+  const recordSavedIds = async () => {
+    const ids = await page.evaluate(() => ((window as any).__items as any[]).map(i => i.savedId).filter(Boolean) as string[])
+    for (const id of ids) createdIds.add(id)
+  }
+  const saved = async () => {
+    await expect
+      .poll(
+        () => page.evaluate(() => window.__items.every((item: any) => item.savedId && !item.saving && !item.saveTask && !item.unackedWrites?.length)),
+        { message: 'all items saved and settled', timeout: 60_000 },
+      )
+      .toBe(true)
+    await recordSavedIds()
+  }
+  const selectTarget = async (label: string) => {
+    await focusMindbox(page)
+    await mindbox(page).fill(label)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(lbl => {
+            const w = window as any
+            const targetId = document.querySelector('.container.target')?.getAttribute('data-item-id')
+            const expectedId = window._item(lbl, true)?.id
+            return (
+              !w._mindboxDebounced &&
+              typeof targetId === 'string' &&
+              targetId.length > 0 &&
+              targetId === expectedId &&
+              w._server_confirmed === true &&
+              w._server_current === true
+            )
+          }, label),
+        { message: `MindBox settled on ${label} with confirmed current corpus`, timeout: 15_000 },
+      )
+      .toBe(true)
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+  }
+  const altTalkAndExpect = async (targetLabel: string, childLabel: string, expectedText: string, message: string) => {
+    await selectTarget(targetLabel)
+    await page.keyboard.press('Alt+KeyV')
+    await expect
+      .poll(() => page.evaluate(lbl => (window._item(lbl, true) as any)?.text ?? null, childLabel), {
+        message,
+        timeout: 15_000,
+      })
+      .toBe(expectedText)
+    await saved()
+  }
+  const chatVaultChildCount = () =>
+    page.evaluate(() => ((window as any).__items as { label?: string }[]).filter(i => /^#chat\/vault\/\d+$/.test(i.label ?? '')).length)
+
+  try {
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+    await page.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(page, ALT_TALK_PLAIN_USER)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+    expect(await install(page, 'chat/vault'), '/_install chat/vault').toBeNull()
+    expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+    await saved()
+    await page.reload()
+    await loaded(page)
+    errors.length = 0
+
+    // Install stand-in window._voice_talk provider implementing the extension contract
+    await page.evaluate(() => {
+      const w = window as any
+      w.__standInCalls = []
+      const standIn = Object.assign(
+        (arg: any) => {
+          w.__standInCalls.push(arg)
+          if (!arg?.item) return
+          const ref = arg.item
+          const live = window._item(ref.saved_id, true) as any
+          if (!live || live.id !== ref.id || live.saved_id !== ref.saved_id || live.name !== ref.name) {
+            throw new Error('stand-in: target item mismatch')
+          }
+          const base = typeof live.label === 'string' ? live.label : ''
+          if (!base.startsWith('#')) throw new Error('stand-in: target has no label')
+          let n = 0
+          while (w._exists(`${base}/${n}`, true)) n++
+          const child = `${base}/${n}`
+          const header = w._voice_talk_child_header?.(live, `${child} `)
+          if (typeof header !== 'string' || !header) throw new Error('stand-in: no-chat-followup')
+          void window._create(`${child}${header}${arg.text ?? ''}`, { mindbox_text: child })
+        },
+        { supportsText: true, supportsBackgroundText: true, supportsChatChild: true },
+      )
+      w._voice_talk = standIn
+    })
+
+    const PLAIN = '#map/goals'
+    const HOSTILE = '#map/a\\b/$name·x'
+    await page.evaluate(
+      ([plain, hostile]) => {
+        void window._create(`${plain} Long-term goals`)
+        void window._create(`${hostile}\nHostile label plain note`)
+      },
+      [PLAIN, HOSTILE],
+    )
+    await saved()
+
+    expect(
+      await page.evaluate(lbl => {
+        const it = window._item(lbl, true) as any
+        return it ? { label: it.label, name: it.name } : null
+      }, HOSTILE),
+      'hostile label parsed intact by app',
+    ).toEqual({ label: HOSTILE, name: HOSTILE })
+
+    const topChatsBefore = await chatVaultChildCount()
+
+    // 1. Alt+V on a plain named item creates <label>/0 as a standalone vault chat with the fixed sentence and no new #chat/vault/N
+    await altTalkAndExpect(
+      PLAIN,
+      `${PLAIN}/0`,
+      `${PLAIN}/0 #_chat/vault #_autodep\n<<user>> [voice] Tell me about this`,
+      'Alt+V created #map/goals/0 standalone vault chat',
+    )
+    expect(await chatVaultChildCount(), 'no new #chat/vault/N created for plain named item').toBe(topChatsBefore)
+    await expect(mindbox(page), 'MindBox navigated to #map/goals/0').toHaveValue(`${PLAIN}/0`, { timeout: 10_000 })
+
+    // 2. Shift+Enter on the same plain item still creates a plain child note (#map/goals/1)
+    await selectTarget(PLAIN)
+    await focusMindbox(page)
+    await page.keyboard.press('Shift+Enter')
+    await expect
+      .poll(() => page.evaluate(lbl => !!window._item(lbl, true), `${PLAIN}/1`), {
+        message: 'Shift+Enter created #map/goals/1',
+        timeout: 15_000,
+      })
+      .toBe(true)
+    const plainChildEditorId = await page.evaluate(lbl => 'textarea-' + window._item(lbl, true)!.id, `${PLAIN}/1`)
+    const plainChildArea = page.locator(`#${plainChildEditorId}`)
+    await expect(plainChildArea, 'Shift+Enter opened plain child editor with only allocated label and space').toHaveValue(`${PLAIN}/1 `, {
+      timeout: 10_000,
+    })
+    await plainChildArea.fill(`${PLAIN}/1 plain note body`)
+    await plainChildArea.press('Shift+Enter')
+    await expect(plainChildArea, 'Shift+Enter saved and closed plain child editor').toHaveCount(0, { timeout: 15_000 })
+    await saved()
+    expect(await read(page, `${PLAIN}/1`), 'Shift+Enter child stayed a plain note without chat header').toBe(`${PLAIN}/1 plain note body`)
+
+    // 3. Hostile label allowed by the app's label rule round-trips intact as a standalone child chat
+    await altTalkAndExpect(
+      HOSTILE,
+      `${HOSTILE}/0`,
+      `${HOSTILE}/0 #_chat/vault #_autodep\n<<user>> [voice] Tell me about this`,
+      'Alt+V created hostile-label standalone vault chat',
+    )
+    expect(
+      await page.evaluate(lbl => {
+        const it = window._item(lbl, true) as any
+        return it ? { label: it.label, name: it.name } : null
+      }, `${HOSTILE}/0`),
+      'hostile child chat kept its label intact',
+    ).toEqual({ label: `${HOSTILE}/0`, name: `${HOSTILE}/0` })
+    expect(await chatVaultChildCount(), 'no new #chat/vault/N created for hostile plain item').toBe(topChatsBefore)
+
+    // 4. Actual continuation under the new standalone chat (#map/goals/0 -> #map/goals/0/0)
+    await altTalkAndExpect(
+      `${PLAIN}/0`,
+      `${PLAIN}/0/0`,
+      `${PLAIN}/0/0\n<<user>> [voice] Tell me about this`,
+      'Alt+V on standalone chat created autodep continuation',
+    )
+    expect(await chatVaultChildCount(), 'still no new #chat/vault/N created').toBe(topChatsBefore)
+
+    // 5. Stand-in provider WITHOUT supportsChatChild: Alt+V on plain named item makes the old
+    // new-chat call naming the item, creates nothing under the item, and _voice_talk_selected
+    // stays null while _voice_talk_child_header still returns the standalone header
+    await selectTarget(PLAIN)
+    const plainChildrenBeforeLegacy = await page.evaluate(
+      prefix => ((window as any).__items as { label?: string }[]).filter(i => (i.label ?? '').startsWith(prefix)).map(i => i.label).sort(),
+      `${PLAIN}/`,
+    )
+    const legacySetup = await page.evaluate(lbl => {
+      const w = window as any
+      delete w._voice_talk.supportsChatChild
+      w.__standInCalls.length = 0
+      const selWithoutCap = w._voice_talk_selected?.() ?? null
+      const header = w._voice_talk_child_header?.(w._item(lbl, true), `${lbl}/2 `) ?? null
+      return { selWithoutCap, header }
+    }, PLAIN)
+    expect(legacySetup, 'without supportsChatChild: _voice_talk_selected is null while _voice_talk_child_header returns standalone header').toEqual({
+      selWithoutCap: null,
+      header: ' #_chat/vault #_autodep\n<<user>> ',
+    })
+    await page.keyboard.press('Alt+KeyV')
+    await expect
+      .poll(() => page.evaluate(() => (window as any).__standInCalls.length), {
+        message: 'stand-in without supportsChatChild received Alt+V fallback call',
+        timeout: 5_000,
+      })
+      .toBe(1)
+    expect(
+      await page.evaluate(() => (window as any).__standInCalls),
+      'without supportsChatChild: Alt+V on plain item sends old new-chat fallback naming the item',
+    ).toEqual([{ item: null, text: '[voice] Tell me about this: map/goals' }])
+    expect(
+      await page.evaluate(
+        prefix => ((window as any).__items as { label?: string }[]).filter(i => (i.label ?? '').startsWith(prefix)).map(i => i.label).sort(),
+        `${PLAIN}/`,
+      ),
+      'without supportsChatChild: nothing was created under #map/goals',
+    ).toEqual(plainChildrenBeforeLegacy)
+
+    // Restoring supportsChatChild = true enables _voice_talk_selected on #map/goals
+    const selWithCap = await page.evaluate(lbl => {
+      const w = window as any
+      w._voice_talk.supportsChatChild = true
+      const it = w._item(lbl, true)
+      return { sel: w._voice_talk_selected?.() ?? null, id: it?.id ?? null, savedId: it?.saved_id ?? null }
+    }, PLAIN)
+    expect(selWithCap.sel, 'with supportsChatChild=true: _voice_talk_selected returns plain named item').toEqual({
+      id: selWithCap.id,
+      saved_id: selWithCap.savedId,
+      name: PLAIN,
+      label: PLAIN,
+      canAutoName: false,
+      preview: 'Long-term goals',
+    })
+
+    expect(rowDialogs, 'no unexpected dialogs on Alt+V plain item row').toEqual([])
+    expect(errors, 'no console errors or pageerrors on Alt+V plain item row').toEqual([])
+  } finally {
+    const left = await page
+      .evaluate(() => {
+        const all = ((window as any).__items as any[]) ?? []
+        const ids = all.map(i => i.savedId).filter(Boolean) as string[]
+        for (const id of all.map(i => i.id)) window._item(id, true)?.delete(false)
+        return ids
+      })
+      .catch(() => [] as string[])
+    for (const id of left) createdIds.add(id)
+    const db = firestore()
+    const refs = [...createdIds].map(id => db.collection('items').doc(id))
+    refs.push(db.collection('users').doc(ALT_TALK_PLAIN_USER.uid))
+    for (let i = 0; i < refs.length; i += 400) {
+      const slice = refs.slice(i, i + 400)
+      const batch = db.batch()
+      for (const ref of slice) batch.delete(ref)
+      await batch.commit().catch(() => {
+        undeleted += slice.length
+      })
+    }
     await context.close()
   }
   expect(undeleted, 'known item docs and user doc deleted on the server').toBe(0)
