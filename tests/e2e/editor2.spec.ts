@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 import { mindbox, focusMindbox, focusMindboxInPlace, savedId, itemText, visible, asUser, entries, restoreDone, settled, blur, headerTop, noWritePending } from './editor_helpers.js'
-import { firestore, loadAdmin, waitForApp } from './helpers.js'
+import { firestore, loadAdmin, loadAnonymous, waitForApp } from './helpers.js'
 
 // the editor lane's longest rows, on their own lane (playwright.config.ts: `editor2`) so the two
 // editor lanes finish in about the same time; each row is self-contained (its own items, its own
@@ -5526,4 +5526,1015 @@ test('Back onto an expanded vs shallow slash query keeps an in-place log unpromo
     allIds.forEach(id => cleanup.delete(itemsCol.doc(id)))
     await cleanup.commit()
   }
+})
+
+test('modal arrow keys navigate and select shown buttons without wrapping, preserve Enter/Escape/Space, and respect disabled confirm', async ({ page }) => {
+  await loadAnonymous(page)
+  const pageErrors: string[] = []
+  page.on('pageerror', err => pageErrors.push(String(err)))
+
+  const modal = page.locator('.background.visible .modal')
+  const litState = () =>
+    page.evaluate(() => {
+      const els = [...document.querySelectorAll('.background.visible .modal .button.lit')] as HTMLElement[]
+      return els.map(el => {
+        const cs = getComputedStyle(el)
+        return {
+          text: el.textContent?.trim() ?? '',
+          kind: el.classList.contains('cancel')
+            ? 'cancel'
+            : el.classList.contains('extra')
+              ? 'extra'
+              : el.classList.contains('confirm')
+                ? 'confirm'
+                : 'other',
+          enabled: el.classList.contains('enabled'),
+          bg: cs.backgroundColor,
+          color: cs.color,
+          outline: cs.outlineStyle == 'none' ? 'none' : `${cs.outlineWidth} ${cs.outlineStyle} ${cs.outlineColor}`,
+        }
+      })
+    })
+  const openModal = (content: string, opts: Record<string, unknown>) =>
+    page.evaluate(
+      ([c, o]) => {
+        const w = window as any
+        w.__mk = { settled: false, value: undefined, calls: [] as string[] }
+        const withCallbacks: Record<string, unknown> = { ...o }
+        if (o.trackConfirm) {
+          delete withCallbacks.trackConfirm
+          withCallbacks.onConfirm = (v: unknown) => w.__mk.calls.push(`confirm:${JSON.stringify(v)}`)
+        }
+        if (o.trackCancel) {
+          delete withCallbacks.trackCancel
+          withCallbacks.onCancel = () => w.__mk.calls.push('cancel')
+        }
+        if (o.trackExtra) {
+          delete withCallbacks.trackExtra
+          withCallbacks.onExtra = () => w.__mk.calls.push('extra')
+        }
+        if (o.disableConfirm) {
+          delete withCallbacks.disableConfirm
+          withCallbacks.canConfirm = () => false
+        }
+        const p = w._modal(c, withCallbacks)
+        w.__mk.modal = p
+        w.__mk.promise = p.then((v: unknown) => {
+          w.__mk.settled = true
+          w.__mk.value = v
+        })
+      },
+      [content, opts] as const
+    )
+  const result = () =>
+    page.evaluate(() => {
+      const mk = (window as any).__mk
+      return { settled: mk.settled as boolean, value: mk.value, calls: mk.calls as string[] }
+    })
+
+  const buttonLooks = () =>
+    page.evaluate(() => {
+      const read = (sel: string) => {
+        const el = document.querySelector(sel) as HTMLElement | null
+        if (!el) return null
+        const cs = getComputedStyle(el)
+        return {
+          lit: el.classList.contains('lit'),
+          bg: cs.backgroundColor,
+          outline: cs.outlineStyle == 'none' ? 'none' : `${cs.outlineWidth} ${cs.outlineStyle} ${cs.outlineColor}`,
+        }
+      }
+      return {
+        cancel: read('.background.visible .modal .button.cancel'),
+        confirm: read('.background.visible .modal .button.confirm'),
+      }
+    })
+
+  // 0. Parked mouse on Cancel: hover paints red fill with NO outline; first arrow adds the blue outline cue
+  //    to lit Cancel; second arrow moves the outline cue to Confirm while hovered Cancel keeps red fill with NO outline
+  await openModal('Parked pointer dialog', { confirm: 'OK', cancel: 'Cancel' })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  const cancelBox = await modal.locator('.button.cancel').boundingBox()
+  expect(cancelBox, 'cancel button has bounding box').toBeTruthy()
+  try {
+    await page.mouse.move(cancelBox!.x + cancelBox!.width / 2, cancelBox!.y + cancelBox!.height / 2)
+    await expect
+      .poll(buttonLooks, { message: 'parked mouse on Cancel before first arrow: hover fill, no outline cue' })
+      .toEqual({
+        cancel: { lit: false, bg: 'rgb(255, 85, 85)', outline: 'none' },
+        confirm: { lit: false, bg: 'rgb(255, 255, 255)', outline: 'none' },
+      })
+
+    await page.keyboard.press('ArrowRight')
+    expect(await buttonLooks(), 'parked mouse on Cancel: first arrow adds blue outline cue to lit Cancel').toEqual({
+      cancel: { lit: true, bg: 'rgb(255, 85, 85)', outline: '2px solid rgb(85, 153, 255)' },
+      confirm: { lit: false, bg: 'rgb(255, 255, 255)', outline: 'none' },
+    })
+
+    await page.keyboard.press('ArrowRight')
+    expect(
+      await buttonLooks(),
+      'parked mouse on Cancel: second arrow moves outline cue to Confirm while hovered Cancel keeps fill with no outline'
+    ).toEqual({
+      cancel: { lit: false, bg: 'rgb(255, 85, 85)', outline: 'none' },
+      confirm: { lit: true, bg: 'rgb(68, 187, 68)', outline: '2px solid rgb(85, 153, 255)' },
+    })
+  } finally {
+    await page.mouse.move(0, 0)
+    await page.keyboard.press('Escape')
+  }
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+
+  // 1. Two buttons (cancel + confirm): starts unlit, moves without wrapping, Up/Down keep lit individually, Space does nothing, Enter activates lit cancel
+  await openModal('Two-button dialog', {
+    confirm: 'OK',
+    cancel: 'Cancel',
+    trackConfirm: true,
+    trackCancel: true,
+  })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  expect(await litState(), 'no button lit at opening').toEqual([])
+
+  await page.keyboard.press('ArrowRight')
+  expect(await litState(), 'first arrow lights cancel with red fill and blue outline').toEqual([
+    {
+      text: 'Cancel',
+      kind: 'cancel',
+      enabled: false,
+      bg: 'rgb(255, 85, 85)',
+      color: 'rgb(255, 255, 255)',
+      outline: '2px solid rgb(85, 153, 255)',
+    },
+  ])
+  await page.keyboard.press('ArrowLeft')
+  expect((await litState()).map(x => x.kind), 'Left at left end does not wrap').toEqual(['cancel'])
+  await page.keyboard.press('ArrowUp')
+  expect((await litState()).map(x => x.kind), 'Up leaves lit cancel unchanged').toEqual(['cancel'])
+  await page.keyboard.press('ArrowDown')
+  expect((await litState()).map(x => x.kind), 'Down leaves lit cancel unchanged').toEqual(['cancel'])
+
+  await page.keyboard.press('ArrowRight')
+  expect(await litState(), 'Right moves light to confirm with green fill and blue outline').toEqual([
+    {
+      text: 'OK',
+      kind: 'confirm',
+      enabled: true,
+      bg: 'rgb(68, 187, 68)',
+      color: 'rgb(255, 255, 255)',
+      outline: '2px solid rgb(85, 153, 255)',
+    },
+  ])
+  await page.keyboard.press('ArrowRight')
+  expect((await litState()).map(x => x.kind), 'Right at right end does not wrap').toEqual(['confirm'])
+  await page.keyboard.press('ArrowUp')
+  expect((await litState()).map(x => x.kind), 'Up leaves lit confirm unchanged').toEqual(['confirm'])
+  await page.keyboard.press('ArrowDown')
+  expect((await litState()).map(x => x.kind), 'Down leaves lit confirm unchanged').toEqual(['confirm'])
+
+  await page.keyboard.press('ArrowLeft')
+  expect((await litState()).map(x => x.kind), 'Left moves light back to cancel').toEqual(['cancel'])
+  await page.keyboard.press('Space')
+  await timersRun(page)
+  await expect(modal, 'Space presses nothing while cancel is lit').toBeVisible()
+  expect(await result(), 'Space leaves dialog unsettled').toEqual({ settled: false, value: undefined, calls: [] })
+  expect((await litState()).map(x => x.kind), 'Space keeps cancel lit').toEqual(['cancel'])
+
+  await page.keyboard.press('Enter')
+  await expect(modal, 'Enter on lit cancel closes dialog').toBeHidden({ timeout: 5_000 })
+  await expect.poll(result, { message: 'Enter on lit cancel resolves false and runs onCancel' }).toEqual({
+    settled: true,
+    value: false,
+    calls: ['cancel'],
+  })
+
+  // 2. Same two-button dialog with Enter and no arrow confirms as today
+  await openModal('Unlit confirm dialog', {
+    confirm: 'OK',
+    cancel: 'Cancel',
+    trackConfirm: true,
+    trackCancel: true,
+  })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  expect(await litState(), 'unlit before plain Enter').toEqual([])
+  await page.keyboard.press('Enter')
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+  await expect.poll(result, { message: 'Enter with no arrow confirms' }).toEqual({
+    settled: true,
+    value: true,
+    calls: ['confirm:true'],
+  })
+
+  // 2b. Enter on an enabled lit confirm button confirms and calls onConfirm
+  await openModal('Enabled lit confirm dialog', {
+    confirm: 'OK',
+    cancel: 'Cancel',
+    trackConfirm: true,
+    trackCancel: true,
+  })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('ArrowRight')
+  expect((await litState()).map(x => [x.kind, x.enabled]), 'confirm is lit and enabled').toEqual([['confirm', true]])
+  await page.keyboard.press('Enter')
+  await expect(modal, 'Enter on enabled lit confirm closes dialog').toBeHidden({ timeout: 5_000 })
+  await expect.poll(result, { message: 'Enter on enabled lit confirm resolves true and runs onConfirm' }).toEqual({
+    settled: true,
+    value: true,
+    calls: ['confirm:true'],
+  })
+
+  // 3. Same two-button dialog: Escape still cancels even when confirm is lit
+  await openModal('Escape cancel dialog', {
+    confirm: 'OK',
+    cancel: 'Cancel',
+    trackConfirm: true,
+    trackCancel: true,
+  })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('ArrowRight')
+  expect((await litState()).map(x => x.kind), 'confirm lit before Escape').toEqual(['confirm'])
+  await page.keyboard.press('Escape')
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+  await expect.poll(result, { message: 'Escape cancels even with confirm lit' }).toEqual({
+    settled: true,
+    value: false,
+    calls: ['cancel'],
+  })
+
+  // 4. Three buttons (cancel, extra, confirm): order of stops and Enter on lit extra
+  await openModal('Three-button dialog', {
+    confirm: 'Delete item',
+    extra: 'Delete subtree',
+    cancel: 'Cancel',
+    trackConfirm: true,
+    trackCancel: true,
+    trackExtra: true,
+  })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  expect(await litState(), 'three-button dialog starts unlit').toEqual([])
+  await page.keyboard.press('ArrowLeft')
+  expect((await litState()).map(x => x.kind), 'first arrow (Left) lights cancel').toEqual(['cancel'])
+  await page.keyboard.press('ArrowRight')
+  expect(await litState(), 'second stop is extra with blue fill and blue outline').toEqual([
+    {
+      text: 'Delete subtree',
+      kind: 'extra',
+      enabled: false,
+      bg: 'rgb(85, 153, 255)',
+      color: 'rgb(255, 255, 255)',
+      outline: '2px solid rgb(85, 153, 255)',
+    },
+  ])
+  await page.keyboard.press('ArrowRight')
+  expect((await litState()).map(x => x.kind), 'third stop is confirm').toEqual(['confirm'])
+  await page.keyboard.press('ArrowRight')
+  expect((await litState()).map(x => x.kind), 'stops at confirm end').toEqual(['confirm'])
+  await page.keyboard.press('ArrowLeft')
+  expect((await litState()).map(x => x.kind), 'steps back to extra').toEqual(['extra'])
+  await page.keyboard.press('Space')
+  await timersRun(page)
+  await expect(modal, 'Space presses nothing on lit extra').toBeVisible()
+  await page.keyboard.press('Enter')
+  await expect(modal, 'Enter on lit extra closes dialog').toBeHidden({ timeout: 5_000 })
+  await expect.poll(result, { message: 'Enter on lit extra resolves extra and runs onExtra' }).toEqual({
+    settled: true,
+    value: 'extra',
+    calls: ['extra'],
+  })
+
+  // 5. Up or Down as first arrow lights the first shown button
+  await openModal('Up first dialog', { confirm: 'OK', cancel: 'Cancel' })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  await page.keyboard.press('ArrowUp')
+  expect((await litState()).map(x => x.kind), 'Up as first arrow lights cancel').toEqual(['cancel'])
+  await page.keyboard.press('Escape')
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+
+  await openModal('Down first dialog', { confirm: 'OK', extra: 'Other' })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  await page.keyboard.press('ArrowDown')
+  expect((await litState()).map(x => x.kind), 'Down as first arrow lights first shown button (extra)').toEqual(['extra'])
+  await page.evaluate(() => (window as any)._modal_close())
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+
+  // 6. Disabled confirm button: lit with gray disabled fill and blue outline, Enter does nothing
+  await openModal('Disabled confirm dialog', {
+    confirm: 'Save',
+    cancel: 'Cancel',
+    disableConfirm: true,
+    trackConfirm: true,
+    trackCancel: true,
+  })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('ArrowRight')
+  expect(await litState(), 'disabled confirm stays gray with blue outline when lit').toEqual([
+    {
+      text: 'Save',
+      kind: 'confirm',
+      enabled: false,
+      bg: 'rgb(221, 221, 221)',
+      color: 'rgb(153, 153, 153)',
+      outline: '2px solid rgb(85, 153, 255)',
+    },
+  ])
+  await page.keyboard.press('Enter')
+  await timersRun(page)
+  await expect(modal, 'Enter on lit disabled confirm leaves dialog open').toBeVisible()
+  expect(await result(), 'Enter on lit disabled confirm does not confirm').toEqual({
+    settled: false,
+    value: undefined,
+    calls: [],
+  })
+  await page.keyboard.press('ArrowLeft')
+  expect((await litState()).map(x => x.kind), 'can still step back from disabled confirm to cancel').toEqual(['cancel'])
+  await page.keyboard.press('Enter')
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+  await expect.poll(result, { message: 'Enter on lit cancel still cancels after disabled confirm' }).toEqual({
+    settled: true,
+    value: false,
+    calls: ['cancel'],
+  })
+
+  // 7. Deterministic timer-race regressions: Enter acts on the choice captured at keydown,
+  //    drops a lit choice invalidated or replaced before the timer, and never substitutes Confirm
+  // (a) Two buttons: Cancel lit, then Enter + Right in one evaluate -> cancels, never confirms
+  await openModal('Regression a dialog', {
+    confirm: 'OK',
+    cancel: 'Cancel',
+    trackConfirm: true,
+    trackCancel: true,
+  })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  await page.keyboard.press('ArrowRight')
+  expect((await litState()).map(x => x.kind), 'regression (a): cancel lit before Enter+Right').toEqual(['cancel'])
+  await page.evaluate(() => {
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }))
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true, cancelable: true }))
+  })
+  await timersRun(page)
+  await expect(modal, 'regression (a): dialog closed').toBeHidden({ timeout: 5_000 })
+  await expect
+    .poll(result, { message: 'regression (a): Cancel lit then Enter+Right before timer cancels and never confirms' })
+    .toEqual({ settled: true, value: false, calls: ['cancel'] })
+
+  // (b) Three buttons: Cancel lit, then Enter + Right in one evaluate -> cancels, never extra
+  await openModal('Regression b dialog', {
+    confirm: 'Delete item',
+    extra: 'Delete subtree',
+    cancel: 'Cancel',
+    trackConfirm: true,
+    trackCancel: true,
+    trackExtra: true,
+  })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  await page.keyboard.press('ArrowRight')
+  expect((await litState()).map(x => x.kind), 'regression (b): cancel lit before Enter+Right').toEqual(['cancel'])
+  await page.evaluate(() => {
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }))
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true, cancelable: true }))
+  })
+  await timersRun(page)
+  await expect(modal, 'regression (b): dialog closed').toBeHidden({ timeout: 5_000 })
+  await expect
+    .poll(result, { message: 'regression (b): three-button Cancel lit then Enter+Right cancels and never triggers extra' })
+    .toEqual({ settled: true, value: false, calls: ['cancel'] })
+
+  // (c) Unlit Enter then Right in one evaluate -> confirms as before
+  await openModal('Regression c dialog', {
+    confirm: 'OK',
+    cancel: 'Cancel',
+    trackConfirm: true,
+    trackCancel: true,
+  })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  expect(await litState(), 'regression (c): unlit before Enter+Right').toEqual([])
+  await page.evaluate(() => {
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }))
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true, cancelable: true }))
+  })
+  await timersRun(page)
+  await expect(modal, 'regression (c): dialog closed').toBeHidden({ timeout: 5_000 })
+  await expect
+    .poll(result, { message: 'regression (c): unlit Enter then Right confirms as before' })
+    .toEqual({ settled: true, value: true, calls: ['confirm:true'] })
+
+  // (d) Cancel lit, Enter, then update() relabels Confirm before timer -> nothing runs and dialog stays open
+  await openModal('Regression d dialog', {
+    confirm: 'OK',
+    cancel: 'Cancel',
+    trackConfirm: true,
+    trackCancel: true,
+  })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  await page.keyboard.press('ArrowRight')
+  expect((await litState()).map(x => x.kind), 'regression (d): cancel lit before Enter+update').toEqual(['cancel'])
+  await page.evaluate(() => {
+    const w = window as any
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }))
+    w._modal_update(w.__mk.modal, { confirm: 'Proceed' })
+  })
+  await timersRun(page)
+  expect(await result(), 'regression (d): button update before timer drops lit Enter with no callbacks').toEqual({
+    settled: false,
+    value: undefined,
+    calls: [],
+  })
+  await expect(modal, 'regression (d): dialog stays open after button update invalidated lit Enter').toBeVisible()
+  expect(await litState(), 'regression (d): light cleared by button update').toEqual([])
+  await page.evaluate(() => (window as any)._modal_close())
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+
+  // (e) Cancel lit, Enter, then dialog closed with another queued before timer -> queued dialog stays open with no callbacks
+  await openModal('Regression e dialog 1', {
+    confirm: 'OK 1',
+    cancel: 'Cancel 1',
+    trackConfirm: true,
+    trackCancel: true,
+  })
+  await expect(modal).toContainText('Regression e dialog 1', { timeout: 5_000 })
+  await timersRun(page)
+  await page.evaluate(() => {
+    const w = window as any
+    w.__mkNext = { settled: false, value: undefined, calls: [] as string[] }
+    const p2 = w._modal('Regression e dialog 2', {
+      confirm: 'OK 2',
+      cancel: 'Cancel 2',
+      onConfirm: (v: unknown) => w.__mkNext.calls.push(`confirm:${JSON.stringify(v)}`),
+      onCancel: () => w.__mkNext.calls.push('cancel'),
+    })
+    w.__mkNext.modal = p2
+    p2.then((v: unknown) => {
+      w.__mkNext.settled = true
+      w.__mkNext.value = v
+    })
+  })
+  await page.keyboard.press('ArrowRight')
+  expect((await litState()).map(x => x.kind), 'regression (e): cancel lit before Enter+close').toEqual(['cancel'])
+  await page.evaluate(() => {
+    const w = window as any
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }))
+    w._modal_close(w.__mk.modal)
+  })
+  await timersRun(page)
+  expect(
+    await page.evaluate(() => {
+      const n = (window as any).__mkNext
+      return { settled: n.settled as boolean, value: n.value, calls: n.calls as string[] }
+    }),
+    'regression (e): queued dialog stays open with no callbacks after stale lit Enter'
+  ).toEqual({ settled: false, value: undefined, calls: [] })
+  await expect(modal, 'regression (e): queued dialog 2 remains visible').toContainText('Regression e dialog 2')
+  await page.evaluate(() => (window as any)._modal_close())
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+
+  // (f) Disabled lit Confirm, Enter, then enabled before timer -> nothing runs and dialog stays open
+  await openModal('Regression f dialog', {
+    confirm: 'Save',
+    cancel: 'Cancel',
+    disableConfirm: true,
+    trackConfirm: true,
+    trackCancel: true,
+  })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('ArrowRight')
+  expect((await litState()).map(x => [x.kind, x.enabled]), 'regression (f): confirm lit and disabled').toEqual([['confirm', false]])
+  await page.evaluate(() => {
+    const w = window as any
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }))
+    w._modal_update(w.__mk.modal, { canConfirm: () => true })
+  })
+  await timersRun(page)
+  expect(await result(), 'regression (f): disabled lit Confirm enabled before timer runs nothing').toEqual({
+    settled: false,
+    value: undefined,
+    calls: [],
+  })
+  await expect(modal, 'regression (f): dialog stays open').toBeVisible()
+  await page.evaluate(() => (window as any)._modal_close())
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+
+  // (g) Enter and Escape sent to `document` itself (a target without `closest`) confirm and cancel as before
+  for (const [key, expected] of [
+    ['Enter', { settled: true, value: true, calls: ['confirm:true'] }],
+    ['Escape', { settled: true, value: false, calls: ['cancel'] }],
+  ] as const) {
+    await openModal(`Regression g dialog (${key})`, { confirm: 'OK', cancel: 'Cancel', trackConfirm: true, trackCancel: true })
+    await expect(modal).toBeVisible({ timeout: 5_000 })
+    await timersRun(page)
+    await page.evaluate(k => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: k, code: k, bubbles: true, cancelable: true }))
+    }, key)
+    await expect.poll(result, { message: `regression (g): ${key} sent to the document acts as before` }).toEqual(expected)
+    await expect(modal).toBeHidden({ timeout: 5_000 })
+  }
+
+  expect(pageErrors, 'no pageerror during modal navigation test').toEqual([])
+})
+
+test('modal arrow keys yield to focused fields and content handlers, clear on field focus, ignore modifiers, opening key, and repeats, and start each dialog unlit', async ({ page }) => {
+  await loadAnonymous(page)
+  const pageErrors: string[] = []
+  page.on('pageerror', err => pageErrors.push(String(err)))
+
+  const modal = page.locator('.background.visible .modal')
+  const litKinds = () =>
+    page.evaluate(() =>
+      [...document.querySelectorAll('.background.visible .modal .button.lit')].map(el =>
+        el.classList.contains('cancel')
+          ? 'cancel'
+          : el.classList.contains('extra')
+            ? 'extra'
+            : el.classList.contains('confirm')
+              ? 'confirm'
+              : 'other'
+      )
+    )
+  const inputSel = (selector: string) =>
+    page.evaluate(sel => {
+      const inp = document.querySelector(sel) as HTMLInputElement | HTMLTextAreaElement | null
+      return inp && { value: inp.value, start: inp.selectionStart, end: inp.selectionEnd, focused: document.activeElement === inp }
+    }, selector)
+
+  // 1. Focused link and focused tabindex="0" element inside dialog content keep arrow keys:
+  //    nothing lit, not defaultPrevented, and event reaches a window listener registered after the app's
+  await page.evaluate(() => {
+    const w = window as any
+    w.__mkWinSeen = [] as { key: string; targetId: string; defaultPrevented: boolean; cancelBubble: boolean }[]
+    w.__mkWinProbe = (e: KeyboardEvent) => {
+      if (e.key.startsWith('Arrow')) {
+        w.__mkWinSeen.push({
+          key: e.key,
+          targetId: (e.target as HTMLElement | null)?.id ?? '',
+          defaultPrevented: e.defaultPrevented,
+          cancelBubble: e.cancelBubble,
+        })
+      }
+    }
+    window.addEventListener('keydown', w.__mkWinProbe)
+    void w._modal(
+      '<a href="#top" id="inner-link">content link</a><div id="inner-tab" tabindex="0">tab box</div>',
+      { confirm: 'OK', cancel: 'Cancel' }
+    )
+  })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  try {
+    await page.locator('#inner-link').focus()
+    await page.keyboard.press('ArrowRight')
+    expect(
+      {
+        lit: await litKinds(),
+        seen: await page.evaluate(() => (window as any).__mkWinSeen),
+      },
+      'focused link in content keeps ArrowRight: unlit, not defaultPrevented, not cancelBubble, reaches window listener'
+    ).toEqual({
+      lit: [],
+      seen: [{ key: 'ArrowRight', targetId: 'inner-link', defaultPrevented: false, cancelBubble: false }],
+    })
+
+    await page.evaluate(() => {
+      ;(window as any).__mkWinSeen.length = 0
+    })
+    await page.locator('#inner-tab').focus()
+    await page.keyboard.press('ArrowLeft')
+    expect(
+      {
+        lit: await litKinds(),
+        seen: await page.evaluate(() => (window as any).__mkWinSeen),
+      },
+      'focused tabindex element in content keeps ArrowLeft: unlit, not defaultPrevented, not cancelBubble, reaches window listener'
+    ).toEqual({
+      lit: [],
+      seen: [{ key: 'ArrowLeft', targetId: 'inner-tab', defaultPrevented: false, cancelBubble: false }],
+    })
+  } finally {
+    await page.evaluate(() => {
+      const w = window as any
+      if (w.__mkWinProbe) window.removeEventListener('keydown', w.__mkWinProbe)
+      delete w.__mkWinProbe
+      delete w.__mkWinSeen
+      w._modal_close()
+    })
+  }
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+
+  // 2. Plain text field: arrows move caret and light nothing, Enter confirms typed value
+  await page.evaluate(() => {
+    const w = window as any
+    w.__mkRes = { done: false, value: undefined }
+    w._modal('Enter text', { input: 'hello', confirm: 'OK', cancel: 'Cancel' }).then((v: unknown) => {
+      w.__mkRes = { done: true, value: v }
+    })
+  })
+  const modalInput = page.locator('#modal-input')
+  await expect(modalInput, 'plain modal input auto-focused').toBeFocused({ timeout: 5_000 })
+  await page.keyboard.press('ArrowRight')
+  expect(await inputSel('#modal-input'), 'ArrowRight collapses selection to end').toEqual({
+    value: 'hello',
+    start: 5,
+    end: 5,
+    focused: true,
+  })
+  await page.keyboard.press('ArrowLeft')
+  await page.keyboard.press('ArrowLeft')
+  expect(await inputSel('#modal-input'), 'ArrowLeft moves caret inside plain input').toEqual({
+    value: 'hello',
+    start: 3,
+    end: 3,
+    focused: true,
+  })
+  await page.keyboard.press('ArrowUp')
+  await page.keyboard.press('ArrowDown')
+  expect(await litKinds(), 'arrows in focused plain input light nothing').toEqual([])
+  await page.keyboard.type('!')
+  await page.keyboard.press('Enter')
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+  await expect
+    .poll(() => page.evaluate(() => (window as any).__mkRes), { message: 'Enter confirms plain input value' })
+    .toEqual({ done: true, value: 'hello!' })
+
+  // 2. Password field: arrows move caret and light nothing, Enter confirms typed value
+  await page.evaluate(() => {
+    const w = window as any
+    w.__mkRes = { done: false, value: undefined }
+    w._modal('Enter secret', { input: 'secret', password: true, confirm: 'OK', cancel: 'Cancel' }).then((v: unknown) => {
+      w.__mkRes = { done: true, value: v }
+    })
+  })
+  await expect(modalInput, 'password modal input auto-focused').toBeFocused({ timeout: 5_000 })
+  expect(await modalInput.getAttribute('type'), 'input is password').toBe('password')
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('ArrowLeft')
+  expect(await inputSel('#modal-input'), 'arrows move caret inside password field').toEqual({
+    value: 'secret',
+    start: 5,
+    end: 5,
+    focused: true,
+  })
+  expect(await litKinds(), 'arrows in focused password field light nothing').toEqual([])
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.type('9')
+  await page.keyboard.press('Enter')
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+  await expect
+    .poll(() => page.evaluate(() => (window as any).__mkRes), { message: 'Enter confirms password value' })
+    .toEqual({ done: true, value: 'secret9' })
+
+  // 3. Editable controls inside dialog content (input, textarea, select, contenteditable) keep their arrows and light nothing
+  await page.evaluate(() => {
+    const w = window as any
+    w.__mkRes = { done: false, value: undefined }
+    const html =
+      '<input id="inner-text" value="abcd">' +
+      '<textarea id="inner-ta">xy</textarea>' +
+      '<select id="inner-sel" size="2"><option value="a" selected>A</option><option value="b">B</option></select>' +
+      '<div id="inner-ce" contenteditable="true">edit me</div>'
+    w._modal(html, { confirm: 'OK', cancel: 'Cancel' }).then((v: unknown) => {
+      w.__mkRes = { done: true, value: v }
+    })
+  })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  await page.evaluate(() => {
+    const inp = document.getElementById('inner-text') as HTMLInputElement
+    inp.focus()
+    inp.setSelectionRange(4, 4)
+  })
+  await page.keyboard.press('ArrowLeft')
+  expect(await inputSel('#inner-text'), 'ArrowLeft moves caret inside content input').toEqual({
+    value: 'abcd',
+    start: 3,
+    end: 3,
+    focused: true,
+  })
+  expect(await litKinds(), 'arrows in focused content input light nothing').toEqual([])
+
+  await page.evaluate(() => {
+    const ta = document.getElementById('inner-ta') as HTMLTextAreaElement
+    ta.focus()
+    ta.setSelectionRange(2, 2)
+  })
+  await page.keyboard.press('ArrowLeft')
+  expect(await inputSel('#inner-ta'), 'ArrowLeft moves caret inside content textarea').toEqual({
+    value: 'xy',
+    start: 1,
+    end: 1,
+    focused: true,
+  })
+  expect(await litKinds(), 'arrows in focused content textarea light nothing').toEqual([])
+
+  await page.evaluate(() => (document.getElementById('inner-sel') as HTMLSelectElement).focus())
+  await page.keyboard.press('ArrowDown')
+  expect(
+    await page.evaluate(() => (document.getElementById('inner-sel') as HTMLSelectElement).value),
+    'ArrowDown changes selected value in focused content select'
+  ).toBe('b')
+  expect(await litKinds(), 'arrows in focused content select light nothing').toEqual([])
+
+  await page.evaluate(() => {
+    const ce = document.getElementById('inner-ce') as HTMLElement
+    ce.focus()
+    window.getSelection()!.collapse(ce.firstChild!, 4)
+  })
+  await page.keyboard.press('ArrowRight')
+  expect(
+    await page.evaluate(() => window.getSelection()!.focusOffset),
+    'ArrowRight moves caret inside contenteditable'
+  ).toBe(5)
+  await page.keyboard.press('ArrowLeft')
+  expect(
+    await page.evaluate(() => window.getSelection()!.focusOffset),
+    'ArrowLeft moves caret back inside contenteditable'
+  ).toBe(4)
+  expect(await litKinds(), 'arrows in focused contenteditable light nothing').toEqual([])
+
+  await page.evaluate(() => (document.getElementById('inner-text') as HTMLInputElement).focus())
+  await page.keyboard.press('Enter')
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+  await expect
+    .poll(() => page.evaluate(() => (window as any).__mkRes), { message: 'Enter confirms dialog with content input focused' })
+    .toEqual({ done: true, value: true })
+
+  // 4. Lit button, then focus enters the field: light goes out immediately, and Enter confirms
+  await page.evaluate(() => {
+    const w = window as any
+    w.__mkRes = { done: false, value: undefined }
+    w._modal('Blur and refocus', { input: 'keep me', confirm: 'OK', cancel: 'Cancel' }).then((v: unknown) => {
+      w.__mkRes = { done: true, value: v }
+    })
+  })
+  await expect(modalInput).toBeFocused({ timeout: 5_000 })
+  await page.evaluate(() => (document.getElementById('modal-input') as HTMLElement).blur())
+  await page.keyboard.press('ArrowRight')
+  expect(await litKinds(), 'arrow lights cancel once field is blurred').toEqual(['cancel'])
+  await modalInput.focus()
+  expect(await litKinds(), 'focusing field clears the lit button immediately').toEqual([])
+  await page.keyboard.press('Enter')
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+  await expect
+    .poll(() => page.evaluate(() => (window as any).__mkRes), { message: 'Enter after refocus confirms with input value' })
+    .toEqual({ done: true, value: 'keep me' })
+
+  // Also check lit button cleared when focus enters a content <input>
+  await page.evaluate(() => {
+    const w = window as any
+    w.__mkRes = { done: false, value: undefined }
+    w._modal('<input id="inner-refocus" value="v">', { confirm: 'OK', cancel: 'Cancel' }).then((v: unknown) => {
+      w.__mkRes = { done: true, value: v }
+    })
+  })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  await page.keyboard.press('ArrowRight')
+  expect(await litKinds(), 'cancel lit before focusing content input').toEqual(['cancel'])
+  await page.locator('#inner-refocus').focus()
+  expect(await litKinds(), 'focusing content input clears the lit button immediately').toEqual([])
+  await page.keyboard.press('Enter')
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+  await expect
+    .poll(() => page.evaluate(() => (window as any).__mkRes), { message: 'Enter confirms after content input cleared light' })
+    .toEqual({ done: true, value: true })
+
+  // Also check lit button cleared when focus enters a link in content, and Enter confirms
+  await page.evaluate(() => {
+    const w = window as any
+    w.__mkRes = { done: false, value: undefined }
+    w._modal('<a href="#top" id="inner-link-refocus">content link</a>', { confirm: 'OK', cancel: 'Cancel' }).then(
+      (v: unknown) => {
+        w.__mkRes = { done: true, value: v }
+      }
+    )
+  })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  await page.keyboard.press('ArrowRight')
+  expect(await litKinds(), 'cancel lit before focusing content link').toEqual(['cancel'])
+  await page.locator('#inner-link-refocus').focus()
+  expect(await litKinds(), 'focusing content link clears the lit button immediately').toEqual([])
+  await page.keyboard.press('Enter')
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+  await expect
+    .poll(() => page.evaluate(() => (window as any).__mkRes), { message: 'Enter confirms after content link cleared light' })
+    .toEqual({ done: true, value: true })
+
+  // Also check hardened focus: content input whose own handler stops focusin still clears light (captured on .modal),
+  // an arrow dispatched on document.body while it holds focus lights nothing (contains(activeElement)), and Enter confirms
+  await page.evaluate(() => {
+    const w = window as any
+    w.__mkRes = { done: false, value: undefined }
+    w.__mkStopFocusInRan = 0
+    w._modal('<input id="stop-focusin" value="x">', { confirm: 'OK', cancel: 'Cancel' }).then((v: unknown) => {
+      w.__mkRes = { done: true, value: v }
+    })
+  })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  await page.evaluate(() => {
+    const inp = document.getElementById('stop-focusin') as HTMLInputElement
+    inp.addEventListener('focusin', e => {
+      e.stopPropagation()
+      ;(window as any).__mkStopFocusInRan++
+    })
+  })
+  await page.keyboard.press('ArrowRight')
+  expect(await litKinds(), 'cancel lit before focusing content input that stops focusin').toEqual(['cancel'])
+  await page.locator('#stop-focusin').focus()
+  expect(
+    await page.evaluate(() => (window as any).__mkStopFocusInRan),
+    'content input focusin handler ran and stopped propagation'
+  ).toBe(1)
+  expect(await litKinds(), 'capture-phase focusin on .modal still cleared lit button').toEqual([])
+  await page.evaluate(() => {
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true, cancelable: true }))
+  })
+  expect(await litKinds(), 'arrow on body while focus is inside .modal moves no light').toEqual([])
+  await page.keyboard.press('Enter')
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+  await expect
+    .poll(() => page.evaluate(() => (window as any).__mkRes), { message: 'Enter in content input stopping focusin confirms and never cancels' })
+    .toEqual({ done: true, value: true })
+
+  // 5. Opening keydown and held arrow repeats move no light
+  await page.evaluate(() => {
+    document.addEventListener(
+      'keydown',
+      e => {
+        if (e.key == 'ArrowRight') void (window as any)._modal('Opened by arrow', { confirm: 'OK', cancel: 'Cancel' })
+      },
+      { once: true }
+    )
+  })
+  await page.keyboard.down('ArrowRight')
+  await expect(modal, 'opening ArrowRight showed dialog').toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  expect(await litKinds(), 'keydown that opened dialog moves no light').toEqual([])
+  await page.keyboard.down('ArrowRight') // held repeat while unlit
+  await timersRun(page)
+  expect(await litKinds(), 'held arrow repeat while unlit moves no light').toEqual([])
+  await page.keyboard.up('ArrowRight')
+
+  await page.keyboard.down('ArrowRight') // fresh press lights cancel
+  expect(await litKinds(), 'fresh ArrowRight lights cancel').toEqual(['cancel'])
+  await page.keyboard.down('ArrowRight') // held repeat while cancel is lit
+  await timersRun(page)
+  expect(await litKinds(), 'held arrow repeat while lit does not advance to confirm').toEqual(['cancel'])
+  await page.keyboard.up('ArrowRight')
+
+  // 6. Modifiers move no light (both while lit and while unlit)
+  for (const mod of ['Control', 'Alt', 'Meta', 'Shift']) {
+    await page.keyboard.press(`${mod}+ArrowRight`)
+    expect(await litKinds(), `${mod}+ArrowRight does not move lit cancel`).toEqual(['cancel'])
+  }
+  await page.keyboard.press('Escape')
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+
+  // 7. Second dialog after the first starts unlit, modifiers while unlit move no light, queued dialog starts unlit, button update clears light
+  await page.evaluate(() => {
+    const w = window as any
+    w.__mkP1 = w._modal('Second dialog', { confirm: 'OK', cancel: 'Cancel' })
+    w.__mkP2 = w._modal('Queued third dialog', { confirm: 'OK', cancel: 'Cancel' })
+  })
+  await expect(modal).toContainText('Second dialog', { timeout: 5_000 })
+  await timersRun(page)
+  expect(await litKinds(), 'second dialog starts unlit after first closed with cancel lit').toEqual([])
+  for (const mod of ['Control', 'Alt', 'Meta', 'Shift']) {
+    await page.keyboard.press(`${mod}+ArrowRight`)
+    expect(await litKinds(), `${mod}+ArrowRight while unlit lights nothing`).toEqual([])
+  }
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('ArrowRight')
+  expect(await litKinds(), 'confirm lit on second dialog before closing to queued third').toEqual(['confirm'])
+  await page.evaluate(() => void (window as any)._modal_close((window as any).__mkP1))
+  await expect(modal).toContainText('Queued third dialog', { timeout: 5_000 })
+  await timersRun(page)
+  expect(await litKinds(), 'queued dialog starts unlit').toEqual([])
+  await page.keyboard.press('ArrowRight')
+  expect(await litKinds(), 'cancel lit on third dialog').toEqual(['cancel'])
+  await page.evaluate(() => void (window as any)._modal_update((window as any).__mkP2, { confirm: 'Proceed' }))
+  expect(await litKinds(), 'changing buttons via _modal_update clears the light').toEqual([])
+  await page.evaluate(() => (window as any)._modal_close())
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+
+  // 8. A field of the page (outside .modal) holding focus while the dialog is open:
+  //    the dialog already stops and prevents its keys today, so an arrow lights the first button
+  //    and the page field's caret does not move
+  await page.evaluate(() => {
+    const inp = document.createElement('input')
+    inp.id = 'mk-page-field'
+    inp.value = 'outside'
+    document.body.appendChild(inp)
+    void (window as any)._modal('Page field focused', { confirm: 'OK', cancel: 'Cancel' })
+  })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  try {
+    await page.evaluate(() => {
+      const inp = document.getElementById('mk-page-field') as HTMLInputElement
+      inp.focus()
+      inp.setSelectionRange(3, 3)
+    })
+    expect(await inputSel('#mk-page-field'), 'precondition: page field focused outside modal at caret 3').toEqual({
+      value: 'outside',
+      start: 3,
+      end: 3,
+      focused: true,
+    })
+    expect(await litKinds(), 'precondition: unlit before arrow from page field').toEqual([])
+    await page.keyboard.press('ArrowRight')
+    expect(await litKinds(), 'arrow with page field focused lights first dialog button').toEqual(['cancel'])
+    expect(await inputSel('#mk-page-field'), 'page field caret does not move when dialog handles arrow').toEqual({
+      value: 'outside',
+      start: 3,
+      end: 3,
+      focused: true,
+    })
+  } finally {
+    await page.evaluate(() => {
+      document.getElementById('mk-page-field')?.remove()
+      ;(window as any)._modal_close()
+    })
+  }
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+
+  // 9. A dialog whose content handles an arrow key itself keeps it (element inside .modal,
+  //    document preventDefault without stopPropagation, and capture-phase listener)
+  await page.evaluate(() => {
+    const w = window as any
+    w.__mkOwned = [] as string[]
+    void w._modal('<div id="own-keys" tabindex="0">custom key owner</div>', { confirm: 'OK', cancel: 'Cancel' })
+  })
+  await expect(modal).toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  await page.evaluate(() => {
+    const w = window as any
+    const box = document.getElementById('own-keys') as HTMLElement
+    box.addEventListener('keydown', e => {
+      if (e.key == 'ArrowRight') {
+        e.preventDefault() // keeps key without stopPropagation
+        w.__mkOwned.push('preventDefault:ArrowRight')
+      } else if (e.key == 'ArrowLeft') {
+        e.stopPropagation() // keeps key by stopping propagation
+        w.__mkOwned.push('stopPropagation:ArrowLeft')
+      }
+    })
+    w.__mkDocPrevent = (e: KeyboardEvent) => {
+      if (e.key == 'ArrowUp') {
+        e.preventDefault() // keeps key from document bubble without stopPropagation
+        w.__mkOwned.push('docPreventDefault:ArrowUp')
+      }
+    }
+    w.__mkCapture = (e: KeyboardEvent) => {
+      if (e.key == 'ArrowDown') {
+        e.preventDefault()
+        e.stopPropagation()
+        w.__mkOwned.push('capture:ArrowDown')
+      }
+    }
+    document.addEventListener('keydown', w.__mkDocPrevent)
+    window.addEventListener('keydown', w.__mkCapture, true)
+    box.focus()
+  })
+  try {
+    await page.keyboard.press('ArrowRight')
+    await page.keyboard.press('ArrowLeft')
+    await page.evaluate(() => (document.getElementById('own-keys') as HTMLElement).blur())
+    await page.keyboard.press('ArrowUp')
+    await page.keyboard.press('ArrowDown')
+    expect(await page.evaluate(() => (window as any).__mkOwned), 'content, document, and capture handlers received their arrow keys').toEqual([
+      'preventDefault:ArrowRight',
+      'stopPropagation:ArrowLeft',
+      'docPreventDefault:ArrowUp',
+      'capture:ArrowDown',
+    ])
+    expect(await litKinds(), 'modal lit nothing for arrows handled by content, document, or capture listener').toEqual([])
+  } finally {
+    await page.evaluate(() => {
+      const w = window as any
+      if (w.__mkDocPrevent) document.removeEventListener('keydown', w.__mkDocPrevent)
+      if (w.__mkCapture) window.removeEventListener('keydown', w.__mkCapture, true)
+      delete w.__mkDocPrevent
+      delete w.__mkCapture
+      w._modal_close()
+    })
+  }
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+
+  expect(pageErrors, 'no pageerror during modal guard and focus test').toEqual([])
 })

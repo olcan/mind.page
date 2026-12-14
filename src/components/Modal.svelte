@@ -27,6 +27,13 @@
   let lastActiveElement = null // element last active when _visible=true (triggering blur and input focus)
   let lastKeyDown: KeyboardEvent = null // the page's last keydown, noted at the window in the capture phase (before its target's and the bubble phase's handlers)
   let keyAtShow: KeyboardEvent = null // lastKeyDown when the visible modal was shown (see onKeyDown)
+  type ModalButton = 'cancel' | 'extra' | 'confirm'
+  let lit: ModalButton | null = null // keyboard-highlighted dialog button (cleared on open, close, button change, or focus inside the dialog)
+  let litResetCount = 0
+  function clearLit() {
+    lit = null
+    litResetCount++
+  }
   let enabled = false
   $: enabled =
     canConfirm(input) && (!images || (selected_images.length > 0 && ready_image_count == selected_images.length))
@@ -76,6 +83,7 @@
             pending_outputs.delete(promise)
             restoreFocus()
             _visible = false
+            clearLit()
             promise_visible = null
             resolve_visible(output)
             resolve_visible = null
@@ -102,6 +110,7 @@
           // console.debug(options, confirm, cancel);
           selected_images = []
           ready_image_count = 0
+          clearLit()
           _visible = true
           keyAtShow = lastKeyDown
           lastActiveElement ??= document.activeElement
@@ -145,6 +154,7 @@
       return promise
     }
     // update visible modal
+    const prevButtons = [cancel, extra, confirm]
     ;({
       content,
       confirm,
@@ -183,6 +193,7 @@
       },
       options
     ))
+    if (cancel !== prevButtons[0] || extra !== prevButtons[1] || confirm !== prevButtons[2]) clearLit()
     return promise
   }
 
@@ -210,6 +221,7 @@
     if (_visible) {
       restoreFocus()
       _visible = false
+      clearLit()
       promise_visible = null
       resolve_visible(output)
       resolve_visible = null
@@ -234,6 +246,7 @@
     if (_visible) {
       restoreFocus()
       _visible = false
+      clearLit()
       promise_visible = null
       resolve_visible(output)
       resolve_visible = null
@@ -249,6 +262,7 @@
     const output = images ? [] : input != null ? null : false
     restoreFocus()
     _visible = false
+    clearLit()
     promise_visible = null
     resolve_visible(output)
     resolve_visible = null
@@ -288,10 +302,40 @@
     // else block
   }
 
+  const ARROW_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'])
+
+  function shownButtons(): ModalButton[] {
+    const out: ModalButton[] = []
+    if (cancel) out.push('cancel')
+    if (extra) out.push('extra')
+    if (confirm) out.push('confirm')
+    return out
+  }
+
+  function onModalFocusIn() {
+    clearLit()
+  }
+
+  function moveLit(key: string, stops: ModalButton[]) {
+    if (!stops.length) return
+    if (lit == null) {
+      lit = stops[0]
+      return
+    }
+    const i = stops.indexOf(lit)
+    if (i < 0) {
+      lit = stops[0]
+      return
+    }
+    if (key == 'ArrowLeft') lit = stops[Math.max(0, i - 1)]
+    else if (key == 'ArrowRight') lit = stops[Math.min(stops.length - 1, i + 1)]
+  }
+
   function onKeyDown(e: KeyboardEvent) {
     const key = eventKey(e) // physical code, except a character on a remapped keycode
     // NOTE: modal is on top of the page and handles ALL key events
     if (!_visible) return // ignore if not visible
+    const alreadyPrevented = e.defaultPrevented
 
     // always stop Enter and Escape
     // also stop all non-modal non-modifier key events as a modal should
@@ -313,10 +357,38 @@
     // listener gets the event first, the modal is still hidden and the check above returns
     if (e.repeat || e == keyAtShow) return
 
+    // (a key sent to the document or the window itself has a target without `closest`: it is outside)
+    const outsideDialog = !(e.target as HTMLElement)?.closest?.('.modal') && !contains(document.activeElement)
+    const stops = shownButtons()
+    const handlesArrow =
+      ARROW_KEYS.has(key) &&
+      outsideDialog &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.shiftKey &&
+      !alreadyPrevented &&
+      stops.length > 0
+    if (handlesArrow) {
+      moveLit(key, stops)
+      return
+    }
+
     // dispatch to keep modal visible and prevent handling by window onKeyDown (in Index.svelte)
+    const shownAtKey = promise_visible
+    const choiceAtKey = key == 'Enter' && outsideDialog ? lit : null
+    const resetAtKey = litResetCount
+    const enabledAtKey = choiceAtKey == 'confirm' && enabled
     setTimeout(() => {
-      if (key == 'Enter') _onConfirm()
-      else if (key == 'Escape') {
+      if (key == 'Enter') {
+        if (choiceAtKey == null) {
+          _onConfirm()
+        } else if (promise_visible === shownAtKey && litResetCount === resetAtKey) {
+          if (choiceAtKey == 'cancel') _onCancel()
+          else if (choiceAtKey == 'extra') _onExtra()
+          else if (enabledAtKey && enabled) _onConfirm()
+        }
+      } else if (key == 'Escape') {
         if (cancel) _onCancel()
         else onBackgroundClick()
       }
@@ -375,7 +447,7 @@
 </script>
 
 <div class="background" class:visible={_visible} on:click={onBackgroundClick}>
-  <div class="modal" {style} bind:this={modaldiv}>
+  <div class="modal" {style} bind:this={modaldiv} on:focusin|capture={onModalFocusIn}>
     {#if content}{@html replaceNakedURLs(marked.parse(content, { breaks: true }))}{/if}
     {#if input != null}
       <!-- for Chrome warnings, we wrap in form and add username of type "text" -->
@@ -422,13 +494,25 @@
     {/if}
     {#if confirm || cancel || extra}
       <div class="buttons">
-        {#if cancel}<div class="button cancel" on:mousedown={_onCancel} on:touchend={_onCancel}>{cancel}</div>{/if}
+        {#if cancel}
+          <div class="button cancel" class:lit={lit == 'cancel'} on:mousedown={_onCancel} on:touchend={_onCancel}>
+            {cancel}
+          </div>
+        {/if}
         {#if extra}
           <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div class="button extra" on:mousedown={_onExtra} on:touchend={_onExtra}>{extra}</div>
+          <div class="button extra" class:lit={lit == 'extra'} on:mousedown={_onExtra} on:touchend={_onExtra}>
+            {extra}
+          </div>
         {/if}
         {#if confirm}
-          <div class="button confirm" class:enabled on:mousedown={_onConfirm} on:touchend={_onConfirm}>
+          <div
+            class="button confirm"
+            class:enabled
+            class:lit={lit == 'confirm'}
+            on:mousedown={_onConfirm}
+            on:touchend={_onConfirm}
+          >
             {confirm}
           </div>
         {/if}
@@ -552,7 +636,8 @@
     user-select: none;
   }
   .extra:hover,
-  .extra:active {
+  .extra:active,
+  .extra.lit {
     background: #59f;
     color: white;
     border-color: white;
@@ -561,7 +646,8 @@
     color: #4b4;
   }
   .confirm:hover,
-  .confirm:active {
+  .confirm:active,
+  .confirm.lit {
     background: #4b4;
     color: white;
     border-color: white;
@@ -572,12 +658,17 @@
     color: #999;
     cursor: not-allowed;
   }
+  .button.lit {
+    outline: 2px solid #59f;
+    outline-offset: 2px;
+  }
 
   .cancel {
     color: #f55;
   }
   .cancel:hover,
-  .cancel:active {
+  .cancel:active,
+  .cancel.lit {
     background: #f55;
     color: white;
     border-color: white;
