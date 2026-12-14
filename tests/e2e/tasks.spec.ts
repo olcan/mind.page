@@ -15959,7 +15959,10 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
         ['tag inside double-bracket text', wikiTag],
       ] as const) {
         await expect(loc, `${desc} is visible`).toBeVisible()
-        expect(await loc.evaluate(el => getComputedStyle(el).fontFamily), `${desc} uses monospace font`).toMatch(/monospace/i)
+        // toHaveCSS, not a style read through a handle: a selection makes the todo list refresh this view, which
+        // replaces every node of its body, and a node that has left the page has no computed style (once in a
+        // full gate, 2026-12-14)
+        await expect(loc, `${desc} uses monospace font`).toHaveCSS('font-family', /monospace/i)
       }
       await expect(wikiCode, 'double-bracket link in inline code stays code').toBeVisible()
       expect(await wikiCode.locator('.lc-syntax').count(), 'inline code holds no lc-syntax').toBe(0)
