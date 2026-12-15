@@ -93,6 +93,8 @@ const WINDOW_USER: TestUser = { uid: 'tasks_window_e2e', displayName: 'Tasks Win
 const LINKED_EMPTY_USER: TestUser = { uid: 'tasks_linked_empty_e2e', displayName: 'Tasks Linked Empty', email: 'tasks_linked_empty@e2e.test' }
 // the three-windows linked-selection row's account
 const THREE_WINDOW_USER: TestUser = { uid: 'tasks_three_window_e2e', displayName: 'Tasks Three Window', email: 'tasks_three_window@e2e.test' }
+// the two-windows post-sleep linked-click row's account
+const WINDOW_SLEEP_USER: TestUser = { uid: 'tasks_window_sleep_e2e', displayName: 'Tasks Window Sleep', email: 'tasks_window_sleep@e2e.test' }
 // the Shift+click across windows row's account
 const SHIFT_CLICK_USER: TestUser = { uid: 'tasks_shift_click_e2e', displayName: 'Tasks Shift Click', email: 'tasks_shift_click@e2e.test' }
 // the Shift+j/k across windows row's account
@@ -131,7 +133,7 @@ type Command = { doc: string; wrapper: { name: string; item: Record<string, any>
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, ALT_TALK_PLAIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, ALT_TALK_PLAIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, WINDOW_SLEEP_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
     // (in batches: deleted one by one, the 600 documents that the file leaves took 30 to 120 ms each
     // on a quiet machine, the best part of a minute in all, and this hook has two)
     const docs = (await db.collection('items').where('user', '==', uid).get()).docs
@@ -12172,6 +12174,148 @@ test('three windows share one link: third page marks cyan row, routes clicks to 
 
     expect(rowDialogs, 'no unexpected dialogs in three-windows row').toEqual([])
     expect(errors, 'no console errors or pageerrors in three-windows row').toEqual([])
+  } finally {
+    await context.close()
+  }
+})
+
+// Two linked windows after a 10-minute sleep: moving back the link's last observation (`tick`)
+// and every peer record's `seen` by 10 minutes in both pages simulates a sleep without timer
+// beats; a real pointer press and click on a row in the list opens that row in the linked
+// window while the list window keeps `#todo`.
+test('two linked windows keep the link across a 10-minute sleep and open a clicked row in the linked window', async ({ browser }) => {
+  const PLAIN_D = 'M1.5 3.5h5.5v9h-5.5zM9 3.5h5.5v9H9z'
+  const LIT_BTN = { title: 'Linked with the other window. Unlink (w)', d: PLAIN_D, color: 'rgb(102, 255, 255)' }
+  const CYAN_FRAME = '1px solid rgb(102, 255, 255)'
+  const CYAN_TINT = 'rgba(102, 255, 255, 0.1)'
+  const context = await browser.newContext({ viewport: { width: 1100, height: 600 }, deviceScaleFactor: 1, hasTouch: false })
+  const errors: string[] = []
+  const rowDialogs: string[] = []
+  const watch = (page: Page, tag: string) => {
+    page.on('dialog', dialog => {
+      if (dialog.type() != 'beforeunload') rowDialogs.push(`${tag} ${dialog.type()}: ${dialog.message()}`)
+      void dialog.accept()
+    })
+    page.on('console', msg => void (msg.type() == 'error' && !/ERR_NAME_NOT_RESOLVED|#template\/example/.test(msg.text()) && errors.push(`${tag}: ${msg.text()}`)))
+    page.on('pageerror', err => void errors.push(`${tag} pageerror: ${err.message}`))
+  }
+  const boxNow = (page: Page) => page.evaluate(() => (window as any).MindBox.get().trim())
+  const peers = (page: Page) => page.evaluate(() => (window as any)._todoer_windows?.peers?.size ?? -1)
+  const ageSleep = (page: Page, ms: number) =>
+    page.evaluate(delta => {
+      const w = (window as any)._todoer_windows
+      if (!w) return
+      if (typeof w.tick == 'number') w.tick -= delta
+      for (const p of w.peers?.values?.() ?? []) p.seen -= delta
+    }, ms)
+  const windowButton = (page: Page) =>
+    page.evaluate(() => {
+      const btn = document.querySelector('.todoer-bin-buttons button.window') as HTMLElement | null
+      if (!btn) return null
+      return { title: btn.title, d: btn.querySelector('path')?.getAttribute('d') ?? '', color: getComputedStyle(btn).color }
+    })
+  const clickWindowButton = (page: Page) =>
+    page.evaluate(() => {
+      const btn = document.querySelector('.todoer-bin-buttons button.window') as HTMLElement | null
+      btn?.click()
+      return !!btn
+    })
+  const rowNames = (page: Page) =>
+    page.evaluate(() => {
+      const main = [...document.querySelectorAll('.todoer-widget')].find(
+        (w: any) => !w.closest('#cache-div, .column.hidden, .super-container.hidden') && !w._snoozed && !w._delegated,
+      )
+      return [...(main?.querySelectorAll('.list .list-item-container[data-id]') ?? [])].map(r => window._item(r.getAttribute('data-id')!, true)?.name ?? null)
+    })
+  const selectedRow = (page: Page) =>
+    page.evaluate(() => {
+      const r = [...document.querySelectorAll('.todoer-widget .list-item-container.selected')].find(
+        el => !el.closest('#cache-div, .column.hidden, .super-container.hidden'),
+      )
+      const li = r?.querySelector(':scope > .list-item') as HTMLElement | null
+      if (!r || !li) return null
+      const c = getComputedStyle(li)
+      return {
+        name: window._item(r.getAttribute('data-id')!, true)?.name ?? null,
+        other: r.classList.contains('other'),
+        bg: c.backgroundColor,
+        border: c.border,
+      }
+    })
+  const allSaved = (page: Page) =>
+    expect.poll(() => page.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { message: 'all items saved', timeout: 60_000 }).toBe(true)
+
+  const a = await context.newPage()
+  a.setDefaultTimeout(8_000)
+  watch(a, 'A')
+  try {
+    expect(await interceptMindItems(a), 'mind.items local checkout on A').toBe(true)
+    await a.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(a, WINDOW_SLEEP_USER)
+    await enterPhrase(a, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(a, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(a)
+    expect(await install(a, 'todoer'), '/_install todoer').toBeNull()
+    await allSaved(a)
+    await a.reload()
+    await loaded(a)
+    await a.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => a.locator('.todoer-widget').count(), { timeout: 30_000 }).toBe(2)
+    await a.evaluate(() => {
+      window._create('#ws_1\n#todo window sleep todo 1')
+      window._create('#ws_2\n#todo window sleep todo 2')
+    })
+    await expect.poll(() => savedId(a, '#ws_2'), { timeout: 60_000 }).toBeTruthy()
+    await allSaved(a)
+    await expect.poll(async () => (await rowNames(a)).length, { timeout: 30_000 }).toBe(2)
+    await a.reload()
+    await loaded(a)
+    await expect.poll(async () => (await rowNames(a)).length, { timeout: 30_000 }).toBe(2)
+    const baseUrl = a.url().replace(/[?#].*$/, '')
+
+    const b = await context.newPage()
+    b.setDefaultTimeout(8_000)
+    watch(b, 'B')
+    expect(await interceptMindItems(b), 'mind.items local checkout on B').toBe(true)
+    await b.goto(baseUrl)
+    await loaded(b)
+    await expect.poll(async () => (await rowNames(b)).length, { timeout: 30_000 }).toBe(2)
+    await expect.poll(async () => [await peers(a), await peers(b)], { message: 'both pages discover each other', timeout: 15_000 }).toEqual([1, 1])
+    errors.length = 0
+
+    await userSet(a, '#todo')
+    await userSet(b, '#ws_1')
+    await expect.poll(async () => [await boxNow(a), await boxNow(b)], { timeout: 5_000 }).toEqual(['#todo', '#ws_1'])
+
+    expect(await clickWindowButton(a), 'click link button in A').toBe(true)
+    await expect.poll(async () => [await windowButton(a), await windowButton(b)], { message: 'link button lit in both windows', timeout: 5_000 }).toEqual([LIT_BTN, LIT_BTN])
+    await expect.poll(() => selectedRow(a), { message: 'A marks #ws_1 cyan', timeout: 5_000 }).toEqual({ name: '#ws_1', other: true, bg: CYAN_TINT, border: CYAN_FRAME })
+
+    // Prepare the settled target box in A before the sleep so bringToFront/scroll run pre-sleep
+    await a.bringToFront()
+    await a.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    const row2 = a.locator('.todoer-widget').first().locator('.list > .list-item-container', { hasText: 'window sleep todo 2' }).locator('.list-item')
+    await expect(row2, '#ws_2 row visible on A').toBeVisible({ timeout: 5_000 })
+    await row2.scrollIntoViewIfNeeded()
+    const box = (await row2.boundingBox())!
+    expect(box, '#ws_2 row bounding box').not.toBeNull()
+
+    // Simulate a 10-minute sleep in both pages, then perform a real pointer press and click on #ws_2
+    await ageSleep(a, 600_000)
+    await ageSleep(b, 600_000)
+    await a.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    await a.mouse.down()
+    await a.waitForTimeout(20)
+    await a.mouse.up()
+
+    await expect
+      .poll(async () => [await boxNow(a), await boxNow(b)], { message: 'list A keeps #todo and linked B opens #ws_2 after 10-minute sleep', timeout: 5_000 })
+      .toEqual(['#todo', '#ws_2'])
+    await expect.poll(() => selectedRow(a), { message: 'A marks #ws_2 cyan after click', timeout: 5_000 }).toEqual({ name: '#ws_2', other: true, bg: CYAN_TINT, border: CYAN_FRAME })
+    await expect.poll(async () => [await windowButton(a), await windowButton(b)], { message: 'link button stays lit in both windows', timeout: 5_000 }).toEqual([LIT_BTN, LIT_BTN])
+
+    expect(rowDialogs, 'no unexpected dialogs in window-sleep row').toEqual([])
+    expect(errors, 'no console errors or pageerrors in window-sleep row').toEqual([])
   } finally {
     await context.close()
   }
