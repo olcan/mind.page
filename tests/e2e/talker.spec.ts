@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Browser, type Page } from '@playwright/test'
 import { mkdirSync, writeFileSync } from 'fs'
 import { dirname, resolve } from 'path'
 import { encodeInert } from '../../src/inert.js'
@@ -39,6 +39,8 @@ const PILL_SHOTS_DIR = process.env.TALKER_PILL_SHOTS_DIR || ''
 const QUOTE_SHOT_PATH = process.env.TALKER_QUOTE_SHOT_PATH || ''
 const MEDIA_SHOT_PATH = process.env.TALKER_MEDIA_SHOT_PATH || ''
 const MEDIA_390_SHOT_PATH = process.env.TALKER_MEDIA_390_SHOT_PATH || ''
+const HINT_SHOT_PATH = process.env.TALKER_HINT_SHOT_PATH || ''
+const HINT_LONG_SHOT_PATH = process.env.TALKER_HINT_LONG_SHOT_PATH || ''
 const SHEET_SHOTS_DIR = process.env.TALKER_SHEET_SHOTS_DIR || ''
 const SHEET_SHOT_PREFIX = process.env.TALKER_SHEET_SHOT_PREFIX || 'og2_'
 const OLD_BAR_MODE = process.env.TALKER_OLD_BAR_MODE === '1'
@@ -1154,7 +1156,7 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
   await selectUnnamedTodo(unnamedIds.a)
   await launcher.click()
   await expect(panel).toBeVisible()
-  await expect(target).toHaveText('item selected on open')
+  await expect(target).toHaveText('unnamed item')
   await expect(panel.getByRole('button', { name: 'Tell me about this', exact: true })).toBeVisible()
   expect(
     await page.evaluate(id => window._item(id, true)?.name ?? '', unnamedIds.a),
@@ -1193,16 +1195,32 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
   await panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true }).click()
   await expect(panel).toBeHidden()
 
-  // Select unnamed todo B, open via round button, change selection to C before Tell me -> nothing named, zero children.
+  // Select unnamed todo B, open via round button, change selection to C while open & idle ->
+  // Sitting 3 moves the panel's unnamed target to C; when applied and live MindBox selections then
+  // disagree before Tell me, naming is refused with nothing named and zero children.
   await selectUnnamedTodo(unnamedIds.b)
   await launcher.click()
   await expect(panel).toBeVisible()
-  await expect(target).toHaveText('item selected on open')
+  await expect(target).toHaveText('unnamed item')
   const countBeforeChanged = await page.evaluate(() => window._items().length)
   await selectUnnamedTodo(unnamedIds.c)
+  await expect(target).toHaveText('unnamed item')
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as unknown as { _talker?: { state?: { thread?: { id?: string } | null } } })._talker?.state?.thread?.id ?? null)
+    )
+    .toBe(unnamedIds.c)
+  await page.evaluate(b => {
+    const w = window as unknown as { _mindboxDebounced?: boolean; _mindboxApplied?: string }
+    w._mindboxDebounced = true
+    w._mindboxApplied = 'id:' + b
+  }, unnamedIds.b)
   await panel.getByRole('button', { name: 'Tell me about this', exact: true }).click()
   await expect(phase).toHaveText('Voice')
   await expect(statusEl).toHaveText("This item could not be given a label. Use the list's talk button.")
+  await page.evaluate(() => {
+    ;(window as unknown as { _mindboxDebounced?: boolean })._mindboxDebounced = false
+  })
   const afterChanged = await page.evaluate(
     ({ b, c }) => ({
       bText: window._item(b, true)?.text ?? '',
@@ -3514,7 +3532,10 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
       return obs.records
     })
     const badMuts = domMuts.filter(
-      m => m.type !== 'attributes' || !m.isMd || (m.attributeName !== 'class' && m.attributeName !== 'data-talker-voice-dim')
+      m =>
+        m.type !== 'attributes' ||
+        !m.isMd ||
+        (m.attributeName !== 'class' && m.attributeName !== 'data-talker-voice-dim' && m.attributeName !== 'data-talker-voice-wait')
     )
     expect(badMuts, 'zero DOM node mutations and only allowed attribute marks on .inert-markdown').toEqual([])
 
@@ -3608,7 +3629,7 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
     await page.touchscreen.tap(playBox2b!.x + playBox2b!.width / 2, playBox2b!.y + playBox2b!.height / 2)
 
     await expect(phase).toHaveText('Reading')
-    await expect(statusEl).toHaveText('Playing...')
+    await expect(statusEl).toHaveText('Lit: "Deployment finished cleanly"')
     expect(geminiCalls.length, 'plain item sends one Gemini generateContent request').toBe(1)
     expect(xaiChatCalls.length, 'never calls xAI chat completions').toBe(0)
     expect(ttsCalls.length, 'plain item sends one xAI TTS request after Gemini').toBe(2)
@@ -3706,7 +3727,7 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
     await page.keyboard.press('v')
     await expect(panel).toBeVisible()
     await expect(phase).toHaveText('Reading')
-    await expect(statusEl).toHaveText('Playing...')
+    await expect(statusEl).toHaveText('Lit: "Deployment finished cleanly"')
     await expect
       .poll(() => page.evaluate(() => Boolean((window as unknown as { _todoer_voice?: unknown })._todoer_voice)))
       .toBe(true)
@@ -3723,6 +3744,1048 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
     await ctx.close()
     try {
       await cleanVoiceUser()
+    } catch {
+      cleanupRefusals++
+    }
+  }
+  expect(cleanupRefusals).toBe(0)
+})
+
+const FAKE_GEMINI_KEY_E2E = 'e2e-fake-gemini-key'
+
+async function cleanUserById(uid: string) {
+  const db = firestore()
+  for (const col of ['items', 'history']) {
+    const snap = await db.collection(col).where('user', '==', uid).get()
+    for (let i = 0; i < snap.docs.length; i += 400) {
+      const batch = db.batch()
+      for (const doc of snap.docs.slice(i, i + 400)) batch.delete(doc.ref)
+      await batch.commit()
+    }
+  }
+  await db.collection('users').doc(uid).delete()
+}
+
+function makeSilentVoiceMp3(frames = 160): string {
+  const frame = new Uint8Array(104)
+  frame[0] = 0xff
+  frame[1] = 0xfb
+  frame[2] = 0x10
+  frame[3] = 0xc4
+  const buf = new Uint8Array(frame.length * frames)
+  for (let i = 0; i < frames; i++) buf.set(frame, i * frame.length)
+  return Buffer.from(buf).toString('base64')
+}
+
+function makeVoiceTimings(spoken: string, duration: number) {
+  const chars = Array.from(spoken)
+  const step = chars.length ? duration / chars.length : 0
+  const times = chars.map((_, i) => [
+    Math.round(i * step * 1000) / 1000,
+    Math.round((i + 1) * step * 1000) / 1000,
+  ])
+  return { graph_chars: chars, graph_times: times, duration }
+}
+
+async function tapElement(page: Page, locator: ReturnType<Page['locator']>) {
+  await expect(locator).toBeVisible()
+  const box = await locator.boundingBox()
+  expect(box).not.toBeNull()
+  await page.touchscreen.tap(box!.x + box!.width / 2, box!.y + box!.height / 2)
+}
+
+async function leavePocketCoverSwipe(page: Page) {
+  const pocketCover = page.locator('.talker-pocket-cover')
+  const leaveBtn = pocketCover.locator('.talker-pocket-leave')
+  await expect(leaveBtn).toBeVisible()
+  const box = await leaveBtn.boundingBox()
+  expect(box).not.toBeNull()
+  const startX = Math.round(box!.x + box!.width / 2)
+  const startY = Math.round(box!.y + box!.height / 2)
+  const cdp = await page.context().newCDPSession(page)
+  try {
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x: startX, y: startY, id: 7 }],
+    })
+    for (let i = 1; i <= 10; i++) {
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchMove',
+        touchPoints: [{ x: startX, y: Math.round(startY - (160 * i) / 10), id: 7 }],
+      })
+    }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+  } finally {
+    await cdp.detach()
+  }
+  await expect(pocketCover).toHaveCount(0)
+}
+
+async function bootPhoneWithVoiceItems(
+  browser: Browser,
+  user: TestUser,
+  opts: {
+    withStandIns?: boolean
+    clockHook?: boolean
+  } = {}
+) {
+  await cleanUserById(user.uid)
+  const ctx = await browser.newContext({
+    viewport: { width: 420, height: 912 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+  })
+  const page = await ctx.newPage()
+  const pageErrors: string[] = []
+  page.on('pageerror', err => pageErrors.push(String(err)))
+  expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+  if (opts.withStandIns) {
+    await installStandIns(page)
+  } else {
+    await page.addInitScript(() => {
+      localStorage.setItem('mindpage_github_token', 'e2e-local')
+    })
+  }
+  if (opts.clockHook) {
+    await page.addInitScript(() => {
+      let offset = 0
+      const origNow = Date.now.bind(Date)
+      Date.now = () => origNow() + offset
+      const w = window as unknown as { __advanceNow: (ms: number) => void; __resetNow: () => void }
+      w.__advanceNow = (ms: number) => {
+        offset += ms
+      }
+      w.__resetNow = () => {
+        offset = 0
+      }
+    })
+  }
+
+  const token = await customToken(user)
+  await page.goto('/')
+  await page.waitForFunction(() => !!window.firebase?.auth?.signInWithCustomToken, null, { timeout: 30_000 })
+  await page.evaluate(tok => {
+    sessionStorage.setItem('mindpage_signin_pending', '1')
+    document.cookie = '__session=signin_pending;max-age=600'
+    void window.firebase.auth.signInWithCustomToken(window.firebase.auth.getAuth(window.firebase), tok)
+  }, token)
+  await expect
+    .poll(() => page.evaluate(() => window._init_time > 0 && window._readonly === false).catch(() => false), {
+      timeout: 90_000,
+    })
+    .toBe(true)
+  await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+  await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+  await waitForApp(page)
+
+  expect(await install(page, 'chat/vault'), '/_install chat/vault').toBeNull()
+  expect(await install(page, 'key_buttons'), '/_install key_buttons').toBeNull()
+  expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+  expect(await install(page, 'talker'), '/_install talker').toBeNull()
+  await waitWritesSettled(page, '#chat/vault')
+  await waitWritesSettled(page, '#key_buttons')
+  await waitWritesSettled(page, '#todoer')
+  await waitWritesSettled(page, '#talker')
+  await waitAllSaved(page)
+
+  await page.reload({ timeout: 60_000 })
+  await waitForApp(page)
+  await page.evaluate(
+    ({ soniox, xai, gemini }) => {
+      localStorage.setItem('mindpage_soniox_api_key', soniox)
+      localStorage.setItem('mindpage_xai_api_key', xai)
+      localStorage.setItem('mindpage_gemini_api_key', gemini)
+    },
+    { soniox: FAKE_SONIOX_KEY, xai: FAKE_XAI_KEY, gemini: FAKE_GEMINI_KEY_E2E }
+  )
+  return { ctx, page, pageErrors }
+}
+
+async function createAndSelectVoiceItem(page: Page, label: string, text: string): Promise<string> {
+  const id = await page.evaluate(t => {
+    const it = window._create(t, { command: false, edit: false, save: true }) as { id: string } | null
+    return it?.id ?? ''
+  }, text)
+  expect(id, `created ${label}`).not.toBe('')
+  await waitWritesSettled(page, label)
+  await waitAllSaved(page)
+  await page.evaluate(l => {
+    ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set(l)
+  }, label)
+  await expect(page.locator(`.column:not(.hidden) #item-${id} .vault-result`)).toBeVisible({ timeout: 10_000 })
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const fn = (window as unknown as { _voice_ready?: () => boolean })._voice_ready
+        return typeof fn == 'function' && fn()
+      })
+    )
+    .toBe(true)
+  return id
+}
+
+// Rows 8-10 share one installed account (one sign-in/install/reload) while isolating their own routes,
+// items, and panel state in try/finally so no row depends on another row's state.
+test.describe('voice reading UI (hint, scroll, pulse)', () => {
+  const sharedUser: TestUser = {
+    uid: 'talker_e2e_reading_ui',
+    displayName: 'Talker Reading UI',
+    email: 'talker-reading-ui@e2e.test',
+  }
+  let sharedCtx: Awaited<ReturnType<Browser['newContext']>>
+  let sharedPage: Page
+  let sharedErrors: string[] = []
+  let cleanupRefusals = 0
+
+  test.beforeAll(async ({ browser }) => {
+    const booted = await bootPhoneWithVoiceItems(browser, sharedUser, { clockHook: true })
+    sharedCtx = booted.ctx
+    sharedPage = booted.page
+    sharedErrors = booted.pageErrors
+  })
+
+  test.afterAll(async () => {
+    await sharedCtx?.close()
+    try {
+      await cleanUserById(sharedUser.uid)
+    } catch {
+      cleanupRefusals++
+    }
+    expect(cleanupRefusals).toBe(0)
+  })
+
+  const resetReadingRow = async () => {
+    await sharedPage.unroute('https://generativelanguage.googleapis.com/v1beta/models/*')
+    await sharedPage.unroute('https://api.x.ai/v1/tts')
+    await sharedPage.setViewportSize({ width: 420, height: 912 })
+    const closeBtn = sharedPage.locator('.talker-panel .talker-head').getByRole('button', { name: 'Close', exact: true })
+    if (await closeBtn.isVisible().catch(() => false)) {
+      await closeBtn.click()
+      await expect(sharedPage.locator('.talker-panel')).toBeHidden()
+    }
+    await sharedPage.evaluate(() => {
+      ;(window as unknown as { MindBox: { set: (q: string) => void }; __resetNow?: () => void }).__resetNow?.()
+      ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('')
+      document.body.scrollTop = 0
+    })
+    sharedErrors.length = 0
+  }
+
+  test('voice reading hint wraps to two reserved lines at 420x912 and one line when wide, stays off pocket cover, clears on stop/end, and stays off direct reads', async () => {
+    const page = sharedPage
+    const mp3Long = makeSilentVoiceMp3(240) // ~6.3 s
+    const mp3Short = makeSilentVoiceMp3(48) // ~1.25 s for natural end
+    const P1 = 'Deployment verification checks every rolling cluster upgrade across primary regional nodes cleanly.'
+    const P2 =
+      'Supercalifragilistic telemetry instrumentation continuously monitors distributed microservice latency histograms across every production availability zone.'
+    const P_SHORT = 'Short natural ending passage.'
+    const HINT1 = 'Lit: "Deployment verification checks ... nodes cleanly."'
+    const HINT2 = 'Lit: "Supercalifragilistic telemetry instrumentation ... availability zone."'
+    const HINT_SHORT = 'Lit: "Short natural ending passage."'
+
+    await page.route('https://generativelanguage.googleapis.com/v1beta/models/*', async route => {
+      const bodyText = route.request().postData() || ''
+      const script = bodyText.includes(P_SHORT)
+        ? `SHOW: ${P_SHORT}\n${P_SHORT}`
+        : [
+            `SHOW: ${P1}`,
+            'Deployment verification completed across every regional cluster cleanly.',
+            `SHOW: ${P2}`,
+            'Telemetry instrumentation monitors latency histograms across availability zones.',
+          ].join('\n')
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ text: script }] } }],
+        }),
+      })
+    })
+    await page.route('https://api.x.ai/v1/tts', async route => {
+      const body = JSON.parse(route.request().postData() || '{}') as { text?: string }
+      const spoken = String(body.text ?? '')
+      const isShort = spoken.includes(P_SHORT)
+      const ts = makeVoiceTimings(spoken, isShort ? 1.25 : 6.3)
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          audio: isShort ? mp3Short : mp3Long,
+          duration: ts.duration,
+          audio_timestamps: { graph_chars: ts.graph_chars, graph_times: ts.graph_times },
+        }),
+      })
+    })
+
+    try {
+      const plainId = await createAndSelectVoiceItem(
+        page,
+        '#vh_plain',
+        `#vh_plain #todo\n${encodeInert(`${P1}\n\n${P2}`)}`
+      )
+      const panel = page.locator('.talker-panel')
+      const phase = panel.locator('.talker-phase')
+      const statusEl = panel.locator('.talker-status')
+      const playBtn = panel.getByRole('button', { name: 'Play', exact: true })
+      const pauseBtn = panel.getByRole('button', { name: 'Pause', exact: true })
+      const resumeBtn = panel.getByRole('button', { name: 'Resume', exact: true })
+      const nextBtn = panel.getByRole('button', { name: 'Next', exact: true })
+      const stopBtn = panel.getByRole('button', { name: 'Stop', exact: true })
+      const pocketBtn = panel.locator('.talker-options').getByRole('button', { name: 'Pocket', exact: true })
+      const pocketCover = page.locator('.talker-pocket-cover')
+      const coverStatus = pocketCover.locator('.talker-pocket-status')
+
+      const readStatusBox = (word?: string) =>
+        page.evaluate(targetWord => {
+          const el = document.querySelector('.talker-panel .talker-status') as HTMLElement | null
+          const actions = document.querySelector('.talker-panel .talker-actions') as HTMLElement | null
+          if (!el) return null
+          const cs = getComputedStyle(el)
+          const r = el.getBoundingClientRect()
+          const lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.4
+          const measureText = (needle: string) => {
+            const tn = el.firstChild
+            if (!tn || tn.nodeType !== Node.TEXT_NODE) return null
+            const val = tn.nodeValue ?? ''
+            const at = val.lastIndexOf(needle)
+            if (at < 0) return null
+            const range = document.createRange()
+            range.setStart(tn, at)
+            range.setEnd(tn, at + needle.length)
+            const wr = range.getBoundingClientRect()
+            return { left: wr.left, right: wr.right, top: wr.top, bottom: wr.bottom, width: wr.width, height: wr.height }
+          }
+          return {
+            left: r.left,
+            right: r.right,
+            top: r.top,
+            bottom: r.bottom,
+            height: r.height,
+            lineHeight: lh,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+            whiteSpace: cs.whiteSpace,
+            textOverflow: cs.textOverflow,
+            overflow: cs.overflow,
+            actionsTop: actions ? actions.getBoundingClientRect().top : null,
+            firstWord: measureText('Lit:'),
+            wordRect: targetWord ? measureText(targetWord) : null,
+          }
+        }, word ?? null)
+
+      await tapElement(page, page.locator('[data-key-buttons="pill"]'))
+      await expect(panel).toBeVisible()
+      await tapElement(page, playBtn)
+
+      await expect(phase).toHaveText('Reading')
+      await expect(statusEl).toBeVisible()
+      await expect(statusEl).toHaveClass(/talker-hint/)
+      await expect(statusEl).toHaveText(HINT1)
+      await expect
+        .poll(() =>
+          page.evaluate(
+            id =>
+              document
+                .querySelector(`.column:not(.hidden) #item-${id} .vault-result > .inert-markdown`)
+                ?.getAttribute('data-talker-voice-dim') ?? null,
+            plainId
+          )
+        )
+        .toBe('hard')
+
+      // Pause right after cue 0 lights so layout checks, opt-in screenshots, and resizes never race the clip
+      await tapElement(page, pauseBtn)
+      await expect(resumeBtn).toBeVisible()
+      expect(
+        await page.evaluate(() => (window as unknown as { _talker?: { state?: { status?: string } } })._talker?.state?.status)
+      ).toBe('Paused.')
+
+      const box1 = await readStatusBox('cleanly."')
+      expect(box1).not.toBeNull()
+      expect(box1!.scrollHeight, 'short hint is not cut vertically').toBeLessThanOrEqual(box1!.clientHeight + 1)
+
+      if (HINT_SHOT_PATH) {
+        mkdirSync(dirname(HINT_SHOT_PATH), { recursive: true })
+        await page.screenshot({ path: HINT_SHOT_PATH })
+      }
+
+      // Seek while paused to cue 1 (long hint): last word inside status box on line 2, no vertical clip, same height
+      await tapElement(page, nextBtn)
+      await expect(statusEl).toBeVisible()
+      await expect(statusEl).toHaveText(HINT2)
+      const box2 = await readStatusBox('zone."')
+      expect(box2).not.toBeNull()
+      expect(box2!.wordRect, 'last word range found in long hint').not.toBeNull()
+      expect(box2!.wordRect!.width).toBeGreaterThan(0)
+      expect(box2!.wordRect!.height).toBeGreaterThan(0)
+      expect(box2!.wordRect!.right, 'long hint last word sits inside status box horizontally').toBeLessThanOrEqual(
+        box2!.right + 1
+      )
+      expect(box2!.wordRect!.left, 'long hint last word starts inside status box').toBeGreaterThanOrEqual(box2!.left - 1)
+      expect(box2!.wordRect!.top, 'long hint last word sits below status box top').toBeGreaterThanOrEqual(box2!.top - 1)
+      expect(box2!.wordRect!.bottom, 'long hint last word sits above status box bottom').toBeLessThanOrEqual(
+        box2!.bottom + 1
+      )
+      expect(box2!.firstWord).not.toBeNull()
+      expect(box2!.wordRect!.top, 'long hint wraps onto second line at 420px').toBeGreaterThan(
+        box2!.firstWord!.top + box2!.lineHeight * 0.5
+      )
+      expect(box2!.scrollHeight, 'long hint is not cut vertically').toBeLessThanOrEqual(box2!.clientHeight + 1)
+      expect(Math.abs(box2!.height - box1!.height), 'short and long hint share the same reserved height').toBeLessThanOrEqual(
+        1
+      )
+      expect(
+        Math.abs((box2!.actionsTop ?? 0) - (box1!.actionsTop ?? 0)),
+        'action buttons below do not shift between short and long hint'
+      ).toBeLessThanOrEqual(1)
+
+      if (HINT_LONG_SHOT_PATH) {
+        mkdirSync(dirname(HINT_LONG_SHOT_PATH), { recursive: true })
+        await page.screenshot({ path: HINT_LONG_SHOT_PATH })
+      }
+
+      // Wide page (1280x800): hint stays strictly one line with ellipsis rule
+      await page.setViewportSize({ width: 1280, height: 800 })
+      const wideBox = await readStatusBox('zone."')
+      expect(wideBox).not.toBeNull()
+      expect(wideBox!.whiteSpace).toBe('nowrap')
+      expect(wideBox!.textOverflow).toBe('ellipsis')
+      expect(wideBox!.overflow).toBe('hidden')
+      expect(wideBox!.height, 'wide page keeps hint strictly one line tall').toBeLessThanOrEqual(
+        Math.ceil(wideBox!.lineHeight * 1.4)
+      )
+      await page.setViewportSize({ width: 420, height: 912 })
+
+      // Pocket cover while paused shows 'Paused.' (no hint); resume -> Pocket cover while playing shows 'Playing.' (no hint)
+      await tapElement(page, pocketBtn)
+      await expect(pocketCover).toBeVisible()
+      await expect(coverStatus).toHaveText('Paused.')
+      expect((await pocketCover.textContent()) ?? '').not.toContain('Lit:')
+      await leavePocketCoverSwipe(page)
+      await expect(statusEl).toHaveText(HINT2)
+
+      await tapElement(page, resumeBtn)
+      await expect(pauseBtn).toBeVisible()
+      await tapElement(page, pocketBtn)
+      await expect(pocketCover).toBeVisible()
+      await expect(coverStatus).toHaveText('Playing...')
+      const coverTextPlay = (await pocketCover.textContent()) ?? ''
+      expect(coverTextPlay).not.toContain('Lit:')
+      expect(coverTextPlay).not.toContain('Supercalifragilistic')
+      await leavePocketCoverSwipe(page)
+
+      // Stop restores 'Stopped.' with no hint class
+      await tapElement(page, stopBtn)
+      await expect(phase).toHaveText('Voice')
+      await expect(statusEl).toHaveText('Stopped.')
+      await expect(statusEl).not.toHaveClass(/talker-hint/)
+
+      // Natural end clears status cleanly and one-line short hint reserves the same two-line height
+      await createAndSelectVoiceItem(page, '#vh_short', `#vh_short #todo\n${encodeInert(P_SHORT)}`)
+      await tapElement(page, playBtn)
+      await expect(statusEl).toHaveText(HINT_SHORT)
+      const shortBox = await readStatusBox('passage."')
+      expect(shortBox).not.toBeNull()
+      expect(
+        Math.abs(shortBox!.height - box2!.height),
+        'one-line short hint reserves the same two-line height as the long hint'
+      ).toBeLessThanOrEqual(1)
+      await expect(phase).toHaveText('Voice', { timeout: 10_000 })
+      await expect(statusEl).toBeHidden()
+      await expect(statusEl).toHaveText('')
+      await expect(statusEl).not.toHaveClass(/talker-hint/)
+
+      // Direct mode (voice item) shows no hint during play, pause, or stop
+      const voiceText = [
+        '#vh_voice #_agent/vault',
+        '<<user>> [voice] check status',
+        "<<agent('vault/default · run cd34ef56 · $0.01 · 1s')>>",
+        encodeInert('Alpha direct sentence. Beta direct sentence.'),
+      ].join('\n')
+      await createAndSelectVoiceItem(page, '#vh_voice', voiceText)
+      await tapElement(page, playBtn)
+      await expect(phase).toHaveText('Reading')
+      await expect(statusEl).toHaveText('Playing...')
+      await expect(statusEl).not.toHaveClass(/talker-hint/)
+      await tapElement(page, pauseBtn)
+      await expect(statusEl).toHaveText('Paused.')
+      await expect(statusEl).not.toHaveClass(/talker-hint/)
+      await tapElement(page, stopBtn)
+      await expect(phase).toHaveText('Voice')
+      await expect(statusEl).toHaveText('Stopped.')
+      await expect(statusEl).not.toHaveClass(/talker-hint/)
+
+      expect(sharedErrors).toEqual([])
+    } finally {
+      await resetReadingRow()
+    }
+  })
+
+  test('voice reading scrolls off-screen lit passage into view and yields to finger down and recent outside input', async () => {
+    const page = sharedPage
+    const mp3Long = makeSilentVoiceMp3(1540) // ~40 s -> ~6.67 s per cue
+    const cues = [
+      'ScrollCueZero top introduction anchor sits comfortably inside the initial band.',
+      'ScrollCueOne deep deployment paragraph rests far below the docked voice panel.',
+      'ScrollCueTwo finger held paragraph stays off screen while a touch stays down.',
+      'ScrollCueThree wheel scrolled paragraph stays off screen inside three seconds.',
+      'ScrollCueFour chord pressed paragraph stays off screen inside three seconds.',
+      'ScrollCueFive post cooldown paragraph scrolls cleanly back into the visible band.',
+    ]
+    const spoken = [
+      'Scroll cue zero introduces the top section of this long document cleanly.',
+      'Scroll cue one explains the first deep deployment paragraph far below.',
+      'Scroll cue two continues while a finger holds the reading surface steady.',
+      'Scroll cue three follows right after a manual mouse wheel gesture occurred.',
+      'Scroll cue four follows right after a keyboard scroll chord occurred.',
+      'Scroll cue five resumes automatic scrolling once three seconds have passed.',
+    ]
+    const filler = (tag: string, n: number) =>
+      Array.from(
+        { length: n },
+        (_, i) => `Filler paragraph ${tag}-${i}: steady prose spacing out sections well outside the viewport.`
+      ).join('\n\n')
+    const tallBody = [
+      cues[0],
+      filler('a', 24),
+      cues[1],
+      filler('b', 24),
+      cues[2],
+      filler('c', 24),
+      cues[3],
+      filler('d', 24),
+      cues[4],
+      filler('e', 24),
+      cues[5],
+      filler('tail', 20),
+    ].join('\n\n')
+
+    await page.route('https://generativelanguage.googleapis.com/v1beta/models/*', async route => {
+      const script = cues.flatMap((q, i) => [`SHOW: ${q}`, spoken[i]]).join('\n')
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ text: script }] } }],
+        }),
+      })
+    })
+    await page.route('https://api.x.ai/v1/tts', async route => {
+      const body = JSON.parse(route.request().postData() || '{}') as { text?: string }
+      const ts = makeVoiceTimings(String(body.text ?? ''), 40)
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          audio: mp3Long,
+          duration: ts.duration,
+          audio_timestamps: { graph_chars: ts.graph_chars, graph_times: ts.graph_times },
+        }),
+      })
+    })
+
+    try {
+      const tallId = await createAndSelectVoiceItem(page, '#vs_tall', `#vs_tall #todo\n${encodeInert(tallBody)}`)
+      const panel = page.locator('.talker-panel')
+      const statusEl = panel.locator('.talker-status')
+      const playBtn = panel.getByRole('button', { name: 'Play', exact: true })
+      const nextBtn = panel.getByRole('button', { name: 'Next', exact: true })
+      const stopBtn = panel.getByRole('button', { name: 'Stop', exact: true })
+
+      const readCueRect = (marker: string) =>
+        page.evaluate(
+          ({ id, text }) => {
+            const md = document.querySelector(`.column:not(.hidden) #item-${id} .vault-result > .inert-markdown`)
+            const pnl = document.querySelector('.talker-panel') as HTMLElement | null
+            if (!md || !pnl) return null
+            const walker = document.createTreeWalker(md, NodeFilter.SHOW_TEXT)
+            let node: Node | null = walker.nextNode()
+            while (node) {
+              const val = node.nodeValue ?? ''
+              const at = val.indexOf(text)
+              if (at >= 0) {
+                const range = document.createRange()
+                range.setStart(node, at)
+                range.setEnd(node, at + text.length)
+                const r = range.getBoundingClientRect()
+                const pr = pnl.getBoundingClientRect()
+                return {
+                  top: r.top,
+                  bottom: r.bottom,
+                  panelTop: pr.top,
+                  scrollTop: Math.max(document.body.scrollTop, document.documentElement.scrollTop, window.scrollY),
+                }
+              }
+              node = walker.nextNode()
+            }
+            return null
+          },
+          { id: tallId, text: marker }
+        )
+
+      const waitScrollSettled = async () => {
+        let prev = -1
+        await expect
+          .poll(async () => {
+            const cur = await page.evaluate(() =>
+              Math.max(document.body.scrollTop, document.documentElement.scrollTop, window.scrollY)
+            )
+            const done = prev >= 0 && Math.abs(cur - prev) <= 1
+            prev = cur
+            return done
+          })
+          .toBe(true)
+      }
+
+      await tapElement(page, page.locator('[data-key-buttons="pill"]'))
+      await expect(panel).toBeVisible()
+      await tapElement(page, playBtn)
+      await expect(statusEl).toContainText('ScrollCueZero')
+
+      // 1. Off-screen passage scrolls smoothly into [46, panelTop - 46]
+      const c1Before = await readCueRect('ScrollCueOne')
+      expect(c1Before!.top, 'premise: ScrollCueOne starts below the panel').toBeGreaterThan(c1Before!.panelTop)
+      await tapElement(page, nextBtn)
+      await expect(statusEl).toContainText('ScrollCueOne')
+      await expect
+        .poll(async () => {
+          const cur = await readCueRect('ScrollCueOne')
+          return !!cur && cur.top >= 46 && cur.bottom <= cur.panelTop - 46
+        })
+        .toBe(true)
+      await waitScrollSettled()
+
+      const cdp = await page.context().newCDPSession(page)
+      try {
+        // 2. Touch down outside own UI suppresses auto-scroll (and missed cue stays unscrolled after cancel)
+        const c2Before = await readCueRect('ScrollCueTwo')
+        expect(c2Before!.top).toBeGreaterThan(c2Before!.panelTop)
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 200, y: 200, id: 11 }] })
+        await nextBtn.click()
+        await expect(statusEl).toContainText('Lit: "ScrollCueTwo')
+        await page.waitForTimeout(200)
+        expect(Math.abs((await readCueRect('ScrollCueTwo'))!.scrollTop - c2Before!.scrollTop)).toBeLessThanOrEqual(5)
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] })
+        await page.waitForTimeout(150)
+        expect(Math.abs((await readCueRect('ScrollCueTwo'))!.scrollTop - c2Before!.scrollTop)).toBeLessThanOrEqual(5)
+
+        // 3. Wheel outside own UI suppresses Cue 3 within 3 seconds
+        await page.evaluate(() => (window as unknown as { __advanceNow: (ms: number) => void }).__advanceNow(3050))
+        await page.mouse.move(200, 200)
+        await page.mouse.wheel(0, 40)
+        await waitScrollSettled()
+        const c3Before = await readCueRect('ScrollCueThree')
+        expect(c3Before!.top).toBeGreaterThan(c3Before!.panelTop)
+        await nextBtn.click()
+        await expect(statusEl).toContainText('Lit: "ScrollCueThree')
+        await page.waitForTimeout(200)
+        const c3After = await readCueRect('ScrollCueThree')
+        expect(c3After!.top).toBeGreaterThan(c3After!.panelTop)
+        expect(Math.abs(c3After!.scrollTop - c3Before!.scrollTop)).toBeLessThanOrEqual(5)
+
+        // 4. App Top scroll chord (Control+Alt+ArrowUp) with focus on Sounds reduces scroll position and suppresses Cue 4 within 3 seconds
+        await page.evaluate(() => (window as unknown as { __advanceNow: (ms: number) => void }).__advanceNow(3050))
+        const soundsBtn = panel.getByRole('button', { name: 'Sounds', exact: true })
+        await soundsBtn.focus()
+        await expect(soundsBtn).toBeFocused()
+        const scrollBeforeTop = await page.evaluate(() =>
+          Math.max(document.body.scrollTop, document.documentElement.scrollTop, window.scrollY)
+        )
+        expect(scrollBeforeTop, 'premise: page is scrolled down before Top chord').toBeGreaterThan(200)
+        await page.keyboard.press('Control+Alt+ArrowUp')
+        await expect
+          .poll(async () =>
+            page.evaluate(() => Math.max(document.body.scrollTop, document.documentElement.scrollTop, window.scrollY))
+          )
+          .toBeLessThan(scrollBeforeTop - 100)
+        await waitScrollSettled()
+        const c4Before = await readCueRect('ScrollCueFour')
+        expect(c4Before!.top).toBeGreaterThan(c4Before!.panelTop)
+        await nextBtn.click()
+        await expect(statusEl).toContainText('Lit: "ScrollCueFour')
+        await page.waitForTimeout(200)
+        const c4After = await readCueRect('ScrollCueFour')
+        expect(c4After!.top).toBeGreaterThan(c4After!.panelTop)
+        expect(Math.abs(c4After!.scrollTop - c4Before!.scrollTop)).toBeLessThanOrEqual(5)
+      } finally {
+        await cdp.detach()
+      }
+
+      // 5. After 3 seconds pass, Cue 5 scrolls smoothly into [46, panelTop - 46] again
+      await page.evaluate(() => (window as unknown as { __advanceNow: (ms: number) => void }).__advanceNow(3050))
+      const c5Before = await readCueRect('ScrollCueFive')
+      expect(c5Before!.top).toBeGreaterThan(c5Before!.panelTop)
+      await tapElement(page, nextBtn)
+      await expect(statusEl).toContainText('Lit: "ScrollCueFive')
+      await expect
+        .poll(async () => {
+          const cur = await readCueRect('ScrollCueFive')
+          return !!cur && cur.top >= 46 && cur.bottom <= cur.panelTop - 46
+        })
+        .toBe(true)
+
+      await tapElement(page, stopBtn)
+      expect(sharedErrors).toEqual([])
+    } finally {
+      await resetReadingRow()
+    }
+  })
+
+  test('voice reading pulses section while preparing, clears on play, stop, and speech failure', async () => {
+    const page = sharedPage
+    const mp3Long = makeSilentVoiceMp3(160)
+    const makeGate = () => {
+      let release!: () => void
+      const promise = new Promise<void>(r => {
+        release = r
+      })
+      return { promise, release }
+    }
+    let geminiGate: { promise: Promise<void>; release: () => void } | null = null
+    let ttsGate: { promise: Promise<void>; release: () => void } | null = null
+    let ttsStatus = 200
+
+    await page.route('https://generativelanguage.googleapis.com/v1beta/models/*', async route => {
+      const gate = geminiGate
+      if (gate) await gate.promise
+      const script = 'SHOW: Pulse verification passage.\nPulse verification passage.'
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ text: script }] } }],
+        }),
+      })
+    })
+    await page.route('https://api.x.ai/v1/tts', async route => {
+      const gate = ttsGate
+      if (gate) await gate.promise
+      if (ttsStatus !== 200) {
+        await route.fulfill({ status: ttsStatus, contentType: 'text/plain', body: 'upstream failure' })
+        return
+      }
+      const body = JSON.parse(route.request().postData() || '{}') as { text?: string }
+      const ts = makeVoiceTimings(String(body.text ?? ''), 4.2)
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          audio: mp3Long,
+          duration: ts.duration,
+          audio_timestamps: { graph_chars: ts.graph_chars, graph_times: ts.graph_times },
+        }),
+      })
+    })
+
+    try {
+      const id1 = await createAndSelectVoiceItem(
+        page,
+        '#vp_one',
+        `#vp_one #todo\n${encodeInert('Pulse verification passage. Second sentence stays dimmed.')}`
+      )
+      const panel = page.locator('.talker-panel')
+      const phase = panel.locator('.talker-phase')
+      const statusEl = panel.locator('.talker-status')
+      const playBtn = panel.getByRole('button', { name: 'Play', exact: true })
+      const stopBtn = panel.getByRole('button', { name: 'Stop', exact: true })
+
+      const readPulse = (id: string) =>
+        page.evaluate(itemId => {
+          const md = document.querySelector(`.column:not(.hidden) #item-${itemId} .vault-result > .inert-markdown`)
+          if (!md) return null
+          return {
+            waitAttr: md.getAttribute('data-talker-voice-wait'),
+            animationName: getComputedStyle(md).animationName,
+            dimAttr: md.getAttribute('data-talker-voice-dim'),
+          }
+        }, id)
+
+      await tapElement(page, page.locator('[data-key-buttons="pill"]'))
+      await expect(panel).toBeVisible()
+
+      // 1. Preparing -> Playing: pulse runs across Summarizing and Generating speech, then clears at Playing
+      geminiGate = makeGate()
+      ttsGate = makeGate()
+      await tapElement(page, playBtn)
+      await expect(statusEl).toHaveText('Summarizing...')
+      expect(await readPulse(id1)).toEqual({
+        waitAttr: '',
+        animationName: 'talker-voice-pulse',
+        dimAttr: null,
+      })
+
+      geminiGate.release()
+      geminiGate = null
+      await expect(statusEl).toHaveText('Generating speech...')
+      expect(await readPulse(id1)).toEqual({
+        waitAttr: '',
+        animationName: 'talker-voice-pulse',
+        dimAttr: null,
+      })
+
+      ttsGate.release()
+      ttsGate = null
+      await expect(statusEl).toHaveText('Lit: "Pulse verification passage."')
+      await expect.poll(async () => (await readPulse(id1))?.dimAttr).toBe('hard')
+      expect(await readPulse(id1)).toEqual({
+        waitAttr: null,
+        animationName: 'none',
+        dimAttr: 'hard',
+      })
+      await tapElement(page, stopBtn)
+      await expect(phase).toHaveText('Voice')
+
+      // 2. Stop while preparing clears the pulse immediately
+      const id2 = await createAndSelectVoiceItem(
+        page,
+        '#vp_two',
+        `#vp_two #todo\n${encodeInert('Pulse verification passage. Second item.')}`
+      )
+      const stopGate = makeGate()
+      geminiGate = stopGate
+      await tapElement(page, playBtn)
+      await expect(statusEl).toHaveText('Summarizing...')
+      expect(await readPulse(id2)).toEqual({
+        waitAttr: '',
+        animationName: 'talker-voice-pulse',
+        dimAttr: null,
+      })
+      await tapElement(page, stopBtn)
+      await expect(phase).toHaveText('Voice')
+      await expect(statusEl).toHaveText('Stopped.')
+      expect(await readPulse(id2)).toEqual({
+        waitAttr: null,
+        animationName: 'none',
+        dimAttr: null,
+      })
+      stopGate.release()
+      geminiGate = null
+
+      // 3. Speech request failure while preparing clears the pulse
+      ttsStatus = 500
+      const failGate = makeGate()
+      ttsGate = failGate
+      await tapElement(page, playBtn)
+      await expect(statusEl).toHaveText('Generating speech...')
+      expect(await readPulse(id2)).toEqual({
+        waitAttr: '',
+        animationName: 'talker-voice-pulse',
+        dimAttr: null,
+      })
+      failGate.release()
+      ttsGate = null
+      await expect(phase).toHaveText('Voice')
+      await expect(statusEl).toBeVisible()
+      expect(await readPulse(id2)).toEqual({
+        waitAttr: null,
+        animationName: 'none',
+        dimAttr: null,
+      })
+
+      expect(sharedErrors).toEqual([])
+    } finally {
+      geminiGate?.release()
+      ttsGate?.release()
+      await resetReadingRow()
+    }
+  })
+})
+
+test('open idle voice panel follows selected todo in list, cancels mid-press retarget, shows unnamed item, and stays put when busy/kept', async ({
+  browser,
+}) => {
+  const user: TestUser = {
+    uid: 'talker_e2e_target',
+    displayName: 'Talker Target',
+    email: 'talker-target@e2e.test',
+  }
+  let cleanupRefusals = 0
+  const { ctx, page, pageErrors } = await bootPhoneWithVoiceItems(browser, user, { withStandIns: true })
+
+  try {
+    // Mount the real #todoer widget pinned item, three named todos, and two unnamed todos
+    await page.evaluate(() => {
+      ;(window._item('#todoer') as unknown as { eval: (code: string) => unknown }).eval('create_pinned_item()')
+    })
+    await expect.poll(() => page.locator('.todoer-widget').count(), { timeout: 30_000 }).toBeGreaterThanOrEqual(1)
+
+    const createTodo = async (text: string, waitLabel?: string) => {
+      const id = await page.evaluate(
+        t => {
+          const it = window._create(t, { command: false, edit: false, save: true }) as { id: string } | null
+          return it?.id ?? ''
+        },
+        text
+      )
+      expect(id).not.toBe('')
+      if (waitLabel) await waitWritesSettled(page, waitLabel)
+      await waitAllSaved(page)
+      return id
+    }
+    const idA = await createTodo('#vt_todo_a #todo\nCheck alpha widget deployment', '#vt_todo_a')
+    const idB = await createTodo('#vt_todo_b #todo\nCheck beta widget metrics', '#vt_todo_b')
+    const idC = await createTodo('#vt_todo_c #todo\nCheck gamma widget alerts', '#vt_todo_c')
+    const idU1 = await createTodo('Unnamed target alpha #todo')
+    const idU2 = await createTodo('Unnamed target beta #todo')
+
+    for (const id of [idA, idB, idC, idU1, idU2]) {
+      await expect(page.locator(`.todoer-widget .list > .list-item-container[data-id="${id}"]`)).toBeVisible({
+        timeout: 15_000,
+      })
+    }
+
+    const clickTodoRow = async (id: string) => {
+      const row = page.locator(`.todoer-widget .list > .list-item-container[data-id="${id}"] .list-item`).first()
+      await expect(row).toBeVisible()
+      const box = await row.boundingBox()
+      expect(box).not.toBeNull()
+      await page.mouse.click(box!.x + Math.max(8, box!.width - 16), box!.y + box!.height / 2)
+      await expect(
+        page.locator(`.todoer-widget .list > .list-item-container[data-id="${id}"].selected`).first()
+      ).toBeVisible({ timeout: 10_000 })
+    }
+
+    const cutoffToDraft = () =>
+      page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+
+    const panel = page.locator('.talker-panel')
+    const phase = panel.locator('.talker-phase')
+    const target = panel.locator('.talker-target')
+    const transcript = panel.locator('.talker-transcript')
+    const talkBtn = panel.getByRole('button', { name: 'Talk', exact: true })
+    const tellBtn = panel.getByRole('button', { name: 'Tell me about this', exact: true })
+    const newChatBtn = panel.getByRole('button', { name: 'New chat', exact: true })
+    const sendBtn = panel.getByRole('button', { name: 'Send', exact: true })
+    const discardBtn = panel.getByRole('button', { name: 'Discard', exact: true })
+
+    await page.evaluate(() => {
+      ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('')
+    })
+    await tapElement(page, page.locator('[data-key-buttons="pill"]'))
+    await expect(panel).toBeVisible()
+    await expect(phase).toHaveText('Voice')
+    await expect(target).toHaveText('new chat')
+
+    // 1. Open & idle: selecting todo A then todo B moves target; two unnamed todos show 'unnamed item'
+    await clickTodoRow(idU1)
+    await expect(target).toHaveText('unnamed item')
+    await clickTodoRow(idU2)
+    await expect(target).toHaveText('unnamed item')
+    expect(
+      await page.evaluate(() => (window as unknown as { _talker?: { state?: { thread?: { id?: string } | null } } })._talker?.state?.thread?.id ?? null)
+    ).toBe(idU2)
+
+    await clickTodoRow(idA)
+    await expect(target).toHaveText('#vt_todo_a')
+
+    // 2. Real press down on Tell while on A, switch selection to B mid-press, then release -> nothing created!
+    const tellBox = await tellBtn.boundingBox()
+    expect(tellBox).not.toBeNull()
+    const itemCountBeforeMidPress = await page.evaluate(() => window._items().length)
+    await page.mouse.move(tellBox!.x + tellBox!.width / 2, tellBox!.y + tellBox!.height / 2)
+    await page.mouse.down()
+    await page.evaluate(() => {
+      ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('#vt_todo_b')
+    })
+    await expect(target).toHaveText('#vt_todo_b')
+    await page.mouse.up()
+    await page.waitForTimeout(150)
+    await expect(phase).toHaveText('Voice')
+    expect(await page.evaluate(() => window._items().length), 'mid-press target switch cancels Tell activation').toBe(
+      itemCountBeforeMidPress
+    )
+    expect(await page.evaluate(() => window._item('#vt_todo_a/0', true))).toBeNull()
+    expect(await page.evaluate(() => window._item('#vt_todo_b/0', true))).toBeNull()
+
+    // 3. Does NOT move while recording
+    await tapElement(page, talkBtn)
+    await expect(phase).toHaveText('Listening')
+    await expect(transcript).toContainText('check the')
+    await clickTodoRow(idA)
+    await expect(target).toHaveText('#vt_todo_b')
+
+    // 4. Does NOT move with a kept draft (and discarding returns to idle without jumping)
+    await cutoffToDraft()
+    await expect(phase).toHaveText('Voice')
+    await expect(sendBtn).toBeVisible()
+    await expect(discardBtn).toBeVisible()
+    await clickTodoRow(idC)
+    await expect(target).toHaveText('#vt_todo_b')
+    await tapElement(page, discardBtn)
+    await expect(talkBtn).toBeVisible()
+    await expect(target).toHaveText('#vt_todo_b')
+
+    await clickTodoRow(idA)
+    await expect(target).toHaveText('#vt_todo_a')
+
+    // 5. Does NOT move with a quote (captured from real page selection on todo A)
+    await expect(page.locator(`.column:not(.hidden) #item-${idA}`)).toBeVisible()
+    const selectedText = await page.evaluate(id => {
+      const root = document.querySelector(`.column:not(.hidden) #item-${id}`)
+      if (!root) return ''
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+      let node: Node | null = walker.nextNode()
+      while (node) {
+        const val = node.nodeValue ?? ''
+        const at = val.indexOf('Check alpha widget')
+        if (at >= 0) {
+          const range = document.createRange()
+          range.setStart(node, at)
+          range.setEnd(node, at + 'Check alpha widget'.length)
+          const sel = window.getSelection()!
+          sel.removeAllRanges()
+          sel.addRange(range)
+          return sel.toString()
+        }
+        node = walker.nextNode()
+      }
+      return ''
+    }, idA)
+    expect(selectedText).toBe('Check alpha widget')
+    await tapElement(page, talkBtn)
+    await expect(phase).toHaveText('Listening')
+    await expect(transcript).toContainText('"Check alpha widget"')
+    await expect(transcript).toContainText('hello')
+    await cutoffToDraft()
+    await expect(phase).toHaveText('Voice')
+    await expect(transcript).toContainText('"Check alpha widget"')
+    await clickTodoRow(idB)
+    await expect(target).toHaveText('#vt_todo_a')
+    await tapElement(page, discardBtn)
+    await expect(talkBtn).toBeVisible()
+    await page.evaluate(() => window.getSelection()?.removeAllRanges())
+
+    // 6. Does NOT move in a new chat (both while recording and with kept new-chat draft)
+    await expect(newChatBtn).toBeVisible()
+    await tapElement(page, newChatBtn)
+    await expect(phase).toHaveText('Listening')
+    await expect(target).toHaveText('new chat')
+    await expect(transcript).toContainText('hello')
+    await clickTodoRow(idC)
+    await expect(target).toHaveText('new chat')
+    await cutoffToDraft()
+    await expect(phase).toHaveText('Voice')
+    await expect(target).toHaveText('new chat')
+    await clickTodoRow(idB)
+    await expect(target).toHaveText('new chat')
+    await tapElement(page, discardBtn)
+    await expect(talkBtn).toBeVisible()
+
+    // Back in clean idle: selecting todo C moves target to #vt_todo_c
+    await clickTodoRow(idC)
+    await expect(target).toHaveText('#vt_todo_c')
+
+    expect(pageErrors).toEqual([])
+  } finally {
+    await ctx.close()
+    try {
+      await cleanUserById(user.uid)
     } catch {
       cleanupRefusals++
     }
