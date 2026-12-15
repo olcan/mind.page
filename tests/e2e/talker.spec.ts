@@ -106,11 +106,11 @@ async function savedId(page: Page, label: string): Promise<string | null> {
   return page.evaluate(name => window._item(name, true)?.saved_id ?? null, label)
 }
 
-async function writeEncryptedItem(id: string, time: number, text: string) {
+async function writeEncryptedItem(id: string, time: number, text: string, user = USER, secret = SECRET) {
   const { encryptWithSecret } = await import('../../src/crypto.js')
-  const cipher = await encryptWithSecret(JSON.stringify({ text, attr: null }), SECRET)
+  const cipher = await encryptWithSecret(JSON.stringify({ text, attr: null }), secret)
   await firestore().collection('items').doc(id).set({
-    user: USER.uid,
+    user: user.uid,
     time,
     hidden: false,
     text: null,
@@ -4587,6 +4587,488 @@ test.describe('voice reading UI (hint, scroll, pulse)', () => {
     } finally {
       geminiGate?.release()
       ttsGate?.release()
+      await resetReadingRow()
+    }
+  })
+
+  test('tapping the item name in the voice panel scrolls the current target into view, re-targets from another item, and keeps reading running', async () => {
+    const page = sharedPage
+    const mp3Long = makeSilentVoiceMp3(320) // ~8.4 s
+    const TOP_MARKER = 'TapTargetTopAnchor primary voice item heading.'
+    const filler = Array.from(
+      { length: 30 },
+      (_, i) => `TapFiller paragraph ${i}: steady prose spacing the item well beyond one screen.`
+    ).join('\n\n')
+    const tapVoiceText = [
+      '#vt_tap_a #todo',
+      TOP_MARKER,
+      '',
+      filler,
+      '',
+      '<<user>> [voice] check status',
+      "<<agent('vault/default · run aa11bb22 · $0.01 · 1s')>>",
+      encodeInert('Alpha spoken sentence for tap test. Beta spoken sentence stays playing.'),
+    ].join('\n')
+
+    await page.route('https://api.x.ai/v1/tts', async route => {
+      const body = JSON.parse(route.request().postData() || '{}') as { text?: string }
+      const ts = makeVoiceTimings(String(body.text ?? ''), 8.4)
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          audio: mp3Long,
+          duration: ts.duration,
+          audio_timestamps: { graph_chars: ts.graph_chars, graph_times: ts.graph_times },
+        }),
+      })
+    })
+
+    try {
+      const idA = await createAndSelectVoiceItem(page, '#vt_tap_a', tapVoiceText)
+      const idOther = await page.evaluate(() => {
+        const it = window._create('#vt_tap_other\nOtherPlainAnchor unrelated plain note.', {
+          command: false,
+          edit: false,
+          save: true,
+        }) as { id: string } | null
+        return it?.id ?? ''
+      })
+      expect(idOther).not.toBe('')
+      await waitWritesSettled(page, '#vt_tap_other')
+      await waitAllSaved(page)
+
+      await page.evaluate(() => {
+        ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('#vt_tap_a')
+      })
+      const targetContainerA = page.locator(`.column:not(.hidden) #super-container-${idA}.target`)
+      await expect(targetContainerA).toBeVisible({ timeout: 10_000 })
+
+      const panel = page.locator('.talker-panel')
+      const phase = panel.locator('.talker-phase')
+      const target = panel.locator('.talker-target')
+      const playBtn = panel.getByRole('button', { name: 'Play', exact: true })
+      const pauseBtn = panel.getByRole('button', { name: 'Pause', exact: true })
+      const stopBtn = panel.getByRole('button', { name: 'Stop', exact: true })
+      const closeBtn = panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true })
+      const topText = page.locator(`.column:not(.hidden) #item-${idA}`).getByText(TOP_MARKER)
+
+      await tapElement(page, page.locator('[data-key-buttons="pill"]'))
+      await expect(panel).toBeVisible()
+      await expect(target).toHaveText('#vt_tap_a')
+      expect(
+        await target.evaluate(el => ({
+          tag: el.tagName,
+          tabIndex: el.getAttribute('tabindex'),
+          cursor: getComputedStyle(el).cursor,
+        }))
+      ).toEqual({ tag: 'SPAN', tabIndex: null, cursor: 'pointer' })
+
+      const readTopVisibility = () =>
+        page.evaluate(
+          ({ id, marker }) => {
+            const root = document.querySelector(`.column:not(.hidden) #item-${id}`)
+            const pnl = document.querySelector('.talker-panel') as HTMLElement | null
+            if (!root || !pnl) return null
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+            let node: Node | null = walker.nextNode()
+            while (node) {
+              if ((node.nodeValue ?? '').includes(marker)) {
+                const el = node.parentElement
+                if (!el) return null
+                const r = el.getBoundingClientRect()
+                const p = pnl.getBoundingClientRect()
+                return { top: r.top, bottom: r.bottom, panelTop: p.top, scrollTop: document.body.scrollTop }
+              }
+              node = walker.nextNode()
+            }
+            return null
+          },
+          { id: idA, marker: TOP_MARKER }
+        )
+
+      // 1. Long page scrolled away from the panel's target: real tap brings target's text into view
+      await page.evaluate(() => {
+        document.body.scrollTop = Math.max(2000, document.body.scrollHeight - window.innerHeight)
+      })
+      const offScreen1 = await readTopVisibility()
+      expect(offScreen1).not.toBeNull()
+      expect(offScreen1!.bottom, 'top text element starts scrolled above the viewport').toBeLessThan(0)
+
+      await tapElement(page, target)
+      await expect
+        .poll(
+          async () => {
+            const v = await readTopVisibility()
+            return !!v && v.top >= 0 && v.bottom <= v.panelTop
+          },
+          { timeout: 10_000 }
+        )
+        .toBe(true)
+      await expect(topText).toBeVisible()
+      await expect(targetContainerA).toBeVisible()
+      expect(
+        await page.evaluate(() => (window as unknown as { MindBox: { get: () => string } }).MindBox.get())
+      ).toBe('#vt_tap_a')
+
+      // 2. Another item as the window's target: real tap makes the panel's item the target and brings its text into view
+      await page.evaluate(() => {
+        ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('#vt_tap_other')
+      })
+      await expect(page.locator(`.column:not(.hidden) #super-container-${idOther}.target`)).toBeVisible({
+        timeout: 10_000,
+      })
+      await expect(targetContainerA).toHaveCount(0)
+      await expect(target).toHaveText('#vt_tap_a')
+
+      await tapElement(page, target)
+      await expect(targetContainerA).toBeVisible({ timeout: 10_000 })
+      expect(
+        await page.evaluate(() => (window as unknown as { MindBox: { get: () => string } }).MindBox.get())
+      ).toBe('#vt_tap_a')
+      await expect
+        .poll(
+          async () => {
+            const v = await readTopVisibility()
+            return !!v && v.top >= 0 && v.bottom <= v.panelTop
+          },
+          { timeout: 10_000 }
+        )
+        .toBe(true)
+      await expect(topText).toBeVisible()
+
+      // 3. During a reading: scrolling away and tapping the name brings the item back into view without stopping the reading
+      await tapElement(page, playBtn)
+      await expect(phase).toHaveText('Reading')
+      await expect(pauseBtn).toBeVisible({ timeout: 10_000 })
+      await expect(target).toHaveText('#vt_tap_a')
+
+      await page.evaluate(() => {
+        document.body.scrollTop = Math.max(2000, document.body.scrollHeight - window.innerHeight)
+      })
+      const offScreenRead = await readTopVisibility()
+      expect(offScreenRead).not.toBeNull()
+      expect(offScreenRead!.bottom, 'top text scrolled away during reading').toBeLessThan(0)
+
+      await tapElement(page, target)
+      await expect
+        .poll(
+          async () => {
+            const v = await readTopVisibility()
+            return !!v && v.top >= 0 && v.bottom <= v.panelTop
+          },
+          { timeout: 10_000 }
+        )
+        .toBe(true)
+      await expect(topText).toBeVisible()
+      await page.waitForTimeout(200)
+      await expect(phase).toHaveText('Reading')
+      await expect(pauseBtn).toBeVisible()
+      await tapElement(page, stopBtn)
+      await expect(phase).toHaveText('Voice')
+
+      // 4. Non-tappable 'new chat': cursor is not pointer and tap does not change MindBox
+      const idUnnamed = await page.evaluate(() => {
+        const it = window._create('Unnamed tap check #todo', { command: false, edit: false, save: true }) as {
+          id: string
+        } | null
+        return it?.id ?? ''
+      })
+      expect(idUnnamed).not.toBe('')
+      await waitAllSaved(page)
+      await page.evaluate(id => {
+        ;(window as unknown as { _item: (ref: string) => { select: () => boolean } | null })._item(id)?.select()
+      }, idUnnamed)
+      await expect(target).toHaveText('unnamed item', { timeout: 10_000 })
+      await tapElement(page, closeBtn)
+      await expect(panel).toBeHidden()
+      await page.evaluate(() => {
+        ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('')
+      })
+      await tapElement(page, page.locator('[data-key-buttons="pill"]'))
+      await expect(panel).toBeVisible()
+      await expect(target).toHaveText('new chat')
+      expect(await target.evaluate(el => getComputedStyle(el).cursor)).not.toBe('pointer')
+      await tapElement(page, target)
+      expect(
+        await page.evaluate(() => (window as unknown as { MindBox: { get: () => string } }).MindBox.get())
+      ).toBe('')
+
+      expect(sharedErrors).toEqual([])
+    } finally {
+      await resetReadingRow()
+    }
+  })
+
+  test('voice reading starts or resumes highlighting after item redraw, editor open/close, and live reply returned to via tap or MindBox', async () => {
+    const page = sharedPage
+    const mp3Long = makeSilentVoiceMp3(620) // ~16.2 s so cue 0 stays active across redraw + editor close
+    const P1 = 'RebindPassageAlpha verifies live ranges after redraw and editing.'
+    const P2 = 'RebindPassageBeta stays ready as the second spoken passage.'
+    const HINT1 = 'Lit: "RebindPassageAlpha verifies live ... and editing."'
+
+    await page.route('https://generativelanguage.googleapis.com/v1beta/models/*', async route => {
+      const script = [
+        'Opening intro words.',
+        `SHOW: ${P1}`,
+        'Alpha passage is being summarized slowly with enough words to hold the first cue active for several seconds.',
+        `SHOW: ${P2}`,
+        'Beta passage follows later in the summary.',
+      ].join('\n')
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ text: script }] } }],
+        }),
+      })
+    })
+    await page.route('https://api.x.ai/v1/tts', async route => {
+      const body = JSON.parse(route.request().postData() || '{}') as { text?: string }
+      const ts = makeVoiceTimings(String(body.text ?? ''), 16.2)
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          audio: mp3Long,
+          duration: ts.duration,
+          audio_timestamps: { graph_chars: ts.graph_chars, graph_times: ts.graph_times },
+        }),
+      })
+    })
+
+    const readHighlightState = (id: string, hlName: string, idx = 0) =>
+      page.evaluate(
+        ({ itemId, name, index }) => {
+          const mds = [...document.querySelectorAll(`.column:not(.hidden) #item-${itemId} .vault-result > .inert-markdown`)] as HTMLElement[]
+          const md = mds[index] ?? null
+          const otherActive = mds.some((el, i) => i !== index && el.classList.contains('voice-active'))
+          const hl = (CSS as unknown as { highlights?: Map<string, Set<Range>> }).highlights?.get(name)
+          const ranges = hl ? [...hl] : []
+          const allInMd =
+            !!md &&
+            md.isConnected &&
+            ranges.length > 0 &&
+            ranges.every(r => md.contains(r.startContainer) && md.contains(r.endContainer))
+          return {
+            count: mds.length,
+            hasMd: !!md && md.isConnected,
+            active: !!md?.classList.contains('voice-active'),
+            otherActive,
+            dim: md?.getAttribute('data-talker-voice-dim') ?? null,
+            rangeCount: ranges.length,
+            allInMd,
+            totalHlSize: (CSS as unknown as { highlights?: Map<string, Set<Range>> }).highlights?.size ?? 0,
+          }
+        },
+        { itemId: id, name: hlName, index: idx }
+      )
+
+    try {
+      const idR = await createAndSelectVoiceItem(
+        page,
+        '#vr_rebind',
+        `#vr_rebind #todo\n\nRebindTopProse line above the inert block.\n\n${encodeInert(`${P1}\n\n${P2}`)}`
+      )
+      const panel = page.locator('.talker-panel')
+      const phase = panel.locator('.talker-phase')
+      const target = panel.locator('.talker-target')
+      const statusEl = panel.locator('.talker-status')
+      const playBtn = panel.getByRole('button', { name: 'Play', exact: true })
+      const pauseBtn = panel.getByRole('button', { name: 'Pause', exact: true })
+      const stopBtn = panel.getByRole('button', { name: 'Stop', exact: true })
+
+      await tapElement(page, page.locator('[data-key-buttons="pill"]'))
+      await expect(panel).toBeVisible()
+      await tapElement(page, playBtn)
+      await expect(phase).toHaveText('Reading')
+      await expect(pauseBtn).toBeVisible({ timeout: 10_000 })
+      await expect(statusEl).toHaveText(HINT1, { timeout: 10_000 })
+      await expect
+        .poll(() => readHighlightState(idR, 'talker-voice-dim'), { timeout: 10_000 })
+        .toMatchObject({ hasMd: true, active: true, dim: 'hard', allInMd: true })
+
+      const sharedSecret = secretFor(sharedUser, PHRASE)
+      // 1. App redraws the item with a SECOND answer (sharing P1!) inserted BEFORE the read answer ->
+      //    ordinal shifts from 0 to 1, old DOM is gone, and ONLY the original answer (index 1) is lit!
+      const snapR = await page.evaluate(itemId => {
+        const md = document.querySelector(`.column:not(.hidden) #item-${itemId} .vault-result > .inert-markdown`)
+        ;(window as unknown as { __oldRebindMd?: Element | null }).__oldRebindMd = md
+        const it = window._item('#vr_rebind', true)
+        const raw = it ? (window as unknown as { __item: (id: string) => { time: number } }).__item(it.id) : null
+        return it && raw ? { savedId: it.saved_id!, text: it.text, time: raw.time } : null
+      }, idR)
+      expect(snapR).not.toBeNull()
+      const insertedBefore = encodeInert(`Inserted decoy answer before original: ${P1}`)
+      const rewrittenText = [
+        '#vr_rebind #todo',
+        '',
+        'RebindTopProse line above the inert block.',
+        '',
+        insertedBefore,
+        '',
+        encodeInert(`${P1}\n\n${P2}`),
+      ].join('\n')
+      await writeEncryptedItem(snapR!.savedId, snapR!.time + 1000, rewrittenText, sharedUser, sharedSecret)
+
+      await expect
+        .poll(
+          () =>
+            page.evaluate(itemId => {
+              const oldMd = (window as unknown as { __oldRebindMd?: Element | null }).__oldRebindMd ?? null
+              const mds = document.querySelectorAll(`.column:not(.hidden) #item-${itemId} .vault-result > .inert-markdown`)
+              return !!oldMd && !oldMd.isConnected && mds.length === 2
+            }, idR),
+          { timeout: 10_000 }
+        )
+        .toBe(true)
+      await expect
+        .poll(() => readHighlightState(idR, 'talker-voice-dim', 1), { timeout: 10_000 })
+        .toMatchObject({ count: 2, hasMd: true, active: true, otherActive: false, dim: 'hard', allInMd: true })
+      await expect(statusEl).toHaveText(HINT1)
+      await expect(phase).toHaveText('Reading')
+
+      // 2. Opening and closing the item's editor during the reading -> 'No visible passage' while editing, resumes lighting original answer (index 1) after close
+      await page.evaluate(itemId => {
+        const mds = document.querySelectorAll(`.column:not(.hidden) #item-${itemId} .vault-result > .inert-markdown`)
+        ;(window as unknown as { __beforeEditMd?: Element | null }).__beforeEditMd = mds[1] ?? null
+      }, idR)
+      await page.locator(`.column:not(.hidden) #item-${idR}`).getByText('RebindTopProse line above the inert block.').click()
+      await expect(page.locator(`.column:not(.hidden) #super-container-${idR}.editing textarea`)).toBeVisible({
+        timeout: 10_000,
+      })
+      await expect(phase).toHaveText('Reading')
+      await expect(statusEl).toHaveText('No visible passage', { timeout: 10_000 })
+      expect((await readHighlightState(idR, 'talker-voice-dim', 1)).totalHlSize).toBe(0)
+
+      await page.locator(`.column:not(.hidden) #super-container-${idR}.editing .edit-menu > .button.cancel`).click()
+      await expect(page.locator(`.column:not(.hidden) #super-container-${idR}.editing`)).toHaveCount(0, { timeout: 10_000 })
+      await expect
+        .poll(
+          () =>
+            page.evaluate(itemId => {
+              const prev = (window as unknown as { __beforeEditMd?: Element | null }).__beforeEditMd ?? null
+              const mds = document.querySelectorAll(`.column:not(.hidden) #item-${itemId} .vault-result > .inert-markdown`)
+              const cur = mds[1] ?? null
+              return !!prev && !prev.isConnected && !!cur && cur !== prev && cur.isConnected
+            }, idR),
+          { timeout: 10_000 }
+        )
+        .toBe(true)
+      await expect
+        .poll(() => readHighlightState(idR, 'talker-voice-dim', 1), { timeout: 10_000 })
+        .toMatchObject({ count: 2, hasMd: true, active: true, otherActive: false, dim: 'hard', allInMd: true })
+      await expect(statusEl).toHaveText(HINT1)
+      await expect(phase).toHaveText('Reading')
+
+      await tapElement(page, stopBtn)
+      await expect(phase).toHaveText('Voice')
+      await expect
+        .poll(() => readHighlightState(idR, 'talker-voice-dim', 1), { timeout: 10_000 })
+        .toMatchObject({ active: false, otherActive: false, dim: null, totalHlSize: 0 })
+
+      // 3. Live spoken reply starting while another item is the target -> starts unlit, lights after tap on panel name,
+      //    and clears/resumes across non-tap MindBox navigation too
+      const idTodo = await page.evaluate(() => {
+        const it = window._create('#vr_live_todo #todo\nParent todo for live reply rebind.', {
+          command: false,
+          edit: false,
+          save: true,
+        }) as { id: string } | null
+        return it?.id ?? ''
+      })
+      const idOther = await page.evaluate(() => {
+        const it = window._create('#vr_live_other #todo\nOther item selected while reply speaks.', {
+          command: false,
+          edit: false,
+          save: true,
+        }) as { id: string } | null
+        return it?.id ?? ''
+      })
+      expect(idTodo).not.toBe('')
+      expect(idOther).not.toBe('')
+      await waitWritesSettled(page, '#vr_live_todo')
+      await waitWritesSettled(page, '#vr_live_other')
+      await waitAllSaved(page)
+
+      await page.evaluate(todoId => {
+        const it = window._item(todoId) as unknown as { id: string; saved_id: string; label: string; name: string }
+        const talk = (window as unknown as { _voice_talk: (o: unknown) => void })._voice_talk
+        talk({ item: { id: it.id, saved_id: it.saved_id, label: it.label, name: it.name }, text: 'check live rebind' })
+      }, idTodo)
+      await expect(phase).toHaveText('Waiting', { timeout: 10_000 })
+      await expect(target).toHaveText('#vr_live_todo/0', { timeout: 10_000 })
+
+      const chatId = await page.evaluate(() => (window._item('#vr_live_todo/0') as unknown as { id: string } | null)?.id ?? '')
+      expect(chatId).not.toBe('')
+      await waitWritesSettled(page, '#vr_live_todo/0')
+      await waitAllSaved(page)
+
+      // Move to another item before the reply arrives
+      await page.evaluate(() => {
+        ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('#vr_live_other')
+      })
+      await expect(page.locator(`.column:not(.hidden) #super-container-${idOther}.target`)).toBeVisible({ timeout: 10_000 })
+      await expect(page.locator(`.column:not(.hidden) #super-container-${chatId}.target`)).toHaveCount(0)
+
+      // Deliver a canonical bridge reply via Firestore on #vr_live_todo/0 while #vr_live_other is the target
+      const liveReplyBlock = encodeInert(
+        'Live reply first sentence lights up when opened. Live reply second sentence follows after.'
+      )
+      const snapChat = await page.evaluate(id => {
+        const it = window._item(id, true)
+        const raw = it ? (window as unknown as { __item: (k: string) => { time: number } }).__item(it.id) : null
+        return it && raw ? { savedId: it.saved_id!, text: it.text, time: raw.time } : null
+      }, chatId)
+      expect(snapChat).not.toBeNull()
+      await writeEncryptedItem(
+        snapChat!.savedId,
+        snapChat!.time + 1000,
+        snapChat!.text.trimEnd() + "\n<<agent('vault/default · run cc33dd44 · $0.01 · 1s')>>\n" + liveReplyBlock,
+        sharedUser,
+        sharedSecret
+      )
+
+      await expect(phase).toHaveText('Reading', { timeout: 15_000 })
+      await expect(pauseBtn).toBeVisible({ timeout: 10_000 })
+      await expect(target).toHaveText('#vr_live_todo/0')
+      await expect(statusEl).toHaveText('Playing...')
+      expect((await readHighlightState(chatId, 'talker-voice-dim-soft')).totalHlSize).toBe(0)
+
+      // Tap the name in the voice panel -> navigates to #vr_live_todo/0 and starts highlighting mid-reading
+      await tapElement(page, target)
+      await expect(page.locator(`.column:not(.hidden) #super-container-${chatId}.target`)).toBeVisible({ timeout: 10_000 })
+      await expect
+        .poll(() => readHighlightState(chatId, 'talker-voice-dim-soft'), { timeout: 10_000 })
+        .toMatchObject({ hasMd: true, active: true, dim: 'soft', allInMd: true })
+      await expect(phase).toHaveText('Reading')
+
+      // Leave and return via MindBox (non-tap navigation) -> clears while away, resumes when back
+      await page.evaluate(() => {
+        ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('#vr_live_other')
+      })
+      await expect(page.locator(`.column:not(.hidden) #super-container-${idOther}.target`)).toBeVisible({ timeout: 10_000 })
+      await expect
+        .poll(() => readHighlightState(chatId, 'talker-voice-dim-soft'), { timeout: 10_000 })
+        .toMatchObject({ totalHlSize: 0 })
+
+      await page.evaluate(() => {
+        ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('#vr_live_todo/0')
+      })
+      await expect(page.locator(`.column:not(.hidden) #super-container-${chatId}.target`)).toBeVisible({ timeout: 10_000 })
+      await expect
+        .poll(() => readHighlightState(chatId, 'talker-voice-dim-soft'), { timeout: 10_000 })
+        .toMatchObject({ hasMd: true, active: true, dim: 'soft', allInMd: true })
+      await expect(phase).toHaveText('Reading')
+
+      await tapElement(page, stopBtn)
+      await expect(phase).toHaveText('Voice')
+      await expect
+        .poll(() => readHighlightState(chatId, 'talker-voice-dim-soft'), { timeout: 10_000 })
+        .toMatchObject({ active: false, dim: null, totalHlSize: 0 })
+
+      expect(sharedErrors).toEqual([])
+    } finally {
       await resetReadingRow()
     }
   })

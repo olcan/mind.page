@@ -8735,6 +8735,7 @@ test('voice button click starts window._voice with decoded canonical section ren
         item: c.item,
         expectedItem: { id: it.id, saved_id: it.saved_id, label: it.label, name: it.name },
         text: c.text,
+        value: c.value,
         sections: c.sections,
         asked: c.asked,
         own: c.own,
@@ -8770,12 +8771,13 @@ test('voice button click starts window._voice with decoded canonical section ren
     expect(callInfo.sectionText ?? '', 'section frame does not hold request distinctive phrase').not.toContain(requestPhrase)
     expect(
       { ...callInfo, prompt: undefined, sectionText: undefined },
-      'voice payload matches 11 members, decoded tree text, asked, sections, own, context, connected element, spoken section frame, and live signal',
+      'voice payload matches 12 members, decoded tree text, the spoken section whole as its value, asked, sections, own, context, connected element, spoken section frame, and live signal',
     ).toEqual({
-      keys: ['asked', 'background', 'context', 'element', 'item', 'own', 'prompt', 'section', 'sections', 'signal', 'text'],
+      keys: ['asked', 'background', 'context', 'element', 'item', 'own', 'prompt', 'section', 'sections', 'signal', 'text', 'value'],
       item: callInfo.expectedItem,
       expectedItem: callInfo.expectedItem,
       text: treeBody,
+      value: treeSection,
       sections: [treeSection, requestSection],
       asked: [requestBody],
       own: '#vo_item\n#todo voice check',
