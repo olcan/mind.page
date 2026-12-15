@@ -18,7 +18,10 @@ import {
   WAKE_NUDGE_LATE_TIMEOUT_MS,
   WAKE_NUDGE_PENDING_WRITES_TIMEOUT_MS,
   WAKE_NUDGE_RESTART_MS,
+  WAKE_HISTORY_MAX,
   WAKE_NUDGE_RESTART,
+  appendWakeHistory,
+  mergeWakeMeasure,
   wakeNudgeAction,
   wakeNudgeAloneFromLocks,
   wakeNudgeHoldReason,
@@ -28,6 +31,7 @@ import {
   type WakeNudgeFacts,
   type WakeNudgeMeasure,
   type WakeNudgeRestartFacts,
+  type WakeHistoryEntry,
   type WakeNudgeSyncFacts,
 } from '../../src/page_lifecycle.js'
 
@@ -432,6 +436,7 @@ test('wake nudge runner: alone() alone restarts once and logs follow-up; other, 
   {
     const clock = fakeClock()
     const records: WakeNudgeFacts[] = []
+    let history: WakeHistoryEntry[] = []
     const restarts: number[] = []
     const logs: string[] = []
     const aloneDef = deferred<WakeNudgeAloneState>()
@@ -442,7 +447,10 @@ test('wake nudge runner: alone() alone restarts once and logs follow-up; other, 
       clearTimer: clock.clearTimer,
       restartFacts: phoneClear,
       alone: () => aloneDef.promise,
-      onRecord: f => records.push(f),
+      onRecord: (f, trigger) => {
+        records.push(f)
+        history = appendWakeHistory(history, f, undefined, trigger)
+      },
       onRestart: t => restarts.push(t),
       onLog: l => logs.push(l),
       followupRead: () => followDef.promise,
@@ -455,6 +463,7 @@ test('wake nudge runner: alone() alone restarts once and logs follow-up; other, 
     await flushMicrotasks()
     expect(restarts).toEqual([103_050])
     expect(records).toEqual([{ time: 100_000, hidden_ms: 192_000, ms: 3_050, outcome: 'restart' }])
+    expect(history[0]?.trigger, 'timer restart history trigger').toBe('timer')
     expect(logs).toEqual(['wake: away 3m 12s; no answer in 3.0 s; restart requested'])
     clock.advance(400)
     followDef.resolve()
@@ -681,6 +690,7 @@ test('wake nudge runner: server op starting or read fulfilling while alone() is 
   ] as const) {
     const clock = fakeClock()
     const records: WakeNudgeFacts[] = []
+    let history: WakeHistoryEntry[] = []
     const restarts: number[] = []
     const logs: string[] = []
     let aloneCalls = 0
@@ -695,7 +705,10 @@ test('wake nudge runner: server op starting or read fulfilling while alone() is 
         aloneCalls++
         return Promise.resolve('alone')
       },
-      onRecord: f => records.push(f),
+      onRecord: (f, tr) => {
+        records.push(f)
+        history = appendWakeHistory(history, f, undefined, tr)
+      },
       onRestart: t => restarts.push(t),
       onLog: l => logs.push(l),
       followupRead: () => {
@@ -720,6 +733,8 @@ test('wake nudge runner: server op starting or read fulfilling while alone() is 
     expect(records.length, `${label}: exactly one record`).toBe(1)
     expect(records[0].outcome, `${label}: held`).toBe('held')
     expect(records[0].reason, `${label}: reason`).toBe(expectedReason)
+    expect('trigger' in records[0], `${label}: window._wake_nudge keeps shape`).toBe(false)
+    expect(history[0]?.trigger, `${label}: history trigger`).toBe(trigger)
     expect(logs, `${label}: log lines`).toEqual([...expectedLogs])
     expect(clock.pendingTimers(), `${label}: no timers left`).toBe(0)
   }
@@ -728,6 +743,7 @@ test('wake nudge runner: server op starting or read fulfilling while alone() is 
 test('wake nudge runner: unavailable fast path (when restartOn) asks alone() and logs follow-up timeout or drops follow-up on cancel', async () => {
   const clock = fakeClock()
   const records: WakeNudgeFacts[] = []
+  let history: WakeHistoryEntry[] = []
   const restarts: number[] = []
   const logs: string[] = []
   let aloneCalls = 0
@@ -743,7 +759,10 @@ test('wake nudge runner: unavailable fast path (when restartOn) asks alone() and
       aloneCalls++
       return aloneDef.promise
     },
-    onRecord: f => records.push(f),
+    onRecord: (f, tr) => {
+      records.push(f)
+      history = appendWakeHistory(history, f, undefined, tr)
+    },
     onRestart: t => restarts.push(t),
     onLog: l => logs.push(l),
     followupRead: () => followDef.promise,
@@ -758,6 +777,7 @@ test('wake nudge runner: unavailable fast path (when restartOn) asks alone() and
   await flushMicrotasks()
   expect(restarts).toEqual([100_020])
   expect(records[0]).toEqual({ time: 100_000, hidden_ms: 192_000, ms: 20, outcome: 'restart' })
+  expect(history[0]?.trigger, 'unavailable restart history trigger').toBe('unavailable')
   expect(logs[0]).toBe('wake: away 3m 12s; the read failed (unavailable); restart requested')
   // 20,000 ms follow-up timeout logs second line and decides/restarts nothing
   clock.advance(20_000)
@@ -2729,4 +2749,264 @@ test('server check: never rejects even if onSnapshotsInSync or canAsk throws', a
     onSnapshotsInSync: () => () => {},
   })
   expect(await r2.check()).toBe(false)
+})
+
+// ---- WAKE HISTORY PURE FUNCTIONS (2026-12-15) ----
+
+test('wake history: appendWakeHistory appends oldest-first, keeps the bound by dropping oldest, and handles odd inputs', () => {
+  expect(WAKE_HISTORY_MAX).toBe(8)
+  // Odd inputs: null / undefined / non-array start fresh
+  const f1: WakeNudgeFacts = { time: 1_000, hidden_ms: 30_000, ms: 200, outcome: 'ok' }
+  expect(appendWakeHistory(undefined, f1)).toEqual([f1])
+  expect(appendWakeHistory(null, f1)).toEqual([f1])
+  expect(appendWakeHistory('not-an-array' as unknown as WakeHistoryEntry[], f1)).toEqual([f1])
+
+  // Appends up to WAKE_HISTORY_MAX + 3 entries: oldest 3 dropped, remaining 8 oldest-first
+  let list: WakeHistoryEntry[] = []
+  for (let i = 1; i <= WAKE_HISTORY_MAX + 3; i++) {
+    list = appendWakeHistory(
+      list,
+      { time: i * 1_000, hidden_ms: 60_000, ms: i * 10, outcome: 'ok' },
+      { hide: { ops: i, owes: i % 2 === 0 }, woke: { ops: 0, owes: false } }
+    )
+  }
+  expect(list.length).toBe(WAKE_HISTORY_MAX)
+  expect(list.map(e => e.time)).toEqual([4_000, 5_000, 6_000, 7_000, 8_000, 9_000, 10_000, 11_000])
+  expect(list[0].hide).toEqual({ ops: 4, owes: true })
+  expect(list[list.length - 1].hide).toEqual({ ops: 11, owes: false })
+  // trigger stored only when 'timer' or 'unavailable'; omitted otherwise
+  expect(appendWakeHistory([], f1, undefined, 'unavailable')[0].trigger).toBe('unavailable')
+  expect(appendWakeHistory([], f1, undefined, 'timer')[0].trigger).toBe('timer')
+  expect('trigger' in appendWakeHistory([], f1)[0]).toBe(false)
+})
+
+test('wake history: appendWakeHistory does not mutate inputs and omits undefined fields', () => {
+  const prev: WakeHistoryEntry[] = [{ time: 1_000, hidden_ms: 25_000, ms: 100, outcome: 'ok' }]
+  const prevSnap = JSON.stringify(prev)
+  const facts: WakeNudgeFacts = { time: 2_000, hidden_ms: 40_000, ms: 3_000, outcome: 'held', reason: 'the restart is off' }
+  const hide = { ops: 2, owes: true }
+  const woke = { ops: 1, owes: false }
+  const next = appendWakeHistory(prev, facts, { hide, woke })
+
+  expect(JSON.stringify(prev), 'input history array untouched').toBe(prevSnap)
+  expect(next.length).toBe(2)
+  // Mutating caller's objects after append does not affect recorded entry
+  hide.ops = 99
+  woke.owes = true
+  expect(next[1].hide).toEqual({ ops: 2, owes: true })
+  expect(next[1].woke).toEqual({ ops: 1, owes: false })
+  expect(next[1].reason).toBe('the restart is off')
+
+  // No undefined keys (Firestore setDoc rejects undefined)
+  const plain = appendWakeHistory([], { time: 3_000, hidden_ms: 20_000, ms: 50, outcome: 'ok' })[0]
+  expect('reason' in plain).toBe(false)
+  expect('hide' in plain).toBe(false)
+  expect('woke' in plain).toBe(false)
+  expect(Object.values(plain).some(v => v === undefined)).toBe(false)
+})
+
+test('wake history: mergeWakeMeasure updates the matching entry by time without mutating inputs, ignores unknown time, and strips undefined code', () => {
+  expect(mergeWakeMeasure(undefined, { time: 1_000, hidden_ms: 60_000 })).toEqual([])
+  expect(mergeWakeMeasure(null, { time: 1_000, hidden_ms: 60_000 })).toEqual([])
+  expect(mergeWakeMeasure({} as unknown as WakeHistoryEntry[], { time: 1_000, hidden_ms: 60_000 })).toEqual([])
+
+  const base: WakeHistoryEntry[] = [
+    { time: 1_000, hidden_ms: 60_000, ms: 200, outcome: 'ok' },
+    {
+      time: 2_000,
+      hidden_ms: 180_000,
+      ms: 3_000,
+      outcome: 'held',
+      reason: 'the restart is off',
+      hide: { ops: 1, owes: true },
+      woke: { ops: 0, owes: false },
+    },
+  ]
+  const baseSnap = JSON.stringify(base)
+
+  // Unknown time changes nothing
+  const unchanged = mergeWakeMeasure(base, {
+    time: 9_999,
+    hidden_ms: 180_000,
+    late: { outcome: 'ok', ms: 5_000 },
+  })
+  expect(unchanged).toEqual(base)
+  expect(unchanged).not.toBe(base)
+
+  // First merge adds dry to entry with time=2_000 (keeps length 2, does not append)
+  const withDry = mergeWakeMeasure(base, {
+    time: 2_000,
+    hidden_ms: 180_000,
+    dry: { trigger: 'timer', outcome: 'restart', ms: 15 },
+  })
+  expect(JSON.stringify(base), 'original array and entry not mutated').toBe(baseSnap)
+  expect(withDry.length).toBe(2)
+  expect(withDry[1].dry).toEqual({ trigger: 'timer', outcome: 'restart', ms: 15 })
+  expect(withDry[1].late).toBeUndefined()
+
+  // Second merge adds late to the SAME entry and preserves dry/hide/woke
+  const withBoth = mergeWakeMeasure(withDry, {
+    time: 2_000,
+    hidden_ms: 180_000,
+    late: { outcome: 'ok', ms: 7_200 },
+  })
+  expect(withBoth.length).toBe(2)
+  expect(withBoth[1].dry).toEqual({ trigger: 'timer', outcome: 'restart', ms: 15 })
+  expect(withBoth[1].late).toEqual({ outcome: 'ok', ms: 7_200 })
+  expect(withBoth[1].hide).toEqual({ ops: 1, owes: true })
+  expect(withBoth[1].woke).toEqual({ ops: 0, owes: false })
+  expect(withDry[1].late, 'prior snapshot still untouched for in-flight write').toBeUndefined()
+
+  // Undefined `code` on late/dry error objects is omitted so Firestore setDoc never sees undefined
+  const withUndefCode = mergeWakeMeasure(base, {
+    time: 2_000,
+    hidden_ms: 180_000,
+    late: { outcome: 'error', ms: 4_500, code: undefined },
+    dry: { trigger: 'timer', outcome: 'read_failed', ms: 80, code: undefined },
+  })
+  expect('code' in withUndefCode[1].late!).toBe(false)
+  expect('code' in withUndefCode[1].dry!).toBe(false)
+  expect(withUndefCode[1].late).toEqual({ outcome: 'error', ms: 4_500 })
+  expect(withUndefCode[1].dry).toEqual({ trigger: 'timer', outcome: 'read_failed', ms: 80 })
+
+  // Defined `code` and `reason` are kept cleanly
+  const withDefined = mergeWakeMeasure(base, {
+    time: 2_000,
+    hidden_ms: 180_000,
+    late: { outcome: 'error', ms: 4_500, code: 'unavailable' },
+    dry: { trigger: 'timer', outcome: 'held', reason: 'could not confirm pending writes cleared', ms: 250 },
+  })
+  expect(withDefined[1].late).toEqual({ outcome: 'error', ms: 4_500, code: 'unavailable' })
+  expect(withDefined[1].dry).toEqual({
+    trigger: 'timer',
+    outcome: 'held',
+    reason: 'could not confirm pending writes cleared',
+    ms: 250,
+  })
+})
+
+const walkFirestoreSafe = (v: unknown, path = 'root'): void => {
+  expect(v, `${path} must not be undefined`).not.toBeUndefined()
+  expect(typeof v, `${path} must not be function`).not.toBe('function')
+  expect(typeof v, `${path} must not be symbol`).not.toBe('symbol')
+  if (typeof v === 'number') {
+    expect(Number.isFinite(v), `${path} must be finite (got ${v})`).toBe(true)
+    return
+  }
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) {
+      expect(i in v, `${path}[${i}] must not be sparse`).toBe(true)
+      walkFirestoreSafe(v[i], `${path}[${i}]`)
+    }
+    return
+  }
+  if (v && typeof v === 'object') {
+    expect(Object.getOwnPropertySymbols(v), `${path} must have no symbol keys`).toEqual([])
+    for (const [k, val] of Object.entries(v)) {
+      walkFirestoreSafe(val, `${path}.${k}`)
+    }
+  }
+}
+const keyShape = (v: unknown): unknown => {
+  if (Array.isArray(v)) return v.map(keyShape)
+  if (v && typeof v === 'object') {
+    return Object.fromEntries(Object.keys(v).sort().map(k => [k, keyShape((v as Record<string, unknown>)[k])]))
+  }
+  return typeof v
+}
+const assertFirestoreSafe = (out: WakeHistoryEntry[], label: string) => {
+  walkFirestoreSafe(out, label)
+  const cloned = structuredClone(out)
+  const jsoned = JSON.parse(JSON.stringify(out))
+  expect(cloned, `${label}: structuredClone preserves value`).toEqual(out)
+  expect(keyShape(jsoned), `${label}: JSON.stringify preserves exact keys`).toEqual(keyShape(out))
+  expect(keyShape(cloned), `${label}: structuredClone preserves exact keys`).toEqual(keyShape(out))
+}
+
+test('wake history Firestore-safe: appendWakeHistory strips undefined fields, functions, symbols, and non-finite numbers', () => {
+  const appendedUndef = appendWakeHistory([], {
+    time: 1_000,
+    hidden_ms: undefined,
+    ms: 50,
+    outcome: 'ok',
+  } as unknown as WakeNudgeFacts)
+  assertFirestoreSafe(appendedUndef, 'append undefined field')
+  expect('hidden_ms' in appendedUndef[0]).toBe(false)
+
+  const appendedNonFinite = appendWakeHistory([], {
+    time: 2_000,
+    hidden_ms: Number.POSITIVE_INFINITY,
+    ms: Number.NaN,
+    outcome: 'ok',
+  })
+  assertFirestoreSafe(appendedNonFinite, 'append non-finite numbers')
+  expect(appendedNonFinite[0].hidden_ms).toBeNull()
+  expect(appendedNonFinite[0].ms).toBeNull()
+
+  const appendedFnSym = appendWakeHistory(
+    [],
+    {
+      time: 3_000,
+      hidden_ms: 30_000,
+      ms: 100,
+      outcome: (() => 'ok') as unknown as WakeNudgeFacts['outcome'],
+      reason: Symbol('bad') as unknown as WakeNudgeFacts['reason'],
+    },
+    {
+      hide: { ops: Number.NEGATIVE_INFINITY, owes: undefined as unknown as boolean },
+      woke: { ops: Symbol('ops') as unknown as number, owes: (() => true) as unknown as boolean },
+    }
+  )
+  assertFirestoreSafe(appendedFnSym, 'append function/symbol/non-finite')
+  expect('outcome' in appendedFnSym[0]).toBe(false)
+  expect('reason' in appendedFnSym[0]).toBe(false)
+})
+
+test('wake history Firestore-safe: mergeWakeMeasure strips dry held reason=undefined and late ms=undefined', () => {
+  const base: WakeHistoryEntry[] = [
+    { time: 4_000, hidden_ms: 180_000, ms: 3_000, outcome: 'held', reason: 'the restart is off' },
+  ]
+  const mergedDryUndef = mergeWakeMeasure(base, {
+    time: 4_000,
+    hidden_ms: 180_000,
+    dry: {
+      trigger: 'timer',
+      outcome: 'held',
+      reason: undefined as unknown as 'the restart is off',
+      ms: 12,
+    },
+  })
+  assertFirestoreSafe(mergedDryUndef, 'merge dry held reason=undefined')
+  expect('reason' in mergedDryUndef[0].dry!).toBe(false)
+
+  const mergedLateUndef = mergeWakeMeasure(base, {
+    time: 4_000,
+    hidden_ms: 180_000,
+    late: { outcome: 'ok', ms: undefined as unknown as number },
+  })
+  assertFirestoreSafe(mergedLateUndef, 'merge late ms=undefined')
+  expect('ms' in mergedLateUndef[0].late!).toBe(false)
+})
+
+test('wake history Firestore-safe: mergeWakeMeasure handles non-finite numbers and strips dirty input entries', () => {
+  const base: WakeHistoryEntry[] = [
+    { time: 4_000, hidden_ms: 180_000, ms: 3_000, outcome: 'held', reason: 'the restart is off' },
+  ]
+  const mergedNonFinite = mergeWakeMeasure(base, {
+    time: 4_000,
+    hidden_ms: 180_000,
+    late: { outcome: 'ok', ms: Number.POSITIVE_INFINITY },
+    dry: { trigger: 'timer', outcome: 'restart', ms: Number.NaN },
+  })
+  assertFirestoreSafe(mergedNonFinite, 'merge non-finite numbers')
+  expect(mergedNonFinite[0].late!.ms).toBeNull()
+  expect(mergedNonFinite[0].dry!.ms).toBeNull()
+
+  const dirtyBase = [
+    { time: 5_000, hidden_ms: undefined, ms: Number.NaN, outcome: 'ok' },
+  ] as unknown as WakeHistoryEntry[]
+  const unchangedDirty = mergeWakeMeasure(dirtyBase, { time: 9_999, hidden_ms: 60_000 })
+  assertFirestoreSafe(unchangedDirty, 'merge unknown time on dirty history')
+  expect('hidden_ms' in unchangedDirty[0]).toBe(false)
+  expect(unchangedDirty[0].ms).toBeNull()
 })

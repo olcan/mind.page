@@ -69,13 +69,15 @@ declare global {
     _wake_nudge_measure?: WakeNudgeMeasure
     _initialize_stall_ms?: number // the startup-race row stalls the first index build this long (initialize in index.svelte)
     _probe_liveness: (hiddenMs: number) => Promise<'ok' | 'timeout' | 'error' | 'stale'> // the resume probe, for a hide of that length
-    _instance: { hidden_time: number; visible_time: number; sync_time: number; probe: unknown; reloaded: unknown } // this page's instance record, as published
+    _instance: { hidden_time: number; visible_time: number; sync_time: number; probe: unknown; reloaded: unknown; wakes?: unknown[] } // this page's instance record, as published
     _instance_id: string | undefined // this page's instance record id (instances/<id>), set after sign-in
     _primary: boolean // whether this window is the most recently focused live instance
     _server_confirmed: boolean // a current server revision applied (index.svelte markServerConfirmed; a secondary tab confirms on its own, see editor2.spec.ts)
     _server_current: boolean // the latest items snapshot came from the server, not the cache (updated at every snapshot; see lifecycle.spec.ts)
     _server_check?: () => Promise<boolean> // one-question server check for item code (src/page_lifecycle.ts createServerCheck)
     __rendered: boolean // initial (chunked) rendering complete, required by _render_item
+    __hiddenAuthoritative: boolean
+    __hiddenSettled: (name: string) => boolean
     _readonly: boolean
     _shared_origin: boolean
     firebase: {

@@ -5133,6 +5133,7 @@
   const resumeSchedule = new ResumeSchedule() // what is due (src/page_lifecycle.ts, review 1 R4)
   let lastWakeRestartAt = -Infinity
   let nudgingOnline = false // skips our own onOnline while a synthetic `online` event restarts Firestore
+  let wakeHideUnsent: WakeUnsent | undefined, wakeAttemptUnsent: { hide?: WakeUnsent; woke: WakeUnsent } | undefined
   const wakeNudge = createWakeNudgeRunner({
     now: Date.now,
     setTimer: (fn, ms) => setTimeout(fn, ms),
@@ -5151,12 +5152,15 @@
       probePending: resumeSchedule.pending > 0,
     }),
     alone: () => queryTabLocks().then(wakeNudgeAloneFromLocks),
-    onRecord: facts => {
+    onRecord: (facts, trigger) => {
       window['_wake_nudge'] = facts
+      if (instance) instance.wakes = appendWakeHistory(instance.wakes, facts, wakeAttemptUnsent, trigger)
+      wakeAttemptUnsent = undefined
     },
     // diagnostic record of the latest measured attempt ({ time, hidden_ms, dry?, late? }; see src/page_lifecycle.ts)
     onMeasure: measure => {
       window['_wake_nudge_measure'] = measure
+      if (instance) instance.wakes = mergeWakeMeasure(instance.wakes, measure)
     },
     onRestart: now => {
       lastWakeRestartAt = now
@@ -5185,11 +5189,15 @@
     if (!instance) return
     if (document.visibilityState == 'hidden') {
       instance.hidden_time = Date.now()
+      wakeHideUnsent = { ops: serverOpsInFlight, owes: hiddenPersistence.owesAny() }
+      wakeAttemptUnsent = undefined
       resumeSchedule.invalidate() // a pending attempt's result is stale now; the check stays
       wakeNudge.cancel()
       return
     }
     instance.visible_time = Date.now()
+    const hide = wakeHideUnsent
+    wakeHideUnsent = undefined
     const hiddenMs = instance.hidden_time ? instance.visible_time - instance.hidden_time : 0
     const due = resumeSchedule.shown({ hiddenMs, online: navigator.onLine, anonymous })
     const nudge = window['_wake_nudge_off'] || !instanceId
@@ -5198,7 +5206,10 @@
     // unwrapped: the nudge's / probe's own read must not hold its own restart
     const read = nudge != 'none' ? rawGetDocFromServer(doc(getFirestore(firebase), 'instances', instanceId)) : undefined
     if (due) void probeLiveness(due, read)
-    if (read) wakeNudge.start(hiddenMs, read, nudge == 'nudge')
+    if (read) {
+      wakeAttemptUnsent = { ...(hide ? { hide } : {}), woke: { ops: serverOpsInFlight, owes: hiddenPersistence.owesAny() } }
+      wakeNudge.start(hiddenMs, read, nudge == 'nudge')
+    }
   }
   function onOnline() {
     if (nudgingOnline) return
@@ -10635,6 +10646,7 @@
     RESUME_ONLINE_GRACE_MS,
     PROBE_RELOAD_KEY,
     WAKE_NUDGE_RESTART,
+    appendWakeHistory, mergeWakeMeasure,
     createServerCheck,
     createWakeNudgeRunner,
     wakeNudgeAction,
@@ -10643,6 +10655,7 @@
     wakeNudgeTabLockCounts,
     type ProbeOutcome,
     type TabLockSnapshot,
+    type WakeHistoryEntry, type WakeUnsent,
   } from '../page_lifecycle'
   import { insertZWSP, rawOffset, removeZWSP, zwspOffset } from '../zwsp'
   import { decideRemoteEditorUpdate } from '../editor_merge'
@@ -10762,6 +10775,7 @@
         visible_time: 0, // set when the page turns visible again
         probe: null, // the last resume probe: {time, hidden_ms, ms, outcome}
         reloaded: null, // the recovery reload that produced this page: {reason: 'restore' | 'probe', time, ...}
+        wakes: [] as WakeHistoryEntry[], // latest wake attempts (oldest first, at most WAKE_HISTORY_MAX)
         user_agent: navigator.userAgent,
         // the device's name for the instances listing (#status), set with /device per browser
         // profile (localStorage is per origin and profile, so every tab of the app shares it)

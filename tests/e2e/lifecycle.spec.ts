@@ -1706,8 +1706,26 @@ test('wake nudge: a hidden save under way holds the restart until it settles', a
 
   try {
     await loadReturning(page)
-    await instanceRecorded(page)
+    const instanceId = await instanceRecorded(page)
     await expect.poll(() => page.evaluate(l => (window._item(l, true) as any)?._global_store?.v ?? null, LABEL), { timeout: 15_000 }).toBe(0)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            () =>
+              window.__hiddenAuthoritative &&
+              window.__hiddenSettled('focus') &&
+              window.__items.every(i => i.savedId && !i.saving)
+          ),
+        { timeout: 15_000 }
+      )
+      .toBe(true)
+    await page.evaluate(() =>
+      Promise.race([
+        window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for startup writes')), 10_000)),
+      ])
+    )
     const before = await page.evaluate(() => window._init_time)
     const pageErrors: string[] = []
     page.on('pageerror', e => pageErrors.push(e.message))
@@ -1722,16 +1740,16 @@ test('wake nudge: a hidden save under way holds the restart until it settles', a
       ;(window as any).__e2e_online_dispatches = 0
       window.addEventListener('online', () => (window as any).__e2e_online_dispatches++)
     })
+    // Hide before starting the hidden write so hide samples zero while woke samples the held write
+    await setVisibility(page, 'hidden')
     // Trigger a hidden store write whose Write GET acknowledgement is held (owed in hiddenPersistence)
     await page.evaluate(l => void ((window._item(l, true)!.global_store as any).v = 1), LABEL)
     await expect.poll(() => writeAck.posts(), { timeout: 10_000 }).toBe(1)
 
-    await setVisibility(page, 'hidden')
     await setVisibility(page, 'visible', 180_000)
     await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 8_000 }).toBe('held')
-    expect(await page.evaluate(() => window._wake_nudge?.reason ?? null), 'held specifically for the hidden save').toBe(
-      'a save or read under way'
-    )
+    const nudge = await page.evaluate(() => window._wake_nudge!)
+    expect(nudge.reason, 'held specifically for the hidden save').toBe('a save or read under way')
     expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'no restart dispatched while hidden write is owed').toBe(0)
     expect(cut.stats().handshakes, 'no Listen stream restart').toBe(handshakesAtCut)
     expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
@@ -1739,8 +1757,26 @@ test('wake nudge: a hidden save under way holds the restart until it settles', a
     writeAck.release()
     expect((await serverStore()).item.v, 'hidden store payload committed cleanly').toBe(1)
     expect(writeAck.posts(), 'hidden write sent once only').toBe(1)
+
+    // Publish instance record and verify distinct hide (zero) vs woke (held write) and trigger
+    await page.evaluate(() => {
+      localStorage.setItem('mindpage_device_name', 'wake-diag-hidden')
+      window.dispatchEvent(new Event('storage'))
+    })
+    await expect.poll(async () => (await instanceRecord(instanceId)).device_name ?? null, { timeout: 10_000 }).toBe('wake-diag-hidden')
+    const rec = await instanceRecord(instanceId)
+    expect(Array.isArray(rec.wakes) ? rec.wakes.length : -1, 'instance doc holds one wake entry').toBe(1)
+    const entry = rec.wakes[0]
+    expect(entry.time, 'entry time matches wake attempt').toBe(nudge.time)
+    expect(entry.outcome, 'entry outcome').toBe('held')
+    expect(entry.reason, 'entry reason').toBe('a save or read under way')
+    expect(entry.trigger, 'entry trigger recorded').toBe('timer')
+    expect(entry.hide, 'hide sampled before the write started').toEqual({ ops: 0, owes: false })
+    expect(entry.woke?.owes, 'woke saw owed hidden save').toBe(true)
+    expect(entry.woke?.ops, 'woke saw in-flight tracked write').toBeGreaterThanOrEqual(1)
     expect(pageErrors, 'no pageerror').toEqual([])
   } finally {
+    await page.evaluate(() => localStorage.removeItem('mindpage_device_name')).catch(() => {})
     await writeAck.stop()
     await cut.stop()
     for (const id of [itemId, storeDocId]) await firestore().collection('items').doc(id).delete().catch(() => {})
@@ -2017,7 +2053,25 @@ test('wake measure: with the switch off on the phone app, a silent cut logs held
   })
   try {
     await loadReturning(page)
-    await instanceRecorded(page)
+    const instanceId = await instanceRecorded(page)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            () =>
+              window.__hiddenAuthoritative &&
+              window.__hiddenSettled('focus') &&
+              window.__items.every(i => i.savedId && !i.saving)
+          ),
+        { timeout: 15_000 }
+      )
+      .toBe(true)
+    await page.evaluate(() =>
+      Promise.race([
+        window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for startup writes')), 10_000)),
+      ])
+    )
     const before = await page.evaluate(() => window._init_time)
     await cut.arm()
     cut.release()
@@ -2032,8 +2086,8 @@ test('wake measure: with the switch off on the phone app, a silent cut logs held
     await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 8_000 }).toBe('held')
     await expect.poll(() => page.evaluate(() => window._wake_nudge_measure?.dry?.outcome ?? null), { timeout: 5_000 }).toBe('restart')
 
-    const nudge = await page.evaluate(() => window._wake_nudge)
-    expect(nudge?.reason, 'held because restart is off').toBe('the restart is off')
+    const nudge = await page.evaluate(() => window._wake_nudge!)
+    expect(nudge.reason, 'held because restart is off').toBe('the restart is off')
     const wakeLines = () => debugLogs.filter(l => l.startsWith('wake: '))
     await expect.poll(() => wakeLines().length, { timeout: 5_000 }).toBe(2)
     expect(wakeLines()[0], 'held log line').toMatch(/^wake: away 3m; no answer in \d+\.\d s; restart held \(the restart is off\)$/)
@@ -2043,6 +2097,27 @@ test('wake measure: with the switch off on the phone app, a silent cut logs held
     expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'no online dispatch before cut ends').toBe(0)
     expect(cut.stats().handshakes, 'no Listen stream restart before cut ends').toBe(handshakesAtCut)
 
+    // Publish instance record before late answer settles via sibling-tab device_name storage event
+    await page.evaluate(() => {
+      localStorage.setItem('mindpage_device_name', 'wake-diag-1')
+      window.dispatchEvent(new Event('storage'))
+    })
+    await expect.poll(async () => (await instanceRecord(instanceId)).device_name ?? null, { timeout: 10_000 }).toBe('wake-diag-1')
+    const first = await instanceRecord(instanceId)
+    expect(Array.isArray(first.wakes) ? first.wakes.length : -1, 'instance doc holds one wake entry').toBe(1)
+    const entry1 = first.wakes[0]
+    expect(entry1.time, 'entry time matches wake attempt').toBe(nudge.time)
+    expect(entry1.hidden_ms, 'entry hidden_ms recorded').toBeGreaterThanOrEqual(180_000)
+    expect(entry1.outcome, 'entry outcome').toBe('held')
+    expect(entry1.reason, 'entry hold reason').toBe('the restart is off')
+    expect(entry1.trigger, 'entry trigger recorded').toBe('timer')
+    expect(entry1.ms, 'entry ms').toBeGreaterThanOrEqual(2_500)
+    expect(entry1.hide, 'hide sampled').toEqual({ ops: 0, owes: false })
+    expect(entry1.woke, 'woke sampled').toEqual({ ops: 0, owes: false })
+    expect(entry1.dry?.trigger, 'dry trigger').toBe('timer')
+    expect(entry1.dry?.outcome, 'dry outcome').toBe('restart')
+    expect(entry1.late, 'late not settled yet while cut').toBeUndefined()
+
     // End the silent cut so the original wake read settles on its own
     cut.restore()
     await expect.poll(() => page.evaluate(() => window._wake_nudge_measure?.late?.outcome ?? null), { timeout: 15_000 }).toBe('ok')
@@ -2050,14 +2125,32 @@ test('wake measure: with the switch off on the phone app, a silent cut logs held
     expect(wakeLines()[2], 'late answer line after cut ends').toMatch(/^wake: the server answered \d+\.\d s after the wake$/)
 
     const measure = await page.evaluate(() => window._wake_nudge_measure)
-    expect(measure?.time, 'measure belongs to this wake attempt').toBe(nudge?.time)
+    expect(measure?.time, 'measure belongs to this wake attempt').toBe(nudge.time)
     expect(measure?.dry?.outcome).toBe('restart')
     expect(measure?.late?.outcome).toBe('ok')
     expect(measure?.late?.ms).toBeGreaterThanOrEqual(2_500)
+
+    // Publish again after late answer arrives and confirm the same entry is updated in place
+    await page.evaluate(() => {
+      localStorage.setItem('mindpage_device_name', 'wake-diag-2')
+      window.dispatchEvent(new Event('storage'))
+    })
+    await expect.poll(async () => (await instanceRecord(instanceId)).device_name ?? null, { timeout: 10_000 }).toBe('wake-diag-2')
+    const second = await instanceRecord(instanceId)
+    expect(Array.isArray(second.wakes) ? second.wakes.length : -1, 'late result updated the same entry rather than appending').toBe(1)
+    const entry2 = second.wakes[0]
+    expect(entry2.time, 'same entry time').toBe(nudge.time)
+    expect(entry2.trigger, 'trigger preserved after late merge').toBe('timer')
+    expect(entry2.late?.outcome, 'late outcome written to emulator doc').toBe('ok')
+    expect(entry2.late?.ms, 'late ms recorded').toBeGreaterThanOrEqual(2_500)
+    expect(entry2.dry?.outcome, 'dry result preserved after late merge').toBe('restart')
+    expect(entry2.hide, 'hide preserved').toEqual({ ops: 0, owes: false })
+    expect(entry2.woke, 'woke preserved').toEqual({ ops: 0, owes: false })
     expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'zero synthetic online dispatches').toBe(0)
     expect(await page.evaluate(() => window._init_time), 'page never reloaded').toBe(before)
     expect(pageErrors, 'no pageerror').toEqual([])
   } finally {
+    await page.evaluate(() => localStorage.removeItem('mindpage_device_name')).catch(() => {})
     await cut.stop()
   }
 })

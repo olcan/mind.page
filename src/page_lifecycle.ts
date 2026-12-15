@@ -259,6 +259,52 @@ export type WakeNudgeMeasure = {
   dry?: WakeNudgeDryResult
   late?: WakeNudgeLateResult
 }
+export const WAKE_HISTORY_MAX = 8
+export type WakeUnsent = { ops: number; owes: boolean }
+export type WakeHistoryEntry = WakeNudgeFacts & {
+  trigger?: WakeNudgeTrigger; hide?: WakeUnsent; woke?: WakeUnsent; late?: WakeNudgeLateResult; dry?: WakeNudgeDryResult
+}
+// rawSetDoc runs without ignoreUndefinedProperties and throws synchronously on undefined, functions, or symbols
+// (killing updateInstance's heartbeat); JSON round-trip strips them at every depth and turns non-finite numbers into null.
+const wakeSafe = <T>(v: T): T => JSON.parse(JSON.stringify(v, (_, x) => (typeof x == 'bigint' ? null : x)))
+const pickLate = (l: WakeNudgeLateResult): WakeNudgeLateResult =>
+  l.outcome == 'error' ? { outcome: 'error', ms: l.ms, code: l.code } : { outcome: l.outcome, ms: l.ms }
+const pickDry = (d: WakeNudgeDryResult): WakeNudgeDryResult =>
+  d.outcome == 'held'
+    ? { trigger: d.trigger, outcome: 'held', reason: d.reason, ms: d.ms }
+    : d.outcome == 'read_failed'
+      ? { trigger: d.trigger, outcome: 'read_failed', ms: d.ms, code: d.code }
+      : { trigger: d.trigger, outcome: d.outcome, ms: d.ms }
+// Appends one wake attempt (oldest first) bounded to WAKE_HISTORY_MAX without mutating inputs.
+export function appendWakeHistory(
+  history: readonly WakeHistoryEntry[] | null | undefined,
+  facts: WakeNudgeFacts,
+  unsent?: { hide?: WakeUnsent; woke?: WakeUnsent },
+  trigger?: WakeNudgeTrigger
+): WakeHistoryEntry[] {
+  const entry: WakeHistoryEntry = {
+    time: facts.time, hidden_ms: facts.hidden_ms, ms: facts.ms, outcome: facts.outcome,
+    ...(facts.reason !== undefined ? { reason: facts.reason } : {}),
+    ...(trigger == 'timer' || trigger == 'unavailable' ? { trigger } : {}),
+    ...(unsent?.hide ? { hide: { ops: unsent.hide.ops, owes: unsent.hide.owes } } : {}),
+    ...(unsent?.woke ? { woke: { ops: unsent.woke.ops, owes: unsent.woke.owes } } : {}),
+  }
+  return wakeSafe([...(Array.isArray(history) ? history : []), entry].slice(-WAKE_HISTORY_MAX))
+}
+// Merges a late/dry measurement into the matching entry by `time`; unknown `time` changes nothing.
+export function mergeWakeMeasure(
+  history: readonly WakeHistoryEntry[] | null | undefined,
+  measure: WakeNudgeMeasure
+): WakeHistoryEntry[] {
+  if (!Array.isArray(history)) return []
+  let idx = -1
+  for (let i = history.length - 1; i >= 0; i--)
+    if (typeof measure.time == 'number' && history[i]?.time === measure.time) { idx = i; break }
+  if (idx < 0) return wakeSafe(history.slice())
+  const next = history.slice()
+  next[idx] = { ...history[idx], ...(measure.late ? { late: pickLate(measure.late) } : {}), ...(measure.dry ? { dry: pickDry(measure.dry) } : {}) }
+  return wakeSafe(next)
+}
 export type WakeNudgeRestartFacts = {
   phoneApp: boolean
   restartOn: boolean
@@ -382,7 +428,7 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
   clearTimer: (id: Timer | undefined) => void
   restartFacts: (now: number) => WakeNudgeSyncFacts
   alone: () => Promise<WakeNudgeAloneState>
-  onRecord: (facts: WakeNudgeFacts) => void
+  onRecord: (facts: WakeNudgeFacts, trigger?: WakeNudgeTrigger) => void
   onRestart: (now: number) => void
   onLog?: (line: string) => void
   onMeasure?: (measure: WakeNudgeMeasure) => void
@@ -440,7 +486,7 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
         outcome == 'held' && detail?.reason
           ? { time: started, hidden_ms: hiddenMs, ms: now - started, outcome, reason: detail.reason }
           : { time: started, hidden_ms: hiddenMs, ms: now - started, outcome }
-      deps.onRecord(facts)
+      deps.onRecord(facts, detail?.trigger)
       deps.onLog?.(formatWakeNudgeLog(facts, detail))
       return true
     }
