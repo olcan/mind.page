@@ -1,6 +1,6 @@
 import { EventEmitter } from 'events'
 import http from 'http'
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page, type Route } from '@playwright/test'
 import { FieldValue } from 'firebase-admin/firestore'
 import { isolateEmulatorWebChannelPosts, type WebChannelTransport } from './emulator_webchannel.js'
 import { OWED_STORE_CLEANUPS_KEY, parseOwedStoreCleanups } from '../../src/hidden_gc.js'
@@ -5437,4 +5437,284 @@ test('item-change listeners preserve contract for tricky labels, self change tri
     }
   }
   if (cleanupErr) throw cleanupErr
+})
+
+test('first hidden store save rejected as unavailable retries automatically on reconnect without an online event', async ({
+  page,
+}) => {
+  // Proxies Listen WebChannel GETs until `failToOffline(1)` closes the open stream and rejects the
+  // next handshake with 503 so Firestore transitions to OnlineState.Offline (`unavailable` on
+  // getDocsFromServer) with zero browser `offline` or `online` events, then `release()` lets
+  // Firestore's own backoff reconnect naturally.
+  const completeFramesEnd = (buf: string) => {
+    let pos = 0
+    while (pos < buf.length) {
+      const nl = buf.indexOf('\n', pos)
+      if (nl === -1) break
+      const len = Number(buf.slice(pos, nl))
+      if (!Number.isFinite(len) || len < 0 || nl + 1 + len > buf.length) break
+      pos = nl + 1 + len
+    }
+    return pos
+  }
+  const listenPattern = /Firestore\/Listen\/channel/
+  let failing = false
+  let released = false
+  let stopped = false
+  let failedHandshakes = 0
+  let resolveOffline: (() => void) | null = null
+  type ActiveGet = { route: Route; reqOut: http.ClientRequest; failNow: () => void }
+  const listen: { activeGet: ActiveGet | null } = { activeGet: null }
+
+  await page.route(listenPattern, async route => {
+    if (stopped) return route.abort().catch(() => {})
+    const req = route.request()
+    const url = req.url()
+    const params = new URL(url).searchParams
+    const sid = params.get('SID')
+
+    if (req.method() === 'POST') {
+      if (failing) {
+        if (!sid && ++failedHandshakes >= 1 && resolveOffline) {
+          const r = resolveOffline
+          resolveOffline = null
+          r()
+        }
+        const origin = req.headers()['origin'] || new URL(page.url()).origin
+        return route
+          .fulfill({
+            status: 503,
+            headers: { 'access-control-allow-origin': origin, 'access-control-allow-credentials': 'true' },
+            body: '',
+          })
+          .catch(() => {})
+      }
+      return route.continue().catch(() => {})
+    }
+
+    if (failing) {
+      const origin = req.headers()['origin'] || new URL(page.url()).origin
+      const nextAid = Number(params.get('AID') || 0) + 1
+      const frame = JSON.stringify([[nextAid, ['stop']]])
+      return route
+        .fulfill({
+          status: 200,
+          headers: {
+            'content-type': 'text/plain; charset=utf-8',
+            'access-control-allow-origin': origin,
+            'access-control-allow-credentials': 'true',
+          },
+          body: `${frame.length}\n${frame}`,
+        })
+        .catch(() => {})
+    }
+    if (released) return route.continue().catch(() => {})
+
+    const reqHeaders: Record<string, string> = {}
+    for (const [k, v] of Object.entries(req.headers())) {
+      if (k.toLowerCase() !== 'accept-encoding') reqHeaders[k] = v
+    }
+    let textSoFar = ''
+    let resStatus = 200
+    const resHeaders: Record<string, string> = {}
+    let finished = false
+    let flushTimer: ReturnType<typeof setTimeout> | undefined
+
+    const fulfillFrames = () => {
+      if (finished) return
+      const end = completeFramesEnd(textSoFar)
+      if (end <= 0) return
+      finished = true
+      clearTimeout(flushTimer)
+      if (listen.activeGet?.route === route) listen.activeGet = null
+      reqOut.destroy()
+      void route
+        .fulfill({ status: resStatus, headers: resHeaders, body: Buffer.from(textSoFar.slice(0, end), 'utf8') })
+        .catch(() => {})
+    }
+
+    const reqOut = http.get(url, { headers: reqHeaders }, res => {
+      resStatus = res.statusCode ?? 200
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (!v || k.toLowerCase() === 'transfer-encoding' || k.toLowerCase() === 'content-length') continue
+        resHeaders[k] = Array.isArray(v) ? v.join(', ') : v
+      }
+      res.setEncoding('utf8')
+      res.on('data', (chunk: string) => {
+        if (finished) return
+        textSoFar += chunk
+        if (completeFramesEnd(textSoFar) > 0 && !flushTimer) flushTimer = setTimeout(fulfillFrames, 15)
+      })
+      res.on('end', () => {
+        if (finished) return
+        finished = true
+        clearTimeout(flushTimer)
+        if (listen.activeGet?.route === route) listen.activeGet = null
+        void route.fulfill({ status: resStatus, headers: resHeaders, body: Buffer.from(textSoFar, 'utf8') }).catch(() => {})
+      })
+      res.on('error', () => {
+        if (finished) return
+        finished = true
+        clearTimeout(flushTimer)
+        if (listen.activeGet?.route === route) listen.activeGet = null
+        void route.abort().catch(() => {})
+      })
+    })
+    reqOut.on('error', () => {
+      if (finished) return
+      finished = true
+      clearTimeout(flushTimer)
+      if (listen.activeGet?.route === route) listen.activeGet = null
+      void route.abort().catch(() => {})
+    })
+
+    listen.activeGet = {
+      route,
+      reqOut,
+      failNow: () => {
+        if (finished) return
+        finished = true
+        clearTimeout(flushTimer)
+        if (listen.activeGet?.route === route) listen.activeGet = null
+        reqOut.destroy()
+        const origin = req.headers()['origin'] || new URL(page.url()).origin
+        const nextAid = Number(params.get('AID') || 0) + 1
+        const frame = JSON.stringify([[nextAid, ['stop']]])
+        void route
+          .fulfill({
+            status: 200,
+            headers: {
+              'content-type': 'text/plain; charset=utf-8',
+              'access-control-allow-origin': origin,
+              'access-control-allow-credentials': 'true',
+            },
+            body: `${frame.length}\n${frame}`,
+          })
+          .catch(() => {})
+      },
+    }
+  })
+
+  const ownerId = `e2e_retry_store_${Date.now()}`
+  const label = `#${ownerId}`
+  const storeName = `global_store_${ownerId}`
+  await firestore().collection('items').doc(ownerId).set({
+    user: ALICE.uid,
+    time: Date.now(),
+    text: `${label}\nretry owner`,
+    attr: null,
+  })
+  const consoleErrors: string[] = []
+  const onConsole = (m: { type: () => string; text: () => string }) => {
+    if (m.type() === 'error') consoleErrors.push(m.text())
+  }
+  page.on('console', onConsole)
+  let storeDocId: string | null = null
+
+  try {
+    await withSecret(page)
+    await loadUser(page, ALICE)
+    await waitForApp(page)
+    await expect.poll(() => page.evaluate(() => window._server_current), { timeout: 15_000 }).toBe(true)
+    await expect.poll(() => savedId(page, label), { timeout: 15_000 }).toBe(ownerId)
+
+    await page.evaluate(() => {
+      const w = window as any
+      w.__e2e_online = 0
+      w.__e2e_offline = 0
+      w.__e2e_alerts = []
+      window.addEventListener('online', () => w.__e2e_online++)
+      window.addEventListener('offline', () => w.__e2e_offline++)
+      const bg = document.querySelector('.background')
+      let wasVisible = !!bg?.classList.contains('visible')
+      const record = () => {
+        const visible = !!bg?.classList.contains('visible')
+        if (visible && !wasVisible) {
+          w.__e2e_alerts.push(bg?.querySelector('.modal')?.textContent?.trim() ?? '')
+        }
+        wasVisible = visible
+      }
+      if (bg) new MutationObserver(record).observe(bg, { attributes: true, attributeFilter: ['class'] })
+    })
+
+    // Drop Firestore's Listen channel without firing any browser `offline` event.
+    failing = true
+    failedHandshakes = 0
+    const offlineDone = new Promise<void>(r => (resolveOffline = r))
+    if (listen.activeGet) listen.activeGet.failNow()
+    let offlineTimer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        offlineDone,
+        new Promise<void>((_, reject) => {
+          offlineTimer = setTimeout(() => reject(new Error('timed out waiting for failed Listen handshake')), 10_000)
+        }),
+      ])
+    } finally {
+      clearTimeout(offlineTimer)
+    }
+    await expect.poll(() => page.evaluate(() => window._server_current), { timeout: 5_000 }).toBe(false)
+
+    // First save of the hidden store while confirmation cannot reach the server.
+    await page.evaluate(l => void (window._item(l)!.global_store.v = 42), label)
+    const alertModal = page.locator('.background.visible .modal')
+    await expect(alertModal).toBeVisible({ timeout: 5_000 })
+    await expect(alertModal).toContainText(`Could not save hidden state for ${ownerId}:`)
+    expect(await findStore(storeName), 'no hidden store written yet on emulator').toBeNull()
+
+    // Dismiss the alert so any second alert would be observed.
+    await page.keyboard.press('Escape')
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+
+    // Re-enable the emulator connection without any browser `online` event or page action.
+    failing = false
+    released = true
+
+    await expect.poll(() => page.evaluate(() => window._server_current), { timeout: 8_000 }).toBe(true)
+    await expect
+      .poll(
+        async () => {
+          const found = await findStore(storeName)
+          storeDocId = found?.id ?? null
+          return found?.item ?? null
+        },
+        { timeout: 6_000 }
+      )
+      .toEqual({ v: 42 })
+
+    expect((await findStores(storeName)).length, 'single hidden store document (no duplicate)').toBe(1)
+    const obs = await page.evaluate(() => {
+      const w = window as any
+      return {
+        online: w.__e2e_online as number,
+        offline: w.__e2e_offline as number,
+        alerts: w.__e2e_alerts as string[],
+        visible: !!document.querySelector('.background.visible'),
+      }
+    })
+    expect(obs.offline, 'no browser offline event').toBe(0)
+    expect(obs.online, 'no browser online event').toBe(0)
+    expect(obs.visible, 'no second alert open').toBe(false)
+    expect(obs.alerts, 'exactly one failure alert shown').toHaveLength(1)
+    expect(obs.alerts[0]).toContain(`Could not save hidden state for ${ownerId}:`)
+    expect(
+      consoleErrors.filter(e => e.includes(`persisting hidden item '${storeName}' failed:`)),
+      'one real unavailable confirmation failure logged'
+    ).toHaveLength(1)
+  } finally {
+    page.off('console', onConsole)
+    stopped = true
+    if (listen.activeGet) {
+      const g = listen.activeGet
+      listen.activeGet = null
+      g.reqOut.destroy()
+      await g.route.abort().catch(() => {})
+    }
+    await page.unroute(listenPattern).catch(() => {})
+    await firestore().collection('items').doc(ownerId).delete().catch(() => {})
+    const storeIds = new Set<string>()
+    if (storeDocId) storeIds.add(storeDocId)
+    for (const s of await findStores(storeName).catch(() => [])) storeIds.add(s.id)
+    for (const id of storeIds) await firestore().collection('items').doc(id).delete().catch(() => {})
+  }
 })

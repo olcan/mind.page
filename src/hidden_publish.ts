@@ -106,7 +106,20 @@ export function createStorePublisher(deps: PublisherDeps) {
     let ownerChanged = false
     const cur = deps.current(local)
     if (cur && typeof cur == 'object' && !Array.isArray(cur)) {
-      try { ownerChanged = overlayForeignKeys(cur, incoming, foreign) } catch {}
+      try {
+        ownerChanged = overlayForeignKeys(cur, incoming, foreign)
+      } catch {
+        // Frozen/sealed owners reject in-place overlay; shallow-copy the current owner (never
+        // `incoming`, which can erase a newer unsaved ordinary edit) and stay guarded against
+        // throwing getters.
+        try {
+          const copy = { ...(cur as Record<string, unknown>) }
+          if (overlayForeignKeys(copy, incoming, foreign)) {
+            deps.assign(local, copy)
+            ownerChanged = true
+          }
+        } catch {}
+      }
     }
     const prev = known.get(name)
     if (isPlainObject(prev)) {

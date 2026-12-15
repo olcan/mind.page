@@ -117,6 +117,17 @@ async function writeEncryptedItem(id: string, time: number, text: string) {
   })
 }
 
+// the bridge's store write behind the app (the app's hidden document shape, v0)
+async function writeStore(id: string, name: string, item: unknown, user = USER, secret = SECRET) {
+  const { encryptWithSecret } = await import('../../src/crypto.js')
+  const time = Date.now()
+  const cipher = await encryptWithSecret(
+    JSON.stringify({ hidden: true, time, attr: null, text: JSON.stringify({ name, item }) }),
+    secret
+  )
+  await firestore().collection('items').doc(id).set({ user: user.uid, time, hidden: true, text: null, attr: null, cipher })
+}
+
 async function waitAllSaved(page: Page) {
   await page.waitForFunction(
     () => window.__items.every(item => !item.saving && (item as { text?: string }).text === item.savedText),
@@ -3521,15 +3532,32 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
     await waitAllSaved(page)
 
     // Give the #todo a genuine ringing bell so todoer hands 11 buttons at 390 px, leaving no room
-    // for its optional `voice` button on the second floor of #key_buttons.
-    await page.evaluate(id => {
+    // for its optional `voice` button on the second floor of #key_buttons. `_agent` is bridge-owned
+    // (FOREIGN_STORE_KEYS), so plant it from the server side as the bridge does and await delivery.
+    await page.evaluate(() => {
       type ItemLike = { global_store: Record<string, unknown> }
-      const itemFn = (window as unknown as { _item: (ref: string) => ItemLike | null })._item
-      const todoerItem = itemFn('#todoer')
+      const todoerItem = (window as unknown as { _item: (ref: string) => ItemLike | null })._item('#todoer')
       if (todoerItem) todoerItem.global_store.bells_base ??= {}
-      const plainItem = itemFn(id)
-      if (plainItem) plainItem.global_store._agent = { state: { surfaced: 1, held: 'owner', reason: 'question' } }
-    }, plainId)
+    })
+    const plainSavedId = await savedId(page, PLAIN_LABEL)
+    expect(plainSavedId).toBeTruthy()
+    await writeStore(
+      `e2e_vr_plain_store_${plainSavedId}`,
+      `global_store_${plainSavedId}`,
+      { _agent: { state: { surfaced: 1, held: 'owner', reason: 'question' } } },
+      voiceUser,
+      secretFor(voiceUser, PHRASE)
+    )
+    await expect
+      .poll(() =>
+        page.evaluate(
+          label =>
+            ((window._item(label, true) as { _global_store?: { _agent?: { state?: { surfaced?: number } } } } | null)
+              ?._global_store?._agent?.state?.surfaced ?? null),
+          PLAIN_LABEL
+        )
+      )
+      .toBe(1)
     await waitWritesSettled(page, PLAIN_LABEL)
     await waitAllSaved(page)
 

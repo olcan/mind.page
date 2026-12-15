@@ -1064,7 +1064,7 @@
     // asynchronous changes must be saved manually via save_local_store
     // redirects to local_store._anonymous_global_store for anonymous user
     get global_store(): object {
-      this.save_global_store()
+      this.#saveGlobalStore({}, false)
       return this._global_store
     }
 
@@ -1095,18 +1095,30 @@
     // saving changes to global_store triggers re-render in case rendering is affected
     // always dispatched as a task with configurable delay (default 0)
     // redirects to save_local_store() for anonymous user
-    save_global_store({ delay = 0, invalidate_elem_cache = true, force_render = true, render_delay = 1000 } = {}) {
-      if (!anonymous && initialized) {
-        const __item = item(this.id)
-        if (__item.savedId) storePublisher.seedOwner('global_store_' + __item.savedId)
+    save_global_store(
+      opts: { delay?: number; invalidate_elem_cache?: boolean; force_render?: boolean; render_delay?: number } = {}
+    ) {
+      this.#saveGlobalStore(opts, true)
+    }
+
+    #saveGlobalStore(
+      { delay = 0, invalidate_elem_cache = true, force_render = true, render_delay = 1000 } = {},
+      explicit = true
+    ) {
+      const __item0 = item(this.id)
+      if (!anonymous && initialized && __item0.savedId) {
+        storePublisher.seedOwner('global_store_' + __item0.savedId)
       }
-      this.dispatch_task(
+      // latch explicit save intent across dispatch_task replacement so a trailing getter read
+      // cannot erase an explicit retry queued in the same tick
+      const retryExplicit = explicit || !!__item0.tasks?.save_global_store?.['_explicit_retry']
+      const task = this.dispatch_task(
         'save_global_store',
         () => {
           let __item = item(this.id)
           // retry every second until item is saved (woken in onEditorDone once savedId arrives)
           if (!__item.savedId) {
-            this.save_global_store({ delay: 1000, invalidate_elem_cache, force_render, render_delay })
+            this.#saveGlobalStore({ delay: 1000, invalidate_elem_cache, force_render, render_delay }, retryExplicit)
             const retry = __item.tasks?.save_global_store
             if (retry) retry['_waiting_for_saved_id'] = ++storeSaveWaitSeq
             return
@@ -1114,6 +1126,7 @@
           // signed-in writes go through saveHiddenItem, which requires initialization to finish
           // first; returning 1000 reschedules this same wrapper in 1 s and preserves its callbacks
           if (!anonymous && !initialized) return 1000
+          delete task?.['_explicit_retry']
           let modified = false
           if (anonymous) {
             // emulate global store using local store
@@ -1148,6 +1161,8 @@
               } catch {}
               if (!saveHiddenItem(name, snapshot)) return
               if (invalidate_elem_cache) this.invalidate_elem_cache({ force_render, render_delay })
+            } else if (retryExplicit) {
+              hiddenPersistence.retry(name)
             }
           }
 
@@ -1168,6 +1183,7 @@
         },
         delay
       )
+      if (retryExplicit && task) task['_explicit_retry'] = true
     }
 
     // separate store used for debugging
@@ -11106,7 +11122,9 @@
       // effect is consumed, unless a newer receipt or a stop came first (src/live_signal.ts)
       if (outcome == 'seal' && receipt.current)
         void lease.done.then(() => {
-          if (raisesLiveSignal({ applied: receipt, latest: latestReceipt, stopped: ingressStopped })) window['_server_current'] = true
+          if (!raisesLiveSignal({ applied: receipt, latest: latestReceipt, stopped: ingressStopped })) return
+          window['_server_current'] = true
+          if (confirmsServer) hiddenPersistence.retryUnavailable()
         })
     }
     return { settle, revoke, lease }

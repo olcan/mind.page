@@ -42,7 +42,7 @@ export type HiddenDocData = { hidden: true; time: number; attr: null; text: stri
 // the confirmation commit's synchronous result. a top-level `undefined` callback cannot report
 // inconclusive or a marker dependency without an output cell or a sentinel throw — and a throw is
 // specified to stop ingress
-export type CommitResult = { kind: 'inconclusive' } | { kind: 'committed'; requiredMarker?: Marker }
+export type CommitResult = { kind: 'inconclusive' } | { kind: 'present' } | { kind: 'committed'; requiredMarker?: Marker }
 
 export type HiddenPersistenceDeps = {
   index: () => HiddenIndex
@@ -291,6 +291,25 @@ const isNotFound = (e: any) => e?.code == 'not-found' || /NOT_FOUND/i.test(Strin
 const CANCELLED_PHRASE = 'secret phrase cancelled' // the message the production prompt rejects with
 const isCancellation = (e: any) => e?.cancelled === true || String(e?.message ?? e) == CANCELLED_PHRASE
 
+// strict Firestore error-code match (matching page_lifecycle.ts): never a /unavailable/i message
+// regex, which would match KDF/key-unavailable plain Errors (kdf_writer.ts, index.svelte)
+const isUnavailable = (e: any) => e?.code === 'unavailable'
+
+// bounded automatic reconnect retries per change (reset on a new save(), never on a retry)
+const MAX_AUTO_RETRIES = 3
+
+// guarded error identity for consecutive suppression on the same change: remembers only the
+// preceding failure key, so `unavailable -> permission-denied -> unavailable` alerts three times
+function failureKey(e: unknown): string {
+  try {
+    const code = (e as any)?.code
+    if (typeof code == 'string' && code) return `code:${code}`
+    return `msg:${String((e as any)?.message ?? e)}`
+  } catch {
+    return 'unknown'
+  }
+}
+
 // the ownership rule for FOREIGN keys (see HiddenPersistenceDeps.foreignKeys): `target` takes
 // each key from `source` (a clone), or drops it when `source` lacks it. returns whether `target`
 // changed. shared by every place a local snapshot meets an applied or found state: save
@@ -353,6 +372,10 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
     reportedStop?: boolean
     reportedBlocked?: boolean
     cancelEcho?: () => void
+    retryOnReconnect?: boolean
+    autoRetry?: boolean
+    autoRetries?: number
+    reportedFailureKey?: string
   }
   const owed = new Map<string, Owed>()
   // THE OWN-UNACKNOWLEDGED-CREATE MARKERS, PER NAME. the writer retains the exact id it issued a
@@ -506,6 +529,76 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
       if (stopped || !owed.has(name)) return
       void enqueue(name, () => persistOwed(name))
     })()
+  }
+
+  let latestServerSeq = 0
+
+  function hasForeignKey(target: any, foreign: string[]): boolean {
+    return (
+      !!foreign.length &&
+      !!target &&
+      typeof target == 'object' &&
+      !Array.isArray(target) &&
+      foreign.some(key => own(target, key))
+    )
+  }
+
+  function stripForeignKeys(target: any, name: string): any {
+    const foreign = deps.foreignKeys?.(name) ?? []
+    if (foreign.length && target && typeof target == 'object' && !Array.isArray(target)) {
+      for (const key of foreign) delete target[key]
+    }
+    return target
+  }
+
+  function notifyOnce(name: string, op: Owed, e: unknown) {
+    const key = failureKey(e)
+    if (op.reportedFailureKey === key) return
+    op.reportedFailureKey = key
+    deps.notifyFailure(name, e)
+  }
+
+  // Shared failed -> queued transition for explicit hand-retry and narrowed automatic retry.
+  // A retry still held only in memory can be lost when the page dies before recovery.
+  // This retry gives no protection against the replay of a write already sent.
+  function requeueFailed(name: string, op: Owed, autoRetry: boolean): boolean {
+    if (stopped || deps.readonly() || op.phase != 'failed') return false
+    op.retryOnReconnect = false
+    op.autoRetry = autoRetry
+    op.generation = ++generationSeq
+    op.reportedStop = false
+    op.reportedBlocked = false
+    op.phase = 'queued'
+    scheduleOwed(name)
+    return true
+  }
+
+  function scheduleUnavailableRetry(name: string, op: Owed): boolean {
+    if (stopped || deps.readonly() || op.phase != 'failed' || !op.retryOnReconnect) return false
+    const tries = op.autoRetries ?? 0
+    if (tries >= MAX_AUTO_RETRIES) {
+      op.retryOnReconnect = false
+      return false
+    }
+    op.autoRetries = tries + 1
+    return requeueFailed(name, op, true)
+  }
+
+  async function runConfirm(
+    name: string,
+    onConfirmUnavailable?: (serverSeqAtStart: number) => void,
+    autoRetry = false
+  ): Promise<CommitResult> {
+    const serverSeqAtStart = latestServerSeq
+    try {
+      return await deps.confirmTarget(name, {
+        captureReadMarker: () => markers.get(name),
+        commit: (answer, readMarker) => commitTargetSlice(name, answer, readMarker, autoRetry),
+      })
+    } catch (e) {
+      if (onConfirmUnavailable && isUnavailable(e)) onConfirmUnavailable(serverSeqAtStart)
+      throw e
+    }
   }
 
   // ONCE PER GENERATION. the parking bounds it in the simple case, but not in two others: a
@@ -675,7 +768,7 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
           // pending). leave the record IDLE and observable rather than clearing it
           current.phase = 'failed'
           console.error(`hidden write for '${name}' failed:`, e)
-          return void deps.notifyFailure(name, e)
+          return void notifyOnce(name, current, e)
         }
         if (stopped) return // not-found recovery NEVER starts after stop
         deps.invalidateAuthority(`hidden write target ${id} not found`)
@@ -695,7 +788,61 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
   // lower id" termination argument is false — a removal or rename can retarget upward or to
   // absence. safety rests on the GATE eventually going writable, NOT on the requeue being ordered
   // behind the application that moved the target, which it is not
-  async function attemptWrite(name: string, generation: number): Promise<boolean> {
+  // Narrowed automatic retry path: either creates the document the server lacks or changes nothing.
+  // Never installs a pending_create wrapper across any await and never calls syncOwner or
+  // mergeAdopted during the build: stands down (back to `failed`, no alert, no write, no index
+  // mutation, no owner publication, no further automatic try) whenever any holder exists or the
+  // complete classified answer holds any hidden row for `name` (eligible or quarantined).
+  async function attemptAutoCreate(
+    name: string,
+    generation: number,
+    onConfirmUnavailable: (seq: number) => void
+  ): Promise<boolean> {
+    const current = () => currentOwed(name, generation)
+    const standDown = () => {
+      const now = current()
+      if (!now) return true
+      now.phase = 'failed'
+      now.retryOnReconnect = false
+      now.autoRetry = false
+      return true
+    }
+    if (stopped) return true
+    if (!current()) return true
+    if (!gateWritable()) return false
+    if (canonicalHolder(name)) return standDown()
+    const result = await runConfirm(name, onConfirmUnavailable, true)
+    if (!current()) return true
+    if (stopped) return true
+    if (result.kind == 'present') return standDown()
+    if (result.kind == 'inconclusive') return false
+    if (!gateWritable()) return false
+    if (canonicalHolder(name)) return standDown()
+    const state = stripForeignKeys(cloneState(current()!.localIntent), name)
+    const id = deps.newDocId()
+    const wrapper: HiddenWrapper = { name, item: state, id: deps.newTempId(), pending_create: true, adopt_id: null }
+    const data = await deps.encryptState(payload(wrapper))
+    if (!current()) return true
+    if (stopped) return true
+    if (canonicalHolder(name)) return standDown()
+    if (!gateWritable()) return false
+    if (issueWrite(name, generation, id, data, true, wrapper)) {
+      current()!.autoRetry = false
+      const index = deps.index()
+      // Claim `byName` synchronously before finalizeCreate so a smaller renamed alias cannot shadow `id`.
+      index.byName.set(name, wrapper)
+      finalizeCreate(index, wrapper, id)
+    }
+    return true
+  }
+
+  async function attemptWrite(
+    name: string,
+    generation: number,
+    onConfirmUnavailable: (seq: number) => void,
+    autoRetry = false
+  ): Promise<boolean> {
+    if (autoRetry) return await attemptAutoCreate(name, generation, onConfirmUnavailable)
     const current = () => currentOwed(name, generation)
     if (stopped) return true // ingress is terminal: no new work, and the intent stays owed
     if (!current()) return true // superseded: nothing owed by this generation any more
@@ -712,6 +859,7 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
     if (!holder) {
       // nothing holds the name (never created, or removed while we were building): re-enter the
       // confirmed-create resolution rather than writing to whatever we had before
+      stripForeignKeys(state, name)
       holder = { name, item: state, id: deps.newTempId(), pending_create: true, adopt_id: null }
       const index = deps.index()
       index.byId.set(holder.id, holder)
@@ -722,15 +870,17 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
       // acquireSecret was pending (fixed-page phrase validation registers before publishing the
       // secret), and resetting from the baseline here erased it — attemptCreate then skipped the
       // merge (adopt_id set), encrypted the reset baseline, and finalization copied it back over
-      // the owner (round 35). only a FRESH create rebuilds from the unmerged baseline, and it
-      // PUBLISHES that baseline to the owner too: leaving stale adopted defaults visible would let
-      // a later real save legitimize them as new local intent — resurrecting state whose document
-      // is gone, which is what adopter invalidation exists to prevent
+      // the owner (round 35). only a FRESH create rebuilds from the unmerged baseline (without
+      // foreign keys, which belong to a live server document) and PUBLISHES that baseline to the
+      // owner too: leaving stale adopted defaults visible would let a later real save legitimize
+      // them as new local intent — resurrecting state whose document is gone, which is what
+      // adopter invalidation exists to prevent
       if (!holder.adopt_id) {
+        stripForeignKeys(state, name)
         holder.item = state
         deps.syncOwner(name, cloneState(state))
       }
-      return await attemptCreate(holder, generation)
+      return await attemptCreate(holder, generation, onConfirmUnavailable)
     }
     // check BEFORE the expensive work as well as after it: a refusal discovered only at the end
     // costs a secret acquisition and a full encryption per retry, and a slow decode turns that into
@@ -738,7 +888,8 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
     if (!gateWritable()) return false
     // FIXED PAGES: confirm the target before UPDATING it, unless the direct bypass applies. a
     // stale lower-id holder the server no longer has would otherwise keep winning re-resolution
-    // and receive the very update confirmation exists to prevent
+    // and receive the very update confirmation exists to prevent. Update confirmations are NOT
+    // opted into automatic reconnect retry (only fresh creates are); explicit hand-retry still works
     let requiredMarker: Marker | undefined
     if (deps.confirmsUpdates && bypassesConfirmation(name, holder)) {
       // A DIRECT BYPASS still carries its proof: skipping confirmation BECAUSE the marker is live
@@ -746,14 +897,11 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
       // encryption below, the exempted update must not issue
       requiredMarker = markers.get(name)
     } else if (deps.confirmsUpdates) {
-      const result = await deps.confirmTarget(name, {
-        captureReadMarker: () => markers.get(name),
-        commit: (answer, readMarker) => commitTargetSlice(name, answer, readMarker),
-      })
+      const result = await runConfirm(name)
       // it awaited: recheck everything the await could have invalidated
       if (!current()) return true
       if (stopped) return true
-      if (result.kind == 'inconclusive') return false // zero mutation: release the chain and retry
+      if (result.kind != 'committed') return false // zero mutation: release the chain and retry
       if (!gateWritable()) return false
       requiredMarker = result.requiredMarker
       // IMMEDIATELY after the confirmation await, before re-resolving, publishing or encrypting:
@@ -763,7 +911,7 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
       // RE-RESOLVE from the committed index: the confirmation may have replaced the whole slice
       const confirmed = canonicalHolder(name)
       if (!confirmed) return false // the name has no holder now: the retry re-enters the create
-      if (confirmed.pending_create || confirmed.adopt_id) return await attemptCreate(confirmed, generation)
+      if (confirmed.pending_create || confirmed.adopt_id) return await attemptCreate(confirmed, generation, onConfirmUnavailable)
       holder = confirmed
       if (!gateWritable()) return false
     }
@@ -803,7 +951,7 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
   // the create/adoption half of the SAME resolve-build-recheck shape. every branch ends at one
   // recheck immediately before issuing: the target it encrypted for must still be the target it
   // would choose now, or the attempt is abandoned and requeued
-  async function attemptCreate(wrapper: HiddenWrapper, generation: number): Promise<boolean> {
+  async function attemptCreate(wrapper: HiddenWrapper, generation: number, onConfirmUnavailable: (seq: number) => void): Promise<boolean> {
     const name = wrapper.name
     const current = () => currentOwed(name, generation)
     try {
@@ -813,10 +961,7 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
         // CONFIRMATION, updates included: one attempt never performs both a create-only index
         // confirmation and an update. the controller commits the name slice synchronously inside
         // the corpus turn through this callback, so the whole affected closure applies at once
-        const result = await deps.confirmTarget(name, {
-          captureReadMarker: () => markers.get(name),
-          commit: (answer, readMarker) => commitTargetSlice(name, answer, readMarker),
-        })
+        const result = await runConfirm(name, onConfirmUnavailable)
         if (!current()) return true // superseded: the newer generation redoes this
         // INCONCLUSIVE means a gate check refused with zero mutation: release the chain and let
         // the delivery that made the gate non-writable apply, then retry
@@ -925,13 +1070,19 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
   function commitTargetSlice(
     name: string,
     answer: Map<string, ClassifiedRow>,
-    readMarker: Marker | undefined
+    readMarker: Marker | undefined,
+    autoRetry = false
   ): CommitResult {
     // STOP, checked HERE and not only after confirmTarget returns: the commit runs INSIDE the
     // corpus turn, so by the time the controller could recheck, the mutation would already have
     // happened. production's corpus cancels a stopped run before this is reached; this is the
     // controller's own invariant, and it must not depend on the adapter enforcing it
     if (stopped) return { kind: 'inconclusive' }
+    if (autoRetry) {
+      for (const row of answer.values()) {
+        if (row.kind == 'hidden' && row.name == name) return { kind: 'present' }
+      }
+    }
     const index = deps.index()
     // the NONPENDING, SERVER-BACKED slice: a pending create or adoption target is preserved by
     // this controller, never judged by the read (an adoption target is absent from byId until
@@ -955,9 +1106,10 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
     // registration performs the single rebase/adoption/publication
     if (!plan.register.length) {
       const op = owed.get(name)
-      if (op && pending) {
-        pending.item = cloneState(op.localIntent)
-        deps.syncOwner(name, cloneState(op.localIntent))
+      if (!autoRetry && op && pending?.pending_create && !plan.preservedMarker) {
+        const fresh = stripForeignKeys(cloneState(op.localIntent), name)
+        pending.item = fresh
+        deps.syncOwner(name, cloneState(fresh))
       }
     } else {
       for (const row of plan.register) deps.registerTargetRow(row.wrapper as HiddenWrapper, mergeAdopted)
@@ -976,7 +1128,12 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
     if (stopped) return
     op.phase = 'building'
     const generation = op.generation
+    const autoRetry = !!op.autoRetry
     const current = () => currentOwed(name, generation)
+    let confirmUnavailableAt: number | undefined
+    const onConfirmUnavailable = (seq: number) => {
+      confirmUnavailableAt = seq
+    }
     try {
       // the gate may have closed while this task sat in the chain queue. RECHECK, but never wait
       // here: persistOwed runs ON the name chain, and the delivery that would reopen the gate
@@ -994,7 +1151,7 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
       // and the write could register a lower-id record
       await deps.acquireSecret()
       if (!current()) return
-      if (await attemptWrite(name, generation)) return
+      if (await attemptWrite(name, generation, onConfirmUnavailable, autoRetry)) return
       // the target moved: requeue rather than retry here, which would hold the chain and
       // re-encrypt against a view that cannot change. this does NOT order the retry behind the
       // remote application — that may be on a different name chain. no yield is needed any more:
@@ -1011,14 +1168,24 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
       // useful late outcome for a page whose ingress is terminal; the intent stays owed
       if (stopped) return
       const now = current()
-      if (now) now.phase = 'failed' // retryable: a later save schedules it again
+      if (now) {
+        now.phase = 'failed' // retryable: a later save schedules it again
+        now.autoRetry = false
+      }
       // an intentional phrase cancellation is an expected outcome: neither reported to the user
       // nor logged as an error. everything else is a terminal BUILD failure (secret, confirmation,
       // encryption) and is just as invisible as a terminal WRITE failure was — owes() stays true,
       // isSaving() goes false with the phase, and owner notifications stay suppressed
       if (isCancellation(e)) return
       console.error(`persisting hidden item '${name}' failed:`, e)
-      if (now) deps.notifyFailure(name, e)
+      if (!now) return
+      if (confirmUnavailableAt !== undefined) now.retryOnReconnect = true
+      notifyOnce(name, now, e)
+      // Sequence guard: if a server-confirmed snapshot already landed while this confirmation was
+      // unwinding, take one bounded automatic retry immediately instead of stranding the record.
+      if (confirmUnavailableAt !== undefined && latestServerSeq > confirmUnavailableAt) {
+        scheduleUnavailableRetry(name, now)
+      }
     }
   }
 
@@ -1107,8 +1274,15 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
           let baseline: any = {}
           if (op) {
             baseline = cloneState(op.localIntent)
-            const holder = deps.index().byName.get(name)
-            if (holder) overlayForeignKeys(baseline, holder.item, deps.foreignKeys?.(name) ?? [])
+            const index = deps.index()
+            const claimed = index.byName.get(name)
+            const holder =
+              claimed && index.byId.get(claimed.id) === claimed && claimed.name == name ? claimed : undefined
+            if (holder && (!holder.pending_create || holder.adopt_id)) {
+              overlayForeignKeys(baseline, holder.item, deps.foreignKeys?.(name) ?? [])
+            } else {
+              stripForeignKeys(baseline, name)
+            }
           } else {
             const known = deps.knownOwner?.(name)
             if (known !== undefined) {
@@ -1137,20 +1311,27 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
       // capture the owner's prior remembered baseline BEFORE advancing `knownOwner`. only a
       // tracked `knownOwner` proves what the owner actually saw (read-only immutable snapshot)
       const priorKnown = !readOnly ? deps.knownOwner?.(name) : undefined
+      let holderItem = item
+      const foreign = deps.foreignKeys?.(name) ?? []
       if (holder) {
         // the caller's snapshot never carries the FOREIGN keys of a name that already has a holder:
         // what the holder has (an applied delivery, or the last accepted state under this same
         // rule) is what this save owes and what the index keeps (see deps.foreignKeys)
-        const foreign = deps.foreignKeys?.(name) ?? []
         overlayForeignKeys(item, holder.item, foreign)
         if (!readOnly) overlayForeignKeys(intent, holder.item, foreign)
+      } else if (!readOnly) {
+        // a writable save with no holder never originates bridge-owned foreign keys: strip them
+        // from `intent` and the initial holder BEFORE `noteOwner` and callbacks (copying `item`
+        // only when it actually carries a foreign key)
+        stripForeignKeys(intent, name)
+        if (hasForeignKey(item, foreign)) holderItem = cloneState(intent)
       }
       if (!holder) {
         // claim the name SYNCHRONOUSLY: readers of the index (and saving_global_store) must see
         // the store the moment it is saved, not when its task happens to run
         holder = {
           name,
-          item,
+          item: holderItem,
           id: deps.newTempId(),
           pending_create: true,
           adopt_id: null,
@@ -1158,7 +1339,7 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
         index.byId.set(holder.id, holder)
         index.byName.set(name, holder)
       }
-      holder.item = item
+      holder.item = holderItem
       if (readOnly) {
         deps.noteOwner?.(name, item, true)
         return true // the index is updated; nothing is persisted
@@ -1186,6 +1367,10 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
         op.generation = ++generationSeq
         op.reportedStop = false // a new generation reports its own outcome (see Owed)
         op.reportedBlocked = false
+        op.retryOnReconnect = false
+        op.autoRetry = false
+        op.autoRetries = 0
+        op.reportedFailureKey = undefined
         // a generation that inherits a PARKED wake would never reach reportBlocked, because the
         // waiter does not resume until the gate opens. report for it here instead — the wake
         // itself stays name-scoped (one physical waiter), the REPORTING is generation-scoped
@@ -1199,11 +1384,11 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
         if (!stopped && op.phase == 'queued') return true
         op.phase = 'queued'
       } else owed.set(name, { generation: ++generationSeq, localIntent: intent, mergeBase, phase: 'queued' })
-      // STOPPED: the intent is RETAINED (owes() stays true, and a reload recovers it) but nothing
-      // is scheduled. enqueueing would take a chain turn and persistOwed would await
-      // acquireSecret() — prompting for a phrase, no less — before attemptWrite finally noticed
-      // stop and refused. the outcome is knowable synchronously, so take it synchronously, and
-      // report exactly once for THIS generation (see Owed)
+      // STOPPED: the intent is RETAINED in memory (owes() stays true; a reload recovers the page,
+      // not unissued memory-only intent) but nothing is scheduled. enqueueing would take a chain
+      // turn and persistOwed would await acquireSecret() — prompting for a phrase, no less — before
+      // attemptWrite finally noticed stop and refused. the outcome is knowable synchronously, so
+      // take it synchronously, and report exactly once for THIS generation (see Owed)
       if (stopped) {
         const op = owed.get(name)!
         if (!op.reportedStop) {
@@ -1218,6 +1403,27 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
       }
       scheduleOwed(name)
       return true
+    },
+
+    // Explicit retry by hand for an unchanged save whose phase is `failed` (keeps knownOwner,
+    // mergeBase and reportedFailureKey intact; mere getter reads never call this).
+    retry(name: string): boolean {
+      const op = owed.get(name)
+      return op ? requeueFailed(name, op, false) : false
+    },
+
+    // Narrowed automatic retry on a server-confirmed snapshot for a create attempt whose
+    // confirmation failed as `unavailable`, capped at MAX_AUTO_RETRIES per change. Counts
+    // qualifying calls itself so an in-flight confirmation failing while unwinding takes one
+    // bounded retry at once.
+    retryUnavailable(): number {
+      latestServerSeq++
+      if (stopped || deps.readonly()) return 0
+      let retried = 0
+      for (const [name, op] of owed) {
+        if (scheduleUnavailableRetry(name, op)) retried++
+      }
+      return retried
     },
 
     // true when this name still owes the server a local change. used for NOTIFICATION, never to

@@ -13,8 +13,12 @@ import { createStorePublisher } from '../../src/hidden_publish.js'
 import {
   applyRemoteAdded,
   applyRemoteModified,
+  classifyInvalidHidden,
+  isQuarantined,
+  quarantineNonCanonical,
   registerHidden,
   removeHidden,
+  repairNameIndex,
   type HiddenIndex,
   type HiddenWrapper,
 } from '../../src/hidden.js'
@@ -91,6 +95,7 @@ ${deliverySlice}
     foreignStoreKeys,
     hiddenItemChangedRemotely,
     setHiddenPersistence: (c: any) => { hiddenPersistence = c },
+    setReadonly: (v: boolean) => { readonly = v },
   }`,
   { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, removeComments: true } }
 ).outputText
@@ -158,12 +163,13 @@ type HarnessOptions = {
   confirmsUpdates?: boolean
   acquireSecret?: () => Promise<void>
   encryptState?: (state: any, next: (state: any) => Promise<Record<string, any>>) => Promise<Record<string, any>>
+  beforeWrite?: HiddenPersistenceDeps['beforeWrite']
   confirmTarget?: HiddenPersistenceDeps['confirmTarget']
   onStoreChange?: (ctx: { listener: string; target: string; remote: boolean; api: any }) => unknown
 }
 
 function createHarness(opts: HarnessOptions = {}) {
-  const readonly = opts.readonly ?? false
+  let readonly = opts.readonly ?? false
   const idx: HiddenIndex = { byId: new Map(), byName: new Map(), quarantined: new Set<string>() }
   const ingress = createHiddenIngress()
   const tempIdFromSavedId = new Map<string, string>()
@@ -295,6 +301,7 @@ function createHarness(opts: HarnessOptions = {}) {
       return opts.encryptState ? opts.encryptState(state, defaultEncrypt) : defaultEncrypt(state)
     },
     acquireSecret: opts.acquireSecret ?? (async () => {}),
+    ...(opts.beforeWrite ? { beforeWrite: opts.beforeWrite } : {}),
     armEcho: (id, cipher) => ingress.armEcho(id, cipher),
     notifyFailure: (name, error) => void failures.push({ name, error }),
     reconcileOwner: name => storePublisher.reconcileOwner(name),
@@ -461,6 +468,10 @@ function createHarness(opts: HarnessOptions = {}) {
     rejectWrite,
     settleOpenWrites,
     fireTimers,
+    setReadonly: (v: boolean) => {
+      readonly = v
+      route.setReadonly(v)
+    },
   }
 }
 
@@ -547,13 +558,19 @@ const settled = (overrides: Partial<StoreView> = {}): StoreView => ({
 })
 
 const confirmRows =
-  (rows: Array<{ id: string; name: string; item: any }>): HiddenPersistenceDeps['confirmTarget'] =>
+  (rows: Array<{ id: string; name: string; item: any; eligible?: boolean }>): HiddenPersistenceDeps['confirmTarget'] =>
   async (_name, hooks) => {
     const marker = hooks.captureReadMarker()
     const answer = new Map<string, ClassifiedRow>(
       rows.map(r => [
         r.id,
-        { id: r.id, kind: 'hidden', name: r.name, wrapper: { id: r.id, name: r.name, item: _.cloneDeep(r.item) }, eligible: true },
+        {
+          id: r.id,
+          kind: 'hidden',
+          name: r.name,
+          wrapper: { id: r.id, name: r.name, item: _.cloneDeep(r.item) },
+          eligible: r.eligible ?? true,
+        },
       ])
     )
     return hooks.commit(answer, marker)
@@ -1774,6 +1791,1945 @@ test('failed writes: terminal failure keeps the remembered state until supersede
           localCallbacks: 2,
         })
       )
+    }
+  } finally {
+    console.error = realError
+  }
+})
+
+test('failed first confirmation: unchanged explicit retry confirms and writes, then a changed save updates', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    // (1) Explicit save_global_store() retries an unchanged failed first confirmation.
+    {
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          return confirmRows([])(n, hooks)
+        },
+      })
+      const { raw, api, name } = h.addItem('item1', 'item1')
+
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+
+      expect(confirmations).toBe(1)
+      expect(h.writes).toHaveLength(0)
+      expect(h.view(raw, name).failures).toHaveLength(1)
+      expect((h.view(raw, name).failures[0].error as { code?: string }).code).toBe('unavailable')
+      expect(h.controller.owes(name)).toBe(true)
+      expect(h.controller.isSaving(name)).toBe(false)
+      expect(h.idx.byName.has(name)).toBe(false)
+
+      // Identical explicit retry once confirmations succeed confirms again and issues the create.
+      api.save_global_store()
+      await h.fireTimers()
+
+      expect(confirmations).toBe(2)
+      expect(h.writes).toHaveLength(1)
+      expect(h.writes[0]).toMatchObject({ op: 'create', item: { v: 1 } })
+      expect(h.view(raw, name).failures).toHaveLength(1)
+      expect(h.controller.owes(name)).toBe(true)
+      expect(h.controller.isSaving(name)).toBe(false)
+
+      await h.settleOpenWrites()
+      expect(_.omit(h.view(raw, name), 'failures')).toStrictEqual(
+        _.omit(
+          settled({
+            owner: { v: 1 },
+            index: { v: 1 },
+            payloads: [{ v: 1 }],
+            localCallbacks: 1,
+          }),
+          'failures'
+        )
+      )
+
+      // A later changed save { v: 2 } updates the created document.
+      api.global_store = { v: 2 }
+      await h.fireTimers()
+      await h.settleOpenWrites()
+
+      expect(confirmations).toBe(2)
+      expect(h.writes.map(w => ({ op: w.op, item: w.item }))).toStrictEqual([
+        { op: 'create', item: { v: 1 } },
+        { op: 'update', item: { v: 2 } },
+      ])
+      expect(_.omit(h.view(raw, name), 'failures')).toStrictEqual(
+        _.omit(
+          settled({
+            owner: { v: 2 },
+            index: { v: 2 },
+            payloads: [{ v: 1 }, { v: 2 }],
+            localCallbacks: 2,
+          }),
+          'failures'
+        )
+      )
+    }
+
+    // (2) Assigning the identical object via `api.global_store = { v: 1 }` is also an explicit retry.
+    {
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          return confirmRows([])(n, hooks)
+        },
+      })
+      const { raw, api, name } = h.addItem('item2', 'item2')
+
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+      expect(h.writes).toHaveLength(0)
+
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      await h.settleOpenWrites()
+
+      expect(confirmations).toBe(2)
+      expect(h.writes.map(w => ({ op: w.op, item: w.item }))).toStrictEqual([{ op: 'create', item: { v: 1 } }])
+      expect(_.omit(h.view(raw, name), 'failures')).toStrictEqual(
+        _.omit(
+          settled({
+            owner: { v: 1 },
+            index: { v: 1 },
+            payloads: [{ v: 1 }],
+            localCallbacks: 1,
+          }),
+          'failures'
+        )
+      )
+    }
+  } finally {
+    console.error = realError
+  }
+})
+
+test('failed first confirmation: trailing read preserves explicit retry latch, while mere reads retry nothing for any failure', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    // (1) Trailing read in the same tick preserves the explicit retry latch, and the latch clears once consumed.
+    {
+      let confirmations = 0
+      let fail = true
+      const h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (fail) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          return confirmRows([])(n, hooks)
+        },
+      })
+      const { raw, api, name } = h.addItem('item1', 'item1')
+
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+
+      // Explicit retry coalesced with a trailing read still runs (fails again, no second alert).
+      api.save_global_store()
+      void api.global_store
+      await h.fireTimers()
+      expect(confirmations).toBe(2)
+      expect(h.view(raw, name).failures).toHaveLength(1)
+
+      // The consumed latch does not leak into a later standalone read.
+      fail = false
+      void api.global_store
+      await h.fireTimers()
+      expect(confirmations).toBe(2)
+      expect(h.writes).toHaveLength(0)
+
+      // Another explicit retry + trailing read succeeds and settles.
+      api.save_global_store()
+      void api.global_store
+      await h.fireTimers()
+      await h.settleOpenWrites()
+      expect(confirmations).toBe(3)
+      expect(h.writes.map(w => ({ op: w.op, item: w.item }))).toStrictEqual([{ op: 'create', item: { v: 1 } }])
+      expect(h.controller.owes(name)).toBe(false)
+    }
+
+    // (2) Mere reads through the getter retry nothing after unavailable, permission-denied, or cancelled phrase.
+    {
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async () => {
+          confirmations++
+          throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+        },
+      })
+      const { raw, api, name } = h.addItem('u1', 'u1')
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+
+      void api.global_store
+      await h.fireTimers()
+      void api.global_store
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+      expect(h.writes).toHaveLength(0)
+      expect(h.view(raw, name).failures).toHaveLength(1)
+    }
+    {
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async () => {
+          confirmations++
+          throw Object.assign(new Error('permission denied'), { code: 'permission-denied' })
+        },
+      })
+      const { raw, api, name } = h.addItem('p1', 'p1')
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+
+      void api.global_store
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+      expect(h.writes).toHaveLength(0)
+      expect(h.view(raw, name).failures).toHaveLength(1)
+    }
+    {
+      let prompts = 0
+      const h = createHarness({
+        acquireSecret: async () => {
+          prompts++
+          throw Object.assign(new Error('cancelled by user'), { cancelled: true })
+        },
+        confirmTarget: confirmRows([]),
+      })
+      const { raw, api, name } = h.addItem('c1', 'c1')
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(prompts).toBe(1)
+      expect(h.view(raw, name).failures).toHaveLength(0)
+
+      void api.global_store
+      await h.fireTimers()
+      expect(prompts).toBe(1)
+      expect(h.writes).toHaveLength(0)
+      expect(h.controller.owes(name)).toBe(true)
+    }
+  } finally {
+    console.error = realError
+  }
+})
+
+test('failed first confirmation: confirmed server snapshot retries empty fresh create and direct focus save without an online event, while fixed-page update waits for hand retry', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    // (1) Fresh create answered empty recovers via retryUnavailable (no browser online event).
+    {
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          return confirmRows([])(n, hooks)
+        },
+      })
+      const { raw, api, name } = h.addItem('item1', 'item1')
+
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+      expect(h.writes).toHaveLength(0)
+      expect(h.controller.owes(name)).toBe(true)
+
+      expect(h.controller.retryUnavailable()).toBe(1)
+      await checkpoint()
+      await h.settleOpenWrites()
+
+      expect(confirmations).toBe(2)
+      expect(h.writes.map(w => ({ op: w.op, item: w.item }))).toStrictEqual([{ op: 'create', item: { v: 1 } }])
+      expect(h.view(raw, name).failures).toHaveLength(1)
+      expect(_.omit(h.view(raw, name), 'failures')).toStrictEqual(
+        _.omit(
+          settled({
+            owner: { v: 1 },
+            index: { v: 1 },
+            payloads: [{ v: 1 }],
+            localCallbacks: 1,
+          }),
+          'failures'
+        )
+      )
+    }
+
+    // (2) Fixed-page update confirmation (confirmsUpdates: true) is NOT retried automatically;
+    // an explicit retry by hand still confirms and updates h1.
+    {
+      let confirmations = 0
+      const h = createHarness({
+        confirmsUpdates: true,
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          return confirmRows([{ id: 'h1', name: n, item: { v: 1 } }])(n, hooks)
+        },
+      })
+      const { raw, api, name } = h.addItem('item1', 'item1', { docId: 'h1', state: { v: 1 } })
+
+      api.global_store.v = 2
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+      expect(h.writes).toHaveLength(0)
+      expect(h.controller.owes(name)).toBe(true)
+      expect(h.controller.isSaving(name)).toBe(false)
+
+      expect(h.controller.retryUnavailable()).toBe(0)
+      await checkpoint()
+      expect(confirmations).toBe(1)
+      expect(h.writes).toHaveLength(0)
+
+      api.save_global_store()
+      await h.fireTimers()
+      await h.settleOpenWrites()
+
+      expect(confirmations).toBe(2)
+      expect(h.writes.map(w => ({ op: w.op, id: w.id, item: w.item }))).toStrictEqual([
+        { op: 'update', id: 'h1', item: { v: 2 } },
+      ])
+      expect(h.view(raw, name).failures).toHaveLength(1)
+      expect(h.controller.owes(name)).toBe(false)
+    }
+
+    // (3) Direct `focus` hidden item answered empty recovers via retryUnavailable.
+    {
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          return confirmRows([])(n, hooks)
+        },
+      })
+
+      expect(h.controller.save('focus', { index: 42 })).toBe(true)
+      await checkpoint()
+      expect(confirmations).toBe(1)
+      expect(h.writes).toHaveLength(0)
+      expect(h.controller.owes('focus')).toBe(true)
+
+      expect(h.controller.retryUnavailable()).toBe(1)
+      await checkpoint()
+      await h.settleOpenWrites()
+
+      expect(confirmations).toBe(2)
+      expect(h.writes.map(w => ({ op: w.op, name: w.name, item: w.item }))).toStrictEqual([
+        { op: 'create', name: 'focus', item: { index: 42 } },
+      ])
+      expect(h.controller.owes('focus')).toBe(false)
+    }
+  } finally {
+    console.error = realError
+  }
+})
+
+test('failed first confirmation: sequence guard retries when a confirmed snapshot lands before the failed confirmation unwinds', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    // (1) Snapshot seq 1 arrives while confirmation 1 (started at seq 0) is still unwinding -> immediate retry succeeds.
+    {
+      const c1 = deferred<void>()
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) {
+            await c1.promise
+          }
+          return confirmRows([])(n, hooks)
+        },
+      })
+      const { raw, api, name } = h.addItem('item1', 'item1')
+
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+
+      // Confirmed snapshot advances the controller's counter while confirmation 1 is still in flight.
+      expect(h.controller.retryUnavailable()).toBe(0)
+
+      c1.reject(Object.assign(new Error('client offline'), { code: 'unavailable' }))
+      await checkpoint()
+      await h.settleOpenWrites()
+
+      expect(confirmations).toBe(2)
+      expect(h.writes.map(w => ({ op: w.op, item: w.item }))).toStrictEqual([{ op: 'create', item: { v: 1 } }])
+      expect(h.view(raw, name).failures).toHaveLength(1)
+      expect(h.controller.owes(name)).toBe(false)
+    }
+
+    // (2) If the immediate sequence-guarded retry also fails unavailable before another snapshot, it stops and waits.
+    {
+      const c1 = deferred<void>()
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) await c1.promise
+          if (confirmations == 2) throw Object.assign(new Error('still offline'), { code: 'unavailable' })
+          return confirmRows([])(n, hooks)
+        },
+      })
+      const { raw, api, name } = h.addItem('item2', 'item2')
+
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(h.controller.retryUnavailable()).toBe(0)
+
+      c1.reject(Object.assign(new Error('client offline'), { code: 'unavailable' }))
+      await checkpoint()
+      expect(confirmations).toBe(2)
+      expect(h.writes).toHaveLength(0)
+      expect(h.view(raw, name).failures).toHaveLength(1)
+
+      expect(h.controller.retryUnavailable()).toBe(1)
+      await checkpoint()
+      await h.settleOpenWrites()
+      expect(confirmations).toBe(3)
+      expect(h.writes.map(w => ({ op: w.op, item: w.item }))).toStrictEqual([{ op: 'create', item: { v: 1 } }])
+      expect(h.view(raw, name).failures).toHaveLength(1)
+      expect(h.controller.owes(name)).toBe(false)
+    }
+  } finally {
+    console.error = realError
+  }
+})
+
+test('failed first confirmation: consecutive identical failure suppresses re-alert, alternating errors alert each time, and a changed save alerts on the same error', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    let confirmations = 0
+    const nextErrors: unknown[] = [
+      Object.assign(new Error('client offline A'), { code: 'unavailable' }),
+      Object.assign(new Error('client offline B'), { code: 'unavailable' }),
+      Object.assign(new Error('client offline C'), { code: 'unavailable' }),
+      Object.assign(new Error('permission denied'), { code: 'permission-denied' }),
+      Object.assign(new Error('client offline again'), { code: 'unavailable' }),
+      Object.assign(new Error('same error on changed save'), { code: 'unavailable' }),
+    ]
+    const h = createHarness({
+      confirmTarget: async (n, hooks) => {
+        confirmations++
+        const err = nextErrors.shift()
+        if (err) throw err
+        return confirmRows([])(n, hooks)
+      },
+    })
+    const { raw, api, name } = h.addItem('item1', 'item1')
+
+    // First failure alerts once (alert 1: unavailable).
+    api.global_store = { v: 1 }
+    await h.fireTimers()
+    expect(confirmations).toBe(1)
+    expect(h.view(raw, name).failures).toHaveLength(1)
+
+    // Consecutive auto-retry failing with the same code (different message) does not alert again.
+    expect(h.controller.retryUnavailable()).toBe(1)
+    await checkpoint()
+    expect(confirmations).toBe(2)
+    expect(h.view(raw, name).failures).toHaveLength(1)
+
+    // Consecutive manual retry failing the same way also does not alert again.
+    api.save_global_store()
+    await h.fireTimers()
+    expect(confirmations).toBe(3)
+    expect(h.view(raw, name).failures).toHaveLength(1)
+
+    // Retry failing with a DIFFERENT error alerts once (alert 2: permission-denied) and clears auto-retry.
+    expect(h.controller.retryUnavailable()).toBe(1)
+    await checkpoint()
+    expect(confirmations).toBe(4)
+    expect(h.view(raw, name).failures).toHaveLength(2)
+    expect((h.view(raw, name).failures[1].error as { code?: string }).code).toBe('permission-denied')
+    expect(h.controller.retryUnavailable()).toBe(0)
+
+    // Returning to `unavailable` on the SAME change via explicit retry alerts again (alert 3):
+    // only the immediately preceding failure key is suppressed, not earlier keys.
+    api.save_global_store()
+    await h.fireTimers()
+    expect(confirmations).toBe(5)
+    expect(h.view(raw, name).failures).toHaveLength(3)
+    expect((h.view(raw, name).failures[2].error as { code?: string }).code).toBe('unavailable')
+
+    // A genuinely new changed save failing immediately with the SAME error (`unavailable`) alerts again (alert 4).
+    api.global_store = { v: 2 }
+    await h.fireTimers()
+    expect(confirmations).toBe(6)
+    expect(h.view(raw, name).failures).toHaveLength(4)
+    expect((h.view(raw, name).failures[3].error as { code?: string }).code).toBe('unavailable')
+  } finally {
+    console.error = realError
+  }
+})
+
+test('failed first confirmation: automatic retries stop at the cap of 3 with no loop, while explicit retry still works', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    let confirmations = 0
+    let fail = true
+    const h = createHarness({
+      confirmTarget: async (n, hooks) => {
+        confirmations++
+        if (fail) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+        return confirmRows([])(n, hooks)
+      },
+    })
+    const { raw, api, name } = h.addItem('item1', 'item1')
+
+    api.global_store = { v: 1 }
+    await h.fireTimers()
+    expect(confirmations).toBe(1)
+    expect(h.view(raw, name).failures).toHaveLength(1)
+
+    for (let seq = 1; seq <= 3; seq++) {
+      expect(h.controller.retryUnavailable()).toBe(1)
+      await checkpoint()
+      expect(confirmations).toBe(1 + seq)
+      expect(h.view(raw, name).failures).toHaveLength(1)
+    }
+
+    // Past the cap of 3 automatic retries: further confirmed snapshots do nothing (no loop).
+    expect(h.controller.retryUnavailable()).toBe(0)
+    await checkpoint()
+    expect(h.controller.retryUnavailable()).toBe(0)
+    await checkpoint()
+    expect(confirmations).toBe(4)
+    expect(h.writes).toHaveLength(0)
+    expect(h.controller.owes(name)).toBe(true)
+    expect(h.view(raw, name).failures).toHaveLength(1)
+
+    // A changed save after an exhausted budget resets the budget and allows a new automatic retry.
+    api.global_store = { v: 2 }
+    await h.fireTimers()
+    expect(confirmations).toBe(5)
+    expect(h.view(raw, name).failures).toHaveLength(2)
+
+    fail = false
+    expect(h.controller.retryUnavailable()).toBe(1)
+    await checkpoint()
+    await h.settleOpenWrites()
+    expect(confirmations).toBe(6)
+    expect(h.writes.map(w => ({ op: w.op, item: w.item }))).toStrictEqual([{ op: 'create', item: { v: 2 } }])
+    expect(h.controller.owes(name)).toBe(false)
+
+    // Explicit hand-retry after an exhausted budget also recovers once the connection works.
+    {
+      let c2 = 0
+      let fail2 = true
+      const h2 = createHarness({
+        confirmTarget: async (n, hooks) => {
+          c2++
+          if (fail2) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          return confirmRows([])(n, hooks)
+        },
+      })
+      const r2 = h2.addItem('item2', 'item2')
+      r2.api.global_store = { v: 1 }
+      await h2.fireTimers()
+      for (let i = 0; i < 3; i++) {
+        expect(h2.controller.retryUnavailable()).toBe(1)
+        await checkpoint()
+      }
+      expect(h2.controller.retryUnavailable()).toBe(0)
+      fail2 = false
+      r2.api.save_global_store()
+      await h2.fireTimers()
+      await h2.settleOpenWrites()
+      expect(c2).toBe(5)
+      expect(h2.writes.map(w => ({ op: w.op, item: w.item }))).toStrictEqual([{ op: 'create', item: { v: 1 } }])
+      expect(h2.controller.owes(r2.name)).toBe(false)
+    }
+  } finally {
+    console.error = realError
+  }
+})
+
+test('failed first confirmation: non-connection failures, stop, and readonly never auto-retry', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    // (1) Permission, validation, indeterminate, and plain-message "unavailable" confirmation errors never auto-retry.
+    for (const err of [
+      Object.assign(new Error('permission denied'), { code: 'permission-denied' }),
+      Object.assign(new Error('invalid argument'), { code: 'invalid-argument' }),
+      new Error('hidden document h9 could not be classified: malformed'),
+      new Error('server unavailable'),
+    ]) {
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async () => {
+          confirmations++
+          throw err
+        },
+      })
+      const { api, name } = h.addItem('item1', 'item1')
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+      expect(h.controller.retryUnavailable()).toBe(0)
+      await checkpoint()
+      expect(confirmations).toBe(1)
+      expect(h.controller.owes(name)).toBe(true)
+    }
+
+    // (2) Async write rejections (permission-denied or even code: 'unavailable') never auto-retry,
+    // and rejecting an ordinary update twice across an unchanged explicit retry alerts only once.
+    {
+      const h = createHarness()
+      const { raw, api, name } = h.addItem('item1', 'item1', { docId: 'h1', state: { v: 1 } })
+      api.global_store.v = 2
+      await h.fireTimers()
+      await h.rejectWrite(h.writes[0], Object.assign(new Error('permission denied'), { code: 'permission-denied' }))
+      expect(h.view(raw, name).failures).toHaveLength(1)
+      expect(h.controller.retryUnavailable()).toBe(0)
+      await checkpoint()
+      expect(h.writes).toHaveLength(1)
+
+      api.save_global_store()
+      await h.fireTimers()
+      expect(h.writes).toHaveLength(2)
+      await h.rejectWrite(h.writes[1], Object.assign(new Error('permission denied again'), { code: 'permission-denied' }))
+      expect(h.view(raw, name).failures).toHaveLength(1)
+      expect(h.controller.owes(name)).toBe(true)
+    }
+    {
+      const h = createHarness()
+      const { api, name } = h.addItem('item1', 'item1', { docId: 'h1', state: { v: 1 } })
+      api.global_store.v = 2
+      await h.fireTimers()
+      await h.rejectWrite(h.writes[0], Object.assign(new Error('offline'), { code: 'unavailable' }))
+      expect(h.controller.retryUnavailable()).toBe(0)
+      await checkpoint()
+      expect(h.writes).toHaveLength(1)
+      expect(h.controller.owes(name)).toBe(true)
+    }
+
+    // (3) Cancelled secret phrase (both `{ cancelled: true }` and literal message) never auto-retries.
+    for (const err of [
+      Object.assign(new Error('cancelled by user'), { cancelled: true }),
+      new Error('secret phrase cancelled'),
+    ]) {
+      let prompts = 0
+      const h = createHarness({
+        acquireSecret: async () => {
+          prompts++
+          throw err
+        },
+        confirmTarget: confirmRows([]),
+      })
+      const { raw, api, name } = h.addItem('item1', 'item1')
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(prompts).toBe(1)
+      expect(h.view(raw, name).failures).toHaveLength(0)
+      expect(h.controller.retryUnavailable()).toBe(0)
+      await checkpoint()
+      expect(prompts).toBe(1)
+      expect(h.controller.owes(name)).toBe(true)
+    }
+
+    // (4) Key / KDF / encryption failures (including real `code: 'unavailable'` thrown outside confirmation) never auto-retry.
+    for (const err of [
+      new Error('cannot encrypt: v1 keys unavailable (missing)'),
+      Object.assign(new Error('offline during encrypt'), { code: 'unavailable' }),
+    ]) {
+      let encrypts = 0
+      const h = createHarness({
+        confirmTarget: confirmRows([]),
+        encryptState: async () => {
+          encrypts++
+          throw err
+        },
+      })
+      const { api, name } = h.addItem('item1', 'item1')
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(encrypts).toBe(1)
+      expect(h.controller.retryUnavailable()).toBe(0)
+      await checkpoint()
+      expect(encrypts).toBe(1)
+      expect(h.controller.owes(name)).toBe(true)
+    }
+    for (const err of [
+      Object.assign(new Error('kdf unavailable: worker crashed'), { kind: 'unavailable' }),
+      Object.assign(new Error('offline during acquire'), { code: 'unavailable' }),
+    ]) {
+      let acquires = 0
+      const h = createHarness({
+        acquireSecret: async () => {
+          acquires++
+          throw err
+        },
+        confirmTarget: confirmRows([]),
+      })
+      const { api, name } = h.addItem('item1', 'item1')
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(acquires).toBe(1)
+      expect(h.controller.retryUnavailable()).toBe(0)
+      await checkpoint()
+      expect(acquires).toBe(1)
+      expect(h.controller.owes(name)).toBe(true)
+    }
+
+    // (5) Publication fence (`beforeWrite`) throws (including `code: 'unavailable'`) never auto-retry.
+    for (const err of [
+      new Error('v1 writer fence refused'),
+      Object.assign(new Error('offline at fence'), { code: 'unavailable' }),
+    ]) {
+      let fences = 0
+      const h = createHarness({
+        confirmTarget: confirmRows([]),
+        beforeWrite: () => {
+          fences++
+          throw err
+        },
+      })
+      const { api, name } = h.addItem('item1', 'item1')
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(fences).toBe(1)
+      expect(h.controller.retryUnavailable()).toBe(0)
+      await checkpoint()
+      expect(fences).toBe(1)
+      expect(h.controller.owes(name)).toBe(true)
+    }
+
+    // (6) After stop(): neither retryUnavailable nor explicit retry schedules anything.
+    {
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async () => {
+          confirmations++
+          throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+        },
+      })
+      const { api, name } = h.addItem('item1', 'item1')
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+
+      h.controller.stop()
+      expect(h.controller.retryUnavailable()).toBe(0)
+      api.save_global_store()
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+      expect(h.controller.owes(name)).toBe(true)
+    }
+
+    // (7) While readonly: neither retryUnavailable nor explicit retry schedules anything.
+    {
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          return confirmRows([])(n, hooks)
+        },
+      })
+      const { api, name } = h.addItem('item1', 'item1')
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+
+      h.setReadonly(true)
+      expect(h.controller.retryUnavailable()).toBe(0)
+      api.save_global_store()
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+      expect(h.writes).toHaveLength(0)
+      expect(h.controller.owes(name)).toBe(true)
+    }
+  } finally {
+    console.error = realError
+  }
+})
+
+test('failed first confirmation: reconnect snapshot carrying another device create makes automatic retry stand down, then hand retry updates without duplicating', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    // (1) Reconnect delivery installs h_remote first: automatic retry stands down (0 writes, owner untouched),
+    // and explicit hand-retry updates h_remote with merged { mine: 1, theirs: 2 }.
+    {
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          return confirmRows([])(n, hooks)
+        },
+      })
+      const { raw, api, name } = h.addItem('item1', 'item1')
+
+      api.global_store = { mine: 1 }
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+      expect(h.idx.byName.has(name)).toBe(false)
+      expect(h.controller.owes(name)).toBe(true)
+
+      await h.deliverAdded('h_remote', name, { theirs: 2 })
+      expect(h.controller.retryUnavailable()).toBe(1)
+      await checkpoint()
+      expect(h.writes).toHaveLength(0)
+      expect(raw.global_store).toStrictEqual({ mine: 1 })
+      expect(h.controller.owes(name)).toBe(true)
+      expect(h.controller.isSaving(name)).toBe(false)
+      expect(h.controller.retryUnavailable()).toBe(0)
+
+      api.save_global_store()
+      await h.fireTimers()
+      await h.settleOpenWrites()
+
+      expect(h.writes.map(w => ({ op: w.op, id: w.id, item: w.item }))).toStrictEqual([
+        { op: 'update', id: 'h_remote', item: { mine: 1, theirs: 2 } },
+      ])
+      expect(_.omit(h.view(raw, name), 'failures')).toStrictEqual(
+        _.omit(
+          settled({
+            owner: { mine: 1, theirs: 2 },
+            index: { mine: 1, theirs: 2 },
+            payloads: [{ mine: 1, theirs: 2 }],
+            localCallbacks: 1,
+          }),
+          'failures'
+        )
+      )
+    }
+
+    // (2) Reconnect confirmation sees h_srv: stands down changing nothing (0 writes, nothing registered,
+    // owner untouched); explicit hand-retry then confirms (#3) and adopts/updates h_srv without duplicating.
+    {
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          return confirmRows([{ id: 'h_srv', name: n, item: { theirs: 2 } }])(n, hooks)
+        },
+      })
+      const { raw, api, name } = h.addItem('item2', 'item2')
+
+      api.global_store = { mine: 1 }
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+
+      expect(h.controller.retryUnavailable()).toBe(1)
+      await checkpoint()
+      expect(confirmations).toBe(2)
+      expect(h.writes).toHaveLength(0)
+      expect(raw.global_store).toStrictEqual({ mine: 1 })
+      expect(h.idx.byName.has(name)).toBe(false)
+      expect(h.idx.byId.has('h_srv')).toBe(false)
+      expect(h.controller.owes(name)).toBe(true)
+      expect(h.controller.isSaving(name)).toBe(false)
+      expect(h.controller.retryUnavailable()).toBe(0)
+
+      api.save_global_store()
+      await h.fireTimers()
+      await h.settleOpenWrites()
+
+      expect(confirmations).toBe(3)
+      expect(h.writes.map(w => ({ op: w.op, id: w.id, item: w.item }))).toStrictEqual([
+        { op: 'update', id: 'h_srv', item: { mine: 1, theirs: 2 } },
+      ])
+      expect(h.controller.owes(name)).toBe(false)
+      expect(raw.global_store).toStrictEqual({ mine: 1, theirs: 2 })
+    }
+  } finally {
+    console.error = realError
+  }
+})
+
+test('failed first confirmation: a newer edit overtakes an automatic retry and the older retry never writes, alerts, or publishes', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    // (1) Newer edit while automatic retry's confirmation is in flight: late empty resolution writes nothing.
+    {
+      const retryGate = deferred<void>()
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          if (confirmations == 2) await retryGate.promise
+          return confirmRows([])(n, hooks)
+        },
+      })
+      const { raw, api, name } = h.addItem('item1', 'item1')
+
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+
+      expect(h.controller.retryUnavailable()).toBe(1)
+      await checkpoint()
+      expect(confirmations).toBe(2)
+      expect(h.writes).toHaveLength(0)
+
+      // Newer edit supersedes while confirmation #2 is still in flight.
+      api.global_store = { v: 2 }
+      await h.fireTimers()
+
+      retryGate.resolve()
+      await checkpoint()
+      await h.settleOpenWrites()
+
+      expect(confirmations).toBe(3)
+      expect(h.writes.map(w => ({ op: w.op, item: w.item }))).toStrictEqual([{ op: 'create', item: { v: 2 } }])
+      expect(h.view(raw, name).failures).toHaveLength(1)
+      expect(_.omit(h.view(raw, name), 'failures')).toStrictEqual(
+        _.omit(
+          settled({
+            owner: { v: 2 },
+            index: { v: 2 },
+            payloads: [{ v: 2 }],
+            localCallbacks: 2,
+          }),
+          'failures'
+        )
+      )
+    }
+
+    // (2) Newer edit while automatic retry's confirmation is in flight: late rejection neither alerts nor overwrites phase.
+    {
+      const retryGate = deferred<void>()
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          if (confirmations == 2) await retryGate.promise
+          return confirmRows([])(n, hooks)
+        },
+      })
+      const { raw, api, name } = h.addItem('item2', 'item2')
+
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(h.controller.retryUnavailable()).toBe(1)
+      await checkpoint()
+      expect(confirmations).toBe(2)
+
+      api.global_store = { v: 2 }
+      await h.fireTimers()
+
+      retryGate.reject(Object.assign(new Error('late stale rejection'), { code: 'permission-denied' }))
+      await checkpoint()
+      await h.settleOpenWrites()
+
+      expect(confirmations).toBe(3)
+      expect(h.writes.map(w => ({ op: w.op, item: w.item }))).toStrictEqual([{ op: 'create', item: { v: 2 } }])
+      expect(h.view(raw, name).failures).toHaveLength(1)
+      expect(h.controller.owes(name)).toBe(false)
+    }
+
+    // (3) Newer edit while automatic retry is parked behind a pending delivery: confirms and writes only the latest edit.
+    {
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          return confirmRows([])(n, hooks)
+        },
+      })
+      const { raw, api, name } = h.addItem('item3', 'item3')
+
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+
+      const hold = h.openDelivery('unrelated', 'cipher:unrelated')
+      expect(h.controller.retryUnavailable()).toBe(1)
+      await checkpoint()
+      expect(confirmations).toBe(1)
+
+      api.global_store = { v: 2 }
+      await h.fireTimers()
+
+      hold.ready(async () => {})
+      await hold.done
+      await checkpoint()
+      await h.settleOpenWrites()
+
+      expect(confirmations).toBe(2)
+      expect(h.writes.map(w => ({ op: w.op, item: w.item }))).toStrictEqual([{ op: 'create', item: { v: 2 } }])
+      expect(h.view(raw, name).failures).toHaveLength(1)
+      expect(h.controller.owes(name)).toBe(false)
+    }
+  } finally {
+    console.error = realError
+  }
+})
+
+test('failed first confirmation (fault 1): automatic retry stands down beside a remote row changing nothing and preserves a pending local edit in both orders', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    // (1a) Confirmation first, save timer second: automatic retry returns `present` and changes nothing
+    // (no registration, no publication over dirty { v: 3 }); the pending timer then takes the ordinary
+    // first-save path (confirmation #3), adopting h_srv and writing { v: 3, theirs: 2 }.
+    {
+      const confirmGate = deferred<void>()
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          if (confirmations == 2) await confirmGate.promise
+          return confirmRows([{ id: 'h_srv', name: n, item: { theirs: 2 } }])(n, hooks)
+        },
+      })
+      const { raw, api, name } = h.addItem('item1', 'item1')
+
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+
+      expect(h.controller.retryUnavailable()).toBe(1)
+      await checkpoint()
+      expect(confirmations).toBe(2)
+
+      // User edits while confirmation #2 is held; timer has NOT fired yet.
+      api.global_store.v = 3
+
+      // Confirmation resolves BEFORE the save timer fires.
+      confirmGate.resolve()
+      await checkpoint()
+
+      expect(h.writes).toHaveLength(0)
+      expect(raw.global_store).toStrictEqual({ v: 3 })
+      expect(h.idx.byName.has(name)).toBe(false)
+      expect(h.idx.byId.has('h_srv')).toBe(false)
+      expect(h.controller.owes(name)).toBe(true)
+      expect(h.controller.isSaving(name)).toBe(false)
+      expect(h.view(raw, name).failures).toHaveLength(1)
+      expect(h.controller.retryUnavailable()).toBe(0)
+
+      await h.fireTimers()
+      await h.settleOpenWrites()
+
+      expect(confirmations).toBe(3)
+      expect(h.writes.map(w => ({ op: w.op, id: w.id, item: w.item }))).toStrictEqual([
+        { op: 'update', id: 'h_srv', item: { v: 3, theirs: 2 } },
+      ])
+      expect(_.omit(h.view(raw, name), 'failures')).toStrictEqual(
+        _.omit(
+          settled({
+            owner: { v: 3, theirs: 2 },
+            index: { v: 3, theirs: 2 },
+            payloads: [{ v: 3, theirs: 2 }],
+            localCallbacks: 2,
+          }),
+          'failures'
+        )
+      )
+    }
+
+    // (1b) Save timer first, confirmation second: automatic retry returns `present` without disturbing
+    // gen 3's pending_create; gen 3 runs confirmation #3 and writes { v: 3, theirs: 2 }.
+    {
+      const confirmGate = deferred<void>()
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          if (confirmations == 2) await confirmGate.promise
+          return confirmRows([{ id: 'h_srv', name: n, item: { theirs: 2 } }])(n, hooks)
+        },
+      })
+      const { raw, api, name } = h.addItem('item2', 'item2')
+
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(h.controller.retryUnavailable()).toBe(1)
+      await checkpoint()
+
+      api.global_store.v = 3
+      await h.fireTimers()
+
+      confirmGate.resolve()
+      await checkpoint()
+      await h.settleOpenWrites()
+
+      expect(confirmations).toBe(3)
+      expect(h.writes.map(w => ({ op: w.op, id: w.id, item: w.item }))).toStrictEqual([
+        { op: 'update', id: 'h_srv', item: { v: 3, theirs: 2 } },
+      ])
+      expect(_.omit(h.view(raw, name), 'failures')).toStrictEqual(
+        _.omit(
+          settled({
+            owner: { v: 3, theirs: 2 },
+            index: { v: 3, theirs: 2 },
+            payloads: [{ v: 3, theirs: 2 }],
+            localCallbacks: 2,
+          }),
+          'failures'
+        )
+      )
+    }
+
+    // (1c) Remote document delivered BEFORE the automatic retry: retry stands down before the timer fires
+    // without clobbering { v: 3 }; the subsequent timer save updates h_remote with { v: 3 } (matching
+    // released 0b301aa / recorded limit 5 without an extra save-time merge).
+    {
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          return confirmRows([])(n, hooks)
+        },
+      })
+      const { raw, api, name } = h.addItem('item3', 'item3')
+
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      await h.deliverAdded('h_remote', name, { theirs: 2 })
+
+      api.global_store.v = 3
+      expect(h.controller.retryUnavailable()).toBe(1)
+      await checkpoint()
+
+      expect(h.writes).toHaveLength(0)
+      expect(raw.global_store).toStrictEqual({ v: 3 })
+      expect(h.controller.owes(name)).toBe(true)
+      expect(h.controller.isSaving(name)).toBe(false)
+      expect(h.controller.retryUnavailable()).toBe(0)
+
+      await h.fireTimers()
+      await h.settleOpenWrites()
+
+      expect(h.writes.map(w => ({ op: w.op, id: w.id, item: w.item }))).toStrictEqual([
+        { op: 'update', id: 'h_remote', item: { v: 3 } },
+      ])
+      expect(_.omit(h.view(raw, name), 'failures')).toStrictEqual(
+        _.omit(
+          settled({
+            owner: { v: 3 },
+            index: { v: 3 },
+            payloads: [{ v: 3 }],
+            localCallbacks: 2,
+          }),
+          'failures'
+        )
+      )
+    }
+
+    // (1d) Remote document delivered BEFORE retry, timer fired FIRST: preserves { v: 3 } on h_remote.
+    {
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          return confirmRows([])(n, hooks)
+        },
+      })
+      const { raw, api, name } = h.addItem('item4', 'item4')
+
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      await h.deliverAdded('h_remote', name, { theirs: 2 })
+
+      api.global_store.v = 3
+      await h.fireTimers()
+      expect(h.controller.retryUnavailable()).toBe(0)
+      await h.settleOpenWrites()
+
+      expect(h.writes.map(w => ({ op: w.op, id: w.id, item: w.item }))).toStrictEqual([
+        { op: 'update', id: 'h_remote', item: { v: 3 } },
+      ])
+      expect(_.omit(h.view(raw, name), 'failures')).toStrictEqual(
+        _.omit(
+          settled({
+            owner: { v: 3 },
+            index: { v: 3 },
+            payloads: [{ v: 3 }],
+            localCallbacks: 2,
+          }),
+          'failures'
+        )
+      )
+    }
+  } finally {
+    console.error = realError
+  }
+})
+
+test('failed first confirmation (fault 2): fresh create strips removed foreign keys on hand retry and empty scan, while replacement bridge values survive', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    // (2a) Refused update + remote removal + unchanged explicit retry with empty confirmation: no removed bridge keys return.
+    {
+      const h = createHarness({ confirmTarget: confirmRows([]) })
+      const { raw, api, name } = h.addItem('item1', 'item1', {
+        docId: 'h1',
+        state: { v: 1, _agent: { rev: 1 }, _task_chat: { chat: 1 } },
+      })
+
+      api.global_store.v = 2
+      await h.fireTimers()
+      await h.rejectWrite(h.writes[0], Object.assign(new Error('permission denied'), { code: 'permission-denied' }))
+      await h.deliverRemoved('h1', name)
+      expect(raw.global_store).toStrictEqual({ v: 2 })
+
+      api.save_global_store()
+      await h.fireTimers()
+      await h.settleOpenWrites()
+
+      expect(h.writes.map(w => ({ op: w.op, item: w.item }))).toStrictEqual([
+        { op: 'update', item: { v: 2, _agent: { rev: 1 }, _task_chat: { chat: 1 } } },
+        { op: 'create', item: { v: 2 } },
+      ])
+      expect(raw.global_store).toStrictEqual({ v: 2 })
+      expect(h.idx.byName.get(name)?.item).toStrictEqual({ v: 2 })
+      expect(h.controller.owes(name)).toBe(false)
+    }
+
+    // (2b) Writable fixed page: initial update confirmation fails unavailable -> not retried automatically;
+    // explicit retry answered empty on both scans creates only { v: 2 } without removed bridge keys.
+    {
+      let confirmations = 0
+      const h = createHarness({
+        confirmsUpdates: true,
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          return confirmRows([])(n, hooks)
+        },
+      })
+      const { raw, api, name } = h.addItem('item2', 'item2', {
+        docId: 'h1',
+        state: { v: 1, _agent: { rev: 1 }, _task_chat: { chat: 1 } },
+      })
+
+      api.global_store.v = 2
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+      expect(h.controller.retryUnavailable()).toBe(0)
+
+      api.save_global_store()
+      await h.fireTimers()
+      await h.settleOpenWrites()
+
+      expect(h.writes.map(w => ({ op: w.op, item: w.item }))).toStrictEqual([{ op: 'create', item: { v: 2 } }])
+      expect(raw.global_store).toStrictEqual({ v: 2 })
+      expect(h.idx.byName.get(name)?.item).toStrictEqual({ v: 2 })
+      expect(h.controller.owes(name)).toBe(false)
+    }
+
+    // (2c) Replacement row carrying newer bridge values survives adoption on explicit retry.
+    {
+      const h = createHarness({
+        confirmTarget: confirmRows([
+          { id: 'h2', name: 'global_store_item3', item: { v: 1, _agent: { rev: 2 }, _task_chat: { chat: 2 } } },
+        ]),
+      })
+      const { raw, api, name } = h.addItem('item3', 'item3', {
+        docId: 'h1',
+        state: { v: 1, _agent: { rev: 1 }, _task_chat: { chat: 1 } },
+      })
+
+      api.global_store.v = 2
+      await h.fireTimers()
+      await h.rejectWrite(h.writes[0], Object.assign(new Error('permission denied'), { code: 'permission-denied' }))
+      await h.deliverRemoved('h1', name)
+
+      api.save_global_store()
+      await h.fireTimers()
+      await h.settleOpenWrites()
+
+      expect(h.writes.map(w => ({ op: w.op, id: w.id, item: w.item }))).toStrictEqual([
+        { op: 'update', id: 'h1', item: { v: 2, _agent: { rev: 1 }, _task_chat: { chat: 1 } } },
+        { op: 'update', id: 'h2', item: { v: 2, _agent: { rev: 2 }, _task_chat: { chat: 2 } } },
+      ])
+      expect(raw.global_store).toStrictEqual({ v: 2, _agent: { rev: 2 }, _task_chat: { chat: 2 } })
+      expect(h.idx.byName.get(name)?.item).toStrictEqual({ v: 2, _agent: { rev: 2 }, _task_chat: { chat: 2 } })
+      expect(h.controller.owes(name)).toBe(false)
+    }
+  } finally {
+    console.error = realError
+  }
+})
+
+test('fresh create (blocker 4): a first save carrying bridge keys (_agent, _task_chat) strips them before the first callback, create, and owner', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    // (1) Mixed ordinary + bridge keys: stripped before the first local callback, create, and owner.
+    {
+      const seenByCallback: any[] = []
+      const h = createHarness({
+        confirmTarget: confirmRows([]),
+        onStoreChange: ({ remote, api }) => {
+          if (!remote) seenByCallback.push(_.cloneDeep(api._global_store))
+        },
+      })
+      const { raw, api, name } = h.addItem('item1', 'item1')
+
+      api.global_store = { v: 1, _agent: { state: { surfaced: 1 } }, _task_chat: { chat: 1 } }
+      await h.fireTimers()
+      await h.settleOpenWrites()
+
+      expect(seenByCallback).toStrictEqual([{ v: 1 }])
+      expect(h.writes.map(w => ({ op: w.op, item: w.item }))).toStrictEqual([{ op: 'create', item: { v: 1 } }])
+      expect(h.view(raw, name)).toStrictEqual(
+        settled({
+          owner: { v: 1 },
+          index: { v: 1 },
+          payloads: [{ v: 1 }],
+          localCallbacks: 1,
+        })
+      )
+    }
+
+    // (2) Bridge keys only (the page never originates the bridge's keys): first local callback sees `{}` and creates `{}`.
+    {
+      const seenByCallback: any[] = []
+      const h = createHarness({
+        confirmTarget: confirmRows([]),
+        onStoreChange: ({ remote, api }) => {
+          if (!remote) seenByCallback.push(_.cloneDeep(api._global_store))
+        },
+      })
+      const { raw, api, name } = h.addItem('item2', 'item2')
+
+      api.global_store._agent = { state: { surfaced: 1, held: 'owner', reason: 'question' } }
+      api.global_store._task_chat = { chat: 1 }
+      await h.fireTimers()
+      await h.settleOpenWrites()
+
+      expect(seenByCallback).toStrictEqual([{}])
+      expect(h.writes.map(w => ({ op: w.op, item: w.item }))).toStrictEqual([{ op: 'create', item: {} }])
+      expect(h.view(raw, name)).toStrictEqual(
+        settled({
+          owner: {},
+          index: {},
+          payloads: [{}],
+          localCallbacks: 1,
+        })
+      )
+    }
+
+  } finally {
+    console.error = realError
+  }
+})
+
+test('fresh create (blocker 4): frozen owner with bridge key stays at 1 confirmation/alert/callback across 4 getter reads and at 2 after 1 hand retry', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    // Frozen owner carrying a bridge key with every confirmation unavailable: four standalone getter reads
+    // stay at 1 confirmation, 1 alert, 1 callback; after one unchanged hand retry a clean getter stays at 2.
+    {
+      let confirmations = 0
+      const seenByCallback: any[] = []
+      const h = createHarness({
+        confirmTarget: async () => {
+          confirmations++
+          throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+        },
+        onStoreChange: ({ remote, api }) => {
+          if (!remote) seenByCallback.push(_.cloneDeep(api._global_store))
+        },
+      })
+      const { raw, api, name } = h.addItem('item3', 'item3')
+
+      api.global_store = Object.freeze({ v: 1, _agent: { rev: 1 } }) as any
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+
+      for (let i = 0; i < 4; i++) {
+        void api.global_store
+        await h.fireTimers()
+      }
+      expect(confirmations).toBe(1)
+      expect(h.view(raw, name).failures).toHaveLength(1)
+      expect(h.view(raw, name).localCallbacks).toBe(1)
+      expect(seenByCallback).toStrictEqual([{ v: 1 }])
+      expect(raw.global_store).toStrictEqual({ v: 1 })
+
+      api.save_global_store()
+      await h.fireTimers()
+      expect(confirmations).toBe(2)
+      expect(h.view(raw, name).failures).toHaveLength(1)
+      expect(h.view(raw, name).localCallbacks).toBe(1)
+
+      void api.global_store
+      await h.fireTimers()
+      expect(confirmations).toBe(2)
+      expect(h.view(raw, name).failures).toHaveLength(1)
+      expect(h.view(raw, name).localCallbacks).toBe(1)
+    }
+
+  } finally {
+    console.error = realError
+  }
+})
+
+test('fresh create (blocker 4): non-JSON edit after failed first confirmation or holder removal does not restore stripped bridge keys', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    // (4a) Non-JSON edit (`bad = 1n`) after a failed holderless first confirmation does not restore stripped bridge keys.
+    {
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async () => {
+          confirmations++
+          throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+        },
+      })
+      const { raw, api, name } = h.addItem('item4', 'item4')
+
+      api.global_store = { v: 1, _agent: { rev: 1 }, _task_chat: { chat: 1 } }
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+      expect(raw.global_store).toStrictEqual({ v: 1 })
+
+      api.global_store.bad = 1n as any
+      await h.fireTimers()
+      expect(raw.global_store).toStrictEqual({ v: 1 })
+      expect(h.controller.owes(name)).toBe(true)
+    }
+
+    // (4b) Non-JSON edit after a failed update whose live holder was removed also strips foreign keys from rollback.
+    {
+      const h = createHarness({ confirmTarget: confirmRows([]) })
+      const { raw, api, name } = h.addItem('item5', 'item5', {
+        docId: 'h1',
+        state: { v: 1, _agent: { rev: 1 }, _task_chat: { chat: 1 } },
+      })
+
+      api.global_store.v = 2
+      await h.fireTimers()
+      await h.rejectWrite(h.writes[0], Object.assign(new Error('permission denied'), { code: 'permission-denied' }))
+      await h.deliverRemoved('h1', name)
+      expect(raw.global_store).toStrictEqual({ v: 2 })
+
+      api.global_store.bad = 1n as any
+      await h.fireTimers()
+      expect(raw.global_store).toStrictEqual({ v: 2 })
+      expect(h.controller.owes(name)).toBe(true)
+    }
+  } finally {
+    console.error = realError
+  }
+})
+
+test('holder lost after acceptance (frozen owner): clean getter stays at 2 scans and does not overwrite h2', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    let confirmations = 0
+    const h = createHarness({
+      confirmsUpdates: true,
+      confirmTarget: async (n, hooks) => {
+        confirmations++
+        if (confirmations == 1) return confirmRows([])(n, hooks)
+        if (confirmations == 2) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+        return confirmRows([{ id: 'h2', name: n, item: { v: 99, theirs: 3, _agent: { rev: 7 } } }])(n, hooks)
+      },
+    })
+    const { raw, api, name } = h.addItem('item1', 'item1', {
+      docId: 'h1',
+      state: { v: 1, _agent: { rev: 1 } },
+    })
+
+    api.global_store = Object.freeze({ v: 2, _agent: { rev: 1 } }) as any
+    await h.fireTimers()
+    expect(confirmations).toBe(2)
+    expect(h.view(raw, name).failures).toHaveLength(1)
+    expect(h.view(raw, name).localCallbacks).toBe(1)
+    expect(h.writes).toHaveLength(0)
+    expect(h.controller.owes(name)).toBe(true)
+
+    void api.global_store
+    await h.fireTimers()
+    await h.settleOpenWrites()
+
+    expect(confirmations).toBe(2)
+    expect(h.view(raw, name).failures).toHaveLength(1)
+    expect(h.view(raw, name).localCallbacks).toBe(1)
+    expect(h.writes).toHaveLength(0)
+    expect(h.controller.owes(name)).toBe(true)
+    expect(raw.global_store).toStrictEqual({ v: 2 })
+  } finally {
+    console.error = realError
+  }
+})
+
+test('holder lost after acceptance (sealed owner): clean getter stays at 2 scans and does not overwrite h2', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    let confirmations = 0
+    const h = createHarness({
+      confirmsUpdates: true,
+      confirmTarget: async (n, hooks) => {
+        confirmations++
+        if (confirmations == 1) return confirmRows([])(n, hooks)
+        if (confirmations == 2) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+        return confirmRows([{ id: 'h2', name: n, item: { v: 99, theirs: 3, _agent: { rev: 7 } } }])(n, hooks)
+      },
+    })
+    const { raw, api, name } = h.addItem('item1', 'item1', {
+      docId: 'h1',
+      state: { v: 1, _agent: { rev: 1 } },
+    })
+
+    api.global_store = Object.seal({ v: 2, _agent: { rev: 1 } }) as any
+    await h.fireTimers()
+    expect(confirmations).toBe(2)
+    expect(h.view(raw, name).failures).toHaveLength(1)
+    expect(h.view(raw, name).localCallbacks).toBe(1)
+    expect(h.writes).toHaveLength(0)
+    expect(h.controller.owes(name)).toBe(true)
+
+    void api.global_store
+    await h.fireTimers()
+    await h.settleOpenWrites()
+
+    expect(confirmations).toBe(2)
+    expect(h.view(raw, name).failures).toHaveLength(1)
+    expect(h.view(raw, name).localCallbacks).toBe(1)
+    expect(h.writes).toHaveLength(0)
+    expect(h.controller.owes(name)).toBe(true)
+    expect(raw.global_store).toStrictEqual({ v: 2 })
+  } finally {
+    console.error = realError
+  }
+})
+
+test('holder lost after acceptance (frozen owner + auto-retry stand-down): clean getter stays quiet and does not overwrite h2', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    let confirmations = 0
+    const h = createHarness({
+      confirmsUpdates: true,
+      confirmTarget: async (n, hooks) => {
+        confirmations++
+        if (confirmations == 1) return confirmRows([])(n, hooks)
+        if (confirmations == 2) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+        return confirmRows([{ id: 'h2', name: n, item: { v: 99, theirs: 3, _agent: { rev: 7 } } }])(n, hooks)
+      },
+    })
+    const { raw, api, name } = h.addItem('item1', 'item1', {
+      docId: 'h1',
+      state: { v: 1, _agent: { rev: 1 } },
+    })
+
+    api.global_store = Object.freeze({ v: 2, _agent: { rev: 1 } }) as any
+    await h.fireTimers()
+    expect(confirmations).toBe(2)
+    expect(h.writes).toHaveLength(0)
+
+    // Intervening automatic retry sees h2 and stands down without writing or registering.
+    expect(h.controller.retryUnavailable()).toBe(1)
+    await checkpoint()
+    expect(confirmations).toBe(3)
+    expect(h.writes).toHaveLength(0)
+    expect(h.idx.byName.has(name)).toBe(false)
+    expect(h.controller.owes(name)).toBe(true)
+    expect(h.controller.retryUnavailable()).toBe(0)
+
+    void api.global_store
+    await h.fireTimers()
+    await h.settleOpenWrites()
+
+    expect(confirmations).toBe(3)
+    expect(h.view(raw, name).failures).toHaveLength(1)
+    expect(h.view(raw, name).localCallbacks).toBe(1)
+    expect(h.writes).toHaveLength(0)
+    expect(h.controller.owes(name)).toBe(true)
+    expect(raw.global_store).toStrictEqual({ v: 2 })
+  } finally {
+    console.error = realError
+  }
+})
+
+test('holder lost after acceptance (mutable owner): clean getter stays at 2 scans and does not overwrite h2', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    let confirmations = 0
+    const h = createHarness({
+      confirmsUpdates: true,
+      confirmTarget: async (n, hooks) => {
+        confirmations++
+        if (confirmations == 1) return confirmRows([])(n, hooks)
+        if (confirmations == 2) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+        return confirmRows([{ id: 'h2', name: n, item: { v: 99, theirs: 3, _agent: { rev: 7 } } }])(n, hooks)
+      },
+    })
+    const { raw, api, name } = h.addItem('item1', 'item1', {
+      docId: 'h1',
+      state: { v: 1, _agent: { rev: 1 } },
+    })
+
+    api.global_store = { v: 2, _agent: { rev: 1 } }
+    await h.fireTimers()
+    expect(confirmations).toBe(2)
+    expect(h.view(raw, name).failures).toHaveLength(1)
+    expect(h.view(raw, name).localCallbacks).toBe(1)
+    expect(h.writes).toHaveLength(0)
+    expect(h.controller.owes(name)).toBe(true)
+
+    void api.global_store
+    await h.fireTimers()
+    await h.settleOpenWrites()
+
+    expect(confirmations).toBe(2)
+    expect(h.view(raw, name).failures).toHaveLength(1)
+    expect(h.view(raw, name).localCallbacks).toBe(1)
+    expect(h.writes).toHaveLength(0)
+    expect(h.controller.owes(name)).toBe(true)
+    expect(raw.global_store).toStrictEqual({ v: 2 })
+  } finally {
+    console.error = realError
+  }
+})
+
+test('holder lost after acceptance (pending frozen edit): frozen v=3 assigned while scan 1 is outstanding survives and saves', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    const scan1Gate = deferred<void>()
+    let confirmations = 0
+    const h = createHarness({
+      confirmsUpdates: true,
+      confirmTarget: async (n, hooks) => {
+        confirmations++
+        if (confirmations == 1) {
+          await scan1Gate.promise
+          return confirmRows([])(n, hooks)
+        }
+        if (confirmations == 2) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+        return confirmRows([])(n, hooks)
+      },
+    })
+    const { raw, api, name } = h.addItem('item1', 'item1', {
+      docId: 'h1',
+      state: { v: 1, _agent: { rev: 1 } },
+    })
+
+    api.global_store = Object.freeze({ v: 2, _agent: { rev: 1 } }) as any
+    await h.fireTimers()
+    expect(confirmations).toBe(1)
+
+    // Assign a newer frozen edit while scan 1 is still outstanding (timer pending).
+    api.global_store = Object.freeze({ v: 3, _agent: { rev: 1 } }) as any
+
+    // Release scan 1 (empty) -> requeue runs fresh create for v=2, strips _agent via applyForeignOverlay
+    // fallback (preserving v=3 on current owner), and scan 2 fails unavailable.
+    scan1Gate.resolve()
+    await checkpoint()
+    expect(confirmations).toBe(2)
+    expect(h.writes).toHaveLength(0)
+    expect(raw.global_store).toStrictEqual({ v: 3 })
+
+    // Now the pending timer for v=3 fires and saves { v: 3 } cleanly.
+    await h.fireTimers()
+    await h.settleOpenWrites()
+
+    expect(confirmations).toBe(3)
+    expect(h.writes.map(w => ({ op: w.op, item: w.item }))).toStrictEqual([{ op: 'create', item: { v: 3 } }])
+    expect(_.omit(h.view(raw, name), 'failures')).toStrictEqual(
+      _.omit(
+        settled({
+          owner: { v: 3 },
+          index: { v: 3 },
+          payloads: [{ v: 3 }],
+          localCallbacks: 2,
+        }),
+        'failures'
+      )
+    )
+  } finally {
+    console.error = realError
+  }
+})
+
+test('failed save over live holder (blocker 1): removed list entry stays deleted without save-time merge', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    // (1) Removed list entry: push 2, fail build once (cancelled secret), pop 2, settle -> sole write and owner hold [1].
+    {
+      let acquires = 0
+      const h = createHarness({
+        acquireSecret: async () => {
+          acquires++
+          if (acquires == 1) throw new Error('secret phrase cancelled')
+        },
+      })
+      const { raw, api, name } = h.addItem('item1', 'item1', { docId: 'h1', state: { l: [1] } })
+
+      api.global_store.l.push(2)
+      await h.fireTimers()
+      expect(h.writes).toHaveLength(0)
+      expect(h.controller.owes(name)).toBe(true)
+
+      api.global_store.l.pop()
+      await h.fireTimers()
+      await h.settleOpenWrites()
+
+      expect(h.writes.map(w => ({ op: w.op, id: w.id, item: w.item }))).toStrictEqual([
+        { op: 'update', id: 'h1', item: { l: [1] } },
+      ])
+      expect(h.view(raw, name)).toStrictEqual(
+        settled({
+          owner: { l: [1] },
+          index: { l: [1] },
+          payloads: [{ l: [1] }],
+          localCallbacks: 2,
+        })
+      )
+    }
+
+  } finally {
+    console.error = realError
+  }
+})
+
+test('failed save over live holder (blocker 1): callback edit after failed update and remote delivery finishes at 4', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    // Callback edit: reject v=1, deliver { v: 0, theirs: 2 }, save v=3 whose onStoreChange sets v=4 -> finishes at 4.
+    {
+      const h = createHarness({
+        onStoreChange: ({ remote, api }) => {
+          if (!remote && api.global_store.v === 3) api.global_store.v = 4
+        },
+      })
+      const { raw, api, name } = h.addItem('item2', 'item2', { docId: 'h', state: { v: 0 } })
+
+      api.global_store.v = 1
+      await h.fireTimers()
+      await h.rejectWrite(h.writes[0], Object.assign(new Error('permission denied'), { code: 'permission-denied' }))
+
+      await h.deliverModified('h', name, { v: 0, theirs: 2 })
+
+      api.global_store.v = 3
+      await h.fireTimers()
+      await h.fireTimers()
+      await h.settleOpenWrites()
+
+      expect(raw.global_store.v).toBe(4)
+      expect(h.writes[h.writes.length - 1].item.v).toBe(4)
+      expect(h.controller.owes(name)).toBe(false)
+    }
+  } finally {
+    console.error = realError
+  }
+})
+
+test('failed create confirmation (blocker 2): automatic retry stands down beside a quarantined same-name row without creating a duplicate, while unrelated names create', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    // (1) Quarantined same-name `Z` with real eligibility: zero writes, still owed, no further automatic try, Z stays quarantined and unregistered.
+    {
+      let confirmations = 0
+      let h!: ReturnType<typeof createHarness>
+      h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          return confirmRows([{ id: 'Z', name: n, item: { v: 0 }, eligible: !isQuarantined(h.idx, 'Z') }])(n, hooks)
+        },
+      })
+      const { api, name } = h.addItem('item1', 'item1', { docId: 'A', state: { v: 0 } })
+
+      await h.deliverAdded('Z', name, { v: 0 })
+      repairNameIndex(h.idx)
+      quarantineNonCanonical(h.idx, classifyInvalidHidden(h.idx, () => true))
+      expect(isQuarantined(h.idx, 'Z')).toBe(true)
+
+      await h.deliverRemoved('A', name)
+      expect(h.idx.byName.has(name)).toBe(false)
+
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+      expect(h.writes).toHaveLength(0)
+
+      expect(h.controller.retryUnavailable()).toBe(1)
+      await checkpoint()
+
+      expect(confirmations).toBe(2)
+      expect(h.writes).toHaveLength(0)
+      expect(h.controller.owes(name)).toBe(true)
+      expect(h.controller.isSaving(name)).toBe(false)
+      expect(h.controller.retryUnavailable()).toBe(0)
+      expect(isQuarantined(h.idx, 'Z')).toBe(true)
+      expect(h.idx.byId.has('Z')).toBe(false)
+      expect(h.idx.byName.has(name)).toBe(false)
+    }
+
+    // (2) Unrelated-name control: answer carrying only an unrelated hidden name still creates this store.
+    {
+      let confirmations = 0
+      const h = createHarness({
+        confirmTarget: async (n, hooks) => {
+          confirmations++
+          if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+          return confirmRows([{ id: 'U', name: 'global_store_unrelated', item: { other: 1 }, eligible: true }])(n, hooks)
+        },
+      })
+      const { raw, api, name } = h.addItem('item2', 'item2')
+
+      api.global_store = { v: 1 }
+      await h.fireTimers()
+      expect(confirmations).toBe(1)
+
+      expect(h.controller.retryUnavailable()).toBe(1)
+      await checkpoint()
+      await h.settleOpenWrites()
+
+      expect(confirmations).toBe(2)
+      expect(h.writes.map(w => ({ op: w.op, item: w.item }))).toStrictEqual([{ op: 'create', item: { v: 1 } }])
+      expect(raw.global_store).toStrictEqual({ v: 1 })
+      expect(h.controller.owes(name)).toBe(false)
+    }
+  } finally {
+    console.error = realError
+  }
+})
+
+test('failed create confirmation (blocker 3): automatic create claims byName before finalizeCreate so a smaller renamed alias cannot shadow the new document', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    let confirmations = 0
+    const h = createHarness({
+      confirmTarget: async (n, hooks) => {
+        confirmations++
+        if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+        return confirmRows([])(n, hooks)
+      },
+    })
+    const { raw, api, name } = h.addItem('item1', 'item1')
+
+    api.global_store = { v: 1 }
+    await h.fireTimers()
+    expect(confirmations).toBe(1)
+
+    // Deliver smaller-ID `A` under `name`, then rename `A` away so `byName` keeps the stale `A` alias.
+    await h.deliverAdded('A', name, { v: 80 })
+    await h.deliverModified('A', 'global_store_other', { v: 80 })
+    expect(h.idx.byName.get(name)?.id).toBe('A')
+
+    expect(h.controller.retryUnavailable()).toBe(1)
+    await checkpoint()
+
+    // Immediately at issue: both `byId` and `byName` must point to the newly created `doc1`, not stale `A`.
+    expect(h.writes).toHaveLength(1)
+    expect(h.writes[0].op).toBe('create')
+    const createdId = h.writes[0].id
+    expect(h.idx.byId.get(createdId)?.item).toStrictEqual({ v: 1 })
+    expect(h.idx.byName.get(name)?.id).toBe(createdId)
+    expect(h.idx.byName.get(name)?.item).toStrictEqual({ v: 1 })
+
+    // Pending local edit v=3 across exact echo + ack while an unrelated delivery holds authority cleanup.
+    const hold = h.openDelivery('unrelated', 'cipher:unrelated')
+    api.global_store.v = 3
+    await h.deliverEcho(h.writes[0])
+    await h.ackWrite(h.writes[0])
+
+    hold.ready(async () => {})
+    await hold.done
+    repairNameIndex(h.idx)
+    await h.fireTimers()
+    await h.settleOpenWrites()
+
+    expect(raw.global_store).toStrictEqual({ v: 3 })
+    expect(h.idx.byName.get(name)?.item).toStrictEqual({ v: 3 })
+    expect(h.writes[h.writes.length - 1].item).toStrictEqual({ v: 3 })
+    expect(h.controller.owes(name)).toBe(false)
+  } finally {
+    console.error = realError
+  }
+})
+
+test('failed first confirmation (fault 3): focus automatic retry stands down beside another device index on both arrival paths without writing or registering', async () => {
+  const realError = console.error
+  console.error = () => {}
+  try {
+    for (const remoteIndex of [20, 99]) {
+      // (3a) Another device's focus index delivered before retry -> automatic retry stands down with zero writes.
+      {
+        let confirmations = 0
+        const h = createHarness({
+          confirmTarget: async (n, hooks) => {
+            confirmations++
+            if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+            return confirmRows([])(n, hooks)
+          },
+        })
+        expect(h.controller.save('focus', { index: 42 })).toBe(true)
+        await checkpoint()
+        expect(confirmations).toBe(1)
+
+        await h.deliverAdded('h_focus', 'focus', { index: remoteIndex })
+        expect(h.controller.retryUnavailable()).toBe(1)
+        await checkpoint()
+
+        expect(h.writes).toHaveLength(0)
+        expect(h.idx.byName.get('focus')?.item).toStrictEqual({ index: remoteIndex })
+        expect(h.controller.owes('focus')).toBe(true)
+        expect(h.controller.isSaving('focus')).toBe(false)
+        expect(h.controller.retryUnavailable()).toBe(0)
+      }
+
+      // (3b) Another device's focus index first seen in retry's confirmation -> stands down with zero writes and nothing registered.
+      {
+        let confirmations = 0
+        const h = createHarness({
+          confirmTarget: async (n, hooks) => {
+            confirmations++
+            if (confirmations == 1) throw Object.assign(new Error('client offline'), { code: 'unavailable' })
+            return confirmRows([{ id: 'h_focus', name: n, item: { index: remoteIndex } }])(n, hooks)
+          },
+        })
+        expect(h.controller.save('focus', { index: 42 })).toBe(true)
+        await checkpoint()
+        expect(confirmations).toBe(1)
+
+        expect(h.controller.retryUnavailable()).toBe(1)
+        await checkpoint()
+
+        expect(confirmations).toBe(2)
+        expect(h.writes).toHaveLength(0)
+        expect(h.idx.byName.has('focus')).toBe(false)
+        expect(h.idx.byId.has('h_focus')).toBe(false)
+        expect(h.controller.owes('focus')).toBe(true)
+        expect(h.controller.isSaving('focus')).toBe(false)
+        expect(h.controller.retryUnavailable()).toBe(0)
+      }
     }
   } finally {
     console.error = realError
