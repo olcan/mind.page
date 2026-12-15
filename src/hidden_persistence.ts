@@ -1228,6 +1228,11 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
       return owed.has(name)
     },
 
+    // true when ANY hidden name still owes the server a local change, in any phase
+    owesAny() {
+      return owed.size > 0
+    },
+
     // whether this NAME has a change being built or waiting to be built. DERIVED from the state
     // that already owns the answer rather than tracked separately: a parallel set diverged three
     // ways (a healed block never re-added the name, a re-block shared the report-once early

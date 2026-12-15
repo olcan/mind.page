@@ -1,4 +1,5 @@
-import { expect, test, type Page } from '@playwright/test'
+import http from 'http'
+import { expect, test, type Page, type Route } from '@playwright/test'
 import { focusMindbox, mindbox } from './editor_helpers.js'
 import { ALICE, firestore, laneProjectId, loadAdmin, loadAnonymous, loadUser, secretFor, waitForApp } from './helpers.js'
 import { savedId } from './editor_helpers.js'
@@ -943,5 +944,1049 @@ test('a write of 256 KB into an item is not asked about; one of 512 KB asks firs
   ).toEqual([false, true])
   expect(asked.slice(1), "the block's own question, at the old line").toEqual([`confirm: Write 262144 bytes (type '_output') into ${BIG}?`])
   await deleteSettled(page, BIG)
+})
+
+// THE WAKE NUDGE (2026-12-14, see src/page_lifecycle.ts and nudgeWake in index.svelte):
+// after a hide of at least 20 s while online and signed in, the page reads its own instance record
+// from the server (`getDocFromServer`) and, if still unsettled after 3 s, restarts Firestore's
+// streams via a synthetic window `online` event (BrowserConnectivityMonitor -> restartNetwork,
+// guarded against our own onOnline). Never reloads, never prompts, never shows UI.
+
+async function writeAliceItem(id: string, text: string) {
+  const { encryptWithSecret } = await import('../../src/crypto.js')
+  const time = Date.now()
+  const cipher = await encryptWithSecret(JSON.stringify({ time, attr: null, text }), secretFor(ALICE, PHRASE))
+  await firestore().collection('items').doc(id).set({ user: ALICE.uid, time, text: null, attr: null, cipher })
+}
+
+function completeFramesEnd(text: string): number {
+  let pos = 0
+  while (pos < text.length) {
+    const nl = text.indexOf('\n', pos)
+    if (nl === -1) break
+    const len = Number(text.slice(pos, nl))
+    if (!Number.isFinite(len) || len < 0 || nl + 1 + len > text.length) break
+    pos = nl + 1 + len
+  }
+  return pos
+}
+
+function parseWebChannelPayloads(postData: string | null): Record<string, any>[] {
+  if (!postData) return []
+  const out: Record<string, any>[] = []
+  for (const [k, v] of new URLSearchParams(postData)) {
+    if (!k.endsWith('___data__')) continue
+    try {
+      out.push(JSON.parse(v))
+    } catch {}
+  }
+  return out
+}
+
+// Holds a loaded Listen WebChannel's open backchannel GET without bytes and blocks every later
+// request of that channel (same SID), with no `offline` or `online` event, while letting any new
+// channel (handshake without SID or a fresh SID) through once `release()` is called
+async function installSilentCut(page: Page) {
+  const pattern = /Firestore\/Listen\/channel/
+  let currentSid: string | null = null
+  let deadSid: string | null = null
+  let armed = false
+  let failing = false
+  let released = false
+  let stopped = false
+  let handshakes = 0
+  let failedHandshakes = 0
+  let targetFails = 0
+  let resolveFails: (() => void) | null = null
+  let heldGetReady = false
+  let resolveHeldGet = () => {}
+  const heldGetPromise = new Promise<void>(r => (resolveHeldGet = r))
+  const heldDeadRoutes: Route[] = []
+  const heldNewRoutes: Route[] = []
+
+  type ActiveGet = {
+    sid: string
+    route: Route
+    reqOut: http.ClientRequest
+    hasData: () => boolean
+    flushNow: () => void
+    detachToHold: () => void
+    failNow: () => void
+  }
+  let activeGet: ActiveGet | null = null
+
+  const markHeldGet = () => {
+    if (!heldGetReady) {
+      heldGetReady = true
+      resolveHeldGet()
+    }
+  }
+
+  await page.route(pattern, async route => {
+    if (stopped) return route.abort().catch(() => {})
+    const req = route.request()
+    const url = req.url()
+    const params = new URL(url).searchParams
+    const sid = params.get('SID')
+
+    if (req.method() === 'POST') {
+      if (!sid) handshakes++
+      if (failing) {
+        if (!sid) {
+          failedHandshakes++
+          if (targetFails > 0 && failedHandshakes >= targetFails && resolveFails) {
+            const r = resolveFails
+            resolveFails = null
+            r()
+          }
+        }
+        const origin = req.headers()['origin'] || new URL(page.url()).origin
+        return route
+          .fulfill({ status: 503, headers: { 'access-control-allow-origin': origin, 'access-control-allow-credentials': 'true' }, body: '' })
+          .catch(() => {})
+      }
+      if (armed && sid && sid === deadSid) {
+        heldDeadRoutes.push(route)
+        return
+      }
+      if (armed && !released) {
+        heldNewRoutes.push(route)
+        return
+      }
+      return route.continue().catch(() => {})
+    }
+
+    if (failing) {
+      const origin = req.headers()['origin'] || new URL(page.url()).origin
+      const nextAid = Number(params.get('AID') || 0) + 1
+      const frame = JSON.stringify([[nextAid, ['stop']]])
+      return route
+        .fulfill({
+          status: 200,
+          headers: { 'content-type': 'text/plain; charset=utf-8', 'access-control-allow-origin': origin, 'access-control-allow-credentials': 'true' },
+          body: `${frame.length}\n${frame}`,
+        })
+        .catch(() => {})
+    }
+    if (armed && sid === deadSid) {
+      heldDeadRoutes.push(route)
+      markHeldGet()
+      return
+    }
+    if (armed && released) return route.continue().catch(() => {})
+    if (armed && !released) {
+      heldNewRoutes.push(route)
+      return
+    }
+
+    if (sid) currentSid = sid
+    const reqHeaders: Record<string, string> = {}
+    for (const [k, v] of Object.entries(req.headers())) {
+      if (k.toLowerCase() !== 'accept-encoding') reqHeaders[k] = v
+    }
+    let textSoFar = ''
+    let resStatus = 200
+    let resHeaders: Record<string, string> = {}
+    let finished = false
+    let flushTimer: ReturnType<typeof setTimeout> | undefined
+
+    const fulfillFrames = () => {
+      if (finished) return
+      const end = completeFramesEnd(textSoFar)
+      if (end <= 0) return
+      finished = true
+      clearTimeout(flushTimer)
+      if (activeGet?.route === route) activeGet = null
+      reqOut.destroy()
+      void route.fulfill({ status: resStatus, headers: resHeaders, body: Buffer.from(textSoFar.slice(0, end), 'utf8') }).catch(() => {})
+    }
+
+    const reqOut = http.get(url, { headers: reqHeaders }, res => {
+      resStatus = res.statusCode ?? 200
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (!v || k.toLowerCase() === 'transfer-encoding' || k.toLowerCase() === 'content-length') continue
+        resHeaders[k] = Array.isArray(v) ? v.join(', ') : v
+      }
+      res.setEncoding('utf8')
+      res.on('data', (chunk: string) => {
+        if (finished) return
+        textSoFar += chunk
+        if (completeFramesEnd(textSoFar) > 0 && !flushTimer) flushTimer = setTimeout(fulfillFrames, 15)
+      })
+      res.on('end', () => {
+        if (finished) return
+        finished = true
+        clearTimeout(flushTimer)
+        if (activeGet?.route === route) activeGet = null
+        void route.fulfill({ status: resStatus, headers: resHeaders, body: Buffer.from(textSoFar, 'utf8') }).catch(() => {})
+      })
+      res.on('error', () => {
+        if (finished) return
+        finished = true
+        clearTimeout(flushTimer)
+        if (activeGet?.route === route) activeGet = null
+        void route.abort().catch(() => {})
+      })
+    })
+    reqOut.on('error', () => {
+      if (finished) return
+      finished = true
+      clearTimeout(flushTimer)
+      if (activeGet?.route === route) activeGet = null
+      void route.abort().catch(() => {})
+    })
+
+    const entry: ActiveGet = {
+      sid: sid ?? '',
+      route,
+      reqOut,
+      hasData: () => textSoFar.length > 0,
+      flushNow: () => (completeFramesEnd(textSoFar) > 0 ? fulfillFrames() : entry.detachToHold()),
+      detachToHold: () => {
+        if (finished) return
+        finished = true
+        clearTimeout(flushTimer)
+        if (activeGet?.route === route) activeGet = null
+        reqOut.destroy()
+        heldDeadRoutes.push(route)
+        markHeldGet()
+      },
+      failNow: () => {
+        if (finished) return
+        finished = true
+        clearTimeout(flushTimer)
+        if (activeGet?.route === route) activeGet = null
+        reqOut.destroy()
+        const origin = req.headers()['origin'] || new URL(page.url()).origin
+        const nextAid = Number(params.get('AID') || 0) + 1
+        const frame = JSON.stringify([[nextAid, ['stop']]])
+        void route
+          .fulfill({
+            status: 200,
+            headers: { 'content-type': 'text/plain; charset=utf-8', 'access-control-allow-origin': origin, 'access-control-allow-credentials': 'true' },
+            body: `${frame.length}\n${frame}`,
+          })
+          .catch(() => {})
+      },
+    }
+    activeGet = entry
+  })
+
+  return {
+    async arm() {
+      armed = true
+      deadSid = currentSid
+      if (activeGet && activeGet.sid === deadSid) {
+        if (activeGet.hasData()) activeGet.flushNow()
+        else activeGet.detachToHold()
+      }
+      await Promise.race([
+        heldGetPromise,
+        new Promise<void>((_, reject) => setTimeout(() => reject(new Error('timed out waiting for open Listen GET')), 10_000)),
+      ])
+    },
+    async failToOffline(fails: number) {
+      armed = true
+      failing = true
+      failedHandshakes = 0
+      targetFails = fails
+      const done = new Promise<void>(r => (resolveFails = r))
+      if (activeGet) activeGet.failNow()
+      await Promise.race([
+        done,
+        new Promise<void>((_, reject) => setTimeout(() => reject(new Error(`timed out waiting for ${fails} failed handshakes`)), 60_000)),
+      ])
+    },
+    release() {
+      failing = false
+      released = true
+      for (const r of heldNewRoutes.splice(0)) void r.continue().catch(() => {})
+    },
+    stats: () => ({ deadSid, handshakes }),
+    async stop() {
+      stopped = true
+      if (activeGet) {
+        const g = activeGet
+        activeGet = null
+        g.reqOut.destroy()
+        await g.route.abort().catch(() => {})
+      }
+      for (const r of [...heldDeadRoutes.splice(0), ...heldNewRoutes.splice(0)]) await r.abort().catch(() => {})
+      await page.unroute(pattern).catch(() => {})
+    },
+  }
+}
+
+// Smallest emulation under which `navigator.platform === 'iPhone' && navigator.standalone === true` holds without changing UA
+const asPhoneApp = (page: Page) =>
+  page.addInitScript(() => {
+    Object.defineProperty(navigator, 'platform', { get: () => 'iPhone', configurable: true })
+    Object.defineProperty(navigator, 'standalone', { get: () => true, configurable: true })
+  })
+
+test('wake nudge: a silent cut after a 3-minute hide stalls with the switch on and recovers via restart without reloading', async ({
+  page,
+}) => {
+  await asPhoneApp(page)
+  const sentinelId = `e2e_wake_cut_${Date.now()}`
+  const label = `#${sentinelId}`
+  const initial = `${label}\ninitial`
+  const updated = `${label}\nupdated_after_wake`
+  await writeAliceItem(sentinelId, initial)
+  const cut = await installSilentCut(page)
+  const pageErrors: string[] = []
+  const debugLogs: string[] = []
+  page.on('pageerror', e => pageErrors.push(e.message))
+  page.on('console', msg => {
+    if (msg.type() === 'debug') debugLogs.push(msg.text())
+  })
+  try {
+    await loadReturning(page)
+    await instanceRecorded(page)
+    await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', label), { timeout: 15_000 }).toBe(initial)
+    const before = await page.evaluate(() => window._init_time)
+    await cut.arm()
+    await writeAliceItem(sentinelId, updated)
+    cut.release()
+
+    // 1. With the switch on (the released path): still no fresh data 6 seconds after return
+    const handshakesAtCut = cut.stats().handshakes
+    await page.evaluate(() => {
+      window._wake_nudge_off = true
+    })
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    await page.waitForTimeout(6_000)
+    expect(await page.evaluate(l => window._item(l, true)?.text ?? '', label), 'still stale 6 s after return with switch on').toBe(initial)
+    expect(await page.evaluate(() => window._wake_nudge ?? null), 'switch disables the nudge').toBeNull()
+    expect(cut.stats().handshakes, 'no restart while switch is on').toBe(handshakesAtCut)
+
+    // 2. With the nudge and restart enabled: sentinel arrives within 8 seconds, outcome is
+    // restart, no reload; window._server_current stays true AT the moment of the restart and after it
+    await page.evaluate(() => {
+      window._wake_nudge_off = false
+      window._wake_nudge_restart = true
+      ;(window as any).__e2e_current_at_restart = []
+      window.addEventListener('online', () => (window as any).__e2e_current_at_restart.push(window._server_current))
+    })
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', label), { timeout: 8_000 }).toBe(updated)
+    const nudge = await page.evaluate(() => window._wake_nudge)
+    expect(nudge?.outcome, 'nudge restarted the streams').toBe('restart')
+    expect(nudge?.hidden_ms).toBeGreaterThanOrEqual(180_000)
+    expect(nudge?.ms).toBeGreaterThanOrEqual(2_500)
+    expect(await page.evaluate(() => (window as any).__e2e_current_at_restart), 'server-current at restart dispatch').toEqual([true])
+    expect(cut.stats().handshakes, 'one new Listen handshake after restart').toBe(handshakesAtCut + 1)
+    expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
+    expect(await page.evaluate(() => window._server_current), 'still server-current after restart').toBe(true)
+
+    // Both log lines appear in exact order (no duplicates or reversal) in console.debug and in the app console
+    const restartRe = /^wake: away 3m; no answer in \d+\.\d s; restart requested$/
+    const followupRe = /^wake: the read after the restart completed in \d+\.\d s$/
+    const wakeLines = () => debugLogs.filter(l => l.startsWith('wake: '))
+    await expect.poll(() => wakeLines().length, { timeout: 10_000 }).toBe(2)
+    const [firstLine, secondLine] = wakeLines()
+    expect(firstLine, 'first wake log line').toMatch(restartRe)
+    expect(secondLine, 'second follow-up wake log line').toMatch(followupRe)
+    await page.locator('.header .status .console-summary').click()
+    const consoleWakeEls = page.locator('.header .status .console .console-debug', { hasText: /^wake: / })
+    await expect(consoleWakeEls, 'exactly two wake lines in app console').toHaveCount(2)
+    await expect(consoleWakeEls.nth(0), 'first wake line visible in app console').toBeVisible()
+    await expect(consoleWakeEls.nth(0), 'first wake line text matches').toHaveText(firstLine)
+    await expect(consoleWakeEls.nth(1), 'follow-up wake line visible in app console').toBeVisible()
+    await expect(consoleWakeEls.nth(1), 'follow-up wake line text matches').toHaveText(secondLine)
+    expect(pageErrors, 'no pageerror').toEqual([])
+  } finally {
+    await cut.stop()
+    await firestore().collection('items').doc(sentinelId).delete().catch(() => {})
+  }
+})
+
+test('wake nudge: a healthy channel after a 3-minute hide settles ok with no stream restart', async ({ page }) => {
+  let handshakes = 0
+  page.on('request', req => {
+    if (req.method() === 'POST' && /Firestore\/Listen\/channel/.test(req.url()) && !new URL(req.url()).searchParams.get('SID')) {
+      handshakes++
+    }
+  })
+  await loadReturning(page)
+  await instanceRecorded(page)
+  const before = await page.evaluate(() => window._init_time)
+  const handshakesBefore = handshakes
+  await setVisibility(page, 'hidden')
+  await setVisibility(page, 'visible', 180_000)
+  await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 5_000 }).toBe('ok')
+  const nudge = await page.evaluate(() => window._wake_nudge!)
+  expect(nudge.hidden_ms).toBeGreaterThanOrEqual(180_000)
+  expect(nudge.ms).toBeLessThan(3_000)
+  await page.waitForTimeout(300)
+  expect(handshakes, 'no new Listen channel handshake on a healthy stream').toBe(handshakesBefore)
+  expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
+})
+
+test('wake nudge: a 30-minute hide with a slow channel leaves the probe alone and issues one read at the caller', async ({
+  page,
+}) => {
+  await asPhoneApp(page)
+  // spy on firebase.firestore.getDocFromServer BEFORE index.svelte destructures it so we count
+  // actual caller invocations (not SDK-coalesced wire targets)
+  await page.addInitScript(() => {
+    ;(window as any).__e2e_server_reads = []
+    let fb: any
+    Object.defineProperty(window, 'firebase', {
+      configurable: true,
+      get: () => fb,
+      set(v) {
+        fb = v
+        let fs: any
+        Object.defineProperty(fb, 'firestore', {
+          configurable: true,
+          get: () => fs,
+          set(f) {
+            fs = f
+            let raw: any
+            Object.defineProperty(fs, 'getDocFromServer', {
+              configurable: true,
+              enumerable: true,
+              get: () =>
+                raw &&
+                function (this: unknown, ref: any, ...rest: unknown[]) {
+                  ;(window as any).__e2e_server_reads.push(ref?.path ?? String(ref))
+                  return raw.call(this, ref, ...rest)
+                },
+              set(fn) {
+                raw = fn
+              },
+            })
+          },
+        })
+      },
+    })
+  })
+
+  let handshakes = 0
+  let slowInstanceId = ''
+  const pattern = /Firestore\/Listen\/channel/
+  await page.route(pattern, async route => {
+    const req = route.request()
+    if (req.method() === 'POST') {
+      if (!new URL(req.url()).searchParams.get('SID')) handshakes++
+      if (slowInstanceId) {
+        const isProbeRead = parseWebChannelPayloads(req.postData()).some(obj =>
+          obj?.addTarget?.documents?.documents?.some((d: string) => d.endsWith(`/instances/${slowInstanceId}`))
+        )
+        if (isProbeRead) await new Promise(r => setTimeout(r, 3_500))
+      }
+    }
+    return route.continue().catch(() => {})
+  })
+
+  try {
+    await loadReturning(page)
+    const instanceId = await instanceRecorded(page)
+    slowInstanceId = instanceId
+    const before = await page.evaluate(() => window._init_time)
+    const handshakesBefore = handshakes
+    await page.evaluate(() => {
+      window._wake_nudge_restart = true
+      ;(window as any).__e2e_server_reads = []
+      ;(window as any).__e2e_online_dispatches = 0
+      window.addEventListener('online', () => (window as any).__e2e_online_dispatches++)
+    })
+
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 1_860_000)
+    // At 3 s the probe is still pending -> nudge holds instead of restarting; at 3.5 s the slow
+    // channel answers and the probe ends ok (matching the released behaviour)
+    await expect.poll(() => page.evaluate(() => (window._instance.probe as any)?.outcome ?? null), { timeout: 10_000 }).toBe('ok')
+    await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 5_000 }).toBe('held')
+
+    const nudge = await page.evaluate(() => window._wake_nudge)
+    expect(nudge?.outcome, 'timed restart held while resume probe is outstanding').toBe('held')
+    expect(nudge?.reason, 'held specifically for the pending probe').toBe('a check under way')
+    expect(nudge?.ms).toBeGreaterThanOrEqual(2_500)
+    const probe = (await page.evaluate(() => window._instance.probe)) as { outcome: string; hidden_ms: number; ms: number }
+    expect(probe.outcome).toBe('ok')
+    expect(probe.hidden_ms).toBeGreaterThanOrEqual(1_860_000)
+    expect(probe.ms).toBeGreaterThanOrEqual(3_200)
+    expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'no synthetic online dispatched').toBe(0)
+    expect(handshakes, 'no Listen stream restart').toBe(handshakesBefore)
+    expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
+    const ownCallerReads = await page.evaluate(
+      id => ((window as any).__e2e_server_reads as string[]).filter(p => p.endsWith(`instances/${id}`)),
+      instanceId
+    )
+    expect(ownCallerReads.length, 'one getDocFromServer invocation at the caller').toBe(1)
+    await expect.poll(async () => (await instanceRecord(instanceId)).probe?.outcome, { timeout: 10_000 }).toBe('ok')
+  } finally {
+    await page.unroute(pattern).catch(() => {})
+  }
+})
+
+// Proxies Write/channel GET responses so a test can let an update POST reach and commit on the
+// emulator while holding the acknowledgement frame on that Write channel's GET, then release it
+async function installWriteAckHold(page: Page, itemId: string) {
+  const pattern = /Firestore\/Write\/channel/
+  let currentSid: string | null = null
+  let heldSid: string | null = null
+  let holding = false
+  let released = false
+  let stopped = false
+  let itemWritePosts = 0
+  const flushHolders: (() => void)[] = []
+  const activeReqs = new Set<http.ClientRequest>()
+  const activeRoutes = new Set<Route>()
+
+  await page.route(pattern, async route => {
+    if (stopped) return route.abort().catch(() => {})
+    const req = route.request()
+    const url = req.url()
+    const sid = new URL(url).searchParams.get('SID')
+
+    if (req.method() === 'POST') {
+      const updatesItem = parseWebChannelPayloads(req.postData()).some(
+        obj => Array.isArray(obj?.writes) && obj.writes.some((w: any) => String(w?.update?.name ?? '').endsWith(`/documents/items/${itemId}`))
+      )
+      if (updatesItem) itemWritePosts++
+      return route.continue().catch(() => {})
+    }
+
+    // After release, or on any fresh Write channel opened after a restart, stream directly
+    if (released || (heldSid && sid !== heldSid)) return route.continue().catch(() => {})
+
+    if (sid) currentSid = sid
+    const reqHeaders: Record<string, string> = {}
+    for (const [k, v] of Object.entries(req.headers())) {
+      if (k.toLowerCase() !== 'accept-encoding') reqHeaders[k] = v
+    }
+    let textSoFar = ''
+    let resStatus = 200
+    let resHeaders: Record<string, string> = {}
+    let finished = false
+    let flushTimer: ReturnType<typeof setTimeout> | undefined
+    activeRoutes.add(route)
+
+    const fulfillFrames = () => {
+      if (finished) return
+      if (holding && sid === heldSid) return
+      const end = completeFramesEnd(textSoFar)
+      if (end <= 0) return
+      finished = true
+      clearTimeout(flushTimer)
+      activeRoutes.delete(route)
+      activeReqs.delete(reqOut)
+      reqOut.destroy()
+      void route.fulfill({ status: resStatus, headers: resHeaders, body: Buffer.from(textSoFar.slice(0, end), 'utf8') }).catch(() => {})
+    }
+
+    flushHolders.push(() => {
+      if (finished) return
+      if (completeFramesEnd(textSoFar) > 0) fulfillFrames()
+    })
+
+    const reqOut = http.get(url, { headers: reqHeaders }, res => {
+      resStatus = res.statusCode ?? 200
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (!v || k.toLowerCase() === 'transfer-encoding' || k.toLowerCase() === 'content-length') continue
+        resHeaders[k] = Array.isArray(v) ? v.join(', ') : v
+      }
+      res.setEncoding('utf8')
+      res.on('data', (chunk: string) => {
+        if (finished) return
+        textSoFar += chunk
+        if (holding && sid === heldSid) return
+        if (completeFramesEnd(textSoFar) > 0 && !flushTimer) flushTimer = setTimeout(fulfillFrames, 15)
+      })
+      res.on('end', () => {
+        if (finished) return
+        if (holding && sid === heldSid) return
+        finished = true
+        clearTimeout(flushTimer)
+        activeRoutes.delete(route)
+        activeReqs.delete(reqOut)
+        void route.fulfill({ status: resStatus, headers: resHeaders, body: Buffer.from(textSoFar, 'utf8') }).catch(() => {})
+      })
+      res.on('error', () => {
+        if (finished) return
+        finished = true
+        clearTimeout(flushTimer)
+        activeRoutes.delete(route)
+        activeReqs.delete(reqOut)
+        void route.abort().catch(() => {})
+      })
+    })
+    activeReqs.add(reqOut)
+    reqOut.on('error', () => {
+      if (finished) return
+      finished = true
+      clearTimeout(flushTimer)
+      activeRoutes.delete(route)
+      activeReqs.delete(reqOut)
+      void route.abort().catch(() => {})
+    })
+  })
+
+  return {
+    hold() {
+      holding = true
+      heldSid = currentSid
+    },
+    release() {
+      holding = false
+      released = true
+      for (const fn of flushHolders.splice(0)) fn()
+    },
+    posts: () => itemWritePosts,
+    async stop() {
+      stopped = true
+      for (const r of activeReqs) r.destroy()
+      activeReqs.clear()
+      for (const r of activeRoutes) await r.abort().catch(() => {})
+      activeRoutes.clear()
+      await page.unroute(pattern).catch(() => {})
+    },
+  }
+}
+
+test('wake nudge: a save whose acknowledgement is held holds the restart so a newer server edit is not overwritten', async ({ page }) => {
+  await asPhoneApp(page)
+  const itemId = `e2e_wake_write_${Date.now()}`
+  const LABEL = `#${itemId}`
+  const INITIAL = `${LABEL}\ninitial`
+  const X = `${LABEL}\nclient edit X`
+  const Y = `${LABEL}\nother writer edit Y`
+  await writeAliceItem(itemId, INITIAL)
+
+  const cut = await installSilentCut(page)
+  const writeAck = await installWriteAckHold(page, itemId)
+  const { decryptWithSecret } = await import('../../src/crypto.js')
+  const serverText = async () => {
+    const snap = await firestore().doc(`items/${itemId}`).get()
+    expect(snap.exists, 'item exists on server').toBe(true)
+    return JSON.parse(await decryptWithSecret(snap.data()!.cipher, secretFor(ALICE, PHRASE))).text as string
+  }
+
+  try {
+    await loadReturning(page)
+    await instanceRecorded(page)
+    await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', LABEL), { timeout: 15_000 }).toBe(INITIAL)
+    const before = await page.evaluate(() => window._init_time)
+
+    const pageErrors: string[] = []
+    const consoleErrors: string[] = []
+    const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+    const projectId = laneProjectId()
+    page.on('pageerror', e => pageErrors.push(e.message))
+    page.on('console', msg => {
+      if (msg.type() !== 'error') return
+      if (isEmulatorChannel400({ text: msg.text(), location: msg.location(), argsCount: msg.args().length }, { emulatorHost, projectId })) return
+      consoleErrors.push(msg.text())
+    })
+
+    await cut.arm()
+    cut.release()
+    const handshakesAtCut = cut.stats().handshakes
+    writeAck.hold()
+
+    // Client updates existing item to X: POST reaches the emulator and commits X, while GET ACK is held
+    await page.evaluate(([l, text]) => void window._item(l, true)!.write(text, ''), [LABEL, X] as const)
+    await expect.poll(serverText, { timeout: 10_000 }).toBe(X)
+    expect(await saveState(page, LABEL), 'client save is still awaiting acknowledgement').toEqual({ saving: true, savedText: INITIAL })
+    expect(writeAck.posts(), 'write sent once so far').toBe(1)
+
+    // Another writer sets Y on the server before the client's acknowledgement arrives
+    await writeAliceItem(itemId, Y)
+    expect(await serverText(), 'server now holds Y').toBe(Y)
+
+    // Return after a 3-minute hide and cross the 3-second nudge mark without toggling connectivity
+    await page.evaluate(() => {
+      window._wake_nudge_restart = true
+      ;(window as any).__e2e_online_dispatches = 0
+      window.addEventListener('online', () => (window as any).__e2e_online_dispatches++)
+    })
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 8_000 }).toBe('held')
+
+    // Release the held Write GET acknowledgement so the client's update settles
+    writeAck.release()
+    await expect.poll(() => saveState(page, LABEL), { timeout: 10_000 }).toEqual({ saving: false, savedText: X })
+
+    // Assert server stayed at Y (not overwritten by a replayed X), write sent once, outcome held, zero dispatches
+    expect(await serverText(), 'server ends at Y (not overwritten by a replayed X)').toBe(Y)
+    const nudge = await page.evaluate(() => window._wake_nudge)
+    expect(nudge?.outcome, 'restart held while write in flight').toBe('held')
+    expect(nudge?.reason, 'held specifically for the save or read under way').toBe('a save or read under way')
+    expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'zero synthetic online dispatches').toBe(0)
+    expect(writeAck.posts(), 'item write sent once only').toBe(1)
+    expect(cut.stats().handshakes, 'no Listen stream restart').toBe(handshakesAtCut)
+    expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
+    expect(pageErrors, 'no pageerror').toEqual([])
+    expect(consoleErrors, 'no console error').toEqual([])
+  } finally {
+    await writeAck.stop()
+    await cut.stop()
+    await firestore().collection('items').doc(itemId).delete().catch(() => {})
+  }
+})
+
+test('wake nudge: an offline client waiting out backoff fails fast as unavailable and restarts well before 3 s', async ({ page }) => {
+  await asPhoneApp(page)
+  const sentinelId = `e2e_wake_backoff_${Date.now()}`
+  const label = `#${sentinelId}`
+  const initial = `${label}\ninitial`
+  const updated = `${label}\nupdated_after_backoff_restart`
+  await writeAliceItem(sentinelId, initial)
+  const cut = await installSilentCut(page)
+  const pageErrors: string[] = []
+  page.on('pageerror', e => pageErrors.push(e.message))
+  try {
+    await loadReturning(page)
+    await instanceRecorded(page)
+    await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', label), { timeout: 15_000 }).toBe(initial)
+    expect(await page.evaluate(() => window._server_current)).toBe(true)
+    const before = await page.evaluate(() => window._init_time)
+
+    // Bring Firestore to OnlineState.Offline with the minimum failures (1 failed handshake after
+    // closing the open stream drops `_server_current` to false) WITHOUT any browser `offline` event
+    await setVisibility(page, 'hidden')
+    await cut.failToOffline(1)
+    await expect.poll(() => page.evaluate(() => window._server_current), { timeout: 10_000 }).toBe(false)
+    await writeAliceItem(sentinelId, updated)
+    const handshakesAtOffline = cut.stats().handshakes
+
+    await page.evaluate(() => {
+      window._wake_nudge_restart = true
+      ;(window as any).__e2e_online_dispatches = 0
+      window.addEventListener('online', () => (window as any).__e2e_online_dispatches++)
+    })
+    cut.release()
+    await setVisibility(page, 'visible', 180_000)
+    await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', label), { timeout: 2_000 }).toBe(updated)
+    const nudge = await page.evaluate(() => window._wake_nudge)
+    expect(nudge?.outcome, 'fast unavailable rejection triggered immediate restart').toBe('restart')
+    expect(nudge?.ms, 'restarted within 1 s (not waiting for the 3 s timer)').toBeLessThan(1_000)
+    expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'synthetic online event dispatched once').toBe(1)
+    expect(await page.evaluate(() => window._server_current), 'back to server-current').toBe(true)
+    expect(cut.stats().handshakes, 'one new Listen handshake after restart').toBe(handshakesAtOffline + 1)
+    expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
+    expect(pageErrors, 'no pageerror').toEqual([])
+  } finally {
+    await cut.stop()
+    await firestore().collection('items').doc(sentinelId).delete().catch(() => {})
+  }
+})
+
+test('wake nudge: a hidden save under way holds the restart until it settles', async ({ page }) => {
+  await asPhoneApp(page)
+  const ts = Date.now()
+  const itemId = `e2e_wake_hidden_owner_${ts}`
+  const storeDocId = `e2e_wake_hidden_store_${ts}`
+  const LABEL = `#${itemId}`
+  await writeAliceItem(itemId, `${LABEL}\nowner`)
+  await writeHiddenStore(storeDocId, `global_store_${itemId}`, { v: 0 })
+
+  const cut = await installSilentCut(page)
+  const writeAck = await installWriteAckHold(page, storeDocId)
+  const { decryptWithSecret } = await import('../../src/crypto.js')
+  const serverStore = async () => {
+    const snap = await firestore().doc(`items/${storeDocId}`).get()
+    expect(snap.exists, 'hidden store exists on server').toBe(true)
+    const outer = JSON.parse(await decryptWithSecret(snap.data()!.cipher, secretFor(ALICE, PHRASE)))
+    return JSON.parse(outer.text) as { name: string; item: { v: number } }
+  }
+
+  try {
+    await loadReturning(page)
+    await instanceRecorded(page)
+    await expect.poll(() => page.evaluate(l => (window._item(l, true) as any)?._global_store?.v ?? null, LABEL), { timeout: 15_000 }).toBe(0)
+    const before = await page.evaluate(() => window._init_time)
+    const pageErrors: string[] = []
+    page.on('pageerror', e => pageErrors.push(e.message))
+
+    await cut.arm()
+    cut.release()
+    const handshakesAtCut = cut.stats().handshakes
+    writeAck.hold()
+
+    await page.evaluate(() => {
+      window._wake_nudge_restart = true
+      ;(window as any).__e2e_online_dispatches = 0
+      window.addEventListener('online', () => (window as any).__e2e_online_dispatches++)
+    })
+    // Trigger a hidden store write whose Write GET acknowledgement is held (owed in hiddenPersistence)
+    await page.evaluate(l => void ((window._item(l, true)!.global_store as any).v = 1), LABEL)
+    await expect.poll(() => writeAck.posts(), { timeout: 10_000 }).toBe(1)
+
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 8_000 }).toBe('held')
+    expect(await page.evaluate(() => window._wake_nudge?.reason ?? null), 'held specifically for the hidden save').toBe(
+      'a save or read under way'
+    )
+    expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'no restart dispatched while hidden write is owed').toBe(0)
+    expect(cut.stats().handshakes, 'no Listen stream restart').toBe(handshakesAtCut)
+    expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
+
+    writeAck.release()
+    expect((await serverStore()).item.v, 'hidden store payload committed cleanly').toBe(1)
+    expect(writeAck.posts(), 'hidden write sent once only').toBe(1)
+    expect(pageErrors, 'no pageerror').toEqual([])
+  } finally {
+    await writeAck.stop()
+    await cut.stop()
+    for (const id of [itemId, storeDocId]) await firestore().collection('items').doc(id).delete().catch(() => {})
+  }
+})
+
+test('wake nudge: outside the phone app, a silent cut holds the restart with zero dispatches and logs the reason', async ({ page }) => {
+  const cut = await installSilentCut(page)
+  const debugLogs: string[] = []
+  page.on('console', msg => {
+    if (msg.type() === 'debug') debugLogs.push(msg.text())
+  })
+  try {
+    await loadReturning(page)
+    await instanceRecorded(page)
+    const before = await page.evaluate(() => window._init_time)
+    await cut.arm()
+    cut.release()
+    await page.evaluate(() => {
+      ;(window as any).__e2e_online_dispatches = 0
+      window.addEventListener('online', () => (window as any).__e2e_online_dispatches++)
+    })
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 8_000 }).toBe('held')
+    const nudge = await page.evaluate(() => window._wake_nudge)
+    expect(nudge?.reason).toBe("not the phone's app")
+    expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'zero synthetic online dispatches').toBe(0)
+    expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
+    const heldRe = /^wake: away 3m; no answer in \d+\.\d s; restart held \(not the phone's app\)$/
+    const wakeLines = debugLogs.filter(l => l.startsWith('wake: '))
+    expect(wakeLines.length, 'exactly one wake log line').toBe(1)
+    expect(wakeLines[0], 'held log line with reason').toMatch(heldRe)
+  } finally {
+    await cut.stop()
+  }
+})
+
+// Defers only the FIRST instances/<id> getDocFromServer call after `__e2e_defer_first = true`
+const installDeferredFirstInstanceRead = (page: Page) =>
+  page.addInitScript(() => {
+    ;(window as any).__e2e_defer_first = false
+    ;(window as any).__e2e_first_deferred = false
+    ;(window as any).__e2e_reject_first = null
+    let fb: any
+    Object.defineProperty(window, 'firebase', {
+      configurable: true,
+      get: () => fb,
+      set(v) {
+        fb = v
+        let fs: any
+        Object.defineProperty(fb, 'firestore', {
+          configurable: true,
+          get: () => fs,
+          set(f) {
+            fs = f
+            let raw: any
+            Object.defineProperty(fs, 'getDocFromServer', {
+              configurable: true,
+              enumerable: true,
+              get: () =>
+                raw &&
+                function (this: unknown, ref: any, ...rest: unknown[]) {
+                  const p = ref?.path ?? String(ref)
+                  if ((window as any).__e2e_defer_first && p.includes('instances/')) {
+                    ;(window as any).__e2e_defer_first = false
+                    ;(window as any).__e2e_first_deferred = true
+                    return new Promise((_, reject) => {
+                      ;(window as any).__e2e_reject_first = reject
+                    })
+                  }
+                  return raw.call(this, ref, ...rest)
+                },
+              set(fn) {
+                raw = fn
+              },
+            })
+          },
+        })
+      },
+    })
+  })
+
+test('wake nudge: in the phone app with the released default, a silent cut holds with the restart off and zero dispatches', async ({
+  page,
+}) => {
+  await asPhoneApp(page)
+  const cut = await installSilentCut(page)
+  const debugLogs: string[] = []
+  page.on('console', msg => {
+    if (msg.type() === 'debug') debugLogs.push(msg.text())
+  })
+  try {
+    await loadReturning(page)
+    await instanceRecorded(page)
+    const before = await page.evaluate(() => window._init_time)
+    await cut.arm()
+    cut.release()
+    const handshakesAtCut = cut.stats().handshakes
+    await page.evaluate(() => {
+      ;(window as any).__e2e_online_dispatches = 0
+      window.addEventListener('online', () => (window as any).__e2e_online_dispatches++)
+    })
+    // window._wake_nudge_restart is intentionally unset (the released default)
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 8_000 }).toBe('held')
+    const nudge = await page.evaluate(() => window._wake_nudge)
+    expect(nudge?.reason, 'released default holds timer restart').toBe('the restart is off')
+    expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'zero synthetic online dispatches').toBe(0)
+    expect(cut.stats().handshakes, 'no Listen stream restart').toBe(handshakesAtCut)
+    expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
+    const heldRe = /^wake: away 3m; no answer in \d+\.\d s; restart held \(the restart is off\)$/
+    const wakeLines = debugLogs.filter(l => l.startsWith('wake: '))
+    expect(wakeLines.length, 'exactly one wake log line').toBe(1)
+    expect(wakeLines[0], 'held log line with reason').toMatch(heldRe)
+  } finally {
+    await cut.stop()
+  }
+})
+
+test('wake nudge: in the phone app with the released default, an unavailable rejection holds with the restart off and zero dispatches', async ({
+  page,
+}) => {
+  await asPhoneApp(page)
+  await installDeferredFirstInstanceRead(page)
+  const pageErrors: string[] = []
+  const debugLogs: string[] = []
+  page.on('pageerror', e => pageErrors.push(e.message))
+  page.on('console', msg => {
+    if (msg.type() === 'debug') debugLogs.push(msg.text())
+  })
+  await loadReturning(page)
+  await instanceRecorded(page)
+  const before = await page.evaluate(() => window._init_time)
+  await page.evaluate(() => {
+    ;(window as any).__e2e_online_dispatches = 0
+    window.addEventListener('online', () => (window as any).__e2e_online_dispatches++)
+    ;(window as any).__e2e_defer_first = true
+  })
+  // window._wake_nudge_restart is intentionally unset (the released default)
+  await setVisibility(page, 'hidden')
+  await setVisibility(page, 'visible', 180_000)
+  await expect.poll(() => page.evaluate(() => (window as any).__e2e_first_deferred), { timeout: 5_000 }).toBe(true)
+  await page.evaluate(async () => {
+    ;(window as any).__e2e_reject_first({ code: 'unavailable' })
+    await navigator.locks?.query?.()
+  })
+  await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 5_000 }).toBe('held')
+  const nudge = await page.evaluate(() => window._wake_nudge)
+  expect(nudge?.reason, 'released default holds unavailable restart').toBe('the restart is off')
+  expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'zero synthetic online dispatches').toBe(0)
+  expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
+  const wakeLines = debugLogs.filter(l => l.startsWith('wake: '))
+  expect(wakeLines.length, 'exactly one wake log line').toBe(1)
+  expect(wakeLines[0], 'held log line for unavailable').toBe(
+    'wake: away 3m; the read failed (unavailable); restart held (the restart is off)'
+  )
+  expect(pageErrors, 'no pageerror').toEqual([])
+})
+
+test('wake nudge: another open window holds the restart until that window closes', async ({ page, context }) => {
+  await asPhoneApp(page)
+  const sentinelId = `e2e_wake_peer_${Date.now()}`
+  const label = `#${sentinelId}`
+  const initial = `${label}\ninitial`
+  const updated = `${label}\nupdated_after_peer_closed`
+  await writeAliceItem(sentinelId, initial)
+  const cut = await installSilentCut(page)
+  let peer: Page | null = null
+  const tabLockCount = () =>
+    page.evaluate(async () => (await navigator.locks.query()).held?.filter(l => l.name?.startsWith('mindpage-tab:')).length ?? 0)
+  try {
+    await loadReturning(page)
+    await instanceRecorded(page)
+    await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', label), { timeout: 15_000 }).toBe(initial)
+    const before = await page.evaluate(() => window._init_time)
+
+    // Open a second window of the same origin so it holds a second mindpage-tab: lock
+    peer = await context.newPage()
+    await peer.goto('/')
+    await expect.poll(tabLockCount, { timeout: 15_000 }).toBe(2)
+
+    await cut.arm()
+    await writeAliceItem(sentinelId, updated)
+    cut.release()
+    await page.evaluate(() => {
+      window._wake_nudge_restart = true
+      ;(window as any).__e2e_online_dispatches = 0
+      window.addEventListener('online', () => (window as any).__e2e_online_dispatches++)
+    })
+
+    // 1. With another window open: restart is held with reason `another window` and zero dispatches
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 8_000 }).toBe('held')
+    expect(await page.evaluate(() => window._wake_nudge?.reason ?? null)).toBe('another window')
+    expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'zero dispatches while another window is open').toBe(0)
+    expect(await page.evaluate(l => window._item(l, true)?.text ?? '', label), 'still stale while held').toBe(initial)
+
+    // 2. Close the second window, confirm its tab lock is gone, then the next return restarts
+    await peer.close()
+    peer = null
+    await expect.poll(tabLockCount, { timeout: 10_000 }).toBe(1)
+
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', label), { timeout: 8_000 }).toBe(updated)
+    expect(await page.evaluate(() => window._wake_nudge?.outcome ?? null)).toBe('restart')
+    expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'one dispatch once alone').toBe(1)
+    expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
+  } finally {
+    if (peer) await peer.close().catch(() => {})
+    await cut.stop()
+    await firestore().collection('items').doc(sentinelId).delete().catch(() => {})
+  }
+})
+
+test('wake nudge: a standalone probe taking over cancels an active nudge so a late unavailable rejection records and dispatches nothing', async ({
+  page,
+}) => {
+  await asPhoneApp(page)
+  await installDeferredFirstInstanceRead(page)
+  const pageErrors: string[] = []
+  page.on('pageerror', e => pageErrors.push(e.message))
+  await loadReturning(page)
+  await instanceRecorded(page)
+  const before = await page.evaluate(() => window._init_time)
+  await page.evaluate(() => {
+    window._wake_nudge_restart = true
+    ;(window as any).__e2e_online_dispatches = 0
+    window.addEventListener('online', () => (window as any).__e2e_online_dispatches++)
+    ;(window as any).__e2e_defer_first = true
+  })
+
+  // 1. Start a nudge whose first read is deferred
+  await setVisibility(page, 'hidden')
+  await setVisibility(page, 'visible', 180_000)
+  await expect.poll(() => page.evaluate(() => (window as any).__e2e_first_deferred), { timeout: 5_000 }).toBe(true)
+
+  // 2. Standalone probe takes over, then reject the older nudge's deferred read as `unavailable`
+  // (which WOULD dispatch a fast restart under `_wake_nudge_restart = true` if not cancelled)
+  const probeOutcome = await page.evaluate(async () => {
+    const p = window._probe_liveness(1_860_000)
+    ;(window as any).__e2e_reject_first({ code: 'unavailable' })
+    const outcome = await p
+    await navigator.locks?.query?.() // flush any lock query that an uncancelled nudge would have started
+    return outcome
+  })
+  expect(probeOutcome, 'standalone probe ends ok').toBe('ok')
+  expect(await page.evaluate(() => window._wake_nudge ?? null), 'cancelled nudge recorded nothing').toBeNull()
+  expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'cancelled nudge dispatched nothing').toBe(0)
+  expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
+  expect(pageErrors, 'no pageerror').toEqual([])
 })
 

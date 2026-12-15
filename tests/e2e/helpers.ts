@@ -7,6 +7,7 @@ import { getAuth } from 'firebase-admin/auth'
 import { getFirestore } from 'firebase-admin/firestore'
 import { createHash } from 'crypto'
 import { awaitSignedIn, signInLookOf, type SignInLook } from './signin_recovery.js'
+import type { WakeNudgeFacts } from '../../src/page_lifecycle.js'
 
 // app globals used via page.evaluate (see window._* in index.svelte and client.ts)
 declare global {
@@ -62,6 +63,9 @@ declare global {
     _restored_reload_at?: number // the stamp of the page-cache restore that reloaded this page (see src/page_lifecycle.ts)
     _probe_reload_at?: number // the stamp of the timed-out resume probe that reloaded this page (see src/page_lifecycle.ts)
     _probe_timeout_ms?: number // the resume probe's deadline, shortened by a row
+    _wake_nudge_off?: boolean // disables the wake nudge on visibility return (for rows and console)
+    _wake_nudge_restart?: boolean // enables wake nudge restarts (both triggers built but off as released)
+    _wake_nudge?: WakeNudgeFacts
     _initialize_stall_ms?: number // the startup-race row stalls the first index build this long (initialize in index.svelte)
     _probe_liveness: (hiddenMs: number) => Promise<'ok' | 'timeout' | 'error' | 'stale'> // the resume probe, for a hide of that length
     _instance: { hidden_time: number; visible_time: number; sync_time: number; probe: unknown; reloaded: unknown } // this page's instance record, as published

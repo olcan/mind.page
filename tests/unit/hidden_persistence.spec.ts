@@ -3829,3 +3829,31 @@ test('mergeUnseen differential: equals released _.defaultsDeep minus base-known 
   }
   expect(seen.size, 'the generator must not repeat itself').toBeGreaterThan(250)
 })
+
+test('owesAny reflects any accepted hidden write across queued, issued, failed, and settled phases', async () => {
+  let attempt = 0
+  const first = deferred<void>()
+  const second = deferred<void>()
+  const { idx, controller, ingress } = harness({
+    updateDoc: async () => (++attempt == 1 ? first.promise : second.promise),
+  })
+  await arrive(controller, idx, { id: 'doc1', name: 'store_a', item: { v: 0 }, pending_create: false, adopt_id: null }, ingress)
+  expect(controller.owesAny()).toBe(false)
+  const hold = ingress.open('hold', 'cipher:hold') // gate is pending until hold finishes
+  expect(controller.save('store_a', { v: 1 })).toBe(true)
+  expect(controller.owesAny(), 'owed while queued behind pending gate').toBe(true)
+  hold.ready(() => Promise.resolve())
+  await hold.done
+  await checkpoint()
+  expect(attempt, 'first write issued').toBe(1)
+  expect(controller.owesAny(), 'still owed while write is issued').toBe(true)
+  first.reject(new Error('permission denied'))
+  await checkpoint()
+  expect(controller.owesAny(), 'still owed after a failed attempt').toBe(true)
+  expect(controller.save('store_a', { v: 2 })).toBe(true)
+  await checkpoint()
+  expect(attempt, 'retry issued').toBe(2)
+  second.resolve()
+  await checkpoint()
+  expect(controller.owesAny(), 'cleared once committed and settled').toBe(false)
+})

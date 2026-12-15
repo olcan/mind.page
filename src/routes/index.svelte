@@ -18,12 +18,12 @@
     doc,
     getDoc,
     getDocs,
-    getDocFromServer,
-    getDocsFromServer,
-    setDoc,
-    addDoc,
-    updateDoc,
-    deleteDoc,
+    getDocFromServer: rawGetDocFromServer,
+    getDocsFromServer: rawGetDocsFromServer,
+    setDoc: rawSetDoc,
+    addDoc: rawAddDoc,
+    updateDoc: rawUpdateDoc,
+    deleteDoc: rawDeleteDoc,
     runTransaction,
     query,
     where,
@@ -36,6 +36,35 @@
     terminate,
     clearIndexedDbPersistence,
   } = firebase?.firestore ?? {}
+  // unsettled Firestore writes and server-only reads of this page (the wake nudge holds any stream
+  // restart while non-zero so a teardown cannot replay a write over another writer or fail a read).
+  // `runTransaction` is not counted: it uses standalone REST RPCs, not the Listen/Write streams.
+  // `rawSetDoc` (updateInstance heartbeat: this tab's own record, harmless if replayed) and
+  // `rawGetDocFromServer` (the nudge's / probe's own read) stay unwrapped by design
+  let serverOpsInFlight = 0
+  const trackServerOp =
+    <F extends (...args: any[]) => Promise<any>>(fn: F | undefined) =>
+    ((...args: any[]) => {
+      serverOpsInFlight++
+      let p: Promise<any>
+      try {
+        p = fn!(...args)
+      } catch (e) {
+        serverOpsInFlight--
+        throw e
+      }
+      const done = () => {
+        serverOpsInFlight--
+      }
+      void p.then(done, done)
+      return p
+    }) as F
+  const getDocFromServer = trackServerOp(rawGetDocFromServer)
+  const getDocsFromServer = trackServerOp(rawGetDocsFromServer)
+  const setDoc = trackServerOp(rawSetDoc)
+  const addDoc = trackServerOp(rawAddDoc)
+  const updateDoc = trackServerOp(rawUpdateDoc)
+  const deleteDoc = trackServerOp(rawDeleteDoc)
   const { getStorage, ref, uploadBytes, getBlob } = firebase?.storage ?? {}
 
   const _ = globalThis['_'] // imported in client.ts
@@ -5085,6 +5114,46 @@
   // (review 1 R4: `ResumeSchedule`). the hide's length is measured from the visibility events;
   // the facts ride the instance record (see updateInstance) for the #status item
   const resumeSchedule = new ResumeSchedule() // what is due (src/page_lifecycle.ts, review 1 R4)
+  let lastWakeRestartAt = -Infinity
+  let nudgingOnline = false // skips our own onOnline while a synthetic `online` event restarts Firestore
+  const wakeNudge = createWakeNudgeRunner({
+    now: Date.now,
+    setTimer: (fn, ms) => setTimeout(fn, ms),
+    clearTimer: id => clearTimeout(id),
+    restartFacts: now => ({
+      phoneApp: wakeNudgePhoneApp({
+        platform: navigator.platform,
+        standalone: (navigator as { standalone?: unknown }).standalone,
+      }),
+      restartOn: WAKE_NUDGE_RESTART || window['_wake_nudge_restart'] === true,
+      visible: document.visibilityState == 'visible',
+      online: navigator.onLine,
+      sinceRestartMs: now - lastWakeRestartAt,
+      serverOpsInFlight,
+      hiddenOwes: hiddenPersistence.owesAny(),
+      probePending: resumeSchedule.pending > 0,
+    }),
+    alone: () => queryTabLocks().then(wakeNudgeAloneFromLocks),
+    onRecord: facts => {
+      window['_wake_nudge'] = facts
+    },
+    onRestart: now => {
+      lastWakeRestartAt = now
+      // Firestore's BrowserConnectivityMonitor listens on window `online` and calls restartNetwork
+      // (OnlineState.Unknown, backoff reset; synchronous with restartFacts so no await sits between)
+      nudgingOnline = true
+      try {
+        window.dispatchEvent(new Event('online'))
+      } finally {
+        nudgingOnline = false
+      }
+    },
+    onLog: line => console.debug(line),
+    followupRead: () =>
+      instanceId
+        ? rawGetDocFromServer(doc(getFirestore(firebase), 'instances', instanceId))
+        : Promise.reject({ code: 'failed-precondition' }),
+  })
   function onVisibilityChange() {
     if (document.visibilityState == 'hidden') {
       endStopNote() // its timer can be held while hidden (see noteStop)
@@ -5095,14 +5164,23 @@
     if (document.visibilityState == 'hidden') {
       instance.hidden_time = Date.now()
       resumeSchedule.invalidate() // a pending attempt's result is stale now; the check stays
+      wakeNudge.cancel()
       return
     }
     instance.visible_time = Date.now()
     const hiddenMs = instance.hidden_time ? instance.visible_time - instance.hidden_time : 0
     const due = resumeSchedule.shown({ hiddenMs, online: navigator.onLine, anonymous })
-    if (due) void probeLiveness(due)
+    const nudge = window['_wake_nudge_off'] || !instanceId
+      ? 'none'
+      : wakeNudgeAction({ hiddenMs, online: navigator.onLine, anonymous, sinceRestartMs: Date.now() - lastWakeRestartAt })
+    // unwrapped: the nudge's / probe's own read must not hold its own restart
+    const read = nudge != 'none' ? rawGetDocFromServer(doc(getFirestore(firebase), 'instances', instanceId)) : undefined
+    if (due) void probeLiveness(due, read)
+    if (read) wakeNudge.start(hiddenMs, read, nudge == 'nudge')
   }
   function onOnline() {
+    if (nudgingOnline) return
+    lastWakeRestartAt = Date.now() // real `online` restarts Firestore streams too: counts toward cooldown
     // after the grace the SDK needs to restart its streams (a read issued at once fails fast);
     // the check runs only while the page is still visible and online then
     setTimeout(() => {
@@ -5113,18 +5191,22 @@
   }
   function onOffline() {
     resumeSchedule.invalidate() // a pending attempt's read can only fail or time out now; the check stays
+    wakeNudge.cancel()
   }
   // exposed for a tethered console: the probe for a hide of the given length, whatever the
   // visibility events said; window._probe_timeout_ms shortens the deadline (the lifecycle rows)
   if (isClient) window['_probe_liveness'] = (hiddenMs: number) => probeLiveness(hiddenMs)
-  async function probeLiveness(hiddenMs: number): Promise<ProbeOutcome | 'stale'> {
+  async function probeLiveness(hiddenMs: number, sharedRead?: Promise<unknown>): Promise<ProbeOutcome | 'stale'> {
     if (!instanceId) return 'error' // before sign-in there is no record to read (and no stream to lose)
+    if (!sharedRead) wakeNudge.cancel() // standalone probe takes over: drop any older nudge before starting a new check
     const attempt = resumeSchedule.begin() // a fresh attempt with a fresh deadline (never joining an older one)
     const started = Date.now()
     const deadline = Number(window['_probe_timeout_ms']) || RESUME_PROBE_TIMEOUT_MS
     let timer
+    // unwrapped: the probe's own read (shared with the wake nudge when both run)
+    const read = sharedRead ?? rawGetDocFromServer(doc(getFirestore(firebase), 'instances', instanceId))
     const outcome: ProbeOutcome = await Promise.race([
-      getDocFromServer(doc(getFirestore(firebase), 'instances', instanceId)).then(
+      read.then(
         () => 'ok' as const,
         () => 'error' as const
       ),
@@ -10526,7 +10608,14 @@
     RESUME_PROBE_TIMEOUT_MS,
     RESUME_ONLINE_GRACE_MS,
     PROBE_RELOAD_KEY,
+    WAKE_NUDGE_RESTART,
+    createWakeNudgeRunner,
+    wakeNudgeAction,
+    wakeNudgeAloneFromLocks,
+    wakeNudgePhoneApp,
+    wakeNudgeTabLockCounts,
     type ProbeOutcome,
+    type TabLockSnapshot,
   } from '../page_lifecycle'
   import { insertZWSP, rawOffset, removeZWSP, zwspOffset } from '../zwsp'
   import { decideRemoteEditorUpdate } from '../editor_merge'
@@ -11794,7 +11883,8 @@
       instance.reloaded = reloaded // the recovery reload that produced this page, if any (see the stamps at load)
       instance.update_time = Date.now()
       // console.debug('updated instance')
-      setDoc(doc(getFirestore(firebase), 'instances', instanceId), instance)
+      // unwrapped: this page's own heartbeat record (single writer, harmless if replayed)
+      rawSetDoc(doc(getFirestore(firebase), 'instances', instanceId), instance)
         .catch(console.error)
         .finally(() => {
           setTimeout(task, 1000 * 60) // update again in ~60 (+setDoc time)
@@ -14505,10 +14595,17 @@
   const tab_lock = isClient ? `mindpage-tab:${Date.now()}-${Math.random().toString(36).slice(2)}` : ''
   if (isClient && navigator.locks)
     navigator.locks.request(tab_lock, { mode: 'shared' }, () => new Promise(() => {})) // held until unload
+  async function queryTabLocks(): Promise<TabLockSnapshot | null> {
+    if (!navigator.locks?.query) return null
+    try {
+      return wakeNudgeTabLockCounts(await navigator.locks.query(), tab_lock)
+    } catch {
+      return null
+    }
+  }
   async function countOtherTabs() {
     if (!navigator.locks?.query) return 0 // unsupported (e.g. old browsers), assume none
-    const { held } = await navigator.locks.query()
-    return held.filter(lock => lock.name.startsWith('mindpage-tab:') && lock.name != tab_lock).length
+    return wakeNudgeTabLockCounts(await navigator.locks.query(), tab_lock)?.otherHeld ?? 0
   }
   // firestore shuts itself down when its local cache (see client.ts) is deleted from another tab or
   // window of this origin (e.g. via /_clear_cache or signout); listeners then fail w/ "Firestore shutting

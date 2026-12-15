@@ -143,13 +143,21 @@ Notes on driving the app from tests:
   signed-out visitor, each compared to `__snapshots__/markdown.spec.ts/<slug>.html`. To view and
   edit the corpus, run `npm run test:e2e:serve` and open that url: saving a fixture file re-seeds
   it and the app applies it live. Add a case by adding a file.
-- `lifecycle.spec.ts` - the page-cache restore (`src/page_lifecycle.ts`, `onPageShow` in
-  `index.svelte`), on its own `lifecycle` lane: three rows dispatch the restore's own event (a
-  persisted `pageshow`; chromium runs with the back/forward cache disabled) and pin the reload, the
-  prompt over an unsaved edit and the prompt over an open editor's typed text; the fourth row,
-  under an iPhone UA, dispatches a real `pagehide` so the Firestore SDK's own handler takes its
-  restricted branch, and witnesses the dead client (a write that never settles, silently) and the
-  live one the reload brings back.
+- `lifecycle.spec.ts` - page lifecycle (`src/page_lifecycle.ts`, `onPageShow` / `onVisibilityChange`
+  in `index.svelte`), on its own `lifecycle` lane: page-cache restore rows (persisted `pageshow`
+  reload, prompts over unsaved edits and open editors, and the iPhone-UA real `pagehide` dead-client
+  witness); the 30-minute resume probe (`RESUME_PROBE_AFTER_MS`), deferred offline resume, pending-write
+  `sync_time` guard, and live server signal (`_server_current`); and the 20 s / 3 s wake nudge
+  (released: wake read and console line on every eligible device, NO stream restart —
+  `WAKE_NUDGE_RESTART = false`; both restarts stay built and tested under iPhone Home Screen app +
+  alone + local guards via `window._wake_nudge_restart = true`: silent-cut recovery with ordered
+  header console logs, healthy-channel no-restart, 30-minute slow-channel probe left alone with one
+  caller read, post-commit Write ACK held so a newer server edit is not overwritten, fast
+  `unavailable` restart when offline/in backoff, hidden save under way holding restart,
+  desktop/non-phone-app held with zero dispatches, released defaults holding both timer and
+  `unavailable` restarts in the phone app, another open window holding restart until closed, and
+  standalone probe takeover ignoring a late `unavailable` rejection; see `docs/mind_page.md` for
+  the rule and risks).
 
 Each item's golden is reviewed like any diff: if a change is intended, run `test:e2e:update` and
 commit the updated snapshot files.
