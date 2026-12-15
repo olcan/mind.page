@@ -1,7 +1,7 @@
 import http from 'http'
 import { expect, test, type Page, type Route } from '@playwright/test'
 import { focusMindbox, mindbox } from './editor_helpers.js'
-import { ALICE, firestore, laneProjectId, loadAdmin, loadAnonymous, loadUser, secretFor, waitForApp } from './helpers.js'
+import { ALICE, FAKE_GITHUB_TOKEN, firestore, install, interceptMindItems, laneProjectId, loadAdmin, loadAnonymous, loadUser, secretFor, waitForApp, type TestUser } from './helpers.js'
 import { savedId } from './editor_helpers.js'
 import { isEmulatorChannel400, timeoutWithWait } from './lifecycle_helpers.js'
 
@@ -2174,5 +2174,524 @@ test('wake measure: a raw-SDK write with held acknowledgement keeps the page cou
     await writeAck.stop()
     await cut.stop()
     await firestore().collection('items').doc(itemId).delete().catch(() => {})
+  }
+})
+
+// ---- RESUME HOLD SERVER-CONFIRMED EARLY RELEASE (2026-12-15) ----
+// After a forced >90 s clock gap, todoer.js starts its 2-minute RESUME_HOLD_MS hold and asks
+// `window._server_check()` (src/page_lifecycle.ts createServerCheck). Only when this window is
+// alone in the browser (checked before asking and again after in-sync), the server answers a fresh
+// missing-item `getDocFromServer(doc(collection(db, 'items')))` (not existing), and
+// `onSnapshotsInSync` fires after that answer, does the hold end early so due todos unsnooze at
+// once. With another window open in the same browser, or while the connection is cut, the 2-minute
+// hold stands.
+
+async function loadTodoerAccount(page: Page, user: TestUser) {
+  expect(await interceptMindItems(page), 'local mind.items checkout available').toBe(true)
+  await page.goto('/')
+  await page.evaluate(
+    ([secret, token]) => {
+      localStorage.setItem('mindpage_secret', secret)
+      localStorage.setItem('mindpage_kdf', 'off')
+      localStorage.setItem('mindpage_github_token', token)
+    },
+    [secretFor(user, PHRASE), FAKE_GITHUB_TOKEN] as const
+  )
+  await loadUser(page, user)
+  await waitForApp(page)
+  expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+  await expect
+    .poll(() => page.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { timeout: 60_000 })
+    .toBe(true)
+  await page.reload()
+  await waitForApp(page)
+  await expect.poll(() => page.evaluate(() => window._server_current === true && !!window._item('#todoer', true)), { timeout: 30_000 }).toBe(true)
+  await instanceRecorded(page)
+}
+
+async function serverHiddenStore(name: string, user: TestUser): Promise<any> {
+  const { decryptWithSecret } = await import('../../src/crypto.js')
+  const secret = secretFor(user, PHRASE)
+  const snap = await firestore().collection('items').where('user', '==', user.uid).where('hidden', '==', true).get()
+  for (const doc of snap.docs) {
+    try {
+      const plain = JSON.parse(await decryptWithSecret(doc.data().cipher, secret))
+      const wrapper = JSON.parse(plain.text)
+      if (wrapper.name == name) return wrapper.item
+    } catch {}
+  }
+  return null
+}
+
+// Reads the item's snoozed value explicitly without defaulting a missing item to 0
+const readTodoSnoozed = (page: Page, label: string) =>
+  page.evaluate(l => {
+    const it = window._item(l, true) as any
+    if (!it || !it._global_store?._todoer) return null
+    return it._global_store._todoer.snoozed as number
+  }, label)
+
+// Creates a snoozed todo and confirms its hidden store committed on the server (decrypted poll)
+async function createSnoozedTodo(page: Page, label: string, snoozedAt: number, user: TestUser): Promise<string> {
+  await page.evaluate(l => void window._create(`${l}\n#todo resume hold test`), label)
+  await expect.poll(() => savedId(page, label), { timeout: 30_000 }).toBeTruthy()
+  const id = (await savedId(page, label))!
+  await page.evaluate(
+    ([l, at]) => {
+      const it = window._item(l) as any
+      it.global_store._todoer = { ...(it._global_store?._todoer ?? {}), snoozed: at }
+    },
+    [label, snoozedAt] as const
+  )
+  await expect
+    .poll(() => serverHiddenStore(`global_store_${id}`, user).then(s => s?._todoer?.snoozed ?? null), { timeout: 15_000 })
+    .toBe(snoozedAt)
+  await expect.poll(() => readTodoSnoozed(page, label), { timeout: 15_000 }).toBe(snoozedAt)
+  return id
+}
+
+// Moves an existing snoozed todo to past-due while temporarily held (no gap), confirming the
+// decrypted store on the server so no deferred save races with the next step
+async function commitDueSnooze(page: Page, label: string, todoId: string, user: TestUser): Promise<number> {
+  const dueAt = Date.now() - 1_000
+  await page.evaluate(
+    ([l, at]) => {
+      const store = (window._item('#todoer') as any).store
+      store.last_tick = Date.now()
+      store.hold_until = Date.now() + 5 * 60_000
+      const it = window._item(l) as any
+      it.global_store._todoer = { ...(it._global_store?._todoer ?? {}), snoozed: at }
+    },
+    [label, dueAt] as const
+  )
+  await expect
+    .poll(() => serverHiddenStore(`global_store_${todoId}`, user).then(s => s?._todoer?.snoozed ?? null), { timeout: 15_000 })
+    .toBe(dueAt)
+  await expect.poll(() => readTodoSnoozed(page, label), { timeout: 15_000 }).toBe(dueAt)
+  return dueAt
+}
+
+// Forces a >90 s clock gap in todoer.store and triggers a sweep turn via `focus`
+function forceResumeGap(page: Page, gapMs = 120_000): Promise<number> {
+  return page.evaluate(gap => {
+    const store = (window._item('#todoer') as any).store
+    const now = Date.now()
+    store.last_tick = now - gap
+    store.hold_until = 0
+    window.dispatchEvent(new Event('focus'))
+    return now
+  }, gapMs)
+}
+
+// Spies on firebase.firestore.getDocFromServer BEFORE index.svelte destructures it (same pattern
+// as the wake nudge read spy above) to record every caller document path
+async function installServerReadSpy(page: Page) {
+  await page.addInitScript(() => {
+    ;(window as any).__e2e_server_reads = []
+    let fb: any
+    Object.defineProperty(window, 'firebase', {
+      configurable: true,
+      get: () => fb,
+      set(v) {
+        fb = v
+        let fs: any
+        Object.defineProperty(fb, 'firestore', {
+          configurable: true,
+          get: () => fs,
+          set(f) {
+            fs = f
+            let raw: any
+            Object.defineProperty(fs, 'getDocFromServer', {
+              configurable: true,
+              enumerable: true,
+              get: () =>
+                raw &&
+                function (this: unknown, ref: any, ...rest: unknown[]) {
+                  ;(window as any).__e2e_server_reads.push(ref?.path ?? String(ref))
+                  return raw.call(this, ref, ...rest)
+                },
+              set(fn) {
+                raw = fn
+              },
+            })
+          },
+        })
+      },
+    })
+  })
+}
+
+// Runs one definite sweep turn directly and checks the positive next-tick delay `_sweep()` returns
+async function runSweepTurn(page: Page): Promise<number> {
+  const delay = await page.evaluate(() => (window._item('#todoer') as any).eval('_sweep()') as number)
+  expect(delay, '_sweep() returned a valid positive next-tick delay').toBeGreaterThan(0)
+  expect(delay, '_sweep() returned a delay within the 60 s sweep period').toBeLessThanOrEqual(60_000)
+  return delay
+}
+
+test('resume hold: after a forced gap, a due snoozed todo unsnoozes within a few seconds instead of waiting 2 minutes', async ({
+  page,
+}) => {
+  const user: TestUser = { uid: 'rh_measure_e2e', displayName: 'RH Measure', email: 'rh_measure@e2e.test' }
+  const label = '#rh_m_todo'
+  const infos: string[] = []
+  page.on('console', msg => {
+    if (msg.type() === 'info') infos.push(msg.text())
+  })
+  await loadTodoerAccount(page, user)
+  await expect.poll(() => page.evaluate(() => window._primary), { timeout: 15_000 }).toBe(true)
+
+  const todoId = await createSnoozedTodo(page, label, Date.now() + 60 * 60_000, user)
+  await commitDueSnooze(page, label, todoId, user)
+
+  infos.length = 0
+  const startedAt = await forceResumeGap(page)
+  await expect.poll(() => infos.find(l => l.startsWith('todoer: writers held until ')), { timeout: 5_000 }).toBeTruthy()
+  await expect
+    .poll(
+      async () => {
+        const snoozed = await readTodoSnoozed(page, label)
+        const holdRemainingMs = await page.evaluate(() => Math.max(0, ((window._item('#todoer') as any).store.hold_until ?? 0) - Date.now()))
+        return { snoozed, holdRemainingMs }
+      },
+      { message: 'due todo unsnoozes within a few seconds after forced gap (hold must not stand at 2 minutes)', timeout: 8_000 }
+    )
+    .toEqual({ snoozed: 0, holdRemainingMs: 0 })
+
+  const releasedMs = Date.now() - startedAt
+  const releaseLine = infos.find(l => /^todoer: writers released after \d+\.\d s, the server answered$/.test(l))
+  expect(releaseLine, `release info line logged (infos=${JSON.stringify(infos)})`).toBeTruthy()
+  await expect
+    .poll(() => serverHiddenStore(`global_store_${todoId}`, user).then(s => s?._todoer?.snoozed ?? null), { timeout: 15_000 })
+    .toBe(0)
+  console.log(`RH_MEASURE_RELEASE_MS=${releasedMs} LINE=${releaseLine}`)
+})
+
+test('resume hold: during a silent cut, local activity and a storage event veto release; a new quiet gap releases with a fresh item path', async ({
+  page,
+}) => {
+  const user: TestUser = { uid: 'rh_cut_e2e', displayName: 'RH Cut', email: 'rh_cut@e2e.test' }
+  const todoLabel = '#rh_cut_todo'
+  const editLabel = '#rh_cut_edit'
+  const delLabel = '#rh_cut_del'
+  const infos: string[] = []
+  page.on('console', msg => {
+    if (msg.type() === 'info') infos.push(msg.text())
+  })
+  await installServerReadSpy(page)
+  const cut = await installSilentCut(page)
+  try {
+    await loadTodoerAccount(page, user)
+    await expect.poll(() => page.evaluate(() => window._primary), { timeout: 15_000 }).toBe(true)
+
+    await page.evaluate(
+      ([e, d]) => {
+        void window._create(`${e}\ninitial edit item`)
+        void window._create(`${d}\ninitial delete item`)
+      },
+      [editLabel, delLabel] as const
+    )
+    await expect.poll(() => savedId(page, editLabel), { timeout: 30_000 }).toBeTruthy()
+    await expect.poll(() => savedId(page, delLabel), { timeout: 30_000 }).toBeTruthy()
+    const delId = (await savedId(page, delLabel))!
+    const instId = (await page.evaluate(() => window._instance_id))!
+
+    const todoId = await createSnoozedTodo(page, todoLabel, Date.now() + 60 * 60_000, user)
+    const dueAt = await commitDueSnooze(page, todoLabel, todoId, user)
+
+    // Observe each check outcome invoked by todoer's hold without altering behavior
+    await page.evaluate(() => {
+      const orig = window._server_check!
+      const results: Array<boolean | 'pending'> = []
+      ;(window as any).__rh_checks = results
+      window._server_check = () => {
+        const idx = results.length
+        results.push('pending')
+        const p = orig()
+        void p.then(v => {
+          results[idx] = v
+        })
+        return p
+      }
+    })
+
+    await cut.arm()
+    infos.length = 0
+    const readsBefore1 = await page.evaluate(() => ((window as any).__e2e_server_reads as string[]).length)
+    await forceResumeGap(page)
+    await expect.poll(() => infos.find(l => l.startsWith('todoer: writers held until ')), { timeout: 5_000 }).toBeTruthy()
+    await expect
+      .poll(
+        () =>
+          page.evaluate(n => {
+            const reads = ((window as any).__e2e_server_reads as string[]).slice(n)
+            return { checks: [...(window as any).__rh_checks], itemsReads: reads.filter(r => r.startsWith('items/')) }
+          }, readsBefore1),
+        { message: 'hold question started and issued a fresh items read while cut', timeout: 10_000 }
+      )
+      .toEqual({ checks: ['pending'], itemsReads: [expect.stringMatching(/^items\/[^/]+$/)] })
+    const firstPath = await page.evaluate(
+      n => ((window as any).__e2e_server_reads as string[]).slice(n).find(r => r.startsWith('items/'))!,
+      readsBefore1
+    )
+
+    // 1. REAL local edit via write(newText, ''): assert acceptance and savedText updated on Write channel while Listen stays cut
+    const editedText = `${editLabel}\nedited locally during cut`
+    const writeAccepted = await page.evaluate(([e, txt]) => window._item(e)!.write(txt, ''), [editLabel, editedText] as const)
+    expect(writeAccepted, 'item.write() accepted').toBe(true)
+    await expect.poll(() => saveState(page, editLabel), { timeout: 15_000 }).toEqual({ saving: false, savedText: editedText })
+
+    // 2. Local delete: assert deletion persisted on server while Listen stays cut
+    await page.evaluate(d => void window._item(d)!.delete(false), delLabel)
+    await expect.poll(async () => (await firestore().doc(`items/${delId}`).get()).exists, { timeout: 15_000 }).toBe(false)
+
+    // 3. Write to the page's own instance document: assert persisted on server while Listen stays cut
+    const stampedAt = Date.now()
+    await page.evaluate(async ts => {
+      const fs = window.firebase.firestore
+      const db = fs.getFirestore(window.firebase)
+      await fs.setDoc(fs.doc(db, 'instances', window._instance_id!), { ...window._instance, update_time: ts })
+    }, stampedAt)
+    expect((await firestore().doc(`instances/${instId}`).get()).data()?.update_time, 'instance write persisted while Listen cut').toBe(stampedAt)
+
+    // Complete a definite sweep turn and verify the question is still pending and the 2-minute hold stands
+    await runSweepTurn(page)
+    expect(await page.evaluate(() => (window as any).__rh_checks[0]), 'hold question stays pending through local writes').toBe('pending')
+    const duringCut = {
+      snoozed: await readTodoSnoozed(page, todoLabel),
+      holdRemainingMs: await page.evaluate(() => ((window._item('#todoer') as any).store.hold_until ?? 0) - Date.now()),
+    }
+    expect(duringCut.snoozed, 'todo stays snoozed while cut').toBe(dueAt)
+    expect(duringCut.holdRemainingMs, '2-minute hold stands while cut').toBeGreaterThan(90_000)
+    expect(
+      infos.filter(l => l.startsWith('todoer: writers released ')),
+      'no early release while cut'
+    ).toEqual([])
+
+    // Wiring check for the storage delivery guard: dispatch a storage event while the hold's own
+    // question is pending under the cut, restore Listen, and require THAT check to end `false`
+    await page.evaluate(() => void window.dispatchEvent(new StorageEvent('storage', { key: 'rh3_activity_veto' })))
+    cut.restore()
+    await expect
+      .poll(() => page.evaluate(() => (window as any).__rh_checks[0]), {
+        message: 'pending check settles to false after storage event and Listen restore',
+        timeout: 15_000,
+      })
+      .toBe(false)
+    await runSweepTurn(page)
+    expect(await readTodoSnoozed(page, todoLabel), 'todo stays snoozed after storage-vetoed check').toBe(dueAt)
+    expect(
+      await page.evaluate(() => ((window._item('#todoer') as any).store.hold_until ?? 0) - Date.now()),
+      '2-minute hold still stands after storage-vetoed check'
+    ).toBeGreaterThan(90_000)
+    expect(
+      infos.filter(l => l.startsWith('todoer: writers released ')),
+      'no early release after storage-vetoed check'
+    ).toEqual([])
+
+    // Positive case: force a NEW gap on the live connection -> releases early with a DIFFERENT items path
+    infos.length = 0
+    const readsBefore2 = await page.evaluate(() => ((window as any).__e2e_server_reads as string[]).length)
+    await forceResumeGap(page)
+    await expect.poll(() => infos.find(l => l.startsWith('todoer: writers held until ')), { timeout: 5_000 }).toBeTruthy()
+    await expect
+      .poll(() => page.evaluate(() => (window as any).__rh_checks[1]), { timeout: 15_000 })
+      .toBe(true)
+    await expect
+      .poll(() => infos.find(l => /^todoer: writers released after \d+\.\d s, the server answered$/.test(l)), { timeout: 15_000 })
+      .toBeTruthy()
+    await expect.poll(() => readTodoSnoozed(page, todoLabel), { timeout: 10_000 }).toBe(0)
+    await expect
+      .poll(() => serverHiddenStore(`global_store_${todoId}`, user).then(s => s?._todoer?.snoozed ?? null), { timeout: 15_000 })
+      .toBe(0)
+
+    const secondPaths = await page.evaluate(
+      n => ((window as any).__e2e_server_reads as string[]).slice(n).filter(r => r.startsWith('items/')),
+      readsBefore2
+    )
+    expect(secondPaths.length, 'second gap issued a fresh items read').toBeGreaterThanOrEqual(1)
+    const secondPath = secondPaths[0]
+    expect(secondPath, 'second question uses an items document path').toMatch(/^items\/[^/]+$/)
+    expect(secondPath, 'two questions use two different items document paths').not.toBe(firstPath)
+  } finally {
+    await cut.stop()
+  }
+})
+
+test('resume hold: with two windows in one browser context, the hold stands on the secondary tab until the other window closes', async ({
+  page,
+  context,
+}) => {
+  const user: TestUser = { uid: 'rh_multi_e2e', displayName: 'RH Multi', email: 'rh_multi@e2e.test' }
+  const label = '#rh_multi_todo'
+  await loadTodoerAccount(page, user)
+  await expect.poll(() => page.evaluate(() => window._primary), { timeout: 15_000 }).toBe(true)
+  const todoId = await createSnoozedTodo(page, label, Date.now() + 60 * 60_000, user)
+
+  // Open a second tab in the same browser context: Tab 1 keeps the Firestore primary lease,
+  // while Tab 2 is the Firestore secondary (zero Listen requests) and focused MindPage primary
+  const page2 = await context.newPage()
+  let page2ListenRequests = 0
+  await page2.route(/Firestore\/Listen\/channel/, route => {
+    page2ListenRequests++
+    return route.continue().catch(() => {})
+  })
+  const infos2: string[] = []
+  page2.on('console', msg => {
+    if (msg.type() === 'info') infos2.push(msg.text())
+  })
+  try {
+    expect(await interceptMindItems(page2), 'local mind.items checkout for secondary tab').toBe(true)
+    await page2.goto('/')
+    await waitForApp(page2)
+    await expect
+      .poll(() => page2.evaluate(l => window._server_current === true && !!window._item('#todoer', true) && !!window._item(l, true), label), {
+        timeout: 30_000,
+      })
+      .toBe(true)
+    await instanceRecorded(page2)
+    await page2.bringToFront()
+    await page2.evaluate(() => void window.dispatchEvent(new Event('focus')))
+    await expect.poll(() => page2.evaluate(() => window._primary), { timeout: 15_000 }).toBe(true)
+    await expect.poll(() => page.evaluate(() => window._primary), { timeout: 15_000 }).toBe(false)
+    expect(page2ListenRequests, 'asking window is a Firestore secondary tab (no Listen stream of its own)').toBe(0)
+
+    const dueAt = await commitDueSnooze(page2, label, todoId, user)
+
+    // With Tab 1 still open in the same browser, forcing a gap on Tab 2 must NOT release early
+    infos2.length = 0
+    await forceResumeGap(page2)
+    await expect.poll(() => infos2.find(l => l.startsWith('todoer: writers held until ')), { timeout: 5_000 }).toBeTruthy()
+    expect(await page2.evaluate(() => window._server_check!()), 'with another window open, _server_check answers false').toBe(false)
+    await runSweepTurn(page2)
+
+    expect(
+      infos2.filter(l => l.startsWith('todoer: writers released ')),
+      'no early release while another window is open'
+    ).toEqual([])
+    expect(
+      await page2.evaluate(() => ((window._item('#todoer') as any).store.hold_until ?? 0) - Date.now()),
+      '2-minute hold stands while another window is open'
+    ).toBeGreaterThan(90_000)
+    expect(await readTodoSnoozed(page2, label), 'todo stays snoozed while another window is open').toBe(dueAt)
+    expect(page2ListenRequests, 'asking window remained a Firestore secondary tab before closing the first window').toBe(0)
+
+    // Close the other window, wait until Tab 2 is the only tab lock, force a new gap -> releases early
+    await page.close()
+    await expect
+      .poll(
+        () =>
+          page2.evaluate(async () => {
+            const snap = await navigator.locks.query()
+            return (snap.held ?? []).filter(l => l.name?.startsWith('mindpage-tab:')).length
+          }),
+        { timeout: 10_000 }
+      )
+      .toBe(1)
+
+    infos2.length = 0
+    await forceResumeGap(page2)
+    await expect.poll(() => infos2.find(l => l.startsWith('todoer: writers held until ')), { timeout: 5_000 }).toBeTruthy()
+    await expect
+      .poll(() => infos2.find(l => /^todoer: writers released after \d+\.\d s, the server answered$/.test(l)), { timeout: 15_000 })
+      .toBeTruthy()
+    await expect.poll(() => readTodoSnoozed(page2, label), { timeout: 10_000 }).toBe(0)
+    await expect
+      .poll(() => serverHiddenStore(`global_store_${todoId}`, user).then(s => s?._todoer?.snoozed ?? null), { timeout: 15_000 })
+      .toBe(0)
+  } finally {
+    await page2.close().catch(() => {})
+  }
+})
+
+test('resume hold: hostile 2026-09-25 row — another window snoozes the todo while this window is cut; after release the newer snooze is not overwritten', async ({
+  page,
+  browser,
+}) => {
+  const user: TestUser = { uid: 'rh_hostile_e2e', displayName: 'RH Hostile', email: 'rh_hostile@e2e.test' }
+  const label = '#rh_hostile_todo'
+  const infos: string[] = []
+  page.on('console', msg => {
+    if (msg.type() === 'info') infos.push(msg.text())
+  })
+  const cut = await installSilentCut(page)
+  const context2 = await browser.newContext()
+  const page2 = await context2.newPage()
+  try {
+    await loadTodoerAccount(page, user)
+    await expect.poll(() => page.evaluate(() => window._primary), { timeout: 15_000 }).toBe(true)
+    const todoId = await createSnoozedTodo(page, label, Date.now() + 60 * 60_000, user)
+
+    // Second independent window (separate browser context: each window alone in its own browser)
+    expect(await interceptMindItems(page2), 'local mind.items checkout for second window').toBe(true)
+    await page2.goto('/')
+    await page2.evaluate(
+      ([secret, token]) => {
+        localStorage.setItem('mindpage_secret', secret)
+        localStorage.setItem('mindpage_kdf', 'off')
+        localStorage.setItem('mindpage_github_token', token)
+      },
+      [secretFor(user, PHRASE), FAKE_GITHUB_TOKEN] as const
+    )
+    await loadUser(page2, user)
+    await waitForApp(page2)
+    await expect
+      .poll(() => page2.evaluate(l => window._server_current === true && !!window._item(l, true), label), { timeout: 30_000 })
+      .toBe(true)
+
+    // Keep window 1 as MindPage primary so its sweep actively runs after release
+    await page.bringToFront()
+    await page.evaluate(() => {
+      const orig = document.hasFocus.bind(document)
+      document.hasFocus = () => false
+      window.dispatchEvent(new Event('blur'))
+      document.hasFocus = orig
+      window.dispatchEvent(new Event('focus'))
+    })
+    await expect.poll(() => page.evaluate(() => window._primary), { timeout: 15_000 }).toBe(true)
+    await expect.poll(() => page2.evaluate(() => window._primary), { timeout: 15_000 }).toBe(false)
+
+    const dueAt = await commitDueSnooze(page, label, todoId, user)
+
+    // Silently cut window 1; while cut, window 2 snoozes the same todo again into the future
+    await cut.arm()
+    const newerSnooze = Date.now() + 2 * 60 * 60_000
+    await page2.evaluate(
+      ([l, at]) => {
+        const it = window._item(l) as any
+        it.global_store._todoer = { ...(it._global_store?._todoer ?? {}), snoozed: at }
+      },
+      [label, newerSnooze] as const
+    )
+    await expect
+      .poll(() => serverHiddenStore(`global_store_${todoId}`, user).then(s => s?._todoer?.snoozed ?? null), { timeout: 15_000 })
+      .toBe(newerSnooze)
+
+    // Window 1 still has the stale past-due snooze; force a >90 s gap while cut
+    expect(await readTodoSnoozed(page, label)).toBe(dueAt)
+    infos.length = 0
+    await forceResumeGap(page)
+    await expect.poll(() => infos.find(l => l.startsWith('todoer: writers held until ')), { timeout: 5_000 }).toBeTruthy()
+    await runSweepTurn(page)
+    expect(await readTodoSnoozed(page, label)).toBe(dueAt)
+
+    // Restore window 1's connection: hold releases, catch-up lands, newer snooze must NOT be overwritten
+    cut.restore()
+    await expect
+      .poll(() => infos.find(l => /^todoer: writers released after \d+\.\d s, the server answered$/.test(l)), { timeout: 15_000 })
+      .toBeTruthy()
+    await expect.poll(() => readTodoSnoozed(page, label), { timeout: 15_000 }).toBe(newerSnooze)
+    await expect.poll(() => page.evaluate(() => window._primary && window._server_current), { timeout: 10_000 }).toBe(true)
+    await runSweepTurn(page)
+
+    expect(await readTodoSnoozed(page, label), 'window 1 keeps newer snooze').toBe(newerSnooze)
+    expect(
+      await serverHiddenStore(`global_store_${todoId}`, user).then(s => s?._todoer?.snoozed ?? null),
+      'server keeps newer snooze (not overwritten)'
+    ).toBe(newerSnooze)
+    expect(await readTodoSnoozed(page2, label), 'window 2 keeps newer snooze').toBe(newerSnooze)
+  } finally {
+    await cut.stop()
+    await context2.close().catch(() => {})
   }
 })

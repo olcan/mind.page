@@ -32,6 +32,7 @@
     startAfter,
     serverTimestamp,
     onSnapshot,
+    onSnapshotsInSync,
     waitForPendingWrites,
     terminate,
     clearIndexedDbPersistence,
@@ -5201,6 +5202,10 @@
   // exposed for a tethered console: the probe for a hide of the given length, whatever the
   // visibility events said; window._probe_timeout_ms shortens the deadline (the lifecycle rows)
   if (isClient) window['_probe_liveness'] = (hiddenMs: number) => probeLiveness(hiddenMs)
+  // one-question server check for item code (src/page_lifecycle.ts createServerCheck): returns
+  // `false` at once before signed-in realtime sync starts or once sync stops
+  let serverCheck: { check: () => Promise<boolean>; stop: () => void } | null = null
+  if (isClient) window['_server_check'] = () => (serverCheck ? serverCheck.check() : Promise.resolve(false))
   async function probeLiveness(hiddenMs: number, sharedRead?: Promise<unknown>): Promise<ProbeOutcome | 'stale'> {
     if (!instanceId) return 'error' // before sign-in there is no record to read (and no stream to lose)
     if (!sharedRead) wakeNudge.cancel() // standalone probe takes over: drop any older nudge before starting a new check
@@ -10614,6 +10619,7 @@
     RESUME_ONLINE_GRACE_MS,
     PROBE_RELOAD_KEY,
     WAKE_NUDGE_RESTART,
+    createServerCheck,
     createWakeNudgeRunner,
     wakeNudgeAction,
     wakeNudgeAloneFromLocks,
@@ -10935,6 +10941,7 @@
     if (ingressStopped) return // first false-to-true transition only
     ingressStopped = true
     window['_server_current'] = false // no further application will land (see src/live_signal.ts)
+    serverCheck?.stop()
     console.warn(`hidden ingress STOPPED for this page: ${reason} (reload to recover)`)
     ingressStopWaiters.stop(new Error(`hidden ingress stopped: ${reason}`)) // releases held delivery waiters
     // 0. the corpus first: a held server read or phrase prompt must release its caller, boundary
@@ -12388,6 +12395,19 @@
 
         // listen for instances if user is not anonymous
         if (!anonymous) {
+          if (!serverCheck && onSnapshotsInSync) {
+            const db = getFirestore(firebase)
+            serverCheck = createServerCheck({
+              canAsk: () => !anonymous && !!instanceId && !ingressStopped && !window['_disable_sync'],
+              alone: () => queryTabLocks().then(wakeNudgeAloneFromLocks),
+              activity: () => storageEvents,
+              now: () => Date.now(),
+              // unwrapped: a server check must not inflate serverOpsInFlight or hold wakeNudge restarts;
+              // doc(collection(db, 'items')) allocates a fresh random id per call without writing
+              ask: () => rawGetDocFromServer(doc(collection(db, 'items'))),
+              onSnapshotsInSync: cb => onSnapshotsInSync(db, cb),
+            })
+          }
           onSnapshot(
             query(
               collection(getFirestore(firebase), 'instances'),
@@ -14594,12 +14614,21 @@
     return localStorage.getItem(PROXY_SECRET_STORAGE_KEY) || null
   }
   // set up firebase log handler to count firebase errors (client only)
-  // hold a (shared) web lock for the lifetime of this tab, released on close or reload, so that other
-  // open tabs or windows of this origin (in this browser) can be counted exactly via navigator.locks.query()
-  // e.g. before clearing the local firestore cache (see /_clear_cache), which shuts them down
+  // hold a (shared) web lock for the lifetime of this tab, released on close or reload, so that
+  // participating tabs or windows of this origin (sharing its Web Locks scope) can be sampled via
+  // navigator.locks.query() (e.g. before clearing the local firestore cache in /_clear_cache, which
+  // shuts them down). A lock snapshot can be stale when it arrives, covers only participating
+  // windows of this origin, and cannot certify that this window was alone without interruption.
   const tab_lock = isClient ? `mindpage-tab:${Date.now()}-${Math.random().toString(36).slice(2)}` : ''
   if (isClient && navigator.locks)
     navigator.locks.request(tab_lock, { mode: 'shared' }, () => new Promise(() => {})) // held until unload
+  // one lifetime storage listener for `serverCheck`: counts every `storage` event received by this
+  // page before any check can run so cross-tab storage delivery during a check vetoes early release
+  let storageEvents = 0
+  if (isClient)
+    window.addEventListener('storage', () => {
+      storageEvents++
+    })
   async function queryTabLocks(): Promise<TabLockSnapshot | null> {
     if (!navigator.locks?.query) return null
     try {

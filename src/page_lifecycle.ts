@@ -699,3 +699,175 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
   }
   return { start, cancel }
 }
+
+// ONE-QUESTION SERVER CHECK (`window._server_check`, 2026-12-15): ends `todoer.js`'s post-wake
+// resume hold early only when three distinct properties hold in order — server RESPONSE, DELIVERY
+// to this window via its own listen stream, and APPLICATION of received changes:
+// 1. Server RESPONSE: `deps.ask()` issues an unwrapped `rawGetDocFromServer(doc(collection(db,
+//    'items')))`, allocating a fresh random AutoId inside each call without writing. The target is
+//    new and unshared, so local writes, local deletes, write acknowledgements, and rejected writes
+//    cannot make it current; `getDocFromServer` rejects on any cached result (absent or present)
+//    and resolves only after Listen `CURRENT` at a stream-wide consistent snapshot. The check
+//    fails closed unless `snap.exists() === false`.
+// 2. DELIVERY to this window: ONE permanent `onSnapshotsInSync` subscription is made at creation
+//    (its immediate subscribe-time event finds `syncWaiters` empty and is ignored). Only after
+//    `deps.ask()` resolves with a missing document is a waiter registered, so only an in-sync
+//    event AFTER the answer resolves it — which fires after the items listener's callback for any
+//    changes in the same batch.
+//    With another window open, secondary delivery cannot be trusted: a Firestore secondary tab
+//    reads changed documents per collection group, and a separate query (such as the route's
+//    hidden-set read) can advance the group's read time before the account listener runs, leaving
+//    stale copies with `_server_current` true while `onSnapshotsInSync` orders only callbacks that
+//    fire. Two guards bound delivery to this window's own stream:
+//    - Two fresh lock samples (`deps.alone()`, `queryTabLocks().then(wakeNudgeAloneFromLocks)`),
+//      before asking and again after `onSnapshotsInSync`, each requiring `'alone'` AND
+//      `0 <= age < SERVER_CHECK_ALONE_TIMEOUT_MS` (1 s) by `deps.now()` at fulfillment (with the
+//      1 s timer for no answer). These establish that no other participating window of this origin
+//      (sharing its Web Locks scope) held a marker at those two moments; an invalid first sample
+//      issues zero reads.
+//    - Delivery guard (`deps.activity()`, the page's lifetime `storage` event counter), sampled
+//      BEFORE the first lock query and required UNCHANGED AFTER the second lock query answers. In
+//      a secondary tab, a fresh target's first synthesized `CURRENT` reaches the tab only through
+//      a `storage` event before the read resolves; no `storage` event during the whole check
+//      establishes that the answer did not come through another window (it came through this
+//      window's own stream). Rejecting on any `storage` event avoids reading SDK keys and costs
+//      only a missed early end. Neither the lock samples nor the delivery guard certifies
+//      uninterrupted solitude across a browser.
+// 3. APPLICATION of received changes: the items listener synchronously drops
+//    `window._server_current = false` at receipt and raises it only once its ordered application
+//    lease seals; writers still check `_corpus_current(window)` on every turn.
+//
+// Returns `false` when ineligible or on any failure, never rejects, and changes nothing. `stop()`
+// drains pending in-sync and alone waiters as `false` (an unsettled read itself remains pending).
+export const SERVER_CHECK_ALONE_TIMEOUT_MS = 1_000
+
+function isMissingDocSnapshot(snap: unknown): boolean {
+  try {
+    if (!snap || typeof snap !== 'object') return false
+    const exists = (snap as { exists?: unknown }).exists
+    return typeof exists === 'function' && exists.call(snap) === false
+  } catch {
+    return false
+  }
+}
+
+export function createServerCheck<Timer = ReturnType<typeof setTimeout>>(deps: {
+  canAsk: () => boolean
+  alone: () => Promise<WakeNudgeAloneState>
+  activity: () => number
+  now: () => number
+  ask: () => Promise<unknown>
+  onSnapshotsInSync: (cb: () => void) => (() => void) | void
+  setTimer?: (fn: () => void, ms: number) => Timer
+  clearTimer?: (id: Timer | undefined) => void
+}): { check: () => Promise<boolean>; stop: () => void } {
+  const setT =
+    deps.setTimer ?? (((fn: () => void, ms: number) => setTimeout(fn, ms)) as unknown as (fn: () => void, ms: number) => Timer)
+  const clearT =
+    deps.clearTimer ??
+    (((id: Timer | undefined) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>)) as (id: Timer | undefined) => void)
+  let stopped = false
+  let ready = true
+  const syncWaiters = new Set<(ok: boolean) => void>()
+  const aloneCancels = new Set<() => void>()
+
+  const safeCanAsk = (): boolean => {
+    if (stopped || !ready) return false
+    try {
+      return !!deps.canAsk()
+    } catch {
+      return false
+    }
+  }
+
+  // Resolves to the elapsed ms when `deps.alone()` fulfills with `'alone'`, or `null` otherwise
+  // (not `'alone'`, rejection, throw, stop, or timer expiry).
+  const checkAloneAge = (): Promise<number | null> =>
+    new Promise<number | null>(resolve => {
+      let settled = false
+      let timer: Timer | undefined
+      const finish = (age: number | null) => {
+        if (settled) return
+        settled = true
+        aloneCancels.delete(cancel)
+        clearT(timer)
+        timer = undefined
+        resolve(age)
+      }
+      const cancel = () => finish(null)
+      let started: number
+      try {
+        started = deps.now()
+      } catch {
+        resolve(null)
+        return
+      }
+      aloneCancels.add(cancel)
+      timer = setT(() => finish(null), SERVER_CHECK_ALONE_TIMEOUT_MS)
+      try {
+        Promise.resolve(deps.alone()).then(
+          state => {
+            try {
+              finish(state === 'alone' ? deps.now() - started : null)
+            } catch {
+              finish(null)
+            }
+          },
+          () => finish(null)
+        )
+      } catch {
+        finish(null)
+      }
+    })
+
+  try {
+    deps.onSnapshotsInSync(() => {
+      if (syncWaiters.size == 0) return
+      const pending = [...syncWaiters]
+      syncWaiters.clear()
+      const ok = safeCanAsk()
+      for (const resolve of pending) resolve(ok)
+    })
+  } catch {
+    ready = false
+  }
+
+  const check = async (): Promise<boolean> => {
+    try {
+      if (!safeCanAsk()) return false
+      const activityBefore = deps.activity()
+      if (typeof activityBefore !== 'number' || !Number.isFinite(activityBefore)) return false
+      const firstAge = await checkAloneAge()
+      if (firstAge === null || !ageValid(firstAge, SERVER_CHECK_ALONE_TIMEOUT_MS)) return false
+      if (!safeCanAsk()) return false
+      const snap = await deps.ask()
+      if (!isMissingDocSnapshot(snap) || !safeCanAsk()) return false
+      const synced = await new Promise<boolean>(resolve => {
+        syncWaiters.add(resolve)
+      })
+      if (!synced || !safeCanAsk()) return false
+      const secondAge = await checkAloneAge()
+      if (secondAge === null || !ageValid(secondAge, SERVER_CHECK_ALONE_TIMEOUT_MS)) return false
+      if (deps.activity() !== activityBefore) return false
+      return safeCanAsk()
+    } catch {
+      return false
+    }
+  }
+
+  const stop = () => {
+    stopped = true
+    if (syncWaiters.size > 0) {
+      const pending = [...syncWaiters]
+      syncWaiters.clear()
+      for (const resolve of pending) resolve(false)
+    }
+    if (aloneCancels.size > 0) {
+      const cancels = [...aloneCancels]
+      aloneCancels.clear()
+      for (const cancel of cancels) cancel()
+    }
+  }
+
+  return { check, stop }
+}

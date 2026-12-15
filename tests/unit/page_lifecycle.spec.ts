@@ -1,6 +1,8 @@
 import { expect, test } from '@playwright/test'
 import {
+  createServerCheck,
   createWakeNudgeRunner,
+  SERVER_CHECK_ALONE_TIMEOUT_MS,
   formatWakeDryLog,
   formatWakeFollowupLog,
   formatWakeLateLog,
@@ -2217,4 +2219,514 @@ test('wake measure clock 2: permission-denied rejection at 250 ms of write waiti
   expect(h.clock.pendingTimers()).toBe(0)
   expect(h.restarts).toEqual([])
   expect(h.followupCalls()).toBe(0)
+})
+
+// ---- createServerCheck (window._server_check) ----
+
+const missingSnap = () => ({ exists: () => false })
+const existingSnap = () => ({ exists: () => true })
+
+function makeServerCheckHarness(opts?: {
+  canAsk?: () => boolean
+  alone?: () => Promise<WakeNudgeAloneState>
+  activity?: () => number
+  ask?: (...args: unknown[]) => Promise<unknown>
+  fireInitialSync?: boolean
+}) {
+  const clock = fakeClock(100_000)
+  let syncCb: (() => void) | null = null
+  let subscribeCount = 0
+  let askCalls = 0
+  const askArgs: unknown[][] = []
+  const reads: ReturnType<typeof deferred<unknown>>[] = []
+  let aloneCalls = 0
+  const aloneDefs: ReturnType<typeof deferred<WakeNudgeAloneState>>[] = []
+  let activityCount = 0
+  const runner = createServerCheck({
+    canAsk: opts?.canAsk ?? (() => true),
+    alone:
+      opts?.alone ??
+      (() => {
+        aloneCalls++
+        const d = deferred<WakeNudgeAloneState>()
+        aloneDefs.push(d)
+        return d.promise
+      }),
+    activity: opts?.activity ?? (() => activityCount),
+    now: clock.now,
+    ask:
+      opts?.ask ??
+      ((...args: unknown[]) => {
+        askCalls++
+        askArgs.push(args)
+        const d = deferred<unknown>()
+        reads.push(d)
+        return d.promise
+      }),
+    onSnapshotsInSync: cb => {
+      subscribeCount++
+      syncCb = cb
+      if (opts?.fireInitialSync !== false) cb() // SDK fires one initial event at subscription
+      return () => {}
+    },
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  })
+  return {
+    clock,
+    runner,
+    reads,
+    aloneDefs,
+    askArgs,
+    askCalls: () => askCalls,
+    aloneCalls: () => aloneCalls,
+    subscribeCount: () => subscribeCount,
+    fireSync: () => syncCb?.(),
+    bumpActivity: (n = 1) => {
+      activityCount += n
+    },
+  }
+}
+
+test('server check: order is alone, ask (no args), missing answer, next in-sync, alone again, then true', async () => {
+  const h = makeServerCheckHarness()
+  expect(h.subscribeCount(), 'one permanent onSnapshotsInSync subscription').toBe(1)
+
+  let settled: boolean | 'pending' = 'pending'
+  const p = h.runner.check().then(v => (settled = v))
+  await flushMicrotasks()
+  expect(h.aloneCalls(), 'alone checked first before asking').toBe(1)
+  expect(h.askCalls(), 'no read before initial alone resolves').toBe(0)
+  expect(settled).toBe('pending')
+
+  // Initial alone passes -> ask() is invoked with zero arguments
+  h.aloneDefs[0].resolve('alone')
+  await flushMicrotasks()
+  expect(h.askCalls(), 'read issued once alone confirmed').toBe(1)
+  expect(h.askArgs[0], 'ask receives no argument').toEqual([])
+  expect(settled, 'still pending while read is in flight').toBe('pending')
+
+  // An in-sync event BEFORE the read answers does NOT count
+  h.fireSync()
+  await flushMicrotasks()
+  expect(settled, 'in-sync before answer does not count').toBe('pending')
+  expect(h.aloneCalls(), 'second alone not yet started').toBe(1)
+
+  // Read answers (missing doc), but next in-sync has not fired yet
+  h.reads[0].resolve(missingSnap())
+  await flushMicrotasks()
+  expect(settled, 'still pending after answer until next in-sync event').toBe('pending')
+  expect(h.aloneCalls(), 'second alone waits for in-sync first').toBe(1)
+
+  // In-sync fires -> triggers second alone check (still pending until alone resolves)
+  h.fireSync()
+  await flushMicrotasks()
+  expect(h.aloneCalls(), 'alone checked again after in-sync').toBe(2)
+  expect(settled, 'still pending until post-sync alone resolves').toBe('pending')
+
+  // Second alone resolves 'alone' -> finally resolves true
+  h.aloneDefs[1].resolve('alone')
+  await flushMicrotasks()
+  expect(await p).toBe(true)
+  expect(settled).toBe(true)
+  expect(h.clock.pendingTimers(), 'all alone timers cleared').toBe(0)
+})
+
+test('server check: not alone before the question gives false with no read', async () => {
+  for (const state of ['other', 'unknown'] as const) {
+    const h = makeServerCheckHarness({ alone: () => Promise.resolve(state) })
+    const p = h.runner.check()
+    await flushMicrotasks()
+    expect(h.askCalls(), `before ask: ${state} issues no read`).toBe(0)
+    expect(await p, `before ask: ${state} returns false`).toBe(false)
+    expect(h.clock.pendingTimers()).toBe(0)
+  }
+})
+
+test('server check: other or unknown after the in-sync event gives false', async () => {
+  for (const postState of ['other', 'unknown'] as const) {
+    let n = 0
+    const h = makeServerCheckHarness({
+      alone: () => Promise.resolve(++n === 1 ? 'alone' : postState),
+    })
+    const p = h.runner.check()
+    await flushMicrotasks()
+    expect(h.askCalls()).toBe(1)
+    h.reads[0].resolve(missingSnap())
+    await flushMicrotasks()
+    h.fireSync()
+    expect(await p, `after in-sync: ${postState} returns false`).toBe(false)
+    expect(h.clock.pendingTimers()).toBe(0)
+  }
+})
+
+test('server check: lock query rejecting, throwing, or timing out after 1 s gives false (before and after in-sync)', async () => {
+  // Rejecting before ask -> false with no read
+  {
+    const h = makeServerCheckHarness({ alone: () => Promise.reject(new Error('locks denied')) })
+    expect(await h.runner.check()).toBe(false)
+    expect(h.askCalls()).toBe(0)
+  }
+  // Throwing synchronously before ask -> false with no read
+  {
+    const h = makeServerCheckHarness({
+      alone: () => {
+        throw new Error('locks boom')
+      },
+    })
+    expect(await h.runner.check()).toBe(false)
+    expect(h.askCalls()).toBe(0)
+  }
+  // Hanging lock query before ask -> times out at SERVER_CHECK_ALONE_TIMEOUT_MS (1 s) with no read
+  {
+    const h = makeServerCheckHarness()
+    let settled: boolean | 'pending' = 'pending'
+    const p = h.runner.check().then(v => (settled = v))
+    await flushMicrotasks()
+    h.clock.advance(SERVER_CHECK_ALONE_TIMEOUT_MS - 1)
+    await flushMicrotasks()
+    expect(settled, 'still pending at 999 ms').toBe('pending')
+    h.clock.advance(1)
+    await flushMicrotasks()
+    expect(await p, 'resolves false at 1000 ms').toBe(false)
+    h.aloneDefs[0].resolve('alone') // late resolution ignored
+    await flushMicrotasks()
+    expect(h.askCalls(), 'no read after initial alone timeout').toBe(0)
+  }
+  // Hanging lock query AFTER in-sync -> times out at 1 s and returns false
+  {
+    const h = makeServerCheckHarness()
+    let settled: boolean | 'pending' = 'pending'
+    const p = h.runner.check().then(v => (settled = v))
+    await flushMicrotasks()
+    h.aloneDefs[0].resolve('alone')
+    await flushMicrotasks()
+    h.reads[0].resolve(missingSnap())
+    await flushMicrotasks()
+    h.fireSync()
+    await flushMicrotasks()
+    expect(h.aloneCalls()).toBe(2)
+    h.clock.advance(SERVER_CHECK_ALONE_TIMEOUT_MS - 1)
+    await flushMicrotasks()
+    expect(settled, 'post-sync alone still pending at 999 ms').toBe('pending')
+    h.clock.advance(1)
+    await flushMicrotasks()
+    expect(await p, 'post-sync alone times out false at 1000 ms').toBe(false)
+    h.aloneDefs[1].resolve('alone')
+    await flushMicrotasks()
+    expect(h.clock.pendingTimers()).toBe(0)
+  }
+  // Rejecting / throwing lock query AFTER in-sync -> returns false
+  for (const mode of ['reject', 'throw'] as const) {
+    let n = 0
+    const h = makeServerCheckHarness({
+      alone: () => {
+        if (++n === 1) return Promise.resolve('alone')
+        if (mode === 'throw') throw new Error('post-sync boom')
+        return Promise.reject(new Error('post-sync reject'))
+      },
+    })
+    const p = h.runner.check()
+    await flushMicrotasks()
+    h.reads[0].resolve(missingSnap())
+    await flushMicrotasks()
+    h.fireSync()
+    expect(await p, `post-sync alone ${mode} returns false`).toBe(false)
+  }
+})
+
+test('server check: an existing document or malformed snapshot fails closed with false', async () => {
+  for (const [label, snap] of [
+    ['existing document', existingSnap()],
+    ['null', null],
+    ['undefined', undefined],
+    ['missing exists()', {}],
+    ['non-boolean exists()', { exists: () => 'false' }],
+    ['throwing exists()', { exists: () => { throw new Error('bad') } }],
+  ] as const) {
+    const h = makeServerCheckHarness({ alone: () => Promise.resolve('alone') })
+    const p = h.runner.check()
+    await flushMicrotasks()
+    h.reads[0].resolve(snap)
+    await flushMicrotasks()
+    h.fireSync()
+    expect(await p, `${label} returns false`).toBe(false)
+  }
+})
+
+test('server check: two independent factories ask through deps.ask() with no shared key and zero arguments', async () => {
+  const argsA: unknown[][] = []
+  const argsB: unknown[][] = []
+  let syncA: () => void = () => {}
+  let syncB: () => void = () => {}
+  const readA = deferred<unknown>()
+  const readB = deferred<unknown>()
+
+  const a = createServerCheck({
+    canAsk: () => true,
+    alone: () => Promise.resolve('alone'),
+    activity: () => 0,
+    now: () => 100_000,
+    ask: (...args: unknown[]) => {
+      argsA.push(args)
+      return readA.promise
+    },
+    onSnapshotsInSync: cb => {
+      syncA = cb
+    },
+  })
+  const b = createServerCheck({
+    canAsk: () => true,
+    alone: () => Promise.resolve('alone'),
+    activity: () => 0,
+    now: () => 100_000,
+    ask: (...args: unknown[]) => {
+      argsB.push(args)
+      return readB.promise
+    },
+    onSnapshotsInSync: cb => {
+      syncB = cb
+    },
+  })
+
+  const pA = a.check()
+  const pB = b.check()
+  await flushMicrotasks()
+  expect(argsA, 'factory A calls ask() with no argument (no shared key)').toEqual([[]])
+  expect(argsB, 'factory B calls ask() with no argument (no shared key)').toEqual([[]])
+
+  let bSettled: boolean | 'pending' = 'pending'
+  void pB.then(v => (bSettled = v))
+  readA.resolve(missingSnap())
+  await flushMicrotasks()
+  syncA()
+  expect(await pA).toBe(true)
+  expect(bSettled, 'factory B stays independent of factory A').toBe('pending')
+
+  readB.resolve(missingSnap())
+  await flushMicrotasks()
+  syncB()
+  expect(await pB).toBe(true)
+})
+
+test('server check: a rejection or synchronous throw from ask gives false and never rejects', async () => {
+  const h = makeServerCheckHarness({ alone: () => Promise.resolve('alone') })
+  const p = h.runner.check()
+  await flushMicrotasks()
+  h.reads[0].reject(new Error('unavailable'))
+  expect(await p).toBe(false)
+
+  const hThrow = makeServerCheckHarness({
+    alone: () => Promise.resolve('alone'),
+    ask: () => {
+      throw new Error('sync boom')
+    },
+  })
+  expect(await hThrow.runner.check()).toBe(false)
+})
+
+test('server check: ineligible or stopped before call gives false with no alone query and no read', async () => {
+  let eligible = false
+  const h = makeServerCheckHarness({ canAsk: () => eligible })
+  expect(await h.runner.check()).toBe(false)
+  expect(h.aloneCalls()).toBe(0)
+  expect(h.askCalls()).toBe(0)
+
+  eligible = true
+  h.runner.stop()
+  expect(await h.runner.check()).toBe(false)
+  expect(h.aloneCalls()).toBe(0)
+  expect(h.askCalls()).toBe(0)
+})
+
+test('server check: stop() drains post-read in-sync waiters and pending alone waits as false (an unsettled read itself stays pending)', async () => {
+  // 1. stop() drains a waiter waiting on onSnapshotsInSync after read answered
+  {
+    const h = makeServerCheckHarness({ alone: () => Promise.resolve('alone') })
+    const p = h.runner.check()
+    await flushMicrotasks()
+    h.reads[0].resolve(missingSnap())
+    await flushMicrotasks()
+    h.runner.stop()
+    expect(await p).toBe(false)
+  }
+  // 2. stop() drains a pending alone() wait and clears its timer
+  {
+    const h = makeServerCheckHarness()
+    const p = h.runner.check()
+    await flushMicrotasks()
+    h.runner.stop()
+    expect(await p).toBe(false)
+    expect(h.clock.pendingTimers()).toBe(0)
+  }
+  // 3. canAsk turning false while read is in flight resolves false once read settles
+  {
+    let can = true
+    const h = makeServerCheckHarness({ canAsk: () => can, alone: () => Promise.resolve('alone') })
+    const p = h.runner.check()
+    await flushMicrotasks()
+    can = false
+    h.reads[0].resolve(missingSnap())
+    expect(await p).toBe(false)
+  }
+  // 4. An unsettled read itself stays pending even after stop()
+  {
+    const h = makeServerCheckHarness({ alone: () => Promise.resolve('alone') })
+    let settled: boolean | 'pending' = 'pending'
+    void h.runner.check().then(v => (settled = v))
+    await flushMicrotasks()
+    expect(h.askCalls()).toBe(1)
+    h.runner.stop()
+    await flushMicrotasks()
+    expect(settled, 'unsettled ask() stays pending after stop()').toBe('pending')
+  }
+})
+
+test('server check: storage activity between two alone samples gives false; quiet control gives true', async () => {
+  // Quiet control: activity unchanged from start through second alone -> true
+  {
+    const h = makeServerCheckHarness()
+    const p = h.runner.check()
+    await flushMicrotasks()
+    h.aloneDefs[0].resolve('alone')
+    await flushMicrotasks()
+    h.reads[0].resolve(missingSnap())
+    await flushMicrotasks()
+    h.fireSync()
+    await flushMicrotasks()
+    h.aloneDefs[1].resolve('alone')
+    expect(await p, 'quiet control resolves true').toBe(true)
+    expect(h.clock.pendingTimers()).toBe(0)
+  }
+
+  // Activity occurring at any stage between first sample and after second alone -> false
+  for (const stage of ['during-first-alone', 'during-read', 'before-sync', 'during-second-alone'] as const) {
+    const h = makeServerCheckHarness()
+    const p = h.runner.check()
+    await flushMicrotasks()
+    if (stage === 'during-first-alone') h.bumpActivity()
+    h.aloneDefs[0].resolve('alone')
+    await flushMicrotasks()
+    if (stage === 'during-read') h.bumpActivity()
+    h.reads[0].resolve(missingSnap())
+    await flushMicrotasks()
+    if (stage === 'before-sync') h.bumpActivity()
+    h.fireSync()
+    await flushMicrotasks()
+    if (stage === 'during-second-alone') h.bumpActivity()
+    h.aloneDefs[1].resolve('alone')
+    expect(await p, `storage activity (${stage}) vetoes release`).toBe(false)
+    expect(h.clock.pendingTimers()).toBe(0)
+  }
+})
+
+test('server check: lock answer age checked by clock in both phases (999 counts; 1000, 1500, -10 do not)', async () => {
+  // Phase 1 (before ask): clock jumps BEFORE timers are serviced
+  for (const [jumpMs, ok] of [
+    [999, true],
+    [1000, false],
+    [1500, false],
+    [-10, false],
+  ] as const) {
+    const h = makeServerCheckHarness()
+    const p = h.runner.check()
+    await flushMicrotasks()
+    h.clock.jump(jumpMs)
+    h.aloneDefs[0].resolve('alone')
+    await flushMicrotasks()
+    if (ok) {
+      expect(h.askCalls(), `phase 1 jump ${jumpMs} ms proceeds to ask`).toBe(1)
+      h.reads[0].resolve(missingSnap())
+      await flushMicrotasks()
+      h.fireSync()
+      await flushMicrotasks()
+      h.aloneDefs[1].resolve('alone')
+      expect(await p, `phase 1 jump ${jumpMs} ms resolves true`).toBe(true)
+    } else {
+      expect(h.askCalls(), `phase 1 jump ${jumpMs} ms issues zero reads`).toBe(0)
+      expect(await p, `phase 1 jump ${jumpMs} ms resolves false`).toBe(false)
+    }
+    expect(h.clock.pendingTimers(), `phase 1 jump ${jumpMs} ms clears timers`).toBe(0)
+  }
+
+  // Phase 2 (after in-sync): clock jumps BEFORE timers are serviced
+  for (const [jumpMs, ok] of [
+    [999, true],
+    [1000, false],
+    [1500, false],
+    [-10, false],
+  ] as const) {
+    const h = makeServerCheckHarness()
+    const p = h.runner.check()
+    await flushMicrotasks()
+    h.aloneDefs[0].resolve('alone')
+    await flushMicrotasks()
+    h.reads[0].resolve(missingSnap())
+    await flushMicrotasks()
+    h.fireSync()
+    await flushMicrotasks()
+    expect(h.aloneCalls()).toBe(2)
+    h.clock.jump(jumpMs)
+    h.aloneDefs[1].resolve('alone')
+    expect(await p, `phase 2 jump ${jumpMs} ms resolves ${ok}`).toBe(ok)
+    expect(h.clock.pendingTimers(), `phase 2 jump ${jumpMs} ms clears timers`).toBe(0)
+  }
+})
+
+test('server check: activity() throwing gives false and never rejects', async () => {
+  // Throwing before first lock query -> false with no alone query and no read
+  {
+    const h = makeServerCheckHarness({
+      activity: () => {
+        throw new Error('activity before boom')
+      },
+    })
+    expect(await h.runner.check()).toBe(false)
+    expect(h.aloneCalls()).toBe(0)
+    expect(h.askCalls()).toBe(0)
+  }
+  // Throwing after second lock query -> false
+  {
+    let calls = 0
+    const h = makeServerCheckHarness({
+      alone: () => Promise.resolve('alone'),
+      activity: () => {
+        if (++calls === 1) return 0
+        throw new Error('activity after boom')
+      },
+    })
+    const p = h.runner.check()
+    await flushMicrotasks()
+    h.reads[0].resolve(missingSnap())
+    await flushMicrotasks()
+    h.fireSync()
+    expect(await p).toBe(false)
+    expect(h.clock.pendingTimers()).toBe(0)
+  }
+})
+
+test('server check: never rejects even if onSnapshotsInSync or canAsk throws', async () => {
+  const r1 = createServerCheck({
+    canAsk: () => true,
+    alone: () => Promise.resolve('alone'),
+    activity: () => 0,
+    now: () => 100_000,
+    ask: () => Promise.resolve(missingSnap()),
+    onSnapshotsInSync: () => {
+      throw new Error('sub failed')
+    },
+  })
+  expect(await r1.check()).toBe(false)
+
+  const r2 = createServerCheck({
+    canAsk: () => {
+      throw new Error('canAsk boom')
+    },
+    alone: () => Promise.resolve('alone'),
+    activity: () => 0,
+    now: () => 100_000,
+    ask: () => Promise.resolve(missingSnap()),
+    onSnapshotsInSync: () => () => {},
+  })
+  expect(await r2.check()).toBe(false)
 })

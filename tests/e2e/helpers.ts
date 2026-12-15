@@ -71,8 +71,10 @@ declare global {
     _probe_liveness: (hiddenMs: number) => Promise<'ok' | 'timeout' | 'error' | 'stale'> // the resume probe, for a hide of that length
     _instance: { hidden_time: number; visible_time: number; sync_time: number; probe: unknown; reloaded: unknown } // this page's instance record, as published
     _instance_id: string | undefined // this page's instance record id (instances/<id>), set after sign-in
+    _primary: boolean // whether this window is the most recently focused live instance
     _server_confirmed: boolean // a current server revision applied (index.svelte markServerConfirmed; a secondary tab confirms on its own, see editor2.spec.ts)
     _server_current: boolean // the latest items snapshot came from the server, not the cache (updated at every snapshot; see lifecycle.spec.ts)
+    _server_check?: () => Promise<boolean> // one-question server check for item code (src/page_lifecycle.ts createServerCheck)
     __rendered: boolean // initial (chunked) rendering complete, required by _render_item
     _readonly: boolean
     _shared_origin: boolean
@@ -85,6 +87,7 @@ declare global {
         getFirestore: (app: unknown) => unknown
         doc: (db: unknown, ...segments: string[]) => unknown
         setDoc: (ref: unknown, data: Record<string, unknown>) => Promise<void>
+        onSnapshot: (ref: unknown, options: { includeMetadataChanges?: boolean }, onNext: (snap: { metadata: { fromCache: boolean } }) => void) => () => void
         waitForPendingWrites: (db: unknown) => Promise<void>
         terminate: (db: unknown) => Promise<void>
         clearIndexedDbPersistence: (db: unknown) => Promise<void>
