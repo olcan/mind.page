@@ -1202,6 +1202,13 @@ async function installSilentCut(page: Page) {
       released = true
       for (const r of heldNewRoutes.splice(0)) void r.continue().catch(() => {})
     },
+    restore() {
+      armed = false
+      failing = false
+      released = true
+      deadSid = null
+      for (const r of [...heldDeadRoutes.splice(0), ...heldNewRoutes.splice(0)]) void r.continue().catch(() => {})
+    },
     stats: () => ({ deadSid, handshakes }),
     async stop() {
       stopped = true
@@ -1846,10 +1853,13 @@ test('wake nudge: in the phone app with the released default, a silent cut holds
     expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'zero synthetic online dispatches').toBe(0)
     expect(cut.stats().handshakes, 'no Listen stream restart').toBe(handshakesAtCut)
     expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
+    await expect.poll(() => page.evaluate(() => window._wake_nudge_measure?.dry?.outcome ?? null), { timeout: 5_000 }).toBe('restart')
     const heldRe = /^wake: away 3m; no answer in \d+\.\d s; restart held \(the restart is off\)$/
-    const wakeLines = debugLogs.filter(l => l.startsWith('wake: '))
-    expect(wakeLines.length, 'exactly one wake log line').toBe(1)
-    expect(wakeLines[0], 'held log line with reason').toMatch(heldRe)
+    const wakeLines = () => debugLogs.filter(l => l.startsWith('wake: '))
+    await expect.poll(() => wakeLines().length, { timeout: 5_000 }).toBe(2)
+    expect(wakeLines()[0], 'held log line with reason').toMatch(heldRe)
+    expect(wakeLines()[1], 'dry decision log line').toBe('wake: with the proposed write check it would have requested a restart')
+    expect(await page.evaluate(() => window._wake_nudge_measure?.time), 'measure.time matches nudge.time').toBe(nudge?.time)
   } finally {
     await cut.stop()
   }
@@ -1887,11 +1897,16 @@ test('wake nudge: in the phone app with the released default, an unavailable rej
   expect(nudge?.reason, 'released default holds unavailable restart').toBe('the restart is off')
   expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'zero synthetic online dispatches').toBe(0)
   expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
-  const wakeLines = debugLogs.filter(l => l.startsWith('wake: '))
-  expect(wakeLines.length, 'exactly one wake log line').toBe(1)
-  expect(wakeLines[0], 'held log line for unavailable').toBe(
+  await expect.poll(() => page.evaluate(() => window._wake_nudge_measure?.dry?.outcome ?? null), { timeout: 5_000 }).toBe('restart')
+  const wakeLines = () => debugLogs.filter(l => l.startsWith('wake: '))
+  await expect.poll(() => wakeLines().length, { timeout: 5_000 }).toBe(2)
+  expect(wakeLines()[0], 'held log line for unavailable').toBe(
     'wake: away 3m; the read failed (unavailable); restart held (the restart is off)'
   )
+  expect(wakeLines()[1], 'dry decision log line for unavailable').toBe(
+    'wake: with the proposed write check it would have requested a restart'
+  )
+  expect(await page.evaluate(() => window._wake_nudge_measure?.time), 'measure.time matches nudge.time').toBe(nudge?.time)
   expect(pageErrors, 'no pageerror').toEqual([])
 })
 
@@ -1989,4 +2004,175 @@ test('wake nudge: a standalone probe taking over cancels an active nudge so a la
   expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
   expect(pageErrors, 'no pageerror').toEqual([])
 })
+test('wake measure: with the switch off on the phone app, a silent cut logs held, dry would-have-restarted, and late answer when the cut ends without reloading or dispatching online', async ({
+  page,
+}) => {
+  await asPhoneApp(page)
+  const cut = await installSilentCut(page)
+  const pageErrors: string[] = []
+  const debugLogs: string[] = []
+  page.on('pageerror', e => pageErrors.push(e.message))
+  page.on('console', msg => {
+    if (msg.type() === 'debug') debugLogs.push(msg.text())
+  })
+  try {
+    await loadReturning(page)
+    await instanceRecorded(page)
+    const before = await page.evaluate(() => window._init_time)
+    await cut.arm()
+    cut.release()
+    const handshakesAtCut = cut.stats().handshakes
+    await page.evaluate(() => {
+      ;(window as any).__e2e_online_dispatches = 0
+      window.addEventListener('online', () => (window as any).__e2e_online_dispatches++)
+    })
+    // Switch intentionally OFF (released default)
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 8_000 }).toBe('held')
+    await expect.poll(() => page.evaluate(() => window._wake_nudge_measure?.dry?.outcome ?? null), { timeout: 5_000 }).toBe('restart')
 
+    const nudge = await page.evaluate(() => window._wake_nudge)
+    expect(nudge?.reason, 'held because restart is off').toBe('the restart is off')
+    const wakeLines = () => debugLogs.filter(l => l.startsWith('wake: '))
+    await expect.poll(() => wakeLines().length, { timeout: 5_000 }).toBe(2)
+    expect(wakeLines()[0], 'held log line').toMatch(/^wake: away 3m; no answer in \d+\.\d s; restart held \(the restart is off\)$/)
+    expect(wakeLines()[1], 'dry line says would have requested a restart').toBe(
+      'wake: with the proposed write check it would have requested a restart'
+    )
+    expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'no online dispatch before cut ends').toBe(0)
+    expect(cut.stats().handshakes, 'no Listen stream restart before cut ends').toBe(handshakesAtCut)
+
+    // End the silent cut so the original wake read settles on its own
+    cut.restore()
+    await expect.poll(() => page.evaluate(() => window._wake_nudge_measure?.late?.outcome ?? null), { timeout: 15_000 }).toBe('ok')
+    await expect.poll(() => wakeLines().length, { timeout: 5_000 }).toBe(3)
+    expect(wakeLines()[2], 'late answer line after cut ends').toMatch(/^wake: the server answered \d+\.\d s after the wake$/)
+
+    const measure = await page.evaluate(() => window._wake_nudge_measure)
+    expect(measure?.time, 'measure belongs to this wake attempt').toBe(nudge?.time)
+    expect(measure?.dry?.outcome).toBe('restart')
+    expect(measure?.late?.outcome).toBe('ok')
+    expect(measure?.late?.ms).toBeGreaterThanOrEqual(2_500)
+    expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'zero synthetic online dispatches').toBe(0)
+    expect(await page.evaluate(() => window._init_time), 'page never reloaded').toBe(before)
+    expect(pageErrors, 'no pageerror').toEqual([])
+  } finally {
+    await cut.stop()
+  }
+})
+
+test('wake measure: a raw-SDK write with held acknowledgement keeps the page counter zero and makes the dry decision hold for pending writes', async ({
+  page,
+}) => {
+  await asPhoneApp(page)
+  const itemId = `e2e_wake_raw_write_${Date.now()}`
+  const LABEL = `#${itemId}`
+  const INITIAL = `${LABEL}\ninitial`
+  const X = `${LABEL}\nraw sdk edit X`
+  const Y = `${LABEL}\nother writer edit Y`
+  await writeAliceItem(itemId, INITIAL)
+
+  const cut = await installSilentCut(page)
+  const writeAck = await installWriteAckHold(page, itemId)
+  const { encryptWithSecret, decryptWithSecret } = await import('../../src/crypto.js')
+  const serverText = async () => {
+    const snap = await firestore().doc(`items/${itemId}`).get()
+    expect(snap.exists, 'item exists on server').toBe(true)
+    return JSON.parse(await decryptWithSecret(snap.data()!.cipher, secretFor(ALICE, PHRASE))).text as string
+  }
+
+  try {
+    await loadReturning(page)
+    await instanceRecorded(page)
+    await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', LABEL), { timeout: 15_000 }).toBe(INITIAL)
+    const before = await page.evaluate(() => window._init_time)
+
+    const pageErrors: string[] = []
+    const consoleErrors: string[] = []
+    const debugLogs: string[] = []
+    const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+    const projectId = laneProjectId()
+    page.on('pageerror', e => pageErrors.push(e.message))
+    page.on('console', msg => {
+      if (msg.type() === 'debug') debugLogs.push(msg.text())
+      if (msg.type() !== 'error') return
+      if (isEmulatorChannel400({ text: msg.text(), location: msg.location(), argsCount: msg.args().length }, { emulatorHost, projectId })) return
+      consoleErrors.push(msg.text())
+    })
+
+    // Wait for any startup writes (e.g. initial hidden store) to settle so `serverOpsInFlight`
+    // and `hiddenPersistence.owesAny()` are zero before holding the Write channel
+    await page.evaluate(() =>
+      Promise.race([
+        window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for startup writes')), 10_000)),
+      ])
+    )
+    await cut.arm()
+    cut.release()
+    const handshakesAtCut = cut.stats().handshakes
+    writeAck.hold()
+
+    // Submit an edit through the exposed raw SDK so the page's own serverOpsInFlight counter stays 0
+    const writeTime = Date.now()
+    const cipherX = await encryptWithSecret(JSON.stringify({ time: writeTime, attr: null, text: X }), secretFor(ALICE, PHRASE))
+    await page.evaluate(
+      ([id, uid, time, cipher]) => {
+        const fs = window.firebase.firestore
+        const db = fs.getFirestore(window.firebase)
+        ;(window as any).__e2e_raw_write = fs.setDoc(fs.doc(db, 'items', id), { user: uid, time, text: null, attr: null, cipher })
+        ;(window as any).__e2e_online_dispatches = 0
+        window.addEventListener('online', () => (window as any).__e2e_online_dispatches++)
+      },
+      [itemId, ALICE.uid, writeTime, cipherX] as const
+    )
+    await expect.poll(serverText, { timeout: 10_000 }).toBe(X)
+    expect(writeAck.posts(), 'raw write sent once so far').toBe(1)
+    expect((await saveState(page, LABEL))?.saving, 'page own item save was not started').toBeFalsy()
+
+    // Another writer sets Y on the server before the client's acknowledgement arrives
+    await writeAliceItem(itemId, Y)
+    expect(await serverText(), 'server now holds Y').toBe(Y)
+
+    // Switch intentionally OFF: wake triggers held (the restart is off), then dry decision holds for pending writes
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 8_000 }).toBe('held')
+    await expect.poll(() => page.evaluate(() => window._wake_nudge_measure?.dry?.outcome ?? null), { timeout: 5_000 }).toBe('held')
+
+    const nudge = await page.evaluate(() => window._wake_nudge)
+    const measure = await page.evaluate(() => window._wake_nudge_measure)
+    expect(nudge?.reason, 'primary outcome held because restart is off').toBe('the restart is off')
+    expect(measure?.time, 'measure belongs to this wake attempt').toBe(nudge?.time)
+    expect(measure?.dry?.outcome === 'held' ? measure.dry.reason : null, 'dry decision held by waitForPendingWrites').toBe(
+      'could not confirm pending writes cleared'
+    )
+    const wakeLines = () => debugLogs.filter(l => l.startsWith('wake: '))
+    await expect.poll(() => wakeLines().length, { timeout: 5_000 }).toBe(2)
+    expect(wakeLines()[0], 'held log line').toMatch(/^wake: away 3m; no answer in \d+\.\d s; restart held \(the restart is off\)$/)
+    expect(wakeLines()[1], 'dry line says pending writes could not be confirmed').toBe(
+      'wake: with the proposed write check it would have held (could not confirm pending writes cleared)'
+    )
+    expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'zero synthetic online dispatches').toBe(0)
+    expect(cut.stats().handshakes, 'no Listen stream restart').toBe(handshakesAtCut)
+    expect(await page.evaluate(() => window._init_time), 'page never reloaded').toBe(before)
+
+    // Release the held Write GET acknowledgement so the raw write settles cleanly
+    writeAck.release()
+    await page.evaluate(() =>
+      Promise.race([
+        (window as any).__e2e_raw_write,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for raw write to settle')), 10_000)),
+      ])
+    )
+    expect(await serverText(), 'server stays at Y (not overwritten by a replayed X)').toBe(Y)
+    expect(writeAck.posts(), 'raw write sent once only').toBe(1)
+    expect(pageErrors, 'no pageerror').toEqual([])
+    expect(consoleErrors, 'no console error').toEqual([])
+  } finally {
+    await writeAck.stop()
+    await cut.stop()
+    await firestore().collection('items').doc(itemId).delete().catch(() => {})
+  }
+})

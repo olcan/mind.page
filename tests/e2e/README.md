@@ -155,9 +155,11 @@ Notes on driving the app from tests:
   caller read, post-commit Write ACK held so a newer server edit is not overwritten, fast
   `unavailable` restart when offline/in backoff, hidden save under way holding restart,
   desktop/non-phone-app held with zero dispatches, released defaults holding both timer and
-  `unavailable` restarts in the phone app, another open window holding restart until closed, and
-  standalone probe takeover ignoring a late `unavailable` rejection; see `docs/mind_page.md` for
-  the rule and risks).
+  `unavailable` restarts in the phone app with dry-decision logging, another open window holding
+  restart until closed, standalone probe takeover ignoring a late `unavailable` rejection, the
+  switch-off phone-app measurement row (held, dry would-have-restarted, and late answer when the
+  cut ends), and a raw-SDK write with held acknowledgement keeping the page counter zero so the
+  dry decision holds for pending writes; see `docs/mind_page.md` for the rule and risks).
 
 Each item's golden is reviewed like any diff: if a change is intended, run `test:e2e:update` and
 commit the updated snapshot files.

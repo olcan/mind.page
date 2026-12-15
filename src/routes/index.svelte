@@ -5137,6 +5137,10 @@
     onRecord: facts => {
       window['_wake_nudge'] = facts
     },
+    // diagnostic record of the latest measured attempt ({ time, hidden_ms, dry?, late? }; see src/page_lifecycle.ts)
+    onMeasure: measure => {
+      window['_wake_nudge_measure'] = measure
+    },
     onRestart: now => {
       lastWakeRestartAt = now
       // Firestore's BrowserConnectivityMonitor listens on window `online` and calls restartNetwork
@@ -5153,6 +5157,7 @@
       instanceId
         ? rawGetDocFromServer(doc(getFirestore(firebase), 'instances', instanceId))
         : Promise.reject({ code: 'failed-precondition' }),
+    waitForPendingWrites: () => waitForPendingWrites(getFirestore(firebase)),
   })
   function onVisibilityChange() {
     if (document.visibilityState == 'hidden') {

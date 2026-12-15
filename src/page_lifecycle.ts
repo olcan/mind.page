@@ -155,22 +155,48 @@ export const PROBE_RELOAD_KEY = 'mindpage_probe_reload'
 // THE WAKE NUDGE (2026-12-14): after a hide >= 20 s while online and signed in, the page issues
 // one unwrapped `getDocFromServer` on its own instance record (shared with the 30-min probe when
 // due), which can wake an open-but-dead channel in 1 RTT where the old channel's request gets an
-// answer back (not for a silent black hole), and logs one `console.debug` line on every eligible
-// device. RELEASED: only the wake read (shared with the probe when due) and its log line; NO
-// restart runs (`WAKE_NUDGE_RESTART = false`). BUILT AND TESTED BUT OFF: both restarts (`timer` at
-// 3 s and `unavailable` fast path, enabled for rows/console via `window._wake_nudge_restart =
-// true`), limited to an iPhone Home Screen app (`navigator.platform === 'iPhone' &&
-// navigator.standalone === true`) when the fresh `navigator.locks.query()` snapshot (within
-// 0 <= age < 1 s; can be stale on delivery, not atomic exclusion) shows this tab's own
-// `mindpage-tab:` marker held and zero other held or pending markers, AND this page has none of
-// its own tracked writes/server-only reads in flight (heartbeat and this read excepted;
-// default-source reads, batches restored from an earlier load, and work starting after dispatch
-// are not seen), no owed hidden write, and (for `timer`) no pending 30-min probe; no restart on
-// desktop, iPad/iPod/Mac, in a browser tab, or when the tab-lock snapshot sees another marker,
-// misses this tab's own marker, or does not arrive within 1 s. With restarts off, the 3 s timer
-// and `unavailable` handler still record `held` (`the restart is off`) and log frequency without
-// querying locks, dispatching, or starting a follow-up read. After a restart request, one
-// follow-up read logs when it completes or times out at 20 s.
+// answer back (not for a silent black hole), and logs `console.debug` lines on every eligible
+// device. RELEASED: the wake read (shared with the probe when due), its console lines, and the
+// diagnostic measurement below; NO restart runs (`WAKE_NUDGE_RESTART = false`), no reload, no
+// prompt, no extra server read, and no change of the heartbeat.
+// MEASUREMENT (diagnostic only; never dispatches, restarts, or issues a follow-up read):
+// (A) On every device, after a timer-triggered `held` at 3 s the original read is still in flight;
+// when it settles later, log one late line (answered, failed with code, or `no answer 60 s after
+// the wake` once at or beyond `WAKE_NUDGE_LATE_TIMEOUT_MS` from attempt start; dropped silently on
+// cancel, a newer attempt, or an inconsistent backward clock jump — negative elapsed time at the
+// hold skips arming and a read dated before the hold is discarded without fabricating a timeout,
+// while dry processing still continues).
+// (B) On the iPhone Home Screen app alone, when `held` with `the restart is off` (both triggers),
+// run a dry decision for the PROPOSED rule (the real guards with `restartOn: true` plus the write
+// check below; the current switch-on path requests a restart right after `alone()` without waiting
+// on writes): synchronous refusals first, then `alone()` under the 1 s limit and fresh checks,
+// then (C) one bounded `waitForPendingWrites` (`WAKE_NUDGE_PENDING_WRITES_TIMEOUT_MS` = 250 ms,
+// also inside the 1 s limit from the lock query, keeping the outstanding flag until the SDK wait
+// settles because the deadline cannot cancel it and releasing it early could pile up callbacks)
+// and fresh checks again. On any read settlement (success or rejection, `unavailable` included),
+// an already-expired dry phase ends with that phase's timeout hold; only an in-time `unavailable`
+// rejection continues the dry decision. Logs one line qualified by `with the proposed write
+// check`: `it would have requested a restart`, `it would have held (<reason>)`, `it would not have
+// restarted (the server answered first)` if the original read succeeded within the active
+// deadline, or `it would not have restarted (the read failed: <code>)` on a non-`unavailable` read
+// rejection within the active deadline.
+// `window._wake_nudge` keeps its `WakeNudgeFacts` shape unchanged; `window._wake_nudge_measure`
+// records the latest measured attempt's `{ time, hidden_ms, dry?, late? }` (matching `time` to
+// `window._wake_nudge.time` for the same attempt; `dry`: `{ trigger, outcome: 'restart' | 'held' |
+// 'answered_first' | 'read_failed', reason?, code?, ms }` where `ms` is dry-decision duration from
+// lock-check start; `late`: `{ outcome: 'ok' | 'error' | 'timeout', ms, code? }` where `ms` counts
+// from the attempt's start).
+// BUILT AND TESTED BUT OFF: both restarts (`timer` at 3 s and `unavailable` fast path, enabled for
+// rows/console via `window._wake_nudge_restart = true`), limited to an iPhone Home Screen app
+// (`navigator.platform === 'iPhone' && navigator.standalone === true`) when the fresh
+// `navigator.locks.query()` snapshot (within 0 <= age < 1 s; can be stale on delivery, not atomic
+// exclusion) shows this tab's own `mindpage-tab:` marker held and zero other held or pending
+// markers, AND this page has none of its own tracked writes/server-only reads in flight (heartbeat
+// and this read excepted; default-source reads, batches restored from an earlier load, and work
+// starting after dispatch are not seen), no owed hidden write, and (for `timer`) no pending 30-min
+// probe; no restart on desktop, iPad/iPod/Mac, in a browser tab, or when the tab-lock snapshot
+// sees another marker, misses this tab's own marker, or does not arrive within 1 s. After a
+// restart request, one follow-up read logs when it completes or times out at 20 s.
 // FIRST RULE: never reloads or prompts; the only visible output is the console debug lines the
 // owner asked for (summary dot + header console entries).
 // RISKS (both triggers): (a) with restarts on, replacing a slow working stream (`timer`) OR
@@ -188,6 +214,8 @@ export const WAKE_NUDGE_RESTART_MS = 3_000
 export const WAKE_NUDGE_COOLDOWN_MS = 10_000
 export const WAKE_NUDGE_ALONE_TIMEOUT_MS = 1_000
 export const WAKE_NUDGE_FOLLOWUP_TIMEOUT_MS = 20_000
+export const WAKE_NUDGE_LATE_TIMEOUT_MS = 60_000
+export const WAKE_NUDGE_PENDING_WRITES_TIMEOUT_MS = 250
 // Off as released for both triggers until the hidden-save retry is fixed or risk (a) is explicitly accepted
 export const WAKE_NUDGE_RESTART = false
 export type WakeNudgeAction = 'none' | 'read' | 'nudge'
@@ -208,12 +236,28 @@ export type WakeNudgeHoldReason =
   | 'a check under way'
   | 'just restarted'
   | 'hidden or offline'
+export type WakeNudgeDryHoldReason = WakeNudgeHoldReason | 'could not confirm pending writes cleared'
 export type WakeNudgeFacts = {
   time: number
   hidden_ms: number
   ms: number
   outcome: WakeNudgeOutcome
   reason?: WakeNudgeHoldReason
+}
+export type WakeNudgeDryResult =
+  | { trigger: WakeNudgeTrigger; outcome: 'restart'; ms: number }
+  | { trigger: WakeNudgeTrigger; outcome: 'held'; reason: WakeNudgeDryHoldReason; ms: number }
+  | { trigger: WakeNudgeTrigger; outcome: 'answered_first'; ms: number }
+  | { trigger: WakeNudgeTrigger; outcome: 'read_failed'; code?: string; ms: number }
+export type WakeNudgeLateResult =
+  | { outcome: 'ok'; ms: number }
+  | { outcome: 'error'; ms: number; code?: string }
+  | { outcome: 'timeout'; ms: number }
+export type WakeNudgeMeasure = {
+  time: number
+  hidden_ms: number
+  dry?: WakeNudgeDryResult
+  late?: WakeNudgeLateResult
 }
 export type WakeNudgeRestartFacts = {
   phoneApp: boolean
@@ -310,9 +354,28 @@ export function formatWakeFollowupLog(result: WakeFollowupResult): string {
   return `wake: the read after the restart failed (${result.code || 'unknown'})`
 }
 
-// owns the active nudge attempt, its async alone() check, its follow-up read, and all timers: the
-// sole `clearTimer` in attempt handlers lives inside `record` after its ownership guard, so a stale
-// callback or expiry timer can never cancel a newer attempt's timer
+export function formatWakeLateLog(result: WakeNudgeLateResult): string {
+  if (result.outcome == 'ok') return `wake: the server answered ${formatSec(result.ms)} s after the wake`
+  if (result.outcome == 'timeout') return `wake: no answer ${Math.round(Math.max(0, result.ms) / 1000)} s after the wake`
+  return `wake: the read failed ${formatSec(result.ms)} s after the wake (${result.code || 'unknown'})`
+}
+
+export function formatWakeDryLog(result: WakeNudgeDryResult): string {
+  if (result.outcome == 'restart') return 'wake: with the proposed write check it would have requested a restart'
+  if (result.outcome == 'answered_first')
+    return 'wake: with the proposed write check it would not have restarted (the server answered first)'
+  if (result.outcome == 'read_failed')
+    return `wake: with the proposed write check it would not have restarted (the read failed: ${result.code || 'unknown'})`
+  return `wake: with the proposed write check it would have held (${result.reason})`
+}
+
+const ageValid = (age: number, limit: number) => age >= 0 && age < limit
+
+// owns the active nudge attempt, its async alone() check, its follow-up read, its diagnostic
+// late-answer/dry-decision measurement, and all timers: every timer clearance lives behind the
+// attempt ownership guard (`id == attempt`), so a stale callback or timer can never cancel a newer
+// attempt's timer; `pendingWritesWaitInFlight` spans attempts until the SDK wait settles (the
+// deadline cannot cancel it, and releasing the flag early could pile up callbacks)
 export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(deps: {
   now: () => number
   setTimer: (fn: () => void, ms: number) => Timer
@@ -322,12 +385,17 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
   onRecord: (facts: WakeNudgeFacts) => void
   onRestart: (now: number) => void
   onLog?: (line: string) => void
+  onMeasure?: (measure: WakeNudgeMeasure) => void
   followupRead?: () => Promise<unknown>
+  waitForPendingWrites?: () => Promise<unknown>
 }) {
   let attempt = 0
   let timer: Timer | undefined
   let expiryTimer: Timer | undefined
   let followupTimer: Timer | undefined
+  let lateTimer: Timer | undefined
+  let dryTimer: Timer | undefined
+  let pendingWritesWaitInFlight = false
   const clearAllTimers = () => {
     deps.clearTimer(timer)
     timer = undefined
@@ -335,6 +403,10 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
     expiryTimer = undefined
     deps.clearTimer(followupTimer)
     followupTimer = undefined
+    deps.clearTimer(lateTimer)
+    lateTimer = undefined
+    deps.clearTimer(dryTimer)
+    dryTimer = undefined
   }
   const cancel = () => {
     attempt++
@@ -346,7 +418,16 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
     const started = deps.now()
     let settled = false,
       recorded = false,
-      askingAlone = false
+      askingAlone = false,
+      lateHoldElapsed: number | undefined,
+      dryPhase: 'idle' | 'alone' | 'writes' | 'done' = 'idle',
+      dryStarted = 0,
+      dryWaitStarted = 0,
+      dryTrigger: WakeNudgeTrigger = 'timer'
+    const measure: WakeNudgeMeasure = { time: started, hidden_ms: hiddenMs }
+    const emitMeasure = () => {
+      deps.onMeasure?.({ ...measure })
+    }
     const record = (
       outcome: WakeNudgeOutcome,
       now = deps.now(),
@@ -391,15 +472,152 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
       )
       p.then(() => endFollowup({ outcome: 'ok', ms: deps.now() - restartAt }), onError)
     }
+    const endLate = (res: WakeNudgeLateResult) => {
+      if (lateHoldElapsed === undefined || id != attempt) return
+      const holdElapsed = lateHoldElapsed
+      lateHoldElapsed = undefined
+      deps.clearTimer(lateTimer)
+      lateTimer = undefined
+      if (res.outcome != 'timeout') {
+        if (res.ms < holdElapsed) return
+        if (res.ms >= WAKE_NUDGE_LATE_TIMEOUT_MS) res = { outcome: 'timeout', ms: WAKE_NUDGE_LATE_TIMEOUT_MS }
+      }
+      measure.late = res
+      emitMeasure()
+      deps.onLog?.(formatWakeLateLog(res))
+    }
+    const startLate = (now: number) => {
+      if (lateHoldElapsed !== undefined || settled || id != attempt) return
+      const elapsed = now - started
+      if (elapsed < 0) return
+      lateHoldElapsed = elapsed
+      if (elapsed >= WAKE_NUDGE_LATE_TIMEOUT_MS) {
+        endLate({ outcome: 'timeout', ms: WAKE_NUDGE_LATE_TIMEOUT_MS })
+        return
+      }
+      lateTimer = deps.setTimer(
+        () => endLate({ outcome: 'timeout', ms: WAKE_NUDGE_LATE_TIMEOUT_MS }),
+        WAKE_NUDGE_LATE_TIMEOUT_MS - elapsed
+      )
+    }
+    const dryExpiredReason = (now: number): WakeNudgeDryHoldReason | null => {
+      if (dryPhase == 'alone') {
+        return ageValid(now - dryStarted, WAKE_NUDGE_ALONE_TIMEOUT_MS) ? null : 'other windows unknown'
+      }
+      if (dryPhase == 'writes') {
+        return ageValid(now - dryStarted, WAKE_NUDGE_ALONE_TIMEOUT_MS) &&
+          ageValid(now - dryWaitStarted, WAKE_NUDGE_PENDING_WRITES_TIMEOUT_MS)
+          ? null
+          : 'could not confirm pending writes cleared'
+      }
+      return null
+    }
+    const endDry = (res: WakeNudgeDryResult) => {
+      if (dryPhase == 'idle' || dryPhase == 'done' || id != attempt) return
+      dryPhase = 'done'
+      deps.clearTimer(dryTimer)
+      dryTimer = undefined
+      measure.dry = res
+      emitMeasure()
+      deps.onLog?.(formatWakeDryLog(res))
+    }
+    const startDry = (now: number, trigger: WakeNudgeTrigger, initialSync?: WakeNudgeSyncFacts) => {
+      if (dryPhase != 'idle' || id != attempt) return
+      dryPhase = 'alone'
+      dryStarted = now
+      dryTrigger = trigger
+      const sync = initialSync ?? deps.restartFacts(now)
+      const syncReason = wakeNudgeHoldReason({ ...sync, restartOn: true, alone: 'alone', trigger, allowRestart })
+      if (syncReason) return endDry({ trigger, outcome: 'held', reason: syncReason, ms: 0 })
+      dryTimer = deps.setTimer(() => {
+        if (dryPhase != 'alone' || id != attempt) return
+        endDry({ trigger, outcome: 'held', reason: 'other windows unknown', ms: Math.max(0, deps.now() - dryStarted) })
+      }, WAKE_NUDGE_ALONE_TIMEOUT_MS)
+      const startWritesWait = (waitStarted: number, aloneAge: number) => {
+        if (dryPhase != 'alone' || id != attempt) return
+        dryPhase = 'writes'
+        dryWaitStarted = waitStarted
+        const holdPending = (at: number) =>
+          endDry({
+            trigger,
+            outcome: 'held',
+            reason: 'could not confirm pending writes cleared',
+            ms: Math.max(0, at - dryStarted),
+          })
+        if (pendingWritesWaitInFlight || !deps.waitForPendingWrites) return holdPending(waitStarted)
+        let wp: Promise<unknown>
+        try {
+          wp = deps.waitForPendingWrites()
+        } catch {
+          holdPending(waitStarted)
+          return
+        }
+        pendingWritesWaitInFlight = true
+        const clearWait = () => {
+          pendingWritesWaitInFlight = false
+        }
+        if (dryPhase != 'writes' || id != attempt) {
+          wp.then(clearWait, clearWait)
+          return
+        }
+        const waitLimit = Math.min(WAKE_NUDGE_PENDING_WRITES_TIMEOUT_MS, WAKE_NUDGE_ALONE_TIMEOUT_MS - aloneAge)
+        dryTimer = deps.setTimer(() => {
+          if (dryPhase != 'writes' || id != attempt) return
+          holdPending(deps.now())
+        }, waitLimit)
+        wp.then(
+          () => {
+            pendingWritesWaitInFlight = false
+            if (dryPhase != 'writes' || id != attempt) return
+            const doneNow = deps.now()
+            if (dryExpiredReason(doneNow)) return holdPending(doneNow)
+            const fresh = deps.restartFacts(doneNow)
+            const reason = wakeNudgeHoldReason({ ...fresh, restartOn: true, alone: 'alone', trigger, allowRestart })
+            if (reason) return endDry({ trigger, outcome: 'held', reason, ms: Math.max(0, doneNow - dryStarted) })
+            endDry({ trigger, outcome: 'restart', ms: Math.max(0, doneNow - dryStarted) })
+          },
+          () => {
+            pendingWritesWaitInFlight = false
+            if (dryPhase != 'writes' || id != attempt) return
+            holdPending(deps.now())
+          }
+        )
+      }
+      const onDryAlone = (state: WakeNudgeAloneState) => {
+        if (dryPhase != 'alone' || id != attempt) return
+        deps.clearTimer(dryTimer)
+        dryTimer = undefined
+        const resolvedNow = deps.now()
+        const alone: WakeNudgeAloneState = dryExpiredReason(resolvedNow) ? 'unknown' : state
+        const fresh = deps.restartFacts(resolvedNow)
+        const reason = wakeNudgeHoldReason({ ...fresh, restartOn: true, alone, trigger, allowRestart })
+        if (reason) return endDry({ trigger, outcome: 'held', reason, ms: Math.max(0, resolvedNow - dryStarted) })
+        startWritesWait(resolvedNow, resolvedNow - dryStarted)
+      }
+      let p: Promise<WakeNudgeAloneState>
+      try {
+        p = deps.alone()
+      } catch {
+        onDryAlone('unknown')
+        return
+      }
+      p.then(
+        v => onDryAlone(v == 'alone' || v == 'other' ? v : 'unknown'),
+        () => onDryAlone('unknown')
+      )
+    }
     const finish = (
       outcome: WakeNudgeOutcome,
       now = deps.now(),
-      detail?: { reason?: WakeNudgeHoldReason; trigger?: WakeNudgeTrigger; code?: string }
+      detail?: { reason?: WakeNudgeHoldReason; trigger?: WakeNudgeTrigger; code?: string; sync?: WakeNudgeSyncFacts }
     ) => {
       if (!record(outcome, now, detail)) return
       if (outcome == 'restart') {
         deps.onRestart(now)
         startFollowup(now)
+      } else if (outcome == 'held') {
+        if (detail?.trigger == 'timer' && !settled) startLate(now)
+        if (detail?.reason == 'the restart is off' && detail.trigger) startDry(now, detail.trigger, detail.sync)
       }
     }
     const checkRestart = (trigger: WakeNudgeTrigger) => {
@@ -407,7 +625,7 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
       const now = deps.now()
       const sync = deps.restartFacts(now)
       const syncReason = wakeNudgeHoldReason({ ...sync, alone: 'alone', trigger, allowRestart })
-      if (syncReason) return finish('held', now, { reason: syncReason, trigger })
+      if (syncReason) return finish('held', now, { reason: syncReason, trigger, sync })
       askingAlone = true
       expiryTimer = deps.setTimer(() => {
         if (recorded || id != attempt) return
@@ -420,7 +638,7 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
         const alone: WakeNudgeAloneState = age >= 0 && age < WAKE_NUDGE_ALONE_TIMEOUT_MS ? state : 'unknown'
         const fresh = deps.restartFacts(resolvedNow)
         const reason = wakeNudgeHoldReason({ ...fresh, alone, trigger, allowRestart })
-        if (reason) finish('held', resolvedNow, { reason, trigger })
+        if (reason) finish('held', resolvedNow, { reason, trigger, sync: fresh })
         else finish('restart', resolvedNow, { trigger })
       }
       let p: Promise<WakeNudgeAloneState>
@@ -438,14 +656,40 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
     read.then(
       () => {
         settled = true
-        finish('ok')
+        if (id != attempt) return
+        if (!recorded) return finish('ok')
+        const now = deps.now()
+        endLate({ outcome: 'ok', ms: now - started })
+        if (id != attempt) return
+        if (dryPhase == 'alone' || dryPhase == 'writes') {
+          const expired = dryExpiredReason(now)
+          endDry(
+            expired
+              ? { trigger: dryTrigger, outcome: 'held', reason: expired, ms: Math.max(0, now - dryStarted) }
+              : { trigger: dryTrigger, outcome: 'answered_first', ms: Math.max(0, now - dryStarted) }
+          )
+        }
       },
       err => {
         settled = true
-        if (recorded || id != attempt) return
+        if (id != attempt) return
         const code = (err as { code?: unknown } | null)?.code
-        if (code === 'unavailable') return checkRestart('unavailable')
-        finish('error', deps.now(), { code: typeof code == 'string' ? code : undefined })
+        const errCode = typeof code == 'string' ? code : undefined
+        if (!recorded) {
+          if (code === 'unavailable') return checkRestart('unavailable')
+          return finish('error', deps.now(), { code: errCode })
+        }
+        const now = deps.now()
+        endLate({ outcome: 'error', ms: now - started, code: errCode })
+        if (id != attempt) return
+        if (dryPhase == 'alone' || dryPhase == 'writes') {
+          const expired = dryExpiredReason(now)
+          if (expired) {
+            endDry({ trigger: dryTrigger, outcome: 'held', reason: expired, ms: Math.max(0, now - dryStarted) })
+          } else if (code !== 'unavailable') {
+            endDry({ trigger: dryTrigger, outcome: 'read_failed', code: errCode, ms: Math.max(0, now - dryStarted) })
+          }
+        }
       }
     )
     timer = deps.setTimer(() => {
