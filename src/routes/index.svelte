@@ -12229,10 +12229,12 @@
 
             // update user info (email, name, etc) in users collection
             const userInfo = Object.assign(JSON.parse(userInfoString), { lastUpdateAt: Date.now() })
+            const profileUid = user.uid
             // MERGE, not replace: a bare set() replaces the whole document, which would erase the
             // kdf salt/version metadata stage 2 stores here — losing the salt makes every v1
             // ciphertext permanently undecryptable (review 79/83; rules-pinned in rules.spec.ts)
-            setDoc(doc(getFirestore(firebase), 'users', user.uid), userInfo, { merge: true }).catch(console.error)
+            const writeUserInfo = () =>
+              setDoc(doc(getFirestore(firebase), 'users', profileUid), userInfo, { merge: true }).catch(console.error)
 
             // NOTE: olcans@gmail.com signed in as "admin" will ACT as anonymous account
             //       (this is the only case where user != getAuth(firebase).currentUser)
@@ -12277,6 +12279,20 @@
                 },
                 e => console.error('kdf reader acquisition failed:', e)
               )
+
+            // sequence the user-info merge behind KDF profile resolution/provisioning so this tab's
+            // own `setDoc(users/{uid})` does not race `provisionKdfProfile` on the same document;
+            // offline loads resolve `profilePending` to null and still queue `writeUserInfo`
+            const pendingProfile = !admin && kdfEnabled() ? kdfSession.profilePending() : null
+            if (pendingProfile) {
+              const profileGeneration = kdfSession.generation()
+              const flushUserInfo = () => {
+                if (user?.uid === profileUid && kdfSession.generation() === profileGeneration) void writeUserInfo()
+              }
+              void pendingProfile.then(flushUserInfo, flushUserInfo)
+            } else {
+              void writeUserInfo()
+            }
           }
 
           // note we initialize firebase even in anonymous mode, because (1) we can fallback to initial snapshot if items are not preloaded, and (2) we allow one-way sync of anonymous items from admin account

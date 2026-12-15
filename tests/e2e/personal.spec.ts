@@ -1,10 +1,10 @@
 import { EventEmitter } from 'events'
 import http from 'http'
-import { expect, test, type Page, type Route } from '@playwright/test'
+import { expect, test, type Page, type Request, type Route } from '@playwright/test'
 import { FieldValue } from 'firebase-admin/firestore'
 import { isolateEmulatorWebChannelPosts, type WebChannelTransport } from './emulator_webchannel.js'
 import { OWED_STORE_CLEANUPS_KEY, parseOwedStoreCleanups } from '../../src/hidden_gc.js'
-import { ALICE, customToken, firestore, loadUser, secretFor, waitForApp, lanePort, laneProjectId } from './helpers.js'
+import { ALICE, customToken, firestore, loadUser, secretFor, waitForApp, lanePort, laneProjectId, type TestUser } from './helpers.js'
 import { isPermissionError } from './permission_lines.js'
 // @ts-expect-error host.js is plain js shared with the node server, without a declaration file
 import { SHARED_LOCAL_HOST } from '../../src/host.js'
@@ -1604,6 +1604,363 @@ test('STAGE 3 WRITER: real acquisition, lazy v1 text/bytes writes, coexistence, 
       localStorage.removeItem('mindpage_key1')
     })
   }
+})
+
+function stripUrlQuery(url: string): string {
+  return url.replace(/\?.*$/, '')
+}
+
+function writeChannelUpdatesUser(postData: string | null, uid: string): boolean {
+  if (!postData) return false
+  const suffix = `/documents/users/${uid}`
+  const params = new URLSearchParams(postData)
+  for (const [k, v] of params.entries()) {
+    if (!/^req\d+___data__$/.test(k)) continue
+    try {
+      const parsed = JSON.parse(v) as { writes?: { update?: { name?: string } }[] }
+      if (parsed.writes?.some(w => typeof w?.update?.name == 'string' && w.update.name.endsWith(suffix))) return true
+    } catch {}
+  }
+  return false
+}
+
+function commitUpdatesUser(postData: string | null, uid: string): boolean {
+  if (!postData) return false
+  const suffix = `/documents/users/${uid}`
+  try {
+    const parsed = JSON.parse(postData) as { writes?: { update?: { name?: string } }[] }
+    return Boolean(parsed.writes?.some(w => typeof w?.update?.name == 'string' && w.update.name.endsWith(suffix)))
+  } catch {
+    return false
+  }
+}
+
+async function cleanupDedicatedUser(uid: string): Promise<number> {
+  let refused = 0
+  const del = async (ref: FirebaseFirestore.DocumentReference) => {
+    try {
+      await ref.delete()
+    } catch {
+      refused++
+    }
+  }
+  await del(firestore().collection('users').doc(uid))
+  for (const col of ['items', 'history', 'instances']) {
+    try {
+      const snap = await firestore().collection(col).where('user', '==', uid).get()
+      for (const d of snap.docs) await del(d.ref)
+    } catch {
+      refused++
+    }
+  }
+  return refused
+}
+
+test('first sign-in commits the kdf profile before sending the plain user-info write (no 409)', async ({ page }) => {
+  const FRESH_USER: TestUser = {
+    uid: 'kdf_signin_order_e2e',
+    displayName: 'SignIn Order Test',
+    email: 'signin_order@e2e.test',
+  }
+  expect(await cleanupDedicatedUser(FRESH_USER.uid), 'clean precondition').toBe(0)
+  expect((await firestore().collection('users').doc(FRESH_USER.uid).get()).exists, 'absent user doc').toBe(false)
+
+  let seq = 0
+  const events: { seq: number; kind: 'commit-res' | 'plain-write-req'; status?: number }[] = []
+  const commitReqs = new WeakSet<Request>()
+  const responses409: string[] = []
+
+  const onRequest = (req: Request) => {
+    if (req.method() != 'POST') return
+    const cleanUrl = stripUrlQuery(req.url())
+    if (/\/documents:commit$/.test(cleanUrl) && commitUpdatesUser(req.postData(), FRESH_USER.uid)) {
+      commitReqs.add(req)
+    } else if (/\/Write\/channel/.test(cleanUrl) && writeChannelUpdatesUser(req.postData(), FRESH_USER.uid)) {
+      events.push({ seq: ++seq, kind: 'plain-write-req' })
+    }
+  }
+  const onResponse = (res: { status: () => number; url: () => string; request: () => Request }) => {
+    if (res.status() == 409) responses409.push(stripUrlQuery(res.url()))
+    if (commitReqs.has(res.request())) events.push({ seq: ++seq, kind: 'commit-res', status: res.status() })
+  }
+
+  let refusedDeletes = 0
+  page.on('request', onRequest)
+  page.on('response', onResponse)
+  try {
+    await loadUser(page, FRESH_USER)
+    await expect
+      .poll(() => events.some(e => e.kind == 'commit-res' && e.status == 200), {
+        timeout: 30_000,
+        message: 'kdf provisioning documents:commit answered 200',
+      })
+      .toBe(true)
+    await expect
+      .poll(() => events.some(e => e.kind == 'plain-write-req'), {
+        timeout: 30_000,
+        message: 'plain Write/channel update of users/<uid> sent',
+      })
+      .toBe(true)
+    await expect
+      .poll(
+        async () => {
+          const data = (await firestore().collection('users').doc(FRESH_USER.uid).get()).data()
+          return Boolean(data?.kdf?.salt && data?.email && typeof data?.lastUpdateAt == 'number')
+        },
+        { timeout: 30_000, message: 'users/<uid> holds both kdf profile and user info' }
+      )
+      .toBe(true)
+
+    const commit200Seq = events.find(e => e.kind == 'commit-res' && e.status == 200)!.seq
+    const firstPlainWriteSeq = events.find(e => e.kind == 'plain-write-req')!.seq
+    expect(
+      commit200Seq,
+      'documents:commit 200 on users/<uid> must precede the first plain write of users/<uid>'
+    ).toBeLessThan(firstPlainWriteSeq)
+    expect(responses409, 'zero 409 responses').toEqual([])
+
+    const data = (await firestore().collection('users').doc(FRESH_USER.uid).get()).data()!
+    expect(data.kdf?.v).toBe(1)
+    expect(data.kdf?.salt).toMatch(/^[A-Za-z0-9+/]{21}[AQgw]==$/)
+    expect(data.uid).toBe(FRESH_USER.uid)
+    expect(data.email).toBe(FRESH_USER.email)
+    expect(data.displayName).toBe(FRESH_USER.displayName)
+    expect(typeof data.lastUpdateAt).toBe('number')
+  } finally {
+    page.off('request', onRequest)
+    page.off('response', onResponse)
+    refusedDeletes = await cleanupDedicatedUser(FRESH_USER.uid)
+  }
+  expect(refusedDeletes, 'all cleanup deletes accepted').toBe(0)
+})
+
+test('a rejected kdf profile flight still sends the plain user-info write', async ({ page }) => {
+  const REJECT_USER: TestUser = {
+    uid: 'kdf_profile_reject_e2e',
+    displayName: 'Profile Reject Test',
+    email: 'profile_reject@e2e.test',
+  }
+  expect(await cleanupDedicatedUser(REJECT_USER.uid), 'clean precondition').toBe(0)
+  expect((await firestore().collection('users').doc(REJECT_USER.uid).get()).exists, 'absent user doc').toBe(false)
+
+  let rejectedBatchGets = 0
+  let sawRejection = false
+  const onConsole = (msg: { type: () => string; text: () => string }) => {
+    if (msg.type() == 'error' && msg.text().includes('kdf reader acquisition failed:')) sawRejection = true
+  }
+  const failBatchGet = async (route: Route) => {
+    const body = route.request().postData() ?? ''
+    if (body.includes(`/documents/users/${REJECT_USER.uid}`)) {
+      rejectedBatchGets++
+      await route.fulfill({
+        status: 400,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          error: { code: 400, message: 'e2e forced profile batchGet failure', status: 'INVALID_ARGUMENT' },
+        }),
+      })
+      return
+    }
+    await route.continue()
+  }
+
+  let refusedDeletes = 0
+  page.on('console', onConsole)
+  await page.route('**/documents:batchGet**', failBatchGet)
+  try {
+    await loadUser(page, REJECT_USER)
+    await expect
+      .poll(() => rejectedBatchGets, { timeout: 30_000, message: 'profile batchGet rejected' })
+      .toBeGreaterThan(0)
+    await expect
+      .poll(() => sawRejection, { timeout: 30_000, message: 'kdf acquisition rejected on profile failure' })
+      .toBe(true)
+    await expect
+      .poll(
+        async () => {
+          const data = (await firestore().collection('users').doc(REJECT_USER.uid).get()).data()
+          return data
+            ? {
+                uid: data.uid,
+                email: data.email,
+                displayName: data.displayName,
+                hasLastUpdateAt: typeof data.lastUpdateAt == 'number',
+                hasKdf: data.kdf !== undefined,
+              }
+            : null
+        },
+        { timeout: 15_000, message: 'plain user-info write still landed after rejected profile flight' }
+      )
+      .toEqual({
+        uid: REJECT_USER.uid,
+        email: REJECT_USER.email,
+        displayName: REJECT_USER.displayName,
+        hasLastUpdateAt: true,
+        hasKdf: false,
+      })
+  } finally {
+    page.off('console', onConsole)
+    await page.unroute('**/documents:batchGet**', failBatchGet).catch(() => {})
+    refusedDeletes = await cleanupDedicatedUser(REJECT_USER.uid)
+  }
+  expect(refusedDeletes, 'all cleanup deletes accepted').toBe(0)
+})
+
+test('offline reload while the stack is unreachable still restores kdf keys and queues user-info', async ({ page }) => {
+  const OFFLINE_USER: TestUser = {
+    uid: 'kdf_offline_reload_e2e',
+    displayName: 'Offline Reload Test',
+    email: 'offline_reload@e2e.test',
+  }
+  const SALT = 'BwcHBwcHBwcHBwcHBwcHBw=='
+  const KEY_BYTES = new Uint8Array(32).map((_, i) => 64 + i)
+  const KEY_B64 = 'QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8='
+  const { encryptV1Text, importV1Key } = await import('../../src/crypto.js')
+  const v1key = await importV1Key(KEY_BYTES)
+  expect(await cleanupDedicatedUser(OFFLINE_USER.uid), 'clean precondition').toBe(0)
+
+  await firestore()
+    .collection('users')
+    .doc(OFFLINE_USER.uid)
+    .set({ kdf: { v: 1, salt: SALT } }, { merge: true })
+  await firestore()
+    .collection('items')
+    .doc('e2e-offline-v1')
+    .set({
+      user: OFFLINE_USER.uid,
+      time: Date.now(),
+      hidden: false,
+      text: null,
+      attr: null,
+      cipher: await encryptV1Text(JSON.stringify({ text: '#e2e_offline_v1 offline v1 fixture 88888', attr: null }), v1key),
+    })
+
+  const blockStack = (route: Route) => route.abort('internetdisconnected')
+  let refusedDeletes = 0
+  try {
+    // 1. warm the browser profile online with the complete bound key pair under the default-on reader
+    await page.goto('/')
+    await page.evaluate(
+      ([uid, salt, key, v0]) => {
+        localStorage.removeItem('mindpage_kdf')
+        localStorage.setItem('mindpage_secret', v0)
+        localStorage.setItem('mindpage_key1', JSON.stringify({ uid, v: 1, salt, key, v0 }))
+      },
+      [OFFLINE_USER.uid, SALT, KEY_B64, secretFor(OFFLINE_USER, PHRASE)]
+    )
+    await loadUser(page, OFFLINE_USER)
+    await waitForApp(page)
+    await expect.poll(() => page.evaluate(() => (window as any).__kdfReady), { timeout: 30_000 }).toBe(true)
+    await expect
+      .poll(() => page.evaluate(() => window._item('#e2e_offline_v1', true)?.text ?? null), { timeout: 30_000 })
+      .toContain('offline v1 fixture 88888')
+
+    let beforeLastUpdateAt = 0
+    await expect
+      .poll(
+        async () => {
+          const data = (await firestore().collection('users').doc(OFFLINE_USER.uid).get()).data()
+          beforeLastUpdateAt = typeof data?.lastUpdateAt == 'number' ? data.lastUpdateAt : 0
+          return beforeLastUpdateAt > 0
+        },
+        { timeout: 30_000, message: 'online sign-in wrote users/<uid>.lastUpdateAt' }
+      )
+      .toBe(true)
+
+    // 2. cut off Firestore and Auth emulators and reload: keys must restore offline and user-info
+    // must still queue into local persistence without waiting for the server
+    await page.route('http://127.0.0.1:8080/**', blockStack)
+    await page.route('http://127.0.0.1:9099/**', blockStack)
+    await page.reload()
+    await waitForApp(page)
+
+    await expect
+      .poll(() => page.evaluate(() => (window as any).__kdfReady), { timeout: 30_000, message: 'v1 keys restored offline' })
+      .toBe(true)
+    await expect
+      .poll(() => page.evaluate(() => window._item('#e2e_offline_v1', true)?.text ?? null), { timeout: 30_000 })
+      .toContain('offline v1 fixture 88888')
+    expect(await page.locator('#modal-input').count(), 'no prompt on offline restore').toBe(0)
+
+    let queuedLastUpdateAt = 0
+    await expect
+      .poll(
+        async () => {
+          const snap = await page.evaluate(
+            uid =>
+              new Promise<{
+                fromCache: boolean
+                hasPendingWrites: boolean
+                lastUpdateAt: number | null
+                email: string | null
+              }>((resolve, reject) => {
+                const fs = (window as any).firebase.firestore
+                const db = fs.getFirestore((window as any).firebase)
+                let settled = false
+                let unsub: (() => void) | null = null
+                unsub = fs.onSnapshot(
+                  fs.doc(db, 'users', uid),
+                  { includeMetadataChanges: true },
+                  (s: any) => {
+                    if (settled) return
+                    settled = true
+                    unsub?.()
+                    resolve({
+                      fromCache: !!s.metadata.fromCache,
+                      hasPendingWrites: !!s.metadata.hasPendingWrites,
+                      lastUpdateAt: typeof s.data()?.lastUpdateAt == 'number' ? s.data().lastUpdateAt : null,
+                      email: s.data()?.email ?? null,
+                    })
+                  },
+                  (e: any) => {
+                    if (settled) return
+                    settled = true
+                    unsub?.()
+                    reject(e)
+                  }
+                )
+              }),
+            OFFLINE_USER.uid
+          )
+          if (
+            snap.fromCache &&
+            snap.hasPendingWrites &&
+            snap.lastUpdateAt != null &&
+            snap.lastUpdateAt > beforeLastUpdateAt &&
+            snap.email == OFFLINE_USER.email
+          ) {
+            queuedLastUpdateAt = snap.lastUpdateAt
+            return true
+          }
+          return false
+        },
+        { timeout: 30_000, message: 'offline reload queued a fresh users/<uid> write in local persistence' }
+      )
+      .toBe(true)
+    expect(
+      (await firestore().collection('users').doc(OFFLINE_USER.uid).get()).data()?.lastUpdateAt,
+      'server still holds pre-reload lastUpdateAt while offline'
+    ).toBe(beforeLastUpdateAt)
+
+    // 3. reconnect without reloading: the queued write flushes to Firestore and preserves kdf
+    await page.unroute('http://127.0.0.1:8080/**', blockStack)
+    await page.unroute('http://127.0.0.1:9099/**', blockStack)
+    await expect
+      .poll(
+        async () => (await firestore().collection('users').doc(OFFLINE_USER.uid).get()).data()?.lastUpdateAt ?? null,
+        { timeout: 30_000, message: 'queued user-info write flushed to Firestore after reconnect' }
+      )
+      .toBe(queuedLastUpdateAt)
+    expect((await firestore().collection('users').doc(OFFLINE_USER.uid).get()).data()?.kdf).toEqual({
+      v: 1,
+      salt: SALT,
+    })
+  } finally {
+    await page.unroute('http://127.0.0.1:8080/**', blockStack).catch(() => {})
+    await page.unroute('http://127.0.0.1:9099/**', blockStack).catch(() => {})
+    refusedDeletes = await cleanupDedicatedUser(OFFLINE_USER.uid)
+  }
+  expect(refusedDeletes, 'all cleanup deletes accepted').toBe(0)
 })
 
 test('/_gc deletes exactly the previewed orphans, and an owner restored mid-confirm survives', async ({ page }) => {

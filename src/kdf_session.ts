@@ -626,6 +626,11 @@ export function createKdfSession(deps: KdfSessionDeps) {
     current: () => cachedReady(),
     /** The in-flight acquisition, if any. */
     pending: () => inflight,
+    /** The active profile read/provisioning flight for the current generation and uid, if any. */
+    profilePending: () =>
+      profileFlight && profileFlight.generation == generation && profileFlight.uid == deps.uid()
+        ? profileFlight.promise
+        : null,
     /** The clear() counter: the component's legacy publish sites fence on it (review 85 §2.5 — a
      * pending prompt must not repopulate key state after sign-out). */
     generation: () => generation,

@@ -1095,3 +1095,156 @@ test('disabled and ineligible are not-ready without any effect', async () => {
   expect(off.log).toEqual([])
   expect(foreign.log).toEqual([])
 })
+
+test('profilePending() exposes the active generation/uid profile flight and settles before any prompt', async () => {
+  const PENDING = Symbol('pending')
+
+  // null before any acquire(), when disabled, and in an ineligible mode
+  const idle = harness()
+  expect(idle.session.profilePending(), 'null before any acquire()').toBeNull()
+
+  const off = harness({ enabled: () => false })
+  const offFlight = off.session.acquire()
+  expect(off.session.profilePending(), 'null when disabled').toBeNull()
+  expect(reasonOf(await offFlight)).toBe('kdf disabled')
+
+  const foreign = harness({ eligible: () => false })
+  const foreignFlight = foreign.session.acquire()
+  expect(foreign.session.profilePending(), 'null in an ineligible mode').toBeNull()
+  expect(reasonOf(await foreignFlight)).toBe('ineligible page mode')
+
+  // right after acquire() it is the flight promise (parked across read AND provisioning),
+  // and has ALREADY settled before any phrase prompt opens
+  let releaseRead: (data: Record<string, unknown>) => void = () => {}
+  let releaseTx: () => void = () => {}
+  let promptSawSettled: unknown = PENDING
+  let activePending: Promise<unknown> | null = null
+  const h = harness({
+    profileStore: () => ({
+      read: () => new Promise<Record<string, unknown>>(resolve => (releaseRead = resolve)),
+      runTransaction: async body => {
+        await new Promise<void>(resolve => (releaseTx = resolve))
+        return body({
+          get: async () => ({}),
+          set: () => void h.log.push('provision-write'),
+        })
+      },
+    }),
+    promptUpgrade: async () => {
+      h.log.push('promptUpgrade')
+      promptSawSettled = await Promise.race([activePending!, Promise.resolve(PENDING)])
+      return 'phrase'
+    },
+  })
+  h.storage.set('v0', 'v0:phrase')
+  const acquireFlight = h.session.acquire()
+  activePending = h.session.profilePending()
+  expect(activePending, 'exists synchronously right after acquire()').not.toBeNull()
+  expect(await Promise.race([activePending!, Promise.resolve(PENDING)]), 'pending during profile read').toBe(PENDING)
+  releaseRead({}) // absent -> enters provisioning transaction
+  await new Promise(r => setTimeout(r, 0))
+  expect(await Promise.race([activePending!, Promise.resolve(PENDING)]), 'still pending during provisioning').toBe(
+    PENDING
+  )
+  releaseTx()
+  expect((await acquireFlight).kind).toBe('ready')
+  expect(promptSawSettled, 'profile flight settled BEFORE phrase prompt opened').toEqual({ v: 1, salt: SALT_B64 })
+
+  // after clear() and invalidate(), profilePending() is null
+  let releaseClearedRead: (data: Record<string, unknown>) => void = () => {}
+  const cleared = harness({
+    profileStore: () => ({
+      read: () => new Promise<Record<string, unknown>>(resolve => (releaseClearedRead = resolve)),
+      runTransaction: async () => {
+        throw new Error('unreachable')
+      },
+    }),
+  })
+  const clearedFlight = cleared.session.acquire()
+  const clearedPending = cleared.session.profilePending()
+  expect(clearedPending).not.toBeNull()
+  cleared.session.clear('sign-out')
+  expect(cleared.session.profilePending(), 'null after clear()').toBeNull()
+  releaseClearedRead({})
+  await expect(clearedFlight).rejects.toThrow('superseded')
+  await expect(clearedPending!).rejects.toThrow('superseded')
+
+  // offline read failure: fulfils with null, and is null on the next look
+  const offline = harness({
+    profileStore: () => ({
+      read: async () => {
+        throw new Error('offline')
+      },
+      runTransaction: async () => {
+        throw new Error('unreachable')
+      },
+    }),
+  })
+  const offlineFlight = offline.session.acquire()
+  const offlinePending = offline.session.profilePending()
+  expect(offlinePending, 'flight exists synchronously right after offline acquire()').not.toBeNull()
+  expect(await offlinePending, 'fulfils with nothing when the read fails as offline').toBeNull()
+  expect(offline.session.profilePending(), 'null on the next look after offline resolution').toBeNull()
+  expect(reasonOf(await offlineFlight)).toBe('offline without complete persisted keys')
+
+  // rejected flight (present-invalid metadata): rejects and clears to null on the next look
+  const invalid = harness({
+    profileStore: () => ({
+      read: async () => ({ kdf: null }),
+      runTransaction: async () => {
+        throw new Error('unreachable')
+      },
+    }),
+  })
+  const invalidFlight = invalid.session.acquire()
+  const invalidPending = invalid.session.profilePending()
+  expect(invalidPending).not.toBeNull()
+  await expect(invalidPending!).rejects.toThrow('kdf metadata is not a map')
+  await expect(invalidFlight).rejects.toThrow('kdf metadata is not a map')
+  expect(invalid.session.profilePending(), 'null on the next look after a rejected flight').toBeNull()
+
+  // another uid: a flight for uid-1 is never returned once deps.uid() names another uid (or undefined)
+  let currentUid: string | undefined = 'uid-1'
+  let releaseOtherUid: (data: Record<string, unknown>) => void = () => {}
+  const otherUid = harness({
+    uid: () => currentUid,
+    profileStore: () => ({
+      read: () => new Promise<Record<string, unknown>>(resolve => (releaseOtherUid = resolve)),
+      runTransaction: async () => {
+        throw new Error('unreachable')
+      },
+    }),
+  })
+  const otherUidFlight = otherUid.session.acquire()
+  const uid1Pending = otherUid.session.profilePending()
+  expect(uid1Pending).not.toBeNull()
+  currentUid = 'uid-2'
+  expect(otherUid.session.profilePending(), 'flight of another uid is never returned').toBeNull()
+  currentUid = undefined
+  expect(otherUid.session.profilePending(), 'flight is never returned without a uid').toBeNull()
+  currentUid = 'uid-1'
+  expect(otherUid.session.profilePending(), 'original uid still sees its flight').toBe(uid1Pending)
+  releaseOtherUid({ kdf: { v: 1, salt: SALT_B64 } })
+  expect(reasonOf(await otherUidFlight)).toBe('no evidence to validate a first phrase')
+
+  // earlier generation: even when clear() runs synchronously inside store.read() before
+  // getProfile() assigns profileFlight (leaving a generation-0 entry in the slot while
+  // generation is 1), profilePending() never returns the earlier-generation flight
+  let releaseStaleGen: (data: Record<string, unknown>) => void = () => {}
+  const staleGen = harness({
+    profileStore: () => ({
+      read: () => {
+        staleGen.session.clear('sync clear during read start')
+        return new Promise<Record<string, unknown>>(resolve => (releaseStaleGen = resolve))
+      },
+      runTransaction: async () => {
+        throw new Error('unreachable')
+      },
+    }),
+  })
+  const staleGenFlight = staleGen.session.acquire()
+  expect(staleGen.session.generation()).toBe(1)
+  expect(staleGen.session.profilePending(), 'flight of an earlier generation is never returned').toBeNull()
+  releaseStaleGen({})
+  await expect(staleGenFlight).rejects.toThrow('superseded')
+})
