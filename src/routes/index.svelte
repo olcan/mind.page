@@ -5055,6 +5055,19 @@
     return msg // gecko + webkit, safari, chrome, etc
   }
 
+  const RELOAD_OVERLAY_MS = 20_000
+  let reloading = false
+  let reloadingTimer: ReturnType<typeof setTimeout> | undefined
+  // shows the loading overlay until the new page arrives (unless beforeunload can still ask),
+  // and clears it (and the bypass) after RELOAD_OVERLAY_MS if the reload fails to navigate
+  function reloadPage() {
+    if (!reloading_after_restore && (items.some(unsaved) || reloadHolds.size > 0)) return location.reload()
+    reloading = true
+    clearTimeout(reloadingTimer)
+    reloadingTimer = setTimeout(() => (reloading = reloading_after_restore = false), RELOAD_OVERLAY_MS)
+    location.reload()
+  }
+
   // A RELOAD ASKED FOR ON THE PAGE (window._reload: an item's reload button, where the browser shows none, as in
   // a home-screen web app): at once when nothing would be lost; otherwise only after asking, in the app's own
   // modal and BEFORE the navigation. two things would be lost. an edit that is not saved (unsaved, the tab
@@ -5068,7 +5081,7 @@
   function reloadOnRequest(): Promise<boolean> {
     const reload = () => {
       reloading_after_restore = true // confirmed in the modal below, or nothing to lose (see onBeforeUnload)
-      location.reload()
+      reloadPage()
       return true
     }
     const lost = item => unsaved(item) || hasLocalIntent(item)
@@ -5116,7 +5129,7 @@
         stamp()
       } catch {}
       reloading_after_restore = true // the reload's beforeunload must not prompt again (see onBeforeUnload)
-      location.reload()
+      reloadPage()
     }
     if (action == 'reload') return reload()
     _modal(message, { confirm: 'Reload', cancel: 'Later', onConfirm: reload })
@@ -5427,7 +5440,7 @@
         // also clear local firestore cache, best-effort since other open tabs can block it; note cached
         // items are encrypted (see encryptItem) and secret was removed above, so this is only hygiene
         await Promise.all([clearFirestoreCache(3000), clearedRelay])
-        location.reload()
+        reloadPage()
       })
       .catch(e => {
         // the local state above is already cleared (deliberately before the network call: a
@@ -7130,11 +7143,11 @@
           // so we confirm first if any are open (see countOtherTabs)
           const clear = () =>
             clearFirestoreCache().then(cleared => {
-              if (cleared) return location.reload()
+              if (cleared) return reloadPage()
               _modal(`MindPage could not clear its local cache (see console) and will now reload.`, {
                 confirm: 'Reload',
                 background: 'confirm',
-                onConfirm: () => location.reload(),
+                onConfirm: () => reloadPage(),
               })
             })
           countOtherTabs().then(others => {
@@ -7158,7 +7171,7 @@
           return
         }
         case '/_reload': {
-          location.reload()
+          reloadPage()
           return
         }
         case '/_count': {
@@ -8052,7 +8065,7 @@
                         cancel: 'Skip',
                         background: 'confirm',
                       })
-                      if (reload) location.reload()
+                      if (reload) reloadPage()
                     }
                   }
 
@@ -12013,7 +12026,7 @@
       // if (!android()) return signInWithRedirect(getAuth(firebase), provider).catch(console.error)
       // if (ios) return signInWithRedirect(getAuth(firebase), provider).catch(console.error)
       signInWithPopup(getAuth(firebase), provider)
-        .then(() => location.reload())
+        .then(() => reloadPage())
         .catch(e => {
           console.error(e)
           failedSignIn()
@@ -12028,7 +12041,7 @@
               cancel: 'Cancel',
               background: 'cancel',
               onConfirm: signIn,
-              onCancel: () => location.reload(),
+              onCancel: () => reloadPage(),
             }
           )
         })
@@ -12041,7 +12054,7 @@
         cancel: 'Cancel',
         background: 'cancel',
         onConfirm: signIn,
-        onCancel: () => location.reload(),
+        onCancel: () => reloadPage(),
       })
     })
   }
@@ -12170,7 +12183,7 @@
             invalidateKeys: () => invalidateKeyState('external auth transition'),
             onAccountLeft: () => lastChangeController.leaveAccount(),
             clearRelay,
-            reload: () => location.reload(),
+            reload: () => reloadPage(),
           })
           const clearedRelay = reconcileNotificationRelayAccount(localStorage, confirmedUid)
             ? clearRelay(() => notificationRelayAccountIs(localStorage, confirmedUid))
@@ -12220,7 +12233,7 @@
               confirm: 'Try Again',
               cancel: 'Cancel',
               onConfirm: signIn,
-              onCancel: () => location.reload(),
+              onCancel: () => reloadPage(),
             })
             return // cancel init (no need to indicate visually since reload is required)
           }
@@ -12328,7 +12341,7 @@
           _modal(`MindPage could not determine your sign-in state.`, {
             confirm: 'Reload',
             background: 'confirm',
-            onConfirm: () => location.reload(),
+            onConfirm: () => reloadPage(),
           })
         }
       )
@@ -12918,7 +12931,7 @@
                   _modal(`MindPage could not access Google Cloud (Firestore).`, {
                     confirm: 'Try Again',
                     background: 'confirm',
-                    onConfirm: () => location.reload(),
+                    onConfirm: () => reloadPage(),
                   })
                   // this callback consumed the first snapshot and cannot initialize: terminalize
                   // its lease and stop, rather than leaving the page live over no index at all
@@ -14732,7 +14745,7 @@
     _modal(
       `MindPage's local data store was shut down, usually because its cache was cleared in another ` +
         `tab or window of ${hostname}. MindPage will now reload to attempt to continue syncing.`,
-      { confirm: 'Reload', background: 'confirm', onConfirm: () => location.reload() }
+      { confirm: 'Reload', background: 'confirm', onConfirm: () => reloadPage() }
     )
   }
   let firebase_errors = 0
@@ -15076,8 +15089,8 @@
 
 <div
   class="loading"
-  class:translucent={renderingVisibleItems}
-  class:visible={!user || !initialized || !headerScrolled || renderingVisibleItems || signingIn || signingOut}
+  class:translucent={renderingVisibleItems || (reloading && !!user && initialized && headerScrolled && !signingIn && !signingOut)}
+  class:visible={!user || !initialized || !headerScrolled || renderingVisibleItems || signingIn || signingOut || reloading}
 >
   <Jumper size="20" unit="vw" color="#48f" duration="1.2s" />
 </div>

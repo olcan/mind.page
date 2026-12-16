@@ -414,7 +414,8 @@ test('the key buttons show on a phone, and a tap on one does what its key does',
   await expect(phone.locator(RELOAD)).toBeVisible()
   const touchGrow = (LOOK.size - SPARKLE[2]) / 2
   expect(await reloadBox(phone), 'touch reload button matches row size (32 px), centred on desktop corner point').toEqual([SPARKLE[0] - touchGrow, SPARKLE[1] - touchGrow, LOOK.size, LOOK.size])
-  expect(await phone.evaluate(selector => getComputedStyle(document.querySelector(selector)!).color, RELOAD), 'dim, as the idle sparkle is').toBe('rgba(255, 255, 255, 0.45)')
+  expect(await page.evaluate(selector => getComputedStyle(document.querySelector(selector)!).color, RELOAD), 'dim on desktop, as the idle sparkle is').toBe('rgba(255, 255, 255, 0.45)')
+  expect(await phone.evaluate(selector => getComputedStyle(document.querySelector(selector)!).color, RELOAD), 'full white on a touch device (no hover, matching the row\'s buttons)').toBe('rgb(255, 255, 255)')
   const [row, button] = [(await bar.boundingBox())!, (await phone.locator(RELOAD).boundingBox())!]
   expect(row.x - (button.x + button.width), 'clear of the main row at this width').toBeGreaterThanOrEqual(LOOK.gap)
   // a tap reloads the page, through the app's own reload (window._reload): at once while nothing

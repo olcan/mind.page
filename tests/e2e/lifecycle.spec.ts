@@ -894,6 +894,287 @@ test('reload holds ask on beforeunload and window._reload(), show markup as text
   }
 })
 
+// THE RELOAD LOADING OVERLAY (reloadPage in index.svelte): whenever the app itself starts a reload
+// without a browser beforeunload prompt standing in front of it, the loading overlay shows over the
+// dimmed page (visible and translucent, with its spinner) until the new document arrives — and
+// clears itself by a 20 s fail-safe if the navigation fails and the old page stays. In Chromium,
+// client-to-renderer CDP commands (page.evaluate, locators) wait while a main-frame navigation
+// request is held, while the page's own rAF loop and Runtime.bindingCalled (page.exposeFunction)
+// continue running; the row observes the live overlay through that binding while the document
+// request is held, then verifies both completion and failure
+test('an app-started reload shows the translucent loading overlay while waiting and clears it if the reload fails', async ({
+  page,
+}) => {
+  type OverlaySample = {
+    initTime: number | undefined
+    visible: boolean
+    translucent: boolean
+    display: string
+    bg: string
+    spinner: boolean
+    items: number
+    modalVisible: boolean
+  }
+  const errors: string[] = []
+  page.on('pageerror', err => void errors.push(err.message))
+  let latestSample: OverlaySample | null = null
+  let sampleSeq = 0
+  let sampleWaiter: (() => void) | null = null
+  await page.exposeFunction('__e2e_reload_overlay_sample', (sample: OverlaySample) => {
+    latestSample = sample
+    sampleSeq++
+    sampleWaiter?.()
+  })
+
+  const watchOverlay = () =>
+    page.evaluate(() => {
+      const w = window as unknown as {
+        __e2e_reload_overlay_sample: (sample: OverlaySample) => void
+        __e2e_overlay_raf?: number
+      }
+      if (w.__e2e_overlay_raf) return
+      const report = () => {
+        const el = document.querySelector('#sapper > .loading')
+        const cs = el ? getComputedStyle(el) : null
+        w.__e2e_reload_overlay_sample({
+          initTime: window._init_time,
+          visible: !!el?.classList.contains('visible'),
+          translucent: !!el?.classList.contains('translucent'),
+          display: cs?.display ?? '',
+          bg: cs?.backgroundColor ?? '',
+          spinner: !!el?.querySelector('div'),
+          items: document.querySelectorAll('.super-container').length,
+          modalVisible: !!document.querySelector('.background.visible'),
+        })
+        w.__e2e_overlay_raf = requestAnimationFrame(report)
+      }
+      report()
+    })
+
+  const stopWatchingOverlay = () =>
+    page.evaluate(() => {
+      const w = window as unknown as { __e2e_overlay_raf?: number }
+      if (w.__e2e_overlay_raf) {
+        cancelAnimationFrame(w.__e2e_overlay_raf)
+        delete w.__e2e_overlay_raf
+      }
+    })
+
+  const sampleAfterHold = async () => {
+    const seqAtHold = sampleSeq
+    await new Promise<void>((resolve, reject) => {
+      const deadline = setTimeout(() => {
+        sampleWaiter = null
+        reject(new Error('timed out waiting for overlay sample while reload request was held'))
+      }, 10_000)
+      const check = () => {
+        if (sampleSeq >= seqAtHold + 2) {
+          clearTimeout(deadline)
+          sampleWaiter = null
+          resolve()
+        }
+      }
+      sampleWaiter = check
+      check()
+    })
+    return latestSample!
+  }
+
+  let activeHold: { release: () => Promise<void> } | null = null
+  const releaseActiveHold = async () => {
+    const h = activeHold
+    activeHold = null
+    await h?.release()
+  }
+  const armDocumentHold = async () => {
+    const target = page.url().split('#')[0]
+    const match = (u: URL) => u.href.split('#')[0] == target
+    let hit!: () => void
+    let fail!: (err: Error) => void
+    const held = new Promise<void>((resolve, reject) => {
+      hit = resolve
+      fail = reject
+    })
+    const deadline = setTimeout(() => fail(new Error('timed out waiting for reload document request')), 10_000)
+    held.catch(() => {})
+    let settle!: (action: 'continue' | 'abort') => void
+    const decision = new Promise<'continue' | 'abort'>(r => (settle = r))
+    let handlerDone!: () => void
+    const settled = new Promise<void>(r => (handlerDone = r))
+    let intercepted = false
+    let finished = false
+    const handler = async (route: Route) => {
+      if (!route.request().isNavigationRequest() || intercepted) {
+        await route.continue()
+        return
+      }
+      intercepted = true
+      clearTimeout(deadline)
+      hit()
+      const action = await decision
+      if (action == 'abort') await route.abort('aborted').catch(() => {})
+      else await route.continue().catch(() => {})
+      await page.unroute(match, handler).catch(() => {})
+      handlerDone()
+    }
+    await page.route(match, handler)
+    const finish = async (action: 'continue' | 'abort') => {
+      clearTimeout(deadline)
+      if (!finished) {
+        finished = true
+        settle(action)
+      }
+      if (intercepted) await settled
+      else await page.unroute(match, handler).catch(() => {})
+    }
+    const hold = { held, release: () => finish('continue'), abort: () => finish('abort') }
+    activeHold = hold
+    return hold
+  }
+
+  // one-shot read of the overlay's classes (never retried, so a stuck overlay cannot wait out the 20 s fail-safe)
+  const overlayClasses = () =>
+    page.evaluate(() => {
+      const el = document.querySelector('#sapper > .loading')
+      return { visible: !!el?.classList.contains('visible'), translucent: !!el?.classList.contains('translucent') }
+    })
+
+  const assertOverlayHeld = (sample: OverlaySample, expectedInitTime: number, label: string) => {
+    expect(sample.visible, `${label}: loading overlay is visible while reload is held`).toBe(true)
+    expect(sample.translucent, `${label}: loading overlay is translucent while reload is held`).toBe(true)
+    expect(sample.display, `${label}: loading overlay is displayed`).toBe('flex')
+    expect(sample.bg, `${label}: loading overlay dims the page`).toBe('rgba(17, 17, 17, 0.75)')
+    expect(sample.spinner, `${label}: loading overlay renders its spinner`).toBe(true)
+    expect(sample.initTime, `${label}: old page is still there while reload is held`).toBe(expectedInitTime)
+    expect(sample.items, `${label}: old page items remain in the DOM behind the overlay`).toBeGreaterThan(0)
+  }
+
+  const modal = page.locator('.modal')
+
+  try {
+    await loadAnonymous(page)
+
+    // 1. window._reload() on a clean page: translucent overlay shows while document request is held,
+    // and disappears after the new page loads
+    let before = await page.evaluate(() => window._init_time)
+    await watchOverlay()
+    let hold = await armDocumentHold()
+    // do not await evaluate before hold.held: a fast reload can enter pending-navigation before CDP replies
+    let trigger = page.evaluate(() => void setTimeout(() => void (window as any)._reload())).catch(() => {})
+    await hold.held
+    assertOverlayHeld(await sampleAfterHold(), before, 'window._reload()')
+    let load = page.waitForEvent('load')
+    await hold.release()
+    activeHold = null
+    await trigger
+    await load
+    await reloaded(page)
+    expect(await page.evaluate(() => window._init_time), 'window._reload() loaded a new page').toBeGreaterThan(before)
+    expect(await overlayClasses(), 'overlay clears after window._reload()').toEqual({ visible: false, translucent: false })
+
+    // 2. the /_reload command: same behavior
+    before = await page.evaluate(() => window._init_time)
+    await watchOverlay()
+    hold = await armDocumentHold()
+    trigger = page.evaluate(() => void setTimeout(() => void window._create('/_reload', { command: true }))).catch(() => {})
+    await hold.held
+    assertOverlayHeld(await sampleAfterHold(), before, '/_reload')
+    load = page.waitForEvent('load')
+    await hold.release()
+    activeHold = null
+    await trigger
+    await load
+    await reloaded(page)
+    expect(await page.evaluate(() => window._init_time), '/_reload loaded a new page').toBeGreaterThan(before)
+    expect(await overlayClasses(), 'overlay clears after /_reload').toEqual({ visible: false, translucent: false })
+
+    // 3. with an unsaved edit: (a) /_reload skips the overlay when beforeunload can ask and is cancelled;
+    // (b) window._reload() asks in the app's modal first with no overlay behind it, and shows the
+    // overlay once Reload is confirmed
+    before = await page.evaluate(() => window._init_time)
+    await page.evaluate(() => {
+      const item = window.__items[0] as unknown as { text: string }
+      item.text += ' (unsaved)'
+    })
+    const seenDialogs: string[] = []
+    const dismissOnce = (dialog: { type: () => string; dismiss: () => Promise<void> }) => {
+      seenDialogs.push(dialog.type())
+      void dialog.dismiss()
+    }
+    page.once('dialog', dismissOnce)
+    await page.evaluate(() => void setTimeout(() => void window._create('/_reload', { command: true })))
+    await expect(modal.locator('.unsaved-items'), 'kept-page unsaved notice follows cancelled /_reload').toBeVisible({
+      timeout: 10_000,
+    })
+    expect([seenDialogs, await page.evaluate(() => window._init_time)], '/_reload prompted beforeunload and kept the page').toEqual([
+      ['beforeunload'],
+      before,
+    ])
+    expect(await overlayClasses(), 'no overlay after /_reload with unsaved edit').toEqual({ visible: false, translucent: false })
+    await modal.locator('.button.confirm', { hasText: /^OK$/ }).click()
+    await expect(modal).toBeHidden()
+
+    const reloadPrompt = page.evaluate(() => (window as any)._reload() as Promise<boolean>)
+    await expect(modal, 'window._reload() asks first on unsaved edit').toContainText('Reload and discard unsaved changes?')
+    expect(await overlayClasses(), 'no overlay stands behind the reload question').toEqual({ visible: false, translucent: false })
+    // install the controlled clock (unpaused) before the reload so step 4 starts with it active
+    await page.clock.install()
+    await watchOverlay()
+    hold = await armDocumentHold()
+    const confirmReload = modal.locator('.button.confirm', { hasText: /^Reload$/ })
+    const clickReload = confirmReload.click().catch(() => {})
+    await hold.held
+    const confirmedSample = await sampleAfterHold()
+    assertOverlayHeld(confirmedSample, before, 'confirmed window._reload()')
+    expect(confirmedSample.modalVisible, 'confirmation modal closed before reload waited').toBe(false)
+    load = page.waitForEvent('load')
+    await hold.release()
+    activeHold = null
+    await clickReload
+    await reloadPrompt.catch(() => {})
+    await load
+    await reloaded(page)
+    expect(await page.evaluate(() => window._init_time), 'confirmed window._reload() loaded a new page').toBeGreaterThan(before)
+
+    // 4. navigation fails (aborted document request): old page stays, the 20 s fail-safe clears
+    // the overlay under the controlled clock without waiting in real time, and beforeunload
+    // protects the rescued page again once the bypass resets
+    before = await page.evaluate(() => window._init_time)
+    await watchOverlay()
+    hold = await armDocumentHold()
+    trigger = page.evaluate(() => void setTimeout(() => void (window as any)._reload())).catch(() => {})
+    await hold.held
+    assertOverlayHeld(await sampleAfterHold(), before, 'aborted window._reload()')
+    await hold.abort()
+    activeHold = null
+    await trigger
+    // wait for Chromium to finish aborting the navigation and unblock renderer evaluation
+    await expect.poll(() => page.evaluate(() => window._init_time), { timeout: 10_000 }).toBe(before)
+    await stopWatchingOverlay()
+    expect(await overlayClasses(), 'overlay stays up right after the navigation aborts').toEqual({ visible: true, translucent: true })
+    await page.clock.fastForward(15_000)
+    expect(await overlayClasses(), 'overlay still stands before the 20 s fail-safe').toEqual({ visible: true, translucent: true })
+    await page.clock.fastForward(6_000)
+    expect(await overlayClasses(), 'overlay clears once the 20 s fail-safe fires').toEqual({ visible: false, translucent: false })
+    expect(await page.evaluate(() => window._init_time), 'old page is still there after the fail-safe').toBe(before)
+    const beforeUnloadAfterAbort = await page.evaluate(() => {
+      const release = (window as any)._hold_reload('after-abort', 'after-abort')
+      try {
+        const event = document.createEvent('BeforeUnloadEvent')
+        event.initEvent('beforeunload', false, true)
+        window.dispatchEvent(event)
+        return event.returnValue
+      } finally {
+        release()
+      }
+    })
+    expect(beforeUnloadAfterAbort, 'beforeunload protects the rescued page again after the fail-safe').toBe('Leave with pushes pending?')
+    expect(errors, 'no uncaught page error').toEqual([])
+  } finally {
+    await releaseActiveHold()
+  }
+})
+
 // THE QUESTION BEFORE A LARGE WRITE INTO AN ITEM (Item.write: "Write N bytes ... into ...?") stands at 512 KB
 // since 2026-11-30 (the owner: "let's double the item size limit (that todoer now exceeds)"): an installed item's
 // update is such a write, and the todoer's text, about 347,000 characters, was asked about at every update while
