@@ -128,12 +128,15 @@ const DND_SECRET = secretFor(DND_USER, PHRASE)
 // the wait button + drop-on-dnd-row row's own account
 const WAIT_USER: TestUser = { uid: 'tasks_wait_e2e', displayName: 'Tasks Wait', email: 'tasks_wait@e2e.test' }
 const WAIT_SECRET = secretFor(WAIT_USER, PHRASE)
+// the right-side grab / sleeping-bins row's own account
+const BIN_GRAB_USER: TestUser = { uid: 'tasks_bin_grab_e2e', displayName: 'Tasks Bin Grab', email: 'tasks_bin_grab@e2e.test' }
+const BIN_GRAB_SECRET = secretFor(BIN_GRAB_USER, PHRASE)
 
 type Command = { doc: string; wrapper: { name: string; item: Record<string, any> }; raw: Record<string, any> }
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, ALT_TALK_PLAIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, WINDOW_SLEEP_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, ALT_TALK_PLAIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, WINDOW_SLEEP_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER, BIN_GRAB_USER]) {
     // (in batches: deleted one by one, the 600 documents that the file leaves took 30 to 120 ms each
     // on a quiet machine, the best part of a minute in all, and this hook has two)
     const docs = (await db.collection('items').where('user', '==', uid).get()).docs
@@ -1583,6 +1586,298 @@ test('a delegation enqueues one command document, marks the item, and moves it t
   await expect.poll(async () => (await lists(page)).main.some(r => r[0].includes('close me')), { timeout: 30_000 }).toBe(false)
   expect(await page.evaluate(name => (window._item(name, true) as any)?.tags ?? null, DONE), 'the item stays under its name, no longer a todo').toEqual(['#todo-e2e', '#done'])
   expect(dialogs.slice(asked), 'no question and no refusal on the way').toEqual([])
+})
+
+test('dragging a row grabbed on the right keeps bins asleep until dragged over the list, while a left grab wakes bins at once', async ({ page }) => {
+  const errors: string[] = []
+  const pageErrors: string[] = []
+  const rowDialogs: string[] = []
+  page.on('dialog', dialog => {
+    if (dialog.type() != 'beforeunload') rowDialogs.push(`${dialog.type()}: ${dialog.message()}`)
+    void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss())
+  })
+  page.on(
+    'console',
+    msg =>
+      void (
+        msg.type() == 'error' &&
+        !/ERR_NAME_NOT_RESOLVED|#template\/example|missing (?:hidden tag: #)?(?:dependencies: )?agent\/vault/.test(msg.text()) &&
+        errors.push(msg.text())
+      ),
+  )
+  page.on('pageerror', err => void pageErrors.push(err.message))
+
+  const allSaved = () =>
+    expect.poll(() => page.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { message: 'all items saved', timeout: 60_000 }).toBe(true)
+
+  expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+  await page.addInitScript(secret => {
+    localStorage.setItem('mindpage_github_token', 'e2e-local')
+    localStorage.setItem('mindpage_secret', secret)
+    localStorage.setItem('mindpage_kdf', 'off')
+  }, BIN_GRAB_SECRET)
+  await signIn(page, BIN_GRAB_USER)
+  await waitForApp(page)
+  expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+  await allSaved()
+  await page.reload()
+  await waitForApp(page)
+  await expect.poll(() => page.evaluate(() => (window as any).__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+  errors.length = 0
+
+  await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+  await expect.poll(() => page.locator('.todoer-widget').count(), { message: 'todoer widgets mounted', timeout: 30_000 }).toBe(2)
+  await allSaved()
+
+  const ROW_C_TEXT = '#bg_c\n#todo standing bottom todo keeping list height and verifying order'
+  const ROW_B_TEXT = '#bg_b\n#todo second long todo row whose text clearly reaches into the right thirty percent where the bins appear'
+  const ROW_A_TEXT = '#bg_a\n#todo first long todo row whose text clearly reaches into the right thirty percent where the bins appear'
+  await page.evaluate(
+    texts => {
+      for (const t of texts) window._create(t)
+    },
+    ['#done completed items', ROW_C_TEXT, ROW_B_TEXT, ROW_A_TEXT],
+  )
+  await allSaved()
+
+  const mainWidget = page.locator('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget').first()
+  const readWidget = () =>
+    mainWidget.evaluate(w => {
+      const bins = [...w.querySelectorAll(':scope > .bin')]
+      const binKids = bins.reduce((sum, b) => sum + b.children.length, 0)
+      const doneKids = w.querySelector(':scope > .done.bin')?.children.length ?? 0
+      const chosenEl = w.querySelector('.list > .list-item-container.sortable-chosen')
+      const chosen = chosenEl ? (window._item(chosenEl.getAttribute('data-id')!, true)?.name ?? null) : null
+      const rows = [...w.querySelectorAll('.list > .list-item-container[data-id]:not(.sortable-fallback)')].map(
+        r => window._item(r.getAttribute('data-id')!, true)?.name ?? null,
+      )
+      return {
+        dragging: w.classList.contains('dragging'),
+        asleep: w.classList.contains('bins-asleep'),
+        binKids,
+        doneKids,
+        chosen,
+        rows,
+      }
+    })
+  const armEndOnce = () =>
+    mainWidget.evaluate(w => {
+      ;(window as any).__bgLastEnd = null
+      w.addEventListener(
+        'end',
+        (e: any) => {
+          ;(window as any).__bgLastEnd = {
+            isList: e.to === e.from,
+            toClass: e.to?.className ?? null,
+            id: e.item?.getAttribute?.('data-id') ?? null,
+          }
+        },
+        { once: true },
+      )
+    })
+  const lastEnd = () => page.evaluate(() => (window as any).__bgLastEnd as { isList: boolean; toClass: string | null; id: string | null } | null)
+
+  const armClickSpy = () =>
+    mainWidget.evaluate(w => {
+      const win = window as any
+      win.__bgClickOff?.()
+      const log = { arrived: 0, bubbled: 0, anyArrived: 0, anyBubbled: 0 }
+      const onCap = (ev: Event) => {
+        log.anyArrived++
+        if (ev.target === w) log.arrived++
+      }
+      const onBub = (ev: Event) => {
+        log.anyBubbled++
+        if (ev.target === w) log.bubbled++
+      }
+      const parent = w.parentElement!
+      w.addEventListener('click', onCap, true)
+      parent.addEventListener('click', onBub)
+      win.__bgClickLog = log
+      win.__bgClickOff = () => {
+        w.removeEventListener('click', onCap, true)
+        parent.removeEventListener('click', onBub)
+      }
+    })
+  const readClickSpy = () =>
+    page.evaluate(() => {
+      const win = window as any
+      win.__bgClickOff?.()
+      return win.__bgClickLog as { arrived: number; bubbled: number; anyArrived: number; anyBubbled: number }
+    })
+
+  await expect.poll(() => readWidget().then(s => s.rows.length), { message: 'three todos rendered', timeout: 15_000 }).toBe(3)
+  const initialOrder = (await readWidget()).rows
+  const aId = (await savedId(page, '#bg_a'))!
+  const bId = (await savedId(page, '#bg_b'))!
+  const aRowId = (await page.evaluate(() => window._item('#bg_a', true)?.id ?? null))!
+  const pinnedItem = page.locator('.column:not(.hidden) .super-container:not(.hidden)', { has: mainWidget }).first()
+  expect(await commands(BIN_GRAB_USER, BIN_GRAB_SECRET), 'no commands before drags').toEqual([])
+
+  const rowBoxOf = async (name: string) =>
+    (await mainWidget.locator('.list > .list-item-container', { hasText: name }).boundingBox())!
+
+  const distinctDonePoint = async (prevX: number, y: number) => {
+    const doneBox = (await mainWidget.locator(':scope > .done.bin').boundingBox())!
+    expect(y > doneBox.y && y < doneBox.y + doneBox.height, 'row y lies inside done bin rect').toBe(true)
+    const midX = Math.round(doneBox.x + doneBox.width / 2)
+    const x = midX === prevX ? midX + 1 : midX
+    expect(x > doneBox.x && x < doneBox.x + doneBox.width, 'distinct move x lies inside done bin rect').toBe(true)
+    return { x, y }
+  }
+
+  // (1) FAST mouse press and release in the right 30% (well under 250 ms): wait for #bg_a to be
+  //     chosen, cross 5 px tolerance once, wait for dragging, send one distinct move inside done
+  //     bin's measured rect, hold past Sortable's 50 ms timer, release: bins sleep, no bin takes
+  //     the row, the ensuing widget-targeted click arrives and stays inside the widget, the pinned
+  //     item stays rendered (no editor), end lands in list, and text/commands/order stay untouched
+  {
+    const wBox = (await mainWidget.boundingBox())!
+    const rBox = await rowBoxOf('#bg_a')
+    const rightX = Math.round(wBox.x + wBox.width * 0.8)
+    const y = Math.round(rBox.y + rBox.height / 2)
+    expect(rBox.x + rBox.width, '#bg_a reaches into the right 30%').toBeGreaterThan(rightX)
+    await armClickSpy()
+    await page.mouse.move(rightX, y)
+    await page.mouse.down()
+    await expect.poll(() => readWidget().then(s => s.chosen), { message: '#bg_a chosen on mouse right press', timeout: 5_000 }).toBe('#bg_a')
+    await page.mouse.move(rightX + 6, y)
+    await expect.poll(() => readWidget().then(s => s.dragging), { message: 'mouse right drag started', timeout: 5_000 }).toBe(true)
+    await armEndOnce()
+    const insideDone = await distinctDonePoint(rightX + 6, y)
+    await page.mouse.move(insideDone.x, insideDone.y)
+    await page.waitForTimeout(80) // covers Sortable's 50 ms timer while keeping release well under 250 ms
+    expect(await readWidget(), 'right-side mouse grab puts bins to sleep and keeps every bin empty').toMatchObject({
+      dragging: true,
+      asleep: true,
+      binKids: 0,
+    })
+    await page.mouse.up()
+    const clickLog = await readClickSpy()
+    expect(clickLog, 'widget-targeted click arrived after sleeping release and did not bubble out of widget').toMatchObject({
+      arrived: 1,
+      bubbled: 0,
+    })
+    expect(await pinnedItem.locator('textarea').count(), 'pinned item stayed rendered without opening editor').toBe(0)
+    await expect.poll(() => readWidget().then(s => [s.dragging, s.asleep]), { message: 'drag and bins-asleep cleared after release', timeout: 10_000 }).toEqual([false, false])
+    expect(await lastEnd(), 'Sortable end kept #bg_a in list on sleeping mouse release').toMatchObject({ isList: true, id: aRowId })
+    expect(await commands(BIN_GRAB_USER, BIN_GRAB_SECRET), 'no command enqueued after sleeping release').toEqual([])
+    expect(await serverText(aId, BIN_GRAB_SECRET), 'item text unchanged after sleeping release').toBe(ROW_A_TEXT)
+    expect((await readWidget()).rows, 'row stays in list at its place after sleeping release').toEqual(initialOrder)
+  }
+
+  // (1a) a normal click afterwards on the widget's background still reaches the pinned item and opens its editor
+  {
+    const wBox = (await mainWidget.boundingBox())!
+    const cBox = await rowBoxOf('#bg_c')
+    const bgX = Math.round(wBox.x + wBox.width - 20)
+    const bgY = Math.round(cBox.y + cBox.height / 2)
+    expect(bgX, 'background click point lies past #bg_c row text').toBeGreaterThan(cBox.x + cBox.width)
+    await armClickSpy()
+    await page.mouse.click(bgX, bgY)
+    const bgClick = await readClickSpy()
+    expect(bgClick.anyBubbled, 'ordinary background click bubbled to pinned item').toBe(1)
+    const pinnedEditor = page.locator('.column:not(.hidden) .super-container:not(.hidden) textarea').first()
+    await expect(pinnedEditor, 'ordinary background click still opens pinned item editor').toBeVisible({ timeout: 5_000 })
+    await page.keyboard.press('Escape')
+    await expect(pinnedEditor, 'Escape closes pinned item editor').toBeHidden({ timeout: 5_000 })
+    await expect(mainWidget, 'todoer widget restored after closing editor').toBeVisible({ timeout: 5_000 })
+    await expect.poll(() => readWidget().then(s => s.rows), { timeout: 5_000 }).toEqual(initialOrder)
+  }
+
+  // (1b) touch variant of step 1 (delayed touch through CDP Input.dispatchTouchEvent): wait for
+  //      #bg_a to be chosen, cross tolerance once, wait for dragging, move inside done bin, hold
+  const cdp = await page.context().newCDPSession(page)
+  const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd' | 'touchCancel', points: { x: number; y: number }[]) =>
+    cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points })
+  {
+    const wBox = (await mainWidget.boundingBox())!
+    const rBox = await rowBoxOf('#bg_a')
+    const rightX = Math.round(wBox.x + wBox.width * 0.8)
+    const y = Math.round(rBox.y + rBox.height / 2)
+    await armClickSpy()
+    await touch('touchStart', [{ x: rightX, y }])
+    await expect.poll(() => readWidget().then(s => s.chosen), { message: '#bg_a chosen after touch delay', timeout: 5_000 }).toBe('#bg_a')
+    await touch('touchMove', [{ x: rightX + 6, y }])
+    await expect.poll(() => readWidget().then(s => s.dragging), { message: 'touch right drag started', timeout: 5_000 }).toBe(true)
+    await armEndOnce()
+    const insideDone = await distinctDonePoint(rightX + 6, y)
+    await touch('touchMove', [{ x: insideDone.x, y: insideDone.y }])
+    await page.waitForTimeout(150) // covers Sortable's 50 ms _emulateDragOver interval
+    expect(await readWidget(), 'right-side touch grab puts bins to sleep and keeps every bin empty').toMatchObject({
+      dragging: true,
+      asleep: true,
+      binKids: 0,
+    })
+    await touch('touchEnd', [])
+    await expect.poll(() => readWidget().then(s => [s.dragging, s.asleep]), { message: 'touch drag and bins-asleep cleared after release', timeout: 10_000 }).toEqual([false, false])
+    const touchClick = await readClickSpy()
+    expect(touchClick.anyArrived, 'no click follows a prevented touch drag release').toBe(0)
+    expect(await lastEnd(), 'Sortable end kept #bg_a in list on sleeping touch release').toMatchObject({ isList: true, id: aRowId })
+    expect(await commands(BIN_GRAB_USER, BIN_GRAB_SECRET), 'no command enqueued after sleeping touch release').toEqual([])
+    expect(await serverText(aId, BIN_GRAB_SECRET), 'item text unchanged after sleeping touch release').toBe(ROW_A_TEXT)
+    expect((await readWidget()).rows, 'row stays in list at its place after sleeping touch release').toEqual(initialOrder)
+  }
+
+  // (2) same right-side press, then left over the list (bins wake), then onto done bin and release;
+  //     also records the dragging list's right edge for step 3
+  let listEdge = 0
+  {
+    const wBox = (await mainWidget.boundingBox())!
+    const rBox = await rowBoxOf('#bg_a')
+    const rightX = Math.round(wBox.x + wBox.width * 0.8)
+    const y = Math.round(rBox.y + rBox.height / 2)
+    await page.mouse.move(rightX, y)
+    await page.mouse.down()
+    await expect.poll(() => readWidget().then(s => s.chosen), { message: '#bg_a chosen for step 2', timeout: 5_000 }).toBe('#bg_a')
+    await page.mouse.move(rightX + 6, y)
+    await expect.poll(() => readWidget().then(s => s.dragging), { message: 'step 2 drag started', timeout: 5_000 }).toBe(true)
+    expect(await readWidget(), 'bins asleep at drag start before moving left').toMatchObject({ dragging: true, asleep: true, binKids: 0 })
+    const listBox = (await mainWidget.locator(':scope > .list').boundingBox())!
+    listEdge = listBox.x + listBox.width
+    await page.mouse.move(Math.round(listBox.x + listBox.width * 0.5), y, { steps: 10 })
+    await expect.poll(() => readWidget().then(s => [s.dragging, s.asleep]), { message: 'moving left over list wakes bins', timeout: 5_000 }).toEqual([true, false])
+    const doneBox = (await mainWidget.locator(':scope > .done.bin').boundingBox())!
+    await page.mouse.move(Math.round(doneBox.x + doneBox.width / 2), Math.round(doneBox.y + doneBox.height / 2), { steps: 10 })
+    await expect.poll(() => readWidget().then(s => s.doneKids), { message: 'done bin holds row once awake', timeout: 5_000 }).toBe(1)
+    await page.mouse.up()
+    await expect.poll(() => serverText(aId, BIN_GRAB_SECRET), { message: 'woken drop on done bin completes todo', timeout: 30_000 }).toBe(ROW_A_TEXT.replace('#todo', '#done'))
+    await expect.poll(() => readWidget().then(s => s.rows.includes('#bg_a')), { timeout: 15_000 }).toBe(false)
+    expect(await readWidget()).toMatchObject({ dragging: false, asleep: false })
+  }
+
+  // (3) left press just before the dragging list's right edge, crossing it by 6 px in ONE move
+  //     event: bins stay awake and continuing straight to done completes the todo
+  {
+    const rBox = await rowBoxOf('#bg_b')
+    const pressX = Math.floor(listEdge) - 2
+    const crossX = pressX + 6
+    const y = Math.round(rBox.y + rBox.height / 2)
+    expect(pressX < listEdge && crossX >= listEdge, 'press starts left of edge and single move crosses it').toBe(true)
+    expect(rBox.x + rBox.width, '#bg_b reaches the press point').toBeGreaterThan(pressX)
+    await page.mouse.move(pressX, y)
+    await page.mouse.down()
+    await expect.poll(() => readWidget().then(s => s.chosen), { message: '#bg_b chosen just left of edge', timeout: 5_000 }).toBe('#bg_b')
+    expect(await readWidget(), 'bins absent/awake on left press before drag start').toMatchObject({ asleep: false })
+    await page.mouse.move(crossX, y) // one single move event crossing tolerance and list edge
+    await expect.poll(() => readWidget().then(s => s.dragging), { message: 'edge-crossing drag started', timeout: 5_000 }).toBe(true)
+    const curListBox = (await mainWidget.locator(':scope > .list').boundingBox())!
+    const curEdge = curListBox.x + curListBox.width
+    expect(pressX < curEdge && crossX >= curEdge, 'press still straddles the current list edge').toBe(true)
+    expect(await readWidget(), 'bins stay awake when press was left of edge and start move crossed right').toMatchObject({ dragging: true, asleep: false })
+    const doneBox = (await mainWidget.locator(':scope > .done.bin').boundingBox())!
+    await page.mouse.move(Math.round(doneBox.x + doneBox.width / 2), Math.round(doneBox.y + doneBox.height / 2), { steps: 10 })
+    expect(await readWidget(), 'bins still awake on approach to done bin').toMatchObject({ dragging: true, asleep: false })
+    await expect.poll(() => readWidget().then(s => s.doneKids), { message: 'done bin holds row after edge-crossing left press', timeout: 5_000 }).toBe(1)
+    await page.mouse.up()
+    await expect.poll(() => serverText(bId, BIN_GRAB_SECRET), { message: 'edge-crossing left press dropped on done completes todo', timeout: 30_000 }).toBe(ROW_B_TEXT.replace('#todo', '#done'))
+    await expect.poll(() => readWidget().then(s => s.rows.includes('#bg_b')), { timeout: 15_000 }).toBe(false)
+    expect(await readWidget()).toMatchObject({ dragging: false, asleep: false })
+  }
+
+  expect(rowDialogs, 'no unexpected dialogs').toEqual([])
+  expect(errors, 'no console errors').toEqual([])
+  expect(pageErrors, 'no page errors').toEqual([])
 })
 
 // THE FIRST VIEW'S POSITION IN HISTORY (the owner, 2026-11-17: after a launch, a todo row's click selected
