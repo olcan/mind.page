@@ -1217,6 +1217,7 @@ test('a script-injected img outside renderImages does not hold the loading overl
         pendingElems: rec?.pendingElems ?? -1,
         overlayVisible: overlay?.classList.contains('visible') ?? false,
         overlayTranslucent: overlay?.classList.contains('translucent') ?? false,
+        overlayBackdropFilter: overlay ? getComputedStyle(overlay).backdropFilter : null,
         imgs: imgs.map(img => ({
           src: img.getAttribute('src'),
           blob: img.src.startsWith('blob:'),
@@ -1236,6 +1237,10 @@ test('a script-injected img outside renderImages does not hold the loading overl
         return !!s && getFetches() === 1 && s.aboveHide && s.pendingElems === 1 && !s.rendered && s.overlayVisible && s.overlayTranslucent && s.imgs[0]?.marked === true
       }, { message: `${desc}: holds translucent overlay while download is held`, timeout: 15_000 })
       .toBe(true)
+    expect(
+      (await snap(label))?.overlayBackdropFilter,
+      `${desc}: translucent loading overlay blurs what lies behind it`,
+    ).toBe('blur(2px)')
     gate.release()
     await expect
       .poll(async () => {
@@ -6822,4 +6827,51 @@ test('modal shown under a resting mouse does not highlight a button until the po
   }
 
   expect(pageErrors, 'no pageerror during resting-pointer modal test').toEqual([])
+})
+
+test('modal backdrop blurs what lies behind it while open and stays hidden when closed', async ({ page }) => {
+  await loadAnonymous(page)
+  const pageErrors: string[] = []
+  page.on('pageerror', err => pageErrors.push(String(err)))
+
+  const bg = page.locator('.background')
+  const modal = page.locator('.background.visible .modal')
+  const readBg = () =>
+    page.evaluate(() => {
+      const el = document.querySelector('.background') as HTMLElement | null
+      if (!el) return null
+      const cs = getComputedStyle(el)
+      const m = el.querySelector('.modal') as HTMLElement | null
+      const mcs = m ? getComputedStyle(m) : null
+      return {
+        visible: el.classList.contains('visible'),
+        visibility: cs.visibility,
+        backgroundColor: cs.backgroundColor,
+        backdropFilter: cs.backdropFilter,
+        modalBackdropFilter: mcs?.backdropFilter ?? null,
+        modalFilter: mcs?.filter ?? null,
+      }
+    })
+
+  await expect(bg, 'backdrop hidden before opening a dialog').toBeHidden({ timeout: 5_000 })
+  try {
+    await page.evaluate(() => void (window as any)._modal('Backdrop blur check', { confirm: 'OK', cancel: 'Cancel' }))
+    await expect(modal, 'dialog visible').toBeVisible({ timeout: 5_000 })
+    expect(await readBg(), 'open dialog backdrop keeps its dim fill and blurs behind it while the dialog box stays sharp').toEqual({
+      visible: true,
+      visibility: 'visible',
+      backgroundColor: 'rgba(17, 17, 17, 0.8)',
+      backdropFilter: 'blur(2px)',
+      modalBackdropFilter: 'none',
+      modalFilter: 'none',
+    })
+
+    await page.evaluate(() => (window as any)._modal_close())
+    await expect(bg, 'backdrop hidden again after closing dialog').toBeHidden({ timeout: 5_000 })
+    await expect(modal, 'dialog box hidden again after closing dialog').toBeHidden({ timeout: 5_000 })
+  } finally {
+    await page.evaluate(() => (window as any)._modal_close?.())
+  }
+
+  expect(pageErrors, 'no pageerror during modal backdrop blur test').toEqual([])
 })

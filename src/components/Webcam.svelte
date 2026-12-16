@@ -38,6 +38,8 @@
     .webcam-background.intro {
       opacity: 1;
       pointer-events: all;
+      -webkit-backdrop-filter: blur(2px);
+      backdrop-filter: blur(2px);
     }
     .webcam {
       /* background: #333; */

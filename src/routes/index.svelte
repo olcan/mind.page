@@ -15441,6 +15441,8 @@
   }
   .loading.translucent {
     background: rgba(17, 17, 17, 0.75);
+    -webkit-backdrop-filter: blur(2px);
+    backdrop-filter: blur(2px);
   }
   .loading > :global(div) {
     opacity: 0.75;

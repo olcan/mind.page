@@ -563,6 +563,8 @@
   }
   .background.visible {
     visibility: visible;
+    -webkit-backdrop-filter: blur(2px);
+    backdrop-filter: blur(2px);
   }
   .modal {
     box-sizing: border-box;
