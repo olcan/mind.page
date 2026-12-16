@@ -2886,3 +2886,159 @@ test('resume hold: hostile 2026-09-25 row — another window snoozes the todo wh
     await context2.close().catch(() => {})
   }
 })
+
+test('encrypted console record: warns/errors before and after wake ride heartbeat, debug flood changes neither record nor master get_log', async ({
+  page,
+}) => {
+  const itemId = 'e2e_console_probe_item'
+  const fakeSecret = 'FAKE_QUERY_SECRET_98765'
+  const pageErrors: string[] = []
+  page.on('pageerror', e => pageErrors.push(e.message))
+
+  let instanceId: string | null = null
+  let instanceWrites = 0
+  page.on('request', req => {
+    if (req.method() !== 'POST' || !/Firestore\/Write\/channel/.test(req.url()) || !instanceId) return
+    for (const obj of parseWebChannelPayloads(req.postData())) {
+      if (!Array.isArray(obj?.writes)) continue
+      for (const w of obj.writes) {
+        if (String(w?.update?.name ?? '').endsWith(`/documents/instances/${instanceId}`)) instanceWrites++
+      }
+    }
+  })
+
+  await writeAliceItem(
+    itemId,
+    '#e2e_console_probe\n```js\nfunction emit_probe() {\n' +
+      `  console.warn("probe warn https://alice:s3cr3t@example.test/api?key=${fakeSecret} tail")\n` +
+      '  console.error("probe error boom")\n' +
+      '}\nfunction emit_post_wake() {\n' +
+      '  console.warn("post-wake warn /search?lang=fr done")\n' +
+      '}\n```'
+  )
+
+  try {
+    await loadReturning(page)
+    instanceId = await instanceRecorded(page)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            () =>
+              window.__hiddenAuthoritative &&
+              !!window._item('#e2e_console_probe', true) &&
+              window.__items.every(i => i.savedId && !i.saving)
+          ),
+        { timeout: 15_000 }
+      )
+      .toBe(true)
+
+    await page.evaluate(() => (window._item('#e2e_console_probe') as any).eval('emit_probe()'))
+
+    // Publish next heartbeat via sibling-tab device_name storage event
+    await page.evaluate(() => {
+      localStorage.setItem('mindpage_device_name', 'console-rec-1')
+      window.dispatchEvent(new Event('storage'))
+    })
+    await expect.poll(async () => (await instanceRecord(instanceId!)).device_name ?? null, { timeout: 15_000 }).toBe('console-rec-1')
+    await page.evaluate(() =>
+      Promise.race([
+        window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for heartbeat write')), 10_000)),
+      ])
+    )
+
+    const rec1 = await instanceRecord(instanceId)
+    expect(typeof rec1.console, 'stored record carries encrypted console string').toBe('string')
+    expect(rec1.console.length, 'encrypted console respects 24,000-char bound').toBeLessThanOrEqual(24_000)
+    const rawDoc1 = JSON.stringify(rec1)
+    expect(rawDoc1, 'query secret never appears in clear').not.toContain(fakeSecret)
+    expect(rawDoc1, 'userinfo never appears in clear').not.toContain('alice:s3cr3t')
+    expect(rawDoc1, 'warning words never appear in clear').not.toContain('probe warn')
+    expect(rawDoc1, 'error words never appear in clear').not.toContain('probe error boom')
+
+    const { decryptWithSecret } = await import('../../src/crypto.js')
+    type DecryptedLine = { time: number; level: string; item: string | null; text: string }
+    const lines1 = JSON.parse(await decryptWithSecret(rec1.console, secretFor(ALICE, PHRASE))) as DecryptedLine[]
+    expect(Array.isArray(lines1) && lines1.length > 0, 'decrypted console lines non-empty').toBe(true)
+    for (const line of lines1) {
+      expect(Object.keys(line).sort()).toEqual(['item', 'level', 'text', 'time'])
+      expect(['warn', 'error']).toContain(line.level)
+    }
+    const preWakeWarn = lines1.find(l => l.level === 'warn' && l.item === '#e2e_console_probe')
+    expect(preWakeWarn?.text, 'pre-wake warning decrypted with userinfo and query stripped').toBe('probe warn https://example.test/api tail')
+    expect(typeof preWakeWarn?.time).toBe('number')
+    expect(JSON.stringify(lines1), 'query secret and userinfo stripped before encryption').not.toMatch(new RegExp(`${fakeSecret}|alice:s3cr3t`))
+    expect(lines1.find(l => l.level === 'error' && l.item === '#e2e_console_probe')?.text, 'error decrypted').toBe('probe error boom')
+
+    // Wake (hidden -> shown, 30 s hide: triggers wakeNudge, no probeLiveness write)
+    const writesBeforeWake = instanceWrites
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 30_000)
+    await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 15_000 }).toBe('ok')
+    await page.evaluate(() => (window._item('#e2e_console_probe') as any).eval('emit_post_wake()'))
+    await page.evaluate(() =>
+      Promise.race([
+        window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting after wake')), 10_000)),
+      ])
+    )
+    expect(instanceWrites, 'zero writes to instances/<id> across the wake').toBe(writesBeforeWake)
+    expect((await instanceRecord(instanceId)).device_name, 'stored doc unchanged across wake').toBe('console-rec-1')
+
+    // Next heartbeat carries both pre-wake and post-wake warnings with their times and item
+    await page.evaluate(() => {
+      localStorage.setItem('mindpage_device_name', 'console-rec-2')
+      window.dispatchEvent(new Event('storage'))
+    })
+    await expect.poll(async () => (await instanceRecord(instanceId!)).device_name ?? null, { timeout: 15_000 }).toBe('console-rec-2')
+    expect(instanceWrites, 'exactly one heartbeat write after wake').toBe(writesBeforeWake + 1)
+
+    const rec2 = await instanceRecord(instanceId)
+    expect(typeof rec2.console).toBe('string')
+    expect(rec2.console.length).toBeLessThanOrEqual(24_000)
+    const lines2 = JSON.parse(await decryptWithSecret(rec2.console, secretFor(ALICE, PHRASE))) as DecryptedLine[]
+    for (const line of lines2) expect(['warn', 'error']).toContain(line.level)
+    const w1 = lines2.find(l => l.level === 'warn' && l.item === '#e2e_console_probe' && l.text === 'probe warn https://example.test/api tail')
+    const w2 = lines2.find(l => l.level === 'warn' && l.item === '#e2e_console_probe' && l.text === 'post-wake warn /search done')
+    expect(w1, 'pre-wake warning present').toBeTruthy()
+    expect(w2, 'post-wake warning present with no-scheme query stripped').toBeTruthy()
+    expect(w1!.time, 'pre-wake warning predates visible_time').toBeLessThanOrEqual(rec2.visible_time)
+    expect(w2!.time, 'post-wake warning at/after visible_time').toBeGreaterThanOrEqual(rec2.visible_time)
+    expect(lines2.some(l => l.level === 'error' && l.item === '#e2e_console_probe' && l.text === 'probe error boom'), 'earlier error kept').toBe(true)
+
+    // Flood 10,010 debug lines: console record must not change at all, and get_log must match master's exact cut
+    const floodCheck = await page.evaluate(() => {
+      const probe = window._item('#e2e_console_probe') as any
+      const beforeLen = probe.get_log({ since: 1, level: 'debug', source: 'any' }).length
+      for (let i = 0; i < 10_010; i++) console.debug(`flood-${i}`)
+      const after: string[] = probe.get_log({ since: 1, level: 'debug', source: 'any' })
+      return {
+        beforeLen,
+        afterLen: after.length,
+        first: after[0],
+        last: after[after.length - 1],
+        hasStartupOrWarn: after.some(l => l.includes('loaded client') || l.includes('probe warn')),
+      }
+    })
+    expect(floodCheck.beforeLen).toBeGreaterThan(0)
+    expect(floodCheck.beforeLen).toBeLessThan(5_000)
+    expect(floodCheck.afterLen, 'master cut drops first 5,000 entries cleanly').toBe(floodCheck.beforeLen + 10_010 - 5_000)
+    expect(floodCheck.first, 'first remaining entry matches master slice(5000)').toBe(`DEBUG: flood-${5_000 - floodCheck.beforeLen}`)
+    expect(floodCheck.last, 'last entry is final flood line').toBe('DEBUG: flood-10009')
+    expect(floodCheck.hasStartupOrWarn, 'master cut keeps no startup head in consoleLog').toBe(false)
+
+    await page.evaluate(() => {
+      localStorage.setItem('mindpage_device_name', 'console-rec-3')
+      window.dispatchEvent(new Event('storage'))
+    })
+    await expect.poll(async () => (await instanceRecord(instanceId!)).device_name ?? null, { timeout: 15_000 }).toBe('console-rec-3')
+    const rec3 = await instanceRecord(instanceId)
+    const lines3 = JSON.parse(await decryptWithSecret(rec3.console, secretFor(ALICE, PHRASE))) as DecryptedLine[]
+    expect(lines3, '10,010 debug lines change nothing in the decrypted console record').toEqual(lines2)
+    expect(pageErrors, 'no pageerror').toEqual([])
+  } finally {
+    await page.evaluate(() => localStorage.removeItem('mindpage_device_name')).catch(() => {})
+    await firestore().doc(`items/${itemId}`).delete().catch(() => {})
+  }
+})

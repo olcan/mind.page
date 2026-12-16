@@ -10700,6 +10700,7 @@
   import { createHiddenPersistence } from '../hidden_persistence'
   import { authStateAction } from '../session'
   import { layoutItems, regroupMovesReader } from '../layout'
+  import { createConsoleRecord } from '../console_record'
 
   let consoleLog = []
   const consoleLogMaxSize = 10000
@@ -10784,6 +10785,7 @@
         probe: null, // the last resume probe: {time, hidden_ms, ms, outcome}
         reloaded: null, // the recovery reload that produced this page: {reason: 'restore' | 'probe', time, ...}
         wakes: [] as WakeHistoryEntry[], // latest wake attempts (oldest first, at most WAKE_HISTORY_MAX)
+        ...({} as { console?: string }), // encrypted bounded console snapshot, omitted when key not ready
         user_agent: navigator.userAgent,
         // the device's name for the instances listing (#status), set with /device per browser
         // profile (localStorage is per origin and profile, so every tab of the app shares it)
@@ -11922,9 +11924,10 @@
   }
 
   let updateInstance_task
+  const consoleRecord = createConsoleRecord()
   function updateInstance() {
     if (anonymous) return // can not track anonymous instances (at least not by user, and can not write to firestore)
-    const task = () => {
+    const task = async () => {
       if (updateInstance_task != task) return // task cancelled or replaced
       if (!instanceId) return setTimeout(task, 1000) // instance id not set yet, try again in 1s
       if (instanceId != instance.user + '-' + instance.init_time) console.error('inconsistent instance id/info')
@@ -11933,6 +11936,17 @@
       // re-read at every publication, so a sibling tab's change reaches this record too
       instance.device_name = localStorage.getItem('mindpage_device_name') || null
       instance.reloaded = reloaded // the recovery reload that produced this page, if any (see the stamps at load)
+      const readKey = () => {
+        if (anonymous || readonly || !user?.uid || instance.user != user.uid || (fixed && sharer && sharer != user.uid)) return null
+        const v1 = kdfWriteEnabled()
+        const slot = v1 ? kdfSession.current() : typeof secret == 'string' && secret && !v0Provenance.isProvisional(secret) ? secret : null
+        return slot ? { uid: user.uid, v1, gen: kdfSession.generation(), slot } : null
+      }
+      const read = await consoleRecord.prepare(readKey, encrypt)
+      if (updateInstance_task != task) return
+      const cipher = read?.()
+      if (cipher) instance.console = cipher
+      else delete instance.console
       instance.update_time = Date.now()
       // console.debug('updated instance')
       // unwrapped: this page's own heartbeat record (single writer, harmless if replayed)
@@ -12060,7 +12074,7 @@
       log_levels.forEach(verb => {
         console['_' + verb] = console[verb]
         console[verb] = (...args) => {
-          replay_log.push({ verb, args, stack: evalStack.slice() })
+          replay_log.push({ verb, args, stack: evalStack.slice(), uid: user?.uid ?? null })
           return console['_' + verb](...args)
         }
       })
@@ -13273,7 +13287,7 @@
         Promise.resolve(initialization).then(() => {
           focus() // focus on init (focus and checkFocus are disabled until init)
 
-          let replay = true // true until replay below
+          let replay = true, replayUid: string | null = null // true until replay below
           log_levels.forEach(function (verb) {
             console[verb] = function (...args) {
               // NOTE: we indicate full eval stack as prefix (an item deleted by its own code is
@@ -13309,6 +13323,10 @@
                 time: Date.now(),
                 level: log_levels.indexOf(verb),
               })
+              if (verb == 'warn' || verb == 'error') {
+                const e = consoleLog[consoleLog.length - 1], top = e.stack[e.stack.length - 1]
+                consoleRecord.push(e.time, verb, top ? items[indexFromId.get(top)]?.name || top : null, e.text, replay ? replayUid : user?.uid)
+              }
               if (consoleLog.length > consoleLogMaxSize) consoleLog = consoleLog.slice(consoleLogMaxSize / 2)
 
               const summaryelem = document.createElement('span')
@@ -13341,6 +13359,7 @@
           const _evalStack = evalStack // restored post-replay
           replay_log.forEach(entry => {
             evalStack = entry.stack
+            replayUid = entry.uid
             console[entry.verb](...entry.args)
           })
           evalStack = _evalStack
