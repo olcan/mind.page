@@ -973,3 +973,16 @@ export function createServerCheck<Timer = ReturnType<typeof setTimeout>>(deps: {
 
   return { check, stop }
 }
+
+// Records the page's first non-cache `items` receipt with sync enabled as rounded ms since
+// navigation start (`performance.now()`), once per window.
+export function recordStartMs(
+  current: number | undefined,
+  facts: { fromCache: boolean; syncDisabled: boolean },
+  elapsedMs: number
+): number | undefined {
+  if (current !== undefined || facts.fromCache || facts.syncDisabled) return current
+  if (typeof elapsedMs != 'number' || !Number.isFinite(elapsedMs) || elapsedMs < 0) return undefined
+  const ms = Math.round(elapsedMs)
+  return Number.isSafeInteger(ms) ? ms : undefined
+}

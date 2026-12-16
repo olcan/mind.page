@@ -23,6 +23,7 @@ import {
   WAKE_NUDGE_RESTART,
   appendWakeHistory,
   mergeWakeMeasure,
+  recordStartMs,
   wakeNudgeAction,
   wakeNudgeAloneFromLocks,
   wakeNudgeHoldReason,
@@ -3567,4 +3568,19 @@ test('wake restart followup timing (25 s delayed timer): clamps to timeout at 23
   expect(h.logs[1]).toBe('wake: the read after the restart has not completed in 20 s')
   expect(h.publishes.length).toBe(2)
   expect(h.clock.pendingTimers()).toBe(0)
+})
+
+test('start_ms: recordStartMs records first non-cache sync-enabled snapshot once as non-negative safe integer', () => {
+  expect(recordStartMs(undefined, { fromCache: true, syncDisabled: false }, 120)).toBeUndefined()
+  expect(recordStartMs(undefined, { fromCache: false, syncDisabled: true }, 120)).toBeUndefined()
+  expect(recordStartMs(undefined, { fromCache: false, syncDisabled: false }, 0)).toBe(0)
+  expect(recordStartMs(undefined, { fromCache: false, syncDisabled: false }, 423.6)).toBe(424)
+  expect(recordStartMs(undefined, { fromCache: false, syncDisabled: false }, Number.MAX_SAFE_INTEGER)).toBe(
+    Number.MAX_SAFE_INTEGER
+  )
+  expect(recordStartMs(424, { fromCache: false, syncDisabled: false }, 9_999)).toBe(424)
+  expect(recordStartMs(424, { fromCache: true, syncDisabled: false }, 10)).toBe(424)
+  for (const bad of [-0.1, -5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+    expect(recordStartMs(undefined, { fromCache: false, syncDisabled: false }, bad), `rejects ${bad}`).toBeUndefined()
+  }
 })

@@ -2663,6 +2663,7 @@ test('wake publish: a slow wake recorded while the connection is held survives a
 }) => {
   await asPhoneApp(page)
   const cut = await installSilentCut(page)
+  const probeItemId = 'e2e_start_ms_probe'
   const pageErrors: string[] = []
   page.on('pageerror', e => pageErrors.push(e.message))
 
@@ -2744,19 +2745,64 @@ test('wake publish: a slow wake recorded while the connection is held survives a
     expect(phase, 'main-frame navigation switched route generation').toBe('hold-new')
     expect((await instanceRecord(oldInstanceId)).wakes ?? [], 'still absent on server until new page connects').toEqual([])
 
-    // Release new-page Writes and Listen together with no await between clearing the flag and draining
+    // Release new-page Writes while Listen stays cut: cached reload publishes its initial record without start_ms
     phase = 'pass'
     for (const r of newWrites.splice(0)) void r.continue().catch(() => {})
-    cut.restore()
     await waitForApp(page)
     const newInstanceId = await instanceRecorded(page)
     expect(newInstanceId, 'reloaded page creates a new window record').not.toBe(oldInstanceId)
+    expect(
+      (await instanceRecord(newInstanceId)).start_ms,
+      'cached reload omits start_ms while Listen is cut'
+    ).toBeUndefined()
 
-    // The OLD window record on the server now carries the wake facts queued before reload
+    // Restore Listen: first non-cache items receipt sets start_ms once, carried to server by ordinary publish
+    cut.restore()
+    await expect
+      .poll(() => page.evaluate(() => (window._instance as { start_ms?: number }).start_ms), { timeout: 15_000 })
+      .toBeGreaterThanOrEqual(0)
+    const firstStartMs = await page.evaluate(() => (window._instance as { start_ms?: number }).start_ms!)
+    expect(Number.isInteger(firstStartMs), 'start_ms is a rounded integer').toBe(true)
+
+    await page.evaluate(() => {
+      localStorage.setItem('mindpage_device_name', 'start-ms-check')
+      window.dispatchEvent(new Event('storage'))
+    })
+    await expect
+      .poll(async () => (await instanceRecord(newInstanceId)).start_ms ?? null, { timeout: 15_000 })
+      .toBe(firstStartMs)
+
+    // A later non-cache items receipt leaves start_ms unchanged in memory and on the server
+    await writeAliceItem(probeItemId, '#e2e_start_ms_probe\nlater server receipt')
+    await expect
+      .poll(() => page.evaluate(() => !!window._item('#e2e_start_ms_probe', true)), { timeout: 15_000 })
+      .toBe(true)
+    await page.evaluate(() => {
+      localStorage.removeItem('mindpage_device_name')
+      window.dispatchEvent(new Event('storage'))
+    })
+    await expect
+      .poll(async () => (await instanceRecord(newInstanceId)).device_name ?? null, { timeout: 15_000 })
+      .toBeNull()
+    expect(
+      await page.evaluate(() => (window._instance as { start_ms?: number }).start_ms),
+      'in-memory start_ms unchanged by later receipt'
+    ).toBe(firstStartMs)
+    expect(
+      (await instanceRecord(newInstanceId)).start_ms,
+      'saved start_ms unchanged by later receipt'
+    ).toBe(firstStartMs)
+
+    // The OLD window record on the server now carries the wake facts queued before reload (and its own start_ms)
     await expect
       .poll(async () => ((await instanceRecord(oldInstanceId)).wakes ?? []).length, { timeout: 15_000 })
       .toBe(1)
-    const entry = (await instanceRecord(oldInstanceId)).wakes[0]
+    const oldRec = await instanceRecord(oldInstanceId)
+    expect(
+      typeof oldRec.start_ms === 'number' && Number.isInteger(oldRec.start_ms) && oldRec.start_ms >= 0,
+      'cold start carries start_ms on its saved record'
+    ).toBe(true)
+    const entry = oldRec.wakes[0]
     expect(entry.time, 'persisted wake time matches').toBe(nudge.time)
     expect(entry.hidden_ms, 'persisted hidden_ms').toBeGreaterThanOrEqual(180_000)
     expect(entry.outcome, 'persisted outcome').toBe('held')
@@ -2770,6 +2816,8 @@ test('wake publish: a slow wake recorded while the connection is held survives a
     phase = 'pass'
     for (const r of [...oldWrites.splice(0), ...newWrites.splice(0)]) await r.abort().catch(() => {})
     await page.unroute(writePattern).catch(() => {})
+    await page.evaluate(() => localStorage.removeItem('mindpage_device_name')).catch(() => {})
+    await firestore().doc(`items/${probeItemId}`).delete().catch(() => {})
     await cut.stop()
   }
 })

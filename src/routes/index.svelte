@@ -10670,7 +10670,7 @@
     WAKE_NUDGE_RESTART,
     appendWakeHistory, mergeWakeMeasure,
     createServerCheck,
-    createOwnWriteTracker, createWakeNudgeRunner,
+    createOwnWriteTracker, createWakeNudgeRunner, recordStartMs,
     wakeNudgeAction,
     wakeNudgeAloneFromLocks,
     wakeNudgePhoneApp,
@@ -10799,7 +10799,7 @@
         probe: null, // the last resume probe: {time, hidden_ms, ms, outcome}
         reloaded: null, // the recovery reload that produced this page: {reason: 'restore' | 'probe', time, ...}
         wakes: [] as WakeHistoryEntry[], // latest wake attempts (oldest first, at most WAKE_HISTORY_MAX)
-        ...({} as { console?: string }), // encrypted bounded console snapshot, omitted when key not ready
+        ...({} as { console?: string; start_ms?: number }), // encrypted console snapshot & first server-answer ms
         user_agent: navigator.userAgent,
         // the device's name for the instances listing (#status), set with /device per browser
         // profile (localStorage is per origin and profile, so every tab of the app shares it)
@@ -12854,6 +12854,10 @@
             // satisfies the predicate too (review 1), the time is the receipt's, not the
             // application's, and nothing here says the stream stays live afterwards
             if (serverConfirmed(facts) && instance) instance.sync_time = Date.now()
+            if (instance) {
+              const startMs = recordStartMs(instance.start_ms, facts, performance.now())
+              if (startMs !== undefined) instance.start_ms = startMs
+            }
             const decision = snapshotDecision(facts)
             const action = decision.action
             // a current server revision: once applied (in lease order, see reserveHiddenAuthority)
