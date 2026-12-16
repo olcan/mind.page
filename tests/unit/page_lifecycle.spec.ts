@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 import {
+  createOwnWriteTracker,
   createServerCheck,
   createWakeNudgeRunner,
   SERVER_CHECK_ALONE_TIMEOUT_MS,
@@ -1109,6 +1110,7 @@ function makeMeasureHarness(opts?: {
   facts?: () => WakeNudgeSyncFacts
   alone?: () => Promise<WakeNudgeAloneState>
   wait?: (() => Promise<unknown>) | null
+  ownWriteAge?: () => number | undefined
 }) {
   const clock = fakeClock()
   const records: WakeNudgeFacts[] = []
@@ -1143,6 +1145,7 @@ function makeMeasureHarness(opts?: {
             return opts?.wait ? opts.wait() : Promise.resolve()
           },
         }),
+    ...(opts?.ownWriteAge ? { ownWriteAge: opts.ownWriteAge } : {}),
   })
   return {
     clock,
@@ -1332,7 +1335,7 @@ test('wake measure B: dry decision mirrors every refusing reason on both trigger
   ]
   for (const [label, override, allowRestart, trigger, expectedReason] of syncCases) {
     const readDef = deferred<void>()
-    const h = makeMeasureHarness({ facts: () => ({ ...phoneOff(), ...override }) })
+    const h = makeMeasureHarness({ facts: () => ({ ...phoneOff(), ...override }), ownWriteAge: () => 9_000 })
     h.runner.start(120_000, readDef.promise, allowRestart)
     if (trigger == 'timer') h.clock.advance(3_000)
     else {
@@ -1390,6 +1393,7 @@ test('wake measure B: dry decision mirrors every refusing reason on both trigger
           if (mode == 'throw') throw new Error('locks threw')
           return aloneDef.promise
         },
+        ownWriteAge: () => 9_000,
       })
       h.runner.start(120_000, readDef.promise, true)
       if (trigger == 'timer') h.clock.advance(3_000)
@@ -1420,6 +1424,7 @@ test('wake measure B: dry decision mirrors every refusing reason on both trigger
       expect(h.logs[1], `${trigger}/${label}: dry held line`).toBe(
         `wake: with the proposed write check it would have held (${expectedReason})`
       )
+      expect('beat' in h.measures[0]!.dry! || 'prior' in h.measures[0]!.dry!, `${trigger}/${label}: no beat/prior`).toBe(false)
       h.runner.cancel()
       expect(h.clock.pendingTimers()).toBe(0)
     }
@@ -1447,7 +1452,7 @@ test('wake measure B: dry decision mirrors every refusing reason on both trigger
     const readDef = deferred<void>()
     const aloneDef = deferred<WakeNudgeAloneState>()
     const waitDef = deferred<void>()
-    const h = makeMeasureHarness({ alone: () => aloneDef.promise, wait: () => waitDef.promise })
+    const h = makeMeasureHarness({ alone: () => aloneDef.promise, wait: () => waitDef.promise, ownWriteAge: () => 9_000 })
     h.runner.start(120_000, readDef.promise, true)
     h.clock.advance(3_000)
     if (stage == 'during_wait') {
@@ -1469,6 +1474,7 @@ test('wake measure B: dry decision mirrors every refusing reason on both trigger
       'wake: with the proposed write check it would not have restarted (the server answered first)',
     ])
     expect(h.measures.at(-1)?.dry?.outcome).toBe('answered_first')
+    expect('beat' in h.measures.at(-1)!.dry! || 'prior' in h.measures.at(-1)!.dry!, `${stage}: no beat/prior`).toBe(false)
     expect(h.measures.at(-1)?.late?.outcome).toBe('ok')
     expect(h.clock.pendingTimers(), `${stage}: all timers cleared`).toBe(0)
     expect(h.restarts).toEqual([])
@@ -1529,7 +1535,7 @@ test('wake measure C: waitForPendingWrites inside dry decision (within 250 ms, t
   for (const trigger of ['timer', 'unavailable'] as const) {
     const waitDef = deferred<void>()
     const readDef = deferred<void>()
-    const h = makeMeasureHarness({ wait: () => waitDef.promise })
+    const h = makeMeasureHarness({ wait: () => waitDef.promise, ownWriteAge: () => 9_000 })
     h.runner.start(120_000, readDef.promise, true)
     if (trigger == 'timer') h.clock.advance(3_000)
     else readDef.reject({ code: 'unavailable' })
@@ -1555,6 +1561,7 @@ test('wake measure C: waitForPendingWrites inside dry decision (within 250 ms, t
         if (mode == 'throw') throw new Error('wait threw')
         return waitDef.promise
       },
+      ownWriteAge: () => 4_321.2,
     })
     h.runner.start(120_000, deferred().promise, true)
     h.clock.advance(3_000)
@@ -1580,6 +1587,8 @@ test('wake measure C: waitForPendingWrites inside dry decision (within 250 ms, t
     expect(h.measures[0]?.dry?.outcome).toBe('held')
     if (h.measures[0]?.dry?.outcome == 'held') {
       expect(h.measures[0].dry.reason).toBe('could not confirm pending writes cleared')
+      expect(h.measures[0].dry.beat, `${mode}: beat recorded`).toBe(4_321)
+      expect('prior' in h.measures[0].dry, `${mode}: no prior`).toBe(false)
     }
     expect(h.restarts).toEqual([])
     expect(h.followupCalls()).toBe(0)
@@ -1624,7 +1633,7 @@ test('wake measure C: waitForPendingWrites inside dry decision (within 250 ms, t
   {
     const facts = phoneOff()
     const waitDef = deferred<void>()
-    const h = makeMeasureHarness({ facts: () => facts, wait: () => waitDef.promise })
+    const h = makeMeasureHarness({ facts: () => facts, wait: () => waitDef.promise, ownWriteAge: () => 9_000 })
     h.runner.start(120_000, deferred().promise, true)
     h.clock.advance(3_000)
     await flushMicrotasks()
@@ -1633,6 +1642,7 @@ test('wake measure C: waitForPendingWrites inside dry decision (within 250 ms, t
     waitDef.resolve()
     await flushMicrotasks()
     expect(h.logs[1]).toBe('wake: with the proposed write check it would have held (a save or read under way)')
+    expect(h.measures[0]?.dry).toEqual({ trigger: 'timer', outcome: 'held', reason: 'a save or read under way', ms: 20 })
     expect(h.restarts).toEqual([])
     expect(h.followupCalls()).toBe(0)
     h.runner.cancel()
@@ -1646,9 +1656,11 @@ test('wake measure C: waitForPendingWrites inside dry decision (within 250 ms, t
     const alone2 = deferred<WakeNudgeAloneState>()
     let aloneIdx = 0
     let waitIdx = 0
+    let beatAge: number | undefined = 5_000
     const h = makeMeasureHarness({
       alone: () => (++aloneIdx == 3 ? alone2.promise : Promise.resolve('alone')),
       wait: () => (++waitIdx == 1 ? wait1.promise : wait3.promise),
+      ownWriteAge: () => beatAge,
     })
 
     // Attempt 1 starts wait1 and times out at 250 ms while wait1 stays unresolved
@@ -1658,13 +1670,16 @@ test('wake measure C: waitForPendingWrites inside dry decision (within 250 ms, t
     expect(h.waitCalls()).toBe(1)
     h.clock.advance(250)
     expect(h.logs[1]).toBe('wake: with the proposed write check it would have held (could not confirm pending writes cleared)')
+    expect(h.measures[0]?.dry).toEqual({ trigger: 'timer', outcome: 'held', reason: 'could not confirm pending writes cleared', ms: 250, beat: 5_000 })
 
-    // Attempt 2 while wait1 is STILL unresolved: must NOT start a second wait -> held immediately
+    // Attempt 2 while wait1 is STILL unresolved: must NOT start a second wait -> held immediately with prior: true
+    beatAge = 8_250
     h.runner.start(120_000, deferred().promise, true)
     h.clock.advance(3_000)
     await flushMicrotasks()
     expect(h.waitCalls(), 'no second wait stacked while wait1 is outstanding').toBe(1)
     expect(h.logs[3]).toBe('wake: with the proposed write check it would have held (could not confirm pending writes cleared)')
+    expect(h.measures[1]?.dry).toEqual({ trigger: 'timer', outcome: 'held', reason: 'could not confirm pending writes cleared', ms: 0, beat: 8_250, prior: true })
 
     // Attempt 3 starts and is waiting on alone2; wait1 resolves NOW -> must decide NOTHING for attempt 3
     h.runner.start(120_000, deferred().promise, true)
@@ -1702,6 +1717,7 @@ test('wake measure C: waitForPendingWrites inside dry decision (within 250 ms, t
     await flushMicrotasks()
     expect(h.waitCalls(), 'no second wait while cancelled attempt wait is still unresolved').toBe(1)
     expect(h.logs.at(-1)).toBe('wake: with the proposed write check it would have held (could not confirm pending writes cleared)')
+    expect(h.measures.at(-1)?.dry).toEqual({ trigger: 'timer', outcome: 'held', reason: 'could not confirm pending writes cleared', ms: 0, prior: true })
     wait1.resolve()
     await flushMicrotasks()
     expect(h.logs.length, 'late resolution of old wait logs nothing').toBe(3)
@@ -1765,7 +1781,7 @@ test('wake measure fix 1: non-unavailable read rejection at 3.1 s ends dry decis
     const readDef = deferred<void>()
     const aloneDef = deferred<WakeNudgeAloneState>()
     const waitDef = deferred<void>()
-    const h = makeMeasureHarness({ alone: () => aloneDef.promise, wait: () => waitDef.promise })
+    const h = makeMeasureHarness({ alone: () => aloneDef.promise, wait: () => waitDef.promise, ownWriteAge: () => 9_000 })
     h.runner.start(180_000, readDef.promise, true)
     h.clock.advance(3_000)
     h.clock.advance(100)
@@ -1826,7 +1842,7 @@ test('wake measure fix 1: non-unavailable read rejection during waitForPendingWr
     const wait1 = deferred<void>()
     const wait2 = deferred<void>()
     let waitIdx = 0
-    const h = makeMeasureHarness({ wait: () => (++waitIdx == 1 ? wait1.promise : wait2.promise) })
+    const h = makeMeasureHarness({ wait: () => (++waitIdx == 1 ? wait1.promise : wait2.promise), ownWriteAge: () => 9_000 })
     h.runner.start(180_000, readDef.promise, true)
     h.clock.advance(3_000)
     await flushMicrotasks() // alone resolved immediately; wait1 is now active
@@ -1940,7 +1956,7 @@ test('wake measure fix 2: read succeeding exactly at the 1,000 ms lock deadline 
 test('wake measure fix 2: read succeeding at 250 ms of write waiting yields pending-writes hold (not answered_first), once', async () => {
   const readDef = deferred<void>()
   const waitDef = deferred<void>()
-  const h = makeMeasureHarness({ wait: () => waitDef.promise })
+  const h = makeMeasureHarness({ wait: () => waitDef.promise, ownWriteAge: () => 3_210.4 })
   h.runner.start(180_000, readDef.promise, true)
   h.clock.advance(3_000)
   await flushMicrotasks() // alone resolved at 0 ms; write wait now active
@@ -1955,6 +1971,7 @@ test('wake measure fix 2: read succeeding at 250 ms of write waiting yields pend
     outcome: 'held',
     reason: 'could not confirm pending writes cleared',
     ms: 250,
+    beat: 3_210,
   })
   expect(h.measures.at(-1)?.time, 'measure.time matches record.time').toBe(h.records[0]?.time)
   expect(h.logs).toEqual([
@@ -2003,7 +2020,7 @@ test('wake measure fix 2: read succeeding after 900 ms for locks plus 100 ms for
 test('wake measure: missing waitForPendingWrites holds safely on both triggers, and measure.time matches record.time across attempts', async () => {
   for (const trigger of ['timer', 'unavailable'] as const) {
     const readDef = deferred<void>()
-    const h = makeMeasureHarness({ wait: null })
+    const h = makeMeasureHarness({ wait: null, ownWriteAge: () => 1_500 })
     h.runner.start(180_000, readDef.promise, true)
     if (trigger == 'timer') h.clock.advance(3_000)
     else readDef.reject({ code: 'unavailable' })
@@ -2013,6 +2030,7 @@ test('wake measure: missing waitForPendingWrites holds safely on both triggers, 
       outcome: 'held',
       reason: 'could not confirm pending writes cleared',
       ms: 0,
+      beat: 1_500,
     })
     expect(h.measures.at(-1)?.time, `${trigger}: measure.time matches record.time`).toBe(h.records[0]?.time)
     expect(h.logs[1], `${trigger}: dry line`).toBe(
@@ -2214,7 +2232,7 @@ test('wake measure clock 2: unavailable rejection after write-wait expiry ends d
 test('wake measure clock 2: permission-denied rejection at 250 ms of write waiting yields pending-writes hold (not read_failed), once', async () => {
   const readDef = deferred<void>()
   const waitDef = deferred<void>()
-  const h = makeMeasureHarness({ wait: () => waitDef.promise })
+  const h = makeMeasureHarness({ wait: () => waitDef.promise, ownWriteAge: () => 3_210.6 })
   h.runner.start(180_000, readDef.promise, true)
   h.clock.advance(3_000)
   await flushMicrotasks() // alone resolved at 0 ms; write wait now active
@@ -2229,6 +2247,7 @@ test('wake measure clock 2: permission-denied rejection at 250 ms of write waiti
     outcome: 'held',
     reason: 'could not confirm pending writes cleared',
     ms: 250,
+    beat: 3_211,
   })
   expect(h.measures.at(-1)?.time, 'measure.time matches record.time').toBe(h.records[0]?.time)
   expect(h.logs).toEqual([
@@ -2239,6 +2258,117 @@ test('wake measure clock 2: permission-denied rejection at 250 ms of write waiti
   expect(h.clock.pendingTimers()).toBe(0)
   expect(h.restarts).toEqual([])
   expect(h.followupCalls()).toBe(0)
+})
+
+test('wake measure own write tracker: same-turn settlement omits beat, timer-first and out-of-order rejection keep it, and age table filters inputs', async () => {
+  // 1. Witness: write settles then wait resolves in the SAME turn (SDK order) after 250 ms jump -> hold with NO beat
+  for (const mode of ['fulfill', 'reject'] as const) {
+    const tracker = createOwnWriteTracker()
+    const writeDef = deferred<void>()
+    const waitDef = deferred<void>()
+    const h = makeMeasureHarness({ wait: () => waitDef.promise, ownWriteAge: () => tracker.age(h.clock.now()) })
+    tracker.track(writeDef.promise, 99_000)
+    let caughtErr: unknown
+    writeDef.promise.catch(e => { caughtErr = e })
+    h.runner.start(160_000, deferred().promise, true)
+    h.clock.advance(3_000)
+    await flushMicrotasks()
+    h.clock.jump(251) // past 250 ms limit without running timers
+    const err = new Error('permission-denied')
+    if (mode == 'fulfill') writeDef.resolve()
+    else writeDef.reject(err)
+    waitDef.resolve() // NO await between settling write and resolving wait
+    await flushMicrotasks()
+    expect(h.measures.at(-1)?.dry, `${mode}: settled write omits beat`).toEqual({
+      trigger: 'timer', outcome: 'held', reason: 'could not confirm pending writes cleared', ms: 251,
+    })
+    expect('beat' in h.measures.at(-1)!.dry!, `${mode}: no beat key`).toBe(false)
+    if (mode == 'reject') expect(caughtErr, 'caller still handles rejection').toBe(err)
+    h.runner.cancel()
+  }
+
+  // 2. Control: 250 ms timer fires before write settles -> hold carries beat; tracker empties once write settles
+  {
+    const tracker = createOwnWriteTracker()
+    const writeDef = deferred<void>()
+    const waitDef = deferred<void>()
+    const h = makeMeasureHarness({ wait: () => waitDef.promise, ownWriteAge: () => tracker.age(h.clock.now()) })
+    tracker.track(writeDef.promise, 99_000)
+    h.runner.start(160_000, deferred().promise, true)
+    h.clock.advance(3_000)
+    await flushMicrotasks()
+    h.clock.advance(250)
+    expect(h.measures.at(-1)?.dry).toEqual({
+      trigger: 'timer', outcome: 'held', reason: 'could not confirm pending writes cleared', ms: 250, beat: 4_250,
+    })
+    writeDef.resolve()
+    waitDef.resolve()
+    await flushMicrotasks()
+    expect(tracker.age(h.clock.now())).toBeUndefined()
+    h.runner.cancel()
+  }
+
+  // 3. Second write fails first while older write still waits -> older write's age stays
+  {
+    const tracker = createOwnWriteTracker()
+    const write1 = deferred<void>()
+    const write2 = deferred<void>()
+    const waitDef = deferred<void>()
+    const h = makeMeasureHarness({ wait: () => waitDef.promise, ownWriteAge: () => tracker.age(h.clock.now()) })
+    tracker.track(write1.promise, 95_000)
+    tracker.track(write2.promise, 102_000)
+    write2.promise.catch(() => {})
+    write2.reject(new Error('local persist failed'))
+    await flushMicrotasks()
+    h.runner.start(160_000, deferred().promise, true)
+    h.clock.advance(3_000)
+    await flushMicrotasks()
+    h.clock.advance(250)
+    expect(h.measures.at(-1)?.dry).toEqual({
+      trigger: 'timer', outcome: 'held', reason: 'could not confirm pending writes cleared', ms: 250, beat: 8_250,
+    })
+    write1.resolve()
+    waitDef.resolve()
+    await flushMicrotasks()
+    expect(tracker.age(h.clock.now())).toBeUndefined()
+    h.runner.cancel()
+  }
+
+  // 4. Short table: changing age (sampled at hold, not startDry), zero/-0, and invalid/absent inputs
+  let lateAge: number | undefined
+  const table: [string, ((now: number) => number | undefined) | undefined, number | undefined][] = [
+    ['changing', now => now - 102_000 + 0.6, 1_251],
+    ['starts_during_wait', () => lateAge, 120],
+    ['zero', () => 0, 0],
+    ['negZero', () => -0, 0],
+    ['undefined', () => undefined, undefined],
+    ['negative', () => -1, undefined],
+    ['negFrac', () => -0.01, undefined],
+    ['NaN', () => Number.NaN, undefined],
+    ['posInf', () => Number.POSITIVE_INFINITY, undefined],
+    ['negInf', () => Number.NEGATIVE_INFINITY, undefined],
+    ['absent', undefined, undefined],
+  ]
+  for (const [label, fn, expected] of table) {
+    lateAge = undefined
+    const h = makeMeasureHarness({
+      wait: () => deferred().promise,
+      ...(fn ? { ownWriteAge: () => fn(h.clock.now()) } : {}),
+    })
+    h.runner.start(120_000, deferred().promise, true)
+    h.clock.advance(3_000)
+    await flushMicrotasks()
+    lateAge = 120.4
+    h.clock.advance(250)
+    const dry = h.measures.at(-1)?.dry
+    expect(dry, label).toEqual({
+      trigger: 'timer', outcome: 'held', reason: 'could not confirm pending writes cleared', ms: 250,
+      ...(expected !== undefined ? { beat: expected } : {}),
+    })
+    if (expected === 0) expect(dry?.outcome == 'held' && Object.is(dry.beat, 0), `${label}: +0`).toBe(true)
+    if (expected === undefined) expect('beat' in dry!, `${label}: no beat key`).toBe(false)
+    h.runner.cancel()
+  }
 })
 
 // ---- createServerCheck (window._server_check) ----
@@ -2869,20 +2999,30 @@ test('wake history: mergeWakeMeasure updates the matching entry by time without 
   expect(withUndefCode[1].late).toEqual({ outcome: 'error', ms: 4_500 })
   expect(withUndefCode[1].dry).toEqual({ trigger: 'timer', outcome: 'read_failed', ms: 80 })
 
-  // Defined `code` and `reason` are kept cleanly
+  // Defined `code`, `reason`, `beat`, and `prior` survive merge + wakeSafe JSON round trip; undefined fields omitted
   const withDefined = mergeWakeMeasure(base, {
     time: 2_000,
     hidden_ms: 180_000,
     late: { outcome: 'error', ms: 4_500, code: 'unavailable' },
-    dry: { trigger: 'timer', outcome: 'held', reason: 'could not confirm pending writes cleared', ms: 250 },
+    dry: { trigger: 'timer', outcome: 'held', reason: 'could not confirm pending writes cleared', ms: 250, beat: 61_200, prior: true },
   })
+  assertFirestoreSafe(withDefined, 'merge beat + prior')
   expect(withDefined[1].late).toEqual({ outcome: 'error', ms: 4_500, code: 'unavailable' })
   expect(withDefined[1].dry).toEqual({
-    trigger: 'timer',
-    outcome: 'held',
-    reason: 'could not confirm pending writes cleared',
-    ms: 250,
+    trigger: 'timer', outcome: 'held', reason: 'could not confirm pending writes cleared', ms: 250, beat: 61_200, prior: true,
   })
+  const withZero = mergeWakeMeasure(base, {
+    time: 2_000, hidden_ms: 180_000,
+    dry: { trigger: 'timer', outcome: 'held', reason: 'could not confirm pending writes cleared', ms: 250, beat: 0 },
+  })
+  assertFirestoreSafe(withZero, 'merge beat=0')
+  expect(withZero[1].dry).toEqual({ trigger: 'timer', outcome: 'held', reason: 'could not confirm pending writes cleared', ms: 250, beat: 0 })
+  const withUndefBeat = mergeWakeMeasure(base, {
+    time: 2_000, hidden_ms: 180_000,
+    dry: { trigger: 'timer', outcome: 'held', reason: 'could not confirm pending writes cleared', ms: 250, beat: undefined, prior: undefined },
+  })
+  assertFirestoreSafe(withUndefBeat, 'merge undefined beat/prior')
+  expect('beat' in withUndefBeat[1].dry! || 'prior' in withUndefBeat[1].dry!).toBe(false)
 })
 
 const walkFirestoreSafe = (v: unknown, path = 'root'): void => {

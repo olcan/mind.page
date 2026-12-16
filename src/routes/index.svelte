@@ -5134,6 +5134,7 @@
   let lastWakeRestartAt = -Infinity
   let nudgingOnline = false // skips our own onOnline while a synthetic `online` event restarts Firestore
   let wakeHideUnsent: WakeUnsent | undefined, wakeAttemptUnsent: { hide?: WakeUnsent; woke: WakeUnsent } | undefined
+  const ownWrites = createOwnWriteTracker()
   const wakeNudge = createWakeNudgeRunner({
     now: Date.now,
     setTimer: (fn, ms) => setTimeout(fn, ms),
@@ -5179,6 +5180,7 @@
         ? rawGetDocFromServer(doc(getFirestore(firebase), 'instances', instanceId))
         : Promise.reject({ code: 'failed-precondition' }),
     waitForPendingWrites: () => waitForPendingWrites(getFirestore(firebase)),
+    ownWriteAge: () => ownWrites.age(Date.now()),
   })
   function onVisibilityChange() {
     if (document.visibilityState == 'hidden') {
@@ -10648,7 +10650,7 @@
     WAKE_NUDGE_RESTART,
     appendWakeHistory, mergeWakeMeasure,
     createServerCheck,
-    createWakeNudgeRunner,
+    createOwnWriteTracker, createWakeNudgeRunner,
     wakeNudgeAction,
     wakeNudgeAloneFromLocks,
     wakeNudgePhoneApp,
@@ -11928,11 +11930,12 @@
       instance.update_time = Date.now()
       // console.debug('updated instance')
       // unwrapped: this page's own heartbeat record (single writer, harmless if replayed)
-      rawSetDoc(doc(getFirestore(firebase), 'instances', instanceId), instance)
-        .catch(console.error)
-        .finally(() => {
-          setTimeout(task, 1000 * 60) // update again in ~60 (+setDoc time)
-        })
+      const sentAt = instance.update_time
+      const write = rawSetDoc(doc(getFirestore(firebase), 'instances', instanceId), instance)
+      ownWrites.track(write, sentAt)
+      write.catch(console.error).finally(() => {
+        setTimeout(task, 1000 * 60) // update again in ~60 (+setDoc time)
+      })
     }
     updateInstance_task = task // cancels & replaces any previous task
     setTimeout(task) // initial dispatch

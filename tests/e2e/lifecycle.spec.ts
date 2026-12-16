@@ -1433,7 +1433,8 @@ test('wake nudge: a 30-minute hide with a slow channel leaves the probe alone an
 
 // Proxies Write/channel GET responses so a test can let an update POST reach and commit on the
 // emulator while holding the acknowledgement frame on that Write channel's GET, then release it
-async function installWriteAckHold(page: Page, itemId: string) {
+async function installWriteAckHold(page: Page, target: string | ((docName: string) => boolean)) {
+  const match = typeof target == 'function' ? target : (name: string) => name.endsWith(`/documents/items/${target}`)
   const pattern = /Firestore\/Write\/channel/
   let currentSid: string | null = null
   let heldSid: string | null = null
@@ -1453,7 +1454,7 @@ async function installWriteAckHold(page: Page, itemId: string) {
 
     if (req.method() === 'POST') {
       const updatesItem = parseWebChannelPayloads(req.postData()).some(
-        obj => Array.isArray(obj?.writes) && obj.writes.some((w: any) => String(w?.update?.name ?? '').endsWith(`/documents/items/${itemId}`))
+        obj => Array.isArray(obj?.writes) && obj.writes.some((w: any) => match(String(w?.update?.name ?? '')))
       )
       if (updatesItem) itemWritePosts++
       return route.continue().catch(() => {})
@@ -2241,6 +2242,8 @@ test('wake measure: a raw-SDK write with held acknowledgement keeps the page cou
     expect(measure?.dry?.outcome === 'held' ? measure.dry.reason : null, 'dry decision held by waitForPendingWrites').toBe(
       'could not confirm pending writes cleared'
     )
+    expect('beat' in (measure?.dry ?? {}), 'non-own pending write carries no beat after startup own write drained').toBe(false)
+    expect('prior' in (measure?.dry ?? {}), 'fresh pending-writes hold carries no prior').toBe(false)
     const wakeLines = () => debugLogs.filter(l => l.startsWith('wake: '))
     await expect.poll(() => wakeLines().length, { timeout: 5_000 }).toBe(2)
     expect(wakeLines()[0], 'held log line').toMatch(/^wake: away 3m; no answer in \d+\.\d s; restart held \(the restart is off\)$/)
@@ -2267,6 +2270,101 @@ test('wake measure: a raw-SDK write with held acknowledgement keeps the page cou
     await writeAck.stop()
     await cut.stop()
     await firestore().collection('items').doc(itemId).delete().catch(() => {})
+  }
+})
+
+test('wake measure: an unacknowledged own record write records beat on the pending-writes hold and persists it', async ({ page }) => {
+  await asPhoneApp(page)
+  let instanceId: string | null = null
+  const cut = await installSilentCut(page)
+  const writeAck = await installWriteAckHold(page, name => !!instanceId && name.endsWith(`/documents/instances/${instanceId}`))
+  const pageErrors: string[] = []
+  const consoleErrors: string[] = []
+  page.on('pageerror', e => pageErrors.push(e.message))
+
+  try {
+    await loadReturning(page)
+    instanceId = await instanceRecorded(page)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            () =>
+              window.__hiddenAuthoritative &&
+              window.__hiddenSettled('focus') &&
+              window.__items.every(i => i.savedId && !i.saving)
+          ),
+        { timeout: 15_000 }
+      )
+      .toBe(true)
+    await page.evaluate(() =>
+      Promise.race([
+        window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for startup writes')), 10_000)),
+      ])
+    )
+    const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+    const projectId = laneProjectId()
+    page.on('console', msg => {
+      if (msg.type() !== 'error') return
+      if (isEmulatorChannel400({ text: msg.text(), location: msg.location(), argsCount: msg.args().length }, { emulatorHost, projectId })) return
+      consoleErrors.push(msg.text())
+    })
+
+    await cut.arm()
+    cut.release()
+    writeAck.hold()
+
+    const beforeWrite = await page.evaluate(() => Date.now())
+    await page.evaluate(() => {
+      localStorage.setItem('mindpage_device_name', 'wake-beat-1')
+      window.dispatchEvent(new Event('storage'))
+    })
+    await expect.poll(() => writeAck.posts(), { timeout: 10_000 }).toBe(1)
+    const writeSentAt = await page.evaluate(() => (window._instance as { update_time?: number }).update_time!)
+    expect(writeSentAt, 'instance write stamped update_time').toBeGreaterThanOrEqual(beforeWrite)
+
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 160_000)
+    await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 8_000 }).toBe('held')
+    await expect.poll(() => page.evaluate(() => window._wake_nudge_measure?.dry?.outcome ?? null), { timeout: 5_000 }).toBe('held')
+
+    const snap = await page.evaluate(() => ({
+      nudge: window._wake_nudge!,
+      wakes: (window._instance.wakes ?? []) as any[],
+      now: Date.now(),
+    }))
+    expect(snap.nudge.reason).toBe('the restart is off')
+    expect(snap.wakes.length, 'one wake entry recorded').toBe(1)
+    const dry = snap.wakes[0].dry
+    expect(dry?.outcome, 'dry outcome').toBe('held')
+    expect(dry?.reason, 'dry reason').toBe('could not confirm pending writes cleared')
+    expect('prior' in dry, 'no prior on fresh hold').toBe(false)
+    expect(typeof dry?.beat, 'numeric beat recorded').toBe('number')
+    expect(Number.isInteger(dry.beat), 'beat is an integer').toBe(true)
+    const holdAt = snap.nudge.time + snap.nudge.ms + dry.ms
+    expect(dry.beat, 'beat covers write wait through hold').toBeGreaterThanOrEqual(holdAt - writeSentAt - 100)
+    expect(dry.beat, 'beat bounded by captured write and dry times').toBeLessThanOrEqual(snap.now - beforeWrite + 100)
+
+    writeAck.release()
+    cut.restore()
+    await expect.poll(() => page.evaluate(() => window._wake_nudge_measure?.late?.outcome ?? null), { timeout: 20_000 }).toBe('ok')
+    await page.evaluate(() => {
+      localStorage.setItem('mindpage_device_name', 'wake-beat-pub')
+      window.dispatchEvent(new Event('storage'))
+    })
+    await expect.poll(async () => (await instanceRecord(instanceId!)).device_name ?? null, { timeout: 15_000 }).toBe('wake-beat-pub')
+    const rec = await instanceRecord(instanceId)
+    expect(rec.wakes?.[0]?.dry?.outcome, 'persisted dry outcome').toBe('held')
+    expect(rec.wakes?.[0]?.dry?.reason, 'persisted dry reason').toBe('could not confirm pending writes cleared')
+    expect(rec.wakes?.[0]?.dry?.beat, 'persisted dry beat').toBe(dry.beat)
+    expect('prior' in (rec.wakes?.[0]?.dry ?? {}), 'persisted entry has no prior').toBe(false)
+    expect(pageErrors, 'no pageerror').toEqual([])
+    expect(consoleErrors, 'no console error').toEqual([])
+  } finally {
+    await page.evaluate(() => localStorage.removeItem('mindpage_device_name')).catch(() => {})
+    await writeAck.stop()
+    await cut.stop()
   }
 })
 

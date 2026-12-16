@@ -246,7 +246,7 @@ export type WakeNudgeFacts = {
 }
 export type WakeNudgeDryResult =
   | { trigger: WakeNudgeTrigger; outcome: 'restart'; ms: number }
-  | { trigger: WakeNudgeTrigger; outcome: 'held'; reason: WakeNudgeDryHoldReason; ms: number }
+  | { trigger: WakeNudgeTrigger; outcome: 'held'; reason: WakeNudgeDryHoldReason; ms: number; beat?: number; prior?: true }
   | { trigger: WakeNudgeTrigger; outcome: 'answered_first'; ms: number }
   | { trigger: WakeNudgeTrigger; outcome: 'read_failed'; code?: string; ms: number }
 export type WakeNudgeLateResult =
@@ -271,7 +271,8 @@ const pickLate = (l: WakeNudgeLateResult): WakeNudgeLateResult =>
   l.outcome == 'error' ? { outcome: 'error', ms: l.ms, code: l.code } : { outcome: l.outcome, ms: l.ms }
 const pickDry = (d: WakeNudgeDryResult): WakeNudgeDryResult =>
   d.outcome == 'held'
-    ? { trigger: d.trigger, outcome: 'held', reason: d.reason, ms: d.ms }
+    ? { trigger: d.trigger, outcome: 'held', reason: d.reason, ms: d.ms,
+        ...(d.beat !== undefined ? { beat: d.beat } : {}), ...(d.prior === true ? { prior: true as const } : {}) }
     : d.outcome == 'read_failed'
       ? { trigger: d.trigger, outcome: 'read_failed', ms: d.ms, code: d.code }
       : { trigger: d.trigger, outcome: d.outcome, ms: d.ms }
@@ -422,6 +423,16 @@ const ageValid = (age: number, limit: number) => age >= 0 && age < limit
 // attempt ownership guard (`id == attempt`), so a stale callback or timer can never cancel a newer
 // attempt's timer; `pendingWritesWaitInFlight` spans attempts until the SDK wait settles (the
 // deadline cannot cancel it, and releasing the flag early could pile up callbacks)
+export function createOwnWriteTracker() {
+  const sent: number[] = []
+  const track = (write: Promise<unknown>, sentAt: number) => {
+    sent.push(sentAt)
+    const settled = () => { const i = sent.indexOf(sentAt); if (i >= 0) sent.splice(i, 1) }
+    void write.then(settled, settled)
+  }
+  return { track, age: (now: number) => (sent.length ? now - sent[0] : undefined) }
+}
+
 export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(deps: {
   now: () => number
   setTimer: (fn: () => void, ms: number) => Timer
@@ -434,6 +445,7 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
   onMeasure?: (measure: WakeNudgeMeasure) => void
   followupRead?: () => Promise<unknown>
   waitForPendingWrites?: () => Promise<unknown>
+  ownWriteAge?: () => number | undefined
 }) {
   let attempt = 0
   let timer: Timer | undefined
@@ -567,6 +579,15 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
       emitMeasure()
       deps.onLog?.(formatWakeDryLog(res))
     }
+    const holdPending = (at: number, prior = false) => {
+      let age: number | undefined
+      try { age = deps.ownWriteAge?.() } catch {}
+      const beat = typeof age == 'number' && Number.isFinite(age) && age >= 0 ? Math.round(age) + 0 : undefined
+      endDry({
+        trigger: dryTrigger, outcome: 'held', reason: 'could not confirm pending writes cleared',
+        ms: Math.max(0, at - dryStarted), ...(beat !== undefined ? { beat } : {}), ...(prior ? { prior: true as const } : {}),
+      })
+    }
     const startDry = (now: number, trigger: WakeNudgeTrigger, initialSync?: WakeNudgeSyncFacts) => {
       if (dryPhase != 'idle' || id != attempt) return
       dryPhase = 'alone'
@@ -583,14 +604,7 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
         if (dryPhase != 'alone' || id != attempt) return
         dryPhase = 'writes'
         dryWaitStarted = waitStarted
-        const holdPending = (at: number) =>
-          endDry({
-            trigger,
-            outcome: 'held',
-            reason: 'could not confirm pending writes cleared',
-            ms: Math.max(0, at - dryStarted),
-          })
-        if (pendingWritesWaitInFlight || !deps.waitForPendingWrites) return holdPending(waitStarted)
+        if (pendingWritesWaitInFlight || !deps.waitForPendingWrites) return holdPending(waitStarted, pendingWritesWaitInFlight)
         let wp: Promise<unknown>
         try {
           wp = deps.waitForPendingWrites()
@@ -709,6 +723,7 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
         if (id != attempt) return
         if (dryPhase == 'alone' || dryPhase == 'writes') {
           const expired = dryExpiredReason(now)
+          if (expired == 'could not confirm pending writes cleared') return holdPending(now)
           endDry(
             expired
               ? { trigger: dryTrigger, outcome: 'held', reason: expired, ms: Math.max(0, now - dryStarted) }
@@ -730,6 +745,7 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
         if (id != attempt) return
         if (dryPhase == 'alone' || dryPhase == 'writes') {
           const expired = dryExpiredReason(now)
+          if (expired == 'could not confirm pending writes cleared') return holdPending(now)
           if (expired) {
             endDry({ trigger: dryTrigger, outcome: 'held', reason: expired, ms: Math.max(0, now - dryStarted) })
           } else if (code !== 'unavailable') {
