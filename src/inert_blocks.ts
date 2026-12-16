@@ -33,6 +33,8 @@
 // Nothing of an item's text is read or changed here, and nothing of the grammar: the blocks are
 // made of the rendered frames, after every (re)population of them (Item.svelte afterUpdate).
 
+import { termText } from './search_terms.js'
+
 // what a manual toggle left: the state, its item's selection when it was made, and its turn among
 // the tab's manual toggles (the later one decides where the sections of one block remember
 // different ones)
@@ -54,7 +56,7 @@ export function holdsTerm(text: string, terms: string): boolean {
   const list = terms.split(' ').filter(term => term)
   if (!list.length) return false
   const lower = text.toLowerCase()
-  return list.some(term => lower.includes(term))
+  return list.some(term => lower.includes(termText(term)))
 }
 
 // rules 1-3 over a block's inputs: the toggle that stands, the search's match inside, the selection

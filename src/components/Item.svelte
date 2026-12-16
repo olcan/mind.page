@@ -101,6 +101,7 @@
   import { renderInertMarkdown } from '../inert_markdown'
   import { insertInlineChildTags, isMarkVisible, isNameOnlyContent, renderChildMarks, syncFoldedChildTags } from '../child_tags'
   import { forgetSelection, inertBlocks, sayExpanded } from '../inert_blocks'
+  import { termText } from '../search_terms'
   import { typesetInertMath } from '../inert_math'
   import { itemMarks } from '../item_marks'
   import { shortenLabelTag } from '../last_change'
@@ -2373,10 +2374,12 @@
         const rendered = (itemdiv.querySelector('mark.label') as HTMLElement)?.innerText
         if (rendered?.startsWith('…')) {
           collapsed_prefix = label.substring(0, label.length - rendered.length + 1)
-          terms = _.uniq([...terms, ...terms.map(term => term.replace(collapsed_prefix, '#…')), '#…'])
+          terms = _.uniq([...terms, ...terms.map(term => (term[0] == '"' ? term : term.replace(collapsed_prefix, '#…'))), '#…'])
         }
         // console.debug(label, terms)
       }
+      const tagAliases = terms.filter(t => t[0] === '#' && t.length > 1).map(t => '^' + _.escapeRegExp(t.slice(1)))
+      terms = terms.map(termText)
 
       if (terms.length == 0) return
       let highlight_counts = window['_highlight_counts']
@@ -2421,7 +2424,7 @@
             // note #… is now added to terms above based on shortening applied to label
             // .concat(highlight_counts['#…'] + highlight_counts['…'] >= maxHighlightsPerTerm ? [] : ['#…'])
             .map(_.escapeRegExp)
-          tagTerms = tagTerms.concat(tagTerms.map(t => t.replace(/^#(.+)$/, '^$1')))
+          tagTerms = tagTerms.concat(tagAliases)
           tagTerms.sort((a, b) => b.length - a.length) // longer first as needed for regex
           regex = new RegExp(`(^.*?)(${tagTerms.join('|')})`, 'si')
         }

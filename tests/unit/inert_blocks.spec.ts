@@ -325,3 +325,12 @@ test('renameSearch moves the active search key without forgetting open toggles, 
     ;(globalThis as any).document = prevDocument
   }
 })
+
+test('holdsTerm matches a literal term and holdsTag ignores literals even when their text equals a mark title', () => {
+  expect(holdsTerm('saw Velvet Compass inside', '"velvet"compass '), 'literal matches adjacent words').toBe(true)
+  expect(holdsTerm('velvet stone and compass apart', '"velvet"compass '), 'literal rejects words apart').toBe(false)
+  expect(holdsTerm('a b', '"a\u2423b '), 'OPEN BOX in a literal does not collide with space').toBe(false)
+  expect(holdsTag(['#p'], '"#p '), 'literal matching mark title does not satisfy holdsTag').toBe(false)
+  expect(holdsTag(['#p/alpha'], '"#p/alpha '), 'nested literal does not satisfy holdsTag').toBe(false)
+  expect(holdsTag(['#p'], '#p '), 'plain tag still satisfies holdsTag').toBe(true)
+})

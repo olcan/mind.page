@@ -380,6 +380,7 @@
     Object.defineProperty(window, '_editor_change_pending', { get: () => editorChangePending }) // the query's debounce (tests)
     Object.defineProperty(window, '_mindbox_history', { get: () => sessionHistory })
     Object.defineProperty(window, '_mindbox_history_index', { get: () => sessionHistoryIndex })
+    window['_mindboxTerms'] = (text: string) => parseSearch(text).terms
     window['_item'] = _item
     window['__item'] = item // internal item(...) function (for debugging or advanced uses only)
     // internal item array and other state (for debugging or advanced uses only)
@@ -3573,10 +3574,10 @@
     const start = Date.now()
     forgetSearch(inertSearchKey(editorText, text)) // the search, where it is applied (its text, and whether a first slash turns it off, below): a change of it forgets the inert sections' manual toggles (src/inert_blocks.ts)
 
-    const tags = parseTags(text)
+    const parsed = parseSearch(text)
+    const tags = parseTags(parsed.unquoted)
     let terms = _.uniq(
-      text
-        .split(/\s+/)
+      parsed.terms
         .concat(tags.raw)
         .concat(tags.all) // include visible version of hidden tags
         .concat(_.flattenDeep(tags.all.map(altTags)))
@@ -3595,6 +3596,7 @@
 
     // disable search for (untrimmed) editor text starting with '/' (as it also required for command parsing), to provide a way to disable search, and to ensure search results do not interfere with commands that create new items or modify existing items
     if (editorText.startsWith('/')) terms = []
+    const needles = terms.map(termText)
 
     // expand tag prefixes into termsContext
     let termsContext = _.flatten(tags.all.map(tagPrefixes))
@@ -3702,7 +3704,10 @@
       // prefix-match first query term against item header text
       // (only for non-tags or unique labels, e.g. not #todo prefix once applied to multiple items)
       item.prefixMatch =
-        header.startsWith(terms[0]) && (!terms[0].startsWith('#') || (idsFromLabel.get(terms[0]) || []).length <= 1)
+        !!terms[0] &&
+        terms[0][0] !== '"' &&
+        header.startsWith(terms[0]) &&
+        (!terms[0].startsWith('#') || (idsFromLabel.get(terms[0]) || []).length <= 1)
 
       // find "pinned match" term = hidden tags containing /pin with prefix match on first term
       item.pinnedMatchTerm = tagsHidden.find(t => t.startsWith(terms[0]) && t.match(/\/pin(?:\/|$)/)) || ''
@@ -3733,7 +3738,7 @@
         item.matchingTerms = terms.filter(t => t[0] == '#' && (tagsAlt.findIndex(tag => tag.startsWith(t)) >= 0 || levelsMatch(matchLevels, t)))
 
         // match all terms (tag or non-tag) anywhere in text
-        item.matchingTerms.push(...terms.filter(t => searchText.includes(t)))
+        item.matchingTerms.push(...terms.filter((_, i) => searchText.includes(needles[i])))
 
         // match regex:* terms as regex
         item.matchingTerms.push(...regexTerms.filter(t => searchText.match(t)))
@@ -10627,6 +10632,7 @@
     oneTapCommand,
   } from '../command_links'
   import { forgetSearch, renameSearch } from '../inert_blocks'
+  import { parseSearch, termText } from '../search_terms'
   // TYPE-ONLY: the firestore facade itself is the global destructured at the top of this file, so
   // nothing here reaches the bundle. it exists to type the ONE seam where an SDK value enters a
   // discriminated contract (the allocation call below)

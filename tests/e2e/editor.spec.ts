@@ -8012,3 +8012,552 @@ test('kept times survive passive re-rankings while the box holds the query, for 
       .toBe(true)
   }
 })
+
+test('quoted phrase search finds adjacent words, highlights as one stretch, opens matching inert sections, narrows while typing, and clears cleanly', async ({ page }) => {
+  await loadAdmin(page)
+  const pageErrors: string[] = []
+  page.on('pageerror', err => pageErrors.push(String(err)))
+
+  const ADJ = '#e2e_pt_adj'
+  const APART = '#e2e_pt_apart'
+  const INERT = '#e2e_pt_inert'
+  const TAG = '#e2e_pt_tag'
+  const P = '#e2e_pt_p'
+  const PSUB = '#e2e_pt_p/sub'
+  const CREATED = '#e2e_pt_created'
+  const labels = [ADJ, APART, INERT, TAG, P, PSUB, CREATED]
+  const createdIds = new Set<string>()
+  const hostileText = '<b>hi</b> <<m>> #e2e_pt_tag secondline'
+  const pfxText = '"quick"fox e2e_pt_pfx'
+
+  const settledBox = async () => {
+    await expect
+      .poll(
+        () => page.evaluate(() => !(window as any)._editor_change_pending && (window as any)._mindboxDebounced === false),
+        { message: 'mindbox query settled', timeout: 10_000 }
+      )
+      .toBe(true)
+  }
+
+  const readMatches = () =>
+    page.evaluate(ls => {
+      const items = (window as any).__items as any[]
+      const byLabel = (l: string) => items.find(i => i.label === l)
+      return Object.fromEntries(
+        ls.map(l => {
+          const it = byLabel(l)
+          return [
+            l,
+            it
+              ? {
+                  matching: !!it.matching,
+                  target: !!it.target,
+                  tagMatches: it.tagMatches,
+                  terms: (it.matchingTerms ?? []).map((t: unknown) => (t instanceof RegExp ? `Re:${t.source}` : t)),
+                }
+              : null,
+          ]
+        })
+      )
+    }, [ADJ, APART, INERT, TAG, P, PSUB])
+
+  const readHighlights = (label: string) =>
+    page.evaluate(l => {
+      const item = (window as any)._item(l, true)
+      const container =
+        item && document.querySelector(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${item.id}"]`)
+      if (!container) return null
+      return [...container.querySelectorAll('span.highlight')].map(s => s.textContent ?? '')
+    }, label)
+
+  const readCodeView = (label: string, markTitle?: string) =>
+    page.evaluate(
+      ([l, mt]) => {
+        const item = (window as any)._item(l, true)
+        const container =
+          item && document.querySelector(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${item.id}"]`)
+        if (!container) return null
+        const labelMark = container.querySelector('mark.label') as HTMLElement | null
+        const view: Record<string, unknown> = {
+          labelText: labelMark?.innerText ?? null,
+          labelSelected: !!labelMark?.classList.contains('selected'),
+          codes: [...container.querySelectorAll('code')].map(c => [...c.querySelectorAll('span.highlight')].map(s => s.textContent ?? '')),
+        }
+        if (mt) {
+          const m = container.querySelector(`.content mark[title="${mt}"]`) as HTMLElement | null
+          view.mark = m
+            ? {
+                visible: m.getClientRects().length > 0,
+                selected: m.classList.contains('selected'),
+                text: m.innerText,
+                highlights: [...m.querySelectorAll('span.highlight')].map(s => s.textContent ?? ''),
+              }
+            : null
+        }
+        return view
+      },
+      [label, markTitle ?? ''] as const
+    )
+
+  const readInertBlocks = (label: string) =>
+    page.evaluate(l => {
+      const item = (window as any)._item(l, true)
+      const container =
+        item && document.querySelector(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${item.id}"]`)
+      if (!container) return null
+      const shown = (e: Element | null) => !!e && e.getClientRects().length > 0
+      return [...container.querySelectorAll('.inert-block')].map(block => {
+        const frames = [...block.querySelectorAll(':scope > .vault-result')]
+        const status = block.querySelector(':scope > .inert-line > .inert-status')
+        return {
+          state: frames.every(shown) && !shown(status) ? 'open' : !frames.some(shown) && shown(status) ? 'line' : 'mixed',
+          matched: block.classList.contains('matched'),
+          highlights: [...block.querySelectorAll(':scope > .vault-result span.highlight')].map(s => s.textContent ?? ''),
+        }
+      })
+    }, label)
+
+  let refusedDeletes = 0
+  try {
+    const adjText = [
+      `${ADJ} Cobalt Lantern gleams; regex:a.*b ([ \\\\ and \`#e2e_pt_tag list\` plus \`list #e2e_pt_tag\``,
+      '```',
+      hostileText,
+      '```',
+    ].join('\n')
+    const apartText = `${APART} Cobalt stone and lantern glow; aXXXb`
+    const inertText = [
+      `${INERT} ptanchor`,
+      '<!--inert-->',
+      'agent',
+      '- working on report',
+      '    - saw Velvet Compass inside',
+      '<!--/inert-->',
+      'owner divider between blocks',
+      '<!--inert-->',
+      'agent',
+      '- second note',
+      '    - velvet stone and compass apart',
+      '<!--/inert-->',
+    ].join('\n')
+    const tagText = `${TAG} plain note`
+    const pText = `${P} \`${P}/alpha\` \`#alpha\` \`#gamma\` ${P}/alpha`
+    const pSubText = `${PSUB} \`x ${P} y\` \`x #… y\``
+
+    await page.evaluate(
+      texts => {
+        for (const t of texts) void window._create(t)
+      },
+      [adjText, apartText, inertText, tagText, pText, pSubText, pfxText]
+    )
+    for (const label of [ADJ, APART, INERT, TAG, P, PSUB]) {
+      await expect.poll(() => savedId(page, label), { message: `${label} saved`, timeout: 30_000 }).toBeTruthy()
+      const sid = (await savedId(page, label))!
+      createdIds.add(sid)
+    }
+    await expect
+      .poll(() => page.evaluate(t => ((window as any).__items as any[]).find(i => i.text === t)?.savedId ?? null, pfxText), {
+        message: 'pfxText saved',
+        timeout: 30_000,
+      })
+      .toBeTruthy()
+    createdIds.add((await page.evaluate(t => ((window as any).__items as any[]).find(i => i.text === t)?.savedId, pfxText))!)
+    const apartSavedId = (await savedId(page, APART))!
+
+    // 1. Reviewer's #p item with three code spans and a real shortened tag (#p/alpha -> alpha):
+    //    quoted `"#alpha"` lights only the code span and leaves the visible shortened mark unhighlighted;
+    //    quoted `"#p/alpha"` lights first span alone (no tag expansion), open `"#p/` lights no lone `#`,
+    //    switching label <-> quoted label repaints, phrase before/after label, collapsed-label rewrite leaves
+    //    literals alone, literal first term gets no prefixMatch, and two-line indented hidden tag stays code
+    await blur(page)
+    await userSet(page, '"#alpha"')
+    await settledBox()
+    await expect
+      .poll(() => readCodeView(P, `${P}/alpha`), {
+        message: 'quoted "#alpha" lights only the #alpha code span and leaves the visible shortened #p/alpha mark unhighlighted',
+      })
+      .toEqual({
+        labelText: 'e2e_pt_p',
+        labelSelected: false,
+        codes: [[], ['#alpha'], []],
+        mark: { visible: true, selected: false, text: 'alpha', highlights: [] },
+      })
+
+    await userSet(page, `"${P}/alpha"`)
+    await settledBox()
+    await expect
+      .poll(() => readCodeView(P, `${P}/alpha`), {
+        message: 'quoted nested label lights only the first code span, leaves shortened mark unhighlighted, and does not select label',
+      })
+      .toEqual({
+        labelText: 'e2e_pt_p',
+        labelSelected: false,
+        codes: [[`${P}/alpha`], [], []],
+        mark: { visible: true, selected: false, text: 'alpha', highlights: [] },
+      })
+
+    await userSet(page, `"${P}/`)
+    await settledBox()
+    await expect
+      .poll(() => readCodeView(P, `${P}/alpha`), { message: 'open quote followed by #p/ lights only #p/ in first span and no lone hash' })
+      .toEqual({
+        labelText: 'e2e_pt_p',
+        labelSelected: false,
+        codes: [[`${P}/`], [], []],
+        mark: { visible: true, selected: false, text: 'alpha', highlights: [] },
+      })
+
+    // Switching between label and quoted label (and nested tag vs quoted nested tag) repaints
+    await userSet(page, `${P}/alpha`)
+    await settledBox()
+    await expect
+      .poll(async () => (await readCodeView(P, `${P}/alpha`))?.codes, { message: 'unquoted #p/alpha lights the relative #alpha span' })
+      .toEqual([[`${P}/alpha`], ['#alpha'], []])
+    await userSet(page, `"${P}/alpha"`)
+    await settledBox()
+    await expect
+      .poll(() => readCodeView(P, `${P}/alpha`), { message: 'switching back to quoted #p/alpha repaints to light only the first span' })
+      .toEqual({
+        labelText: 'e2e_pt_p',
+        labelSelected: false,
+        codes: [[`${P}/alpha`], [], []],
+        mark: { visible: true, selected: false, text: 'alpha', highlights: [] },
+      })
+
+    await userSet(page, P)
+    await settledBox()
+    await expect
+      .poll(async () => ({ target: (await readMatches())[P]?.target, selected: (await readCodeView(P))?.labelSelected }), {
+        message: 'unquoted label selects the label mark and targets #p',
+      })
+      .toEqual({ target: true, selected: true })
+    await userSet(page, `"${P}"`)
+    await settledBox()
+    await expect
+      .poll(async () => ({ target: (await readMatches())[P]?.target, selected: (await readCodeView(P))?.labelSelected }), {
+        message: 'switching to quoted label repaints, clearing target and label selection',
+      })
+      .toEqual({ target: false, selected: false })
+
+    // Phrase before an unquoted label vs after it (also exercises collapsed label on #p/sub)
+    await userSet(page, `"x ${P} y" ${P}`)
+    await settledBox()
+    await expect
+      .poll(
+        async () => {
+          const m = await readMatches()
+          return { pTarget: m[P]?.target, pSubTerms: m[PSUB]?.terms }
+        },
+        { message: 'phrase before unquoted label does not target label and matches both terms on child' }
+      )
+      .toEqual({ pTarget: false, pSubTerms: [P, `"x"${P}"y`] })
+
+    await userSet(page, `${P} "x ${P} y"`)
+    await settledBox()
+    await expect
+      .poll(async () => (await readMatches())[P]?.target, { message: 'phrase after unquoted label targets label' })
+      .toBe(true)
+    await expect
+      .poll(
+        async () => {
+          const view = await readCodeView(PSUB)
+          if (!view) await page.evaluate(() => document.querySelector('.toggle.show')?.dispatchEvent(new Event('click')))
+          return view
+        },
+        { message: 'phrase after unquoted label collapses child label and leaves literal out of collapsed-label rewrite' }
+      )
+      .toEqual({ labelText: '…/sub', labelSelected: false, codes: [[`x ${P} y`], ['#…']] })
+
+    // Two-line query: 4-space indented hidden tag on line 2 stays code (not expanded into #e2e_pt_tag)
+    await userSet(page, 'needle "cobalt lantern"\n    #_e2e_pt_tag')
+    await settledBox()
+    await expect
+      .poll(
+        async () => {
+          const m = await readMatches()
+          return { adj: m[ADJ]?.matching, tag: m[TAG]?.matching, tagMatches: m[TAG]?.tagMatches }
+        },
+        { message: 'two-line query with 4-space indented hidden tag after phrase does not turn code into tag' }
+      )
+      .toEqual({ adj: true, tag: false, tagMatches: 0 })
+
+    // Literal first term receives no prefixMatch bonus even when its encoded form prefixes an item's header
+    for (const q of ['"quick"', '"quick fox"']) {
+      await userSet(page, q)
+      await settledBox()
+      await expect
+        .poll(
+          () =>
+            page.evaluate(t => {
+              const it = ((window as any).__items as any[]).find(i => i.text === t)
+              return it ? { prefixMatch: !!it.prefixMatch, matching: !!it.matching } : null
+            }, pfxText),
+          { message: `literal first term ${q} gets no prefixMatch bonus` }
+        )
+        .toEqual({ prefixMatch: false, matching: q === '"quick"' })
+    }
+
+    // 2. Typing a quoted phrase character by character narrows the list (open quote active before closing ")
+    //    and never throws; once closed it matches ADJ alone, counts as 1 term, highlights as one stretch,
+    //    leaves window._mindboxApplied and MindBox.get() as written, and exposes window._mindboxTerms
+    await userSet(page, '')
+    await settledBox()
+    await focusMindbox(page)
+    await mindbox(page).pressSequentially('"cobalt')
+    await settledBox()
+    await expect
+      .poll(
+        async () => {
+          const m = await readMatches()
+          return [m[ADJ]?.matching, m[APART]?.matching]
+        },
+        { message: 'open quote with first word matches both items' }
+      )
+      .toEqual([true, true])
+
+    await mindbox(page).pressSequentially(' l')
+    await settledBox()
+    await expect
+      .poll(
+        async () => {
+          const m = await readMatches()
+          return [m[ADJ]?.matching, m[APART]?.matching, m[ADJ]?.terms]
+        },
+        { message: 'open quote narrows as soon as space + next char are typed' }
+      )
+      .toEqual([true, false, ['"cobalt"l']])
+
+    await mindbox(page).pressSequentially('antern"')
+    await settledBox()
+    await expect
+      .poll(
+        async () => {
+          const m = await readMatches()
+          return {
+            adj: m[ADJ],
+            apart: m[APART]?.matching,
+            applied: await page.evaluate(() => (window as any)._mindboxApplied),
+            box: await page.evaluate(() => (window as any).MindBox.get()),
+            mindboxTerms: await page.evaluate(() => (window as any)._mindboxTerms?.('"Ref id:AbC" id:XyZ')),
+          }
+        },
+        { message: 'closed phrase matches only ADJ as 1 term, preserves box text, and exposes case-preserving _mindboxTerms' }
+      )
+      .toEqual({
+        adj: { matching: true, target: false, tagMatches: 0, terms: ['"cobalt"lantern'] },
+        apart: false,
+        applied: '"cobalt lantern"',
+        box: '"cobalt lantern"',
+        mindboxTerms: ['"Ref"id:AbC', 'id:XyZ'],
+      })
+    await expect.poll(() => readHighlights(ADJ), { message: 'phrase highlighted as one stretch' }).toEqual(['Cobalt Lantern'])
+
+    // 3. Quoted tag-like phrases do not count as tags or target the tag item;
+    //    quoted regex:/id:/metacharacter/hostile-markup phrases stay plain text; leading / still disables search
+    await blur(page)
+    await userSet(page, '"list #e2e_pt_tag"')
+    await settledBox()
+    await expect
+      .poll(
+        async () => {
+          const m = await readMatches()
+          return { adj: m[ADJ], tag: m[TAG] }
+        },
+        { message: 'tag inside quotes does not count as tag or match tagged item' }
+      )
+      .toEqual({
+        adj: { matching: true, target: false, tagMatches: 0, terms: ['"list"#e2e_pt_tag'] },
+        tag: { matching: false, target: false, tagMatches: 0, terms: [] },
+      })
+
+    await userSet(page, '"#e2e_pt_tag list"')
+    await settledBox()
+    await expect
+      .poll(
+        async () => {
+          const m = await readMatches()
+          return [m[ADJ]?.matching, m[ADJ]?.tagMatches, m[TAG]?.matching, m[TAG]?.target]
+        },
+        { message: 'leading #tag inside quotes does not count as tag or target' }
+      )
+      .toEqual([true, 0, false, false])
+
+    await userSet(page, '"a.*b"')
+    await settledBox()
+    await expect
+      .poll(
+        async () => {
+          const m = await readMatches()
+          return [m[ADJ]?.matching, m[APART]?.matching]
+        },
+        { message: 'regex metacharacters inside quotes match literally, never as regex' }
+      )
+      .toEqual([true, false])
+    await expect.poll(() => readHighlights(ADJ), { message: 'metacharacter phrase highlighted literally' }).toEqual(['a.*b'])
+
+    await userSet(page, '"([" "\\\\"')
+    await settledBox()
+    await expect
+      .poll(async () => (await readMatches())[ADJ]?.terms, { message: 'unclosed regex brackets and backslashes match literally' })
+      .toEqual(['"([', '"\\\\'])
+
+    await userSet(page, '"regex:a.*b"')
+    await settledBox()
+    await expect
+      .poll(
+        async () => {
+          const m = await readMatches()
+          return [m[ADJ]?.terms, m[APART]?.matching]
+        },
+        { message: 'quoted regex: prefix is never compiled as regex' }
+      )
+      .toEqual([['"regex:a.*b'], false])
+
+    await userSet(page, `"id:${apartSavedId}"`)
+    await settledBox()
+    await expect
+      .poll(
+        async () => {
+          const m = await readMatches()
+          return [m[APART]?.matching, m[APART]?.target]
+        },
+        { message: 'quoted id: prefix never targets item' }
+      )
+      .toEqual([false, false])
+
+    await userSet(page, '/"cobalt lantern"')
+    await settledBox()
+    await expect
+      .poll(async () => page.evaluate(() => (window as any).__items.filter((i: any) => i.matching).length), {
+        message: 'leading slash still disables search even before a phrase',
+      })
+      .toBe(0)
+
+    await userSet(page, '"<b>hi</b> <<m>> #e2e_pt_tag\nsecondline"')
+    await settledBox()
+    await expect
+      .poll(
+        async () => {
+          const m = await readMatches()
+          const injected = await page.evaluate(l => {
+            const el = (window as any)._item(l, true)?.elem
+            return { bold: !!el?.querySelector('b'), macroErr: !!el?.querySelector('.macro-error') }
+          }, ADJ)
+          return { matching: m[ADJ]?.matching, tagMatching: m[TAG]?.matching, injected }
+        },
+        { message: 'hostile phrase with markup, macro opener, tag and newline stays text only' }
+      )
+      .toEqual({ matching: true, tagMatching: false, injected: { bold: false, macroErr: false } })
+
+    // 4. Inert sections: closed on non-section match, phrase opens only the block holding the phrase
+    //    (highlighted as one stretch), unquoted words open both blocks as today
+    await userSet(page, 'ptanchor')
+    await settledBox()
+    await expect
+      .poll(() => readInertBlocks(INERT), { message: 'premise: both inert blocks start closed' })
+      .toEqual([
+        { state: 'line', matched: false, highlights: [] },
+        { state: 'line', matched: false, highlights: [] },
+      ])
+
+    await userSet(page, '"velvet compass"')
+    await settledBox()
+    await expect
+      .poll(() => readInertBlocks(INERT), { message: 'phrase opens only the inert block holding the phrase and highlights it as one stretch' })
+      .toEqual([
+        { state: 'open', matched: true, highlights: ['Velvet Compass'] },
+        { state: 'line', matched: false, highlights: [] },
+      ])
+
+    await userSet(page, 'velvet compass')
+    await settledBox()
+    await expect
+      .poll(async () => (await readInertBlocks(INERT))?.map(b => [b.state, b.matched]), {
+        message: 'unquoted words open both inert blocks as today',
+      })
+      .toEqual([
+        ['open', true],
+        ['open', true],
+      ])
+
+    // 5. Creating an item from the box leaves quotes untouched
+    await focusMindbox(page)
+    const createdText = `${CREATED} "kept phrase" untouched`
+    await mindbox(page).fill(createdText)
+    await settledBox()
+    await page.keyboard.press('Shift+Enter')
+    await expect.poll(() => savedId(page, CREATED), { message: 'created item saved', timeout: 30_000 }).toBeTruthy()
+    createdIds.add((await savedId(page, CREATED))!)
+    expect(await itemText(page, CREATED), 'creating from box keeps quotes verbatim').toBe(createdText)
+    if (await page.evaluate(l => !!((window as any).__items as any[]).find(i => i.label === l)?.editing, CREATED)) {
+      await page.keyboard.press('Escape')
+      await expect.poll(() => page.evaluate(l => !!((window as any).__items as any[]).find(i => i.label === l)?.editing, CREATED)).toBe(false)
+    }
+
+    // 6. Clearing the box restores everything: no matches, no highlights, inert blocks closed again
+    await blur(page)
+    await userSet(page, '')
+    await settledBox()
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => ({
+            matching: ((window as any).__items as any[]).filter(i => i.matching).length,
+            highlights: document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden) span.highlight').length,
+            hash: location.hash,
+          })),
+        { message: 'clearing box restores non-matching, unhighlighted state' }
+      )
+      .toEqual({ matching: 0, highlights: 0, hash: '' })
+    await userSet(page, 'ptanchor')
+    await settledBox()
+    await expect
+      .poll(() => readInertBlocks(INERT), { message: 'inert blocks return to closed after clear' })
+      .toEqual([
+        { state: 'line', matched: false, highlights: [] },
+        { state: 'line', matched: false, highlights: [] },
+      ])
+    await userSet(page, '')
+    await settledBox()
+
+    expect(pageErrors, 'no pageerror during phrase search row').toEqual([])
+  } finally {
+    await blur(page).catch(() => {})
+    await userSet(page, '').catch(() => {})
+    const extraIds = await page
+      .evaluate(
+        ([ls, pt]) => {
+          const items = (window as any).__items as any[]
+          const matches = items.filter(i => ls.includes(i.label) || i.text === pt)
+          const sids = matches.map(i => i.savedId).filter((s): s is string => !!s)
+          for (const it of matches) window._item(it.id, true)?.delete(false)
+          return sids
+        },
+        [labels, pfxText] as const
+      )
+      .catch(() => [] as string[])
+    for (const id of extraIds) createdIds.add(id)
+    for (const id of createdIds) {
+      try {
+        await firestore().collection('items').doc(id).delete()
+      } catch {
+        refusedDeletes++
+      }
+    }
+    await expect
+      .poll(
+        async () => {
+          const localGone = await page.evaluate(
+            ([ls, pt]) => !((window as any).__items as any[]).some(i => ls.includes(i.label) || i.text === pt),
+            [labels, pfxText] as const
+          )
+          if (!localGone) return false
+          const snaps = await Promise.all([...createdIds].map(id => firestore().collection('items').doc(id).get()))
+          return snaps.every(s => !s.exists)
+        },
+        { message: 'phrase search fixtures removed locally and on server', timeout: 15_000 }
+      )
+      .toBe(true)
+  }
+  expect(refusedDeletes, 'no server-side cleanup delete refused').toBe(0)
+})
