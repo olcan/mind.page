@@ -6538,3 +6538,161 @@ test('modal arrow keys yield to focused fields and content handlers, clear on fi
 
   expect(pageErrors, 'no pageerror during modal guard and focus test').toEqual([])
 })
+
+test('modal shown under a resting mouse does not highlight a button until the pointer moves, keeps Enter confirming, and lets a click without moving cancel', async ({ page }) => {
+  await loadAnonymous(page)
+  const pageErrors: string[] = []
+  page.on('pageerror', err => pageErrors.push(String(err)))
+
+  const modal = page.locator('.background.visible .modal')
+  const cancelBtn = modal.locator('.button.cancel')
+  const openModal = (content: string) =>
+    page.evaluate(c => {
+      const w = window as any
+      w.__mhover = { settled: false, value: undefined, calls: [] as string[] }
+      const p = w._modal(c, {
+        confirm: 'OK',
+        cancel: 'Cancel',
+        onConfirm: (v: unknown) => w.__mhover.calls.push(`confirm:${JSON.stringify(v)}`),
+        onCancel: () => w.__mhover.calls.push('cancel'),
+      })
+      w.__mhover.promise = p.then((v: unknown) => {
+        w.__mhover.settled = true
+        w.__mhover.value = v
+      })
+    }, content)
+  const result = () =>
+    page.evaluate(() => {
+      const mh = (window as any).__mhover
+      return { settled: mh.settled as boolean, value: mh.value, calls: mh.calls as string[] }
+    })
+  const cancelLook = () =>
+    page.evaluate(() => {
+      const el = document.querySelector('.background.visible .modal .button.cancel') as HTMLElement | null
+      if (!el) return null
+      const cs = getComputedStyle(el)
+      return {
+        hover: el.matches(':hover'),
+        bg: cs.backgroundColor,
+        color: cs.color,
+      }
+    })
+  const twoFrames = () =>
+    page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+
+  // Measure where Cancel lands for this confirm dialog, then close it and park the mouse there
+  await openModal('Resting pointer confirm dialog')
+  await expect(cancelBtn, 'cancel button visible for measurement').toBeVisible({ timeout: 5_000 })
+  await timersRun(page)
+  const box = await cancelBtn.boundingBox()
+  expect(box, 'cancel button has bounding box').toBeTruthy()
+  const cx = box!.x + box!.width / 2
+  const cy = box!.y + box!.height / 2
+  await page.evaluate(() => (window as any)._modal_close())
+  await expect(modal).toBeHidden({ timeout: 5_000 })
+
+  try {
+    // 1. Move mouse to where Cancel will appear, then show the modal:
+    //    :hover matches the button, yet its computed background is NOT the hover fill (stays white),
+    //    even after a zero-distance pointermove at the same coordinates; Enter still confirms.
+    await page.mouse.move(cx, cy)
+    await openModal('Resting pointer confirm dialog')
+    await expect(cancelBtn, 'cancel button visible under resting mouse').toBeVisible({ timeout: 5_000 })
+    await timersRun(page)
+    await twoFrames()
+    const liveBox = await cancelBtn.boundingBox()
+    expect(liveBox, 'reopened cancel button has bounding box').toBeTruthy()
+    expect(
+      cx >= liveBox!.x && cx <= liveBox!.x + liveBox!.width && cy >= liveBox!.y && cy <= liveBox!.y + liveBox!.height,
+      'resting mouse sits inside the cancel button'
+    ).toBe(true)
+    await expect
+      .poll(() => page.evaluate(() => document.querySelector('.background.visible .modal .button.cancel')?.matches(':hover') ?? false), {
+        message: 'browser :hover matches cancel button under resting mouse',
+        timeout: 5_000,
+      })
+      .toBe(true)
+    expect(await cancelLook(), 'resting mouse at modal open does not give cancel the hover fill').toEqual({
+      hover: true,
+      bg: 'rgb(255, 255, 255)',
+      color: 'rgb(255, 85, 85)',
+    })
+
+    // Zero-distance move at the same coordinates (no real movement) still does not enable hover
+    await page.mouse.move(cx, cy)
+    expect(await cancelLook(), 'zero-distance move at resting coordinates keeps cancel unhighlighted').toEqual({
+      hover: true,
+      bg: 'rgb(255, 255, 255)',
+      color: 'rgb(255, 85, 85)',
+    })
+
+    await page.keyboard.press('Enter')
+    await expect(modal, 'Enter closes dialog').toBeHidden({ timeout: 5_000 })
+    await expect.poll(result, { message: 'Enter confirms while mouse rests on cancel' }).toEqual({
+      settled: true,
+      value: true,
+      calls: ['confirm:true'],
+    })
+
+    // 2. Shown again with mouse still resting on Cancel: starts unhighlighted, then a real move of
+    //    a few pixels inside the button gives it the red hover fill
+    await openModal('Resting pointer confirm dialog')
+    await expect(cancelBtn, 'cancel button visible on second show').toBeVisible({ timeout: 5_000 })
+    await timersRun(page)
+    await twoFrames()
+    await expect
+      .poll(() => page.evaluate(() => document.querySelector('.background.visible .modal .button.cancel')?.matches(':hover') ?? false), {
+        message: 'browser :hover matches cancel button on second show',
+        timeout: 5_000,
+      })
+      .toBe(true)
+    expect(await cancelLook(), 'second show starts without hover fill before movement').toEqual({
+      hover: true,
+      bg: 'rgb(255, 255, 255)',
+      color: 'rgb(255, 85, 85)',
+    })
+    const movedX = cx + 4
+    expect(movedX >= liveBox!.x && movedX <= liveBox!.x + liveBox!.width, 'shifted point stays inside cancel button').toBe(true)
+    await page.mouse.move(movedX, cy)
+    await expect
+      .poll(cancelLook, { message: 'real move of a few pixels inside cancel gives it the hover fill' })
+      .toEqual({
+        hover: true,
+        bg: 'rgb(255, 85, 85)',
+        color: 'rgb(255, 255, 255)',
+      })
+    await page.evaluate(() => (window as any)._modal_close())
+    await expect(modal).toBeHidden({ timeout: 5_000 })
+
+    // 3. Shown again under the now-resting mouse (after prior modal had hover enabled):
+    //    starts unhighlighted again, and a click without any prior move still cancels
+    await openModal('Resting pointer confirm dialog')
+    await expect(cancelBtn, 'cancel button visible on third show').toBeVisible({ timeout: 5_000 })
+    await timersRun(page)
+    await twoFrames()
+    await expect
+      .poll(() => page.evaluate(() => document.querySelector('.background.visible .modal .button.cancel')?.matches(':hover') ?? false), {
+        message: 'browser :hover matches cancel button on third show',
+        timeout: 5_000,
+      })
+      .toBe(true)
+    expect(await cancelLook(), 'third show resets hover flag while mouse rests at shifted point').toEqual({
+      hover: true,
+      bg: 'rgb(255, 255, 255)',
+      color: 'rgb(255, 85, 85)',
+    })
+    await page.mouse.down()
+    await page.mouse.up()
+    await expect(modal, 'click without prior move closes dialog').toBeHidden({ timeout: 5_000 })
+    await expect.poll(result, { message: 'click without prior move on cancel still cancels' }).toEqual({
+      settled: true,
+      value: false,
+      calls: ['cancel'],
+    })
+  } finally {
+    await page.mouse.move(0, 0)
+    await page.evaluate(() => (window as any)._modal_close?.())
+  }
+
+  expect(pageErrors, 'no pageerror during resting-pointer modal test').toEqual([])
+})

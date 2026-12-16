@@ -34,6 +34,14 @@
     lit = null
     litResetCount++
   }
+  let pointerMoved = false // true after a real non-touch pointer move since the modal was shown
+  let lastPointer: [number, number] | null = null
+  function onPointerMove(e: PointerEvent) {
+    if (e.pointerType == 'touch') return
+    const [x, y] = lastPointer ?? [e.screenX - e.movementX, e.screenY - e.movementY]
+    lastPointer = [e.screenX, e.screenY]
+    if (_visible && (e.screenX != x || e.screenY != y)) pointerMoved = true
+  }
   let enabled = false
   $: enabled =
     canConfirm(input) && (!images || (selected_images.length > 0 && ready_image_count == selected_images.length))
@@ -111,6 +119,7 @@
           selected_images = []
           ready_image_count = 0
           clearLit()
+          pointerMoved = false
           _visible = true
           keyAtShow = lastKeyDown
           lastActiveElement ??= document.activeElement
@@ -493,7 +502,7 @@
       {/if}
     {/if}
     {#if confirm || cancel || extra}
-      <div class="buttons">
+      <div class="buttons" class:hoverable={pointerMoved}>
         {#if cancel}
           <div class="button cancel" class:lit={lit == 'cancel'} on:mousedown={_onCancel} on:touchend={_onCancel}>
             {cancel}
@@ -535,7 +544,7 @@
   </script>
 {/if}
 
-<svelte:window on:keydown|capture={e => (lastKeyDown = e)} on:keydown={onKeyDown} />
+<svelte:window on:keydown|capture={e => (lastKeyDown = e)} on:keydown={onKeyDown} on:pointermove|capture={onPointerMove} />
 
 <style>
   .background {
@@ -635,7 +644,7 @@
     -webkit-user-select: none;
     user-select: none;
   }
-  .extra:hover,
+  .buttons.hoverable .extra:hover,
   .extra:active,
   .extra.lit {
     background: #59f;
@@ -645,7 +654,7 @@
   .confirm {
     color: #4b4;
   }
-  .confirm:hover,
+  .buttons.hoverable .confirm.enabled:hover,
   .confirm:active,
   .confirm.lit {
     background: #4b4;
@@ -666,7 +675,7 @@
   .cancel {
     color: #f55;
   }
-  .cancel:hover,
+  .buttons.hoverable .cancel:hover,
   .cancel:active,
   .cancel.lit {
     background: #f55;
