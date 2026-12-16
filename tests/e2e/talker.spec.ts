@@ -5072,6 +5072,682 @@ test.describe('voice reading UI (hint, scroll, pulse)', () => {
       await resetReadingRow()
     }
   })
+
+  test('voice reading complement ranges keep every text node of bold lead-in, nested question, and plain last bullet outside dim ranges across advance, Next/Back, scroll, and redraw', async () => {
+    const page = sharedPage
+    const mp3Long = makeSilentVoiceMp3(920) // ~24.0 s
+    const bullets = [
+      '- Opening overview bullet introducing the three passage shapes checked in this reading session.',
+      '- **Bold lead-in:** This long plain paragraph mentions "first quoted phrase", "second quoted phrase", "third quoted phrase", \'fourth quoted phrase\', and \u201cfifth quoted phrase\u201d while wrapping across several lines at phone width so every line from the bold lead-in through the last word of this bullet stays bright.',
+      '- Extra spacing bullet one keeping the reading frame tall enough for manual scrolling and viewport movement during playback.',
+      '- Extra spacing bullet two holding plain prose between the long lead-in bullet and the nested question group below.',
+      '- Extra spacing bullet three adding more lines so scrolling shifts the rendered passage cleanly inside the phone viewport.',
+      '- Extra spacing bullet four adding further vertical height above the nested question group.',
+      '- Extra spacing bullet five adding further vertical height above the nested question group.',
+      '- Extra spacing bullet six adding further vertical height above the nested question group.',
+      '- Extra spacing bullet seven adding further vertical height above the nested question group.',
+      '- Extra spacing bullet eight adding further vertical height above the nested question group.',
+      [
+        '- **Does every nested bullet stay lit under a bold question?**',
+        '    - First nested bullet under the bold question checking inline continuity across nested list items.',
+        '    - Second nested bullet under the bold question checking sibling list items stay outside all dim ranges.',
+        '    - Third nested bullet under the bold question ending the nested group cleanly at its closing words.',
+      ].join('\n'),
+      '- Plain final bullet at the very end of the item, written across several wrapped lines on a phone screen with no bold markup and no trailing text after it, verifying that the final bullet stays completely outside every dim range.',
+    ]
+    const inertMarkdown = bullets.join('\n')
+    const inertBlock = encodeInert(inertMarkdown)
+
+    const cues = [
+      {
+        liIdx: 0,
+        minNodes: 1,
+        quote: 'Opening overview bullet ... this reading session.',
+        hint: 'Lit: "Opening overview bullet ... reading session."',
+        spoken: 'Opening bullet first.',
+        startSec: 0.0,
+        endSec: 1.5,
+      },
+      {
+        liIdx: 1,
+        minNodes: 2,
+        quote: 'Bold lead-in: This long ... bullet stays bright.',
+        hint: 'Lit: "Bold lead-in: This ... stays bright."',
+        spoken: 'Lead-in paragraph with quoted phrases second.',
+        startSec: 1.5,
+        endSec: 4.0,
+      },
+      {
+        liIdx: 10,
+        minNodes: 4,
+        quote: 'Does every nested bullet ... at its closing words.',
+        hint: 'Lit: "Does every nested ... closing words."',
+        spoken: 'Bold question with three nested bullets third.',
+        startSec: 4.0,
+        endSec: 6.5,
+      },
+      {
+        liIdx: 11,
+        minNodes: 1,
+        quote: 'Plain final bullet ... every dim range.',
+        hint: 'Lit: "Plain final bullet ... dim range."',
+        spoken: 'Plain final bullet at the very end of the item stays lit last.',
+        startSec: 6.5,
+        endSec: 24.0,
+      },
+    ]
+
+    await page.route('https://generativelanguage.googleapis.com/v1beta/models/*', async route => {
+      const script = cues.flatMap(c => [`SHOW: ${c.quote}`, c.spoken]).join('\n')
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ text: script }] } }],
+        }),
+      })
+    })
+    await page.route('https://api.x.ai/v1/tts', async route => {
+      const body = JSON.parse(route.request().postData() || '{}') as { text?: string }
+      const fullSpoken = String(body.text ?? '')
+      const graph_chars = Array.from(fullSpoken)
+      const graph_times: Array<[number, number]> = []
+      let pos = 0
+      for (let ci = 0; ci < cues.length; ci++) {
+        const seg = (ci > 0 ? ' ' : '') + cues[ci].spoken
+        const len = Array.from(seg).length
+        const span = cues[ci].endSec - cues[ci].startSec
+        const step = len ? span / len : 0
+        for (let j = 0; j < len; j++) {
+          graph_times.push([
+            Math.round((cues[ci].startSec + j * step) * 1000) / 1000,
+            Math.round((cues[ci].startSec + (j + 1) * step) * 1000) / 1000,
+          ])
+        }
+        pos += len
+      }
+      expect(pos).toBe(graph_chars.length)
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          audio: mp3Long,
+          duration: 24.0,
+          audio_timestamps: { graph_chars, graph_times },
+        }),
+      })
+    })
+
+    const assertPartition = async (itemId: string, cueIdx: number, label: string) => {
+      const cue = cues[cueIdx]
+      const res = await page.evaluate(
+        ({ id, liIdx }) => {
+          const md = document.querySelector(`.column:not(.hidden) #item-${id} .vault-result > .inert-markdown`) as HTMLElement | null
+          if (!md) return { ok: false, reason: 'missing md' }
+          const topLis = Array.from(md.querySelectorAll(':scope > ul > li'))
+          const targetLi = topLis[liIdx] ?? null
+          if (!targetLi) return { ok: false, reason: `missing li[${liIdx}] (len=${topLis.length})` }
+          const hlMap = (CSS as unknown as { highlights?: Map<string, Set<Range>> }).highlights
+          const hl = hlMap?.get('talker-voice-dim')
+          const soft = hlMap?.get('talker-voice-dim-soft')
+          const dimRanges = hl ? Array.from(hl) : []
+
+          const walker = document.createTreeWalker(md, NodeFilter.SHOW_TEXT)
+          const passageNodes: Text[] = []
+          const otherNodes: Text[] = []
+          let node: Node | null = walker.nextNode()
+          while (node) {
+            const txt = node as Text
+            if (/\S/.test(txt.nodeValue ?? '')) {
+              if (targetLi.contains(txt)) passageNodes.push(txt)
+              else otherNodes.push(txt)
+            }
+            node = walker.nextNode()
+          }
+
+          const rangesOverlap = (a: Range, b: Range) =>
+            a.compareBoundaryPoints(Range.START_TO_END, b) > 0 &&
+            b.compareBoundaryPoints(Range.START_TO_END, a) > 0
+          const rangeContains = (outer: Range, inner: Range) =>
+            outer.compareBoundaryPoints(Range.START_TO_START, inner) <= 0 &&
+            outer.compareBoundaryPoints(Range.END_TO_END, inner) >= 0
+
+          const passageOverlappingDim: string[] = []
+          for (const tn of passageNodes) {
+            const full = document.createRange()
+            full.setStart(tn, 0)
+            full.setEnd(tn, (tn.nodeValue ?? '').length)
+            if (dimRanges.some(dr => rangesOverlap(full, dr))) {
+              passageOverlappingDim.push(tn.nodeValue ?? '')
+            }
+          }
+
+          const otherMissingDim: string[] = []
+          for (const tn of otherNodes) {
+            const val = tn.nodeValue ?? ''
+            let s = 0
+            while (s < val.length && /\s/.test(val[s])) s++
+            let e = val.length
+            while (e > s && /\s/.test(val[e - 1])) e--
+            const content = document.createRange()
+            content.setStart(tn, s)
+            content.setEnd(tn, e)
+            if (!dimRanges.some(dr => rangeContains(dr, content))) {
+              otherMissingDim.push(val.slice(s, e))
+            }
+          }
+
+          const pRange = document.createRange()
+          pRange.selectNodeContents(targetLi)
+          const lineCount = pRange.getClientRects().length
+          const nestedCount = targetLi.querySelectorAll('ul > li').length
+
+          return {
+            ok: true,
+            hasHl: !!hl,
+            hasSoft: !!soft,
+            dimAttr: md.getAttribute('data-talker-voice-dim'),
+            voiceActive: md.classList.contains('voice-active'),
+            dimRangeCount: dimRanges.length,
+            allInsideMd: dimRanges.length > 0 && dimRanges.every(r => md.contains(r.startContainer) && md.contains(r.endContainer)),
+            allTextBoundaries:
+              dimRanges.length > 0 &&
+              dimRanges.every(r => r.startContainer.nodeType === Node.TEXT_NODE && r.endContainer.nodeType === Node.TEXT_NODE),
+            allNonEmpty: dimRanges.length > 0 && dimRanges.every(r => !r.collapsed && r.toString().trim().length > 0),
+            passageNodeCount: passageNodes.length,
+            otherNodeCount: otherNodes.length,
+            passageOverlappingDim,
+            otherMissingDim,
+            lineCount,
+            nestedCount,
+          }
+        },
+        { id: itemId, liIdx: cue.liIdx }
+      )
+      expect(res.ok, `${label}: frame present`).toBe(true)
+      expect(res.hasHl, `${label}: talker-voice-dim set`).toBe(true)
+      expect(res.hasSoft, `${label}: talker-voice-dim-soft absent`).toBe(false)
+      expect(res.dimAttr, `${label}: data-talker-voice-dim=hard`).toBe('hard')
+      expect(res.voiceActive, `${label}: voice-active set`).toBe(true)
+      expect(res.allInsideMd, `${label}: all dim ranges inside .inert-markdown`).toBe(true)
+      expect(res.allTextBoundaries, `${label}: all dim ranges use text-node boundaries`).toBe(true)
+      expect(res.allNonEmpty, `${label}: all dim ranges non-empty`).toBe(true)
+      expect(res.passageNodeCount, `${label}: named passage text node count`).toBeGreaterThanOrEqual(cue.minNodes)
+      expect(res.otherNodeCount, `${label}: other frame text node count`).toBeGreaterThan(0)
+      expect(res.passageOverlappingDim, `${label}: zero passage text nodes overlap any dim range`).toEqual([])
+      expect(res.otherMissingDim, `${label}: every other text node lies inside a dim range`).toEqual([])
+      if (cueIdx === 1) {
+        expect(res.lineCount, `${label}: bold lead-in bullet wraps across multiple lines`).toBeGreaterThanOrEqual(3)
+      }
+      if (cueIdx === 2) {
+        expect(res.nestedCount, `${label}: bold question has 3 nested bullets`).toBe(3)
+      }
+      if (cueIdx === 3) {
+        expect(res.lineCount, `${label}: plain last bullet wraps across multiple lines`).toBeGreaterThanOrEqual(3)
+        expect(res.dimRangeCount, `${label}: last bullet leaves exactly 1 dim range before it`).toBe(1)
+      }
+    }
+
+    try {
+      const shapesId = await createAndSelectVoiceItem(
+        page,
+        '#vr_shapes',
+        `#vr_shapes #todo\n\nShapesTopProse line above the inert block.\n\n${inertBlock}`
+      )
+      const panel = page.locator('.talker-panel')
+      const phase = panel.locator('.talker-phase')
+      const statusEl = panel.locator('.talker-status')
+      const playBtn = panel.getByRole('button', { name: 'Play', exact: true })
+      const pauseBtn = panel.getByRole('button', { name: 'Pause', exact: true })
+      const resumeBtn = panel.getByRole('button', { name: 'Resume', exact: true })
+      const backBtn = panel.getByRole('button', { name: 'Back', exact: true })
+      const nextBtn = panel.getByRole('button', { name: 'Next', exact: true })
+      const stopBtn = panel.getByRole('button', { name: 'Stop', exact: true })
+
+      await tapElement(page, page.locator('[data-key-buttons="pill"]'))
+      await expect(panel).toBeVisible()
+      await tapElement(page, playBtn)
+      await expect(phase).toHaveText('Reading')
+
+      // 1. Natural advance across all 4 passages (0 -> 1 -> 2 -> 3)
+      for (let i = 0; i < cues.length; i++) {
+        await expect(statusEl).toHaveText(cues[i].hint, { timeout: 10_000 })
+        await assertPartition(shapesId, i, `natural cue ${i}`)
+      }
+
+      // Pause right after cue 3 lands so Back/Next/scroll transitions have no clock race
+      await tapElement(page, pauseBtn)
+      await expect(resumeBtn).toBeVisible()
+
+      // 2. Back through all passages (3 -> 2 -> 1 -> 0)
+      for (const idx of [2, 1, 0]) {
+        await tapElement(page, backBtn)
+        if ((await statusEl.textContent()) !== cues[idx].hint) {
+          await tapElement(page, backBtn)
+        }
+        await expect(statusEl).toHaveText(cues[idx].hint, { timeout: 5_000 })
+        await assertPartition(shapesId, idx, `back to cue ${idx}`)
+      }
+
+      // 3. Next through all passages (0 -> 1 -> 2 -> 3)
+      for (const idx of [1, 2, 3]) {
+        await tapElement(page, nextBtn)
+        await expect(statusEl).toHaveText(cues[idx].hint, { timeout: 5_000 })
+        await assertPartition(shapesId, idx, `next to cue ${idx}`)
+      }
+
+      // 4. After the page is scrolled manually (and after Back/Next following scroll)
+      const scrolled = await page.evaluate(() => {
+        const scroller = document.body.scrollHeight > document.body.clientHeight + 1 ? document.body : document.scrollingElement!
+        const before = scroller.scrollTop
+        const target = before > 40 ? 0 : Math.min(260, Math.max(0, scroller.scrollHeight - scroller.clientHeight))
+        scroller.scrollTop = target
+        return { before, after: scroller.scrollTop, max: scroller.scrollHeight - scroller.clientHeight }
+      })
+      expect(scrolled.max, 'reading frame is scrollable at phone viewport').toBeGreaterThan(40)
+      expect(scrolled.after, 'manual scroll moved the page').not.toBe(scrolled.before)
+      await assertPartition(shapesId, 3, 'after manual scroll at cue 3')
+
+      await tapElement(page, backBtn)
+      await expect(statusEl).toHaveText(cues[2].hint, { timeout: 5_000 })
+      await assertPartition(shapesId, 2, 'after scroll + back to cue 2')
+      await tapElement(page, backBtn)
+      await expect(statusEl).toHaveText(cues[1].hint, { timeout: 5_000 })
+      await assertPartition(shapesId, 1, 'after scroll + back to cue 1')
+      await tapElement(page, nextBtn)
+      await expect(statusEl).toHaveText(cues[2].hint, { timeout: 5_000 })
+      await tapElement(page, nextBtn)
+      await expect(statusEl).toHaveText(cues[3].hint, { timeout: 5_000 })
+      await assertPartition(shapesId, 3, 'back at cue 3 before redraw')
+
+      // 5. After the item is drawn again in the middle of a reading (remote redraw replaces .inert-markdown)
+      await tapElement(page, resumeBtn)
+      await expect(pauseBtn).toBeVisible()
+      const snap = await page.evaluate(itemId => {
+        const md = document.querySelector(`.column:not(.hidden) #item-${itemId} .vault-result > .inert-markdown`)
+        ;(window as unknown as { __oldShapesMd?: Element | null }).__oldShapesMd = md
+        const it = window._item('#vr_shapes', true)
+        const raw = it ? (window as unknown as { __item: (id: string) => { time: number } }).__item(it.id) : null
+        return it && raw ? { savedId: it.saved_id!, time: raw.time } : null
+      }, shapesId)
+      expect(snap).not.toBeNull()
+      const sharedSecret = secretFor(sharedUser, PHRASE)
+      await writeEncryptedItem(
+        snap!.savedId,
+        snap!.time + 1000,
+        `#vr_shapes #todo\n\nShapesTopProse updated mid-reading.\n\n${inertBlock}`,
+        sharedUser,
+        sharedSecret
+      )
+      await expect
+        .poll(
+          () =>
+            page.evaluate(itemId => {
+              const oldMd = (window as unknown as { __oldShapesMd?: Element | null }).__oldShapesMd ?? null
+              const curMd = document.querySelector(`.column:not(.hidden) #item-${itemId} .vault-result > .inert-markdown`)
+              return (
+                !!oldMd &&
+                !oldMd.isConnected &&
+                !!curMd &&
+                curMd !== oldMd &&
+                curMd.isConnected &&
+                curMd.getAttribute('data-talker-voice-dim') === 'hard'
+              )
+            }, shapesId),
+          { timeout: 10_000 }
+        )
+        .toBe(true)
+      await expect(statusEl).toHaveText(cues[3].hint)
+      await assertPartition(shapesId, 3, 'after mid-reading redraw at cue 3')
+
+      await tapElement(page, pauseBtn)
+      await expect(resumeBtn).toBeVisible()
+      await tapElement(page, backBtn)
+      if ((await statusEl.textContent()) !== cues[2].hint) {
+        await tapElement(page, backBtn)
+      }
+      await expect(statusEl).toHaveText(cues[2].hint, { timeout: 5_000 })
+      await assertPartition(shapesId, 2, 'after redraw + back to cue 2')
+      await tapElement(page, backBtn)
+      await expect(statusEl).toHaveText(cues[1].hint, { timeout: 5_000 })
+      await assertPartition(shapesId, 1, 'after redraw + back to cue 1')
+
+      await tapElement(page, stopBtn)
+      await expect(phase).toHaveText('Voice')
+      expect(sharedErrors).toEqual([])
+    } finally {
+      await resetReadingRow()
+    }
+  })
+
+  test('voice reading dim repaint step runs once per dim-range change and leaves highlight ranges, dim attribute, computed text look, and scroll position unchanged', async () => {
+    const page = sharedPage
+    const mp3Long = makeSilentVoiceMp3(920) // ~24.0 s
+    const bullets = [
+      '- Top padding bullet one placing the three target passages below the top scroll band so scrollTop stays non-zero.',
+      '- Top padding bullet two adding vertical height above the three target passages.',
+      '- Top padding bullet three adding vertical height above the three target passages.',
+      '- Top padding bullet four adding vertical height above the three target passages.',
+      '- Top padding bullet five adding vertical height above the three target passages.',
+      '- Top padding bullet six adding vertical height above the three target passages.',
+      '- **Repaint target alpha:** First compact passage inside the visible scroll band.',
+      '- **Repaint target beta:** Second compact passage right below alpha inside the visible scroll band.',
+      '- **Repaint target gamma:** Third compact passage right below beta inside the visible scroll band.',
+      '- Bottom padding bullet one ensuring the document scrolls smoothly past the target passages.',
+      '- Bottom padding bullet two ensuring the document scrolls smoothly past the target passages.',
+      '- Bottom padding bullet three ensuring the document scrolls smoothly past the target passages.',
+      '- Bottom padding bullet four ensuring the document scrolls smoothly past the target passages.',
+      '- Bottom padding bullet five ensuring the document scrolls smoothly past the target passages.',
+      '- Bottom padding bullet six ensuring the document scrolls smoothly past the target passages.',
+      '- Bottom padding bullet seven ensuring the document scrolls smoothly past the target passages.',
+      '- Bottom padding bullet eight ensuring the document scrolls smoothly past the target passages.',
+    ]
+    const inertBlock = encodeInert(bullets.join('\n'))
+    const cues = [
+      {
+        liIdx: 6,
+        quote: 'Repaint target alpha: First compact passage inside the visible scroll band.',
+        hint: 'Lit: "Repaint target alpha: ... scroll band."',
+        spoken: 'First compact passage stays current long enough for steady ticks.',
+        startSec: 0.0,
+        endSec: 8.0,
+      },
+      {
+        liIdx: 7,
+        quote: 'Repaint target beta: Second compact passage right below alpha inside the visible scroll band.',
+        hint: 'Lit: "Repaint target beta: ... scroll band."',
+        spoken: 'Second compact passage follows on Next.',
+        startSec: 8.0,
+        endSec: 16.0,
+      },
+      {
+        liIdx: 8,
+        quote: 'Repaint target gamma: Third compact passage right below beta inside the visible scroll band.',
+        hint: 'Lit: "Repaint target gamma: ... scroll band."',
+        spoken: 'Third compact passage follows on the second Next.',
+        startSec: 16.0,
+        endSec: 24.0,
+      },
+    ]
+
+    await page.route('https://generativelanguage.googleapis.com/v1beta/models/*', async route => {
+      const script = cues.flatMap(c => [`SHOW: ${c.quote}`, c.spoken]).join('\n')
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ text: script }] } }],
+        }),
+      })
+    })
+    await page.route('https://api.x.ai/v1/tts', async route => {
+      const body = JSON.parse(route.request().postData() || '{}') as { text?: string }
+      const fullSpoken = String(body.text ?? '')
+      const graph_chars = Array.from(fullSpoken)
+      const graph_times: Array<[number, number]> = []
+      for (let ci = 0; ci < cues.length; ci++) {
+        const seg = (ci > 0 ? ' ' : '') + cues[ci].spoken
+        const len = Array.from(seg).length
+        const span = cues[ci].endSec - cues[ci].startSec
+        const step = len ? span / len : 0
+        for (let j = 0; j < len; j++) {
+          graph_times.push([
+            Math.round((cues[ci].startSec + j * step) * 1000) / 1000,
+            Math.round((cues[ci].startSec + (j + 1) * step) * 1000) / 1000,
+          ])
+        }
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          audio: mp3Long,
+          duration: 24.0,
+          audio_timestamps: { graph_chars, graph_times },
+        }),
+      })
+    })
+
+    try {
+      const repaintId = await createAndSelectVoiceItem(
+        page,
+        '#vr_repaint',
+        `#vr_repaint #todo\n\nRepaintTopProse\n\n${inertBlock}`
+      )
+      const panel = page.locator('.talker-panel')
+      const phase = panel.locator('.talker-phase')
+      const statusEl = panel.locator('.talker-status')
+      const playBtn = panel.getByRole('button', { name: 'Play', exact: true })
+      const nextBtn = panel.getByRole('button', { name: 'Next', exact: true })
+      const backBtn = panel.getByRole('button', { name: 'Back', exact: true })
+      const stopBtn = panel.getByRole('button', { name: 'Stop', exact: true })
+
+      await tapElement(page, page.locator('[data-key-buttons="pill"]'))
+      await expect(panel).toBeVisible()
+
+      // Scroll so all 3 target bullets sit cleanly inside [64, panelTop - 64] at a non-zero scrollTop,
+      // then install a spy on md.offsetWidth and snapshot pre-reading computed styles.
+      const setup = await page.evaluate(itemId => {
+        const md = document.querySelector(`.column:not(.hidden) #item-${itemId} .vault-result > .inert-markdown`) as HTMLElement | null
+        const pnl = document.querySelector('.talker-panel') as HTMLElement | null
+        if (!md || !pnl) return null
+        const lis = Array.from(md.querySelectorAll(':scope > ul > li'))
+        const firstTarget = lis[6] as HTMLElement | undefined
+        const lastTarget = lis[8] as HTMLElement | undefined
+        if (!firstTarget || !lastTarget) return null
+        const scroller = document.body.scrollHeight > document.body.clientHeight + 1 ? document.body : document.scrollingElement!
+        const rFirst = firstTarget.getBoundingClientRect()
+        const targetScroll = Math.max(80, Math.round(scroller.scrollTop + rFirst.top - 120))
+        scroller.scrollTop = targetScroll
+        const pinnedScroll = scroller.scrollTop
+        const pnlRect = pnl.getBoundingClientRect()
+        const bFirst = firstTarget.getBoundingClientRect()
+        const bLast = lastTarget.getBoundingClientRect()
+        const strong = firstTarget.querySelector('strong') as HTMLElement
+        const mdCs = getComputedStyle(md)
+        const stCs = getComputedStyle(strong)
+        const preStyle = {
+          mdBoxShadow: mdCs.boxShadow,
+          mdOpacity: mdCs.opacity,
+          mdTransform: mdCs.transform,
+          mdWillChange: mdCs.willChange,
+          stColor: stCs.color,
+          stEmphasisColor: stCs.textEmphasisColor,
+          stOpacity: stCs.opacity,
+          stTextShadow: stCs.textShadow,
+        }
+
+        const flushes: Array<{ attr: string | null; hlSize: number; scrollTop: number }> = []
+        const protoGet = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth')!.get!
+        Object.defineProperty(md, 'offsetWidth', {
+          configurable: true,
+          get() {
+            const hlMap = (CSS as unknown as { highlights?: Map<string, Set<Range>> }).highlights
+            flushes.push({
+              attr: md.getAttribute('data-talker-voice-dim'),
+              hlSize: hlMap?.get('talker-voice-dim')?.size ?? 0,
+              scrollTop: scroller.scrollTop,
+            })
+            return protoGet.call(this)
+          },
+        })
+        ;(window as unknown as { __rlFlushes?: typeof flushes }).__rlFlushes = flushes
+        return {
+          pinnedScroll,
+          firstTop: bFirst.top,
+          lastBottom: bLast.bottom,
+          panelTop: pnlRect.top,
+          preStyle,
+        }
+      }, repaintId)
+      expect(setup).not.toBeNull()
+      expect(setup!.pinnedScroll, 'non-zero scrollTop before Play').toBeGreaterThanOrEqual(40)
+      expect(setup!.firstTop, 'target band top inside viewport band').toBeGreaterThanOrEqual(48)
+      expect(setup!.lastBottom, 'target band bottom above panel band').toBeLessThanOrEqual(setup!.panelTop - 48)
+
+      const readState = (liIdx: number) =>
+        page.evaluate(
+          ({ itemId, idx }) => {
+            const md = document.querySelector(`.column:not(.hidden) #item-${itemId} .vault-result > .inert-markdown`) as HTMLElement
+            const scroller = document.body.scrollHeight > document.body.clientHeight + 1 ? document.body : document.scrollingElement!
+            const flushes = (window as unknown as { __rlFlushes: Array<{ attr: string | null; hlSize: number; scrollTop: number }> }).__rlFlushes
+            const lis = Array.from(md.querySelectorAll(':scope > ul > li'))
+            const targetLi = lis[idx] as HTMLElement
+            const strong = (lis[6] as HTMLElement).querySelector('strong') as HTMLElement
+            const hlMap = (CSS as unknown as { highlights?: Map<string, Set<Range>> }).highlights
+            const hl = hlMap?.get('talker-voice-dim')
+            const dimRanges = hl ? Array.from(hl) : []
+            const rangesOverlap = (a: Range, b: Range) =>
+              a.compareBoundaryPoints(Range.START_TO_END, b) > 0 &&
+              b.compareBoundaryPoints(Range.START_TO_END, a) > 0
+            const rangeContains = (outer: Range, inner: Range) =>
+              outer.compareBoundaryPoints(Range.START_TO_START, inner) <= 0 &&
+              outer.compareBoundaryPoints(Range.END_TO_END, inner) >= 0
+            const walker = document.createTreeWalker(md, NodeFilter.SHOW_TEXT)
+            let overlapCount = 0
+            let missingCount = 0
+            let node: Node | null = walker.nextNode()
+            while (node) {
+              const tn = node as Text
+              const val = tn.nodeValue ?? ''
+              if (/\S/.test(val)) {
+                if (targetLi.contains(tn)) {
+                  const r = document.createRange()
+                  r.setStart(tn, 0)
+                  r.setEnd(tn, val.length)
+                  if (dimRanges.some(dr => rangesOverlap(r, dr))) overlapCount++
+                } else {
+                  let s = 0
+                  while (s < val.length && /\s/.test(val[s])) s++
+                  let e = val.length
+                  while (e > s && /\s/.test(val[e - 1])) e--
+                  const r = document.createRange()
+                  r.setStart(tn, s)
+                  r.setEnd(tn, e)
+                  if (!dimRanges.some(dr => rangeContains(dr, r))) missingCount++
+                }
+              }
+              node = walker.nextNode()
+            }
+            const mdCs = getComputedStyle(md)
+            const stCs = getComputedStyle(strong)
+            return {
+              flushCount: flushes.length,
+              lastFlush: flushes[flushes.length - 1] ?? null,
+              dimAttr: md.getAttribute('data-talker-voice-dim'),
+              hlRangeCount: dimRanges.length,
+              overlapCount,
+              missingCount,
+              scrollTop: scroller.scrollTop,
+              style: {
+                mdBoxShadow: mdCs.boxShadow,
+                mdOpacity: mdCs.opacity,
+                mdTransform: mdCs.transform,
+                mdWillChange: mdCs.willChange,
+                stColor: stCs.color,
+                stEmphasisColor: stCs.textEmphasisColor,
+                stOpacity: stCs.opacity,
+                stTextShadow: stCs.textShadow,
+              },
+            }
+          },
+          { itemId: repaintId, idx: liIdx }
+        )
+
+      await tapElement(page, playBtn)
+      await expect(phase).toHaveText('Reading')
+      await expect(statusEl).toHaveText(cues[0].hint, { timeout: 10_000 })
+
+      const s0 = await readState(cues[0].liIdx)
+      expect(s0.flushCount, 'cue 0 runs repaint flush once').toBe(1)
+      expect(s0.lastFlush).toEqual({ attr: null, hlSize: 2, scrollTop: setup!.pinnedScroll })
+      expect(s0.dimAttr).toBe('hard')
+      expect(s0.hlRangeCount).toBe(2)
+      expect(s0.overlapCount).toBe(0)
+      expect(s0.missingCount).toBe(0)
+      expect(s0.scrollTop).toBe(setup!.pinnedScroll)
+      // Paint-affecting CSS declarations change while dimmed, with zero change to color/opacity/transform/willChange/textShadow
+      expect(s0.style.stEmphasisColor).toBe('rgba(0, 0, 0, 0)')
+      expect(s0.style.stEmphasisColor).not.toBe(setup!.preStyle.stEmphasisColor)
+      expect(s0.style.mdBoxShadow).not.toBe('none')
+      expect(s0.style.mdBoxShadow).not.toBe(setup!.preStyle.mdBoxShadow)
+      expect(s0.style.stColor).toBe(setup!.preStyle.stColor)
+      expect(s0.style.stOpacity).toBe(setup!.preStyle.stOpacity)
+      expect(s0.style.stTextShadow).toBe(setup!.preStyle.stTextShadow)
+      expect(s0.style.mdOpacity).toBe(setup!.preStyle.mdOpacity)
+      expect(s0.style.mdTransform).toBe(setup!.preStyle.mdTransform)
+      expect(s0.style.mdWillChange).toBe(setup!.preStyle.mdWillChange)
+
+      // Steady 50 ms ticks while cue 0 remains current must NOT run the repaint flush again
+      await page.waitForTimeout(350)
+      expect((await readState(cues[0].liIdx)).flushCount, 'no flush on steady ticks').toBe(1)
+
+      // Next -> cue 1
+      await tapElement(page, nextBtn)
+      await expect(statusEl).toHaveText(cues[1].hint, { timeout: 5_000 })
+      const s1 = await readState(cues[1].liIdx)
+      expect(s1.flushCount, 'cue 1 runs repaint flush once').toBe(2)
+      expect(s1.lastFlush).toEqual({ attr: null, hlSize: 2, scrollTop: setup!.pinnedScroll })
+      expect(s1.dimAttr).toBe('hard')
+      expect(s1.overlapCount).toBe(0)
+      expect(s1.missingCount).toBe(0)
+      expect(s1.scrollTop).toBe(setup!.pinnedScroll)
+
+      // Next -> cue 2
+      await tapElement(page, nextBtn)
+      await expect(statusEl).toHaveText(cues[2].hint, { timeout: 5_000 })
+      const s2 = await readState(cues[2].liIdx)
+      expect(s2.flushCount, 'cue 2 runs repaint flush once').toBe(3)
+      expect(s2.lastFlush).toEqual({ attr: null, hlSize: 2, scrollTop: setup!.pinnedScroll })
+      expect(s2.dimAttr).toBe('hard')
+      expect(s2.overlapCount).toBe(0)
+      expect(s2.missingCount).toBe(0)
+      expect(s2.scrollTop).toBe(setup!.pinnedScroll)
+
+      // Back -> cue 1
+      await tapElement(page, backBtn)
+      if ((await statusEl.textContent()) !== cues[1].hint) {
+        await tapElement(page, backBtn)
+      }
+      await expect(statusEl).toHaveText(cues[1].hint, { timeout: 5_000 })
+      const sBack = await readState(cues[1].liIdx)
+      expect(sBack.flushCount, 'back to cue 1 runs repaint flush once').toBe(4)
+      expect(sBack.lastFlush).toEqual({ attr: null, hlSize: 2, scrollTop: setup!.pinnedScroll })
+      expect(sBack.dimAttr).toBe('hard')
+      expect(sBack.overlapCount).toBe(0)
+      expect(sBack.missingCount).toBe(0)
+      expect(sBack.scrollTop).toBe(setup!.pinnedScroll)
+
+      // Stop -> clears highlight & restores computed styles without moving scroll or flushing again
+      await tapElement(page, stopBtn)
+      await expect(phase).toHaveText('Voice')
+      const afterStop = await page.evaluate(itemId => {
+        const md = document.querySelector(`.column:not(.hidden) #item-${itemId} .vault-result > .inert-markdown`) as HTMLElement
+        const strong = md.querySelector(':scope > ul > li:nth-child(7) strong') as HTMLElement
+        const scroller = document.body.scrollHeight > document.body.clientHeight + 1 ? document.body : document.scrollingElement!
+        const hlMap = (CSS as unknown as { highlights?: Map<string, Set<Range>> }).highlights
+        return {
+          flushCount: (window as unknown as { __rlFlushes: unknown[] }).__rlFlushes.length,
+          dimAttr: md.getAttribute('data-talker-voice-dim'),
+          hlSize: hlMap?.size ?? 0,
+          scrollTop: scroller.scrollTop,
+          mdBoxShadow: getComputedStyle(md).boxShadow,
+          stEmphasisColor: getComputedStyle(strong).textEmphasisColor,
+        }
+      }, repaintId)
+      expect(afterStop).toEqual({
+        flushCount: 4,
+        dimAttr: null,
+        hlSize: 0,
+        scrollTop: setup!.pinnedScroll,
+        mdBoxShadow: setup!.preStyle.mdBoxShadow,
+        stEmphasisColor: setup!.preStyle.stEmphasisColor,
+      })
+      expect(sharedErrors).toEqual([])
+    } finally {
+      await resetReadingRow()
+    }
+  })
 })
 
 test('open idle voice panel follows selected todo in list, cancels mid-press retarget, shows unnamed item, and stays put when busy/kept', async ({
