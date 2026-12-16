@@ -1171,6 +1171,133 @@ test('an external image that fails once is retried once with a cache-busting que
   }
 })
 
+test('a script-injected img outside renderImages does not hold the loading overlay, while managed and _render_images pictures still wait', async ({ page }) => {
+  // onItemResized counts only pictures renderImages took on (`img[_rendering]:not([_rendered])`), so
+  // an <img> injected after the pass without _render_images cannot hold the loading overlay (live or
+  // on reload), while static stored pictures and ones passed to _render_images still wait.
+  const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII', 'base64')
+  const CORS = {
+    'access-control-allow-origin': '*',
+    'access-control-allow-methods': 'GET, OPTIONS',
+    'access-control-allow-headers': '*',
+    'access-control-expose-headers': '*',
+  }
+  type Gate = { promise: Promise<void>; release: () => void }
+  const makeGate = (): Gate => {
+    let release!: () => void
+    return { promise: new Promise<void>(r => (release = r)), release }
+  }
+  const held: Record<string, { gate: Gate; fetches: number }> = {
+    e2e0410: { gate: makeGate(), fetches: 0 },
+    e2e0411: { gate: makeGate(), fetches: 0 },
+  }
+  await page.route(/firebasestorage\.googleapis\.com/, async route => {
+    if (route.request().method() === 'OPTIONS') return route.fulfill({ status: 204, headers: CORS })
+    const entry = Object.entries(held).find(([key]) => route.request().url().includes(key))?.[1]
+    if (!entry) return void (await route.fulfill({ status: 404, headers: CORS, contentType: 'application/json', body: '{}' }).catch(() => {}))
+    entry.fetches++
+    await entry.gate.promise
+    await route.fulfill({ status: 200, headers: CORS, contentType: 'image/png', body: PNG }).catch(() => {})
+  })
+
+  const pageErrors: string[] = []
+  page.on('pageerror', err => pageErrors.push(err.message))
+  await loadAdmin(page)
+
+  const snap = (label: string) =>
+    page.evaluate(name => {
+      const items = (window as any).__items as any[] | undefined
+      if (!items) return null
+      const rec = items.find(i => i.labelText === name)
+      const overlay = document.querySelector('#sapper > .loading')
+      const imgs = [...(window._item?.(name, true)?.elem?.querySelectorAll('.content img') ?? [])] as HTMLImageElement[]
+      return {
+        aboveHide: rec ? rec.index < ((window as any).__hideIndex as number) : false,
+        rendered: rec?.rendered ?? false,
+        pendingElems: rec?.pendingElems ?? -1,
+        overlayVisible: overlay?.classList.contains('visible') ?? false,
+        overlayTranslucent: overlay?.classList.contains('translucent') ?? false,
+        imgs: imgs.map(img => ({
+          src: img.getAttribute('src'),
+          blob: img.src.startsWith('blob:'),
+          rendered: img.hasAttribute('_rendered'),
+          marked: img.hasAttribute('_rendering'),
+          width: img.naturalWidth,
+          complete: img.complete,
+        })),
+      }
+    }, label)
+
+  const expectManaged = async (label: string, gate: Gate, getFetches: () => number, desc: string) => {
+    await page.evaluate(h => void (location.hash = h), label)
+    await expect
+      .poll(async () => {
+        const s = await snap(label)
+        return !!s && getFetches() === 1 && s.aboveHide && s.pendingElems === 1 && !s.rendered && s.overlayVisible && s.overlayTranslucent && s.imgs[0]?.marked === true
+      }, { message: `${desc}: holds translucent overlay while download is held`, timeout: 15_000 })
+      .toBe(true)
+    gate.release()
+    await expect
+      .poll(async () => {
+        const s = await snap(label)
+        return !!s && s.pendingElems === 0 && s.rendered && !s.overlayVisible && s.imgs.length === 1 && s.imgs[0].blob && s.imgs[0].rendered && !s.imgs[0].marked && s.imgs[0].width > 0
+      }, { message: `${desc}: paints and releases overlay on arrival`, timeout: 15_000 })
+      .toBe(true)
+  }
+
+  const ids: Record<string, string | null> = { '#e2e_unmanaged_img': null, '#e2e_managed_img': null, '#e2e_script_managed_img': null }
+  const createAndSave = async (label: string, text: string) => {
+    await page.evaluate(t => void window._create(t), text)
+    await expect.poll(() => savedId(page, label), { timeout: 20_000 }).toBeTruthy()
+    ids[label] = await savedId(page, label)
+  }
+
+  try {
+    await createAndSave(
+      '#e2e_unmanaged_img',
+      '#e2e_unmanaged_img #_pin\n```_html\n<div class="strip"></div>\n<script>\n  const s = _this.elem?.querySelector(".strip")\n  if (s) s.innerHTML = "<" + `img src="e2e0412"><span>done entry</span>`\n</script>\n```',
+    )
+    const unmanagedView = async () => {
+      const s = await snap('#e2e_unmanaged_img')
+      return s && {
+        aboveHide: s.aboveHide, imgCount: s.imgs.length, src: s.imgs[0]?.src ?? null,
+        imgRendered: s.imgs[0]?.rendered ?? null, complete: s.imgs[0]?.complete ?? false,
+        pendingElems: s.pendingElems, rendered: s.rendered,
+        overlayVisible: s.overlayVisible, overlayTranslucent: s.overlayTranslucent,
+      }
+    }
+    const wantUnmanaged = {
+      aboveHide: true, imgCount: 1, src: 'e2e0412', imgRendered: false, complete: true,
+      pendingElems: 0, rendered: true, overlayVisible: false, overlayTranslucent: false,
+    }
+    await expect
+      .configure({ soft: true })
+      .poll(unmanagedView, { message: 'live: pinned item with script-injected bare img renders and releases overlay', timeout: 12_000 })
+      .toEqual(wantUnmanaged)
+    await page.reload()
+    await expect
+      .poll(unmanagedView, { message: 'reload: pinned item with script-injected bare img still renders and leaves overlay hidden', timeout: 15_000 })
+      .toEqual(wantUnmanaged)
+
+    await createAndSave('#e2e_managed_img', '#e2e_managed_img\n<img src="e2e0410">')
+    await expectManaged('#e2e_managed_img', held.e2e0410.gate, () => held.e2e0410.fetches, 'control A (static stored picture)')
+
+    await createAndSave(
+      '#e2e_script_managed_img',
+      '#e2e_script_managed_img\n```_html\n<div class="dyn"></div>\n<script>\n  const d = _this.elem?.querySelector(".dyn")\n  if (d) { d.innerHTML = "<" + `img src="e2e0411">`; window._render_images(_this) }\n</script>\n```',
+    )
+    await expectManaged('#e2e_script_managed_img', held.e2e0411.gate, () => held.e2e0411.fetches, 'control B (script-injected _render_images)')
+
+    expect(pageErrors, 'no uncaught page errors').toEqual([])
+  } finally {
+    Object.values(held).forEach(h => h.gate.release())
+    for (const label of Object.keys(ids)) {
+      ids[label] ??= await savedId(page, label).catch(() => null)
+      if (ids[label]) await firestore().collection('items').doc(ids[label]!).delete()
+    }
+  }
+})
+
 test('a second tab sharing the persistent cache, a secondary, confirms on its own', async ({ page }) => {
   await sdkLogs(page)
   await loadAdmin(page)

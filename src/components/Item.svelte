@@ -1906,6 +1906,7 @@
       img.onload = () => {
         // note image is not _rendered until _pending attribute is removed by onImageRendered
         if (!img.hasAttribute('_pending')) img.setAttribute('_rendered', Date.now().toString())
+        if (img.hasAttribute('_rendered')) img.removeAttribute('_rendering') // done (see the mark below)
         img['_resize']?.()
         // note this call has to happen after _rendered attribute is set
         // also note you can NOT access global like name here!
@@ -1929,6 +1930,9 @@
         img.setAttribute('_aborted', Date.now().toString())
         img.onload()
       }
+      // mark that renderImages took this picture on, until it is _rendered; only such pictures
+      // hold the page (onItemResized), so one that a script adds without _render_images does not
+      img.setAttribute('_rendering', '')
     })
   }
 

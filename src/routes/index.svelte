@@ -8606,7 +8606,7 @@
       container
         .querySelector(':scope > .item > .content')
         ?.querySelectorAll(
-          ['script', 'img:not([_rendered])', ':is(span.math,span.math-display):not([_rendered])'].join()
+          ['script', 'img[_rendering]:not([_rendered])', ':is(span.math,span.math-display):not([_rendered])'].join()
         )?.length ?? 0
     let just_rendered = false
     if (height > 0 && item.pendingElems == 0) {
@@ -8630,7 +8630,7 @@
       //   container
       //     .querySelector(':scope > .item > .content')
       //     ?.querySelectorAll(
-      //       ['script', 'img:not([_rendered])', ':is(span.math,span.math-display):not([_rendered])'].join()
+      //       ['script', 'img[_rendering]:not([_rendered])', ':is(span.math,span.math-display):not([_rendered])'].join()
       //     )
       // )
     }
