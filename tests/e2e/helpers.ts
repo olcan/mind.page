@@ -219,8 +219,8 @@ export type SignInRecovery = {
 }
 
 // signIn for a row whose sign-in has met the Firestore emulator's lost Listen acknowledgement: in
-// the kept traces of two red gates the stream that reached the signed-in page began at its third
-// and at its fourth message and had no ADD for its target, where a healthy stream begins with it.
+// the kept traces of four red gates the stream that reached the signed-in page began past its
+// first messages and had no ADD for its target, where a healthy stream begins with it.
 // The SDK disregards a target's documents while its add is unacknowledged, so the app got no first
 // snapshot and never began to initialize (the vault's issue "E2E Sign In Got No Items For 90
 // Seconds In A Full Gate"; why the emulator does it is open). Here a document that signInLookOf
@@ -249,7 +249,7 @@ export async function signInRecovering(page: Page, user: TestUser, url = '/', re
     sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
     log: line => console.warn(line),
     budgetMs: 90_000,
-    stallMs: recovery.stallMs ?? 30_000,
+    stallMs: recovery.stallMs,
     armed: recovery.armed,
   })
 }
@@ -271,20 +271,23 @@ async function prepareAdminLoad(page: Page): Promise<void> {
   await useGithubToken(page)
 }
 
-// the admin load itself (its rules are above, at its preparation)
-export async function loadAdmin(page: Page): Promise<void> {
-  await prepareAdminLoad(page)
-  await signIn(page, ADMIN, '/?user=anonymous')
-  await waitForApp(page)
-}
-
-// loadAdmin with signInRecovering, for the one row whose sign-in stalled in full gates (and the
-// row that makes that stall on purpose); resolves to whether the page was reloaded
-export async function loadAdminRecovering(page: Page, recovery?: SignInRecovery): Promise<boolean> {
+// the admin load itself (its rules are above, at its preparation): recovers via signInRecovering
+// (one reload of a stalled signed-in page after 30 s, logged) since every recorded 90 s sign-in
+// stall in full gates struck an admin load on the anonymous account; resolves to whether the
+// page was reloaded
+export async function loadAdmin(page: Page, recovery?: SignInRecovery): Promise<boolean> {
   await prepareAdminLoad(page)
   const reloaded = await signInRecovering(page, ADMIN, '/?user=anonymous', recovery)
   await waitForApp(page)
   return reloaded
+}
+
+// strict admin load (no recovery reload): used by the opening normal admin sign-in test,
+// controls that prove the fault without recovery, and any caller that must stay strict
+export async function loadAdminStrict(page: Page): Promise<void> {
+  await prepareAdminLoad(page)
+  await signIn(page, ADMIN, '/?user=anonymous')
+  await waitForApp(page)
 }
 
 // signs in as a regular user and loads their personal account

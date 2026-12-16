@@ -31,7 +31,7 @@ function world(
     sleep: async ms => void (clock += ms),
     log: line => void lines.push(line),
     budgetMs: opts.budgetMs ?? 90_000,
-    stallMs: opts.stallMs ?? 30_000,
+    stallMs: opts.stallMs,
     armed: opts.armed,
   })
   return { done, reloadedAt, limits, lines }

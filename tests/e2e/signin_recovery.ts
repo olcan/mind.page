@@ -33,7 +33,7 @@ export type SignInWait = {
   sleep: (ms: number) => Promise<void>
   log: (line: string) => void
   budgetMs: number // the whole wait: the app's own navigation, a stall, the one reload, and every look
-  stallMs: number // how long an eligible document may stay as it is before the reload
+  stallMs?: number // how long an eligible document may stay as it is before the reload (30 s)
   armed?: Promise<unknown> // where given, the stall's clock starts only once this has resolved
 }
 
@@ -43,6 +43,7 @@ const WAITS = [100, 250, 500, 1000] // backed off, as Playwright's own polling i
 // once the budget is over, whatever a late look or a slow reload then shows. The reload needs
 // `stallMs` without a break on an eligible document
 export async function awaitSignedIn(o: SignInWait): Promise<boolean> {
+  const stallMs = o.stallMs ?? 30_000
   const end = o.now() + o.budgetMs
   let reloaded = false
   let armed = !o.armed
@@ -59,8 +60,8 @@ export async function awaitSignedIn(o: SignInWait): Promise<boolean> {
     if (look?.ready) return reloaded
     if (!reloaded && armed && look?.eligible) {
       stalledSince ??= now
-      if (now - stalledSince >= o.stallMs) {
-        o.log(`signIn: ${o.who}'s signed-in page has not begun to initialize and shows no dialog after ${o.stallMs} ms: reloading it once`)
+      if (now - stalledSince >= stallMs) {
+        o.log(`signIn: ${o.who}'s signed-in page has not begun to initialize and shows no dialog after ${stallMs} ms: reloading it once`)
         await o.reload(end - now) // (a navigation that fails or does not commit in time rejects the sign-in with its own error)
         reloaded = true
         i = -1 // look again at once, then back off anew

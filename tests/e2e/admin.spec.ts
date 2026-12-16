@@ -10,7 +10,7 @@ import {
   interceptMindItems,
   itemRecord as readItemRecord,
   loadAdmin,
-  loadAdminRecovering,
+  loadAdminStrict,
   loadAnonymous,
   laneProjectId,
   readItemState,
@@ -40,7 +40,7 @@ const INSTALL = ['tester', 'util/core', 'util/math', 'util/stat', 'util/sample',
 type TestResult = { ok: boolean; ms?: number; log?: string }
 
 test('admin signs in and acts on the anonymous account with write access', async ({ page }) => {
-  await loadAdmin(page)
+  await loadAdminStrict(page)
   expect(await page.evaluate(() => window._user.uid)).toBe('anonymous')
   // admin sees all 121 seeded items, including the welcome template dropped from read-only views.
   // counted as items WITHOUT attr.source (which /_install sets and no seeded item has), so the
@@ -72,7 +72,7 @@ test('a sign-in whose Listen stream lost its acknowledgement is recovered by one
   const loss = await loseFirstListenAck(page, () => resumed)
   try {
     let tookBurst: boolean | null = null
-    const reloaded = await loadAdminRecovering(page, { stallMs: 3_000, armed: loss.consumed, beforeReload: () => void (tookBurst = loss.wasConsumed()) })
+    const reloaded = await loadAdmin(page, { stallMs: 3_000, armed: loss.consumed, beforeReload: () => void (tookBurst = loss.wasConsumed()) })
     expect(loss.lost, "the signed-in page's first Listen burst was answered without its acknowledgement").toBe(true)
     expect(tookBurst, 'the stalled page had taken that burst whole before the reload').toBe(true)
     expect(reloaded, 'the recovering sign-in reloaded the stalled page').toBe(true)
@@ -1146,9 +1146,9 @@ test('the autodep tag applies to descendants only, order-independently, before a
   // renamed (the old label's subtree recomputed too) and regains it when the name returns; a
   // reload agrees
   // (this row's sign-in timed out after 90 s in three full gates; the two whose traces kept the
-  // stream show it without the listen's acknowledgement. The recovering load reloads such a page
-  // once and logs it, see signInRecovering in helpers.ts)
-  await loadAdminRecovering(page)
+  // stream show it without the listen's acknowledgement. loadAdmin recovers such a page once and
+  // logs it, see signInRecovering in helpers.ts)
+  await loadAdmin(page)
   const idOf = (name: string) => page.evaluate(n => (window._item(n, true) as any)?.id ?? null, name)
   const depsOf = (name: string) => page.evaluate(n => (window._item(n, true) as any)?.dependencies ?? null, name)
   const create = async (text: string) => {
