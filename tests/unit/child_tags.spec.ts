@@ -9,7 +9,10 @@ import _ from 'lodash'
 // @ts-expect-error util.js is plain js (the app's client lib) without a declaration file
 import { parseTags } from '../../src/util.js'
 import { Lineage, compareIntegerChildren, integerSuffix, resolveTag, type Facts } from '../../src/lineage.js'
-import { insertInlineChildTags, isNameOnlyContent, labelTextOf, renderChildMarks, shortenChildTag } from '../../src/child_tags.js'
+import * as childTags from '../../src/child_tags.js'
+import type { FoldItem } from '../../src/child_tags.js'
+
+const { insertInlineChildTags, isNameOnlyContent, labelTextOf, renderChildMarks, shortenChildTag } = childTags
 
 const ALIASES: Record<string, string> = {
   '#init': '#features/_init',
@@ -201,4 +204,203 @@ test('a label keeps its own boundary where lowercasing lengthens it (labelTextOf
   expect(labelTextOf('plain text', ''), 'no label, no text').toBe('')
   expect(shortenChildTag('#İstanbul/İzmir', '#İstanbul'.toLowerCase()), 'a direct child is cut at its own slash').toBe('#/İzmir')
   expect(shortenChildTag('#İstanbul/plan', '#İstanbul/İzmir'.toLowerCase()), 'a sibling under the same parent').toBe('#/plan')
+})
+
+const seq = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i)
+
+const labelsOf = (items: FoldItem[]) =>
+  items.map(it => (it.kind === 'chip' ? String(it.num) : `${it.first}–${it.last}`))
+
+// invariant checked on every fold plan: every child index appears exactly once, in order, and every
+// range holds at least two unselected children with accurate first/last bounds
+function assertPartition(nums: readonly number[], items: FoldItem[], selected: ReadonlySet<number> = new Set()) {
+  const seen: number[] = []
+  for (const it of items) {
+    if (it.kind === 'chip') {
+      expect(nums[it.index], 'chip num matches input').toBe(it.num)
+      seen.push(it.index)
+    } else {
+      expect(it.indices.length, `range ${it.key} holds at least 2 children`).toBeGreaterThanOrEqual(2)
+      expect(it.first, `range ${it.key} first`).toBe(nums[it.indices[0]])
+      expect(it.last, `range ${it.key} last`).toBe(nums[it.indices[it.indices.length - 1]])
+      expect(it.first, `range ${it.key} strictly ordered`).toBeLessThan(it.last)
+      for (const idx of it.indices) {
+        expect(selected.has(nums[idx]), `selected ${nums[idx]} must not sit inside ${it.key}`).toBe(false)
+        seen.push(idx)
+      }
+    }
+  }
+  expect(seen, 'every child index appears once and in order').toEqual(nums.map((_, i) => i))
+}
+
+test('foldChildNumbers: 16 children fold nothing and 17 do', () => {
+  expect([childTags.RANGE_FOLD_MIN, childTags.RANGE_TEN, childTags.RANGE_HUNDRED, childTags.RANGE_OPEN_TENS]).toEqual([16, 10, 100, 2])
+  // 16 children spanning three tens-blocks (0..5, 10..14, 20..24): at threshold, nothing folds
+  const sixteen = [...seq(0, 5), ...seq(10, 14), ...seq(20, 24)]
+  expect(sixteen.length).toBe(16)
+  const plan16 = childTags.foldChildNumbers(sixteen)
+  assertPartition(sixteen, plan16)
+  expect(labelsOf(plan16)).toEqual(sixteen.map(String))
+
+  // 17 children spanning three tens-blocks: past threshold, oldest block folds
+  const seventeen = [...sixteen, 25]
+  expect(seventeen.length).toBe(17)
+  const plan17 = childTags.foldChildNumbers(seventeen)
+  assertPartition(seventeen, plan17)
+  expect(labelsOf(plan17)).toEqual(['0–5', ...seq(10, 14).map(String), ...seq(20, 25).map(String)])
+
+  // contiguous 0..19 fits inside the newest two blocks of ten (0..9 and 10..19); 0..20 folds 0–9
+  const twenty = seq(0, 19)
+  const plan20 = childTags.foldChildNumbers(twenty)
+  assertPartition(twenty, plan20)
+  expect(labelsOf(plan20)).toEqual(twenty.map(String))
+  const twentyOne = seq(0, 20)
+  const plan21 = childTags.foldChildNumbers(twentyOne)
+  assertPartition(twentyOne, plan21)
+  expect(labelsOf(plan21)).toEqual(['0–9', ...seq(10, 20).map(String)])
+  // feeding the first range's emitted key back opens all 21 chips at once (single-ten shortcut)
+  expect(plan21[0].kind).toBe('range')
+  if (plan21[0].kind === 'range') {
+    const reopened = childTags.foldChildNumbers(twentyOne, new Set(), new Set([plan21[0].key]))
+    assertPartition(twentyOne, reopened)
+    expect(labelsOf(reopened), 'opening single-ten range key reveals all 21 chips in one step').toEqual(
+      twentyOne.map(String),
+    )
+  }
+})
+
+test('foldChildNumbers: 0 to 147 and 0 to 150 keep the newest two blocks of ten open', () => {
+  const n147 = seq(0, 147)
+  const p147 = childTags.foldChildNumbers(n147, new Set([147]))
+  assertPartition(n147, p147, new Set([147]))
+  expect(labelsOf(p147)).toEqual(['0–99', '100–129', ...seq(130, 147).map(String)])
+
+  const n150 = seq(0, 150)
+  const p150 = childTags.foldChildNumbers(n150, new Set([150]))
+  assertPartition(n150, p150, new Set([150]))
+  expect(labelsOf(p150)).toEqual(['0–99', '100–139', ...seq(140, 150).map(String)])
+})
+
+test('foldChildNumbers: 0 to 60 with gaps (3, 7, 12, 40 deleted) labels ranges by first to last held', () => {
+  const dropped = new Set([3, 7, 12, 40])
+  const nums = seq(0, 60).filter(n => !dropped.has(n))
+  const folded = childTags.foldChildNumbers(nums)
+  assertPartition(nums, folded)
+  expect(labelsOf(folded)).toEqual(['0–49', ...seq(50, 60).map(String)])
+
+  const openHundred = childTags.foldChildNumbers(nums, new Set(), new Set(['hundred:0-49']))
+  assertPartition(nums, openHundred)
+  // 40 was deleted, so the 40s ten-range reads 41–49 (first to last held, not 40–49)
+  expect(labelsOf(openHundred)).toEqual(['0–9', '10–19', '20–29', '30–39', '41–49', ...seq(50, 60).map(String)])
+
+  const openTens = childTags.foldChildNumbers(nums, new Set(), new Set(['hundred:0-49', 'ten:0-9', 'ten:41-49']))
+  assertPartition(nums, openTens)
+  expect(labelsOf(openTens)).toEqual([
+    '0', '1', '2', '4', '5', '6', '8', '9',
+    '10–19', '20–29', '30–39',
+    ...seq(41, 49).map(String),
+    ...seq(50, 60).map(String),
+  ])
+})
+
+test('foldChildNumbers: selected child at start, middle, end of a hundred and two selected in one ten', () => {
+  const nums = seq(0, 147)
+  const tail = seq(130, 147).map(String)
+
+  for (const [name, sel, head] of [
+    ['start of hundred (0)', [0], ['0', '1–99', '100–129']],
+    ['second in hundred (1): single-child run 0 stands as chip', [1], ['0', '1', '2–99', '100–129']],
+    ['middle of hundred (60)', [60], ['0–59', '60', '61–99', '100–129']],
+    ['end of hundred (99)', [99], ['0–98', '99', '100–129']],
+    ['penultimate in hundred (98): single-child run 99 stands as chip', [98], ['0–97', '98', '99', '100–129']],
+    ['two selected in one ten (62, 65)', [62, 65], ['0–61', '62', '63–64', '65', '66–99', '100–129']],
+    ['two selected one apart in one ten (62, 64): 63 stands as chip', [62, 64], ['0–61', '62', '63', '64', '65–99', '100–129']],
+  ] as [string, number[], string[]][]) {
+    const s = new Set(sel)
+    const plan = childTags.foldChildNumbers(nums, s)
+    assertPartition(nums, plan, s)
+    expect(labelsOf(plan), name).toEqual([...head, ...tail])
+  }
+})
+
+test('foldChildNumbers: opening a hundred then one of its tens, and changing children after opening', () => {
+  const nums = seq(0, 147)
+  const tail = seq(130, 147).map(String)
+
+  const openH = childTags.foldChildNumbers(nums, new Set([147]), new Set(['hundred:0-99']))
+  assertPartition(nums, openH, new Set([147]))
+  expect(labelsOf(openH)).toEqual([
+    '0–9', '10–19', '20–29', '30–39', '40–49', '50–59', '60–69', '70–79', '80–89', '90–99',
+    '100–129',
+    ...tail,
+  ])
+
+  const openHT = childTags.foldChildNumbers(nums, new Set([147]), new Set(['hundred:0-99', 'ten:20-29']))
+  assertPartition(nums, openHT, new Set([147]))
+  expect(labelsOf(openHT)).toEqual([
+    '0–9', '10–19',
+    ...seq(20, 29).map(String),
+    '30–39', '40–49', '50–59', '60–69', '70–79', '80–89', '90–99',
+    '100–129',
+    ...tail,
+  ])
+
+  // selecting a child inside an opened ten keeps that ten open
+  const selInside = childTags.foldChildNumbers(nums, new Set([25]), new Set(['hundred:0-99', 'ten:20-29']))
+  assertPartition(nums, selInside, new Set([25]))
+  expect(labelsOf(selInside)).toEqual(labelsOf(openHT))
+
+  // children changed since opening: endpoint 0 and interior 25 deleted; range bounds stay accurate
+  const shrunk = nums.filter(n => n !== 0 && n !== 25)
+  const afterDelete = childTags.foldChildNumbers(shrunk, new Set(), new Set(['hundred:0-99', 'ten:20-29']))
+  assertPartition(shrunk, afterDelete)
+  expect(labelsOf(afterDelete)).toEqual([
+    '1–9', '10–19',
+    '20', '21', '22', '23', '24', '26', '27', '28', '29',
+    '30–39', '40–49', '50–59', '60–69', '70–79', '80–89', '90–99',
+    '100–129',
+    ...tail,
+  ])
+
+  // children grew so an opened partial hundred (100–129) now spans 100–139, and stale keys are ignored
+  const grown = seq(0, 150)
+  const afterGrow = childTags.foldChildNumbers(grown, new Set(), new Set(['hundred:100-129', 'hundred:500-599']))
+  assertPartition(grown, afterGrow)
+  expect(labelsOf(afterGrow)).toEqual(['0–99', '100–139', ...seq(140, 150).map(String)])
+
+  // children dropped below threshold while ranges were open
+  const small = seq(0, 12)
+  const afterSmall = childTags.foldChildNumbers(small, new Set(), new Set(['hundred:0-99', 'ten:20-29']))
+  assertPartition(small, afterSmall)
+  expect(labelsOf(afterSmall)).toEqual(small.map(String))
+})
+
+test('foldChildNumbers: outlier numbered far above the rest (0 to 20 and 5000) and partition sweep', () => {
+  const nums = [...seq(0, 20), 5000]
+  const folded = childTags.foldChildNumbers(nums)
+  assertPartition(nums, folded)
+  expect(labelsOf(folded)).toEqual(['0–20', '5000'])
+
+  const openH = childTags.foldChildNumbers(nums, new Set(), new Set(['hundred:0-20']))
+  assertPartition(nums, openH)
+  // single child 20 in its ten stands as a chip, never 20–20
+  expect(labelsOf(openH)).toEqual(['0–9', '10–19', '20', '5000'])
+
+  const openT = childTags.foldChildNumbers(nums, new Set(), new Set(['hundred:0-20', 'ten:0-9']))
+  assertPartition(nums, openT)
+  expect(labelsOf(openT)).toEqual([...seq(0, 9).map(String), '10–19', '20', '5000'])
+
+  // sweep lengths, gaps, duplicates (#p/01 and #p/1), selections, and opened sets for partition invariant
+  const cases: { nums: number[]; sel: number[]; open: string[] }[] = [
+    { nums: [], sel: [], open: [] },
+    { nums: [0, 1, 1, 2, ...seq(3, 25)], sel: [1], open: [] },
+    { nums: [1, 1, ...seq(10, 30)], sel: [], open: [] },
+    { nums: seq(0, 125), sel: [], open: ['ten:100-109'] },
+    { nums: seq(0, 215).filter(n => n % 7 !== 0), sel: [1, 50, 99, 100, 150, 200], open: ['hundred:0-99', 'ten:50-59'] },
+  ]
+  for (const c of cases) {
+    const sel = new Set(c.sel)
+    const plan = childTags.foldChildNumbers(c.nums, sel, new Set(c.open))
+    assertPartition(c.nums, plan, sel)
+  }
 })

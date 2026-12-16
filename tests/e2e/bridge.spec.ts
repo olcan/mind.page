@@ -7,7 +7,8 @@
 // Request items carry a unique test-owned visible label plus a hidden #_agent/vault routing
 // tag (the real /vault request shape); a second visible #agent/vault label would make
 // _item(name, true) return null on the ambiguity.
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
+import { encryptWithSecret } from '../../src/crypto.js'
 import {
   FAKE_GITHUB_TOKEN,
   firestore,
@@ -16,8 +17,11 @@ import {
   itemRecord,
   loadAdmin,
   readItemState,
+  secretFor,
+  signIn,
   waitForApp,
   waitWritesSettled,
+  type TestUser,
 } from './helpers.js'
 import { focusMindbox, focusMindboxInPlace, mindbox, savedId, settled, userSet, visible } from './editor_helpers.js'
 
@@ -6298,4 +6302,326 @@ test('clicking a command link with MindBox focused keeps the link in view across
       })
       .toBe(true)
   }
+})
+
+test('numbered children fold into hundreds and tens ranges while keeping taps, selection, arrows, inline #_context, named/repeated controls, resize, and live additions consistent', async ({ page, browser }) => {
+  test.setTimeout(180_000)
+  const V = '#e2e_fr_vault'
+  const C = '#e2e_fr_ctx'
+  const N = '#e2e_fr_named'
+  const R = '#e2e_fr_rep'
+  const NAMED_30 = Array.from({ length: 30 }, (_, i) => `topic_${String(i).padStart(2, '0')}`)
+  const CTX_NUMS = [...Array.from({ length: 16 }, (_, i) => i), 20]
+  const REP_NUMS = [...Array.from({ length: 17 }, (_, i) => i), 20]
+
+  // dedicated test user keeps this row isolated from earlier bridge rows' erroring-macro fixtures
+  // and from anonymous's external-icon console noise, so console and page errors can be asserted strictly empty
+  const USER: TestUser = { uid: 'e2e_fr_user', displayName: 'Footer Ranges E2E', email: 'e2e_fr@e2e.test' }
+  const SECRET = secretFor(USER, 'footer ranges e2e phrase')
+  const seededIds: string[] = []
+  const createdIds: string[] = []
+  const db = firestore()
+  await db.collection('users').doc(USER.uid).set({ displayName: USER.displayName })
+  const seedDocs: { id: string; text: string }[] = [
+    { id: 'e2e-fr-vault', text: `${V} Vault assistant chats.` },
+    ...Array.from({ length: 148 }, (_, i) => ({ id: `e2e-fr-vault-${i}`, text: `${V}/${i} Vault chat ${i}.` })),
+    { id: 'e2e-fr-vault-60-sub', text: `${V}/60/sub Grandchild under 60.` },
+    { id: 'e2e-fr-ctx', text: `${C} #_context` },
+    ...CTX_NUMS.map(i => ({ id: `e2e-fr-ctx-${i}`, text: `${C}/${i} Context child ${i}.` })),
+    { id: 'e2e-fr-named', text: `${N} Thirty named children.` },
+    ...NAMED_30.map(name => ({ id: `e2e-fr-named-${name}`, text: `${N}/${name} Notes on ${name}.` })),
+    { id: 'e2e-fr-rep', text: `${R} Mentions #/0 and #/1 inline.` },
+    ...REP_NUMS.map(i => ({ id: `e2e-fr-rep-${i}`, text: `${R}/${i} Repeat ${i}.` })),
+  ]
+  const baseTime = 1765000000000
+  for (let i = 0; i < seedDocs.length; i += 350) {
+    const batch = db.batch()
+    const chunk = seedDocs.slice(i, i + 350)
+    for (let j = 0; j < chunk.length; j++) {
+      seededIds.push(chunk[j].id)
+      const cipher = await encryptWithSecret(JSON.stringify({ text: chunk[j].text, attr: null }), SECRET)
+      batch.set(db.collection('items').doc(chunk[j].id), {
+        user: USER.uid,
+        time: baseTime - (i + j) * 1000,
+        hidden: false,
+        text: null,
+        attr: null,
+        cipher,
+      })
+    }
+    await batch.commit()
+  }
+
+  const consoleErrors: string[] = []
+  const pageErrors: string[] = []
+  const loadFrUser = async (p: Page) => {
+    await p.context().addInitScript(secret => {
+      localStorage.setItem('mindpage_secret', secret)
+      localStorage.setItem('mindpage_kdf', 'off')
+    }, SECRET)
+    await signIn(p, USER)
+    await waitForApp(p)
+    p.on('console', msg => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text())
+    })
+    p.on('pageerror', err => pageErrors.push(err.message))
+  }
+  const boxVal = (p: Page) => p.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement)?.value ?? '')
+  const setQuery = async (p: Page, q: string) => {
+    await p.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
+    await p.locator('#textarea-mindbox').fill(q)
+    await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await expect
+      .poll(() =>
+        p.evaluate(
+          want =>
+            ((document.getElementById('textarea-mindbox') as HTMLTextAreaElement)?.value ?? '').trim() === want &&
+            !(window as any)._mindboxDebounced &&
+            !document.querySelector('#sapper > .loading')?.classList.contains('visible'),
+          q.trim(),
+        ),
+      )
+      .toBe(true)
+  }
+  const inspectFooter = (p: Page, label: string) =>
+    p.evaluate(label => {
+      const item = window._item(label, true)
+      const container = item?.elem?.querySelector('.container') as HTMLElement | null
+      const box = item?.elem?.querySelector('.child-tags') as HTMLElement | null
+      if (!item || !container || !box) return null
+      const allMarks = [...box.querySelectorAll('mark.child-tag')] as HTMLElement[]
+      const visibleMarks = allMarks.filter(m => m.checkVisibility())
+      const buttons = ([...box.querySelectorAll('.child-tag-fold')] as HTMLElement[]).filter(b => b.checkVisibility())
+      const seq = [...box.children]
+        .filter(el => (el as HTMLElement).checkVisibility())
+        .map(el => [
+          el.classList.contains('child-tag-fold') ? 'fold' : 'mark',
+          el.textContent ?? '',
+          el.classList.contains('selected') ? 'sel' : el.classList.contains('secondary-selected') ? 'sec' : '',
+        ])
+      const rowTops: number[] = []
+      for (const el of [...visibleMarks, ...buttons]) {
+        const top = Math.round(el.getBoundingClientRect().top)
+        if (!rowTops.some(t => Math.abs(t - top) <= 4)) rowTops.push(top)
+      }
+      const storedHeight = (window.__items.find((it: any) => it.id == item.id) as { height?: number } | undefined)?.height ?? null
+      return {
+        id: item.id,
+        inline: box.tagName === 'SPAN' && !!box.closest('.content'),
+        totalMarks: allMarks.length,
+        buttons: buttons.map(b => b.textContent ?? ''),
+        visibleTexts: visibleMarks.map(m => m.textContent ?? ''),
+        seq,
+        rowCount: rowTops.length,
+        offsetHeight: container.offsetHeight,
+        storedHeight,
+      }
+    }, label)
+  const scrollItemIntoView = async (p: Page, label: string) => {
+    await p.evaluate(label => {
+      const container = window._item(label, true)!.elem!.querySelector('.container') as HTMLElement
+      const header = document.querySelector('.header') as HTMLElement | null
+      const headerBottom = header ? Math.max(0, Math.ceil(header.getBoundingClientRect().bottom)) : 0
+      const delta = container.getBoundingClientRect().top - (headerBottom + 20)
+      if (Math.abs(delta) > 2) {
+        document.body.scrollTop = Math.max(0, document.body.scrollTop + delta)
+        window.scrollTo(0, Math.max(0, window.scrollY + delta))
+      }
+    }, label)
+    await p.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+  }
+  const tapFirstFold = async (p: Page, id: string, expectedQuery: string, touch: boolean, tag: string) => {
+    await p.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
+    const btn = p.locator(`#item-${id} .child-tags .child-tag-fold`).first()
+    const b = (await btn.boundingBox())!
+    const [cx, cy] = [b.x + b.width / 2, b.y + b.height / 2]
+    expect(await p.evaluate(([x, y]) => !!document.elementFromPoint(x, y)?.classList.contains('child-tag-fold'), [cx, cy] as const), `${tag}: fold chip topmost`).toBe(true)
+    if (touch) await p.touchscreen.tap(cx, cy)
+    else await p.mouse.click(cx, cy)
+    await p.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+    expect(await p.evaluate(itemId => !!document.getElementById(`textarea-${itemId}`), id), `${tag}: tap does not open editor`).toBe(false)
+    expect(await p.evaluate(() => document.activeElement?.id), `${tag}: tap keeps focus in MindBox`).toBe('textarea-mindbox')
+    expect((await boxVal(p)).trim(), `${tag}: tap does not change query`).toBe(expectedQuery)
+  }
+
+  let phoneCtx: Awaited<ReturnType<typeof browser.newContext>> | null = null
+  let refusedDeletes = 0
+  try {
+    // 1. Desktop (1280x900): 148 numbered children fold into 0–99, 100–129, and 130..147
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await loadFrUser(page)
+    await setQuery(page, `${V}/147`)
+    await expect
+      .poll(() => inspectFooter(page, V).then(f => (f ? { buttons: f.buttons, visibleCount: f.visibleTexts.length, first: f.visibleTexts[0], last: f.visibleTexts.at(-1), totalMarks: f.totalMarks } : null)), {
+        message: 'desktop: 148 numbered children fold into 0–99, 100–129, and 130..147',
+      })
+      .toEqual({ buttons: ['0–99', '100–129'], visibleCount: 18, first: '130', last: '147', totalMarks: 148 })
+
+    // 2. Primary and secondary selected children in a folded range stand alone between split ranges
+    await setQuery(page, `${V}/60`)
+    await expect
+      .poll(() => inspectFooter(page, V).then(f => f?.seq.slice(0, 4) ?? null), {
+        message: 'selected child 60 stands alone between 0–59 and 61–99',
+      })
+      .toEqual([['fold', '0–59', ''], ['mark', '60', 'sel'], ['fold', '61–99', ''], ['fold', '100–129', '']])
+
+    await setQuery(page, `${V}/60/sub`)
+    await expect
+      .poll(() => inspectFooter(page, V).then(f => f?.seq.slice(0, 3) ?? null), {
+        message: 'secondary-selected child 60 stands alone between 0–59 and 61–99',
+      })
+      .toEqual([['fold', '0–59', ''], ['mark', '60', 'sec'], ['fold', '61–99', '']])
+
+    // 3. Arrows cross the folded boundary and step through folded neighbors in #_context multi-term queries (inline)
+    await setQuery(page, V)
+    await page.keyboard.press('ArrowDown')
+    await expect.poll(() => boxVal(page)).toBe(`${V}/0 `)
+    await expect
+      .poll(() => inspectFooter(page, V).then(f => f?.seq.slice(0, 2) ?? null), { message: 'ArrowDown reaches folded 0' })
+      .toEqual([['mark', '0', 'sel'], ['fold', '1–99', '']])
+    await setQuery(page, `${V}/130`)
+    await page.keyboard.press('ArrowLeft')
+    await expect.poll(() => boxVal(page)).toBe(`${V}/129 `)
+    await expect
+      .poll(() => inspectFooter(page, V).then(f => f?.seq.slice(1, 3) ?? null), { message: 'ArrowLeft crosses fold boundary to 129' })
+      .toEqual([['fold', '100–128', ''], ['mark', '129', 'sel']])
+
+    // bare label + #_context inline folding (0..15, 20) with multi-term query: Left reaches 3, Right reaches 5
+    await setQuery(page, `${C}/4 extra`)
+    await expect
+      .poll(() => inspectFooter(page, C).then(f => (f ? { inline: f.inline, head: f.seq.slice(0, 3) } : null)), {
+        message: 'bare #_context folds inline around selected child 4',
+      })
+      .toEqual({ inline: true, head: [['fold', '0–3', ''], ['mark', '4', 'sel'], ['fold', '5–9', '']] })
+    await page.keyboard.press('ArrowLeft')
+    await expect.poll(() => boxVal(page), { message: 'Left from #_context multi-term query reaches folded neighbor 3' }).toBe(`${C}/3 `)
+    await setQuery(page, `${C}/4 extra`)
+    await page.keyboard.press('ArrowRight')
+    await expect.poll(() => boxVal(page), { message: 'Right from #_context multi-term query reaches folded neighbor 5' }).toBe(`${C}/5 `)
+
+    // 4. 30 named children and repeated-mark control (0..16, 20 with #/0 and #/1 inline -> 16 non-repeated) stay unfolded
+    await setQuery(page, N)
+    await expect
+      .poll(() => inspectFooter(page, N).then(f => (f ? { buttons: f.buttons, visibleTexts: f.visibleTexts } : null)), {
+        message: '30 named children stay unfolded with exact texts and count',
+      })
+      .toEqual({ buttons: [], visibleTexts: NAMED_30 })
+
+    await setQuery(page, R)
+    await expect
+      .poll(() => inspectFooter(page, R).then(f => (f ? { buttons: f.buttons, visibleTexts: f.visibleTexts } : null)), {
+        message: 'marks hidden as repeated do not count toward the 16-child threshold',
+      })
+      .toEqual({ buttons: [], visibleTexts: [...Array.from({ length: 15 }, (_, i) => String(i + 2)), '20'] })
+
+    // 5. Desktop two-level clicks (0–99 -> tens -> 0..9), then click revealed child 5: box survives and ten stays open
+    await setQuery(page, `${V}/147`)
+    await scrollItemIntoView(page, V)
+    const desktopId = (await inspectFooter(page, V))!.id
+    await tapFirstFold(page, desktopId, `${V}/147`, false, 'desktop hundred')
+    await expect
+      .poll(() => inspectFooter(page, V).then(f => (f ? [f.buttons.length, f.buttons[0], f.buttons.at(-1)] : null)), {
+        message: 'desktop tap on 0–99 opens its ten ranges',
+      })
+      .toEqual([11, '0–9', '100–129'])
+    expect(await page.locator(`#item-${desktopId} .child-tags button.child-tag-fold`).count(), 'fold chips are buttons').toBe(11)
+
+    await tapFirstFold(page, desktopId, `${V}/147`, false, 'desktop ten')
+    await expect
+      .poll(() => inspectFooter(page, V).then(f => (f ? [f.buttons.length, f.buttons[0], f.visibleTexts.slice(0, 10)] : null)), {
+        message: 'desktop tap on 0–9 shows children 0..9',
+      })
+      .toEqual([10, '10–19', Array.from({ length: 10 }, (_, i) => String(i))])
+
+    await page.evaluate(label => {
+      ;(window as any).__frBox = window._item(label, true)!.elem!.querySelector('.child-tags')
+    }, V)
+    const child5 = page.locator(`#item-${desktopId} .child-tags mark.child-tag[title="${V}/5"]`)
+    const c5Box = (await child5.boundingBox())!
+    await page.mouse.click(c5Box.x + c5Box.width / 2, c5Box.y + c5Box.height / 2)
+    await expect.poll(() => boxVal(page).then(v => v.trim())).toBe(`${V}/5`)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(label => {
+            const box = window._item(label, true)?.elem?.querySelector('.child-tags')
+            const sameBox = !!box && box === (window as any).__frBox
+            const firstTen = [...(box?.querySelectorAll('mark.child-tag') ?? [])]
+              .filter(m => (m as HTMLElement).checkVisibility())
+              .slice(0, 10)
+              .map(m => m.textContent ?? '')
+            const sel5 = !!box?.querySelector(`mark.child-tag.selected[title="${label}/5"]`)
+            const firstFold = box?.querySelector('.child-tag-fold')?.textContent ?? null
+            return { sameBox, sel5, firstFold, firstTen }
+          }, V),
+        { message: 'clicking revealed child 5 keeps the same .child-tags box and keeps its ten open' },
+      )
+      .toEqual({ sameBox: true, sel5: true, firstFold: '10–19', firstTen: Array.from({ length: 10 }, (_, i) => String(i)) })
+    await page.evaluate(() => { delete (window as any).__frBox })
+
+    // 6. Phone width (390px, scale 3): <= 2 rows folded, touch tap expands and updates recorded layout height (onResized)
+    phoneCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true })
+    const phone = await phoneCtx.newPage()
+    await loadFrUser(phone)
+    await setQuery(phone, `${V}/147`)
+    await expect
+      .poll(() => inspectFooter(phone, V).then(f => (f ? { buttons: f.buttons, visibleCount: f.visibleTexts.length, rowsOk: f.rowCount <= 2, synced: f.storedHeight === f.offsetHeight } : null)), {
+        message: 'phone: 148 numbered children fit in at most two rows with synced layout height',
+      })
+      .toEqual({ buttons: ['0–99', '100–129'], visibleCount: 18, rowsOk: true, synced: true })
+
+    await scrollItemIntoView(phone, V)
+    const phoneBefore = (await inspectFooter(phone, V))!
+    await tapFirstFold(phone, phoneBefore.id, `${V}/147`, true, 'phone hundred')
+    await expect
+      .poll(
+        () =>
+          inspectFooter(phone, V).then(f =>
+            f
+              ? {
+                  buttonCount: f.buttons.length,
+                  first: f.buttons[0],
+                  grew: f.offsetHeight > phoneBefore.offsetHeight,
+                  heightSynced: f.storedHeight === f.offsetHeight,
+                }
+              : null,
+          ),
+        { message: 'phone tap opens 0–99 and onResized records the grown container.offsetHeight' },
+      )
+      .toEqual({ buttonCount: 11, first: '0–9', grew: true, heightSynced: true })
+    await phoneCtx.close()
+    phoneCtx = null
+
+    // 7. Adding a child while ranges are open (desktop has 0–99 & 0–9 open, child 5 selected) redraws consistently
+    await page.evaluate(text => void window._create(text), `${V}/148 Added session 148.`)
+    await expect
+      .poll(() => page.evaluate(l => window._item(l, true)?.saved_id ?? null, `${V}/148`), { timeout: 30_000 })
+      .toBeTruthy()
+    createdIds.push(await page.evaluate(l => window._item(l, true)?.saved_id as string, `${V}/148`))
+    await expect
+      .poll(() => inspectFooter(page, V).then(f => (f ? { totalMarks: f.totalMarks, buttons: f.buttons, first: f.visibleTexts[0], last: f.visibleTexts.at(-1), visibleCount: f.visibleTexts.length } : null)), {
+        message: 'adding child 148 redraws the footer consistently with 149 marks and child 5 still split out',
+        timeout: 15_000,
+      })
+      .toEqual({ totalMarks: 149, buttons: ['0–4', '6–99', '100–129'], first: '5', last: '148', visibleCount: 20 })
+
+    expect(consoleErrors, 'no console errors').toEqual([])
+    expect(pageErrors, 'no page errors').toEqual([])
+  } finally {
+    if (phoneCtx) await phoneCtx.close().catch(() => {})
+    const allIds = [...seededIds, ...createdIds]
+    for (let i = 0; i < allIds.length; i += 350) {
+      const batch = db.batch()
+      for (const id of allIds.slice(i, i + 350)) batch.delete(db.collection('items').doc(id))
+      try {
+        await batch.commit()
+      } catch {
+        refusedDeletes += allIds.slice(i, i + 350).length
+      }
+    }
+    await db.collection('users').doc(USER.uid).delete().catch(() => {
+      refusedDeletes++
+    })
+  }
+  expect(refusedDeletes, 'all seeded and created items deleted on server').toBe(0)
 })

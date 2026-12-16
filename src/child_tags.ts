@@ -4,13 +4,13 @@
 // without writing them into the item's text. Whether a child is already shown visibly by another mark
 // (written prose or an open agent inert section) is decided on the rendered DOM using `isMarkVisible`.
 // Arrow-key navigation uses `isMarkWalkable` instead: it follows `isMarkVisible` except that marks
-// inside a folded `.inert-block > .vault-result` whose enclosing block itself shows stay eligible so
-// the walk order does not flip when a reply auto-opens on a matching child.
+// inside a folded `.inert-block > .vault-result` whose enclosing block shows, and folded non-repeated
+// drawn child marks (`.child-tag-folded`) inside a visible `.child-tags` box, stay eligible.
 // Placement depends on the item's rendered content alone: an item that shows nothing besides its label
 // mark receives its children inline right after the label; an item with any other visible content
 // receives them in a block of their own below the content.
 
-import { prefixOf } from './lineage.js'
+import { integerSuffix, prefixOf } from './lineage.js'
 
 const ESCAPE_MAP: Record<string, string> = {
   '&': '&amp;',
@@ -35,12 +35,11 @@ export function isMarkVisible(mark: Element): boolean {
 
 // whether a rendered `<mark>` is eligible for arrow-key navigation (`onKeyDown` only). Handles the
 // supported hiding cases above (marks hidden by the owner's own CSS inside a reply, or by
-// `visibility: hidden`, are NOT handled). Differs from `isMarkVisible` in one case: a mark inside a
-// folded `.inert-block > .vault-result` whose enclosing `.inert-block` itself shows stays walkable,
-// because such a reply opens by itself when the walk reaches a child it lists and dropping it while
-// folded would flip the walk's order mid-way. Repeated drawn-tag deduplication
-// (`syncRepeatedChildTags`) stays purely on `isMarkVisible` so a folded reply does not hide drawn
-// children.
+// `visibility: hidden`, are NOT handled). Differs from `isMarkVisible` in two cases: a mark inside a
+// folded `.inert-block > .vault-result` whose enclosing `.inert-block` itself shows (so auto-opening
+// a reply does not flip walk order), and a folded non-repeated drawn mark (`.child-tag-folded`) whose
+// `.child-tags` box shows (so `#_context` multi-term Left/Right still steps to folded neighbors).
+// Repeated drawn-tag deduplication (`syncRepeatedChildTags`) stays purely on `isMarkVisible`.
 // A DANGLING mark is never walkable (the owner's todo of 2026-11-28: "missing `#/child` tag breaks
 // arrow navigation to other existing children"): it is a relative tag that names no item, drawn
 // as written and taking no click (Item.svelte). Down clicks the first walkable child tag of the
@@ -49,6 +48,10 @@ export function isMarkVisible(mark: Element): boolean {
 export function isMarkWalkable(mark: Element): boolean {
   if (mark.classList.contains('dangling')) return false
   if (isMarkVisible(mark)) return true
+  if (mark.classList.contains('child-tag-folded') && !mark.classList.contains('repeated')) {
+    const box = mark.closest('.child-tags')
+    if (box && isMarkVisible(box)) return true
+  }
   const frame = mark.closest('.inert-block > .vault-result')
   return !!frame && !isMarkVisible(frame) && !!frame.parentElement && isMarkVisible(frame.parentElement)
 }
@@ -213,4 +216,116 @@ export function insertInlineChildTags(contentHtml: string, marksHtml: string): s
     return `${before} <span class="child-tags">${marksHtml}</span>${after}`
   }
   return contentHtml
+}
+
+// Fold numbered direct children by hundreds and tens past `RANGE_FOLD_MIN`, keeping the newest
+// `RANGE_OPEN_TENS` blocks of ten open and any selected child standing on its own.
+export const RANGE_FOLD_MIN = 16
+export const RANGE_TEN = 10
+export const RANGE_HUNDRED = 100
+export const RANGE_OPEN_TENS = 2
+
+export type FoldLevel = 'hundred' | 'ten'
+export type FoldItem =
+  | { kind: 'chip'; index: number; num: number }
+  | { kind: 'range'; key: string; level: FoldLevel; first: number; last: number; indices: number[] }
+
+function isRangeOpened(opened: ReadonlySet<string>, level: FoldLevel, first: number, last: number): boolean {
+  if (!opened.size) return false
+  if (opened.has(`${level}:${first}-${last}`)) return true
+  for (const key of opened) {
+    const m = key.startsWith(level + ':') ? /^(\d+)-(\d+)$/.exec(key.slice(level.length + 1)) : null
+    if (m && +m[1] <= first && last <= +m[2]) return true
+  }
+  return false
+}
+
+// Pure folding decision over ascending child numbers, returning chips and `first–last` ranges.
+export function foldChildNumbers(
+  nums: readonly number[],
+  selected: ReadonlySet<number> = new Set(),
+  opened: ReadonlySet<string> = new Set(),
+): FoldItem[] {
+  const out: FoldItem[] = []
+  const pushChips = (a: number, b: number) => {
+    for (let i = a; i < b; i++) out.push({ kind: 'chip', index: i, num: nums[i] })
+  }
+  if (nums.length <= RANGE_FOLD_MIN) return (pushChips(0, nums.length), out)
+  const openFrom = (Math.floor(nums[nums.length - 1] / RANGE_TEN) - (RANGE_OPEN_TENS - 1)) * RANGE_TEN
+  const headEnd = nums.findIndex(n => n >= openFrom)
+  if (headEnd <= 0) return (pushChips(0, nums.length), out)
+
+  const emitGroup = (start: number, end: number, level: FoldLevel) => {
+    const step = level == 'hundred' ? RANGE_HUNDRED : RANGE_TEN
+    for (let i = start; i < end; ) {
+      const bucket = Math.floor(nums[i] / step)
+      let j = i + 1
+      while (j < end && Math.floor(nums[j] / step) == bucket) j++
+      for (let k = i; k < j; ) {
+        if (selected.has(nums[k])) {
+          out.push({ kind: 'chip', index: k, num: nums[k++] })
+          continue
+        }
+        let m = k + 1
+        while (m < j && !selected.has(nums[m])) m++
+        const first = nums[k]
+        const last = nums[m - 1]
+        if (m - k < 2 || first == last) pushChips(k, m)
+        else if (
+          level == 'hundred' &&
+          (Math.floor(first / RANGE_TEN) == Math.floor(last / RANGE_TEN) || isRangeOpened(opened, 'hundred', first, last))
+        )
+          emitGroup(k, m, 'ten')
+        else if (level == 'ten' && isRangeOpened(opened, 'ten', first, last)) pushChips(k, m)
+        else out.push({ kind: 'range', key: `${level}:${first}-${last}`, level, first, last, indices: Array.from({ length: m - k }, (_, d) => k + d) })
+        k = m
+      }
+      i = j
+    }
+  }
+  emitGroup(0, headEnd, 'hundred')
+  pushChips(headEnd, nums.length)
+  return out
+}
+
+const expandedRanges = new WeakMap<Element, Set<string>>()
+
+// Thin DOM pass over `.child-tags` after `syncRepeatedChildTags` and `syncChildHighlights`.
+export function syncFoldedChildTags(root: Element, parentLabel: string, onExpand?: () => void): void {
+  const parent = parentLabel.toLowerCase()
+  root.querySelectorAll('.child-tags').forEach(box => {
+    box.querySelectorAll('.child-tag-fold').forEach(btn => btn.remove())
+    box.querySelectorAll('mark.child-tag.child-tag-folded').forEach(m => m.classList.remove('child-tag-folded'))
+    if (!parent) return
+    const marks: HTMLElement[] = []
+    const nums: number[] = []
+    const selected = new Set<number>()
+    box.querySelectorAll('mark.child-tag:not(.repeated)').forEach(el => {
+      const num = integerSuffix((el.getAttribute('title') ?? '').toLowerCase(), parent)
+      if (num === null) return
+      marks.push(el as HTMLElement)
+      nums.push(num)
+      if (el.classList.contains('selected') || el.classList.contains('secondary-selected')) selected.add(num)
+    })
+    for (const item of foldChildNumbers(nums, selected, expandedRanges.get(box))) {
+      if (item.kind != 'range') continue
+      for (const idx of item.indices) marks[idx].classList.add('child-tag-folded')
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'child-tag-fold'
+      btn.textContent = `${item.first}–${item.last}`
+      btn.title = `Expand ${item.indices.length} items (${item.first}–${item.last})`
+      btn.addEventListener('mousedown', e => { e.stopPropagation(); e.preventDefault() })
+      btn.addEventListener('click', e => {
+        e.stopPropagation()
+        e.preventDefault()
+        let set = expandedRanges.get(box)
+        if (!set) expandedRanges.set(box, (set = new Set()))
+        set.add(item.key)
+        syncFoldedChildTags(root, parentLabel, onExpand)
+        onExpand?.()
+      })
+      marks[item.indices[0]].parentElement?.insertBefore(btn, marks[item.indices[0]])
+    }
+  })
 }

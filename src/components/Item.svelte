@@ -99,7 +99,7 @@
   import Editor from './Editor.svelte'
   import { collectItemErrorSources, logItemErrors } from '../item_errors'
   import { renderInertMarkdown } from '../inert_markdown'
-  import { insertInlineChildTags, isMarkVisible, isNameOnlyContent, renderChildMarks } from '../child_tags'
+  import { insertInlineChildTags, isMarkVisible, isNameOnlyContent, renderChildMarks, syncFoldedChildTags } from '../child_tags'
   import { forgetSelection, inertBlocks, sayExpanded } from '../inert_blocks'
   import { typesetInertMath } from '../inert_math'
   import { itemMarks } from '../item_marks'
@@ -1651,7 +1651,7 @@
   // `visibility: hidden` or owner CSS inside a reply). Runs on the item's update, an inert block's
   // toggle, a capturing native `toggle` inside the item, and the `#template` toggle's resize hook;
   // touches only items that have drawn marks and never re-enters Svelte's afterUpdate
-  function syncRepeatedChildTags() {
+  function syncRepeatedChildTags(fold = true) {
     if (!itemdiv) return
     const drawn = itemdiv.querySelectorAll('mark.child-tag')
     if (!drawn.length) return
@@ -1670,6 +1670,7 @@
     itemdiv.querySelectorAll('.child-tags').forEach(box => {
       box.classList.toggle('empty', visibleCount == 0)
     })
+    if (fold) syncFoldedChildTags(itemdiv, label, () => onResized(id, container, 'child-tags'))
   }
 
   // whether a body `mark.label` is visible within `itemdiv` (leaves shared `isMarkVisible`
@@ -1711,8 +1712,8 @@
     labelMark.classList.toggle('lc-label-suppressed', shown)
   }
 
-  function handleItemToggle() {
-    syncRepeatedChildTags()
+  function handleItemToggle(fold: unknown = true) {
+    syncRepeatedChildTags(fold !== false)
     syncBannerLabel()
   }
 
@@ -1739,6 +1740,7 @@
       mark.classList.toggle('selected', selected)
       mark.classList.toggle('secondary-selected', secondary)
     })
+    syncFoldedChildTags(itemdiv, label, () => onResized(id, container, 'child-tags'))
   }
 
   function cacheElems() {
@@ -2272,9 +2274,10 @@
       // child-only changes stay out of the full pass (which wraps link onclick handlers and sets up
       // DOM elements): only re-check repeated marks when selection flipped or inert frames populated,
       // and only toggle drawn highlight classes when childHighlightKey changed
-      if (turned || framesPopulated) syncRepeatedChildTags()
+      const highlightChanged = childHighlightKey != (itemdiv.firstElementChild.getAttribute('_childHighlight') ?? '')
+      if (turned || framesPopulated) syncRepeatedChildTags(!highlightChanged)
       syncBannerLabel()
-      if (childHighlightKey != (itemdiv.firstElementChild.getAttribute('_childHighlight') ?? '')) {
+      if (highlightChanged) {
         itemdiv.firstElementChild.setAttribute('_childHighlight', childHighlightKey)
         syncChildHighlights()
       }
@@ -2300,7 +2303,7 @@
       mark.classList.toggle('selected', selected)
       mark.classList.toggle('secondary-selected', secondary_selected)
     })
-    handleItemToggle()
+    handleItemToggle(false)
     syncChildHighlights()
 
     // highlight matching terms in item text
@@ -2395,7 +2398,8 @@
                 classList?.contains('dot') ||
                 classList?.contains('math') ||
                 classList?.contains('math-display') ||
-                classList?.contains('macro')
+                classList?.contains('macro') ||
+                classList?.contains('child-tag-fold')
                 ? // || classList?.contains("deps-and-dependents")
                   NodeFilter.FILTER_REJECT
                 : NodeFilter.FILTER_ACCEPT
@@ -4039,9 +4043,34 @@
     opacity: 0.5;
   }
   .item > :global(:is(.content, .child-tags) mark.child-tag.repeated),
+  .item > :global(:is(.content, .child-tags) mark.child-tag.child-tag-folded),
   .item > :global(:is(.content, .child-tags) .child-tags.empty),
   .item > :global(.child-tags.empty) {
     display: none;
+  }
+  .item > :global(:is(.content, .child-tags) button.child-tag-fold) {
+    appearance: none;
+    font: inherit;
+    font-size: 85%;
+    line-height: normal;
+    font-weight: 600;
+    color: #ccc;
+    background: #2a2a2a;
+    border: 1px solid #666;
+    border-radius: 4px;
+    padding: 0 5px;
+    margin: 0;
+    cursor: pointer;
+    opacity: 0.85;
+  }
+  .item > :global(:is(.content, .child-tags) button.child-tag-fold:hover) {
+    color: #eee;
+    background: #383838;
+    border-color: #888;
+  }
+  .item > :global(:is(.content, .child-tags) button.child-tag-fold:focus-visible) {
+    outline: 1px solid #79e;
+    outline-offset: 1px;
   }
   /* drawn child tags on a line of their own below an item with content other than its label, at
      the right */
