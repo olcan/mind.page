@@ -2525,7 +2525,7 @@
             }
           }
         }
-        node.nodeValue = text
+        if (node.nodeValue !== text) node.nodeValue = text
       }
     }
     // if (aboveFold) highlightClosure();

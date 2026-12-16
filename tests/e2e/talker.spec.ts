@@ -5748,6 +5748,656 @@ test.describe('voice reading UI (hint, scroll, pulse)', () => {
       await resetReadingRow()
     }
   })
+
+  test('voice reading keeps all three bullet shapes lit when a delayed search pass with no match runs after redraw rebind', async () => {
+    const page = sharedPage
+    const mp3Long = makeSilentVoiceMp3(960) // ~25.1 s
+    const bullets = [
+      '- Opening overview bullet introducing the three passage shapes checked across a delayed search pass.',
+      '- **Bold lead-in:** This long plain paragraph mentions "first quoted phrase", "second quoted phrase", "third quoted phrase", \'fourth quoted phrase\', and \u201cfifth quoted phrase\u201d while wrapping across several lines at phone width so every line from the bold lead-in through the last word of this bullet stays bright.',
+      '- Extra spacing bullet between the lead-in paragraph and the nested question group below.',
+      [
+        '- **Does every nested bullet stay lit under a bold question?**',
+        '    - First nested bullet under the bold question checking inline continuity across nested list items.',
+        '    - Second nested bullet under the bold question checking sibling list items stay outside all dim ranges.',
+        '    - Third nested bullet under the bold question ending the nested group cleanly at its closing words.',
+      ].join('\n'),
+      '- Plain final bullet at the very end of the item, written across several wrapped lines on a phone screen with no bold markup and no trailing text after it, verifying that the final bullet stays completely outside every dim range.',
+    ]
+    const inertBlock = encodeInert(bullets.join('\n'))
+    const cues = [
+      {
+        liIdx: 0,
+        minNodes: 1,
+        quote: 'Opening overview bullet ... delayed search pass.',
+        hint: 'Lit: "Opening overview bullet ... search pass."',
+        spoken: 'Opening overview bullet stays current while redraw and search pass run.',
+        startSec: 0.0,
+        endSec: 12.0,
+      },
+      {
+        liIdx: 1,
+        minNodes: 2,
+        quote: 'Bold lead-in: This long ... bullet stays bright.',
+        hint: 'Lit: "Bold lead-in: This ... stays bright."',
+        spoken: 'Lead-in paragraph with quoted phrases second.',
+        startSec: 12.0,
+        endSec: 16.0,
+      },
+      {
+        liIdx: 3,
+        minNodes: 4,
+        quote: 'Does every nested bullet ... at its closing words.',
+        hint: 'Lit: "Does every nested ... closing words."',
+        spoken: 'Bold question with three nested bullets third.',
+        startSec: 16.0,
+        endSec: 20.0,
+      },
+      {
+        liIdx: 4,
+        minNodes: 1,
+        quote: 'Plain final bullet ... every dim range.',
+        hint: 'Lit: "Plain final bullet ... dim range."',
+        spoken: 'Plain final bullet at the very end stays lit last.',
+        startSec: 20.0,
+        endSec: 25.0,
+      },
+    ]
+
+    await page.route('https://generativelanguage.googleapis.com/v1beta/models/*', async route => {
+      const script = cues.flatMap(c => [`SHOW: ${c.quote}`, c.spoken]).join('\n')
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ text: script }] } }],
+        }),
+      })
+    })
+    await page.route('https://api.x.ai/v1/tts', async route => {
+      const body = JSON.parse(route.request().postData() || '{}') as { text?: string }
+      const fullSpoken = String(body.text ?? '')
+      const graph_chars = Array.from(fullSpoken)
+      const graph_times: Array<[number, number]> = []
+      for (let ci = 0; ci < cues.length; ci++) {
+        const seg = (ci > 0 ? ' ' : '') + cues[ci].spoken
+        const len = Array.from(seg).length
+        const span = cues[ci].endSec - cues[ci].startSec
+        const step = len ? span / len : 0
+        for (let j = 0; j < len; j++) {
+          graph_times.push([
+            Math.round((cues[ci].startSec + j * step) * 1000) / 1000,
+            Math.round((cues[ci].startSec + (j + 1) * step) * 1000) / 1000,
+          ])
+        }
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          audio: mp3Long,
+          duration: 25.0,
+          audio_timestamps: { graph_chars, graph_times },
+        }),
+      })
+    })
+
+    const inspectPartition = (itemId: string, liIdx: number) =>
+      page.evaluate(
+        ({ id, idx }) => {
+          const md = document.querySelector(`.column:not(.hidden) #item-${id} .vault-result > .inert-markdown`) as HTMLElement | null
+          const status = document.querySelector('.talker-panel .talker-status')?.textContent ?? ''
+          if (!md) return { ok: false, reason: 'missing md', status }
+          const topLis = Array.from(md.querySelectorAll(':scope > ul > li'))
+          const targetLi = topLis[idx] ?? null
+          if (!targetLi) return { ok: false, reason: `missing li[${idx}]`, status }
+          const hlMap = (CSS as unknown as { highlights?: Map<string, Set<Range>> }).highlights
+          const hl = hlMap?.get('talker-voice-dim')
+          const dimRanges = hl ? Array.from(hl) : []
+
+          const walker = document.createTreeWalker(md, NodeFilter.SHOW_TEXT)
+          const passageNodes: Text[] = []
+          const otherNodes: Text[] = []
+          let node: Node | null = walker.nextNode()
+          while (node) {
+            const txt = node as Text
+            if (/\S/.test(txt.nodeValue ?? '')) {
+              if (targetLi.contains(txt)) passageNodes.push(txt)
+              else otherNodes.push(txt)
+            }
+            node = walker.nextNode()
+          }
+
+          const rangesOverlap = (a: Range, b: Range) =>
+            a.compareBoundaryPoints(Range.START_TO_END, b) > 0 &&
+            b.compareBoundaryPoints(Range.START_TO_END, a) > 0
+          const rangeContains = (outer: Range, inner: Range) =>
+            outer.compareBoundaryPoints(Range.START_TO_START, inner) <= 0 &&
+            outer.compareBoundaryPoints(Range.END_TO_END, inner) >= 0
+
+          const passageOverlappingDim: Array<{ text: string; len: number }> = []
+          for (const tn of passageNodes) {
+            const full = document.createRange()
+            full.setStart(tn, 0)
+            full.setEnd(tn, (tn.nodeValue ?? '').length)
+            if (dimRanges.some(dr => rangesOverlap(full, dr))) {
+              passageOverlappingDim.push({ text: (tn.nodeValue ?? '').slice(0, 60), len: (tn.nodeValue ?? '').length })
+            }
+          }
+
+          const otherMissingDim: string[] = []
+          for (const tn of otherNodes) {
+            const val = tn.nodeValue ?? ''
+            let s = 0
+            while (s < val.length && /\s/.test(val[s])) s++
+            let e = val.length
+            while (e > s && /\s/.test(val[e - 1])) e--
+            const content = document.createRange()
+            content.setStart(tn, s)
+            content.setEnd(tn, e)
+            if (!dimRanges.some(dr => rangeContains(dr, content))) {
+              otherMissingDim.push(val.slice(s, e).slice(0, 60))
+            }
+          }
+
+          return {
+            ok: true,
+            status,
+            hasHl: !!hl,
+            dimAttr: md.getAttribute('data-talker-voice-dim'),
+            voiceActive: md.classList.contains('voice-active'),
+            dimRangeCount: dimRanges.length,
+            passageNodeCount: passageNodes.length,
+            otherNodeCount: otherNodes.length,
+            passageOverlappingDim,
+            otherMissingDim,
+            highlightSpans: md.querySelectorAll('span.highlight').length,
+          }
+        },
+        { id: itemId, idx: liIdx }
+      )
+
+    try {
+      const searchId = await createAndSelectVoiceItem(
+        page,
+        '#vr_search_pass',
+        `#vr_search_pass #todo\n\nSearchPassTopProse initial line.\n\n${inertBlock}`
+      )
+      const panel = page.locator('.talker-panel')
+      const phase = panel.locator('.talker-phase')
+      const statusEl = panel.locator('.talker-status')
+      const playBtn = panel.getByRole('button', { name: 'Play', exact: true })
+      const pauseBtn = panel.getByRole('button', { name: 'Pause', exact: true })
+      const resumeBtn = panel.getByRole('button', { name: 'Resume', exact: true })
+      const nextBtn = panel.getByRole('button', { name: 'Next', exact: true })
+      const stopBtn = panel.getByRole('button', { name: 'Stop', exact: true })
+
+      await tapElement(page, page.locator('[data-key-buttons="pill"]'))
+      await expect(panel).toBeVisible()
+      await tapElement(page, playBtn)
+      await expect(phase).toHaveText('Reading')
+      await expect(statusEl).toHaveText(cues[0].hint, { timeout: 10_000 })
+
+      const beforeRedraw = await inspectPartition(searchId, cues[0].liIdx)
+      expect(beforeRedraw.hasHl).toBe(true)
+      expect(beforeRedraw.passageOverlappingDim).toEqual([])
+      expect(beforeRedraw.otherMissingDim).toEqual([])
+
+      // Hold Item.svelte's delayed search-highlight callback across the redraw so #talker rebinds first
+      const snap = await page.evaluate(itemId => {
+        const md = document.querySelector(`.column:not(.hidden) #item-${itemId} .vault-result > .inert-markdown`)
+        const w = window as unknown as {
+          __oldSearchMd?: Element | null
+          __origSetTimeout?: typeof window.setTimeout
+          __heldSearchCbs?: Array<() => void>
+        }
+        w.__oldSearchMd = md
+        w.__heldSearchCbs = []
+        const orig = window.setTimeout.bind(window)
+        w.__origSetTimeout = orig
+        window.setTimeout = ((fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+          if (typeof fn === 'function') {
+            const srcStr = Function.prototype.toString.call(fn)
+            if (srcStr.includes('_highlight_counts') && srcStr.includes('createTreeWalker')) {
+              w.__heldSearchCbs!.push(() => fn(...args))
+              return 0
+            }
+          }
+          return orig(fn, delay, ...args)
+        }) as typeof window.setTimeout
+        const it = window._item('#vr_search_pass', true)
+        const raw = it ? (window as unknown as { __item: (id: string) => { time: number } }).__item(it.id) : null
+        return it && raw ? { savedId: it.saved_id!, time: raw.time } : null
+      }, searchId)
+      expect(snap).not.toBeNull()
+
+      const sharedSecret = secretFor(sharedUser, PHRASE)
+      await writeEncryptedItem(
+        snap!.savedId,
+        snap!.time + 1000,
+        `#vr_search_pass #todo\n\nSearchPassTopProse redrawn mid-reading.\n\n${inertBlock}`,
+        sharedUser,
+        sharedSecret
+      )
+
+      // Wait for redraw + #talker rebind while the search callback is still held
+      await expect
+        .poll(
+          () =>
+            page.evaluate(itemId => {
+              const w = window as unknown as { __oldSearchMd?: Element | null; __heldSearchCbs?: Array<() => void> }
+              const oldMd = w.__oldSearchMd ?? null
+              const curMd = document.querySelector(`.column:not(.hidden) #item-${itemId} .vault-result > .inert-markdown`)
+              return {
+                oldDetached: !!oldMd && !oldMd.isConnected,
+                oldDimCleared: !!oldMd && !oldMd.hasAttribute('data-talker-voice-dim'),
+                rebound:
+                  !!curMd &&
+                  curMd !== oldMd &&
+                  curMd.isConnected &&
+                  curMd.getAttribute('data-talker-voice-dim') === 'hard' &&
+                  curMd.classList.contains('voice-active'),
+                heldCount: w.__heldSearchCbs?.length ?? 0,
+              }
+            }, searchId),
+          { timeout: 10_000 }
+        )
+        .toMatchObject({ oldDetached: true, oldDimCleared: true, rebound: true })
+
+      const heldBeforeRelease = await page.evaluate(
+        () => (window as unknown as { __heldSearchCbs?: Array<() => void> }).__heldSearchCbs?.length ?? 0
+      )
+      expect(heldBeforeRelease, 'search pass callback held until voice rebound').toBeGreaterThanOrEqual(1)
+
+      // Release held search callback(s) and confirm Item.svelte's TreeWalker actually walked the item
+      const releaseStats = await page.evaluate(() => {
+        const w = window as unknown as {
+          __origSetTimeout?: typeof window.setTimeout
+          __heldSearchCbs?: Array<() => void>
+        }
+        if (w.__origSetTimeout) {
+          window.setTimeout = w.__origSetTimeout
+          w.__origSetTimeout = undefined
+        }
+        const cbs = (w.__heldSearchCbs ?? []).splice(0)
+        const origWalker = document.createTreeWalker.bind(document)
+        let walkerCalls = 0
+        document.createTreeWalker = ((...args: Parameters<Document['createTreeWalker']>) => {
+          walkerCalls++
+          return origWalker(...args)
+        }) as Document['createTreeWalker']
+        try {
+          for (const cb of cbs) cb()
+        } finally {
+          document.createTreeWalker = origWalker
+        }
+        return { ranCbs: cbs.length, walkerCalls }
+      })
+      expect(releaseStats.ranCbs).toBeGreaterThanOrEqual(1)
+      expect(releaseStats.walkerCalls, 'released search pass actually walked DOM').toBeGreaterThanOrEqual(1)
+
+      // Pause so Next transitions across cues 1, 2, 3 have zero clock race, and collect all three snapshots
+      await tapElement(page, pauseBtn)
+      await expect(resumeBtn).toBeVisible()
+
+      const snapshots: Record<string, Awaited<ReturnType<typeof inspectPartition>>> = {}
+      for (const cueIdx of [1, 2, 3]) {
+        await tapElement(page, nextBtn)
+        await page.waitForTimeout(80)
+        snapshots[`cue${cueIdx}`] = await inspectPartition(searchId, cues[cueIdx].liIdx)
+      }
+
+      for (const cueIdx of [1, 2, 3]) {
+        const s = snapshots[`cue${cueIdx}`]
+        expect(s.ok, `cue ${cueIdx} frame present (all=${JSON.stringify(snapshots)})`).toBe(true)
+        expect(s.status, `cue ${cueIdx} panel hint (all=${JSON.stringify(snapshots)})`).toBe(cues[cueIdx].hint)
+        expect(s.highlightSpans, `cue ${cueIdx} has zero search match spans inside inert frame`).toBe(0)
+        expect(s.hasHl, `cue ${cueIdx} talker-voice-dim set (all=${JSON.stringify(snapshots)})`).toBe(true)
+        expect(s.dimAttr, `cue ${cueIdx} data-talker-voice-dim=hard (all=${JSON.stringify(snapshots)})`).toBe('hard')
+        expect(s.passageOverlappingDim, `cue ${cueIdx} zero passage text nodes overlapped by dim ranges (all=${JSON.stringify(snapshots)})`).toEqual([])
+        expect(s.otherMissingDim, `cue ${cueIdx} every other text node inside a dim range (all=${JSON.stringify(snapshots)})`).toEqual([])
+        if (cueIdx === 3) {
+          expect(s.dimRangeCount, `cue 3 plain last bullet leaves 1 dim range before it`).toBe(1)
+        }
+      }
+
+      await tapElement(page, stopBtn)
+      await expect(phase).toHaveText('Voice')
+      expect(sharedErrors).toEqual([])
+    } finally {
+      await page.evaluate(() => {
+        const w = window as unknown as { __origSetTimeout?: typeof window.setTimeout }
+        if (w.__origSetTimeout) {
+          window.setTimeout = w.__origSetTimeout
+          w.__origSetTimeout = undefined
+        }
+      })
+      await resetReadingRow()
+    }
+  })
+
+  test('voice reading keeps all three bullet shapes lit when a delayed search pass splits text nodes with real matches after redraw rebind', async () => {
+    const page = sharedPage
+    const mp3Long = makeSilentVoiceMp3(960) // ~25.1 s
+    const bullets = [
+      '- Opening overview bullet introducing the three passage shapes checked across a real search match.',
+      '- **Bold lead-in:** This long plain paragraph mentions "first quoted phrase", "second quoted phrase", "third quoted phrase", \'fourth quoted phrase\', and \u201cfifth quoted phrase\u201d while wrapping across several lines at phone width so every line from the bold lead-in through the last word of this bullet stays bright.',
+      '- Extra spacing bullet between the lead-in paragraph and the nested question group below.',
+      [
+        '- **Does every nested bullet stay lit under a bold question?**',
+        '    - First nested bullet under the bold question checking inline continuity across nested list items.',
+        '    - Second nested bullet under the bold question checking sibling list items stay outside all dim ranges.',
+        '    - Third nested bullet under the bold question ending the nested group cleanly at its closing words.',
+      ].join('\n'),
+      '- Plain final bullet at the very end of the item, written across several wrapped lines on a phone screen with no bold markup and no trailing text after it, verifying that the final bullet stays completely outside every dim range.',
+    ]
+    const inertBlock = encodeInert(bullets.join('\n'))
+    const cues = [
+      {
+        liIdx: 0,
+        quote: 'Opening overview bullet ... real search match.',
+        hint: 'Lit: "Opening overview bullet ... search match."',
+        spoken: 'Opening overview bullet stays current while redraw and matching search pass run.',
+        startSec: 0.0,
+        endSec: 12.0,
+      },
+      {
+        liIdx: 1,
+        quote: 'Bold lead-in: This long ... bullet stays bright.',
+        hint: 'Lit: "Bold lead-in: This ... stays bright."',
+        spoken: 'Lead-in paragraph with quoted phrases second.',
+        startSec: 12.0,
+        endSec: 16.0,
+      },
+      {
+        liIdx: 3,
+        quote: 'Does every nested bullet ... at its closing words.',
+        hint: 'Lit: "Does every nested ... closing words."',
+        spoken: 'Bold question with three nested bullets third.',
+        startSec: 16.0,
+        endSec: 20.0,
+      },
+      {
+        liIdx: 4,
+        quote: 'Plain final bullet ... every dim range.',
+        hint: 'Lit: "Plain final bullet ... dim range."',
+        spoken: 'Plain final bullet at the very end stays lit last.',
+        startSec: 20.0,
+        endSec: 25.0,
+      },
+    ]
+
+    await page.route('https://generativelanguage.googleapis.com/v1beta/models/*', async route => {
+      const script = cues.flatMap(c => [`SHOW: ${c.quote}`, c.spoken]).join('\n')
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ text: script }] } }],
+        }),
+      })
+    })
+    await page.route('https://api.x.ai/v1/tts', async route => {
+      const body = JSON.parse(route.request().postData() || '{}') as { text?: string }
+      const fullSpoken = String(body.text ?? '')
+      const graph_chars = Array.from(fullSpoken)
+      const graph_times: Array<[number, number]> = []
+      for (let ci = 0; ci < cues.length; ci++) {
+        const seg = (ci > 0 ? ' ' : '') + cues[ci].spoken
+        const len = Array.from(seg).length
+        const span = cues[ci].endSec - cues[ci].startSec
+        const step = len ? span / len : 0
+        for (let j = 0; j < len; j++) {
+          graph_times.push([
+            Math.round((cues[ci].startSec + j * step) * 1000) / 1000,
+            Math.round((cues[ci].startSec + (j + 1) * step) * 1000) / 1000,
+          ])
+        }
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          audio: mp3Long,
+          duration: 25.0,
+          audio_timestamps: { graph_chars, graph_times },
+        }),
+      })
+    })
+
+    const inspectPartition = (itemId: string, liIdx: number) =>
+      page.evaluate(
+        ({ id, idx }) => {
+          const md = document.querySelector(`.column:not(.hidden) #item-${id} .vault-result > .inert-markdown`) as HTMLElement | null
+          const status = document.querySelector('.talker-panel .talker-status')?.textContent ?? ''
+          if (!md) return { ok: false, reason: 'missing md', status }
+          const topLis = Array.from(md.querySelectorAll(':scope > ul > li'))
+          const targetLi = topLis[idx] ?? null
+          if (!targetLi) return { ok: false, reason: `missing li[${idx}]`, status }
+          const hlMap = (CSS as unknown as { highlights?: Map<string, Set<Range>> }).highlights
+          const hl = hlMap?.get('talker-voice-dim')
+          const dimRanges = hl ? Array.from(hl) : []
+
+          const walker = document.createTreeWalker(md, NodeFilter.SHOW_TEXT)
+          const passageNodes: Text[] = []
+          const otherNodes: Text[] = []
+          let node: Node | null = walker.nextNode()
+          while (node) {
+            const txt = node as Text
+            if (/\S/.test(txt.nodeValue ?? '')) {
+              if (targetLi.contains(txt)) passageNodes.push(txt)
+              else otherNodes.push(txt)
+            }
+            node = walker.nextNode()
+          }
+
+          const rangesOverlap = (a: Range, b: Range) =>
+            a.compareBoundaryPoints(Range.START_TO_END, b) > 0 &&
+            b.compareBoundaryPoints(Range.START_TO_END, a) > 0
+          const rangeContains = (outer: Range, inner: Range) =>
+            outer.compareBoundaryPoints(Range.START_TO_START, inner) <= 0 &&
+            outer.compareBoundaryPoints(Range.END_TO_END, inner) >= 0
+
+          const passageOverlappingDim: Array<{ text: string; len: number }> = []
+          for (const tn of passageNodes) {
+            const full = document.createRange()
+            full.setStart(tn, 0)
+            full.setEnd(tn, (tn.nodeValue ?? '').length)
+            if (dimRanges.some(dr => rangesOverlap(full, dr))) {
+              passageOverlappingDim.push({ text: (tn.nodeValue ?? '').slice(0, 60), len: (tn.nodeValue ?? '').length })
+            }
+          }
+
+          const otherMissingDim: string[] = []
+          for (const tn of otherNodes) {
+            const val = tn.nodeValue ?? ''
+            let s = 0
+            while (s < val.length && /\s/.test(val[s])) s++
+            let e = val.length
+            while (e > s && /\s/.test(val[e - 1])) e--
+            const content = document.createRange()
+            content.setStart(tn, s)
+            content.setEnd(tn, e)
+            if (!dimRanges.some(dr => rangeContains(dr, content))) {
+              otherMissingDim.push(val.slice(s, e).slice(0, 60))
+            }
+          }
+
+          return {
+            ok: true,
+            status,
+            hasHl: !!hl,
+            dimAttr: md.getAttribute('data-talker-voice-dim'),
+            voiceActive: md.classList.contains('voice-active'),
+            dimRangeCount: dimRanges.length,
+            passageNodeCount: passageNodes.length,
+            otherNodeCount: otherNodes.length,
+            passageOverlappingDim,
+            otherMissingDim,
+            highlightSpans: md.querySelectorAll('span.highlight').length,
+          }
+        },
+        { id: itemId, idx: liIdx }
+      )
+
+    try {
+      const matchId = await createAndSelectVoiceItem(
+        page,
+        '#vr_search_match',
+        `#vr_search_match #todo\n\nSearchMatchTopProse initial line.\n\n${inertBlock}`
+      )
+      await page.evaluate(() => {
+        ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('#vr_search_match quoted nested final')
+      })
+      await expect
+        .poll(() =>
+          page.evaluate(id => {
+            const md = document.querySelector(`.column:not(.hidden) #item-${id} .vault-result > .inert-markdown`)
+            const fn = (window as unknown as { _voice_ready?: () => boolean })._voice_ready
+            return { ready: typeof fn == 'function' && fn(), spans: md?.querySelectorAll('span.highlight').length ?? 0 }
+          }, matchId)
+        )
+        .toMatchObject({ ready: true })
+      await expect
+        .poll(() =>
+          page.evaluate(id => {
+            const md = document.querySelector(`.column:not(.hidden) #item-${id} .vault-result > .inert-markdown`)
+            return md?.querySelectorAll('span.highlight').length ?? 0
+          }, matchId)
+        )
+        .toBeGreaterThanOrEqual(8)
+
+      const panel = page.locator('.talker-panel')
+      const phase = panel.locator('.talker-phase')
+      const statusEl = panel.locator('.talker-status')
+      const playBtn = panel.getByRole('button', { name: 'Play', exact: true })
+      const pauseBtn = panel.getByRole('button', { name: 'Pause', exact: true })
+      const resumeBtn = panel.getByRole('button', { name: 'Resume', exact: true })
+      const nextBtn = panel.getByRole('button', { name: 'Next', exact: true })
+      const stopBtn = panel.getByRole('button', { name: 'Stop', exact: true })
+
+      await tapElement(page, page.locator('[data-key-buttons="pill"]'))
+      await expect(panel).toBeVisible()
+      await tapElement(page, playBtn)
+      await expect(phase).toHaveText('Reading')
+      await expect(statusEl).toHaveText(cues[0].hint, { timeout: 10_000 })
+
+      const snap = await page.evaluate(itemId => {
+        const md = document.querySelector(`.column:not(.hidden) #item-${itemId} .vault-result > .inert-markdown`)
+        const w = window as unknown as {
+          __oldMatchMd?: Element | null
+          __origSetTimeout?: typeof window.setTimeout
+          __heldMatchCbs?: Array<() => void>
+        }
+        w.__oldMatchMd = md
+        w.__heldMatchCbs = []
+        const orig = window.setTimeout.bind(window)
+        w.__origSetTimeout = orig
+        window.setTimeout = ((fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+          if (typeof fn === 'function') {
+            const srcStr = Function.prototype.toString.call(fn)
+            if (srcStr.includes('_highlight_counts') && srcStr.includes('createTreeWalker')) {
+              w.__heldMatchCbs!.push(() => fn(...args))
+              return 0
+            }
+          }
+          return orig(fn, delay, ...args)
+        }) as typeof window.setTimeout
+        const it = window._item('#vr_search_match', true)
+        const raw = it ? (window as unknown as { __item: (id: string) => { time: number } }).__item(it.id) : null
+        return it && raw ? { savedId: it.saved_id!, time: raw.time } : null
+      }, matchId)
+      expect(snap).not.toBeNull()
+
+      const sharedSecret = secretFor(sharedUser, PHRASE)
+      await writeEncryptedItem(
+        snap!.savedId,
+        snap!.time + 1000,
+        `#vr_search_match #todo\n\nSearchMatchTopProse redrawn mid-reading.\n\n${inertBlock}`,
+        sharedUser,
+        sharedSecret
+      )
+
+      await expect
+        .poll(
+          () =>
+            page.evaluate(itemId => {
+              const w = window as unknown as { __oldMatchMd?: Element | null; __heldMatchCbs?: Array<() => void> }
+              const oldMd = w.__oldMatchMd ?? null
+              const curMd = document.querySelector(`.column:not(.hidden) #item-${itemId} .vault-result > .inert-markdown`)
+              return {
+                oldDetached: !!oldMd && !oldMd.isConnected,
+                rebound:
+                  !!curMd &&
+                  curMd !== oldMd &&
+                  curMd.isConnected &&
+                  curMd.getAttribute('data-talker-voice-dim') === 'hard' &&
+                  curMd.classList.contains('voice-active'),
+                spansBeforeRelease: curMd?.querySelectorAll('span.highlight').length ?? -1,
+                heldCount: w.__heldMatchCbs?.length ?? 0,
+              }
+            }, matchId),
+          { timeout: 10_000 }
+        )
+        .toMatchObject({ oldDetached: true, rebound: true, spansBeforeRelease: 0 })
+
+      // Release held search pass: splits text nodes with real matches inside all three shapes
+      const afterRelease = await page.evaluate(itemId => {
+        const w = window as unknown as {
+          __origSetTimeout?: typeof window.setTimeout
+          __heldMatchCbs?: Array<() => void>
+        }
+        if (w.__origSetTimeout) {
+          window.setTimeout = w.__origSetTimeout
+          w.__origSetTimeout = undefined
+        }
+        const cbs = (w.__heldMatchCbs ?? []).splice(0)
+        for (const cb of cbs) cb()
+        const md = document.querySelector(`.column:not(.hidden) #item-${itemId} .vault-result > .inert-markdown`)
+        return { ranCbs: cbs.length, spansAfterRelease: md?.querySelectorAll('span.highlight').length ?? 0 }
+      }, matchId)
+      expect(afterRelease.ranCbs).toBeGreaterThanOrEqual(1)
+      expect(afterRelease.spansAfterRelease, 'real search matches split text nodes into span.highlight').toBeGreaterThanOrEqual(8)
+
+      await tapElement(page, pauseBtn)
+      await expect(resumeBtn).toBeVisible()
+
+      const snapshots: Record<string, Awaited<ReturnType<typeof inspectPartition>>> = {}
+      snapshots.cue0AfterSplit = await inspectPartition(matchId, cues[0].liIdx)
+      for (const cueIdx of [1, 2, 3]) {
+        await tapElement(page, nextBtn)
+        await page.waitForTimeout(80)
+        snapshots[`cue${cueIdx}`] = await inspectPartition(matchId, cues[cueIdx].liIdx)
+      }
+
+      for (const cueIdx of [1, 2, 3]) {
+        const s = snapshots[`cue${cueIdx}`]
+        expect(s.ok, `match cue ${cueIdx} frame present (all=${JSON.stringify(snapshots)})`).toBe(true)
+        expect(s.status, `match cue ${cueIdx} panel hint (all=${JSON.stringify(snapshots)})`).toBe(cues[cueIdx].hint)
+        expect(s.highlightSpans, `match cue ${cueIdx} preserves real search highlight spans`).toBeGreaterThanOrEqual(8)
+        expect(s.hasHl, `match cue ${cueIdx} talker-voice-dim set (all=${JSON.stringify(snapshots)})`).toBe(true)
+        expect(s.dimAttr, `match cue ${cueIdx} data-talker-voice-dim=hard (all=${JSON.stringify(snapshots)})`).toBe('hard')
+        expect(s.passageOverlappingDim, `match cue ${cueIdx} zero passage text nodes overlapped by dim ranges (all=${JSON.stringify(snapshots)})`).toEqual([])
+        expect(s.otherMissingDim, `match cue ${cueIdx} every other text node inside a dim range (all=${JSON.stringify(snapshots)})`).toEqual([])
+        if (cueIdx === 3) {
+          expect(s.dimRangeCount, `match cue 3 plain last bullet leaves 1 dim range before it`).toBe(1)
+        }
+      }
+
+      await tapElement(page, stopBtn)
+      await expect(phase).toHaveText('Voice')
+      expect(sharedErrors).toEqual([])
+    } finally {
+      await page.evaluate(() => {
+        const w = window as unknown as { __origSetTimeout?: typeof window.setTimeout }
+        if (w.__origSetTimeout) {
+          window.setTimeout = w.__origSetTimeout
+          w.__origSetTimeout = undefined
+        }
+      })
+      await resetReadingRow()
+    }
+  })
 })
 
 test('open idle voice panel follows selected todo in list, cancels mid-press retarget, shows unnamed item, and stays put when busy/kept', async ({
