@@ -30,6 +30,8 @@ import {
   wakeNudgeTabLockCounts,
   type WakeNudgeAloneState,
   type WakeNudgeFacts,
+  type WakeNudgeDryResult,
+  type WakeNudgeLateResult,
   type WakeNudgeMeasure,
   type WakeNudgeRestartFacts,
   type WakeHistoryEntry,
@@ -744,9 +746,11 @@ test('wake nudge runner: server op starting or read fulfilling while alone() is 
 test('wake nudge runner: unavailable fast path (when restartOn) asks alone() and logs follow-up timeout or drops follow-up on cancel', async () => {
   const clock = fakeClock()
   const records: WakeNudgeFacts[] = []
+  const measures: WakeNudgeMeasure[] = []
   let history: WakeHistoryEntry[] = []
   const restarts: number[] = []
   const logs: string[] = []
+  let publishes = 0
   let aloneCalls = 0
   const aloneDef = deferred<WakeNudgeAloneState>()
   const readDef = deferred<void>()
@@ -764,8 +768,10 @@ test('wake nudge runner: unavailable fast path (when restartOn) asks alone() and
       records.push(f)
       history = appendWakeHistory(history, f, undefined, tr)
     },
+    onMeasure: m => measures.push(m),
     onRestart: t => restarts.push(t),
     onLog: l => logs.push(l),
+    onPublish: () => publishes++,
     followupRead: () => followDef.promise,
   })
   runner.start(192_000, readDef.promise, true)
@@ -780,13 +786,18 @@ test('wake nudge runner: unavailable fast path (when restartOn) asks alone() and
   expect(records[0]).toEqual({ time: 100_000, hidden_ms: 192_000, ms: 20, outcome: 'restart' })
   expect(history[0]?.trigger, 'unavailable restart history trigger').toBe('unavailable')
   expect(logs[0]).toBe('wake: away 3m 12s; the read failed (unavailable); restart requested')
-  // 20,000 ms follow-up timeout logs second line and decides/restarts nothing
+  expect(publishes).toBe(1)
+  // 20,000 ms follow-up timeout logs second line, records late timeout at 20,020 ms, and republishes
   clock.advance(20_000)
   expect(logs[1]).toBe('wake: the read after the restart has not completed in 20 s')
+  expect(measures).toEqual([{ time: 100_000, hidden_ms: 192_000, late: { outcome: 'timeout', ms: 20_020 } }])
+  expect(publishes).toBe(2)
   expect(restarts.length).toBe(1)
   // cancelling a follow-up drops it silently
   const follow2 = deferred<void>()
   const logs2: string[] = []
+  const measures2: WakeNudgeMeasure[] = []
+  let publishes2 = 0
   const runner2 = createWakeNudgeRunner({
     now: clock.now,
     setTimer: clock.setTimer,
@@ -794,8 +805,10 @@ test('wake nudge runner: unavailable fast path (when restartOn) asks alone() and
     restartFacts: phoneClear,
     alone: () => Promise.resolve('alone'),
     onRecord: () => {},
+    onMeasure: m => measures2.push(m),
     onRestart: () => {},
     onLog: l => logs2.push(l),
+    onPublish: () => publishes2++,
     followupRead: () => follow2.promise,
   })
   const r2 = deferred<void>()
@@ -803,11 +816,14 @@ test('wake nudge runner: unavailable fast path (when restartOn) asks alone() and
   r2.reject({ code: 'unavailable' })
   await flushMicrotasks()
   expect(logs2.length).toBe(1)
+  expect(publishes2).toBe(1)
   runner2.cancel()
   follow2.resolve()
   clock.advance(20_000)
   await flushMicrotasks()
   expect(logs2.length, 'cancelled follow-up logs nothing').toBe(1)
+  expect(measures2, 'cancelled follow-up records nothing').toEqual([])
+  expect(publishes2, 'cancelled follow-up publishes nothing').toBe(1)
 })
 
 test('wake nudge runner: a stale attempt fulfilling while a newer attempt waits does not cancel the newer timer', async () => {
@@ -1042,14 +1058,16 @@ test('wake nudge runner: probePending holds the timer path as a check under way 
 })
 
 test('wake nudge runner: a synchronous throw from followupRead does not escape and logs the follow-up failure line', async () => {
-  for (const [thrown, expected] of [
-    [{ code: 'failed-precondition' }, 'wake: the read after the restart failed (failed-precondition)'],
-    [new Error('boom'), 'wake: the read after the restart failed (unknown)'],
+  for (const [thrown, expected, expectedCode] of [
+    [{ code: 'failed-precondition' }, 'wake: the read after the restart failed (failed-precondition)', 'failed-precondition'],
+    [new Error('boom'), 'wake: the read after the restart failed (unknown)', undefined],
   ] as const) {
     const clock = fakeClock()
     const records: WakeNudgeFacts[] = []
+    const measures: WakeNudgeMeasure[] = []
     const restarts: number[] = []
     const logs: string[] = []
+    let publishes = 0
     const runner = createWakeNudgeRunner({
       now: clock.now,
       setTimer: clock.setTimer,
@@ -1057,8 +1075,10 @@ test('wake nudge runner: a synchronous throw from followupRead does not escape a
       restartFacts: phoneClear,
       alone: () => Promise.resolve('alone'),
       onRecord: f => records.push(f),
+      onMeasure: m => measures.push(m),
       onRestart: t => restarts.push(t),
       onLog: l => logs.push(l),
+      onPublish: () => publishes++,
       followupRead: () => {
         throw thrown
       },
@@ -1068,6 +1088,8 @@ test('wake nudge runner: a synchronous throw from followupRead does not escape a
     await flushMicrotasks()
     expect(restarts).toEqual([103_000])
     expect(records).toEqual([{ time: 100_000, hidden_ms: 192_000, ms: 3_000, outcome: 'restart' }])
+    expect(measures).toEqual([{ time: 100_000, hidden_ms: 192_000, late: { outcome: 'error', ms: 3_000, code: expectedCode } }])
+    expect(publishes, 'synchronous throw yields one combined publication').toBe(1)
     expect(logs).toEqual(['wake: away 3m 12s; no answer in 3.0 s; restart requested', expected])
     expect(clock.pendingTimers()).toBe(0)
   }
@@ -1106,22 +1128,36 @@ test('wake measure: formatWakeLateLog and formatWakeDryLog produce the exact dia
   )
 })
 
+type PublishSnap = {
+  records: number
+  measures: number
+  restarts: number
+  followups: number
+  dry?: WakeNudgeDryResult['outcome']
+  late?: WakeNudgeLateResult['outcome']
+}
+
 function makeMeasureHarness(opts?: {
+  now?: (clockNow: number) => number
   facts?: () => WakeNudgeSyncFacts
   alone?: () => Promise<WakeNudgeAloneState>
+  followup?: () => Promise<unknown>
   wait?: (() => Promise<unknown>) | null
   ownWriteAge?: () => number | undefined
+  onPublish?: () => void
 }) {
   const clock = fakeClock()
+  const now = () => (opts?.now ? opts.now(clock.now()) : clock.now())
   const records: WakeNudgeFacts[] = []
   const measures: WakeNudgeMeasure[] = []
   const restarts: number[] = []
   const logs: string[] = []
+  const publishes: PublishSnap[] = []
   let aloneCalls = 0
   let waitCalls = 0
   let followupCalls = 0
   const runner = createWakeNudgeRunner({
-    now: clock.now,
+    now,
     setTimer: clock.setTimer,
     clearTimer: clock.clearTimer,
     restartFacts: opts?.facts ?? phoneOff,
@@ -1133,9 +1169,21 @@ function makeMeasureHarness(opts?: {
     onMeasure: m => measures.push(m),
     onRestart: t => restarts.push(t),
     onLog: l => logs.push(l),
+    onPublish: () => {
+      const last = measures.at(-1)
+      publishes.push({
+        records: records.length,
+        measures: measures.length,
+        restarts: restarts.length,
+        followups: followupCalls,
+        ...(last?.dry ? { dry: last.dry.outcome } : {}),
+        ...(last?.late ? { late: last.late.outcome } : {}),
+      })
+      opts?.onPublish?.()
+    },
     followupRead: () => {
       followupCalls++
-      return Promise.resolve()
+      return opts?.followup ? opts.followup() : Promise.resolve()
     },
     ...(opts?.wait === null
       ? {}
@@ -1149,10 +1197,12 @@ function makeMeasureHarness(opts?: {
   })
   return {
     clock,
+    now,
     records,
     measures,
     restarts,
     logs,
+    publishes,
     runner,
     aloneCalls: () => aloneCalls,
     waitCalls: () => waitCalls,
@@ -1170,6 +1220,9 @@ test('wake measure A: late answer after a timer hold logs once (answered, failed
     h.runner.start(120_000, readDef.promise, true)
     h.clock.advance(3_000)
     expect(h.logs).toEqual(["wake: away 2m; no answer in 3.0 s; restart held (not the phone's app)"])
+    expect(h.publishes, 'non-dry hold publishes at once').toEqual([
+      { records: 1, measures: 0, restarts: 0, followups: 0 },
+    ])
     expect(h.clock.pendingTimers()).toBe(1)
     h.clock.advance(9_400) // 12.4 s since wake start
     readDef.resolve()
@@ -1177,6 +1230,10 @@ test('wake measure A: late answer after a timer hold logs once (answered, failed
     expect(h.logs).toEqual([
       "wake: away 2m; no answer in 3.0 s; restart held (not the phone's app)",
       'wake: the server answered 12.4 s after the wake',
+    ])
+    expect(h.publishes, 'late answer publishes again').toEqual([
+      { records: 1, measures: 0, restarts: 0, followups: 0 },
+      { records: 1, measures: 1, restarts: 0, followups: 0, late: 'ok' },
     ])
     expect(h.measures).toEqual([{ time: 100_000, hidden_ms: 120_000, late: { outcome: 'ok', ms: 12_400 } }])
     expect(h.measures[0].time).toBe(h.records[0].time)
@@ -1291,26 +1348,42 @@ test('wake measure A: late answer after a timer hold logs once (answered, failed
       h.clock.advance(200)
       readDef.resolve()
       await flushMicrotasks()
+      expect(h.publishes, 'ok: publishes once in same task').toEqual([
+        { records: 1, measures: 0, restarts: 0, followups: 0 },
+      ])
     } else if (mode == 'error') {
       h.clock.advance(200)
       readDef.reject({ code: 'permission-denied' })
       await flushMicrotasks()
+      expect(h.publishes, 'error: publishes once in same task').toEqual([
+        { records: 1, measures: 0, restarts: 0, followups: 0 },
+      ])
     } else {
       h.clock.advance(3_000)
       await flushMicrotasks()
+      expect(h.publishes, 'restart publishes at restart and again at follow-up').toEqual([
+        { records: 1, measures: 0, restarts: 1, followups: 1 },
+        { records: 1, measures: 1, restarts: 1, followups: 1, late: 'ok' },
+      ])
       h.clock.advance(5_000)
-      readDef.resolve() // original read settling after restart must NOT log a late line
+      readDef.resolve() // original read settling after restart must NOT log a late line or republish
       await flushMicrotasks()
     }
     h.clock.advance(120_000)
-    expect(h.measures, `${mode}: no late measure`).toEqual([])
     expect(
       h.logs.filter(l => l.includes('after the wake')),
-      `${mode}: no late line`
+      `${mode}: no held-wake late line`
     ).toEqual([])
     if (mode != 'restart') {
+      expect(h.measures, `${mode}: no late measure`).toEqual([])
       expect(h.restarts).toEqual([])
       expect(h.followupCalls()).toBe(0)
+      expect(h.publishes.length, `${mode}: still one publish after 120 s`).toBe(1)
+    } else {
+      expect(h.measures, 'restart records follow-up late only, unaffected by original read').toEqual([
+        { time: 100_000, hidden_ms: 120_000, late: { outcome: 'ok', ms: 3_000 } },
+      ])
+      expect(h.publishes.length, 'no extra publish after original read or 120 s').toBe(2)
     }
     expect(h.clock.pendingTimers()).toBe(0)
   }
@@ -1353,7 +1426,11 @@ test('wake measure B: dry decision mirrors every refusing reason on both trigger
       reason: expectedReason,
       ms: 0,
     })
+    expect(h.publishes, `${label}: sync dry hold publishes once after dry`).toEqual([
+      { records: 1, measures: 1, restarts: 0, followups: 0, dry: 'held' },
+    ])
     h.runner.cancel()
+    expect(h.publishes.length, `${label}: cancel after endDry adds no publish`).toBe(1)
     expect(h.clock.pendingTimers()).toBe(0)
   }
 
@@ -1460,6 +1537,7 @@ test('wake measure B: dry decision mirrors every refusing reason on both trigger
       aloneDef.resolve('alone')
       await flushMicrotasks()
     }
+    expect(h.publishes, `${stage}: zero early publish while dry open`).toEqual([])
     h.clock.advance(50)
     readDef.resolve()
     await flushMicrotasks()
@@ -1473,6 +1551,9 @@ test('wake measure B: dry decision mirrors every refusing reason on both trigger
       `wake: the server answered ${expectedSec} s after the wake`,
       'wake: with the proposed write check it would not have restarted (the server answered first)',
     ])
+    expect(h.publishes, `${stage}: answered_first publishes once with both late and dry`).toEqual([
+      { records: 1, measures: 2, restarts: 0, followups: 0, dry: 'answered_first', late: 'ok' },
+    ])
     expect(h.measures.at(-1)?.dry?.outcome).toBe('answered_first')
     expect('beat' in h.measures.at(-1)!.dry! || 'prior' in h.measures.at(-1)!.dry!, `${stage}: no beat/prior`).toBe(false)
     expect(h.measures.at(-1)?.late?.outcome).toBe('ok')
@@ -1481,14 +1562,24 @@ test('wake measure B: dry decision mirrors every refusing reason on both trigger
     expect(h.followupCalls()).toBe(0)
   }
 
-  // 6. Newer attempt and cancel() drop pending dry decision silently (during alone() and during wait)
+  // 6. Cancel before record publishes nothing; newer attempt and cancel() drop pending dry silently and flush once
+  {
+    const h = makeMeasureHarness()
+    h.runner.start(120_000, deferred().promise, true)
+    h.clock.advance(1_000)
+    h.runner.cancel()
+    expect(h.publishes, 'cancel before record publishes nothing').toEqual([])
+  }
   for (const action of ['cancel', 'supersede'] as const) {
     const alone1 = deferred<WakeNudgeAloneState>()
     const h = makeMeasureHarness({ alone: () => alone1.promise })
     h.runner.start(120_000, deferred().promise, true)
     h.clock.advance(3_000)
-    if (action == 'cancel') h.runner.cancel()
-    else h.runner.start(60_000, Promise.resolve(), true)
+    expect(h.publishes, `${action}: deferred while alone() pending`).toEqual([])
+    if (action == 'cancel') {
+      h.runner.cancel()
+      h.runner.cancel() // second cancel must not duplicate publish
+    } else h.runner.start(60_000, Promise.resolve(), true)
     alone1.resolve('alone')
     await flushMicrotasks()
     h.clock.advance(5_000)
@@ -1497,6 +1588,14 @@ test('wake measure B: dry decision mirrors every refusing reason on both trigger
       `${action}: dropped dry line`
     ).toEqual([])
     expect(h.measures, `${action}: no measure emitted`).toEqual([])
+    expect(h.publishes, `${action}: flushes recorded wake once`).toEqual(
+      action == 'cancel'
+        ? [{ records: 1, measures: 0, restarts: 0, followups: 0 }]
+        : [
+            { records: 1, measures: 0, restarts: 0, followups: 0 },
+            { records: 2, measures: 0, restarts: 0, followups: 0 },
+          ]
+    )
     expect(h.restarts).toEqual([])
     expect(h.followupCalls()).toBe(0)
     expect(h.clock.pendingTimers()).toBe(0)
@@ -1711,7 +1810,12 @@ test('wake measure C: waitForPendingWrites inside dry decision (within 250 ms, t
     h.clock.advance(3_000)
     await flushMicrotasks()
     expect(h.waitCalls()).toBe(1)
+    expect(h.publishes, 'deferred while waitForPendingWrites pending').toEqual([])
     h.runner.cancel() // wait1 still unresolved in SDK
+    h.runner.cancel() // second cancel must not duplicate publish
+    expect(h.publishes, 'cancel during wait flushes recorded wake once').toEqual([
+      { records: 1, measures: 0, restarts: 0, followups: 0 },
+    ])
     h.runner.start(120_000, deferred().promise, true)
     h.clock.advance(3_000)
     await flushMicrotasks()
@@ -1724,19 +1828,37 @@ test('wake measure C: waitForPendingWrites inside dry decision (within 250 ms, t
     expect(h.restarts).toEqual([])
     expect(h.followupCalls()).toBe(0)
     h.runner.cancel()
+    expect(h.publishes, 'prior dry hold publishes once; cancel after endDry adds none').toEqual([
+      { records: 1, measures: 0, restarts: 0, followups: 0 },
+      { records: 2, measures: 1, restarts: 0, followups: 0, dry: 'held' },
+    ])
   }
 
-  // 7. Phone app with switch off: dry decision finishes first, then late answer updates the same
-  //    measure record; and a late unavailable rejection during dry logs late failure while dry continues
+  // 7. Phone app with switch off: dry decision finishes first (defers publish past both lock and
+  //    write waits so publish cannot spoil waitForPendingWrites), then late answer republishes;
+  //    unavailable rejection during either alone() or waitForPendingWrites logs late without early publish
   {
     const read1 = deferred<void>()
-    const h = makeMeasureHarness()
+    const alone1 = deferred<WakeNudgeAloneState>()
+    const wait1 = deferred<void>()
+    const h = makeMeasureHarness({
+      alone: () => alone1.promise,
+      wait: () => wait1.promise,
+    })
     h.runner.start(180_000, read1.promise, true)
     h.clock.advance(3_000)
+    expect(h.publishes, 'no publish at onRecord while dry alone() open').toEqual([])
+    alone1.resolve('alone')
+    await flushMicrotasks()
+    expect(h.publishes, 'no publish while dry waitForPendingWrites open').toEqual([])
+    wait1.resolve()
     await flushMicrotasks()
     expect(h.logs).toEqual([
       'wake: away 3m; no answer in 3.0 s; restart held (the restart is off)',
       'wake: with the proposed write check it would have requested a restart',
+    ])
+    expect(h.publishes, 'publishes once at endDry without spoiling dry').toEqual([
+      { records: 1, measures: 1, restarts: 0, followups: 0, dry: 'restart' },
     ])
     h.clock.advance(9_400)
     read1.resolve()
@@ -1746,32 +1868,57 @@ test('wake measure C: waitForPendingWrites inside dry decision (within 250 ms, t
       'wake: with the proposed write check it would have requested a restart',
       'wake: the server answered 12.4 s after the wake',
     ])
+    expect(h.publishes, 'late answer republishes').toEqual([
+      { records: 1, measures: 1, restarts: 0, followups: 0, dry: 'restart' },
+      { records: 1, measures: 2, restarts: 0, followups: 0, dry: 'restart', late: 'ok' },
+    ])
     expect(h.measures.at(-1)).toEqual({
       time: 100_000,
       hidden_ms: 180_000,
       dry: { trigger: 'timer', outcome: 'restart', ms: 0 },
       late: { outcome: 'ok', ms: 12_400 },
     })
+    h.runner.cancel()
+    expect(h.publishes.length, 'cancel after endDry adds no publish').toBe(2)
 
-    // Unavailable rejection while alone() is pending logs late failure and lets dry complete
-    const alone2 = deferred<WakeNudgeAloneState>()
-    const read2 = deferred<void>()
-    const h2 = makeMeasureHarness({ alone: () => alone2.promise })
-    h2.runner.start(180_000, read2.promise, true)
-    h2.clock.advance(3_000)
-    h2.clock.advance(100)
-    read2.reject({ code: 'unavailable' })
-    await flushMicrotasks()
-    alone2.resolve('alone')
-    await flushMicrotasks()
-    expect(h2.logs).toEqual([
-      'wake: away 3m; no answer in 3.0 s; restart held (the restart is off)',
-      'wake: the read failed 3.1 s after the wake (unavailable)',
-      'wake: with the proposed write check it would have requested a restart',
-    ])
-    expect(h2.restarts).toEqual([])
-    expect(h2.followupCalls()).toBe(0)
-    expect(h2.clock.pendingTimers()).toBe(0)
+    // Unavailable rejection during alone() OR during waitForPendingWrites logs late without early publish
+    for (const stage of ['during_alone', 'during_wait'] as const) {
+      const alone2 = deferred<WakeNudgeAloneState>()
+      const wait2 = deferred<void>()
+      const read2 = deferred<void>()
+      const h2 = makeMeasureHarness({
+        alone: () => alone2.promise,
+        wait: () => wait2.promise,
+      })
+      h2.runner.start(180_000, read2.promise, true)
+      h2.clock.advance(3_000)
+      if (stage == 'during_wait') {
+        alone2.resolve('alone')
+        await flushMicrotasks()
+      }
+      h2.clock.advance(100)
+      read2.reject({ code: 'unavailable' })
+      await flushMicrotasks()
+      expect(h2.publishes, `${stage}: endLate during active dry does not publish early`).toEqual([])
+      if (stage == 'during_alone') {
+        alone2.resolve('alone')
+        await flushMicrotasks()
+        expect(h2.publishes, 'still deferred while waitForPendingWrites open').toEqual([])
+      }
+      wait2.resolve()
+      await flushMicrotasks()
+      expect(h2.publishes, `${stage}: publishes once when dry completes`).toEqual([
+        { records: 1, measures: 2, restarts: 0, followups: 0, dry: 'restart', late: 'error' },
+      ])
+      expect(h2.logs).toEqual([
+        'wake: away 3m; no answer in 3.0 s; restart held (the restart is off)',
+        'wake: the read failed 3.1 s after the wake (unavailable)',
+        'wake: with the proposed write check it would have requested a restart',
+      ])
+      expect(h2.restarts).toEqual([])
+      expect(h2.followupCalls()).toBe(0)
+      expect(h2.clock.pendingTimers()).toBe(0)
+    }
   }
 })
 
@@ -3149,4 +3296,275 @@ test('wake history Firestore-safe: mergeWakeMeasure handles non-finite numbers a
   assertFirestoreSafe(unchangedDirty, 'merge unknown time on dirty history')
   expect('hidden_ms' in unchangedDirty[0]).toBe(false)
   expect(unchangedDirty[0].ms).toBeNull()
+})
+
+// ---- WAKE PUBLISH DELAYED-TIMER PIN (2026-12-16, review 0 point 1) ----
+
+test('wake publish delayed timer: inline 60 s late timeout before startDry defers publication until dry finishes without spoiling waitForPendingWrites', async () => {
+  // 1. Phone app (switch off): 57,000 ms added to runner's now after start, timer clock advanced
+  // 3,000 ms -> startLate fires endLate inline at elapsed 60,000 ms before startDry starts
+  {
+    let nowOffset = 0
+    const aloneDef = deferred<WakeNudgeAloneState>()
+    const h = makeMeasureHarness({
+      now: t => t + nowOffset,
+      alone: () => aloneDef.promise,
+    })
+    h.runner.start(180_000, deferred().promise, true)
+    nowOffset = 57_000
+    h.clock.advance(3_000)
+    expect(h.measures.at(-1)?.late, 'inline 60 s late timeout recorded').toEqual({ outcome: 'timeout', ms: 60_000 })
+    expect(h.publishes, 'inline endLate must not publish before dry finishes').toEqual([])
+    h.clock.advance(20)
+    aloneDef.resolve('alone')
+    await flushMicrotasks()
+    expect(h.measures.at(-1)?.dry, 'dry result unspoiled by delayed-timer timeout').toEqual({
+      trigger: 'timer',
+      outcome: 'restart',
+      ms: 20,
+    })
+    expect(h.publishes, 'exactly one combined publication after dry finishes').toEqual([
+      { records: 1, measures: 2, restarts: 0, followups: 0, dry: 'restart', late: 'timeout' },
+    ])
+    expect(h.clock.pendingTimers()).toBe(0)
+  }
+
+  // 2. Outside phone app: delayed timer fires inline 60 s timeout and publishes once (not twice)
+  {
+    let nowOffset = 0
+    const h = makeMeasureHarness({
+      now: t => t + nowOffset,
+      facts: () => ({ ...phoneOff(), phoneApp: false }),
+    })
+    h.runner.start(180_000, deferred().promise, true)
+    nowOffset = 57_000
+    h.clock.advance(3_000)
+    expect(h.publishes, 'non-phone delayed timer publishes once with timeout').toEqual([
+      { records: 1, measures: 1, restarts: 0, followups: 0, late: 'timeout' },
+    ])
+  }
+})
+
+// ---- RESTART FOLLOW-UP RESULT IN LATE (2026-12-16, third sitting) ----
+
+test('wake restart followup: records ok, error with code, and 20 s timeout as late from attempt start with publication; cancel drops it', async () => {
+  // 1. Follow-up read answers: late ok with ms from attempt start (restart + followup), log unchanged, published once more
+  {
+    const aloneDef = deferred<WakeNudgeAloneState>()
+    const followDef = deferred<void>()
+    const h = makeMeasureHarness({
+      facts: phoneClear,
+      alone: () => aloneDef.promise,
+      followup: () => followDef.promise,
+    })
+    h.runner.start(180_000, deferred().promise, true)
+    h.clock.advance(3_000)
+    h.clock.advance(50)
+    aloneDef.resolve('alone')
+    await flushMicrotasks()
+    expect(h.measures, 'no late yet while follow-up is in flight').toEqual([])
+    expect(h.publishes, 'one publication at restart').toEqual([
+      { records: 1, measures: 0, restarts: 1, followups: 1 },
+    ])
+    h.clock.advance(400)
+    followDef.resolve()
+    await flushMicrotasks()
+    expect(h.logs[1], 'follow-up log line unchanged (ms since restart)').toBe(
+      'wake: the read after the restart completed in 0.4 s'
+    )
+    expect(h.measures, 'late ok with ms from attempt start').toEqual([
+      { time: 100_000, hidden_ms: 180_000, late: { outcome: 'ok', ms: 3_450 } },
+    ])
+    expect(h.publishes, 'republished once for follow-up ok').toEqual([
+      { records: 1, measures: 0, restarts: 1, followups: 1 },
+      { records: 1, measures: 1, restarts: 1, followups: 1, late: 'ok' },
+    ])
+    expect(h.clock.pendingTimers()).toBe(0)
+  }
+
+  // 2. Follow-up read fails with a code: late error with code and ms from attempt start, published once more
+  {
+    const followDef = deferred<void>()
+    const h = makeMeasureHarness({ facts: phoneClear, followup: () => followDef.promise })
+    h.runner.start(180_000, deferred().promise, true)
+    h.clock.advance(3_000)
+    await flushMicrotasks()
+    h.clock.advance(1_200)
+    followDef.reject({ code: 'unavailable' })
+    await flushMicrotasks()
+    expect(h.logs[1], 'follow-up error log line unchanged').toBe(
+      'wake: the read after the restart failed (unavailable)'
+    )
+    expect(h.measures, 'late error with code and ms from attempt start').toEqual([
+      { time: 100_000, hidden_ms: 180_000, late: { outcome: 'error', ms: 4_200, code: 'unavailable' } },
+    ])
+    expect(h.publishes, 'republished once for follow-up error').toEqual([
+      { records: 1, measures: 0, restarts: 1, followups: 1 },
+      { records: 1, measures: 1, restarts: 1, followups: 1, late: 'error' },
+    ])
+    expect(h.clock.pendingTimers()).toBe(0)
+  }
+
+  // 3. Follow-up read hits the 20 s limit: late timeout with ms from attempt start until limit ran out
+  {
+    const aloneDef = deferred<WakeNudgeAloneState>()
+    const followDef = deferred<void>()
+    const h = makeMeasureHarness({
+      facts: phoneClear,
+      alone: () => aloneDef.promise,
+      followup: () => followDef.promise,
+    })
+    h.runner.start(180_000, deferred().promise, true)
+    h.clock.advance(3_000)
+    h.clock.advance(50)
+    aloneDef.resolve('alone')
+    await flushMicrotasks()
+    h.clock.advance(20_000)
+    expect(h.logs[1], 'follow-up timeout log line unchanged').toBe(
+      'wake: the read after the restart has not completed in 20 s'
+    )
+    expect(h.measures, 'late timeout with ms from attempt start (3,050 + 20,000)').toEqual([
+      { time: 100_000, hidden_ms: 180_000, late: { outcome: 'timeout', ms: 23_050 } },
+    ])
+    expect(h.publishes, 'republished once for follow-up timeout').toEqual([
+      { records: 1, measures: 0, restarts: 1, followups: 1 },
+      { records: 1, measures: 1, restarts: 1, followups: 1, late: 'timeout' },
+    ])
+    followDef.resolve()
+    await flushMicrotasks()
+    expect(h.measures.length, 'late resolve after timeout ignored').toBe(1)
+    expect(h.publishes.length, 'late resolve after timeout does not republish').toBe(2)
+    expect(h.clock.pendingTimers()).toBe(0)
+  }
+
+  // 4. Cancelled attempt (hide before follow-up settles) records and publishes nothing for the follow-up
+  {
+    const followDef = deferred<void>()
+    const h = makeMeasureHarness({ facts: phoneClear, followup: () => followDef.promise })
+    h.runner.start(180_000, deferred().promise, true)
+    h.clock.advance(3_000)
+    await flushMicrotasks()
+    expect(h.publishes.length).toBe(1)
+    h.clock.advance(500)
+    h.runner.cancel()
+    expect(h.clock.pendingTimers()).toBe(0)
+    h.clock.advance(500)
+    followDef.resolve()
+    await flushMicrotasks()
+    h.clock.advance(25_000)
+    expect(h.measures, 'cancelled follow-up emits no measure').toEqual([])
+    expect(h.publishes.length, 'cancelled follow-up publishes nothing').toBe(1)
+    expect(h.logs.length, 'cancelled follow-up logs nothing').toBe(1)
+  }
+})
+
+// Timer at 3,000 ms + lock answer 50 ms later -> restartAt = 103,050, offset = 3,050
+async function startFollowupAt3050(nowOffsetRef = { value: 0 }) {
+  const aloneDef = deferred<WakeNudgeAloneState>()
+  const followDef = deferred<void>()
+  const h = makeMeasureHarness({
+    now: t => t + nowOffsetRef.value,
+    facts: phoneClear,
+    alone: () => aloneDef.promise,
+    followup: () => followDef.promise,
+  })
+  h.runner.start(180_000, deferred().promise, true)
+  h.clock.advance(3_000)
+  h.clock.advance(50)
+  aloneDef.resolve('alone')
+  await flushMicrotasks()
+  expect(h.publishes.length, 'initial restart published once').toBe(1)
+  return { h, followDef }
+}
+
+test('wake restart followup timing (negative): omits -500 ms resolve/reject and negative offset with no extra publish', async () => {
+  for (const mode of ['resolve', 'reject'] as const) {
+    const { h, followDef } = await startFollowupAt3050()
+    h.clock.jump(-500)
+    if (mode == 'resolve') followDef.resolve()
+    else followDef.reject({ code: 'unavailable' })
+    await flushMicrotasks()
+    expect(h.measures, `-500 (${mode}): omit late`).toEqual([])
+    expect(h.publishes.length, `-500 (${mode}): no extra publication`).toBe(1)
+    expect(h.clock.pendingTimers()).toBe(0)
+  }
+
+  // Negative offset (restartAt before wake start) omits late and skips extra publication
+  const ref = { value: 0 }
+  const aloneDef = deferred<WakeNudgeAloneState>()
+  const followDef = deferred<void>()
+  const h = makeMeasureHarness({
+    now: t => t + ref.value,
+    facts: phoneClear,
+    alone: () => aloneDef.promise,
+    followup: () => followDef.promise,
+  })
+  h.runner.start(180_000, deferred().promise, true)
+  h.clock.advance(3_000)
+  ref.value = -4_000
+  aloneDef.resolve('alone')
+  await flushMicrotasks()
+  expect(h.publishes.length).toBe(1)
+  h.clock.advance(400)
+  followDef.resolve()
+  await flushMicrotasks()
+  expect(h.measures, 'negative offset omits late').toEqual([])
+  expect(h.publishes.length, 'negative offset skips extra publication').toBe(1)
+})
+
+test('wake restart followup timing (boundary): 19,999 ms resolve ok at 23,049; 20,000 ms resolve timeout at 23,050', async () => {
+  {
+    const { h, followDef } = await startFollowupAt3050()
+    h.clock.jump(19_999)
+    followDef.resolve()
+    await flushMicrotasks()
+    expect(h.measures, '19,999 ms resolve -> ok at 23,049').toEqual([
+      { time: 100_000, hidden_ms: 180_000, late: { outcome: 'ok', ms: 23_049 } },
+    ])
+    expect(h.publishes.length).toBe(2)
+    expect(h.clock.pendingTimers()).toBe(0)
+  }
+  {
+    const { h, followDef } = await startFollowupAt3050()
+    h.clock.jump(20_000)
+    followDef.resolve()
+    await flushMicrotasks()
+    expect(h.measures, '20,000 ms resolve -> timeout at 23,050').toEqual([
+      { time: 100_000, hidden_ms: 180_000, late: { outcome: 'timeout', ms: 23_050 } },
+    ])
+    expect(h.logs[1]).toBe('wake: the read after the restart has not completed in 20 s')
+    expect(h.publishes.length).toBe(2)
+    expect(h.clock.pendingTimers()).toBe(0)
+  }
+})
+
+test('wake restart followup timing (25 s resolve/reject): clamps to timeout at 23,050 for result and log', async () => {
+  for (const mode of ['resolve', 'reject'] as const) {
+    const { h, followDef } = await startFollowupAt3050()
+    h.clock.jump(25_000)
+    if (mode == 'resolve') followDef.resolve()
+    else followDef.reject({ code: 'unavailable' })
+    await flushMicrotasks()
+    expect(h.measures, `25,000 ms (${mode}) -> timeout at 23,050`).toEqual([
+      { time: 100_000, hidden_ms: 180_000, late: { outcome: 'timeout', ms: 23_050 } },
+    ])
+    expect(h.logs[1], `25,000 ms (${mode}) logs timeout at 20 s`).toBe(
+      'wake: the read after the restart has not completed in 20 s'
+    )
+    expect(h.publishes.length).toBe(2)
+    expect(h.clock.pendingTimers()).toBe(0)
+  }
+})
+
+test('wake restart followup timing (25 s delayed timer): clamps to timeout at 23,050 for result and log', async () => {
+  const ref = { value: 0 }
+  const { h } = await startFollowupAt3050(ref)
+  ref.value = 5_000
+  h.clock.advance(20_000)
+  expect(h.measures, '25,000 ms delayed timer -> timeout at 23,050').toEqual([
+    { time: 100_000, hidden_ms: 180_000, late: { outcome: 'timeout', ms: 23_050 } },
+  ])
+  expect(h.logs[1]).toBe('wake: the read after the restart has not completed in 20 s')
+  expect(h.publishes.length).toBe(2)
+  expect(h.clock.pendingTimers()).toBe(0)
 })

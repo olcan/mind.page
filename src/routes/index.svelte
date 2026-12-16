@@ -5181,6 +5181,7 @@
       window['_wake_nudge_measure'] = measure
       if (instance) instance.wakes = mergeWakeMeasure(instance.wakes, measure)
     },
+    onPublish: updateInstance,
     onRestart: now => {
       lastWakeRestartAt = now
       // Firestore's BrowserConnectivityMonitor listens on window `online` and calls restartNetwork

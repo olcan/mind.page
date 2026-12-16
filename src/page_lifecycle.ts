@@ -158,7 +158,17 @@ export const PROBE_RELOAD_KEY = 'mindpage_probe_reload'
 // answer back (not for a silent black hole), and logs `console.debug` lines on every eligible
 // device. RELEASED: the wake read (shared with the probe when due), its console lines, and the
 // diagnostic measurement below; NO restart runs (`WAKE_NUDGE_RESTART = false`), no reload, no
-// prompt, no extra server read, and no change of the heartbeat.
+// prompt, and no extra server read. A recorded wake and its dry/late updates schedule
+// `updateInstance()` via `onPublish` (deferred across an active dry phase until `endDry()` or
+// `cancel()` so the same wake's `waitForPendingWrites()` is not held by its own publication;
+// it queues a `setTimeout` task first, which inside prepares the console, rechecks ownership,
+// and writes via `rawSetDoc`, not a write in the same instant). This reduces but does not end
+// loss (a freeze or kill before local commit or cleared storage still loses the wake, a
+// memory-only cache and iOS restricted `pagehide` put it at risk, and an iPhone force-quit is
+// unverified), an unsent publication can hold a LATER wake's dry check (`beat`/`prior`, so
+// pre- and post-release numbers must be read apart), and pre-existing other writers during a
+// dry phase (the 30-min probe's `unavailable` path, an already scheduled task) remain
+// unguarded.
 // MEASUREMENT (diagnostic only; never dispatches, restarts, or issues a follow-up read):
 // (A) On every device, after a timer-triggered `held` at 3 s the original read is still in flight;
 // when it settles later, log one late line (answered, failed with code, or `no answer 60 s after
@@ -185,7 +195,9 @@ export const PROBE_RELOAD_KEY = 'mindpage_probe_reload'
 // `window._wake_nudge.time` for the same attempt; `dry`: `{ trigger, outcome: 'restart' | 'held' |
 // 'answered_first' | 'read_failed', reason?, code?, ms }` where `ms` is dry-decision duration from
 // lock-check start; `late`: `{ outcome: 'ok' | 'error' | 'timeout', ms, code? }` where `ms` counts
-// from the attempt's start).
+// from the attempt's start; for a held wake it follows the original read for up to 60 s from the
+// wake, whereas for a restart it is optional and follows a separate follow-up read for up to 20 s
+// from the restart request, so the two are not the same measure).
 // BUILT AND TESTED BUT OFF: both restarts (`timer` at 3 s and `unavailable` fast path, enabled for
 // rows/console via `window._wake_nudge_restart = true`), limited to an iPhone Home Screen app
 // (`navigator.platform === 'iPhone' && navigator.standalone === true`) when the fresh
@@ -443,6 +455,7 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
   onRestart: (now: number) => void
   onLog?: (line: string) => void
   onMeasure?: (measure: WakeNudgeMeasure) => void
+  onPublish?: () => void
   followupRead?: () => Promise<unknown>
   waitForPendingWrites?: () => Promise<unknown>
   ownWriteAge?: () => number | undefined
@@ -454,6 +467,11 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
   let lateTimer: Timer | undefined
   let dryTimer: Timer | undefined
   let pendingWritesWaitInFlight = false
+  let deferredPublish = false
+  const publish = () => {
+    deferredPublish = false
+    deps.onPublish?.()
+  }
   const clearAllTimers = () => {
     deps.clearTimer(timer)
     timer = undefined
@@ -469,6 +487,7 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
   const cancel = () => {
     attempt++
     clearAllTimers()
+    if (deferredPublish) publish()
   }
   const start = (hiddenMs: number, read: Promise<unknown>, allowRestart: boolean) => {
     cancel()
@@ -510,7 +529,21 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
         done = true
         deps.clearTimer(followupTimer)
         followupTimer = undefined
-        deps.onLog?.(formatWakeFollowupLog(res))
+        const offset = restartAt - started
+        const age = res.outcome == 'error' ? deps.now() - restartAt : res.ms
+        const out: WakeFollowupResult =
+          age >= WAKE_NUDGE_FOLLOWUP_TIMEOUT_MS
+            ? { outcome: 'timeout', ms: WAKE_NUDGE_FOLLOWUP_TIMEOUT_MS }
+            : res
+        const valid = offset >= 0 && age >= 0
+        if (valid) {
+          const ms = offset + Math.min(age, WAKE_NUDGE_FOLLOWUP_TIMEOUT_MS)
+          measure.late =
+            out.outcome == 'error' ? { outcome: 'error', ms, code: out.code } : { outcome: out.outcome, ms }
+          emitMeasure()
+        }
+        deps.onLog?.(formatWakeFollowupLog(out))
+        if (valid) publish()
       }
       const onError = (err: unknown) => {
         const code = (err as { code?: unknown } | null)?.code
@@ -543,6 +576,7 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
       measure.late = res
       emitMeasure()
       deps.onLog?.(formatWakeLateLog(res))
+      if (!deferredPublish) publish()
     }
     const startLate = (now: number) => {
       if (lateHoldElapsed !== undefined || settled || id != attempt) return
@@ -578,6 +612,7 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
       measure.dry = res
       emitMeasure()
       deps.onLog?.(formatWakeDryLog(res))
+      publish()
     }
     const holdPending = (at: number, prior = false) => {
       let age: number | undefined
@@ -675,9 +710,14 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
       if (outcome == 'restart') {
         deps.onRestart(now)
         startFollowup(now)
+        if (!measure.late) publish()
       } else if (outcome == 'held') {
+        deferredPublish = true
         if (detail?.trigger == 'timer' && !settled) startLate(now)
         if (detail?.reason == 'the restart is off' && detail.trigger) startDry(now, detail.trigger, detail.sync)
+        else publish()
+      } else {
+        publish()
       }
     }
     const checkRestart = (trigger: WakeNudgeTrigger) => {

@@ -1530,7 +1530,7 @@ test('wake nudge: a silent cut after a 3-minute hide stalls with the switch on a
   })
   try {
     await loadReturning(page)
-    await instanceRecorded(page)
+    const instanceId = await instanceRecorded(page)
     await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', label), { timeout: 15_000 }).toBe(initial)
     const before = await page.evaluate(() => window._init_time)
     await cut.arm()
@@ -1584,6 +1584,20 @@ test('wake nudge: a silent cut after a 3-minute hide stalls with the switch on a
     await expect(consoleWakeEls.nth(0), 'first wake line text matches').toHaveText(firstLine)
     await expect(consoleWakeEls.nth(1), 'follow-up wake line visible in app console').toBeVisible()
     await expect(consoleWakeEls.nth(1), 'follow-up wake line text matches').toHaveText(secondLine)
+
+    // The window's saved record carries the restart wake with the follow-up result as `late`
+    await expect
+      .poll(
+        async () =>
+          (await instanceRecord(instanceId)).wakes?.find((w: any) => w?.time === nudge?.time)?.late?.outcome ?? null,
+        { timeout: 10_000 }
+      )
+      .toBe('ok')
+    const savedWake = (await instanceRecord(instanceId)).wakes.find((w: any) => w?.time === nudge?.time)
+    expect(savedWake.outcome, 'saved wake outcome is restart').toBe('restart')
+    expect(savedWake.trigger, 'saved wake trigger is timer').toBe('timer')
+    expect(savedWake.late?.outcome, 'saved wake late outcome is ok').toBe('ok')
+    expect(savedWake.late?.ms, 'saved wake late.ms counts from attempt start (>= restart ms)').toBeGreaterThanOrEqual(savedWake.ms)
     expect(pageErrors, 'no pageerror').toEqual([])
   } finally {
     await cut.stop()
@@ -2379,12 +2393,10 @@ test('wake measure: with the switch off on the phone app, a silent cut logs held
     expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'no online dispatch before cut ends').toBe(0)
     expect(cut.stats().handshakes, 'no Listen stream restart before cut ends').toBe(handshakesAtCut)
 
-    // Publish instance record before late answer settles via sibling-tab device_name storage event
-    await page.evaluate(() => {
-      localStorage.setItem('mindpage_device_name', 'wake-diag-1')
-      window.dispatchEvent(new Event('storage'))
-    })
-    await expect.poll(async () => (await instanceRecord(instanceId)).device_name ?? null, { timeout: 10_000 }).toBe('wake-diag-1')
+    // Dry publication writes the instance record immediately (no storage event needed)
+    await expect
+      .poll(async () => (await instanceRecord(instanceId)).wakes?.[0]?.dry?.outcome ?? null, { timeout: 10_000 })
+      .toBe('restart')
     const first = await instanceRecord(instanceId)
     expect(Array.isArray(first.wakes) ? first.wakes.length : -1, 'instance doc holds one wake entry').toBe(1)
     const entry1 = first.wakes[0]
@@ -2412,12 +2424,10 @@ test('wake measure: with the switch off on the phone app, a silent cut logs held
     expect(measure?.late?.outcome).toBe('ok')
     expect(measure?.late?.ms).toBeGreaterThanOrEqual(2_500)
 
-    // Publish again after late answer arrives and confirm the same entry is updated in place
-    await page.evaluate(() => {
-      localStorage.setItem('mindpage_device_name', 'wake-diag-2')
-      window.dispatchEvent(new Event('storage'))
-    })
-    await expect.poll(async () => (await instanceRecord(instanceId)).device_name ?? null, { timeout: 10_000 }).toBe('wake-diag-2')
+    // Late answer republishes and updates the same entry in place (no storage event needed)
+    await expect
+      .poll(async () => (await instanceRecord(instanceId)).wakes?.[0]?.late?.outcome ?? null, { timeout: 10_000 })
+      .toBe('ok')
     const second = await instanceRecord(instanceId)
     expect(Array.isArray(second.wakes) ? second.wakes.length : -1, 'late result updated the same entry rather than appending').toBe(1)
     const entry2 = second.wakes[0]
@@ -2432,7 +2442,6 @@ test('wake measure: with the switch off on the phone app, a silent cut logs held
     expect(await page.evaluate(() => window._init_time), 'page never reloaded').toBe(before)
     expect(pageErrors, 'no pageerror').toEqual([])
   } finally {
-    await page.evaluate(() => localStorage.removeItem('mindpage_device_name')).catch(() => {})
     await cut.stop()
   }
 })
@@ -2645,6 +2654,122 @@ test('wake measure: an unacknowledged own record write records beat on the pendi
   } finally {
     await page.evaluate(() => localStorage.removeItem('mindpage_device_name')).catch(() => {})
     await writeAck.stop()
+    await cut.stop()
+  }
+})
+
+test('wake publish: a slow wake recorded while the connection is held survives a reload and lands on the old window record', async ({
+  page,
+}) => {
+  await asPhoneApp(page)
+  const cut = await installSilentCut(page)
+  const pageErrors: string[] = []
+  page.on('pageerror', e => pageErrors.push(e.message))
+
+  let phase: 'pass' | 'hold-old' | 'hold-new' = 'pass'
+  const oldWrites: Route[] = []
+  const newWrites: Route[] = []
+  const writePattern = /Firestore\/Write\/channel/
+  await page.route(writePattern, async route => {
+    if (phase === 'pass') return route.continue().catch(() => {})
+    if (phase === 'hold-old') {
+      oldWrites.push(route)
+      return
+    }
+    newWrites.push(route)
+  })
+  const onMainNav = (frame: ReturnType<Page['mainFrame']>) => {
+    if (frame !== page.mainFrame()) return
+    page.off('framenavigated', onMainNav)
+    phase = 'hold-new'
+    for (const r of oldWrites.splice(0)) void r.abort().catch(() => {})
+  }
+
+  try {
+    await loadReturning(page)
+    const oldInstanceId = await instanceRecorded(page)
+    const oldInitTime = await page.evaluate(() => window._init_time)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            () =>
+              window.__hiddenAuthoritative &&
+              window.__hiddenSettled('focus') &&
+              window.__items.every(i => i.savedId && !i.saving)
+          ),
+        { timeout: 15_000 }
+      )
+      .toBe(true)
+    await page.evaluate(() =>
+      Promise.race([
+        window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for startup writes')), 10_000)),
+      ])
+    )
+    expect((await instanceRecord(oldInstanceId)).wakes ?? [], 'no wake recorded before cut').toEqual([])
+
+    // Hold both Listen and Write channels so neither the wake read nor the queued instance write can reach the server
+    await cut.arm()
+    phase = 'hold-old'
+
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 8_000 }).toBe('held')
+    await expect.poll(() => page.evaluate(() => window._wake_nudge_measure?.dry?.outcome ?? null), { timeout: 5_000 }).toBe('restart')
+
+    const nudge = await page.evaluate(() => window._wake_nudge!)
+    expect(nudge.reason, 'primary outcome held because restart is off').toBe('the restart is off')
+
+    // Positive local witness: Firestore's instances listener reflects the locally queued write in window._instances
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            ([initTime, wakeTime]) => {
+              const self = ((window as any)._instances as any[] | undefined)?.find(i => i?.init_time === initTime)
+              const w = self?.wakes?.find((e: any) => e?.time === wakeTime)
+              return w ? { outcome: w.outcome, dry: w.dry?.outcome ?? null } : null
+            },
+            [oldInitTime, nudge.time] as const
+          ),
+        { timeout: 5_000 }
+      )
+      .toEqual({ outcome: 'held', dry: 'restart' })
+    expect((await instanceRecord(oldInstanceId)).wakes ?? [], 'nothing reached the server before reload').toEqual([])
+
+    // Switch route generation on main-frame navigation and abort old-page Writes there; keep new Writes held through server absence check
+    page.on('framenavigated', onMainNav)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    expect(phase, 'main-frame navigation switched route generation').toBe('hold-new')
+    expect((await instanceRecord(oldInstanceId)).wakes ?? [], 'still absent on server until new page connects').toEqual([])
+
+    // Release new-page Writes and Listen together with no await between clearing the flag and draining
+    phase = 'pass'
+    for (const r of newWrites.splice(0)) void r.continue().catch(() => {})
+    cut.restore()
+    await waitForApp(page)
+    const newInstanceId = await instanceRecorded(page)
+    expect(newInstanceId, 'reloaded page creates a new window record').not.toBe(oldInstanceId)
+
+    // The OLD window record on the server now carries the wake facts queued before reload
+    await expect
+      .poll(async () => ((await instanceRecord(oldInstanceId)).wakes ?? []).length, { timeout: 15_000 })
+      .toBe(1)
+    const entry = (await instanceRecord(oldInstanceId)).wakes[0]
+    expect(entry.time, 'persisted wake time matches').toBe(nudge.time)
+    expect(entry.hidden_ms, 'persisted hidden_ms').toBeGreaterThanOrEqual(180_000)
+    expect(entry.outcome, 'persisted outcome').toBe('held')
+    expect(entry.reason, 'persisted reason').toBe('the restart is off')
+    expect(entry.trigger, 'persisted trigger').toBe('timer')
+    expect(entry.dry?.outcome, 'persisted dry outcome').toBe('restart')
+    expect(entry.dry?.trigger, 'persisted dry trigger').toBe('timer')
+    expect(pageErrors, 'no pageerror').toEqual([])
+  } finally {
+    page.off('framenavigated', onMainNav)
+    phase = 'pass'
+    for (const r of [...oldWrites.splice(0), ...newWrites.splice(0)]) await r.abort().catch(() => {})
+    await page.unroute(writePattern).catch(() => {})
     await cut.stop()
   }
 })
@@ -3252,20 +3377,32 @@ test('encrypted console record: warns/errors before and after wake ride heartbea
     expect(JSON.stringify(lines1), 'query secret and userinfo stripped before encryption').not.toMatch(new RegExp(`${fakeSecret}|alice:s3cr3t`))
     expect(lines1.find(l => l.level === 'error' && l.item === '#e2e_console_probe')?.text, 'error decrypted').toBe('probe error boom')
 
-    // Wake (hidden -> shown, 30 s hide: triggers wakeNudge, no probeLiveness write)
+    // Wake (hidden -> shown, 30 s hide: triggers wakeNudge's immediate write, no probeLiveness write)
     const writesBeforeWake = instanceWrites
     await setVisibility(page, 'hidden')
     await setVisibility(page, 'visible', 30_000)
     await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 15_000 }).toBe('ok')
+    await expect.poll(() => instanceWrites, { timeout: 10_000 }).toBe(writesBeforeWake + 1)
+    await page.evaluate(() =>
+      Promise.race([
+        window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for wake write')), 10_000)),
+      ])
+    )
     await page.evaluate(() => (window._item('#e2e_console_probe') as any).eval('emit_post_wake()'))
     await page.evaluate(() =>
       Promise.race([
         window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting after wake')), 10_000)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting after post-wake warn')), 10_000)),
       ])
     )
-    expect(instanceWrites, 'zero writes to instances/<id> across the wake').toBe(writesBeforeWake)
-    expect((await instanceRecord(instanceId)).device_name, 'stored doc unchanged across wake').toBe('console-rec-1')
+    expect(instanceWrites, 'zero extra writes from post-wake warning itself').toBe(writesBeforeWake + 1)
+    const recWake = await instanceRecord(instanceId)
+    expect(recWake.device_name, 'stored doc device_name unchanged').toBe('console-rec-1')
+    expect(recWake.wakes?.at(-1)?.outcome, 'wake outcome written by immediate wake publish').toBe('ok')
+    expect(recWake.wakes?.at(-1)?.time, 'wake time matches window._wake_nudge').toBe(
+      await page.evaluate(() => window._wake_nudge?.time ?? null)
+    )
 
     // Next heartbeat carries both pre-wake and post-wake warnings with their times and item
     await page.evaluate(() => {
@@ -3273,7 +3410,7 @@ test('encrypted console record: warns/errors before and after wake ride heartbea
       window.dispatchEvent(new Event('storage'))
     })
     await expect.poll(async () => (await instanceRecord(instanceId!)).device_name ?? null, { timeout: 15_000 }).toBe('console-rec-2')
-    expect(instanceWrites, 'exactly one heartbeat write after wake').toBe(writesBeforeWake + 1)
+    expect(instanceWrites, 'exactly one heartbeat write after post-wake warning').toBe(writesBeforeWake + 2)
 
     const rec2 = await instanceRecord(instanceId)
     expect(typeof rec2.console).toBe('string')
