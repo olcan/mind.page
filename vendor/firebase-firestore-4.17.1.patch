@@ -1,0 +1,282 @@
+diff --git a/packages/firestore/src/core/sync_engine_impl.ts b/packages/firestore/src/core/sync_engine_impl.ts
+index effcd43..b787d92 100644
+--- a/packages/firestore/src/core/sync_engine_impl.ts
++++ b/packages/firestore/src/core/sync_engine_impl.ts
+@@ -405,7 +405,8 @@ async function initializeViewAndComputeSnapshot(
+   const queryResult = await localStoreExecuteQuery(
+     syncEngineImpl.localStore,
+     query,
+-    /* usePreviousResults= */ true
++    /* usePreviousResults= */ true,
++    /* initializeReadTime= */ true
+   );
+   const view = new View(query, queryResult.remoteKeys);
+   const viewDocChanges = view.computeDocChanges(queryResult.documents);
+diff --git a/packages/firestore/src/local/local_store_impl.ts b/packages/firestore/src/local/local_store_impl.ts
+index caec24e..b178e62 100644
+--- a/packages/firestore/src/local/local_store_impl.ts
++++ b/packages/firestore/src/local/local_store_impl.ts
+@@ -17,7 +17,11 @@
+ 
+ import { User } from '../auth/user';
+ import { BundleConverter, BundledDocuments, NamedQuery } from '../core/bundle';
+-import { CorePipeline, getPipelineDocuments } from '../core/pipeline';
++import {
++  CorePipeline,
++  getPipelineCollectionId,
++  getPipelineDocuments
++} from '../core/pipeline';
+ import {
+   canonifyTargetOrPipeline,
+   isPipeline,
+@@ -25,7 +29,11 @@ import {
+   TargetOrPipeline,
+   targetOrPipelineEqual
+ } from '../core/pipeline-util';
+-import { newQueryForPath, queryToTarget } from '../core/query';
++import {
++  newQueryForPath,
++  queryCollectionGroup,
++  queryToTarget
++} from '../core/query';
+ import { SnapshotVersion } from '../core/snapshot_version';
+ import { Target } from '../core/target';
+ import { BatchId, TargetId } from '../core/types';
+@@ -1083,55 +1091,101 @@ export async function localStoreReleaseTarget(
+  *
+  * @param usePreviousResults - Whether results from previous executions can
+  * be used to optimize this query execution.
++ * @param initializeReadTime - Whether to establish the initial multi-tab
++ * collection group read time baseline from the Watch snapshot version read in
++ * the same transaction (only when the group has no baseline yet).
+  */
+ export function localStoreExecuteQuery(
+   localStore: LocalStore,
+   query: QueryOrPipeline,
+-  usePreviousResults: boolean
++  usePreviousResults: boolean,
++  initializeReadTime: boolean = false
+ ): Promise<QueryResult> {
+   const localStoreImpl = debugCast(localStore, LocalStoreImpl);
+   let lastLimboFreeSnapshotVersion = SnapshotVersion.min();
+   let remoteKeys = documentKeySet();
++  const collectionGroup = initializeReadTime
++    ? queryOrPipelineCollectionGroup(query)
++    : undefined;
++  let initialReadTime: SnapshotVersion | undefined;
+ 
+-  return localStoreImpl.persistence.runTransaction(
+-    'Execute query',
+-    'readwrite', // Use readwrite instead of readonly so indexes can be created
+-    txn => {
+-      return localStoreGetTargetData(
+-        localStoreImpl,
+-        txn,
+-        isPipeline(query) ? query : queryToTarget(query)
+-      )
+-        .next(targetData => {
+-          if (targetData) {
+-            lastLimboFreeSnapshotVersion =
+-              targetData.lastLimboFreeSnapshotVersion;
+-            return localStoreImpl.targetCache
+-              .getMatchingKeysForTargetId(txn, targetData.targetId)
+-              .next(result => {
+-                remoteKeys = result;
+-              });
+-          }
+-        })
+-        .next(() =>
+-          localStoreImpl.queryEngine.getDocumentsMatchingQuery(
+-            txn,
+-            query,
+-            usePreviousResults
+-              ? lastLimboFreeSnapshotVersion
+-              : SnapshotVersion.min(),
+-            usePreviousResults ? remoteKeys : documentKeySet()
+-          )
++  return localStoreImpl.persistence
++    .runTransaction(
++      'Execute query',
++      'readwrite', // Use readwrite instead of readonly so indexes can be created
++      txn => {
++        initialReadTime = undefined;
++        return localStoreGetTargetData(
++          localStoreImpl,
++          txn,
++          isPipeline(query) ? query : queryToTarget(query)
+         )
+-        .next(documents => {
+-          // TODO(pipeline): this needs to be adapted to support other pipeline flavors.
+-          // For now, only 'exact' flavor is supported and it is enough.
+-          setMaxReadTime(localStoreImpl, documents);
+-
+-          return { documents, remoteKeys };
+-        });
+-    }
+-  );
++          .next(targetData => {
++            if (targetData) {
++              lastLimboFreeSnapshotVersion =
++                targetData.lastLimboFreeSnapshotVersion;
++              return localStoreImpl.targetCache
++                .getMatchingKeysForTargetId(txn, targetData.targetId)
++                .next(result => {
++                  remoteKeys = result;
++                });
++            }
++          })
++          .next(() =>
++            localStoreImpl.queryEngine.getDocumentsMatchingQuery(
++              txn,
++              query,
++              usePreviousResults
++                ? lastLimboFreeSnapshotVersion
++                : SnapshotVersion.min(),
++              usePreviousResults ? remoteKeys : documentKeySet()
++            )
++          )
++          .next(documents => {
++            if (
++              collectionGroup !== undefined &&
++              !localStoreImpl.collectionGroupReadTime.has(collectionGroup) &&
++              localStoreImpl.persistence instanceof IndexedDbPersistence
++            ) {
++              return localStoreImpl.targetCache
++                .getLastRemoteSnapshotVersion(txn)
++                .next(checkpoint => {
++                  let max = SnapshotVersion.min();
++                  documents.forEach((_, doc) => {
++                    if (
++                      doc.readTime.compareTo(max) > 0 &&
++                      doc.readTime.compareTo(checkpoint) <= 0
++                    ) {
++                      max = doc.readTime;
++                    }
++                  });
++                  initialReadTime = max;
++                  return { documents, remoteKeys };
++                });
++            }
++            return { documents, remoteKeys };
++          });
++      }
++    )
++    .then(result => {
++      if (
++        collectionGroup !== undefined &&
++        initialReadTime !== undefined &&
++        !localStoreImpl.collectionGroupReadTime.has(collectionGroup)
++      ) {
++        logDebug(
++          LOG_TAG,
++          'Seeded watch-bounded collection group read time',
++          collectionGroup,
++          initialReadTime
++        );
++        localStoreImpl.collectionGroupReadTime.set(
++          collectionGroup,
++          initialReadTime
++        );
++      }
++      return result;
++    });
+ }
+ 
+ function applyWriteToRemoteDocuments(
+@@ -1289,34 +1343,73 @@ export function localStoreGetNewDocumentChanges(
+ 
+   return localStoreImpl.persistence
+     .runTransaction('Get new document changes', 'readonly', txn =>
+-      localStoreImpl.remoteDocuments.getAllFromCollectionGroup(
+-        txn,
+-        collectionGroup,
+-        newIndexOffsetSuccessorFromReadTime(readTime, INITIAL_LARGEST_BATCH_ID),
+-        /* limit= */ Number.MAX_SAFE_INTEGER
+-      )
++      localStoreImpl.targetCache
++        .getLastRemoteSnapshotVersion(txn)
++        .next(lastRemoteSnapshotVersion =>
++          localStoreImpl.remoteDocuments
++            .getAllFromCollectionGroup(
++              txn,
++              collectionGroup,
++              newIndexOffsetSuccessorFromReadTime(
++                readTime,
++                INITIAL_LARGEST_BATCH_ID
++              ),
++              /* limit= */ Number.MAX_SAFE_INTEGER
++            )
++            .next(changedDocs => {
++              let maxReadTime = SnapshotVersion.min();
++              changedDocs.forEach((_, doc) => {
++                if (doc.readTime.compareTo(maxReadTime) > 0) {
++                  maxReadTime = doc.readTime;
++                }
++              });
++              const localDocsPromise = changedDocs.isEmpty()
++                ? PersistencePromise.resolve<DocumentMap>(changedDocs)
++                : localStoreImpl.mutationQueue
++                    .checkEmpty(txn)
++                    .next(empty =>
++                      empty
++                        ? PersistencePromise.resolve<DocumentMap>(changedDocs)
++                        : localStoreImpl.localDocuments.getLocalViewOfDocuments(
++                            txn,
++                            changedDocs
++                          )
++                    );
++              return localDocsPromise.next(localDocs => ({
++                changedDocs: localDocs,
++                maxReadTime,
++                lastRemoteSnapshotVersion
++              }));
++            })
++        )
+     )
+-    .then(changedDocs => {
+-      setMaxReadTime(localStoreImpl, changedDocs);
++    .then(({ changedDocs, maxReadTime, lastRemoteSnapshotVersion }) => {
++      // Bound scan progress by the persisted Watch checkpoint read in the same
++      // transaction so a write acknowledgement stamped ahead of Watch cannot
++      // advance the cursor past a delayed Watch update.
++      const boundedReadTime =
++        maxReadTime.compareTo(lastRemoteSnapshotVersion) <= 0
++          ? maxReadTime
++          : lastRemoteSnapshotVersion;
++      const currentReadTime =
++        localStoreImpl.collectionGroupReadTime.get(collectionGroup) ||
++        SnapshotVersion.min();
++      if (boundedReadTime.compareTo(currentReadTime) > 0) {
++        localStoreImpl.collectionGroupReadTime.set(
++          collectionGroup,
++          boundedReadTime
++        );
++      }
+       return changedDocs;
+     });
+ }
+ 
+-/** Sets the collection group's maximum read time from the given documents. */
+-// PORTING NOTE: Multi-Tab only.
+-function setMaxReadTime(
+-  localStoreImpl: LocalStoreImpl,
+-  changedDocs: SortedMap<DocumentKey, Document>
+-): void {
+-  changedDocs.forEach((_, doc) => {
+-    const collectionGroup = doc.key.getCollectionGroup();
+-    const readTime =
+-      localStoreImpl.collectionGroupReadTime.get(collectionGroup) ||
+-      SnapshotVersion.min();
+-    if (doc.readTime.compareTo(readTime) > 0) {
+-      localStoreImpl.collectionGroupReadTime.set(collectionGroup, doc.readTime);
+-    }
+-  });
++function queryOrPipelineCollectionGroup(
++  query: QueryOrPipeline
++): string | undefined {
++  return isPipeline(query)
++    ? getPipelineCollectionId(query)
++    : queryCollectionGroup(query);
+ }
+ 
+ /**

@@ -1323,6 +1323,67 @@ test('a second tab sharing the persistent cache, a secondary, confirms on its ow
   }
 })
 
+test('a page starting signed in runs the carried @firebase/firestore patch and logs its read-time marker', async ({
+  page,
+}) => {
+  // Sign in first so the reloaded page starts already signed in; enable Firestore debug logging
+  // synchronously when client-globals.ts exposes setLogLevel, before index.svelte subscribes to
+  // items, without replacing index.svelte's firebase.onLog handler.
+  await loadAdmin(page)
+  const logs: string[] = []
+  page.on('console', msg => logs.push(msg.text()))
+  await page.addInitScript(() => {
+    let fb: any
+    Object.defineProperty(window, 'firebase', {
+      configurable: true,
+      enumerable: true,
+      get: () => fb,
+      set(value) {
+        fb = value
+        if (!value || typeof value !== 'object') return
+        let fs: any
+        Object.defineProperty(value, 'firestore', {
+          configurable: true,
+          enumerable: true,
+          get: () => fs,
+          set(fsObj) {
+            fs = fsObj
+            if (!fsObj || typeof fsObj !== 'object') return
+            Object.defineProperty(fsObj, 'setLogLevel', {
+              configurable: true,
+              enumerable: true,
+              set(fn) {
+                Object.defineProperty(fsObj, 'setLogLevel', {
+                  configurable: true,
+                  enumerable: true,
+                  writable: true,
+                  value: fn,
+                })
+                fn('debug')
+              },
+            })
+          },
+        })
+      },
+    })
+  })
+  await page.reload()
+  await waitForApp(page)
+  await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+  expect(
+    await page.evaluate(() => Boolean((window as any).firebase?.auth?.getAuth((window as any).firebase)?.currentUser) && !window._readonly),
+    'reloaded page started with a signed-in test account'
+  ).toBe(true)
+  expect(
+    logs.some(line => line.includes('@firebase/firestore')),
+    'Firestore debug logging is active on the signed-in page'
+  ).toBe(true)
+  expect(
+    logs.some(line => line.includes('Seeded watch-bounded collection group read time') && line.includes('items')),
+    'built app logged the carried @firebase/firestore watch-bounded read-time marker for items'
+  ).toBe(true)
+})
+
 // `/_rename #tag #new_tag` (index.svelte): which text is a tag and how it is renamed is the table of
 // tests/unit/tag_rename.spec.ts; the two rows below hold what a table cannot, the command in the page:
 // its dialog, its refusals and what a confirmed rename does to the items and their documents
