@@ -137,12 +137,15 @@ const BIN_LAYOUT_SECRET = secretFor(BIN_LAYOUT_USER, PHRASE)
 // the selected delegated item-meta header line row's own account
 const META_USER: TestUser = { uid: 'tasks_item_meta_e2e', displayName: 'Tasks Item Meta', email: 'tasks_item_meta@e2e.test' }
 const META_SECRET = secretFor(META_USER, PHRASE)
+// the bar-rows handed-count fit row's own account: #todoer + #key_buttons + peer window + voice/talk
+const BAR_ROWS_USER: TestUser = { uid: 'tasks_bar_rows_e2e', displayName: 'Tasks Bar Rows', email: 'tasks_bar_rows@e2e.test' }
+const BAR_ROWS_SECRET = secretFor(BAR_ROWS_USER, PHRASE)
 
 type Command = { doc: string; wrapper: { name: string; item: Record<string, any> }; raw: Record<string, any> }
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, ALT_TALK_PLAIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, WINDOW_SLEEP_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER, BIN_GRAB_USER, BIN_LAYOUT_USER, META_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, ALT_TALK_PLAIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, WINDOW_SLEEP_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER, BIN_GRAB_USER, BIN_LAYOUT_USER, META_USER, BAR_ROWS_USER]) {
     // (in batches: deleted one by one, the 600 documents that the file leaves took 30 to 120 ms each
     // on a quiet machine, the best part of a minute in all, and this hook has two)
     const docs = (await db.collection('items').where('user', '==', uid).get()).docs
@@ -5396,17 +5399,12 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       ;(window as any)._vault_sparkle?.show?.()
     })
     await expect(page.locator('[data-vault-sparkle="node"]'), 'desktop sparkle visible').toBeVisible()
-    const desktopCorners = await page.evaluate(() => {
-      const box = (sel: string) => {
-        const r = document.querySelector(sel)!.getBoundingClientRect()
-        return [Math.round(window.innerWidth - r.right), Math.round(window.innerHeight - r.bottom), Math.round(r.width), Math.round(r.height)]
-      }
-      return { sparkle: box('[data-vault-sparkle="node"]'), reload: box('[data-key-buttons="reload"]') }
+    await expect(page.locator('[data-key-buttons="reload"]'), 'desktop hides reload button').toBeHidden()
+    const desktopSparkle = await page.evaluate(() => {
+      const r = document.querySelector('[data-vault-sparkle="node"]')!.getBoundingClientRect()
+      return [Math.round(window.innerWidth - r.right), Math.round(window.innerHeight - r.bottom), Math.round(r.width), Math.round(r.height)]
     })
-    expect(desktopCorners, 'desktop corner buttons are 24 px, reload a group gap (18 px) left of sparkle').toEqual({
-      sparkle: [14, 10, 24, 24],
-      reload: [14 + 24 + 18, 10, 24, 24],
-    })
+    expect(desktopSparkle, 'desktop sparkle corner button is 24 px at 14/10').toEqual([14, 10, 24, 24])
 
     for (const text of ['#done completed items', '#bl_task\n#todo fix the cache', '#bl_other\n#todo write the release note', '#bl_third\n#todo a todo to delete', '#bl_note an item no list holds']) {
       await page.evaluate(text => void window._create(text), text)
@@ -5949,7 +5947,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     expect([wideFew.visual, wideFew.gaps, wideFew.paneWidth, wideFew.gapToStrip], 'wide reply row has 18 px group gap before up/down').toEqual([
       ['bell', 'history', 'dnd', 'up', 'down'],
       [6, 6, 18, 6],
-      514,
+      472,
       18,
     ])
     await guest('down').click()
@@ -5967,7 +5965,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       wideFew.down,
       wideFew.groupLeft! - 90,
       wideFew.paneLeft! - 90,
-      604,
+      562,
       18,
     ])
     // clicking bare glass in the wider 18 px gap before up never reaches the page
@@ -6020,11 +6018,11 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       'bell', 'history', 'agent', 'done', 'snooze', 'cancel', 'dnd', 'up', 'down',
     ])
     const wideBell = await guestBoxes()
-    expect([wideBell.up, wideBell.down, wideBell.groupLeft, wideBell.paneWidth, wideBell.gaps], '9-button belled todo keeps up/down fixed and widens glass to 634').toEqual([
+    expect([wideBell.up, wideBell.down, wideBell.groupLeft, wideBell.paneWidth, wideBell.gaps], '9-button belled todo keeps up/down fixed and widens glass to 592').toEqual([
       wideFew.up,
       wideFew.down,
       wideFew.groupLeft! - 120,
-      634,
+      592,
       [6, 6, 6, 6, 6, 6, 18, 6],
     ])
 
@@ -6345,17 +6343,18 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       'rgb(102, 170, 255)',
       'rgba(102, 170, 255, 0.15)',
     ])
-    // intermediate desktop window (538 px): below w_piece(10, split)=664 px, so even the 6-button
-    // delegated row stands on the second row (same row as the 8-button main row, with full-width
-    // lower strip glass, clip and frame) and Down stays under the same point across steps
-    await page.setViewportSize({ width: 538, height: 800 })
-    await expect.poll(() => guestState().then(s => [s.cls, s.bgCls, s.floorShown]), { message: 'intermediate 538 px window puts 6-button delegated row on second row', timeout: 5_000 }).toEqual([
+    // intermediate desktop window (496 px): below w_piece(6, split)=502 px, so the 6-button
+    // delegated row stands on the second row (as does the 8-button main row, w_piece=562 px,
+    // with full-width lower strip glass, clip and frame drawn to fit_w=502 px) and Down stays
+    // under the same point across steps
+    await page.setViewportSize({ width: 496, height: 800 })
+    await expect.poll(() => guestState().then(s => [s.cls, s.bgCls, s.floorShown]), { message: 'intermediate 496 px window puts 6-button delegated row on second row', timeout: 5_000 }).toEqual([
       'key-buttons-guests floor',
       'key-buttons-bg desktop floor',
       true,
     ])
     const narrowFew = await guestBoxes()
-    const stripSpan538 = await page.evaluate(() => {
+    const stripSpan496 = await page.evaluate(() => {
       const pane = document.querySelector('.key-buttons-bg-pane') as HTMLElement | null
       const border = document.querySelector('.key-buttons-bg-svg.floor > path:last-of-type') as SVGPathElement | null
       return {
@@ -6365,17 +6364,17 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       }
     })
     expect(
-      [narrowFew.visual, narrowFew.gaps, narrowFew.groupLeft, narrowFew.floorWidth, stripSpan538],
-      '538 px second row puts up/down first at left 14 with 18 px group gap, 214 px floor, and unified two-floor strip spanning >= 538 px',
+      [narrowFew.visual, narrowFew.gaps, narrowFew.groupLeft, narrowFew.floorWidth, stripSpan496],
+      '496 px second row puts up/down first at left 14 with 18 px group gap, 214 px floor, and unified two-floor strip spanning 502 px',
     ).toEqual([
       ['up', 'down', 'history', 'agent', 'owner', 'dnd'],
       [6, 18, 6, 6, 6],
       14,
       214,
       {
-        paneWidth: 538,
-        clipPath: 'path("M 0 0 H 202 A 12 12 0 0 1 214 12 V 32 A 12 12 0 0 0 226 44 H 664 V 88 H 0 Z")',
-        borderWidth: 664,
+        paneWidth: 496,
+        clipPath: 'path("M 0 0 H 202 A 12 12 0 0 1 214 12 V 32 A 12 12 0 0 0 226 44 H 502 V 88 H 0 Z")',
+        borderWidth: 502,
       },
     ])
     const hitAt = (box: { left: number; top: number; width: number; height: number }) =>
@@ -6386,21 +6385,21 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     const downBefore = narrowFew.down!
     const upBefore = narrowFew.up!
     await guest('down').click()
-    await expect.poll(() => guestState().then(s => s.names), { message: '538 px down steps to main row with 8 buttons', timeout: 5_000 }).toEqual([
+    await expect.poll(() => guestState().then(s => s.names), { message: '496 px down steps to main row with 8 buttons', timeout: 5_000 }).toEqual([
       'history', 'agent', 'done', 'snooze', 'cancel', 'dnd', 'up', 'down',
     ])
     const narrowMore = await guestBoxes()
     expect(
       [narrowMore.visual, narrowMore.gaps, narrowMore.up, narrowMore.down, narrowMore.floorWidth, await hitAt(downBefore)],
-      '538 px second row keeps up/down fixed at left, widens floor to 274 px, and keeps original Down point on Down',
+      '496 px second row keeps up/down fixed at left, widens floor to 274 px, and keeps original Down point on Down',
     ).toEqual([['up', 'down', 'history', 'agent', 'done', 'snooze', 'cancel', 'dnd'], [6, 18, 6, 6, 6, 6, 6], upBefore, downBefore, 274, 'down'])
     await guest('up').click()
-    await expect.poll(boxNow, { message: '538 px up steps back to delegated row', timeout: 5_000 }).toBe('#bl_other')
+    await expect.poll(boxNow, { message: '496 px up steps back to delegated row', timeout: 5_000 }).toBe('#bl_other')
     await expect.poll(() => guestState().then(s => s.names), { timeout: 5_000 }).toEqual(['history', 'agent', 'owner', 'dnd', 'up', 'down'])
     const narrowBack = await guestBoxes()
     expect(
       [narrowBack.up, narrowBack.down, narrowBack.floorWidth, await hitAt(downBefore), await hitAt(upBefore)],
-      '538 px up back keeps up/down fixed under their original points and restores 214 px floor',
+      '496 px up back keeps up/down fixed under their original points and restores 214 px floor',
     ).toEqual([upBefore, downBefore, 214, 'down', 'up'])
     const floorHit = await page.evaluate(() => {
       const b = document.querySelector('.key-buttons-guests > button[data-guest="owner"]')!.getBoundingClientRect()
@@ -9959,6 +9958,41 @@ test('voice chat button and Shift+V call window._voice_talk for named todo, name
           timeout: 5_000,
         })
         .toBe('voice')
+      // With both voice functions present, #vt_item hands 10 split buttons (w_piece(10, split) = 622) with no max field:
+      // drops to two rows at 621 px, then returns to ONE row at 719 px with reload hidden and every button inside
+      await page.setViewportSize({ width: 621, height: 800 })
+      await expect
+        .poll(() => page.evaluate(() => [window.innerWidth, document.querySelector('.key-buttons-guests')?.className ?? null]), {
+          message: 'at 621 px (1 px below w_piece(10, split)=622), real todoer + key_buttons uses second row',
+          timeout: 5_000,
+        })
+        .toEqual([621, 'key-buttons-guests floor'])
+      await page.setViewportSize({ width: 719, height: 800 })
+      await expect
+        .poll(
+          () =>
+            page.evaluate(() => {
+              const g = document.querySelector('.key-buttons-guests') as HTMLElement | null
+              const s = document.querySelector('.key-buttons-nav') as HTMLElement | null
+              const bg = document.querySelector('.key-buttons-bg') as HTMLElement | null
+              const r = document.querySelector('[data-key-buttons="reload"]') as HTMLElement | null
+              const vis = [...(g?.children ?? [])].filter(el => !(el as HTMLElement).hidden)
+              const all = [...vis, ...(s?.children ?? [])].map(el => el.getBoundingClientRect())
+              return {
+                width: window.innerWidth,
+                hasMax: 'max' in ((window as any)._key_buttons_guests ?? {}),
+                visCount: vis.length,
+                cls: g?.className ?? null,
+                bgCls: bg?.className ?? null,
+                reloadHidden: r?.hidden ?? null,
+                sameRow: all.length > 0 && all.every(b => Math.round(b.top - all[0].top) === 0),
+                allInside: all.length > 0 && all.every(b => b.left >= 0 && b.right <= window.innerWidth),
+              }
+            }),
+          { message: 'at 719 px with both voice hooks, real todoer + key_buttons stays on one row with reload hidden and no max', timeout: 5_000 },
+        )
+        .toEqual({ width: 719, hasMax: false, visCount: 10, cls: 'key-buttons-guests', bgCls: 'key-buttons-bg desktop split', reloadHidden: true, sameRow: true, allInside: true })
+      await page.setViewportSize({ width: 1280, height: 800 })
       if (shotsDir) {
         mkdirSync(shotsDir, { recursive: true })
         await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
@@ -9983,7 +10017,7 @@ test('voice chat button and Shift+V call window._voice_talk for named todo, name
       }
     } finally {
       await page.evaluate(() => void delete (window as any)._voice)
-      if (shotsDir) await page.setViewportSize({ width: 1280, height: 800 })
+      await page.setViewportSize({ width: 1280, height: 800 })
     }
 
     // Second page without window._voice_talk: no talk button and Shift+V is not claimed
@@ -19508,4 +19542,253 @@ test('wait button and drag onto do-not-disturb row hold standing todos behind th
   } finally {
     await context.close()
   }
+})
+
+test('desktop bar fits by handed count: 8 buttons inline and 12 on two rows at 677 px, 12 inline at 719 px, and linked steps keep scroll bounded', async ({ browser }) => {
+  const db = firestore()
+  const deleteDocs = async (ids: Iterable<string>) => {
+    const list = [...new Set(ids)]
+    let failed = 0
+    for (let i = 0; i < list.length; i += 400) {
+      const slice = list.slice(i, i + 400)
+      const batch = db.batch()
+      for (const id of slice) batch.delete(db.collection('items').doc(id))
+      await batch.commit().catch(() => void (failed += slice.length))
+    }
+    return failed
+  }
+  await deleteDocs((await db.collection('items').where('user', '==', BAR_ROWS_USER.uid).get()).docs.map(d => d.id))
+  await db.collection('users').doc(BAR_ROWS_USER.uid).delete()
+
+  const context = await browser.newContext({ viewport: { width: 677, height: 800 }, deviceScaleFactor: 2, hasTouch: false })
+  const page = await context.newPage()
+  let peer: Page | null = null
+  const rowDialogs: string[] = []
+  const errors: string[] = []
+  const createdIds = new Set<string>()
+  let undeleted = 0
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+  const projectId = laneProjectId()
+  const watch = (p: Page, tag: string) => {
+    p.on('dialog', d => (d.type() == 'beforeunload' ? void d.accept() : (rowDialogs.push(`${tag}: ${d.type()}: ${d.message()}`), void d.dismiss())))
+    p.on('console', m => {
+      if (m.type() != 'error' || /ERR_NAME_NOT_RESOLVED|#template\/example/.test(m.text())) return
+      if (!isEmulatorChannel400({ text: m.text(), location: m.location(), argsCount: m.args().length }, { emulatorHost, projectId })) errors.push(`${tag}: ${m.text()}`)
+    })
+    p.on('pageerror', err => void errors.push(`${tag}: pageerror: ${err.message}`))
+  }
+  watch(page, 'p1')
+
+  const allSaved = async () => {
+    await expect.poll(() => page.evaluate(() => window.__items.every((i: any) => i.savedId && !i.saving && !i.saveTask && !i.unackedWrites?.length)), { timeout: 60_000 }).toBe(true)
+    for (const id of await page.evaluate(() => ((window as any).__items as any[]).map(i => i.savedId).filter(Boolean) as string[])) createdIds.add(id)
+  }
+  const settle = () => page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+  const measureBar = () =>
+    page.evaluate(() => {
+      const g = document.querySelector('.key-buttons-guests') as HTMLElement | null
+      const bg = document.querySelector('.key-buttons-bg') as HTMLElement | null
+      const pane = bg?.querySelector('.key-buttons-bg-pane') as HTMLElement | null
+      const floor = bg?.querySelector('.key-buttons-bg-floor') as HTMLElement | null
+      const nav = document.querySelector('.key-buttons-nav') as HTMLElement | null
+      const reload = document.querySelector('[data-key-buttons="reload"]') as HTMLElement | null
+      const vis = g ? ([...g.children].filter(el => !(el as HTMLElement).hidden) as HTMLElement[]) : []
+      const navBtns = nav ? ([...nav.children].filter(el => !(el as HTMLElement).hidden) as HTMLElement[]) : []
+      const rects = [...vis, ...navBtns].map(el => el.getBoundingClientRect())
+      const gr = g?.getBoundingClientRect() ?? null
+      const nr = nav?.getBoundingClientRect() ?? null
+      return {
+        cls: g?.className ?? null,
+        bgCls: bg?.className ?? null,
+        floorShown: !!floor && getComputedStyle(floor).display != 'none',
+        reloadHidden: reload?.hidden ?? null,
+        hasMax: 'max' in ((window as any)._key_buttons_guests ?? {}),
+        visNames: vis.map(el => el.dataset.guest ?? ''),
+        sameRow: rects.length > 0 && rects.every(r => Math.round(r.top - rects[0]!.top) === 0),
+        allInside: rects.length > 0 && rects.every(r => r.left >= 0 && r.right <= window.innerWidth),
+        gapToNav: gr && nr ? Math.round(nr.left - gr.right) : null,
+        aboveNav: !!(gr && nr && gr.bottom < nr.top),
+        paneWidth: pane ? Math.round(pane.getBoundingClientRect().width) : null,
+        floorWidth: floor ? Math.round(floor.getBoundingClientRect().width) : null,
+      }
+    })
+
+  try {
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+    await page.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(page, BAR_ROWS_USER)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+    expect(await page.evaluate(() => matchMedia('(pointer: coarse)').matches), 'desktop context has fine pointer').toBe(false)
+    for (const name of ['todoer', 'key_buttons', 'vault']) expect(await install(page, name), `/_install ${name}`).toBeNull()
+    await allSaved()
+
+    await page.addInitScript(() => {
+      const w = window as any
+      w._voice = () => new Promise(() => {})
+      w._voice_talk = () => {}
+    })
+    await page.reload()
+    await loaded(page)
+    errors.length = 0
+
+    await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => page.locator('.todoer-widget').count(), { timeout: 30_000 }).toBe(2)
+    await expect.poll(() => page.evaluate(() => { const st = (window._item('#todoer') as any)?._global_store; return (st?.rows_since ?? 0) > 0 && !!st?.bells_base }), { timeout: 30_000 }).toBe(true)
+
+    await page.evaluate(t => void window._create(t), `#br_max\n#todo fullest toolbar check\n${encodeInert('agent\nSpoken reply for max.')}`)
+    await page.evaluate(t => void window._create(t), `#br_reply/0 #_chat #_agent/vault\n<<user>> hi\n<<agent('vault/default · run ab12cd34 · 1s')>>\n${encodeInert('The reply.')}`)
+    await expect.poll(() => savedId(page, '#br_max'), { timeout: 30_000 }).toBeTruthy()
+    await expect.poll(() => savedId(page, '#br_reply/0'), { timeout: 30_000 }).toBeTruthy()
+    const [maxSavedId, replySavedId] = [(await savedId(page, '#br_max'))!, (await savedId(page, '#br_reply/0'))!]
+    const maxStoreDoc = (await storeDocId(`global_store_${maxSavedId}`, BAR_ROWS_USER, BAR_ROWS_SECRET)) ?? 'e2e-bar-rows-store-max'
+    createdIds.add(maxStoreDoc)
+    await writeStore(maxStoreDoc, `global_store_${maxSavedId}`, { _agent: { state: { held: 'owner', reason: 'question', epoch: 1, rev: 2, surfaced: 1, updated: Date.now() } } }, BAR_ROWS_USER, BAR_ROWS_SECRET)
+
+    const mainWidget = page.locator('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget').first()
+    await expect(mainWidget.locator('.list-item-container', { hasText: 'fullest toolbar check' }).locator('mark.waits')).toHaveText('question', { timeout: 30_000 })
+    await expect(mainWidget.locator('.list-item-container[data-waits="reply"]')).toHaveCount(1, { timeout: 30_000 })
+    await expect.poll(() => page.evaluate(([a, b]) => {
+      const id = document.querySelector('.todoer-widget')?.closest('.super-container')?.id?.replace(/^super-container-/, '')
+      const ord = ((id ? (window._item(id, true) as any) : null)?._global_store?._todoer?.['#todo'] ?? '').split(',').filter(Boolean)
+      return ord.includes(a) && ord.includes(b)
+    }, [maxSavedId, replySavedId] as const), { timeout: 15_000 }).toBe(true)
+
+    await page.evaluate(() => { for (let i = 1; i <= 14; i++) window._create(`#br_pad_${i}\n#todo filler row ${i}`) })
+    await expect.poll(() => savedId(page, '#br_pad_14'), { timeout: 60_000 }).toBeTruthy()
+    await allSaved()
+    const mainRowNames = () => page.evaluate(() => [...(document.querySelector('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget')?.querySelectorAll('.list > .list-item-container[data-id]') ?? [])].map(r => window._item(r.getAttribute('data-id')!, true)?.name ?? null))
+    await expect.poll(() => mainRowNames().then(r => r.length), { timeout: 20_000 }).toBe(16)
+
+    peer = await context.newPage()
+    watch(peer, 'p2')
+    expect(await interceptMindItems(peer), 'mind.items local checkout on peer').toBe(true)
+    await peer.goto(page.url().replace(/[?#].*$/, ''))
+    await loaded(peer)
+    await expect.poll(() => page.evaluate(() => (window as any)._todoer_windows?.peers?.size ?? 0), { timeout: 15_000 }).toBe(1)
+    await page.bringToFront()
+
+    // 1. Transition at 677 px (5 px below w_piece(12, split)=682, 7 px above unsplit 670, 115 px above 8 split=562):
+    //    8 buttons fit on ONE row, 12 move to TWO rows, and at 719 px 12 return to ONE row
+    const expected8 = ['bell', 'history', 'talk', 'voice', 'dnd', 'window', 'up', 'down']
+    const expected12 = ['bell', 'history', 'talk', 'voice', 'agent', 'done', 'snooze', 'cancel', 'dnd', 'window', 'up', 'down']
+    await userSet(page, '#br_reply/0')
+    await expect.poll(() => measureBar().then(m => m.visNames), { timeout: 10_000 }).toEqual(expected8)
+    await settle()
+    const few677 = await measureBar()
+    expect(
+      { cls: few677.cls, bgCls: few677.bgCls, floorShown: few677.floorShown, reloadHidden: few677.reloadHidden, hasMax: few677.hasMax, sameRow: few677.sameRow, allInside: few677.allInside, gapToNav: few677.gapToNav, paneWidth: few677.paneWidth },
+      '677 px keeps 8 split buttons inline on one row (w_piece(8, split)=562) with reload hidden and no max field',
+    ).toEqual({ cls: 'key-buttons-guests', bgCls: 'key-buttons-bg desktop split', floorShown: false, reloadHidden: true, hasMax: false, sameRow: true, allInside: true, gapToNav: 18, paneWidth: 562 })
+
+    await userSet(page, '#br_max')
+    await expect.poll(() => measureBar().then(m => m.visNames), { timeout: 10_000 }).toEqual(expected12)
+    await settle()
+    const full677 = await measureBar()
+    expect(
+      { cls: full677.cls, bgCls: full677.bgCls, floorShown: full677.floorShown, reloadHidden: full677.reloadHidden, aboveNav: full677.aboveNav, floorWidth: full677.floorWidth },
+      '677 px moves 12 split buttons to second row (w_piece(12, split)=682 > 677)',
+    ).toEqual({ cls: 'key-buttons-guests floor', bgCls: 'key-buttons-bg desktop floor', floorShown: true, reloadHidden: true, aboveNav: true, floorWidth: 394 })
+
+    await page.setViewportSize({ width: 719, height: 800 })
+    await expect.poll(() => page.evaluate(() => window.innerWidth), { timeout: 5_000 }).toBe(719)
+    await settle()
+    const full719 = await measureBar()
+    expect(
+      { cls: full719.cls, bgCls: full719.bgCls, floorShown: full719.floorShown, reloadHidden: full719.reloadHidden, sameRow: full719.sameRow, allInside: full719.allInside, paneWidth: full719.paneWidth },
+      '719 px keeps 12 split buttons on one row (w_piece(12, split)=682 <= 719) with reload hidden',
+    ).toEqual({ cls: 'key-buttons-guests', bgCls: 'key-buttons-bg desktop split', floorShown: false, reloadHidden: true, sameRow: true, allInside: true, paneWidth: 682 })
+
+    // 2. Linked stepping both ways at 677x420: clear of the bar (0 scroll) and near the bar's top edge (bounded scroll)
+    await page.setViewportSize({ width: 677, height: 420 })
+    await expect.poll(() => page.evaluate(() => [window.innerWidth, window.innerHeight]), { timeout: 5_000 }).toEqual([677, 420])
+    await userSet(page, '')
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await page.keyboard.press('w')
+    await expect.poll(() => page.evaluate(() => !!sessionStorage.getItem('mindpage_todoer_send')), { timeout: 5_000 }).toBe(true)
+
+    const rows = await mainRowNames()
+    const [idxReply, idxMax] = [rows.indexOf('#br_reply/0'), rows.indexOf('#br_max')]
+    expect(Math.abs(idxMax - idxReply), '#br_reply/0 and #br_max are adjacent rows in main list').toBe(1)
+    const [toMaxKey, toReplyKey] = idxMax > idxReply ? ['j', 'k'] : ['k', 'j']
+    const stepMeasure = () =>
+      page.evaluate(() => {
+        const row = document.querySelector('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget .list-item-container.selected') as HTMLElement | null
+        const g = document.querySelector('.key-buttons-guests') as HTMLElement | null
+        const floor = document.querySelector('.key-buttons-bg > .key-buttons-bg-floor') as HTMLElement | null
+        const pane = document.querySelector('.key-buttons-bg > .key-buttons-bg-pane') as HTMLElement | null
+        const rb = row?.getBoundingClientRect() ?? null
+        return {
+          name: row ? window._item(row.getAttribute('data-id')!, true)?.name ?? null : null,
+          visCount: g ? [...g.children].filter(el => !(el as HTMLElement).hidden).length : 0,
+          floorShown: !!floor && getComputedStyle(floor).display != 'none',
+          scrollTop: Math.round(document.body.scrollTop * 10) / 10,
+          rowTop: rb ? Math.round(rb.top * 10) / 10 : null,
+          rowBottom: rb ? Math.round(rb.bottom * 10) / 10 : null,
+          stripTop: pane ? Math.round(pane.getBoundingClientRect().top * 10) / 10 : null,
+        }
+      })
+    const runSteps = async (plan: readonly (readonly [string, string, number, boolean])[]) => {
+      await settle()
+      const out = [await stepMeasure()]
+      for (const [key, wantName, wantVisCount, wantFloor] of plan) {
+        await page.keyboard.press(key)
+        await expect.poll(() => stepMeasure().then(s => [s.name, s.visCount, s.floorShown]), { timeout: 5_000 }).toEqual([wantName, wantVisCount, wantFloor])
+        await settle()
+        out.push(await stepMeasure())
+      }
+      return out
+    }
+
+    await mainWidget.locator('.list-item-container[data-waits="reply"] .list-item').click()
+    await expect.poll(() => stepMeasure().then(s => [s.name, s.visCount, s.floorShown]), { timeout: 5_000 }).toEqual(['#br_reply/0', 8, false])
+
+    await page.evaluate(() => {
+      ;(window as any)._todoer_windows?.hold?.()
+      const row = document.querySelector('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget .list-item-container.selected') as HTMLElement
+      document.body.scrollTop = Math.max(0, document.body.scrollTop + row.getBoundingClientRect().top - 120)
+    })
+    const clearSteps = await runSteps([[toMaxKey, '#br_max', 12, true], [toReplyKey, '#br_reply/0', 8, false], [toMaxKey, '#br_max', 12, true], [toReplyKey, '#br_reply/0', 8, false]])
+    expect(clearSteps.map(s => s.scrollTop), 'stepping between 8 and 12 clear of the 2-row bar moves scrollTop by 0').toEqual(Array(5).fill(clearSteps[0]!.scrollTop))
+    expect([clearSteps[2]!.rowTop, clearSteps[3]!.rowTop], 'row tops stay unchanged across clear round-trips').toEqual([clearSteps[0]!.rowTop, clearSteps[1]!.rowTop])
+
+    const beforeNearMaxBottom = await page.evaluate(maxId => {
+      ;(window as any)._todoer_windows?.hold?.()
+      const row = [...document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget .list-item-container[data-id]')].find(
+        el => window._item(el.getAttribute('data-id')!, true)?.saved_id === maxId,
+      ) as HTMLElement
+      document.body.scrollTop = Math.max(0, Math.round(document.body.scrollTop + row.getBoundingClientRect().bottom - 366))
+      return Math.round(row.getBoundingClientRect().bottom * 10) / 10
+    }, maxSavedId)
+    const nearSteps = await runSteps([[toMaxKey, '#br_max', 12, true], [toReplyKey, '#br_reply/0', 8, false], [toMaxKey, '#br_max', 12, true]])
+    expect(beforeNearMaxBottom, '#br_max bottom starts between 2-row and 1-row strip tops').toBeGreaterThan(nearSteps[1]!.stripTop!)
+    expect(beforeNearMaxBottom, '#br_max bottom starts above 1-row strip top').toBeLessThan(nearSteps[0]!.stripTop!)
+    expect(nearSteps[1]!.rowBottom!, '#br_max clears the 2-row bar + 8 px edge').toBeLessThanOrEqual(nearSteps[1]!.stripTop! - 8 + 2)
+    const scrollGrowth = nearSteps[1]!.scrollTop - nearSteps[0]!.scrollTop
+    const expectedDelta = beforeNearMaxBottom - nearSteps[1]!.stripTop! + 8
+    expect(Math.abs(scrollGrowth - expectedDelta), `scroll increase (${scrollGrowth}) matches bar growth + 8 px clearance (${expectedDelta}) within 2 px`).toBeLessThanOrEqual(2)
+    expect([nearSteps[2]!.scrollTop, nearSteps[3]!.scrollTop], 'stepping back to 8 and again to clear 12 keeps scroll position').toEqual([nearSteps[1]!.scrollTop, nearSteps[1]!.scrollTop])
+
+    await page.keyboard.press('w')
+    await expect.poll(() => page.evaluate(() => sessionStorage.getItem('mindpage_todoer_send')), { timeout: 5_000 }).toBeNull()
+    expect([rowDialogs, errors], 'no unexpected dialogs or errors on bar-rows row').toEqual([[], []])
+  } finally {
+    for (const p of [peer, page]) {
+      if (!p) continue
+      const left = await p.evaluate(() => {
+        const all = ((window as any).__items as any[]) ?? []
+        const ids = all.map(i => i.savedId).filter(Boolean) as string[]
+        for (const id of all.map(i => i.id)) window._item(id, true)?.delete(false)
+        return ids
+      }).catch(() => [] as string[])
+      for (const id of left) createdIds.add(id)
+    }
+    const remaining = await db.collection('items').where('user', '==', BAR_ROWS_USER.uid).get().catch(() => null)
+    if (remaining) for (const doc of remaining.docs) createdIds.add(doc.id)
+    undeleted += await deleteDocs(createdIds)
+    await db.collection('users').doc(BAR_ROWS_USER.uid).delete().catch(() => void undeleted++)
+    await context.close()
+  }
+  expect(undeleted, 'all bar-rows item docs and user doc deleted on the server').toBe(0)
 })

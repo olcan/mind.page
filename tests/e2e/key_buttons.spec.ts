@@ -36,8 +36,8 @@ const shot = async (page: Page, name: string, clip?: { x: number; y: number; wid
 // item, and a textarea of an item's own markup in a box of class `editor`) hides the main row
 // and the reload button and is offered no row: the field keeps its focus and what was typed (a
 // Shift+Space there is the field's own key), the MindBox its contents, and no item is made; (g) the reload
-// button, on the desktop page and on the phone: beside the #vault item's sparkle at the lower right
-// on a desktop, and at the lower left on a phone (the sparkle's mirror; no sparkle is drawn in this
+// button, hidden on the desktop page (no reload button on a device with a keyboard) and at the lower
+// left on a phone (the sparkle's mirror; no sparkle is drawn in this
 // lane), clear of the main row, hidden while the
 // keyboard is up; a tap reloads the page at once while nothing would be lost; with text typed
 // into an item's editor it asks first, in the app's dialog: cancelled, the page and the typed
@@ -405,16 +405,20 @@ test('the key buttons show on a phone, and a tap on one does what its key does',
   await expect(page.locator('#textarea-mindbox')).toHaveValue('x ')
   await page.evaluate(() => (window as any).MindBox.set(''))
 
-  // (g) the reload button: beside the sparkle on a desktop (24 px), and the row's size (32 px) on a phone,
-  // centred on the same point as the desktop corner button
+  // (g) the reload button: hidden on a desktop (no reload button on a device with a keyboard), and
+  // the row's size (32 px) at the lower left on a phone, centred on the sparkle's mirror point
   const reloadBox = (target: Page) => target.evaluate(selector => (box => [box.x, window.innerHeight - box.bottom, box.width, box.height])(document.querySelector(selector)!.getBoundingClientRect()), RELOAD)
-  const desktopReloadBox = (target: Page) => target.evaluate(selector => (box => [window.innerWidth - box.right, window.innerHeight - box.bottom, box.width, box.height])(document.querySelector(selector)!.getBoundingClientRect()), RELOAD)
-  await expect(page.locator(RELOAD), 'on a desktop too').toBeVisible()
-  expect(await desktopReloadBox(page), 'desktop reload button sits a group gap left of the sparkle').toEqual([SPARKLE[0] + SPARKLE[2] + LOOK.group, SPARKLE[1], SPARKLE[2], SPARKLE[3]])
+  await expect(page.locator(RELOAD), 'no reload button on a device with a keyboard').toBeHidden()
+  const desktopReload = await page.evaluate(selector => {
+    const btn = document.querySelector(selector) as HTMLButtonElement | null
+    const box = btn?.getBoundingClientRect()
+    btn?.focus()
+    return { hidden: btn?.hidden ?? null, size: box ? [box.width, box.height] : null, focused: document.activeElement === btn }
+  }, RELOAD)
+  expect(desktopReload, 'desktop reload button is hidden, zero-sized and cannot take focus').toEqual({ hidden: true, size: [0, 0], focused: false })
   await expect(phone.locator(RELOAD)).toBeVisible()
   const touchGrow = (LOOK.size - SPARKLE[2]) / 2
   expect(await reloadBox(phone), 'touch reload button matches row size (32 px), centred on desktop corner point').toEqual([SPARKLE[0] - touchGrow, SPARKLE[1] - touchGrow, LOOK.size, LOOK.size])
-  expect(await page.evaluate(selector => getComputedStyle(document.querySelector(selector)!).color, RELOAD), 'dim on desktop, as the idle sparkle is').toBe('rgba(255, 255, 255, 0.45)')
   expect(await phone.evaluate(selector => getComputedStyle(document.querySelector(selector)!).color, RELOAD), 'full white on a touch device (no hover, matching the row\'s buttons)').toBe('rgb(255, 255, 255)')
   const [row, button] = [(await bar.boundingBox())!, (await phone.locator(RELOAD).boundingBox())!]
   expect(row.x - (button.x + button.width), 'clear of the main row at this width').toBeGreaterThanOrEqual(LOOK.gap)
@@ -593,7 +597,8 @@ test('the key buttons show on a phone, and a tap on one does what its key does',
   const period = await page.evaluate(() => (window._item('#key_buttons', true) as any).eval('KEY_BUTTONS_TICK_MS') as number)
   await expect.poll(() => Date.now() - installed, { message: 'a period of the task since the install', timeout: period + 30_000 }).toBeGreaterThan(period + 2_000)
   expect(await page.evaluate(() => (window as any)._key_buttons?.disposed), 'the page has a live controller after a period of the task').toBe(false)
-  await expect(page.locator(RELOAD), 'and its button is drawn').toBeVisible()
+  await expect(page.locator(NAV_STRIP), 'and its desktop strip is drawn').toBeVisible()
+  await expect(page.locator(RELOAD), 'and reload stays hidden on desktop').toBeHidden()
   // the item deleted: its rows and its button go at its task's next look, in this tab and in the other
   await phone.evaluate(() => window._item('#key_buttons', true)!.delete(false))
   await expect(bar).toHaveCount(0, { timeout: 30_000 })
@@ -604,7 +609,7 @@ test('the key buttons show on a phone, and a tap on one does what its key does',
 })
 
 // navigation-arrow lights (green when valid, dim when not), always-shown desktop strip at the
-// lower right (three groups + reload beside the sparkle), tooltips, strip clicks and editing
+// lower right (three groups beside the sparkle, no reload button), tooltips, strip clicks and editing
 // guard, live updates on box and item changes, frosted-glass backdrop (one rounded right piece on
 // wide desktop, full strip below 480 px and on a phone, pointer-events pass-through), and phone parity
 test('navigation arrows light green or dim live, stay in place on desktop with frosted backdrop, and match on a phone', async ({ page, browser }) => {
@@ -659,7 +664,7 @@ test('navigation arrows light green or dim live, stay in place on desktop with f
   await expect(page.locator(NAV_STRIP), 'desktop nav strip visible').toBeVisible()
   await expect(page.locator(NAV_V), 'no old vertical desktop group on the page').toHaveCount(0)
   await expect(page.locator(NAV_H), 'no old horizontal desktop group on the page').toHaveCount(0)
-  await expect(page.locator(RELOAD), 'reload button visible').toBeVisible()
+  await expect(page.locator(RELOAD), 'no reload button on desktop').toBeHidden()
 
   // read icon state purely from computed styles (svg stroke colour + opacity), never class names
   const arrowLooks = (target: Page, selectors: string[]) =>
@@ -706,48 +711,48 @@ test('navigation arrows light green or dim live, stay in place on desktop with f
       [rowSel, LOOK.color] as const
     )
 
-  // positions and gaps of the seven-button desktop strip and the reload button beside the sparkle
+  // positions and gaps of the seven-button desktop strip beside the sparkle (no reload button)
   const desktopLayout = () =>
     page.evaluate(
-      ([reloadSel, stripSel]) => {
-        const r = document.querySelector(reloadSel)!.getBoundingClientRect()
+      ([reloadSel, stripSel, sparkleSize]) => {
+        const reload = document.querySelector(reloadSel) as HTMLElement | null
         const btns = Array.from(document.querySelectorAll(`${stripSel} > button`)) as HTMLElement[]
         const boxes = btns.map(b => b.getBoundingClientRect())
+        const last = boxes[boxes.length - 1]!
         const gaps: number[] = []
         for (let i = 1; i < boxes.length; i++) gaps.push(Math.round(boxes[i].x - (boxes[i - 1].x + boxes[i - 1].width)))
-        gaps.push(Math.round(r.x - (boxes[boxes.length - 1].x + boxes[boxes.length - 1].width)))
         return {
           names: btns.map(b => b.dataset.key ?? ''),
           sameRowAndSize: boxes.every(
             box =>
               box.width > 0 &&
               box.height > 0 &&
-              Math.round(box.y - r.y) === 0 &&
-              Math.round(box.width) === Math.round(r.width) &&
-              Math.round(box.height) === Math.round(r.height)
+              Math.round(box.y - boxes[0].y) === 0 &&
+              Math.round(box.width) === sparkleSize &&
+              Math.round(box.height) === sparkleSize
           ),
-          reloadRight: Math.round(window.innerWidth - r.right),
-          reloadBottom: Math.round(window.innerHeight - r.bottom),
-          reloadSize: [Math.round(r.width), Math.round(r.height)],
+          stripRight: Math.round(window.innerWidth - last.right),
+          stripBottom: Math.round(window.innerHeight - last.bottom),
+          reloadHidden: reload?.hidden === true,
           gaps,
         }
       },
-      [RELOAD, NAV_STRIP] as const
+      [RELOAD, NAV_STRIP, SPARKLE[2]] as const
     )
 
-  const expectedReloadRight = SPARKLE[0] + SPARKLE[2] + LOOK.group
-  const expectedGaps = [LOOK.gap, LOOK.group, LOOK.gap, LOOK.gap, LOOK.gap, LOOK.group, LOOK.group]
+  const expectedStripRight = SPARKLE[0] + SPARKLE[2] + LOOK.group
+  const expectedGaps = [LOOK.gap, LOOK.group, LOOK.gap, LOOK.gap, LOOK.gap, LOOK.group]
   const expectDesktopLayout = async (stage: string) => {
     const layout = await desktopLayout()
     expect(layout.names, `desktop strip has seven buttons in order top, back, left, up, down, right, create (${stage})`).toEqual(STRIP_NAMES)
     expect(
-      [layout.reloadRight, layout.reloadBottom, layout.reloadSize],
-      `desktop reload button sits a group gap left of the sparkle at the lower right (${stage})`
-    ).toEqual([expectedReloadRight, SPARKLE[1], [SPARKLE[2], SPARKLE[3]]])
-    expect(layout.sameRowAndSize, `desktop strip buttons share one row and circle size with reload (${stage})`).toBe(true)
+      [layout.stripRight, layout.stripBottom, layout.reloadHidden],
+      `desktop strip ends a group gap left of the sparkle with reload hidden (${stage})`
+    ).toEqual([expectedStripRight, SPARKLE[1], true])
+    expect(layout.sameRowAndSize, `desktop strip buttons share one row and circle size with sparkle (${stage})`).toBe(true)
     expect(
       layout.gaps,
-      `desktop strip gaps: button gap inside groups, group gap between groups and before reload (${stage})`
+      `desktop strip gaps: button gap inside groups, group gap between groups (${stage})`
     ).toEqual(expectedGaps)
   }
 
@@ -1265,7 +1270,7 @@ test('navigation arrows light green or dim live, stay in place on desktop with f
 
   const hRow = LOOK.reload.size + 2 * LOOK.reload.bottom
   const stripH = `${hRow}px`
-  const pieceW = 2 * LOOK.reload.left + 9 * LOOK.reload.size + 4 * LOOK.gap + 4 * LOOK.group
+  const pieceW = 2 * LOOK.reload.left + 8 * LOOK.reload.size + 4 * LOOK.gap + 3 * LOOK.group
   const expectedBlur = 'blur(4px)'
   const expectedBorder = 'rgba(255, 255, 255, 0.09)'
   const expectedShadowCss = 'rgb(0, 0, 0) 0px 0px 12px 0px'
@@ -1615,7 +1620,7 @@ test('navigation arrows light green or dim live, stay in place on desktop with f
       cover.style.cssText = `position:fixed;inset:0;z-index:${Number(getComputedStyle(document.querySelector('.key-buttons-bg')!).zIndex) - 1}`
       document.body.append(cover)
     })
-    const SHOWN = { away: false, focused: true, boxes: [true, true, true, true], pulse: 'vault-sparkle-pulse' }
+    const SHOWN = { away: false, focused: true, boxes: [true, false, true, true], pulse: 'vault-sparkle-pulse' }
     expect(await awayLook(), 'with the focus the bar and the sparkle have their boxes, and the sparkle pulses').toEqual(SHOWN)
     expect(await gapPress(), 'with the focus a press in the glass between two groups is the glass\'s').toEqual({ underPage: true, mousedown: 0, click: 0 })
     const AWAY = { away: true, focused: false, boxes: [false, false, false, false], pulse: 'none' }
@@ -1649,10 +1654,10 @@ test('navigation arrows light green or dim live, stay in place on desktop with f
       sparkle.style.display = 'flex'
       sparkle.classList.remove('answering')
     })
-    const [sparkleBox, paneBox, reloadBoxNow] = [
+    const [sparkleBox, paneBox, createBoxNow] = [
       (await page.locator('body > .vault-sparkle').boundingBox())!,
       (await page.locator(`${BACKDROP} > .key-buttons-bg-pane`).boundingBox())!,
-      (await page.locator(RELOAD).boundingBox())!,
+      (await page.locator(`${NAV_STRIP} > button[data-key="create"]`).boundingBox())!,
     ]
     expect(
       sparkleBox.x >= paneBox.x &&
@@ -1677,12 +1682,12 @@ test('navigation arrows light green or dim live, stay in place on desktop with f
       'click inside stand-in .vault-sparkle bounding rect whose target is the page is rejected as glass'
     ).toEqual({ underPage: true, mousedown: 0, click: 0 })
 
-    const [rightGlassX, rightGlassY] = [(reloadBoxNow.x + reloadBoxNow.width + sparkleBox.x) / 2, sparkleY]
+    const [rightGlassX, rightGlassY] = [(createBoxNow.x + createBoxNow.width + sparkleBox.x) / 2, sparkleY]
     await watchTarget(page, rightGlassX, rightGlassY)
     await page.mouse.click(rightGlassX, rightGlassY)
     expect(
       await readWatch(page),
-      'click on bare glass of right frosted piece between reload and .vault-sparkle delivers no mousedown or click to page'
+      'click on bare glass of right frosted piece between create and .vault-sparkle delivers no mousedown or click to page'
     ).toEqual({ underPage: true, mousedown: 0, click: 0 })
 
     await page.evaluate(() => {
@@ -1743,19 +1748,20 @@ test('navigation arrows light green or dim live, stay in place on desktop with f
   // a very narrow window on a device with a keyboard: the gaps between the groups shrink, so that
   // no control of the strip is cut off (review 3 of the thread nav_arrows: at 320 px the first
   // button began 6 px left of the window, at 300 px it was out of reach)
-  for (const narrowWidth of [320, 300]) {
+  for (const narrowWidth of [280, 260]) {
     await page.setViewportSize({ width: narrowWidth, height: origSize.height })
     await expect
       .poll(
         () =>
           page.evaluate(
             ([strip, reload]) => {
-              const buttons = [...document.querySelectorAll(`${strip} > button`), document.querySelector(reload)!] as HTMLElement[]
+              const buttons = [...document.querySelectorAll(`${strip} > button`)] as HTMLElement[]
               const top = document.querySelector(`${strip} > button[data-key="top"]`) as HTMLElement
               const box = top.getBoundingClientRect()
               return {
                 width: window.innerWidth,
                 count: buttons.length,
+                reloadHidden: (document.querySelector(reload) as HTMLElement | null)?.hidden === true,
                 inside: buttons.every(b => b.getBoundingClientRect().left >= 0 && b.getBoundingClientRect().right <= window.innerWidth),
                 topHit: top.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)),
               }
@@ -1764,7 +1770,7 @@ test('navigation arrows light green or dim live, stay in place on desktop with f
           ),
         { message: `at ${narrowWidth} px every control of the strip is inside the window and the top button takes a press at its centre`, timeout: 3_000 }
       )
-      .toEqual({ width: narrowWidth, count: 8, inside: true, topHit: true })
+      .toEqual({ width: narrowWidth, count: 7, reloadHidden: true, inside: true, topHit: true })
   }
   await page.setViewportSize(origSize)
 
@@ -2159,8 +2165,8 @@ test('guest action buttons stand inline when wide, move to a second row when nar
       delete (window as any).__gap_fn
     })
 
-    // 2a. Mid-narrow desktop (500 px, >= merge 480 and < w_piece 532): guests move to the second floor
-    //     and the bottom strip's glass and border reach the window's right edge (drawn to w_piece 532)
+    // 2a. Mid-narrow desktop (485 px, >= merge 480 and < w_piece 490): guests move to the second floor
+    //     and the bottom strip's glass and border reach the window's right edge (drawn to w_piece 490)
     const readFloorStrip = () =>
       page.evaluate(
         ([guestsSel, bgSel]) => {
@@ -2200,27 +2206,27 @@ test('guest action buttons stand inline when wide, move to a second row when nar
     const rowH = LOOK.reload.size + 2 * LOOK.reload.bottom
     const expectedFloorW = 2 * LOOK.reload.left + 6 * LOOK.reload.size + 5 * LOOK.gap
 
-    await page.setViewportSize({ width: 500, height: origSize.height })
+    await page.setViewportSize({ width: 485, height: origSize.height })
     await expect
-      .poll(() => page.evaluate(sel => document.querySelector(sel)?.className ?? '', GUESTS), { message: '500 px desktop moves guests to floor', timeout: 3_000 })
+      .poll(() => page.evaluate(sel => document.querySelector(sel)?.className ?? '', GUESTS), { message: '485 px desktop moves guests to floor', timeout: 3_000 })
       .toBe('key-buttons-guests floor')
     const mid = await readFloorStrip()
     expect(
       { bgCls: mid.bgCls, left: mid.left, bottom: mid.bottom, floorDisplay: mid.floorDisplay, floorRect: mid.floorRect, paneW: mid.paneW, hitFirst: mid.hitFirst },
-      '500 px desktop second row sits above the bottom strip at left 14 px with matching glass floor',
+      '485 px desktop second row sits above the bottom strip at left 14 px with matching glass floor',
     ).toEqual({
       bgCls: 'key-buttons-bg desktop floor',
       left: LOOK.reload.left,
       bottom: rowH + LOOK.reload.bottom,
       floorDisplay: 'block',
       floorRect: [0, rowH, expectedFloorW, rowH],
-      paneW: 500,
+      paneW: 485,
       hitFirst: true,
     })
-    expect(mid.clipW, '500 px strip computed clip-path reaches the window right edge').toBeGreaterThanOrEqual(mid.innerWidth)
-    expect(mid.borderW, '500 px strip border SVG path reaches the window right edge').toBeGreaterThanOrEqual(mid.innerWidth)
-    expect([mid.clipW, mid.borderW], '500 px strip glass and border draw to w_piece (532)').toEqual([expectedW, expectedW])
-    await shot(page, 'bb2_strip_500', { x: 0, y: origSize.height - 140, width: 500, height: 140 })
+    expect(mid.clipW, '485 px strip computed clip-path reaches the window right edge').toBeGreaterThanOrEqual(mid.innerWidth)
+    expect(mid.borderW, '485 px strip border SVG path reaches the window right edge').toBeGreaterThanOrEqual(mid.innerWidth)
+    expect([mid.clipW, mid.borderW], '485 px strip glass and border draw to w_piece (490)').toEqual([expectedW, expectedW])
+    await shot(page, 'bb2_strip_485', { x: 0, y: origSize.height - 140, width: 485, height: 140 })
 
     // 2b. Narrow desktop (430 px, below merge 480): stays on second row at left edge above the bottom strip
     await page.setViewportSize({ width: 430, height: origSize.height })
@@ -2241,6 +2247,74 @@ test('guest action buttons stand inline when wide, move to a second row when nar
     expect(narrow.clipW, '430 px strip computed clip-path reaches the window right edge').toBeGreaterThanOrEqual(narrow.innerWidth)
     expect(narrow.borderW, '430 px strip border SVG path reaches the window right edge').toBeGreaterThanOrEqual(narrow.innerWidth)
     await shot(page, 'bb2_strip_430', { x: 0, y: origSize.height - 140, width: 430, height: 140 })
+
+    // 2c. Owner's 719 px desktop window with the largest 12-button split group (12 split -> w_piece 682 <= 719):
+    //     keeps ONE row (no second floor), no reload button, and every button including the leftmost inside the window
+    await page.setViewportSize({ width: 719, height: origSize.height })
+    await page.evaluate(() => {
+      const mk = (name: string, fixed = false) => ({
+        name,
+        title: name,
+        icon: 'M3 8h10',
+        ...(fixed ? { fixed: true } : {}),
+        press: () => {},
+      })
+      ;(window as any)._key_buttons_guests = {
+        buttons: ['bell', 'history', 'talk', 'voice', 'agent', 'done', 'snooze', 'cancel', 'dnd', 'window'].map(n => mk(n)).concat([mk('up', true), mk('down', true)]),
+      }
+      ;(window as any)._key_buttons.guest()
+    })
+    await expect
+      .poll(() => page.evaluate(sel => document.querySelector(sel)?.className ?? '', GUESTS), { message: '719 px desktop keeps 12-button split group on one row', timeout: 3_000 })
+      .toBe('key-buttons-guests')
+    await expect(page.locator(RELOAD), '719 px desktop hides reload button').toBeHidden()
+    const desk719 = await page.evaluate(
+      ([guestsSel, stripSel, bgSel, reloadSel]) => {
+        const g = document.querySelector(guestsSel) as HTMLElement
+        const s = document.querySelector(stripSel) as HTMLElement
+        const bg = document.querySelector(bgSel) as HTMLElement
+        const pane = bg.querySelector('.key-buttons-bg-pane') as HTMLElement
+        const floor = bg.querySelector('.key-buttons-bg-floor') as HTMLElement
+        const reload = document.querySelector(reloadSel) as HTMLElement
+        const gBtns = [...g.children] as HTMLElement[]
+        const sBtns = [...s.children] as HTMLElement[]
+        const all = [...gBtns, ...sBtns].map(b => b.getBoundingClientRect())
+        const leftMost = gBtns[0]!
+        const leftBox = leftMost.getBoundingClientRect()
+        const topBtn = sBtns[0]!
+        const topBox = topBtn.getBoundingClientRect()
+        const hitLeft = document.elementFromPoint(leftBox.left + leftBox.width / 2, leftBox.top + leftBox.height / 2)
+        return {
+          innerWidth: window.innerWidth,
+          cls: g.className,
+          bgCls: bg.className,
+          floorDisplay: getComputedStyle(floor).display,
+          reloadHidden: reload.hidden,
+          paneW: Math.round(pane.getBoundingClientRect().width),
+          counts: [gBtns.length, sBtns.length],
+          sameRow: all.every(r => Math.round(r.top - all[0].top) === 0),
+          allInside: all.every(r => r.left >= 0 && r.right <= window.innerWidth),
+          leftmostX: Math.round(leftBox.left),
+          stripLeftX: Math.round(topBox.left),
+          hitLeft: leftMost.contains(hitLeft),
+        }
+      },
+      [GUESTS, NAV_STRIP, BACKDROP, RELOAD] as const
+    )
+    expect(desk719, '719 px desktop with 12 split buttons stays one row (pane 682 px), hides reload, and keeps leftmost button clickable inside the window').toEqual({
+      innerWidth: 719,
+      cls: 'key-buttons-guests',
+      bgCls: 'key-buttons-bg desktop split',
+      floorDisplay: 'none',
+      reloadHidden: true,
+      paneW: 682,
+      counts: [12, 7],
+      sameRow: true,
+      allInside: true,
+      leftmostX: 51,
+      stripLeftX: 435,
+      hitLeft: true,
+    })
 
     // 3. Phone touch page: 32 px reload + 32 px second-row guests lined up with reload, hidden under keyboard, real tap works
     const phoneCtx = await browser.newContext(PHONE)
@@ -2479,6 +2553,20 @@ test('pill registry draws a dynamic-width pill in the full-width strip, follows 
     await registerPill(page)
     await expect(page.locator(PILL)).toBeHidden()
     expect(await page.evaluate(() => (window as any).__pill_changes.at(-1))).toMatchObject({ drawn: false, height: 0 })
+
+    // 1b. A very narrow window of the same device (320 px, the full strip): the group gaps are the compact
+    // ones there, so the pill keeps its place left of the strip and takes a press (the code review of
+    // 2026-12-16: with the wide gaps it had no room between 298 and 323 px)
+    await page.setViewportSize({ width: 320, height: origSize.height })
+    await expect(page.locator(PILL)).toBeVisible()
+    const narrowPill = await page.evaluate(() => {
+      const pill = document.querySelector('[data-key-buttons="pill"]')!.getBoundingClientRect()
+      const first = document.querySelector('.key-buttons-nav > button')!.getBoundingClientRect()
+      return { pillRight: Math.round(pill.right), navLeft: Math.round(first.left) }
+    })
+    expect(narrowPill, 'at 320 px the pill ends before the first button of the strip').toEqual({ pillRight: 66, navLeft: 72 })
+    await page.locator(PILL).click()
+    expect(await page.evaluate(() => (window as any).__pill_presses), 'one press reaches the pill').toBe(1)
 
     // 2. Phone context at 420x912 under coarse pointer
     const phoneCtx = await browser.newContext({
