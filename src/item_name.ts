@@ -10,9 +10,9 @@ import { tagRegex } from './util.js'
 import { renamableTag } from './tag_rename.js'
 import { removeZWSP } from './zwsp.js'
 
-// the offered names are `thread_0`, `thread_1`, ...: from 0, as the app numbers an item's children
-const BASE = 'thread_'
-const OFFERED = new RegExp(`^#${BASE}(\\d+)(?:/|$)`)
+// the offered names are `0`, `1`, ...: from 0, as the app numbers an item's children; both the bare
+// form (`#<n>`) and the former `#thread_<n>` prefix count as taken, directly or as a parent
+const OFFERED = /^#(?:thread_)?(\d+)(?:\/|$)/
 // a first line the label can join: one that starts with a tag (`#todo ...`) or with a letter
 const TAG_START = new RegExp('^' + tagRegex.source.slice(1, -1))
 
@@ -37,9 +37,10 @@ export function nameRefusal(label: string, labels: Iterable<string>): string {
   return ''
 }
 
-// the name offered: `thread_<n>` with the smallest n, from 0, that is no item's label and has no
-// label nested under it (a child left behind by an item deleted or renamed since would otherwise
-// be adopted by the item named now, and the new child numbered after it)
+// the name offered: `<n>` with the smallest n, from 0, that is no item's label (`#<n>` or the former
+// `#thread_<n>`) and has no label nested under either (a child left behind by an item deleted or
+// renamed since, or a date label like `#2026/12/16`, would otherwise be adopted by the item named
+// now, and the new child numbered after it)
 export function freeName(labels: Iterable<string>): string {
   const taken = new Set<string>()
   for (const label of labels) {
@@ -48,7 +49,7 @@ export function freeName(labels: Iterable<string>): string {
   }
   let n = 0
   while (taken.has(String(n))) n++
-  return BASE + n
+  return String(n)
 }
 
 // an item's text with the label in front, where the index reads an item's label (itemTextChanged:

@@ -17,12 +17,12 @@ import { freeName, labeledText, nameLabel, nameRefusal } from '../../src/item_na
 const INVALID = 'Invalid name: expected a visible absolute tag like `#name` (the `#` is optional).'
 
 test('the typed name is a label with or without its #, as written', () => {
-  expect(['thread_0', '#thread_0', '  Plan/B ', '', '##x'].map(nameLabel)).toEqual(['#thread_0', '#thread_0', '#Plan/B', '#', '##x'])
+  expect(['0', '#0', 'thread_0', '#thread_0', '  Plan/B ', '', '##x'].map(nameLabel)).toEqual(['#0', '#0', '#thread_0', '#thread_0', '#Plan/B', '#', '##x'])
 })
 
 test('a name is accepted when it is one visible absolute tag that labels no item', () => {
   const labels = ['#thread_1', '#plan/b', '#taken']
-  for (const label of ['#thread_0', '#thread', '#plan', '#plan/b/0', '#take', '#θ-1', '#Plan/C']) expect(nameRefusal(label, labels), label).toBe('')
+  for (const label of ['#0', '#152', '#thread_0', '#thread', '#plan', '#plan/b/0', '#take', '#θ-1', '#Plan/C']) expect(nameRefusal(label, labels), label).toBe('')
 })
 
 test('a name that is no tag of the app syntax, a hidden or a relative one, or one ending in a slash is refused', () => {
@@ -55,22 +55,33 @@ test('a zero-width space in the typed name is dropped before the name is checked
   ])
 })
 
-test('the offered name is thread_<n> with the smallest n from 0 that labels no item and has no label nested under it', () => {
+test('the offered name is <n> with the smallest n from 0 that labels no item and has no label nested under it, bare or under thread_', () => {
   // each offer is a name the dialog would accept as it stands
   const offers = (labels: string[], expected: string) => {
-    expect(freeName(labels), labels.join(' ')).toBe(expected)
+    expect(freeName(labels), `${labels.length} labels`).toBe(expected)
     expect(nameRefusal(nameLabel(expected), labels), expected).toBe('')
   }
-  offers([], 'thread_0')
-  offers(['#other', '#thread', '#thread/0'], 'thread_0')
-  offers(['#thread_0'], 'thread_1')
-  offers(['#thread_1', '#thread_2'], 'thread_0') // the smallest free one, whatever comes after
-  offers(['#thread_0', '#thread_1', '#thread_3'], 'thread_2')
-  offers(Array.from({ length: 11 }, (_, n) => `#thread_${n}`), 'thread_11') // by number, not by text
-  offers(['#Thread_0'], 'thread_1') // without case
-  offers(['#thread_0/0', '#thread_1/a/b'], 'thread_2') // a child left behind holds its parent's name
-  // look-alikes hold nothing: another number as written, a longer name, a nested or a prefixed one
-  offers(['#thread_00', '#thread_0x', '#thread_0_a', '#thread_', '#my/thread_0', '#xthread_0'], 'thread_0')
+  offers([], '0')
+  offers(['#other', '#thread', '#thread/0'], '0')
+  offers(['#0'], '1')
+  offers(['#1', '#2'], '0') // the smallest free one, whatever comes after
+  offers(['#0', '#1', '#3'], '2') // smallest free number where there is a gap
+  offers(Array.from({ length: 11 }, (_, n) => `#${n}`), '11') // by number, not by text
+  // former thread_ prefix still counts as taken, alone or mixed with bare numbers
+  offers(['#thread_0'], '1')
+  offers(['#Thread_0'], '1') // without case
+  offers(['#thread_1', '#thread_2'], '0') // smallest free from 0 even with old-style threads above
+  offers(['#thread_0', '#1', '#thread_2'], '3') // mixed old and new
+  offers(['#0', '#thread_1', '#3'], '2') // gap with old and new mixed
+  offers(Array.from({ length: 152 }, (_, n) => `#thread_${n}`), '152') // old threads up to thread_151
+  // nested labels under each form hold their parent's number
+  offers(['#0/0', '#1/a/b'], '2')
+  offers(['#thread_0/0', '#thread_1/a/b'], '2')
+  offers(['#0/0', '#thread_1/0'], '2')
+  // owner's date labels (#2026/12/16, no #2026 item): bare number with nested labels stays skipped
+  offers([...Array.from({ length: 2026 }, (_, n) => `#${n}`), '#2026/12/16'], '2027')
+  // look-alikes hold nothing: leading zeroes, suffixes, nested or prefixed names
+  offers(['#00', '#0x', '#0_a', '#my/0', '#x0', '#thread_00', '#thread_0x', '#thread_0_a', '#thread_', '#my/thread_0', '#xthread_0'], '0')
 })
 
 test('the label is put in front of the text, where the app reads an item label', () => {
@@ -82,6 +93,7 @@ test('the label is put in front of the text, where the app reads an item label',
     expect(result.slice(label.length + 1), text).toBe(text)
   }
   // on the first line when it starts with a tag (as the owner writes it by hand) or with a letter
+  labeled('#todo [working] fix the cache\nmore', '#152 #todo [working] fix the cache\nmore', '#152')
   labeled('#todo [working] fix the cache\nmore', '#thread_0 #todo [working] fix the cache\nmore')
   labeled('#_pin/dot #shared a shared label', '#thread_0 #_pin/dot #shared a shared label')
   labeled('plain words\nmore', '#Plan/B plain words\nmore', '#Plan/B')

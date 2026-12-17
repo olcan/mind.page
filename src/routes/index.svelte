@@ -8150,7 +8150,7 @@
     // an UNNAMED target (the owner, 2026-11-16): the box names an item by its id (`id:<id>`, as a
     // todo's row sets it) that has no unique label, so there was no label to nest a child under
     // and the text itself became a new item (`id:<id>`, the box cleared). Instead a dialog asks
-    // for the item's name, the next free `thread_<n>` filled in and selected (src/item_name.ts,
+    // for the item's name, the next free `<n>` filled in and selected (src/item_name.ts,
     // which also says what a name is and where it goes in the text): a refused name reopens the
     // dialog with what was typed and the reason; an accepted one is put in front of the item's
     // text as its label (write: an edit of the whole text the item has by then, saved under its

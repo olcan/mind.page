@@ -1512,7 +1512,7 @@ async function createdItems(page: Page, texts: string[]): Promise<{ id: string; 
 // name depends on every label of the account (the anonymous account's documents hold their text in the clear)
 async function deleteNamed() {
   const docs = await firestore().collection('items').where('user', '==', 'anonymous').get()
-  for (const doc of docs.docs) if (/^(?:#?e2e_cn|#thread_\d|id:\d)/.test(doc.data().text ?? '')) await doc.ref.delete()
+  for (const doc of docs.docs) if (/^(?:#?e2e_cn|#(?:thread_)?\d|id:\d)/.test(doc.data().text ?? '')) await doc.ref.delete()
 }
 // takes the focus off an item's open editor and makes sure it stays off. Opening an editor
 // can focus it twice: on the next tick (onItemEditing), and again after update_dom, a tick and
@@ -1560,7 +1560,7 @@ const child = (label: string) => {
   return { value, start: value.length, end: value.length }
 }
 
-test('the create key on an unnamed item the box names by its id asks for its name, the next free thread_<n> offered and selected; accepted, the name is saved in front of the text the item has by then, as its label and under the time its document had, and the child is created under it as under a named item; a typed name replaces the offer; the key that opened the dialog does not answer it, pressed or held', async ({ page }) => {
+test('the create key on an unnamed item the box names by its id asks for its name, the next free <n> offered and selected; accepted, the name is saved in front of the text the item has by then, as its label and under the time its document had, and the child is created under it as under a named item; a typed name replaces the offer; the key that opened the dialog does not answer it, pressed or held', async ({ page }) => {
   await loadAdmin(page)
   // the fixture: two items that share a label, so that neither is named by it (as todos share #todo); an
   // item without a label; and the labels that hold the first two offers, one of them by a child left behind
@@ -1574,7 +1574,7 @@ test('the create key on an unnamed item the box names by its id asks for its nam
     // in its input, selected and focused, and nothing changed
     await selected(page, `id:${first.id}`, { focus: true })
     await page.keyboard.press('Shift+Enter') // done once the modifier is released (Editor.svelte)
-    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_2'))
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('2'))
     expect(await dialog(page)).toEqual([NAME_PROMPT])
     // while the dialog is open, behind the app: the item is edited
     const EDITED = `${SHARED} the first, edited since the dialog opened`
@@ -1582,23 +1582,23 @@ test('the create key on an unnamed item the box names by its id asks for its nam
     const shown = (id: string) => page.evaluate(id => window._item(id, true)?.text ?? null, id)
     await expect.poll(() => shown(first.id), { timeout: 30_000 }).toBe(EDITED)
     const [[, time]] = await stored([first.saved])
-    expect([await mindbox(page).inputValue(), await page.evaluate(() => window._exists('#thread_2'))]).toEqual([`id:${first.id}`, false])
+    expect([await mindbox(page).inputValue(), await page.evaluate(() => window._exists('#2'))]).toEqual([`id:${first.id}`, false])
     // Enter accepts the offer: the child in its editor as under any named item, the box on it, the item
     // named by the label in front of the text it had by then (on the line of the shared label, as the
     // owner writes it by hand before a #todo)
     await page.keyboard.press('Enter')
-    await expect.poll(() => childEditor(page), { timeout: 30_000 }).toEqual(child('#thread_2'))
+    await expect.poll(() => childEditor(page), { timeout: 30_000 }).toEqual(child('#2'))
     await expect(page.locator('.modal')).toBeHidden()
-    await expect(mindbox(page)).toHaveValue('#thread_2/0 ')
-    const NAMED = `#thread_2 ${EDITED}`
-    expect([await shown(first.id), await page.evaluate(id => window._item(id, true)!.name, first.id)]).toEqual([NAMED, '#thread_2'])
+    await expect(mindbox(page)).toHaveValue('#2/0 ')
+    const NAMED = `#2 ${EDITED}`
+    expect([await shown(first.id), await page.evaluate(id => window._item(id, true)!.name, first.id)]).toEqual([NAMED, '#2'])
     // on the server: the item's document with the label under the time it had (an edit would have set
     // it to now, and a save of the page's time to the soft touch of the query that named the item), the
     // history row of a saved edit, and the child's document
     await expect.poll(() => stored([first.saved]), { timeout: 30_000 }).toEqual([[NAMED, time]])
     const history = async () => (await firestore().collection('history').where('item', '==', first.saved).get()).docs.map(doc => doc.data().text)
     await expect.poll(history, { timeout: 30_000 }).toContain(NAMED)
-    await saved(page, ['#thread_2/0'])
+    await saved(page, ['#2/0'])
     await page.keyboard.press('Escape') // the child's editor closed, nothing typed
     // (b) the key from the window, as after a todo's row click, and held: the dialog with the next offer
     // is shown while that keydown is still dispatched, and neither that event nor the key's repeat
@@ -1610,19 +1610,60 @@ test('the create key on an unnamed item the box names by its id asks for its nam
     await selected(page, `id:${plain.id}`)
     await page.keyboard.down('Shift')
     await page.keyboard.down('Enter')
-    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_3'))
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('3'))
     await page.keyboard.down('Enter') // the held key repeats
     await page.keyboard.up('Enter')
     await page.keyboard.up('Shift')
     await timersRun(page)
-    expect(await nameInput(page), 'the dialog as the held key found it').toEqual(offered('thread_3'))
+    expect(await nameInput(page), 'the dialog as the held key found it').toEqual(offered('3'))
     const TYPED = 'e2e_cn_ty\u200Bped'
     await page.keyboard.type(TYPED)
     expect(await nameInput(page), 'typed over the selected offer').toEqual({ value: TYPED, start: 13, end: 13, focused: true })
     await page.keyboard.press('Enter')
     await expect.poll(() => childEditor(page), { timeout: 30_000 }).toEqual(child('#e2e_cn_typed'))
-    expect([await shown(plain.id), await page.evaluate(id => window._item(id, true)!.name, plain.id), await page.evaluate(() => window._exists('#thread_3'))]).toEqual([`#e2e_cn_typed ${texts[2]}`, '#e2e_cn_typed', false])
+    expect([await shown(plain.id), await page.evaluate(id => window._item(id, true)!.name, plain.id), await page.evaluate(() => window._exists('#3'))]).toEqual([`#e2e_cn_typed ${texts[2]}`, '#e2e_cn_typed', false])
     await expect.poll(async () => (await stored([plain.saved]))[0][0], { timeout: 30_000 }).toBe(`#e2e_cn_typed ${texts[2]}`)
+    await page.keyboard.press('Escape')
+    await test.step('bare numeric label #152 renders as a paragraph label mark, never a heading (both `#152 #todo ...` and `#152` alone)', async () => {
+      const [numItem] = await createdItems(page, ['#152 #todo check bare numeric label'])
+      const readRendered = async (id: string) =>
+        page.evaluate(async itemId => {
+          const live = window._item(itemId, true)!
+          const elem = live.elem ?? (await window._render_item(live))
+          const content = elem.querySelector('.content') as HTMLElement
+          return {
+            label: (live as any).label as string,
+            name: live.name,
+            headings: content.querySelectorAll('h1, h2, h3, h4, h5, h6').length,
+            paragraphs: content.querySelectorAll('p').length,
+            marks: [...content.querySelectorAll('mark')].map(m => ({ cls: m.className, title: m.getAttribute('title'), text: m.textContent })),
+            text: content.textContent?.trim() ?? '',
+            html: content.innerHTML,
+          }
+        }, id)
+      await selected(page, '#152')
+      await expect.poll(() => page.evaluate(id => !!window._item(id, true)?.elem?.querySelector('.content'), numItem.id), { timeout: 15_000 }).toBe(true)
+      const withBody = await readRendered(numItem.id)
+      expect({ label: withBody.label, name: withBody.name, headings: withBody.headings, paragraphs: withBody.paragraphs, firstMark: withBody.marks[0], text: withBody.text }, `rendered #152 with body: ${withBody.html}`).toEqual({
+        label: '#152',
+        name: '#152',
+        headings: 0,
+        paragraphs: 1,
+        firstMark: { cls: 'label unique selected', title: '#152', text: '152' },
+        text: '152 todo check bare numeric label',
+      })
+      expect(await page.evaluate(id => window._item(id, true)!.write('#152', ''), numItem.id), 'rewrite to bare #152').toBe(true)
+      await expect.poll(() => page.evaluate(id => window._item(id, true)?.elem?.querySelector('.content')?.textContent?.trim() ?? '', numItem.id), { timeout: 15_000 }).toBe('152')
+      const bareOnly = await readRendered(numItem.id)
+      expect({ label: bareOnly.label, name: bareOnly.name, headings: bareOnly.headings, paragraphs: bareOnly.paragraphs, marks: bareOnly.marks, text: bareOnly.text }, `rendered bare #152: ${bareOnly.html}`).toEqual({
+        label: '#152',
+        name: '#152',
+        headings: 0,
+        paragraphs: 1,
+        marks: [{ cls: 'label unique selected', title: '#152', text: '152' }],
+        text: '152',
+      })
+    })
   } finally {
     await deleteNamed()
   }
@@ -1649,7 +1690,7 @@ test('a name that is no label, that an item is labeled with already or that is #
     // and the reason under the prompt (a tag in a reason is shown as code)
     await selected(page, `id:${unnamed.id}`, { focus: true })
     await page.keyboard.press('Shift+Enter')
-    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_0'))
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('0'))
     const INVALID = 'Invalid name: expected a visible absolute tag like #name (the # is optional).'
     for (const [name, reason] of [
       ['e2e cn', INVALID],
@@ -1669,7 +1710,7 @@ test('a name that is no label, that an item is labeled with already or that is #
     await expect(page.locator('.modal')).toBeHidden()
     await expect(mindbox(page)).toBeFocused()
     await page.keyboard.press('Shift+Enter')
-    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_0'))
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('0'))
     await page.keyboard.press('Escape')
     await expect(page.locator('.modal')).toBeHidden()
     await expect(mindbox(page)).toHaveValue(`id:${unnamed.id}`)
@@ -1713,12 +1754,12 @@ test('a name that is no label, that an item is labeled with already or that is #
     // (d) an item deleted behind the app while its dialog is open: the accepted name names nothing
     await selected(page, `id:${gone.id}`, { focus: true })
     await page.keyboard.press('Shift+Enter')
-    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_0'))
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('0'))
     await firestore().collection('items').doc(gone.saved).delete()
     await expect.poll(() => page.evaluate(id => window._exists(id), gone.id), { timeout: 30_000 }).toBe(false)
     await page.keyboard.press('Enter')
     await expect(page.locator('.modal')).toBeHidden()
-    expect([await page.evaluate(() => window._exists('#thread_0')), errors]).toEqual([false, []])
+    expect([await page.evaluate(() => window._exists('#0')), errors]).toEqual([false, []])
     // (e) refused: the item is not editable (an installed item, until /_edit)
     const editable = (editable: boolean) => page.evaluate(([id, editable]) => void ((window._item(id, true) as any).editable = editable), [unnamed.id, editable] as const)
     await editable(false)
@@ -1761,13 +1802,13 @@ test('deferred _create naming dialog applies mindbox_text while pending, keeps i
       return typeof p?.then === 'function'
     }, uCancel.id)
     expect(isPromiseCancel, 'naming-dialog _create returns a promise').toBe(true)
-    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_0'))
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('0'))
     expect(await mindbox(page).inputValue(), 'MindBox applies mindbox_text while naming dialog is open').toBe('#wanted')
     await page.keyboard.press('Escape')
     await expect(page.locator('.modal')).toBeHidden()
     expect(await page.evaluate(async () => (await (window as any).__f4_cancel) ?? null)).toBeNull()
     expect(await mindbox(page).inputValue(), 'MindBox keeps mindbox_text after naming dialog is cancelled').toBe('#wanted')
-    expect(await page.evaluate(() => window._exists('#thread_0')), 'cancelled dialog creates no item').toBe(false)
+    expect(await page.evaluate(() => window._exists('#0')), 'cancelled dialog creates no item').toBe(false)
 
     // (b) Deferred naming dialog accepted: box holds mindbox_text while open, then selects the new child.
     await selected(page, `id:${uAccept.id}`)
@@ -1778,7 +1819,7 @@ test('deferred _create naming dialog applies mindbox_text while pending, keeps i
       return typeof p?.then === 'function'
     }, uAccept.id)
     expect(isPromiseAccept, 'naming-dialog _create returns a promise before accept').toBe(true)
-    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_0'))
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('0'))
     expect(await mindbox(page).inputValue(), 'MindBox applies mindbox_text while naming dialog is open (accept path)').toBe('#wanted')
     await page.keyboard.press('Enter')
     await expect(page.locator('.modal')).toBeHidden()
@@ -1786,8 +1827,8 @@ test('deferred _create naming dialog applies mindbox_text while pending, keeps i
       const it = await (window as any).__f4_accept
       return it ? { name: it.name, text: it.text } : null
     })
-    expect(accepted, 'accepted naming dialog creates #thread_0/0').toEqual({ name: '#thread_0/0', text: '#thread_0/0 ' })
-    expect(await mindbox(page).inputValue(), 'MindBox selects created child after naming dialog is accepted').toBe('#thread_0/0 ')
+    expect(accepted, 'accepted naming dialog creates #0/0').toEqual({ name: '#0/0', text: '#0/0 ' })
+    expect(await mindbox(page).inputValue(), 'MindBox selects created child after naming dialog is accepted').toBe('#0/0 ')
 
     // (c) Immediate refusal (non-editable unnamed item): both return_alerts=true (string return) and
     // return_alerts=false (undefined return) leave MindBox on the prior query instead of applying mindbox_text.
@@ -1838,34 +1879,34 @@ test('window._name_item names an unnamed item without creating a child, returns 
 
     // (a) accept: promise resolves to the written label, text starts with it, name equals it, time kept, no child created
     await page.evaluate(id => { ;(window as any).__ni = (window as any)._name_item(id) }, acc.id)
-    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_0'))
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('0'))
     await page.keyboard.press('Enter')
     await expect(page.locator('.modal')).toBeHidden()
-    expect(await page.evaluate(async () => await (window as any).__ni), 'accept resolves with #thread_0').toBe('#thread_0')
+    expect(await page.evaluate(async () => await (window as any).__ni), 'accept resolves with #0').toBe('#0')
     expect(
       await page.evaluate(id => {
         const it = window._item(id, true)!
-        return [it.text, it.name, window.__items.length, window._exists('#thread_0/0')]
+        return [it.text, it.name, window.__items.length, window._exists('#0/0')]
       }, acc.id),
       'accept prepends label without creating a child',
-    ).toEqual([`#thread_0 ${texts[0]}`, '#thread_0', countBefore, false])
-    await expect.poll(() => stored([acc.saved]), { timeout: 30_000 }).toEqual([[`#thread_0 ${texts[0]}`, accTime]])
+    ).toEqual([`#0 ${texts[0]}`, '#0', countBefore, false])
+    await expect.poll(() => stored([acc.saved]), { timeout: 30_000 }).toEqual([[`#0 ${texts[0]}`, accTime]])
 
     // (b) cancel: resolves strictly to null and writes nothing
     await page.evaluate(id => { ;(window as any).__ni = (window as any)._name_item(id) }, can.id)
-    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_1'))
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('1'))
     await page.keyboard.press('Escape')
     await expect(page.locator('.modal')).toBeHidden()
     expect(await page.evaluate(async () => (await (window as any).__ni) === null), 'cancel resolves strictly to null').toBe(true)
     expect(
-      await page.evaluate(id => [window._item(id, true)!.text, window._item(id, true)!.name, window._exists('#thread_1'), window.__items.length], can.id),
+      await page.evaluate(id => [window._item(id, true)!.text, window._item(id, true)!.name, window._exists('#1'), window.__items.length], can.id),
       'cancel leaves item and count untouched',
     ).toEqual([texts[1], `id:${can.id}`, false, countBefore])
     expect(await stored([can.saved]), 'cancel writes nothing to server').toEqual([[texts[1], canTime]])
 
     // (c) refused name reopens dialog with the reason, then valid name accepts without creating a child
     await page.evaluate(id => { ;(window as any).__ni = (window as any)._name_item(id) }, ref.id)
-    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_1'))
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('1'))
     await page.keyboard.type(TAKEN.slice(1))
     await page.keyboard.press('Enter')
     await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered(TAKEN.slice(1)))
@@ -1914,7 +1955,7 @@ test('window._name_item names an unnamed item without creating a child, returns 
     // (g) item acquires a unique label while the prompt is open: accepting another name ends cleanly with null and preserves the newer label and text
     const REMOTE_TEXT = '#remote fresh #todo'
     await page.evaluate(id => { ;(window as any).__ni = (window as any)._name_item(id) }, ren.id)
-    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_1'))
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('1'))
     expect(
       await page.evaluate(([id, text]) => [window._item(id, true)!.write(text, ''), window._item(id, true)!.name], [ren.id, REMOTE_TEXT] as const),
       'writing unique label via real item API while prompt is open updates item name to #remote',
@@ -1934,7 +1975,7 @@ test('window._name_item names an unnamed item without creating a child, returns 
 
     // (h) item locked while the prompt is open via _Item's editable setter (same setter /_unedit invokes, keeping editing false to isolate !editable): accept resolves strictly to null and writes nothing
     await page.evaluate(id => { ;(window as any).__ni = (window as any)._name_item(id) }, lck.id)
-    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_1'))
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('1'))
     const lockState = await page.evaluate(id => {
       const it = window._item(id, true) as any
       it.editable = false
@@ -1971,7 +2012,7 @@ test('window._name_item names an unnamed item without creating a child, returns 
   }
 })
 
-test('window._name_item_default silently assigns the next free thread_<n> without creating a child, showing or closing a modal, or moving focus, returns an existing unique name, and returns null while editing, locked, or missing', async ({ page }) => {
+test('window._name_item_default silently assigns the next free <n> without creating a child, showing or closing a modal, or moving focus, returns an existing unique name, and returns null while editing, locked, or missing', async ({ page }) => {
   await deleteNamed()
   await loadAdmin(page)
   const errors: string[] = []
@@ -2002,7 +2043,7 @@ test('window._name_item_default silently assigns the next free thread_<n> withou
       w.confirm = () => { w.__nidConfirms++; return false }
     })
 
-    // (a) unnamed item: receives #thread_0, keeps saved time, creates no child, shows no modal, leaves MindBox text and focus untouched
+    // (a) unnamed item: receives #0, keeps saved time, creates no child, shows no modal, leaves MindBox text and focus untouched
     await selected(page, 'e2e_cn keep draft', { focus: true })
     await page.evaluate(() => {
       const box = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
@@ -2021,27 +2062,27 @@ test('window._name_item_default silently assigns the next free thread_<n> withou
         text: it.text,
         name: it.name,
         count: window.__items.length,
-        childExists: window._exists('#thread_0/0'),
+        childExists: window._exists('#0/0'),
         focusedId: document.activeElement?.id ?? null,
         boxValue: box.value,
         sel: [box.selectionStart, box.selectionEnd],
       }
     }, u1.id)
-    expect(first, 'first unnamed item gets #thread_0 silently without moving focus or selection').toEqual({
-      res: '#thread_0',
+    expect(first, 'first unnamed item gets #0 silently without moving focus or selection').toEqual({
+      res: '#0',
       visBefore: false,
       visAfter: false,
-      text: `#thread_0 ${texts[0]}`,
-      name: '#thread_0',
+      text: `#0 ${texts[0]}`,
+      name: '#0',
       count: countBefore,
       childExists: false,
       focusedId: 'textarea-mindbox',
       boxValue: 'e2e_cn keep draft',
       sel: [2, 6],
     })
-    await expect.poll(() => stored([u1.saved]), { timeout: 30_000 }).toEqual([[`#thread_0 ${texts[0]}`, u1Time]])
+    await expect.poll(() => stored([u1.saved]), { timeout: 30_000 }).toEqual([[`#0 ${texts[0]}`, u1Time]])
 
-    // (b) second unnamed item with another modal already open: receives #thread_1 without closing the open modal or stealing its focus
+    // (b) second unnamed item with another modal already open: receives #1 without closing the open modal or stealing its focus
     await page.evaluate(() => {
       const w = window as any
       w.__keepModalSettled = false
@@ -2067,10 +2108,10 @@ test('window._name_item_default silently assigns the next free thread_<n> withou
         inputValue: input?.value ?? null,
       }
     }, u2.id)
-    expect(second, 'second unnamed item gets #thread_1 while leaving an open modal and its focus intact').toEqual({
-      res: '#thread_1',
-      text: `#thread_1 ${texts[1]}`,
-      name: '#thread_1',
+    expect(second, 'second unnamed item gets #1 while leaving an open modal and its focus intact').toEqual({
+      res: '#1',
+      text: `#1 ${texts[1]}`,
+      name: '#1',
       count: countBefore,
       modalVisible: true,
       modalSettled: false,
@@ -2080,7 +2121,7 @@ test('window._name_item_default silently assigns the next free thread_<n> withou
     await page.keyboard.press('Escape')
     await expect(page.locator('.modal')).toBeHidden()
     expect(await page.evaluate(async () => await (window as any).__keepModal), 'pre-existing modal dismissed cleanly afterwards').toBeNull()
-    await expect.poll(async () => (await stored([u2.saved]))[0][0], { timeout: 30_000 }).toBe(`#thread_1 ${texts[1]}`)
+    await expect.poll(async () => (await stored([u2.saved]))[0][0], { timeout: 30_000 }).toBe(`#1 ${texts[1]}`)
 
     // (c) item open in an editor: resolves strictly to null with no modal and keeps editor focus and text
     await selected(page, `id:${edt.id}`)
@@ -2434,41 +2475,41 @@ test('the create key seeds non-collapsed page text selected outside editable fie
       text: 'before dialog',
     })
     await page.keyboard.press('Shift+Enter')
-    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_0'))
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('0'))
     expect((await selectionInfo()).text, 'dialog replaced the page selection').not.toBe('before dialog')
     await page.keyboard.press('Enter')
-    const DIALOG_DISCARD = quotedChild('#thread_0', 0, 'before dialog')
+    const DIALOG_DISCARD = quotedChild('#0', 0, 'before dialog')
     await expect.poll(() => childEditor(page), { timeout: 15_000 }).toEqual(DIALOG_DISCARD)
-    await expect(mindbox(page)).toHaveValue('#thread_0/0 ')
-    const dialogDiscardAck = await waitAcked('#thread_0/0')
-    expect(await storedText(dialogDiscardAck.savedId), 'dialog path: first acknowledged document holds scaffold without quote').toBe('#thread_0/0 ')
+    await expect(mindbox(page)).toHaveValue('#0/0 ')
+    const dialogDiscardAck = await waitAcked('#0/0')
+    expect(await storedText(dialogDiscardAck.savedId), 'dialog path: first acknowledged document holds scaffold without quote').toBe('#0/0 ')
     expect(dialogDiscardAck, 'dialog path: open item holds seeded draft as unsaved editorText').toMatchObject({
       editing: true,
       saving: false,
-      text: '#thread_0/0 ',
-      savedText: '#thread_0/0 ',
+      text: '#0/0 ',
+      savedText: '#0/0 ',
       editorText: DIALOG_DISCARD.value,
     })
     expect(await beforeUnloadPrompt(), 'dialog path: app reports unsaved changes').toBe('Discard unsaved changes?')
-    await discardQuotedChild('#thread_0/0', dialogDiscardAck.savedId)
+    await discardQuotedChild('#0/0', dialogDiscardAck.savedId)
 
     await selected(page, `id:${unnamedSave.id}`)
     await waitItem(unnamedSave.id)
     await page.locator(`.column:not(.hidden) #item-${unnamedSave.id} p`).first().scrollIntoViewIfNeeded()
     await dragPhrase(unnamedSave.id, 'save dialog')
     await page.keyboard.press('Shift+Enter')
-    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('thread_1'))
+    await expect.poll(() => nameInput(page), { timeout: 30_000 }).toEqual(offered('1'))
     await page.keyboard.press('Enter')
-    const DIALOG_SAVE = quotedChild('#thread_1', 0, 'save dialog')
+    const DIALOG_SAVE = quotedChild('#1', 0, 'save dialog')
     await expect.poll(() => childEditor(page), { timeout: 15_000 }).toEqual(DIALOG_SAVE)
-    const dialogSaveAck = await waitAcked('#thread_1/0')
-    expect(await storedText(dialogSaveAck.savedId), 'dialog save path: first acknowledged document holds scaffold without quote').toBe('#thread_1/0 ')
+    const dialogSaveAck = await waitAcked('#1/0')
+    expect(await storedText(dialogSaveAck.savedId), 'dialog save path: first acknowledged document holds scaffold without quote').toBe('#1/0 ')
     expect(await beforeUnloadPrompt(), 'dialog save path: app reports unsaved changes').toBe('Discard unsaved changes?')
     await page.keyboard.type('kept')
     await page.keyboard.press('Shift+Enter')
     await expect.poll(() => childEditor(page), { timeout: 10_000 }).toBeNull()
     await expect.poll(() => storedText(dialogSaveAck.savedId), { timeout: 30_000 }).toBe(DIALOG_SAVE.value + 'kept')
-    await waitAcked('#thread_1/0')
+    await waitAcked('#1/0')
 
     // (d) selections inside editable fields quote nothing (plain child scaffold with caret at end):
     // (d1) MindBox textarea

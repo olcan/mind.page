@@ -1187,7 +1187,7 @@ test('a delegation enqueues one command document, marks the item, and moves it t
   expect(madeChild, 'a todo that mentions a chat: a task chat, as before').toEqual({ value: MADE_CHILD, start: MADE_CHILD.length, end: MADE_CHILD.length })
   await page.keyboard.press('Escape')
   // an UNNAMED todo, which its row selects by id as in (k) (the owner, 2026-11-16: a chat under such a
-  // todo): the create key first asks for the todo's name, the next free `thread_<n>` offered (index.svelte,
+  // todo): the create key first asks for the todo's name, the next free `<n>` offered (index.svelte,
   // onEditorDone; the dialog's own rows are in editor2.spec.ts); accepted, the label stands before the
   // #todo tag, as the owner writes it by hand, and the child is the task chat a named todo gets from the hook
   await userSet(page, 'id:' + twinId, { scroll: true })
@@ -1195,12 +1195,12 @@ test('a delegation enqueues one command document, marks the item, and moves it t
   await page.evaluate(() => (document.activeElement as HTMLElement)?.blur?.())
   await page.keyboard.press('Shift+Enter')
   await page.evaluate(() => new Promise(resolve => setTimeout(resolve))) // an answer by that key would have landed (the Modal answers from a timer)
-  await expect(page.locator('#modal-input')).toHaveValue('thread_0', { timeout: 10_000 })
+  await expect(page.locator('#modal-input')).toHaveValue('0', { timeout: 10_000 })
   await expect(page.locator('#modal-input')).toBeFocused()
   await page.keyboard.press('Enter')
-  const THREAD = '#thread_0/0 #_chat/vault #_autodep\n<<user>> '
+  const THREAD = '#0/0 #_chat/vault #_autodep\n<<user>> '
   await expect.poll(editorState, { timeout: 10_000 }).toEqual({ value: THREAD, start: THREAD.length, end: THREAD.length })
-  expect(await read(page, '#thread_0')).toBe('#thread_0 #todo twin one')
+  expect(await read(page, '#0')).toBe('#0 #todo twin one')
   await page.keyboard.press('Escape')
   // with text selected on the page, the quote is seeded only into the open editor draft after the
   // hook's turn marker (caret collapsed after it): the first acknowledged document holds the turn
@@ -4457,7 +4457,7 @@ test('worker notification "Talk about this" relays action without focusing while
     expect(await page.evaluate(() => (window as any).__talkCalls.length), 'body click did not call _voice_talk').toBe(1)
     expect(await pendingCount(), 'body click deleted pending click after ack').toBe(0)
 
-    // 5. Relayed talk press on an unnamed todo silently names it with the default thread_<n> label and calls _voice_talk with the named item and child text
+    // 5. Relayed talk press on an unnamed todo silently names it with the default #<n> label and calls _voice_talk with the named item and child text
     const UNNAMED_TEXT = 'ship the silent name #todo'
     await page.evaluate(text => void window._create(text), UNNAMED_TEXT)
     await expect
@@ -4511,12 +4511,12 @@ test('worker notification "Talk about this" relays action without focusing while
         pageFocusCalls: (window as any).__pageFocusCalls,
       }
     }, unnamed.saved)
-    expect(unnamedAfter.name, 'unnamed todo received default thread_<n> label').toBe('#thread_0')
+    expect(unnamedAfter.name, 'unnamed todo received default #<n> label').toBe('#0')
     expect(unnamedAfter, 'relayed talk press named the todo silently and passed named item with child text').toEqual({
-      name: '#thread_0',
-      label: '#thread_0',
-      text: `#thread_0 ${UNNAMED_TEXT}`,
-      arg: { item: { id: unnamed.id, saved_id: unnamed.saved, label: '#thread_0', name: '#thread_0', preview: 'ship the silent name' }, text: '[voice] Tell me what was done here' },
+      name: '#0',
+      label: '#0',
+      text: `#0 ${UNNAMED_TEXT}`,
+      arg: { item: { id: unnamed.id, saved_id: unnamed.saved, label: '#0', name: '#0', preview: 'ship the silent name' }, text: '[voice] Tell me what was done here' },
       modalVisible: false,
       mindbox: mindboxBeforeUnnamed,
       pageFocusCalls: 1,
@@ -9591,24 +9591,24 @@ test('voice chat button and Shift+V call window._voice_talk for named todo, name
     await expect(talkBtn, 'talk button visible for unnamed todo').toBeVisible({ timeout: 10_000 })
     await expect.poll(() => talkBtn.getAttribute('title'), { message: 'unnamed todo tooltip explains naming first', timeout: 5_000 }).toBe('Ask for a name, then voice chat (Shift+v)')
     await talkBtn.click()
-    await expect.poll(modalInput, { message: 'naming dialog offers thread_0 selected', timeout: 10_000 }).toEqual({ value: 'thread_0', start: 0, end: 8, focused: true })
+    await expect.poll(modalInput, { message: 'naming dialog offers 0 selected', timeout: 10_000 }).toEqual({ value: '0', start: 0, end: 1, focused: true })
     await page.keyboard.press('Enter')
     await expect(page.locator('.modal'), 'naming dialog closed on Enter').toBeHidden({ timeout: 10_000 })
     await expect.poll(() => page.evaluate(() => (window as any).__talkCalls.length), { message: 'Enter invokes _voice_talk once after naming', timeout: 5_000 }).toBe(3)
     const namedAfter = await page.evaluate(id => {
       const it = window._item(id, true) as any
-      return { id: it.id, saved_id: it.saved_id, label: it.label, name: it.name, text: it.text, hasChild: window._exists('#thread_0/0') }
+      return { id: it.id, saved_id: it.saved_id, label: it.label, name: it.name, text: it.text, hasChild: window._exists('#0/0') }
     }, unnamedInfo.accept!.savedId)
-    expect(namedAfter, 'unnamed todo received #thread_0 with no child created').toEqual({
+    expect(namedAfter, 'unnamed todo received #0 with no child created').toEqual({
       id: unnamedInfo.accept!.id,
       saved_id: unnamedInfo.accept!.savedId,
-      label: '#thread_0',
-      name: '#thread_0',
-      text: '#thread_0 unnamed talk check #todo',
+      label: '#0',
+      name: '#0',
+      text: '#0 unnamed talk check #todo',
       hasChild: false,
     })
     expect(await page.evaluate(() => (window as any).__talkCalls[2]), 'voice talk receives newly named item fields with preview').toEqual({
-      item: { id: namedAfter.id, saved_id: namedAfter.saved_id, label: '#thread_0', name: '#thread_0', preview: 'unnamed talk check' },
+      item: { id: namedAfter.id, saved_id: namedAfter.saved_id, label: '#0', name: '#0', preview: 'unnamed talk check' },
     })
     expect(await page.evaluate(() => (window as any).__talkActive[2]), 'userActivation.isActive is true inside _voice_talk after Enter').toBe(true)
 
@@ -9619,14 +9619,14 @@ test('voice chat button and Shift+V call window._voice_talk for named todo, name
     await expect.poll(() => page.evaluate(() => !(window as any)._mindboxDebounced), { message: 'selection settled before Shift+V', timeout: 5_000 }).toBe(true)
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
     await page.keyboard.press('Shift+V')
-    await expect.poll(modalInput, { message: 'naming dialog opened by Shift+V offers thread_1 selected', timeout: 10_000 }).toEqual({ value: 'thread_1', start: 0, end: 8, focused: true })
+    await expect.poll(modalInput, { message: 'naming dialog opened by Shift+V offers 1 selected', timeout: 10_000 }).toEqual({ value: '1', start: 0, end: 1, focused: true })
     expect(await page.evaluate(() => (window as any).__vtKeys.at(-1)?.defaultPrevented), 'Shift+V on unnamed todo prevented').toBe(true)
     await page.keyboard.press('Escape')
     await expect(page.locator('.modal'), 'naming dialog closed on Escape').toBeHidden({ timeout: 10_000 })
     expect(
       await page.evaluate(id => {
         const it = window._item(id, true) as any
-        return [(window as any).__talkCalls.length, it.text, it.name, window._exists('#thread_1')]
+        return [(window as any).__talkCalls.length, it.text, it.name, window._exists('#1')]
       }, unnamedInfo.cancel!.savedId),
       'Escape leaves second unnamed todo unchanged with no _voice_talk call',
     ).toEqual([3, 'unnamed talk cancel #todo', `id:${unnamedInfo.cancel!.id}`, false])
