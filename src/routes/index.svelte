@@ -3228,7 +3228,6 @@
   let fragmentPosition = false
   const editorDebounceTime = 500
   let lastEditorChangeTime = 0
-  let renamingThreads = false
   let matchingItemCount = 0
   let textLength = 0
   let editorChangePending = false
@@ -7707,126 +7706,6 @@
                 if (!confirmed) return
                 apply()
               })())
-            } else if (cmd == '/_rename_threads') {
-              // `/_rename_threads`: one-time rename of every `#thread_<n>` root held by a label to
-              // `#<n>` (src/tag_rename.ts: planThreadRenames, buildThreadRenameSnapshot, runThreadRenames)
-              if (removeZWSP(text).replace(commandRegex, '').trim()) return alert(`usage: ${cmd}`)
-              if (renamingThreads) return alert(`${cmd}: already running`)
-              const readyError = () => {
-                if (fixed) return 'can not rename tags when viewing shared items'
-                if (readonly) return 'account is read-only'
-                if (ingressStopped) return 'sync has stopped (reload the page)'
-                if (!window['_server_current']) return 'account is not current with the server (wait for sync or reload)'
-                if (items.some(unsaved)) return 'save or discard unsaved edits first'
-                if (items.some(item => hasLocalIntent(item) || !item.savedId) || deferredRemoteChanges.size > 0)
-                  return 'wait for pending saves and sync to finish first'
-                return null
-              }
-              const preErr = readyError()
-              if (preErr) return alert(fixed ? preErr : `${cmd}: ${preErr}`)
-              const snapInputs = items.map(item => ({
-                id: item.savedId ?? item.id,
-                name: item.name,
-                label: item.label,
-                text: item.text,
-                editing: !!item.editing,
-                editable: item.editable !== false,
-              }))
-              const plan = planThreadRenames(snapInputs)
-              const listed = (lines: string[]) =>
-                lines.slice(0, 10).join('\n') + (lines.length > 10 ? `\n... (${lines.length - 10} other${lines.length == 11 ? '' : 's'})` : '')
-              const skippedBlock = plan.skipped.length
-                ? `\n\nSkipped ${plan.skipped.length} thread${plan.skipped.length == 1 ? '' : 's'}${plan.skipped.length > 10 ? ' (first 10 shown)' : ''}:\n` +
-                  listed(plan.skipped.map(s => `\`${s.from}\`: ${s.reason}`))
-                : ''
-              if (!plan.threads.length)
-                return alert(`${cmd}: nothing to rename` + (skippedBlock ? skippedBlock.replaceAll('`', '') : ' (no thread labels found)'))
-              const snapshot = buildThreadRenameSnapshot(snapInputs, plan)
-              const itemById = (id: string) => {
-                const index = indexFromId.get(tempIdFromSavedId.get(id) ?? id)
-                return index === undefined ? undefined : items[index]
-              }
-              const submittedBox = mindbox && !ignoreEditorChanges && editorText === text ? text : null
-              const writeCarried = carryInput((id: string, nextText: string) => {
-                const cur = itemById(id)
-                if (!cur) return { accepted: false }
-                const prevTask = cur.saveTask
-                if (cur.savedTime != null) cur.time = cur.savedTime
-                let accepted = false, error: unknown
-                try {
-                  accepted = _item(cur.id).write(nextText, '' /* whole item */, { keep_time: true })
-                } catch (e) {
-                  error = e
-                }
-                const save = cur.saveTask && cur.saveTask !== prevTask ? cur.saveTask : null
-                if (error !== undefined) return { accepted: false, save, error }
-                return { accepted, save }
-              })
-              const clearCarried = carryInput(clearMindbox)
-              const boundaryError = async (phase: 'start' | 'boundary') => {
-                if (phase == 'start') return readyError()
-                const deadline = Date.now() + 2000
-                for (;;) {
-                  if (fixed) return 'viewing shared items'
-                  if (readonly) return 'account became read-only'
-                  if (ingressStopped) return 'sync has stopped'
-                  if (window['_server_current'] && deferredRemoteChanges.size == 0) return null
-                  if (Date.now() >= deadline)
-                    return !window['_server_current']
-                      ? 'account is not current with the server (wait for sync or reload)'
-                      : 'remote changes remain deferred (wait for sync or reload)'
-                  await _delay(25)
-                }
-              }
-              const apply = carryInput(async () => {
-                if (renamingThreads) return alert(`${cmd}: already running`)
-                renamingThreads = true
-                try {
-                  const outcome = await runThreadRenames(snapshot, {
-                    readItem: id => {
-                      const cur = itemById(id)
-                      return cur
-                        ? {
-                            id: cur.savedId ?? cur.id,
-                            text: cur.text,
-                            savedText: cur.savedText,
-                            editing: !!cur.editing,
-                            editable: cur.editable !== false,
-                            hasLocalIntent: hasLocalIntent(cur),
-                          }
-                        : null
-                    },
-                    writeItem: writeCarried,
-                    readCorpus: () => items.map(item => ({ id: item.savedId ?? '', text: item.text })),
-                    checkBoundary: boundaryError,
-                    pause: () => _delay(16),
-                  })
-                  const summary = formatThreadRenameOutcome(outcome)
-                  if (outcome.status == 'done') {
-                    if (submittedBox !== null && editorText === submittedBox) clearCarried()
-                  } else {
-                    console.warn(summary, outcome)
-                  }
-                  return alert(summary)
-                } finally {
-                  renamingThreads = false
-                }
-              })
-              return (window['_mindbox_return'] = (async () => {
-                await _modal_close()
-                const t = plan.threads.length, n = plan.items.length
-                const confirmed = await _modal({
-                  content:
-                    `Rename ${t} approved thread${t == 1 ? '' : 's'} in ${n} item${n == 1 ? '' : 's'}? (lists show the first 10)\n\n` +
-                    listed(plan.items.map(item => `\`${item.name}\``)) +
-                    skippedBlock +
-                    `\n\nRelative references left unchanged (grammar text only): ${plan.relativeRefs}`,
-                  confirm: 'Rename',
-                  cancel: 'Cancel',
-                  background: 'cancel',
-                })
-                if (confirmed) return await apply()
-              })())
             } else if (cmd == '/_watch') {
               if (hostname != 'localhost') return alert(`/_watch: can not watch on ${hostname}`)
               let [name, file] = args.split(/\s+/)
@@ -10747,7 +10626,7 @@
     type OwedCleanupOutcome,
     type OwedStoreCleanup,
   } from '../hidden_gc'
-  import { buildThreadRenameSnapshot, formatThreadRenameOutcome, planThreadRenames, renamableTag, renameConflicts, renamedTag, renameTag, runThreadRenames } from '../tag_rename'
+  import { renamableTag, renameConflicts, renamedTag, renameTag } from '../tag_rename'
   import { numberClick, selectName, selectsAlready } from '../number_click'
   import { stepKeptTimes } from '../kept_times'
   import { freeName, labeledText, nameLabel, nameRefusal } from '../item_name'
