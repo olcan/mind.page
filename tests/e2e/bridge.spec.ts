@@ -71,7 +71,7 @@ test('a canonical reply renders as inert markdown: structure, admitted links, li
     }
   })
   // a heading of the two lowest levels is drawn at the text's size (the browser's own sizes for
-  // them are 0.83 and 0.67 of it), so the code inside one, a tag link here, is not larger than
+  // them are 0.83 and 0.67 of it), so the code inside one is not larger than
   // the heading's own words (the owner, 2026-12-01)
   const [textSize, fiveSize, sixSize, codeInSix] = shape.sizes
   expect([fiveSize, sixSize], 'levels five and six at the size of the text').toEqual([textSize, textSize])
@@ -2208,12 +2208,11 @@ test("a tag written in an inert section is a quiet link: a click fills the MindB
   // (a focused MindBox lies over the backdrop that focuses it)
   const focusBox = async () => void ((await focused()) == 'textarea-mindbox' || (await focusMindbox(page)))
 
-  // THE TREE of a todo: a bare tag, a code span that is one tag, a relative tag (the label's sibling) and a
-  // deeper relative path are links; the hidden tag and the ordinary code span are what they were
+  // THE TREE of a todo: bare tags (absolute, sibling relative, deeper relative) are links; a tag in backticks
+  // stays plain inline code like any other code span, and the hidden tag stays plain text
   await select(TODO)
   await expect.poll(() => links(TODO), { timeout: 15_000 }).toEqual([
     ['#e2e_tl_bare', '#e2e_tl_bare', '#e2e_tl_bare'],
-    ['#e2e_tl_code', '#e2e_tl_code', '#e2e_tl_code'],
     ['#e2e_tl/sib', '#e2e_tl/sib', '#//sib'],
     ['#e2e_tl/work/a/b', '#e2e_tl/work/a/b', '#/a/b'],
   ])
@@ -2230,22 +2229,24 @@ test("a tag written in an inert section is a quiet link: a click fills the MindB
         status: status.textContent,
       }
     }, todo),
-    'no mark stands in the tree (what the dangling key, the selected marks and the search by a tag read), and the status line repeats its first line',
-  ).toEqual({ marks: 0, plain: ['code'], hidden: true, key: '|', status: 'working: see #e2e_tl_bare and #e2e_tl_code, then #//sib' })
+    'no mark stands in the tree (what the dangling key, the selected marks and the search by a tag read), backticked tag stays plain code, and the status line repeats its first line',
+  ).toEqual({ marks: 0, plain: ['#e2e_tl_code', 'code'], hidden: true, key: '|', status: 'working: see #e2e_tl_bare and #e2e_tl_code, then #//sib' })
   expect(await facts(TODO), 'nothing is tagged, and a tag no item carries is nothing missing').toEqual({ tags: [TODO], missing: [], dangling: [] })
-  // THE LOOK: the item's inline code (its font and its box) for a bare tag and a code-span tag alike, with a
-  // colour and a background of their own in which blue leads; no underline; the pointer
+  // THE LOOK: the item's inline code (its font and its box) for a bare tag link, with a colour and a
+  // background of their own in which blue leads, no underline, and pointer; a tag in backticks looks like
+  // ordinary inline code
   const look = await page.evaluate(sel => {
     const style = (e: Element) => {
       const s = getComputedStyle(e)
       return { font: [s.fontFamily, s.fontSize, s.fontWeight, s.lineHeight].join(' | '), box: [s.padding, s.borderRadius, s.borderStyle].join(' | '), color: s.color, background: s.backgroundColor, line: s.textDecorationLine, cursor: s.cursor }
     }
     const frame = document.querySelector(`${sel} .vault-result`)!
-    const [bare, span] = frame.querySelectorAll('code.tag-link')
-    return { code: style(frame.querySelector('code:not(.tag-link)')!), bare: style(bare), span: style(span) }
+    const bare = frame.querySelector('code.tag-link')!
+    const [codeTag, code] = frame.querySelectorAll('code:not(.tag-link)')
+    return { code: style(code), codeTag: style(codeTag), bare: style(bare) }
   }, todo)
   const rgb = (color: string) => color.match(/[\d.]+/g)!.map(Number)
-  expect(look.bare, 'a bare tag and a code-span tag look alike').toEqual(look.span)
+  expect(look.codeTag, 'a tag in backticks looks like ordinary inline code').toEqual(look.code)
   expect({ ...look.bare, color: look.code.color, background: look.code.background }, "the ordinary code span's font, box and pointer").toEqual(look.code)
   expect([look.bare.line, look.bare.cursor]).toEqual(['none', 'pointer'])
   for (const [mine, plain] of [
@@ -2285,19 +2286,18 @@ test("a tag written in an inert section is a quiet link: a click fills the MindB
         looks,
       }
     }, await shown(TODO))
-  await expect.poll(async () => ({ ...(await closed()), looks: 0 }), 'the closed line is one line (plus its 10px non-chat top margin), and holds its tags as tag link elements with their tooltips').toEqual({
+  await expect.poll(async () => ({ ...(await closed()), looks: 0 }), 'the closed line is one line (plus its 10px non-chat top margin), and holds its bare tags as tag link elements while backticked tags flatten to plain text').toEqual({
     shown: [true, false],
     lines: 1,
     marginTop: 10,
     tags: [
       ['CODE', 'tag-link', '#e2e_tl_bare', '#e2e_tl_bare'],
-      ['CODE', 'tag-link', '#e2e_tl_code', '#e2e_tl_code'],
       ['CODE', 'tag-link', '#e2e_tl/sib', '#//sib'],
     ],
     looks: 0,
   })
   const { looks } = await closed()
-  expect(looks.tags, 'in the closed line a tag has the plain inline code look: the colour, the background and the pointer of an ordinary code span there').toEqual([looks.code, looks.code, looks.code])
+  expect(looks.tags, 'in the closed line a tag has the plain inline code look: the colour, the background and the pointer of an ordinary code span there').toEqual([looks.code, looks.code])
   expect(looks.link, "which is not the tint its link has in the section").not.toBe(looks.code)
   await page.locator(`${await shown(TODO)} .inert-block > .inert-line > .inert-status code.tag-link`).first().click()
   await expect.poll(() => state(TODO), 'a click on a tag in the closed line opens the section').toEqual({ editing: false, blocks: [[true, true]] })
@@ -2352,7 +2352,7 @@ test("a tag written in an inert section is a quiet link: a click fills the MindB
   expect([(await selection())[0] == 'Range', await events()], 'the click ended the selection, and stopped in the frame').toEqual([false, CLICK])
   expect([await box(), await state(TODO)], 'the click that ends a selection navigates nothing and toggles nothing').toEqual([TODO, OPEN])
   await second.click()
-  await expect.poll(box, 'the next click is the tap').toBe('#e2e_tl_code ')
+  await expect.poll(box, 'the next click is the tap').toBe('#e2e_tl/sib ')
   // A CLICK OF ANOTHER BUTTON, which no browser makes, navigates nothing (with no selection standing: the
   // button alone decides here), and A SECONDARY PRESS is the browser's too (its context menu; it can select
   // the word it lands on): it navigates nothing
@@ -2370,8 +2370,7 @@ test("a tag written in an inert section is a quiet link: a click fills the MindB
   // tag's text in its tree, and its section is open by that match with no toggle on it)
   for (const [n, tag] of [
     [0, '#e2e_tl_bare'],
-    [1, '#e2e_tl_code'],
-    [2, '#e2e_tl/sib'],
+    [1, '#e2e_tl/sib'],
   ] as const) {
     await (await ready(n)).click()
     await expect.poll(box, `a click on ${tag}`).toBe(tag + ' ')
@@ -2379,20 +2378,22 @@ test("a tag written in an inert section is a quiet link: a click fills the MindB
     expect(await page.evaluate(() => [!!document.querySelector('.container.editing'), document.querySelectorAll('.inert-block:is(.opened, .closed)').length]), 'no editor, no toggle').toEqual([false, 0])
     if (n == 0) await expect.poll(() => state(TODO), "the todo's section under the tag's search").toEqual(OPEN)
   }
-  // the premise of "stopped in the frame": a click beside a tag link, on the ordinary code span, reaches the
-  // block, which closes (a click anywhere on a block toggles it)
+  // the premise of "stopped in the frame": a click on a backticked tag (`#e2e_tl_code`, plain inline code)
+  // reaches the block, which closes without searching (a click anywhere on a block toggles it)
   await ready()
-  await page.locator(`${await shown(TODO)} .vault-result code:not(.tag-link)`).click()
-  await expect.poll(() => state(TODO), 'the click beside a link reaches the block').toEqual({ editing: false, blocks: [[true, false]] })
+  await page.locator(`${await shown(TODO)} .vault-result code:not(.tag-link)`).first().click()
+  await expect.poll(() => state(TODO), 'the click on a backticked tag reaches the block').toEqual({ editing: false, blocks: [[true, false]] })
+  expect(await box(), 'clicking a backticked tag does not search for it').toBe(TODO)
 
-  // A REPLY: the child tag is the item's mark as before and the item carries it; the full tag beside it, and
-  // the same child form in a code span, are links, which the item does not carry
+  // A REPLY: the child tag is the item's mark as before and the item carries it; the bare full tag beside it
+  // is a link (which the item does not carry); the same child form in backticks stays plain inline code
   await select(CHAT)
   await expect.poll(() => marks(CHAT), { timeout: 15_000 }).toEqual([['#e2e_tlc/kid', '#/kid', 'kid', '']])
-  expect(await links(CHAT)).toEqual([
-    ['#e2e_tl_full', '#e2e_tl_full', '#e2e_tl_full'],
-    ['#e2e_tlc/kid', '#e2e_tlc/kid', '#/kid'],
-  ])
+  expect(await links(CHAT)).toEqual([['#e2e_tl_full', '#e2e_tl_full', '#e2e_tl_full']])
+  expect(
+    await page.evaluate(sel => [...document.querySelectorAll(`${sel} .vault-result code:not(.tag-link)`)].map(c => c.textContent), await shown(CHAT)),
+    'backticked relative tag in a reply stays plain inline code',
+  ).toEqual(['#/kid'])
   expect((await facts(CHAT)).tags, "the item's tags: its label and the child tag").toEqual([CHAT, `${CHAT}/kid`])
   await page.locator(`${await shown(CHAT)} .vault-result code.tag-link`).first().click()
   await expect.poll(box, 'a click on the full tag').toBe('#e2e_tl_full ')
@@ -2428,7 +2429,7 @@ test("a tag written in an inert section is a quiet link: a click fills the MindB
         tags: [...status.querySelectorAll('code.tag-link')].map(tag => within(tag.getBoundingClientRect(), status.getBoundingClientRect())),
       }
     }, await shown(TODO))
-  await expect.poll(narrow, "the closed line at a phone's width").toEqual({ width: 375, lines: 1, marginTop: 10, cut: [true, 'ellipsis'], line: true, tags: [true, true, true] })
+  await expect.poll(narrow, "the closed line at a phone's width").toEqual({ width: 375, lines: 1, marginTop: 10, cut: [true, 'ellipsis'], line: true, tags: [true, true] })
 })
 
 test("an inline-code command in an inert section is a quiet link: one-tap /_update of an installed default-repo item runs directly; other commands confirm first without changing MindBox text or focus; drag and closed line run nothing", async ({ page }) => {
@@ -2477,7 +2478,7 @@ test("an inline-code command in an inert section is a quiet link: one-tap /_upda
   const tree = [
     'agent',
     '- run `/_invert` or `/e2e_cl_cmd echo hi` (not `/Users/x/y` or `plain`)',
-    `- more: \`/_zoom 1.05\`, \`/_count\`, \`/e2e_cl_cmd one two\`, \`/e2e_cl_cmd create\`, \`${UNKNOWN}\`, \`${BAD_RENAME}\`, \`${PROG_INSTALL}\`, \`#e2e_cl_tag\` cldraft`,
+    `- more: \`/_zoom 1.05\`, \`/_count\`, \`/e2e_cl_cmd one two\`, \`/e2e_cl_cmd create\`, \`${UNKNOWN}\`, \`${BAD_RENAME}\`, \`${PROG_INSTALL}\`, #e2e_cl_tag cldraft`,
     `- updates: \`/_update mind_sync\`, \`/_update mind_sync mind.items preview\`, \`/_update #mind_sync\`, \`/_update mind_sync mind.items ${COMMIT_SHA}\`, \`/_update mind_sync mind.items preview attacker\``,
     `- hostile: \`\` ${HOSTILE} \`\``,
   ].join('\n')
@@ -2558,7 +2559,7 @@ test("an inline-code command in an inert section is a quiet link: one-tap /_upda
   }
 
   // RENDERING & LOOK: all inline-code commands render as `code.command-link` elements (path and plain
-  // span stay ordinary code, the tag code span stays `code.tag-link`, no mark), styled like `code.tag-link`
+  // span stay ordinary code, the bare tag stays `code.tag-link`, no mark), styled like `code.tag-link`
   await select(TODO)
   const todo = await shown(TODO)
   await expect(page.locator(`${todo} .vault-result[data-inert-rendered]`)).toBeVisible({ timeout: 15_000 })

@@ -345,7 +345,7 @@ test("tag links: a bare tag is a link where the app's own parser takes it as a t
     '- #a item\n- [ ] #b task\n\n> #c quote\n\n# #d heading\n\n| #e | f |\n|---|---|\n| g | #h |',
     '```\n#no\n```\n\n#yes',
     '    #no\n\n#yes',
-    'code `not #no` and ``#no too`` then #yes',
+    'code `not #no` and ``#no too`` and `#no` and ``#no`` then #yes',
     'math $`#no`$ then #yes',
     'html <b title="#no"> #no</b> and <!-- #no --> then #yes',
     'a <script> #no </script> and a <style> #no </style> then #yes',
@@ -359,12 +359,13 @@ test("tag links: a bare tag is a link where the app's own parser takes it as a t
     '**a << #no** b >> then #yes',
   ])
     expect(tagLinks(html(body)).map(l => l[0]), body).toEqual(parseTags(body).raw)
-  // the same for a CODE SPAN that such an exclusion encloses (the app's parser reads no code span as a tag,
-  // so these are spelled out): no link, where the span after the exclusion is one. an exclusion that lies
-  // inside an emphasis is found there as anywhere; and where the app pairs backticks its own way (a span
-  // of two backticks that holds one), Marked's span is the code span
-  for (const body of ['<<m `#no` *see `#no`*>> then `#yes`', '@{ `#no` }@ then `#yes`', 'a line\n     four spaces: `#no`\nthen `#yes`', '**a <<m #no>> then `#yes`**', '``a`b`` and `#yes`'])
+  // an exclusion inside an emphasis still excludes its tags while a bare tag after it links; where the app
+  // pairs backticks its own way (a span of two backticks holding one), a bare tag after it still links, and
+  // any tag inside inline code stays plain inline code
+  for (const body of ['**a <<m #no>> then #yes**', '``a`b`` and #yes'])
     expect(tagLinks(html(body)).map(l => l[0]), body).toEqual(['#yes'])
+  for (const body of ['<<m `#no` *see `#no`*>> then `#yes`', '@{ `#no` }@ then `#yes`', 'a line\n     four spaces: `#no`\nthen `#yes`', '**a <<m #no>> then `#yes`**', '``a`b`` and `#yes`'])
+    expect(html(body), body).not.toContain('tag-link')
   // WHERE MARKED DECIDES, not the app's expression: a link's destination and an image stay as they are
   // (parseTags takes `(#x)` there), an html block stays html, a tag that Marked split stays text (one tag
   // to the app; emphasis, or an escape, to Marked), and a run that Marked lexes by itself starts its own
@@ -377,7 +378,7 @@ test("tag links: a bare tag is a link where the app's own parser takes it as a t
   expect(html('| h |\n|---|\n| #cell |')).toContain('<td>' + link('#cell') + '</td>')
 })
 
-test("tag links: none in the label of a Markdown link that is followed, bare or in a code span; a reply's child mark there is unchanged", () => {
+test("tag links: none in the label of a Markdown link that is followed; a reply's child mark there is unchanged", () => {
   // an agent writes `[#roadmap](url)`, or an issue link whose label is a hash and a number: a press on
   // the label opens the url, as before tag links. so nothing in such a label is a tag link, at any depth;
   // the tag after the link is one
@@ -396,27 +397,34 @@ test("tag links: none in the label of a Markdown link that is followed, bare or 
     wrapped(anchor('see <mark title="&#35;Chat&#47;alpha" data-tag="&#35;Chat&#47;alpha" data-reltag="&#35;&#47;alpha">alpha</mark> and &#35;todo&#47;alpha')),
   )
   expect(renderInertMarkdown('[see #/alpha](https://example.org/roadmap)', null, '#Chat')).toBe(wrapped(anchor('see &#35;&#47;alpha')))
-  // a link that is NOT followed is shown as its text and its destination, with no anchor: a tag in its
-  // label is a link like any other
-  expect(html('[see #x](#y)')).toBe(wrapped('see ' + link('#x') + ' (&#35;y)'))
+  // a link that is NOT followed is shown as its text and its destination, with no anchor: a bare tag in its
+  // label is a link like any other, while inline code stays plain code
+  expect(html('[see #x and `#z`](#y)')).toBe(wrapped('see ' + link('#x') + ' and <code>&#35;z</code> (&#35;y)'))
 })
 
-test('tag links: a code span that is exactly one tag; a relative tag resolved against the label; an unresolvable or a hidden one stays plain', () => {
-  // INLINE CODE: the whole content is one tag by tagRegex (Marked's content: a longer backtick run, one
-  // space of padding); a span that merely holds a hash-word stays the plain code span it was
-  expect(html('`#todo/alpha`')).toBe(wrapped(link('#todo/alpha'))) // the same element as a bare tag's
-  expect(tagLinks(html('``#a`` and ` #b `')).map(l => l[0])).toEqual(['#a', '#b'])
-  for (const span of ['a #x', '#x #y', '#x.', 'x#y', '#', '#x#y', '#<b>']) expect(html('`' + span + '`'), span).toBe(wrapped('<code>' + grammarRefs(span) + '</code>'))
-  // RELATIVE: the link's tag is the resolved, absolute one (resolveRelativeTag against the label as
-  // written, here of two levels); the text shown stays as written, bare or in a code span
+test('tag links: inline code stays plain inline code even for a single tag; a bare relative tag resolves against the label; an unresolvable or hidden one stays plain', () => {
+  // INLINE CODE (owner, 2026-12-16): inline code is always plain inline code, never a tag link, even when its
+  // whole content is one tag by tagRegex, in every kind of inert section (plain, named tree/request, reply)
   const under = (label: string, body: string) => renderInertMarkdown(body, null, label)
+  const ctx = { id: 'i1', label: '#chat/4', labelText: '#Chat/4', danglingTags: new Set<string>() }
+  for (const span of ['#todo/alpha', '#/kid', '#//sib', '#///up', '#_hidden', '#fff', '#12', 'a #x', '#x #y', '#x.', 'x#y', '#', '#x#y', '#<b>']) {
+    const expected = wrapped('<code>' + grammarRefs(span) + '</code>')
+    expect(html('`' + span + '`'), `plain section: ${span}`).toBe(expected)
+    expect(under('#Chat/4', '`' + span + '`'), `labeled non-reply: ${span}`).toBe(expected)
+    expect(renderInertMarkdown('`' + span + '`', ctx), `reply section: ${span}`).toBe(expected)
+  }
+  expect(html('``#a`` and ` #b `')).toBe(wrapped('<code>&#35;a</code> and <code>&#35;b</code>'))
+  expect(under('#Chat/4', 'agent\n- check `#todo/alpha` and `#/kid`')).not.toContain('tag-link')
+  expect(under('#Chat/4', 'request\ncheck `#todo/alpha` and `#/kid`')).not.toContain('tag-link')
+  // RELATIVE: the link's tag is the resolved, absolute one (resolveRelativeTag against the label as
+  // written, here of two levels); the text shown stays as written, bare only (code span stays plain code)
   expect(tagLinks(under('#Chat/4', '#/kid #//sib #///up #/a/b and `#/kid`'))).toEqual([
     ['#Chat/4/kid', '#/kid'],
     ['#Chat/sib', '#//sib'],
     ['#up', '#///up'],
     ['#Chat/4/a/b', '#/a/b'],
-    ['#Chat/4/kid', '#/kid'],
   ])
+  expect(under('#Chat/4', '#/kid and `#/kid`')).toBe(wrapped(link('#Chat/4/kid', '#/kid') + ' and <code>&#35;&#47;kid</code>'))
   // UNRESOLVABLE: a root's `#///x`, and every relative form in an item without a label, stays as it was
   // (text, or a plain code span); an absolute tag needs no label
   expect(under('#Chat', '#///up and `#///up`')).toBe(wrapped('&#35;&#47;&#47;&#47;up and <code>&#35;&#47;&#47;&#47;up</code>'))
@@ -435,7 +443,7 @@ test('tag links: a code span that is exactly one tag; a relative tag resolved ag
 
 test("tag links in a reply: a child tag stays the item's mark, what the child tags do not take is a link; nothing is injected", () => {
   // a reply's region (the child-tag context): the one-segment relative forms are the item's child tags,
-  // marks exactly as before; a full tag, a deeper relative path and a code span beside them are links
+  // marks exactly as before; a bare full tag and deeper relative path beside them are links; inline code stays plain code
   const ctx = { id: 'i1', label: '#chat', labelText: '#Chat', danglingTags: new Set(['#chat/gone']) }
   const body = 'see #/alpha and #todo/alpha, #/a/b, `#/alpha` and #/gone'
   const reply = renderInertMarkdown(body, ctx)
@@ -446,22 +454,23 @@ test("tag links in a reply: a child tag stays the item's mark, what the child ta
   expect(tagLinks(reply)).toEqual([
     ['#todo/alpha', '#todo/alpha'],
     ['#Chat/a/b', '#/a/b'],
-    ['#Chat/alpha', '#/alpha'],
   ])
+  expect(reply).toContain('<code>&#35;&#47;alpha</code>')
   // the index reads the same child tags as before, and no link is one (no mark, no data-tag)
   expect(inertChildTags(body)).toEqual(['#/alpha', '#/gone'])
   expect(reply.match(/data-tag=/g)).toHaveLength(2)
-  // the same body in a section that is no reply (an agent's tree, a request): no mark, every tag a link
+  // the same body in a section that is no reply (an agent's tree, a request): no mark, bare tags link, inline code stays plain
   const tree = renderInertMarkdown(body, null, '#Chat')
   expect(tree).not.toContain('<mark')
-  expect(tagLinks(tree).map(l => l[0])).toEqual(['#Chat/alpha', '#todo/alpha', '#Chat/a/b', '#Chat/alpha', '#Chat/gone'])
+  expect(tagLinks(tree).map(l => l[0])).toEqual(['#Chat/alpha', '#todo/alpha', '#Chat/a/b', '#Chat/gone'])
+  expect(tree).toContain('<code>&#35;&#47;alpha</code>')
   // there too the app's exclusions hold for a one-segment form, and a raw-text element's content is text;
   // so is the text inside Marked's own raw block, in a reply and in a tree, as a child tag is none there
   expect(renderInertMarkdown('<<macro #/no>> a <style> #/no `#no` </style>', null, '#Chat')).not.toContain('tag-link')
   for (const context of [ctx, null]) expect(renderInertMarkdown('a <kbd> #no and #/no </kbd> <code> #no </code>', context, '#Chat')).not.toMatch(/tag-link|<mark/)
-  // a code span inside such a pair is no link either, also under an emphasis; the span after the pair is one
+  // bare tags inside Marked's raw block are no links either, also under an emphasis; a bare tag after the pair links
   for (const context of [ctx, null])
-    expect(tagLinks(renderInertMarkdown('a <kbd>`#no`</kbd> <code> `#no` **`#no`** </code> then `#yes`', context, '#Chat')).map(l => l[0])).toEqual(['#yes'])
+    expect(tagLinks(renderInertMarkdown('a <kbd>#no</kbd> <code> #no **#no** </code> then #yes', context, '#Chat')).map(l => l[0])).toEqual(['#yes'])
   expect(tagLinks(renderInertMarkdown('a <kbd>k</kbd> #yes <b> #yes2 </b>', null, '#Chat')).map(l => l[0])).toEqual(['#yes', '#yes2'])
   // NOTHING INJECTED: a tag's characters cannot hold a quote, an angle bracket or an ampersand (the tag
   // ends there, and what follows is the text or the visible html it was), and whatever a tag or a label
@@ -471,10 +480,8 @@ test("tag links in a reply: a child tag stays the item's mark, what the child ta
     wrapped(link(odd) + '<code>&#60;img src&#61;x onerror&#61;alert&#40;1&#41;&#62;</code> ' + link('#q') + '&#34;onmouseover&#61;&#34;x'),
   )
   const hostile = renderInertMarkdown('#/x and `#/x`', null, '#L"><img src=x onerror=alert(1)>')
-  expect(tagLinks(hostile)).toEqual([
-    ['#L"><img src=x onerror=alert(1)>/x', '#/x'],
-    ['#L"><img src=x onerror=alert(1)>/x', '#/x'],
-  ])
+  expect(tagLinks(hostile)).toEqual([['#L"><img src=x onerror=alert(1)>/x', '#/x']])
+  expect(hostile).toContain('<code>&#35;&#47;x</code>')
   expect(hostile.replace(/<\/?(?:div|p|code)\b[^<>]*>/g, '')).toMatch(/^[A-Za-z0-9 &#;]*$/) // no other element, no raw character
   expect(bareText(html(odd + ' `' + odd + '`'))).toMatch(/^[A-Za-z0-9 ]*$/)
 })
@@ -541,8 +548,9 @@ test("command links: an inline-code command is a quiet link by the app's own rul
     '/_update foo\u0007bar',
   ])
     expect(html('`' + span + '`'), `printable-ASCII bound rejects ${JSON.stringify(span)}`).not.toContain('command-link')
-  // same exclusions as a tag code span: followed Markdown link label (not an unfollowed link),
-  // raw html blocks, raw-text elements, Marked raw blocks, image alt, macros, eval macros, 4-space lines
+  // same exclusions as a tag link: followed Markdown link label (not an unfollowed link),
+  // raw html blocks, raw-text elements, Marked raw blocks, image alt, macros, eval macros, 4-space lines,
+  // and where the app pairs backticks its own way (two-backtick span holding one), Marked's command span still links
   expect(html('[`/_update a`](https://example.org) and [**`/_update b`**](https://example.org) then `/_yes`')).not.toContain('command-link" title="&#47;&#95;update')
   expect(cmdLinks(html('[`/_update a`](https://example.org) then `/_yes`'))).toEqual([['/_yes', '/_yes']])
   expect(cmdLinks(html('[`/_ok`](#dest)'))).toEqual([['/_ok', '/_ok']])
@@ -559,10 +567,13 @@ test("command links: an inline-code command is a quiet link by the app's own rul
     '<<m `/_no` *see `/_no`*>> then `/_yes`',
     '@{ `/_no` }@ then `/_yes`',
     'a line\n     four spaces: `/_no`\nthen `/_yes`',
+    '**a <<m `/_no`>> then `/_yes`**',
+    '``a`b`` and `/_yes`',
   ])
     expect(cmdLinks(html(body)), body).toEqual([['/_yes', '/_yes']])
-  // a tag's code span is still a tag link (never a command link), and inertChildTags is untouched
-  expect(html('`#todo/alpha` and `/_invert`')).toBe(wrapped(link('#todo/alpha') + ' and ' + cmdLink('/_invert')))
+  // a tag in backticks stays plain inline code (never a tag link or command link), a bare tag beside a command links, and inertChildTags is untouched
+  expect(html('`#todo/alpha` and `/_invert`')).toBe(wrapped('<code>' + grammarRefs('#todo/alpha') + '</code> and ' + cmdLink('/_invert')))
+  expect(html('#todo/alpha and `/_invert`')).toBe(wrapped(link('#todo/alpha') + ' and ' + cmdLink('/_invert')))
   expect(inertChildTags('see #/kid and `/_update a`')).toEqual(['#/kid'])
   // security: HTML-special printable ASCII characters stay encoded via grammarRefs (no raw markup)
   const special = `/_cmd "a" <img src=x onerror=alert(1)> & 'b'`
