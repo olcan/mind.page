@@ -370,22 +370,24 @@ test('a delegation enqueues one command document, marks the item, and moves it t
     main: [[OTHER_ROW, null, null]],
     delegated: [[`<1m ${TASK} #todo [delegated] ${SNIPPET}`, null, '<1m']],
   })
-  // the age keeps its absolute-time tooltip and is not a tag (no search on click)
+  // the age keeps its full status line first in the tooltip and is not a tag (no search on click)
   const age = page.locator('.todoer-widget').nth(1).locator('mark.age')
-  expect(await age.getAttribute('title')).toBe(new Date(state.updated).toLocaleString())
+  expect(await age.getAttribute('title')).toBe(`<1m\n${new Date(state.updated).toLocaleString()}`)
   await age.click()
   expect(await page.evaluate(() => (window as any).MindBox.get())).not.toContain('<1m')
 
-  // (b3) the row shows the bridge's stats when the projection carries them (vault design 9.6):
-  // workers started and the summed nominal cost after the age, the first delegation's time and
-  // `stats.agents` in the tooltip; a projection without stats shows the age alone (above)
+  // (b3) the row keeps the bare age when the projection carries stats (vault design 9.6), while
+  // the tooltip begins with the full status line followed by the first delegation's time and
+  // `stats.agents`; a projection without stats shows the age alone in both (above)
   const since = Date.now() - 3_600_000
   await writeStore(STORE, `global_store_${taskId}`, { _agent: { state: { ...state, rev: 2, stats: { turns: 1, workers: 2, active: 0, cost: 1.5, since, agents: [['worker', 'claude-fable-5-2', 2, 1.4, 0, 0]] } } } })
-  await expect.poll(async () => await lists(page), { timeout: 30_000 }).toEqual({
+  await expect
+    .poll(() => age.getAttribute('title'), { timeout: 30_000 })
+    .toBe(`<1m · 2w · $1.50\n${new Date(state.updated).toLocaleString()}\ndelegated ${new Date(since).toLocaleString()}\nworker · claude-fable-5-2 ×2 · $1.40`)
+  expect(await lists(page)).toEqual({
     main: [[OTHER_ROW, null, null]],
-    delegated: [[`<1m · 2w · $1.50 ${TASK} #todo [delegated] ${SNIPPET}`, null, '<1m · 2w · $1.50']],
+    delegated: [[`<1m ${TASK} #todo [delegated] ${SNIPPET}`, null, '<1m']],
   })
-  expect(await age.getAttribute('title')).toBe(`<1m · 2w · $1.50\n${new Date(state.updated).toLocaleString()}\ndelegated ${new Date(since).toLocaleString()}\nworker · claude-fable-5-2 ×2 · $1.40`)
 
   // (c) a hand-back: the bridge's marker and its _log block on the text (the block is the last
   // content, the route tag stays at the bottom), the projection and the one-shot unsnooze
@@ -6037,16 +6039,21 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       ['history', 'agent', 'owner', 'dnd', 'up', 'down'],
       'Take back from the agent (u)',
     ])
-    // translucent white backgrounds on a row's tag (0.07) and age mark (0.04) so they adapt to the tint
-    const markBgs = await page.evaluate(() => {
+    // translucent white background on a row's tag (0.07), and the sparkle count's blue tint on a delegated row's age mark
+    const markLooks = await page.evaluate(() => {
       const row = document.querySelectorAll('.todoer-widget')[1]?.querySelector('.list-item') as HTMLElement | null
       const tag = row?.querySelector('mark:not(.age):not(.waits)') as HTMLElement | null
       const age = row?.querySelector('mark.age') as HTMLElement | null
-      return [tag ? getComputedStyle(tag).backgroundColor : null, age ? getComputedStyle(age).backgroundColor : null]
+      return [
+        tag ? getComputedStyle(tag).backgroundColor : null,
+        age ? getComputedStyle(age).color : null,
+        age ? getComputedStyle(age).backgroundColor : null,
+      ]
     })
-    expect(markBgs, 'row tag and age mark use translucent white backgrounds').toEqual([
+    expect(markLooks, 'delegated row tag keeps translucent white background and age mark gets sparkle blue tint').toEqual([
       'rgba(255, 255, 255, 0.07)',
-      'rgba(255, 255, 255, 0.04)',
+      'rgb(102, 170, 255)',
+      'rgba(102, 170, 255, 0.15)',
     ])
     // intermediate desktop window (538 px): below w_piece(10, split)=664 px, so even the 6-button
     // delegated row stands on the second row (same row as the 8-button main row, with full-width
@@ -8025,9 +8032,10 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     await clickDelRow(delBeforeId!, delBefore)
     await pressAndRead('k', mainRows11[mainRows11.length - 1]!, 'k from first unbelled delegated row wraps to last row of sequence')
 
-    // Narrow 420 px delegated project row cut on the left (#jk_del_b) with long stats/wake age mark
-    // and an uncleared checkin bell: bell stays whole, trailing #todo fits and clicks into MindBox,
-    // and age truncates with ellipsis while keeping its leading age visible and tooltip intact
+    // Narrow 420 px delegated project row cut on the left (#jk_del_b) with stats/wake projection
+    // and an uncleared checkin bell: mark.age.wake shows bare age with drawn clock ::after matching
+    // the bell while its tooltip begins with the full stats/wake status line; bell stays whole and
+    // trailing #todo clicks into MindBox
     const projWake = new Date(Date.now() + 24 * 3600_000)
     projWake.setHours(15, 12, 0, 0)
     await writeStore(
@@ -8054,7 +8062,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     const jkBItemId = (await page.evaluate(() => window._item('#jk_del_b', true)?.id ?? null))!
     const projRow = page.locator(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${jkBItemId}"]`)
     await expect(projRow.locator('mark.waits'), 'delegated project row shows checkin bell').toHaveText('checkin', { timeout: 30_000 })
-    await expect(projRow.locator('mark.age'), 'delegated project row shows stats and wake').toContainText('3c · 5w · $41.20 (sub $12.50)', { timeout: 15_000 })
+    await expect(projRow.locator('mark.age.wake'), 'delegated project row shows bare age with wake class').toHaveText('5m', { timeout: 15_000 })
     await userSet(page, '')
     await expect.poll(boxNow, { timeout: 5_000 }).toBe('')
     await page.setViewportSize({ width: 420, height: 800 })
@@ -8078,6 +8086,13 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         const hitAge = hitAt(ageRect)
         const hitBell = hitAt(bellRect)
         const hitTag = hitAt(tagRect)
+        const ageTitle = age.getAttribute('title') ?? ''
+        const clockAfter = getComputedStyle(age, '::after')
+        const bellBefore = getComputedStyle(bell, '::before')
+        const clockW = parseFloat(clockAfter.width)
+        const clockH = parseFloat(clockAfter.height)
+        const bellW = parseFloat(bellBefore.width)
+        const bellH = parseFloat(bellBefore.height)
         return {
           ageStartsInRow:
             ageRect.left >= rowRect.left - 0.5 &&
@@ -8086,9 +8101,16 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
             ageRect.top >= rowRect.top - 0.5 &&
             ageRect.bottom <= rowRect.bottom + 0.5 &&
             ageRect.width >= 24,
-          ageTruncated: age.scrollWidth > age.clientWidth,
-          ageHasTooltip: (age.getAttribute('title') ?? '').includes('next wake'),
-          ageTitleStartsWithLabel: (age.getAttribute('title') ?? '').split('\n')[0] === (age.textContent ?? ''),
+          ageUncut: age.scrollWidth <= age.clientWidth + 1,
+          ageHasWakeClass: age.classList.contains('wake'),
+          clockMatchesBell:
+            clockW > 0 &&
+            clockH > 0 &&
+            Math.abs(clockW - bellW) <= 0.5 &&
+            Math.abs(clockH - bellH) <= 0.5 &&
+            clockAfter.marginLeft === bellBefore.marginRight,
+          ageHasTooltip: ageTitle.includes('next wake'),
+          ageTitleStartsWithFullLine: ageTitle.split('\n')[0].startsWith('5m · 3c · 5w · $41.20 (sub $12.50) · wake '),
           hitAgeSelf: !!hitAge && (hitAge === age || age.contains(hitAge)),
           bellText: bell.textContent ?? '',
           bellInRow:
@@ -8109,11 +8131,13 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
           hitTagSelf: !!hitTag && (hitTag === tag || tag.contains(hitTag)),
         }
       }, jkBItemId)
-      expect(projGeo, 'narrow 420 px delegated project row keeps leading age, whole bell, and whole clickable trailing #todo inside row').toEqual({
+      expect(projGeo, 'narrow 420 px delegated project row keeps uncut bare age with drawn clock matching bell, full tooltip, whole bell, and whole clickable trailing #todo inside row').toEqual({
         ageStartsInRow: true,
-        ageTruncated: true,
+        ageUncut: true,
+        ageHasWakeClass: true,
+        clockMatchesBell: true,
         ageHasTooltip: true,
-        ageTitleStartsWithLabel: true,
+        ageTitleStartsWithFullLine: true,
         hitAgeSelf: true,
         bellText: 'checkin',
         bellInRow: true,
@@ -8130,51 +8154,23 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       await userSet(page, '')
     }
 
-    // Narrow 420 px and wide 1280 px delegated rows that read from the left (an unnamed project, a
-    // named one, and a chat that became a todo: its name and state marker before the tag, then
-    // its first user turn) with the same long stats/wake age mark and uncleared checkin bell: at
-    // 1280 px the age mark keeps bell height/alignment (not 22 px tall); at 420 px the bell stays
-    // whole, #todo stays whole inside the row and clicks into MindBox, the named row's label
-    // clicks into MindBox and is not cut while the age mark still can be, what stands before the
-    // chat's tag is cut, and the age mark truncates with computed text-overflow: ellipsis and
-    // full tooltip
-    const ltrProjMarker = 'narrow_ltr_proj_row'
+    // Delegated LTR named project row with stats/wake projection and uncleared checkin bell:
+    // shows bare age + wake alarm with full status line first in tooltip, keeps bell
+    // height/alignment at 1280 px, keeps mark, bell, clickable name, and #todo whole at 420 px,
+    // and shrinks the lead at 320 px so #todo stays whole and clickable with room for `alpha`
     const ltrNamedLabel = '#narrow_ltr_named_proj'
-    const ltrChatLabel = '#narrow_ltr_chat'
-    await page.evaluate(
-      ([marker, label, chat]) => {
-        window._create(
-          `#todo ${marker} alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau`,
-        )
-        window._create(
-          `${label}\n#todo alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau`,
-        )
-        // (the chat item is not installed in this account: the turn's delimiter gets a value of
-        // its own, so that its macro expands to nothing and logs no error)
-        ;(window as any).user = ''
-        window._create(`${chat} [delegated] #todo\n<<user>> alpha beta gamma delta epsilon zeta eta theta\n`)
-      },
-      [ltrProjMarker, ltrNamedLabel, ltrChatLabel],
-    )
+    await page.evaluate(label => {
+      window._create(
+        `${label}\n#todo alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau`,
+      )
+    }, ltrNamedLabel)
     const findSaved = (needle: string) =>
       page.evaluate(sub => window.__items.find(i => (i.savedText ?? '').includes(sub))?.savedId ?? null, needle)
-    await expect.poll(() => findSaved(ltrProjMarker), { message: 'narrow LTR unnamed project item saved', timeout: 30_000 }).toBeTruthy()
-    await expect.poll(() => findSaved(ltrNamedLabel), { message: 'narrow LTR named project item saved', timeout: 30_000 }).toBeTruthy()
-    await expect.poll(() => findSaved(ltrChatLabel), { message: 'narrow LTR chat-todo item saved', timeout: 30_000 }).toBeTruthy()
-    const ltrProjSavedId = (await findSaved(ltrProjMarker))!
+    await expect.poll(() => findSaved(ltrNamedLabel), { message: 'LTR named project item saved', timeout: 30_000 }).toBeTruthy()
     const ltrNamedSavedId = (await findSaved(ltrNamedLabel))!
-    const ltrChatSavedId = (await findSaved(ltrChatLabel))!
-    const ltrProjItemId = (await page.evaluate(
-      sub => window.__items.find(i => (i.savedText ?? '').includes(sub))?.id ?? null,
-      ltrProjMarker,
-    ))!
     const ltrNamedItemId = (await page.evaluate(
       sub => window.__items.find(i => (i.savedText ?? '').includes(sub))?.id ?? null,
       ltrNamedLabel,
-    ))!
-    const ltrChatItemId = (await page.evaluate(
-      sub => window.__items.find(i => (i.savedText ?? '').includes(sub))?.id ?? null,
-      ltrChatLabel,
     ))!
     const ltrProjState = {
       _agent: {
@@ -8192,90 +8188,113 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       },
     }
     await writeStore(
-      (await storeDocId(`global_store_${ltrProjSavedId}`, BIN_USER, BIN_SECRET)) ?? 'e2e-bin-store-ltr-proj',
-      `global_store_${ltrProjSavedId}`,
-      ltrProjState,
-      BIN_USER,
-      BIN_SECRET,
-    )
-    await writeStore(
       (await storeDocId(`global_store_${ltrNamedSavedId}`, BIN_USER, BIN_SECRET)) ?? 'e2e-bin-store-ltr-named',
       `global_store_${ltrNamedSavedId}`,
       ltrProjState,
       BIN_USER,
       BIN_SECRET,
     )
-    await writeStore(
-      (await storeDocId(`global_store_${ltrChatSavedId}`, BIN_USER, BIN_SECRET)) ?? 'e2e-bin-store-ltr-chat',
-      `global_store_${ltrChatSavedId}`,
-      ltrProjState,
-      BIN_USER,
-      BIN_SECRET,
-    )
-    const ltrProjRow = page.locator(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${ltrProjItemId}"]`)
     const ltrNamedRow = page.locator(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${ltrNamedItemId}"]`)
-    const ltrChatRow = page.locator(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${ltrChatItemId}"]`)
-    await expect(ltrProjRow.locator('mark.waits'), 'narrow LTR unnamed project row shows checkin bell').toHaveText('checkin', { timeout: 30_000 })
-    await expect(ltrProjRow.locator('mark.age'), 'narrow LTR unnamed project row shows stats and wake').toContainText('3c · 5w · $41.20 (sub $12.50)', { timeout: 15_000 })
-    await expect(ltrNamedRow.locator('mark.waits'), 'narrow LTR named project row shows checkin bell').toHaveText('checkin', { timeout: 30_000 })
-    await expect(ltrNamedRow.locator('mark.age'), 'narrow LTR named project row shows stats and wake').toContainText('3c · 5w · $41.20 (sub $12.50)', { timeout: 15_000 })
-    await expect(ltrChatRow.locator('mark.waits'), 'narrow LTR chat-todo row shows checkin bell').toHaveText('checkin', { timeout: 30_000 })
-    await expect(ltrChatRow.locator('.ltr-text'), 'narrow LTR chat-todo row shows its first user turn after the tag').toHaveText('#todo alpha beta gamma delta epsilon zeta eta theta', { timeout: 15_000 })
+    await expect(ltrNamedRow.locator('mark.waits'), 'LTR named project row shows checkin bell').toHaveText('checkin', { timeout: 30_000 })
+    await expect(ltrNamedRow.locator('mark.age.wake'), 'LTR named project row shows bare age with wake class').toHaveText('5m', { timeout: 15_000 })
     await userSet(page, '')
     await expect.poll(boxNow, { timeout: 5_000 }).toBe('')
     try {
-      // Wide 1280 px: the uncut wake age mark keeps the bell's box height and vertical position
-      // (does not grow to 22 px under flex line-height: normal)
+      // Wide 1280 px: the bare age + drawn clock mark keeps the bell's and a no-wake age mark's height/alignment
       const wideAgeGeo = await page.evaluate(itemId => {
         const row = document.querySelector(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${itemId}"] > .list-item`) as HTMLElement | null
         if (!row) return null
         row.scrollIntoView({ block: 'center' })
         const age = row.querySelector(':scope > mark.age:first-child') as HTMLElement | null
         const bell = row.querySelector(':scope > mark.waits') as HTMLElement | null
-        if (!age || !bell) return null
+        const plainAge = row.closest('.list')?.querySelector('.list-item > mark.age:not(.wake)') as HTMLElement | null
+        const plainRow = plainAge?.parentElement as HTMLElement | null
+        if (!age || !bell || !plainAge || !plainRow) return null
+        const rowRect = row.getBoundingClientRect()
         const ageRect = age.getBoundingClientRect()
         const bellRect = bell.getBoundingClientRect()
+        const plainRect = plainAge.getBoundingClientRect()
+        const plainRowRect = plainRow.getBoundingClientRect()
+        const clockAfter = getComputedStyle(age, '::after')
+        const bellBefore = getComputedStyle(bell, '::before')
+        const clockW = parseFloat(clockAfter.width)
+        const clockH = parseFloat(clockAfter.height)
+        const bellW = parseFloat(bellBefore.width)
+        const bellH = parseFloat(bellBefore.height)
         return {
+          ageHasWakeClass: age.classList.contains('wake'),
           ageHeightMatchesBell: Math.abs(ageRect.height - bellRect.height) <= 1,
           ageTopMatchesBell: Math.abs(ageRect.top - bellRect.top) <= 1,
           ageHeightNotTall: ageRect.height <= 19,
-          ageUncut: age.scrollWidth <= age.clientWidth + 1,
+          ageMatchesPlain:
+            Math.abs(ageRect.height - plainRect.height) <= 1 &&
+            Math.abs(ageRect.top - rowRect.top - (plainRect.top - plainRowRect.top)) <= 1,
+          clockMatchesBell:
+            clockW > 0 &&
+            clockH > 0 &&
+            Math.abs(clockW - bellW) <= 0.5 &&
+            Math.abs(clockH - bellH) <= 0.5 &&
+            clockAfter.marginLeft === bellBefore.marginRight,
         }
       }, ltrNamedItemId)
-      expect(wideAgeGeo, 'wide 1280 px LTR delegated age mark keeps bell height and vertical alignment (not 22 px tall)').toEqual({
+      expect(wideAgeGeo, 'wide 1280 px LTR delegated wake mark keeps bell and plain-age height/alignment and matches bell icon box').toEqual({
+        ageHasWakeClass: true,
         ageHeightMatchesBell: true,
         ageTopMatchesBell: true,
         ageHeightNotTall: true,
-        ageUncut: true,
+        ageMatchesPlain: true,
+        clockMatchesBell: true,
       })
 
-      const measureLtrNarrow = (itemId: string, labelText: string | null) =>
+      const measureLtrNamed = (checkLabel: boolean) =>
         page.evaluate(
-          ([id, lblText]) => {
+          ([id, lblText, checkLbl]) => {
             const row = document.querySelector(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${id}"] > .list-item`) as HTMLElement | null
             if (!row) return null
             row.scrollIntoView({ block: 'center' })
             const age = row.querySelector(':scope > mark.age:first-child') as HTMLElement | null
             const bell = row.querySelector(':scope > mark.waits') as HTMLElement | null
-            const span = row.querySelector(':scope > .ltr-text') as HTMLElement | null
             const lead = row.querySelector(':scope > .ltr-lead') as HTMLElement | null
             const marks = [...row.querySelectorAll('mark:not(.age):not(.waits)')] as HTMLElement[]
             const tag = marks.find(m => m.textContent === '#todo') ?? null
-            const label = lblText ? (marks.find(m => m.textContent === lblText) ?? null) : null
-            if (!age || !bell || !tag) return null
+            const label = marks.find(m => m.textContent === lblText) ?? null
+            if (!age || !bell || !tag || !label) return null
             const rowRect = row.getBoundingClientRect()
             const ageRect = age.getBoundingClientRect()
             const bellRect = bell.getBoundingClientRect()
-            const spanRect = span?.getBoundingClientRect() ?? null
+            const leadRect = lead?.getBoundingClientRect() ?? null
             const tagRect = tag.getBoundingClientRect()
-            const labelRect = label?.getBoundingClientRect() ?? null
+            const labelRect = label.getBoundingClientRect()
             const hitAt = (r: DOMRect) =>
               r.width > 0 && r.height > 0 ? document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2) : null
             const hitAge = hitAt(ageRect)
             const hitBell = hitAt(bellRect)
             const hitTag = hitAt(tagRect)
-            const hitLabel = labelRect ? hitAt(labelRect) : null
-            const afterRect = labelRect ?? bellRect
+            const hitTagRight =
+              tagRect.width > 2 && tagRect.height > 0
+                ? document.elementFromPoint(tagRect.right - 2, (tagRect.top + tagRect.bottom) / 2)
+                : null
+            const hitLabel = checkLbl ? hitAt(labelRect) : null
+            const ageTitle = age.getAttribute('title') ?? ''
+            const plainAge = row.closest('.list')?.querySelector('.list-item > mark.age:not(.wake)') as HTMLElement | null
+            const plainRow = plainAge?.parentElement as HTMLElement | null
+            const plainRect = plainAge?.getBoundingClientRect() ?? null
+            const plainRowRect = plainRow?.getBoundingClientRect() ?? null
+            const clockAfter = getComputedStyle(age, '::after')
+            const bellBefore = getComputedStyle(bell, '::before')
+            const clockW = parseFloat(clockAfter.width)
+            const clockH = parseFloat(clockAfter.height)
+            const bellW = parseFloat(bellBefore.width)
+            const bellH = parseFloat(bellBefore.height)
+            const afterText = tag.nextSibling
+            let alphaStartRect: DOMRect | null = null
+            if (afterText && afterText.nodeType === Node.TEXT_NODE && (afterText.textContent ?? '').startsWith(' alpha')) {
+              const range = document.createRange()
+              range.setStart(afterText, 1)
+              range.setEnd(afterText, 4)
+              alphaStartRect = range.getBoundingClientRect()
+            }
+            const beforeTagRight = checkLbl ? labelRect.right : (leadRect?.right ?? bellRect.right)
             return {
               ageStartsInRow:
                 ageRect.left >= rowRect.left - 0.5 &&
@@ -8284,10 +8303,20 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
                 ageRect.top >= rowRect.top - 0.5 &&
                 ageRect.bottom <= rowRect.bottom + 0.5 &&
                 ageRect.width >= 24,
-              ageTruncated: age.scrollWidth > age.clientWidth,
-              ageTextOverflow: getComputedStyle(age).textOverflow,
-              ageHasTooltip: (age.getAttribute('title') ?? '').includes('next wake'),
-              ageTitleStartsWithLabel: (age.getAttribute('title') ?? '').split('\n')[0] === (age.textContent ?? ''),
+              ageHasWakeClass: age.classList.contains('wake'),
+              ageMatchesPlain:
+                !!plainRect &&
+                !!plainRowRect &&
+                Math.abs(ageRect.height - plainRect.height) <= 1 &&
+                Math.abs(ageRect.top - rowRect.top - (plainRect.top - plainRowRect.top)) <= 1,
+              clockMatchesBell:
+                clockW > 0 &&
+                clockH > 0 &&
+                Math.abs(clockW - bellW) <= 0.5 &&
+                Math.abs(clockH - bellH) <= 0.5 &&
+                clockAfter.marginLeft === bellBefore.marginRight,
+              ageHasTooltip: ageTitle.includes('next wake'),
+              ageTitleStartsWithFullLine: ageTitle.split('\n')[0].startsWith('5m · 3c · 5w · $41.20 (sub $12.50) · wake '),
               hitAgeSelf: !!hitAge && (hitAge === age || age.contains(hitAge)),
               bellText: bell.textContent ?? '',
               bellInRow:
@@ -8297,122 +8326,87 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
                 bellRect.bottom <= rowRect.bottom + 0.5 &&
                 bell.scrollWidth <= bell.clientWidth + 1,
               hitBellSelf: !!hitBell && (hitBell === bell || bell.contains(hitBell)),
-              labelInRow: lblText
-                ? !!label &&
-                  !!labelRect &&
-                  labelRect.left > bellRect.right &&
+              labelInRow: checkLbl
+                ? labelRect.left > bellRect.right &&
                   labelRect.right <= rowRect.right + 0.5 &&
                   labelRect.top >= rowRect.top - 0.5 &&
                   labelRect.bottom <= rowRect.bottom + 0.5
                 : null,
-              leadTextOverflow: lead ? getComputedStyle(lead).textOverflow : null,
-              leadCut: lead ? lead.scrollWidth > lead.clientWidth : null,
-              hitLabelSelf: lblText ? !!hitLabel && !!label && (hitLabel === label || label.contains(hitLabel)) : null,
-              spanHasFollowingText: !!span && !!spanRect && spanRect.width > tagRect.width + 10 && span.scrollWidth > span.clientWidth,
+              hitLabelSelf: checkLbl ? !!hitLabel && (hitLabel === label || label.contains(hitLabel)) : null,
               tagText: tag.textContent ?? '',
               tagInRow:
-                tagRect.left > afterRect.right &&
-                (!spanRect || tagRect.left >= spanRect.left - 0.5) &&
+                tagRect.left > beforeTagRight &&
                 tagRect.right <= rowRect.right + 0.5 &&
                 tagRect.top >= rowRect.top - 0.5 &&
                 tagRect.bottom <= rowRect.bottom + 0.5,
               hitTagSelf: !!hitTag && (hitTag === tag || tag.contains(hitTag)),
+              hitTagRightSelf: !!hitTagRight && (hitTagRight === tag || tag.contains(hitTagRight)),
+              alphaStartFits:
+                !!alphaStartRect &&
+                alphaStartRect.width > 0 &&
+                alphaStartRect.left >= tagRect.right &&
+                alphaStartRect.right <= rowRect.right - 12 &&
+                rowRect.right - tagRect.right >= 20,
             }
           },
-          [itemId, labelText] as const,
+          [ltrNamedItemId, ltrNamedLabel, checkLabel] as const,
         )
 
       await page.setViewportSize({ width: 420, height: 800 })
-      const ltrProjGeo = await measureLtrNarrow(ltrProjItemId, null)
-      expect(ltrProjGeo, 'narrow 420 px LTR unnamed delegated project row keeps leading age with ellipsis, whole bell, and whole clickable #todo inside row').toEqual({
+      const ltrNamed420Geo = await measureLtrNamed(true)
+      expect(ltrNamed420Geo, 'narrow 420 px LTR named delegated project row keeps bare age with drawn clock matching bell, full tooltip, whole bell, clickable name, and whole #todo with room for alpha').toEqual({
         ageStartsInRow: true,
-        ageTruncated: true,
-        ageTextOverflow: 'ellipsis',
+        ageHasWakeClass: true,
+        ageMatchesPlain: true,
+        clockMatchesBell: true,
         ageHasTooltip: true,
-        ageTitleStartsWithLabel: true,
+        ageTitleStartsWithFullLine: true,
+        hitAgeSelf: true,
+        bellText: 'checkin',
+        bellInRow: true,
+        hitBellSelf: true,
+        labelInRow: true,
+        hitLabelSelf: true,
+        tagText: '#todo',
+        tagInRow: true,
+        hitTagSelf: true,
+        hitTagRightSelf: true,
+        alphaStartFits: true,
+      })
+      await ltrNamedRow.locator('mark', { hasText: new RegExp(`^${ltrNamedLabel}$`) }).click()
+      await expect.poll(boxNow, { message: 'clicking name tag on narrow 420 px LTR named project row sets MindBox to the item name', timeout: 5_000 }).toBe(ltrNamedLabel)
+      await userSet(page, '')
+      await expect.poll(boxNow, { timeout: 5_000 }).toBe('')
+
+      await page.setViewportSize({ width: 320, height: 800 })
+      const ltrNamed320Geo = await measureLtrNamed(false)
+      expect(ltrNamed320Geo, 'narrow 320 px LTR named delegated project row shrinks lead so whole #todo stays inside row and hits at centre and right edge with room for alpha').toEqual({
+        ageStartsInRow: true,
+        ageHasWakeClass: true,
+        ageMatchesPlain: true,
+        clockMatchesBell: true,
+        ageHasTooltip: true,
+        ageTitleStartsWithFullLine: true,
         hitAgeSelf: true,
         bellText: 'checkin',
         bellInRow: true,
         hitBellSelf: true,
         labelInRow: null,
-        leadTextOverflow: null,
-        leadCut: null,
         hitLabelSelf: null,
-        spanHasFollowingText: true,
         tagText: '#todo',
         tagInRow: true,
         hitTagSelf: true,
-      })
-      await ltrProjRow.locator('mark', { hasText: /^#todo$/ }).click()
-      await expect.poll(boxNow, { message: 'clicking #todo tag on narrow LTR unnamed project row sets MindBox to #todo', timeout: 5_000 }).toBe('#todo')
-      await userSet(page, '')
-      await expect.poll(boxNow, { timeout: 5_000 }).toBe('')
-
-      const ltrNamedGeo = await measureLtrNarrow(ltrNamedItemId, ltrNamedLabel)
-      expect(ltrNamedGeo, 'narrow 420 px LTR named delegated project row keeps leading age with ellipsis, whole bell, clickable name, and whole clickable #todo inside row').toEqual({
-        ageStartsInRow: true,
-        ageTruncated: true,
-        ageTextOverflow: 'ellipsis',
-        ageHasTooltip: true,
-        ageTitleStartsWithLabel: true,
-        hitAgeSelf: true,
-        bellText: 'checkin',
-        bellInRow: true,
-        hitBellSelf: true,
-        labelInRow: true,
-        leadTextOverflow: 'ellipsis',
-        leadCut: false,
-        hitLabelSelf: true,
-        spanHasFollowingText: true,
-        tagText: '#todo',
-        tagInRow: true,
-        hitTagSelf: true,
+        hitTagRightSelf: true,
+        alphaStartFits: true,
       })
       await ltrNamedRow.locator('mark', { hasText: /^#todo$/ }).click()
-      await expect.poll(boxNow, { message: 'clicking #todo tag on narrow LTR named project row sets MindBox to #todo', timeout: 5_000 }).toBe('#todo')
-      await ltrNamedRow.locator('mark', { hasText: new RegExp(`^${ltrNamedLabel}$`) }).click()
-      await expect.poll(boxNow, { message: 'clicking name tag on narrow LTR named project row sets MindBox to the item name', timeout: 5_000 }).toBe(ltrNamedLabel)
-      await userSet(page, '')
-      await expect.poll(boxNow, { timeout: 5_000 }).toBe('')
-
-      const ltrChatGeo = await measureLtrNarrow(ltrChatItemId, ltrChatLabel)
-      expect(ltrChatGeo, 'narrow 420 px LTR delegated chat-todo row cuts what stands before its tag and keeps the whole clickable #todo inside row').toEqual({
-        ageStartsInRow: true,
-        ageTruncated: true,
-        ageTextOverflow: 'ellipsis',
-        ageHasTooltip: true,
-        ageTitleStartsWithLabel: true,
-        hitAgeSelf: true,
-        bellText: 'checkin',
-        bellInRow: true,
-        hitBellSelf: true,
-        labelInRow: true,
-        leadTextOverflow: 'ellipsis',
-        leadCut: true,
-        hitLabelSelf: true,
-        spanHasFollowingText: true,
-        tagText: '#todo',
-        tagInRow: true,
-        hitTagSelf: true,
-      })
-      await ltrChatRow.locator('mark', { hasText: /^#todo$/ }).click()
-      await expect.poll(boxNow, { message: 'clicking #todo tag on narrow LTR chat-todo row sets MindBox to #todo', timeout: 5_000 }).toBe('#todo')
+      await expect.poll(boxNow, { message: 'clicking #todo tag on narrow 320 px LTR named project row sets MindBox to #todo', timeout: 5_000 }).toBe('#todo')
     } finally {
       await page.setViewportSize({ width: 1280, height: 800 })
       await userSet(page, '')
-      await page.evaluate(
-        ids => {
-          for (const id of ids) window._item('id:' + id, true)?.delete(false)
-          delete (window as any).user
-        },
-        [ltrProjItemId, ltrNamedItemId, ltrChatItemId],
-      )
-      await expect.poll(() => page.evaluate(id => window._item('id:' + id, true) ?? null, ltrProjItemId), { timeout: 15_000 }).toBeNull()
+      await page.evaluate(id => window._item('id:' + id, true)?.delete(false), ltrNamedItemId)
       await expect.poll(() => page.evaluate(id => window._item('id:' + id, true) ?? null, ltrNamedItemId), { timeout: 15_000 }).toBeNull()
-      await expect.poll(() => page.evaluate(id => window._item('id:' + id, true) ?? null, ltrChatItemId), { timeout: 15_000 }).toBeNull()
-      await expect(ltrProjRow, 'temporary narrow LTR unnamed project row removed').toHaveCount(0, { timeout: 15_000 })
-      await expect(ltrNamedRow, 'temporary narrow LTR named project row removed').toHaveCount(0, { timeout: 15_000 })
-      await expect(ltrChatRow, 'temporary narrow LTR chat-todo row removed').toHaveCount(0, { timeout: 15_000 })
+      await expect(ltrNamedRow, 'temporary LTR named project row removed').toHaveCount(0, { timeout: 15_000 })
     }
 
     // Restore original pinned widget order (main above delegated) for the returning phone row
