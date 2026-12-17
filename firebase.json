@@ -14,9 +14,15 @@
     "ignore": [
       "**/node_modules/**",
       "**/dev/**",
-      "ssl-dev/**",
-      ".svelte-kit/**",
-      "tests/**"
+      "**/ssl-dev/**",
+      "**/.svelte-kit/**",
+      "**/tests/**",
+      ".git",
+      "**/dot/git",
+      "**/test-results/**",
+      "**/playwright-report/**",
+      "**/.firebase/**",
+      "*.log"
     ]
   },
   "hosting": {
