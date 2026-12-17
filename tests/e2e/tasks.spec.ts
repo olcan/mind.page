@@ -131,12 +131,15 @@ const WAIT_SECRET = secretFor(WAIT_USER, PHRASE)
 // the right-side grab / sleeping-bins row's own account
 const BIN_GRAB_USER: TestUser = { uid: 'tasks_bin_grab_e2e', displayName: 'Tasks Bin Grab', email: 'tasks_bin_grab@e2e.test' }
 const BIN_GRAB_SECRET = secretFor(BIN_GRAB_USER, PHRASE)
+// the Part 2 easier-bins layout row's own account
+const BIN_LAYOUT_USER: TestUser = { uid: 'tasks_bin_layout_e2e', displayName: 'Tasks Bin Layout', email: 'tasks_bin_layout@e2e.test' }
+const BIN_LAYOUT_SECRET = secretFor(BIN_LAYOUT_USER, PHRASE)
 
 type Command = { doc: string; wrapper: { name: string; item: Record<string, any> }; raw: Record<string, any> }
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, ALT_TALK_PLAIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, WINDOW_SLEEP_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER, BIN_GRAB_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, ALT_TALK_PLAIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, WINDOW_SLEEP_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER, BIN_GRAB_USER, BIN_LAYOUT_USER]) {
     // (in batches: deleted one by one, the 600 documents that the file leaves took 30 to 120 ms each
     // on a quiet machine, the best part of a minute in all, and this hook has two)
     const docs = (await db.collection('items').where('user', '==', uid).get()).docs
@@ -1711,7 +1714,9 @@ test('dragging a row grabbed on the right keeps bins asleep until dragged over t
   const aId = (await savedId(page, '#bg_a'))!
   const bId = (await savedId(page, '#bg_b'))!
   const aRowId = (await page.evaluate(() => window._item('#bg_a', true)?.id ?? null))!
-  const pinnedItem = page.locator('.column:not(.hidden) .super-container:not(.hidden)', { has: mainWidget }).first()
+  const pinnedId = (await mainWidget.evaluate(w => w.closest('.super-container')?.id ?? null))!
+  expect(pinnedId, 'pinned item container id saved before drag').toBeTruthy()
+  const pinnedItem = page.locator(`[id="${pinnedId}"]`)
   expect(await commands(BIN_GRAB_USER, BIN_GRAB_SECRET), 'no commands before drags').toEqual([])
 
   const rowBoxOf = async (name: string) =>
@@ -1777,7 +1782,7 @@ test('dragging a row grabbed on the right keeps bins asleep until dragged over t
     await page.mouse.click(bgX, bgY)
     const bgClick = await readClickSpy()
     expect(bgClick.anyBubbled, 'ordinary background click bubbled to pinned item').toBe(1)
-    const pinnedEditor = page.locator('.column:not(.hidden) .super-container:not(.hidden) textarea').first()
+    const pinnedEditor = pinnedItem.locator('textarea')
     await expect(pinnedEditor, 'ordinary background click still opens pinned item editor').toBeVisible({ timeout: 5_000 })
     await page.keyboard.press('Escape')
     await expect(pinnedEditor, 'Escape closes pinned item editor').toBeHidden({ timeout: 5_000 })
@@ -1873,6 +1878,175 @@ test('dragging a row grabbed on the right keeps bins asleep until dragged over t
     await expect.poll(() => serverText(bId, BIN_GRAB_SECRET), { message: 'edge-crossing left press dropped on done completes todo', timeout: 30_000 }).toBe(ROW_B_TEXT.replace('#todo', '#done'))
     await expect.poll(() => readWidget().then(s => s.rows.includes('#bg_b')), { timeout: 15_000 }).toBe(false)
     expect(await readWidget()).toMatchObject({ dragging: false, asleep: false })
+  }
+
+  expect(rowDialogs, 'no unexpected dialogs').toEqual([])
+  expect(errors, 'no console errors').toEqual([])
+  expect(pageErrors, 'no page errors').toEqual([])
+})
+
+test('dragging a todo on a phone reserves at least 150 px for bins, keeps rows inside the list, and widens the active bin without shifting the next bin off its middle; desktop stays 70%', async ({
+  page,
+}) => {
+  const errors: string[] = []
+  const pageErrors: string[] = []
+  const rowDialogs: string[] = []
+  page.on('dialog', dialog => {
+    if (dialog.type() != 'beforeunload') rowDialogs.push(`${dialog.type()}: ${dialog.message()}`)
+    void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss())
+  })
+  page.on(
+    'console',
+    msg =>
+      void (
+        msg.type() == 'error' &&
+        !/ERR_NAME_NOT_RESOLVED|#template\/example|missing (?:hidden tag: #)?(?:dependencies: )?agent\/vault/.test(msg.text()) &&
+        errors.push(msg.text())
+      ),
+  )
+  page.on('pageerror', err => void pageErrors.push(err.message))
+
+  const allSaved = () =>
+    expect.poll(() => page.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { message: 'all items saved', timeout: 60_000 }).toBe(true)
+
+  expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+  await page.addInitScript(secret => {
+    localStorage.setItem('mindpage_github_token', 'e2e-local')
+    localStorage.setItem('mindpage_secret', secret)
+    localStorage.setItem('mindpage_kdf', 'off')
+  }, BIN_LAYOUT_SECRET)
+  await signIn(page, BIN_LAYOUT_USER)
+  await waitForApp(page)
+  expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+  await allSaved()
+  await page.reload()
+  await waitForApp(page)
+  await expect.poll(() => page.evaluate(() => (window as any).__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+  errors.length = 0
+
+  await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+  await expect.poll(() => page.locator('.todoer-widget').count(), { message: 'todoer widgets mounted', timeout: 30_000 }).toBe(2)
+  await allSaved()
+
+  await page.evaluate(
+    texts => {
+      for (const t of texts) window._create(t)
+    },
+    [
+      '#done completed items',
+      '#bl_c\n#todo x',
+      '#bl_b\n#todo second long standing todo row whose text spans the full width of the widget on phone and desktop viewports',
+      '#bl_a\n#todo first long standing todo row whose text spans the full width of the widget on phone and desktop viewports',
+    ],
+  )
+  await allSaved()
+
+  const mainWidget = page.locator('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget').first()
+  const readLayout = () =>
+    mainWidget.evaluate(w => {
+      const rect = (el: Element) => {
+        const b = el.getBoundingClientRect()
+        return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height }
+      }
+      const list = w.querySelector(':scope > .list')!
+      const bins: Record<string, { left: number; right: number; top: number; bottom: number; width: number; height: number; children: number }> = {}
+      for (const b of w.querySelectorAll(':scope > .bin')) {
+        const name = [...b.classList].find(c => c !== 'bin')!
+        bins[name] = { ...rect(b), children: b.children.length }
+      }
+      const rowEls = [...list.querySelectorAll(':scope > .list-item-container:not(.sortable-fallback)')]
+      const rows = rowEls.map(el => rect(el))
+      const names = rowEls.map(el => window._item(el.getAttribute('data-id')!, true)?.name ?? null)
+      const binKids = Object.values(bins).reduce((sum, b) => sum + b.children, 0)
+      return { dragging: w.classList.contains('dragging'), widget: rect(w), list: rect(list), bins, rows, names, binKids }
+    })
+
+  await expect.poll(() => readLayout().then(l => l.rows.length), { message: 'three long todos rendered', timeout: 15_000 }).toBe(3)
+
+  // (1) Phone size (390 x 844): 150 px bin floor, no row overflow past the list (+4 px right padding),
+  //     active done bin wider than empty bins, and empty snooze bin's middle stays over snooze
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect.poll(() => readLayout().then(l => l.widget.width), { message: 'phone layout settled', timeout: 5_000 }).toBeLessThanOrEqual(390)
+  {
+    const rowBox = (await mainWidget.locator('.list > .list-item-container', { hasText: '#bl_a' }).boundingBox())!
+    const leftX = Math.round(rowBox.x + 25)
+    const y = Math.round(rowBox.y + rowBox.height / 2)
+    await page.mouse.move(leftX, y)
+    await page.mouse.down()
+    await page.mouse.move(leftX + 8, y, { steps: 2 })
+    await expect.poll(() => readLayout().then(l => l.dragging), { message: 'phone drag started', timeout: 5_000 }).toBe(true)
+
+    const phoneEmpty = await readLayout()
+    expect(phoneEmpty.widget.right - phoneEmpty.list.right, 'bins part of widget is at least 150 px wide on a phone').toBeGreaterThanOrEqual(149.5)
+    expect(phoneEmpty.bins.agent.left - phoneEmpty.list.right, 'only the 5 px anti-flicker margin separates list and first bin').toBeCloseTo(5, 0)
+    expect(phoneEmpty.bins.cancel.right, 'last bin reaches widget right edge').toBeCloseTo(phoneEmpty.widget.right, 0)
+    // A row's own box intentionally overhangs list.right by 4 px (margin-left: -3px; max-width: calc(100% + 3px + 4px)),
+    // staying inside the 5 px list margin and left of the first bin; without min-width: 0 it overflows 38 px into the bins.
+    for (const row of phoneEmpty.rows) {
+      expect(row.right, 'row box stays within the list (+4 px right padding) and left of the first bin').toBeLessThanOrEqual(
+        Math.min(phoneEmpty.list.right + 4.5, phoneEmpty.bins.agent.left),
+      )
+    }
+
+    const emptyDoneMidX = Math.round((phoneEmpty.bins.done.left + phoneEmpty.bins.done.right) / 2)
+    const emptySnoozeMidX = (phoneEmpty.bins.snooze.left + phoneEmpty.bins.snooze.right) / 2
+    await page.mouse.move(emptyDoneMidX, y)
+    await expect.poll(() => readLayout().then(l => l.bins.done.children), { message: 'done bin holds dragged row', timeout: 5_000 }).toBe(1)
+
+    const phoneOnDone = await readLayout()
+    for (const name of ['agent', 'snooze', 'cancel'] as const) {
+      expect(phoneOnDone.bins.done.width, `active done bin is wider than empty ${name} bin`).toBeGreaterThan(phoneOnDone.bins[name].width + 1)
+    }
+    expect(emptySnoozeMidX, 'middle of empty snooze bin stays right of snooze left edge while done holds row').toBeGreaterThan(phoneOnDone.bins.snooze.left)
+    expect(emptySnoozeMidX, 'middle of empty snooze bin stays left of snooze right edge while done holds row').toBeLessThan(phoneOnDone.bins.snooze.right)
+    for (const row of phoneOnDone.rows) {
+      expect(row.right, 'remaining rows stay within list (+4 px right padding) while done holds row').toBeLessThanOrEqual(
+        Math.min(phoneOnDone.list.right + 4.5, phoneOnDone.bins.agent.left),
+      )
+    }
+
+    // Moving straight to where snooze stood empty hands the row to snooze and keeps the pointer over it
+    const targetSnoozeX = Math.round(emptySnoozeMidX)
+    await page.mouse.move(targetSnoozeX, y)
+    await expect.poll(() => readLayout().then(l => l.bins.snooze.children), { message: 'moving to empty snooze middle moves row into snooze', timeout: 5_000 }).toBe(1)
+    const phoneOnSnooze = await readLayout()
+    expect(targetSnoozeX, 'pointer at empty snooze middle lies inside active snooze bin').toBeGreaterThan(phoneOnSnooze.bins.snooze.left)
+    expect(targetSnoozeX, 'pointer at empty snooze middle lies inside active snooze bin').toBeLessThan(phoneOnSnooze.bins.snooze.right)
+
+    // Return to top of list and release cleanly without triggering a bin action or reordering
+    await page.mouse.move(leftX, Math.round(rowBox.y + 3), { steps: 6 })
+    await expect.poll(() => readLayout().then(l => l.binKids), { message: 'row returned to list before release', timeout: 5_000 }).toBe(0)
+    await page.mouse.up()
+    await expect.poll(() => readLayout().then(l => l.dragging), { message: 'phone drag ended', timeout: 5_000 }).toBe(false)
+  }
+
+  // (2) Default desktop size (1280 x 720): dragging list remains 70% of widget width, and a short
+  //     last row (#bl_c) keeps its 260 px minimum so dragging #bl_a over #bl_b at x = 200 places
+  //     it in the middle instead of past the end
+  await page.setViewportSize({ width: 1280, height: 720 })
+  await expect.poll(() => readLayout().then(l => l.widget.width), { message: 'desktop layout settled', timeout: 5_000 }).toBeGreaterThan(700)
+  {
+    expect((await readLayout()).names, 'initial order before desktop reorder').toEqual(['#bl_a', '#bl_b', '#bl_c'])
+    const aBox = (await mainWidget.locator('.list > .list-item-container', { hasText: '#bl_a' }).boundingBox())!
+    const bBox = (await mainWidget.locator('.list > .list-item-container', { hasText: '#bl_b' }).boundingBox())!
+    const x = 200
+    const aY = Math.round(aBox.y + aBox.height / 2)
+    const bY = Math.round(bBox.y + bBox.height / 2)
+    expect(aBox.x < x && x < aBox.x + aBox.width, 'x = 200 lies inside #bl_a').toBe(true)
+    expect(bBox.x < x && x < bBox.x + bBox.width, 'x = 200 lies inside #bl_b').toBe(true)
+    await page.mouse.move(x, aY)
+    await page.mouse.down()
+    await page.mouse.move(x + 8, aY, { steps: 2 })
+    await expect.poll(() => readLayout().then(l => l.dragging), { message: 'desktop drag started', timeout: 5_000 }).toBe(true)
+
+    const desktopEmpty = await readLayout()
+    expect(desktopEmpty.list.width / desktopEmpty.widget.width, 'desktop dragging list stays 70% of widget width').toBeCloseTo(0.7, 2)
+
+    await page.mouse.move(x, bY)
+    await expect.poll(() => readLayout().then(l => l.names), { message: 'desktop drag over #bl_b changed order', timeout: 5_000 }).not.toEqual(['#bl_a', '#bl_b', '#bl_c'])
+    await page.mouse.up()
+    await expect.poll(() => readLayout().then(l => l.dragging), { message: 'desktop drag ended', timeout: 5_000 }).toBe(false)
+    expect((await readLayout()).names, 'short last row keeps dragged row in the middle after release').toEqual(['#bl_b', '#bl_a', '#bl_c'])
   }
 
   expect(rowDialogs, 'no unexpected dialogs').toEqual([])
