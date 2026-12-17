@@ -3153,6 +3153,42 @@ test('phone second-row reset button clears the query and scrolls to the top in o
         'settled state: box empty, page at top, MindBox unfocused'
       ).toEqual(['', true, false])
 
+      // Scrolled ABOVE the header: one tap on reset clears the box and scrolls DOWN to the header
+      await name(phone, resetLabel)
+      const aboveTarget = Math.max(0, Math.round(top / 2))
+      await expect
+        .poll(
+          async () => {
+            await phone.evaluate(y => document.body.scrollTo(0, y), aboveTarget)
+            await phone.waitForTimeout(150)
+            return scrollTop(phone)
+          },
+          { message: 'phone page scrolled above the header' }
+        )
+        .toBeLessThan(top - 100)
+      const abovePos = await scrollTop(phone)
+      expect(abovePos, 'phone page positioned above the header before reset tap').toBeLessThan(top - 2)
+      const resetBoxAbove = (await reset.boundingBox())!
+      await phone.touchscreen.tap(resetBoxAbove.x + resetBoxAbove.width / 2, resetBoxAbove.y + resetBoxAbove.height / 2)
+      await expect
+        .poll(() => query(phone), { message: 'reset tap from above clears the MindBox', timeout: 5_000 })
+        .toBe('')
+      await expect
+        .poll(async () => Math.abs((await scrollTop(phone)) - top) <= 2, {
+          message: 'reset tap from above scrolls the page down to its top',
+          timeout: 5_000,
+        })
+        .toBe(true)
+      await phone.waitForTimeout(300)
+      expect(
+        [
+          await query(phone),
+          Math.abs((await scrollTop(phone)) - top) <= 2,
+          await phone.evaluate(() => document.activeElement?.id === 'textarea-mindbox'),
+        ],
+        'settled above-header state: box empty, page at top, MindBox unfocused'
+      ).toEqual(['', true, false])
+
       // Focused MindBox with keyboard down: one tap still clears the query (unlike Escape) and scrolls to top
       await name(phone, resetLabel)
       await expect

@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { readFileSync } from 'fs'
 import { dirname, resolve } from 'path'
 import { fileURLToPath } from 'url'
-import { asUser, mindbox, focusMindbox, savedId, userSet, visible, createNavigationItems, scrollTop, headerTop, entries, scrollDown, nearTop, asSet, expand, focusMindboxInPlace, blur, noWritePending, restoreDone, settled, historyReads } from './editor_helpers.js'
+import { asUser, mindbox, focusMindbox, savedId, userSet, visible, createNavigationItems, scrollTop, headerTop, entries, scrollDown, scrollAbove, nearTop, asSet, expand, focusMindboxInPlace, blur, noWritePending, restoreDone, settled, historyReads } from './editor_helpers.js'
 import { firestore, loadAdmin, waitForApp } from './helpers.js'
 
 // the editor suite's rows from Down with two modifiers to the stops, on a lane of their own
@@ -181,6 +181,67 @@ test('down with two modifiers undoes a scroll to the top: Back to the position w
   await expect(mindbox(page), 'the typed text survives').toHaveValue('#e2e pending')
   await expect.poll(() => page.evaluate(() => (window as any)._history[(window as any)._history_index].editorText), { message: 'the debounce recorded the typed query' }).toBe('#e2e pending')
   await expect(mindbox(page)).toHaveValue('#e2e pending')
+  // clear query and expand so both above-header and below-header positions exist
+  await focusMindboxInPlace(page)
+  await mindbox(page).fill('')
+  await expect.poll(() => page.evaluate(() => (window as any)._history[(window as any)._history_index].editorText)).toBe('')
+  await expand(page)
+  // above the header: Up scrolls down to the header with a history entry; Down does NOT undo a
+  // scroll that came from above (previous.scrollPosition is not below the header), while browser
+  // Back still returns to the place above
+  const above = await scrollAbove(page)
+  await blur(page)
+  expect(await scrollTop(page)).toBe(above)
+  expect(above, 'positioned above the header').toBeLessThan((await headerTop(page)) - 2)
+  const [lenA, idxA] = await entries(page)
+  await up()
+  await nearTop(page, 'scrolled down to the top from above')
+  expect(await entries(page)).toEqual([lenA + 1, idxA + 1])
+  await down()
+  await page.waitForTimeout(300)
+  await nearTop(page, 'Down does not undo a scroll that came from above')
+  expect(await entries(page), 'Down neither went Back nor added an entry').toEqual([lenA + 1, idxA + 1])
+  await page.goBack()
+  await atPosition(above, 'browser Back returns to the place above')
+  await restoreDone(page)
+  expect(await entries(page)).toEqual([lenA + 1, idxA])
+  // scrolling ABOVE the header by hand after an Up from below counts as departing the top:
+  // onScroll clears the Up mark, so returning to the header by hand does not revive Down's undo
+  await scrollDown(page)
+  await blur(page)
+  await up()
+  await nearTop(page, 'at the top after Up from below')
+  expect(await page.evaluate(() => (window as any)._history[(window as any)._history_index].scrolledToTop), 'Up mark set').toBe(true)
+  const departedAbove = await scrollAbove(page)
+  expect(departedAbove, 'scrolled above the header by hand').toBeLessThan((await headerTop(page)) - 2)
+  await noWritePending(page)
+  expect(await page.evaluate(() => (window as any)._history[(window as any)._history_index].scrolledToTop), 'scrolling above the header clears the Up mark').toBe(false)
+  await page.evaluate(y => document.body.scrollTo(0, y), await headerTop(page))
+  await nearTop(page, 'returned to header by hand')
+  await noWritePending(page)
+  const afterReturn = await entries(page)
+  await down()
+  await page.waitForTimeout(300)
+  await nearTop(page, 'Down does not revive an undo cleared by scrolling above the header')
+  expect(await entries(page)).toEqual(afterReturn)
+  // same-turn departure above the header (before scroll event clears the mark): scrollBackWithHistory
+  // itself sees !scrolledToTop() and refuses to go Back
+  await scrollDown(page)
+  await blur(page)
+  await up()
+  await nearTop(page, 'at the top before same-turn departure above')
+  const [lenS, idxS] = await entries(page)
+  const sameTurn = await page.evaluate(header => {
+    const y = Math.max(0, Math.round(header / 2))
+    document.body.scrollTo(0, y)
+    const markBefore = (window as any)._history[(window as any)._history_index].scrolledToTop
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', metaKey: true, altKey: true, bubbles: true, cancelable: true }))
+    return { y, markBefore, live: document.body.scrollTop }
+  }, await headerTop(page))
+  expect(sameTurn.markBefore, 'mark still set before scroll event').toBe(true)
+  await page.waitForTimeout(300)
+  await atPosition(sameTurn.y, 'same-turn Down from above the header did not go Back')
+  expect(await entries(page)).toEqual([lenS, idxS])
 })
 
 test('down with two modifiers, when Back does not apply, scrolls to the item the query names as a tag click does, with a history entry; nothing otherwise', async ({ page }) => {
@@ -545,6 +606,17 @@ test('down with two modifiers, when Back does not apply, scrolls to the item the
     await atPosition(dest, `B2 (${quickReturn ? 'quick return' : 'depart and stop'}): Down runs fallback, does not go Back`)
     expect(await entries(page), 'B2: Down pushed fallback entry instead of going Back').toEqual([lenB2 + 1, idxB2 + 1])
   }
+  // on a named query whose item lies below the header: after Up scrolls DOWN from above the header,
+  // Down does not undo back above; it falls through to the named item with a history entry
+  const aboveNamed = await scrollAbove(page)
+  expect(aboveNamed, 'positioned above the header on a named query').toBeLessThan((await headerTop(page)) - 2)
+  const [lenN, idxN] = await entries(page)
+  await up()
+  await nearTop(page, 'scrolled down to the top from above on a named query')
+  expect(await entries(page)).toEqual([lenN + 1, idxN + 1])
+  await down()
+  await atPosition(dest, 'Down after scroll from above falls through to the named item')
+  expect(await entries(page), 'fallback pushed its entry instead of going Back').toEqual([lenN + 2, idxN + 2])
   // a query naming no item (a term the tall items carry): a long page, no target, so Down changes nothing
   await focusMindboxInPlace(page)
   await mindbox(page).fill('line')

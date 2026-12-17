@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { readFileSync } from 'fs'
 import { resolve } from 'path'
-import { asUser, mindbox, focusMindbox, savedId, itemText, userSet, visible, SOURCE_TEXT, scrollTop, headerTop, entries, scrollDown, nearTop, asSet, expand, focusMindboxInPlace, blur, noWritePending, restoreDone, settled } from './editor_helpers.js'
+import { asUser, mindbox, focusMindbox, savedId, itemText, userSet, visible, SOURCE_TEXT, scrollTop, headerTop, entries, scrollDown, scrollAbove, nearTop, asSet, expand, focusMindboxInPlace, blur, noWritePending, restoreDone, settled } from './editor_helpers.js'
 import { firestore, install, interceptMindItems, loadAdmin, signIn, waitForApp, type TestUser } from './helpers.js'
 
 // editor flows driven by keyboard and mouse, as admin on the anonymous account: creating items from
@@ -3231,6 +3231,7 @@ const dispatchArrow = (key: 'ArrowUp' | 'ArrowDown') =>
 
 test('cmd/ctrl+arrows in the MindBox scroll a scrolled page to the top with a history entry; the shown items and the focus stay', async ({
   page,
+  browser,
 }) => {
   // the owner's ask (2026-10-03): with the page scrolled down, ⌘↑/⌃↑/⌘↓/⌃↓ in the MindBox only bring
   // the top back into view (the query history and the edge jumps make sense with the MindBox in sight),
@@ -3409,6 +3410,133 @@ test('cmd/ctrl+arrows in the MindBox scroll a scrolled page to the top with a hi
     .toBe(before + 100)
   expect(await page.evaluate(() => [history.state.scrollPosition, document.body.scrollTop])).toEqual([before + 100, before + 100])
   expect(await entries(page)).toEqual([length + 1, index])
+  // above the header: Ctrl+Up in the MindBox brings the header to the top with a history entry
+  // (keeping focus and expanded items), and Back returns to the place above
+  const above = await scrollAbove(page)
+  await focusMindboxInPlace(page, 0)
+  await expect(mindbox(page)).toBeFocused()
+  expect(await scrollTop(page)).toBe(above)
+  expect(above, 'positioned above the header').toBeLessThan((await headerTop(page)) - 2)
+  const [, aboveIdx] = await entries(page)
+  await page.keyboard.press('Control+ArrowUp')
+  await nearTop(page, 'scrolled down to the top from above in the MindBox')
+  await expect(mindbox(page), 'the MindBox keeps focus').toBeFocused()
+  await expect(mindbox(page)).toHaveValue('')
+  expect(asSet(await visible(page)), 'the expanded items stay').toEqual(asSet(expanded))
+  expect(await entries(page), 'one history entry pushed from above').toEqual([aboveIdx + 2, aboveIdx + 1])
+  expect(await page.evaluate(i => (window as any)._history[i].scrollPosition, aboveIdx), 'the place above recorded on the entry left').toBe(above)
+  expect(await page.evaluate(() => history.state.scrollPosition)).toBe(await headerTop(page))
+  await page.goBack()
+  await expect.poll(async () => Math.abs((await scrollTop(page)) - above) <= 2, { message: 'Back returns to the place above' }).toBe(true)
+  await restoreDone(page)
+  expect(asSet(await visible(page))).toEqual(asSet(expanded))
+  // post-load shrink (review 0 B1): a notebook tall enough to reach the header shrinks after
+  // deleting its last item so the largest reachable scrollTop sits more than 2 px above the
+  // header; repeated Top leaves history length and index alone (also with Forward ahead) and
+  // Ctrl+Up in the MindBox moves a nonzero caret to the start instead of being consumed
+  const SHORT_USER: TestUser = {
+    uid: 'scroll_short_e2e',
+    displayName: 'Scroll Short',
+    email: 'scroll_short@e2e.test',
+  }
+  const PHRASE = 'scroll short e2e phrase'
+  // wide desktop (multi-column, where .items.multi-column uses box-sizing: border-box):
+  // deleting the last item leaves maxScroll = 70vh + headerHeight < 85vh = header
+  const ctx = await browser.newContext({ viewport: { width: 1600, height: 1200 } })
+  const p = await ctx.newPage()
+  const enterPhrase = async (prompt: RegExp, button: string) => {
+    await expect(p.getByText(prompt)).toBeVisible({ timeout: 60_000 })
+    await p.fill('#modal-input', PHRASE)
+    await p.locator('.modal .button.confirm', { hasText: button }).click()
+  }
+  try {
+    await signIn(p, SHORT_USER)
+    await enterPhrase(/Choose a .*secret phrase/, 'Continue')
+    await enterPhrase(/Confirm your new secret phrase/, 'Confirm')
+    await waitForApp(p)
+    await expect
+      .poll(() => p.evaluate(() => window.__items.length > 0 && window.__items.every(it => !!it.savedId)), {
+        message: 'seeded welcome item saved',
+        timeout: 30_000,
+      })
+      .toBe(true)
+    await nearTop(p, 'fresh notebook loaded tall enough to reach the header')
+    await p.evaluate(() => window.__items.slice().forEach(it => window._item(it.id)?.delete(false)))
+    await expect
+      .poll(
+        () => p.evaluate(() => window.__items.length === 0 && document.querySelectorAll('.super-container').length === 0 && !(window as any).__layoutPending),
+        { message: 'last item deleted and layout settled', timeout: 15_000 }
+      )
+      .toBe(true)
+    await settled(p)
+    const readShortGeom = () =>
+      p.evaluate(() => {
+        const body = document.body
+        body.scrollTo(0, body.scrollHeight)
+        return {
+          header: (document.querySelector('.header') as HTMLElement).offsetTop,
+          scrollTop: body.scrollTop,
+          maxScroll: body.scrollHeight - body.clientHeight,
+        }
+      })
+    await expect
+      .poll(async () => {
+        const g = await readShortGeom()
+        return g.header - g.maxScroll
+      }, { message: 'actual maximum scrollTop is more than 2 px short of the header', timeout: 10_000 })
+      .toBeGreaterThan(2)
+    const geom = await readShortGeom()
+    await noWritePending(p)
+    expect(geom.header - geom.maxScroll, 'actual maximum scrollTop is more than 2 px short of the header').toBeGreaterThan(2)
+    expect(geom.header - geom.scrollTop, 'clamped scrollTop sits more than 2 px above the header').toBeGreaterThan(2)
+    expect(Math.abs(geom.maxScroll - geom.scrollTop), 'page stands at its scroll limit').toBeLessThanOrEqual(2)
+    await blur(p)
+    const [len0, idx0] = await entries(p)
+    const pos0 = await scrollTop(p)
+    await p.keyboard.press('Control+Meta+ArrowUp')
+    await p.keyboard.press('Control+Meta+ArrowUp')
+    expect(await entries(p), 'repeated Top at the scroll limit leaves history length and index alone').toEqual([len0, idx0])
+    expect(Math.abs((await scrollTop(p)) - pos0), 'page stays at its scroll limit').toBeLessThanOrEqual(2)
+    // in the MindBox with a two-character query and caret at its end: Ctrl+Up moves caret to start
+    await focusMindboxInPlace(p)
+    await p.keyboard.type('ab')
+    await expect
+      .poll(() => p.evaluate(() => (window as any)._history[(window as any)._history_index].editorText), {
+        message: 'typed query recorded in history',
+        timeout: 10_000,
+      })
+      .toBe('ab')
+    const boxState = () =>
+      p.evaluate(() => {
+        const t = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+        return [t.value, t.selectionStart, t.selectionEnd] as const
+      })
+    expect(await boxState(), 'two-character query with caret at end').toEqual(['ab', 2, 2])
+    const geomAb = await readShortGeom()
+    expect(geomAb.header - geomAb.maxScroll, 'still more than 2 px short of the header with query').toBeGreaterThan(2)
+    expect(geomAb.header - geomAb.scrollTop).toBeGreaterThan(2)
+    const [len1, idx1] = await entries(p)
+    const pos1 = await scrollTop(p)
+    await p.keyboard.press('Control+ArrowUp')
+    expect(await boxState(), 'Ctrl+Up moves caret to the start instead of being consumed').toEqual(['ab', 0, 0])
+    expect(await entries(p), 'Ctrl+Up in MindBox pushes no history entry at the scroll limit').toEqual([len1, idx1])
+    expect(Math.abs((await scrollTop(p)) - pos1), 'page stays at the scroll limit after Ctrl+Up').toBeLessThanOrEqual(2)
+    // with Forward history ahead (Back from 'ab'): repeated Top neither advances index nor overwrites Forward
+    await p.goBack()
+    await restoreDone(p)
+    await blur(p)
+    const geomBack = await readShortGeom()
+    expect(geomBack.header - geomBack.maxScroll).toBeGreaterThan(2)
+    const [lenF, idxF] = await entries(p)
+    expect(idxF, 'Forward history entry exists ahead of current index').toBeLessThan(lenF - 1)
+    const posF = await scrollTop(p)
+    await p.keyboard.press('Control+Meta+ArrowUp')
+    await p.keyboard.press('Control+Meta+ArrowUp')
+    expect(await entries(p), 'repeated Top over Forward history leaves length and index alone').toEqual([lenF, idxF])
+    expect(Math.abs((await scrollTop(p)) - posF), 'page stays at the scroll limit over Forward history').toBeLessThanOrEqual(2)
+  } finally {
+    await ctx.close().catch(() => {})
+  }
 })
 
 test("cmd/ctrl+arrows in the MindBox on a query: the text and caret stay, typing afterwards pushes, a new scroll truncates Forward, a pending query settles first, and at the top the edge jump remains", async ({
@@ -3592,6 +3720,38 @@ test('cmd/ctrl+arrows from the window scroll a scrolled page to the top with a h
   await nearTop(page, 'a second plain arrow scrolls to the top')
   await expect(mindbox(page)).toBeFocused()
   expect(await entries(page), 'still without an entry').toEqual([length + 1, index + 1])
+  // above the header: Ctrl+Up from the window scrolls down to the header with a history entry,
+  // keeping expanded items and focusing the MindBox, and Back returns to the place above
+  const expandedAbove = await expand(page)
+  const above = await scrollAbove(page)
+  const [lenA, idxA] = await entries(page)
+  await blur(page)
+  expect(await scrollTop(page)).toBe(above)
+  expect(above, 'positioned above the header').toBeLessThan((await headerTop(page)) - 2)
+  await page.keyboard.press('Control+ArrowUp')
+  await nearTop(page, 'scrolled down to the top from above')
+  await expect(mindbox(page)).toBeFocused()
+  expect(asSet(await visible(page)), 'the expanded items stay').toEqual(asSet(expandedAbove))
+  expect(await entries(page), 'one history entry pushed from above').toEqual([lenA + 1, idxA + 1])
+  await page.goBack()
+  await expect.poll(async () => Math.abs((await scrollTop(page)) - above) <= 2, { message: 'Back returns to the place above' }).toBe(true)
+  await restoreDone(page)
+  expect(asSet(await visible(page))).toEqual(asSet(expandedAbove))
+  await page.goForward()
+  await nearTop(page, 'Forward returns to the top')
+  await restoreDone(page)
+  // Escape from the window above the header also scrolls down to the header, focuses the MindBox,
+  // retreats expanded items, and pushes no history entry
+  const escAbove = await scrollAbove(page)
+  await blur(page)
+  const escEntries = await entries(page)
+  expect(await scrollTop(page)).toBe(escAbove)
+  expect(escAbove, 'positioned above the header before Escape').toBeLessThan((await headerTop(page)) - 2)
+  await page.keyboard.press('Escape')
+  await nearTop(page, 'Escape from the window scrolls down to the top from above')
+  await expect(mindbox(page), 'Escape focuses the MindBox').toBeFocused()
+  expect(await entries(page), 'Escape pushes no history entry').toEqual(escEntries)
+  await expect.poll(() => visible(page).then(v => v.length), { message: 'Escape retreats expanded items' }).toBeLessThan(expandedAbove.length)
 })
 
 test('up with two modifiers scrolls to the top from every context, with a history entry and nothing else', async ({ page }) => {
@@ -3708,6 +3868,30 @@ test('up with two modifiers scrolls to the top from every context, with a histor
   expect([(await internal(id)).savedText, !!(await internal(id)).saving], 'nothing saved or running').toEqual([globalText, false])
   await page.keyboard.press('Escape') // nothing edited: the editor closes
   await expect(page.locator(`#textarea-${id}`)).toBeHidden()
+  // above the header: Up with two modifiers scrolls down to the header with a history entry from
+  // the window and from the MindBox, keeping focus untouched, and Back returns to the place above
+  const aboveWin = await scrollAbove(page)
+  await blur(page)
+  const [lenW, idxW] = await entries(page)
+  expect(await scrollTop(page)).toBe(aboveWin)
+  expect(aboveWin, 'positioned above the header').toBeLessThan((await headerTop(page)) - 2)
+  await page.keyboard.press('Control+Meta+ArrowUp')
+  await nearTop(page, 'Up with two modifiers scrolls down to the top from above')
+  await expect(mindbox(page), 'the MindBox not focused').not.toBeFocused()
+  expect(await entries(page)).toEqual([lenW + 1, idxW + 1])
+  await page.goBack()
+  await expect.poll(async () => Math.abs((await scrollTop(page)) - aboveWin) <= 2, { message: 'Back returns to the place above' }).toBe(true)
+  await restoreDone(page)
+  const aboveBox = await scrollAbove(page)
+  await focusMindboxInPlace(page, 0)
+  const [, idxB] = await entries(page)
+  expect(await scrollTop(page)).toBe(aboveBox)
+  expect(aboveBox, 'positioned above the header in the MindBox').toBeLessThan((await headerTop(page)) - 2)
+  await page.keyboard.press('Control+Alt+ArrowUp')
+  await nearTop(page, 'Up with two modifiers scrolls down to the top from the MindBox above')
+  await expect(mindbox(page)).toBeFocused()
+  await expect(mindbox(page)).toHaveValue('')
+  expect(await entries(page)).toEqual([idxB + 2, idxB + 1])
 })
 
 test('time rows regroup on a query change, not on every layout: a passive re-ranking inserts no row above the item being read; the next query change regroups', async ({ page }) => {

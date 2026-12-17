@@ -60,7 +60,7 @@
   export let onSave = () => {}
   export let onPrev = () => {}
   export let onNext = () => {}
-  // Cmd/Ctrl+arrows ask the page to scroll to the top first when it is scrolled down (the MindBox);
+  // Cmd/Ctrl+arrows ask the page to scroll to the top first when it is scrolled away from it (the MindBox);
   // true means it did and the key is done. Item editors keep their edge jumps wherever the page is
   export let onScrollTop = () => false
   // created in the place of an editor destroyed mid-edit (an Item created while editing passes it): resume
@@ -792,7 +792,7 @@
       return
     }
 
-    // with the page scrolled down, Cmd/Ctrl+arrows only bring the top back into view (the history
+    // with the page scrolled away from the top, Cmd/Ctrl+arrows only bring the top back into view (the history
     // and edge jumps below make sense with the MindBox in sight; the owner, 2026-10-03): the page
     // scrolls with a history entry, so Back returns to the position; nothing else changes
     if ((key == 'ArrowUp' || key == 'ArrowDown') && (e.metaKey || e.ctrlKey) && !e.shiftKey && onScrollTop()) {

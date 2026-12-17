@@ -2305,9 +2305,9 @@
   // unlike one, no layout after them does
   let restoredScrollQuery: string | null = null
 
-  // whether the page shows its top (the header; 2 px: scrollTo lands a fractional scrollTop)
+  // whether the page shows its top (the header; 2 px on either side: scrollTo lands a fractional scrollTop)
   function scrolledToTop() {
-    return !headerdiv || document.body.scrollTop <= headerdiv.offsetTop + 2
+    return !headerdiv || Math.abs(document.body.scrollTop - headerdiv.offsetTop) <= 2
   }
 
   // scroll to the top with a HISTORY ENTRY, so Back returns to the position (the owner, 2026-10-03):
@@ -2316,6 +2316,9 @@
   // nothing when the top is already in view. Returns whether it scrolled
   function scrollToTopWithHistory() {
     if (scrolledToTop()) return false
+    // header beyond the scroll range: nothing to scroll to, so push no entry and leave the key to its caller
+    const body = document.body
+    if (body.scrollTop < headerdiv.offsetTop && body.scrollHeight - body.clientHeight - body.scrollTop <= 2) return false
     noteReaderScroll()
     if (historyOffEntry() || launchKeeps()) {
       scrollTo(headerdiv.offsetTop) // no entry where the session has no place in the browser's history
@@ -14094,7 +14097,7 @@
       return
     }
 
-    // Cmd/Ctrl+arrows with the page scrolled down: only the scroll (with its history entry, so Back
+    // Cmd/Ctrl+arrows with the page scrolled away from the top: only the scroll (with its history entry, so Back
     // returns to the position) and the MindBox focus; the expanded items are kept, unlike the reset
     // below (the owner's "just scroll+focus if not on top", 2026-10-03). At the top, as before
     if ((key == 'ArrowUp' || key == 'ArrowDown') && (e.metaKey || e.ctrlKey) && scrollToTopWithHistory()) {
@@ -14125,14 +14128,14 @@
         !fixed &&
         !editorText.trim() &&
         (e.metaKey ? 1 : 0) + (e.ctrlKey ? 1 : 0) + (e.altKey ? 1 : 0) < 2
-      // scroll up to header if necessary; for an unfocused empty-box create shortcut that directly
+      // scroll to header if necessary; for an unfocused empty-box create shortcut that directly
       // opens a new item's editor, onEditorDone itself focuses and scrolls once to the new editor
       // (avoiding a scroll-to-header -> scroll-to-editor yoyo when pinned items sit above it).
       // every other path (commands, fixed/shared views, unnamed-id prompts, 2-modifier non-editing
       // creates) keeps the header scroll and MindBox focus
       if (!createsEmptyEditor) {
-        if (document.body.scrollTop > headerdiv.offsetTop) {
-          if (!creates && !scrolledToTop()) noteReaderScroll()
+        if (!scrolledToTop()) {
+          if (!creates) noteReaderScroll()
           scrollTo(headerdiv.offsetTop)
         }
         tick().then(() => textArea(-1).focus())

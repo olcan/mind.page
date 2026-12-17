@@ -115,6 +115,21 @@ export const scrollDown = async (page: Page) => {
     .toBeGreaterThan(top + 300)
   return scrollTop(page)
 }
+export const scrollAbove = async (page: Page) => {
+  const top = await headerTop(page)
+  const target = Math.max(0, Math.round(top / 2))
+  await expect
+    .poll(
+      async () => {
+        await page.evaluate(y => document.body.scrollTo(0, y), target)
+        await page.waitForTimeout(150)
+        return scrollTop(page)
+      },
+      { message: 'the body scrolled above the header (column padding sits above it)' }
+    )
+    .toBeLessThan(top - 100)
+  return scrollTop(page)
+}
 export const nearTop = async (page: Page, message: string) =>
   expect.poll(async () => Math.abs((await scrollTop(page)) - (await headerTop(page))) <= 2, { message }).toBe(true)
 // the shown names as a SET (sorted): the rank of an unrelated item can shift under a row (the
