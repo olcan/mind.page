@@ -1217,7 +1217,7 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
   }, unnamedIds.b)
   await panel.getByRole('button', { name: 'Tell me about this', exact: true }).click()
   await expect(phase).toHaveText('Voice')
-  await expect(statusEl).toHaveText("This item could not be given a label. Use the list's talk button.")
+  await expect(statusEl).toHaveText("This item could not be given a label. Select it again, or give it a unique label.")
   await page.evaluate(() => {
     ;(window as unknown as { _mindboxDebounced?: boolean })._mindboxDebounced = false
   })
@@ -3539,7 +3539,7 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
     )
     expect(badMuts, 'zero DOM node mutations and only allowed attribute marks on .inert-markdown').toEqual([])
 
-    // 2. Plain #todo item at 390 px whose bar has NO room for its own voice button:
+    // 2. Plain #todo item at 390 px with touch, where the list hands no voice button while the pill is registered:
     //    prompts only for missing Gemini key, calls Gemini then xAI TTS, survives strip hide via
     //    ownsControls === true, and plays all the way to natural `ended`.
     const PLAIN_LABEL = '#vr_plain'
@@ -3552,8 +3552,9 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
     await waitWritesSettled(page, PLAIN_LABEL)
     await waitAllSaved(page)
 
-    // Give the #todo a genuine ringing bell so todoer hands 11 buttons at 390 px, leaving no room
-    // for its optional `voice` button on the second floor of #key_buttons. `_agent` is bridge-owned
+    // Give the #todo a genuine ringing bell, so that todoer hands nine buttons at 390 px, the talk and
+    // voice buttons not among them (until 2026-12-16 it handed eleven, and the bar hid `voice` for want of
+    // room). `_agent` is bridge-owned
     // (FOREIGN_STORE_KEYS), so plant it from the server side as the bridge does and await delivery.
     await page.evaluate(() => {
       type ItemLike = { global_store: Record<string, unknown> }
@@ -3589,7 +3590,9 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
     }, PLAIN_LABEL)
     await expect(page.locator(`.column:not(.hidden) #item-${plainId} .vault-result`)).toBeVisible({ timeout: 10_000 })
 
-    // Verify at 390 px the list's bar dropped its own `voice` button (hidden === true) due to width
+    // At 390 px with touch the list hands no `talk` and no `voice` button while the talker's pill is
+    // registered (2026-12-16; until then the bar hid the `voice` button there for want of room): the
+    // reading that follows is started from the panel alone and plays to its natural end
     await expect
       .poll(() =>
         page.evaluate(() => {
@@ -3599,7 +3602,7 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
           return { total: btns.length, hasVoice: !!v, voiceHidden: v?.hidden ?? false }
         })
       )
-      .toEqual({ total: 11, hasVoice: true, voiceHidden: true })
+      .toEqual({ total: 9, hasVoice: false, voiceHidden: false })
 
     await tapLocator('[data-key-buttons="pill"]')
     await expect(panel).toBeVisible()

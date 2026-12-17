@@ -83,6 +83,9 @@ const EMPTY_LIST_USER: TestUser = { uid: 'tasks_empty_list_e2e', displayName: 'T
 const VOICE_USER: TestUser = { uid: 'tasks_voice_e2e', displayName: 'Tasks Voice', email: 'tasks_voice@e2e.test' }
 // the voice chat button and Shift+V shortcut row's own account: #todoer + #key_buttons installed from mind.items
 const VOICE_TALK_USER: TestUser = { uid: 'tasks_voice_talk_e2e', displayName: 'Tasks Voice Talk', email: 'tasks_voice_talk@e2e.test' }
+// the phone voice-panel pill row's own account: #todoer + #key_buttons installed from mind.items
+const VOICE_PILL_USER: TestUser = { uid: 'tasks_voice_pill_e2e', displayName: 'Tasks Voice Pill', email: 'tasks_voice_pill@e2e.test' }
+const VOICE_PILL_SECRET = secretFor(VOICE_PILL_USER, PHRASE)
 // the Alt+V on plain named item row's own account: #chat/vault + #todoer installed from mind.items; stand-in window._voice_talk provider
 const ALT_TALK_PLAIN_USER: TestUser = { uid: 'tasks_alt_talk_plain_e2e', displayName: 'Tasks Alt Talk Plain', email: 'tasks_alt_talk_plain@e2e.test' }
 // the shortcuts-menu row's own account: #todoer + #shortcuts installed from mind.items
@@ -145,7 +148,7 @@ type Command = { doc: string; wrapper: { name: string; item: Record<string, any>
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, ALT_TALK_PLAIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, WINDOW_SLEEP_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER, BIN_GRAB_USER, BIN_LAYOUT_USER, META_USER, BAR_ROWS_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, ALT_TALK_PLAIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, WINDOW_SLEEP_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER, BIN_GRAB_USER, BIN_LAYOUT_USER, META_USER, BAR_ROWS_USER, VOICE_PILL_USER]) {
     // (in batches: deleted one by one, the 600 documents that the file leaves took 30 to 120 ms each
     // on a quiet machine, the best part of a minute in all, and this hook has two)
     const docs = (await db.collection('items').where('user', '==', uid).get()).docs
@@ -10077,6 +10080,86 @@ test('voice chat button and Shift+V call window._voice_talk for named todo, name
     await context.close()
   }
   expect(undeleted, 'known item docs and user doc deleted on the server').toBe(0)
+})
+
+test('phone touch bar hides talk and ownsControls voice while the voice pill is registered and restores them on withdrawal', async ({ browser }) => {
+  const db = firestore()
+  for (const d of (await db.collection('items').where('user', '==', VOICE_PILL_USER.uid).get()).docs) await d.ref.delete()
+  await db.collection('users').doc(VOICE_PILL_USER.uid).delete()
+  const context = await browser.newContext({ viewport: { width: 393, height: 852 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true })
+  const page = await context.newPage()
+  const dialogs: string[] = [], errors: string[] = [], createdIds = new Set<string>()
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080', projectId = laneProjectId()
+  let undeleted = 0
+  page.on('dialog', d => (d.type() == 'beforeunload' ? void d.accept() : (dialogs.push(`${d.type()}: ${d.message()}`), void d.dismiss())))
+  page.on('console', m => {
+    if (m.type() != 'error' || /ERR_NAME_NOT_RESOLVED|#template\/example/.test(m.text())) return
+    if (!isEmulatorChannel400({ text: m.text(), location: m.location(), argsCount: m.args().length }, { emulatorHost, projectId })) errors.push(m.text())
+  })
+  page.on('pageerror', err => void errors.push(`pageerror: ${err.message}`))
+  try {
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+    await page.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(page, VOICE_PILL_USER)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+    expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+    expect(await install(page, 'key_buttons'), '/_install key_buttons').toBeNull()
+    await expect.poll(() => page.evaluate(() => window.__items.every((i: any) => i.savedId && !i.saving && !i.saveTask && !i.unackedWrites?.length)), { timeout: 60_000 }).toBe(true)
+    await page.reload()
+    await loaded(page)
+    errors.length = 0
+    await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => page.locator('.todoer-widget').count(), { timeout: 30_000 }).toBe(2)
+    await page.evaluate(t => void window._create(t), `#vp_todo\n#todo Review phone voice toolbar\n${encodeInert('agent\nReady to read aloud on the phone.')}`)
+    await expect.poll(() => savedId(page, '#vp_todo'), { timeout: 30_000 }).toBeTruthy()
+    const todoId = (await savedId(page, '#vp_todo'))!
+    createdIds.add('e2e-vp-todo-store')
+    await writeStore('e2e-vp-todo-store', `global_store_${todoId}`, { _agent: { state: { held: 'agent', reason: 'running', epoch: 1, rev: 1, updated: Date.now() } } }, VOICE_PILL_USER, VOICE_PILL_SECRET)
+    await expect.poll(() => page.locator('.todoer-widget').nth(1).locator('.list > .list-item-container', { hasText: '#vp_todo' }).count(), { timeout: 15_000 }).toBe(1)
+    await page.evaluate(() => {
+      const w = window as any
+      w._voice = Object.assign(() => new Promise(() => {}), { ownsControls: true })
+      w._voice_talk = () => {}
+      w._key_buttons_pill = { name: 'voice', label: 'Voice', title: 'Open voice chat', box: 16, on: false, sheet: false, icon: 'M8 2.2a2.1 2.1 0 0 1 2.1 2.1v3.4a2.1 2.1 0 1 1-4.2 0V4.3A2.1 2.1 0 0 1 8 2.2zM4.4 7.7a3.6 3.6 0 0 0 7.2 0M8 11.3v2.5M6 13.8h4', press: () => {}, change: () => {} }
+      w._key_buttons?.pill?.()
+    })
+    await userSet(page, '#vp_todo')
+    const pill = page.locator('[data-key-buttons="pill"][data-pill="voice"]')
+    const talk = page.locator('.key-buttons-guests > button[data-guest="talk"]')
+    const voice = page.locator('.key-buttons-guests > button[data-guest="voice"]')
+    await expect(pill, 'voice pill visible on 393 px touch bar').toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('.key-buttons-guests > button[data-guest="owner"]'), 'delegated todo buttons drawn').toBeVisible({ timeout: 10_000 })
+    expect(await page.evaluate(() => matchMedia('(pointer: coarse)').matches), 'coarse pointer emulated').toBe(true)
+    if (process.env.VOICE_DUP_SHOT) {
+      mkdirSync(resolve(process.env.VOICE_DUP_SHOT, '..'), { recursive: true })
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+      await page.screenshot({ path: process.env.VOICE_DUP_SHOT, clip: { x: 0, y: 852 - 288, width: 393, height: 288 } })
+    }
+    await expect(talk, 'talk button omitted while voice pill is registered').toHaveCount(0)
+    await expect(voice, 'voice button omitted while voice pill is registered').toHaveCount(0)
+    await page.evaluate(() => { delete (window as any)._key_buttons_pill; (window as any)._key_buttons?.pill?.() })
+    await userSet(page, '')
+    await userSet(page, '#vp_todo')
+    await expect(pill, 'voice pill hidden after withdrawal').toBeHidden({ timeout: 10_000 })
+    await expect(talk, 'talk button restored after pill withdrawal').toBeVisible({ timeout: 10_000 })
+    await expect(voice, 'voice button restored after pill withdrawal').toBeVisible({ timeout: 10_000 })
+    expect(dialogs, 'no unexpected dialogs').toEqual([])
+    expect(errors, 'no console errors or pageerrors').toEqual([])
+  } finally {
+    const ids = await page.evaluate(() => {
+      const all = [...(((window as any).__items as any[]) ?? [])]
+      const saved = all.map(i => i.savedId).filter(Boolean) as string[]
+      for (const i of all) window._item(i.id, true)?.delete(false)
+      return saved
+    }).catch(() => [] as string[])
+    for (const id of ids) createdIds.add(id)
+    for (const id of createdIds) await db.collection('items').doc(id).delete().catch(() => void undeleted++)
+    await db.collection('users').doc(VOICE_PILL_USER.uid).delete().catch(() => void undeleted++)
+    await context.close()
+  }
+  expect(undeleted, 'all created docs and user doc deleted on server').toBe(0)
 })
 
 // Alt+V on a plain named item with an explicit stand-in window._voice_talk provider (no #talker
