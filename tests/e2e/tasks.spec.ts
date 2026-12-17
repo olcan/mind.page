@@ -134,12 +134,15 @@ const BIN_GRAB_SECRET = secretFor(BIN_GRAB_USER, PHRASE)
 // the Part 2 easier-bins layout row's own account
 const BIN_LAYOUT_USER: TestUser = { uid: 'tasks_bin_layout_e2e', displayName: 'Tasks Bin Layout', email: 'tasks_bin_layout@e2e.test' }
 const BIN_LAYOUT_SECRET = secretFor(BIN_LAYOUT_USER, PHRASE)
+// the selected delegated item-meta header line row's own account
+const META_USER: TestUser = { uid: 'tasks_item_meta_e2e', displayName: 'Tasks Item Meta', email: 'tasks_item_meta@e2e.test' }
+const META_SECRET = secretFor(META_USER, PHRASE)
 
 type Command = { doc: string; wrapper: { name: string; item: Record<string, any> }; raw: Record<string, any> }
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, ALT_TALK_PLAIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, WINDOW_SLEEP_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER, BIN_GRAB_USER, BIN_LAYOUT_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, ALT_TALK_PLAIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, WINDOW_SLEEP_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER, BIN_GRAB_USER, BIN_LAYOUT_USER, META_USER]) {
     // (in batches: deleted one by one, the 600 documents that the file leaves took 30 to 120 ms each
     // on a quiet machine, the best part of a minute in all, and this hook has two)
     const docs = (await db.collection('items').where('user', '==', uid).get()).docs
@@ -1591,6 +1594,293 @@ test('a delegation enqueues one command document, marks the item, and moves it t
   await expect.poll(async () => (await lists(page)).main.some(r => r[0].includes('close me')), { timeout: 30_000 }).toBe(false)
   expect(await page.evaluate(name => (window._item(name, true) as any)?.tags ?? null, DONE), 'the item stays under its name, no longer a todo').toEqual(['#todo-e2e', '#done'])
   expect(dialogs.slice(asked), 'no question and no refusal on the way').toEqual([])
+})
+
+test('selected delegated todo shows status line right of time label, hides while editing, reserves untimed band, truncates at 375 px, and stays still on minute beat', async ({ page }) => {
+  page.on('dialog', dialog => {
+    void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss())
+  })
+  expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+  await page.addInitScript(secret => {
+    localStorage.setItem('mindpage_github_token', 'e2e-local')
+    localStorage.setItem('mindpage_secret', secret)
+    localStorage.setItem('mindpage_kdf', 'off')
+  }, META_SECRET)
+
+  await signIn(page, META_USER)
+  await waitForApp(page)
+  expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+  await expect.poll(() => page.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { timeout: 60_000 }).toBe(true)
+  await page.reload()
+  await waitForApp(page)
+  await expect.poll(() => page.evaluate(() => (window as any).__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+
+  await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+  await expect.poll(() => page.locator('.column:not(.hidden) .todoer-widget').count(), { timeout: 30_000 }).toBe(2)
+
+  // Create main item, parent context, mid-group delegated child, grandchild below it, and long-status delegated project
+  const itemsToCreate = [
+    '#meta_main\n#todo main list item for deselect check',
+    '#meta_grp\nparent context item in same time group',
+    '#meta_grp/mid\n#todo mid-group delegated task\n#_agent/vault',
+    '#meta_grp/mid/child\nchild item directly below mid-group task',
+    '#meta_long\n#todo long status line delegated project\n#_agent/vault',
+  ]
+  for (const txt of itemsToCreate) {
+    await page.evaluate(t => void window._create(t), txt)
+    await page.waitForTimeout(40)
+  }
+  for (const lbl of ['#meta_main', '#meta_grp', '#meta_grp/mid', '#meta_grp/mid/child', '#meta_long']) {
+    await expect.poll(() => savedId(page, lbl), { timeout: 30_000 }).toBeTruthy()
+  }
+  const midSavedId = (await savedId(page, '#meta_grp/mid'))!
+  const longSavedId = (await savedId(page, '#meta_long'))!
+
+  const now = Date.now()
+  const nextDec18 = new Date(new Date(now).getFullYear() + 1, 11, 18, 18, 0, 0, 0)
+  await writeStore(
+    'e2e-meta-mid-store',
+    `global_store_${midSavedId}`,
+    {
+      _agent: {
+        state: {
+          held: 'agent',
+          reason: 'delegated',
+          epoch: 1,
+          rev: 1,
+          updated: now - (41 * 60 + 20) * 1000,
+          stats: { workers: 1, cost: 10.79, sub: 10.79, since: now - 3 * 3_600_000 },
+        },
+      },
+    },
+    META_USER,
+    META_SECRET,
+  )
+  await writeStore(
+    'e2e-meta-long-store',
+    `global_store_${longSavedId}`,
+    {
+      _agent: {
+        state: {
+          held: 'agent',
+          reason: 'delegated',
+          project: true,
+          epoch: 2,
+          rev: 1,
+          updated: now - (4 * 86_400 + 3600) * 1000,
+          wake: nextDec18.getTime(),
+          stats: { children: 3, workers: 22, cost: 61.47, sub: 12.5, since: now - 10 * 86_400_000 },
+        },
+      },
+    },
+    META_USER,
+    META_SECRET,
+  )
+
+  const delWidget = page.locator('.column:not(.hidden) .todoer-widget').nth(1)
+  const mainWidget = page.locator('.column:not(.hidden) .todoer-widget').nth(0)
+  await expect(delWidget.locator('.list > .list-item-container')).toHaveCount(2, { timeout: 30_000 })
+  await expect.poll(() => page.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { timeout: 30_000 }).toBe(true)
+
+  // Reload on '/' so every item starts cleanly in view mode
+  await page.evaluate(() => (window as any).MindBox.set(''))
+  await page.goto('/')
+  await waitForApp(page)
+  await expect.poll(() => page.evaluate(() => (window as any).__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+  await expect(delWidget.locator('.list > .list-item-container')).toHaveCount(2, { timeout: 30_000 })
+
+  const itemIdOf = (lbl: string) => page.evaluate(l => window._item(l, true)?.id ?? null, lbl)
+  const longId = (await itemIdOf('#meta_long'))!
+  const midId = (await itemIdOf('#meta_grp/mid'))!
+  const grpId = (await itemIdOf('#meta_grp'))!
+  const childId = (await itemIdOf('#meta_grp/mid/child'))!
+  const expectedLongLine = '4d · 3c · 22w · $61.47 (sub $12.50) · wake 12/18 18:00'
+  const expectedMidLine = '41m · 1w · $10.79 (sub)'
+
+  const clickRow = async (widget: ReturnType<Page['locator']>, id: string, expectedQuery: string) => {
+    const row = widget.locator(`.list > .list-item-container[data-id="${id}"] > .list-item`)
+    await row.scrollIntoViewIfNeeded()
+    const box = (await row.boundingBox())!
+    await page.mouse.click(box.x + Math.max(10, box.width - 18), box.y + box.height / 2)
+    await expect.poll(() => page.evaluate(() => ((window as any).MindBox.get() as string).trim()), { timeout: 15_000 }).toBe(expectedQuery)
+  }
+
+  // 1) Selecting a delegated todo shows the status line right of the time label with exact text, blue tint, and tooltip
+  await clickRow(delWidget, longId, '#meta_long')
+  const longMeta = page.locator(`#super-container-${longId} > .item-meta`)
+  await expect(longMeta, 'selected delegated todo shows status line above item').toHaveText(expectedLongLine, { timeout: 15_000 })
+  await expect(longMeta).toBeVisible()
+  const headerCheck = await page.evaluate(id => {
+    const sc = document.getElementById('super-container-' + id)!
+    const time = sc.querySelector(':scope > .time') as HTMLElement | null
+    const meta = sc.querySelector(':scope > .item-meta') as HTMLElement | null
+    const cont = sc.querySelector(':scope > .container') as HTMLElement | null
+    const rowAge = document.querySelector(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${id}"] mark.age`) as HTMLElement | null
+    if (!time || !meta || !cont || !rowAge) return null
+    const tr = time.getBoundingClientRect()
+    const mr = meta.getBoundingClientRect()
+    const cr = cont.getBoundingClientRect()
+    const ms = getComputedStyle(meta)
+    return {
+      rightOfTime: mr.left > tr.right,
+      sameRow: Math.abs(mr.top - tr.top) <= 1 && Math.abs(mr.height - tr.height) <= 1,
+      flushRight: Math.abs(mr.right - cr.right) <= 1,
+      color: ms.color,
+      bg: ms.backgroundColor,
+      tooltipMatchesMark: meta.getAttribute('title') === rowAge.getAttribute('title'),
+    }
+  }, longId)
+  expect(headerCheck, 'status line stands right of time label on same row in quiet blue with matching tooltip').toEqual({
+    rightOfTime: true,
+    sameRow: true,
+    flushRight: true,
+    color: 'rgba(102, 170, 255, 0.6)',
+    bg: 'rgba(0, 0, 0, 0)',
+    tooltipMatchesMark: true,
+  })
+
+  // 2) Longest line at 375 px gives way with an ellipsis while time label stays whole
+  await page.setViewportSize({ width: 375, height: 800 })
+  try {
+    await expect
+      .poll(
+        () =>
+          page.evaluate(id => {
+            const sc = document.getElementById('super-container-' + id)!
+            const time = sc.querySelector(':scope > .time') as HTMLElement | null
+            const meta = sc.querySelector(':scope > .item-meta') as HTMLElement | null
+            const cont = sc.querySelector(':scope > .container') as HTMLElement | null
+            if (!time || !meta || !cont) return null
+            const tr = time.getBoundingClientRect()
+            const mr = meta.getBoundingClientRect()
+            const cr = cont.getBoundingClientRect()
+            return {
+              timeWhole: time.scrollWidth <= time.clientWidth + 1,
+              metaEllipsis: getComputedStyle(meta).textOverflow === 'ellipsis' && meta.scrollWidth > meta.clientWidth,
+              sameRow: Math.abs(mr.top - tr.top) <= 1,
+              noOverlap: mr.left >= tr.right,
+              insideContainer: mr.right <= cr.right + 1,
+            }
+          }, longId),
+        { timeout: 10_000 },
+      )
+      .toEqual({ timeWhole: true, metaEllipsis: true, sameRow: true, noOverlap: true, insideContainer: true })
+  } finally {
+    await page.setViewportSize({ width: 1280, height: 800 })
+  }
+
+  // 3) Opening the editor hides the status line; closing brings it back
+  await page.locator(`#super-container-${longId} > .container > .item`).click()
+  await expect(page.locator(`#super-container-${longId}`)).toHaveClass(/editing/, { timeout: 10_000 })
+  await expect(page.locator(`#super-container-${longId} .edit-menu`)).toBeVisible({ timeout: 5_000 })
+  await expect(longMeta, 'status line is hidden while editing').toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(page.locator(`#super-container-${longId}`)).not.toHaveClass(/editing/, { timeout: 10_000 })
+  await expect(longMeta, 'status line returns when editor closes').toHaveText(expectedLongLine, { timeout: 10_000 })
+
+  // 4) Selecting a main-list todo, or nothing, removes the status line
+  const mainId = (await itemIdOf('#meta_main'))!
+  await clickRow(mainWidget, mainId, '#meta_main')
+  await expect(page.locator('.item-meta'), 'selecting a main-list todo removes status line').toHaveCount(0, { timeout: 10_000 })
+  await clickRow(delWidget, longId, '#meta_long')
+  await expect(longMeta).toHaveText(expectedLongLine, { timeout: 10_000 })
+  await page.evaluate(() => (window as any).MindBox.set(''))
+  await expect(page.locator('.item-meta'), 'selecting nothing removes status line').toHaveCount(0, { timeout: 10_000 })
+
+  // 5) Selected item with NO time label reserves its 24 px band; next item's top = this item's bottom + usual gap
+  // First measure usual gap between consecutive untimed items (#meta_grp/mid -> #meta_grp/mid/child) with #meta_grp selected
+  await page.evaluate(([mId, cId]) => (window as any).MindBox.set(`#meta_grp id:${mId} id:${cId}`), [midId, childId] as const)
+  await expect(page.locator(`#super-container-${childId}`)).toBeVisible({ timeout: 15_000 })
+  await expect(page.locator(`#super-container-${midId} > .time`)).toHaveCount(0)
+  await expect(page.locator(`#super-container-${midId} > .item-meta`)).toHaveCount(0)
+  const usualGap = await page.evaluate(([mId, cId]) => {
+    const mc = document.querySelector(`#super-container-${mId} > .container`)!.getBoundingClientRect()
+    const cc = document.querySelector(`#super-container-${cId} > .container`)!.getBoundingClientRect()
+    return Math.round(cc.top - mc.bottom)
+  }, [midId, childId] as const)
+
+  // Now select #meta_grp/mid with its child shown directly below (same `now` group: #meta_grp above has .time, #meta_grp/mid has NO .time)
+  await page.evaluate(cId => (window as any).MindBox.set(`#meta_grp/mid id:${cId}`), childId)
+  const midMeta = page.locator(`#super-container-${midId} > .item-meta`)
+  await expect(midMeta, 'untimed selected delegated todo shows status line').toHaveText(expectedMidLine, { timeout: 15_000 })
+  await expect(page.locator(`#super-container-${childId}`)).toBeVisible({ timeout: 15_000 })
+  const bandGeo = await page.evaluate(
+    ([gId, mId, cId, gap]) => {
+      const grpCont = document.querySelector(`#super-container-${gId} > .container`)!.getBoundingClientRect()
+      const midSc = document.getElementById('super-container-' + mId)!
+      const midTimeCount = midSc.querySelectorAll(':scope > .time').length
+      const midMetaEl = midSc.querySelector(':scope > .item-meta') as HTMLElement
+      const midMetaRect = midMetaEl.getBoundingClientRect()
+      const midCont = midSc.querySelector(':scope > .container')!.getBoundingClientRect()
+      const childCont = document.querySelector(`#super-container-${cId} > .container`)!.getBoundingClientRect()
+      const midModel = (window as any).__items.find((it: any) => it.id === mId)
+      const childModel = (window as any).__items.find((it: any) => it.id === cId)
+      return {
+        midTimeCount,
+        bandClearOfAbove: midMetaRect.top >= grpCont.bottom - 0.5 && midMetaRect.bottom <= midCont.top + 0.5,
+        gapAboveIncludesBand: Math.abs(Math.round(midCont.top - grpCont.bottom) - (gap + 24)) <= 1,
+        nextItemUsualGap: Math.abs(Math.round(childCont.top - midCont.bottom) - gap) <= 1,
+        layoutMatchesBand: midModel.outerHeight === midModel.height + 8 + 24 && childModel.pos === midModel.pos + midModel.outerHeight,
+      }
+    },
+    [grpId, midId, childId, usualGap] as const,
+  )
+  expect(bandGeo, 'untimed delegated item reserves exact 24 px band with usual gap below and matching layout math').toEqual({
+    midTimeCount: 0,
+    bandClearOfAbove: true,
+    gapAboveIncludesBand: true,
+    nextItemUsualGap: true,
+    layoutMatchesBand: true,
+  })
+
+  // 6) Minute's beat changes the status line text without moving the item by even 1 px
+  const topsBeforeBeat = await page.evaluate(([mId, cId]) => {
+    const mc = document.querySelector(`#super-container-${mId} > .container`)!.getBoundingClientRect()
+    const cc = document.querySelector(`#super-container-${cId} > .container`)!.getBoundingClientRect()
+    return { midTop: mc.top, childTop: cc.top }
+  }, [midId, childId] as const)
+  await page.evaluate(() => {
+    const realNow = Date.now
+    Date.now = () => realNow() + 60_000
+    try {
+      ;(window._item('#todoer') as any).eval('_sync_item_meta()')
+    } finally {
+      Date.now = realNow
+    }
+  })
+  await expect(midMeta, 'minute beat updates age text').toHaveText('42m · 1w · $10.79 (sub)', { timeout: 10_000 })
+  const topsAfterBeat = await page.evaluate(([mId, cId]) => {
+    const mc = document.querySelector(`#super-container-${mId} > .container`)!.getBoundingClientRect()
+    const cc = document.querySelector(`#super-container-${cId} > .container`)!.getBoundingClientRect()
+    return { midTop: mc.top, childTop: cc.top }
+  }, [midId, childId] as const)
+  expect(topsAfterBeat, 'minute beat text update moves nothing to the pixel').toEqual(topsBeforeBeat)
+
+  // 7) Editing the untimed selected todo keeps its band: with the line gone and no time label, the
+  // edit menu must not climb onto the item above (the code review of 2026-12-16)
+  const bodyOffset = (id: string) =>
+    page.evaluate(i => {
+      const sc = document.getElementById('super-container-' + i)!
+      return sc.querySelector(':scope > .container')!.getBoundingClientRect().top - sc.getBoundingClientRect().top
+    }, id)
+  const offsetBeforeEdit = await bodyOffset(midId)
+  await page.locator(`#super-container-${midId} > .container > .item`).click()
+  await expect(page.locator(`#super-container-${midId}`)).toHaveClass(/editing/, { timeout: 10_000 })
+  await expect(page.locator(`#super-container-${midId} .edit-menu`)).toBeVisible({ timeout: 5_000 })
+  const editGeo = await page.evaluate(
+    ([gId, mId]) => {
+      const sc = document.getElementById('super-container-' + mId)!
+      const menu = sc.querySelector('.edit-menu')!.getBoundingClientRect()
+      const above = document.querySelector(`#super-container-${gId} > .container`)!.getBoundingClientRect()
+      return { headerNodes: sc.querySelectorAll(':scope > .time, :scope > .item-meta').length, menuClearOfAbove: menu.top >= above.bottom - 0.5 }
+    },
+    [grpId, midId] as const,
+  )
+  expect(editGeo, 'editing an untimed selected todo: no label, no line, and the edit menu clear of the item above').toEqual({ headerNodes: 0, menuClearOfAbove: true })
+  expect(Math.abs((await bodyOffset(midId)) - offsetBeforeEdit), 'the body keeps its place under the band while editing').toBeLessThanOrEqual(1)
+  await page.keyboard.press('Escape')
+  await expect(page.locator(`#super-container-${midId}`)).not.toHaveClass(/editing/, { timeout: 10_000 })
+  await expect(midMeta, 'the status line returns when the editor closes').toHaveText(/^4[12]m · 1w · \$10\.79 \(sub\)$/, { timeout: 10_000 })
 })
 
 test('dragging a row grabbed on the right keeps bins asleep until dragged over the list, while a left grab wakes bins at once', async ({ page }) => {

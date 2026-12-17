@@ -170,6 +170,7 @@
   export let time: number
   export let timeString: string
   export let timeOutOfOrder: boolean
+  export let meta: { text: string; title: string } | null = null
   export let depsString: string
   export let styleDepsString: string
   export let dependentsString: string
@@ -2974,7 +2975,7 @@
   class:target_context
   class:pushable
   class:previewable
-  class:timed={timeString.length > 0}
+  class:timed={timeString.length > 0 || (!!meta && !fixed)}
 >
   {#if timeString}
     <div
@@ -2993,6 +2994,9 @@
     >
       {timeString}
     </div>
+  {/if}
+  {#if meta && !fixed && !editing}
+    <div class="item-meta" title={meta.title || undefined}>{meta.text}</div>
   {/if}
   {#if showDebugString}
     <div class="debug">{debugString}</div>
@@ -3697,18 +3701,44 @@
       var(--previewable-mark, none) right var(--pushable-mark-room) center / auto 23px no-repeat;
   }
 
-  .time {
+  .super-container.timed {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: minmax(24px, auto) auto;
+    align-items: baseline;
+    column-gap: 6px;
+  }
+  .super-container.timed > .container {
+    grid-column: 1 / -1;
+    grid-row: 2; /* below the band also when the band is empty (editing with a status line and no time label) */
+    min-width: 0;
+  }
+  .time,
+  .item-meta {
+    grid-row: 1;
     height: 20px; /* fixed height (=24 including margin-bottom) */
-    color: #444;
-    display: inline-block;
-    padding-left: 5px;
-    padding-right: 5px;
+    padding: 0 5px;
     margin-bottom: 4px;
     font-size: 15px;
+    white-space: nowrap;
     -webkit-touch-callout: none;
     -webkit-user-select: none;
     user-select: none;
     pointer-events: all;
+  }
+  .time {
+    grid-column: 1;
+    justify-self: start;
+    color: #444;
+  }
+  .item-meta {
+    grid-column: 2;
+    justify-self: end;
+    box-sizing: border-box;
+    max-width: 100%;
+    color: rgba(102, 170, 255, 0.6); /* the todo list's age mark blue (#6af), dimmed */
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .time.timeOutOfOrder {
     color: #aaa;
@@ -3718,6 +3748,7 @@
     /* display: block; */
   }
   .debug {
+    grid-column: 1 / -1;
     display: inline-block;
     /* display: none; */
     color: #444;

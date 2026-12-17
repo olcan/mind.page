@@ -347,3 +347,46 @@ test('movers mark visible items that appeared or moved, and settle on a repeated
   expect(items.map(it => it.mover)).toEqual([false, false, false]) // nothing changed
   expect(second.topMovers[0]).toBe(items.length) // no movers
 })
+
+test('item.meta reserves a 24 px header band without inventing a timeString, never double-counts, and is ignored on fixed views', () => {
+  // Three items in the same time group: middle item has no timeString, gains meta -> reserves 24 px
+  const items = [item(3, 100), item(3, 100, { meta: { text: '41m · 1w', title: '' } }), item(3, 100)]
+  const res = layoutItems(items, config({ columnCount: 1, headerHeight: 100 }))
+  expect(items.map(it => it.timeString)).toEqual(['3d', '', ''])
+  expect(items.map(it => it.outerHeight)).toEqual([132, 132, 108])
+  expect(items.map(it => it.pos)).toEqual([100, 232, 364])
+  expect(res.columnHeights).toEqual([472])
+
+  // Clearing meta on a keeping pass reclaims the 24 px and leaves no ghost timeString
+  items[1].meta = null
+  const cleared = layoutItems(items, config({ columnCount: 1, headerHeight: 100, regroupTimeRows: false }))
+  expect(items.map(it => it.timeString)).toEqual(['3d', '', ''])
+  expect(items.map(it => it.outerHeight)).toEqual([132, 108, 108])
+  expect(items.map(it => it.pos)).toEqual([100, 232, 340])
+  expect(cleared.columnHeights).toEqual([448])
+
+  // Item that already has timeString + meta does not double-count the 24 px band
+  const timedWithMeta = [item(3, 100, { meta: { text: '41m', title: '' } }), item(3, 100)]
+  layoutItems(timedWithMeta, config({ columnCount: 1, headerHeight: 100 }))
+  expect(timedWithMeta.map(it => it.outerHeight)).toEqual([132, 108])
+
+  // Column leader with meta gets its timeString without double-counting the 24 px band
+  const leaders = [item(3, 600), item(3, 600, { meta: { text: '41m', title: '' } })]
+  layoutItems(leaders, config({ columnCount: 2, headerHeight: 100, screenHeight: 1000 }))
+  expect(leaders[1].column).toBe(1)
+  expect(leaders[1].leader).toBe(true)
+  expect(leaders[1].timeString).toBe('3d')
+  expect(leaders[1].outerHeight).toBe(632)
+
+  // Fixed (shared) views reserve no band for item.meta
+  const shared = [item(3, 100), item(3, 100, { meta: { text: '41m', title: '' } })]
+  layoutItems(shared, config({ columnCount: 1, headerHeight: 100, fixed: true }))
+  expect(shared.map(it => it.outerHeight)).toEqual([108, 108])
+
+  // regroupMovesItem accounts for the 24 px meta band on an untimed item
+  const cfg = config({ columnCount: 1, headerHeight: 100 })
+  const grp = [item(5, 100), item(3, 100, { meta: { text: '41m', title: '' } })]
+  layoutItems(grp, { ...cfg, regroupTimeRows: false }) // grp[1] has no timeString, has meta band
+  expect(grp[1].timeString).toBe('')
+  expect(regroupMovesItem(grp, cfg, 1), 'adding a timeString onto an item that already has a meta band does not move its text').toBe(false)
+})

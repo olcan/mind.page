@@ -74,6 +74,7 @@
   import { eventKey } from '../event_key'
   import { stripAttrToken } from '../item_attr'
   import { itemMarks } from '../item_marks'
+  import { itemMetaEqual, parseItemMeta, type ItemMeta } from '../item_meta'
   import { comparePinTerm } from '../pin_sort'
   import { plainQuote } from '../plain_quote'
   import { parseWikiLinksConfig, wikiLinkHtml, wikiLinkRegExp } from '../wiki_links'
@@ -527,6 +528,7 @@
       if (changed === undefined) console.error('item marks: refused value', value)
       return changed
     }
+    window['_set_item_meta'] = (value: unknown) => setItemMeta(value)
     if (!window['_handleItemMarkClick'])
       window['_handleItemMarkClick'] = (_id: string, _e: MouseEvent = null) => {}
     // the vault routing predicate (bridge design §2.1): the TRUSTED framework consults
@@ -5321,6 +5323,21 @@
     }
   }
 
+  let itemMeta: Record<string, ItemMeta> = Object.create(null)
+  function setItemMeta(value: unknown): boolean | undefined {
+    const next = parseItemMeta(value)
+    if (!next) return undefined
+    if (itemMetaEqual(itemMeta, next)) return false
+    let bandChanged = false
+    for (const item of items) {
+      const m = next[item.id] ?? null
+      if (!fixed && !item.timeString && !!item.meta !== !!m) bandChanged = true
+      item.meta = m
+    }
+    itemMeta = next
+    if (bandChanged) updateItemLayout()
+    return true
+  }
   let lastChange: LastChangeView | null = null
   // (the signed-in user's own copies alone: on a shared page the rules would also answer for
   // copies of the sharer's shared items, and showing a visitor an item's earlier text is a
@@ -5424,6 +5441,7 @@
     // clearing happens even if the network sign-out fails
     clearAllKeyState('sign-out')
     itemMarks.set(null)
+    setItemMeta(null)
     // mark this document left, remove the origin-shared notification account record, and ask the
     // service worker to close outgoing notifications and drop stored clicks (ordinary same-account
     // reloads keep all three)
@@ -11627,6 +11645,7 @@
     item.mover = false
     item.timeString = ''
     item.timeOutOfOrder = false
+    item.meta = itemMeta[item.id] ?? null
     item.height = 0
     item.rendered = false
     item.resolve_height = null // invoked from onItemResized on first resize during render
@@ -15060,6 +15079,7 @@
                 target_context={item.target_context}
                 timeString={item.timeString}
                 timeOutOfOrder={item.timeOutOfOrder}
+                meta={fixed ? null : (itemMeta[item.id] ?? null)}
                 depsString={item.depsString}
                 styleDepsString={item.styleDepsString}
                 dependentsString={item.dependentsString}
@@ -15172,7 +15192,8 @@
     .header .editor,
     .header .history,
     .header .status .counts,
-    .super-container > .time {
+    .super-container > .time,
+    .super-container > .item-meta {
       display: none !important;
     }
     .header .header-container {
@@ -15816,10 +15837,12 @@
   .section-separator + :global(.super-container.timed) {
     margin-top: -29px; /* align bottom of .time w/ bottom edge of separator */
   }
-  .section-separator + :global(.super-container.timed .time) {
-    margin-left: -1px; /* align w/ left edge of separator */
+  .section-separator + :global(.super-container.timed :is(.time, .item-meta)) {
     margin-bottom: 9px; /* 4px + 5px compensation for .super-container margin-top */
     background: black;
+  }
+  .section-separator + :global(.super-container.timed .time) {
+    margin-left: -1px; /* align w/ left edge of separator */
     border-top-right-radius: 5px;
   }
 

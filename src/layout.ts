@@ -72,8 +72,8 @@ export function layoutItems(items: any[], config: LayoutConfig): LayoutAggregate
 
     // calculate item height (zero if dotted, or not yet calculated and default is zero)
     item.outerHeight = item.dotted ? 0 : item.height || defaultItemHeight
-    // add item margins + time string height
-    if (item.outerHeight > 0) item.outerHeight += 8 + (item.timeString ? 24 : 0)
+    // add item margins + header band height (time string and/or item meta line)
+    if (item.outerHeight > 0) item.outerHeight += 8 + (item.timeString || (!fixed && item.meta) ? 24 : 0)
     totalItemHeight += item.height // used to hide items until height available
 
     // determine item column
@@ -113,15 +113,16 @@ export function layoutItems(items: any[], config: LayoutConfig): LayoutAggregate
     if (!fixed && item.leader && !item.timeString) {
       item.timeString = timeString
       lastTimeString = timeString // for grouping of subsequent items
-      // add time string height now, assuming we are not ignoring item height
-      if (item.outerHeight > 0) item.outerHeight += 24
+      // add time string height now unless item.meta already reserved the 24 px band
+      if (item.outerHeight > 0 && !item.meta) item.outerHeight += 24
     }
     item.pos = columnHeights[item.column] // position in column
     columnHeights[item.column] += item.outerHeight
     if (columnLastItem[item.column] >= 0) {
       items[columnLastItem[item.column]].nextItemInColumn = index
-      // if item is below section-separator and has timeString, discount -24px negative margin
-      if (columnLastItem[item.column] != index - 1 && item.timeString) columnHeights[item.column] -= 24
+      // if item is below section-separator and has a header band, discount -24px negative margin
+      if (columnLastItem[item.column] != index - 1 && (item.timeString || (!fixed && item.meta)))
+        columnHeights[item.column] -= 24
     }
     columnLastItem[item.column] = index
 
@@ -182,7 +183,7 @@ export function regroupMovesItem(items: any[], config: LayoutConfig, index: numb
       const item = items[index]
       const afterSeparator =
         index > 0 && items[index - 1].column != item.column && items.slice(0, index - 1).some(it => it.column == item.column)
-      return `${item.column}:${item.pos + (item.timeString && !afterSeparator ? 24 : 0)}`
+      return `${item.column}:${item.pos + ((item.timeString || (!config.fixed && item.meta)) && !afterSeparator ? 24 : 0)}`
     })
   return place(true) != place(false)
 }
