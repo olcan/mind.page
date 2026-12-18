@@ -8216,8 +8216,7 @@
       quote = editing ? (quoted ?? (key && text == editorText ? selectionQuote() : '')) : ''
       forceNewStateOnEditorChange = true // force new state on onEditorChange (invoked below w/ new item added)
       lastEditorChangeTime = 0 // disable debounce even if editor focused
-      let suffix = 0
-      while (_exists(text.trim() + `/${suffix}`)) suffix++
+      const suffix = freeChildSuffix(text.trim(), idsFromLabel.keys())
       selection_end = true // place caret after the space (and any hook text or quoted selection)
       editorText = text = text.trim() + `/${suffix} `
       // the child-customization hook (the vault's notes/design/mind_task_chat.md, section 3): an
@@ -10632,7 +10631,7 @@
   import { renamableTag, renameConflicts, renamedTag, renameTag } from '../tag_rename'
   import { numberClick, selectName, selectsAlready } from '../number_click'
   import { stepKeptTimes } from '../kept_times'
-  import { freeName, labeledText, nameLabel, nameRefusal } from '../item_name'
+  import { freeChildSuffix, freeName, labeledText, nameLabel, nameRefusal } from '../item_name'
   import {
     isRecentDownKey,
     isRecentPageDownKey,

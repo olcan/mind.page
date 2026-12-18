@@ -52,6 +52,29 @@ export function freeName(labels: Iterable<string>): string {
   return String(n)
 }
 
+// the lowest non-negative integer suffix `n` (0, 1, ...) whose `<parent>/<n>` label is unused
+// directly AND has no surviving `<parent>/<n>/...` descendant (case-insensitively at segment
+// boundaries, duplicate labels included): deleting `<parent>/0` while leaving `<parent>/0/agent`
+// must not reallocate `/0` to a new child (especially a chat with `#_autodep`, which would adopt
+// the kept descendant). Collects the occupied numbers in one pass at allocation time.
+export function freeChildSuffix(parentLabel: string, labels: Iterable<string>): number {
+  const base = (parentLabel.startsWith('#') ? parentLabel : '#' + parentLabel).toLowerCase()
+  const prefix = base + '/'
+  const taken = new Set<string>()
+  for (const label of labels) {
+    if (typeof label != 'string') continue
+    const low = label.toLowerCase()
+    if (!low.startsWith(prefix)) continue
+    const rest = low.slice(prefix.length)
+    const slash = rest.indexOf('/')
+    const seg = slash < 0 ? rest : rest.slice(0, slash)
+    if (/^(?:0|[1-9]\d*)$/.test(seg)) taken.add(seg)
+  }
+  let n = 0
+  while (taken.has(String(n))) n++
+  return n
+}
+
 // an item's text with the label in front, where the index reads an item's label (itemTextChanged:
 // the first visible tag, at the start of the first line): on the first line when that line starts
 // with a tag (`#name #todo ...`, as the owner writes it by hand) or with a letter, else on a line

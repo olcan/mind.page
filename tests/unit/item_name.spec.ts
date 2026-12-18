@@ -9,7 +9,8 @@ import _ from 'lodash'
 
 // @ts-expect-error util.js is plain js (the app's client lib) without a declaration file
 import { parseLabel, parseTags } from '../../src/util.js'
-import { freeName, labeledText, nameLabel, nameRefusal } from '../../src/item_name.js'
+import { freeChildSuffix, freeName, labeledText, nameLabel, nameRefusal } from '../../src/item_name.js'
+import { Lineage, prefixOf, resolveTag, type Facts } from '../../src/lineage.js'
 
 // naming an unnamed item from the MindBox (src/item_name.ts): the typed name as a label, the names
 // refused, the name offered, and where the label goes in the item's text
@@ -122,4 +123,80 @@ test('the label is put in front of the text, where the app reads an item label',
   const block = '```js\nlet a = 1 // #in_code\n```'
   expect(parseTags(labeledText(block, '#thread_0')).raw).toEqual(['#thread_0'])
   expect(parseTags('#thread_0 ' + block).raw).toEqual(['#thread_0', '#in_code'])
+})
+
+test('freeChildSuffix reserves exact children and surviving descendants case-insensitively at segment boundaries, duplicates included', () => {
+  expect(freeChildSuffix('#map/diagram', [])).toBe(0)
+  expect(freeChildSuffix('#map/diagram', ['#map/diagram/0'])).toBe(1)
+  expect(freeChildSuffix('#map/diagram', ['#map/diagram/0', '#map/diagram/2'])).toBe(1)
+  expect(freeChildSuffix('#map/diagram', Array.from({ length: 11 }, (_, n) => `#map/diagram/${n}`))).toBe(11)
+  // surviving descendant when /0 itself was deleted (B1)
+  expect(freeChildSuffix('#map/diagram', ['#map/diagram', '#map/diagram/0/agent'])).toBe(1)
+  // case-insensitive parent and descendant, deep nesting, duplicate labels
+  expect(freeChildSuffix('#Map/Diagram', ['#map/diagram', '#MAP/DIAGRAM/0/Agent'])).toBe(1)
+  expect(freeChildSuffix('#map/diagram', ['#map/diagram/0/a/b/c', '#map/diagram/1/x'])).toBe(2)
+  expect(freeChildSuffix('#map/diagram', ['#map/diagram/0/agent', '#map/diagram/0/agent'])).toBe(1)
+  // segment-boundary look-alikes do NOT reserve 0
+  expect(
+    freeChildSuffix('#map/diagram', [
+      '#map/diagram',
+      '#map/diagram/00',
+      '#map/diagram/00/note',
+      '#map/diagram/01/note',
+      '#map/diagram/0x',
+      '#map/diagram/0_a',
+      '#map/diagram2/0',
+      '#map/diagram_0/0/agent',
+      '#map/diagram/a/0',
+    ]),
+  ).toBe(0)
+  // hostile label characters (regex metacharacters) match literally
+  expect(freeChildSuffix('#map/a\\b/$name·x', ['#map/a\\b/$name·x', '#map/a\\b/$name·x/0/note'])).toBe(1)
+})
+
+test('B1: deleting #map/diagram/0 while #map/diagram/0/agent survives allocates /1, keeps note plain, keeps deletion set empty, and Tell on kept note names kept note', () => {
+  const ALIASES: Record<string, string> = { '#autodep': '#features/_autodep' }
+  const makeFacts = (id: string, line: string): Facts => {
+    const raw = (line.toLowerCase().match(/#[^\s#]+/g) ?? []).filter(t => t != '#')
+    const label = raw.find(t => !t.startsWith('#_')) ?? ''
+    const hidden = raw.filter(t => t.startsWith('#_')).map(t => '#' + t.slice(2))
+    const resolved = (tags: string[]) => tags.map(t => resolveTag(label, t)).filter((t): t is string => t !== undefined)
+    const tagsHidden = resolved(hidden)
+    const tagsHiddenAlt = Array.from(new Set(resolved(hidden.concat(hidden.flatMap(t => (ALIASES[t] ? [ALIASES[t]] : []))))))
+    return { id, label, tagsHidden, tagsHiddenAlt, carrier: raw.includes('#_autodep') }
+  }
+
+  // Initial notebook after deleting #map/diagram/0 alone, leaving plain #map/diagram/0/agent
+  const items: Facts[] = [
+    makeFacts('chat', '#chat #_autodep'),
+    makeFacts('cv', '#chat/vault #_agent/vault'),
+    makeFacts('diag', '#map/diagram'),
+    makeFacts('kept', '#map/diagram/0/agent'),
+  ]
+  const n = freeChildSuffix('#map/diagram', items.map(i => i.label))
+  expect(n, 'new child skips /0 because /0/agent survives').toBe(1)
+  const newChatLabel = `#map/diagram/${n}`
+  items.push(makeFacts('newchat', `${newChatLabel} #_chat/vault #_autodep`))
+
+  const lin1 = new Lineage(items)
+  // Kept note stays plain (not a chat, does not adopt or depend on new chat or #chat)
+  expect(lin1.get('kept')).toMatchObject({ chat: false, adopts: false, deps: [] })
+  // Deletion set of the new chat (chat items inheriting its transcript) does not hold the kept note
+  const inheriting = items.filter(i => i.id !== 'newchat' && lin1.get(i.id).chat && lin1.get(i.id).deps.includes('newchat'))
+  expect(inheriting.map(i => i.id), 'deletion set of new chat excludes kept note').toEqual([])
+
+  // Next Tell on the kept note creates a standalone chat under #map/diagram/0/agent
+  const keptN = freeChildSuffix('#map/diagram/0/agent', items.map(i => i.label))
+  expect(keptN).toBe(0)
+  const tellLabel = `#map/diagram/0/agent/${keptN}`
+  items.push(makeFacts('tell_kept', `${tellLabel} #_chat/vault #_autodep`))
+  const lin2 = new Lineage(items)
+  const tellDerived = lin2.get('tell_kept')
+  expect(tellDerived.chat).toBe(true)
+  expect(tellDerived.deps, 'Tell on kept note depends on #chat and #chat/vault, not #map/diagram/1 or kept note').toEqual(['chat', 'cv'])
+  // Bridge Parent Item takes immediate label-prefix parent of first chat link directly under #chat/vault
+  const chatDeps = tellDerived.deps.filter(id => id !== 'chat' && id !== 'cv' && lin2.get(id).chat)
+  const firstChatId = chatDeps[0] ?? 'tell_kept'
+  const firstChatLabel = items.find(i => i.id === firstChatId)!.label
+  expect(prefixOf(firstChatLabel), 'Tell on kept note names kept note as its parent, not #map/diagram').toBe('#map/diagram/0/agent')
 })

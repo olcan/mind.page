@@ -1061,8 +1061,10 @@ test('a delegation enqueues one command document, marks the item, and moves it t
   // the first user turn on the next line, the caret collapsed at the end so the first typed
   // character extends the turn; the tag applies to the chat's DESCENDANTS (2026-09-27): the
   // chat itself does not depend on the todo, while a child of it depends on it by label prefix
-  // and continues it with no hidden tag; any other parent's child stays as the app makes it
-  // (the caret collapsed after the space)
+  // and continues it with no hidden tag; since the owner's word of 2026-12-17, any other
+  // uniquely named parent (neither #vault/#vault/... nor carrying/under #_autodep, with a unique
+  // #chat root) also gets the standalone chat header, while an excluded parent keeps its plain
+  // child (the caret collapsed after the space)
   expect(await page.evaluate(() => typeof (window as any)._customize_child)).toBe('function')
   const editorState = () =>
     page.evaluate(() => {
@@ -1127,12 +1129,40 @@ test('a delegation enqueues one command document, marks the item, and moves it t
   await expect.poll(() => savedId(page, `${CHATTY}/plan-b/0`), { timeout: 30_000 }).toBeTruthy()
   const renamedDeps = await page.evaluate(name => (window._item(name, true) as any)?.dependencies ?? null, `${CHATTY}/plan-b/0`)
   expect(renamedDeps.slice(-3), 'the chain through the renamed node').toEqual([await idOf(`${CHATTY}/0`), await idOf(`${CHATTY}/0/0`), await idOf(`${CHATTY}/plan-b`)])
+  // owner's word of 2026-12-17: a child made under a named plain item is a standalone vault chat;
+  // excluded items (#_autodep carrier, #vault/...) keep a plain child with caret after the space
   const PLAIN = '#e2e_plain'
   await page.evaluate(text => void window._create(text), `${PLAIN}\nnot a todo, not a chat`)
   await expect.poll(() => savedId(page, PLAIN), { timeout: 30_000 }).toBeTruthy()
   const plainChild = await createChild(PLAIN)
-  const PLAIN_CHILD = `${PLAIN}/0 `
-  expect(plainChild, 'caret collapsed after the space, as the app makes it').toEqual({ value: PLAIN_CHILD, start: PLAIN_CHILD.length, end: PLAIN_CHILD.length })
+  const PLAIN_CHILD = `${PLAIN}/0 #_chat/vault #_autodep\n<<user>> `
+  expect(plainChild, 'named plain item: standalone vault chat header, caret at end').toEqual({
+    value: PLAIN_CHILD,
+    start: PLAIN_CHILD.length,
+    end: PLAIN_CHILD.length,
+  })
+  await page.keyboard.press('Escape')
+  const EXCL_AD = '#e2e_excl_ad'
+  await page.evaluate(text => void window._create(text), `${EXCL_AD} #_autodep\nautodep carrier`)
+  await expect.poll(() => savedId(page, EXCL_AD), { timeout: 30_000 }).toBeTruthy()
+  const exclAdChild = await createChild(EXCL_AD)
+  const EXCL_AD_CHILD = `${EXCL_AD}/0 `
+  expect(exclAdChild, 'autodep parent keeps plain child with caret after space').toEqual({
+    value: EXCL_AD_CHILD,
+    start: EXCL_AD_CHILD.length,
+    end: EXCL_AD_CHILD.length,
+  })
+  await page.keyboard.press('Escape')
+  const EXCL_VAULT = '#vault/e2e_excl'
+  await page.evaluate(text => void window._create(text), `${EXCL_VAULT}\nunder vault`)
+  await expect.poll(() => savedId(page, EXCL_VAULT), { timeout: 30_000 }).toBeTruthy()
+  const exclVaultChild = await createChild(EXCL_VAULT)
+  const EXCL_VAULT_CHILD = `${EXCL_VAULT}/0 `
+  expect(exclVaultChild, '#vault/... parent keeps plain child with caret after space').toEqual({
+    value: EXCL_VAULT_CHILD,
+    start: EXCL_VAULT_CHILD.length,
+    end: EXCL_VAULT_CHILD.length,
+  })
   await page.keyboard.press('Escape')
   // an item BENEATH the task chat by label prefix alone (no tag, no user turn): the chat carries
   // #_autodep, so the app makes the chat its first dependency (a descendant adopts its parent)
@@ -10162,11 +10192,11 @@ test('phone touch bar hides talk and ownsControls voice while the voice pill is 
   expect(undeleted, 'all created docs and user doc deleted on server').toBe(0)
 })
 
-// Alt+V on a plain named item with an explicit stand-in window._voice_talk provider (no #talker
-// installed; stock #talker does not advertise supportsBackgroundText, so Alt+V does nothing there):
-// the stand-in implements the desktop extension contract (supportsText, supportsBackgroundText,
-// supportsChatChild, re-reading the live item by its ids and calling window._voice_talk_child_header).
-test('Alt+V with stand-in provider on a plain named item (incl. hostile label) creates standalone chat and continuation while Shift+Enter stays plain', async ({ browser }) => {
+// Plain named item (incl. hostile label) from every way in — owner's word of 2026-12-17:
+// Shift+Enter, Alt+V, and Shift+V all create a standalone vault chat under a uniquely named plain
+// item (without requiring supportsChatChild on window._voice_talk), while excluded items (#vault/...,
+// #_autodep) keep plain children and top-level voice fallback.
+test('Shift+Enter, Shift+V, and Alt+V on a plain named item (incl. hostile label) create standalone chat and continuation while excluded items stay plain', async ({ browser }) => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2, hasTouch: false })
   const page = await context.newPage()
   const rowDialogs: string[] = []
@@ -10204,7 +10234,9 @@ test('Alt+V with stand-in provider on a plain named item (incl. hostile label) c
     await recordSavedIds()
   }
   const selectTarget = async (label: string) => {
-    await focusMindbox(page)
+    if (!(await page.evaluate(() => document.activeElement?.id === 'textarea-mindbox'))) {
+      await focusMindbox(page)
+    }
     await mindbox(page).fill(label)
     await expect
       .poll(
@@ -10313,7 +10345,9 @@ test('Alt+V with stand-in provider on a plain named item (incl. hostile label) c
     expect(await chatVaultChildCount(), 'no new #chat/vault/N created for plain named item').toBe(topChatsBefore)
     await expect(mindbox(page), 'MindBox navigated to #map/goals/0').toHaveValue(`${PLAIN}/0`, { timeout: 10_000 })
 
-    // 2. Shift+Enter on the same plain item still creates a plain child note (#map/goals/1)
+    // 2. Shift+Enter on the same plain item now creates a standalone vault chat (#map/goals/1)
+    // with the hook's bridge-facing header (owner's word of 2026-12-17)
+    const EXPECTED_SHIFT_HDR = `${PLAIN}/1 #_chat/vault #_autodep\n<<user>> `
     await selectTarget(PLAIN)
     await focusMindbox(page)
     await page.keyboard.press('Shift+Enter')
@@ -10325,14 +10359,184 @@ test('Alt+V with stand-in provider on a plain named item (incl. hostile label) c
       .toBe(true)
     const plainChildEditorId = await page.evaluate(lbl => 'textarea-' + window._item(lbl, true)!.id, `${PLAIN}/1`)
     const plainChildArea = page.locator(`#${plainChildEditorId}`)
-    await expect(plainChildArea, 'Shift+Enter opened plain child editor with only allocated label and space').toHaveValue(`${PLAIN}/1 `, {
+    await expect(plainChildArea, 'Shift+Enter opened chat child editor with standalone hook header').toHaveValue(EXPECTED_SHIFT_HDR, {
       timeout: 10_000,
     })
-    await plainChildArea.fill(`${PLAIN}/1 plain note body`)
+    expect(
+      await plainChildArea.evaluate(el => {
+        const ta = el as HTMLTextAreaElement
+        return [ta.selectionStart, ta.selectionEnd]
+      }),
+      'caret collapsed at end of standalone chat header',
+    ).toEqual([EXPECTED_SHIFT_HDR.length, EXPECTED_SHIFT_HDR.length])
+    await page.keyboard.type('typed chat body')
     await plainChildArea.press('Shift+Enter')
-    await expect(plainChildArea, 'Shift+Enter saved and closed plain child editor').toHaveCount(0, { timeout: 15_000 })
+    await expect(plainChildArea, 'Shift+Enter saved and closed chat child editor').toHaveCount(0, { timeout: 15_000 })
     await saved()
-    expect(await read(page, `${PLAIN}/1`), 'Shift+Enter child stayed a plain note without chat header').toBe(`${PLAIN}/1 plain note body`)
+    expect(await read(page, `${PLAIN}/1`), 'Shift+Enter child saved bridge-facing standalone chat text').toBe(
+      `${EXPECTED_SHIFT_HDR}typed chat body`,
+    )
+
+    // 2b. Excluded items (#vault/... and #_autodep carrier) keep plain children on Shift+Enter
+    const EXCL_VAULT = '#vault/plain_excl'
+    const EXCL_AD = '#map_ad_excl'
+    await page.evaluate(
+      ([ev, ea]) => {
+        void window._create(`${ev}\nUnder vault excluded`)
+        void window._create(`${ea} #_autodep\nAutodep carrier excluded`)
+      },
+      [EXCL_VAULT, EXCL_AD],
+    )
+    await saved()
+    for (const [excl, label] of [
+      [EXCL_VAULT, '#vault/...'],
+      [EXCL_AD, '#_autodep carrier'],
+    ] as const) {
+      await selectTarget(excl)
+      await focusMindbox(page)
+      await page.keyboard.press('Shift+Enter')
+      await expect
+        .poll(() => page.evaluate(lbl => !!window._item(lbl, true), `${excl}/0`), {
+          message: `Shift+Enter created ${excl}/0`,
+          timeout: 15_000,
+        })
+        .toBe(true)
+      const edId = await page.evaluate(lbl => 'textarea-' + window._item(lbl, true)!.id, `${excl}/0`)
+      const edArea = page.locator(`#${edId}`)
+      await expect(edArea, `${label}: Shift+Enter opened plain child editor without chat header`).toHaveValue(`${excl}/0 `, {
+        timeout: 10_000,
+      })
+      await edArea.fill(`${excl}/0 plain note body`)
+      await edArea.press('Shift+Enter')
+      await expect(edArea, `${label}: Shift+Enter saved and closed plain child editor`).toHaveCount(0, { timeout: 15_000 })
+      await saved()
+      expect(await read(page, `${excl}/0`), `${label}: child stayed a plain note`).toBe(`${excl}/0 plain note body`)
+    }
+
+    // 2c. Table-driven check across every child-creation family in onEditorDone / Editor.svelte
+    // (owner's word of 2026-12-17: all child-creation shortcuts consistent with Shift+Enter), plus
+    // a non-Shift+Enter family on an excluded item and synthetic window._create with the label text.
+    const KEYS_PARENT = '#map/keys'
+    await page.evaluate(lbl => {
+      void window._create(`${lbl} Key family parent`)
+    }, KEYS_PARENT)
+    await saved()
+    const keyFamilies: readonly {
+      name: string
+      focusBox: boolean
+      opensEditor: boolean
+      trigger: () => Promise<void>
+    }[] = [
+      { name: 'Shift+Enter', focusBox: false, opensEditor: true, trigger: () => page.keyboard.press('Shift+Enter') },
+      { name: 'Alt+Enter', focusBox: false, opensEditor: true, trigger: () => page.keyboard.press('Alt+Enter') },
+      { name: 'Shift+Alt+Enter', focusBox: false, opensEditor: true, trigger: () => page.keyboard.press('Shift+Alt+Enter') },
+      { name: 'Ctrl+Enter', focusBox: true, opensEditor: true, trigger: () => page.keyboard.press('Control+Enter') },
+      { name: 'Shift+Ctrl+Enter (MindBox)', focusBox: true, opensEditor: true, trigger: () => page.keyboard.press('Shift+Control+Enter') },
+      { name: 'Ctrl+S', focusBox: true, opensEditor: true, trigger: () => page.keyboard.press('Control+KeyS') },
+      { name: 'MindBox Create button', focusBox: true, opensEditor: true, trigger: () => page.locator('.header .button.create').click() },
+      { name: 'Ctrl+Alt+Enter (two-modifier, no editor)', focusBox: false, opensEditor: false, trigger: () => page.keyboard.press('Control+Alt+Enter') },
+      { name: 'Ctrl+Alt+S (two-modifier S, no editor)', focusBox: false, opensEditor: false, trigger: () => page.keyboard.press('Control+Alt+KeyS') },
+    ]
+    for (let i = 0; i < keyFamilies.length; i++) {
+      const fam = keyFamilies[i]
+      const childLbl = `${KEYS_PARENT}/${i}`
+      const expectedHdr = `${childLbl} #_chat/vault #_autodep\n<<user>> `
+      await selectTarget(KEYS_PARENT)
+      if (fam.focusBox) await focusMindbox(page)
+      await fam.trigger()
+      await expect
+        .poll(() => page.evaluate(lbl => !!window._item(lbl, true), childLbl), {
+          message: `${fam.name}: created ${childLbl}`,
+          timeout: 15_000,
+        })
+        .toBe(true)
+      const childInfo = await page.evaluate(lbl => {
+        const it = window._item(lbl, true) as any
+        const raw = ((window as any).__items as any[]).find(x => x.id === it?.id)
+        return { id: it?.id ?? null, text: it?.text ?? null, editing: !!raw?.editing }
+      }, childLbl)
+      expect(childInfo.text, `${fam.name}: child text is standalone vault chat header`).toBe(expectedHdr)
+      const edArea = page.locator(`#textarea-${childInfo.id}`)
+      if (fam.opensEditor) {
+        expect(childInfo.editing, `${fam.name}: opened item editor`).toBe(true)
+        await expect(edArea, `${fam.name}: editor holds standalone chat header`).toHaveValue(expectedHdr, { timeout: 10_000 })
+        expect(
+          await edArea.evaluate(el => {
+            const ta = el as HTMLTextAreaElement
+            return [ta.selectionStart, ta.selectionEnd]
+          }),
+          `${fam.name}: caret collapsed at end of chat header`,
+        ).toEqual([expectedHdr.length, expectedHdr.length])
+        await saved()
+        await edArea.press('Escape')
+        await expect(edArea, `${fam.name}: closed editor after check`).toHaveCount(0, { timeout: 10_000 })
+      } else {
+        expect(childInfo.editing, `${fam.name}: two-modifier creation opens no editor`).toBe(false)
+        await expect(edArea, `${fam.name}: no item textarea mounted`).toHaveCount(0)
+        await saved()
+      }
+      expect(await read(page, childLbl), `${fam.name}: persisted standalone chat header`).toBe(expectedHdr)
+    }
+
+    // Non-Shift+Enter family (Alt+Enter) on an excluded item (#vault/plain_excl) stays plain
+    await selectTarget(EXCL_VAULT)
+    await page.keyboard.press('Alt+Enter')
+    await expect
+      .poll(() => page.evaluate(lbl => !!window._item(lbl, true), `${EXCL_VAULT}/1`), {
+        message: 'Alt+Enter on excluded #vault/plain_excl created #vault/plain_excl/1',
+        timeout: 15_000,
+      })
+      .toBe(true)
+    const exclAltId = await page.evaluate(lbl => window._item(lbl, true)!.id as string, `${EXCL_VAULT}/1`)
+    const exclAltArea = page.locator(`#textarea-${exclAltId}`)
+    await expect(exclAltArea, 'Alt+Enter on excluded item opened plain child editor without chat header').toHaveValue(`${EXCL_VAULT}/1 `, {
+      timeout: 10_000,
+    })
+    expect(
+      await exclAltArea.evaluate(el => {
+        const ta = el as HTMLTextAreaElement
+        return [ta.selectionStart, ta.selectionEnd]
+      }),
+      'Alt+Enter on excluded item placed caret at end of plain prefix',
+    ).toEqual([`${EXCL_VAULT}/1 `.length, `${EXCL_VAULT}/1 `.length])
+    await saved()
+    await exclAltArea.press('Escape')
+    await expect(exclAltArea, 'closed excluded Alt+Enter editor').toHaveCount(0, { timeout: 10_000 })
+    expect(await read(page, `${EXCL_VAULT}/1`), 'excluded Alt+Enter child persisted plain').toBe(`${EXCL_VAULT}/1 `)
+
+    // Callers without a key (window._create with the unique label's text):
+    // - with { history: true } or { emulate_button: true } (passes truthy e = {} despite no key): enters child-allocation block and hook
+    // - bare window._create(label) (default history: false -> e = null): stays a plain item with no chat header
+    const histIdx = keyFamilies.length
+    const histResult = await page.evaluate(lbl => {
+      const created = window._create(lbl, { history: true }) as any
+      const raw = ((window as any).__items as any[]).find(x => x.id === created?.id)
+      return { text: created?.text ?? null, editing: !!raw?.editing }
+    }, KEYS_PARENT)
+    expect(histResult, 'window._create(label, { history: true }) passes truthy e = {} and creates standalone chat child').toEqual({
+      text: `${KEYS_PARENT}/${histIdx} #_chat/vault #_autodep\n<<user>> `,
+      editing: false,
+    })
+    const emulIdx = histIdx + 1
+    const emulResult = await page.evaluate(lbl => {
+      const created = window._create(lbl, { emulate_button: true }) as any
+      const raw = ((window as any).__items as any[]).find(x => x.id === created?.id)
+      return { text: created?.text ?? null, editing: !!raw?.editing }
+    }, KEYS_PARENT)
+    expect(emulResult, 'window._create(label, { emulate_button: true }) implies history and creates standalone chat child').toEqual({
+      text: `${KEYS_PARENT}/${emulIdx} #_chat/vault #_autodep\n<<user>> `,
+      editing: false,
+    })
+    const bareResult = await page.evaluate(lbl => {
+      const created = window._create(lbl) as any
+      const raw = ((window as any).__items as any[]).find(x => x.id === created?.id)
+      return { text: created?.text ?? null, editing: !!raw?.editing }
+    }, KEYS_PARENT)
+    expect(bareResult, 'bare window._create(label) passes e = null and creates plain item with no chat header').toEqual({
+      text: KEYS_PARENT,
+      editing: false,
+    })
+    await saved()
 
     // 3. Hostile label allowed by the app's label rule round-trips intact as a standalone child chat
     await altTalkAndExpect(
@@ -10359,60 +10563,185 @@ test('Alt+V with stand-in provider on a plain named item (incl. hostile label) c
     )
     expect(await chatVaultChildCount(), 'still no new #chat/vault/N created').toBe(topChatsBefore)
 
-    // 5. Stand-in provider WITHOUT supportsChatChild: Alt+V on plain named item makes the old
-    // new-chat call naming the item, creates nothing under the item, and _voice_talk_selected
-    // stays null while _voice_talk_child_header still returns the standalone header
+    // 5. Stand-in provider WITHOUT supportsChatChild (owner's word of 2026-12-17: the one rule no
+    // longer needs the extension flag): _voice_talk_selected and _voice_talk_target return #map/goals,
+    // Alt+V and Shift+V both create child chats under #map/goals, and an excluded item (#vault/plain_excl)
+    // still falls back to a top-level new chat naming it
+    // Assert complete provider call log before reset so an unexpected top-level fallback fails the row
+    expect(
+      await page.evaluate(() =>
+        ((window as any).__standInCalls as any[]).map(c => ({ name: c?.item?.name ?? null, text: c?.text ?? null })),
+      ),
+      'provider calls before section 5 are exactly the 3 child-chat Alt+V calls with zero top-level fallbacks',
+    ).toEqual([
+      { name: PLAIN, text: '[voice] Tell me about this' },
+      { name: HOSTILE, text: '[voice] Tell me about this' },
+      { name: `${PLAIN}/0`, text: '[voice] Tell me about this' },
+    ])
     await selectTarget(PLAIN)
-    const plainChildrenBeforeLegacy = await page.evaluate(
-      prefix => ((window as any).__items as { label?: string }[]).filter(i => (i.label ?? '').startsWith(prefix)).map(i => i.label).sort(),
-      `${PLAIN}/`,
-    )
-    const legacySetup = await page.evaluate(lbl => {
+    const noCapSetup = await page.evaluate(lbl => {
       const w = window as any
       delete w._voice_talk.supportsChatChild
       w.__standInCalls.length = 0
-      const selWithoutCap = w._voice_talk_selected?.() ?? null
-      const header = w._voice_talk_child_header?.(w._item(lbl, true), `${lbl}/2 `) ?? null
-      return { selWithoutCap, header }
+      const it = w._item(lbl, true)
+      return {
+        id: it?.id ?? null,
+        savedId: it?.saved_id ?? null,
+        sel: w._voice_talk_selected?.() ?? null,
+        target: w._voice_talk_target?.() ?? null,
+        header: w._voice_talk_child_header?.(it, `${lbl}/2 `) ?? null,
+      }
     }, PLAIN)
-    expect(legacySetup, 'without supportsChatChild: _voice_talk_selected is null while _voice_talk_child_header returns standalone header').toEqual({
-      selWithoutCap: null,
+    expect(noCapSetup, 'without supportsChatChild: _voice_talk_selected, _voice_talk_target, and _voice_talk_child_header all cover #map/goals').toEqual({
+      id: noCapSetup.id,
+      savedId: noCapSetup.savedId,
+      sel: { id: noCapSetup.id, saved_id: noCapSetup.savedId, name: PLAIN, label: PLAIN, canAutoName: false, preview: 'Long-term goals' },
+      target: { id: noCapSetup.id, saved_id: noCapSetup.savedId, label: PLAIN, name: PLAIN },
       header: ' #_chat/vault #_autodep\n<<user>> ',
     })
+    await altTalkAndExpect(
+      PLAIN,
+      `${PLAIN}/2`,
+      `${PLAIN}/2 #_chat/vault #_autodep\n<<user>> [voice] Tell me about this`,
+      'without supportsChatChild: Alt+V still creates #map/goals/2 standalone vault chat',
+    )
+    await selectTarget(PLAIN)
+    await page.keyboard.press('Shift+KeyV')
+    await expect
+      .poll(() => page.evaluate(lbl => (window._item(lbl, true) as any)?.text ?? null, `${PLAIN}/3`), {
+        message: 'Shift+V on plain named item created #map/goals/3 child chat',
+        timeout: 15_000,
+      })
+      .toBe(`${PLAIN}/3 #_chat/vault #_autodep\n<<user>> `)
+    await saved()
+    expect(await chatVaultChildCount(), 'still no new #chat/vault/N created after Alt+V and Shift+V').toBe(topChatsBefore)
+
+    // Assert complete provider call log for section 5 before reset (Alt+V and Shift+V only, no fallback)
+    expect(
+      await page.evaluate(() =>
+        ((window as any).__standInCalls as any[]).map(c => ({ name: c?.item?.name ?? null, text: c?.text ?? null })),
+      ),
+      'provider calls in section 5 are exactly Alt+V and Shift+V on #map/goals with zero fallbacks',
+    ).toEqual([
+      { name: PLAIN, text: '[voice] Tell me about this' },
+      { name: PLAIN, text: null },
+    ])
+
+    // 5b. B1 surviving descendant in real app index: delete #map/surv/0 leaving #map/surv/0/agent;
+    // Shift+Enter allocates #map/surv/1, kept note stays plain, _voice_talk_child_header refuses /0
+    // and accepts /1 (then /2), and #map/surv stays a live voice target
+    const SURV = '#map/surv'
+    await page.evaluate(s => {
+      void window._create(`${s} Surviving parent`)
+      void window._create(`${s}/0 Deleted child`)
+      void window._create(`${s}/0/agent Kept plain note`)
+    }, SURV)
+    await saved()
+    await page.evaluate(s => {
+      window._item(`${s}/0`, true)?.delete(false)
+    }, SURV)
+    await saved()
+    await selectTarget(SURV)
+    expect(
+      await page.evaluate(s => {
+        const w = window as any
+        const p = w._item(s, true)
+        return {
+          zeroGone: w._item(`${s}/0`, true) === null,
+          keptAlive: !!w._item(`${s}/0/agent`, true),
+          target: w._voice_talk_target?.()?.name ?? null,
+          selected: w._voice_talk_selected?.()?.name ?? null,
+          hdr0: w._voice_talk_child_header?.(p, `${s}/0 `) ?? null,
+          hdr1: w._voice_talk_child_header?.(p, `${s}/1 `) ?? null,
+        }
+      }, SURV),
+      'B1 before Shift+Enter: /0 gone, /0/agent survives, target stays live, provider header refuses /0 and accepts /1',
+    ).toEqual({
+      zeroGone: true,
+      keptAlive: true,
+      target: SURV,
+      selected: SURV,
+      hdr0: null,
+      hdr1: ' #_chat/vault #_autodep\n<<user>> ',
+    })
+    await page.keyboard.press('Shift+Enter')
+    await expect
+      .poll(() => page.evaluate(lbl => !!window._item(lbl, true), `${SURV}/1`), {
+        message: 'B1: Shift+Enter skipped /0 and created #map/surv/1',
+        timeout: 15_000,
+      })
+      .toBe(true)
+    const survNewId = await page.evaluate(lbl => window._item(lbl, true)!.id as string, `${SURV}/1`)
+    const survNewArea = page.locator(`#textarea-${survNewId}`)
+    await expect(survNewArea, 'B1: #map/surv/1 opened with standalone chat header').toHaveValue(
+      `${SURV}/1 #_chat/vault #_autodep\n<<user>> `,
+      { timeout: 10_000 },
+    )
+    await saved()
+    await survNewArea.press('Escape')
+    await expect(survNewArea, 'B1: closed #map/surv/1 editor').toHaveCount(0, { timeout: 10_000 })
+    expect(
+      await page.evaluate(s => {
+        const w = window as any
+        const kept = w._item(`${s}/0/agent`, true)
+        const keptRaw = (w.__items as any[]).find(x => x.id === kept?.id)
+        const p = w._item(s, true)
+        return {
+          zeroStillAbsent: w._item(`${s}/0`, true) === null,
+          keptDeps: keptRaw?.deps ?? null,
+          hdr0After: w._voice_talk_child_header?.(p, `${s}/0 `) ?? null,
+          hdr1After: w._voice_talk_child_header?.(p, `${s}/1 `) ?? null,
+          hdr2After: w._voice_talk_child_header?.(p, `${s}/2 `) ?? null,
+        }
+      }, SURV),
+      'B1 after Shift+Enter: /0 stays absent, /0/agent stays plain (no deps), provider header refuses /0 & /1 and accepts /2',
+    ).toEqual({
+      zeroStillAbsent: true,
+      keptDeps: [],
+      hdr0After: null,
+      hdr1After: null,
+      hdr2After: ' #_chat/vault #_autodep\n<<user>> ',
+    })
+    // Next Alt+V on kept note starts a standalone chat under #map/surv/0/agent (not a continuation of #map/surv/1)
+    await altTalkAndExpect(
+      `${SURV}/0/agent`,
+      `${SURV}/0/agent/0`,
+      `${SURV}/0/agent/0 #_chat/vault #_autodep\n<<user>> [voice] Tell me about this`,
+      'B1: Alt+V on kept note created standalone chat under kept note',
+    )
+    expect(
+      await page.evaluate(() =>
+        ((window as any).__standInCalls as any[]).map(c => ({ name: c?.item?.name ?? null, text: c?.text ?? null })),
+      ),
+      'provider calls after B1 kept-note Alt+V contain no unexpected fallback',
+    ).toEqual([
+      { name: PLAIN, text: '[voice] Tell me about this' },
+      { name: PLAIN, text: null },
+      { name: `${SURV}/0/agent`, text: '[voice] Tell me about this' },
+    ])
+
+    // Excluded item (#vault/plain_excl): _voice_talk_selected and _voice_talk_target are null, and
+    // Alt+V falls back to a top-level new chat naming it
+    await selectTarget(EXCL_VAULT)
+    expect(
+      await page.evaluate(() => {
+        const w = window as any
+        w.__standInCalls.length = 0
+        return { sel: w._voice_talk_selected?.() ?? null, target: w._voice_talk_target?.() ?? null }
+      }),
+      'excluded #vault/plain_excl has null _voice_talk_selected and _voice_talk_target',
+    ).toEqual({ sel: null, target: null })
     await page.keyboard.press('Alt+KeyV')
     await expect
       .poll(() => page.evaluate(() => (window as any).__standInCalls.length), {
-        message: 'stand-in without supportsChatChild received Alt+V fallback call',
+        message: 'Alt+V on excluded #vault/plain_excl sent fallback call',
         timeout: 5_000,
       })
       .toBe(1)
     expect(
       await page.evaluate(() => (window as any).__standInCalls),
-      'without supportsChatChild: Alt+V on plain item sends old new-chat fallback naming the item',
-    ).toEqual([{ item: null, text: '[voice] Tell me about this: map/goals' }])
-    expect(
-      await page.evaluate(
-        prefix => ((window as any).__items as { label?: string }[]).filter(i => (i.label ?? '').startsWith(prefix)).map(i => i.label).sort(),
-        `${PLAIN}/`,
-      ),
-      'without supportsChatChild: nothing was created under #map/goals',
-    ).toEqual(plainChildrenBeforeLegacy)
-
-    // Restoring supportsChatChild = true enables _voice_talk_selected on #map/goals
-    const selWithCap = await page.evaluate(lbl => {
-      const w = window as any
-      w._voice_talk.supportsChatChild = true
-      const it = w._item(lbl, true)
-      return { sel: w._voice_talk_selected?.() ?? null, id: it?.id ?? null, savedId: it?.saved_id ?? null }
-    }, PLAIN)
-    expect(selWithCap.sel, 'with supportsChatChild=true: _voice_talk_selected returns plain named item').toEqual({
-      id: selWithCap.id,
-      saved_id: selWithCap.savedId,
-      name: PLAIN,
-      label: PLAIN,
-      canAutoName: false,
-      preview: 'Long-term goals',
-    })
+      'Alt+V on excluded #vault/plain_excl falls back to top-level new chat naming it',
+    ).toEqual([{ item: null, text: '[voice] Tell me about this: vault/plain_excl' }])
 
     expect(rowDialogs, 'no unexpected dialogs on Alt+V plain item row').toEqual([])
     expect(errors, 'no console errors or pageerrors on Alt+V plain item row').toEqual([])

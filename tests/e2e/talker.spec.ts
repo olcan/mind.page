@@ -4629,8 +4629,10 @@ test.describe('voice reading UI (hint, scroll, pulse)', () => {
 
     try {
       const idA = await createAndSelectVoiceItem(page, '#vt_tap_a', tapVoiceText)
+      // Owner's word of 2026-12-17: plain uniquely named items are now voice targets too, so use an
+      // excluded item (#_autodep carrier) as the non-target item that leaves the open idle panel on #vt_tap_a
       const idOther = await page.evaluate(() => {
-        const it = window._create('#vt_tap_other\nOtherPlainAnchor unrelated plain note.', {
+        const it = window._create('#vt_tap_other #_autodep\nOtherPlainAnchor unrelated excluded note.', {
           command: false,
           edit: false,
           save: true,
@@ -6475,13 +6477,146 @@ test('open idle voice panel follows selected todo in list, cancels mid-press ret
     const sendBtn = panel.getByRole('button', { name: 'Send', exact: true })
     const discardBtn = panel.getByRole('button', { name: 'Discard', exact: true })
 
+    // Owner's word of 2026-12-17: a plain named item (neither todo nor chat) is named by the phone's
+    // voice panel with Tell creating a child chat under it, and the phone plus button makes a chat child;
+    // an excluded item (#_autodep carrier) stays on new chat (no Tell) and keeps a plain child
+    const idPlain = await createTodo('#map/diagram\nMap diagram notes', '#map/diagram')
+    const idExcl = await createTodo('#map/ad_excl #_autodep\nAutodep carrier', '#map/ad_excl')
+    expect(idPlain).not.toBe('')
+    expect(idExcl).not.toBe('')
+
+    // Fresh panel on an excluded item (#_autodep): shows new chat and offers no Tell button
     await page.evaluate(() => {
-      ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('')
+      ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('#map/ad_excl')
     })
+    await expect.poll(() => page.evaluate(() => !(window as unknown as { _mindboxDebounced?: boolean })._mindboxDebounced)).toBe(true)
     await tapElement(page, page.locator('[data-key-buttons="pill"]'))
     await expect(panel).toBeVisible()
     await expect(phase).toHaveText('Voice')
     await expect(target).toHaveText('new chat')
+    await expect(tellBtn).toHaveCount(0)
+
+    // Selecting a named plain item (#map/diagram) while open & idle: panel names it and offers Tell
+    await page.evaluate(() => {
+      ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('#map/diagram')
+    })
+    await expect(target).toHaveText('#map/diagram', { timeout: 10_000 })
+    await expect(tellBtn).toBeVisible()
+
+    // Close and reopen via toolbar pill on #map/diagram: still names it; Tell creates standalone chat child
+    await panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true }).click()
+    await expect(panel).toBeHidden()
+    await tapElement(page, page.locator('[data-key-buttons="pill"]'))
+    await expect(panel).toBeVisible()
+    await expect(target).toHaveText('#map/diagram')
+    await expect(tellBtn).toBeVisible()
+    await tapElement(page, tellBtn)
+    await expect(phase).toHaveText('Waiting')
+    await expect
+      .poll(() => page.evaluate(() => window._item('#map/diagram/0', true)?.text ?? null), {
+        message: 'phone Tell on named plain item created standalone vault chat child',
+        timeout: 15_000,
+      })
+      .toBe('#map/diagram/0 #_chat/vault #_autodep\n<<user>> [voice] Tell me about this')
+    await waitAllSaved(page)
+    await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await expect(phase).toHaveText('Voice')
+    await panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true }).click()
+    await expect(panel).toBeHidden()
+
+    // Phone plus button on #map/diagram creates a chat child; on excluded #map/ad_excl keeps a plain child
+    const plusBtn = page.locator('[data-key-buttons="bar"] button[data-key="create"]')
+    await page.evaluate(() => {
+      ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('#map/diagram')
+      ;(document.activeElement as HTMLElement | null)?.blur?.()
+    })
+    await expect.poll(() => page.evaluate(() => !(window as unknown as { _mindboxDebounced?: boolean })._mindboxDebounced)).toBe(true)
+    await tapElement(page, plusBtn)
+    await expect
+      .poll(() => page.evaluate(() => window._item('#map/diagram/1', true)?.text ?? null), {
+        message: 'phone plus button on named plain item created standalone chat child',
+        timeout: 15_000,
+      })
+      .toBe('#map/diagram/1 #_chat/vault #_autodep\n<<user>> ')
+    await page.keyboard.press('Escape')
+    await expect
+      .poll(() => page.evaluate(() => (window._item('#map/diagram/1', true) as { editing?: boolean } | null)?.editing ?? false), {
+        timeout: 10_000,
+      })
+      .toBe(false)
+
+    await page.evaluate(() => {
+      ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('#map/ad_excl')
+      ;(document.activeElement as HTMLElement | null)?.blur?.()
+    })
+    await expect.poll(() => page.evaluate(() => !(window as unknown as { _mindboxDebounced?: boolean })._mindboxDebounced)).toBe(true)
+    await tapElement(page, plusBtn)
+    await expect
+      .poll(() => page.evaluate(() => window._item('#map/ad_excl/0', true)?.text ?? null), {
+        message: 'phone plus button on excluded #_autodep item kept plain child',
+        timeout: 15_000,
+      })
+      .toBe('#map/ad_excl/0 ')
+    await page.keyboard.press('Escape')
+    await expect
+      .poll(() => page.evaluate(() => (window._item('#map/ad_excl/0', true) as { editing?: boolean } | null)?.editing ?? false), {
+        timeout: 10_000,
+      })
+      .toBe(false)
+    await waitAllSaved(page)
+
+    // B1 surviving descendant via Talker Tell: delete #map/surv/0 leaving #map/surv/0/agent;
+    // Tell on #map/surv allocates #map/surv/1 and keeps #map/surv/0/agent plain
+    await page.evaluate(() => {
+      void window._create('#map/surv Surviving talker parent')
+      void window._create('#map/surv/0 Deleted talker child')
+      void window._create('#map/surv/0/agent Kept talker note')
+    })
+    await waitAllSaved(page)
+    await page.evaluate(() => {
+      window._item('#map/surv/0', true)?.delete(false)
+    })
+    await waitAllSaved(page)
+    await page.evaluate(() => {
+      ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('#map/surv')
+      ;(document.activeElement as HTMLElement | null)?.blur?.()
+    })
+    await expect.poll(() => page.evaluate(() => !(window as unknown as { _mindboxDebounced?: boolean })._mindboxDebounced)).toBe(true)
+    await tapElement(page, page.locator('[data-key-buttons="pill"]'))
+    await expect(panel).toBeVisible()
+    await expect(target).toHaveText('#map/surv')
+    await expect(tellBtn).toBeVisible()
+    await tapElement(page, tellBtn)
+    await expect(phase).toHaveText('Waiting')
+    await expect
+      .poll(() => page.evaluate(() => window._item('#map/surv/1', true)?.text ?? null), {
+        message: 'B1: phone Tell skipped /0 and created #map/surv/1 standalone chat',
+        timeout: 15_000,
+      })
+      .toBe('#map/surv/1 #_chat/vault #_autodep\n<<user>> [voice] Tell me about this')
+    await waitAllSaved(page)
+    expect(
+      await page.evaluate(() => {
+        const w = window as unknown as { __items: { id: string; deps?: string[] }[] }
+        const kept = window._item('#map/surv/0/agent', true)
+        const raw = w.__items.find(x => x.id === kept?.id)
+        return { zeroAbsent: window._item('#map/surv/0', true) === null, keptDeps: raw?.deps ?? null }
+      }),
+      'B1: /0 stays absent and kept note stays plain with no dependencies after Talker Tell',
+    ).toEqual({ zeroAbsent: true, keptDeps: [] })
+    await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await expect(phase).toHaveText('Voice')
+    await panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true }).click()
+    await expect(panel).toBeHidden()
+
+    // Continue with empty box and the todo-list targeting checks
+    await page.evaluate(() => {
+      ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('')
+    })
+    await expect.poll(() => page.evaluate(() => !(window as unknown as { _mindboxDebounced?: boolean })._mindboxDebounced)).toBe(true)
+    await tapElement(page, page.locator('[data-key-buttons="pill"]'))
+    await expect(panel).toBeVisible()
+    await expect(phase).toHaveText('Voice')
 
     // 1. Open & idle: selecting todo A then todo B moves target; two unnamed todos show 'unnamed item'
     await clickTodoRow(idU1)
