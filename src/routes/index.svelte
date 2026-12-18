@@ -15644,7 +15644,7 @@
   .top-edge.scrolled.focused {
     background-color: var(--page-focused-background); /* matches .items.focused */
   }
-  /* subtle dark veil over the unclickable iOS status-bar strip on an active `t` icon: fixed above
+  /* subtle veil over the unclickable iOS status-bar strip on an active `t` icon: fixed above
      scrolled items, item menus/badges (z-index 1..3), and the header/console (z-index 10), below
      modals (Modal.svelte, z-index 100) and app overlays (z-index 88..1100); zero height wherever
      the top safe-area inset is zero, and never catches pointers */
@@ -15655,7 +15655,12 @@
     width: 100%;
     height: env(safe-area-inset-top, 0px);
     z-index: 20;
-    background: rgba(0, 0, 0, 0.4);
+    /* a faint frosted glass (the owner, 2026-12-17: "probably light and blurry like glass", then of two
+       tried on the phone: "frost is better but can be lighter (less white) and less blurred"); no
+       edge line, which would show at a zero height */
+    background: rgba(255, 255, 255, 0.08);
+    -webkit-backdrop-filter: blur(3px);
+    backdrop-filter: blur(3px);
     pointer-events: none;
   }
   .header {

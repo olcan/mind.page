@@ -462,8 +462,8 @@ test.describe('pwa scopes', () => {
         veilRect: { top: 0, left: 0, width: 390, height: 82 },
         veilStyle: {
           position: 'fixed',
-          bg: 'rgba(0, 0, 0, 0.4)',
-          blur: 'none',
+          bg: 'rgba(255, 255, 255, 0.08)',
+          blur: 'blur(3px)',
           pointerEvents: 'none',
           zIndex: '20',
         },
