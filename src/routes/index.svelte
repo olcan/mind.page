@@ -5701,8 +5701,8 @@
     )
   }
   // the labels with the parent's integer-named children first, in numeric order (1 before 10), the
-  // others after them in the order given: the order Down enters a parent's children and Right/Left
-  // enumerate them (a chat's turns and replies are its integer-named children)
+  // others after them in the order given: the order Right/Left enumerate a parent's children (a
+  // chat's turns and replies are its integer-named children)
   function integerChildrenFirst(labels: string[], parentLabel: string): string[] {
     const numbered = labels.filter(label => integerSuffix(label, parentLabel) !== null)
     numbered.sort(compareIntegerChildren(parentLabel))
@@ -10726,7 +10726,7 @@
   } from '../host.js'
   import { applyRestoringWitness, reconcileDeferred, supersedingApplier } from '../reconcile'
   import { autodepParent } from '../install_deps'
-  import { Lineage, compareIntegerChildren, integerSuffix, levelsMatch } from '../lineage'
+  import { Lineage, compareIntegerChildren, downIntegerChild, integerSuffix, levelsMatch } from '../lineage'
   import { isMarkWalkable, labelTextOf } from '../child_tags'
   import {
     ALIVE_MARGIN,
@@ -13966,11 +13966,11 @@
       if (!_exists(targetLabel, false /* allow_multiple */)) targetLabel = null // avoid id-matching or multiple targets
       let nextTargetId
       if (targetLabel) {
-        // INTEGER-NAMED children come first, the smallest number first (the owner, 2026-10-05): the
-        // target's immediate tree children named `<target>/<integer>` (a chat's replies and turns), before
-        // the child tags of the item and the other nested names below; Right/Left enumerate them in the
-        // same order (integerChildrenFirst below)
-        const integerChild = integerChildLabels(targetLabel)[0]
+        // INTEGER-NAMED children come first, the highest number first (the owner, 2026-12-18; previously
+        // smallest, 2026-10-05): the target's immediate tree children named `<target>/<integer>` (a chat's
+        // replies and turns), before the child tags of the item and the other nested names below; Right/Left
+        // keep enumerating them in ascending numeric order (integerChildrenFirst above)
+        const integerChild = downIntegerChild(integerChildLabels(targetLabel), targetLabel)
         if (integerChild) {
           lastEditorChangeTime = 0 // force immediate update
           forceNewStateOnEditorChange = true // add to history like click-based nav

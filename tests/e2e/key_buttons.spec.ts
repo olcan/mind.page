@@ -267,8 +267,8 @@ test('the key buttons show on a phone, and a tap on one does what its key does',
   }, [BAR, LOOK.color])
   expect(look).toEqual({ names: NAMES, buttons: NAMES.map(() => [LOOK.size, LOOK.size, '50%', true, true]), right: LOOK.right, bottom: LOOK.bottom, left: true, clear: true, labelled: true })
 
-  // (c) the arrows, by the keys and by the buttons
-  const steps = [`${ROOT}/1`, `${ROOT}/2`, `${ROOT}/1`, `${ROOT}/2`, ROOT]
+  // (c) the arrows, by the keys and by the buttons (Down enters highest numbered child /2; Right wraps through /1, /2; Left steps to /1; Up returns)
+  const steps = [`${ROOT}/2`, `${ROOT}/1`, `${ROOT}/2`, `${ROOT}/1`, ROOT]
   expect(await walk(phone, key(phone)), 'the keys').toEqual(steps)
   expect(await walk(phone, tap(phone)), 'the buttons').toEqual(steps)
 

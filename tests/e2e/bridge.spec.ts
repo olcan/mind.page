@@ -590,12 +590,12 @@ test("the owner's math typeset before a reply frame's is marked at once: a re-re
   expect(after.ownerSame, "the owner's typeset nodes are the ones from before the re-render").toBe(true)
 })
 
-test('the Down arrow prefers integer-named children, the smallest number first, over the children tagged in the item; Right and Left enumerate them in that order', async ({ page }) => {
-  // the owner (2026-10-05): a chat's turns and replies are its integer-named children (#chat/0, #chat/1, ...);
-  // Down from the chat should enter them in numeric order (1 before 10, not the label order) before the
-  // preference stack it had (the first child tag in the item, then the shortest nested name, then a tag
-  // child), and Right/Left enumerate the children in that same order (the owner's clarification): the
-  // numbers ascending, then the tagged children as before
+test('the Down arrow prefers integer-named children, the highest number first, over the children tagged in the item; Right and Left enumerate them in ascending order', async ({ page }) => {
+  // the owner (2026-10-05, updated 2026-12-18): a chat's turns and replies are its integer-named children
+  // (#chat/0, #chat/1, ...); Down from the chat enters the highest numeric child (10 over 2 and 1, not
+  // lexicographic or lowest) before the preference stack it had (the first child tag in the item, then the
+  // shortest nested name, then a tag child), while Right/Left keep enumerating the children in ascending
+  // numeric order followed by the tagged children
   await loadAdmin(page)
   const CHAT = '#e2e_ic'
   const DEFS = '#e2e_icdefs'
@@ -616,39 +616,62 @@ test('the Down arrow prefers integer-named children, the smallest number first, 
     .toEqual(['#e2e_ic/b', '#e2e_ic/a'])
   await page.evaluate(() => (document.activeElement as HTMLElement)?.blur?.())
   await page.keyboard.press('ArrowDown')
-  await expect.poll(query).toBe('#e2e_ic/1 ')
-  // Right and Left enumerate the children in the same order: the numbers ascending, then the tagged
-  // children as before (#/b then #/a, the frame's order), wrapping around
-  for (const next of ['#e2e_ic/2 ', '#e2e_ic/10 ', '#e2e_ic/b ', '#e2e_ic/a ', '#e2e_ic/1 ']) {
+  await expect.poll(query).toBe('#e2e_ic/10 ')
+  // Right and Left keep enumerating in ascending numeric order, then the tagged children (#/b then #/a),
+  // wrapping around
+  for (const next of ['#e2e_ic/b ', '#e2e_ic/a ', '#e2e_ic/1 ', '#e2e_ic/2 ', '#e2e_ic/10 ']) {
     await page.keyboard.press('ArrowRight')
     await expect.poll(query).toBe(next)
   }
   await page.keyboard.press('ArrowLeft')
-  await expect.poll(query).toBe('#e2e_ic/a ')
+  await expect.poll(query).toBe('#e2e_ic/2 ')
+
+  // Pure numbered children 0, 1, 2 and 10 (created out of order): Down jumps to 10 (numeric highest),
+  // Left walks back through 2, 1, 0, Right walks forward through 1, 2, 10 and wraps to 0, Up returns
+  const NUM = '#e2e_ic_num'
+  await page.evaluate(text => void window._create(text), `${NUM} numbered parent`)
+  for (const n of ['2', '10', '0', '1']) await page.evaluate(text => void window._create(text), `${NUM}/${n} reply ${n}`)
+  await page.evaluate(label => (window as any).MindBox.set(label, { scroll: true }), NUM)
+  await expect
+    .poll(() => page.evaluate(() => (document.querySelector('.container.target mark.label') as HTMLElement | null)?.title ?? null))
+    .toBe(NUM)
+  await page.evaluate(() => (document.activeElement as HTMLElement)?.blur?.())
+  await page.keyboard.press('ArrowDown')
+  await expect.poll(query, { message: 'Down on 0/1/2/10 enters highest numeric child 10' }).toBe(`${NUM}/10 `)
+  for (const prev of [`${NUM}/2 `, `${NUM}/1 `, `${NUM}/0 `]) {
+    await page.keyboard.press('ArrowLeft')
+    await expect.poll(query).toBe(prev)
+  }
+  for (const next of [`${NUM}/1 `, `${NUM}/2 `, `${NUM}/10 `, `${NUM}/0 `]) {
+    await page.keyboard.press('ArrowRight')
+    await expect.poll(query).toBe(next)
+  }
+  await page.keyboard.press('ArrowUp')
+  await expect.poll(query).toMatch(/^#e2e_ic_num ?$/)
 })
 
-test('a _context parent: Down enters the smallest integer child and Right/Left enumerate the numbers, tagged or not, then the visible tags', async ({ page }) => {
+test('a _context parent: Down enters the highest integer child and Right/Left enumerate the numbers ascending, tagged or not, then the visible tags', async ({ page }) => {
   // int_children review 0 B1: a parent tagged #_context steps its visible tags with the side arrows;
   // Down's entry into an untagged integer child was a dead end there, and a tagged one skipped the
-  // untagged numbers. The numbers (here /1 and /2 untagged, /10 tagged) come first in numeric order,
-  // the parent's other visible tags after them in their order
+  // untagged numbers. Here /1 and /10 are untagged while /2 is tagged: Down enters untagged /10
+  // (highest), and Right/Left enumerate the numbers ascending followed by the parent's other visible tags
   await loadAdmin(page)
   const PARENT = '#e2e_icx'
   for (const n of ['10', 'b', '2', '1']) await page.evaluate(text => void window._create(text), `${PARENT}/${n} child ${n}`)
-  await page.evaluate(text => void window._create(text), `${PARENT} #_context see #/10 and #/b`)
+  await page.evaluate(text => void window._create(text), `${PARENT} #_context see #/2 and #/b`)
   await page.evaluate(label => (window as any).MindBox.set(label, { scroll: true }), PARENT)
   const query = () => page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value)
   await expect.poll(query).toMatch(/^#e2e_icx ?$/)
-  await expect.poll(() => page.evaluate(label => [...(window._item(label, true)?.elem?.querySelectorAll('mark[title]:not(.child-tag)') ?? [])].map(m => m.getAttribute('title')).filter(t => t?.startsWith(label + '/')), PARENT)).toEqual(['#e2e_icx/10', '#e2e_icx/b'])
+  await expect.poll(() => page.evaluate(label => [...(window._item(label, true)?.elem?.querySelectorAll('mark[title]:not(.child-tag)') ?? [])].map(m => m.getAttribute('title')).filter(t => t?.startsWith(label + '/')), PARENT)).toEqual(['#e2e_icx/2', '#e2e_icx/b'])
   await page.evaluate(() => (document.activeElement as HTMLElement)?.blur?.())
   await page.keyboard.press('ArrowDown')
-  await expect.poll(query).toBe('#e2e_icx/1 ')
-  for (const next of ['#e2e_icx/2 ', '#e2e_icx/10 ', '#e2e_icx/b ', '#e2e_icx/1 ']) {
+  await expect.poll(query).toBe('#e2e_icx/10 ')
+  for (const next of ['#e2e_icx/b ', '#e2e_icx/1 ', '#e2e_icx/2 ', '#e2e_icx/10 ']) {
     await page.keyboard.press('ArrowRight')
     await expect.poll(query).toBe(next)
   }
   await page.keyboard.press('ArrowLeft')
-  await expect.poll(query).toBe('#e2e_icx/b ')
+  await expect.poll(query).toBe('#e2e_icx/2 ')
 })
 
 test('Up from a child and Down to it show the new target in its place at once: no frame holds the rearranged list at the old scroll position', async ({ page }) => {
@@ -706,9 +729,9 @@ test('Up from a child and Down to it show the new target in its place at once: n
 })
 
 test('Down takes an immediate integer child, not one a parent tag moved deeper in the subtree', async ({ page }) => {
-  // int_children review 0 B2: /1 carries a parent tag naming /branch, so its tree parent is the branch
+  // int_children review 0 B2: /10 carries a parent tag naming /branch, so its tree parent is the branch
   // (its ancestors: the branch, then the root); the root's immediate children are /2 and /branch, and
-  // Down enters /2, as it did before the integer preference
+  // Down enters /2 rather than the higher-numbered /10 moved deeper in the subtree
   await loadAdmin(page)
   const ROOT = '#e2e_icm'
   // a parent tag's target must be a CHAT item (src/lineage.ts): the lane has no #chat, so a stub root is
@@ -719,9 +742,9 @@ test('Down takes an immediate integer child, not one a parent tag moved deeper i
   await expect.poll(() => savedId('#chat'), { timeout: 30_000 }).toBeTruthy()
   await page.evaluate(text => void window._create(text), `${ROOT} see #/2`)
   await page.evaluate(text => void window._create(text), `${ROOT}/branch #_chat a branch`)
-  await page.evaluate(text => void window._create(text), `${ROOT}/1 #_e2e_icm/branch moved under the branch`)
+  await page.evaluate(text => void window._create(text), `${ROOT}/10 #_e2e_icm/branch moved under the branch`)
   await page.evaluate(text => void window._create(text), `${ROOT}/2 two`)
-  await expect.poll(() => page.evaluate(label => (window._item(label, true) as any)?.ancestors ?? null, `${ROOT}/1`), { timeout: 15_000 }).toEqual(['#e2e_icm/branch', '#e2e_icm'])
+  await expect.poll(() => page.evaluate(label => (window._item(label, true) as any)?.ancestors ?? null, `${ROOT}/10`), { timeout: 15_000 }).toEqual(['#e2e_icm/branch', '#e2e_icm'])
   await page.evaluate(label => (window as any).MindBox.set(label, { scroll: true }), ROOT)
   const query = () => page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value)
   await expect.poll(query).toMatch(/^#e2e_icm ?$/)
@@ -1132,35 +1155,43 @@ test('parents draw their direct tree children as real tag marks: order, placemen
       .poll(() => drawn(`${D}/a`), { message: 'parent highlights named grandchild as selected' })
       .toEqual([[`${D}/a/deep`, 'deep', true, false]])
 
-    // 5. Arrow keys walk drawn children in exact shown order on a parent with NO written tags
+    // 5. Arrow keys on a parent with NO written tags: Down enters highest numbered child, Right/Left walk drawn children in exact shown order
     await setQuery(P)
     const shownOrder = (await drawnTitles(P))!
-    await pressArrow('ArrowDown', `${shownOrder[0]} `)
-    const walked = [shownOrder[0]]
-    for (let i = 1; i < shownOrder.length; i++) {
-      await pressArrow('ArrowRight', `${shownOrder[i]} `)
-      walked.push(shownOrder[i])
+    // shownOrder is [2, 10, a, b, uniqchild]; Down enters 10 (highest numbered), Right walks the rest in shown order wrapping through 2
+    const startIdx = shownOrder.indexOf(`${P}/10`)
+    expect(startIdx, 'premise: /10 is in drawn children').toBe(1)
+    await pressArrow('ArrowDown', `${shownOrder[startIdx]} `)
+    const walked = [shownOrder[startIdx]]
+    for (let step = 1; step < shownOrder.length; step++) {
+      const target = shownOrder[(startIdx + step) % shownOrder.length]
+      await pressArrow('ArrowRight', `${target} `)
+      walked.push(target)
       // highlight moves to each sibling in turn on the parent shown above
       const active = (await drawn(P))!.filter(r => r[2]).map(r => r[0])
-      expect(active, `parent highlights ${shownOrder[i]} during Right walk`).toEqual([shownOrder[i]])
+      expect(active, `parent highlights ${target} during Right walk`).toEqual([target])
     }
-    expect(walked, 'Right walks drawn children in exact shown order').toEqual(shownOrder)
-    await pressArrow('ArrowRight', `${shownOrder[0]} `) // wraps to first
-    await pressArrow('ArrowLeft', `${shownOrder[shownOrder.length - 1]} `) // Left wraps back
+    expect(walked, 'Right walks drawn children in exact shown order from Down target').toEqual([
+      ...shownOrder.slice(startIdx),
+      ...shownOrder.slice(0, startIdx),
+    ])
+    await pressArrow('ArrowRight', `${shownOrder[startIdx]} `) // wraps back to start
+    await pressArrow('ArrowLeft', `${shownOrder[0]} `) // Left steps back to 2
+    await pressArrow('ArrowLeft', `${shownOrder[shownOrder.length - 1]} `) // Left wraps to last
     await pressArrow('ArrowUp', `${P} `)
 
-    // 6. Mixed list and Rule 7: with written #/z above drawn children, numbered children still come
-    // first (app rule for numbered children), then written #/z in its place, then remaining drawn children;
-    // removing the written list walks all drawn children in lineage order
+    // 6. Mixed list and Rule 7: with written #/z above drawn children, Down still enters highest numbered
+    // child first, and Right/Left follow numbered ascending, then written #/z in its place, then remaining
+    // drawn children; removing the written list walks all drawn children in lineage order
     await setQuery(D)
     await blur()
     await page.keyboard.press('ArrowDown')
     await expect
       .poll(query, {
-        message: 'mixed list: Down enters lowest numbered child first even when written #/z stands above drawn numbers',
+        message: 'mixed list: Down enters highest numbered child first even when written #/z stands above drawn numbers',
       })
-      .toBe(`${D}/2 `)
-    for (const next of [`${D}/10 `, `${D}/z `, `${D}/a `, `${D}/branch `, `${D}/hidden_kid `, `${D}/2 `]) {
+      .toBe(`${D}/10 `)
+    for (const next of [`${D}/z `, `${D}/a `, `${D}/branch `, `${D}/hidden_kid `, `${D}/2 `, `${D}/10 `]) {
       await blur()
       await page.keyboard.press('ArrowRight')
       await expect
@@ -1176,8 +1207,8 @@ test('parents draw their direct tree children as real tag marks: order, placemen
     await expect
       .poll(() => drawnTitles(D), { message: 'after dropping written list, all children draw below description' })
       .toEqual(descDrawnOrder)
-    await pressArrow('ArrowDown', `${descDrawnOrder[0]} `)
-    for (const next of [...descDrawnOrder.slice(1), descDrawnOrder[0]]) {
+    await pressArrow('ArrowDown', `${descDrawnOrder[1]} `)
+    for (const next of [...descDrawnOrder.slice(2), descDrawnOrder[0]]) {
       await pressArrow('ArrowRight', `${next} `)
     }
     await pressArrow('ArrowLeft', `${descDrawnOrder[descDrawnOrder.length - 1]} `)
@@ -6483,12 +6514,19 @@ test('numbered children fold into hundreds and tens ranges while keeping taps, s
       })
       .toEqual([['fold', '0–59', ''], ['mark', '60', 'sec'], ['fold', '61–99', '']])
 
-    // 3. Arrows cross the folded boundary and step through folded neighbors in #_context multi-term queries (inline)
+    // 3. Arrows enter highest numbered child and cross the folded boundary (wrapping Right to 0, stepping Left to 129)
     await setQuery(page, V)
     await page.keyboard.press('ArrowDown')
+    await expect.poll(() => boxVal(page)).toBe(`${V}/147 `)
+    await expect
+      .poll(() => inspectFooter(page, V).then(f => (f ? { buttons: f.buttons, last: f.seq.at(-1) } : null)), {
+        message: 'ArrowDown reaches highest open child 147',
+      })
+      .toEqual({ buttons: ['0–99', '100–129'], last: ['mark', '147', 'sel'] })
+    await page.keyboard.press('ArrowRight')
     await expect.poll(() => boxVal(page)).toBe(`${V}/0 `)
     await expect
-      .poll(() => inspectFooter(page, V).then(f => f?.seq.slice(0, 2) ?? null), { message: 'ArrowDown reaches folded 0' })
+      .poll(() => inspectFooter(page, V).then(f => f?.seq.slice(0, 2) ?? null), { message: 'ArrowRight wraps from 147 to folded 0' })
       .toEqual([['mark', '0', 'sel'], ['fold', '1–99', '']])
     await setQuery(page, `${V}/130`)
     await page.keyboard.press('ArrowLeft')
