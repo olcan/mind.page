@@ -7882,12 +7882,12 @@
               }
 
               const Octokit = window['Octokit']
-              const github = token ? new Octokit({ auth: token }) : new Octokit()
               const start = Date.now()
 
               // clear command and return promise for processing ...
               clearMindbox()
               return (window['_mindbox_return'] = (async () => {
+                let failure: string | null = null
                 try {
                   // if no token, prompt for it, also mentioning rate limits
                   if (!token) {
@@ -7903,6 +7903,7 @@
                     // else token = null // no token, use unauthenticated client
                     else return // cancelled
                   }
+                  const github = token ? new Octokit({ auth: token }) : new Octokit()
                   // NOTE: force-closing modals is especially important since install/update can be invoked recursively for dependencies ...
                   await _modal_close() // close/cancel all modals
                   _modal({
@@ -7990,7 +7991,7 @@
                       embed_text[path] = decode_base64(data.content)
                       attr.embeds = (attr.embeds ?? []).concat({ path, sha })
                     } catch (e) {
-                      throw new Error(`failed to embed '${path}'; error: ${e}`)
+                      throw _.assign(new Error(`failed to embed '${path}'; error: ${e}`), { cause: e })
                     }
                   }
                   // replace embed block body with embed contents
@@ -8029,9 +8030,12 @@
                         label,
                         ...dependents,
                       ].join(' <- ')}`
-                      const dep_item = await onEditorDone(command, null, false, false, true, null, null, false, false, mindbox)
-                      if (!dep_item) {
-                        throw new Error(`${cmd}: failed to install dependency ${dep} for ${label}`)
+                      const dep_item = await onEditorDone(command, null, false, false, true, null, null, false, true, mindbox)
+                      if (!dep_item || typeof dep_item == 'string') {
+                        throw new Error(
+                          `${cmd}: failed to install dependency ${dep} for ${label}` +
+                            (typeof dep_item == 'string' ? `: ${dep_item}` : '')
+                        )
                       } else if (dep_item.name.toLowerCase() != dep.toLowerCase()) {
                         // name/path consistency should be enforced by _install
                         throw new Error(
@@ -8162,10 +8166,38 @@
 
                   return item
                 } catch (e) {
-                  console.error(`${updating ? 'update' : 'install'} failed for ${path}: ` + e)
-                  // close/cancel all modals on error (even if non-root command)
-                  await _modal_close()
-                  return alert(`${updating ? 'update' : 'install'} failed for ${path}: ` + e)
+                  let status: number | null = null
+                  for (let cur = e, depth = 0; cur && depth < 5; cur = cur.cause, depth++) {
+                    if (typeof cur.resp?.status == 'number') {
+                      status = cur.resp.status
+                      break
+                    }
+                    if (typeof cur.status == 'number' && !cur.cause) {
+                      status = cur.status
+                      break
+                    }
+                  }
+                  const clearedToken =
+                    status == 401 &&
+                    !isSharedOrigin(hostname) &&
+                    Boolean(token) &&
+                    localStorage.getItem('mindpage_github_token') === token
+                  if (clearedToken) localStorage.removeItem('mindpage_github_token')
+                  const reason =
+                    status == 401
+                      ? `GitHub rejected the credentials (401)${
+                          clearedToken
+                            ? '; cleared the saved token — run the command again to enter a new one'
+                            : ''
+                        }`
+                      : e
+                  failure = `${updating ? 'update' : 'install'} failed for ${path}: ${reason}`
+                  console.error(failure, ...(status == 401 ? [e] : []))
+                  if (!root) {
+                    // close/cancel all modals on error for non-root command
+                    await _modal_close()
+                    return alert(failure)
+                  }
                 } finally {
                   // close/cancel modals and clear installing flag for root command
                   if (root) {
@@ -8173,6 +8205,7 @@
                     installing = false
                   }
                 }
+                if (failure) return alert(failure)
               })())
             } else if (_exists('#commands' + cmd)) {
               const start = Date.now()

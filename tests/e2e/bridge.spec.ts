@@ -2759,6 +2759,10 @@ test("an inline-code command in an inert section is a quiet link: one-tap /_upda
     progressGate.waiting = false
   }
   await page.evaluate(() => (window as any)._mindbox_return)
+  await expect(modal, 'failed /_install leaves its failure modal visible').toContainText(
+    'missing commit for **prog**.md',
+  )
+  await page.keyboard.press('Escape')
   await expect(modal).toBeHidden()
 
   // HOSTILE COMMAND: backticks, image, link, raw HTML, naked URL, `$` render as literal text only
@@ -2901,7 +2905,7 @@ test("an inline-code command in an inert section is a quiet link: one-tap /_upda
   // one-tap label-binding refusal: relabel the installed item to `#e2e_cl_renamed` (its attr.path
   // stays `mind_sync.md`) and create a second plain note labeled `#mind_sync`. Tapping the PATH-form
   // link dispatches by `#e2e_cl_renamed`, so the dispatcher refuses the label mismatch (logs to
-  // console.error; the app's own `finally` cancels the alert modal for any failed root update),
+  // console.error and leaves the failure alert modal open),
   // shows no "Updated" dialog, and leaves BOTH notes untouched (with the raw path dispatched
   // instead, the plain note would be overwritten with install attributes).
   await page.evaluate(() => {
@@ -2950,7 +2954,11 @@ test("an inline-code command in an inert section is a quiet link: one-tap /_upda
     page.off('console', onConsoleError)
   }
   await page.evaluate(() => (window as any)._mindbox_return)
-  await expect(modal, 'failed root /_update leaves no modal open').toBeHidden()
+  await expect(modal, 'failed root /_update leaves its failure modal visible').toContainText(
+    'does not match specified label',
+  )
+  await page.keyboard.press('Escape')
+  await expect(modal, 'failed root /_update modal dismisses cleanly').toBeHidden()
   expect(
     await page.evaluate(
       n => ((window as any).__e2e_cl_modals as string[]).slice(n).some(t => t.includes('Updated')),

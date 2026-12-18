@@ -1953,3 +1953,184 @@ test('installed items keep no GitHub token in items or history, strip legacy and
     }
   }
 })
+
+test('failed /_update and /_install show a persistent dismissible failure modal, clear installing, carry dependency failures, and re-prompt after 401', async ({ page }) => {
+  await loadAdmin(page)
+
+  let sha = 'e2e-fail-1'
+  const files: Record<string, string> = {
+    'e2e_upd_fail.md': '#e2e_upd_fail made-up item v1\n',
+    'e2e_upd_dep_root.md': '#e2e_upd_dep_root #e2e_upd_dep_leaf made-up root item\n',
+  }
+  let failCommits: ((file: string, auth: string | null) => { status: number; body: unknown } | null) | null = null
+  const authSeen: string[] = []
+
+  // serve local preview fetches for the synthetic repo hermetically (see autodep.test above)
+  await page.route('**/file/fail.test/**', route => {
+    const file = decodeURIComponent(new URL(route.request().url()).pathname.replace(/^.*\/file\/fail\.test\//, ''))
+    if (!(file in files)) return route.fulfill({ status: 404, contentType: 'text/plain', body: 'Not Found' })
+    return route.fulfill({ status: 200, contentType: 'text/plain', body: files[file] })
+  })
+  await page.route('https://api.github.com/repos/olcan/fail.test/**', route => {
+    const url = new URL(route.request().url())
+    const path = url.pathname.replace('/repos/olcan/fail.test/', '')
+    const auth = route.request().headers()['authorization'] ?? null
+    if (auth) authSeen.push(auth)
+    const json = (status: number, body: unknown) =>
+      route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) })
+    if (path == 'commits') {
+      const file = url.searchParams.get('path') ?? ''
+      const refusal = failCommits?.(file, auth)
+      if (refusal) return json(refusal.status, refusal.body)
+      if (!(file in files)) return json(200, [])
+      return json(200, [{ sha, commit: { message: 'synthetic', author: { date: new Date().toISOString() } } }])
+    }
+    if (path.startsWith('contents/')) {
+      const file = decodeURIComponent(path.slice('contents/'.length))
+      if (!(file in files)) return json(404, { message: 'Not Found' })
+      return json(200, {
+        type: 'file',
+        path: file,
+        name: file.split('/').pop(),
+        sha,
+        content: Buffer.from(files[file]).toString('base64'),
+        encoding: 'base64',
+      })
+    }
+    return json(404, { message: `unmodeled fail.test api path in e2e interception: ${path}` })
+  })
+
+  const modalBg = page.locator('.background.visible')
+  const modal = modalBg.locator('.modal')
+  const dismissByTap = async () => {
+    await modalBg.click({ position: { x: 8, y: 8 } })
+    await expect(modalBg, 'failure modal goes on backdrop tap').toBeHidden({ timeout: 15_000 })
+  }
+
+  let failItemId: string | null = null
+  try {
+    expect(await install(page, 'e2e_upd_fail fail.test master olcan'), 'initial /_install').toBeNull()
+    await waitWritesSettled(page, '#e2e_upd_fail')
+    failItemId = (await savedId(page, '#e2e_upd_fail'))!
+    expect(failItemId, '#e2e_upd_fail saved id').toBeTruthy()
+
+    // (1) refused /_update leaves its failure modal visible after a second, clears "Updating ...",
+    // goes away on a tap, and leaves the stored token intact on a non-401 failure
+    failCommits = () => ({ status: 500, body: { message: 'upstream exploded' } })
+    await page.evaluate(() => Promise.resolve(window._create('/_update #e2e_upd_fail fail.test master olcan', { command: true })).then(() => null))
+    await expect(modal, 'failed /_update shows failure modal').toContainText('update failed for e2e_upd_fail.md')
+    await expect(modal, 'failed /_update modal carries server reason').toContainText('upstream exploded')
+    await expect(modal, '"Updating ..." modal is gone on failure').not.toContainText('Updating')
+    await page.waitForTimeout(1000)
+    await expect(modal, 'failure modal stays visible after a second').toBeVisible()
+    await expect(modal, 'failure text still shown after a second').toContainText('upstream exploded')
+    expect(
+      await page.evaluate(() => localStorage.getItem('mindpage_github_token')),
+      'non-401 failure keeps stored token'
+    ).toBe(FAKE_GITHUB_TOKEN)
+    await dismissByTap()
+
+    // (2) a following /_update that succeeds works as root (proving `installing` was cleared)
+    failCommits = null
+    files['e2e_upd_fail.md'] = '#e2e_upd_fail made-up item v2\n'
+    sha = 'e2e-fail-2'
+    const okUpdate = page.evaluate(() =>
+      Promise.resolve(window._create('/_update #e2e_upd_fail fail.test master olcan', { command: true })).then(() => null)
+    )
+    await expect(modal, 'following /_update reaches root Updated modal').toContainText('Updated #e2e_upd_fail')
+    await modal.locator('.button.confirm', { hasText: 'OK' }).click()
+    await okUpdate
+    await expect(modalBg, 'Updated modal closes after OK').toBeHidden({ timeout: 15_000 })
+    expect(await page.evaluate(() => window._item('#e2e_upd_fail')?.text), 'following /_update wrote v2').toContain('v2')
+
+    // (3) a failed dependency produces ONE modal on the root that names both the dependency and why
+    await page.evaluate(() => {
+      const w = window as any
+      w.__e2e_fail_modals = []
+      const m = document.querySelector('.modal')!
+      const obs = new MutationObserver(() => {
+        if (m.closest('.background.visible')) w.__e2e_fail_modals.push(m.textContent ?? '')
+      })
+      obs.observe(m, { childList: true, subtree: true, characterData: true })
+      w.__e2e_fail_obs = obs
+    })
+    failCommits = file =>
+      file == 'e2e_upd_dep_leaf.md' ? { status: 503, body: { message: 'dep service down' } } : null
+    await page.evaluate(() =>
+      Promise.resolve(window._create('/_install e2e_upd_dep_root fail.test master olcan', { command: true })).then(() => null)
+    )
+    await expect(modal, 'failed dependency root modal names root path').toContainText('install failed for e2e_upd_dep_root.md')
+    await expect(modal, 'failed dependency root modal names dependency').toContainText('#e2e_upd_dep_leaf')
+    await expect(modal, 'failed dependency root modal carries dependency reason').toContainText('dep service down')
+    await expect(modal, '"Installing ..." modal is gone on dependency failure').not.toContainText('Installing')
+    const depModals: string[] = await page.evaluate(() => {
+      const w = window as any
+      w.__e2e_fail_obs?.disconnect()
+      return w.__e2e_fail_modals
+    })
+    expect(
+      depModals.filter(t => t.startsWith('install failed for e2e_upd_dep_leaf.md')),
+      'no separate standalone failure modal shown for the failed dependency'
+    ).toEqual([])
+    await dismissByTap()
+
+    // (4) HTTP 401 shows plain-words credentials failure, clears the refused token, and makes the
+    // next run ask for a token and authenticate that run with the newly entered fake token
+    const FRESH_FAKE_TOKEN = 'e2e-fresh-local'
+    failCommits = (_file, auth) =>
+      auth == `token ${FRESH_FAKE_TOKEN}` ? null : { status: 401, body: { message: 'Bad credentials' } }
+    await page.evaluate(() =>
+      Promise.resolve(window._create('/_update #e2e_upd_fail fail.test master olcan', { command: true })).then(() => null)
+    )
+    await expect(modal, '401 failure modal explains rejected credentials in plain words').toContainText(
+      'GitHub rejected the credentials (401)'
+    )
+    await expect(modal, '"Updating ..." modal is gone on 401').not.toContainText('Updating')
+    await page.waitForTimeout(1000)
+    await expect(modal, '401 failure modal stays visible after a second').toBeVisible()
+    expect(
+      await page.evaluate(() => localStorage.getItem('mindpage_github_token')),
+      '401 cleared the refused token from localStorage'
+    ).toBeNull()
+    await dismissByTap()
+
+    authSeen.length = 0
+    files['e2e_upd_fail.md'] = '#e2e_upd_fail made-up item v3\n'
+    sha = 'e2e-fail-3'
+    const retryUpdate = page.evaluate(() =>
+      Promise.resolve(window._create('/_update #e2e_upd_fail fail.test master olcan', { command: true })).then(() => null)
+    )
+    await expect(modal, 'next run after 401 prompts for Personal Access Token').toContainText('Personal Access Token')
+    await page.fill('#modal-input', FRESH_FAKE_TOKEN)
+    await modal.locator('.button.confirm', { hasText: 'Use Token' }).click()
+    await expect(modal, 'update succeeds after entering new token').toContainText('Updated #e2e_upd_fail')
+    await modal.locator('.button.confirm', { hasText: 'OK' }).click()
+    await retryUpdate
+    await expect(modalBg, 'Updated modal closes after retry OK').toBeHidden({ timeout: 15_000 })
+    expect(await page.evaluate(() => window._item('#e2e_upd_fail')?.text), 'retry /_update wrote v3').toContain('v3')
+    expect(
+      await page.evaluate(() => localStorage.getItem('mindpage_github_token')),
+      'retry stored the new fake token'
+    ).toBe(FRESH_FAKE_TOKEN)
+    expect(authSeen, 'retry authenticated GitHub request with newly entered token').toContain(`token ${FRESH_FAKE_TOKEN}`)
+    await waitWritesSettled(page, '#e2e_upd_fail')
+  } finally {
+    const ids = await page.evaluate(() =>
+      window.__items
+        .filter(item => item.labelText?.startsWith('#e2e_upd_'))
+        .map(item => ({ label: item.labelText as string, id: item.savedId ?? null }))
+    )
+    await page.evaluate(() => {
+      for (const name of ['#e2e_upd_fail', '#e2e_upd_dep_root', '#e2e_upd_dep_leaf'])
+        window._item(name, true)?.delete(false)
+    })
+    const toDelete = new Set<string>(ids.map(x => x.id).filter((id): id is string => !!id))
+    if (failItemId) toDelete.add(failItemId)
+    for (const id of toDelete) {
+      const db = firestore()
+      await db.collection('items').doc(id).delete().catch(() => {})
+      const hist = await db.collection('history').where('item', '==', id).get()
+      for (const d of hist.docs) await d.ref.delete()
+    }
+  }
+})
