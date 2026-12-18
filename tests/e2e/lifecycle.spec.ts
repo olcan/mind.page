@@ -298,6 +298,29 @@ async function instanceRecorded(page: Page): Promise<string> {
   return instanceId!
 }
 
+// Waits until startup hidden-store (`focus`), item saves, and pending Firestore writes settle
+// locally (`instanceRecorded` proves server presence only; the client can still await ack)
+async function waitForStartupSettled(page: Page): Promise<void> {
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          () =>
+            window.__hiddenAuthoritative &&
+            window.__hiddenSettled('focus') &&
+            window.__items.every(i => i.savedId && !i.saving)
+        ),
+      { timeout: 15_000 }
+    )
+    .toBe(true)
+  await page.evaluate(() =>
+    Promise.race([
+      window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for startup writes')), 10_000)),
+    ])
+  )
+}
+
 const instanceRecord = async (instanceId: string) => (await firestore().doc(`instances/${instanceId}`).get()).data() ?? {}
 
 // the page's visibility as the app reads it, then the event; a hide's length is set on the record
@@ -1776,6 +1799,7 @@ test('wake nudge: accepted trade during a 31-minute check — failed replacement
   try {
     await loadReturning(page)
     await instanceRecorded(page)
+    await waitForStartupSettled(page)
     const before = await page.evaluate(() => window._init_time)
     await cut1.arm()
     cut1.failNew()
@@ -1812,6 +1836,7 @@ test('wake nudge: accepted trade during a 31-minute check — failed replacement
   try {
     await loadReturning(page)
     await instanceRecorded(page)
+    await waitForStartupSettled(page)
     const before = await page.evaluate(() => window._init_time)
     await cut2.arm()
     cut2.stallNew()
@@ -2288,6 +2313,7 @@ test('wake nudge: in the phone app with the released default, a silent cut holds
   try {
     await loadReturning(page)
     await instanceRecorded(page)
+    await waitForStartupSettled(page)
     const before = await page.evaluate(() => window._init_time)
     await cut.arm()
     cut.release()
@@ -2330,6 +2356,7 @@ test('wake nudge: in the phone app with the released default, an unavailable rej
   })
   await loadReturning(page)
   await instanceRecorded(page)
+  await waitForStartupSettled(page)
   const before = await page.evaluate(() => window._init_time)
   await page.evaluate(() => {
     ;(window as any).__e2e_online_dispatches = 0
