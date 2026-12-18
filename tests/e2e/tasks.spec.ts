@@ -8124,6 +8124,13 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     await expect(statusBar.locator('.dots')).toBeVisible({ timeout: 5_000 })
     await userSet(page, '')
     await expect.poll(boxNow, { timeout: 5_000 }).toBe('')
+    // Session items touched in 10a/10b (including unpinned #sb_snz_list) stay above hideIndex on
+    // empty box once local hidden-store echoes stop advancing sessionTime; collapse the session
+    // fold so only the folded #_pin/dot widget is mounted before pressing j
+    const sessionHide = page.locator('.column:not(.hidden) .toggle.hide').first()
+    if (await sessionHide.isVisible()) await sessionHide.click()
+    await expect.poll(visibleWidgets, { message: 'no visible todoer widgets on empty box while #_pin/dot is folded', timeout: 5_000 }).toBe(0)
+    expect(await foldedWidgets(), 'folded #_pin/dot widget remains mounted').toBe(1)
     await unfocus()
     await page.keyboard.press('j')
     await page.evaluate(() => (window as any)._update_dom?.())
