@@ -220,7 +220,7 @@ export const tagRegexExclusions = [
   '\\$?\\$`[^\\n]+?`\\$\\$?', // math
   '<script.*?>.*?</script>', // scripts
   '<style>.*?</style>', // styles
-  '</?\\w(?:"[^"]*"|[^>"])*?>', // html tags
+  '</?[A-Za-z](?:"[^"]*"|[^>"])*?>', // html tags
   '<!--.*?-->', // html comment tags
   '<<[^\\n]*?>>', // macros
   '@{[^\\n]*?}@', // eval macros
@@ -233,7 +233,7 @@ export const tagRegexExclusionsEscaped = [
   '\\$?\\$`[^\\n]+?`\\$\\$?', // math
   '&lt;script.*?&gt;.*?&lt;/script&gt;', // scripts
   '&lt;style.*?&gt;.*?&lt;/style&gt;', // styles
-  '&lt;/?\\w(?:&quot;(?:(?!&quot;).)*&quot;|(?!&gt;|&quot;).)*?&gt;', // html tags (escaped)
+  '&lt;/?[A-Za-z](?:&quot;(?:(?!&quot;).)*&quot;|(?!&gt;|&quot;).)*?&gt;', // html tags (escaped)
   '&lt;!--.*?--&gt;', // html comment tags
   '&lt;&lt;[^\\n]*?&gt;&gt;', // macros
   '@{[^\\n]*?}@', // eval macros
