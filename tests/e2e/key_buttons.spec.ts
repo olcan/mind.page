@@ -4691,4 +4691,314 @@ test.describe('wide touch single-row bar', () => {
       await resizeCheck(910, 420)
     }
   })
+
+  // Row 8: 669x951 upright touch sweep across focus/viewport/event orders with real #key_buttons, #talker, and #vault sparkle
+  test('wide touch (8): at 669x951 touch, on-screen keyboard hides fallback voice launcher, folded panel, and sparkle across focus/viewport orders', async ({ browser }) => {
+    let phone669Ctx: BrowserContext | null = null
+    const extraInstalled: string[] = []
+    try {
+      for (const item of ['status', 'vault'] as const) {
+        if (!(await setupPage.evaluate(t => !!window._item(`#${t}`, true), item))) {
+          expect(await install(setupPage, item), `/_install ${item}`).toBeNull()
+          await waitWritesSettled(setupPage, `#${item}`)
+          extraInstalled.push(item)
+        }
+      }
+      await expect.poll(() => setupPage.evaluate(() => window.__items.every(i => i.savedId && !i.saving)), { timeout: 60_000 }).toBe(true)
+
+      phone669Ctx = await browser.newContext({ ...PHONE, viewport: { width: 669, height: 951 } })
+      const p669 = await phone669Ctx.newPage()
+      const p669Errors: string[] = []
+      p669.on('pageerror', err => void p669Errors.push(err.message))
+      await loadAdmin(p669)
+      await expect.poll(() => p669.evaluate(() => (window as any)._key_buttons?.disposed === false), { timeout: 15_000 }).toBe(true)
+      await expect.poll(() => p669.evaluate(() => (window as any)._talker?.disposed === false), { timeout: 15_000 }).toBe(true)
+      await expect.poll(() => p669.evaluate(() => (window as any)._vault_sparkle?.disposed === false), { timeout: 15_000 }).toBe(true)
+
+      // Seed fresh watcher state so the real #vault sparkle renders at 669x951, and reconcile #key_buttons
+      // after #talker (same DOM order as after /_update key_buttons or a talker-first welcome)
+      await p669.evaluate(() => {
+        const st = window._item('#status', true) as any
+        const vt = window._item('#vault', true) as any
+        st._global_store._status = { hosts: { 'e2e-host': { publisher: 'bridge', updated: Date.now() } } }
+        vt._global_store._bridge = {
+          host: 'e2e-host',
+          watcher: { name: 'claude-fable-5-2-max', took: '2026-12-18T00:00:00.000Z', state: 'watching', follows: [] },
+        }
+        ;(window as any)._vault_sparkle.show()
+        ;(window as any)._key_buttons.dispose()
+        ;(window._item('#key_buttons', true) as any).eval('key_buttons_reconcile()')
+      })
+
+      await expect(p669.locator('.vault-sparkle'), 'real sparkle visible at 669x951 before keyboard').toBeVisible()
+      await expect(p669.locator(PILL), 'toolbar voice pill visible at 669x951 before keyboard').toBeVisible()
+      await expect(p669.locator('.talker-launcher'), 'fallback voice launcher hidden while pill is drawn').toBeHidden()
+
+      // 1. Real layout-viewport follows-keyboard resize (669x951 -> 669x615) BEFORE any viewport overrides:
+      // real CSS `position: fixed; bottom: 6px` moves with the shortened viewport so an unhidden sparkle
+      // paints directly on top of the tick mark (`z: 90 > 88`), while fallback launcher renders at `bottom: 88px`
+      const preViolations: string[] = []
+      await p669.setViewportSize({ width: 669, height: 951 - KEYBOARD_PX })
+      await p669.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus())
+      await expect(p669.locator(ABOVE), 'keyboard row shown on real 669x615 follows resize').toBeVisible()
+      const realFollows = await p669.evaluate(() => {
+        const keysEl = document.querySelector('[data-key-buttons="keyboard"]') as HTMLElement
+        const doneEl = keysEl.querySelector('button[data-key="done"]') as HTMLElement
+        const launcherEl = document.querySelector('.talker-launcher') as HTMLElement
+        const sparkleEl = document.querySelector('.vault-sparkle') as HTMLElement
+        const doneR = doneEl.getBoundingClientRect()
+        const stack = document.elementsFromPoint(doneR.left + doneR.width / 2, doneR.top + doneR.height / 2)
+        const doneIdx = stack.findIndex(n => n === doneEl || doneEl.contains(n))
+        const sparkleIdx = stack.findIndex(n => n === sparkleEl || sparkleEl.contains(n))
+        const launcherR = launcherEl.hidden ? null : launcherEl.getBoundingClientRect()
+        const sparkleR = sparkleEl.hidden ? null : sparkleEl.getBoundingClientRect()
+        return {
+          keysHidden: keysEl.hidden,
+          launcherHidden: launcherEl.hidden,
+          sparkleHidden: sparkleEl.hidden,
+          doneBox: [Math.round(doneR.left), Math.round(doneR.top), Math.round(doneR.right), Math.round(doneR.bottom)],
+          launcherBox: launcherR ? [Math.round(launcherR.left), Math.round(launcherR.top), Math.round(launcherR.right), Math.round(launcherR.bottom)] : null,
+          sparkleBox: sparkleR ? [Math.round(sparkleR.left), Math.round(sparkleR.top), Math.round(sparkleR.right), Math.round(sparkleR.bottom)] : null,
+          doneTopmost: doneIdx === 0,
+          sparkleAboveDone: sparkleIdx >= 0 && (doneIdx < 0 || sparkleIdx < doneIdx),
+        }
+      })
+      if (!realFollows.launcherHidden) preViolations.push(`realFollows615: launcher visible at ${JSON.stringify(realFollows.launcherBox)}`)
+      if (!realFollows.sparkleHidden) {
+        preViolations.push(
+          `realFollows615: sparkle visible at ${JSON.stringify(realFollows.sparkleBox)} over done ${JSON.stringify(realFollows.doneBox)} sparkleAboveDone=${realFollows.sparkleAboveDone}`
+        )
+      }
+      if (realFollows.keysHidden || !realFollows.doneTopmost) {
+        preViolations.push(`realFollows615: done not topmost (keysHidden=${realFollows.keysHidden}, doneTopmost=${realFollows.doneTopmost})`)
+      }
+      await p669.setViewportSize({ width: 669, height: 951 })
+      await blur(p669)
+      await p669.waitForTimeout(200)
+
+      // 2. Open WIDE_B item editor so the generated sweep exercises both MindBox and an item editor
+      await name(p669, WIDE_B)
+      await p669.keyboard.press('Enter')
+      const itemId = await p669.evaluate(label => window._item(label, true)!.id, WIDE_B)
+      await expect(p669.locator(`#textarea-${itemId}`), 'item editor open for sweep').toBeFocused()
+      await blur(p669)
+      await p669.waitForTimeout(200)
+
+      type SweepCase = {
+        target: 'mindbox' | 'editor'
+        mode: 'up_off0' | 'up_off250' | 'follows_off0' | 'follows_off38' | 'scale105_off366'
+        order:
+          | 'focus_then_vvResize'
+          | 'vvResize_then_focus'
+          | 'shrink_then_focus_noVVResize'
+          | 'focus_then_shrink_vvScroll'
+          | 'focus_then_shrink_winResize'
+          | 'up_then_follows_winResize_vaultShow'
+          | 'switch_editor_within_150ms'
+        folded: boolean
+      }
+      const cases: SweepCase[] = []
+      const targets: SweepCase['target'][] = ['mindbox', 'editor']
+      const modes: SweepCase['mode'][] = ['up_off0', 'up_off250', 'follows_off0', 'follows_off38', 'scale105_off366']
+      const orders: SweepCase['order'][] = [
+        'focus_then_vvResize',
+        'vvResize_then_focus',
+        'shrink_then_focus_noVVResize',
+        'focus_then_shrink_vvScroll',
+        'focus_then_shrink_winResize',
+        'up_then_follows_winResize_vaultShow',
+        'switch_editor_within_150ms',
+      ]
+      for (const target of targets) {
+        for (const mode of modes) {
+          for (const order of orders) {
+            cases.push({ target, mode, order, folded: false })
+          }
+        }
+      }
+      for (const mode of ['up_off250', 'follows_off0'] as const) {
+        cases.push({ target: 'mindbox', mode, order: 'focus_then_vvResize', folded: true })
+      }
+
+      const sweep = await p669.evaluate(
+        async ({ cases, itemId, kbdPx }) => {
+          const view = window.visualViewport!
+          const origInner = Object.getOwnPropertyDescriptor(window, 'innerHeight')!
+          const origTall = window.innerHeight
+          const origW = view.width
+          const setVp = (innerH: number, vvH: number, offTop: number, scale: number) => {
+            Object.defineProperty(window, 'innerHeight', { configurable: true, get: () => innerH })
+            Object.defineProperty(view, 'width', { configurable: true, get: () => origW / scale })
+            Object.defineProperty(view, 'height', { configurable: true, get: () => vvH })
+            Object.defineProperty(view, 'offsetTop', { configurable: true, get: () => offTop })
+            Object.defineProperty(view, 'scale', { configurable: true, get: () => scale })
+          }
+          const resetVp = () => {
+            Object.defineProperty(window, 'innerHeight', origInner)
+            delete (view as any).width
+            delete (view as any).height
+            delete (view as any).offsetTop
+            delete (view as any).scale
+            view.dispatchEvent(new Event('resize'))
+            window.dispatchEvent(new Event('resize'))
+          }
+          const modeSpec = (m: SweepCase['mode']) => {
+            if (m === 'up_off0') return { innerH: origTall, vvH: origTall - kbdPx, offTop: 0, scale: 1 }
+            if (m === 'up_off250') return { innerH: origTall, vvH: origTall - kbdPx, offTop: 250, scale: 1 }
+            if (m === 'follows_off0') return { innerH: origTall - kbdPx, vvH: origTall - kbdPx, offTop: 0, scale: 1 }
+            if (m === 'follows_off38') return { innerH: origTall - kbdPx, vvH: origTall - kbdPx, offTop: 38, scale: 1 }
+            return { innerH: origTall, vvH: 585, offTop: 366, scale: 1.05 }
+          }
+          const wait = (ms: number) => new Promise(r => setTimeout(r, ms))
+          const overlaps = (a: DOMRect, b: DOMRect) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+          const mindbox = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+          const editor = document.getElementById(`textarea-${itemId}`) as HTMLTextAreaElement
+
+          const violations: string[] = []
+          let checked = 0
+          let foldedSupported = false
+          try {
+            for (const c of cases) {
+              ;(document.activeElement as HTMLElement | null)?.blur?.()
+              resetVp()
+              await wait(170)
+
+              let wasFolded = false
+              if (c.folded) {
+                const t = (window as any)._talker
+                const pillReg = (window as any)._key_buttons_pill
+                if (!t.state.open) pillReg.press()
+                if (!t.folded) pillReg.press()
+                wasFolded = !!t.folded
+                if (wasFolded) foldedSupported = true
+                else continue
+              }
+
+              const el1 = c.target === 'mindbox' ? mindbox : editor
+              const el2 = c.target === 'mindbox' ? editor : mindbox
+              const sp = modeSpec(c.mode)
+
+              if (c.order === 'focus_then_vvResize') {
+                el1.focus()
+                setVp(sp.innerH, sp.vvH, sp.offTop, sp.scale)
+                view.dispatchEvent(new Event('resize'))
+              } else if (c.order === 'vvResize_then_focus') {
+                setVp(sp.innerH, sp.vvH, sp.offTop, sp.scale)
+                view.dispatchEvent(new Event('resize'))
+                el1.focus()
+              } else if (c.order === 'shrink_then_focus_noVVResize') {
+                setVp(sp.innerH, sp.vvH, sp.offTop, sp.scale)
+                el1.focus()
+              } else if (c.order === 'focus_then_shrink_vvScroll') {
+                el1.focus()
+                setVp(sp.innerH, sp.vvH, sp.offTop, sp.scale)
+                view.dispatchEvent(new Event('scroll'))
+              } else if (c.order === 'focus_then_shrink_winResize') {
+                el1.focus()
+                setVp(sp.innerH, sp.vvH, sp.offTop, sp.scale)
+                window.dispatchEvent(new Event('resize'))
+              } else if (c.order === 'up_then_follows_winResize_vaultShow') {
+                el1.focus()
+                setVp(origTall, sp.vvH, sp.offTop, sp.scale)
+                view.dispatchEvent(new Event('resize'))
+                setVp(sp.vvH, sp.vvH, sp.offTop, sp.scale)
+                window.dispatchEvent(new Event('resize'))
+                ;(window as any)._vault_sparkle.show()
+              } else if (c.order === 'switch_editor_within_150ms') {
+                el1.focus()
+                setVp(sp.innerH, sp.vvH, sp.offTop, sp.scale)
+                view.dispatchEvent(new Event('resize'))
+                el1.blur()
+                await wait(50)
+                el2.focus()
+              }
+
+              checked++
+              const keysEl = document.querySelector('[data-key-buttons="keyboard"]') as HTMLElement
+              const doneEl = keysEl.querySelector('button[data-key="done"]') as HTMLElement
+              const pillEl = document.querySelector('[data-key-buttons="pill"]') as HTMLElement
+              const launcherEl = document.querySelector('.talker-launcher') as HTMLElement
+              const panelEl = document.querySelector('.talker-panel') as HTMLElement
+              const sparkleEl = document.querySelector('.vault-sparkle') as HTMLElement
+
+              const tag = `${c.target}/${c.mode}/${c.order}${wasFolded ? '/folded' : ''}`
+              if (keysEl.hidden) {
+                violations.push(`${tag}: keyboard row hidden`)
+                continue
+              }
+              const doneR = doneEl.getBoundingClientRect()
+              if (!pillEl.hidden) violations.push(`${tag}: toolbar pill visible with tick`)
+              if (!launcherEl.hidden) {
+                const lR = launcherEl.getBoundingClientRect()
+                const stack = document.elementsFromPoint(doneR.left + doneR.width / 2, doneR.top + doneR.height / 2)
+                const doneIdx = stack.findIndex(n => n === doneEl || doneEl.contains(n))
+                const lIdx = stack.findIndex(n => n === launcherEl || launcherEl.contains(n))
+                const behind = overlaps(lR, doneR) && doneIdx >= 0 && lIdx > doneIdx
+                violations.push(
+                  `${tag}: launcher visible (box=${Math.round(lR.left)},${Math.round(lR.top)}..${Math.round(lR.right)},${Math.round(lR.bottom)} done=${Math.round(doneR.left)},${Math.round(doneR.top)}..${Math.round(doneR.right)},${Math.round(doneR.bottom)} overlaps=${overlaps(lR, doneR)} behindTick=${behind})`
+                )
+              }
+              if (wasFolded && (!panelEl.hidden || !(window as any)._talker.folded)) {
+                violations.push(`${tag}: folded voice panel unfolded (hidden=${panelEl.hidden}, folded=${(window as any)._talker.folded})`)
+              }
+              if (!sparkleEl.hidden) {
+                const sR = sparkleEl.getBoundingClientRect()
+                const stack = document.elementsFromPoint(doneR.left + doneR.width / 2, doneR.top + doneR.height / 2)
+                const doneIdx = stack.findIndex(n => n === doneEl || doneEl.contains(n))
+                const sIdx = stack.findIndex(n => n === sparkleEl || sparkleEl.contains(n))
+                const aboveZ = overlaps(sR, doneR) && sIdx >= 0 && (doneIdx < 0 || sIdx < doneIdx)
+                const aboveY = sR.top < doneR.top
+                violations.push(
+                  `${tag}: sparkle visible (box=${Math.round(sR.left)},${Math.round(sR.top)}..${Math.round(sR.right)},${Math.round(sR.bottom)} done=${Math.round(doneR.left)},${Math.round(doneR.top)}..${Math.round(doneR.right)},${Math.round(doneR.bottom)} aboveZ=${aboveZ} aboveY=${aboveY})`
+                )
+              }
+
+              if (wasFolded) {
+                ;(document.activeElement as HTMLElement | null)?.blur?.()
+                resetVp()
+                await wait(170)
+                const t = (window as any)._talker
+                if (!t.folded) violations.push(`${tag}: folded flag lost after keyboard closed`)
+                if (t.state.open) {
+                  ;(window as any)._key_buttons_pill.press()
+                  ;(document.querySelector('.talker-close') as HTMLButtonElement | null)?.click()
+                }
+              }
+            }
+          } finally {
+            ;(document.activeElement as HTMLElement | null)?.blur?.()
+            resetVp()
+          }
+          return { checked, foldedSupported, violations }
+        },
+        { cases, itemId, kbdPx: KEYBOARD_PX }
+      )
+
+      await p669.waitForTimeout(200)
+      const allViolations = [...preViolations, ...sweep.violations]
+      expect(sweep.checked, 'every generated case ran').toBeGreaterThanOrEqual(72)
+      expect(sweep.foldedSupported, 'folded voice panel sweep cases ran').toBe(true)
+      expect(allViolations, `no voice launcher, unfolded panel, or sparkle visible with keyboard row (${allViolations.length} violations)`).toEqual([])
+
+      await expect(p669.locator(ABOVE), 'keyboard row hidden after sweep').toBeHidden()
+      await expect(p669.locator(PILL), 'toolbar voice pill restored after keyboard closes').toBeVisible()
+      await expect(p669.locator('.vault-sparkle'), 'sparkle restored after keyboard closes').toBeVisible()
+      await expect(p669.locator('.talker-launcher'), 'fallback voice launcher stays hidden after keyboard closes').toBeHidden()
+      expect(p669Errors, 'no page errors in 669x951 sweep').toEqual([])
+    } finally {
+      await phone669Ctx?.close().catch(() => {})
+      if (extraInstalled.length > 0 && setupPage && !setupPage.isClosed()) {
+        await setupPage
+          .evaluate(names => {
+            if (names.includes('vault')) (window as any)._vault_sparkle?.dispose?.()
+            for (const name of names) window._item(`#${name}`, true)?.delete(false)
+          }, extraInstalled)
+          .catch(() => {})
+        await expect.poll(() => setupPage.evaluate(() => window.__items.every(i => !i.saving)), { timeout: 30_000 }).toBe(true).catch(() => {})
+      }
+      await closePanelIfOpen().catch(() => {})
+      await clearBox().catch(() => {})
+      await resizeCheck(910, 420).catch(() => {})
+    }
+  })
 })
