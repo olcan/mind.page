@@ -348,6 +348,12 @@ test('#keys moves fake credentials between two separate browser contexts through
   const enterCommand = async (p: Page, cmd: string) => {
     await p.bringToFront()
     await p.evaluate(() => (window as any)._mindbox_return)
+    // when a command returns nothing or a text, the route clears or sets the box and then blurs or focuses it in
+    // a timer of zero delay (the handling of a command's return), and the box's textarea is visible only while it
+    // is focused. `_mindbox_return` resolves after that timer was set, so a timer set here runs after it (equal
+    // delays fire in the order they were set). without this wait, `isVisible()` below could be true a moment
+    // before the blur, and the click then waited for a visible textarea until the test's own limit
+    await p.evaluate(() => new Promise(resolve => setTimeout(resolve)))
     const mb = mindbox(p)
     await expect(mb).toHaveValue('', { timeout: 15_000 })
     await expect
