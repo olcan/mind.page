@@ -1117,7 +1117,7 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
   expect(hostileCheck.tagsRaw).not.toContain('#eviltag')
   expect(hostileCheck.tagsRaw).not.toContain('#todo')
 
-  await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await panel.getByRole('button', { name: 'Stop waiting', exact: true }).click()
   await expect(phase).toHaveText('Voice')
   await expect(phase).toBeVisible()
 
@@ -1190,7 +1190,7 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
       childText: expect.stringContaining('[voice] Tell me about this'),
     })
   await waitAllSaved(page)
-  await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await panel.getByRole('button', { name: 'Stop waiting', exact: true }).click()
   await expect(phase).toHaveText('Voice')
   await panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true }).click()
   await expect(panel).toBeHidden()
@@ -1502,7 +1502,7 @@ test('earbuds dispatches media commands to start and send a voice message withou
 
     await expect(panel.locator('.talker-taps')).toHaveCount(0)
 
-    await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await panel.getByRole('button', { name: 'Stop waiting', exact: true }).click()
     await expect(phase).toHaveText('Voice')
 
     // Turning Earbuds off releases the silent element and clears all Media Session handlers.
@@ -1631,7 +1631,7 @@ test('voice pill in lower toolbar at 420x912 docks full-width glass sheet and fa
     const panel = page.locator('.talker-panel')
     const phase = panel.locator('.talker-phase')
     const transcript = panel.locator('.talker-transcript')
-    const closeSvg = panel.locator('.talker-close > svg')
+    const closeSvg = panel.locator('.talker-close svg')
     const earbudsBtn = panel.getByRole('button', { name: 'Earbuds', exact: true })
     const guests = page.locator('[data-key-buttons="guests"]')
 
@@ -1834,18 +1834,26 @@ test('voice pill in lower toolbar at 420x912 docks full-width glass sheet and fa
       )
       .toBeLessThanOrEqual(1)
 
-    // 5. Second tap on pill closes panel by same path as Close and unlights pill
+    // 5. Second tap on pill folds panel without closing the session and unlights pill
     await page.touchscreen.tap(closedGeom.pill.left + closedGeom.pill.width / 2, closedGeom.pill.top + closedGeom.pill.height / 2)
     await expect(panel).toBeHidden()
     await expect(pill).toHaveAttribute('aria-pressed', 'false')
     await expect(launcher).toBeHidden()
+    expect(
+      await page.evaluate(() => {
+        const t = (window as unknown as { _talker?: { state?: { open?: boolean }; folded?: boolean } })._talker
+        return { open: !!t?.state?.open, folded: !!t?.folded }
+      })
+    ).toEqual({ open: true, folded: true })
 
-    // 6. 390x844 closed: pill becomes a 32x32 round button between reload (42) and bar (84) without overlap
+    // 6. 390x844 folded idle: pill stays unlit as a 32x32 round button between reload (42) and bar (84) without overlap
     await page.setViewportSize({ width: 390, height: 844 })
     await expect
       .poll(() => page.evaluate(() => Math.round(document.querySelector('[data-key-buttons="pill"]')!.getBoundingClientRect().width)))
       .toBe(32)
     await expect(pill).toBeVisible()
+    await expect(pill).toHaveAttribute('aria-pressed', 'false')
+    await expect(panel).toBeHidden()
     const geom390 = await page.evaluate(() => {
       const r = (sel: string) => {
         const b = document.querySelector(sel)!.getBoundingClientRect()
@@ -1862,14 +1870,12 @@ test('voice pill in lower toolbar at 420x912 docks full-width glass sheet and fa
     expect(geom390.pill.right).toBeLessThan(geom390.bar.left)
     if (PILL_SHOTS_DIR) await page.screenshot({ path: resolve(PILL_SHOTS_DIR, 'vt1_390_closed.png') })
 
-    // 7. Without key_buttons (disposed): talker restores its own round launcher and floating card in toolbar glass
+    // 7. Without key_buttons (disposed while folded): talker reveals the floating card immediately; Close returns to its round launcher
     await page.setViewportSize({ width: 420, height: 912 })
     await page.evaluate(() => {
       ;(window as unknown as { _key_buttons?: { dispose?: () => void } })._key_buttons?.dispose?.()
     })
     await expect(pill).toHaveCount(0)
-    await expect(launcher).toBeVisible()
-    await launcher.click()
     await expect(panel).toBeVisible()
     const floating = await page.evaluate(() => {
       const p = document.querySelector('.talker-panel') as HTMLElement
@@ -1881,6 +1887,11 @@ test('voice pill in lower toolbar at 420x912 docks full-width glass sheet and fa
       }
     })
     expect(floating).toEqual({ docked: false, width: 396, bg: 'rgba(17, 17, 17, 0.65)' })
+    await panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true }).click()
+    await expect(panel).toBeHidden()
+    await expect(launcher).toBeVisible()
+    await launcher.click()
+    await expect(panel).toBeVisible()
     expect(pageErrors).toEqual([])
   } finally {
     await ctx.close()
@@ -2803,17 +2814,23 @@ test('unified single sheet of glass at 420x912 spans open docked panel and 1- or
       }
     }
 
-    // 4. Close panel and clean up injected DOM + guests -> sheet disappears, bar regains its own glass
+    // 4. Fold panel via pill and clean up injected DOM + guests -> sheet disappears, bar regains its own glass
     await page.touchscreen.tap(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2)
     await expect(panel).toBeHidden()
     await expect(sheet).toHaveCount(0)
+    expect(
+      await page.evaluate(() => {
+        const t = (window as unknown as { _talker?: { state?: { open?: boolean }; folded?: boolean } })._talker
+        return { open: !!t?.state?.open, folded: !!t?.folded }
+      })
+    ).toEqual({ open: true, folded: true })
     const afterClosePaneBf = await page.evaluate(() => {
       const s = getComputedStyle(document.querySelector('.key-buttons-bg-pane') as HTMLElement)
       return s.backdropFilter && s.backdropFilter !== 'none'
         ? s.backdropFilter
         : (s as unknown as { webkitBackdropFilter?: string }).webkitBackdropFilter || 'none'
     })
-    expect.soft(afterClosePaneBf, 'bar regains blur(4px) once panel closes').toBe('blur(4px)')
+    expect.soft(afterClosePaneBf, 'bar regains blur(4px) once panel folds').toBe('blur(4px)')
 
     await page.evaluate(() => {
       document.querySelector('[data-og1-stripes="1"]')?.remove()
@@ -3041,7 +3058,7 @@ test('Tell at 420x912 touch quotes hostile selection safely without running macr
     })
 
     // 2. Without a selection: Tell produces byte-for-byte today's unquoted text
-    await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await panel.getByRole('button', { name: 'Stop waiting', exact: true }).click()
     await expect(phase).toHaveText('Voice')
     await panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true }).click()
     await expect(panel).toBeHidden()
@@ -3072,7 +3089,7 @@ test('Tell at 420x912 touch quotes hostile selection safely without running macr
     expect(await page.evaluate(() => (window as unknown as { __talkerE2E: TalkerHarness }).__talkerE2E.micCalls)).toBe(0)
 
     // 3. Optional 420x912 picture of the panel showing a quote as text before words
-    await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await panel.getByRole('button', { name: 'Stop waiting', exact: true }).click()
     await expect(phase).toHaveText('Voice')
     await panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true }).click()
     await expect(panel).toBeHidden()
@@ -3721,7 +3738,7 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
     await panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true }).click()
     await expect(panel).toBeHidden()
 
-    // 3. Wide desktop viewport: list's own `v` key starts and stops reading with the in-page provider
+    // 3. Wide viewport (1280x800 touch with toolbar -> wide row): list's own `v` key starts and stops reading
     useShortTts = false
     await page.setViewportSize({ width: 1280, height: 800 })
     await page.evaluate(() => {
@@ -3729,15 +3746,16 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
     })
     await page.keyboard.press('v')
     await expect(panel).toBeVisible()
+    await expect(panel).toHaveClass(/\bwide\b/)
     await expect(phase).toHaveText('Reading')
-    await expect(statusEl).toHaveText('Lit: "Deployment finished cleanly"')
+    await expect(statusEl.locator('.talker-l2-body')).toHaveText('Lit: "Deployment finished cleanly"')
     await expect
       .poll(() => page.evaluate(() => Boolean((window as unknown as { _todoer_voice?: unknown })._todoer_voice)))
       .toBe(true)
 
     await page.keyboard.press('v')
-    await expect(phase).toHaveText('Voice')
-    await expect(statusEl).toHaveText('Stopped.')
+    await expect(phase).toBeHidden()
+    await expect(statusEl.locator('.talker-l2-body')).toHaveText('Stopped.')
     await expect
       .poll(() => page.evaluate(() => Boolean((window as unknown as { _todoer_voice?: unknown })._todoer_voice)))
       .toBe(false)
@@ -4059,6 +4077,10 @@ test.describe('voice reading UI (hint, scroll, pulse)', () => {
             const wr = range.getBoundingClientRect()
             return { left: wr.left, right: wr.right, top: wr.top, bottom: wr.bottom, width: wr.width, height: wr.height }
           }
+          const l2Body = el.querySelector('.talker-l2-body') as HTMLElement | null
+          const l2Text = el.querySelector('.talker-l2-text') as HTMLElement | null
+          const l2BodyCs = l2Body ? getComputedStyle(l2Body) : null
+          const l2TextCs = l2Text ? getComputedStyle(l2Text) : null
           return {
             left: r.left,
             right: r.right,
@@ -4071,6 +4093,12 @@ test.describe('voice reading UI (hint, scroll, pulse)', () => {
             whiteSpace: cs.whiteSpace,
             textOverflow: cs.textOverflow,
             overflow: cs.overflow,
+            wide: !!l2Body,
+            l2Height: (l2Body ?? el).getBoundingClientRect().height,
+            l2WhiteSpace: l2TextCs ? l2TextCs.whiteSpace : cs.whiteSpace,
+            l2Overflow: l2BodyCs ? l2BodyCs.overflow : cs.overflow,
+            l2Overflows: !!(l2Body && l2Text && l2Text.scrollWidth > l2Body.clientWidth + 1),
+            l2FadeRight: !!l2Body?.classList.contains('fade-right'),
             actionsTop: actions ? actions.getBoundingClientRect().top : null,
             firstWord: measureText('Lit:'),
             wordRect: targetWord ? measureText(targetWord) : null,
@@ -4148,17 +4176,20 @@ test.describe('voice reading UI (hint, scroll, pulse)', () => {
         await page.screenshot({ path: HINT_LONG_SHOT_PATH })
       }
 
-      // Wide page (1280x800): hint stays strictly one line with ellipsis rule
+      // Wide page (1280x800 touch with toolbar -> wide row): hint stays strictly one line and fades only on overflow
       await page.setViewportSize({ width: 1280, height: 800 })
+      await expect(panel).toHaveClass(/\bwide\b/)
       const wideBox = await readStatusBox('zone."')
       expect(wideBox).not.toBeNull()
-      expect(wideBox!.whiteSpace).toBe('nowrap')
-      expect(wideBox!.textOverflow).toBe('ellipsis')
-      expect(wideBox!.overflow).toBe('hidden')
-      expect(wideBox!.height, 'wide page keeps hint strictly one line tall').toBeLessThanOrEqual(
+      expect(wideBox!.wide).toBe(true)
+      expect(wideBox!.l2WhiteSpace).toBe('nowrap')
+      expect(wideBox!.l2Overflow).toBe('hidden')
+      expect(wideBox!.l2FadeRight, 'wide hint fades only where it overflows').toBe(wideBox!.l2Overflows)
+      expect(wideBox!.l2Height, 'wide page keeps hint strictly one line tall').toBeLessThanOrEqual(
         Math.ceil(wideBox!.lineHeight * 1.4)
       )
       await page.setViewportSize({ width: 420, height: 912 })
+      await expect(panel).not.toHaveClass(/\bwide\b/)
 
       // Pocket cover while paused shows 'Paused.' (no hint); resume -> Pocket cover while playing shows 'Playing.' (no hint)
       await tapElement(page, pocketBtn)
@@ -6519,7 +6550,7 @@ test('open idle voice panel follows selected todo in list, cancels mid-press ret
       })
       .toBe('#map/diagram/0 #_chat/vault #_autodep\n<<user>> [voice] Tell me about this')
     await waitAllSaved(page)
-    await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await panel.getByRole('button', { name: 'Stop waiting', exact: true }).click()
     await expect(phase).toHaveText('Voice')
     await panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true }).click()
     await expect(panel).toBeHidden()
@@ -6604,7 +6635,7 @@ test('open idle voice panel follows selected todo in list, cancels mid-press ret
       }),
       'B1: /0 stays absent and kept note stays plain with no dependencies after Talker Tell',
     ).toEqual({ zeroAbsent: true, keptDeps: [] })
-    await panel.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await panel.getByRole('button', { name: 'Stop waiting', exact: true }).click()
     await expect(phase).toHaveText('Voice')
     await panel.locator('.talker-head').getByRole('button', { name: 'Close', exact: true }).click()
     await expect(panel).toBeHidden()
