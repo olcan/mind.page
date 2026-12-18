@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { mkdirSync, writeFileSync } from 'fs'
 import { resolve } from 'path'
-import { loadAnonymous } from './helpers.js'
+import { firestore, loadAnonymous, secretFor, signInRecovering, type TestUser } from './helpers.js'
 
 // pictures of the top-edge states, written only where TOP_EDGE_SHOTS names a directory for them
 const SHOTS = process.env.TOP_EDGE_SHOTS
@@ -442,4 +442,158 @@ test('/_zoom keeps the header at the window top at rest, after scroll-to-top act
     .poll(async () => Math.abs((await checkTop(desk)).headerRectTop), { message: 'desktop zoom 0.85: Ctrl+Alt+Up lands header at top' })
     .toBeLessThanOrEqual(2)
   await deskCtx.close()
+
+  // Sitting 2 checks: short zoomed page clears loading overlay (unzoomed untouched), multi-column
+  // wrap scales screenHeight into zoomed coordinates, and /_zoom parses percentages & refuses junk
+  const shortUser: TestUser = { uid: 'top_edge_zoom_short_e2e', displayName: 'Zoom Short', email: 'zoomshort@e2e.test' }
+  const wrapUser: TestUser = { uid: 'top_edge_zoom_wrap_e2e', displayName: 'Zoom Wrap', email: 'zoomwrap@e2e.test' }
+  const db = firestore()
+  const seededIds: string[] = []
+  const runZoomCmd = async (page: Page, cmd: string) => {
+    await page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
+    await page.locator('#textarea-mindbox').fill(cmd)
+    await page.locator('#textarea-mindbox').press('Shift+Enter')
+  }
+  try {
+    const now = Date.now()
+    await db.collection('items').doc('top-edge-zc2-dot').set({
+      user: shortUser.uid,
+      text: '#_pin/dot #sentinel hidden',
+      time: now,
+    })
+    seededIds.push('top-edge-zc2-dot')
+    for (let i = 0; i < 12; i++) {
+      const id = `top-edge-zc2-w${i}`
+      const h = i == 0 ? 160 : 100
+      await db.collection('items').doc(id).set({
+        user: wrapUser.uid,
+        text: `#_pin #zc2_w${String(i).padStart(2, '0')}\n<div style="height:${h}px">row ${i}</div>`,
+        time: now - i * 1000,
+      })
+      seededIds.push(id)
+    }
+
+    // 1. Short page (0 visible items, 0 toggles via #_pin/dot): unzoomed keeps default 612px bottom
+    // padding, and zoom 0.85 on desktop (2 columns, border-box) reaches header & clears loading
+    const shortSecret = secretFor(shortUser, 'testphrase')
+    const shortUnzoomCtx = await browser.newContext({ viewport: { width: 1280, height: 720 } })
+    await shortUnzoomCtx.addInitScript(sec => {
+      if (window === window.top && location.protocol.startsWith('http')) localStorage.setItem('mindpage_secret', sec)
+    }, shortSecret)
+    const shortUnzoom = await shortUnzoomCtx.newPage()
+    await signInRecovering(shortUnzoom, shortUser)
+    await expect(shortUnzoom.locator('#sapper > .loading')).not.toHaveClass(/visible/, { timeout: 5_000 })
+    const unzoomShort = await shortUnzoom.evaluate(() => {
+      const items = document.querySelector('.items') as HTMLElement
+      const header = document.querySelector('.header') as HTMLElement
+      const visibleItems = document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden)').length
+      return { stylePadBot: items.style.paddingBottom, visibleItems, headerRectTop: header.getBoundingClientRect().top }
+    })
+    expect(unzoomShort.visibleItems, 'unzoomed short page has 0 visible items').toBe(0)
+    expect(unzoomShort.stylePadBot, 'unzoomed short page keeps default bottom padding').toBe('612px')
+    expect(Math.abs(unzoomShort.headerRectTop), 'unzoomed short page rests at header').toBeLessThanOrEqual(2)
+    await shortUnzoomCtx.close()
+
+    const shortZoomCtx = await browser.newContext({ viewport: { width: 1280, height: 720 } })
+    await shortZoomCtx.addInitScript(sec => {
+      if (window === window.top && location.protocol.startsWith('http')) {
+        localStorage.setItem('mindpage_secret', sec)
+        localStorage.setItem('mindpage_zoom', '0.85')
+      }
+    }, shortSecret)
+    const shortZoom = await shortZoomCtx.newPage()
+    await signInRecovering(shortZoom, shortUser)
+    await expect(shortZoom.locator('#sapper > .loading'), 'zoom 0.85 short page clears loading overlay').not.toHaveClass(/visible/, {
+      timeout: 5_000,
+    })
+    const zoomShort = await shortZoom.evaluate(() => {
+      const body = document.body
+      const header = document.querySelector('.header') as HTMLElement
+      const hRect = header.getBoundingClientRect()
+      const bRect = body.getBoundingClientRect()
+      const visibleItems = document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden)').length
+      return {
+        zoom: getComputedStyle(document.querySelector('.items')!).zoom,
+        colCount: document.querySelectorAll('.column:not(.hidden)').length,
+        visibleItems,
+        maxScroll: body.scrollHeight - body.clientHeight,
+        expectedScrollTop: body.scrollTop + hRect.top - bRect.top,
+        headerRectTop: hRect.top,
+      }
+    })
+    expect(zoomShort.zoom).toBe('0.85')
+    expect(zoomShort.colCount, 'desktop 1280 at zoom 0.85 uses 2 columns').toBe(2)
+    expect(zoomShort.visibleItems, 'zoomed short page has 0 visible items').toBe(0)
+    expect(zoomShort.maxScroll, 'zoomed short page can scroll to header').toBeGreaterThanOrEqual(zoomShort.expectedScrollTop - 2)
+    expect(Math.abs(zoomShort.headerRectTop), 'zoomed short page rests at header').toBeLessThanOrEqual(2)
+    await shortZoomCtx.close()
+
+    // 2. Multi-column wrap scales screenHeight by zoomFactor (1800x720, 12 pinned items):
+    // col 1 starts at item w2 unzoomed, w3 at 0.85, w1 at 1.25
+    const wrapCtx = await browser.newContext({ viewport: { width: 1800, height: 720 } })
+    await wrapCtx.addInitScript(sec => {
+      if (window === window.top && location.protocol.startsWith('http')) localStorage.setItem('mindpage_secret', sec)
+    }, secretFor(wrapUser, 'testphrase'))
+    const wrapPage = await wrapCtx.newPage()
+    await signInRecovering(wrapPage, wrapUser)
+    await expect(wrapPage.locator('#sapper > .loading')).not.toHaveClass(/visible/, { timeout: 10_000 })
+    await expect.poll(() => wrapPage.evaluate(() => window.__rendered)).toBe(true)
+    const upgradeLater = wrapPage.getByText('Not Now', { exact: true })
+    if (await upgradeLater.isVisible().catch(() => false)) await upgradeLater.click()
+    const firstCol1Id = () =>
+      wrapPage.evaluate(() => document.querySelectorAll('.column:not(.hidden)')[1]?.querySelector('.super-container')?.id ?? null)
+    await expect.poll(firstCol1Id, { message: 'unzoomed col 1 starts at w2', timeout: 10_000 }).toBe('super-container-top-edge-zc2-w2')
+    await runZoomCmd(wrapPage, '/_zoom 0.85')
+    await expect.poll(async () => (await checkTop(wrapPage)).zoom).toBe('0.85')
+    await expect
+      .poll(firstCol1Id, { message: 'zoom 0.85 wraps later in local height (w3)', timeout: 10_000 })
+      .toBe('super-container-top-edge-zc2-w3')
+    await runZoomCmd(wrapPage, '/_zoom 1.25')
+    await expect.poll(async () => (await checkTop(wrapPage)).zoom).toBe('1.25')
+    await expect
+      .poll(firstCol1Id, { message: 'zoom 1.25 wraps earlier in local height (w1)', timeout: 10_000 })
+      .toBe('super-container-top-edge-zc2-w1')
+    await runZoomCmd(wrapPage, '/_zoom')
+    await expect.poll(async () => (await checkTop(wrapPage)).zoom).toBe('1')
+    await expect
+      .poll(firstCol1Id, { message: 'clearing zoom restores unzoomed wrap (w2)', timeout: 10_000 })
+      .toBe('super-container-top-edge-zc2-w2')
+    await wrapCtx.close()
+
+    // 3. Percentage zoom agrees with browser scale for column width, and invalid /_zoom arguments are refused
+    const argsCtx = await browser.newContext({ viewport: { width: 1600, height: 720 } })
+    const argsPage = await argsCtx.newPage()
+    await loadAnonymous(argsPage)
+    await runZoomCmd(argsPage, '/_zoom 85%')
+    await expect.poll(async () => (await checkTop(argsPage)).zoom, { message: '85% applied' }).toBe('0.85')
+    await expect
+      .poll(() => argsPage.evaluate(() => document.querySelectorAll('.column:not(.hidden)').length), {
+        message: '85% keeps 2 columns at 1600px (width / 0.85, not width / 85)',
+        timeout: 10_000,
+      })
+      .toBe(2)
+    await expect
+      .poll(async () => Math.abs((await checkTop(argsPage)).headerRectTop), { message: '85% keeps header at top' })
+      .toBeLessThanOrEqual(2)
+    for (const bad of ['0', '-1', 'abc', '2 3']) {
+      await runZoomCmd(argsPage, `/_zoom ${bad}`)
+      const modal = argsPage.locator('.background.visible .modal')
+      await expect(modal, `/_zoom ${bad} shows refusal alert`).toBeVisible({ timeout: 5_000 })
+      await expect(modal).toContainText('invalid zoom')
+      await argsPage.keyboard.press('Escape')
+      await expect(modal, `/_zoom ${bad} alert dismissed`).toBeHidden({ timeout: 5_000 })
+      const afterBad = await argsPage.evaluate(() => ({
+        stored: localStorage.getItem('mindpage_zoom'),
+        zoom: getComputedStyle(document.querySelector('.items')!).zoom,
+        cols: document.querySelectorAll('.column:not(.hidden)').length,
+      }))
+      expect(afterBad, `/_zoom ${bad} preserves prior zoom and columns`).toEqual({ stored: '85%', zoom: '0.85', cols: 2 })
+    }
+    await runZoomCmd(argsPage, '/_zoom')
+    await expect.poll(async () => (await checkTop(argsPage)).zoom).toBe('1')
+    expect(await argsPage.evaluate(() => localStorage.getItem('mindpage_zoom'))).toBeNull()
+    await argsCtx.close()
+  } finally {
+    await Promise.all(seededIds.map(id => db.collection('items').doc(id).delete()))
+  }
 })

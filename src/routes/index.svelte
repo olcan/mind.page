@@ -77,7 +77,7 @@
   import { itemMetaEqual, parseItemMeta, type ItemMeta } from '../item_meta'
   import { comparePinTerm } from '../pin_sort'
   import { plainQuote } from '../plain_quote'
-  import { scrollOffset } from '../scroll_offset'
+  import { parseZoomFactor, scrollOffset, zoomFactor, zoomedBottomPadding } from '../scroll_offset'
   import { parseWikiLinksConfig, wikiLinkHtml, wikiLinkRegExp } from '../wiki_links'
   import { reloadQuestion, unsavedName, unsavedNotice, type UnsavedEntry } from '../unsaved_list'
   import { createLastChangeController, findPreviousCopy, type LastChangeView } from '../last_change'
@@ -2341,16 +2341,17 @@
   // unlike one, no layout after them does
   let restoredScrollQuery: string | null = null
 
-  // the factor that `/_zoom` applies to the items' container: its computed `zoom`, read back where
-  // the zoom is set (updateItemLayout); 1 without one
-  let zoomFactor = 1
+  // the factor that the items' container has APPLIED: its computed `zoom`, read back where the
+  // zoom is set (updateItemLayout); 1 without one. Positions use this one, since they must match
+  // the page as it stands; `zoomFactor(zoom)` is the stored value's factor, known before it is applied
+  let appliedZoom = 1
   // an element's offset in its column, in the body's pixels: `offsetTop` times the zoom's factor
   // (the header, the items and the toggles live inside the zoomed container, whose layout offsets
   // are local, unzoomed pixels; the body that scrolls is not zoomed). Without a zoom this IS
   // `offsetTop`, whole numbers included, and it keeps what the column does not count, such as
   // the 10 px that the camera view adds above the column (a rectangle would include them)
   function scrollTopOf(elem: Element | null): number {
-    return elem ? (elem as HTMLElement).offsetTop * zoomFactor : 0
+    return elem ? (elem as HTMLElement).offsetTop * appliedZoom : 0
   }
 
   // whether the page shows its top (the header; 2 px on either side: scrollTo lands a fractional scrollTop)
@@ -2504,16 +2505,22 @@
     // padding += Math.max(0, 20 - (prevScrollTop + padding - prevPadding))
     itemsdiv.querySelectorAll('.column-padding').forEach((div: HTMLElement) => (div.style.height = padding + 'px'))
     // adjust bottom padding and then scroll position to prevent jumping
-    itemsdiv.style.paddingBottom = padding + 'px'
     lastViewHeight = viewHeight
-    if (!skip_scroll) scrollTo(prevScrollTop + (padding - prevPadding) * zoomFactor) // both paddings are local pixels
+    updateBottomPadding()
+    if (!skip_scroll) scrollTo(prevScrollTop + (padding - prevPadding) * appliedZoom) // both paddings are local pixels
+  }
+
+  function updateBottomPadding() {
+    if (!itemsdiv) return
+    const viewHeight = lastViewHeight || (typeof visualViewport != 'undefined' ? visualViewport.height * visualViewport.scale : innerHeight)
+    itemsdiv.style.paddingBottom = zoomedBottomPadding(zoomFactor(zoom), ios, viewHeight)
   }
 
   function getDocumentWidth() {
     // we use document width because it is invariant to zoom scale but sensitive to font size
     // also window.outerWidth can be stale after device rotation in iOS Safari
     // we divide by optional zoom factor to get effective width post-zoom
-    return document.documentElement.clientWidth / (parseFloat(zoom) || 1)
+    return document.documentElement.clientWidth / zoomFactor(zoom)
   }
 
   let indexFromId = new Map<string, number>() // present and empty before the first indexing: the receipt path's `visibleNow` reads it during initialization (see hiddenItems)
@@ -2600,10 +2607,11 @@
       const prevZoom = itemsdiv.style.zoom
       const wasAtTop = headerScrolled && scrolledToTop()
       itemsdiv.style.zoom = nextZoom
-      zoomFactor = parseFloat(getComputedStyle(itemsdiv).zoom) || 1
-      itemsdiv.style.setProperty('--zoom-factor', String(zoomFactor)) // (the `t` icon's inset, below, is divided by it)
+      appliedZoom = parseFloat(getComputedStyle(itemsdiv).zoom) || 1
+      itemsdiv.style.setProperty('--zoom-factor', String(appliedZoom)) // (the `t` icon's inset, below, is divided by it)
       lastZoomElem = itemsdiv
       lastAppliedZoom = nextZoom
+      updateBottomPadding()
       if (wasAtTop && headerdiv && itemsdiv.style.zoom != prevZoom) scrollTo(scrollTopOf(headerdiv))
     }
     const documentWidth = getDocumentWidth()
@@ -2661,7 +2669,7 @@
     const config = {
       columnCount,
       headerHeight: headerdiv ? headerdiv.offsetHeight : defaultHeaderHeight,
-      screenHeight: outerHeight,
+      screenHeight: outerHeight / zoomFactor(zoom),
       defaultItemHeight,
       separatorHeight,
       hideIndex,
@@ -7512,8 +7520,11 @@
               clearMindbox()
               return
             } else if (cmd == '/_zoom') {
-              if (args) localStorage.setItem('mindpage_zoom', args)
-              else localStorage.removeItem('mindpage_zoom')
+              if (args) {
+                if (parseZoomFactor(args) == null)
+                  return alert(`/_zoom: invalid zoom '${args}' (expected a positive number or percentage, e.g. 0.85 or 85%)`)
+                localStorage.setItem('mindpage_zoom', args)
+              } else localStorage.removeItem('mindpage_zoom')
               zoom = args // will affect next checkLayout call
               clearMindbox()
               return
@@ -10205,7 +10216,7 @@
         elem = elem.offsetParent as HTMLElement
         caretTop += elem.offsetTop
       }
-      caretTop *= zoomFactor // the walk's offsets are local pixels (scrollTopOf)
+      caretTop *= appliedZoom // the walk's offsets are local pixels (scrollTopOf)
       clone.remove()
 
       // if caret is too far up or down, bring it to ~upper-middle of page
