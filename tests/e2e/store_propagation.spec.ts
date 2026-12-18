@@ -636,3 +636,172 @@ test('#keys moves fake credentials between two separate browser contexts through
   }
   expect(cleanupFailures, 'post-test cleanup for KEYS_USER').toBe(0)
 })
+
+// Hidden deliveries (own saves or foreign writes) never restart sessionTime, so session items stay
+// shown on an empty box; a foreign change of a visible item restarts sessionTime and folds them.
+test('hidden deliveries (own or foreign) leave session items shown; a foreign visible change folds them', async ({ page }) => {
+  const SESSION_USER: TestUser = {
+    uid: 'store_session_e2e',
+    displayName: 'Store Session',
+    email: 'store_session@e2e.test',
+  }
+  const SESSION_SECRET = secretFor(SESSION_USER, 'store session e2e phrase')
+  const OLD = '#e2e_sess_old'
+  const OWNER = '#e2e_sess_owner'
+  const NOTE = '#e2e_sess_note'
+
+  const cleanupSession = async () => {
+    const db = firestore()
+    for (const col of ['items', 'history']) {
+      const snap = await db.collection(col).where('user', '==', SESSION_USER.uid).get()
+      for (const doc of snap.docs) await doc.ref.delete()
+    }
+    await db.collection('users').doc(SESSION_USER.uid).delete()
+  }
+
+  const findStoreDoc = async (name: string): Promise<{ docId: string; item: unknown } | null> => {
+    const { decryptWithSecret } = await import('../../src/crypto.js')
+    const snap = await firestore().collection('items').where('user', '==', SESSION_USER.uid).where('hidden', '==', true).get()
+    for (const doc of snap.docs) {
+      try {
+        const plain = JSON.parse(await decryptWithSecret(doc.data().cipher, SESSION_SECRET))
+        const wrapper = JSON.parse(plain.text)
+        if (wrapper.name == name) return { docId: doc.id, item: wrapper.item }
+      } catch {}
+    }
+    return null
+  }
+
+  const pageErrors: string[] = []
+  page.on('pageerror', err => void pageErrors.push(err.message))
+
+  await cleanupSession()
+  try {
+    // Seed an older baseline item before the session starts so hideIndexForSession < items.length
+    await firestore()
+      .collection('items')
+      .doc('e2e-sess-old')
+      .set({ user: SESSION_USER.uid, time: Date.now() - 60_000, text: `${OLD} an older baseline item`, attr: null })
+    await page.addInitScript(secret => {
+      localStorage.setItem('mindpage_secret', secret)
+      localStorage.setItem('mindpage_kdf', 'off')
+    }, SESSION_SECRET)
+    await loadUser(page, SESSION_USER)
+    await waitForApp(page)
+    await expect.poll(() => page.evaluate(() => (window as any).__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+
+    const shownState = () =>
+      page.evaluate(
+        ([owner, note, old]) => {
+          const items = (window as any).__items as any[]
+          const hideIndex = (window as any).__hideIndex as number
+          const isShown = (label: string) => {
+            const it = window._item(label, true)
+            if (!it) return false
+            const idx = items.findIndex(x => x.id === it.id)
+            return idx >= 0 && idx < hideIndex && !!it.elem
+          }
+          return { hideIndex, ownerShown: isShown(owner), noteShown: isShown(note), oldShown: isShown(old) }
+        },
+        [OWNER, NOTE, OLD] as const
+      )
+
+    // Re-rank via a non-matching query then empty box so no item is soft-touched
+    const reRankEmpty = async () => {
+      if (!(await mindbox(page).evaluate(el => document.activeElement === el))) await focusMindbox(page)
+      await mindbox(page).fill('zz_no_match')
+      await expect
+        .poll(() => page.evaluate(() => (window as any)._mindboxDebounced === false && (window as any)._mindboxApplied === 'zz_no_match'), {
+          timeout: 15_000,
+        })
+        .toBe(true)
+      await mindbox(page).fill('')
+      await expect
+        .poll(() => page.evaluate(() => (window as any)._mindboxDebounced === false && (window as any)._mindboxApplied === ''), {
+          timeout: 15_000,
+        })
+        .toBe(true)
+    }
+
+    const SHOWN = { hideIndex: 2, ownerShown: true, noteShown: true, oldShown: false }
+    const FOLDED = { hideIndex: 0, ownerShown: false, noteShown: false, oldShown: false }
+
+    expect(await shownState(), 'baseline item starts folded before session edits').toEqual(FOLDED)
+
+    // Create two items in this session
+    await page.evaluate(t => void window._create(t), `${OWNER} store owner`)
+    await page.evaluate(t => void window._create(t), `${NOTE} touched in this session`)
+    await expect.poll(() => savedId(page, OWNER), { timeout: 30_000 }).toBeTruthy()
+    await expect.poll(() => savedId(page, NOTE), { timeout: 30_000 }).toBeTruthy()
+    const ownerId = (await savedId(page, OWNER))!
+    const storeName = `global_store_${ownerId}`
+    await reRankEmpty()
+    await expect.poll(shownState, { message: 'both session items shown after creation', timeout: 15_000 }).toEqual(SHOWN)
+
+    // (1a) Own hidden store create (added echo) leaves session items shown
+    await page.evaluate(label => void ((window._item(label, true) as any).global_store.v = 1), OWNER)
+    await expect.poll(async () => (await findStoreDoc(storeName))?.item ?? null, { timeout: 30_000 }).toEqual({ v: 1 })
+    const storeDocId = (await findStoreDoc(storeName))!.docId
+    await expect
+      .poll(
+        () => page.evaluate(label => !(window._item(label, true) as any)?.saving_global_store && !!(window as any).__hiddenAuthoritative, OWNER),
+        { message: 'own store create settled and echoed', timeout: 30_000 }
+      )
+      .toBe(true)
+    await reRankEmpty()
+    expect(await shownState(), 'own hidden store create leaves session items shown').toEqual(SHOWN)
+
+    // (1b) Own hidden store update (modified echo) also leaves session items shown
+    await page.evaluate(label => void ((window._item(label, true) as any).global_store.v = 2), OWNER)
+    await expect.poll(async () => (await findStoreDoc(storeName))?.item ?? null, { timeout: 30_000 }).toEqual({ v: 2 })
+    await expect
+      .poll(
+        () => page.evaluate(label => !(window._item(label, true) as any)?.saving_global_store && !!(window as any).__hiddenAuthoritative, OWNER),
+        { message: 'own store update settled and echoed', timeout: 30_000 }
+      )
+      .toBe(true)
+    await reRankEmpty()
+    expect(await shownState(), 'own hidden store update leaves session items shown').toEqual(SHOWN)
+
+    // (2) Foreign update to the same hidden store (Admin SDK) ALSO leaves session items shown
+    const { encryptWithSecret } = await import('../../src/crypto.js')
+    const time = Date.now()
+    const cipher = await encryptWithSecret(
+      JSON.stringify({ hidden: true, time, attr: null, text: JSON.stringify({ name: storeName, item: { v: 3 } }) }),
+      SESSION_SECRET
+    )
+    await firestore()
+      .collection('items')
+      .doc(storeDocId)
+      .set({ user: SESSION_USER.uid, time, hidden: true, text: null, attr: null, cipher })
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            label => ((window._item(label, true) as any)?._global_store?.v ?? null) === 3 && !!(window as any).__hiddenAuthoritative,
+            OWNER
+          ),
+        { message: 'foreign hidden store update applied in page', timeout: 30_000 }
+      )
+      .toBe(true)
+    await reRankEmpty()
+    expect(await shownState(), 'foreign hidden store update leaves session items shown').toEqual(SHOWN)
+
+    // (3) Control: a foreign change of a VISIBLE item restarts sessionTime and folds session items
+    await firestore()
+      .collection('items')
+      .doc('e2e-sess-old')
+      .set({ user: SESSION_USER.uid, time: Date.now() - 60_000, text: `${OLD} updated from elsewhere`, attr: null })
+    await expect
+      .poll(() => page.evaluate(label => window._item(label, true)?.text ?? '', OLD), {
+        message: 'foreign visible change applied in page',
+        timeout: 30_000,
+      })
+      .toContain('updated from elsewhere')
+    await reRankEmpty()
+    expect(await shownState(), 'foreign change of a visible item folds session items').toEqual(FOLDED)
+    expect(pageErrors, 'zero pageerrors').toEqual([])
+  } finally {
+    await cleanupSession()
+  }
+})

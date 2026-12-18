@@ -8124,6 +8124,14 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     await expect(statusBar.locator('.dots')).toBeVisible({ timeout: 5_000 })
     await userSet(page, '')
     await expect.poll(boxNow, { timeout: 5_000 }).toBe('')
+    // Unpinned #sb_snz_list was edited in 10b, so it stays in the session fold on an empty box
+    // (hidden deliveries do not restart sessionTime); collapse the session fold so only
+    // the folded #_pin/dot widget remains mounted before pressing j
+    const sessionHide = page.locator('.column:not(.hidden) .toggle.hide').first()
+    await expect(sessionHide, 'session fold toggle shown on empty box').toBeVisible({ timeout: 5_000 })
+    await sessionHide.click()
+    await expect.poll(visibleWidgets, { message: 'no visible todoer widgets on empty box while #_pin/dot is folded', timeout: 5_000 }).toBe(0)
+    expect(await foldedWidgets(), 'folded #_pin/dot widget remains mounted').toBe(1)
     await unfocus()
     await page.keyboard.press('j')
     await page.evaluate(() => (window as any)._update_dom?.())

@@ -12831,8 +12831,10 @@
           // clearing first meant a throwing reducer left reconciliation reporting "retryable" with
           // nothing to retry from. reconciliation clears its OWN generation through settle; a live
           // delivery supersedes a deferral only once it has actually applied (see the wrapper below)
-                  // remote changes indicate non-focus: update sessionTime and invoke onFocus
-                  sessionTime = Date.now() + 1000 /* margin for small time differences */
+                  // a hidden record is bookkeeping (an item's own store save, the bridge's status
+                  // every 10 to 60 seconds, a command document, the focus record); none of them means
+                  // that the user changed something elsewhere; a change of a visible item does
+                  if (!savedItem.hidden) sessionTime = Date.now() + 1000 /* margin for small time differences */
                   onFocus() // focused = document.hasFocus()
 
                   // console.debug("detected remote change:", change.type, doc.id);

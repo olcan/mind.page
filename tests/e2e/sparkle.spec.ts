@@ -225,7 +225,14 @@ test('the sparkle shows who watches the account, and its menu stops that watch',
   await page.evaluate(text => void window._create(text), `${NOTE} a plain item`)
   await expect.poll(() => savedId(page, NOTE), { timeout: POLL_MS }).toBeTruthy()
   await page.evaluate(label => (window as any).MindBox.set(label), NOTE)
-  await expect.poll(() => page.evaluate(() => (window as any)._mindboxDebounced === false && window._item('#vault', true)?.elem == null), { timeout: POLL_MS }).toBe(true)
+  await expect.poll(() => page.evaluate(() => (window as any)._mindboxDebounced === false), { timeout: POLL_MS }).toBe(true)
+  // #vault was installed in this session (step (a)) and hidden deliveries do not restart
+  // sessionTime, so it sits in the session fold under NOTE; collapse that fold so NOTE is
+  // shown alone and #vault has no element
+  const sessionHide = page.locator('.column:not(.hidden) .toggle.hide').first()
+  await expect(sessionHide, 'session fold toggle shown under NOTE').toBeVisible({ timeout: POLL_MS })
+  await sessionHide.dispatchEvent('click')
+  await expect.poll(() => page.evaluate(() => window._item('#vault', true)?.elem == null), { timeout: POLL_MS }).toBe(true)
   await fresh(page)
   await watched(page, { name: AGENT, took: TOOK, state: 'watching' })
   await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`${AGENT} is watching`))
@@ -1664,8 +1671,13 @@ test("an agent's marks put the running mark on the items it is about to act on",
   await acting(null)
   await expect.poll(() => sparkle(page), { timeout: WAIT }).toEqual(shown(`${AGENT} is watching`))
   await shows(PLAIN)
+  // NOTED was created in this session and hidden deliveries do not restart sessionTime, so it sits
+  // in the session fold under PLAIN; collapse that fold so NOTED is off screen before marking it
+  const notedFold = page.locator('.column:not(.hidden) .toggle.hide').first()
+  await expect(notedFold, 'session fold toggle shown under PLAIN').toBeVisible({ timeout: WAIT })
+  await notedFold.dispatchEvent('click')
   expect([await ring(NOTED), await ring(PLAIN)].map(held => [held?.running, held?.acting]), 'nothing runs or acts before a mark').toEqual([[false, ''], [false, '']])
-  expect(await on_screen(NOTED), 'the item to be marked has no element: the page shows another').toBe(false)
+  await expect.poll(() => on_screen(NOTED), { timeout: WAIT, message: 'the item to be marked has no element: the page shows another' }).toBe(false)
   await acting([act(noted, 'reading')])
   await expect
     .poll(() => sparkle(page), { timeout: WAIT })
@@ -2746,7 +2758,12 @@ test('the sparkle carries a badge with the number of running and marked items, a
     .poll(() => page.evaluate(label => (window as any)._mindboxDebounced === false && !!(window as any).__items.find((item: any) => item.name == label)?.target, TARGET), { timeout: WAIT })
     .toBe(true)
   const on_page = (label: string) => page.evaluate(label => !!window._item(label, true)?.elem?.querySelector(':scope > .container'), label)
-  expect([await on_page(RUNS), await on_page(MARKED)], 'the two items are out of view').toEqual([false, false])
+  // RUNS and MARKED were created in this session and hidden deliveries do not restart sessionTime,
+  // so they sit in the session fold under TARGET; collapse that fold so only TARGET is on screen
+  const badgeFold = page.locator('.column:not(.hidden) .toggle.hide').first()
+  await expect(badgeFold, 'session fold toggle shown under TARGET').toBeVisible({ timeout: WAIT })
+  await badgeFold.dispatchEvent('click')
+  await expect.poll(async () => [await on_page(RUNS), await on_page(MARKED)], { timeout: WAIT, message: 'the two items are out of view' }).toEqual([false, false])
 
   // A RUN BEGINS ON AN ITEM THAT IS OUT OF VIEW: the badge is in view and says 1 by the end of
   // that turn of the page, where no look of the sparkle's own (it looks every fifteen seconds)
