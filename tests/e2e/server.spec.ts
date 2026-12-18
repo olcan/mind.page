@@ -237,13 +237,15 @@ test.describe('crawlable public pages', () => {
 
 test.describe('pwa scopes', () => {
   // numeric prefixes allow multiple installs of the app on one device, with an optional display mode
-  // letter (f: fullscreen, s: standalone, m: minimal-ui, b: browser), see server.ts
+  // letter (f: fullscreen, s: standalone, m: minimal-ui, b: browser, t: standalone with translucent
+  // iOS status bar), see src/server/app.mjs and src/hooks.server.js
   for (const [prefix, display] of [
     ['/', 'standalone'],
     ['/2f/', 'fullscreen'],
     ['/3m/', 'minimal-ui'],
     ['/b/', 'browser'],
     ['/9/', 'standalone'],
+    ['/t/', 'standalone'],
   ]) {
     test(`${prefix} serves the app with a ${display} manifest scoped to it`, async ({ request }) => {
       const page = await request.get(prefix)
@@ -260,6 +262,73 @@ test.describe('pwa scopes', () => {
       expect(manifest.icons.map((i: { src: string }) => i.src)).toContain('other/apple-touch-icon.png')
     })
   }
+
+  test('t prefixes add viewport-fit=cover and black-translucent status bar; other prefixes stay unchanged; combined letters are 404', async ({
+    request,
+  }) => {
+    const baseViewport = 'width=device-width,initial-scale=1,maximum-scale=1,user-scalable=0'
+    const coverViewport = `${baseViewport},viewport-fit=cover`
+    const statusBarTag = '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />'
+
+    for (const prefix of ['/t/', '/3t/']) {
+      const res = await request.get(prefix)
+      expect(res.status(), prefix).toBe(200)
+      const html = await res.text()
+      expect(html, `${prefix} serves the app shell`).toMatch(/<div id="?sapper"?[ >]/)
+      expect(html.match(/<meta name="viewport"/g) ?? [], `${prefix} has one viewport tag`).toHaveLength(1)
+      expect(html, `${prefix} adds viewport-fit=cover`).toContain(`<meta name="viewport" content="${coverViewport}" />`)
+      expect(html, `${prefix} adds black-translucent status bar tag`).toContain(statusBarTag)
+      expect((await request.get(prefix + 'apple-touch-icon.png')).status(), `${prefix} scoped icon`).toBe(200)
+    }
+
+    for (const prefix of ['/', '/s/', '/f/', '/3/']) {
+      const res = await request.get(prefix)
+      expect(res.status(), prefix).toBe(200)
+      const html = await res.text()
+      expect(html, `${prefix} keeps original viewport`).toContain(`<meta name="viewport" content="${baseViewport}" />`)
+      expect(html, `${prefix} has no viewport-fit=cover`).not.toContain('viewport-fit=cover')
+      expect(html, `${prefix} has no status bar style tag`).not.toContain('apple-mobile-web-app-status-bar-style')
+    }
+
+    const manifest = await (await request.get('/t/manifest.json')).json()
+    expect(manifest).toMatchObject({
+      scope: '/t/',
+      start_url: '/t/',
+      display: 'standalone',
+    })
+
+    for (const invalid of ['/tt/', '/ft/']) {
+      const res = await request.get(invalid, { failOnStatusCode: false })
+      expect(res.status(), `${invalid} is not a start address`).toBe(404)
+    }
+  })
+
+  test('browser loads the app under /t/ with both head tags and stays under /t/ across reload', async ({ page }) => {
+    const readHead = () =>
+      page.evaluate(() => ({
+        pathname: location.pathname,
+        viewportCount: document.querySelectorAll('meta[name="viewport"]').length,
+        viewport: document.querySelector('meta[name="viewport"]')?.getAttribute('content') ?? null,
+        statusBarCount: document.querySelectorAll('meta[name="apple-mobile-web-app-status-bar-style"]').length,
+        statusBar:
+          document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')?.getAttribute('content') ?? null,
+      }))
+    const expected = {
+      pathname: '/t/',
+      viewportCount: 1,
+      viewport: 'width=device-width,initial-scale=1,maximum-scale=1,user-scalable=0,viewport-fit=cover',
+      statusBarCount: 1,
+      statusBar: 'black-translucent',
+    }
+    await page.goto('/t/')
+    await page.getByText('Stay Anonymous', { exact: true }).click({ timeout: 60_000 })
+    await waitForApp(page)
+    expect(await readHead(), 'initial load under /t/').toEqual(expected)
+    await page.reload()
+    await page.getByText('Stay Anonymous', { exact: true }).click({ timeout: 60_000 })
+    await waitForApp(page)
+    expect(await readHead(), 'reloaded page stays under /t/ with both tags').toEqual(expected)
+  })
 })
 
 test.describe('icons', () => {

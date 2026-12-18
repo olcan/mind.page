@@ -7,14 +7,19 @@ import { vendorShell } from './server/vendor_shell.js'
 // directly into the page html (see the placeholder in app.html): unlike load data it is not
 // serialized into the hydration payload or re-rendered by the client, which would roughly double
 // the page and cost hydration work; the app removes the node on boot (see +page.js)
+const TRANSLUCENT_PATH = /^\/\d?t\/$/
+const STATUS_BAR_META = '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />'
+
 export async function handle({ event, resolve }) {
+  const isPwaRoute = Boolean(event.route.id?.includes('scope=pwa'))
   let content = null
-  if (event.route.id?.includes('scope=pwa')) {
+  if (isPwaRoute) {
     const hostname = canonicalizeHost(
       event.request.headers.get('x-forwarded-host') ?? event.request.headers.get('host') ?? event.url.host
     )
     content = await pageContent({ url: event.url, cookie: event.cookies.get('__session'), hostname })
   }
+  const translucent = isPwaRoute && TRANSLUCENT_PATH.test(event.url.pathname)
   event.locals.meta = content?.meta ?? null
   const response = await resolve(event, {
     // the placeholder comment stays in place (content is inserted after it): removing comments in
@@ -26,9 +31,16 @@ export async function handle({ event, resolve }) {
     // a detached tree (every item then measures zero height and rendering never completes)
     // a vendoring server (VENDOR_DIR: a lane server of the e2e gate) serves the shell with its cdn
     // origins pointed at its own /vendor/ route (src/server/vendor_shell.js); every other server,
-    // the cloud function included, serves the shell as written
+    // the cloud function included, serves the shell as written; a `t` start address (/t/, /0t/..
+    // /9t/) adds viewport-fit=cover and the iOS black-translucent status bar tag in the head
     transformPageChunk: ({ html }) => {
-      const page = content ? html.replace('<!--ssr-content-->', () => '<!--ssr-content-->' + content.html) : html
+      let page = html
+      if (translucent) {
+        page = page
+          .replace(/(<meta name="viewport" content="[^"]*)(" \/>)/, '$1,viewport-fit=cover$2')
+          .replace(/(<meta name="apple-mobile-web-app-capable" content="yes" \/>)/, `$1\n    ${STATUS_BAR_META}`)
+      }
+      if (content) page = page.replace('<!--ssr-content-->', () => '<!--ssr-content-->' + content.html)
       return env.VENDOR_DIR ? vendorShell(page) : page
     },
   })

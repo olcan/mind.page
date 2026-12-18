@@ -46,11 +46,12 @@ initializeApp({
 
 // we allow numeric path prefixes /\d/ to allow multiple same-domain web apps on same device
 // see https://stackoverflow.com/questions/51280821/multiple-pwas-in-the-same-domain
-// optionally, digit can be followed by a letter (f, s, m, b) to indicate display mode
+// optionally, digit can be followed by a letter (f, s, m, b, t) to indicate display mode
 // fullscreen (f) hides status bar (though also inhibits app switching gestures)
 // minimal-ui (m) always shows a thick chrome toolbar that is unnecessary w/ pull-to-reload gesture
 // standalone (s) should hide chrome toolbar but may show if app navigates outside scope
 // browser (b) runs in a regular browser tab or window
+// translucent (t) is standalone with iOS black-translucent status bar and viewport-fit=cover (see hooks.server.js)
 // see https://developer.mozilla.org/en-US/docs/Web/Manifest/display
 
 const paths = []
@@ -59,6 +60,7 @@ for (let i = 0; i < 10; i++) {
   paths.push(`/${i}s/`) // standalone (default)
   paths.push(`/${i}m/`) // minimal-ui
   paths.push(`/${i}b/`) // browser
+  paths.push(`/${i}t/`) // standalone with translucent iOS status bar
   paths.push(`/${i}/`) // default (standalone)
 }
 // display-only prefixes
@@ -66,6 +68,7 @@ paths.push('/f/')
 paths.push('/s/')
 paths.push('/m/')
 paths.push('/b/')
+paths.push('/t/')
 // default global-scope standalone-display prefix
 paths.push('/')
 
@@ -243,7 +246,7 @@ scoped.use(
         short_name: hostname_orig + scope.slice(0, -1),
         display: scope.includes('f')
           ? 'fullscreen'
-          : scope.includes('s')
+          : scope.includes('s') || scope.includes('t')
             ? 'standalone'
             : scope.includes('m')
               ? 'minimal-ui'
