@@ -28,14 +28,14 @@ const shot = async (page: Page, name: string, clip?: { x: number; y: number; wid
 // row hides and a short row shows just above the keyboard, placed from the visual viewport,
 // and nothing scrolls (the caret's scroll is switched off); its Tab and Shift+Tab indent and
 // outdent a bulleted line as the real keys do and leave the editor its focus, Shift+Space is
-// that Tab too (and a plain space on a desktop), and its Shift+Enter saves the item; with no
+// not intercepted and types a space with no indent, and its Shift+Enter saves the item; with no
 // field focused there is no keyboard, whatever the view says; where the window's own height
 // follows the keyboard, the view against the tallest seen still reads it; a tap is asked again
 // whom it is for: the focus gone from the MindBox and the row still showing, Done sends
 // nothing; and the keyboard of a field that is no editor of the app (an input embedded in an
 // item, and a textarea of an item's own markup in a box of class `editor`) hides the main row
-// and the reload button and is offered no row: the field keeps its focus and what was typed (a
-// Shift+Space there is the field's own key), the MindBox its contents, and no item is made; (g) the reload
+// and the reload button and is offered no row: the field keeps its focus and what was typed,
+// the MindBox its contents, and no item is made; (g) the reload
 // button, hidden on the desktop page (no reload button on a device with a keyboard) and at the lower
 // left on a phone (the sparkle's mirror; no sparkle is drawn in this
 // lane), clear of the main row, hidden while the
@@ -321,8 +321,26 @@ test('the key buttons show on a phone, and a tap on one does what its key does',
   await press('outdent')
   await expect(editor).toHaveValue(TEXT)
   await expect(editor).toBeFocused()
-  // Shift+Space is a Tab on this device: the line is indented and no space is typed
+  // Shift+Space on a touch device is not intercepted: the editor gets Space (not Tab), and its
+  // value gains a space and no indent
+  await editor.evaluate(el => {
+    const seen: [string, boolean][] = []
+    const onKey = (e: Event) => seen.push([(e as KeyboardEvent).code, e.defaultPrevented])
+    el.addEventListener('keydown', onKey)
+    ;(window as any).__shift_space_probe = { seen, stop: () => el.removeEventListener('keydown', onKey) }
+  })
   await phone.keyboard.press('Shift+Space')
+  const shiftSpaceKeys = await phone.evaluate(() => {
+    const probe = (window as any).__shift_space_probe as { seen: [string, boolean][]; stop: () => void }
+    probe.stop()
+    delete (window as any).__shift_space_probe
+    return probe.seen.filter(([code]) => code == 'Space' || code == 'Tab')
+  })
+  expect(shiftSpaceKeys, 'Shift+Space reaches the editor unprevented as Space, with no Tab sent in its place').toEqual([['Space', false]])
+  await expect(editor, 'Shift+Space in an editor on a touch device types a space and no indent').toHaveValue(`${TEXT} `)
+  await phone.keyboard.press('Backspace')
+  await expect(editor).toHaveValue(TEXT)
+  await press('indent')
   await expect(editor).toHaveValue(INDENTED)
   // its Shift+Enter is the editor's own: the item saved as typed, the editor closed
   await press('done')
@@ -365,10 +383,8 @@ test('the key buttons show on a phone, and a tap on one does what its key does',
   // the main row and the reload button, as any keyboard does, and no row is offered above it:
   // the row's keys are the app's editors', and a Shift+Enter sent from this field would reach
   // the window and make an item of what the MindBox names. Nothing of the hidden row answers a
-  // click either, and a Shift+Space is the field's own key: the item sends no Tab in its place
-  // (whether a space is then typed is the app's affair: its window handler prevents the default
-  // of every Space that reaches it). The field keeps its focus and the letters typed, the
-  // MindBox its contents, and no item is made
+  // click either. The field keeps its focus and the letters typed, the MindBox its contents,
+  // and no item is made
   await name(phone, FIELD)
   for (const [selector, what] of [['#e2e_keys_field', 'an input'], ['#widget-notes', 'a textarea in a box of class editor']]) {
     const field = phone.locator(selector)
@@ -378,33 +394,17 @@ test('the key buttons show on a phone, and a tap on one does what its key does',
     await expect(bar, `the main row hides for any keyboard (${what})`).toBeHidden()
     await expect(phone.locator(RELOAD), 'and so does the reload button').toBeHidden()
     await expect(above, `no row above the keyboard of a field that is no editor of the app (${what})`).toBeHidden()
-    await field.evaluate(element => {
-      ;(window as any).__field_keys = []
-      element.addEventListener('keydown', event => (window as any).__field_keys.push((event as KeyboardEvent).code))
-    })
     await phone.keyboard.type('typed')
-    await phone.keyboard.press('Shift+Space')
-    await phone.keyboard.type('x')
-    expect(await phone.evaluate(() => ((window as any).__field_keys as string[]).filter(code => code == 'Space' || code == 'Tab')), `its Shift+Space is the field's own key, and no Tab is sent in its place (${what})`).toEqual(['Space'])
     await phone.evaluate(done => (document.querySelector(done) as HTMLElement).click(), `${ABOVE} > button[data-key="done"]`)
     await phone.waitForTimeout(400) // past every wait of the item's, and whatever a sent key would have started
     await expect(above, `still no row (${what})`).toBeHidden()
     await expect(field, `the field keeps the focus (${what})`).toBeFocused()
-    await expect(field, `and the letters typed (${what})`).toHaveValue(/^typed ?x$/)
+    await expect(field, `and the letters typed (${what})`).toHaveValue('typed')
     expect([(await query(phone)).trim(), await count()], 'the MindBox as it was, and no item made').toEqual([FIELD, items])
     expect(await keyboard(phone, 'down')).toEqual([PHONE.viewport.height, PHONE.viewport.height])
     await expect(bar, 'the main row again, the keyboard down').toBeVisible()
     await blur(phone)
   }
-  // a desktop's Shift+Space is a space, as typed
-  await page.evaluate(() => (window as any).MindBox.set(''))
-  await page.locator('.header .backdrop').first().click()
-  await expect(page.locator('#textarea-mindbox')).toBeFocused()
-  await page.keyboard.type('x')
-  await page.keyboard.press('Shift+Space')
-  await expect(page.locator('#textarea-mindbox')).toHaveValue('x ')
-  await page.evaluate(() => (window as any).MindBox.set(''))
-
   // (g) the reload button: hidden on a desktop (no reload button on a device with a keyboard), and
   // the row's size (32 px) at the lower left on a phone, centred on the sparkle's mirror point
   const reloadBox = (target: Page) => target.evaluate(selector => (box => [box.x, window.innerHeight - box.bottom, box.width, box.height])(document.querySelector(selector)!.getBoundingClientRect()), RELOAD)
