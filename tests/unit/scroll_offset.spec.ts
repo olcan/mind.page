@@ -20,6 +20,8 @@ test('100% zoom gives zero offset', () => {
 test('a pinch of 2 with window height halved gives zero offset, as before', () => {
   expect(scrollOffset(422, 844, 390, { width: 195, scale: 2 })).toBe(0)
   expect(scrollOffset(272, 844, 390, { width: 195, scale: 2 })).toBe(-300)
+  // a pinch of 2 on top of an 85% page zoom: the reported scale (1.7) is not the pinch
+  expect(scrollOffset(511, 1022, 462, { width: 231, scale: 1.7 })).toBe(0)
 })
 
 test('shrunk window height at scale 1 keeps the old keyboard offset unchanged', () => {

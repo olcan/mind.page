@@ -51,7 +51,7 @@ test('real html tags and quoted attributes holding # or > stay excluded', () => 
   expect(parseTags('<b class="#in"> #outside </b>').raw).toEqual(['#outside'])
   expect(parseTags('</b #in> #outside').raw).toEqual(['#outside'])
   expect(parseTags('<DIV data-x="#in"> #outside </DIV>').raw).toEqual(['#outside'])
-  expect(parseTags('<a href="#frag" title="a > #quoted"> #outside </a>').raw).toEqual(['#outside'])
+  expect(parseTags('<A href="#frag" title="a > #quoted"> #outside </a>').raw).toEqual(['#outside'])
 })
 
 test('escaped exclusions in replaceTags require an ASCII letter after &lt; or &lt;/', () => {
@@ -69,8 +69,8 @@ test('escaped exclusions in replaceTags require an ASCII letter after &lt; or &l
   const realTag = lodash.escape('<b class="#in"> #outside </b>')
   expect(markTags(realTag, ['#in', '#outside'], true)).toBe('&lt;b class=&quot;#in&quot;&gt; <mark>#outside</mark> &lt;/b&gt;')
 
-  const quotedAttr = lodash.escape('<a href="#frag" title="a > #quoted"> #outside </a>')
+  const quotedAttr = lodash.escape('<A href="#frag" title="a > #quoted"> #outside </a>')
   expect(markTags(quotedAttr, ['#frag', '#quoted', '#outside'], true)).toBe(
-    '&lt;a href=&quot;#frag&quot; title=&quot;a &gt; #quoted&quot;&gt; <mark>#outside</mark> &lt;/a&gt;'
+    '&lt;A href=&quot;#frag&quot; title=&quot;a &gt; #quoted&quot;&gt; <mark>#outside</mark> &lt;/a&gt;'
   )
 })
