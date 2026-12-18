@@ -78,6 +78,7 @@
   import { comparePinTerm } from '../pin_sort'
   import { plainQuote } from '../plain_quote'
   import { scrollOffset } from '../scroll_offset'
+  import { parseZoomValue, type ZoomValue } from '../zoom_value'
   import { parseWikiLinksConfig, wikiLinkHtml, wikiLinkRegExp } from '../wiki_links'
   import { reloadQuestion, unsavedName, unsavedNotice, type UnsavedEntry } from '../unsaved_list'
   import { createLastChangeController, findPreviousCopy, type LastChangeView } from '../last_change'
@@ -116,7 +117,7 @@
 
   let sharer_short_name
   // let spinnerSize = isClient ? Math.max(60, Math.min(innerWidth, innerHeight) * 0.2) : 0 // resized in checkLayout
-  let zoom = isClient && localStorage.getItem('mindpage_zoom')
+  let zoom: ZoomValue | null = isClient ? parseZoomValue(localStorage.getItem('mindpage_zoom')) : null
   let inverted = isClient && localStorage.getItem('mindpage_inverted') == 'true'
   let narrating = isClient && localStorage.getItem('mindpage_narrating') != null
   let green_screen = isClient && localStorage.getItem('mindpage_green_screen') == 'true'
@@ -2513,8 +2514,8 @@
   function getDocumentWidth() {
     // we use document width because it is invariant to zoom scale but sensitive to font size
     // also window.outerWidth can be stale after device rotation in iOS Safari
-    // we divide by optional zoom factor to get effective width post-zoom
-    return document.documentElement.clientWidth / (parseFloat(zoom) || 1)
+    // we divide by the validated zoom factor (never appliedZoom, which refreshes inside layout)
+    return document.documentElement.clientWidth / (zoom?.factor ?? 1)
   }
 
   let indexFromId = new Map<string, number>() // present and empty before the first indexing: the receipt path's `visibleNow` reads it during initialization (see hiddenItems)
@@ -2596,7 +2597,7 @@
     dotCount = 0
 
     // set zoom (if any) on items div, keeping a page resting at the header aligned to its new position
-    const nextZoom = zoom || ''
+    const nextZoom = zoom?.text ?? ''
     if (itemsdiv && (itemsdiv != lastZoomElem || nextZoom != lastAppliedZoom)) {
       const prevZoom = itemsdiv.style.zoom
       const wasAtTop = headerScrolled && scrolledToTop()
@@ -7517,9 +7518,20 @@
               clearMindbox()
               return
             } else if (cmd == '/_zoom') {
-              if (args) localStorage.setItem('mindpage_zoom', args)
-              else localStorage.removeItem('mindpage_zoom')
-              zoom = args // will affect next checkLayout call
+              // raw argument (`args` above is escaped for a handler's template literal)
+              const raw = removeZWSP(text).replace(commandRegex, '').trim()
+              if (raw) {
+                const parsed = parseZoomValue(raw)
+                if (!parsed)
+                  return alert(
+                    `/_zoom: invalid zoom '${raw.replace(/\s+/g, ' ')}' (expected a number from 0.25 to 4 or a percentage from 25% to 400%, e.g. 0.85 or 85%)`
+                  )
+                localStorage.setItem('mindpage_zoom', parsed.text)
+                zoom = parsed // will affect next checkLayout call
+              } else {
+                localStorage.removeItem('mindpage_zoom')
+                zoom = null // will affect next checkLayout call
+              }
               clearMindbox()
               return
             } else if (cmd == '/_narrate') {
@@ -12616,8 +12628,10 @@
           updateVerticalPadding()
 
         const documentWidth = getDocumentWidth()
+        const nextZoom = zoom?.text ?? ''
         if (
           documentWidth != lastDocumentWidth ||
+          (itemsdiv && (nextZoom != lastAppliedZoom || (nextZoom && itemsdiv != lastZoomElem))) ||
           // ignore height change if active element also changed
           // (to avoid responding to temporary virtual keyboards)
           (outerHeight != lastWindowHeight && isSameNode(document.activeElement, lastFocusElem))
@@ -13581,8 +13595,9 @@
         window.onstorage = () => {
           onStorageFired = true // receiving onstorage events from other instances of app
           // NOTE: we only check localStorage for properties we want to sync dynamically (across tabs on same device)
-          if (zoom != localStorage.getItem('mindpage_zoom')) {
-            zoom = localStorage.getItem('mindpage_zoom')
+          const nextZoom = parseZoomValue(localStorage.getItem('mindpage_zoom'))
+          if ((zoom?.text ?? '') != (nextZoom?.text ?? '')) {
+            zoom = nextZoom
             checkLayout() // check layout for remote zoom change
           }
           // a sibling tab's /device: republish this instance's record at once (else within 60s)
