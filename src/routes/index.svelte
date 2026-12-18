@@ -10726,7 +10726,7 @@
   } from '../host.js'
   import { applyRestoringWitness, reconcileDeferred, supersedingApplier } from '../reconcile'
   import { autodepParent } from '../install_deps'
-  import { Lineage, compareIntegerChildren, downIntegerChild, integerSuffix, levelsMatch } from '../lineage'
+  import { Lineage, compareIntegerChildren, integerSuffix, levelsMatch } from '../lineage'
   import { isMarkWalkable, labelTextOf } from '../child_tags'
   import {
     ALIVE_MARGIN,
@@ -13969,8 +13969,9 @@
         // INTEGER-NAMED children come first, the highest number first (the owner, 2026-12-18; previously
         // smallest, 2026-10-05): the target's immediate tree children named `<target>/<integer>` (a chat's
         // replies and turns), before the child tags of the item and the other nested names below; Right/Left
-        // keep enumerating them in ascending numeric order (integerChildrenFirst above)
-        const integerChild = downIntegerChild(integerChildLabels(targetLabel), targetLabel)
+        // keep enumerating them in ascending numeric order (integerChildrenFirst above). the last of
+        // integerChildLabels, which sorts them ascending as numbers (10 after 9)
+        const integerChild = _.last(integerChildLabels(targetLabel))
         if (integerChild) {
           lastEditorChangeTime = 0 // force immediate update
           forceNewStateOnEditorChange = true // add to history like click-based nav

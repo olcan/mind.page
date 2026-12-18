@@ -55,19 +55,6 @@ export const compareLabels = (a: string, b: string): number => (a < b ? -1 : a >
 export const compareIntegerChildren = (parentLabel: string) => (a: string, b: string): number =>
   integerSuffix(a, parentLabel)! - integerSuffix(b, parentLabel)! || compareLabels(a, b)
 
-// the direct integer-named child of `parentLabel` that unmodified ArrowDown enters: the highest whole
-// number (numeric comparison, so 10 beats 9; equal-number ties broken deterministically by
-// compareIntegerChildren), or undefined when none of `labels` is a direct integer child
-export function downIntegerChild(labels: readonly string[], parentLabel: string): string | undefined {
-  let best: string | undefined
-  const cmp = compareIntegerChildren(parentLabel)
-  for (const label of labels) {
-    if (integerSuffix(label, parentLabel) === null) continue
-    if (best === undefined || cmp(label, best) > 0) best = label
-  }
-  return best
-}
-
 // a tag resolved relative to an item's label (the runtime's resolveTag): #/x nests under the label, #//x
 // replaces its last segment, #///x its last two; undefined when the label is too short for the form
 export function resolveTag(label: string, tag: string): string | undefined {

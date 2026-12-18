@@ -8,7 +8,7 @@ import _ from 'lodash'
 
 // @ts-expect-error util.js is plain js (the app's client lib) without a declaration file
 import { parseTags } from '../../src/util.js'
-import { Lineage, compareIntegerChildren, downIntegerChild, integerSuffix, resolveTag, type Facts } from '../../src/lineage.js'
+import { Lineage, compareIntegerChildren, integerSuffix, resolveTag, type Facts } from '../../src/lineage.js'
 import * as childTags from '../../src/child_tags.js'
 import type { FoldItem } from '../../src/child_tags.js'
 
@@ -107,32 +107,6 @@ test('compareIntegerChildren: breaks equal-number ties by label regardless of cr
   expect(['#p/2', '#p/01', '#p/1', '#p/10'].sort(cmp)).toEqual(['#p/01', '#p/1', '#p/2', '#p/10'])
   expect(new Lineage(corpus('#p', '#p/1', '#p/01', '#p/2')).children('#p')).toEqual(['#p/01', '#p/1', '#p/2'])
   expect(new Lineage(corpus('#p', '#p/01', '#p/1', '#p/2')).children('#p')).toEqual(['#p/01', '#p/1', '#p/2'])
-})
-
-test('downIntegerChild: chooses highest direct integer child numerically, deterministic on ties, undefined when none', () => {
-  // 0, 1, 2 and 10 in any order: numeric max (10) wins over lexicographic max (2) and lowest (0)
-  for (const list of [
-    ['#p/0', '#p/1', '#p/2', '#p/10'],
-    ['#p/10', '#p/2', '#p/1', '#p/0'],
-    ['#p/2', '#p/10', '#p/0', '#p/1'],
-  ]) {
-    expect(downIntegerChild(list, '#p')).toBe('#p/10')
-  }
-  // numeric comparison: 10 > 9 regardless of order
-  expect(downIntegerChild(['#p/9', '#p/10'], '#p')).toBe('#p/10')
-  expect(downIntegerChild(['#p/10', '#p/9'], '#p')).toBe('#p/10')
-  // single child 0 (falsy integer value)
-  expect(downIntegerChild(['#p/0'], '#p')).toBe('#p/0')
-  // mixed named and numbered labels: ignores non-numbers and picks highest number
-  expect(downIntegerChild(['#p/z', '#p/2', '#p/10', '#p/a'], '#p')).toBe('#p/10')
-  // equal-number tie breaks deterministically by label regardless of input order
-  expect(downIntegerChild(['#p/01', '#p/1'], '#p')).toBe('#p/1')
-  expect(downIntegerChild(['#p/1', '#p/01'], '#p')).toBe('#p/1')
-  // no direct integer children of parent: undefined (falls through to existing named-child choice)
-  expect(downIntegerChild([], '#p')).toBeUndefined()
-  expect(downIntegerChild(['#p/a', '#p/b', '#p/10a', '#p/-1', '#p/1.5'], '#p')).toBeUndefined()
-  expect(downIntegerChild(['#p/0/99', '#other/99', '#p'], '#p')).toBeUndefined()
-  expect(downIntegerChild(['#p/9', '#p/plan-b'], '#p/branch')).toBeUndefined()
 })
 
 test('isNameOnlyContent: distinguishes label-only items from items with any visible content', () => {

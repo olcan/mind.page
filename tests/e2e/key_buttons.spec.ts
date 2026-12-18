@@ -19,7 +19,7 @@ const shot = async (page: Page, name: string, clip?: { x: number; y: number; wid
 // phases: (a) on a desktop, an install after the page's welcome draws the row hidden, and a
 // desktop never shows it; (b) a phone shows it: seven round buttons along the window's bottom
 // edge, left of the sparkle's place, each one hit by a tap at its centre, none over the header;
-// (c) the arrows: Down to the first child, Right and Left through the siblings (and around),
+// (c) the arrows: Down to the highest numbered child, Right and Left through the siblings (and around),
 // Up to the parent; (d) the create button is Shift+Enter: from the window a child of the named
 // item with its editor focused, and in that focused editor the editor's own save, which waits
 // for the modifier's release; (e) the scroll buttons are Ctrl+Alt+Up and Ctrl+Alt+Down: to the
