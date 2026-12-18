@@ -32,11 +32,13 @@ export async function handle({ event, resolve }) {
     // a vendoring server (VENDOR_DIR: a lane server of the e2e gate) serves the shell with its cdn
     // origins pointed at its own /vendor/ route (src/server/vendor_shell.js); every other server,
     // the cloud function included, serves the shell as written; a `t` start address (/t/, /0t/..
-    // /9t/) adds viewport-fit=cover and the iOS black-translucent status bar tag in the head
+    // /9t/) marks <html> with data-translucent and adds viewport-fit=cover and the iOS
+    // black-translucent status bar tag in the head
     transformPageChunk: ({ html }) => {
       let page = html
       if (translucent) {
         page = page
+          .replace(/<html(?=[\s>])/, '<html data-translucent')
           .replace(/(<meta name="viewport" content="[^"]*)(" \/>)/, '$1,viewport-fit=cover$2')
           .replace(/(<meta name="apple-mobile-web-app-capable" content="yes" \/>)/, `$1\n    ${STATUS_BAR_META}`)
       }

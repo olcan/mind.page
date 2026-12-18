@@ -263,7 +263,7 @@ test.describe('pwa scopes', () => {
     })
   }
 
-  test('t prefixes add viewport-fit=cover and black-translucent status bar; other prefixes stay unchanged; combined letters are 404', async ({
+  test('t prefixes add data-translucent, viewport-fit=cover and black-translucent status bar; other prefixes stay unchanged; combined letters are 404', async ({
     request,
   }) => {
     const baseViewport = 'width=device-width,initial-scale=1,maximum-scale=1,user-scalable=0'
@@ -275,6 +275,7 @@ test.describe('pwa scopes', () => {
       expect(res.status(), prefix).toBe(200)
       const html = await res.text()
       expect(html, `${prefix} serves the app shell`).toMatch(/<div id="?sapper"?[ >]/)
+      expect(html, `${prefix} marks <html> with data-translucent`).toMatch(/<html data-translucent\b/)
       expect(html.match(/<meta name="viewport"/g) ?? [], `${prefix} has one viewport tag`).toHaveLength(1)
       expect(html, `${prefix} adds viewport-fit=cover`).toContain(`<meta name="viewport" content="${coverViewport}" />`)
       expect(html, `${prefix} adds black-translucent status bar tag`).toContain(statusBarTag)
@@ -285,6 +286,7 @@ test.describe('pwa scopes', () => {
       const res = await request.get(prefix)
       expect(res.status(), prefix).toBe(200)
       const html = await res.text()
+      expect(html, `${prefix} has no translucent mark`).not.toContain('data-translucent')
       expect(html, `${prefix} keeps original viewport`).toContain(`<meta name="viewport" content="${baseViewport}" />`)
       expect(html, `${prefix} has no viewport-fit=cover`).not.toContain('viewport-fit=cover')
       expect(html, `${prefix} has no status bar style tag`).not.toContain('apple-mobile-web-app-status-bar-style')
@@ -303,10 +305,11 @@ test.describe('pwa scopes', () => {
     }
   })
 
-  test('browser loads the app under /t/ with both head tags and stays under /t/ across reload', async ({ page }) => {
+  test('browser loads the app under /t/ with mark and head tags and stays under /t/ across reload', async ({ page }) => {
     const readHead = () =>
       page.evaluate(() => ({
         pathname: location.pathname,
+        translucent: document.documentElement.hasAttribute('data-translucent'),
         viewportCount: document.querySelectorAll('meta[name="viewport"]').length,
         viewport: document.querySelector('meta[name="viewport"]')?.getAttribute('content') ?? null,
         statusBarCount: document.querySelectorAll('meta[name="apple-mobile-web-app-status-bar-style"]').length,
@@ -315,6 +318,7 @@ test.describe('pwa scopes', () => {
       }))
     const expected = {
       pathname: '/t/',
+      translucent: true,
       viewportCount: 1,
       viewport: 'width=device-width,initial-scale=1,maximum-scale=1,user-scalable=0,viewport-fit=cover',
       statusBarCount: 1,
@@ -327,7 +331,55 @@ test.describe('pwa scopes', () => {
     await page.reload()
     await page.getByText('Stay Anonymous', { exact: true }).click({ timeout: 60_000 })
     await waitForApp(page)
-    expect(await readHead(), 'reloaded page stays under /t/ with both tags').toEqual(expected)
+    expect(await readHead(), 'reloaded page stays under /t/ with mark and head tags').toEqual(expected)
+  })
+
+  test('under /t/ alone the page is as tall as the screen (100vh); / keeps its 100% height', async ({ page, browser }) => {
+    // a short inline height on <html> tells the two rules apart in any browser: a body of 100%
+    // follows it, a body of 100vh keeps the window's height; <html>'s own rule is read from the sheets
+    const read = () => {
+      const rules = Array.from(document.styleSheets).flatMap(sheet => {
+        try {
+          return Array.from(sheet.cssRules)
+        } catch {
+          return []
+        }
+      })
+      const htmlRule = rules.some(
+        rule =>
+          rule instanceof CSSStyleRule &&
+          rule.selectorText.split(',').some(selector => selector.trim() == 'html[data-translucent]') &&
+          rule.style.height == '100vh' &&
+          rule.style.getPropertyPriority('height') == 'important',
+      )
+      document.documentElement.style.setProperty('height', '400px', 'important')
+      const body = document.body.offsetHeight
+      document.documentElement.style.removeProperty('height')
+      return { mark: document.documentElement.hasAttribute('data-translucent'), htmlRule, body, inner: window.innerHeight }
+    }
+    await page.goto('/')
+    await page.getByText('Stay Anonymous', { exact: true }).click({ timeout: 60_000 })
+    await waitForApp(page)
+    const plain = await page.evaluate(read)
+    expect(plain.inner, 'the window is taller than the probe height').toBeGreaterThan(400)
+    expect(plain, '/ has no mark and its body follows <html>').toMatchObject({ mark: false, body: 400 })
+
+    const context = await browser.newContext()
+    try {
+      const marked = await context.newPage()
+      await marked.goto('/t/')
+      await marked.getByText('Stay Anonymous', { exact: true }).click({ timeout: 60_000 })
+      await waitForApp(marked)
+      const tall = await marked.evaluate(read)
+      expect(tall, '/t/ has the mark, the rule on <html>, and a body of 100vh').toEqual({
+        mark: true,
+        htmlRule: true,
+        body: tall.inner,
+        inner: tall.inner,
+      })
+    } finally {
+      await context.close()
+    }
   })
 })
 

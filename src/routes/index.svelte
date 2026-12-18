@@ -15482,6 +15482,13 @@
     scrollbar-width: none !important;
     overflow: auto; /* necessary on iOS */
   }
+  /* a `t` start address (/t/, /0t/../9t/; the server marks its <html>) draws under an iPhone's
+     status bar: there a page of 100% stops short of the screen by the bar's height, one of 100vh
+     does not */
+  :global(html[data-translucent]),
+  :global(html[data-translucent] body) {
+    height: 100vh !important;
+  }
   :global(body::-webkit-scrollbar) {
     display: none;
   }
