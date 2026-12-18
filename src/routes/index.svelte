@@ -10272,28 +10272,33 @@
   // on an active `t` icon the status bar's strip belongs to the column padding above the header (see
   // the styles), and the bar's lower edge cuts the editor's buttons wherever they are, as the screen's
   // edge cuts them elsewhere (the owner, 2026-12-18: "that reshaping should happen as the button
-  // slides under the frost"); what is cut takes no taps
+  // slides under the frost"); what is cut takes no taps. the cut is a share of the row's own rendered
+  // height: /_zoom scales the items and not the veil, so px of the window are not px of the row.
+  // refreshed at every scroll and at every resize (the padding above the header is 85vh high, so a
+  // window that grows moves the row with no scroll at all)
   function cutHeaderButtons() {
     const row = headerdiv?.querySelector('.editor .buttons') as HTMLElement
     const veil = document.querySelector('.top-veil') as HTMLElement
     if (!row || !veil) return
-    const cut = Math.max(0, Math.min(row.offsetHeight, veil.offsetHeight - row.getBoundingClientRect().top))
-    row.style.clipPath = cut > 0 ? `inset(${cut}px 0 0 0)` : ''
+    const rect = row.getBoundingClientRect()
+    const cut = rect.height > 0 ? Math.max(0, Math.min(1, (veil.offsetHeight - rect.top) / rect.height)) : 0
+    row.style.clipPath = cut > 0 ? `inset(${(cut * 100).toFixed(2)}% 0 0 0)` : ''
   }
 
-  // a tap that REACHES that strip is told once per page: the phone keeps those taps for itself today,
-  // and the owner wants to see the day it stops (2026-12-18: "so i can tell if this is fixed in
-  // future"). the tap itself goes on to what lies under the strip. told at the tap's click, its
-  // last event: an alert opened at the pointer's press is closed again by that same tap's click
+  // a tap received in that strip is told once per page (the owner, 2026-12-18, of the taps that their
+  // phone keeps for itself there: "so i can tell if this is fixed in future"). the tap itself goes
+  // on to what lies under the strip. told at the tap's click, its last event: an alert opened at the
+  // pointer's press is closed again by that same tap's click. only a real press counts: a click made
+  // by code (the route dispatches bare click events itself, and an item may call click()) or by a
+  // key has no place of its own, and must not spend the one notice
   let topStripTapTold = false
   function onTopStripClick(e: MouseEvent) {
     if (!translucent || topStripTapTold) return
+    if (!e.isTrusted || !(e.detail > 0)) return
     const veil = document.querySelector('.top-veil') as HTMLElement
-    if (!veil || e.clientY >= veil.offsetHeight) return
+    if (!veil || !(e.clientY >= 0 && e.clientY < veil.offsetHeight)) return
     topStripTapTold = true
-    _modal_alert(
-      `a tap reached the status bar's strip, ${Math.round(e.clientY)} px from the top: this device delivers taps there now`
-    )
+    _modal_alert(`a tap was received in the status bar's strip, ${Math.round(e.clientY)} px from the top`)
   }
 
   function onScroll() {
@@ -10353,6 +10358,7 @@
   let lastResizeTime = 0
   function onResize() {
     lastResizeTime = Date.now()
+    if (translucent) cutHeaderButtons()
   }
 
   function onStatusClick(e) {

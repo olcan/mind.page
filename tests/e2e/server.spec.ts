@@ -409,7 +409,22 @@ test.describe('pwa scopes', () => {
         hitUnderVeilIsPadding: !!hitAtBar?.classList.contains('column-padding'),
         headerPointer: getComputedStyle(header).pointerEvents,
         historyTop: getComputedStyle(document.querySelector('.header .history') as HTMLElement).top,
-        buttonsCut: Math.round(parseFloat((buttons.style.clipPath.match(/inset\(([\d.]+)px/) || [])[1] ?? '0')),
+        // the strip behind the header's padding is the column padding's own ::after, in its color
+        strip: (() => {
+          const pad = document.querySelector('.column .column-padding') as HTMLElement
+          const after = getComputedStyle(pad, '::after')
+          return after.content == 'none' ? null : { height: after.height, sameColor: after.backgroundColor == getComputedStyle(pad).backgroundColor }
+        })(),
+        // the cut is a share of the row's rendered height (px here, rounded); what is cut takes no
+        // hit, and the Create button's label, below the cut, does
+        buttonsCut: Math.round(
+          (parseFloat((buttons.style.clipPath.match(/inset\(([\d.]+)%/) || [])[1] ?? '0') / 100) * buttons.getBoundingClientRect().height,
+        ),
+        createHits: (() => {
+          const r = (document.querySelector('.header .editor .buttons .create') as HTMLElement).getBoundingClientRect()
+          const at = (y: number) => !!document.elementFromPoint(r.left + r.width / 2, y)?.classList.contains('create')
+          return { cutPart: at(r.top + 4), label: at(r.bottom - 6) }
+        })(),
       }
     }
 
@@ -429,7 +444,7 @@ test.describe('pwa scopes', () => {
       return { context, page, cdp }
     }
 
-    // 1. /t/ in a browser tab (standalone unset) with 82 px top inset set BEFORE boot: stays ordinary
+    // 1. /t/ in a browser tab (standalone false) with 82 px top inset set BEFORE boot: stays ordinary
     const tabRun = await openInMode(false, '/t/', 82)
     try {
       const tab = await tabRun.page.evaluate(read)
@@ -450,7 +465,9 @@ test.describe('pwa scopes', () => {
         hitUnderVeilIsPadding: false,
         headerPointer: 'auto',
         historyTop: '0px',
+        strip: null,
         buttonsCut: 0,
+        createHits: { cutPart: false, label: true }, // (in a tab the screen's own edge hides the row's top 16 px)
       })
     } finally {
       await tabRun.context.close()
@@ -482,41 +499,83 @@ test.describe('pwa scopes', () => {
         hitUnderVeilIsPadding: true,
         headerPointer: 'none',
         historyTop: '82px',
+        strip: { height: '82px', sameColor: true },
         buttonsCut: 16,
+        createHits: { cutPart: false, label: true },
       })
 
-      // a tap that reaches the bar's strip lands on the column padding: it is told once per page (no
-      // phone delivers such a tap today), the box takes no focus, and the page stays at the header
+      // a tap received in the bar's strip lands on the column padding and is told once per page. a
+      // click that is no press (the route dispatches bare click events itself; an item may call
+      // click()) is not told and does not spend the notice
       const frames = () => iconRun.page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+      const shown = () => iconRun.page.evaluate(() => document.querySelectorAll('.background.visible').length)
+      await iconRun.page.evaluate(() => {
+        document.body.dispatchEvent(new Event('click', { bubbles: true }))
+        document.body.click()
+      })
+      await frames()
+      expect(await shown(), 'a click made by code is not told').toBe(0)
       await iconRun.page.touchscreen.tap(195, 40)
       await expect(iconRun.page.locator('.background.visible .modal')).toContainText(
-        "a tap reached the status bar's strip, 40 px from the top",
+        "a tap was received in the status bar's strip, 40 px from the top",
       )
       await iconRun.page.locator('.background.visible').click({ position: { x: 4, y: 700 } }) // an alert has no buttons
       await expect(iconRun.page.locator('.background.visible')).toHaveCount(0)
-      await iconRun.page.touchscreen.tap(195, 60)
+      // a second tap, with the page pulled down by 30 px first: the padding's own handler takes it (the
+      // page returns to the header), the box takes no focus, and nothing is told again
+      const off = () =>
+        iconRun.page.evaluate(() => Math.round(document.body.scrollTop) - (document.querySelector('.header') as HTMLElement).offsetTop)
+      await iconRun.page.evaluate(() => document.body.scrollBy(0, -30))
       await frames()
-      const afterTaps = await iconRun.page.evaluate(() => ({
-        told: document.querySelectorAll('.background.visible').length,
-        active: document.activeElement?.tagName,
-        off: Math.round(document.body.scrollTop) - (document.querySelector('.header') as HTMLElement).offsetTop,
-      }))
-      expect(afterTaps, 'a second tap is not told; the taps leave the focus and the page alone').toEqual({
-        told: 0,
-        active: 'BODY',
-        off: 0,
-      })
+      expect(await off(), 'pulled down before the tap').toBe(-30)
+      await iconRun.page.touchscreen.tap(195, 60)
+      await expect.poll(off, { message: 'the padding takes the tap: back at the header' }).toBe(0)
+      expect(
+        await iconRun.page.evaluate(() => ({ told: document.querySelectorAll('.background.visible').length, active: document.activeElement?.tagName })),
+        'the second tap is not told and leaves the focus alone',
+      ).toEqual({ told: 0, active: 'BODY' })
 
       // the bar's lower edge cuts the buttons wherever they are: whole when the page is pulled down
       // by 30 px, deeper when it is 10 px past its rest, and as before back at rest
-      const cutAfter = (by: number) =>
-        iconRun.page.evaluate(async by => {
-          document.body.scrollBy(0, by)
-          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+      const cutNow = () =>
+        iconRun.page.evaluate(() => {
           const row = document.querySelector('.header .editor .buttons') as HTMLElement
-          return Math.round(parseFloat((row.style.clipPath.match(/inset\(([\d.]+)px/) || [])[1] ?? '0'))
-        }, by)
+          return Math.round((parseFloat((row.style.clipPath.match(/inset\(([\d.]+)%/) || [])[1] ?? '0') / 100) * row.getBoundingClientRect().height)
+        })
+      const cutAfter = async (by: number) => {
+        await iconRun.page.evaluate(by => document.body.scrollBy(0, by), by)
+        await frames()
+        return cutNow()
+      }
       expect([await cutAfter(-30), await cutAfter(40), await cutAfter(-10)], 'the cut follows the scroll').toEqual([0, 26, 16])
+
+      // a window that grows moves the row with no scroll at all (the padding above the header is 85vh
+      // high): 30 px past its rest the row is cut whole; grown by 256 px at the same width, with the
+      // browser's scroll anchoring off, it stands clear of the bar and must come out whole and tappable
+      expect(await cutAfter(30), 'the whole row is under the bar').toBe(38)
+      const before = await iconRun.page.evaluate(() => {
+        document.body.style.overflowAnchor = 'none'
+        return Math.round(document.body.scrollTop)
+      })
+      await iconRun.page.setViewportSize({ width: 390, height: 1100 })
+      await expect.poll(cutNow, { message: 'the cut is refreshed at the resize' }).toBe(0)
+      expect(
+        await iconRun.page.evaluate(() => {
+          const r = (document.querySelector('.header .editor .buttons .create') as HTMLElement).getBoundingClientRect()
+          return {
+            scrolled: Math.round(document.body.scrollTop),
+            belowBar: r.top > 82,
+            createTakesHit: !!document.elementFromPoint(r.left + r.width / 2, r.top + 4)?.classList.contains('create'),
+          }
+        }),
+        'no scroll happened; the row stands below the bar and takes a hit at its top',
+      ).toEqual({ scrolled: before, belowBar: true, createTakesHit: true })
+      await iconRun.page.setViewportSize({ width: 390, height: 844 })
+      await iconRun.page.evaluate(() => {
+        document.body.style.overflowAnchor = ''
+        document.body.scrollTo(0, (document.querySelector('.header') as HTMLElement).offsetTop)
+      })
+      await expect.poll(cutNow, { message: 'back at rest in the first window' }).toBe(16)
 
       // the inset drops from 82 to 0 on the same page (a change of the CSS inset alone, not a turn of
       // the window): the box returns to 0, the veil to 0 height
