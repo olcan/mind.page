@@ -577,6 +577,38 @@ test.describe('pwa scopes', () => {
       })
       await expect.poll(cutNow, { message: 'back at rest in the first window' }).toBe(16)
 
+      // under the zoom command the header, its history and the padding's strip live inside the zoomed
+      // container, and the veil does not: the inset is converted once, so that at 0.75 the box still
+      // starts at the veil's lower edge, the strip is as high as the veil, and the Create button's
+      // label, below the bar, takes a hit (unconverted, the whole button row sat under the bar)
+      const zoomTo = async (z: string) => {
+        await iconRun.page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
+        await iconRun.page.locator('#textarea-mindbox').fill(z ? `/_zoom ${z}` : '/_zoom')
+        await iconRun.page.locator('#textarea-mindbox').press('Shift+Enter')
+        await expect
+          .poll(() => iconRun.page.evaluate(() => getComputedStyle(document.querySelector('.items')!).zoom), { message: `zoom ${z || 'cleared'}` })
+          .toBe(z || '1')
+        await iconRun.page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+      }
+      const outer = (px: string, z: number) => Math.round(parseFloat(px) * z)
+      await zoomTo('0.75')
+      await expect.poll(async () => (await iconRun.page.evaluate(read)).boxTop, { message: 'at 0.75 the box rests at the bar\'s lower edge' }).toBe(82)
+      const zoomed = await iconRun.page.evaluate(read)
+      expect(
+        {
+          veil: zoomed.veilRect?.height,
+          pad: outer(zoomed.pad, 0.75),
+          history: outer(zoomed.historyTop, 0.75),
+          strip: outer(zoomed.strip!.height, 0.75),
+          cut: zoomed.buttonsCut,
+          createHits: zoomed.createHits,
+        },
+        'at 0.75 the inset inside the zoomed container still renders as the veil\'s 82 px, and Create is usable below the bar',
+      ).toEqual({ veil: 82, pad: 82, history: 82, strip: 82, cut: 12, createHits: { cutPart: false, label: true } })
+      await zoomTo('')
+      await expect.poll(cutNow, { message: 'the zoom cleared: back at rest' }).toBe(16)
+      expect((await iconRun.page.evaluate(read)).pad, 'the zoom cleared: the padding is the inset again').toBe('82px')
+
       // the inset drops from 82 to 0 on the same page (a change of the CSS inset alone, not a turn of
       // the window): the box returns to 0, the veil to 0 height
       await iconRun.cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0 } })

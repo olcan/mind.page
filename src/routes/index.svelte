@@ -2344,13 +2344,11 @@
   // the factor that `/_zoom` applies to the items' container: its computed `zoom`, read back where
   // the zoom is set (updateItemLayout); 1 without one
   let zoomFactor = 1
-  // the scroll position of `document.body` at which `elem`'s top meets the window's top: its
-  // `offsetTop`, as ever, times the zoom's factor. The header, the items and the toggles live
-  // inside the zoomed container, where an element's layout offsets are local, unzoomed pixels,
-  // while the body that scrolls is not zoomed. Without a zoom the factor is 1 and this IS
-  // `offsetTop`: nothing then depends on how an engine measures a zoomed element (a first form
-  // took the positions from rectangles: without a zoom that gave fractions and, in three tested
-  // orders, other places than before)
+  // an element's offset in its column, in the body's pixels: `offsetTop` times the zoom's factor
+  // (the header, the items and the toggles live inside the zoomed container, whose layout offsets
+  // are local, unzoomed pixels; the body that scrolls is not zoomed). Without a zoom this IS
+  // `offsetTop`, whole numbers included, and it keeps what the column does not count, such as
+  // the 10 px that the camera view adds above the column (a rectangle would include them)
   function scrollTopOf(elem: Element | null): number {
     return elem ? (elem as HTMLElement).offsetTop * zoomFactor : 0
   }
@@ -2603,6 +2601,7 @@
       const wasAtTop = headerScrolled && scrolledToTop()
       itemsdiv.style.zoom = nextZoom
       zoomFactor = parseFloat(getComputedStyle(itemsdiv).zoom) || 1
+      itemsdiv.style.setProperty('--zoom-factor', String(zoomFactor)) // (the `t` icon's inset, below, is divided by it)
       lastZoomElem = itemsdiv
       lastAppliedZoom = nextZoom
       if (wasAtTop && headerdiv && itemsdiv.style.zoom != prevZoom) scrollTo(scrollTopOf(headerdiv))
@@ -15772,15 +15771,20 @@
      taps on its own area through to it, and the history hangs from the frame's top again. the
      header's place does not change with the bar's height. the editor's buttons are cut at the
      bar's lower edge by cutHeaderButtons */
+  /* the bar's inset in the pixels of the zoomed items' container (`--zoom-factor`, set with the
+     zoom): its header padding, history and padding strip then match the veil, which is outside it */
+  :global(html[data-translucent='active']) .items {
+    --local-top-inset: calc(env(safe-area-inset-top, 0px) / var(--zoom-factor, 1));
+  }
   :global(html[data-translucent='active']) .header {
-    padding-top: env(safe-area-inset-top, 0px);
+    padding-top: var(--local-top-inset);
     pointer-events: none;
   }
   :global(html[data-translucent='active']) .header > :global(*) {
     pointer-events: auto;
   }
   :global(html[data-translucent='active']) .header .history {
-    top: env(safe-area-inset-top, 0px);
+    top: var(--local-top-inset);
   }
   :global(html[data-translucent='active']) .column:first-child .column-padding {
     position: relative;
@@ -15791,7 +15795,7 @@
     top: 100%;
     left: 0;
     right: 0;
-    height: env(safe-area-inset-top, 0px);
+    height: var(--local-top-inset);
     background: inherit;
   }
   .header-container {
