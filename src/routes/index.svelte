@@ -2684,6 +2684,12 @@
     // target at first layout. retrying on the next layout pass costs nothing and self-corrects
     if (headerdiv && !headerScrolled) {
       scrollTo(headerdiv.offsetTop)
+      // on an active `t` icon (100vh body), if innerHeight starts shorter than body at boot,
+      // scrollTo's offset undershoots headerdiv.offsetTop and a later resize alone does not re-lay
+      // out; try scrolling straight to the header once and keep the landing check below
+      if (translucent && document.body.scrollTop < headerdiv.offsetTop - 2) {
+        document.body.scrollTo(0, headerdiv.offsetTop)
+      }
       // 2px tolerance, not 1: scrollTo lands a FRACTIONAL scrollTop (device-pixel
       // quantization) while offsetTop is integer-rounded, so the gap can reach ~2px --
       // observed live 2026-08-31 (scrollTop 1251.82 vs offsetTop 1253), which left
@@ -9073,8 +9079,9 @@
 
   const android = isAndroid()
   const ios = isIOS()
-  // a `t` start address: the server marked <html> (hooks.server.js); the page draws under an iPhone's status bar
-  const translucent = isClient && document.documentElement.hasAttribute('data-translucent')
+  // an active `t` Home Screen icon: the server marked <html> (hooks.server.js) and the early
+  // script in app.html promoted it to 'active' only when navigator.standalone === true
+  const translucent = isClient && document.documentElement.dataset.translucent === 'active'
 
   function deleteItem(index, confirm_delete = null, confirm_msg = null): boolean {
     if (fixed) {
@@ -14941,6 +14948,9 @@
   {#if ios && !translucent}
     <!-- the top edge on iOS: a strip under the header in the header's color while covered, then the page's background (see .top-edge in the styles) -->
     <div class="top-edge" class:scrolled={!topEdgeHeaderCovered} class:focused aria-hidden="true"></div>
+  {:else if translucent}
+    <!-- subtle translucent veil over the unclickable iOS status-bar strip on an active `t` icon (see .top-veil in the styles) -->
+    <div class="top-veil" aria-hidden="true"></div>
   {/if}
   <div
     class="items"
@@ -15484,11 +15494,12 @@
     scrollbar-width: none !important;
     overflow: auto; /* necessary on iOS */
   }
-  /* a `t` start address (/t/, /0t/../9t/; the server marks its <html>) draws under an iPhone's
-     status bar: there a page of 100% stops short of the screen by the bar's height, one of 100vh
-     does not (the header's own padding for the bar is at .header, below) */
-  :global(html[data-translucent]),
-  :global(html[data-translucent] body) {
+  /* an active `t` Home Screen icon (/t/, /0t/../9t/ promoted to 'active' in app.html when
+     navigator.standalone === true) draws under an iPhone's status bar: there a page of 100% stops
+     short of the screen by the bar's height, one of 100vh does not (the header's own padding for
+     the bar is at .header, below) */
+  :global(html[data-translucent='active']),
+  :global(html[data-translucent='active'] body) {
     height: 100vh !important;
   }
   :global(body::-webkit-scrollbar) {
@@ -15633,15 +15644,30 @@
   .top-edge.scrolled.focused {
     background-color: var(--page-focused-background); /* matches .items.focused */
   }
+  /* subtle dark veil over the unclickable iOS status-bar strip on an active `t` icon: fixed above
+     scrolled items, item menus/badges (z-index 1..3), and the header/console (z-index 10), below
+     modals (Modal.svelte, z-index 100) and app overlays (z-index 88..1100); zero height wherever
+     the top safe-area inset is zero, and never catches pointers */
+  .top-veil {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: env(safe-area-inset-top, 0px);
+    z-index: 20;
+    background: rgba(0, 0, 0, 0.4);
+    pointer-events: none;
+  }
   .header {
     max-width: 100%;
     position: relative; /* for .history to attach to top */
   }
-  /* under a `t` start address the phone keeps taps on its status bar's strip for itself (the owner,
-     2026-12-17: "unable to click app under top bar"): a transparent padding of the bar's height rests
-     the header's content just below the bar, while the header's top stays the scroll's target and
-     scrolled notes pass under the bar (the iOS top-edge strip is left out there: see the markup) */
-  :global(html[data-translucent]) .header {
+  /* on an active `t` Home Screen icon the phone keeps taps on its status bar's strip for itself
+     (the owner, 2026-12-17: "unable to click app under top bar"): a transparent padding of the
+     bar's height rests the header's content just below the bar, while the header's top stays the
+     scroll's target and scrolled notes pass under the bar (the iOS top-edge strip is left out
+     there and replaced by .top-veil: see the markup) */
+  :global(html[data-translucent='active']) .header {
     padding-top: env(safe-area-inset-top, 0px);
   }
   .header-container {

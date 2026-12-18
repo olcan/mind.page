@@ -42,6 +42,11 @@
         document.documentElement.appendChild(probe)
         if (probe.offsetWidth > probe.clientWidth) document.documentElement.classList.add('classic-scrollbars')
         probe.remove()
+        // promote the server's bare `data-translucent` mark to `active` only when running as an
+        // installed iOS Home Screen app; a browser tab at /t/, desktop, and Android stay ordinary
+        if (document.documentElement.hasAttribute('data-translucent') && navigator.standalone === true) {
+          document.documentElement.dataset.translucent = 'active'
+        }
       }
     </script>
     <link rel="stylesheet" href="/global.css" />

@@ -269,13 +269,23 @@ test.describe('pwa scopes', () => {
     const baseViewport = 'width=device-width,initial-scale=1,maximum-scale=1,user-scalable=0'
     const coverViewport = `${baseViewport},viewport-fit=cover`
     const statusBarTag = '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />'
+    // restrict raw mark checks to the opening <html> tag (app.html's early script names the attribute)
+    const openHtmlTag = (html: string, label: string) => {
+      const match = html.match(/<html\b[^>]*>/i)
+      expect(match, `${label} has an opening <html> tag`).not.toBeNull()
+      return match![0]
+    }
 
     for (const prefix of ['/t/', '/3t/']) {
       const res = await request.get(prefix)
       expect(res.status(), prefix).toBe(200)
       const html = await res.text()
+      const htmlTag = openHtmlTag(html, prefix)
       expect(html, `${prefix} serves the app shell`).toMatch(/<div id="?sapper"?[ >]/)
-      expect(html, `${prefix} marks <html> with data-translucent`).toMatch(/<html data-translucent\b/)
+      expect(htmlTag, `${prefix} marks opening <html> with bare data-translucent`).toMatch(
+        /^<html\b[^>]*\bdata-translucent(?=[\s>])/,
+      )
+      expect(htmlTag, `${prefix} server mark is bare, not active`).not.toMatch(/\bdata-translucent=/)
       expect(html.match(/<meta name="viewport"/g) ?? [], `${prefix} has one viewport tag`).toHaveLength(1)
       expect(html, `${prefix} adds viewport-fit=cover`).toContain(`<meta name="viewport" content="${coverViewport}" />`)
       expect(html, `${prefix} adds black-translucent status bar tag`).toContain(statusBarTag)
@@ -286,7 +296,9 @@ test.describe('pwa scopes', () => {
       const res = await request.get(prefix)
       expect(res.status(), prefix).toBe(200)
       const html = await res.text()
-      expect(html, `${prefix} has no translucent mark`).not.toContain('data-translucent')
+      expect(openHtmlTag(html, prefix), `${prefix} opening <html> has no translucent mark`).not.toContain(
+        'data-translucent',
+      )
       expect(html, `${prefix} keeps original viewport`).toContain(`<meta name="viewport" content="${baseViewport}" />`)
       expect(html, `${prefix} has no viewport-fit=cover`).not.toContain('viewport-fit=cover')
       expect(html, `${prefix} has no status bar style tag`).not.toContain('apple-mobile-web-app-status-bar-style')
@@ -305,11 +317,14 @@ test.describe('pwa scopes', () => {
     }
   })
 
-  test('browser loads the app under /t/ with mark and head tags and stays under /t/ across reload', async ({ page }) => {
+  test('browser loads the app under /t/ with bare mark and head tags and stays under /t/ across reload', async ({
+    page,
+  }) => {
     const readHead = () =>
       page.evaluate(() => ({
         pathname: location.pathname,
-        translucent: document.documentElement.hasAttribute('data-translucent'),
+        // bare server mark on opening <html>; browser tab does NOT promote it to 'active'
+        translucent: document.documentElement.getAttribute('data-translucent'),
         viewportCount: document.querySelectorAll('meta[name="viewport"]').length,
         viewport: document.querySelector('meta[name="viewport"]')?.getAttribute('content') ?? null,
         statusBarCount: document.querySelectorAll('meta[name="apple-mobile-web-app-status-bar-style"]').length,
@@ -318,7 +333,7 @@ test.describe('pwa scopes', () => {
       }))
     const expected = {
       pathname: '/t/',
-      translucent: true,
+      translucent: '',
       viewportCount: 1,
       viewport: 'width=device-width,initial-scale=1,maximum-scale=1,user-scalable=0,viewport-fit=cover',
       statusBarCount: 1,
@@ -327,82 +342,210 @@ test.describe('pwa scopes', () => {
     await page.goto('/t/')
     await page.getByText('Stay Anonymous', { exact: true }).click({ timeout: 60_000 })
     await waitForApp(page)
-    expect(await readHead(), 'initial load under /t/').toEqual(expected)
+    expect(await readHead(), 'initial load under /t/ in a tab').toEqual(expected)
     await page.reload()
     await page.getByText('Stay Anonymous', { exact: true }).click({ timeout: 60_000 })
     await waitForApp(page)
-    expect(await readHead(), 'reloaded page stays under /t/ with mark and head tags').toEqual(expected)
+    expect(await readHead(), 'reloaded tab stays under /t/ with bare mark and head tags').toEqual(expected)
   })
 
-  test('under /t/ alone: the page is as tall as the screen (100vh), the header rests below the status bar, no iOS top edge', async ({
+  test('/t/ rules (100vh heights, safe-area padding, veil, no top edge) act only in the installed app, track inset, and never activate on /', async ({
     browser,
   }) => {
-    // an iPhone as the app tells one (navigator.platform), with a top inset of 82 px as under its status bar
-    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
-    await context.addInitScript(() => Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' }))
-    // a short inline height on <html> tells the two height rules apart in any browser: a body of 100%
-    // follows it, a body of 100vh keeps the window's height; <html>'s own rule is read from the sheets
+    // two height probes by live cascade (no stylesheet walk):
+    // 1. a temporary last `html { height: 400px !important }` rule beats static/global.css (0,0,1)
+    //    by order but loses to `html[data-translucent='active']` (0,1,1) by specificity;
+    // 2. an inline `!important` height on <html> forces <html> to 400 px so a `body` of 100% follows
+    //    it while `html[data-translucent='active'] body { height: 100vh !important }` keeps innerHeight
     const read = () => {
-      const rules = Array.from(document.styleSheets).flatMap(sheet => {
-        try {
-          return Array.from(sheet.cssRules)
-        } catch {
-          return []
-        }
-      })
-      const htmlRule = rules.some(
-        rule =>
-          rule instanceof CSSStyleRule &&
-          rule.selectorText.split(',').some(selector => selector.trim() == 'html[data-translucent]') &&
-          rule.style.height == '100vh' &&
-          rule.style.getPropertyPriority('height') == 'important',
-      )
+      const probeStyle = document.createElement('style')
+      probeStyle.textContent = 'html { height: 400px !important; }'
+      document.head.appendChild(probeStyle)
+      const rootHeight = document.documentElement.offsetHeight
+      probeStyle.remove()
+
       document.documentElement.style.setProperty('height', '400px', 'important')
-      const body = document.body.offsetHeight
+      const bodyHeight = document.body.offsetHeight
       document.documentElement.style.removeProperty('height')
+
       const header = document.querySelector('.header') as HTMLElement
       const box = document.querySelector('.header-container') as HTMLElement
+      const veil = document.querySelector('.top-veil') as HTMLElement | null
+      const veilStyle = veil ? getComputedStyle(veil) : null
+      const veilRect = veil ? veil.getBoundingClientRect() : null
+      const hitAtBar = document.elementFromPoint(Math.floor(window.innerWidth / 2), 20)
       return {
-        mark: document.documentElement.hasAttribute('data-translucent'),
-        htmlRule,
-        body,
+        mark: document.documentElement.getAttribute('data-translucent'),
+        rootHeight,
+        bodyHeight,
         inner: window.innerHeight,
         pad: getComputedStyle(header).paddingTop,
         padColor: getComputedStyle(header).backgroundColor,
         boxTop: Math.round(box.getBoundingClientRect().top),
         topEdges: document.querySelectorAll('.top-edge').length,
+        veils: document.querySelectorAll('.top-veil').length,
+        veilRect: veilRect
+          ? {
+              top: Math.round(veilRect.top),
+              left: Math.round(veilRect.left),
+              width: Math.round(veilRect.width),
+              height: Math.round(veilRect.height),
+            }
+          : null,
+        veilStyle: veilStyle
+          ? {
+              position: veilStyle.position,
+              bg: veilStyle.backgroundColor,
+              blur: veilStyle.backdropFilter,
+              pointerEvents: veilStyle.pointerEvents,
+              zIndex: veilStyle.zIndex,
+            }
+          : null,
+        veilCatchesPointer: !!veil && (hitAtBar === veil || !!hitAtBar?.closest('.top-veil')),
+        hitUnderVeilIsHeader: !!hitAtBar?.classList.contains('header'),
       }
     }
-    const open = async (path: string) => {
+
+    const openInMode = async (standalone: boolean, path: string, insetTop: number) => {
+      const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+      await context.addInitScript(isStandalone => {
+        Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' })
+        if (isStandalone) Object.defineProperty(Navigator.prototype, 'standalone', { get: () => true })
+      }, standalone)
       const page = await context.newPage()
+      const cdp = await context.newCDPSession(page)
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: insetTop } })
       await page.goto(path)
       await page.getByText('Stay Anonymous', { exact: true }).click({ timeout: 60_000 })
       await waitForApp(page)
-      const cdp = await context.newCDPSession(page)
-      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 82 } })
-      return page.evaluate(read)
+      return { context, page, cdp }
     }
+
+    // 1. /t/ in a browser tab (standalone unset) with 82 px top inset set BEFORE boot: stays ordinary
+    const tabRun = await openInMode(false, '/t/', 82)
     try {
-      const plain = await open('/')
-      expect(plain.inner, 'the window is taller than the probe height').toBeGreaterThan(400)
-      expect(plain, '/ has no mark: its body follows <html>, its header has no padding, the top edge is drawn').toMatchObject({
-        mark: false,
-        body: 400,
+      const tab = await tabRun.page.evaluate(read)
+      expect(tab.inner, 'window is taller than probe height').toBeGreaterThan(400)
+      expect(tab, '/t/ in a browser tab keeps bare mark, normal heights, zero padding, top edge, and no veil').toEqual({
+        mark: '',
+        rootHeight: 400,
+        bodyHeight: 400,
+        inner: tab.inner,
         pad: '0px',
+        padColor: 'rgba(0, 0, 0, 0)',
         boxTop: 0,
         topEdges: 1,
+        veils: 0,
+        veilRect: null,
+        veilStyle: null,
+        veilCatchesPointer: false,
+        hitUnderVeilIsHeader: false,
       })
-      const tall = await open('/t/')
-      expect(tall, '/t/: the mark, a page of 100vh, a transparent padding of the inset over the box, no top edge').toEqual({
-        mark: true,
-        htmlRule: true,
-        body: tall.inner,
-        inner: tall.inner,
+    } finally {
+      await tabRun.context.close()
+    }
+
+    // 2. /t/ as an installed Home Screen app (standalone === true) with 82 px inset set BEFORE boot
+    const iconRun = await openInMode(true, '/t/', 82)
+    try {
+      const icon = await iconRun.page.evaluate(read)
+      expect(icon, '/t/ installed app activates 100vh heights, 82 px header padding, no strip, and 82 px passive veil').toEqual({
+        mark: 'active',
+        rootHeight: icon.inner,
+        bodyHeight: icon.inner,
+        inner: icon.inner,
         pad: '82px',
         padColor: 'rgba(0, 0, 0, 0)',
         boxTop: 82,
         topEdges: 0,
+        veils: 1,
+        veilRect: { top: 0, left: 0, width: 390, height: 82 },
+        veilStyle: {
+          position: 'fixed',
+          bg: 'rgba(0, 0, 0, 0.4)',
+          blur: 'none',
+          pointerEvents: 'none',
+          zIndex: '20',
+        },
+        veilCatchesPointer: false,
+        hitUnderVeilIsHeader: true,
       })
+
+      // inset drops from 82 to 0 on the same page (e.g. turning sideways): box returns to 0, veil to 0 height
+      await iconRun.cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0 } })
+      const cleared = await iconRun.page.evaluate(() => {
+        const header = document.querySelector('.header') as HTMLElement
+        const box = document.querySelector('.header-container') as HTMLElement
+        const veil = document.querySelector('.top-veil') as HTMLElement
+        return {
+          pad: getComputedStyle(header).paddingTop,
+          boxTop: Math.round(box.getBoundingClientRect().top),
+          veilHeight: Math.round(veil.getBoundingClientRect().height),
+        }
+      })
+      expect(cleared, 'at zero inset the header box returns to 0 and the veil collapses to 0 height').toEqual({
+        pad: '0px',
+        boxTop: 0,
+        veilHeight: 0,
+      })
+
+      // 3. unmarked page (/) running in standalone mode must NOT activate
+      await iconRun.cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 82 } })
+      await iconRun.page.goto('/')
+      await iconRun.page.getByText('Stay Anonymous', { exact: true }).click({ timeout: 60_000 })
+      await waitForApp(iconRun.page)
+      const unmarked = await iconRun.page.evaluate(read)
+      expect(unmarked, 'unmarked / in standalone mode never activates translucent rules').toMatchObject({
+        mark: null,
+        rootHeight: 400,
+        bodyHeight: 400,
+        pad: '0px',
+        boxTop: 0,
+        topEdges: 1,
+        veils: 0,
+      })
+    } finally {
+      await iconRun.context.close()
+    }
+  })
+
+  test('active /t/ icon clears the loading overlay and lands at the header when innerHeight starts 82 short at boot', async ({
+    browser,
+  }) => {
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+    try {
+      await context.addInitScript(() => {
+        Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' })
+        Object.defineProperty(Navigator.prototype, 'standalone', { get: () => true })
+        const own = Object.getOwnPropertyDescriptor(window, 'innerHeight')!
+        Object.defineProperty(window, 'innerHeight', {
+          configurable: true,
+          get: () => (own.get!.call(window) as number) - 82,
+        })
+      })
+      const page = await context.newPage()
+      const cdp = await context.newCDPSession(page)
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 82 } })
+      await page.goto('/t/')
+      await page.getByText('Stay Anonymous', { exact: true }).click({ timeout: 60_000 })
+      await expect.poll(() => page.evaluate(() => window.__rendered), { timeout: 60_000 }).toBe(true)
+      await expect(
+        page.locator('#sapper > .loading'),
+        'loading overlay clears after __rendered despite innerHeight starting 82 short',
+      ).not.toHaveClass(/visible/, { timeout: 5_000 })
+
+      const state = await page.evaluate(() => {
+        const header = document.querySelector('.header') as HTMLElement
+        return {
+          mark: document.documentElement.getAttribute('data-translucent'),
+          innerHeight: window.innerHeight,
+          bodyHeight: document.body.offsetHeight,
+          gap: Math.abs(document.body.scrollTop - header.offsetTop),
+        }
+      })
+      expect(state.mark).toBe('active')
+      expect(state.bodyHeight - state.innerHeight, 'innerHeight was held 82 px shorter than body during boot').toBe(82)
+      expect(state.gap, 'first scroll landed within 2 px of header.offsetTop').toBeLessThanOrEqual(2)
     } finally {
       await context.close()
     }
