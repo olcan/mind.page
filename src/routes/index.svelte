@@ -124,6 +124,35 @@
   let modal
 
   let evalStack = []
+  let replay_log: any[] | null = null
+  function busyItemLabel(id: string): string {
+    const it = items[indexFromId.get(id)]
+    if (it?.labelUnique && typeof it.labelText == 'string' && typeof it.label == 'string' && it.label)
+      return labelTextOf(it.labelText, it.label)
+    return 'id:' + id
+  }
+  // Dedicated diagnostic destination: writes directly to saved native warn (single plain-text arg)
+  // and consoleRecord, bypassing consoleLog so item write_log()/get_log() never copy another item's
+  // name into item text/history. Queues via replay_log during startup to keep order and uid ownership.
+  function warnBusy(line: string) {
+    const nativeWarn = typeof console['_warn'] == 'function' ? console['_warn'] : console.warn
+    nativeWarn.call(console, line)
+    if (replay_log) replay_log.push({ busy: true, time: Date.now(), line, uid: user?.uid ?? null })
+    else consoleRecord.push(Date.now(), 'warn', null, line, user?.uid)
+  }
+  const busyRecord = createBusyRecord({
+    now: () => (typeof performance != 'undefined' ? performance.now() : Date.now()),
+    warn: warnBusy,
+    isHidden: () => typeof document != 'undefined' && document.visibilityState != 'visible',
+  })
+  function withBusy<T>(label: string, fn: () => T): T {
+    busyRecord.start(label)
+    try {
+      return fn()
+    } finally {
+      busyRecord.end()
+    }
+  }
   function addLineNumbers(code) {
     let lineno = 1
     return code
@@ -1903,6 +1932,8 @@
         item(this.id).lastRunTime = Date.now()
         item(this.id).log_options = null
       }
+      const trackBusy = evalStack.length == 0
+      if (trackBusy) busyRecord.start(busyItemLabel(this.id))
       evalStack.push(this.id)
       try {
         // note we pass along eval js and custom 'context' via window using push/pop to allow nested evals
@@ -1933,6 +1964,7 @@
         if (window['_item_eval_js']?.pop() != evaljs_orig) console.error('invalid _item_eval_js')
         if (window['_item_eval_js_full']?.pop() != evaljs) console.error('invalid _item_eval_js_full')
         if (window['_item_eval_context']?.pop() != options['context']) console.error('invalid _item_eval_context')
+        if (trackBusy) busyRecord.end()
       }
     }
 
@@ -1945,7 +1977,7 @@
       log_options = _.merge({ since: Date.now() }, log_options) // set default 'since' for write_log below
       this.running = true
       return update_dom().then(() =>
-        this.resolve(async_func())
+        this.resolve(withBusy(busyItemLabel(this.id), () => async_func()))
           .then(output => {
             if (output !== undefined) this.write(output)
             return output
@@ -1964,6 +1996,8 @@
     // invokes given (sync or async) function after pushing item onto stack
     // re-returns any return value, rethrows (after logging) any errors
     invoke(func) {
+      const trackBusy = evalStack.length == 0
+      if (trackBusy) busyRecord.start(busyItemLabel(this.id))
       evalStack.push(this.id)
       try {
         let out = func()
@@ -1980,6 +2014,7 @@
         throw e
       } finally {
         if (evalStack.pop() != this.id) console.error('invalid stack')
+        if (trackBusy) busyRecord.end()
       }
     }
 
@@ -2048,7 +2083,7 @@
         const promise = (_item.running_tasks[name] = Promise.allSettled([_item.running_tasks[name]]).then(() => {
           try {
             if (_item.tasks[name] != task) return // already cancelled
-            return this.resolve(func())
+            return this.resolve(withBusy(busyItemLabel(this.id), () => func()))
               .then(out => {
                 if (_item.tasks[name] != task) return // already cancelled (output is ignored, _on_done skipped)
                 if (out === null)
@@ -2523,6 +2558,14 @@
   }
 
   function updateItemLayout(earlyReaderScrollTime: number | null = null) {
+    busyRecord.start(BUSY_STEPS.layout)
+    try {
+      return _updateItemLayout(earlyReaderScrollTime)
+    } finally {
+      busyRecord.end()
+    }
+  }
+  function _updateItemLayout(earlyReaderScrollTime: number | null = null) {
     // NOTE: first layout is via checkLayout w/ 0 items, 0 height
     //       second is via initialize -> onEditorChange w/ >0 items, 0 height
     //       subsequent layouts are via onItemResized -> tryLayout w/ >0 items, >0 height
@@ -3577,6 +3620,7 @@
     window['_mindboxApplied'] = editorText // applied query as written (exact case), for item code while a newer draft is debounced
     if (explicitScrollQuery !== null && explicitScrollQuery !== editorText) explicitScrollQuery = null // a new query: its layouts scroll as usual
     const start = Date.now()
+    return withBusy(BUSY_STEPS.search, () => {
     forgetSearch(inertSearchKey(editorText, text)) // the search, where it is applied (its text, and whether a first slash turns it off, below): a change of it forgets the inert sections' manual toggles (src/inert_blocks.ts)
 
     const parsed = parseSearch(text)
@@ -4389,6 +4433,7 @@
       // dispatch warning to avoid writing to items if invoked synchronously, e.g. via _create
       setTimeout(() => console.warn(`onEditorChange took ${elapsed}ms`))
     }
+    })
   }
 
   // deduped console diagnostics for items ranked/bordered by failed _tests (see
@@ -5901,6 +5946,21 @@
 
   let tagCounts = new Map<string, number>()
   function itemTextChanged(
+    index: number,
+    text: string,
+    update_deps = true,
+    run_deps = true,
+    keep_time = false,
+    remote = false
+  ) {
+    busyRecord.start(BUSY_STEPS.index)
+    try {
+      return _itemTextChanged(index, text, update_deps, run_deps, keep_time, remote)
+    } finally {
+      busyRecord.end()
+    }
+  }
+  function _itemTextChanged(
     index: number,
     text: string,
     update_deps = true,
@@ -10735,6 +10795,7 @@
   import { authStateAction } from '../session'
   import { layoutItems, regroupMovesReader } from '../layout'
   import { createConsoleRecord } from '../console_record'
+  import { BUSY_STEPS, createBusyRecord } from '../busy_record'
 
   let consoleLog = []
   const consoleLogMaxSize = 10000
@@ -11756,6 +11817,7 @@
       }
     }
 
+    withBusy(BUSY_STEPS.init, () => {
     indexFromId = new Map<string, number>() // needed for initial itemTextChanged
     items.forEach((item, index) => indexFromId.set(item.id, (item.index = index)))
     items.forEach((item, index) => {
@@ -11827,6 +11889,7 @@
       item.depsString = itemDepsString(item)
       item.styleDepsString = itemStyleDepsString(item)
       item.dependentsString = itemDependentsString(item)
+    })
     })
 
     initItems() // invoke _init on items
@@ -12105,11 +12168,11 @@
       resolve_init = resolve // invoked from initialize()
 
       // set up replay log until .console is set up in onMount
-      let replay_log = []
+      replay_log = []
       log_levels.forEach(verb => {
         console['_' + verb] = console[verb]
         console[verb] = (...args) => {
-          replay_log.push({ verb, args, stack: evalStack.slice(), uid: user?.uid ?? null })
+          replay_log?.push({ verb, args, stack: evalStack.slice(), uid: user?.uid ?? null })
           return console['_' + verb](...args)
         }
       })
@@ -12839,7 +12902,8 @@
           // below, which would otherwise wait forever on a complete cache); metadata-only
           // snapshots are ignored after initialization
           { includeMetadataChanges: true },
-          snapshot => {
+          snapshot =>
+            withBusy(BUSY_STEPS.snapshot, () => {
             // STOPPED, and this callback was already dispatched when unsubscribe ran: firestore
             // cannot retract it. reserve and FAIL a lease so the receipt-ordered chain keeps its
             // slot (a later sealed candidate must not advance past stop's invalidation), then do
@@ -13289,7 +13353,7 @@
             // means every body and handle of this callback has terminalized, and NOTHING read the
             // chain built from it — while chaining callbacks is exactly what deadlocked an admitted
             // change behind a LATER callback's blind change that the candidate scan was waiting for
-          },
+            }),
           error => {
             console.error(error)
             // a terminal listener error means the index no longer tracks the server at all — and
@@ -13396,7 +13460,13 @@
           })
           // replay logs during init (including eval stack)
           const _evalStack = evalStack // restored post-replay
-          replay_log.forEach(entry => {
+          const queued = replay_log
+          replay_log = null
+          queued?.forEach(entry => {
+            if (entry.busy) {
+              consoleRecord.push(entry.time, 'warn', null, entry.line, entry.uid)
+              return
+            }
             evalStack = entry.stack
             replayUid = entry.uid
             console[entry.verb](...entry.args)

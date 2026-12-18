@@ -3508,3 +3508,210 @@ test('encrypted console record: warns/errors before and after wake ride heartbea
     await firestore().doc(`items/${itemId}`).delete().catch(() => {})
   }
 })
+
+test('busy-time warning: keeps item logs clean, strips prose after İ, names dispatched tasks, and logs when hidden', async ({
+  page,
+}) => {
+  const holderId = 'e2e_busy_holder_item'
+  const busyId = 'e2e_busy_probe_item'
+  const cleanLabel = '#İstanbul/İzmir%c%s%o'
+  const pageErrors: string[] = []
+  const busyWarns: { text: string; argsCount: number }[] = []
+  page.on('pageerror', e => pageErrors.push(e.message))
+  page.on('console', msg => {
+    if (msg.type() === 'warning' && msg.text().includes('app: busy ')) {
+      busyWarns.push({ text: msg.text(), argsCount: msg.args().length })
+    }
+  })
+
+  await writeAliceItem(
+    holderId,
+    '#e2e_busy_holder #_async\n```js\nawait new Promise(resolve => { window.__releaseBusyHolder = resolve })\n```'
+  )
+  await writeAliceItem(
+    busyId,
+    `${cleanLabel} travel\n\`\`\`js\nfunction busy_step() { window.__advanceBusyClock(1200) }\n\`\`\``
+  )
+
+  const { decryptWithSecret } = await import('../../src/crypto.js')
+  type DecryptedLine = { time: number; level: string; item: string | null; text: string }
+  let cleanupRefusals = 0
+
+  try {
+    await loadReturning(page)
+    const instanceId = await instanceRecorded(page)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            ({ hId, bId }) =>
+              window.__hiddenAuthoritative &&
+              !!window._item(hId, true) &&
+              !!window._item(bId, true) &&
+              window.__items.every(i => i.savedId && !i.saving),
+            { hId: holderId, bId: busyId }
+          ),
+        { timeout: 15_000 }
+      )
+      .toBe(true)
+
+    // Scoped test clock: advances performance.now() on demand without real 1.2 s spins or reload
+    await page.evaluate(() => {
+      const origDesc = Object.getOwnPropertyDescriptor(performance, 'now')
+      const origNow = performance.now.bind(performance)
+      let offset = 10_000 // > 2 s past startup so startup steps slid out of the window
+      ;(window as any).__restoreBusyClock = () => {
+        if (origDesc) Object.defineProperty(performance, 'now', origDesc)
+        else delete (performance as any).now
+        delete (window as any).__advanceBusyClock
+        delete (window as any).__restoreBusyClock
+      }
+      ;(window as any).__advanceBusyClock = (ms: number) => {
+        offset += ms
+      }
+      Object.defineProperty(performance, 'now', {
+        value: () => origNow() + offset,
+        configurable: true,
+        writable: true,
+      })
+    })
+
+    // Phase 1 (visible): hold item A's async run open while item B's dispatched task keeps the page busy
+    // and an ordinary empty-stack sentinel warning runs, then let A finish and inspect A's _log.
+    await page.evaluate(hId => {
+      ;(window as any).__releaseBusyHolder = null
+      ;(window as any).__holderDone = false
+      Promise.resolve((window._item(hId) as any).eval('', { async: true })).finally(() => {
+        ;(window as any).__holderDone = true
+      })
+    }, holderId)
+    await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseBusyHolder === 'function'), { timeout: 15_000 }).toBe(true)
+
+    await page.evaluate(bId => {
+      console.warn('e2e-busy-sentinel')
+      ;(window as any).__busyTaskDone = false
+      const t = (window._item(bId) as any).dispatch_task(
+        'busy_probe',
+        () => {
+          ;(window as any).__advanceBusyClock(1200)
+        },
+        0
+      )
+      t._on_done = () => {
+        ;(window as any).__busyTaskDone = true
+      }
+    }, busyId)
+    await expect.poll(() => page.evaluate(() => (window as any).__busyTaskDone), { timeout: 15_000 }).toBe(true)
+
+    await page.evaluate(() => (window as any).__releaseBusyHolder())
+    await expect.poll(() => page.evaluate(() => (window as any).__holderDone), { timeout: 15_000 }).toBe(true)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(hId => {
+            const it = window.__items.find(i => i.id == hId) as any
+            return !!it && !it.running && !it.saving && !it.saveTask && !it.unackedWrites?.length
+          }, holderId),
+        { timeout: 15_000 }
+      )
+      .toBe(true)
+
+    const logA = await page.evaluate(hId => (window._item(hId) as any).read('_log') as string, holderId)
+    expect(logA, 'item A _log keeps the ordinary empty-stack sentinel').toContain('e2e-busy-sentinel')
+    expect(logA, 'busy diagnostic never enters item A _log').not.toContain('app: busy')
+    expect(logA, 'item B label never leaks into item A _log').not.toContain('İstanbul')
+    expect(logA, 'item B label never leaks into item A _log').not.toContain('İzmir')
+
+    expect(busyWarns.length, 'dispatched task logs exactly one busy warning').toBe(1)
+    expect(busyWarns[0].argsCount, 'single-arg native warn prevents format-string substitution').toBe(1)
+    const visibleLine = busyWarns[0].text
+    expect(visibleLine.length, 'line stays within 200-char console record bound').toBeLessThanOrEqual(200)
+    expect(visibleLine, 'names only the actual label (no trailing prose after İ) with shorter wording').toMatch(
+      /^app: busy \d+ ms: #İstanbul\/İzmir%c%s%o x[12] (\d+) ms(?:; .+)?$/
+    )
+    expect(visibleLine).not.toContain('#İstanbul/İzmir%c%s%o t')
+    expect(visibleLine).not.toContain('of the last 2 s')
+    expect(visibleLine).not.toMatch(/\(window hidden\)$/)
+
+    // Publish heartbeat and verify the encrypted console record carries the busy line once + sentinel
+    await page.evaluate(() => {
+      localStorage.setItem('mindpage_device_name', 'busy-rec-1')
+      window.dispatchEvent(new Event('storage'))
+    })
+    await expect.poll(async () => (await instanceRecord(instanceId)).device_name ?? null, { timeout: 15_000 }).toBe(
+      'busy-rec-1'
+    )
+    await page.evaluate(() =>
+      Promise.race([
+        window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for busy-rec-1')), 10_000)),
+      ])
+    )
+    const rec1 = await instanceRecord(instanceId)
+    expect(typeof rec1.console).toBe('string')
+    const lines1 = JSON.parse(await decryptWithSecret(rec1.console, secretFor(ALICE, PHRASE))) as DecryptedLine[]
+    const recBusy1 = lines1.filter(l => l.level === 'warn' && l.text.startsWith('app: busy '))
+    expect(recBusy1.length, 'console record holds exactly one busy line').toBe(1)
+    expect(recBusy1[0].item, 'busy line carries null item').toBeNull()
+    expect(recBusy1[0].text, 'console record stores exact plain-text line').toBe(visibleLine)
+    expect(lines1.some(l => l.level === 'warn' && l.text === 'e2e-busy-sentinel'), 'sentinel recorded too').toBe(true)
+
+    // Phase 2 (hidden, same page after advancing past 60 s quiet period): real layout + invoke while hidden
+    busyWarns.length = 0
+    await setVisibility(page, 'hidden')
+    await page.evaluate(bId => {
+      ;(window as any).__advanceBusyClock(65_000)
+      ;(window as any).__layout()
+      ;(window as any).__busyHiddenDone = false
+      setTimeout(() => {
+        ;(window._item(bId) as any).invoke(() => {
+          ;(window as any).__advanceBusyClock(1200)
+        })
+        ;(window as any).__busyHiddenDone = true
+      }, 0)
+    }, busyId)
+    await expect.poll(() => page.evaluate(() => (window as any).__busyHiddenDone), { timeout: 15_000 }).toBe(true)
+
+    expect(busyWarns.length, 'hidden page logs exactly one busy warning').toBe(1)
+    expect(busyWarns[0].argsCount).toBe(1)
+    const hiddenLine = busyWarns[0].text
+    expect(hiddenLine.length).toBeLessThanOrEqual(200)
+    expect(hiddenLine, 'hidden warning ends with (window hidden)').toMatch(
+      /^app: busy \d+ ms: #İstanbul\/İzmir%c%s%o x1 (\d+) ms(?:; .+)? \(window hidden\)$/
+    )
+
+    await page.evaluate(() => {
+      localStorage.setItem('mindpage_device_name', 'busy-rec-2')
+      window.dispatchEvent(new Event('storage'))
+    })
+    await expect.poll(async () => (await instanceRecord(instanceId)).device_name ?? null, { timeout: 15_000 }).toBe(
+      'busy-rec-2'
+    )
+    await page.evaluate(() =>
+      Promise.race([
+        window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for busy-rec-2')), 10_000)),
+      ])
+    )
+    const rec2 = await instanceRecord(instanceId)
+    expect(typeof rec2.console).toBe('string')
+    const lines2 = JSON.parse(await decryptWithSecret(rec2.console, secretFor(ALICE, PHRASE))) as DecryptedLine[]
+    const recBusy2 = lines2.filter(l => l.level === 'warn' && l.text.startsWith('app: busy '))
+    expect(recBusy2.length, 'hidden busy warning recorded alongside earlier visible one').toBe(2)
+    expect(recBusy2[1].item).toBeNull()
+    expect(recBusy2[1].text).toBe(hiddenLine)
+    expect(pageErrors, 'no pageerror').toEqual([])
+  } finally {
+    await page.evaluate(() => (window as any).__restoreBusyClock?.()).catch(() => {})
+    await page.evaluate(() => localStorage.removeItem('mindpage_device_name')).catch(() => {})
+    for (const id of [holderId, busyId]) {
+      await firestore()
+        .doc(`items/${id}`)
+        .delete()
+        .catch(() => {
+          cleanupRefusals++
+        })
+    }
+  }
+  expect(cleanupRefusals, 'server cleanup deleted fixtures cleanly').toBe(0)
+})
