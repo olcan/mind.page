@@ -365,6 +365,33 @@ export function wakeNudgeAloneFromLocks(counts: TabLockSnapshot | null): WakeNud
   return 'alone'
 }
 
+// Revision-carrying prefix for `mindpage-tab:` locks held by builds carrying the 2026-12-18
+// `@firebase/firestore` patch (`View.isSynced` + watch-bounded read time). Keeps the
+// `mindpage-tab:` prefix so older builds, `wakeNudge`, and `/_clear_cache` still see every tab.
+// An incompatible successor names its lock `mindpage-tab:r3:` followed by its unique part and
+// requires that revision; never nest it under `r2:`.
+export const SERVER_CHECK_TAB_LOCK_PREFIX = 'mindpage-tab:r2:'
+export type ServerCheckPeersState = 'ok' | 'old' | 'unknown'
+
+// Checks whether every participating `mindpage-tab:` window in a `navigator.locks.query()` snapshot
+// runs a build carrying `revPrefix`: compatible samples permit an early release subject to the
+// check's other conditions, and a legacy marker seen in either sample vetoes that check.
+export function serverCheckPeersFromLocks(
+  snapshot: { held?: readonly { name?: string }[]; pending?: readonly { name?: string }[] } | null | undefined,
+  ownLock: string,
+  prefix = 'mindpage-tab:',
+  revPrefix = SERVER_CHECK_TAB_LOCK_PREFIX
+): ServerCheckPeersState {
+  if (!snapshot || !ownLock || !ownLock.startsWith(revPrefix)) return 'unknown'
+  const isTab = (l: { name?: string }) => typeof l.name == 'string' && l.name.startsWith(prefix)
+  const held = (snapshot.held ?? []).filter(isTab)
+  const pending = (snapshot.pending ?? []).filter(isTab)
+  const others = [...held, ...pending].filter(l => l.name !== ownLock)
+  if (others.some(l => !l.name!.startsWith(revPrefix))) return 'old'
+  if (!held.some(l => l.name === ownLock)) return 'unknown'
+  return 'ok'
+}
+
 export function wakeNudgeAction(facts: { hiddenMs: number; online: boolean; anonymous: boolean; sinceRestartMs: number }): WakeNudgeAction {
   if (facts.anonymous || !facts.online || facts.hiddenMs < WAKE_NUDGE_AFTER_MS) return 'none'
   return facts.sinceRestartMs < WAKE_NUDGE_COOLDOWN_MS ? 'read' : 'nudge'
@@ -802,9 +829,12 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
   return { start, cancel }
 }
 
-// ONE-QUESTION SERVER CHECK (`window._server_check`, 2026-12-15): ends `todoer.js`'s post-wake
-// resume hold early only when three distinct properties hold in order — server RESPONSE, DELIVERY
-// to this window via its own listen stream, and APPLICATION of received changes:
+// ONE-QUESTION SERVER CHECK (`window._server_check`, 2026-12-15; shared windows enabled 2026-12-18):
+// can end `todoer.js`'s post-wake resume hold early. Three things are told apart — the server's
+// RESPONSE, its DELIVERY to this window (alone or through a same-revision browser peer), and the
+// APPLICATION of received changes. A timely positive check can end the hold while application is
+// still under way: each writer separately checks `_corpus_current`, and in-sync orders only the
+// callbacks delivered in that batch, so it cannot establish completeness:
 // 1. Server RESPONSE: `deps.ask()` issues an unwrapped `rawGetDocFromServer(doc(collection(db,
 //    'items')))`, allocating a fresh random AutoId inside each call without writing. The target is
 //    new and unshared, so local writes, local deletes, write acknowledgements, and rejected writes
@@ -816,32 +846,35 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
 //    `deps.ask()` resolves with a missing document is a waiter registered, so only an in-sync
 //    event AFTER the answer resolves it — which fires after the items listener's callback for any
 //    changes in the same batch.
-//    With another window open, secondary delivery cannot be trusted: a Firestore secondary tab
-//    reads changed documents per collection group, and a separate query (such as the route's
-//    hidden-set read) can advance the group's read time before the account listener runs, leaving
-//    stale copies with `_server_current` true while `onSnapshotsInSync` orders only callbacks that
-//    fire. Two guards bound delivery to this window's own stream:
-//    - Two fresh lock samples (`deps.alone()`, `queryTabLocks().then(wakeNudgeAloneFromLocks)`),
-//      before asking and again after `onSnapshotsInSync`, each requiring `'alone'` AND
-//      `0 <= age < SERVER_CHECK_ALONE_TIMEOUT_MS` (1 s) by `deps.now()` at fulfillment (with the
-//      1 s timer for no answer). These establish that no other participating window of this origin
-//      (sharing its Web Locks scope) held a marker at those two moments; an invalid first sample
-//      issues zero reads.
-//    - Delivery guard (`deps.activity()`, the page's lifetime `storage` event counter), sampled
-//      BEFORE the first lock query and required UNCHANGED AFTER the second lock query answers. In
-//      a secondary tab, a fresh target's first synthesized `CURRENT` reaches the tab only through
-//      a `storage` event before the read resolves; no `storage` event during the whole check
-//      establishes that the answer did not come through another window (it came through this
-//      window's own stream). Rejecting on any `storage` event avoids reading SDK keys and costs
-//      only a missed early end. Neither the lock samples nor the delivery guard certifies
-//      uninterrupted solitude across a browser.
+//    In a window sharing IndexedDB persistence, early release rests on the carried
+//    `@firebase/firestore` patch (`vendor/firebase-firestore-4.17.1.patch`): watch-bounded
+//    `collectionGroupReadTime` plus `View.isSynced` in the primary's no-snapshot `current`
+//    fallback. In the three late cases of the round-11 limbo sequence, this check itself still
+//    answers `true`; what stays down until the original holder finishes its lookup is the
+//    account's live signal (`window._server_current`), because the holder keeps publishing
+//    `not-current` for the account target while `!view.isSynced`. Because a secondary receives
+//    `CURRENT` through `storage` events, the earlier `storage` activity veto is removed. Two fresh
+//    peer-revision lock samples (`deps.peers()`, `serverCheckPeersFromLocks`, before asking and
+//    again after `onSnapshotsInSync`, each requiring `'ok'` AND `0 <= age < SERVER_CHECK_LOCK_TIMEOUT_MS`
+//    by `deps.now()`, with a 1 s timer for no answer) sample `mindpage-tab:` markers at two moments
+//    within one Web Locks scope (an invalid first sample issues zero reads; with an older build's
+//    window open, new windows wait the two minutes — a missed early end). The peer check does not
+//    identify which client answered the probe, does not track which window holds the connection,
+//    and does not see a window that opens and closes between the two samples or a client without a
+//    marker. This is not a guarantee against a wrong early end: five residual multi-tab SDK ways
+//    are accepted limits per the owner's two decisions of 2026-12-18 (round 12's collected
+//    deletion and rejected write; `wake_small` round 1's returning holder missing a committed
+//    renewal, replacement holder forgetting an unfinished deletion lookup, and successful write
+//    under the overlay pull). In the reviewer's round-2 runs all five views stayed stale
+//    through 128 simulated seconds on the first carry; early release can let an eligible writer
+//    act on that stale view sooner.
 // 3. APPLICATION of received changes: the items listener synchronously drops
 //    `window._server_current = false` at receipt and raises it only once its ordered application
 //    lease seals; writers still check `_corpus_current(window)` on every turn.
 //
 // Returns `false` when ineligible or on any failure, never rejects, and changes nothing. `stop()`
-// drains pending in-sync and alone waiters as `false` (an unsettled read itself remains pending).
-export const SERVER_CHECK_ALONE_TIMEOUT_MS = 1_000
+// drains pending in-sync and peer-lock waiters as `false` (an unsettled read itself remains pending).
+export const SERVER_CHECK_LOCK_TIMEOUT_MS = 1_000
 
 function isMissingDocSnapshot(snap: unknown): boolean {
   try {
@@ -855,8 +888,7 @@ function isMissingDocSnapshot(snap: unknown): boolean {
 
 export function createServerCheck<Timer = ReturnType<typeof setTimeout>>(deps: {
   canAsk: () => boolean
-  alone: () => Promise<WakeNudgeAloneState>
-  activity: () => number
+  peers: () => Promise<ServerCheckPeersState>
   now: () => number
   ask: () => Promise<unknown>
   onSnapshotsInSync: (cb: () => void) => (() => void) | void
@@ -871,7 +903,7 @@ export function createServerCheck<Timer = ReturnType<typeof setTimeout>>(deps: {
   let stopped = false
   let ready = true
   const syncWaiters = new Set<(ok: boolean) => void>()
-  const aloneCancels = new Set<() => void>()
+  const peerCancels = new Set<() => void>()
 
   const safeCanAsk = (): boolean => {
     if (stopped || !ready) return false
@@ -882,16 +914,16 @@ export function createServerCheck<Timer = ReturnType<typeof setTimeout>>(deps: {
     }
   }
 
-  // Resolves to the elapsed ms when `deps.alone()` fulfills with `'alone'`, or `null` otherwise
-  // (not `'alone'`, rejection, throw, stop, or timer expiry).
-  const checkAloneAge = (): Promise<number | null> =>
+  // Resolves to the elapsed ms when `deps.peers()` fulfills with `'ok'`, or `null` otherwise
+  // (`'old'`, `'unknown'`, rejection, throw, stop, or timer expiry).
+  const checkPeersAge = (): Promise<number | null> =>
     new Promise<number | null>(resolve => {
       let settled = false
       let timer: Timer | undefined
       const finish = (age: number | null) => {
         if (settled) return
         settled = true
-        aloneCancels.delete(cancel)
+        peerCancels.delete(cancel)
         clearT(timer)
         timer = undefined
         resolve(age)
@@ -904,13 +936,13 @@ export function createServerCheck<Timer = ReturnType<typeof setTimeout>>(deps: {
         resolve(null)
         return
       }
-      aloneCancels.add(cancel)
-      timer = setT(() => finish(null), SERVER_CHECK_ALONE_TIMEOUT_MS)
+      peerCancels.add(cancel)
+      timer = setT(() => finish(null), SERVER_CHECK_LOCK_TIMEOUT_MS)
       try {
-        Promise.resolve(deps.alone()).then(
+        Promise.resolve(deps.peers()).then(
           state => {
             try {
-              finish(state === 'alone' ? deps.now() - started : null)
+              finish(state === 'ok' ? deps.now() - started : null)
             } catch {
               finish(null)
             }
@@ -937,10 +969,8 @@ export function createServerCheck<Timer = ReturnType<typeof setTimeout>>(deps: {
   const check = async (): Promise<boolean> => {
     try {
       if (!safeCanAsk()) return false
-      const activityBefore = deps.activity()
-      if (typeof activityBefore !== 'number' || !Number.isFinite(activityBefore)) return false
-      const firstAge = await checkAloneAge()
-      if (firstAge === null || !ageValid(firstAge, SERVER_CHECK_ALONE_TIMEOUT_MS)) return false
+      const firstAge = await checkPeersAge()
+      if (firstAge === null || !ageValid(firstAge, SERVER_CHECK_LOCK_TIMEOUT_MS)) return false
       if (!safeCanAsk()) return false
       const snap = await deps.ask()
       if (!isMissingDocSnapshot(snap) || !safeCanAsk()) return false
@@ -948,9 +978,8 @@ export function createServerCheck<Timer = ReturnType<typeof setTimeout>>(deps: {
         syncWaiters.add(resolve)
       })
       if (!synced || !safeCanAsk()) return false
-      const secondAge = await checkAloneAge()
-      if (secondAge === null || !ageValid(secondAge, SERVER_CHECK_ALONE_TIMEOUT_MS)) return false
-      if (deps.activity() !== activityBefore) return false
+      const secondAge = await checkPeersAge()
+      if (secondAge === null || !ageValid(secondAge, SERVER_CHECK_LOCK_TIMEOUT_MS)) return false
       return safeCanAsk()
     } catch {
       return false
@@ -964,9 +993,9 @@ export function createServerCheck<Timer = ReturnType<typeof setTimeout>>(deps: {
       syncWaiters.clear()
       for (const resolve of pending) resolve(false)
     }
-    if (aloneCancels.size > 0) {
-      const cancels = [...aloneCancels]
-      aloneCancels.clear()
+    if (peerCancels.size > 0) {
+      const cancels = [...peerCancels]
+      peerCancels.clear()
       for (const cancel of cancels) cancel()
     }
   }

@@ -1,5 +1,5 @@
 diff --git a/packages/firestore/src/core/sync_engine_impl.ts b/packages/firestore/src/core/sync_engine_impl.ts
-index effcd43..b787d92 100644
+index effcd43..1020d5c 100644
 --- a/packages/firestore/src/core/sync_engine_impl.ts
 +++ b/packages/firestore/src/core/sync_engine_impl.ts
 @@ -405,7 +405,8 @@ async function initializeViewAndComputeSnapshot(
@@ -12,6 +12,36 @@ index effcd43..b787d92 100644
    );
    const view = new View(query, queryResult.remoteKeys);
    const viewDocChanges = view.computeDocChanges(queryResult.documents);
+@@ -1111,10 +1112,12 @@ export async function syncEngineEmitNewSnapsAndNotifyLocalStore(
+             if (syncEngineImpl.isPrimaryClient) {
+               // Query state is set to `current` if:
+               // - There is a view change and it is up-to-date, or,
+-              // - There is a global snapshot, the Target is current, and no changes to be resolved
++              // - There is a global snapshot, the Target is current, and the
++              //   view is synced (not pending reset or resolving limbo).
+               const isCurrent = viewSnapshot
+                 ? !viewSnapshot.fromCache
+-                : remoteEvent?.targetChanges.get(queryView.targetId)?.current;
++                : remoteEvent?.targetChanges.get(queryView.targetId)?.current &&
++                  queryView.view.isSynced;
+ 
+               syncEngineImpl.sharedClientState.updateQueryState(
+                 queryView.targetId,
+diff --git a/packages/firestore/src/core/view.ts b/packages/firestore/src/core/view.ts
+index 1bb168f..9b468e4 100644
+--- a/packages/firestore/src/core/view.ts
++++ b/packages/firestore/src/core/view.ts
+@@ -115,6 +115,10 @@ export class View {
+     return this._syncedDocuments;
+   }
+ 
++  get isSynced(): boolean {
++    return this.syncState === SyncState.Synced;
++  }
++
+   /**
+    * Iterates over a set of doc changes, applies the query limit, and computes
+    * what the new results should be, what the changes were, and whether we may
 diff --git a/packages/firestore/src/local/local_store_impl.ts b/packages/firestore/src/local/local_store_impl.ts
 index caec24e..b178e62 100644
 --- a/packages/firestore/src/local/local_store_impl.ts

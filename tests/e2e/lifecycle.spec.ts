@@ -2822,14 +2822,15 @@ test('wake publish: a slow wake recorded while the connection is held survives a
   }
 })
 
-// ---- RESUME HOLD SERVER-CONFIRMED EARLY RELEASE (2026-12-15) ----
+// ---- RESUME HOLD SERVER-CONFIRMED EARLY RELEASE (2026-12-15; shared windows 2026-12-18) ----
 // After a forced >90 s clock gap, todoer.js starts its 2-minute RESUME_HOLD_MS hold and asks
-// `window._server_check()` (src/page_lifecycle.ts createServerCheck). Only when this window is
-// alone in the browser (checked before asking and again after in-sync), the server answers a fresh
-// missing-item `getDocFromServer(doc(collection(db, 'items')))` (not existing), and
-// `onSnapshotsInSync` fires after that answer, does the hold end early so due todos unsnooze at
-// once. With another window open in the same browser, or while the connection is cut, the 2-minute
-// hold stands.
+// `window._server_check()` (src/page_lifecycle.ts createServerCheck). When every participating
+// `mindpage-tab:` window in the browser carries this build's revision (`mindpage-tab:r2:`, checked
+// before asking and again after in-sync), the server answers a fresh missing-item
+// `getDocFromServer(doc(collection(db, 'items')))` (not existing), and `onSnapshotsInSync` fires
+// after that answer, the hold ends early (in a solo or shared window) so due todos unsnooze at
+// once. With an older-build window open in the same browser, or while the connection is cut, the
+// 2-minute hold stands.
 
 async function loadTodoerAccount(page: Page, user: TestUser) {
   expect(await interceptMindItems(page), 'local mind.items checkout available').toBe(true)
@@ -3012,7 +3013,7 @@ test('resume hold: after a forced gap, a due snoozed todo unsnoozes within a few
   console.log(`RH_MEASURE_RELEASE_MS=${releasedMs} LINE=${releaseLine}`)
 })
 
-test('resume hold: during a silent cut, local activity and a storage event veto release; a new quiet gap releases with a fresh item path', async ({
+test('resume hold: during a silent cut, local activity and an older-build peer lock veto release; a new quiet gap releases with a fresh item path', async ({
   page,
 }) => {
   const user: TestUser = { uid: 'rh_cut_e2e', displayName: 'RH Cut', email: 'rh_cut@e2e.test' }
@@ -3113,28 +3114,52 @@ test('resume hold: during a silent cut, local activity and a storage event veto 
       'no early release while cut'
     ).toEqual([])
 
-    // Wiring check for the storage delivery guard: dispatch a storage event while the hold's own
-    // question is pending under the cut, restore Listen, and require THAT check to end `false`
-    await page.evaluate(() => void window.dispatchEvent(new StorageEvent('storage', { key: 'rh3_activity_veto' })))
+    // Wiring check for the post-in-sync peer-revision guard: hold an older-build tab lock (without
+    // `r2:`) while the hold's own question is pending under the cut, restore Listen, and require
+    // THAT check to end `false`
+    await page.evaluate(
+      () =>
+        new Promise<void>(acquired => {
+          void navigator.locks.request('mindpage-tab:legacy-veto', { mode: 'shared' }, () => {
+            acquired()
+            return new Promise<void>(release => {
+              ;(window as any).__rh_release_legacy = release
+            })
+          })
+        })
+    )
     cut.restore()
     await expect
       .poll(() => page.evaluate(() => (window as any).__rh_checks[0]), {
-        message: 'pending check settles to false after storage event and Listen restore',
+        message: 'pending check settles to false after older-build peer lock and Listen restore',
         timeout: 15_000,
       })
       .toBe(false)
     await runSweepTurn(page)
-    expect(await readTodoSnoozed(page, todoLabel), 'todo stays snoozed after storage-vetoed check').toBe(dueAt)
+    expect(await readTodoSnoozed(page, todoLabel), 'todo stays snoozed after peer-lock-vetoed check').toBe(dueAt)
     expect(
       await page.evaluate(() => ((window._item('#todoer') as any).store.hold_until ?? 0) - Date.now()),
-      '2-minute hold still stands after storage-vetoed check'
+      '2-minute hold still stands after peer-lock-vetoed check'
     ).toBeGreaterThan(90_000)
     expect(
       infos.filter(l => l.startsWith('todoer: writers released ')),
-      'no early release after storage-vetoed check'
+      'no early release after peer-lock-vetoed check'
     ).toEqual([])
 
-    // Positive case: force a NEW gap on the live connection -> releases early with a DIFFERENT items path
+    // Release the older-build lock, confirm it is gone, then force a NEW gap -> releases early with a DIFFERENT items path
+    await page.evaluate(() => {
+      ;(window as any).__rh_release_legacy?.()
+      delete (window as any).__rh_release_legacy
+    })
+    await expect
+      .poll(
+        () =>
+          page.evaluate(async () =>
+            (await navigator.locks.query()).held?.some(l => l.name === 'mindpage-tab:legacy-veto') ?? false
+          ),
+        { timeout: 10_000 }
+      )
+      .toBe(false)
     infos.length = 0
     const readsBefore2 = await page.evaluate(() => ((window as any).__e2e_server_reads as string[]).length)
     await forceResumeGap(page)
@@ -3159,16 +3184,21 @@ test('resume hold: during a silent cut, local activity and a storage event veto 
     expect(secondPath, 'second question uses an items document path').toMatch(/^items\/[^/]+$/)
     expect(secondPath, 'two questions use two different items document paths').not.toBe(firstPath)
   } finally {
+    await page.evaluate(() => (window as any).__rh_release_legacy?.()).catch(() => {})
     await cut.stop()
   }
 })
 
-test('resume hold: with two windows in one browser context, the hold stands on the secondary tab until the other window closes', async ({
+test('resume hold: with two windows in one browser context, the hold ends early in both while an older-build lock vetoes release', async ({
   page,
   context,
 }) => {
   const user: TestUser = { uid: 'rh_multi_e2e', displayName: 'RH Multi', email: 'rh_multi@e2e.test' }
   const label = '#rh_multi_todo'
+  const infos1: string[] = []
+  page.on('console', msg => {
+    if (msg.type() === 'info') infos1.push(msg.text())
+  })
   await loadTodoerAccount(page, user)
   await expect.poll(() => page.evaluate(() => window._primary), { timeout: 15_000 }).toBe(true)
   const todoId = await createSnoozedTodo(page, label, Date.now() + 60 * 60_000, user)
@@ -3201,38 +3231,83 @@ test('resume hold: with two windows in one browser context, the hold stands on t
     await expect.poll(() => page.evaluate(() => window._primary), { timeout: 15_000 }).toBe(false)
     expect(page2ListenRequests, 'asking window is a Firestore secondary tab (no Listen stream of its own)').toBe(0)
 
-    const dueAt = await commitDueSnooze(page2, label, todoId, user)
-
-    // With Tab 1 still open in the same browser, forcing a gap on Tab 2 must NOT release early
-    infos2.length = 0
-    await forceResumeGap(page2)
-    await expect.poll(() => infos2.find(l => l.startsWith('todoer: writers held until ')), { timeout: 5_000 }).toBeTruthy()
-    expect(await page2.evaluate(() => window._server_check!()), 'with another window open, _server_check answers false').toBe(false)
-    await runSweepTurn(page2)
-
-    expect(
-      infos2.filter(l => l.startsWith('todoer: writers released ')),
-      'no early release while another window is open'
-    ).toEqual([])
-    expect(
-      await page2.evaluate(() => ((window._item('#todoer') as any).store.hold_until ?? 0) - Date.now()),
-      '2-minute hold stands while another window is open'
-    ).toBeGreaterThan(90_000)
-    expect(await readTodoSnoozed(page2, label), 'todo stays snoozed while another window is open').toBe(dueAt)
-    expect(page2ListenRequests, 'asking window remained a Firestore secondary tab before closing the first window').toBe(0)
-
-    // Close the other window, wait until Tab 2 is the only tab lock, force a new gap -> releases early
-    await page.close()
+    // Both windows hold revision-tagged tab locks in the same browser context
     await expect
       .poll(
         () =>
           page2.evaluate(async () => {
             const snap = await navigator.locks.query()
-            return (snap.held ?? []).filter(l => l.name?.startsWith('mindpage-tab:')).length
+            return (snap.held ?? []).filter(l => l.name?.startsWith('mindpage-tab:r2:')).length
           }),
         { timeout: 10_000 }
       )
-      .toBe(1)
+      .toBe(2)
+
+    // 1. Secondary tab (Tab 2) ends its hold early and unsnoozes the due todo with Tab 1 still open
+    await commitDueSnooze(page2, label, todoId, user)
+    infos2.length = 0
+    await forceResumeGap(page2)
+    await expect.poll(() => infos2.find(l => l.startsWith('todoer: writers held until ')), { timeout: 5_000 }).toBeTruthy()
+    await expect
+      .poll(() => infos2.find(l => /^todoer: writers released after \d+\.\d s, the server answered$/.test(l)), { timeout: 15_000 })
+      .toBeTruthy()
+    await expect.poll(() => readTodoSnoozed(page2, label), { timeout: 10_000 }).toBe(0)
+    await expect
+      .poll(() => serverHiddenStore(`global_store_${todoId}`, user).then(s => s?._todoer?.snoozed ?? null), { timeout: 15_000 })
+      .toBe(0)
+    expect(page2ListenRequests, 'secondary tab released early without opening a Listen stream of its own').toBe(0)
+
+    // 2. Connection holder (Tab 1) also ends its hold early after a gap with Tab 2 still open
+    infos1.length = 0
+    await forceResumeGap(page)
+    await expect.poll(() => infos1.find(l => l.startsWith('todoer: writers held until ')), { timeout: 5_000 }).toBeTruthy()
+    await expect
+      .poll(() => infos1.find(l => /^todoer: writers released after \d+\.\d s, the server answered$/.test(l)), { timeout: 15_000 })
+      .toBeTruthy()
+    expect(
+      await page.evaluate(() => ((window._item('#todoer') as any).store.hold_until ?? 0) - Date.now()),
+      'holder tab hold ended early while Tab 2 is still open'
+    ).toBeLessThanOrEqual(0)
+
+    // 3. With an older-build lock (without `r2:`) in the same browser, early release is vetoed and
+    //    the 2-minute hold stands; releasing it restores early release on the next gap
+    const dueAt2 = await commitDueSnooze(page2, label, todoId, user)
+    await page.evaluate(
+      () =>
+        new Promise<void>(acquired => {
+          void navigator.locks.request('mindpage-tab:1766000000-old', { mode: 'shared' }, () => {
+            acquired()
+            return new Promise<void>(release => {
+              ;(window as any).__rh_release_old = release
+            })
+          })
+        })
+    )
+    infos2.length = 0
+    await forceResumeGap(page2)
+    await expect.poll(() => infos2.find(l => l.startsWith('todoer: writers held until ')), { timeout: 5_000 }).toBeTruthy()
+    expect(await page2.evaluate(() => window._server_check!()), 'with an older-build lock held, _server_check answers false').toBe(false)
+    await runSweepTurn(page2)
+    expect(infos2.filter(l => l.startsWith('todoer: writers released ')), 'no early release with an older-build lock').toEqual([])
+    expect(
+      await page2.evaluate(() => ((window._item('#todoer') as any).store.hold_until ?? 0) - Date.now()),
+      '2-minute hold stands with an older-build lock'
+    ).toBeGreaterThan(90_000)
+    expect(await readTodoSnoozed(page2, label), 'todo stays snoozed with an older-build lock').toBe(dueAt2)
+
+    await page.evaluate(() => {
+      ;(window as any).__rh_release_old?.()
+      delete (window as any).__rh_release_old
+    })
+    await expect
+      .poll(
+        () =>
+          page2.evaluate(async () =>
+            (await navigator.locks.query()).held?.some(l => l.name === 'mindpage-tab:1766000000-old') ?? false
+          ),
+        { timeout: 10_000 }
+      )
+      .toBe(false)
 
     infos2.length = 0
     await forceResumeGap(page2)
@@ -3244,7 +3319,9 @@ test('resume hold: with two windows in one browser context, the hold stands on t
     await expect
       .poll(() => serverHiddenStore(`global_store_${todoId}`, user).then(s => s?._todoer?.snoozed ?? null), { timeout: 15_000 })
       .toBe(0)
+    expect(page2ListenRequests, 'secondary tab stayed secondary throughout').toBe(0)
   } finally {
+    await page.evaluate(() => (window as any).__rh_release_old?.()).catch(() => {})
     await page2.close().catch(() => {})
   }
 })

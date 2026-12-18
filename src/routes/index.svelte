@@ -10871,13 +10871,16 @@
     PROBE_RELOAD_KEY,
     WAKE_NUDGE_RESTART,
     appendWakeHistory, mergeWakeMeasure,
+    SERVER_CHECK_TAB_LOCK_PREFIX,
     createServerCheck,
     createOwnWriteTracker, createWakeNudgeRunner, recordStartMs,
+    serverCheckPeersFromLocks,
     wakeNudgeAction,
     wakeNudgeAloneFromLocks,
     wakeNudgePhoneApp,
     wakeNudgeTabLockCounts,
     type ProbeOutcome,
+    type ServerCheckPeersState,
     type TabLockSnapshot,
     type WakeHistoryEntry, type WakeUnsent,
   } from '../page_lifecycle'
@@ -12694,8 +12697,7 @@
             const db = getFirestore(firebase)
             serverCheck = createServerCheck({
               canAsk: () => !anonymous && !!instanceId && !ingressStopped && !window['_disable_sync'],
-              alone: () => queryTabLocks().then(wakeNudgeAloneFromLocks),
-              activity: () => storageEvents,
+              peers: () => queryPeerLocks(),
               now: () => Date.now(),
               // unwrapped: a server check must not inflate serverOpsInFlight or hold wakeNudge restarts;
               // doc(collection(db, 'items')) allocates a fresh random id per call without writing
@@ -14932,22 +14934,23 @@
   // navigator.locks.query() (e.g. before clearing the local firestore cache in /_clear_cache, which
   // shuts them down). A lock snapshot can be stale when it arrives, covers only participating
   // windows of this origin, and cannot certify that this window was alone without interruption.
-  const tab_lock = isClient ? `mindpage-tab:${Date.now()}-${Math.random().toString(36).slice(2)}` : ''
+  const tab_lock = isClient ? `${SERVER_CHECK_TAB_LOCK_PREFIX}${Date.now()}-${Math.random().toString(36).slice(2)}` : ''
   if (isClient && navigator.locks)
     navigator.locks.request(tab_lock, { mode: 'shared' }, () => new Promise(() => {})) // held until unload
-  // one lifetime storage listener for `serverCheck`: counts every `storage` event received by this
-  // page before any check can run so cross-tab storage delivery during a check vetoes early release
-  let storageEvents = 0
-  if (isClient)
-    window.addEventListener('storage', () => {
-      storageEvents++
-    })
   async function queryTabLocks(): Promise<TabLockSnapshot | null> {
     if (!navigator.locks?.query) return null
     try {
       return wakeNudgeTabLockCounts(await navigator.locks.query(), tab_lock)
     } catch {
       return null
+    }
+  }
+  async function queryPeerLocks(): Promise<ServerCheckPeersState> {
+    if (!navigator.locks?.query) return 'unknown'
+    try {
+      return serverCheckPeersFromLocks(await navigator.locks.query(), tab_lock)
+    } catch {
+      return 'unknown'
     }
   }
   async function countOtherTabs() {
