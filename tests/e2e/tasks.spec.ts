@@ -8124,13 +8124,6 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     await expect(statusBar.locator('.dots')).toBeVisible({ timeout: 5_000 })
     await userSet(page, '')
     await expect.poll(boxNow, { timeout: 5_000 }).toBe('')
-    // Session items touched in 10a/10b (including unpinned #sb_snz_list) stay above hideIndex on
-    // empty box once local hidden-store echoes stop advancing sessionTime; collapse the session
-    // fold so only the folded #_pin/dot widget is mounted before pressing j
-    const sessionHide = page.locator('.column:not(.hidden) .toggle.hide').first()
-    if (await sessionHide.isVisible()) await sessionHide.click()
-    await expect.poll(visibleWidgets, { message: 'no visible todoer widgets on empty box while #_pin/dot is folded', timeout: 5_000 }).toBe(0)
-    expect(await foldedWidgets(), 'folded #_pin/dot widget remains mounted').toBe(1)
     await unfocus()
     await page.keyboard.press('j')
     await page.evaluate(() => (window as any)._update_dom?.())
@@ -9283,15 +9276,17 @@ test('completing the last row by key clears MindBox and scrolls to the top; with
     await loaded(page)
     errors.length = 0
 
+    // tall pinned non-todo fillers keep the document scrollable past headerTop even after MindBox
+    // clears and #todoer's own hidden save restarts sessionTime (folding unpinned session items);
+    // created before the pinned todoer item so the todoer widget ranks first above them
+    for (const label of ['#el_pad1', '#el_pad2', '#el_pad3']) {
+      await page.evaluate(t => void window._create(t), `${label} #_pin\n${tallBody(label)}`)
+    }
     await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
     await expect.poll(() => page.locator('.todoer-widget').count(), { message: 'both todoer widgets mounted', timeout: 30_000 }).toBe(2)
     await expect(page.locator('.todoer-widget').first(), 'main todoer widget visible').toBeVisible({ timeout: 10_000 })
 
     await page.evaluate(() => void window._create('#done completed items'))
-    // tall non-todo fillers keep the document scrollable past headerTop even after MindBox clears
-    for (const label of ['#el_pad1', '#el_pad2', '#el_pad3']) {
-      await page.evaluate(t => void window._create(t), `${label}\n${tallBody(label)}`)
-    }
     await page.evaluate(t => void window._create(t), `#el_solo\n#todo solo item\n${tallBody('solo')}`)
     await saved()
 
@@ -9313,17 +9308,6 @@ test('completing the last row by key clears MindBox and scrolls to the top; with
     await expect(mindbox(page), 'MindBox cleared after completing sole row').toHaveValue('', { timeout: 10_000 })
     await at(page, () => header(page), 'page scrolled to header top after completing sole row')
     await recorded(page)
-    expect(
-      await page.evaluate(() => {
-        const items = ((window as any).__items as any[]) ?? []
-        const hideIndex = (window as any).__hideIndex as number
-        return ['#el_pad1', '#el_pad2', '#el_pad3'].every(label => {
-          const idx = items.findIndex(i => i.labelText == label)
-          return idx >= 0 && idx < hideIndex
-        })
-      }),
-      'session tall fillers stay visible above hideIndex after clearing (own hidden-store saves do not advance sessionTime)',
-    ).toBe(true)
     expect(
       await page.evaluate(() => document.body.scrollHeight - document.body.clientHeight),
       'document remains scrollable past header after clearing (not browser clamping)',

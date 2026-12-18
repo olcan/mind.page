@@ -12829,16 +12829,9 @@
           // clearing first meant a throwing reducer left reconciliation reporting "retryable" with
           // nothing to retry from. reconciliation clears its OWN generation through settle; a live
           // delivery supersedes a deferral only once it has actually applied (see the wrapper below)
-                  // remote changes indicate non-focus: update sessionTime and invoke onFocus,
-                  // except for pending hidden echoes (isOwnPendingChange returns false for hidden
-                  // records so this tab's own hidden writes route through the hidden ingress path;
-                  // advancing sessionTime on a local hidden save evicted items touched in this
-                  // session from hideIndexForSession and collapsed them when MindBox cleared,
-                  // while genuinely remote server-confirmed hidden deliveries still restart it)
-                  if (!(savedItem.hidden && doc?.metadata?.hasPendingWrites)) {
-                    sessionTime = Date.now() + 1000 /* margin for small time differences */
-                    onFocus() // focused = document.hasFocus()
-                  }
+                  // remote changes indicate non-focus: update sessionTime and invoke onFocus
+                  sessionTime = Date.now() + 1000 /* margin for small time differences */
+                  onFocus() // focused = document.hasFocus()
 
                   // console.debug("detected remote change:", change.type, doc.id);
                   if (change.type === 'added') {
