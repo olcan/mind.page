@@ -1553,11 +1553,29 @@ test('installed items keep no GitHub token in items or history, strip legacy and
     await waitForApp(personal)
     await expect.poll(() => personal.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
 
+    // on localhost, install and reload start watchLocalRepo -> fetchPreview(#load) asynchronously;
+    // wait for that initial preview fetch to finish while #load still matches mind.items/load.md,
+    // so a slow /file/mind.items/load.md response cannot land after item.write(...) and mark #load
+    // previewable (a click on a previewable item previews instead of opening the editor)
+    const waitPreviewSettled = async (label: string) => {
+      await expect
+        .poll(
+          () =>
+            personal.evaluate(name => {
+              const raw = (window as any).__items.find((i: any) => i.labelText == name)
+              return typeof raw?.previewText == 'string' && !raw.previewable
+            }, label),
+          { message: `${label} local preview settled`, timeout: 30_000 }
+        )
+        .toBe(true)
+    }
+
     // (a) install on an encrypted personal account: token appears nowhere in items or history
     remoteChanges.length = 0
     githubAuths.length = 0
     expect(await install(personal, 'load'), '/_install load').toBeNull()
     await waitWritesSettled(personal, '#load')
+    await waitPreviewSettled('#load')
     const loadId = (await savedId(personal, '#load'))!
     expect(loadId, '#load saved id').toBeTruthy()
     await expect.poll(async () => (await historyRecords(loadId)).length, { timeout: 30_000 }).toBeGreaterThanOrEqual(1)
@@ -1611,6 +1629,7 @@ test('installed items keep no GitHub token in items or history, strip legacy and
     await personal.reload()
     await waitForApp(personal)
     await expect.poll(() => personal.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    await waitPreviewSettled('#load')
     await personal.waitForTimeout(500)
     expect(await readItemState(personal, '#load'), 'legacy record enters memory without token and not changed').toMatchObject({
       saving: false,
