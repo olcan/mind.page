@@ -7209,11 +7209,15 @@
     // overload alert function to return alert message if return_alerts==true (useful for background commands)
     // also uses async _modal due to known issues with alert in ios (see assignment to window.alert)
     // should always be invoked as return alert(...)
-    const alert = msg => {
+    const alert = (msg, style = '') => {
       const was_focused = document.activeElement == textArea(-1)
       if (return_alerts)
         return msg // return alert message string
-      else _modal_alert(literalText(msg), () => was_focused && textArea(-1).focus({ preventScroll: true }))
+      else
+        _modal_alert(
+          style ? { content: literalText(msg), style } : literalText(msg),
+          () => was_focused && textArea(-1).focus({ preventScroll: true })
+        )
     }
 
     if (!ignore_command) {
@@ -8166,17 +8170,8 @@
 
                   return item
                 } catch (e) {
-                  let status: number | null = null
-                  for (let cur = e, depth = 0; cur && depth < 5; cur = cur.cause, depth++) {
-                    if (typeof cur.resp?.status == 'number') {
-                      status = cur.resp.status
-                      break
-                    }
-                    if (typeof cur.status == 'number' && !cur.cause) {
-                      status = cur.status
-                      break
-                    }
-                  }
+                  const err = e?.request ? e : e?.cause // an embed adds one wrapper
+                  const status = err?.request && (err.cause?.resp?.status ?? err.status)
                   const clearedToken =
                     status == 401 &&
                     !isSharedOrigin(hostname) &&
@@ -8187,25 +8182,18 @@
                     status == 401
                       ? `GitHub rejected the credentials (401)${
                           clearedToken
-                            ? '; cleared the saved token — run the command again to enter a new one'
+                            ? '; cleared the saved token — run again without a token argument to enter a new one'
                             : ''
                         }`
                       : e
                   failure = `${updating ? 'update' : 'install'} failed for ${path}: ${reason}`
                   console.error(failure, ...(status == 401 ? [e] : []))
-                  if (!root) {
-                    // close/cancel all modals on error for non-root command
-                    await _modal_close()
-                    return alert(failure)
-                  }
                 } finally {
-                  // close/cancel modals and clear installing flag for root command
-                  if (root) {
-                    await _modal_close()
-                    installing = false
-                  }
+                  // close/cancel modals (for root or any failure) and clear installing flag for root command
+                  if (root || failure) await _modal_close()
+                  if (root) installing = false
                 }
-                if (failure) return alert(failure)
+                if (failure) return alert(failure, 'max-height: 80vh; max-height: 80dvh; overflow-y: auto')
               })())
             } else if (_exists('#commands' + cmd)) {
               const start = Date.now()

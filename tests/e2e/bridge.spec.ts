@@ -2759,9 +2759,10 @@ test("an inline-code command in an inert section is a quiet link: one-tap /_upda
     progressGate.waiting = false
   }
   await page.evaluate(() => (window as any)._mindbox_return)
-  await expect(modal, 'failed /_install leaves its failure modal visible').toContainText(
-    'missing commit for **prog**.md',
-  )
+  await expect(
+    page.locator('.background.visible .modal'),
+    'failed /_install leaves its failure modal visible',
+  ).toContainText('missing commit for **prog**.md')
   await page.keyboard.press('Escape')
   await expect(modal).toBeHidden()
 
@@ -2954,9 +2955,10 @@ test("an inline-code command in an inert section is a quiet link: one-tap /_upda
     page.off('console', onConsoleError)
   }
   await page.evaluate(() => (window as any)._mindbox_return)
-  await expect(modal, 'failed root /_update leaves its failure modal visible').toContainText(
-    'does not match specified label',
-  )
+  await expect(
+    page.locator('.background.visible .modal'),
+    'failed root /_update leaves its failure modal visible',
+  ).toContainText('does not match specified label')
   await page.keyboard.press('Escape')
   await expect(modal, 'failed root /_update modal dismisses cleanly').toBeHidden()
   expect(

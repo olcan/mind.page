@@ -2007,6 +2007,7 @@ test('failed /_update and /_install show a persistent dismissible failure modal,
     await expect(modalBg, 'failure modal goes on backdrop tap').toBeHidden({ timeout: 15_000 })
   }
 
+  const origViewport = page.viewportSize()
   let failItemId: string | null = null
   try {
     expect(await install(page, 'e2e_upd_fail fail.test master olcan'), 'initial /_install').toBeNull()
@@ -2014,21 +2015,62 @@ test('failed /_update and /_install show a persistent dismissible failure modal,
     failItemId = (await savedId(page, '#e2e_upd_fail'))!
     expect(failItemId, '#e2e_upd_fail saved id').toBeTruthy()
 
-    // (1) refused /_update leaves its failure modal visible after a second, clears "Updating ...",
-    // goes away on a tap, and leaves the stored token intact on a non-401 failure
-    failCommits = () => ({ status: 500, body: { message: 'upstream exploded' } })
-    await page.evaluate(() => Promise.resolve(window._create('/_update #e2e_upd_fail fail.test master olcan', { command: true })).then(() => null))
+    // (1) on a phone viewport, a long status-500 failure is height-bounded and scrollable to its
+    // end, clears "Updating ...", exposes the backdrop at (8, 8) so a tap dismisses it, and keeps
+    // the stored token intact on a non-401 failure
+    await page.setViewportSize({ width: 390, height: 844 })
+    const longTail = 'TAIL_MARKER_END'
+    failCommits = () => ({ status: 500, body: { message: 'upstream exploded '.repeat(120) + longTail } })
+    await page.evaluate(() =>
+      Promise.resolve(window._create('/_update #e2e_upd_fail fail.test master olcan', { command: true })).then(() => null)
+    )
     await expect(modal, 'failed /_update shows failure modal').toContainText('update failed for e2e_upd_fail.md')
     await expect(modal, 'failed /_update modal carries server reason').toContainText('upstream exploded')
     await expect(modal, '"Updating ..." modal is gone on failure').not.toContainText('Updating')
-    await page.waitForTimeout(1000)
-    await expect(modal, 'failure modal stays visible after a second').toBeVisible()
-    await expect(modal, 'failure text still shown after a second').toContainText('upstream exploded')
+    const phoneModal = await page.evaluate(tail => {
+      const m = document.querySelector('.background.visible .modal') as HTMLElement
+      const beforeTop = m.scrollTop
+      const rect = m.getBoundingClientRect()
+      const hitAtCorner = document.elementFromPoint(8, 8)
+      m.scrollTop = m.scrollHeight
+      const afterTop = m.scrollTop
+      const walker = document.createTreeWalker(m, NodeFilter.SHOW_TEXT)
+      let tailRect: DOMRect | null = null
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const text = node.textContent ?? ''
+        const idx = text.indexOf(tail)
+        if (idx >= 0) {
+          const range = document.createRange()
+          range.setStart(node, idx)
+          range.setEnd(node, idx + tail.length)
+          tailRect = range.getBoundingClientRect()
+          break
+        }
+      }
+      const mRectAfter = m.getBoundingClientRect()
+      return {
+        fitsViewport: rect.height < window.innerHeight && rect.top > 8,
+        scrollable: m.scrollHeight > m.clientHeight && afterTop > beforeTop,
+        tailReachable:
+          tailRect != null &&
+          tailRect.top >= mRectAfter.top - 1 &&
+          tailRect.bottom <= mRectAfter.bottom + 1 &&
+          tailRect.bottom <= window.innerHeight,
+        cornerIsBackdrop: !!hitAtCorner && !m.contains(hitAtCorner) && hitAtCorner.classList.contains('background'),
+      }
+    }, longTail)
+    expect(phoneModal, 'long phone failure modal is bounded, scrollable to its end, and exposes backdrop at (8, 8)').toEqual({
+      fitsViewport: true,
+      scrollable: true,
+      tailReachable: true,
+      cornerIsBackdrop: true,
+    })
     expect(
       await page.evaluate(() => localStorage.getItem('mindpage_github_token')),
       'non-401 failure keeps stored token'
     ).toBe(FAKE_GITHUB_TOKEN)
     await dismissByTap()
+    if (origViewport) await page.setViewportSize(origViewport)
 
     // (2) a following /_update that succeeds works as root (proving `installing` was cleared)
     failCommits = null
@@ -2074,20 +2116,37 @@ test('failed /_update and /_install show a persistent dismissible failure modal,
     ).toEqual([])
     await dismissByTap()
 
-    // (4) HTTP 401 shows plain-words credentials failure, clears the refused token, and makes the
-    // next run ask for a token and authenticate that run with the newly entered fake token
+    // (4) HTTP 401: a different explicit fake token with return_alerts returns the plain reason
+    // without opening a modal or clearing the stored token; then a 401 with the stored token shows
+    // the plain-words credentials failure, clears the refused token, and makes the next run ask for
+    // a token and authenticate that run with the newly entered fake token
     const FRESH_FAKE_TOKEN = 'e2e-fresh-local'
     failCommits = (_file, auth) =>
       auth == `token ${FRESH_FAKE_TOKEN}` ? null : { status: 401, body: { message: 'Bad credentials' } }
+    const otherTokAlert = await page.evaluate(() =>
+      Promise.resolve(
+        window._create('/_update #e2e_upd_fail fail.test master olcan e2e-other-bad', {
+          command: true,
+          return_alerts: true,
+        })
+      )
+    )
+    expect(otherTokAlert, 'different explicit token 401 returns plain reason without clearing hint').toBe(
+      'update failed for e2e_upd_fail.md: GitHub rejected the credentials (401)'
+    )
+    await expect(modalBg, 'return_alerts: true 401 leaves no modal open').toBeHidden()
+    expect(
+      await page.evaluate(() => localStorage.getItem('mindpage_github_token')),
+      'different explicit token 401 leaves stored token untouched'
+    ).toBe(FAKE_GITHUB_TOKEN)
+
     await page.evaluate(() =>
       Promise.resolve(window._create('/_update #e2e_upd_fail fail.test master olcan', { command: true })).then(() => null)
     )
     await expect(modal, '401 failure modal explains rejected credentials in plain words').toContainText(
-      'GitHub rejected the credentials (401)'
+      'GitHub rejected the credentials (401); cleared the saved token — run again without a token argument to enter a new one'
     )
     await expect(modal, '"Updating ..." modal is gone on 401').not.toContainText('Updating')
-    await page.waitForTimeout(1000)
-    await expect(modal, '401 failure modal stays visible after a second').toBeVisible()
     expect(
       await page.evaluate(() => localStorage.getItem('mindpage_github_token')),
       '401 cleared the refused token from localStorage'
@@ -2115,6 +2174,7 @@ test('failed /_update and /_install show a persistent dismissible failure modal,
     expect(authSeen, 'retry authenticated GitHub request with newly entered token').toContain(`token ${FRESH_FAKE_TOKEN}`)
     await waitWritesSettled(page, '#e2e_upd_fail')
   } finally {
+    if (origViewport) await page.setViewportSize(origViewport)
     const ids = await page.evaluate(() =>
       window.__items
         .filter(item => item.labelText?.startsWith('#e2e_upd_'))
@@ -2128,7 +2188,7 @@ test('failed /_update and /_install show a persistent dismissible failure modal,
     if (failItemId) toDelete.add(failItemId)
     for (const id of toDelete) {
       const db = firestore()
-      await db.collection('items').doc(id).delete().catch(() => {})
+      await db.collection('items').doc(id).delete()
       const hist = await db.collection('history').where('item', '==', id).get()
       for (const d of hist.docs) await d.ref.delete()
     }
