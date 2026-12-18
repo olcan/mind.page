@@ -5276,7 +5276,6 @@
       sinceRestartMs: now - lastWakeRestartAt,
       serverOpsInFlight,
       hiddenOwes: hiddenPersistence.owesAny(),
-      probePending: resumeSchedule.pending > 0,
     }),
     alone: () => queryTabLocks().then(wakeNudgeAloneFromLocks),
     onRecord: (facts, trigger) => {

@@ -205,12 +205,17 @@ export const PROBE_RELOAD_KEY = 'mindpage_probe_reload'
 // exclusion) shows this tab's own `mindpage-tab:` marker held and zero other held or pending
 // markers, AND this page has none of its own tracked writes/server-only reads in flight (heartbeat
 // and this read excepted; default-source reads, batches restored from an earlier load, and work
-// starting after dispatch are not seen), no owed hidden write, and (for `timer`) no pending 30-min
-// probe; no restart on desktop, iPad/iPod/Mac, in a browser tab, or when the tab-lock snapshot
-// sees another marker, misses this tab's own marker, or does not arrive within 1 s. After a
-// restart request, one follow-up read logs when it completes or times out at 20 s.
-// FIRST RULE: never reloads or prompts; the only visible output is the console debug lines the
-// owner asked for (summary dot + header console entries).
+// starting after dispatch are not seen), and no owed hidden write (restarts also run while the
+// 30-min probe waits on the shared read); no restart on desktop, iPad/iPod/Mac, in a browser tab,
+// or when the tab-lock snapshot sees another marker, misses this tab's own marker, or does not
+// arrive within 1 s. After a restart request, one follow-up read logs when it completes or times
+// out at 20 s.
+// FIRST RULE: the nudge itself never reloads or prompts; its only visible output is the console
+// debug lines the owner asked for (summary dot + header console entries). With the switch on, a
+// restart can run while the 30-minute check waits on the shared read (its 20 s deadline from the
+// wake is unchanged): a replacement stream that opens and then stays silent lets the check time
+// out at 20 s and reload (or prompt); a replacement that fails before it opens, or does not open
+// within the client's 10 s, ends the check as an error with no reload (accepted 2026-12-18).
 // RISKS (both triggers): (a) with restarts on, replacing a slow working stream (`timer`) OR
 // resetting Firestore's retry timing (`unavailable`, where forced attempts can fall inside an
 // outage so the next successful connection comes later than it would have) can make a first save
@@ -245,7 +250,6 @@ export type WakeNudgeHoldReason =
   | 'another window'
   | 'other windows unknown'
   | 'a save or read under way'
-  | 'a check under way'
   | 'just restarted'
   | 'hidden or offline'
 export type WakeNudgeDryHoldReason = WakeNudgeHoldReason | 'could not confirm pending writes cleared'
@@ -327,7 +331,6 @@ export type WakeNudgeRestartFacts = {
   sinceRestartMs: number
   serverOpsInFlight: number
   hiddenOwes: boolean
-  probePending: boolean
 }
 export type WakeNudgeSyncFacts = Omit<WakeNudgeRestartFacts, 'alone'>
 export type WakeFollowupResult =
@@ -406,7 +409,6 @@ export function wakeNudgeHoldReason(
   if (facts.alone == 'other') return 'another window'
   if (facts.alone == 'unknown') return 'other windows unknown'
   if (facts.serverOpsInFlight > 0 || facts.hiddenOwes) return 'a save or read under way'
-  if (facts.trigger == 'timer' && facts.probePending) return 'a check under way'
   if (facts.allowRestart === false || facts.sinceRestartMs < WAKE_NUDGE_COOLDOWN_MS) return 'just restarted'
   if (!facts.visible || !facts.online) return 'hidden or offline'
   return null

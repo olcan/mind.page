@@ -271,41 +271,29 @@ test('wake nudge: wakeNudgeHoldReason checks each condition, trigger, restartOn 
     sinceRestartMs: Infinity,
     serverOpsInFlight: 0,
     hiddenOwes: false,
-    probePending: false,
   }
-  expect(wakeNudgeHoldReason({ ...clear, trigger: 'timer' })).toBeNull()
-  expect(wakeNudgeHoldReason({ ...clear, trigger: 'unavailable' })).toBeNull()
-  expect(wakeNudgeHoldReason({ ...clear, trigger: 'timer', sinceRestartMs: 10_000 })).toBeNull()
-  expect(wakeNudgeHoldReason({ ...clear, trigger: 'timer', allowRestart: true })).toBeNull()
-  expect(wakeNudgeHoldReason({ ...clear, trigger: 'timer', allowRestart: false })).toBe('just restarted')
-
-  // released default (WAKE_NUDGE_RESTART = false) holds BOTH triggers as `the restart is off`;
-  // probePending blocks timer only
-  for (const trigger of ['timer', 'unavailable'] as const) {
-    expect(wakeNudgeHoldReason({ ...clear, trigger, restartOn: WAKE_NUDGE_RESTART }), `${trigger} default off`).toBe('the restart is off')
-  }
-  expect(wakeNudgeHoldReason({ ...clear, trigger: 'timer', probePending: true })).toBe('a check under way')
-  expect(wakeNudgeHoldReason({ ...clear, trigger: 'unavailable', probePending: true })).toBeNull()
-
-  const timerCases: [Partial<WakeNudgeRestartFacts & { allowRestart?: boolean }>, string][] = [
+  const cases: [Partial<WakeNudgeRestartFacts & { allowRestart?: boolean }>, string][] = [
     [{ phoneApp: false }, "not the phone's app"],
     [{ restartOn: false }, 'the restart is off'],
     [{ alone: 'other' }, 'another window'],
     [{ alone: 'unknown' }, 'other windows unknown'],
     [{ serverOpsInFlight: 1 }, 'a save or read under way'],
     [{ hiddenOwes: true }, 'a save or read under way'],
-    [{ probePending: true }, 'a check under way'],
     [{ allowRestart: false }, 'just restarted'],
     [{ sinceRestartMs: 9_999 }, 'just restarted'],
     [{ visible: false }, 'hidden or offline'],
     [{ online: false }, 'hidden or offline'],
   ]
-  for (const [override, reason] of timerCases) {
-    expect(wakeNudgeHoldReason({ ...clear, trigger: 'timer', ...override })).toBe(reason)
-  }
 
-  // priority order across all 8 reasons (first refusing condition wins)
+  // released default (WAKE_NUDGE_RESTART = false) and all 7 guards in priority order on BOTH triggers
   for (const trigger of ['timer', 'unavailable'] as const) {
+    expect(wakeNudgeHoldReason({ ...clear, trigger }), `${trigger} clear`).toBeNull()
+    expect(wakeNudgeHoldReason({ ...clear, trigger, sinceRestartMs: 10_000 }), `${trigger} at cooldown`).toBeNull()
+    expect(wakeNudgeHoldReason({ ...clear, trigger, allowRestart: true }), `${trigger} allowRestart true`).toBeNull()
+    expect(wakeNudgeHoldReason({ ...clear, trigger, restartOn: WAKE_NUDGE_RESTART }), `${trigger} default off`).toBe('the restart is off')
+    for (const [override, reason] of cases) {
+      expect(wakeNudgeHoldReason({ ...clear, trigger, ...override }), `${trigger}: ${reason}`).toBe(reason)
+    }
     expect(
       wakeNudgeHoldReason({
         ...clear,
@@ -314,7 +302,6 @@ test('wake nudge: wakeNudgeHoldReason checks each condition, trigger, restartOn 
         restartOn: false,
         alone: 'other',
         serverOpsInFlight: 1,
-        probePending: true,
         allowRestart: false,
         sinceRestartMs: 0,
         online: false,
@@ -327,66 +314,58 @@ test('wake nudge: wakeNudgeHoldReason checks each condition, trigger, restartOn 
         restartOn: false,
         alone: 'other',
         serverOpsInFlight: 1,
-        probePending: true,
         allowRestart: false,
         sinceRestartMs: 0,
         online: false,
       })
     ).toBe('the restart is off')
+    expect(
+      wakeNudgeHoldReason({
+        ...clear,
+        trigger,
+        alone: 'other',
+        serverOpsInFlight: 1,
+        allowRestart: false,
+        sinceRestartMs: 0,
+        online: false,
+      })
+    ).toBe('another window')
+    expect(
+      wakeNudgeHoldReason({
+        ...clear,
+        trigger,
+        alone: 'unknown',
+        serverOpsInFlight: 1,
+        allowRestart: false,
+        sinceRestartMs: 0,
+        online: false,
+      })
+    ).toBe('other windows unknown')
+    expect(
+      wakeNudgeHoldReason({
+        ...clear,
+        trigger,
+        serverOpsInFlight: 1,
+        allowRestart: false,
+        sinceRestartMs: 0,
+        online: false,
+      })
+    ).toBe('a save or read under way')
+    expect(
+      wakeNudgeHoldReason({
+        ...clear,
+        trigger,
+        hiddenOwes: true,
+        allowRestart: false,
+        sinceRestartMs: 0,
+        online: false,
+      })
+    ).toBe('a save or read under way')
+    expect(wakeNudgeHoldReason({ ...clear, trigger, allowRestart: false, online: false })).toBe('just restarted')
+    expect(wakeNudgeHoldReason({ ...clear, trigger, sinceRestartMs: 0, online: false })).toBe('just restarted')
+    expect(wakeNudgeHoldReason({ ...clear, trigger, visible: false, online: true })).toBe('hidden or offline')
+    expect(wakeNudgeHoldReason({ ...clear, trigger, visible: true, online: false })).toBe('hidden or offline')
   }
-  expect(
-    wakeNudgeHoldReason({
-      ...clear,
-      trigger: 'timer',
-      alone: 'other',
-      serverOpsInFlight: 1,
-      probePending: true,
-      allowRestart: false,
-      sinceRestartMs: 0,
-      online: false,
-    })
-  ).toBe('another window')
-  expect(
-    wakeNudgeHoldReason({
-      ...clear,
-      trigger: 'timer',
-      alone: 'unknown',
-      serverOpsInFlight: 1,
-      probePending: true,
-      allowRestart: false,
-      sinceRestartMs: 0,
-      online: false,
-    })
-  ).toBe('other windows unknown')
-  expect(
-    wakeNudgeHoldReason({
-      ...clear,
-      trigger: 'timer',
-      serverOpsInFlight: 1,
-      probePending: true,
-      allowRestart: false,
-      sinceRestartMs: 0,
-      online: false,
-    })
-  ).toBe('a save or read under way')
-  expect(
-    wakeNudgeHoldReason({
-      ...clear,
-      trigger: 'timer',
-      hiddenOwes: true,
-      probePending: true,
-      allowRestart: false,
-      sinceRestartMs: 0,
-      online: false,
-    })
-  ).toBe('a save or read under way')
-  expect(
-    wakeNudgeHoldReason({ ...clear, trigger: 'timer', probePending: true, allowRestart: false, sinceRestartMs: 0, online: false })
-  ).toBe('a check under way')
-  expect(wakeNudgeHoldReason({ ...clear, trigger: 'timer', allowRestart: false, online: false })).toBe('just restarted')
-  expect(wakeNudgeHoldReason({ ...clear, trigger: 'timer', sinceRestartMs: 0, online: false })).toBe('just restarted')
-  expect(wakeNudgeHoldReason({ ...clear, trigger: 'unavailable', alone: 'other', online: false })).toBe('another window')
-  expect(wakeNudgeHoldReason({ ...clear, trigger: 'unavailable', alone: 'unknown', online: false })).toBe('other windows unknown')
 })
 
 test('wake nudge: log formatters produce the exact fixed lines for every outcome and follow-up', () => {
@@ -477,7 +456,6 @@ const phoneClear = (): WakeNudgeSyncFacts => ({
   sinceRestartMs: Infinity,
   serverOpsInFlight: 0,
   hiddenOwes: false,
-  probePending: false,
 })
 
 test('wake nudge runner: alone() alone restarts once and logs follow-up; other, unknown, rejection, and 1,000 ms expiry each hold with no dispatch', async () => {
@@ -805,7 +783,7 @@ test('wake nudge runner: unavailable fast path (when restartOn) asks alone() and
     now: clock.now,
     setTimer: clock.setTimer,
     clearTimer: clock.clearTimer,
-    restartFacts: () => ({ ...phoneClear(), probePending: true }),
+    restartFacts: phoneClear,
     alone: () => {
       aloneCalls++
       return aloneDef.promise
@@ -1010,19 +988,21 @@ test('wake nudge runner: non-unavailable rejection records error, logs the failu
   }
 })
 
-test('wake nudge runner: probePending holds the timer path as a check under way while unavailable still restarts (and other guards still hold unavailable)', async () => {
-  // 1. timer path with probePending: holds as `a check under way`, never asks alone()
-  {
+test('wake nudge runner: 30-minute timer wake restarts once (switch on), runs dry query + bounded wait (switch off), ignores late read settlement/rejection, honors cancel(), and remaining guards still hold unavailable', async () => {
+  // 1. After a 30-minute hide (switch on), timer wake restarts once; late read settlement or
+  //    rejection after the restart dispatches and records nothing more
+  for (const lateEnd of ['resolve', 'unavailable', 'permission-denied'] as const) {
     const clock = fakeClock()
     const records: WakeNudgeFacts[] = []
     const restarts: number[] = []
     const logs: string[] = []
     let aloneCalls = 0
+    const readDef = deferred<void>()
     const runner = createWakeNudgeRunner({
       now: clock.now,
       setTimer: clock.setTimer,
       clearTimer: clock.clearTimer,
-      restartFacts: () => ({ ...phoneClear(), probePending: true }),
+      restartFacts: phoneClear,
       alone: () => {
         aloneCalls++
         return Promise.resolve('alone')
@@ -1031,39 +1011,95 @@ test('wake nudge runner: probePending holds the timer path as a check under way 
       onRestart: t => restarts.push(t),
       onLog: l => logs.push(l),
     })
-    runner.start(1_800_000, deferred().promise, true)
+    runner.start(1_800_000, readDef.promise, true)
     clock.advance(3_000)
     await flushMicrotasks()
-    expect(aloneCalls).toBe(0)
-    expect(restarts).toEqual([])
-    expect(records).toEqual([{ time: 100_000, hidden_ms: 1_800_000, ms: 3_000, outcome: 'held', reason: 'a check under way' }])
-    expect(logs).toEqual(['wake: away 30m; no answer in 3.0 s; restart held (a check under way)'])
+    expect(aloneCalls, `${lateEnd}: alone() called once`).toBe(1)
+    expect(restarts, `${lateEnd}: restarted once at 3 s`).toEqual([103_000])
+    expect(records).toEqual([{ time: 100_000, hidden_ms: 1_800_000, ms: 3_000, outcome: 'restart' }])
+    expect(logs).toEqual(['wake: away 30m; no answer in 3.0 s; restart requested'])
+
+    clock.advance(500)
+    if (lateEnd == 'resolve') readDef.resolve()
+    else readDef.reject({ code: lateEnd })
+    await flushMicrotasks()
+    expect(aloneCalls, `${lateEnd}: late settlement triggers no second alone()`).toBe(1)
+    expect(restarts, `${lateEnd}: late settlement dispatches nothing more`).toEqual([103_000])
+    expect(records.length, `${lateEnd}: late settlement records nothing more`).toBe(1)
+    expect(logs.length, `${lateEnd}: late settlement logs nothing more`).toBe(1)
   }
 
-  // 2. unavailable path with probePending: restarts when alone() is 'alone'
-  {
+  // 2. After a 30-minute hide (switch off), timer wake runs the dry lock query and bounded 250 ms wait
+  for (const waitMode of ['resolve', 'timeout'] as const) {
+    const readDef = deferred<void>()
+    const aloneDef = deferred<WakeNudgeAloneState>()
+    const waitDef = deferred<void>()
+    const h = makeMeasureHarness({
+      alone: () => aloneDef.promise,
+      wait: () => waitDef.promise,
+    })
+    h.runner.start(1_800_000, readDef.promise, true)
+    h.clock.advance(3_000)
+    await flushMicrotasks()
+    expect(h.aloneCalls(), `${waitMode}: dry lock query started`).toBe(1)
+    expect(h.waitCalls(), `${waitMode}: wait starts only after alone()`).toBe(0)
+    h.clock.advance(40)
+    aloneDef.resolve('alone')
+    await flushMicrotasks()
+    expect(h.waitCalls(), `${waitMode}: bounded write wait started`).toBe(1)
+    if (waitMode == 'resolve') {
+      h.clock.advance(60)
+      waitDef.resolve()
+      await flushMicrotasks()
+      expect(h.measures[0]?.dry).toEqual({ trigger: 'timer', outcome: 'restart', ms: 100 })
+      expect(h.logs[1]).toBe('wake: with the proposed write check it would have requested a restart')
+    } else {
+      h.clock.advance(250)
+      await flushMicrotasks()
+      expect(h.measures[0]?.dry).toEqual({
+        trigger: 'timer',
+        outcome: 'held',
+        reason: 'could not confirm pending writes cleared',
+        ms: 290,
+      })
+      expect(h.logs[1]).toBe(
+        'wake: with the proposed write check it would have held (could not confirm pending writes cleared)'
+      )
+    }
+    expect(h.restarts, `${waitMode}: switch off dispatches nothing`).toEqual([])
+    expect(h.followupCalls(), `${waitMode}: switch off starts no follow-up`).toBe(0)
+    h.runner.cancel()
+    expect(h.clock.pendingTimers()).toBe(0)
+  }
+
+  // 3. cancel() prevents both a stale 3 s timer and a stale unavailable rejection from restarting
+  for (const mode of ['timer', 'unavailable'] as const) {
     const clock = fakeClock()
     const records: WakeNudgeFacts[] = []
     const restarts: number[] = []
-    const logs: string[] = []
+    let aloneCalls = 0
     const readDef = deferred<void>()
     const runner = createWakeNudgeRunner({
       now: clock.now,
       setTimer: clock.setTimer,
       clearTimer: clock.clearTimer,
-      restartFacts: () => ({ ...phoneClear(), probePending: true }),
-      alone: () => Promise.resolve('alone'),
+      restartFacts: phoneClear,
+      alone: () => {
+        aloneCalls++
+        return Promise.resolve('alone')
+      },
       onRecord: f => records.push(f),
       onRestart: t => restarts.push(t),
-      onLog: l => logs.push(l),
     })
     runner.start(1_800_000, readDef.promise, true)
-    clock.advance(15)
-    readDef.reject({ code: 'unavailable' })
+    runner.cancel()
+    if (mode == 'timer') clock.advance(10_000)
+    else readDef.reject({ code: 'unavailable' })
     await flushMicrotasks()
-    expect(restarts).toEqual([100_015])
-    expect(records).toEqual([{ time: 100_000, hidden_ms: 1_800_000, ms: 15, outcome: 'restart' }])
-    expect(logs).toEqual(['wake: away 30m; the read failed (unavailable); restart requested'])
+    expect(aloneCalls, `${mode}: cancelled attempt never queries locks`).toBe(0)
+    expect(restarts, `${mode}: cancelled attempt never restarts`).toEqual([])
+    expect(records, `${mode}: cancelled attempt records nothing`).toEqual([])
+    expect(clock.pendingTimers(), `${mode}: no timers left`).toBe(0)
   }
 
   // 3. unavailable path refused by any other sync guard holds with that reason and never calls alone()
@@ -1442,7 +1478,6 @@ test('wake measure B: dry decision mirrors every refusing reason on both trigger
     ['serverOpsInFlight (unavailable)', { serverOpsInFlight: 1 }, true, 'unavailable', 'a save or read under way'],
     ['hiddenOwes (timer)', { hiddenOwes: true }, true, 'timer', 'a save or read under way'],
     ['hiddenOwes (unavailable)', { hiddenOwes: true }, true, 'unavailable', 'a save or read under way'],
-    ['probePending (timer)', { probePending: true }, true, 'timer', 'a check under way'],
     ['allowRestart false (timer)', {}, false, 'timer', 'just restarted'],
     ['allowRestart false (unavailable)', {}, false, 'unavailable', 'just restarted'],
     ['cooldown (timer)', { sinceRestartMs: 9_999 }, true, 'timer', 'just restarted'],
@@ -1480,19 +1515,23 @@ test('wake measure B: dry decision mirrors every refusing reason on both trigger
     expect(h.clock.pendingTimers()).toBe(0)
   }
 
-  // 2. probePending on `unavailable` trigger does NOT refuse (mirrors real path -> reaches alone + wait -> would have requested a restart)
-  {
+  // 2. After a 30-minute hide, BOTH triggers reach alone + wait -> would have requested a restart
+  for (const trigger of ['timer', 'unavailable'] as const) {
     const readDef = deferred<void>()
-    const h = makeMeasureHarness({ facts: () => ({ ...phoneOff(), probePending: true }) })
+    const h = makeMeasureHarness()
     h.runner.start(1_800_000, readDef.promise, true)
-    readDef.reject({ code: 'unavailable' })
+    if (trigger == 'timer') h.clock.advance(3_000)
+    else readDef.reject({ code: 'unavailable' })
     await flushMicrotasks()
-    expect(h.logs).toEqual([
-      'wake: away 30m; the read failed (unavailable); restart held (the restart is off)',
+    expect(h.logs, `${trigger} 30m dry restart`).toEqual([
+      trigger == 'timer'
+        ? 'wake: away 30m; no answer in 3.0 s; restart held (the restart is off)'
+        : 'wake: away 30m; the read failed (unavailable); restart held (the restart is off)',
       'wake: with the proposed write check it would have requested a restart',
     ])
     expect(h.restarts).toEqual([])
     expect(h.followupCalls()).toBe(0)
+    h.runner.cancel()
     expect(h.clock.pendingTimers()).toBe(0)
   }
 
