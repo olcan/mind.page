@@ -246,7 +246,7 @@ scoped.use(
         short_name: hostname_orig + scope.slice(0, -1),
         display: scope.includes('f')
           ? 'fullscreen'
-          : scope.includes('s') || scope.includes('t')
+          : scope.includes('s')
             ? 'standalone'
             : scope.includes('m')
               ? 'minimal-ui'
