@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 import { focusMindbox, mindbox } from './editor_helpers.js'
-import { customToken, firestore, install, interceptMindItems, loadUser, secretFor, waitForApp, type TestUser } from './helpers.js'
+import { customToken, firestore, inspectDoc, install, interceptMindItems, loadUser, secretFor, waitForApp, type TestUser } from './helpers.js'
 
 // store-change propagation to items that EMBED a store owner (mind sync v2, slice 5a; design
 // notes/design/mind_sync_store.md §3 and §6 in the vault). one self-contained personal account
@@ -292,7 +292,8 @@ test('a store change re-renders the owner and the items that template it', async
 // SEPARATE browser contexts (distinct localStorage, IndexedDB, and auth sessions): real /_install,
 // real MindBox commands, encrypted server document, cross-device delivery, differing-credential
 // confirmation (cancel then replace), cleanup observed back on the source device, and zero fake
-// canaries in the DOM, Firestore items/history, or raw console arguments.
+// canaries in modal texts, final body text, MindBox histories, serializable console args, or raw +
+// decrypted final Firestore items and history.
 test('#keys moves fake credentials between two separate browser contexts through its encrypted store', async ({
   browser,
 }) => {
@@ -346,13 +347,12 @@ test('#keys moves fake credentials between two separate browser contexts through
 
   const enterCommand = async (p: Page, cmd: string) => {
     await p.bringToFront()
-    await p.evaluate(async () => {
-      try {
-        await (window as any)._mindbox_return
-      } catch {}
-      await new Promise(r => setTimeout(r, 50))
-    })
+    await p.evaluate(() => (window as any)._mindbox_return)
     const mb = mindbox(p)
+    await expect(mb).toHaveValue('', { timeout: 15_000 })
+    await expect
+      .poll(() => p.evaluate(() => !(window as any)._editor_change_pending), { timeout: 15_000 })
+      .toBe(true)
     if (await mb.isVisible()) await mb.click()
     else await focusMindbox(p)
     await expect(mb).toBeFocused()
@@ -510,9 +510,17 @@ test('#keys moves fake credentials between two separate browser contexts through
     ).toEqual({ github: null, soniox: null, xai: FAKE.staleXai, gemini: null })
     expect(typeof (await readHiddenStoreDoc(storeName))?.wrapper?.item?._keys, 'Cancel keeps server pack').toBe('string')
 
-    // Confirmed `/keys unpack` on B writes all 4 credentials and requests cleanup
+    // Confirmed `/keys unpack` on B prompts again (verify second prompt before clicking Replace),
+    // then writes all 4 credentials and requests cleanup
     await enterCommand(pageB, '/keys unpack')
     await expect(modalB).toBeVisible({ timeout: 30_000 })
+    const confirmText2 = await modalB.innerText()
+    expect(confirmText2).toContain('Replace differing key on this device (1): xAI?')
+    expect(confirmText2).toContain('Packed at:')
+    expect(confirmText2).not.toContain('GitHub token')
+    expect(confirmText2).not.toContain('Soniox')
+    expect(confirmText2).not.toContain('Gemini')
+    for (const c of ALL_CANARIES) expect(confirmText2).not.toContain(c)
     await modalB.locator('.button.confirm', { hasText: 'Replace' }).click()
     await expect(modalB).toContainText('Wrote locally (4): GitHub token, Soniox, xAI, Gemini', { timeout: 30_000 })
     const unpackResultText = await modalB.innerText()
@@ -545,9 +553,13 @@ test('#keys moves fake credentials between two separate browser contexts through
       .toBeNull()
     await enterCommand(pageA, '/keys')
     await expect(modalA).toBeVisible({ timeout: 30_000 })
-    expect(await modalA.innerText()).toContain("This device's view: nothing is packed.")
+    const finalStatusTextA = await modalA.innerText()
+    expect(finalStatusTextA).toContain("This device's view: nothing is packed.")
+    for (const c of ALL_CANARIES) expect(finalStatusTextA).not.toContain(c)
     await modalA.locator('.button.confirm', { hasText: 'OK' }).click()
     await expect(modalA).toBeHidden({ timeout: 15_000 })
+    await pageA.evaluate(() => (window as any)._mindbox_return)
+    await expect(mindbox(pageA)).toHaveValue('', { timeout: 15_000 })
     // Source credentials remain intact on device A
     expect(
       await pageA.evaluate(() => ({
@@ -559,15 +571,29 @@ test('#keys moves fake credentials between two separate browser contexts through
       'source device credentials stay intact'
     ).toEqual({ github: FAKE.github, soniox: FAKE.soniox, xai: FAKE.xai, gemini: FAKE.gemini })
 
-    // (f) Canary audit across both pages' DOM, Firestore items & history, and RAW console arguments
+    // (f) Canary audit across final visible body text, MindBox histories, serializable console
+    // arguments, and ALL raw + decrypted final Firestore items and history records (including the
+    // cleaned hidden store; decryption errors fail the row)
     expect(recA.pageErrors, 'zero pageerrors on source device').toEqual([])
     expect(recB.pageErrors, 'zero pageerrors on destination device').toEqual([])
-    for (const [label, p, rec] of [
-      ['source', pageA, recA],
-      ['destination', pageB, recB],
+    const historyA = await pageA.evaluate(() => [...((window as any)._mindbox_history ?? [])] as string[])
+    const historyB = await pageB.evaluate(() => [...((window as any)._mindbox_history ?? [])] as string[])
+    expect(historyA, 'source MindBox history records /keys pack and /keys').toEqual(
+      expect.arrayContaining(['/keys pack', '/keys'])
+    )
+    expect(historyB, 'destination MindBox history records /keys and /keys unpack').toEqual(
+      expect.arrayContaining(['/keys', '/keys unpack'])
+    )
+    for (const [label, p, rec, boxHistory] of [
+      ['source', pageA, recA, historyA],
+      ['destination', pageB, recB, historyB],
     ] as const) {
       const bodyText = await p.evaluate(() => document.body.innerText)
-      for (const c of ALL_CANARIES) expect(bodyText, `${label} DOM holds no canary`).not.toContain(c)
+      const boxHistoryJson = JSON.stringify(boxHistory)
+      for (const c of ALL_CANARIES) {
+        expect(bodyText, `${label} final body text holds no canary`).not.toContain(c)
+        expect(boxHistoryJson, `${label} MindBox history holds no canary`).not.toContain(c)
+      }
       for (const entry of rec.consoleEntries) {
         const rawArgs = JSON.stringify(await entry.args)
         for (const c of ALL_CANARIES) {
@@ -576,13 +602,27 @@ test('#keys moves fake credentials between two separate browser contexts through
         }
       }
     }
+    await expect
+      .poll(
+        async () =>
+          (await firestore().collection('history').where('user', '==', KEYS_USER.uid).where('item', '==', keysId).get())
+            .size,
+        { message: `at least one Firestore history record exists for installed #keys (${keysId})`, timeout: 30_000 }
+      )
+      .toBeGreaterThanOrEqual(1)
+    const auditedCounts: Record<string, number> = {}
     for (const col of ['items', 'history']) {
       const snap = await firestore().collection(col).where('user', '==', KEYS_USER.uid).get()
+      auditedCounts[col] = snap.size
       for (const doc of snap.docs) {
-        const raw = JSON.stringify(doc.data())
-        for (const c of ALL_CANARIES) expect(raw, `Firestore ${col}/${doc.id} holds no canary`).not.toContain(c)
+        const { combined } = await inspectDoc(doc.data(), KEYS_SECRET)
+        for (const c of ALL_CANARIES) {
+          expect(combined, `Firestore ${col}/${doc.id} (raw + decrypted) holds no canary`).not.toContain(c)
+        }
       }
     }
+    expect(auditedCounts.items, 'audited final items include welcome, #keys, and cleaned hidden store').toBeGreaterThanOrEqual(3)
+    expect(auditedCounts.history, 'audited final history includes at least one record').toBeGreaterThanOrEqual(1)
   } finally {
     await ctxA.close()
     await ctxB.close()

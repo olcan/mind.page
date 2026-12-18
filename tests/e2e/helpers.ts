@@ -336,7 +336,7 @@ async function useGithubToken(page: Page) {
   }, FAKE_GITHUB_TOKEN)
 }
 
-async function inspectDoc(raw: Record<string, any>, secret?: string) {
+export async function inspectDoc(raw: Record<string, any>, secret?: string) {
   const rawSerialized = JSON.stringify(raw)
   const plainSerialized =
     secret && typeof raw.cipher == 'string'
