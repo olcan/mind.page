@@ -666,7 +666,9 @@ test('an autodep parent absent from every text tag is installed and joins the ru
     if (!(file in files)) return route.fulfill({ status: 404, contentType: 'text/plain', body: 'Not Found' })
     return route.fulfill({ status: 200, contentType: 'text/plain', body: files[file] })
   })
+  const autodepAuths: (string | null)[] = []
   await page.route('https://api.github.com/repos/olcan/autodep.test/**', route => {
+    autodepAuths.push(route.request().headers()['authorization'] ?? null)
     const url = new URL(route.request().url())
     const path = url.pathname.replace('/repos/olcan/autodep.test/', '')
     const json = (status: number, body: unknown) =>
@@ -762,6 +764,10 @@ test('an autodep parent absent from every text tag is installed and joins the ru
       await page.waitForTimeout(50)
     }
   })()
+  autodepAuths.length = 0
+  const updaterConsole: string[] = []
+  const onUpdaterConsole = (m: { text(): string }) => updaterConsole.push(m.text())
+  page.on('console', onUpdaterConsole)
   let updated: unknown
   try {
     updated = await page.evaluate(async () => {
@@ -778,6 +784,7 @@ test('an autodep parent absent from every text tag is installed and joins the ru
       return Promise.race([run, timeout])
     })
   } finally {
+    page.off('console', onUpdaterConsole)
     clicking = false
     await clicks
   }
@@ -793,6 +800,41 @@ test('an autodep parent absent from every text tag is installed and joins the ru
     ),
     'parent back in runtime dependencies'
   ).toBe(true)
+  // updater dependency /_install commands carry NO token into MindBox history, item logs, or
+  // console lines, while still authenticating from localStorage and publishing the accepted token
+  const updaterTrace = await page.evaluate(() => {
+    const updater = window._item('#updater') as any
+    const history: string[] = [...((window as any)._mindbox_history ?? [])]
+    const log: string[] = (updater?.get_log?.({ since: 1, level: 'debug', source: 'any?' }) ?? []).map(
+      (line: unknown) => String(line)
+    )
+    return { history, log, storedToken: updater?._global_store?.token ?? null }
+  })
+  expect(updaterTrace.history, 'updater text-dep /_install entered history without token').toContain(
+    '/_install e2e_autodep autodep.test master olcan <- #e2e_autodep/b/c/d'
+  )
+  expect(updaterTrace.history, 'updater autodep /_install entered history without token').toContain(
+    '/_install e2e_autodep/b/c autodep.test master olcan <- #e2e_autodep/b/c/d'
+  )
+  expect(
+    updaterTrace.history.filter(line => line.includes(FAKE_GITHUB_TOKEN)),
+    'MindBox history holds no GitHub token'
+  ).toEqual([])
+  expect(updaterTrace.log.length, 'app log buffer recorded updater activity').toBeGreaterThan(0)
+  expect(
+    updaterTrace.log.filter(line => line.includes(FAKE_GITHUB_TOKEN)),
+    'app/#updater log holds no GitHub token'
+  ).toEqual([])
+  expect(
+    updaterConsole.filter(line => line.includes(FAKE_GITHUB_TOKEN)),
+    'console lines during updater dependency install hold no GitHub token'
+  ).toEqual([])
+  expect(autodepAuths.length, 'updater + dependency installs made authenticated GitHub calls').toBeGreaterThan(0)
+  expect(
+    autodepAuths.every(h => h == `token ${FAKE_GITHUB_TOKEN}`),
+    `every autodep.test call authenticated with browser token: ${JSON.stringify(autodepAuths)}`
+  ).toBe(true)
+  expect(updaterTrace.storedToken, '#updater published accepted token after GitHub succeeded').toBe(FAKE_GITHUB_TOKEN)
 
   // THE PUSHABLE-CANCEL PHASE (review 143 §3.4): update_item must be able to CANCEL without
   // leaving metadata over old text -- the exact production stuck-item class (sha/token/embeds
