@@ -90,6 +90,16 @@ test('on iOS a strip in the header\'s color lies under the header at the top edg
   await loadAnonymous(page)
   await expect(page.locator('.header')).toHaveCount(1)
   await expect(page.locator('.top-edge'), 'no strip off iOS').toHaveCount(0)
+  // at default scale, both the header's first scroll and _scroll_to(y) land body.scrollTop on target
+  const scrollCheck = await page.evaluate(() => {
+    const headerTop = (document.querySelector('.header') as HTMLElement).offsetTop
+    const initialDiff = Math.abs(document.body.scrollTop - headerTop)
+    const target = headerTop + 200
+    ;(window as unknown as { _scroll_to: (y: number) => void })._scroll_to(target)
+    return { initialDiff, targetDiff: Math.abs(document.body.scrollTop - target) }
+  })
+  expect(scrollCheck.initialDiff, 'header first scroll landed at header.offsetTop').toBeLessThanOrEqual(2)
+  expect(scrollCheck.targetDiff, '_scroll_to(y) landed document.body.scrollTop at target').toBeLessThanOrEqual(1)
 
   // an iPhone as far as the lane plays one. The app's own test for iOS (isIOS in index.svelte)
   // takes EITHER an iPhone's or iPad's `navigator.platform` OR a user agent that names a Mac on

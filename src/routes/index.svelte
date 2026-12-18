@@ -77,6 +77,7 @@
   import { itemMetaEqual, parseItemMeta, type ItemMeta } from '../item_meta'
   import { comparePinTerm } from '../pin_sort'
   import { plainQuote } from '../plain_quote'
+  import { scrollOffset } from '../scroll_offset'
   import { parseWikiLinksConfig, wikiLinkHtml, wikiLinkRegExp } from '../wiki_links'
   import { reloadQuestion, unsavedName, unsavedNotice, type UnsavedEntry } from '../unsaved_list'
   import { createLastChangeController, findPreviousCopy, type LastChangeView } from '../last_change'
@@ -2459,11 +2460,13 @@
   }
 
   function scrollTo(y) {
-    // NOTE: we have to add (innerHeight * visualViewport.scale - document.body.offsetHeight) on ios
-    //       likely related to inconsistency of innerHeight vs visualViewport.height on ios
-    //       otherwise causes scrolling to be off by up to virtual keyboard height
-    //       this delta seems to be zero on other devices (including android)
-    document.body.scrollTo(0, y + innerHeight * visualViewport.scale - document.body.offsetHeight)
+    // NOTE: we add scrollOffset(...) = innerHeight * pinchScale - document.body.offsetHeight on ios
+    //       (pinchScale from layout/visual widths rather than visualViewport.scale so page zoom
+    //       <100% keeps the delta at 0 while pinch zoom and old-iOS keyboard height deltas hold)
+    document.body.scrollTo(
+      0,
+      y + scrollOffset(innerHeight, document.body.offsetHeight, document.documentElement.clientWidth, visualViewport),
+    )
     // console.trace()
   }
 
