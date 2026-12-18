@@ -2149,24 +2149,7 @@ test('wake nudge: a hidden save under way holds the restart until it settles', a
     await loadReturning(page)
     const instanceId = await instanceRecorded(page)
     await expect.poll(() => page.evaluate(l => (window._item(l, true) as any)?._global_store?.v ?? null, LABEL), { timeout: 15_000 }).toBe(0)
-    await expect
-      .poll(
-        () =>
-          page.evaluate(
-            () =>
-              window.__hiddenAuthoritative &&
-              window.__hiddenSettled('focus') &&
-              window.__items.every(i => i.savedId && !i.saving)
-          ),
-        { timeout: 15_000 }
-      )
-      .toBe(true)
-    await page.evaluate(() =>
-      Promise.race([
-        window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for startup writes')), 10_000)),
-      ])
-    )
+    await waitForStartupSettled(page)
     const before = await page.evaluate(() => window._init_time)
     const pageErrors: string[] = []
     page.on('pageerror', e => pageErrors.push(e.message))
@@ -2497,24 +2480,7 @@ test('wake measure: with the switch off on the phone app, a silent cut logs held
   try {
     await loadReturning(page)
     const instanceId = await instanceRecorded(page)
-    await expect
-      .poll(
-        () =>
-          page.evaluate(
-            () =>
-              window.__hiddenAuthoritative &&
-              window.__hiddenSettled('focus') &&
-              window.__items.every(i => i.savedId && !i.saving)
-          ),
-        { timeout: 15_000 }
-      )
-      .toBe(true)
-    await page.evaluate(() =>
-      Promise.race([
-        window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for startup writes')), 10_000)),
-      ])
-    )
+    await waitForStartupSettled(page)
     const before = await page.evaluate(() => window._init_time)
     await cut.arm()
     cut.release()
@@ -2722,24 +2688,7 @@ test('wake measure: an unacknowledged own record write records beat on the pendi
   try {
     await loadReturning(page)
     instanceId = await instanceRecorded(page)
-    await expect
-      .poll(
-        () =>
-          page.evaluate(
-            () =>
-              window.__hiddenAuthoritative &&
-              window.__hiddenSettled('focus') &&
-              window.__items.every(i => i.savedId && !i.saving)
-          ),
-        { timeout: 15_000 }
-      )
-      .toBe(true)
-    await page.evaluate(() =>
-      Promise.race([
-        window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for startup writes')), 10_000)),
-      ])
-    )
+    await waitForStartupSettled(page)
     const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
     const projectId = laneProjectId()
     page.on('console', msg => {
@@ -2837,24 +2786,7 @@ test('wake publish: a slow wake recorded while the connection is held survives a
     await loadReturning(page)
     const oldInstanceId = await instanceRecorded(page)
     const oldInitTime = await page.evaluate(() => window._init_time)
-    await expect
-      .poll(
-        () =>
-          page.evaluate(
-            () =>
-              window.__hiddenAuthoritative &&
-              window.__hiddenSettled('focus') &&
-              window.__items.every(i => i.savedId && !i.saving)
-          ),
-        { timeout: 15_000 }
-      )
-      .toBe(true)
-    await page.evaluate(() =>
-      Promise.race([
-        window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for startup writes')), 10_000)),
-      ])
-    )
+    await waitForStartupSettled(page)
     expect((await instanceRecord(oldInstanceId)).wakes ?? [], 'no wake recorded before cut').toEqual([])
 
     // Hold both Listen and Write channels so neither the wake read nor the queued instance write can reach the server
