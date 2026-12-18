@@ -494,39 +494,49 @@ test('/_zoom keeps the header at the window top at rest, after scroll-to-top act
     expect(Math.abs(unzoomShort.headerRectTop), 'unzoomed short page rests at header').toBeLessThanOrEqual(2)
     await shortUnzoomCtx.close()
 
-    const shortZoomCtx = await browser.newContext({ viewport: { width: 1280, height: 720 } })
-    await shortZoomCtx.addInitScript(sec => {
-      if (window === window.top && location.protocol.startsWith('http')) {
-        localStorage.setItem('mindpage_secret', sec)
-        localStorage.setItem('mindpage_zoom', '0.85')
-      }
-    }, shortSecret)
-    const shortZoom = await shortZoomCtx.newPage()
-    await signInRecovering(shortZoom, shortUser)
-    await expect(shortZoom.locator('#sapper > .loading'), 'zoom 0.85 short page clears loading overlay').not.toHaveClass(/visible/, {
-      timeout: 5_000,
-    })
-    const zoomShort = await shortZoom.evaluate(() => {
-      const body = document.body
-      const header = document.querySelector('.header') as HTMLElement
-      const hRect = header.getBoundingClientRect()
-      const bRect = body.getBoundingClientRect()
-      const visibleItems = document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden)').length
-      return {
-        zoom: getComputedStyle(document.querySelector('.items')!).zoom,
-        colCount: document.querySelectorAll('.column:not(.hidden)').length,
-        visibleItems,
-        maxScroll: body.scrollHeight - body.clientHeight,
-        expectedScrollTop: body.scrollTop + hRect.top - bRect.top,
-        headerRectTop: hRect.top,
-      }
-    })
-    expect(zoomShort.zoom).toBe('0.85')
-    expect(zoomShort.colCount, 'desktop 1280 at zoom 0.85 uses 2 columns').toBe(2)
-    expect(zoomShort.visibleItems, 'zoomed short page has 0 visible items').toBe(0)
-    expect(zoomShort.maxScroll, 'zoomed short page can scroll to header').toBeGreaterThanOrEqual(zoomShort.expectedScrollTop - 2)
-    expect(Math.abs(zoomShort.headerRectTop), 'zoomed short page rests at header').toBeLessThanOrEqual(2)
-    await shortZoomCtx.close()
+    // below 100% and just above it (where 0.85 of the view, zoomed, is still less than the view): on a
+    // tall window at 1.05 the corrected target lies beyond what the old bottom padding let the page reach
+    for (const [vw, vh, z] of [
+      [1280, 720, '0.85'],
+      [1920, 2160, '1.05'],
+    ] as const) {
+      const shortZoomCtx = await browser.newContext({ viewport: { width: vw, height: vh } })
+      await shortZoomCtx.addInitScript(
+        ([sec, zoom]) => {
+          if (window === window.top && location.protocol.startsWith('http')) {
+            localStorage.setItem('mindpage_secret', sec)
+            localStorage.setItem('mindpage_zoom', zoom)
+          }
+        },
+        [shortSecret, z] as const,
+      )
+      const shortZoom = await shortZoomCtx.newPage()
+      await signInRecovering(shortZoom, shortUser)
+      await expect(shortZoom.locator('#sapper > .loading'), `zoom ${z} short page clears loading overlay`).not.toHaveClass(/visible/, {
+        timeout: 5_000,
+      })
+      const zoomShort = await shortZoom.evaluate(() => {
+        const body = document.body
+        const header = document.querySelector('.header') as HTMLElement
+        const hRect = header.getBoundingClientRect()
+        const bRect = body.getBoundingClientRect()
+        const visibleItems = document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden)').length
+        return {
+          zoom: getComputedStyle(document.querySelector('.items')!).zoom,
+          colCount: document.querySelectorAll('.column:not(.hidden)').length,
+          visibleItems,
+          maxScroll: body.scrollHeight - body.clientHeight,
+          expectedScrollTop: body.scrollTop + hRect.top - bRect.top,
+          headerRectTop: hRect.top,
+        }
+      })
+      expect(zoomShort.zoom).toBe(z)
+      expect(zoomShort.colCount, `${vw} wide at zoom ${z} uses 2 columns`).toBe(2)
+      expect(zoomShort.visibleItems, `zoom ${z}: short page has 0 visible items`).toBe(0)
+      expect(zoomShort.maxScroll, `zoom ${z}: short page can scroll to header`).toBeGreaterThanOrEqual(zoomShort.expectedScrollTop - 2)
+      expect(Math.abs(zoomShort.headerRectTop), `zoom ${z}: short page rests at header`).toBeLessThanOrEqual(2)
+      await shortZoomCtx.close()
+    }
 
     // 2. Multi-column wrap scales screenHeight by zoomFactor (1800x720, 12 pinned items):
     // col 1 starts at item w2 unzoomed, w3 at 0.85, w1 at 1.25
