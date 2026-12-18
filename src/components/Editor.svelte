@@ -1330,6 +1330,9 @@
   <div class="backdrop" class:focused bind:this={backdrop} on:click={onBackdropClick}>
     <div bind:this={highlights}>{placeholder}</div>
   </div>
+  <!-- name="search": on the owner's iPhone the keyboard stopped offering credit cards in the app's text
+       boxes once they carried this name (2026-12-17, tried with a reload); Safari reads several AutoFill
+       signals and is documented to ignore autocomplete="off" -->
   <textarea
     id={'textarea-' + id_suffix}
     bind:this={textarea}
@@ -1357,6 +1360,7 @@
         })
     }}
     autocapitalize="off"
+    name="search"
     {spellcheck}
     disabled={!editable}
     class:editable

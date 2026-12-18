@@ -13,6 +13,7 @@ test.setTimeout(180_000)
 
 test('typing in the mindbox and pressing shift+enter creates an item', async ({ page }) => {
   await loadAdmin(page)
+  await expect(mindbox(page)).toHaveAttribute('name', 'search') // markup only (see Editor.svelte)
   await focusMindbox(page)
   await mindbox(page).pressSequentially('#e2e_typed created via keyboard')
   await page.keyboard.press('Shift+Enter') // create, once the modifier is released (see Editor.svelte)
