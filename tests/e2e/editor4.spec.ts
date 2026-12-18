@@ -2376,6 +2376,11 @@ test("Back and Forward at phone width restore the entry's scroll position before
     const bDeep = Math.min(bScrollHeight - aInit.clientHeight - 50, Math.max(aInit.scrollHeight, aReturnedMax + aInit.clientHeight) + 800)
     expect(bDeep, 'premise: bDeep exceeds Entry A initial and returned maxScroll').toBeGreaterThan(Math.max(aMaxScroll, aReturnedMax) + 200)
     await scrollAndRecord(bDeep)
+    // A background layout (e.g. renderRange completing) after Forward restored Entry B's larger
+    // hideIndex must not treat newly revealed items as movers and scroll the viewport back up
+    await phone.evaluate(() => (window as any).__layout?.())
+    await phone.evaluate(() => (window as any)._update_dom())
+    expect(Math.abs((await scrollTop(phone)) - bDeep), `background layout keeps deep scroll ${bDeep}`).toBeLessThanOrEqual(2)
     await measureTraversal(
       () => phone.evaluate(() => history.back()),
       f => f.onlyA && !f.onlyB,

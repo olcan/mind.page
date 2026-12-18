@@ -4190,9 +4190,28 @@ test.describe('voice reading UI (hint, scroll, pulse)', () => {
       )
       await page.setViewportSize({ width: 420, height: 912 })
       await expect(panel).not.toHaveClass(/\bwide\b/)
+      // wait for narrow layout and key_buttons' resize pass (which lifts docked panel.style.bottom
+      // from 1-row to 2-row height after ResizeObserver drops .wide) to paint before tapping Pocket
+      await page.evaluate(
+        () => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+      )
+      await expect
+        .poll(() =>
+          page.evaluate(() => {
+            const btn = document.querySelector(
+              '.talker-panel .talker-options button[data-talker-switch="pocket"]',
+            ) as HTMLElement | null
+            if (!btn) return false
+            const r = btn.getBoundingClientRect()
+            if (r.width <= 0 || r.height <= 0) return false
+            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+            return !!hit && (hit === btn || btn.contains(hit))
+          }),
+        )
+        .toBe(true)
 
       // Pocket cover while paused shows 'Paused.' (no hint); resume -> Pocket cover while playing shows 'Playing.' (no hint)
-      await tapElement(page, pocketBtn)
+      await pocketBtn.tap()
       await expect(pocketCover).toBeVisible()
       await expect(coverStatus).toHaveText('Paused.')
       expect((await pocketCover.textContent()) ?? '').not.toContain('Lit:')

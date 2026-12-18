@@ -5018,6 +5018,14 @@
 
     // restore (lower) hide index _after_ onEditorChange which sets it to default index given query
     if (typeof state.hideIndex == 'number') hideIndex = Math.max(hideIndex, state.hideIndex)
+    // sync lastVisible with the restored hideIndex via local record references (avoiding `items`
+    // invalidation): onEditorChange laid out at the departed entry's hideIndex before raising it
+    // here, leaving items revealed by this traversal with lastVisible=false so a later background
+    // layout (e.g. renderRange completing) marked the first one a mover and scrolled back up to it
+    for (let i = 0; i < items.length; i++) {
+      const record = items[i]
+      if (record) record.lastVisible = i < hideIndex
+    }
 
     cancelPopStateScroll() // supersede any earlier traversal's pending scroll restore
     if (!skipScroll) {
@@ -10505,23 +10513,29 @@
     })
   }
 
-  let watching = new Set()
+  let watching = new Set<string>()
   async function watchLocalRepo(repo) {
     if (hostname != 'localhost') return // can not watch outside localhost
-    if (watching.has(repo)) return // already watching repo
-    // fetch initial previews from local repo
-    console.debug(`fetching previews from local repo ${repo} ...`)
-    const start = Date.now()
-    for (const item of items) {
-      if (!item.attr?.source) continue // item not installed
-      if (item.attr.repo != repo) continue // item not from modified local repo
-      await fetchPreview(item)
-    }
-    console.debug(`fetched previews from local repo ${repo} in ${Date.now() - start}ms`)
-    // start watching
-    watching.add(repo)
-    _watchLocalRepo(repo)
-    console.debug(`watching local repo ${repo} ...`)
+    await watchRepoOnce(
+      watching,
+      repo,
+      async () => {
+        // fetch initial previews from local repo
+        console.debug(`fetching previews from local repo ${repo} ...`)
+        const start = Date.now()
+        for (const item of items) {
+          if (!item.attr?.source) continue // item not installed
+          if (item.attr.repo != repo) continue // item not from modified local repo
+          await fetchPreview(item)
+        }
+        console.debug(`fetched previews from local repo ${repo} in ${Date.now() - start}ms`)
+      },
+      () => {
+        // start watching
+        _watchLocalRepo(repo)
+        console.debug(`watching local repo ${repo} ...`)
+      }
+    )
   }
   async function _watchLocalRepo(repo) {
     try {
@@ -10561,8 +10575,7 @@
   }
 
   function resolve_embed_path(path, attr) {
-    if (path.startsWith('/') || !attr.path.includes('/', 1)) return path
-    return attr.path.substr(0, attr.path.lastIndexOf('/')) + '/' + path
+    return resolveEmbedPath(path, attr.path)
   }
 
   async function fetchPreview(item) {
@@ -10575,38 +10588,14 @@
       if (!resp.ok) throw new Error(`failed to fetch file '${path}': ${resp.statusText}`)
       let text = await resp.text()
 
-      // extract embed paths from updated text
-      // number of embeds can change here if item text is updated
-      let embeds = []
-      for (let [m, sfx] of text.matchAll(/(?:^|\n) *```\S+:(\S+?)\n(.*?)\n```/gs))
-        if (sfx.includes('.')) embeds.push(resolve_embed_path(sfx, attr))
-
-      // fetch embed text from local repo via server
-      // also update attr.embeds based on preview text
-      const prev_embeds = attr.embeds
-      attr.embeds = null
-      let embed_text = {}
-      for (let path of _.uniq(embeds)) {
-        try {
-          const resp = await fetch(`/file/${repo}/${path}`)
-          if (!resp.ok) throw new Error(`failed to fetch file '${path}': ${resp.statusText}`)
-          embed_text[path] = await resp.text()
-          const sha = prev_embeds?.find(e => e.path == path)?.sha ?? null // remote sha if exists, null if new embed
-          attr.embeds = (attr.embeds ?? []).concat({ path, sha })
-        } catch (e) {
-          throw new Error(`failed to embed '${path}': ${e}`)
-        }
-      }
-
-      // replace embed block body with (updated) embed text
-      text = text.replace(/((?:^|\n) *)```(\S+):(\S+?)\n(.*?)\n```/gs, (m, mpfx, pfx, sfx, body) => {
-        if (!sfx.includes('.')) return m // not path
-        const path = resolve_embed_path(sfx, attr)
-        // store original body in attr.embeds
-        // only last body is retained for multiple embeds of same path
-        attr.embeds.find(e => e.path == path).body = body
-        return mpfx + '```' + pfx + ':' + sfx + '\n' + embed_text[path] + '\n```'
+      // fetch embeds and substitute preview text without mutating live attr.embeds across awaits
+      const preview = await resolvePreviewEmbeds(text, attr, async embedPath => {
+        const resp = await fetch(`/file/${repo}/${embedPath}`)
+        if (!resp.ok) throw new Error(`failed to fetch file '${embedPath}': ${resp.statusText}`)
+        return await resp.text()
       })
+      text = preview.text
+      attr.embeds = preview.embeds
 
       // save preview text on item for previewItem()
       const was_previewable = item.previewable
@@ -10929,6 +10918,7 @@
   import { layoutItems, regroupMovesReader } from '../layout'
   import { createConsoleRecord } from '../console_record'
   import { BUSY_STEPS, createBusyRecord } from '../busy_record'
+  import { resolveEmbedPath, resolvePreviewEmbeds, watchRepoOnce } from '../preview_embeds'
 
   let consoleLog = []
   const consoleLogMaxSize = 10000
@@ -12840,8 +12830,15 @@
           // nothing to retry from. reconciliation clears its OWN generation through settle; a live
           // delivery supersedes a deferral only once it has actually applied (see the wrapper below)
                   // remote changes indicate non-focus: update sessionTime and invoke onFocus
-                  sessionTime = Date.now() + 1000 /* margin for small time differences */
-                  onFocus() // focused = document.hasFocus()
+                  // only for visible items: hidden deliveries include this tab's own pending-write
+                  // echoes (isOwnPendingChange returns false for hidden records so every hidden
+                  // delivery routes through the hidden ingress path) and background store/bridge
+                  // updates; advancing sessionTime on a local hidden save evicted items touched
+                  // in this session from hideIndexForSession and collapsed them when MindBox cleared
+                  if (!savedItem.hidden) {
+                    sessionTime = Date.now() + 1000 /* margin for small time differences */
+                    onFocus() // focused = document.hasFocus()
+                  }
 
                   // console.debug("detected remote change:", change.type, doc.id);
                   if (change.type === 'added') {

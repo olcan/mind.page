@@ -5,7 +5,7 @@ import { OFFLINE_BROWSER_ARGS } from '../../src/e2e_lanes.js'
 import { encodeInert } from '../../src/inert.js'
 import { asUser, focusMindbox, mindbox, restoreDone, userSet } from './editor_helpers.js'
 import { customToken, firestore, install, interceptMindItems, laneProjectId, loadAnonymous, secretFor, signIn, waitForApp, type TestUser } from './helpers.js'
-import { isEmulatorChannel400 } from './lifecycle_helpers.js'
+import { isEmulatorChannel400, isEmulatorWriteTerminate400 } from './lifecycle_helpers.js'
 
 // the task-agents todoer (vault design notes/design/mind_task_agents.md, 2.2-2.4, 6; slice 3):
 // one self-contained personal account with #todoer installed from the local mind.items checkout
@@ -2124,8 +2124,44 @@ test('dragging a row grabbed on the right keeps bins asleep until dragged over t
   const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd' | 'touchCancel', points: { x: number; y: number }[]) =>
     cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points })
   {
-    const wBox = (await mainWidget.boundingBox())!
-    const rBox = await rowBoxOf('#bg_a')
+    type Rect = { x: number; y: number; width: number; height: number }
+    let boxes: { wBox: Rect; rBox: Rect } | null = null
+    // discardEdits() schedules an async force_render on Escape that replaces .todoer-widget and
+    // re-runs its <script>; read widget and row rects together once that render settles, nonempty
+    await expect
+      .poll(
+        async () => {
+          const got = await page.evaluate(
+            ({ pid, wantOrder }) => {
+              const root = document.getElementById(pid)
+              if (!root || root.querySelector('script')) return null
+              const itemId = pid.replace(/^super-container-/, '')
+              const it = ((window as any).__items as any[]).find(i => i.id === itemId)
+              if (!it || it.editing || it.tasks?.force_render) return null
+              const w = root.querySelector('.todoer-widget') as HTMLElement | null
+              if (!w) return null
+              const rows = [...w.querySelectorAll('.list > .list-item-container[data-id]:not(.sortable-fallback)')]
+              const names = rows.map(r => window._item(r.getAttribute('data-id')!, true)?.name ?? null)
+              if (names.length !== wantOrder.length || names.some((n, i) => n !== wantOrder[i])) return null
+              const aRow = rows.find(r => r.textContent?.includes('#bg_a')) as HTMLElement | undefined
+              if (!aRow) return null
+              const wr = w.getBoundingClientRect()
+              const rr = aRow.getBoundingClientRect()
+              if (wr.width <= 0 || wr.height <= 0 || rr.width <= 0 || rr.height <= 0) return null
+              return {
+                wBox: { x: wr.x, y: wr.y, width: wr.width, height: wr.height },
+                rBox: { x: rr.x, y: rr.y, width: rr.width, height: rr.height },
+              }
+            },
+            { pid: pinnedId, wantOrder: initialOrder },
+          )
+          boxes = got
+          return !!got
+        },
+        { message: 'todoer widget and #bg_a row rects nonempty after Escape', timeout: 5_000 },
+      )
+      .toBe(true)
+    const { wBox, rBox } = boxes!
     const rightX = Math.round(wBox.x + wBox.width * 0.8)
     const y = Math.round(rBox.y + rBox.height / 2)
     await armClickSpy()
@@ -9270,6 +9306,17 @@ test('completing the last row by key clears MindBox and scrolls to the top; with
     await expect(mindbox(page), 'MindBox cleared after completing sole row').toHaveValue('', { timeout: 10_000 })
     await at(page, () => header(page), 'page scrolled to header top after completing sole row')
     await recorded(page)
+    expect(
+      await page.evaluate(() => {
+        const items = ((window as any).__items as any[]) ?? []
+        const hideIndex = (window as any).__hideIndex as number
+        return ['#el_pad1', '#el_pad2', '#el_pad3'].every(label => {
+          const idx = items.findIndex(i => i.labelText == label)
+          return idx >= 0 && idx < hideIndex
+        })
+      }),
+      'session tall fillers stay visible above hideIndex after clearing (own hidden-store saves do not advance sessionTime)',
+    ).toBe(true)
     expect(
       await page.evaluate(() => document.body.scrollHeight - document.body.clientHeight),
       'document remains scrollable past header after clearing (not browser clamping)',
@@ -19985,7 +20032,12 @@ test('desktop bar fits by handed count: 8 buttons inline and 12 on two rows at 6
     p.on('dialog', d => (d.type() == 'beforeunload' ? void d.accept() : (rowDialogs.push(`${tag}: ${d.type()}: ${d.message()}`), void d.dismiss())))
     p.on('console', m => {
       if (m.type() != 'error' || /ERR_NAME_NOT_RESOLVED|#template\/example/.test(m.text())) return
-      if (!isEmulatorChannel400({ text: m.text(), location: m.location(), argsCount: m.args().length }, { emulatorHost, projectId })) errors.push(`${tag}: ${m.text()}`)
+      const loc = m.location()
+      const err = { text: m.text(), location: loc, argsCount: m.args().length }
+      const opts = { emulatorHost, projectId }
+      if (!isEmulatorChannel400(err, opts) && !isEmulatorWriteTerminate400(err, opts)) {
+        errors.push(loc.url ? `${tag}: ${m.text()} (${loc.url})` : `${tag}: ${m.text()}`)
+      }
     })
     p.on('pageerror', err => void errors.push(`${tag}: pageerror: ${err.message}`))
   }
