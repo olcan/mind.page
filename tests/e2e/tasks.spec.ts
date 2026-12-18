@@ -9124,6 +9124,65 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
         await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
         await page.screenshot({ path: resolve(shotsDir, 'dnd3_phone_max.png') })
       }
+      // Half of the wide phone's upright width (334 x 951): all 9 required buttons stay inside
+      // 334 px at full 32 px size (floorWidth 332, gap 3) and the window button is tappable at
+      // its centre; full upright width (669 x 951) stays unchanged (reset + spacer + all 10 guests)
+      await page.setViewportSize({ width: 334, height: 951 })
+      await expect
+        .poll(() => page.evaluate(() => [window.innerWidth, document.querySelectorAll('.key-buttons-guests > button:not([hidden])').length]), { timeout: 10_000 })
+        .toEqual([334, 9])
+      const linkFitShots = process.env.LINK_FIT_SHOTS_DIR
+      if (linkFitShots) {
+        mkdirSync(linkFitShots, { recursive: true })
+        await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+        await page.screenshot({ path: resolve(linkFitShots, '334.png') })
+      }
+      await expect
+        .poll(phoneMaxState, { message: 'at 334x951 all 9 required buttons fit inside viewport at full 32 px size (floorWidth 332)', timeout: 10_000 })
+        .toEqual({
+          total: 10,
+          visNames: ['up', 'down', 'bell', 'history', 'agent', 'done', 'snooze', 'cancel', 'window'],
+          hidNames: ['dnd'],
+          all32: true,
+          inside: true,
+          nonOverlap: true,
+          floorWidth: 332,
+          innerWidth: 334,
+        })
+      const winHit334 = await page.evaluate(() => {
+        const btn = document.querySelector('.key-buttons-guests > button[data-guest="window"]') as HTMLElement | null
+        if (!btn) return null
+        const r = btn.getBoundingClientRect()
+        const cx = r.left + r.width / 2
+        const cy = r.top + r.height / 2
+        const hit = document.elementFromPoint(cx, cy)
+        return {
+          inside: r.left >= 0 && r.right <= window.innerWidth && r.top >= 0 && r.bottom <= window.innerHeight,
+          hitSelf: hit === btn || btn.contains(hit),
+        }
+      })
+      expect(winHit334, 'at 334x951 window link button sits inside the window and elementFromPoint at its centre is the button').toEqual({
+        inside: true,
+        hitSelf: true,
+      })
+      await page.setViewportSize({ width: 669, height: 951 })
+      await expect
+        .poll(phoneMaxState, { message: 'at 669x951 full upright width stays unchanged (all 10 buttons + reset + spacer, floorWidth 456)', timeout: 10_000 })
+        .toEqual({
+          total: 10,
+          visNames: ['up', 'down', 'bell', 'history', 'agent', 'done', 'snooze', 'cancel', 'dnd', 'window'],
+          hidNames: [],
+          all32: true,
+          inside: true,
+          nonOverlap: true,
+          floorWidth: 456,
+          innerWidth: 669,
+        })
+      if (linkFitShots) {
+        await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+        await page.screenshot({ path: resolve(linkFitShots, '669.png') })
+      }
+      await page.setViewportSize({ width: 375, height: 812 })
       // With voice enabled (11 buttons): optional voice and dnd drop before reset, so at 410 px both
       // drop leaving reset + the 9 required guests unspaced (406 px), and at 390 px / 375 px reset
       // also steps aside, keeping the exact 9 released buttons and 368 px width inside the viewport
