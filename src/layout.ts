@@ -8,7 +8,7 @@
 export type LayoutConfig = {
   columnCount: number
   headerHeight: number // first column includes the header
-  screenHeight: number // window.outerHeight in the app
+  screenHeight: number // window.outerHeight in the app, in the items' own pixels (divided by a zoom's factor)
   defaultItemHeight: number // 0 until measured: initial layout is effectively single-column
   separatorHeight: number // .section-separator height including margins
   hideIndex: number // items past this index are hidden (movers are only marked when visible)

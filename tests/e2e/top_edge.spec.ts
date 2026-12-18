@@ -494,11 +494,11 @@ test('/_zoom keeps the header at the window top at rest, after scroll-to-top act
     expect(Math.abs(unzoomShort.headerRectTop), 'unzoomed short page rests at header').toBeLessThanOrEqual(2)
     await shortUnzoomCtx.close()
 
-    // below 100% and just above it (where 0.85 of the view, zoomed, is still less than the view): on a
-    // tall window at 1.05 the corrected target lies beyond what the old bottom padding let the page reach
+    // below 100% and just above it: on a tall window at 1.07 the old target (1836) could be reached
+    // and the corrected one (1964.52) could not; then the zoom is cleared on the same page
     for (const [vw, vh, z] of [
       [1280, 720, '0.85'],
-      [1920, 2160, '1.05'],
+      [1920, 2160, '1.07'],
     ] as const) {
       const shortZoomCtx = await browser.newContext({ viewport: { width: vw, height: vh } })
       await shortZoomCtx.addInitScript(
@@ -535,6 +535,29 @@ test('/_zoom keeps the header at the window top at rest, after scroll-to-top act
       expect(zoomShort.visibleItems, `zoom ${z}: short page has 0 visible items`).toBe(0)
       expect(zoomShort.maxScroll, `zoom ${z}: short page can scroll to header`).toBeGreaterThanOrEqual(zoomShort.expectedScrollTop - 2)
       expect(Math.abs(zoomShort.headerRectTop), `zoom ${z}: short page rests at header`).toBeLessThanOrEqual(2)
+      // clearing the zoom on the same short page: the paddings and the column count change with it,
+      // and the page must not be left short of the header (it was clamped up to 229 px below it)
+      await runZoomCmd(shortZoom, '/_zoom')
+      await expect
+        .poll(() => shortZoom.evaluate(() => getComputedStyle(document.querySelector('.items')!).zoom), { message: `zoom ${z} cleared` })
+        .toBe('1')
+      await expect
+        .poll(() => shortZoom.evaluate(() => document.querySelectorAll('.column:not(.hidden)').length), {
+          message: `the column count without a zoom at ${vw} px`,
+          timeout: 10_000,
+        })
+        .toBe(vw >= 1400 ? 2 : 1)
+      await expect
+        .poll(
+          () =>
+            shortZoom.evaluate(() => {
+              const body = document.body
+              const top = (document.querySelector('.header') as HTMLElement).getBoundingClientRect().top
+              return { reachable: body.scrollHeight - body.clientHeight >= body.scrollTop + top - 2, atRest: Math.abs(top) <= 2 }
+            }),
+          { message: `after clearing zoom ${z} the short page still reaches the header and rests at it`, timeout: 10_000 },
+        )
+        .toEqual({ reachable: true, atRest: true })
       await shortZoomCtx.close()
     }
 
@@ -569,40 +592,6 @@ test('/_zoom keeps the header at the window top at rest, after scroll-to-top act
       .poll(firstCol1Id, { message: 'clearing zoom restores unzoomed wrap (w2)', timeout: 10_000 })
       .toBe('super-container-top-edge-zc2-w2')
     await wrapCtx.close()
-
-    // 3. Percentage zoom agrees with browser scale for column width, and invalid /_zoom arguments are refused
-    const argsCtx = await browser.newContext({ viewport: { width: 1600, height: 720 } })
-    const argsPage = await argsCtx.newPage()
-    await loadAnonymous(argsPage)
-    await runZoomCmd(argsPage, '/_zoom 85%')
-    await expect.poll(async () => (await checkTop(argsPage)).zoom, { message: '85% applied' }).toBe('0.85')
-    await expect
-      .poll(() => argsPage.evaluate(() => document.querySelectorAll('.column:not(.hidden)').length), {
-        message: '85% keeps 2 columns at 1600px (width / 0.85, not width / 85)',
-        timeout: 10_000,
-      })
-      .toBe(2)
-    await expect
-      .poll(async () => Math.abs((await checkTop(argsPage)).headerRectTop), { message: '85% keeps header at top' })
-      .toBeLessThanOrEqual(2)
-    for (const bad of ['0', '-1', 'abc', '2 3']) {
-      await runZoomCmd(argsPage, `/_zoom ${bad}`)
-      const modal = argsPage.locator('.background.visible .modal')
-      await expect(modal, `/_zoom ${bad} shows refusal alert`).toBeVisible({ timeout: 5_000 })
-      await expect(modal).toContainText('invalid zoom')
-      await argsPage.keyboard.press('Escape')
-      await expect(modal, `/_zoom ${bad} alert dismissed`).toBeHidden({ timeout: 5_000 })
-      const afterBad = await argsPage.evaluate(() => ({
-        stored: localStorage.getItem('mindpage_zoom'),
-        zoom: getComputedStyle(document.querySelector('.items')!).zoom,
-        cols: document.querySelectorAll('.column:not(.hidden)').length,
-      }))
-      expect(afterBad, `/_zoom ${bad} preserves prior zoom and columns`).toEqual({ stored: '85%', zoom: '0.85', cols: 2 })
-    }
-    await runZoomCmd(argsPage, '/_zoom')
-    await expect.poll(async () => (await checkTop(argsPage)).zoom).toBe('1')
-    expect(await argsPage.evaluate(() => localStorage.getItem('mindpage_zoom'))).toBeNull()
-    await argsCtx.close()
   } finally {
     await Promise.all(seededIds.map(id => db.collection('items').doc(id).delete()))
   }

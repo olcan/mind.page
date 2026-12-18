@@ -77,7 +77,7 @@
   import { itemMetaEqual, parseItemMeta, type ItemMeta } from '../item_meta'
   import { comparePinTerm } from '../pin_sort'
   import { plainQuote } from '../plain_quote'
-  import { parseZoomFactor, scrollOffset, zoomFactor, zoomedBottomPadding } from '../scroll_offset'
+  import { scrollOffset } from '../scroll_offset'
   import { parseWikiLinksConfig, wikiLinkHtml, wikiLinkRegExp } from '../wiki_links'
   import { reloadQuestion, unsavedName, unsavedNotice, type UnsavedEntry } from '../unsaved_list'
   import { createLastChangeController, findPreviousCopy, type LastChangeView } from '../last_change'
@@ -2341,9 +2341,8 @@
   // unlike one, no layout after them does
   let restoredScrollQuery: string | null = null
 
-  // the factor that the items' container has APPLIED: its computed `zoom`, read back where the
-  // zoom is set (updateItemLayout); 1 without one. Positions use this one, since they must match
-  // the page as it stands; `zoomFactor(zoom)` is the stored value's factor, known before it is applied
+  // the factor that the items' container has applied: its computed `zoom`, read back where the
+  // zoom is set (updateItemLayout); 1 without one
   let appliedZoom = 1
   // an element's offset in its column, in the body's pixels: `offsetTop` times the zoom's factor
   // (the header, the items and the toggles live inside the zoomed container, whose layout offsets
@@ -2505,22 +2504,17 @@
     // padding += Math.max(0, 20 - (prevScrollTop + padding - prevPadding))
     itemsdiv.querySelectorAll('.column-padding').forEach((div: HTMLElement) => (div.style.height = padding + 'px'))
     // adjust bottom padding and then scroll position to prevent jumping
+    itemsdiv.style.paddingBottom = padding + 'px'
+    itemsdiv.style.setProperty('--view-height', viewHeight + 'px') // (the first column's least height, in the styles)
     lastViewHeight = viewHeight
-    updateBottomPadding()
     if (!skip_scroll) scrollTo(prevScrollTop + (padding - prevPadding) * appliedZoom) // both paddings are local pixels
-  }
-
-  function updateBottomPadding() {
-    if (!itemsdiv) return
-    const viewHeight = lastViewHeight || (typeof visualViewport != 'undefined' ? visualViewport.height * visualViewport.scale : innerHeight)
-    itemsdiv.style.paddingBottom = zoomedBottomPadding(zoomFactor(zoom), ios, viewHeight)
   }
 
   function getDocumentWidth() {
     // we use document width because it is invariant to zoom scale but sensitive to font size
     // also window.outerWidth can be stale after device rotation in iOS Safari
     // we divide by optional zoom factor to get effective width post-zoom
-    return document.documentElement.clientWidth / zoomFactor(zoom)
+    return document.documentElement.clientWidth / (parseFloat(zoom) || 1)
   }
 
   let indexFromId = new Map<string, number>() // present and empty before the first indexing: the receipt path's `visibleNow` reads it during initialization (see hiddenItems)
@@ -2611,7 +2605,6 @@
       itemsdiv.style.setProperty('--zoom-factor', String(appliedZoom)) // (the `t` icon's inset, below, is divided by it)
       lastZoomElem = itemsdiv
       lastAppliedZoom = nextZoom
-      updateBottomPadding()
       if (wasAtTop && headerdiv && itemsdiv.style.zoom != prevZoom) scrollTo(scrollTopOf(headerdiv))
     }
     const documentWidth = getDocumentWidth()
@@ -2669,7 +2662,7 @@
     const config = {
       columnCount,
       headerHeight: headerdiv ? headerdiv.offsetHeight : defaultHeaderHeight,
-      screenHeight: outerHeight / zoomFactor(zoom),
+      screenHeight: outerHeight / appliedZoom, // (in the zoomed container's own pixels, as the heights it is compared with)
       defaultItemHeight,
       separatorHeight,
       hideIndex,
@@ -7520,11 +7513,8 @@
               clearMindbox()
               return
             } else if (cmd == '/_zoom') {
-              if (args) {
-                if (parseZoomFactor(args) == null)
-                  return alert(`/_zoom: invalid zoom '${args}' (expected a positive number or percentage, e.g. 0.85 or 85%)`)
-                localStorage.setItem('mindpage_zoom', args)
-              } else localStorage.removeItem('mindpage_zoom')
+              if (args) localStorage.setItem('mindpage_zoom', args)
+              else localStorage.removeItem('mindpage_zoom')
               zoom = args // will affect next checkLayout call
               clearMindbox()
               return
@@ -15990,6 +15980,14 @@
     /* also ensures consistent width as items switch columns (conditional left/right-margins would also work) */
     /* also helps avoid scroll bar on desktop (which conditional left/right margins would not)*/
     margin-right: 8px;
+  }
+  /* a short page must still bring the header to the window's top: the first column, which holds
+     the padding above the header, is at least one view tall ON SCREEN whatever the zoom
+     (`--zoom-factor`, set with the zoom); with the matching bottom padding of the items that
+     leaves a full view below the header's place. `--view-height` is the height in pixels that
+     the route measures where it replaces `vh` (updateVerticalPadding: everywhere but iOS) */
+  .column:first-child {
+    min-height: calc(var(--view-height, 100vh) / var(--zoom-factor, 1));
   }
   /* column padding allows scrolling top items to ~anywhere on screen */
   .column-padding {
