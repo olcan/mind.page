@@ -13,8 +13,7 @@ export function parseZoomValue(raw: string | null | undefined): ZoomValue | null
   const text = raw.trim()
   const match = ZOOM_VALUE_RE.exec(text)
   if (!match) return null
-  const num = Number(match[1] ? text.slice(0, -1) : text)
-  const factor = match[1] ? num / 100 : num
+  const factor = Number(match[1] ? text.slice(0, -1) + 'e-2' : text)
   if (!Number.isFinite(factor) || factor < MIN_ZOOM_FACTOR || factor > MAX_ZOOM_FACTOR) return null
   return { text, factor }
 }

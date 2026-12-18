@@ -16,6 +16,20 @@ test('accepts unsigned decimal numbers and percentages with their CSS text and n
   expect(parseZoomValue('\t85%\n')).toEqual({ text: '85%', factor: 0.85 })
   expect(parseZoomValue('00.85')).toEqual({ text: '00.85', factor: 0.85 })
   expect(parseZoomValue('085%')).toEqual({ text: '085%', factor: 0.85 })
+  // equivalent percentage and decimal spellings parse to the exact same IEEE-754 factor
+  for (const [pct, dec] of [
+    ['86.4%', '.864'],
+    ['26.9%', '0.269'],
+    ['28.3%', '0.283'],
+    ['85%', '0.85'],
+    ['85.5%', '0.855'],
+    ['399.99%', '3.9999'],
+  ] as const) {
+    expect(parseZoomValue(pct)?.factor, `${pct} matches ${dec} exactly`).toBe(parseZoomValue(dec)?.factor)
+  }
+  // regression witness: at 3024 px, 86.4% and .864 both give 5 columns (division by 100 gave 4)
+  expect(Math.floor(3024 / parseZoomValue('86.4%')!.factor / 700)).toBe(5)
+  expect(Math.floor(3024 / parseZoomValue('.864')!.factor / 700)).toBe(5)
 })
 
 test('enforces the [0.25, 4] factor bounds on both numbers and percentages', () => {
@@ -40,9 +54,7 @@ test('enforces the [0.25, 4] factor bounds on both numbers and percentages', () 
   expect(parseZoomValue('400%')).toEqual({ text: '400%', factor: 4 })
   expect(parseZoomValue('400.0%')).toEqual({ text: '400.0%', factor: 4 })
   expect(parseZoomValue('3.9999')).toEqual({ text: '3.9999', factor: 3.9999 })
-  const nearMaxPct = parseZoomValue('399.99%')
-  expect(nearMaxPct?.text).toBe('399.99%')
-  expect(nearMaxPct?.factor).toBeCloseTo(3.9999, 10)
+  expect(parseZoomValue('399.99%')).toEqual({ text: '399.99%', factor: 3.9999 })
 
   // upper bound: just outside and overflow
   for (const raw of ['4.0001', '400.01%', '4.01', '401%', '5', '500%', '9'.repeat(400)])

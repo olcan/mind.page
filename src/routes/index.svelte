@@ -117,7 +117,9 @@
 
   let sharer_short_name
   // let spinnerSize = isClient ? Math.max(60, Math.min(innerWidth, innerHeight) * 0.2) : 0 // resized in checkLayout
-  let zoom: ZoomValue | null = isClient ? parseZoomValue(localStorage.getItem('mindpage_zoom')) : null
+  const startupZoom = isClient ? localStorage.getItem('mindpage_zoom') : null
+  const hasStartupZoom = !!startupZoom
+  let zoom: ZoomValue | null = parseZoomValue(startupZoom)
   let inverted = isClient && localStorage.getItem('mindpage_inverted') == 'true'
   let narrating = isClient && localStorage.getItem('mindpage_narrating') != null
   let green_screen = isClient && localStorage.getItem('mindpage_green_screen') == 'true'
@@ -2604,10 +2606,11 @@
       itemsdiv.style.zoom = nextZoom
       appliedZoom = parseFloat(getComputedStyle(itemsdiv).zoom) || 1
       itemsdiv.style.setProperty('--zoom-factor', String(appliedZoom)) // (the `t` icon's inset, below, is divided by it)
-      // the first column's floor (in the styles) is for a window that has had a zoom, and stays for
-      // it: a short page must still reach the header in the moment the zoom is cleared. A window
-      // that never had one keeps its geometry as it was
-      if (appliedZoom != 1) itemsdiv.classList.add('zoomed')
+      // the first column's floor (in the styles) is for a window that has had a zoom (including a
+      // nonempty startup setting that now resolves to 1, such as `calc(85%)` or `100%`), and stays
+      // for it: a short page must still reach the header when a zoom is cleared or ignored. A window
+      // that started with no setting and never had a zoom keeps its geometry as it was
+      if (appliedZoom != 1 || hasStartupZoom) itemsdiv.classList.add('zoomed')
       lastZoomElem = itemsdiv
       lastAppliedZoom = nextZoom
       if (wasAtTop && headerdiv && itemsdiv.style.zoom != prevZoom) scrollTo(scrollTopOf(headerdiv))
@@ -7499,10 +7502,8 @@
             // argument list: `/wiki_links vscode-insiders://olcan.auto-open-obsidian/file` once
             // reached its handler with a U+200B after `olcan.`, `auto-open-` and `obsidian/`, and
             // the editor launched by that url never saw a valid extension id (2026-09-26)
-            let args = removeZWSP(text)
-              .replace(commandRegex, '')
-              .replace(/[`\\$]/g, '\\$&')
-              .trim()
+            const raw_args = removeZWSP(text).replace(commandRegex, '').trim()
+            let args = raw_args.replace(/[`\\$]/g, '\\$&')
             // for commands we provide whitespace-split args as additional arguments
             const cmd_args = [args, ...args.split(/\s+/)].map(arg => `\`${arg}\``)
 
@@ -7518,13 +7519,11 @@
               clearMindbox()
               return
             } else if (cmd == '/_zoom') {
-              // raw argument (`args` above is escaped for a handler's template literal)
-              const raw = removeZWSP(text).replace(commandRegex, '').trim()
-              if (raw) {
-                const parsed = parseZoomValue(raw)
+              if (raw_args) {
+                const parsed = parseZoomValue(raw_args)
                 if (!parsed)
                   return alert(
-                    `/_zoom: invalid zoom '${raw.replace(/\s+/g, ' ')}' (expected a number from 0.25 to 4 or a percentage from 25% to 400%, e.g. 0.85 or 85%)`
+                    `/_zoom: invalid zoom '${raw_args.replace(/\s+/g, ' ')}' (expected a number from 0.25 to 4 or a percentage from 25% to 400%, e.g. 0.85 or 85%)`
                   )
                 localStorage.setItem('mindpage_zoom', parsed.text)
                 zoom = parsed // will affect next checkLayout call
@@ -12631,7 +12630,7 @@
         const nextZoom = zoom?.text ?? ''
         if (
           documentWidth != lastDocumentWidth ||
-          (itemsdiv && (nextZoom != lastAppliedZoom || (nextZoom && itemsdiv != lastZoomElem))) ||
+          (itemsdiv && (nextZoom != lastAppliedZoom || ((nextZoom || hasStartupZoom) && itemsdiv != lastZoomElem))) ||
           // ignore height change if active element also changed
           // (to avoid responding to temporary virtual keyboards)
           (outerHeight != lastWindowHeight && isSameNode(document.activeElement, lastFocusElem))

@@ -349,6 +349,12 @@ test('on iOS a strip in the header\'s color lies under the header at the top edg
   await context.close()
 })
 
+const runZoomCmd = async (page: Page, cmd: string) => {
+  await page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
+  await page.locator('#textarea-mindbox').fill(cmd)
+  await page.locator('#textarea-mindbox').press('Shift+Enter')
+}
+
 test('/_zoom keeps the header at the window top at rest, after scroll-to-top actions, and across live zoom changes', async ({ browser }) => {
   const WIDE_IPHONE = {
     ...IPHONE,
@@ -449,11 +455,6 @@ test('/_zoom keeps the header at the window top at rest, after scroll-to-top act
   const wrapUser: TestUser = { uid: 'top_edge_zoom_wrap_e2e', displayName: 'Zoom Wrap', email: 'zoomwrap@e2e.test' }
   const db = firestore()
   const seededIds: string[] = []
-  const runZoomCmd = async (page: Page, cmd: string) => {
-    await page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
-    await page.locator('#textarea-mindbox').fill(cmd)
-    await page.locator('#textarea-mindbox').press('Shift+Enter')
-  }
   try {
     const now = Date.now()
     await db.collection('items').doc('top-edge-zc2-dot').set({
@@ -601,11 +602,6 @@ test('/_zoom keeps the header at the window top at rest, after scroll-to-top act
 test('/_zoom validates its argument, shares the factor between layout and style across storage events, and ignores unsupported stored values', async ({
   browser,
 }) => {
-  const runZoomCmd = async (page: Page, cmd: string) => {
-    await page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
-    await page.locator('#textarea-mindbox').fill(cmd)
-    await page.locator('#textarea-mindbox').press('Shift+Enter')
-  }
   const readZoomState = (page: Page) =>
     page.evaluate(() => {
       const items = document.querySelector('.items') as HTMLElement
@@ -620,32 +616,34 @@ test('/_zoom validates its argument, shares the factor between layout and style 
       }
     })
 
-  // (a) 85% gives the same number of columns as 0.85 at 1600 px (not 1 via parseFloat('85%') == 85),
+  // Live checks at 1280x720, where 0.85 / 85% give 2 columns while fallback 1 (and parseFloat('85%') == 85) gives 1:
+  // (a) 85% gives the same number of columns as 0.85,
   // (d) the command refuses 1e-8% and 0.85% (and CSS-refused forms), leaves storage unchanged, and reload works,
   // (b) a value set from another window (storage event) at a constant width is applied and the layout follows
-  const deskCtx = await browser.newContext({ viewport: { width: 1600, height: 720 } })
+  const deskCtx = await browser.newContext({ viewport: { width: 1280, height: 720 } })
   const page = await deskCtx.newPage()
   const pageErrors: string[] = []
   page.on('pageerror', err => pageErrors.push(err.message))
   try {
     await loadAnonymous(page)
+    expect((await readZoomState(page)).cols, 'unzoomed at 1280 px uses 1 column').toBe(1)
 
-    // (a) 0.85 -> 2 cols, 1.25 -> 1 col, 85% -> back to 2 cols (matching 0.85 at 1600 px)
+    // (a) 0.85 -> 2 cols, 1.25 -> 1 col, 85% -> back to 2 cols (matching 0.85 at 1280 px)
     await runZoomCmd(page, '/_zoom 0.85')
     await expect.poll(async () => (await readZoomState(page)).computedZoom, { message: '0.85 applied' }).toBe('0.85')
+    await expect.poll(async () => (await readZoomState(page)).cols, { message: '0.85 at 1280 px uses 2 columns' }).toBe(2)
     const atDecimal = await readZoomState(page)
-    expect(atDecimal.cols, '0.85 at 1600 px uses 2 columns').toBe(2)
 
     await runZoomCmd(page, '/_zoom 1.25')
     await expect.poll(async () => (await readZoomState(page)).computedZoom, { message: '1.25 applied' }).toBe('1.25')
-    await expect.poll(async () => (await readZoomState(page)).cols, { message: '1.25 at 1600 px uses 1 column' }).toBe(1)
+    await expect.poll(async () => (await readZoomState(page)).cols, { message: '1.25 at 1280 px uses 1 column' }).toBe(1)
 
     await runZoomCmd(page, '/_zoom 85%')
     await expect.poll(async () => (await readZoomState(page)).inlineZoom, { message: '85% inline zoom applied' }).toBe('85%')
     await expect.poll(async () => (await readZoomState(page)).computedZoom, { message: '85% computed zoom applied' }).toBe('0.85')
     await expect
       .poll(async () => (await readZoomState(page)).cols, {
-        message: '85% at 1600 px gives the same column count as 0.85 (width / 0.85, not width / 85)',
+        message: '85% at 1280 px gives the same column count as 0.85 (width / 0.85, not width / 85 or fallback 1)',
         timeout: 10_000,
       })
       .toBe(atDecimal.cols)
@@ -718,7 +716,7 @@ test('/_zoom validates its argument, shares the factor between layout and style 
       })
       .toBe('0.85')
 
-    // unsupported value from another window clears inline zoom without touching storage
+    // unsupported value from another window clears inline zoom, falls back to 1 column at 1280 px, and leaves storage alone
     await other.evaluate(() => localStorage.setItem('mindpage_zoom', 'calc(85%)'))
     await expect
       .poll(
@@ -726,17 +724,18 @@ test('/_zoom validates its argument, shares the factor between layout and style 
           const s = await readZoomState(page)
           return { inlineZoom: s.inlineZoom, computedZoom: s.computedZoom, stored: s.stored, cols: s.cols }
         },
-        { message: 'storage event calc(85%) clears inline zoom and leaves storage alone', timeout: 10_000 },
+        { message: 'storage event calc(85%) clears inline zoom, drops to 1 column, and leaves storage alone', timeout: 10_000 },
       )
-      .toEqual({ inlineZoom: '', computedZoom: '1', stored: 'calc(85%)', cols: 2 })
+      .toEqual({ inlineZoom: '', computedZoom: '1', stored: 'calc(85%)', cols: 1 })
     await other.close()
   } finally {
     await deskCtx.close()
   }
 
-  // (c) an unsupported stored value (calc(85%)) at a cold start: no inline zoom, storage left alone,
-  // and the short page (1280x720, matching the unzoomed short-page fixture above) still clears loading
-  // and reaches its header
+  // (c) nonempty startup settings resolving to 1 (`calc(85%)` unsupported, `100%` supported) at
+  // 1600x720 with 0 visible items: unsupported CSS is cleared while supported CSS applies, storage
+  // stays intact, layout uses 2 columns, and the first column's floor still clears loading and lands
+  // the header at the top
   const invalidUser: TestUser = { uid: 'top_edge_zoom_invalid_e2e', displayName: 'Zoom Invalid', email: 'zoominvalid@e2e.test' }
   const db = firestore()
   const docId = 'top-edge-zval-dot'
@@ -745,55 +744,64 @@ test('/_zoom validates its argument, shares the factor between layout and style 
     text: '#_pin/dot #sentinel hidden',
     time: Date.now(),
   })
-  const coldCtx = await browser.newContext({ viewport: { width: 1280, height: 720 } })
+  const invalidSecret = secretFor(invalidUser, 'testphrase')
   try {
-    await coldCtx.addInitScript(
-      sec => {
-        if (window === window.top && location.protocol.startsWith('http')) {
-          localStorage.setItem('mindpage_secret', sec)
-          localStorage.setItem('mindpage_kdf', 'off')
-          localStorage.setItem('mindpage_zoom', 'calc(85%)')
-        }
-      },
-      secretFor(invalidUser, 'testphrase'),
-    )
-    const coldPage = await coldCtx.newPage()
-    await signInRecovering(coldPage, invalidUser)
-    await expect(coldPage.locator('#sapper > .loading'), 'cold start with calc(85%) clears loading overlay').not.toHaveClass(/visible/, {
-      timeout: 5_000,
-    })
-    const cold = await coldPage.evaluate(() => {
-      const body = document.body
-      const items = document.querySelector('.items') as HTMLElement
-      const header = document.querySelector('.header') as HTMLElement
-      const hRect = header.getBoundingClientRect()
-      const bRect = body.getBoundingClientRect()
-      return {
-        inlineZoom: items.style.zoom,
-        computedZoom: getComputedStyle(items).zoom,
-        zoomedClass: items.classList.contains('zoomed'),
-        stored: localStorage.getItem('mindpage_zoom'),
-        visibleItems: document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden)').length,
-        maxScroll: body.scrollHeight - body.clientHeight,
-        expectedScrollTop: body.scrollTop + hRect.top - bRect.top,
-        headerRectTop: hRect.top,
+    for (const [storedZoom, expectedInline] of [
+      ['calc(85%)', ''],
+      ['100%', '100%'],
+    ] as const) {
+      const coldCtx = await browser.newContext({ viewport: { width: 1600, height: 720 } })
+      try {
+        await coldCtx.addInitScript(
+          ([sec, z]) => {
+            if (window === window.top && location.protocol.startsWith('http')) {
+              localStorage.setItem('mindpage_secret', sec)
+              localStorage.setItem('mindpage_kdf', 'off')
+              localStorage.setItem('mindpage_zoom', z)
+            }
+          },
+          [invalidSecret, storedZoom] as const,
+        )
+        const coldPage = await coldCtx.newPage()
+        await signInRecovering(coldPage, invalidUser)
+        await expect(coldPage.locator('#sapper > .loading'), `cold start with ${storedZoom} clears loading overlay`).not.toHaveClass(/visible/, {
+          timeout: 5_000,
+        })
+        const cold = await coldPage.evaluate(() => {
+          const body = document.body
+          const items = document.querySelector('.items') as HTMLElement
+          const header = document.querySelector('.header') as HTMLElement
+          const hRect = header.getBoundingClientRect()
+          const bRect = body.getBoundingClientRect()
+          return {
+            inlineZoom: items.style.zoom,
+            computedZoom: getComputedStyle(items).zoom,
+            cols: document.querySelectorAll('.column:not(.hidden)').length,
+            stored: localStorage.getItem('mindpage_zoom'),
+            visibleItems: document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden)').length,
+            maxScroll: body.scrollHeight - body.clientHeight,
+            expectedScrollTop: body.scrollTop + hRect.top - bRect.top,
+            headerRectTop: hRect.top,
+          }
+        })
+        expect(cold.inlineZoom, `${storedZoom} cold start inline zoom`).toBe(expectedInline)
+        expect(cold.computedZoom, `${storedZoom} cold start uses computed zoom 1`).toBe('1')
+        expect(cold.cols, `${storedZoom} at 1600 px uses 2 columns`).toBe(2)
+        expect(cold.stored, `${storedZoom} cold start leaves localStorage untouched`).toBe(storedZoom)
+        expect(cold.visibleItems, `${storedZoom}: short fixture has 0 visible items`).toBe(0)
+        expect(
+          cold.maxScroll,
+          `${storedZoom} short page at 1600x720 can reach header (maxScroll=${cold.maxScroll}, expected=${cold.expectedScrollTop})`,
+        ).toBeGreaterThanOrEqual(cold.expectedScrollTop - 2)
+        expect(
+          Math.abs(cold.headerRectTop),
+          `${storedZoom} short page at 1600x720 rests at header (headerRectTop=${cold.headerRectTop})`,
+        ).toBeLessThanOrEqual(2)
+      } finally {
+        await coldCtx.close()
       }
-    })
-    expect(cold.inlineZoom, 'calc(85%) cold start leaves no inline zoom').toBe('')
-    expect(cold.computedZoom, 'calc(85%) cold start uses computed zoom 1').toBe('1')
-    expect(cold.zoomedClass, 'calc(85%) cold start does not mark container zoomed').toBe(false)
-    expect(cold.stored, 'calc(85%) cold start leaves localStorage untouched').toBe('calc(85%)')
-    expect(cold.visibleItems, 'short fixture has 0 visible items').toBe(0)
-    expect(
-      cold.maxScroll,
-      `calc(85%) short page can reach header (maxScroll=${cold.maxScroll}, expected=${cold.expectedScrollTop})`,
-    ).toBeGreaterThanOrEqual(cold.expectedScrollTop - 2)
-    expect(
-      Math.abs(cold.headerRectTop),
-      `calc(85%) short page rests at header (headerRectTop=${cold.headerRectTop})`,
-    ).toBeLessThanOrEqual(2)
+    }
   } finally {
-    await coldCtx.close()
     await db.collection('items').doc(docId).delete()
   }
 })
