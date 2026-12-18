@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type BrowserContext, type Page } from '@playwright/test'
 import { mkdirSync } from 'fs'
 import { resolve } from 'path'
 import { firestore, install, loadAdmin, waitForApp, waitWritesSettled } from './helpers.js'
@@ -2647,7 +2647,7 @@ test('pill registry draws a dynamic-width pill in the full-width strip, follows 
       })
       expect(await phone.evaluate(() => (window as any).__pill_changes.at(-1))).toMatchObject({ drawn: true, height: 88 })
 
-      // Widths 390 (round 32), 430 (70, labeled), 844 (484, labeled), 320 (hidden, drawn:false)
+      // Widths 390 (round 32), 430 (70, labeled), 844 (410 inline, labeled), 320 (hidden, drawn:false)
       await phone.setViewportSize({ width: 390, height: 844 })
       await expect
         .poll(() => phone.evaluate(() => Math.round(document.querySelector('[data-key-buttons="pill"]')!.getBoundingClientRect().width)))
@@ -2670,7 +2670,7 @@ test('pill registry draws a dynamic-width pill in the full-width strip, follows 
       await phone.setViewportSize({ width: 844, height: 390 })
       await expect
         .poll(() => phone.evaluate(() => Math.round(document.querySelector('[data-key-buttons="pill"]')!.getBoundingClientRect().width)))
-        .toBe(484)
+        .toBe(410)
       await expect(pill).toBeVisible()
       await expect(label).toBeVisible()
 
@@ -3417,4 +3417,568 @@ test('phone second-row reset button clears the query and scrolls to the top in o
     }
   }
   expect(cleanupRefusals, 'server cleanup deletes every item created by this row').toBe(0)
+})
+
+test.describe('wide touch single-row bar', () => {
+  // Five rows sharing one booted touch page; each restores clean state in finally.
+  const PILL = '[data-key-buttons="pill"]'
+  const PILL_LABEL = '.key-buttons-pill-label'
+  const GUESTS = '[data-key-buttons="guests"]'
+  const WIDE_A = '#e2e_wide_a'
+  const WIDE_B = '#e2e_wide_b'
+
+  type Box = { left: number; right: number; top: number; bottom: number; width: number; height: number }
+  type BarSnap = {
+    vw: number
+    vh: number
+    kb: { bg_mode: string | null; guest_floor: number; pill_height: number; pill_on: boolean }
+    cls: { bg: string[]; reset: string[]; guests: string[]; pill: string[] }
+    reload: Box | null
+    pill: Box | null
+    pillLabel: Box | null
+    pillFits: boolean
+    reset: Box | null
+    sparkle: Box | null
+    guests: { name: string; box: Box }[]
+    keys: { name: string; box: Box }[]
+    bgPane: Box | null
+    bgFloor: Box | null
+    panel: Box | null
+    sheet: Box | null
+    sheetTrim: string
+  }
+
+  let setupCtx: BrowserContext
+  let setupPage: Page
+  let phoneCtx: BrowserContext
+  let phone: Page
+  let LOOK: Look
+  let floorRow = 44
+  let createdIds: string[] = []
+  let beforeIds: Set<string> | undefined
+  let installed = new Set<string>()
+  let pageErrors: string[] = []
+
+  const readBar = (): Promise<BarSnap> =>
+    phone.evaluate(
+      ([barSel, reloadSel, resetSel, guestsSel, pillSel, labelSel, bgSel]) => {
+        const q = (s: string) => document.querySelector(s) as HTMLElement | null
+        const box = (el: Element | null): Box | null => {
+          if (!el) return null
+          const h = el as HTMLElement
+          const r = h.getBoundingClientRect()
+          if (h.hidden || getComputedStyle(h).display === 'none' || r.width === 0 || r.height === 0) return null
+          return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }
+        }
+        const cls = (el: HTMLElement | null) => (el?.className ?? '').split(/\s+/).filter(Boolean)
+        const collect = (parent: HTMLElement | null, key: 'guest' | 'key') =>
+          parent
+            ? [...parent.children]
+                .map(b => ({ name: (b as HTMLElement).dataset[key] ?? '', box: box(b) }))
+                .filter((x): x is { name: string; box: Box } => x.box !== null)
+            : []
+        const kb = (window as any)._key_buttons
+        const [bg, reset, guestsEl, pillEl, barEl] = [q(bgSel), q(resetSel), q(guestsSel), q(pillSel), q(barSel)]
+        return {
+          vw: window.innerWidth,
+          vh: window.innerHeight,
+          kb: { bg_mode: kb?.bg_mode ?? null, guest_floor: kb?.guest_floor ?? 0, pill_height: kb?.pill_height ?? 0, pill_on: !!kb?.pill_on },
+          cls: { bg: cls(bg), reset: cls(reset), guests: cls(guestsEl), pill: cls(pillEl) },
+          reload: box(q(reloadSel)),
+          pill: box(pillEl),
+          pillLabel: box(q(labelSel)),
+          pillFits: pillEl ? pillEl.scrollWidth <= pillEl.clientWidth : false,
+          reset: box(reset),
+          sparkle: box(q('body > .vault-sparkle')),
+          guests: collect(guestsEl, 'guest'),
+          keys: collect(barEl, 'key'),
+          bgPane: box(q('.key-buttons-bg-pane')),
+          bgFloor: box(q('.key-buttons-bg-floor')),
+          panel: box(q('.talker-panel')),
+          sheet: box(q('.talker-sheet')),
+          sheetTrim: getComputedStyle(document.documentElement).getPropertyValue('--key-buttons-sheet-trim').trim(),
+        }
+      },
+      [BAR, RELOAD, RESET, GUESTS, PILL, PILL_LABEL, BACKDROP] as const
+    )
+
+  const guestNames = (s: BarSnap) => s.guests.map(g => g.name).sort()
+
+  const checkBar = async (check: (s: BarSnap) => void): Promise<BarSnap> => {
+    let last!: BarSnap
+    await expect(async () => {
+      last = await readBar()
+      check(last)
+    }).toPass({ timeout: 5_000, intervals: [50, 100, 200] })
+    return last
+  }
+
+  const resizeCheck = async (width: number, height: number, check: (s: BarSnap) => void = () => {}): Promise<BarSnap> => {
+    await phone.setViewportSize({ width, height })
+    return checkBar(s => {
+      expect([s.vw, s.vh], `viewport ${width}x${height}`).toEqual([width, height])
+      check(s)
+    })
+  }
+
+  const clearBox = async (expectedGuests?: number) => {
+    await blur(phone)
+    await phone.evaluate(() => void (window as any).MindBox.set(''))
+    await expect.poll(() => query(phone), { message: 'MindBox cleared', timeout: 5_000 }).toBe('')
+    await blur(phone)
+    if (expectedGuests != null) await checkBar(s => expect(s.guests.length, 'guest count restored after clear').toBe(expectedGuests))
+  }
+
+  const tapCenter = async (sel: string) => {
+    const b = (await phone.locator(sel).boundingBox())!
+    await phone.touchscreen.tap(b.x + b.width / 2, b.y + b.height / 2)
+  }
+
+  const closePanelIfOpen = async () => {
+    if (await phone.locator('.talker-panel').isVisible()) {
+      await tapCenter(PILL)
+      await checkBar(s => {
+        expect([s.panel, s.sheet, s.kb.pill_on], 'voice panel closed').toEqual([null, null, false])
+      })
+    }
+  }
+
+  // Pins rules (one row, thumb size, reload alone at lower-left, pill between reload and rest,
+  // zero overlaps including sparkle, inside viewport), never hard-coded coordinates or reset/guest order.
+  const assertOneRow = (snap: BarSnap, ctx: string, expectedGuests?: string[]) => {
+    expect(snap.kb.bg_mode, `${ctx}: mobile backdrop mode`).toBe('mobile')
+    expect(snap.kb.pill_height, `${ctx}: reported bar height is one floor`).toBe(floorRow)
+    expect(snap.bgPane, `${ctx}: glass pane visible`).not.toBeNull()
+    expect(Math.round(snap.bgPane!.height), `${ctx}: glass pane is one floor tall`).toBe(floorRow)
+    expect(snap.bgFloor, `${ctx}: no second-floor glass`).toBeNull()
+    expect(snap.cls.bg, `${ctx}: backdrop has no floor class`).not.toContain('floor')
+    expect(snap.cls.guests, `${ctx}: guests has no floor class`).not.toContain('floor')
+    expect(snap.cls.reset, `${ctx}: reset carries inline class`).toContain('inline')
+
+    expect(snap.reload, `${ctx}: reload visible`).not.toBeNull()
+    expect(snap.pill, `${ctx}: pill visible`).not.toBeNull()
+    expect(snap.reset, `${ctx}: reset visible`).not.toBeNull()
+    expect(snap.sparkle, `${ctx}: sparkle visible`).not.toBeNull()
+    if (expectedGuests) expect(guestNames(snap), `${ctx}: all baseline guests survive`).toEqual(expectedGuests)
+    expect(snap.guests.length, `${ctx}: todoer guests visible`).toBeGreaterThanOrEqual(2)
+    expect(snap.keys.length, `${ctx}: all 7 keys visible`).toBe(NAMES.length)
+
+    const [reload, pill, reset, sparkle] = [snap.reload!, snap.pill!, snap.reset!, snap.sparkle!]
+    const all: { label: string; box: Box; isPill?: boolean }[] = [
+      { label: 'reload', box: reload },
+      { label: 'pill', box: pill, isPill: true },
+      { label: 'reset', box: reset },
+      ...snap.guests.map(g => ({ label: `guest:${g.name}`, box: g.box })),
+      ...snap.keys.map(k => ({ label: `key:${k.name}`, box: k.box })),
+      { label: 'sparkle', box: sparkle },
+    ]
+
+    expect(reload.left, `${ctx}: reload at lower-left corner`).toBeLessThanOrEqual(20)
+    expect(Math.round(snap.vh - reload.bottom), `${ctx}: reload on bottom row`).toBe(LOOK.bottom)
+    for (const c of all) {
+      expect(Math.abs(c.box.top - reload.top), `${ctx}: ${c.label} shares top with row`).toBeLessThanOrEqual(1)
+      expect(Math.abs(c.box.bottom - reload.bottom), `${ctx}: ${c.label} shares bottom with row`).toBeLessThanOrEqual(1)
+      expect(Math.round(c.box.height), `${ctx}: ${c.label} thumb height`).toBe(LOOK.size)
+      if (!c.isPill) expect(Math.round(c.box.width), `${ctx}: ${c.label} thumb width`).toBe(LOOK.size)
+      else expect(Math.round(c.box.width), `${ctx}: pill at least one button wide`).toBeGreaterThanOrEqual(LOOK.size)
+      expect(c.box.left >= 0 && c.box.right <= snap.vw && c.box.top >= 0 && c.box.bottom <= snap.vh, `${ctx}: ${c.label} inside viewport`).toBe(true)
+    }
+
+    const keysLeft = Math.min(...snap.keys.map(k => k.box.left))
+    for (const rightSide of [reset, ...snap.guests.map(g => g.box)]) {
+      expect(rightSide.left, `${ctx}: reset/guest right of pill`).toBeGreaterThan(pill.right)
+      expect(rightSide.right, `${ctx}: reset/guest left of 7 keys`).toBeLessThan(keysLeft)
+    }
+
+    const sorted = [...all].sort((a, b) => a.box.left - b.box.left)
+    expect(sorted[0].label, `${ctx}: reload is leftmost`).toBe('reload')
+    expect(sorted[1].label, `${ctx}: pill is immediately after reload`).toBe('pill')
+    expect(sorted[sorted.length - 1].label, `${ctx}: sparkle is rightmost`).toBe('sparkle')
+    for (let i = 0; i < sorted.length - 1; i++) {
+      expect(sorted[i].box.right, `${ctx}: ${sorted[i].label} does not overlap ${sorted[i + 1].label}`).toBeLessThanOrEqual(sorted[i + 1].box.left)
+    }
+  }
+
+  const assertTwoFloors = (snap: BarSnap, ctx: string, expectedGuests?: string[]) => {
+    expect(snap.kb.bg_mode, `${ctx}: mobile backdrop mode`).toBe('mobile')
+    expect(snap.kb.pill_height, `${ctx}: reported bar height is two floors`).toBe(2 * floorRow)
+    expect(snap.bgPane, `${ctx}: glass pane visible`).not.toBeNull()
+    expect(Math.round(snap.bgPane!.height), `${ctx}: glass pane is two floors tall`).toBe(2 * floorRow)
+    expect(snap.bgFloor, `${ctx}: second-floor glass visible`).not.toBeNull()
+    expect(snap.cls.bg, `${ctx}: backdrop has floor class`).toContain('floor')
+    expect(snap.cls.reset, `${ctx}: reset has no stale inline class`).not.toContain('inline')
+    expect(snap.cls.guests, `${ctx}: guests has floor class`).toContain('floor')
+    expect([snap.reset, snap.pill, snap.reload, snap.sparkle].every(Boolean), `${ctx}: core controls visible`).toBe(true)
+    if (expectedGuests) expect(guestNames(snap), `${ctx}: all baseline guests survive on floor 2`).toEqual(expectedGuests)
+    expect(snap.guests.length, `${ctx}: guests visible on floor 2`).toBeGreaterThanOrEqual(2)
+    expect(Math.round(snap.vh - snap.reset!.bottom), `${ctx}: reset on floor 2`).toBe(LOOK.size + 3 * LOOK.bottom)
+    for (const g of snap.guests) expect(Math.round(snap.vh - g.box.bottom), `${ctx}: guest ${g.name} on floor 2`).toBe(LOOK.size + 3 * LOOK.bottom)
+    expect(Math.round(snap.vh - snap.pill!.bottom), `${ctx}: pill on floor 1`).toBe(LOOK.bottom)
+    expect(snap.pill!.left, `${ctx}: pill right of reload`).toBeGreaterThan(snap.reload!.right)
+    expect(snap.pill!.right, `${ctx}: pill left of 7 keys`).toBeLessThan(Math.min(...snap.keys.map(k => k.box.left)))
+    expect(Math.max(...snap.keys.map(k => k.box.right)), `${ctx}: 7 keys do not overlap sparkle`).toBeLessThanOrEqual(snap.sparkle!.left)
+  }
+
+  const assertDocked = (snap: BarSnap, expectedBarH: number, ctx: string) => {
+    expect(snap.panel, `${ctx}: docked panel visible`).not.toBeNull()
+    expect(snap.sheet, `${ctx}: unified sheet visible`).not.toBeNull()
+    expect(Math.abs(snap.panel!.bottom - (snap.vh - expectedBarH)), `${ctx}: panel bottom meets bar top`).toBeLessThanOrEqual(1)
+    expect(Math.abs(snap.sheet!.top - snap.panel!.top), `${ctx}: sheet top meets panel top`).toBeLessThanOrEqual(1)
+    expect(Math.abs(snap.sheet!.bottom - snap.vh), `${ctx}: sheet reaches viewport bottom`).toBeLessThanOrEqual(1)
+    expect(snap.sheetTrim, `${ctx}: bar yields glass to sheet`).toBe('0px')
+  }
+
+  test.beforeAll(async ({ browser }) => {
+    createdIds = []
+    beforeIds = undefined
+    pageErrors = []
+    installed = new Set()
+
+    setupCtx = await browser.newContext()
+    setupPage = await setupCtx.newPage()
+    await loadAdmin(setupPage)
+    beforeIds = new Set(await setupPage.evaluate(() => window.__items.map(i => i.savedId).filter((id): id is string => !!id)))
+
+    for (const item of ['key_buttons', 'todoer', 'talker'] as const) {
+      if (!(await setupPage.evaluate(t => !!window._item(`#${t}`, true), item))) {
+        expect(await install(setupPage, item), `/_install ${item}`).toBeNull()
+        await waitWritesSettled(setupPage, `#${item}`)
+        installed.add(item)
+      }
+    }
+    await expect.poll(() => setupPage.evaluate(() => window.__items.every(i => i.savedId && !i.saving)), { timeout: 60_000 }).toBe(true)
+
+    await setupPage.reload({ timeout: 60_000 })
+    await waitForApp(setupPage)
+    await setupPage.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => setupPage.locator('.todoer-widget').count(), { timeout: 30_000 }).toBeGreaterThanOrEqual(1)
+
+    const tallLines = Array.from({ length: 40 }, (_, i) => `- wide line ${i + 1}`).join('\n')
+    await setupPage.evaluate(
+      ([a, b, lines]) => {
+        window._create(`${a}\n#todo First wide touch fixture\n\n${lines}`, { command: false, edit: false, save: true })
+        window._create(`${b}\n#todo Second wide touch fixture`, { command: false, edit: false, save: true })
+      },
+      [WIDE_A, WIDE_B, tallLines] as const
+    )
+    await expect.poll(() => setupPage.evaluate(() => window.__items.every(i => i.savedId && !i.saving)), { timeout: 60_000 }).toBe(true)
+    createdIds = await setupPage.evaluate(
+      existing => window.__items.map(i => i.savedId).filter((id): id is string => !!id && !existing.includes(id)),
+      [...beforeIds]
+    )
+
+    phoneCtx = await browser.newContext({ ...PHONE, viewport: { width: 910, height: 420 } })
+    phone = await phoneCtx.newPage()
+    phone.on('pageerror', err => void pageErrors.push(err.message))
+    await loadAdmin(phone)
+    await expect.poll(() => phone.evaluate(() => (window as any)._key_buttons?.disposed === false), { timeout: 15_000 }).toBe(true)
+    await expect(phone.locator('.todoer-widget').first()).toBeVisible({ timeout: 15_000 })
+    await expect(phone.locator(PILL)).toBeVisible({ timeout: 15_000 })
+    await expect.poll(() => phone.locator(`${GUESTS} > button`).count(), { timeout: 15_000 }).toBeGreaterThanOrEqual(2)
+    LOOK = await phone.evaluate(() => (window._item('#key_buttons', true) as any).eval('KEY_BUTTONS_LOOK'))
+    floorRow = LOOK.size + 2 * LOOK.bottom
+
+    // Touch-sized .vault-sparkle stand-in (vault.md @media (pointer: coarse): centred on SPARKLE at LOOK.size)
+    const touchGrow = (LOOK.size - SPARKLE[2]) / 2
+    await phone.evaluate(
+      ([r, b, s]) => {
+        const el = document.createElement('button')
+        el.type = 'button'
+        el.className = 'vault-sparkle'
+        el.style.cssText = `position:fixed;right:${r}px;bottom:${b}px;z-index:90;display:flex;align-items:center;justify-content:center;width:${s}px;height:${s}px;margin:0;padding:0;border:0;border-radius:50%;cursor:pointer;touch-action:manipulation`
+        document.body.appendChild(el)
+      },
+      [SPARKLE[0] - touchGrow, SPARKLE[1] - touchGrow, LOOK.size] as const
+    )
+  })
+
+  test.afterAll(async () => {
+    let cleanupRefusals = 0
+    try {
+      await phoneCtx?.close()
+      if (beforeIds !== undefined && setupPage && !setupPage.isClosed()) {
+        const extraIds = await setupPage
+          .evaluate(
+            existing => window.__items.map(i => i.savedId).filter((id): id is string => !!id && !existing.includes(id)),
+            [...beforeIds]
+          )
+          .catch(() => [] as string[])
+        for (const id of extraIds) if (!createdIds.includes(id)) createdIds.push(id)
+        await setupPage
+          .evaluate(
+            ([ids, dropKb, dropTalker, dropTodoer]) => {
+              if (dropTalker) (window as any)._talker?.dispose?.()
+              if (dropKb) (window as any)._key_buttons?.dispose?.()
+              if (dropTodoer) delete (window as any)._key_buttons_guests
+              for (const id of ids) window._item(id, true)?.delete(false)
+            },
+            [createdIds, installed.has('key_buttons'), installed.has('talker'), installed.has('todoer')] as const
+          )
+          .catch(() => {})
+      }
+    } finally {
+      await setupCtx?.close()
+    }
+    if (beforeIds !== undefined) {
+      for (const id of createdIds) {
+        try {
+          await firestore().collection('items').doc(id).delete()
+        } catch {
+          cleanupRefusals++
+        }
+      }
+      expect(cleanupRefusals, 'server cleanup deletes every item created by wide touch rows').toBe(0)
+    }
+  })
+
+  // Row 1: 910x420 single row + exact fit round pill + 1 px below two floors (old rows 1 + 2)
+  test('wide touch (1): 910x420 stands in one row with stretched pill and sparkle clearance, exact fit shrinks pill round, and 1 px below restores two floors', async () => {
+    try {
+      await closePanelIfOpen()
+      await clearBox()
+      const wide = await resizeCheck(910, 420, s => {
+        assertOneRow(s, '910x420 small guests')
+        expect(s.pill!.width, 'pill stretches wider than one button').toBeGreaterThan(LOOK.size)
+        expect(s.pillFits, 'pill label fits without clipping').toBe(true)
+      })
+      await expect(phone.locator(PILL_LABEL), 'pill label visible').toBeVisible()
+
+      const baseGuests = guestNames(wide)
+      const exactFitW = wide.vw - (Math.round(wide.pill!.width) - LOOK.size)
+
+      await resizeCheck(exactFitW, 420, s => {
+        assertOneRow(s, `exact fit ${exactFitW}x420`, baseGuests)
+        expect(Math.round(s.pill!.width), 'at exact fit width pill shrinks to one button').toBe(LOOK.size)
+        expect(Math.round(s.pill!.height), 'pill stays thumb height (round)').toBe(LOOK.size)
+      })
+      await expect(phone.locator(PILL_LABEL), 'round pill hides label').toBeHidden()
+
+      await resizeCheck(exactFitW - 1, 420, s => {
+        assertTwoFloors(s, `1 px below fit (${exactFitW - 1}x420)`, baseGuests)
+        expect(s.pill!.width, 'on two floors pill stretches again on floor 1').toBeGreaterThan(LOOK.size)
+      })
+      expect(pageErrors, 'no page errors').toEqual([])
+    } finally {
+      await resizeCheck(910, 420)
+    }
+  })
+
+  // Row 2: selected todo at 910x420 + tablet 1024x768 + crossing fit limit without reload (old rows 4 + 5 + 9)
+  test('wide touch (2): todo selection stays one row at 910x420 and tablet 1024x768, and crossing the fit limit flips cleanly without reload', async () => {
+    let smallCount: number | undefined
+    try {
+      await closePanelIfOpen()
+      await clearBox()
+      const small910 = await resizeCheck(910, 420, s => {
+        expect(s.pill, 'pill visible at 910x420').not.toBeNull()
+        expect(s.guests.length, 'small guests visible at 910x420').toBeGreaterThanOrEqual(2)
+      })
+      const smallGuests = guestNames(small910)
+      smallCount = smallGuests.length
+      const smallPillW = small910.pill!.width
+
+      await name(phone, WIDE_A)
+      const large910 = await checkBar(s => {
+        expect(s.guests.length, 'larger todo guest set at 910x420').toBeGreaterThan(smallGuests.length)
+        expect(guestNames(s), 'baseline guests survive selection').toEqual(expect.arrayContaining(smallGuests))
+        assertOneRow(s, '910x420 todo selected')
+        expect(s.pill!.width, 'pill shortens for larger guest set').toBeLessThan(smallPillW)
+      })
+      const largeGuests = guestNames(large910)
+
+      await resizeCheck(1024, 768, s => {
+        assertOneRow(s, 'tablet 1024x768 large guests', largeGuests)
+        expect(s.pill!.width, 'tablet pill stretches wider than 910').toBeGreaterThan(large910.pill!.width)
+      })
+      await expect(phone.locator(PILL_LABEL), 'tablet pill label visible').toBeVisible()
+
+      const fitSmall = 910 - (Math.round(smallPillW) - LOOK.size)
+      const fitLarge = 910 - (Math.round(large910.pill!.width) - LOOK.size)
+      expect(fitLarge, 'larger guest set needs wider window').toBeGreaterThan(fitSmall + 10)
+      const midW = Math.floor((fitSmall + fitLarge) / 2)
+
+      await clearBox(smallGuests.length)
+      const midSmall = await resizeCheck(midW, 420, s => {
+        assertOneRow(s, `midW=${midW} small guest set`, smallGuests)
+        expect(s.pill!.width, 'midW pill narrower than 910').toBeLessThan(smallPillW)
+      })
+
+      await name(phone, WIDE_A)
+      await checkBar(s => {
+        expect(s.guests.length, `midW=${midW} large guest set loaded`).toBe(largeGuests.length)
+        assertTwoFloors(s, `midW=${midW} large guest set`, largeGuests)
+      })
+
+      await clearBox(smallGuests.length)
+      await checkBar(s => {
+        assertOneRow(s, `midW=${midW} back to small guest set`, smallGuests)
+        expect([Math.round(s.pill!.left), Math.round(s.pill!.width)], 'pill box restored').toEqual([
+          Math.round(midSmall.pill!.left),
+          Math.round(midSmall.pill!.width),
+        ])
+      })
+      expect(pageErrors, 'no page errors').toEqual([])
+    } finally {
+      await clearBox(smallCount)
+      await resizeCheck(910, 420)
+    }
+  })
+
+  // Row 3: voice panel docking across 1/2 floors + presses in one row + glass blocking/pass-through (old rows 3 + 7)
+  test('wide touch (3): voice panel docks seamlessly across 1 and 2 floors, single-row taps act on pill/guest/reset, bare glass blocks, and lower-left above row passes through', async () => {
+    try {
+      await closePanelIfOpen()
+      await clearBox()
+      const before = await resizeCheck(910, 420, s => assertOneRow(s, 'before opening panel'))
+      const baseGuests = guestNames(before)
+      const exactFitW = before.vw - (Math.round(before.pill!.width) - LOOK.size)
+
+      // (a) Open docked panel on 1-row bar, resize across boundary while open, then close
+      await tapCenter(PILL)
+      await checkBar(s => {
+        expect(s.kb.pill_on, 'pill lit while panel open').toBe(true)
+        assertOneRow(s, 'panel open at 910x420', baseGuests)
+        assertDocked(s, floorRow, 'panel open 1-row')
+      })
+      await resizeCheck(exactFitW - 1, 420, s => {
+        expect(s.kb.pill_on, 'pill lit on 2-floor panel').toBe(true)
+        assertTwoFloors(s, 'panel open 1 px below fit', baseGuests)
+        assertDocked(s, 2 * floorRow, 'panel open 2-floor')
+      })
+      await resizeCheck(910, 420, s => {
+        expect(s.kb.pill_on, 'pill lit back at 910x420').toBe(true)
+        assertOneRow(s, 'panel open back at 910x420', baseGuests)
+        assertDocked(s, floorRow, 'panel open back 1-row')
+      })
+      await tapCenter(PILL)
+      await checkBar(s => {
+        expect([s.panel, s.sheet, s.kb.pill_on], 'panel closed cleanly').toEqual([null, null, false])
+        assertOneRow(s, 'after closing panel', baseGuests)
+        expect(Math.round(s.pill!.width), 'pill width restored after close').toBe(Math.round(before.pill!.width))
+      })
+      await expect(phone.locator(PILL_LABEL), 'pill label still visible').toBeVisible()
+
+      // (b) Guest button (down) selects a listed todo
+      await tapCenter(`${GUESTS} > button[data-guest="down"]`)
+      await expect.poll(() => query(phone), { message: 'guest down selects a todo', timeout: 5_000 }).not.toBe('')
+      await expect(phone.locator('.container.target').first(), 'selected todo target visible').toBeVisible({ timeout: 5_000 })
+
+      // (c) Inline reset clears query and scrolls back to header top
+      await name(phone, WIDE_A)
+      const top = await headerTop(phone)
+      await expect
+        .poll(async () => {
+          await phone.evaluate(y => document.body.scrollTo(0, y), top + 500)
+          return scrollTop(phone)
+        })
+        .toBeGreaterThan(top + 250)
+      await tapCenter(RESET)
+      await expect.poll(() => query(phone), { message: 'inline reset clears MindBox', timeout: 5_000 }).toBe('')
+      await expect.poll(async () => Math.abs((await scrollTop(phone)) - top) <= 2, { message: 'inline reset scrolls to top', timeout: 5_000 }).toBe(true)
+
+      // (d) Bare glass tap between reload and pill is blocked; tap at lower-left above row reaches page beneath
+      const fresh = await checkBar(s => assertOneRow(s, '910x420 before glass taps', baseGuests))
+      const gapX = Math.round((fresh.reload!.right + fresh.pill!.left) / 2)
+      const gapY = Math.round((fresh.reload!.top + fresh.reload!.bottom) / 2)
+      const aboveX = Math.round((fresh.reload!.left + fresh.reload!.right) / 2)
+      const aboveY = Math.round(fresh.vh - floorRow - LOOK.size / 2 - LOOK.bottom)
+      await phone.evaluate(() => {
+        ;(window as any).__wb2b_under_clicks = 0
+        const btn = Object.assign(document.createElement('button'), { id: 'wb2b-under-probe', type: 'button' })
+        btn.style.cssText = 'position:fixed;left:0;bottom:0;width:220px;height:110px;z-index:1;margin:0;padding:0;border:0;background:transparent'
+        btn.addEventListener('click', () => void (window as any).__wb2b_under_clicks++)
+        document.body.appendChild(btn)
+      })
+      try {
+        expect(await phone.evaluate(([x, y]) => document.elementFromPoint(x, y)?.id ?? null, [aboveX, aboveY] as const), 'above row hits page').toBe('wb2b-under-probe')
+        await phone.touchscreen.tap(gapX, gapY)
+        await phone.touchscreen.tap(aboveX, aboveY)
+        await expect.poll(() => phone.evaluate(() => (window as any).__wb2b_under_clicks), { timeout: 3_000 }).toBe(1)
+        await expect(phone.locator('.talker-panel'), 'bare glass tap did not open panel').toBeHidden()
+      } finally {
+        await phone.evaluate(() => {
+          document.getElementById('wb2b-under-probe')?.remove()
+          delete (window as any).__wb2b_under_clicks
+        })
+      }
+      expect(pageErrors, 'no page errors').toEqual([])
+    } finally {
+      await closePanelIfOpen()
+      await clearBox()
+      await resizeCheck(910, 420)
+    }
+  })
+
+  // Row 4: phone rotated 390x844 -> 844x390 -> 390x844 without reload (old row 6)
+  test('wide touch (4): rotating phone 390x844 -> 844x390 -> 390x844 flips two floors -> one row -> identical two floors', async () => {
+    const rb = (b: Box | null) => (b ? [Math.round(b.left), Math.round(b.right), Math.round(b.top), Math.round(b.bottom)] : null)
+    const stateOf = (s: BarSnap) => ({
+      cls: s.cls,
+      pill_height: s.kb.pill_height,
+      guest_floor: s.kb.guest_floor,
+      reload: rb(s.reload),
+      pill: rb(s.pill),
+      pillLabelVisible: s.pillLabel !== null,
+      reset: rb(s.reset),
+      guests: s.guests.map(g => [g.name, rb(g.box)]),
+      keys: s.keys.map(k => [k.name, rb(k.box)]),
+    })
+    try {
+      await closePanelIfOpen()
+      await clearBox()
+      const upright1 = await resizeCheck(390, 844, s => {
+        assertTwoFloors(s, 'upright 390x844 first')
+        expect(Math.round(s.pill!.width), 'upright 390 pill is round').toBe(LOOK.size)
+      })
+      const baseGuests = guestNames(upright1)
+
+      await resizeCheck(844, 390, s => {
+        assertOneRow(s, 'sideways 844x390', baseGuests)
+        expect(s.pill!.width, 'sideways 844 pill stretches').toBeGreaterThan(LOOK.size)
+      })
+      await expect(phone.locator(PILL_LABEL), 'sideways 844 pill label visible').toBeVisible()
+
+      await resizeCheck(390, 844, s => {
+        assertTwoFloors(s, 'upright 390x844 restored', baseGuests)
+        expect(stateOf(s), 'upright state restored identically after rotation').toEqual(stateOf(upright1))
+      })
+      expect(pageErrors, 'no page errors').toEqual([])
+    } finally {
+      await resizeCheck(910, 420)
+    }
+  })
+
+  // Row 5: keyboard up and down on wide touch window (old row 8)
+  test('wide touch (5): on-screen keyboard up on wide touch hides the one row and shows keyboard row; closing restores one row', async () => {
+    try {
+      await closePanelIfOpen()
+      await clearBox()
+      const before = await resizeCheck(910, 420, s => assertOneRow(s, '910x420 before keyboard'))
+      const baseGuests = guestNames(before)
+
+      await phone.evaluate(() => void delete (window as any).__kept)
+      await phone.locator('.header .backdrop').first().click()
+      await expect(phone.locator('#textarea-mindbox')).toBeFocused()
+      const [viewH] = await keyboard(phone, 'up')
+
+      for (const sel of [BAR, RELOAD, RESET, GUESTS, PILL, BACKDROP]) {
+        await expect(phone.locator(sel), `${sel} hidden while keyboard is up`).toBeHidden()
+      }
+      await expect(phone.locator(ABOVE), 'keyboard row shown above keyboard').toBeVisible()
+      const kbdLook = await rowLook(phone, ABOVE)
+      expect(kbdLook.names, 'keyboard row buttons unchanged').toEqual(ABOVE_NAMES)
+      expect(Math.round(kbdLook.bottom), 'keyboard row sits above simulated keyboard').toBe(viewH - LOOK.above)
+      expect(Math.round(910 - kbdLook.right), 'keyboard row right edge unchanged').toBe(LOOK.edge)
+
+      await keyboard(phone, 'down')
+      await blur(phone)
+      await expect(phone.locator(ABOVE), 'keyboard row hidden once keyboard closes').toBeHidden()
+      await checkBar(s => assertOneRow(s, '910x420 after keyboard closes', baseGuests))
+      expect(pageErrors, 'no page errors').toEqual([])
+    } finally {
+      await keyboard(phone, 'down').catch(() => {})
+      await blur(phone).catch(() => {})
+      await phone.evaluate(() => void delete (window as any).__kept)
+    }
+  })
 })
