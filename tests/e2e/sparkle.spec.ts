@@ -516,18 +516,30 @@ test('the sparkle shows who watches the account, and its menu stops that watch',
   await other.close()
 
   // (g) a visual viewport much shorter than the window, as a phone's keyboard leaves it
-  // (simulated: the window is made to report a taller height than the viewport's), hides the
-  // sparkle at the viewport's own event; its return shows it again
-  await page.evaluate(() => {
+  // (simulated: the window is made to report a taller height than the viewport's), leaves the
+  // sparkle shown while nothing editable has the focus (stale visualViewport), hides it while
+  // an editable field has the focus, and its return shows it again
+  const heightBefore = await page.evaluate(() => {
+    const before = window.innerHeight
+    ;(window as any).__sparkleOrigInnerHeight = Object.getOwnPropertyDescriptor(window, 'innerHeight')
     Object.defineProperty(window, 'innerHeight', { configurable: true, get: () => window.visualViewport!.height + 300 })
     window.visualViewport!.dispatchEvent(new Event('resize'))
+    return before
   })
-  expect((await sparkle(page)).shown).toBe(false)
-  await page.evaluate(() => {
-    delete (window as any).innerHeight
+  expect(await sparkle(page), 'short visual viewport without a focused text field keeps the sparkle shown').toEqual(shown(`${AGENT} is watching`))
+  await page.locator('.header .backdrop').first().click()
+  await expect(page.locator('#textarea-mindbox')).toBeFocused()
+  expect((await sparkle(page)).shown, 'with a text field focused, the short visual viewport hides the sparkle').toBe(false)
+  const heightAfter = await page.evaluate(() => {
+    const orig = (window as any).__sparkleOrigInnerHeight
+    delete (window as any).__sparkleOrigInnerHeight
+    if (orig) Object.defineProperty(window, 'innerHeight', orig)
     window.visualViewport!.dispatchEvent(new Event('resize'))
+    return window.innerHeight
   })
+  expect(heightAfter, 'window.innerHeight descriptor is restored').toBe(heightBefore)
   expect(await sparkle(page)).toEqual(shown(`${AGENT} is watching`))
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
 
   // (g2) the item renamed, with its code, its store and the bridge's fresh entry as they were:
   // it is not the page's #vault, so it shows nothing; named #vault again, it draws again. This

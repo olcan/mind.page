@@ -4924,6 +4924,7 @@ test.describe('wide touch single-row bar', () => {
                 view.dispatchEvent(new Event('resize'))
                 el1.blur()
                 await wait(50)
+                ;(window as any)._vault_sparkle.show()
                 el2.focus()
               }
 
@@ -4936,6 +4937,10 @@ test.describe('wide touch single-row bar', () => {
               const sparkleEl = document.querySelector('.vault-sparkle') as HTMLElement
 
               const tag = `${c.target}/${c.mode}/${c.order}${wasFolded ? '/folded' : ''}`
+              const intended = c.order === 'switch_editor_within_150ms' ? el2 : el1
+              if (document.activeElement !== intended) {
+                violations.push(`${tag}: intended editor did not take focus`)
+              }
               if (keysEl.hidden) {
                 violations.push(`${tag}: keyboard row hidden`)
                 continue
