@@ -348,3 +348,98 @@ test('on iOS a strip in the header\'s color lies under the header at the top edg
   })
   await context.close()
 })
+
+test('/_zoom keeps the header at the window top at rest, after scroll-to-top actions, and across live zoom changes', async ({ browser }) => {
+  const WIDE_IPHONE = {
+    ...IPHONE,
+    viewport: { width: 669, height: 951 },
+    deviceScaleFactor: 3,
+  }
+  const checkTop = (page: Page) =>
+    page.evaluate(() => {
+      const body = document.body
+      const header = document.querySelector('.header') as HTMLElement
+      const hRect = header.getBoundingClientRect()
+      const bRect = body.getBoundingClientRect()
+      return {
+        zoom: getComputedStyle(document.querySelector('.items')!).zoom,
+        scrollTop: body.scrollTop,
+        headerOffsetTop: header.offsetTop,
+        headerRectTop: hRect.top,
+        expectedScrollTop: body.scrollTop + hRect.top - bRect.top,
+      }
+    })
+
+  // Wide iPhone (669x951 touch) at zoom 0.85 and 1.25: cold start rest, Ctrl+Alt+Up / Down, and padding tap
+  for (const z of ['0.85', '1.25']) {
+    const context = await browser.newContext(WIDE_IPHONE)
+    await context.addInitScript(zoom => {
+      Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' })
+      if (window === window.top && location.protocol.startsWith('http')) localStorage.setItem('mindpage_zoom', zoom)
+    }, z)
+    const phone = await context.newPage()
+    await loadAnonymous(phone)
+
+    const atStart = await checkTop(phone)
+    expect(atStart.zoom, `phone zoom ${z} applied`).toBe(z)
+    expect(Math.abs(atStart.headerRectTop), `phone zoom ${z}: header rests at top after start (got ${atStart.headerRectTop})`).toBeLessThanOrEqual(2)
+    expect(Math.abs(atStart.scrollTop - atStart.expectedScrollTop), `phone zoom ${z}: scrollTop matches header rect top`).toBeLessThanOrEqual(2)
+    expect(Math.abs(atStart.scrollTop - atStart.headerOffsetTop), `phone zoom ${z}: zoomed scroll target differs from local offsetTop`).toBeGreaterThan(50)
+
+    await phone.evaluate(() => document.body.scrollBy(0, 900))
+    const scrolledDown = await checkTop(phone)
+    expect(scrolledDown.headerRectTop, `phone zoom ${z}: scrolled down`).toBeLessThan(-200)
+    await phone.keyboard.press('Control+Alt+ArrowUp')
+    await expect
+      .poll(async () => Math.abs((await checkTop(phone)).headerRectTop), { message: `phone zoom ${z}: Ctrl+Alt+Up lands header at top` })
+      .toBeLessThanOrEqual(2)
+    await phone.keyboard.press('Control+Alt+ArrowDown')
+    await expect
+      .poll(async () => Math.abs((await checkTop(phone)).scrollTop - scrolledDown.scrollTop), {
+        message: `phone zoom ${z}: Ctrl+Alt+Down restores scrolled position`,
+      })
+      .toBeLessThanOrEqual(2)
+
+    // let onPopState's two-frame update_dom() restore finish before programmatic scrollTo(0, 50)
+    await phone.evaluate(
+      () => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => r())))),
+    )
+    await phone.evaluate(() => document.body.scrollTo(0, 50))
+    expect((await checkTop(phone)).headerRectTop, `phone zoom ${z}: padding exposed above header`).toBeGreaterThan(200)
+    const padBox = (await phone.locator('.column:first-child .column-padding').boundingBox())!
+    await phone.touchscreen.tap(padBox.x + padBox.width / 2, Math.max(10, Math.min(padBox.y + padBox.height / 2, 200)))
+    await expect
+      .poll(async () => Math.abs((await checkTop(phone)).headerRectTop), { message: `phone zoom ${z}: padding tap lands header at top` })
+      .toBeLessThanOrEqual(2)
+
+    await context.close()
+  }
+
+  // Desktop (1280x720): live /_zoom command keeps header at top and Ctrl+Alt+Up lands at top
+  const deskCtx = await browser.newContext({ viewport: { width: 1280, height: 720 } })
+  const desk = await deskCtx.newPage()
+  await loadAnonymous(desk)
+  for (const [cmd, expectedZoom] of [
+    ['/_zoom 0.85', '0.85'],
+    ['/_zoom 1.25', '1.25'],
+    ['/_zoom', '1'],
+  ] as const) {
+    await desk.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
+    await desk.locator('#textarea-mindbox').fill(cmd)
+    await desk.locator('#textarea-mindbox').press('Shift+Enter')
+    await expect.poll(async () => (await checkTop(desk)).zoom, { message: `desktop ${cmd} applied` }).toBe(expectedZoom)
+    await expect
+      .poll(async () => Math.abs((await checkTop(desk)).headerRectTop), { message: `desktop ${cmd}: header stays at top` })
+      .toBeLessThanOrEqual(2)
+  }
+  await desk.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
+  await desk.locator('#textarea-mindbox').fill('/_zoom 0.85')
+  await desk.locator('#textarea-mindbox').press('Shift+Enter')
+  await expect.poll(async () => (await checkTop(desk)).zoom).toBe('0.85')
+  await desk.evaluate(() => document.body.scrollBy(0, 700))
+  await desk.keyboard.press('Control+Alt+ArrowUp')
+  await expect
+    .poll(async () => Math.abs((await checkTop(desk)).headerRectTop), { message: 'desktop zoom 0.85: Ctrl+Alt+Up lands header at top' })
+    .toBeLessThanOrEqual(2)
+  await deskCtx.close()
+})

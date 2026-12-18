@@ -77,7 +77,7 @@
   import { itemMetaEqual, parseItemMeta, type ItemMeta } from '../item_meta'
   import { comparePinTerm } from '../pin_sort'
   import { plainQuote } from '../plain_quote'
-  import { scrollOffset } from '../scroll_offset'
+  import { elementScrollTop, scrollOffset } from '../scroll_offset'
   import { parseWikiLinksConfig, wikiLinkHtml, wikiLinkRegExp } from '../wiki_links'
   import { reloadQuestion, unsavedName, unsavedNotice, type UnsavedEntry } from '../unsaved_list'
   import { createLastChangeController, findPreviousCopy, type LastChangeView } from '../last_change'
@@ -2341,9 +2341,17 @@
   // unlike one, no layout after them does
   let restoredScrollQuery: string | null = null
 
+  // scroll position of `document.body` at which `elem`'s top meets the window's top,
+  // from viewport rectangles rather than `offsetTop` (independent of CSS `zoom` on `.items`)
+  function scrollTopOf(elem: Element | null): number {
+    if (!elem) return 0
+    const body = document.body
+    return elementScrollTop(elem.getBoundingClientRect().top, body.getBoundingClientRect().top, body.scrollTop)
+  }
+
   // whether the page shows its top (the header; 2 px on either side: scrollTo lands a fractional scrollTop)
   function scrolledToTop() {
-    return !headerdiv || Math.abs(document.body.scrollTop - headerdiv.offsetTop) <= 2
+    return !headerdiv || Math.abs(document.body.scrollTop - scrollTopOf(headerdiv)) <= 2
   }
 
   // scroll to the top with a HISTORY ENTRY, so Back returns to the position (the owner, 2026-10-03):
@@ -2354,10 +2362,11 @@
     if (scrolledToTop()) return false
     // header beyond the scroll range: nothing to scroll to, so push no entry and leave the key to its caller
     const body = document.body
-    if (body.scrollTop < headerdiv.offsetTop && body.scrollHeight - body.clientHeight - body.scrollTop <= 2) return false
+    const headerTop = scrollTopOf(headerdiv)
+    if (body.scrollTop < headerTop && body.scrollHeight - body.clientHeight - body.scrollTop <= 2) return false
     noteReaderScroll()
     if (historyOffEntry() || launchKeeps()) {
-      scrollTo(headerdiv.offsetTop) // no entry where the session has no place in the browser's history
+      scrollTo(headerTop) // no entry where the session has no place in the browser's history
       return true
     }
     // a query still debouncing (typed within 500 ms with the MindBox focused) is settled first, so
@@ -2369,13 +2378,14 @@
     }
     const current = updatedEntry(currentState(), { scrollPosition: document.body.scrollTop })
     replaceState(current)
+    const targetTop = scrollTopOf(headerdiv)
     const top = Object.assign(_.cloneDeep(current), {
-      scrollPosition: headerdiv.offsetTop,
+      scrollPosition: targetTop,
       final: true,
       scrolledToTop: true, // the entry Down undoes (scrollBackWithHistory)
     })
     pushState(top)
-    scrollTo(headerdiv.offsetTop)
+    scrollTo(targetTop)
     return true
   }
 
@@ -2484,7 +2494,8 @@
     if (viewHeight == lastViewHeight) return
     // console.debug(`updating vertical padding for new height ${viewHeight} != ${lastViewHeight}`)
     const prevScrollTop = document.body.scrollTop
-    const prevPadding = itemsdiv.querySelector('.column-padding').offsetHeight
+    const pad = itemsdiv.querySelector('.column-padding') as HTMLElement
+    const prevPadding = pad.getBoundingClientRect().height
     padding = 0.85 * viewHeight // matches .items padding-bottom and .column-padding height
     // console.debug(`updating vertical padding to ${padding} for viewHeight ${viewHeight}, was ${lastViewHeight}`)
     // padding += Math.max(0, 20 - (prevScrollTop + padding - prevPadding))
@@ -2492,7 +2503,7 @@
     // adjust bottom padding and then scroll position to prevent jumping
     itemsdiv.style.paddingBottom = padding + 'px'
     lastViewHeight = viewHeight
-    if (!skip_scroll) scrollTo(prevScrollTop + padding - prevPadding)
+    if (!skip_scroll) scrollTo(prevScrollTop + pad.getBoundingClientRect().height - prevPadding)
   }
 
   function getDocumentWidth() {
@@ -2504,6 +2515,8 @@
 
   let indexFromId = new Map<string, number>() // present and empty before the first indexing: the receipt path's `visibleNow` reads it during initialization (see hiddenItems)
   let itemsdiv
+  let lastZoomElem = null
+  let lastAppliedZoom = ''
   let headerdiv
   let consolediv
   let headerScrolled = false
@@ -2578,8 +2591,16 @@
     indexFromId = new Map<string, number>()
     dotCount = 0
 
-    // set zoom (if any) on items div
-    if (itemsdiv && itemsdiv.style.zoom != zoom) itemsdiv.style.zoom = zoom
+    // set zoom (if any) on items div, keeping a page resting at the header aligned to its new position
+    const nextZoom = zoom || ''
+    if (itemsdiv && (itemsdiv != lastZoomElem || nextZoom != lastAppliedZoom)) {
+      const prevZoom = itemsdiv.style.zoom
+      const wasAtTop = headerScrolled && scrolledToTop()
+      itemsdiv.style.zoom = nextZoom
+      lastZoomElem = itemsdiv
+      lastAppliedZoom = nextZoom
+      if (wasAtTop && headerdiv && itemsdiv.style.zoom != prevZoom) scrollTo(scrollTopOf(headerdiv))
+    }
     const documentWidth = getDocumentWidth()
     // a reflow (a window resize, a rotation, a zoom): the layouts of its window correct the target's position
     // (see the scrolling below), and the items re-render below so their heights are re-measured at once
@@ -2683,18 +2704,19 @@
     // columns (a new account, a page with few items) because a tall one already exceeds the
     // target at first layout. retrying on the next layout pass costs nothing and self-corrects
     if (headerdiv && !headerScrolled) {
-      scrollTo(headerdiv.offsetTop)
+      const headerTop = scrollTopOf(headerdiv)
+      scrollTo(headerTop)
       // on an active `t` icon (100vh body), if innerHeight starts shorter than body at boot,
-      // scrollTo's offset undershoots headerdiv.offsetTop and a later resize alone does not re-lay
+      // scrollTo's offset undershoots headerTop and a later resize alone does not re-lay
       // out; try scrolling straight to the header once and keep the landing check below
-      if (translucent && document.body.scrollTop < headerdiv.offsetTop - 2) {
-        document.body.scrollTo(0, headerdiv.offsetTop)
+      if (translucent && document.body.scrollTop < headerTop - 2) {
+        document.body.scrollTo(0, headerTop)
       }
       // 2px tolerance, not 1: scrollTo lands a FRACTIONAL scrollTop (device-pixel
-      // quantization) while offsetTop is integer-rounded, so the gap can reach ~2px --
+      // quantization) while target can be fractional/rounded, so the gap can reach ~2px --
       // observed live 2026-08-31 (scrollTop 1251.82 vs offsetTop 1253), which left
       // headerScrolled false forever and the loading overlay opaque over a fine page
-      headerScrolled = document.body.scrollTop >= headerdiv.offsetTop - 2
+      headerScrolled = document.body.scrollTop >= headerTop - 2
     }
 
     // from this point we try to auto-scroll for layout changes
@@ -2779,13 +2801,13 @@
               if (index == items.length) return Infinity // nothing in this column
               const div = document.querySelector('#super-container-' + items[index].id)
               if (!div) return Infinity // item hidden, have to ignore
-              return (div as HTMLElement).offsetTop
+              return scrollTopOf(div)
             })
           )
           // console.debug('scrolling to top mover', itemTop, document.body.scrollTop, topMovers.toString(), !!target)
           // scroll up to item if needed, bringing it to ~upper-middle, snapping to header (if above mid-screen)
           if (itemTop < document.body.scrollTop)
-            scrollTo(Math.max(headerdiv.offsetTop, itemTop - visualViewport.height / 4))
+            scrollTo(Math.max(scrollTopOf(headerdiv), itemTop - visualViewport.height / 4))
         })
       }
     }
@@ -4522,7 +4544,8 @@
   // whether an element's top stands in the band of the viewport a target is left alone in: at or below the
   // scroll position and above the lowest 200 px (a target outside it is brought to the upper quarter)
   function inScrollBand(elem: HTMLElement): boolean {
-    return elem.offsetTop >= document.body.scrollTop && elem.offsetTop <= document.body.scrollTop + visualViewport.height - 200
+    const top = scrollTopOf(elem)
+    return top >= document.body.scrollTop && top <= document.body.scrollTop + visualViewport.height - 200
   }
   // whether an item's element on the page stands in that band: the target or the previous target, the item
   // the owner is reading, which a regroup of the time rows must not move (updateItemLayout; at the query
@@ -4540,7 +4563,7 @@
   function targetScrollPosition(): number | null {
     const target = document.querySelector(`.super-container.target`) as HTMLElement
     if (!target || inScrollBand(target)) return null
-    return Math.max(headerdiv.offsetTop, target.offsetTop - visualViewport.height / 4)
+    return Math.max(scrollTopOf(headerdiv), scrollTopOf(target) - visualViewport.height / 4)
   }
   function scrollToTarget() {
     // Sync a shown target's lastVisible with post-ranking hideIndex through a local record
@@ -4990,7 +5013,7 @@
       const scrollPosition = state.scrollPosition
       const token = popStateScrollToken
       popStateScrollPending = true // no departure is read off the departed view before the early scroll lands (onScroll)
-      const applyScroll = () => scrollTo(toTop ? headerdiv.offsetTop : (scrollPosition ?? headerdiv.offsetTop))
+      const applyScroll = () => scrollTo(toTop ? scrollTopOf(headerdiv) : (scrollPosition ?? scrollTopOf(headerdiv)))
       tick().then(() => {
         if (token != popStateScrollToken) return
         requestAnimationFrame(() => {
@@ -8449,9 +8472,10 @@
         item.lastVisible = index < hideIndex
         const sc = document.getElementById('super-container-' + item.id) as HTMLElement
         if (sc && !sc.closest('.column')?.classList.contains('hidden')) {
-          const edOffsetTop = sc.offsetTop + (textarea.getBoundingClientRect().top - sc.getBoundingClientRect().top)
-          if (sc.offsetTop < document.body.scrollTop || edOffsetTop > document.body.scrollTop + visualViewport.height - 200) {
-            scrollTo(Math.max(headerdiv ? headerdiv.offsetTop : 0, sc.offsetTop - visualViewport.height / 4))
+          const scTop = scrollTopOf(sc)
+          const edTop = scrollTopOf(textarea)
+          if (scTop < document.body.scrollTop || edTop > document.body.scrollTop + visualViewport.height - 200) {
+            scrollTo(Math.max(scrollTopOf(headerdiv), scTop - visualViewport.height / 4))
           }
         }
         // collapse at the end of a new child (past any ZWSPs Editor inserted, e.g. into a quoted URL)
@@ -9567,9 +9591,9 @@
         update_dom().then(() => {
           const div = document.querySelector('#super-container-' + item.id)
           if (!div) return // item deleted or hidden
-          const itemTop = (div as HTMLElement).offsetTop
+          const itemTop = scrollTopOf(div)
           if (itemTop < document.body.scrollTop)
-            scrollTo(Math.max(headerdiv.offsetTop, itemTop - visualViewport.height / 4))
+            scrollTo(Math.max(scrollTopOf(headerdiv), itemTop - visualViewport.height / 4))
         })
       }
     }
@@ -10170,12 +10194,7 @@
         _.escape(textarea.value.substring(0, textarea.selectionStart)) +
         `<span>${_.escape(textarea.value.substring(textarea.selectionStart) || ' ')}</span>`
       const span = clone.querySelector('span')
-      let elem = span as HTMLElement
-      let caretTop = span.offsetTop
-      while (!elem.offsetParent.isSameNode(document.body)) {
-        elem = elem.offsetParent as HTMLElement
-        caretTop += elem.offsetTop
-      }
+      const caretTop = scrollTopOf(span)
       clone.remove()
 
       // if caret is too far up or down, bring it to ~upper-middle of page
@@ -10305,7 +10324,7 @@
     if (!headerdiv) return
     if (translucent) cutHeaderButtons() // (read before the paddings below are written; they keep the buttons' height)
     // adjust header button text based on scroll position if visible
-    const y = document.body.scrollTop - headerdiv.offsetTop
+    const y = document.body.scrollTop - scrollTopOf(headerdiv)
     if (y < 24) {
       document.querySelectorAll('.header .button').forEach((button: HTMLElement) => {
         const top_padding = 15 + Math.max(Math.min(0, y), -8)
@@ -13661,7 +13680,7 @@
 
   function onColumnPaddingMouseDown(e) {
     e.preventDefault() // prevent click & focus shift
-    scrollTo(headerdiv.offsetTop)
+    scrollTo(scrollTopOf(headerdiv))
   }
 
   function onHistoryItemMouseDown(e, delta) {
@@ -13676,7 +13695,7 @@
     if (off) return
     // if index is current state, history.go would reload so we just scroll to top
     if (delta == 0) {
-      scrollTo(headerdiv.offsetTop)
+      scrollTo(scrollTopOf(headerdiv))
       return
     } else {
       // note disabling for now due to target item getting scrolled out of view undesirably
@@ -13772,10 +13791,10 @@
         key == 'ArrowDown' ? document.querySelector(`.toggle.show`) : _.last(document.querySelectorAll(`.toggle.hide`))
       if (toggle) {
         // if toggle is too far down, bring it to ~upper-middle of page, snapping to header
-        const toggleTop = (toggle as HTMLElement).offsetTop
+        const toggleTop = scrollTopOf(toggle)
         if (toggleTop > document.body.scrollTop + visualViewport.height - 200) {
           noteReaderScroll()
-          scrollTo(Math.max(headerdiv.offsetTop, toggleTop - visualViewport.height / 4))
+          scrollTo(Math.max(scrollTopOf(headerdiv), toggleTop - visualViewport.height / 4))
         }
         toggle.dispatchEvent(new Event('click'))
       }
@@ -13788,7 +13807,7 @@
       const index = parseInt(key.match(/\d+/)?.shift()) - 1
       if (index == -1) {
         const target = document.querySelector(`.super-container.target`) as HTMLElement
-        const y = target ? Math.max(headerdiv.offsetTop, target.offsetTop - visualViewport.height / 4) : headerdiv.offsetTop
+        const y = target ? Math.max(scrollTopOf(headerdiv), scrollTopOf(target) - visualViewport.height / 4) : scrollTopOf(headerdiv)
         if (Math.abs(y - document.body.scrollTop) > 2) noteReaderScroll()
         scrollTo(y)
         return
@@ -14044,7 +14063,7 @@
       if (showToggle) {
         // if toggle is too far down, bring it to ~upper-middle of page, snapping to header
         // alternatively, we could toggle only if already visible, to avoid forcing a scroll too far down page
-        const toggleTop = (showToggle as HTMLElement).offsetTop
+        const toggleTop = scrollTopOf(showToggle)
         if (toggleTop < document.body.scrollTop + visualViewport.height) showToggle.dispatchEvent(new Event('click'))
         // if (toggleTop > document.body.scrollTop + visualViewport.height - 200)
         //   scrollTo(Math.max(headerdiv.offsetTop, toggleTop - visualViewport.height / 4))
@@ -14274,7 +14293,7 @@
       if (!createsEmptyEditor) {
         if (!scrolledToTop()) {
           if (!creates) noteReaderScroll()
-          scrollTo(headerdiv.offsetTop)
+          scrollTo(scrollTopOf(headerdiv))
         }
         tick().then(() => textArea(-1).focus())
       }
