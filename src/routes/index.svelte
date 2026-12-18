@@ -77,7 +77,7 @@
   import { itemMetaEqual, parseItemMeta, type ItemMeta } from '../item_meta'
   import { comparePinTerm } from '../pin_sort'
   import { plainQuote } from '../plain_quote'
-  import { elementScrollTop, scrollOffset } from '../scroll_offset'
+  import { scrollOffset } from '../scroll_offset'
   import { parseWikiLinksConfig, wikiLinkHtml, wikiLinkRegExp } from '../wiki_links'
   import { reloadQuestion, unsavedName, unsavedNotice, type UnsavedEntry } from '../unsaved_list'
   import { createLastChangeController, findPreviousCopy, type LastChangeView } from '../last_change'
@@ -2341,12 +2341,18 @@
   // unlike one, no layout after them does
   let restoredScrollQuery: string | null = null
 
-  // scroll position of `document.body` at which `elem`'s top meets the window's top,
-  // from viewport rectangles rather than `offsetTop` (independent of CSS `zoom` on `.items`)
+  // the factor that `/_zoom` applies to the items' container: its computed `zoom`, read back where
+  // the zoom is set (updateItemLayout); 1 without one
+  let zoomFactor = 1
+  // the scroll position of `document.body` at which `elem`'s top meets the window's top: its
+  // `offsetTop`, as ever, times the zoom's factor. The header, the items and the toggles live
+  // inside the zoomed container, where an element's layout offsets are local, unzoomed pixels,
+  // while the body that scrolls is not zoomed. Without a zoom the factor is 1 and this IS
+  // `offsetTop`: nothing then depends on how an engine measures a zoomed element (a first form
+  // took the positions from rectangles: without a zoom that gave fractions and, in three tested
+  // orders, other places than before)
   function scrollTopOf(elem: Element | null): number {
-    if (!elem) return 0
-    const body = document.body
-    return elementScrollTop(elem.getBoundingClientRect().top, body.getBoundingClientRect().top, body.scrollTop)
+    return elem ? (elem as HTMLElement).offsetTop * zoomFactor : 0
   }
 
   // whether the page shows its top (the header; 2 px on either side: scrollTo lands a fractional scrollTop)
@@ -2494,8 +2500,7 @@
     if (viewHeight == lastViewHeight) return
     // console.debug(`updating vertical padding for new height ${viewHeight} != ${lastViewHeight}`)
     const prevScrollTop = document.body.scrollTop
-    const pad = itemsdiv.querySelector('.column-padding') as HTMLElement
-    const prevPadding = pad.getBoundingClientRect().height
+    const prevPadding = itemsdiv.querySelector('.column-padding').offsetHeight
     padding = 0.85 * viewHeight // matches .items padding-bottom and .column-padding height
     // console.debug(`updating vertical padding to ${padding} for viewHeight ${viewHeight}, was ${lastViewHeight}`)
     // padding += Math.max(0, 20 - (prevScrollTop + padding - prevPadding))
@@ -2503,7 +2508,7 @@
     // adjust bottom padding and then scroll position to prevent jumping
     itemsdiv.style.paddingBottom = padding + 'px'
     lastViewHeight = viewHeight
-    if (!skip_scroll) scrollTo(prevScrollTop + pad.getBoundingClientRect().height - prevPadding)
+    if (!skip_scroll) scrollTo(prevScrollTop + (padding - prevPadding) * zoomFactor) // both paddings are local pixels
   }
 
   function getDocumentWidth() {
@@ -2597,6 +2602,7 @@
       const prevZoom = itemsdiv.style.zoom
       const wasAtTop = headerScrolled && scrolledToTop()
       itemsdiv.style.zoom = nextZoom
+      zoomFactor = parseFloat(getComputedStyle(itemsdiv).zoom) || 1
       lastZoomElem = itemsdiv
       lastAppliedZoom = nextZoom
       if (wasAtTop && headerdiv && itemsdiv.style.zoom != prevZoom) scrollTo(scrollTopOf(headerdiv))
@@ -8473,7 +8479,7 @@
         const sc = document.getElementById('super-container-' + item.id) as HTMLElement
         if (sc && !sc.closest('.column')?.classList.contains('hidden')) {
           const scTop = scrollTopOf(sc)
-          const edTop = scrollTopOf(textarea)
+          const edTop = scTop + (textarea.getBoundingClientRect().top - sc.getBoundingClientRect().top)
           if (scTop < document.body.scrollTop || edTop > document.body.scrollTop + visualViewport.height - 200) {
             scrollTo(Math.max(scrollTopOf(headerdiv), scTop - visualViewport.height / 4))
           }
@@ -10194,7 +10200,13 @@
         _.escape(textarea.value.substring(0, textarea.selectionStart)) +
         `<span>${_.escape(textarea.value.substring(textarea.selectionStart) || ' ')}</span>`
       const span = clone.querySelector('span')
-      const caretTop = scrollTopOf(span)
+      let elem = span as HTMLElement
+      let caretTop = span.offsetTop
+      while (!elem.offsetParent.isSameNode(document.body)) {
+        elem = elem.offsetParent as HTMLElement
+        caretTop += elem.offsetTop
+      }
+      caretTop *= zoomFactor // the walk's offsets are local pixels (scrollTopOf)
       clone.remove()
 
       // if caret is too far up or down, bring it to ~upper-middle of page
