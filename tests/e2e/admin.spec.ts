@@ -793,7 +793,6 @@ test('an autodep parent absent from every text tag is installed and joins the ru
   let updaterTrace: {
     history: string[]
     log: string[]
-    editorValue: string
     slotAfter: string | null
     slotWrites: string[]
     storedToken: string | null
@@ -824,11 +823,9 @@ test('an autodep parent absent from every text tag is installed and joins the ru
       const log: string[] = (updater?.get_log?.({ since: 1, level: 'debug', source: 'any?' }) ?? []).map(
         (line: unknown) => String(line)
       )
-      const editorValue = (document.querySelector('#mindbox textarea') as HTMLTextAreaElement | null)?.value ?? ''
       return {
         history,
         log,
-        editorValue,
         slotAfter: localStorage.getItem('mindpage_github_token'),
         slotWrites: [...((window as any).__e2e_ls_token_writes ?? [])],
         storedToken: updater?._global_store?.token ?? null,
@@ -869,7 +866,8 @@ test('an autodep parent absent from every text tag is installed and joins the ru
     updaterTrace.history.filter(line => line.includes(FAKE_GITHUB_TOKEN)),
     'MindBox history holds no GitHub token'
   ).toEqual([])
-  expect(updaterTrace.editorValue, 'MindBox editor holds no GitHub token').not.toContain(FAKE_GITHUB_TOKEN)
+  const editorValue = await page.locator('#textarea-mindbox').inputValue()
+  expect(editorValue, 'MindBox editor holds no GitHub token').not.toContain(FAKE_GITHUB_TOKEN)
   expect(updaterTrace.log.length, 'app log buffer recorded updater activity').toBeGreaterThan(0)
   expect(
     updaterTrace.log.filter(line => line.includes(FAKE_GITHUB_TOKEN)),
