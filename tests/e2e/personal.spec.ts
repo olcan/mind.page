@@ -2099,8 +2099,15 @@ test('/_gc names duplicate hidden records in preview, summary and alert without 
   let extraB: string | null = null
   const markers: string[] = []
   let cleanupErrors = 0
-  const lines: { type: string; text: string }[] = []
-  page.on('console', m => void lines.push({ type: m.type(), text: m.text() }))
+  const lines: { type: string; text: string; argCount: number; args: Promise<unknown[]> | null }[] = []
+  page.on('console', m =>
+    void lines.push({
+      type: m.type(),
+      text: m.text(),
+      argCount: m.args().length,
+      args: m.type() == 'warning' ? Promise.all(m.args().map(a => a.jsonValue().catch(() => '<unserializable>'))) : null,
+    })
+  )
   try {
     await page.evaluate(
       ([a, b, o]) => {
@@ -2177,23 +2184,37 @@ test('/_gc names duplicate hidden records in preview, summary and alert without 
     await expect.poll(authority, { timeout: 30_000 }).toBe(true)
     markers.push(await takenIn([page], '#e2e_gc_dup_reloaded'))
     const reloadWarns = () => lines.slice(beforeReload).filter(l => l.type == 'warning')
+    const startupExpected: [string, string, string][] = [
+      ['found invalid hidden item under duplicate name', ownerA!, extraA!],
+      ['found invalid hidden item under duplicate name', ownerB!, extraB!],
+      ['found invalid hidden global_store_* item associated with missing/deleted item', ownerO!, storeO!],
+    ]
     await expect
       .poll(
         () =>
-          [
-            [ownerA!, extraA!],
-            [ownerB!, extraB!],
-          ].every(([owner, extra]) =>
+          startupExpected.every(([reason, owner, id]) =>
             reloadWarns().some(
-              l =>
-                l.text.includes('found invalid hidden item under duplicate name') &&
-                l.text.includes(`global_store_${owner}`) &&
-                l.text.includes(extra)
+              l => l.text.includes(reason) && l.text.includes(`global_store_${owner}`) && l.text.includes(id)
             )
           ),
-        { message: 'reload prints startup duplicate warnings for both pairs', timeout: 15_000 }
+        { message: 'reload prints startup duplicate and orphan warnings', timeout: 15_000 }
       )
       .toBe(true)
+    // startup warnings must pass ONLY (reason, name, id) and never the decrypted wrapper object
+    for (const [reason, owner, id] of startupExpected) {
+      const match = reloadWarns().find(
+        l => l.text.includes(reason) && l.text.includes(`global_store_${owner}`) && l.text.includes(id)
+      )
+      expect(match, `startup warning for ${id}`).toBeTruthy()
+      expect(match!.argCount, `startup warning for ${id} passes 3 args (no wrapper)`).toBe(3)
+      expect(await match!.args!, `startup warning args for ${id}`).toEqual([reason, `global_store_${owner}`, id])
+    }
+    for (const w of reloadWarns()) {
+      const resolved = await w.args!
+      const serialized = JSON.stringify(resolved)
+      expect(resolved.every(a => typeof a == 'string'), `reload warning args are strings: ${serialized}`).toBe(true)
+      expect(serialized, 'reload warning carries no decrypted store payload').not.toContain('_dup')
+    }
     await expect
       .poll(
         () =>
@@ -3948,7 +3969,7 @@ test('owed store cleanup: a second record holding the store name keeps both payl
   )
   let dupStoreId: string | null = null
   let marker: string | null = null
-  const lines: { type: string; text: string }[] = []
+  const lines: { type: string; text: string; argCount: number; args: Promise<unknown[]> | null }[] = []
   try {
     expect(noteBeforeReload, 'owed cleanup note recorded before reload').toEqual([
       { name: `global_store_${ownerId}`, id: storeId, user: ALICE.uid },
@@ -3969,7 +3990,14 @@ test('owed store cleanup: a second record holding the store name keeps both payl
       text: null,
       cipher: await encryptWithSecret(envelope, secretFor(ALICE, PHRASE)),
     })
-    page.on('console', m => void lines.push({ type: m.type(), text: m.text() }))
+    page.on('console', m =>
+      void lines.push({
+        type: m.type(),
+        text: m.text(),
+        argCount: m.args().length,
+        args: m.type() == 'warning' ? Promise.all(m.args().map(a => a.jsonValue().catch(() => '<unserializable>'))) : null,
+      })
+    )
     page.once('framenavigated', abortHeld)
     await page.reload()
     await waitForApp(page)
@@ -3977,14 +4005,37 @@ test('owed store cleanup: a second record holding the store name keeps both payl
     await expect
       .poll(() => readOwedNote(page), { message: 'owed cleanup note emptied when duplicate holds the name', timeout: 15_000 })
       .toEqual([])
+    const orphanReason = 'found invalid hidden global_store_* item associated with missing/deleted item'
+    const deferredOrphanWarn = () =>
+      lines.find(
+        l =>
+          l.type == 'warning' &&
+          l.text.includes(orphanReason) &&
+          l.text.includes(`global_store_${ownerId}`) &&
+          l.text.includes(storeId)
+      )
     const warnsFor = (id: string) =>
       lines.some(l => l.type == 'warning' && l.text.includes(`global_store_${ownerId}`) && l.text.includes(id))
     await expect
-      .poll(() => [warnsFor(storeId), warnsFor(dupStoreId!)], {
-        message: 'report names both surviving duplicate-name orphan records',
+      .poll(() => [!!deferredOrphanWarn(), warnsFor(dupStoreId!)], {
+        message: 'report names both surviving duplicate-name orphan records (including deferred orphan warning)',
         timeout: 15_000,
       })
       .toEqual([true, true])
+    // deferred orphan warning (runOwedStoreCleanups) must pass ONLY (reason, name, id) — never the wrapper object
+    const deferredWarn = deferredOrphanWarn()!
+    expect(deferredWarn.argCount, `orphan warning for ${storeId} passes 3 args (no wrapper)`).toBe(3)
+    expect(await deferredWarn.args!, `orphan warning args for ${storeId}`).toEqual([
+      orphanReason,
+      `global_store_${ownerId}`,
+      storeId,
+    ])
+    for (const w of lines.filter(l => l.type == 'warning')) {
+      const resolved = await w.args!
+      const serialized = JSON.stringify(resolved)
+      expect(resolved.every(a => typeof a == 'string'), `owed cleanup warning args are strings: ${serialized}`).toBe(true)
+      expect(serialized, 'owed cleanup warning carries no decrypted store payload').not.toContain('_e2e')
+    }
     marker = await takenIn([page], '#e2e_owed_3_seen')
     const surviving = (await findStores(`global_store_${ownerId}`)).sort((a, b) => a.id.localeCompare(b.id))
     const expected = [

@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
-import { customToken, firestore, install, interceptMindItems, secretFor, waitForApp, type TestUser } from './helpers.js'
+import { focusMindbox, mindbox } from './editor_helpers.js'
+import { customToken, firestore, install, interceptMindItems, loadUser, secretFor, waitForApp, type TestUser } from './helpers.js'
 
 // store-change propagation to items that EMBED a store owner (mind sync v2, slice 5a; design
 // notes/design/mind_sync_store.md §3 and §6 in the vault). one self-contained personal account
@@ -285,4 +286,307 @@ test('a store change re-renders the owner and the items that template it', async
   await new Promise(resolve => setTimeout(resolve, 2500))
   expect(await spanState()).toEqual(['kept', 'v=2'])
   expect(await renderVersion(page, G)).toEqual(gVersion)
+})
+
+// signed-in end-to-end witness for #keys (external/mind.items/keys.md + keys.js) across TWO
+// SEPARATE browser contexts (distinct localStorage, IndexedDB, and auth sessions): real /_install,
+// real MindBox commands, encrypted server document, cross-device delivery, differing-credential
+// confirmation (cancel then replace), cleanup observed back on the source device, and zero fake
+// canaries in the DOM, Firestore items/history, or raw console arguments.
+test('#keys moves fake credentials between two separate browser contexts through its encrypted store', async ({
+  browser,
+}) => {
+  const KEYS_USER: TestUser = { uid: 'keys_move_e2e', displayName: 'Keys Move', email: 'keys_move@e2e.test' }
+  const KEYS_PHRASE = 'keys move e2e phrase'
+  const KEYS_SECRET = secretFor(KEYS_USER, KEYS_PHRASE)
+  const FAKE = {
+    github: 'FAKE_E2E_GH_TOKEN_987654',
+    soniox: 'FAKE_E2E_SONIOX_KEY_112233',
+    xai: 'FAKE_E2E_XAI_KEY_445566',
+    gemini: 'FAKE_E2E_GEMINI_KEY_778899',
+    staleXai: 'FAKE_E2E_XAI_STALE_000111',
+  }
+  const ALL_CANARIES = Object.values(FAKE)
+
+  async function cleanupKeys(): Promise<number> {
+    const db = firestore()
+    let failures = 0
+    for (const col of ['items', 'history']) {
+      const snap = await db.collection(col).where('user', '==', KEYS_USER.uid).get()
+      for (const doc of snap.docs) {
+        try {
+          await doc.ref.delete()
+        } catch {
+          failures++
+        }
+      }
+    }
+    try {
+      await db.collection('users').doc(KEYS_USER.uid).delete()
+    } catch {
+      failures++
+    }
+    return failures
+  }
+
+  type ConsoleEntry = { type: string; text: string; args: Promise<unknown[]> }
+  const attachRecorders = (p: Page) => {
+    const consoleEntries: ConsoleEntry[] = []
+    const pageErrors: string[] = []
+    p.on('console', m => {
+      consoleEntries.push({
+        type: m.type(),
+        text: m.text(),
+        args: Promise.all(m.args().map(a => a.jsonValue().catch(() => '<unserializable>'))),
+      })
+    })
+    p.on('pageerror', e => void pageErrors.push(String(e)))
+    return { consoleEntries, pageErrors }
+  }
+
+  const enterCommand = async (p: Page, cmd: string) => {
+    await p.bringToFront()
+    await p.evaluate(async () => {
+      try {
+        await (window as any)._mindbox_return
+      } catch {}
+      await new Promise(r => setTimeout(r, 50))
+    })
+    const mb = mindbox(p)
+    if (await mb.isVisible()) await mb.click()
+    else await focusMindbox(p)
+    await expect(mb).toBeFocused()
+    await mb.fill(cmd)
+    await p.keyboard.press('Shift+Enter')
+  }
+
+  const readHiddenStoreDoc = async (storeName: string) => {
+    const { decryptWithSecret } = await import('../../src/crypto.js')
+    const snap = await firestore().collection('items').where('user', '==', KEYS_USER.uid).where('hidden', '==', true).get()
+    for (const doc of snap.docs) {
+      const data = doc.data()
+      if (typeof data.cipher != 'string') continue
+      try {
+        const plain = JSON.parse(await decryptWithSecret(data.cipher, KEYS_SECRET))
+        const wrapper = JSON.parse(plain.text)
+        if (wrapper.name == storeName) return { id: doc.id, data, wrapper }
+      } catch {}
+    }
+    return null
+  }
+
+  expect(await cleanupKeys(), 'pre-test cleanup for KEYS_USER').toBe(0)
+  const ctxA = await browser.newContext()
+  const ctxB = await browser.newContext()
+  let cleanupFailures = 0
+  try {
+    const pageA = await ctxA.newPage()
+    const pageB = await ctxB.newPage()
+    const recA = attachRecorders(pageA)
+    const recB = attachRecorders(pageB)
+
+    // Source device (context A): first sign-in, set fake credentials, install #keys from local checkout
+    expect(await interceptMindItems(pageA), 'mind.items local checkout required').toBe(true)
+    await loadUser(pageA, KEYS_USER)
+    await enterPhrase(pageA, /Choose a .*secret phrase/, KEYS_PHRASE, 'Continue')
+    await enterPhrase(pageA, /Confirm your new secret phrase/, KEYS_PHRASE, 'Confirm')
+    await waitForApp(pageA)
+    await expect
+      .poll(() =>
+        pageA.evaluate(
+          () =>
+            (window as any)._server_confirmed === true &&
+            (window as any)._server_current === true &&
+            (window as any).__hiddenAuthoritative === true
+        ),
+        { timeout: 30_000 }
+      )
+      .toBe(true)
+    await pageA.evaluate(keys => {
+      localStorage.setItem('mindpage_github_token', keys.github)
+      localStorage.setItem('mindpage_soniox_api_key', keys.soniox)
+      localStorage.setItem('mindpage_xai_api_key', keys.xai)
+      localStorage.setItem('mindpage_gemini_api_key', keys.gemini)
+    }, FAKE)
+    expect(await install(pageA, 'keys'), '/_install keys').toBeNull()
+    await expect.poll(() => savedId(pageA, '#keys'), { timeout: 30_000 }).toBeTruthy()
+    await expect
+      .poll(() => pageA.evaluate(() => window.__items.every(i => !i.saving)), { timeout: 30_000 })
+      .toBe(true)
+    const keysId = (await savedId(pageA, '#keys'))!
+    const storeName = `global_store_${keysId}`
+
+    // Destination device (separate context B): returning-device sign-in + phrase unlock, stale differing xAI key
+    await loadUser(pageB, KEYS_USER)
+    await enterPhrase(pageB, /Enter your secret phrase/, KEYS_PHRASE, 'Continue')
+    await waitForApp(pageB)
+    await expect.poll(() => savedId(pageB, '#keys'), { timeout: 30_000 }).toBe(keysId)
+    await expect
+      .poll(
+        () =>
+          pageB.evaluate(
+            () => (window as any)._server_confirmed === true && (window as any)._server_current === true
+          ),
+        { timeout: 30_000 }
+      )
+      .toBe(true)
+    await pageB.evaluate(staleXai => {
+      localStorage.removeItem('mindpage_github_token')
+      localStorage.removeItem('mindpage_soniox_api_key')
+      localStorage.removeItem('mindpage_gemini_api_key')
+      localStorage.setItem('mindpage_xai_api_key', staleXai)
+    }, FAKE.staleXai)
+
+    // (a) Pack on source device A through the real MindBox command
+    await enterCommand(pageA, '/keys pack')
+    const modalA = pageA.locator('.modal')
+    await expect(modalA).toBeVisible({ timeout: 30_000 })
+    const packModalText = await modalA.innerText()
+    expect(packModalText).toContain('Copied locally (4): GitHub token, Soniox, xAI, Gemini')
+    expect(packModalText).toContain('Not on this device: none')
+    expect(packModalText).toContain('Sync to the hidden store was requested')
+    for (const c of ALL_CANARIES) expect(packModalText).not.toContain(c)
+    await modalA.locator('.button.confirm', { hasText: 'OK' }).click()
+    await expect(modalA).toBeHidden({ timeout: 15_000 })
+    await expect(pageA.locator('#textarea-mindbox')).toHaveValue('', { timeout: 15_000 })
+
+    // (b) Server holds encrypted hidden document (text=null, attr=null, cipher present, no plaintext canary)
+    let packedDoc: Awaited<ReturnType<typeof readHiddenStoreDoc>> = null
+    await expect
+      .poll(async () => {
+        packedDoc = await readHiddenStoreDoc(storeName)
+        return typeof packedDoc?.wrapper?.item?._keys
+      }, { timeout: 30_000 })
+      .toBe('string')
+    expect(packedDoc!.data.text, 'encrypted server doc keeps text=null').toBeNull()
+    expect(packedDoc!.data.attr, 'encrypted server doc keeps attr=null').toBeNull()
+    expect(typeof packedDoc!.data.cipher == 'string' && packedDoc!.data.cipher.length > 0, 'cipher present').toBe(true)
+    const rawPackedJson = JSON.stringify(packedDoc!.data)
+    for (const c of ALL_CANARIES) expect(rawPackedJson, 'raw server doc contains no canary').not.toContain(c)
+    expect(JSON.parse(packedDoc!.wrapper.item._keys).keys).toEqual({
+      mindpage_github_token: FAKE.github,
+      mindpage_soniox_api_key: FAKE.soniox,
+      mindpage_xai_api_key: FAKE.xai,
+      mindpage_gemini_api_key: FAKE.gemini,
+    })
+
+    // (c) Pack arrives on separate browser context B; `/keys` reports this device's view
+    await expect
+      .poll(() => pageB.evaluate(() => typeof (window._item('#keys', true) as any)?._global_store?._keys), {
+        timeout: 30_000,
+      })
+      .toBe('string')
+    await enterCommand(pageB, '/keys')
+    const modalB = pageB.locator('.modal')
+    await expect(modalB).toBeVisible({ timeout: 30_000 })
+    const statusTextB = await modalB.innerText()
+    expect(statusTextB).toContain("This device's view — packed (4): GitHub token, Soniox, xAI, Gemini")
+    expect(statusTextB).toContain('Packed at:')
+    for (const c of ALL_CANARIES) expect(statusTextB).not.toContain(c)
+    await modalB.locator('.button.confirm', { hasText: 'OK' }).click()
+    await expect(modalB).toBeHidden({ timeout: 15_000 })
+
+    // (d) `/keys unpack` on B prompts ONLY for differing xAI key; Cancel keeps stale token and pack
+    await enterCommand(pageB, '/keys unpack')
+    await expect(modalB).toBeVisible({ timeout: 30_000 })
+    const confirmText1 = await modalB.innerText()
+    expect(confirmText1).toContain('Replace differing key on this device (1): xAI?')
+    expect(confirmText1).toContain('Packed at:')
+    expect(confirmText1).not.toContain('GitHub token')
+    expect(confirmText1).not.toContain('Soniox')
+    expect(confirmText1).not.toContain('Gemini')
+    for (const c of ALL_CANARIES) expect(confirmText1).not.toContain(c)
+    await modalB.locator('.button.cancel', { hasText: 'Cancel' }).click()
+    await expect(modalB).toBeHidden({ timeout: 15_000 })
+    await expect(pageB.locator('#textarea-mindbox')).toHaveValue('', { timeout: 15_000 })
+    expect(
+      await pageB.evaluate(() => ({
+        github: localStorage.getItem('mindpage_github_token'),
+        soniox: localStorage.getItem('mindpage_soniox_api_key'),
+        xai: localStorage.getItem('mindpage_xai_api_key'),
+        gemini: localStorage.getItem('mindpage_gemini_api_key'),
+      })),
+      'Cancel leaves destination localStorage untouched'
+    ).toEqual({ github: null, soniox: null, xai: FAKE.staleXai, gemini: null })
+    expect(typeof (await readHiddenStoreDoc(storeName))?.wrapper?.item?._keys, 'Cancel keeps server pack').toBe('string')
+
+    // Confirmed `/keys unpack` on B writes all 4 credentials and requests cleanup
+    await enterCommand(pageB, '/keys unpack')
+    await expect(modalB).toBeVisible({ timeout: 30_000 })
+    await modalB.locator('.button.confirm', { hasText: 'Replace' }).click()
+    await expect(modalB).toContainText('Wrote locally (4): GitHub token, Soniox, xAI, Gemini', { timeout: 30_000 })
+    const unpackResultText = await modalB.innerText()
+    expect(unpackResultText).toContain('Cleanup of the hidden store was requested')
+    for (const c of ALL_CANARIES) expect(unpackResultText).not.toContain(c)
+    await modalB.locator('.button.confirm', { hasText: 'OK' }).click()
+    await expect(modalB).toBeHidden({ timeout: 15_000 })
+    await expect(pageB.locator('#textarea-mindbox')).toHaveValue('', { timeout: 15_000 })
+    expect(
+      await pageB.evaluate(() => ({
+        github: localStorage.getItem('mindpage_github_token'),
+        soniox: localStorage.getItem('mindpage_soniox_api_key'),
+        xai: localStorage.getItem('mindpage_xai_api_key'),
+        gemini: localStorage.getItem('mindpage_gemini_api_key'),
+      })),
+      'confirmed unpack writes all 4 credentials into destination context localStorage'
+    ).toEqual({ github: FAKE.github, soniox: FAKE.soniox, xai: FAKE.xai, gemini: FAKE.gemini })
+
+    // (e) Cleanup reaches server (encrypted empty store) AND propagates back to source context A
+    await expect
+      .poll(async () => {
+        const doc = await readHiddenStoreDoc(storeName)
+        return doc ? [doc.data.text, doc.data.attr, typeof doc.data.cipher, '_keys' in (doc.wrapper.item ?? {})] : null
+      }, { timeout: 30_000 })
+      .toEqual([null, null, 'string', false])
+    await expect
+      .poll(() => pageA.evaluate(() => (window._item('#keys', true) as any)?._global_store?._keys ?? null), {
+        timeout: 30_000,
+      })
+      .toBeNull()
+    await enterCommand(pageA, '/keys')
+    await expect(modalA).toBeVisible({ timeout: 30_000 })
+    expect(await modalA.innerText()).toContain("This device's view: nothing is packed.")
+    await modalA.locator('.button.confirm', { hasText: 'OK' }).click()
+    await expect(modalA).toBeHidden({ timeout: 15_000 })
+    // Source credentials remain intact on device A
+    expect(
+      await pageA.evaluate(() => ({
+        github: localStorage.getItem('mindpage_github_token'),
+        soniox: localStorage.getItem('mindpage_soniox_api_key'),
+        xai: localStorage.getItem('mindpage_xai_api_key'),
+        gemini: localStorage.getItem('mindpage_gemini_api_key'),
+      })),
+      'source device credentials stay intact'
+    ).toEqual({ github: FAKE.github, soniox: FAKE.soniox, xai: FAKE.xai, gemini: FAKE.gemini })
+
+    // (f) Canary audit across both pages' DOM, Firestore items & history, and RAW console arguments
+    expect(recA.pageErrors, 'zero pageerrors on source device').toEqual([])
+    expect(recB.pageErrors, 'zero pageerrors on destination device').toEqual([])
+    for (const [label, p, rec] of [
+      ['source', pageA, recA],
+      ['destination', pageB, recB],
+    ] as const) {
+      const bodyText = await p.evaluate(() => document.body.innerText)
+      for (const c of ALL_CANARIES) expect(bodyText, `${label} DOM holds no canary`).not.toContain(c)
+      for (const entry of rec.consoleEntries) {
+        const rawArgs = JSON.stringify(await entry.args)
+        for (const c of ALL_CANARIES) {
+          expect(entry.text, `${label} console text holds no canary`).not.toContain(c)
+          expect(rawArgs, `${label} raw console args hold no canary`).not.toContain(c)
+        }
+      }
+    }
+    for (const col of ['items', 'history']) {
+      const snap = await firestore().collection(col).where('user', '==', KEYS_USER.uid).get()
+      for (const doc of snap.docs) {
+        const raw = JSON.stringify(doc.data())
+        for (const c of ALL_CANARIES) expect(raw, `Firestore ${col}/${doc.id} holds no canary`).not.toContain(c)
+      }
+    }
+  } finally {
+    await ctxA.close()
+    await ctxB.close()
+    cleanupFailures = await cleanupKeys()
+  }
+  expect(cleanupFailures, 'post-test cleanup for KEYS_USER').toBe(0)
 })

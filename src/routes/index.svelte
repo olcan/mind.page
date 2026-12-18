@@ -11597,7 +11597,7 @@
       const invalid = (hiddenItemsInvalid ?? []).find(
         e => e.reason == 'orphaned' && e.wrapper.id === entry.id && e.wrapper.name === entry.name
       )
-      if (invalid) console.warn(STARTUP_HIDDEN_WARNINGS.orphaned, invalid.wrapper.name, invalid.wrapper.id, invalid.wrapper)
+      if (invalid) console.warn(STARTUP_HIDDEN_WARNINGS.orphaned, invalid.wrapper.name, invalid.wrapper.id)
     }
     try {
       let candidates: GcTarget[]
@@ -11859,7 +11859,7 @@
       { anonymous, checkOrphans: !fixed, existingIds: existing_ids }
     )) {
       const owed = entry.reason == 'orphaned' && owedStoreCleanups.some(e => e.id === entry.wrapper.id && e.name === entry.wrapper.name)
-      if (!owed) console.warn(STARTUP_HIDDEN_WARNINGS[entry.reason], entry.wrapper.name, entry.wrapper.id, entry.wrapper)
+      if (!owed) console.warn(STARTUP_HIDDEN_WARNINGS[entry.reason], entry.wrapper.name, entry.wrapper.id)
       hiddenItemsInvalid.push(entry) // { wrapper, reason } — deletion is gated on authority below
     }
     items = items.filter(item => !item.hidden)
