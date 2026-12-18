@@ -759,36 +759,12 @@ test('an autodep parent absent from every text tag is installed and joins the ru
     const button = page.getByText(label, { exact: true })
     if (await button.isVisible().catch(() => false)) await button.click({ timeout: 2000 }).catch(() => {})
   }
-  let clicking = true
-  const clicks = (async () => {
-    while (clicking) {
-      for (const label of ['Continue', 'OK', 'Skip']) await visibleClick(label)
-      await page.waitForTimeout(50)
-    }
-  })()
   // Lead A browser check: empty the device's localStorage slot and keep the fake token ONLY in
   // #updater's synced store — update_item and its MindBox.create dependency /_install commands
   // must authenticate in memory via install_token while localStorage stays empty before, during,
   // and after, and the token never reaches history, editorText, logs, console, or request URLs
-  const slotBefore = await page.evaluate(tok => {
-    const updater = window._item('#updater') as any
-    updater._global_store.token = tok
-    localStorage.removeItem('mindpage_github_token')
-    const w = window as any
-    w.__e2e_ls_token_writes = []
-    w.__e2e_orig_set_item = Storage.prototype.setItem
-    Storage.prototype.setItem = function (k: string, v: string) {
-      if (this === localStorage && k === 'mindpage_github_token') w.__e2e_ls_token_writes.push(v)
-      return w.__e2e_orig_set_item.call(this, k, v)
-    }
-    return localStorage.getItem('mindpage_github_token')
-  }, FAKE_GITHUB_TOKEN)
-  expect(slotBefore, 'device slot empty before updater dependency install').toBeNull()
-  autodepAuths.length = 0
-  autodepUrls.length = 0
   const updaterConsole: string[] = []
   const onUpdaterConsole = (m: { text(): string }) => updaterConsole.push(m.text())
-  page.on('console', onUpdaterConsole)
   let updated: unknown
   let updaterTrace: {
     history: string[]
@@ -798,7 +774,33 @@ test('an autodep parent absent from every text tag is installed and joins the ru
     storedToken: string | null
   }
   try {
+    const slotBefore = await page.evaluate(tok => {
+      const updater = window._item('#updater') as any
+      updater._global_store.token = tok
+      localStorage.removeItem('mindpage_github_token')
+      const w = window as any
+      w.__e2e_ls_token_writes = []
+      w.__e2e_orig_set_item = Storage.prototype.setItem
+      Storage.prototype.setItem = function (k: string, v: string) {
+        if (this === localStorage && k === 'mindpage_github_token') w.__e2e_ls_token_writes.push(v)
+        return w.__e2e_orig_set_item.call(this, k, v)
+      }
+      return localStorage.getItem('mindpage_github_token')
+    }, FAKE_GITHUB_TOKEN)
+    expect(slotBefore, 'device slot empty before updater dependency install').toBeNull()
+    autodepAuths.length = 0
+    autodepUrls.length = 0
+    let clicking = false
+    let clicks: Promise<void> = Promise.resolve()
     try {
+      page.on('console', onUpdaterConsole)
+      clicking = true
+      clicks = (async () => {
+        while (clicking) {
+          for (const label of ['Continue', 'OK', 'Skip']) await visibleClick(label)
+          await page.waitForTimeout(50)
+        }
+      })()
       updated = await page.evaluate(async () => {
         const timeout = new Promise((_, reject) =>
           setTimeout(() => reject(new Error('update_item timed out in 90s')), 90_000)
