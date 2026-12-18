@@ -2603,6 +2603,10 @@
       itemsdiv.style.zoom = nextZoom
       appliedZoom = parseFloat(getComputedStyle(itemsdiv).zoom) || 1
       itemsdiv.style.setProperty('--zoom-factor', String(appliedZoom)) // (the `t` icon's inset, below, is divided by it)
+      // the first column's floor (in the styles) is for a window that has had a zoom, and stays for
+      // it: a short page must still reach the header in the moment the zoom is cleared. A window
+      // that never had one keeps its geometry as it was
+      if (appliedZoom != 1) itemsdiv.classList.add('zoomed')
       lastZoomElem = itemsdiv
       lastAppliedZoom = nextZoom
       if (wasAtTop && headerdiv && itemsdiv.style.zoom != prevZoom) scrollTo(scrollTopOf(headerdiv))
@@ -15981,12 +15985,14 @@
     /* also helps avoid scroll bar on desktop (which conditional left/right margins would not)*/
     margin-right: 8px;
   }
-  /* a short page must still bring the header to the window's top: the first column, which holds
-     the padding above the header, is at least one view tall ON SCREEN whatever the zoom
-     (`--zoom-factor`, set with the zoom); with the matching bottom padding of the items that
+  /* under a zoom a short page must still bring the header to the window's top: the first column,
+     which holds the padding above the header, is at least one view tall ON SCREEN whatever the
+     zoom (`--zoom-factor`, set with the zoom); with the matching bottom padding of the items that
      leaves a full view below the header's place. `--view-height` is the height in pixels that
-     the route measures where it replaces `vh` (updateVerticalPadding: everywhere but iOS) */
-  .column:first-child {
+     the route measures where it replaces `vh` (updateVerticalPadding: everywhere but iOS).
+     Only in a window that has had a zoom (`zoomed`, set with the first one and kept): without
+     one, a page too short to reach its header stays as it was */
+  .items:global(.zoomed) .column:first-child {
     min-height: calc(var(--view-height, 100vh) / var(--zoom-factor, 1));
   }
   /* column padding allows scrolling top items to ~anywhere on screen */
