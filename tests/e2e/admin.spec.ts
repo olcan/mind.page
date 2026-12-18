@@ -667,8 +667,10 @@ test('an autodep parent absent from every text tag is installed and joins the ru
     return route.fulfill({ status: 200, contentType: 'text/plain', body: files[file] })
   })
   const autodepAuths: (string | null)[] = []
+  const autodepUrls: string[] = []
   await page.route('https://api.github.com/repos/olcan/autodep.test/**', route => {
     autodepAuths.push(route.request().headers()['authorization'] ?? null)
+    autodepUrls.push(route.request().url())
     const url = new URL(route.request().url())
     const path = url.pathname.replace('/repos/olcan/autodep.test/', '')
     const json = (status: number, body: unknown) =>
@@ -764,29 +766,84 @@ test('an autodep parent absent from every text tag is installed and joins the ru
       await page.waitForTimeout(50)
     }
   })()
+  // Lead A browser check: empty the device's localStorage slot and keep the fake token ONLY in
+  // #updater's synced store — update_item and its MindBox.create dependency /_install commands
+  // must authenticate in memory via install_token while localStorage stays empty before, during,
+  // and after, and the token never reaches history, editorText, logs, console, or request URLs
+  const slotBefore = await page.evaluate(tok => {
+    const updater = window._item('#updater') as any
+    updater._global_store.token = tok
+    localStorage.removeItem('mindpage_github_token')
+    const w = window as any
+    w.__e2e_ls_token_writes = []
+    w.__e2e_orig_set_item = Storage.prototype.setItem
+    Storage.prototype.setItem = function (k: string, v: string) {
+      if (this === localStorage && k === 'mindpage_github_token') w.__e2e_ls_token_writes.push(v)
+      return w.__e2e_orig_set_item.call(this, k, v)
+    }
+    return localStorage.getItem('mindpage_github_token')
+  }, FAKE_GITHUB_TOKEN)
+  expect(slotBefore, 'device slot empty before updater dependency install').toBeNull()
   autodepAuths.length = 0
+  autodepUrls.length = 0
   const updaterConsole: string[] = []
   const onUpdaterConsole = (m: { text(): string }) => updaterConsole.push(m.text())
   page.on('console', onUpdaterConsole)
   let updated: unknown
+  let updaterTrace: {
+    history: string[]
+    log: string[]
+    editorValue: string
+    slotAfter: string | null
+    slotWrites: string[]
+    storedToken: string | null
+  }
   try {
-    updated = await page.evaluate(async () => {
-      const timeout = new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('update_item timed out in 90s')), 90_000)
+    try {
+      updated = await page.evaluate(async () => {
+        const timeout = new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('update_item timed out in 90s')), 90_000)
+        )
+        const run = (async () => {
+          const update_item = await (window._item('#updater') as any).eval('update_item', {
+            async: true,
+            async_simple: true,
+          })
+          return update_item(window._item('#e2e_autodep/b/c/d'), { 'e2e_autodep/b/c/d.md': 'e2e-autodep-2' })
+        })()
+        return Promise.race([run, timeout])
+      })
+    } finally {
+      page.off('console', onUpdaterConsole)
+      clicking = false
+      await clicks
+    }
+    updaterTrace = await page.evaluate(() => {
+      const updater = window._item('#updater') as any
+      const history: string[] = [...((window as any)._mindbox_history ?? [])]
+      const log: string[] = (updater?.get_log?.({ since: 1, level: 'debug', source: 'any?' }) ?? []).map(
+        (line: unknown) => String(line)
       )
-      const run = (async () => {
-        const update_item = await (window._item('#updater') as any).eval('update_item', {
-          async: true,
-          async_simple: true,
-        })
-        return update_item(window._item('#e2e_autodep/b/c/d'), { 'e2e_autodep/b/c/d.md': 'e2e-autodep-2' })
-      })()
-      return Promise.race([run, timeout])
+      const editorValue = (document.querySelector('#mindbox textarea') as HTMLTextAreaElement | null)?.value ?? ''
+      return {
+        history,
+        log,
+        editorValue,
+        slotAfter: localStorage.getItem('mindpage_github_token'),
+        slotWrites: [...((window as any).__e2e_ls_token_writes ?? [])],
+        storedToken: updater?._global_store?.token ?? null,
+      }
     })
   } finally {
-    page.off('console', onUpdaterConsole)
-    clicking = false
-    await clicks
+    await page.evaluate(tok => {
+      const w = window as any
+      if (w.__e2e_orig_set_item) {
+        Storage.prototype.setItem = w.__e2e_orig_set_item
+        delete w.__e2e_orig_set_item
+      }
+      delete w.__e2e_ls_token_writes
+      localStorage.setItem('mindpage_github_token', tok)
+    }, FAKE_GITHUB_TOKEN)
   }
   expect(updated, 'update_item completed').toBe(true)
   // the healed closure: the text dependency reinstalled by pass 1, the autodep parent by the
@@ -800,16 +857,8 @@ test('an autodep parent absent from every text tag is installed and joins the ru
     ),
     'parent back in runtime dependencies'
   ).toBe(true)
-  // updater dependency /_install commands carry NO token into MindBox history, item logs, or
-  // console lines, while still authenticating from localStorage and publishing the accepted token
-  const updaterTrace = await page.evaluate(() => {
-    const updater = window._item('#updater') as any
-    const history: string[] = [...((window as any)._mindbox_history ?? [])]
-    const log: string[] = (updater?.get_log?.({ since: 1, level: 'debug', source: 'any?' }) ?? []).map(
-      (line: unknown) => String(line)
-    )
-    return { history, log, storedToken: updater?._global_store?.token ?? null }
-  })
+  expect(updaterTrace.slotWrites, 'localStorage.mindpage_github_token never written during install').toEqual([])
+  expect(updaterTrace.slotAfter, 'device slot still empty after updater dependency install').toBeNull()
   expect(updaterTrace.history, 'updater text-dep /_install entered history without token').toContain(
     '/_install e2e_autodep autodep.test master olcan <- #e2e_autodep/b/c/d'
   )
@@ -820,6 +869,7 @@ test('an autodep parent absent from every text tag is installed and joins the ru
     updaterTrace.history.filter(line => line.includes(FAKE_GITHUB_TOKEN)),
     'MindBox history holds no GitHub token'
   ).toEqual([])
+  expect(updaterTrace.editorValue, 'MindBox editor holds no GitHub token').not.toContain(FAKE_GITHUB_TOKEN)
   expect(updaterTrace.log.length, 'app log buffer recorded updater activity').toBeGreaterThan(0)
   expect(
     updaterTrace.log.filter(line => line.includes(FAKE_GITHUB_TOKEN)),
@@ -829,12 +879,16 @@ test('an autodep parent absent from every text tag is installed and joins the ru
     updaterConsole.filter(line => line.includes(FAKE_GITHUB_TOKEN)),
     'console lines during updater dependency install hold no GitHub token'
   ).toEqual([])
+  expect(
+    autodepUrls.filter(url => url.includes(FAKE_GITHUB_TOKEN)),
+    'request URLs hold no GitHub token'
+  ).toEqual([])
   expect(autodepAuths.length, 'updater + dependency installs made authenticated GitHub calls').toBeGreaterThan(0)
   expect(
     autodepAuths.every(h => h == `token ${FAKE_GITHUB_TOKEN}`),
-    `every autodep.test call authenticated with browser token: ${JSON.stringify(autodepAuths)}`
+    `every autodep.test call authenticated in memory with token: ${JSON.stringify(autodepAuths)}`
   ).toBe(true)
-  expect(updaterTrace.storedToken, '#updater published accepted token after GitHub succeeded').toBe(FAKE_GITHUB_TOKEN)
+  expect(updaterTrace.storedToken, '#updater synced store keeps accepted token').toBe(FAKE_GITHUB_TOKEN)
 
   // THE PUSHABLE-CANCEL PHASE (review 143 §3.4): update_item must be able to CANCEL without
   // leaving metadata over old text -- the exact production stuck-item class (sha/token/embeds

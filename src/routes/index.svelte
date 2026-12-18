@@ -256,6 +256,7 @@
       mindbox_text = undefined,
       emulate_button = false,
       return_alerts = false,
+      install_token = null,
     } = {},
     attr = null
   ) {
@@ -286,7 +287,10 @@
       edit == true, // edit? (true/false only, null requires keyboard event)
       attr, // used internally for installed and shared items
       !command, // ignore command unless command truthy
-      return_alerts // return alert messages? (instead of display in alert dialog)
+      return_alerts, // return alert messages? (instead of display in alert dialog)
+      true,
+      null,
+      install_token // in-memory GitHub token for /_install and /_update (never in command text)
     )
 
     // restore (or set) mindbox text; if item creation was refused immediately (undefined/alert string),
@@ -7190,7 +7194,8 @@
     // leave the box's text and focus alone for empty/string returns (handleCommandReturn; not carried
     // into nested commands returned via { text, command: true }), so a draft in the box stays
     mindbox = true,
-    quoted: string | null = null
+    quoted: string | null = null,
+    installToken: string | null = null
   ) {
     if (mindbox) editorText = text // in case invoked without setting editorText
     const clearMindbox = () => {
@@ -7885,8 +7890,10 @@
               if (!branch) branch = 'master'
               if (!owner) owner = DEFAULT_INSTALL_OWNER
               // NOT read on the isolated shared origin: a github token stored there by one
-              // owner's page would be readable by the next owner's code (see itemStore)
-              if (!token && !isSharedOrigin(hostname)) token = localStorage.getItem('mindpage_github_token')
+              // owner's page would be readable by the next owner's code (see itemStore); an
+              // in-memory installToken from item code or recursive installs is ignored there too
+              if (!token && !isSharedOrigin(hostname))
+                token = installToken || localStorage.getItem('mindpage_github_token')
               if (!token) token = null // no token, use unauthenticated client
               if (!path) return alert(`usage: ${cmd} path [repo branch owner token]`)
               // drop optional leading slash in paths for consistency
@@ -8065,8 +8072,8 @@
                     const installDep = async dep => {
                       if (_exists(dep)) return // already installed
                       const dep_path = dep.slice(1) // path assumed same as tag
-                      if (dep_path.startsWith('/'))
-                        // should not happen w/ resolved tags
+                      if (!dep_path || dep_path.startsWith('/'))
+                        // guard empty dep_path (e.g. #_ or #// resolving to '#') and leading '/'
                         throw new Error('invalid dependency path: ' + dep_path)
                       // skip circular dependencies
                       if (dependents.includes(dep)) {
@@ -8074,11 +8081,24 @@
                         return
                       }
                       console.debug(`installing dependency ${dep} for ${label} ...`)
-                      const command = `/_install ${dep_path} ${repo} ${branch} ${owner} ${token || ''} <- ${[
+                      const command = `/_install ${dep_path} ${repo} ${branch} ${owner} <- ${[
                         label,
                         ...dependents,
                       ].join(' <- ')}`
-                      const dep_item = await onEditorDone(command, null, false, false, true, null, null, false, true, mindbox)
+                      const dep_item = await onEditorDone(
+                        command,
+                        null,
+                        false,
+                        false,
+                        true,
+                        null,
+                        null,
+                        false,
+                        true,
+                        mindbox,
+                        null,
+                        token
+                      )
                       if (!dep_item || typeof dep_item == 'string') {
                         throw new Error(
                           `${cmd}: failed to install dependency ${dep} for ${label}` +
