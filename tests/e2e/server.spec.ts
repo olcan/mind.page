@@ -334,8 +334,13 @@ test.describe('pwa scopes', () => {
     expect(await readHead(), 'reloaded page stays under /t/ with mark and head tags').toEqual(expected)
   })
 
-  test('under /t/ alone the page is as tall as the screen (100vh); / keeps its 100% height', async ({ page, browser }) => {
-    // a short inline height on <html> tells the two rules apart in any browser: a body of 100%
+  test('under /t/ alone: the page is as tall as the screen (100vh), the header rests below the status bar, no iOS top edge', async ({
+    browser,
+  }) => {
+    // an iPhone as the app tells one (navigator.platform), with a top inset of 82 px as under its status bar
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+    await context.addInitScript(() => Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' }))
+    // a short inline height on <html> tells the two height rules apart in any browser: a body of 100%
     // follows it, a body of 100vh keeps the window's height; <html>'s own rule is read from the sheets
     const read = () => {
       const rules = Array.from(document.styleSheets).flatMap(sheet => {
@@ -355,27 +360,48 @@ test.describe('pwa scopes', () => {
       document.documentElement.style.setProperty('height', '400px', 'important')
       const body = document.body.offsetHeight
       document.documentElement.style.removeProperty('height')
-      return { mark: document.documentElement.hasAttribute('data-translucent'), htmlRule, body, inner: window.innerHeight }
+      const header = document.querySelector('.header') as HTMLElement
+      const box = document.querySelector('.header-container') as HTMLElement
+      return {
+        mark: document.documentElement.hasAttribute('data-translucent'),
+        htmlRule,
+        body,
+        inner: window.innerHeight,
+        pad: getComputedStyle(header).paddingTop,
+        padColor: getComputedStyle(header).backgroundColor,
+        boxTop: Math.round(box.getBoundingClientRect().top),
+        topEdges: document.querySelectorAll('.top-edge').length,
+      }
     }
-    await page.goto('/')
-    await page.getByText('Stay Anonymous', { exact: true }).click({ timeout: 60_000 })
-    await waitForApp(page)
-    const plain = await page.evaluate(read)
-    expect(plain.inner, 'the window is taller than the probe height').toBeGreaterThan(400)
-    expect(plain, '/ has no mark and its body follows <html>').toMatchObject({ mark: false, body: 400 })
-
-    const context = await browser.newContext()
+    const open = async (path: string) => {
+      const page = await context.newPage()
+      await page.goto(path)
+      await page.getByText('Stay Anonymous', { exact: true }).click({ timeout: 60_000 })
+      await waitForApp(page)
+      const cdp = await context.newCDPSession(page)
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 82 } })
+      return page.evaluate(read)
+    }
     try {
-      const marked = await context.newPage()
-      await marked.goto('/t/')
-      await marked.getByText('Stay Anonymous', { exact: true }).click({ timeout: 60_000 })
-      await waitForApp(marked)
-      const tall = await marked.evaluate(read)
-      expect(tall, '/t/ has the mark, the rule on <html>, and a body of 100vh').toEqual({
+      const plain = await open('/')
+      expect(plain.inner, 'the window is taller than the probe height').toBeGreaterThan(400)
+      expect(plain, '/ has no mark: its body follows <html>, its header has no padding, the top edge is drawn').toMatchObject({
+        mark: false,
+        body: 400,
+        pad: '0px',
+        boxTop: 0,
+        topEdges: 1,
+      })
+      const tall = await open('/t/')
+      expect(tall, '/t/: the mark, a page of 100vh, a transparent padding of the inset over the box, no top edge').toEqual({
         mark: true,
         htmlRule: true,
         body: tall.inner,
         inner: tall.inner,
+        pad: '82px',
+        padColor: 'rgba(0, 0, 0, 0)',
+        boxTop: 82,
+        topEdges: 0,
       })
     } finally {
       await context.close()

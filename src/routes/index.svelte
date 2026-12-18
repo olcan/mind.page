@@ -9073,6 +9073,8 @@
 
   const android = isAndroid()
   const ios = isIOS()
+  // a `t` start address: the server marked <html> (hooks.server.js); the page draws under an iPhone's status bar
+  const translucent = isClient && document.documentElement.hasAttribute('data-translucent')
 
   function deleteItem(index, confirm_delete = null, confirm_msg = null): boolean {
     if (fixed) {
@@ -14914,7 +14916,7 @@
   const TOP_EDGE_HEIGHT = 12 // matches .top-edge height in px
   let topEdgeHeaderCovered = true
   function observeHeaderTopEdge(node: HTMLElement) {
-    if (!ios || typeof IntersectionObserver == 'undefined') return
+    if (!ios || translucent || typeof IntersectionObserver == 'undefined') return
     const observer = new IntersectionObserver(
       entries => {
         const entry = entries[entries.length - 1]
@@ -14936,7 +14938,7 @@
 </script>
 
 {#if user && processed}
-  {#if ios}
+  {#if ios && !translucent}
     <!-- the top edge on iOS: a strip under the header in the header's color while covered, then the page's background (see .top-edge in the styles) -->
     <div class="top-edge" class:scrolled={!topEdgeHeaderCovered} class:focused aria-hidden="true"></div>
   {/if}
@@ -15484,7 +15486,7 @@
   }
   /* a `t` start address (/t/, /0t/../9t/; the server marks its <html>) draws under an iPhone's
      status bar: there a page of 100% stops short of the screen by the bar's height, one of 100vh
-     does not */
+     does not (the header's own padding for the bar is at .header, below) */
   :global(html[data-translucent]),
   :global(html[data-translucent] body) {
     height: 100vh !important;
@@ -15634,6 +15636,13 @@
   .header {
     max-width: 100%;
     position: relative; /* for .history to attach to top */
+  }
+  /* under a `t` start address the phone keeps taps on its status bar's strip for itself (the owner,
+     2026-12-17: "unable to click app under top bar"): a transparent padding of the bar's height rests
+     the header's content just below the bar, while the header's top stays the scroll's target and
+     scrolled notes pass under the bar (the iOS top-edge strip is left out there: see the markup) */
+  :global(html[data-translucent]) .header {
+    padding-top: env(safe-area-inset-top, 0px);
   }
   .header-container {
     display: flex;
