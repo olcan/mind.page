@@ -4701,6 +4701,9 @@ test.describe('wide touch single-row bar', () => {
         if (!(await setupPage.evaluate(t => !!window._item(`#${t}`, true), item))) {
           expect(await install(setupPage, item), `/_install ${item}`).toBeNull()
           await waitWritesSettled(setupPage, `#${item}`)
+          const saved = await setupPage.evaluate(t => window._item(`#${t}`, true)?.saved_id ?? null, item)
+          expect(saved, `#${item} installed by row 8 has a saved_id`).toBeTruthy()
+          if (!createdIds.includes(saved!)) createdIds.push(saved!)
           extraInstalled.push(item)
         }
       }
@@ -4858,10 +4861,21 @@ test.describe('wide touch single-row bar', () => {
           let checked = 0
           let foldedSupported = false
           try {
+            const assertReset = (label: string) => {
+              const keysEl = document.querySelector('[data-key-buttons="keyboard"]') as HTMLElement
+              const pillEl = document.querySelector('[data-key-buttons="pill"]') as HTMLElement
+              const sparkleEl = document.querySelector('.vault-sparkle') as HTMLElement
+              const launcherEl = document.querySelector('.talker-launcher') as HTMLElement
+              if (!keysEl.hidden || pillEl.hidden || sparkleEl.hidden || !launcherEl.hidden) {
+                violations.push(
+                  `${label}: reset state wrong (keys=${keysEl.hidden} pill=${pillEl.hidden} sparkle=${sparkleEl.hidden} launcher=${launcherEl.hidden})`
+                )
+              }
+            }
             for (const c of cases) {
               ;(document.activeElement as HTMLElement | null)?.blur?.()
               resetVp()
-              await wait(170)
+              assertReset(`before ${c.target}/${c.mode}/${c.order}`)
 
               let wasFolded = false
               if (c.folded) {
@@ -4956,7 +4970,7 @@ test.describe('wide touch single-row bar', () => {
               if (wasFolded) {
                 ;(document.activeElement as HTMLElement | null)?.blur?.()
                 resetVp()
-                await wait(170)
+                assertReset(`after ${tag}`)
                 const t = (window as any)._talker
                 if (!t.folded) violations.push(`${tag}: folded flag lost after keyboard closed`)
                 if (t.state.open) {
@@ -4996,9 +5010,6 @@ test.describe('wide touch single-row bar', () => {
           .catch(() => {})
         await expect.poll(() => setupPage.evaluate(() => window.__items.every(i => !i.saving)), { timeout: 30_000 }).toBe(true).catch(() => {})
       }
-      await closePanelIfOpen().catch(() => {})
-      await clearBox().catch(() => {})
-      await resizeCheck(910, 420).catch(() => {})
     }
   })
 })
