@@ -15646,7 +15646,7 @@
   }
   /* subtle veil over the unclickable iOS status-bar strip on an active `t` icon: fixed above
      scrolled items, item menus/badges (z-index 1..3), and the header/console (z-index 10), below
-     modals (Modal.svelte, z-index 100) and app overlays (z-index 88..1100); zero height wherever
+     modals (Modal.svelte, z-index 100) and app overlays (z-index 87..1100); zero height wherever
      the top safe-area inset is zero, and never catches pointers */
   .top-veil {
     position: fixed;
