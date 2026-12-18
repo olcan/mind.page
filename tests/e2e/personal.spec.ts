@@ -1688,6 +1688,8 @@ test('first sign-in commits the kdf profile before sending the plain user-info w
   page.on('request', onRequest)
   page.on('response', onResponse)
   try {
+    // isolate WebChannel POSTs from Chromium's keep-alive pool (see withSwNotifyActionEnv in tasks.spec.ts)
+    await isolateEmulatorWebChannelPosts(page)
     await loadUser(page, FRESH_USER)
     await expect
       .poll(() => events.some(e => e.kind == 'commit-res' && e.status == 200), {

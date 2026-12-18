@@ -4,6 +4,7 @@ import { resolve } from 'path'
 import { OFFLINE_BROWSER_ARGS } from '../../src/e2e_lanes.js'
 import { encodeInert } from '../../src/inert.js'
 import { asUser, focusMindbox, mindbox, restoreDone, userSet } from './editor_helpers.js'
+import { isolateEmulatorWebChannelPosts } from './emulator_webchannel.js'
 import { customToken, firestore, install, interceptMindItems, laneProjectId, loadAnonymous, secretFor, signIn, waitForApp, type TestUser } from './helpers.js'
 import { isEmulatorChannel400, isEmulatorWriteTerminate400 } from './lifecycle_helpers.js'
 
@@ -4605,6 +4606,8 @@ test('worker notification "Talk about this" relays action without focusing while
     })
     page.on('pageerror', err => void errors.push(`pageerror: ${err.message}`))
 
+    // isolate WebChannel POSTs from Chromium's keep-alive pool (see withSwNotifyActionEnv)
+    await isolateEmulatorWebChannelPosts(page, emulatorHost)
     expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
     await page.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
     await signIn(page, NOTIFY_TALK_USER)
@@ -5067,6 +5070,10 @@ async function withSwNotifyActionEnv(
     })
     page.on('pageerror', err => void errors.push(`pageerror: ${err.message}`))
 
+    // keep WebChannel POSTs off Chromium's 127.0.0.1:8080 keep-alive pool so a closing
+    // WebChannelForwardingHandler socket cannot cause Chromium to silently resend
+    // provisionKdfProfile's documents:commit (409 ALREADY_EXISTS) during first sign-in
+    await isolateEmulatorWebChannelPosts(page, emulatorHost)
     expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
     await page.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
     await signIn(page, user)
@@ -17718,6 +17725,8 @@ test('last-change inline diff: marks changed stretch in one-against-one bullet a
   page.on('pageerror', err => void errors.push(`pageerror: ${err.message}`))
 
   try {
+    // isolate WebChannel POSTs from Chromium's keep-alive pool (see withSwNotifyActionEnv)
+    await isolateEmulatorWebChannelPosts(page)
     await signIn(page, LAST_CHANGE_INLINE_USER)
     await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
     await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
