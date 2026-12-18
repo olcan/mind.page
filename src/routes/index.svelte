@@ -10269,8 +10269,36 @@
   let historyUpdatePending = false
   let historyUpdateView: ViewEntry | null = null // the view the pending write was armed in (viewEntry)
   let historyUpdateTimer = null
+  // on an active `t` icon the status bar's strip belongs to the column padding above the header (see
+  // the styles), and the bar's lower edge cuts the editor's buttons wherever they are, as the screen's
+  // edge cuts them elsewhere (the owner, 2026-12-18: "that reshaping should happen as the button
+  // slides under the frost"); what is cut takes no taps
+  function cutHeaderButtons() {
+    const row = headerdiv?.querySelector('.editor .buttons') as HTMLElement
+    const veil = document.querySelector('.top-veil') as HTMLElement
+    if (!row || !veil) return
+    const cut = Math.max(0, Math.min(row.offsetHeight, veil.offsetHeight - row.getBoundingClientRect().top))
+    row.style.clipPath = cut > 0 ? `inset(${cut}px 0 0 0)` : ''
+  }
+
+  // a tap that REACHES that strip is told once per page: the phone keeps those taps for itself today,
+  // and the owner wants to see the day it stops (2026-12-18: "so i can tell if this is fixed in
+  // future"). the tap itself goes on to what lies under the strip. told at the tap's click, its
+  // last event: an alert opened at the pointer's press is closed again by that same tap's click
+  let topStripTapTold = false
+  function onTopStripClick(e: MouseEvent) {
+    if (!translucent || topStripTapTold) return
+    const veil = document.querySelector('.top-veil') as HTMLElement
+    if (!veil || e.clientY >= veil.offsetHeight) return
+    topStripTapTold = true
+    _modal_alert(
+      `a tap reached the status bar's strip, ${Math.round(e.clientY)} px from the top: this device delivers taps there now`
+    )
+  }
+
   function onScroll() {
     if (!headerdiv) return
+    if (translucent) cutHeaderButtons() // (read before the paddings below are written; they keep the buttons' height)
     // adjust header button text based on scroll position if visible
     const y = document.body.scrollTop - headerdiv.offsetTop
     if (y < 24) {
@@ -12590,6 +12618,7 @@
 
       document.body.addEventListener('scroll', onScroll)
       visualViewport.addEventListener('resize', onResize)
+      if (translucent) cutHeaderButtons() // a page already at rest gets no scroll event
 
       let firstSnapshot = true
       function initFirebaseRealtime() {
@@ -15237,6 +15266,7 @@
   on:keydown|capture={endStopNote}
   on:keydown|capture={onKeyDownCapture}
   on:pointerdown|capture={endStopNote}
+  on:click|capture={onTopStripClick}
   on:keyup|capture={onKeyUpCapture}
   on:keydown={onKeyDown}
   on:keyup={onKeyUp}
@@ -15303,6 +15333,10 @@
     .super-container > .time,
     .super-container > .item-meta {
       display: none !important;
+    }
+    /* (no column padding here to reach behind an active `t` icon's header: it keeps its taps) */
+    html[data-translucent='active'] .header {
+      pointer-events: auto !important;
     }
     .header .header-container {
       justify-content: center;
@@ -15688,13 +15722,39 @@
     max-width: 100%;
     position: relative; /* for .history to attach to top */
   }
-  /* on an active `t` Home Screen icon the phone keeps taps on its status bar's strip for itself
-     (the owner, 2026-12-17: "unable to click app under top bar"): a transparent padding of the
-     bar's height rests the header's content just below the bar, while the header's top stays the
-     scroll's target and scrolled notes pass under the bar (the iOS top-edge strip is left out
-     there and replaced by .top-veil: see the markup) */
+  /* on an active `t` Home Screen icon the header's content rests just below the status bar (the
+     owner, 2026-12-17: "unable to click app under top bar"): a transparent padding of the bar's
+     height, while the header's top stays the scroll's target and scrolled notes pass under the bar
+     (the iOS top-edge strip is left out there and replaced by .top-veil: see the markup). the
+     bar's strip above the content belongs to the COLUMN PADDING above the header, as wherever
+     the page is pulled down (the owner, 2026-12-18, of an empty strip that focused the box at a
+     tap: "the padding above the mindbox should extend instead"; "it doesn't take taps as the
+     padding div does and i don't know if it will show history as it does"): the padding reaches
+     down behind the header's own padding by the bar's height, in its own color, the header lets
+     taps on its own area through to it, and the history hangs from the frame's top again. the
+     header's place does not change with the bar's height. the editor's buttons are cut at the
+     bar's lower edge by cutHeaderButtons */
   :global(html[data-translucent='active']) .header {
     padding-top: env(safe-area-inset-top, 0px);
+    pointer-events: none;
+  }
+  :global(html[data-translucent='active']) .header > :global(*) {
+    pointer-events: auto;
+  }
+  :global(html[data-translucent='active']) .header .history {
+    top: env(safe-area-inset-top, 0px);
+  }
+  :global(html[data-translucent='active']) .column:first-child .column-padding {
+    position: relative;
+  }
+  :global(html[data-translucent='active']) .column:first-child .column-padding::after {
+    content: '';
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    height: env(safe-area-inset-top, 0px);
+    background: inherit;
   }
   .header-container {
     display: flex;

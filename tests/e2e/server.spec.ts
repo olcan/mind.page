@@ -349,7 +349,7 @@ test.describe('pwa scopes', () => {
     expect(await readHead(), 'reloaded tab stays under /t/ with bare mark and head tags').toEqual(expected)
   })
 
-  test('/t/ rules (100vh heights, safe-area padding, veil, no top edge) act only in the installed app, track inset, and never activate on /', async ({
+  test('/t/ rules (100vh heights, safe-area padding, the padding behind the strip with its taps, the buttons cut at the bar, veil, no top edge) act only in the installed app, track inset, and never activate on /', async ({
     browser,
   }) => {
     // two height probes by live cascade (no stylesheet walk):
@@ -374,6 +374,7 @@ test.describe('pwa scopes', () => {
       const veilStyle = veil ? getComputedStyle(veil) : null
       const veilRect = veil ? veil.getBoundingClientRect() : null
       const hitAtBar = document.elementFromPoint(Math.floor(window.innerWidth / 2), 20)
+      const buttons = document.querySelector('.header .editor .buttons') as HTMLElement
       return {
         mark: document.documentElement.getAttribute('data-translucent'),
         rootHeight,
@@ -402,7 +403,13 @@ test.describe('pwa scopes', () => {
             }
           : null,
         veilCatchesPointer: !!veil && (hitAtBar === veil || !!hitAtBar?.closest('.top-veil')),
-        hitUnderVeilIsHeader: !!hitAtBar?.classList.contains('header'),
+        // the bar's strip: the column padding reaches behind the header's own padding and takes the
+        // taps there (the header lets them through); the history hangs from the frame's top; the
+        // editor's buttons are cut where they reach above the bar's lower edge (px, rounded)
+        hitUnderVeilIsPadding: !!hitAtBar?.classList.contains('column-padding'),
+        headerPointer: getComputedStyle(header).pointerEvents,
+        historyTop: getComputedStyle(document.querySelector('.header .history') as HTMLElement).top,
+        buttonsCut: Math.round(parseFloat((buttons.style.clipPath.match(/inset\(([\d.]+)px/) || [])[1] ?? '0')),
       }
     }
 
@@ -410,7 +417,8 @@ test.describe('pwa scopes', () => {
       const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
       await context.addInitScript(isStandalone => {
         Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' })
-        if (isStandalone) Object.defineProperty(Navigator.prototype, 'standalone', { get: () => true })
+        // (an explicit false in a tab: a check of the property's mere presence would activate there)
+        Object.defineProperty(Navigator.prototype, 'standalone', { get: () => isStandalone })
       }, standalone)
       const page = await context.newPage()
       const cdp = await context.newCDPSession(page)
@@ -439,7 +447,10 @@ test.describe('pwa scopes', () => {
         veilRect: null,
         veilStyle: null,
         veilCatchesPointer: false,
-        hitUnderVeilIsHeader: false,
+        hitUnderVeilIsPadding: false,
+        headerPointer: 'auto',
+        historyTop: '0px',
+        buttonsCut: 0,
       })
     } finally {
       await tabRun.context.close()
@@ -468,10 +479,47 @@ test.describe('pwa scopes', () => {
           zIndex: '20',
         },
         veilCatchesPointer: false,
-        hitUnderVeilIsHeader: true,
+        hitUnderVeilIsPadding: true,
+        headerPointer: 'none',
+        historyTop: '82px',
+        buttonsCut: 16,
       })
 
-      // inset drops from 82 to 0 on the same page (e.g. turning sideways): box returns to 0, veil to 0 height
+      // a tap that reaches the bar's strip lands on the column padding: it is told once per page (no
+      // phone delivers such a tap today), the box takes no focus, and the page stays at the header
+      const frames = () => iconRun.page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+      await iconRun.page.touchscreen.tap(195, 40)
+      await expect(iconRun.page.locator('.background.visible .modal')).toContainText(
+        "a tap reached the status bar's strip, 40 px from the top",
+      )
+      await iconRun.page.locator('.background.visible').click({ position: { x: 4, y: 700 } }) // an alert has no buttons
+      await expect(iconRun.page.locator('.background.visible')).toHaveCount(0)
+      await iconRun.page.touchscreen.tap(195, 60)
+      await frames()
+      const afterTaps = await iconRun.page.evaluate(() => ({
+        told: document.querySelectorAll('.background.visible').length,
+        active: document.activeElement?.tagName,
+        off: Math.round(document.body.scrollTop) - (document.querySelector('.header') as HTMLElement).offsetTop,
+      }))
+      expect(afterTaps, 'a second tap is not told; the taps leave the focus and the page alone').toEqual({
+        told: 0,
+        active: 'BODY',
+        off: 0,
+      })
+
+      // the bar's lower edge cuts the buttons wherever they are: whole when the page is pulled down
+      // by 30 px, deeper when it is 10 px past its rest, and as before back at rest
+      const cutAfter = (by: number) =>
+        iconRun.page.evaluate(async by => {
+          document.body.scrollBy(0, by)
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+          const row = document.querySelector('.header .editor .buttons') as HTMLElement
+          return Math.round(parseFloat((row.style.clipPath.match(/inset\(([\d.]+)px/) || [])[1] ?? '0'))
+        }, by)
+      expect([await cutAfter(-30), await cutAfter(40), await cutAfter(-10)], 'the cut follows the scroll').toEqual([0, 26, 16])
+
+      // the inset drops from 82 to 0 on the same page (a change of the CSS inset alone, not a turn of
+      // the window): the box returns to 0, the veil to 0 height
       await iconRun.cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0 } })
       const cleared = await iconRun.page.evaluate(() => {
         const header = document.querySelector('.header') as HTMLElement
