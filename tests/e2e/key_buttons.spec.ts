@@ -4172,8 +4172,11 @@ test.describe('wide touch single-row bar', () => {
       await closePanelIfOpen()
       await clearBox()
       await name(phone, WIDE_LONG)
-      await resizeCheck(669, 420)
+      // the bar has to be laid out for 669 before the pill's center is tapped: a tap on the stale,
+      // wider pill landed on a guest button once in a while (the row's failures of 2026-12-18 and 19)
+      await resizeCheck(669, 420, s => assertOneRow(s, 'before pill'))
       await tapCenter(PILL)
+      await checkBar(s => expect(s.kb.pill_on, 'pill lit: the panel opened before the resizes').toBe(true))
 
       // 1. Resize across cutoff: 651 -> 652 -> 669 -> 760 -> 867 -> 951 -> 390
       await phone.setViewportSize({ width: 651, height: 420 })
