@@ -80,7 +80,7 @@
   import { scrollOffset } from '../scroll_offset'
   import { parseZoomValue, type ZoomValue } from '../zoom_value'
   import { parseWikiLinksConfig, wikiLinkHtml, wikiLinkRegExp } from '../wiki_links'
-  import { reloadQuestion, unsavedName, unsavedNotice, type UnsavedEntry } from '../unsaved_list'
+  import { reloadQuestion, unsavedListHtml, unsavedName, unsavedNotice, type UnsavedEntry } from '../unsaved_list'
   import { createLastChangeController, findPreviousCopy, type LastChangeView } from '../last_change'
   import Editor from '../components/Editor.svelte'
   import Item from '../components/Item.svelte'
@@ -5211,38 +5211,87 @@
   // terminate() plus a fresh client; the app reloads instead (every listener and the item state
   // would need rebuilding): at once, or after asking when an edit is unsaved (the reload discards
   // it; the dead client could never have saved it either)
-  function onPageShow(e: PageTransitionEvent) {
-    const action = restoreAction({
-      persisted: e.persisted,
-      persistentCache: !isSharedOrigin(hostname), // the memory cache installs no pagehide handler (see client-globals.ts)
-      unsaved: items.some(unsaved),
-    })
-    if (action == 'none') return
-    console.warn('restored from the page cache: the local data store shut down at pagehide (reload to resume sync)')
-    if (action == 'prompt') faultNotes.note('dlg:restore')
-    recover(
-      action,
-      () => sessionStorage.setItem(RESTORED_RELOAD_KEY, String(Date.now())), // noted in the reloaded page's init log
-      `MindPage was restored from the browser's page cache, which shut down its local data store: ` +
-        `changes made elsewhere no longer arrive, and edits can no longer be saved from this page. ` +
-        `Copy any unsaved edits, then reload.`
+  let recoveryPrompt: { stamp: () => void; message: string; log?: boolean } | null = null
+  const sdkBranch = () => navigator.userAgent.includes('Safari') && !navigator.userAgent.includes('Chrome') && /(?:Version|Mobile)\/1[456]/.test(navigator.appVersion + ' ' + navigator.userAgent) ? 'restricted' : 'shutdown'
+  function openRecoveryPrompt() {
+    if (!recoveryPrompt) return
+    const { stamp, message, log } = recoveryPrompt
+    const entries = unsavedEntries(item => unsaved(item) || hasLocalIntent(item))
+    _modal(
+      `${message} Reloading discards any draft in an open editor or in the top box.${entries.length ? `\n\n${unsavedListHtml(entries)}` : ''}`,
+      {
+        cancel: 'Later', extra: 'Reload', canConfirm: () => false, background: 'cancel',
+        style: 'max-height: 90vh; max-height: 90dvh; overflow-y: auto',
+        onCancel: () => { if (log) console.warn('pagehide return choice: later') },
+        onExtra: () => { if (log) console.warn('pagehide return choice: reload'); try { stamp() } catch {}; reloading_after_restore = true; reloadPage() },
+      }
     )
   }
-  // the RECOVERY of a dead client (the page-cache restore above, the resume probe below): a
-  // reload at once, or after asking when an edit is unsaved; `stamp` notes the reason for the
-  // reloaded page (sessionStorage, guarded: storage access can throw under Safari's "Block All
-  // Cookies", and the diagnostic never gates the recovery)
-  function recover(action: 'reload' | 'prompt', stamp: () => void, message: string) {
-    const reload = () => {
-      try {
-        stamp()
-      } catch {}
-      reloading_after_restore = true // the reload's beforeunload must not prompt again (see onBeforeUnload)
-      reloadPage()
+  function placePageHideNote(node: HTMLElement) {
+    const place = () => {
+      const v = window.visualViewport
+      node.style.bottom = `${v ? Math.max(96, Math.round(innerHeight - (v.offsetTop + v.height) + 44)) : 96}px`
     }
-    if (action == 'reload') return reload()
-    _modal(message, { confirm: 'Reload', cancel: 'Later', onConfirm: reload })
+    place()
+    const v = window.visualViewport
+    v?.addEventListener('resize', place)
+    v?.addEventListener('scroll', place)
+    window.addEventListener('resize', place)
+    return {
+      destroy() {
+        v?.removeEventListener('resize', place)
+        v?.removeEventListener('scroll', place)
+        window.removeEventListener('resize', place)
+      },
+    }
   }
+  const isPageHideActionKey = (e: KeyboardEvent) =>
+    (e.key == 'Enter' || e.key == ' ') && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey
+  function onPageHideButtonKeyDown(e: KeyboardEvent) {
+    if (!isPageHideActionKey(e) || modal?.visible()) return
+    e.preventDefault()
+    e.stopPropagation()
+    if (!e.repeat) openRecoveryPrompt()
+  }
+  function onPageHideButtonKeyUp(e: KeyboardEvent) {
+    if (!isPageHideActionKey(e)) return
+    e.preventDefault()
+    e.stopPropagation()
+  }
+  // the RECOVERY of a dead client (page-cache restore, post-pagehide return, resume probe):
+  // clean first restore/timeout reloads at once; any unsolicited question marks warned before
+  // queuing one safe dialog (Later + deliberate extra Reload) and keeps a reachable sign.
+  function recover(action: 'reload' | 'prompt', stamp: () => void, message: string) {
+    if (recoveryPrompt) return
+    if (action == 'reload') {
+      try { stamp() } catch {}
+      reloading_after_restore = true // the reload's beforeunload must not prompt again (see onBeforeUnload)
+      return reloadPage()
+    }
+    pageReturn.markWarned()
+    recoveryPrompt = { stamp, message }
+    openRecoveryPrompt()
+  }
+  const pageReturn = createPageReturn({
+    isVisible: () => document.visibilityState == 'visible',
+    hasPersistentCache: () => !isSharedOrigin(hostname), // persisted fallback keeps shared-origin check alone
+    isSyncActive: () => !window['_disable_sync'] && !reloading && !reloading_after_restore && !signingOut && !clearingFirestoreCache,
+    hasUnsaved: () => items.some(unsaved),
+    onRestore: action => {
+      console.warn('restored from the page cache: the local data store shut down at pagehide (reload to resume sync)')
+      if (action == 'prompt') faultNotes.note('dlg:restore')
+      recover(action, () => sessionStorage.setItem(RESTORED_RELOAD_KEY, String(Date.now())),
+        `MindPage was restored from the browser's page cache, which shut down its local data store: changes made elsewhere no longer arrive, and edits can no longer be saved from this page. Copy any unsaved edits, then reload.`)
+    },
+    onWarn: (action, info) => {
+      console.warn(`pagehide return: signal=${info.signal} persisted=${info.persisted} after=${Math.round((Date.now() - info.at) / 1000)}s branch=${sdkBranch()}`)
+      recoveryPrompt = {
+        stamp: () => {}, log: true,
+        message: 'The browser put this window away and brought it back. Its local data store may have shut down, so changes may no longer arrive and edits may no longer be saved. Copy any unsaved edits, then reload.',
+      }
+      if (action == 'warn') openRecoveryPrompt()
+    },
+  })
 
   // THE RESUME PROBE (see src/page_lifecycle.ts, table-tested): the hypothesis that a page
   // suspended without a page-cache park (a home-screen web app on iOS) fires no persisted
@@ -5312,9 +5361,10 @@
   function onVisibilityChange() {
     if (document.visibilityState == 'visible') faultNotes.visible()
     if (document.visibilityState == 'hidden') {
+      pageReturn.onHidden()
       endStopNote() // its timer can be held while hidden (see noteStop)
       endRecentWalk() // a release while hidden is not seen
-    }
+    } else if (pageReturn.hasPendingHide()) pageReturn.onReturn('visible')
     lastChangeController.onVisibilityChange()
     if (!instance) return
     if (document.visibilityState == 'hidden') {
@@ -5389,6 +5439,7 @@
       updateInstance() // the probe's facts published now, not at the heartbeat's next minute
       return outcome
     }
+    if (recoveryPrompt) return outcome
     console.warn(`resume probe: no answer in ${ms} ms (hidden ${hiddenMs} ms): reloading to resume sync`)
     if (action == 'prompt') faultNotes.note('dlg:probe')
     recover(
@@ -10868,7 +10919,7 @@
   import { attrSaveStep, settleCorpus, WELCOME_CONFIRMATION_TIMEOUT_MS } from '../welcome'
   import { raisesLiveSignal, receiveSnapshot, type Receipt } from '../live_signal'
   import {
-    restoreAction,
+    createPageReturn,
     RESTORED_RELOAD_KEY,
     ResumeSchedule,
     resumeAction,
@@ -13761,6 +13812,7 @@
     // only a press of the user's ends the wait: a key made by code is a command of the page's own (the key
     // buttons' strip dispatches its arrows on the body so that they reach onKeyDown) and goes on as it was sent
     if (!e.isTrusted) return
+    if (pageReturn.hasPendingHide()) pageReturn.onReturn('key')
     if (!restoreFocusTimer || (document.activeElement && document.activeElement != document.body)) return
     const elem = restoreFocus(true)
     if (!elem) return
@@ -14431,7 +14483,8 @@
     }
     return null
   }
-  function onFocus() {
+  function onFocus(e?: Event) {
+    if (pageReturn.hasPendingHide() && e?.type == 'focus') pageReturn.onReturn('focus')
     // NOTE: on ios (also android presumably), windows do not defocus when switching among split-screen windows
     if (ios || android) return // focus handled in focus/checkFocus below
     const was_focused = focused
@@ -15355,11 +15408,15 @@
 
 <!-- the note of a stop (noteStop) -->
 <div class="stop-note" class:visible={!!stopNote} role="status">{stopNote}</div>
+{#if recoveryPrompt}
+  <div class="pagehide-note" role="alert" use:placePageHideNote><span>Saving may have stopped. Copy edits.</span><button type="button" on:click|stopPropagation={openRecoveryPrompt} on:keydown={onPageHideButtonKeyDown} on:keyup={onPageHideButtonKeyUp}>Review &amp; reload</button></div>
+{/if}
 
 <svelte:window
   on:keydown|capture={endStopNote}
   on:keydown|capture={onKeyDownCapture}
   on:pointerdown|capture={endStopNote}
+  on:pointerdown|capture={e => pageReturn.hasPendingHide() && e.isTrusted && pageReturn.onReturn('press')}
   on:click|capture={onTopStripClick}
   on:keyup|capture={onKeyUpCapture}
   on:keydown={onKeyDown}
@@ -15374,7 +15431,8 @@
   on:unhandledrejection={onError}
   on:popstate={onPopState}
   on:beforeunload={onBeforeUnload}
-  on:pageshow={onPageShow}
+  on:pageshow={e => pageReturn.onReturn('pageshow', e.persisted)}
+  on:pagehide={e => pageReturn.onPageHide(e.persisted)}
   on:pagehide={dropUnsavedNotice}
   on:pagehide={retireReturn}
   on:pagehide={endStopNote}
@@ -15759,6 +15817,8 @@
   .stop-note.visible {
     visibility: visible;
   }
+  .pagehide-note { position: fixed; z-index: 90; bottom: 96px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px); padding: 6px 10px; border-radius: 6px; background: #422; color: #fdd; border: 1px solid #a55; font-size: 13px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5); pointer-events: none; }
+  .pagehide-note button { pointer-events: auto; flex-shrink: 0; min-height: 36px; min-width: 44px; padding: 6px 12px; border-radius: 4px; border: 1px solid #d88; background: #fff; color: #222; font-size: 13px; font-weight: 600; cursor: pointer; }
   /* the top edge on iOS (the owner's iPhone, iOS 27.2.1, the app run from the Home Screen, 2026-11-17):
      the system blurs the top of the page there, the tops of the header's buttons and picture with it.
      this strip is the app's answer: fixed along the top edge, at the page's own layer (no z-index) and

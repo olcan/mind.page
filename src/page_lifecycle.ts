@@ -45,6 +45,63 @@ export function restoreAction(facts: {
   return facts.unsaved ? 'prompt' : 'reload'
 }
 
+// Post-pagehide return on the persistent cache: one decision per return, delegating persisted
+// `pageshow` to `restoreAction` and deferring visible/focus/input one turn so a same-reactivation
+// persisted `pageshow` cancels it. `press` shows the sign alone (no modal opened under a finger).
+export type ReturnSignal = 'pageshow' | 'visible' | 'focus' | 'key' | 'press'
+export type ReturnAction = 'none' | 'defer' | 'warn' | 'sign'
+export function returnAction(facts: {
+  signal: ReturnSignal; persisted?: boolean; visible: boolean
+  persistentCache: boolean; sawPageHide: boolean; warned: boolean; settled?: boolean
+}): ReturnAction {
+  if (!facts.persistentCache || !facts.sawPageHide || facts.warned) return 'none'
+  if (facts.signal == 'pageshow') return facts.persisted ? 'none' : 'warn'
+  if (!facts.visible) return 'none'
+  return !facts.settled ? 'defer' : facts.signal == 'press' ? 'sign' : 'warn'
+}
+export function createPageReturn<Timer = ReturnType<typeof setTimeout>>(deps: {
+  isVisible: () => boolean; hasPersistentCache: () => boolean; isSyncActive: () => boolean; hasUnsaved: () => boolean
+  onRestore: (action: 'reload' | 'prompt') => void
+  onWarn: (action: 'warn' | 'sign', info: { signal: ReturnSignal; persisted: boolean; at: number }) => void
+  now?: () => number; setTimer?: (fn: () => void, ms: number) => Timer; clearTimer?: (id: Timer | undefined) => void
+}) {
+  const now = deps.now ?? Date.now
+  const setT = deps.setTimer ?? (((fn: () => void, ms: number) => setTimeout(fn, ms)) as unknown as (fn: () => void, ms: number) => Timer)
+  const clearT = deps.clearTimer ?? ((id: Timer | undefined) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>))
+  let hide: { at: number; persisted: boolean } | null = null, pending: ReturnSignal | null = null, timer: Timer | undefined, warned = false
+  const drop = () => { if (timer !== undefined) clearT(timer); timer = undefined; pending = null }
+  const onReturn = (signal: ReturnSignal, persisted = false, settled = false) => {
+    if (signal == 'pageshow') drop()
+    if (signal == 'pageshow' && persisted) {
+      hide = null
+      if (warned || !deps.hasPersistentCache()) return
+      const a = restoreAction({ persisted: true, persistentCache: true, unsaved: deps.hasUnsaved() })
+      if (a == 'prompt') warned = true
+      if (a != 'none') deps.onRestore(a)
+      return
+    }
+    if (!hide) return
+    if (warned) { hide = null; drop(); return }
+    const a = returnAction({ signal, persisted, visible: deps.isVisible(), persistentCache: deps.hasPersistentCache() && deps.isSyncActive(), sawPageHide: true, warned: false, settled })
+    if (a == 'none') return
+    if (a == 'defer') {
+      if (!pending || signal == 'press') pending = signal
+      return void (timer ??= setT(() => { const s = pending ?? signal; drop(); onReturn(s, false, true) }, 0))
+    }
+    drop()
+    const info = { signal, persisted: hide.persisted, at: hide.at }
+    hide = null; warned = true
+    deps.onWarn(a, info)
+  }
+  return {
+    hasPendingHide: () => hide !== null,
+    markWarned: () => { warned = true; hide = null; drop() },
+    onPageHide: (persisted: boolean) => { drop(); if (!warned && deps.hasPersistentCache() && deps.isSyncActive()) hide = { at: now(), persisted } },
+    onHidden: drop,
+    onReturn,
+  }
+}
+
 // sessionStorage key: the reload a restore makes stamps itself for the next load, whose init log
 // says why it reloaded (console.debug: on a phone, readable only through a tethered Web Inspector)
 // and whose window._restored_reload_at holds the stamp (readable from any console, or an item),

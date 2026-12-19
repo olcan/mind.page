@@ -77,6 +77,20 @@ test('a restored page reloads itself, and the reload notes the restore in its in
   expect(logs.join('\n')).toMatch(/reloaded after a page-cache restore/)
   // the stamp the restored page wrote before reloading, readable on the reloaded page
   expect(await page.evaluate(() => window._restored_reload_at), 'the restore stamp').toBeGreaterThan(0)
+  // visible + focus + persisted pageshow dispatched in one evaluation after pagehide: ONE clean reload, no warning
+  const before2 = await page.evaluate(() => window._init_time)
+  const load2 = page.waitForEvent('load')
+  await page
+    .evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
+      document.dispatchEvent(new Event('visibilitychange'))
+      window.dispatchEvent(new Event('focus'))
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+    })
+    .catch(() => {})
+  await load2
+  await reloaded(page)
+  expect(await page.evaluate(() => window._init_time), 'one clean reload from combined return events').toBeGreaterThan(before2)
 })
 
 test('with an unsaved edit the restore asks first, and Reload then reloads', async ({ page }) => {
@@ -88,9 +102,12 @@ test('with an unsaved edit the restore asks first, and Reload then reloads', asy
   })
   await restore(page)
   // the modal's own buttons (the seeded account has an item with a `Reload` link of its own)
-  const reload = page.locator('.button.confirm', { hasText: /^Reload$/ })
+  const reload = page.locator('.button.extra', { hasText: /^Reload$/ })
   await expect(reload).toBeVisible()
   await expect(page.locator('.button.cancel', { hasText: /^Later$/ })).toBeVisible()
+  await page.keyboard.press('Enter')
+  await page.waitForTimeout(200)
+  await expect(reload, 'plain Enter does not reload or dismiss persisted restore prompt').toBeVisible()
   expect(await page.evaluate(() => window._init_time), 'no reload while asking').toBe(before)
   const load = page.waitForEvent('load')
   const seen = dialogs(page) // the modal's Reload confirmed the discard: the browser must not ask again
@@ -141,10 +158,13 @@ test('with an open editor holding typed text the restore asks first, and Later k
   await restore(page)
   const later = page.locator('.button.cancel', { hasText: /^Later$/ })
   await expect(later).toBeVisible()
-  await expect(page.locator('.button.confirm', { hasText: /^Reload$/ })).toBeVisible()
+  await expect(page.locator('.button.extra', { hasText: /^Reload$/ })).toBeVisible()
   expect(await page.evaluate(() => window._init_time), 'no reload while asking').toBe(before)
   await later.click()
   await expect(later).toBeHidden()
+  const sign = page.locator('.pagehide-note')
+  await expect(sign, 'persistent sign shown after original persisted restore prompt Later').toBeVisible()
+  await expect(sign.getByRole('button', { name: /^Review & reload$/ })).toBeVisible()
   await expect(textarea, 'the editor is still open').toBeVisible()
   await expect(textarea, 'with the typed text').toHaveValue(/typed, not yet saved/)
   expect(await page.evaluate(() => window._init_time), 'no reload after Later').toBe(before)
@@ -235,10 +255,36 @@ test.describe('under an iPhone UA', () => {
     ).toEqual({ saving: true, savedText: '' })
     await expect(page.locator('.background.visible'), 'no modal').toBeHidden()
     expect(errors, 'no error').toEqual([])
-    // the restore: the hung write is an unsaved edit, so the app asks first; Reload reloads
+    // short return without a persisted pageshow and without any lease error: the post-pagehide
+    // warning still shows (restricted queue logs no lease line); Later keeps the page alive and
+    // leaves the persistent sign visible until the persisted restore below
+    const warns: string[] = []
+    page.on('console', msg => {
+      if (msg.type() == 'warning') warns.push(msg.text())
+    })
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 1_000)
+    const warning = page.locator('.background.visible .modal')
+    await expect(warning, 'post-pagehide warning shows on short non-persisted return').toBeVisible({ timeout: 5_000 })
+    await expect(warning.getByText(/The browser put this window away and brought it back/i)).toBeVisible()
+    await expect(warning).toContainText('#e2e_dead_client/dead')
+    expect(errors, 'still no error or lease line').toEqual([])
+    expect(warns.join('\n')).toMatch(/pagehide return: signal=visible persisted=true after=\d+s branch=restricted/)
+    await page.locator('.button.cancel', { hasText: /^Later$/ }).click()
+    await expect(page.locator('.background.visible')).toBeHidden()
+    const sign = page.locator('.pagehide-note')
+    await expect(sign).toBeVisible()
+    expect(warns.join('\n')).toMatch(/pagehide return choice: later/)
+    // a late persisted pageshow after Later must NOT queue a second dialog or auto-reload
     await restore(page)
-    const reload = page.locator('.button.confirm', { hasText: /^Reload$/ })
+    await page.waitForTimeout(250)
+    await expect(page.locator('.background.visible'), 'no second modal on late persisted restore').toBeHidden()
+    expect(await page.evaluate(() => window._init_time), 'no reload on late persisted restore').toBe(before)
+    // deliberate reopen via the persistent sign lists the hung write and reloads cleanly
+    await sign.getByRole('button', { name: /^Review & reload$/ }).click()
+    const reload = page.locator('.button.extra', { hasText: /^Reload$/ })
     await expect(reload).toBeVisible()
+    await expect(page.locator('.background.visible .modal')).toContainText('#e2e_dead_client/dead')
     const load = page.waitForEvent('load')
     const seen = dialogs(page) // the modal's Reload confirmed the discard: the browser must not ask again
     await reload.click().catch(() => {}) // the confirm reloads on mousedown; the click's tail may find the page gone
@@ -257,6 +303,159 @@ test.describe('under an iPhone UA', () => {
     })
     for (const name of ['#e2e_dead_client/control', '#e2e_dead_client/after']) await deleteSettled(page, name)
   })
+})
+
+test('post-pagehide non-persisted return warns over a MindBox draft, ignores Enter, blocks follow-up probe/restore prompts, shows persistent sign, and saves after deliberate Reload', async ({
+  page,
+}) => {
+  await installDeferredFirstInstanceRead(page)
+  await loadReturning(page)
+  await instanceRecorded(page)
+  const CLEAN = '#e2e_clean_probe_item clean saved item'
+  await page.evaluate(text => void window._create(text), CLEAN)
+  await expect.poll(() => saveState(page, '#e2e_clean_probe_item'), { timeout: 30_000 }).toEqual({
+    saving: false,
+    savedText: CLEAN,
+  })
+  const before = await page.evaluate(() => window._init_time)
+  let loads = 0
+  page.on('load', () => loads++)
+  const warns: string[] = []
+  page.on('console', msg => {
+    if (msg.type() == 'warning') warns.push(msg.text())
+  })
+  // Spy on item[0].savedText reads to prove ordinary input visits ZERO items
+  await page.evaluate(() => {
+    const it = window.__items[0] as unknown as Record<string, unknown>
+    let val = it.savedText
+    ;(window as any).__e2e_saved_reads = 0
+    Object.defineProperty(it, 'savedText', {
+      configurable: true,
+      get: () => {
+        ;(window as any).__e2e_saved_reads++
+        return val
+      },
+      set: v => {
+        val = v
+      },
+    })
+  })
+  const DRAFT = 'draft only in MindBox before pagehide'
+  await focusMindbox(page)
+  await mindbox(page).pressSequentially(DRAFT)
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  expect(await page.evaluate(() => (window as any).__e2e_saved_reads), 'zero item visits on ordinary typing/focus').toBe(0)
+  await expect(mindbox(page)).toHaveValue(DRAFT)
+  expect(
+    await page.evaluate(() =>
+      window.__items.every(it => {
+        const r = it as unknown as { text?: string; saveTask?: unknown; unackedWrites?: unknown[] }
+        return !it.saving && !r.saveTask && !r.unackedWrites?.length && r.text == it.savedText
+      })
+    ),
+    'every existing item is clean with no pending save'
+  ).toBe(true)
+
+  // Qualify for the 30-min resume probe AND defer its instance read, then return after pagehide
+  await page.evaluate(() => {
+    window._probe_timeout_ms = 1_500
+    ;(window as any).__e2e_defer_first = true
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false }))
+  })
+  await setVisibility(page, 'hidden')
+  await setVisibility(page, 'visible', 1_830_000)
+
+  const modal = page.locator('.background.visible .modal')
+  await expect(modal, 'warning dialog shows on non-persisted return').toBeVisible({ timeout: 5_000 })
+  await expect(modal.getByText(/The browser put this window away and brought it back/i)).toBeVisible()
+  await expect(modal).toContainText(/top box/i)
+  if (process.env.E2E_WARNING_SHOT) await page.screenshot({ path: process.env.E2E_WARNING_SHOT })
+  expect(await page.evaluate(() => window._init_time), 'no auto-reload over MindBox draft').toBe(before)
+  expect(warns.join('\n')).toMatch(/pagehide return: signal=visible persisted=false after=\d+s branch=shutdown/)
+  expect(warns.join('\n')).not.toContain(DRAFT)
+
+  // Enter while warning is open must NOT reload or discard
+  await page.keyboard.press('Enter')
+  await page.waitForTimeout(250)
+  await expect(modal, 'Enter neither reloads nor dismisses warning').toBeVisible()
+  expect(await page.evaluate(() => window._init_time), 'Enter did not reload').toBe(before)
+
+  // Later dismisses safely, preserves MindBox draft, shows persistent sign
+  await page.locator('.button.cancel', { hasText: /^Later$/ }).click()
+  await expect(page.locator('.background.visible')).toBeHidden()
+  await expect(mindbox(page), 'Later keeps MindBox draft before Enter').toHaveValue(DRAFT)
+  expect(warns.join('\n')).toMatch(/pagehide return choice: later/)
+  const sign = page.locator('.pagehide-note')
+  await expect(sign, 'persistent sign shown after Later').toBeVisible()
+  await expect(sign).toContainText('Saving may have stopped. Copy edits.')
+
+  // Wait out the hanging resume probe timeout AND dispatch a late persisted pageshow:
+  // probe records 'timeout', but ONE question total and NO reload (even on Enter)
+  await expect.poll(() => page.evaluate(() => (window._instance.probe as any)?.outcome), { timeout: 6_000 }).toBe('timeout')
+  await restore(page)
+  await page.waitForTimeout(250)
+  await expect(page.locator('.background.visible'), 'no second prompt after probe timeout or late restore').toBeHidden()
+  await expect(mindbox(page), 'MindBox draft still intact before Enter').toHaveValue(DRAFT)
+  await page.keyboard.press('Enter')
+  await page.waitForTimeout(200)
+  expect(await page.evaluate(() => window._init_time), 'no reload after timeout, late restore, or Enter').toBe(before)
+  expect(loads, 'still zero reloads').toBe(0)
+
+  // After Later and another pagehide, ordinary input still causes zero item visits
+  await page.evaluate(() => {
+    ;(window as any).__e2e_saved_reads = 0
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false }))
+    window.dispatchEvent(new Event('focus'))
+  })
+  await page.keyboard.press('a')
+  expect(await page.evaluate(() => (window as any).__e2e_saved_reads), 'zero item visits after Later + second hide').toBe(0)
+
+  // Reopen via persistent sign works from focused keyboard (Space and Enter, without triggering
+  // window shortcuts or opening a target item editor) and lists both the reload hold and the exact
+  // equal-text pending fixture item freshly
+  await page.evaluate(() => {
+    const cleanId = window._item('#e2e_clean_probe_item', true)!.id
+    const it = window.__items.find(x => x.id == cleanId) as unknown as { saving: boolean }
+    it.saving = true // equal-text pending save on the exact fixture item
+    ;(window as any)._hold_reload('e2e_missing_hold_id', '#e2e_held_push')
+  })
+  const signBtn = sign.getByRole('button', { name: /^Review & reload$/ })
+  await signBtn.focus()
+  await page.keyboard.press('Space')
+  await expect(modal, 'Space on focused Review & reload opens dialog').toBeVisible()
+  await page.keyboard.press('Enter')
+  await page.waitForTimeout(200)
+  await expect(modal, 'plain Enter stays inert after Space open').toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(page.locator('.background.visible')).toBeHidden()
+  await signBtn.focus()
+  await page.keyboard.press('Enter')
+  await expect(modal, 'Enter on focused Review & reload opens dialog').toBeVisible()
+  expect(
+    await page.evaluate(() => document.querySelectorAll('.item textarea').length),
+    'Enter on focused sign button did not open a target item editor'
+  ).toBe(0)
+  const listText = await modal.locator('.unsaved-items').innerText()
+  expect(listText).toContain('#e2e_held_push (not pushed yet)')
+  expect(listText).toContain('#e2e_clean_probe_item (being saved)')
+
+  // Deliberate Reload reloads exactly once and restores a saving client
+  const load = page.waitForEvent('load', { timeout: 20_000 })
+  await page.locator('.button.extra', { hasText: /^Reload$/ }).click().catch(() => {})
+  await load
+  await waitForApp(page)
+  expect(loads, 'deliberate Reload reloads once').toBe(1)
+  expect(await page.evaluate(() => window._init_time), 'fresh initialization after Reload').toBeGreaterThan(before)
+  expect(warns.join('\n')).toMatch(/pagehide return choice: reload/)
+  await expect(sign, 'persistent sign gone after reload').toBeHidden()
+
+  const SAVED = '#e2e_after_pagehide_reload saved cleanly after deliberate reload'
+  await page.evaluate(text => void window._create(text), SAVED)
+  await expect.poll(() => saveState(page, '#e2e_after_pagehide_reload'), { timeout: 30_000 }).toEqual({
+    saving: false,
+    savedText: SAVED,
+  })
+  for (const name of ['#e2e_clean_probe_item', '#e2e_after_pagehide_reload']) await deleteSettled(page, name)
 })
 
 // THE RESUME PROBE (2026-09-30, see src/page_lifecycle.ts and onVisibilityChange in index.svelte):
@@ -414,22 +613,22 @@ test.describe('under an iPhone UA', () => {
   test('a dead client: an attempt the page hid before its deadline recovers nothing; the next show, its hide short, runs the pending check afresh, which gets no answer and reloads, noting the probe', async ({
     page,
   }) => {
+    await installDeferredFirstInstanceRead(page)
     await loadReturning(page)
     const before = await page.evaluate(() => window._init_time)
     await instanceRecorded(page)
     const logs: string[] = []
     page.on('console', msg => logs.push(msg.text()))
-    // the SDK's own pagehide handler: the zombie mark, then (this UA) the restricted queue where
-    // every later operation hangs (see the dead-client row above); a short deadline, since the
-    // probe hangs for good on this client
+    // defer each attempt's instance read rather than firing pagehide (which takes the post-pagehide
+    // warning path); a short deadline keeps the stale-attempt and retry timeout fast
     await page.evaluate(() => {
       window._probe_timeout_ms = 2_000
-      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
+      ;(window as any).__e2e_defer_first = true
     })
     // an attempt invalidated by a hide before its deadline (review 0 R2): no reload, no prompt
     await setVisibility(page, 'hidden')
     await setVisibility(page, 'visible', 1_830_000)
-    await page.waitForTimeout(300) // the attempt is pending
+    await expect.poll(() => page.evaluate(() => (window as any).__e2e_first_deferred), { timeout: 5_000 }).toBe(true)
     await setVisibility(page, 'hidden')
     await page.waitForTimeout(3_000) // past the deadline
     expect(await page.evaluate(() => window._init_time), 'no reload from a stale attempt').toBe(before)
@@ -440,6 +639,10 @@ test.describe('under an iPhone UA', () => {
     // answer, and the page reloads (nothing is unsaved on this returning account; the dead-client
     // row above covers the prompt over a hung write); the reload destroys the evaluation context
     // mid-call, which is expected
+    await page.evaluate(() => {
+      ;(window as any).__e2e_first_deferred = false
+      ;(window as any).__e2e_defer_first = true
+    })
     const load = page.waitForEvent('load', { timeout: 20_000 })
     await setVisibility(page, 'visible', 1_000).catch(() => {})
     await load
@@ -2240,8 +2443,8 @@ test('wake nudge: outside the phone app, a silent cut holds the restart with zer
 })
 
 // Defers only the FIRST instances/<id> getDocFromServer call after `__e2e_defer_first = true`
-const installDeferredFirstInstanceRead = (page: Page) =>
-  page.addInitScript(() => {
+function installDeferredFirstInstanceRead(page: Page) {
+  return page.addInitScript(() => {
     ;(window as any).__e2e_defer_first = false
     ;(window as any).__e2e_first_deferred = false
     ;(window as any).__e2e_reject_first = null
@@ -2283,6 +2486,7 @@ const installDeferredFirstInstanceRead = (page: Page) =>
       },
     })
   })
+}
 
 test('wake nudge: in the phone app with the released default, a silent cut holds with the restart off and zero dispatches', async ({
   page,

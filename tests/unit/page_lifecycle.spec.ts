@@ -10,7 +10,9 @@ import {
   formatWakeFollowupLog,
   formatWakeLateLog,
   formatWakeNudgeLog,
+  createPageReturn,
   restoreAction,
+  returnAction,
   resumeAction,
   ResumeSchedule,
   RESUME_PROBE_AFTER_MS,
@@ -64,6 +66,139 @@ test('a restore asks first when an edit is unsaved: the reload would discard it'
 test('a restore of the memory-cache client (the shared origin) does nothing: no pagehide handler shut it down', () => {
   expect(restoreAction({ persisted: true, persistentCache: false, unsaved: false })).toBe('none')
   expect(restoreAction({ persisted: true, persistentCache: false, unsaved: true })).toBe('none')
+})
+
+// Post-pagehide return table & coordinator (2026-12-19, see returnAction & createPageReturn)
+test('returnAction: gates on cache, pending hide, warned, and visibility; press yields sign and persisted delegates to restoreAction', () => {
+  const base = { visible: true, persistentCache: true, sawPageHide: true, warned: false }
+  for (const signal of ['pageshow', 'visible', 'focus', 'key', 'press'] as const) {
+    expect(returnAction({ ...base, signal, persistentCache: false, settled: true })).toBe('none')
+    expect(returnAction({ ...base, signal, sawPageHide: false, settled: true })).toBe('none')
+    expect(returnAction({ ...base, signal, warned: true, settled: true })).toBe('none')
+  }
+  expect(returnAction({ ...base, signal: 'pageshow', persisted: true })).toBe('none')
+  expect(returnAction({ ...base, signal: 'pageshow', persisted: false })).toBe('warn')
+  for (const signal of ['visible', 'focus', 'key', 'press'] as const) {
+    expect(returnAction({ ...base, signal, visible: false, settled: false })).toBe('none')
+    expect(returnAction({ ...base, signal, visible: false, settled: true })).toBe('none')
+    expect(returnAction({ ...base, signal, visible: true, settled: false })).toBe('defer')
+    expect(returnAction({ ...base, signal, visible: true, settled: true })).toBe(signal == 'press' ? 'sign' : 'warn')
+  }
+})
+
+test('createPageReturn: zero item visits on ordinary input and after Later + another hide; clean persisted restore wins in both orders', () => {
+  const make = (opts: { visible?: boolean; cache?: boolean; sync?: boolean; unsaved?: boolean } = {}) => {
+    const clock = fakeClock()
+    let visible = opts.visible ?? true
+    let cache = opts.cache ?? true
+    let sync = opts.sync ?? true
+    let unsaved = opts.unsaved ?? false
+    let unsavedVisits = 0
+    const restores: ('reload' | 'prompt')[] = []
+    const warns: { action: 'warn' | 'sign'; signal: string; persisted: boolean }[] = []
+    const r = createPageReturn({
+      isVisible: () => visible,
+      hasPersistentCache: () => cache,
+      isSyncActive: () => sync,
+      hasUnsaved: () => {
+        unsavedVisits++
+        return unsaved
+      },
+      onRestore: a => restores.push(a),
+      onWarn: (action, info) => warns.push({ action, signal: info.signal, persisted: info.persisted }),
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    })
+    return {
+      clock, r, restores, warns,
+      visits: () => unsavedVisits,
+      setVisible: (v: boolean) => (visible = v),
+      setSync: (v: boolean) => (sync = v),
+      setUnsaved: (v: boolean) => (unsaved = v),
+    }
+  }
+
+  // 1. Ordinary signals without pagehide never call hasUnsaved()
+  {
+    const h = make()
+    h.r.onReturn('key'); h.r.onReturn('press'); h.r.onReturn('focus'); h.r.onReturn('visible')
+    h.r.onReturn('pageshow', false)
+    h.clock.advance(10)
+    expect([h.visits(), h.restores, h.warns]).toEqual([0, [], []])
+  }
+
+  // 2. Clean persisted restore: visible + focus + persisted pageshow in BOTH orders -> ONE reload, zero warnings
+  for (const order of ['visible-first', 'focus-while-hidden', 'focus-while-visible'] as const) {
+    const h = make({ visible: order == 'focus-while-visible' })
+    h.r.onPageHide(true)
+    if (order == 'visible-first') {
+      h.setVisible(true); h.r.onReturn('visible'); h.r.onReturn('focus')
+    } else if (order == 'focus-while-hidden') {
+      h.r.onReturn('focus'); h.setVisible(true); h.r.onReturn('visible')
+    } else {
+      h.r.onReturn('focus'); h.r.onReturn('visible')
+    }
+    h.r.onReturn('pageshow', true)
+    h.clock.advance(10)
+    expect(h.restores, order).toEqual(['reload'])
+    expect(h.warns, order).toEqual([])
+    expect(h.clock.pendingTimers(), order).toBe(0)
+  }
+
+  // 3. Non-persisted visible return warns once without scanning items; later hide + signals stay O(1) with zero visits
+  {
+    const h = make()
+    h.r.onPageHide(false)
+    h.r.onReturn('visible')
+    expect(h.warns).toEqual([])
+    h.clock.advance(0)
+    expect(h.warns).toEqual([{ action: 'warn', signal: 'visible', persisted: false }])
+    expect(h.visits(), 'non-persisted warn never calls hasUnsaved').toBe(0)
+    // Duplicate signals, late persisted pageshow, and a subsequent pagehide + inputs make zero visits and no second prompt
+    h.r.onReturn('focus'); h.r.onReturn('key'); h.r.onReturn('pageshow', true)
+    h.r.onPageHide(false)
+    expect(h.r.hasPendingHide(), 'warned page ignores later pagehide').toBe(false)
+    h.r.onReturn('key'); h.r.onReturn('press'); h.r.onReturn('focus'); h.r.onReturn('visible')
+    h.clock.advance(10)
+    expect([h.visits(), h.restores, h.warns.length]).toEqual([0, [], 1])
+  }
+
+  // 4. Hidden before deferred tick cancels timer and keeps hide; press (or focus + press) shows sign alone
+  {
+    const h = make()
+    h.r.onPageHide(false)
+    h.r.onReturn('visible')
+    h.setVisible(false); h.r.onHidden()
+    h.clock.advance(10)
+    expect(h.warns).toEqual([])
+    expect(h.r.hasPendingHide()).toBe(true)
+    h.setVisible(true)
+    h.r.onReturn('focus')
+    h.r.onReturn('press')
+    h.clock.advance(0)
+    expect(h.warns).toEqual([{ action: 'sign', signal: 'press', persisted: false }])
+  }
+
+  // 5. Persisted prompt marks warned; _disable_sync suppresses pagehide tracking but keeps persisted restore; shared origin suppresses both
+  {
+    const h = make({ unsaved: true })
+    h.r.onReturn('pageshow', true)
+    h.r.onReturn('pageshow', true)
+    expect(h.restores).toEqual(['prompt'])
+    expect(h.visits()).toBe(1)
+
+    const d = make({ sync: false })
+    d.r.onPageHide(false)
+    expect(d.r.hasPendingHide(), '_disable_sync skips pagehide tracking').toBe(false)
+    d.r.onReturn('pageshow', true)
+    expect(d.restores, 'persisted fallback keeps shared-origin check alone').toEqual(['reload'])
+
+    const shared = make({ cache: false })
+    shared.r.onPageHide(true)
+    shared.r.onReturn('pageshow', true)
+    expect([shared.visits(), shared.restores, shared.warns]).toEqual([0, [], []])
+  }
 })
 
 // the resume probe (see src/page_lifecycle.ts): a page turning visible after a long hide reads

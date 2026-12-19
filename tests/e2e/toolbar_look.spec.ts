@@ -9,7 +9,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { mkdirSync } from 'fs'
 import { dirname, resolve } from 'path'
 import { fileURLToPath } from 'url'
-import { settled } from './editor_helpers.js'
+import { mindbox, settled } from './editor_helpers.js'
 import {
   FAKE_GITHUB_TOKEN,
   firestore,
@@ -61,15 +61,73 @@ const CROP_HEIGHT = 140
 const SHOTS_DIR =
   process.env.TOOLBAR_LOOK_SHOTS ?? resolve(dirname(fileURLToPath(import.meta.url)), '../../../../tmp/gates')
 
-async function cleanup() {
+async function cleanAccount(uid: string) {
   const db = firestore()
-  const docs = (await db.collection('items').where('user', '==', USER.uid).get()).docs
+  const docs = (await db.collection('items').where('user', '==', uid).get()).docs
   for (let i = 0; i < docs.length; i += 400) {
     const batch = db.batch()
     for (const doc of docs.slice(i, i + 400)) batch.delete(doc.ref)
     await batch.commit()
   }
-  await db.collection('users').doc(USER.uid).delete()
+  await db.collection('users').doc(uid).delete().catch(() => {})
+}
+
+const cleanup = () => cleanAccount(USER.uid)
+
+async function setupPhoneToolbar(
+  page: Page,
+  user: TestUser,
+  secret: string,
+  todos: readonly (readonly [string, string])[],
+  setReloading?: (v: boolean) => void,
+) {
+  expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+  await page.addInitScript(
+    ([tok, sec]) => {
+      localStorage.setItem('mindpage_github_token', tok)
+      localStorage.setItem('mindpage_secret', sec)
+      localStorage.setItem('mindpage_kdf', 'off')
+    },
+    [FAKE_GITHUB_TOKEN, secret] as const,
+  )
+  setReloading?.(true)
+  try {
+    await loadUser(page, user)
+    await waitForApp(page)
+  } finally {
+    setReloading?.(false)
+  }
+
+  expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+  expect(await install(page, 'key_buttons'), '/_install key_buttons').toBeNull()
+  for (const [label, body] of todos) {
+    await page.evaluate(t => void window._create(t), `${label}\n${body}`)
+    await waitWritesSettled(page, label)
+  }
+  await expect
+    .poll(() => page.evaluate(() => window.__items.every(i => Boolean(i.savedId) && !i.saving)), {
+      message: 'installed and todo items saved',
+      timeout: 60_000,
+    })
+    .toBe(true)
+
+  setReloading?.(true)
+  try {
+    await page.reload()
+    await waitForApp(page)
+  } finally {
+    setReloading?.(false)
+  }
+
+  await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+  await expect.poll(() => page.locator('.todoer-widget').count(), { timeout: 30_000 }).toBeGreaterThanOrEqual(1)
+  const firstId = await page.evaluate(l => window._item(l, true)!.id, todos[0]![0])
+  const secondId = await page.evaluate(l => window._item(l, true)!.id, todos[1]![0])
+  const firstRow = page.locator(`.todoer-widget .list > .list-item-container[data-id="${firstId}"] .list-item`)
+  await expect(firstRow).toBeVisible({ timeout: 30_000 })
+  await firstRow.evaluate(el => (el as HTMLElement).click())
+  await expect(page.locator('[data-key-buttons="bar"]')).toBeVisible({ timeout: 20_000 })
+  return { firstId, secondId }
 }
 
 function readToolbarLook(page: Page, cropTop: number) {
@@ -182,55 +240,16 @@ test('phone lower toolbar look across 669x951, 334x951, and 402x874 (Chromium an
   })
 
   try {
-    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
-    await page.addInitScript(
-      ([tok, secret]) => {
-        localStorage.setItem('mindpage_github_token', tok)
-        localStorage.setItem('mindpage_secret', secret)
-        localStorage.setItem('mindpage_kdf', 'off')
-      },
-      [FAKE_GITHUB_TOKEN, SECRET] as const,
+    await setupPhoneToolbar(
+      page,
+      USER,
+      SECRET,
+      [
+        ['#tl_todo_1', '#todo check lower toolbar across phone widths'],
+        ['#tl_todo_2', '#todo second todo row'],
+      ],
+      v => (reloading = v),
     )
-    reloading = true
-    try {
-      await loadUser(page, USER)
-      await waitForApp(page)
-    } finally {
-      reloading = false
-    }
-
-    expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
-    expect(await install(page, 'key_buttons'), '/_install key_buttons').toBeNull()
-    for (const [label, body] of [
-      ['#tl_todo_1', '#todo check lower toolbar across phone widths'],
-      ['#tl_todo_2', '#todo second todo row'],
-    ] as const) {
-      await page.evaluate(t => void window._create(t), `${label}\n${body}`)
-      await waitWritesSettled(page, label)
-    }
-    await expect
-      .poll(() => page.evaluate(() => window.__items.every(i => Boolean(i.savedId) && !i.saving)), {
-        message: 'installed and todo items saved',
-        timeout: 60_000,
-      })
-      .toBe(true)
-
-    reloading = true
-    try {
-      await page.reload()
-      await waitForApp(page)
-    } finally {
-      reloading = false
-    }
-
-    await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
-    await expect.poll(() => page.locator('.todoer-widget').count(), { timeout: 30_000 }).toBeGreaterThanOrEqual(1)
-    const firstId = await page.evaluate(() => window._item('#tl_todo_1', true)!.id)
-    const firstRow = page.locator(`.todoer-widget .list > .list-item-container[data-id="${firstId}"] .list-item`)
-    await expect(firstRow).toBeVisible({ timeout: 30_000 })
-    // Select the first todo row so guest toolbar buttons appear alongside the nav bar and reload/reset.
-    await firstRow.evaluate(el => (el as HTMLElement).click())
-    await expect(page.locator('[data-key-buttons="bar"]')).toBeVisible({ timeout: 20_000 })
 
     mkdirSync(SHOTS_DIR, { recursive: true })
     for (const { name, width, height, controls } of WIDTHS) {
@@ -285,5 +304,167 @@ test('phone lower toolbar look across 669x951, 334x951, and 402x874 (Chromium an
     expect(pageErrors, `${browserName}: no pageerrors`).toEqual([])
   } finally {
     await context.close()
+  }
+})
+
+// Simulated mobile on-screen keyboard (same 336 px visualViewport shrink as key_buttons.spec.ts,
+// plus visualViewport.offsetTop pan for scrolled iOS Safari views)
+const KEYBOARD_PX = 336
+const KEYBOARD_ROW_PX = 44
+const setSimulatedKeyboard = (page: Page, state: 'up' | 'down', offsetTop = 0) =>
+  page.evaluate(
+    ([state, px, pan]) => {
+      const view = window.visualViewport!
+      const kept = ((window as any).__kept ??= { tall: window.innerHeight })
+      if (state == 'down') {
+        delete (view as any).height
+        delete (view as any).offsetTop
+        delete (window as any).__kept
+      } else {
+        Object.defineProperty(view, 'height', { configurable: true, get: () => kept.tall - (px as number) })
+        Object.defineProperty(view, 'offsetTop', { configurable: true, get: () => pan as number })
+      }
+      view.dispatchEvent(new Event('resize'))
+      view.dispatchEvent(new Event('scroll'))
+      return { height: view.height, offsetTop: view.offsetTop, innerHeight: window.innerHeight }
+    },
+    [state, KEYBOARD_PX, offsetTop] as const,
+  )
+
+test('post-pagehide sign at 334x951 stays above simulated keyboard and pan after first tap into editor, opens one safe dialog, and leaves guest toolbar usable', async ({
+  browser,
+}) => {
+  const user: TestUser = { uid: 'toolbar_sign_e2e', displayName: 'Toolbar Sign', email: 'toolbar_sign@e2e.test' }
+  const secret = secretFor(user, 'toolbar sign phrase')
+  await cleanAccount(user.uid)
+  const context = await browser.newContext({
+    viewport: { width: 334, height: 951 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+    userAgent: PHONE_UA,
+  })
+  const page = await context.newPage()
+  const pageErrors: string[] = []
+  page.on('dialog', dialog => void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss()))
+  page.on('pageerror', err => pageErrors.push(err.message))
+  try {
+    const { secondId } = await setupPhoneToolbar(page, user, secret, [
+      ['#ts_todo_1', '#todo first phone todo'],
+      ['#ts_todo_2', '#todo second phone todo'],
+    ])
+    await expect(page.locator('.key-buttons-guests > button[data-guest="down"]')).toBeVisible({ timeout: 20_000 })
+    await settled(page)
+    const before = await page.evaluate(() => window._init_time)
+
+    // Destructive SDK event last on this disposable page: FIRST signal is a real touch tap straight
+    // into the MindBox; the field must take focus without a modal intercepting the tap, a draft
+    // typed there must survive everything below, and the sign alone appears.
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false })))
+    const box = mindbox(page)
+    await page.locator('.header .backdrop').first().tap()
+    await expect(box, 'first real tap focused MindBox').toBeFocused()
+    await expect(page.locator('.background.visible'), 'no modal opened under first tap').toBeHidden()
+    const prefix = await box.inputValue()
+    const TYPED = ' phone draft typed after first tap'
+    await box.pressSequentially(TYPED)
+    const DRAFT = `${prefix}${TYPED}`
+    await expect(box, 'draft typed into MindBox').toHaveValue(DRAFT)
+
+    const actionBtn = page.locator('.pagehide-note button', { hasText: /^Review & reload$/ })
+    await expect(actionBtn, 'sign action appears after first tap').toBeVisible({ timeout: 5_000 })
+
+    const readSignGeom = () =>
+      page.evaluate(() => {
+        const btn = document.querySelector<HTMLElement>('.pagehide-note button')!
+        const note = document.querySelector<HTMLElement>('.pagehide-note')!
+        const r = btn.getBoundingClientRect()
+        const nr = note.getBoundingClientRect()
+        const v = window.visualViewport!
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+        const bars = [...document.querySelectorAll<HTMLElement>('[data-key-buttons="bar"] > button, .key-buttons-guests > button')]
+          .map(el => el.getBoundingClientRect())
+          .filter(b => b.width > 0 && b.height > 0)
+        const toolbarTop = bars.length ? Math.min(...bars.map(b => b.top)) : window.innerHeight
+        return {
+          btnW: r.width,
+          btnH: r.height,
+          btnTop: r.top,
+          btnBottom: r.bottom,
+          noteLeft: nr.left,
+          noteRight: nr.right,
+          noteBottom: nr.bottom,
+          vTop: v.offsetTop,
+          vBottom: v.offsetTop + v.height,
+          toolbarTop,
+          hitSelf: hit === btn || btn.contains(hit),
+          notePointerEvents: getComputedStyle(note).pointerEvents,
+        }
+      })
+
+    // 1. Keyboard up (336 px) at zero pan: action rectangle sits inside visible area above 44 px keyboard row
+    await setSimulatedKeyboard(page, 'up', 0)
+    const up0 = await readSignGeom()
+    expect(up0.btnW >= 44 && up0.btnH >= 36, 'action meets CSS 44x36 thumb target (kb up)').toBe(true)
+    expect(up0.noteLeft >= 0 && up0.noteRight <= 334, 'notice fits 334 px width (kb up)').toBe(true)
+    expect(up0.btnTop >= up0.vTop && up0.btnBottom <= up0.vBottom - KEYBOARD_ROW_PX + 0.5, 'action inside visible area above keyboard row (pan 0)').toBe(true)
+    expect(up0.hitSelf, 'action hit by elementFromPoint (kb up)').toBe(true)
+    expect(up0.notePointerEvents, 'only action interactive').toBe('none')
+
+    // 2. Visual viewport panned down 120 px with keyboard still up: action follows pan above keyboard row
+    await setSimulatedKeyboard(page, 'up', 120)
+    const upPan = await readSignGeom()
+    expect(upPan.btnW >= 44 && upPan.btnH >= 36, 'action meets CSS 44x36 thumb target (panned)').toBe(true)
+    expect(upPan.btnTop >= upPan.vTop && upPan.btnBottom <= upPan.vBottom - KEYBOARD_ROW_PX + 0.5, 'action inside visible area above keyboard row (pan 120)').toBe(true)
+    expect(upPan.hitSelf, 'action hit by elementFromPoint (panned)').toBe(true)
+
+    // 3. Real touch tap on action while keyboard is up opens exactly one safe dialog (Later + deliberate Reload)
+    await actionBtn.tap()
+    const modal = page.locator('.background.visible .modal')
+    await expect(modal, 'real tap on Review & reload opens warning modal').toBeVisible({ timeout: 5_000 })
+    const laterBtn = page.locator('.button.cancel', { hasText: /^Later$/ })
+    const reloadBtn = page.locator('.button.extra', { hasText: /^Reload$/ })
+    await expect(laterBtn).toBeVisible()
+    await expect(reloadBtn).toBeVisible()
+    await page.keyboard.press('Enter')
+    await page.waitForTimeout(200)
+    await expect(modal, 'plain Enter stays inert in phone modal').toBeVisible()
+    await laterBtn.tap()
+    await expect(page.locator('.background.visible'), 'exactly one dialog (no second modal queued)').toBeHidden()
+    await expect(box, 'MindBox draft survived dialog and Later').toHaveValue(DRAFT)
+    expect(await page.evaluate(() => window._init_time), 'no reload after Later').toBe(before)
+
+    // 4. Lower keyboard & blur editor: sign clears both mobile toolbar rows, reopens on tap, and guest controls work
+    await setSimulatedKeyboard(page, 'down', 0)
+    await page.evaluate(() => (document.activeElement as HTMLElement)?.blur?.())
+    await expect(page.locator('.key-buttons-guests > button[data-guest="down"]')).toBeVisible({ timeout: 10_000 })
+    await settled(page)
+    const down = await readSignGeom()
+    expect(down.btnW >= 44 && down.btnH >= 36, 'action meets CSS 44x36 thumb target (kb down)').toBe(true)
+    expect(down.noteLeft >= 0 && down.noteRight <= 334, 'notice fits 334 px width (kb down)').toBe(true)
+    expect(down.noteBottom <= down.toolbarTop, 'notice clears both toolbar rows').toBe(true)
+    expect(down.hitSelf, 'action hit by elementFromPoint (kb down)').toBe(true)
+
+    await actionBtn.tap()
+    await expect(modal, 'real tap clears key_buttons capture and reopens modal').toBeVisible({ timeout: 5_000 })
+    await laterBtn.tap()
+    await expect(page.locator('.background.visible')).toBeHidden()
+    await expect(box, 'MindBox draft still intact').toHaveValue(DRAFT)
+
+    await page.locator('.key-buttons-guests > button[data-guest="down"]').tap()
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            id => document.querySelector(`.todoer-widget .list > .list-item-container[data-id="${id}"]`)?.classList.contains('selected') ?? false,
+            secondId,
+          ),
+        { message: 'guest:down tap moved todo selection', timeout: 5_000 },
+      )
+      .toBe(true)
+    expect(pageErrors, 'no pageerrors').toEqual([])
+  } finally {
+    await context.close()
+    await cleanAccount(user.uid)
   }
 })
