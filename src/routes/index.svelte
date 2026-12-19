@@ -5219,6 +5219,7 @@
     })
     if (action == 'none') return
     console.warn('restored from the page cache: the local data store shut down at pagehide (reload to resume sync)')
+    if (action == 'prompt') faultNotes.note('dlg:restore')
     recover(
       action,
       () => sessionStorage.setItem(RESTORED_RELOAD_KEY, String(Date.now())), // noted in the reloaded page's init log
@@ -5309,6 +5310,7 @@
     ownWriteAge: () => ownWrites.age(Date.now()),
   })
   function onVisibilityChange() {
+    if (document.visibilityState == 'visible') faultNotes.visible()
     if (document.visibilityState == 'hidden') {
       endStopNote() // its timer can be held while hidden (see noteStop)
       endRecentWalk() // a release while hidden is not seen
@@ -5388,6 +5390,7 @@
       return outcome
     }
     console.warn(`resume probe: no answer in ${ms} ms (hidden ${hiddenMs} ms): reloading to resume sync`)
+    if (action == 'prompt') faultNotes.note('dlg:probe')
     recover(
       action,
       () => sessionStorage.setItem(PROBE_RELOAD_KEY, JSON.stringify({ time: Date.now(), hidden_ms: hiddenMs, ms })),
@@ -5400,6 +5403,8 @@
   // the reload a restore made says so in this load's init log (console.debug: on a phone, readable
   // only through a tethered Web Inspector) and leaves its stamp on window._restored_reload_at
   // (readable from any console, or an item), since the restore itself leaves no trace
+  const faultNotes = createFaultNotes(isClient ? () => sessionStorage : undefined)
+  let priorFaults: string | null = null
   let reloaded = null // the recovery reload that produced this page, for its instance record (see updateInstance)
   if (isClient) {
     let restored: string | null = null
@@ -5409,6 +5414,7 @@
       if (restored) sessionStorage.removeItem(RESTORED_RELOAD_KEY)
       probed = sessionStorage.getItem(PROBE_RELOAD_KEY)
       if (probed) sessionStorage.removeItem(PROBE_RELOAD_KEY)
+      priorFaults = formatFaultNotes(faultNotes.take(), Date.now())
     } catch {} // storage access can throw (Safari's "Block All Cookies"); the diagnostic never gates the load
     if (restored) {
       window['_restored_reload_at'] = Number(restored)
@@ -8589,6 +8595,7 @@
       try {
         detail = String((error as any)?.message ?? error)
       } catch {}
+      faultNotes.note(faultToken('dlg:save-new', error))
       _modal_alert(`Could not save new item: ${detail}`)
     }
     encryptItem(itemToSave)
@@ -10919,6 +10926,7 @@
   import { authStateAction } from '../session'
   import { layoutItems, regroupMovesReader } from '../layout'
   import { createConsoleRecord } from '../console_record'
+  import { createFaultNotes, faultToken, formatFaultNotes, sdkFaultToken } from '../fault_note'
   import { BUSY_STEPS, createBusyRecord } from '../busy_record'
   import { resolveEmbedPath, resolvePreviewEmbeds, watchRepoOnce } from '../preview_embeds'
 
@@ -12303,6 +12311,7 @@
       })
 
       if (server_warning) console.warn(server_warning)
+      if (priorFaults) console.warn(priorFaults)
       if (server_error) {
         console.error(server_error)
         alert(server_error) // modal not available (undefined) at this point
@@ -14605,6 +14614,7 @@
       try {
         detail = String((error as any)?.message ?? error)
       } catch {}
+      faultNotes.note(faultToken('dlg:save-hidden', error))
       _modal_alert(`Could not save hidden state for ${owner}: ${detail}`)
     },
     // while a name owes a change, deliveries do not touch the owner's copy (see owes()); this
@@ -14901,7 +14911,7 @@
     let msg = errorMessage(e)
     console.error(msg)
     // if spinner is active (condition mirrors svelte {#if ...} block below), show error using alert
-    if (!user || !initialized || !headerScrolled || renderingVisibleItems || signingIn || signingOut) _modal(msg)
+    if (!user || !initialized || !headerScrolled || renderingVisibleItems || signingIn || signingOut) { faultNotes.note(faultToken('dlg:rejection', e)); _modal(msg) }
   }
   // wrap fetch to throw exceptions on HTTP errors, since they (unlike XMLHTTPRequest) do not throw exceptions or even log to console using console.error (since they also do not show up in mindpage console)
   if (isClient) {
@@ -14982,6 +14992,7 @@
   function onFirestoreShutdown() {
     if (clearingFirestoreCache || firestore_shutdown_prompted) return
     firestore_shutdown_prompted = true
+    faultNotes.note('dlg:shutdown')
     _modal(
       `MindPage's local data store was shut down, usually because its cache was cleared in another ` +
         `tab or window of ${hostname}. MindPage will now reload to attempt to continue syncing.`,
@@ -14990,9 +15001,10 @@
   }
   let firebase_errors = 0
   if (isClient)
-    firebase.onLog(({ level, message, args }) => {
+    firebase.onLog(({ level, message, args, type }) => {
       if (level == 'error') {
         firebase_errors++
+        faultNotes.note(sdkFaultToken(message, args, type))
         // any firestore error revokes hidden-index authority: the next hidden create then
         // re-confirms against the server, failing closed (see hiddenAuthorityUsable); the epoch
         // bump also invalidates any authoritative grant already queued behind applications
@@ -15367,6 +15379,7 @@
   on:pagehide={retireReturn}
   on:pagehide={endStopNote}
   on:pagehide={endRecentWalk}
+  on:pagehide={faultNotes.pagehide}
   on:online={onOnline}
   on:offline={onOffline}
 />

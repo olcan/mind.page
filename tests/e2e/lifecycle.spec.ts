@@ -3871,3 +3871,51 @@ test('busy-time warning: keeps item logs clean, strips prose after İ, names dis
   }
   expect(cleanupRefusals, 'server cleanup deleted fixtures cleanly').toBe(0)
 })
+
+test('fault notes: a dismissed restore prompt survives reload as one warning, clears the key, and a second reload prints nothing', async ({
+  page,
+}) => {
+  await loadAnonymous(page)
+  const pageErrors: string[] = []
+  page.on('pageerror', e => pageErrors.push(e.message))
+  await page.evaluate(() => {
+    const item = window.__items[0] as unknown as { text: string }
+    item.text += ' (unsaved)'
+  })
+  await restore(page)
+  const later = page.locator('.button.cancel', { hasText: /^Later$/ })
+  await expect(later).toBeVisible()
+  await later.click()
+  await expect(later).toBeHidden()
+
+  const warns1: string[] = []
+  page.on('console', msg => {
+    if (msg.type() === 'warning' && msg.text().includes('prior faults:')) warns1.push(msg.text())
+  })
+  await page.reload()
+  await reloaded(page)
+  expect(warns1.length, 'first reload emits one prior-fault warning').toBe(1)
+  expect(warns1[0], 'warning carries the restore dialog token with age').toMatch(
+    /^app: prior faults: dlg:restore x1 \(\d+s\)$/
+  )
+  expect(
+    await page.evaluate(() => sessionStorage.getItem('mindpage_fault_notes')),
+    'fault-note key cleared at load'
+  ).toBeNull()
+  const appLog = await page.evaluate(
+    () => (window._item(window.__items[0].id) as any).get_log({ since: 0, level: 'warn', source: 'any' }) as string[]
+  )
+  expect(appLog.filter(l => l.includes('prior faults:')), 'warning entered the wrapped startup replay log').toEqual([
+    `WARNING: ${warns1[0]}`,
+  ])
+
+  warns1.length = 0
+  await page.reload()
+  await reloaded(page)
+  expect(warns1, 'second reload prints no prior-fault warning').toEqual([])
+  expect(
+    await page.evaluate(() => sessionStorage.getItem('mindpage_fault_notes')),
+    'fault-note key stays absent after second reload'
+  ).toBeNull()
+  expect(pageErrors, 'no pageerror').toEqual([])
+})
