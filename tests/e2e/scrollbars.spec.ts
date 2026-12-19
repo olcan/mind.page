@@ -3,7 +3,10 @@ import { loadAnonymous } from './helpers.js'
 
 // playwright's headless chromium hides every scrollbar (--hide-scrollbars), so this file's browser
 // drops the switch: the probe in app.html then measures what the browser paints, as a user's does
-test.use({ launchOptions: { ignoreDefaultArgs: ['--hide-scrollbars'] } })
+test.use({
+  launchOptions: async ({ launchOptions }, use) =>
+    use({ ...launchOptions, ignoreDefaultArgs: ['--hide-scrollbars'] }),
+})
 
 test("a browser painting classic scrollbars gets slim ones of the app's own on inner scrollers", async ({ page }) => {
   // classic scrollbars (Linux, Windows) inside the dark app were the browser's gray-on-white bars

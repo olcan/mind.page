@@ -1,7 +1,10 @@
 // Cross-engine (Chromium + WebKit) phone lower-toolbar look row.
 // Runs in Chromium (regular gate) and WebKit (`E2E_WEBKIT=1`) at three phone widths (669x951,
 // 334x951, 402x874), saving lower-toolbar pictures under tmp/gates/ (or TOOLBAR_LOOK_SHOTS) and
-// asserting bounds, non-overlap, minimum size (>= 24 px), backdrop fit, and elementFromPoint hits.
+// asserting exact sorted visible control names, 32 px minimum touch size, both backdrop strips
+// (pane and floor) with left/right edges inside the viewport, non-overlap, bounds inside the
+// viewport and bottom 140 px picture crop, header clearance, elementFromPoint centre hits, and
+// zero pageerrors (ignoring only WebKit's known Firestore emulator channel abort during reload).
 import { expect, test, type Page } from '@playwright/test'
 import { mkdirSync } from 'fs'
 import { dirname, resolve } from 'path'
@@ -25,11 +28,35 @@ const SECRET = secretFor(USER, 'toolbar look phrase')
 const PHONE_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.5 Mobile/15E148 Safari/604.1'
 
-const WIDTHS = [
-  { name: '669x951', width: 669, height: 951 },
-  { name: '334x951', width: 334, height: 951 },
-  { name: '402x874', width: 402, height: 874 },
+const SHARED_CONTROLS = [
+  'reset',
+  'nav:top',
+  'nav:back',
+  'nav:create',
+  'nav:left',
+  'nav:up',
+  'nav:down',
+  'nav:right',
+  'guest:history',
+  'guest:agent',
+  'guest:done',
+  'guest:snooze',
+  'guest:cancel',
+  'guest:up',
+  'guest:down',
 ] as const
+const WIDE_CONTROLS = [...SHARED_CONTROLS, 'reload', 'guest:dnd'].sort()
+const NARROW_CONTROLS = [...SHARED_CONTROLS].sort()
+
+const WIDTHS = [
+  { name: '669x951', width: 669, height: 951, controls: WIDE_CONTROLS },
+  { name: '334x951', width: 334, height: 951, controls: NARROW_CONTROLS },
+  { name: '402x874', width: 402, height: 874, controls: WIDE_CONTROLS },
+] as const
+
+const BACKDROPS = ['key-buttons-bg-floor', 'key-buttons-bg-pane'] as const
+const MIN_TOUCH_SIZE = 32
+const CROP_HEIGHT = 140
 
 const SHOTS_DIR =
   process.env.TOOLBAR_LOOK_SHOTS ?? resolve(dirname(fileURLToPath(import.meta.url)), '../../../../tmp/gates')
@@ -45,8 +72,8 @@ async function cleanup() {
   await db.collection('users').doc(USER.uid).delete()
 }
 
-function readToolbarLook(page: Page) {
-  return page.evaluate(() => {
+function readToolbarLook(page: Page, cropTop: number) {
+  return page.evaluate(cropY => {
     const vw = window.innerWidth
     const vh = window.visualViewport ? window.visualViewport.height : window.innerHeight
     const headerBottom = document.querySelector('.header')?.getBoundingClientRect().bottom ?? 0
@@ -77,6 +104,7 @@ function readToolbarLook(page: Page) {
     const buttons = candidates.map(([name, el]) => {
       const r = el.getBoundingClientRect()
       const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+      const inside = r.left >= -0.01 && r.right <= vw + 0.01 && r.top >= -0.01 && r.bottom <= vh + 0.01
       return {
         name,
         left: r.left,
@@ -85,7 +113,8 @@ function readToolbarLook(page: Page) {
         bottom: r.bottom,
         width: r.width,
         height: r.height,
-        inside: r.left >= -0.01 && r.right <= vw + 0.01 && r.top >= -0.01 && r.bottom <= vh + 0.01,
+        inside,
+        inCrop: inside && r.top >= cropY - 0.01,
         clearOfHeader: r.top >= headerBottom - 0.01,
         hitSelf: hit === el || el.contains(hit),
       }
@@ -102,10 +131,13 @@ function readToolbarLook(page: Page) {
       }
     }
 
-    const backdropWidths: Record<string, number> = {}
+    const backdrops: Record<string, { left: number; right: number; width: number }> = {}
     for (const cls of ['key-buttons-bg-pane', 'key-buttons-bg-floor']) {
       const el = document.querySelector<HTMLElement>(`.key-buttons-bg > .${cls}`)
-      if (isShown(el)) backdropWidths[cls] = el.getBoundingClientRect().width
+      if (isShown(el)) {
+        const r = el.getBoundingClientRect()
+        backdrops[cls] = { left: r.left, right: r.right, width: r.width }
+      }
     }
 
     return {
@@ -114,9 +146,9 @@ function readToolbarLook(page: Page) {
       overlaps,
       minWidth: buttons.length ? Math.min(...buttons.map(b => b.width)) : 0,
       minHeight: buttons.length ? Math.min(...buttons.map(b => b.height)) : 0,
-      backdropWidths,
+      backdrops,
     }
-  })
+  }, cropTop)
 }
 
 test.beforeAll(cleanup)
@@ -132,8 +164,22 @@ test('phone lower toolbar look across 669x951, 334x951, and 402x874 (Chromium an
   })
   const page = await context.newPage()
   const pageErrors: string[] = []
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+  let reloading = false
+  // WebKit emits a synthetic `pageerror` (`... due to access control checks.`) when a page reload
+  // (sign-in's own reload or the post-install reload) aborts an in-flight cross-origin Firestore
+  // emulator WebChannel stream; ignore only that exact WebKit reload abort while keeping every
+  // other pageerror fatal from page creation through close.
+  const isWebKitReloadAbort = (err: Error) =>
+    browserName === 'webkit' &&
+    reloading &&
+    (err.message.startsWith(`/${emulatorHost}/google.firestore.v1.Firestore/`) ||
+      err.message.startsWith(`Fetch API cannot load http://${emulatorHost}/google.firestore.v1.Firestore/`)) &&
+    /\/(Listen|Write)\/channel\?.* due to access control checks\.$/.test(err.message)
   page.on('dialog', dialog => void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss()))
-  page.on('pageerror', err => void pageErrors.push(err.message))
+  page.on('pageerror', err => {
+    if (!isWebKitReloadAbort(err)) pageErrors.push(err.message)
+  })
 
   try {
     expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
@@ -145,27 +191,16 @@ test('phone lower toolbar look across 669x951, 334x951, and 402x874 (Chromium an
       },
       [FAKE_GITHUB_TOKEN, SECRET] as const,
     )
-    await loadUser(page, USER)
-    await waitForApp(page)
+    reloading = true
+    try {
+      await loadUser(page, USER)
+      await waitForApp(page)
+    } finally {
+      reloading = false
+    }
 
     expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
     expect(await install(page, 'key_buttons'), '/_install key_buttons').toBeNull()
-    await expect
-      .poll(() => page.evaluate(() => window.__items.every(i => Boolean(i.savedId) && !i.saving)), {
-        message: 'installed items saved',
-        timeout: 60_000,
-      })
-      .toBe(true)
-
-    await page.reload()
-    await waitForApp(page)
-    // WebKit emits a synthetic `pageerror` (`... due to access control checks.`) when `page.reload()`
-    // aborts an in-flight cross-origin Firestore emulator WebChannel stream; clear reload aborts
-    // here while keeping `pageerror` unconditional across todo setup, selection, and all width checks.
-    pageErrors.length = 0
-
-    await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
-    await expect.poll(() => page.locator('.todoer-widget').count(), { timeout: 30_000 }).toBeGreaterThanOrEqual(1)
     for (const [label, body] of [
       ['#tl_todo_1', '#todo check lower toolbar across phone widths'],
       ['#tl_todo_2', '#todo second todo row'],
@@ -173,40 +208,77 @@ test('phone lower toolbar look across 669x951, 334x951, and 402x874 (Chromium an
       await page.evaluate(t => void window._create(t), `${label}\n${body}`)
       await waitWritesSettled(page, label)
     }
+    await expect
+      .poll(() => page.evaluate(() => window.__items.every(i => Boolean(i.savedId) && !i.saving)), {
+        message: 'installed and todo items saved',
+        timeout: 60_000,
+      })
+      .toBe(true)
 
+    reloading = true
+    try {
+      await page.reload()
+      await waitForApp(page)
+    } finally {
+      reloading = false
+    }
+
+    await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => page.locator('.todoer-widget').count(), { timeout: 30_000 }).toBeGreaterThanOrEqual(1)
     const firstId = await page.evaluate(() => window._item('#tl_todo_1', true)!.id)
     const firstRow = page.locator(`.todoer-widget .list > .list-item-container[data-id="${firstId}"] .list-item`)
     await expect(firstRow).toBeVisible({ timeout: 30_000 })
     // Select the first todo row so guest toolbar buttons appear alongside the nav bar and reload/reset.
     await firstRow.evaluate(el => (el as HTMLElement).click())
-    await expect.poll(() => page.locator('.key-buttons-guests > button:not([hidden])').count(), { timeout: 15_000 }).toBeGreaterThanOrEqual(4)
-    await expect(page.locator('[data-key-buttons="bar"]')).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('[data-key-buttons="bar"]')).toBeVisible({ timeout: 20_000 })
 
     mkdirSync(SHOTS_DIR, { recursive: true })
-    for (const { name, width, height } of WIDTHS) {
+    for (const { name, width, height, controls } of WIDTHS) {
       await page.setViewportSize({ width, height })
       await expect
         .poll(() => page.evaluate(() => [window.innerWidth, window.innerHeight]), { timeout: 10_000 })
         .toEqual([width, height])
       await settled(page)
 
-      const snap = await readToolbarLook(page)
-      const clipH = Math.min(140, height)
+      const clipH = Math.min(CROP_HEIGHT, height)
+      const cropTop = height - clipH
+      let snap!: Awaited<ReturnType<typeof readToolbarLook>>
+      await expect
+        .poll(
+          async () => {
+            snap = await readToolbarLook(page, cropTop)
+            return snap.buttons.map(b => b.name).sort()
+          },
+          { message: `${browserName} ${name}: expected visible toolbar controls`, timeout: 10_000 },
+        )
+        .toEqual(controls)
+
       await page.screenshot({
         path: resolve(SHOTS_DIR, `toolbar_look_${browserName}_${name}.png`),
-        clip: { x: 0, y: height - clipH, width, height: clipH },
+        clip: { x: 0, y: cropTop, width, height: clipH },
       })
 
       expect(snap.coarse, `${browserName} ${name}: coarse pointer`).toBe(true)
-      expect(snap.buttons.length, `${browserName} ${name}: visible toolbar buttons`).toBeGreaterThanOrEqual(10)
       expect(snap.buttons.filter(b => !b.inside), `${browserName} ${name}: every visible button inside viewport`).toEqual([])
+      expect(
+        snap.buttons.filter(b => !b.inCrop),
+        `${browserName} ${name}: every visible button inside bottom ${clipH} px picture crop`,
+      ).toEqual([])
       expect(snap.overlaps, `${browserName} ${name}: no overlapping buttons`).toEqual([])
-      expect(snap.minWidth, `${browserName} ${name}: every visible button at least 24 px wide`).toBeGreaterThanOrEqual(24)
-      expect(snap.minHeight, `${browserName} ${name}: every visible button at least 24 px tall`).toBeGreaterThanOrEqual(24)
+      expect(snap.minWidth, `${browserName} ${name}: every visible button at least ${MIN_TOUCH_SIZE} px wide`).toBeGreaterThanOrEqual(
+        MIN_TOUCH_SIZE,
+      )
+      expect(snap.minHeight, `${browserName} ${name}: every visible button at least ${MIN_TOUCH_SIZE} px tall`).toBeGreaterThanOrEqual(
+        MIN_TOUCH_SIZE,
+      )
       expect(snap.buttons.filter(b => !b.hitSelf), `${browserName} ${name}: every visible button hit by elementFromPoint at its centre`).toEqual([])
       expect(snap.buttons.filter(b => !b.clearOfHeader), `${browserName} ${name}: every visible button clear below header`).toEqual([])
-      for (const [cls, w] of Object.entries(snap.backdropWidths)) {
-        expect(w, `${browserName} ${name}: ${cls} fits within viewport`).toBeLessThanOrEqual(width + 0.5)
+      expect(Object.keys(snap.backdrops).sort(), `${browserName} ${name}: both backdrop strips visible`).toEqual([...BACKDROPS])
+      for (const cls of BACKDROPS) {
+        const box = snap.backdrops[cls]!
+        expect(box.left, `${browserName} ${name}: ${cls} left edge inside viewport`).toBeGreaterThanOrEqual(-0.01)
+        expect(box.right, `${browserName} ${name}: ${cls} right edge inside viewport`).toBeLessThanOrEqual(width + 0.01)
+        expect(box.width, `${browserName} ${name}: ${cls} positive width`).toBeGreaterThan(0)
       }
     }
 
