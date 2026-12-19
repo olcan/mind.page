@@ -855,10 +855,12 @@ function displayLabel(raw: string): string {
   return raw.replace(/^#_?\/*(?=[^/])/, '')
 }
 
+// Only label presence and text affect the emitted `<mark>` identity; `unique`, `selected`, and
+// context/prefix shortening are updated live in place by `Item.svelte`'s `afterUpdate`, so a
+// highlight or uniqueness change alone must not re-emit HTML (which tears down and remounts
+// `.last-change-view` via `{@html}`). `target.label` is still updated for any later `render()`.
 function sameLabel(a: LastChangeLabel | null | undefined, b: LastChangeLabel | null | undefined): boolean {
-  if (!a && !b) return true
-  if (!a || !b) return false
-  return a.text === b.text && !!a.unique === !!b.unique && (a.selected ?? null) === (b.selected ?? null)
+  return (a?.text || null) === (b?.text || null)
 }
 
 function renderHeader(options: {

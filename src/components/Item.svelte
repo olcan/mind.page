@@ -233,7 +233,7 @@
   let showDebugString = false
   let debugString
   // NOTE: the debugString also helps get rid of the "unused property" warning
-  $: debugString = `${height} ${time} ${matchingTerms} ${matchingTermsSecondary} ${contextLabel}`
+  $: debugString = `${height} ${time} ${matchingTerms} ${matchingTermsSecondary} ${contextLabel} ${labelUnique}`
 
   function onDone(editorText: string, e: KeyboardEvent, cancelled: boolean, run: boolean) {
     if (run && !cancelled) {

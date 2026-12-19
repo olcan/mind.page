@@ -845,12 +845,33 @@ test('header renders item name tag with app label classes on loading and diff fr
   expect(reads).toBe(1)
   expect(published.length).toBe(2)
 
-  // Highlight change alone re-renders header without re-fetching
+  // Highlight or uniqueness changes alone do not re-emit HTML (Item.svelte owns live updates
+  // on the mounted header mark without tearing down `.last-change-view`), while target.label
+  // still updates so the next structural render carries the new classes.
   live.label.selected = null
+  live.label.unique = false
   expect(ctrl.show('it1')).toBe(true)
   expect(reads).toBe(1)
+  expect(published.length).toBe(2)
+
+  // A structural header change (e.g. history_url) re-renders without re-fetching and uses the updated label classes
+  expect(ctrl.show('it1', { history_url: 'https://github.com/o/r/commits/main/items/s1.md' })).toBe(true)
+  expect(reads).toBe(1)
   expect(published.length).toBe(3)
-  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('<mark class="label unique" title="#lc_named">lc_named</mark>')
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('<mark class="label" title="#lc_named">lc_named</mark>')
+
+  // Label text change or removal re-renders header without re-fetching
+  live.label.text = '#lc_renamed'
+  expect(ctrl.show('it1', { history_url: 'https://github.com/o/r/commits/main/items/s1.md' })).toBe(true)
+  expect(reads).toBe(1)
+  expect(published.length).toBe(4)
+  expect(decodeNumericRefs(ctrl.current()!.html)).toContain('<mark class="label" title="#lc_renamed">lc_renamed</mark>')
+
+  live.label.text = ''
+  expect(ctrl.show('it1', { history_url: 'https://github.com/o/r/commits/main/items/s1.md' })).toBe(true)
+  expect(reads).toBe(1)
+  expect(published.length).toBe(5)
+  expect(ctrl.current()!.html).not.toContain('<mark ')
 })
 
 test('folds open and collapse lazily in place, enforce the 2,000-line cap, and reset when comparison changes', async () => {
@@ -2337,8 +2358,8 @@ test('banner header keeps fallback item name tag for hidden/removed-label items 
 
   // Controller transitions:
   // 1. Cold open -> Loading (name tag) -> banner (fallback name tag kept)
-  // 2. Label selection update while banner shows updates fallback mark without re-fetching
-  // 3. Same-text refresh on banner -> stays banner while read runs -> diff arrives
+  // 2. Label selection update while banner shows keeps mounted banner without re-emitting HTML (Item.svelte owns live updates)
+  // 3. Same-text refresh on banner -> stays banner while read runs -> diff arrives with updated label classes
   // 4. Reverse transition diff -> refresh in flight keeps diff -> bounded banner arrives with fallback mark
   let gate = deferred<PreviousCopy | null>()
   let reads = 0
@@ -2375,25 +2396,23 @@ test('banner header keeps fallback item name tag for hidden/removed-label items 
   expect(decodeNumericRefs(ctrl.current()!.html)).toContain('<mark class="label unique selected" title="#Parent/Note">Parent/Note</mark>')
   expect(ctrl.current()!.html).toContain('class="lc-when">new item<')
 
-  // 2. Label highlight change on banner updates fallback mark without re-fetching
+  // 2. Label highlight change on banner does not re-emit HTML (Item.svelte updates live classes
+  // in place without remounting the banner), while updating target.label for the next render
   live.label.selected = 'secondary'
   expect(ctrl.show('it1', { history_url: historyUrl })).toBe(true)
   expect(reads).toBe(1)
-  expect(published.length).toBe(3)
+  expect(published.length).toBe(2)
   expect(ctrl.current()!.showNormal).toBe(true)
-  expect(decodeNumericRefs(ctrl.current()!.html)).toContain(
-    '<mark class="label unique secondary-selected" title="#Parent/Note">Parent/Note</mark>'
-  )
 
   // 3. Same-text history refresh while showing banner: keeps banner while read runs
   gate = deferred<PreviousCopy | null>()
   ctrl.onHistoryStored('it1', 's1')
-  expect(published.length).toBe(3)
+  expect(published.length).toBe(2)
   expect(ctrl.current()!.showNormal).toBe(true)
 
   // Comparison arrives: flips atomically to diff with updated header name tag
   gate.resolve({ text: '#Parent/Note\nv0', storedAt: 1000, approximate: false })
-  await expect.poll(() => published.length).toBe(4)
+  await expect.poll(() => published.length).toBe(3)
   expect(ctrl.current()!.showNormal).toBe(false)
   expect(decodeNumericRefs(ctrl.current()!.html)).toContain(
     '<mark class="label unique secondary-selected" title="#Parent/Note">Parent/Note</mark>'
@@ -2402,11 +2421,11 @@ test('banner header keeps fallback item name tag for hidden/removed-label items 
   // 4. Reverse transition (diff -> banner): keeps diff while read runs, then settles on bounded banner with fallback mark
   gate = deferred<PreviousCopy | null>()
   ctrl.onHistoryStored('it1', 's1')
-  expect(published.length).toBe(4)
+  expect(published.length).toBe(3)
   expect(ctrl.current()!.showNormal).toBe(false)
 
   gate.resolve({ text: null, exhausted: false })
-  await expect.poll(() => published.length).toBe(5)
+  await expect.poll(() => published.length).toBe(4)
   expect(ctrl.current()!.showNormal).toBe(true)
   expect(decodeNumericRefs(ctrl.current()!.html)).toContain(
     '<mark class="label unique secondary-selected" title="#Parent/Note">Parent/Note</mark>'

@@ -17510,7 +17510,9 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
       'const count = 42',
       '```',
       "- kept macro <<'ok'>> and \\<<agent('vault')>>",
-      '1. new ordered step with [[https://example.test/wiki|wiki prose #lc_fb_one]] and [[docs/bare_wiki]] and `[[docs/code_wiki|in code]]`',
+      // Tag #lc_fb_clean_legacy (not #lc_fb_one) so NESTED_V2's background macro expansion never joins
+      // #lc_fb_one's matches mid-step and collapses hideIndex before the 375 px <hr> width check
+      '1. new ordered step with [[https://example.test/wiki|wiki prose #lc_fb_clean_legacy]] and [[docs/bare_wiki]] and `[[docs/code_wiki|in code]]`',
       '- [ ] xoxo new unchecked task',
       '- [x] xoxo new checked task',
       '- [ ] xoxo wrapped unchecked line carrying enough lower-case words to wrap onto a second line cleanly even inside a wide desktop column with plenty of horizontal room across a full twelve-eighty window width here',
@@ -18098,7 +18100,7 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
       // Round 3 feedback (points 2, 4, 5): no borders, tinted marks visible, double-bracket addresses monospace
       const wikiAddr = nestedBox.locator('.lc-body .lc-syntax', { hasText: '[[https://example.test/wiki|' }).first()
       const wikiBare = nestedBox.locator('.lc-body .lc-syntax', { hasText: '[[docs/bare_wiki]]' }).first()
-      const wikiTag = nestedBox.locator('.lc-body .lc-syntax', { hasText: '#lc_fb_one' }).first()
+      const wikiTag = nestedBox.locator('.lc-body .lc-syntax', { hasText: '#lc_fb_clean_legacy' }).first()
       const wikiCode = nestedBox.locator('.lc-body code.lc-code', { hasText: '[[docs/code_wiki|in code]]' }).first()
       for (const [desc, loc] of [
         ['double-bracket address', wikiAddr],
