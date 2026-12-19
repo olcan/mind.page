@@ -52,6 +52,10 @@ const MAP_LINES = [
   '        - level three leaf epsilon',
 ] as const
 
+// a dimmed line's brightest channel: about 113 at the dimming's 50% (a quarter read about 64, an undimmed line 209)
+const DIM_LINE_MIN = 95
+const DIM_LINE_MAX = 135
+
 const TARGET_1 = '    - level two target parent'
 const TARGET_2 = '    - level two leaf alpha'
 const TARGET_3 = '    - level two parent beta'
@@ -462,23 +466,26 @@ test('lit line dims every non-lit line (bullets with and without sub-bullets), l
       if (spec.id === 'l2_target_parent') {
         expect(val, `${browserName} lit1 ${spec.id} stays bright`).toBeGreaterThanOrEqual(170)
       } else {
-        expect(val, `${browserName} lit1 ${spec.id} (L${spec.level}, hasChildren=${spec.hasChildren}) dimmed`).toBeLessThanOrEqual(105)
+        expect(val, `${browserName} lit1 ${spec.id} (L${spec.level}, hasChildren=${spec.hasChildren}) dimmed`).toBeLessThanOrEqual(DIM_LINE_MAX)
+        expect(val, `${browserName} lit1 ${spec.id} (L${spec.level}, hasChildren=${spec.hasChildren}) dimmed to a half, not a quarter`).toBeGreaterThanOrEqual(DIM_LINE_MIN)
       }
     }
     // Link dimmed
-    expect(lit1Report.link.maxB, `${browserName} lit1 link dimmed`).toBeLessThanOrEqual(110)
-    // Marks dimmed as a whole (opacity 0.25) with dark text inside (not double-dimmed ~41 or turned light ~54)
+    expect(lit1Report.link.maxB, `${browserName} lit1 link dimmed`).toBeLessThanOrEqual(150)
+    expect(lit1Report.link.maxB, `${browserName} lit1 link dimmed to a half, not a quarter`).toBeGreaterThanOrEqual(105)
+    // Marks dimmed as a whole (opacity 0.5: a pill reads about half its baseline) with dark text inside
     for (const name of ['label', 'tag', 'inline_mark'] as const) {
       const m = lit1Report.marks[name]!
       expect(m.dimAttr, `${browserName} lit1 mark ${name} has dim-mark attr`).toBe('')
-      expect(m.box.maxCh, `${browserName} lit1 mark ${name} pill dimmed`).toBeLessThanOrEqual(105)
-      expect(m.box.maxCh, `${browserName} lit1 mark ${name} pill still visible`).toBeGreaterThanOrEqual(35)
+      const half = baseReport.marks[name]!.box.maxCh / 2
+      expect(m.box.maxCh, `${browserName} lit1 mark ${name} pill dimmed`).toBeLessThanOrEqual(half + 25)
+      expect(m.box.maxCh, `${browserName} lit1 mark ${name} pill dimmed to a half, not a quarter`).toBeGreaterThanOrEqual(half - 15)
       expect(m.text.minCh, `${browserName} lit1 mark ${name} text stays dark`).toBeLessThanOrEqual(25)
     }
     // List markers dimmed
     for (const id of ['l1_parent_alpha', 'l2_leaf_alpha', 'l2_target_parent', 'l3_leaf_target', 'l1_leaf_plain'] as const) {
       expect(baseReport.markers[id]!.maxCh, `${browserName} baseline marker ${id} visible`).toBeGreaterThanOrEqual(110)
-      expect(lit1Report.markers[id]!.maxCh, `${browserName} lit1 marker ${id} dimmed`).toBeLessThanOrEqual(100)
+      expect(lit1Report.markers[id]!.maxCh, `${browserName} lit1 marker ${id} dimmed`).toBeLessThanOrEqual(128)
     }
 
     // Selection 2 without reload (parent -> leaf): l2_leaf_alpha is now bright, l2_target_parent and all others dimmed
@@ -487,7 +494,8 @@ test('lit line dims every non-lit line (bullets with and without sub-bullets), l
       if (spec.id === 'l2_leaf_alpha') {
         expect(val, `${browserName} lit2 ${spec.id} now bright`).toBeGreaterThanOrEqual(170)
       } else {
-        expect(val, `${browserName} lit2 ${spec.id} dimmed after switch`).toBeLessThanOrEqual(105)
+        expect(val, `${browserName} lit2 ${spec.id} dimmed after switch`).toBeLessThanOrEqual(DIM_LINE_MAX)
+        expect(val, `${browserName} lit2 ${spec.id} dimmed after switch to a half, not a quarter`).toBeGreaterThanOrEqual(DIM_LINE_MIN)
       }
     }
 
@@ -497,9 +505,39 @@ test('lit line dims every non-lit line (bullets with and without sub-bullets), l
       if (spec.id === 'l2_parent_beta') {
         expect(val, `${browserName} lit3 ${spec.id} now bright`).toBeGreaterThanOrEqual(170)
       } else {
-        expect(val, `${browserName} lit3 ${spec.id} dimmed after switch`).toBeLessThanOrEqual(105)
+        expect(val, `${browserName} lit3 ${spec.id} dimmed after switch`).toBeLessThanOrEqual(DIM_LINE_MAX)
+        expect(val, `${browserName} lit3 ${spec.id} dimmed after switch to a half, not a quarter`).toBeGreaterThanOrEqual(DIM_LINE_MIN)
       }
     }
+
+    // A tap on the lit item's text takes the light away and opens no editor; the same selection sent
+    // again lights the line again; a tap on an unlit item edits as before (the owner, 2026-12-19)
+    const lightState = () =>
+      receiver.evaluate(() => {
+        const t = document.querySelector('.column:not(.hidden) .container.target') ?? document.querySelector('.container.target')
+        const root = t?.querySelector('.item > .content')
+        return [
+          root?.getAttribute('data-todoer-line-dim') ?? null,
+          root?.hasAttribute('_clickable') ?? null,
+          document.querySelectorAll('.container.editing').length,
+          CSS.highlights.has('todoer-line'),
+        ]
+      })
+    const plainLine = receiver.locator('.container.target .item > .content').getByText('level one leaf plain')
+    expect(await lightState(), `${browserName} lit before the tap`).toEqual(['', true, 0, true])
+    await plainLine.click()
+    await settled(receiver)
+    expect(await lightState(), `${browserName} first tap: the light is gone and no editor opened`).toEqual([null, false, 0, false])
+    expect(
+      await sender.evaluate(line => (window as any)._todoer_windows.show('#ll_map', line), TARGET_3),
+      'linked show(#ll_map, TARGET_3) acknowledged again after the tap',
+    ).toBe(true)
+    await waitLitLine('level two parent beta')
+    await plainLine.click()
+    await settled(receiver)
+    expect(await lightState(), `${browserName} tap after the second light: gone again, no editor`).toEqual([null, false, 0, false])
+    await plainLine.click()
+    await expect(receiver.locator('.container.editing'), `${browserName} the next tap edits as before`).toBeVisible()
 
     expect(pageErrors, `${browserName}: no pageerrors`).toEqual([])
   } finally {
