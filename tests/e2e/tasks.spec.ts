@@ -141,6 +141,9 @@ const BIN_LAYOUT_SECRET = secretFor(BIN_LAYOUT_USER, PHRASE)
 // the bin release-point row's own account: fast return across agent bin and quick dip cancel outside bins
 const BIN_RELEASE_USER: TestUser = { uid: 'tasks_bin_release_e2e', displayName: 'Tasks Bin Release', email: 'tasks_bin_release@e2e.test' }
 const BIN_RELEASE_SECRET = secretFor(BIN_RELEASE_USER, PHRASE)
+// the held-bin-height row's own account: straight drag of last row across all bins, zooms, and 1-row list
+const BIN_HEIGHT_USER: TestUser = { uid: 'tasks_bin_height_e2e', displayName: 'Tasks Bin Height', email: 'tasks_bin_height@e2e.test' }
+const BIN_HEIGHT_SECRET = secretFor(BIN_HEIGHT_USER, PHRASE)
 // the selected delegated item-meta header line row's own account
 const META_USER: TestUser = { uid: 'tasks_item_meta_e2e', displayName: 'Tasks Item Meta', email: 'tasks_item_meta@e2e.test' }
 const META_SECRET = secretFor(META_USER, PHRASE)
@@ -152,7 +155,7 @@ type Command = { doc: string; wrapper: { name: string; item: Record<string, any>
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, ALT_TALK_PLAIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, WINDOW_SLEEP_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER, BIN_GRAB_USER, BIN_LAYOUT_USER, BIN_RELEASE_USER, META_USER, BAR_ROWS_USER, VOICE_PILL_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, ALT_TALK_PLAIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, WINDOW_SLEEP_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER, BIN_GRAB_USER, BIN_LAYOUT_USER, BIN_RELEASE_USER, BIN_HEIGHT_USER, META_USER, BAR_ROWS_USER, VOICE_PILL_USER]) {
     // (in batches: deleted one by one, the 600 documents that the file leaves took 30 to 120 ms each
     // on a quiet machine, the best part of a minute in all, and this hook has two)
     const docs = (await db.collection('items').where('user', '==', uid).get()).docs
@@ -2623,7 +2626,7 @@ test('a bin drop cancels at or left of list.right, outside the holding bin span 
   }
 
   // (1) List returns: one natural middle return (#br_b, restored or appended if Sortable caught it),
-  //     then one decisive bottom return where y > live.list.bottom holds e.to at the agent bin
+  //     then one decisive bottom return explicitly moved below the strip to hold e.to at the agent bin
   {
     const { y, listEmptyX } = await takeIntoBin('#br_b', 'snooze', 'middle fast return')
     await waitIdleRows()
@@ -2637,32 +2640,32 @@ test('a bin drop cancels at or left of list.right, outside the holding bin span 
   }
   const bottomName = curOrder[curOrder.length - 1]!
   {
-    const { y, listEmptyX } = await takeIntoBin(bottomName, 'snooze', 'bottom fast return')
+    const { listEmptyX } = await takeIntoBin(bottomName, 'snooze', 'bottom fast return')
     await waitIdleRows()
     const live = await readDragBoxes()
-    expect(live.list.bottom, 'bottom fast return: shrunken list bottom rose above release y').toBeLessThan(y)
+    const belowY = Math.round(live.list.bottom + 15)
     await armEndOnce()
     await page.mouse.move(midX(live.done), midY(live.agent))
     await page.mouse.move(midX(live.agent), midY(live.agent))
-    await page.mouse.move(listEmptyX, y)
+    await page.mouse.move(listEmptyX, belowY)
     await page.mouse.up()
     await expectIntact('bottom fast return', { requireBin: 'agent' })
   }
 
-  // (2) Geometry-locked bottom-row snooze return and list right-edge - 1 px (y > live.list.bottom)
+  // (2) Geometry-locked bottom-row snooze return and list right-edge - 1 px (explicit move below strip)
   {
-    const { y, listEmptyX } = await takeIntoBin(bottomName, 'snooze', 'bottom snooze return')
+    const { listEmptyX, live } = await takeIntoBin(bottomName, 'snooze', 'bottom snooze return')
     await armEndOnce()
-    await page.mouse.move(listEmptyX, y)
+    await page.mouse.move(listEmptyX, Math.round(live.list.bottom + 15))
     await page.mouse.up()
     await expectIntact('bottom snooze return', { requireBin: 'snooze' })
   }
   {
-    const { y, live } = await takeIntoBin(bottomName, 'agent', 'right edge - 1')
+    const { live } = await takeIntoBin(bottomName, 'agent', 'right edge - 1')
     const edgeX = Math.floor(live.list.right) - 1
     expect(edgeX, 'edgeX lies inside list right edge').toBeLessThanOrEqual(live.list.right - 1)
     await armEndOnce()
-    await page.mouse.move(edgeX, y)
+    await page.mouse.move(edgeX, Math.round(live.list.bottom + 15))
     await page.mouse.up()
     await expectIntact('list right edge - 1 px', { requireBin: 'agent' })
   }
@@ -2685,11 +2688,11 @@ test('a bin drop cancels at or left of list.right, outside the holding bin span 
       const boxes = await readDragBoxes()
       await touch('touchMove', [{ x: midX(boxes.agent), y }])
       await expect.poll(() => readState().then(s => s.kids.agent), { message: `${tag}: agent took row`, timeout: 5_000 }).toBe(1)
-      return { y, listEmptyX: Math.round(boxes.list.right - 30) }
+      return { belowY: Math.round(boxes.list.bottom + 15), listEmptyX: Math.round(boxes.list.right - 30) }
     }
     const tRet = await startTouchDrag(bottomName, 'touch bottom return')
     await armEndOnce()
-    await touch('touchMove', [{ x: tRet.listEmptyX, y: tRet.y }])
+    await touch('touchMove', [{ x: tRet.listEmptyX, y: tRet.belowY }])
     await touch('touchEnd', [])
     await expectIntact('touch bottom return', { requireBin: 'agent' })
 
@@ -2699,7 +2702,7 @@ test('a bin drop cancels at or left of list.right, outside the holding bin span 
     await expectIntact('touchcancel inside agent bin', { requireBin: 'agent' })
   }
 
-  // (4) Outside holding bin's live span (+/- 5 px) and left page margin (last row below shrunken bins):
+  // (4) Outside holding bin's live span (+/- 5 px) and left page margin (explicit move below strip):
   //     agent -> snooze column, cancel -> snooze column, agent -> done-snooze 10 px gap,
   //     agent -> right of cancel, and left page margin
   for (const [bin, phase, targetX] of [
@@ -2709,9 +2712,10 @@ test('a bin drop cancels at or left of list.right, outside the holding bin span 
     ['agent', 'bottom row agent -> right of cancel', (live: Awaited<ReturnType<typeof readDragBoxes>>) => Math.round(live.cancel.right + 10)],
     ['agent', 'left page margin', (live: Awaited<ReturnType<typeof readDragBoxes>>) => Math.max(0, Math.floor(live.list.left) - 4)],
   ] as const) {
-    const { y, live } = await takeIntoBin(bottomName, bin, phase)
-    expect(live[bin].bottom, `${phase}: holding bin bottom rose above pointer`).toBeLessThan(y - 5)
-    await page.mouse.move(targetX(live), y)
+    const { live } = await takeIntoBin(bottomName, bin, phase)
+    const belowY = Math.round(live[bin].bottom + 15)
+    await page.mouse.move(midX(live[bin]), belowY)
+    await page.mouse.move(targetX(live), belowY)
     expect((await readState()).kids[bin], `${phase}: ${bin} still holds row at release`).toBe(1)
     await armEndOnce()
     await page.mouse.up()
@@ -2727,15 +2731,14 @@ test('a bin drop cancels at or left of list.right, outside the holding bin span 
   expect(negCmds, 'no command written across all refused drags').toEqual([])
   expect(srvTexts, 'all four server texts unchanged across refused drags').toEqual([ROW_TEXTS['#br_a'], ROW_TEXTS['#br_b'], ROW_TEXTS['#br_c'], ROW_TEXTS['#br_d']])
 
-  // (5) Positive controls WITHOUT held height: last row into agent, next last direct to snooze,
+  // (5) Positive controls: last row into agent, next last direct to snooze,
   //     10 px above/below lit snooze bin within its own x span, and the 5 px list-agent gap
   const lastRowName = curOrder[curOrder.length - 1]!
   const nextLastName = curOrder[curOrder.length - 2]!
   const remName = curOrder[0]!
   {
-    const { y, boxes, live } = await takeIntoBin(lastRowName, 'agent', 'agent control')
-    expect(live.agent.bottom, 'agent bin lower edge rose above pointer with no held height').toBeLessThan(y - 5)
-    expect(live.agent.bottom, 'agent bin shrank by a row when taking bottom row').toBeLessThan(boxes.agent.bottom - 10)
+    const { boxes, live } = await takeIntoBin(lastRowName, 'agent', 'agent control')
+    expect(live.agent.bottom, 'agent bin kept drag-start bottom').toBeCloseTo(boxes.agent.bottom, 0)
     await page.mouse.up()
     await expect.poll(() => readState().then(s => s.dragging), { message: 'agent control: drag ended', timeout: 5_000 }).toBe(false)
     await expect.poll(async () => (await commands(BIN_RELEASE_USER, BIN_RELEASE_SECRET)).length, { message: 'agent control: command written', timeout: 30_000 }).toBe(1)
@@ -2745,9 +2748,8 @@ test('a bin drop cancels at or left of list.right, outside the holding bin span 
     await expect.poll(() => serverText(rowIds[lastRowName]!, BIN_RELEASE_SECRET), { message: 'agent control: [delegated] written', timeout: 30_000 }).toContain('[delegated]')
   }
   {
-    const { y, boxes, live } = await takeIntoBin(nextLastName, 'snooze', 'snooze control')
-    expect(live.snooze.bottom, 'snooze bin lower edge rose above pointer with no held height').toBeLessThan(y - 5)
-    expect(live.snooze.bottom, 'snooze bin shrank by a row when taking bottom row').toBeLessThan(boxes.snooze.bottom - 10)
+    const { boxes, live } = await takeIntoBin(nextLastName, 'snooze', 'snooze control')
+    expect(live.snooze.bottom, 'snooze bin kept drag-start bottom').toBeCloseTo(boxes.snooze.bottom, 0)
     await page.mouse.up()
     const snoozeModal = page.locator('.snooze-modal')
     await expect(snoozeModal, 'snooze control: snooze modal opened').toBeVisible({ timeout: 10_000 })
@@ -2788,6 +2790,322 @@ test('a bin drop cancels at or left of list.right, outside the holding bin span 
   }
 
   expect(rowDialogs, 'no unexpected dialogs').toEqual([])
+  expect(errors, 'no console errors').toEqual([])
+  expect(pageErrors, 'no page errors').toEqual([])
+})
+
+test('last todo dragged straight right reaches every bin (held height across zooms and list sizes, cleared on every drag end)', async ({
+  page,
+  browserName,
+}) => {
+  const errors: string[] = []
+  const pageErrors: string[] = []
+  const dialogs: string[] = []
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+  let reloading = false
+  const isWebKitReloadAbort = (err: Error) =>
+    browserName === 'webkit' &&
+    reloading &&
+    (err.message.startsWith(`/${emulatorHost}/google.firestore.v1.Firestore/`) ||
+      err.message.startsWith(`Fetch API cannot load http://${emulatorHost}/google.firestore.v1.Firestore/`)) &&
+    /\/(Listen|Write)\/channel\?.* due to access control checks\.$/.test(err.message)
+  page.on('dialog', d => {
+    if (d.type() != 'beforeunload') dialogs.push(`${d.type()}: ${d.message()}`)
+    void (d.type() == 'beforeunload' ? d.accept() : d.dismiss())
+  })
+  page.on('console', msg => {
+    if (msg.type() == 'error' && !/ERR_NAME_NOT_RESOLVED|#template\/example|missing (?:hidden tag: #)?(?:dependencies: )?agent\/vault/.test(msg.text()))
+      errors.push(msg.text())
+  })
+  page.on('pageerror', err => void (!isWebKitReloadAbort(err) && pageErrors.push(err.message)))
+
+  const allSaved = () =>
+    expect.poll(() => page.evaluate(() => window.__items.every(i => i.savedId && !i.saving)), { message: 'all items saved', timeout: 60_000 }).toBe(true)
+
+  await page.setViewportSize({ width: 1280, height: 800 })
+  expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+  await page.addInitScript(secret => {
+    localStorage.setItem('mindpage_github_token', 'e2e-local')
+    localStorage.setItem('mindpage_secret', secret)
+    localStorage.setItem('mindpage_kdf', 'off')
+  }, BIN_HEIGHT_SECRET)
+  await signIn(page, BIN_HEIGHT_USER)
+  await waitForApp(page)
+  expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+  await allSaved()
+  reloading = true
+  try {
+    await page.reload()
+    await waitForApp(page)
+  } finally {
+    reloading = false
+  }
+  await expect.poll(() => page.evaluate(() => (window as any).__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+  errors.length = 0
+
+  await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+  await expect.poll(() => page.locator('.todoer-widget').count(), { message: 'todoer widgets mounted', timeout: 30_000 }).toBe(2)
+  await allSaved()
+
+  const ROW_TEXTS = {
+    '#bh_a': '#bh_a\n#todo first standing todo',
+    '#bh_b': '#bh_b\n#todo second middle todo',
+    '#bh_c': '#bh_c\n#todo third standing todo',
+    '#bh_d': '#bh_d\n#todo fourth last todo',
+  } as const
+  await page.evaluate(ts => void ts.forEach(t => window._create(t)), ['#done completed items', ROW_TEXTS['#bh_d'], ROW_TEXTS['#bh_c'], ROW_TEXTS['#bh_b'], ROW_TEXTS['#bh_a']])
+  await allSaved()
+
+  const mainWidget = page.locator('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget').first()
+  const pinnedId = (await mainWidget.evaluate(w => w.closest('.super-container')?.id ?? null))!
+  type Bin = 'agent' | 'done' | 'snooze' | 'cancel'
+  type Rect = { left: number; right: number; top: number; bottom: number; width: number; height: number }
+  const BINS: readonly Bin[] = ['agent', 'done', 'snooze', 'cancel']
+
+  const readState = () =>
+    page.evaluate(() => {
+      const [main, del] = [...document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget')] as (HTMLElement | undefined)[]
+      const list = main?.querySelector(':scope > .list') as HTMLElement | null
+      const namesOf = (w?: HTMLElement) =>
+        [...(w?.querySelectorAll('.list > .list-item-container[data-id]:not(.sortable-fallback)') ?? [])].map(r => window._item(r.getAttribute('data-id')!, true)?.name ?? null)
+      const rect = (el: Element | null): Rect => {
+        const r = el!.getBoundingClientRect()
+        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }
+      }
+      const kids = {
+        agent: main?.querySelector(':scope > .agent.bin')?.children.length ?? 0,
+        done: main?.querySelector(':scope > .done.bin')?.children.length ?? 0,
+        snooze: main?.querySelector(':scope > .snooze.bin')?.children.length ?? 0,
+        cancel: main?.querySelector(':scope > .cancel.bin')?.children.length ?? 0,
+      }
+      const holder = (Object.entries(kids).find(([, n]) => n > 0)?.[0] ?? null) as Bin | null
+      const chosenEl = main?.querySelector('.list > .list-item-container.sortable-chosen')
+      return {
+        dragging: main?.classList.contains('dragging') ?? false,
+        chosen: chosenEl ? (window._item(chosenEl.getAttribute('data-id')!, true)?.name ?? null) : null,
+        kids,
+        holder,
+        mainRows: namesOf(main),
+        delegatedRows: namesOf(del),
+        zoom: getComputedStyle(document.querySelector('.items')!).zoom,
+        listInlineMinH: list?.style.minHeight ?? '',
+        listStyleAttr: list?.getAttribute('style') ?? null,
+        listCompMinH: list ? getComputedStyle(list).minHeight : '',
+        boxes: list
+          ? {
+              list: rect(list),
+              agent: rect(main!.querySelector(':scope > .agent.bin')),
+              done: rect(main!.querySelector(':scope > .done.bin')),
+              snooze: rect(main!.querySelector(':scope > .snooze.bin')),
+              cancel: rect(main!.querySelector(':scope > .cancel.bin')),
+            }
+          : null,
+      }
+    })
+
+  await expect.poll(() => readState().then(s => s.mainRows), { message: 'four rows rendered', timeout: 15_000 }).toEqual(['#bh_a', '#bh_b', '#bh_c', '#bh_d'])
+  await expect
+    .poll(
+      () =>
+        page.evaluate(pid => ((window._item(pid.replace(/^super-container-/, ''), true) as any)?._global_store?._todoer?.['#todo']?.split(',').filter(Boolean).length ?? 0) >= 4, pinnedId),
+      { message: 'initial four-row order persisted', timeout: 15_000 },
+    )
+    .toBe(true)
+
+  const rowIds: Record<string, string> = Object.fromEntries(await Promise.all((['#bh_a', '#bh_b', '#bh_c', '#bh_d'] as const).map(async n => [n, (await savedId(page, n))!])))
+  expect(await commands(BIN_HEIGHT_USER, BIN_HEIGHT_SECRET), 'no commands before drags').toEqual([])
+
+  const midX = (r: Rect) => Math.round((r.left + r.right) / 2)
+  const waitIdleRows = () =>
+    expect
+      .poll(() => mainWidget.evaluate(w => [...w.querySelectorAll('.list > .list-item-container')].every((el: any) => !el.animated)), { message: 'Sortable animation settled', timeout: 5_000 })
+      .toBe(true)
+  const settleFrame = () => page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+
+  const expectHoldFree = async (phase: string) => {
+    await expect.poll(() => readState().then(s => s.dragging), { message: `${phase}: drag ended`, timeout: 5_000 }).toBe(false)
+    const st = await readState()
+    expect([st.listInlineMinH, st.listStyleAttr, st.listCompMinH], `${phase}: list min-height and style attribute cleared`).toEqual(['', null, '0px'])
+    return st
+  }
+
+  const startDrag = async (label: string) => {
+    await waitIdleRows()
+    const rBox = (await mainWidget.locator('.list > .list-item-container', { hasText: label }).boundingBox())!
+    const leftX = Math.round(rBox.x + 25)
+    const y = Math.round(rBox.y + rBox.height / 2)
+    await page.mouse.move(leftX, y)
+    await page.mouse.down()
+    await page.mouse.move(leftX + 8, y, { steps: 2 })
+    await expect.poll(() => readState().then(s => s.dragging), { message: `${label}: drag started`, timeout: 5_000 }).toBe(true)
+    const start = (await readState()).boxes!
+    return { leftX, y, start }
+  }
+
+  const sweepRight = async (label: string, targets: readonly Bin[], phase: string) => {
+    const { leftX, y, start } = await startDrag(label)
+    const holders: (Bin | null)[] = []
+    const snaps: { bin: Bin; boxes: NonNullable<Awaited<ReturnType<typeof readState>>['boxes']> }[] = []
+    let live = start
+    for (const bin of targets) {
+      await page.mouse.move(midX(start[bin]), y, { steps: 3 })
+      await settleFrame()
+      const st = await readState()
+      holders.push(st.holder)
+      live = st.boxes!
+      snaps.push({ bin, boxes: live })
+    }
+    expect(holders, `${phase}: each bin took ${label} in turn`).toEqual([...targets])
+    for (const { bin, boxes } of snaps) {
+      for (const b of BINS) {
+        expect(boxes[b].top, `${phase} (${bin}): ${b}.top stayed at drag-start`).toBeCloseTo(start[b].top, 0)
+        expect(boxes[b].bottom, `${phase} (${bin}): ${b}.bottom stayed at drag-start`).toBeCloseTo(start[b].bottom, 0)
+      }
+    }
+    return { leftX, y, start, live }
+  }
+
+  // (1) The point — last of four rows dragged straight right at its own y:
+  //     snooze dialog (Escape), then all four bins through cancel (delete confirm dismissed)
+  {
+    await sweepRight('#bh_d', ['agent', 'done', 'snooze'], 'last of 4 -> snooze dialog')
+    await page.mouse.up()
+    const snoozeModal = page.locator('.snooze-modal')
+    await expect(snoozeModal, 'straight drag to snooze opened snooze dialog').toBeVisible({ timeout: 10_000 })
+    await page.keyboard.press('Escape')
+    await expect(snoozeModal, 'snooze dialog closed on Escape').toBeHidden({ timeout: 10_000 })
+    await expect.poll(() => readState().then(s => s.mainRows), { message: 'row returned after snooze Escape', timeout: 5_000 }).toEqual(['#bh_a', '#bh_b', '#bh_c', '#bh_d'])
+    await expectHoldFree('last of 4 -> snooze dialog')
+  }
+  {
+    const d0 = dialogs.length
+    await sweepRight('#bh_d', ['agent', 'done', 'snooze', 'cancel'], 'last of 4 -> cancel')
+    await page.mouse.up()
+    await expect.poll(() => dialogs.length, { message: 'straight drag to cancel raised delete confirm', timeout: 5_000 }).toBe(d0 + 1)
+    expect(dialogs[d0], 'delete confirm names #bh_d').toBe('confirm: Delete #bh_d?')
+    await expect.poll(() => readState().then(s => s.mainRows), { message: '#bh_d returned after dismissed delete', timeout: 5_000 }).toEqual(['#bh_a', '#bh_b', '#bh_c', '#bh_d'])
+    await expectHoldFree('last of 4 -> cancel dismissed')
+  }
+
+  // (2) Zoom 0.75 and 1.5: bins keep their vertical edges while last row sweeps straight right
+  for (const z of ['0.75', '1.5'] as const) {
+    await page.evaluate(cmd => void window._create(cmd, { command: true }), `/_zoom ${z}`)
+    await expect.poll(() => readState().then(s => s.zoom), { message: `zoom ${z} applied`, timeout: 10_000 }).toBe(z)
+    await mainWidget.scrollIntoViewIfNeeded()
+    const { start } = await sweepRight('#bh_d', ['agent', 'done', 'snooze', 'cancel'], `zoom ${z} straight drag`)
+    await page.mouse.move(Math.round(start.list.left + 20), Math.round(start.list.bottom + 15))
+    await page.mouse.up()
+    await expectHoldFree(`zoom ${z} refused release`)
+  }
+  await page.evaluate(() => void window._create('/_zoom', { command: true }))
+  await expect.poll(() => readState().then(s => s.zoom), { message: 'zoom reset to 1', timeout: 10_000 }).toBe('1')
+  await mainWidget.scrollIntoViewIfNeeded()
+
+  // (3) Unchanged: first row ending in list, middle row refused release, touchcancel; hold always cleared
+  {
+    const { leftX, y, start } = await sweepRight('#bh_a', ['agent', 'done'], 'first row -> list drop')
+    await waitIdleRows()
+    let nudge = 0
+    await expect
+      .poll(
+        async () => {
+          await page.mouse.move(leftX + (++nudge % 2) * 4, y - 2)
+          return (await readState()).holder
+        },
+        { message: 'first row returned into list before drop', timeout: 5_000 },
+      )
+      .toBeNull()
+    await mainWidget.evaluate(w => {
+      ;(window as any).__bhListEnd = null
+      w.addEventListener('end', (e: any) => void ((window as any).__bhListEnd = e.to === e.from), { once: true })
+    })
+    await page.mouse.up()
+    const st = await expectHoldFree('first row -> list drop')
+    expect(await page.evaluate(() => (window as any).__bhListEnd), 'drag ended in the list').toBe(true)
+    expect(st.boxes!.list.height, 'list kept 4-row height after in-list drop').toBeCloseTo(start.list.height, 0)
+  }
+  {
+    const { live } = await sweepRight('#bh_b', ['agent', 'done', 'snooze'], 'middle row -> refused release')
+    const belowY = Math.round(live.snooze.bottom + 15)
+    await page.mouse.move(midX(live.snooze), belowY)
+    await page.mouse.move(midX(live.agent), belowY)
+    await page.mouse.up()
+    await expectHoldFree('middle row refused release')
+  }
+  if (browserName === 'chromium') {
+    const cdp = await page.context().newCDPSession(page)
+    const touch = (type: 'touchStart' | 'touchMove' | 'touchCancel', points: { x: number; y: number }[]) =>
+      cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points })
+    await waitIdleRows()
+    const rBox = (await mainWidget.locator('.list > .list-item-container', { hasText: '#bh_d' }).boundingBox())!
+    const leftX = Math.round(rBox.x + 25)
+    const y = Math.round(rBox.y + rBox.height / 2)
+    await touch('touchStart', [{ x: leftX, y }])
+    await expect.poll(() => readState().then(s => s.chosen), { timeout: 5_000 }).toBe('#bh_d')
+    await touch('touchMove', [{ x: leftX + 8, y }])
+    await expect.poll(() => readState().then(s => s.dragging), { timeout: 5_000 }).toBe(true)
+    const boxes = (await readState()).boxes!
+    await touch('touchMove', [{ x: midX(boxes.agent), y }])
+    await expect.poll(() => readState().then(s => s.kids.agent), { timeout: 5_000 }).toBe(1)
+    await touch('touchCancel', [])
+    await expectHoldFree('touchcancel')
+  }
+
+  // (4) Act for the remaining bins (done on last of 4, snooze 3h on last of 3, delegate on last of 2),
+  //     verifying list height frees and shrinks after each removal, then sweep the 1-row list
+  const cur4 = (await readState()).mainRows
+  const h4 = (await readState()).boxes!.list.height
+  const last4 = cur4[cur4.length - 1]!
+  {
+    await sweepRight(last4, ['agent', 'done'], 'last of 4 -> done')
+    await page.mouse.up()
+    await expect.poll(() => readState().then(s => s.mainRows.length), { message: 'done removed row', timeout: 15_000 }).toBe(3)
+    const st = await expectHoldFree('last of 4 -> done')
+    expect(st.boxes!.list.height, 'list shrank freely after done').toBeLessThan(h4 - 20)
+    await expect.poll(() => serverText(rowIds[last4]!, BIN_HEIGHT_SECRET), { message: 'done wrote #done on server', timeout: 30_000 }).toContain('#done')
+  }
+  const cur3 = (await readState()).mainRows
+  const h3 = (await readState()).boxes!.list.height
+  const last3 = cur3[cur3.length - 1]!
+  {
+    await sweepRight(last3, ['agent', 'done', 'snooze'], 'last of 3 -> snooze 3h')
+    await page.mouse.up()
+    const snoozeModal = page.locator('.snooze-modal')
+    await expect(snoozeModal, 'snooze modal opened').toBeVisible({ timeout: 10_000 })
+    await snoozeModal.locator('.button', { hasText: /^3h$/ }).click()
+    await expect(snoozeModal, 'snooze modal closed').toBeHidden({ timeout: 10_000 })
+    await expect.poll(() => readState().then(s => s.mainRows.length), { message: 'snooze removed row', timeout: 15_000 }).toBe(2)
+    const st = await expectHoldFree('last of 3 -> snooze 3h')
+    expect(st.boxes!.list.height, 'list shrank freely after snooze').toBeLessThan(h3 - 20)
+    await expect
+      .poll(() => page.evaluate(n => (window._item(n, true) as any)?._global_store?._todoer?.snoozed ?? null, last3), { message: 'snooze time saved', timeout: 15_000 })
+      .toBeGreaterThan(Date.now())
+  }
+  const cur2 = (await readState()).mainRows
+  const h2 = (await readState()).boxes!.list.height
+  const last2 = cur2[cur2.length - 1]!
+  {
+    await sweepRight(last2, ['agent'], 'last of 2 -> agent')
+    await page.mouse.up()
+    await expect.poll(async () => (await commands(BIN_HEIGHT_USER, BIN_HEIGHT_SECRET)).length, { message: 'agent wrote delegate command', timeout: 30_000 }).toBe(1)
+    const cmd = (await commands(BIN_HEIGHT_USER, BIN_HEIGHT_SECRET))[0]
+    expect([cmd.wrapper.item.kind, cmd.wrapper.item.task], 'delegate targets last2').toEqual(['delegate', rowIds[last2]])
+    await expect.poll(() => readState().then(s => s.delegatedRows), { message: 'row moved to delegated list', timeout: 15_000 }).toEqual([last2])
+    await expect.poll(() => readState().then(s => s.mainRows.length), { message: 'one row remains in main list', timeout: 15_000 }).toBe(1)
+    const st = await expectHoldFree('last of 2 -> agent')
+    expect(st.boxes!.list.height, 'list shrank freely to 1 row after delegation').toBeLessThan(h2 - 20)
+  }
+  const sole = (await readState()).mainRows[0]!
+  {
+    const d0 = dialogs.length
+    await sweepRight(sole, ['agent', 'done', 'snooze', 'cancel'], '1-row list straight drag')
+    await page.mouse.up()
+    await expect.poll(() => dialogs.length, { message: '1-row cancel raised delete confirm', timeout: 5_000 }).toBe(d0 + 1)
+    expect(dialogs[d0], '1-row delete confirm names sole row').toBe(`confirm: Delete ${sole}?`)
+    const st = await expectHoldFree('1-row list')
+    expect(st.mainRows, 'sole row intact after dismissed delete').toEqual([sole])
+  }
+
   expect(errors, 'no console errors').toEqual([])
   expect(pageErrors, 'no page errors').toEqual([])
 })
