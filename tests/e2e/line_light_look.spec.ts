@@ -486,6 +486,7 @@ test('lit line dims every non-lit line (bullets with and without sub-bullets), l
     for (const id of ['l1_parent_alpha', 'l2_leaf_alpha', 'l2_target_parent', 'l3_leaf_target', 'l1_leaf_plain'] as const) {
       expect(baseReport.markers[id]!.maxCh, `${browserName} baseline marker ${id} visible`).toBeGreaterThanOrEqual(110)
       expect(lit1Report.markers[id]!.maxCh, `${browserName} lit1 marker ${id} dimmed`).toBeLessThanOrEqual(128)
+      expect(lit1Report.markers[id]!.maxCh, `${browserName} lit1 marker ${id} dimmed to a half, not a quarter`).toBeGreaterThanOrEqual(DIM_LINE_MIN)
     }
 
     // Selection 2 without reload (parent -> leaf): l2_leaf_alpha is now bright, l2_target_parent and all others dimmed
@@ -533,7 +534,7 @@ test('lit line dims every non-lit line (bullets with and without sub-bullets), l
       'linked show(#ll_map, TARGET_3) acknowledged again after the tap',
     ).toBe(true)
     await waitLitLine('level two parent beta')
-    await plainLine.click()
+    await plainLine.tap() // a touch this time; the first clear above was a mouse click
     await settled(receiver)
     expect(await lightState(), `${browserName} tap after the second light: gone again, no editor`).toEqual([null, false, 0, false])
     await plainLine.click()
