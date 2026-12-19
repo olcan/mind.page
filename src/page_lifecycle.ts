@@ -233,10 +233,12 @@ export const PROBE_RELOAD_KEY = 'mindpage_probe_reload'
 // cancel, a newer attempt, or an inconsistent backward clock jump — negative elapsed time at the
 // hold skips arming and a read dated before the hold is discarded without fabricating a timeout,
 // while dry processing still continues).
-// (B) On the iPhone Home Screen app alone, when `held` with `the restart is off` (both triggers),
-// run a dry decision for the PROPOSED rule (the real guards with `restartOn: true` plus the write
-// check below; the current switch-on path requests a restart right after `alone()` without waiting
-// on writes): synchronous refusals first, then `alone()` under the 1 s limit and fresh checks,
+// (B) On an iPhone (Home Screen app or browser) alone, when `held` with `the restart is off`
+// (both triggers; an iPhone browser always takes this measurement-only path even with
+// `window._wake_nudge_restart = true`), run a dry decision for the PROPOSED rule (the real guards
+// with `restartOn: true` plus the write check below; the Home Screen app's switch-on path
+// requests a restart right after `alone()` without waiting on writes): synchronous refusals first,
+// then `alone()` under the 1 s limit and fresh checks,
 // then (C) one bounded `waitForPendingWrites` (`WAKE_NUDGE_PENDING_WRITES_TIMEOUT_MS` = 250 ms,
 // also inside the 1 s limit from the lock query, keeping the outstanding flag until the SDK wait
 // settles because the deadline cannot cancel it and releasing it early could pile up callbacks)
@@ -255,18 +257,19 @@ export const PROBE_RELOAD_KEY = 'mindpage_probe_reload'
 // from the attempt's start; for a held wake it follows the original read for up to 60 s from the
 // wake, whereas for a restart it is optional and follows a separate follow-up read for up to 20 s
 // from the restart request, so the two are not the same measure).
-// BUILT AND TESTED BUT OFF: both restarts (`timer` at 3 s and `unavailable` fast path, enabled for
-// rows/console via `window._wake_nudge_restart = true`), limited to an iPhone Home Screen app
-// (`navigator.platform === 'iPhone' && navigator.standalone === true`) when the fresh
+// BUILT AND TESTED BUT OFF: both live restarts (`timer` at 3 s and `unavailable` fast path,
+// enabled for rows/console via `window._wake_nudge_restart = true`), limited to the iPhone Home
+// Screen app (`navigator.platform === 'iPhone'` and `navigator.standalone === true`; an iPhone
+// browser keeps `restartOn = false` and runs only the dry measurement above) when the fresh
 // `navigator.locks.query()` snapshot (within 0 <= age < 1 s; can be stale on delivery, not atomic
 // exclusion) shows this tab's own `mindpage-tab:` marker held and zero other held or pending
 // markers, AND this page has none of its own tracked writes/server-only reads in flight (heartbeat
 // and this read excepted; default-source reads, batches restored from an earlier load, and work
-// starting after dispatch are not seen), and no owed hidden write (restarts also run while the
-// 30-min probe waits on the shared read); no restart on desktop, iPad/iPod/Mac, in a browser tab,
-// or when the tab-lock snapshot sees another marker, misses this tab's own marker, or does not
-// arrive within 1 s. After a restart request, one follow-up read logs when it completes or times
-// out at 20 s.
+// starting after dispatch are not seen), no owed hidden write, and no pending return/recovery
+// prompt/reload (restarts also run while the 30-min probe waits on the shared read); no restart
+// on desktop, iPad/iPod/Mac, or in a browser tab, or when the tab-lock snapshot sees another
+// marker, misses this tab's own marker, or does not arrive within 1 s. After a restart request,
+// one follow-up read logs when it completes or times out at 20 s.
 // FIRST RULE: the nudge itself never reloads or prompts; its only visible output is the console
 // debug lines the owner asked for (summary dot + header console entries). With the switch on, a
 // restart can run while the 30-minute check waits on the shared read (its 20 s deadline from the
@@ -388,6 +391,7 @@ export type WakeNudgeRestartFacts = {
   sinceRestartMs: number
   serverOpsInFlight: number
   hiddenOwes: boolean
+  recovering?: boolean
 }
 export type WakeNudgeSyncFacts = Omit<WakeNudgeRestartFacts, 'alone'>
 export type WakeFollowupResult =
@@ -395,9 +399,9 @@ export type WakeFollowupResult =
   | { outcome: 'timeout'; ms: number }
   | { outcome: 'error'; code?: string }
 
-// Narrow positive check for the iPhone Home Screen app alone (leaves iPad, iPod, Mac, browser tabs read-only)
-export function wakeNudgePhoneApp(facts: { platform: string; standalone: unknown }): boolean {
-  return facts.platform === 'iPhone' && facts.standalone === true
+// Narrow positive check for an iPhone (Home Screen app or browser; leaves iPad, iPod, Mac, desktop read-only)
+export function wakeNudgePhoneApp(facts: { platform?: unknown; standalone?: unknown }): boolean {
+  return facts.platform === 'iPhone'
 }
 
 // Summarizes `mindpage-tab:` locks from a `navigator.locks.query()` snapshot (note: per Web Locks
@@ -482,6 +486,7 @@ function formatAwayDuration(ms: number): string {
 }
 
 const formatSec = (ms: number) => (Math.max(0, ms) / 1000).toFixed(1)
+const formatHoldReason = (r?: WakeNudgeDryHoldReason) => (r === "not the phone's app" ? 'not an iPhone' : (r ?? 'unknown'))
 
 export function formatWakeNudgeLog(facts: WakeNudgeFacts, detail?: { trigger?: WakeNudgeTrigger; code?: string }): string {
   const away = formatAwayDuration(facts.hidden_ms)
@@ -489,7 +494,7 @@ export function formatWakeNudgeLog(facts: WakeNudgeFacts, detail?: { trigger?: W
   if (facts.outcome == 'error') return `wake: away ${away}; the read failed (${detail?.code || 'unknown'})`
   const lead = detail?.trigger == 'unavailable' ? 'the read failed (unavailable)' : `no answer in ${formatSec(facts.ms)} s`
   if (facts.outcome == 'restart') return `wake: away ${away}; ${lead}; restart requested`
-  return `wake: away ${away}; ${lead}; restart held (${facts.reason ?? 'unknown'})`
+  return `wake: away ${away}; ${lead}; restart held (${formatHoldReason(facts.reason)})`
 }
 
 export function formatWakeFollowupLog(result: WakeFollowupResult): string {
@@ -511,7 +516,7 @@ export function formatWakeDryLog(result: WakeNudgeDryResult): string {
     return 'wake: with the proposed write check it would not have restarted (the server answered first)'
   if (result.outcome == 'read_failed')
     return `wake: with the proposed write check it would not have restarted (the read failed: ${result.code || 'unknown'})`
-  return `wake: with the proposed write check it would have held (${result.reason})`
+  return `wake: with the proposed write check it would have held (${formatHoldReason(result.reason)})`
 }
 
 const ageValid = (age: number, limit: number) => age >= 0 && age < limit
@@ -715,6 +720,7 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
       dryStarted = now
       dryTrigger = trigger
       const sync = initialSync ?? deps.restartFacts(now)
+      if (sync.recovering) return cancel()
       const syncReason = wakeNudgeHoldReason({ ...sync, restartOn: true, alone: 'alone', trigger, allowRestart })
       if (syncReason) return endDry({ trigger, outcome: 'held', reason: syncReason, ms: 0 })
       dryTimer = deps.setTimer(() => {
@@ -753,6 +759,7 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
             const doneNow = deps.now()
             if (dryExpiredReason(doneNow)) return holdPending(doneNow)
             const fresh = deps.restartFacts(doneNow)
+            if (fresh.recovering) return cancel()
             const reason = wakeNudgeHoldReason({ ...fresh, restartOn: true, alone: 'alone', trigger, allowRestart })
             if (reason) return endDry({ trigger, outcome: 'held', reason, ms: Math.max(0, doneNow - dryStarted) })
             endDry({ trigger, outcome: 'restart', ms: Math.max(0, doneNow - dryStarted) })
@@ -771,6 +778,7 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
         const resolvedNow = deps.now()
         const alone: WakeNudgeAloneState = dryExpiredReason(resolvedNow) ? 'unknown' : state
         const fresh = deps.restartFacts(resolvedNow)
+        if (fresh.recovering) return cancel()
         const reason = wakeNudgeHoldReason({ ...fresh, restartOn: true, alone, trigger, allowRestart })
         if (reason) return endDry({ trigger, outcome: 'held', reason, ms: Math.max(0, resolvedNow - dryStarted) })
         startWritesWait(resolvedNow, resolvedNow - dryStarted)
@@ -810,12 +818,15 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
       if (recorded || askingAlone || id != attempt) return
       const now = deps.now()
       const sync = deps.restartFacts(now)
+      if (sync.recovering) return cancel()
       const syncReason = wakeNudgeHoldReason({ ...sync, alone: 'alone', trigger, allowRestart })
       if (syncReason) return finish('held', now, { reason: syncReason, trigger, sync })
       askingAlone = true
       expiryTimer = deps.setTimer(() => {
         if (recorded || id != attempt) return
-        finish('held', deps.now(), { reason: 'other windows unknown', trigger })
+        const at = deps.now()
+        if (deps.restartFacts(at).recovering) return cancel()
+        finish('held', at, { reason: 'other windows unknown', trigger })
       }, WAKE_NUDGE_ALONE_TIMEOUT_MS)
       const onAlone = (state: WakeNudgeAloneState) => {
         if (recorded || id != attempt) return
@@ -823,6 +834,7 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
         const age = resolvedNow - now
         const alone: WakeNudgeAloneState = age >= 0 && age < WAKE_NUDGE_ALONE_TIMEOUT_MS ? state : 'unknown'
         const fresh = deps.restartFacts(resolvedNow)
+        if (fresh.recovering) return cancel()
         const reason = wakeNudgeHoldReason({ ...fresh, alone, trigger, allowRestart })
         if (reason) finish('held', resolvedNow, { reason, trigger, sync: fresh })
         else finish('restart', resolvedNow, { trigger })

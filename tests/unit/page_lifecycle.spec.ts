@@ -306,17 +306,22 @@ test('wake nudge: short hide, offline, or anonymous does nothing; qualifying hid
   expect(wakeNudgeAction({ hiddenMs: 20_000, online: true, anonymous: false, sinceRestartMs: 0 })).toBe('read')
 })
 
-test('wake nudge: wakeNudgePhoneApp accepts only the iPhone Home Screen app', () => {
-  const cases: [{ platform: string; standalone: unknown }, boolean, string][] = [
+test('wake nudge: wakeNudgePhoneApp accepts an iPhone whether or not standalone', () => {
+  const cases: [{ platform?: unknown; standalone?: unknown }, boolean, string][] = [
     [{ platform: 'iPhone', standalone: true }, true, 'iPhone Home Screen app'],
-    [{ platform: 'iPhone', standalone: false }, false, 'iPhone browser tab'],
-    [{ platform: 'iPhone', standalone: undefined }, false, 'standalone undefined'],
-    [{ platform: 'iPhone', standalone: 'true' }, false, 'non-boolean standalone'],
+    [{ platform: 'iPhone', standalone: false }, true, 'iPhone browser tab'],
+    [{ platform: 'iPhone', standalone: undefined }, true, 'iPhone with standalone undefined'],
+    [{ platform: 'iPhone', standalone: 'true' }, true, 'iPhone with non-boolean standalone'],
     [{ platform: 'iPad', standalone: true }, false, 'standalone iPad'],
+    [{ platform: 'iPad', standalone: false }, false, 'iPad browser'],
     [{ platform: 'MacIntel', standalone: true }, false, 'desktop-mode iPad or touch Mac'],
+    [{ platform: 'MacIntel', standalone: false }, false, 'Mac browser'],
     [{ platform: 'iPod', standalone: true }, false, 'iPod'],
     [{ platform: 'Linux armv8l', standalone: true }, false, 'non-iOS standalone app (Android/Linux)'],
     [{ platform: 'Win32', standalone: true }, false, 'non-iOS standalone app (Windows)'],
+    [{ platform: '', standalone: true }, false, 'empty platform'],
+    [{ platform: undefined, standalone: true }, false, 'missing platform'],
+    [{ standalone: true }, false, 'omitted platform'],
   ]
   for (const [input, expected, label] of cases) {
     expect(wakeNudgePhoneApp(input), label).toBe(expected)
@@ -513,7 +518,7 @@ test('wake nudge: log formatters produce the exact fixed lines for every outcome
     'wake: away 3m 12s; the read failed (unavailable); restart requested'
   )
   expect(formatWakeNudgeLog({ ...base, ms: 3_000, outcome: 'held', reason: "not the phone's app" }, { trigger: 'timer' })).toBe(
-    "wake: away 3m 12s; no answer in 3.0 s; restart held (not the phone's app)"
+    'wake: away 3m 12s; no answer in 3.0 s; restart held (not an iPhone)'
   )
   expect(formatWakeNudgeLog({ ...base, ms: 3_000, outcome: 'held', reason: 'the restart is off' }, { trigger: 'timer' })).toBe(
     'wake: away 3m 12s; no answer in 3.0 s; restart held (the restart is off)'
@@ -813,7 +818,7 @@ test('wake nudge runner: server op starting or read fulfilling while alone() is 
       'timer',
       "not the phone's app",
       [
-        "wake: away 1m; no answer in 3.0 s; restart held (not the phone's app)",
+        'wake: away 1m; no answer in 3.0 s; restart held (not an iPhone)',
         'wake: the read failed 3.0 s after the wake (unavailable)',
       ],
       0,
@@ -823,7 +828,7 @@ test('wake nudge runner: server op starting or read fulfilling while alone() is 
       { phoneApp: false },
       'unavailable',
       "not the phone's app",
-      ["wake: away 1m; the read failed (unavailable); restart held (not the phone's app)"],
+      ['wake: away 1m; the read failed (unavailable); restart held (not an iPhone)'],
       0,
     ],
     [
@@ -1343,6 +1348,9 @@ test('wake measure: formatWakeLateLog and formatWakeDryLog produce the exact dia
   expect(formatWakeDryLog({ trigger: 'unavailable', outcome: 'held', reason: 'a save or read under way', ms: 0 })).toBe(
     'wake: with the proposed write check it would have held (a save or read under way)'
   )
+  expect(formatWakeDryLog({ trigger: 'timer', outcome: 'held', reason: "not the phone's app", ms: 0 })).toBe(
+    'wake: with the proposed write check it would have held (not an iPhone)'
+  )
 })
 
 type PublishSnap = {
@@ -1436,7 +1444,7 @@ test('wake measure A: late answer after a timer hold logs once (answered, failed
     const h = makeMeasureHarness({ facts: nonPhone })
     h.runner.start(120_000, readDef.promise, true)
     h.clock.advance(3_000)
-    expect(h.logs).toEqual(["wake: away 2m; no answer in 3.0 s; restart held (not the phone's app)"])
+    expect(h.logs).toEqual(['wake: away 2m; no answer in 3.0 s; restart held (not an iPhone)'])
     expect(h.publishes, 'non-dry hold publishes at once').toEqual([
       { records: 1, measures: 0, restarts: 0, followups: 0 },
     ])
@@ -1445,7 +1453,7 @@ test('wake measure A: late answer after a timer hold logs once (answered, failed
     readDef.resolve()
     await flushMicrotasks()
     expect(h.logs).toEqual([
-      "wake: away 2m; no answer in 3.0 s; restart held (not the phone's app)",
+      'wake: away 2m; no answer in 3.0 s; restart held (not an iPhone)',
       'wake: the server answered 12.4 s after the wake',
     ])
     expect(h.publishes, 'late answer publishes again').toEqual([
@@ -1475,7 +1483,7 @@ test('wake measure A: late answer after a timer hold logs once (answered, failed
     readDef.reject(err)
     await flushMicrotasks()
     expect(h.logs).toEqual([
-      "wake: away 2m; no answer in 3.0 s; restart held (not the phone's app)",
+      'wake: away 2m; no answer in 3.0 s; restart held (not an iPhone)',
       `wake: the read failed 12.4 s after the wake (${codeLabel})`,
     ])
     expect(h.measures).toEqual([{ time: 100_000, hidden_ms: 120_000, late: { outcome: 'error', ms: 12_400, code: expectedCode } }])
@@ -1496,7 +1504,7 @@ test('wake measure A: late answer after a timer hold logs once (answered, failed
     expect(h.logs.length).toBe(1)
     h.clock.advance(1) // 60.000 s after wake
     expect(h.logs).toEqual([
-      "wake: away 2m; no answer in 3.0 s; restart held (not the phone's app)",
+      'wake: away 2m; no answer in 3.0 s; restart held (not an iPhone)',
       'wake: no answer 60 s after the wake',
     ])
     expect(h.measures).toEqual([{ time: 100_000, hidden_ms: 120_000, late: { outcome: 'timeout', ms: 60_000 } }])
@@ -1527,7 +1535,7 @@ test('wake measure A: late answer after a timer hold logs once (answered, failed
     second.resolve()
     await flushMicrotasks()
     expect(h.logs).toEqual([
-      "wake: away 2m; no answer in 3.0 s; restart held (not the phone's app)",
+      'wake: away 2m; no answer in 3.0 s; restart held (not an iPhone)',
       'wake: away 1m; the server answered in 0.5 s',
     ])
     h.clock.advance(60_000)
@@ -2260,7 +2268,7 @@ test('wake measure fix 2: clock jumped 59 s after timer hold then read resolves 
   expect(h.measures.at(-1)?.late).toEqual({ outcome: 'timeout', ms: 60_000 })
   expect(h.measures.at(-1)?.time, 'measure.time matches record.time').toBe(h.records[0]?.time)
   expect(h.logs).toEqual([
-    "wake: away 3m; no answer in 3.0 s; restart held (not the phone's app)",
+    'wake: away 3m; no answer in 3.0 s; restart held (not an iPhone)',
     'wake: no answer 60 s after the wake',
   ])
   expect(h.clock.pendingTimers()).toBe(0)
@@ -2281,7 +2289,7 @@ test('wake measure fix 2: clock jumped 59 s after timer hold then read rejects r
   expect(h.measures.at(-1)?.late).toEqual({ outcome: 'timeout', ms: 60_000 })
   expect(h.measures.at(-1)?.time, 'measure.time matches record.time').toBe(h.records[0]?.time)
   expect(h.logs).toEqual([
-    "wake: away 3m; no answer in 3.0 s; restart held (not the phone's app)",
+    'wake: away 3m; no answer in 3.0 s; restart held (not an iPhone)',
     'wake: no answer 60 s after the wake',
   ])
   expect(h.clock.pendingTimers()).toBe(0)
@@ -2491,7 +2499,7 @@ test('wake measure clock 1: no answer in 3.0 s followed by an answer dated 2.1 s
   h.clock.jump(-900) // clock now 2.1 s after wake (before the 3.0 s hold)
   readDef.resolve()
   await flushMicrotasks()
-  expect(h.logs).toEqual(["wake: away 3m; no answer in 3.0 s; restart held (not the phone's app)"])
+  expect(h.logs).toEqual(['wake: away 3m; no answer in 3.0 s; restart held (not an iPhone)'])
   expect(h.measures).toEqual([])
   expect(h.clock.pendingTimers()).toBe(0)
   h.clock.advance(65_000)
@@ -2517,7 +2525,7 @@ test('wake measure clock 1: late observation at exactly 60 s and beyond logs the
     await flushMicrotasks()
     expect(h.measures.at(-1)?.late, `jump=${jumpMs}/${settle}`).toEqual({ outcome: 'timeout', ms: 60_000 })
     expect(h.logs, `jump=${jumpMs}/${settle}`).toEqual([
-      "wake: away 3m; no answer in 3.0 s; restart held (not the phone's app)",
+      'wake: away 3m; no answer in 3.0 s; restart held (not an iPhone)',
       'wake: no answer 60 s after the wake',
     ])
     expect(h.clock.pendingTimers(), `jump=${jumpMs}/${settle}: cleared`).toBe(0)
@@ -3774,4 +3782,162 @@ test('start_ms: recordStartMs records first non-cache sync-enabled snapshot once
   for (const bad of [-0.1, -5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
     expect(recordStartMs(undefined, { fromCache: false, syncDisabled: false }, bad), `rejects ${bad}`).toBeUndefined()
   }
+})
+
+test('wake nudge recovering: sync recovering skips checkRestart on timer without recording or dispatching', async () => {
+  const h = makeMeasureHarness({
+    facts: () => ({ ...phoneClear(), recovering: true }),
+    alone: () => Promise.resolve('alone'),
+  })
+  h.runner.start(180_000, deferred().promise, true)
+  h.clock.advance(3_000)
+  expect(h.aloneCalls(), 'alone not called').toBe(0)
+  expect(h.restarts, 'zero dispatches').toEqual([])
+  expect(h.records, 'nothing recorded').toEqual([])
+  expect(h.logs, 'no wake log').toEqual([])
+  expect(h.clock.pendingTimers(), 'no lingering timers').toBe(0)
+})
+
+test('wake nudge recovering: sync recovering skips checkRestart on unavailable without recording or dispatching', async () => {
+  const h = makeMeasureHarness({
+    facts: () => ({ ...phoneClear(), recovering: true }),
+    alone: () => Promise.resolve('alone'),
+  })
+  const readDef = deferred<void>()
+  h.runner.start(180_000, readDef.promise, true)
+  h.clock.advance(10)
+  readDef.reject({ code: 'unavailable' })
+  await flushMicrotasks()
+  expect(h.aloneCalls(), 'alone not called').toBe(0)
+  expect(h.restarts, 'zero dispatches').toEqual([])
+  expect(h.records, 'nothing recorded').toEqual([])
+  expect(h.logs, 'no wake log').toEqual([])
+  expect(h.clock.pendingTimers(), 'no lingering timers').toBe(0)
+})
+
+test('wake nudge recovering: recovering becoming true during alone() cancels before dispatch on timer', async () => {
+  let recovering = false
+  const aloneDef = deferred<WakeNudgeAloneState>()
+  const h = makeMeasureHarness({
+    facts: () => ({ ...phoneClear(), recovering }),
+    alone: () => aloneDef.promise,
+  })
+  h.runner.start(180_000, deferred().promise, true)
+  h.clock.advance(3_000)
+  recovering = true
+  aloneDef.resolve('alone')
+  await flushMicrotasks()
+  expect(h.restarts, 'zero dispatches').toEqual([])
+  expect(h.records, 'nothing recorded').toEqual([])
+  expect(h.logs, 'no wake log').toEqual([])
+  expect(h.clock.pendingTimers(), 'no lingering timers').toBe(0)
+})
+
+test('wake nudge recovering: recovering becoming true during alone() cancels before dispatch on unavailable', async () => {
+  let recovering = false
+  const aloneDef = deferred<WakeNudgeAloneState>()
+  const h = makeMeasureHarness({
+    facts: () => ({ ...phoneClear(), recovering }),
+    alone: () => aloneDef.promise,
+  })
+  const readDef = deferred<void>()
+  h.runner.start(180_000, readDef.promise, true)
+  h.clock.advance(10)
+  readDef.reject({ code: 'unavailable' })
+  await flushMicrotasks()
+  recovering = true
+  aloneDef.resolve('alone')
+  await flushMicrotasks()
+  expect(h.restarts, 'zero dispatches').toEqual([])
+  expect(h.records, 'nothing recorded').toEqual([])
+  expect(h.logs, 'no wake log').toEqual([])
+  expect(h.clock.pendingTimers(), 'no lingering timers').toBe(0)
+})
+
+test('wake nudge recovering: recovering becoming true before alone() expiry cancels without recording', async () => {
+  let recovering = false
+  const h = makeMeasureHarness({
+    facts: () => ({ ...phoneClear(), recovering }),
+    alone: () => deferred<WakeNudgeAloneState>().promise,
+  })
+  h.runner.start(180_000, deferred().promise, true)
+  h.clock.advance(3_000)
+  recovering = true
+  h.clock.advance(1_000)
+  expect(h.restarts, 'zero dispatches').toEqual([])
+  expect(h.records, 'nothing recorded').toEqual([])
+  expect(h.logs, 'no wake log').toEqual([])
+  expect(h.clock.pendingTimers(), 'no lingering timers').toBe(0)
+})
+
+test('wake nudge recovering: recovering becoming true during dry alone() cancels dry decision and flushes held publish', async () => {
+  let recovering = false
+  const aloneDef = deferred<WakeNudgeAloneState>()
+  const h = makeMeasureHarness({
+    facts: () => ({ ...phoneOff(), recovering }),
+    alone: () => aloneDef.promise,
+  })
+  h.runner.start(180_000, deferred().promise, true)
+  h.clock.advance(3_000)
+  recovering = true
+  aloneDef.resolve('alone')
+  await flushMicrotasks()
+  expect(h.restarts, 'zero dispatches').toEqual([])
+  expect(h.measures, 'no dry measurement emitted').toEqual([])
+  expect(h.logs.length, 'only initial held log').toBe(1)
+  expect(h.publishes.length, 'deferred publish flushed on cancel').toBe(1)
+})
+
+test('wake nudge recovering: recovering becoming true during dry waitForPendingWrites() cancels dry decision and flushes held publish', async () => {
+  let recovering = false
+  const waitDef = deferred<void>()
+  const h = makeMeasureHarness({
+    facts: () => ({ ...phoneOff(), recovering }),
+    alone: () => Promise.resolve('alone'),
+    wait: () => waitDef.promise,
+  })
+  h.runner.start(180_000, deferred().promise, true)
+  h.clock.advance(3_000)
+  await flushMicrotasks()
+  recovering = true
+  waitDef.resolve()
+  await flushMicrotasks()
+  expect(h.restarts, 'zero dispatches').toEqual([])
+  expect(h.measures, 'no dry measurement emitted').toEqual([])
+  expect(h.logs.length, 'only initial held log').toBe(1)
+  expect(h.publishes.length, 'deferred publish flushed on cancel').toBe(1)
+})
+
+test('wake nudge recovering: an in-flight read settling before checkRestart still records ok', async () => {
+  let recovering = false
+  const h = makeMeasureHarness({
+    facts: () => ({ ...phoneClear(), recovering }),
+    alone: () => Promise.resolve('alone'),
+  })
+  const readDef = deferred<void>()
+  h.runner.start(180_000, readDef.promise, true)
+  h.clock.advance(200)
+  recovering = true
+  readDef.resolve()
+  await flushMicrotasks()
+  expect(h.restarts, 'zero dispatches').toEqual([])
+  expect(h.records.map(r => r.outcome), 'read answer recorded').toEqual(['ok'])
+  expect(h.clock.pendingTimers(), 'no lingering timers').toBe(0)
+})
+
+test('wake nudge recovering: an in-flight read rejecting before checkRestart still records error', async () => {
+  let recovering = false
+  const h = makeMeasureHarness({
+    facts: () => ({ ...phoneClear(), recovering }),
+    alone: () => Promise.resolve('alone'),
+  })
+  const readDef = deferred<void>()
+  h.runner.start(180_000, readDef.promise, true)
+  h.clock.advance(200)
+  recovering = true
+  readDef.reject({ code: 'permission-denied' })
+  await flushMicrotasks()
+  expect(h.restarts, 'zero dispatches').toEqual([])
+  expect(h.records.map(r => r.outcome), 'read error recorded').toEqual(['error'])
+  expect(h.clock.pendingTimers(), 'no lingering timers').toBe(0)
 })

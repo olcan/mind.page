@@ -149,16 +149,26 @@ Notes on driving the app from tests:
   witness); the 30-minute resume probe (`RESUME_PROBE_AFTER_MS`), deferred offline resume, pending-write
   `sync_time` guard, and live server signal (`_server_current`); and the 20 s / 3 s wake nudge
   (released: wake read and console line on every eligible device, NO stream restart —
-  `WAKE_NUDGE_RESTART = false`; both restarts stay built and tested under iPhone Home Screen app +
-  alone + local guards via `window._wake_nudge_restart = true`: silent-cut recovery with ordered
-  header console logs, healthy-channel no-restart, 30-minute slow-channel probe left alone with one
-  caller read, post-commit Write ACK held so a newer server edit is not overwritten, fast
-  `unavailable` restart when offline/in backoff, hidden save under way holding restart,
-  desktop/non-phone-app held with zero dispatches, released defaults holding both timer and
-  `unavailable` restarts in the phone app with dry-decision logging, another open window holding
-  restart until closed, standalone probe takeover ignoring a late `unavailable` rejection, the
-  switch-off phone-app measurement row (held, dry would-have-restarted, and late answer when the
-  cut ends), and a raw-SDK write with held acknowledgement keeping the page counter zero so the
+  `WAKE_NUDGE_RESTART = false`; with `window._wake_nudge_restart = true`, live restarts run in the
+  iPhone's Home Screen app alone (`standalone === true`); in an iPhone browser (`standalone !==
+  true`), `restartOn` stays `false` even with the switch set so the page only measures what the
+  restart's checks would have decided (the `dry` record and late timed read, with zero dispatches;
+  live browser restarts need the owner's explicit acceptance of the late-arrival overwrite risk and
+  passing the ~20-stall decision checkpoint in `issues/Wake Sync Backfills.md`); with a second
+  window or pane of the app in the same lock scope it holds, and on all platforms recovery skips
+  starting the wake nudge while preserving a due 30-minute probe: silent-cut recovery with ordered
+  header console logs (Home Screen app), healthy-channel no-restart, 30-minute slow-channel probe
+  sharing the read, post-commit Write ACK held so a newer server edit is not overwritten, fast
+  `unavailable` restart when offline/in backoff, hidden save under way holding restart, non-iPhone
+  held with zero dispatches (explicit `MacIntel`, wire token `not the phone's app`, console line
+  `not an iPhone`), iPhone browser measurement regression (closed peer tab's unacknowledged edit `X`
+  stays un-replayed over `Y` with one send and zero dispatches, clean solo leg records `dry:
+  restart` with zero dispatches even with the switch on, ordered wake log sequence, and
+  `installServerReadSpy` confirms zero new instance reads across a post-`pagehide` recovery return),
+  released defaults holding both timer and `unavailable` restarts with dry-decision logging, another
+  open window holding restart until closed, standalone probe takeover ignoring a late `unavailable`
+  rejection, the switch-off measurement row (held, dry would-have-restarted, and late answer when
+  the cut ends), and a raw-SDK write with held acknowledgement keeping the page counter zero so the
   dry decision holds for pending writes; see `docs/mind_page.md` for the rule and risks).
 
 Each item's golden is reviewed like any diff: if a change is intended, run `test:e2e:update` and

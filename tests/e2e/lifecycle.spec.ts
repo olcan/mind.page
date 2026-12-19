@@ -1784,6 +1784,13 @@ const asPhoneApp = (page: Page) =>
     Object.defineProperty(navigator, 'standalone', { get: () => true, configurable: true })
   })
 
+// Same iPhone platform without Home Screen standalone (an iPhone browser tab)
+const asPhoneBrowser = (page: Page) =>
+  page.addInitScript(() => {
+    Object.defineProperty(navigator, 'platform', { get: () => 'iPhone', configurable: true })
+    Object.defineProperty(navigator, 'standalone', { get: () => false, configurable: true })
+  })
+
 test('wake nudge: a silent cut after a 3-minute hide stalls with the switch on and recovers via restart without reloading', async ({
   page,
 }) => {
@@ -2410,7 +2417,10 @@ test('wake nudge: a hidden save under way holds the restart until it settles', a
   }
 })
 
-test('wake nudge: outside the phone app, a silent cut holds the restart with zero dispatches and logs the reason', async ({ page }) => {
+test('wake nudge: outside an iPhone, a silent cut holds the restart with zero dispatches and logs the reason', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel', configurable: true })
+  })
   const cut = await installSilentCut(page)
   const debugLogs: string[] = []
   page.on('console', msg => {
@@ -2418,11 +2428,13 @@ test('wake nudge: outside the phone app, a silent cut holds the restart with zer
   })
   try {
     await loadReturning(page)
-    await instanceRecorded(page)
+    const instanceId = await instanceRecorded(page)
+    expect(await page.evaluate(() => navigator.platform), 'explicit non-iPhone platform').toBe('MacIntel')
     const before = await page.evaluate(() => window._init_time)
     await cut.arm()
     cut.release()
     await page.evaluate(() => {
+      window._wake_nudge_restart = true
       ;(window as any).__e2e_online_dispatches = 0
       window.addEventListener('online', () => (window as any).__e2e_online_dispatches++)
     })
@@ -2430,15 +2442,269 @@ test('wake nudge: outside the phone app, a silent cut holds the restart with zer
     await setVisibility(page, 'visible', 180_000)
     await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 8_000 }).toBe('held')
     const nudge = await page.evaluate(() => window._wake_nudge)
-    expect(nudge?.reason).toBe("not the phone's app")
+    expect(nudge?.reason, 'published hold token stays unchanged').toBe("not the phone's app")
     expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'zero synthetic online dispatches').toBe(0)
     expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
-    const heldRe = /^wake: away 3m; no answer in \d+\.\d s; restart held \(not the phone's app\)$/
+    const heldRe = /^wake: away 3m; no answer in \d+\.\d s; restart held \(not an iPhone\)$/
     const wakeLines = debugLogs.filter(l => l.startsWith('wake: '))
     expect(wakeLines.length, 'exactly one wake log line').toBe(1)
-    expect(wakeLines[0], 'held log line with reason').toMatch(heldRe)
+    expect(wakeLines[0], 'held log line with corrected human-readable reason').toMatch(heldRe)
+    await expect
+      .poll(async () => (await instanceRecord(instanceId)).wakes?.at(-1)?.reason ?? null, { timeout: 10_000 })
+      .toBe("not the phone's app")
   } finally {
     await cut.stop()
+  }
+})
+
+test("wake nudge: in an iPhone browser (not standalone), a closed peer tab's unacknowledged edit stays un-replayed, clean solo wakes measure dry restart with zero dispatches even with the switch on, and recovery skips the nudge", async ({
+  page,
+  context,
+}) => {
+  await asPhoneBrowser(page)
+  await installServerReadSpy(page)
+  const itemId = `e2e_wake_browser_${Date.now()}`
+  const label = `#${itemId}`
+  const INITIAL = `${label}\ninitial`
+  const X = `${label}\npeer_tab_edit_X`
+  const Y = `${label}\nother_device_edit_Y`
+  await writeAliceItem(itemId, INITIAL)
+
+  const cut = await installSilentCut(page)
+  const writeAck = await installWriteAckHold(page, itemId)
+  const { decryptWithSecret } = await import('../../src/crypto.js')
+  const serverText = async () => {
+    const snap = await firestore().doc(`items/${itemId}`).get()
+    expect(snap.exists, 'item exists on server').toBe(true)
+    return JSON.parse(await decryptWithSecret(snap.data()!.cipher, secretFor(ALICE, PHRASE))).text as string
+  }
+  const waitWritesClean = () =>
+    page.evaluate(() =>
+      Promise.race([
+        window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for pending writes')), 10_000)),
+      ])
+    )
+  const pageErrors: string[] = []
+  const consoleErrors: string[] = []
+  const debugLogs: string[] = []
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+  const projectId = laneProjectId()
+  let peer: Page | null = null
+  const tabLockCount = () =>
+    page.evaluate(async () => (await navigator.locks.query()).held?.filter(l => l.name?.startsWith('mindpage-tab:')).length ?? 0)
+  try {
+    await loadReturning(page)
+    const instanceId = await instanceRecorded(page)
+    const instanceReadCount = () =>
+      page.evaluate(
+        id => ((window as any).__e2e_server_reads as string[]).filter(p => p === `instances/${id}`).length,
+        instanceId
+      )
+    await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', label), { timeout: 15_000 }).toBe(INITIAL)
+    await waitForStartupSettled(page)
+    page.on('pageerror', e => pageErrors.push(e.message))
+    page.on('console', msg => {
+      if (msg.type() === 'debug') debugLogs.push(msg.text())
+      if (msg.type() !== 'error') return
+      if (isEmulatorChannel400({ text: msg.text(), location: msg.location(), argsCount: msg.args().length }, { emulatorHost, projectId })) return
+      consoleErrors.push(msg.text())
+    })
+    expect(
+      await page.evaluate(() => ({ platform: navigator.platform, standalone: (navigator as { standalone?: unknown }).standalone })),
+      'emulated iPhone browser tab (not standalone)'
+    ).toEqual({ platform: 'iPhone', standalone: false })
+    const before = await page.evaluate(() => window._init_time)
+
+    await cut.arm()
+    cut.release()
+    const handshakesAtCut = cut.stats().handshakes
+    await page.evaluate(() => {
+      ;(window as any).__e2e_online_dispatches = 0
+      window.addEventListener('online', () => (window as any).__e2e_online_dispatches++)
+    })
+
+    // 1. Released default (switch off): held as restart-off (not platform), measures dry restart with zero dispatches
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 8_000 }).toBe('held')
+    const nudge1 = await page.evaluate(() => window._wake_nudge!)
+    expect(nudge1.reason, 'iPhone browser holds for switch off, not platform').toBe('the restart is off')
+    await expect.poll(() => page.evaluate(() => window._wake_nudge_measure?.dry?.outcome ?? null), { timeout: 5_000 }).toBe('restart')
+    expect(await instanceReadCount(), 'server-read spy saw the wake instance read').toBeGreaterThanOrEqual(1)
+    expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'zero dispatches with switch off').toBe(0)
+    expect(cut.stats().handshakes, 'no Listen stream restart with switch off').toBe(handshakesAtCut)
+    await waitWritesClean()
+
+    // 2. Even with window._wake_nudge_restart = true, an open peer tab B yields dry held (another window) and zero dispatches
+    peer = await context.newPage()
+    await peer.goto('/')
+    await waitForApp(peer)
+    await expect.poll(() => peer!.evaluate(l => window._item(l, true)?.text ?? '', label), { timeout: 15_000 }).toBe(INITIAL)
+    await expect.poll(tabLockCount, { timeout: 15_000 }).toBe(2)
+    await waitWritesClean()
+    await page.evaluate(() => {
+      window._wake_nudge_restart = true
+    })
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            prev => (window._wake_nudge && window._wake_nudge.time !== prev ? window._wake_nudge.outcome : null),
+            nudge1.time
+          ),
+        { timeout: 8_000 }
+      )
+      .toBe('held')
+    const nudge2 = await page.evaluate(() => window._wake_nudge!)
+    expect(nudge2.reason, 'browser stays measurement-only even with switch on').toBe('the restart is off')
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            t => (window._wake_nudge_measure?.time === t ? window._wake_nudge_measure.dry : null),
+            nudge2.time
+          ),
+        { timeout: 5_000 }
+      )
+      .toMatchObject({ outcome: 'held', reason: 'another window' })
+    expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'zero dispatches while second tab is open').toBe(0)
+    await waitWritesClean()
+
+    // 3. Peer tab B writes X through A's connection (ACK held on A), B closes after commit, another device writes Y;
+    //    A wakes alone with the switch ON: dry check holds for pending writes, ZERO dispatches, X sent once, final Y preserved
+    writeAck.hold()
+    await peer.evaluate(([l, text]) => void window._item(l, true)!.write(text, ''), [label, X] as const)
+    await expect.poll(serverText, { timeout: 10_000 }).toBe(X)
+    expect(writeAck.posts(), 'A actually sent B edit once').toBe(1)
+    expect((await saveState(page, label))?.saving, 'A has no local item save of its own').toBeFalsy()
+
+    await peer.close()
+    peer = null
+    await expect.poll(tabLockCount, { timeout: 10_000 }).toBe(1)
+
+    await writeAliceItem(itemId, Y)
+    expect(await serverText(), 'server now holds Y').toBe(Y)
+
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            prev => (window._wake_nudge && window._wake_nudge.time !== prev ? window._wake_nudge.outcome : null),
+            nudge2.time
+          ),
+        { timeout: 8_000 }
+      )
+      .toBeTruthy()
+    const nudge3 = await page.evaluate(() => window._wake_nudge!)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            t => (window._wake_nudge_measure?.time === t ? window._wake_nudge_measure.dry?.outcome ?? null : null),
+            nudge3.time
+          ),
+        { timeout: 5_000 }
+      )
+      .toBeTruthy()
+    const dry3 = await page.evaluate(() => window._wake_nudge_measure?.dry ?? null)
+
+    writeAck.release()
+    await waitWritesClean()
+    expect(
+      {
+        outcome: nudge3.outcome,
+        reason: nudge3.reason ?? null,
+        dryOutcome: dry3?.outcome ?? null,
+        dryReason: dry3?.outcome === 'held' ? dry3.reason : null,
+        dispatches: await page.evaluate(() => (window as any).__e2e_online_dispatches),
+        handshakes: cut.stats().handshakes,
+        posts: writeAck.posts(),
+        server: await serverText(),
+      },
+      'closed peer unacknowledged write stayed un-replayed (one send of X, final Y, zero dispatches, dry pending-writes hold)'
+    ).toEqual({
+      outcome: 'held',
+      reason: 'the restart is off',
+      dryOutcome: 'held',
+      dryReason: 'could not confirm pending writes cleared',
+      dispatches: 0,
+      handshakes: handshakesAtCut,
+      posts: 1,
+      server: Y,
+    })
+
+    // 4. Clean solo wake in the iPhone browser EVEN WITH THE SWITCH SET: records dry restart with ZERO dispatches
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            prev => (window._wake_nudge && window._wake_nudge.time !== prev ? window._wake_nudge.outcome : null),
+            nudge3.time
+          ),
+        { timeout: 8_000 }
+      )
+      .toBe('held')
+    const nudge4 = await page.evaluate(() => window._wake_nudge!)
+    expect(nudge4.reason, 'clean solo browser wake still does not dispatch even with switch on').toBe('the restart is off')
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            t => (window._wake_nudge_measure?.time === t ? window._wake_nudge_measure.dry?.outcome ?? null : null),
+            nudge4.time
+          ),
+        { timeout: 5_000 }
+      )
+      .toBe('restart')
+    expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'zero synthetic online dispatches on clean solo browser wake').toBe(0)
+    expect(cut.stats().handshakes, 'no Listen stream restart on clean solo browser wake').toBe(handshakesAtCut)
+    expect(writeAck.posts(), 'X still sent once only').toBe(1)
+    expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
+
+    // Exact filtered wake console sequence across all four phases (order and count, no duplicates or reordering)
+    const wakeLines = () => debugLogs.filter(l => l.startsWith('wake: '))
+    await expect.poll(() => wakeLines().length, { timeout: 10_000 }).toBe(8)
+    const lines = wakeLines()
+    const restartOffRe = /^wake: away 3m; no answer in \d+\.\d s; restart held \(the restart is off\)$/
+    expect(lines[0], 'log 0: switch-off hold').toMatch(restartOffRe)
+    expect(lines[1], 'log 1: switch-off dry restart').toBe('wake: with the proposed write check it would have requested a restart')
+    expect(lines[2], 'log 2: open-peer hold').toMatch(restartOffRe)
+    expect(lines[3], 'log 3: open-peer dry hold').toBe('wake: with the proposed write check it would have held (another window)')
+    expect(lines[4], 'log 4: closed-peer hold').toMatch(restartOffRe)
+    expect(lines[5], 'log 5: closed-peer dry pending-writes hold').toBe(
+      'wake: with the proposed write check it would have held (could not confirm pending writes cleared)'
+    )
+    expect(lines[6], 'log 6: clean solo hold with switch on').toMatch(restartOffRe)
+    expect(lines[7], 'log 7: clean solo dry restart with switch on').toBe(
+      'wake: with the proposed write check it would have requested a restart'
+    )
+
+    // 5. Recovery return skips the wake nudge (verified via installServerReadSpy: zero increment across 3m return, no sleep)
+    const readsBeforeRecovery = await instanceReadCount()
+    expect(readsBeforeRecovery, 'earlier wake instance reads were observed by spy').toBeGreaterThanOrEqual(4)
+    await page.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false }))
+    })
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    await expect(page.locator('.background.visible .modal'), 'recovery warning opens on post-pagehide return').toBeVisible({ timeout: 5_000 })
+    expect(await instanceReadCount(), 'zero new instance server reads across recovery return').toBe(readsBeforeRecovery)
+    expect(await page.evaluate(() => window._wake_nudge?.time ?? null), 'no wake nudge started while recovering').toBe(nudge4.time)
+    expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'zero dispatches throughout').toBe(0)
+    expect(pageErrors, 'no pageerror').toEqual([])
+    expect(consoleErrors, 'no console error').toEqual([])
+  } finally {
+    if (peer) await peer.close().catch(() => {})
+    await writeAck.stop()
+    await cut.stop()
+    await firestore().collection('items').doc(itemId).delete().catch(() => {})
   }
 })
 

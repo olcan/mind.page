@@ -5340,6 +5340,7 @@
   let nudgingOnline = false // skips our own onOnline while a synthetic `online` event restarts Firestore
   let wakeHideUnsent: WakeUnsent | undefined, wakeAttemptUnsent: { hide?: WakeUnsent; woke: WakeUnsent } | undefined
   const ownWrites = createOwnWriteTracker()
+  const pageRecovering = () => pageReturn.hasPendingHide() || !!recoveryPrompt || reloading || reloading_after_restore
   const wakeNudge = createWakeNudgeRunner({
     now: Date.now,
     setTimer: (fn, ms) => setTimeout(fn, ms),
@@ -5349,12 +5350,15 @@
         platform: navigator.platform,
         standalone: (navigator as { standalone?: unknown }).standalone,
       }),
-      restartOn: WAKE_NUDGE_RESTART || window['_wake_nudge_restart'] === true,
+      restartOn:
+        (WAKE_NUDGE_RESTART || window['_wake_nudge_restart'] === true) &&
+        (navigator as { standalone?: unknown }).standalone === true,
       visible: document.visibilityState == 'visible',
       online: navigator.onLine,
       sinceRestartMs: now - lastWakeRestartAt,
       serverOpsInFlight,
       hiddenOwes: hiddenPersistence.owesAny(),
+      recovering: pageRecovering(),
     }),
     alone: () => queryTabLocks().then(wakeNudgeAloneFromLocks),
     onRecord: (facts, trigger) => {
@@ -5409,7 +5413,7 @@
     wakeHideUnsent = undefined
     const hiddenMs = instance.hidden_time ? instance.visible_time - instance.hidden_time : 0
     const due = resumeSchedule.shown({ hiddenMs, online: navigator.onLine, anonymous })
-    const nudge = window['_wake_nudge_off'] || !instanceId
+    const nudge = window['_wake_nudge_off'] || !instanceId || pageRecovering()
       ? 'none'
       : wakeNudgeAction({ hiddenMs, online: navigator.onLine, anonymous, sinceRestartMs: Date.now() - lastWakeRestartAt })
     // unwrapped: the nudge's / probe's own read must not hold its own restart
