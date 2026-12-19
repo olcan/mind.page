@@ -87,7 +87,7 @@ const STRIP_KEYS: [string, string][] = [
   ['right', 'Right'],
   ['create', 'Shift+Enter'],
 ]
-const ABOVE_NAMES = ['outdent', 'indent', 'done']
+const ABOVE_NAMES = ['escape', 'slash', 'underscore', 'hash', 'backtick', 'percent', 'outdent', 'indent', 'done']
 // the #vault item's sparkle: 14 px from the right edge, 10 px from the bottom, 24 px wide and
 // high (the reload button is its mirror at the left). The numbers are its rule's in vault.md;
 // the items' own table (mind.items tests/key_buttons_test.js) holds the button's to that rule
@@ -128,22 +128,26 @@ const tap = (page: Page, row = BAR) => async (name: string) => {
 const keyboard = (page: Page, state: 'up' | 'follows' | 'down') =>
   page.evaluate(([state, px]) => {
     const view = window.visualViewport!
-    const kept = ((window as any).__kept ??= { tall: window.innerHeight, inner: Object.getOwnPropertyDescriptor(window, 'innerHeight')! })
+    const kept = ((window as any).__kept ??= { tall: window.innerHeight, inner: Object.getOwnPropertyDescriptor(window, 'innerHeight') })
     const short = () => kept.tall - (px as number)
     if (state == 'down') delete (view as any).height
     else Object.defineProperty(view, 'height', { configurable: true, get: short })
-    Object.defineProperty(window, 'innerHeight', state == 'follows' ? { configurable: true, get: short } : kept.inner)
+    if (state == 'follows') Object.defineProperty(window, 'innerHeight', { configurable: true, get: short })
+    else if (kept.inner) Object.defineProperty(window, 'innerHeight', kept.inner)
+    else delete (window as any).innerHeight
+    if (state == 'down') delete (window as any).__kept
     view.dispatchEvent(new Event('resize'))
     return [view.height, window.innerHeight]
   }, [state, KEYBOARD_PX] as const)
-// a row's place and buttons: each button's box, and whether a finger at its centre hits it
+// a row's place and visible buttons: each button's box, and whether a finger at its centre hits it
 const rowLook = (page: Page, row: string) =>
   page.evaluate(row => {
     const bar = document.querySelector(row)!
     const box = bar.getBoundingClientRect()
+    const visible = Array.from(bar.children).filter(button => !(button as HTMLElement).hidden)
     return {
-      names: Array.from(bar.children, button => (button as HTMLElement).dataset.key),
-      buttons: Array.from(bar.children, button => {
+      names: visible.map(button => (button as HTMLElement).dataset.key),
+      buttons: visible.map(button => {
         const box = button.getBoundingClientRect()
         const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)
         return [box.width, box.height, hit === button || button.contains(hit)]
@@ -5017,4 +5021,425 @@ test.describe('wide touch single-row bar', () => {
       }
     }
   })
+})
+
+test('keyboard row inserts characters, matches typing in box and editor, undoes, runs Escape, and adapts across widths', async ({
+  page,
+  browser,
+  browserName,
+}) => {
+  const PHONE_UA =
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.5 Mobile/15E148 Safari/604.1'
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+  const pageErrors: string[] = []
+  let reloading = false
+  const isWebKitReloadAbort = (err: Error) =>
+    browserName === 'webkit' &&
+    reloading &&
+    (err.message.startsWith(`/${emulatorHost}/google.firestore.v1.Firestore/`) ||
+      err.message.startsWith(`Fetch API cannot load http://${emulatorHost}/google.firestore.v1.Firestore/`)) &&
+    /\/(Listen|Write)\/channel\?.* due to access control checks\.$/.test(err.message)
+  const attachErrorWatch = (p: Page) => {
+    p.on('pageerror', err => {
+      if (!isWebKitReloadAbort(err)) pageErrors.push(err.message)
+    })
+  }
+  attachErrorWatch(page)
+
+  const uniq = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+  const tagSuffix = `e2e_kb_tag_${uniq}`
+  const tagFixture = `#${tagSuffix}`
+  const editFixture = `#e2e_kb_edit_${uniq}`
+  const editInitial = `${editFixture}\nhello world`
+  const created = [tagFixture, editFixture]
+  let phoneCtx: BrowserContext | null = null
+
+  try {
+    reloading = true
+    try {
+      await loadAdmin(page)
+    } finally {
+      reloading = false
+    }
+    if (await page.evaluate(() => !!window._item('#key_buttons', true))) {
+      const current = await page.evaluate(
+        () =>
+          (window as any)._key_buttons?.disposed === false &&
+          (window as any)._key_buttons?.code === (window._item('#key_buttons', true) as any)?.deephash
+      )
+      if (!current) {
+        let out: string | null | undefined
+        const result = page
+          .evaluate(
+            text =>
+              Promise.resolve(window._create(text, { command: true, return_alerts: true })).then(out =>
+                typeof out == 'string' ? out : null
+              ),
+            '/_update key_buttons'
+          )
+          .then(r => (out = r))
+        const settledOr = (button: string) => async () =>
+          out !== undefined || (await page.locator('.modal').getByText(button, { exact: true }).isVisible())
+        await expect.poll(settledOr('OK'), { message: '/_update key_buttons', timeout: 120_000 }).toBe(true)
+        if (out === undefined) {
+          await page.locator('.modal').getByText('OK', { exact: true }).click()
+          await expect.poll(settledOr('Skip'), { message: '/_update key_buttons after OK', timeout: 30_000 }).toBe(true)
+          if (out === undefined) await page.locator('.modal').getByText('Skip', { exact: true }).click()
+          await result
+        }
+        expect(out ?? null, '/_update key_buttons succeeded').toBeNull()
+      }
+    } else {
+      expect(await install(page, 'key_buttons'), '/_install key_buttons').toBeNull()
+    }
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const raw = (window.__items as any[]).find(i => i.label == '#key_buttons')
+            return !!raw && !!raw.savedId && !raw.saving && !raw.saveTask && !(raw.unackedWrites?.length ?? 0)
+          }),
+        { message: '#key_buttons writes settled', timeout: 60_000 }
+      )
+      .toBe(true)
+
+    await page.evaluate(
+      ([t1, t2]) => {
+        void window._create(t1)
+        void window._create(t2)
+      },
+      [`${tagFixture} keyboard row tag fixture`, editInitial] as const
+    )
+    await expect
+      .poll(
+        () => page.evaluate(labels => labels.every(l => !!window._item(l, true)?.saved_id), created),
+        { message: 'fixture items saved', timeout: 60_000 }
+      )
+      .toBe(true)
+
+    phoneCtx = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      deviceScaleFactor: 2,
+      isMobile: true,
+      hasTouch: true,
+      userAgent: PHONE_UA,
+    })
+    const phone = await phoneCtx.newPage()
+    attachErrorWatch(phone)
+    reloading = true
+    try {
+      await loadAdmin(phone)
+    } finally {
+      reloading = false
+    }
+    expect(await phone.evaluate(() => matchMedia('(pointer: coarse)').matches), 'coarse pointer').toBe(true)
+    await expect(phone.locator(BAR)).toBeVisible()
+    const LOOK: Look = await phone.evaluate(() => (window._item('#key_buttons', true) as any).eval('KEY_BUTTONS_LOOK'))
+    const above = phone.locator(ABOVE)
+    const press = tap(phone, ABOVE)
+    const box = phone.locator('#textarea-mindbox')
+
+    const focusBoxWithKeyboard = async () => {
+      await phone.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus())
+      await expect(box).toBeFocused()
+      await keyboard(phone, 'up')
+      await expect(above).toBeVisible()
+    }
+    const setCaret = (selector: string, start: number, end = start) =>
+      phone.evaluate(
+        ([sel, s, e]) => {
+          const el = document.querySelector(sel) as HTMLTextAreaElement
+          el.setSelectionRange(s, e)
+        },
+        [selector, start, end] as const
+      )
+    const getCaret = (selector: string) =>
+      phone.evaluate(sel => {
+        const el = document.querySelector(sel) as HTMLTextAreaElement
+        return [el.selectionStart, el.selectionEnd] as [number, number]
+      }, selector)
+    const boxSnapshot = () =>
+      phone.evaluate(() => {
+        const el = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+        const marks = Array.from(document.querySelectorAll('.header .backdrop mark'), m => m.textContent)
+        const matching = document.querySelector('.header .status .counts .matching')?.textContent?.trim() ?? null
+        const target = (document.querySelector('.container.target mark.label') as HTMLElement | null)?.title ?? null
+        return {
+          value: el.value,
+          applied: (window as any)._mindboxApplied ?? null,
+          marks,
+          matching,
+          target,
+        }
+      })
+
+    // ---- Phase 1: MindBox — hash & slash live behavior vs typing, all 5 character keys, undo, Escape
+    await focusBoxWithKeyboard()
+
+    // 1a. Typed `#tag`: record what MindBox does on input (backdrop <mark>, search ranking, matching count, applied query)
+    await phone.keyboard.type(tagFixture)
+    await expect.poll(() => phone.evaluate(() => (window as any)._mindboxApplied), { message: 'typed #tag applied' }).toBe(tagFixture)
+    const typedHash = await boxSnapshot()
+    expect(typedHash.marks, 'typed #tag highlighted in backdrop').toContain(tagFixture)
+    expect(typedHash.matching, 'typed #tag shows matching item count').toMatch(/1 matching item/)
+    expect(typedHash.target, 'typed #tag targets fixture item').toBe(tagFixture)
+
+    // Clear and repeat using the keyboard row's `#` button
+    await phone.evaluate(() => (window as any).MindBox.set(''))
+    await expect.poll(() => phone.evaluate(() => (window as any)._mindboxApplied)).toBe('')
+    await focusBoxWithKeyboard()
+    await press('hash')
+    await expect(box, 'MindBox keeps focus after tapping #').toBeFocused()
+    await expect(box).toHaveValue('#')
+    expect(await getCaret('#textarea-mindbox')).toEqual([1, 1])
+    await phone.keyboard.type(tagSuffix)
+    await expect.poll(() => phone.evaluate(() => (window as any)._mindboxApplied), { message: 'tapped #tag applied' }).toBe(tagFixture)
+    const tappedHash = await boxSnapshot()
+    expect(tappedHash, 'tapped # produces identical MindBox backdrop, search and target state as typing #').toEqual(typedHash)
+
+    // 1b. Typed `/` vs tapped `/` (leading slash disables search and enters command mode)
+    await setCaret('#textarea-mindbox', 0, tagFixture.length)
+    await phone.keyboard.type('/')
+    await expect.poll(() => phone.evaluate(() => (window as any)._mindboxApplied), { message: 'typed / applied' }).toBe('/')
+    const typedSlash = await boxSnapshot()
+    expect(typedSlash.matching, 'typed / disables search matching').toBeNull()
+    expect(typedSlash.target, 'typed / clears search target').toBeNull()
+
+    // Restore active search match, select all, and tap `/` to verify selection replacement + search disable
+    await phone.evaluate(q => (window as any).MindBox.set(q), tagFixture)
+    await expect.poll(() => phone.evaluate(() => (window as any)._mindboxApplied)).toBe(tagFixture)
+    await focusBoxWithKeyboard()
+    await setCaret('#textarea-mindbox', 0, tagFixture.length)
+    await press('slash')
+    await expect(box, 'MindBox keeps focus after tapping /').toBeFocused()
+    await expect(box).toHaveValue('/')
+    expect(await getCaret('#textarea-mindbox')).toEqual([1, 1])
+    await expect.poll(() => phone.evaluate(() => (window as any)._mindboxApplied), { message: 'tapped / applied' }).toBe('/')
+    const tappedSlash = await boxSnapshot()
+    expect(tappedSlash, 'tapped / produces identical MindBox command-mode state as typing /').toEqual(typedSlash)
+
+    // Compose `/_times` using tapped `_` + typed `times` + tapped `done` to confirm built-in command execution
+    await press('underscore')
+    await expect(box, 'MindBox keeps focus after tapping _').toBeFocused()
+    await expect(box).toHaveValue('/_')
+    await phone.keyboard.type('times')
+    await press('done')
+    const modal = phone.locator('.modal')
+    await expect(modal, '/_times command ran from tapped / and _').toBeVisible()
+    await expect(modal).toContainText('/_times: no item selected')
+    await phone.keyboard.press('Escape')
+    await expect(modal).toBeHidden()
+
+    // 1c. Every new character button inserts at the caret in MindBox, keeps focus, and one undo takes a character back
+    await phone.evaluate(() => (window as any).MindBox.set('ab'))
+    await focusBoxWithKeyboard()
+    await setCaret('#textarea-mindbox', 1, 1)
+    const chars: [string, string][] = [
+      ['slash', '/'],
+      ['underscore', '_'],
+      ['hash', '#'],
+      ['backtick', '`'],
+      ['percent', '%'],
+    ]
+    let expectedVal = 'ab'
+    let caretPos = 1
+    for (const [keyName, ch] of chars) {
+      await press(keyName)
+      expectedVal = expectedVal.slice(0, caretPos) + ch + expectedVal.slice(caretPos)
+      caretPos += 1
+      await expect(box, `MindBox keeps focus after tapping ${keyName}`).toBeFocused()
+      await expect(box, `MindBox inserted ${ch} at caret`).toHaveValue(expectedVal)
+      expect(await getCaret('#textarea-mindbox'), `MindBox caret advanced after ${keyName}`).toEqual([caretPos, caretPos])
+    }
+    // Single isolated character insertion + one undo takes that character back (in both Chromium and WebKit)
+    await phone.evaluate(() => (window as any).MindBox.set('hello'))
+    await focusBoxWithKeyboard()
+    await setCaret('#textarea-mindbox', 5, 5)
+    await press('percent')
+    await expect(box).toHaveValue('hello%')
+    await expect(box).toBeFocused()
+    await phone.keyboard.press('Meta+z')
+    await expect(box, 'one undo takes back the inserted character in MindBox').toHaveValue('hello')
+    await expect(box, 'MindBox keeps focus after undo').toBeFocused()
+
+    // 1d. Escape in MindBox blurs and clears a `/command` draft
+    await phone.evaluate(() => (window as any).MindBox.set('/draft'))
+    await focusBoxWithKeyboard()
+    await press('escape')
+    await expect(box, 'Escape blurs MindBox').not.toBeFocused()
+    await expect(box, 'Escape clears leading-slash command in MindBox').toHaveValue('')
+    await keyboard(phone, 'down')
+    await expect(above).toBeHidden()
+
+    // ---- Phase 2: Item editor — all 5 character keys at caret & over selection, backdrop & draft, undo, Escape
+    await name(phone, editFixture)
+    await phone.keyboard.press('Enter')
+    const editId = await phone.evaluate(label => window._item(label, true)!.id, editFixture)
+    const edSel = `#textarea-${editId}`
+    const ed = phone.locator(edSel)
+    await expect(ed).toBeFocused()
+    await expect(ed).toHaveValue(editInitial)
+    await keyboard(phone, 'up')
+    await expect(above).toBeVisible()
+
+    // One undo in item editor right after opening (a clean undo boundary in both Chromium and
+    // WebKit; WebKit coalesces multiple back-to-back typing edits within one open edit session)
+    await setCaret(edSel, editFixture.length + 1, editFixture.length + 1)
+    await press('slash')
+    await expect(ed).toHaveValue(`${editFixture}\n/hello world`)
+    await expect(ed).toBeFocused()
+    await phone.keyboard.press('Meta+z')
+    await expect(ed, 'one undo takes back the inserted character in item editor').toHaveValue(editInitial)
+    await expect(ed, 'item editor keeps focus after undo').toBeFocused()
+
+    // Tap each character at the middle of line 2 (`hello| world`)
+    let edVal = editInitial
+    let edPos = editFixture.length + 1 + 5
+    await setCaret(edSel, edPos, edPos)
+    for (const [keyName, ch] of chars) {
+      await press(keyName)
+      edVal = edVal.slice(0, edPos) + ch + edVal.slice(edPos)
+      edPos += 1
+      await expect(ed, `item editor keeps focus after tapping ${keyName}`).toBeFocused()
+      await expect(ed, `item editor inserted ${ch} at caret`).toHaveValue(edVal)
+      expect(await getCaret(edSel), `item editor caret advanced after ${keyName}`).toEqual([edPos, edPos])
+    }
+
+    // Selection replacement + backdrop highlight + unsaved draft tracking (replace the inserted
+    // sequence + `world` so line 2 has no stray opening backtick ahead of `` `ok` ``)
+    const selStart = edVal.indexOf('/_#`% world')
+    await setCaret(edSel, selStart, selStart + '/_#`% world'.length)
+    await press('backtick')
+    await phone.keyboard.type('ok')
+    await press('backtick')
+    await phone.keyboard.type(' ')
+    await press('hash')
+    await phone.keyboard.type('note')
+    const edBackdrop = await phone.evaluate(id => {
+      const container = document.querySelector(`[data-item-id="${id}"]`)!
+      const code = Array.from(container.querySelectorAll('.backdrop span.code'), s => s.textContent)
+      const marks = Array.from(container.querySelectorAll('.backdrop mark'), m => m.textContent)
+      const draft = ((window as any).__items as any[]).find(it => it.id == id)?.editorText ?? null
+      return { code, marks, draft }
+    }, editId)
+    expect(edBackdrop.code, 'backtick buttons highlight inline code in item backdrop').toContain('`ok`')
+    expect(edBackdrop.marks, 'hash button highlights tag in item backdrop').toContain('#note')
+    expect(edBackdrop.draft, 'item draft tracks inserted characters').toBe(await ed.inputValue())
+
+    // Escape on a dirty item editor asks before discarding; confirming discards and closes
+    await press('escape')
+    await expect(modal, 'Escape asks before discarding unsaved edits').toContainText('Discard unsaved changes')
+    await modal.locator('.button.confirm', { hasText: /^Discard$/ }).click()
+    await expect(modal).toBeHidden()
+    await expect.poll(() => phone.evaluate(label => (window._item(label, true) as any).editing, editFixture)).toBe(false)
+    expect(await phone.evaluate(label => window._item(label, true)!.text, editFixture)).toBe(editInitial)
+    await keyboard(phone, 'down')
+
+    // Escape on a clean item editor closes immediately with no prompt
+    await name(phone, editFixture)
+    await phone.keyboard.press('Enter')
+    await expect(ed).toBeFocused()
+    await keyboard(phone, 'up')
+    await expect(above).toBeVisible()
+    await press('escape')
+    await expect.poll(() => phone.evaluate(label => (window._item(label, true) as any).editing, editFixture)).toBe(false)
+    await expect(modal).toBeHidden()
+    await keyboard(phone, 'down')
+
+    // ---- Phase 3: Layout across widths (334, 390, 402, 669) + screenshots
+    const WIDTHS = [
+      { width: 334, height: 951, names: ABOVE_NAMES.slice(1) },
+      { width: 390, height: 844, names: ABOVE_NAMES },
+      { width: 402, height: 874, names: ABOVE_NAMES },
+      { width: 669, height: 951, names: ABOVE_NAMES },
+    ]
+    const CHAR_KEYS = new Set(['slash', 'underscore', 'hash', 'backtick', 'percent'])
+    await phone.evaluate(() => (window as any).MindBox.set('/_update '))
+    for (const { width, height, names } of WIDTHS) {
+      await keyboard(phone, 'down')
+      await phone.setViewportSize({ width, height })
+      await expect.poll(() => phone.evaluate(() => window.visualViewport?.width)).toBe(width)
+      await phone.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus())
+      await expect(box).toBeFocused()
+      const [viewH] = await keyboard(phone, 'up')
+      await expect(above).toBeVisible()
+      await expect.poll(async () => (await rowLook(phone, ABOVE)).names, { message: `visible keys at ${width}px` }).toEqual(names)
+
+      const geom = await phone.evaluate(
+        ([sel, vw, vh]) => {
+          const bar = document.querySelector(sel)!
+          const visible = Array.from(bar.children).filter(el => !(el as HTMLElement).hidden) as HTMLElement[]
+          const btns = visible.map(b => {
+            const r = b.getBoundingClientRect()
+            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+            return {
+              name: b.dataset.key!,
+              left: Math.round(r.left),
+              top: Math.round(r.top),
+              right: Math.round(r.right),
+              bottom: Math.round(r.bottom),
+              width: Math.round(r.width),
+              height: Math.round(r.height),
+              inside: r.left >= -0.01 && r.right <= vw + 0.01 && r.top >= -0.01 && r.bottom <= vh + 0.01,
+              hitSelf: hit === b || b.contains(hit),
+              hasSvg: !!b.querySelector('svg'),
+              charText: b.querySelector('.key-buttons-char')?.textContent ?? null,
+            }
+          })
+          const overlaps: [string, string][] = []
+          for (let i = 0; i < btns.length; i++) {
+            for (let j = i + 1; j < btns.length; j++) {
+              const a = btns[i]!
+              const b = btns[j]!
+              if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.5 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.5) {
+                overlaps.push([a.name, b.name])
+              }
+            }
+          }
+          return { btns, overlaps }
+        },
+        [ABOVE, width, viewH] as const
+      )
+      expect(geom.overlaps, `no overlaps at ${width}px`).toEqual([])
+      for (const b of geom.btns) {
+        expect([b.width, b.height, b.inside, b.hitSelf], `${b.name} box at ${width}px`).toEqual([LOOK.size, LOOK.size, true, true])
+        expect(b.left, `${b.name} left margin at ${width}px`).toBeGreaterThanOrEqual(LOOK.edge)
+        expect(b.right, `${b.name} right margin at ${width}px`).toBeLessThanOrEqual(width - LOOK.edge)
+        expect(Math.abs(b.bottom - (viewH - LOOK.above)) <= 1, `${b.name} sits above keyboard at ${width}px`).toBe(true)
+        if (CHAR_KEYS.has(b.name)) {
+          expect([b.hasSvg, b.charText?.length], `${b.name} drawn as text span`).toEqual([false, 1])
+        } else {
+          expect([b.hasSvg, b.charText], `${b.name} drawn as svg icon`).toEqual([true, null])
+        }
+      }
+      // Released controls keep their exact fixed places and sizes at every width
+      const byName = new Map(geom.btns.map(b => [b.name, b]))
+      const expectedTop = Math.round(viewH - LOOK.above - LOOK.size)
+      expect(byName.get('outdent')!.left, `outdent fixed left at ${width}px`).toBe(width - LOOK.edge - 108)
+      expect(byName.get('indent')!.left, `indent fixed left at ${width}px`).toBe(width - LOOK.edge - 70)
+      expect(byName.get('done')!.left, `done fixed left at ${width}px`).toBe(width - LOOK.edge - 32)
+      for (const k of ['outdent', 'indent', 'done']) {
+        expect(Math.abs(byName.get(k)!.top - expectedTop) <= 1, `${k} fixed top at ${width}px`).toBe(true)
+      }
+
+      const clipH = Math.min(100, viewH)
+      await shot(phone, `keyboard_row_${browserName}_${width}`, { x: 0, y: Math.max(0, viewH - clipH), width, height: clipH })
+    }
+
+    await keyboard(phone, 'down')
+    expect(pageErrors, 'zero page errors').toEqual([])
+  } finally {
+    await phoneCtx?.close().catch(() => {})
+    if (!page.isClosed()) {
+      await page
+        .evaluate(labels => {
+          for (const label of labels) window._item(label, true)?.delete(false)
+        }, created)
+        .catch(() => {})
+      await expect
+        .poll(() => page.evaluate(() => window.__items.every(i => !i.saving)), { timeout: 30_000 })
+        .toBe(true)
+        .catch(() => {})
+    }
+  }
 })
