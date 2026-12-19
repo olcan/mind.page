@@ -51,6 +51,10 @@ test('the source shell loads its scripts from vendored hosts only', () => {
   const hosts = [...source.matchAll(/<script\b[^>]*\bsrc="https:\/\/([^/"]+)\//g)].map(m => m[1])
   expect(hosts.length).toBeGreaterThan(0)
   for (const host of hosts) expect(VENDOR_HOSTS, `${host} is vendored`).toContain(host)
-  // and the substitution covers exactly those loaders
+  // and the substitution covers exactly those loaders, preserving crossorigin="anonymous"
+  const vendored = vendorShell(source)
   expect(vendorText(source).match(/<script\b[^>]*\bsrc="https:\/\//g)).toBeNull()
+  const rewritten = [...vendored.matchAll(/<script\b[^>]*\bsrc="\/vendor\/[^"]+"[^>]*>/g)]
+  expect(rewritten.length).toBe(hosts.length)
+  for (const tag of rewritten) expect(tag[0], `${tag[0]} keeps crossorigin`).toMatch(/\bcrossorigin="anonymous"/)
 })

@@ -36,7 +36,10 @@ test('every required cdn loader is present, classic, parser-blocking, and above 
     expect(tag![0], `${src} is parser-blocking`).not.toMatch(/\basync\b|\bdefer\b/)
     expect(tag![0], `${src} is a classic script`).not.toMatch(/type="module"/)
   }
-  // and nothing ELSE that loads over https may sit below the container either
-  for (const script of html.matchAll(/<script\b[^>]*\bsrc="(https:\/\/[^"]+)"[^>]*>/g))
+  // and nothing ELSE that loads over https may sit below the container either; every remote
+  // script carries crossorigin="anonymous" so errors inside it keep their file and line
+  for (const script of html.matchAll(/<script\b[^>]*\bsrc="(https:\/\/[^"]+)"[^>]*>/g)) {
     expect(script.index, `${script[1]} precedes the app container`).toBeLessThan(body)
+    expect(script[0], `${script[1]} loads with CORS`).toMatch(/\bcrossorigin="anonymous"/)
+  }
 })

@@ -14883,9 +14883,21 @@
     onTouchStart(e) // handle like touchstart
   }
 
+  let bareScriptErrors = 0
   // redirect window.onerror to console.error (or alert if .console not set up yet)
   function onError(e) {
     if (!consolediv) return // can happen during login process
+    // cross-origin script errors without CORS arrive masked as a bare 'Script error.' (no file,
+    // line or error object); count them and warn quietly at 1, 10, 100 and 1000 instead of
+    // logging console.error or opening a modal while the spinner is up
+    if (e?.type == 'error' && e.message === 'Script error.' && !e.filename && !e.lineno && !e.error) {
+      bareScriptErrors++
+      if (bareScriptErrors == 1 || bareScriptErrors == 10 || bareScriptErrors == 100 || bareScriptErrors == 1000)
+        console.warn(
+          `${bareScriptErrors} script error${bareScriptErrors == 1 ? '' : 's'} w/o details so far, from a script outside this page (the browser's own, an extension, or a library loaded w/o crossorigin)`,
+        )
+      return
+    }
     let msg = errorMessage(e)
     console.error(msg)
     // if spinner is active (condition mirrors svelte {#if ...} block below), show error using alert
