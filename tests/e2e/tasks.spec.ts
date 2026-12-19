@@ -2433,12 +2433,13 @@ test('a bin drop cancels at or left of list.right, outside the holding bin span 
   const pageErrors: string[] = []
   const rowDialogs: string[] = []
   const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
-  let reloading = false
-  // Ignore only WebKit's synthetic Firestore WebChannel abort during the one post-install reload
-  // (engine, host and message checks from toolbar_look.spec.ts); drag errors stay fatal.
+  let settling = true
+  // Ignore only WebKit's synthetic Firestore WebChannel aborts until the app has settled after the
+  // one post-install reload: the sign-in raises them too (two came at its end in one of two runs,
+  // 2026-12-18). Engine, host and message checks from toolbar_look.spec.ts; drag errors stay fatal.
   const isWebKitReloadAbort = (err: Error) =>
     browserName === 'webkit' &&
-    reloading &&
+    settling &&
     (err.message.startsWith(`/${emulatorHost}/google.firestore.v1.Firestore/`) ||
       err.message.startsWith(`Fetch API cannot load http://${emulatorHost}/google.firestore.v1.Firestore/`)) &&
     /\/(Listen|Write)\/channel\?.* due to access control checks\.$/.test(err.message)
@@ -2466,12 +2467,11 @@ test('a bin drop cancels at or left of list.right, outside the holding bin span 
   await waitForApp(page)
   expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
   await allSaved()
-  reloading = true
   try {
     await page.reload()
     await waitForApp(page)
   } finally {
-    reloading = false
+    settling = false
   }
   await expect.poll(() => page.evaluate(() => (window as any).__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
   errors.length = 0
@@ -2802,10 +2802,10 @@ test('last todo dragged straight right reaches every bin (held height across zoo
   const pageErrors: string[] = []
   const dialogs: string[] = []
   const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
-  let reloading = false
+  let settling = true // as in the row above: WebKit's channel aborts until the app has settled after the reload
   const isWebKitReloadAbort = (err: Error) =>
     browserName === 'webkit' &&
-    reloading &&
+    settling &&
     (err.message.startsWith(`/${emulatorHost}/google.firestore.v1.Firestore/`) ||
       err.message.startsWith(`Fetch API cannot load http://${emulatorHost}/google.firestore.v1.Firestore/`)) &&
     /\/(Listen|Write)\/channel\?.* due to access control checks\.$/.test(err.message)
@@ -2833,12 +2833,11 @@ test('last todo dragged straight right reaches every bin (held height across zoo
   await waitForApp(page)
   expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
   await allSaved()
-  reloading = true
   try {
     await page.reload()
     await waitForApp(page)
   } finally {
-    reloading = false
+    settling = false
   }
   await expect.poll(() => page.evaluate(() => (window as any).__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
   errors.length = 0
