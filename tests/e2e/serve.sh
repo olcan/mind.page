@@ -24,9 +24,9 @@ if [ -z "${VAULT_PORTS_LOCKED:-}" ]; then
   export VAULT_PORTS_LOCKED=1
   exec flock -w "${VAULT_PORTS_WAIT:-1800}" "$VAULT_PORTS_LOCK" "$self" "$@"
 fi
-if lsof -nP -iTCP:8080 -iTCP:9099 -iTCP:4400 -sTCP:LISTEN >/dev/null 2>&1; then
+if lsof -nP -iTCP:8080,9099,4400 -sTCP:LISTEN >/dev/null 2>&1; then
   echo "the emulator ports are in use by a process this lock does not govern (an orphan of a killed run?):" >&2
-  lsof -nP -iTCP:8080 -iTCP:9099 -iTCP:4400 -sTCP:LISTEN >&2 || true
+  lsof -nP -iTCP:8080,9099,4400 -sTCP:LISTEN >&2 || true
   echo "stop it first (see docs/mind_page.md, Testing); nothing was started" >&2
   exit 75
 fi

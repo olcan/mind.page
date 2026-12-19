@@ -38,18 +38,30 @@ const laneSecret = (() => {
   }
 })()
 
-// a browser lane: the e2e test dir, one worker, Desktop Chrome, the lane's own baseURL
+// opt-in WebKit engine switch (E2E_WEBKIT=1): runs any lane's specs in Playwright's WebKit
+// (`Desktop Safari`) with loopback-only networking via a dead local proxy + loopback bypass
+// (WebKit ignores Chromium's `--host-resolver-rules` flag, and browser-level `proxy` applies to
+// contexts created with `browser.newContext()` too, while `page.route` still intercepts before it).
+// Regular runs leave E2E_WEBKIT unset and stay unchanged on Desktop Chrome.
+const USE_WEBKIT = process.env.E2E_WEBKIT === '1'
+const WEBKIT_OFFLINE_PROXY = { server: 'http://127.0.0.1:1', bypass: 'localhost,*.localhost,127.0.0.1,::1' }
+
+// a browser lane: the e2e test dir, one worker, Desktop Chrome (or Desktop Safari under E2E_WEBKIT=1), the lane's own baseURL
 const lane = (name: string, extra: object) => ({
   name,
   testDir: 'tests/e2e',
   workers: 1,
   use: {
-    ...devices['Desktop Chrome'],
+    ...(USE_WEBKIT ? devices['Desktop Safari'] : devices['Desktop Chrome']),
     baseURL: `http://localhost:${lanePort(name)}`,
-    // the gate's browsers reach loopback only (src/e2e_lanes.js OFFLINE_BROWSER_ARGS): every cdn
-    // asset comes from the lane server's vendored route (src/server/vendor.mjs) and a remote
-    // dependency fails the same way online or not
-    launchOptions: { args: OFFLINE_BROWSER_ARGS },
+    // the gate's browsers reach loopback only (src/e2e_lanes.js OFFLINE_BROWSER_ARGS on Chromium,
+    // dead loopback proxy with loopback bypass on WebKit): every cdn asset comes from the lane
+    // server's vendored route (src/server/vendor.mjs) and a remote dependency fails the same way
+    // online or not
+    launchOptions: USE_WEBKIT ? { proxy: WEBKIT_OFFLINE_PROXY } : { args: OFFLINE_BROWSER_ARGS },
+    // Playwright WebKit bypasses `page.route()` for pages controlled by a Service Worker even when
+    // the worker registers no `fetch` listener (blocking `interceptMindItems` after sign-in's reload).
+    ...(USE_WEBKIT ? { serviceWorkers: 'block' as const } : {}),
     // the lane's origin carries the run's proxy secret (see laneSecret above); playwright copies
     // this storage state into the contexts a test creates itself too (browser.newContext()),
     // so those carry it as well, signed out of firebase as before
