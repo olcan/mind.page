@@ -75,6 +75,7 @@
   import { stripAttrToken } from '../item_attr'
   import { itemMarks } from '../item_marks'
   import { itemMetaEqual, parseItemMeta, type ItemMeta } from '../item_meta'
+  import { preserveExpandedHideIndex } from '../hide_index'
   import { comparePinTerm } from '../pin_sort'
   import { plainQuote } from '../plain_quote'
   import { scrollOffset } from '../scroll_offset'
@@ -2347,6 +2348,14 @@
   // are still running (updateItemLayout): they yield to the entry's position as to an explicit scroll, and
   // unlike one, no layout after them does
   let restoredScrollQuery: string | null = null
+  // no-target top-mover auto-scroll is armed only by intentional query changes and local creations,
+  // staying active through their settling layouts unless reader scroll input intervenes
+  let allowNoTargetScroll = false
+  let allowNoTargetScrollSeq = 0
+  const armNoTargetScroll = () => {
+    allowNoTargetScroll = true
+    allowNoTargetScrollSeq = readerScrollSeq
+  }
 
   // the factor that the items' container has applied: its computed `zoom`, read back where the
   // zoom is set (updateItemLayout); 1 without one
@@ -2741,6 +2750,9 @@
     // we need to be careful as layout updates are often triggered in the background
     const toggled = toggleResized // (a toggle's tap, and no input of the owner's since: see onItemResized)
     if (disableScrollingOnLayout) return // scrolling disabled explicitly
+    const noTargetScrollSeq =
+      allowNoTargetScroll && readerScrollSeq === allowNoTargetScrollSeq ? allowNoTargetScrollSeq : null
+    if (allowNoTargetScroll && (!renderingVisibleItems || noTargetScrollSeq === null)) allowNoTargetScroll = false
 
     // first question for scrolling is whether we are actively editing an item
     // this should be focusedItem, but we check for consistency with document.activeElement as well
@@ -2807,12 +2819,11 @@
           lastScrolledTarget = target.id
           reflowScrollTop = document.body.scrollTop // the position this scroll left (reflowCorrecting)
         })
-      } else if (!target && !narrating && _.min(topMovers) < items.length) {
+      } else if (!target && !narrating && noTargetScrollSeq !== null && _.min(topMovers) < items.length) {
         // console.debug('detected movers', !!target)
-        const dispatchTime = Date.now()
         const explicit = restored || explicitScrollQuery === editorText // an explicit scroll, or a restore's, won for this query
         update_dom().then(() => {
-          if (explicit || readerScrolledSince()) return
+          if (explicit || readerScrolledSince() || readerScrollSeq !== noTargetScrollSeq) return
           // if (lastScrollTime > dispatchTime) return // cancel on scroll since dispatch
           const itemTop = _.min(
             topMovers.map(index => {
@@ -3465,6 +3476,7 @@
   let launchQueryReplaced = false
   const launchKeeps = () => launchQueryKept
   let hideIndex = 0
+  let hideIndexExpanded = false
   let hideIndexFixed = 0
   let hideIndexMinimal = 0
   let hideIndexFromRanking = 0
@@ -3668,6 +3680,8 @@
     window['_mindboxDebounced'] = false
     window['_mindboxApplied'] = editorText // applied query as written (exact case), for item code while a newer draft is debounced
     if (explicitScrollQuery !== null && explicitScrollQuery !== editorText) explicitScrollQuery = null // a new query: its layouts scroll as usual
+    if (editorTextModified) armNoTargetScroll()
+    const keepNoTargetScroll = allowNoTargetScroll && readerScrollSeq === allowNoTargetScrollSeq
     const start = Date.now()
     return withBusy(BUSY_STEPS.search, () => {
     forgetSearch(inertSearchKey(editorText, text)) // the search, where it is applied (its text, and whether a first slash turns it off, below): a change of it forgets the inert sections' manual toggles (src/inert_blocks.ts)
@@ -4236,7 +4250,15 @@
         itemIds.slice(0, prevHideIndex),
         itemIdsOnLastEditorChange.slice(0, prevHideIndex)
       )
-      if (editorTextModified || visibleRankingModified) hideIndex = hideIndexIdeal
+      if (editorTextModified || (ignoreStateOnEditorChange && visibleRankingModified)) {
+        hideIndex = hideIndexIdeal
+        hideIndexExpanded = false
+      } else if (visibleRankingModified) {
+        const preserved = hideIndexExpanded
+          ? preserveExpandedHideIndex(prevHideIndex, itemIdsOnLastEditorChange, indexFromId, items.length)
+          : 0
+        hideIndex = hideIndexExpanded ? Math.max(hideIndex, hideIndexIdeal, preserved) : hideIndexIdeal
+      }
       itemIdsOnLastEditorChange = itemIds
 
       if (hideIndexForSession > hideIndexFromRanking && hideIndexForSession < items.length) {
@@ -4320,6 +4342,7 @@
     // note this check is already done in updateItemLayout but is also necessary here in case hideIndex was increased
     // to avoid displaying .loading overlay multiple times, we only allow a one-way change unless query has changed
     if (renderingVisibleItems || (text && editorTextModified)) checkIfRenderingVisibleItems()
+    if (keepNoTargetScroll) allowNoTargetScroll = hasUnrenderedVisibleItems() && readerScrollSeq === allowNoTargetScrollSeq
 
     // whether the view is asked for within the user's input, or applies a change of theirs that the debounce
     // held (see userInput)
@@ -4545,6 +4568,7 @@
   }
 
   function toggleItems(index: number) {
+    hideIndexExpanded = index > hideIndex || (hideIndexExpanded && index > hideIndexMinimal)
     hideIndex = index
     checkIfRenderingVisibleItems()
     updateState({ hideIndex })
@@ -5017,7 +5041,12 @@
     }
 
     // restore (lower) hide index _after_ onEditorChange which sets it to default index given query
-    if (typeof state.hideIndex == 'number') hideIndex = Math.max(hideIndex, state.hideIndex)
+    if (!skipScroll) allowNoTargetScroll = false
+    const savedHideIndex = typeof state.hideIndex == 'number' ? Math.min(state.hideIndex, items.length) : -1
+    if (savedHideIndex > hideIndex) {
+      hideIndex = savedHideIndex
+      hideIndexExpanded = true
+    }
     // sync lastVisible with the restored hideIndex via local record references (avoiding `items`
     // invalidation): onEditorChange laid out at the departed entry's hideIndex before raising it
     // here, leaving items revealed by this traversal with lastVisible=false so a later background
@@ -8519,6 +8548,7 @@
     // (which is scheduled here before focus is set and would run 2 frames later, after tick()
     // has focused and positioned the new editor): tick() below focuses and scrolls once before
     // first paint
+    if (!editing) armNoTargetScroll()
     const prevDisableScroll = disableScrollingOnLayout
     if (editing) disableScrollingOnLayout = true
     try {
@@ -10011,6 +10041,7 @@
     }
     saveItem(items[index].id)
     regroupTimeRowsPending = regroupTimeRowsForced = true // an explicit time change (the index button; a run with touch_first): the next layout regroups the time rows, whatever it moves
+    if (!e) armNoTargetScroll()
     lastEditorChangeTime = 0 // force immediate update (editor should not be focused but just in case)
     onEditorChange(editorText) // item time has changed
     // onEditorChange(""); // item time has changed, and editor cleared
@@ -14380,6 +14411,7 @@
     ) {
       e.preventDefault()
       hideIndex = retreatHideIndex()
+      hideIndexExpanded = false
       const createKey =
         (key == 'Enter' && (e.shiftKey || e.metaKey || e.ctrlKey || e.altKey)) ||
         (key == 'KeyS' && (e.metaKey || e.ctrlKey))

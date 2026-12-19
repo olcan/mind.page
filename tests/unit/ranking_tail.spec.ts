@@ -2,7 +2,9 @@ import { expect, test } from '@playwright/test'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import _ from 'lodash'
+import { preserveExpandedHideIndex } from '../../src/hide_index.js'
 import { comparePinTerm } from '../../src/pin_sort.js'
+import { layoutItems, type LayoutConfig } from '../../src/layout.js'
 
 // the REAL ranking step of onEditorChange (index.svelte, extracted by its first and last lines): the dummy
 // item pushed to mark where the "tail" starts (the items ranked by time alone), the sort, and the check
@@ -450,6 +452,8 @@ function runRanking({
   context = text == '#log' ? [] : [text],
   listing = text == '#log' ? [] : [text],
   hideIndex = 0,
+  hideIndexExpanded = false,
+  ignoreStateOnEditorChange = false,
   itemIdsOnLastEditorChange = [] as string[],
   editorTextModified = false,
   typedInput = false,
@@ -463,6 +467,8 @@ function runRanking({
   context?: string[]
   listing?: string[]
   hideIndex?: number
+  hideIndexExpanded?: boolean
+  ignoreStateOnEditorChange?: boolean
   itemIdsOnLastEditorChange?: string[]
   editorTextModified?: boolean
   typedInput?: boolean
@@ -484,6 +490,7 @@ function runRanking({
     toggles: Array<{ start: number; end: number; positionBased?: boolean; type?: string }>
     hideIndexMinimal: number
     hideIndex: number
+    hideIndexExpanded: boolean
     itemIdsOnLastEditorChange: string[]
     lastRankedQuery: string
     errors: string[]
@@ -503,6 +510,8 @@ function runRanking({
       'hideIndexFromRanking',
       'target',
       'hideIndex',
+      'hideIndexExpanded',
+      'ignoreStateOnEditorChange',
       '_',
       'sessionTime',
       'itemIdsOnLastEditorChange',
@@ -511,17 +520,19 @@ function runRanking({
       'keep_times',
       'typedInput',
       'restoredHideIndex',
+      'preserveExpandedHideIndex',
       'restart',
       `let toggles = []
 let hideIndexMinimal = 0
 let hideIndexForSession = 0
+const indexFromId = new Map(items.map((it, i) => [it.id, i]))
 let lastEditorChangeTime = Infinity
 let editorChangeInput = null
 let restartTextModified = false
 const onEditorChange = (nextText, nextKeep) => restart(nextText, nextKeep, lastEditorChangeTime, editorChangeInput, restartTextModified)
 ${needsProminenceStep}
 ${toggleResetStep}
-return { toggles, hideIndexMinimal, hideIndex, itemIdsOnLastEditorChange }`,
+return { toggles, hideIndexMinimal, hideIndex, hideIndexExpanded, itemIdsOnLastEditorChange }`,
     )
     const res = run(
       items,
@@ -529,6 +540,8 @@ return { toggles, hideIndexMinimal, hideIndex, itemIdsOnLastEditorChange }`,
       r.tailIndex,
       target,
       hideIndex,
+      hideIndexExpanded,
+      ignoreStateOnEditorChange,
       _,
       sessionTime,
       itemIdsOnLastEditorChange,
@@ -537,6 +550,7 @@ return { toggles, hideIndexMinimal, hideIndex, itemIdsOnLastEditorChange }`,
       curKeepTimes,
       curTypedInput,
       restoredHideIndex,
+      preserveExpandedHideIndex,
       (nextText: string, nextKeep: boolean, resetTime: number, savedInput: string | null, carriedModified: boolean) => {
         restartResetTime = resetTime
         restartInput = savedInput
@@ -877,8 +891,9 @@ test('a far-moving in-place log editor is promoted and re-ranked in view across 
     [35, 55],
     [55, 80],
   ])
-  const afterThreeClicks = s1.toggles[2].end
-  expect(afterThreeClicks).toBe(80)
+  let shown = { hideIndex: s1.hideIndex, hideIndexExpanded: s1.hideIndexExpanded }
+  for (const t of s1.toggles) shown = runToggleItems({ ...shown, hideIndexMinimal: s1.hideIndexMinimal }, t.end)
+  expect(shown).toEqual({ hideIndex: 80, hideIndexExpanded: true })
   const edited = all[24]
   expect(edited.id).toBe('exact_6')
   edited.editing = true
@@ -886,7 +901,8 @@ test('a far-moving in-place log editor is promoted and re-ranked in view across 
     items: all,
     text: '#topic',
     lastRankedQuery: s1.lastRankedQuery,
-    hideIndex: afterThreeClicks,
+    hideIndex: shown.hideIndex,
+    hideIndexExpanded: shown.hideIndexExpanded,
     itemIdsOnLastEditorChange: s1.itemIdsOnLastEditorChange,
   })
   expect(s2.errors).toEqual([])
@@ -894,7 +910,8 @@ test('a far-moving in-place log editor is promoted and re-ranked in view across 
   expect(s2.hideIndex, 'opening the log keeps all 80 expanded rows').toBe(80)
   expect(edited.editingPromoted, 'log stays edited in place when opened').toBe(false)
 
-  // 3. Another tab creates one new #log #topic/sub note: arrives at index 60 (< 80), resetting cutoff to 35
+  // 3. Another tab creates one new #log #topic/sub note: arrives at index 60 (< 80);
+  // explicit Show stays open and advances to 81 while the editor floor stays 35.
   const arrivedSub = item('sub_arrived', NOW - HOUR, {
     log: true,
     firstTagMatch: false,
@@ -907,14 +924,28 @@ test('a far-moving in-place log editor is promoted and re-ranked in view across 
     text: '#topic',
     lastRankedQuery: s2.lastRankedQuery,
     hideIndex: s2.hideIndex,
+    hideIndexExpanded: s2.hideIndexExpanded,
     itemIdsOnLastEditorChange: s2.itemIdsOnLastEditorChange,
   })
   expect(s3.errors).toEqual([])
   expect(s3.passes).toBe(1)
   expect(all.findIndex(i => i.id == arrivedSub.id), 'arrived subtag log lands at index 60').toBe(60)
   expect(all.findIndex(i => i.id == edited.id), 'open log remains at index 24').toBe(24)
-  expect(s3.hideIndex, 'arrival resets expanded list to the editor floor (35)').toBe(35)
+  expect([s3.hideIndex, s3.hideIndexMinimal, s3.hideIndexExpanded], 'arrival keeps expanded list open at 81 with editor floor 35').toEqual([
+    81,
+    35,
+    true,
+  ])
   expect(edited.editingPromoted, 'arrival keeps in-place log unpromoted').toBe(false)
+
+  // Explicitly Hide at the real toggle boundary of 35 before retagging, retaining the 2-pass promotion check.
+  const hideStep = s3.toggles.find(t => t.start === 35)
+  expect(hideStep?.start, 'real Hide boundary exists at 35').toBe(35)
+  const afterHide = runToggleItems(
+    { hideIndex: s3.hideIndex, hideIndexMinimal: s3.hideIndexMinimal, hideIndexExpanded: s3.hideIndexExpanded },
+    hideStep!.start,
+  )
+  expect(afterHide, 'Hide at editor floor 35 clears explicit expansion').toEqual({ hideIndex: 35, hideIndexExpanded: false })
 
   // 4. Retag open log to #topic/sub and save without closing: would land at 60 in [55, 81) (55 > 35),
   // so the floor promotes it and restarts onEditorChange, placing it directly below target (index 18) and in view
@@ -923,7 +954,8 @@ test('a far-moving in-place log editor is promoted and re-ranked in view across 
     items: all,
     text: '#topic',
     lastRankedQuery: s3.lastRankedQuery,
-    hideIndex: s3.hideIndex,
+    hideIndex: afterHide.hideIndex,
+    hideIndexExpanded: afterHide.hideIndexExpanded,
     itemIdsOnLastEditorChange: s3.itemIdsOnLastEditorChange,
   })
   expect(s4.errors).toEqual([])
@@ -968,6 +1000,7 @@ test('an in-place log saved so it no longer matches or loses search on a leading
     text: '#topic',
     lastRankedQuery: init.lastRankedQuery,
     hideIndex: expanded,
+    hideIndexExpanded: true,
     itemIdsOnLastEditorChange: init.itemIdsOnLastEditorChange,
   })
   expect(opened.passes).toBe(1)
@@ -983,6 +1016,7 @@ test('an in-place log saved so it no longer matches or loses search on a leading
     text: '#topic',
     lastRankedQuery: opened.lastRankedQuery,
     hideIndex: opened.hideIndex,
+    hideIndexExpanded: opened.hideIndexExpanded,
     itemIdsOnLastEditorChange: opened.itemIdsOnLastEditorChange,
   })
   expect(afterDrop.errors).toEqual([])
@@ -1029,6 +1063,7 @@ test('an in-place log saved so it no longer matches or loses search on a leading
     text: '#topic',
     lastRankedQuery: nearInit.lastRankedQuery,
     hideIndex: nearExpanded,
+    hideIndexExpanded: true,
     itemIdsOnLastEditorChange: nearInit.itemIdsOnLastEditorChange,
   })
   expect(afterNear.errors).toEqual([])
@@ -1278,6 +1313,57 @@ const fullToggleStep = source.match(
 )?.[0]
 if (!fullToggleStep) throw new Error('fullToggleStep not found in index.svelte')
 
+const toggleItemsStep = source.match(/\n {2}function toggleItems\(index: number\) \{[\s\S]*?\n {2}\}\n/)?.[0]
+if (!toggleItemsStep) throw new Error('toggleItems not found in index.svelte')
+
+const toggleItemsFn = new Function(
+  'hideIndex',
+  'hideIndexMinimal',
+  'hideIndexExpanded',
+  'index',
+  `const checkIfRenderingVisibleItems = () => {}
+const updateState = () => {}
+${toggleItemsStep.replace('index: number', 'index')}
+toggleItems(index)
+return { hideIndex, hideIndexExpanded }`,
+)
+
+function runToggleItems(state: { hideIndex: number; hideIndexMinimal: number; hideIndexExpanded: boolean }, index: number) {
+  return toggleItemsFn(state.hideIndex, state.hideIndexMinimal, state.hideIndexExpanded, index) as {
+    hideIndex: number
+    hideIndexExpanded: boolean
+  }
+}
+
+const popStateRestoreStep = source.match(
+  /\n {4}if \(!skipScroll\) restoredScrollQuery = editorText\n[\s\S]*?\n {6}if \(record\) record\.lastVisible = i < hideIndex\n {4}\}\n/,
+)?.[0]
+if (!popStateRestoreStep) throw new Error('popStateRestoreStep not found in index.svelte')
+
+const popStateRestoreFn = new Function(
+  'items',
+  'editorText',
+  'state',
+  'skipScroll',
+  'hideIndex',
+  'hideIndexExpanded',
+  'allowNoTargetScroll',
+  'runEditorChange',
+  `let restoredScrollQuery = null
+let lastEditorChangeTime = Infinity
+let ignoreStateOnEditorChange = false
+let restoredHideIndex = 0
+let lastResult = null
+const onEditorChange = (text, keep_times) => {
+  lastResult = runEditorChange(text, keep_times, ignoreStateOnEditorChange, restoredHideIndex, hideIndex, hideIndexExpanded)
+  items = lastResult.items
+  hideIndex = lastResult.hideIndex
+  hideIndexExpanded = lastResult.hideIndexExpanded
+}
+${popStateRestoreStep}
+return { ...lastResult, items, hideIndex, hideIndexExpanded, allowNoTargetScroll }`,
+)
+
 // a closed line in words, as its (hidden) count element says it: how many items one press of it opens
 const showLabel = (toggle: { start: number; end: number }, hideIndex: number) => `show ${toggle.end - hideIndex} items`
 
@@ -1292,21 +1378,26 @@ type FullInput = {
   keep_times?: boolean
   lastRankedQuery?: string | null
   hideIndex?: number
+  hideIndexExpanded?: boolean
+  ignoreStateOnEditorChange?: boolean
   itemIdsOnLastEditorChange?: string[]
   editorTextModified?: boolean
   sessionTime?: number
   restoredHideIndex?: number
   now?: number
+  layoutConfig?: Omit<LayoutConfig, 'hideIndex'>
 }
 type FullResult = {
   items: any[]
   toggles: ToggleEntry[]
   hideIndex: number
+  hideIndexExpanded: boolean
   hideIndexMinimal: number
   hideIndexFromRanking: number
   hideIndexForSession: number
   itemIdsOnLastEditorChange: string[]
   lastRankedQuery: string
+  topMovers: number[]
   errors: string[]
   passes: number
 }
@@ -1321,14 +1412,19 @@ const liveFullPass = new Function(
   'keep_times',
   'lastRankedQuery',
   'hideIndex',
+  'hideIndexExpanded',
+  'ignoreStateOnEditorChange',
   'itemIdsOnLastEditorChange',
   'editorTextModified',
   'sessionTime',
   'restoredHideIndex',
   'curNow',
+  'layoutConfig',
+  'layoutItems',
   '_',
   'console',
   'comparePinTerm',
+  'preserveExpandedHideIndex',
   'restart',
   `const Date = { now: () => curNow }
 let regroupTimeRowsPending = false
@@ -1337,7 +1433,9 @@ let hideIndexMinimal = 0
 let hideIndexForSession = 0
 let toggles = []
 let editingItems = []
+let indexFromId = new Map()
 let oldestTime = Infinity
+let topMovers = []
 let lastEditorChangeTime = Infinity
 let editorChangeInput = null
 let restartTextModified = false
@@ -1346,10 +1444,18 @@ const editorText = text
 const target = items.find(i => i.target) ?? null
 const updateItemLayout = () => {
   editingItems = []
+  indexFromId = new Map()
   oldestTime = Infinity
   for (let i = 0; i < items.length; i++) {
+    items[i].index = i
+    indexFromId.set(items[i].id, i)
     if (items[i].editing) editingItems.push(i)
     if (items[i].time < oldestTime) oldestTime = items[i].time
+  }
+  if (layoutConfig) {
+    const layout = layoutItems(items, { ...layoutConfig, hideIndex })
+    topMovers = layout.topMovers
+    oldestTime = layout.oldestTime
   }
 }
 const onEditorChange = (nextText, nextKeep) =>
@@ -1362,11 +1468,13 @@ return {
   items,
   toggles,
   hideIndex,
+  hideIndexExpanded,
   hideIndexMinimal,
   hideIndexFromRanking,
   hideIndexForSession,
   itemIdsOnLastEditorChange,
   lastRankedQuery,
+  topMovers,
 }`,
 )
 
@@ -1400,14 +1508,19 @@ function runLiveFull(state: FullInput): FullResult {
       curKeep,
       curLastQ,
       state.hideIndex ?? 0,
+      state.hideIndexExpanded ?? false,
+      state.ignoreStateOnEditorChange ?? false,
       state.itemIdsOnLastEditorChange ?? [],
       curModified,
       state.sessionTime ?? curNow + 1,
       state.restoredHideIndex ?? 0,
       curNow,
+      state.layoutConfig ?? null,
+      layoutItems,
       _,
       log,
       comparePinTerm,
+      preserveExpandedHideIndex,
       (nextItems: any[], nextText: string, nextKeep: boolean, nextLastQ: string, carriedModified: boolean) =>
         exec(nextItems, nextText, nextKeep, nextLastQ, carriedModified),
     )
@@ -2263,4 +2376,567 @@ test('fresh load with closed session fold: a newly prominent item (pushable or m
     openToggles(m1),
     m1.items.find(i => i.id == 'R').time,
   ]).toEqual([['A', 'M'], 'show 1 items', [], NOW - 2 * HOUR])
+})
+
+const oneColLayout: Omit<LayoutConfig, 'hideIndex'> = {
+  columnCount: 1,
+  headerHeight: 100,
+  screenHeight: 874,
+  defaultItemHeight: 200,
+  separatorHeight: 80,
+  fixed: false,
+  timeString: time => `${Math.floor((NOW - time) / (24 * HOUR))}d`,
+}
+
+const sizedItem = (id: string, time: number, height = 200, extra: object = {}) => ({
+  ...item(id, time, extra),
+  height,
+})
+
+// 1-column 50-card fixture from the review table: 1 pin (464 px) + 49 older unpinned cards,
+// with N0..N4 in the first 1-day fold ([1, 6)) and Show opened to 6 cards (last = N4 at idx 5).
+function openSixFixture() {
+  const list = [
+    sizedItem('P0', NOW - 10 * 24 * HOUR, 464, { pinned: true, pinTerm: '#_pin', aboveFold: true }),
+    ..._.times(5, i => sizedItem(`N${i}`, NOW - (i + 1) * HOUR)),
+    ..._.times(44, i => sizedItem(`N${i + 5}`, NOW - (2 * 24 + i) * HOUR)),
+  ]
+  const init = runLiveFull({
+    items: list,
+    text: '',
+    sessionTime: NOW,
+    editorTextModified: true,
+    now: NOW,
+    layoutConfig: oneColLayout,
+  })
+  expect([init.hideIndex, init.toggles[0]]).toEqual([1, { start: 1, end: 6 }])
+  // Settle layout at the opened cutoff 6 (as the post-Show render layout does)
+  layoutItems(init.items, { ...oneColLayout, hideIndex: 6 })
+  return {
+    items: init.items,
+    hideIndex: 6,
+    hideIndexMinimal: init.hideIndexMinimal,
+    hideIndexExpanded: true,
+    itemIdsOnLastEditorChange: init.itemIdsOnLastEditorChange,
+  }
+}
+
+test('expanded cutoff: review table (pin grows 26 px, newest unpinned card arrives, oldest card arrives)', () => {
+  // Pin grows 26 px -> following card (1) is first mover, cutoff stays 6, old 6th card N4 stays at 5.
+  {
+    const s = openSixFixture()
+    s.items[0].height = 490
+    const r = runLiveFull({
+      items: s.items,
+      text: '',
+      sessionTime: NOW,
+      hideIndex: s.hideIndex,
+      hideIndexExpanded: s.hideIndexExpanded,
+      itemIdsOnLastEditorChange: s.itemIdsOnLastEditorChange,
+      now: NOW + 100,
+      layoutConfig: oneColLayout,
+    })
+    expect([r.topMovers[0], r.hideIndex, r.items.findIndex(i => i.id == 'N4'), r.hideIndexExpanded]).toEqual([
+      1,
+      6,
+      5,
+      true,
+    ])
+  }
+
+  // Newest unpinned card arrives (remote add advances sessionTime = now + 1000)
+  // -> new card is first mover (1) at old cutoff 6, cutoff advances to 7 so old 6th card N4 (index 6) stays open.
+  {
+    const s = openSixFixture()
+    const next = [sizedItem('NEW', NOW + 500, 200), ...s.items]
+    const r = runLiveFull({
+      items: next,
+      text: '',
+      sessionTime: NOW + 1500,
+      hideIndex: s.hideIndex,
+      hideIndexExpanded: s.hideIndexExpanded,
+      itemIdsOnLastEditorChange: s.itemIdsOnLastEditorChange,
+      now: NOW + 500,
+      layoutConfig: oneColLayout,
+    })
+    expect([r.topMovers[0], r.hideIndex, r.items.findIndex(i => i.id == 'N4'), r.hideIndexExpanded]).toEqual([
+      1,
+      7,
+      6,
+      true,
+    ])
+    expect(r.errors).toEqual([])
+  }
+
+  // Oldest card arrives -> no mover, cutoff stays 6, old 6th card N4 stays at 5.
+  {
+    const s = openSixFixture()
+    const next = [...s.items, sizedItem('OLD', NOW - 1000 * HOUR, 200)]
+    const r = runLiveFull({
+      items: next,
+      text: '',
+      sessionTime: NOW + 1500,
+      hideIndex: s.hideIndex,
+      hideIndexExpanded: s.hideIndexExpanded,
+      itemIdsOnLastEditorChange: s.itemIdsOnLastEditorChange,
+      now: NOW + 500,
+      layoutConfig: oneColLayout,
+    })
+    expect([r.topMovers[0], r.hideIndex, r.items.findIndex(i => i.id == 'N4')]).toEqual([next.length, 6, 5])
+  }
+})
+
+test('expanded cutoff: promotion, deletion, and deep demotion bound', () => {
+  // Promotion of a hidden card (N30 jumps to index 1) -> cutoff advances to 7, keeping N4 at index 6 open.
+  {
+    const s = openSixFixture()
+    s.items.find(i => i.id == 'N30').time = NOW + 500
+    const r = runLiveFull({
+      items: s.items,
+      text: '',
+      sessionTime: NOW + 1500,
+      hideIndex: s.hideIndex,
+      hideIndexExpanded: s.hideIndexExpanded,
+      itemIdsOnLastEditorChange: s.itemIdsOnLastEditorChange,
+      now: NOW + 500,
+      layoutConfig: oneColLayout,
+    })
+    expect([r.hideIndex, r.items.findIndex(i => i.id == 'N4'), r.items[1].id]).toEqual([7, 6, 'N30'])
+  }
+
+  // Deletion inside the opened range (N2 at index 3; route decrements hideIndex 6 -> 5 before ranking)
+  // keeps [P0, N0, N1, N3, N4] open; simultaneous promotion (N30 missing tag) advances 5 -> 6 to keep N4.
+  {
+    const s = openSixFixture()
+    s.items.splice(3, 1)
+    const r = runLiveFull({
+      items: s.items,
+      text: '',
+      sessionTime: NOW + 1500,
+      hideIndex: s.hideIndex - 1,
+      hideIndexExpanded: s.hideIndexExpanded,
+      itemIdsOnLastEditorChange: s.itemIdsOnLastEditorChange,
+      now: NOW + 500,
+      layoutConfig: oneColLayout,
+    })
+    expect([r.hideIndex, r.items.slice(0, r.hideIndex).map(i => i.id)]).toEqual([5, ['P0', 'N0', 'N1', 'N3', 'N4']])
+
+    const s2 = openSixFixture()
+    s2.items.splice(3, 1)
+    s2.items.find(i => i.id == 'N30').missingTags = ['#missing']
+    const r2 = runLiveFull({
+      items: s2.items,
+      text: '',
+      sessionTime: NOW + 1500,
+      hideIndex: s2.hideIndex - 1,
+      hideIndexExpanded: s2.hideIndexExpanded,
+      itemIdsOnLastEditorChange: s2.itemIdsOnLastEditorChange,
+      now: NOW + 500,
+      layoutConfig: oneColLayout,
+    })
+    expect([r2.hideIndex, r2.items.findIndex(i => i.id == 'N4'), r2.items[1].id]).toEqual([6, 5, 'N30'])
+  }
+
+  // Deep demotion bound: demoting interior N0 or last opened N4 to the bottom of a 50-item list stays bounded
+  // (does not open the whole notebook), even alongside a new arrival at index 1.
+  {
+    for (const demotedId of ['N0', 'N4'] as const) {
+      const s = openSixFixture()
+      s.items.find(i => i.id == demotedId).time = NOW - 500 * 24 * HOUR
+      const r = runLiveFull({
+        items: s.items,
+        text: '',
+        sessionTime: NOW + 1500,
+        hideIndex: s.hideIndex,
+        hideIndexExpanded: s.hideIndexExpanded,
+        itemIdsOnLastEditorChange: s.itemIdsOnLastEditorChange,
+        now: NOW + 500,
+        layoutConfig: oneColLayout,
+      })
+      expect(r.items.findIndex(i => i.id == demotedId), `${demotedId} fell to bottom`).toBe(49)
+      expect(r.hideIndex, `${demotedId} deep demotion does not open the notebook`).toBe(6)
+    }
+
+    const s = openSixFixture()
+    s.items.find(i => i.id == 'N0').time = NOW - 500 * 24 * HOUR
+    const next = [sizedItem('NEW', NOW + 500, 200), ...s.items]
+    const r = runLiveFull({
+      items: next,
+      text: '',
+      sessionTime: NOW + 1500,
+      hideIndex: s.hideIndex,
+      hideIndexExpanded: s.hideIndexExpanded,
+      itemIdsOnLastEditorChange: s.itemIdsOnLastEditorChange,
+      now: NOW + 500,
+      layoutConfig: oneColLayout,
+    })
+    expect([r.hideIndex, r.items.findIndex(i => i.id == 'N4'), r.items.findIndex(i => i.id == 'N0')]).toEqual([
+      6,
+      5,
+      50,
+    ])
+  }
+})
+
+test('expanded cutoff: non-target item under another target stays open across passive prepend', () => {
+  const list = [
+    sizedItem('P0', NOW - 10 * 24 * HOUR, 464, { pinned: true, pinTerm: '#_pin', aboveFold: true }),
+    sizedItem('T', NOW, 200, { target: true, uniqueLabel: '#t', target_nesting: 0, matching: true, labelMatch: true, aboveFold: true }),
+    ..._.times(5, i => sizedItem(`N${i}`, NOW - (i + 1) * HOUR)),
+    ..._.times(10, i => sizedItem(`N${i + 5}`, NOW - (2 * 24 + i) * HOUR)),
+  ]
+  const init = runLiveFull({
+    items: list,
+    text: '#t',
+    listingItemId: 'T',
+    sessionTime: NOW,
+    editorTextModified: true,
+    now: NOW,
+    layoutConfig: oneColLayout,
+  })
+  expect([init.hideIndex, init.toggles[0]]).toEqual([2, { start: 2, end: 7 }])
+  // Remote non-matching prepend arrives at index 2 (after T, ahead of opened non-target cards N0..N4)
+  const afterPrepend = runLiveFull({
+    items: [sizedItem('NEW', NOW + 500, 200), ...init.items],
+    text: '#t',
+    listingItemId: 'T',
+    sessionTime: NOW + 1500,
+    hideIndex: 7,
+    hideIndexExpanded: true,
+    itemIdsOnLastEditorChange: init.itemIdsOnLastEditorChange,
+    now: NOW + 500,
+    layoutConfig: oneColLayout,
+  })
+  expect([afterPrepend.hideIndex, afterPrepend.items.findIndex(i => i.id == 'N4')]).toEqual([8, 7])
+})
+
+test('expanded cutoff: normal minimum and ideal increases, explicit Show/Hide retreat, and changed query', () => {
+  // Normal ideal increase: 11 cards touched in session (exceeding the 10-slot shift cap so
+  // preservation alone stays at 6) still raises hideIndex to hideIndexIdeal (12).
+  {
+    const s = openSixFixture()
+    for (let i = 0; i < 11; i++) s.items.find(it => it.id == `N${i + 10}`).time = NOW + 2000 + i
+    const rIdeal = runLiveFull({
+      items: s.items,
+      text: '',
+      sessionTime: NOW + 1000,
+      hideIndex: s.hideIndex,
+      hideIndexExpanded: s.hideIndexExpanded,
+      itemIdsOnLastEditorChange: s.itemIdsOnLastEditorChange,
+      now: NOW + 2100,
+      layoutConfig: oneColLayout,
+    })
+    expect([rIdeal.hideIndexForSession, rIdeal.hideIndex]).toEqual([12, 12])
+  }
+
+  // Normal minimum increase: 11 newly prominent items (exceeding the 10-slot shift cap so
+  // preservation alone stays at 6) still raise hideIndexMinimal and hideIndex to 12.
+  {
+    const sMin = openSixFixture()
+    for (let i = 0; i < 11; i++) sMin.items.find(it => it.id == `N${i + 10}`).missingTags = ['#m']
+    const rMin = runLiveFull({
+      items: sMin.items,
+      text: '',
+      sessionTime: NOW,
+      hideIndex: sMin.hideIndex,
+      hideIndexExpanded: sMin.hideIndexExpanded,
+      itemIdsOnLastEditorChange: sMin.itemIdsOnLastEditorChange,
+      now: NOW + 100,
+      layoutConfig: oneColLayout,
+    })
+    expect([rMin.hideIndexMinimal, rMin.hideIndex]).toEqual([12, 12])
+  }
+
+  // Cap boundary pin (10 vs 11): 10 prepends ahead of 6 opened cards keep all 6 open (16);
+  // 11 prepends in one pass exceed MAX_EXPANDED_SHIFT (10) and stay bounded at 6.
+  {
+    const s10 = openSixFixture()
+    const added10 = _.times(10, i => sizedItem(`NEW10_${i}`, NOW + 500 + i, 200))
+    const r10 = runLiveFull({
+      items: [...added10, ...s10.items],
+      text: '',
+      sessionTime: NOW + 1500,
+      hideIndex: s10.hideIndex,
+      hideIndexExpanded: s10.hideIndexExpanded,
+      itemIdsOnLastEditorChange: s10.itemIdsOnLastEditorChange,
+      now: NOW + 600,
+      layoutConfig: oneColLayout,
+    })
+    expect([r10.hideIndex, r10.items.findIndex(i => i.id == 'N4')]).toEqual([16, 15])
+
+    const s11 = openSixFixture()
+    const added11 = _.times(11, i => sizedItem(`NEW11_${i}`, NOW + 500 + i, 200))
+    const r11 = runLiveFull({
+      items: [...added11, ...s11.items],
+      text: '',
+      sessionTime: NOW + 1500,
+      hideIndex: s11.hideIndex,
+      hideIndexExpanded: s11.hideIndexExpanded,
+      itemIdsOnLastEditorChange: s11.itemIdsOnLastEditorChange,
+      now: NOW + 600,
+      layoutConfig: oneColLayout,
+    })
+    expect([r11.hideIndex, r11.items.findIndex(i => i.id == 'N4')]).toEqual([6, 16])
+  }
+
+  // Explicit Show, intermediate Hide, full Hide back to hideIndexMinimal, and changed query
+  {
+    const s = openSixFixture()
+    const opened1 = runToggleItems({ hideIndex: 1, hideIndexMinimal: 1, hideIndexExpanded: false }, 6)
+    expect(opened1).toEqual({ hideIndex: 6, hideIndexExpanded: true })
+    const opened2 = runToggleItems({ hideIndex: 6, hideIndexMinimal: 1, hideIndexExpanded: opened1.hideIndexExpanded }, 16)
+    expect(opened2).toEqual({ hideIndex: 16, hideIndexExpanded: true })
+    const partialHide = runToggleItems({ hideIndex: 16, hideIndexMinimal: 1, hideIndexExpanded: opened2.hideIndexExpanded }, 6)
+    expect(partialHide).toEqual({ hideIndex: 6, hideIndexExpanded: true })
+    const fullHide = runToggleItems({ hideIndex: 6, hideIndexMinimal: 1, hideIndexExpanded: partialHide.hideIndexExpanded }, 1)
+    expect(fullHide).toEqual({ hideIndex: 1, hideIndexExpanded: false })
+
+    // After full Hide, a passive prepend behaves like a closed list (stays at hideIndexIdeal = 1)
+    const afterHidePrepend = runLiveFull({
+      items: [sizedItem('NEW', NOW + 500, 200), ...s.items],
+      text: '',
+      sessionTime: NOW + 1500,
+      hideIndex: fullHide.hideIndex,
+      hideIndexExpanded: fullHide.hideIndexExpanded,
+      itemIdsOnLastEditorChange: s.itemIdsOnLastEditorChange,
+      now: NOW + 500,
+      layoutConfig: oneColLayout,
+    })
+    expect([afterHidePrepend.hideIndex, afterHidePrepend.hideIndexExpanded]).toEqual([1, false])
+
+    // Changed query resets hideIndex to hideIndexIdeal and clears hideIndexExpanded
+    const sQuery = openSixFixture()
+    sQuery.items.find(i => i.id == 'N10').target = true
+    sQuery.items.find(i => i.id == 'N10').uniqueLabel = '#other'
+    sQuery.items.find(i => i.id == 'N10').target_nesting = 0
+    sQuery.items.find(i => i.id == 'N10').matching = true
+    sQuery.items.find(i => i.id == 'N10').labelMatch = true
+    const changed = runLiveFull({
+      items: sQuery.items,
+      text: '#other',
+      listingItemId: 'N10',
+      sessionTime: NOW,
+      hideIndex: sQuery.hideIndex,
+      hideIndexExpanded: sQuery.hideIndexExpanded,
+      itemIdsOnLastEditorChange: sQuery.itemIdsOnLastEditorChange,
+      editorTextModified: true,
+      now: NOW + 500,
+      layoutConfig: oneColLayout,
+    })
+    expect([changed.hideIndex, changed.hideIndexExpanded]).toEqual([2, false])
+  }
+})
+
+function runRealPopStateRestore(opts: {
+  items: any[]
+  editorText: string
+  stateHideIndex: number
+  hideIndex: number
+  hideIndexExpanded: boolean
+  itemIdsOnLastEditorChange: string[]
+  editorTextModified: boolean
+  sessionTime: number
+  now: number
+  skipScroll?: boolean
+}) {
+  return popStateRestoreFn(
+    opts.items,
+    opts.editorText,
+    { hideIndex: opts.stateHideIndex },
+    opts.skipScroll ?? false,
+    opts.hideIndex,
+    opts.hideIndexExpanded,
+    true,
+    (
+      text: string,
+      keep_times: boolean,
+      ignoreStateOnEditorChange: boolean,
+      restoredHideIndex: number,
+      curHideIndex: number,
+      curExpanded: boolean,
+    ) =>
+      runLiveFull({
+        items: opts.items,
+        text,
+        keep_times,
+        ignoreStateOnEditorChange,
+        restoredHideIndex,
+        hideIndex: curHideIndex,
+        hideIndexExpanded: curExpanded,
+        itemIdsOnLastEditorChange: opts.itemIdsOnLastEditorChange,
+        editorTextModified: opts.editorTextModified,
+        sessionTime: opts.sessionTime,
+        now: opts.now,
+        layoutConfig: oneColLayout,
+      }),
+  ) as FullResult & { allowNoTargetScroll: boolean }
+}
+
+const makeElevenFixture = () => [
+  sizedItem('P0', NOW - 10 * 24 * HOUR, 464, { pinned: true, pinTerm: '#_pin', aboveFold: true }),
+  ..._.times(5, i => sizedItem(`R${i}`, NOW - (i + 1) * HOUR)),
+  ..._.times(5, i => sizedItem(`O${i}`, NOW - (2 * 24 + i) * HOUR)),
+]
+
+test('onPopState real restore block: Back restores saved cutoff on same-query reorder', () => {
+  // Show 6, soft-touch the 6th card (R4 moves to index 1, pushing a same-query entry), show all 11,
+  // then go Back restoring saved times (old order) and state.hideIndex = 6: must restore 6 (not inherit 11),
+  // and stay expanded across a subsequent passive prepend (6 -> 7).
+  const list = makeElevenFixture()
+  const s0 = runLiveFull({
+    items: list,
+    text: '',
+    sessionTime: NOW,
+    editorTextModified: true,
+    now: NOW,
+    layoutConfig: oneColLayout,
+  })
+  expect([s0.hideIndex, s0.toggles[0]]).toEqual([1, { start: 1, end: 6 }])
+  const opened6 = runToggleItems({ hideIndex: s0.hideIndex, hideIndexMinimal: s0.hideIndexMinimal, hideIndexExpanded: false }, 6)
+  expect(opened6).toEqual({ hideIndex: 6, hideIndexExpanded: true })
+
+  // Save entry A's times and hideIndex = 6, then soft-touch R4 (the 6th item)
+  const savedTimesA = new Map(s0.items.map(it => [it.id, it.time]))
+  s0.items.find(it => it.id == 'R4')!.time = NOW + 500
+  const afterTouch = runLiveFull({
+    items: s0.items,
+    text: '',
+    sessionTime: NOW + 1500,
+    hideIndex: opened6.hideIndex,
+    hideIndexExpanded: opened6.hideIndexExpanded,
+    itemIdsOnLastEditorChange: s0.itemIdsOnLastEditorChange,
+    now: NOW + 500,
+    layoutConfig: oneColLayout,
+  })
+  expect(afterTouch.items[1].id, 'soft-touched R4 moved to index 1').toBe('R4')
+  const opened11 = runToggleItems(
+    { hideIndex: afterTouch.hideIndex, hideIndexMinimal: afterTouch.hideIndexMinimal, hideIndexExpanded: afterTouch.hideIndexExpanded },
+    11,
+  )
+  expect(opened11).toEqual({ hideIndex: 11, hideIndexExpanded: true })
+
+  // Go Back to entry A: restore saved times (restoring old order) and run the REAL restore block
+  for (const it of afterTouch.items) it.time = savedTimesA.get(it.id)!
+  const backA = runRealPopStateRestore({
+    items: afterTouch.items,
+    editorText: '',
+    stateHideIndex: 6,
+    hideIndex: opened11.hideIndex,
+    hideIndexExpanded: opened11.hideIndexExpanded,
+    itemIdsOnLastEditorChange: afterTouch.itemIdsOnLastEditorChange,
+    editorTextModified: false,
+    sessionTime: NOW + 1500,
+    now: NOW + 600,
+  })
+  expect([backA.hideIndex, backA.hideIndexExpanded, backA.allowNoTargetScroll, backA.errors]).toEqual([
+    6,
+    true,
+    false,
+    [],
+  ])
+  expect(backA.items.slice(0, backA.hideIndex).map(i => i.id)).toEqual(['P0', 'R0', 'R1', 'R2', 'R3', 'R4'])
+
+  // Subsequent passive prepend preserves the restored 6 -> 7 (keeping R4 at index 6)
+  const afterPassive = runLiveFull({
+    items: [sizedItem('NEW', NOW + 700, 200), ...backA.items],
+    text: '',
+    sessionTime: NOW + 1700,
+    hideIndex: backA.hideIndex,
+    hideIndexExpanded: backA.hideIndexExpanded,
+    itemIdsOnLastEditorChange: backA.itemIdsOnLastEditorChange,
+    now: NOW + 700,
+    layoutConfig: oneColLayout,
+  })
+  expect([afterPassive.hideIndex, afterPassive.items.findIndex(i => i.id == 'R4'), afterPassive.errors]).toEqual([
+    7,
+    6,
+    [],
+  ])
+})
+
+test('onPopState real restore block: Back clamps saved cutoff after deletion while away, with no invalid hideIndex on later passive update', () => {
+  // Show all 11, visit another query (#other), lose one card to remote deletion (10 remain),
+  // go Back with saved state.hideIndex = 11: must clamp to 10 with zero invalid-hideIndex errors,
+  // including across a subsequent passive in-prefix reorder.
+  const list = makeElevenFixture()
+  const o0Init = list.find(i => i.id == 'O0')!
+  o0Init.target = true
+  o0Init.uniqueLabel = '#other'
+  o0Init.target_nesting = 0
+  o0Init.matching = true
+  o0Init.labelMatch = true
+  const s0 = runLiveFull({
+    items: list,
+    text: '',
+    sessionTime: NOW,
+    editorTextModified: true,
+    now: NOW,
+    layoutConfig: oneColLayout,
+  })
+  const opened11 = runToggleItems({ hideIndex: s0.hideIndex, hideIndexMinimal: s0.hideIndexMinimal, hideIndexExpanded: false }, 11)
+  expect(opened11).toEqual({ hideIndex: 11, hideIndexExpanded: true })
+
+  // Navigate to #other
+  const away = runLiveFull({
+    items: s0.items,
+    text: '#other',
+    listingItemId: 'O0',
+    sessionTime: NOW,
+    hideIndex: opened11.hideIndex,
+    hideIndexExpanded: opened11.hideIndexExpanded,
+    itemIdsOnLastEditorChange: s0.itemIdsOnLastEditorChange,
+    editorTextModified: true,
+    now: NOW + 100,
+    layoutConfig: oneColLayout,
+  })
+  expect([away.hideIndex, away.hideIndexExpanded]).toEqual([2, false])
+
+  // Lose one card (O4) to a remote deletion while away -> 10 items remain
+  const delIdx = away.items.findIndex(i => i.id == 'O4')
+  away.items.splice(delIdx, 1)
+  const afterDel = runLiveFull({
+    items: away.items,
+    text: '#other',
+    listingItemId: 'O0',
+    sessionTime: NOW + 1200,
+    hideIndex: delIdx < away.hideIndex ? away.hideIndex - 1 : away.hideIndex,
+    hideIndexExpanded: away.hideIndexExpanded,
+    itemIdsOnLastEditorChange: away.itemIdsOnLastEditorChange,
+    now: NOW + 200,
+    layoutConfig: oneColLayout,
+  })
+  expect(afterDel.items.length).toBe(10)
+
+  // Go Back to '' with saved state.hideIndex = 11 (clear target fields for '')
+  const o0 = afterDel.items.find(i => i.id == 'O0')!
+  o0.target = false
+  o0.target_nesting = -Infinity
+  o0.matching = false
+  o0.labelMatch = false
+  const backB = runRealPopStateRestore({
+    items: afterDel.items,
+    editorText: '',
+    stateHideIndex: 11,
+    hideIndex: afterDel.hideIndex,
+    hideIndexExpanded: afterDel.hideIndexExpanded,
+    itemIdsOnLastEditorChange: afterDel.itemIdsOnLastEditorChange,
+    editorTextModified: true,
+    sessionTime: NOW + 1200,
+    now: NOW + 300,
+  })
+  expect([backB.hideIndex, backB.hideIndexExpanded, backB.errors]).toEqual([10, true, []])
+
+  // Further passive in-prefix reorder must keep 10 with zero `invalid hideIndex` errors
+  backB.items.find(i => i.id == 'O3')!.time = NOW + 400
+  const afterPassive = runLiveFull({
+    items: backB.items,
+    text: '',
+    sessionTime: NOW + 1400,
+    hideIndex: backB.hideIndex,
+    hideIndexExpanded: backB.hideIndexExpanded,
+    itemIdsOnLastEditorChange: backB.itemIdsOnLastEditorChange,
+    now: NOW + 400,
+    layoutConfig: oneColLayout,
+  })
+  expect([afterPassive.hideIndex, afterPassive.items[1].id, afterPassive.errors]).toEqual([10, 'O3', []])
 })

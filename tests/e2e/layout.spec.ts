@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { readFileSync } from 'fs'
 import { resolve } from 'path'
 import { restoreDone } from './editor_helpers.js'
-import { firestore, loadAnonymous, secretFor, signIn, waitForApp, type TestUser } from './helpers.js'
+import { firestore, loadAnonymous, secretFor, signIn, signInRecovering, waitForApp, type TestUser } from './helpers.js'
 
 // column layout (see updateItemLayout in index.svelte): columnCount is max(1, floor(width / 700)),
 // every visible item is rendered exactly once with per-column order following index order, and the
@@ -4568,4 +4568,421 @@ test('the app says on the window when an item begins or ends running or carrying
     return { counts, listed }
   })
   expect(report).toEqual({ counts: [[1, 0, 0, 1], [1, 0, 1, 0], [0, 1, 0, 0, 1], [0, 1, 1]], listed: false })
+})
+
+test('phone width: unfolded list stays open and viewport stays steady across pin drift layout and remote prepend, including non-target under target', async ({
+  browser,
+}) => {
+  const { encryptWithSecret } = await import('../../src/crypto.js')
+  const db = firestore()
+  const PHRASE = 'layout shift fix phone phrase'
+  const USER: TestUser = {
+    uid: 'layout_shift_fix_phone_e2e',
+    displayName: 'Shift Fix Phone',
+    email: 'layout_shift_fix_phone@e2e.test',
+  }
+  const secret = secretFor(USER, PHRASE)
+  const createdIds = new Set<string>()
+  const writeDoc = async (id: string, time: number, text: string) => {
+    createdIds.add(id)
+    const cipher = await encryptWithSecret(JSON.stringify({ text, attr: null }), secret)
+    await db.collection('items').doc(id).set({ user: USER.uid, time, cipher, hidden: false })
+  }
+
+  const now = Date.now()
+  const HOUR = 3600_000
+  const DAY = 24 * HOUR
+  await writeDoc('sf_pin', now - 10 * DAY, '#sf_pin #_pin\n<div class="sf-pin-box" style="height:460px">pin body</div>')
+  for (let i = 0; i < 5; i++) {
+    await writeDoc(`sf_card_${i}`, now - (i + 1) * HOUR, `#sf_card_${i}\n<div style="height:300px">card ${i}</div>`)
+  }
+  await writeDoc('sf_target', now - 2 * DAY, '#sf_target\n<div style="height:260px">target item</div>')
+  for (let i = 0; i < 4; i++) {
+    await writeDoc(`sf_older_${i}`, now - (2 * DAY + (i + 1) * HOUR), `#sf_older_${i}\n<div style="height:260px">older ${i}</div>`)
+  }
+
+  const ctx = await browser.newContext({ viewport: { width: 402, height: 874 }, storageState: undefined })
+  await ctx.addInitScript(sec => {
+    localStorage.setItem('mindpage_secret', sec)
+    localStorage.setItem('mindpage_kdf', 'off')
+  }, secret)
+  const page = await ctx.newPage()
+  const pageErrors: string[] = []
+  page.on('pageerror', err => pageErrors.push(err.message))
+
+  const flushDeferredFrames = async () => {
+    await page.evaluate(async () => {
+      await (window as unknown as { _update_dom?: () => Promise<void> })._update_dom?.()
+      await new Promise<void>(resolve =>
+        requestAnimationFrame(() =>
+          requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+        ),
+      )
+    })
+  }
+  const cardState = (id: string) =>
+    page.evaluate(cardId => {
+      const w = window as unknown as { __items: Array<{ id: string; index?: number }>; __hideIndex: number }
+      const el = document.querySelector(
+        `.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${cardId}"]`,
+      ) as HTMLElement | null
+      const rect = el ? el.getBoundingClientRect() : null
+      return {
+        mounted: !!el,
+        top: rect ? Math.round(rect.top) : null,
+        bottom: rect ? Math.round(rect.bottom) : null,
+        index: w.__items.findIndex(i => i.id == cardId),
+        hideIndex: w.__hideIndex,
+        scrollTop: Math.round(document.body.scrollTop),
+      }
+    }, id)
+
+  let undeleted = 0
+  try {
+    await signInRecovering(page, USER, '/')
+    await waitForApp(page)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => ({
+            overlay: !!document.querySelector('#sapper > .loading.visible'),
+            pending: !!(window as unknown as { __layoutPending: boolean }).__layoutPending,
+            hideIndex: window.__hideIndex,
+            cols: document.querySelectorAll('.column:not(.hidden)').length,
+          })),
+        { message: 'premise: phone-width single-column page settled with 1 pin visible', timeout: 20_000 },
+      )
+      .toEqual({ overlay: false, pending: false, hideIndex: 1, cols: 1 })
+    await flushDeferredFrames()
+
+    // 1. Real Show click opens the first 5 cards (6 total, last opened card = sf_card_4 at index 5).
+    const showBtn = page.locator('.column:not(.hidden) .toggle.show').first()
+    await expect(showBtn).toContainText('show 5 items')
+    await showBtn.click()
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const it = window.__items.find(i => i.id == 'sf_card_4') as { rendered?: boolean; height?: number } | undefined
+            return {
+              hideIndex: window.__hideIndex,
+              rendered: !!it?.rendered && (it?.height ?? 0) > 250,
+              overlay: !!document.querySelector('#sapper > .loading.visible'),
+              pending: !!(window as unknown as { __layoutPending: boolean }).__layoutPending,
+            }
+          }),
+        { message: 'Show mounted and rendered all 6 cards including sf_card_4', timeout: 15_000 },
+      )
+      .toEqual({ hideIndex: 6, rendered: true, overlay: false, pending: false })
+    await flushDeferredFrames()
+
+    // 2. Real reader wheel scroll down until the last opened card (sf_card_4) stands in view.
+    const headerTop = await page.evaluate(() => (document.querySelector('.header') as HTMLElement).offsetTop)
+    await page.mouse.move(200, 400)
+    for (let step = 0; step < 25; step++) {
+      const st = await cardState('sf_card_4')
+      if (st.top !== null && st.top >= 80 && st.top <= 420 && st.scrollTop > headerTop + 900) break
+      await page.mouse.wheel(0, 260)
+      await page.waitForTimeout(40)
+    }
+    // Wait past the 500 ms reader-scroll/layout debounce so no short timeout can mask a jump.
+    await page.waitForTimeout(600)
+    const beforeDrift = await cardState('sf_card_4')
+    expect(beforeDrift.mounted, 'premise: sf_card_4 mounted before drift').toBe(true)
+    expect(beforeDrift.top!, 'premise: sf_card_4 positioned in viewport').toBeGreaterThanOrEqual(40)
+    expect(beforeDrift.top!, 'premise: sf_card_4 positioned in viewport').toBeLessThanOrEqual(520)
+    expect(beforeDrift.scrollTop, 'premise: reader scrolled well below pin').toBeGreaterThan(headerTop + 900)
+
+    // 3. Grow the pin by 26 px, verify model/layout height drift, force the next layout, and assert
+    //    no large scroll happens through the deferred frames after the layout.
+    const drift = await page.evaluate(() => {
+      const box = document.querySelector('#super-container-sf_pin .sf-pin-box') as HTMLElement | null
+      if (!box) throw new Error('sf_pin box missing')
+      box.style.height = '486px'
+      ;(window as unknown as { _item_hooks: Record<string, { resize: (t: string) => void }> })._item_hooks['sf_pin']?.resize(
+        'probe',
+      )
+      const pin = window.__items.find(i => i.id == 'sf_pin') as { height?: number; layoutHeight?: number }
+      return {
+        height: pin.height ?? 0,
+        layoutHeight: pin.layoutHeight ?? 0,
+        delta: (pin.height ?? 0) - (pin.layoutHeight ?? 0),
+        layoutCount: (window as unknown as { __layoutCount: number }).__layoutCount,
+      }
+    })
+    expect(drift.delta, 'premise: pin model height drifted +26 px ahead of layoutHeight').toBe(26)
+
+    await page.evaluate(() => (window as unknown as { __layout: () => void }).__layout())
+    await expect
+      .poll(
+        () =>
+          page.evaluate(prevCount => {
+            const pin = window.__items.find(i => i.id == 'sf_pin') as { height?: number; layoutHeight?: number }
+            return {
+              ran: (window as unknown as { __layoutCount: number }).__layoutCount > prevCount,
+              synced: pin.height === pin.layoutHeight,
+              pending: !!(window as unknown as { __layoutPending: boolean }).__layoutPending,
+            }
+          }, drift.layoutCount),
+        { message: 'forced layout completed and absorbed pin drift', timeout: 10_000 },
+      )
+      .toEqual({ ran: true, synced: true, pending: false })
+    await flushDeferredFrames()
+
+    const afterDrift = await cardState('sf_card_4')
+    expect(afterDrift.mounted, 'sf_card_4 stayed mounted after forced pin-drift layout').toBe(true)
+    expect(afterDrift.top!, 'sf_card_4 stayed in view after forced pin-drift layout').toBeGreaterThanOrEqual(0)
+    expect(afterDrift.top!, 'sf_card_4 stayed in view after forced pin-drift layout').toBeLessThanOrEqual(600)
+    expect(
+      Math.abs(afterDrift.scrollTop - beforeDrift.scrollTop),
+      `no large scroll after pin-drift layout (was ${beforeDrift.scrollTop}, now ${afterDrift.scrollTop})`,
+    ).toBeLessThanOrEqual(60)
+
+    // 4. Deliver a small remote prepend while reading sf_card_4: wait on layoutCount and DOM flush,
+    //    then assert sf_card_4 stays mounted and visible with no large scroll through deferred frames.
+    const beforePrependLayout = await page.evaluate(() => (window as unknown as { __layoutCount: number }).__layoutCount)
+    await writeDoc('sf_remote_1', Date.now(), '#sf_remote_1\nremote prepend note')
+    await expect
+      .poll(
+        () =>
+          page.evaluate(prevCount => {
+            const it = window.__items.find(i => i.id == 'sf_remote_1') as { rendered?: boolean; height?: number } | undefined
+            return {
+              arrived: !!it,
+              rendered: !!it?.rendered && (it?.height ?? 0) > 0,
+              ran: (window as unknown as { __layoutCount: number }).__layoutCount > prevCount,
+              overlay: !!document.querySelector('#sapper > .loading.visible'),
+              pending: !!(window as unknown as { __layoutPending: boolean }).__layoutPending,
+            }
+          }, beforePrependLayout),
+        { message: 'remote prepend arrived, rendered, and completed layout', timeout: 20_000 },
+      )
+      .toEqual({ arrived: true, rendered: true, ran: true, overlay: false, pending: false })
+    await flushDeferredFrames()
+    // Allow any delayed 250 ms tryLayout from the newly rendered card to finish and flush its frames too.
+    await page.waitForTimeout(350)
+    await expect
+      .poll(() => page.evaluate(() => !(window as unknown as { __layoutPending: boolean }).__layoutPending), { timeout: 10_000 })
+      .toBe(true)
+    await flushDeferredFrames()
+
+    const afterPrepend = await cardState('sf_card_4')
+    expect(afterPrepend.hideIndex, 'cutoff advanced from 6 to 7 to keep the 6th card').toBe(7)
+    expect(afterPrepend.index, 'sf_card_4 shifted to index 6 behind the prepend').toBe(6)
+    expect(afterPrepend.mounted, 'sf_card_4 stayed mounted after remote prepend').toBe(true)
+    expect(afterPrepend.top!, 'sf_card_4 stayed visible after remote prepend').toBeGreaterThanOrEqual(0)
+    expect(afterPrepend.top!, 'sf_card_4 stayed visible after remote prepend').toBeLessThanOrEqual(700)
+    expect(
+      Math.abs(afterPrepend.scrollTop - afterDrift.scrollTop),
+      `no large scroll after remote prepend (was ${afterDrift.scrollTop}, now ${afterPrepend.scrollTop})`,
+    ).toBeLessThanOrEqual(150)
+
+    // 5. Non-target item under another target (#sf_target): changing query resets expansion;
+    //    real Show unfolds non-target sf_card_4; a second remote prepend keeps sf_card_4 mounted;
+    //    explicit Hide retreats cleanly.
+    await setMindboxQuery(page, '#sf_target')
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => ({
+            target: document.querySelector('.column:not(.hidden) .container.target')?.getAttribute('data-item-id') ?? null,
+            hideIndex: window.__hideIndex,
+            pending: !!(window as unknown as { __layoutPending: boolean }).__layoutPending,
+            overlay: !!document.querySelector('#sapper > .loading.visible'),
+          })),
+        { message: 'query change to #sf_target reset expansion to 2', timeout: 15_000 },
+      )
+      .toEqual({ target: 'sf_target', hideIndex: 2, pending: false, overlay: false })
+    await flushDeferredFrames()
+
+    await page.locator('.column:not(.hidden) .toggle.show').first().click()
+    await expect
+      .poll(() => cardState('sf_card_4').then(s => s.mounted), {
+        message: 'Show under #sf_target mounted non-target sf_card_4',
+        timeout: 15_000,
+      })
+      .toBe(true)
+    await expect
+      .poll(() => page.evaluate(() => !(window as unknown as { __layoutPending: boolean }).__layoutPending), { timeout: 10_000 })
+      .toBe(true)
+    await flushDeferredFrames()
+    const beforeTargetPrepend = await page.evaluate(() => ({
+      hideIndex: window.__hideIndex,
+      layoutCount: (window as unknown as { __layoutCount: number }).__layoutCount,
+    }))
+
+    await writeDoc('sf_remote_2', Date.now(), '#sf_remote_2\nsecond remote prepend under target')
+    await expect
+      .poll(
+        () =>
+          page.evaluate(prevCount => {
+            const it = window.__items.find(i => i.id == 'sf_remote_2') as { rendered?: boolean; height?: number } | undefined
+            return {
+              arrived: !!it,
+              rendered: !!it?.rendered && (it?.height ?? 0) > 0,
+              ran: (window as unknown as { __layoutCount: number }).__layoutCount > prevCount,
+              pending: !!(window as unknown as { __layoutPending: boolean }).__layoutPending,
+            }
+          }, beforeTargetPrepend.layoutCount),
+        { message: 'second remote prepend arrived and laid out under #sf_target', timeout: 20_000 },
+      )
+      .toEqual({ arrived: true, rendered: true, ran: true, pending: false })
+    await flushDeferredFrames()
+
+    const afterTargetPrepend = await cardState('sf_card_4')
+    expect(afterTargetPrepend.hideIndex, 'cutoff under #sf_target advanced by 1 for remote prepend').toBe(
+      beforeTargetPrepend.hideIndex + 1,
+    )
+    expect(afterTargetPrepend.mounted, 'non-target sf_card_4 under #sf_target stayed mounted').toBe(true)
+
+    // Explicit Hide retreats cleanly back to [sf_pin, sf_target]
+    await page.locator('.column:not(.hidden) .toggle.hide').first().click()
+    await expect
+      .poll(() => cardState('sf_card_4').then(s => ({ mounted: s.mounted, hideIndex: s.hideIndex })), { timeout: 10_000 })
+      .toEqual({ mounted: false, hideIndex: 2 })
+  } finally {
+    await ctx.close()
+    for (const id of createdIds) {
+      await db
+        .collection('items')
+        .doc(id)
+        .delete()
+        .catch(() => void undeleted++)
+    }
+    await db
+      .collection('users')
+      .doc(USER.uid)
+      .delete()
+      .catch(() => void undeleted++)
+  }
+  expect(undeleted, 'all seeded and remote test documents deleted on the server').toBe(0)
+  expect(pageErrors, 'no pageerror during phone-width shift check').toEqual([])
+})
+
+test('one column: clicking Run on a low card scrolls the promoted card into view before its code starts', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 402, height: 874 })
+  await loadAnonymous(page)
+
+  // Empty MindBox, no target, no open editor: create 8 tall cards with decreasing past timestamps
+  // so clicking Run on the 8th (lowest) card promotes it above card 0 with Date.now() before execution.
+  const { firstId, runId } = await page.evaluate(() => {
+    const base = Date.now() - 10_000
+    let firstId = ''
+    let runId = ''
+    for (let i = 0; i < 8; i++) {
+      const body =
+        i < 7
+          ? `#e2e_run_scroll_${i}\n<div style="height:320px">run filler ${i}</div>`
+          : [
+              '#e2e_run_scroll_7',
+              '<div style="height:320px">run target card</div>',
+              '```js_input',
+              'const sc = document.getElementById("super-container-" + _this.id)',
+              'window.__runStart = {',
+              '  scrollTop: Math.round(document.body.scrollTop),',
+              '  cardTop: sc ? Math.round(sc.getBoundingClientRect().top) : null,',
+              '  index: window.__items.findIndex(x => x.id == _this.id),',
+              '}',
+              '```',
+            ].join('\n')
+      const created = window._create(body, { save: false }) as { id: string }
+      ;(window as unknown as { __item: (id: string) => { time: number } }).__item(created.id).time = base - i * 1_000
+      if (i === 0) firstId = created.id
+      if (i === 7) runId = created.id
+    }
+    ;(window as unknown as { MindBox?: { clear?: () => void } }).MindBox?.clear?.()
+    return { firstId, runId }
+  })
+
+  // Open folds if needed so all 8 cards are mounted and rendered on the empty MindBox.
+  const isMounted = (id: string) =>
+    page.evaluate(
+      cardId => !!document.querySelector(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${cardId}"]`),
+      id,
+    )
+  for (let i = 0; i < 5 && !(await isMounted(runId)); i++) {
+    const show = page.locator('.column:not(.hidden) .toggle.show').first()
+    if ((await show.count()) === 0) break
+    await show.click()
+    await page.waitForTimeout(100)
+  }
+  await expect
+    .poll(
+      () =>
+        page.evaluate(id => {
+          const it = window.__items.find(x => x.id == id) as { rendered?: boolean; height?: number } | undefined
+          return {
+            cols: document.querySelectorAll('.column:not(.hidden)').length,
+            box: (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value,
+            mounted: !!document.querySelector(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${id}"]`),
+            rendered: !!it?.rendered && (it?.height ?? 0) > 250,
+            overlay: !!document.querySelector('#sapper > .loading.visible'),
+            pending: !!(window as unknown as { __layoutPending: boolean }).__layoutPending,
+          }
+        }, runId),
+      { message: 'premise: 1-column empty-box list with 8th runnable card settled', timeout: 15_000 },
+    )
+    .toEqual({ cols: 1, box: '', mounted: true, rendered: true, overlay: false, pending: false })
+  await page.evaluate(async () => {
+    await (window as unknown as { _update_dom?: () => Promise<void> })._update_dom?.()
+    await new Promise<void>(resolve =>
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+      ),
+    )
+  })
+
+  // Scroll down with real wheel input until the 8th card's Run button is in the viewport and well below card 0.
+  const headerTop = await page.evaluate(() => (document.querySelector('.header') as HTMLElement).offsetTop)
+  const runBtn = page.locator(`.column:not(.hidden) .container[data-item-id="${runId}"] .item-menu > .button.run`)
+  await page.mouse.move(200, 400)
+  for (let step = 0; step < 35; step++) {
+    const box = await runBtn.boundingBox()
+    const scrollTop = await page.evaluate(() => document.body.scrollTop)
+    if (box && box.y >= 80 && box.y + box.height <= 760 && scrollTop > headerTop + 1800) break
+    await page.mouse.wheel(0, 260)
+    await page.waitForTimeout(30)
+  }
+  await page.waitForTimeout(600)
+
+  const beforeRun = await page.evaluate(
+    ([fId, rId]) => ({
+      scrollTop: Math.round(document.body.scrollTop),
+      firstIdx: window.__items.findIndex(x => x.id == fId),
+      runIdx: window.__items.findIndex(x => x.id == rId),
+    }),
+    [firstId, runId] as const,
+  )
+  expect(beforeRun.runIdx, 'premise: runnable card sits 7 slots below first card').toBe(beforeRun.firstIdx + 7)
+  expect(beforeRun.scrollTop, 'premise: viewport scrolled well down the list').toBeGreaterThan(headerTop + 1800)
+
+  const box = await runBtn.boundingBox()
+  expect(box && box.y >= 0 && box.y + box.height <= 874, 'premise: Run button sits inside viewport').toBe(true)
+  await page.mouse.click(box!.x + box!.width / 2, box!.y + box!.height / 2)
+
+  type RunStart = { scrollTop: number; cardTop: number | null; index: number }
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as { __runStart?: RunStart }).__runStart ?? null), {
+      message: 'runnable card executed after Run click',
+      timeout: 15_000,
+    })
+    .not.toBeNull()
+
+  const runStart = await page.evaluate(() => (window as unknown as { __runStart: RunStart }).__runStart)
+  const afterFirstIdx = await page.evaluate(id => window.__items.findIndex(x => x.id == id), firstId)
+  expect(runStart.index, 'promoted card ranked ahead of first filler before code started').toBeLessThan(afterFirstIdx)
+  expect(
+    runStart.scrollTop,
+    `viewport scrolled up before code started (was ${beforeRun.scrollTop}, at run start ${runStart.scrollTop})`,
+  ).toBeLessThan(beforeRun.scrollTop - 1000)
+  expect(
+    runStart.cardTop,
+    `promoted card stood in view when its code started (cardTop=${runStart.cardTop})`,
+  ).toBeGreaterThanOrEqual(0)
+  expect(
+    runStart.cardTop,
+    `promoted card stood in view when its code started (cardTop=${runStart.cardTop})`,
+  ).toBeLessThanOrEqual(450)
 })
