@@ -2397,6 +2397,11 @@ test('dragging a todo on a phone reserves at least 150 px for bins, keeps rows i
   await page.setViewportSize({ width: 1280, height: 720 })
   await expect.poll(() => readLayout().then(l => l.widget.width), { message: 'desktop layout settled', timeout: 5_000 }).toBeGreaterThan(700)
   {
+    // the phone part's release leaves Sortable's 150 ms row transition running, and Sortable ignores a
+    // press on a row it still marks animated: wait it out before measuring and pressing
+    await expect
+      .poll(() => mainWidget.evaluate(w => [...w.querySelectorAll('.list > .list-item-container')].every((el: any) => !el.animated)), { message: 'Sortable animation settled before the desktop drag', timeout: 5_000 })
+      .toBe(true)
     expect((await readLayout()).names, 'initial order before desktop reorder').toEqual(['#bl_a', '#bl_b', '#bl_c'])
     const aBox = (await mainWidget.locator('.list > .list-item-container', { hasText: '#bl_a' }).boundingBox())!
     const bBox = (await mainWidget.locator('.list > .list-item-container', { hasText: '#bl_b' }).boundingBox())!
@@ -4973,13 +4978,13 @@ test('a worker notification survives reload, holds clicks across startup and col
       // 4c. TWO OPEN WINDOWS OF ONE ACCOUNT (side-effect-free worker discovery + single-destination click):
       //     Order 1: non-showing window (`page3`, on `#todoer`) is focused; showing window (`page2`)
       //     holds a compound query (`${SW_TODO} reload`) and is scrolled out of view. Worker queries
-      //     both in parallel, sends the ordinary click ONLY to `page2`, focuses `page2`, and `page2`
+      //     both in parallel, sends the ordinary click ONLY to `page2`, requests focus on `page2`, and `page2`
       //     marks and scrolls without rewriting its compound box or pushing a history step.
       //     Order 2: showing window (`page2`, canonical `${SW_TODO}`) is focused; worker queries both,
-      //     sends the ordinary click ONLY to `page2`, and focuses `page2`.
+      //     sends the ordinary click ONLY to `page2`, and requests focus on `page2`.
       //     Order 3: two targets in `page2`'s box (`id:${todoerId} id:${todoId}`) with `page3` focused
       //     on `#todoer`; click on the SECOND target (`todoId`) still picks `page2` via `item.elem`,
-      //     preserves the two-target box, marks only `todoId`, and focuses `page2`.
+      //     preserves the two-target box, marks only `todoId`, and requests focus on `page2`.
       let page3: Page | null = null
       try {
         page3 = await context.newPage()
@@ -5068,18 +5073,28 @@ test('a worker notification survives reload, holds clicks across startup and col
             g.__clicks = []
             g.__focusedIds = []
           })
-        const orderedClientIds = () =>
+        const clientsByFocus = () =>
           sw.evaluate(async () => {
             const g = globalThis as any
             const wins = await g.clients.matchAll({ type: 'window', includeUncontrolled: true })
             const focused = wins.filter((w: any) => w.focused).map((w: any) => w.id)
             const rest = wins.filter((w: any) => !w.focused).map((w: any) => w.id)
-            return [...focused, ...rest]
+            return { focused, rest }
           })
 
         await expect.poll(async () => (await itemTargetState(page2!, todoId))?.inBand, { message: 'page2 initial compound target scroll settled', timeout: 10_000 }).toBe(true)
         await expect.poll(async () => (await itemTargetState(page3!, todoerId))?.inBand, { message: 'page3 initial target scroll settled', timeout: 10_000 }).toBe(true)
 
+        // one focused client at a time for the worker: the test tool's focus emulation marks every page of
+        // a context focused, and with this tool version's Chrome the worker's clients.matchAll saw both
+        // windows focused, which leaves "the focused window" of the orders below without meaning. switched
+        // off for the two windows, each command awaited after the pages' navigation (the tool enables the
+        // emulation before it reports a new page). in this row both clients could still report focus
+        // after that and after bringing page3 forward: page2 is brought forward first, then page3, and
+        // the polls below check the worker's focus flags before each order
+        for (const p of [page2, page3])
+          await (await context.newCDPSession(p!)).send('Emulation.setFocusEmulationEnabled', { enabled: false })
+        await page2.bringToFront()
         // Order 1: non-showing window (page3) is focused; showing window (page2, compound box) is second
         await scrollOutOfView(page2, todoId)
         await page3.bringToFront()
@@ -5087,7 +5102,7 @@ test('a worker notification survives reload, holds clicks across startup and col
           window.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 }))
           document.body.scrollTo(0, 0)
         })
-        await expect.poll(() => orderedClientIds(), { message: 'non-showing page3 is focused and ordered first by worker', timeout: 10_000 }).toEqual([page3ClientId, page2ClientId])
+        await expect.poll(() => clientsByFocus(), { message: 'non-showing page3 is the one focused client for the worker', timeout: 10_000 }).toEqual({ focused: [page3ClientId], rest: [page2ClientId] })
         const p2Before1 = (await itemTargetState(page2, todoId))!
         const p2BoxBefore1 = await box(page2)
         const p3BoxBefore1 = await box(page3)
@@ -5099,7 +5114,7 @@ test('a worker notification survives reload, holds clicks across startup and col
         expect(await dispatchClick(`todoer:${todoId}`), 'dispatched order-1 click with non-showing page3 focused').toEqual({ count: 1 })
         await expect.poll(() => swNotifications(`todoer:${todoId}`), { message: 'worker closed order-1 notification', timeout: 10_000 }).toEqual([])
         await expect.poll(() => pendingRows(), { message: 'worker deleted order-1 click after showing page2 answered received', timeout: 10_000 }).toEqual([])
-        await expect.poll(() => swTrace(), { message: 'worker queried both, sent ordinary click only to page2, and focused page2', timeout: 10_000 }).toEqual({
+        await expect.poll(() => swTrace(), { message: 'worker queried both, sent ordinary click only to page2, and requested focus on page2', timeout: 10_000 }).toEqual({
           queries: [page3ClientId, page2ClientId],
           clicks: [{ id: page2ClientId, hasExtra: false }],
           focused: [page2ClientId],
@@ -5120,7 +5135,7 @@ test('a worker notification survives reload, holds clicks across startup and col
         await expect.poll(() => box(page2!), { message: 'showing page2 switched to canonical query for order 2', timeout: 10_000 }).toMatch(new RegExp(`^${SW_TODO} ?$`))
         await expect.poll(async () => (await itemTargetState(page2!, todoId))?.inBand, { message: 'page2 canonical target scroll settled', timeout: 10_000 }).toBe(true)
         await scrollOutOfView(page2, todoId)
-        await expect.poll(() => orderedClientIds(), { message: 'showing page2 is focused and ordered first by worker', timeout: 10_000 }).toEqual([page2ClientId, page3ClientId])
+        await expect.poll(() => clientsByFocus(), { message: 'showing page2 is the one focused client for the worker', timeout: 10_000 }).toEqual({ focused: [page2ClientId], rest: [page3ClientId] })
         const p2Before2 = (await itemTargetState(page2, todoId))!
         expect(p2Before2.inBand, 'order-2 target is out of view before click').toBe(false)
         const p2BoxBefore2 = await box(page2)
@@ -5133,7 +5148,7 @@ test('a worker notification survives reload, holds clicks across startup and col
         expect(await dispatchClick(`todoer:${todoId}`), 'dispatched order-2 click with showing page2 focused').toEqual({ count: 1 })
         await expect.poll(() => swNotifications(`todoer:${todoId}`), { message: 'worker closed order-2 notification', timeout: 10_000 }).toEqual([])
         await expect.poll(() => pendingRows(), { message: 'worker deleted order-2 click after page2 answered received', timeout: 10_000 }).toEqual([])
-        await expect.poll(() => swTrace(), { message: 'worker queried both, sent ordinary click only to page2, and focused page2 (order 2)', timeout: 10_000 }).toEqual({
+        await expect.poll(() => swTrace(), { message: 'worker queried both, sent ordinary click only to page2, and requested focus on page2 (order 2)', timeout: 10_000 }).toEqual({
           queries: [page2ClientId, page3ClientId],
           clicks: [{ id: page2ClientId, hasExtra: false }],
           focused: [page2ClientId],
@@ -5149,7 +5164,7 @@ test('a worker notification survives reload, holds clicks across startup and col
 
         // Order 3: two targets in showing tab's box (`id:${todoerId} id:${todoId}`), non-showing page3
         // focused on `#todoer`, click on the SECOND target (`todoId`) -> `item.elem` identifies it as a
-        // rendered target so page2 wins, keeps the two-target box, marks only `todoId`, and is focused
+        // rendered target so page2 wins, keeps the two-target box, marks only `todoId`, and is asked to focus
         const multiTargetQuery = `id:${todoerId} id:${todoId}`
         await userSet(page2, multiTargetQuery)
         await expect.poll(() => box(page2!), { message: 'showing page2 holds two-target query', timeout: 10_000 }).toBe(multiTargetQuery)
@@ -5164,7 +5179,7 @@ test('a worker notification survives reload, holds clicks across startup and col
           window.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 }))
           document.body.scrollTo(0, 0)
         })
-        await expect.poll(() => orderedClientIds(), { message: 'non-showing page3 is focused and ordered first for order 3', timeout: 10_000 }).toEqual([page3ClientId, page2ClientId])
+        await expect.poll(() => clientsByFocus(), { message: 'non-showing page3 is the one focused client for order 3', timeout: 10_000 }).toEqual({ focused: [page3ClientId], rest: [page2ClientId] })
         const p2Before3 = (await itemTargetState(page2, todoId))!
         expect(p2Before3.inBand, 'order-3 target is out of view before click').toBe(false)
         const p2BoxBefore3 = await box(page2)
@@ -5177,7 +5192,7 @@ test('a worker notification survives reload, holds clicks across startup and col
         expect(await dispatchClick(`todoer:${todoId}`), 'dispatched order-3 click on second target').toEqual({ count: 1 })
         await expect.poll(() => swNotifications(`todoer:${todoId}`), { message: 'worker closed order-3 notification', timeout: 10_000 }).toEqual([])
         await expect.poll(() => pendingRows(), { message: 'worker deleted order-3 click after page2 answered received', timeout: 10_000 }).toEqual([])
-        await expect.poll(() => swTrace(), { message: 'worker queried both, sent ordinary click only to page2, and focused page2 (order 3)', timeout: 10_000 }).toEqual({
+        await expect.poll(() => swTrace(), { message: 'worker queried both, sent ordinary click only to page2, and requested focus on page2 (order 3)', timeout: 10_000 }).toEqual({
           queries: [page3ClientId, page2ClientId],
           clicks: [{ id: page2ClientId, hasExtra: false }],
           focused: [page2ClientId],
@@ -18296,7 +18311,9 @@ test('last-change feedback part A: header name, history glyph and Shift+h, plain
               break
             }
           }
-          return top < 0 ? null : clip.y + (top + bot + 1) / 2
+          // image rows to CSS pixels: the screenshot is taller than the clip where the device's pixel scale is not 1
+          // (the Safari-engine lane), and equal to it on the regular lane
+          return top < 0 ? null : clip.y + ((top + bot + 1) / 2) * (clip.height / img.height)
         },
         { b64: repB64, clip: repGeom.clip },
       )

@@ -54,7 +54,7 @@
     "@firebase/rules-unit-testing": "^5.0.2",
     "@jupyterlab/services": "^7.2.5",
     "@octokit/rest": "^22.0.1",
-    "@playwright/test": "^1.62.1",
+    "@playwright/test": "^1.66.0",
     "@sveltejs/adapter-node": "^5.5.7",
     "@sveltejs/kit": "^2.70.3",
     "@sveltejs/vite-plugin-svelte": "^7.3.0",
