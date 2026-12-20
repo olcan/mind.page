@@ -34,8 +34,18 @@ const QUEUE_FAILED = 'b815'
 const ASSERT_HEAD = /^Firestore \([^)]*\): FIRESTORE \([^)]*\) INTERNAL ASSERTION FAILED: /
 const UNHANDLED_MARK = 'INTERNAL UNHANDLED ERROR'
 const UNHANDLED_HEAD = /^Firestore \([^)]+\): INTERNAL UNHANDLED ERROR:\s*$/
+const NULL_TARGET = 'null-target'
+const NULL_TARGET_CHROMIUM = "TypeError: Cannot read properties of null (reading 'isCorePipeline')"
+const NULL_TARGET_WEBKIT =
+  /^null is not an object \(evaluating '[$_\p{ID_Start}][$_\p{ID_Continue}\u200C\u200D]*\.isCorePipeline'\)$/u
 
 const num = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x)
+
+function isNullTargetDetail(detail: unknown): boolean {
+  if (typeof detail !== 'string') return false
+  const firstLine = detail.split(/\r?\n/, 1)[0]
+  return firstLine === NULL_TARGET_CHROMIUM || NULL_TARGET_WEBKIT.test(firstLine)
+}
 
 function isTok(s: string): boolean {
   if (BARE.has(s)) return true
@@ -51,7 +61,7 @@ function isTok(s: string): boolean {
   if (FS.has(u)) return true
   if (u === 'other' && p !== 'sdk:other') return true
   if (p === 'sdk:assert' && u === QUEUE_FAILED) return true
-  if (p === 'sdk:unhandled' && (u === 'idb' || STD_ERR.has(u))) return true
+  if (p === 'sdk:unhandled' && (u === 'idb' || u === NULL_TARGET || STD_ERR.has(u))) return true
   return false
 }
 
@@ -158,8 +168,8 @@ export function sdkFaultToken(msg: unknown, args?: unknown[], type?: unknown): s
   // from the Firestore logger only the SDK's own fatal header counts (it passes the header as the first argument,
   // apart from the detail): the same words inside a payload, for example a quoted path or another client's
   // state, are not the queue's failure. other inputs keep the plain test
-  const unhandled =
-    type === '@firebase/firestore' ? typeof head === 'string' && UNHANDLED_HEAD.test(head) : t.includes(UNHANDLED_MARK)
+  const fsUnhandledHead = type === '@firebase/firestore' && typeof head === 'string' && UNHANDLED_HEAD.test(head)
+  const unhandled = type === '@firebase/firestore' ? fsUnhandledHead : t.includes(UNHANDLED_MARK)
   const k = unhandled
     ? 'sdk:unhandled'
     : t.includes('INTERNAL ASSERTION FAILED')
@@ -170,7 +180,14 @@ export function sdkFaultToken(msg: unknown, args?: unknown[], type?: unknown): s
           ? 'sdk:idb'
           : 'sdk:other'
   if (k === 'sdk:unhandled') {
-    const u = s !== 'other' ? s : IDB.test(t) ? 'idb' : (unhandledErrorName(msg, a) ?? 'other')
+    const u =
+      s !== 'other'
+        ? s
+        : fsUnhandledHead && isNullTargetDetail(a[1])
+          ? NULL_TARGET
+          : IDB.test(t)
+            ? 'idb'
+            : (unhandledErrorName(msg, a) ?? 'other')
     return `sdk:unhandled:${u}`
   }
   return k === 'sdk:other' && s === 'other' ? 'sdk:other' : `${k}:${s}`

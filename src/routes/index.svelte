@@ -5431,8 +5431,10 @@
     const nudge = window['_wake_nudge_off'] || !instanceId || pageRecovering()
       ? 'none'
       : wakeNudgeAction({ hiddenMs, online: navigator.onLine, anonymous, sinceRestartMs: Date.now() - lastWakeRestartAt })
-    // unwrapped: the nudge's / probe's own read must not hold its own restart
-    const read = nudge != 'none' ? rawGetDocFromServer(doc(getFirestore(firebase), 'instances', instanceId)) : undefined
+    // unwrapped: the nudge's / probe's own read must not hold its own restart; fresh random id
+    // under items per call (like serverCheck.ask) because repeating one document reuses a cached
+    // target record with an old sequence number, which GC can evict before primary takes it up
+    const read = nudge != 'none' ? rawGetDocFromServer(doc(collection(getFirestore(firebase), 'items'))) : undefined
     if (due) void probeLiveness(due, read)
     if (read) {
       wakeAttemptUnsent = { ...(hide ? { hide } : {}), woke: { ops: serverOpsInFlight, owes: hiddenPersistence.owesAny() } }
@@ -5468,8 +5470,9 @@
     const started = Date.now()
     const deadline = Number(window['_probe_timeout_ms']) || RESUME_PROBE_TIMEOUT_MS
     let timer
-    // unwrapped: the probe's own read (shared with the wake nudge when both run)
-    const read = sharedRead ?? rawGetDocFromServer(doc(getFirestore(firebase), 'instances', instanceId))
+    // unwrapped: the probe's own read (shared with the wake nudge when both run); fresh random id
+    // under items per call so repeated probes do not reuse a cached target with an old sequence number
+    const read = sharedRead ?? rawGetDocFromServer(doc(collection(getFirestore(firebase), 'items')))
     const outcome: ProbeOutcome = await Promise.race([
       read.then(
         () => 'ok' as const,

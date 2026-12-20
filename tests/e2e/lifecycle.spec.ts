@@ -1885,6 +1885,7 @@ test('wake nudge: a silent cut after a 3-minute hide stalls with the switch on a
 })
 
 test('wake nudge: a healthy channel after a 3-minute hide settles ok with no stream restart', async ({ page }) => {
+  await installServerReadSpy(page)
   let handshakes = 0
   page.on('request', req => {
     if (req.method() === 'POST' && /Firestore\/Listen\/channel/.test(req.url()) && !new URL(req.url()).searchParams.get('SID')) {
@@ -1892,15 +1893,45 @@ test('wake nudge: a healthy channel after a 3-minute hide settles ok with no str
     }
   })
   await loadReturning(page)
-  await instanceRecorded(page)
+  const instanceId = await instanceRecorded(page)
   const before = await page.evaluate(() => window._init_time)
   const handshakesBefore = handshakes
+  await page.evaluate(() => {
+    ;(window as any).__e2e_server_reads = []
+  })
   await setVisibility(page, 'hidden')
   await setVisibility(page, 'visible', 180_000)
   await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 5_000 }).toBe('ok')
   const nudge = await page.evaluate(() => window._wake_nudge!)
   expect(nudge.hidden_ms).toBeGreaterThanOrEqual(180_000)
   expect(nudge.ms).toBeLessThan(3_000)
+
+  // Second wake read and two standalone probe reads in the same load must each ask for a fresh items/<id>, never instances/<id>
+  await page.waitForTimeout(5)
+  await setVisibility(page, 'hidden')
+  await setVisibility(page, 'visible', 180_000)
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          prev => (window._wake_nudge && window._wake_nudge.time !== prev ? window._wake_nudge.outcome : null),
+          nudge.time
+        ),
+      { timeout: 5_000 }
+    )
+    .toBe('ok')
+  expect(await page.evaluate(() => window._probe_liveness(1_860_000)), 'first standalone probe ok').toBe('ok')
+  expect(await page.evaluate(() => window._probe_liveness(1_860_000)), 'second standalone probe ok').toBe('ok')
+  const reads = await page.evaluate(() => (window as any).__e2e_server_reads as string[])
+  expect(reads, 'two wake reads and two standalone probe reads').toHaveLength(4)
+  for (const p of reads) {
+    expect(p, 'wake/probe read targets a random items document').toMatch(/^items\/[^/]+$/)
+    expect(p, 'wake/probe read never targets own instance document').not.toBe(`instances/${instanceId}`)
+  }
+  expect(new Set(reads.slice(0, 2)).size, 'two wake reads ask for two distinct documents').toBe(2)
+  expect(new Set(reads.slice(2, 4)).size, 'two standalone probe reads ask for two distinct documents').toBe(2)
+  expect(new Set(reads).size, 'all four wake/probe reads are distinct').toBe(4)
+
   await page.waitForTimeout(300)
   expect(handshakes, 'no new Listen channel handshake on a healthy stream').toBe(handshakesBefore)
   expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
@@ -1966,11 +1997,16 @@ test('wake nudge: a 31-minute hide on a silent cut restarts with the switch on, 
     expect(Math.abs(probe.time - nudge!.time), 'probe and wake pair within 1 s').toBeLessThanOrEqual(1_000)
 
     expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'one synthetic online dispatched').toBe(1)
-    const ownReadsBeforeRestart = await page.evaluate(id => {
-      const snaps = (window as any).__e2e_reads_at_restart as string[][]
-      return snaps.map(paths => paths.filter(p => p.endsWith(`instances/${id}`)).length)
-    }, instanceId)
-    expect(ownReadsBeforeRestart, 'one server read at the caller before the restart').toEqual([1])
+    const readsBeforeRestart = await page.evaluate(() => (window as any).__e2e_reads_at_restart as string[][])
+    expect(readsBeforeRestart, 'one online snapshot').toHaveLength(1)
+    expect(
+      readsBeforeRestart[0].filter(p => /^items\/[^/]+$/.test(p)),
+      'one fresh items/ server read at the caller before the restart'
+    ).toHaveLength(1)
+    expect(
+      readsBeforeRestart[0].filter(p => p.endsWith(`instances/${instanceId}`)),
+      'no instance document read before the restart'
+    ).toEqual([])
     expect(cut.stats().handshakes, 'one fresh Listen handshake').toBe(handshakesAtCut + 1)
     expect(await page.evaluate(() => window._init_time), 'no reload').toBe(before)
 
@@ -2496,6 +2532,8 @@ test("wake nudge: in an iPhone browser (not standalone), a closed peer tab's una
   try {
     await loadReturning(page)
     const instanceId = await instanceRecorded(page)
+    const wakeItemReads = () =>
+      page.evaluate(() => ((window as any).__e2e_server_reads as string[]).filter(p => /^items\/[^/]+$/.test(p)))
     const instanceReadCount = () =>
       page.evaluate(
         id => ((window as any).__e2e_server_reads as string[]).filter(p => p === `instances/${id}`).length,
@@ -2531,7 +2569,8 @@ test("wake nudge: in an iPhone browser (not standalone), a closed peer tab's una
     const nudge1 = await page.evaluate(() => window._wake_nudge!)
     expect(nudge1.reason, 'iPhone browser holds for switch off, not platform').toBe('the restart is off')
     await expect.poll(() => page.evaluate(() => window._wake_nudge_measure?.dry?.outcome ?? null), { timeout: 5_000 }).toBe('restart')
-    expect(await instanceReadCount(), 'server-read spy saw the wake instance read').toBeGreaterThanOrEqual(1)
+    expect((await wakeItemReads()).length, 'server-read spy saw the wake items/ read').toBeGreaterThanOrEqual(1)
+    expect(await instanceReadCount(), 'wake read never targets instances/<id>').toBe(0)
     expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'zero dispatches with switch off').toBe(0)
     expect(cut.stats().handshakes, 'no Listen stream restart with switch off').toBe(handshakesAtCut)
     await waitWritesClean()
@@ -2687,15 +2726,17 @@ test("wake nudge: in an iPhone browser (not standalone), a closed peer tab's una
     )
 
     // 5. Recovery return skips the wake nudge (verified via installServerReadSpy: zero increment across 3m return, no sleep)
-    const readsBeforeRecovery = await instanceReadCount()
-    expect(readsBeforeRecovery, 'earlier wake instance reads were observed by spy').toBeGreaterThanOrEqual(4)
+    const readsBeforeRecovery = await wakeItemReads()
+    expect(readsBeforeRecovery.length, 'earlier wake items/ reads were observed by spy').toBeGreaterThanOrEqual(4)
+    expect(new Set(readsBeforeRecovery).size, 'every wake read used a distinct items/<id>').toBe(readsBeforeRecovery.length)
+    expect(await instanceReadCount(), 'zero instance document reads across all four wakes').toBe(0)
     await page.evaluate(() => {
       window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false }))
     })
     await setVisibility(page, 'hidden')
     await setVisibility(page, 'visible', 180_000)
     await expect(page.locator('.background.visible .modal'), 'recovery warning opens on post-pagehide return').toBeVisible({ timeout: 5_000 })
-    expect(await instanceReadCount(), 'zero new instance server reads across recovery return').toBe(readsBeforeRecovery)
+    expect((await wakeItemReads()).length, 'zero new wake server reads across recovery return').toBe(readsBeforeRecovery.length)
     expect(await page.evaluate(() => window._wake_nudge?.time ?? null), 'no wake nudge started while recovering').toBe(nudge4.time)
     expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'zero dispatches throughout').toBe(0)
     expect(pageErrors, 'no pageerror').toEqual([])
@@ -2708,7 +2749,7 @@ test("wake nudge: in an iPhone browser (not standalone), a closed peer tab's una
   }
 })
 
-// Defers only the FIRST instances/<id> getDocFromServer call after `__e2e_defer_first = true`
+// Defers only the FIRST items/<id> getDocFromServer call (wake/probe read) after `__e2e_defer_first = true`
 function installDeferredFirstInstanceRead(page: Page) {
   return page.addInitScript(() => {
     ;(window as any).__e2e_defer_first = false
@@ -2734,7 +2775,7 @@ function installDeferredFirstInstanceRead(page: Page) {
                 raw &&
                 function (this: unknown, ref: any, ...rest: unknown[]) {
                   const p = ref?.path ?? String(ref)
-                  if ((window as any).__e2e_defer_first && p.includes('instances/')) {
+                  if ((window as any).__e2e_defer_first && p.startsWith('items/')) {
                     ;(window as any).__e2e_defer_first = false
                     ;(window as any).__e2e_first_deferred = true
                     return new Promise((_, reject) => {

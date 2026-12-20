@@ -692,3 +692,259 @@ test('visibility timing buckets, one-shot queueFailed recording, dlg:queue, read
   )
   expect(lineFull.length).toBeLessThanOrEqual(200)
 })
+
+test('sdk:unhandled:null-target matches Chromium/WebKit fatal first lines, rejects near misses, preserves IDB/code precedence, warns, and leaks nothing', () => {
+  const FS_LOG = '@firebase/firestore'
+  const uHead = 'Firestore (12.18.0): INTERNAL UNHANDLED ERROR: '
+  const aHead = 'Firestore (12.18.0): FIRESTORE (12.18.0) INTERNAL ASSERTION FAILED: '
+  const chromiumFirst = "TypeError: Cannot read properties of null (reading 'isCorePipeline')"
+  const chromiumStack = `${chromiumFirst}\n    at targetIsPipelineTarget (https://mind.page/secret-item/app.js:1:2)\n    at IndexedDbTargetCache.getTargetData (https://mind.page/app.js:3:4)`
+  const webkitStack = (ident: string) =>
+    `null is not an object (evaluating '${ident}.isCorePipeline')\ntargetIsPipelineTarget@https://mind.page/secret-item/app.js:1:2`
+
+  // 1. Positives: Chromium (overrides IndexedDbTargetCache in stack) and WebKit (any JS identifier, with/without stack, LF/CRLF)
+  expect(sdkFaultToken(`${uHead} ${chromiumStack}`, [uHead, chromiumStack], FS_LOG)).toBe('sdk:unhandled:null-target')
+  expect(sdkFaultToken(`${uHead} ${chromiumFirst}`, [uHead, chromiumFirst], FS_LOG)).toBe('sdk:unhandled:null-target')
+  expect(
+    sdkFaultToken(
+      `${uHead} ${chromiumFirst}\r\n    at IndexedDbTargetCache.get`,
+      [uHead, `${chromiumFirst}\r\n    at IndexedDbTargetCache.get`],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:null-target')
+  for (const ident of ['a', 'e', 'target', '_t1', '$x', '$', '_', 'α1']) {
+    const detail = webkitStack(ident)
+    expect(sdkFaultToken(`${uHead} ${detail}`, [uHead, detail], FS_LOG), `WebKit identifier ${ident}`).toBe(
+      'sdk:unhandled:null-target'
+    )
+  }
+  expect(
+    sdkFaultToken(
+      `${uHead} null is not an object (evaluating 't.isCorePipeline')`,
+      [uHead, "null is not an object (evaluating 't.isCorePipeline')"],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:null-target')
+  expect(
+    sdkFaultToken(
+      `${uHead} ${webkitStack('n')}\nIndexedDbTargetCache@https://mind.page/app.js:9:1`,
+      [uHead, `${webkitStack('n')}\nIndexedDbTargetCache@https://mind.page/app.js:9:1`],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:null-target')
+
+  // 2. Firestore code precedence preserved ahead of null-target
+  expect(
+    sdkFaultToken(
+      `${uHead} ${chromiumStack} [code=unavailable]`,
+      [uHead, `${chromiumStack}\n[code=unavailable]`],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:unavailable')
+  expect(
+    sdkFaultToken(`${uHead} ${webkitStack('a')}`, [uHead, webkitStack('a'), { code: 'internal' }], FS_LOG)
+  ).toBe('sdk:unhandled:internal')
+  expect(
+    sdkFaultToken(
+      `${uHead} ${webkitStack('a')} (firestore/aborted)`,
+      [uHead, `${webkitStack('a')}\n(firestore/aborted)`],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:aborted')
+
+  // 3. Near misses in payloads: wrong logger, non-exact header, non-string args[1], wrong arg slot, extra text / invalid identifier
+  expect(sdkFaultToken(`${uHead} ${chromiumStack}`, [uHead, chromiumStack], '@firebase/app')).toBe('sdk:unhandled:idb')
+  expect(sdkFaultToken(`${uHead} ${chromiumFirst}`, [uHead, chromiumFirst])).toBe('sdk:unhandled:TypeError')
+  expect(sdkFaultToken(`${uHead} ${webkitStack('a')}`, [uHead, webkitStack('a')], '@firebase/app')).toBe(
+    'sdk:unhandled:other'
+  )
+  expect(
+    sdkFaultToken(
+      `Firestore (12.18.0): SharedClientState {"note":"INTERNAL UNHANDLED ERROR: ${chromiumFirst}"}`,
+      ['Firestore (12.18.0): SharedClientState', `{"note":"INTERNAL UNHANDLED ERROR: ${chromiumFirst}"}`],
+      FS_LOG
+    )
+  ).toBe('sdk:other')
+  expect(
+    sdkFaultToken(
+      `Firestore (12.18.0): SharedClientState {"note":"${webkitStack('a')}"}`,
+      ['Firestore (12.18.0): SharedClientState', `{"note":"${webkitStack('a')}"}`],
+      FS_LOG
+    )
+  ).toBe('sdk:other')
+  expect(
+    sdkFaultToken(`${uHead}extra ${chromiumFirst}`, [`${uHead}extra`, chromiumFirst], FS_LOG)
+  ).toBe('sdk:other')
+  expect(
+    sdkFaultToken(`${uHead} ${chromiumFirst}`, [uHead, new TypeError("Cannot read properties of null (reading 'isCorePipeline')")], FS_LOG)
+  ).toBe('sdk:unhandled:TypeError')
+  expect(
+    sdkFaultToken(
+      `${uHead} ${webkitStack('a')}`,
+      [uHead, { name: 'TypeError', message: "null is not an object (evaluating 'a.isCorePipeline')" }],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:TypeError')
+  expect(
+    sdkFaultToken(`${uHead} note ${chromiumFirst}`, [uHead, 'note', chromiumFirst], FS_LOG)
+  ).toBe('sdk:unhandled:other')
+  expect(
+    sdkFaultToken(`${uHead} prefix ${chromiumFirst}`, [uHead, `prefix ${chromiumFirst}`], FS_LOG)
+  ).toBe('sdk:unhandled:other')
+  expect(
+    sdkFaultToken(`${uHead} ${chromiumFirst} extra`, [uHead, `${chromiumFirst} extra`], FS_LOG)
+  ).toBe('sdk:unhandled:TypeError')
+  expect(
+    sdkFaultToken(
+      `${uHead} TypeError: Cannot read properties of undefined (reading 'isCorePipeline')`,
+      [uHead, "TypeError: Cannot read properties of undefined (reading 'isCorePipeline')"],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:TypeError')
+  expect(
+    sdkFaultToken(
+      `${uHead} TypeError: Cannot read properties of null (reading 'otherProp')`,
+      [uHead, "TypeError: Cannot read properties of null (reading 'otherProp')"],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:TypeError')
+  expect(
+    sdkFaultToken(
+      `${uHead} TypeError: null is not an object (evaluating 'a.isCorePipeline')`,
+      [uHead, "TypeError: null is not an object (evaluating 'a.isCorePipeline')"],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:TypeError')
+  expect(
+    sdkFaultToken(
+      `${uHead} null is not an object (evaluating 'a.isCorePipeline') extra`,
+      [uHead, "null is not an object (evaluating 'a.isCorePipeline') extra"],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:other')
+  for (const badIdent of ['', '1a', 'a.b', 'a b', 'a()', "a'"]) {
+    const detail = `null is not an object (evaluating '${badIdent}.isCorePipeline')`
+    expect(sdkFaultToken(`${uHead} ${detail}`, [uHead, detail], FS_LOG), `invalid identifier ${badIdent}`).toBe(
+      'sdk:unhandled:other'
+    )
+  }
+  expect(
+    sdkFaultToken(
+      `${uHead} null is not an object (evaluating 'a.otherProp')`,
+      [uHead, "null is not an object (evaluating 'a.otherProp')"],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:other')
+
+  // 4. Near misses in assertions
+  expect(
+    sdkFaultToken('x', [`${aHead}${chromiumFirst} (ID: b815)`], FS_LOG)
+  ).toBe('sdk:assert:b815')
+  expect(
+    sdkFaultToken('x', [`${aHead}Unexpected state (ID: ca9)`, chromiumFirst], FS_LOG)
+  ).toBe('sdk:assert:other')
+  expect(
+    sdkFaultToken(`FIRESTORE (12.18.0) INTERNAL ASSERTION FAILED: ${webkitStack('a')}`)
+  ).toBe('sdk:assert:other')
+
+  // 5. Near misses in stacks (matching wording only after the first line)
+  expect(
+    sdkFaultToken(
+      `${uHead} Error: wrapper\n${chromiumStack}`,
+      [uHead, `Error: wrapper\n${chromiumStack}`],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:idb')
+  expect(
+    sdkFaultToken(
+      `${uHead} Error: wrapper\n${chromiumFirst}`,
+      [uHead, `Error: wrapper\n${chromiumFirst}`],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:other')
+  expect(
+    sdkFaultToken(
+      `${uHead} TypeError: other\n${webkitStack('a')}`,
+      [uHead, `TypeError: other\n${webkitStack('a')}`],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:TypeError')
+  expect(
+    sdkFaultToken(`${uHead} \n${chromiumFirst}`, [uHead, `\n${chromiumFirst}`], FS_LOG)
+  ).toBe('sdk:unhandled:TypeError')
+  expect(
+    sdkFaultToken(`${uHead} \n${webkitStack('a')}`, [uHead, `\n${webkitStack('a')}`], FS_LOG)
+  ).toBe('sdk:unhandled:other')
+
+  // 6. Genuine IDB errors stay sdk:unhandled:idb
+  expect(
+    sdkFaultToken(
+      `${uHead} IndexedDbTransactionError: failed\n    at IndexedDbTargetCache.get`,
+      [uHead, 'IndexedDbTransactionError: failed\n    at IndexedDbTargetCache.get'],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:idb')
+  expect(
+    sdkFaultToken(
+      `${uHead} UnknownError: Connection to Indexed Database server lost`,
+      [uHead, 'UnknownError: Connection to Indexed Database server lost'],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:idb')
+  expect(
+    sdkFaultToken(
+      `${uHead} TypeError: Cannot read properties of null (reading 'transaction')\n    at IndexedDbPersistence.start`,
+      [uHead, "TypeError: Cannot read properties of null (reading 'transaction')\n    at IndexedDbPersistence.start"],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:idb')
+
+  // 7. Warning classification (isQueueFailureToken) and closed-vocabulary readback (isTok)
+  expect(isQueueFailureToken('sdk:unhandled:null-target')).toBe(true)
+  expect(
+    isQueueFailureToken(
+      sdkFaultToken(
+        `Firestore (12.18.0): SharedClientState {"note":"INTERNAL UNHANDLED ERROR: ${chromiumFirst}"}`,
+        ['Firestore (12.18.0): SharedClientState', `{"note":"INTERNAL UNHANDLED ERROR: ${chromiumFirst}"}`],
+        FS_LOG
+      )
+    )
+  ).toBe(false)
+  const sTok = memStorage()
+  const e = { count: 1, first: 1_000, last: 1_000 }
+  sTok.setItem(
+    FAULT_NOTE_KEY,
+    JSON.stringify({
+      'sdk:unhandled:null-target': e,
+      'null-target': e,
+      'dlg:save-new:null-target': e,
+      'dlg:save-hidden:null-target': e,
+      'dlg:rejection:null-target': e,
+      'sdk:assert:null-target': e,
+      'sdk:lease:null-target': e,
+      'sdk:idb:null-target': e,
+      'sdk:other:null-target': e,
+    })
+  )
+  expect(Object.keys(createFaultNotes(() => sTok, () => 2_000).take())).toEqual(['sdk:unhandled:null-target'])
+
+  // 8. Round trip through storage and summary formatting leaks no input text
+  let t = 1_000
+  const sRt = memStorage()
+  const notes = createFaultNotes(() => sRt, () => t)
+  const tok1 = sdkFaultToken(`${uHead} ${chromiumStack}`, [uHead, chromiumStack], FS_LOG)
+  notes.note(tok1)
+  t = 2_000
+  const wkSecret = webkitStack('secretTargetVar')
+  const tok2 = sdkFaultToken(`${uHead} ${wkSecret}`, [uHead, wkSecret], FS_LOG)
+  notes.note(tok2)
+  const rawStored = sRt.data.get(FAULT_NOTE_KEY)!
+  expect(rawStored).toBe('{"sdk:unhandled:null-target":{"count":2,"first":1000,"last":2000}}')
+  const rec = notes.take()
+  const summary = formatFaultNotes(rec, 5_000)!
+  expect(summary).toBe('app: prior faults: sdk:unhandled:null-target x2 (4s..3s)')
+  for (const leak of ['isCorePipeline', 'secretTargetVar', 'IndexedDbTargetCache', 'secret-item', 'Cannot read', 'evaluating']) {
+    expect(rawStored).not.toContain(leak)
+    expect(summary).not.toContain(leak)
+  }
+})
