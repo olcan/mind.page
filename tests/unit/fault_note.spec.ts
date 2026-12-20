@@ -948,3 +948,46 @@ test('sdk:unhandled:null-target matches Chromium/WebKit fatal first lines, rejec
     expect(summary).not.toContain(leak)
   }
 })
+
+test('dlg:listener is accepted only as a bare token, ranks with dialogs, is not a queue failure, and stores no error text', () => {
+  expect(isQueueFailureToken('dlg:listener')).toBe(false)
+
+  // Only the bare token is valid in its place; prefixed, suffixed, and cross-category forms are rejected
+  const s = memStorage()
+  const e = { count: 1, first: 1_000, last: 1_000 }
+  s.setItem(
+    FAULT_NOTE_KEY,
+    JSON.stringify({
+      'dlg:listener': e,
+      listener: e,
+      'dlg:listener:other': e,
+      'dlg:listener:internal': e,
+      'dlg:listener:items': e,
+      'dlg:listener:instances': e,
+      'dlg:save-new:listener': e,
+      'dlg:save-hidden:listener': e,
+      'dlg:rejection:listener': e,
+      'sdk:listener': e,
+      'sdk:unhandled:listener': e,
+      'sdk:assert:listener': e,
+      'sdk:other:listener': e,
+    })
+  )
+  expect(Object.keys(createFaultNotes(() => s, () => 2_000).take())).toEqual(['dlg:listener'])
+
+  // Round-trip through note()/take()/formatFaultNotes(): bare token only, ranked ahead of SDK lines and pagehide
+  let t = 10_000
+  const s2 = memStorage()
+  const notes = createFaultNotes(() => s2, () => t)
+  notes.note('sdk:other:internal')
+  t = 12_000
+  notes.note('dlg:listener')
+  notes.note('dlg:listener:internal') // dropped: not in vocabulary
+  notes.note('dlg:listener:Error: secret stack') // dropped: not in vocabulary
+  const raw = s2.data.get(FAULT_NOTE_KEY)!
+  expect(raw).toBe('{"sdk:other:internal":{"count":1,"first":10000,"last":10000},"dlg:listener":{"count":1,"first":12000,"last":12000}}')
+  const rec = notes.take()
+  const summary = formatFaultNotes(rec, 20_000)!
+  expect(summary).toBe('app: prior faults: dlg:listener x1 (8s), sdk:other:internal x1 (10s)')
+  expect(summary.length).toBeLessThanOrEqual(200)
+})

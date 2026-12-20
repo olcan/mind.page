@@ -5273,11 +5273,14 @@
   // would need rebuilding): at once, or after asking when an edit is unsaved (the reload discards
   // it; the dead client could never have saved it either)
   let recoveryPrompt: { stamp: () => void; message: string; note?: string; log?: boolean } | null = null
+  let recoveryPromptDeferred = false
   const sdkBranch = () => navigator.userAgent.includes('Safari') && !navigator.userAgent.includes('Chrome') && /(?:Version|Mobile)\/1[456]/.test(navigator.appVersion + ' ' + navigator.userAgent) ? 'restricted' : 'shutdown'
   function openRecoveryPrompt() {
-    if (!recoveryPrompt || !modal) return
+    if (!recoveryPrompt) return
+    if (!modal) { recoveryPromptDeferred = true; return }
+    recoveryPromptDeferred = false
     const { stamp, message, log } = recoveryPrompt
-    const entries = unsavedEntries(item => unsaved(item) || hasLocalIntent(item))
+    const entries = processed ? unsavedEntries(item => unsaved(item) || hasLocalIntent(item)) : []
     _modal(
       `${message} Reloading discards any draft in an open editor or in the top box.${entries.length ? `\n\n${unsavedListHtml(entries)}` : ''}`,
       {
@@ -5345,6 +5348,16 @@
       () => {},
       'Saving has stopped in this window after an internal error of its data store: changes made elsewhere no longer arrive, and edits can no longer be saved from this page. Copy any unsaved edits, then reload.',
       'Saving has stopped. Copy edits.'
+    )
+  }
+  function onListenerError() {
+    if (clearingFirestoreCache || signingOut || reloading || reloading_after_restore || recoveryPrompt || firestore_shutdown_prompted) return
+    faultNotes.note('dlg:listener')
+    recover(
+      'prompt',
+      () => {},
+      'Live sync stopped in this window after a listener error: changes made elsewhere may no longer arrive, and this window cannot confirm it is up to date. Copy any unsaved edits, then reload.',
+      'Sync stopped. Copy unsaved edits.'
     )
   }
   const pageReturn = createPageReturn({
@@ -11238,6 +11251,7 @@
       }
   let instances = [] // list of live instances, most recently focused first
   let primary = false // is this instance "primary", i.e. most recently focused live instance?
+  let instancesStopped = false // sticky once the instances listener terminates on error
   let processed = false
   let initialized = false
   let maxRenderedAtInit = 100
@@ -12920,6 +12934,7 @@
               orderBy('update_time', 'desc') // required by index
             ),
             snapshot => {
+              if (instancesStopped) return
               // note we always use the full snapshot, including local changes not yet synced to firebase
               instances = Array.from(snapshot.docs, (doc: any) => doc.data())
               instances = instances.filter(i => i.update_time > Date.now() - 2 * 60 * 1000) // filter dead since init
@@ -12929,6 +12944,13 @@
               //   'updated instances',
               //   instances.map(i => i.server_domain)
               // )
+            },
+            error => {
+              console.error(error)
+              instancesStopped = true
+              primary = false
+              if (isFirestoreShutdown(error)) onFirestoreShutdown() // e.g. cache cleared in another tab
+              else if (error?.code != 'permission-denied') onListenerError()
             }
           )
         }
@@ -13697,7 +13719,7 @@
             // it arrives OUTSIDE any callback, so there is no lease to fail for it
             stopIngress('items listener error')
             if (isFirestoreShutdown(error)) onFirestoreShutdown() // e.g. cache cleared in another tab
-            if (error.code == 'permission-denied') {
+            else if (error?.code == 'permission-denied') {
               // NOTE: server (admin) can still preload items if user account was deactivated with encrypted items
               //       (this triggers a prompt for secret phrase on reload, but can be prevented by clearing cookie)
               // NOTE: as of 3/1/2022, all users are allowed, except those in blocked_users collection
@@ -13709,7 +13731,7 @@
                 background: 'confirm',
                 onConfirm: signOut,
               })
-            }
+            } else onListenerError()
           }
               )
               ),
@@ -13718,6 +13740,8 @@
       }
 
       onMount(() => {
+        if (recoveryPromptDeferred && !clearingFirestoreCache && !signingOut && !reloading && !reloading_after_restore && !firestore_shutdown_prompted)
+          openRecoveryPrompt()
         window.addEventListener('keydown', e => {
           if (e.defaultPrevented || !READER_SCROLL_KEYS.has(eventKey(e))) return
           const target = e.target as Element | null
@@ -14653,7 +14677,7 @@
     // note focus_time tracks interactions beyond focused=true
     if (focused) {
       focus_time = instance.focus_time = Date.now()
-      primary = true // proactively mark self primary until global snapshot
+      primary = !instancesStopped // proactively mark self primary until global snapshot
     }
     if (focused && !was_focused) {
       onFocused() // handle change to focused=true
@@ -14687,7 +14711,7 @@
   function focus() {
     if (!document.hasFocus()) return // decline focus (and updating focus_time) unless document has focus
     focus_time = instance.focus_time = Date.now() // note focus_time tracks interactions beyond focused=true
-    primary = true // proactively mark self primary until global snapshot
+    primary = !instancesStopped // proactively mark self primary until global snapshot
     if (!ios && !android) {
       onFocus() // focus based on document.hasFocus()
       return
@@ -15989,7 +16013,7 @@
   .stop-note.visible {
     visibility: visible;
   }
-  .pagehide-note { position: fixed; z-index: 90; bottom: 96px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px); padding: 6px 10px; border-radius: 6px; background: #422; color: #fdd; border: 1px solid #a55; font-size: 13px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5); pointer-events: none; }
+  .pagehide-note { position: fixed; z-index: 90; bottom: 96px; left: 50%; transform: translateX(-50%); width: max-content; box-sizing: border-box; display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px); padding: 6px 10px; border-radius: 6px; background: #422; color: #fdd; border: 1px solid #a55; font-size: 13px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5); pointer-events: none; }
   .pagehide-note button { pointer-events: auto; flex-shrink: 0; min-height: 36px; min-width: 44px; padding: 6px 12px; border-radius: 4px; border: 1px solid #d88; background: #fff; color: #222; font-size: 13px; font-weight: 600; cursor: pointer; }
   /* the top edge on iOS (the owner's iPhone, iOS 27.2.1, the app run from the Home Screen, 2026-11-17):
      the system blurs the top of the page there, the tops of the header's buttons and picture with it.

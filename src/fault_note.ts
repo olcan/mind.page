@@ -23,7 +23,7 @@ const STD_ERR = new Set(
   ).split(' ')
 )
 
-const BARE = new Set('pagehide return dlg:shutdown dlg:restore dlg:probe dlg:queue sdk:other vis:none'.split(' '))
+const BARE = new Set('pagehide return dlg:shutdown dlg:restore dlg:probe dlg:queue dlg:listener sdk:other vis:none'.split(' '))
 const PREF = new Set('dlg:save-new dlg:save-hidden dlg:rejection sdk:unhandled sdk:assert sdk:lease sdk:idb sdk:other'.split(' '))
 const VIS_SINCE = new Set(['hidden', '0-5s', '5-30s', '30s-2m', '2-10m', '10m+'])
 const VIS_HID = new Set(['0-10s', '10-60s', '1-5m', '5-30m', '30m+'])
