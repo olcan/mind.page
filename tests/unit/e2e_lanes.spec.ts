@@ -1,9 +1,19 @@
 import { expect, test } from '@playwright/test'
-import { mkdtempSync, readdirSync, rmSync } from 'fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { extname, join, relative } from 'path'
 import { fileURLToPath } from 'url'
-import { E2E_BASE_PORT, E2E_LANES, emulatorFirestoreSettings, isLanePort, lanePort, laneProject } from '../../src/e2e_lanes.js'
+import {
+  E2E_BASE_PORT,
+  E2E_LANES,
+  EMULATOR_CACHE_SIZE_KEY,
+  MIN_EMULATOR_CACHE_SIZE_BYTES,
+  emulatorFirestoreSettings,
+  emulatorPersistentCacheOptions,
+  isLanePort,
+  lanePort,
+  laneProject,
+} from '../../src/e2e_lanes.js'
 
 // the e2e lanes (see src/e2e_lanes.js): ports, the lane-port test and the project id mapping the
 // client, the server, the seed and the helpers all derive from
@@ -28,6 +38,38 @@ for (const [port, expected] of [
 test('lanes: an emulator connection alone turns the long-polling auto-detection off; any other connection leaves the SDK default', () => {
   expect(emulatorFirestoreSettings(true)).toEqual({ experimentalAutoDetectLongPolling: false })
   expect(emulatorFirestoreSettings(false)).toEqual({})
+})
+
+test('lanes: emulator 1 MiB cache opt-in never invokes its reader off-emulator and only enables on exact opt-in', () => {
+  let offEmulatorCalls = 0
+  expect(
+    emulatorPersistentCacheOptions(false, () => {
+      offEmulatorCalls++
+      return '1'
+    })
+  ).toEqual({})
+  expect(offEmulatorCalls, 'off-emulator never calls readOptIn').toBe(0)
+
+  expect(emulatorPersistentCacheOptions(true, () => null)).toEqual({})
+  expect(emulatorPersistentCacheOptions(true, () => undefined)).toEqual({})
+  expect(emulatorPersistentCacheOptions(true, () => '')).toEqual({})
+  expect(emulatorPersistentCacheOptions(true, () => '0')).toEqual({})
+  expect(emulatorPersistentCacheOptions(true, () => 'true')).toEqual({})
+  expect(emulatorPersistentCacheOptions(true, () => String(MIN_EMULATOR_CACHE_SIZE_BYTES))).toEqual({})
+  expect(
+    emulatorPersistentCacheOptions(true, () => {
+      throw new Error('SecurityError')
+    })
+  ).toEqual({})
+  expect(emulatorPersistentCacheOptions(true, () => '1')).toEqual({
+    cacheSizeBytes: MIN_EMULATOR_CACHE_SIZE_BYTES,
+  })
+
+  const clientGlobals = readFileSync(fileURLToPath(new URL('../../src/client-globals.ts', import.meta.url)), 'utf8')
+  expect(clientGlobals).toMatch(
+    /emulatorPersistentCacheOptions\(\s*USING_EMULATORS,\s*\(\)\s*=>\s*localStorage\.getItem\(EMULATOR_CACHE_SIZE_KEY\)\s*\)/
+  )
+  expect(EMULATOR_CACHE_SIZE_KEY).toBe('mindpage_e2e_cache_size_bytes')
 })
 
 test('lanes: the project id — the base for the first lane and for any non-lane port, suffixed after it', () => {

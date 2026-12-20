@@ -1,0 +1,154 @@
+diff --git a/packages/firestore/src/local/indexeddb_lru_delegate_impl.ts b/packages/firestore/src/local/indexeddb_lru_delegate_impl.ts
+index e2a1878b..fdef95f2 100644
+--- a/packages/firestore/src/local/indexeddb_lru_delegate_impl.ts
++++ b/packages/firestore/src/local/indexeddb_lru_delegate_impl.ts
+@@ -50,7 +50,10 @@ export class IndexedDbLruDelegateImpl implements IndexedDbLruDelegate {
+ 
+   constructor(
+     private readonly db: Persistence,
+-    params: LruParams
++    params: LruParams,
++    private readonly getPeerActiveTargetIds?: (
++      txn: PersistenceTransaction
++    ) => PersistencePromise<TargetId[]>
+   ) {
+     this.garbageCollector = newLruGarbageCollector(this, params);
+   }
+@@ -111,11 +114,22 @@ export class IndexedDbLruDelegateImpl implements IndexedDbLruDelegate {
+     upperBound: ListenSequenceNumber,
+     activeTargetIds: ActiveTargets
+   ): PersistencePromise<number> {
+-    return (this.db.getTargetCache() as IndexedDbTargetCache).removeTargets(
+-      txn,
+-      upperBound,
+-      activeTargetIds
+-    );
++    const targetCache = this.db.getTargetCache() as IndexedDbTargetCache;
++    if (!this.getPeerActiveTargetIds) {
++      return targetCache.removeTargets(txn, upperBound, activeTargetIds);
++    }
++    return this.getPeerActiveTargetIds(txn).next(peerTargetIds => {
++      let effectiveActiveTargets = activeTargetIds;
++      for (const targetId of peerTargetIds) {
++        if (effectiveActiveTargets.get(targetId) === null) {
++          effectiveActiveTargets = effectiveActiveTargets.insert(
++            targetId,
++            true
++          );
++        }
++      }
++      return targetCache.removeTargets(txn, upperBound, effectiveActiveTargets);
++    });
+   }
+ 
+   markPotentiallyOrphaned(
+diff --git a/packages/firestore/src/local/indexeddb_persistence.ts b/packages/firestore/src/local/indexeddb_persistence.ts
+index 8db4ac25..7a51f275 100644
+--- a/packages/firestore/src/local/indexeddb_persistence.ts
++++ b/packages/firestore/src/local/indexeddb_persistence.ts
+@@ -20,12 +20,13 @@ import { isSafari } from '@firebase/util';
+ import { User } from '../auth/user';
+ import { DatabaseId } from '../core/database_info';
+ import { ListenSequence, SequenceNumberSyncer } from '../core/listen_sequence';
++import { TargetId } from '../core/types';
+ import { JsonProtoSerializer } from '../remote/serializer';
+ import { debugAssert } from '../util/assert';
+ import { AsyncQueue, DelayedOperation, TimerId } from '../util/async_queue';
+ import { Code, FirestoreError } from '../util/error';
+ import { logDebug, logError } from '../util/log';
+-import { DocumentLike, WindowLike } from '../util/types';
++import { DocumentLike, isSafeInteger, WindowLike } from '../util/types';
+ 
+ import { BundleCache } from './bundle_cache';
+ import { DocumentOverlayCache } from './document_overlay_cache';
+@@ -66,6 +67,7 @@ import {
+   PRIMARY_LEASE_LOST_ERROR_MSG
+ } from './persistence_transaction';
+ import { ClientId } from './shared_client_state';
++import { createWebStorageClientStateKey } from './shared_client_state_schema';
+ import {
+   isIndexedDbTransactionError,
+   SimpleDb,
+@@ -227,7 +229,11 @@ export class IndexedDbPersistence implements Persistence {
+       );
+     }
+ 
+-    this.referenceDelegate = new IndexedDbLruDelegateImpl(this, lruParams);
++    this.referenceDelegate = new IndexedDbLruDelegateImpl(
++      this,
++      lruParams,
++      txn => this.getPeerAdvertisedTargetIds(txn)
++    );
+     this.dbName = persistenceKey + MAIN_DATABASE;
+     this.serializer = new LocalSerializer(serializer);
+     this.simpleDb = new SimpleDb(
+@@ -708,6 +714,69 @@ export class IndexedDbPersistence implements Persistence {
+     });
+   }
+ 
++  /**
++   * Returns target IDs currently advertised in WebStorage by other active
++   * (non-zombied, within `MAX_CLIENT_AGE_MS`) clients. Consulted during LRU
++   * garbage collection so targets allocated and advertised by a secondary tab
++   * are not collected before the primary tab receives the `storage` event and
++   * adopts them.
++   */
++  private getPeerAdvertisedTargetIds(
++    txn: PersistenceTransaction
++  ): PersistencePromise<TargetId[]> {
++    if (!this.allowTabSynchronization || !this.webStorage) {
++      return PersistencePromise.resolve<TargetId[]>([]);
++    }
++    const webStorage = this.webStorage;
++    return clientMetadataStore(txn)
++      .loadAll()
++      .next(clients => {
++        const activeClients = this.filterActiveClients(
++          clients,
++          MAX_CLIENT_AGE_MS
++        );
++        const targetIds: TargetId[] = [];
++        for (const client of activeClients) {
++          if (client.clientId === this.clientId) {
++            continue;
++          }
++          try {
++            const key = createWebStorageClientStateKey(
++              this.persistenceKey,
++              client.clientId
++            );
++            const raw = webStorage.getItem(key);
++            if (!raw) {
++              continue;
++            }
++            const parsed: unknown = JSON.parse(raw);
++            if (
++              parsed &&
++              typeof parsed === 'object' &&
++              'activeTargetIds' in parsed &&
++              Array.isArray(
++                (parsed as { activeTargetIds?: unknown }).activeTargetIds
++              )
++            ) {
++              for (const targetId of (parsed as { activeTargetIds: unknown[] })
++                .activeTargetIds) {
++                if (typeof targetId === 'number' && isSafeInteger(targetId)) {
++                  targetIds.push(targetId);
++                }
++              }
++            }
++          } catch (e) {
++            logDebug(
++              LOG_TAG,
++              `Failed to read advertised targets for client '${client.clientId}': `,
++              e
++            );
++          }
++        }
++        return targetIds;
++      });
++  }
++
+   get started(): boolean {
+     return this._started;
+   }

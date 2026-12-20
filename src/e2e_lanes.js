@@ -50,6 +50,23 @@ export function emulatorFirestoreSettings(usingEmulators) {
   return usingEmulators ? { experimentalAutoDetectLongPolling: false } : {}
 }
 
+// localStorage key read ONLY when USING_EMULATORS is true (client-globals.ts) to opt in ('1') to
+// Firestore's 1 MiB minimum persistentLocalCache threshold in LRU GC browser tests. `readOptIn` is
+// lazy and never invoked when `usingEmulators` is false, so production never touches the key and
+// always keeps the 40 MiB default.
+export const EMULATOR_CACHE_SIZE_KEY = 'mindpage_e2e_cache_size_bytes'
+export const MIN_EMULATOR_CACHE_SIZE_BYTES = 1024 * 1024
+export function emulatorPersistentCacheOptions(usingEmulators, readOptIn) {
+  if (!usingEmulators) return {}
+  let raw
+  try {
+    raw = readOptIn()
+  } catch {
+    return {}
+  }
+  return raw === '1' ? { cacheSizeBytes: MIN_EMULATOR_CACHE_SIZE_BYTES } : {}
+}
+
 // the gate's browsers resolve loopback only (vault design mind_task_agents 9.7, the offline app
 // gate): Chromium's host-resolver rule as a launch argument (not request interception, which
 // disables the browser's http cache), the ip literals excluded explicitly (the rule applies to

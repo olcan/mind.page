@@ -10,7 +10,13 @@ window['_'] = _
 import { firebaseConfig } from '../firebase-config.js' // ~0
 import { isSharedOrigin, SHARED_LOCAL_HOST } from './host.js'
 import { initializeApp, onLog } from 'firebase/app' // ~10K
-import { emulatorFirestoreSettings, isLanePort, laneProject } from './e2e_lanes.js'
+import {
+  EMULATOR_CACHE_SIZE_KEY,
+  emulatorFirestoreSettings,
+  emulatorPersistentCacheOptions,
+  isLanePort,
+  laneProject,
+} from './e2e_lanes.js'
 // the e2e stack (tests/e2e): served on one of its lane ports on a local host, the app connects to
 // the local emulators (below) and binds to the lane's own project id (src/e2e_lanes.js), so
 // concurrent lanes keep their Firestore state apart (auth is one shared namespace of immutable
@@ -39,10 +45,16 @@ import { initializeFirestore, memoryLocalCache, persistentLocalCache, persistent
 // the local counterpart, and every rule naming one has to name the other
 // The Firestore emulator can lose the initial Listen acknowledgement when WebChannel switches
 // transports during a large replay. Keep streaming on emulator connections (emulatorFirestoreSettings)
+// Emulator-only persistentLocalCache cacheSizeBytes override (for LRU GC browser regressions):
+// gated strictly on USING_EMULATORS (never read or applied in production, matching
+// signInWithCustomToken and emulatorFirestoreSettings).
+const emulatorCacheOptions = emulatorPersistentCacheOptions(USING_EMULATORS, () =>
+  localStorage.getItem(EMULATOR_CACHE_SIZE_KEY)
+)
 initializeFirestore(firebase, {
   localCache: isSharedOrigin(location.hostname)
     ? memoryLocalCache()
-    : persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+    : persistentLocalCache({ tabManager: persistentMultipleTabManager(), ...emulatorCacheOptions }),
   ...emulatorFirestoreSettings(USING_EMULATORS),
 })
 
