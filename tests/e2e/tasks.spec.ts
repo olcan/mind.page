@@ -150,12 +150,19 @@ const META_SECRET = secretFor(META_USER, PHRASE)
 // the bar-rows handed-count fit row's own account: #todoer + #key_buttons + peer window + voice/talk
 const BAR_ROWS_USER: TestUser = { uid: 'tasks_bar_rows_e2e', displayName: 'Tasks Bar Rows', email: 'tasks_bar_rows@e2e.test' }
 const BAR_ROWS_SECRET = secretFor(BAR_ROWS_USER, PHRASE)
+// the keep-place rows' own accounts: at-rest anchoring/compensation, held-touch box hold, and edges
+const KEEP_PLACE_REST_USER: TestUser = { uid: 'tasks_kp_rest_e2e', displayName: 'Tasks Keep Place Rest', email: 'tasks_kp_rest@e2e.test' }
+const KEEP_PLACE_REST_SECRET = secretFor(KEEP_PLACE_REST_USER, PHRASE)
+const KEEP_PLACE_HOLD_USER: TestUser = { uid: 'tasks_kp_hold_e2e', displayName: 'Tasks Keep Place Hold', email: 'tasks_kp_hold@e2e.test' }
+const KEEP_PLACE_HOLD_SECRET = secretFor(KEEP_PLACE_HOLD_USER, PHRASE)
+const KEEP_PLACE_EDGES_USER: TestUser = { uid: 'tasks_kp_edges_e2e', displayName: 'Tasks Keep Place Edges', email: 'tasks_kp_edges@e2e.test' }
+const KEEP_PLACE_EDGES_SECRET = secretFor(KEEP_PLACE_EDGES_USER, PHRASE)
 
 type Command = { doc: string; wrapper: { name: string; item: Record<string, any> }; raw: Record<string, any> }
 
 async function cleanup() {
   const db = firestore()
-  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, ALT_TALK_PLAIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, WINDOW_SLEEP_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER, BIN_GRAB_USER, BIN_LAYOUT_USER, BIN_RELEASE_USER, BIN_HEIGHT_USER, META_USER, BAR_ROWS_USER, VOICE_PILL_USER]) {
+  for (const { uid } of [USER, LAUNCH_USER, RELOAD_USER, SWITCH_USER, WAITS_USER, ORDER_USER, NOTIFY_SW_USER, NOTIFY_TALK_USER, NOTIFY_DONE_USER, NOTIFY_BELL_USER, NOTIFY_SNOOZE_USER, BIN_USER, VOICE_USER, VOICE_TALK_USER, ALT_TALK_PLAIN_USER, SHORTCUTS_USER, WINDOW_USER, THREE_WINDOW_USER, WINDOW_SLEEP_USER, SHIFT_CLICK_USER, SHIFT_JK_USER, VAULT_LINK_USER, CHAT_CMD_USER, SNOOZE_LAST_USER, SNOOZE_PAIR_USER, LAST_CHANGE_USER, DND_USER, LAST_CHANGE_INLINE_USER, WAIT_USER, BIN_GRAB_USER, BIN_LAYOUT_USER, BIN_RELEASE_USER, BIN_HEIGHT_USER, META_USER, BAR_ROWS_USER, VOICE_PILL_USER, KEEP_PLACE_REST_USER, KEEP_PLACE_HOLD_USER, KEEP_PLACE_EDGES_USER]) {
     // (in batches: deleted one by one, the 600 documents that the file leaves took 30 to 120 ms each
     // on a quiet machine, the best part of a minute in all, and this hook has two)
     const docs = (await db.collection('items').where('user', '==', uid).get()).docs
@@ -21031,4 +21038,734 @@ test('desktop bar fits by handed count: 8 buttons inline and 12 on two rows at 6
     await context.close()
   }
   expect(undeleted, 'all bar-rows item docs and user doc deleted on the server').toBe(0)
+})
+
+// ---- Keep reader's place during todoer rebuilds (at rest, held touch, and edges) ----------------
+async function setupKeepPlace(page: Page, browserName: string, user: TestUser, secret: string) {
+  const errors: string[] = []
+  const pageErrors: string[] = []
+  const rowDialogs: string[] = []
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+  const projectId = laneProjectId()
+  let settling = true
+  const isWebKitReloadAbort = (err: Error) =>
+    browserName === 'webkit' &&
+    settling &&
+    (err.message.startsWith(`/${emulatorHost}/google.firestore.v1.Firestore/`) ||
+      err.message.startsWith(`Fetch API cannot load http://${emulatorHost}/google.firestore.v1.Firestore/`)) &&
+    /\/(Listen|Write)\/channel\?.* due to access control checks\.$/.test(err.message)
+  page.on('dialog', d => {
+    if (d.type() != 'beforeunload') rowDialogs.push(`${d.type()}: ${d.message()}`)
+    void (d.type() == 'beforeunload' ? d.accept() : d.dismiss())
+  })
+  page.on('console', m => {
+    if (m.type() != 'error' || /ERR_NAME_NOT_RESOLVED|#template\/example|missing (?:hidden tag: #)?(?:dependencies: )?agent\/vault/.test(m.text())) return
+    const loc = m.location()
+    const err = { text: m.text(), location: loc, argsCount: m.args().length }
+    const opts = { emulatorHost, projectId }
+    if (!isEmulatorChannel400(err, opts) && !isEmulatorWriteTerminate400(err, opts)) {
+      errors.push(loc.url ? `${m.text()} (${loc.url})` : m.text())
+    }
+  })
+  page.on('pageerror', err => void (!isWebKitReloadAbort(err) && pageErrors.push(err.message)))
+
+  const db = firestore()
+  const deleteAccountDocs = async () => {
+    let undeleted = 0
+    const docs = (await db.collection('items').where('user', '==', user.uid).get().catch(() => null))?.docs ?? []
+    for (let i = 0; i < docs.length; i += 400) {
+      const batch = db.batch()
+      for (const d of docs.slice(i, i + 400)) batch.delete(d.ref)
+      await batch.commit().catch(() => { undeleted += docs.slice(i, i + 400).length })
+    }
+    await db.collection('users').doc(user.uid).delete().catch(() => void undeleted++)
+    return undeleted
+  }
+  await deleteAccountDocs()
+
+  const allSaved = () =>
+    expect
+      .poll(() => page.evaluate(() => window.__items.every((i: any) => i.savedId && !i.saving && !i.saveTask && !i.unackedWrites?.length)), {
+        message: 'all items saved',
+        timeout: 60_000,
+      })
+      .toBe(true)
+
+  // single-column width (minColumnWidth = 700, so 1000 px gives 1 column while keeping bins wide)
+  await page.setViewportSize({ width: 1000, height: 600 })
+  expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+  await page.addInitScript(sec => {
+    localStorage.setItem('mindpage_github_token', 'e2e-local')
+    localStorage.setItem('mindpage_secret', sec)
+    localStorage.setItem('mindpage_kdf', 'off')
+  }, secret)
+  await signIn(page, user)
+  await waitForApp(page)
+  expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+  await allSaved()
+  try {
+    await page.reload()
+    await waitForApp(page)
+  } finally {
+    settling = false
+  }
+  await expect.poll(() => page.evaluate(() => (window as any).__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+  errors.length = 0
+
+  const padText = (label: string, lines: number) =>
+    `${label} #_pin\n${Array.from({ length: lines }, (_, i) => `KP_${label.slice(1).toUpperCase()}_LINE_${i + 1} filler body text for scroll room`).join('\n\n')}`
+  const mainRowNames = () =>
+    page.evaluate(() =>
+      [...(document.querySelector('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget')?.querySelectorAll('.list > .list-item-container[data-id]:not(.sortable-fallback)') ?? [])].map(
+        r => window._item(r.getAttribute('data-id')!, true)?.name ?? null,
+      ),
+    )
+  const storeDocs = new Map<string, string>()
+  const writeTodoStore = async (label: string, payload: unknown) => {
+    const sid = (await savedId(page, label))!
+    let docId = storeDocs.get(sid)
+    if (!docId) {
+      docId = (await storeDocId(`global_store_${sid}`, user, secret)) ?? `e2e-kp-${user.uid}-${label.replace(/[^a-z0-9]/gi, '')}`
+      storeDocs.set(sid, docId)
+    }
+    await writeStore(docId, `global_store_${sid}`, payload, user, secret)
+  }
+  const dispatchTouch = (type: 'touchstart' | 'touchmove' | 'touchend' | 'touchcancel', markerText: string, activeCount: number) =>
+    page.evaluate(
+      ({ type, markerText, activeCount }) => {
+        const target =
+          [...document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden) p')].find(el => el.textContent?.includes(markerText)) ??
+          document.body
+        const r = target.getBoundingClientRect()
+        const x = Math.max(10, Math.round(r.left + 20))
+        const y = Math.max(10, Math.round(r.top + 10))
+        let ev: Event
+        try {
+          const t = new Touch({ identifier: 1, target, clientX: x, clientY: y, pageX: x, pageY: y + document.body.scrollTop })
+          ev = new TouchEvent(type, { bubbles: true, cancelable: true, touches: activeCount ? [t] : [], targetTouches: activeCount ? [t] : [], changedTouches: [t] })
+        } catch {
+          ev = new Event(type, { bubbles: true, cancelable: true })
+          Object.defineProperty(ev, 'touches', { value: activeCount ? [{ identifier: 1, target, clientX: x, clientY: y }] : [] })
+        }
+        target.dispatchEvent(ev)
+      },
+      { type, markerText, activeCount },
+    )
+  const settleRest = async (waitMs = 350) => {
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await page.waitForTimeout(waitMs)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const r = (window as any)._todoer_reader
+            return !r || (r.touches === 0 && Date.now() - r.moved >= 200)
+          }),
+        { message: 'reader scroll watch settled at rest', timeout: 5_000 },
+      )
+      .toBe(true)
+  }
+  const scrollAndSettle = async (y: number) => {
+    await page.evaluate(pos => {
+      ;(document.activeElement as HTMLElement | null)?.blur?.()
+      document.body.scrollTop = pos
+    }, y)
+    await settleRest(350)
+  }
+  const refSelector = (marker: string) => marker
+  const measureAt = (marker: string, widgetSel = '.column:not(.hidden) .super-container:not(.hidden) .todoer-widget') =>
+    page.evaluate(
+      ({ marker, widgetSel }) => {
+        const w = document.querySelector(widgetSel) as HTMLElement | null
+        const list = w?.querySelector(':scope > .list') as HTMLElement | null
+        const ref = [...document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden) p')].find(el => el.textContent?.includes(marker)) as HTMLElement | undefined
+        const cs = w ? getComputedStyle(w) : null
+        return {
+          scrollTop: document.body.scrollTop,
+          maxScroll: document.body.scrollHeight - document.body.clientHeight,
+          cols: document.querySelectorAll('.column:not(.hidden)').length,
+          multiCol: !!document.querySelector('.column.multi-column'),
+          widgetTop: w ? w.getBoundingClientRect().top : null,
+          widgetBottom: w ? w.getBoundingClientRect().bottom : null,
+          widgetH: w ? w.getBoundingClientRect().height : null,
+          compH: cs ? parseFloat(cs.height) : null,
+          overflowX: cs?.overflowX ?? null,
+          overflowY: cs?.overflowY ?? null,
+          inlineH: w?.style.height ?? null,
+          inlineOverflow: w?.style.overflow ?? null,
+          heldAttr: w?.hasAttribute('data-height-held') ?? false,
+          heldVar: w?.style.getPropertyValue('--todoer-held-height') ?? '',
+          heldFlag: !!(w as any)?._heightHeld,
+          listH: list ? list.getBoundingClientRect().height : null,
+          refTop: ref ? ref.getBoundingClientRect().top : null,
+          rowCount: w?.querySelectorAll(':scope > .list > .list-item-container[data-id]').length ?? 0,
+        }
+      },
+      { marker, widgetSel },
+    )
+  const cleanupAccount = async () => {
+    await page
+      .evaluate(() => {
+        const all = ((window as any).__items as any[]) ?? []
+        for (const id of all.map(i => i.id)) window._item(id, true)?.delete(false)
+      })
+      .catch(() => {})
+    return deleteAccountDocs()
+  }
+  return { errors, pageErrors, rowDialogs, allSaved, padText, mainRowNames, writeTodoStore, dispatchTouch, settleRest, scrollAndSettle, refSelector, measureAt, cleanupAccount }
+}
+
+test('keep place at rest: store-only add and remove wholly above keep downstream line steady without double correction, and folded list moves nothing', async ({
+  page,
+  browserName,
+}) => {
+  const kp = await setupKeepPlace(page, browserName, KEEP_PLACE_REST_USER, KEEP_PLACE_REST_SECRET)
+  let undeleted = 0
+  try {
+    // tall pinned fillers created BEFORE the pinned todoer item so todoer ranks first above them
+    for (const label of ['#kp_pad1', '#kp_pad2', '#kp_pad3']) {
+      await page.evaluate(t => void window._create(t), kp.padText(label, 35))
+    }
+    await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => page.locator('.todoer-widget').count(), { timeout: 30_000 }).toBe(2)
+    for (const [label, body] of [
+      ['#kp_t1', 'first keep-place todo'],
+      ['#kp_t2', 'second keep-place todo'],
+      ['#kp_t3', 'third keep-place todo'],
+      ['#kp_t4', 'fourth keep-place todo'],
+    ] as const) {
+      await page.evaluate(t => void window._create(t), `${label}\n#todo ${body}`)
+    }
+    await kp.allSaved()
+    await expect.poll(() => kp.mainRowNames().then(r => r.length), { timeout: 15_000 }).toBe(4)
+
+    // start with #kp_t1 snoozed (3 rows visible) so our first store-only change ADDS a row, then REMOVES it
+    await kp.writeTodoStore('#kp_t1', { _todoer: { snoozed: Date.now() + 3600_000 } })
+    await expect.poll(() => kp.mainRowNames().then(r => r.length), { timeout: 15_000 }).toBe(3)
+    await kp.settleRest(400)
+
+    const REF = 'KP_KP_PAD2_LINE_12'
+    // position REF comfortably inside the viewport with the widget wholly above and room both ways
+    const targetScroll = await page.evaluate(marker => {
+      const ref = [...document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden) p')].find(el => el.textContent?.includes(marker)) as HTMLElement
+      return Math.round(document.body.scrollTop + ref.getBoundingClientRect().top - 220)
+    }, REF)
+    await kp.scrollAndSettle(targetScroll)
+
+    const runRestToggle = async (phase: string, payload: unknown, wantRows: number, wantSign: 1 | -1) => {
+      const before = await kp.measureAt(REF)
+      expect([before.cols, before.multiCol], `${phase}: single-column view`).toEqual([1, false])
+      expect(before.widgetBottom!, `${phase}: widget wholly above viewport`).toBeLessThan(-100)
+      expect(before.scrollTop, `${phase}: scroll room above`).toBeGreaterThan(400)
+      expect(before.maxScroll - before.scrollTop, `${phase}: scroll room below`).toBeGreaterThan(400)
+      expect(before.refTop, `${phase}: downstream reference line visible`).not.toBeNull()
+
+      // install immediate post-rebuild + 6-frame + settled sampler to catch transient double corrections
+      await page.evaluate(
+        ({ marker, wantRows }) => {
+          const w = window as any
+          const samples: { stage: string; scrollTop: number; refTop: number; widgetH: number; rows: number }[] = []
+          const snap = (stage: string) => {
+            const wg = document.querySelector('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget') as HTMLElement
+            const ref = [...document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden) p')].find(el => el.textContent?.includes(marker)) as HTMLElement
+            samples.push({
+              stage,
+              scrollTop: document.body.scrollTop,
+              refTop: ref.getBoundingClientRect().top,
+              widgetH: wg.getBoundingClientRect().height,
+              rows: wg.querySelectorAll(':scope > .list > .list-item-container[data-id]').length,
+            })
+          }
+          w.__kpSamples = samples
+          w.__kpDone = false
+          const prevAfter = w._todoer_after_render
+          w.__kpPrevAfter = prevAfter
+          let fired = false
+          w._todoer_after_render = (wg: HTMLElement | undefined, members: any) => {
+            prevAfter?.(wg, members)
+            if (fired || !wg) return
+            const rows = wg.querySelectorAll(':scope > .list > .list-item-container[data-id]').length
+            if (rows !== wantRows) return
+            fired = true
+            snap('immediate')
+            let f = 0
+            const nextFrame = () => {
+              f++
+              snap(`raf_${f}`)
+              if (f < 6) requestAnimationFrame(nextFrame)
+              else setTimeout(() => { snap('settled'); w.__kpDone = true }, 300)
+            }
+            requestAnimationFrame(nextFrame)
+          }
+        },
+        { marker: REF, wantRows },
+      )
+
+      await kp.writeTodoStore('#kp_t1', payload)
+      await expect.poll(() => kp.mainRowNames().then(r => r.length), { message: `${phase}: row count updated`, timeout: 15_000 }).toBe(wantRows)
+      await expect.poll(() => page.evaluate(() => !!(window as any).__kpDone), { message: `${phase}: frame samples complete`, timeout: 10_000 }).toBe(true)
+      const samples = await page.evaluate(() => {
+        const w = window as any
+        w._todoer_after_render = w.__kpPrevAfter
+        return w.__kpSamples as { stage: string; scrollTop: number; refTop: number; widgetH: number; rows: number }[]
+      })
+      const dh = samples[0]!.widgetH - before.widgetH!
+      expect(dh * wantSign, `${phase}: real widget height change (${dh} px)`).toBeGreaterThanOrEqual(18)
+      expect(Math.abs(dh), `${phase}: one-row height change bounded (${dh} px)`).toBeLessThanOrEqual(45)
+      for (const s of samples) {
+        expect(Math.abs(s.refTop - before.refTop!), `${phase} [${s.stage}]: downstream line moved ${s.refTop - before.refTop!} px`).toBeLessThanOrEqual(1)
+        const dScroll = s.scrollTop - before.scrollTop
+        expect(Math.abs(dScroll - dh), `${phase} [${s.stage}]: scroll delta ${dScroll} vs height delta ${dh} (catches missing or double correction)`).toBeLessThanOrEqual(1)
+      }
+    }
+
+    await runRestToggle('add row at rest', { _todoer: { snoozed: 0 } }, 4, 1)
+    await runRestToggle('remove row at rest', { _todoer: { snoozed: Date.now() + 3600_000 } }, 3, -1)
+
+    // Folded list (#_pin/dot): mounted under .super-container.hidden with negative bottom -> no scroll, no visible movement
+    const pinnedId = await page.evaluate(() => document.querySelector('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget')?.closest('.super-container')?.id?.replace(/^super-container-/, '') ?? null)
+    expect(pinnedId, 'pinned item id found').toBeTruthy()
+    await page.evaluate(id => {
+      ;(window._item('id:' + id, true) as any).write('#_pin/dot\n<<todoer_widget()>>\n#_todoer', '', { skip_save: false })
+    }, pinnedId!)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => ({
+            vis: [...document.querySelectorAll('.todoer-widget')].filter(w => !w.closest('#cache-div, .column.hidden, .super-container.hidden')).length,
+            folded: [...document.querySelectorAll('.todoer-widget')].filter(w => !!w.closest('.super-container.hidden') && !w.closest('#cache-div, .column.hidden')).length,
+          })),
+        { message: 'pinned list folded inside .super-container.hidden', timeout: 15_000 },
+      )
+      .toEqual({ vis: 0, folded: 1 })
+    const foldedTarget = await page.evaluate(marker => {
+      const ref = [...document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden) p')].find(el => el.textContent?.includes(marker)) as HTMLElement
+      return Math.round(document.body.scrollTop + ref.getBoundingClientRect().top - 220)
+    }, REF)
+    await kp.scrollAndSettle(foldedTarget)
+
+    const beforeFolded = await kp.measureAt(REF, '.column:not(.hidden) .super-container.hidden .todoer-widget')
+    expect(beforeFolded.widgetBottom!, 'folded widget bottom <= 0').toBeLessThanOrEqual(0)
+    expect(beforeFolded.rowCount, 'folded widget starts at 3 rows').toBe(3)
+    await kp.writeTodoStore('#kp_t1', { _todoer: { snoozed: 0 } })
+    await expect
+      .poll(() => kp.measureAt(REF, '.column:not(.hidden) .super-container.hidden .todoer-widget').then(m => m.rowCount), {
+        message: 'folded widget rebuilt to 4 rows',
+        timeout: 15_000,
+      })
+      .toBe(4)
+    await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 250)))))
+    const afterFolded = await kp.measureAt(REF, '.column:not(.hidden) .super-container.hidden .todoer-widget')
+    expect(Math.abs(afterFolded.scrollTop - beforeFolded.scrollTop), 'folded list rebuild writes no scroll').toBeLessThanOrEqual(0.5)
+    expect(Math.abs(afterFolded.refTop! - beforeFolded.refTop!), 'folded list rebuild moves nothing visible').toBeLessThanOrEqual(0.5)
+
+    expect(kp.rowDialogs, 'no unexpected dialogs').toEqual([])
+    expect(kp.errors, 'no console errors').toEqual([])
+    expect(kp.pageErrors, 'no page errors').toEqual([])
+  } finally {
+    undeleted = await kp.cleanupAccount()
+  }
+  expect(undeleted, 'all keep-place rest docs deleted').toBe(0)
+})
+
+test('keep place under held touch: store-only change rebuilds at once while holding height and vertical clip, then releases to post-movement baseline', async ({
+  page,
+  browserName,
+}) => {
+  const kp = await setupKeepPlace(page, browserName, KEEP_PLACE_HOLD_USER, KEEP_PLACE_HOLD_SECRET)
+  let undeleted = 0
+  try {
+    for (const label of ['#kp_pad1', '#kp_pad2', '#kp_pad3']) {
+      await page.evaluate(t => void window._create(t), kp.padText(label, 35))
+    }
+    await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => page.locator('.todoer-widget').count(), { timeout: 30_000 }).toBe(2)
+    for (const [label, body] of [
+      ['#kp_t1', 'first held-touch todo'],
+      ['#kp_t2', 'second held-touch todo'],
+      ['#kp_t3', 'third held-touch todo'],
+      ['#kp_t4', 'fourth held-touch todo'],
+    ] as const) {
+      await page.evaluate(t => void window._create(t), `${label}\n#todo ${body}`)
+    }
+    await kp.allSaved()
+    await expect.poll(() => kp.mainRowNames().then(r => r.length), { timeout: 15_000 }).toBe(4)
+
+    await kp.writeTodoStore('#kp_t1', { _todoer: { snoozed: Date.now() + 3600_000 } })
+    await expect.poll(() => kp.mainRowNames().then(r => r.length), { timeout: 15_000 }).toBe(3)
+    await kp.settleRest(400)
+
+    const REF = 'KP_KP_PAD2_LINE_12'
+    const targetScroll = await page.evaluate(marker => {
+      const ref = [...document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden) p')].find(el => el.textContent?.includes(marker)) as HTMLElement
+      return Math.round(document.body.scrollTop + ref.getBoundingClientRect().top - 220)
+    }, REF)
+    await kp.scrollAndSettle(targetScroll)
+
+    const before = await kp.measureAt(REF)
+    expect([before.cols, before.multiCol], 'single-column view').toEqual([1, false])
+    expect(before.widgetBottom!, 'widget wholly above viewport').toBeLessThan(-100)
+    expect(before.scrollTop, 'room above').toBeGreaterThan(400)
+    expect(before.maxScroll - before.scrollTop, 'room below').toBeGreaterThan(400)
+
+    // count direct .list insertions on the main widget to confirm exactly one rebuild in all
+    await page.evaluate(() => {
+      const w = document.querySelector('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget') as HTMLElement
+      ;(window as any).__kpInsertedLists = 0
+      const mo = new MutationObserver(muts => {
+        for (const m of muts) {
+          for (const n of m.addedNodes) {
+            if ((n as HTMLElement).classList?.contains('list')) (window as any).__kpInsertedLists++
+          }
+        }
+      })
+      mo.observe(w, { childList: true })
+      ;(window as any).__kpListObs = mo
+    })
+
+    // hold a touch on non-row content outside the widget
+    await kp.dispatchTouch('touchstart', REF, 1)
+    expect(await page.evaluate(() => (window as any)._todoer_reader?.touches), 'touchstart registered').toBe(1)
+
+    // store-only unsnooze adds 4th row while touch is held
+    await kp.writeTodoStore('#kp_t1', { _todoer: { snoozed: 0 } })
+    await expect.poll(() => kp.mainRowNames().then(r => r.includes('#kp_t1') && r.length === 4), { message: 'membership current at once under held touch', timeout: 15_000 }).toBe(true)
+
+    const duringHold = await kp.measureAt(REF)
+    expect(await page.evaluate(() => (window as any).__kpInsertedLists), 'exactly one .list inserted on rebuild').toBe(1)
+    expect(duringHold.heldAttr, 'widget carries data-height-held attribute').toBe(true)
+    expect(duringHold.heldFlag, 'widget carries _heightHeld flag').toBe(true)
+    expect(Math.abs(parseFloat(duringHold.heldVar) - before.compH!), 'CSS var holds measured height').toBeLessThanOrEqual(0.5)
+    expect([duringHold.inlineH, duringHold.inlineOverflow], 'inline height and overflow untouched while held').toEqual(['auto', ''])
+    expect(Math.abs(duringHold.compH! - before.compH!), 'outer computed height unchanged while held').toBeLessThanOrEqual(0.5)
+    expect(duringHold.listH! - before.compH!, 'inner .list grew while outer box stayed held').toBeGreaterThanOrEqual(18)
+    expect([duringHold.overflowX, duringHold.overflowY], 'computed overflow axes match template (visible clip)').toEqual(['visible', 'clip'])
+    expect(Math.abs(duringHold.scrollTop - before.scrollTop), 'no scroll write during hold').toBeLessThanOrEqual(0.5)
+
+    // move the body while touch stays held and await its actual scroll event
+    await page.evaluate(
+      delta =>
+        new Promise<void>(resolve => {
+          const onScroll = (e: Event) => {
+            if (e.target !== document.body) return
+            document.removeEventListener('scroll', onScroll, true)
+            requestAnimationFrame(() => resolve())
+          }
+          document.addEventListener('scroll', onScroll, true)
+          document.body.scrollTop += delta
+        }),
+      60,
+    )
+    const postMove = await kp.measureAt(REF)
+    expect(Math.abs(postMove.scrollTop - (before.scrollTop + 60)), 'body moved by 60 px').toBeLessThanOrEqual(1)
+    expect(postMove.heldAttr, 'still held after body scroll under touch').toBe(true)
+    expect(Math.abs(postMove.compH! - before.compH!), 'outer height still held after movement').toBeLessThanOrEqual(0.5)
+
+    // capture samples right when data-height-held clears and across 6 frames + settled
+    await page.evaluate(marker => {
+      const w = window as any
+      const wg = document.querySelector('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget') as HTMLElement
+      const samples: { stage: string; scrollTop: number; refTop: number; widgetH: number }[] = []
+      const snap = (stage: string) => {
+        const ref = [...document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden) p')].find(el => el.textContent?.includes(marker)) as HTMLElement
+        samples.push({ stage, scrollTop: document.body.scrollTop, refTop: ref.getBoundingClientRect().top, widgetH: wg.getBoundingClientRect().height })
+      }
+      w.__kpRelSamples = samples
+      w.__kpRelDone = false
+      const mo = new MutationObserver(() => {
+        if (wg.hasAttribute('data-height-held')) return
+        mo.disconnect()
+        snap('release_mut')
+        let f = 0
+        const nextFrame = () => {
+          f++
+          snap(`raf_${f}`)
+          if (f < 6) requestAnimationFrame(nextFrame)
+          else setTimeout(() => { snap('settled'); w.__kpRelDone = true }, 300)
+        }
+        requestAnimationFrame(nextFrame)
+      })
+      mo.observe(wg, { attributes: true, attributeFilter: ['data-height-held'] })
+    }, REF)
+
+    await kp.dispatchTouch('touchend', REF, 0)
+    await expect.poll(() => kp.measureAt(REF).then(m => m.heldAttr), { message: 'hold released after quiet', timeout: 5_000 }).toBe(false)
+    await expect.poll(() => page.evaluate(() => !!(window as any).__kpRelDone), { message: 'post-release frame samples complete', timeout: 5_000 }).toBe(true)
+
+    const after = await kp.measureAt(REF)
+    const relSamples = await page.evaluate(() => {
+      ;(window as any).__kpListObs?.disconnect?.()
+      return (window as any).__kpRelSamples as { stage: string; scrollTop: number; refTop: number; widgetH: number }[]
+    })
+    expect(await page.evaluate(() => (window as any).__kpInsertedLists), 'still exactly one .list rebuilt in all').toBe(1)
+    expect([after.heldAttr, after.heldVar, after.heldFlag, after.inlineH, after.inlineOverflow], 'hold fully cleared and inline styles intact').toEqual([false, '', false, 'auto', ''])
+    expect(await page.evaluate(() => { const r = (window as any)._todoer_reader; return [r?.held?.size ?? -1, r ? r.timer : 'missing'] }), 'reader set empty and timer cleared').toEqual([0, null])
+    const dh = after.compH! - before.compH!
+    expect(dh, `measured height growth (${dh} px)`).toBeGreaterThanOrEqual(18)
+    for (const s of relSamples) {
+      expect(Math.abs(s.refTop - postMove.refTop!), `release [${s.stage}]: downstream line moved ${s.refTop - postMove.refTop!} px from post-movement baseline`).toBeLessThanOrEqual(1)
+      const dScroll = s.scrollTop - postMove.scrollTop
+      expect(Math.abs(dScroll - dh), `release [${s.stage}]: scroll delta ${dScroll} vs measured height ${dh}`).toBeLessThanOrEqual(1)
+    }
+
+    expect(kp.rowDialogs, 'no unexpected dialogs').toEqual([])
+    expect(kp.errors, 'no console errors').toEqual([])
+    expect(kp.pageErrors, 'no page errors').toEqual([])
+  } finally {
+    undeleted = await kp.cleanupAccount()
+  }
+  expect(undeleted, 'all keep-place hold docs deleted').toBe(0)
+})
+
+test('keep place edges: near-end unchanged rebuild keeps scroll, large release stays steady against route height, return to clipped selection reveals row, and drag on held grown list clears hold with full bins', async ({
+  page,
+  browserName,
+}) => {
+  const kp = await setupKeepPlace(page, browserName, KEEP_PLACE_EDGES_USER, KEEP_PLACE_EDGES_SECRET)
+  let undeleted = 0
+  try {
+    for (const label of ['#kp_pad1', '#kp_pad2']) {
+      await page.evaluate(t => void window._create(t), kp.padText(label, 35))
+    }
+    await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await expect.poll(() => page.locator('.todoer-widget').count(), { timeout: 30_000 }).toBe(2)
+    await page.evaluate(() => {
+      window._create('#done completed items')
+      window._create('#kp_tag keep-place tag')
+    })
+    for (let i = 1; i <= 20; i++) {
+      const n = String(i).padStart(2, '0')
+      await page.evaluate(t => void window._create(t), `#kp_e${n}\n#todo #kp_tag edge todo number ${n}`)
+    }
+    await kp.allSaved()
+    await expect.poll(() => kp.mainRowNames().then(r => r.length), { timeout: 20_000 }).toBe(20)
+    await kp.settleRest(500)
+
+    const REF = 'KP_KP_PAD1_LINE_20'
+    const pinnedId = (await page.evaluate(() =>
+      document.querySelector('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget')?.closest('.super-container')?.id?.replace(/^super-container-/, '') ?? null,
+    ))!
+
+    // (a) Near-end unchanged rebuild (20 tag-bearing rows ~520 px tall, <= 90 px of room below):
+    //     hold is applied BEFORE teardown so mid-render mark.innerText layout reads do not clamp scroll
+    const maxS = await page.evaluate(() => document.body.scrollHeight - document.body.clientHeight)
+    await kp.scrollAndSettle(Math.max(0, Math.round(maxS - 80)))
+    const nearBefore = await kp.measureAt(REF)
+    expect(nearBefore.widgetBottom!, 'near-end: 20-row widget wholly above viewport').toBeLessThan(-100)
+    expect(nearBefore.maxScroll - nearBefore.scrollTop, 'near-end: <= 100 px scroll room below').toBeLessThanOrEqual(100)
+    expect(nearBefore.compH!, 'near-end: 20 rows tall (> 400 px)').toBeGreaterThan(400)
+    await page.evaluate(() => {
+      const wg = document.querySelector('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget') as HTMLElement
+      ;(window as any).__kpNearLists = 0
+      const mo = new MutationObserver(muts => {
+        for (const m of muts) for (const n of m.addedNodes) if ((n as HTMLElement).classList?.contains('list')) (window as any).__kpNearLists++
+      })
+      mo.observe(wg, { childList: true })
+      ;(window as any).__kpNearObs = mo
+    })
+    await kp.dispatchTouch('touchstart', 'KP_KP_PAD2_LINE_30', 1)
+    await kp.writeTodoStore('#kp_e01', { _todoer: { snoozed: 0, ping: Date.now() } })
+    await expect.poll(() => page.evaluate(() => (window as any).__kpNearLists), { message: 'near-end unchanged rebuild ran', timeout: 15_000 }).toBeGreaterThanOrEqual(1)
+    const nearHeld = await kp.measureAt(REF)
+    expect(nearHeld.heldAttr, 'near-end: hold active during unchanged rebuild').toBe(true)
+    expect(Math.abs(nearHeld.scrollTop - nearBefore.scrollTop), `near-end: no scroll clamp loss during rebuild (lost ${nearBefore.scrollTop - nearHeld.scrollTop} px)`).toBeLessThanOrEqual(1)
+    await kp.dispatchTouch('touchend', 'KP_KP_PAD2_LINE_30', 0)
+    await expect.poll(() => kp.measureAt(REF).then(m => m.heldAttr), { message: 'near-end: hold released', timeout: 5_000 }).toBe(false)
+    const nearAfter = await kp.measureAt(REF)
+    await page.evaluate(() => (window as any).__kpNearObs?.disconnect?.())
+    expect(Math.abs(nearAfter.scrollTop - nearBefore.scrollTop), 'near-end: zero scroll loss after release').toBeLessThanOrEqual(1)
+
+    // (b) Large release (> 300 px) against the route's recorded height:
+    //     shrink 20 -> 6 rows (~-364 px) under held touch, release, verify scroll & downstream line
+    //     within 1 px and verify route's recorded height converges without a second jump on resize
+    const midScroll = await page.evaluate(marker => {
+      const ref = [...document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden) p')].find(el => el.textContent?.includes(marker)) as HTMLElement
+      return Math.round(document.body.scrollTop + ref.getBoundingClientRect().top - 220)
+    }, REF)
+    await kp.scrollAndSettle(midScroll)
+    const bigBefore = await kp.measureAt(REF)
+    expect(bigBefore.widgetBottom!, 'large release: widget wholly above').toBeLessThan(-100)
+    expect(bigBefore.scrollTop, 'large release: > 600 px room above').toBeGreaterThan(600)
+
+    await kp.dispatchTouch('touchstart', REF, 1)
+    const future = Date.now() + 3600_000
+    await Promise.all(Array.from({ length: 14 }, (_, i) => kp.writeTodoStore(`#kp_e${String(i + 7).padStart(2, '0')}`, { _todoer: { snoozed: future } })))
+    await expect.poll(() => kp.mainRowNames().then(r => r.length), { message: 'large release: shrunk to 6 rows while held', timeout: 20_000 }).toBe(6)
+    const bigHeld = await kp.measureAt(REF)
+    expect(bigHeld.heldAttr, 'large release: held during 14-row shrink').toBe(true)
+    expect(Math.abs(bigHeld.compH! - bigBefore.compH!), 'large release: outer height unchanged while held').toBeLessThanOrEqual(1)
+    expect(Math.abs(bigHeld.scrollTop - bigBefore.scrollTop), 'large release: no scroll while held').toBeLessThanOrEqual(1)
+
+    await kp.dispatchTouch('touchend', REF, 0)
+    await expect.poll(() => kp.measureAt(REF).then(m => m.heldAttr), { message: 'large release: hold released', timeout: 5_000 }).toBe(false)
+    await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 300)))))
+    const bigAfter = await kp.measureAt(REF)
+    const bigDh = bigAfter.compH! - bigBefore.compH!
+    expect(bigDh, `large release: height drop exceeds 300 px threshold (${bigDh} px)`).toBeLessThan(-300)
+    expect(Math.abs(bigAfter.refTop! - bigBefore.refTop!), 'large release: downstream line steady within 1 px').toBeLessThanOrEqual(1)
+    expect(Math.abs((bigAfter.scrollTop - bigBefore.scrollTop) - bigDh), 'large release: scroll delta matches height drop').toBeLessThanOrEqual(1)
+
+    // trigger a route resize report (modeling the next Svelte update after >300 px drift) and verify
+    // the route's recorded height & layoutHeight catch up without shifting the downstream line
+    await page.evaluate(pid => (window as any)._item_hooks?.[pid]?.resize?.('afterUpdate'), pinnedId)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(pid => {
+            const it = ((window as any).__items as any[]).find(i => i.id == pid)
+            const domH = (document.querySelector(`#super-container-${pid} .container`) as HTMLElement | null)?.offsetHeight ?? 0
+            return it && domH > 0 ? Math.max(Math.abs((it.height ?? 0) - domH), Math.abs((it.layoutHeight ?? 0) - domH)) : 9999
+          }, pinnedId),
+        { message: 'large release: route height & layoutHeight within 4 px of container offsetHeight', timeout: 10_000 },
+      )
+      .toBeLessThanOrEqual(4)
+    const bigSettled = await kp.measureAt(REF)
+    expect(Math.abs(bigSettled.refTop! - bigBefore.refTop!), 'large release: downstream line stays within 1 px after >300 px route layout').toBeLessThanOrEqual(1)
+
+    // (c) Return to a clipped selected row (_row_view_top sees rectangles through overflow: visible clip):
+    //     grow 6 -> 10 rows while held at 6-row height, jump to the clipped bottom row, then release
+    await kp.scrollAndSettle(Math.max(400, bigSettled.scrollTop))
+    await kp.dispatchTouch('touchstart', REF, 1)
+    await Promise.all(Array.from({ length: 4 }, (_, i) => kp.writeTodoStore(`#kp_e${String(i + 7).padStart(2, '0')}`, { _todoer: { snoozed: 0 } })))
+    await expect.poll(() => kp.mainRowNames().then(r => r.length), { message: 'clipped row: grew 6 -> 10 rows while held', timeout: 20_000 }).toBe(10)
+    const clipInfo = await page.evaluate(() => {
+      const wg = document.querySelector('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget') as HTMLElement
+      const rows = [...wg.querySelectorAll(':scope > .list > .list-item-container[data-id]')] as HTMLElement[]
+      const last = rows[rows.length - 1]!
+      const name = window._item(last.getAttribute('data-id')!, true)!.name
+      const wr = wg.getBoundingClientRect()
+      const rr = last.getBoundingClientRect()
+      const topBefore = document.body.scrollTop
+      const targetTop = (window._item('#todoer') as any).eval(`_row_view_top(_item(${JSON.stringify(name)}), ${topBefore})`) as number
+      ;(window._item('#todoer') as any).eval(`_sync_marks(_item(${JSON.stringify(name)})); _move_to_row(_item(${JSON.stringify(name)}))`)
+      return {
+        name,
+        held: wg.hasAttribute('data-height-held'),
+        clippedPx: rr.bottom - wr.bottom,
+        topBefore,
+        targetTop,
+        topAfterMove: document.body.scrollTop,
+        widgetBottomAfterMove: wg.getBoundingClientRect().bottom,
+      }
+    })
+    expect(clipInfo.held, 'clipped row: still held when returning').toBe(true)
+    expect(clipInfo.clippedPx, 'clipped row: last row extends > 50 px past clipped widget bottom').toBeGreaterThan(50)
+    expect(clipInfo.targetTop, 'clipped row: _row_view_top computes an upward scroll target through clip').toBeLessThan(clipInfo.topBefore - 100)
+    expect(clipInfo.widgetBottomAfterMove, 'clipped row: return brought widget back into view').toBeGreaterThan(0)
+
+    await kp.dispatchTouch('touchend', REF, 0)
+    await expect.poll(() => kp.measureAt(REF).then(m => m.heldAttr), { message: 'clipped row: hold released', timeout: 5_000 }).toBe(false)
+    await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+    const afterClipRelease = await page.evaluate(name => {
+      const wg = document.querySelector('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget') as HTMLElement
+      const row = [...wg.querySelectorAll(':scope > .list > .list-item-container[data-id]')].find(
+        el => window._item(el.getAttribute('data-id')!, true)?.name === name,
+      ) as HTMLElement
+      const wr = wg.getBoundingClientRect()
+      const rr = row.getBoundingClientRect()
+      const hit = document.elementFromPoint(Math.round(rr.left + 40), Math.round((rr.top + rr.bottom) / 2))
+      return {
+        scrollTop: document.body.scrollTop,
+        rowBottom: rr.bottom,
+        rowTop: rr.top,
+        widgetBottom: wr.bottom,
+        innerHeight: window.innerHeight,
+        hitInsideRow: !!hit && row.contains(hit),
+      }
+    }, clipInfo.name)
+    expect(Math.abs(afterClipRelease.scrollTop - clipInfo.topAfterMove), 'clipped row: release in view does not jump scroll').toBeLessThanOrEqual(1)
+    expect(afterClipRelease.rowBottom, 'clipped row: unclipped inside widget bottom').toBeLessThanOrEqual(afterClipRelease.widgetBottom + 1)
+    expect(afterClipRelease.rowTop, 'clipped row: inside viewport top').toBeGreaterThanOrEqual(0)
+    expect(afterClipRelease.rowBottom, 'clipped row: inside viewport bottom').toBeLessThanOrEqual(afterClipRelease.innerHeight)
+    expect(afterClipRelease.hitInsideRow, 'clipped row: elementFromPoint hits the unclipped row').toBe(true)
+
+    // (d) Drag started on a held, grown list (3 -> 4 rows while held): hold ends on drag start,
+    //     all bins are fully visible & hittable down to the grown bottom, and dropping into Done works
+    await Promise.all(Array.from({ length: 7 }, (_, i) => kp.writeTodoStore(`#kp_e${String(i + 4).padStart(2, '0')}`, { _todoer: { snoozed: future } })))
+    await expect.poll(() => kp.mainRowNames().then(r => r.length), { message: 'drag edge: shrunk to 3 rows', timeout: 20_000 }).toBe(3)
+    const headerTop = await page.evaluate(() => (document.querySelector('.header') as HTMLElement)?.offsetTop ?? 0)
+    await kp.scrollAndSettle(Math.max(500, bigBefore.scrollTop))
+    const dragBeforeGrow = await kp.measureAt(REF)
+    expect(dragBeforeGrow.widgetBottom!, 'drag edge: 3-row widget wholly above').toBeLessThan(-100)
+
+    await kp.dispatchTouch('touchstart', REF, 1)
+    await kp.writeTodoStore('#kp_e04', { _todoer: { snoozed: 0 } })
+    await expect.poll(() => kp.mainRowNames().then(r => r.length), { message: 'drag edge: grew to 4 rows while held', timeout: 15_000 }).toBe(4)
+    const dragHeld = await kp.measureAt(REF)
+    expect(dragHeld.heldAttr, 'drag edge: grown list is held').toBe(true)
+    expect(Math.abs(dragHeld.compH! - dragBeforeGrow.compH!), 'drag edge: outer height held at 3 rows').toBeLessThanOrEqual(1)
+
+    // pan back to the list while the touch is still held (so the hold is STILL active at drag start)
+    await page.evaluate(pos => { document.body.scrollTop = pos }, headerTop)
+    await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+    const beforeDragStart = await kp.measureAt(REF)
+    expect(beforeDragStart.heldAttr, 'drag edge: hold still active when user reaches widget').toBe(true)
+
+    const mainWidget = page.locator('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget').first()
+    const dragName = (await kp.mainRowNames())[0]!
+    const rowBox = (await mainWidget.locator('.list > .list-item-container', { hasText: dragName }).boundingBox())!
+    const startX = Math.round(rowBox.x + 25)
+    const startY = Math.round(rowBox.y + rowBox.height / 2)
+    await page.mouse.move(startX, startY)
+    await page.mouse.down()
+    await page.mouse.move(startX + 10, startY, { steps: 2 })
+    await expect.poll(() => mainWidget.evaluate(w => w.classList.contains('dragging')), { message: 'drag edge: drag started', timeout: 5_000 }).toBe(true)
+
+    const dragState = await page.evaluate(() => {
+      const wg = document.querySelector('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget') as HTMLElement
+      const list = wg.querySelector(':scope > .list') as HTMLElement
+      const wr = wg.getBoundingClientRect()
+      const lr = list.getBoundingClientRect()
+      const bins = (['agent', 'done', 'snooze', 'cancel'] as const).map(name => {
+        const el = wg.querySelector(`:scope > .${name}.bin`) as HTMLElement
+        const r = el.getBoundingClientRect()
+        const hitBottom = document.elementFromPoint(Math.round((r.left + r.right) / 2), Math.round(r.bottom - 6))
+        return {
+          name,
+          top: r.top,
+          bottom: r.bottom,
+          left: r.left,
+          right: r.right,
+          height: r.height,
+          insideWidget: r.top >= wr.top - 1 && r.bottom <= wr.bottom + 1,
+          matchesList: r.height >= lr.height - 2,
+          bottomHittable: !!hitBottom && (hitBottom === el || el.contains(hitBottom)),
+        }
+      })
+      return {
+        scrollTop: document.body.scrollTop,
+        heldAttr: wg.hasAttribute('data-height-held'),
+        heldVar: wg.style.getPropertyValue('--todoer-held-height'),
+        heldFlag: !!(wg as any)._heightHeld,
+        inHeldSet: (window as any)._todoer_reader?.held?.has(wg) ?? true,
+        widgetH: wr.height,
+        listH: lr.height,
+        bins,
+      }
+    })
+    expect([dragState.heldAttr, dragState.heldVar, dragState.heldFlag, dragState.inHeldSet], 'drag edge: hold cleared and widget removed from set on drag start').toEqual([false, '', false, false])
+    expect(Math.abs(dragState.scrollTop - beforeDragStart.scrollTop), 'drag edge: no scroll write on drag start').toBeLessThanOrEqual(1)
+    expect(dragState.widgetH, 'drag edge: widget expanded to full 4-row height').toBeGreaterThanOrEqual(dragState.listH - 1)
+    for (const b of dragState.bins) {
+      expect([b.insideWidget, b.matchesList, b.bottomHittable], `drag edge: ${b.name} bin fully visible and hittable down to bottom`).toEqual([true, true, true])
+    }
+
+    // drop into the lower half of the Done bin (where the 3-row clip would have cut it off)
+    const doneBin = dragState.bins.find(b => b.name == 'done')!
+    await page.mouse.move(Math.round((doneBin.left + doneBin.right) / 2), Math.round(doneBin.bottom - 10), { steps: 3 })
+    await expect.poll(() => mainWidget.locator(':scope > .done.bin > *').count(), { message: 'drag edge: Done bin took dragged row', timeout: 5_000 }).toBe(1)
+    await page.mouse.up()
+    await expect.poll(() => mainWidget.evaluate(w => w.classList.contains('dragging')), { message: 'drag edge: drag ended', timeout: 5_000 }).toBe(false)
+    await expect.poll(() => kp.mainRowNames().then(r => !r.includes(dragName) && r.length === 3), { message: `drag edge: ${dragName} left main list`, timeout: 15_000 }).toBe(true)
+    await expect.poll(() => page.evaluate(n => ((window as any).__items as any[]).find(i => i.labelText == n)?.savedText ?? '', dragName), { message: `drag edge: ${dragName} marked #done`, timeout: 15_000 }).toContain('#done')
+
+    await kp.dispatchTouch('touchend', REF, 0)
+    await expect.poll(() => page.evaluate(() => (window as any)._todoer_reader?.held?.size ?? -1), { message: 'drag edge: remaining held set cleared after quiet', timeout: 5_000 }).toBe(0)
+    expect(kp.rowDialogs, 'no unexpected dialogs').toEqual([])
+    expect(kp.errors, 'no console errors').toEqual([])
+    expect(kp.pageErrors, 'no page errors').toEqual([])
+  } finally {
+    undeleted = await kp.cleanupAccount()
+  }
+  expect(undeleted, 'all keep-place edges docs deleted').toBe(0)
 })
