@@ -1,52 +1,301 @@
 // Closed-vocabulary pre-reload fault notes persisted in one bounded sessionStorage key.
-export const FAULT_NOTE_KEY = 'mindpage_fault_notes', MAX_FAULT_TOKENS = 24
-export type FaultEntry = { count: number; first: number; last: number }; export type FaultRecord = Record<string, FaultEntry>
-export type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>; export type DialogErrorKind = 'dlg:save-new' | 'dlg:save-hidden' | 'dlg:rejection'
-const FS = new Set('cancelled unknown invalid-argument deadline-exceeded not-found already-exists permission-denied resource-exhausted failed-precondition aborted out-of-range unimplemented internal unavailable data-loss unauthenticated'.split(' '))
-const BARE = new Set('pagehide return dlg:shutdown dlg:restore dlg:probe sdk:other'.split(' ')), PREF = new Set('dlg:save-new dlg:save-hidden dlg:rejection sdk:unhandled sdk:assert sdk:lease sdk:idb sdk:other'.split(' '))
-const IDB = /indexed\s*db|indexed\s+database|\bidb(?:database|transaction|request)\b/i
+export const FAULT_NOTE_KEY = 'mindpage_fault_notes'
+export const MAX_FAULT_TOKENS = 24
+const MAX_RAW_CHARS = 8192
+
+export type FaultEntry = { count: number; first: number; last: number }
+export type FaultRecord = Record<string, FaultEntry>
+export type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
+export type DialogErrorKind = 'dlg:save-new' | 'dlg:save-hidden' | 'dlg:rejection'
+
+const FS = new Set(
+  'cancelled unknown invalid-argument deadline-exceeded not-found already-exists permission-denied resource-exhausted failed-precondition aborted out-of-range unimplemented internal unavailable data-loss unauthenticated'.split(
+    ' '
+  )
+)
+
+const STD_ERR = new Set(
+  (
+    'TypeError RangeError ReferenceError SyntaxError URIError EvalError AggregateError ' +
+    'UnknownError InvalidStateError AbortError QuotaExceededError TransactionInactiveError ' +
+    'TimeoutError NotFoundError DataError VersionError ConstraintError ReadOnlyError ' +
+    'DataCloneError SecurityError NetworkError InvalidAccessError OperationError'
+  ).split(' ')
+)
+
+const BARE = new Set('pagehide return dlg:shutdown dlg:restore dlg:probe dlg:queue sdk:other vis:none'.split(' '))
+const PREF = new Set('dlg:save-new dlg:save-hidden dlg:rejection sdk:unhandled sdk:assert sdk:lease sdk:idb sdk:other'.split(' '))
+const VIS_SINCE = new Set(['hidden', '0-5s', '5-30s', '30s-2m', '2-10m', '10m+'])
+const VIS_HID = new Set(['0-10s', '10-60s', '1-5m', '5-30m', '30m+'])
+const IDB = /indexed\s*db|indexed\s+database|\bidb(?:database|transaction|request|factory|objectstore|index|cursor|keyrange)\b/i
 // the one assertion id that is ever recorded, as a literal, and only from the SDK's own assertion line: the failed async
 // queue's. any other id, and id-like text anywhere else, is `other` (such text can come from an item's name or text)
-const QUEUE_FAILED = 'b815', ASSERT_HEAD = /^Firestore \([^)]*\): FIRESTORE \([^)]*\) INTERNAL ASSERTION FAILED: /
+const QUEUE_FAILED = 'b815'
+const ASSERT_HEAD = /^Firestore \([^)]*\): FIRESTORE \([^)]*\) INTERNAL ASSERTION FAILED: /
+const UNHANDLED_MARK = 'INTERNAL UNHANDLED ERROR'
+const UNHANDLED_HEAD = /^Firestore \([^)]+\): INTERNAL UNHANDLED ERROR:\s*$/
+
 const num = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x)
-const isTok = (s: string) => { const i = s.lastIndexOf(':'), p = s.slice(0, i), u = s.slice(i + 1); return BARE.has(s) || (i > 0 && PREF.has(p) && ((u === 'other' && p !== 'sdk:other') || FS.has(u) || (p === 'sdk:assert' && u === QUEUE_FAILED))) }
-const prop = (v: unknown, k: string): unknown => { try { return v != null && (typeof v === 'object' || typeof v === 'function') ? (v as Record<string, unknown>)[k] : undefined } catch { return undefined } }
-const code = (v: unknown) => { const c = typeof v === 'string' ? (v.startsWith('firestore/') ? v.slice(10) : v) : ''; return FS.has(c) ? c : null }
-const text = (v: unknown) => typeof v === 'string' ? v : [prop(v, 'name'), prop(v, 'message')].filter((x): x is string => typeof x === 'string').join(' ')
-const suffix = (vals: unknown[], t: string): string => {
-  for (const v of vals) { const c = code(prop(v, 'code')); if (c) return c }
+
+function isTok(s: string): boolean {
+  if (BARE.has(s)) return true
+  if (s.startsWith('vis:')) {
+    const parts = s.split(':')
+    return parts.length === 3 && VIS_SINCE.has(parts[1]) && VIS_HID.has(parts[2])
+  }
+  const i = s.lastIndexOf(':')
+  if (i <= 0) return false
+  const p = s.slice(0, i)
+  const u = s.slice(i + 1)
+  if (!PREF.has(p)) return false
+  if (FS.has(u)) return true
+  if (u === 'other' && p !== 'sdk:other') return true
+  if (p === 'sdk:assert' && u === QUEUE_FAILED) return true
+  if (p === 'sdk:unhandled' && (u === 'idb' || STD_ERR.has(u))) return true
+  return false
+}
+
+export const isQueueFailureToken = (tok: string): boolean =>
+  tok === `sdk:assert:${QUEUE_FAILED}` || tok.startsWith('sdk:unhandled:')
+
+function sinceBucket(ms: number): string {
+  const n = Math.max(0, ms)
+  if (n < 5_000) return '0-5s'
+  if (n < 30_000) return '5-30s'
+  if (n < 120_000) return '30s-2m'
+  if (n < 600_000) return '2-10m'
+  return '10m+'
+}
+
+function hidBucket(ms: number): string {
+  const n = Math.max(0, ms)
+  if (n < 10_000) return '0-10s'
+  if (n < 60_000) return '10-60s'
+  if (n < 300_000) return '1-5m'
+  if (n < 1_800_000) return '5-30m'
+  return '30m+'
+}
+
+export function visibilityFaultToken(sinceVisibleMs: number | null, hiddenMs: number | null, isHidden = false): string {
+  if (isHidden && hiddenMs !== null) return `vis:hidden:${hidBucket(hiddenMs)}`
+  if (sinceVisibleMs !== null && hiddenMs !== null) return `vis:${sinceBucket(sinceVisibleMs)}:${hidBucket(hiddenMs)}`
+  return 'vis:none'
+}
+
+function prop(v: unknown, k: string): unknown {
+  try {
+    return v != null && (typeof v === 'object' || typeof v === 'function') ? (v as Record<string, unknown>)[k] : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function code(v: unknown): string | null {
+  const c = typeof v === 'string' ? (v.startsWith('firestore/') ? v.slice(10) : v) : ''
+  return FS.has(c) ? c : null
+}
+
+function text(v: unknown): string {
+  if (typeof v === 'string') return v
+  return [prop(v, 'name'), prop(v, 'message')].filter((x): x is string => typeof x === 'string').join(' ')
+}
+
+function suffix(vals: unknown[], t: string): string {
+  for (const v of vals) {
+    const c = code(prop(v, 'code'))
+    if (c) return c
+  }
   return code(t.match(/\[code=([a-z-]+)\]|\(firestore\/([a-z-]+)\)/)?.slice(1).find(Boolean)) ?? 'other'
 }
-export const faultToken = (kind: DialogErrorKind, err: unknown) => { const v = [prop(err, 'reason'), prop(err, 'error'), err]; return `${kind}:${suffix(v, v.map(text).join(' '))}` }
-export const sdkFaultToken = (msg: unknown, args?: unknown[], type?: unknown) => {
-  const a = Array.isArray(args) ? args : [], head = a[0]
-  if (type === '@firebase/firestore' && typeof head === 'string' && ASSERT_HEAD.test(head))
+
+function stdErrFromString(s: string): string | null {
+  const m = s.match(/^\s*([A-Za-z][A-Za-z0-9]*)\s*:/)
+  return m && STD_ERR.has(m[1]) ? m[1] : null
+}
+
+function unhandledErrorName(msg: unknown, args: unknown[]): string | null {
+  for (const v of [msg, ...args]) {
+    const n = prop(v, 'name')
+    if (typeof n === 'string' && STD_ERR.has(n)) return n
+  }
+  const idxArg = args.findIndex(v => typeof v === 'string' && v.includes(UNHANDLED_MARK))
+  if (idxArg >= 0) {
+    const head = args[idxArg] as string
+    const after = head.slice(head.indexOf(UNHANDLED_MARK) + UNHANDLED_MARK.length).replace(/^\s*:?\s*/, '')
+    const fromHead = stdErrFromString(after)
+    if (fromHead) return fromHead
+    const next = args[idxArg + 1]
+    if (typeof next === 'string') {
+      const fromNext = stdErrFromString(next)
+      if (fromNext) return fromNext
+    }
+  }
+  if (typeof msg === 'string') {
+    const i = msg.indexOf(UNHANDLED_MARK)
+    if (i >= 0) {
+      const after = msg.slice(i + UNHANDLED_MARK.length).replace(/^\s*:?\s*/, '')
+      const fromMsg = stdErrFromString(after)
+      if (fromMsg) return fromMsg
+    }
+  }
+  return null
+}
+
+export function faultToken(kind: DialogErrorKind, err: unknown): string {
+  const v = [prop(err, 'reason'), prop(err, 'error'), err]
+  return `${kind}:${suffix(v, v.map(text).join(' '))}`
+}
+
+export function sdkFaultToken(msg: unknown, args?: unknown[], type?: unknown): string {
+  const a = Array.isArray(args) ? args : []
+  const head = a[0]
+  if (type === '@firebase/firestore' && typeof head === 'string' && ASSERT_HEAD.test(head)) {
     return `sdk:assert:${head.split(' CONTEXT:')[0].endsWith(` (ID: ${QUEUE_FAILED})`) ? QUEUE_FAILED : 'other'}`
-  const v = [msg, ...a], t = v.map(text).join(' '), s = suffix(v, t)
-  const k = t.includes('INTERNAL UNHANDLED ERROR') ? 'sdk:unhandled' : t.includes('INTERNAL ASSERTION FAILED') ? 'sdk:assert' : t.includes('Failed to obtain primary lease') ? 'sdk:lease' : IDB.test(t) ? 'sdk:idb' : 'sdk:other'
+  }
+  const v = [msg, ...a]
+  const t = v.map(text).join(' ')
+  const s = suffix(v, t)
+  // from the Firestore logger only the SDK's own fatal header counts (it passes the header as the first argument,
+  // apart from the detail): the same words inside a payload, for example a quoted path or another client's
+  // state, are not the queue's failure. other inputs keep the plain test
+  const unhandled =
+    type === '@firebase/firestore' ? typeof head === 'string' && UNHANDLED_HEAD.test(head) : t.includes(UNHANDLED_MARK)
+  const k = unhandled
+    ? 'sdk:unhandled'
+    : t.includes('INTERNAL ASSERTION FAILED')
+      ? 'sdk:assert'
+      : t.includes('Failed to obtain primary lease')
+        ? 'sdk:lease'
+        : IDB.test(t)
+          ? 'sdk:idb'
+          : 'sdk:other'
+  if (k === 'sdk:unhandled') {
+    const u = s !== 'other' ? s : IDB.test(t) ? 'idb' : (unhandledErrorName(msg, a) ?? 'other')
+    return `sdk:unhandled:${u}`
+  }
   return k === 'sdk:other' && s === 'other' ? 'sdk:other' : `${k}:${s}`
 }
-const parse = (raw: string | null): FaultRecord => {
+
+function parse(raw: string | null): FaultRecord {
   const out: FaultRecord = Object.create(null)
-  try { const obj = raw && JSON.parse(raw); if (obj && typeof obj === 'object' && !Array.isArray(obj)) for (const [k, v] of Object.entries(obj)) {
-    const { count, first, last } = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>
-    if (Object.keys(out).length < MAX_FAULT_TOKENS && isTok(k) && num(count) && count >= 1 && num(first) && num(last)) out[k] = { count: Math.floor(count), first, last: Math.max(first, last) }
-  } } catch {}; return out
+  if (!raw || raw.length > MAX_RAW_CHARS) return out
+  try {
+    const obj = JSON.parse(raw)
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      for (const [k, v] of Object.entries(obj)) {
+        const { count, first, last } = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>
+        if (Object.keys(out).length < MAX_FAULT_TOKENS && isTok(k) && num(count) && count >= 1 && num(first) && num(last)) {
+          out[k] = { count: Math.floor(count), first, last: Math.max(first, last) }
+        }
+      }
+    }
+  } catch {}
+  return out
 }
-export const formatFaultNotes = (rec: FaultRecord, now: number): string | null => {
-  // dialogs first, then the SDK's fatal lines, then the rest: the published console record cuts a line at 200 characters
-  const rank = (k: string) => (k.startsWith('dlg:') ? 0 : k.startsWith('sdk:assert') || k.startsWith('sdk:unhandled') ? 1 : 2)
-  const rows = Object.entries(rec).filter(([k]) => isTok(k)).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1].first - b[1].first || a[1].last - b[1].last || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+
+export function formatFaultNotes(rec: FaultRecord, now: number): string | null {
+  // dialogs first, then the SDK's fatal lines, then queue-failure timing, then the rest:
+  // the published console record cuts a line at 200 characters
+  const rank = (k: string) =>
+    k.startsWith('dlg:') ? 0 : k.startsWith('sdk:assert') || k.startsWith('sdk:unhandled') ? 1 : k.startsWith('vis:') ? 2 : 3
+  const rows = Object.entries(rec)
+    .filter(([k]) => isTok(k))
+    .sort((a, b) => rank(a[0]) - rank(b[0]) || a[1].first - b[1].first || a[1].last - b[1].last || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
   const age = (t: number) => `${Math.max(0, Math.round((now - t) / 1000))}s`
-  return rows.length ? `app: prior faults: ${rows.map(([k, { count, first, last }]) => { const a = age(first), b = age(last); return `${k} x${count} (${a === b ? a : `${a}..${b}`})` }).join(', ')}` : null
+  if (!rows.length) return null
+  return `app: prior faults: ${rows
+    .map(([k, { count, first, last }]) => {
+      const a = age(first)
+      const b = age(last)
+      return `${k} x${count} (${a === b ? a : `${a}..${b}`})`
+    })
+    .join(', ')}`
 }
-export function createFaultNotes(get?: () => StorageLike | null | undefined, now: () => number = Date.now) {
-  let hidden: FaultEntry | null = null, awaitingReturn = false
-  const put = (tok: string, first: number, last = first, count = 1) => {
-    if (!isTok(tok)) return; try { const s = get?.(); if (!s) return; const rec = parse(s.getItem(FAULT_NOTE_KEY)), cur = rec[tok], keys = Object.keys(rec)
-      if (!cur && keys.length >= MAX_FAULT_TOKENS) delete rec[keys.reduce((a, b) => (rec[b].last < rec[a].last ? b : a))]
-      rec[tok] = cur ? { count: cur.count + count, first: Math.min(cur.first, first), last: Math.max(cur.last, last) } : { count, first, last: Math.max(first, last) }
-      s.setItem(FAULT_NOTE_KEY, JSON.stringify(rec)) } catch {} }
-  const flush = () => { if (!hidden) return; const h = hidden; hidden = null; put('pagehide', h.first, h.last, h.count) }
-  return { note(tok: string) { flush(); put(tok, now()) }, pagehide() { const t = now(); awaitingReturn = true; hidden = hidden ? { count: hidden.count + 1, first: hidden.first, last: t } : { count: 1, first: t, last: t } }, visible() { if (!awaitingReturn) return; awaitingReturn = false; flush(); put('return', now()) }, take(): FaultRecord { try { const s = get?.(), raw = s?.getItem(FAULT_NOTE_KEY) ?? null; if (s && raw != null) s.removeItem(FAULT_NOTE_KEY); return parse(raw) } catch { return Object.create(null) } } }
+
+export function createFaultNotes(
+  get?: () => StorageLike | null | undefined,
+  now: () => number = Date.now,
+  initialHidden = false
+) {
+  let hidden: FaultEntry | null = null
+  let awaitingReturn = false
+  let visHiddenAt: number | null = initialHidden ? now() : null
+  let visVisibleAt: number | null = null
+  let visLastHiddenMs: number | null = null
+  let queueFailedNoted = false
+
+  function put(tok: string, first: number, last = first, count = 1) {
+    if (!isTok(tok)) return
+    try {
+      const s = get?.()
+      if (!s) return
+      const rec = parse(s.getItem(FAULT_NOTE_KEY))
+      const cur = rec[tok]
+      const keys = Object.keys(rec)
+      if (!cur && keys.length >= MAX_FAULT_TOKENS) {
+        delete rec[keys.reduce((a, b) => (rec[b].last < rec[a].last ? b : a))]
+      }
+      rec[tok] = cur
+        ? { count: cur.count + count, first: Math.min(cur.first, first), last: Math.max(cur.last, last) }
+        : { count, first, last: Math.max(first, last) }
+      s.setItem(FAULT_NOTE_KEY, JSON.stringify(rec))
+    } catch {}
+  }
+
+  function flush() {
+    if (!hidden) return
+    const h = hidden
+    hidden = null
+    put('pagehide', h.first, h.last, h.count)
+  }
+
+  return {
+    note(tok: string) {
+      flush()
+      put(tok, now())
+    },
+    pagehide() {
+      const t = now()
+      awaitingReturn = true
+      hidden = hidden ? { count: hidden.count + 1, first: hidden.first, last: t } : { count: 1, first: t, last: t }
+    },
+    hidden() {
+      if (visHiddenAt === null) visHiddenAt = now()
+    },
+    visible() {
+      const t = now()
+      if (visHiddenAt !== null) {
+        visLastHiddenMs = Math.max(0, t - visHiddenAt)
+        visVisibleAt = t
+        visHiddenAt = null
+      }
+      if (!awaitingReturn) return
+      awaitingReturn = false
+      flush()
+      put('return', t)
+    },
+    queueFailed() {
+      if (queueFailedNoted) return
+      queueFailedNoted = true
+      const t = now()
+      const tok =
+        visHiddenAt !== null
+          ? visibilityFaultToken(null, Math.max(0, t - visHiddenAt), true)
+          : visVisibleAt !== null && visLastHiddenMs !== null
+            ? visibilityFaultToken(Math.max(0, t - visVisibleAt), visLastHiddenMs, false)
+            : visibilityFaultToken(null, null, false)
+      flush()
+      put(tok, t)
+    },
+    take(): FaultRecord {
+      try {
+        const s = get?.()
+        const raw = s?.getItem(FAULT_NOTE_KEY) ?? null
+        if (s && raw != null) s.removeItem(FAULT_NOTE_KEY)
+        return parse(raw)
+      } catch {
+        return Object.create(null)
+      }
+    },
+  }
 }

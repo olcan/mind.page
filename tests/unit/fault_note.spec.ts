@@ -5,7 +5,9 @@ import {
   createFaultNotes,
   faultToken,
   formatFaultNotes,
+  isQueueFailureToken,
   sdkFaultToken,
+  visibilityFaultToken,
   type FaultRecord,
   type StorageLike,
 } from '../../src/fault_note.js'
@@ -108,7 +110,7 @@ test('sdkFaultToken classifies every SDK error category and suffix', () => {
       new Error('FIRESTORE (12.18.0) INTERNAL ASSERTION FAILED: Unexpected state (ID: ca9)'),
     ])
   ).toBe('sdk:unhandled:other')
-  expect(sdkFaultToken('INTERNAL UNHANDLED ERROR: TypeError: bad state')).toBe('sdk:unhandled:other')
+  expect(sdkFaultToken('INTERNAL UNHANDLED ERROR: TypeError: bad state')).toBe('sdk:unhandled:TypeError')
 
   // an assertion id is recorded only from the SDK's own assertion line (the logger's type and its first argument's
   // header), and only the failed queue's, as a literal
@@ -394,4 +396,299 @@ test('the summary puts a fatal SDK line ahead of an older page event', () => {
   expect(
     formatFaultNotes({ pagehide: { count: 1, first: 1_000, last: 1_000 }, 'sdk:unhandled:other': { count: 1, first: 5_000, last: 5_000 } }, 9_000)
   ).toBe('app: prior faults: sdk:unhandled:other x1 (4s), pagehide x1 (8s)')
+})
+
+const ALL_STD_ERRS = [
+  'TypeError',
+  'RangeError',
+  'ReferenceError',
+  'SyntaxError',
+  'URIError',
+  'EvalError',
+  'AggregateError',
+  'UnknownError',
+  'InvalidStateError',
+  'AbortError',
+  'QuotaExceededError',
+  'TransactionInactiveError',
+  'TimeoutError',
+  'NotFoundError',
+  'DataError',
+  'VersionError',
+  'ConstraintError',
+  'ReadOnlyError',
+  'DataCloneError',
+  'SecurityError',
+  'NetworkError',
+  'InvalidAccessError',
+  'OperationError',
+] as const
+
+test('sdk:unhandled suffix precedence (Firestore code > idb > fixed standard error name > other) and privacy', () => {
+  const FS_LOG = '@firebase/firestore'
+  const uHead = 'Firestore (12.18.0): INTERNAL UNHANDLED ERROR: '
+
+  // 1. Firestore code takes precedence over idb and standard error names
+  expect(
+    sdkFaultToken(
+      `${uHead} IndexedDbTransactionError: [code=unavailable]: IndexedDB transaction failed`,
+      [uHead, 'IndexedDbTransactionError: [code=unavailable]: IndexedDB transaction failed'],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:unavailable')
+  expect(
+    sdkFaultToken('INTERNAL UNHANDLED ERROR:', [
+      'INTERNAL UNHANDLED ERROR:',
+      { code: 'unavailable', name: 'UnknownError', message: 'IndexedDB transaction failed' },
+    ])
+  ).toBe('sdk:unhandled:unavailable')
+  expect(
+    sdkFaultToken(`${uHead} TypeError: [code=internal]: bad`, [uHead, 'TypeError: [code=internal]: bad'], FS_LOG)
+  ).toBe('sdk:unhandled:internal')
+
+  // the Firestore logger's fatal header is required: the marker inside a payload, behind another header, is not
+  // the queue's failure (a malformed remote client state can quote it), and is no queue-failure token
+  const quoted = sdkFaultToken(
+    'Firestore (12.18.0): SharedClientState {"note":"INTERNAL UNHANDLED ERROR: TypeError: x"}',
+    ['Firestore (12.18.0): SharedClientState', '{"note":"INTERNAL UNHANDLED ERROR: TypeError: x"}'],
+    FS_LOG
+  )
+  expect(quoted).toBe('sdk:other')
+  expect(isQueueFailureToken(quoted)).toBe(false)
+  expect(isQueueFailureToken(sdkFaultToken(`${uHead} TypeError: bad`, [uHead, 'TypeError: bad'], FS_LOG))).toBe(true)
+
+  // 2. idb takes precedence over standard error names, and matches the SDK wrapper name IndexedDbTransactionError
+  expect(
+    sdkFaultToken(
+      `${uHead} UnknownError: Connection to Indexed Database server lost. Refresh the page to try again`,
+      [uHead, 'UnknownError: Connection to Indexed Database server lost. Refresh the page to try again'],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:idb')
+  expect(
+    sdkFaultToken('INTERNAL UNHANDLED ERROR:', [
+      'INTERNAL UNHANDLED ERROR:',
+      new DOMException('Connection to Indexed Database server lost', 'UnknownError'),
+    ])
+  ).toBe('sdk:unhandled:idb')
+  expect(sdkFaultToken('INTERNAL UNHANDLED ERROR: InvalidStateError: IDBDatabase closed')).toBe('sdk:unhandled:idb')
+  expect(sdkFaultToken('INTERNAL UNHANDLED ERROR: IndexedDbTransactionError: failed')).toBe('sdk:unhandled:idb')
+  expect(
+    sdkFaultToken('INTERNAL UNHANDLED ERROR:', [
+      'INTERNAL UNHANDLED ERROR:',
+      { name: 'IndexedDbTransactionError', message: 'boom' },
+    ])
+  ).toBe('sdk:unhandled:idb')
+  // Real WebKit & Chromium Part 1 lines (no code, no name prefix on DOMException message)
+  expect(
+    sdkFaultToken(
+      `${uHead} Connection to Indexed Database server lost. Refresh the page to try again`,
+      [uHead, 'Connection to Indexed Database server lost. Refresh the page to try again'],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:idb')
+  expect(
+    sdkFaultToken(
+      `${uHead} FirebaseError: Unable to open an IndexedDB connection.`,
+      [uHead, 'FirebaseError: Unable to open an IndexedDB connection.'],
+      FS_LOG
+    )
+  ).toBe('sdk:unhandled:idb')
+
+  // 3. Every standard JS and DOM/IndexedDB error name in the fixed list (object .name and first word before colon)
+  for (const name of ALL_STD_ERRS) {
+    expect(
+      sdkFaultToken('INTERNAL UNHANDLED ERROR:', ['INTERNAL UNHANDLED ERROR:', { name, message: 'secret item text' }])
+    ).toBe(`sdk:unhandled:${name}`)
+    expect(sdkFaultToken(`${uHead} ${name}: secret item text\n    at fn`, [uHead, `${name}: secret item text\n    at fn`], FS_LOG)).toBe(
+      `sdk:unhandled:${name}`
+    )
+    expect(sdkFaultToken(`INTERNAL UNHANDLED ERROR: ${name}: secret`)).toBe(`sdk:unhandled:${name}`)
+  }
+
+  // 4. Privacy & closed-vocabulary cases: id-like, name-like, out-of-list names, generic Error, mid-message names -> other
+  expect(sdkFaultToken(`${uHead} Error: secret item text`, [uHead, 'Error: secret item text'], FS_LOG)).toBe(
+    'sdk:unhandled:other'
+  )
+  expect(sdkFaultToken('INTERNAL UNHANDLED ERROR:', ['INTERNAL UNHANDLED ERROR:', new Error('TypeError: item text')])).toBe(
+    'sdk:unhandled:other'
+  )
+  expect(
+    sdkFaultToken('INTERNAL UNHANDLED ERROR:', [
+      'INTERNAL UNHANDLED ERROR:',
+      { name: 'CustomSecretItemError', message: 'boom' },
+    ])
+  ).toBe('sdk:unhandled:other')
+  expect(
+    sdkFaultToken(`${uHead} CustomSecretItemError: boom`, [uHead, 'CustomSecretItemError: boom'], FS_LOG)
+  ).toBe('sdk:unhandled:other')
+  expect(
+    sdkFaultToken(`${uHead} item cafe-lunch (ID: b815)`, [uHead, 'item cafe-lunch (ID: b815)'], FS_LOG)
+  ).toBe('sdk:unhandled:other')
+  expect(
+    sdkFaultToken(`${uHead} #cafe: secret text`, [uHead, '#cafe: secret text'], FS_LOG)
+  ).toBe('sdk:unhandled:other')
+  expect(
+    sdkFaultToken(`${uHead} item TypeError: secret text`, [uHead, 'item TypeError: secret text'], FS_LOG)
+  ).toBe('sdk:unhandled:other')
+  expect(
+    sdkFaultToken(`${uHead} my note about idb failed`, [uHead, 'my note about idb failed'], FS_LOG)
+  ).toBe('sdk:unhandled:other')
+  expect(
+    sdkFaultToken(`${uHead} Error: secret`, [uHead, 'Error: secret', 'TypeError: extra arg'], FS_LOG)
+  ).toBe('sdk:unhandled:other')
+  // Standard error names do not leak onto non-unhandled tokens
+  expect(sdkFaultToken('Firestore (12.18.0): AsyncQueue Failed to persist write: UnknownError: boom')).toBe('sdk:other')
+  expect(faultToken('dlg:save-new', new TypeError('secret'))).toBe('dlg:save-new:other')
+})
+
+test('isQueueFailureToken identifies only sdk:unhandled:* and sdk:assert:b815', () => {
+  expect(isQueueFailureToken('sdk:assert:b815')).toBe(true)
+  expect(isQueueFailureToken('sdk:unhandled:idb')).toBe(true)
+  expect(isQueueFailureToken('sdk:unhandled:UnknownError')).toBe(true)
+  expect(isQueueFailureToken('sdk:unhandled:unavailable')).toBe(true)
+  expect(isQueueFailureToken('sdk:unhandled:other')).toBe(true)
+  expect(isQueueFailureToken('sdk:assert:other')).toBe(false)
+  expect(isQueueFailureToken('sdk:idb:unavailable')).toBe(false)
+  expect(isQueueFailureToken('dlg:queue')).toBe(false)
+  expect(isQueueFailureToken('vis:none')).toBe(false)
+})
+
+test('visibility timing buckets, one-shot queueFailed recording, dlg:queue, readback validation, and 200-char ordering', () => {
+  // Pure bucket boundaries
+  expect(visibilityFaultToken(null, null, false)).toBe('vis:none')
+  expect(visibilityFaultToken(null, 0, true)).toBe('vis:hidden:0-10s')
+  expect(visibilityFaultToken(null, 9_999, true)).toBe('vis:hidden:0-10s')
+  expect(visibilityFaultToken(null, 10_000, true)).toBe('vis:hidden:10-60s')
+  expect(visibilityFaultToken(null, 59_999, true)).toBe('vis:hidden:10-60s')
+  expect(visibilityFaultToken(null, 60_000, true)).toBe('vis:hidden:1-5m')
+  expect(visibilityFaultToken(null, 299_999, true)).toBe('vis:hidden:1-5m')
+  expect(visibilityFaultToken(null, 300_000, true)).toBe('vis:hidden:5-30m')
+  expect(visibilityFaultToken(null, 1_799_999, true)).toBe('vis:hidden:5-30m')
+  expect(visibilityFaultToken(null, 1_800_000, true)).toBe('vis:hidden:30m+')
+
+  expect(visibilityFaultToken(0, 5_000, false)).toBe('vis:0-5s:0-10s')
+  expect(visibilityFaultToken(4_999, 5_000, false)).toBe('vis:0-5s:0-10s')
+  expect(visibilityFaultToken(5_000, 15_000, false)).toBe('vis:5-30s:10-60s')
+  expect(visibilityFaultToken(29_999, 15_000, false)).toBe('vis:5-30s:10-60s')
+  expect(visibilityFaultToken(50_000, 141_000, false)).toBe('vis:30s-2m:1-5m')
+  expect(visibilityFaultToken(119_999, 141_000, false)).toBe('vis:30s-2m:1-5m')
+  expect(visibilityFaultToken(120_000, 600_000, false)).toBe('vis:2-10m:5-30m')
+  expect(visibilityFaultToken(599_999, 600_000, false)).toBe('vis:2-10m:5-30m')
+  expect(visibilityFaultToken(600_000, 2_000_000, false)).toBe('vis:10m+:30m+')
+  // Clock skew clamped
+  expect(visibilityFaultToken(-500, -100, false)).toBe('vis:0-5s:0-10s')
+
+  // Case 1: never hidden -> vis:none recorded once; ordinary hidden/visible without pagehide stays silent
+  let t1 = 1_000
+  const s1 = memStorage()
+  const n1 = createFaultNotes(() => s1, () => t1)
+  n1.queueFailed()
+  t1 = 5_000
+  n1.hidden()
+  t1 = 25_000
+  n1.visible()
+  n1.queueFailed() // ignored: already recorded once in this load
+  expect(n1.take()).toEqual({ 'vis:none': { count: 1, first: 1_000, last: 1_000 } })
+
+  // Case 2: hidden 141s, visible, then queue fails 50s later (owner's phone timeline); no pagehide
+  let t2 = 10_000
+  const s2 = memStorage()
+  const n2 = createFaultNotes(() => s2, () => t2)
+  n2.hidden()
+  t2 += 141_000
+  n2.visible()
+  expect(s2.data.has(FAULT_NOTE_KEY), 'ordinary visibility cycle writes nothing to sessionStorage').toBe(false)
+  t2 += 50_000
+  n2.note('sdk:unhandled:idb')
+  n2.queueFailed()
+  n2.note('dlg:queue')
+  t2 += 1_000
+  n2.note('sdk:assert:b815')
+  n2.queueFailed() // no second vis token
+  const rec2 = n2.take()
+  expect(Object.keys(rec2).sort()).toEqual(['dlg:queue', 'sdk:assert:b815', 'sdk:unhandled:idb', 'vis:30s-2m:1-5m'])
+  const line2 = formatFaultNotes(rec2, t2 + 10_000)!
+  expect(line2).toBe(
+    'app: prior faults: dlg:queue x1 (11s), sdk:unhandled:idb x1 (11s), sdk:assert:b815 x1 (10s), vis:30s-2m:1-5m x1 (11s)'
+  )
+  expect(line2.length).toBeLessThanOrEqual(200)
+
+  // Case 3: currently hidden when queue fails
+  let t3 = 1_000
+  const s3 = memStorage()
+  const n3 = createFaultNotes(() => s3, () => t3)
+  n3.hidden()
+  t3 += 120_000
+  n3.queueFailed()
+  expect(n3.take()).toEqual({ 'vis:hidden:1-5m': { count: 1, first: 121_000, last: 121_000 } })
+
+  // Case 4: initially hidden at load -> becomes visible after 15s -> fails 3s later
+  let t4 = 1_000
+  const s4 = memStorage()
+  const n4 = createFaultNotes(() => s4, () => t4, true)
+  t4 += 15_000
+  n4.visible()
+  t4 += 3_000
+  n4.queueFailed()
+  expect(n4.take()).toEqual({ 'vis:0-5s:10-60s': { count: 1, first: 19_000, last: 19_000 } })
+
+  // Case 5: readback validation accepts only closed-vocabulary tokens and bounds raw size
+  const s5 = memStorage()
+  const e = { count: 1, first: 1_000, last: 1_000 }
+  s5.setItem(
+    FAULT_NOTE_KEY,
+    JSON.stringify({
+      'dlg:queue': e,
+      'sdk:unhandled:idb': e,
+      'sdk:unhandled:UnknownError': e,
+      'vis:none': e,
+      'vis:30s-2m:1-5m': e,
+      'vis:hidden:5-30m': e,
+      // Rejected tokens:
+      'sdk:unhandled:Error': e,
+      'sdk:unhandled:CustomError': e,
+      'sdk:unhandled:b815': e,
+      'dlg:save-new:TypeError': e,
+      'dlg:save-new:idb': e,
+      'sdk:assert:TypeError': e,
+      'sdk:assert:idb': e,
+      'vis:bad:1-5m': e,
+      'vis:0-5s:bad': e,
+      'vis:none:0-10s': e,
+      'vis:0-5s:1-5m:extra': e,
+    })
+  )
+  const n5 = createFaultNotes(() => s5, () => 2_000)
+  expect(Object.keys(n5.take()).sort()).toEqual([
+    'dlg:queue',
+    'sdk:unhandled:UnknownError',
+    'sdk:unhandled:idb',
+    'vis:30s-2m:1-5m',
+    'vis:hidden:5-30m',
+    'vis:none',
+  ])
+
+  // Oversized tampered value is dropped and removed
+  s5.setItem(FAULT_NOTE_KEY, 'x'.repeat(10_000))
+  expect(n5.take()).toEqual({})
+  expect(s5.data.has(FAULT_NOTE_KEY)).toBe(false)
+
+  // Summary line ranking: dialogs first, fatal lines next, vis next, other tokens last; fits 200 chars
+  const lineFull = formatFaultNotes(
+    {
+      pagehide: { count: 1, first: 96_000, last: 96_000 },
+      'sdk:other': { count: 1, first: 10_000, last: 10_000 },
+      'vis:30s-2m:1-5m': { count: 1, first: 10_000, last: 10_000 },
+      'sdk:assert:b815': { count: 226, first: 11_000, last: 96_000 },
+      'sdk:unhandled:idb': { count: 1, first: 10_000, last: 10_000 },
+      'dlg:save-new:other': { count: 1, first: 90_000, last: 90_000 },
+      'dlg:queue': { count: 1, first: 10_000, last: 10_000 },
+    },
+    100_000
+  )!
+  expect(lineFull).toBe(
+    'app: prior faults: dlg:queue x1 (90s), dlg:save-new:other x1 (10s), sdk:unhandled:idb x1 (90s), sdk:assert:b815 x226 (89s..4s), vis:30s-2m:1-5m x1 (90s), sdk:other x1 (90s), pagehide x1 (4s)'
+  )
+  expect(lineFull.length).toBeLessThanOrEqual(200)
 })

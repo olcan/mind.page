@@ -5240,10 +5240,10 @@
   // terminate() plus a fresh client; the app reloads instead (every listener and the item state
   // would need rebuilding): at once, or after asking when an edit is unsaved (the reload discards
   // it; the dead client could never have saved it either)
-  let recoveryPrompt: { stamp: () => void; message: string; log?: boolean } | null = null
+  let recoveryPrompt: { stamp: () => void; message: string; note?: string; log?: boolean } | null = null
   const sdkBranch = () => navigator.userAgent.includes('Safari') && !navigator.userAgent.includes('Chrome') && /(?:Version|Mobile)\/1[456]/.test(navigator.appVersion + ' ' + navigator.userAgent) ? 'restricted' : 'shutdown'
   function openRecoveryPrompt() {
-    if (!recoveryPrompt) return
+    if (!recoveryPrompt || !modal) return
     const { stamp, message, log } = recoveryPrompt
     const entries = unsavedEntries(item => unsaved(item) || hasLocalIntent(item))
     _modal(
@@ -5290,7 +5290,7 @@
   // the RECOVERY of a dead client (page-cache restore, post-pagehide return, resume probe):
   // clean first restore/timeout reloads at once; any unsolicited question marks warned before
   // queuing one safe dialog (Later + deliberate extra Reload) and keeps a reachable sign.
-  function recover(action: 'reload' | 'prompt', stamp: () => void, message: string) {
+  function recover(action: 'reload' | 'prompt', stamp: () => void, message: string, note?: string) {
     if (recoveryPrompt) return
     if (action == 'reload') {
       try { stamp() } catch {}
@@ -5298,8 +5298,22 @@
       return reloadPage()
     }
     pageReturn.markWarned()
-    recoveryPrompt = { stamp, message }
+    recoveryPrompt = { stamp, message, note }
     openRecoveryPrompt()
+  }
+  let queueFailureSeen = false
+  function onQueueFailure() {
+    if (queueFailureSeen) return
+    queueFailureSeen = true
+    faultNotes.queueFailed()
+    if (clearingFirestoreCache || signingOut || reloading || reloading_after_restore || recoveryPrompt || firestore_shutdown_prompted) return
+    faultNotes.note('dlg:queue')
+    recover(
+      'prompt',
+      () => {},
+      'Saving has stopped in this window after an internal error of its data store: changes made elsewhere no longer arrive, and edits can no longer be saved from this page. Copy any unsaved edits, then reload.',
+      'Saving has stopped. Copy edits.'
+    )
   }
   const pageReturn = createPageReturn({
     isVisible: () => document.visibilityState == 'visible',
@@ -5392,7 +5406,8 @@
     ownWriteAge: () => ownWrites.age(Date.now()),
   })
   function onVisibilityChange() {
-    if (document.visibilityState == 'visible') faultNotes.visible()
+    if (document.visibilityState == 'hidden') faultNotes.hidden()
+    else faultNotes.visible()
     if (document.visibilityState == 'hidden') {
       pageReturn.onHidden()
       endStopNote() // its timer can be held while hidden (see noteStop)
@@ -5487,7 +5502,11 @@
   // the reload a restore made says so in this load's init log (console.debug: on a phone, readable
   // only through a tethered Web Inspector) and leaves its stamp on window._restored_reload_at
   // (readable from any console, or an item), since the restore itself leaves no trace
-  const faultNotes = createFaultNotes(isClient ? () => sessionStorage : undefined)
+  const faultNotes = createFaultNotes(
+    isClient ? () => sessionStorage : undefined,
+    Date.now,
+    isClient && document.visibilityState == 'hidden'
+  )
   let priorFaults: string | null = null
   let reloaded = null // the recovery reload that produced this page, for its instance record (see updateInstance)
   if (isClient) {
@@ -11012,7 +11031,7 @@
   import { authStateAction } from '../session'
   import { layoutItems, regroupMovesReader } from '../layout'
   import { createConsoleRecord } from '../console_record'
-  import { createFaultNotes, faultToken, formatFaultNotes, sdkFaultToken } from '../fault_note'
+  import { createFaultNotes, faultToken, formatFaultNotes, isQueueFailureToken, sdkFaultToken } from '../fault_note'
   import { BUSY_STEPS, createBusyRecord } from '../busy_record'
   import { resolveEmbedPath, resolvePreviewEmbeds, watchRepoOnce } from '../preview_embeds'
 
@@ -15091,15 +15110,23 @@
   let firebase_errors = 0
   if (isClient)
     firebase.onLog(({ level, message, args, type }) => {
-      if (level == 'error') {
-        firebase_errors++
-        faultNotes.note(sdkFaultToken(message, args, type))
-        // any firestore error revokes hidden-index authority: the next hidden create then
-        // re-confirms against the server, failing closed (see hiddenAuthorityUsable); the epoch
-        // bump also invalidates any authoritative grant already queued behind applications
-        revokeHiddenAuthority()
-      }
-      if ([message, ...(args ?? [])].some(isFirestoreShutdown)) onFirestoreShutdown()
+      // the SDK calls this hook synchronously from its own logging, before its default logger: an
+      // exception here would propagate into the operation that logged, and can kill the client's
+      // work queue. so nothing in it may throw (and it never logs through Firebase again)
+      try {
+        if (level == 'error') {
+          firebase_errors++
+          // any firestore error revokes hidden-index authority: the next hidden create then
+          // re-confirms against the server, failing closed (see hiddenAuthorityUsable); the epoch
+          // bump also invalidates any authoritative grant already queued behind applications.
+          // first, before the optional diagnostics below
+          revokeHiddenAuthority()
+          const tok = sdkFaultToken(message, args, type)
+          faultNotes.note(tok)
+          if (type === '@firebase/firestore' && isQueueFailureToken(tok)) onQueueFailure()
+        }
+        if ([message, ...(args ?? [])].some(isFirestoreShutdown)) onFirestoreShutdown()
+      } catch {}
     })
 
   // replace window.{alert,confirm,prompt} to warn that they may stop working on iOS devices
@@ -15445,7 +15472,7 @@
 <!-- the note of a stop (noteStop) -->
 <div class="stop-note" class:visible={!!stopNote} role="status">{stopNote}</div>
 {#if recoveryPrompt}
-  <div class="pagehide-note" role="alert" use:placePageHideNote><span>Saving may have stopped. Copy edits.</span><button type="button" on:click|stopPropagation={openRecoveryPrompt} on:keydown={onPageHideButtonKeyDown} on:keyup={onPageHideButtonKeyUp}>Review &amp; reload</button></div>
+  <div class="pagehide-note" role="alert" use:placePageHideNote><span>{recoveryPrompt.note ?? 'Saving may have stopped. Copy edits.'}</span><button type="button" on:click|stopPropagation={openRecoveryPrompt} on:keydown={onPageHideButtonKeyDown} on:keyup={onPageHideButtonKeyUp}>Review &amp; reload</button></div>
 {/if}
 
 <svelte:window
