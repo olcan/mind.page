@@ -39,6 +39,11 @@ declare global {
     _decrypt_bytes: (cipher: Uint8Array) => Promise<Uint8Array> // the application bytes wrapper (v0 and v1)
     _create: (text: string, options?: object, attr?: Record<string, unknown> | null) => unknown
     _exists: (name: string) => boolean
+    _scroll_to: (y: number) => void
+    _scroller?: () => HTMLElement
+    _scroller_mode?: 'body' | 'page'
+    _reader_scroll_seq?: number
+    _last_reader_scroll_time?: number
     _autodep_parent: (opts: {
       label: string
       text: string

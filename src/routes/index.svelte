@@ -1,5 +1,19 @@
 <script lang="ts">
   const isClient = typeof window !== 'undefined'
+  // active scroll container and its scroll-event target, captured once per document from the
+  // pre-mount trial state settled in +page.js (default: Body, both document.body; retained-height
+  // Page trial: document.scrollingElement / html and viewport scroll events on window). exported as
+  // window._scroller beside _scroll_to with zero per-scroll storage, style, or geometry lookups.
+  // keep the body height read in scrollTo, focus guards, offsetParent walk terminator, and overlay
+  // mounts on document.body
+  const scrollerTrial = isClient ? getScrollerTrialState() : BODY_SCROLLER_STATE
+  const pageScrollMode = isClient && scrollerTrial.mode === 'page'
+  const scroller: HTMLElement | null = isClient
+    ? pageScrollMode
+      ? ((document.scrollingElement as HTMLElement | null) ?? document.documentElement)
+      : document.body
+    : null
+  const scrollEventTarget: EventTarget | null = isClient ? (pageScrollMode ? window : scroller) : null
   // import firebase via client.ts (can also be via server.ts if preloading used again)
   const firebase = globalThis.firebase
   const {
@@ -512,6 +526,15 @@
     window['_delay'] = _delay
     window['_update_dom'] = update_dom
     window['_scroll_to'] = scrollTo
+    window['_scroller'] = () => scroller
+    window['_scroller_mode'] = pageScrollMode ? 'page' : 'body'
+    Object.defineProperty(window, '_reader_scroll_seq', { get: () => readerScrollSeq, configurable: true })
+    Object.defineProperty(window, '_last_reader_scroll_time', { get: () => lastReaderScrollTime, configurable: true })
+    if (pageScrollMode) {
+      console.info(
+        `scroller mode: page (hideTopEdge=${scrollerTrial.hideTopEdge}, hideModalBackdrop=${scrollerTrial.hideModalBackdrop})`,
+      )
+    }
     window['_reload'] = reloadOnRequest
     window['_hold_reload'] = holdReload
     window['_encrypt'] = encrypt
@@ -2371,7 +2394,7 @@
 
   // whether the page shows its top (the header; 2 px on either side: scrollTo lands a fractional scrollTop)
   function scrolledToTop() {
-    return !headerdiv || Math.abs(document.body.scrollTop - scrollTopOf(headerdiv)) <= 2
+    return !headerdiv || Math.abs(scroller.scrollTop - scrollTopOf(headerdiv)) <= 2
   }
 
   // scroll to the top with a HISTORY ENTRY, so Back returns to the position (the owner, 2026-10-03):
@@ -2381,9 +2404,8 @@
   function scrollToTopWithHistory() {
     if (scrolledToTop()) return false
     // header beyond the scroll range: nothing to scroll to, so push no entry and leave the key to its caller
-    const body = document.body
     const headerTop = scrollTopOf(headerdiv)
-    if (body.scrollTop < headerTop && body.scrollHeight - body.clientHeight - body.scrollTop <= 2) return false
+    if (scroller.scrollTop < headerTop && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2) return false
     noteReaderScroll()
     if (historyOffEntry() || launchKeeps()) {
       scrollTo(headerTop) // no entry where the session has no place in the browser's history
@@ -2396,7 +2418,7 @@
       explicitScrollQuery = editorText // this query's layouts yield to the scroll below
       onEditorChange(editorText)
     }
-    const current = updatedEntry(currentState(), { scrollPosition: document.body.scrollTop })
+    const current = updatedEntry(currentState(), { scrollPosition: scroller.scrollTop })
     replaceState(current)
     const targetTop = scrollTopOf(headerdiv)
     const top = Object.assign(_.cloneDeep(current), {
@@ -2444,7 +2466,7 @@
     if (!current?.scrolledToTop || !scrolledToTop()) return false // only the undo of an Up, at its top
     if (!previous || (previous.editorText || '') != (current.editorText || '')) return false
     if ((editorText || '') != (current.editorText || '')) return false // a query typed, not yet in the entry
-    if (!((previous.scrollPosition ?? -Infinity) > document.body.scrollTop + 2)) return false
+    if (!((previous.scrollPosition ?? -Infinity) > scroller.scrollTop + 2)) return false
     noteReaderScroll()
     scrollBackPending = true
     scrollBackTimer = setTimeout(() => (scrollBackPending = false), 1000)
@@ -2471,13 +2493,13 @@
     // a destination that is the position (a short view: the in-view rule's lower band and the destination's
     // quarter disagree there, so the item can count as below the view at the very position it was brought
     // to) moves nothing and gets no entry (review 0 B1: a push per press otherwise)
-    if (y == null || Math.abs(y - document.body.scrollTop) <= 2) return false
+    if (y == null || Math.abs(y - scroller.scrollTop) <= 2) return false
     noteReaderScroll()
     if (historyOffEntry() || launchKeeps()) {
       scrollTo(y) // no entry where the session has no place in the browser's history
       return true
     }
-    const current = updatedEntry(currentState(), { scrollPosition: document.body.scrollTop })
+    const current = updatedEntry(currentState(), { scrollPosition: scroller.scrollTop })
     replaceState(current)
     const moved = Object.assign(_.cloneDeep(current), {
       scrollPosition: y,
@@ -2493,7 +2515,7 @@
     // NOTE: we add scrollOffset(...) = innerHeight * pinchScale - document.body.offsetHeight on ios
     //       (pinchScale from layout/visual widths rather than visualViewport.scale so page zoom
     //       <100% keeps the delta at 0 while pinch zoom and old-iOS keyboard height deltas hold)
-    document.body.scrollTo(
+    scroller.scrollTo(
       0,
       y + scrollOffset(innerHeight, document.body.offsetHeight, document.documentElement.clientWidth, visualViewport),
     )
@@ -2513,7 +2535,7 @@
     const viewHeight = visualViewport.height * visualViewport.scale
     if (viewHeight == lastViewHeight) return
     // console.debug(`updating vertical padding for new height ${viewHeight} != ${lastViewHeight}`)
-    const prevScrollTop = document.body.scrollTop
+    const prevScrollTop = scroller.scrollTop
     const prevPadding = itemsdiv.querySelector('.column-padding').offsetHeight
     padding = 0.85 * viewHeight // matches .items padding-bottom and .column-padding height
     // console.debug(`updating vertical padding to ${padding} for viewHeight ${viewHeight}, was ${lastViewHeight}`)
@@ -2590,7 +2612,7 @@
   // mover rule nor explicitScrollQuery covers for a settled query; the correction's own scroll lands on that
   // position and keeps the window). Checked at the layout and again when its flush completes
   function reflowCorrecting() {
-    return Date.now() - widthChangeTime < 2000 && (reflowScrollTop == null || Math.abs(document.body.scrollTop - reflowScrollTop) <= 2)
+    return Date.now() - widthChangeTime < 2000 && (reflowScrollTop == null || Math.abs(scroller.scrollTop - reflowScrollTop) <= 2)
   }
 
   function updateItemLayout(earlyReaderScrollTime: number | null = null) {
@@ -2736,14 +2758,14 @@
       // on an active `t` icon (100vh body), if innerHeight starts shorter than body at boot,
       // scrollTo's offset undershoots headerTop and a later resize alone does not re-lay
       // out; try scrolling straight to the header once and keep the landing check below
-      if (translucent && document.body.scrollTop < headerTop - 2) {
-        document.body.scrollTo(0, headerTop)
+      if (translucent && scroller.scrollTop < headerTop - 2) {
+        scroller.scrollTo(0, headerTop)
       }
       // 2px tolerance, not 1: scrollTo lands a FRACTIONAL scrollTop (device-pixel
       // quantization) while target can be fractional/rounded, so the gap can reach ~2px --
       // observed live 2026-08-31 (scrollTop 1251.82 vs offsetTop 1253), which left
       // headerScrolled false forever and the loading overlay opaque over a fine page
-      headerScrolled = document.body.scrollTop >= headerTop - 2
+      headerScrolled = scroller.scrollTop >= headerTop - 2
     }
 
     // from this point we try to auto-scroll for layout changes
@@ -2817,7 +2839,7 @@
           // console.debug('scrolling to target')
           if (!explicit) scrollToTarget()
           lastScrolledTarget = target.id
-          reflowScrollTop = document.body.scrollTop // the position this scroll left (reflowCorrecting)
+          reflowScrollTop = scroller.scrollTop // the position this scroll left (reflowCorrecting)
         })
       } else if (!target && !narrating && noTargetScrollSeq !== null && _.min(topMovers) < items.length) {
         // console.debug('detected movers', !!target)
@@ -2835,7 +2857,7 @@
           )
           // console.debug('scrolling to top mover', itemTop, document.body.scrollTop, topMovers.toString(), !!target)
           // scroll up to item if needed, bringing it to ~upper-middle, snapping to header (if above mid-screen)
-          if (itemTop < document.body.scrollTop)
+          if (itemTop < scroller.scrollTop)
             scrollTo(Math.max(scrollTopOf(headerdiv), itemTop - visualViewport.height / 4))
         })
       }
@@ -4356,7 +4378,7 @@
     // `stopWork` during a pending return preserve the right scroll position (review 0 of linked_step_1129)
     const channelDepartureScroll =
       channelStep && !forceNewStateOnEditorChange && !replaceStateOnEditorChange && !launchStateOnEditorChange && !launchKeeps() && headerScrolled && !popStateScrollPending
-        ? document.body.scrollTop
+        ? scroller.scrollTop
         : undefined
     // a launch's keep of its entry ends HERE, where the query that replaces the address's is APPLIED (accepted
     // as the page's view), and not at the user's input: a typed query waits in the debounce, and until one is
@@ -4392,7 +4414,7 @@
         // as it launched, or the address's query; Back to the first view then scrolled to the page's very
         // top, far above the MindBox (the owner, 2026-11-17). an entry without a position restores to the
         // header (onPopState)
-        scrollPosition: headerScrolled ? document.body.scrollTop : undefined,
+        scrollPosition: headerScrolled ? scroller.scrollTop : undefined,
         final,
         intro,
       })
@@ -4587,7 +4609,7 @@
   // scroll position and above the lowest 200 px (a target outside it is brought to the upper quarter)
   function inScrollBand(elem: HTMLElement): boolean {
     const top = scrollTopOf(elem)
-    return top >= document.body.scrollTop && top <= document.body.scrollTop + visualViewport.height - 200
+    return top >= scroller.scrollTop && top <= scroller.scrollTop + visualViewport.height - 200
   }
   // whether an item's element on the page stands in that band: the target or the previous target, the item
   // the owner is reading, which a regroup of the time rows must not move (updateItemLayout; at the query
@@ -5197,12 +5219,22 @@
   let reloadingTimer: ReturnType<typeof setTimeout> | undefined
   // shows the loading overlay until the new page arrives (unless beforeunload can still ask),
   // and clears it (and the bypass) after RELOAD_OVERLAY_MS if the reload fails to navigate
-  function reloadPage() {
+  function reloadPage(onFail?: () => void) {
     if (!reloading_after_restore && (items.some(unsaved) || reloadHolds.size > 0)) return location.reload()
     reloading = true
     clearTimeout(reloadingTimer)
-    reloadingTimer = setTimeout(() => (reloading = reloading_after_restore = false), RELOAD_OVERLAY_MS)
-    location.reload()
+    reloadingTimer = setTimeout(() => {
+      reloading = reloading_after_restore = false
+      onFail?.()
+    }, RELOAD_OVERLAY_MS)
+    try {
+      location.reload()
+    } catch (e) {
+      clearTimeout(reloadingTimer)
+      reloading = reloading_after_restore = false
+      onFail?.()
+      throw e
+    }
   }
 
   // A RELOAD ASKED FOR ON THE PAGE (window._reload: an item's reload button, where the browser shows none, as in
@@ -7430,6 +7462,58 @@
           reloadPage()
           return
         }
+        case '/_scroller': {
+          if (
+            fixed ||
+            isSharedOrigin(hostname) ||
+            !!url_params?.shared ||
+            !signedin ||
+            anonymous ||
+            user?.uid !== PUBLISHER_UID
+          ) {
+            return alert('/_scroller is only available in your own signed-in notebook.')
+          }
+          if (!user || !initialized || !processed || !headerScrolled || renderingVisibleItems || !window['_server_confirmed']) {
+            return alert('/_scroller: wait until the notebook finishes loading and syncing.')
+          }
+          if (reloading || signingIn || signingOut || pageRecovering() || clearingFirestoreCache || firestore_shutdown_prompted) {
+            return alert('/_scroller: wait until sign-in, reload, or recovery finishes.')
+          }
+          // Reuse reloadOnRequest's clean-branch predicate plus owed hidden-store saves: refuse rather than
+          // offering a cancelable discard prompt or dropping a queued/in-flight store save.
+          const lost = item => unsaved(item) || hasLocalIntent(item)
+          if (items.some(lost) || reloadHolds.size > 0 || hiddenPersistence.owesAny()) {
+            return alert('/_scroller: save edits and wait for pending saves or pushes before switching scroller.')
+          }
+          // Protect an unrelated draft in the live MindBox across command-link and _create invocations
+          // (editorText alone can be replaced transiently by _create); keep synthetic Enter working.
+          const liveDraft = (textArea(-1)?.value ?? '').trim()
+          if (liveDraft && liveDraft !== '/_scroller') {
+            return alert('/_scroller: clear or save the MindBox draft before switching scroller.')
+          }
+          const stale = staleScrollerItems(items)
+          if (stale.length > 0) {
+            return alert(`/_scroller: update ${stale.join(', ')} and reload before trying Page mode.`)
+          }
+          const written = writeScrollerInvite(() => window.sessionStorage, {
+            now: Date.now(),
+            pathname: location.pathname,
+          })
+          if (!written.ok || !written.raw) {
+            return alert('/_scroller: could not write session storage for the trial invitation.')
+          }
+          const expectedRaw = written.raw
+          const cleanup = () => {
+            removeScrollerInviteIfMatch(() => window.sessionStorage, expectedRaw)
+          }
+          reloading_after_restore = true
+          try {
+            reloadPage(cleanup)
+          } catch {
+            return alert('/_scroller: reload could not start.')
+          }
+          return
+        }
         case '/_count': {
           text = `${editingItems.length} items are selected`
           break
@@ -8635,7 +8719,7 @@
         if (sc && !sc.closest('.column')?.classList.contains('hidden')) {
           const scTop = scrollTopOf(sc)
           const edTop = scTop + (textarea.getBoundingClientRect().top - sc.getBoundingClientRect().top)
-          if (scTop < document.body.scrollTop || edTop > document.body.scrollTop + visualViewport.height - 200) {
+          if (scTop < scroller.scrollTop || edTop > scroller.scrollTop + visualViewport.height - 200) {
             scrollTo(Math.max(scrollTopOf(headerdiv), scTop - visualViewport.height / 4))
           }
         }
@@ -9745,7 +9829,7 @@
 
       // NOTE: we do not focus back up on the editor unless we are already at the top
       //       (especially bad on iphone due to lack of keyboard focus benefit)
-      if (editingItems.length > 0 || document.body.scrollTop == 0) focusOnNearestEditingItem(index)
+      if (editingItems.length > 0 || scroller.scrollTop == 0) focusOnNearestEditingItem(index)
 
       // scroll up to item to bring it to ~upper-middle of page, snapping up to header
       // (most helpful for items that are much taller when editing)
@@ -9754,7 +9838,7 @@
           const div = document.querySelector('#super-container-' + item.id)
           if (!div) return // item deleted or hidden
           const itemTop = scrollTopOf(div)
-          if (itemTop < document.body.scrollTop)
+          if (itemTop < scroller.scrollTop)
             scrollTo(Math.max(scrollTopOf(headerdiv), itemTop - visualViewport.height / 4))
         })
       }
@@ -10143,7 +10227,7 @@
     textArea(-1)?.blur()
     forgetMindboxRestore()
     if (!isSelected(item)) {
-      if (headerScrolled && !popStateScrollPending) updateState({ scrollPosition: document.body.scrollTop })
+      if (headerScrolled && !popStateScrollPending) updateState({ scrollPosition: scroller.scrollTop })
       forceNewStateOnEditorChange = true // a new entry, like a tag's click
       finalizeStateOnEditorChange = true // kept by a reload and by a query typed afterwards
       tick().then(() => editor.setSelection(editorText.length, editorText.length))
@@ -10371,7 +10455,7 @@
       // waiting for dom update significantly improves consistency on ios, likely due to toggling of items below, e.g. due to editing mode change (which can also be revisited if there are other similar issues)
       update_dom().then(() => {
         if (lastScrollTime > dispatchTime) return // the same cancel for this second wait (review 1 of arrow_edges)
-        if (caretTop < document.body.scrollTop || caretTop > document.body.scrollTop + visualViewport.height - 200)
+        if (caretTop < scroller.scrollTop || caretTop > scroller.scrollTop + visualViewport.height - 200)
           scrollTo(Math.max(0, caretTop - visualViewport.height / 4))
       })
     })
@@ -10493,7 +10577,7 @@
     if (!headerdiv) return
     if (translucent) cutHeaderButtons() // (read before the paddings below are written; they keep the buttons' height)
     // adjust header button text based on scroll position if visible
-    const y = document.body.scrollTop - scrollTopOf(headerdiv)
+    const y = scroller.scrollTop - scrollTopOf(headerdiv)
     if (y < 24) {
       document.querySelectorAll('.header .button').forEach((button: HTMLElement) => {
         const top_padding = 15 + Math.max(Math.min(0, y), -8)
@@ -10538,7 +10622,7 @@
       historyUpdateTimer = setTimeout(() => {
         historyUpdatePending = false
         // console.debug("updating history.state.scrollPosition", document.body.scrollTop);
-        updateState({ scrollPosition: document.body.scrollTop }, armed) // dropped when the view changed under the timer
+        updateState({ scrollPosition: scroller.scrollTop }, armed) // dropped when the view changed under the timer
       }, 250)
     }
   }
@@ -10998,6 +11082,13 @@
     type TabLockSnapshot,
     type WakeHistoryEntry, type WakeUnsent,
   } from '../page_lifecycle'
+  import {
+    BODY_SCROLLER_STATE,
+    getScrollerTrialState,
+    removeScrollerInviteIfMatch,
+    staleScrollerItems,
+    writeScrollerInvite,
+  } from '../scroller_trial'
   import { insertZWSP, rawOffset, removeZWSP, zwspOffset } from '../zwsp'
   import { decideRemoteEditorUpdate } from '../editor_merge'
   import {
@@ -12799,7 +12890,7 @@
         }
       }
 
-      document.body.addEventListener('scroll', onScroll)
+      scrollEventTarget.addEventListener('scroll', onScroll)
       visualViewport.addEventListener('resize', onResize)
       if (translucent) cutHeaderButtons() // a page already at rest gets no scroll event
 
@@ -13953,7 +14044,7 @@
       if (toggle) {
         // if toggle is too far down, bring it to ~upper-middle of page, snapping to header
         const toggleTop = scrollTopOf(toggle)
-        if (toggleTop > document.body.scrollTop + visualViewport.height - 200) {
+        if (toggleTop > scroller.scrollTop + visualViewport.height - 200) {
           noteReaderScroll()
           scrollTo(Math.max(scrollTopOf(headerdiv), toggleTop - visualViewport.height / 4))
         }
@@ -13969,7 +14060,7 @@
       if (index == -1) {
         const target = document.querySelector(`.super-container.target`) as HTMLElement
         const y = target ? Math.max(scrollTopOf(headerdiv), scrollTopOf(target) - visualViewport.height / 4) : scrollTopOf(headerdiv)
-        if (Math.abs(y - document.body.scrollTop) > 2) noteReaderScroll()
+        if (Math.abs(y - scroller.scrollTop) > 2) noteReaderScroll()
         scrollTo(y)
         return
       }
@@ -14225,7 +14316,7 @@
         // if toggle is too far down, bring it to ~upper-middle of page, snapping to header
         // alternatively, we could toggle only if already visible, to avoid forcing a scroll too far down page
         const toggleTop = scrollTopOf(showToggle)
-        if (toggleTop < document.body.scrollTop + visualViewport.height) showToggle.dispatchEvent(new Event('click'))
+        if (toggleTop < scroller.scrollTop + visualViewport.height) showToggle.dispatchEvent(new Event('click'))
         // if (toggleTop > document.body.scrollTop + visualViewport.height - 200)
         //   scrollTo(Math.max(headerdiv.offsetTop, toggleTop - visualViewport.height / 4))
         // showToggle.dispatchEvent(new Event('click'))
@@ -15779,6 +15870,18 @@
   :global(body::-webkit-scrollbar) {
     display: none;
   }
+  /* retained-height Page scrolling trial (html[data-scroller='page'], set once in +page.js):
+     html keeps overflow: auto and existing 100% / 100vh heights while body takes visible overflow
+     on both axes so viewport scrolling runs on document.scrollingElement (html) alone */
+  :global(html[data-scroller='page']) {
+    overflow: auto;
+  }
+  :global(html[data-scroller='page'] body) {
+    overflow: visible;
+  }
+  :global(html[data-scroller='page']::-webkit-scrollbar) {
+    display: none;
+  }
   /* a browser that paints classic scrollbars (html.classic-scrollbars, probed in app.html: Linux,
      Windows, macOS with "always show") gets slim scrollbars of the app's own on every inner scroller
      (code blocks, item panels, the modal's pre): a thumb over the element's own background and no
@@ -15843,6 +15946,9 @@
     align-items: center;
     /* NOTE: if you add transparency, initial zero-height layout and unscrolled header will be visible */
     background: rgba(17, 17, 17, 1);
+  }
+  :global(html[data-scroller='page']) .loading {
+    position: fixed;
   }
   .loading.visible {
     display: flex;
@@ -15919,6 +16025,10 @@
   }
   .top-edge.scrolled.focused {
     background-color: var(--page-focused-background); /* matches .items.focused */
+  }
+  /* trial option: hide only the iOS .top-edge strip, leaving the installed /t/ .top-veil alone */
+  :global(html[data-scroller='page'][data-scroller-hide-edge='1']) .top-edge {
+    display: none;
   }
   /* subtle veil over the unclickable iOS status-bar strip on an active `t` icon: fixed above
      scrolled items, item menus/badges (z-index 1..3), and the header/console (z-index 10), below

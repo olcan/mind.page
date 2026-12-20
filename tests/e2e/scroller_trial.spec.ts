@@ -1,0 +1,1120 @@
+import { expect, test, type Page, type Route } from '@playwright/test'
+import { focusMindbox, mindbox } from './editor_helpers.js'
+import { SCROLLER_CHOOSER_ID, SCROLLER_INVITE_KEY } from '../../src/scroller_trial.js'
+import {
+  ADMIN,
+  ALICE,
+  firestore,
+  install,
+  interceptMindItems,
+  loadAnonymous,
+  secretFor,
+  signIn,
+  waitForApp,
+} from './helpers.js'
+
+test.describe.configure({ mode: 'serial' })
+
+const ADMIN_SECRET = secretFor(ADMIN, 'scroller-trial-secret')
+const IPHONE_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1'
+
+// Ignore only WebKit's synthetic Firestore WebChannel abort raised when page.reload() cancels an
+// in-flight cross-origin emulator Listen/Write stream (matches toolbar_look.spec.ts & tasks.spec.ts).
+function makeWebKitAbortFilter(browserName: string, isSettling: () => boolean) {
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+  return (err: Error) =>
+    browserName === 'webkit' &&
+    isSettling() &&
+    (err.message.startsWith(`/${emulatorHost}/google.firestore.v1.Firestore/`) ||
+      err.message.startsWith(`Fetch API cannot load http://${emulatorHost}/google.firestore.v1.Firestore/`)) &&
+    /\/(Listen|Write)\/channel\?.* due to access control checks\.$/.test(err.message)
+}
+
+type AccountSnapshot = {
+  uid: string
+  userDoc: Record<string, unknown> | null
+  itemIds: Set<string>
+  instanceIds: Set<string>
+}
+
+async function snapshotAccount(uid: string): Promise<AccountSnapshot> {
+  const db = firestore()
+  const [userDoc, itemsSnap, instSnap] = await Promise.all([
+    db.collection('users').doc(uid).get(),
+    db.collection('items').where('user', '==', uid).get(),
+    db.collection('instances').where('user', '==', uid).get(),
+  ])
+  return {
+    uid,
+    userDoc: userDoc.exists ? (userDoc.data() ?? null) : null,
+    itemIds: new Set(itemsSnap.docs.map(d => d.id)),
+    instanceIds: new Set(instSnap.docs.map(d => d.id)),
+  }
+}
+
+async function cleanupAccount(snapshot: AccountSnapshot): Promise<void> {
+  const db = firestore()
+  const [itemsSnap, instSnap] = await Promise.all([
+    db.collection('items').where('user', '==', snapshot.uid).get(),
+    db.collection('instances').where('user', '==', snapshot.uid).get(),
+  ])
+  const refs = [
+    ...itemsSnap.docs.filter(d => !snapshot.itemIds.has(d.id)).map(d => d.ref),
+    ...instSnap.docs.filter(d => !snapshot.instanceIds.has(d.id)).map(d => d.ref),
+  ]
+  for (let i = 0; i < refs.length; i += 400) {
+    const batch = db.batch()
+    for (const ref of refs.slice(i, i + 400)) batch.delete(ref)
+    await batch.commit()
+  }
+  if (snapshot.userDoc) {
+    await db.collection('users').doc(snapshot.uid).set(snapshot.userDoc)
+  }
+}
+
+async function prepareAdminPersonal(page: Page, url = '/') {
+  expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+  await page.goto(url)
+  await page.evaluate(secret => {
+    localStorage.setItem('mindpage_github_token', 'e2e-local')
+    localStorage.setItem('mindpage_secret', secret)
+    localStorage.setItem('mindpage_kdf', 'off')
+  }, ADMIN_SECRET)
+  await signIn(page, ADMIN, url)
+  await waitForApp(page)
+  await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+}
+
+async function waitAllSaved(page: Page) {
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const list = window.__items as unknown as {
+            text?: string
+            savedText?: string
+            saving?: boolean
+            saveTask?: unknown
+            unackedWrites?: unknown[]
+          }[]
+          return (
+            Array.isArray(list) &&
+            list.every(it => it.text === it.savedText && !it.saving && !it.saveTask && !it.unackedWrites?.length)
+          )
+        }),
+      { timeout: 30_000 },
+    )
+    .toBe(true)
+}
+
+async function runMindboxCommand(page: Page, cmd: string) {
+  if ((await page.evaluate(() => document.activeElement?.id)) !== 'textarea-mindbox') {
+    await focusMindbox(page)
+  }
+  await mindbox(page).fill(cmd)
+  await page.keyboard.press('Shift+Enter')
+}
+
+// the real command, asked again while it is refused: it refuses while a save is owed, and a load's
+// own store save can still be in flight for a moment (the full gate met that once). any refusal
+// is closed and the command typed again until the chooser shows, within one deadline
+async function launchScroller(page: Page) {
+  const chooser = page.locator(`#${SCROLLER_CHOOSER_ID}`)
+  const refusal = page.locator('.background.visible .modal').filter({ hasText: '/_scroller:' })
+  await expect(async () => {
+    await runMindboxCommand(page, '/_scroller')
+    await expect(chooser.or(refusal).first()).toBeVisible({ timeout: 15_000 })
+    if (await refusal.isVisible()) {
+      const said = (await refusal.innerText()).trim()
+      await page.keyboard.press('Escape')
+      await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+      throw new Error(`refused: ${said}`)
+    }
+  }).toPass({ timeout: 30_000 })
+  return chooser
+}
+
+async function revealAllItems(page: Page, targetLabel = '#tr_ref') {
+  for (let i = 0; i < 8; i++) {
+    const clicked = await page.evaluate(() => {
+      const btn = document.querySelector<HTMLElement>('.toggle.show')
+      if (!btn) return false
+      btn.click()
+      return true
+    })
+    if (!clicked) break
+    await page.waitForTimeout(50)
+  }
+  await expect.poll(() => page.evaluate(lbl => !!window._item(lbl, true)?.elem, targetLabel), { timeout: 15_000 }).toBe(true)
+}
+
+test('lifecycle: /_scroller refuses ineligible/dirty/pending/draft/owed-hidden/stale states, aborted reload leaves Body on next refresh, real command + real tap starts Page once, and next reload returns to Body', async ({
+  browser,
+  browserName,
+}) => {
+  const adminSnapshot = await snapshotAccount(ADMIN.uid)
+  let settling = false
+  const pageErrors: string[] = []
+  const isAbort = makeWebKitAbortFilter(browserName, () => settling)
+  const ctx = await browser.newContext()
+  const page = await ctx.newPage()
+  page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+
+  try {
+    // 1. Anonymous view refuses /_scroller with zero invitation written
+    await loadAnonymous(page)
+    const anonAlert = await page.evaluate(
+      () => window._create('/_scroller', { command: true, return_alerts: true }) as string,
+    )
+    expect(anonAlert).toContain('signed-in notebook')
+    expect(await page.evaluate(k => sessionStorage.getItem(k), SCROLLER_INVITE_KEY)).toBeNull()
+
+    // 2. Non-owner signed-in user (ALICE) refuses /_scroller with zero invitation written
+    const aliceSnapshot = await snapshotAccount(ALICE.uid)
+    const aliceCtx = await browser.newContext()
+    const alicePage = await aliceCtx.newPage()
+    try {
+      await alicePage.goto('/')
+      await alicePage.evaluate(secret => {
+        localStorage.setItem('mindpage_secret', secret)
+        localStorage.setItem('mindpage_kdf', 'off')
+      }, secretFor(ALICE, 'alice-scroller-secret'))
+      await signIn(alicePage, ALICE, '/')
+      await waitForApp(alicePage)
+      await expect.poll(() => alicePage.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+      const aliceAlert = await alicePage.evaluate(
+        () => window._create('/_scroller', { command: true, return_alerts: true }) as string,
+      )
+      expect(aliceAlert).toContain('signed-in notebook')
+      expect(await alicePage.evaluate(k => sessionStorage.getItem(k), SCROLLER_INVITE_KEY)).toBeNull()
+    } finally {
+      await aliceCtx.close()
+      await cleanupAccount(aliceSnapshot)
+    }
+
+    // 3. Owner signed-in personal notebook
+    await prepareAdminPersonal(page, '/')
+    await expect.poll(() => page.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+    await page.evaluate(() => {
+      window._create('#sc_note\nhello trial note')
+      window._create('#sc_link\n<!--inert-->\n- try `/_scroller` for scdraft\n<!--/inert-->')
+    })
+    await waitAllSaved(page)
+
+    // 3a. Refused while dirty (unsaved text)
+    const dirtyAlert = await page.evaluate(() => {
+      const it = window.__items.find(i => i.labelText === '#sc_note') as unknown as { text: string; savedText: string }
+      const orig = it.text
+      it.text = orig + ' unsaved'
+      try {
+        return window._create('/_scroller', { command: true, return_alerts: true }) as string
+      } finally {
+        it.text = orig
+      }
+    })
+    expect(dirtyAlert).toContain('save edits')
+    expect(await page.evaluate(k => sessionStorage.getItem(k), SCROLLER_INVITE_KEY)).toBeNull()
+
+    // 3b. Refused while save is pending (hasLocalIntent)
+    const pendingAlert = await page.evaluate(() => {
+      const it = window.__items.find(i => i.labelText === '#sc_note') as unknown as { saving?: boolean }
+      it.saving = true
+      try {
+        return window._create('/_scroller', { command: true, return_alerts: true }) as string
+      } finally {
+        it.saving = false
+      }
+    })
+    expect(pendingAlert).toContain('pending saves')
+    expect(await page.evaluate(k => sessionStorage.getItem(k), SCROLLER_INVITE_KEY)).toBeNull()
+
+    // 3c. Refused while a push holds reload
+    const holdAlert = await page.evaluate(() => {
+      const release = (window as unknown as { _hold_reload: (id: string, name: string) => () => void })._hold_reload(
+        'push-1',
+        'push-1',
+      )
+      try {
+        return window._create('/_scroller', { command: true, return_alerts: true }) as string
+      } finally {
+        release()
+      }
+    })
+    expect(holdAlert).toContain('pending saves or pushes')
+    expect(await page.evaluate(k => sessionStorage.getItem(k), SCROLLER_INVITE_KEY)).toBeNull()
+
+    // 3d. Refused when an installed scroller-aware item is outdated (lacks window._scroller?.())
+    await page.evaluate(() => void window._create('#todoer\n```js\nfunction old() { return document.body.scrollTop }\n```'))
+    await waitAllSaved(page)
+    const staleAlert = await page.evaluate(
+      () => window._create('/_scroller', { command: true, return_alerts: true }) as string,
+    )
+    expect(staleAlert).toContain('#todoer')
+    expect(await page.evaluate(k => sessionStorage.getItem(k), SCROLLER_INVITE_KEY)).toBeNull()
+    await page.evaluate(() => window._item('#todoer', true)?.delete(false))
+    await waitAllSaved(page)
+
+    // 3e. Unrelated MindBox draft is kept across BOTH an inline command-link attempt and a _create attempt
+    const beforeDraftInit = await page.evaluate(() => window._init_time)
+    await focusMindbox(page)
+    await mindbox(page).fill('scdraft')
+    const scLink = page
+      .locator('.column:not(.hidden) .super-container:not(.hidden) .vault-result code.command-link[data-command-link="/_scroller"]')
+      .first()
+    await expect(scLink).toBeVisible({ timeout: 15_000 })
+    expect(await mindbox(page).inputValue(), 'premise: MindBox holds unrelated draft').toBe('scdraft')
+
+    await scLink.click()
+    const modal = page.locator('.background.visible .modal')
+    await expect(modal).toBeVisible({ timeout: 5_000 })
+    await expect(modal).toContainText('Run this command?')
+    await modal.locator('.button.confirm').click()
+    await expect(modal).toContainText('MindBox draft', { timeout: 5_000 })
+    await page.keyboard.press('Escape')
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+    expect(await mindbox(page).inputValue(), 'command-link refusal keeps MindBox draft').toBe('scdraft')
+    expect(await page.evaluate(k => sessionStorage.getItem(k), SCROLLER_INVITE_KEY), 'command-link refusal wrote no key').toBeNull()
+    expect(await page.evaluate(() => window._init_time), 'command-link refusal did not navigate').toBe(beforeDraftInit)
+
+    const draftCreateAlert = await page.evaluate(
+      () => window._create('/_scroller', { command: true, return_alerts: true }) as string,
+    )
+    expect(draftCreateAlert).toContain('MindBox draft')
+    expect(await mindbox(page).inputValue(), '_create refusal keeps MindBox draft').toBe('scdraft')
+    expect(await page.evaluate(k => sessionStorage.getItem(k), SCROLLER_INVITE_KEY), '_create refusal wrote no key').toBeNull()
+    expect(await page.evaluate(() => window._init_time), '_create refusal did not navigate').toBe(beforeDraftInit)
+
+    await mindbox(page).fill('')
+    expect(await mindbox(page).inputValue()).toBe('')
+
+    // 3f. Pending first hidden-store confirmation (hiddenPersistence.owesAny()) refuses /_scroller with
+    //     zero item writes issued, no key and no navigation; releasing settles __hiddenSettled(name)
+    const scNoteId = await page.evaluate(() => window._item('#sc_note', true)!.saved_id)
+    expect(scNoteId, '#sc_note has a saved_id').toBeTruthy()
+    const storeName = `global_store_${scNoteId}`
+    const beforeHiddenInit = await page.evaluate(() => window._init_time)
+    const listenPattern = /Firestore\/Listen\/channel/
+    const writePattern = /Firestore\/Write\/channel/
+    let itemWritePostsDuringHold = 0
+    const onWriteReq = (req: { url: () => string; method: () => string; postData: () => string | null }) => {
+      if (req.method() !== 'POST' || !writePattern.test(req.url())) return
+      let body = req.postData() ?? ''
+      try {
+        body = decodeURIComponent(body)
+      } catch {}
+      if (body.includes('/documents/items/')) itemWritePostsDuringHold++
+    }
+    let markConfirmHeld!: () => void
+    const confirmHeld = new Promise<void>(r => (markConfirmHeld = r))
+    let releaseConfirm!: () => void
+    const confirmGate = new Promise<void>(r => (releaseConfirm = r))
+    let heldConfirmOnce = false
+    const holdConfirm = async (route: Route) => {
+      const req = route.request()
+      if (!heldConfirmOnce && req.method() === 'POST') {
+        let body = req.postData() ?? ''
+        try {
+          body = decodeURIComponent(body)
+        } catch {}
+        if (body.includes('addTarget') && body.includes('hidden')) {
+          heldConfirmOnce = true
+          markConfirmHeld()
+          await confirmGate
+        }
+      }
+      await route.continue().catch(() => {})
+    }
+    page.on('request', onWriteReq)
+    await page.route(listenPattern, holdConfirm)
+    try {
+      await page.evaluate(() => {
+        const note = window._item('#sc_note', true)!
+        ;(note.global_store as Record<string, unknown>)._todoer = { snoozed: Date.now() + 3_600_000 }
+      })
+      await confirmHeld
+      expect(itemWritePostsDuringHold, 'no item write issued while first store confirmation is held').toBe(0)
+      await waitAllSaved(page)
+      expect(await page.evaluate(n => window.__hiddenSettled(n), storeName), 'hidden store not yet settled').toBe(false)
+
+      const owedAlert = await page.evaluate(
+        () => window._create('/_scroller', { command: true, return_alerts: true }) as string,
+      )
+      expect(owedAlert).toContain('pending saves')
+      expect(await page.evaluate(k => sessionStorage.getItem(k), SCROLLER_INVITE_KEY), 'held confirmation wrote no key').toBeNull()
+      expect(await page.evaluate(() => window._init_time), 'held confirmation did not navigate').toBe(beforeHiddenInit)
+    } finally {
+      releaseConfirm()
+      page.off('request', onWriteReq)
+      await page.unroute(listenPattern, holdConfirm).catch(() => {})
+    }
+    await expect
+      .poll(() => page.evaluate(n => window.__hiddenSettled(n), storeName), {
+        timeout: 30_000,
+        message: 'first hidden store settled after confirmation released',
+      })
+      .toBe(true)
+
+    // 4. Real /_scroller command -> chooser outside #sapper -> untrusted click ignored -> cancel yields Body
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    settling = true
+    const chooser = await launchScroller(page)
+    const chooserFacts = await page.evaluate(
+      ([id, key]) => {
+        const el = document.getElementById(id)
+        const sapper = document.getElementById('sapper')
+        const edge = el?.querySelector<HTMLInputElement>('[data-scroller-opt="hide-top-edge"]')
+        const backdrop = el?.querySelector<HTMLInputElement>('[data-scroller-opt="hide-modal-backdrop"]')
+        const card = el?.firstElementChild as HTMLElement | null
+        const pageBtn = el?.querySelector<HTMLButtonElement>('[data-scroller-choice="page"]')
+        // Synthetic click must NOT activate Page
+        pageBtn?.click()
+        return {
+          outsideSapper: !!el && !!sapper && !sapper.contains(el),
+          inviteAlreadyRemoved: sessionStorage.getItem(key) === null,
+          edgeChecked: edge?.checked ?? null,
+          backdropChecked: backdrop?.checked ?? null,
+          cardMaxHeight: card?.style.maxHeight ?? null,
+          cardOverflow: card?.style.overflow ?? null,
+          stillPresentAfterUntrustedClick: !!document.getElementById(id),
+        }
+      },
+      [SCROLLER_CHOOSER_ID, SCROLLER_INVITE_KEY] as const,
+    )
+    expect(chooserFacts).toEqual({
+      outsideSapper: true,
+      inviteAlreadyRemoved: true,
+      edgeChecked: false,
+      backdropChecked: false,
+      cardMaxHeight: '100%',
+      cardOverflow: 'auto',
+      stillPresentAfterUntrustedClick: true,
+    })
+    await chooser.locator('[data-scroller-choice="body"]').click()
+    await waitForApp(page)
+    settling = false
+    await expect(chooser).toHaveCount(0)
+    expect(await page.evaluate(() => [window._scroller_mode, document.documentElement.dataset.scroller ?? null])).toEqual([
+      'body',
+      null,
+    ])
+
+    // 5. Real /_scroller command -> real user click on "Try Page once" -> Page mode -> plain reload -> Body
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    const consoleLines: string[] = []
+    const onConsole = (msg: { text: () => string }) => void consoleLines.push(msg.text())
+    page.on('console', onConsole)
+    settling = true
+    await launchScroller(page)
+    await chooser.locator('[data-scroller-choice="page"]').click()
+    await waitForApp(page)
+    settling = false
+    page.off('console', onConsole)
+    await expect(chooser).toHaveCount(0)
+    expect(
+      await page.evaluate(
+        key => ({
+          mode: window._scroller_mode,
+          attr: document.documentElement.dataset.scroller ?? null,
+          scrollerIsRoot: window._scroller?.() === document.scrollingElement,
+          scrollerIsNotBody: window._scroller?.() !== document.body,
+          inviteKey: sessionStorage.getItem(key),
+        }),
+        SCROLLER_INVITE_KEY,
+      ),
+    ).toEqual({
+      mode: 'page',
+      attr: 'page',
+      scrollerIsRoot: true,
+      scrollerIsNotBody: true,
+      inviteKey: null,
+    })
+    expect(consoleLines.some(line => line.includes('scroller mode: page'))).toBe(true)
+
+    // Plain reload without any test script setting anything -> back to Body automatically, silent in console
+    const bodyConsoleLines: string[] = []
+    const onBodyConsole = (msg: { text: () => string }) => void bodyConsoleLines.push(msg.text())
+    page.on('console', onBodyConsole)
+    settling = true
+    await page.reload()
+    await waitForApp(page)
+    settling = false
+    page.off('console', onBodyConsole)
+    await expect(chooser).toHaveCount(0)
+    expect(
+      await page.evaluate(() => ({
+        mode: window._scroller_mode,
+        attr: document.documentElement.dataset.scroller ?? null,
+        scrollerIsBody: window._scroller?.() === document.body,
+      })),
+    ).toEqual({
+      mode: 'body',
+      attr: null,
+      scrollerIsBody: true,
+    })
+    expect(bodyConsoleLines.some(line => line.includes('scroller mode:'))).toBe(false)
+
+    // 6. Aborted reload (controlled clock + intercepted navigation, lifecycle.spec.ts style):
+    //    overlay clears at 20 s, matching invitation is removed, and the next unrelated refresh stays Body
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    const beforeInit = await page.evaluate(() => window._init_time)
+    await page.clock.install()
+    const target = page.url().split('#')[0]
+    const match = (u: URL) => u.href.split('#')[0] === target
+    let hit!: () => void
+    const held = new Promise<void>(r => (hit = r))
+    let releaseNav!: () => void
+    const navDecision = new Promise<void>(r => (releaseNav = r))
+    let intercepted = false
+    const handler = async (route: Route) => {
+      if (!route.request().isNavigationRequest() || intercepted) {
+        await route.continue()
+        return
+      }
+      intercepted = true
+      hit()
+      await navDecision
+      await route.abort('aborted').catch(() => {})
+      await page.unroute(match, handler).catch(() => {})
+    }
+    await page.route(match, handler)
+    const trigger = page
+      .evaluate(() => void setTimeout(() => void window._create('/_scroller', { command: true })))
+      .catch(() => {})
+    await page.clock.fastForward(10)
+    await held
+    releaseNav()
+    await trigger
+    await expect.poll(() => page.evaluate(() => window._init_time), { timeout: 10_000 }).toBe(beforeInit)
+    expect(
+      await page.evaluate(() => document.querySelector('#sapper > .loading')?.classList.contains('visible')),
+      'translucent overlay stands right after aborted reload',
+    ).toBe(true)
+    const rawWhileHeld = await page.evaluate(k => sessionStorage.getItem(k), SCROLLER_INVITE_KEY)
+    expect(rawWhileHeld, 'versioned invitation was written before reload').toBeTruthy()
+    expect(JSON.parse(rawWhileHeld!)).toMatchObject({ v: 1, scope: '/' })
+
+    await page.clock.fastForward(21_000)
+    expect(
+      await page.evaluate(() => document.querySelector('#sapper > .loading')?.classList.contains('visible')),
+      'overlay cleared after 20 s fail-safe',
+    ).toBe(false)
+    expect(
+      await page.evaluate(k => sessionStorage.getItem(k), SCROLLER_INVITE_KEY),
+      'matching invitation removed by 20 s fail-safe',
+    ).toBeNull()
+
+    // Unrelated refresh after aborted reload: NO chooser, stays Body
+    settling = true
+    await page.reload()
+    await waitForApp(page)
+    settling = false
+    await expect(page.locator(`#${SCROLLER_CHOOSER_ID}`)).toHaveCount(0)
+    expect(await page.evaluate(() => [window._scroller_mode, document.documentElement.dataset.scroller ?? null])).toEqual([
+      'body',
+      null,
+    ])
+    expect(pageErrors, 'no unexpected pageerrors').toEqual([])
+  } finally {
+    await ctx.close()
+    await cleanupAccount(adminSnapshot)
+  }
+})
+
+test('tasks fixture (Body -> Page -> Body): physical scroll owner, 250 ms save, no false reader input, Up/Down/Back/Forward at zoom 0.85, real todoer growth & shrink without hold or body write, loader, modal backdrop option, and Body hold on return', async ({
+  browser,
+  browserName,
+}) => {
+  const adminSnapshot = await snapshotAccount(ADMIN.uid)
+  let settling = false
+  const pageErrors: string[] = []
+  const isAbort = makeWebKitAbortFilter(browserName, () => settling)
+  const ctx = await browser.newContext()
+  const page = await ctx.newPage()
+  page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+
+  try {
+    await prepareAdminPersonal(page, '/')
+    expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+    await waitAllSaved(page)
+    settling = true
+    await page.reload()
+    await waitForApp(page)
+    settling = false
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    await expect.poll(() => page.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+
+    await page.evaluate(() => (window._item('#todoer') as unknown as { eval: (s: string) => void }).eval('create_pinned_item()'))
+    await expect.poll(() => page.locator('.todoer-widget').count(), { timeout: 30_000 }).toBeGreaterThanOrEqual(1)
+    await waitAllSaved(page)
+
+    // Create standing todos, a toggleable extra note, and enough tall notes below #_pin so #tr_ref
+    // sits comfortably visible while #_pin's .todoer-widget is wholly above the viewport
+    const filler = Array.from({ length: 16 }, (_, i) => {
+      const idx = 16 - i
+      const lines = Array.from({ length: 6 }, (_, l) => `Line ${l + 1} of filler note ${idx} for scrolling.`).join('\n')
+      return `#tr_fill_${idx}\n${lines}`
+    })
+    const notes = [
+      ...filler.slice(0, 8),
+      '#tr_ref\nReference line below todo list for anchoring stability check.\nSecond line of reference note.\nThird line of reference note.',
+      ...filler.slice(8),
+      '#tr_d\n#todo fourth standing todo item',
+      '#tr_c\n#todo third standing todo item',
+      '#tr_b\n#todo second standing todo item',
+      '#tr_a\n#todo first standing todo item',
+      '#tr_extra\n#note extra toggleable item',
+    ]
+    await page.evaluate(async texts => {
+      for (const t of texts) {
+        window._create(t)
+        await new Promise(r => setTimeout(r, 5))
+      }
+    }, notes)
+    await waitAllSaved(page)
+
+    // Ensure all items are visible (click "Show more" if needed so #tr_ref is mounted)
+    await revealAllItems(page)
+    await expect(page.locator('.todoer-widget').first().locator('.list > .list-item-container')).toHaveCount(4, {
+      timeout: 30_000,
+    })
+
+    // ---- Phase 1: Body baseline ---------------------------------------------------------------
+    const bodyBase = await page.evaluate(() => {
+      const header = document.querySelector<HTMLElement>('.header')!
+      const loading = document.querySelector<HTMLElement>('#sapper > .loading')!
+      window._scroll_to(header.offsetTop + 350)
+      return {
+        mode: window._scroller_mode,
+        isBody: window._scroller?.() === document.body,
+        bodyTop: document.body.scrollTop,
+        winY: window.scrollY,
+        loadingPos: getComputedStyle(loading).position,
+      }
+    })
+    expect(bodyBase.mode).toBe('body')
+    expect(bodyBase.isBody).toBe(true)
+    expect(bodyBase.bodyTop).toBeGreaterThan(300)
+    expect(bodyBase.winY).toBe(0)
+    expect(bodyBase.loadingPos).toBe('absolute')
+
+    // ---- Phase 2: Enter Page mode via real /_scroller + backdrop option + real tap ------------
+    settling = true
+    const chooser = await launchScroller(page)
+    await chooser.locator('[data-scroller-opt="hide-modal-backdrop"]').check()
+    await chooser.locator('[data-scroller-choice="page"]').click()
+    await waitForApp(page)
+    settling = false
+    await expect(chooser).toHaveCount(0)
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    await expect(page.locator('.todoer-widget').first().locator('.list > .list-item-container')).toHaveCount(4, {
+      timeout: 30_000,
+    })
+    // Reveal all items in this fresh document too
+    await revealAllItems(page)
+
+    // 2a. Physical scroll owner verified independently of window._scroller() + retained heights + fixed loader
+    const pageOwner = await page.evaluate(() => {
+      const header = document.querySelector<HTMLElement>('.header')!
+      const targetY = header.offsetTop + 450
+      window._scroll_to(targetY)
+      const loading = document.querySelector<HTMLElement>('#sapper > .loading')!
+      const htmlStyle = getComputedStyle(document.documentElement)
+      const bodyStyle = getComputedStyle(document.body)
+      return {
+        mode: window._scroller_mode,
+        attr: document.documentElement.dataset.scroller ?? null,
+        edgeAttr: document.documentElement.dataset.scrollerHideEdge ?? null,
+        backdropAttr: document.documentElement.dataset.scrollerHideBackdrop ?? null,
+        winY: window.scrollY,
+        rootTop: document.scrollingElement?.scrollTop ?? -1,
+        bodyTop: document.body.scrollTop,
+        targetY,
+        htmlOverflowY: htmlStyle.overflowY,
+        bodyOverflowX: bodyStyle.overflowX,
+        bodyOverflowY: bodyStyle.overflowY,
+        bodyOffsetHeight: document.body.offsetHeight,
+        innerHeight: window.innerHeight,
+        loadingPos: getComputedStyle(loading).position,
+        loadingTop: loading.getBoundingClientRect().top,
+      }
+    })
+    expect(pageOwner.mode).toBe('page')
+    expect(pageOwner.attr).toBe('page')
+    expect(pageOwner.edgeAttr).toBeNull()
+    expect(pageOwner.backdropAttr).toBe('1')
+    expect(Math.abs(pageOwner.winY - pageOwner.targetY)).toBeLessThanOrEqual(2)
+    expect(Math.abs(pageOwner.rootTop - pageOwner.winY)).toBeLessThanOrEqual(1)
+    expect(pageOwner.bodyTop, 'body.scrollTop stays 0 in Page mode').toBe(0)
+    expect(pageOwner.htmlOverflowY).toBe('auto')
+    expect([pageOwner.bodyOverflowX, pageOwner.bodyOverflowY]).toEqual(['visible', 'visible'])
+    expect(pageOwner.bodyOffsetHeight, 'retained-height body equals innerHeight').toBe(pageOwner.innerHeight)
+    expect(pageOwner.loadingPos, 'loader fixed to viewport in Page mode').toBe('fixed')
+    expect(pageOwner.loadingTop).toBe(0)
+
+    // 2b. Saved position after the 250 ms write
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() =>
+            typeof history.state?.scrollPosition === 'number'
+              ? Math.abs(history.state.scrollPosition - window.scrollY)
+              : 9999,
+          ),
+        { timeout: 5_000, message: '250 ms history write matches window.scrollY' },
+      )
+      .toBeLessThanOrEqual(2)
+
+    // 2c. Dialog with hideModalBackdrop option on: closed display:none (editor .backdrop intact),
+    //     open display:flex + focus + blocks clicks underneath + cancel returns display:none + reopen works
+    const closedModal = await page.evaluate(() => {
+      const bg = document.querySelector<HTMLElement>('.background')!
+      const edBackdrop = document.querySelector<HTMLElement>('.editor .backdrop')!
+      return {
+        bgDisplay: getComputedStyle(bg).display,
+        edBackdropDisplay: getComputedStyle(edBackdrop).display,
+      }
+    })
+    expect(closedModal.bgDisplay).toBe('none')
+    expect(closedModal.edBackdropDisplay).not.toBe('none')
+
+    const promptPromise = page.evaluate(() =>
+      (window as unknown as { _modal_prompt: (msg: string) => Promise<unknown> })._modal_prompt('Trial prompt'),
+    )
+    const modalInput = page.locator('#modal-input')
+    await expect(modalInput).toBeVisible({ timeout: 10_000 })
+    await expect
+      .poll(() => page.evaluate(() => document.activeElement?.id ?? null), { timeout: 5_000 })
+      .toBe('modal-input')
+    const openModalFacts = await page.evaluate(() => {
+      const bg = document.querySelector<HTMLElement>('.background')!
+      const hit = document.elementFromPoint(12, 12)
+      return {
+        display: getComputedStyle(bg).display,
+        visibility: getComputedStyle(bg).visibility,
+        blocksUnderneath: hit === bg || bg.contains(hit),
+      }
+    })
+    expect(openModalFacts).toEqual({ display: 'flex', visibility: 'visible', blocksUnderneath: true })
+    await page.locator('.modal .button.cancel').click()
+    await promptPromise
+    await expect
+      .poll(() => page.evaluate(() => getComputedStyle(document.querySelector<HTMLElement>('.background')!).display), {
+        timeout: 5_000,
+      })
+      .toBe('none')
+
+    // Reopen dialog after cancel
+    const confirmPromise = page.evaluate(() =>
+      (window as unknown as { _modal_confirm: (msg: string) => Promise<unknown> })._modal_confirm('Reopened dialog'),
+    )
+    await expect(page.locator('.modal')).toContainText('Reopened dialog')
+    expect(await page.evaluate(() => getComputedStyle(document.querySelector<HTMLElement>('.background')!).display)).toBe(
+      'flex',
+    )
+    await page.locator('.modal .button.confirm').click()
+    expect(await confirmPromise).toBe(true)
+    await expect
+      .poll(() => page.evaluate(() => getComputedStyle(document.querySelector<HTMLElement>('.background')!).display), {
+        timeout: 5_000,
+      })
+      .toBe('none')
+
+    // 2d. Real todo list grown and shrunk above visible line #tr_ref at rest:
+    //     immediate membership + height change, NO hold, NO body write, NO false reader input,
+    //     stable line through deferred frames, and 250 ms history write tracks the adjustment
+    const refPos = await page.evaluate(() => {
+      const refItem = window._item('#tr_ref', true)
+      const refEl = refItem?.elem
+      const widget = document.querySelector<HTMLElement>('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget')
+      if (!refEl || !widget) return null
+      // Scroll so #tr_ref is near 260 px from viewport top and widget is wholly above viewport
+      const targetY = Math.max(0, refEl.offsetTop - 260)
+      window._scroll_to(targetY)
+      return {
+        widgetBottom: widget.getBoundingClientRect().bottom,
+        refTop: refEl.getBoundingClientRect().top,
+        winY: window.scrollY,
+      }
+    })
+    expect(refPos, 'reference item and todoer widget positioned').toBeTruthy()
+    expect(refPos!.widgetBottom, 'todoer widget wholly above viewport').toBeLessThan(-20)
+    expect(refPos!.refTop, '#tr_ref visible inside viewport').toBeGreaterThan(80)
+
+    await page.waitForTimeout(600) // ensure lastReaderScrollTime is stale (> 250 ms) and history settled
+
+    const snap = () =>
+      page.evaluate(async () => {
+        for (let i = 0; i < 5; i++) await new Promise(r => requestAnimationFrame(r))
+        const refEl = window._item('#tr_ref', true)!.elem!
+        const widget = document.querySelector<HTMLElement>('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget')!
+        return {
+          rows: widget.querySelectorAll('.list > .list-item-container').length,
+          widgetH: widget.getBoundingClientRect().height,
+          held: widget.hasAttribute('data-height-held'),
+          hasReaderWatch: !!(window as unknown as { _todoer_reader?: unknown })._todoer_reader,
+          refTop: refEl.getBoundingClientRect().top,
+          refOffsetTop: refEl.offsetTop,
+          winY: window.scrollY,
+          bodyTop: document.body.scrollTop,
+          readerSeq: window._reader_scroll_seq,
+          readerTime: window._last_reader_scroll_time,
+          savedScroll: history.state?.scrollPosition ?? null,
+        }
+      })
+
+    const beforeGrow = await snap()
+    expect(beforeGrow.rows).toBe(4)
+    expect(beforeGrow.held).toBe(false)
+    expect(beforeGrow.hasReaderWatch, 'no Body _todoer_reader watch installed in Page mode').toBe(false)
+    expect(beforeGrow.bodyTop).toBe(0)
+    expect(typeof beforeGrow.readerSeq, '_reader_scroll_seq getter returns a number').toBe('number')
+    expect(typeof beforeGrow.readerTime, '_last_reader_scroll_time getter returns a number').toBe('number')
+    expect(Number.isFinite(beforeGrow.readerSeq)).toBe(true)
+    expect(Number.isFinite(beforeGrow.readerTime)).toBe(true)
+
+    // Grow real todo list by 1 row above #tr_ref
+    await page.evaluate(() => void window._item('#tr_extra', true)?.write('#tr_extra\n#todo extra toggleable item', ''))
+    await expect(page.locator('.todoer-widget').first().locator('.list > .list-item-container')).toHaveCount(5, {
+      timeout: 15_000,
+    })
+    const growImmediate = await snap()
+    await page.waitForTimeout(350) // allow deferred frames & 250 ms history write
+    const growSettled = await snap()
+
+    const growDelta = growSettled.widgetH - beforeGrow.widgetH
+    const growShift = growSettled.refOffsetTop - beforeGrow.refOffsetTop
+    console.log(
+      `[scroller_trial ${browserName}] grow: dH=${growDelta.toFixed(1)} dOff=${growShift.toFixed(1)} refTop=${beforeGrow.refTop.toFixed(1)}->${growImmediate.refTop.toFixed(1)}->${growSettled.refTop.toFixed(1)} winY=${beforeGrow.winY.toFixed(1)}->${growImmediate.winY.toFixed(1)}->${growSettled.winY.toFixed(1)}`,
+    )
+    expect(growDelta, 'widget grew immediately without hold').toBeGreaterThan(15)
+    expect(growShift, 'layout above #tr_ref grew by at least widget growth').toBeGreaterThanOrEqual(growDelta - 1)
+    expect(growImmediate.widgetH).toBe(growSettled.widgetH)
+    expect([growImmediate.held, growSettled.held]).toEqual([false, false])
+    expect([growImmediate.hasReaderWatch, growSettled.hasReaderWatch]).toEqual([false, false])
+    expect([growImmediate.bodyTop, growSettled.bodyTop]).toEqual([0, 0])
+    expect(Math.abs(growSettled.refTop - beforeGrow.refTop), `${browserName}: #tr_ref stayed steady on grow`).toBeLessThanOrEqual(1.5)
+    expect(Math.abs(growSettled.winY - beforeGrow.winY - growShift), `${browserName}: window.scrollY absorbed layout shift on grow`).toBeLessThanOrEqual(2)
+    expect(growSettled.readerSeq, 'no false readerScrollSeq increment on native grow adjustment').toBe(beforeGrow.readerSeq)
+    expect(growSettled.readerTime, 'no false lastReaderScrollTime bump on native grow adjustment').toBe(beforeGrow.readerTime)
+    expect(Math.abs((growSettled.savedScroll ?? -9999) - growSettled.winY), '250 ms history write recorded anchored scrollY').toBeLessThanOrEqual(2)
+
+    // Shrink real todo list back by 1 row above #tr_ref
+    await page.evaluate(() => void window._item('#tr_extra', true)?.write('#tr_extra\n#note extra toggleable item', ''))
+    await expect(page.locator('.todoer-widget').first().locator('.list > .list-item-container')).toHaveCount(4, {
+      timeout: 15_000,
+    })
+    const shrinkImmediate = await snap()
+    await page.waitForTimeout(350)
+    const shrinkSettled = await snap()
+
+    const shrinkShift = growSettled.refOffsetTop - shrinkSettled.refOffsetTop
+    console.log(
+      `[scroller_trial ${browserName}] shrink: dH=${(shrinkSettled.widgetH - growSettled.widgetH).toFixed(1)} dOff=${(-shrinkShift).toFixed(1)} refTop=${growSettled.refTop.toFixed(1)}->${shrinkImmediate.refTop.toFixed(1)}->${shrinkSettled.refTop.toFixed(1)} winY=${growSettled.winY.toFixed(1)}->${shrinkImmediate.winY.toFixed(1)}->${shrinkSettled.winY.toFixed(1)}`,
+    )
+    expect(Math.abs(shrinkSettled.widgetH - beforeGrow.widgetH), 'widget shrunk immediately without hold').toBeLessThanOrEqual(1)
+    expect(shrinkShift, 'layout above #tr_ref shrunk by at least widget shrink').toBeGreaterThanOrEqual(growDelta - 1)
+    expect(shrinkImmediate.widgetH).toBe(shrinkSettled.widgetH)
+    expect([shrinkImmediate.held, shrinkSettled.held]).toEqual([false, false])
+    expect([shrinkImmediate.hasReaderWatch, shrinkSettled.hasReaderWatch]).toEqual([false, false])
+    expect([shrinkImmediate.bodyTop, shrinkSettled.bodyTop]).toEqual([0, 0])
+    expect(Math.abs(shrinkSettled.refTop - growSettled.refTop), `${browserName}: #tr_ref stayed steady on shrink`).toBeLessThanOrEqual(1.5)
+    expect(Math.abs(growSettled.winY - shrinkSettled.winY - shrinkShift), `${browserName}: window.scrollY absorbed layout shift on shrink`).toBeLessThanOrEqual(2)
+    expect(shrinkSettled.readerSeq, 'no false readerScrollSeq increment on native shrink adjustment').toBe(beforeGrow.readerSeq)
+    expect(shrinkSettled.readerTime, 'no false lastReaderScrollTime bump on native shrink adjustment').toBe(beforeGrow.readerTime)
+
+    await waitAllSaved(page)
+
+    // 2e. Up and Down, Back and Forward at zoom 0.85
+    await page.evaluate(() => void window._create('/_zoom 0.85', { command: true }))
+    await expect(page.locator('.items.zoomed')).toHaveCount(1, { timeout: 10_000 })
+    const zoomScrolledY = await page.evaluate(() => {
+      const header = document.querySelector<HTMLElement>('.header')!
+      const headerTop = header.offsetTop * 0.85
+      const y = Math.round(headerTop + 420)
+      window._scroll_to(y)
+      return { headerTop, y }
+    })
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() =>
+            typeof history.state?.scrollPosition === 'number'
+              ? Math.abs(history.state.scrollPosition - window.scrollY)
+              : 9999,
+          ),
+        { timeout: 5_000, message: '250 ms history write landed at zoom 0.85' },
+      )
+      .toBeLessThanOrEqual(2)
+    const beforeUp = await page.evaluate(() => ({
+      winY: window.scrollY,
+      bodyTop: document.body.scrollTop,
+      saved: history.state?.scrollPosition ?? null,
+      readerSeq: window._reader_scroll_seq,
+      readerTime: window._last_reader_scroll_time,
+    }))
+    expect(beforeUp.bodyTop).toBe(0)
+    expect(Math.abs((beforeUp.saved ?? 0) - beforeUp.winY)).toBeLessThanOrEqual(2)
+    expect(typeof beforeUp.readerSeq, 'numeric _reader_scroll_seq before Up').toBe('number')
+    expect(typeof beforeUp.readerTime, 'numeric _last_reader_scroll_time before Up').toBe('number')
+    await page.waitForTimeout(10) // guarantee Date.now() strictly advances on Up
+
+    await page.keyboard.press('Control+Alt+ArrowUp')
+    await expect
+      .poll(() => page.evaluate(ht => Math.abs(window.scrollY - ht), zoomScrolledY.headerTop), { timeout: 5_000 })
+      .toBeLessThanOrEqual(3)
+    const afterUp = await page.evaluate(() => ({
+      bodyTop: document.body.scrollTop,
+      scrolledToTop: !!history.state?.scrolledToTop,
+      readerSeq: window._reader_scroll_seq,
+      readerTime: window._last_reader_scroll_time,
+    }))
+    expect([afterUp.bodyTop, afterUp.scrolledToTop]).toEqual([0, true])
+    expect(typeof afterUp.readerSeq).toBe('number')
+    expect(typeof afterUp.readerTime).toBe('number')
+    expect(afterUp.readerSeq, 'Up advances _reader_scroll_seq').toBeGreaterThan(beforeUp.readerSeq as number)
+    expect(afterUp.readerTime, 'Up advances _last_reader_scroll_time').toBeGreaterThan(beforeUp.readerTime as number)
+
+    await page.keyboard.press('Control+Alt+ArrowDown')
+    await expect
+      .poll(() => page.evaluate(y => Math.abs(window.scrollY - y), beforeUp.winY), { timeout: 5_000 })
+      .toBeLessThanOrEqual(3)
+    expect(await page.evaluate(() => document.body.scrollTop)).toBe(0)
+
+    await page.evaluate(() => history.forward())
+    await expect
+      .poll(() => page.evaluate(ht => Math.abs(window.scrollY - ht), zoomScrolledY.headerTop), { timeout: 5_000 })
+      .toBeLessThanOrEqual(3)
+
+    await page.evaluate(() => history.back())
+    await expect
+      .poll(() => page.evaluate(y => Math.abs(window.scrollY - y), beforeUp.winY), { timeout: 5_000 })
+      .toBeLessThanOrEqual(3)
+
+    await page.evaluate(() => void window._create('/_zoom', { command: true }))
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => parseFloat(getComputedStyle(document.querySelector<HTMLElement>('.items')!).zoom) || 1),
+        { timeout: 10_000 },
+      )
+      .toBe(1)
+
+    // ---- Phase 3: Plain reload returns to Body, and Body hold works again ---------------------
+    settling = true
+    await page.reload()
+    await waitForApp(page)
+    settling = false
+    await expect(chooser).toHaveCount(0)
+    await expect(page.locator('.todoer-widget').first().locator('.list > .list-item-container')).toHaveCount(4, {
+      timeout: 30_000,
+    })
+
+    const returnedBody = await page.evaluate(() => {
+      const loading = document.querySelector<HTMLElement>('#sapper > .loading')!
+      const bg = document.querySelector<HTMLElement>('.background')!
+      return {
+        mode: window._scroller_mode,
+        attr: document.documentElement.dataset.scroller ?? null,
+        isBody: window._scroller?.() === document.body,
+        winY: window.scrollY,
+        loadingPos: getComputedStyle(loading).position,
+        closedBgDisplay: getComputedStyle(bg).display,
+      }
+    })
+    expect(returnedBody).toEqual({
+      mode: 'body',
+      attr: null,
+      isBody: true,
+      winY: 0,
+      loadingPos: 'absolute',
+      closedBgDisplay: 'flex',
+    })
+
+    // Verify Body correction + reader watch + hold work again on return to Body
+    await revealAllItems(page)
+    const bodyBeforeWatch = await page.evaluate(() => {
+      const refEl = window._item('#tr_ref', true)!.elem!
+      const widget = document.querySelector<HTMLElement>('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget')!
+      window._scroll_to(Math.max(0, refEl.offsetTop - 260))
+      return {
+        widgetBottom: widget.getBoundingClientRect().bottom,
+        widgetH: widget.getBoundingClientRect().height,
+        bodyTop: document.body.scrollTop,
+      }
+    })
+    expect(bodyBeforeWatch.widgetBottom).toBeLessThan(-20)
+
+    // First Body rebuild while scrolled below the widget starts window._todoer_reader and applies Body correction
+    await page.evaluate(() => void window._item('#tr_extra', true)?.write('#tr_extra\n#todo arms body watch', ''))
+    await expect(page.locator('.todoer-widget').first().locator('.list > .list-item-container')).toHaveCount(5, {
+      timeout: 15_000,
+    })
+    await page.waitForTimeout(250) // let scroll quiet (> 150 ms) before starting simulated touch
+    const snapHold = () =>
+      page.evaluate(() => {
+        const refEl = window._item('#tr_ref', true)!.elem!
+        const widget = document.querySelector<HTMLElement>('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget')!
+        return {
+          hasReaderWatch: !!(window as unknown as { _todoer_reader?: unknown })._todoer_reader,
+          held: widget.hasAttribute('data-height-held'),
+          widgetBottom: widget.getBoundingClientRect().bottom,
+          widgetH: widget.getBoundingClientRect().height,
+          refTop: refEl.getBoundingClientRect().top,
+          bodyTop: document.body.scrollTop,
+        }
+      })
+
+    const holdBefore = await snapHold()
+    expect(holdBefore.hasReaderWatch, 'Body rebuild below widget installed window._todoer_reader').toBe(true)
+    expect(holdBefore.widgetBottom).toBeLessThan(-20)
+
+    // Start simulated touch + body scroll, then snooze #tr_d via global_store (shrinks the todoer
+    // widget by one row without altering any other item or time toggle above #tr_ref) -> widget must hold height
+    await page.evaluate(() => {
+      const ts = new Event('touchstart')
+      Object.defineProperty(ts, 'touches', { value: [{}] })
+      window.dispatchEvent(ts)
+      document.body.dispatchEvent(new Event('scroll'))
+      const d = window._item('#tr_d', true)
+      if (d) d.global_store = { _todoer: { snoozed: Date.now() + 3_600_000 } }
+    })
+    await expect(page.locator('.todoer-widget').first().locator('.list > .list-item-container')).toHaveCount(4, {
+      timeout: 15_000,
+    })
+    const duringHold = await snapHold()
+    expect(duringHold.held, 'Body hold activates again after return to Body').toBe(true)
+    expect(Math.abs(duringHold.widgetH - holdBefore.widgetH)).toBeLessThanOrEqual(1)
+    expect(Math.abs(duringHold.refTop - holdBefore.refTop), `${browserName}: #tr_ref steady during Body hold`).toBeLessThanOrEqual(1)
+
+    // Release finger and wait past 150 ms quiet + 100 ms interval -> hold releases and adjusts body.scrollTop
+    await page.evaluate(() => {
+      const te = new Event('touchend')
+      Object.defineProperty(te, 'touches', { value: [] })
+      window.dispatchEvent(te)
+    })
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const widget = document.querySelector<HTMLElement>(
+              '.column:not(.hidden) .super-container:not(.hidden) .todoer-widget',
+            )!
+            return widget.hasAttribute('data-height-held')
+          }),
+        { timeout: 5_000 },
+      )
+      .toBe(false)
+    const afterRelease = await snapHold()
+    const shrinkBodyDelta = holdBefore.widgetH - afterRelease.widgetH
+    const bodyDelta = duringHold.bodyTop - afterRelease.bodyTop
+    console.log(
+      `[scroller_trial ${browserName}] body-return hold: refTop=${holdBefore.refTop.toFixed(1)}->${duringHold.refTop.toFixed(1)}->${afterRelease.refTop.toFixed(1)} dH=-${shrinkBodyDelta.toFixed(1)} bodyDelta=-${bodyDelta.toFixed(1)}`,
+    )
+    expect(shrinkBodyDelta).toBeGreaterThan(15)
+    expect(Math.abs(afterRelease.refTop - holdBefore.refTop), `${browserName}: #tr_ref steady after Body hold release`).toBeLessThanOrEqual(1.5)
+    expect(Math.abs(bodyDelta - shrinkBodyDelta), `${browserName}: Body hold release adjusted body.scrollTop by widget delta`).toBeLessThanOrEqual(2)
+    await waitAllSaved(page)
+    expect(pageErrors, 'no unexpected pageerrors').toEqual([])
+  } finally {
+    await ctx.close()
+    await cleanupAccount(adminSnapshot)
+  }
+})
+
+test('iOS top-edge option hides only .top-edge in Page mode and preserves /t/ .top-veil', async ({ browser, browserName }) => {
+  const adminSnapshot = await snapshotAccount(ADMIN.uid)
+  let settling = false
+  const pageErrors: string[] = []
+  const isAbort = makeWebKitAbortFilter(browserName, () => settling)
+
+  const ctx = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 2,
+    hasTouch: true,
+    userAgent: IPHONE_UA,
+  })
+  // Only mocks iOS platform detection (never sets any scroller state)
+  await ctx.addInitScript(() => Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' }))
+  const phone = await ctx.newPage()
+  phone.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+
+  try {
+    await prepareAdminPersonal(phone, '/')
+    await expect(phone.locator('.top-edge')).toHaveCount(1)
+    expect(await phone.evaluate(() => getComputedStyle(document.querySelector<HTMLElement>('.top-edge')!).display)).not.toBe(
+      'none',
+    )
+
+    // Enable Page mode WITH "Hide iOS top edge" checked
+    settling = true
+    const chooser = await launchScroller(phone)
+    await chooser.locator('[data-scroller-opt="hide-top-edge"]').check()
+    await chooser.locator('[data-scroller-choice="page"]').click()
+    await waitForApp(phone)
+    settling = false
+
+    expect(
+      await phone.evaluate(() => ({
+        mode: window._scroller_mode,
+        hideEdge: document.documentElement.dataset.scrollerHideEdge ?? null,
+        hideBackdrop: document.documentElement.dataset.scrollerHideBackdrop ?? null,
+        edgeDisplay: getComputedStyle(document.querySelector<HTMLElement>('.top-edge')!).display,
+      })),
+    ).toEqual({
+      mode: 'page',
+      hideEdge: '1',
+      hideBackdrop: null,
+      edgeDisplay: 'none',
+    })
+
+    // On an installed /t/ Home Screen icon, .top-veil MUST stay visible even with hideTopEdge checked
+    const tCtx = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      deviceScaleFactor: 2,
+      hasTouch: true,
+      userAgent: IPHONE_UA,
+    })
+    await tCtx.addInitScript(() => {
+      Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' })
+      Object.defineProperty(Navigator.prototype, 'standalone', { get: () => true })
+    })
+    const tPage = await tCtx.newPage()
+    tPage.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+    try {
+      await prepareAdminPersonal(tPage, '/t/')
+      await expect(tPage.locator('.top-veil')).toHaveCount(1)
+      await expect(tPage.locator('.top-edge')).toHaveCount(0)
+      settling = true
+      const tChooser = await launchScroller(tPage)
+      await tChooser.locator('[data-scroller-opt="hide-top-edge"]').check()
+      await tChooser.locator('[data-scroller-choice="page"]').click()
+      await waitForApp(tPage)
+      settling = false
+
+      expect(
+        await tPage.evaluate(() => ({
+          mode: window._scroller_mode,
+          translucent: document.documentElement.dataset.translucent ?? null,
+          hideEdge: document.documentElement.dataset.scrollerHideEdge ?? null,
+          veilDisplay: getComputedStyle(document.querySelector<HTMLElement>('.top-veil')!).display,
+          htmlHeight: Math.round(document.documentElement.getBoundingClientRect().height),
+          innerHeight: window.innerHeight,
+        })),
+      ).toEqual({
+        mode: 'page',
+        translucent: 'active',
+        hideEdge: '1',
+        veilDisplay: 'block',
+        htmlHeight: 844,
+        innerHeight: 844,
+      })
+    } finally {
+      await tCtx.close()
+    }
+    expect(pageErrors, 'no unexpected pageerrors').toEqual([])
+  } finally {
+    await ctx.close()
+    await cleanupAccount(adminSnapshot)
+  }
+})

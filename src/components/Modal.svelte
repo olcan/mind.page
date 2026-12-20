@@ -566,6 +566,10 @@
     -webkit-backdrop-filter: blur(2px);
     backdrop-filter: blur(2px);
   }
+  /* trial option: hide only this closed dialog backdrop, leaving the editor's .backdrop alone */
+  :global(html[data-scroller='page'][data-scroller-hide-backdrop='1']) .background:not(.visible) {
+    display: none;
+  }
   .modal {
     box-sizing: border-box;
     /* note we use css variables that can be modified in style attribute */
