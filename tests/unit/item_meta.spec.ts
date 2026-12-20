@@ -44,24 +44,31 @@ test('parseItemMeta accepts null/undefined and plain or null-prototype maps, rep
     goodNullTitle: { text: '2h', title: '' },
   })
 
+  // The clock flag is kept only as an exact `true`
+  const flagged = parseItemMeta({ w: { text: '5m', wake: true }, s: { text: '5m', wake: 'true' }, n: { text: '5m', wake: 1 }, f: { text: '5m', wake: false } })!
+  expect(flagged).toEqual({ w: { text: '5m', title: '', wake: true }, s: { text: '5m', title: '' }, n: { text: '5m', title: '' }, f: { text: '5m', title: '' } })
+  expect(['w', 's', 'n', 'f'].map(k => 'wake' in flagged[k])).toEqual([true, false, false, false])
+
   // Non-plain-object top-level values are refused (undefined)
   for (const bad of [42, true, 'plain string', ['a'], new Date(), new Map()]) {
     expect(parseItemMeta(bad), JSON.stringify(bad)).toBeUndefined()
   }
 })
 
-test('itemMetaEqual compares maps by key, text, and title', () => {
+test('itemMetaEqual compares maps by key, text, title, and the clock flag', () => {
   const empty = parseItemMeta(null)!
   const a1 = parseItemMeta({ a: { text: '41m', title: 't1' } })!
   const a2 = parseItemMeta({ a: { text: '41m', title: 't1' } })!
   const aText = parseItemMeta({ a: { text: '42m', title: 't1' } })!
   const aTitle = parseItemMeta({ a: { text: '41m', title: 't2' } })!
+  const aWake = parseItemMeta({ a: { text: '41m', title: 't1', wake: true } })!
   const b = parseItemMeta({ b: { text: '41m', title: 't1' } })!
 
   expect(itemMetaEqual(empty, parseItemMeta({})!)).toBe(true)
   expect(itemMetaEqual(a1, a2)).toBe(true)
   expect(itemMetaEqual(a1, aText)).toBe(false)
   expect(itemMetaEqual(a1, aTitle)).toBe(false)
+  expect([itemMetaEqual(a1, aWake), itemMetaEqual(aWake, a1), itemMetaEqual(aWake, parseItemMeta({ a: { text: '41m', title: 't1', wake: true } })!)]).toEqual([false, false, true])
   expect(itemMetaEqual(a1, b)).toBe(false)
   expect(itemMetaEqual(a1, empty)).toBe(false)
 })

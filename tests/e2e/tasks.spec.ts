@@ -1755,7 +1755,8 @@ test('selected delegated todo shows status line right of time label, hides while
     await expect.poll(() => page.evaluate(() => ((window as any).MindBox.get() as string).trim()), { timeout: 15_000 }).toBe(expectedQuery)
   }
 
-  // 1) Selecting a delegated todo shows the status line right of the time label with exact text, blue tint, and tooltip
+  // 1) Selecting a delegated todo shows the status line right of the time label with exact text, its tint
+  //    (this one waits on its clock: the snooze orange, as its row's age mark and drawn clock) and tooltip
   await clickRow(delWidget, longId, '#meta_long')
   const longMeta = page.locator(`#super-container-${longId} > .item-meta`)
   await expect(longMeta, 'selected delegated todo shows status line above item').toHaveText(expectedLongLine, { timeout: 15_000 })
@@ -1771,6 +1772,7 @@ test('selected delegated todo shows status line right of time label, hides while
     const mr = meta.getBoundingClientRect()
     const cr = cont.getBoundingClientRect()
     const ms = getComputedStyle(meta)
+    const rs = getComputedStyle(rowAge)
     return {
       rightOfTime: mr.left > tr.right,
       sameRow: Math.abs(mr.top - tr.top) <= 1 && Math.abs(mr.height - tr.height) <= 1,
@@ -1778,15 +1780,17 @@ test('selected delegated todo shows status line right of time label, hides while
       color: ms.color,
       bg: ms.backgroundColor,
       tooltipMatchesMark: meta.getAttribute('title') === rowAge.getAttribute('title'),
+      rowMark: [rowAge.className, rs.color, rs.backgroundColor, getComputedStyle(rowAge, '::after').backgroundColor],
     }
   }, longId)
-  expect(headerCheck, 'status line stands right of time label on same row in quiet blue with matching tooltip').toEqual({
+  expect(headerCheck, 'status line stands right of time label on same row in the quiet orange of a todo that waits on its clock, as its row mark and clock, with matching tooltip').toEqual({
     rightOfTime: true,
     sameRow: true,
     flushRight: true,
-    color: 'rgba(102, 170, 255, 0.6)',
+    color: 'rgba(255, 170, 68, 0.6)',
     bg: 'rgba(0, 0, 0, 0)',
     tooltipMatchesMark: true,
+    rowMark: ['age wake', 'rgb(255, 170, 68)', 'rgba(255, 170, 68, 0.15)', 'rgb(255, 170, 68)'],
   })
 
   // 2) Longest line at 375 px gives way with an ellipsis while time label stays whole
@@ -1853,6 +1857,16 @@ test('selected delegated todo shows status line right of time label, hides while
   await page.evaluate(cId => (window as any).MindBox.set(`#meta_grp/mid id:${cId}`), childId)
   const midMeta = page.locator(`#super-container-${midId} > .item-meta`)
   await expect(midMeta, 'untimed selected delegated todo shows status line').toHaveText(expectedMidLine, { timeout: 15_000 })
+  // without a clock the line and its row's age mark keep the blue
+  expect(
+    await page.evaluate(id => {
+      const meta = document.querySelector(`#super-container-${id} > .item-meta`) as HTMLElement
+      const rowAge = document.querySelector(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${id}"] mark.age`) as HTMLElement
+      const rs = getComputedStyle(rowAge)
+      return [meta.className.split(' ').includes('wake'), getComputedStyle(meta).color, rowAge.className, rs.color, rs.backgroundColor]
+    }, midId),
+    'a delegated todo without a clock keeps the blue on its status line and its row mark',
+  ).toEqual([false, 'rgba(102, 170, 255, 0.6)', 'age', 'rgb(102, 170, 255)', 'rgba(102, 170, 255, 0.15)'])
   await expect(page.locator(`#super-container-${childId}`)).toBeVisible({ timeout: 15_000 })
   const bandGeo = await page.evaluate(
     ([gId, mId, cId, gap]) => {

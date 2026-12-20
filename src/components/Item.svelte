@@ -170,7 +170,7 @@
   export let time: number
   export let timeString: string
   export let timeOutOfOrder: boolean
-  export let meta: { text: string; title: string } | null = null
+  export let meta: { text: string; title: string; wake?: true } | null = null
   export let depsString: string
   export let styleDepsString: string
   export let dependentsString: string
@@ -2996,7 +2996,7 @@
     </div>
   {/if}
   {#if meta && !fixed && !editing}
-    <div class="item-meta" title={meta.title || undefined}>{meta.text}</div>
+    <div class="item-meta" class:wake={meta.wake === true} title={meta.title || undefined}>{meta.text}</div>
   {/if}
   {#if showDebugString}
     <div class="debug">{debugString}</div>
@@ -3739,6 +3739,10 @@
     color: rgba(102, 170, 255, 0.6); /* the todo list's age mark blue (#6af), dimmed */
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  /* a delegated todo that waits on its clock: the age mark's snooze orange (#fa4), dimmed alike */
+  .item-meta.wake {
+    color: rgba(255, 170, 68, 0.6);
   }
   .time.timeOutOfOrder {
     color: #aaa;
