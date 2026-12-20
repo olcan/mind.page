@@ -1780,7 +1780,7 @@ test('selected delegated todo shows status line right of time label, hides while
       color: ms.color,
       bg: ms.backgroundColor,
       tooltipMatchesMark: meta.getAttribute('title') === rowAge.getAttribute('title'),
-      rowMark: [rowAge.className, rs.color, rs.backgroundColor, getComputedStyle(rowAge, '::after').backgroundColor],
+      rowMark: [rowAge.classList.contains('wake'), rs.color, rs.backgroundColor, getComputedStyle(rowAge, '::after').backgroundColor],
     }
   }, longId)
   expect(headerCheck, 'status line stands right of time label on same row in the quiet orange of a todo that waits on its clock, as its row mark and clock, with matching tooltip').toEqual({
@@ -1790,8 +1790,20 @@ test('selected delegated todo shows status line right of time label, hides while
     color: 'rgba(255, 170, 68, 0.6)',
     bg: 'rgba(0, 0, 0, 0)',
     tooltipMatchesMark: true,
-    rowMark: ['age wake', 'rgb(255, 170, 68)', 'rgba(255, 170, 68, 0.15)', 'rgb(255, 170, 68)'],
+    rowMark: [true, 'rgb(255, 170, 68)', 'rgba(255, 170, 68, 0.15)', 'rgb(255, 170, 68)'],
   })
+  // an agent at work on the todo (it runs: the sparkle lists it then) takes the blue back on the line and the
+  // row at once, the clock staying; the orange returns when the run ends
+  const tints = () =>
+    page.evaluate(id => {
+      const meta = document.querySelector(`#super-container-${id} > .item-meta`) as HTMLElement
+      const rowAge = document.querySelector(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${id}"] mark.age`) as HTMLElement
+      return [getComputedStyle(meta).color, getComputedStyle(rowAge).color, rowAge.classList.contains('wake'), parseFloat(getComputedStyle(rowAge, '::after').width) > 0]
+    }, longId)
+  await page.evaluate(id => void ((window as any)._item(id).running = true), longId)
+  await expect.poll(tints, { message: 'a running todo with an armed wake shows the blue on its line and its row, the clock kept', timeout: 10_000 }).toEqual(['rgba(102, 170, 255, 0.6)', 'rgb(102, 170, 255)', true, true])
+  await page.evaluate(id => void ((window as any)._item(id).running = false), longId)
+  await expect.poll(tints, { message: 'the orange returns on both when the run ends', timeout: 10_000 }).toEqual(['rgba(255, 170, 68, 0.6)', 'rgb(255, 170, 68)', true, true])
 
   // 2) Longest line at 375 px gives way with an ellipsis while time label stays whole
   await page.setViewportSize({ width: 375, height: 800 })
@@ -1863,10 +1875,10 @@ test('selected delegated todo shows status line right of time label, hides while
       const meta = document.querySelector(`#super-container-${id} > .item-meta`) as HTMLElement
       const rowAge = document.querySelector(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${id}"] mark.age`) as HTMLElement
       const rs = getComputedStyle(rowAge)
-      return [meta.className.split(' ').includes('wake'), getComputedStyle(meta).color, rowAge.className, rs.color, rs.backgroundColor]
+      return [meta.classList.contains('wake'), getComputedStyle(meta).color, rowAge.classList.contains('wake'), rs.color, rs.backgroundColor]
     }, midId),
     'a delegated todo without a clock keeps the blue on its status line and its row mark',
-  ).toEqual([false, 'rgba(102, 170, 255, 0.6)', 'age', 'rgb(102, 170, 255)', 'rgba(102, 170, 255, 0.15)'])
+  ).toEqual([false, 'rgba(102, 170, 255, 0.6)', false, 'rgb(102, 170, 255)', 'rgba(102, 170, 255, 0.15)'])
   await expect(page.locator(`#super-container-${childId}`)).toBeVisible({ timeout: 15_000 })
   const bandGeo = await page.evaluate(
     ([gId, mId, cId, gap]) => {

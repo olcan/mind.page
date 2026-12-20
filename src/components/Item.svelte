@@ -104,6 +104,7 @@
   import { termText } from '../search_terms'
   import { typesetInertMath } from '../inert_math'
   import { itemMarks } from '../item_marks'
+  import type { ItemMeta } from '../item_meta'
   import { shortenLabelTag } from '../last_change'
   export let editable = true
   export let pushable = false
@@ -170,7 +171,7 @@
   export let time: number
   export let timeString: string
   export let timeOutOfOrder: boolean
-  export let meta: { text: string; title: string; wake?: true } | null = null
+  export let meta: ItemMeta | null = null
   export let depsString: string
   export let styleDepsString: string
   export let dependentsString: string
