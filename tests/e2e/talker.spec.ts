@@ -3481,14 +3481,11 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
     expect(hlAfterNext.texts.join('')).not.toContain('Beta sentence is second.')
 
     // Next again -> last (third) sentence, then Pause so playback stays settled while inspecting:
-    // exactly 1 dimmed range (preceding sentences), non-empty, text-node boundaries only
+    // 2 dimmed ranges (preceding sentences and unspoken text after <hr>), non-empty, text-node boundaries only
     await nextBtn.tap()
-    await expect
-      .poll(async () => {
-        const cur = await readHighlight('talker-voice-dim-soft', voiceId)
-        return cur.texts.join('')
-      })
-      .toContain('Beta sentence is second.')
+    const hlAfterSecondNext = await readHighlight('talker-voice-dim-soft', voiceId)
+    expect(hlAfterSecondNext.texts.join('')).toContain('Beta sentence is second.')
+    expect(hlAfterSecondNext.texts.join('')).not.toContain('Gamma sentence is third.')
     await pauseBtn.tap()
     const resumeBtn = panel.getByRole('button', { name: 'Resume', exact: true })
     await expect(statusEl).toHaveText('Paused.')
@@ -3515,11 +3512,8 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
 
     await backBtn.tap()
     await expect
-      .poll(async () => {
-        const cur = await readHighlight('talker-voice-dim-soft', voiceId)
-        return cur.texts.join('')
-      })
-      .not.toContain('Beta sentence is second.')
+      .poll(async () => (await readHighlight('talker-voice-dim-soft', voiceId)).texts)
+      .toEqual(hlAfterNext.texts)
     await backBtn.tap()
     await expect
       .poll(async () => {
