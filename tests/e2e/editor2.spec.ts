@@ -4426,6 +4426,9 @@ async function openEditorWithDraft(page: Page, id: string, suffix: string, expec
   }, id)
   await page.keyboard.type(suffix)
   await expect(editTextarea).toHaveValue(expectedDraft)
+  // wait past onItemEditing's deferred restoreItemEditor (update_dom(), two frames) so it
+  // does not pull focus back after the caller moves focus to the MindBox
+  await settled(page)
 }
 
 test('searching for #log keeps an edited non-log item visible above the log items, leaving edited log items, errors, and other queries unchanged', async ({ page }) => {
