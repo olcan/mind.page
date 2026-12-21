@@ -3338,9 +3338,7 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
     expect(pageErrors).toEqual([])
 
     const tapLocator = async (selector: string) => {
-      const box = await page.locator(selector).boundingBox()
-      expect(box, `bounding box for ${selector}`).not.toBeNull()
-      await page.touchscreen.tap(box!.x + box!.width / 2, box!.y + box!.height / 2)
+      await page.locator(selector).tap()
     }
 
     // 1. Voice item (direct mode) at 390x844 touch with xAI key alone
@@ -3403,9 +3401,7 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
     const playBtn = panel.getByRole('button', { name: 'Play', exact: true })
     await expect(playBtn).toBeVisible()
 
-    const playBox = await playBtn.boundingBox()
-    expect(playBox).not.toBeNull()
-    await page.touchscreen.tap(playBox!.x + playBox!.width / 2, playBox!.y + playBox!.height / 2)
+    await playBtn.tap()
 
     const pauseBtn = panel.getByRole('button', { name: 'Pause', exact: true })
     const backBtn = panel.getByRole('button', { name: 'Back', exact: true })
@@ -3469,9 +3465,7 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
     expect(dimmedText1).not.toContain('Alpha sentence is first.')
 
     // Next -> middle (second) sentence: 2 dimmed ranges, non-empty, text-node boundaries
-    const nextBox = await nextBtn.boundingBox()
-    expect(nextBox).not.toBeNull()
-    await page.touchscreen.tap(nextBox!.x + nextBox!.width / 2, nextBox!.y + nextBox!.height / 2)
+    await nextBtn.tap()
     await expect
       .poll(async () => {
         const cur = await readHighlight('talker-voice-dim-soft', voiceId)
@@ -3488,10 +3482,14 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
 
     // Next again -> last (third) sentence, then Pause so playback stays settled while inspecting:
     // exactly 1 dimmed range (preceding sentences), non-empty, text-node boundaries only
-    await page.touchscreen.tap(nextBox!.x + nextBox!.width / 2, nextBox!.y + nextBox!.height / 2)
-    const pauseBox = await pauseBtn.boundingBox()
-    expect(pauseBox).not.toBeNull()
-    await page.touchscreen.tap(pauseBox!.x + pauseBox!.width / 2, pauseBox!.y + pauseBox!.height / 2)
+    await nextBtn.tap()
+    await expect
+      .poll(async () => {
+        const cur = await readHighlight('talker-voice-dim-soft', voiceId)
+        return cur.texts.join('')
+      })
+      .toContain('Beta sentence is second.')
+    await pauseBtn.tap()
     const resumeBtn = panel.getByRole('button', { name: 'Resume', exact: true })
     await expect(statusEl).toHaveText('Paused.')
     await expect(resumeBtn).toBeVisible()
@@ -3510,16 +3508,19 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
     expect(hlAtLast.texts.join('')).not.toContain('Gamma sentence is third.')
 
     // Resume -> Back twice to return to the first sentence, then Stop
-    const resumeBox = await resumeBtn.boundingBox()
-    expect(resumeBox).not.toBeNull()
-    await page.touchscreen.tap(resumeBox!.x + resumeBox!.width / 2, resumeBox!.y + resumeBox!.height / 2)
+    await resumeBtn.tap()
     await expect(statusEl).toHaveText('Playing...')
     await expect(pauseBtn).toBeVisible()
+    expect(await page.evaluate(() => (window as unknown as { __vrAudios: HTMLAudioElement[] }).__vrAudios[0].paused)).toBe(false)
 
-    const backBox = await backBtn.boundingBox()
-    expect(backBox).not.toBeNull()
-    await page.touchscreen.tap(backBox!.x + backBox!.width / 2, backBox!.y + backBox!.height / 2)
-    await page.touchscreen.tap(backBox!.x + backBox!.width / 2, backBox!.y + backBox!.height / 2)
+    await backBtn.tap()
+    await expect
+      .poll(async () => {
+        const cur = await readHighlight('talker-voice-dim-soft', voiceId)
+        return cur.texts.join('')
+      })
+      .not.toContain('Beta sentence is second.')
+    await backBtn.tap()
     await expect
       .poll(async () => {
         const cur = await readHighlight('talker-voice-dim-soft', voiceId)
@@ -3531,9 +3532,7 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
     expect(hlBackFirst.allTextBoundaries).toBe(true)
     expect(hlBackFirst.allNonEmpty).toBe(true)
 
-    const stopBox = await stopBtn.boundingBox()
-    expect(stopBox).not.toBeNull()
-    await page.touchscreen.tap(stopBox!.x + stopBox!.width / 2, stopBox!.y + stopBox!.height / 2)
+    await stopBtn.tap()
     await expect(phase).toHaveText('Voice')
     await expect(playBtn).toBeVisible()
     const hlAfterStop = await readHighlight('talker-voice-dim-soft', voiceId)
@@ -3626,9 +3625,7 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
     await expect(playBtn).toBeVisible()
 
     // First Play with xAI saved and Gemini missing -> prompts ONLY for Gemini key (aistudio.google.com/app/apikey)
-    const playBox2a = await playBtn.boundingBox()
-    expect(playBox2a).not.toBeNull()
-    await page.touchscreen.tap(playBox2a!.x + playBox2a!.width / 2, playBox2a!.y + playBox2a!.height / 2)
+    await playBtn.tap()
     const modal = page.locator('.modal')
     await expect(modal).toContainText(/Gemini API key/i)
     await expect(modal.locator('a[href="https://aistudio.google.com/app/apikey"]')).toBeVisible()
@@ -3644,9 +3641,7 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
 
     // Second Play starts summarized reading (short ~2.35 s clip so it plays all the way to natural end)
     useShortTts = true
-    const playBox2b = await playBtn.boundingBox()
-    expect(playBox2b).not.toBeNull()
-    await page.touchscreen.tap(playBox2b!.x + playBox2b!.width / 2, playBox2b!.y + playBox2b!.height / 2)
+    await playBtn.tap()
 
     await expect(phase).toHaveText('Reading')
     await expect(statusEl).toHaveText('Lit: "Deployment finished cleanly"')
@@ -3687,9 +3682,7 @@ test('window._voice reads voice and plain items aloud with CSS highlights, playb
     expect(plainHl.voiceActive).toBe(true)
 
     // Next -> very last sentence of #vr_plain (nothing after it in DOM): 1 dimmed range (head), text-node boundaries
-    const nextBoxPlain = await nextBtn.boundingBox()
-    expect(nextBoxPlain).not.toBeNull()
-    await page.touchscreen.tap(nextBoxPlain!.x + nextBoxPlain!.width / 2, nextBoxPlain!.y + nextBoxPlain!.height / 2)
+    await nextBtn.tap()
     await expect
       .poll(async () => {
         const cur = await readHighlight('talker-voice-dim', plainId)
