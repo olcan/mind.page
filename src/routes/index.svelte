@@ -9030,9 +9030,11 @@
 
   let lastEditTime = 0 // updated in onItemEdited
   let lastReaderScrollTime = 0 // reader's own scroll input (wheel, touchmove, scroll keys, app key scrolls)
+  let lastReaderInputTime = 0 // direct noteReaderScroll timestamp (never extended by onScroll's 250 ms clamp/inertia window)
   let readerScrollSeq = 0 // monotonic count of noteReaderScroll calls (unaffected by onScroll's 250 ms clamp/inertia extension)
+  let defocusedReaderScrollSeq = 0 // readerScrollSeq when this window lost focus, so pre-defocus input cannot re-focus it
   function noteReaderScroll() {
-    lastReaderScrollTime = Date.now()
+    lastReaderScrollTime = lastReaderInputTime = Date.now()
     readerScrollSeq++
   }
   const READER_SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'Home', 'End', 'Space', 'ArrowUp', 'ArrowDown'])
@@ -10677,13 +10679,18 @@
       })
     }
 
-    // trigger focus on any fresh scrolling
-    // in particular for mouse/trackpad input not detected via touchstart/mousedown/keydown
+    // trigger focus only on fresh reader-initiated scrolling (wheel, touchmove, scroll keys),
+    // not programmatic or layout-driven scroll adjustments (place-keeping, clamping, anchoring)
     // we ignore scroll events within 1s of window resize (found problematic on android but generally sensible)
     // we also ignore scroll events (for focusing) during initial render (while rendered=false)
     // does not appear to be possible to shift-focus-on-scroll on macos
-    if (rendered && Date.now() - lastScrollTime > 250 && Date.now() - lastResizeTime > 1000) focus()
-    lastScrollTime = Date.now()
+    const now = Date.now()
+    const readerScroll =
+      lastReaderInputTime > 0 &&
+      now - lastReaderInputTime < 250 &&
+      (focused || readerScrollSeq > defocusedReaderScrollSeq)
+    if (rendered && readerScroll && (!focused || now - lastScrollTime > 250) && now - lastResizeTime > 1000) focus()
+    lastScrollTime = now
     if (lastReaderScrollTime > 0 && lastScrollTime - lastReaderScrollTime < 250) lastReaderScrollTime = lastScrollTime
     // the position is written into the history ENTRY the scroll happened in (its session index), 250 ms
     // after the first scroll of a burst: a traversal (Back, Forward) or a push in the meantime moves the
@@ -14742,6 +14749,7 @@
     focused = document.hasFocus()
     // note focused element is not always restored as expected, so we restore manually on re-focus
     if (!focused && was_focused) {
+      defocusedReaderScrollSeq = readerScrollSeq
       // a restore still pending from the last focus (a focus and a blur within its delay) is dropped: a
       // focus into a page without the system focus is silent (no event), so the element it focused
       // stayed active and, a textarea, visible behind the unfocused paint (the editor lane's system-blur
@@ -14819,6 +14827,7 @@
       return
     }
     focused = false
+    defocusedReaderScrollSeq = readerScrollSeq
     endRecentWalk()
     // hideIndex = hideIndexMinimal;
     // NOTE: blurring on defocus enables touch-to-focus-on-other-window on ipad, which seems to require the original window to not have focus (double tap is needed if first tap is to blur), but also inhibits cmd-tilde switching on ipad (since blurring means there is nothing to switch back to), which is particularly problematic as this switching seems to be undetectable (see comments in onEditorFocus) -- we are able to work around this by restoring focus on last blurred element but an additional touch or keydown (e.g. Shift or Alt) is still needed (true regardless of whether we blur on defocus or not)
