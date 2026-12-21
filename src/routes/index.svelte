@@ -422,6 +422,7 @@
     Object.defineProperty(window, '_that', { get: () => _item(evalStack[0]) })
     Object.defineProperty(window, '_focused', { get: () => focused })
     Object.defineProperty(window, '_focus_time', { get: () => focus_time })
+    window['_focus'] = requestAppFocus
     Object.defineProperty(window, '_instance', { get: () => instance })
     Object.defineProperty(window, '_instance_id', { get: () => instanceId })
     Object.defineProperty(window, '_instances', { get: () => instances })
@@ -5538,7 +5539,10 @@
       pageReturn.onHidden()
       endStopNote() // its timer can be held while hidden (see noteStop)
       endRecentWalk() // a release while hidden is not seen
-    } else if (pageReturn.hasPendingHide()) pageReturn.onReturn('visible')
+    } else {
+      if (pageReturn.hasPendingHide()) pageReturn.onReturn('visible')
+      if (ios || android) completePendingFocus()
+    }
     lastChangeController.onVisibilityChange()
     if (!instance) return
     if (document.visibilityState == 'hidden') {
@@ -9030,11 +9034,12 @@
 
   let lastEditTime = 0 // updated in onItemEdited
   let lastReaderScrollTime = 0 // reader's own scroll input (wheel, touchmove, scroll keys, app key scrolls)
-  let lastReaderInputTime = 0 // direct noteReaderScroll timestamp (never extended by onScroll's 250 ms clamp/inertia window)
   let readerScrollSeq = 0 // monotonic count of noteReaderScroll calls (unaffected by onScroll's 250 ms clamp/inertia extension)
-  let defocusedReaderScrollSeq = 0 // readerScrollSeq when this window lost focus, so pre-defocus input cannot re-focus it
+  const scrollFocus = createScrollFocusState()
   function noteReaderScroll() {
-    lastReaderScrollTime = lastReaderInputTime = Date.now()
+    const now = Date.now()
+    lastReaderScrollTime = now
+    noteReaderScrollInput(scrollFocus, now)
     readerScrollSeq++
   }
   const READER_SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'Home', 'End', 'Space', 'ArrowUp', 'ArrowDown'])
@@ -10685,11 +10690,7 @@
     // we also ignore scroll events (for focusing) during initial render (while rendered=false)
     // does not appear to be possible to shift-focus-on-scroll on macos
     const now = Date.now()
-    const readerScroll =
-      lastReaderInputTime > 0 &&
-      now - lastReaderInputTime < 250 &&
-      (focused || readerScrollSeq > defocusedReaderScrollSeq)
-    if (rendered && readerScroll && (!focused || now - lastScrollTime > 250) && now - lastResizeTime > 1000) focus()
+    if (shouldFocusOnScroll(scrollFocus, { rendered, focused, now, lastScrollTime, lastResizeTime })) focus()
     lastScrollTime = now
     if (lastReaderScrollTime > 0 && lastScrollTime - lastReaderScrollTime < 250) lastReaderScrollTime = lastScrollTime
     // the position is written into the history ENTRY the scroll happened in (its session index), 250 ms
@@ -11136,6 +11137,17 @@
   } from '../notification_click'
   import { inertSearchText, containsOpaqueMarker, editInertText, isVaultRouted, scanInert, childTagRegions, resolveRelativeTag } from '../inert'
   import { inertChildTags } from '../inert_markdown'
+  import {
+    PENDING_FOCUS_WINDOW_MS,
+    armPendingFocus,
+    clearPendingFocusState,
+    consumePendingFocus,
+    createPendingFocusState,
+    createScrollFocusState,
+    noteFocusLoss,
+    noteReaderScrollInput,
+    shouldFocusOnScroll,
+  } from '../scroll_focus'
   import {
     DEFAULT_INSTALL_OWNER,
     DEFAULT_INSTALL_REPO,
@@ -14741,15 +14753,52 @@
     }
     return null
   }
+  const pendingFocus = createPendingFocusState()
+  let pendingFocusTimer: ReturnType<typeof setTimeout> | null = null
+  function clearPendingFocus() {
+    if (pendingFocusTimer != null) clearTimeout(pendingFocusTimer)
+    pendingFocusTimer = null
+    clearPendingFocusState(pendingFocus)
+  }
+  function completePendingFocus() {
+    if (
+      !consumePendingFocus(pendingFocus, {
+        hasFocus: document.hasFocus(),
+        now: Date.now(),
+        currentIndex: getGlobalFocusIndex(),
+      })
+    ) {
+      if (!pendingFocus.armed) clearPendingFocus()
+      return
+    }
+    clearPendingFocus()
+    focus()
+  }
+  function requestAppFocus() {
+    clearPendingFocus()
+    if (document.hasFocus()) {
+      focus()
+      return
+    }
+    if (!initialized) return
+    armPendingFocus(pendingFocus, Date.now(), getGlobalFocusIndex())
+    pendingFocusTimer = setTimeout(clearPendingFocus, PENDING_FOCUS_WINDOW_MS)
+  }
+  onDestroy(clearPendingFocus)
+
   function onFocus(e?: Event) {
     if (pageReturn.hasPendingHide() && e?.type == 'focus') pageReturn.onReturn('focus')
     // NOTE: on ios (also android presumably), windows do not defocus when switching among split-screen windows
-    if (ios || android) return // focus handled in focus/checkFocus below
+    if (ios || android) {
+      completePendingFocus()
+      return // focus handled in focus/checkFocus below
+    }
+    if (document.hasFocus()) clearPendingFocus()
     const was_focused = focused
     focused = document.hasFocus()
     // note focused element is not always restored as expected, so we restore manually on re-focus
     if (!focused && was_focused) {
-      defocusedReaderScrollSeq = readerScrollSeq
+      noteFocusLoss(scrollFocus)
       // a restore still pending from the last focus (a focus and a blur within its delay) is dropped: a
       // focus into a page without the system focus is silent (no event), so the element it focused
       // stayed active and, a textarea, visible behind the unfocused paint (the editor lane's system-blur
@@ -14796,6 +14845,7 @@
 
   function focus() {
     if (!document.hasFocus()) return // decline focus (and updating focus_time) unless document has focus
+    clearPendingFocus()
     focus_time = instance.focus_time = Date.now() // note focus_time tracks interactions beyond focused=true
     primary = !instancesStopped // proactively mark self primary until global snapshot
     if (!ios && !android) {
@@ -14810,12 +14860,13 @@
     focused = true
     onFocused() // handle change to focused=true
     // see comment below; for cmd-tilde this works with an additional touch or keydown, but it does NOT allow single-touch switching, even if dispatched, and even if we disable touchstart/mousedown events and also focus on their targets below
-    lastFocusedElem?.focus({ preventScroll: true })
+    if (lastFocusedElem && (!modal?.visible() || modal.contains(lastFocusedElem))) lastFocusedElem.focus({ preventScroll: true })
     lastFocusedElem = null
   }
 
   function checkFocus() {
     if (!ios && !android) return // focus handled in onFocus above
+    if (pendingFocus.armed && getGlobalFocusIndex() > pendingFocus.seenIndex) clearPendingFocus()
     if (!focused) return // not focused
     if (!initialized) return // decline focus changes until initialized
     const globalFocusIndex = getGlobalFocusIndex()
@@ -14827,7 +14878,7 @@
       return
     }
     focused = false
-    defocusedReaderScrollSeq = readerScrollSeq
+    noteFocusLoss(scrollFocus)
     endRecentWalk()
     // hideIndex = hideIndexMinimal;
     // NOTE: blurring on defocus enables touch-to-focus-on-other-window on ipad, which seems to require the original window to not have focus (double tap is needed if first tap is to blur), but also inhibits cmd-tilde switching on ipad (since blurring means there is nothing to switch back to), which is particularly problematic as this switching seems to be undetectable (see comments in onEditorFocus) -- we are able to work around this by restoring focus on last blurred element but an additional touch or keydown (e.g. Shift or Alt) is still needed (true regardless of whether we blur on defocus or not)
