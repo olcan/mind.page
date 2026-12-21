@@ -8655,6 +8655,16 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
 
     // Left-truncated snoozed row (#sb_snz2, long text before #todo): time-left mark stays inside
     // the row at its left edge, the row stays one line of the usual height, and #todo stays visible at the right
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const w = [...document.querySelectorAll('.todoer-widget')].find((w: any) => !w.closest('#cache-div') && !!w._snoozed)
+            return !!w && !w.hasAttribute('data-height-held')
+          }),
+        { message: 'snoozed list height hold released before left-truncated row geometry check', timeout: 5_000 },
+      )
+      .toBe(true)
     const rtlGeo = await page.evaluate(expectedMark => {
       const w = [...document.querySelectorAll('.todoer-widget')].find((w: any) => !w.closest('#cache-div') && !!w._snoozed)
       const rows = [...(w?.querySelectorAll('.list > .list-item-container[data-id]') ?? [])]
@@ -9573,6 +9583,25 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       const longRows = await mainRowNames()
       expect(longRows.length, 'at least 21 rows in main list for 430 px strip clearance check').toBeGreaterThanOrEqual(21)
       await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+      await expect
+        .poll(
+          () =>
+            page.evaluate(() => {
+              const items = document.querySelector('.items') as HTMLElement | null
+              const pad = document.querySelector('.column-padding') as HTMLElement | null
+              const vh = (window.visualViewport?.height ?? window.innerHeight) * (window.visualViewport?.scale ?? 1)
+              const expected = 0.85 * vh
+              return (
+                !!items &&
+                !!pad &&
+                Math.abs(parseFloat(items.style.getPropertyValue('--view-height')) - vh) <= 1 &&
+                Math.abs(parseFloat(items.style.paddingBottom) - expected) <= 1 &&
+                Math.abs(pad.offsetHeight - expected) <= 1
+              )
+            }),
+          { message: 'vertical padding updated after 430x420 viewport resize', timeout: 5_000 },
+        )
+        .toBe(true)
       await page.keyboard.press('w')
       await expect.poll(() => page.evaluate(() => !!sessionStorage.getItem('mindpage_todoer_send')), { timeout: 5_000 }).toBe(true)
       const selectedName = () =>
