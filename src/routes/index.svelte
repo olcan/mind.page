@@ -3657,6 +3657,11 @@
     return true
   }
 
+  function searchItem(item) {
+    const e = item.expanded
+    return e?.item && e.deephash === item.deephash && e.version === item.version ? e.item : item
+  }
+
   function onEditorChange(text: string, keep_times?: boolean) {
     // console.debug('onEditorChange', text, keep_times)
     if (ignoreEditorChanges) return
@@ -3909,7 +3914,7 @@
         lcsearch,
         tagsExpanded,
         text,
-      } = item.expanded?.item ?? item
+      } = searchItem(item)
       const searchText = lcsearch ?? lctext // decoded inert bodies are searchable
 
       // match query terms against visible tags (+prefixes) in item
@@ -4036,7 +4041,7 @@
       item.target_prefix_nesting = -Infinity
       if (!item.target && item.uniqueLabel && listingItemIndex >= 0) {
         const target_item = items[listingItemIndex]
-        const target_label = (target_item.expanded?.item ?? target_item).label
+        const target_label = searchItem(target_item).label
         const ancestors = target_label != target_item.label ? (lineage?.ancestorsOfLabel(target_label) ?? []) : (target_item.ancestors ?? [])
         for (const level of ancestors) {
           const depth = levels.indexOf(level)
@@ -6212,7 +6217,13 @@
     itemExpansionChanged(item)
   }
 
-  let expansionRerankPending = false
+  let expansionRerankTimer: ReturnType<typeof setTimeout> | null = null
+  onDestroy(() => {
+    if (expansionRerankTimer != null) {
+      clearTimeout(expansionRerankTimer)
+      expansionRerankTimer = null
+    }
+  })
   function itemExpansionChanged(item) {
     if (item.expanded.item) throw new Error('unexpected expanded item state') // sanity check
     if (item.expanded.count == 0) return // no macro expansions, so no need for expanded.item
@@ -6266,13 +6277,24 @@
     // note this call may use item.expanded.item.* to update certain global state, e.g. tagCounts
     itemTextChanged(item.index, item.text, false /* update_deps */)
 
-    // if there is a query, trigger rerank/rehighlight with 1s debounce
-    if (editorText.trim() && !expansionRerankPending) {
-      expansionRerankPending = true
-      setTimeout(() => {
-        expansionRerankPending = false
+    // if there is a query, trigger rerank/rehighlight 1s after the first expansion (not a debounce:
+    // later expansions share this deadline), waiting while the reader types or the page moves
+    if (editorText.trim() && expansionRerankTimer == null) {
+      const tryExpansionRerank = () => {
+        if (
+          Date.now() - lastEditTime < 500 ||
+          Date.now() - lastScrollTime < 500 ||
+          Date.now() - lastReaderScrollTime < 500
+        ) {
+          expansionRerankTimer = setTimeout(tryExpansionRerank, 250)
+          return
+        }
+        expansionRerankTimer = null
+        if (!editorText.trim() || editorChangePending) return
+        lastEditorChangeTime = 0 // disable debounce even if MindBox is focused
         onEditorChange(editorText)
-      }, 1000)
+      }
+      expansionRerankTimer = setTimeout(tryExpansionRerank, 1000)
     }
   }
 

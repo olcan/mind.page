@@ -778,8 +778,30 @@ test('Back and Forward across a reload reach the entries from before it, each wi
 // the entries of the two startup rows below, over the navigation row's items: the first view, a typed query,
 // a tag click's entry left 400 px below the header, and a second typed query (it names an item and is not
 // final); `index` is the first query's entry
-const threeQueries = async (page: Page, { recorded, place }: ReturnType<typeof historyReads>) => {
+const threeQueries = async (
+  page: Page,
+  { recorded, place }: ReturnType<typeof historyReads>,
+  { waitExpansions = false } = {},
+) => {
   await loadAdmin(page)
+  if (waitExpansions) {
+    // let the seeded macro-expansion pass settle while the box is empty: an expansion that runs
+    // after a query enters the box arms the deferred rerank timer, which scrolls and history
+    // restores can postpone until between the Back row's two layout readings
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() =>
+            (window as any).__items.every(
+              (i: any) =>
+                i.expanded &&
+                (i.expanded.error || (i.expanded.deephash == i.deephash && i.expanded.version == i.version)),
+            ),
+          ),
+        { message: 'background macro expansion settled before queries', timeout: 30_000 },
+      )
+      .toBe(true)
+  }
   await focusMindbox(page)
   await mindbox(page).pressSequentially('#e2e_source')
   await expect.poll(() => page.evaluate(() => location.hash), { timeout: 10_000 }).toBe('#e2e_source')
@@ -1575,7 +1597,7 @@ const asOlderCode = (page: Page) =>
     history.replaceState({ index, editorText, scrollPosition }, '')
   })
 const olderEntryBehind = async (page: Page, reads: ReturnType<typeof historyReads>) => {
-  const { index, atTarget, atSub } = await threeQueries(page, reads)
+  const { index, atTarget, atSub } = await threeQueries(page, reads, { waitExpansions: true })
   await page.goBack()
   await reads.shows('#e2e_target ', atTarget, "Back to the tag click's entry")
   await page.goBack()

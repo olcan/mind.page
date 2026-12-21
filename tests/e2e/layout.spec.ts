@@ -3353,14 +3353,19 @@ test('early overlay clear waits for reader wheel scroll while clearing promptly 
       __items: { id: string; index: number; rendered?: boolean }[]
       __hideIndex: number
       __layoutPending: boolean
+      __layoutCount: number
     }
     const loading = document.querySelector('#sapper > .loading')!
+    const t0 = performance.now()
     let sawOverlay = loading.classList.contains('visible')
+    let overlayClearedMs: number | null = null
     const mo = new MutationObserver(() => {
       if (loading.classList.contains('visible')) sawOverlay = true
+      else if (sawOverlay && overlayClearedMs === null) overlayClearedMs = Math.round((performance.now() - t0) * 10) / 10
     })
     mo.observe(loading, { attributes: true, attributeFilter: ['class'] })
     const sibling = window._create('#_pin e2e edit guard probe', { save: false }) as { id: string }
+    const layoutCountAfterCreate = w.__layoutCount
     await new Promise<void>(resolve => {
       const check = () => {
         const it = w.__items.find(x => x.id === sibling.id)
@@ -3376,18 +3381,342 @@ test('early overlay clear waits for reader wheel scroll while clearing promptly 
     return {
       inVisibleSlice: (it?.index ?? Infinity) < w.__hideIndex,
       sawOverlay,
-      heldDuringEdit: loading.classList.contains('visible') && !!w.__layoutPending,
+      overlayVisible: loading.classList.contains('visible'),
+      layoutPending: !!w.__layoutPending,
+      layoutCount: w.__layoutCount,
+      layoutCountAfterCreate,
+      overlayClearedMs,
     }
   })
   expect(editGuard.inVisibleSlice, 'premise: pinned edit-guard item is in visible slice').toBe(true)
   expect(editGuard.sawOverlay, 'premise: overlay rose for unrendered edit-guard item').toBe(true)
-  expect(editGuard.heldDuringEdit, 'recent item-editor typing keeps the delayed tryLayout guard').toBe(true)
+  expect(
+    {
+      overlayVisible: editGuard.overlayVisible,
+      layoutPending: editGuard.layoutPending,
+      layoutCount: editGuard.layoutCount,
+    },
+    `recent item-editor typing keeps the delayed tryLayout guard (overlayVisible=${editGuard.overlayVisible}, layoutPending=${editGuard.layoutPending}, layoutCount=${editGuard.layoutCount}, afterCreate=${editGuard.layoutCountAfterCreate}, overlayClearedMs=${editGuard.overlayClearedMs})`,
+  ).toEqual({
+    overlayVisible: true,
+    layoutPending: true,
+    layoutCount: editGuard.layoutCountAfterCreate,
+  })
   await expect
     .poll(
       () => page.evaluate(() => !(window as unknown as { __layoutPending: boolean }).__layoutPending && !document.querySelector('#sapper > .loading.visible')),
       { message: 'overlay clears once editor typing rests', timeout: 10_000 },
     )
     .toBe(true)
+})
+
+test('deferred macro-expansion rerank waits for typing and scroll, bypasses settled MindBox debounce, and preserves macro-removal repair', async ({
+  page,
+}) => {
+  type ExpItem = { id: string; editing?: boolean; matching?: boolean; deephash?: string; version?: number; missingTags?: string[]; expanded?: { deephash?: string; version?: number; count?: number; item?: object } | null }
+  type ExpWin = {
+    __items: ExpItem[]
+    __layoutCount: number
+    _last_reader_scroll_time: number
+    _editor_change_pending: boolean
+    _mindboxApplied: string
+    _scroll_to: (y: number) => void
+    _item: (id: string) => { read: (t?: string, o?: Record<string, unknown>) => string }
+    __e2e_exp_tok?: string
+    __e2e_scrolled?: boolean
+  }
+  await page.setViewportSize({ width: 700, height: 900 })
+  await page.clock.install() // before the page has any timer of its own; runs with wall clock until paused
+  await loadAnonymous(page)
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as ExpWin).__items.every(i => !!i.expanded)), {
+      message: 'premise: initial background macro expansion settled at empty query',
+      timeout: 60_000,
+    })
+    .toBe(true)
+
+  const { editId, macroId, f1Id, f2SaveId, f2Id } = await page.evaluate(() => {
+    const w = window as unknown as ExpWin
+    const edit = window._create('e2e_exp_q editable item', { save: false }) as { id: string }
+    const macro = window._create('e2e_exp_other <<window.__e2e_exp_tok || "">>', { save: false }) as { id: string }
+    const f1 = window._create('e2e_f1_edit_item', { save: false }) as { id: string }
+    const f2Save = window._create('e2e_f2_save_needle', { save: false }) as { id: string }
+    const f2 = window._create('e2e_f2_needle', { save: false }) as { id: string }
+    for (const id of [edit.id, macro.id, f1.id, f2Save.id, f2.id]) w._item(id).read('', { eval_macros: true })
+    return { editId: edit.id, macroId: macro.id, f1Id: f1.id, f2SaveId: f2Save.id, f2Id: f2.id }
+  })
+
+  const pauseClock = async (aheadMs = 250) => page.clock.pauseAt((await page.evaluate(() => Date.now())) + aheadMs)
+  const rerankState = (id: string) =>
+    page.evaluate(targetId => {
+      const w = window as unknown as ExpWin
+      return { lc: w.__layoutCount, matching: !!w.__items.find(x => x.id === targetId)?.matching }
+    }, id)
+  const expandMacroNow = (tok: string) =>
+    page.evaluate(([id, nextTok]) => {
+      const w = window as unknown as ExpWin
+      w.__e2e_exp_tok = nextTok
+      w.__items.find(x => x.id === id)!.expanded = null
+      w._item(id).read('', { eval_macros: true })
+      return w.__layoutCount
+    }, [macroId, tok] as const)
+  const wheelAndWait = async (deltaY: number, msg: string) => {
+    const now = await page.evaluate(() => Date.now())
+    await page.mouse.move(350, 450)
+    await page.mouse.wheel(0, deltaY)
+    await expect.poll(() => page.evaluate(() => (window as unknown as ExpWin)._last_reader_scroll_time), { message: msg, timeout: 5_000 }).toBe(now)
+    return now
+  }
+  const waitIdleExpand = async (id: string) => {
+    for (let i = 0; i < 80; i++) {
+      await page.clock.runFor(25)
+      const ok = await page.evaluate(targetId => {
+        const it = (window as unknown as ExpWin).__items.find(x => x.id === targetId)
+        return !!it?.expanded && it.expanded.deephash === it.deephash && it.expanded.count === 1 && !!it.expanded.item
+      }, id)
+      if (ok) return
+    }
+    throw new Error(`idle expandMacros did not cache expansion for ${id}`)
+  }
+
+  // 1. Typing and both scroll guards on one timer: type at 750ms, wheel without movement at 1200ms,
+  // programmatic move at 1600ms (outside the 250ms extension); deferred at 1000, 1500, 1750ms and
+  // recovered by 2250ms.
+  await setMindboxQuery(page, 'e2e_exp_q')
+  await page.locator(`#super-container-${editId} .content`).click()
+  await expect(page.locator(`#textarea-${editId}`)).toBeVisible({ timeout: 10_000 })
+  await page.locator(`#textarea-${editId}`).focus()
+  await pauseClock(500)
+  await page.evaluate(() => (window as unknown as ExpWin)._scroll_to(document.body.scrollHeight))
+  await page.clock.runFor(600)
+  const bottomY = await page.evaluate(() => document.body.scrollTop)
+  expect(bottomY, 'premise: scrolled to bottom boundary with room to move programmatically').toBeGreaterThan(0)
+
+  const lc0 = await expandMacroNow('e2e_exp_q')
+  expect(await rerankState(macroId), 'premise: expansion not yet ranked').toEqual({ lc: lc0, matching: false })
+
+  await page.clock.runFor(750)
+  await page.keyboard.type('z')
+  expect(await page.evaluate(() => document.body.scrollTop), 'premise: typing caused no scroll').toBe(bottomY)
+  await page.clock.runFor(250) // t = 1000ms
+  expect(await rerankState(macroId), 'deferred at 1000ms during active editor typing').toEqual({ lc: lc0, matching: false })
+
+  await page.clock.runFor(200) // t = 1200ms
+  const t1200 = await wheelAndWait(500, 'premise: wheel at bottom boundary delivered reader input at t=1200ms')
+  expect(await page.evaluate(() => document.body.scrollTop), 'premise: wheel at bottom boundary caused no movement').toBe(bottomY)
+  await page.clock.runFor(300) // t = 1500ms
+  expect(await rerankState(macroId), 'deferred at 1500ms after wheel without movement').toEqual({ lc: lc0, matching: false })
+
+  await page.clock.runFor(100) // t = 1600ms (400ms after wheel: outside 250ms extension)
+  await page.evaluate(() => {
+    const w = window as unknown as ExpWin
+    w.__e2e_scrolled = false
+    document.body.addEventListener('scroll', () => void (w.__e2e_scrolled = true), { once: true })
+    w._scroll_to(0)
+  })
+  await expect.poll(() => page.evaluate(() => !!(window as unknown as ExpWin).__e2e_scrolled), { message: 'premise: programmatic scroll delivered scroll event at t=1600ms', timeout: 5_000 }).toBe(true)
+  expect(
+    await page.evaluate(() => ({ y: document.body.scrollTop, readerT: (window as unknown as ExpWin)._last_reader_scroll_time })),
+    'premise: programmatic move changed scrollTop without extending lastReaderScrollTime',
+  ).toEqual({ y: 0, readerT: t1200 })
+  await page.clock.runFor(150) // t = 1750ms
+  expect(await rerankState(macroId), 'deferred at 1750ms after programmatic scroll').toEqual({ lc: lc0, matching: false })
+
+  await page.clock.runFor(500) // t = 2250ms
+  const recovered = await rerankState(macroId)
+  expect(recovered.lc, 'recovered by 2250ms: rerank ran layout').toBeGreaterThan(lc0)
+  expect(recovered.matching, 'recovered by 2250ms: macro item matched query').toBe(true)
+  await page.keyboard.press('Shift+Enter')
+  await page.clock.runFor(50)
+  await page.clock.resume()
+
+  // 2. Finding 1: focused settled MindBox runs the guarded rerank immediately (never through the
+  // 500ms MindBox debounce), while a pending MindBox draft keeps its original deadline. The hit
+  // comes from the macro expansion alone so a skipped rerank cannot pass.
+  await setMindboxQuery(page, 'e2e_f1_edit_item')
+  await page.locator(`#super-container-${f1Id} .content`).click()
+  const f1Editor = page.locator(`#textarea-${f1Id}`)
+  await expect(f1Editor).toBeVisible({ timeout: 10_000 })
+  await f1Editor.fill('e2e_f1_edit_item <<"e2e_f1_" + "q">>')
+  await page.keyboard.press('Control+s')
+  await setMindboxQuery(page, 'e2e_f1_q')
+  await page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
+  expect(
+    await page.evaluate(id => {
+      const w = window as unknown as ExpWin
+      const it = w.__items.find(x => x.id === id)
+      return { active: document.activeElement?.id, editing: !!it?.editing, matching: !!it?.matching, pending: !!w._editor_change_pending }
+    }, f1Id),
+    'premise: saved macro with editor left open, expansion-only item unmatched, and settled MindBox focused',
+  ).toEqual({ active: 'textarea-mindbox', editing: true, matching: false, pending: false })
+
+  await pauseClock()
+  await waitIdleExpand(f1Id)
+  await page.clock.runFor(850)
+  const yBeforeWheel = await page.evaluate(() => document.body.scrollTop)
+  expect(yBeforeWheel, 'premise: room above to wheel up 100px').toBeGreaterThanOrEqual(100)
+  await wheelAndWait(-100, 'premise: wheel at +850ms delivered reader input')
+  await expect
+    .poll(() => page.evaluate(() => document.body.scrollTop), { message: 'premise: wheel scroll settled before clicking back into editor', timeout: 5_000 })
+    .toBeLessThanOrEqual(yBeforeWheel - 90)
+  await page.clock.runFor(400) // ~+1250ms: still deferred before the +1500ms retry
+  expect((await rerankState(f1Id)).matching, 'expansion-only hit stays unmatched before the +1500ms retry').toBe(false)
+  await page.clock.runFor(250) // ~+1500ms: wheel guard expired, guarded rerank fires now
+  const at1500 = await page.evaluate(id => {
+    const w = window as unknown as ExpWin
+    return { pending: !!w._editor_change_pending, matching: !!w.__items.find(x => x.id === id)?.matching }
+  }, f1Id)
+  await page.clock.runFor(250) // ~+1750ms: click back into open editor and type
+  const box = (await page.locator(`#super-container-${f1Id} .backdrop`).first().boundingBox())!
+  expect(box.y >= 0 && box.y + box.height <= 900, `premise: open editor backdrop in viewport (${JSON.stringify(box)})`).toBe(true)
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
+  expect(await page.evaluate(() => document.activeElement?.id), 'premise: clicked back into open editor').toBe(`textarea-${f1Id}`)
+  await page.keyboard.type('x')
+  const lcAtType = await page.evaluate(() => (window as unknown as ExpWin).__layoutCount)
+  await page.clock.runFor(499) // still within 500ms of typing at ~+1750ms
+  const lcAfter499 = await page.evaluate(() => (window as unknown as ExpWin).__layoutCount)
+  expect(
+    { pendingAt1500: at1500.pending, matchedAt1500: at1500.matching, layoutDeltaWithin500ms: lcAfter499 - lcAtType },
+    'settled focused MindBox bypasses debounce so expansion matches at +1500ms and no layout runs within 500ms of editor typing',
+  ).toEqual({ pendingAt1500: false, matchedAt1500: true, layoutDeltaWithin500ms: 0 })
+
+  // Pending MindBox draft: expansion rerank neither forces nor restarts its 500ms debounce deadline.
+  await page.keyboard.press('Shift+Enter')
+  await page.clock.runFor(1100) // settle f1Id's close-render macro timer and typing/scroll guards
+  await page.evaluate(() => {
+    const mb = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+    mb.focus({ preventScroll: true })
+    mb.setSelectionRange(mb.value.length, mb.value.length)
+  })
+  await expandMacroNow('e2e_f1_draft_tok')
+  await page.clock.runFor(700)
+  await page.keyboard.insertText(' e2e_f1_draft_tok') // pending draft, deadline +1200ms
+  const draftState = () =>
+    page.evaluate(id => {
+      const w = window as unknown as ExpWin
+      return { pending: !!w._editor_change_pending, applied: w._mindboxApplied, macroMatching: !!w.__items.find(x => x.id === id)?.matching }
+    }, macroId)
+  await page.clock.runFor(350) // +1050ms: past 1000ms expansion timer, before +1200ms draft deadline
+  expect(await draftState(), 'pending MindBox draft is not forced early by expansion rerank').toEqual({ pending: true, applied: 'e2e_f1_q', macroMatching: false })
+  await page.clock.runFor(140) // +1190ms: 10ms before original deadline
+  expect(await draftState(), 'pending MindBox draft still pending just before deadline').toEqual({ pending: true, applied: 'e2e_f1_q', macroMatching: false })
+  await page.clock.runFor(20) // +1210ms: original deadline elapsed (not restarted to +1500ms)
+  expect(await draftState(), 'pending MindBox draft keeps its deadline and consumes expansion').toEqual({ pending: false, applied: 'e2e_f1_q e2e_f1_draft_tok', macroMatching: true })
+
+  // 3. Removing the last macro ignores stale expansion state in search once the item text changes:
+  // both when saving a plain replacement in a still-open editor (before MindBox focus delays the
+  // idle scan past the 1s rerank) and when closing with Shift+Enter.
+  await page.clock.resume()
+  await setMindboxQuery(page, 'e2e_f2_save_needle')
+  await expect(page.locator('.header .counts .matching'), 'premise: plain save-case needle item matches').toHaveText('1 matching item')
+  await page.locator(`#super-container-${f2SaveId} .content`).click()
+  const f2SaveEditor = page.locator(`#textarea-${f2SaveId}`)
+  await expect(f2SaveEditor).toBeVisible({ timeout: 10_000 })
+  await f2SaveEditor.fill('e2e_f2_save_needle <<1>>')
+  await page.keyboard.press('Control+s')
+  await f2SaveEditor.fill('e2e_f2_save_plain') // draft replaces line while saved text still holds the macro
+  await page.evaluate(() => (window as unknown as ExpWin)._scroll_to((document.querySelector('.header') as HTMLElement).offsetTop))
+  await pauseClock()
+  await waitIdleExpand(f2SaveId)
+  await page.clock.runFor(50) // ~+50ms after scan: save the plain draft while keeping the editor open
+  await page.keyboard.press('Control+s')
+  await page.clock.runFor(150) // ~+200ms after scan: click MindBox without typing
+  const mbBox = (await page.locator('.header .backdrop').first().boundingBox())!
+  await page.mouse.click(mbBox.x + mbBox.width / 2, mbBox.y + mbBox.height / 2)
+  expect(await page.evaluate(() => document.activeElement?.id), 'premise: clicked MindBox has focus').toBe('textarea-mindbox')
+  await page.clock.runFor(2000) // leave page still past both the 1s rerank and the delayed idle scan
+  expect(
+    await page.evaluate(id => {
+      const w = window as unknown as ExpWin
+      const it = w.__items.find(x => x.id === id)
+      return {
+        editing: !!it?.editing,
+        active: document.activeElement?.id,
+        zeroMacroCache:
+          !!it?.expanded &&
+          it.expanded.deephash === it.deephash &&
+          it.expanded.version === it.version &&
+          it.expanded.count === 0 &&
+          !it.expanded.item,
+        matchingCount: w.__items.filter(x => x.matching).length,
+        itemMatching: !!it?.matching,
+        headerMatching: document.querySelectorAll('.header .counts .matching').length,
+      }
+    }, f2SaveId),
+    'saving plain text over a cached macro while keeping the editor open drops the match without another input',
+  ).toEqual({
+    editing: true,
+    active: 'textarea-mindbox',
+    zeroMacroCache: true,
+    matchingCount: 0,
+    itemMatching: false,
+    headerMatching: 0,
+  })
+  await page.evaluate(id => (document.getElementById(`textarea-${id}`) as HTMLTextAreaElement).focus({ preventScroll: true }), f2SaveId)
+  await page.keyboard.press('Shift+Enter')
+  await page.clock.runFor(50)
+
+  await page.clock.resume()
+  await setMindboxQuery(page, 'e2e_f2_needle')
+  await expect(page.locator('.header .counts .matching'), 'premise: plain needle item matches').toHaveText('1 matching item')
+  await page.locator(`#super-container-${f2Id} .content`).click()
+  const f2Editor = page.locator(`#textarea-${f2Id}`)
+  await expect(f2Editor).toBeVisible({ timeout: 10_000 })
+  await f2Editor.fill('e2e_f2_needle <<1>>')
+  await page.keyboard.press('Control+s')
+  await pauseClock()
+  await waitIdleExpand(f2Id)
+  await page.clock.runFor(400) // before the 1s rerank timer fires
+  await page.evaluate(id => {
+    const ta = document.getElementById(`textarea-${id}`) as HTMLTextAreaElement
+    ta.focus({ preventScroll: true })
+    ta.select()
+  }, f2Id)
+  await page.keyboard.insertText('e2e_f2_plain')
+  await page.keyboard.press('Shift+Enter')
+  await page.clock.runFor(1500)
+  expect(
+    await page.evaluate(id => {
+      const w = window as unknown as ExpWin
+      return {
+        matchingCount: w.__items.filter(x => x.matching).length,
+        itemMatching: !!w.__items.find(x => x.id === id)?.matching,
+        headerMatching: document.querySelectorAll('.header .counts .matching').length,
+      }
+    }, f2Id),
+    'removing the last macro and closing drops the matching count to zero',
+  ).toEqual({ matchingCount: 0, itemMatching: false, headerMatching: 0 })
+
+  // 4. Renaming an item whose macro adds a shared tag keeps that tag counted across the save so
+  // another item carrying the shared tag never receives a persistent false missing-tag mark.
+  await page.clock.resume()
+  const lrBefore = await page.evaluate(() => {
+    const w = window as unknown as ExpWin
+    const first = window._create("#lr_old <<'#lr_shared'>>", { save: false }) as { id: string }
+    const expanded = w._item(first.id).read('', { eval_macros: true })
+    const second = window._create('#lr_body #lr_new #lr_shared', { save: false }) as { id: string }
+    const secondMissing = [...(w.__items.find(x => x.id === second.id)?.missingTags ?? [])]
+    return { firstId: first.id, secondId: second.id, expanded, secondMissing }
+  })
+  expect(lrBefore.expanded, 'premise: first item expands to #lr_old #lr_shared').toBe('#lr_old #lr_shared')
+  expect(lrBefore.secondMissing, 'premise: before rename only #lr_new is missing on the second item').toEqual(['#lr_new'])
+
+  await setMindboxQuery(page, '#lr_old')
+  await page.locator(`#super-container-${lrBefore.firstId} .content`).click()
+  const lrEditor = page.locator(`#textarea-${lrBefore.firstId}`)
+  await expect(lrEditor).toBeVisible({ timeout: 10_000 })
+  await lrEditor.fill("#lr_new <<'#lr_shared'>>")
+  await page.keyboard.press('Control+s')
+  const lrExpandedAfter = await page.evaluate(
+    id => (window as unknown as ExpWin)._item(id).read('', { eval_macros: true }),
+    lrBefore.firstId,
+  )
+  expect(lrExpandedAfter, 'after rename first item expands to #lr_new #lr_shared').toBe('#lr_new #lr_shared')
+  await setMindboxQuery(page, '#lr_shared')
+  expect(
+    await page.evaluate(id => (window as unknown as ExpWin).__items.find(x => x.id === id)?.missingTags, lrBefore.secondId),
+    'renaming a macro-tagged item leaves no false missing #lr_shared mark on the second item',
+  ).toEqual([])
 })
 
 test('early layout deferred scroll yields to a reader wheel arriving after layout starts, and runs when no reader input arrives', async ({
