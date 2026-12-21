@@ -28,6 +28,7 @@ export type HistoryEntry = {
   orderHash?: string
   hideIndex?: number
   scrollPosition?: number
+  scrollBase?: number
   final?: boolean
   intro?: boolean
   scrolledToTop?: boolean
@@ -56,10 +57,25 @@ export function ownEntry(state: unknown, owner: string | null | undefined): stat
     optional(s.scrolledToTop, 'boolean') &&
     optionalNumber(s.hideIndex) &&
     (s.scrollPosition === undefined || Number.isFinite(s.scrollPosition)) &&
+    (s.scrollBase === undefined || Number.isFinite(s.scrollBase)) &&
     (s.unsavedTimes === undefined ||
       (Array.isArray(s.unsavedTimes) &&
         s.unsavedTimes.every(t => typeof t == 'object' && t !== null && typeof t.id == 'string' && Number.isFinite(t.time))))
   )
+}
+
+// a saved scroll position shifted by any change in the header's top (the 85vh padding above it)
+// since it was stored: an entry without a stamp (older code, or written without a header) keeps
+// its saved position as-is; an entry without a position returns undefined
+export function adjustedScrollPosition(
+  entry: { scrollPosition?: number; scrollBase?: number } | null | undefined,
+  currentBase: number,
+): number | undefined {
+  const pos = entry?.scrollPosition
+  if (typeof pos !== 'number' || !Number.isFinite(pos)) return undefined
+  const base = entry?.scrollBase
+  if (typeof base !== 'number' || !Number.isFinite(base) || !Number.isFinite(currentBase)) return pos
+  return pos + (currentBase - base)
 }
 
 // an entry with an update, as a NEW object: what a writer proposes. The entry it is built from (the

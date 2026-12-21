@@ -23,6 +23,7 @@ export const SCROLLER_INVITE_VERSION = 1
 export const SCROLLER_INVITE_MAX_AGE_MS = 20_000
 export const SCROLLER_CHOOSER_TIMEOUT_MS = 30_000
 export const SCROLLER_CHOOSER_ID = 'scroller-trial-chooser'
+export const SCROLLER_VIEWPORT_GAP_PX = 24
 export const SIGNIN_PENDING_KEY = 'mindpage_signin_pending'
 
 export const SCROLLER_MODE_ATTR = 'data-scroller'
@@ -49,6 +50,11 @@ export type ScrollerInvite = {
   scope: string
 }
 
+export type ViewportLike = {
+  height?: number | null
+  width?: number | null
+}
+
 export type StorageLike = {
   getItem: (key: string) => string | null
   setItem: (key: string, value: string) => void
@@ -73,6 +79,41 @@ const SCROLLER_ITEM_MARKERS: ReadonlyArray<{ label: string; markers: readonly st
   { label: '#key_buttons', markers: ['window._scroller?.()'] },
   { label: '#talker', markers: ['window._scroller?.()', 'active !== document.body'] },
 ]
+
+export function pageModeViewportRefusal(
+  innerHeight: number | null | undefined,
+  layoutWidth: number | null | undefined,
+  visualViewport: ViewportLike | null | undefined,
+): string | null {
+  if (
+    typeof innerHeight !== 'number' ||
+    !Number.isFinite(innerHeight) ||
+    innerHeight <= 0 ||
+    typeof layoutWidth !== 'number' ||
+    !Number.isFinite(layoutWidth) ||
+    layoutWidth <= 0
+  ) {
+    return null
+  }
+  if (!visualViewport) return null
+  const { height, width } = visualViewport
+  if (
+    typeof height !== 'number' ||
+    !Number.isFinite(height) ||
+    height <= 0 ||
+    typeof width !== 'number' ||
+    !Number.isFinite(width) ||
+    width <= 0
+  ) {
+    return null
+  }
+  if (Math.abs(layoutWidth - width) >= 1) return null
+  if (innerHeight - height <= SCROLLER_VIEWPORT_GAP_PX) return null
+  return (
+    `This window reports a view of ${Math.round(height)} points in a window of ${Math.round(innerHeight)}. ` +
+    'In page mode the toolbar would travel here, so it stays off. Try in another window.'
+  )
+}
 
 export function normalizeScopePath(pathname: unknown): string | null {
   if (typeof pathname !== 'string' || !pathname.startsWith('/')) return null
@@ -251,6 +292,7 @@ export function showBrowserScrollerChooser(timeoutMs = SCROLLER_CHOOSER_TIMEOUT_
     let pageBtn: HTMLButtonElement | null = null
     let edgeCheck: HTMLInputElement | null = null
     let backdropCheck: HTMLInputElement | null = null
+    let notice: HTMLParagraphElement | null = null
 
     const onVisibility = () => {
       if (document.visibilityState !== 'visible') finish(BODY_SCROLLER_STATE)
@@ -269,6 +311,20 @@ export function showBrowserScrollerChooser(timeoutMs = SCROLLER_CHOOSER_TIMEOUT_
     const onPageClick = (e: MouseEvent) => {
       // Only a real user click/tap may start Page mode (reject synthetic script clicks).
       if (e.isTrusted !== true) return
+      let vv: VisualViewport | null | undefined = null
+      try {
+        vv = window.visualViewport
+      } catch {
+        vv = null
+      }
+      const refusal = pageModeViewportRefusal(window.innerHeight, document.documentElement?.clientWidth, vv)
+      if (refusal) {
+        if (notice) {
+          notice.textContent = refusal
+          notice.style.display = 'block'
+        }
+        return
+      }
       finish({
         mode: 'page',
         hideTopEdge: edgeCheck?.checked === true,
@@ -339,6 +395,10 @@ export function showBrowserScrollerChooser(timeoutMs = SCROLLER_CHOOSER_TIMEOUT_
       edgeCheck = optEdge.input
       backdropCheck = optBackdrop.input
 
+      notice = document.createElement('p')
+      notice.setAttribute('data-scroller-notice', 'viewport')
+      notice.style.cssText = 'margin:12px 0 0 0;color:#ffd166;font-size:14px;display:none;'
+
       const actions = document.createElement('div')
       actions.style.cssText = 'display:flex;gap:10px;justify-content:flex-end;margin-top:16px;flex-wrap:wrap;'
 
@@ -364,6 +424,7 @@ export function showBrowserScrollerChooser(timeoutMs = SCROLLER_CHOOSER_TIMEOUT_
       card.appendChild(desc)
       card.appendChild(optEdge.label)
       card.appendChild(optBackdrop.label)
+      card.appendChild(notice)
       card.appendChild(actions)
       overlay.appendChild(card)
 

@@ -149,7 +149,7 @@ async function revealAllItems(page: Page, targetLabel = '#tr_ref') {
   await expect.poll(() => page.evaluate(lbl => !!window._item(lbl, true)?.elem, targetLabel), { timeout: 15_000 }).toBe(true)
 }
 
-test('lifecycle: /_scroller refuses ineligible/dirty/pending/draft/owed-hidden/stale states, aborted reload leaves Body on next refresh, real command + real tap starts Page once, and next reload returns to Body', async ({
+test('lifecycle: /_scroller refuses ineligible/dirty/pending/owed-hidden/stale states, allows MindBox text, aborted reload leaves Body on next refresh, real command + real tap starts Page once, and next reload returns to Body', async ({
   browser,
   browserName,
 }) => {
@@ -255,38 +255,52 @@ test('lifecycle: /_scroller refuses ineligible/dirty/pending/draft/owed-hidden/s
     await page.evaluate(() => window._item('#todoer', true)?.delete(false))
     await waitAllSaved(page)
 
-    // 3e. Unrelated MindBox draft is kept across BOTH an inline command-link attempt and a _create attempt
-    const beforeDraftInit = await page.evaluate(() => window._init_time)
+    // 3e. MindBox holding text no longer blocks /_scroller: BOTH a confirmed inline command link and the
+    //     typed command go on to the chooser; plain-text MindBox input is not put in the URL hash, so the
+    //     reload clears the box to ''
+    const beforeLinkInit = await page.evaluate(() => window._init_time)
     await focusMindbox(page)
     await mindbox(page).fill('scdraft')
     const scLink = page
       .locator('.column:not(.hidden) .super-container:not(.hidden) .vault-result code.command-link[data-command-link="/_scroller"]')
       .first()
     await expect(scLink).toBeVisible({ timeout: 15_000 })
-    expect(await mindbox(page).inputValue(), 'premise: MindBox holds unrelated draft').toBe('scdraft')
+    expect(await mindbox(page).inputValue(), 'premise: MindBox holds query text before command link').toBe('scdraft')
 
     await scLink.click()
     const modal = page.locator('.background.visible .modal')
     await expect(modal).toBeVisible({ timeout: 5_000 })
     await expect(modal).toContainText('Run this command?')
+    settling = true
     await modal.locator('.button.confirm').click()
-    await expect(modal).toContainText('MindBox draft', { timeout: 5_000 })
-    await page.keyboard.press('Escape')
-    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
-    expect(await mindbox(page).inputValue(), 'command-link refusal keeps MindBox draft').toBe('scdraft')
-    expect(await page.evaluate(k => sessionStorage.getItem(k), SCROLLER_INVITE_KEY), 'command-link refusal wrote no key').toBeNull()
-    expect(await page.evaluate(() => window._init_time), 'command-link refusal did not navigate').toBe(beforeDraftInit)
+    const linkChooser = page.locator(`#${SCROLLER_CHOOSER_ID}`)
+    await expect(linkChooser, 'confirmed command link with MindBox text opens chooser').toBeVisible({ timeout: 15_000 })
+    await linkChooser.locator('[data-scroller-choice="body"]').click()
+    await waitForApp(page)
+    settling = false
+    await expect(linkChooser).toHaveCount(0)
+    expect(await page.evaluate(() => window._init_time), 'confirmed command link reloaded document').not.toBe(beforeLinkInit)
+    expect(
+      await mindbox(page).inputValue(),
+      'plain-text query in MindBox is cleared across reload (not stored in URL hash)',
+    ).toBe('')
 
-    const draftCreateAlert = await page.evaluate(
-      () => window._create('/_scroller', { command: true, return_alerts: true }) as string,
-    )
-    expect(draftCreateAlert).toContain('MindBox draft')
-    expect(await mindbox(page).inputValue(), '_create refusal keeps MindBox draft').toBe('scdraft')
-    expect(await page.evaluate(k => sessionStorage.getItem(k), SCROLLER_INVITE_KEY), '_create refusal wrote no key').toBeNull()
-    expect(await page.evaluate(() => window._init_time), '_create refusal did not navigate').toBe(beforeDraftInit)
-
-    await mindbox(page).fill('')
-    expect(await mindbox(page).inputValue()).toBe('')
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    await expect.poll(() => page.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+    const beforeTypedInit = await page.evaluate(() => window._init_time)
+    await focusMindbox(page)
+    await mindbox(page).fill('scdraft')
+    expect(await mindbox(page).inputValue(), 'premise: MindBox holds text before typed command').toBe('scdraft')
+    settling = true
+    const typedChooser = await launchScroller(page)
+    await typedChooser.locator('[data-scroller-choice="body"]').click()
+    await waitForApp(page)
+    settling = false
+    await expect(typedChooser).toHaveCount(0)
+    expect(await page.evaluate(() => window._init_time), 'typed /_scroller reloaded document').not.toBe(beforeTypedInit)
+    expect(await mindbox(page).inputValue(), 'typed /_scroller text is cleared across reload').toBe('')
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    await expect.poll(() => page.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
 
     // 3f. Pending first hidden-store confirmation (hiddenPersistence.owesAny()) refuses /_scroller with
     //     zero item writes issued, no key and no navigation; releasing settles __hiddenSettled(name)
@@ -1112,6 +1126,346 @@ test('iOS top-edge option hides only .top-edge in Page mode and preserves /t/ .t
     } finally {
       await tCtx.close()
     }
+    expect(pageErrors, 'no unexpected pageerrors').toEqual([])
+  } finally {
+    await ctx.close()
+    await cleanupAccount(adminSnapshot)
+  }
+})
+
+test('chooser refuses Page mode when visualViewport height is more than 24 px below window.innerHeight', async ({
+  browser,
+  browserName,
+}) => {
+  const adminSnapshot = await snapshotAccount(ADMIN.uid)
+  let settling = false
+  const pageErrors: string[] = []
+  const isAbort = makeWebKitAbortFilter(browserName, () => settling)
+  const ctx = await browser.newContext({ viewport: { width: 800, height: 900 } })
+  // Stub a short visualViewport (462 in a 900 window) only when armed for the chooser load
+  await ctx.addInitScript(() => {
+    try {
+      if (sessionStorage.getItem('e2e_short_vv') !== '1') return
+      const realVV = window.visualViewport
+      if (!realVV) return
+      const stub = new Proxy(realVV, {
+        get(target, prop) {
+          if (prop === 'height') return 462
+          if (prop === 'width') return document.documentElement.clientWidth
+          const val = Reflect.get(target, prop, target)
+          return typeof val === 'function' ? val.bind(target) : val
+        },
+      })
+      Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => stub })
+    } catch {}
+  })
+  const page = await ctx.newPage()
+  page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+
+  try {
+    await prepareAdminPersonal(page, '/')
+    await expect.poll(() => page.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+    await page.evaluate(() => sessionStorage.setItem('e2e_short_vv', '1'))
+
+    settling = true
+    const chooser = await launchScroller(page)
+    expect(
+      await page.evaluate(key => ({
+        innerHeight: window.innerHeight,
+        layoutWidth: document.documentElement.clientWidth,
+        vvHeight: window.visualViewport?.height ?? null,
+        vvWidth: window.visualViewport?.width ?? null,
+        inviteKey: sessionStorage.getItem(key),
+        attr: document.documentElement.getAttribute('data-scroller'),
+      }), SCROLLER_INVITE_KEY),
+    ).toEqual({
+      innerHeight: 900,
+      layoutWidth: 800,
+      vvHeight: 462,
+      vvWidth: 800,
+      inviteKey: null,
+      attr: null,
+    })
+
+    const notice = chooser.locator('[data-scroller-notice="viewport"]')
+    await expect(notice, 'refusal line hidden before tap').toBeHidden()
+
+    // Synthetic click is still ignored and does not show the refusal line
+    await page.evaluate(id => {
+      document.getElementById(id)?.querySelector<HTMLButtonElement>('[data-scroller-choice="page"]')?.click()
+    }, SCROLLER_CHOOSER_ID)
+    await expect(notice, 'untrusted click does not trigger refusal line').toBeHidden()
+
+    // Trusted tap on "Try Page once" refuses, shows the exact plain line, keeps chooser open, sets no attribute
+    await chooser.locator('[data-scroller-choice="page"]').click()
+    const expectedMsg =
+      'This window reports a view of 462 points in a window of 900. ' +
+      'In page mode the toolbar would travel here, so it stays off. Try in another window.'
+    await expect(notice, 'refusal line is visible').toBeVisible()
+    await expect(notice).toHaveText(expectedMsg)
+    await expect(chooser, 'chooser stays open with Body choice').toBeVisible()
+    expect(
+      await page.evaluate(() => ({
+        hasAttr: document.documentElement.hasAttribute('data-scroller'),
+        hasEdgeAttr: document.documentElement.hasAttribute('data-scroller-hide-edge'),
+        hasBackdropAttr: document.documentElement.hasAttribute('data-scroller-hide-backdrop'),
+      })),
+    ).toEqual({ hasAttr: false, hasEdgeAttr: false, hasBackdropAttr: false })
+
+    // Body choice still continues cleanly into Body mode with no data-scroller attribute
+    await chooser.locator('[data-scroller-choice="body"]').click()
+    await waitForApp(page)
+    settling = false
+    await expect(chooser).toHaveCount(0)
+    expect(
+      await page.evaluate(() => ({
+        mode: window._scroller_mode,
+        hasAttr: document.documentElement.hasAttribute('data-scroller'),
+        isBody: window._scroller?.() === document.body,
+      })),
+    ).toEqual({ mode: 'body', hasAttr: false, isBody: true })
+    expect(pageErrors, 'no unexpected pageerrors').toEqual([])
+  } finally {
+    await ctx.close()
+    await cleanupAccount(adminSnapshot)
+  }
+})
+
+test('saved scroll position and Up/Down top entry survive an 85vh padding height change in both Body and Page mode', async ({
+  browser,
+  browserName,
+}) => {
+  const adminSnapshot = await snapshotAccount(ADMIN.uid)
+  let settling = false
+  const pageErrors: string[] = []
+  const isAbort = makeWebKitAbortFilter(browserName, () => settling)
+  // Single-column width (700) keeps layout column count constant across viewport height changes
+  const ctx = await browser.newContext({ viewport: { width: 700, height: 600 } })
+  const page = await ctx.newPage()
+  page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+
+  const waitHeaderHeight = async (expectedHeight: number, label: string) => {
+    const expectedPad = 0.85 * expectedHeight
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const h = document.querySelector<HTMLElement>('.header')
+            return h ? h.offsetTop : -1
+          }),
+        { timeout: 10_000, message: `${label}: header offsetTop settles near ${expectedPad}` },
+      )
+      .toBeGreaterThanOrEqual(expectedPad - 4)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const h = document.querySelector<HTMLElement>('.header')
+            return h ? h.offsetTop : 99999
+          }),
+        { timeout: 10_000, message: `${label}: header offsetTop settles near ${expectedPad}` },
+      )
+      .toBeLessThanOrEqual(expectedPad + 4)
+    return page.evaluate(() => document.querySelector<HTMLElement>('.header')!.offsetTop)
+  }
+
+  const waitHistorySettled = async (label: string) => {
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const w = window as unknown as {
+              _history_update_pending?: boolean
+              _popstate_scroll_pending?: boolean
+            }
+            return !w._history_update_pending && !w._popstate_scroll_pending
+          }),
+        { timeout: 10_000, message: `${label}: history/popstate settled` },
+      )
+      .toBe(true)
+    await page.evaluate(async () => {
+      for (let i = 0; i < 3; i++) await new Promise(r => requestAnimationFrame(r))
+    })
+  }
+
+  const verifyMode = async (mode: 'body' | 'page') => {
+    expect(await page.evaluate(() => window._scroller_mode), `${mode}: active mode`).toBe(mode)
+    await page.setViewportSize({ width: 700, height: 600 })
+    const headerTop1 = await waitHeaderHeight(600, `${mode} initial 600`)
+    await waitHistorySettled(`${mode} initial 600`)
+
+    // Scroll 150 px below the header (< 340 px height delta below, exercising both restore and Down comparison)
+    const targetOffset = 150
+    await page.evaluate(delta => {
+      const header = document.querySelector<HTMLElement>('.header')!
+      window._scroll_to(header.offsetTop + delta)
+    }, targetOffset)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            ([ht, delta]) => {
+              const st = history.state as { scrollPosition?: number; scrollBase?: number } | null
+              const w = window as unknown as { _history_update_pending?: boolean }
+              if (w._history_update_pending || typeof st?.scrollPosition !== 'number' || typeof st?.scrollBase !== 'number') {
+                return false
+              }
+              return Math.abs(st.scrollPosition - (ht + delta)) <= 2 && Math.abs(st.scrollBase - ht) <= 2
+            },
+            [headerTop1, targetOffset] as const,
+          ),
+        { timeout: 5_000, message: `${mode}: saved scrollPosition and scrollBase at height 600` },
+      )
+      .toBe(true)
+
+    const savedSnap = await page.evaluate(() => {
+      const refEl = window._item('#sb_ref', true)!.elem!
+      const w = window as unknown as { _history_index: number }
+      return {
+        idx: w._history_index,
+        refTop: refEl.getBoundingClientRect().top,
+        scrollPosition: history.state.scrollPosition as number,
+        scrollBase: history.state.scrollBase as number,
+      }
+    })
+    expect(savedSnap.refTop, `${mode}: #sb_ref visible below header before resize`).toBeGreaterThan(20)
+    expect(savedSnap.refTop, `${mode}: #sb_ref inside 600 px viewport`).toBeLessThan(580)
+
+    // Press Up -> pushes top entry (scrolledToTop: true) stamped at headerTop1; leaves saved entry behind
+    await page.keyboard.press('Control+Alt+ArrowUp')
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { _history_index: number })._history_index), {
+        timeout: 5_000,
+      })
+      .toBe(savedSnap.idx + 1)
+    await waitHistorySettled(`${mode} after Up`)
+    expect(
+      await page.evaluate(() => ({
+        headerRectTop: Math.abs(document.querySelector<HTMLElement>('.header')!.getBoundingClientRect().top),
+        scrolledToTop: !!history.state?.scrolledToTop,
+      })),
+      `${mode}: Up entry rests at header top`,
+    ).toEqual({ headerRectTop: expect.any(Number), scrolledToTop: true })
+    expect(
+      await page.evaluate(() => Math.abs(document.querySelector<HTMLElement>('.header')!.getBoundingClientRect().top)),
+      `${mode}: header at viewport top after Up`,
+    ).toBeLessThanOrEqual(2)
+
+    // Grow window height 600 -> 1000 (+400 px -> ~+340 px in 85vh padding) while on the Up entry
+    await page.setViewportSize({ width: 700, height: 1000 })
+    const headerTop2 = await waitHeaderHeight(1000, `${mode} grown 1000`)
+    const padDeltaGrow = headerTop2 - headerTop1
+    expect(Math.abs(padDeltaGrow - 0.85 * 400), `${mode}: 85vh padding grew by ~340 px (got ${padDeltaGrow})`).toBeLessThanOrEqual(4)
+    await waitHistorySettled(`${mode} grown 1000 settled`)
+    expect(
+      await page.evaluate(() => ({
+        headerTopDist: Math.abs(document.querySelector<HTMLElement>('.header')!.getBoundingClientRect().top),
+        scrolledToTop: !!history.state?.scrolledToTop,
+      })),
+      `${mode}: Up entry stays at top after height growth`,
+    ).toEqual({ headerTopDist: expect.any(Number), scrolledToTop: true })
+    expect(
+      await page.evaluate(() => Math.abs(document.querySelector<HTMLElement>('.header')!.getBoundingClientRect().top)),
+      `${mode}: header remains at top after growth`,
+    ).toBeLessThanOrEqual(2)
+
+    // 1. Plain Back onto the entry saved at height 600 (scrollBase ~ 510, current headerTop2 ~ 850)
+    await page.evaluate(() => history.back())
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { _history_index: number })._history_index), {
+        timeout: 5_000,
+      })
+      .toBe(savedSnap.idx)
+    await waitHistorySettled(`${mode} Back at 1000`)
+    const refTopAfterBack = await page.evaluate(() => window._item('#sb_ref', true)!.elem!.getBoundingClientRect().top)
+    expect(
+      Math.abs(refTopAfterBack - savedSnap.refTop),
+      `${mode}: #sb_ref stays within 2 px after height +400 (pad +${padDeltaGrow}) + Back: before=${savedSnap.refTop.toFixed(1)}, after=${refTopAfterBack.toFixed(1)}, diff=${(refTopAfterBack - savedSnap.refTop).toFixed(1)}`,
+    ).toBeLessThanOrEqual(2)
+
+    // 2. While on the lower entry, shrink window height 1000 -> 700 (-300 px -> ~-255 px padding), then Forward
+    //    onto the Up entry (which still carries its stamp from height 1000): must stay at the top!
+    await page.setViewportSize({ width: 700, height: 700 })
+    const headerTop3 = await waitHeaderHeight(700, `${mode} shrunk 700`)
+    const padDeltaShrink = headerTop3 - headerTop2
+    expect(Math.abs(padDeltaShrink - -0.85 * 300), `${mode}: 85vh padding shrank by ~255 px (got ${padDeltaShrink})`).toBeLessThanOrEqual(4)
+    await waitHistorySettled(`${mode} shrunk 700 settled`)
+
+    await page.evaluate(() => history.forward())
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { _history_index: number })._history_index), {
+        timeout: 5_000,
+      })
+      .toBe(savedSnap.idx + 1)
+    await waitHistorySettled(`${mode} Forward to top entry at 700`)
+    expect(
+      await page.evaluate(() => Math.abs(document.querySelector<HTMLElement>('.header')!.getBoundingClientRect().top)),
+      `${mode}: Forward to Up entry after shrink lands at header top`,
+    ).toBeLessThanOrEqual(2)
+    expect(
+      await page.evaluate(() => !!history.state?.scrolledToTop),
+      `${mode}: Up entry keeps scrolledToTop mark after Forward`,
+    ).toBe(true)
+
+    // 3. Grow height again 700 -> 1000 (+255 px padding) while on the Up entry; previous entry sits at ~595+150=745 < 850.
+    //    Pressing Down must still undo Up (adjusted comparison 745 + 255 = 1000 > 850 + 2) and restore #sb_ref within 2 px.
+    await page.setViewportSize({ width: 700, height: 1000 })
+    const headerTop4 = await waitHeaderHeight(1000, `${mode} regrown 1000`)
+    expect(Math.abs(headerTop4 - headerTop3 - 0.85 * 300)).toBeLessThanOrEqual(4)
+    await waitHistorySettled(`${mode} regrown 1000 settled`)
+    await page.keyboard.press('Control+Alt+ArrowDown')
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { _history_index: number })._history_index), {
+        timeout: 5_000,
+        message: `${mode}: Down undoes Up even when previous raw scrollPosition < new headerTop`,
+      })
+      .toBe(savedSnap.idx)
+    await waitHistorySettled(`${mode} Down undo settled`)
+    const refTopAfterDown = await page.evaluate(() => window._item('#sb_ref', true)!.elem!.getBoundingClientRect().top)
+    expect(
+      Math.abs(refTopAfterDown - savedSnap.refTop),
+      `${mode}: #sb_ref stays within 2 px after Down undo: before=${savedSnap.refTop.toFixed(1)}, after=${refTopAfterDown.toFixed(1)}`,
+    ).toBeLessThanOrEqual(2)
+  }
+
+  try {
+    await prepareAdminPersonal(page, '/')
+    await expect.poll(() => page.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+
+    // Create enough notes so #sb_ref sits below the header and the column has plenty of scroll room at height 1000
+    const filler = Array.from({ length: 16 }, (_, i) => {
+      const idx = 16 - i
+      const lines = Array.from({ length: 6 }, (_, l) => `Line ${l + 1} of scroll-base filler ${idx}.`).join('\n')
+      return `#sb_fill_${idx}\n${lines}`
+    })
+    const notes = [
+      ...filler.slice(0, 14),
+      '#sb_ref\nScroll-base reference item below the header.\nSecond line of reference item.',
+      ...filler.slice(14),
+    ]
+    await page.evaluate(async texts => {
+      for (const t of texts) {
+        window._create(t)
+        await new Promise(r => setTimeout(r, 5))
+      }
+    }, notes)
+    await waitAllSaved(page)
+    await revealAllItems(page, '#sb_ref')
+
+    // Verify in Body mode
+    await verifyMode('body')
+
+    // Switch to Page mode via real /_scroller + trusted tap on "Try Page once", then verify in Page mode
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    settling = true
+    const chooser = await launchScroller(page)
+    await chooser.locator('[data-scroller-choice="page"]').click()
+    await waitForApp(page)
+    settling = false
+    await revealAllItems(page, '#sb_ref')
+    await verifyMode('page')
+
     expect(pageErrors, 'no unexpected pageerrors').toEqual([])
   } finally {
     await ctx.close()

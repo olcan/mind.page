@@ -3,6 +3,7 @@ import { expect, test } from '@playwright/test'
 import {
   INPUT_EVENTS,
   SessionEntries,
+  adjustedScrollPosition,
   channelMessageActive,
   decodedFragment,
   inputActive,
@@ -28,6 +29,7 @@ test('an entry is the notebook\'s own only under its owner, with a usable index 
     orderHash: 'f00',
     hideIndex: 2,
     scrollPosition: 612.5,
+    scrollBase: 510,
     final: true,
     intro: false,
     scrolledToTop: false,
@@ -36,6 +38,8 @@ test('an entry is the notebook\'s own only under its owner, with a usable index 
   expect(ownEntry(full, OWNER)).toBe(true)
   expect(ownEntry(entry(0), OWNER), 'the first view before its position is recorded').toBe(true)
   expect(ownEntry({ ...entry(0), scrollPosition: undefined }, OWNER)).toBe(true)
+  expect(ownEntry({ ...full, scrollBase: undefined }, OWNER), 'legacy entry without scrollBase').toBe(true)
+  expect(ownEntry({ ...full, scrollBase: 0 }, OWNER), 'zero scrollBase is valid').toBe(true)
   // the owner: another account's entry, an entry of older code (no owner), a session that knows no owner yet
   expect(ownEntry(full, '|bob|')).toBe(false)
   expect(ownEntry({ ...full, owner: undefined }, OWNER)).toBe(false)
@@ -61,6 +65,10 @@ test('an entry is the notebook\'s own only under its owner, with a usable index 
     { hideIndex: NaN },
     { scrollPosition: '612' },
     { scrollPosition: Infinity },
+    { scrollBase: '510' },
+    { scrollBase: NaN },
+    { scrollBase: Infinity },
+    { scrollBase: null },
     { final: 1 },
     { intro: 'yes' },
     { scrolledToTop: 0 },
@@ -123,6 +131,28 @@ test("a proposed update is a new object: a write that is then suppressed leaves 
   expect(proposed).toEqual([{ ...saved(), scrollPosition: 612 }, { ...saved(), scrollPosition: 612, scrolledToTop: false }])
   expect(reached, 'the entry reached').toEqual(saved())
   expect(entries.get(7), "the session's copy").toEqual(saved())
+})
+
+test('adjustedScrollPosition shifts stamped positions by the header-top delta, preserves unstamped entries, and updatedEntry keeps position and stamp paired', () => {
+  // Stamped position below header shifts by the padding delta (both grow and shrink, including zoom)
+  expect(adjustedScrollPosition({ scrollPosition: 810, scrollBase: 510 }, 850)).toBe(1150)
+  expect(adjustedScrollPosition({ scrollPosition: 1150, scrollBase: 850 }, 510)).toBe(810)
+  expect(adjustedScrollPosition({ scrollPosition: 850, scrollBase: 433.5 }, 650.25)).toBeCloseTo(1066.75, 5)
+  // Top entry (scrollPosition === scrollBase) stays at the new header top after height changes
+  expect(adjustedScrollPosition({ scrollPosition: 510, scrollBase: 510 }, 850)).toBe(850)
+  expect(adjustedScrollPosition({ scrollPosition: 551, scrollBase: 551 }, 569)).toBe(569)
+  // Unstamped legacy entry restores as today; missing position returns undefined; non-finite currentBase keeps raw
+  expect(adjustedScrollPosition({ scrollPosition: 810 }, 850)).toBe(810)
+  expect(adjustedScrollPosition({ scrollPosition: 810, scrollBase: undefined }, 850)).toBe(810)
+  expect(adjustedScrollPosition({ scrollBase: 510 }, 850)).toBeUndefined()
+  expect(adjustedScrollPosition(null, 850)).toBeUndefined()
+  expect(adjustedScrollPosition({ scrollPosition: 810, scrollBase: 510 }, NaN)).toBe(810)
+  // Rewriting another field via updatedEntry keeps scrollPosition and scrollBase paired untouched
+  const stamped = entry(2, '#q', { scrollPosition: 810, scrollBase: 510, scrolledToTop: true })
+  expect(updatedEntry(stamped, { hideIndex: 12 })).toMatchObject({ scrollPosition: 810, scrollBase: 510 })
+  expect(updatedEntry(stamped, { scrolledToTop: false })).toMatchObject({ scrollPosition: 810, scrollBase: 510 })
+  const legacy = entry(2, '#q', { scrollPosition: 810 })
+  expect(updatedEntry(legacy, { intro: false }).scrollBase).toBeUndefined()
 })
 
 // WHERE A SESSION STARTS (startupPlace), over small histories as the browser holds them: a state per

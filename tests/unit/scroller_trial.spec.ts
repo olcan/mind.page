@@ -11,12 +11,14 @@ import {
   SCROLLER_INVITE_MAX_AGE_MS,
   SCROLLER_INVITE_VERSION,
   SCROLLER_MODE_ATTR,
+  SCROLLER_VIEWPORT_GAP_PX,
   SIGNIN_PENDING_KEY,
   _resetScrollerTrialForTests,
   applyScrollerAttributes,
   consumeScrollerInvite,
   getScrollerTrialState,
   normalizeScopePath,
+  pageModeViewportRefusal,
   removeScrollerInviteIfMatch,
   resolveScrollerTrialOnce,
   staleScrollerItems,
@@ -440,4 +442,47 @@ test('staleScrollerItems detects outdated installed items and accepts the stage 
     ]
     expect(staleScrollerItems(installed)).toEqual([])
   }
+})
+
+test('pageModeViewportRefusal refuses Page mode only when widths agree within 1 px and visualViewport height is more than 24 px below window.innerHeight', () => {
+  // Without visualViewport or with invalid numbers: start as today
+  expect(pageModeViewportRefusal(931, 669, null)).toBeNull()
+  expect(pageModeViewportRefusal(931, 669, undefined)).toBeNull()
+  expect(pageModeViewportRefusal(931, 669, {})).toBeNull()
+  expect(pageModeViewportRefusal(931, 669, { height: 462, width: undefined })).toBeNull()
+  expect(pageModeViewportRefusal(931, 669, { height: 0, width: 669 })).toBeNull()
+  expect(pageModeViewportRefusal(931, 669, { height: 462, width: 0 })).toBeNull()
+  expect(pageModeViewportRefusal(931, 669, { height: NaN, width: 669 })).toBeNull()
+  expect(pageModeViewportRefusal(931, 669, { height: 462, width: Infinity })).toBeNull()
+  expect(pageModeViewportRefusal(0, 669, { height: 462, width: 669 })).toBeNull()
+  expect(pageModeViewportRefusal(NaN, 669, { height: 462, width: 669 })).toBeNull()
+  expect(pageModeViewportRefusal(931, 0, { height: 462, width: 669 })).toBeNull()
+  expect(pageModeViewportRefusal(931, NaN, { height: 462, width: 669 })).toBeNull()
+
+  // Phone cases: upright refuses; split view, 85% page zoom (equal heights), and pinch all start
+  expect(pageModeViewportRefusal(931, 669, { width: 669, height: 462 }), 'upright phone window').toBe(
+    'This window reports a view of 462 points in a window of 931. ' +
+      'In page mode the toolbar would travel here, so it stays off. Try in another window.',
+  )
+  expect(pageModeViewportRefusal(649, 469, { width: 469, height: 649 }), 'split view matches window').toBeNull()
+  expect(
+    pageModeViewportRefusal(1022, 393, { width: 393.4, height: 1022 }),
+    '85% page zoom with equal heights starts',
+  ).toBeNull()
+  expect(pageModeViewportRefusal(852, 393, { width: 196, height: 426 }), 'pinch zoom starts').toBeNull()
+
+  // 24 px height boundary, 1 px width boundary, taller view, and rounding
+  expect(SCROLLER_VIEWPORT_GAP_PX).toBe(24)
+  expect(pageModeViewportRefusal(900, 800, { width: 800, height: 876 }), 'exact 24 px gap is allowed').toBeNull()
+  expect(pageModeViewportRefusal(600, 800, { width: 800, height: 650 }), 'view taller than window is allowed').toBeNull()
+  expect(pageModeViewportRefusal(900, 800, { width: 801, height: 462 }), 'exact 1 px width diff starts').toBeNull()
+  expect(pageModeViewportRefusal(900, 800, { width: 799, height: 462 }), 'exact -1 px width diff starts').toBeNull()
+  expect(pageModeViewportRefusal(900, 800, { width: 800.9, height: 875.5 }), '<1 px width diff and 24.5 px gap refused').toBe(
+    'This window reports a view of 876 points in a window of 900. ' +
+      'In page mode the toolbar would travel here, so it stays off. Try in another window.',
+  )
+  expect(pageModeViewportRefusal(899.6, 800, { width: 799.6, height: 462.4 }), 'rounded heights').toBe(
+    'This window reports a view of 462 points in a window of 900. ' +
+      'In page mode the toolbar would travel here, so it stays off. Try in another window.',
+  )
 })

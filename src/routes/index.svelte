@@ -2397,6 +2397,18 @@
     return !headerdiv || Math.abs(scroller.scrollTop - scrollTopOf(headerdiv)) <= 2
   }
 
+  // pair a scroll position with the header's top at that moment so restoring or comparing it survives
+  // changes in the 85vh padding above the header (undefined clears any previous stamp on overwrite)
+  function scrollStamp(scrollPosition: number | undefined): {
+    scrollPosition: number | undefined
+    scrollBase: number | undefined
+  } {
+    return {
+      scrollPosition,
+      scrollBase: scrollPosition === undefined || !headerdiv ? undefined : scrollTopOf(headerdiv),
+    }
+  }
+
   // scroll to the top with a HISTORY ENTRY, so Back returns to the position (the owner, 2026-10-03):
   // the current state keeps the live position (the scroll listener's copy can be 250 ms stale), a
   // copy of it at the top is pushed as a final state like a tag click's, then the page scrolls;
@@ -2418,11 +2430,12 @@
       explicitScrollQuery = editorText // this query's layouts yield to the scroll below
       onEditorChange(editorText)
     }
-    const current = updatedEntry(currentState(), { scrollPosition: scroller.scrollTop })
+    const current = updatedEntry(currentState(), scrollStamp(scroller.scrollTop))
     replaceState(current)
     const targetTop = scrollTopOf(headerdiv)
     const top = Object.assign(_.cloneDeep(current), {
       scrollPosition: targetTop,
+      scrollBase: headerdiv ? targetTop : undefined,
       final: true,
       scrolledToTop: true, // the entry Down undoes (scrollBackWithHistory)
     })
@@ -2466,7 +2479,8 @@
     if (!current?.scrolledToTop || !scrolledToTop()) return false // only the undo of an Up, at its top
     if (!previous || (previous.editorText || '') != (current.editorText || '')) return false
     if ((editorText || '') != (current.editorText || '')) return false // a query typed, not yet in the entry
-    if (!((previous.scrollPosition ?? -Infinity) > scroller.scrollTop + 2)) return false
+    const previousTop = headerdiv ? adjustedScrollPosition(previous, scrollTopOf(headerdiv)) : previous.scrollPosition
+    if (!((previousTop ?? -Infinity) > scroller.scrollTop + 2)) return false
     noteReaderScroll()
     scrollBackPending = true
     scrollBackTimer = setTimeout(() => (scrollBackPending = false), 1000)
@@ -2499,10 +2513,10 @@
       scrollTo(y) // no entry where the session has no place in the browser's history
       return true
     }
-    const current = updatedEntry(currentState(), { scrollPosition: scroller.scrollTop })
+    const current = updatedEntry(currentState(), scrollStamp(scroller.scrollTop))
     replaceState(current)
     const moved = Object.assign(_.cloneDeep(current), {
-      scrollPosition: y,
+      ...scrollStamp(y),
       final: true,
       scrolledToTop: false, // never an Up's entry, whatever the entry it was cloned from (review 0 B1)
     })
@@ -4378,7 +4392,7 @@
     // `stopWork` during a pending return preserve the right scroll position (review 0 of linked_step_1129)
     const channelDepartureScroll =
       channelStep && !forceNewStateOnEditorChange && !replaceStateOnEditorChange && !launchStateOnEditorChange && !launchKeeps() && headerScrolled && !popStateScrollPending
-        ? scroller.scrollTop
+        ? scrollStamp(scroller.scrollTop)
         : undefined
     // a launch's keep of its entry ends HERE, where the query that replaces the address's is APPLIED (accepted
     // as the page's view), and not at the user's input: a typed query waits in the debounce, and until one is
@@ -4414,7 +4428,7 @@
         // as it launched, or the address's query; Back to the first view then scrolled to the page's very
         // top, far above the MindBox (the owner, 2026-11-17). an entry without a position restores to the
         // header (onPopState)
-        scrollPosition: headerScrolled ? scroller.scrollTop : undefined,
+        ...scrollStamp(headerScrolled ? scroller.scrollTop : undefined),
         final,
         intro,
       })
@@ -4430,6 +4444,7 @@
           run?: number
           index?: number
           scrollPosition?: number
+          scrollBase?: number
           scrolledToTop?: boolean
           intro?: boolean
         } | null = positionUnknown
@@ -4468,7 +4483,7 @@
           const next = state ?? view()
           if (step) next.final = true
           if (mode == 'push') {
-            if (step && channelDepartureScroll !== undefined && !historyOffEntry()) replaceState(updatedEntry(currentState(), { scrollPosition: channelDepartureScroll }))
+            if (step && channelDepartureScroll !== undefined && !historyOffEntry()) replaceState(updatedEntry(currentState(), channelDepartureScroll))
             pushState(next)
           }
           else if (mode != 'none') {
@@ -4479,7 +4494,10 @@
             // corrected it (review 0 of reload_rerank: Back onto the launch's entry saved at 700 px from a
             // view at 200 px, a listener's touch in the frames before the restore scrolls, Forward, Back:
             // 200 px). The select's write of the position left keeps out of that interval too (selectItem)
-            if (restoring && same) next.scrollPosition = shown?.scrollPosition
+            if (restoring && same) {
+              next.scrollPosition = shown?.scrollPosition
+              next.scrollBase = shown?.scrollBase
+            }
             // and what the entry holds of its own stays with it when the write is not the user's, and on the
             // launch's first view (`first`): only the view is new. Its `final`, its mark of an Up
             // (scrolledToTop: without it Down no longer undoes the Up that made the entry) and the narration's
@@ -5088,9 +5106,17 @@
       // first paint — then run the two-frame update_dom() pass afterwards to correct late-arriving layouts
       // or stale queued scrolls unless new reader scroll input intervened (readerScrollSeq)
       const scrollPosition = state.scrollPosition
+      const scrollBase = state.scrollBase
       const token = popStateScrollToken
       popStateScrollPending = true // no departure is read off the departed view before the early scroll lands (onScroll)
-      const applyScroll = () => scrollTo(toTop ? scrollTopOf(headerdiv) : (scrollPosition ?? scrollTopOf(headerdiv)))
+      const applyScroll = () => {
+        const headerTop = scrollTopOf(headerdiv)
+        scrollTo(
+          toTop
+            ? headerTop
+            : ((headerdiv ? adjustedScrollPosition({ scrollPosition, scrollBase }, headerTop) : scrollPosition) ?? headerTop)
+        )
+      }
       tick().then(() => {
         if (token != popStateScrollToken) return
         requestAnimationFrame(() => {
@@ -7497,12 +7523,6 @@
           const lost = item => unsaved(item) || hasLocalIntent(item)
           if (items.some(lost) || reloadHolds.size > 0 || hiddenPersistence.owesAny()) {
             return alert('/_scroller: save edits and wait for pending saves or pushes before switching scroller.')
-          }
-          // Protect an unrelated draft in the live MindBox across command-link and _create invocations
-          // (editorText alone can be replaced transiently by _create); keep synthetic Enter working.
-          const liveDraft = (textArea(-1)?.value ?? '').trim()
-          if (liveDraft && liveDraft !== '/_scroller') {
-            return alert('/_scroller: clear or save the MindBox draft before switching scroller.')
           }
           const stale = staleScrollerItems(items)
           if (stale.length > 0) {
@@ -10240,7 +10260,7 @@
     textArea(-1)?.blur()
     forgetMindboxRestore()
     if (!isSelected(item)) {
-      if (headerScrolled && !popStateScrollPending) updateState({ scrollPosition: scroller.scrollTop })
+      if (headerScrolled && !popStateScrollPending) updateState(scrollStamp(scroller.scrollTop))
       forceNewStateOnEditorChange = true // a new entry, like a tag's click
       finalizeStateOnEditorChange = true // kept by a reload and by a query typed afterwards
       tick().then(() => editor.setSelection(editorText.length, editorText.length))
@@ -10635,7 +10655,7 @@
       historyUpdateTimer = setTimeout(() => {
         historyUpdatePending = false
         // console.debug("updating history.state.scrollPosition", document.body.scrollTop);
-        updateState({ scrollPosition: scroller.scrollTop }, armed) // dropped when the view changed under the timer
+        updateState(scrollStamp(scroller.scrollTop), armed) // dropped when the view changed under the timer
       }, 250)
     }
   }
@@ -11037,7 +11057,7 @@
     stepRecentWalkBack,
     type RecentWalk,
   } from '../recent_descendant'
-  import { SessionEntries, decodedFragment, launchAnchor, launchIdentity, ownEntry, startupPlace, stopReturn, updatedEntry, INPUT_EVENTS, inputActive, channelMessageActive, launchQuery, writeMode } from '../history_entries'
+  import { SessionEntries, adjustedScrollPosition, decodedFragment, launchAnchor, launchIdentity, ownEntry, startupPlace, stopReturn, updatedEntry, INPUT_EVENTS, inputActive, channelMessageActive, launchQuery, writeMode } from '../history_entries'
   import {
     NOTIFICATION_CLICK_TYPE,
     attachNotificationRelayHandshake,
