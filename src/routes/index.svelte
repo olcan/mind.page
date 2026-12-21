@@ -2533,6 +2533,10 @@
       0,
       y + scrollOffset(innerHeight, document.body.offsetHeight, document.documentElement.clientWidth, visualViewport),
     )
+    if (ios && headerScrolled && headerdiv && trackedHeaderTop !== null) {
+      const headerTop = scrollTopOf(headerdiv)
+      if (headerTop === trackedHeaderTop) restedAtHeader = Math.abs(scroller.scrollTop - headerTop) <= 2
+    }
     // console.trace()
   }
 
@@ -2560,6 +2564,55 @@
     itemsdiv.style.setProperty('--view-height', viewHeight + 'px') // (the first column's least height, in the styles)
     lastViewHeight = viewHeight
     if (!skip_scroll) scrollTo(prevScrollTop + (padding - prevPadding) * appliedZoom) // both paddings are local pixels
+  }
+
+  // On iOS, keep a page resting at the header aligned when the first column's padding changes.
+  // Rest is established only by the headerScrolled latch, zoom sync, and scrolling while the
+  // header's top matches `trackedHeaderTop`; the observer only keeps or clears it.
+  let trackedHeaderTop: number | null = null
+  let restedAtHeader = false
+
+  function syncHeaderTop() {
+    if (!ios || !headerdiv) return
+    trackedHeaderTop = scrollTopOf(headerdiv)
+    restedAtHeader = headerScrolled && Math.abs(scroller.scrollTop - trackedHeaderTop) <= 2
+  }
+
+  function holdHeaderOnPaddingChange() {
+    if (!headerdiv) return
+    const prevHeaderTop = trackedHeaderTop
+    const nextHeaderTop = scrollTopOf(headerdiv)
+    trackedHeaderTop = nextHeaderTop
+    if (!restedAtHeader) return
+    if (!headerScrolled || prevHeaderTop === null || nextHeaderTop === prevHeaderTop) return
+    const active = document.activeElement
+    const fieldFocused = !!active && active !== document.body && active !== document.documentElement
+    const vv = window.visualViewport
+    const pinched = !!vv && vv.width > 0 && Math.abs(document.documentElement.clientWidth - vv.width) >= 1
+    if (
+      !popStateScrollPending &&
+      !fieldFocused &&
+      !pinched &&
+      Math.abs(scroller.scrollTop - prevHeaderTop) <= 2 &&
+      Math.abs(scroller.scrollTop - nextHeaderTop) > 0.5
+    ) {
+      scroller.scrollTo(0, nextHeaderTop)
+    }
+    restedAtHeader = Math.abs(scroller.scrollTop - nextHeaderTop) <= 2
+  }
+
+  function observeHeaderPadding(node: HTMLElement, active: boolean) {
+    if (!active || typeof ResizeObserver == 'undefined') return
+    syncHeaderTop()
+    const observer = new ResizeObserver(holdHeaderOnPaddingChange)
+    observer.observe(node)
+    return {
+      destroy() {
+        observer.disconnect()
+        trackedHeaderTop = null
+        restedAtHeader = false
+      },
+    }
   }
 
   function getDocumentWidth() {
@@ -2663,6 +2716,7 @@
       lastZoomElem = itemsdiv
       lastAppliedZoom = nextZoom
       if (wasAtTop && headerdiv && itemsdiv.style.zoom != prevZoom) scrollTo(scrollTopOf(headerdiv))
+      if (ios && itemsdiv.style.zoom != prevZoom) syncHeaderTop()
     }
     const documentWidth = getDocumentWidth()
     // a reflow (a window resize, a rotation, a zoom): the layouts of its window correct the target's position
@@ -2780,6 +2834,7 @@
       // observed live 2026-08-31 (scrollTop 1251.82 vs offsetTop 1253), which left
       // headerScrolled false forever and the loading overlay opaque over a fine page
       headerScrolled = scroller.scrollTop >= headerTop - 2
+      if (ios && headerScrolled) syncHeaderTop()
     }
 
     // from this point we try to auto-scroll for layout changes
@@ -10610,7 +10665,10 @@
     if (!headerdiv) return
     if (translucent) cutHeaderButtons() // (read before the paddings below are written; they keep the buttons' height)
     // adjust header button text based on scroll position if visible
-    const y = scroller.scrollTop - scrollTopOf(headerdiv)
+    const headerTop = scrollTopOf(headerdiv)
+    const y = scroller.scrollTop - headerTop
+    if (ios && headerScrolled && trackedHeaderTop !== null && headerTop === trackedHeaderTop)
+      restedAtHeader = Math.abs(y) <= 2
     if (y < 24) {
       document.querySelectorAll('.header .button').forEach((button: HTMLElement) => {
         const top_padding = 15 + Math.max(Math.min(0, y), -8)
@@ -15365,7 +15423,7 @@
         class:focused
         class:editorFocused
       >
-        <div class="column-padding" on:mousedown={onColumnPaddingMouseDown}></div>
+        <div class="column-padding" on:mousedown={onColumnPaddingMouseDown} use:observeHeaderPadding={ios && column == 0}></div>
         {#if column == 0}
           <div class="header" bind:this={headerdiv} on:click={() => textArea(-1).focus()}>
             <div class="header-container" class:focused={editorFocused} use:observeHeaderTopEdge>

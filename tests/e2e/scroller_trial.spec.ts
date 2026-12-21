@@ -255,9 +255,9 @@ test('lifecycle: /_scroller refuses ineligible/dirty/pending/owed-hidden/stale s
     await page.evaluate(() => window._item('#todoer', true)?.delete(false))
     await waitAllSaved(page)
 
-    // 3e. MindBox holding text no longer blocks /_scroller: BOTH a confirmed inline command link and the
-    //     typed command go on to the chooser; plain-text MindBox input is not put in the URL hash, so the
-    //     reload clears the box to ''
+    // 3e. MindBox holding text no longer blocks /_scroller: a confirmed inline command link runs while
+    //     the box holds plain-text 'scdraft' (not stored in the URL hash, so the reload clears the box
+    //     to ''); the empty-box check after typed /_scroller is in step 4 below
     const beforeLinkInit = await page.evaluate(() => window._init_time)
     await focusMindbox(page)
     await mindbox(page).fill('scdraft')
@@ -284,21 +284,6 @@ test('lifecycle: /_scroller refuses ineligible/dirty/pending/owed-hidden/stale s
       await mindbox(page).inputValue(),
       'plain-text query in MindBox is cleared across reload (not stored in URL hash)',
     ).toBe('')
-
-    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
-    await expect.poll(() => page.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
-    const beforeTypedInit = await page.evaluate(() => window._init_time)
-    await focusMindbox(page)
-    await mindbox(page).fill('scdraft')
-    expect(await mindbox(page).inputValue(), 'premise: MindBox holds text before typed command').toBe('scdraft')
-    settling = true
-    const typedChooser = await launchScroller(page)
-    await typedChooser.locator('[data-scroller-choice="body"]').click()
-    await waitForApp(page)
-    settling = false
-    await expect(typedChooser).toHaveCount(0)
-    expect(await page.evaluate(() => window._init_time), 'typed /_scroller reloaded document').not.toBe(beforeTypedInit)
-    expect(await mindbox(page).inputValue(), 'typed /_scroller text is cleared across reload').toBe('')
     await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
     await expect.poll(() => page.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
 
@@ -408,6 +393,7 @@ test('lifecycle: /_scroller refuses ineligible/dirty/pending/owed-hidden/stale s
     await waitForApp(page)
     settling = false
     await expect(chooser).toHaveCount(0)
+    expect(await mindbox(page).inputValue(), 'typed /_scroller text is cleared across reload').toBe('')
     expect(await page.evaluate(() => [window._scroller_mode, document.documentElement.dataset.scroller ?? null])).toEqual([
       'body',
       null,
@@ -1199,8 +1185,8 @@ test('chooser refuses Page mode when visualViewport height is more than 24 px be
     // Trusted tap on "Try Page once" refuses, shows the exact plain line, keeps chooser open, sets no attribute
     await chooser.locator('[data-scroller-choice="page"]').click()
     const expectedMsg =
-      'This window reports a view of 462 points in a window of 900. ' +
-      'In page mode the toolbar would travel here, so it stays off. Try in another window.'
+      'Page mode stays off. Only 462 of 900 pixels are visible, ' +
+      'so the toolbar could scroll out of view. Continue with Body or try another window.'
     await expect(notice, 'refusal line is visible').toBeVisible()
     await expect(notice).toHaveText(expectedMsg)
     await expect(chooser, 'chooser stays open with Body choice').toBeVisible()
@@ -1271,22 +1257,27 @@ test('saved scroll position and Up/Down top entry survive an 85vh padding height
   }
 
   const waitHistorySettled = async (label: string) => {
-    await expect
-      .poll(
-        () =>
-          page.evaluate(() => {
-            const w = window as unknown as {
-              _history_update_pending?: boolean
-              _popstate_scroll_pending?: boolean
-            }
-            return !w._history_update_pending && !w._popstate_scroll_pending
-          }),
-        { timeout: 10_000, message: `${label}: history/popstate settled` },
-      )
-      .toBe(true)
+    const waitIdle = async (phase: string) => {
+      await expect
+        .poll(
+          () =>
+            page.evaluate(() => {
+              const w = window as unknown as {
+                _history_update_pending?: boolean
+                _popstate_scroll_pending?: boolean
+              }
+              return !w._history_update_pending && !w._popstate_scroll_pending
+            }),
+          { timeout: 10_000, message: `${label} (${phase}): history/popstate settled` },
+        )
+        .toBe(true)
+    }
+    await waitIdle('before frames')
     await page.evaluate(async () => {
       for (let i = 0; i < 3; i++) await new Promise(r => requestAnimationFrame(r))
     })
+    // A scroll event from popstate/resize can arrive during those frames and arm the 250 ms save
+    await waitIdle('after frames')
   }
 
   const verifyMode = async (mode: 'body' | 'page') => {
@@ -1370,22 +1361,43 @@ test('saved scroll position and Up/Down top entry survive an 85vh padding height
       `${mode}: header remains at top after growth`,
     ).toBeLessThanOrEqual(2)
 
-    // 1. Plain Back onto the entry saved at height 600 (scrollBase ~ 510, current headerTop2 ~ 850)
-    await page.evaluate(() => history.back())
+    // 1. Immediately after the first growth, assert the previous entry in _history still holds the
+    //    ~660-at-~510 pair (raw position < current headerTop2 ~850), then press Down: adjusted
+    //    comparison (660 + 340 = 1000 > 850 + 2) must undo Up and restore #sb_ref within 2 px.
+    const prevEntry = await page.evaluate(idx => {
+      const h = (window as unknown as { _history: ({ scrollPosition?: number; scrollBase?: number } | undefined)[] })._history
+      return h[idx] ? { scrollPosition: h[idx]?.scrollPosition, scrollBase: h[idx]?.scrollBase } : null
+    }, savedSnap.idx)
+    expect(prevEntry, `${mode}: previous entry present in _history`).not.toBeNull()
+    expect(
+      Math.abs(prevEntry!.scrollPosition! - (headerTop1 + targetOffset)),
+      `${mode}: previous _history scrollPosition stays near ${headerTop1 + targetOffset} (got ${prevEntry!.scrollPosition})`,
+    ).toBeLessThanOrEqual(2)
+    expect(
+      Math.abs(prevEntry!.scrollBase! - headerTop1),
+      `${mode}: previous _history scrollBase stays near ${headerTop1} (got ${prevEntry!.scrollBase})`,
+    ).toBeLessThanOrEqual(2)
+    expect(
+      prevEntry!.scrollPosition!,
+      `${mode}: previous raw scrollPosition (${prevEntry!.scrollPosition}) is well below current headerTop2 (${headerTop2})`,
+    ).toBeLessThan(headerTop2 - 100)
+
+    await page.keyboard.press('Control+Alt+ArrowDown')
     await expect
       .poll(() => page.evaluate(() => (window as unknown as { _history_index: number })._history_index), {
         timeout: 5_000,
+        message: `${mode}: Down undoes Up even when previous raw scrollPosition < new headerTop`,
       })
       .toBe(savedSnap.idx)
-    await waitHistorySettled(`${mode} Back at 1000`)
-    const refTopAfterBack = await page.evaluate(() => window._item('#sb_ref', true)!.elem!.getBoundingClientRect().top)
+    await waitHistorySettled(`${mode} Down undo at 1000`)
+    const refTopAfterDown = await page.evaluate(() => window._item('#sb_ref', true)!.elem!.getBoundingClientRect().top)
     expect(
-      Math.abs(refTopAfterBack - savedSnap.refTop),
-      `${mode}: #sb_ref stays within 2 px after height +400 (pad +${padDeltaGrow}) + Back: before=${savedSnap.refTop.toFixed(1)}, after=${refTopAfterBack.toFixed(1)}, diff=${(refTopAfterBack - savedSnap.refTop).toFixed(1)}`,
+      Math.abs(refTopAfterDown - savedSnap.refTop),
+      `${mode}: #sb_ref stays within 2 px after height +400 (pad +${padDeltaGrow}) + Down: before=${savedSnap.refTop.toFixed(1)}, after=${refTopAfterDown.toFixed(1)}, diff=${(refTopAfterDown - savedSnap.refTop).toFixed(1)}`,
     ).toBeLessThanOrEqual(2)
 
-    // 2. While on the lower entry, shrink window height 1000 -> 700 (-300 px -> ~-255 px padding), then Forward
-    //    onto the Up entry (which still carries its stamp from height 1000): must stay at the top!
+    // 2. While on the lower entry, shrink window height 1000 -> 700 (-300 px -> ~-255 px padding), then
+    //    Forward onto the Up entry (which still carries its ~850-at-~850 stamp from height 1000) and Back.
     await page.setViewportSize({ width: 700, height: 700 })
     const headerTop3 = await waitHeaderHeight(700, `${mode} shrunk 700`)
     const padDeltaShrink = headerTop3 - headerTop2
@@ -1408,24 +1420,17 @@ test('saved scroll position and Up/Down top entry survive an 85vh padding height
       `${mode}: Up entry keeps scrolledToTop mark after Forward`,
     ).toBe(true)
 
-    // 3. Grow height again 700 -> 1000 (+255 px padding) while on the Up entry; previous entry sits at ~595+150=745 < 850.
-    //    Pressing Down must still undo Up (adjusted comparison 745 + 255 = 1000 > 850 + 2) and restore #sb_ref within 2 px.
-    await page.setViewportSize({ width: 700, height: 1000 })
-    const headerTop4 = await waitHeaderHeight(1000, `${mode} regrown 1000`)
-    expect(Math.abs(headerTop4 - headerTop3 - 0.85 * 300)).toBeLessThanOrEqual(4)
-    await waitHistorySettled(`${mode} regrown 1000 settled`)
-    await page.keyboard.press('Control+Alt+ArrowDown')
+    await page.evaluate(() => history.back())
     await expect
       .poll(() => page.evaluate(() => (window as unknown as { _history_index: number })._history_index), {
         timeout: 5_000,
-        message: `${mode}: Down undoes Up even when previous raw scrollPosition < new headerTop`,
       })
       .toBe(savedSnap.idx)
-    await waitHistorySettled(`${mode} Down undo settled`)
-    const refTopAfterDown = await page.evaluate(() => window._item('#sb_ref', true)!.elem!.getBoundingClientRect().top)
+    await waitHistorySettled(`${mode} Back at 700`)
+    const refTopAfterBack = await page.evaluate(() => window._item('#sb_ref', true)!.elem!.getBoundingClientRect().top)
     expect(
-      Math.abs(refTopAfterDown - savedSnap.refTop),
-      `${mode}: #sb_ref stays within 2 px after Down undo: before=${savedSnap.refTop.toFixed(1)}, after=${refTopAfterDown.toFixed(1)}`,
+      Math.abs(refTopAfterBack - savedSnap.refTop),
+      `${mode}: #sb_ref stays within 2 px after shrink + Forward + Back: before=${savedSnap.refTop.toFixed(1)}, after=${refTopAfterBack.toFixed(1)}, diff=${(refTopAfterBack - savedSnap.refTop).toFixed(1)}`,
     ).toBeLessThanOrEqual(2)
   }
 
@@ -1464,6 +1469,229 @@ test('saved scroll position and Up/Down top entry survive an 85vh padding height
     await waitForApp(page)
     settling = false
     await revealAllItems(page, '#sb_ref')
+    await verifyMode('page')
+
+    expect(pageErrors, 'no unexpected pageerrors').toEqual([])
+  } finally {
+    await ctx.close()
+    await cleanupAccount(adminSnapshot)
+  }
+})
+
+
+test('iPhone setup: header stays within 2 px when 85vh padding changes after load, while reader-scrolled and focused states stay put, in Body and Page mode', async ({
+  browser,
+  browserName,
+}) => {
+  const adminSnapshot = await snapshotAccount(ADMIN.uid)
+  let settling = false
+  const pageErrors: string[] = []
+  const isAbort = makeWebKitAbortFilter(browserName, () => settling)
+
+  const ctx = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 2,
+    hasTouch: true,
+    userAgent: IPHONE_UA,
+  })
+  // Only mocks iOS platform detection (never sets any scroller state)
+  await ctx.addInitScript(() => Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' }))
+  const phone = await ctx.newPage()
+  phone.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+
+  const waitFrames = () =>
+    phone.evaluate(
+      () => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+    )
+
+  const measure = () =>
+    phone.evaluate(() => {
+      const pad = document.querySelector<HTMLElement>('.column:first-child .column-padding')!
+      const header = document.querySelector<HTMLElement>('.header')!
+      const scroller = window._scroller!()
+      return {
+        mode: window._scroller_mode,
+        padHeight: pad.offsetHeight,
+        padInlineHeight: pad.style.height,
+        headerTop: header.offsetTop,
+        headerRectTop: header.getBoundingClientRect().top,
+        scrollTop: scroller.scrollTop,
+        activeId: document.activeElement?.id ?? '',
+      }
+    })
+
+  const waitPaddingNear = async (expectedHeight: number, label: string) => {
+    const expectedPad = 0.85 * expectedHeight
+    await expect
+      .poll(
+        () =>
+          phone.evaluate(
+            exp => Math.abs(document.querySelector<HTMLElement>('.column:first-child .column-padding')!.offsetHeight - exp),
+            expectedPad,
+          ),
+        {
+          timeout: 10_000,
+          message: `${label}: .column-padding offsetHeight reaches ~${expectedPad}`,
+        },
+      )
+      .toBeLessThanOrEqual(4)
+    await waitFrames()
+  }
+
+  const verifyMode = async (mode: 'body' | 'page') => {
+    // Runs right after load has put the page at the header, before ANY navigation and ANY scroll
+    await waitFrames()
+    const before = await measure()
+    expect(before.mode, `${mode}: active scroller mode`).toBe(mode)
+    expect(before.padInlineHeight, `${mode}: iOS leaves .column-padding on CSS 85vh`).toBe('')
+    expect(Math.abs(before.padHeight - 0.85 * 844), `${mode}: initial 85vh padding`).toBeLessThanOrEqual(4)
+    expect(Math.abs(before.headerRectTop), `${mode}: load rests at header top`).toBeLessThanOrEqual(2)
+
+    // 1. Grow viewport height 844 -> 1044 (+200 px -> ~+170 px in 85vh padding) before any navigation/scroll
+    await phone.setViewportSize({ width: 390, height: 1044 })
+    await waitPaddingNear(1044, `${mode} grown 1044`)
+    const afterGrow = await measure()
+    const padDeltaGrow = afterGrow.padHeight - before.padHeight
+    expect(
+      Math.abs(padDeltaGrow - 0.85 * 200),
+      `${mode}: 85vh padding grew by ~170 px (got ${padDeltaGrow})`,
+    ).toBeLessThanOrEqual(4)
+    expect(
+      Math.abs(afterGrow.headerRectTop),
+      `${mode}: header stays within 2 px of top after 85vh growth (+${padDeltaGrow} px): rectTop=${afterGrow.headerRectTop.toFixed(1)}, headerTop=${afterGrow.headerTop}, scrollTop=${afterGrow.scrollTop.toFixed(1)}`,
+    ).toBeLessThanOrEqual(2)
+
+    // Shrink back 1044 -> 844 (-200 px -> ~-170 px in 85vh padding) while still resting at header
+    await phone.setViewportSize({ width: 390, height: 844 })
+    await waitPaddingNear(844, `${mode} shrunk 844`)
+    const afterShrink = await measure()
+    expect(
+      Math.abs(afterShrink.headerRectTop),
+      `${mode}: header stays within 2 px of top after 85vh shrink: rectTop=${afterShrink.headerRectTop.toFixed(1)}`,
+    ).toBeLessThanOrEqual(2)
+
+    // 2. Counterpart: after a small reader scroll away (+6 px, just past the 2 px band), the same height
+    //    growth leaves scrollTop as it is; likewise after a +120 px scroll away across a height shrink
+    await phone.evaluate(() => {
+      const header = document.querySelector<HTMLElement>('.header')!
+      window._scroller!().scrollTop = header.offsetTop + 6
+    })
+    await waitFrames()
+    const smallScrolledBefore = await measure()
+    expect(
+      smallScrolledBefore.scrollTop - smallScrolledBefore.headerTop,
+      `${mode}: premise: reader scrolled ~6 px below header`,
+    ).toBeGreaterThanOrEqual(5)
+    expect(
+      smallScrolledBefore.scrollTop - smallScrolledBefore.headerTop,
+      `${mode}: premise: reader scrolled only a few px past 2 px band`,
+    ).toBeLessThanOrEqual(8)
+
+    // Multi-step growth passing through the reader's scroll position (844 -> 851 puts header top ~723,
+    // matching the reader's 723) must not turn a stationary reader into one following the header on 851 -> 1044
+    await phone.setViewportSize({ width: 390, height: 851 })
+    await waitPaddingNear(851, `${mode} small-scrolled step 851`)
+    const smallScrolledMid = await measure()
+    expect(
+      Math.abs(smallScrolledMid.headerTop - smallScrolledBefore.scrollTop),
+      `${mode}: intermediate 851 height brings header top within 2 px of reader scroll (headerTop=${smallScrolledMid.headerTop}, reader=${smallScrolledBefore.scrollTop.toFixed(1)})`,
+    ).toBeLessThanOrEqual(2)
+    expect(
+      Math.abs(smallScrolledMid.scrollTop - smallScrolledBefore.scrollTop),
+      `${mode}: intermediate 851 height leaves reader scroll unchanged (before=${smallScrolledBefore.scrollTop.toFixed(1)}, mid=${smallScrolledMid.scrollTop.toFixed(1)})`,
+    ).toBeLessThanOrEqual(1)
+
+    await phone.setViewportSize({ width: 390, height: 1044 })
+    await waitPaddingNear(1044, `${mode} small-scrolled grown 1044`)
+    const smallScrolledAfter = await measure()
+    expect(
+      Math.abs(smallScrolledAfter.padHeight - smallScrolledBefore.padHeight - 0.85 * 200),
+      `${mode}: 85vh padding grew by ~170 px while scrolled away`,
+    ).toBeLessThanOrEqual(4)
+    expect(
+      Math.abs(smallScrolledAfter.scrollTop - smallScrolledBefore.scrollTop),
+      `${mode}: +6 px reader scroll stays put across 85vh growth (before=${smallScrolledBefore.scrollTop.toFixed(1)}, after=${smallScrolledAfter.scrollTop.toFixed(1)})`,
+    ).toBeLessThanOrEqual(1)
+
+    await phone.evaluate(() => {
+      const header = document.querySelector<HTMLElement>('.header')!
+      window._scroller!().scrollTop = header.offsetTop + 120
+    })
+    await waitFrames()
+    const farScrolledBefore = await measure()
+    expect(
+      farScrolledBefore.scrollTop - farScrolledBefore.headerTop,
+      `${mode}: premise: reader scrolled ~120 px below header`,
+    ).toBeGreaterThanOrEqual(115)
+
+    await phone.setViewportSize({ width: 390, height: 844 })
+    await waitPaddingNear(844, `${mode} far-scrolled shrunk 844`)
+    const farScrolledAfter = await measure()
+    expect(
+      Math.abs(farScrolledAfter.scrollTop - farScrolledBefore.scrollTop),
+      `${mode}: +120 px reader scroll stays put across 85vh shrink (before=${farScrolledBefore.scrollTop.toFixed(1)}, after=${farScrolledAfter.scrollTop.toFixed(1)})`,
+    ).toBeLessThanOrEqual(1)
+
+    // 3. Focused MindBox guard: while resting at the header with MindBox focused, the same change does not scroll
+    await phone.evaluate(() => {
+      const header = document.querySelector<HTMLElement>('.header')!
+      window._scroll_to(header.offsetTop)
+    })
+    await waitFrames()
+    await focusMindbox(phone)
+    await waitFrames()
+    const focusedBefore = await measure()
+    expect(focusedBefore.activeId, `${mode}: premise: MindBox focused`).toBe('textarea-mindbox')
+    expect(Math.abs(focusedBefore.headerRectTop), `${mode}: premise: resting at header before focused resize`).toBeLessThanOrEqual(2)
+
+    await phone.setViewportSize({ width: 390, height: 1044 })
+    await waitPaddingNear(1044, `${mode} focused grown 1044`)
+    const focusedAfter = await measure()
+    expect(focusedAfter.activeId, `${mode}: MindBox stays focused across 85vh growth`).toBe('textarea-mindbox')
+    expect(
+      Math.abs(focusedAfter.scrollTop - focusedBefore.scrollTop),
+      `${mode}: focused MindBox stays put across 85vh growth (before=${focusedBefore.scrollTop.toFixed(1)}, after=${focusedAfter.scrollTop.toFixed(1)})`,
+    ).toBeLessThanOrEqual(1)
+
+    if (mode === 'body') {
+      await phone.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+      await phone.setViewportSize({ width: 390, height: 844 })
+      await waitPaddingNear(844, `${mode} end 844`)
+    }
+  }
+
+  try {
+    await prepareAdminPersonal(phone, '/')
+    await expect.poll(() => phone.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+
+    // Create tall notes so even minimal hideIndex right after reload has >500 px of scroll room past headerTop
+    const notes = Array.from({ length: 4 }, (_, i) => {
+      const idx = 4 - i
+      const lines = Array.from({ length: 30 }, (_, l) => `Line ${l + 1} of iPhone header-hold filler ${idx}.`).join('\n')
+      return `#pt_fill_${idx} #_pin\n${lines}`
+    })
+    await phone.evaluate(async texts => {
+      for (const t of texts) {
+        window._create(t)
+        await new Promise(r => setTimeout(r, 5))
+      }
+    }, notes)
+    await waitAllSaved(phone)
+
+    // Body mode: fresh plain reload (no navigation, no scroll after load)
+    settling = true
+    await phone.reload()
+    await waitForApp(phone)
+    settling = false
+    await verifyMode('body')
+
+    // Page mode: fresh load via /_scroller + trusted tap on "Try Page once"
+    await expect.poll(() => phone.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    settling = true
+    const chooser = await launchScroller(phone)
+    await chooser.locator('[data-scroller-choice="page"]').click()
+    await waitForApp(phone)
+    settling = false
     await verifyMode('page')
 
     expect(pageErrors, 'no unexpected pageerrors').toEqual([])

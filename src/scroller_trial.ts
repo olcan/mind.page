@@ -110,8 +110,8 @@ export function pageModeViewportRefusal(
   if (Math.abs(layoutWidth - width) >= 1) return null
   if (innerHeight - height <= SCROLLER_VIEWPORT_GAP_PX) return null
   return (
-    `This window reports a view of ${Math.round(height)} points in a window of ${Math.round(innerHeight)}. ` +
-    'In page mode the toolbar would travel here, so it stays off. Try in another window.'
+    `Page mode stays off. Only ${Math.round(height)} of ${Math.round(innerHeight)} pixels are visible, ` +
+    'so the toolbar could scroll out of view. Continue with Body or try another window.'
   )
 }
 
