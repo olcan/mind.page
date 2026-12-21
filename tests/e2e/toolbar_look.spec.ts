@@ -9,8 +9,10 @@ import { expect, test, type Page } from '@playwright/test'
 import { mkdirSync } from 'fs'
 import { dirname, resolve } from 'path'
 import { fileURLToPath } from 'url'
-import { mindbox, settled } from './editor_helpers.js'
+import { SCROLLER_CHOOSER_ID } from '../../src/scroller_trial.js'
+import { focusMindbox, mindbox, settled } from './editor_helpers.js'
 import {
+  ADMIN,
   FAKE_GITHUB_TOKEN,
   firestore,
   install,
@@ -73,6 +75,18 @@ async function cleanAccount(uid: string) {
 }
 
 const cleanup = () => cleanAccount(USER.uid)
+
+// Ignore only WebKit's synthetic Firestore WebChannel abort during reloads.
+function isWebKitReloadAbort(browserName: string, reloading: boolean, err: Error) {
+  const host = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+  return (
+    browserName === 'webkit' &&
+    reloading &&
+    (err.message.startsWith(`/${host}/google.firestore.v1.Firestore/`) ||
+      err.message.startsWith(`Fetch API cannot load http://${host}/google.firestore.v1.Firestore/`)) &&
+    /\/(Listen|Write)\/channel\?.* due to access control checks\.$/.test(err.message)
+  )
+}
 
 async function setupPhoneToolbar(
   page: Page,
@@ -189,12 +203,12 @@ function readToolbarLook(page: Page, cropTop: number) {
       }
     }
 
-    const backdrops: Record<string, { left: number; right: number; width: number }> = {}
+    const backdrops: Record<string, { left: number; top: number; right: number; bottom: number; width: number }> = {}
     for (const cls of ['key-buttons-bg-pane', 'key-buttons-bg-floor']) {
       const el = document.querySelector<HTMLElement>(`.key-buttons-bg > .${cls}`)
       if (isShown(el)) {
         const r = el.getBoundingClientRect()
-        backdrops[cls] = { left: r.left, right: r.right, width: r.width }
+        backdrops[cls] = { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width }
       }
     }
 
@@ -222,22 +236,9 @@ test('phone lower toolbar look across 669x951, 334x951, and 402x874 (Chromium an
   })
   const page = await context.newPage()
   const pageErrors: string[] = []
-  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
   let reloading = false
-  // WebKit emits a synthetic `pageerror` (`... due to access control checks.`) when a page reload
-  // (sign-in's own reload or the post-install reload) aborts an in-flight cross-origin Firestore
-  // emulator WebChannel stream; ignore only that exact WebKit reload abort while keeping every
-  // other pageerror fatal from page creation through close.
-  const isWebKitReloadAbort = (err: Error) =>
-    browserName === 'webkit' &&
-    reloading &&
-    (err.message.startsWith(`/${emulatorHost}/google.firestore.v1.Firestore/`) ||
-      err.message.startsWith(`Fetch API cannot load http://${emulatorHost}/google.firestore.v1.Firestore/`)) &&
-    /\/(Listen|Write)\/channel\?.* due to access control checks\.$/.test(err.message)
   page.on('dialog', dialog => void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss()))
-  page.on('pageerror', err => {
-    if (!isWebKitReloadAbort(err)) pageErrors.push(err.message)
-  })
+  page.on('pageerror', err => void (!isWebKitReloadAbort(browserName, reloading, err) && pageErrors.push(err.message)))
 
   try {
     await setupPhoneToolbar(
@@ -466,5 +467,388 @@ test('post-pagehide sign at 334x951 stays above simulated keyboard and pan after
   } finally {
     await context.close()
     await cleanAccount(user.uid)
+  }
+})
+
+test('Page mode toolbar lift: placed bounds match fixed baseline, trusted tap, hidden pass-through, page end and shrink, return to fixed, and keyboard-row tap', async ({
+  browser,
+  browserName,
+}) => {
+  const db = firestore()
+  const [snapItems, snapInst, snapUser] = await Promise.all([
+    db.collection('items').where('user', '==', ADMIN.uid).get(),
+    db.collection('instances').where('user', '==', ADMIN.uid).get(),
+    db.collection('users').doc(ADMIN.uid).get(),
+  ])
+  const keepItems = new Set(snapItems.docs.map(d => d.id))
+  const keepInst = new Set(snapInst.docs.map(d => d.id))
+  const context = await browser.newContext({
+    viewport: { width: 669, height: 951 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+    userAgent: PHONE_UA,
+  })
+  const page = await context.newPage()
+  const pageErrors: string[] = []
+  let reloading = false
+  page.on('dialog', d => void (d.type() == 'beforeunload' ? d.accept() : d.dismiss()))
+  page.on('pageerror', err => void (!isWebKitReloadAbort(browserName, reloading, err) && pageErrors.push(err.message)))
+  try {
+    const filler =
+      '#pl_todo_1 #pl_todo_2\n' + Array.from({ length: 90 }, (_, i) => `page lift filler line ${i + 1}`).join('\n')
+    const { firstId, secondId } = await setupPhoneToolbar(
+      page,
+      ADMIN,
+      secretFor(ADMIN, 'page lift phrase'),
+      [
+        ['#pl_todo_1', '#todo first lift todo'],
+        ['#pl_todo_2', '#todo second lift todo'],
+        ['#pl_tall', filler],
+      ],
+      v => (reloading = v),
+    )
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+
+    const chooser = page.locator(`#${SCROLLER_CHOOSER_ID}`)
+    const refusal = page.locator('.background.visible .modal').filter({ hasText: '/_scroller:' })
+    await expect(async () => {
+      if ((await page.evaluate(() => document.activeElement?.id)) !== 'textarea-mindbox') {
+        await focusMindbox(page)
+      }
+      await mindbox(page).fill('/_scroller')
+      await page.keyboard.press('Shift+Enter')
+      await expect(chooser.or(refusal).first()).toBeVisible({ timeout: 15_000 })
+      if (await refusal.isVisible()) {
+        await page.keyboard.press('Escape')
+        await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+        throw new Error('refused')
+      }
+    }).toPass({ timeout: 30_000 })
+
+    reloading = true
+    try {
+      await chooser.locator('[data-scroller-choice="page"]').click()
+      await waitForApp(page)
+    } finally {
+      reloading = false
+    }
+    expect(await page.evaluate(() => document.documentElement.dataset.scroller), 'entered Page mode').toBe('page')
+
+    const firstRow = page.locator(`.todoer-widget .list > .list-item-container[data-id="${firstId}"] .list-item`)
+    await expect(firstRow).toBeVisible({ timeout: 30_000 })
+    await firstRow.evaluate(el => (el as HTMLElement).click())
+    await expect(page.locator('.key-buttons-guests > button[data-guest="down"]')).toBeVisible({ timeout: 20_000 })
+
+    // Clicking firstRow opens #pl_todo_1 (no editor) when reloaded at '/', or enters edit mode when
+    // reloaded at '/#pl_todo_1'. Wait for any deferred _update_dom() editor mount, then press Escape
+    // ONLY while an item editor is actually open (Escape with no open editor clears the MindBox and
+    // resets hideIndex, refolding #pl_tall).
+    await page.evaluate(() => (window as any)._update_dom?.())
+    await settled(page)
+    await expect
+      .poll(
+        async () => {
+          if (await page.evaluate(() => Boolean(document.querySelector('.container.editing')))) {
+            await page.keyboard.press('Escape')
+            return false
+          }
+          return page.evaluate(() => {
+            const active = document.activeElement as HTMLElement | null
+            if (active?.tagName === 'TEXTAREA') {
+              active.blur()
+              return false
+            }
+            return true
+          })
+        },
+        { message: 'no open item editor or focused textarea before baseline', timeout: 5_000 },
+      )
+      .toBe(true)
+
+    let tallId = ''
+    await expect
+      .poll(
+        async () => {
+          tallId = await page.evaluate(() => window._item('#pl_tall', true)?.id ?? '')
+          return Boolean(tallId)
+        },
+        { message: '#pl_tall item present after Page reload', timeout: 15_000 },
+      )
+      .toBe(true)
+    const tallSel = `.column:not(.hidden) .container[data-item-id="${tallId}"] .item`
+    const tallSuperSel = `.column:not(.hidden) .super-container:has(.container[data-item-id="${tallId}"])`
+    const ensureTallVisible = (step: string) =>
+      expect
+        .poll(
+          () =>
+            page.evaluate(s => {
+              const el = document.querySelector<HTMLElement>(s)
+              if (el && el.getBoundingClientRect().height > 0) return true
+              document.querySelector<HTMLElement>('.column:not(.hidden) .toggle.show')?.click()
+              return false
+            }, tallSel),
+          { message: `#pl_tall visible in active column (${step})`, timeout: 15_000 },
+        )
+        .toBe(true)
+
+    await ensureTallVisible('before baseline toolbar look')
+
+    const base = await readToolbarLook(page, 951 - CROP_HEIGHT)
+    expect(base.buttons.map(b => b.name).sort(), 'fixed baseline controls').toEqual(WIDE_CONTROLS)
+
+    const setGap = (gap: number, top: number) =>
+      page.evaluate(
+        ([g, t]) => {
+          const v = window.visualViewport!
+          if (g <= 0) {
+            delete (v as any).height
+            delete (v as any).offsetTop
+          } else {
+            Object.defineProperty(v, 'height', { configurable: true, get: () => window.innerHeight - g })
+            Object.defineProperty(v, 'offsetTop', { configurable: true, get: () => g })
+          }
+          document.documentElement.scrollTop = t
+          v.dispatchEvent(new Event('resize'))
+          v.dispatchEvent(new Event('scroll'))
+        },
+        [gap, top] as const,
+      )
+
+    await ensureTallVisible('before away-tap probe')
+    let tapTop = 0
+    await expect
+      .poll(
+        async () => {
+          const top = await page.evaluate(s => {
+            const el = document.querySelector<HTMLElement>(s)
+            if (!el) {
+              document.querySelector<HTMLElement>('.column:not(.hidden) .toggle.show')?.click()
+              return null
+            }
+            ;(window as any).__plHits = []
+            if (!(el as any).__plListening) {
+              ;(el as any).__plListening = true
+              el.addEventListener(
+                'click',
+                e => {
+                  e.stopPropagation()
+                  ;(window as any).__plHits.push({ away: document.documentElement.dataset.keyButtonsLift })
+                },
+                true,
+              )
+            }
+            const r = el.getBoundingClientRect()
+            if (r.height <= 0) return null
+            return Math.max(620, Math.round(r.top + window.scrollY + r.height / 2 - 925))
+          }, tallSel)
+          if (top === null) return false
+          tapTop = top
+          return true
+        },
+        { message: '#pl_tall present and measurable for away-tap probe', timeout: 15_000 },
+      )
+      .toBe(true)
+    await setGap(469, tapTop)
+
+    const awayInfo = await page.evaluate(() => ({
+      state: document.documentElement.dataset.keyButtonsLift,
+      barHidden: document.querySelector<HTMLElement>('[data-key-buttons="bar"]')?.hidden ?? null,
+      rects: [...document.querySelectorAll<HTMLElement>('body > [data-key-buttons]:not([data-key-buttons="keyboard"])')].map(
+        el => [getComputedStyle(el).display, el.getBoundingClientRect().height],
+      ),
+    }))
+    expect([awayInfo.state, awayInfo.barHidden], 'toolbar enters away on gap scroll without keyboard hiding').toEqual([
+      'away',
+      false,
+    ])
+    expect(awayInfo.rects, 'away hides all 7 pieces with display:none').toEqual(Array(7).fill(['none', 0]))
+    await page.touchscreen.tap(300, 925)
+    expect(await page.evaluate(() => (window as any).__plHits), 'tap on exposed page while away reaches item').toEqual([
+      { away: 'away' },
+    ])
+
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.dataset.keyButtonsLift), { timeout: 5_000 })
+      .toBe('placed')
+    const placed = await readToolbarLook(page, 951 - CROP_HEIGHT)
+    const close = (a: number, b: number) => Math.abs(a - b) <= 1.5
+    expect(
+      await page.evaluate(() => {
+        const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
+        return bar ? getComputedStyle(bar).position : null
+      }),
+      'placed uses position:absolute',
+    ).toBe('absolute')
+    expect(placed.buttons.map(b => b.name).sort(), 'placed controls match baseline').toEqual(WIDE_CONTROLS)
+    expect(placed.buttons.filter(b => !b.hitSelf), 'every placed button hit by elementFromPoint').toEqual([])
+    expect(
+      base.buttons.every(b => {
+        const q = placed.buttons.find(x => x.name === b.name)
+        return Boolean(q) && close(q!.left, b.left) && close(q!.top, b.top) && close(q!.right, b.right) && close(q!.bottom, b.bottom)
+      }),
+      'placed buttons match fixed baseline',
+    ).toBe(true)
+    expect(
+      BACKDROPS.every(cls => {
+        const a = base.backdrops[cls]
+        const q = placed.backdrops[cls]
+        return Boolean(a && q) && close(q!.left, a!.left) && close(q!.top, a!.top) && close(q!.right, a!.right) && close(q!.bottom, a!.bottom)
+      }),
+      'placed backdrops match fixed baseline',
+    ).toBe(true)
+
+    await page.locator('.key-buttons-guests > button[data-guest="down"]').tap()
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            id =>
+              document
+                .querySelector(`.todoer-widget .list > .list-item-container[data-id="${id}"]`)
+                ?.classList.contains('selected') ?? false,
+            secondId,
+          ),
+        { timeout: 5_000 },
+      )
+      .toBe(true)
+
+    await ensureTallVisible('before page-end placement')
+    const sh0 = await page.evaluate(() => document.documentElement.scrollHeight)
+    await setGap(469, sh0 - 951)
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.dataset.keyButtonsLift), { timeout: 5_000 })
+      .toBe('placed')
+    expect(
+      await page.evaluate(() => document.documentElement.scrollHeight),
+      'placing at page end adds no scroll room',
+    ).toBeLessThanOrEqual(sh0 + 1)
+
+    await expect
+      .poll(
+        () =>
+          page.evaluate(s => {
+            const el = document.querySelector<HTMLElement>(s)
+            if (!el) return false
+            el.style.display = 'none'
+            return true
+          }, tallSuperSel),
+        { message: '#pl_tall super-container present before shrink hide', timeout: 5_000 },
+      )
+      .toBe(true)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(prevSh => {
+            const root = document.documentElement
+            const cur = root.scrollHeight
+            const prev = root.dataset.keyButtonsLift
+            root.dataset.keyButtonsLift = 'away'
+            const nat = root.scrollHeight
+            if (prev === undefined) delete root.dataset.keyButtonsLift
+            else root.dataset.keyButtonsLift = prev
+            return { shrunk: nat < prevSh - 500, noTail: cur <= nat + 1 }
+          }, sh0),
+        { message: 'shrink drops stale placement with no scroll tail past natural shrunken extent', timeout: 5_000 },
+      )
+      .toEqual({ shrunk: true, noTail: true })
+
+    await expect
+      .poll(
+        () =>
+          page.evaluate(s => {
+            const el = document.querySelector<HTMLElement>(s)
+            if (!el) return false
+            el.style.display = ''
+            return true
+          }, tallSuperSel),
+        { message: '#pl_tall super-container attached to restore after shrink', timeout: 5_000 },
+      )
+      .toBe(true)
+    await setGap(0, 0)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
+            return [
+              document.documentElement.dataset.keyButtonsLift ?? null,
+              document.documentElement.style.getPropertyValue('--key-buttons-lift'),
+              bar ? getComputedStyle(bar).position : null,
+            ]
+          }),
+        { message: 'toolbar returns to fixed with lift cleared', timeout: 5_000 },
+      )
+      .toEqual([null, '', 'fixed'])
+    const back = await readToolbarLook(page, 951 - CROP_HEIGHT)
+    expect(back.buttons.map(b => b.name).sort(), 'restored fixed controls match baseline').toEqual(WIDE_CONTROLS)
+    expect(
+      back.buttons.every(q => {
+        const b = base.buttons.find(x => x.name === q.name)
+        return Boolean(b) && close(q.top, b!.top) && close(q.bottom, b!.bottom)
+      }),
+      'restored fixed bounds match baseline',
+    ).toBe(true)
+
+    // P1: trusted tap on keyboard row Slash while main toolbar is away inserts once and keeps focus
+    await focusMindbox(page)
+    await mindbox(page).fill('x')
+    expect(
+      await page.evaluate(() => {
+        const el = document.getElementById('textarea-mindbox') as HTMLTextAreaElement | null
+        if (!el) return false
+        el.setSelectionRange(el.value.length, el.value.length)
+        return true
+      }),
+      'MindBox present for caret placement',
+    ).toBe(true)
+    await setSimulatedKeyboard(page, 'up', 40)
+    let slashCenter: { x: number; y: number } | null = null
+    await expect
+      .poll(
+        async () => {
+          const info = await page.evaluate(() => {
+            const keys = document.querySelector<HTMLElement>('[data-key-buttons="keyboard"]')
+            const btn = keys?.querySelector<HTMLElement>('button[data-key="slash"]')
+            if (!keys || !btn || keys.hidden || btn.hidden) return null
+            const cs = getComputedStyle(keys)
+            if (cs.visibility !== 'visible' || parseFloat(cs.opacity) < 0.99) return null
+            const r = btn.getBoundingClientRect()
+            if (r.width <= 0 || r.height <= 0) return null
+            return {
+              lift: document.documentElement.dataset.keyButtonsLift ?? null,
+              x: r.left + r.width / 2,
+              y: r.top + r.height / 2,
+            }
+          })
+          if (!info) return null
+          slashCenter = { x: info.x, y: info.y }
+          return { lift: info.lift }
+        },
+        { message: 'keyboard row Slash settled while main toolbar is away', timeout: 5_000 },
+      )
+      .toEqual({ lift: 'away' })
+    await page.touchscreen.tap(slashCenter!.x, slashCenter!.y)
+    await expect(mindbox(page), 'trusted tap on Slash inserted one slash while toolbar is away').toHaveValue('x/')
+    await expect(mindbox(page), 'MindBox kept focus after trusted Slash tap').toBeFocused()
+    await setSimulatedKeyboard(page, 'down', 0)
+
+    expect(pageErrors, `${browserName}: no pageerrors`).toEqual([])
+  } finally {
+    await context.close()
+    const [curItems, curInst] = await Promise.all([
+      db.collection('items').where('user', '==', ADMIN.uid).get(),
+      db.collection('instances').where('user', '==', ADMIN.uid).get(),
+    ])
+    const refs = [
+      ...curItems.docs.filter(d => !keepItems.has(d.id)).map(d => d.ref),
+      ...curInst.docs.filter(d => !keepInst.has(d.id)).map(d => d.ref),
+    ]
+    for (let i = 0; i < refs.length; i += 400) {
+      const b = db.batch()
+      for (const r of refs.slice(i, i + 400)) b.delete(r)
+      await b.commit()
+    }
+    if (snapUser.exists) await db.collection('users').doc(ADMIN.uid).set(snapUser.data()!)
   }
 })
