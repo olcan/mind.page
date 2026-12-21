@@ -3166,15 +3166,15 @@
 
   function onEditorFocused(focused: boolean) {
     // NOTE: this does not capture cmd-tilde switching, and in fact none of the window/document focus events seem to fire in that case (e.g. see http://output.jsbin.com/rinece), and indeed document.activeElement and document.hasFocus() remain unchanged; a workaround is to hit a modifier key such as Shift or Alt post-switch to be detected by editor keydown handlers below
-    if (focused) focus() // ensure window focus
+    if (focused && !ios && !android) focus() // on mobile, element focus stays local (trusted press/key claims app focus)
   }
 
   // editor keydown handlers have same logic as in window onKeyDown (see below)
   function onEditorKeyDown(e: KeyboardEvent) {
-    if (!e.metaKey) focus()
+    if (!e.metaKey && ((!ios && !android) || focusInputActive())) focus()
   }
   function onItemEditorKeyDown(e: KeyboardEvent) {
-    if (!e.metaKey) focus()
+    if (!e.metaKey && ((!ios && !android) || focusInputActive())) focus()
   }
 
   function isSpecialTag(tag) {
@@ -3480,6 +3480,7 @@
   // `selectItem` when the query differs from the current entry's, recording an eligible departure scroll
   // position immediately before the push. The rows ran in Chromium alone
   let inputEvents: Event[] = []
+  let focusInputEvents: Event[] = []
   let inputCarried = false
   let channelStepCarried = false
   const notificationClickActive = (e: Event | null | undefined): boolean =>
@@ -3493,6 +3494,7 @@
     (e as MessageEvent).data?.type === NOTIFICATION_CLICK_TYPE
   const eventInputActive = (e: Event | null | undefined): boolean => inputActive(e) || notificationClickActive(e)
   const userInput = () => inputCarried || inputEvents.some(eventInputActive) || eventInputActive(window.event)
+  const focusInputActive = () => focusInputEvents.some(focusInputEventActive) || focusInputEventActive(window.event)
   const carryInput = <A extends unknown[], R>(f: (...args: A) => R) => {
     const carried = userInput()
     return (...args: A): R => {
@@ -3535,8 +3537,22 @@
       attachNotificationRelayHandshake(navigator.serviceWorker, window as unknown as RelayWindowLike)
     }
     for (const type of ['keydown', 'pointerdown', 'mousedown']) window.addEventListener(type, () => void (toggleResized = false), { capture: true }) // (see toggleResized)
+    // trusted local press/key/click/dictation dispatch tracking; mobile/tablet only (desktop follows document focus unchanged)
+    if (isIOS() || isAndroid()) {
+      for (const type of FOCUS_INPUT_EVENTS)
+        window.addEventListener(
+          type,
+          e => {
+            if (!focusInputEventActive(e)) return
+            focusInputEvents = [...focusInputEvents.filter(focusInputEventActive), e]
+            focus()
+          },
+          { capture: true, passive: true }
+        )
+    }
     // reader's own scroll input (wheel, touchmove; scroll keys in onMount and app key scrolls in onKeyDown)
-    for (const type of ['wheel', 'touchmove']) window.addEventListener(type, noteReaderScroll, { capture: true, passive: true })
+    for (const type of ['wheel', 'touchmove'])
+      window.addEventListener(type, e => noteReaderScroll((!ios && !android) || e.isTrusted), { capture: true, passive: true })
     window['_user_input'] = userInput
     window['_carry_input'] = carryInput
     window['_carry_channel_input'] = carryChannelInput
@@ -4736,7 +4752,7 @@
   }
 
   function onTagClick(id: string, tag: string, reltag: string, e: MouseEvent) {
-    focus() // ensure window focus on tag click (mousedown)
+    if ((!ios && !android) || focusInputActive()) focus() // ensure window focus on tag click (mousedown)
     const index = indexFromId.get(id)
     if (index === undefined) return // deleted
     // "soft touch" item if not already newest and not pinned and not log
@@ -5301,12 +5317,22 @@
   let reloadingTimer: ReturnType<typeof setTimeout> | undefined
   // shows the loading overlay until the new page arrives (unless beforeunload can still ask),
   // and clears it (and the bypass) after RELOAD_OVERLAY_MS if the reload fails to navigate
-  function reloadPage(onFail?: () => void) {
+  function reloadPage(onFail?: () => void, passive = false) {
+    if (ios || android) {
+      try {
+        if (passive && (initialized || passiveReloadFocus)) {
+          const g = getGlobalFocusIndex()
+          const wasFocused = initialized ? focused && (focusIndex ?? 0) >= g : shouldFocusOnInit(passiveReloadFocus, g)
+          sessionStorage.setItem(PASSIVE_RELOAD_FOCUS_KEY, encodePassiveReload(wasFocused, g))
+        } else sessionStorage.removeItem(PASSIVE_RELOAD_FOCUS_KEY)
+      } catch {}
+    }
     if (!reloading_after_restore && (items.some(unsaved) || reloadHolds.size > 0)) return location.reload()
     reloading = true
     clearTimeout(reloadingTimer)
     reloadingTimer = setTimeout(() => {
       reloading = reloading_after_restore = false
+      if (ios || android) try { sessionStorage.removeItem(PASSIVE_RELOAD_FOCUS_KEY) } catch {}
       onFail?.()
     }, RELOAD_OVERLAY_MS)
     try {
@@ -5314,6 +5340,7 @@
     } catch (e) {
       clearTimeout(reloadingTimer)
       reloading = reloading_after_restore = false
+      if (ios || android) try { sessionStorage.removeItem(PASSIVE_RELOAD_FOCUS_KEY) } catch {}
       onFail?.()
       throw e
     }
@@ -5412,7 +5439,7 @@
     if (action == 'reload') {
       try { stamp() } catch {}
       reloading_after_restore = true // the reload's beforeunload must not prompt again (see onBeforeUnload)
-      return reloadPage()
+      return reloadPage(undefined, true)
     }
     pageReturn.markWarned()
     recoveryPrompt = { stamp, message, note }
@@ -5641,6 +5668,7 @@
     isClient && document.visibilityState == 'hidden'
   )
   let priorFaults: string | null = null
+  let passiveReloadFocus: PassiveReloadRecord | null = null
   let reloaded = null // the recovery reload that produced this page, for its instance record (see updateInstance)
   if (isClient) {
     let restored: string | null = null
@@ -5650,6 +5678,11 @@
       if (restored) sessionStorage.removeItem(RESTORED_RELOAD_KEY)
       probed = sessionStorage.getItem(PROBE_RELOAD_KEY)
       if (probed) sessionStorage.removeItem(PROBE_RELOAD_KEY)
+      if (isIOS() || isAndroid()) {
+        const passiveRaw = sessionStorage.getItem(PASSIVE_RELOAD_FOCUS_KEY)
+        if (passiveRaw) sessionStorage.removeItem(PASSIVE_RELOAD_FOCUS_KEY)
+        passiveReloadFocus = parsePassiveReload(passiveRaw)
+      }
       priorFaults = formatFaultNotes(faultNotes.take(), Date.now())
     } catch {} // storage access can throw (Safari's "Block All Cookies"); the diagnostic never gates the load
     if (restored) {
@@ -9036,10 +9069,10 @@
   let lastReaderScrollTime = 0 // reader's own scroll input (wheel, touchmove, scroll keys, app key scrolls)
   let readerScrollSeq = 0 // monotonic count of noteReaderScroll calls (unaffected by onScroll's 250 ms clamp/inertia extension)
   const scrollFocus = createScrollFocusState()
-  function noteReaderScroll() {
+  function noteReaderScroll(trustedFocus = (!ios && !android) || focusInputActive()) {
     const now = Date.now()
     lastReaderScrollTime = now
-    noteReaderScrollInput(scrollFocus, now)
+    if (trustedFocus) noteReaderScrollInput(scrollFocus, now)
     readerScrollSeq++
   }
   const READER_SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'Home', 'End', 'Space', 'ArrowUp', 'ArrowDown'])
@@ -9944,7 +9977,7 @@
   function onItemFocused(index: number, focused: boolean) {
     if (focused) {
       focusedItem = index
-      focus() // ensure window focus
+      if (!ios && !android) focus() // on mobile, element focus stays local (trusted press/key claims app focus)
     } else focusedItem = -1
     // console.debug(
     //   `item ${index} focused: ${focused}, focusedItem:${focusedItem}`
@@ -11138,15 +11171,22 @@
   import { inertSearchText, containsOpaqueMarker, editInertText, isVaultRouted, scanInert, childTagRegions, resolveRelativeTag } from '../inert'
   import { inertChildTags } from '../inert_markdown'
   import {
-    PENDING_FOCUS_WINDOW_MS,
-    armPendingFocus,
-    clearPendingFocusState,
+    FOCUS_INPUT_EVENTS,
+    PASSIVE_RELOAD_FOCUS_KEY,
     consumePendingFocus,
-    createPendingFocusState,
+    createPendingFocus,
     createScrollFocusState,
+    encodePassiveReload,
+    focusInputEventActive,
+    isPendingFocusStale,
     noteFocusLoss,
     noteReaderScrollInput,
+    parsePassiveReload,
+    shouldClaimFocus,
+    shouldFocusOnInit,
     shouldFocusOnScroll,
+    type PassiveReloadRecord,
+    type PendingFocus,
   } from '../scroll_focus'
   import {
     DEFAULT_INSTALL_OWNER,
@@ -12712,7 +12752,7 @@
             invalidateKeys: () => invalidateKeyState('external auth transition'),
             onAccountLeft: () => lastChangeController.leaveAccount(),
             clearRelay,
-            reload: () => reloadPage(),
+            reload: () => reloadPage(undefined, true),
           })
           const clearedRelay = reconcileNotificationRelayAccount(localStorage, confirmedUid)
             ? clearRelay(() => notificationRelayAccountIs(localStorage, confirmedUid))
@@ -13846,7 +13886,8 @@
           noteReaderScroll()
         })
         Promise.resolve(initialization).then(() => {
-          focus() // focus on init (focus and checkFocus are disabled until init)
+          if ((!ios && !android) || shouldFocusOnInit(passiveReloadFocus, getGlobalFocusIndex()))
+            focus() // focus on init (passive reloads of an unfocused mobile window leave focus where it was)
 
           let replay = true, replayUid: string | null = null // true until replay below
           log_levels.forEach(function (verb) {
@@ -14119,7 +14160,7 @@
   }
 
   function onKeyDown(e: KeyboardEvent) {
-    if (!e.metaKey) focus() // focus on keydown, except when cmd-modified, e.g. for cmd-tilde
+    if (!e.metaKey && ((!ios && !android) || focusInputActive())) focus() // focus on keydown, except when cmd-modified, e.g. for cmd-tilde
     const key = eventKey(e) // physical code, except a character on a remapped keycode
     if (!key) return // can be empty for pencil input on ios
     // console.debug("window.onKeyDown:", e, key)
@@ -14753,47 +14794,34 @@
     }
     return null
   }
-  const pendingFocus = createPendingFocusState()
-  let pendingFocusTimer: ReturnType<typeof setTimeout> | null = null
-  function clearPendingFocus() {
-    if (pendingFocusTimer != null) clearTimeout(pendingFocusTimer)
-    pendingFocusTimer = null
-    clearPendingFocusState(pendingFocus)
-  }
+  let pendingFocus: PendingFocus | null = null
   function completePendingFocus() {
-    if (
-      !consumePendingFocus(pendingFocus, {
-        hasFocus: document.hasFocus(),
-        now: Date.now(),
-        currentIndex: getGlobalFocusIndex(),
-      })
-    ) {
-      if (!pendingFocus.armed) clearPendingFocus()
-      return
-    }
-    clearPendingFocus()
-    focus()
+    if (!pendingFocus) return
+    const next = consumePendingFocus(pendingFocus, {
+      hasFocus: document.hasFocus(),
+      now: Date.now(),
+      currentIndex: getGlobalFocusIndex(),
+    })
+    pendingFocus = next.state
+    if (next.claim) focus({ restore: false, reconcile: true })
   }
   function requestAppFocus() {
-    clearPendingFocus()
+    pendingFocus = null
     if (document.hasFocus()) {
-      focus()
+      focus({ restore: false, reconcile: true })
       return
     }
-    if (!initialized) return
-    armPendingFocus(pendingFocus, Date.now(), getGlobalFocusIndex())
-    pendingFocusTimer = setTimeout(clearPendingFocus, PENDING_FOCUS_WINDOW_MS)
+    if (!initialized || (!ios && !android)) return
+    pendingFocus = createPendingFocus(Date.now(), getGlobalFocusIndex())
   }
-  onDestroy(clearPendingFocus)
 
   function onFocus(e?: Event) {
     if (pageReturn.hasPendingHide() && e?.type == 'focus') pageReturn.onReturn('focus')
     // NOTE: on ios (also android presumably), windows do not defocus when switching among split-screen windows
     if (ios || android) {
-      completePendingFocus()
+      if (e?.type == 'focus') completePendingFocus()
       return // focus handled in focus/checkFocus below
     }
-    if (document.hasFocus()) clearPendingFocus()
     const was_focused = focused
     focused = document.hasFocus()
     // note focused element is not always restored as expected, so we restore manually on re-focus
@@ -14843,33 +14871,36 @@
     if (!onStorageFired && !anonymous) saveHiddenItem('focus', { index })
   }
 
-  function focus() {
+  function focus({ restore = true, reconcile = false } = {}) {
     if (!document.hasFocus()) return // decline focus (and updating focus_time) unless document has focus
-    clearPendingFocus()
+    pendingFocus = null
     focus_time = instance.focus_time = Date.now() // note focus_time tracks interactions beyond focused=true
     primary = !instancesStopped // proactively mark self primary until global snapshot
     if (!ios && !android) {
       onFocus() // focus based on document.hasFocus()
       return
     }
-    if (focused) return // already focused
+    if (focused && !reconcile) return // already focused (only explicit notification claims reconcile a stale index)
     if (!initialized) return // decline focus until initialized
+    const globalFocusIndex = getGlobalFocusIndex()
+    if (!shouldClaimFocus({ focused, localIndex: focusIndex ?? 0, globalIndex: globalFocusIndex, reconcile })) return
     // NOTE: we ensure focus index increments are global by taking a max with Date.now()
-    focusIndex = Math.max(getGlobalFocusIndex() + 1, Date.now())
+    focusIndex = Math.max(globalFocusIndex + 1, Date.now())
     setGlobalFocusIndex(focusIndex)
     focused = true
     onFocused() // handle change to focused=true
     // see comment below; for cmd-tilde this works with an additional touch or keydown, but it does NOT allow single-touch switching, even if dispatched, and even if we disable touchstart/mousedown events and also focus on their targets below
-    if (lastFocusedElem && (!modal?.visible() || modal.contains(lastFocusedElem))) lastFocusedElem.focus({ preventScroll: true })
+    if (restore && lastFocusedElem && (!document.activeElement || document.activeElement == document.body) && (!modal?.visible() || modal.contains(lastFocusedElem))) lastFocusedElem.focus({ preventScroll: true })
     lastFocusedElem = null
   }
 
   function checkFocus() {
     if (!ios && !android) return // focus handled in onFocus above
-    if (pendingFocus.armed && getGlobalFocusIndex() > pendingFocus.seenIndex) clearPendingFocus()
-    if (!focused) return // not focused
+    if (!pendingFocus && !focused) return // nothing armed and not focused
     if (!initialized) return // decline focus changes until initialized
     const globalFocusIndex = getGlobalFocusIndex()
+    if (isPendingFocusStale(pendingFocus, globalFocusIndex)) pendingFocus = null
+    if (!focused) return // not focused
     if (focusIndex == globalFocusIndex) return // focus is fine
     if (focusIndex > globalFocusIndex) {
       // should not happen since localStorage is always incremented together with focusIndex
@@ -15249,7 +15280,7 @@
     //   e.preventDefault();
     //   e.stopPropagation();
     // }
-    focus() // ensure focus
+    if ((!ios && !android) || focusInputActive()) focus() // ensure focus
     // e.target.focus();
   }
 

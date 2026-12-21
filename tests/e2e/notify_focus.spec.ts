@@ -17,6 +17,9 @@ test.setTimeout(180_000)
 
 const USER_SCROLL: TestUser = { uid: 'notify_focus_scroll_e2e', displayName: 'Notify Focus Scroll', email: 'notify_focus_scroll@e2e.test' }
 const USER_OPEN: TestUser = { uid: 'notify_focus_open_e2e', displayName: 'Notify Focus Open', email: 'notify_focus_open@e2e.test' }
+const USER_PRESS: TestUser = { uid: 'notify_focus_press_e2e', displayName: 'Notify Focus Press', email: 'notify_focus_press@e2e.test' }
+const USER_START: TestUser = { uid: 'notify_focus_start_e2e', displayName: 'Notify Focus Start', email: 'notify_focus_start@e2e.test' }
+const USER_DESKTOP: TestUser = { uid: 'notify_focus_desktop_e2e', displayName: 'Notify Focus Desktop', email: 'notify_focus_desktop@e2e.test' }
 const PHRASE = 'notify focus phrase'
 const IPHONE_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1'
@@ -54,6 +57,7 @@ async function initPhoneContext(context: BrowserContext, user: TestUser) {
   await context.addInitScript(
     ([token, sec]) => {
       Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' })
+      if (!location.protocol.startsWith('http')) return
       localStorage.setItem('mindpage_github_token', token)
       localStorage.setItem('mindpage_secret', sec)
       localStorage.setItem('mindpage_kdf', 'off')
@@ -103,6 +107,62 @@ async function assertFocusOwner(focusedPage: Page, otherPage: Page, label: strin
   if (expectedIndex !== undefined) expect(f.focusIndexLS, `${label}: mindpage_focus_index unchanged`).toBe(expectedIndex)
 }
 
+async function waitFocusOwner(focusedPage: Page, otherPage: Page, label: string, timeout = 5_000) {
+  await expect
+    .poll(
+      async () => {
+        const [f, o] = await Promise.all([readState(focusedPage), readState(otherPage)])
+        return f.appFocused && !o.appFocused
+      },
+      { message: `${label}: focus transferred`, timeout },
+    )
+    .toBe(true)
+}
+
+async function settleFrames(p: Page) {
+  await p.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+}
+
+function installDeferredProbe(p: Page) {
+  return p.addInitScript(() => {
+    ;(window as any).__e2e_defer_probe = false
+    let fb: any
+    Object.defineProperty(window, 'firebase', {
+      configurable: true,
+      get: () => fb,
+      set(v) {
+        fb = v
+        let fs: any
+        Object.defineProperty(fb, 'firestore', {
+          configurable: true,
+          get: () => fs,
+          set(f) {
+            fs = f
+            let raw: any
+            Object.defineProperty(fs, 'getDocFromServer', {
+              configurable: true,
+              enumerable: true,
+              get: () =>
+                raw &&
+                function (this: unknown, ref: any, ...rest: unknown[]) {
+                  const path = ref?.path ?? String(ref)
+                  if ((window as any).__e2e_defer_probe && path.startsWith('items/')) {
+                    ;(window as any).__e2e_defer_probe = false
+                    return new Promise(() => {})
+                  }
+                  return raw.call(this, ref, ...rest)
+                },
+              set(fn) {
+                raw = fn
+              },
+            })
+          },
+        })
+      },
+    })
+  })
+}
+
 async function armDownwardScroll(p: Page, preTop: number, minDelta = 10) {
   await p.evaluate(
     ({ from, delta }) => {
@@ -131,10 +191,14 @@ const waitDownwardScroll = (p: Page) => p.evaluate(() => (window as any).__nfScr
 test.beforeAll(async () => {
   await cleanupUser(USER_SCROLL.uid)
   await cleanupUser(USER_OPEN.uid)
+  await cleanupUser(USER_PRESS.uid)
+  await cleanupUser(USER_START.uid)
 })
 test.afterAll(async () => {
   await cleanupUser(USER_SCROLL.uid)
   await cleanupUser(USER_OPEN.uid)
+  await cleanupUser(USER_PRESS.uid)
+  await cleanupUser(USER_START.uid)
 })
 
 test('clearing a waiting row keeps focus out of a scrolled iOS window, pre-loss input stays quiet, and real wheel and tap switch focus', async ({
@@ -200,16 +264,30 @@ test('clearing a waiting row keeps focus out of a scrolled iOS window, pre-loss 
     expect(Math.abs(postB.widgetBottom! - preB.widgetBottom!), 'below-widget clear: B kept reading position').toBeLessThanOrEqual(2)
     await assertFocusOwner(a, b, 'below-widget reply clear', preA.focusIndexLS)
 
-    // 2. Controlled-time pre-loss input: wheel on B before loss, confirm loss, local passive scroll 50 ms later stays unfocused.
+    // 2. Controlled-time pre-loss input: real wheel on B before loss, confirm loss, local passive scroll 50 ms later stays unfocused.
     await focusPage(b, a)
+    await b.bringToFront()
     await b.evaluate(() => {
       const origNow = Date.now.bind(Date)
       ;(window as any).__nfOrigNow = origNow
       ;(window as any).__nfClock = origNow() + 2000
       Date.now = () => (window as any).__nfClock as number
-      window.dispatchEvent(new WheelEvent('wheel', { deltaY: 60 }))
     })
     try {
+      await b.mouse.move(200, 400)
+      const wheelTrusted = b.evaluate(
+        () =>
+          new Promise<boolean>(resolve => {
+            const onWheel = (e: WheelEvent) => {
+              window.removeEventListener('wheel', onWheel, true)
+              resolve(e.isTrusted)
+            }
+            window.addEventListener('wheel', onWheel, { capture: true })
+          }),
+      )
+      await b.mouse.wheel(0, 60)
+      expect(await wheelTrusted, 'pre-loss wheel input was trusted').toBe(true)
+      await settleFrames(b)
       await focusPage(a, b)
       const [preLossA, preLossB] = await Promise.all([readState(a), readState(b)])
       await armDownwardScroll(b, preLossB.scrollTop)
@@ -387,18 +465,26 @@ test('accepting a notification open gives the showing iOS window app focus while
     expect((await targetState(b, chatId))!.scrollTop, '2a: B scrolled to heading').toBeLessThan(pre2a.scrollTop - 100)
     await expect.poll(() => b.evaluate(() => (window as any)._focused), { message: '2a: B took app focus on scrolled open', timeout: 5_000 }).toBe(true)
     await assertFocusOwner(b, a, '2a: ordinary click (with scroll)')
-    expect((await readTrace()).find(e => e.kind === 'ack')?.hasFocus, '2a: B doc had focus at ack').toBe(true)
+    const ack2a = (await readTrace()).find(e => e.kind === 'ack')
+    expect(ack2a?.hasFocus, '2a: B doc had focus at ack').toBe(true)
+    expect(ack2a?.appFocused, '2a: B was unfocused at ack').toBe(false)
 
-    // 2b. Ordinary click, target heading ALREADY in view (no scroll -> still gives B app focus).
+    // 2b. Ordinary click, target heading ALREADY in view (no scroll -> still gives B app focus,
+    //     and does NOT restore an unrelated editor caret remembered before B lost focus).
+    await focusPage(b, a)
+    await b.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
+    expect(await b.evaluate(() => document.activeElement?.id), '2b: B remembered MindBox before loss').toBe('textarea-mindbox')
     await focusPage(a, b)
+    expect(await b.evaluate(() => document.activeElement?.id ?? ''), '2b: B blurred MindBox on loss').not.toBe('textarea-mindbox')
     await emitReply('Second reply while B heading is already in view.')
     const pre2b = (await targetState(b, chatId))!
     expect(pre2b.inBand, '2b: B heading already in view').toBe(true)
     expect(await dispatchClick(`todoer:${chatId}`), '2b: click dispatched').toEqual({ count: 1 })
     await expect.poll(() => swNotifs(`todoer:${chatId}`), { timeout: 10_000 }).toEqual([])
     await expect.poll(() => pendingCount(), { timeout: 10_000 }).toBe(0)
-    await expect.poll(() => b.evaluate(() => (window as any)._focused), { message: '2b: B took app focus without scroll', timeout: 5_000 }).toBe(true)
+    await waitFocusOwner(b, a, '2b: ordinary click (no scroll)')
     await assertFocusOwner(b, a, '2b: ordinary click (no scroll)')
+    expect(await b.evaluate(() => document.activeElement?.id ?? ''), '2b: notification open did not restore unrelated MindBox caret').not.toBe('textarea-mindbox')
     expect(Math.abs((await targetState(b, chatId))!.scrollTop - pre2b.scrollTop), '2b: B did not scroll').toBeLessThanOrEqual(1)
 
     // 2c. Ordinary click while B lacks document.hasFocus() at ack time (focus emulation off):
@@ -431,7 +517,12 @@ test('accepting a notification open gives the showing iOS window app focus while
     await expect.poll(() => swNotifs(`todoer:${chatId}`), { timeout: 10_000 }).toEqual([])
     await expect.poll(() => pendingCount(), { timeout: 10_000 }).toBe(0)
     await expect.poll(() => sw.evaluate(() => [...((globalThis as any).__swFocusedIds as string[])]), { timeout: 5_000 }).toEqual([clientBId])
-    // Before B actually comes to front, B lacks document.hasFocus() and must NOT prematurely claim app focus.
+    // Before B actually comes to front, B lacks document.hasFocus() and must NOT prematurely claim app focus;
+    // unrelated focusin/blur events must not consume the armed pending request either.
+    await b.evaluate(() => {
+      window.dispatchEvent(new Event('focusin'))
+      window.dispatchEvent(new Event('blur'))
+    })
     const preFrontB = await readState(b)
     expect(preFrontB.hasFocus, '2c: B still lacks document.hasFocus() before bringToFront').toBe(false)
     expect(preFrontB.appFocused, '2c: B stays unfocused while still behind').toBe(false)
@@ -487,9 +578,12 @@ test('accepting a notification open gives the showing iOS window app focus while
     await expect(mainWidget(a).locator('.list-item-container[data-waits="reply"]')).toHaveCount(0, { timeout: 15_000 })
     await assertFocusOwner(a, b, '2d: quiet bell action keeps focus on A', pre2dIndex)
 
-    // 2e. Snooze action opens picker in showing window B and gives B app focus.
+    // 2e. Snooze action opens picker in showing window B and gives B app focus without restoring unrelated remembered editor.
     await b.evaluate(() => void (window as any).MindBox.set('#nf_open_todo'))
     await expect.poll(async () => (await targetState(b, todoId))?.inBand, { timeout: 10_000 }).toBe(true)
+    await focusPage(b, a)
+    await b.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
+    expect(await b.evaluate(() => document.activeElement?.id), '2e: B remembered MindBox before loss').toBe('textarea-mindbox')
     await focusPage(a, b)
     await a.evaluate(() => (window as any)._item('#todoer').eval("_snooze(_item('#nf_open_todo', true), { time: Date.now() + 500, notify: true })"))
     await expect
@@ -502,8 +596,9 @@ test('accepting a notification open gives the showing iOS window app focus while
       .toBe(true)
     expect(await dispatchClick(`todoer:${todoId}`, 'snooze'), '2e: snooze dispatched').toEqual({ count: 1 })
     await expect(b.locator('.snooze-modal'), '2e: snooze picker opened in B').toBeVisible({ timeout: 10_000 })
-    await expect.poll(() => b.evaluate(() => (window as any)._focused), { message: '2e: B took app focus on snooze open', timeout: 5_000 }).toBe(true)
+    await waitFocusOwner(b, a, '2e: snooze action focuses B')
     await assertFocusOwner(b, a, '2e: snooze action focuses B')
+    expect(await b.evaluate(() => document.activeElement?.id ?? ''), '2e: snooze open did not restore unrelated MindBox caret').not.toBe('textarea-mindbox')
     await b.evaluate(() => (window as any)._modal_close?.())
     await expect(b.locator('.snooze-modal')).toBeHidden({ timeout: 5_000 })
 
@@ -517,5 +612,536 @@ test('accepting a notification open gives the showing iOS window app focus while
     expect(pageErrors, 'no page errors').toEqual([])
   } finally {
     await swBrowser.close()
+  }
+})
+
+
+test('on a phone, trusted press, key, dictation and wheel take focus while scripted presses and code element focus stay local', async ({
+  browser,
+}) => {
+  const context = await browser.newContext(IPHONE_CTX)
+  await initPhoneContext(context, USER_PRESS)
+  const a = await context.newPage()
+  const b = await context.newPage()
+  const pageErrors: string[] = []
+  a.on('pageerror', err => void pageErrors.push(`A: ${err.message}`))
+  b.on('pageerror', err => void pageErrors.push(`B: ${err.message}`))
+
+  try {
+    await loadUser(a, USER_PRESS)
+    await loaded(a)
+    await a.evaluate(() => {
+      for (let i = 1; i <= 14; i++)
+        (window as any)._create(`#nf_press_fill_${i}\n${`Scroll filler paragraph ${i}. `.repeat(12)}`)
+    })
+    await allSaved(a)
+    await a.evaluate(() => {
+      ;(window as any)._create('#nf_press_2\nSecond press item body.')
+      ;(window as any)._create('#nf_press_1\nFirst press item body.')
+    })
+    await allSaved(a)
+    await b.goto(a.url().replace(/[?#].*$/, ''))
+    await loaded(b)
+    await b.locator('.toggle.show').first().tap()
+    await expect
+      .poll(
+        () =>
+          b.evaluate(() => {
+            const it1 = (window as any)._item('#nf_press_1', true)
+            const it2 = (window as any)._item('#nf_press_2', true)
+            return {
+              has1: !!it1,
+              has2: !!it2,
+              hasC1: !!it1?.elem?.querySelector('.container'),
+              hasM2: !!it2?.elem?.querySelector('mark.label'),
+            }
+          }),
+        { timeout: 10_000 },
+      )
+      .toEqual({ has1: true, has2: true, hasC1: true, hasM2: true })
+
+    // 3a. Real tap in B takes app focus.
+    await focusPage(a, b)
+    await b.bringToFront()
+    await b.locator('.status').tap()
+    await waitFocusOwner(b, a, '3a: real tap in B')
+    await assertFocusOwner(b, a, '3a: real tap in B')
+
+    // 3b. Real key in B takes app focus while Meta+Backquote stays ignored (external keyboard switching).
+    await focusPage(a, b)
+    const idx3b = (await readState(a)).focusIndexLS
+    await b.bringToFront()
+    await b.keyboard.press('Meta+Backquote')
+    await settleFrames(b)
+    await assertFocusOwner(a, b, '3b-i: Meta+Backquote leaves focus on A', idx3b)
+    await b.keyboard.press('Shift')
+    await waitFocusOwner(b, a, '3b-ii: real Shift key in B')
+    await assertFocusOwner(b, a, '3b-ii: real Shift key in B')
+    await focusPage(a, b)
+    await b.bringToFront()
+    await b.keyboard.press('ArrowRight')
+    await waitFocusOwner(b, a, '3b-iii: real ArrowRight key in B')
+    await assertFocusOwner(b, a, '3b-iii: real ArrowRight key in B')
+
+    // 3c-i. Scripted bubbling presses & tag mousedown in B do NOT take app focus.
+    await focusPage(a, b)
+    const idx3c1 = (await readState(a)).focusIndexLS
+    const tagFound = await b.evaluate(() => {
+      window.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+      window.dispatchEvent(new Event('touchstart', { bubbles: true }))
+      window.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', code: 'ShiftLeft', bubbles: true }))
+      const id2 = (window as any)._item('#nf_press_2', true)?.id
+      const mark = document.querySelector(`#super-container-${id2} mark.label`)
+      if (mark) mark.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+      return !!mark
+    })
+    expect(tagFound, '3c-i: #nf_press_2 tag mark rendered').toBe(true)
+    await settleFrames(b)
+    await assertFocusOwner(a, b, '3c-i: scripted bubbling presses & tag mousedown keep focus on A', idx3c1)
+
+    // Clear MindBox and ensure #nf_press_1 is expanded after 3c-i's tag click.
+    await b.evaluate(() => {
+      const clearBtn = document.querySelector('.header .button.clear') as HTMLElement | null
+      clearBtn?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+    })
+    await expect.poll(() => b.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement)?.value ?? ''), { timeout: 5_000 }).toBe('')
+    if (await b.locator('.toggle.show').first().isVisible()) await b.locator('.toggle.show').first().tap()
+    await expect
+      .poll(() => b.evaluate(() => !!(window as any)._item('#nf_press_1', true)?.elem?.querySelector('.container')), {
+        timeout: 5_000,
+      })
+      .toBe(true)
+
+    // 3c-ii. Non-bubbling todoer.js / updater.js scripted press opens editor in B WITHOUT taking app focus.
+    await focusPage(a, b)
+    const idx3c2 = (await readState(a)).focusIndexLS
+    const containerFound = await b.evaluate(() => {
+      const id1 = (window as any)._item('#nf_press_1', true)?.id
+      const container = document.querySelector(`#super-container-${id1} .container`)
+      if (!container) return false
+      container.dispatchEvent(new Event('mousedown'))
+      container.dispatchEvent(new Event('click'))
+      return true
+    })
+    expect(containerFound, '3c-ii: #nf_press_1 container rendered').toBe(true)
+    await expect
+      .poll(
+        () =>
+          b.evaluate(() => {
+            const id1 = (window as any)._item('#nf_press_1', true)?.id
+            const ta = document.querySelector(`#super-container-${id1} textarea`) as HTMLTextAreaElement | null
+            return !!ta && document.activeElement === ta
+          }),
+        { message: '3c-ii: scripted press opened item editor in B', timeout: 5_000 },
+      )
+      .toBe(true)
+    await settleFrames(b)
+    await assertFocusOwner(a, b, '3c-ii: scripted todoer/updater press keeps focus on A', idx3c2)
+
+    // 3d. Direct element .focus() by code in B (item textarea and MindBox) does NOT take app focus.
+    await focusPage(a, b)
+    const idx3d1 = (await readState(a)).focusIndexLS
+    const itemTaActive = await b.evaluate(() => {
+      const id1 = (window as any)._item('#nf_press_1', true)?.id
+      const ta = document.querySelector(`#super-container-${id1} textarea`) as HTMLTextAreaElement | null
+      ta?.focus()
+      return !!ta && document.activeElement === ta
+    })
+    expect(itemTaActive, '3d-i: item textarea received element focus').toBe(true)
+    await settleFrames(b)
+    await assertFocusOwner(a, b, '3d-i: item textarea.focus() keeps focus on A', idx3d1)
+
+    await focusPage(a, b)
+    const idx3d2 = (await readState(a)).focusIndexLS
+    const boxActive = await b.evaluate(() => {
+      const box = document.getElementById('textarea-mindbox') as HTMLTextAreaElement | null
+      box?.focus()
+      return document.activeElement === box
+    })
+    expect(boxActive, '3d-ii: MindBox textarea received element focus').toBe(true)
+    await settleFrames(b)
+    await assertFocusOwner(a, b, '3d-ii: MindBox textarea.focus() keeps focus on A', idx3d2)
+
+    // 3e-i. Text inserted without keydown (as dictation does) on a plain focused input takes app focus.
+    await focusPage(a, b)
+    await b.evaluate(() => {
+      const input = document.createElement('input')
+      input.id = 'nf-dictation-probe'
+      input.type = 'text'
+      document.body.appendChild(input)
+      input.focus()
+      ;(window as any).__nfKeyDownCount = 0
+      ;(window as any).__nfKeyDownCounter = () => {
+        ;(window as any).__nfKeyDownCount++
+      }
+      window.addEventListener('keydown', (window as any).__nfKeyDownCounter, { capture: true })
+    })
+    expect((await readState(b)).appFocused, '3e-i: B starts unfocused with plain input focused').toBe(false)
+    await b.bringToFront()
+    await b.keyboard.insertText('dictated probe')
+    await settleFrames(b)
+    const probeRes = await b.evaluate(() => {
+      window.removeEventListener('keydown', (window as any).__nfKeyDownCounter, { capture: true })
+      const el = document.getElementById('nf-dictation-probe') as HTMLInputElement | null
+      const val = el?.value ?? ''
+      el?.remove()
+      return { val, keydowns: (window as any).__nfKeyDownCount as number }
+    })
+    expect(probeRes.keydowns, '3e-i: insertText fired zero keydowns').toBe(0)
+    expect(probeRes.val, '3e-i: text landed in input').toBe('dictated probe')
+    await assertFocusOwner(b, a, '3e-i: dictation text input without keydown takes focus')
+
+    // 3e-ii. Text inserted without keydown into MindBox (element-focused by code while B unfocused) takes app focus.
+    await focusPage(a, b)
+    await b.evaluate(() => {
+      const box = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      box.focus()
+      ;(window as any).__nfKeyDownCount = 0
+      window.addEventListener('keydown', (window as any).__nfKeyDownCounter, { capture: true })
+    })
+    await b.bringToFront()
+    await b.keyboard.insertText('#nf_press_2')
+    await settleFrames(b)
+    const boxDictRes = await b.evaluate(() => {
+      window.removeEventListener('keydown', (window as any).__nfKeyDownCounter, { capture: true })
+      const box = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      return { val: box.value, keydowns: (window as any).__nfKeyDownCount as number }
+    })
+    expect(boxDictRes.keydowns, '3e-ii: insertText into MindBox fired zero keydowns').toBe(0)
+    expect(boxDictRes.val, '3e-ii: text landed in MindBox').toContain('#nf_press_2')
+    await assertFocusOwner(b, a, '3e-ii: dictation into MindBox without keydown takes focus')
+    await b.evaluate(() => {
+      const clearBtn = document.querySelector('.header .button.clear') as HTMLElement | null
+      clearBtn?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+    })
+
+    // Re-expand items if clearing MindBox collapsed them so B is scrollable for 3f.
+    if (await b.locator('.toggle.show').first().isVisible()) await b.locator('.toggle.show').first().tap()
+
+    // 3f. Synthetic wheel + scroll keeps focus on A, while real wheel in B takes focus.
+    await focusPage(a, b)
+    await b.evaluate(() => {
+      const scroller = (window as any)._scroller?.() ?? document.body
+      scroller.scrollTop = 300
+      ;(window as any).__nfScrollSetupAt = Date.now()
+    })
+    await expect
+      .poll(() => b.evaluate(() => Date.now() - ((window as any).__nfScrollSetupAt as number) > 300 && performance.now() > 1100), {
+        timeout: 5_000,
+      })
+      .toBe(true)
+    const [pre3fA, pre3fB] = await Promise.all([readState(a), readState(b)])
+    await armDownwardScroll(b, pre3fB.scrollTop)
+    await b.evaluate(() => {
+      window.dispatchEvent(new WheelEvent('wheel', { deltaY: 60 }))
+      const scroller = (window as any)._scroller?.() ?? document.body
+      scroller.scrollTop = Math.max(0, scroller.scrollTop - 40)
+    })
+    await waitDownwardScroll(b)
+    await assertFocusOwner(a, b, '3f-i: synthetic wheel + scroll keeps focus on A', pre3fA.focusIndexLS)
+
+    const preRealWheelTop = (await readState(b)).scrollTop
+    await b.bringToFront()
+    await b.mouse.move(200, 400)
+    await b.mouse.wheel(0, 120)
+    await expect.poll(async () => (await readState(b)).scrollTop, { message: '3f-ii: real wheel moved B', timeout: 5_000 }).toBeGreaterThan(preRealWheelTop + 20)
+    await waitFocusOwner(b, a, '3f-ii: real wheel takes focus on B')
+    await assertFocusOwner(b, a, '3f-ii: real wheel takes focus on B')
+
+    // 3g. Explicit claim reconciles stale focused state before a delayed storage event arrives.
+    await focusPage(b, a)
+    const reconcile = await b.evaluate(() => {
+      const bumped = (parseInt(localStorage.getItem('mindpage_focus_index') || '0') || 0) + 1
+      localStorage.setItem('mindpage_focus_index', String(bumped))
+      ;(window as any)._focus()
+      const afterClaim = parseInt(localStorage.getItem('mindpage_focus_index') || '0') || 0
+      window.dispatchEvent(new Event('storage'))
+      return { bumped, afterClaim, appFocused: !!(window as any)._focused }
+    })
+    expect(reconcile.afterClaim, '3g: explicit claim advanced mindpage_focus_index past stale value').toBeGreaterThan(reconcile.bumped)
+    expect(reconcile.appFocused, '3g: B stayed focused after delayed storage event').toBe(true)
+
+    // 3h. Stale-focused scroll after a bottom wheel must NOT overwrite a newer stored index before delayed storage arrives.
+    await focusPage(b, a)
+    const bottomTop = await b.evaluate(() => {
+      const scroller = (window as any)._scroller?.() ?? document.body
+      scroller.scrollTop = scroller.scrollHeight
+      ;(window as any).__nf3hSetupAt = Date.now()
+      return scroller.scrollTop
+    })
+    expect(bottomTop, '3h: B scrolled to a non-zero bottom position').toBeGreaterThan(100)
+    await expect
+      .poll(() => b.evaluate(() => Date.now() - ((window as any).__nf3hSetupAt as number) > 300), {
+        message: '3h: pause past 250 ms scroll-throttle window before bottom wheel',
+        timeout: 5_000,
+      })
+      .toBe(true)
+    await b.evaluate(() => {
+      const scroller = (window as any)._scroller?.() ?? document.body
+      ;(window as any).__nf3hScrollDuringWheel = 0
+      const onScroll = () => {
+        ;(window as any).__nf3hScrollDuringWheel++
+      }
+      ;(window as any).__nf3hWheelPromise = new Promise<boolean>(resolve => {
+        const timer = setTimeout(() => {
+          window.removeEventListener('wheel', onWheel, { capture: true })
+          resolve(false)
+        }, 3000)
+        const onWheel = (ev: WheelEvent) => {
+          if (!ev.isTrusted) return
+          clearTimeout(timer)
+          window.removeEventListener('wheel', onWheel, { capture: true })
+          resolve(true)
+        }
+        window.addEventListener('wheel', onWheel, { capture: true, passive: true })
+      })
+      ;(window as any).__nf3hScrollCleanup = () => scroller.removeEventListener('scroll', onScroll)
+      scroller.addEventListener('scroll', onScroll, { passive: true })
+    })
+    await b.bringToFront()
+    await b.mouse.move(200, 400)
+    await b.mouse.wheel(0, 120)
+    const wheelCheck = await b.evaluate(async () => {
+      const trusted = await ((window as any).__nf3hWheelPromise as Promise<boolean>)
+      ;(window as any).__nf3hScrollCleanup?.()
+      const scroller = (window as any)._scroller?.() ?? document.body
+      return {
+        trusted,
+        scrolls: (window as any).__nf3hScrollDuringWheel as number,
+        top: scroller.scrollTop,
+      }
+    })
+    expect(wheelCheck.trusted, '3h: bottom wheel arrived trusted').toBe(true)
+    expect(wheelCheck.scrolls, '3h: bottom wheel stamped input without moving outer scroller').toBe(0)
+    await armDownwardScroll(b, wheelCheck.top)
+    const bumped3h = await b.evaluate(() => {
+      const scroller = (window as any)._scroller?.() ?? document.body
+      const bumped = (parseInt(localStorage.getItem('mindpage_focus_index') || '0') || 0) + 1
+      localStorage.setItem('mindpage_focus_index', String(bumped))
+      scroller.scrollTop = Math.max(0, scroller.scrollTop - 80)
+      return bumped
+    })
+    await waitDownwardScroll(b)
+    const after3h = await b.evaluate(() => {
+      const afterScroll = parseInt(localStorage.getItem('mindpage_focus_index') || '0') || 0
+      window.dispatchEvent(new Event('storage'))
+      return { afterScroll, appFocused: !!(window as any)._focused }
+    })
+    expect(after3h.afterScroll, '3h: queued scroll in stale-focused B must not overwrite newer stored index').toBe(bumped3h)
+    expect(after3h.appFocused, '3h: delayed storage demotes B so A keeps focus').toBe(false)
+
+    expect(pageErrors, 'no page errors').toEqual([])
+  } finally {
+    await context.close()
+  }
+})
+
+test('cold start and link open keep focus on a phone while passive reloads of an unfocused window leave focus where it was', async ({
+  browser,
+}) => {
+  const context = await browser.newContext(IPHONE_CTX)
+  await initPhoneContext(context, USER_START)
+  const preSeeded = Date.now() - 10_000
+  await context.addInitScript(seed => {
+    if (!location.protocol.startsWith('http')) return
+    if (!localStorage.getItem('mindpage_focus_index')) localStorage.setItem('mindpage_focus_index', String(seed))
+  }, preSeeded)
+  const a = await context.newPage()
+  const b = await context.newPage()
+  await installDeferredProbe(b)
+  const pageErrors: string[] = []
+  a.on('pageerror', err => void pageErrors.push(`A: ${err.message}`))
+  b.on('pageerror', err => void pageErrors.push(`B: ${err.message}`))
+
+  try {
+    // 4a. Sole cold start (even with pre-existing stored focus index) and system-opened link keep focus.
+    await loadUser(a, USER_START)
+    await loaded(a)
+    expect((await readState(a)).appFocused, '4a-i: sole cold start takes focus').toBe(true)
+    expect(Number((await readState(a)).focusIndexLS), '4a-i: cold start advanced stored index').toBeGreaterThan(preSeeded)
+
+    await a.evaluate(() => void (window as any)._create('#nf_start_1\nStartup focus item.'))
+    await allSaved(a)
+
+    const baseUrl = a.url().replace(/[?#].*$/, '')
+    await b.goto(`${baseUrl}#nf_start_1`)
+    await loaded(b)
+    await assertFocusOwner(b, a, '4a-ii: system-opened link takes focus')
+
+    // 4b. Passive reload #1: page-cache restore (persisted pageshow) on unfocused B leaves focus on A.
+    await focusPage(a, b)
+    const idx4b = (await readState(a)).focusIndexLS
+    const load4b = b.waitForEvent('load', { timeout: 20_000 })
+    await b.evaluate(() => void window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))).catch(() => {})
+    await load4b
+    await loaded(b)
+    expect(await b.evaluate(() => (window as any)._restored_reload_at), '4b: restore reload stamp set').toBeGreaterThan(0)
+    await assertFocusOwner(a, b, '4b: page-cache restore reload of unfocused B keeps focus on A', idx4b)
+
+    // 4c. Passive reload #2: resume probe timeout on unfocused B leaves focus on A.
+    await focusPage(a, b)
+    const idx4c = (await readState(a)).focusIndexLS
+    const load4c = b.waitForEvent('load', { timeout: 20_000 })
+    await b
+      .evaluate(() => {
+        ;(window as any)._probe_timeout_ms = 200
+        ;(window as any).__e2e_defer_probe = true
+        void (window as any)._probe_liveness(1_830_000)
+      })
+      .catch(() => {})
+    await load4c
+    await loaded(b)
+    expect(await b.evaluate(() => (window as any)._probe_reload_at), '4c: probe reload stamp set').toBeGreaterThan(0)
+    await assertFocusOwner(a, b, '4c: resume probe reload of unfocused B keeps focus on A', idx4c)
+
+    // 4d-i. Reader-initiated reload (window._reload) on unfocused B takes focus.
+    await focusPage(a, b)
+    const load4d1 = b.waitForEvent('load', { timeout: 20_000 })
+    await b.evaluate(() => void (window as any)._reload()).catch(() => {})
+    await load4d1
+    await loaded(b)
+    await assertFocusOwner(b, a, '4d-i: reader-initiated _reload takes focus')
+
+    // 4d-ii. Passive reload of already-focused B keeps focus on B when nobody else claimed meanwhile.
+    const load4d2 = b.waitForEvent('load', { timeout: 20_000 })
+    await b.evaluate(() => void window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))).catch(() => {})
+    await load4d2
+    await loaded(b)
+    await assertFocusOwner(b, a, '4d-ii: passive reload of focused B keeps focus')
+
+    // 4e. Passive reload #3: external auth transition reload on unfocused B (finishing after A reloads) leaves focus on A.
+    await a.evaluate(() => {
+      location.hash = '#nf_start_1'
+    })
+    await focusPage(a, b)
+    let releaseB!: () => void
+    const bHold = new Promise<void>(r => {
+      releaseB = r
+    })
+    let signalBReload!: () => void
+    const bReloadSeen = new Promise<void>(r => {
+      signalBReload = r
+    })
+    let heldOnce = false
+    const holdRoute = async (route: any) => {
+      if (!heldOnce && route.request().resourceType() === 'document') {
+        heldOnce = true
+        signalBReload()
+        await bHold
+      }
+      await route.continue()
+    }
+    await b.route('**/*', holdRoute)
+    try {
+      const loadA = a.waitForEvent('load', { timeout: 20_000 })
+      const loadB = b.waitForEvent('load', { timeout: 20_000 })
+      await a.evaluate(() => void (window as any)._create('/_signout', { command: true })).catch(() => {})
+      await bReloadSeen
+      await loadA
+      await waitForApp(a)
+      await expect.poll(() => a.evaluate(() => (window as any)._focused), { message: '4e: A focused after /_signout reload', timeout: 10_000 }).toBe(true)
+      const idx4e = (await readState(a)).focusIndexLS
+      releaseB()
+      await loadB
+      await waitForApp(b)
+      await assertFocusOwner(a, b, '4e: external auth reload of unfocused B keeps focus on A', idx4e)
+    } finally {
+      releaseB()
+      await b.unroute('**/*', holdRoute).catch(() => {})
+    }
+
+    expect(pageErrors, 'no page errors').toEqual([])
+  } finally {
+    await context.close()
+  }
+})
+
+test('on a desktop, Meta+Alt+ArrowUp and synthetic wheel scrolling still refresh _focus_time while programmatic scroll stays quiet', async ({
+  browser,
+}) => {
+  await cleanupUser(USER_DESKTOP.uid)
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+  await context.addInitScript(
+    ([token, sec]) => {
+      if (!location.protocol.startsWith('http')) return
+      localStorage.setItem('mindpage_github_token', token)
+      localStorage.setItem('mindpage_secret', sec)
+      localStorage.setItem('mindpage_kdf', 'off')
+    },
+    [FAKE_GITHUB_TOKEN, secretFor(USER_DESKTOP, PHRASE)] as const,
+  )
+  const page = await context.newPage()
+  const pageErrors: string[] = []
+  page.on('pageerror', err => pageErrors.push(err.message))
+  try {
+    expect(await interceptMindItems(page), 'intercept mind.items on desktop page').toBe(true)
+    await isolateEmulatorWebChannelPosts(page)
+    await loadUser(page, USER_DESKTOP)
+    await loaded(page)
+    await page.evaluate(() => {
+      for (let i = 1; i <= 14; i++) (window as any)._create(`#nf_desk_${i}\nline 1\nline 2\nline 3\nline 4\nline 5`)
+    })
+    await allSaved(page)
+    await expect
+      .poll(() => page.evaluate(() => document.body.scrollHeight - window.innerHeight), {
+        message: 'desktop page is scrollable',
+        timeout: 15_000,
+      })
+      .toBeGreaterThan(400)
+
+    const headerTop = await page.evaluate(() => {
+      ;(document.activeElement as HTMLElement | null)?.blur?.()
+      const h = document.querySelector('.header') as HTMLElement | null
+      const top = Math.round(h?.offsetTop ?? 0)
+      document.body.scrollTop = top + 400
+      return top
+    })
+    await page.waitForTimeout(1150)
+
+    // 5a. Programmatic scroll without scroll input stays quiet on desktop.
+    const t0 = await page.evaluate(() => (window as any)._focus_time as number)
+    await page.waitForTimeout(40)
+    await page.evaluate(() => {
+      document.body.scrollTop += 100
+    })
+    await page.waitForTimeout(350)
+    expect(await page.evaluate(() => (window as any)._focus_time), '5a: programmatic scroll leaves desktop _focus_time unchanged').toBe(t0)
+
+    // 5b. Meta+Alt+ArrowUp (scrollToTopWithHistory) refreshes _focus_time on desktop even though metaKey is set.
+    const topBefore5b = await page.evaluate(() => Math.round(document.body.scrollTop))
+    expect(topBefore5b, '5b: page starts scrolled below header').toBeGreaterThan(headerTop + 200)
+    await page.keyboard.press('Meta+Alt+ArrowUp')
+    await expect
+      .poll(() => page.evaluate(() => Math.round(document.body.scrollTop)), {
+        message: '5b: Meta+Alt+ArrowUp scrolled back to header',
+        timeout: 5_000,
+      })
+      .toBeLessThanOrEqual(headerTop + 20)
+    await expect
+      .poll(() => page.evaluate(() => (window as any)._focus_time as number), {
+        message: '5b: desktop Meta+Alt+ArrowUp scroll refreshes _focus_time',
+        timeout: 3_000,
+      })
+      .toBeGreaterThan(t0)
+
+    // 5c. Synthetic wheel + scroll still refreshes _focus_time on desktop (matching master).
+    await page.waitForTimeout(350)
+    const t1 = await page.evaluate(() => (window as any)._focus_time as number)
+    await page.waitForTimeout(40)
+    await page.evaluate(() => {
+      window.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true }))
+      document.body.scrollTop += 140
+    })
+    await expect
+      .poll(() => page.evaluate(() => (window as any)._focus_time as number), {
+        message: '5c: desktop synthetic wheel scroll refreshes _focus_time',
+        timeout: 3_000,
+      })
+      .toBeGreaterThan(t1)
+
+    expect(pageErrors, 'no page errors').toEqual([])
+  } finally {
+    await context.close()
   }
 })
