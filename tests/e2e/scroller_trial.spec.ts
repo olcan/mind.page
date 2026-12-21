@@ -1700,3 +1700,405 @@ test('iPhone setup: header stays within 2 px when 85vh padding changes after loa
     await cleanupAccount(adminSnapshot)
   }
 })
+
+test('iPhone setup: Page mode with hide-top-edge adopts the measured top band directly as the page top, while option off, Body mode, and zero band keep plain top', async ({
+  browser,
+  browserName,
+}) => {
+  const adminSnapshot = await snapshotAccount(ADMIN.uid)
+  let settling = false
+  const pageErrors: string[] = []
+  const isAbort = makeWebKitAbortFilter(browserName, () => settling)
+
+  const BAND_KEY = '__e2e_top_band_px'
+  const ctx = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 2,
+    hasTouch: true,
+    userAgent: IPHONE_UA,
+  })
+  await ctx.addInitScript(bandKey => {
+    Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' })
+    window._measure_top_band = () => {
+      const raw = sessionStorage.getItem(bandKey)
+      return raw === null ? 20 : Number(raw)
+    }
+    type ScrollSample = { kind: string; scrollTop: number; headerTop: number; headerRectTop: number }
+    const samples: ScrollSample[] = []
+    ;(window as unknown as { __e2e_scroll_samples?: ScrollSample[] }).__e2e_scroll_samples = samples
+    const record = (kind: string) => {
+      const header = document.querySelector<HTMLElement>('.header')
+      if (!header) return
+      const sc =
+        document.documentElement.dataset.scroller === 'page'
+          ? ((document.scrollingElement as HTMLElement | null) ?? document.documentElement)
+          : document.body
+      if (!sc) return
+      samples.push({
+        kind,
+        scrollTop: sc.scrollTop,
+        headerTop: header.offsetTop,
+        headerRectTop: header.getBoundingClientRect().top,
+      })
+    }
+    const origScrollTo = Element.prototype.scrollTo
+    if (typeof origScrollTo === 'function') {
+      Element.prototype.scrollTo = function (this: Element, ...args: unknown[]) {
+        const res = (origScrollTo as (...a: unknown[]) => unknown).apply(this, args)
+        if (this === document.scrollingElement || this === document.documentElement || this === document.body) {
+          record('scrollTo')
+        }
+        return res
+      }
+    }
+    window.addEventListener('scroll', () => record('scroll'), { passive: true })
+  }, BAND_KEY)
+
+  const phone = await ctx.newPage()
+  phone.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+
+  const waitFrames = () =>
+    phone.evaluate(
+      () => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+    )
+
+  const waitHistorySettled = async () => {
+    await waitFrames()
+    await expect
+      .poll(
+        () =>
+          phone.evaluate(() => {
+            const w = window as unknown as {
+              _history_update_pending?: boolean
+              _popstate_scroll_pending?: boolean
+              _editor_change_pending?: boolean
+            }
+            return !w._history_update_pending && !w._popstate_scroll_pending && !w._editor_change_pending
+          }),
+        { timeout: 5_000 },
+      )
+      .toBe(true)
+    await waitFrames()
+  }
+
+  const readState = () =>
+    phone.evaluate(() => {
+      const header = document.querySelector<HTMLElement>('.header')!
+      const scroller = window._scroller!()
+      const w = window as unknown as {
+        __e2e_scroll_samples?: { kind: string; scrollTop: number; headerTop: number; headerRectTop: number }[]
+        _history?: { scrolledToTop?: boolean; editorText?: string; scrollPosition?: number }[]
+        _history_index?: number
+      }
+      const idx = w._history_index ?? -1
+      const entry = idx >= 0 ? w._history?.[idx] : undefined
+      return {
+        mode: window._scroller_mode,
+        hideEdge: document.documentElement.dataset.scrollerHideEdge ?? null,
+        headerTop: header.offsetTop,
+        headerRectTop: header.getBoundingClientRect().top,
+        pageTop: window._page_top?.() ?? null,
+        scrollTop: scroller.scrollTop,
+        activeId: document.activeElement?.id ?? '',
+        historyIndex: idx,
+        scrolledToTopMark: entry?.scrolledToTop ?? null,
+        samples: (w.__e2e_scroll_samples ?? []).slice(),
+      }
+    })
+
+  const clearSamples = () =>
+    phone.evaluate(() => {
+      const w = window as unknown as { __e2e_scroll_samples?: unknown[] }
+      if (w.__e2e_scroll_samples) w.__e2e_scroll_samples.length = 0
+    })
+
+  const setBand = (px: number) =>
+    phone.evaluate(([k, v]) => sessionStorage.setItem(k, String(v)), [BAND_KEY, px] as const)
+
+  const enterPage = async (hideEdge: boolean) => {
+    await expect.poll(() => phone.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    settling = true
+    const chooser = await launchScroller(phone)
+    if (hideEdge) await chooser.locator('[data-scroller-opt="hide-top-edge"]').check()
+    await chooser.locator('[data-scroller-choice="page"]').click()
+    await waitForApp(phone)
+    settling = false
+    await waitFrames()
+  }
+
+  const waitPaddingNear = async (expectedHeight: number, label: string) => {
+    const expectedPad = 0.85 * expectedHeight
+    await expect
+      .poll(
+        () =>
+          phone.evaluate(
+            exp => Math.abs(document.querySelector<HTMLElement>('.column:first-child .column-padding')!.offsetHeight - exp),
+            expectedPad,
+          ),
+        { timeout: 10_000, message: `${label}: .column-padding reaches ~${expectedPad}` },
+      )
+      .toBeLessThanOrEqual(4)
+    await waitFrames()
+  }
+
+  const mainTodoRowNames = () =>
+    phone.evaluate(() => {
+      const main = [...document.querySelectorAll('.todoer-widget')].find(
+        w => !w.closest('#cache-div, .column.hidden, .super-container.hidden') && !(w as unknown as { _snoozed?: boolean })._snoozed && !(w as unknown as { _delegated?: boolean })._delegated,
+      )
+      return [...(main?.querySelectorAll('.list > .list-item-container[data-id]') ?? [])].map(
+        r => window._item(r.getAttribute('data-id')!, true)?.name ?? null,
+      )
+    })
+
+  try {
+    await prepareAdminPersonal(phone, '/')
+    expect(await install(phone, 'todoer'), '/_install todoer').toBeNull()
+    await waitAllSaved(phone)
+    settling = true
+    await phone.reload()
+    await waitForApp(phone)
+    settling = false
+    await expect.poll(() => phone.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    await expect.poll(() => phone.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+
+    const notes = Array.from({ length: 4 }, (_, i) => {
+      const idx = 4 - i
+      const lines = Array.from({ length: 30 }, (_, l) => `Line ${l + 1} of top-band filler ${idx}.`).join('\n')
+      return `#tb_fill_${idx} #_pin\n${lines}`
+    })
+    await phone.evaluate(async texts => {
+      for (const t of texts) {
+        window._create(t)
+        await new Promise(r => setTimeout(r, 5))
+      }
+    }, notes)
+    await phone.evaluate(() => (window._item('#todoer') as unknown as { eval: (s: string) => void }).eval('create_pinned_item()'))
+    await expect.poll(() => phone.locator('.todoer-widget').count(), { timeout: 30_000 }).toBeGreaterThanOrEqual(1)
+    await phone.evaluate(() => {
+      window._create('#done completed items')
+      window._create('#tb_solo\n#todo solo todo for empty-list top-band check')
+    })
+    await waitAllSaved(phone)
+
+    // 1. Page mode with hide-top-edge ON and band = 20:
+    // 1a. After initial load into Page mode with option ON: header top rests directly at -20
+    await setBand(20)
+    await enterPage(true)
+    const afterLoad = await readState()
+    expect([afterLoad.mode, afterLoad.hideEdge], 'Page mode with hide-top-edge active').toEqual(['page', '1'])
+    expect(Math.abs(afterLoad.headerRectTop + 20), `Page+hideTopEdge load rests at -20 (got ${afterLoad.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+    expect(afterLoad.samples.some(s => Math.abs(s.headerRectTop + 20) <= 2), 'load scroll log reached -20').toBe(true)
+    expect(
+      afterLoad.samples.filter(s => Math.abs(s.headerRectTop) <= 2),
+      `load never rested at plain top 0 on the way: ${JSON.stringify(afterLoad.samples)}`,
+    ).toEqual([])
+
+    // 1a-item. Item-side MindBox.focus() (util/core.js -> MindBox.scroll_to_header) while resting at -20 keeps -20
+    expect(
+      await phone.evaluate(() => typeof (window as unknown as { MindBox?: { focus?: unknown } }).MindBox?.focus),
+      'premise: #util/core installed and initialized MindBox.focus',
+    ).toBe('function')
+    await clearSamples()
+    await phone.evaluate(() => (window as unknown as { MindBox: { focus: () => void } }).MindBox.focus())
+    await waitFrames()
+    const afterMindBoxFocus = await readState()
+    expect(afterMindBoxFocus.activeId, 'MindBox.focus() focused textarea-mindbox').toBe('textarea-mindbox')
+    expect(Math.abs(afterMindBoxFocus.headerRectTop + 20), `MindBox.focus() at -20 leaves page at -20 (got ${afterMindBoxFocus.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+    await phone.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await waitFrames()
+
+    // 1b. Scroll away and back by the app's own way to the top (Ctrl+Alt+ArrowUp -> scrollToTopWithHistory)
+    await phone.evaluate(() => {
+      const header = document.querySelector<HTMLElement>('.header')!
+      window._scroller!().scrollTop = header.offsetTop + 250
+    })
+    await waitHistorySettled()
+    const scrolledAway = await readState()
+    expect(scrolledAway.headerRectTop, 'premise: scrolled well below top').toBeLessThanOrEqual(-240)
+    const beforeUpIdx = scrolledAway.historyIndex
+
+    await clearSamples()
+    await phone.keyboard.press('Control+Alt+ArrowUp')
+    await expect.poll(() => readState().then(s => s.historyIndex), { timeout: 5_000 }).toBe(beforeUpIdx + 1)
+    await waitHistorySettled()
+    const afterTopKey = await readState()
+    expect(Math.abs(afterTopKey.headerRectTop + 20), `Page+hideTopEdge Ctrl+Alt+Up rests at -20 (got ${afterTopKey.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+    expect(afterTopKey.samples.some(s => Math.abs(s.headerRectTop + 20) <= 2), 'scroll-to-top log reached -20').toBe(true)
+    expect(
+      afterTopKey.samples.filter(s => Math.abs(s.headerRectTop) <= 2),
+      `scroll-to-top never rested at plain top 0 on the way: ${JSON.stringify(afterTopKey.samples)}`,
+    ).toEqual([])
+
+    // Ctrl+Alt+ArrowDown undoes the Up to exact original index and scroll position within 2 px, then Up returns to -20
+    await phone.keyboard.press('Control+Alt+ArrowDown')
+    await expect.poll(() => readState().then(s => s.historyIndex), { timeout: 5_000 }).toBe(beforeUpIdx)
+    await waitHistorySettled()
+    const afterDown = await readState()
+    expect(
+      Math.abs(afterDown.scrollTop - scrolledAway.scrollTop),
+      `Ctrl+Alt+Down restores exact scrollTop within 2 px (before=${scrolledAway.scrollTop.toFixed(1)}, after=${afterDown.scrollTop.toFixed(1)})`,
+    ).toBeLessThanOrEqual(2)
+    await phone.keyboard.press('Control+Alt+ArrowUp')
+    await expect.poll(() => readState().then(s => s.historyIndex), { timeout: 5_000 }).toBe(beforeUpIdx + 1)
+    await waitHistorySettled()
+    const afterReUp = await readState()
+    expect(Math.abs(afterReUp.headerRectTop + 20), `Page+hideTopEdge second Up rests at -20 (got ${afterReUp.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+
+    // 1b-ctrl-up (B2). Nonempty focused MindBox with caret at end -> scroll away -> Ctrl+Alt+Up -> Ctrl+Up:
+    // caret moves to 0, header stays at -20 within 2 px, Up mark stays true, and history index stays unchanged
+    await focusMindbox(phone)
+    await mindbox(phone).fill('tb_fill')
+    await waitHistorySettled()
+    await phone.evaluate(() => {
+      const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      ta.focus()
+      ta.setSelectionRange(ta.value.length, ta.value.length)
+      const header = document.querySelector<HTMLElement>('.header')!
+      window._scroller!().scrollTop = header.offsetTop + 250
+    })
+    await waitHistorySettled()
+    const b2BeforeUp = await readState()
+    expect(b2BeforeUp.headerRectTop, 'B2 premise: scrolled below header with MindBox focused').toBeLessThanOrEqual(-240)
+    await phone.keyboard.press('Control+Alt+ArrowUp')
+    await expect.poll(() => readState().then(s => s.historyIndex), { timeout: 5_000 }).toBe(b2BeforeUp.historyIndex + 1)
+    await waitHistorySettled()
+    const b2AtTop = await readState()
+    expect(Math.abs(b2AtTop.headerRectTop + 20), 'B2 premise: Ctrl+Alt+Up landed at -20').toBeLessThanOrEqual(2)
+    expect(b2AtTop.scrolledToTopMark, 'B2 premise: Up mark set before Ctrl+Up').toBe(true)
+
+    await phone.keyboard.press('Control+ArrowUp')
+    await waitHistorySettled()
+    const b2AfterCtrlUp = await phone.evaluate(() => {
+      const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      const header = document.querySelector<HTMLElement>('.header')!
+      const w = window as unknown as { _history?: { scrolledToTop?: boolean }[]; _history_index?: number }
+      const idx = w._history_index ?? -1
+      return {
+        selStart: ta.selectionStart,
+        selEnd: ta.selectionEnd,
+        textareaRectTop: ta.getBoundingClientRect().top,
+        headerRectTop: header.getBoundingClientRect().top,
+        upMark: idx >= 0 ? (w._history?.[idx]?.scrolledToTop ?? null) : null,
+        historyIndex: idx,
+      }
+    })
+    console.log(
+      `[top_band B2 ${browserName}] caret=${b2AfterCtrlUp.selStart},${b2AfterCtrlUp.selEnd} ` +
+        `headerRectTop=${b2AfterCtrlUp.headerRectTop.toFixed(2)} textareaRectTop=${b2AfterCtrlUp.textareaRectTop.toFixed(2)} ` +
+        `upMark=${b2AfterCtrlUp.upMark} idx=${b2AfterCtrlUp.historyIndex}/${b2AtTop.historyIndex}`,
+    )
+    expect([b2AfterCtrlUp.selStart, b2AfterCtrlUp.selEnd], 'B2: first Ctrl+Up moves caret to 0').toEqual([0, 0])
+    expect(Math.abs(b2AfterCtrlUp.headerRectTop + 20), `B2: Ctrl+Up in focused MindBox keeps header at -20 (got ${b2AfterCtrlUp.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+    expect(b2AfterCtrlUp.upMark, 'B2: Up mark stays set after first Ctrl+Up').toBe(true)
+    expect(b2AfterCtrlUp.historyIndex, 'B2: history index unchanged after first Ctrl+Up').toBe(b2AtTop.historyIndex)
+
+    await mindbox(phone).fill('')
+    await waitHistorySettled()
+    await phone.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await waitFrames()
+
+    // 1b-todoer-done (B1). Completing the sole todo while scrolled below header lands at -20 and counts as resting at top
+    await expect.poll(mainTodoRowNames, { message: 'B1 premise: main list holds only #tb_solo', timeout: 10_000 }).toEqual(['#tb_solo'])
+    const soloRow = phone.locator('.todoer-widget').first().locator('.list > .list-item-container', { hasText: '#tb_solo' }).locator('.list-item')
+    await expect(soloRow, 'B1 premise: #tb_solo row visible').toBeVisible({ timeout: 10_000 })
+    await soloRow.click()
+    await expect(mindbox(phone), 'B1 premise: MindBox shows #tb_solo').toHaveValue('#tb_solo', { timeout: 10_000 })
+    await waitHistorySettled()
+    await phone.evaluate(() => {
+      const header = document.querySelector<HTMLElement>('.header')!
+      window._scroller!().scrollTop = header.offsetTop + 250
+      ;(document.activeElement as HTMLElement | null)?.blur?.()
+    })
+    await waitHistorySettled()
+    expect((await readState()).headerRectTop, 'B1 premise: scrolled below header before Done').toBeLessThanOrEqual(-240)
+    await phone.keyboard.press('d')
+    await expect.poll(mainTodoRowNames, { message: 'B1: main list emptied after solo Done', timeout: 15_000 }).toEqual([])
+    await expect.poll(() => phone.evaluate(() => !(window as unknown as { _todoer_bin_busy?: boolean })._todoer_bin_busy), { timeout: 10_000 }).toBe(true)
+    await expect(mindbox(phone), 'B1: MindBox cleared after solo Done').toHaveValue('', { timeout: 10_000 })
+    await waitHistorySettled()
+    const afterTodoDone = await readState()
+    expect(Math.abs(afterTodoDone.headerRectTop + 20), `todoer empty-list Done rests at -20 (got ${afterTodoDone.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+    await phone.keyboard.press('Control+Alt+ArrowUp')
+    await waitFrames()
+    const afterTodoDoneUp = await readState()
+    expect(afterTodoDoneUp.historyIndex, 'todoer empty-list Done counts as resting at top (Ctrl+Alt+Up pushes no extra entry)').toBe(afterTodoDone.historyIndex)
+    expect(Math.abs(afterTodoDoneUp.headerRectTop + 20), `todoer empty-list Done stays at -20 after Up (got ${afterTodoDoneUp.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+    await waitAllSaved(phone)
+
+    // 1c. After a reload back into Page mode with option ON: rests directly at -20 again
+    await enterPage(true)
+    const afterReload = await readState()
+    expect([afterReload.mode, afterReload.hideEdge], 'reloaded into Page+hideTopEdge').toEqual(['page', '1'])
+    expect(Math.abs(afterReload.headerRectTop + 20), `Page+hideTopEdge reload rests at -20 (got ${afterReload.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+    expect(afterReload.samples.some(s => Math.abs(s.headerRectTop + 20) <= 2), 'reload scroll log reached -20').toBe(true)
+    expect(
+      afterReload.samples.filter(s => Math.abs(s.headerRectTop) <= 2),
+      `reload never rested at plain top 0 on the way: ${JSON.stringify(afterReload.samples)}`,
+    ).toEqual([])
+
+    // 1d. iOS 85vh padding resize while resting at -20 holds -20; band change + resize while scrolled away
+    //     invalidates cached _page_top() without jumping, then Up lands at 0 and subsequent growth holds 0
+    expect(afterReload.activeId, 'premise: unfocused after reload').toBe('')
+    await phone.setViewportSize({ width: 390, height: 944 })
+    await waitPaddingNear(944, 'band resize 944')
+    const afterGrow = await readState()
+    expect(Math.abs(afterGrow.headerRectTop + 20), `Page+hideTopEdge holds -20 across 85vh growth (got ${afterGrow.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+    await phone.setViewportSize({ width: 390, height: 844 })
+    await waitPaddingNear(844, 'band resize 844')
+    const afterShrink = await readState()
+    expect(Math.abs(afterShrink.headerRectTop + 20), `Page+hideTopEdge holds -20 across 85vh shrink (got ${afterShrink.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+
+    await phone.evaluate(() => {
+      const header = document.querySelector<HTMLElement>('.header')!
+      window._scroller!().scrollTop = header.offsetTop + 250
+    })
+    await waitHistorySettled()
+    const awayBeforeResize = await readState()
+    await setBand(0)
+    await phone.setViewportSize({ width: 390, height: 944 })
+    await waitPaddingNear(944, 'band-0 invalidate resize 944')
+    const awayAfterResize = await readState()
+    expect(Math.abs((awayAfterResize.pageTop ?? -1) - awayAfterResize.headerTop), `invalidation on resize updates _page_top() to plain headerTop (pageTop=${awayAfterResize.pageTop}, headerTop=${awayAfterResize.headerTop})`).toBeLessThanOrEqual(1)
+    expect(Math.abs(awayAfterResize.scrollTop - awayBeforeResize.scrollTop), 'band change + resize while scrolled away causes no jump').toBeLessThanOrEqual(1)
+    await phone.keyboard.press('Control+Alt+ArrowUp')
+    await waitHistorySettled()
+    const afterBandZeroUp = await readState()
+    expect(Math.abs(afterBandZeroUp.headerRectTop), `band changed to 0 takes effect on next top rest (got ${afterBandZeroUp.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+    await phone.setViewportSize({ width: 390, height: 1044 })
+    await waitPaddingNear(1044, 'band-0 grow 1044')
+    const afterGrowAtZero = await readState()
+    expect(Math.abs(afterGrowAtZero.headerRectTop), `band-0 top holds across subsequent growth (got ${afterGrowAtZero.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+    await phone.setViewportSize({ width: 390, height: 844 })
+    await waitPaddingNear(844, 'restore viewport 844')
+
+    // 2. Page mode with hide-top-edge OFF (band seam still 20): plain top 0
+    await setBand(20)
+    await enterPage(false)
+    const optionOff = await readState()
+    expect([optionOff.mode, optionOff.hideEdge], 'Page mode with hide-top-edge OFF').toEqual(['page', null])
+    expect(Math.abs(optionOff.headerRectTop), `Page option-off rests at plain top 0 (got ${optionOff.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+
+    // 3. Body mode (band seam still 20): plain top 0
+    settling = true
+    await phone.reload()
+    await waitForApp(phone)
+    settling = false
+    await waitFrames()
+    const bodyMode = await readState()
+    expect(bodyMode.mode, 'plain reload returns to Body mode').toBe('body')
+    expect(Math.abs(bodyMode.headerRectTop), `Body mode rests at plain top 0 (got ${bodyMode.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+
+    // 4. Page mode with hide-top-edge ON and band = 0: plain top 0
+    await setBand(0)
+    await enterPage(true)
+    const bandZero = await readState()
+    expect([bandZero.mode, bandZero.hideEdge], 'Page+hideTopEdge with band 0').toEqual(['page', '1'])
+    expect(Math.abs(bandZero.headerRectTop), `Page+hideTopEdge band=0 rests at plain top 0 (got ${bandZero.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+
+    expect(pageErrors, 'no unexpected pageerrors').toEqual([])
+  } finally {
+    await ctx.close()
+    await cleanupAccount(adminSnapshot)
+  }
+})

@@ -13,10 +13,14 @@ import {
   SCROLLER_MODE_ATTR,
   SCROLLER_VIEWPORT_GAP_PX,
   SIGNIN_PENDING_KEY,
+  TOP_BAND_MAX_PX,
+  TOP_BAND_MIN_PX,
   _resetScrollerTrialForTests,
   applyScrollerAttributes,
+  clampTopBand,
   consumeScrollerInvite,
   getScrollerTrialState,
+  measureTopBandDiff,
   normalizeScopePath,
   pageModeViewportRefusal,
   removeScrollerInviteIfMatch,
@@ -485,4 +489,70 @@ test('pageModeViewportRefusal refuses Page mode only when widths agree within 1 
     'Page mode stays off. Only 462 of 900 pixels are visible, ' +
       'so the toolbar could scroll out of view. Continue with Body or try another window.',
   )
+})
+
+test('clampTopBand admits only differences in [4, 60] px and returns 0 outside bounds, for negative, and for non-finite values', () => {
+  expect([TOP_BAND_MIN_PX, TOP_BAND_MAX_PX]).toEqual([4, 60])
+  const cases: [number, number, string][] = [
+    [3, 0, 'below lower bound (3)'],
+    [3.9, 0, 'just below lower bound (3.9)'],
+    [4, 4, 'exact lower bound (4)'],
+    [20, 20, 'phone measured band (20)'],
+    [60, 60, 'exact upper bound (60)'],
+    [60.1, 0, 'just above upper bound (60.1)'],
+    [61, 0, 'above upper bound (61)'],
+    [0, 0, 'zero difference'],
+    [-1, 0, 'negative (-1)'],
+    [-20, 0, 'negative (-20)'],
+    [NaN, 0, 'NaN'],
+    [Infinity, 0, 'positive Infinity'],
+    [-Infinity, 0, 'negative Infinity'],
+  ]
+  for (const [input, expected, label] of cases) {
+    expect(clampTopBand(input), label).toBe(expected)
+  }
+})
+
+test('measureTopBandDiff measures 100vh less 100lvh on a transient probe and cleans up on error or unsupported lvh', () => {
+  const makeDoc = (heights: Record<string, number>, throwOn?: string) => {
+    let appended = 0
+    let removed = 0
+    const probe = {
+      style: { cssText: '', height: '' },
+      getBoundingClientRect: () => {
+        if (throwOn && probe.style.height === throwOn) throw new Error('layout read failed')
+        return { height: heights[probe.style.height] ?? 0 }
+      },
+      remove: () => {
+        removed++
+      },
+    }
+    const doc = {
+      documentElement: {
+        appendChild: () => {
+          appended++
+        },
+      },
+      createElement: () => probe,
+    } as unknown as Document
+    return { doc, counts: () => ({ appended, removed }) }
+  }
+
+  // Phone split (669 - 649 = 20) and upright (951 - 931 = 20)
+  for (const [vh, lvh, expected, label] of [
+    [669, 649, 20, 'split window'],
+    [951, 931, 20, 'upright window'],
+    [844, 844, 0, 'cover / emulated phone'],
+    [50, 0, 0, 'unsupported 100lvh (0)'],
+  ] as const) {
+    const fake = makeDoc({ '100vh': vh, '100lvh': lvh, '0px': 0 })
+    expect(measureTopBandDiff(fake.doc), label).toBe(expected)
+    expect(fake.counts(), `${label}: probe appended once and removed`).toEqual({ appended: 1, removed: 1 })
+  }
+
+  // Probe is removed even if getBoundingClientRect throws
+  const failing = makeDoc({ '100vh': 669 }, '100lvh')
+  expect(() => measureTopBandDiff(failing.doc)).toThrow('layout read failed')
+  expect(failing.counts(), 'probe removed on throw').toEqual({ appended: 1, removed: 1 })
+  expect(measureTopBandDiff(null), 'null document returns 0').toBe(0)
 })

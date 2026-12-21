@@ -507,6 +507,17 @@
   function revealEdge(top: boolean) {
     const rect = textarea.getBoundingClientRect()
     const edge = top ? rect.top : rect.bottom
+    // At the MindBox's effective top with a top band, the textarea's top border/padding can sit
+    // slightly above 0 while its first line of text is already visible: skip aligning the outer box
+    // to 0 so Ctrl+Up does not pull the header off pageTop() or clear the Up history mark.
+    if (top && id_suffix === 'mindbox' && edge < 0) {
+      const scroller = window['_scroller']?.() ?? document.body
+      const pageTop = window['_page_top']?.()
+      const style = getComputedStyle(textarea)
+      const scale = textarea.offsetHeight > 0 ? rect.height / textarea.offsetHeight : 1
+      const firstLineTop = rect.top + ((parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.paddingTop) || 0)) * scale
+      if (typeof pageTop === 'number' && Math.abs(scroller.scrollTop - pageTop) <= 2 && firstLineTop >= 0) return
+    }
     if (edge < 0 || edge > innerHeight) textarea.scrollIntoView({ block: top ? 'start' : 'end' })
   }
 

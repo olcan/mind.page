@@ -527,6 +527,7 @@
     window['_delay'] = _delay
     window['_update_dom'] = update_dom
     window['_scroll_to'] = scrollTo
+    window['_page_top'] = pageTop
     window['_scroller'] = () => scroller
     window['_scroller_mode'] = pageScrollMode ? 'page' : 'body'
     Object.defineProperty(window, '_reader_scroll_seq', { get: () => readerScrollSeq, configurable: true })
@@ -2393,12 +2394,50 @@
     return elem ? (elem as HTMLElement).offsetTop * appliedZoom : 0
   }
 
-  // whether the page shows its top (the header; 2 px on either side: scrollTo lands a fractional scrollTop)
-  function scrolledToTop() {
-    return !headerdiv || Math.abs(scroller.scrollTop - scrollTopOf(headerdiv)) <= 2
+  // Measured system top band (100vh - 100lvh, clamped to [4, 60] px) active only in Page mode with
+  // "Hide iOS top edge" on (never in Body mode, with the option off, or on translucent /t/ icons).
+  // Cached until viewport/padding resize; optional window._measure_top_band override shares the cache.
+  let measuredTopBand: number | null = null
+  let appliedTopBand = 0
+  let appliedTopBandElem: HTMLElement | null = null
+
+  function invalidateTopBand() {
+    measuredTopBand = null
   }
 
-  // pair a scroll position with the header's top at that moment so restoring or comparing it survives
+  function topBand(): number {
+    if (!isClient || !pageScrollMode || !scrollerTrial.hideTopEdge || translucent) return 0
+    if (measuredTopBand === null) {
+      const override = window['_measure_top_band']
+      try {
+        measuredTopBand = clampTopBand(typeof override === 'function' ? override() : measureTopBandDiff())
+      } catch {
+        measuredTopBand = 0
+      }
+    }
+    const band = measuredTopBand
+    if (itemsdiv && (appliedTopBand !== band || (band > 0 && appliedTopBandElem !== itemsdiv))) {
+      appliedTopBand = band
+      appliedTopBandElem = itemsdiv
+      if (band > 0) itemsdiv.style.setProperty('--top-band', `${band}px`)
+      else itemsdiv.style.removeProperty('--top-band')
+    }
+    return band
+  }
+
+  // effective resting top of the page: header top plus active top band (header's first `band` px above viewport)
+  function pageTop(): number {
+    if (!headerdiv) return 0
+    const band = topBand()
+    return scrollTopOf(headerdiv) + band
+  }
+
+  // whether the page shows its top (the header; 2 px on either side: scrollTo lands a fractional scrollTop)
+  function scrolledToTop() {
+    return !headerdiv || Math.abs(scroller.scrollTop - pageTop()) <= 2
+  }
+
+  // pair a scroll position with the page's top at that moment so restoring or comparing it survives
   // changes in the 85vh padding above the header (undefined clears any previous stamp on overwrite)
   function scrollStamp(scrollPosition: number | undefined): {
     scrollPosition: number | undefined
@@ -2406,7 +2445,7 @@
   } {
     return {
       scrollPosition,
-      scrollBase: scrollPosition === undefined || !headerdiv ? undefined : scrollTopOf(headerdiv),
+      scrollBase: scrollPosition === undefined || !headerdiv ? undefined : pageTop(),
     }
   }
 
@@ -2417,7 +2456,7 @@
   function scrollToTopWithHistory() {
     if (scrolledToTop()) return false
     // header beyond the scroll range: nothing to scroll to, so push no entry and leave the key to its caller
-    const headerTop = scrollTopOf(headerdiv)
+    const headerTop = pageTop()
     if (scroller.scrollTop < headerTop && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2) return false
     noteReaderScroll()
     if (historyOffEntry() || launchKeeps()) {
@@ -2433,7 +2472,7 @@
     }
     const current = updatedEntry(currentState(), scrollStamp(scroller.scrollTop))
     replaceState(current)
-    const targetTop = scrollTopOf(headerdiv)
+    const targetTop = pageTop()
     const top = Object.assign(_.cloneDeep(current), {
       scrollPosition: targetTop,
       scrollBase: headerdiv ? targetTop : undefined,
@@ -2480,7 +2519,7 @@
     if (!current?.scrolledToTop || !scrolledToTop()) return false // only the undo of an Up, at its top
     if (!previous || (previous.editorText || '') != (current.editorText || '')) return false
     if ((editorText || '') != (current.editorText || '')) return false // a query typed, not yet in the entry
-    const previousTop = headerdiv ? adjustedScrollPosition(previous, scrollTopOf(headerdiv)) : previous.scrollPosition
+    const previousTop = headerdiv ? adjustedScrollPosition(previous, pageTop()) : previous.scrollPosition
     if (!((previousTop ?? -Infinity) > scroller.scrollTop + 2)) return false
     noteReaderScroll()
     scrollBackPending = true
@@ -2535,7 +2574,7 @@
       y + scrollOffset(innerHeight, document.body.offsetHeight, document.documentElement.clientWidth, visualViewport),
     )
     if (ios && headerScrolled && headerdiv && trackedHeaderTop !== null) {
-      const headerTop = scrollTopOf(headerdiv)
+      const headerTop = pageTop()
       if (headerTop === trackedHeaderTop) restedAtHeader = Math.abs(scroller.scrollTop - headerTop) <= 2
     }
     // console.trace()
@@ -2561,7 +2600,7 @@
     // padding += Math.max(0, 20 - (prevScrollTop + padding - prevPadding))
     itemsdiv.querySelectorAll('.column-padding').forEach((div: HTMLElement) => (div.style.height = padding + 'px'))
     // adjust bottom padding and then scroll position to prevent jumping
-    itemsdiv.style.paddingBottom = padding + 'px'
+    itemsdiv.style.paddingBottom = padding + topBand() / appliedZoom + 'px'
     itemsdiv.style.setProperty('--view-height', viewHeight + 'px') // (the first column's least height, in the styles)
     lastViewHeight = viewHeight
     if (!skip_scroll) scrollTo(prevScrollTop + (padding - prevPadding) * appliedZoom) // both paddings are local pixels
@@ -2575,14 +2614,15 @@
 
   function syncHeaderTop() {
     if (!ios || !headerdiv) return
-    trackedHeaderTop = scrollTopOf(headerdiv)
+    trackedHeaderTop = pageTop()
     restedAtHeader = headerScrolled && Math.abs(scroller.scrollTop - trackedHeaderTop) <= 2
   }
 
   function holdHeaderOnPaddingChange() {
     if (!headerdiv) return
+    invalidateTopBand()
     const prevHeaderTop = trackedHeaderTop
-    const nextHeaderTop = scrollTopOf(headerdiv)
+    const nextHeaderTop = pageTop()
     trackedHeaderTop = nextHeaderTop
     if (!restedAtHeader) return
     if (!headerScrolled || prevHeaderTop === null || nextHeaderTop === prevHeaderTop) return
@@ -2716,7 +2756,7 @@
       if (appliedZoom != 1 || hasStartupZoom) itemsdiv.classList.add('zoomed')
       lastZoomElem = itemsdiv
       lastAppliedZoom = nextZoom
-      if (wasAtTop && headerdiv && itemsdiv.style.zoom != prevZoom) scrollTo(scrollTopOf(headerdiv))
+      if (wasAtTop && headerdiv && itemsdiv.style.zoom != prevZoom) scrollTo(pageTop())
       if (ios && itemsdiv.style.zoom != prevZoom) syncHeaderTop()
     }
     const documentWidth = getDocumentWidth()
@@ -2822,7 +2862,7 @@
     // columns (a new account, a page with few items) because a tall one already exceeds the
     // target at first layout. retrying on the next layout pass costs nothing and self-corrects
     if (headerdiv && !headerScrolled) {
-      const headerTop = scrollTopOf(headerdiv)
+      const headerTop = pageTop()
       scrollTo(headerTop)
       // on an active `t` icon (100vh body), if innerHeight starts shorter than body at boot,
       // scrollTo's offset undershoots headerTop and a later resize alone does not re-lay
@@ -2928,7 +2968,7 @@
           // console.debug('scrolling to top mover', itemTop, document.body.scrollTop, topMovers.toString(), !!target)
           // scroll up to item if needed, bringing it to ~upper-middle, snapping to header (if above mid-screen)
           if (itemTop < scroller.scrollTop)
-            scrollTo(Math.max(scrollTopOf(headerdiv), itemTop - visualViewport.height / 4))
+            scrollTo(Math.max(pageTop(), itemTop - visualViewport.height / 4))
         })
       }
     }
@@ -4722,7 +4762,7 @@
   function targetScrollPosition(): number | null {
     const target = document.querySelector(`.super-container.target`) as HTMLElement
     if (!target || inScrollBand(target)) return null
-    return Math.max(scrollTopOf(headerdiv), scrollTopOf(target) - visualViewport.height / 4)
+    return Math.max(pageTop(), scrollTopOf(target) - visualViewport.height / 4)
   }
   function scrollToTarget() {
     // Sync a shown target's lastVisible with post-ranking hideIndex through a local record
@@ -5187,7 +5227,7 @@
       const token = popStateScrollToken
       popStateScrollPending = true // no departure is read off the departed view before the early scroll lands (onScroll)
       const applyScroll = () => {
-        const headerTop = scrollTopOf(headerdiv)
+        const headerTop = pageTop()
         scrollTo(
           toTop
             ? headerTop
@@ -8867,7 +8907,7 @@
           const scTop = scrollTopOf(sc)
           const edTop = scTop + (textarea.getBoundingClientRect().top - sc.getBoundingClientRect().top)
           if (scTop < scroller.scrollTop || edTop > scroller.scrollTop + visualViewport.height - 200) {
-            scrollTo(Math.max(scrollTopOf(headerdiv), scTop - visualViewport.height / 4))
+            scrollTo(Math.max(pageTop(), scTop - visualViewport.height / 4))
           }
         }
         // collapse at the end of a new child (past any ZWSPs Editor inserted, e.g. into a quoted URL)
@@ -9989,7 +10029,7 @@
           if (!div) return // item deleted or hidden
           const itemTop = scrollTopOf(div)
           if (itemTop < scroller.scrollTop)
-            scrollTo(Math.max(scrollTopOf(headerdiv), itemTop - visualViewport.height / 4))
+            scrollTo(Math.max(pageTop(), itemTop - visualViewport.height / 4))
         })
       }
     }
@@ -10727,11 +10767,15 @@
     if (!headerdiv) return
     if (translucent) cutHeaderButtons() // (read before the paddings below are written; they keep the buttons' height)
     // adjust header button text based on scroll position if visible
+    const band = topBand()
     const headerTop = scrollTopOf(headerdiv)
+    const top = headerTop + band
     const y = scroller.scrollTop - headerTop
-    if (ios && headerScrolled && trackedHeaderTop !== null && headerTop === trackedHeaderTop)
-      restedAtHeader = Math.abs(y) <= 2
-    if (y < 24) {
+    const dist = scroller.scrollTop - top
+    const atTop = Math.abs(dist) <= 2
+    if (ios && headerScrolled && trackedHeaderTop !== null && top === trackedHeaderTop)
+      restedAtHeader = atTop
+    if (dist < 24) {
       document.querySelectorAll('.header .button').forEach((button: HTMLElement) => {
         const top_padding = 15 + Math.max(Math.min(0, y), -8)
         button.style.paddingTop = top_padding + 'px'
@@ -10762,7 +10806,7 @@
     // is pending: the page still shows the departed view under the destination's index
     const scrolledEntry = sessionStateHistory.get(sessionStateHistoryIndex)
     const popStateReaderMoved = popStateEarlySeq !== null && readerScrollSeq !== popStateEarlySeq
-    if ((!popStateScrollPending || popStateReaderMoved) && scrolledEntry?.scrolledToTop && !scrolledToTop())
+    if ((!popStateScrollPending || popStateReaderMoved) && scrolledEntry?.scrolledToTop && !atTop)
       updateState({ scrolledToTop: false })
     // (no write is ARMED for a launch's temporary first view: the entry it keeps holds its own position until
     // the launch's query or the user's write is recorded there. Checked only when the timer fired, a scroll of
@@ -10784,6 +10828,7 @@
   let lastResizeTime = 0
   function onResize() {
     lastResizeTime = Date.now()
+    invalidateTopBand()
     if (translucent) cutHeaderButtons()
   }
 
@@ -11256,7 +11301,9 @@
   } from '../page_lifecycle'
   import {
     BODY_SCROLLER_STATE,
+    clampTopBand,
     getScrollerTrialState,
+    measureTopBandDiff,
     removeScrollerInviteIfMatch,
     staleScrollerItems,
     writeScrollerInvite,
@@ -14115,7 +14162,7 @@
 
   function onColumnPaddingMouseDown(e) {
     e.preventDefault() // prevent click & focus shift
-    scrollTo(scrollTopOf(headerdiv))
+    scrollTo(pageTop())
   }
 
   function onHistoryItemMouseDown(e, delta) {
@@ -14130,7 +14177,7 @@
     if (off) return
     // if index is current state, history.go would reload so we just scroll to top
     if (delta == 0) {
-      scrollTo(scrollTopOf(headerdiv))
+      scrollTo(pageTop())
       return
     } else {
       // note disabling for now due to target item getting scrolled out of view undesirably
@@ -14230,7 +14277,7 @@
         const toggleTop = scrollTopOf(toggle)
         if (toggleTop > scroller.scrollTop + visualViewport.height - 200) {
           noteReaderScroll()
-          scrollTo(Math.max(scrollTopOf(headerdiv), toggleTop - visualViewport.height / 4))
+          scrollTo(Math.max(pageTop(), toggleTop - visualViewport.height / 4))
         }
         toggle.dispatchEvent(new Event('click'))
       }
@@ -14243,7 +14290,8 @@
       const index = parseInt(key.match(/\d+/)?.shift()) - 1
       if (index == -1) {
         const target = document.querySelector(`.super-container.target`) as HTMLElement
-        const y = target ? Math.max(scrollTopOf(headerdiv), scrollTopOf(target) - visualViewport.height / 4) : scrollTopOf(headerdiv)
+        const top = pageTop()
+        const y = target ? Math.max(top, scrollTopOf(target) - visualViewport.height / 4) : top
         if (Math.abs(y - scroller.scrollTop) > 2) noteReaderScroll()
         scrollTo(y)
         return
@@ -14730,7 +14778,7 @@
       if (!createsEmptyEditor) {
         if (!scrolledToTop()) {
           if (!creates) noteReaderScroll()
-          scrollTo(scrollTopOf(headerdiv))
+          scrollTo(pageTop())
         }
         tick().then(() => textArea(-1).focus())
       }
@@ -15801,6 +15849,7 @@
   on:touchstart|passive={onTouchStart}
   on:mousedown={onMouseDown}
   on:unhandledrejection={onError}
+  on:resize={invalidateTopBand}
   on:popstate={onPopState}
   on:beforeunload={onBeforeUnload}
   on:pageshow={e => pageReturn.onReturn('pageshow', e.persisted)}
@@ -16458,8 +16507,8 @@
     min-height: 100%;
 
     /* bottom padding for easier tapping on last item, also more stable editing/resizing of bottom items */
-    /* matches .column-padding to enable scrolling down to top of header regardless of .items contents */
-    padding-bottom: 85vh;
+    /* matches .column-padding (+ active top band) to enable scrolling to page top regardless of .items contents */
+    padding-bottom: calc(85vh + var(--top-band, 0px) / var(--zoom-factor, 1));
     /* box-sizing: border-box; */
   }
   /* .items.multi-column {

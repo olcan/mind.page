@@ -24,6 +24,8 @@ export const SCROLLER_INVITE_MAX_AGE_MS = 20_000
 export const SCROLLER_CHOOSER_TIMEOUT_MS = 30_000
 export const SCROLLER_CHOOSER_ID = 'scroller-trial-chooser'
 export const SCROLLER_VIEWPORT_GAP_PX = 24
+export const TOP_BAND_MIN_PX = 4
+export const TOP_BAND_MAX_PX = 60
 export const SIGNIN_PENDING_KEY = 'mindpage_signin_pending'
 
 export const SCROLLER_MODE_ATTR = 'data-scroller'
@@ -512,6 +514,34 @@ export function resolveScrollerTrialOnce(deps: ScrollerTrialDeps = {}): Promise<
 
 export function getScrollerTrialState(): ScrollerTrialState {
   return trialState
+}
+
+// Bounds the measured top band (`100vh - 100lvh`): only values in [4, 60] px count; anything else is 0.
+export function clampTopBand(diff: number): number {
+  if (typeof diff !== 'number' || !Number.isFinite(diff)) return 0
+  return diff >= TOP_BAND_MIN_PX && diff <= TOP_BAND_MAX_PX ? diff : 0
+}
+
+// Measures the raw `100vh - 100lvh` difference in CSS pixels via a transient hidden fixed probe.
+export function measureTopBandDiff(
+  doc: Document | null | undefined = typeof document !== 'undefined' ? document : null,
+): number {
+  const root = doc?.documentElement
+  if (!root || typeof doc.createElement !== 'function') return 0
+  const probe = doc.createElement('div')
+  probe.style.cssText = 'position:fixed;top:0;left:0;width:0;visibility:hidden;pointer-events:none;'
+  root.appendChild(probe)
+  try {
+    probe.style.height = '100vh'
+    const vh = probe.getBoundingClientRect().height
+    probe.style.height = '0px'
+    probe.style.height = '100lvh'
+    const lvh = probe.getBoundingClientRect().height
+    if (!(vh > 0 && lvh > 0)) return 0
+    return vh - lvh
+  } finally {
+    probe.remove()
+  }
 }
 
 // Test-only reset for modeling a fresh document in unit tests.

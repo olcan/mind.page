@@ -40,8 +40,10 @@ declare global {
     _create: (text: string, options?: object, attr?: Record<string, unknown> | null) => unknown
     _exists: (name: string) => boolean
     _scroll_to: (y: number) => void
+    _page_top?: () => number
     _scroller?: () => HTMLElement
     _scroller_mode?: 'body' | 'page'
+    _measure_top_band?: () => number
     _reader_scroll_seq?: number
     _last_reader_scroll_time?: number
     _autodep_parent: (opts: {
