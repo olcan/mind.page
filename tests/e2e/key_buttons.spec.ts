@@ -5373,13 +5373,19 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
     expect(await phone.evaluate(label => window._item(label, true)!.text, editFixture)).toBe(editInitial)
     await keyboard(phone, 'down')
 
-    // ---- Phase 3: Layout across widths (320 packed, 334/390/402 spaced) + glyph check + screenshots
+    // ---- Phase 3: Layout across widths (320/334 seven keys spaced, 340 eight packed, 390/402 eight spaced) + glass bar look + glyph check + screenshots
+    const ABOVE_SEVEN = ['slash', 'underscore', 'hash', 'backtick', 'outdent', 'indent', 'done']
     const WIDTHS = [
-      { width: 320, height: 844, spaced: false },
-      { width: 334, height: 951, spaced: true },
-      { width: 390, height: 844, spaced: true },
-      { width: 402, height: 874, spaced: true },
+      { width: 320, height: 844, names: ABOVE_SEVEN, spaced: true },
+      { width: 334, height: 951, names: ABOVE_SEVEN, spaced: true },
+      { width: 340, height: 844, names: ABOVE_NAMES, spaced: false },
+      { width: 390, height: 844, names: ABOVE_NAMES, spaced: true },
+      { width: 402, height: 874, names: ABOVE_NAMES, spaced: true },
     ]
+    const parseRgba = (s: string) => {
+      const m = s.match(/^rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\s*\)$/)
+      return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])] : null
+    }
     const EXPECTED_CHARS: Record<string, string> = {
       slash: '/',
       underscore: '_',
@@ -5388,7 +5394,7 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
       percent: '%',
     }
     await phone.evaluate(() => (window as any).MindBox.set('/_update '))
-    for (const { width, height, spaced } of WIDTHS) {
+    for (const { width, height, names, spaced } of WIDTHS) {
       await keyboard(phone, 'down')
       await phone.setViewportSize({ width, height })
       await expect.poll(() => phone!.evaluate(() => window.visualViewport?.width)).toBe(width)
@@ -5396,14 +5402,20 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
       await expect(box).toBeFocused()
       const [viewH] = await keyboard(phone, 'up')
       await expect(above).toBeVisible()
-      await expect.poll(async () => (await rowLook(phone!, ABOVE)).names, { message: `visible keys at ${width}px` }).toEqual(ABOVE_NAMES)
+      await expect.poll(async () => (await rowLook(phone!, ABOVE)).names, { message: `visible keys at ${width}px` }).toEqual(names)
 
       const geom = await phone.evaluate(
         ([sel, vw, vh]) => {
           const bar = document.querySelector(sel)!
+          const barStyle = getComputedStyle(bar)
+          const barBackdrop =
+            barStyle.backdropFilter && barStyle.backdropFilter !== 'none'
+              ? barStyle.backdropFilter
+              : ((barStyle as unknown as { webkitBackdropFilter?: string }).webkitBackdropFilter ?? '')
           const visible = Array.from(bar.children).filter(el => !(el as HTMLElement).hidden) as HTMLElement[]
           const btns = visible.map(b => {
             const r = b.getBoundingClientRect()
+            const bs = getComputedStyle(b)
             const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
             return {
               name: b.dataset.key!,
@@ -5417,6 +5429,9 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
               hitSelf: hit === b || b.contains(hit),
               hasSvg: !!b.querySelector('svg'),
               charText: b.querySelector('.key-buttons-char')?.textContent ?? null,
+              color: bs.color,
+              bg: bs.backgroundColor,
+              shadow: bs.boxShadow,
             }
           })
           const overlaps: [string, string][] = []
@@ -5429,10 +5444,33 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
               }
             }
           }
-          return { barClass: bar.className, btns, overlaps }
+          return {
+            barClass: bar.className,
+            barLook: {
+              bg: barStyle.backgroundColor,
+              radii: [
+                barStyle.borderTopLeftRadius,
+                barStyle.borderTopRightRadius,
+                barStyle.borderBottomRightRadius,
+                barStyle.borderBottomLeftRadius,
+              ],
+              backdrop: barBackdrop,
+              shadow: barStyle.boxShadow,
+            },
+            btns,
+            overlaps,
+          }
         },
         [ABOVE, width, viewH] as const
       )
+      const barRgba = parseRgba(geom.barLook.bg)
+      expect(barRgba, `keyboard bar computed background at ${width}px (${geom.barLook.bg})`).not.toBeNull()
+      expect(barRgba!.slice(0, 3), `keyboard bar white glass RGB at ${width}px`).toEqual([255, 255, 255])
+      expect(Math.abs(barRgba![3]! - 0.25) <= 0.01, `keyboard bar translucent alpha at ${width}px (${geom.barLook.bg})`).toBe(true)
+      expect(geom.barLook.radii, `keyboard bar capsule radius at ${width}px`).toEqual(['16px', '16px', '16px', '16px'])
+      expect(geom.barLook.backdrop, `keyboard bar blur filter at ${width}px`).toMatch(/blur\(4px\)/)
+      expect(geom.barLook.backdrop, `keyboard bar saturate filter at ${width}px`).toMatch(/saturate\((1\.5|150%)\)/)
+      expect(geom.barLook.shadow, `keyboard bar rim shadow at ${width}px`).not.toBe('none')
       expect(geom.overlaps, `no overlaps at ${width}px`).toEqual([])
       expect(geom.barClass.split(/\s+/).includes('spaced'), `spaced class at ${width}px`).toBe(spaced)
       for (const b of geom.btns) {
@@ -5440,6 +5478,9 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
         expect(b.left, `${b.name} left margin at ${width}px`).toBeGreaterThanOrEqual(LOOK.edge)
         expect(b.right, `${b.name} right margin at ${width}px`).toBeLessThanOrEqual(width - LOOK.edge)
         expect(Math.abs(b.bottom - (viewH - LOOK.above)) <= 1, `${b.name} sits above keyboard at ${width}px`).toBe(true)
+        expect(b.color, `${b.name} white sign colour at ${width}px`).toBe('rgb(255, 255, 255)')
+        expect(b.bg, `${b.name} transparent button background at ${width}px`).toBe('rgba(0, 0, 0, 0)')
+        expect(b.shadow, `${b.name} no per-button shadow at ${width}px`).toBe('none')
         if (b.name in EXPECTED_CHARS) {
           expect([b.hasSvg, b.charText], `${b.name} drawn as exact text glyph at ${width}px`).toEqual([false, EXPECTED_CHARS[b.name]])
         } else {
@@ -5449,10 +5490,11 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
       // Released controls keep their exact fixed places and sizes at every width, and packed vs spaced gap matches CSS
       const byName = new Map(geom.btns.map(b => [b.name, b]))
       const expectedTop = Math.round(viewH - LOOK.above - LOOK.size)
+      const lastChar = names[names.length - 4]!
       expect(byName.get('outdent')!.left, `outdent fixed left at ${width}px`).toBe(width - LOOK.edge - 108)
       expect(byName.get('indent')!.left, `indent fixed left at ${width}px`).toBe(width - LOOK.edge - 70)
       expect(byName.get('done')!.left, `done fixed left at ${width}px`).toBe(width - LOOK.edge - 32)
-      expect(byName.get('outdent')!.left - byName.get('percent')!.right, `group gap at ${width}px`).toBe(spaced ? LOOK.group : LOOK.gap)
+      expect(byName.get('outdent')!.left - byName.get(lastChar)!.right, `group gap at ${width}px`).toBe(spaced ? LOOK.group : LOOK.gap)
       for (const k of ['outdent', 'indent', 'done']) {
         expect(Math.abs(byName.get(k)!.top - expectedTop) <= 1, `${k} fixed top at ${width}px`).toBe(true)
       }
