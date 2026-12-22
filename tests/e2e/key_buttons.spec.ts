@@ -88,6 +88,13 @@ const STRIP_KEYS: [string, string][] = [
   ['create', 'Shift+Enter'],
 ]
 const ABOVE_NAMES = ['slash', 'underscore', 'hash', 'backtick', 'percent', 'outdent', 'indent', 'done']
+// expected contiguous hit widths for the keyboard row: each button absorbs half of each adjacent gap
+const aboveWidths = (names: readonly string[], spaced: boolean, look: Look) =>
+  names.map((n, i) => {
+    const pl = i === 0 ? 0 : spaced && n === 'outdent' ? look.group / 2 : look.gap / 2
+    const pr = i === names.length - 1 ? 0 : spaced && names[i + 1] === 'outdent' ? look.group / 2 : look.gap / 2
+    return pl + look.size + pr
+  })
 // the #vault item's sparkle: 14 px from the right edge, 10 px from the bottom, 24 px wide and
 // high (the reload button is its mirror at the left). The numbers are its rule's in vault.md;
 // the items' own table (mind.items tests/key_buttons_test.js) holds the button's to that rule
@@ -311,7 +318,7 @@ test('the key buttons show on a phone, and a tap on one does what its key does',
   await expect(bar, 'hidden while the keyboard is up').toBeHidden()
   await expect(above).toBeVisible()
   await expect(phone.locator(RELOAD), 'the reload button too').toBeHidden()
-  expect(await rowLook(phone, ABOVE)).toEqual({ names: ABOVE_NAMES, buttons: ABOVE_NAMES.map(() => [LOOK.size, LOOK.size, true]), right: PHONE.viewport.width - LOOK.edge, bottom: view - LOOK.above })
+  expect(await rowLook(phone, ABOVE)).toEqual({ names: ABOVE_NAMES, buttons: aboveWidths(ABOVE_NAMES, true, LOOK).map(w => [w, LOOK.size, true]), right: PHONE.viewport.width - LOOK.edge, bottom: view - LOOK.above })
   await phone.waitForTimeout(500) // past every wait of the item's
   // (the editor's place in the window is the witness: off iOS the app resizes its padding with the
   // view and corrects the scroll by as much, so the scroll position changes while nothing moves)
@@ -4480,6 +4487,12 @@ test.describe('wide touch single-row bar', () => {
       await name(phone, WIDE_LONG)
       await tapCenter(PILL)
       await expect(phone.locator('.talker-panel')).toBeVisible({ timeout: 5_000 })
+      const longBar = await checkBar(s => {
+        expect(s.vw, '669 WIDE_LONG baseline viewport').toBe(669)
+        expect(s.kb.pill_height, '669 WIDE_LONG 1-row bar').toBe(floorRow)
+        assertDocked(s, floorRow, '669 WIDE_LONG panel docked')
+      })
+      const longGuests = guestNames(longBar)
 
       // Pin a quoted draft to WIDE_LONG with a stale saved_id so real Send refuses with item-changed instruction,
       // and install a window._create spy for the final As new send (returning WIDE_B so waiting poll stays live cleanly).
@@ -4522,8 +4535,15 @@ test.describe('wide touch single-row bar', () => {
         .toBe('This item changed. Send as new, or discard.')
 
       // Verify at BOTH 669 and 652: instruction layout, muted Send, independent target tap, independent review tap
+      let todoGuests: string[] | null = null
       for (const w of [669, 652]) {
         await phone.setViewportSize({ width: w, height: 420 })
+        await checkBar(s => {
+          expect(s.vw, `${w}: viewport settled on WIDE_LONG`).toBe(w)
+          expect(guestNames(s), `${w}: WIDE_LONG guest set`).toEqual(longGuests)
+          expect(s.kb.pill_height, `${w}: WIDE_LONG 1-row bar`).toBe(floorRow)
+          assertDocked(s, floorRow, `${w}: WIDE_LONG panel docked`)
+        })
         await expect(async () => {
           const snap = await phone.evaluate(() => {
             const panel = document.querySelector('.talker-panel') as HTMLElement
@@ -4560,11 +4580,29 @@ test.describe('wide touch single-row bar', () => {
           expect(snap.sendBg, `${w}: Send toned down from solid #2b7de9`).not.toBe('rgb(43, 125, 233)')
         }).toPass({ timeout: 5_000 })
 
-        // Independent tap 1: destination tap navigates to WIDE_LONG, does NOT open review, sends nothing
+        // Independent tap 1: destination tap navigates to WIDE_LONG, does NOT open review, sends nothing.
+        // Wait for WIDE_A's todo guest set and 2-floor dock height (88 px) before reading .talker-target's box.
         await phone.evaluate(a => void (window as any).MindBox.set(a), WIDE_A)
         await expect.poll(() => query(phone), { timeout: 5_000 }).toBe(WIDE_A)
+        const wideABar = await checkBar(s => {
+          expect(s.vw, `${w}: viewport before target tap`).toBe(w)
+          if (todoGuests) expect(guestNames(s), `${w}: WIDE_A expected todo guest set`).toEqual(todoGuests)
+          else {
+            expect(s.guests.length, `${w}: WIDE_A todo guests loaded`).toBeGreaterThan(longGuests.length)
+            expect(guestNames(s), `${w}: WIDE_A keeps baseline guests`).toEqual(expect.arrayContaining(longGuests))
+          }
+          expect(s.kb.pill_height, `${w}: WIDE_A 2-floor bar height`).toBe(2 * floorRow)
+          assertDocked(s, 2 * floorRow, `${w}: panel docked to 88 px bar before target tap`)
+        })
+        if (!todoGuests) todoGuests = guestNames(wideABar)
         await tapCenter('.talker-target')
         await expect.poll(() => query(phone), { message: `${w}: target tap navigates to WIDE_LONG`, timeout: 5_000 }).toBe(WIDE_LONG)
+        await checkBar(s => {
+          expect(s.vw, `${w}: viewport before review tap`).toBe(w)
+          expect(guestNames(s), `${w}: WIDE_LONG guest set restored before review tap`).toEqual(longGuests)
+          expect(s.kb.pill_height, `${w}: WIDE_LONG 1-row bar height before review tap`).toBe(floorRow)
+          assertDocked(s, floorRow, `${w}: panel docked to 44 px bar before review tap`)
+        })
         expect(
           await phone.evaluate(() => [
             document.querySelector('.talker-panel')!.classList.contains('review-open'),
@@ -4595,7 +4633,8 @@ test.describe('wide touch single-row bar', () => {
           expect(rev.noteText, `${w}: full instruction in review`).toBe('This item changed. Send as new, or discard.')
           expect(rev.txText, `${w}: full quote in review`).toContain(draftQuote)
           expect(rev.txText, `${w}: full draft in review`).toContain(draftWords)
-          assertDocked(b, b.kb.pill_height, `${w}: sheet covers open review`)
+          expect(b.kb.pill_height, `${w}: open review on 1-row bar`).toBe(floorRow)
+          assertDocked(b, floorRow, `${w}: sheet covers open review`)
         }).toPass({ timeout: 5_000 })
 
         // Scroll down inside the open review box, close it, reopen it, and confirm scrollTop resets to 0
@@ -4626,6 +4665,12 @@ test.describe('wide touch single-row bar', () => {
 
       // Send-to-wait transition at 669: record Send, As new & switch boxes, tap As new -> sends once, switches stay put, Stop waiting clear of BOTH Send and As new
       await phone.setViewportSize({ width: 669, height: 420 })
+      await checkBar(s => {
+        expect(s.vw, '669 viewport before As new').toBe(669)
+        expect(guestNames(s), '669 WIDE_LONG guest set before As new').toEqual(longGuests)
+        expect(s.kb.pill_height, '669 1-row bar before As new').toBe(floorRow)
+        assertDocked(s, floorRow, '669 panel docked before As new')
+      })
       const beforeSend = await phone.evaluate(() => {
         const panel = document.querySelector('.talker-panel') as HTMLElement
         const r = (el: Element) => {
@@ -5406,7 +5451,8 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
 
       const geom = await phone.evaluate(
         ([sel, vw, vh]) => {
-          const bar = document.querySelector(sel)!
+          const bar = document.querySelector<HTMLElement>(sel)!
+          const barRect = bar.getBoundingClientRect()
           const barStyle = getComputedStyle(bar)
           const barBackdrop =
             barStyle.backdropFilter && barStyle.backdropFilter !== 'none'
@@ -5416,7 +5462,15 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
           const btns = visible.map(b => {
             const r = b.getBoundingClientRect()
             const bs = getComputedStyle(b)
-            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+            const pl = parseFloat(bs.paddingLeft) || 0
+            const pr = parseFloat(bs.paddingRight) || 0
+            const contentLeft = Math.round(r.left + pl)
+            const contentRight = Math.round(r.right - pr)
+            const contentWidth = Math.round(r.width - pl - pr)
+            const glyph = b.querySelector('svg, .key-buttons-char') as HTMLElement | null
+            const gr = glyph?.getBoundingClientRect() ?? null
+            const hit = document.elementFromPoint(r.left + pl + contentWidth / 2, r.top + r.height / 2)
+            const cornerHit = document.elementFromPoint(r.left + pl + 2, r.top + 2)
             return {
               name: b.dataset.key!,
               left: Math.round(r.left),
@@ -5425,15 +5479,29 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
               bottom: Math.round(r.bottom),
               width: Math.round(r.width),
               height: Math.round(r.height),
+              contentLeft,
+              contentRight,
+              contentWidth,
+              contentCenterX: +(r.left + pl + contentWidth / 2).toFixed(1),
+              glyphCenterX: gr ? +(gr.left + gr.width / 2).toFixed(1) : null,
               inside: r.left >= -0.01 && r.right <= vw + 0.01 && r.top >= -0.01 && r.bottom <= vh + 0.01,
               hitSelf: hit === b || b.contains(hit),
+              hitCornerSelf: cornerHit === b || b.contains(cornerHit),
               hasSvg: !!b.querySelector('svg'),
               charText: b.querySelector('.key-buttons-char')?.textContent ?? null,
               color: bs.color,
               bg: bs.backgroundColor,
               shadow: bs.boxShadow,
+              touchAction: bs.touchAction,
             }
           })
+          // scan the horizontal midline of the bar every 2 px to verify zero dead gaps across the bar
+          const midY = barRect.top + barRect.height / 2
+          const missedMidX: number[] = []
+          for (let x = Math.ceil(barRect.left + 1); x <= Math.floor(barRect.right - 1); x += 2) {
+            const h = document.elementFromPoint(x, midY)
+            if (!h || !visible.some(b => h === b || b.contains(h))) missedMidX.push(x)
+          }
           const overlaps: [string, string][] = []
           for (let i = 0; i < btns.length; i++) {
             for (let j = i + 1; j < btns.length; j++) {
@@ -5446,6 +5514,12 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
           }
           return {
             barClass: bar.className,
+            barBox: {
+              left: Math.round(barRect.left),
+              right: Math.round(barRect.right),
+              width: Math.round(barRect.width),
+              height: Math.round(barRect.height),
+            },
             barLook: {
               bg: barStyle.backgroundColor,
               radii: [
@@ -5456,7 +5530,11 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
               ],
               backdrop: barBackdrop,
               shadow: barStyle.boxShadow,
+              pointerEvents: barStyle.pointerEvents,
+              touchAction: barStyle.touchAction,
+              userSelect: barStyle.userSelect,
             },
+            missedMidX,
             btns,
             overlaps,
           }
@@ -5471,30 +5549,53 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
       expect(geom.barLook.backdrop, `keyboard bar blur filter at ${width}px`).toMatch(/blur\(4px\)/)
       expect(geom.barLook.backdrop, `keyboard bar saturate filter at ${width}px`).toMatch(/saturate\((1\.5|150%)\)/)
       expect(geom.barLook.shadow, `keyboard bar rim shadow at ${width}px`).not.toBe('none')
+      expect(geom.barLook.pointerEvents, `keyboard bar captures surface presses at ${width}px`).toBe('auto')
+      expect(geom.barLook.touchAction, `keyboard bar blocks scroll gestures at ${width}px`).toBe('none')
+      expect(geom.barLook.userSelect, `keyboard bar blocks selection at ${width}px`).toBe('none')
       expect(geom.overlaps, `no overlaps at ${width}px`).toEqual([])
+      expect(geom.missedMidX, `bar covered edge to edge with zero midline gaps at ${width}px`).toEqual([])
       expect(geom.barClass.split(/\s+/).includes('spaced'), `spaced class at ${width}px`).toBe(spaced)
-      for (const b of geom.btns) {
-        expect([b.width, b.height, b.inside, b.hitSelf], `${b.name} box at ${width}px`).toEqual([LOOK.size, LOOK.size, true, true])
+      const expectedWidths = aboveWidths(names, spaced, LOOK)
+      expect(geom.btns[0]!.left, `first button flush with bar left at ${width}px`).toBe(geom.barBox.left)
+      expect(geom.btns[geom.btns.length - 1]!.right, `last button flush with bar right at ${width}px`).toBe(geom.barBox.right)
+      expect(geom.barBox.right, `bar right margin at ${width}px`).toBe(width - LOOK.edge)
+      for (let i = 0; i < geom.btns.length; i++) {
+        const b = geom.btns[i]!
+        expect([b.width, b.height, b.contentWidth, b.inside, b.hitSelf], `${b.name} box at ${width}px`).toEqual([
+          expectedWidths[i],
+          LOOK.size,
+          LOOK.size,
+          true,
+          true,
+        ])
+        if (i > 0) {
+          expect(b.left - geom.btns[i - 1]!.right, `zero gap between ${geom.btns[i - 1]!.name} and ${b.name} at ${width}px`).toBe(0)
+        }
+        if (i > 0 && i < geom.btns.length - 1) {
+          expect(b.hitCornerSelf, `${b.name} former circular corner hits button at ${width}px`).toBe(true)
+        }
+        expect(Math.abs(b.glyphCenterX! - b.contentCenterX) <= 1, `${b.name} glyph stays centred on its 32px slot at ${width}px`).toBe(true)
         expect(b.left, `${b.name} left margin at ${width}px`).toBeGreaterThanOrEqual(LOOK.edge)
         expect(b.right, `${b.name} right margin at ${width}px`).toBeLessThanOrEqual(width - LOOK.edge)
         expect(Math.abs(b.bottom - (viewH - LOOK.above)) <= 1, `${b.name} sits above keyboard at ${width}px`).toBe(true)
         expect(b.color, `${b.name} white sign colour at ${width}px`).toBe('rgb(255, 255, 255)')
         expect(b.bg, `${b.name} transparent button background at ${width}px`).toBe('rgba(0, 0, 0, 0)')
         expect(b.shadow, `${b.name} no per-button shadow at ${width}px`).toBe('none')
+        expect(b.touchAction, `${b.name} blocks scroll gestures at ${width}px`).toBe('none')
         if (b.name in EXPECTED_CHARS) {
           expect([b.hasSvg, b.charText], `${b.name} drawn as exact text glyph at ${width}px`).toEqual([false, EXPECTED_CHARS[b.name]])
         } else {
           expect([b.hasSvg, b.charText], `${b.name} drawn as svg icon at ${width}px`).toEqual([true, null])
         }
       }
-      // Released controls keep their exact fixed places and sizes at every width, and packed vs spaced gap matches CSS
+      // Released controls keep their exact fixed glyph slots at every width, and content gap matches CSS
       const byName = new Map(geom.btns.map(b => [b.name, b]))
       const expectedTop = Math.round(viewH - LOOK.above - LOOK.size)
       const lastChar = names[names.length - 4]!
-      expect(byName.get('outdent')!.left, `outdent fixed left at ${width}px`).toBe(width - LOOK.edge - 108)
-      expect(byName.get('indent')!.left, `indent fixed left at ${width}px`).toBe(width - LOOK.edge - 70)
-      expect(byName.get('done')!.left, `done fixed left at ${width}px`).toBe(width - LOOK.edge - 32)
-      expect(byName.get('outdent')!.left - byName.get(lastChar)!.right, `group gap at ${width}px`).toBe(spaced ? LOOK.group : LOOK.gap)
+      expect(byName.get('outdent')!.contentLeft, `outdent fixed glyph slot left at ${width}px`).toBe(width - LOOK.edge - 108)
+      expect(byName.get('indent')!.contentLeft, `indent fixed glyph slot left at ${width}px`).toBe(width - LOOK.edge - 70)
+      expect(byName.get('done')!.contentLeft, `done fixed glyph slot left at ${width}px`).toBe(width - LOOK.edge - 32)
+      expect(byName.get('outdent')!.contentLeft - byName.get(lastChar)!.contentRight, `group glyph gap at ${width}px`).toBe(spaced ? LOOK.group : LOOK.gap)
       for (const k of ['outdent', 'indent', 'done']) {
         expect(Math.abs(byName.get(k)!.top - expectedTop) <= 1, `${k} fixed top at ${width}px`).toBe(true)
       }
@@ -5503,7 +5604,252 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
       await shot(phone, `keyboard_row_${browserName}_${width}`, { x: 0, y: Math.max(0, viewH - clipH), width, height: clipH })
     }
 
+    // ---- Phase 4: Trusted taps in former gaps & former circular corner send keys and keep focus (at 402x874)
+    await phone.evaluate(() => (window as any).MindBox.set(''))
+    await expect.poll(() => phone!.evaluate(() => (window as any)._mindboxApplied)).toBe('')
+    await focusBoxWithKeyboard()
+    const pts = await phone.evaluate(sel => {
+      const bar = document.querySelector<HTMLElement>(sel)!
+      const slot = (key: string) => {
+        const b = bar.querySelector<HTMLElement>(`button[data-key="${key}"]`)!
+        const r = b.getBoundingClientRect()
+        const cs = getComputedStyle(b)
+        const pl = parseFloat(cs.paddingLeft) || 0
+        const pr = parseFloat(cs.paddingRight) || 0
+        return { left: r.left + pl, right: r.right - pr, top: r.top, bottom: r.bottom }
+      }
+      const slash = slot('slash')
+      const hash = slot('hash')
+      const percent = slot('percent')
+      const midY = (slash.top + slash.bottom) / 2
+      return {
+        former6pxGap: { x: slash.right + 2, y: midY },
+        former18pxGap: { x: percent.right + 8, y: midY },
+        formerCorner: { x: hash.left + 2, y: hash.top + 2 },
+      }
+    }, ABOVE)
+    // Former 6 px gap (+2 px right of slash glyph) sends slash and keeps MindBox focused
+    await phone.touchscreen.tap(pts.former6pxGap.x, pts.former6pxGap.y)
+    await expect(box, 'trusted tap in former 6 px gap inserts slash').toHaveValue('/')
+    await expect(box, 'MindBox keeps focus after tap in former 6 px gap').toBeFocused()
+    // Former 18 px group gap (+8 px right of percent glyph) sends percent and keeps MindBox focused
+    await phone.touchscreen.tap(pts.former18pxGap.x, pts.former18pxGap.y)
+    await expect(box, 'trusted tap in former 18 px group gap inserts percent').toHaveValue('/%')
+    await expect(box, 'MindBox keeps focus after tap in former 18 px group gap').toBeFocused()
+    // Former circular corner (+2,+2 inside hash 32x32 glyph square) sends hash and keeps MindBox focused
+    await phone.touchscreen.tap(pts.formerCorner.x, pts.formerCorner.y)
+    await expect(box, 'trusted tap at former circular corner inserts hash').toHaveValue('/%#')
+    await expect(box, 'MindBox keeps focus after tap at former circular corner').toBeFocused()
+    // Direct press on the bar itself is prevented and stopped without blurring MindBox
+    const barSurface = await phone.evaluate(sel => {
+      const bar = document.querySelector<HTMLElement>(sel)!
+      let leaked = false
+      const onWin = () => {
+        leaked = true
+      }
+      window.addEventListener('mousedown', onWin)
+      window.addEventListener('click', onWin)
+      const md = new MouseEvent('mousedown', { bubbles: true, cancelable: true })
+      const cl = new MouseEvent('click', { bubbles: true, cancelable: true })
+      bar.dispatchEvent(md)
+      bar.dispatchEvent(cl)
+      window.removeEventListener('mousedown', onWin)
+      window.removeEventListener('click', onWin)
+      return { mdPrevented: md.defaultPrevented, clPrevented: cl.defaultPrevented, leaked }
+    }, ABOVE)
+    expect(barSurface, 'keyboard bar absorbs direct presses without leaking to window').toEqual({
+      mdPrevented: true,
+      clPrevented: true,
+      leaked: false,
+    })
+    await expect(box, 'MindBox keeps focus after direct bar press').toBeFocused()
+    await expect(box, 'direct bar press inserts no text').toHaveValue('/%#')
+
+    // ---- Phase 5: Trusted Done tap over actionable content (item editor save & MindBox submit)
+    //      saves/submits once, leaks no mouse/click underneath, and leaves focus as intended
+    const doneEditSaved = `${editInitial} done_ok`
+    await phone.evaluate(() => (window as any).MindBox.set(''))
+    await expect.poll(() => phone!.evaluate(() => (window as any)._mindboxApplied)).toBe('')
+    await phone.locator(`[data-item-id="${editId}"]`).click()
+    const ed5 = phone.locator(`#textarea-${editId}`)
+    await expect(ed5, 'item editor opens for Done test').toBeVisible()
+    await expect(ed5).toBeFocused()
+    await keyboard(phone, 'up')
+    await expect(above).toBeVisible()
+    await phone.evaluate(
+      ([id, val]) => {
+        const el = document.querySelector<HTMLTextAreaElement>(`#textarea-${id}`)!
+        el.focus()
+        el.setSelectionRange(el.value.length, el.value.length)
+        document.execCommand('insertText', false, val)
+      },
+      [editId, ' done_ok'] as const
+    )
+    const donePt = await phone.evaluate(sel => {
+      const bar = document.querySelector<HTMLElement>(sel)!
+      const btn = bar.querySelector<HTMLElement>('button[data-key="done"]')!
+      const r = btn.getBoundingClientRect()
+      const pt = { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+      const barZ = parseInt(getComputedStyle(bar).zIndex || '100', 10) || 100
+      ;(window as any).__kb_under_cleanup?.()
+      document.getElementById('__kb_under_done')?.remove()
+      const under = document.createElement('button')
+      under.id = '__kb_under_done'
+      under.type = 'button'
+      under.textContent = 'under'
+      Object.assign(under.style, {
+        position: 'fixed',
+        left: `${Math.floor(r.left - 8)}px`,
+        top: `${Math.floor(r.top - 8)}px`,
+        width: `${Math.ceil(r.width + 16)}px`,
+        height: `${Math.ceil(r.height + 16)}px`,
+        zIndex: String(Math.max(1, barZ - 1)),
+        opacity: '0.01',
+      })
+      // Reuse one counter object across save & submit, reset in place between taps
+      const hits = {
+        mousedown: 0,
+        mouseup: 0,
+        click: 0,
+        focus: 0,
+        shiftEnter: 0,
+        exposedAtKeydown: null as string | null,
+      }
+      const state = { x: pt.x, y: pt.y }
+      ;(window as any).__kb_under_hits = hits
+      ;(window as any).__kb_under_pt = state
+      under.addEventListener('mousedown', () => hits.mousedown++)
+      under.addEventListener('mouseup', () => hits.mouseup++)
+      under.addEventListener('click', () => hits.click++)
+      under.addEventListener('focus', () => hits.focus++)
+      // Count Shift+Enter dispatches and expose the target underneath immediately when Done fires
+      // (modeling immediate row departure before touchend / compatibility mouse events)
+      const onShiftEnter = (e: KeyboardEvent) => {
+        if (e.key === 'Enter' && e.shiftKey) {
+          hits.shiftEnter++
+          bar.hidden = true
+          hits.exposedAtKeydown = (document.elementFromPoint(state.x, state.y) as HTMLElement | null)?.id ?? null
+        }
+      }
+      window.addEventListener('keydown', onShiftEnter, true)
+      ;(window as any).__kb_under_cleanup = () => {
+        window.removeEventListener('keydown', onShiftEnter, true)
+      }
+      document.body.appendChild(under)
+      const top = document.elementFromPoint(pt.x, pt.y)
+      return { ...pt, coveredByDone: !!top && (top === btn || btn.contains(top)) }
+    }, ABOVE)
+    expect(donePt.coveredByDone, 'Done button covers underlying target before save tap').toBe(true)
+    // Trusted Done tap saves item editor once and leaks no mouse/click underneath
+    await phone.touchscreen.tap(donePt.x, donePt.y)
+    await expect.poll(() => phone!.evaluate(label => (window._item(label, true) as any)?.editing, editFixture)).toBe(false)
+    await expect.poll(() => phone!.evaluate(label => window._item(label, true)?.text, editFixture)).toBe(doneEditSaved)
+    await expect(above, 'keyboard row hides after Done save').toBeHidden()
+    await waitWritesSettled(phone, editFixture)
+    await phone.waitForTimeout(250)
+    const afterEditDone = await phone.evaluate(pt => {
+      const hits = (window as any).__kb_under_hits
+      return {
+        hits: { mousedown: hits.mousedown, mouseup: hits.mouseup, click: hits.click, focus: hits.focus },
+        shiftEnter: hits.shiftEnter,
+        exposedAtKeydown: hits.exposedAtKeydown,
+        exposedAfter: (document.elementFromPoint(pt.x, pt.y) as HTMLElement | null)?.id ?? null,
+        editingCount: (window.__items as any[]).filter(i => i.editing).length,
+        activeId: (document.activeElement as HTMLElement | null)?.id ?? null,
+      }
+    }, donePt)
+    expect(afterEditDone.shiftEnter, 'Done save dispatches Shift+Enter exactly once').toBe(1)
+    expect(afterEditDone.exposedAtKeydown, 'underlying button is exposed at tap point when row leaves on save').toBe('__kb_under_done')
+    expect(afterEditDone.exposedAfter, 'underlying button remains exposed at tap point after save').toBe('__kb_under_done')
+    expect(afterEditDone.hits, 'Done save leaks no mouse/click/focus to actionable target underneath').toEqual({
+      mousedown: 0,
+      mouseup: 0,
+      click: 0,
+      focus: 0,
+    })
+    expect(afterEditDone.editingCount, 'no item underneath opened for editing').toBe(0)
+    expect(afterEditDone.activeId, 'focus did not move onto target underneath').not.toBe('__kb_under_done')
+
+    // Trusted Done tap in MindBox submits once, leaks no mouse/click underneath, and keeps MindBox clean
+    const submitTag = `${tagFixture}_done_submit`
+    await focusBoxWithKeyboard()
+    await phone.evaluate(val => {
+      const el = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      el.focus()
+      el.setSelectionRange(0, el.value.length)
+      document.execCommand('insertText', false, val)
+    }, submitTag)
+    await expect(box).toHaveValue(submitTag)
+    const donePtBox = await phone.evaluate(sel => {
+      const bar = document.querySelector<HTMLElement>(sel)!
+      const btn = bar.querySelector<HTMLElement>('button[data-key="done"]')!
+      const r = btn.getBoundingClientRect()
+      const pt = { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+      const under = document.getElementById('__kb_under_done')!
+      Object.assign(under.style, {
+        left: `${Math.floor(r.left - 8)}px`,
+        top: `${Math.floor(r.top - 8)}px`,
+        width: `${Math.ceil(r.width + 16)}px`,
+        height: `${Math.ceil(r.height + 16)}px`,
+      })
+      const hits = (window as any).__kb_under_hits
+      hits.mousedown = 0
+      hits.mouseup = 0
+      hits.click = 0
+      hits.focus = 0
+      hits.shiftEnter = 0
+      hits.exposedAtKeydown = null
+      const state = (window as any).__kb_under_pt
+      state.x = pt.x
+      state.y = pt.y
+      const top = document.elementFromPoint(pt.x, pt.y)
+      return { ...pt, coveredByDone: !!top && (top === btn || btn.contains(top)) }
+    }, ABOVE)
+    expect(donePtBox.coveredByDone, 'Done button covers underlying target before submit tap').toBe(true)
+    await phone.touchscreen.tap(donePtBox.x, donePtBox.y)
+    await expect
+      .poll(() => phone!.evaluate(t => (window.__items as any[]).filter(i => i.text == t).length, submitTag))
+      .toBe(1)
+    await waitWritesSettled(phone, submitTag)
+    await phone.waitForTimeout(250)
     await keyboard(phone, 'down')
+    await expect(above, 'keyboard row hidden when keyboard leaves after MindBox Done').toBeHidden()
+    // Read activeId and exposed target BEFORE removing __kb_under_done
+    const afterBoxDone = await phone.evaluate(
+      ([t, pt]) => {
+        const hits = (window as any).__kb_under_hits
+        const created = (window.__items as any[]).filter(i => i.text == t)
+        const snapshot = {
+          hits: { mousedown: hits.mousedown, mouseup: hits.mouseup, click: hits.click, focus: hits.focus },
+          shiftEnter: hits.shiftEnter,
+          exposedAtKeydown: hits.exposedAtKeydown,
+          exposedAfter: (document.elementFromPoint(pt.x, pt.y) as HTMLElement | null)?.id ?? null,
+          createdCount: created.length,
+          createdId: created[0]?.id ?? null,
+          editingTexts: (window.__items as any[]).filter(i => i.editing).map(i => i.text),
+          activeId: (document.activeElement as HTMLElement | null)?.id ?? null,
+        }
+        ;(window as any).__kb_under_cleanup?.()
+        delete (window as any).__kb_under_cleanup
+        delete (window as any).__kb_under_hits
+        delete (window as any).__kb_under_pt
+        document.getElementById('__kb_under_done')?.remove()
+        return snapshot
+      },
+      [submitTag, donePtBox] as const
+    )
+    expect(afterBoxDone.createdCount, 'MindBox Done submits exactly once').toBe(1)
+    expect(afterBoxDone.shiftEnter, 'MindBox Done dispatches Shift+Enter exactly once').toBe(1)
+    expect(afterBoxDone.exposedAtKeydown, 'underlying button is exposed at tap point when row leaves on submit').toBe('__kb_under_done')
+    expect(afterBoxDone.exposedAfter, 'underlying button remains exposed at tap point after submit').toBe('__kb_under_done')
+    expect(afterBoxDone.hits, 'MindBox Done leaks no mouse/click/focus to actionable target underneath').toEqual({
+      mousedown: 0,
+      mouseup: 0,
+      click: 0,
+      focus: 0,
+    })
+    expect(afterBoxDone.editingTexts, 'only the newly created item is editing (no item underneath opened)').toEqual([submitTag])
+    expect(afterBoxDone.activeId, 'focus stayed on the newly created item editor, not underneath').toBe(`textarea-${afterBoxDone.createdId}`)
     expect(pageErrors, 'zero page errors').toEqual([])
   } finally {
     let cleanupRefusals = 0

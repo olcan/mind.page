@@ -94,6 +94,7 @@ async function setupPhoneToolbar(
   secret: string,
   todos: readonly (readonly [string, string])[],
   setReloading?: (v: boolean) => void,
+  extraInstalls: readonly string[] = [],
 ) {
   expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
   await page.addInitScript(
@@ -114,6 +115,9 @@ async function setupPhoneToolbar(
 
   expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
   expect(await install(page, 'key_buttons'), '/_install key_buttons').toBeNull()
+  for (const name of extraInstalls) {
+    expect(await install(page, name), `/_install ${name}`).toBeNull()
+  }
   for (const [label, body] of todos) {
     await page.evaluate(t => void window._create(t), `${label}\n${body}`)
     await waitWritesSettled(page, label)
@@ -470,7 +474,7 @@ test('post-pagehide sign at 334x951 stays above simulated keyboard and pan after
   }
 })
 
-test('Page mode toolbar lift: placed bounds match fixed baseline, trusted tap, hidden pass-through, page end and shrink, return to fixed, and keyboard-row tap', async ({
+test('Page mode toolbar lift: placed bounds, real sparkle lifecycle, drag hide/return, focused dismissal, and trusted tap on every visible main-row and keyboard-row button', async ({
   browser,
   browserName,
 }) => {
@@ -505,8 +509,12 @@ test('Page mode toolbar lift: placed bounds match fixed baseline, trusted tap, h
         ['#pl_todo_1', '#todo first lift todo'],
         ['#pl_todo_2', '#todo second lift todo'],
         ['#pl_tall', filler],
+        ['#pl_nav', 'nav parent item'],
+        ['#pl_nav/0', 'nav first child'],
+        ['#pl_nav/1', 'nav second child'],
       ],
       v => (reloading = v),
+      ['status', 'vault'],
     )
     await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
 
@@ -593,6 +601,70 @@ test('Page mode toolbar lift: placed bounds match fixed baseline, trusted tap, h
 
     await ensureTallVisible('before baseline toolbar look')
 
+    // Show the real #vault sparkle in Page mode via fresh #status host + active watcher state
+    await page.evaluate(() => {
+      const now = Date.now()
+      const host = 'e2e-host'
+      const st = window._item('#status', true) as any
+      st._global_store._status = {
+        v: 1,
+        hosts: { [host]: { v: 1, updated: now, boot: 1, publisher: 'bridge', runs: [], finished: [], tasks: [] } },
+      }
+      const vt = window._item('#vault', true) as any
+      vt._global_store._bridge = {
+        v: 1,
+        host,
+        boot: 1,
+        updated: now,
+        runs: {},
+        queued: {},
+        workers: {},
+        worktrees: {},
+        watcher: { host, agent: 'claude-fable-5-2-max', took: '2026-12-21T10:00:00.000Z', updated: now, pid: 1 },
+      }
+      ;(window as any)._vault_sparkle?.show?.()
+    })
+    const readSparkle = () =>
+      page.evaluate(() => {
+        const el = document.querySelector<HTMLElement>('body > .vault-sparkle')
+        if (!el) return null
+        const cs = getComputedStyle(el)
+        const r = el.getBoundingClientRect()
+        const hit =
+          r.width > 0 && r.height > 0 ? document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) : null
+        const menu = document.querySelector<HTMLElement>('.vault-sparkle-menu')
+        const mcs = menu ? getComputedStyle(menu) : null
+        return {
+          hidden: el.hidden,
+          display: cs.display,
+          position: cs.position,
+          expanded: el.getAttribute('aria-expanded'),
+          left: r.left,
+          top: r.top,
+          right: r.right,
+          bottom: r.bottom,
+          width: r.width,
+          height: r.height,
+          hitSelf: hit === el || el.contains(hit),
+          menuVisible: Boolean(menu && mcs && mcs.display !== 'none' && menu.getBoundingClientRect().height > 0),
+          menuPosition: mcs?.position ?? null,
+        }
+      })
+    await expect
+      .poll(
+        async () => {
+          const s = await readSparkle()
+          return Boolean(s && !s.hidden && s.display !== 'none' && s.width > 0 && s.height > 0)
+        },
+        { message: 'real #vault sparkle visible at fixed baseline', timeout: 10_000 },
+      )
+      .toBe(true)
+    const baseSparkle = (await readSparkle())!
+    expect(
+      [baseSparkle.position, baseSparkle.hitSelf, baseSparkle.expanded],
+      'sparkle fixed baseline position and hit',
+    ).toEqual(['fixed', true, null])
+
     const base = await readToolbarLook(page, 951 - CROP_HEIGHT)
     expect(base.buttons.map(b => b.name).sort(), 'fixed baseline controls').toEqual(WIDE_CONTROLS)
 
@@ -662,6 +734,8 @@ test('Page mode toolbar lift: placed bounds match fixed baseline, trusted tap, h
       false,
     ])
     expect(awayInfo.rects, 'away hides all 7 pieces with display:none').toEqual(Array(7).fill(['none', 0]))
+    const awaySparkle = (await readSparkle())!
+    expect([awaySparkle.display, awaySparkle.height], 'away hides real sparkle with display:none').toEqual(['none', 0])
     await page.touchscreen.tap(300, 925)
     expect(await page.evaluate(() => (window as any).__plHits), 'tap on exposed page while away reaches item').toEqual([
       { away: 'away' },
@@ -696,6 +770,126 @@ test('Page mode toolbar lift: placed bounds match fixed baseline, trusted tap, h
       }),
       'placed backdrops match fixed baseline',
     ).toBe(true)
+
+    // Real #vault sparkle follows placed geometry, opens fixed menu on trusted tap while
+    // toolbar hides away, closes cleanly back to placed, and hides/returns across a drag.
+    const placedSparkle = (await readSparkle())!
+    expect(placedSparkle.position, 'placed sparkle uses position:absolute').toBe('absolute')
+    expect(placedSparkle.hitSelf, 'placed sparkle hit by elementFromPoint').toBe(true)
+    expect(
+      close(placedSparkle.left, baseSparkle.left) &&
+        close(placedSparkle.top, baseSparkle.top) &&
+        close(placedSparkle.right, baseSparkle.right) &&
+        close(placedSparkle.bottom, baseSparkle.bottom),
+      'placed sparkle matches fixed baseline bounds',
+    ).toBe(true)
+
+    await page.touchscreen.tap(
+      placedSparkle.left + placedSparkle.width / 2,
+      placedSparkle.top + placedSparkle.height / 2,
+    )
+    await expect(page.locator('.vault-sparkle-menu'), 'trusted tap on placed sparkle opened menu').toBeVisible({
+      timeout: 5_000,
+    })
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.dataset.keyButtonsLift), {
+        message: 'toolbar enters away while sparkle menu is open with displaced frame',
+        timeout: 5_000,
+      })
+      .toBe('away')
+    const menuSparkle = (await readSparkle())!
+    expect(
+      [
+        menuSparkle.expanded,
+        menuSparkle.position,
+        menuSparkle.display !== 'none',
+        menuSparkle.menuVisible,
+        menuSparkle.menuPosition,
+      ],
+      'open sparkle menu keeps sparkle visible & fixed while toolbar is away',
+    ).toEqual(['true', 'fixed', true, true, 'fixed'])
+    expect(
+      await page.evaluate(() =>
+        [...document.querySelectorAll<HTMLElement>('body > [data-key-buttons]:not([data-key-buttons="keyboard"])')].map(
+          el => getComputedStyle(el).display,
+        ),
+      ),
+      'all 7 toolbar pieces hidden while sparkle menu is open',
+    ).toEqual(Array(7).fill('none'))
+
+    // Close sparkle menu via trusted tap on its backdrop; toolbar & sparkle return to placed
+    await page.touchscreen.tap(40, 40)
+    await expect(page.locator('.vault-sparkle-menu'), 'backdrop tap closed sparkle menu').toBeHidden({ timeout: 5_000 })
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.dataset.keyButtonsLift), {
+        message: 'toolbar returns to placed after closing sparkle menu',
+        timeout: 5_000,
+      })
+      .toBe('placed')
+    const afterCloseSparkle = (await readSparkle())!
+    expect(
+      [afterCloseSparkle.expanded, afterCloseSparkle.position, close(afterCloseSparkle.bottom, baseSparkle.bottom)],
+      'sparkle back to placed after menu close',
+    ).toEqual([null, 'absolute', true])
+
+    // Untrusted touchmove must not hide placed toolbar or sparkle in either engine
+    await page.evaluate(() => {
+      const mk = (type: string, touches: { clientX: number; clientY: number }[]) => {
+        const ev = new Event(type, { bubbles: true, cancelable: true })
+        Object.defineProperty(ev, 'touches', { value: touches })
+        return ev
+      }
+      document.body.dispatchEvent(mk('touchstart', [{ clientX: 300, clientY: 500 }]))
+      document.body.dispatchEvent(mk('touchmove', [{ clientX: 300, clientY: 460 }]))
+      document.body.dispatchEvent(mk('touchend', []))
+    })
+    expect(
+      await page.evaluate(() => document.documentElement.dataset.keyButtonsLift),
+      'untrusted touchmove keeps placed toolbar',
+    ).toBe('placed')
+
+    // Drag-to-hide and return: Chromium dispatches a real trusted CDP touch drag (zero scroll);
+    // WebKit has no touchmove protocol command (wkInput only exposes Input.dispatchTapEvent), so
+    // it exercises away + return via scroll displacement while Chromium exercises touchmove drag.
+    if (browserName === 'chromium') {
+      const cdp = await context.newCDPSession(page)
+      try {
+        await cdp.send('Input.dispatchTouchEvent', {
+          type: 'touchStart',
+          touchPoints: [{ x: 300, y: 500, id: 1 }],
+        })
+        await cdp.send('Input.dispatchTouchEvent', {
+          type: 'touchMove',
+          touchPoints: [{ x: 300, y: 484, id: 1 }],
+        })
+        const dragged = await page.evaluate(() => {
+          const sp = document.querySelector<HTMLElement>('body > .vault-sparkle')
+          return [document.documentElement.dataset.keyButtonsLift ?? null, sp ? getComputedStyle(sp).display : null]
+        })
+        expect(dragged, 'real 16 px touch drag hides toolbar and sparkle at once before scroll').toEqual(['away', 'none'])
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      } finally {
+        await cdp.detach()
+      }
+    } else {
+      await setGap(469, tapTop + 60)
+      const movedAway = await page.evaluate(() => {
+        const sp = document.querySelector<HTMLElement>('body > .vault-sparkle')
+        return [document.documentElement.dataset.keyButtonsLift ?? null, sp ? getComputedStyle(sp).display : null]
+      })
+      expect(movedAway, 'Page scroll hides toolbar and sparkle together').toEqual(['away', 'none'])
+    }
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.dataset.keyButtonsLift), {
+        message: 'toolbar and sparkle return to placed after drag/scroll',
+        timeout: 5_000,
+      })
+      .toBe('placed')
+    const afterDragSparkle = (await readSparkle())!
+    expect(
+      [afterDragSparkle.position, close(afterDragSparkle.bottom, baseSparkle.bottom), afterDragSparkle.hitSelf],
+      'sparkle returned to placed after drag',
+    ).toEqual(['absolute', true, true])
 
     await page.locator('.key-buttons-guests > button[data-guest="down"]').tap()
     await expect
@@ -789,20 +983,258 @@ test('Page mode toolbar lift: placed bounds match fixed baseline, trusted tap, h
       'restored fixed bounds match baseline',
     ).toBe(true)
 
-    // P1: trusted tap on keyboard row Slash while main toolbar is away inserts once and keeps focus
-    await focusMindbox(page)
-    await mindbox(page).fill('x')
+    const backSparkle = (await readSparkle())!
     expect(
-      await page.evaluate(() => {
-        const el = document.getElementById('textarea-mindbox') as HTMLTextAreaElement | null
-        if (!el) return false
-        el.setSelectionRange(el.value.length, el.value.length)
-        return true
-      }),
-      'MindBox present for caret placement',
-    ).toBe(true)
+      [backSparkle.position, close(backSparkle.bottom, baseSparkle.bottom), backSparkle.hitSelf],
+      'sparkle returned to fixed baseline',
+    ).toEqual(['fixed', true, true])
+
+    // Trusted tap on EVERY visible button of the main row ([data-key-buttons="bar"] > button)
+    // in Page mode after the press-path change (top, back, down, left, right, up, create).
+    const tapVisible = async (containerSel: string, key: string) => {
+      const pt = await page.evaluate(
+        ([sel, k]) => {
+          const btn = document.querySelector<HTMLElement>(`${sel} > button[data-key="${k}"]`)
+          if (!btn || btn.hidden) return null
+          const r = btn.getBoundingClientRect()
+          if (r.width <= 0 || r.height <= 0) return null
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+        },
+        [containerSel, key] as const,
+      )
+      expect(pt, `visible button ${containerSel} ${key}`).not.toBeNull()
+      await page.touchscreen.tap(pt!.x, pt!.y)
+    }
+
+    const visibleMainKeys = await page.evaluate(() =>
+      [...document.querySelectorAll<HTMLElement>('[data-key-buttons="bar"] > button')]
+        .filter(b => !b.hidden && b.getBoundingClientRect().width > 0)
+        .map(b => b.dataset.key ?? ''),
+    )
+    expect([...visibleMainKeys].sort(), 'all 7 main-row buttons visible').toEqual([
+      'back',
+      'create',
+      'down',
+      'left',
+      'right',
+      'top',
+      'up',
+    ])
+
+    const tappedMain: string[] = []
+    await ensureTallVisible('before main-row scroll taps')
+    const hdrTop = await page.evaluate(() => document.querySelector<HTMLElement>('.header')?.offsetTop ?? 0)
+    await page.evaluate(y => window._scroll_to(y), hdrTop + 320)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() =>
+            typeof history.state?.scrollPosition === 'number'
+              ? Math.abs(history.state.scrollPosition - window.scrollY)
+              : 9999,
+          ),
+        { message: 'history scrollPosition settled before main-row top tap', timeout: 5_000 },
+      )
+      .toBeLessThanOrEqual(4)
+
+    await tapVisible('[data-key-buttons="bar"]', 'top')
+    tappedMain.push('top')
+    await expect
+      .poll(() => page.evaluate(ht => Math.abs(window.scrollY - ht), hdrTop), {
+        message: 'trusted tap on main-row top scrolled to header',
+        timeout: 5_000,
+      })
+      .toBeLessThanOrEqual(4)
+
+    await tapVisible('[data-key-buttons="bar"]', 'back')
+    tappedMain.push('back')
+    await expect
+      .poll(() => page.evaluate(() => window.scrollY), {
+        message: 'trusted tap on main-row back scrolled back down',
+        timeout: 5_000,
+      })
+      .toBeGreaterThanOrEqual(hdrTop + 200)
+
+    await page.evaluate(() => {
+      ;(document.activeElement as HTMLElement | null)?.blur?.()
+      ;(window as any).MindBox.set('#pl_nav')
+    })
+    await expect.poll(() => page.evaluate(() => (window as any)._mindboxDebounced === false), { timeout: 5_000 }).toBe(true)
+
+    const boxTrim = async () => (await mindbox(page).inputValue()).trim()
+
+    await tapVisible('[data-key-buttons="bar"]', 'down')
+    tappedMain.push('down')
+    await expect
+      .poll(boxTrim, { message: 'trusted tap on main-row down navigated to #pl_nav/1', timeout: 5_000 })
+      .toBe('#pl_nav/1')
+
+    await tapVisible('[data-key-buttons="bar"]', 'left')
+    tappedMain.push('left')
+    await expect
+      .poll(boxTrim, { message: 'trusted tap on main-row left navigated to #pl_nav/0', timeout: 5_000 })
+      .toBe('#pl_nav/0')
+
+    await tapVisible('[data-key-buttons="bar"]', 'right')
+    tappedMain.push('right')
+    await expect
+      .poll(boxTrim, { message: 'trusted tap on main-row right navigated to #pl_nav/1', timeout: 5_000 })
+      .toBe('#pl_nav/1')
+
+    await tapVisible('[data-key-buttons="bar"]', 'up')
+    tappedMain.push('up')
+    await expect
+      .poll(boxTrim, { message: 'trusted tap on main-row up navigated to #pl_nav', timeout: 5_000 })
+      .toBe('#pl_nav')
+
+    await tapVisible('[data-key-buttons="bar"]', 'create')
+    tappedMain.push('create')
+    await expect
+      .poll(boxTrim, { message: 'trusted tap on main-row create opened #pl_nav/2', timeout: 5_000 })
+      .toBe('#pl_nav/2')
+    const createdId = await page.evaluate(() => window._item('#pl_nav/2', true)?.id ?? '')
+    expect(Boolean(createdId), 'main-row create created #pl_nav/2').toBe(true)
+    const createdEditor = page.locator(`#textarea-${createdId}`)
+    await expect(createdEditor, 'new #pl_nav/2 editor took focus').toBeFocused({ timeout: 5_000 })
+    expect(tappedMain.sort(), 'every visible main-row button was tapped').toEqual([...visibleMainKeys].sort())
+
+    // Trusted tap on EVERY visible button of the keys' row ([data-key-buttons="keyboard"] > button)
+    // in Page mode while main toolbar is away (slash, underscore, hash, backtick, percent, indent,
+    // outdent, done), using the focused #pl_nav/2 editor.
+    const baseText = '#pl_nav/2\n- one\n- two'
+    await createdEditor.fill(baseText)
+    await page.evaluate(id => {
+      const el = document.getElementById(`textarea-${id}`) as HTMLTextAreaElement
+      el.focus()
+      el.setSelectionRange(el.value.length, el.value.length)
+    }, createdId)
     await setSimulatedKeyboard(page, 'up', 40)
-    let slashCenter: { x: number; y: number } | null = null
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const keys = document.querySelector<HTMLElement>('[data-key-buttons="keyboard"]')
+            if (!keys || keys.hidden) return null
+            const cs = getComputedStyle(keys)
+            if (cs.visibility !== 'visible' || parseFloat(cs.opacity) < 0.99) return null
+            return document.documentElement.dataset.keyButtonsLift ?? null
+          }),
+        { message: 'keyboard row settled visible while main toolbar is away', timeout: 5_000 },
+      )
+      .toBe('away')
+
+    const visibleKbKeys = await page.evaluate(() =>
+      [...document.querySelectorAll<HTMLElement>('[data-key-buttons="keyboard"] > button')]
+        .filter(b => !b.hidden && b.getBoundingClientRect().width > 0)
+        .map(b => b.dataset.key ?? ''),
+    )
+    expect([...visibleKbKeys].sort(), 'all 8 keyboard-row buttons visible at 669 px').toEqual([
+      'backtick',
+      'done',
+      'hash',
+      'indent',
+      'outdent',
+      'percent',
+      'slash',
+      'underscore',
+    ])
+
+    const tappedKb: string[] = []
+    let expectedText = baseText
+    for (const [key, ch] of [
+      ['slash', '/'],
+      ['underscore', '_'],
+      ['hash', '#'],
+      ['backtick', '`'],
+      ['percent', '%'],
+    ] as const) {
+      await tapVisible('[data-key-buttons="keyboard"]', key)
+      tappedKb.push(key)
+      expectedText += ch
+      await expect(createdEditor, `trusted tap on keys-row ${key} inserted ${ch}`).toHaveValue(expectedText)
+      await expect(createdEditor, `editor kept focus after keys-row ${key}`).toBeFocused()
+    }
+
+    const indentedText = expectedText.replace('\n- two', '\n  - two')
+    await tapVisible('[data-key-buttons="keyboard"]', 'indent')
+    tappedKb.push('indent')
+    await expect(createdEditor, 'trusted tap on keys-row indent indented bullet line').toHaveValue(indentedText)
+    await expect(createdEditor, 'editor kept focus after keys-row indent').toBeFocused()
+
+    await tapVisible('[data-key-buttons="keyboard"]', 'outdent')
+    tappedKb.push('outdent')
+    await expect(createdEditor, 'trusted tap on keys-row outdent restored bullet line').toHaveValue(expectedText)
+    await expect(createdEditor, 'editor kept focus after keys-row outdent').toBeFocused()
+
+    await tapVisible('[data-key-buttons="keyboard"]', 'done')
+    tappedKb.push('done')
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const it = window._item('#pl_nav/2', true) as any
+            return it ? [Boolean(it.editing), it.text] : null
+          }),
+        { message: 'trusted tap on keys-row done saved and closed #pl_nav/2 editor', timeout: 5_000 },
+      )
+      .toEqual([false, expectedText])
+    expect(tappedKb.sort(), 'every visible keyboard-row button was tapped').toEqual([...visibleKbKeys].sort())
+
+    // Look 13 + restored MindBox Slash check: start with the keyboard UP on the focused MindBox,
+    // dismiss directly to setGap(68, 0) while MindBox retains focus & caret, verify placement at
+    // baseline bottom, reopen the keyboard, verify computed visibility, and tap Slash into MindBox.
+    await setSimulatedKeyboard(page, 'down', 0)
+    await page.evaluate(() => (window as any).MindBox.set(''))
+    await ensureTallVisible('before focused dismissal check')
+    await focusMindbox(page)
+    await mindbox(page).fill('keep me')
+    await page.evaluate(() => {
+      const el = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      el.setSelectionRange(4, 4)
+    })
+    await setSimulatedKeyboard(page, 'up', 40)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const keys = document.querySelector<HTMLElement>('[data-key-buttons="keyboard"]')
+            if (!keys || keys.hidden) return null
+            const cs = getComputedStyle(keys)
+            if (cs.visibility !== 'visible' || parseFloat(cs.opacity) < 0.99) return null
+            return document.documentElement.dataset.keyButtonsLift ?? null
+          }),
+        { message: 'keyboard up and row settled visible on focused MindBox before dismissal', timeout: 5_000 },
+      )
+      .toBe('away')
+    await setGap(68, 0)
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.dataset.keyButtonsLift), {
+        message: 'focused MindBox with keyboard down settles main toolbar placed at 68 px gap',
+        timeout: 5_000,
+      })
+      .toBe('placed')
+    const focusedPlaced = await page.evaluate(() => {
+      const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
+      const el = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      return {
+        bottom: bar ? bar.getBoundingClientRect().bottom : null,
+        focused: document.activeElement === el,
+        value: el.value,
+        caret: el.selectionStart,
+      }
+    })
+    const baseBarBottom = base.buttons.find(b => b.name === 'nav:left')!.bottom
+    expect(
+      focusedPlaced.bottom !== null && Math.abs(focusedPlaced.bottom - baseBarBottom) <= 2,
+      `focused MindBox placed bar bottom=${focusedPlaced.bottom} matches baseline ${baseBarBottom}`,
+    ).toBe(true)
+    expect([focusedPlaced.focused, focusedPlaced.value, focusedPlaced.caret], 'MindBox kept focus, text and caret').toEqual([
+      true,
+      'keep me',
+      4,
+    ])
+    await setSimulatedKeyboard(page, 'up', 40)
+    let mindboxSlashCenter: { x: number; y: number } | null = null
     await expect
       .poll(
         async () => {
@@ -821,14 +1253,17 @@ test('Page mode toolbar lift: placed bounds match fixed baseline, trusted tap, h
             }
           })
           if (!info) return null
-          slashCenter = { x: info.x, y: info.y }
+          mindboxSlashCenter = { x: info.x, y: info.y }
           return { lift: info.lift }
         },
-        { message: 'keyboard row Slash settled while main toolbar is away', timeout: 5_000 },
+        { message: 'reopening keyboard hides main bar and restores computed-visible keyboard row', timeout: 5_000 },
       )
       .toEqual({ lift: 'away' })
-    await page.touchscreen.tap(slashCenter!.x, slashCenter!.y)
-    await expect(mindbox(page), 'trusted tap on Slash inserted one slash while toolbar is away').toHaveValue('x/')
+    await page.touchscreen.tap(mindboxSlashCenter!.x, mindboxSlashCenter!.y)
+    await expect(
+      mindbox(page),
+      'trusted tap on Slash inserted one slash in MindBox at kept caret while toolbar is away',
+    ).toHaveValue('keep/ me')
     await expect(mindbox(page), 'MindBox kept focus after trusted Slash tap').toBeFocused()
     await setSimulatedKeyboard(page, 'down', 0)
 
