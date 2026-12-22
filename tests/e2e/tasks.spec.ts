@@ -1024,27 +1024,78 @@ test('a delegation enqueues one command document, marks the item, and moves it t
   await clickRow('twin one')
   await expect.poll(boxText, { timeout: 10_000 }).toBe('id:' + twinSaved)
   await expect.poll(selectedRow, { timeout: 10_000 }).toBe(twinId)
-  // the row of the todo already selected edits it where it is, its line selected, and leaves the box as it
-  // is (set to the item's name, the box held the tab's own id again)
-  await clickRow('twin one')
+  // the row of the todo already selected selects it (never opens the editor), scrolling it back into view
+  // when out of view, marking its line for a later tap on the item itself, and leaving the box & history as
+  // they are (2026-12-21: consistent with notifications)
+  const shownEntry = await page.evaluate(() => history.state.index as number)
+  const scrollSetup = await page.evaluate(id => {
+    const scroller = ((window as any)._scroller?.() as HTMLElement | null) ?? document.body
+    const row = document.querySelector(`.todoer-widget .list > .list-item-container[data-id="${id}"] .list-item`) as HTMLElement | null
+    const sup = document.querySelector('.column:not(.hidden) .super-container.target') as HTMLElement | null
+    const target = document.querySelector('.container.target') as HTMLElement | null
+    if (!row || !sup || !target) return null
+    target.removeAttribute('data-selection')
+    const vh = visualViewport?.height ?? window.innerHeight
+    const rowTop = row.getBoundingClientRect().top + scroller.scrollTop
+    const targetTop = sup.offsetTop
+    // place scroll so the row sits in the viewport while the target sits below the scroll band
+    const desired = Math.max(0, Math.min(Math.floor(rowTop - 16), Math.floor(targetTop - (vh - 200) - 60)))
+    scroller.scrollTop = desired
+    const rr = row.getBoundingClientRect()
+    return {
+      beforeTop: Math.round(scroller.scrollTop),
+      targetTop: Math.round(targetTop),
+      outOfBand: targetTop < scroller.scrollTop || targetTop > scroller.scrollTop + vh - 200,
+      rowInView: rr.top >= 0 && rr.bottom <= vh,
+      clickX: rr.left + rr.width - 8,
+      clickY: rr.top + rr.height / 2,
+    }
+  }, twinId)
+  expect(scrollSetup, 'setup placed already-selected row in view and target out of scroll band').toMatchObject({
+    outOfBand: true,
+    rowInView: true,
+  })
+  await page.mouse.click(scrollSetup!.clickX, scrollSetup!.clickY)
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const scroller = ((window as any)._scroller?.() as HTMLElement | null) ?? document.body
+          const sup = document.querySelector('.column:not(.hidden) .super-container.target') as HTMLElement | null
+          const vh = visualViewport?.height ?? window.innerHeight
+          return !!sup && sup.offsetTop >= scroller.scrollTop && sup.offsetTop <= scroller.scrollTop + vh - 200
+        }),
+      { message: 'clicking the already-selected todo row scrolls its out-of-view target into view', timeout: 10_000 },
+    )
+    .toBe(true)
+  await page.evaluate(() => (window as any)._update_dom?.())
+  await page.waitForTimeout(150)
   const editing = () =>
     page.evaluate(() => {
       const box = document.activeElement as HTMLTextAreaElement
       return box?.tagName == 'TEXTAREA' && box.id != 'textarea-mindbox' ? { value: box.value, start: box.selectionStart, end: box.selectionEnd } : null
     })
-  await expect.poll(editing, { message: "the todo's editor opens with its line selected", timeout: 10_000 }).toEqual({ value: '#todo twin one', start: 0, end: '#todo twin one'.length })
+  expect(await editing(), 'clicking the already-selected row does not focus an item editor').toBeNull()
+  expect(await page.locator('.container.editing').count(), 'clicking the already-selected row opens no editor').toBe(0)
+  expect(await page.evaluate(id => (window._item(id, true) as any).editing as boolean, twinId), 'item is not editing').toBe(false)
+  await expect
+    .poll(
+      () =>
+        page.evaluate(id => {
+          const target = document.querySelector('.container.target')
+          return target?.getAttribute('data-item-id') == id ? target.getAttribute('data-selection') : null
+        }, twinId),
+      { message: "the already-selected row click still marks the todo's line for a later edit", timeout: 10_000 },
+    )
+    .toBe(`0,${'#todo twin one'.length}`)
   expect(await boxText(), 'the box still holds the saved id').toBe('id:' + twinSaved)
-  await page.keyboard.press('Escape')
-  await expect.poll(() => page.evaluate(id => (window._item(id, true) as any).editing as boolean, twinId), { message: 'the edit is closed again', timeout: 10_000 }).toBe(false)
-  expect(await boxText()).toBe('id:' + twinSaved)
+  expect(await page.evaluate(() => history.state.index as number), 'no duplicate history entry added').toBe(shownEntry)
   // the same row clicked while ANOTHER name sits typed in the box and not yet applied (inside the box's
-  // debounce): the page still shows this todo as its target, so the row edits it, and the pending name must
-  // not take the target over while the edit waits for the page (the editor opened was the other item's, or
-  // the box went over to it afterwards). The typed input and the row's click come in one call, the click
-  // after the page has rendered the typed text, as a real click after a real key always does (delivered
-  // before that DOM update, the click's select can leave the textarea showing the typed name), and well
-  // inside the debounce
-  const shownEntry = await page.evaluate(() => history.state.index as number)
+  // debounce): the row's click supersedes the pending name for its own todo without opening an editor, so
+  // the pending name must not take the target over once its debounce elapses. The typed input and the row's
+  // click come in one call, the click after the page has rendered the typed text, as a real click after a
+  // real key always does (delivered before that DOM update, the click's select can leave the textarea
+  // showing the typed name), and well inside the debounce
   const turn = await page.evaluate(
     async ([id, other]) => {
       const w = window as any
@@ -1061,12 +1112,17 @@ test('a delegation enqueues one command document, marks the item, and moves it t
     [twinId, OTHER],
   )
   expect(turn, "the other name was still pending at the click, and the row's click superseded it for its own todo").toEqual({ typed: true, pending: true, still: false })
-  await expect.poll(editing, { message: "the editor opened is the clicked todo's", timeout: 10_000 }).toEqual({ value: '#todo twin one', start: 0, end: '#todo twin one'.length })
-  // past the debounce's time, the pending name has had its turn: nothing took the target over
+  // past the debounce's time, the pending name has had its turn: nothing took the target over and no editor opened
   await page.waitForTimeout(700)
-  expect([await boxText(), await editing(), await page.evaluate(() => history.state.index as number)], 'the box, the editor and the entry stay with the clicked todo').toEqual(['id:' + twinSaved, { value: '#todo twin one', start: 0, end: '#todo twin one'.length }, shownEntry])
-  await page.keyboard.press('Escape')
-  await expect.poll(() => page.evaluate(id => (window._item(id, true) as any).editing as boolean, twinId), { timeout: 10_000 }).toBe(false)
+  expect(
+    [
+      await boxText(),
+      await editing(),
+      await page.locator('.container.editing').count(),
+      await page.evaluate(() => history.state.index as number),
+    ],
+    'the box and entry stay with the clicked todo and no editor opens',
+  ).toEqual(['id:' + twinSaved, null, 0, shownEntry])
 
   // (l) the child-customization hook (the vault's notes/design/mind_task_chat.md, section 3):
   // the todoer's _init (an #_init item, run at load) defines window._customize_child, and the
@@ -3713,8 +3769,9 @@ test('an Option-run releases the record that received its hold, and not a new re
 // whose last turn is a bridge reply gets a row with a `reply` bell (cleared by the bell's click
 // without touching the chat's text, persisting across a reload); such a row dropped on the snooze
 // bin, a todo's bin, goes back with a word and nothing written; once the chat is made a todo (the
-// tag typed after its name), its row shows the start of its first user turn and its second click
-// opens the editor with that stretch selected (the chat is shaped as one the bridge created: an
+// tag typed after its name), its row shows the start of its first user turn and selecting its row
+// (including a second click) marks that stretch on the item without opening an editor, so tapping
+// the item itself opens the editor with that stretch selected (the chat is shaped as one the bridge created: an
 // inert body with the same words stands before the turn); a todo's own
 // bell follows `surfaced`, clears on click across a reload, and rings again at the next count; a
 // delegated todo's check-in rings `checkin` and sends one non-sticky `[checkin]` notification under
@@ -4000,8 +4057,27 @@ test('waiting reply rows, a chat-todo question and its selection, todo bells, an
   await main.scrollIntoViewIfNeeded()
   const qBox2 = (await qItem.boundingBox())!
   await qItem.click({ position: { x: qBox2.width - 12, y: qBox2.height / 2 } })
-  // the TURN's stretch, where the turn holds it (the delimiter right before it): not the first
-  // occurrence of its words in the item, which stands in the inert body above the turn
+  await page.evaluate(() => (window as any)._update_dom?.())
+  await page.waitForTimeout(150)
+  // a second click on the chat-todo row never opens the editor; it still marks the TURN's stretch
+  // on the closed item (the delimiter right before it, not the inert body above the turn)
+  expect(await page.locator('.container.target textarea').count(), "the chat-todo row's second click opens no editor").toBe(0)
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const item = window._item('#waits_b/0', true)
+          const target = document.querySelector('.container.target')
+          const raw = target?.getAttribute('data-selection') ?? ''
+          const [start, end] = raw.split(',').map(Number)
+          if (!item || !target || target.getAttribute('data-item-id') !== item.id || !Number.isFinite(start) || !Number.isFinite(end)) return null
+          return [item.text.slice(start, end), item.text.slice(0, start).split('\n').at(-1)]
+        }),
+      { message: "the chat-todo row's second click keeps the question range marked where its turn holds it", timeout: 15_000 },
+    )
+    .toEqual([QUESTION, '<<user>> '])
+  // tapping the item ITSELF still opens the app's editor with that marked question stretch selected
+  await page.locator('.column:not(.hidden) .container.target .item').click({ position: { x: 12, y: 12 } })
   await expect
     .poll(
       () =>
@@ -4011,7 +4087,7 @@ test('waiting reply rows, a chat-todo question and its selection, todo bells, an
           const clean = (text: string) => text.replace(/\u200b/g, '')
           return [clean(area.value.slice(area.selectionStart, area.selectionEnd)), clean(area.value.slice(0, area.selectionStart)).split('\n').at(-1)]
         }),
-      { message: "the chat-todo row's second click opens the editor with the question selected where its turn holds it", timeout: 15_000 }
+      { message: 'tapping the chat-todo item itself opens the editor with the marked question selected', timeout: 15_000 },
     )
     .toEqual([QUESTION, '<<user>> '])
   await page.keyboard.press('Escape')
