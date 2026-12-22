@@ -1,4 +1,6 @@
 import { expect, test } from '@playwright/test'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import {
   FOCUS_INPUT_EVENTS,
   PENDING_FOCUS_WINDOW_MS,
@@ -16,6 +18,8 @@ import {
   shouldClaimFocus,
   shouldFocusOnInit,
   shouldFocusOnScroll,
+  shouldRestoreFocus,
+  type FocusInputLike,
 } from '../../src/scroll_focus.js'
 
 test('pre-loss input is cleared on focus loss (both unfocused and after an intervening direct refocus)', () => {
@@ -313,4 +317,227 @@ test('startup focus policy preserves cold starts and links while keeping passive
   expect(focused).toEqual({ wasFocused: true, seenIndex: 100 })
   expect(shouldFocusOnInit(focused, 100)).toBe(true)
   expect(shouldFocusOnInit(focused, 101)).toBe(false)
+})
+
+test('shouldRestoreFocus restores only on an active trusted non-Meta keydown', () => {
+  // No event at all (e.g. scroll or init claim), or null/undefined entries.
+  expect(shouldRestoreFocus([]), 'empty list').toBe(false)
+  expect(shouldRestoreFocus([null, undefined]), 'nullish entries').toBe(false)
+
+  // Every event in FOCUS_INPUT_EVENTS across active dispatch phases (1, 2, 3):
+  // only keydown restores; touch/pointer/click/text/composition/clipboard do not.
+  const expectedRestoreByType: Record<(typeof FOCUS_INPUT_EVENTS)[number], boolean> = {
+    touchstart: false,
+    pointerdown: false,
+    mousedown: false,
+    click: false,
+    keydown: true,
+    beforeinput: false,
+    input: false,
+    compositionstart: false,
+    compositionend: false,
+    paste: false,
+    cut: false,
+  }
+  expect(Object.keys(expectedRestoreByType)).toEqual([...FOCUS_INPUT_EVENTS])
+  for (const type of FOCUS_INPUT_EVENTS) {
+    const expected = expectedRestoreByType[type]
+    for (const eventPhase of [1, 2, 3]) {
+      expect(
+        shouldRestoreFocus([{ isTrusted: true, type, eventPhase }]),
+        `${type} phase ${eventPhase}`,
+      ).toBe(expected)
+    }
+    expect(shouldRestoreFocus([{ isTrusted: false, type, eventPhase: 2 }]), `untrusted ${type}`).toBe(false)
+    expect(shouldRestoreFocus([{ type, eventPhase: 2 }]), `missing isTrusted ${type}`).toBe(false)
+    expect(shouldRestoreFocus([{ isTrusted: true, type, eventPhase: 0 }]), `ended ${type}`).toBe(false)
+    expect(shouldRestoreFocus([{ isTrusted: true, type }]), `missing phase ${type}`).toBe(false)
+  }
+
+  // Key with and without Meta (Cmd-tilde window switching stays excluded; Shift/Alt/letters restore).
+  expect(
+    shouldRestoreFocus([{ isTrusted: true, type: 'keydown', eventPhase: 1, metaKey: true, key: '`' }]),
+    'Meta+Backquote keydown',
+  ).toBe(false)
+  expect(
+    shouldRestoreFocus([{ isTrusted: true, type: 'keydown', eventPhase: 1, metaKey: false, key: 'Meta' }]),
+    'Meta key itself',
+  ).toBe(false)
+  expect(
+    shouldRestoreFocus([{ isTrusted: true, type: 'keydown', eventPhase: 1, metaKey: false, key: 'Shift' }]),
+    'Shift keydown',
+  ).toBe(true)
+  expect(
+    shouldRestoreFocus([{ isTrusted: true, type: 'keydown', eventPhase: 1, metaKey: false, key: 'Alt' }]),
+    'Alt keydown',
+  ).toBe(true)
+  expect(
+    shouldRestoreFocus([{ isTrusted: true, type: 'keydown', eventPhase: 1, metaKey: false, key: 'a' }]),
+    'letter keydown',
+  ).toBe(true)
+
+  // Ended keydown paired with active touch does not restore; ended touch paired with active keydown does.
+  expect(
+    shouldRestoreFocus([
+      { isTrusted: true, type: 'keydown', eventPhase: 0, key: 'a' },
+      { isTrusted: true, type: 'touchstart', eventPhase: 1 },
+    ]),
+    'ended keydown + active touchstart',
+  ).toBe(false)
+  expect(
+    shouldRestoreFocus([
+      { isTrusted: true, type: 'touchstart', eventPhase: 0 },
+      { isTrusted: true, type: 'keydown', eventPhase: 1, key: 'Shift' },
+    ]),
+    'ended touchstart + active keydown',
+  ).toBe(true)
+})
+
+// Drive the REAL route `focus()` extracted from src/routes/index.svelte so a mutant that ignores
+// `shouldRestoreFocus` in the route fails here as well as in the browser test.
+const routeSource = readFileSync(resolve(process.cwd(), 'src/routes/index.svelte'), 'utf8')
+const focusMatch = routeSource.match(
+  /\n  function focus\(\{ restore = true, reconcile = false \} = \{\}\) \{\n([\s\S]*?)\n  \}\n\n  function checkFocus\(\)/,
+)
+if (!focusMatch) throw new Error('focus() not found in index.svelte')
+const focusBody = focusMatch[1]
+
+function createRouteFocusHarness(opts: { ios?: boolean; android?: boolean; modalVisible?: boolean; modalContains?: boolean } = {}) {
+  const body = { tag: 'BODY' }
+  const remembered = {
+    focusCalls: [] as unknown[],
+    focus(arg?: unknown) {
+      this.focusCalls.push(arg)
+      doc.activeElement = this
+    },
+  }
+  const doc: { hasFocus: () => boolean; body: unknown; activeElement: unknown } = {
+    hasFocus: () => true,
+    body,
+    activeElement: body,
+  }
+  const win: { event: FocusInputLike } = { event: null }
+  const state = {
+    ios: opts.ios ?? true,
+    android: opts.android ?? false,
+    focused: false,
+    initialized: true,
+    focusIndex: 100 as number | undefined,
+    globalIndex: 101,
+    pendingFocus: null as unknown,
+    focus_time: 0,
+    instance: { focus_time: 0 },
+    primary: false,
+    instancesStopped: false,
+    onFocusCalls: 0,
+    onFocusedCalls: 0,
+    focusInputEvents: [] as FocusInputLike[],
+    lastFocusedElem: remembered as typeof remembered | null,
+    modal: opts.modalVisible
+      ? { visible: () => true, contains: () => Boolean(opts.modalContains) }
+      : { visible: () => false, contains: () => false },
+  }
+  const runFocus = new Function(
+    's',
+    'document',
+    'window',
+    'shouldClaimFocus',
+    'shouldRestoreFocus',
+    `
+      let { pendingFocus, focus_time, instance, primary, instancesStopped, ios, android, focused, initialized, focusIndex, focusInputEvents, lastFocusedElem, modal } = s
+      const onFocus = () => { s.onFocusCalls++ }
+      const onFocused = () => { s.onFocusedCalls++ }
+      const getGlobalFocusIndex = () => s.globalIndex
+      const setGlobalFocusIndex = (idx) => { s.globalIndex = idx }
+      function focus({ restore = true, reconcile = false } = {}) {
+${focusBody}
+      }
+      return (arg) => {
+        pendingFocus = s.pendingFocus
+        focused = s.focused
+        initialized = s.initialized
+        focusIndex = s.focusIndex
+        focusInputEvents = s.focusInputEvents
+        lastFocusedElem = s.lastFocusedElem
+        modal = s.modal
+        focus(arg)
+        s.pendingFocus = pendingFocus
+        s.focus_time = focus_time
+        s.primary = primary
+        s.focused = focused
+        s.focusIndex = focusIndex
+        s.lastFocusedElem = lastFocusedElem
+      }
+    `,
+  )(state, doc, win, shouldClaimFocus, shouldRestoreFocus) as (arg?: { restore?: boolean; reconcile?: boolean }) => void
+  return { state, doc, win, body, remembered, focus: runFocus }
+}
+
+test('route focus() on mobile leaves remembered element blurred and forgotten on touch/pointer/scroll claims, and restores it on key claims', () => {
+  // Touch, pointer, click, text-input, and eventless (scroll) claims take app focus without restoring,
+  // and forget lastFocusedElem so a later key while already focused cannot revive a stale element.
+  for (const [label, events] of [
+    ['touchstart', [{ isTrusted: true, type: 'touchstart', eventPhase: 1 }]],
+    ['pointerdown', [{ isTrusted: true, type: 'pointerdown', eventPhase: 1 }]],
+    ['mousedown', [{ isTrusted: true, type: 'mousedown', eventPhase: 1 }]],
+    ['click', [{ isTrusted: true, type: 'click', eventPhase: 1 }]],
+    ['input', [{ isTrusted: true, type: 'input', eventPhase: 1 }]],
+    ['scroll (no active event)', []],
+  ] as [string, FocusInputLike[]][]) {
+    const h = createRouteFocusHarness({ ios: true })
+    h.state.focusInputEvents = events
+    h.focus()
+    expect(h.state.focused, `${label}: claimed app focus`).toBe(true)
+    expect(h.state.onFocusedCalls, `${label}: ran onFocused`).toBe(1)
+    expect(h.state.globalIndex, `${label}: advanced global index`).toBeGreaterThan(101)
+    expect(h.remembered.focusCalls, `${label}: did NOT restore remembered element`).toEqual([])
+    expect(h.doc.activeElement, `${label}: activeElement stayed body`).toBe(h.body)
+    expect(h.state.lastFocusedElem, `${label}: forgot remembered element`).toBeNull()
+
+    // A keydown arriving after the touch claim (window already focused) does not revive the element.
+    h.state.focusInputEvents = [{ isTrusted: true, type: 'keydown', eventPhase: 1, key: 'Shift' }]
+    h.focus()
+    expect(h.remembered.focusCalls, `${label}: later key does not revive forgotten element`).toEqual([])
+    expect(h.doc.activeElement, `${label}: activeElement still body`).toBe(h.body)
+  }
+
+  // Active trusted non-Meta keydown restores the remembered element without scrolling, then forgets it.
+  const keyHarness = createRouteFocusHarness({ ios: true })
+  keyHarness.state.focusInputEvents = [{ isTrusted: true, type: 'keydown', eventPhase: 1, metaKey: false, key: 'Shift' }]
+  keyHarness.focus()
+  expect(keyHarness.state.focused, 'key claim: claimed app focus').toBe(true)
+  expect(keyHarness.remembered.focusCalls, 'key claim: restored remembered element').toEqual([{ preventScroll: true }])
+  expect(keyHarness.doc.activeElement, 'key claim: remembered element active').toBe(keyHarness.remembered)
+  expect(keyHarness.state.lastFocusedElem, 'key claim: cleared remembered element after restore').toBeNull()
+
+  // Keydown arriving via window.event alone also restores (same source pair as focusInputActive).
+  const winEventHarness = createRouteFocusHarness({ android: true })
+  winEventHarness.win.event = { isTrusted: true, type: 'keydown', eventPhase: 2, metaKey: false, key: 'a' }
+  winEventHarness.focus()
+  expect(winEventHarness.remembered.focusCalls, 'window.event key claim: restored remembered element').toEqual([
+    { preventScroll: true },
+  ])
+  expect(winEventHarness.state.lastFocusedElem, 'window.event key claim: cleared remembered element').toBeNull()
+
+  // Explicit restore: false (pending-focus / window._focus claims) still suppresses restore even during keydown.
+  const noRestoreHarness = createRouteFocusHarness({ ios: true })
+  noRestoreHarness.state.focusInputEvents = [{ isTrusted: true, type: 'keydown', eventPhase: 1, key: 'a' }]
+  noRestoreHarness.focus({ restore: false, reconcile: true })
+  expect(noRestoreHarness.state.focused, 'restore:false: claimed app focus').toBe(true)
+  expect(noRestoreHarness.remembered.focusCalls, 'restore:false: did not restore').toEqual([])
+  expect(noRestoreHarness.state.lastFocusedElem, 'restore:false: cleared remembered element').toBeNull()
+
+  // Visible unrelated modal still blocks restore even on a key claim.
+  const modalHarness = createRouteFocusHarness({ ios: true, modalVisible: true, modalContains: false })
+  modalHarness.state.focusInputEvents = [{ isTrusted: true, type: 'keydown', eventPhase: 1, key: 'Shift' }]
+  modalHarness.focus()
+  expect(modalHarness.remembered.focusCalls, 'modal open: did not restore behind modal').toEqual([])
+  expect(modalHarness.state.lastFocusedElem, 'modal open: cleared remembered element').toBeNull()
+
+  // Desktop path stays unaffected (delegates to onFocus without touching lastFocusedElem).
+  const desktopHarness = createRouteFocusHarness({ ios: false, android: false })
+  desktopHarness.focus()
+  expect(desktopHarness.state.onFocusCalls, 'desktop: delegated to onFocus').toBe(1)
+  expect(desktopHarness.remembered.focusCalls, 'desktop: did not call mobile restore').toEqual([])
+  expect(desktopHarness.state.lastFocusedElem, 'desktop: left lastFocusedElem untouched').toBe(desktopHarness.remembered)
 })
