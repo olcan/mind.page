@@ -1,7 +1,10 @@
 <script lang="ts">
   const marked = globalThis['marked'] // imported (and set up) in client.ts
+  import { tick } from 'svelte'
   import { escapedUrlChar, escapedUrlEntity, numberWithCommas } from '../util.js'
   import { eventKey } from '../event_key'
+  import { computePageCoverPlacement } from '../modal_cover'
+  import { SCROLLER_MODE_ATTR } from '../scroller_trial'
   import type { FullAutoFill } from 'svelte/elements'
   export let onPastedImage = (url: string, file: File, size_handler = null) => {}
 
@@ -288,6 +291,264 @@
   }
 
   let modaldiv
+
+  function isPageScroller() {
+    return typeof document !== 'undefined' && document.documentElement?.getAttribute(SCROLLER_MODE_ATTR) === 'page'
+  }
+
+  function modalHasFocusedInput() {
+    const active = document.activeElement
+    if (!active || !modaldiv?.contains(active)) return false
+    const tag = active.tagName
+    return tag === 'INPUT' || tag === 'TEXTAREA' || (active as HTMLElement).isContentEditable === true
+  }
+
+  const LATE_CHECK_DELAYS_MS = [500, 1500]
+  const FOCUSED_SCROLL_SETTLE_MS = 150
+
+  // Svelte action on `.background`: in Page mode, positions the open cover as an element of the
+  // page at the visible glass, watches underlying page extent so shrinks re-clamp, blocks root
+  // scrolling from the backdrop, runs bounded late checks after open/geometry changes, and clears
+  // all inline styles on close. Implemented as an action so DOM writes never mutate reactive state.
+  function pageCover(node: HTMLDivElement, visible: boolean) {
+    let open = visible
+    let active = false
+    let openToken = 0
+    let placeTimer: ReturnType<typeof setTimeout> | null = null
+    let focusedScrollTimer: ReturnType<typeof setTimeout> | null = null
+    let pendingUnconditional = false
+    let pendingLateChecks = false
+    let lateTimers: ReturnType<typeof setTimeout>[] = []
+    let contentObserver: ResizeObserver | null = null
+    let lastPlacedHeight = 0
+    let lastSig = ''
+
+    const cancelFocusedScrollCheck = () => {
+      if (focusedScrollTimer !== null) {
+        clearTimeout(focusedScrollTimer)
+        focusedScrollTimer = null
+      }
+    }
+
+    const cancelLateChecks = () => {
+      for (const t of lateTimers) clearTimeout(t)
+      lateTimers = []
+    }
+
+    const isInModal = (target: EventTarget | null) =>
+      !!modaldiv && target instanceof Node && modaldiv.contains(target)
+
+    const onWheel = (e: WheelEvent) => {
+      if (!isInModal(e.target)) e.preventDefault()
+    }
+    const onTouchMove = (e: TouchEvent) => {
+      if (!e.touches || e.touches.length !== 1 || !isInModal(e.target)) e.preventDefault()
+    }
+
+    const sig = () => {
+      const root = document.documentElement
+      const vv = window.visualViewport
+      const r = node.getBoundingClientRect()
+      return [
+        vv?.pageTop ?? '',
+        vv?.offsetTop ?? '',
+        vv?.height ?? '',
+        Math.round(window.scrollY),
+        Math.round(window.innerHeight),
+        root.clientHeight,
+        root.scrollHeight,
+        Math.round(r.top),
+        Math.round(r.height),
+      ].join('|')
+    }
+
+    const place = (force = false) => {
+      if (!open || !isPageScroller() || !node.classList.contains('visible')) return
+      if (!force && lastSig !== '' && sig() === lastSig) return
+      node.style.top = '0px'
+      node.style.height = '0px'
+      const root = document.documentElement
+      const vv = window.visualViewport
+      const naturalScrollHeight = root.scrollHeight
+      let next = computePageCoverPlacement({
+        pageTop: vv?.pageTop,
+        scrollY: window.scrollY,
+        innerHeight: window.innerHeight,
+        naturalScrollHeight,
+      })
+      node.style.top = `${next.top}px`
+      node.style.height = `${next.height}px`
+      const r = node.getBoundingClientRect()
+      const adjusted = computePageCoverPlacement({
+        pageTop: next.top,
+        scrollY: next.top,
+        innerHeight: next.height,
+        naturalScrollHeight,
+        rectTop: r.top,
+      })
+      if (adjusted.top !== next.top) {
+        next = adjusted
+        node.style.top = `${next.top}px`
+      }
+      lastPlacedHeight = next.height
+      lastSig = sig()
+    }
+
+    // Bounded late checks after open and geometry changes (replacing perpetual 250 ms polling):
+    // each tick compares one signature sample and skips unchanged or already-clamped frames.
+    const armLateChecks = () => {
+      cancelLateChecks()
+      if (!open || !isPageScroller()) return
+      for (const delay of LATE_CHECK_DELAYS_MS) {
+        lateTimers.push(
+          setTimeout(() => {
+            if (!open || !isPageScroller()) return
+            place(false)
+          }, delay),
+        )
+      }
+    }
+
+    // One coalesced settled check when a window-only scroll is skipped while a dialog input has
+    // focus: avoids fighting keyboard panning mid-motion while still catching document scrolls
+    // that fire no visualViewport events once motion rests.
+    const scheduleFocusedScrollCheck = () => {
+      cancelFocusedScrollCheck()
+      focusedScrollTimer = setTimeout(() => {
+        focusedScrollTimer = null
+        if (!open || !isPageScroller() || placeTimer !== null) return
+        place(false)
+      }, FOCUSED_SCROLL_SETTLE_MS)
+    }
+
+    // Coalesce all viewport/scroll updates into one macrotask so scroll listeners perform zero
+    // layout reads inside a WebKit scroll dispatch and burst resize/scroll events place once.
+    const schedulePlace = (opts?: { fromWindowScroll?: boolean; lateChecks?: boolean }) => {
+      if (!opts?.fromWindowScroll) pendingUnconditional = true
+      if (opts?.lateChecks) pendingLateChecks = true
+      if (placeTimer !== null) return
+      placeTimer = setTimeout(() => {
+        placeTimer = null
+        const unconditional = pendingUnconditional
+        const lateChecks = pendingLateChecks
+        pendingUnconditional = false
+        pendingLateChecks = false
+        if (!open || !isPageScroller()) return
+        if (!unconditional && modalHasFocusedInput()) {
+          scheduleFocusedScrollCheck()
+          return
+        }
+        cancelFocusedScrollCheck()
+        place(false)
+        if (lateChecks) armLateChecks()
+      }, 0)
+    }
+
+    const onViewportChange = () => schedulePlace({ lateChecks: true })
+    const onWindowScroll = () => schedulePlace({ fromWindowScroll: true })
+    const onVisualScroll = () => schedulePlace()
+
+    // Watch the underlying page flow independently of the absolute cover: when trailing page
+    // content shrinks while the cover sits at the page end, root.scrollHeight stays pinned by
+    // the cover itself until we collapse and re-clamp to the new natural extent.
+    const observeContent = () => {
+      contentObserver?.disconnect()
+      contentObserver = null
+      if (typeof ResizeObserver !== 'function') return
+      const targets: Element[] = []
+      const itemsEl = document.querySelector('.items')
+      if (itemsEl) targets.push(itemsEl)
+      if (document.body && !targets.includes(document.body)) targets.push(document.body)
+      if (!targets.length) return
+      const heights = new Map<Element, number>()
+      for (const el of targets) heights.set(el, el.getBoundingClientRect().height)
+      contentObserver = new ResizeObserver(entries => {
+        if (!open || !isPageScroller()) return
+        let shrunk = false
+        let grew = false
+        for (const entry of entries) {
+          const h = entry.target.getBoundingClientRect().height
+          const prev = heights.get(entry.target)
+          if (prev !== undefined) {
+            if (h < prev - 0.5) shrunk = true
+            else if (h > prev + 0.5) grew = true
+          }
+          heights.set(entry.target, h)
+        }
+        if (shrunk || (grew && lastPlacedHeight < window.innerHeight - 1)) {
+          place(true)
+          armLateChecks()
+        }
+      })
+      for (const el of targets) contentObserver.observe(el)
+    }
+
+    const start = () => {
+      if (!isPageScroller()) return
+      const token = ++openToken
+      if (!active) {
+        active = true
+        const vv = window.visualViewport
+        window.addEventListener('resize', onViewportChange)
+        window.addEventListener('orientationchange', onViewportChange)
+        window.addEventListener('scroll', onWindowScroll, { passive: true })
+        vv?.addEventListener('resize', onViewportChange)
+        vv?.addEventListener('scroll', onVisualScroll)
+        node.addEventListener('wheel', onWheel, { passive: false })
+        node.addEventListener('touchmove', onTouchMove, { passive: false })
+      }
+      tick().then(() => {
+        if (token !== openToken || !open || !isPageScroller()) return
+        place(true)
+        observeContent()
+        armLateChecks()
+      })
+    }
+
+    const stop = () => {
+      openToken++
+      if (active) {
+        active = false
+        const vv = window.visualViewport
+        window.removeEventListener('resize', onViewportChange)
+        window.removeEventListener('orientationchange', onViewportChange)
+        window.removeEventListener('scroll', onWindowScroll)
+        vv?.removeEventListener('resize', onViewportChange)
+        vv?.removeEventListener('scroll', onVisualScroll)
+        node.removeEventListener('wheel', onWheel)
+        node.removeEventListener('touchmove', onTouchMove)
+      }
+      contentObserver?.disconnect()
+      contentObserver = null
+      if (placeTimer !== null) {
+        clearTimeout(placeTimer)
+        placeTimer = null
+      }
+      pendingUnconditional = false
+      pendingLateChecks = false
+      cancelFocusedScrollCheck()
+      cancelLateChecks()
+      lastPlacedHeight = 0
+      lastSig = ''
+      node.style.top = ''
+      node.style.height = ''
+    }
+
+    if (open) start()
+    return {
+      update(nextVisible: boolean) {
+        if (nextVisible === open) return
+        open = nextVisible
+        if (open) start()
+        else stop()
+      },
+      destroy() {
+        open = false
+        stop()
+      },
+    }
+  }
+
   // returns true iff elem is inside the modal dialog
   export function contains(elem: Node | null = null) {
     return Boolean(elem && modaldiv?.contains(elem))
@@ -455,7 +716,7 @@
   }
 </script>
 
-<div class="background" class:visible={_visible} on:click={onBackgroundClick}>
+<div class="background" class:visible={_visible} use:pageCover={_visible} on:click={onBackgroundClick}>
   <div class="modal" {style} bind:this={modaldiv} on:focusin|capture={onModalFocusIn}>
     {#if content}{@html replaceNakedURLs(marked.parse(content, { breaks: true }))}{/if}
     {#if input != null}
@@ -569,6 +830,28 @@
   /* trial option: hide only this closed dialog backdrop, leaving the editor's .backdrop alone */
   :global(html[data-scroller='page'][data-scroller-hide-backdrop='1']) .background:not(.visible) {
     display: none;
+  }
+  /* Page mode: keep the open cover in document flow (position:absolute at the visible glass) so a
+     displaced fixed frame on the foldable cannot uncover the bottom band or shift .modal; closed
+     .background stays fixed so it never extends scrollHeight */
+  :global(html[data-scroller='page']) .background.visible {
+    position: absolute;
+    min-height: 0;
+    overflow: hidden;
+    touch-action: none;
+    overscroll-behavior: none;
+  }
+  :global(html[data-scroller='page']) .background.visible .modal {
+    max-height: 100%;
+    overflow: auto;
+    touch-action: pan-x pan-y;
+    overscroll-behavior: contain;
+  }
+  :global(html[data-scroller='page']) .background.visible :global(.modal pre),
+  :global(html[data-scroller='page']) .background.visible :global(.modal .delete-list),
+  :global(html[data-scroller='page']) .background.visible :global(.modal .shortcuts-menu),
+  :global(html[data-scroller='page']) .background.visible :global(.modal .unsaved-items) {
+    overscroll-behavior: contain;
   }
   .modal {
     box-sizing: border-box;
