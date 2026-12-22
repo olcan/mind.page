@@ -254,7 +254,7 @@ test('controller: group transitions, client isolation, failed registration, unkn
 // production helper call, and the installer's awaited reload question.
 test('index.svelte wiring: teardown hooks (including fatal disarm), recovery sites, deleteItem, and installer await', () => {
   const wiring: Array<[string, RegExp]> = [
-    ['resetUser clears first', /\n  function resetUser\(\) \{\n    clearDeleteHolds\(\)/],
+    ['resetUser clears first', /\n  function resetUser\([^)]*\) \{\n    clearDeleteHolds\(\)/],
     ['clearFirestoreCache clears first', /\n  async function clearFirestoreCache\(timeout = 5000\) \{\n    clearDeleteHolds\(\)/],
     ['onAccountLeft clears first', /onAccountLeft: \(\) => \{\n              clearDeleteHolds\(\)/],
     ['onQueueFailure fatal-clears before early return', /\n  function onQueueFailure\(\) \{\n    clearDeleteHolds\(true\)\n    if \(queueFailureSeen\) return/],

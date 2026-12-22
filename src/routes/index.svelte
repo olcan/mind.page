@@ -25,9 +25,12 @@
     signInWithPopup,
     signInWithRedirect,
     getRedirectResult,
-    setPersistence,
-    browserLocalPersistence,
   } = firebase?.auth ?? {}
+  const signInConfig: SignInConfig =
+    isClient && firebase?.signInConfig ? firebase.signInConfig : { authDomain: '', trial: null }
+  const signInTrialLabel = signInConfig.trial
+    ? `Sign-in trial: ${signInConfig.trial === 'redirect' ? 'redirect' : 'own-host popup'}${isClient && signInConfig.authDomain === location.hostname ? ` (${signInConfig.authDomain})` : ''}`
+    : ''
   const {
     getFirestore,
     collection,
@@ -2673,7 +2676,12 @@
   let consolediv
   let headerScrolled = false
   let loadingVisible = true
+  let signInRecovery = false
   $: loadingVisible = !user || !initialized || !headerScrolled || renderingVisibleItems || signingIn || signingOut || reloading
+  $: showSignInWaitingBar = loadingVisible && (signingIn || signInRecovery) && !signingOut
+  $: showSignInBar =
+    showSignInWaitingBar ||
+    (isClient && !loadingVisible && !!signInTrialLabel && !signedin && !fixed && !isSharedOrigin(location.hostname))
   $: if (isClient && scrollerPendingRaw && !loadingVisible && modal && signedin && !anonymous && !admin && !fixed && user?.uid === PUBLISHER_UID && !clearingFirestoreCache && !firestore_shutdown_prompted) {
     const pending = scrollerPendingRaw
     scrollerPendingRaw = null
@@ -5517,11 +5525,11 @@
   }
   const isPageHideActionKey = (e: KeyboardEvent) =>
     (e.key == 'Enter' || e.key == ' ') && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey
-  function onPageHideButtonKeyDown(e: KeyboardEvent) {
+  function onOverlayButtonKeyDown(e: KeyboardEvent, action: () => void) {
     if (!isPageHideActionKey(e) || modal?.visible()) return
     e.preventDefault()
     e.stopPropagation()
-    if (!e.repeat) openRecoveryPrompt()
+    if (!e.repeat) action()
   }
   function onPageHideButtonKeyUp(e: KeyboardEvent) {
     if (!isPageHideActionKey(e)) return
@@ -5871,13 +5879,13 @@
     onError: e => console.error('last change error:', e),
   })
 
-  function resetUser() {
+  function resetUser(clearCachedUser = true) {
     clearDeleteHolds()
     lastChangeController.reset()
     user = null
     // NOTE: we do not modify secret since resetUser() is used for initialization in onAuthStateChanged
-    localStorage.removeItem('mindpage_user')
-    window.sessionStorage.removeItem('mindpage_signin_pending')
+    if (clearCachedUser) localStorage.removeItem('mindpage_user')
+    try { window.sessionStorage.removeItem(SIGNIN_PENDING_KEY) } catch {}
     clearSessionMarker()
   }
 
@@ -7673,6 +7681,24 @@
         else localStorage.removeItem(PROXY_SECRET_STORAGE_KEY)
         return alert(value ? 'proxy secret stored for this browser profile' : 'proxy secret cleared')
       }
+      if (/^\/_signin_trial(\s|$)/.test(text.trim())) {
+        if (fixed || isSharedOrigin(location.hostname)) return alert('/_signin_trial is not available on shared pages.')
+        if (signedin) return alert('/_signin_trial is only available while signed out.')
+        const arg = text.trim().slice('/_signin_trial'.length).trim()
+        if (arg !== 'redirect' && arg !== 'own-popup' && arg !== 'off') {
+          return alert(`/_signin_trial: ${signInTrialLabel || `default popup (${signInConfig.authDomain})`}. Usage: /_signin_trial redirect | own-popup | off`)
+        }
+        if (reloading || signingIn || signingOut || pageRecovering() || clearingFirestoreCache || firestore_shutdown_prompted || hasPendingUnloadWork()) {
+          return alert('/_signin_trial: wait until sign-in, reload, recovery, edits, deletes, or pushes finish.')
+        }
+        const mode: SignInParamValue | null = arg === 'off' ? null : arg
+        const nextUrl = buildSignInTrialUrl(location.href, mode)
+        if (mode && resolveSignInConfig(new URL(nextUrl), signInConfig.authDomain, isEmulatorLocation(location.hostname, location.port)).trial !== mode) {
+          return alert('/_signin_trial: redirect and own-popup trials are only enabled on mind.page, olcan.com, and mindbox.io.')
+        }
+        replaceOrReloadSignInUrl(nextUrl)
+        return
+      }
       switch (text.trim()) {
         case '/_clear_cache': {
           // clears local firestore cache (see client.ts) and reloads; clearing also shuts down firestore in
@@ -7731,8 +7757,7 @@
           }
           // Reuse reloadOnRequest's clean-branch predicate plus owed hidden-store saves: refuse rather than
           // offering a cancelable discard prompt or dropping a queued/in-flight store save.
-          const lost = item => unsaved(item) || hasLocalIntent(item)
-          if (items.some(lost) || deleteHolds.hasAny() || reloadHolds.size > 0 || hiddenPersistence.owesAny()) {
+          if (hasPendingUnloadWork()) {
             return alert('/_scroller: save edits and wait for pending saves, deletes, or pushes before switching scroller.')
           }
           const bodyOverride = hasScrollerBodyOverride(location.search)
@@ -11297,6 +11322,7 @@
   import { stepKeptTimes } from '../kept_times'
   import { isEmulatorLocation } from '../e2e_lanes.js'
   import { parseFetchTarget, resolveFetchMethod, shouldPassThroughFetchError } from '../fetch_policy'
+  import { buildSignInTrialUrl, resolveSignInConfig, resolveStartupAuthState, safeAuthErrorCode, type SignInConfig, type SignInParamValue } from '../signin_trial'
   import { createDeleteHoldController, holdOwnerDelete } from '../delete_hold'
   import { freeChildSuffix, freeName, labeledText, nameLabel, nameRefusal } from '../item_name'
   import {
@@ -11389,7 +11415,7 @@
     type WakeHistoryEntry, type WakeUnsent,
   } from '../page_lifecycle'
   import {
-    BODY_SCROLLER_STATE, PUBLISHER_UID, clampTopBand, createBodyRestarter, getScrollerPendingRaw,
+    BODY_SCROLLER_STATE, PUBLISHER_UID, SIGNIN_PENDING_KEY, clampTopBand, createBodyRestarter, getScrollerPendingRaw,
     getScrollerTrialState, hasScrollerBodyOverride, hasScrollerPref, hasScrollerUrlVeto, markScrollerPrefReady,
     measureTopBandDiff, normalizeScopePath, removeScrollerInviteIfMatch, removeScrollerPref,
     shouldRestartBodyForConfirmedUser, staleScrollerItems, writeScrollerInvite,
@@ -12701,89 +12727,88 @@
     setTimeout(task) // initial dispatch
   }
 
+  const hasPendingUnloadWork = () =>
+    items.some(item => unsaved(item) || hasLocalIntent(item)) || deleteHolds.hasAny() || reloadHolds.size > 0 || hiddenPersistence.owesAny()
+  const replaceOrReloadSignInUrl = (nextUrl: string, onFail?: () => void) => (nextUrl === location.href ? reloadPage(onFail) : location.replace(nextUrl))
+
+  function navigateSignInUrl(mode: SignInParamValue | null) {
+    if (hasPendingUnloadWork()) {
+      _modal_alert('Save edits and wait for pending saves, deletes, or pushes before switching sign-in mode.')
+      return false
+    }
+    // Release the auth transition guard and clear stored markers, keeping signInRecovery active while user is absent.
+    signingIn = false
+    if (!user) signInRecovery = true
+    try { window.sessionStorage.removeItem(SIGNIN_PENDING_KEY) } catch {}
+    clearSessionMarker()
+    replaceOrReloadSignInUrl(buildSignInTrialUrl(location.href, mode), () => { signInRecovery = true })
+    return true
+  }
+  const backToPopupSignIn = () => navigateSignInUrl('popup')
+  const cancelSignInToDemo = () => navigateSignInUrl(null)
+
+  function showSignInFailureModal(
+    code: string | null,
+    { offerPopupEscape, popupBlocked = false, reloadOnRetry = false, background }: { offerPopupEscape: boolean; popupBlocked?: boolean; reloadOnRetry?: boolean; background?: string }
+  ) {
+    const base = popupBlocked
+      ? 'MindPage could not open a popup required to sign you in to your Google account. Please change your browser settings to allow popups and try again.'
+      : offerPopupEscape
+        ? 'Google sign-in didn’t finish. You can try again or use popup sign-in.'
+        : 'MindPage could not sign you in to your Google account.'
+    _modal(!popupBlocked && code ? `${base} (${code})` : base, {
+      confirm: reloadOnRetry ? 'Reload' : 'Try Again',
+      ...(offerPopupEscape ? { extra: 'Back to popup sign-in', onExtra: () => backToPopupSignIn() } : {}),
+      cancel: 'Cancel',
+      ...(background ? { background } : {}),
+      onConfirm: () => (reloadOnRetry ? reloadPage(() => { signInRecovery = true }) : signIn()),
+      onCancel: () => cancelSignInToDemo(),
+    })
+  }
+
   let signingIn = false
-  function signIn() {
-    // signing in from someone else's shared page happens in a NEW TAB on the account domain, for
-    // two reasons: this origin may be the isolated one (see SHARED_HOST), which cannot
-    // authenticate anyone because it is not an authorized auth domain — a relative '/' would
-    // just land on its own root and fail — and the visitor asked to sign in, not to lose the
-    // page they were reading. the click is a user gesture, so the tab is not popup-blocked
+  async function signIn() {
+    // signing in from someone else's shared page happens in a NEW TAB on the account domain (see SHARED_HOST)
     if (fixed && sharer && sharer != user?.uid) {
       window.open(`https://${ACCOUNT_HOST}/`, '_blank', 'noopener,noreferrer')
       return
     }
-    // if user appears to be signed in, sign out instead
     if (getAuth(firebase).currentUser) {
-      console.warn('attempted to sign in while already signed in, signing out ...')
-      if (!signedin) _modal('inconsistent signin state! signing out ...').then(signOut)
-      else signOut()
+      console.warn('attempted to sign in while already signed in; ignoring')
       return
     }
-    signingIn = true
-
-    // blur active element as caret can show through loading div
-    // (can require dispatch on chrome if triggered from active element)
-    setTimeout(() => (document.activeElement as HTMLElement).blur())
-
-    // starting a NEW sign-in clears the relay if the origin-shared account record still names a
-    // previous account, and wipes key state (review 85 §2.5)
+    if (hasPendingUnloadWork()) {
+      _modal_alert('Save edits and wait for pending saves, deletes, or pushes before signing in.')
+      return
+    }
+    signingIn = signInRecovery = true
+    setTimeout(() => (document.activeElement as HTMLElement)?.blur?.())
     if (reconcileNotificationRelayAccount(localStorage, null)) void clearRelay(() => notificationRelayAccountIs(localStorage, null))
     resetUser()
     clearAllKeyState('sign-in start')
-    window.sessionStorage.setItem('mindpage_signin_pending', '1') // prevents anonymous user on reload
-    // same attributes as the marker (see setSessionMarker), so the clears above remove it
-    document.cookie = '__session=signin_pending;max-age=600;path=/;samesite=lax'
-    // a failed (or user-cancelled) sign-in must clear the in-progress state and the pending
-    // markers set above: leaving them meant the loading overlay stayed up and every later auth
-    // callback was ignored (signingIn gates onAuthStateChanged), wedging the page until reload
-    const failedSignIn = () => {
+    const useRedirect = signInConfig.trial === 'redirect'
+    try {
+      window.sessionStorage.setItem(SIGNIN_PENDING_KEY, useRedirect ? 'redirect' : '1') // prevents anonymous user on reload
+      document.cookie = '__session=signin_pending;max-age=600;path=/;samesite=lax'
+      const provider = new GoogleAuthProvider()
+      const auth = getAuth(firebase)
+      auth.useDeviceLanguage()
+      if (useRedirect) return await signInWithRedirect(auth, provider)
+      await signInWithPopup(auth, provider)
+      reloadPage(() => { signingIn = false; signInRecovery = true })
+    } catch (e) {
+      const code = safeAuthErrorCode(e)
+      console.error('sign-in failed:', code ?? 'unknown')
       signingIn = false
-      window.sessionStorage.removeItem('mindpage_signin_pending')
+      try { window.sessionStorage.removeItem(SIGNIN_PENDING_KEY) } catch {}
       clearSessionMarker()
-    }
-    let provider = new GoogleAuthProvider()
-    getAuth(firebase).useDeviceLanguage()
-    setPersistence(getAuth(firebase), browserLocalPersistence).then(() => {
-      // NOTE: Both redirect and popup-based login methods work in most cases. Android can fail to login with redirects (perhaps getRedirectResult could work better although should be redundant given onAuthStateChanged) but works ok with popup. iOS looks better with redirect, and firebase docs (https://firebase.google.com/docs/auth/web/google-signin) say redirect is preferred on mobile. Indeed popup feels better on desktop, even though it also requires a reload for now (much easier and cleaner than changing all user/item state). So we currently use popup login except on iOS, where we use a redirect for cleaner same-tab flow.
-      // NOTE: switched to redirect on all platforms due to blocked popups on desktop
-      // NOTE 2: switched back to popup (on non-ios) as redirect stopped working on Ventura Safari
-      // NOTE 3: actually redirect also does not work on the iPad, so we are back to popup on all platforms
-      //         (but it is annoying especially on mobile where popups can be blocked outright)
-      // return signInWithRedirect(getAuth(firebase), provider).catch(console.error)
-      // if (!android()) return signInWithRedirect(getAuth(firebase), provider).catch(console.error)
-      // if (ios) return signInWithRedirect(getAuth(firebase), provider).catch(console.error)
-      signInWithPopup(getAuth(firebase), provider)
-        .then(() => reloadPage())
-        .catch(e => {
-          console.error(e)
-          failedSignIn()
-          _modal(
-            e.code == 'auth/popup-blocked'
-              ? `MindPage could not open a popup required to sign you in to your Google account. Please change your browser settings to allow popups and try again.`
-              : `MindPage could not sign you in to your Google account.`,
-            {
-              confirm: 'Try Again',
-              // resetUser() already cleared the user, so the loading overlay stays up until a
-              // reload restores the anonymous page: cancelling must offer that escape
-              cancel: 'Cancel',
-              background: 'cancel',
-              onConfirm: signIn,
-              onCancel: () => reloadPage(),
-            }
-          )
-        })
-    }).catch(e => {
-      // setPersistence itself failed (no popup was ever opened): same cleanup and escape
-      console.error(e)
-      failedSignIn()
-      _modal(`MindPage could not sign you in to your Google account.`, {
-        confirm: 'Try Again',
-        cancel: 'Cancel',
+      showSignInFailureModal(code, {
+        offerPopupEscape: !!signInConfig.trial,
+        popupBlocked: !useRedirect && code === 'auth/popup-blocked',
+        reloadOnRetry: code === 'auth/unauthorized-domain' || code === 'auth/network-request-failed',
         background: 'cancel',
-        onConfirm: signIn,
-        onCancel: () => reloadPage(),
       })
-    })
+    }
   }
 
 
@@ -12835,18 +12860,25 @@
             sharer_short_name = sharer_name?.match(/\S+/)?.pop() // undefined if no name (no subtitle)
           })
 
-      // pre-fetch user from localStorage instead of waiting for onAuthStateChanged
-      // (seems to be much faster to render user.photoURL, but watch out for possible 403 on user.photoURL)
-      if (!user && localStorage.getItem('mindpage_user')) {
-        user = JSON.parse(localStorage.getItem('mindpage_user'))
+      // capture and consume the tab's pending sign-in marker independently of localStorage cache
+      let pendingMarker: string | null = null
+      try {
+        pendingMarker = window.sessionStorage.getItem(SIGNIN_PENDING_KEY)
+        if (pendingMarker !== null) window.sessionStorage.removeItem(SIGNIN_PENDING_KEY)
+      } catch {}
+      let startupCachedRaw: string | null = null
+      try { startupCachedRaw = localStorage.getItem('mindpage_user') } catch {}
+      const startupAuth = resolveStartupAuthState(startupCachedRaw, pendingMarker)
+      signInRecovery = startupAuth.pendingSignIn
+      if (startupAuth.pendingSignIn) {
+        init_log('resuming signin ...')
+        user = secret = null // user is to be determined at onAuthStateChanged
+      } else if (!user && startupAuth.cachedUser) {
+        user = startupAuth.cachedUser
         // the cached identity is UNCONFIRMED until firebase auth answers: key material restored
         // against it must be re-checked then (see the auth-confirm mismatch clearing below)
         secret = localStorage.getItem('mindpage_secret') // may be null if user was acting as anonymous
         init_log(`restored user ${user.email}`)
-      } else if (window.sessionStorage.getItem('mindpage_signin_pending')) {
-        init_log('resuming signin ...')
-        window.sessionStorage.removeItem('mindpage_signin_pending') // no longer considered pending
-        user = secret = null // user is to be determined at onAuthStateChanged
       } else {
         useAnonymousAccount()
       }
@@ -12857,16 +12889,20 @@
 
       console.debug(`[${window['_client_start_time']}ms] loaded client`)
 
-      // note this is experimental, to try to debug redirect auth failure in recent iOS and MacOS
-      // getRedirectResult(getAuth(firebase))
-      //   .then(result => {
-      //     console.debug('getRedirectResult', result)
-      //   })
-      //   .catch(console.error)
-
       // start listening for auth changes & initialize firebase on first callback
       // NOTE: we expect a callback in all cases (e.g. even when user is signed out or anonymous)
       //       we use any additional callbacks to trigger an automatic reload ...
+      let welcome = null
+      let welcomePending = false
+      const showAnonymousWelcome = () =>
+        modal.show({
+          content:
+            '**Welcome to MindPage!** This is an _anonymous demo account_. Your edits will be discarded when you close or reload this page, and are _never sent or stored anywhere_.' +
+            (signInTrialLabel ? `\n\n_${signInTrialLabel}._` : ''),
+          confirm: 'Stay Anonymous',
+          ...(signInTrialLabel ? { extra: 'Sign In', onExtra: () => signIn() } : { cancel: 'Sign In', onCancel: () => signIn() }),
+          background: 'confirm',
+        })
       let authStateReceived = false
       let reloadAfterExternalAuth: ReturnType<typeof createExternalAuthReloader> | null = null
       onAuthStateChanged(
@@ -12881,7 +12917,7 @@
             signingOut,
             authStateReceived,
             hasUser: !!authUser,
-            anonymous,
+            anonymous: startupAuth.expectsAnonymous,
           })
           if (action == 'ignore_transition') return // a sign-in/out flow in this tab ends in a reload
           if (action == 'reload') {
@@ -12967,23 +13003,34 @@
             else run()
           }
           if (action == 'signin_failed') {
-            // a cached user followed by confirmed auth-null lands here: whatever principal the
-            // cache promised is NOT signed in, so its key material must not remain (review 85 §2.5)
+            // Clear key material, stale cached user (if unchanged since startup), tab marker and
+            // SSR cookie BEFORE awaiting diagnostics; keep signInRecovery active while user is null.
+            admin = signedin = anonymous = false
+            readonly = signInRecovery = true
             clearAllKeyState('sign-in failed')
-            _modal(`MindPage could not sign you in to your Google account.`, {
-              confirm: 'Try Again',
-              cancel: 'Cancel',
-              onConfirm: signIn,
-              onCancel: () => reloadPage(),
-            })
-            return // cancel init (no need to indicate visually since reload is required)
+            let currentCachedRaw: string | null = null
+            try { currentCachedRaw = localStorage.getItem('mindpage_user') } catch {}
+            resetUser(startupAuth.cachedUser !== null && currentCachedRaw === startupCachedRaw)
+            const showFailed = (code: string | null) =>
+              showSignInFailureModal(code, { offerPopupEscape: startupAuth.pendingRedirect || !!signInConfig.trial })
+            if (startupAuth.pendingRedirect) {
+              void getRedirectResult(getAuth(firebase)).then(
+                () => showFailed(null),
+                e => {
+                  const code = safeAuthErrorCode(e)
+                  console.error('sign-in return failed:', code ?? 'unknown')
+                  showFailed(code)
+                }
+              )
+            } else showFailed(null)
+            return
           }
           if (action == 'apply_user') {
             // PRINCIPAL-MISMATCH CLEARING (design guarantee 2): a cached uid A followed by a
             // confirmed firebase uid B must not retain A's key material — resetUser deliberately
             // preserves the in-memory secret, so the check lives here, at the ONE place the
             // confirmed principal replaces the cached one
-            const cachedUid = user?.uid
+            const cachedUid = (typeof startupAuth.cachedUser?.uid === 'string' && startupAuth.cachedUser.uid) || user?.uid
             if (cachedUid && authUser?.uid && cachedUid != authUser.uid) {
               console.warn('cached identity does not match the signed-in account: clearing key material')
               clearAllKeyState('principal mismatch')
@@ -13075,6 +13122,11 @@
 
           // note we initialize firebase even in anonymous mode, because (1) we can fallback to initial snapshot if items are not preloaded, and (2) we allow one-way sync of anonymous items from admin account
           if (shouldRestartBodyForConfirmedUser(pageScrollMode, confirmedUid)) return void restartInBody()
+          if (action == 'anonymous' && readonly && !fixed && !location.hash) {
+            if (modal) welcome = showAnonymousWelcome()
+            else welcomePending = true
+          }
+          signInRecovery = false
           initFirebaseRealtime()
         },
         e => {
@@ -14174,18 +14226,10 @@
         //   console.debug("service workers not available");
         // }
 
-        // display signin modal on readonly non-fixed accounts, unless the url was for a specific item
-        let welcome = null
-        if (readonly && !fixed && !location.hash) {
-          welcome = modal.show({
-            content:
-              '**Welcome to MindPage!** This is an _anonymous demo account_. Your edits will be discarded when you close or reload this page, and are _never sent or stored anywhere_.',
-            // content: `Welcome ${window["_user"].name}! Your personal account requires activation. Please email support@mind.page from ${user.email} and include account identifier \`${user.uid}\` in the email.`,
-            confirm: 'Stay Anonymous',
-            cancel: 'Sign In',
-            onCancel: signIn,
-            background: 'confirm',
-          })
+        // display anonymous welcome if Auth already answered anonymous before mount finished
+        if (welcomePending) {
+          welcomePending = false
+          welcome = showAnonymousWelcome()
         }
         // display welcome modal for viewing shared (fixed) items
         // note this is done pre-init so e.g. number of items is unknown at this point
@@ -14203,7 +14247,8 @@
         }
 
         // once initialization is done, welcome dialog is dismissed, dom is fully updated ...
-        Promise.all([initialization, welcome])
+        initialization
+          .then(() => welcome)
           .then(update_dom)
           .then(async () => {
             // on localhost, start watching local repo paths for installed items
@@ -15938,8 +15983,11 @@
 
 <!-- the note of a stop (noteStop) -->
 <div class="stop-note" class:visible={!!stopNote} role="status">{stopNote}</div>
+{#if showSignInBar}
+  <div class="signin-bar" role="status">{#if signInTrialLabel}<span>{signInTrialLabel}</span>{/if}<button type="button" on:click|stopPropagation={backToPopupSignIn} on:keydown={e => onOverlayButtonKeyDown(e, backToPopupSignIn)} on:keyup={onPageHideButtonKeyUp}>Back to popup sign-in</button></div>
+{/if}
 {#if recoveryPrompt}
-  <div class="pagehide-note" role="alert" use:placePageHideNote><span>{recoveryPrompt.note ?? 'Saving may have stopped. Copy edits.'}</span><button type="button" on:click|stopPropagation={openRecoveryPrompt} on:keydown={onPageHideButtonKeyDown} on:keyup={onPageHideButtonKeyUp}>Review &amp; reload</button></div>
+  <div class="pagehide-note" role="alert" use:placePageHideNote><span>{recoveryPrompt.note ?? 'Saving may have stopped. Copy edits.'}</span><button type="button" on:click|stopPropagation={openRecoveryPrompt} on:keydown={e => onOverlayButtonKeyDown(e, openRecoveryPrompt)} on:keyup={onPageHideButtonKeyUp}>Review &amp; reload</button></div>
 {/if}
 
 <svelte:window
@@ -16365,6 +16413,8 @@
   }
   .pagehide-note { position: fixed; z-index: 90; bottom: 96px; left: 50%; transform: translateX(-50%); width: max-content; box-sizing: border-box; display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px); padding: 6px 10px; border-radius: 6px; background: #422; color: #fdd; border: 1px solid #a55; font-size: 13px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5); pointer-events: none; }
   .pagehide-note button { pointer-events: auto; flex-shrink: 0; min-height: 36px; min-width: 44px; padding: 6px 12px; border-radius: 4px; border: 1px solid #d88; background: #fff; color: #222; font-size: 13px; font-weight: 600; cursor: pointer; }
+  .signin-bar { position: fixed; z-index: 95; bottom: 24px; left: 50%; transform: translateX(-50%); width: max-content; box-sizing: border-box; display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px); padding: 6px 10px; border-radius: 6px; background: #1e2a3a; color: #dce8ff; border: 1px solid #48f; font-size: 13px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5); }
+  .signin-bar button { flex-shrink: 0; min-height: 36px; min-width: 44px; padding: 6px 12px; border-radius: 4px; border: 1px solid #68a; background: #263448; color: #eef; font-size: 13px; font-weight: 600; cursor: pointer; }
   /* the top edge on iOS (the owner's iPhone, iOS 27.2.1, the app run from the Home Screen, 2026-11-17):
      the system blurs the top of the page there, the tops of the header's buttons and picture with it.
      this strip is the app's answer: fixed along the top edge, at the page's own layer (no z-index) and

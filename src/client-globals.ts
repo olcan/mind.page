@@ -9,6 +9,7 @@ window['_'] = _
 // import/expose firebase on window
 import { firebaseConfig } from '../firebase-config.js' // ~0
 import { isSharedOrigin } from './host.js'
+import { resolveSignInConfig } from './signin_trial'
 import { initializeApp, onLog } from 'firebase/app' // ~10K
 import {
   EMULATOR_CACHE_SIZE_KEY,
@@ -22,9 +23,13 @@ import {
 // concurrent lanes keep their Firestore state apart (auth is one shared namespace of immutable
 // identity fixtures); never in production (no lane port there)
 const USING_EMULATORS = isEmulatorLocation(location.hostname, location.port)
-const firebase = initializeApp(
-  USING_EMULATORS ? { ...firebaseConfig, projectId: laneProject(location.port, firebaseConfig.projectId) } : firebaseConfig
-)
+const signInConfig = resolveSignInConfig(new URL(location.href), firebaseConfig.authDomain, USING_EMULATORS)
+const firebase = initializeApp({
+  ...firebaseConfig,
+  authDomain: signInConfig.authDomain,
+  ...(USING_EMULATORS ? { projectId: laneProject(location.port, firebaseConfig.projectId) } : {}),
+})
+firebase['signInConfig'] = signInConfig // resolved once before initializeApp; reused on Sign In tap
 firebase['onLog'] = onLog // for use in index.svelte
 window['firebase'] = firebase
 
