@@ -540,10 +540,9 @@ test('Page mode toolbar lift: placed bounds match fixed baseline, trusted tap, h
     await firstRow.evaluate(el => (el as HTMLElement).click())
     await expect(page.locator('.key-buttons-guests > button[data-guest="down"]')).toBeVisible({ timeout: 20_000 })
 
-    // Clicking firstRow opens #pl_todo_1 (no editor) when reloaded at '/', or enters edit mode when
-    // reloaded at '/#pl_todo_1'. Wait for any deferred _update_dom() editor mount, then press Escape
-    // ONLY while an item editor is actually open (Escape with no open editor clears the MindBox and
-    // resets hideIndex, refolding #pl_tall).
+    // Clicking firstRow selects #pl_todo_1 (todoer row clicks never open an editor). Wait for
+    // _update_dom() settlement, then press Escape ONLY if an item editor is open (Escape with no
+    // open editor clears the MindBox and resets hideIndex, refolding #pl_tall) and blur textareas.
     await page.evaluate(() => (window as any)._update_dom?.())
     await settled(page)
     await expect
