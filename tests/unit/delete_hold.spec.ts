@@ -259,9 +259,13 @@ test('index.svelte wiring: teardown hooks (including fatal disarm), recovery sit
     ['onAccountLeft clears first', /onAccountLeft: \(\) => \{\n              clearDeleteHolds\(\)/],
     ['onQueueFailure fatal-clears before early return', /\n  function onQueueFailure\(\) \{\n    clearDeleteHolds\(true\)\n    if \(queueFailureSeen\) return/],
     ['onFirestoreShutdown fatal-clears before early return', /\n  function onFirestoreShutdown\(\) \{\n    clearDeleteHolds\(true\)\n    if \(clearingFirestoreCache \|\| firestore_shutdown_prompted\) return/],
+    ['unsaved folds changedAttrs and itemWritePending (without history-only tail)', /function unsaved\(item\) \{\n    return \(\n      item\.text != item\.savedText \|\|[\s\S]{0,160}editorUnsaved\(item\) \|\|\n      changedAttrs\(item\) \|\|\n      itemWritePending\(item\)\n    \)/],
     ['shared recovery predicate used by pageReturn and resumeAction', /const hasUnsavedOrPendingDeletes = \(\) => items\.some\(unsaved\) \|\| deleteHolds\.hasAny\(\)[\s\S]*?hasUnsaved: hasUnsavedOrPendingDeletes,[\s\S]*?resumeAction\(\{ outcome, unsaved: hasUnsavedOrPendingDeletes\(\) \}\)/],
     ['deleteItem acquires hold via holdOwnerDelete keyed by item.id', /holdOwnerDelete\(\s*deleteHolds,\s*db,\s*item\.id,\s*deleteName,\s*\(\) => deleteDoc\(doc\(db, 'items', savedId\)\)/],
-    ['installer awaits reloadOnRequest when delete held', /if \(reload\) \{\n                        if \(deleteHolds\.hasAny\(\)\) await reloadOnRequest\(\)/],
+    ['/_reload routes through reloadOnRequest', /case '\/_reload': \{\n          void reloadOnRequest\(\)\n          return\n        \}/],
+    ['installer awaits reloadOnRequest directly', /if \(reload\) await reloadOnRequest\(\)/],
+    ['saveItem records ackedSaveSeq after onSaveDone', /const seq = \(item\.saveSeq = \(item\.saveSeq \?\? 0\) \+ 1\)[\s\S]{0,3000}await onSaveDone\(item\.id, written\)\n          item\.ackedSaveSeq = seq/],
+    ['onItemEditing compares staged attr against outstanding writes via attrNeedsSave', /if \(attrNeedsSave\(item\)\) saveItem\(item\.id\)/],
   ]
-  for (const [label, pattern] of wiring) expect(INDEX_SOURCE, label).toMatch(pattern)
+  for (const [label, pattern] of wiring) expect(pattern.test(INDEX_SOURCE), label).toBe(true)
 })

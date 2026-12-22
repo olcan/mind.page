@@ -102,3 +102,47 @@ export function unsavedNotice(entries: UnsavedEntry[]): string {
       : `When the page was about to go, ${entries.length == 1 ? 'one item' : `${entries.length} items`} had unsaved changes:`
   return `${head}\n\n${unsavedListHtml(entries)}`
 }
+
+// whether an item holds live sharing or editability changes that have not been acknowledged in
+// `savedAttr` yet (before `_update_attr_async`'s timer, during unconfirmed 250 ms polling, or after
+// mirroring while an editor stays open). `readonly` pages never persist; on a writable `fixed`
+// shared page only the displayed `editable` flag is forced true, so staged `attr.editable` is
+// compared unless an explicit `_update_attr_async.editable` setter task is pending.
+export function hasChangedAttrs(
+  item: {
+    editable?: boolean
+    shared?: unknown
+    attr?: { editable?: boolean; shared?: unknown } | null
+    savedAttr?: { editable?: boolean; shared?: unknown } | null
+    tasks?: Record<string, unknown>
+  },
+  opts: { readonly: boolean; fixed: boolean; equal: (a: unknown, b: unknown) => boolean }
+): boolean {
+  if (opts.readonly) return false
+  const editable = opts.fixed && !item.tasks?.['_update_attr_async.editable'] ? item.attr?.editable : item.editable
+  return (
+    (editable ?? true) !== (item.savedAttr?.editable ?? true) ||
+    !opts.equal(item.shared ?? null, item.savedAttr?.shared ?? null)
+  )
+}
+
+// whether local write intent still owes an item-document write (rather than only the trailing
+// `history` `addDoc` after `onSaveDone` acknowledged the latest `saveSeq`)
+export function hasPendingItemWrite(
+  item: { saveTask?: unknown; saveSeq?: number; ackedSaveSeq?: number | null },
+  localIntent: boolean
+): boolean {
+  return localIntent && !(item.saveTask && item.ackedSaveSeq != null && item.ackedSaveSeq === item.saveSeq)
+}
+
+// whether staged `attr` needs a save on editor cancel/close: differs from `savedAttr` OR from an
+// already-snapshotted in-flight write in `unackedWrites` (e.g. unsharing while an earlier share
+// write has not acknowledged yet, where `attr` matches the pre-share `savedAttr`)
+export function hasUnsavedAttr(
+  attr: unknown,
+  savedAttr: unknown,
+  unackedWrites: Array<{ attr?: unknown }> | null | undefined,
+  equal: (a: unknown, b: unknown) => boolean
+): boolean {
+  return !equal(attr, savedAttr) || !!unackedWrites?.some(w => !equal(attr, w.attr))
+}

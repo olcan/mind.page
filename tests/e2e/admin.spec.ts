@@ -2271,20 +2271,71 @@ test('failed /_update and /_install show a persistent dismissible failure modal,
     expect(authSeen, 'retry authenticated GitHub request with newly entered token').toContain(`token ${FRESH_FAKE_TOKEN}`)
     await waitWritesSettled(page, '#e2e_upd_fail')
 
-    // (5) root installer Reload during a pending delete awaits reloadOnRequest through its finally
-    await page.evaluate(() => window._create('#e2e_upd_spare settled spare for installer delete hold'))
+    // (5a) root installer Reload during a pending silent save (NO delete) awaits reloadOnRequest through its finally
+    await page.evaluate(() => window._create('#e2e_upd_spare settled spare for installer reload holds'))
     await waitWritesSettled(page, '#e2e_upd_spare')
     spareItemId = (await savedId(page, '#e2e_upd_spare'))!
     failCommits = null
     files['e2e_upd_fail.md'] = '#e2e_upd_fail #_welcome made-up item v4\n'
     sha = 'e2e-fail-4'
     const initBeforeReload = await page.evaluate(() => window._init_time)
+    const welcomeSaveUpdate = page.evaluate(() =>
+      Promise.resolve(window._create('/_update #e2e_upd_fail fail.test master olcan', { command: true })).then(() => null)
+    )
+    await expect(modal, 'welcome /_update v4 reaches Updated modal').toContainText('Updated #e2e_upd_fail')
+    await modal.locator('.button.confirm', { hasText: 'OK' }).click()
+    await expect(modal, 'welcome /_update v4 shows reload recommendation').toContainText('MindPage recommends reloading page')
+    await waitWritesSettled(page, '#e2e_upd_fail')
+    let holdingAdminWrites = false
+    let releaseAdminWritesFn: (() => void) | null = null
+    let adminWriteGate = Promise.resolve()
+    const releaseAdminWrites = () => {
+      holdingAdminWrites = false
+      releaseAdminWritesFn?.()
+      releaseAdminWritesFn = null
+    }
+    await page.route(/Firestore\/Write\/channel/, async route => {
+      if (holdingAdminWrites && route.request().method() === 'POST') {
+        const g = adminWriteGate
+        await g
+        await route.abort().catch(() => {})
+        return
+      }
+      await route.continue()
+    })
+    try {
+      adminWriteGate = new Promise<void>(r => (releaseAdminWritesFn = r))
+      holdingAdminWrites = true
+      const firedSaveReload = await page.evaluate(() => {
+        const spare = window._item('#e2e_upd_spare', true) as { touch?: (save?: boolean) => void } | null
+        const btn = [...document.querySelectorAll('.background.visible .modal .button.confirm')].find(el => el.textContent?.trim() === 'Reload')
+        if (!spare?.touch || !btn) return false
+        spare.touch(true)
+        btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }))
+        return true
+      })
+      expect(firedSaveReload, 'started silent touch(true) save without delete and dispatched Reload mousedown').toBe(true)
+      await expect(modal, 'installer awaits reloadOnRequest save question without any delete').toContainText('Reload and discard unsaved changes?', { timeout: 5_000 })
+      await expect(modal.locator('.unsaved-items')).toContainText('#e2e_upd_spare (being saved)')
+      await modal.locator('.button.cancel', { hasText: /^Cancel$/ }).click()
+      await welcomeSaveUpdate
+      await expect(modalBg, 'modal closes after save-question Cancel completes installer finally').toBeHidden({ timeout: 15_000 })
+      expect(await page.evaluate(() => window._init_time), 'Cancel after save question leaves page loaded').toBe(initBeforeReload)
+    } finally {
+      releaseAdminWrites()
+      await page.unroute(/Firestore\/Write\/channel/).catch(() => {})
+    }
+    await waitWritesSettled(page, '#e2e_upd_spare')
+
+    // (5b) root installer Reload during a pending delete still awaits reloadOnRequest through its finally
+    files['e2e_upd_fail.md'] = '#e2e_upd_fail #_welcome made-up item v5\n'
+    sha = 'e2e-fail-5'
     const welcomeUpdate = page.evaluate(() =>
       Promise.resolve(window._create('/_update #e2e_upd_fail fail.test master olcan', { command: true })).then(() => null)
     )
-    await expect(modal, 'welcome /_update reaches Updated modal').toContainText('Updated #e2e_upd_fail')
+    await expect(modal, 'welcome /_update v5 reaches Updated modal').toContainText('Updated #e2e_upd_fail')
     await modal.locator('.button.confirm', { hasText: 'OK' }).click()
-    await expect(modal, 'welcome /_update shows reload recommendation').toContainText('MindPage recommends reloading page')
+    await expect(modal, 'welcome /_update v5 shows reload recommendation').toContainText('MindPage recommends reloading page')
     await waitWritesSettled(page, '#e2e_upd_fail')
     const firedReload = await page.evaluate(() => {
       const spare = window._item('#e2e_upd_spare', true)

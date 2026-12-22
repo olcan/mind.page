@@ -1323,7 +1323,8 @@ test('an app-started reload shows the translucent loading overlay while waiting 
     expect(await page.evaluate(() => window._init_time), '/_reload loaded a new page').toBeGreaterThan(before)
     expect(await overlayClasses(), 'overlay clears after /_reload').toEqual({ visible: false, translucent: false })
 
-    // 3. with an unsaved edit: (a) /_reload skips the overlay when beforeunload can ask and is cancelled;
+    // 3. with an unsaved edit: (a) /_reload asks in the app's modal (through reloadOnRequest) with
+    // no native beforeunload dialog and no overlay, and Cancel keeps the page;
     // (b) window._reload() asks in the app's modal first with no overlay behind it, and shows the
     // overlay once Reload is confirmed
     before = await page.evaluate(() => window._init_time)
@@ -1332,22 +1333,25 @@ test('an app-started reload shows the translucent loading overlay while waiting 
       item.text += ' (unsaved)'
     })
     const seenDialogs: string[] = []
-    const dismissOnce = (dialog: { type: () => string; dismiss: () => Promise<void> }) => {
+    const onDialog = (dialog: { type: () => string; dismiss: () => Promise<void> }) => {
       seenDialogs.push(dialog.type())
       void dialog.dismiss()
     }
-    page.once('dialog', dismissOnce)
+    page.on('dialog', onDialog)
     await page.evaluate(() => void setTimeout(() => void window._create('/_reload', { command: true })))
-    await expect(modal.locator('.unsaved-items'), 'kept-page unsaved notice follows cancelled /_reload').toBeVisible({
+    await expect(modal, '/_reload asks in the app modal on unsaved edit').toContainText('Reload and discard unsaved changes?', {
       timeout: 10_000,
     })
-    expect([seenDialogs, await page.evaluate(() => window._init_time)], '/_reload prompted beforeunload and kept the page').toEqual([
-      ['beforeunload'],
+    await expect(modal.locator('.unsaved-items'), '/_reload modal lists the unsaved item').toBeVisible({ timeout: 5_000 })
+    expect(await overlayClasses(), 'no overlay behind /_reload modal on unsaved edit').toEqual({ visible: false, translucent: false })
+    await modal.locator('.button.cancel', { hasText: /^Cancel$/ }).click()
+    await expect(modal).toBeHidden()
+    page.off('dialog', onDialog)
+    expect([seenDialogs, await page.evaluate(() => window._init_time)], '/_reload kept the page via app Cancel with no native dialog').toEqual([
+      [],
       before,
     ])
-    expect(await overlayClasses(), 'no overlay after /_reload with unsaved edit').toEqual({ visible: false, translucent: false })
-    await modal.locator('.button.confirm', { hasText: /^OK$/ }).click()
-    await expect(modal).toBeHidden()
+    expect(await overlayClasses(), 'no overlay after cancelled /_reload').toEqual({ visible: false, translucent: false })
 
     const reloadPrompt = page.evaluate(() => (window as any)._reload() as Promise<boolean>)
     await expect(modal, 'window._reload() asks first on unsaved edit').toContainText('Reload and discard unsaved changes?')

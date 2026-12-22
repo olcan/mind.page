@@ -100,7 +100,7 @@
   import { scrollOffset } from '../scroll_offset'
   import { parseZoomValue, type ZoomValue } from '../zoom_value'
   import { parseWikiLinksConfig, wikiLinkHtml, wikiLinkRegExp } from '../wiki_links'
-  import { reloadQuestion, unsavedListHtml, unsavedName, unsavedNotice, type UnsavedEntry } from '../unsaved_list'
+  import { hasChangedAttrs, hasPendingItemWrite, hasUnsavedAttr, reloadQuestion, unsavedListHtml, unsavedName, unsavedNotice, type UnsavedEntry } from '../unsaved_list'
   import { createLastChangeController, findPreviousCopy, type LastChangeView } from '../last_change'
   import Editor from '../components/Editor.svelte'
   import Item from '../components/Item.svelte'
@@ -5305,11 +5305,17 @@
   const editorUnsaved = item =>
     item.editing && item.editorText != null && removeZWSP(item.editorText) != removeZWSP(item.text)
 
+  const changedAttrs = item => hasChangedAttrs(item, { readonly, fixed, equal: _.isEqual })
+  const itemWritePending = item => hasPendingItemWrite(item, hasLocalIntent(item))
+  const attrNeedsSave = item => hasUnsavedAttr(stripAttrToken(item.attr), item.savedAttr, item.unackedWrites, _.isEqual)
+
   function unsaved(item) {
     return (
       item.text != item.savedText ||
       // both sides stripped: a legacy item's stored text can carry a ZWSP (every save path strips them now)
-      editorUnsaved(item)
+      editorUnsaved(item) ||
+      changedAttrs(item) ||
+      itemWritePending(item)
     )
   }
 
@@ -7734,8 +7740,7 @@
           return
         }
         case '/_reload': {
-          if (deleteHolds.hasAny()) void reloadOnRequest()
-          else reloadPage()
+          void reloadOnRequest()
           return
         }
         case '/_scroller': {
@@ -8715,10 +8720,7 @@
                         cancel: 'Skip',
                         background: 'confirm',
                       })
-                      if (reload) {
-                        if (deleteHolds.hasAny()) await reloadOnRequest()
-                        else reloadPage()
-                      }
+                      if (reload) await reloadOnRequest()
                     }
                   }
 
@@ -9576,7 +9578,7 @@
     // src/reconcile.ts). item CREATION deliberately does NOT version: deferrals are keyed by
     // savedId, which does not exist until the create's write resolves, so no reconcile can observe
     // a create's intent at all
-    item.saveSeq = (item.saveSeq ?? 0) + 1
+    const seq = (item.saveSeq = (item.saveSeq ?? 0) + 1)
     const task = (item.saveTask = Promise.allSettled([item.saveTask])
       .then(async () => {
         // wait for persistent id as long as item is not deleted in mean time — and REJECT if
@@ -9594,6 +9596,7 @@
         }
         if (readonly) {
           await onSaveDone(item.id, itemToSave)
+          item.ackedSaveSeq = seq
           return
         }
 
@@ -9613,6 +9616,7 @@
           // the payload stays encrypted for its second enqueue, and the redundant decrypt (and
           // its session acquisition) disappears
           await onSaveDone(item.id, written)
+          item.ackedSaveSeq = seq
         } finally {
           const w = item.unackedWrites.indexOf(written)
           if (w >= 0) item.unackedWrites.splice(w, 1)
@@ -9983,7 +9987,7 @@
         // invalidate item elem in case saved/saving text was rendered/cached
         _item(item.id).invalidate_elem_cache({ force_render: true, render_delay: 0 })
         // note we still have to save attribute changes, see _update_attr_async
-        if (!_.isEqual(item.attr, item.savedAttr)) saveItem(item.id)
+        if (attrNeedsSave(item)) saveItem(item.id)
       }
       // confirm cancellation when there are unsaved changes and item is not already saving
       if (asks) {
@@ -10053,7 +10057,7 @@
       if (cancelled) {
         item.text = item.savingText ?? item.savedText
         item.editorText = item.text
-        if (!_.isEqual(item.attr, item.savedAttr)) saveItem(item.id)
+        if (attrNeedsSave(item)) saveItem(item.id)
       }
       if (!item.log) item.time = Date.now()
       // skip confirmation for editor shortcut on non-empty draft for consistency with global shortcut
@@ -10117,7 +10121,7 @@
       if (e?.altKey && e?.metaKey) item.time = item.savedTime
       if (
         !cancelled &&
-        (item.time != item.savedTime || item.text != item.savedText || !_.isEqual(item.attr, item.savedAttr))
+        (item.time != item.savedTime || item.text != item.savedText || attrNeedsSave(item))
       )
         saveItem(item.id)
 

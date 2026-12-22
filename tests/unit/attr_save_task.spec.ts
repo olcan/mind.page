@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import _ from 'lodash'
 import { attrSaveStep } from '../../src/welcome.js'
+import { hasChangedAttrs } from '../../src/unsaved_list.js'
 
 // the REAL held attribute task (index.svelte `_update_attr_async`, extracted by name) with small
 // fakes: a held turn must leave a null attribute map untouched — initializing it made an
@@ -13,13 +14,13 @@ const source = readFileSync(resolve(process.cwd(), 'src/routes/index.svelte'), '
 const body = source.match(/\n    _update_attr_async\(prop\) \{\n([\s\S]*?)\n    \}\n\n    get elem\(\)/)?.[1]
 if (!body) throw new Error('_update_attr_async not found in index.svelte')
 
-const witness = ({ confirmed, exists = true, stored = null }: { confirmed: boolean; exists?: boolean; stored?: any }) => {
+const witness = ({ confirmed, exists = true, stored = null, editing = false }: { confirmed: boolean; exists?: boolean; stored?: any; editing?: boolean }) => {
   const window = { _server_confirmed: confirmed }
-  const record = { id: 'x', attr: stored, savedAttr: _.cloneDeep(stored) } // as onEditorDone leaves a plain item
+  const record = { id: 'x', editable: false, shared: null, attr: stored, savedAttr: _.cloneDeep(stored) } // as onEditorDone leaves a plain item
   let saves = 0
   let changed = 0
   let turn: (() => any) | undefined
-  const self = { id: 'x', editable: false, editing: false, dispatch_task: (_name: string, fn: () => any) => void (turn = fn), save: () => void saves++ }
+  const self = { id: 'x', editable: false, editing, dispatch_task: (_name: string, fn: () => any) => void (turn = fn), save: () => void saves++ }
   const method = new Function(
     'attrSaveStep', '_', '_exists', 'item', 'itemAttrChanged', 'window',
     `return function (prop) {${body}}`
@@ -56,4 +57,18 @@ test('a deleted item cancels before any decision', () => {
   const w = witness({ confirmed: false, exists: false })
   expect(w.run()).toBeUndefined()
   expect(w.record.attr).toBeNull()
+})
+
+test('unconfirmed retry and editor-open mirrored turn both register as changedAttrs with no save task', () => {
+  const opts = { readonly: false, fixed: false, equal: _.isEqual }
+  const held = witness({ confirmed: false })
+  expect(held.run()).toBe(250)
+  expect([held.record.attr, held.saves()]).toEqual([null, 0])
+  expect(hasChangedAttrs(held.record, opts), 'unconfirmed toggle with no saveTask is dirty').toBe(true)
+
+  const openEditor = witness({ confirmed: true, editing: true })
+  expect(openEditor.run()).toBeUndefined()
+  expect(openEditor.record.attr, 'editor-open turn mirrored attr without saving').toEqual({ editable: false })
+  expect(openEditor.saves()).toBe(0)
+  expect(hasChangedAttrs(openEditor.record, opts), 'editor-open mirrored attr with no saveTask stays dirty vs savedAttr').toBe(true)
 })

@@ -2367,27 +2367,33 @@ test('the create key seeds non-collapsed page text selected outside editable fie
     await page.mouse.up()
   }
   const storedText = async (docId: string) => (await firestore().collection('items').doc(docId).get()).data()?.text ?? null
-  // wait for an item's in-flight write to acknowledge in Firestore and return its state
+  // wait for an item's in-flight write (including silent saves whose `saving` stays false, such as
+  // confirmed Discard's time-only save or `touch(true)`) to acknowledge in Firestore
   const waitAcked = async (label: string) => {
     let state: { id: string; savedId: string; text: string; savedText: string; editorText: string; editing: boolean; saving: boolean } | null = null
     await expect
       .poll(
         async () => {
-          state = await page.evaluate(l => {
+          const snap = await page.evaluate(l => {
             const it = (window.__items as any[]).find(i => i.labelText == l)
-            return it
-              ? {
-                  id: it.id as string,
-                  savedId: (it.savedId ?? '') as string,
-                  text: it.text as string,
-                  savedText: it.savedText as string,
-                  editorText: it.editorText as string,
-                  editing: !!it.editing,
-                  saving: !!it.saving,
-                }
-              : null
+            if (!it) return null
+            const localIntent = !!(it.unackedWrites?.length || it.saveTask || it.saving)
+            const writePending = localIntent && !(it.saveTask && it.ackedSaveSeq != null && it.ackedSaveSeq === it.saveSeq)
+            return {
+              state: {
+                id: it.id as string,
+                savedId: (it.savedId ?? '') as string,
+                text: it.text as string,
+                savedText: it.savedText as string,
+                editorText: it.editorText as string,
+                editing: !!it.editing,
+                saving: !!it.saving,
+              },
+              writePending,
+            }
           }, label)
-          return !!state?.savedId && !state.saving && !!state.savedText
+          state = snap?.state ?? null
+          return !!state?.savedId && !state.saving && !!state.savedText && !snap!.writePending
         },
         { message: `${label}: initial/pending write acknowledged`, timeout: 30_000 }
       )

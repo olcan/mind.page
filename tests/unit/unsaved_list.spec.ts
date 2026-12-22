@@ -1,8 +1,12 @@
 import { expect, test } from '@playwright/test'
 
+import _ from 'lodash'
 import {
   UNSAVED_LIST_MAX,
   UNSAVED_NAME_MAX,
+  hasChangedAttrs,
+  hasPendingItemWrite,
+  hasUnsavedAttr,
   reloadQuestion,
   unsavedListHtml,
   unsavedName,
@@ -182,4 +186,50 @@ test('pending deletes render as being deleted, escape a hostile name, and format
     expect(reloadQuestion(list)).toBe(`${q}\n\n${unsavedListHtml(list)}`)
     expect(unsavedNotice(list)).toBe(`${n}\n\n${unsavedListHtml(list)}`)
   }
+})
+
+test('hasChangedAttrs: live vs saved attributes, defaults, fixed owner vs visitor, key/index changes, restoration, and ignored fields', () => {
+  const own = { readonly: false, fixed: false, equal: _.isEqual }
+  const fixedOwner = { readonly: false, fixed: true, equal: _.isEqual }
+  const fixedVisitor = { readonly: true, fixed: true, equal: _.isEqual }
+  const pub0 = { keys: ['pub'], indices: { pub: 0 } }
+  const pub1 = { keys: ['pub'], indices: { pub: 1 } }
+  const twoKeys = { keys: ['pub', 'alt'], indices: { pub: 0, alt: 1 } }
+
+  const cases: Array<[string, Parameters<typeof hasChangedAttrs>[0], typeof own, boolean]> = [
+    ['missing defaults clean', { editable: true, shared: null, attr: null, savedAttr: null }, own, false],
+    ['empty attr map clean', { editable: true, shared: null, attr: {}, savedAttr: {} }, own, false],
+    ['explicit null shared clean', { editable: true, shared: null, attr: { shared: null }, savedAttr: { shared: null } }, own, false],
+    ['unconfirmed pre-timer unshare (attr still old, no saveTask)', { editable: true, shared: null, attr: { shared: pub0 }, savedAttr: { shared: pub0 } }, own, true],
+    ['editor-open post-timer editable=false (attr already mirrored, savedAttr old, no task)', { editable: false, shared: null, attr: { editable: false }, savedAttr: null, tasks: {} }, own, true],
+    ['remove one key while another remains', { editable: true, shared: pub0, attr: { shared: twoKeys }, savedAttr: { shared: twoKeys } }, own, true],
+    ['sharing index change', { editable: true, shared: pub1, attr: { shared: pub0 }, savedAttr: { shared: pub0 } }, own, true],
+    ['unchanged share restoration in same turn', { editable: true, shared: pub0, attr: { shared: pub0 }, savedAttr: { shared: pub0 } }, own, false],
+    ['unrelated metadata and soft-touch fields ignored', { editable: true, shared: null, attr: { sha: 'new' } as any, savedAttr: { sha: 'old' } as any }, own, false],
+    ['fixed visitor never dirty', { editable: true, shared: null, attr: { editable: false, shared: pub0 }, savedAttr: { editable: false, shared: pub0 } }, fixedVisitor, false],
+    ['fixed owner with forced displayed editable=true stays clean when staged attr.editable matches savedAttr', { editable: true, shared: pub0, attr: { editable: false, shared: pub0 }, savedAttr: { editable: false, shared: pub0 } }, fixedOwner, false],
+    ['fixed owner explicit /_edit setter task uses live editable', { editable: true, shared: pub0, attr: { editable: false, shared: pub0 }, savedAttr: { editable: false, shared: pub0 }, tasks: { '_update_attr_async.editable': () => {} } }, fixedOwner, true],
+    ['fixed owner unshare is dirty (never exempt whole fixed page)', { editable: true, shared: null, attr: { shared: pub0 }, savedAttr: { shared: pub0 } }, fixedOwner, true],
+  ]
+  for (const [label, item, opts, want] of cases) expect(hasChangedAttrs(item, opts), label).toBe(want)
+})
+
+test('hasPendingItemWrite and hasUnsavedAttr: pre-microtask touch(true), history-only vs successor, stale ack, and outstanding payload comparison', () => {
+  const task = Promise.resolve()
+  const writeCases: Array<[string, Parameters<typeof hasPendingItemWrite>[0], boolean, boolean]> = [
+    ['clean item', { saveSeq: 1, ackedSaveSeq: 1 }, false, false],
+    ['equal-text touch(true) before first microtask', { saveTask: task, saveSeq: 1, ackedSaveSeq: undefined }, true, true],
+    ['history addDoc alone after latest saveSeq acked', { saveTask: task, saveSeq: 2, ackedSaveSeq: 2 }, true, false],
+    ['successor save queued behind history', { saveTask: task, saveSeq: 3, ackedSaveSeq: 2 }, true, true],
+    ['stale acknowledgement cannot clear newer saveSeq', { saveTask: task, saveSeq: 4, ackedSaveSeq: 2 }, true, true],
+    ['create in flight without saveTask', { saveTask: undefined, saveSeq: undefined, ackedSaveSeq: undefined }, true, true],
+  ]
+  for (const [label, item, intent, want] of writeCases) expect(hasPendingItemWrite(item, intent), label).toBe(want)
+
+  const pub0 = { shared: { keys: ['pub'], indices: { pub: 0 } } }
+  const unshared = { shared: null }
+  expect(hasUnsavedAttr(unshared, unshared, [], _.isEqual), 'matching savedAttr with no in-flight write').toBe(false)
+  expect(hasUnsavedAttr(unshared, unshared, [{ attr: pub0 }], _.isEqual), 'editor Escape unshare while earlier share is still in unackedWrites').toBe(true)
+  expect(hasUnsavedAttr(unshared, pub0, [], _.isEqual), 'differs from savedAttr').toBe(true)
+  expect(hasUnsavedAttr(pub0, pub0, [{ attr: pub0 }], _.isEqual), 'matches both savedAttr and in-flight write').toBe(false)
 })

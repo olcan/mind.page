@@ -3162,3 +3162,208 @@ test('delete hold: blocks /_scroller, beforeunload, and window._reload while Ind
     await cleanupAccount(adminSnapshot)
   }
 })
+
+test('unshare hold: guards same-turn unshare across beforeunload, /_scroller, and window._reload, protects silent private -> shared -> private return and Escape unshare while share is in flight', async ({
+  browser,
+  browserName,
+}) => {
+  const adminSnapshot = await snapshotAccount(ADMIN.uid)
+  let settling = false
+  const pageErrors: string[] = []
+  const isAbort = makeWebKitAbortFilter(browserName, () => settling)
+  const ctx = await browser.newContext()
+  const page = await ctx.newPage()
+  page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+
+  let holdingWrites = false
+  let writeGate = Promise.resolve()
+  let releaseWritesFn: (() => void) | null = null
+  let writeFailSafe: ReturnType<typeof setTimeout> | null = null
+  const armWrites = () => {
+    if (writeFailSafe) clearTimeout(writeFailSafe)
+    writeGate = new Promise<void>(resolve => (releaseWritesFn = resolve))
+    holdingWrites = true
+    writeFailSafe = setTimeout(() => releaseWrites(), 25_000)
+  }
+  const releaseWrites = () => {
+    if (writeFailSafe) clearTimeout(writeFailSafe)
+    writeFailSafe = null
+    holdingWrites = false
+    const fn = releaseWritesFn
+    releaseWritesFn = null
+    fn?.()
+  }
+
+  try {
+    await prepareAdminPersonal(page)
+    await page.route(/Firestore\/Write\/channel/, async (route: Route) => {
+      if (holdingWrites && route.request().method() === 'POST') {
+        const g = writeGate
+        await g
+        await route.abort().catch(() => {})
+        return
+      }
+      await route.continue()
+    })
+    await page.evaluate(() => {
+      window._create('#uh_anchor keeps cached snapshot non-empty')
+      window._create('#uh_target shared secret item for unshare hold')
+    })
+    await waitWritesSettled(page, '#uh_anchor')
+    await waitWritesSettled(page, '#uh_target')
+    const savedId = await page.evaluate(() => String(window._item('#uh_target', true)!.saved_id))
+
+    const readTarget = () =>
+      page.evaluate(id => {
+        const raw = (window.__items as unknown as Record<string, unknown>[]).find(i => i.savedId === id)!
+        const unacked = (raw.unackedWrites as Array<{ attr?: { shared?: unknown } }> | undefined) ?? []
+        return {
+          id: String(raw.id),
+          editing: !!raw.editing,
+          shared: raw.shared ?? null,
+          attrShared: (raw.attr as { shared?: unknown } | null)?.shared ?? null,
+          savedAttrShared: (raw.savedAttr as { shared?: unknown } | null)?.shared ?? null,
+          textEqSaved: raw.text === raw.savedText,
+          saving: !!raw.saving,
+          saveTask: !!raw.saveTask,
+          saveSeq: Number(raw.saveSeq ?? 0),
+          hasSharedTask: !!(raw.tasks as Record<string, unknown> | undefined)?.['_update_attr_async.shared'],
+          unackedShared: unacked.map(w => w.attr?.shared ?? null),
+        }
+      }, savedId)
+
+    const askBeforeUnload = () =>
+      page.evaluate(() => {
+        const event = document.createEvent('BeforeUnloadEvent')
+        event.initEvent('beforeunload', false, true)
+        window.dispatchEvent(event)
+        return String(event.returnValue ?? '')
+      })
+
+    // Settle a real share first and confirm the page is clean afterwards
+    await page.evaluate(() => window._item('#uh_target', true)!.share('pub', 0))
+    await expect
+      .poll(async () => {
+        const s = await readTarget()
+        const raw = (await firestore().collection('items').doc(savedId).get()).data()
+        return !s.hasSharedTask && !s.saveTask && s.unackedShared.length === 0 && s.savedAttrShared != null && raw?.attr?.shared?.keys?.includes('pub') && raw?.cipher == null
+      }, { message: 'initial share settled in page and emulator', timeout: 30_000 })
+      .toBe(true)
+    expect(await askBeforeUnload(), 'clean shared page has no unload prompt').toBe('')
+
+    // 1. Same-turn unshare: unload asks, /_scroller refuses with no invite, and _reload() asks by name
+    const initBefore = await page.evaluate(() => window._init_time)
+    const sameTurn = await page.evaluate(invKey => {
+      const it = window._item('#uh_target', true)!
+      it.unshare('pub')
+      const ev = document.createEvent('BeforeUnloadEvent')
+      ev.initEvent('beforeunload', false, true)
+      window.dispatchEvent(ev)
+      const scrollerAlert = window._create('/_scroller', { command: true, return_alerts: true }) as string
+      const invite = sessionStorage.getItem(invKey)
+      ;(window as unknown as { __uh_reload_p?: Promise<boolean> }).__uh_reload_p = (window as unknown as { _reload: () => Promise<boolean> })._reload()
+      return { unload: String(ev.returnValue ?? ''), scrollerAlert, invite }
+    }, SCROLLER_INVITE_KEY)
+    expect(sameTurn.unload, 'same-turn unshare asks on beforeunload').toBe('Discard unsaved changes?')
+    expect(sameTurn.scrollerAlert, 'same-turn unshare refuses /_scroller').toContain('pending saves, deletes, or pushes')
+    expect(sameTurn.invite, 'same-turn refusal writes no scroller invite').toBeNull()
+    const modal = page.locator('.background.visible .modal')
+    await expect(modal, 'same-turn _reload() opens named reload question').toContainText('Reload and discard unsaved changes?', { timeout: 5_000 })
+    await expect(modal.locator('.unsaved-items li'), 'named question lists #uh_target before timer fires').toHaveText(['#uh_target (not saved)'])
+    // Wait past the 400 ms kept-page notice timer while _reload()'s modal is visible so it is suppressed cleanly
+    await page.waitForTimeout(450)
+    await modal.locator('.button.cancel', { hasText: /^Cancel$/ }).click()
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+    expect(await page.evaluate(() => (window as unknown as { __uh_reload_p?: Promise<boolean> }).__uh_reload_p), 'Cancel returns false').toBe(false)
+    expect(await page.evaluate(() => window._init_time), 'Cancel keeps page loaded').toBe(initBefore)
+
+    // Wait for unshare to finish on page and emulator (private, savedAttr = { shared: null })
+    await expect
+      .poll(async () => {
+        const s = await readTarget()
+        const raw = (await firestore().collection('items').doc(savedId).get()).data()
+        return !s.hasSharedTask && !s.saveTask && s.unackedShared.length === 0 && s.shared === null && s.savedAttrShared === null && typeof raw?.cipher === 'string' && raw.text === null && raw.attr === null
+      }, { message: 'unshare settled as encrypted private item', timeout: 30_000 })
+      .toBe(true)
+    expect(await askBeforeUnload(), 'guard clears after unshare settles').toBe('')
+
+    // 2. Held Write POSTs: silent private -> shared -> private return stays guarded while live == saved
+    armWrites()
+    await page.evaluate(() => window._item('#uh_target', true)!.share('pub', 0))
+    await expect
+      .poll(async () => {
+        const s = await readTarget()
+        return s.unackedShared.length === 1 && s.unackedShared[0] != null && !s.saving && s.saveTask
+      }, { message: 'intermediate shared payload captured in unackedWrites silently', timeout: 10_000 })
+      .toBe(true)
+    const shareSeq = (await readTarget()).saveSeq
+    await page.evaluate(() => window._item('#uh_target', true)!.unshare('pub'))
+    await expect
+      .poll(async () => {
+        const s = await readTarget()
+        return !s.hasSharedTask && s.saveSeq > shareSeq && s.saveTask && !s.saving && s.textEqSaved && s.shared === null && s.attrShared === null && s.savedAttrShared === null
+      }, { message: 'return unshare queued behind held share with equal live and saved state', timeout: 10_000 })
+      .toBe(true)
+    expect(await askBeforeUnload(), 'unload warns for queued silent private -> shared -> private return alone').toBe('Discard unsaved changes?')
+    await expect(modal, '400 ms kept-page notice names the queued save alone').toBeVisible({ timeout: 5_000 })
+    await expect(modal.locator('.unsaved-items li')).toHaveText(['#uh_target (being saved)'])
+    await modal.locator('.button.confirm', { hasText: /^OK$/ }).click()
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+
+    settling = true
+    releaseWrites()
+    await expect
+      .poll(async () => {
+        const s = await readTarget()
+        const raw = (await firestore().collection('items').doc(savedId).get()).data()
+        return !s.hasSharedTask && !s.saveTask && s.unackedShared.length === 0 && typeof raw?.cipher === 'string' && raw.cipher.length > 0 && raw.text === null && raw.attr === null
+      }, { message: 'emulator stores ciphertext with null text and attr after release', timeout: 30_000 })
+      .toBe(true)
+    settling = false
+    expect(await askBeforeUnload(), 'guard clean after private -> shared -> private settles').toBe('')
+
+    // 3. Separate save bug: share held -> open editor -> unshare -> Escape queues return save (not stuck shared)
+    armWrites()
+    await page.evaluate(() => window._item('#uh_target', true)!.share('pub', 0))
+    await expect
+      .poll(async () => {
+        const s = await readTarget()
+        return s.unackedShared.length === 1 && s.unackedShared[0] != null
+      }, { message: 'share payload held before editor open', timeout: 10_000 })
+      .toBe(true)
+    const beforeOpen = await readTarget()
+    await page.evaluate(() => (window._item('#uh_target', true) as unknown as { select: () => boolean }).select())
+    await page.locator(`#item-${beforeOpen.id}`).click({ timeout: 10_000 })
+    await expect.poll(async () => (await readTarget()).editing, { timeout: 10_000 }).toBe(true)
+    await page.evaluate(() => window._item('#uh_target', true)!.unshare('pub'))
+    await expect
+      .poll(async () => {
+        const s = await readTarget()
+        return !s.hasSharedTask && s.shared === null && s.attrShared === null && s.savedAttrShared === null
+      }, { message: 'editor-open unshare mirrored attr = { shared: null }', timeout: 10_000 })
+      .toBe(true)
+    const seqBeforeEscape = (await readTarget()).saveSeq
+    await page.keyboard.press('Escape')
+    await expect.poll(async () => (await readTarget()).editing, { timeout: 10_000 }).toBe(false)
+    expect((await readTarget()).saveSeq, 'Escape queued return unshare against held share payload').toBeGreaterThan(seqBeforeEscape)
+
+    settling = true
+    releaseWrites()
+    await expect
+      .poll(async () => {
+        const s = await readTarget()
+        const raw = (await firestore().collection('items').doc(savedId).get()).data()
+        return !s.hasSharedTask && !s.saveTask && s.unackedShared.length === 0 && s.savedAttrShared === null && typeof raw?.cipher === 'string' && raw.cipher.length > 0 && raw.text === null && raw.attr === null
+      }, { message: 'emulator settles encrypted private after Escape return save', timeout: 30_000 })
+      .toBe(true)
+    settling = false
+    expect(await askBeforeUnload(), 'guard clean after Escape return save settles').toBe('')
+    expect(pageErrors, 'no unexpected pageerrors').toEqual([])
+  } finally {
+    settling = true
+    await page.unroute(/Firestore\/Write\/channel/).catch(() => {})
+    releaseWrites()
+    await ctx.close()
+    await cleanupAccount(adminSnapshot)
+  }
+})

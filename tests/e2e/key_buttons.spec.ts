@@ -558,19 +558,23 @@ test('the key buttons show on a phone, and a tap on one does what its key does',
   await expect(modal).toBeHidden()
   await phone.waitForTimeout(500)
   expect([await started(), loads, seen], 'cancelled: the page stays').toEqual([since, 2, []])
-  // the browser's own box in this state. nothing of this item reads as unsaved (its three texts say A),
-  // so the box is asked for by ANOTHER item's unsaved text, and a page that is kept then lists both: the
-  // list after the box names a save that is not finished too, as the app's own question above does
-  await phone.evaluate(root => void ((window.__items as any[]).find(item => item.labelText == root).text += ' (changed)'), ROOT)
-  expect(
-    await phone.evaluate(() => {
+  // the browser's own box in this state: ask BEFORE dirtying any second item, proving the queued
+  // A-behind-B save triggers beforeunload on its own even though all three texts say A; then also
+  // check the kept-page list with a second dirty item alongside it
+  const askUnload = () =>
+    phone.evaluate(() => {
       const event = document.createEvent('BeforeUnloadEvent')
       event.initEvent('beforeunload', false, true)
       window.dispatchEvent(event)
       return event.returnValue
-    }),
-    'the box is asked for'
-  ).toBe('Discard unsaved changes?')
+    })
+  expect(await askUnload(), 'the queued A-behind-B save asks for the box on its own').toBe('Discard unsaved changes?')
+  await expect(modal.locator('.unsaved-items'), 'the kept page lists the queued save alone').toBeVisible({ timeout: 10_000 })
+  expect(await modal.locator('.unsaved-items li').allTextContents(), 'only the queued save is listed').toEqual([`${LIST} (being saved)`])
+  await modal.locator('.button.confirm', { hasText: /^OK$/ }).click()
+  await expect(modal).toBeHidden()
+  await phone.evaluate(root => void ((window.__items as any[]).find(item => item.labelText == root).text += ' (changed)'), ROOT)
+  expect(await askUnload(), 'the box is asked for with both items').toBe('Discard unsaved changes?')
   await expect(modal.locator('.unsaved-items'), 'the kept page lists what the box was about').toBeVisible({ timeout: 10_000 })
   expect((await modal.locator('.unsaved-items li').allTextContents()).sort(), 'the unsaved text, and the save that is not finished').toEqual([`${ROOT} (not saved)`, `${LIST} (being saved)`].sort())
   await modal.locator('.button.confirm', { hasText: /^OK$/ }).click()
