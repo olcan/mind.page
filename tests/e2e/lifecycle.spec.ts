@@ -215,11 +215,19 @@ test.describe('under an iPhone UA', () => {
       ),
       'isIOS off'
     ).toBe(false)
+    // an emulator 400 on Write/channel RID=rpc plus the route's throwing fetch wrapper makes
+    // Closure WebChannel run three same-SID retries: Xc schedules
+    // n * (5000 + floor(random() * 10000)) ms for n = 0, 1, 2 (15,000-44,997 ms of scheduled delay
+    // plus requests, reopening, handshake and acknowledgement; see vault issue "Lifecycle Dead
+    // Client Row Timed Out After A Slow Control Write"); healthy saves still return early
+    const SAVE_MS = 60_000
+    const saveBudget = timeoutWithWait(testInfo.timeout, 2 * (SAVE_MS - 30_000))
+    if (saveBudget > 0) testInfo.setTimeout(saveBudget)
     // the CONTROL: a write that settles first, timed, so the "never settles" below is not a slow
     // emulator: the dead write's wait is derived from what the control needed
     const started = Date.now()
     await page.evaluate(text => void window._create(text), CONTROL)
-    await expect.poll(() => saveState(page, '#e2e_dead_client/control'), { timeout: 30_000 }).toEqual({
+    await expect.poll(() => saveState(page, '#e2e_dead_client/control'), { timeout: SAVE_MS }).toEqual({
       saving: false,
       savedText: CONTROL,
     })
@@ -242,10 +250,11 @@ test.describe('under an iPhone UA', () => {
     // the SDK's own pagehide handler runs here: the zombie mark, then (this UA) the restricted queue
     await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
     await page.evaluate(text => void window._create(text), DEAD)
-    const waitMs = Math.max(5_000, 5 * controlMs) // at least five times what the control needed, by construction
+    const waitMs = Math.min(SAVE_MS, Math.max(5_000, 5 * controlMs)) // five times what the control needed up to 12 s, capped at SAVE_MS above 12 s
     // add the derived wait to a finite configured timeout so the rest of the row keeps its original
-    // budget, and leave an unlimited timeout (0) unlimited (`controlMs` spans the awaited `_create`
-    // plus the 30 s save poll, so `waitMs` is not bounded to 150 s)
+    // budget (default 180_000 + waitMs after the two save-budget deltas above), and leave an
+    // unlimited timeout (0) unlimited (`controlMs` includes `_create` plus the save poll; above
+    // 12 s the fivefold comparison is capped at `SAVE_MS` so a slow startup retry costs at most 60 s)
     const nextTimeout = timeoutWithWait(testInfo.timeout, waitMs)
     if (nextTimeout > 0) testInfo.setTimeout(nextTimeout)
     await page.waitForTimeout(waitMs)
@@ -297,7 +306,7 @@ test.describe('under an iPhone UA', () => {
     expect(await page.evaluate(() => window._item('#e2e_dead_client/dead', true)), 'the lost write').toBeNull()
     expect(await page.evaluate(() => !!window._item('#e2e_dead_client/control', true)), 'the control').toBe(true)
     await page.evaluate(text => void window._create(text), AFTER)
-    await expect.poll(() => saveState(page, '#e2e_dead_client/after'), { timeout: 30_000 }).toEqual({
+    await expect.poll(() => saveState(page, '#e2e_dead_client/after'), { timeout: SAVE_MS }).toEqual({
       saving: false,
       savedText: AFTER,
     })
