@@ -1,5 +1,5 @@
-// Scroll-focus guard, trusted focus-input policy, bounded deferred-focus helper, and
-// passive-reload startup policy for index.svelte.
+// Scroll-focus guard, trusted focus-input policy, bounded deferred-focus helper,
+// passive-reload startup policy, and reflow target-scroll withholding for index.svelte.
 //
 // 1. Scroll-focus guard: `onScroll` triggers window focus only for recent trusted reader-initiated
 //    scroll input (`wheel`, `touchmove`, non-Meta scroll keys), never for programmatic or
@@ -25,10 +25,16 @@
 //    on init; a passive reload (`recover('reload')`, `createExternalAuthReloader`) records whether
 //    this window owned focus and the observed index before reloading so an unfocused window leaves
 //    focus where it was.
+//
+// 5. Reflow target-scroll withholding (`REFLOW_WINDOW_MS = 2000`): suppresses only viewport
+//    movement in layout target scrolls when this pass's applied query is unchanged, the clock is
+//    within 2 s of a changed-width layout (time alone, independent of position correction), and
+//    an editable field outside a dialog has focus.
 
 export const READER_SCROLL_FOCUS_WINDOW_MS = 250
 export const RESIZE_SCROLL_FOCUS_GUARD_MS = 1000
 export const PENDING_FOCUS_WINDOW_MS = 2000
+export const REFLOW_WINDOW_MS = 2000
 export const PASSIVE_RELOAD_FOCUS_KEY = 'mindpage_passive_reload_focus'
 
 export const FOCUS_INPUT_EVENTS = [
@@ -163,4 +169,38 @@ export function shouldFocusOnInit(passiveReload: PassiveReloadRecord | null, cur
   if (!passiveReload) return true
   if (!passiveReload.wasFocused) return false
   return currentIndex <= passiveReload.seenIndex
+}
+
+export type ActiveElementLike = {
+  tagName?: string
+  type?: string
+  isContentEditable?: boolean
+  closest?: (selector: string) => unknown
+} | null | undefined
+
+const NON_EDITABLE_INPUT_TYPES = /^(button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/i
+const DIALOG_SELECTOR = '.modal, dialog, [role="dialog"], [role="alertdialog"]'
+
+// Decides at one instant whether a layout's target scroll should withhold viewport movement:
+// this pass's applied query is unchanged, the clock is inside the 2 s window after a changed
+// document-width layout (time alone, independent of position correction), and an editable field
+// outside a dialog has focus.
+export function shouldWithholdTargetScroll(opts: {
+  queryChanged: boolean
+  now: number
+  widthChangeTime: number
+  activeElement: ActiveElementLike
+  inDialog?: boolean
+}): boolean {
+  if (opts.queryChanged) return false
+  const age = opts.now - opts.widthChangeTime
+  if (!(opts.widthChangeTime > 0 && age >= 0 && age < REFLOW_WINDOW_MS)) return false
+  const active = opts.activeElement
+  if (!active) return false
+  const tag = active.tagName?.toUpperCase()
+  if (tag === 'BODY' || tag === 'HTML') return false
+  if (opts.inDialog || active.closest?.(DIALOG_SELECTOR)) return false
+  if (tag === 'TEXTAREA') return true
+  if (tag === 'INPUT') return !NON_EDITABLE_INPUT_TYPES.test(active.type ?? '')
+  return active.isContentEditable === true
 }

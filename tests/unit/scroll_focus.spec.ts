@@ -3,6 +3,7 @@ import {
   FOCUS_INPUT_EVENTS,
   PENDING_FOCUS_WINDOW_MS,
   READER_SCROLL_FOCUS_WINDOW_MS,
+  REFLOW_WINDOW_MS,
   RESIZE_SCROLL_FOCUS_GUARD_MS,
   consumePendingFocus,
   createPendingFocus,
@@ -16,6 +17,8 @@ import {
   shouldClaimFocus,
   shouldFocusOnInit,
   shouldFocusOnScroll,
+  shouldWithholdTargetScroll,
+  type ActiveElementLike,
 } from '../../src/scroll_focus.js'
 
 test('pre-loss input is cleared on focus loss (both unfocused and after an intervening direct refocus)', () => {
@@ -313,4 +316,187 @@ test('startup focus policy preserves cold starts and links while keeping passive
   expect(focused).toEqual({ wasFocused: true, seenIndex: 100 })
   expect(shouldFocusOnInit(focused, 100)).toBe(true)
   expect(shouldFocusOnInit(focused, 101)).toBe(false)
+})
+
+test('shouldWithholdTargetScroll: dispatch/flush pairing, changed-query orders, editables, dialog exclusion, and 1999/2000 ms bounds', () => {
+  const textarea: ActiveElementLike = { tagName: 'TEXTAREA', closest: () => null }
+  const textInput: ActiveElementLike = { tagName: 'INPUT', type: 'text', closest: () => null }
+  const defaultInput: ActiveElementLike = { tagName: 'INPUT', closest: () => null }
+  const contentEditable: ActiveElementLike = { tagName: 'DIV', isContentEditable: true, closest: () => null }
+  const body: ActiveElementLike = { tagName: 'BODY', closest: () => null }
+  const html: ActiveElementLike = { tagName: 'HTML', closest: () => null }
+  const plainDiv: ActiveElementLike = { tagName: 'DIV', isContentEditable: false, closest: () => null }
+  const buttonEl: ActiveElementLike = { tagName: 'BUTTON', closest: () => null }
+  const dialogInputByClosest: ActiveElementLike = {
+    tagName: 'INPUT',
+    type: 'text',
+    closest: sel => (sel.includes('.modal') ? {} : null),
+  }
+  const roleDialogInput: ActiveElementLike = {
+    tagName: 'TEXTAREA',
+    closest: sel => (sel.includes('[role="dialog"]') ? {} : null),
+  }
+  const nativeDialogEditable: ActiveElementLike = {
+    tagName: 'DIV',
+    isContentEditable: true,
+    closest: sel => (sel.includes('dialog') ? {} : null),
+  }
+
+  // Two-instant lifecycle table matching index.svelte's dispatch || flush evaluation.
+  type Instant = {
+    now: number
+    widthChangeTime: number
+    activeElement: ActiveElementLike
+    inDialog?: boolean
+  }
+  const cases: {
+    name: string
+    queryChanged: boolean
+    dispatch: Instant
+    flush: Instant
+    expectedDispatch: boolean
+    expectedFlush: boolean
+    expected: boolean
+  }[] = [
+    {
+      name: 'focused at dispatch then blurred before flush: still withheld',
+      queryChanged: false,
+      dispatch: { now: 10_000, widthChangeTime: 10_000, activeElement: textarea },
+      flush: { now: 10_032, widthChangeTime: 10_000, activeElement: body },
+      expectedDispatch: true,
+      expectedFlush: false,
+      expected: true,
+    },
+    {
+      name: 'width and focus arriving before flush (old-width unchanged pass): withheld at flush',
+      queryChanged: false,
+      dispatch: { now: 10_000, widthChangeTime: 0, activeElement: body },
+      flush: { now: 10_032, widthChangeTime: 10_016, activeElement: textarea },
+      expectedDispatch: false,
+      expectedFlush: true,
+      expected: true,
+    },
+    {
+      name: 'focus gone before width window starts (conditions paired at each instant): not withheld',
+      queryChanged: false,
+      dispatch: { now: 10_000, widthChangeTime: 0, activeElement: textarea },
+      flush: { now: 10_032, widthChangeTime: 10_016, activeElement: body },
+      expectedDispatch: false,
+      expectedFlush: false,
+      expected: false,
+    },
+    {
+      name: 'changed query Order 1 (applied on the first layout at new width): not withheld',
+      queryChanged: true,
+      dispatch: { now: 10_000, widthChangeTime: 10_000, activeElement: textarea },
+      flush: { now: 10_032, widthChangeTime: 10_000, activeElement: textarea },
+      expectedDispatch: false,
+      expectedFlush: false,
+      expected: false,
+    },
+    {
+      name: 'changed query Order 2 (dispatched before width layout, width arrives before flush): not withheld',
+      queryChanged: true,
+      dispatch: { now: 10_000, widthChangeTime: 0, activeElement: textarea },
+      flush: { now: 10_032, widthChangeTime: 10_016, activeElement: textarea },
+      expectedDispatch: false,
+      expectedFlush: false,
+      expected: false,
+    },
+    {
+      name: 'no editable focused (body): not withheld',
+      queryChanged: false,
+      dispatch: { now: 10_000, widthChangeTime: 10_000, activeElement: body },
+      flush: { now: 10_032, widthChangeTime: 10_000, activeElement: null },
+      expectedDispatch: false,
+      expectedFlush: false,
+      expected: false,
+    },
+    {
+      name: 'dialog input focused (.modal via closest): not withheld',
+      queryChanged: false,
+      dispatch: { now: 10_000, widthChangeTime: 10_000, activeElement: dialogInputByClosest },
+      flush: { now: 10_032, widthChangeTime: 10_000, activeElement: dialogInputByClosest },
+      expectedDispatch: false,
+      expectedFlush: false,
+      expected: false,
+    },
+    {
+      name: 'dialog input focused (inDialog flag): not withheld',
+      queryChanged: false,
+      dispatch: { now: 10_000, widthChangeTime: 10_000, activeElement: textInput, inDialog: true },
+      flush: { now: 10_032, widthChangeTime: 10_000, activeElement: textInput, inDialog: true },
+      expectedDispatch: false,
+      expectedFlush: false,
+      expected: false,
+    },
+    {
+      name: 'exact 1999 ms boundary: withheld',
+      queryChanged: false,
+      dispatch: { now: 10_000 + REFLOW_WINDOW_MS - 1, widthChangeTime: 10_000, activeElement: textarea },
+      flush: { now: 10_000 + REFLOW_WINDOW_MS, widthChangeTime: 10_000, activeElement: textarea },
+      expectedDispatch: true,
+      expectedFlush: false,
+      expected: true,
+    },
+    {
+      name: 'exact 2000 ms boundary: not withheld',
+      queryChanged: false,
+      dispatch: { now: 10_000 + REFLOW_WINDOW_MS, widthChangeTime: 10_000, activeElement: textarea },
+      flush: { now: 10_000 + REFLOW_WINDOW_MS + 32, widthChangeTime: 10_000, activeElement: textarea },
+      expectedDispatch: false,
+      expectedFlush: false,
+      expected: false,
+    },
+  ]
+
+  for (const c of cases) {
+    const atDispatch = shouldWithholdTargetScroll({ queryChanged: c.queryChanged, ...c.dispatch })
+    const atFlush = shouldWithholdTargetScroll({ queryChanged: c.queryChanged, ...c.flush })
+    expect(atDispatch, `${c.name} [dispatch]`).toBe(c.expectedDispatch)
+    expect(atFlush, `${c.name} [flush]`).toBe(c.expectedFlush)
+    expect(atDispatch || atFlush, `${c.name} [combined]`).toBe(c.expected)
+  }
+
+  // Editable classification, dialog selectors, height-only (widthChangeTime=0), and clock edge checks.
+  const inWindow = { queryChanged: false, now: 10_500, widthChangeTime: 10_000 }
+  for (const editable of [
+    textarea,
+    textInput,
+    defaultInput,
+    { tagName: 'INPUT', type: 'search', closest: () => null },
+    { tagName: 'INPUT', type: 'email', closest: () => null },
+    { tagName: 'INPUT', type: 'password', closest: () => null },
+    { tagName: 'INPUT', type: 'number', closest: () => null },
+    contentEditable,
+  ]) {
+    expect(shouldWithholdTargetScroll({ ...inWindow, activeElement: editable })).toBe(true)
+  }
+  for (const nonEditable of [
+    null,
+    undefined,
+    body,
+    html,
+    plainDiv,
+    buttonEl,
+    roleDialogInput,
+    nativeDialogEditable,
+    { tagName: 'INPUT', type: 'button', closest: () => null },
+    { tagName: 'INPUT', type: 'checkbox', closest: () => null },
+    { tagName: 'INPUT', type: 'color', closest: () => null },
+    { tagName: 'INPUT', type: 'file', closest: () => null },
+    { tagName: 'INPUT', type: 'hidden', closest: () => null },
+    { tagName: 'INPUT', type: 'image', closest: () => null },
+    { tagName: 'INPUT', type: 'radio', closest: () => null },
+    { tagName: 'INPUT', type: 'range', closest: () => null },
+    { tagName: 'INPUT', type: 'reset', closest: () => null },
+    { tagName: 'INPUT', type: 'submit', closest: () => null },
+  ]) {
+    expect(shouldWithholdTargetScroll({ ...inWindow, activeElement: nonEditable })).toBe(false)
+  }
+  // Height-only / no width change yet (widthChangeTime=0) and backward clock jump.
+  expect(shouldWithholdTargetScroll({ queryChanged: false, now: 500, widthChangeTime: 0, activeElement: textarea })).toBe(false)
+  expect(shouldWithholdTargetScroll({ queryChanged: false, now: 9_999, widthChangeTime: 10_000, activeElement: textarea })).toBe(false)
+  // Lower boundary age=0.
+  expect(shouldWithholdTargetScroll({ queryChanged: false, now: 10_000, widthChangeTime: 10_000, activeElement: textarea })).toBe(true)
 })

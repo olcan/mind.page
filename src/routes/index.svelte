@@ -2723,15 +2723,15 @@
     return Date.now() - widthChangeTime < 2000 && (reflowScrollTop == null || Math.abs(scroller.scrollTop - reflowScrollTop) <= 2)
   }
 
-  function updateItemLayout(earlyReaderScrollTime: number | null = null) {
+  function updateItemLayout(earlyReaderScrollTime: number | null = null, queryChanged = false) {
     busyRecord.start(BUSY_STEPS.layout)
     try {
-      return _updateItemLayout(earlyReaderScrollTime)
+      return _updateItemLayout(earlyReaderScrollTime, queryChanged)
     } finally {
       busyRecord.end()
     }
   }
-  function _updateItemLayout(earlyReaderScrollTime: number | null = null) {
+  function _updateItemLayout(earlyReaderScrollTime: number | null = null, queryChanged = false) {
     // NOTE: first layout is via checkLayout w/ 0 items, 0 height
     //       second is via initialize -> onEditorChange w/ >0 items, 0 height
     //       subsequent layouts are via onItemResized -> tryLayout w/ >0 items, >0 height
@@ -2942,12 +2942,30 @@
         // console.debug('target moved')
         const dispatchTime = Date.now()
         const explicit = restored || explicitScrollQuery === editorText // an explicit scroll, or a restore's, won for this query
+        const dispatchActive = document.activeElement
+        const withholdAtDispatch = shouldWithholdTargetScroll({
+          queryChanged,
+          now: dispatchTime,
+          widthChangeTime,
+          activeElement: dispatchActive,
+          inDialog: Boolean(modal?.contains(dispatchActive)),
+        })
         update_dom().then(() => {
           // if (lastScrollTime > dispatchTime) return // cancel on scroll since dispatch
           if (readerScrolledSince()) return
           if (!moved && !reflowCorrecting()) return // the correction superseded while the layout flushed
           // console.debug('scrolling to target')
-          if (!explicit) scrollToTarget()
+          const flushActive = document.activeElement
+          const withhold =
+            withholdAtDispatch ||
+            shouldWithholdTargetScroll({
+              queryChanged,
+              now: Date.now(),
+              widthChangeTime,
+              activeElement: flushActive,
+              inDialog: Boolean(modal?.contains(flushActive)),
+            })
+          if (!explicit) scrollToTarget({ move: !withhold })
           lastScrolledTarget = target.id
           reflowScrollTop = scroller.scrollTop // the position this scroll left (reflowCorrecting)
         })
@@ -4188,7 +4206,8 @@
       // the ranking applied for this query: a query change regroups the time rows at the next layout
       // and promotes any log item already being edited so it stays visible across the new search
       const rankedQuery = text.trim().toLowerCase()
-      if (rankedQuery != lastRankedQuery) {
+      const queryChanged = rankedQuery != lastRankedQuery
+      if (queryChanged) {
         lastRankedQuery = rankedQuery
         regroupTimeRowsPending = true
         items.forEach(item => {
@@ -4278,7 +4297,7 @@
       hideIndexFromRanking = tailIndex
 
       // update layout (used below, e.g. aboveFold, editingItems, etc)
-      updateItemLayout()
+      updateItemLayout(null, queryChanged)
       lastEditorChangeTime = Infinity // force minimum wait for next change
 
       // determine "toggle" indices (ranges) where item visibility can be toggled
@@ -4764,7 +4783,7 @@
     if (!target || inScrollBand(target)) return null
     return Math.max(pageTop(), scrollTopOf(target) - visualViewport.height / 4)
   }
-  function scrollToTarget() {
+  function scrollToTarget(options?: { move?: boolean }) {
     // Sync a shown target's lastVisible with post-ranking hideIndex through a local record
     // reference (avoiding items[index] list invalidation): onEditorChange lays out before raising
     // hideIndex, so a newly revealed target otherwise keeps lastVisible=false and becomes a mover
@@ -4778,6 +4797,7 @@
         if (record) record.lastVisible = index < hideIndex
       }
     }
+    if (options?.move === false) return
     const y = targetScrollPosition()
     if (y != null) scrollTo(y)
   }
@@ -11252,6 +11272,7 @@
     shouldClaimFocus,
     shouldFocusOnInit,
     shouldFocusOnScroll,
+    shouldWithholdTargetScroll,
     type PassiveReloadRecord,
     type PendingFocus,
   } from '../scroll_focus'

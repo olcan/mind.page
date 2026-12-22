@@ -130,7 +130,16 @@ test('a change of the document width scrolls the item the query names back into 
   // comes about 270 ms after a first layout that scrolled nothing, 500 ms past a correction's scroll: a
   // poll from the test could read the count after it), the target's top at the first layout, and whether
   // the position held across the four frames (the first correction scrolled nothing more)
-  const firstLayout = (before: number, action: 'none' | 'hand' | 'up' = 'none') =>
+  const releaseHeld = () =>
+    page.evaluate(() => {
+      const w = window as any
+      if (w.__setTimeout) window.setTimeout = w.__setTimeout
+      if (w.__clearTimeout) window.clearTimeout = w.__clearTimeout
+      const late = (w.__heldTimers?.splice(0) ?? []) as { cb: (...args: unknown[]) => void; args: unknown[] }[]
+      late.forEach(h => h.cb(...h.args))
+      return late.length
+    })
+  const firstLayout = (before: number, action: 'none' | 'hand' | 'up' | 'hold' = 'none') =>
     page.evaluate(
       ({ before, action }) =>
         new Promise<{ count: number; top: number; at: boolean; inBand: boolean; held: boolean; pushed: boolean | null; heldTimers: number }>((resolve, reject) => {
@@ -151,6 +160,10 @@ test('a change of the document width scrolls the item the query names back into 
                   const held = Math.abs(document.body.scrollTop - position) <= 2
                   const count = w.__layoutCount as number
                   let pushed: boolean | null = null
+                  if (action == 'hold') {
+                    resolve({ count, top, at, inBand, held, pushed, heldTimers: (w.__heldTimers?.length as number) ?? 0 })
+                    return
+                  }
                   if (action == 'hand') document.body.scrollTo(0, header)
                   if (action == 'up') {
                     const index = w._history_index as number // the Up's entry is the next index (the entry the row's Back left ahead goes)
@@ -269,6 +282,167 @@ test('a change of the document width scrolls the item the query names back into 
   await page.waitForTimeout(300) // the correction's flush (two frames) would have scrolled by now
   await nearTop(page, 'the scroll by hand survives the second layout')
   expect(await inBand(), 'the leaf out of view at the top: the second layout had something to correct').toBe(false)
+  // 4b. nested wheel with unchanged root position (alongside the real scroll-away control above): wheeling
+  // inside a scrollable code block bumps readerScrollSeq via window capture without moving document.body;
+  // unfocused reflowCorrecting keeps the position/expiry rule so the second correction still restores the leaf
+  const before4b = await reflowTo(S)
+  const first4b = await firstLayout(before4b, 'hold')
+  try {
+    await rootFollows(S)
+    expect([first4b.count, first4b.at, first4b.held], 'nested-wheel premise: first correction landed, second layout held').toEqual([before4b + 1, true, true])
+    const box = await page.evaluate(() => {
+      const content = document.querySelector<HTMLElement>('.super-container.target .item > .content')!
+      const pre = document.createElement('pre')
+      pre.id = 'e2e-nested-wheel'
+      pre.style.cssText = 'position:absolute;top:0;right:0;width:220px;height:60px;overflow-y:auto;overscroll-behavior:contain;z-index:10;margin:0;padding:4px'
+      pre.textContent = Array.from({ length: 24 }, (_, i) => `nested code line ${i + 1}`).join('\n')
+      content.style.position = 'relative'
+      content.appendChild(pre)
+      const r = pre.getBoundingClientRect()
+      const w = window as any
+      return {
+        x: Math.round((r.left + r.right) / 2),
+        y: Math.round((r.top + r.bottom) / 2),
+        seq: (w._reader_scroll_seq as number) ?? 0,
+        bodyTop: document.body.scrollTop,
+        preTop: pre.scrollTop,
+      }
+    })
+    await page.mouse.move(box.x, box.y)
+    await page.mouse.wheel(0, 80)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            ([seqBefore, preBefore]) => {
+              const pre = document.getElementById('e2e-nested-wheel')
+              return (((window as any)._reader_scroll_seq as number) ?? 0) > seqBefore && (pre?.scrollTop ?? 0) > preBefore
+            },
+            [box.seq, box.preTop] as const,
+          ),
+        { timeout: 5_000, message: 'nested wheel scrolled code block and bumped readerScrollSeq' },
+      )
+      .toBe(true)
+    const afterWheel = await page.evaluate(() => {
+      const pre = document.getElementById('e2e-nested-wheel')
+      const res = {
+        seq: ((window as any)._reader_scroll_seq as number) ?? 0,
+        preTop: pre?.scrollTop ?? 0,
+        bodyTop: document.body.scrollTop,
+        layouts: (window as any).__layoutCount as number,
+      }
+      pre?.remove()
+      return res
+    })
+    expect(afterWheel.preTop, 'nested-wheel premise: inner code block scrolled').toBeGreaterThan(box.preTop)
+    expect(afterWheel.seq, 'nested-wheel premise: window capture bumped readerScrollSeq').toBeGreaterThan(box.seq)
+    expect(Math.abs(afterWheel.bodyTop - box.bodyTop), 'nested-wheel premise: root scrollTop stayed unchanged').toBeLessThanOrEqual(1)
+    expect(afterWheel.layouts, 'nested-wheel premise: second layout still held before release').toBe(first4b.count)
+  } finally {
+    await releaseHeld()
+  }
+  await second(before4b, 'the second layout after nested wheel')
+  await expect.poll(targetTop, { message: 'nested wheel: second layout moved the leaf up, out of the band' }).toBeLessThan(first4b.top - 225)
+  await expect.poll(inBand, { message: 'blurred reader keeps second correction after nested wheel with unchanged root position' }).toBe(true)
+  await quiet()
+  // 4c. withheld flush bookkeeping (Variant A, target unchanged): MindBox focused, leaf already in band on
+  // pass 1 -> withhold skips movement alone and still writes reflowScrollTop; wheeling away, blurring, and
+  // running an unchanged-target layout inside 2 s must stay at the departed position (an early return leaves
+  // reflowScrollTop null and pulls back to the leaf)
+  await focusMindboxInPlace(page)
+  expect(await inBand(), '4c premise: leaf in band with MindBox focused before resize').toBe(true)
+  const before4c = await reflowTo(N)
+  const first4c = await firstLayout(before4c, 'hold')
+  let departed4c = 0
+  try {
+    await rootFollows(N)
+    expect([first4c.count, first4c.inBand, first4c.held], '4c premise: first layout ran with leaf in band and MindBox focused').toEqual([before4c + 1, true, true])
+    const beforeWheel4c = await scrollTop(page)
+    await page.mouse.move(400, 400)
+    for (let i = 0; i < 3; i++) await page.mouse.wheel(0, -800)
+    await expect
+      .poll(async () => beforeWheel4c - (await scrollTop(page)), { timeout: 5_000, message: '4c: real wheel departed upward' })
+      .toBeGreaterThanOrEqual(1800)
+    expect(await inBand(), '4c premise: leaf out of band after wheel').toBe(false)
+    await blur(page)
+    departed4c = await scrollTop(page)
+    const beforeUnchanged4c = await layouts()
+    await page.evaluate(() => (window as any).__layout())
+    await expect.poll(layouts, { timeout: 5_000 }).toBeGreaterThan(beforeUnchanged4c)
+    await page.waitForTimeout(200)
+    expect(Math.abs((await scrollTop(page)) - departed4c), '4c: unchanged-target layout after wheel + blur stays at departed position').toBeLessThanOrEqual(2)
+    expect(await inBand(), '4c: did not pull back to leaf when target unchanged').toBe(false)
+  } finally {
+    await releaseHeld()
+  }
+  await second(before4c, 'the second layout after 4c wheel + blur')
+  await page.waitForTimeout(300)
+  expect(Math.abs((await scrollTop(page)) - departed4c), '4c: departed position survives held pass 2').toBeLessThanOrEqual(2)
+  expect(await inBand(), '4c: leaf remains out of band after pass 2').toBe(false)
+  // 4d. withheld flush bookkeeping (Variant B, target ID unstamped before pass 1, target moves on pass 2):
+  // stamp lastScrolledTarget to #e2e_reflow/mid outside the width window, then select stationary leaf in band
+  // (mover=false -> lastScrolledTarget stays != leaf.id). On pass 1 with MindBox focused, withhold must still
+  // write lastScrolledTarget=leaf.id alongside reflowScrollTop so a wheel + blur before pass 2 moves the leaf
+  // stays at the departed position (saving position alone lets moved bypass reflowCorrecting)
+  await resize(S)
+  await quiet(2200)
+  const sourceId = await page.evaluate(() => window._item('#e2e_source', true)!.id)
+  const midId = await page.evaluate(() => window._item('#e2e_reflow/mid', true)!.id)
+  await focusMindboxInPlace(page)
+  await mindbox(page).fill('#e2e_source')
+  await targeted(sourceId)
+  await quiet(400)
+  await focusMindboxInPlace(page)
+  await mindbox(page).fill('#e2e_reflow/mid')
+  await targeted(midId)
+  await quiet(400)
+  // Reveal the nested leaf below the tall #e2e_reflow/mid and lay out once while #e2e_reflow/mid is still
+  // target so leaf.lastVisible and leaf.lastPos are stamped (leaving lastScrolledTarget === midId).
+  if (!(await page.evaluate(leafId => !!document.getElementById('super-container-' + leafId), id))) {
+    await expand(page)
+  }
+  await expect.poll(() => page.evaluate(leafId => !!document.getElementById('super-container-' + leafId), id), { timeout: 10_000 }).toBe(true)
+  await page.evaluate(() => (window as any).__layout())
+  await quiet(400)
+  await focusMindboxInPlace(page)
+  await mindbox(page).fill('#e2e_reflow/mid/leaf')
+  await targeted(id)
+  await quiet(400)
+  const leafMoverBefore4d = await page.evaluate(leafId => !!(window as any).__items.find((it: any) => it.id == leafId)?.mover, id)
+  expect(leafMoverBefore4d, '4d premise: leaf stationary on select so lastScrolledTarget stayed != leaf.id').toBe(false)
+  // Position the leaf in band AFTER fill() (Playwright fill scrolls MindBox into view), then refocus in place.
+  await page.evaluate(leafId => {
+    const el = document.getElementById('super-container-' + leafId) as HTMLElement
+    document.body.scrollTo(0, Math.max(0, el.offsetTop - 200))
+  }, id)
+  await focusMindboxInPlace(page)
+  expect(await inBand(), '4d premise: leaf in band with MindBox focused').toBe(true)
+  const before4d = await reflowTo(N)
+  const first4d = await firstLayout(before4d, 'hold')
+  let departed4d = 0
+  try {
+    await rootFollows(N)
+    expect([first4d.count, first4d.inBand, first4d.held], '4d premise: pass 1 ran with leaf in band and MindBox focused').toEqual([before4d + 1, true, true])
+    const beforeWheel4d = await scrollTop(page)
+    await page.mouse.move(400, 400)
+    for (let i = 0; i < 3; i++) await page.mouse.wheel(0, -800)
+    await expect
+      .poll(async () => beforeWheel4d - (await scrollTop(page)), { timeout: 5_000, message: '4d: real wheel departed upward' })
+      .toBeGreaterThanOrEqual(1800)
+    expect(await inBand(), '4d premise: leaf out of band after wheel').toBe(false)
+    await blur(page)
+    departed4d = await scrollTop(page)
+  } finally {
+    await releaseHeld()
+  }
+  await second(before4d, 'the second layout after 4d wheel + blur (unstamped ID moved)')
+  await expect.poll(targetTop, { message: '4d premise: pass 2 moved the leaf up to the root column' }).toBeLessThan(first4d.top - 225)
+  const leafMoverOn4d = await page.evaluate(leafId => !!(window as any).__items.find((it: any) => it.id == leafId)?.mover, id)
+  expect(leafMoverOn4d, '4d premise: leaf flagged mover on pass 2').toBe(true)
+  await page.waitForTimeout(300)
+  expect(Math.abs((await scrollTop(page)) - departed4d), '4d: pass 2 move stays at departed position because pass 1 stamped lastScrolledTarget').toBeLessThanOrEqual(2)
+  expect(await inBand(), '4d: did not pull back to moved leaf').toBe(false)
+  await quiet()
   // 5. an Up (the scroll to the top with a history entry) after the first correction supersedes the second:
   // at 2000 the first layout corrects (the leaf back in the root's column, 2000 px lower), the Up follows four
   // frames after the correction landed, and the second layout leaves the page at the top with the entry Down
