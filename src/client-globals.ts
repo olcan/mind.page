@@ -55,7 +55,11 @@ import { initializeFirestore, memoryLocalCache, persistentLocalCache, persistent
 const emulatorCacheOptions = emulatorPersistentCacheOptions(USING_EMULATORS, () =>
   localStorage.getItem(EMULATOR_CACHE_SIZE_KEY)
 )
-initializeFirestore(firebase, {
+// Private, version-specific observation of the pinned @firebase/firestore@4.17.1 default queue
+// (`db._queue.jc`, dist/common-DgYLOK_k.esm.js:27518-27523, 27581): keep the initialized default
+// instance at setup so `index.svelte` can arm its one-shot failure-name reader without calling
+// `getFirestore` inside `firebase.onLog`.
+firebase['defaultFirestore'] = initializeFirestore(firebase, {
   localCache: isSharedOrigin(location.hostname)
     ? memoryLocalCache()
     : persistentLocalCache({ tabManager: persistentMultipleTabManager(), ...emulatorCacheOptions }),

@@ -4,6 +4,7 @@ import {
   MAX_FAULT_TOKENS,
   MAX_SHAPE_LINE_CHARS,
   createFaultNotes,
+  createQueueErrorNameReader,
   faultToken,
   formatFaultNotes,
   isQueueFailureToken,
@@ -996,12 +997,23 @@ test('dlg:listener is accepted only as a bare token, ranks with dialogs, is not 
 
 const FS_LOG = '@firebase/firestore'
 const U_HEAD = 'Firestore (12.18.0): INTERNAL UNHANDLED ERROR: '
-const fsUnhandled = (detail: unknown, extraArgs: unknown[] = []) =>
-  sdkFaultTokens(
-    typeof detail === 'string' ? `${U_HEAD} ${detail}` : U_HEAD,
-    extraArgs.length ? [U_HEAD, detail, ...extraArgs] : [U_HEAD, detail],
-    FS_LOG
-  )
+const fsUnhandled = (detail: unknown, queueErrorName?: string | null) =>
+  sdkFaultTokens(typeof detail === 'string' ? `${U_HEAD} ${detail}` : U_HEAD, [U_HEAD, detail], FS_LOG, queueErrorName)
+
+const recordOne = (detail: unknown, queueErrorName?: string | null) => {
+  let t = 10_000
+  const s = memStorage()
+  const notes = createFaultNotes(() => s, () => t)
+  for (const tok of fsUnhandled(detail, queueErrorName)) notes.note(tok)
+  notes.note('dlg:queue')
+  t = 11_000
+  notes.note('sdk:assert:b815')
+  notes.queueFailed()
+  const raw = s.data.get(FAULT_NOTE_KEY)!
+  const parsed = notes.take()
+  const line = formatFaultNotes(parsed, 100_000)!
+  return { raw, parsed, line }
+}
 
 test('sdkFaultTokens classifies Firestore unhandled shapes and isCorePipeline chains across Chromium and WebKit while preserving unchanged words', () => {
   // Real engine first lines observed in Playwright WebKit (JSC) and Playwright Chromium (V8):
@@ -1244,6 +1256,18 @@ test('isTok accepts only the closed bare shape classes and rejects injected hash
     'sdk:unhandled:str',
     'sdk:unhandled:empty',
     'sdk:unhandled:nonstr',
+    'sdk:unhandled:excl-access',
+    'sdk:unhandled:n-unknown',
+    'sdk:unhandled:n-abort',
+    'sdk:unhandled:n-quota',
+    'sdk:unhandled:n-constraint',
+    'sdk:unhandled:n-state',
+    'sdk:unhandled:n-inactive',
+    'sdk:unhandled:n-security',
+    'sdk:unhandled:n-type',
+    'sdk:unhandled:n-syntax',
+    'sdk:unhandled:n-firebase',
+    'sdk:unhandled:n-error',
   ]
   for (const tok of validBare) expect(isQueueFailureToken(tok), tok).toBe(true)
 
@@ -1278,6 +1302,24 @@ test('isTok accepts only the closed bare shape classes and rejects injected hash
     'sdk:other:str',
     'null-core',
     'undef-core',
+    // removed client words from sitting one and unlisted/malformed name labels must be rejected
+    'sdk:unhandled:lease-lost',
+    'sdk:unhandled:assert',
+    'sdk:unhandled:terminated',
+    'sdk:unhandled:base64',
+    'sdk:unhandled:key-mismatch',
+    'sdk:unhandled:ts-range',
+    'sdk:unhandled:bad-path',
+    'sdk:unhandled:fb-err',
+    'sdk:unhandled:n-custom',
+    'sdk:unhandled:n-range',
+    'sdk:unhandled:excl-access:0123abcd',
+    'sdk:unhandled:n-unknown:foo',
+    'sdk:assert:n-unknown',
+    'dlg:save-new:excl-access',
+    'sdk:other:n-error',
+    'excl-access',
+    'n-unknown',
   ]
 
   const e = { count: 1, first: 1_000, last: 1_000 }
@@ -1299,19 +1341,6 @@ test('isTok accepts only the closed bare shape classes and rejects injected hash
 })
 
 test('two distinct private details of the same shape produce identical stored keys and warnings, and markers never reach storage or log', () => {
-  const recordOne = (detail: unknown) => {
-    let t = 10_000
-    const s = memStorage()
-    const notes = createFaultNotes(() => s, () => t)
-    for (const tok of fsUnhandled(detail)) notes.note(tok)
-    notes.note('dlg:queue')
-    t = 11_000
-    notes.note('sdk:assert:b815')
-    notes.queueFailed()
-    const raw = s.data.get(FAULT_NOTE_KEY)!
-    const line = formatFaultNotes(notes.take(), 100_000)!
-    return { raw, line }
-  }
 
   const markerA = 'SECRET_ACCOUNT_A_Q9X7'
   const markerB = 'SECRET_ACCOUNT_B_M4K2'
@@ -1409,4 +1438,256 @@ test('MAX_SHAPE_LINE_CHARS boundary skips shape matching past 256 chars while st
   // A short first line followed by a long stack on line 2 still classifies normally
   const longStack = `null is not an object (evaluating 'a.b.isCorePipeline')\n${'f'.repeat(1000)}`
   expect(fsUnhandled(longStack)).toEqual(['sdk:unhandled:other', 'sdk:unhandled:null-core'])
+})
+
+const EXCL_ACCESS_MSG =
+  'Failed to obtain exclusive access to the persistence layer. To allow shared access, multi-tab synchronization has to be enabled in all tabs. If you are using `experimentalForceOwningTab:true`, make sure that only one tab has persistence enabled at any given time.'
+
+test('excl-access and all 11 queue error-name words produce exact pairs, stored keys, warnings, and byte-identical private pairs', () => {
+  const mA = 'SECRET_ACCOUNT_A_Q9X7'
+  const mB = 'SECRET_ACCOUNT_B_M4K2'
+  const pairs: Array<[string, string | null, string, string]> = [
+    [
+      'excl-access',
+      'FirebaseError',
+      `${EXCL_ACCESS_MSG}\n${mA}@https://mind.page/a.js:1:2`,
+      `FirebaseError: ${EXCL_ACCESS_MSG}\n    at ${mB} (https://mind.page/b.js:9:8)`,
+    ],
+    ['n-unknown', 'UnknownError', `The connection is closing. ${mA}`, `Connection closed ${mB}`],
+    ['n-abort', 'AbortError', `The operation was aborted. ${mA}`, `The transaction was aborted ${mB}`],
+    ['n-quota', 'QuotaExceededError', `The quota has been exceeded. ${mA}`, `Quota exceeded ${mB}`],
+    ['n-constraint', 'ConstraintError', `Key already exists in the object store ${mA}`, `Duplicate key ${mB}`],
+    ['n-state', 'InvalidStateError', `The database connection is closing. ${mA}`, `State closed ${mB}`],
+    ['n-inactive', 'TransactionInactiveError', `The transaction has finished. ${mA}`, `Inactive tx ${mB}`],
+    ['n-security', 'SecurityError', `The operation is insecure. ${mA}`, `Access denied ${mB}`],
+    ['n-type', 'TypeError', `Load failed ${mA}`, `Cannot destructure property '${mB}'`],
+    ['n-syntax', 'SyntaxError', `JSON Parse error: ${mA}`, `Unexpected token ${mB}`],
+    ['n-firebase', 'FirebaseError', `FirebaseError: custom detail ${mA}`, `Bare WebKit message ${mB}`],
+    ['n-error', 'Error', `Error: custom failure ${mA}`, `Plain message ${mB}`],
+  ]
+
+  for (const [word, qName, detailA, detailB] of pairs) {
+    const expectedKey = `sdk:unhandled:${word}`
+    expect(fsUnhandled(detailA, qName), `${word} A pair`).toEqual(['sdk:unhandled:other', expectedKey])
+    expect(fsUnhandled(detailB, qName), `${word} B pair`).toEqual(['sdk:unhandled:other', expectedKey])
+    const a = recordOne(detailA, qName)
+    const b = recordOne(detailB, qName)
+    expect(a.parsed[expectedKey], `${word}: stored key present`).toBeDefined()
+    expect(a.line, `${word}: warning includes exact count`).toContain(`${expectedKey} x1 (`)
+    expect(a.raw, `${word}: stored JSON byte-identical`).toBe(b.raw)
+    expect(a.line, `${word}: warning line byte-identical`).toBe(b.line)
+    expect(a.line.length, `${word}: fits 200-char console bound`).toBeLessThanOrEqual(200)
+    for (const leak of [mA, mB, 'SECRET', 'custom detail', 'Bare WebKit', 'custom failure']) {
+      expect(a.raw, `${word} raw leak ${leak}`).not.toContain(leak)
+      expect(a.line, `${word} line leak ${leak}`).not.toContain(leak)
+    }
+  }
+})
+
+test('exact excl-access boundaries, false matches staying str, old shape precedence, 256/257 guard, and real-record 200-char budgets', () => {
+  // Exact 263/278-unit exclusive message matches at end or any of the four JS line terminators (even without queueErrorName)
+  for (const base of [EXCL_ACCESS_MSG, `FirebaseError: ${EXCL_ACCESS_MSG}`]) {
+    expect(fsUnhandled(base), 'excl-access exact end').toEqual(['sdk:unhandled:other', 'sdk:unhandled:excl-access'])
+    for (const sep of ['\n', '\r\n', '\r', '\u2028', '\u2029']) {
+      expect(fsUnhandled(`${base}${sep}fn@app.js:1:2`), `excl-access sep ${JSON.stringify(sep)}`).toEqual([
+        'sdk:unhandled:other',
+        'sdk:unhandled:excl-access',
+      ])
+    }
+    // Suffix after the entire exclusive message is rejected (stays str without queueErrorName)
+    expect(fsUnhandled(`${base} extra`), 'excl-access trailing suffix').toEqual(['sdk:unhandled:other', 'sdk:unhandled:str'])
+    expect(fsUnhandled(`${base}.`), 'excl-access trailing dot').toEqual(['sdk:unhandled:other', 'sdk:unhandled:str'])
+  }
+
+  // Review false matches and removed Sitting-one templates all stay sdk:unhandled:str when no queueErrorName is supplied
+  const stayStr = [
+    'Failed to obtain exclusive access to the persistence layer. junk',
+    'Failed to obtain exclusive access to the persistence layer.',
+    'Timestamp seconds out of range: bananas',
+    'Invalid segment (fine). Paths must not contain // in them.',
+    'Error: FIRESTORE (9.9.9) INTERNAL ASSERTION FAILED: bogus without id',
+    'The current tab is not in the required state to perform this operation. It might be necessary to refresh the browser tab.',
+    'The client has already been terminated.',
+    'Base64DecodeError: Invalid base64 string: x',
+    'Tried to deserialize key from different project: a vs b',
+    'FirebaseError: ',
+    'FirebaseError: Connection failed.',
+  ]
+  for (const line of stayStr) {
+    expect(fsUnhandled(`${line}\nfn@app.js:1:2`), `stay str: ${line}`).toEqual(['sdk:unhandled:other', 'sdk:unhandled:str'])
+  }
+
+  // Old shape / first-word precedence wins over queueErrorName
+  expect(fsUnhandled("null is not an object (evaluating 'a.b.isCorePipeline')", 'TypeError')).toEqual([
+    'sdk:unhandled:other',
+    'sdk:unhandled:null-core',
+  ])
+  expect(fsUnhandled("undefined is not an object (evaluating 'a.foo')", 'TypeError')).toEqual([
+    'sdk:unhandled:other',
+    'sdk:unhandled:undef',
+  ])
+  expect(fsUnhandled('f is not a function', 'TypeError')).toEqual(['sdk:unhandled:other', 'sdk:unhandled:notfn'])
+  expect(fsUnhandled('', 'UnknownError')).toEqual(['sdk:unhandled:other', 'sdk:unhandled:empty'])
+  expect(fsUnhandled(new Error('x'), 'Error')).toEqual(['sdk:unhandled:other', 'sdk:unhandled:nonstr'])
+  expect(fsUnhandled('Connection to Indexed Database server lost', 'UnknownError')).toEqual(['sdk:unhandled:idb'])
+  expect(fsUnhandled("TypeError: Cannot read properties of null (reading 'isCorePipeline')", 'TypeError')).toEqual([
+    'sdk:unhandled:null-target',
+  ])
+  expect(fsUnhandled('The connection is closing. [code=unavailable]', 'UnknownError')).toEqual([
+    'sdk:unhandled:unavailable',
+  ])
+  expect(fsUnhandled('TypeError: bad state', 'TypeError')).toEqual(['sdk:unhandled:TypeError'])
+  expect(sdkFaultTokens(`${U_HEAD} The connection is closing.`, [U_HEAD, 'The connection is closing.'], '@firebase/app', 'UnknownError')).toEqual([
+    'sdk:unhandled:other',
+  ])
+
+  // 256/257 boundary: WebKit shape wins at 256; at 257 shape regex is skipped and queueErrorName refines str (or stays str)
+  const wkPrefix = "null is not an object (evaluating '"
+  const wkSuffix = "')"
+  const pad256 = 'a'.repeat(MAX_SHAPE_LINE_CHARS - wkPrefix.length - wkSuffix.length)
+  expect(fsUnhandled(`${wkPrefix}${pad256}${wkSuffix}`, 'TypeError')).toEqual(['sdk:unhandled:other', 'sdk:unhandled:null'])
+  expect(fsUnhandled(`${wkPrefix}${pad256}a${wkSuffix}`, 'TypeError')).toEqual([
+    'sdk:unhandled:other',
+    'sdk:unhandled:n-type',
+  ])
+  expect(fsUnhandled(`${wkPrefix}${pad256}a${wkSuffix}`)).toEqual(['sdk:unhandled:other', 'sdk:unhandled:str'])
+
+  // Unlisted or prototype queueErrorName falls back to str
+  for (const badName of ['CustomSecretError', 'RangeError', '__proto__', 'constructor', 'toString', '']) {
+    expect(fsUnhandled('The connection is closing.', badName), `unlisted ${badName}`).toEqual([
+      'sdk:unhandled:other',
+      'sdk:unhandled:str',
+    ])
+  }
+
+  // Both 2026-12-22 real-use records stay within the 200-char console publication bound with the longest new words
+  const rec0657 = (word: string): FaultRecord => ({
+    'dlg:queue': { count: 1, first: 97_000, last: 97_000 },
+    'sdk:unhandled:other': { count: 1, first: 97_000, last: 97_000 },
+    [`sdk:unhandled:${word}`]: { count: 1, first: 97_000, last: 97_000 },
+    'sdk:assert:b815': { count: 6, first: 97_000, last: 99_000 },
+    'vis:hidden:0-10s': { count: 1, first: 97_000, last: 97_000 },
+    'sdk:other': { count: 1, first: 97_000, last: 97_000 },
+    pagehide: { count: 1, first: 99_000, last: 99_000 },
+  })
+  const rec0741 = (word: string): FaultRecord => ({
+    'dlg:queue': { count: 1, first: 85_000, last: 85_000 },
+    'sdk:unhandled:other': { count: 1, first: 85_000, last: 85_000 },
+    [`sdk:unhandled:${word}`]: { count: 1, first: 85_000, last: 85_000 },
+    'sdk:assert:b815': { count: 9, first: 86_000, last: 88_000 },
+    'vis:hidden:0-10s': { count: 1, first: 85_000, last: 85_000 },
+    pagehide: { count: 1, first: 88_000, last: 88_000 },
+  })
+  expect(formatFaultNotes(rec0657('str'), 100_000)!.length).toBe(184)
+  expect(formatFaultNotes(rec0741('str'), 100_000)!.length).toBe(172)
+  for (const w of ['n-unknown', 'n-constraint', 'excl-access']) {
+    expect(formatFaultNotes(rec0657(w), 100_000)!.length, `06:57 ${w}`).toBeLessThanOrEqual(200)
+    expect(formatFaultNotes(rec0741(w), 100_000)!.length, `07:41 ${w}`).toBeLessThanOrEqual(200)
+  }
+})
+
+test('createQueueErrorNameReader reads once from the captured healthy queue and falls back on two queues, replacement, prior failure, throwing getters, and unknown names', () => {
+  const fatalArgs = (detail = 'The connection is closing.') => [U_HEAD, detail]
+
+  // 1. Healthy queue: non-fatal logs do not disarm; first fatal log reads name and disarms even for subsequent calls
+  const q1: { jc: unknown } = { jc: null }
+  const db1 = { _queue: q1 }
+  const read1 = createQueueErrorNameReader(db1)
+  expect(read1(['Firestore (12.18.0): AsyncQueue', 'Failed to persist write: x'], FS_LOG)).toBeNull()
+  expect(read1(['Firestore (12.18.0): FIRESTORE (12.18.0) INTERNAL ASSERTION FAILED: x (ID: b815)'], FS_LOG)).toBeNull()
+  expect(read1(fatalArgs(), '@firebase/app')).toBeNull()
+  q1.jc = new DOMException('The connection is closing.', 'UnknownError')
+  expect(read1(fatalArgs(), FS_LOG), 'first fatal read succeeds').toBe('UnknownError')
+  expect(read1(fatalArgs(), FS_LOG), 'second fatal read disarmed (one-shot)').toBeNull()
+
+  // 2. Disarms even when the first fatal error needs no refinement (e.g. idb), protecting against a later second-db error
+  const qNoRef: { jc: unknown } = { jc: null }
+  const readNoRef = createQueueErrorNameReader({ _queue: qNoRef })
+  qNoRef.jc = new DOMException('Connection to Indexed Database server lost', 'UnknownError')
+  const firstName = readNoRef(fatalArgs('Connection to Indexed Database server lost'), FS_LOG)
+  expect(fsUnhandled('Connection to Indexed Database server lost', firstName)).toEqual(['sdk:unhandled:idb'])
+  // Second database logs a nameless error later while qNoRef.jc still holds UnknownError -> must stay str
+  const secondName = readNoRef(fatalArgs('The connection is closing.'), FS_LOG)
+  expect(secondName, 'disarmed after first fatal even when unrefined').toBeNull()
+  expect(fsUnhandled('The connection is closing.', secondName)).toEqual(['sdk:unhandled:other', 'sdk:unhandled:str'])
+
+  // 3. Two queues: db2 fails first while db1._queue.jc is still null -> falls back and disarms before db1 fails
+  const qDefault: { jc: unknown } = { jc: null }
+  const qOther: { jc: unknown } = { jc: null }
+  const readTwo = createQueueErrorNameReader({ _queue: qDefault })
+  qOther.jc = new DOMException('The connection is closing.', 'AbortError')
+  expect(readTwo(fatalArgs(), FS_LOG), 'second queue failing first yields null').toBeNull()
+  qDefault.jc = new DOMException('The connection is closing.', 'UnknownError')
+  expect(readTwo(fatalArgs(), FS_LOG), 'disarmed after ambiguous first fatal').toBeNull()
+
+  // 4. Replaced queue (simulating db._terminate() rotating _queue): falls back even when new or old queue holds a failure
+  const qOrig: { jc: unknown } = { jc: null }
+  const dbRot: { _queue: { jc: unknown } } = { _queue: qOrig }
+  const readRot = createQueueErrorNameReader(dbRot)
+  const qNew: { jc: unknown } = { jc: new DOMException('The connection is closing.', 'UnknownError') }
+  qOrig.jc = new DOMException('The connection is closing.', 'AbortError')
+  dbRot._queue = qNew
+  expect(readRot(fatalArgs(), FS_LOG), 'replaced queue falls back').toBeNull()
+
+  // 5. Already-failed queue at setup: disarmed immediately
+  const readAlready = createQueueErrorNameReader({
+    _queue: { jc: new DOMException('pre-existing', 'UnknownError') },
+  })
+  expect(readAlready(fatalArgs(), FS_LOG), 'already-failed queue falls back').toBeNull()
+
+  // 6. Missing / malformed fields and non-string / unlisted names all fall back safely
+  for (const badDb of [null, undefined, {}, { _queue: null }, { _queue: {} }, { _queue: { jc: undefined } }]) {
+    expect(createQueueErrorNameReader(badDb)(fatalArgs(), FS_LOG)).toBeNull()
+  }
+  for (const badFailure of ['raw string', 42, { name: 123 }, { name: 'CustomUnlistedError' }, { name: 'RangeError' }]) {
+    const qBad: { jc: unknown } = { jc: null }
+    const r = createQueueErrorNameReader({ _queue: qBad })
+    qBad.jc = badFailure
+    expect(r(fatalArgs(), FS_LOG), `bad failure ${JSON.stringify(badFailure)}`).toBeNull()
+  }
+
+  // 7. Throwing getters at every level (_queue at setup, _queue on log, jc at setup, jc on log, failure.name on log)
+  const dbThrowSetup = Object.defineProperty({}, '_queue', {
+    get() {
+      throw new Error('boom _queue setup')
+    },
+  })
+  expect(createQueueErrorNameReader(dbThrowSetup)(fatalArgs(), FS_LOG)).toBeNull()
+
+  let queueReads = 0
+  const qStable: { jc: unknown } = { jc: null }
+  const dbThrowOnLog = Object.defineProperty({}, '_queue', {
+    get() {
+      if (++queueReads > 1) throw new Error('boom _queue log')
+      return qStable
+    },
+  })
+  const readThrowQueueLog = createQueueErrorNameReader(dbThrowOnLog)
+  qStable.jc = new DOMException('x', 'UnknownError')
+  expect(readThrowQueueLog(fatalArgs(), FS_LOG)).toBeNull()
+
+  const qThrowSetup = Object.defineProperty({}, 'jc', {
+    get() {
+      throw new Error('boom jc setup')
+    },
+  })
+  expect(createQueueErrorNameReader({ _queue: qThrowSetup })(fatalArgs(), FS_LOG)).toBeNull()
+
+  let jcReads = 0
+  const qThrowOnLog = Object.defineProperty({}, 'jc', {
+    get() {
+      if (++jcReads > 1) throw new Error('boom jc log')
+      return null
+    },
+  })
+  expect(createQueueErrorNameReader({ _queue: qThrowOnLog })(fatalArgs(), FS_LOG)).toBeNull()
+
+  const qThrowName: { jc: unknown } = { jc: null }
+  const readThrowName = createQueueErrorNameReader({ _queue: qThrowName })
+  qThrowName.jc = Object.defineProperty({}, 'name', {
+    get() {
+      throw new Error('boom name')
+    },
+  })
+  expect(readThrowName(fatalArgs(), FS_LOG)).toBeNull()
 })

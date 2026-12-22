@@ -41,7 +41,35 @@ const NULL_TARGET_WEBKIT =
   /^null is not an object \(evaluating '[$_\p{ID_Start}][$_\p{ID_Continue}\u200C\u200D]*\.isCorePipeline'\)$/u
 // Closed set of detail first-line shapes for Firestore's fatal unhandled-error line.
 // Fixed closed-vocabulary words only: nothing from the detail (and no hash of it) is ever stored or logged.
-const SHAPE_CLASSES = new Set(['null-core', 'undef-core', 'null', 'undef', 'notfn', 'str', 'empty', 'nonstr'])
+const QUEUE_ERROR_NAMES: ReadonlyMap<string, string> = new Map([
+  ['UnknownError', 'n-unknown'],
+  ['AbortError', 'n-abort'],
+  ['QuotaExceededError', 'n-quota'],
+  ['ConstraintError', 'n-constraint'],
+  ['InvalidStateError', 'n-state'],
+  ['TransactionInactiveError', 'n-inactive'],
+  ['SecurityError', 'n-security'],
+  ['TypeError', 'n-type'],
+  ['SyntaxError', 'n-syntax'],
+  ['FirebaseError', 'n-firebase'],
+  ['Error', 'n-error'],
+])
+const SHAPE_CLASSES = new Set([
+  'null-core',
+  'undef-core',
+  'null',
+  'undef',
+  'notfn',
+  'str',
+  'empty',
+  'nonstr',
+  'excl-access',
+  ...QUEUE_ERROR_NAMES.values(),
+])
+// Exact 263/278-unit exclusive-access message from installed @firebase/firestore@4.17.1 (common-DgYLOK_k.esm.js:21342).
+const EXCL_ACCESS_MSG =
+  'Failed to obtain exclusive access to the persistence layer. To allow shared access, multi-tab synchronization has to be enabled in all tabs. If you are using `experimentalForceOwningTab:true`, make sure that only one tab has persistence enabled at any given time.'
+const EXCL_ACCESS_CR = `FirebaseError: ${EXCL_ACCESS_MSG}`
 const JS_IDENT = '[$_\\p{ID_Start}][$_\\p{ID_Continue}\\u200C\\u200D]*'
 const SHAPE_NULL_CORE_WEBKIT = new RegExp(
   `^null is not an object \\(evaluating '${JS_IDENT}(?:\\.${JS_IDENT})*\\.isCorePipeline'\\)$`,
@@ -63,13 +91,19 @@ const SHAPE_NOTFN_WEBKIT = /^(?![A-Za-z][A-Za-z0-9]*:\s)\S.* is not a function(?
 
 const num = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x)
 
+const isLineTerm = (c: number): boolean => c === 10 || c === 13 || c === 0x2028 || c === 0x2029
+
 function firstLineOf(s: string): string {
   const end = Math.min(s.length, MAX_SHAPE_LINE_CHARS + 1)
   for (let i = 0; i < end; i++) {
-    const c = s.charCodeAt(i)
-    if (c === 10 || c === 13 || c === 0x2028 || c === 0x2029) return s.slice(0, i)
+    if (isLineTerm(s.charCodeAt(i))) return s.slice(0, i)
   }
   return s
+}
+
+function isExactFirstLine(s: string, expected: string): boolean {
+  if (!s.startsWith(expected)) return false
+  return s.length === expected.length || isLineTerm(s.charCodeAt(expected.length))
 }
 
 function isNullTargetDetail(detail: unknown): boolean {
@@ -224,7 +258,43 @@ export function sdkFaultToken(msg: unknown, args?: unknown[], type?: unknown): s
   return k === 'sdk:other' && s === 'other' ? 'sdk:other' : `${k}:${s}`
 }
 
-function unhandledDetailToken(tok: string, detail: unknown): string | null {
+// Private, version-specific one-shot observation of the pinned @firebase/firestore@4.17.1 default queue
+// (`db._queue.jc`, dist/common-DgYLOK_k.esm.js:27314, 27518-27523, 27581). Not a public API and not
+// per-client attribution across multiple Firestore instances; every miss falls back unchanged.
+export function createQueueErrorNameReader(db: unknown): (args?: unknown[], type?: unknown) => string | null {
+  let queue: Record<string, unknown> | null = null
+  let armed = false
+  try {
+    if (db != null && (typeof db === 'object' || typeof db === 'function')) {
+      const q = (db as Record<string, unknown>)._queue
+      if (q != null && (typeof q === 'object' || typeof q === 'function') && (q as Record<string, unknown>).jc === null) {
+        queue = q as Record<string, unknown>
+        armed = true
+      }
+    }
+  } catch {
+    queue = null
+    armed = false
+  }
+
+  return (args?: unknown[], type?: unknown): string | null => {
+    const head = Array.isArray(args) ? args[0] : undefined
+    if (type !== '@firebase/firestore' || typeof head !== 'string' || !UNHANDLED_HEAD.test(head)) return null
+    if (!armed || !queue) return null
+    armed = false
+    try {
+      if ((db as Record<string, unknown>)._queue !== queue) return null
+      const failure = queue.jc
+      if (failure == null || (typeof failure !== 'object' && typeof failure !== 'function')) return null
+      const name = (failure as Record<string, unknown>).name
+      return typeof name === 'string' && QUEUE_ERROR_NAMES.has(name) ? name : null
+    } catch {
+      return null
+    }
+  }
+}
+
+function unhandledDetailToken(tok: string, detail: unknown, queueErrorName?: string | null): string | null {
   if (tok === 'sdk:unhandled:TypeError') {
     if (typeof detail !== 'string') return null
     const line = firstLineOf(detail)
@@ -245,8 +315,14 @@ function unhandledDetailToken(tok: string, detail: unknown): string | null {
   if (typeof detail !== 'string') return 'sdk:unhandled:nonstr'
   const line = firstLineOf(detail)
   if (!line) return 'sdk:unhandled:empty'
-  if (line.length > MAX_SHAPE_LINE_CHARS) return 'sdk:unhandled:str'
-  const cls = SHAPE_NULL_CORE_WEBKIT.test(line)
+  const named = typeof queueErrorName === 'string' ? QUEUE_ERROR_NAMES.get(queueErrorName) : undefined
+  if (line.length > MAX_SHAPE_LINE_CHARS) {
+    if (isExactFirstLine(line, EXCL_ACCESS_MSG) || isExactFirstLine(line, EXCL_ACCESS_CR)) {
+      return 'sdk:unhandled:excl-access'
+    }
+    return `sdk:unhandled:${named ?? 'str'}`
+  }
+  const shape = SHAPE_NULL_CORE_WEBKIT.test(line)
     ? 'null-core'
     : SHAPE_UNDEF_CORE_WEBKIT.test(line)
       ? 'undef-core'
@@ -256,16 +332,21 @@ function unhandledDetailToken(tok: string, detail: unknown): string | null {
           ? 'undef'
           : SHAPE_NOTFN_WEBKIT.test(line)
             ? 'notfn'
-            : 'str'
-  return `sdk:unhandled:${cls}`
+            : null
+  return `sdk:unhandled:${shape ?? named ?? 'str'}`
 }
 
-export function sdkFaultTokens(msg: unknown, args?: unknown[], type?: unknown): string[] {
+export function sdkFaultTokens(
+  msg: unknown,
+  args?: unknown[],
+  type?: unknown,
+  queueErrorName?: string | null
+): string[] {
   const tok = sdkFaultToken(msg, args, type)
   const a = Array.isArray(args) ? args : []
   const head = a[0]
   if (type === '@firebase/firestore' && typeof head === 'string' && UNHANDLED_HEAD.test(head)) {
-    const detail = unhandledDetailToken(tok, a[1])
+    const detail = unhandledDetailToken(tok, a[1], queueErrorName)
     if (detail) return [tok, detail]
   }
   return [tok]

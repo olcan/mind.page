@@ -11460,7 +11460,7 @@
   import { authStateAction } from '../session'
   import { layoutItems, regroupMovesReader } from '../layout'
   import { createConsoleRecord } from '../console_record'
-  import { createFaultNotes, faultToken, formatFaultNotes, isQueueFailureToken, sdkFaultTokens } from '../fault_note'
+  import { createFaultNotes, createQueueErrorNameReader, faultToken, formatFaultNotes, isQueueFailureToken, sdkFaultTokens } from '../fault_note'
   import { BUSY_STEPS, createBusyRecord } from '../busy_record'
   import { resolveEmbedPath, resolvePreviewEmbeds, watchRepoOnce } from '../preview_embeds'
 
@@ -15624,6 +15624,10 @@
     )
   }
   let firebase_errors = 0
+  // Private, version-specific one-shot observation of the pinned @firebase/firestore@4.17.1 default
+  // queue (`db._queue.jc.name`), captured at setup outside `onLog` (never calling `getFirestore`
+  // inside the hook). Every miss falls back unchanged to today's word.
+  const readQueueErrorName = isClient ? createQueueErrorNameReader(firebase?.defaultFirestore) : () => null
   if (isClient)
     firebase.onLog(({ level, message, args, type }) => {
       // the SDK calls this hook synchronously from its own logging, before its default logger: an
@@ -15637,7 +15641,11 @@
           // bump also invalidates any authoritative grant already queued behind applications.
           // first, before the optional diagnostics below
           revokeHiddenAuthority()
-          const toks = sdkFaultTokens(message, args, type)
+          let queueErrorName: string | null = null
+          try {
+            queueErrorName = readQueueErrorName(args, type)
+          } catch {}
+          const toks = sdkFaultTokens(message, args, type, queueErrorName)
           for (const tok of toks) faultNotes.note(tok)
           if (type === '@firebase/firestore' && toks.some(isQueueFailureToken)) onQueueFailure()
         }

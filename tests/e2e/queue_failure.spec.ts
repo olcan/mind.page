@@ -45,10 +45,10 @@ async function setVisibility(page: Page, state: 'hidden' | 'visible') {
 //   raw DOMException escapes IndexedDbTransactionError handlers and kills AsyncQueue permanently.
 // - tx_throw_open_onerror_unknown: transaction throws UnknownError and open() fails asynchronously
 //   via IDBOpenDBRequest.onerror so SimpleDb wraps both into IndexedDbTransactionError (retried).
-async function breakIndexedDB(page: Page, mode: FailMode, errMsg = MSG_LOST) {
+async function breakIndexedDB(page: Page, mode: FailMode, errMsg = MSG_LOST, errName = 'UnknownError') {
   await page.evaluate(
-    ([m, msg]) => {
-      const makeErr = () => new DOMException(msg, 'UnknownError')
+    ([m, msg, name]) => {
+      const makeErr = () => new DOMException(msg, name)
       if (m === 'sync_tx_and_open') {
         IDBDatabase.prototype.transaction = function () {
           throw makeErr()
@@ -81,7 +81,7 @@ async function breakIndexedDB(page: Page, mode: FailMode, errMsg = MSG_LOST) {
         return target as unknown as IDBOpenDBRequest
       }
     },
-    [mode, errMsg] as const
+    [mode, errMsg, errName] as const
   )
 }
 
@@ -260,9 +260,9 @@ test('secondary queue failure warns once with vis:none, and an already-answered 
 }) => {
   const { context, page1, page2 } = await openPhonePair(browser)
   try {
-    // 1. Break IndexedDB on secondary page with a neutral message (no IndexedDB wording -> sdk:unhandled:other + sdk:unhandled:str)
+    // 1a. Break IndexedDB on secondary page with UnknownError + neutral message: one-shot queue name read gives n-unknown
     const neutralMsg = 'The connection is closing.'
-    await breakIndexedDB(page2, 'sync_tx_and_open', neutralMsg)
+    await breakIndexedDB(page2, 'sync_tx_and_open', neutralMsg, 'UnknownError')
     await page1.evaluate(() => {
       ;(window._item('#queue_note') as any).write('#queue_note\nremote from primary for secondary', '')
     })
@@ -273,14 +273,15 @@ test('secondary queue failure warns once with vis:none, and an already-answered 
     const modal2 = page2.locator('.background.visible .modal')
     await expect(modal2, 'secondary opens queue-failure question').toBeVisible({ timeout: 10_000 })
     await page2.locator('.button.cancel', { hasText: /^Later$/ }).click()
-    await expect(page2.locator('.background.visible'), 'secondary modal closes cleanly').toBeHidden()
+    await expect(page2.locator('.background.visible'), 'secondary modal closes cleanly (one prompt)').toBeHidden()
     await expect(signText2, 'secondary sign stays after Later').toBeVisible()
 
-    // Reload secondary deliberately and verify vis:none + dlg:queue + both unhandled words (other + str)
+    // Reload secondary deliberately and verify vis:none + dlg:queue + other + n-unknown (no str, no raw text)
     const priorWarns2: string[] = []
-    page2.on('console', msg => {
+    const onConsole2 = (msg: { type(): string; text(): string }) => {
       if (msg.type() === 'warning' && msg.text().includes('prior faults:')) priorWarns2.push(msg.text())
-    })
+    }
+    page2.on('console', onConsole2)
     await page2.locator('.pagehide-note button', { hasText: /^Review & reload$/ }).click()
     await expect(modal2).toBeVisible({ timeout: 5_000 })
     const load2 = page2.waitForEvent('load')
@@ -289,10 +290,41 @@ test('secondary queue failure warns once with vis:none, and an already-answered 
     await waitForApp(page2)
 
     expect(priorWarns2.length, 'secondary emits one prior-faults line after reload').toBe(1)
-    expect(priorWarns2[0]).toContain('dlg:queue x1')
-    expect(priorWarns2[0]).toContain('sdk:unhandled:other x1')
-    expect(priorWarns2[0]).toContain('sdk:unhandled:str x1')
-    expect(priorWarns2[0]).toContain('vis:none x1')
+    expect(priorWarns2[0]).toContain('dlg:queue x1 (')
+    expect(priorWarns2[0]).toContain('sdk:unhandled:other x1 (')
+    expect(priorWarns2[0]).toContain('sdk:unhandled:n-unknown x1 (')
+    expect(priorWarns2[0]).not.toContain('sdk:unhandled:str')
+    expect(priorWarns2[0]).toContain('vis:none x1 (')
+    expect(priorWarns2[0]).not.toContain(neutralMsg)
+    expect(priorWarns2[0]!.length).toBeLessThanOrEqual(200)
+
+    // 1b. Separate fallback case: an unlisted error name falls back to sdk:unhandled:str and still prompts once
+    priorWarns2.length = 0
+    const unlistedName = 'CustomUnlistedError'
+    await breakIndexedDB(page2, 'sync_tx_and_open', neutralMsg, unlistedName)
+    await page1.evaluate(() => {
+      ;(window._item('#queue_note') as any).write('#queue_note\nremote fallback check for secondary', '')
+    })
+    await waitWritesSettled(page1, '#queue_note')
+
+    await expect(signText2, 'fallback case shows queue-failure sign').toBeVisible({ timeout: 15_000 })
+    await expect(modal2, 'fallback case opens one queue-failure question').toBeVisible({ timeout: 10_000 })
+    await page2.locator('.button.cancel', { hasText: /^Later$/ }).click()
+    await expect(page2.locator('.background.visible'), 'fallback modal closes cleanly (one prompt)').toBeHidden()
+    await page2.locator('.pagehide-note button', { hasText: /^Review & reload$/ }).click()
+    await expect(modal2).toBeVisible({ timeout: 5_000 })
+    const loadFallback = page2.waitForEvent('load')
+    await page2.locator('.button.extra', { hasText: /^Reload$/ }).click().catch(() => {})
+    await loadFallback
+    await waitForApp(page2)
+
+    expect(priorWarns2.length, 'fallback reload emits one prior-faults line').toBe(1)
+    expect(priorWarns2[0]).toContain('dlg:queue x1 (')
+    expect(priorWarns2[0]).toContain('sdk:unhandled:other x1 (')
+    expect(priorWarns2[0]).toContain('sdk:unhandled:str x1 (')
+    expect(priorWarns2[0]).not.toContain('sdk:unhandled:n-')
+    expect(priorWarns2[0]).toContain('vis:none x1 (')
+    expect(priorWarns2[0]).not.toContain(unlistedName)
     expect(priorWarns2[0]).not.toContain(neutralMsg)
     expect(priorWarns2[0]!.length).toBeLessThanOrEqual(200)
 
