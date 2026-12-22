@@ -1,6 +1,6 @@
 import { expect, test, type Page, type Route } from '@playwright/test'
 import { focusMindbox, mindbox } from './editor_helpers.js'
-import { SCROLLER_CHOOSER_ID, SCROLLER_INVITE_KEY } from '../../src/scroller_trial.js'
+import { PUBLISHER_UID, SCROLLER_CHOOSER_ID, SCROLLER_INVITE_KEY, SCROLLER_PREF_KEY } from '../../src/scroller_trial.js'
 import {
   ADMIN,
   ALICE,
@@ -106,6 +106,25 @@ async function waitAllSaved(page: Page) {
       { timeout: 30_000 },
     )
     .toBe(true)
+}
+
+// deleteItem splices the item out of `items` synchronously and fires an unawaited `deleteDoc`, so
+// waitAllSaved ignores it; wait for Firestore's pending writes (IndexedDB cache + server ack) and
+// confirm the document is gone from the emulator before any reload can resurrect it.
+async function deleteItemAndWait(page: Page, label: string) {
+  const savedId = await page.evaluate(async lbl => {
+    const it = window._item(lbl, true)
+    const id = it?.saved_id ? String(it.saved_id) : null
+    if (!it || !id) return null
+    if (!it.delete(false)) return null
+    await window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase))
+    return id
+  }, label)
+  expect(savedId, `${label} deleted with a persisted id`).toBeTruthy()
+  await expect
+    .poll(async () => (await firestore().collection('items').doc(savedId!).get()).exists, { timeout: 30_000 })
+    .toBe(false)
+  await waitAllSaved(page)
 }
 
 async function runMindboxCommand(page: Page, cmd: string) {
@@ -252,8 +271,7 @@ test('lifecycle: /_scroller refuses ineligible/dirty/pending/owed-hidden/stale s
     )
     expect(staleAlert).toContain('#todoer')
     expect(await page.evaluate(k => sessionStorage.getItem(k), SCROLLER_INVITE_KEY)).toBeNull()
-    await page.evaluate(() => window._item('#todoer', true)?.delete(false))
-    await waitAllSaved(page)
+    await deleteItemAndWait(page, '#todoer')
 
     // 3e. MindBox holding text no longer blocks /_scroller: a confirmed inline command link runs while
     //     the box holds plain-text 'scdraft' (not stored in the URL hash, so the reload clears the box
@@ -2522,5 +2540,331 @@ test('WebKit: Page mode with #key_buttons and #todoer keeps native scroll anchor
     expect(pageErrors, 'no unexpected pageerrors').toEqual([])
   } finally {
     await cleanupAccount(adminSnapshot)
+  }
+})
+
+test('remembered Page flow: real taps with both options, reload, ?scroller=body override & clean resume, interrupted start, chooser Reset, stale warning, and direct Reset via app modal', async ({
+  browser,
+  browserName,
+}) => {
+  const adminSnapshot = await snapshotAccount(ADMIN.uid)
+  let settling = false
+  const pageErrors: string[] = []
+  const isAbort = makeWebKitAbortFilter(browserName, () => settling)
+  const ctx = await browser.newContext()
+  await ctx.addInitScript(() => {
+    try {
+      if (sessionStorage.getItem('e2e_stall_once') !== '1') return
+      sessionStorage.removeItem('e2e_stall_once')
+      ;(window as unknown as { _initialize_stall_ms?: number })._initialize_stall_ms = 60_000
+    } catch {}
+  })
+  const page = await ctx.newPage()
+  page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+  const chooser = page.locator(`#${SCROLLER_CHOOSER_ID}`)
+  const modal = page.locator('.background.visible .modal')
+
+  const waitReady = async () => {
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    await expect.poll(() => page.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+    await waitAllSaved(page)
+  }
+  const nav = async (url?: string) => {
+    settling = true
+    if (url) await page.goto(url)
+    else await page.reload()
+    await waitForApp(page)
+    settling = false
+    await expect(chooser).toHaveCount(0)
+  }
+  const openChooser = async () => {
+    await waitReady()
+    settling = true
+    await launchScroller(page)
+  }
+  const facts = () =>
+    page.evaluate(key => {
+      const raw = localStorage.getItem(key)
+      return {
+        mode: window._scroller_mode,
+        isRoot: window._scroller?.() === document.scrollingElement,
+        isBody: window._scroller?.() === document.body,
+        scrollerAttr: document.documentElement.getAttribute('data-scroller'),
+        edgeAttr: document.documentElement.getAttribute('data-scroller-hide-edge'),
+        backdropAttr: document.documentElement.getAttribute('data-scroller-hide-backdrop'),
+        pref: raw ? JSON.parse(raw) : null,
+      }
+    }, SCROLLER_PREF_KEY)
+  const bodyFacts = (pref: unknown) => ({ mode: 'body', isRoot: false, isBody: true, scrollerAttr: null, edgeAttr: null, backdropAttr: null, pref })
+  const pageFacts = (edge: boolean, backdrop: boolean, attempt: string | null = null) => ({
+    mode: 'page', isRoot: true, isBody: false, scrollerAttr: 'page', edgeAttr: edge ? '1' : null, backdropAttr: backdrop ? '1' : null,
+    pref: { v: 1, hideTopEdge: edge, hideModalBackdrop: backdrop, attempt },
+  })
+  const assertModalSyntheticRefused = async () => {
+    expect(
+      await page.evaluate(key => {
+        const btn = document.querySelector<HTMLElement>('.background.visible .modal .button.confirm')
+        btn?.click()
+        btn?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }))
+        return { visible: Boolean(document.querySelector('.background.visible .modal')), hasPref: localStorage.getItem(key) !== null }
+      }, SCROLLER_PREF_KEY),
+      'synthetic pointer/key activation refused on direct Reset',
+    ).toEqual({ visible: true, hasPref: true })
+  }
+
+  try {
+    // 1. Real command -> chooser -> both options -> synthetic Remember refused -> real tap Remember Page -> reload
+    await prepareAdminPersonal(page, '/')
+    await openChooser()
+    await expect(chooser.locator('[data-scroller-choice="reset"]')).toHaveCount(0)
+    await expect(chooser).toContainText('here')
+    await chooser.locator('[data-scroller-opt="hide-top-edge"]').check()
+    await chooser.locator('[data-scroller-opt="hide-modal-backdrop"]').check()
+    expect(
+      await page.evaluate(([id, k]) => {
+        document.getElementById(id)?.querySelector<HTMLButtonElement>('[data-scroller-choice="remember"]')?.click()
+        return { open: !!document.getElementById(id), pref: localStorage.getItem(k) }
+      }, [SCROLLER_CHOOSER_ID, SCROLLER_PREF_KEY] as const),
+    ).toEqual({ open: true, pref: null })
+    await chooser.locator('[data-scroller-choice="remember"]').click()
+    await waitForApp(page)
+    settling = false
+    await expect.poll(() => facts(), { timeout: 10_000 }).toEqual(pageFacts(true, true))
+    await nav()
+    await expect.poll(() => facts(), { timeout: 10_000 }).toEqual(pageFacts(true, true))
+
+    // 2. Forced ?scroller=body keeps URL & pref untouched; clean / resumes Page
+    await nav('/?scroller=body')
+    expect(new URL(page.url()).search).toBe('?scroller=body')
+    expect(await facts()).toEqual(bodyFacts({ v: 1, hideTopEdge: true, hideModalBackdrop: true, attempt: null }))
+    await nav('/')
+    await expect.poll(() => facts(), { timeout: 10_000 }).toEqual(pageFacts(true, true))
+
+    // 3. Interrupted start (_initialize_stall_ms) requires _init_time > 0 + pending + loader -> reopen gives Body
+    await page.evaluate(() => sessionStorage.setItem('e2e_stall_once', '1'))
+    settling = true
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await expect
+      .poll(
+        () =>
+          page.evaluate(key => {
+            const p = JSON.parse(localStorage.getItem(key) ?? 'null')
+            return {
+              attr: document.documentElement.getAttribute('data-scroller'),
+              initStarted: window._init_time > 0,
+              pending: typeof p?.attempt === 'string' && p.attempt.length > 0,
+              loadingVisible: Boolean(document.querySelector('#sapper > .loading')?.classList.contains('visible')),
+            }
+          }, SCROLLER_PREF_KEY),
+        { timeout: 15_000 },
+      )
+      .toEqual({ attr: 'page', initStarted: true, pending: true, loadingVisible: true })
+    await nav('/')
+    expect(await facts()).toMatchObject(bodyFacts({ v: 1, hideTopEdge: true, hideModalBackdrop: true }))
+    expect(typeof (await facts()).pref?.attempt).toBe('string')
+
+    // 4. Chooser pre-fills switches; synthetic Reset refused; real Reset clears + clean reload stays Body
+    await openChooser()
+    await expect(chooser.locator('[data-scroller-opt="hide-top-edge"]')).toBeChecked()
+    await expect(chooser.locator('[data-scroller-opt="hide-modal-backdrop"]')).toBeChecked()
+    expect(
+      await page.evaluate(([id, k]) => {
+        document.getElementById(id)?.querySelector<HTMLButtonElement>('[data-scroller-choice="reset"]')?.click()
+        return { open: !!document.getElementById(id), hasPref: localStorage.getItem(k) !== null }
+      }, [SCROLLER_CHOOSER_ID, SCROLLER_PREF_KEY] as const),
+    ).toEqual({ open: true, hasPref: true })
+    await chooser.locator('[data-scroller-choice="reset"]').click()
+    await waitForApp(page)
+    settling = false
+    expect(await facts()).toEqual(bodyFacts(null))
+    await nav()
+    expect(await facts()).toEqual(bodyFacts(null))
+
+    // 5. Stale item withholds ready -> reload gives Body -> stale-only direct Reset (keyboard isolation, synthetic refusal, cancel, trusted Enter)
+    await openChooser()
+    await chooser.locator('[data-scroller-opt="hide-top-edge"]').check()
+    await chooser.locator('[data-scroller-choice="remember"]').click()
+    await waitForApp(page)
+    settling = false
+    await waitReady()
+    await expect.poll(() => facts(), { timeout: 10_000 }).toEqual(pageFacts(true, false))
+    await page.evaluate(() => void window._create('#todoer\n```js\nfunction old() { return document.body.scrollTop }\n```'))
+    await waitAllSaved(page)
+    await nav()
+    await expect(modal.filter({ hasText: '#todoer' })).toBeVisible({ timeout: 10_000 })
+    await expect(modal).toContainText('reload for Body')
+    expect((await facts()).mode).toBe('page')
+    expect(typeof (await facts()).pref?.attempt).toBe('string')
+    await page.keyboard.press('Escape')
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+    await nav()
+    expect((await facts()).mode).toBe('body')
+    await waitReady()
+
+    const initBeforeStaleReset = await page.evaluate(() => window._init_time)
+    await runMindboxCommand(page, '/_scroller')
+    await expect(modal.filter({ hasText: '#todoer' })).toBeVisible({ timeout: 10_000 })
+    expect(await page.evaluate(() => window._init_time)).toBe(initBeforeStaleReset)
+    await page.keyboard.press('Space')
+    await page.keyboard.type('x')
+    expect(await page.evaluate(() => ({ box: (document.getElementById('textarea-mindbox') as HTMLTextAreaElement)?.value, edits: document.querySelectorAll('.container.editing').length }))).toEqual({ box: '', edits: 0 })
+    await assertModalSyntheticRefused()
+    await page.keyboard.press('Escape')
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+    expect(await page.evaluate(k => localStorage.getItem(k) !== null, SCROLLER_PREF_KEY), 'cancel preserves pref').toBe(true)
+
+    await runMindboxCommand(page, '/_scroller')
+    await expect(modal.filter({ hasText: '#todoer' })).toBeVisible({ timeout: 10_000 })
+    await page.keyboard.press('Enter')
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+    expect(await page.evaluate(k => localStorage.getItem(k), SCROLLER_PREF_KEY), 'trusted Enter clears pref').toBeNull()
+    expect(await page.evaluate(() => window._init_time)).toBe(initBeforeStaleReset)
+    await deleteItemAndWait(page, '#todoer')
+
+    // 6. Direct Reset from ?scroller=body (trusted pointer click) clears in place; clean / stays Body
+    await openChooser()
+    await chooser.locator('[data-scroller-choice="remember"]').click()
+    await waitForApp(page)
+    settling = false
+    await expect.poll(() => facts(), { timeout: 10_000 }).toEqual(pageFacts(false, false))
+    await nav('/?scroller=body')
+    await waitReady()
+    const initBeforeUrlReset = await page.evaluate(() => window._init_time)
+    await runMindboxCommand(page, '/_scroller')
+    await expect(modal.filter({ hasText: '?scroller=body' })).toBeVisible({ timeout: 10_000 })
+    await assertModalSyntheticRefused()
+    await modal.locator('.button.confirm').click()
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+    expect(await page.evaluate(() => window._init_time)).toBe(initBeforeUrlReset)
+    expect(await page.evaluate(k => localStorage.getItem(k), SCROLLER_PREF_KEY)).toBeNull()
+    await nav('/')
+    expect(await facts()).toEqual(bodyFacts(null))
+    expect(pageErrors, 'no unexpected pageerrors').toEqual([])
+  } finally {
+    await ctx.close()
+    await cleanupAccount(adminSnapshot)
+  }
+})
+
+test('startup safety: sign-out while chooser waits restarts anonymous in Body, cached publisher with real Alice auth restarts in Body, and failed ready write alerts visibly', async ({
+  browser,
+  browserName,
+}) => {
+  const adminSnapshot = await snapshotAccount(ADMIN.uid)
+  const aliceSnapshot = await snapshotAccount(ALICE.uid)
+  let settling = false
+  const pageErrors: string[] = []
+  const isAbort = makeWebKitAbortFilter(browserName, () => settling)
+  const ctx = await browser.newContext()
+  await ctx.addInitScript(() => {
+    try {
+      if (sessionStorage.getItem('e2e_fail_ready_once') !== '1') return
+      sessionStorage.removeItem('e2e_fail_ready_once')
+      const origSet = Storage.prototype.setItem
+      Storage.prototype.setItem = function (k: string, v: string) {
+        if (k === 'mindpage_scroller_v1' && v.includes('"attempt":null')) throw new Error('QuotaExceededError')
+        return origSet.call(this, k, v)
+      }
+    } catch {}
+  })
+  const page = await ctx.newPage()
+  page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+
+  try {
+    // 1. Failed ready write reports visibly and leaves pending -> next reload returns to Body
+    await prepareAdminPersonal(page, '/')
+    await expect.poll(() => page.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+    await waitAllSaved(page)
+    settling = true
+    const chooser = await launchScroller(page)
+    await chooser.locator('[data-scroller-choice="remember"]').click()
+    await waitForApp(page)
+    settling = false
+    await expect.poll(() => page.evaluate(k => JSON.parse(localStorage.getItem(k) ?? 'null')?.attempt, SCROLLER_PREF_KEY)).toBeNull()
+
+    await page.evaluate(() => sessionStorage.setItem('e2e_fail_ready_once', '1'))
+    settling = true
+    await page.reload()
+    await waitForApp(page)
+    settling = false
+    const failModal = page.locator('.background.visible .modal').filter({ hasText: 'Could not finish saving Page mode here' })
+    await expect(failModal).toBeVisible({ timeout: 10_000 })
+    expect(typeof (await page.evaluate(k => JSON.parse(localStorage.getItem(k) ?? 'null')?.attempt, SCROLLER_PREF_KEY))).toBe('string')
+    await page.keyboard.press('Escape')
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+    settling = true
+    await page.reload()
+    await waitForApp(page)
+    settling = false
+    expect(await page.evaluate(() => [window._scroller_mode, document.documentElement.getAttribute('data-scroller')])).toEqual(['body', null])
+
+    // 2. Sign out in second window while chooser waits -> null auth restarts in Body before anonymous notebook opens
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    await expect.poll(() => page.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+    await waitAllSaved(page)
+    const page2 = await ctx.newPage()
+    await page2.goto('/')
+    await waitForApp(page2)
+    settling = true
+    await launchScroller(page)
+    await page2.evaluate(() => window._create('/_signout', { command: true }))
+    await expect(page2.getByText('Stay Anonymous', { exact: true })).toBeVisible({ timeout: 30_000 })
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('mindpage_user'))).toBeNull()
+    await page2.close()
+    await chooser.locator('[data-scroller-choice="page"]').click()
+    await expect.poll(() => page.evaluate(() => window._init_time > 0).catch(() => false), { timeout: 30_000 }).toBe(true)
+    settling = false
+    expect(
+      await page.evaluate(() => ({ mode: window._scroller_mode, attr: document.documentElement.getAttribute('data-scroller') })),
+      'anonymous notebook restarted in Body',
+    ).toEqual({ mode: 'body', attr: null })
+
+    // 3. Cached publisher UID + real Alice auth -> cache corrected and restarted in Body before Alice's notebook opens
+    const aliceCtx = await browser.newContext()
+    const alicePage = await aliceCtx.newPage()
+    alicePage.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+    try {
+      await alicePage.goto('/')
+      await alicePage.evaluate(secret => {
+        localStorage.setItem('mindpage_secret', secret)
+        localStorage.setItem('mindpage_kdf', 'off')
+      }, secretFor(ALICE, 'alice-scroller-mismatch'))
+      await signIn(alicePage, ALICE, '/')
+      await waitForApp(alicePage)
+      await alicePage.evaluate(([pubUid, prefKey]) => {
+        localStorage.setItem('mindpage_user', JSON.stringify({ uid: pubUid, email: 'owner@mind.page' }))
+        localStorage.setItem(prefKey, JSON.stringify({ v: 1, hideTopEdge: false, hideModalBackdrop: false, attempt: null }))
+      }, [PUBLISHER_UID, SCROLLER_PREF_KEY] as const)
+      settling = true
+      await alicePage.reload()
+      const secretInput = alicePage.locator('.background.visible #modal-input')
+      await expect.poll(() => alicePage.evaluate(() => window._init_time > 0).catch(() => false), { timeout: 30_000 }).toBe(true)
+      await expect(secretInput).toBeVisible({ timeout: 15_000 })
+      await secretInput.fill('alice-scroller-mismatch')
+      await alicePage.keyboard.press('Enter')
+      await waitForApp(alicePage)
+      settling = false
+      expect(
+        await alicePage.evaluate(prefKey => {
+          const pref = JSON.parse(localStorage.getItem(prefKey) ?? 'null')
+          const cached = JSON.parse(localStorage.getItem('mindpage_user') ?? 'null')
+          return {
+            mode: window._scroller_mode,
+            attr: document.documentElement.getAttribute('data-scroller'),
+            userUid: window._user?.uid ?? null,
+            cachedUid: cached?.uid ?? null,
+            prefPending: typeof pref?.attempt === 'string' && pref.attempt.length > 0,
+          }
+        }, SCROLLER_PREF_KEY),
+      ).toEqual({ mode: 'body', attr: null, userUid: ALICE.uid, cachedUid: ALICE.uid, prefPending: true })
+    } finally {
+      await aliceCtx.close()
+    }
+    expect(pageErrors, 'no unexpected pageerrors').toEqual([])
+  } finally {
+    await ctx.close()
+    await cleanupAccount(adminSnapshot)
+    await cleanupAccount(aliceSnapshot)
   }
 })

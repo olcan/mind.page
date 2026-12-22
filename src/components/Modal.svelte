@@ -24,6 +24,7 @@
   let onExtra = () => {}
   let background = '' // can be "confirm", "cancel", or "block"; default ("") is block OR close if no confirm/cancel buttons
   let passthrough = false // pass clicks on non-input/button/_clickable elements to background?
+  let trustedConfirm = false // opt-in: require trusted activation bound to this shown modal
   let selected_images = [] // used internally for file input
   let ready_image_count = 0
   let _visible = false
@@ -66,6 +67,7 @@
     onExtra,
     background,
     passthrough,
+    trustedConfirm,
   }
 
   let inputelem: HTMLInputElement
@@ -117,6 +119,7 @@
             onExtra,
             background,
             passthrough,
+            trustedConfirm,
           } = Object.assign({ ...defaults }, options))
           // console.debug(options, confirm, cancel);
           selected_images = []
@@ -184,6 +187,7 @@
       onExtra,
       background,
       passthrough,
+      trustedConfirm,
     } = Object.assign(
       {
         content,
@@ -202,6 +206,7 @@
         onExtra,
         background,
         passthrough,
+        trustedConfirm,
       },
       options
     ))
@@ -248,6 +253,7 @@
   }
 
   function _onConfirm(e = null) {
+    if (trustedConfirm && e?.isTrusted !== true) return
     if (e?.button != null && (e.button !== 0 || e.ctrlKey)) return
     e?.stopPropagation()
     e?.preventDefault()
@@ -652,11 +658,11 @@
     setTimeout(() => {
       if (key == 'Enter') {
         if (choiceAtKey == null) {
-          _onConfirm()
+          if (!trustedConfirm || promise_visible === shownAtKey) _onConfirm(e)
         } else if (promise_visible === shownAtKey && litResetCount === resetAtKey) {
           if (choiceAtKey == 'cancel') _onCancel()
           else if (choiceAtKey == 'extra') _onExtra()
-          else if (enabledAtKey && enabled) _onConfirm()
+          else if (enabledAtKey && enabled) _onConfirm(e)
         }
       } else if (key == 'Escape') {
         if (cancel) _onCancel()

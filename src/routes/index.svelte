@@ -8,6 +8,8 @@
   // mounts on document.body
   const scrollerTrial = isClient ? getScrollerTrialState() : BODY_SCROLLER_STATE
   const pageScrollMode = isClient && scrollerTrial.mode === 'page'
+  let scrollerPendingRaw = isClient && pageScrollMode ? getScrollerPendingRaw() : null
+  let staleScrollerLabels: string[] | null = null
   const scroller: HTMLElement | null = isClient
     ? pageScrollMode
       ? ((document.scrollingElement as HTMLElement | null) ?? document.documentElement)
@@ -2670,6 +2672,19 @@
   let headerdiv
   let consolediv
   let headerScrolled = false
+  let loadingVisible = true
+  $: loadingVisible = !user || !initialized || !headerScrolled || renderingVisibleItems || signingIn || signingOut || reloading
+  $: if (isClient && scrollerPendingRaw && !loadingVisible && modal && signedin && !anonymous && !admin && !fixed && user?.uid === PUBLISHER_UID && !clearingFirestoreCache && !firestore_shutdown_prompted) {
+    const pending = scrollerPendingRaw
+    scrollerPendingRaw = null
+    if (staleScrollerLabels) {
+      const labels = staleScrollerLabels.join(', ')
+      staleScrollerLabels = null
+      _modal_alert(literalText(`Remembered Page mode kept pending: outdated items (${labels}). Update them, or reload for Body.`))
+    } else if (markScrollerPrefReady(() => window.localStorage, pending) === 'failed') {
+      _modal_alert('Could not finish saving Page mode here. The next reload may return to Body.')
+    }
+  }
   let dotCount = 0
   let columnCount = 0
   let toggles = []
@@ -7679,7 +7694,7 @@
           if (
             fixed ||
             isSharedOrigin(hostname) ||
-            !!url_params?.shared ||
+            hasScrollerUrlVeto(location.hostname, location.search) ||
             !signedin ||
             anonymous ||
             user?.uid !== PUBLISHER_UID
@@ -7698,9 +7713,24 @@
           if (items.some(lost) || reloadHolds.size > 0 || hiddenPersistence.owesAny()) {
             return alert('/_scroller: save edits and wait for pending saves or pushes before switching scroller.')
           }
+          const bodyOverride = hasScrollerBodyOverride(location.search)
           const stale = staleScrollerItems(items)
-          if (stale.length > 0) {
-            return alert(`/_scroller: update ${stale.join(', ')} and reload before trying Page mode.`)
+          if (bodyOverride || stale.length > 0) {
+            const reasons = [
+              ...(bodyOverride ? [`?scroller=body overrides Page mode (open ${normalizeScopePath(location.pathname) ?? '/'} to resume)`] : []),
+              ...(stale.length > 0 ? [`update ${stale.join(', ')} and reload before trying Page mode`] : []),
+            ]
+            const msg = `/_scroller: ${reasons.join('; ')}.`
+            if (return_alerts || !hasScrollerPref(() => window.localStorage)) return alert(msg)
+            clearMindbox()
+            _modal(literalText(`${msg} Clear the saved Page preference here? This does not reload the page or discard edits.`), {
+              confirm: 'Reset to Body',
+              cancel: 'Cancel',
+              background: 'cancel',
+              trustedConfirm: true,
+              onConfirm: () => !removeScrollerPref(() => window.localStorage) && _modal_alert('Could not clear the saved Page preference here. An earlier choice may still be active.'),
+            })
+            return
           }
           const written = writeScrollerInvite(() => window.sessionStorage, {
             now: Date.now(),
@@ -11323,13 +11353,10 @@
     type WakeHistoryEntry, type WakeUnsent,
   } from '../page_lifecycle'
   import {
-    BODY_SCROLLER_STATE,
-    clampTopBand,
-    getScrollerTrialState,
-    measureTopBandDiff,
-    removeScrollerInviteIfMatch,
-    staleScrollerItems,
-    writeScrollerInvite,
+    BODY_SCROLLER_STATE, PUBLISHER_UID, clampTopBand, createBodyRestarter, getScrollerPendingRaw,
+    getScrollerTrialState, hasScrollerBodyOverride, hasScrollerPref, hasScrollerUrlVeto, markScrollerPrefReady,
+    measureTopBandDiff, normalizeScopePath, removeScrollerInviteIfMatch, removeScrollerPref,
+    shouldRestartBodyForConfirmedUser, staleScrollerItems, writeScrollerInvite,
   } from '../scroller_trial'
   import { insertZWSP, rawOffset, removeZWSP, zwspOffset } from '../zwsp'
   import { decideRemoteEditorUpdate } from '../editor_merge'
@@ -12467,6 +12494,10 @@
     })
     })
 
+    if (scrollerPendingRaw) {
+      const stale = staleScrollerItems(items)
+      if (stale.length > 0) { staleScrollerLabels = stale; console.warn(`Remembered Page mode kept pending: outdated items (${stale.join(', ')}).`) }
+    }
     initItems() // invoke _init on items
 
     processed = true
@@ -12719,7 +12750,6 @@
     })
   }
 
-  const PUBLISHER_UID = 'y2swh7JY2ScO5soV7mJMHVltAOX2'
 
   function isAdmin() {
     return user?.uid == PUBLISHER_UID && (location.host == 'mindbox.io' || url_params.user == 'anonymous')
@@ -12829,6 +12859,7 @@
             // first, asks for a relay clear only if the previous shared record disagreed with the
             // newly confirmed uid, and releases any cleanup guard before requesting navigation so
             // a canceled reload leaves later auth transitions active.
+            scrollerPendingRaw = null
             console.warn('auth state modified, reloading ...')
             void reloadAfterExternalAuth?.(authUser?.uid ?? null)
             return
@@ -12886,6 +12917,16 @@
             return void signOut()
           }
 
+          const restartInBody = () => {
+            scrollerPendingRaw = null
+            console.warn('confirmed account is not the scroller owner: restarting in Body mode')
+            const run = createBodyRestarter(
+              onFail => reloadPage(onFail, true),
+              retry => _modal('MindPage must reload in Body mode for this account.', { confirm: 'Reload', background: 'confirm', onConfirm: retry })
+            )
+            if (clearedRelay) void clearedRelay.finally(run)
+            else run()
+          }
           if (action == 'signin_failed') {
             // a cached user followed by confirmed auth-null lands here: whatever principal the
             // cache promised is NOT signed in, so its key material must not remain (review 85 §2.5)
@@ -12912,6 +12953,7 @@
             user = authUser
             const userInfoString = JSON.stringify(user) // uses custom user.toJSON (but does not assume it)
             localStorage.setItem('mindpage_user', userInfoString)
+            if (shouldRestartBodyForConfirmedUser(pageScrollMode, authUser?.uid)) return void restartInBody()
             anonymous = false // just in case (should already be false)
             // NOTE: we now allow readonly signin for 'fixed' mode
             signedin = true
@@ -12993,6 +13035,7 @@
           }
 
           // note we initialize firebase even in anonymous mode, because (1) we can fallback to initial snapshot if items are not preloaded, and (2) we allow one-way sync of anonymous items from admin account
+          if (shouldRestartBodyForConfirmedUser(pageScrollMode, confirmedUid)) return void restartInBody()
           initFirebaseRealtime()
         },
         e => {
@@ -15846,7 +15889,7 @@
 <div
   class="loading"
   class:translucent={renderingVisibleItems || (reloading && !!user && initialized && headerScrolled && !signingIn && !signingOut)}
-  class:visible={!user || !initialized || !headerScrolled || renderingVisibleItems || signingIn || signingOut || reloading}
+  class:visible={loadingVisible}
 >
   <Jumper size="20" unit="vw" color="#48f" duration="1.2s" />
 </div>

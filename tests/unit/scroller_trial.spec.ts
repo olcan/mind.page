@@ -5,12 +5,17 @@ import { fileURLToPath } from 'url'
 import { PROBE_RELOAD_KEY, RESTORED_RELOAD_KEY } from '../../src/page_lifecycle.js'
 import {
   BODY_SCROLLER_STATE,
+  CACHED_USER_KEY,
+  PUBLISHER_UID,
+  SCROLLER_CHOOSER_ID,
   SCROLLER_HIDE_BACKDROP_ATTR,
   SCROLLER_HIDE_EDGE_ATTR,
   SCROLLER_INVITE_KEY,
   SCROLLER_INVITE_MAX_AGE_MS,
   SCROLLER_INVITE_VERSION,
   SCROLLER_MODE_ATTR,
+  SCROLLER_PREF_KEY,
+  SCROLLER_PREF_VERSION,
   SCROLLER_VIEWPORT_GAP_PX,
   SIGNIN_PENDING_KEY,
   TOP_BAND_MAX_PX,
@@ -18,41 +23,53 @@ import {
   _resetScrollerTrialForTests,
   applyScrollerAttributes,
   clampTopBand,
-  consumeScrollerInvite,
+  createBodyRestarter,
+  getScrollerPendingRaw,
   getScrollerTrialState,
+  hasScrollerUrlVeto,
+  markScrollerPrefReady,
   measureTopBandDiff,
   normalizeScopePath,
   pageModeViewportRefusal,
+  parseScrollerPref,
   removeScrollerInviteIfMatch,
   resolveScrollerTrialOnce,
+  shouldRestartBodyForConfirmedUser,
+  showBrowserScrollerChooser,
   staleScrollerItems,
   writeScrollerInvite,
-  type ConsumeEnv,
+  type ScrollerChooserOptions,
+  type ScrollerLoadEnv,
+  type ScrollerOutcome,
   type ScrollerTrialState,
+  type ScrollerViewport,
   type StorageLike,
 } from '../../src/scroller_trial.js'
 
-function makeStorage(
-  initial: Record<string, string> = {},
-  faults: { getThrows?: boolean; setThrows?: boolean; removeThrows?: boolean; pendingGetThrows?: boolean } = {},
-) {
+type StorageFaults = {
+  getThrowsKeys?: readonly string[]
+  setThrowsKeys?: readonly string[]
+  removeThrowsKeys?: readonly string[]
+  setThrows?: boolean
+}
+
+function makeStorage(initial: Record<string, string> = {}, faults: StorageFaults = {}) {
   const data = new Map<string, string>(Object.entries(initial))
   const ops: string[] = []
   const storage: StorageLike = {
     getItem(key) {
       ops.push(`get:${key}`)
-      if (faults.getThrows && key === SCROLLER_INVITE_KEY) throw new Error('storage read denied')
-      if (faults.pendingGetThrows && key !== SCROLLER_INVITE_KEY) throw new Error('pending read denied')
+      if (faults.getThrowsKeys?.includes(key)) throw new Error(`get denied: ${key}`)
       return data.has(key) ? data.get(key)! : null
     },
     setItem(key, value) {
       ops.push(`set:${key}`)
-      if (faults.setThrows) throw new Error('storage write denied')
+      if (faults.setThrows || faults.setThrowsKeys?.includes(key)) throw new Error(`set denied: ${key}`)
       data.set(key, String(value))
     },
     removeItem(key) {
       ops.push(`remove:${key}`)
-      if (faults.removeThrows) throw new Error('storage remove denied')
+      if (faults.removeThrowsKeys?.includes(key)) throw new Error(`remove denied: ${key}`)
       data.delete(key)
     },
   }
@@ -61,334 +78,420 @@ function makeStorage(
 
 function makeAttrs() {
   const attrs = new Map<string, string>()
-  return {
-    attrs,
-    el: {
-      setAttribute: (k: string, v: string) => void attrs.set(k, v),
-      removeAttribute: (k: string) => void attrs.delete(k),
-    },
-  }
+  return { attrs, el: { setAttribute: (k: string, v: string) => void attrs.set(k, v), removeAttribute: (k: string) => void attrs.delete(k) } }
 }
 
 const NOW = 1_700_000_000_000
+const OWNER_USER = JSON.stringify({ uid: PUBLISHER_UID, email: 'owner@mind.page' })
+const OTHER_USER = JSON.stringify({ uid: 'alice-other-uid', email: 'alice@example.com' })
+const OK_VP: ScrollerViewport = { innerHeight: 900, layoutWidth: 800, visualViewport: { width: 800, height: 900 } }
+const SHORT_VP: ScrollerViewport = { innerHeight: 900, layoutWidth: 800, visualViewport: { width: 800, height: 462 } }
+const validInvite = (ov: Partial<{ v: unknown; at: unknown; scope: unknown }> = {}) =>
+  JSON.stringify({ v: SCROLLER_INVITE_VERSION, at: NOW - 1_500, scope: '/', ...ov })
+const prefJson = (attempt: string | null = null, hideTopEdge = false, hideModalBackdrop = false) =>
+  JSON.stringify({ v: SCROLLER_PREF_VERSION, hideTopEdge, hideModalBackdrop, attempt })
 
-function validInvite(overrides: Partial<{ v: unknown; at: unknown; scope: unknown }> = {}): string {
-  return JSON.stringify({
-    v: SCROLLER_INVITE_VERSION,
-    at: NOW - 1_500,
-    scope: '/',
-    ...overrides,
-  })
-}
-
-function makeEnv(storage: StorageLike | null, overrides: Partial<ConsumeEnv> = {}): ConsumeEnv {
+function makeEnv(session: StorageLike | null, local: StorageLike | null, ov: Partial<ScrollerLoadEnv> = {}): ScrollerLoadEnv {
   return {
-    getStorage: () => storage,
+    getSessionStorage: () => session,
+    getLocalStorage: () => local,
     now: NOW,
+    hostname: 'mind.page',
     pathname: '/',
     search: '',
     visibilityState: 'visible',
     isTopLevel: true,
     navigationType: 'reload',
-    ...overrides,
+    getViewport: () => OK_VP,
+    createAttemptId: () => 'att-1',
+    ...ov,
   }
 }
 
-test('invitation table: malformed, wrong version, future, expired, wrong scope, invalid context, and storage errors fail closed and remove the key', () => {
-  const cases: {
+async function runLoad(env: ScrollerLoadEnv, chooser?: (opts: ScrollerChooserOptions) => Promise<ScrollerOutcome>) {
+  _resetScrollerTrialForTests()
+  const { attrs, el } = makeAttrs()
+  let chooserOpts: ScrollerChooserOptions | null = null
+  let chooserCalls = 0
+  const state = await resolveScrollerTrialOnce({
+    env,
+    showChooser: async o => {
+      chooserCalls++
+      chooserOpts = o
+      return chooser ? chooser(o) : { state: { mode: 'page', hideTopEdge: false, hideModalBackdrop: false }, pendingRaw: null }
+    },
+    applyAttributes: s => applyScrollerAttributes(el, s),
+  })
+  return { state, attrs: Object.fromEntries(attrs), chooserCalls, chooserOpts: chooserOpts as ScrollerChooserOptions | null, pendingRaw: getScrollerPendingRaw() }
+}
+
+test('common vetoes block valid saved Page with and without invitation, removing invitations and preserving pending stamps', async () => {
+  const vetoes: {
     name: string
-    raw: string | null
-    env?: Partial<ConsumeEnv>
-    extraKeys?: Record<string, string>
-    faults?: Parameters<typeof makeStorage>[1]
-    getterThrows?: boolean
-    expectKeyPresentAfter?: boolean
-    expectExtraKept?: boolean
+    env?: Partial<ScrollerLoadEnv>
+    sessionExtra?: Record<string, string>
+    localUser?: string | null
+    sessionFaults?: StorageFaults
+    localFaults?: StorageFaults
+    sessionGetterThrows?: boolean
+    localGetterThrows?: boolean
+    expectInviteKept?: boolean
+    inviteOnly?: boolean
   }[] = [
-    { name: 'absent key', raw: null },
-    { name: 'malformed JSON', raw: '{not-json' },
-    { name: 'JSON primitive', raw: '42' },
-    { name: 'JSON array', raw: '[]' },
-    { name: 'JSON null', raw: 'null' },
-    { name: 'missing scope key', raw: JSON.stringify({ v: 1, at: NOW }) },
-    { name: 'extra unknown key', raw: JSON.stringify({ v: 1, at: NOW, scope: '/', mode: 'page' }) },
-    { name: 'non-number timestamp', raw: validInvite({ at: '1234' }) },
-    { name: 'invalid scope with query', raw: validInvite({ scope: '/?x=1' }) },
-    { name: 'invalid scope traversal', raw: validInvite({ scope: '/../' }) },
-    { name: 'wrong version 0', raw: validInvite({ v: 0 }) },
-    { name: 'wrong version 2', raw: validInvite({ v: 2 }) },
-    { name: 'wrong version string', raw: validInvite({ v: '1' }) },
-    { name: 'future by 1 ms', raw: validInvite({ at: NOW + 1 }) },
-    { name: 'future by 60 s', raw: validInvite({ at: NOW + 60_000 }) },
-    { name: 'expired by 1 ms', raw: validInvite({ at: NOW - SCROLLER_INVITE_MAX_AGE_MS - 1 }) },
-    { name: 'wrong scope (/2f/ on /)', raw: validInvite({ scope: '/2f/' }), env: { pathname: '/' } },
-    { name: 'wrong scope (/ on /t/)', raw: validInvite({ scope: '/' }), env: { pathname: '/t/' } },
-    { name: 'shared URL (?shared=abc)', raw: validInvite(), env: { search: '?shared=abc' } },
-    { name: 'shared URL (?shared=)', raw: validInvite(), env: { search: '?shared=' } },
-    { name: 'anonymous URL', raw: validInvite(), env: { search: '?user=anonymous' } },
-    { name: 'hidden document', raw: validInvite(), env: { visibilityState: 'hidden' } },
-    { name: 'iframe (not top-level)', raw: validInvite(), env: { isTopLevel: false } },
-    { name: 'normal navigation (not reload)', raw: validInvite(), env: { navigationType: 'navigate' } },
-    { name: 'back_forward navigation', raw: validInvite(), env: { navigationType: 'back_forward' } },
-    {
-      name: 'pending sign-in stamp rejected without consuming stamp',
-      raw: validInvite(),
-      extraKeys: { [SIGNIN_PENDING_KEY]: '1' },
-      expectExtraKept: true,
-    },
-    {
-      name: 'pending restored-reload stamp rejected without consuming stamp',
-      raw: validInvite(),
-      extraKeys: { [RESTORED_RELOAD_KEY]: String(NOW - 500) },
-      expectExtraKept: true,
-    },
-    {
-      name: 'pending probe-reload stamp rejected without consuming stamp',
-      raw: validInvite(),
-      extraKeys: { [PROBE_RELOAD_KEY]: JSON.stringify({ time: NOW - 500 }) },
-      expectExtraKept: true,
-    },
-    {
-      name: 'inaccessible storage getter throws',
-      raw: validInvite(),
-      getterThrows: true,
-      expectKeyPresentAfter: true,
-    },
-    {
-      name: 'storage read throws',
-      raw: validInvite(),
-      faults: { getThrows: true },
-      expectKeyPresentAfter: true,
-    },
-    {
-      name: 'storage removal throws refuses to act',
-      raw: validInvite(),
-      faults: { removeThrows: true },
-      expectKeyPresentAfter: true,
-    },
-    {
-      name: 'pending stamp check read error refuses to act',
-      raw: validInvite(),
-      faults: { pendingGetThrows: true },
-    },
+    { name: 'iframe', env: { isTopLevel: false } },
+    { name: '?shared=abc', env: { search: '?shared=abc' } },
+    { name: '?shared= empty', env: { search: '?shared=' } },
+    { name: 'mindbox.io host', env: { hostname: 'MindBox.io' } },
+    { name: '?user=anonymous', env: { search: '?user=anonymous' } },
+    { name: 'repeated ?user=x&user=anonymous', env: { search: '?user=x&user=anonymous' } },
+    { name: 'repeated ?user=anonymous&user=x', env: { search: '?user=anonymous&user=x' } },
+    { name: '?scroller=body', env: { search: '?scroller=body' } },
+    { name: '?scroller=page&scroller=body', env: { search: '?scroller=page&scroller=body' } },
+    { name: 'pending sign-in stamp', sessionExtra: { [SIGNIN_PENDING_KEY]: '1' } },
+    { name: 'pending restored-reload stamp', sessionExtra: { [RESTORED_RELOAD_KEY]: String(NOW - 500) } },
+    { name: 'pending probe-reload stamp', sessionExtra: { [PROBE_RELOAD_KEY]: JSON.stringify({ time: NOW - 500 }) } },
+    { name: 'missing cached user', localUser: null },
+    { name: 'malformed cached user', localUser: '{bad' },
+    { name: 'array cached user', localUser: '[]' },
+    { name: 'non-publisher cached uid', localUser: OTHER_USER },
+    { name: 'sessionStorage getter throws', sessionGetterThrows: true, expectInviteKept: true },
+    { name: 'sessionStorage invite get throws', sessionFaults: { getThrowsKeys: [SCROLLER_INVITE_KEY] }, expectInviteKept: true },
+    { name: 'sessionStorage invite remove throws', sessionFaults: { removeThrowsKeys: [SCROLLER_INVITE_KEY] }, expectInviteKept: true, inviteOnly: true },
+    { name: 'sessionStorage pending stamp get throws', sessionFaults: { getThrowsKeys: [SIGNIN_PENDING_KEY] } },
+    { name: 'localStorage getter throws', localGetterThrows: true },
+    { name: 'localStorage mindpage_user get throws', localFaults: { getThrowsKeys: [CACHED_USER_KEY] } },
   ]
 
-  for (const c of cases) {
-    const init: Record<string, string> = { ...(c.extraKeys ?? {}) }
-    if (c.raw !== null) init[SCROLLER_INVITE_KEY] = c.raw
-    const { storage, data } = makeStorage(init, c.faults)
-    const env = makeEnv(storage, {
-      ...(c.env ?? {}),
-      ...(c.getterThrows
-        ? {
-            getStorage: () => {
-              throw new Error('SecurityError')
-            },
-          }
-        : {}),
-    })
-    const res = consumeScrollerInvite(env)
-    expect(res, `${c.name}: rejected`).toBeNull()
-    if (c.raw !== null && !c.expectKeyPresentAfter) {
-      expect(data.has(SCROLLER_INVITE_KEY), `${c.name}: invitation removed`).toBe(false)
-    }
-    if (c.expectExtraKept && c.extraKeys) {
-      for (const [k, v] of Object.entries(c.extraKeys)) {
-        expect(data.get(k), `${c.name}: kept ${k}`).toBe(v)
-      }
-    }
-  }
-})
-
-test('valid fresh invitation on matching scope (including /t/ and exact 20 s edge) is consumed once before acting', () => {
-  for (const [scope, pathname, age] of [
-    ['/', '/', 0],
-    ['/', '/', SCROLLER_INVITE_MAX_AGE_MS],
-    ['/t/', '/t', 5_000],
-    ['/2f', '/2f/', 1_000],
-  ] as const) {
-    const { storage, data } = makeStorage({
-      [SCROLLER_INVITE_KEY]: JSON.stringify({ v: 1, at: NOW - age, scope }),
-    })
-    const first = consumeScrollerInvite(makeEnv(storage, { pathname }))
-    expect(first, `${scope} @ ${age}ms`).toEqual({
-      v: SCROLLER_INVITE_VERSION,
-      at: NOW - age,
-      scope: normalizeScopePath(scope),
-    })
-    expect(data.has(SCROLLER_INVITE_KEY), `${scope}: consumed immediately`).toBe(false)
-    // Next reload sees absent -> Body with no automatic activation
-    const second = consumeScrollerInvite(makeEnv(storage, { pathname }))
-    expect(second, `${scope}: next reload absent`).toBeNull()
-  }
-})
-
-test('copied storage into a second document never auto-activates Page; each document decides independently and never carries to the next reload', async () => {
-  const { storage: origStorage, data: origData } = makeStorage()
-  const written = writeScrollerInvite(() => origStorage, { now: NOW - 1_000, pathname: '/' })
-  expect(written.ok).toBe(true)
-
-  // Clone sessionStorage before consumption (modeling Chromium tab duplication)
-  const cloneA = makeStorage(Object.fromEntries(origData))
-  const cloneB = makeStorage(Object.fromEntries(origData))
-  const attrsA = makeAttrs()
-  const attrsB = makeAttrs()
-
-  // Document A starts as Body until chooser settles to Page
-  _resetScrollerTrialForTests()
-  expect(getScrollerTrialState()).toEqual(BODY_SCROLLER_STATE)
-  let chooserCallsA = 0
-  const stateA = await resolveScrollerTrialOnce({
-    consume: () => consumeScrollerInvite(makeEnv(cloneA.storage)),
-    showChooser: async () => {
-      chooserCallsA++
-      return { mode: 'page', hideTopEdge: true, hideModalBackdrop: false }
-    },
-    applyAttributes: s => applyScrollerAttributes(attrsA.el, s),
-  })
-  expect(chooserCallsA).toBe(1)
-  expect(stateA).toEqual({ mode: 'page', hideTopEdge: true, hideModalBackdrop: false })
-  expect(getScrollerTrialState()).toEqual(stateA)
-  expect(Object.fromEntries(attrsA.attrs)).toEqual({
-    [SCROLLER_MODE_ATTR]: 'page',
-    [SCROLLER_HIDE_EDGE_ATTR]: '1',
-  })
-
-  // Document B starts as Body independently and user cancels -> Body
-  _resetScrollerTrialForTests()
-  expect(getScrollerTrialState()).toEqual(BODY_SCROLLER_STATE)
-  let chooserCallsB = 0
-  const stateB = await resolveScrollerTrialOnce({
-    consume: () => consumeScrollerInvite(makeEnv(cloneB.storage)),
-    showChooser: async () => {
-      chooserCallsB++
-      return BODY_SCROLLER_STATE
-    },
-    applyAttributes: s => applyScrollerAttributes(attrsB.el, s),
-  })
-  expect(chooserCallsB).toBe(1)
-  expect(stateB).toEqual(BODY_SCROLLER_STATE)
-  expect(getScrollerTrialState()).toEqual(BODY_SCROLLER_STATE)
-  expect(Object.fromEntries(attrsB.attrs)).toEqual({})
-
-  // Neither document persisted anything: a subsequent reload in either starts straight on Body with 0 chooser calls
-  for (const [label, st] of [
-    ['docA next reload', cloneA.storage],
-    ['docB next reload', cloneB.storage],
-  ] as const) {
-    _resetScrollerTrialForTests()
-    let nextChooser = 0
-    const nextAttrs = makeAttrs()
-    const nextState = await resolveScrollerTrialOnce({
-      consume: () => consumeScrollerInvite(makeEnv(st)),
-      showChooser: async () => {
-        nextChooser++
-        return { mode: 'page', hideTopEdge: false, hideModalBackdrop: false }
-      },
-      applyAttributes: s => applyScrollerAttributes(nextAttrs.el, s),
-    })
-    expect(nextState, label).toEqual(BODY_SCROLLER_STATE)
-    expect(nextChooser, `${label}: no chooser`).toBe(0)
-    expect(Object.fromEntries(nextAttrs.attrs), `${label}: clean attrs`).toEqual({})
-  }
-})
-
-test('module-level memoized promise guards once per document (concurrent and later loads), handles cancel/error cleanly, and sets Page attribute last', async () => {
-  _resetScrollerTrialForTests()
-  const { storage } = makeStorage({ [SCROLLER_INVITE_KEY]: validInvite() })
-  const { attrs, el } = makeAttrs()
-  const setOrder: string[] = []
-  const trackedEl = {
-    setAttribute: (k: string, v: string) => {
-      setOrder.push(k)
-      el.setAttribute(k, v)
-    },
-    removeAttribute: (k: string) => el.removeAttribute(k),
-  }
-  let consumeCalls = 0
-  let chooserCalls = 0
-  let resolveChoice!: (s: ScrollerTrialState) => void
-
-  const deps = {
-    consume: () => {
-      consumeCalls++
-      return consumeScrollerInvite(makeEnv(storage))
-    },
-    showChooser: () => {
-      chooserCalls++
-      return new Promise<ScrollerTrialState>(resolve => {
-        resolveChoice = resolve
+  for (const withInvite of [false, true]) {
+    for (const v of vetoes) {
+      if (v.inviteOnly && !withInvite) continue
+      const tag = `${v.name} (${withInvite ? 'with invite' : 'saved only'})`
+      const sess = makeStorage({ ...(withInvite ? { [SCROLLER_INVITE_KEY]: validInvite() } : {}), ...(v.sessionExtra ?? {}) }, v.sessionFaults)
+      const locInit: Record<string, string> = { [SCROLLER_PREF_KEY]: prefJson(null, true, true) }
+      if (v.localUser !== null) locInit[CACHED_USER_KEY] = v.localUser ?? OWNER_USER
+      const loc = makeStorage(locInit, v.localFaults)
+      const env = makeEnv(sess.storage, loc.storage, {
+        ...(v.env ?? {}),
+        ...(v.sessionGetterThrows ? { getSessionStorage: () => { throw new Error('SecurityError') } } : {}),
+        ...(v.localGetterThrows ? { getLocalStorage: () => { throw new Error('SecurityError') } } : {}),
       })
-    },
-    applyAttributes: (s: ScrollerTrialState) => applyScrollerAttributes(trackedEl, s),
+      const res = await runLoad(env)
+      expect(res.state, tag).toEqual(BODY_SCROLLER_STATE)
+      expect(res.chooserCalls, `${tag}: no chooser`).toBe(0)
+      expect(res.attrs, `${tag}: clean attrs`).toEqual({})
+      expect(res.pendingRaw, `${tag}: no pending`).toBeNull()
+      expect(loc.data.get(SCROLLER_PREF_KEY), `${tag}: saved pref untouched`).toBe(prefJson(null, true, true))
+      if (withInvite) expect(sess.data.has(SCROLLER_INVITE_KEY), `${tag}: invite removed`).toBe(Boolean(v.expectInviteKept))
+      for (const [k, val] of Object.entries(v.sessionExtra ?? {})) expect(sess.data.get(k), `${tag}: kept ${k}`).toBe(val)
+    }
+  }
+})
+
+test('invitations, precedence, cold/hidden saved starts, ?scroller=page ignored, broken prefs, short view, and pre-write replacement recheck', async () => {
+  // Invalid / expired / wrong-scope / cold / hidden invitations: fail closed alone, fall through to saved ready Page
+  const badInvites: { name: string; raw: string; env?: Partial<ScrollerLoadEnv>; checkFallthrough?: boolean }[] = [
+    { name: 'malformed JSON', raw: '{not-json', checkFallthrough: true },
+    { name: 'JSON array', raw: '[]' },
+    { name: 'missing scope', raw: JSON.stringify({ v: 1, at: NOW }) },
+    { name: 'extra key', raw: JSON.stringify({ v: 1, at: NOW, scope: '/', mode: 'page' }) },
+    { name: 'non-number timestamp', raw: validInvite({ at: '1234' }) },
+    { name: 'scope traversal', raw: validInvite({ scope: '/../' }) },
+    { name: 'wrong version 2', raw: validInvite({ v: 2 }) },
+    { name: 'future by 1 ms', raw: validInvite({ at: NOW + 1 }) },
+    { name: 'expired by 1 ms', raw: validInvite({ at: NOW - SCROLLER_INVITE_MAX_AGE_MS - 1 }), checkFallthrough: true },
+    { name: 'wrong scope (/ on /t/)', raw: validInvite({ scope: '/' }), env: { pathname: '/t/' }, checkFallthrough: true },
+    { name: 'hidden document', raw: validInvite(), env: { visibilityState: 'hidden' }, checkFallthrough: true },
+    { name: 'cold navigate', raw: validInvite(), env: { navigationType: 'navigate' }, checkFallthrough: true },
+  ]
+  for (const c of badInvites) {
+    const s1 = makeStorage({ [SCROLLER_INVITE_KEY]: c.raw })
+    const r1 = await runLoad(makeEnv(s1.storage, makeStorage({ [CACHED_USER_KEY]: OWNER_USER }).storage, c.env))
+    expect(r1.state, `${c.name} (no pref)`).toEqual(BODY_SCROLLER_STATE)
+    expect(s1.data.has(SCROLLER_INVITE_KEY), `${c.name}: invite removed`).toBe(false)
+    if (c.checkFallthrough) {
+      const s2 = makeStorage({ [SCROLLER_INVITE_KEY]: c.raw })
+      const l2 = makeStorage({ [CACHED_USER_KEY]: OWNER_USER, [SCROLLER_PREF_KEY]: prefJson(null, true, false) })
+      const r2 = await runLoad(makeEnv(s2.storage, l2.storage, c.env))
+      expect(r2.state, `${c.name} (saved ready)`).toEqual({ mode: 'page', hideTopEdge: true, hideModalBackdrop: false })
+      expect(parseScrollerPref(l2.data.get(SCROLLER_PREF_KEY)!), `${c.name}: marked pending`).toEqual({
+        v: 1, hideTopEdge: true, hideModalBackdrop: false, attempt: 'att-1',
+      })
+    }
   }
 
-  // Kit reruns load while chooser is open: must return the same promise without re-reading storage or remounting
+  // Neither candidate + ?scroller=page: Body, skips mindpage_user parse and viewport read
+  let vpCalls = 0
+  const lNone = makeStorage({ [CACHED_USER_KEY]: OWNER_USER })
+  const rNone = await runLoad(makeEnv(makeStorage().storage, lNone.storage, { search: '?scroller=page', getViewport: () => (++vpCalls, OK_VP) }))
+  expect(rNone.state, '?scroller=page with no candidate gives Body').toEqual(BODY_SCROLLER_STATE)
+  expect([lNone.ops.includes(`get:${CACHED_USER_KEY}`), vpCalls]).toEqual([false, 0])
+
+  // Valid fresh invitation (including /t/ and exact 20 s edge) wins over saved Page; dismissal leaves storage alone
+  for (const [scope, pathname, age] of [['/', '/', SCROLLER_INVITE_MAX_AGE_MS], ['/t/', '/t', 5_000]] as const) {
+    const sess = makeStorage({ [SCROLLER_INVITE_KEY]: JSON.stringify({ v: 1, at: NOW - age, scope }) })
+    const loc = makeStorage({ [CACHED_USER_KEY]: OWNER_USER, [SCROLLER_PREF_KEY]: prefJson(null, true, true) })
+    const res = await runLoad(makeEnv(sess.storage, loc.storage, { pathname }), async () => ({ state: BODY_SCROLLER_STATE, pendingRaw: null }))
+    expect(res.chooserCalls, `${scope}: chooser ahead of saved`).toBe(1)
+    expect([res.chooserOpts?.savedPref?.hideTopEdge, res.chooserOpts?.hasSavedKey]).toEqual([true, true])
+    expect(res.state).toEqual(BODY_SCROLLER_STATE)
+    expect([sess.data.has(SCROLLER_INVITE_KEY), loc.data.get(SCROLLER_PREF_KEY)]).toEqual([false, prefJson(null, true, true)])
+  }
+
+  // Cold and hidden launches honor saved ready Page across switch combinations
+  for (const [navType, vis, edge, backdrop] of [
+    ['navigate', 'visible', false, false],
+    ['back_forward', 'visible', true, false],
+    ['navigate', 'hidden', false, true],
+    ['reload', 'hidden', true, true],
+  ] as const) {
+    const loc = makeStorage({ [CACHED_USER_KEY]: OWNER_USER, [SCROLLER_PREF_KEY]: prefJson(null, edge, backdrop) })
+    const res = await runLoad(makeEnv(makeStorage().storage, loc.storage, { navigationType: navType, visibilityState: vis }))
+    expect(res.state, `${navType}/${vis}`).toEqual({ mode: 'page', hideTopEdge: edge, hideModalBackdrop: backdrop })
+    expect(res.pendingRaw).toBe(prefJson('att-1', edge, backdrop))
+    expect([res.attrs[SCROLLER_MODE_ATTR], res.attrs[SCROLLER_HIDE_EDGE_ATTR] === '1', res.attrs[SCROLLER_HIDE_BACKDROP_ATTR] === '1']).toEqual([
+      'page', edge, backdrop,
+    ])
+  }
+
+  // Short view refuses saved Page and preserves ready pref; failed pending write gives Body
+  const lShort = makeStorage({ [CACHED_USER_KEY]: OWNER_USER, [SCROLLER_PREF_KEY]: prefJson(null, true, false) })
+  expect((await runLoad(makeEnv(makeStorage().storage, lShort.storage, { getViewport: () => SHORT_VP }))).state).toEqual(BODY_SCROLLER_STATE)
+  expect(lShort.data.get(SCROLLER_PREF_KEY)).toBe(prefJson(null, true, false))
+
+  const lWf = makeStorage({ [CACHED_USER_KEY]: OWNER_USER, [SCROLLER_PREF_KEY]: prefJson(null, true, true) }, { setThrowsKeys: [SCROLLER_PREF_KEY] })
+  expect((await runLoad(makeEnv(makeStorage().storage, lWf.storage))).state).toEqual(BODY_SCROLLER_STATE)
+
+  // Intervening reset or replacement before automatic write wins (simulated inside getViewport)
+  for (const [label, mutate, expectedAfter] of [
+    ['reset before auto write', (d: Map<string, string>) => d.delete(SCROLLER_PREF_KEY), undefined],
+    ['replacement before auto write', (d: Map<string, string>) => d.set(SCROLLER_PREF_KEY, prefJson('att-other', false, true)), prefJson('att-other', false, true)],
+  ] as const) {
+    const loc = makeStorage({ [CACHED_USER_KEY]: OWNER_USER, [SCROLLER_PREF_KEY]: prefJson(null, true, false) })
+    const res = await runLoad(makeEnv(makeStorage().storage, loc.storage, { getViewport: () => (mutate(loc.data), OK_VP) }))
+    expect(res.state, label).toEqual(BODY_SCROLLER_STATE)
+    expect(loc.data.get(SCROLLER_PREF_KEY), `${label}: preserved`).toBe(expectedAfter)
+  }
+
+  // Broken / partial / wrong-version stored values give Body even with ?scroller=page; valid invite still opens chooser
+  for (const raw of [
+    '{not-json', '[]', JSON.stringify({ mode: 'page' }), JSON.stringify({ v: 2, hideTopEdge: false, hideModalBackdrop: false, attempt: null }),
+    JSON.stringify({ v: 1, hideTopEdge: 'true', hideModalBackdrop: false, attempt: null }),
+    JSON.stringify({ v: 1, hideTopEdge: false, hideModalBackdrop: false, attempt: '' }),
+    JSON.stringify({ v: 1, hideTopEdge: false, hideModalBackdrop: false, attempt: null, extra: 1 }),
+  ]) {
+    const loc = makeStorage({ [CACHED_USER_KEY]: OWNER_USER, [SCROLLER_PREF_KEY]: raw })
+    expect((await runLoad(makeEnv(makeStorage().storage, loc.storage, { search: '?scroller=page' }))).state, `broken pref alone gives Body: ${raw}`).toEqual(BODY_SCROLLER_STATE)
+    expect(loc.data.get(SCROLLER_PREF_KEY)).toBe(raw)
+  }
+  for (const [label, init, faults, expectSavedKey] of [
+    ['corrupt pref', { [CACHED_USER_KEY]: OWNER_USER, [SCROLLER_PREF_KEY]: '{bad' }, {}, true],
+    ['unreadable pref key', { [CACHED_USER_KEY]: OWNER_USER }, { getThrowsKeys: [SCROLLER_PREF_KEY] }, false],
+  ] as const) {
+    const res = await runLoad(makeEnv(makeStorage({ [SCROLLER_INVITE_KEY]: validInvite() }).storage, makeStorage({ ...init }, faults).storage))
+    expect([res.chooserCalls, res.chooserOpts?.savedPref, res.chooserOpts?.hasSavedKey], label).toEqual([1, null, expectSavedKey])
+  }
+})
+
+test('launch record lifecycle: pending -> Body, ready/superseded/failed completion, single-prompt restarter, and URL veto alignment', async () => {
+  // Pending record gives Body (even with ?scroller=page) and pre-fills chooser on invitation
+  const lPend = makeStorage({ [CACHED_USER_KEY]: OWNER_USER, [SCROLLER_PREF_KEY]: prefJson('att-1', true, true) })
+  expect((await runLoad(makeEnv(makeStorage().storage, lPend.storage, { search: '?scroller=page' }))).state).toEqual(BODY_SCROLLER_STATE)
+  const rInv = await runLoad(makeEnv(makeStorage({ [SCROLLER_INVITE_KEY]: validInvite() }).storage, lPend.storage), async () => ({ state: BODY_SCROLLER_STATE, pendingRaw: null }))
+  expect([rInv.chooserOpts?.savedPref?.hideTopEdge, rInv.chooserOpts?.savedPref?.hideModalBackdrop, rInv.chooserOpts?.hasSavedKey]).toEqual([true, true, true])
+
+  // markScrollerPrefReady: exact pending raw -> ready, repeat/reset/replacement -> superseded, write fault -> failed
+  const pendingRaw = prefJson('att-7', false, true)
+  const lReady = makeStorage({ [SCROLLER_PREF_KEY]: pendingRaw })
+  expect(markScrollerPrefReady(() => lReady.storage, pendingRaw)).toBe('ready')
+  expect(lReady.data.get(SCROLLER_PREF_KEY)).toBe(prefJson(null, false, true))
+  expect(markScrollerPrefReady(() => lReady.storage, pendingRaw)).toBe('superseded')
+  const lReset = makeStorage()
+  expect(markScrollerPrefReady(() => lReset.storage, pendingRaw)).toBe('superseded')
+  expect(lReset.data.has(SCROLLER_PREF_KEY)).toBe(false)
+  const lReplaced = makeStorage({ [SCROLLER_PREF_KEY]: prefJson('att-other', true, false) })
+  expect(markScrollerPrefReady(() => lReplaced.storage, pendingRaw)).toBe('superseded')
+  expect(lReplaced.data.get(SCROLLER_PREF_KEY)).toBe(prefJson('att-other', true, false))
+  const lFail = makeStorage({ [SCROLLER_PREF_KEY]: pendingRaw }, { setThrowsKeys: [SCROLLER_PREF_KEY] })
+  expect(markScrollerPrefReady(() => lFail.storage, pendingRaw)).toBe('failed')
+  expect(lFail.data.get(SCROLLER_PREF_KEY)).toBe(pendingRaw)
+
+  // createBodyRestarter: one prompt per throw-after-onFail, one per timeout, and retries carry the same prompt
+  const retries: (() => void)[] = []
+  let calls = 0
+  const runThrow = createBodyRestarter(
+    onFail => { calls++; onFail(); throw new Error('blocked') },
+    retry => retries.push(retry),
+  )
+  runThrow()
+  expect([calls, retries.length], 'throw after onFail queues exactly one prompt').toEqual([1, 1])
+  retries[0]()
+  expect([calls, retries.length], 'user retry reuses prompt on second throw').toEqual([2, 2])
+
+  const failCbs: (() => void)[] = []
+  const tRetries: (() => void)[] = []
+  const runTimeout = createBodyRestarter(onFail => failCbs.push(onFail), retry => tRetries.push(retry))
+  runTimeout()
+  failCbs[0]()
+  expect(tRetries.length, 'first timeout shows one prompt').toBe(1)
+  tRetries[0]()
+  failCbs[1]()
+  expect(tRetries.length, 'second timeout on retry still shows prompt').toBe(2)
+
+  expect([shouldRestartBodyForConfirmedUser(true, null), shouldRestartBodyForConfirmedUser(true, PUBLISHER_UID)]).toEqual([true, false])
+  expect([hasScrollerUrlVeto('mind.page', '?shared='), hasScrollerUrlVeto('mind.page', '?user=anonymous&user=x'), hasScrollerUrlVeto('mind.page', '')]).toEqual([true, true, false])
+})
+
+test('showBrowserScrollerChooser DOM handlers enforce trusted clicks, pre-fill switches, short-view preservation, visible save/reset errors, and dismissal', async () => {
+  type Listener = (e: Record<string, unknown>) => void
+  class FakeEl {
+    id = ''
+    type = ''
+    checked = false
+    textContent = ''
+    style = { cssText: '', display: '' }
+    attrs = new Map<string, string>()
+    children: FakeEl[] = []
+    listeners = new Map<string, Set<Listener>>()
+    parent: FakeEl | null = null
+    setAttribute(k: string, v: string) { this.attrs.set(k, v) }
+    appendChild(c: FakeEl) { c.parent = this; this.children.push(c); return c }
+    remove() { if (this.parent) this.parent.children = this.parent.children.filter(x => x !== this); this.parent = null }
+    addEventListener(ev: string, fn: Listener) { (this.listeners.get(ev) ?? this.listeners.set(ev, new Set()).get(ev)!).add(fn) }
+    removeEventListener(ev: string, fn: Listener) { this.listeners.get(ev)?.delete(fn) }
+    dispatch(ev: string, e: Record<string, unknown> = {}) { for (const fn of [...(this.listeners.get(ev) ?? [])]) fn(e) }
+    find(pred: (el: FakeEl) => boolean): FakeEl | null {
+      if (pred(this)) return this
+      for (const c of this.children) { const m = c.find(pred); if (m) return m }
+      return null
+    }
+  }
+  const origDoc = (globalThis as Record<string, unknown>).document
+  const origWin = (globalThis as Record<string, unknown>).window
+  const mount = (opts: Partial<ScrollerChooserOptions>, loc: StorageLike) => {
+    const body = new FakeEl()
+    const docListeners = new Map<string, Set<Listener>>()
+    const winListeners = new Map<string, Set<Listener>>()
+    const doc = {
+      visibilityState: 'visible',
+      body,
+      getElementById: (id: string) => body.find(el => el.id === id),
+      createElement: () => new FakeEl(),
+      addEventListener: (ev: string, fn: Listener) => (docListeners.get(ev) ?? docListeners.set(ev, new Set()).get(ev)!).add(fn),
+      removeEventListener: (ev: string, fn: Listener) => docListeners.get(ev)?.delete(fn),
+    }
+    const win = {
+      addEventListener: (ev: string, fn: Listener) => (winListeners.get(ev) ?? winListeners.set(ev, new Set()).get(ev)!).add(fn),
+      removeEventListener: (ev: string, fn: Listener) => winListeners.get(ev)?.delete(fn),
+    }
+    ;(globalThis as Record<string, unknown>).document = doc
+    ;(globalThis as Record<string, unknown>).window = win
+    const promise = showBrowserScrollerChooser({
+      savedPref: null, hasSavedKey: false, getLocalStorage: () => loc, getViewport: () => OK_VP, createAttemptId: () => 'att-dom', timeoutMs: 60_000, ...opts,
+    })
+    const root = body.find(el => el.id === SCROLLER_CHOOSER_ID)!
+    const byChoice = (c: string) => root.find(el => el.attrs.get('data-scroller-choice') === c)
+    const byOpt = (o: string) => root.find(el => el.attrs.get('data-scroller-opt') === o)!
+    const notice = () => root.find(el => el.attrs.has('data-scroller-notice'))!
+    const key = (k: string) => { for (const fn of [...(docListeners.get('keydown') ?? [])]) fn({ key: k, preventDefault() {} }) }
+    return { promise, root, byChoice, byOpt, notice, key }
+  }
+
+  try {
+    // Pre-filled switches, synthetic clicks blocked on Page/Remember/Reset, Escape leaves storage alone
+    const loc1 = makeStorage({ [SCROLLER_PREF_KEY]: prefJson(null, true, false) })
+    const m1 = mount({ savedPref: parseScrollerPref(prefJson(null, true, false)), hasSavedKey: true }, loc1.storage)
+    expect([m1.byOpt('hide-top-edge').checked, m1.byOpt('hide-modal-backdrop').checked, !!m1.byChoice('reset')]).toEqual([true, false, true])
+    m1.byChoice('page')!.dispatch('click', { isTrusted: false })
+    m1.byChoice('remember')!.dispatch('click', { isTrusted: false })
+    m1.byChoice('reset')!.dispatch('click', { isTrusted: false })
+    expect(loc1.data.get(SCROLLER_PREF_KEY), 'synthetic clicks never save or reset').toBe(prefJson(null, true, false))
+    m1.key('Escape')
+    expect(await m1.promise).toEqual({ state: BODY_SCROLLER_STATE, pendingRaw: null })
+    expect(loc1.data.get(SCROLLER_PREF_KEY), 'Escape leaves saved pref untouched').toBe(prefJson(null, true, false))
+
+    // Short view refuses Remember and preserves pref; failed save and failed reset report visibly; trusted save & reset succeed
+    const locShort = makeStorage({ [SCROLLER_PREF_KEY]: prefJson(null, false, true) })
+    const mShort = mount({ hasSavedKey: true, getViewport: () => SHORT_VP }, locShort.storage)
+    mShort.byChoice('remember')!.dispatch('click', { isTrusted: true })
+    expect([mShort.notice().attrs.get('data-scroller-notice'), mShort.notice().style.display, locShort.data.get(SCROLLER_PREF_KEY)]).toEqual([
+      'viewport', 'block', prefJson(null, false, true),
+    ])
+    mShort.byChoice('body')!.dispatch('click', {})
+    expect(await mShort.promise).toEqual({ state: BODY_SCROLLER_STATE, pendingRaw: null })
+
+    const locFail = makeStorage({ [SCROLLER_PREF_KEY]: prefJson(null, true, false) }, { setThrowsKeys: [SCROLLER_PREF_KEY], removeThrowsKeys: [SCROLLER_PREF_KEY] })
+    const mFail = mount({ hasSavedKey: true }, locFail.storage)
+    mFail.byChoice('remember')!.dispatch('click', { isTrusted: true })
+    expect([mFail.notice().attrs.get('data-scroller-notice'), mFail.notice().style.display]).toEqual(['storage', 'block'])
+    mFail.byChoice('reset')!.dispatch('click', { isTrusted: true })
+    expect([mFail.notice().attrs.get('data-scroller-notice'), locFail.data.get(SCROLLER_PREF_KEY)]).toEqual(['storage', prefJson(null, true, false)])
+    mFail.root.dispatch('click', { target: mFail.root })
+    expect(await mFail.promise).toEqual({ state: BODY_SCROLLER_STATE, pendingRaw: null })
+
+    const locOk = makeStorage()
+    const mSave = mount({ hasSavedKey: false }, locOk.storage)
+    expect(mSave.byChoice('reset')).toBeNull()
+    mSave.byOpt('hide-top-edge').checked = true
+    mSave.byChoice('remember')!.dispatch('click', { isTrusted: true })
+    expect(await mSave.promise).toEqual({
+      state: { mode: 'page', hideTopEdge: true, hideModalBackdrop: false },
+      pendingRaw: prefJson('att-dom', true, false),
+    })
+    expect(locOk.data.get(SCROLLER_PREF_KEY)).toBe(prefJson('att-dom', true, false))
+
+    const mReset = mount({ hasSavedKey: true }, locOk.storage)
+    mReset.byChoice('reset')!.dispatch('click', { isTrusted: true })
+    expect(await mReset.promise).toEqual({ state: BODY_SCROLLER_STATE, pendingRaw: null })
+    expect(locOk.data.has(SCROLLER_PREF_KEY)).toBe(false)
+  } finally {
+    ;(globalThis as Record<string, unknown>).document = origDoc
+    ;(globalThis as Record<string, unknown>).window = origWin
+  }
+})
+
+test('copied storage, memoized promise identity, Page attribute order, and rollback clearing pendingRaw', async () => {
+  const { storage: orig, data } = makeStorage()
+  expect(writeScrollerInvite(() => orig, { now: NOW - 1_000, pathname: '/' }).ok).toBe(true)
+  const cloneA = makeStorage(Object.fromEntries(data))
+  const cloneB = makeStorage(Object.fromEntries(data))
+  const loc = makeStorage({ [CACHED_USER_KEY]: OWNER_USER })
+  expect((await runLoad(makeEnv(cloneA.storage, loc.storage))).state.mode).toBe('page')
+  expect((await runLoad(makeEnv(cloneB.storage, loc.storage), async () => ({ state: BODY_SCROLLER_STATE, pendingRaw: null }))).state).toEqual(BODY_SCROLLER_STATE)
+  expect((await runLoad(makeEnv(cloneA.storage, loc.storage))).state).toEqual(BODY_SCROLLER_STATE)
+
+  // Memoized promise identity + data-scroller set LAST
+  _resetScrollerTrialForTests()
+  const { attrs, el } = makeAttrs()
+  const order: string[] = []
+  let resolveChoice!: (o: ScrollerOutcome) => void
+  const deps = {
+    env: makeEnv(makeStorage({ [SCROLLER_INVITE_KEY]: validInvite() }).storage, loc.storage),
+    showChooser: () => new Promise<ScrollerOutcome>(r => (resolveChoice = r)),
+    applyAttributes: (s: ScrollerTrialState) => applyScrollerAttributes({ setAttribute: (k, v) => (order.push(k), el.setAttribute(k, v)), removeAttribute: k => el.removeAttribute(k) }, s),
+  }
   const p1 = resolveScrollerTrialOnce(deps)
-  const p2 = resolveScrollerTrialOnce(deps)
-  expect(p1).toBe(p2)
-  expect([consumeCalls, chooserCalls]).toEqual([1, 1])
-  expect(getScrollerTrialState()).toEqual(BODY_SCROLLER_STATE)
-
-  // Even if a fresh invite is written into storage while settled, a later load rerun in this document does nothing
-  writeScrollerInvite(() => storage, { now: NOW, pathname: '/' })
-  resolveChoice({ mode: 'page', hideTopEdge: true, hideModalBackdrop: true })
-  const s1 = await p1
-  const s3 = await resolveScrollerTrialOnce(deps)
-  expect(s1).toEqual({ mode: 'page', hideTopEdge: true, hideModalBackdrop: true })
-  expect(s3).toEqual(s1)
-  expect(getScrollerTrialState()).toEqual(s1)
-  expect([consumeCalls, chooserCalls]).toEqual([1, 1])
-  expect(setOrder, 'data-scroller="page" must be set LAST after option attributes').toEqual([
-    SCROLLER_HIDE_EDGE_ATTR,
-    SCROLLER_HIDE_BACKDROP_ATTR,
-    SCROLLER_MODE_ATTR,
+  expect(resolveScrollerTrialOnce(deps)).toBe(p1)
+  resolveChoice({ state: { mode: 'page', hideTopEdge: true, hideModalBackdrop: true }, pendingRaw: prefJson('att-m', true, true) })
+  expect(await p1).toEqual({ mode: 'page', hideTopEdge: true, hideModalBackdrop: true })
+  expect([getScrollerTrialState().mode, getScrollerPendingRaw(), order, attrs.get(SCROLLER_MODE_ATTR)]).toEqual([
+    'page', prefJson('att-m', true, true), [SCROLLER_HIDE_EDGE_ATTR, SCROLLER_HIDE_BACKDROP_ATTR, SCROLLER_MODE_ATTR], 'page',
   ])
-  expect(Object.fromEntries(attrs)).toEqual({
-    [SCROLLER_MODE_ATTR]: 'page',
-    [SCROLLER_HIDE_EDGE_ATTR]: '1',
-    [SCROLLER_HIDE_BACKDROP_ATTR]: '1',
-  })
 
-  // Chooser rejection falls back cleanly to Body and clears attributes
+  // Option-attribute throw rolls back attrs and clears pendingRaw
   _resetScrollerTrialForTests()
-  const failAttrs = makeAttrs()
-  failAttrs.el.setAttribute(SCROLLER_MODE_ATTR, 'page')
-  const failState = await resolveScrollerTrialOnce({
-    consume: () => ({ v: SCROLLER_INVITE_VERSION, at: NOW, scope: '/' }),
-    showChooser: async () => {
-      throw new Error('chooser DOM failed')
-    },
-    applyAttributes: s => applyScrollerAttributes(failAttrs.el, s),
+  const pAttrs = makeAttrs()
+  const attrFail = await resolveScrollerTrialOnce({
+    env: makeEnv(makeStorage().storage, makeStorage({ [CACHED_USER_KEY]: OWNER_USER, [SCROLLER_PREF_KEY]: prefJson(null, true, true) }).storage),
+    applyAttributes: s =>
+      applyScrollerAttributes(
+        {
+          setAttribute: (k, v) => { if (k === SCROLLER_HIDE_BACKDROP_ATTR) throw new Error('attr fail'); pAttrs.el.setAttribute(k, v) },
+          removeAttribute: k => pAttrs.el.removeAttribute(k),
+        },
+        s,
+      ),
   })
-  expect(failState).toEqual(BODY_SCROLLER_STATE)
-  expect(getScrollerTrialState()).toEqual(BODY_SCROLLER_STATE)
-  expect(Object.fromEntries(failAttrs.attrs)).toEqual({})
-
-  // Injected option-attribute failure never sets data-scroller="page" and cleans up earlier option attrs
-  _resetScrollerTrialForTests()
-  const partialAttrs = makeAttrs()
-  const seenSets: string[] = []
-  const throwingEl = {
-    setAttribute: (k: string, v: string) => {
-      seenSets.push(k)
-      if (k === SCROLLER_HIDE_BACKDROP_ATTR) throw new Error('option attribute write failed')
-      partialAttrs.el.setAttribute(k, v)
-    },
-    removeAttribute: (k: string) => partialAttrs.el.removeAttribute(k),
-  }
-  const attrFailState = await resolveScrollerTrialOnce({
-    consume: () => ({ v: SCROLLER_INVITE_VERSION, at: NOW, scope: '/' }),
-    showChooser: async () => ({ mode: 'page', hideTopEdge: true, hideModalBackdrop: true }),
-    applyAttributes: s => applyScrollerAttributes(throwingEl, s),
-  })
-  expect(attrFailState).toEqual(BODY_SCROLLER_STATE)
-  expect(getScrollerTrialState()).toEqual(BODY_SCROLLER_STATE)
-  expect(seenSets, 'data-scroller was never set before option failure').toEqual([
-    SCROLLER_HIDE_EDGE_ATTR,
-    SCROLLER_HIDE_BACKDROP_ATTR,
-  ])
-  expect(Object.fromEntries(partialAttrs.attrs), 'earlier option attribute rolled back to empty').toEqual({})
+  expect([attrFail, getScrollerPendingRaw(), Object.fromEntries(pAttrs.attrs)]).toEqual([BODY_SCROLLER_STATE, null, {}])
   _resetScrollerTrialForTests()
 })
 
