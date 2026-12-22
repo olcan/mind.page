@@ -11252,7 +11252,6 @@
     shouldClaimFocus,
     shouldFocusOnInit,
     shouldFocusOnScroll,
-    shouldRestoreFocus,
     type PassiveReloadRecord,
     type PendingFocus,
   } from '../scroll_focus'
@@ -14960,15 +14959,8 @@
     setGlobalFocusIndex(focusIndex)
     focused = true
     onFocused() // handle change to focused=true
-    // see comment below; for cmd-tilde this works with an additional keydown, while touch/pointer/scroll claims leave the remembered text box blurred (and forget it) so touching outside a text box does not bring the keyboard back
-    if (
-      restore &&
-      shouldRestoreFocus([...focusInputEvents, window.event]) &&
-      lastFocusedElem &&
-      (!document.activeElement || document.activeElement == document.body) &&
-      (!modal?.visible() || modal.contains(lastFocusedElem))
-    )
-      lastFocusedElem.focus({ preventScroll: true })
+    // see comment below; for cmd-tilde this works with an additional touch or keydown, but it does NOT allow single-touch switching, even if dispatched, and even if we disable touchstart/mousedown events and also focus on their targets below
+    if (restore && lastFocusedElem && (!document.activeElement || document.activeElement == document.body) && (!modal?.visible() || modal.contains(lastFocusedElem))) lastFocusedElem.focus({ preventScroll: true })
     lastFocusedElem = null
   }
 

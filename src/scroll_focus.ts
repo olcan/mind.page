@@ -12,9 +12,7 @@
 //    trusted local press, key (except Meta combinations for Cmd-tilde window switching),
 //    assistive activation click, text input / dictation / composition without keydown, or
 //    clipboard edit (`FOCUS_INPUT_EVENTS`), never from standalone scripted presses, relayed
-//    messages, scripted form submission, or programmatic `element.focus()`. Restoring a
-//    remembered blurred element (`shouldRestoreFocus`) happens only on an active trusted
-//    non-Meta `keydown`, never on touch/pointer/click/text/clipboard or eventless claims.
+//    messages, scripted form submission, or programmatic `element.focus()`.
 //
 // 3. Pending app-focus window (`PENDING_FOCUS_WINDOW_MS = 2000`): one nullable record with start
 //    time and observed index (no cleanup timer). When an item asks for app focus via
@@ -61,13 +59,6 @@ export function focusInputEventActive(e: FocusInputLike): boolean {
   if (!(FOCUS_INPUT_EVENTS as readonly string[]).includes(e.type ?? '')) return false
   if (e.type === 'keydown' && (e.metaKey || e.key === 'Meta')) return false
   return true
-}
-
-// Decides whether a mobile/tablet app-focus claim restores `lastFocusedElem`.
-// Only an active trusted non-Meta `keydown` (hardware-keyboard switching) restores; touch,
-// pointer, click, text/composition/clipboard, and eventless claims (scroll, init) do not.
-export function shouldRestoreFocus(events: readonly FocusInputLike[]): boolean {
-  return events.some(e => e?.type === 'keydown' && focusInputEventActive(e))
 }
 
 export type ScrollFocusState = {

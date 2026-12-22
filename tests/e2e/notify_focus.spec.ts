@@ -20,7 +20,6 @@ const USER_OPEN: TestUser = { uid: 'notify_focus_open_e2e', displayName: 'Notify
 const USER_PRESS: TestUser = { uid: 'notify_focus_press_e2e', displayName: 'Notify Focus Press', email: 'notify_focus_press@e2e.test' }
 const USER_START: TestUser = { uid: 'notify_focus_start_e2e', displayName: 'Notify Focus Start', email: 'notify_focus_start@e2e.test' }
 const USER_DESKTOP: TestUser = { uid: 'notify_focus_desktop_e2e', displayName: 'Notify Focus Desktop', email: 'notify_focus_desktop@e2e.test' }
-const USER_RESTORE: TestUser = { uid: 'notify_focus_restore_e2e', displayName: 'Notify Focus Restore', email: 'notify_focus_restore@e2e.test' }
 const PHRASE = 'notify focus phrase'
 const IPHONE_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1'
@@ -194,14 +193,12 @@ test.beforeAll(async () => {
   await cleanupUser(USER_OPEN.uid)
   await cleanupUser(USER_PRESS.uid)
   await cleanupUser(USER_START.uid)
-  await cleanupUser(USER_RESTORE.uid)
 })
 test.afterAll(async () => {
   await cleanupUser(USER_SCROLL.uid)
   await cleanupUser(USER_OPEN.uid)
   await cleanupUser(USER_PRESS.uid)
   await cleanupUser(USER_START.uid)
-  await cleanupUser(USER_RESTORE.uid)
 })
 
 test('clearing a waiting row keeps focus out of a scrolled iOS window, pre-loss input stays quiet, and real wheel and tap switch focus', async ({
@@ -1142,164 +1139,6 @@ test('on a desktop, Meta+Alt+ArrowUp and synthetic wheel scrolling still refresh
         timeout: 3_000,
       })
       .toBeGreaterThan(t1)
-
-    expect(pageErrors, 'no page errors').toEqual([])
-  } finally {
-    await context.close()
-  }
-})
-
-// Ignore only WebKit's synthetic Firestore WebChannel abort during sign-in reloads.
-function isWebKitReloadAbort(browserName: string, reloading: boolean, err: Error) {
-  const host = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
-  return (
-    browserName === 'webkit' &&
-    reloading &&
-    (err.message.startsWith(`/${host}/google.firestore.v1.Firestore/`) ||
-      err.message.startsWith(`Fetch API cannot load http://${host}/google.firestore.v1.Firestore/`)) &&
-    /\/(Listen|Write)\/channel\?.* due to access control checks\.$/.test(err.message)
-  )
-}
-
-test('on a phone, a touch on plain content after switching windows does not restore a blurred editor while a key press does', async ({
-  browser,
-  browserName,
-}) => {
-  const context = await browser.newContext(IPHONE_CTX)
-  await initPhoneContext(context, USER_RESTORE)
-  const a = await context.newPage()
-  const b = await context.newPage()
-  const pageErrors: string[] = []
-  let reloadingA = false
-  a.on('pageerror', err => void (!isWebKitReloadAbort(browserName, reloadingA, err) && pageErrors.push(`A: ${err.message}`)))
-  b.on('pageerror', err => void pageErrors.push(`B: ${err.message}`))
-
-  try {
-    reloadingA = true
-    try {
-      await loadUser(a, USER_RESTORE)
-      await loaded(a)
-    } finally {
-      reloadingA = false
-    }
-    await a.evaluate(() => {
-      ;(window as any)._create('#nf_restore_2\nSecond plain item body.')
-      ;(window as any)._create('#nf_restore_1\nFirst editor item body.')
-    })
-    await allSaved(a)
-    await b.goto(a.url().replace(/[?#].*$/, ''))
-    await loaded(b)
-
-    for (const p of [a, b]) {
-      if (await p.locator('.toggle.show').first().isVisible()) await p.locator('.toggle.show').first().tap()
-    }
-    await expect
-      .poll(
-        () =>
-          a.evaluate(() => {
-            const it1 = (window as any)._item('#nf_restore_1', true)
-            return !!it1?.id && !!it1?.elem?.querySelector('.container')
-          }),
-        { message: 'A rendered #nf_restore_1 container', timeout: 10_000 },
-      )
-      .toBe(true)
-
-    const id1 = (await a.evaluate(() => (window as any)._item('#nf_restore_1', true)?.id as string))!
-    expect(id1, '#nf_restore_1 id present').toBeTruthy()
-    const editorStateA = () =>
-      a.evaluate(id => {
-        const ta = document.querySelector(`#super-container-${id} textarea`) as HTMLTextAreaElement | null
-        return {
-          open: !!ta,
-          editorFocused: !!ta && document.activeElement === ta,
-          activeTag: document.activeElement?.tagName ?? null,
-        }
-      }, id1)
-
-    // Open and focus #nf_restore_1's editor in A via real tap.
-    await a.bringToFront()
-    await a.locator(`#super-container-${id1} .container`).tap()
-    await expect
-      .poll(editorStateA, { message: '6a: A opened and focused #nf_restore_1 editor', timeout: 5_000 })
-      .toEqual({ open: true, editorFocused: true, activeTag: 'TEXTAREA' })
-    await waitFocusOwner(a, b, '6a: A owns focus with open editor')
-
-    // 6a. Touch on plain content in B blurs A's editor; touch on plain content back in A takes app focus
-    //     WITHOUT refocusing A's editor (and forgets it so a later key while focused does not revive it).
-    await b.bringToFront()
-    await b.locator('.status').tap()
-    await waitFocusOwner(b, a, '6a-i: touch plain content in B')
-    await expect
-      .poll(editorStateA, { message: '6a-i: A blurred #nf_restore_1 editor on focus loss', timeout: 5_000 })
-      .toEqual({ open: true, editorFocused: false, activeTag: 'BODY' })
-
-    // Watch for ANY transient focus on A's blurred editor during the touch (e.g. at touchstart before
-    // tap's synthetic mousedown blurs it again — on iOS that touchstart focus brings up the keyboard).
-    await a.evaluate(id => {
-      const ta = document.querySelector(`#super-container-${id} textarea`) as HTMLTextAreaElement
-      ;(window as any).__nfRestoreProbe = { focusEvents: 0, focusedAtTouchStart: false }
-      const onTaFocus = () => {
-        ;(window as any).__nfRestoreProbe.focusEvents++
-      }
-      const onWinTouchStart = () => {
-        if (document.activeElement === ta) (window as any).__nfRestoreProbe.focusedAtTouchStart = true
-      }
-      ta.addEventListener('focus', onTaFocus)
-      window.addEventListener('touchstart', onWinTouchStart, { passive: true })
-      ;(window as any).__nfRestoreProbeCleanup = () => {
-        ta.removeEventListener('focus', onTaFocus)
-        window.removeEventListener('touchstart', onWinTouchStart)
-      }
-    }, id1)
-
-    await a.bringToFront()
-    await a.locator('.status').tap()
-    await waitFocusOwner(a, b, '6a-ii: touch plain content back in A')
-    await assertFocusOwner(a, b, '6a-ii: A owns app focus after touch')
-    await settleFrames(a)
-    const touchProbe = await a.evaluate(() => {
-      ;(window as any).__nfRestoreProbeCleanup?.()
-      return (window as any).__nfRestoreProbe as { focusEvents: number; focusedAtTouchStart: boolean }
-    })
-    expect(touchProbe, '6a-ii: touch back in A never focused blurred editor (not even at touchstart)').toEqual({
-      focusEvents: 0,
-      focusedAtTouchStart: false,
-    })
-    expect(await editorStateA(), '6a-ii: touch back in A does NOT refocus blurred editor').toEqual({
-      open: true,
-      editorFocused: false,
-      activeTag: 'BODY',
-    })
-
-    // A key press after the touch switch (while A is already focused) does not revive the forgotten editor.
-    await a.keyboard.press('Shift')
-    await settleFrames(a)
-    expect(await editorStateA(), '6a-iii: key press after touch switch leaves forgotten editor blurred').toEqual({
-      open: true,
-      editorFocused: false,
-      activeTag: 'BODY',
-    })
-
-    // 6b. Direct tap on the editor focuses it (via its visible backdrop while blurred); switching to B and pressing a key back in A restores it.
-    await a.locator(`#super-container-${id1} .editor .backdrop`).tap()
-    await expect
-      .poll(editorStateA, { message: '6b-i: direct tap on editor focuses it natively', timeout: 5_000 })
-      .toEqual({ open: true, editorFocused: true, activeTag: 'TEXTAREA' })
-
-    await b.bringToFront()
-    await b.locator('.status').tap()
-    await waitFocusOwner(b, a, '6b-ii: second touch plain content in B')
-    await expect
-      .poll(editorStateA, { message: '6b-ii: A blurred editor again on second focus loss', timeout: 5_000 })
-      .toEqual({ open: true, editorFocused: false, activeTag: 'BODY' })
-
-    await a.bringToFront()
-    await a.keyboard.press('Shift')
-    await waitFocusOwner(a, b, '6b-iii: key press back in A')
-    await assertFocusOwner(a, b, '6b-iii: A owns app focus after key press')
-    await expect
-      .poll(editorStateA, { message: '6b-iii: key press back in A restores blurred editor', timeout: 5_000 })
-      .toEqual({ open: true, editorFocused: true, activeTag: 'TEXTAREA' })
 
     expect(pageErrors, 'no page errors').toEqual([])
   } finally {
