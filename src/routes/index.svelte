@@ -11344,7 +11344,7 @@
   import { authStateAction } from '../session'
   import { layoutItems, regroupMovesReader } from '../layout'
   import { createConsoleRecord } from '../console_record'
-  import { createFaultNotes, faultToken, formatFaultNotes, isQueueFailureToken, sdkFaultToken } from '../fault_note'
+  import { createFaultNotes, faultToken, formatFaultNotes, isQueueFailureToken, sdkFaultTokens } from '../fault_note'
   import { BUSY_STEPS, createBusyRecord } from '../busy_record'
   import { resolveEmbedPath, resolvePreviewEmbeds, watchRepoOnce } from '../preview_embeds'
 
@@ -15478,9 +15478,9 @@
           // bump also invalidates any authoritative grant already queued behind applications.
           // first, before the optional diagnostics below
           revokeHiddenAuthority()
-          const tok = sdkFaultToken(message, args, type)
-          faultNotes.note(tok)
-          if (type === '@firebase/firestore' && isQueueFailureToken(tok)) onQueueFailure()
+          const toks = sdkFaultTokens(message, args, type)
+          for (const tok of toks) faultNotes.note(tok)
+          if (type === '@firebase/firestore' && toks.some(isQueueFailureToken)) onQueueFailure()
         }
         if ([message, ...(args ?? [])].some(isFirestoreShutdown)) onFirestoreShutdown()
       } catch {}

@@ -2,11 +2,13 @@ import { expect, test } from '@playwright/test'
 import {
   FAULT_NOTE_KEY,
   MAX_FAULT_TOKENS,
+  MAX_SHAPE_LINE_CHARS,
   createFaultNotes,
   faultToken,
   formatFaultNotes,
   isQueueFailureToken,
   sdkFaultToken,
+  sdkFaultTokens,
   visibilityFaultToken,
   type FaultRecord,
   type StorageLike,
@@ -990,4 +992,421 @@ test('dlg:listener is accepted only as a bare token, ranks with dialogs, is not 
   const summary = formatFaultNotes(rec, 20_000)!
   expect(summary).toBe('app: prior faults: dlg:listener x1 (8s), sdk:other:internal x1 (10s)')
   expect(summary.length).toBeLessThanOrEqual(200)
+})
+
+const FS_LOG = '@firebase/firestore'
+const U_HEAD = 'Firestore (12.18.0): INTERNAL UNHANDLED ERROR: '
+const fsUnhandled = (detail: unknown, extraArgs: unknown[] = []) =>
+  sdkFaultTokens(
+    typeof detail === 'string' ? `${U_HEAD} ${detail}` : U_HEAD,
+    extraArgs.length ? [U_HEAD, detail, ...extraArgs] : [U_HEAD, detail],
+    FS_LOG
+  )
+
+test('sdkFaultTokens classifies Firestore unhandled shapes and isCorePipeline chains across Chromium and WebKit while preserving unchanged words', () => {
+  // Real engine first lines observed in Playwright WebKit (JSC) and Playwright Chromium (V8):
+  const shapeTable: Array<{ label: string; expected: string[]; lines: string[]; suffix?: string }> = [
+    {
+      label: 'WebKit null-core (member chains ending in .isCorePipeline; precedes bare null)',
+      expected: ['sdk:unhandled:other', 'sdk:unhandled:null-core'],
+      suffix: '\nfn@https://mind.page/app.js:1:2',
+      lines: [
+        "null is not an object (evaluating 'a.b.isCorePipeline')",
+        "null is not an object (evaluating 'o.a.b.isCorePipeline')",
+        "null is not an object (evaluating 'this._t.targetData.isCorePipeline')",
+        "null is not an object (evaluating '$a._b.α1.isCorePipeline')",
+      ],
+    },
+    {
+      label: 'WebKit undef-core (single ident or member chain ending in .isCorePipeline; precedes bare undef)',
+      expected: ['sdk:unhandled:other', 'sdk:unhandled:undef-core'],
+      suffix: '\nfn@https://mind.page/app.js:1:2',
+      lines: [
+        "undefined is not an object (evaluating 'a.isCorePipeline')",
+        "undefined is not an object (evaluating 'a.b.isCorePipeline')",
+        "undefined is not an object (evaluating 'this._t.isCorePipeline')",
+        "undefined is not an object (evaluating '$a._b.α1.isCorePipeline')",
+      ],
+    },
+    {
+      label: 'Chromium undef-core (reading isCorePipeline on undefined; precedes bare undef)',
+      expected: ['sdk:unhandled:TypeError', 'sdk:unhandled:undef-core'],
+      suffix: '\n    at fn (https://mind.page/app.js:1:2)',
+      lines: ["TypeError: Cannot read properties of undefined (reading 'isCorePipeline')"],
+    },
+    {
+      label: 'WebKit null (member access other than isCorePipeline chain, plus non-plain-chain near misses)',
+      expected: ['sdk:unhandled:other', 'sdk:unhandled:null'],
+      suffix: '\nfn@https://mind.page/app.js:1:2',
+      lines: [
+        "null is not an object (evaluating 'a.foo')",
+        "null is not an object (evaluating 'a[\'bar\']')",
+        "null is not an object (evaluating 'o.a.foo')",
+        "null is not an object (evaluating 'a.foo = 1')",
+        "null is not an object (evaluating 'v of x')",
+        "null is not an object (evaluating 'Object.keys(null)')",
+        "null is not an object (evaluating 'a.b.otherProp')",
+        "null is not an object (evaluating 'a().isCorePipeline')",
+        "null is not an object (evaluating 'a[0].isCorePipeline')",
+        "null is not an object (evaluating 'a..isCorePipeline')",
+        "null is not an object (evaluating '1a.isCorePipeline')",
+        "null is not an object (evaluating 'a.1b.isCorePipeline')",
+        "null is not an object (evaluating '.isCorePipeline')",
+        "null is not an object (evaluating 'a.isCorePipeline = 1')",
+        "null is not an object (evaluating 'a.b.isCorePipeline.foo')",
+      ],
+    },
+    {
+      label: 'Chromium null (read/set properties of null other than reading isCorePipeline)',
+      expected: ['sdk:unhandled:TypeError', 'sdk:unhandled:null'],
+      suffix: '\n    at fn (https://mind.page/app.js:1:2)',
+      lines: [
+        "TypeError: Cannot read properties of null (reading 'foo')",
+        "TypeError: Cannot read properties of null (reading '')",
+        "TypeError: Cannot set properties of null (setting 'foo')",
+        "TypeError: Cannot set properties of null (setting 'isCorePipeline')",
+      ],
+    },
+    {
+      label: 'WebKit undef (member access other than isCorePipeline chain, plus non-plain-chain near misses)',
+      expected: ['sdk:unhandled:other', 'sdk:unhandled:undef'],
+      suffix: '\nfn@https://mind.page/app.js:1:2',
+      lines: [
+        "undefined is not an object (evaluating 'a.foo')",
+        "undefined is not an object (evaluating 'a[\'bar\']')",
+        "undefined is not an object (evaluating 'o.a.foo')",
+        "undefined is not an object (evaluating 'a.foo = 1')",
+        "undefined is not an object (evaluating 'a().isCorePipeline')",
+        "undefined is not an object (evaluating 'a[0].isCorePipeline')",
+        "undefined is not an object (evaluating 'a.isCorePipeline = 1')",
+        "undefined is not an object (evaluating 'a.b.isCorePipeline.foo')",
+      ],
+    },
+    {
+      label: 'Chromium undef (read/set properties of undefined other than reading isCorePipeline)',
+      expected: ['sdk:unhandled:TypeError', 'sdk:unhandled:undef'],
+      suffix: '\n    at fn (https://mind.page/app.js:1:2)',
+      lines: [
+        "TypeError: Cannot read properties of undefined (reading 'foo')",
+        "TypeError: Cannot read properties of undefined (reading '')",
+        "TypeError: Cannot set properties of undefined (setting 'foo')",
+        "TypeError: Cannot set properties of undefined (setting 'isCorePipeline')",
+      ],
+    },
+    {
+      label: 'WebKit notfn',
+      expected: ['sdk:unhandled:other', 'sdk:unhandled:notfn'],
+      suffix: '\nfn@https://mind.page/app.js:1:2',
+      lines: [
+        "f is not a function. (In 'f()', 'f' is undefined)",
+        "o.foo is not a function. (In 'o.foo()', 'o.foo' is null)",
+        "o.foo is not a function. (In 'o.foo()', 'o.foo' is an instance of Object)",
+        "o[k] is not a function. (In 'o[k]()', 'o[k]' is 1)",
+        "o.fn() is not a function. (In 'o.fn()()', 'o.fn()' is null)",
+        `('Error: x') is not a function. (In '('Error: x')()', '('Error: x')' is "Error: x")`,
+        'null is not a function',
+        'undefined is not a function',
+      ],
+    },
+    {
+      label: 'Chromium notfn',
+      expected: ['sdk:unhandled:TypeError', 'sdk:unhandled:notfn'],
+      suffix: '\n    at fn (https://mind.page/app.js:1:2)',
+      lines: [
+        'TypeError: f is not a function',
+        'TypeError: o.foo is not a function',
+        'TypeError: null is not a function',
+        'TypeError: o[k] is not a function',
+        'TypeError: o.fn(...) is not a function',
+        'TypeError: object null is not a function',
+        'TypeError: number 123 is not a function',
+      ],
+    },
+    {
+      label: 'str (non-empty strings of none of the shapes)',
+      expected: ['sdk:unhandled:other', 'sdk:unhandled:str'],
+      suffix: '\n    at fn',
+      lines: [
+        'Error: something went wrong',
+        'Error: foo is not a function',
+        'CustomError: bar is not a function',
+        "Can't find variable: x",
+        'Array length must be a positive integer of safe magnitude.',
+        'Connection closed',
+        'The connection is closing.',
+        "Cannot destructure property 'x' from null or undefined value",
+        "null is not an object (evaluating 'a.foo') extra",
+        "null is not an object (evaluating '')",
+        '  f is not a function',
+        '   ',
+        "Error: wrapper\nnull is not an object (evaluating 'a.b.isCorePipeline')",
+      ],
+    },
+    {
+      label: 'empty (empty first line across all JS line terminators)',
+      expected: ['sdk:unhandled:other', 'sdk:unhandled:empty'],
+      lines: ['', '\nfn@app.js:1:2', '\r\nfn@app.js:1:2', '\rfn@app.js:1:2', '\u2028fn@app.js:1:2', '\u2029fn@app.js:1:2'],
+    },
+    {
+      label: 'unchanged null-target (Chromium null reading isCorePipeline, WebKit single-ident null)',
+      expected: ['sdk:unhandled:null-target'],
+      lines: [
+        "TypeError: Cannot read properties of null (reading 'isCorePipeline')",
+        "null is not an object (evaluating 't.isCorePipeline')",
+      ],
+    },
+    {
+      label: 'unchanged idb',
+      expected: ['sdk:unhandled:idb'],
+      lines: [
+        "TypeError: Cannot read properties of null (reading 'transaction')\n    at IndexedDbPersistence.start",
+        "null is not an object (evaluating 'a.b.isCorePipeline')\nIndexedDbTargetCache@https://mind.page/app.js:9:1",
+      ],
+    },
+    {
+      label: 'unchanged Firestore code',
+      expected: ['sdk:unhandled:unavailable'],
+      lines: ["null is not an object (evaluating 'a.b.isCorePipeline')\n[code=unavailable]"],
+    },
+    {
+      label: 'unchanged non-TypeError standard error name',
+      expected: ['sdk:unhandled:RangeError'],
+      lines: ['RangeError: Invalid array length'],
+    },
+    {
+      label: 'unchanged TypeError without closer shape',
+      expected: ['sdk:unhandled:TypeError'],
+      lines: [
+        'TypeError: bad state',
+        "TypeError: Cannot destructure property 'x' of 'null' as it is null.",
+        "TypeError: Cannot read properties of null (reading 'foo') extra",
+        'TypeError:  is not a function',
+        "TypeError: null is not an object (evaluating 'a.foo')",
+        "TypeError: wrapper\nTypeError: Cannot read properties of undefined (reading 'isCorePipeline')",
+      ],
+    },
+  ]
+
+  for (const row of shapeTable) {
+    for (const line of row.lines) {
+      const detail = row.suffix ? `${line}${row.suffix}` : line
+      expect(fsUnhandled(detail), `${row.label}: ${line}`).toEqual(row.expected)
+    }
+  }
+
+  // First-line extraction handles all four JS line terminators (LF, CRLF, CR, LS, PS)
+  for (const sep of ['\n', '\r\n', '\r', '\u2028', '\u2029']) {
+    expect(fsUnhandled(`null is not an object (evaluating 'a.b.isCorePipeline')${sep}fn@app.js:1:2`)).toEqual([
+      'sdk:unhandled:other',
+      'sdk:unhandled:null-core',
+    ])
+  }
+
+  // Non-string details -> nonstr (for other) or unchanged TypeError; hostile objects never throw
+  const throwingProxy = new Proxy(
+    {},
+    {
+      get() {
+        throw new Error('SECRET_PROXY')
+      },
+    }
+  )
+  expect(sdkFaultTokens(U_HEAD, [U_HEAD], FS_LOG)).toEqual(['sdk:unhandled:other', 'sdk:unhandled:nonstr'])
+  for (const d of [undefined, null, 42, { foo: 1 }, new Error('secret'), Symbol('secret'), Object.create(null), throwingProxy]) {
+    expect(fsUnhandled(d)).toEqual(['sdk:unhandled:other', 'sdk:unhandled:nonstr'])
+  }
+  expect(fsUnhandled(new TypeError("Cannot read properties of undefined (reading 'isCorePipeline')"))).toEqual([
+    'sdk:unhandled:TypeError',
+  ])
+
+  // Wrong logger, non-exact header, or header-looking text inside a payload argument keep exact existing behavior
+  const wk = "null is not an object (evaluating 'a.b.isCorePipeline')"
+  expect(sdkFaultTokens(`${U_HEAD} ${wk}`, [U_HEAD, wk], '@firebase/app')).toEqual(['sdk:unhandled:other'])
+  expect(sdkFaultTokens(`${U_HEAD} ${wk}`, [U_HEAD, wk])).toEqual(['sdk:unhandled:other'])
+  expect(sdkFaultTokens(`${U_HEAD}extra ${wk}`, [`${U_HEAD}extra`, wk], FS_LOG)).toEqual(['sdk:other'])
+  const payloadQuoted = sdkFaultTokens(
+    `Firestore (12.18.0): SharedClientState {"note":"${U_HEAD}${wk}"}`,
+    ['Firestore (12.18.0): SharedClientState', `{"note":"${U_HEAD}${wk}"}`],
+    FS_LOG
+  )
+  expect(payloadQuoted).toEqual(['sdk:other'])
+  expect(payloadQuoted.some(isQueueFailureToken)).toBe(false)
+  expect(sdkFaultTokens(`note ${U_HEAD} ${wk}`, ['note', U_HEAD, wk], FS_LOG)).toEqual(['sdk:other'])
+})
+
+test('isTok accepts only the closed bare shape classes and rejects injected hash suffixes and malformed tokens; isQueueFailureToken matches all new tokens', () => {
+  const validBare = [
+    'sdk:unhandled:null-core',
+    'sdk:unhandled:undef-core',
+    'sdk:unhandled:null',
+    'sdk:unhandled:undef',
+    'sdk:unhandled:notfn',
+    'sdk:unhandled:str',
+    'sdk:unhandled:empty',
+    'sdk:unhandled:nonstr',
+  ]
+  for (const tok of validBare) expect(isQueueFailureToken(tok), tok).toBe(true)
+
+  const rejected = [
+    // injected or legacy hash suffixes from first sitting must all be rejected
+    'sdk:unhandled:null:0e4571c7',
+    'sdk:unhandled:undef:deadbeef',
+    'sdk:unhandled:notfn:00000000',
+    'sdk:unhandled:str:2f843fb6',
+    'sdk:unhandled:null-core:0123abcd',
+    'sdk:unhandled:undef-core:0123abcd',
+    'sdk:unhandled:empty:811c9dc5',
+    'sdk:unhandled:nonstr:00000000',
+    'sdk:unhandled:null:0123ABCD',
+    'sdk:unhandled:null:0123abc',
+    'sdk:unhandled:null:0123abcde',
+    'sdk:unhandled:null:',
+    'sdk:unhandled:null-0123abcd',
+    'sdk:unhandled:0123abcd',
+    'sdk:unhandled:null:0123abcd:extra',
+    // unknown classes, prototype keys, and wrong prefixes
+    'sdk:unhandled:foo',
+    'sdk:unhandled:other:0123abcd',
+    'sdk:unhandled:idb:0123abcd',
+    'sdk:unhandled:null-target:0123abcd',
+    'sdk:unhandled:TypeError:0123abcd',
+    'sdk:unhandled:__proto__',
+    'sdk:assert:null',
+    'sdk:assert:null-core',
+    'dlg:save-new:empty',
+    'dlg:save-new:null-core',
+    'sdk:other:str',
+    'null-core',
+    'undef-core',
+  ]
+
+  const e = { count: 1, first: 1_000, last: 1_000 }
+  const sMixed = memStorage()
+  sMixed.setItem(FAULT_NOTE_KEY, JSON.stringify(Object.fromEntries([...validBare, ...rejected].map(k => [k, e]))))
+  const parsed = createFaultNotes(() => sMixed, () => 2_000).take()
+  expect(Object.keys(parsed).sort()).toEqual([...validBare].sort())
+
+  // Rejected / injected hash keys alone in storage parse to empty, are ignored by note(), and dropped by formatFaultNotes()
+  const sInjected = memStorage()
+  sInjected.setItem(FAULT_NOTE_KEY, JSON.stringify(Object.fromEntries(rejected.map(k => [k, e]))))
+  expect(createFaultNotes(() => sInjected, () => 2_000).take()).toEqual({})
+
+  const sNote = memStorage()
+  const notes = createFaultNotes(() => sNote, () => 1_000)
+  for (const tok of rejected) notes.note(tok)
+  expect(sNote.data.has(FAULT_NOTE_KEY)).toBe(false)
+  expect(formatFaultNotes(Object.fromEntries(rejected.map(k => [k, e])), 2_000)).toBeNull()
+})
+
+test('two distinct private details of the same shape produce identical stored keys and warnings, and markers never reach storage or log', () => {
+  const recordOne = (detail: unknown) => {
+    let t = 10_000
+    const s = memStorage()
+    const notes = createFaultNotes(() => s, () => t)
+    for (const tok of fsUnhandled(detail)) notes.note(tok)
+    notes.note('dlg:queue')
+    t = 11_000
+    notes.note('sdk:assert:b815')
+    notes.queueFailed()
+    const raw = s.data.get(FAULT_NOTE_KEY)!
+    const line = formatFaultNotes(notes.take(), 100_000)!
+    return { raw, line }
+  }
+
+  const markerA = 'SECRET_ACCOUNT_A_Q9X7'
+  const markerB = 'SECRET_ACCOUNT_B_M4K2'
+  const sameShapePairs: Array<[string, unknown, unknown]> = [
+    [
+      'null-core',
+      `null is not an object (evaluating '${markerA}.t.isCorePipeline')\nfn@https://mind.page/${markerA}.js:1:2`,
+      `null is not an object (evaluating '${markerB}.u.v.isCorePipeline')\nfn@https://mind.page/${markerB}.js:9:8`,
+    ],
+    [
+      'undef-core WebKit',
+      `undefined is not an object (evaluating '${markerA}.isCorePipeline')\nfn@https://mind.page/${markerA}.js:1:2`,
+      `undefined is not an object (evaluating '${markerB}.t.isCorePipeline')\nfn@https://mind.page/${markerB}.js:9:8`,
+    ],
+    [
+      'undef-core Chromium',
+      `TypeError: Cannot read properties of undefined (reading 'isCorePipeline')\n    at ${markerA} (https://mind.page/a.js:1:2)`,
+      `TypeError: Cannot read properties of undefined (reading 'isCorePipeline')\n    at ${markerB} (https://mind.page/b.js:9:8)`,
+    ],
+    [
+      'null WebKit',
+      `null is not an object (evaluating '${markerA}.propA')`,
+      `null is not an object (evaluating '${markerB}.propB')`,
+    ],
+    [
+      'null Chromium',
+      `TypeError: Cannot read properties of null (reading '${markerA}')`,
+      `TypeError: Cannot read properties of null (reading '${markerB}')`,
+    ],
+    [
+      'undef WebKit',
+      `undefined is not an object (evaluating '${markerA}.propA')`,
+      `undefined is not an object (evaluating '${markerB}.propB')`,
+    ],
+    [
+      'undef Chromium',
+      `TypeError: Cannot read properties of undefined (reading '${markerA}')`,
+      `TypeError: Cannot read properties of undefined (reading '${markerB}')`,
+    ],
+    [
+      'notfn WebKit',
+      `${markerA}.run is not a function. (In '${markerA}.run()', '${markerA}.run' is undefined)`,
+      `${markerB}.exec is not a function. (In '${markerB}.exec()', '${markerB}.exec' is null)`,
+    ],
+    [
+      'notfn Chromium',
+      `TypeError: ${markerA}.run is not a function`,
+      `TypeError: ${markerB}.exec is not a function`,
+    ],
+    ['str', `Error: private note ${markerA}`, `Error: completely different text ${markerB}`],
+    ['empty', `\n${markerA}`, `\r\n${markerB}`],
+    ['nonstr', new Error(markerA), new Error(markerB)],
+  ]
+
+  for (const [label, detailA, detailB] of sameShapePairs) {
+    const a = recordOne(detailA)
+    const b = recordOne(detailB)
+    expect(a.raw, `${label}: stored JSON must be byte-identical`).toBe(b.raw)
+    expect(a.line, `${label}: warning line must be byte-identical`).toBe(b.line)
+    expect(a.line.length, `${label}: fits 200-char console bound`).toBeLessThanOrEqual(200)
+    for (const leak of [markerA, markerB, 'SECRET', 'propA', 'propB', 'private note', 'evaluating', 'Cannot read', 'is not a function']) {
+      expect(a.raw, `${label} raw leak ${leak}`).not.toContain(leak)
+      expect(a.line, `${label} line leak ${leak}`).not.toContain(leak)
+    }
+    // No 8-hex suffix appears anywhere in the stored record or warning
+    expect(a.raw, `${label} raw has no hash`).not.toMatch(/sdk:unhandled:[a-z-]+:[0-9a-f]{8}/)
+    expect(a.line, `${label} line has no hash`).not.toMatch(/sdk:unhandled:[a-z-]+:[0-9a-f]{8}/)
+  }
+})
+
+test('hostile long WebKit notfn first line finishes immediately under MAX_SHAPE_LINE_CHARS instead of timing out on backtracking', async () => {
+  // Contrived incomplete WebKit notfn repeat: takes ~9s without MAX_SHAPE_LINE_CHARS guard.
+  // Yield once so Playwright's 5s test timeout timer actually fires if the synchronous match blocked past 5s.
+  const hostile = "f is not a function. (In 'f()', 'f' is x".repeat(260)
+  expect(fsUnhandled(hostile)).toEqual(['sdk:unhandled:other', 'sdk:unhandled:str'])
+  await new Promise(r => setTimeout(r, 0))
+})
+
+test('MAX_SHAPE_LINE_CHARS boundary skips shape matching past 256 chars while still classifying a short first line with a long stack', () => {
+  expect(MAX_SHAPE_LINE_CHARS).toBe(256)
+
+  // Exact boundary at MAX_SHAPE_LINE_CHARS (256): matched at 256, skipped at 257
+  const wkPrefix = "null is not an object (evaluating '"
+  const wkSuffix = "')"
+  const pad256 = 'a'.repeat(MAX_SHAPE_LINE_CHARS - wkPrefix.length - wkSuffix.length)
+  expect(fsUnhandled(`${wkPrefix}${pad256}${wkSuffix}`)).toEqual(['sdk:unhandled:other', 'sdk:unhandled:null'])
+  expect(fsUnhandled(`${wkPrefix}${pad256}a${wkSuffix}`)).toEqual(['sdk:unhandled:other', 'sdk:unhandled:str'])
+
+  const crPrefix = "TypeError: Cannot read properties of null (reading '"
+  const crSuffix = "')"
+  const crPad256 = 'a'.repeat(MAX_SHAPE_LINE_CHARS - crPrefix.length - crSuffix.length)
+  expect(fsUnhandled(`${crPrefix}${crPad256}${crSuffix}`)).toEqual(['sdk:unhandled:TypeError', 'sdk:unhandled:null'])
+  expect(fsUnhandled(`${crPrefix}${crPad256}a${crSuffix}`)).toEqual(['sdk:unhandled:TypeError'])
+
+  // A short first line followed by a long stack on line 2 still classifies normally
+  const longStack = `null is not an object (evaluating 'a.b.isCorePipeline')\n${'f'.repeat(1000)}`
+  expect(fsUnhandled(longStack)).toEqual(['sdk:unhandled:other', 'sdk:unhandled:null-core'])
 })

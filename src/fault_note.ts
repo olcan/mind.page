@@ -1,6 +1,7 @@
 // Closed-vocabulary pre-reload fault notes persisted in one bounded sessionStorage key.
 export const FAULT_NOTE_KEY = 'mindpage_fault_notes'
 export const MAX_FAULT_TOKENS = 24
+export const MAX_SHAPE_LINE_CHARS = 256
 const MAX_RAW_CHARS = 8192
 
 export type FaultEntry = { count: number; first: number; last: number }
@@ -38,8 +39,38 @@ const NULL_TARGET = 'null-target'
 const NULL_TARGET_CHROMIUM = "TypeError: Cannot read properties of null (reading 'isCorePipeline')"
 const NULL_TARGET_WEBKIT =
   /^null is not an object \(evaluating '[$_\p{ID_Start}][$_\p{ID_Continue}\u200C\u200D]*\.isCorePipeline'\)$/u
+// Closed set of detail first-line shapes for Firestore's fatal unhandled-error line.
+// Fixed closed-vocabulary words only: nothing from the detail (and no hash of it) is ever stored or logged.
+const SHAPE_CLASSES = new Set(['null-core', 'undef-core', 'null', 'undef', 'notfn', 'str', 'empty', 'nonstr'])
+const JS_IDENT = '[$_\\p{ID_Start}][$_\\p{ID_Continue}\\u200C\\u200D]*'
+const SHAPE_NULL_CORE_WEBKIT = new RegExp(
+  `^null is not an object \\(evaluating '${JS_IDENT}(?:\\.${JS_IDENT})*\\.isCorePipeline'\\)$`,
+  'u'
+)
+const SHAPE_UNDEF_CORE_WEBKIT = new RegExp(
+  `^undefined is not an object \\(evaluating '${JS_IDENT}(?:\\.${JS_IDENT})*\\.isCorePipeline'\\)$`,
+  'u'
+)
+const SHAPE_UNDEF_CORE_CHROMIUM = "TypeError: Cannot read properties of undefined (reading 'isCorePipeline')"
+const SHAPE_NULL_WEBKIT = /^null is not an object \(evaluating '.+'\)$/
+const SHAPE_UNDEF_WEBKIT = /^undefined is not an object \(evaluating '.+'\)$/
+const SHAPE_NULL_CHROMIUM =
+  /^TypeError: (?:Cannot read properties of null \(reading '.*'\)|Cannot set properties of null \(setting '.*'\))$/
+const SHAPE_UNDEF_CHROMIUM =
+  /^TypeError: (?:Cannot read properties of undefined \(reading '.*'\)|Cannot set properties of undefined \(setting '.*'\))$/
+const SHAPE_NOTFN_CHROMIUM = /^TypeError: \S.* is not a function$/
+const SHAPE_NOTFN_WEBKIT = /^(?![A-Za-z][A-Za-z0-9]*:\s)\S.* is not a function(?:\. \(In '.+', '.+' is .+\))?$/
 
 const num = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x)
+
+function firstLineOf(s: string): string {
+  const end = Math.min(s.length, MAX_SHAPE_LINE_CHARS + 1)
+  for (let i = 0; i < end; i++) {
+    const c = s.charCodeAt(i)
+    if (c === 10 || c === 13 || c === 0x2028 || c === 0x2029) return s.slice(0, i)
+  }
+  return s
+}
 
 function isNullTargetDetail(detail: unknown): boolean {
   if (typeof detail !== 'string') return false
@@ -61,7 +92,7 @@ function isTok(s: string): boolean {
   if (FS.has(u)) return true
   if (u === 'other' && p !== 'sdk:other') return true
   if (p === 'sdk:assert' && u === QUEUE_FAILED) return true
-  if (p === 'sdk:unhandled' && (u === 'idb' || u === NULL_TARGET || STD_ERR.has(u))) return true
+  if (p === 'sdk:unhandled' && (u === 'idb' || u === NULL_TARGET || STD_ERR.has(u) || SHAPE_CLASSES.has(u))) return true
   return false
 }
 
@@ -191,6 +222,53 @@ export function sdkFaultToken(msg: unknown, args?: unknown[], type?: unknown): s
     return `sdk:unhandled:${u}`
   }
   return k === 'sdk:other' && s === 'other' ? 'sdk:other' : `${k}:${s}`
+}
+
+function unhandledDetailToken(tok: string, detail: unknown): string | null {
+  if (tok === 'sdk:unhandled:TypeError') {
+    if (typeof detail !== 'string') return null
+    const line = firstLineOf(detail)
+    if (line.length > MAX_SHAPE_LINE_CHARS) return null
+    const cls =
+      line === SHAPE_UNDEF_CORE_CHROMIUM
+        ? 'undef-core'
+        : SHAPE_NULL_CHROMIUM.test(line)
+          ? 'null'
+          : SHAPE_UNDEF_CHROMIUM.test(line)
+            ? 'undef'
+            : SHAPE_NOTFN_CHROMIUM.test(line)
+              ? 'notfn'
+              : null
+    return cls ? `sdk:unhandled:${cls}` : null
+  }
+  if (tok !== 'sdk:unhandled:other') return null
+  if (typeof detail !== 'string') return 'sdk:unhandled:nonstr'
+  const line = firstLineOf(detail)
+  if (!line) return 'sdk:unhandled:empty'
+  if (line.length > MAX_SHAPE_LINE_CHARS) return 'sdk:unhandled:str'
+  const cls = SHAPE_NULL_CORE_WEBKIT.test(line)
+    ? 'null-core'
+    : SHAPE_UNDEF_CORE_WEBKIT.test(line)
+      ? 'undef-core'
+      : SHAPE_NULL_WEBKIT.test(line)
+        ? 'null'
+        : SHAPE_UNDEF_WEBKIT.test(line)
+          ? 'undef'
+          : SHAPE_NOTFN_WEBKIT.test(line)
+            ? 'notfn'
+            : 'str'
+  return `sdk:unhandled:${cls}`
+}
+
+export function sdkFaultTokens(msg: unknown, args?: unknown[], type?: unknown): string[] {
+  const tok = sdkFaultToken(msg, args, type)
+  const a = Array.isArray(args) ? args : []
+  const head = a[0]
+  if (type === '@firebase/firestore' && typeof head === 'string' && UNHANDLED_HEAD.test(head)) {
+    const detail = unhandledDetailToken(tok, a[1])
+    if (detail) return [tok, detail]
+  }
+  return [tok]
 }
 
 function parse(raw: string | null): FaultRecord {

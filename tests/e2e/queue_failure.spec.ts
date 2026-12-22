@@ -45,7 +45,7 @@ async function setVisibility(page: Page, state: 'hidden' | 'visible') {
 //   raw DOMException escapes IndexedDbTransactionError handlers and kills AsyncQueue permanently.
 // - tx_throw_open_onerror_unknown: transaction throws UnknownError and open() fails asynchronously
 //   via IDBOpenDBRequest.onerror so SimpleDb wraps both into IndexedDbTransactionError (retried).
-async function breakIndexedDB(page: Page, mode: FailMode) {
+async function breakIndexedDB(page: Page, mode: FailMode, errMsg = MSG_LOST) {
   await page.evaluate(
     ([m, msg]) => {
       const makeErr = () => new DOMException(msg, 'UnknownError')
@@ -81,7 +81,7 @@ async function breakIndexedDB(page: Page, mode: FailMode) {
         return target as unknown as IDBOpenDBRequest
       }
     },
-    [mode, MSG_LOST] as const
+    [mode, errMsg] as const
   )
 }
 
@@ -260,8 +260,9 @@ test('secondary queue failure warns once with vis:none, and an already-answered 
 }) => {
   const { context, page1, page2 } = await openPhonePair(browser)
   try {
-    // 1. Break IndexedDB on secondary page (never hidden -> vis:none) and trigger remote edit from primary
-    await breakIndexedDB(page2, 'sync_tx_and_open')
+    // 1. Break IndexedDB on secondary page with a neutral message (no IndexedDB wording -> sdk:unhandled:other + sdk:unhandled:str)
+    const neutralMsg = 'The connection is closing.'
+    await breakIndexedDB(page2, 'sync_tx_and_open', neutralMsg)
     await page1.evaluate(() => {
       ;(window._item('#queue_note') as any).write('#queue_note\nremote from primary for secondary', '')
     })
@@ -275,7 +276,7 @@ test('secondary queue failure warns once with vis:none, and an already-answered 
     await expect(page2.locator('.background.visible'), 'secondary modal closes cleanly').toBeHidden()
     await expect(signText2, 'secondary sign stays after Later').toBeVisible()
 
-    // Reload secondary deliberately and verify vis:none + dlg:queue + sdk:unhandled:idb
+    // Reload secondary deliberately and verify vis:none + dlg:queue + both unhandled words (other + str)
     const priorWarns2: string[] = []
     page2.on('console', msg => {
       if (msg.type() === 'warning' && msg.text().includes('prior faults:')) priorWarns2.push(msg.text())
@@ -289,8 +290,10 @@ test('secondary queue failure warns once with vis:none, and an already-answered 
 
     expect(priorWarns2.length, 'secondary emits one prior-faults line after reload').toBe(1)
     expect(priorWarns2[0]).toContain('dlg:queue x1')
-    expect(priorWarns2[0]).toContain('sdk:unhandled:idb x1')
+    expect(priorWarns2[0]).toContain('sdk:unhandled:other x1')
+    expect(priorWarns2[0]).toContain('sdk:unhandled:str x1')
     expect(priorWarns2[0]).toContain('vis:none x1')
+    expect(priorWarns2[0]).not.toContain(neutralMsg)
     expect(priorWarns2[0]!.length).toBeLessThanOrEqual(200)
 
     // 2. If a recovery question was ALREADY answered (persisted pageshow -> Later), a subsequent queue failure
