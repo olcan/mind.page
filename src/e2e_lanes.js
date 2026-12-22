@@ -6,6 +6,8 @@
 // holding immutable identity fixtures only (tests/e2e/helpers.ts: adminAuth).
 // must be importable from plain node esm without bundling (seed.mjs, playwright.config.ts) and
 // from the browser bundle (client-globals.ts), like host.js
+import { SHARED_LOCAL_HOST } from './host.js'
+
 export const E2E_BASE_PORT = 3100
 // the first lane keeps the base port and the base project id: every single-stack reference
 // (serve.sh, the harness config, the server rows' own port) stays valid
@@ -33,6 +35,11 @@ export function lanePort(lane) {
 export function isLanePort(port) {
   const n = Number(port)
   return Number.isInteger(n) && n >= E2E_BASE_PORT && n < E2E_BASE_PORT + E2E_LANES.length
+}
+// whether a served location belongs to the local e2e emulator stack (shared by client-globals.ts
+// and index.svelte's fetch wrapper without importing the browser bootstrap into SSR)
+export function isEmulatorLocation(hostname, port) {
+  return ['localhost', '127.0.0.1', SHARED_LOCAL_HOST].includes(hostname) && isLanePort(port)
 }
 // the project id a lane port maps to: the base project for the first lane, `<base>-e2eN` after
 // it; any non-lane port (production, the dev server) maps to the base project

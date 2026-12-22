@@ -11230,6 +11230,8 @@
   import { renamableTag, renameConflicts, renamedTag, renameTag } from '../tag_rename'
   import { numberClick, selectName, selectsAlready } from '../number_click'
   import { stepKeptTimes } from '../kept_times'
+  import { isEmulatorLocation } from '../e2e_lanes.js'
+  import { parseFetchTarget, resolveFetchMethod, shouldPassThroughFetchError } from '../fetch_policy'
   import { freeChildSuffix, freeName, labeledText, nameLabel, nameRefusal } from '../item_name'
   import {
     isRecentDownKey,
@@ -15402,11 +15404,16 @@
   // wrap fetch to throw exceptions on HTTP errors, since they (unlike XMLHTTPRequest) do not throw exceptions or even log to console using console.error (since they also do not show up in mindpage console)
   if (isClient) {
     const _fetch = window.fetch
+    const usingEmulators = isEmulatorLocation(location.hostname, location.port)
     window.fetch = async function (input, init, ...rest) {
+      // snapshot target URL and effective method before awaiting _fetch so a mutable URL cannot
+      // shift mid-flight, and share the parsed target with proxySecretFor
+      const target = parseFetchTarget(input, location.href)
+      const method = resolveFetchMethod(input, init)
       // the local proxy's per-host secret rides every same-origin /proxy/ request (vault design
       // mind_task_agents 9.9; provisioned once per browser profile by /_proxy_secret); a request
       // to anything else is untouched
-      const secret = proxySecretFor(input)
+      const secret = proxySecretFor(target)
       if (secret) {
         const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
         headers.set(PROXY_OPT_IN_HEADER, secret)
@@ -15414,6 +15421,10 @@
       }
       const resp = await _fetch(input, init, ...rest)
       if (!resp.ok) {
+        // pass through an unread HTTP 400 on the initial Firestore WebChannel backchannel (AID=0)
+        // so WebChannel reopens a dead brand-new SID immediately instead of retrying for 15-45 s;
+        // later frames, non-400 statuses, forward POSTs, and all other URLs stay thrown
+        if (shouldPassThroughFetchError(target, method, resp.status, usingEmulators)) return resp
         let body = '(no body)'
         try {
           body = await resp.text()
@@ -15424,14 +15435,9 @@
       return resp
     }
   }
-  // the provisioned proxy secret when `input` names a same-origin /proxy/ url, else null
-  function proxySecretFor(input) {
-    let target
-    try {
-      target = new URL(typeof input == 'string' ? input : (input?.url ?? String(input)), location.href)
-    } catch {
-      return null
-    }
+  // the provisioned proxy secret when `target` names a same-origin /proxy/ url, else null
+  function proxySecretFor(target) {
+    if (!target) return null
     // the proxy, and the localhost-only routes that serve host files (the same secret)
     const local = /^\/(?:proxy|file|file_abs|watch)\//.test(target.pathname)
     if (target.origin != location.origin || !local) return null

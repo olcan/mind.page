@@ -8,21 +8,20 @@ window['_'] = _
 
 // import/expose firebase on window
 import { firebaseConfig } from '../firebase-config.js' // ~0
-import { isSharedOrigin, SHARED_LOCAL_HOST } from './host.js'
+import { isSharedOrigin } from './host.js'
 import { initializeApp, onLog } from 'firebase/app' // ~10K
 import {
   EMULATOR_CACHE_SIZE_KEY,
   emulatorFirestoreSettings,
   emulatorPersistentCacheOptions,
-  isLanePort,
+  isEmulatorLocation,
   laneProject,
 } from './e2e_lanes.js'
 // the e2e stack (tests/e2e): served on one of its lane ports on a local host, the app connects to
 // the local emulators (below) and binds to the lane's own project id (src/e2e_lanes.js), so
 // concurrent lanes keep their Firestore state apart (auth is one shared namespace of immutable
 // identity fixtures); never in production (no lane port there)
-const USING_EMULATORS =
-  ['localhost', '127.0.0.1', SHARED_LOCAL_HOST].includes(location.hostname) && isLanePort(location.port)
+const USING_EMULATORS = isEmulatorLocation(location.hostname, location.port)
 const firebase = initializeApp(
   USING_EMULATORS ? { ...firebaseConfig, projectId: laneProject(location.port, firebaseConfig.projectId) } : firebaseConfig
 )

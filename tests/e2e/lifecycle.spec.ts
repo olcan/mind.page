@@ -1,7 +1,7 @@
 import http from 'http'
 import { expect, test, type Page, type Route } from '@playwright/test'
 import { focusMindbox, mindbox } from './editor_helpers.js'
-import { ALICE, FAKE_GITHUB_TOKEN, firestore, install, interceptMindItems, laneProjectId, loadAdmin, loadAnonymous, loadUser, secretFor, waitForApp, type TestUser } from './helpers.js'
+import { ALICE, FAKE_GITHUB_TOKEN, firestore, install, interceptMindItems, laneProjectId, loadAdmin, loadAnonymous, loadUser, secretFor, waitForApp, waitWritesSettled, type TestUser } from './helpers.js'
 import { savedId } from './editor_helpers.js'
 import { isEmulatorChannel400, timeoutWithWait } from './lifecycle_helpers.js'
 
@@ -4438,4 +4438,239 @@ test('fault notes: a dismissed restore prompt survives reload as one warning, cl
     'fault-note key stays absent after second reload'
   ).toBeNull()
   expect(pageErrors, 'no pageerror').toEqual([])
+})
+
+test('fetch pass-through: initial Listen/Write backchannel 400 reopens without t=2 while later AID, 503, and non-channel fetches still throw', async ({
+  page,
+}) => {
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+  const escapedHost = emulatorHost.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const channelRe = new RegExp(`^http://${escapedHost}/google\\.firestore\\.v1\\.Firestore/(Write|Listen)/channel(?:\\?|$)`)
+  const DUMMY_SID = 'e2e_fetch_pass_control_sid'
+  const LABEL = '#e2e_fetch_pass_init'
+  const TEXT = `${LABEL} write settled after initial channel 400`
+  const projectId = laneProjectId()
+  const databaseParam = encodeURIComponent(`projects/${projectId}/databases/(default)`)
+  const oneByOnePng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII',
+    'base64'
+  )
+
+  // Stub offline external images and fonts so reload produces no unrelated network console errors
+  await page.route(/^https?:\/\/(?!(?:[\w-]+\.)*localhost|127\.0\.0\.1)/, route => {
+    const req = route.request()
+    if (req.resourceType() === 'image') return route.fulfill({ status: 200, contentType: 'image/png', body: oneByOnePng })
+    if (req.url().startsWith('https://fonts.googleapis.com/'))
+      return route.fulfill({ status: 200, contentType: 'text/css', body: '' })
+    return route.continue()
+  })
+
+  await loadAdmin(page)
+  const appOrigin = new URL(page.url()).origin
+  const corsHeaders = {
+    'access-control-allow-credentials': 'true',
+    'access-control-allow-origin': appOrigin,
+    'access-control-expose-headers': 'x-client-wire-protocol, x-http-session-id, x-http-initial-response',
+    vary: 'Origin',
+  }
+  const directControls = [
+    {
+      name: 'later-AID 400 stays thrown with exact status and body',
+      url: `http://${emulatorHost}/google.firestore.v1.Firestore/Write/channel?VER=8&database=${databaseParam}&RID=rpc&SID=${DUMMY_SID}&AID=1&CI=0&TYPE=xmlhttp&t=1`,
+      status: 400,
+      body: 'e2e-later-aid-400-body',
+    },
+    {
+      name: 'first-GET 503 stays thrown with exact status and body',
+      url: `http://${emulatorHost}/google.firestore.v1.Firestore/Listen/channel?VER=8&database=${databaseParam}&RID=rpc&SID=${DUMMY_SID}&AID=0&CI=0&TYPE=xmlhttp&t=1`,
+      status: 503,
+      body: 'e2e-first-get-503-body',
+    },
+    {
+      name: 'non-channel error stays thrown with exact status and body',
+      url: `${appOrigin}/__e2e_fetch_pass_non_channel__`,
+      status: 418,
+      body: 'e2e-non-channel-418-body',
+    },
+  ]
+  const controlByUrl = new Map(directControls.map(ctrl => [ctrl.url, ctrl]))
+
+  type ChanState = {
+    firstSid: string | null
+    refusedDispatched: number
+    observed400: number
+    freshOpen200: boolean
+    replacementGet200Sid: string | null
+  }
+  const channels: Record<'Write' | 'Listen', ChanState> = {
+    Write: { firstSid: null, refusedDispatched: 0, observed400: 0, freshOpen200: false, replacementGet200Sid: null },
+    Listen: { firstSid: null, refusedDispatched: 0, observed400: 0, freshOpen200: false, replacementGet200Sid: null },
+  }
+  const consoleErrors: string[] = []
+  const jsConsoleErrors: string[] = []
+  const pageErrors: string[] = []
+  let reloading = false
+  let armed = false
+  let createdId: string | null = null
+  let cleanupRefusals = 0
+
+  const classify = (req: { url(): string; method(): string }) => {
+    const raw = req.url()
+    if (!channelRe.test(raw)) return null
+    const url = new URL(raw)
+    const chan: 'Write' | 'Listen' = url.pathname.endsWith('/Write/channel') ? 'Write' : 'Listen'
+    const method = req.method()
+    const sid = url.searchParams.get('SID')
+    const isBackchannel = method === 'GET' && url.searchParams.get('RID') === 'rpc' && !!sid
+    return { chan, method, sid, isBackchannel, isControl: sid === DUMMY_SID }
+  }
+
+  page.on('framenavigated', frame => {
+    if (reloading && !armed && frame === page.mainFrame()) armed = true
+  })
+  page.on('pageerror', e => pageErrors.push(String(e)))
+  page.on('console', msg => {
+    if (!armed || msg.type() !== 'error') return
+    const loc = msg.location()
+    if (msg.args().length > 0) jsConsoleErrors.push(msg.text())
+    if (isEmulatorChannel400({ text: msg.text(), location: loc, argsCount: msg.args().length }, { emulatorHost, projectId }))
+      return
+    consoleErrors.push(loc.url ? `${msg.text()} (${loc.url})` : msg.text())
+  })
+
+  // Count ALL dispatched requests (including canceled ones) on each channel's refused first SID
+  page.on('request', req => {
+    if (!armed) return
+    const c = classify(req)
+    if (!c || c.isControl || !c.isBackchannel || !c.sid) return
+    const st = channels[c.chan]
+    st.firstSid ??= c.sid
+    if (c.sid === st.firstSid) st.refusedDispatched++
+  })
+
+  // Record observed HTTP statuses separately from route interception
+  page.on('response', res => {
+    if (!armed) return
+    const c = classify(res.request())
+    if (!c || c.isControl) return
+    const st = channels[c.chan]
+    if (c.isBackchannel && c.sid) {
+      st.firstSid ??= c.sid
+      if (c.sid === st.firstSid) {
+        if (res.status() === 400) st.observed400++
+      } else if (res.status() === 200 && st.replacementGet200Sid === null) {
+        st.replacementGet200Sid = c.sid
+      }
+    } else if (c.method === 'POST' && !c.sid && st.firstSid !== null && res.status() === 200) {
+      st.freshOpen200 = true
+    }
+  })
+
+  await page.route(channelRe, async route => {
+    if (!armed) return route.continue()
+    const req = route.request()
+    const ctrl = controlByUrl.get(req.url())
+    if (ctrl) {
+      return route.fulfill({
+        status: ctrl.status,
+        headers: { ...corsHeaders, 'content-type': 'text/plain' },
+        body: ctrl.body,
+      })
+    }
+    const c = classify(req)
+    if (c && !c.isControl && c.isBackchannel && c.sid) {
+      const st = channels[c.chan]
+      st.firstSid ??= c.sid
+      if (c.sid === st.firstSid) return route.fulfill({ status: 400, headers: corsHeaders, body: '' })
+    }
+    return route.continue()
+  })
+
+  await page.route(directControls[2].url, route =>
+    route.fulfill({
+      status: directControls[2].status,
+      headers: { 'content-type': 'text/plain' },
+      body: directControls[2].body,
+    })
+  )
+
+  try {
+    reloading = true
+    await page.reload({ waitUntil: 'load' })
+    expect(armed, 'reload armed channel interception').toBe(true)
+
+    // Poll until either channel dispatches a second attempt on its refused SID (failing early at
+    // t=2 before WebChannel's long backoffs) or both channels recover, then assert once
+    const recovered = (st: ChanState) => st.observed400 >= 1 && st.freshOpen200 && st.replacementGet200Sid !== null
+    await expect
+      .poll(
+        () =>
+          channels.Write.refusedDispatched > 1 ||
+          channels.Listen.refusedDispatched > 1 ||
+          (recovered(channels.Write) && recovered(channels.Listen)),
+        { message: 'Write and Listen recovered (or retried on refused SID)', timeout: 30_000, intervals: [25, 25, 50] }
+      )
+      .toBe(true)
+
+    for (const chan of ['Write', 'Listen'] as const) {
+      expect(channels[chan].refusedDispatched, `${chan} refused SID must not dispatch a second attempt (t=2)`).toBe(1)
+      expect(channels[chan].observed400, `${chan} observed HTTP 400 on refused SID`).toBe(1)
+      expect(channels[chan].freshOpen200, `${chan} opened a fresh SID with HTTP 200`).toBe(true)
+      expect(channels[chan].replacementGet200Sid, `${chan} replacement GET returned HTTP 200 on a new SID`).not.toBeNull()
+      expect(channels[chan].replacementGet200Sid, `${chan} replacement SID differs from refused SID`).not.toBe(
+        channels[chan].firstSid
+      )
+    }
+
+    await waitForApp(page)
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+
+    await page.evaluate(t => void window._create(t), TEXT)
+    await waitWritesSettled(page, LABEL)
+    createdId = await savedId(page, LABEL)
+    expect(createdId, 'created item has saved_id').toBeTruthy()
+    const snap = await firestore().collection('items').doc(createdId!).get()
+    expect(snap.exists, `items/${createdId} exists in Firestore`).toBe(true)
+    expect(snap.data()?.text, 'Firestore text matches admin write').toBe(TEXT)
+    expect(consoleErrors, 'no console error outside emulator channel 400').toEqual([])
+
+    // Direct controls on the same page with the real built wrapper: later-AID 400, first-GET 503,
+    // and non-channel HTTP error must all throw with exact `.resp.status` and `.body`
+    const probeFetch = async (url: string) =>
+      page.evaluate(async targetUrl => {
+        try {
+          const resp = await window.fetch(new Request(targetUrl, { method: 'GET' }))
+          return { threw: false, status: resp.status, body: await resp.text() }
+        } catch (e: any) {
+          return {
+            threw: true,
+            status: e?.resp?.status ?? null,
+            body: typeof e?.body === 'string' ? e.body : null,
+          }
+        }
+      }, url)
+
+    for (const ctrl of directControls) {
+      expect(await probeFetch(ctrl.url), ctrl.name).toEqual({
+        threw: true,
+        status: ctrl.status,
+        body: ctrl.body,
+      })
+    }
+
+    expect(jsConsoleErrors, 'no JS console.error').toEqual([])
+    expect(pageErrors, 'no pageerror').toEqual([])
+  } finally {
+    await page.evaluate(l => window._item(l, true)?.delete(false), LABEL).catch(() => {})
+    if (createdId) {
+      await firestore()
+        .collection('items')
+        .doc(createdId)
+        .delete()
+        .catch(() => {
+          cleanupRefusals++
+        })
+    }
+  }
+  expect(cleanupRefusals, 'server cleanup deleted fixture cleanly').toBe(0)
 })
