@@ -1825,6 +1825,37 @@ test('iPhone setup: Page mode with hide-top-edge adopts the measured top band di
       }
     })
 
+  const readHeaderLayout = (probeBand = false) =>
+    phone.evaluate(probe => {
+      const itemsEl = document.querySelector<HTMLElement>('.items')!
+      const prevBand = itemsEl.style.getPropertyValue('--top-band')
+      if (probe) itemsEl.style.setProperty('--top-band', '20px')
+      try {
+        const header = document.querySelector<HTMLElement>('.header')!
+        const hc = header.querySelector<HTMLElement>('.header-container')!
+        const btn = (sel: string) => {
+          const el = header.querySelector<HTMLElement>(sel)!, r = el.getBoundingClientRect()
+          const lx = r.left + r.width / 2, ly = r.bottom - Math.round(r.height * 0.3)
+          const hit = ly >= 0 ? document.elementFromPoint(lx, ly) : null
+          return { top: r.top, bottom: r.bottom, lx, ly, hit: !!hit && (hit === el || el.contains(hit)) }
+        }
+        const user = header.querySelector<HTMLElement>('.user')!, ur = user.getBoundingClientRect()
+        const bd = header.querySelector<HTMLElement>('.editor .backdrop')!, hr = (bd.firstElementChild as HTMLElement).getBoundingClientRect()
+        const flHit = hr.top >= 0 ? document.elementFromPoint(hr.left + 8, hr.top + Math.min(12, hr.height / 2)) : null
+        const hist = [...header.querySelectorAll<HTMLElement>('.history .history-item')].map(e => e.getBoundingClientRect().bottom)
+        return {
+          headerTop: header.getBoundingClientRect().top, hcTop: hc.getBoundingClientRect().top,
+          hcPadTop: parseFloat(getComputedStyle(hc).paddingTop), topBandVar: itemsEl.style.getPropertyValue('--top-band'),
+          create: btn('.editor .buttons > .button.create'), clear: btn('.editor .buttons > .button.clear'),
+          avatar: { top: ur.top, hit: document.elementFromPoint(ur.left + ur.width / 2, ur.top + ur.height / 2) === user },
+          boxTop: bd.getBoundingClientRect().top, firstLine: { top: hr.top, hit: !!flHit?.closest('.header .editor') },
+          histCount: hist.length, histMaxBottom: hist.length ? Math.max(...hist) : null,
+        }
+      } finally {
+        if (probe) prevBand ? itemsEl.style.setProperty('--top-band', prevBand) : itemsEl.style.removeProperty('--top-band')
+      }
+    }, probeBand)
+
   const clearSamples = () =>
     phone.evaluate(() => {
       const w = window as unknown as { __e2e_scroll_samples?: unknown[] }
@@ -1912,6 +1943,57 @@ test('iPhone setup: Page mode with hide-top-edge adopts the measured top band di
       afterLoad.samples.filter(s => Math.abs(s.headerRectTop) <= 2),
       `load never rested at plain top 0 on the way: ${JSON.stringify(afterLoad.samples)}`,
     ).toEqual([])
+
+    // 1a-clearance. Split-view header clearance: visible Create/Clear labels tappable, avatar & first line clear,
+    // phone Reset dispatch still clears, populated history stays above header, and zoom 0.85 scales clearance
+    const fmt = (tag: string, l: Awaited<ReturnType<typeof readHeaderLayout>>) =>
+      `[top_band_clearance ${browserName} ${tag}] hdr=${l.headerTop.toFixed(2)} hc=${l.hcTop.toFixed(2)} pad=${l.hcPadTop.toFixed(2)} ` +
+      `btn=${l.create.top.toFixed(2)}..${l.create.bottom.toFixed(2)} lblY=${l.create.ly.toFixed(2)} ` +
+      `av=${l.avatar.top.toFixed(2)} box=${l.boxTop.toFixed(2)} fl=${l.firstLine.top.toFixed(2)} hist=${l.histCount}/${l.histMaxBottom?.toFixed(2) ?? 'null'}`
+    const nat = await readHeaderLayout()
+    console.log(fmt('b20_z1', nat))
+    expect(nat.create.hit, `Create visible label tappable at (${nat.create.lx.toFixed(1)}, ${nat.create.ly.toFixed(1)}), rect=${nat.create.top.toFixed(1)}..${nat.create.bottom.toFixed(1)}`).toBe(true)
+    expect([Math.abs(nat.hcTop + 20) <= 2, nat.hcPadTop, nat.create.bottom >= 18, nat.clear.hit, nat.avatar.top >= 3, nat.avatar.hit, nat.boxTop >= 12, nat.firstLine.top >= 20, nat.firstLine.hit], 'band 20 zoom 1 header layout').toEqual([true, 30, true, true, true, true, true, true, true])
+    const beforeCreateCount = await phone.evaluate(() => window.__items.length)
+    await focusMindbox(phone)
+    await mindbox(phone).fill('#tb_fill_1')
+    await waitHistorySettled()
+    const tapClear = await readHeaderLayout()
+    expect([Math.abs(tapClear.headerTop + 20) <= 2, tapClear.clear.hit, tapClear.firstLine.hit], 'Clear label and first line ready at rest').toEqual([true, true, true])
+    await phone.touchscreen.tap(tapClear.clear.lx, tapClear.clear.ly)
+    await expect(mindbox(phone), 'Clear tap actually cleared MindBox').toHaveValue('', { timeout: 5_000 })
+    await waitHistorySettled()
+    expect(await phone.evaluate(() => window.__items.length), 'Clear tap created no item').toBe(beforeCreateCount)
+    await mindbox(phone).fill('#tb_fill_2')
+    await waitHistorySettled()
+    expect(await phone.evaluate(() => { const el = document.querySelector<HTMLElement>('.header .editor .buttons > .button.clear'); if (!el) return false; el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true, button: 0, buttons: 1 })); return true }), 'phone Reset clear selector matched').toBe(true)
+    await expect(mindbox(phone), 'phone Reset dispatch cleared MindBox').toHaveValue('', { timeout: 5_000 })
+    await waitHistorySettled()
+    const withHist = await readHeaderLayout()
+    expect([withHist.histCount >= 2, (withHist.histMaxBottom ?? 999) <= withHist.headerTop], `populated history stays above header (${withHist.histCount}, maxBottom=${withHist.histMaxBottom?.toFixed(1)}, hdr=${withHist.headerTop.toFixed(1)})`).toEqual([true, true])
+    await mindbox(phone).fill('#tb_tap_created top-strip note')
+    await waitFrames()
+    const tapCreate = await readHeaderLayout()
+    expect([Math.abs(tapCreate.headerTop + 20) <= 2, tapCreate.create.hit], 'Create visible label ready with nonempty text').toEqual([true, true])
+    await phone.touchscreen.tap(tapCreate.create.lx, tapCreate.create.ly)
+    await expect.poll(() => phone.evaluate(() => [!!window._item('#tb_tap_created', true), window.__items.length]), { timeout: 10_000 }).toEqual([true, beforeCreateCount + 1])
+    await phone.keyboard.press('Escape')
+    await waitFrames()
+    await phone.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
+    await mindbox(phone).fill('')
+    await waitHistorySettled()
+    await phone.evaluate(() => { (document.activeElement as HTMLElement | null)?.blur?.(); window._scroll_to(window._page_top!()) })
+    await waitFrames()
+    await phone.evaluate(() => void window._create('/_zoom 0.85', { command: true }))
+    await expect.poll(() => phone.evaluate(() => parseFloat(getComputedStyle(document.querySelector<HTMLElement>('.items')!).zoom) || 1), { timeout: 10_000 }).toBeCloseTo(0.85, 2)
+    await waitFrames()
+    const z85 = await readHeaderLayout()
+    console.log(fmt('b20_z085', z85))
+    expect([Math.abs(z85.headerTop + 20) <= 2, Math.abs(z85.hcTop + 20) <= 2, z85.create.bottom >= 15, z85.create.hit, z85.clear.hit, z85.avatar.top >= 2, z85.avatar.hit, z85.boxTop >= 10, z85.firstLine.top >= 17, z85.firstLine.hit], 'band 20 zoom 0.85 header layout').toEqual([true, true, true, true, true, true, true, true, true, true])
+    await phone.evaluate(() => void window._create('/_zoom', { command: true }))
+    await expect.poll(() => phone.evaluate(() => parseFloat(getComputedStyle(document.querySelector<HTMLElement>('.items')!).zoom) || 1), { timeout: 10_000 }).toBeCloseTo(1, 2)
+    await waitAllSaved(phone)
+    await waitFrames()
 
     // 1a-item. Item-side MindBox.focus() (util/core.js -> MindBox.scroll_to_header) while resting at -20 keeps -20
     expect(
@@ -2084,6 +2166,9 @@ test('iPhone setup: Page mode with hide-top-edge adopts the measured top band di
     await waitHistorySettled()
     const afterBandZeroUp = await readState()
     expect(Math.abs(afterBandZeroUp.headerRectTop), `band changed to 0 takes effect on next top rest (got ${afterBandZeroUp.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+    const b20to0 = await readHeaderLayout()
+    console.log(fmt('b20_to_0', b20to0))
+    expect([b20to0.topBandVar, b20to0.hcPadTop, b20to0.create.hit, b20to0.avatar.top >= 3, b20to0.boxTop >= 12], 'band 20->0 reverts header padding to 10px').toEqual(['', 10, true, true, true])
     await phone.setViewportSize({ width: 390, height: 1044 })
     await waitPaddingNear(1044, 'band-0 grow 1044')
     const afterGrowAtZero = await readState()
@@ -2091,14 +2176,18 @@ test('iPhone setup: Page mode with hide-top-edge adopts the measured top band di
     await phone.setViewportSize({ width: 390, height: 844 })
     await waitPaddingNear(844, 'restore viewport 844')
 
-    // 2. Page mode with hide-top-edge OFF (band seam still 20): plain top 0
+    // 2. Page mode with hide-top-edge OFF (band seam still 20): plain top 0 and CSS clearance stays scoped out
     await setBand(20)
     await enterPage(false)
     const optionOff = await readState()
     expect([optionOff.mode, optionOff.hideEdge], 'Page mode with hide-top-edge OFF').toEqual(['page', null])
     expect(Math.abs(optionOff.headerRectTop), `Page option-off rests at plain top 0 (got ${optionOff.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+    const offNat = await readHeaderLayout()
+    const offScoped = await readHeaderLayout(true)
+    console.log(fmt('opt_off', offNat))
+    expect([offNat.topBandVar, offNat.hcPadTop, offScoped.hcPadTop, offScoped.create.bottom <= 26], 'option-off keeps plain 10px padding even when --top-band is set').toEqual(['', 10, 10, true])
 
-    // 3. Body mode (band seam still 20): plain top 0
+    // 3. Body mode (band seam still 20): plain top 0 and CSS clearance stays scoped out
     settling = true
     await phone.reload()
     await waitForApp(phone)
@@ -2107,6 +2196,10 @@ test('iPhone setup: Page mode with hide-top-edge adopts the measured top band di
     const bodyMode = await readState()
     expect(bodyMode.mode, 'plain reload returns to Body mode').toBe('body')
     expect(Math.abs(bodyMode.headerRectTop), `Body mode rests at plain top 0 (got ${bodyMode.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+    const bodyNat = await readHeaderLayout()
+    const bodyScoped = await readHeaderLayout(true)
+    console.log(fmt('body', bodyNat))
+    expect([bodyNat.topBandVar, bodyNat.hcPadTop, bodyScoped.hcPadTop, bodyScoped.create.bottom <= 26], 'Body mode keeps plain 10px padding even when --top-band is set').toEqual(['', 10, 10, true])
 
     // 4. Page mode with hide-top-edge ON and band = 0: plain top 0
     await setBand(0)
@@ -2114,6 +2207,9 @@ test('iPhone setup: Page mode with hide-top-edge adopts the measured top band di
     const bandZero = await readState()
     expect([bandZero.mode, bandZero.hideEdge], 'Page+hideTopEdge with band 0').toEqual(['page', '1'])
     expect(Math.abs(bandZero.headerRectTop), `Page+hideTopEdge band=0 rests at plain top 0 (got ${bandZero.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+    const z0 = await readHeaderLayout()
+    console.log(fmt('b0_z1', z0))
+    expect([z0.topBandVar, z0.hcPadTop, z0.create.hit], 'band 0 keeps plain 10px padding').toEqual(['', 10, true])
 
     expect(pageErrors, 'no unexpected pageerrors').toEqual([])
   } finally {

@@ -16478,6 +16478,14 @@
     background: #222; /* #222 matches .user background */
     border-bottom: 1px solid #333;
   }
+  /* in Page mode with "Hide iOS top edge" on, pageTop() rests .header at -var(--top-band) so the
+     band above layout zero belongs to the host strip; lower .header-container's contents by the
+     same band so Create/Clear, avatar and MindBox keep their normal screen positions while the
+     header's colour still reaches the edge (not on translucent /t/ icons, handled above) */
+  :global(html[data-scroller='page'][data-scroller-hide-edge='1']:not([data-translucent='active']))
+    .header-container {
+    padding-top: calc(10px + var(--top-band, 0px) / var(--zoom-factor, 1));
+  }
   .editor {
     width: 100%;
     /* push editor down/left for more clearance for buttons and from profile picture */
