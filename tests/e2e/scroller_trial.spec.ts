@@ -11,6 +11,7 @@ import {
   secretFor,
   signIn,
   waitForApp,
+  waitWritesSettled,
 } from './helpers.js'
 
 test.describe.configure({ mode: 'serial' })
@@ -260,7 +261,7 @@ test('lifecycle: /_scroller refuses ineligible/dirty/pending/owed-hidden/stale s
         release()
       }
     })
-    expect(holdAlert).toContain('pending saves or pushes')
+    expect(holdAlert).toContain('pending saves, deletes, or pushes')
     expect(await page.evaluate(k => sessionStorage.getItem(k), SCROLLER_INVITE_KEY)).toBeNull()
 
     // 3d. Refused when an installed scroller-aware item is outdated (lacks window._scroller?.())
@@ -2866,5 +2867,202 @@ test('startup safety: sign-out while chooser waits restarts anonymous in Body, c
     await ctx.close()
     await cleanupAccount(adminSnapshot)
     await cleanupAccount(aliceSnapshot)
+  }
+})
+
+test('delete hold: blocks /_scroller, beforeunload, and window._reload while IndexedDB commit is held, deduplicates session push overlap, releases on local commit before Write ack, and finishes delete after reload', async ({
+  browser,
+  browserName,
+}) => {
+  const adminSnapshot = await snapshotAccount(ADMIN.uid)
+  let settling = false
+  const pageErrors: string[] = []
+  const isAbort = makeWebKitAbortFilter(browserName, () => settling)
+  const ctx = await browser.newContext()
+  const page = await ctx.newPage()
+  page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+
+  let holdingWrites = false
+  let releaseWritesFn: (() => void) | null = null
+  let writeFailSafe: ReturnType<typeof setTimeout> | null = null
+  const writeGate = new Promise<void>(resolve => (releaseWritesFn = resolve))
+  const releaseWrites = () => {
+    if (writeFailSafe) clearTimeout(writeFailSafe)
+    writeFailSafe = null
+    holdingWrites = false
+    releaseWritesFn?.()
+  }
+
+  try {
+    await prepareAdminPersonal(page)
+    await page.evaluate(() => {
+      window._create('#dh_anchor keeps cached snapshot non-empty')
+      window._create('#dh_target delete hold local-commit vs ack boundary')
+    })
+    await waitWritesSettled(page, '#dh_anchor')
+    await waitWritesSettled(page, '#dh_target')
+    const { anchorId, savedId, sessionId } = await page.evaluate(async () => {
+      const a = window._item('#dh_anchor', true)!
+      const t = window._item('#dh_target', true)!
+      await window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase))
+      return { anchorId: String(a.saved_id), savedId: String(t.saved_id), sessionId: String(t.id) }
+    })
+    expect(sessionId, 'session item.id differs from saved_id').not.toBe(savedId)
+    expect((await firestore().collection('items').doc(savedId).get()).exists, 'target settled on emulator').toBe(true)
+
+    const askBeforeUnload = () =>
+      page.evaluate(() => {
+        const event = document.createEvent('BeforeUnloadEvent')
+        event.initEvent('beforeunload', false, true)
+        window.dispatchEvent(event)
+        return String(event.returnValue ?? '')
+      })
+    expect(await askBeforeUnload(), 'clean page has no unload prompt').toBe('')
+
+    // Gate 1: hold Write POSTs separately from storage; arm fail-safe when the gate is armed
+    await page.route(/Firestore\/Write\/channel/, async (route: Route) => {
+      if (holdingWrites && route.request().method() === 'POST') {
+        await writeGate
+        await route.abort().catch(() => {})
+        return
+      }
+      await route.continue()
+    })
+    holdingWrites = true
+    writeFailSafe = setTimeout(() => releaseWritesFn?.(), 25_000)
+
+    // Gate 2: hold a granted competing IndexedDB readwrite transaction with explicit release and bounded fail-safe
+    await page.evaluate(async failSafeMs => {
+      const dbs = (await indexedDB.databases()).filter(d => d.name?.startsWith('firestore/'))
+      if (!dbs.length) throw new Error('no firestore IndexedDB found')
+      let released = false
+      const deadline = Date.now() + failSafeMs
+      ;(window as unknown as { __dh_release_idb?: () => void }).__dh_release_idb = () => { released = true }
+      await Promise.all(
+        dbs.map(
+          info =>
+            new Promise<void>((resolve, reject) => {
+              const req = indexedDB.open(info.name!)
+              req.onerror = () => reject(req.error)
+              req.onsuccess = () => {
+                const db = req.result
+                const names = Array.from(db.objectStoreNames)
+                const tx = db.transaction(names, 'readwrite')
+                const store = tx.objectStore(names[0])
+                let granted = false
+                const pump = () => {
+                  if (!granted) { granted = true; resolve() }
+                  if (!released && Date.now() < deadline) store.count().onsuccess = pump
+                }
+                store.count().onsuccess = pump
+                tx.oncomplete = () => db.close()
+                tx.onabort = () => db.close()
+              }
+            }),
+        ),
+      )
+    }, 20_000)
+
+    // 1. Delete and try /_scroller in one turn: refused with no invite and unchanged initialization
+    const initBefore = await page.evaluate(() => window._init_time)
+    const sameTurn = await page.evaluate(
+      ([lbl, invKey]) => {
+        const it = window._item(lbl, true)
+        if (!it) throw new Error(`${lbl} missing`)
+        return {
+          deleted: it.delete(false),
+          scrollerAlert: window._create('/_scroller', { command: true, return_alerts: true }) as string,
+          invite: sessionStorage.getItem(invKey),
+          initTime: window._init_time,
+        }
+      },
+      ['#dh_target', SCROLLER_INVITE_KEY] as const,
+    )
+    expect(sameTurn.deleted, 'delete(false) returns true').toBe(true)
+    expect(sameTurn.scrollerAlert, '/_scroller refuses pending delete').toContain('pending saves, deletes, or pushes')
+    expect(sameTurn.invite, 'no scroller invite written').toBeNull()
+    expect(sameTurn.initTime, 'initialization unchanged after /_scroller refusal').toBe(initBefore)
+
+    // 2. After one turn with storage still blocked: unload handler + kept-page notice + session-ID push overlap on Cancel
+    await page.evaluate(() => new Promise<void>(r => setTimeout(r, 0)))
+    expect(await askBeforeUnload(), 'beforeunload asks while storage is blocked').toBe('Leave with deletes pending?')
+    const modal = page.locator('.background.visible .modal')
+    await expect(modal, 'delayed kept-page notice opens after cancelled unload').toBeVisible({ timeout: 5_000 })
+    await expect(modal).toContainText('When the page was about to go, one delete was pending:')
+    await expect(modal.locator('.unsaved-items')).toContainText('#dh_target (being deleted)')
+    await modal.locator('.button.confirm', { hasText: /^OK$/ }).click()
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+
+    // Take a real _hold_reload on the captured session ID: deduplicates to ONE deleting row; release push before storage
+    await page.evaluate(sid => {
+      const w = window as unknown as { _hold_reload: (id: string, name: string) => () => void; __dh_release_push?: () => void }
+      w.__dh_release_push = w._hold_reload(sid, '#dh_target')
+    }, sessionId)
+    const reloadCancel = page.evaluate(() => (window as unknown as { _reload: () => Promise<boolean> })._reload())
+    await expect(modal, 'window._reload() prompts with single deleting row').toBeVisible({ timeout: 5_000 })
+    await expect(modal.locator('.unsaved-items li'), 'session push deduplicates under deleting').toHaveCount(1, { timeout: 5_000 })
+    await expect(modal).toContainText('Reload with one delete pending?', { timeout: 5_000 })
+    await expect(modal.locator('.unsaved-items li')).toContainText('#dh_target (being deleted)')
+    await modal.locator('.button.cancel', { hasText: /^Cancel$/ }).click()
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+    expect(await reloadCancel, 'Cancel returns false').toBe(false)
+    expect(await page.evaluate(() => window._init_time), 'Cancel does not navigate').toBe(initBefore)
+    await page.evaluate(() => (window as unknown as { __dh_release_push?: () => void }).__dh_release_push?.())
+
+    // 3. Release storage ONLY (Write POSTs remain blocked): guard clears at local commit while emulator still has item
+    await page.evaluate(() => (window as unknown as { __dh_release_idb?: () => void }).__dh_release_idb?.())
+    await expect
+      .poll(() => askBeforeUnload(), { message: 'guard clears on local commit while Write POSTs stay blocked', timeout: 10_000 })
+      .toBe('')
+    expect((await firestore().collection('items').doc(savedId).get()).exists, 'emulator still has item before writes unblock').toBe(true)
+
+    const seenDialogs: string[] = []
+    const onDialog = async (d: { type: () => string; accept: () => Promise<void> }) => { seenDialogs.push(d.type()); await d.accept() }
+    page.on('dialog', onDialog)
+    settling = true
+    const loadP = page.waitForEvent('load', { timeout: 30_000 })
+    await page.evaluate(() => void (window as unknown as { _reload: () => Promise<boolean> })._reload()).catch(() => {})
+    await loadP
+    page.off('dialog', onDialog)
+    expect(seenDialogs, 'no browser dialog on post-commit requested reload').toEqual([])
+
+    await waitForApp(page)
+    await expect(page.locator('.loading.visible')).toBeHidden({ timeout: 30_000 })
+    expect(await page.evaluate(() => window._init_time), 'new initialization after requested reload').not.toBe(initBefore)
+    const afterReload = await page.evaluate(
+      ([aId, tId]) => {
+        const list = window.__items as unknown as { savedId?: string }[]
+        return { anchorPresent: list.some(it => it.savedId === aId), targetPresent: list.some(it => it.savedId === tId) }
+      },
+      [anchorId, savedId] as const,
+    )
+    expect(afterReload, 'anchor present and deleted target absent before restoring writes').toEqual({
+      anchorPresent: true,
+      targetPresent: false,
+    })
+    expect((await firestore().collection('items').doc(savedId).get()).exists, 'emulator still has item before restoring writes').toBe(true)
+
+    // 4. Restore writes and confirm the queued deletion reaches the emulator
+    await page.unroute(/Firestore\/Write\/channel/)
+    releaseWrites()
+    await expect.poll(() => page.evaluate(() => !!window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    settling = false
+    await expect
+      .poll(async () => (await firestore().collection('items').doc(savedId).get()).exists, {
+        message: 'emulator removes item after writes are restored',
+        timeout: 30_000,
+      })
+      .toBe(false)
+    expect(pageErrors, 'no unexpected pageerrors').toEqual([])
+  } finally {
+    await page.evaluate(() => {
+      const w = window as unknown as { __dh_release_push?: () => void; __dh_release_idb?: () => void }
+      w.__dh_release_push?.()
+      w.__dh_release_idb?.()
+    }).catch(() => {})
+    await page.unroute(/Firestore\/Write\/channel/).catch(() => {})
+    releaseWrites()
+    await ctx.close()
+    await cleanupAccount(adminSnapshot)
   }
 })

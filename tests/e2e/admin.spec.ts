@@ -2105,6 +2105,7 @@ test('failed /_update and /_install show a persistent dismissible failure modal,
 
   const origViewport = page.viewportSize()
   let failItemId: string | null = null
+  let spareItemId: string | null = null
   try {
     expect(await install(page, 'e2e_upd_fail fail.test master olcan'), 'initial /_install').toBeNull()
     await waitWritesSettled(page, '#e2e_upd_fail')
@@ -2269,6 +2270,37 @@ test('failed /_update and /_install show a persistent dismissible failure modal,
     ).toBe(FRESH_FAKE_TOKEN)
     expect(authSeen, 'retry authenticated GitHub request with newly entered token').toContain(`token ${FRESH_FAKE_TOKEN}`)
     await waitWritesSettled(page, '#e2e_upd_fail')
+
+    // (5) root installer Reload during a pending delete awaits reloadOnRequest through its finally
+    await page.evaluate(() => window._create('#e2e_upd_spare settled spare for installer delete hold'))
+    await waitWritesSettled(page, '#e2e_upd_spare')
+    spareItemId = (await savedId(page, '#e2e_upd_spare'))!
+    failCommits = null
+    files['e2e_upd_fail.md'] = '#e2e_upd_fail #_welcome made-up item v4\n'
+    sha = 'e2e-fail-4'
+    const initBeforeReload = await page.evaluate(() => window._init_time)
+    const welcomeUpdate = page.evaluate(() =>
+      Promise.resolve(window._create('/_update #e2e_upd_fail fail.test master olcan', { command: true })).then(() => null)
+    )
+    await expect(modal, 'welcome /_update reaches Updated modal').toContainText('Updated #e2e_upd_fail')
+    await modal.locator('.button.confirm', { hasText: 'OK' }).click()
+    await expect(modal, 'welcome /_update shows reload recommendation').toContainText('MindPage recommends reloading page')
+    await waitWritesSettled(page, '#e2e_upd_fail')
+    const firedReload = await page.evaluate(() => {
+      const spare = window._item('#e2e_upd_spare', true)
+      const btn = [...document.querySelectorAll('.background.visible .modal .button.confirm')].find(el => el.textContent?.trim() === 'Reload')
+      if (!spare || !btn) return false
+      const deleted = spare.delete(false)
+      btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }))
+      return deleted
+    })
+    expect(firedReload, 'deleted settled spare and dispatched Reload mousedown in one turn').toBe(true)
+    await expect(modal, 'installer awaits reloadOnRequest delete question instead of closing in finally').toContainText('Reload with one delete pending?', { timeout: 5_000 })
+    await expect(modal.locator('.unsaved-items')).toContainText('#e2e_upd_spare (being deleted)')
+    await modal.locator('.button.cancel', { hasText: /^Cancel$/ }).click()
+    await welcomeUpdate
+    await expect(modalBg, 'modal closes after Cancel completes installer finally').toBeHidden({ timeout: 15_000 })
+    expect(await page.evaluate(() => window._init_time), 'Cancel leaves page loaded').toBe(initBeforeReload)
   } finally {
     if (origViewport) await page.setViewportSize(origViewport)
     const ids = await page.evaluate(() =>
@@ -2277,11 +2309,12 @@ test('failed /_update and /_install show a persistent dismissible failure modal,
         .map(item => ({ label: item.labelText as string, id: item.savedId ?? null }))
     )
     await page.evaluate(() => {
-      for (const name of ['#e2e_upd_fail', '#e2e_upd_dep_root', '#e2e_upd_dep_leaf'])
+      for (const name of ['#e2e_upd_fail', '#e2e_upd_dep_root', '#e2e_upd_dep_leaf', '#e2e_upd_spare'])
         window._item(name, true)?.delete(false)
     })
     const toDelete = new Set<string>(ids.map(x => x.id).filter((id): id is string => !!id))
     if (failItemId) toDelete.add(failItemId)
+    if (spareItemId) toDelete.add(spareItemId)
     for (const id of toDelete) {
       const db = firestore()
       await db.collection('items').doc(id).delete()

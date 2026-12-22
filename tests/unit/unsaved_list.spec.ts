@@ -162,3 +162,24 @@ test('the reload question and the kept-page notice distinguish unsaved changes, 
   expect(unsavedNotice(mixedTwo)).toBe(`When the page was about to go, 2 items had unsaved changes or pending pushes:\n\n${unsavedListHtml(mixedTwo)}`)
   expect(unsavedNotice(mixedThree)).toBe(`When the page was about to go, 3 items had unsaved changes or pending pushes:\n\n${unsavedListHtml(mixedThree)}`)
 })
+
+test('pending deletes render as being deleted, escape a hostile name, and format delete-only vs mixed lists', () => {
+  const hostile = '<img src=x onerror="window.__hit=1"> https://evil.example/d & <b>b</b>'
+  const delOne = [entry(hostile, 'deleting')]
+  const html = unsavedListHtml(delOne)
+  expect(html.includes('\n') || html.includes('://')).toBe(false)
+  expect(tags(html)).toEqual(['ul', 'li', 'span', '/span', 'span', '/span', '/li', '/ul'])
+  expect(html).toContain(`<span class="name">${unsavedText(hostile)}</span> <span class="state" style="opacity:0.6">(being deleted)</span>`)
+
+  const cases: Array<[UnsavedEntry[], string, string]> = [
+    [delOne, 'Reload with one delete pending?', 'When the page was about to go, one delete was pending:'],
+    [[entry('#d1', 'deleting'), entry('#d2', 'deleting')], 'Reload with 2 deletes pending?', 'When the page was about to go, 2 deletes were pending:'],
+    [[entry('#d1', 'deleting'), entry('#p1', 'pushing')], 'Reload with 2 items pending?', 'When the page was about to go, 2 items had pending work:'],
+    [[entry('#a', 'unsaved'), entry('#d1', 'deleting')], 'Reload and discard unsaved changes?', 'When the page was about to go, 2 items had pending work:'],
+    [[entry('#a', 'editing'), entry('#d1', 'deleting'), entry('#p1', 'pushing')], 'Reload and discard unsaved changes?', 'When the page was about to go, 3 items had pending work:'],
+  ]
+  for (const [list, q, n] of cases) {
+    expect(reloadQuestion(list)).toBe(`${q}\n\n${unsavedListHtml(list)}`)
+    expect(unsavedNotice(list)).toBe(`${n}\n\n${unsavedListHtml(list)}`)
+  }
+})

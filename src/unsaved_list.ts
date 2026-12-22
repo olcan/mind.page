@@ -14,9 +14,10 @@
 // kept on one line, the colon of an address written as an entity so that no link is made of it.
 
 // what would be lost of an item: text typed into its open editor (`editing`), a save that is not
-// finished (`saving`), a text that differs from the saved one with neither (`unsaved`), or a
-// pending mirror push held through `window._hold_reload` (`pushing`)
-export type UnsavedState = 'editing' | 'saving' | 'unsaved' | 'pushing'
+// finished (`saving`), a text that differs from the saved one with neither (`unsaved`), a pending
+// owner delete held until local persistence or settlement (`deleting`), or a pending mirror push
+// held through `window._hold_reload` (`pushing`)
+export type UnsavedState = 'editing' | 'saving' | 'unsaved' | 'deleting' | 'pushing'
 export type UnsavedEntry = { name: string; state: UnsavedState }
 
 export const UNSAVED_NAME_MAX = 60 // characters of an item's first line that stand for its name
@@ -26,6 +27,7 @@ const STATE_WORDS: Record<UnsavedState, string> = {
   editing: 'being edited',
   saving: 'being saved',
   unsaved: 'not saved',
+  deleting: 'being deleted',
   pushing: 'not pushed yet',
 }
 const ZWSP = String.fromCharCode(0x200b) // the editor adds these to long addresses (src/zwsp.ts)
@@ -69,6 +71,12 @@ export function unsavedListHtml(entries: UnsavedEntry[], max = UNSAVED_LIST_MAX)
 
 // the app's own reload question, with the list under it
 export function reloadQuestion(entries: UnsavedEntry[]): string {
+  if (entries.some(e => e.state == 'deleting') && entries.every(e => e.state == 'deleting' || e.state == 'pushing')) {
+    const head = entries.every(e => e.state == 'deleting')
+      ? `Reload with ${entries.length == 1 ? 'one delete' : `${entries.length} deletes`} pending?`
+      : `Reload with ${entries.length} items pending?`
+    return `${head}\n\n${unsavedListHtml(entries)}`
+  }
   const pushingOnly = entries.length > 0 && entries.every(e => e.state == 'pushing')
   const head = pushingOnly
     ? `Reload with ${entries.length == 1 ? 'one push' : `${entries.length} pushes`} pending?`
@@ -79,6 +87,12 @@ export function reloadQuestion(entries: UnsavedEntry[]): string {
 // what the app shows on a page that was kept after the browser's own box: the items the box was
 // about, as they were when it was asked for (one of them may have been saved since)
 export function unsavedNotice(entries: UnsavedEntry[]): string {
+  if (entries.some(e => e.state == 'deleting')) {
+    const head = entries.every(e => e.state == 'deleting')
+      ? `When the page was about to go, ${entries.length == 1 ? 'one delete was' : `${entries.length} deletes were`} pending:`
+      : `When the page was about to go, ${entries.length} items had pending work:`
+    return `${head}\n\n${unsavedListHtml(entries)}`
+  }
   const pushingOnly = entries.length > 0 && entries.every(e => e.state == 'pushing')
   const hasPushing = entries.some(e => e.state == 'pushing')
   const head = pushingOnly

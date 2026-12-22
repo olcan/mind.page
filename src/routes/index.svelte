@@ -5320,6 +5320,12 @@
     }
   }
 
+  // scoped reload holds for owner deletes in deleteItem (src/delete_hold.ts): released early once
+  // a fresh onSnapshotsInSync barrier observes a positively persistent client, else on settlement
+  // or explicit teardown; push holds in reloadHolds stay untouched
+  const deleteHolds = createDeleteHoldController((db, cb) => onSnapshotsInSync(db, cb))
+  const clearDeleteHolds = (skipUnsubscribe = false) => deleteHolds.clear(skipUnsubscribe)
+
   // what would be lost of each such item, by name, for the two lists below (src/unsaved_list.ts). its
   // state: text typed into its open editor; else a save that is not finished; else an open editor whose
   // text differs from the saved one with nothing typed since (an item just created, or one that was
@@ -5327,7 +5333,8 @@
   // own (labelUnique; the label of the item's text as it stands, also where the typed text would change
   // it), else the first words of its text, of the typed text where there is one, with the reference a
   // select names such an item by (selectName: two entries of a log share the log's label). followed by
-  // one `pushing` entry per held item not listed already (several holds of one item make one entry)
+  // one `deleting` entry per pending owner delete and then one `pushing` entry per held item not listed
+  // already (deduplicated by session item.id so `deleting` precedes `pushing` in either arrival order)
   function unsavedEntries(lost: (item) => boolean): UnsavedEntry[] {
     const listed = new Set<string>()
     const entries: UnsavedEntry[] = []
@@ -5344,6 +5351,11 @@
         name: nameOf(item),
         state: typed ? 'editing' : hasLocalIntent(item) ? 'saving' : item.editing ? 'editing' : 'unsaved',
       })
+    }
+    for (const hold of deleteHolds.entries()) {
+      if (hold.id && listed.has(hold.id)) continue
+      if (hold.id) listed.add(hold.id)
+      entries.push({ name: hold.name || unsavedName('', ''), state: 'deleting' })
     }
     for (const hold of reloadHolds) {
       if (hold.id && listed.has(hold.id)) continue
@@ -5381,12 +5393,17 @@
   function onBeforeUnload(e) {
     if (reloading_after_restore) return // no browser discard prompt on top of the restore's own
     const hasUnsaved = items.some(unsaved)
-    if (!hasUnsaved && !reloadHolds.size) return
-    // (the box is asked for by an unsaved text or a standing reload hold; once it is, the list for a
-    // kept page names what the app's own reload question names: saves that are not finished and held
-    // pushes too)
+    const hasDeletes = deleteHolds.hasAny()
+    if (!hasUnsaved && !hasDeletes && !reloadHolds.size) return
+    // (the box is asked for by an unsaved text, a pending owner delete, or a standing push hold; once
+    // it is, the list for a kept page names what the app's own reload question names: saves that are
+    // not finished, pending deletes, and held pushes too)
     listUnsavedIfKept(unsavedEntries(item => unsaved(item) || hasLocalIntent(item)))
-    const msg = hasUnsaved ? 'Discard unsaved changes?' : 'Leave with pushes pending?'
+    const msg = hasUnsaved
+      ? 'Discard unsaved changes?'
+      : hasDeletes
+        ? 'Leave with deletes pending?'
+        : 'Leave with pushes pending?'
     // see https://stackoverflow.com/a/7317311
     e.returnValue = msg // gecko + ie
     return msg // gecko + webkit, safari, chrome, etc
@@ -5407,7 +5424,7 @@
         } else sessionStorage.removeItem(PASSIVE_RELOAD_FOCUS_KEY)
       } catch {}
     }
-    if (!reloading_after_restore && (items.some(unsaved) || reloadHolds.size > 0)) return location.reload()
+    if (!reloading_after_restore && (items.some(unsaved) || deleteHolds.hasAny() || reloadHolds.size > 0)) return location.reload()
     reloading = true
     clearTimeout(reloadingTimer)
     reloadingTimer = setTimeout(() => {
@@ -5443,7 +5460,7 @@
       return true
     }
     const lost = item => unsaved(item) || hasLocalIntent(item)
-    if (!items.some(lost) && !reloadHolds.size) return Promise.resolve(reload())
+    if (!items.some(lost) && !deleteHolds.hasAny() && !reloadHolds.size) return Promise.resolve(reload())
     // (the question lists what would be lost, by name: the owner, 2026-11-23: "Can the reload prompt be a
     // modal that lists items?")
     return _modal(reloadQuestion(unsavedEntries(lost)), { confirm: 'Reload', cancel: 'Cancel' }).then(ok => ok === true && reload())
@@ -5527,6 +5544,7 @@
   }
   let queueFailureSeen = false
   function onQueueFailure() {
+    clearDeleteHolds(true)
     if (queueFailureSeen) return
     queueFailureSeen = true
     faultNotes.queueFailed()
@@ -5549,11 +5567,12 @@
       'Sync stopped. Copy unsaved edits.'
     )
   }
+  const hasUnsavedOrPendingDeletes = () => items.some(unsaved) || deleteHolds.hasAny()
   const pageReturn = createPageReturn({
     isVisible: () => document.visibilityState == 'visible',
     hasPersistentCache: () => !isSharedOrigin(hostname), // persisted fallback keeps shared-origin check alone
     isSyncActive: () => !window['_disable_sync'] && !reloading && !reloading_after_restore && !signingOut && !clearingFirestoreCache,
-    hasUnsaved: () => items.some(unsaved),
+    hasUnsaved: hasUnsavedOrPendingDeletes,
     onRestore: action => {
       console.warn('restored from the page cache: the local data store shut down at pagehide (reload to resume sync)')
       if (action == 'prompt') faultNotes.note('dlg:restore')
@@ -5721,7 +5740,7 @@
     const ms = Date.now() - started
     if (!resumeSchedule.settled(attempt)) return 'stale' // the page hid or went offline meanwhile: nothing follows
     instance.probe = { time: started, hidden_ms: hiddenMs, ms, outcome }
-    const action = resumeAction({ outcome, unsaved: items.some(unsaved) })
+    const action = resumeAction({ outcome, unsaved: hasUnsavedOrPendingDeletes() })
     if (action == 'none') {
       if (outcome != 'ok') console.warn(`resume probe: ${outcome} after ${ms} ms (hidden ${hiddenMs} ms); left to the client's own reconnection`)
       updateInstance() // the probe's facts published now, not at the heartbeat's next minute
@@ -5853,6 +5872,7 @@
   })
 
   function resetUser() {
+    clearDeleteHolds()
     lastChangeController.reset()
     user = null
     // NOTE: we do not modify secret since resetUser() is used for initialization in onAuthStateChanged
@@ -5868,6 +5888,7 @@
   // or leaves the deletion pending, hence the timeout
   let clearingFirestoreCache = false // suppresses shutdown prompt (see firebase.onLog) in this tab
   async function clearFirestoreCache(timeout = 5000) {
+    clearDeleteHolds()
     clearingFirestoreCache = true
     try {
       const db = getFirestore(firebase)
@@ -7687,7 +7708,8 @@
           return
         }
         case '/_reload': {
-          reloadPage()
+          if (deleteHolds.hasAny()) void reloadOnRequest()
+          else reloadPage()
           return
         }
         case '/_scroller': {
@@ -7710,8 +7732,8 @@
           // Reuse reloadOnRequest's clean-branch predicate plus owed hidden-store saves: refuse rather than
           // offering a cancelable discard prompt or dropping a queued/in-flight store save.
           const lost = item => unsaved(item) || hasLocalIntent(item)
-          if (items.some(lost) || reloadHolds.size > 0 || hiddenPersistence.owesAny()) {
-            return alert('/_scroller: save edits and wait for pending saves or pushes before switching scroller.')
+          if (items.some(lost) || deleteHolds.hasAny() || reloadHolds.size > 0 || hiddenPersistence.owesAny()) {
+            return alert('/_scroller: save edits and wait for pending saves, deletes, or pushes before switching scroller.')
           }
           const bodyOverride = hasScrollerBodyOverride(location.search)
           const stale = staleScrollerItems(items)
@@ -8668,7 +8690,10 @@
                         cancel: 'Skip',
                         background: 'confirm',
                       })
-                      if (reload) reloadPage()
+                      if (reload) {
+                        if (deleteHolds.hasAny()) await reloadOnRequest()
+                        else reloadPage()
+                      }
                     }
                   }
 
@@ -9623,9 +9648,16 @@
     // by default, confirm if item has saved/saving text (not new item) & unique label
     confirm_delete ??= (item.savedText || item.savingText) && item.labelUnique
     if (confirm_delete && !confirm(confirm_msg || `Delete ${item.name}?`)) return false
-    // savedId is read BEFORE the removal and is never the session-temporary id: it names the
-    // document deleted below and the hidden store deleted with it (see cascadeStoreDelete)
+    // savedId and the display name are read BEFORE itemTextChanged(index, '') clears labels:
+    // savedId names the Firestore document and hidden store, while session item.id keys the
+    // reload hold so it deduplicates cleanly with unsavedEntries and #pusher
     const { contextLabel, savedId } = item
+    const ownDeleteLabel = item.labelUnique ? item.labelText || item.label : ''
+    const deleteName = unsavedName(
+      ownDeleteLabel,
+      item.savingText ?? item.savedText,
+      ownDeleteLabel ? '' : selectName(item)
+    )
     // whether the query selects this item, read before the removal clears its label (see followSelection)
     const selectedBefore = selectsAlready(editorText, item)
     // a deleted item has no expansion: itemTextChanged merges item.expanded.item's tags into the
@@ -9700,15 +9732,18 @@
           : null
       if (note) updateOwedStoreCleanups(() => localStorage, entries => addOwedStoreCleanup(entries, note))
       cascadingStores.set(store, null)
-      deleteDoc(doc(db, 'items', savedId))
-        .then(
-          () => cascadeStoreDelete(db, savedId, principal, 0, undefined, note),
-          e => {
-            console.error(e)
-            settleStoreCascade(store, canonicalHolders(hiddenIndex()).has(store), note)
-          }
-        )
-        .catch(console.error)
+      holdOwnerDelete(
+        deleteHolds,
+        db,
+        item.id,
+        deleteName,
+        () => deleteDoc(doc(db, 'items', savedId)),
+        () => cascadeStoreDelete(db, savedId, principal, 0, undefined, note),
+        e => {
+          console.error(e)
+          settleStoreCascade(store, canonicalHolders(hiddenIndex()).has(store), note)
+        }
+      )
     }
     // this item's global_store_<id>, wherever the cascade leaves it or has yet to delete it, is
     // now an ORPHAN, and the listener echo of our own removal is classified as ours and skipped,
@@ -11262,6 +11297,7 @@
   import { stepKeptTimes } from '../kept_times'
   import { isEmulatorLocation } from '../e2e_lanes.js'
   import { parseFetchTarget, resolveFetchMethod, shouldPassThroughFetchError } from '../fetch_policy'
+  import { createDeleteHoldController, holdOwnerDelete } from '../delete_hold'
   import { freeChildSuffix, freeName, labeledText, nameLabel, nameRefusal } from '../item_name'
   import {
     isRecentDownKey,
@@ -12873,7 +12909,10 @@
             win: window as unknown as RelayWindowLike,
             documentUid: confirmedUid,
             invalidateKeys: () => invalidateKeyState('external auth transition'),
-            onAccountLeft: () => lastChangeController.leaveAccount(),
+            onAccountLeft: () => {
+              clearDeleteHolds()
+              lastChangeController.leaveAccount()
+            },
             clearRelay,
             reload: () => reloadPage(undefined, true),
           })
@@ -15525,6 +15564,7 @@
   }
   let firestore_shutdown_prompted = false
   function onFirestoreShutdown() {
+    clearDeleteHolds(true)
     if (clearingFirestoreCache || firestore_shutdown_prompted) return
     firestore_shutdown_prompted = true
     faultNotes.note('dlg:shutdown')
