@@ -657,39 +657,121 @@ test('shutdown and permission-denied listener paths stay unchanged (no Sync stop
     await context.close()
   }
 
-  // Part B: Permission-denied path (blocked_users/<uid> rejects both instances and items listeners from Firestore)
+  // Part B: Permission-denied path (blocked_users/<uid> rejects both instances and items listeners).
+  // Mend 3: mistaken sign-in to blocked B while A has a queued edit in the same browser store must
+  // NEVER discard on Enter, Escape, or backdrop click — only explicit Sign Out & Discard clears it.
+  const SURVIVOR_A: TestUser = { uid: 'fb_listener_blocked_a', displayName: 'Blocked Survivor A', email: 'blocked_a@e2e.test' }
+  const SURVIVOR_A_SECRET = secretFor(SURVIVOR_A, 'blocked survivor a phrase')
+  const fsHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+  const writeRe = new RegExp(`^http://${fsHost.replace(/\./g, '\\.')}/google\\.firestore\\.v1\\.Firestore/Write/channel`)
+  const countMuts = (p: Page) =>
+    p.evaluate(async () => {
+      const dbs = await indexedDB.databases()
+      let total = 0
+      for (const info of dbs) {
+        if (!info.name?.startsWith('firestore/')) continue
+        const db = await new Promise<IDBDatabase>((resolve, reject) => {
+          const req = indexedDB.open(info.name!)
+          req.onsuccess = () => resolve(req.result)
+          req.onerror = () => reject(req.error)
+        })
+        try {
+          if (!db.objectStoreNames.contains('mutations')) continue
+          total += await new Promise<number>((resolve, reject) => {
+            const tx = db.transaction('mutations', 'readonly')
+            const req = tx.objectStore('mutations').count()
+            req.onsuccess = () => resolve(req.result)
+            req.onerror = () => reject(req.error)
+          })
+        } finally { db.close() }
+      }
+      return total
+    })
+  const authUid = (p: Page) =>
+    p.evaluate(() => (window.firebase.auth.getAuth(window.firebase) as { currentUser?: { uid?: string } | null }).currentUser?.uid ?? null)
+
+  await cleanAccount(SURVIVOR_A.uid)
   await firestore().collection('blocked_users').doc(BLOCKED_USER.uid).set({ time: Date.now() })
   const blockedCtx = await browser.newContext({ viewport: PHONE_VIEWPORT, hasTouch: true, isMobile: true })
+  let blockWrites = false
   try {
-    await blockedCtx.addInitScript(sec => {
-      if (window === window.top && location.protocol.startsWith('http')) {
-        localStorage.setItem('mindpage_secret', sec)
-        localStorage.setItem('mindpage_kdf', 'off')
-      }
-    }, BLOCKED_SECRET)
+    await blockedCtx.route(writeRe, route => (blockWrites ? route.abort('failed') : route.continue()))
+    // 1. Seed A with one synced item, then queue an unsent edit in IndexedDB
+    const pageA = await blockedCtx.newPage()
+    await pageA.goto('/')
+    await pageA.evaluate(sec => { localStorage.setItem('mindpage_secret', sec); localStorage.setItem('mindpage_kdf', 'off') }, SURVIVOR_A_SECRET)
+    await loadUser(pageA, SURVIVOR_A)
+    await waitForApp(pageA)
+    await pageA.evaluate(() => window._create('#blk_a initial synced'))
+    await waitWritesSettled(pageA, '#blk_a')
+    await pageA.evaluate(() => window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)))
+    const itemAId = (await pageA.evaluate(() => window._item('#blk_a')?.saved_id ?? null))!
+    const preCipherA = (await firestore().collection('items').doc(itemAId).get()).data()!.cipher
+    blockWrites = true
+    await pageA.evaluate(() => window._item('#blk_a')!.write('#blk_a queued from A', ''))
+    await expect.poll(() => countMuts(pageA), { timeout: 15_000 }).toBeGreaterThanOrEqual(1)
+    expect((await firestore().collection('items').doc(itemAId).get()).data()!.cipher, 'A edit still unsent').toBe(preCipherA)
+    pageA.once('dialog', d => d.accept())
+    await pageA.close({ runBeforeUnload: true })
+
+    // 2. Mistaken sign-in to blocked B in the same browser context (same IndexedDB holding A's write)
     const blockedPage = await blockedCtx.newPage()
-    // Submit sign-in directly (without loadUser's wait for _init_time > 0, since a blocked account
-    // fails both instances and items listeners with permission-denied before initialization)
     const token = await customToken(BLOCKED_USER)
     await blockedPage.goto('/')
     await blockedPage.waitForFunction(() => !!window.firebase?.auth?.signInWithCustomToken, null, { timeout: 30_000 })
-    await blockedPage.evaluate(t => {
+    await blockedPage.evaluate(([t, sec]) => {
+      localStorage.setItem('mindpage_secret', sec)
+      localStorage.setItem('mindpage_kdf', 'off')
       sessionStorage.setItem('mindpage_signin_pending', '1')
       document.cookie = '__session=signin_pending;max-age=600'
       void window.firebase.auth.signInWithCustomToken(window.firebase.auth.getAuth(window.firebase), t)
-    }, token)
+    }, [token, BLOCKED_SECRET])
 
     const modal = blockedPage.locator('.background.visible .modal')
     await expect(modal, 'permission-denied activation modal opens for blocked account').toBeVisible({ timeout: 20_000 })
     await expect(modal).toContainText('Your personal account requires activation')
-    await expect(modal.locator('.button.confirm', { hasText: /^Sign Out$/ })).toBeVisible()
+    await expect(modal.locator('.button.confirm'), 'blocked notice has no default confirm discard').toHaveCount(0)
+    await expect(modal.locator('.button.cancel', { hasText: /^Retry$/ })).toBeVisible()
+    await expect(modal.locator('.button.extra', { hasText: /^Sign Out & Discard$/ })).toBeVisible()
     await expect(blockedPage.locator('.pagehide-note'), 'no Sync stopped sign on permission-denied path').toHaveCount(0)
     const keys = await blockedPage.evaluate(() =>
       Object.keys(JSON.parse(sessionStorage.getItem('mindpage_fault_notes') || '{}'))
     )
     expect(keys, 'permission-denied path does not record dlg:listener').not.toContain('dlg:listener')
+
+    // Plain Enter does nothing; B stays signed in and A's queued write survives
+    await blockedPage.keyboard.press('Enter')
+    await blockedPage.evaluate(() => new Promise<void>(r => setTimeout(() => requestAnimationFrame(() => r()), 0)))
+    await expect(modal, 'Enter keeps blocked activation modal open').toBeVisible({ timeout: 500 })
+    expect(await authUid(blockedPage), 'Enter did not sign out').toBe(BLOCKED_USER.uid)
+    expect(await countMuts(blockedPage), 'Enter kept A queued write').toBeGreaterThanOrEqual(1)
+
+    // Escape retries without signing out or clearing A's queued write
+    const navEsc = blockedPage.waitForEvent('load', { timeout: 20_000 })
+    await blockedPage.keyboard.press('Escape')
+    await navEsc
+    await expect(modal, 'Escape retries and re-shows activation modal').toContainText('Your personal account requires activation', { timeout: 20_000 })
+    expect(await authUid(blockedPage), 'Escape did not sign out').toBe(BLOCKED_USER.uid)
+    expect(await countMuts(blockedPage), 'Escape kept A queued write').toBeGreaterThanOrEqual(1)
+
+    // Backdrop click retries without signing out or clearing A's queued write
+    const navBg = blockedPage.waitForEvent('load', { timeout: 20_000 })
+    await blockedPage.mouse.click(5, 5)
+    await navBg
+    await expect(modal, 'backdrop click retries and re-shows activation modal').toContainText('Your personal account requires activation', { timeout: 20_000 })
+    expect(await authUid(blockedPage), 'backdrop click did not sign out').toBe(BLOCKED_USER.uid)
+    expect(await countMuts(blockedPage), 'backdrop click kept A queued write').toBeGreaterThanOrEqual(1)
+
+    // Only explicit Sign Out & Discard signs out and empties IndexedDB
+    blockedPage.once('framenavigated', () => { blockWrites = false })
+    await modal.locator('.button.extra', { hasText: /^Sign Out & Discard$/ }).click()
+    await expect(blockedPage.getByText('Stay Anonymous', { exact: true })).toBeVisible({ timeout: 30_000 })
+    expect(await countMuts(blockedPage), 'explicit Sign Out & Discard emptied IndexedDB').toBe(0)
+    expect((await firestore().collection('items').doc(itemAId).get()).data()!.cipher, 'A discarded edit did not sync').toBe(preCipherA)
   } finally {
+    blockWrites = false
     await blockedCtx.close()
+    await cleanAccount(SURVIVOR_A.uid)
     await firestore().collection('blocked_users').doc(BLOCKED_USER.uid).delete().catch(() => {})
   }
 })

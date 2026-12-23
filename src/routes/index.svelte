@@ -146,6 +146,8 @@
   if (isClient) window['_green_screen'] = green_screen
   let intro = narrating // larger centered narration window
   let modal
+  let resolveModalReady: (() => void) | null = null
+  const modalReady = new Promise<void>(resolve => { resolveModalReady = resolve })
 
   let evalStack = []
   let replay_log: any[] | null = null
@@ -5406,7 +5408,7 @@
 
   function onBeforeUnload(e) {
     if (reloading_after_restore) return // no browser discard prompt on top of the restore's own
-    const hasUnsaved = items.some(unsaved)
+    const hasUnsaved = processed && items.some(unsaved)
     const hasDeletes = deleteHolds.hasAny()
     if (!hasUnsaved && !hasDeletes && !reloadHolds.size) return
     // (the box is asked for by an unsaved text, a pending owner delete, or a standing push hold; once
@@ -5438,8 +5440,9 @@
         } else sessionStorage.removeItem(PASSIVE_RELOAD_FOCUS_KEY)
       } catch {}
     }
-    if (!reloading_after_restore && (items.some(unsaved) || deleteHolds.hasAny() || reloadHolds.size > 0)) return location.reload()
-    reloading = true
+    const mayAskBeforeUnload =
+      !reloading_after_restore && ((processed && items.some(unsaved)) || deleteHolds.hasAny() || reloadHolds.size > 0)
+    if (!mayAskBeforeUnload) reloading = true
     clearTimeout(reloadingTimer)
     reloadingTimer = setTimeout(() => {
       reloading = reloading_after_restore = false
@@ -5579,6 +5582,15 @@
       () => {},
       'Live sync stopped in this window after a listener error: changes made elsewhere may no longer arrive, and this window cannot confirm it is up to date. Copy any unsaved edits, then reload.',
       'Sync stopped. Copy unsaved edits.'
+    )
+  }
+  function promptExpiredSessionRecovery() {
+    if (clearingFirestoreCache || signingOut || reloading || reloading_after_restore || recoveryPrompt || firestore_shutdown_prompted) return
+    recover(
+      'prompt',
+      () => {},
+      'Your sign-in ended in this window: live sync stopped. Copy your latest edits, including saves still in progress, then reload to sign in; only changes already persisted locally can resume on the same account.',
+      'Sign-in ended. Copy drafts.'
     )
   }
   const hasUnsavedOrPendingDeletes = () => items.some(unsaved) || deleteHolds.hasAny()
@@ -6803,63 +6815,62 @@
   function hashSecretPhrase(phrase: string): Promise<string> {
     return hashSecretPhraseForUid(user.uid, phrase)
   }
-  // the CHOOSE-A-NEW-PHRASE flow (choose + confirm + mismatch retry): the component's modal
-  // logic, shared by the legacy path below and the session's promptNewPhrase dep (which invokes
-  // it only on an AUTHORITATIVELY EMPTY account — review 87 §2.2). null on cancel
+  const SIGNOUT_DISCARD_TEXT =
+    "Signing out can permanently discard changes on this device that haven't reached the server."
+
+  // Discard is never the default: plain Enter does nothing; Escape, backdrop click, and
+  // programmatic close take `cancel` (only explicit `extra` returns true).
+  async function askDiscardOnSignOut(safeLabel: string, message = SIGNOUT_DISCARD_TEXT): Promise<boolean> {
+    if (signingOut) return true
+    if (!modal) await modalReady
+    await tick()
+    return (
+      (await modal.show({
+        content: message,
+        cancel: safeLabel,
+        extra: 'Sign Out & Discard',
+        canConfirm: () => false,
+        background: 'cancel',
+      })) === 'extra'
+    )
+  }
+
+  // the CHOOSE-A-NEW-PHRASE flow (choose + confirm + mismatch retry): shared by the legacy path
+  // and kdfSession.promptNewPhrase (invoked only on an AUTHORITATIVELY EMPTY account — review 87 §2.2).
   async function promptNewPhraseFlow(): Promise<string | null> {
     await tick() // wait until modal is rendered on page
-    let phrase = ''
-    let confirmed = ''
-    while (phrase == '' || confirmed != phrase) {
-      while (phrase == '') {
-        phrase = await modal.show({
+    const phraseOpts = { cancel: 'Sign Out', input: '', password: true, username: user.email, autocomplete: 'new-password' }
+    return runNewPhrasePrompt({
+      askChoose: () =>
+        modal.show({
+          ...phraseOpts,
+          confirm: 'Continue',
           content:
             'Choose a <b>secret phrase</b> to encrypt your items so that they are readable <b>only by you, on your devices</b>. This phrase is never sent or stored anywhere (unless you save it somewhere such as a password manager) and should never be shared with anyone.',
+        }),
+      askConfirm: () => modal.show({ ...phraseOpts, confirm: 'Confirm', content: 'Confirm your new secret phrase:' }),
+      reportMismatch: () =>
+        modal.show({ content: "Confirmed phrase did not match. Let's try again ...", confirm: 'Try Again', background: 'confirm' }),
+      askDiscard: () => askDiscardOnSignOut('Back'),
+    })
+  }
+
+  // the ENTER-YOUR-EXISTING-PHRASE modal, shared by the legacy path and kdfSession.promptPhrase.
+  async function promptExistingPhraseFlow(): Promise<string | null> {
+    await tick() // wait until modal is rendered on page
+    return promptRequiredInput(
+      () =>
+        modal.show({
+          content: 'Enter your secret phrase:',
           confirm: 'Continue',
           cancel: 'Sign Out',
           input: '',
           password: true,
           username: user.email,
-          autocomplete: 'new-password',
-        })
-      }
-      if (phrase == null) return null
-      confirmed = await modal.show({
-        content: 'Confirm your new secret phrase:',
-        confirm: 'Confirm',
-        cancel: 'Sign Out',
-        input: '',
-        password: true,
-        username: user.email,
-        autocomplete: 'new-password',
-      })
-      if (confirmed == null) return null
-      if (confirmed != phrase) {
-        await modal.show({
-          content: "Confirmed phrase did not match. Let's try again ...",
-          confirm: 'Try Again',
-          background: 'confirm',
-        })
-        phrase = ''
-      }
-    }
-    return phrase
-  }
-
-  // the ENTER-YOUR-EXISTING-PHRASE modal, shared by the legacy path and the session's
-  // promptPhrase dep (a REQUIRED prompt: cancel means sign out, mapped by the callers). null on
-  // cancel
-  async function promptExistingPhraseFlow(): Promise<string | null> {
-    await tick() // wait until modal is rendered on page
-    return modal.show({
-      content: 'Enter your secret phrase:',
-      confirm: 'Continue',
-      cancel: 'Sign Out',
-      input: '',
-      password: true,
-      username: user.email,
-      autocomplete: 'current-password',
-    })
+          autocomplete: 'current-password',
+        }),
+      () => askDiscardOnSignOut('Back')
+    )
   }
 
   async function getSecretPhrase(new_phrase: boolean = false) {
@@ -6898,12 +6909,16 @@
       const established = await resolveFixedOwnerSecret({
         fetchAccountDocs,
         promptPhrase: () => promptExistingPhraseFlow(),
-        confirmRetry: async () =>
-          (await modal.show({
-            content: 'Could not verify your secret phrase against your account. Check your connection and try again.',
-            confirm: 'Try Again',
-            cancel: 'Sign Out',
-          })) != null,
+        confirmRetry: () =>
+          runFixedRetryPrompt(
+            () =>
+              modal.show({
+                content: 'Could not verify your secret phrase against your account. Check your connection and try again.',
+                confirm: 'Try Again',
+                cancel: 'Sign Out',
+              }),
+            () => askDiscardOnSignOut('Try Again')
+          ),
         reportWrongPhrase: () =>
           modal.show({
             content: "Secret phrase appears incorrect. Let's try again ...",
@@ -11006,22 +11021,58 @@
         : undefined
   }
 
-  function encryptionError(e) {
-    console.error('encryption/decryption failed', e)
-    if (signingOut) return // already signing out
-    signingOut = true // no other option at this point
-    if (e.message.includes('cancelled')) {
-      signOut()
+  let activationPromptActive = false
+  async function showActivationRequired() {
+    if (signingOut || activationPromptActive) return
+    activationPromptActive = true
+    const msg = `Welcome ${window['_user']?.name ?? user?.displayName ?? ''}! Your personal account requires activation. Please email support@mind.page from ${user.email} and include account identifier \`${user.uid}\` in the email.\n\n${SIGNOUT_DISCARD_TEXT}`
+    const safeLabel = initialized ? 'Later' : 'Retry'
+    if (await askDiscardOnSignOut(safeLabel, msg)) return void signOut()
+    if (initialized) {
+      activationPromptActive = false
       return
     }
-    // dispatch in case error is triggered before modal is created
-    modal.show({
-      content:
-        'Unable to access your account. Secret phrase may be incorrect, or your browser may not fully support modern encryption features. Try entering your phrase again or using a different browser. If the problem persists, email support@mind.page with your browser and device information. <i>Do not include your secret phrase, which you should never share with anyone.</i>',
-      confirm: 'Sign Out',
-      background: 'confirm',
-      onConfirm: signOut,
-    })
+    let retried = false
+    const retry = () => {
+      if (retried || signingOut) return
+      retried = true
+      activationPromptActive = false
+      void showActivationRequired()
+    }
+    try {
+      reloadPage(retry)
+    } catch {
+      retry()
+    }
+  }
+
+  const ENCRYPTION_ERROR_TEXT =
+    'Unable to access your account. Secret phrase may be incorrect, or your browser may not fully support modern encryption features. Try entering your phrase again or using a different browser. If the problem persists, email support@mind.page with your browser and device information. <i>Do not include your secret phrase, which you should never share with anyone.</i>'
+  let encryptionErrorActive = false
+  async function encryptionError(e) {
+    console.error('encryption/decryption failed', e)
+    if (signingOut || encryptionErrorActive) return // already signing out or handling error
+    encryptionErrorActive = true
+    const message = e?.message?.includes('cancelled')
+      ? SIGNOUT_DISCARD_TEXT
+      : `${ENCRYPTION_ERROR_TEXT}\n\n${SIGNOUT_DISCARD_TEXT}`
+    const promptOrRetry = async () => {
+      if (signingOut) return
+      if (await askDiscardOnSignOut('Reload', message)) return void signOut()
+      clearAllKeyState('encryption error retry')
+      let retried = false
+      const retry = () => {
+        if (retried || signingOut) return
+        retried = true
+        void promptOrRetry()
+      }
+      try {
+        reloadPage(retry)
+      } catch {
+        retry()
+      }
+    }
+    await promptOrRetry()
   }
 
   let watching = new Set<string>()
@@ -11325,7 +11376,7 @@
   import { numberClick, selectName, selectsAlready } from '../number_click'
   import { stepKeptTimes } from '../kept_times'
   import { isEmulatorLocation } from '../e2e_lanes.js'
-  import { parseFetchTarget, resolveFetchMethod, shouldPassThroughFetchError } from '../fetch_policy'
+  import { matchAuthRefusalTarget, maybePassThroughAuthRefusal, parseFetchTarget, resolveFetchMethod, shouldPassThroughFetchError } from '../fetch_policy'
   import { buildSignInTrialUrl, resolveSignInConfig, resolveStartupAuthState, safeAuthErrorCode, type SignInConfig, type SignInParamValue } from '../signin_trial'
   import { createDeleteHoldController, holdOwnerDelete } from '../delete_hold'
   import { freeChildSuffix, freeName, labeledText, nameLabel, nameRefusal } from '../item_name'
@@ -11457,7 +11508,7 @@
   import Webcam from '../components/Webcam.svelte'
   import { prefetchThenInstall, runInitializationAttempt, settleAuthorityLease } from '../startup'
   import { createHiddenPersistence } from '../hidden_persistence'
-  import { authStateAction } from '../session'
+  import { authStateAction, permissionDeniedAction, promptRequiredInput, runFixedRetryPrompt, runNewPhrasePrompt } from '../session'
   import { layoutItems, regroupMovesReader } from '../layout'
   import { createConsoleRecord } from '../console_record'
   import { createFaultNotes, createQueueErrorNameReader, faultToken, formatFaultNotes, isQueueFailureToken, sdkFaultTokens } from '../fault_note'
@@ -12428,8 +12479,13 @@
     const stall = Number(window['_initialize_stall_ms']) || 0
     if (stall) await new Promise(resolve => setTimeout(resolve, stall))
     // decrypt any encrypted items
-    items = (await Promise.all(items.map(decryptItem)).catch(encryptionError)) || []
-    if (signingOut) return false // encryption error
+    try {
+      items = await Promise.all(items.map(decryptItem))
+    } catch (e) {
+      await encryptionError(e)
+      return false
+    }
+    if (signingOut) return false
 
     // remove "admin" items (e.g. welcome item) on readonly account
     if (readonly) _.remove(items, item => adminItems.has(item.id))
@@ -12732,7 +12788,10 @@
   }
 
   const hasPendingUnloadWork = () =>
-    items.some(item => unsaved(item) || hasLocalIntent(item)) || deleteHolds.hasAny() || reloadHolds.size > 0 || hiddenPersistence.owesAny()
+    (processed && items.some(item => unsaved(item) || hasLocalIntent(item))) ||
+    deleteHolds.hasAny() ||
+    reloadHolds.size > 0 ||
+    hiddenPersistence.owesAny()
   const replaceOrReloadSignInUrl = (nextUrl: string, onFail?: () => void) => (nextUrl === location.href ? reloadPage(onFail) : location.replace(nextUrl))
 
   function navigateSignInUrl(mode: SignInParamValue | null) {
@@ -12908,6 +12967,9 @@
           background: 'confirm',
         })
       let authStateReceived = false
+      let confirmedUid: string | null = null
+      let externalWorkAtRisk = false
+      const hasDepartureWork = () => !!editorText.trim() || hasPendingUnloadWork()
       let reloadAfterExternalAuth: ReturnType<typeof createExternalAuthReloader> | null = null
       onAuthStateChanged(
         getAuth(firebase),
@@ -12937,13 +12999,14 @@
             // a canceled reload leaves later auth transitions active.
             scrollerPendingRaw = null
             console.warn('auth state modified, reloading ...')
+            externalWorkAtRisk = externalWorkAtRisk || hasDepartureWork()
             void reloadAfterExternalAuth?.(authUser?.uid ?? null)
             return
           }
           authStateReceived = true
           // reconcile the origin-shared notification account record against the confirmed Firebase
           // uid (never the acting `anonymous` user in admin mode) before any redirect or reset
-          const confirmedUid = authUser?.uid ?? null
+          confirmedUid = authUser?.uid ?? null
           reloadAfterExternalAuth = createExternalAuthReloader({
             storage: localStorage,
             win: window as unknown as RelayWindowLike,
@@ -12952,9 +13015,16 @@
             onAccountLeft: () => {
               clearDeleteHolds()
               lastChangeController.leaveAccount()
+              if (confirmedUid) stopIngress('account left')
             },
             clearRelay,
-            reload: () => reloadPage(undefined, true),
+            reload: () => {
+              const atRisk = externalWorkAtRisk || hasDepartureWork()
+              externalWorkAtRisk = false
+              if (confirmedUid && (window as unknown as RelayWindowLike)._notification_account_left && (atRisk || recoveryPrompt))
+                return void promptExpiredSessionRecovery()
+              reloadPage(undefined, true)
+            },
           })
           const clearedRelay = reconcileNotificationRelayAccount(localStorage, confirmedUid)
             ? clearRelay(() => notificationRelayAccountIs(localStorage, confirmedUid))
@@ -12988,12 +13058,15 @@
           // 2. a session on THIS origin while viewing someone else's shared page should not
           //    exist (the isolated origin offers no sign-in and is not an authorized auth
           //    domain). if it does — there, or on localhost where there is no second origin —
-          //    end it rather than prompting: auth state is per-origin, so the visitor's session
-          //    on the account domain is untouched, and the page then renders normally for the
-          //    anonymous visitor it leaves behind
+          //    ask before signing out (offering Open My Notebook as the safe escape) rather
+          //    than opening the foreign page with a session here
           if (fixed && sharer && authUser?.uid && authUser.uid != sharer) {
-            console.warn(`signing out: a shared page owned by ${sharer} must not open with a session here`)
-            return void signOut()
+            console.warn(`a shared page owned by ${sharer} must not open with a session here; asking before sign-out`)
+            void (async () => {
+              if (await askDiscardOnSignOut('Open My Notebook')) signOut()
+              else location.assign('/')
+            })()
+            return
           }
 
           const restartInBody = () => {
@@ -14087,17 +14160,21 @@
             stopIngress('items listener error')
             if (isFirestoreShutdown(error)) onFirestoreShutdown() // e.g. cache cleared in another tab
             else if (error?.code == 'permission-denied') {
-              // NOTE: server (admin) can still preload items if user account was deactivated with encrypted items
-              //       (this triggers a prompt for secret phrase on reload, but can be prevented by clearing cookie)
-              // NOTE: as of 3/1/2022, all users are allowed, except those in blocked_users collection
-              //       (so any emails should be investigated as a request to be unblocked)
-              signingOut = true // no other option at this point
-              modal.show({
-                content: `Welcome ${window['_user'].name}! Your personal account requires activation. Please email support@mind.page from ${user.email} and include account identifier \`${user.uid}\` in the email.`,
-                confirm: 'Sign Out',
-                background: 'confirm',
-                onConfirm: signOut,
-              })
+              if (
+                permissionDeniedAction({
+                  hasConfirmedUser: !!confirmedUid,
+                  hasCurrentUser: !!getAuth(firebase).currentUser,
+                  accountLeft: !!(window as unknown as RelayWindowLike)._notification_account_left,
+                }) === 'expired_session'
+              ) {
+                promptExpiredSessionRecovery()
+              } else {
+                // NOTE: server (admin) can still preload items if user account was deactivated with encrypted items
+                //       (this triggers a prompt for secret phrase on reload, but can be prevented by clearing cookie)
+                // NOTE: as of 3/1/2022, all users are allowed, except those in blocked_users collection
+                //       (so any emails should be investigated as a request to be unblocked)
+                void showActivationRequired()
+              }
             } else onListenerError()
           }
               )
@@ -14107,6 +14184,7 @@
       }
 
       onMount(() => {
+        resolveModalReady?.()
         if (recoveryPromptDeferred && !clearingFirestoreCache && !signingOut && !reloading && !reloading_after_restore && !firestore_shutdown_prompted)
           openRecoveryPrompt()
         window.addEventListener('keydown', e => {
@@ -15541,6 +15619,8 @@
       // shift mid-flight, and share the parsed target with proxySecretFor
       const target = parseFetchTarget(input, location.href)
       const method = resolveFetchMethod(input, init)
+      const authEndpoint = matchAuthRefusalTarget(target, method, usingEmulators)
+      const authReqBody = authEndpoint === 'token' && typeof init?.body === 'string' ? init.body : null
       // the local proxy's per-host secret rides every same-origin /proxy/ request (vault design
       // mind_task_agents 9.9; provisioned once per browser profile by /_proxy_secret); a request
       // to anything else is untouched
@@ -15554,8 +15634,16 @@
       if (!resp.ok) {
         // pass through an unread HTTP 400 on the initial Firestore WebChannel backchannel (AID=0)
         // so WebChannel reopens a dead brand-new SID immediately instead of retrying for 15-45 s;
-        // later frames, non-400 statuses, forward POSTs, and all other URLs stay thrown
+        // narrow Auth 400 invalidations are checked below; everything else stays thrown
         if (shouldPassThroughFetchError(target, method, resp.status, usingEmulators)) return resp
+        if (authEndpoint && resp.status === 400) {
+          const authResp = await maybePassThroughAuthRefusal(resp, authEndpoint, authReqBody, () => {
+            const u = getAuth(firebase).currentUser
+            return u ? u.refreshToken : null
+          })
+          if (authResp) return authResp
+          throw _.assign(new Error(`fetch failed: ${resp.status} (${resp.statusText})`), { resp, body: '' })
+        }
         let body = '(no body)'
         try {
           body = await resp.text()

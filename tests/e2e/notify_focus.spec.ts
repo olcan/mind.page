@@ -19,6 +19,7 @@ const USER_SCROLL: TestUser = { uid: 'notify_focus_scroll_e2e', displayName: 'No
 const USER_OPEN: TestUser = { uid: 'notify_focus_open_e2e', displayName: 'Notify Focus Open', email: 'notify_focus_open@e2e.test' }
 const USER_PRESS: TestUser = { uid: 'notify_focus_press_e2e', displayName: 'Notify Focus Press', email: 'notify_focus_press@e2e.test' }
 const USER_START: TestUser = { uid: 'notify_focus_start_e2e', displayName: 'Notify Focus Start', email: 'notify_focus_start@e2e.test' }
+const USER_TOPBOX: TestUser = { uid: 'notify_focus_topbox_e2e', displayName: 'Notify Focus Topbox', email: 'notify_focus_topbox@e2e.test' }
 const USER_DESKTOP: TestUser = { uid: 'notify_focus_desktop_e2e', displayName: 'Notify Focus Desktop', email: 'notify_focus_desktop@e2e.test' }
 const PHRASE = 'notify focus phrase'
 const IPHONE_UA =
@@ -193,12 +194,14 @@ test.beforeAll(async () => {
   await cleanupUser(USER_OPEN.uid)
   await cleanupUser(USER_PRESS.uid)
   await cleanupUser(USER_START.uid)
+  await cleanupUser(USER_TOPBOX.uid)
 })
 test.afterAll(async () => {
   await cleanupUser(USER_SCROLL.uid)
   await cleanupUser(USER_OPEN.uid)
   await cleanupUser(USER_PRESS.uid)
   await cleanupUser(USER_START.uid)
+  await cleanupUser(USER_TOPBOX.uid)
 })
 
 test('clearing a waiting row keeps focus out of a scrolled iOS window, pre-loss input stays quiet, and real wheel and tap switch focus', async ({
@@ -1011,6 +1014,18 @@ test('cold start and link open keep focus on a phone while passive reloads of an
     await assertFocusOwner(b, a, '4d-ii: passive reload of focused B keeps focus')
 
     // 4e. Passive reload #3: external auth transition reload on unfocused B (finishing after A reloads) leaves focus on A.
+    // Clear B's top box first (after its launch fragment has settled): any non-whitespace text in the top box holds back automatic reload on departure.
+    await expect.poll(() => b.evaluate(() => !!(window as any)._launch_fragment_done), { timeout: 10_000 }).toBe(true)
+    await b.evaluate(() => {
+      const el = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      el.value = ''
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await expect
+      .poll(() => b.evaluate(() => [(document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value, (window as any)._mindboxApplied]), {
+        timeout: 5_000,
+      })
+      .toEqual(['', ''])
     await a.evaluate(() => {
       location.hash = '#nf_start_1'
     })
@@ -1051,6 +1066,62 @@ test('cold start and link open keep focus on a phone while passive reloads of an
       await b.unroute('**/*', holdRoute).catch(() => {})
     }
 
+    expect(pageErrors, 'no page errors').toEqual([])
+  } finally {
+    await context.close()
+  }
+})
+
+
+test('a window with text in its top box asks instead of auto-reloading when sign-in ends in another window, and Later keeps the text', async ({
+  browser,
+}) => {
+  const context = await browser.newContext(IPHONE_CTX)
+  await initPhoneContext(context, USER_TOPBOX)
+  const a = await context.newPage()
+  const b = await context.newPage()
+  const pageErrors: string[] = []
+  a.on('pageerror', err => void pageErrors.push(`A: ${err.message}`))
+  b.on('pageerror', err => void pageErrors.push(`B: ${err.message}`))
+  try {
+    await loadUser(a, USER_TOPBOX)
+    await loaded(a)
+    await a.evaluate(() => void (window as any)._create('#nf_box_1\nTop-box departure guard item.'))
+    await allSaved(a)
+
+    const baseUrl = a.url().replace(/[?#].*$/, '')
+    await b.goto(`${baseUrl}#nf_box_1`)
+    await loaded(b)
+    await expect(b.locator('#textarea-mindbox'), 'B top box holds the address tag before peer sign-out').toHaveValue('#nf_box_1 ')
+
+    let bLoaded = false
+    b.on('load', () => {
+      bLoaded = true
+    })
+    await a.evaluate(() => (window as any).firebase.auth.getAuth((window as any).firebase).signOut())
+
+    const modal = b.locator('.background.visible .modal')
+    await expect
+      .poll(
+        async () => {
+          if (bLoaded) return 'reloaded'
+          if (await modal.isVisible().catch(() => false)) {
+            const txt = (await modal.textContent().catch(() => '')) ?? ''
+            if (txt.includes('Your sign-in ended in this window')) return 'prompt'
+          }
+          return 'waiting'
+        },
+        { message: 'peer sign-out reaches recovery prompt or reload on B', timeout: 10_000 },
+      )
+      .not.toBe('waiting')
+
+    expect(bLoaded, 'window with text in top box did not auto-reload').toBe(false)
+    await expect(modal, 'non-destructive recovery prompt opens on B').toContainText('Your sign-in ended in this window')
+    await b.locator('.modal .button.cancel', { hasText: /^Later$/ }).click()
+    await expect(b.locator('.background.visible'), 'Later closes recovery prompt').toBeHidden({ timeout: 5_000 })
+    expect(bLoaded, 'Later leaves B on the current document').toBe(false)
+    await expect(b.locator('#textarea-mindbox'), 'Later keeps top-box text accessible').toHaveValue('#nf_box_1 ')
+    await expect(b.locator('.pagehide-note'), 'recovery sign stays reachable after Later').toContainText('Sign-in ended')
     expect(pageErrors, 'no page errors').toEqual([])
   } finally {
     await context.close()

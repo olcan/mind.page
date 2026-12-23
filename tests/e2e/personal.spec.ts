@@ -123,7 +123,7 @@ test('first sign-in copies the welcome item and sets up a secret phrase that enc
   await expect.poll(() => page.evaluate(() => (window as any).__hiddenAuthoritative), { timeout: 15_000 }).toBe(true)
 })
 
-test('a new device must enter the phrase; a wrong one can only sign out', async ({ page }) => {
+test('a new device must enter the phrase; a wrong one asks before discarding and signing out', async ({ page }) => {
   // LEGACY (reader 'off' override) contract: under the default-on reader a wrong phrase enters
   // the session's retry flow (unit-pinned in kdf_session.spec) instead of this terminal modal;
   // this row pins the frozen v0 path, so the emergency override is seeded deliberately
@@ -132,7 +132,11 @@ test('a new device must enter the phrase; a wrong one can only sign out', async 
   await loadUser(page, ALICE) // fresh context: no secret in localStorage
   await enterPhrase(page, /Enter your secret phrase/, 'wrong phrase', 'Continue')
   await expect(page.getByText(/Unable to access your account/)).toBeVisible({ timeout: 60_000 })
-  await page.locator('.modal .button.confirm', { hasText: 'Sign Out' }).click()
+  // ask-always: discard is never the default; Enter stays open and only Sign Out & Discard signs out
+  await page.keyboard.press('Enter')
+  await page.evaluate(() => new Promise<void>(r => setTimeout(() => requestAnimationFrame(() => r()), 0)))
+  await expect(page.locator('.background.visible .modal .button.extra', { hasText: 'Sign Out & Discard' })).toBeVisible()
+  await page.locator('.modal .button.extra', { hasText: 'Sign Out & Discard' }).click()
   // signed out: back to the anonymous account as a read-only visitor, credentials cleared
   await expect(page.getByText('Stay Anonymous', { exact: true })).toBeVisible({ timeout: 60_000 })
   expect(
@@ -999,8 +1003,13 @@ test("a save from the owner's own shared page updates its store rather than dupl
   await expect(page.getByText(/appears incorrect/)).toBeVisible({ timeout: 60_000 })
   await page.locator('.modal .button.confirm', { hasText: 'Try Again' }).click()
   await expect(page.getByText(/Enter your secret phrase/)).toBeVisible({ timeout: 60_000 })
-  // cancelling signs out instead of re-prompting forever
+  // cancelling asks before discarding; Back keeps the phrase prompt, Sign Out & Discard signs out
   await page.locator('.modal .button.cancel', { hasText: 'Sign Out' }).click()
+  await expect(page.locator('.background.visible .modal')).toContainText('permanently')
+  await page.locator('.modal .button.cancel', { hasText: 'Back' }).click()
+  await expect(page.getByText(/Enter your secret phrase/)).toBeVisible({ timeout: 10_000 })
+  await page.locator('.modal .button.cancel', { hasText: 'Sign Out' }).click()
+  await page.locator('.modal .button.extra', { hasText: 'Sign Out & Discard' }).click()
   await expect(page.getByText(/Welcome to MindPage/)).toBeVisible({ timeout: 60_000 }) // shared page, signed out
   // the correct phrase validates against the account's ciphertext
   await saveFromOwnSharedPage()

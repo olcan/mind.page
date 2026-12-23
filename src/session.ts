@@ -37,3 +37,56 @@ export function authStateAction(facts: AuthStateFacts): AuthStateAction {
   if (!facts.hasUser) return facts.anonymous ? 'anonymous' : 'signin_failed'
   return 'apply_user'
 }
+
+export type PermissionDeniedAction = 'expired_session' | 'activation_required'
+
+// Classify items-listener permission-denied: any confirmed signed-in session (personal account or
+// signed-in publisher editing the anonymous notebook) whose session ended or left recovers
+// non-destructively instead of showing the blocked-account activation modal.
+export function permissionDeniedAction(facts: { hasConfirmedUser: boolean; hasCurrentUser: boolean; accountLeft: boolean }): PermissionDeniedAction {
+  return facts.hasConfirmedUser && (!facts.hasCurrentUser || facts.accountLeft) ? 'expired_session' : 'activation_required'
+}
+
+// Reopen a required input prompt when the user cancels and chooses Back on the discard warning.
+export async function promptRequiredInput(
+  askInput: () => Promise<string | null | undefined>,
+  askDiscard: () => Promise<boolean>,
+  requireNonEmpty = false
+): Promise<string | null> {
+  while (true) {
+    const value = await askInput()
+    if (typeof value === 'string') {
+      if (!requireNonEmpty || value !== '') return value
+      continue
+    }
+    if (await askDiscard()) return null
+  }
+}
+
+// Choose + confirm + mismatch retry with answers scoped to one attempt: a prior mismatch can
+// never satisfy a later confirmation after Back.
+export async function runNewPhrasePrompt(deps: {
+  askChoose: () => Promise<string | null | undefined>
+  askConfirm: () => Promise<string | null | undefined>
+  reportMismatch: () => Promise<unknown>
+  askDiscard: () => Promise<boolean>
+}): Promise<string | null> {
+  while (true) {
+    const phrase = await promptRequiredInput(deps.askChoose, deps.askDiscard, true)
+    if (phrase == null) return null
+    const confirmed = await promptRequiredInput(deps.askConfirm, deps.askDiscard, false)
+    if (confirmed == null) return null
+    if (confirmed === phrase) return phrase
+    await deps.reportMismatch()
+  }
+}
+
+// Fixed-owner verification retry adapter: Modal returns literal `false` for Cancel without an
+// input; `true` (Try Again) and `undefined` (programmatic close) stay on the safe retry path.
+export async function runFixedRetryPrompt(
+  askRetry: () => Promise<unknown>,
+  askDiscard: () => Promise<boolean>
+): Promise<boolean> {
+  if ((await askRetry()) !== false) return true
+  return !(await askDiscard())
+}

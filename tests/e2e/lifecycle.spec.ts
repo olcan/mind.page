@@ -1,7 +1,7 @@
 import http from 'http'
 import { expect, test, type Page, type Route } from '@playwright/test'
 import { focusMindbox, mindbox } from './editor_helpers.js'
-import { ALICE, FAKE_GITHUB_TOKEN, firestore, install, interceptMindItems, laneProjectId, loadAdmin, loadAnonymous, loadUser, secretFor, waitForApp, waitWritesSettled, type TestUser } from './helpers.js'
+import { ALICE, FAKE_GITHUB_TOKEN, adminAuth, customToken, firestore, install, interceptMindItems, laneProjectId, loadAdmin, loadAnonymous, loadUser, secretFor, waitForApp, waitWritesSettled, type TestUser } from './helpers.js'
 import { savedId } from './editor_helpers.js'
 import { isEmulatorChannel400, timeoutWithWait } from './lifecycle_helpers.js'
 
@@ -4677,4 +4677,427 @@ test('fetch pass-through: initial Listen/Write backchannel 400 reopens without t
     }
   }
   expect(cleanupRefusals, 'server cleanup deleted fixture cleanly').toBe(0)
+})
+
+const AUTH_EMU_HOST = process.env.FIREBASE_AUTH_EMULATOR_HOST ?? '127.0.0.1:9099'
+const FS_EMU_HOST = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+
+async function countFirestoreMutations(page: Page): Promise<number> {
+  return page.evaluate(async () => {
+    const dbs = await indexedDB.databases()
+    let total = 0
+    for (const info of dbs) {
+      if (!info.name?.startsWith('firestore/')) continue
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const req = indexedDB.open(info.name!)
+        req.onsuccess = () => resolve(req.result)
+        req.onerror = () => reject(req.error)
+      })
+      try {
+        if (!db.objectStoreNames.contains('mutations')) continue
+        total += await new Promise<number>((resolve, reject) => {
+          const tx = db.transaction('mutations', 'readonly')
+          const req = tx.objectStore('mutations').count()
+          req.onsuccess = () => resolve(req.result)
+          req.onerror = () => reject(req.error)
+        })
+      } finally {
+        db.close()
+      }
+    }
+    return total
+  })
+}
+
+async function cleanupTestAccount(uid: string): Promise<number> {
+  let refusals = 0
+  const db = firestore()
+  for (const col of ['items', 'history', 'instances']) {
+    const snap = await db.collection(col).where('user', '==', uid).get().catch(() => null)
+    if (!snap) {
+      refusals++
+      continue
+    }
+    for (const d of snap.docs) {
+      await d.ref.delete().catch(() => {
+        refusals++
+      })
+    }
+  }
+  await db.collection('users').doc(uid).delete().catch(() => {
+    refusals++
+  })
+  await adminAuth().deleteUser(uid).catch(e => {
+    if (e?.code !== 'auth/user-not-found') refusals++
+  })
+  return refusals
+}
+
+const dropSecrets = (page: Page) => page.evaluate(() => { localStorage.removeItem('mindpage_secret'); localStorage.removeItem('mindpage_key1') })
+const drainWrites = (page: Page) => page.evaluate(() => window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)))
+const afterModalKey = (page: Page) => page.evaluate(() => new Promise<void>(r => setTimeout(() => requestAnimationFrame(() => r()), 0)))
+const currentAuthUid = (page: Page) => page.evaluate(() => (window.firebase.auth.getAuth(window.firebase) as { currentUser?: { uid?: string } | null }).currentUser?.uid ?? null)
+
+const enterPhraseModal = async (page: Page, prompt: RegExp, value: string, button: string) => {
+  await expect(page.getByText(prompt)).toBeVisible({ timeout: 60_000 })
+  await page.fill('#modal-input', value)
+  await page.locator('.modal .button.confirm', { hasText: button }).click()
+}
+
+const cancelToDiscard = async (page: Page) => {
+  await page.locator('.modal .button.cancel', { hasText: 'Sign Out' }).click()
+  const modal = page.locator('.background.visible .modal')
+  await expect(modal).toContainText('permanently')
+  return modal
+}
+
+async function withAuthRefusalAccount(
+  page: Page,
+  u: TestUser,
+  body: (ctl: { setBlockWrites: (v: boolean) => void }) => Promise<void>
+) {
+  const pageErrors: string[] = []
+  page.on('pageerror', e => pageErrors.push(String(e)))
+  const writeRe = new RegExp(`^http://${FS_EMU_HOST.replace(/\./g, '\\.')}/google\\.firestore\\.v1\\.Firestore/Write/channel`)
+  let blockWrites = false
+  let cleanupRefusals = 0
+  try {
+    await cleanupTestAccount(u.uid)
+    await page.route(writeRe, route => (blockWrites ? route.abort('failed') : route.continue()))
+    await body({ setBlockWrites: v => { blockWrites = v } })
+    expect(pageErrors, 'no pageerror').toEqual([])
+  } finally {
+    blockWrites = false
+    await page.unroute(writeRe).catch(() => {})
+    cleanupRefusals = await cleanupTestAccount(u.uid)
+  }
+  expect(cleanupRefusals, 'server cleanup clean').toBe(0)
+}
+
+test('auth refusal startup: disabled user signs out cleanly while quota and server errors keep the session', async ({ page }) => {
+  const u: TestUser = { uid: 'e2e_auth_refusal_start', displayName: 'Auth Start', email: 'auth_start@e2e.test' }
+  const lookupUrl = `http://${AUTH_EMU_HOST}/identitytoolkit.googleapis.com/v1/accounts:lookup*`
+  await withAuthRefusalAccount(page, u, async () => {
+    await page.goto('/')
+    await page.evaluate(sec => { localStorage.setItem('mindpage_secret', sec); localStorage.setItem('mindpage_kdf', 'off') }, secretFor(u, 'auth startup test phrase'))
+    await loadUser(page, u)
+    await waitForApp(page)
+    const cors = { 'access-control-allow-origin': new URL(page.url()).origin, 'access-control-allow-credentials': 'true', vary: 'Origin' }
+
+    for (const [name, status, message] of [
+      ['500 INTERNAL_ERROR', 500, 'INTERNAL_ERROR'],
+      ['429 QUOTA_EXCEEDED', 429, 'QUOTA_EXCEEDED'],
+      ['400 TOO_MANY_ATTEMPTS_TRY_LATER', 400, 'TOO_MANY_ATTEMPTS_TRY_LATER'],
+    ] as const) {
+      let seen = 0
+      await page.route(lookupUrl, route => { seen++; return route.fulfill({ status, contentType: 'application/json', headers: cors, body: JSON.stringify({ error: { code: status, message } }) }) })
+      await page.reload()
+      await waitForApp(page)
+      expect(seen, `${name} intercepted`).toBeGreaterThanOrEqual(1)
+      expect([await page.evaluate(() => window._user?.uid ?? null), await currentAuthUid(page)], `${name} keeps session`).toEqual([u.uid, u.uid])
+      await page.unroute(lookupUrl)
+    }
+
+    await adminAuth().updateUser(u.uid, { disabled: true })
+    await page.reload()
+    await expect(page.getByText(/MindPage could not sign you in/)).toBeVisible({ timeout: 30_000 })
+    expect(await currentAuthUid(page), 'disabled user cleared').toBeNull()
+    await page.locator('.modal .button.cancel', { hasText: 'Cancel' }).click()
+    await expect(page.getByText('Stay Anonymous', { exact: true })).toBeVisible({ timeout: 30_000 })
+  })
+})
+
+test('auth refusal mid-session and ask-first: holds reload for queued save, keeps unsent work on Later/Reload/Back, discards only on Sign Out & Discard', async ({ page }) => {
+  const u: TestUser = { uid: 'e2e_auth_refusal_mid', displayName: 'Auth Mid', email: 'auth_mid@e2e.test' }
+  const phrase = 'auth mid test phrase'
+  const tokenUrl = `http://${AUTH_EMU_HOST}/securetoken.googleapis.com/v1/token*`
+  await withAuthRefusalAccount(page, u, async ({ setBlockWrites }) => {
+    try {
+      await loadUser(page, u)
+      await enterPhraseModal(page, /Choose a .*secret phrase/, phrase, 'Continue')
+      await enterPhraseModal(page, /Confirm your new secret phrase/, phrase, 'Confirm')
+      await waitForApp(page)
+      await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+
+      const textA = '#ar_edit initial synced'
+      const textB = '#ar_edit held intermediate B'
+      await page.evaluate(a => { window._create(a); window._create('#ar_del initial synced') }, textA)
+      await waitWritesSettled(page, '#ar_edit')
+      await waitWritesSettled(page, '#ar_del')
+      await drainWrites(page)
+
+      const editId = (await page.evaluate(() => window._item('#ar_edit')?.saved_id ?? null))!
+      const delId = (await page.evaluate(() => window._item('#ar_del')?.saved_id ?? null))!
+      const preEditCipher = (await firestore().collection('items').doc(editId).get()).data()!.cipher
+
+      // Hold 1: save A -> B (held unacked), then save B -> A (queued in saveTask behind B).
+      // item.text === item.savedText === A while saveTask holds the queued return write; external-auth
+      // recovery must open before any reload or native beforeunload dialog.
+      setBlockWrites(true)
+      await page.evaluate(b => { window._item('#ar_edit')!.write(b, '') }, textB)
+      await expect.poll(() => page.evaluate(id => ((window.__items as any[]).find(x => x.savedId === id)?.unackedWrites ?? []).length, editId)).toBe(1)
+      await page.evaluate(a => { window._item('#ar_edit')!.write(a, '') }, textA)
+      expect(
+        await page.evaluate(id => {
+          const it = (window.__items as any[]).find(x => x.savedId === id)
+          return { text: it.text, saved: it.savedText, waiting: !!it.saveTask, unacked: (it.unackedWrites ?? []).length }
+        }, editId),
+        'queued save A behind held B while saveTask is pending'
+      ).toEqual({ text: textA, saved: textA, waiting: true, unacked: 1 })
+      expect((await firestore().collection('items').doc(editId).get()).data()!.cipher, 'server unchanged while write B is held').toBe(preEditCipher)
+
+      // Mend 2: also create a brand-new item while writes are held, wait for its first version to reach
+      // local storage (savedId still null), then open its editor and type a distinct unsaved suffix.
+      const mutsBeforeCreate = await countFirestoreMutations(page)
+      await page.evaluate(() => window._create('#ar_new first local version'))
+      await expect.poll(() => countFirestoreMutations(page), { timeout: 15_000 }).toBeGreaterThan(mutsBeforeCreate)
+      const newLocalId = (await page.evaluate(() => {
+        const it = (window.__items as any[]).find(x => typeof x.text === 'string' && x.text.includes('#ar_new first local version'))
+        return it && !it.savedId ? (it.id as string) : null
+      }))!
+      expect(newLocalId, 'pending create has local id and null savedId').toBeTruthy()
+      const newPara = page.locator(`#item-${newLocalId} p`).first()
+      const newBox = (await newPara.boundingBox())!
+      await newPara.click({ position: { x: newBox.width / 2, y: newBox.height / 2 } })
+      const newTextarea = page.locator(`#textarea-${newLocalId}`)
+      await expect(newTextarea, 'pending create editor opened').toBeVisible()
+      const UNSAVED_SUFFIX = ' UNSAVED_CREATE_SUFFIX_99'
+      await newTextarea.pressSequentially(UNSAVED_SUFFIX)
+      await expect(newTextarea).toHaveValue(new RegExp(UNSAVED_SUFFIX.trim()))
+
+      const beforeInit = await page.evaluate(() => window._init_time)
+      const seenDialogs: string[] = []
+      const onDialog = (d: { type: () => string; dismiss: () => Promise<void> }) => { seenDialogs.push(d.type()); void d.dismiss() }
+      page.on('dialog', onDialog)
+      const cors = { 'access-control-allow-origin': new URL(page.url()).origin, 'access-control-allow-credentials': 'true', vary: 'Origin' }
+      await page.route(tokenUrl, route => route.fulfill({ status: 400, contentType: 'application/json', headers: cors, body: JSON.stringify({ error: { code: 400, message: 'TOKEN_EXPIRED' } }) }))
+      const refreshCode = await page.evaluate(async () => {
+        const auth = window.firebase.auth.getAuth(window.firebase) as { currentUser: { getIdToken: (f: boolean) => Promise<string> } }
+        try { await auth.currentUser.getIdToken(true); return null } catch (e: any) { return e?.code ?? String(e) }
+      })
+      expect(refreshCode).toBe('auth/user-token-expired')
+
+      // Recovery modal opens BEFORE any navigation (no automatic reload, no beforeunload, no loading cover)
+      const recModal = page.locator('.background.visible .modal')
+      await expect(recModal, 'non-destructive recovery prompt opens before any navigation').toContainText('Your sign-in ended in this window', { timeout: 10_000 })
+      expect([await page.evaluate(() => window._init_time), seenDialogs], 'no navigation and no beforeunload').toEqual([beforeInit, []])
+      await expect(page.locator('#sapper > .loading')).not.toHaveClass(/visible/)
+      page.off('dialog', onDialog)
+
+      // Later keeps text A AND the pending create's open editor + unsaved suffix accessible AFTER the
+      // account switch propagates through Firestore (stopIngress in onAccountLeft must freeze removals).
+      await recModal.locator('.button.cancel', { hasText: 'Later' }).click()
+      await expect(page.locator('.pagehide-note')).toContainText('Sign-in ended. Copy drafts.')
+      await page.waitForTimeout(1000)
+      expect(await page.evaluate(() => window._item('#ar_edit', true)?.text ?? ''), 'text A accessible after Later').toBe(textA)
+      await expect(newTextarea, 'pending create editor stays open after account switch propagates').toBeVisible({ timeout: 2_000 })
+      await expect(newTextarea, 'pending create unsaved suffix survives account switch').toHaveValue(new RegExp(UNSAVED_SUFFIX.trim()))
+      await page.locator('.pagehide-note button').click()
+      await expect(recModal).toContainText('Your sign-in ended in this window')
+      await recModal.locator('.button.extra', { hasText: 'Reload' }).click()
+      await expect(page.getByText(/MindPage could not sign you in/)).toBeVisible({ timeout: 30_000 })
+      await page.unroute(tokenUrl)
+
+      // Sign back in directly and wait for the passphrase prompt (no swallowed navigation timeout)
+      const tok = await customToken(u)
+      await page.evaluate(t => {
+        localStorage.removeItem('mindpage_user')
+        sessionStorage.setItem('mindpage_signin_pending', '1')
+        document.cookie = '__session=signin_pending;max-age=600;path=/;samesite=lax'
+        void window.firebase.auth.signInWithCustomToken(window.firebase.auth.getAuth(window.firebase), t)
+      }, tok)
+      await expect(page.getByText(/Enter your secret phrase/)).toBeVisible({ timeout: 30_000 })
+
+      // Ask-first: plain Enter never discards (verified right after deferred key handler); Escape, backdrop, Back stay safe
+      const discardModal = await cancelToDiscard(page)
+      await page.keyboard.press('Enter')
+      await afterModalKey(page)
+      await expect(discardModal, 'Enter keeps discard modal open').toBeVisible({ timeout: 500 })
+      expect(await currentAuthUid(page), 'Enter did not sign out').toBe(u.uid)
+      await expect(discardModal.locator('.button.extra', { hasText: 'Sign Out & Discard' })).toBeVisible()
+
+      await page.keyboard.press('Escape')
+      await expect(page.getByText(/Enter your secret phrase/)).toBeVisible({ timeout: 10_000 })
+      await cancelToDiscard(page)
+      await page.mouse.click(5, 5)
+      await expect(page.getByText(/Enter your secret phrase/)).toBeVisible({ timeout: 10_000 })
+      await cancelToDiscard(page)
+      await page.locator('.modal .button.cancel', { hasText: 'Back' }).click()
+      await expect(page.getByText(/Enter your secret phrase/)).toBeVisible({ timeout: 10_000 })
+
+      // Unblock writes and enter phrase -> persisted write B flushes to emulator (with exact text B)
+      setBlockWrites(false)
+      await enterPhraseModal(page, /Enter your secret phrase/, phrase, 'Continue')
+      await waitForApp(page)
+      await drainWrites(page)
+      expect((await firestore().collection('items').doc(editId).get()).data()!.cipher, 'persisted write reached emulator').not.toBe(preEditCipher)
+      expect(await page.evaluate(() => window._item('#ar_edit', true)?.text ?? ''), 'persisted write B survived reload and drained').toBe(textB)
+
+      // Lone pending delete: Sign Out & Discard empties IndexedDB and leaves the server item intact
+      setBlockWrites(true)
+      await page.evaluate(() => window._item('#ar_del')!.delete(false))
+      await expect.poll(() => countFirestoreMutations(page), { timeout: 15_000 }).toBeGreaterThanOrEqual(1)
+      expect((await firestore().collection('items').doc(delId).get()).exists, 'delete still unsent').toBe(true)
+      await dropSecrets(page)
+      page.once('dialog', d => d.accept())
+      await page.reload()
+      await expect(page.getByText(/Enter your secret phrase/)).toBeVisible({ timeout: 30_000 })
+      await cancelToDiscard(page)
+      page.once('framenavigated', () => setBlockWrites(false))
+      await page.locator('.modal .button.extra', { hasText: 'Sign Out & Discard' }).click()
+      await expect(page.getByText('Stay Anonymous', { exact: true })).toBeVisible({ timeout: 30_000 })
+      expect(await countFirestoreMutations(page), 'Sign Out & Discard emptied IndexedDB').toBe(0)
+      expect((await firestore().collection('items').doc(delId).get()).exists, 'discarded delete did not sync').toBe(true)
+    } finally {
+      await page.unroute(tokenUrl).catch(() => {})
+    }
+  })
+})
+
+test('failed decryption on Reload: clears keys without marking notebook ready, retries after canceled reload, and keeps pending work', async ({ page }) => {
+  const u: TestUser = { uid: 'e2e_auth_decrypt_hold', displayName: 'Auth Decrypt', email: 'auth_decrypt@e2e.test' }
+  const phrase = 'auth decrypt hold phrase'
+  await withAuthRefusalAccount(page, u, async ({ setBlockWrites }) => {
+    await page.goto('/')
+    await page.evaluate(sec => { localStorage.setItem('mindpage_secret', sec); localStorage.setItem('mindpage_kdf', 'off') }, secretFor(u, phrase))
+    await loadUser(page, u)
+    await waitForApp(page)
+    await page.evaluate(() => window._create('#ar_dec initial secret'))
+    await waitWritesSettled(page, '#ar_dec')
+    await drainWrites(page)
+    const decId = (await page.evaluate(() => window._item('#ar_dec')?.saved_id ?? null))!
+    const preCipher = (await firestore().collection('items').doc(decId).get()).data()!.cipher
+    const fixtureIds = (await firestore().collection('items').where('user', '==', u.uid).get()).docs.map(d => d.id).sort()
+
+    setBlockWrites(true)
+    await page.evaluate(() => window._item('#ar_dec')!.write('#ar_dec queued edit', ''))
+    await expect.poll(() => countFirestoreMutations(page), { timeout: 15_000 }).toBeGreaterThanOrEqual(1)
+    await dropSecrets(page)
+    page.once('dialog', d => d.accept())
+    await page.reload()
+    await enterPhraseModal(page, /Enter your secret phrase/, 'wrong phrase', 'Continue')
+    const errModal = page.locator('.background.visible .modal')
+    await expect(errModal).toContainText('Unable to access your account', { timeout: 30_000 })
+
+    // Cancel Reload via beforeunload Stay (exercises reloadPage's mayAskBeforeUnload branch + L5437 onFail)
+    const initLogs: string[] = []
+    page.on('console', m => { if (/^(?:\[\d+ms\] )?(?:initialized|synchronized) /.test(m.text())) initLogs.push(m.text()) })
+    const preMuts = await countFirestoreMutations(page)
+    await page.clock.install()
+    let stayed = false
+    page.once('dialog', async d => { stayed = d.type() === 'beforeunload'; await d.dismiss() })
+    await page.evaluate(() => { (window as any).__e2eReleaseHold = (window as any)._hold_reload('e2e-stay', 'stay') })
+    await errModal.locator('.button.cancel', { hasText: 'Reload' }).click()
+    await expect.poll(() => stayed, { message: 'beforeunload canceled Reload', timeout: 10_000 }).toBe(true)
+    await page.clock.fastForward(200)
+
+    // Hold 2: keys cleared, notebook NOT marked ready, no /_welcome or instance write dispatched
+    expect(await page.evaluate(() => localStorage.getItem('mindpage_secret')), 'keys cleared on Reload').toBeNull()
+    await expect(page.locator('#sapper > .loading'), 'loading cover stays up (not marked ready)').toHaveClass(/visible/)
+    expect(initLogs, 'no initialized/synchronized log after failed decrypt').toEqual([])
+    expect(
+      (await page.evaluate(() => (window.__items as any[]).map(x => x.savedId ?? x.id))).sort(),
+      'no stray /_welcome item added to in-page list'
+    ).toEqual(fixtureIds)
+    expect(await countFirestoreMutations(page), 'no instance or welcome write queued').toBe(preMuts)
+
+    // Stranded page retry: dismiss kept-page unsaved notice, then 20 s fail-safe re-opens encryptionError modal
+    await page.clock.fastForward(300)
+    await expect(page.locator('.modal .button.confirm', { hasText: /^OK$/ })).toBeVisible({ timeout: 5_000 })
+    await page.locator('.modal .button.confirm', { hasText: /^OK$/ }).click()
+    await page.clock.fastForward(20_500)
+    await expect(errModal, 'stranded page re-opens working retry dialog').toContainText('Unable to access your account', { timeout: 5_000 })
+
+    // Release hold and click Reload -> reloads cleanly -> right phrase flushes queued edit with no /_welcome
+    await page.evaluate(() => { (window as any).__e2eReleaseHold?.() })
+    await errModal.locator('.button.cancel', { hasText: 'Reload' }).click()
+    setBlockWrites(false)
+    await enterPhraseModal(page, /Enter your secret phrase/, phrase, 'Continue')
+    await waitForApp(page)
+    await drainWrites(page)
+    expect((await firestore().collection('items').doc(decId).get()).data()!.cipher, 'queued edit flushed after recovery').not.toBe(preCipher)
+    expect(await page.evaluate(() => window._item('#ar_dec', true)?.text ?? '')).toContain('#ar_dec queued edit')
+    expect(
+      (await firestore().collection('items').where('user', '==', u.uid).get()).docs.map(d => d.id).sort(),
+      'only original fixture items exist on server (no extra /_welcome copy)'
+    ).toEqual(fixtureIds)
+  })
+})
+
+test('auth refusal departure: holds top-box draft and publisher edit, and auto-reloads a clean page', async ({ page }) => {
+  const u: TestUser = { uid: 'e2e_auth_refusal_depart', displayName: 'Auth Depart', email: 'auth_depart@e2e.test' }
+  const phrase = 'auth depart test phrase'
+  const tokenUrl = `http://${AUTH_EMU_HOST}/securetoken.googleapis.com/v1/token*`
+  await withAuthRefusalAccount(page, u, async () => {
+    const expireSession = async () => {
+      const cors = { 'access-control-allow-origin': new URL(page.url()).origin, 'access-control-allow-credentials': 'true', vary: 'Origin' }
+      await page.route(tokenUrl, route => route.fulfill({ status: 400, contentType: 'application/json', headers: cors, body: JSON.stringify({ error: { code: 400, message: 'TOKEN_EXPIRED' } }) }))
+      const code = await page.evaluate(async () => {
+        const auth = window.firebase.auth.getAuth(window.firebase) as { currentUser: { getIdToken: (f: boolean) => Promise<string> } }
+        try { await auth.currentUser.getIdToken(true); return null } catch (e: any) { return e?.code ?? String(e) }
+      })
+      expect(code).toBe('auth/user-token-expired')
+    }
+    try {
+      await page.goto('/')
+      await page.evaluate(sec => { localStorage.setItem('mindpage_secret', sec); localStorage.setItem('mindpage_kdf', 'off') }, secretFor(u, phrase))
+      await loadUser(page, u)
+      await waitForApp(page)
+      await drainWrites(page)
+
+      // Part A (Mend 1a): top MindBox draft alone with every item clean holds reload and survives Later
+      expect(
+        await page.evaluate(() =>
+          (window.__items as any[]).every(it => !it.saving && !it.saveTask && !it.unackedWrites?.length && it.text == it.savedText)
+        ),
+        'all items clean before top-box draft'
+      ).toBe(true)
+      const TOP_DRAFT = 'top box draft only before refusal'
+      await focusMindbox(page)
+      await mindbox(page).pressSequentially(TOP_DRAFT)
+      await expect(mindbox(page)).toHaveValue(TOP_DRAFT)
+      const beforeBox = await page.evaluate(() => window._init_time)
+      const boxDialogs: string[] = []
+      const onBoxDialog = (d: { type: () => string; dismiss: () => Promise<void> }) => { boxDialogs.push(d.type()); void d.dismiss() }
+      page.on('dialog', onBoxDialog)
+      await expireSession()
+      const recModal = page.locator('.background.visible .modal')
+      await expect(recModal, 'top-box draft alone opens non-destructive recovery before navigation').toContainText('Your sign-in ended in this window', { timeout: 10_000 })
+      expect([await page.evaluate(() => window._init_time), boxDialogs], 'no reload and no beforeunload over top-box draft').toEqual([beforeBox, []])
+      page.off('dialog', onBoxDialog)
+      await recModal.locator('.button.cancel', { hasText: 'Later' }).click()
+      await expect(mindbox(page), 'top-box draft survives Later').toHaveValue(TOP_DRAFT)
+      await page.unroute(tokenUrl)
+
+      // Part B (control): clean personal page (empty MindBox, clean items) still reloads automatically
+      await page.locator('.pagehide-note button').click()
+      await recModal.locator('.button.extra', { hasText: 'Reload' }).click()
+      await expect(page.getByText(/MindPage could not sign you in/)).toBeVisible({ timeout: 30_000 })
+      await page.evaluate(sec => { localStorage.setItem('mindpage_secret', sec); localStorage.setItem('mindpage_kdf', 'off') }, secretFor(u, phrase))
+      await loadUser(page, u)
+      await waitForApp(page)
+      await drainWrites(page)
+      await expect(mindbox(page)).toHaveValue('')
+      await expireSession()
+      await expect(page.getByText(/MindPage could not sign you in/), 'clean personal page auto-reloads on refusal').toBeVisible({ timeout: 30_000 })
+      await page.unroute(tokenUrl)
+
+      // Part C (Mend 1b): signed-in publisher editing anonymous notebook holds reload on refusal
+      await loadAdmin(page)
+      await expect(mindbox(page), 'top box empty so Part C isolates publisher check').toHaveValue('')
+      await page.evaluate(() => { (window.__items[0] as unknown as { text: string }).text += ' (publisher unsaved)' })
+      const beforeAdmin = await page.evaluate(() => window._init_time)
+      const adminDialogs: string[] = []
+      const onAdminDialog = (d: { type: () => string; dismiss: () => Promise<void> }) => { adminDialogs.push(d.type()); void d.dismiss() }
+      page.on('dialog', onAdminDialog)
+      await expireSession()
+      await expect(recModal, 'signed-in publisher edit opens non-destructive recovery before navigation').toContainText('Your sign-in ended in this window', { timeout: 10_000 })
+      expect([await page.evaluate(() => window._init_time), adminDialogs], 'no reload and no beforeunload for publisher edit').toEqual([beforeAdmin, []])
+      page.off('dialog', onAdminDialog)
+      await recModal.locator('.button.cancel', { hasText: 'Later' }).click()
+      expect(await page.evaluate(() => (window.__items[0] as unknown as { text: string }).text), 'publisher edit survives Later').toContain('(publisher unsaved)')
+    } finally {
+      await page.unroute(tokenUrl).catch(() => {})
+    }
+  })
 })
