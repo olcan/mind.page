@@ -65,9 +65,10 @@ export function layoutItems(items: any[], config: LayoutConfig): LayoutAggregate
     item.timeOutOfOrder = false
     if (!fixed && !item.pinned && (regroup ? index == 0 || timeString != lastTimeString : index == 0 || hadTimeString)) {
       item.timeString = timeString
-      item.timeOutOfOrder = index > 0 && !lastItem.pinned && item.time > lastItem.time && timeString != prevBucket
       lastTimeString = timeString // for grouping of subsequent items
     }
+    if (!fixed && !item.pinned && (item.timeString || item.meta))
+      item.timeOutOfOrder = index > 0 && !lastItem.pinned && item.time > lastItem.time && timeString != prevBucket
     if (!item.pinned) prevBucket = timeString
 
     // calculate item height (zero if dotted, or not yet calculated and default is zero)

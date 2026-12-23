@@ -2886,7 +2886,7 @@
     // time-string pass, a resize, an edit), which is why a page could compute its wrap in under
     // two seconds and show it ten seconds later. the signature below re-renders when — and only
     // when — a rendered layout field actually changed
-    const layoutSignature = () => items.map(item => `${item.column},${item.nextColumn},${item.timeString}`).join('|')
+    const layoutSignature = () => items.map(item => `${item.column},${item.nextColumn},${item.timeString},${item.timeOutOfOrder ? 1 : 0}`).join('|')
     const layoutBefore = layoutSignature()
     // the time rows are regrouped on a QUERY CHANGE (the applied ranking's, see regroupTimeRowsPending) or a
     // change of the columns, the explicit inputs a reader expects to re-lay the page out; every other
@@ -16118,7 +16118,7 @@
                 matching={item.matching}
                 target={item.target}
                 target_context={item.target_context}
-                timeString={item.timeString}
+                timeString={item.timeString || (!fixed && itemMeta[item.id] ? itemTimeString(item.time) : '')}
                 timeOutOfOrder={item.timeOutOfOrder}
                 meta={fixed ? null : (itemMeta[item.id] ?? null)}
                 depsString={item.depsString}

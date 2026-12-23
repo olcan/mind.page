@@ -1927,10 +1927,12 @@ test('selected delegated todo shows status line right of time label, hides while
     return Math.round(cc.top - mc.bottom)
   }, [midId, childId] as const)
 
-  // Now select #meta_grp/mid with its child shown directly below (same `now` group: #meta_grp above has .time, #meta_grp/mid has NO .time)
+  // Now select #meta_grp/mid with its child shown directly below (same `now` group: layout gives #meta_grp/mid no timeString,
+  // but carrying the upper-right label shows its formatted .time on the left of the reserved 24 px band without writing item.timeString)
   await page.evaluate(cId => (window as any).MindBox.set(`#meta_grp/mid id:${cId}`), childId)
   const midMeta = page.locator(`#super-container-${midId} > .item-meta`)
   await expect(midMeta, 'untimed selected delegated todo shows status line').toHaveText(expectedMidLine, { timeout: 15_000 })
+  await expect(page.locator(`#super-container-${midId} > .time`), 'untimed delegated todo shows its time opposite its status line').toBeVisible()
   // without a clock the line and its row's age mark keep the blue
   expect(
     await page.evaluate(id => {
@@ -1945,8 +1947,10 @@ test('selected delegated todo shows status line right of time label, hides while
   const bandGeo = await page.evaluate(
     ([gId, mId, cId, gap]) => {
       const grpCont = document.querySelector(`#super-container-${gId} > .container`)!.getBoundingClientRect()
+      const grpTimeText = document.querySelector(`#super-container-${gId} > .time`)?.textContent?.trim() ?? ''
       const midSc = document.getElementById('super-container-' + mId)!
-      const midTimeCount = midSc.querySelectorAll(':scope > .time').length
+      const midTimeEls = midSc.querySelectorAll(':scope > .time')
+      const midTimeRect = (midTimeEls[0] as HTMLElement | undefined)?.getBoundingClientRect()
       const midMetaEl = midSc.querySelector(':scope > .item-meta') as HTMLElement
       const midMetaRect = midMetaEl.getBoundingClientRect()
       const midCont = midSc.querySelector(':scope > .container')!.getBoundingClientRect()
@@ -1954,7 +1958,10 @@ test('selected delegated todo shows status line right of time label, hides while
       const midModel = (window as any).__items.find((it: any) => it.id === mId)
       const childModel = (window as any).__items.find((it: any) => it.id === cId)
       return {
-        midTimeCount,
+        midTimeCount: midTimeEls.length,
+        midTimeMatchesGroup: (midTimeEls[0]?.textContent?.trim() ?? '') === grpTimeText && grpTimeText.length > 0,
+        midModelTimeString: midModel.timeString,
+        sameRow: !!midTimeRect && Math.abs(midMetaRect.top - midTimeRect.top) <= 1 && Math.abs(midMetaRect.height - midTimeRect.height) <= 1,
         bandClearOfAbove: midMetaRect.top >= grpCont.bottom - 0.5 && midMetaRect.bottom <= midCont.top + 0.5,
         gapAboveIncludesBand: Math.abs(Math.round(midCont.top - grpCont.bottom) - (gap + 24)) <= 1,
         nextItemUsualGap: Math.abs(Math.round(childCont.top - midCont.bottom) - gap) <= 1,
@@ -1963,8 +1970,11 @@ test('selected delegated todo shows status line right of time label, hides while
     },
     [grpId, midId, childId, usualGap] as const,
   )
-  expect(bandGeo, 'untimed delegated item reserves exact 24 px band with usual gap below and matching layout math').toEqual({
-    midTimeCount: 0,
+  expect(bandGeo, 'untimed delegated item shows its time opposite its status line in the exact 24 px band without writing item.timeString').toEqual({
+    midTimeCount: 1,
+    midTimeMatchesGroup: true,
+    midModelTimeString: '',
+    sameRow: true,
     bandClearOfAbove: true,
     gapAboveIncludesBand: true,
     nextItemUsualGap: true,
@@ -1994,31 +2004,49 @@ test('selected delegated todo shows status line right of time label, hides while
   }, [midId, childId] as const)
   expect(topsAfterBeat, 'minute beat text update moves nothing to the pixel').toEqual(topsBeforeBeat)
 
-  // 7) Editing the untimed selected todo keeps its band: with the line gone and no time label, the
-  // edit menu must not climb onto the item above (the code review of 2026-12-16)
+  // 7) Editing the untimed selected todo keeps its band and retains the same .time DOM node while the
+  // status line hides; the edit menu stays clear of the item above
   const bodyOffset = (id: string) =>
     page.evaluate(i => {
       const sc = document.getElementById('super-container-' + i)!
       return sc.querySelector(':scope > .container')!.getBoundingClientRect().top - sc.getBoundingClientRect().top
     }, id)
   const offsetBeforeEdit = await bodyOffset(midId)
+  await page.evaluate(id => {
+    ;(document.querySelector(`#super-container-${id} > .time`) as any).__kept = 42
+  }, midId)
   await page.locator(`#super-container-${midId} > .container > .item`).click()
   await expect(page.locator(`#super-container-${midId}`)).toHaveClass(/editing/, { timeout: 10_000 })
   await expect(page.locator(`#super-container-${midId} .edit-menu`)).toBeVisible({ timeout: 5_000 })
   const editGeo = await page.evaluate(
     ([gId, mId]) => {
       const sc = document.getElementById('super-container-' + mId)!
+      const timeEl = sc.querySelector(':scope > .time') as any
       const menu = sc.querySelector('.edit-menu')!.getBoundingClientRect()
       const above = document.querySelector(`#super-container-${gId} > .container`)!.getBoundingClientRect()
-      return { headerNodes: sc.querySelectorAll(':scope > .time, :scope > .item-meta').length, menuClearOfAbove: menu.top >= above.bottom - 0.5 }
+      return {
+        timeCount: sc.querySelectorAll(':scope > .time').length,
+        sameTimeNode: timeEl?.__kept === 42,
+        metaCount: sc.querySelectorAll(':scope > .item-meta').length,
+        menuClearOfAbove: menu.top >= above.bottom - 0.5,
+      }
     },
     [grpId, midId] as const,
   )
-  expect(editGeo, 'editing an untimed selected todo: no label, no line, and the edit menu clear of the item above').toEqual({ headerNodes: 0, menuClearOfAbove: true })
+  expect(editGeo, 'editing an untimed selected todo: retains the .time node, hides the status line, and keeps the edit menu clear of the item above').toEqual({
+    timeCount: 1,
+    sameTimeNode: true,
+    metaCount: 0,
+    menuClearOfAbove: true,
+  })
   expect(Math.abs((await bodyOffset(midId)) - offsetBeforeEdit), 'the body keeps its place under the band while editing').toBeLessThanOrEqual(1)
   await page.keyboard.press('Escape')
   await expect(page.locator(`#super-container-${midId}`)).not.toHaveClass(/editing/, { timeout: 10_000 })
   await expect(midMeta, 'the status line returns when the editor closes').toHaveText(/^4[12]m · 1w · \$10\.79 \(sub\)$/, { timeout: 10_000 })
+  expect(
+    await page.evaluate(id => (document.querySelector(`#super-container-${id} > .time`) as any)?.__kept ?? null, midId),
+    'the .time DOM node is still retained when leaving edit mode',
+  ).toBe(42)
 })
 
 test('dragging a row grabbed on the right keeps bins asleep until dragged over the list, while a left grab wakes bins at once', async ({ page }) => {
@@ -13032,7 +13060,8 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
       hasRow: true,
       marked: false,
     })
-    // Clicking the snoozed row keeps #todo and the snoozed list on the page, marks the snoozed row, and shows Unsnooze
+    // Clicking the snoozed row keeps #todo and the snoozed list on the page, marks the snoozed row, and shows Unsnooze;
+    // B (targeting #ow_snz) shows its upper-right snoozed label ('7d') while A (targetless list window) shows none
     expect(await clickRow(a, '#ow_snz'), 'click row in #todo-only snoozed list').toBe(true)
     await expect.poll(() => boxNow(b), { message: 'B shows snoozed item clicked in A', timeout: 5_000 }).toBe('#ow_snz')
     await expect.poll(() => snoozedListState(a), { message: 'snoozed list stays visible and marks #ow_snz', timeout: 5_000 }).toEqual({
@@ -13040,6 +13069,11 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
       hasRow: true,
       marked: true,
     })
+    const owSnzIdB = (await b.evaluate(() => window._item('#ow_snz', true)?.id ?? null))!
+    const owSnzMetaB = b.locator(`#super-container-${owSnzIdB} > .item-meta`)
+    await expect(owSnzMetaB, 'target window B shows upper-right snoozed mark for #ow_snz').toBeVisible({ timeout: 5_000 })
+    await expect(owSnzMetaB, 'target window B upper-right snoozed mark reads 7d').toHaveText('7d')
+    await expect(a.locator('.item-meta'), 'targetless list window A shows no upper-right mark for partner snoozed target').toHaveCount(0)
     expect(await boxNow(a), 'list window keeps #todo after clicking snoozed row').toBe('#todo')
     expect(
       (await stripButtons(a)).find(([cls]) => cls == 'snooze'),
@@ -17007,6 +17041,436 @@ test('snooze dialog offers someday, puts someday rows at the bottom of the snooz
     expect(await boxNow(), 'the second press leaves the group todo selected too').toBe('#sp_group')
 
     expect(errors, 'no console errors or pageerrors in snooze count + someday row').toEqual([])
+  } finally {
+    await context.close()
+  }
+})
+
+// SNOOZED TARGET ITEM MARK & SNOOZED LIST ORANGE (snooze_mark):
+// in the old Body layout (default), a targeted snoozed todo shows its time-left mark at upper right
+// in dimmed snooze orange via window._set_item_meta (with or without a mounted snoozed list),
+// matches the snoozed row's orange time label and tooltip, leaves item height and items below
+// unchanged between snoozed and not, ignores clicks without stealing clicks from the item, appears
+// and clears live across two windows without reload, and shows nothing for non-snoozed states.
+test('targeted snoozed todo shows upper-right orange mark without changing height, syncs across windows, and snoozed list labels use snooze orange', async ({ browser }) => {
+  const db = firestore()
+  const stale = await db.collection('items').where('user', '==', SNOOZE_PAIR_USER.uid).get()
+  for (const doc of stale.docs) await doc.ref.delete()
+  await db.collection('users').doc(SNOOZE_PAIR_USER.uid).delete()
+
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: false })
+  const page = await context.newPage()
+  const errors: string[] = []
+  const attachErrorWatch = (p: Page, tag: string) => {
+    p.on('dialog', dialog => void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss()))
+    p.on('console', msg => void (msg.type() == 'error' && !/ERR_NAME_NOT_RESOLVED|#template\/example/.test(msg.text()) && errors.push(`${tag}: ${msg.text()}`)))
+    p.on('pageerror', err => void errors.push(`${tag} pageerror: ${err.message}`))
+  }
+  attachErrorWatch(page, 'p1')
+  try {
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+    await page.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(page, SNOOZE_PAIR_USER)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+    expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+    const saved = (p: Page) =>
+      expect
+        .poll(() => p.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { message: 'all items saved', timeout: 60_000 })
+        .toBe(true)
+    await saved(page)
+    await page.reload()
+    await loaded(page)
+    errors.length = 0
+
+    // Prove old Body layout (default) is active
+    expect(
+      await page.evaluate(() => [(window as any)._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
+      'old Body layout is active',
+    ).toEqual(['body', null])
+
+    await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await page.evaluate(() => void window._create('#sm_snz_list #_pin #_menu\n<<todoer_widget({snoozed: true})>>\n#_todoer'))
+    for (const txt of [
+      '#sm_target\n#todo snooze mark height and sync target\nextra line below for stable box height',
+      '#sm_below\nitem directly below target',
+      '#sm_plain\n#todo [question] main list todo stays unmarked',
+      '#sm_someday\n#todo someday snoozed todo',
+      '#sm_del\n#todo delegated todo stays blue',
+    ]) {
+      await page.evaluate(t => void window._create(t), txt)
+      await page.waitForTimeout(30)
+    }
+    await saved(page)
+    await expect.poll(() => page.locator('.column:not(.hidden) .todoer-widget').count(), { timeout: 30_000 }).toBe(3)
+
+    const somedaySid = (await savedId(page, '#sm_someday'))!
+    const delSid = (await savedId(page, '#sm_del'))!
+    const tNow = Date.now()
+    await writeStore(
+      'e2e-sm-someday',
+      `global_store_${somedaySid}`,
+      { _todoer: { snoozed: Number.MAX_SAFE_INTEGER, snooze_count: 1, snooze_first: tNow - 60_000 } },
+      SNOOZE_PAIR_USER,
+      SNOOZE_PAIR_SECRET,
+    )
+    await writeStore(
+      'e2e-sm-del',
+      `global_store_${delSid}`,
+      { _agent: { state: { held: 'agent', reason: 'delegated', epoch: 1, rev: 1, updated: tNow - 10 * 60_000 } } },
+      SNOOZE_PAIR_USER,
+      SNOOZE_PAIR_SECRET,
+    )
+
+    const idOf = (p: Page, lbl: string) => p.evaluate(l => window._item(l, true)?.id ?? null, lbl)
+    const targetId = (await idOf(page, '#sm_target'))!
+    const belowId = (await idOf(page, '#sm_below'))!
+    const somedayId = (await idOf(page, '#sm_someday'))!
+    const delId = (await idOf(page, '#sm_del'))!
+
+    // Target #sm_target with #sm_below beneath it while NOT snoozed
+    await userSet(page, `#sm_target id:${belowId}`)
+    await expect(page.locator(`#super-container-${targetId}`)).toBeVisible({ timeout: 15_000 })
+    await expect(page.locator(`#super-container-${belowId}`)).toBeVisible({ timeout: 15_000 })
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+
+    const meta1 = page.locator(`#super-container-${targetId} > .item-meta`)
+    await expect(meta1, 'unsnoozed target has no upper-right mark').toHaveCount(0)
+
+    const measureTarget = (p: Page, tid: string, bid: string) =>
+      p.evaluate(
+        ([t, b]) => {
+          const sc = document.getElementById('super-container-' + t)!.getBoundingClientRect()
+          const cont = document.querySelector(`#super-container-${t} > .container`)!.getBoundingClientRect()
+          const below = document.getElementById('super-container-' + b)!.getBoundingClientRect()
+          const r = (v: number) => Math.round(v * 10) / 10
+          return {
+            scHeight: r(sc.height),
+            contHeight: r(cont.height),
+            belowFromTargetTop: r(below.top - sc.top),
+            belowFromContBottom: r(below.top - cont.bottom),
+          }
+        },
+        [tid, bid] as const,
+      )
+    const geoBefore = await measureTarget(page, targetId, belowId)
+
+    // Open a second window on the same account targeting #sm_target directly by address
+    const page2 = await context.newPage()
+    attachErrorWatch(page2, 'p2')
+    expect(await interceptMindItems(page2), 'mind.items checkout on page2').toBe(true)
+    await page2.goto(`/#sm_target`)
+    await loaded(page2)
+    const targetId2 = (await idOf(page2, '#sm_target'))!
+    const meta2 = page2.locator(`#super-container-${targetId2} > .item-meta`)
+    await expect(meta2, 'second window shows no mark before snooze').toHaveCount(0)
+
+    // Snooze #sm_target for 3h from page2 -> appears live in page1 (which stays targeted on #sm_target) without reload
+    await page2.bringToFront()
+    await page2.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await page2.keyboard.press('s')
+    const snoozeDlg2 = page2.locator('.snooze-modal')
+    await expect(snoozeDlg2, 's opens snooze dialog on targeted todo in page2').toBeVisible({ timeout: 10_000 })
+    await snoozeDlg2.locator('.button', { hasText: /^3h$/ }).click()
+    await expect(snoozeDlg2).toBeHidden({ timeout: 10_000 })
+
+    // Re-target #sm_target in page2 (select-next advanced page2 to the next main row after snoozing)
+    await userSet(page2, '#sm_target')
+    await expect(meta2, 'second window shows upper-right mark live without reload').toBeVisible({ timeout: 15_000 })
+    await expect(meta2, 'second window upper-right mark shows coarse time left').toHaveText('3h')
+
+    await page.bringToFront()
+    await expect(meta1, 'targeted snoozed todo upper-right mark is visible').toBeVisible({ timeout: 15_000 })
+    await expect(meta1, 'targeted snoozed todo upper-right mark shows coarse time left').toHaveText('3h')
+
+    // Computed snooze-orange colour on targeted mark AND on snoozed list row labels (while delegated stays blue)
+    const look = await page.evaluate(
+      ([tid, did]) => {
+        const sc = document.getElementById('super-container-' + tid)!
+        const time = sc.querySelector(':scope > .time') as HTMLElement | null
+        const meta = sc.querySelector(':scope > .item-meta') as HTMLElement
+        const cont = sc.querySelector(':scope > .container') as HTMLElement
+        const snzWidget = [...document.querySelectorAll('.column:not(.hidden) .todoer-widget')].find((el: any) => el._snoozed)
+        const delWidget = [...document.querySelectorAll('.column:not(.hidden) .todoer-widget')].find((el: any) => el._delegated)
+        const snzRowMark = snzWidget?.querySelector(`.list-item-container[data-id="${tid}"] mark.age`) as HTMLElement | null
+        const delRowMark = delWidget?.querySelector(`.list-item-container[data-id="${did}"] mark.age`) as HTMLElement | null
+        if (!time || !meta || !cont || !snzRowMark || !delRowMark) return null
+        const tr = time.getBoundingClientRect()
+        const mr = meta.getBoundingClientRect()
+        const cr = cont.getBoundingClientRect()
+        const ms = getComputedStyle(meta)
+        const ss = getComputedStyle(snzRowMark)
+        const ds = getComputedStyle(delRowMark)
+        return {
+          sameRow: Math.abs(mr.top - tr.top) <= 1 && Math.abs(mr.height - tr.height) <= 1,
+          flushRight: Math.abs(mr.right - cr.right) <= 1,
+          metaWakeClass: meta.classList.contains('wake'),
+          metaColor: ms.color,
+          rowText: snzRowMark.textContent?.trim() ?? '',
+          textMatchesRow: meta.textContent?.trim() === snzRowMark.textContent?.trim(),
+          tooltipMatchesRow: meta.getAttribute('title') === snzRowMark.getAttribute('title') && !!meta.getAttribute('title'),
+          rowOrange: [ss.color, ss.backgroundColor],
+          delBlue: [ds.color, ds.backgroundColor],
+        }
+      },
+      [targetId, delId] as const,
+    )
+    expect(look, 'targeted snoozed mark sits flush upper-right in dimmed snooze orange matching row text at first render, and snoozed list time label uses snooze orange while delegated stays blue').toEqual({
+      sameRow: true,
+      flushRight: true,
+      metaWakeClass: true,
+      metaColor: 'rgba(255, 170, 68, 0.6)',
+      rowText: '3h',
+      textMatchesRow: true,
+      tooltipMatchesRow: true,
+      rowOrange: ['rgb(255, 170, 68)', 'rgba(255, 170, 68, 0.15)'],
+      delBlue: ['rgb(102, 170, 255)', 'rgba(102, 170, 255, 0.15)'],
+    })
+
+    // Height unchanged between not snoozed and snoozed (0 px shift for item and item below)
+    const geoSnoozed = await measureTarget(page, targetId, belowId)
+    expect(geoSnoozed, 'item height and item below are unchanged when snoozed').toEqual(geoBefore)
+
+    // Clicking the mark does nothing and steals no click from the item below it
+    await meta1.click()
+    await expect(page.locator(`#super-container-${targetId}`), 'clicking mark does not open editor').not.toHaveClass(/editing/)
+    await page.locator(`#super-container-${targetId} > .container > .item`).click()
+    await expect(page.locator(`#super-container-${targetId}`), 'clicking item still opens editor').toHaveClass(/editing/, { timeout: 10_000 })
+    await expect(meta1, 'mark hides while editing').toHaveCount(0)
+    await page.keyboard.press('Escape')
+    await expect(meta1, 'mark returns when editor closes').toBeVisible({ timeout: 10_000 })
+
+    // Return (unsnooze via s from page2) removes the mark live in BOTH windows without reload;
+    // page1 stays targeted on #sm_target id:#sm_below throughout so height is compared in place
+    await page2.bringToFront()
+    await page2.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await page2.keyboard.press('s')
+    await expect(meta2, 'second window upper-right mark clears at return without reload').toHaveCount(0, { timeout: 15_000 })
+    await page.bringToFront()
+    await expect(meta1, 'upper-right mark clears at return without reload').toHaveCount(0, { timeout: 15_000 })
+    const geoReturned = await measureTarget(page, targetId, belowId)
+    expect(geoReturned, 'item height and item below stay unchanged after return').toEqual(geoBefore)
+
+    // Selecting a row in the snoozed list by clicking its mark.age targets it and shows someday mark; main-list question todo shows none
+    const somedayMark = page.locator(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${somedayId}"] > .list-item mark.age`)
+    await expect(somedayMark, 'someday snoozed row renders someday text at first render').toHaveText('someday')
+    await somedayMark.click()
+    const somedayMeta = page.locator(`#super-container-${somedayId} > .item-meta`)
+    await expect(somedayMeta, 'selecting snoozed row shows someday mark').toBeVisible({ timeout: 15_000 })
+    await expect(somedayMeta).toHaveText('someday')
+    // let _select_item's MindBox.select_in_target(_update_dom()) finish before switching target to #sm_plain
+    await page.evaluate(() => (window as any)._update_dom())
+    await userSet(page, '#sm_plain')
+    await expect(page.locator('.item-meta'), 'main-list [question] todo shows no upper-right mark').toHaveCount(0, { timeout: 10_000 })
+
+    await page2.close()
+    expect(errors, 'no console errors or pageerrors in snooze mark row').toEqual([])
+  } finally {
+    await context.close()
+  }
+})
+
+// TIME LABEL WITH UPPER-RIGHT LABEL (label_time, old Body layout):
+// Phase 1 (app-only, before installing todoer -> one writer for _set_item_meta): ordinary non-target
+// child under #lt_grp (id not in query), pinned item, keeping-pass timeOutOfOrder + layoutSignature
+// bit (steady 2h leader, follower 3h -> 1h -> 3h), and fixed/shared view.
+// Phase 2 (with todoer): real snooze add, eventual clock-jump refresh, and clear (delegated status,
+// band spacing and editing are covered at META_USER above).
+test('untimed item shows its time whenever it carries the upper-right label in the reserved band', async ({ browser }) => {
+  const db = firestore()
+  const stale = await db.collection('items').where('user', '==', SNOOZE_PAIR_USER.uid).get()
+  for (const doc of stale.docs) await doc.ref.delete()
+  await db.collection('users').doc(SNOOZE_PAIR_USER.uid).delete()
+
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: false })
+  const page = await context.newPage()
+  const errors: string[] = []
+  page.on('dialog', d => void (d.type() == 'beforeunload' ? d.accept() : d.dismiss()))
+  page.on('console', m => void (m.type() == 'error' && !/ERR_NAME_NOT_RESOLVED|#template\/example/.test(m.text()) && errors.push(m.text())))
+  page.on('pageerror', e => void errors.push(`pageerror: ${e.message}`))
+
+  try {
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+    await page.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
+    await signIn(page, SNOOZE_PAIR_USER)
+    await enterPhrase(page, /Choose a .*secret phrase/, PHRASE, 'Continue')
+    await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
+    await waitForApp(page)
+    const saved = () =>
+      expect.poll(() => page.evaluate(() => window.__items.every(i => i.savedId && !i.saving)), { timeout: 60_000 }).toBe(true)
+    const idOf = (lbl: string) => page.evaluate(l => window._item(l, true)?.id ?? null, lbl)
+    const scrollerMode = () => page.evaluate(() => [(window as any)._scroller_mode, document.documentElement.getAttribute('data-scroller')])
+    expect(await scrollerMode(), 'old Body layout is active').toEqual(['body', null])
+
+    // Phase 1: app-only (before todoer is installed -> single writer for window._set_item_meta)
+    for (const t of [
+      '#lt_pin #_pin\npinned item never gets a layout timeString',
+      '#lt_grp\nparent item heading the time group',
+      '#lt_grp/child\nordinary child under the group without its id in the query',
+    ]) {
+      await page.evaluate(s => void window._create(s), t)
+      await page.waitForTimeout(30)
+    }
+    await saved()
+    const [pinId, grpId, childId] = [(await idOf('#lt_pin'))!, (await idOf('#lt_grp'))!, (await idOf('#lt_grp/child'))!]
+
+    // 1) Ordinary non-target (#lt_grp/child, id NOT in query) and pinned item start without label or time
+    await focusMindbox(page)
+    await mindbox(page).fill('#lt_grp')
+    await expect
+      .poll(() => page.evaluate(id => !!((window as any).__items as any[]).find(i => i.id === id)?.target, grpId), { timeout: 15_000 })
+      .toBe(true)
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await expect(page.locator(`#super-container-${grpId} > .time`), 'group leader has layout time label').toBeVisible({ timeout: 15_000 })
+    // expand the matching child below #lt_grp without putting its id in the query
+    await page.locator('.toggle.show').first().click()
+    await expect(page.locator(`#super-container-${childId}`), 'ordinary child under group is visible').toBeVisible({ timeout: 15_000 })
+    const itemFacts = () =>
+      page.evaluate(([cId, pId]) => {
+        const byId = (id: string) => ((window as any).__items as any[]).find(i => i.id === id)
+        const c = byId(cId), p = byId(pId)
+        return {
+          child: c ? { target: !!c.target, pinned: !!c.pinned, timeString: c.timeString } : null,
+          pin: p ? { target: !!p.target, pinned: !!p.pinned, timeString: p.timeString, outOfOrder: !!p.timeOutOfOrder } : null,
+        }
+      }, [childId, pinId] as const)
+    expect(await itemFacts(), 'child is an ordinary non-target (!target && !pinned && !timeString) and pin is untimed').toEqual({
+      child: { target: false, pinned: false, timeString: '' },
+      pin: { target: false, pinned: true, timeString: '', outOfOrder: false },
+    })
+    await expect(page.locator('.item-meta'), 'no upper-right label before setting metadata').toHaveCount(0)
+    await expect(page.locator(`#super-container-${childId} > .time`), 'untimed item without label has no time').toHaveCount(0)
+    await expect(page.locator(`#super-container-${pinId} > .time`), 'pinned item without label has no time').toHaveCount(0)
+
+    // 2) Direct _set_item_meta (keyed on label, not target): ordinary non-target child and pin both show .time
+    await page.evaluate(
+      ([cId, pId]) => (window as any)._set_item_meta({ [cId]: { text: '3h', title: 'non-target', wake: true }, [pId]: { text: '2h', title: 'pinned', wake: true } }),
+      [childId, pinId] as const,
+    )
+    const childTime = page.locator(`#super-container-${childId} > .time`)
+    await expect(childTime, 'ordinary non-target child carrying label shows its time').toBeVisible({ timeout: 5_000 })
+    await expect(page.locator(`#super-container-${pinId} > .time`), 'pinned item carrying label shows its time').toBeVisible({ timeout: 5_000 })
+    expect(await itemFacts(), 'layout timeString stays empty on non-target child and pin, and pin stays in-order').toEqual({
+      child: { target: false, pinned: false, timeString: '' },
+      pin: { target: false, pinned: true, timeString: '', outOfOrder: false },
+    })
+
+    // 3) Order flag + layoutSignature bit: steady 2h leader, labeled follower with empty model timeString;
+    //    change ONLY follower age (3h -> 1h -> 3h) across keeping passes and check right after flush
+    const keepPassAndRead = (leaderHrs: number | null, followerHrs: number) =>
+      page.evaluate(async ([gId, cId, lH, fH]) => {
+        const now = Date.now()
+        const items = (window as any).__items as any[]
+        if (lH !== null) items.find(i => i.id === gId).time = now - (lH * 3_600_000 + 60_000)
+        items.find(i => i.id === cId).time = now - (fH * 3_600_000 + 60_000)
+        ;(window as any).__layout()
+        await (window as any)._update_dom()
+        const leaderEl = document.querySelector(`#super-container-${gId} > .time`) as HTMLElement | null
+        const followerEl = document.querySelector(`#super-container-${cId} > .time`) as HTMLElement | null
+        return {
+          leaderText: leaderEl?.textContent?.trim() ?? null,
+          followerText: followerEl?.textContent?.trim() ?? null,
+          outOfOrder: !!followerEl?.classList.contains('timeOutOfOrder'),
+          color: followerEl ? getComputedStyle(followerEl).color : null,
+          modelTimeString: items.find(i => i.id === cId)?.timeString ?? null,
+        }
+      }, [grpId, childId, leaderHrs, followerHrs] as const)
+
+    expect(await keepPassAndRead(2, 3), 'baseline keeping pass: 2h leader, 3h follower shows its own time in order').toEqual({
+      leaderText: '2h', followerText: '3h', outOfOrder: false, color: 'rgb(68, 68, 68)', modelTimeString: '',
+    })
+    expect(await keepPassAndRead(null, 1), 'follower aged to 1h flips only timeOutOfOrder and flushes 1h + out-of-order class immediately').toEqual({
+      leaderText: '2h', followerText: '1h', outOfOrder: true, color: 'rgb(170, 170, 170)', modelTimeString: '',
+    })
+    expect(await keepPassAndRead(null, 3), 'follower aged back to 3h flips only timeOutOfOrder back and flushes 3h + normal class immediately').toEqual({
+      leaderText: '2h', followerText: '3h', outOfOrder: false, color: 'rgb(68, 68, 68)', modelTimeString: '',
+    })
+
+    await page.evaluate(() => (window as any)._set_item_meta(null))
+    await expect(page.locator('.item-meta'), 'clearing metadata removes upper-right labels').toHaveCount(0, { timeout: 5_000 })
+    await expect(childTime, 'clearing metadata removes non-target time').toHaveCount(0, { timeout: 5_000 })
+    await expect(page.locator(`#super-container-${pinId} > .time`), 'clearing metadata removes pinned time').toHaveCount(0, { timeout: 5_000 })
+
+    // 4) Fixed (shared) page renders neither upper-right label nor added time
+    const sharedKey = 'lt_shared_fixed_key'
+    await db.collection('items').doc('e2e-lt-shared-doc').set({
+      user: SNOOZE_PAIR_USER.uid, time: Date.now(), text: '#lt_shared shared item on fixed page',
+      attr: { shared: { keys: [sharedKey], indices: { [sharedKey]: 0 } } },
+    })
+    const fixedPage = await context.newPage()
+    try {
+      await fixedPage.goto(`/?shared=${SNOOZE_PAIR_USER.uid}/${sharedKey}`)
+      await expect(fixedPage.locator('.column:not(.hidden) .super-container:not(.hidden)')).toHaveCount(1, { timeout: 30_000 })
+      const fixedId = await fixedPage.evaluate(() => (window as any).__items[0]?.id ?? null)
+      await fixedPage.evaluate(id => (window as any)._set_item_meta({ [id]: { text: '3h', title: 'snoozed', wake: true } }), fixedId!)
+      await expect(fixedPage.locator('.super-container > .item-meta'), 'fixed page renders no item-meta').toHaveCount(0)
+      await expect(fixedPage.locator('.super-container > .time'), 'fixed page renders no added time').toHaveCount(0)
+    } finally {
+      await fixedPage.close()
+    }
+
+    // Phase 2: install todoer -> real snooze add, eventual clock-jump refresh, and clear
+    expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+    await page.evaluate(() => void window._create('#lt_grp/snz\n#todo untimed snoozed target\nsecond line for steady box height'))
+    await saved()
+    await page.reload()
+    await loaded(page)
+    errors.length = 0
+    expect(await scrollerMode(), 'old Body layout stays active after reload with todoer').toEqual(['body', null])
+
+    const [grpId2, snzId, snzSid] = [(await idOf('#lt_grp'))!, (await idOf('#lt_grp/snz'))!, (await savedId(page, '#lt_grp/snz'))!]
+    const snzMeta = page.locator(`#super-container-${snzId} > .item-meta`)
+    const snzTime = page.locator(`#super-container-${snzId} > .time`)
+    await userSet(page, '#lt_grp/snz')
+    await expect(page.locator(`#super-container-${grpId2} > .time`), 'parent context heads the time group').toBeVisible({ timeout: 15_000 })
+    await expect(snzMeta, 'unsnoozed target has no upper-right label').toHaveCount(0)
+    await expect(snzTime, 'unsnoozed untimed target has no time').toHaveCount(0)
+
+    const tNow = Date.now()
+    await writeStore('e2e-lt-snz', `global_store_${snzSid}`, { _todoer: { snoozed: tNow + 3 * 3_600_000, snooze_count: 1, snooze_first: tNow - 60_000 } }, SNOOZE_PAIR_USER, SNOOZE_PAIR_SECRET)
+    await expect(snzMeta, 'untimed snoozed target shows upper-right label').toHaveText('3h', { timeout: 15_000 })
+    await expect(snzTime, 'untimed snoozed target shows its time label opposite the upper-right label').toBeVisible()
+
+    const snzCheck = await page.evaluate(([gId, sId]) => {
+      const grpTime = document.querySelector(`#super-container-${gId} > .time`) as HTMLElement
+      const sc = document.getElementById('super-container-' + sId)!
+      const timeEl = sc.querySelector(':scope > .time') as HTMLElement
+      const metaEl = sc.querySelector(':scope > .item-meta') as HTMLElement
+      const cont = sc.querySelector(':scope > .container') as HTMLElement
+      const model = ((window as any).__items as any[]).find(it => it.id === sId)
+      const expectedTitle = new Date(model.time).toLocaleString(navigator.language, { weekday: 'short', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' }).replace(/,/g, ' ')
+      const [tr, mr, cr] = [timeEl.getBoundingClientRect(), metaEl.getBoundingClientRect(), cont.getBoundingClientRect()]
+      return {
+        timeText: timeEl.textContent?.trim() ?? '',
+        matchesGroupFormatter: (timeEl.textContent?.trim() ?? '') === (grpTime.textContent?.trim() ?? ''),
+        tooltipMatches: timeEl.getAttribute('title') === expectedTitle,
+        modelTimeString: model.timeString,
+        bandHeight: Math.round(cr.top - mr.top),
+        sameRow: Math.abs(mr.top - tr.top) <= 1 && Math.abs(mr.height - tr.height) <= 1 && Math.round(tr.height) === 20,
+        leftBeforeRight: tr.right < mr.left,
+      }
+    }, [grpId2, snzId] as const)
+    expect(snzCheck, 'untimed snoozed target displays formatted time, tooltip, exact 24 px band, and empty model timeString').toEqual({
+      timeText: 'now', matchesGroupFormatter: true, tooltipMatches: true, modelTimeString: '', bandHeight: 24, sameRow: true, leftBeforeRight: true,
+    })
+
+    // Clock jump shows eventual refresh of the displayed time without writing layout item.timeString
+    try {
+      await page.evaluate(() => { const realNow = Date.now; (window as any).__ltRealNow = realNow; Date.now = () => realNow() + 75_000 })
+      await expect(snzTime, 'displayed time eventually refreshes after clock jump').toHaveText('1m', { timeout: 5_000 })
+      expect(await page.evaluate(id => ((window as any).__items as any[]).find(it => it.id === id).timeString, snzId), 'time refresh leaves layout item.timeString empty').toBe('')
+    } finally {
+      await page.evaluate(() => { if ((window as any).__ltRealNow) { Date.now = (window as any).__ltRealNow; delete (window as any).__ltRealNow } })
+    }
+
+    // Real snooze clear removes both .item-meta and added .time with no ghost timeString
+    await writeStore('e2e-lt-snz', `global_store_${snzSid}`, { _todoer: { snoozed: 0, unsnoozed: Date.now() } }, SNOOZE_PAIR_USER, SNOOZE_PAIR_SECRET)
+    await expect(snzMeta, 'unsnoozing removes upper-right label').toHaveCount(0, { timeout: 15_000 })
+    await expect(snzTime, 'unsnoozing removes the added time label with no ghost timeString').toHaveCount(0, { timeout: 5_000 })
+    expect(await page.evaluate(id => ((window as any).__items as any[]).find(it => it.id === id).timeString, snzId)).toBe('')
+
+    expect(errors, 'no console errors or pageerrors in label_time row').toEqual([])
   } finally {
     await context.close()
   }

@@ -389,4 +389,19 @@ test('item.meta reserves a 24 px header band without inventing a timeString, nev
   layoutItems(grp, { ...cfg, regroupTimeRows: false }) // grp[1] has no timeString, has meta band
   expect(grp[1].timeString).toBe('')
   expect(regroupMovesItem(grp, cfg, 1), 'adding a timeString onto an item that already has a meta band does not move its text').toBe(false)
+
+  // An untimed item carrying item.meta gets timeOutOfOrder when newer than its neighbor on a keeping pass
+  // without writing item.timeString, clears it when meta clears, and never marks pinned or fixed items
+  const ooo = [item(2, 100), item(5, 100, { meta: { text: '3h', title: '' } })]
+  layoutItems(ooo, { ...cfg, regroupTimeRows: false })
+  expect([ooo[1].timeString, ooo[1].timeOutOfOrder]).toEqual(['', true])
+  ooo[1].meta = null
+  layoutItems(ooo, { ...cfg, regroupTimeRows: false })
+  expect([ooo[1].timeString, ooo[1].timeOutOfOrder]).toEqual(['', false])
+  const pinnedMeta = [item(2, 100), item(5, 100, { pinned: true, meta: { text: '3h', title: '' } })]
+  layoutItems(pinnedMeta, { ...cfg, regroupTimeRows: false })
+  expect([pinnedMeta[1].timeString, pinnedMeta[1].timeOutOfOrder]).toEqual(['', false])
+  const fixedMeta = [item(2, 100), item(5, 100, { meta: { text: '3h', title: '' } })]
+  layoutItems(fixedMeta, { ...cfg, fixed: true, regroupTimeRows: false })
+  expect([fixedMeta[1].timeString, fixedMeta[1].timeOutOfOrder]).toEqual(['', false])
 })
