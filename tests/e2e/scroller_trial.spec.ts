@@ -2372,66 +2372,88 @@ test('WebKit: Page mode with #key_buttons and #todoer keeps native scroll anchor
     }
   }
 
-  const probeTodoer = async (p: Page, label: string) => {
-    await waitFrames(p, 4)
-    await waitMeasuredNodes(p, `${label} before todoer grow`)
-    const before = await p.evaluate(() => {
+  const STANDING_TODOS = 28
+  const todoRows = (p: Page) => p.locator('.todoer-widget').first().locator('.list > .list-item-container')
+
+  const snapTodoer = (p: Page) =>
+    p.evaluate(() => {
       const itemsEl = document.querySelector<HTMLElement>('.items')
       const refEl = window._item('#tr_ref', true)?.elem as HTMLElement | undefined
       const widget = document.querySelector<HTMLElement>(
         '.column:not(.hidden) .super-container:not(.hidden) .todoer-widget',
       )
-      if (!itemsEl || !refEl || !widget) return null
+      const pinBox = widget?.closest<HTMLElement>('.super-container') ?? null
+      if (!itemsEl || !refEl || !widget || !pinBox) return null
+      const refRect = refEl.getBoundingClientRect()
       return {
+        mode: window._scroller_mode,
         z: parseFloat(getComputedStyle(itemsEl).zoom) || 1,
-        refTop: refEl.getBoundingClientRect().top,
+        vh: window.innerHeight,
+        scrollRoom: document.documentElement.scrollHeight - window.innerHeight - window.scrollY,
+        refTop: refRect.top,
+        refBottom: refRect.bottom,
         refOff: refEl.offsetTop,
         winY: window.scrollY,
         bodyTop: document.body.scrollTop,
         widgetH: widget.getBoundingClientRect().height,
         widgetBottom: widget.getBoundingClientRect().bottom,
+        pinBottom: pinBox.getBoundingClientRect().bottom,
       }
     })
-    expect(before, `${label}: pre-todoer snapshot`).not.toBeNull()
-    expect(before!.widgetBottom, `${label}: todoer widget wholly above viewport`).toBeLessThan(-20)
 
-    await p.evaluate(() => void window._item('#tr_extra', true)?.write('#tr_extra\n#todo extra toggleable item', ''))
+  const diffTodoer = (
+    a: NonNullable<Awaited<ReturnType<typeof snapTodoer>>>,
+    b: NonNullable<Awaited<ReturnType<typeof snapTodoer>>>,
+  ) => ({
+    z: a.z,
+    dH: Math.round((b.widgetH - a.widgetH) * 10) / 10,
+    dOff: Math.round((b.refOff - a.refOff) * 10) / 10,
+    dRef: Math.round((b.refTop - a.refTop) * 10) / 10,
+    dY: Math.round((b.winY - a.winY) * 10) / 10,
+    bodyTop: b.bodyTop,
+  })
+
+  const setExtraSnoozed = (p: Page, snoozed: number) =>
+    p.evaluate(until => {
+      const extra = window._item('#tr_extra', true)
+      if (extra) extra.global_store = { _todoer: { snoozed: until } }
+    }, snoozed)
+
+  const probeTodoerPair = async (p: Page, label: string) => {
+    await waitFrames(p, 4)
+    await waitMeasuredNodes(p, `${label} before todoer grow`)
+    const before = await snapTodoer(p)
+    expect(before, `${label}: pre-todoer snapshot`).not.toBeNull()
+    expect(before!.mode, `${label}: active scroller is Page`).toBe('page')
+    expect(before!.bodyTop, `${label}: body.scrollTop stays 0 before pair`).toBe(0)
+    expect(before!.refTop, `${label}: #tr_ref visible inside viewport`).toBeGreaterThan(20)
+    expect(before!.refBottom, `${label}: #tr_ref wholly inside viewport`).toBeLessThan(before!.vh - 20)
+    expect(before!.scrollRoom, `${label}: scroll room below viewport`).toBeGreaterThan(200)
+    expect(before!.pinBottom, `${label}: whole #_pin well above viewport`).toBeLessThan(-200)
+    expect(before!.widgetBottom, `${label}: todoer widget well above viewport`).toBeLessThan(-200)
+
+    let restored = false
+    await setExtraSnoozed(p, 0)
     try {
-      await expect(p.locator('.todoer-widget').first().locator('.list > .list-item-container')).toHaveCount(5, {
-        timeout: 15_000,
-      })
+      await expect(todoRows(p)).toHaveCount(STANDING_TODOS + 1, { timeout: 15_000 })
       await waitFrames(p, 5)
       await waitMeasuredNodes(p, `${label} after todoer grow`)
-      const grown = await p.evaluate(() => {
-        const refEl = window._item('#tr_ref', true)?.elem as HTMLElement | undefined
-        const widget = document.querySelector<HTMLElement>(
-          '.column:not(.hidden) .super-container:not(.hidden) .todoer-widget',
-        )
-        if (!refEl || !widget) return null
-        return {
-          refTop: refEl.getBoundingClientRect().top,
-          refOff: refEl.offsetTop,
-          winY: window.scrollY,
-          bodyTop: document.body.scrollTop,
-          widgetH: widget.getBoundingClientRect().height,
-        }
-      })
-      expect(grown, `${label}: post-todoer snapshot`).not.toBeNull()
-      return {
-        z: before!.z,
-        dH: Math.round((grown!.widgetH - before!.widgetH) * 10) / 10,
-        dOff: Math.round((grown!.refOff - before!.refOff) * 10) / 10,
-        dRef: Math.round((grown!.refTop - before!.refTop) * 10) / 10,
-        dY: Math.round((grown!.winY - before!.winY) * 10) / 10,
-        bodyTop: grown!.bodyTop,
-      }
-    } finally {
-      await p.evaluate(() => void window._item('#tr_extra', true)?.write('#tr_extra\n#note extra toggleable item', ''))
-      await expect(p.locator('.todoer-widget').first().locator('.list > .list-item-container')).toHaveCount(4, {
-        timeout: 15_000,
-      })
-      await waitAllSaved(p)
+      const grown = await snapTodoer(p)
+      expect(grown, `${label}: post-add snapshot`).not.toBeNull()
+
+      await setExtraSnoozed(p, Date.now() + 3_600_000)
+      await expect(todoRows(p)).toHaveCount(STANDING_TODOS, { timeout: 15_000 })
+      restored = true
       await waitFrames(p, 5)
+      await waitMeasuredNodes(p, `${label} after todoer shrink`)
+      const shrunk = await snapTodoer(p)
+      expect(shrunk, `${label}: post-remove snapshot`).not.toBeNull()
+      return { add: diffTodoer(before!, grown!), remove: diffTodoer(grown!, shrunk!) }
+    } finally {
+      if (!restored) {
+        await setExtraSnoozed(p, Date.now() + 3_600_000)
+        await expect(todoRows(p)).toHaveCount(STANDING_TODOS, { timeout: 15_000 })
+      }
     }
   }
 
@@ -2464,11 +2486,12 @@ test('WebKit: Page mode with #key_buttons and #todoer keeps native scroll anchor
       ...filler.slice(0, 8),
       '#tr_ref\nReference line below todo list for WebKit anchoring regression check.\nSecond line.\nThird line.',
       ...filler.slice(8),
-      '#tr_d\n#todo fourth standing todo item',
-      '#tr_c\n#todo third standing todo item',
-      '#tr_b\n#todo second standing todo item',
-      '#tr_a\n#todo first standing todo item',
-      '#tr_extra\n#note extra toggleable item',
+      ...Array.from({ length: STANDING_TODOS }, (_, i) => {
+        const idx = STANDING_TODOS - i
+        const tag = String(idx).padStart(2, '0')
+        return `#tr_t${tag}\n#todo standing todo item ${idx}`
+      }),
+      '#tr_extra\n#todo extra toggleable item',
     ]
     await setupPage.evaluate(async texts => {
       for (const t of texts) {
@@ -2477,6 +2500,19 @@ test('WebKit: Page mode with #key_buttons and #todoer keeps native scroll anchor
       }
     }, notes)
     await waitAllSaved(setupPage)
+    await setExtraSnoozed(setupPage, Date.now() + 3_600_000)
+    await expect(todoRows(setupPage)).toHaveCount(STANDING_TODOS, { timeout: 15_000 })
+    await waitAllSaved(setupPage)
+    await expect
+      .poll(
+        () =>
+          setupPage.evaluate(() => {
+            const id = window._item('#tr_extra', true)?.saved_id
+            return id ? window.__hiddenSettled(`global_store_${id}`) : false
+          }),
+        { timeout: 15_000 },
+      )
+      .toBe(true)
   } finally {
     await setupCtx.close()
   }
@@ -2527,7 +2563,7 @@ test('WebKit: Page mode with #key_buttons and #todoer keeps native scroll anchor
         settling = false
 
         await expect.poll(() => phone.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
-        await expect(phone.locator('.todoer-widget').first().locator('.list > .list-item-container')).toHaveCount(4, {
+        await expect(todoRows(phone)).toHaveCount(STANDING_TODOS, {
           timeout: 30_000,
         })
         await expect(phone.locator('.key-buttons[data-key-buttons="bar"]')).toBeVisible({ timeout: 20_000 })
@@ -2650,36 +2686,59 @@ test('WebKit: Page mode with #key_buttons and #todoer keeps native scroll anchor
           .toBeLessThanOrEqual(3)
 
         const after = await probeSynthetic(phone, `${g.label} after`)
-        const todoer = await probeTodoer(phone, `${g.label} todoer`)
+        const todoer = await probeTodoerPair(phone, `${g.label} todoer`)
+        const afterPair = await probeSynthetic(phone, `${g.label} after todoer pair`)
         console.log(
-          `[scroller_trial webkit-kb] ${g.label}: before=${JSON.stringify(before)} after=${JSON.stringify(after)} todoer=${JSON.stringify(todoer)}`,
+          `[scroller_trial webkit-kb] ${g.label}: before=${JSON.stringify(before)} after=${JSON.stringify(after)} todoer=${JSON.stringify(todoer)} afterPair=${JSON.stringify(afterPair)}`,
         )
 
-        expect(after.dOff, `${g.label}: after synthetic grew layout`).toBeGreaterThan(20)
-        expect(
-          Math.abs(after.dRef),
-          `${g.label}: synthetic growth kept #tr_ref steady after header pull & Up/Down (dRef=${after.dRef}, dY=${after.dY})`,
-        ).toBeLessThanOrEqual(1.5)
-        expect(
-          Math.abs(after.dY - after.dOff * after.z),
-          `${g.label}: synthetic growth absorbed by scrollY (dY=${after.dY}, expected=${(after.dOff * after.z).toFixed(1)})`,
-        ).toBeLessThanOrEqual(2)
-        expect(after.bodyTop, `${g.label}: body.scrollTop stayed 0`).toBe(0)
+        for (const [tag, res] of [
+          ['after', after],
+          ['after todoer pair', afterPair],
+        ] as const) {
+          expect(res.dOff, `${g.label}: ${tag} synthetic grew layout`).toBeGreaterThan(20)
+          expect(
+            Math.abs(res.dRef),
+            `${g.label}: ${tag} synthetic growth kept #tr_ref steady (dRef=${res.dRef}, dY=${res.dY})`,
+          ).toBeLessThanOrEqual(1.5)
+          expect(
+            Math.abs(res.dY - res.dOff * res.z),
+            `${g.label}: ${tag} synthetic growth absorbed by scrollY (dY=${res.dY}, expected=${(res.dOff * res.z).toFixed(1)})`,
+          ).toBeLessThanOrEqual(2)
+          expect(res.bodyTop, `${g.label}: ${tag} body.scrollTop stayed 0`).toBe(0)
+        }
 
-        expect(todoer.dH, `${g.label}: real todoer widget grew`).toBeGreaterThan(15)
-        expect(
-          todoer.dOff,
-          `${g.label}: #tr_ref offsetTop moved with real todoer growth (dOff=${todoer.dOff})`,
-        ).toBeGreaterThan(15)
-        expect(
-          Math.abs(todoer.dRef),
-          `${g.label}: real todoer growth kept #tr_ref steady (dRef=${todoer.dRef}, dY=${todoer.dY})`,
-        ).toBeLessThanOrEqual(1.5)
-        expect(
-          Math.abs(todoer.dY - todoer.dOff * todoer.z),
-          `${g.label}: real todoer growth absorbed by scrollY (dY=${todoer.dY}, expected=${(todoer.dOff * todoer.z).toFixed(1)})`,
-        ).toBeLessThanOrEqual(2)
-        expect(todoer.bodyTop, `${g.label}: body.scrollTop stayed 0 on todoer grow`).toBe(0)
+        for (const [act, dir, res] of [
+          ['add', 1, todoer.add],
+          ['remove', -1, todoer.remove],
+        ] as const) {
+          expect(res.dH * dir, `${g.label}: real todoer ${act} changed widget height by one row (dH=${res.dH})`).toBeGreaterThan(12)
+          expect(res.dH * dir, `${g.label}: real todoer ${act} bounded to one row (dH=${res.dH})`).toBeLessThan(60)
+          expect(
+            res.dOff * dir,
+            `${g.label}: #tr_ref offsetTop moved with real todoer ${act} (dOff=${res.dOff})`,
+          ).toBeGreaterThan(15)
+          expect(
+            Math.abs(res.dRef),
+            `${g.label}: real todoer ${act} kept #tr_ref steady (dRef=${res.dRef}, dY=${res.dY})`,
+          ).toBeLessThanOrEqual(1.5)
+          expect(
+            Math.abs(res.dY - res.dOff * res.z),
+            `${g.label}: real todoer ${act} absorbed by scrollY (dY=${res.dY}, expected=${(res.dOff * res.z).toFixed(1)})`,
+          ).toBeLessThanOrEqual(2)
+          expect(res.bodyTop, `${g.label}: body.scrollTop stayed 0 on todoer ${act}`).toBe(0)
+        }
+        await waitAllSaved(phone)
+        await expect
+          .poll(
+            () =>
+              phone.evaluate(() => {
+                const id = window._item('#tr_extra', true)?.saved_id
+                return id ? window.__hiddenSettled(`global_store_${id}`) : false
+              }),
+            { timeout: 15_000 },
+          )
+          .toBe(true)
       } finally {
         await ctx.close()
       }
