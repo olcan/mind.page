@@ -92,7 +92,55 @@ export type ScrollerLoadEnv = {
   getViewport?: () => ScrollerViewport | null
   createAttemptId?: () => string
 }
-export type ScrollerOutcome = { state: ScrollerTrialState; pendingRaw: string | null }
+export type ScrollerBodyReason =
+  | 'pending'
+  | 'invalid'
+  | 'veto'
+  | 'stamp'
+  | 'account'
+  | 'chooser'
+  | 'short'
+  | 'changed'
+  | 'storage'
+  | 'apply'
+
+const SCROLLER_BODY_LINES: Readonly<Record<ScrollerBodyReason, string>> = Object.freeze({
+  pending: 'scroller body pending',
+  invalid: 'scroller body invalid',
+  veto: 'scroller body veto',
+  stamp: 'scroller body stamp',
+  account: 'scroller body account',
+  chooser: 'scroller body chooser',
+  short: 'scroller body short',
+  changed: 'scroller body changed',
+  storage: 'scroller body storage',
+  apply: 'scroller body apply',
+})
+
+export const SCROLLER_BODY_REASONS: readonly ScrollerBodyReason[] = Object.freeze([
+  'pending',
+  'invalid',
+  'veto',
+  'stamp',
+  'account',
+  'chooser',
+  'short',
+  'changed',
+  'storage',
+  'apply',
+])
+
+export function scrollerBodyDiagnosticLine(reason: ScrollerBodyReason | null | undefined): string | null {
+  return reason && Object.prototype.hasOwnProperty.call(SCROLLER_BODY_LINES, reason)
+    ? SCROLLER_BODY_LINES[reason]
+    : null
+}
+
+export type ScrollerOutcome = {
+  state: ScrollerTrialState
+  pendingRaw: string | null
+  reason?: ScrollerBodyReason | null
+}
 export type MarkReadyResult = 'ready' | 'superseded' | 'failed'
 
 // Markers present in the stage 1a updated versions of the four scroller-aware items
@@ -226,15 +274,27 @@ export function hasScrollerUrlVeto(hostname: string, search: string): boolean {
   const params = searchParams(search)
   return params.has('shared') || hostname.toLowerCase() === 'mindbox.io' || params.getAll('user').some(v => v === 'anonymous')
 }
-export function isCachedPublisherUser(getLocalStorage: () => StorageLike | null | undefined): boolean {
+function checkCachedPublisherUser(getLocalStorage: () => StorageLike | null | undefined): 'owner' | 'account' | 'storage' {
+  let raw: string | null
   try {
-    const raw = getLocalStorage()?.getItem(CACHED_USER_KEY) ?? null
-    if (raw === null) return false
+    const storage = getLocalStorage()
+    if (!storage) return 'storage'
+    raw = storage.getItem(CACHED_USER_KEY)
+  } catch {
+    return 'storage'
+  }
+  if (raw === null) return 'account'
+  try {
     const parsed: unknown = JSON.parse(raw)
     return !!parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed as Record<string, unknown>).uid === PUBLISHER_UID
+      ? 'owner'
+      : 'account'
   } catch {
-    return false
+    return 'account'
   }
+}
+export function isCachedPublisherUser(getLocalStorage: () => StorageLike | null | undefined): boolean {
+  return checkCachedPublisherUser(getLocalStorage) === 'owner'
 }
 export function shouldRestartBodyForConfirmedUser(pageScrollMode: boolean, confirmedUid: string | null | undefined): boolean {
   return pageScrollMode && confirmedUid !== PUBLISHER_UID
@@ -276,22 +336,25 @@ function defaultCreateAttemptId(): string {
   } catch {}
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 }
+type WritePendingResult = { raw: string | null; reason: 'changed' | 'storage' | null }
+
 function writeScrollerPrefPending(
   getLocalStorage: () => StorageLike | null | undefined,
   opts: { hideTopEdge: boolean; hideModalBackdrop: boolean },
   createAttemptId: () => string = defaultCreateAttemptId,
   expectedRaw?: string,
-): string | null {
+): WritePendingResult {
   const attempt = createAttemptId()
-  if (typeof attempt !== 'string' || !attempt) return null
+  if (typeof attempt !== 'string' || !attempt) return { raw: null, reason: 'storage' }
   const raw = JSON.stringify({ v: SCROLLER_PREF_VERSION, hideTopEdge: opts.hideTopEdge === true, hideModalBackdrop: opts.hideModalBackdrop === true, attempt })
   try {
     const storage = getLocalStorage()
-    if (!storage || (expectedRaw !== undefined && storage.getItem(SCROLLER_PREF_KEY) !== expectedRaw)) return null
+    if (!storage) return { raw: null, reason: 'storage' }
+    if (expectedRaw !== undefined && storage.getItem(SCROLLER_PREF_KEY) !== expectedRaw) return { raw: null, reason: 'changed' }
     storage.setItem(SCROLLER_PREF_KEY, raw)
-    return raw
+    return { raw, reason: null }
   } catch {
-    return null
+    return { raw: null, reason: 'storage' }
   }
 }
 export function removeScrollerPref(getLocalStorage: () => StorageLike | null | undefined): boolean {
@@ -392,7 +455,7 @@ export type ScrollerChooserOptions = {
   timeoutMs?: number
 }
 export function showBrowserScrollerChooser(opts: ScrollerChooserOptions): Promise<ScrollerOutcome> {
-  const bodyOut: ScrollerOutcome = { state: BODY_SCROLLER_STATE, pendingRaw: null }
+  const bodyOut: ScrollerOutcome = { state: BODY_SCROLLER_STATE, pendingRaw: null, reason: opts.hasSavedKey ? 'chooser' : null }
   if (typeof document === 'undefined' || typeof window === 'undefined' || !document.body || document.visibilityState !== 'visible') {
     return Promise.resolve(bodyOut)
   }
@@ -425,11 +488,11 @@ export function showBrowserScrollerChooser(opts: ScrollerChooserOptions): Promis
       const refusal = vp ? pageModeViewportRefusal(vp.innerHeight, vp.layoutWidth, vp.visualViewport) : null
       if (refusal) return showNotice(refusal, 'viewport')
       const switches = { hideTopEdge: edgeCheck?.checked === true, hideModalBackdrop: backdropCheck?.checked === true }
-      const pendingRaw = remember ? writeScrollerPrefPending(opts.getLocalStorage, switches, opts.createAttemptId) : null
-      if (remember && !pendingRaw) {
+      const write = remember ? writeScrollerPrefPending(opts.getLocalStorage, switches, opts.createAttemptId) : null
+      if (write && !write.raw) {
         return showNotice('Could not save Page preference here. An earlier choice may still be active.', 'storage')
       }
-      finish({ state: { mode: 'page', ...switches }, pendingRaw })
+      finish({ state: { mode: 'page', ...switches }, pendingRaw: write ? write.raw : null, reason: null })
     }
     const onPageClick = onPageChoice(false)
     const onRememberClick = onPageChoice(true)
@@ -438,7 +501,7 @@ export function showBrowserScrollerChooser(opts: ScrollerChooserOptions): Promis
       if (!removeScrollerPref(opts.getLocalStorage)) {
         return showNotice('Could not reset saved Page preference here. An earlier choice may still be active.', 'storage')
       }
-      finish(bodyOut)
+      finish({ state: BODY_SCROLLER_STATE, pendingRaw: null, reason: null })
     }
     const finish = (outcome: ScrollerOutcome) => {
       if (done) return
@@ -456,7 +519,11 @@ export function showBrowserScrollerChooser(opts: ScrollerChooserOptions): Promis
         overlay?.remove()
       } catch {}
       const clean = normalizeScrollerState(outcome.state)
-      resolve({ state: clean, pendingRaw: clean.mode === 'page' ? outcome.pendingRaw : null })
+      resolve({
+        state: clean,
+        pendingRaw: clean.mode === 'page' ? outcome.pendingRaw : null,
+        reason: clean.mode === 'page' ? null : (outcome.reason ?? null),
+      })
     }
 
     try {
@@ -572,12 +639,20 @@ export type ScrollerTrialDeps = {
   applyAttributes?: (state: ScrollerTrialState) => void
 }
 
+type LoadDecision = {
+  state: ScrollerTrialState
+  pendingRaw: string | null
+  reason: ScrollerBodyReason | null
+  hadSavedPref?: boolean
+}
+
 let trialState: ScrollerTrialState = BODY_SCROLLER_STATE
 let trialPendingRaw: string | null = null
+let trialBodyReason: ScrollerBodyReason | null = null
 let trialPromise: Promise<ScrollerTrialState> | null = null
 
-async function runScrollerLoad(deps: ScrollerTrialDeps): Promise<ScrollerOutcome> {
-  const bodyOut: ScrollerOutcome = { state: BODY_SCROLLER_STATE, pendingRaw: null }
+async function runScrollerLoad(deps: ScrollerTrialDeps): Promise<LoadDecision> {
+  const body = (reason: ScrollerBodyReason | null = null): LoadDecision => ({ state: BODY_SCROLLER_STATE, pendingRaw: null, reason })
   const env: ScrollerLoadEnv = deps.env ?? {
     getSessionStorage: () => window.sessionStorage,
     getLocalStorage: () => window.localStorage,
@@ -595,58 +670,92 @@ async function runScrollerLoad(deps: ScrollerTrialDeps): Promise<ScrollerOutcome
   let rawInvite: string | null
   try {
     session = env.getSessionStorage()
-    if (!session) return bodyOut
+    if (!session) return body()
     rawInvite = session.getItem(SCROLLER_INVITE_KEY)
     if (rawInvite !== null) session.removeItem(SCROLLER_INVITE_KEY)
   } catch {
-    return bodyOut
+    return body()
   }
   const invite = rawInvite !== null ? parseScrollerInvite(rawInvite, { now: env.now, pathname: env.pathname }) : null
   let rawPref: string | null = null
   try { rawPref = env.getLocalStorage()?.getItem(SCROLLER_PREF_KEY) ?? null } catch { rawPref = null }
-  const savedPref = rawPref !== null ? parseScrollerPref(rawPref) : null
+  const hasSavedKey = rawPref !== null
+  const savedPref = hasSavedKey ? parseScrollerPref(rawPref!) : null
   const inviteEligible = invite !== null && env.visibilityState === 'visible' && env.navigationType === 'reload'
   const savedReady = savedPref !== null && savedPref.attempt === null
-  if (!inviteEligible && !savedReady) return bodyOut
-  if (!env.isTopLevel || hasScrollerUrlVeto(env.hostname, env.search) || hasScrollerBodyOverride(env.search)) return bodyOut
-  for (const key of [SIGNIN_PENDING_KEY, RESTORED_RELOAD_KEY, PROBE_RELOAD_KEY]) {
-    try { if (session.getItem(key) != null) return bodyOut } catch { return bodyOut }
+  if (!inviteEligible && !savedReady) return body(savedPref !== null ? 'pending' : hasSavedKey ? 'invalid' : null)
+  if (!env.isTopLevel || hasScrollerUrlVeto(env.hostname, env.search) || hasScrollerBodyOverride(env.search)) {
+    return body(hasSavedKey ? 'veto' : null)
   }
-  if (!isCachedPublisherUser(env.getLocalStorage)) return bodyOut
+  for (const key of [SIGNIN_PENDING_KEY, RESTORED_RELOAD_KEY, PROBE_RELOAD_KEY]) {
+    try {
+      if (session.getItem(key) != null) return body(hasSavedKey ? 'stamp' : null)
+    } catch {
+      return body(hasSavedKey ? 'storage' : null)
+    }
+  }
+  const accountCheck = checkCachedPublisherUser(env.getLocalStorage)
+  if (accountCheck !== 'owner') return body(hasSavedKey ? accountCheck : null)
   const getViewport = env.getViewport ?? readBrowserViewport
   const createAttemptId = env.createAttemptId ?? defaultCreateAttemptId
   if (inviteEligible) {
-    return (deps.showChooser ?? showBrowserScrollerChooser)({ savedPref, hasSavedKey: rawPref !== null, getLocalStorage: env.getLocalStorage, getViewport, createAttemptId })
+    let outcome: ScrollerOutcome
+    try {
+      outcome = await (deps.showChooser ?? showBrowserScrollerChooser)({
+        savedPref,
+        hasSavedKey,
+        getLocalStorage: env.getLocalStorage,
+        getViewport,
+        createAttemptId,
+      })
+    } catch {
+      return body(hasSavedKey ? 'chooser' : null)
+    }
+    const clean = normalizeScrollerState(outcome.state)
+    if (clean.mode === 'page') {
+      return { state: clean, pendingRaw: outcome.pendingRaw, reason: null, hadSavedPref: hasSavedKey || outcome.pendingRaw !== null }
+    }
+    return body(outcome.reason !== undefined ? (hasSavedKey ? outcome.reason : null) : hasSavedKey ? 'chooser' : null)
   }
   const vp = getViewport()
-  if (vp && pageModeViewportRefusal(vp.innerHeight, vp.layoutWidth, vp.visualViewport)) return bodyOut
-  const pendingRaw = writeScrollerPrefPending(env.getLocalStorage, savedPref!, createAttemptId, rawPref!)
-  if (!pendingRaw) return bodyOut
-  return { state: normalizeScrollerState({ mode: 'page', hideTopEdge: savedPref!.hideTopEdge, hideModalBackdrop: savedPref!.hideModalBackdrop }), pendingRaw }
+  if (vp && pageModeViewportRefusal(vp.innerHeight, vp.layoutWidth, vp.visualViewport)) return body('short')
+  const write = writeScrollerPrefPending(env.getLocalStorage, savedPref!, createAttemptId, rawPref!)
+  if (!write.raw) return body(write.reason)
+  return {
+    state: normalizeScrollerState({ mode: 'page', hideTopEdge: savedPref!.hideTopEdge, hideModalBackdrop: savedPref!.hideModalBackdrop }),
+    pendingRaw: write.raw,
+    reason: null,
+    hadSavedPref: true,
+  }
 }
 
 export function resolveScrollerTrialOnce(deps: ScrollerTrialDeps = {}): Promise<ScrollerTrialState> {
   if (trialPromise) return trialPromise
   const apply = deps.applyAttributes ?? (state => applyScrollerAttributes(document.documentElement, state))
-  const commit = (outcome: ScrollerOutcome): ScrollerTrialState => {
+  const commit = (outcome: LoadDecision): ScrollerTrialState => {
     const clean = normalizeScrollerState(outcome.state)
     try {
       apply(clean)
       trialState = clean
       trialPendingRaw = clean.mode === 'page' ? outcome.pendingRaw : null
+      trialBodyReason = clean.mode === 'page' ? null : outcome.reason
     } catch {
       trialState = BODY_SCROLLER_STATE
       trialPendingRaw = null
+      trialBodyReason = clean.mode === 'page'
+        ? (outcome.hadSavedPref || outcome.pendingRaw !== null ? 'apply' : null)
+        : outcome.reason
       try { apply(BODY_SCROLLER_STATE) } catch {}
     }
     return trialState
   }
-  trialPromise = runScrollerLoad(deps).then(commit, () => commit({ state: BODY_SCROLLER_STATE, pendingRaw: null }))
+  trialPromise = runScrollerLoad(deps).then(commit, () => commit({ state: BODY_SCROLLER_STATE, pendingRaw: null, reason: null }))
   return trialPromise
 }
 
 export function getScrollerTrialState(): ScrollerTrialState { return trialState }
 export function getScrollerPendingRaw(): string | null { return trialPendingRaw }
+export function getScrollerBodyReason(): ScrollerBodyReason | null { return trialBodyReason }
 
 // Bounds the measured top band (`100vh - 100lvh`): only values in [4, 60] px count; anything else is 0.
 export function clampTopBand(diff: number): number {
@@ -680,5 +789,6 @@ export function measureTopBandDiff(
 export function _resetScrollerTrialForTests(): void {
   trialState = BODY_SCROLLER_STATE
   trialPendingRaw = null
+  trialBodyReason = null
   trialPromise = null
 }

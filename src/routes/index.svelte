@@ -9,6 +9,7 @@
   const scrollerTrial = isClient ? getScrollerTrialState() : BODY_SCROLLER_STATE
   const pageScrollMode = isClient && scrollerTrial.mode === 'page'
   let scrollerPendingRaw = isClient && pageScrollMode ? getScrollerPendingRaw() : null
+  let scrollerBodyReason = isClient && !pageScrollMode ? getScrollerBodyReason() : null
   let staleScrollerLabels: string[] | null = null
   const scroller: HTMLElement | null = isClient
     ? pageScrollMode
@@ -158,17 +159,22 @@
     return 'id:' + id
   }
   // Dedicated diagnostic destination: writes directly to saved native warn (single plain-text arg)
-  // and consoleRecord, bypassing consoleLog so item write_log()/get_log() never copy another item's
-  // name into item text/history. Queues via replay_log during startup to keep order and uid ownership.
-  function warnBusy(line: string) {
-    const nativeWarn = typeof console['_warn'] == 'function' ? console['_warn'] : console.warn
-    nativeWarn.call(console, line)
-    if (replay_log) replay_log.push({ busy: true, time: Date.now(), line, uid: user?.uid ?? null })
-    else consoleRecord.push(Date.now(), 'warn', null, line, user?.uid)
+  // and consoleRecord, bypassing consoleLog so item write_log()/get_log() never copy diagnostic
+  // lines or item names into item text/history. Queues via replay_log during startup to keep order
+  // and uid ownership.
+  function warnDiagnostic(line: string) {
+    try {
+      const nativeWarn = typeof console['_warn'] == 'function' ? console['_warn'] : console.warn
+      nativeWarn.call(console, line)
+    } catch {}
+    try {
+      if (replay_log) replay_log.push({ diagnostic: true, time: Date.now(), line, uid: user?.uid ?? null })
+      else consoleRecord.push(Date.now(), 'warn', null, line, user?.uid)
+    } catch {}
   }
   const busyRecord = createBusyRecord({
     now: () => (typeof performance != 'undefined' ? performance.now() : Date.now()),
-    warn: warnBusy,
+    warn: warnDiagnostic,
     isHidden: () => typeof document != 'undefined' && document.visibilityState != 'visible',
   })
   function withBusy<T>(label: string, fn: () => T): T {
@@ -11532,10 +11538,10 @@
     type WakeHistoryEntry, type WakeUnsent,
   } from '../page_lifecycle'
   import {
-    BODY_SCROLLER_STATE, PUBLISHER_UID, SIGNIN_PENDING_KEY, clampTopBand, createBodyRestarter, getScrollerPendingRaw,
-    getScrollerTrialState, hasScrollerBodyOverride, hasScrollerPref, hasScrollerUrlVeto, markScrollerPrefReady,
-    measureTopBandDiff, normalizeScopePath, removeScrollerInviteIfMatch, removeScrollerPref,
-    shouldRestartBodyForConfirmedUser, staleScrollerItems, writeScrollerInvite,
+    BODY_SCROLLER_STATE, PUBLISHER_UID, SIGNIN_PENDING_KEY, clampTopBand, createBodyRestarter, getScrollerBodyReason,
+    getScrollerPendingRaw, getScrollerTrialState, hasScrollerBodyOverride, hasScrollerPref, hasScrollerUrlVeto,
+    markScrollerPrefReady, measureTopBandDiff, normalizeScopePath, removeScrollerInviteIfMatch, removeScrollerPref,
+    scrollerBodyDiagnosticLine, shouldRestartBodyForConfirmedUser, staleScrollerItems, writeScrollerInvite,
   } from '../scroller_trial'
   import { insertZWSP, rawOffset, removeZWSP, zwspOffset } from '../zwsp'
   import { decideRemoteEditorUpdate } from '../editor_merge'
@@ -13215,6 +13221,11 @@
               // name stays even though the value no longer means anything
               setSessionMarker()
             }
+            if (scrollerBodyReason) {
+              const line = !admin && !anonymous && !fixed && user?.uid === PUBLISHER_UID ? scrollerBodyDiagnosticLine(scrollerBodyReason) : null
+              scrollerBodyReason = null
+              if (line) warnDiagnostic(line)
+            }
 
             // READER-PHASE ACQUISITION TRIGGER (review 85 §2.1): the one-time per-device upgrade
             // must not wait for a v1 ciphertext that stage 2 never writes — start the session
@@ -14332,7 +14343,7 @@
           const queued = replay_log
           replay_log = null
           queued?.forEach(entry => {
-            if (entry.busy) {
+            if (entry.diagnostic) {
               consoleRecord.push(entry.time, 'warn', null, entry.line, entry.uid)
               return
             }

@@ -389,7 +389,7 @@ ${postInitConsoleSlice}
   return {
     busyRecord,
     busyItemLabel,
-    warnBusy,
+    warnDiagnostic,
     withBusy,
     evalStack,
     consoleLog,
@@ -607,6 +607,19 @@ test('fault 1 regression: busy line reaches native warn and consoleRecord once, 
     'early-pre-user',
     'early-cached-A',
   ])
+
+  // Generic diagnostic line via warnDiagnostic reaches native warn + consoleRecord (item: null), never consoleLog
+  const hDiag = createRouteHarness()
+  hDiag.user = { uid: 'uid-owner' }
+  hDiag.route.installStartupConsole()
+  hDiag.route.warnDiagnostic('scroller body pending')
+  expect(hDiag.nativeWarns).toEqual([['scroller body pending']])
+  hDiag.route.finishConsoleMount()
+  expect(hDiag.nativeWarns.length, 'replay never double-emits diagnostic line').toBe(1)
+  expect(hDiag.consoleRecord.lines.map(l => ({ level: l.level, item: l.item, text: l.text }))).toEqual([
+    { level: 'warn', item: null, text: 'scroller body pending' },
+  ])
+  expect(hDiag.route.consoleLog).toEqual([])
 
   // Confirming a different account empties the cached-user startup lines (including the busy line)
   const keyB: ConsoleKey = { uid: 'uid-confirmed-B', v1: true, gen: 1, slot: {} }
