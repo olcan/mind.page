@@ -14,12 +14,15 @@ import {
   getDoc,
   getDocs,
   getDocsFromServer,
+  limit,
+  orderBy,
   query,
   setDoc,
   updateDoc,
   deleteDoc,
   where,
 } from 'firebase/firestore'
+import { deleteObject, getBytes, getMetadata, listAll, ref, uploadBytes } from 'firebase/storage'
 
 // firestore.rules tests against the emulator (no browser); they use their own project so that the
 // documents they create are invisible to the app, which uses the seeded project (see seed.mjs)
@@ -324,4 +327,548 @@ test('kdf metadata: exact shape enforced, immutable once set, and merge refreshe
   await assertSucceeds(setDoc(doc(alice, 'users/alice'), { email: 'new@x', lastUpdateAt: 2 }, { merge: true }))
   const after = await getDoc(doc(alice, 'users/alice'))
   expect(after.data()?.kdf).toEqual({ v: 1, salt: SALT })
+})
+
+// ---- H0: history and instances are readable ONLY by their authenticated matching owner --------
+// Both public read branches (`user == "anonymous"` and non-null `attr.shared`) stay scoped to
+// `items`. Every denial check below uses a single-doc get or a query shape the old rule allowed
+// (never an unrestricted collection list, which already failed under the old rule).
+
+async function expectDenied(request: Promise<unknown>, message: string) {
+  const outcome = await request.then(
+    () => 'allowed',
+    (e: { code?: string }) => e?.code ?? 'denied'
+  )
+  expect(outcome, message).toBe('permission-denied')
+}
+
+async function expectAllowed<T>(request: Promise<T>, message: string): Promise<T> {
+  const result = await request.then(
+    value => ({ ok: true as const, value }),
+    (e: { code?: string; message?: string }) => ({ ok: false as const, error: e?.code ?? e?.message ?? String(e) })
+  )
+  expect(result.ok, `${message}${result.ok ? '' : ` (${result.error})`}`).toBe(true)
+  if (!result.ok) throw new Error(message)
+  return result.value
+}
+
+test('H0 history: owner reads both orders and absent-attr rows; signed-out, foreign, blocked and publisher are denied on legacy shared and demo rows', async () => {
+  await env.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore()
+    await setDoc(doc(db, 'history/h0-shared'), {
+      user: 'alice',
+      item: 'rules-alice',
+      text: 'legacy shared history copy',
+      time: 100,
+      saved_at: 200,
+      attr: { shared: { keys: ['k'], indices: { k: 0 } } },
+    })
+    await setDoc(doc(db, 'history/h0-priv'), {
+      user: 'alice',
+      item: 'rules-alice',
+      cipher: 'v1:enc-copy',
+      text: null,
+      attr: null,
+      time: 90,
+      saved_at: 190,
+    })
+    await setDoc(doc(db, 'history/h0-noattr'), {
+      user: 'alice',
+      item: 'rules-alice',
+      text: 'legacy copy without attr field',
+      time: 80,
+    })
+    await setDoc(doc(db, 'history/h0-anon'), {
+      user: 'anonymous',
+      item: 'rules-anon',
+      text: 'demo history copy',
+      time: 100,
+      saved_at: 200,
+      attr: null,
+    })
+    await setDoc(doc(db, 'history/h0-blocked'), {
+      user: 'mallory',
+      item: 'rules-blocked',
+      text: 'blocked owner history copy',
+      time: 100,
+      saved_at: 200,
+      attr: { shared: { keys: ['km'] } },
+    })
+  })
+
+  const anon = env.unauthenticatedContext().firestore()
+  const bob = env.authenticatedContext('bob').firestore()
+  const mallory = env.authenticatedContext('mallory').firestore()
+  const alice = env.authenticatedContext('alice').firestore()
+  const admin = env.authenticatedContext(ADMIN).firestore()
+
+  // Signed-out, foreign, blocked, and publisher clients are denied single reads and shared/demo queries
+  for (const [who, db] of [
+    ['signed-out', anon],
+    ['foreign', bob],
+    ['blocked', mallory],
+    ['publisher', admin],
+  ] as const) {
+    await expectDenied(getDoc(doc(db, 'history/h0-shared')), `${who} get on legacy shared history row is denied`)
+    await expectDenied(getDoc(doc(db, 'history/h0-priv')), `${who} get on private history row is denied`)
+    await expectDenied(getDoc(doc(db, 'history/h0-noattr')), `${who} get on absent-attr history row is denied`)
+    await expectDenied(getDoc(doc(db, 'history/h0-anon')), `${who} get on anonymous demo history row is denied`)
+    await expectDenied(
+      getDocs(query(collection(db, 'history'), where('attr.shared', '!=', null))),
+      `${who} query on shared history (attr.shared != null) is denied`
+    )
+    await expectDenied(
+      getDocs(
+        query(collection(db, 'history'), where('user', '==', 'alice'), where('attr.shared.keys', 'array-contains', 'k'))
+      ),
+      `${who} query on shared history by owner and key is denied`
+    )
+    await expectDenied(
+      getDocs(query(collection(db, 'history'), where('user', '==', 'anonymous'))),
+      `${who} query on anonymous demo history is denied`
+    )
+    await expectDenied(
+      getDocs(query(collection(db, 'history'), where('user', '==', 'alice'), where('item', '==', 'rules-alice'))),
+      `${who} query on alice history is denied`
+    )
+  }
+
+  // Blocked owner cannot read their own history rows either
+  await expectDenied(getDoc(doc(mallory, 'history/h0-blocked')), 'blocked owner get on own history row is denied')
+  await expectDenied(
+    getDocs(query(collection(mallory, 'history'), where('user', '==', 'mallory'), where('item', '==', 'rules-blocked'))),
+    'blocked owner query on own history is denied'
+  )
+
+  // Owner reads single rows (shared, encrypted, absent attr) and BOTH last-change query orders
+  await expectAllowed(getDoc(doc(alice, 'history/h0-shared')), 'owner get on own legacy shared history row succeeds')
+  await expectAllowed(getDoc(doc(alice, 'history/h0-priv')), 'owner get on own encrypted history row succeeds')
+  await expectAllowed(getDoc(doc(alice, 'history/h0-noattr')), 'owner get on own absent-attr history row succeeds')
+  const stamped = await expectAllowed(
+    getDocs(
+      query(
+        collection(alice, 'history'),
+        where('user', '==', 'alice'),
+        where('item', '==', 'rules-alice'),
+        orderBy('saved_at', 'desc'),
+        limit(2)
+      )
+    ),
+    'owner history query ordered by saved_at desc succeeds'
+  )
+  expect(
+    stamped.docs.map(d => d.id),
+    'owner saved_at desc history query returns stamped rows in order'
+  ).toEqual(['h0-shared', 'h0-priv'])
+  const legacy = await expectAllowed(
+    getDocs(
+      query(
+        collection(alice, 'history'),
+        where('user', '==', 'alice'),
+        where('item', '==', 'rules-alice'),
+        orderBy('time', 'desc'),
+        limit(6)
+      )
+    ),
+    'owner history query ordered by time desc succeeds'
+  )
+  expect(
+    legacy.docs.map(d => d.id),
+    'owner time desc history query returns all three rows including absent-attr row'
+  ).toEqual(['h0-shared', 'h0-priv', 'h0-noattr'])
+
+  // Demo writes on history remain allowed for publisher only
+  await expectAllowed(
+    setDoc(doc(admin, 'history/h0-anon-write'), { user: 'anonymous', item: 'rules-anon', text: 'w', time: 101 }),
+    'publisher create on anonymous demo history row succeeds'
+  )
+  await expectDenied(
+    setDoc(doc(bob, 'history/h0-anon-bob'), { user: 'anonymous', item: 'rules-anon', text: 'w', time: 101 }),
+    'foreign create on anonymous demo history row is denied'
+  )
+})
+
+test('H0 instances: owner listener, wake read, gc query and heartbeat succeed; signed-out, foreign, blocked and publisher are denied on shared-marked and demo rows', async () => {
+  await env.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore()
+    await setDoc(doc(db, 'instances/alice-1000'), {
+      user: 'alice',
+      init_time: 1000,
+      update_time: 2000,
+      focus_time: 2000,
+    })
+    await setDoc(doc(db, 'instances/h0-i-shared'), {
+      user: 'alice',
+      init_time: 1001,
+      update_time: 2001,
+      focus_time: 2001,
+      attr: { shared: { keys: ['k'] } },
+    })
+    await setDoc(doc(db, 'instances/h0-i-anon'), {
+      user: 'anonymous',
+      init_time: 1002,
+      update_time: 2002,
+    })
+    await setDoc(doc(db, 'instances/mallory-1000'), {
+      user: 'mallory',
+      init_time: 1000,
+      update_time: 2000,
+      attr: { shared: { keys: ['km'] } },
+    })
+  })
+
+  const anon = env.unauthenticatedContext().firestore()
+  const bob = env.authenticatedContext('bob').firestore()
+  const mallory = env.authenticatedContext('mallory').firestore()
+  const alice = env.authenticatedContext('alice').firestore()
+  const admin = env.authenticatedContext(ADMIN).firestore()
+
+  for (const [who, db] of [
+    ['signed-out', anon],
+    ['foreign', bob],
+    ['blocked', mallory],
+    ['publisher', admin],
+  ] as const) {
+    await expectDenied(getDoc(doc(db, 'instances/alice-1000')), `${who} get on owner instance row is denied`)
+    await expectDenied(getDoc(doc(db, 'instances/h0-i-shared')), `${who} get on shared-marked instance row is denied`)
+    await expectDenied(getDoc(doc(db, 'instances/h0-i-anon')), `${who} get on anonymous demo instance row is denied`)
+    await expectDenied(
+      getDocs(query(collection(db, 'instances'), where('attr.shared', '!=', null))),
+      `${who} query on shared-marked instances (attr.shared != null) is denied`
+    )
+    await expectDenied(
+      getDocs(
+        query(collection(db, 'instances'), where('user', '==', 'alice'), where('attr.shared.keys', 'array-contains', 'k'))
+      ),
+      `${who} query on shared-marked instances by owner and key is denied`
+    )
+    await expectDenied(
+      getDocs(query(collection(db, 'instances'), where('user', '==', 'anonymous'))),
+      `${who} query on anonymous demo instances is denied`
+    )
+    await expectDenied(
+      getDocs(
+        query(
+          collection(db, 'instances'),
+          where('user', '==', 'alice'),
+          where('update_time', '>', 0),
+          orderBy('update_time', 'desc')
+        )
+      ),
+      `${who} query on alice instances listener shape is denied`
+    )
+  }
+
+  // Blocked owner denied on own instance read & listener query
+  await expectDenied(getDoc(doc(mallory, 'instances/mallory-1000')), 'blocked owner get on own instance row is denied')
+  await expectDenied(
+    getDocs(
+      query(
+        collection(mallory, 'instances'),
+        where('user', '==', 'mallory'),
+        where('update_time', '>', 0),
+        orderBy('update_time', 'desc')
+      )
+    ),
+    'blocked owner instances listener query is denied'
+  )
+
+  // Owner wake read, listener query, /_gc duplicate query, and heartbeat write all succeed
+  await expectAllowed(getDoc(doc(alice, 'instances/alice-1000')), 'owner wake get on own absent-attr instance succeeds')
+  const live = await expectAllowed(
+    getDocs(
+      query(
+        collection(alice, 'instances'),
+        where('user', '==', 'alice'),
+        where('update_time', '>', 1500),
+        orderBy('update_time', 'desc')
+      )
+    ),
+    'owner instances listener query succeeds'
+  )
+  expect(
+    live.docs.map(d => d.id),
+    'owner instances listener returns own live instances in descending update_time order'
+  ).toEqual(['h0-i-shared', 'alice-1000'])
+  await expectAllowed(
+    getDocs(
+      query(
+        collection(alice, 'instances'),
+        where('user', '==', 'alice'),
+        where('update_time', '>=', 2000),
+        orderBy('update_time', 'desc')
+      )
+    ),
+    'owner /_gc duplicate-cleanup instances query succeeds'
+  )
+  await expectAllowed(
+    setDoc(doc(alice, 'instances/alice-1000'), {
+      user: 'alice',
+      init_time: 1000,
+      update_time: 2500,
+      focus_time: 2500,
+    }),
+    'owner instance heartbeat setDoc succeeds'
+  )
+  await expectDenied(
+    setDoc(doc(bob, 'instances/alice-1000'), {
+      user: 'alice',
+      init_time: 1000,
+      update_time: 2600,
+      focus_time: 2600,
+    }),
+    'foreign instance heartbeat overwrite is denied'
+  )
+})
+
+test('H0 items preserved: shared-page query, anonymous demo query and absent-attr owner read stay intact', async () => {
+  await env.withSecurityRulesDisabled(async ctx => {
+    await setDoc(doc(ctx.firestore(), 'items/h0-alice-noattr'), { user: 'alice', text: 'no attr item', time: 1 })
+  })
+
+  const anon = env.unauthenticatedContext().firestore()
+  const bob = env.authenticatedContext('bob').firestore()
+  const mallory = env.authenticatedContext('mallory').firestore()
+  const alice = env.authenticatedContext('alice').firestore()
+
+  // Shared-page query stays allowed for signed-out, foreign, and owner; denied for blocked
+  for (const [who, db] of [
+    ['signed-out', anon],
+    ['foreign', bob],
+    ['owner', alice],
+  ] as const) {
+    const shared = await expectAllowed(
+      getDocs(
+        query(collection(db, 'items'), where('user', '==', 'alice'), where('attr.shared.keys', 'array-contains', 'k'))
+      ),
+      `${who} shared-page items query succeeds`
+    )
+    expect(shared.docs.map(d => d.id), `${who} shared-page query returns shared item`).toEqual(['rules-shared'])
+    const demo = await expectAllowed(
+      getDocs(query(collection(db, 'items'), where('user', '==', 'anonymous'), orderBy('time', 'desc'))),
+      `${who} anonymous demo items query succeeds`
+    )
+    expect(demo.docs.some(d => d.id === 'rules-anon'), `${who} demo items query includes seeded demo item`).toBe(true)
+  }
+  await expectDenied(
+    getDocs(
+      query(collection(mallory, 'items'), where('user', '==', 'alice'), where('attr.shared.keys', 'array-contains', 'k'))
+    ),
+    'blocked user shared-page items query is denied'
+  )
+  await expectDenied(
+    getDocs(query(collection(mallory, 'items'), where('user', '==', 'anonymous'), orderBy('time', 'desc'))),
+    'blocked user anonymous demo items query is denied'
+  )
+
+  // Absent-attr item stays owner-only
+  await expectAllowed(getDoc(doc(alice, 'items/h0-alice-noattr')), 'owner get on absent-attr item succeeds')
+  await expectDenied(getDoc(doc(anon, 'items/h0-alice-noattr')), 'signed-out get on absent-attr item is denied')
+  await expectDenied(getDoc(doc(bob, 'items/h0-alice-noattr')), 'foreign get on absent-attr item is denied')
+  await expectDenied(getDoc(doc(mallory, 'items/h0-alice-noattr')), 'blocked get on absent-attr item is denied')
+})
+
+// ---- Slice 2: Storage rules (personal public uploads are fetchable by known path, not listable) --
+// The Storage emulator evaluates cross-service `firestore.exists(/databases/(default)/documents/blocked_users/...)`
+// against the emulator's active project (`olcanswiki`, from `.firebaserc`). Using that single project
+// for both Firestore and Storage makes blocked-user enforcement real; this row seeds only its own
+// unique blocked-user doc and storage paths and cleans them up in `finally` without touching seeded items.
+
+async function expectStorageDenied(request: Promise<unknown>, message: string) {
+  const outcome = await request.then(
+    () => 'allowed',
+    (e: { code?: string }) => e?.code ?? 'denied'
+  )
+  expect(outcome, message).toBe('storage/unauthorized')
+}
+
+test('Storage rules: personal uploads/public allows get only to visitors (no list), keeps owner and demo list, and denies blocked users', async () => {
+  const STORAGE_PROJECT = 'olcanswiki'
+  const OWNER = 'rules-storage-alice'
+  const FOREIGN = 'rules-storage-bob'
+  const BLOCKED = 'rules-storage-mallory'
+  const rulesText = readFileSync('firestore.rules', 'utf8')
+  const storageEnv = await initializeTestEnvironment({
+    projectId: STORAGE_PROJECT,
+    firestore: { rules: rulesText, host: '127.0.0.1', port: 8080 },
+    storage: { rules: rulesText, host: '127.0.0.1', port: 9199 },
+  })
+
+  const seededObjects = [
+    `${OWNER}/images/img-priv`,
+    `${OWNER}/uploads/private.txt`,
+    `${OWNER}/uploads/public/images/img-pub`,
+    `${OWNER}/uploads/public/note-pub.txt`,
+    `${BLOCKED}/uploads/public/images/img-blocked`,
+    'anonymous/images/rules-storage-anon-img',
+    'anonymous/uploads/public/rules-storage-demo.txt',
+  ]
+  const createdObjects = [
+    `${OWNER}/uploads/public/owner-write.txt`,
+    'anonymous/uploads/public/rules-storage-pub-write.txt',
+  ]
+
+  try {
+    await storageEnv.withSecurityRulesDisabled(async ctx => {
+      await setDoc(doc(ctx.firestore(), `blocked_users/${BLOCKED}`), { time: 1 })
+      const st = ctx.storage()
+      for (const path of seededObjects) {
+        await uploadBytes(ref(st, path), new TextEncoder().encode(`body:${path}`))
+      }
+    })
+
+    const anon = storageEnv.unauthenticatedContext().storage()
+    const bob = storageEnv.authenticatedContext(FOREIGN).storage()
+    const alice = storageEnv.authenticatedContext(OWNER).storage()
+    const mallory = storageEnv.authenticatedContext(BLOCKED).storage()
+    const admin = storageEnv.authenticatedContext(ADMIN).storage()
+
+    // 1. Personal uploads/public: signed-out and foreign clients can fetch known files, CANNOT list or write
+    for (const [who, st] of [
+      ['signed-out', anon],
+      ['foreign', bob],
+    ] as const) {
+      const bytes = await expectAllowed(
+        getBytes(ref(st, `${OWNER}/uploads/public/images/img-pub`)),
+        `${who} get on personal uploads/public image succeeds`
+      )
+      expect(bytes.byteLength, `${who} fetched personal uploads/public image bytes`).toBeGreaterThan(0)
+      await expectAllowed(
+        getMetadata(ref(st, `${OWNER}/uploads/public/note-pub.txt`)),
+        `${who} getMetadata on personal uploads/public file succeeds`
+      )
+      await expectStorageDenied(
+        listAll(ref(st, `${OWNER}/uploads/public`)),
+        `${who} listAll on personal uploads/public root is denied`
+      )
+      await expectStorageDenied(
+        listAll(ref(st, `${OWNER}/uploads/public/images`)),
+        `${who} listAll on personal uploads/public/images is denied`
+      )
+      await expectStorageDenied(
+        uploadBytes(ref(st, `${OWNER}/uploads/public/hijack.txt`), new TextEncoder().encode('x')),
+        `${who} write to personal uploads/public is denied`
+      )
+      await expectStorageDenied(
+        deleteObject(ref(st, `${OWNER}/uploads/public/note-pub.txt`)),
+        `${who} delete on personal uploads/public is denied`
+      )
+    }
+
+    // 2. Owner retains full get, list, write, and delete on personal uploads/public (via overlapping /{owner}/uploads/{path=**})
+    await expectAllowed(
+      getBytes(ref(alice, `${OWNER}/uploads/public/images/img-pub`)),
+      'owner get on personal uploads/public image succeeds'
+    )
+    const ownerPublicList = await expectAllowed(
+      listAll(ref(alice, `${OWNER}/uploads/public/images`)),
+      'owner listAll on personal uploads/public/images succeeds'
+    )
+    expect(
+      ownerPublicList.items.map(i => i.fullPath),
+      'owner listAll returns personal public image'
+    ).toEqual([`${OWNER}/uploads/public/images/img-pub`])
+    await expectAllowed(
+      listAll(ref(alice, `${OWNER}/uploads/public`)),
+      'owner listAll on personal uploads/public root succeeds'
+    )
+    await expectAllowed(
+      uploadBytes(ref(alice, `${OWNER}/uploads/public/owner-write.txt`), new TextEncoder().encode('ok')),
+      'owner write to personal uploads/public succeeds'
+    )
+    await expectAllowed(
+      deleteObject(ref(alice, `${OWNER}/uploads/public/owner-write.txt`)),
+      'owner delete on personal uploads/public succeeds'
+    )
+
+    // 3. Private personal scopes stay owner-only (both get and list)
+    await expectAllowed(getBytes(ref(alice, `${OWNER}/images/img-priv`)), 'owner get on private image succeeds')
+    await expectAllowed(listAll(ref(alice, `${OWNER}/images`)), 'owner listAll on private images succeeds')
+    await expectAllowed(getBytes(ref(alice, `${OWNER}/uploads/private.txt`)), 'owner get on private upload succeeds')
+    for (const [who, st] of [
+      ['signed-out', anon],
+      ['foreign', bob],
+      ['blocked', mallory],
+    ] as const) {
+      await expectStorageDenied(getBytes(ref(st, `${OWNER}/images/img-priv`)), `${who} get on private image is denied`)
+      await expectStorageDenied(listAll(ref(st, `${OWNER}/images`)), `${who} listAll on private images is denied`)
+      await expectStorageDenied(
+        getBytes(ref(st, `${OWNER}/uploads/private.txt`)),
+        `${who} get on private upload is denied`
+      )
+      await expectStorageDenied(listAll(ref(st, `${OWNER}/uploads`)), `${who} listAll on private uploads is denied`)
+    }
+
+    // 4. Demo (`anonymous`) scope: signed-out and unblocked signed-in keep get AND list via overlapping /{owner}/uploads/{path=**}; only publisher writes
+    for (const [who, st] of [
+      ['signed-out', anon],
+      ['foreign', bob],
+    ] as const) {
+      await expectAllowed(
+        getBytes(ref(st, 'anonymous/images/rules-storage-anon-img')),
+        `${who} get on anonymous image succeeds`
+      )
+      await expectAllowed(
+        getBytes(ref(st, 'anonymous/uploads/public/rules-storage-demo.txt')),
+        `${who} get on anonymous uploads/public file succeeds`
+      )
+      const demoList = await expectAllowed(
+        listAll(ref(st, 'anonymous/uploads/public')),
+        `${who} listAll on anonymous uploads/public succeeds via overlapping rule`
+      )
+      expect(
+        demoList.items.map(i => i.fullPath),
+        `${who} listAll on anonymous uploads/public includes seeded demo file`
+      ).toContain('anonymous/uploads/public/rules-storage-demo.txt')
+      await expectStorageDenied(
+        uploadBytes(ref(st, 'anonymous/uploads/public/rules-storage-bob.txt'), new TextEncoder().encode('x')),
+        `${who} write to anonymous uploads/public is denied`
+      )
+    }
+    await expectAllowed(
+      uploadBytes(ref(admin, 'anonymous/uploads/public/rules-storage-pub-write.txt'), new TextEncoder().encode('ok')),
+      'publisher write to anonymous uploads/public succeeds'
+    )
+    await expectAllowed(
+      deleteObject(ref(admin, 'anonymous/uploads/public/rules-storage-pub-write.txt')),
+      'publisher delete on anonymous uploads/public succeeds'
+    )
+
+    // 5. Blocked identity (verified in the SAME emulator project `olcanswiki`): denied across personal, own, and demo public scopes
+    await expectStorageDenied(
+      getBytes(ref(mallory, `${OWNER}/uploads/public/images/img-pub`)),
+      'blocked user get on foreign personal uploads/public image is denied'
+    )
+    await expectStorageDenied(
+      listAll(ref(mallory, `${OWNER}/uploads/public/images`)),
+      'blocked user listAll on foreign personal uploads/public/images is denied'
+    )
+    await expectStorageDenied(
+      getBytes(ref(mallory, `${BLOCKED}/uploads/public/images/img-blocked`)),
+      'blocked owner get on own uploads/public image is denied'
+    )
+    await expectStorageDenied(
+      listAll(ref(mallory, `${BLOCKED}/uploads/public/images`)),
+      'blocked owner listAll on own uploads/public/images is denied'
+    )
+    await expectStorageDenied(
+      getBytes(ref(mallory, 'anonymous/uploads/public/rules-storage-demo.txt')),
+      'blocked user get on anonymous uploads/public file is denied'
+    )
+    await expectStorageDenied(
+      listAll(ref(mallory, 'anonymous/uploads/public')),
+      'blocked user listAll on anonymous uploads/public is denied'
+    )
+  } finally {
+    await storageEnv
+      .withSecurityRulesDisabled(async ctx => {
+        await deleteDoc(doc(ctx.firestore(), `blocked_users/${BLOCKED}`)).catch(() => {})
+        const st = ctx.storage()
+        for (const path of [...seededObjects, ...createdObjects]) {
+          await deleteObject(ref(st, path)).catch(() => {})
+        }
+      })
+      .catch(() => {})
+    await storageEnv.cleanup()
+  }
 })

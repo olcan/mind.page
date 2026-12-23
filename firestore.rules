@@ -13,8 +13,9 @@ service cloud.firestore {
     // ANY matching allow — so a client-written `user` field could authorize writes the dedicated
     // webhook/users rules were written to reject, and every FUTURE collection was owner-writable
     // by default). new collections are now denied until listed.
-		// ANYONE can read user=anonymous items
-		// ANYONE can read shared items (where attr.shared exists and is non-null)
+		// ANYONE can read user=anonymous items (items collection only)
+		// ANYONE can read shared items (items collection only, where attr.shared exists and is non-null)
+		// history and instances are readable ONLY by their authenticated matching owner
 		// admin user (y2swh7JY2ScO5soV7mJMHVltAOX2) can read/write user=anonymous items
 		// logged in <user> must NOT be in blocked_users collection
 		// logged in <user> can read/write user=<user> items
@@ -23,9 +24,10 @@ service cloud.firestore {
 		// - for update, check user in new AND existing items
 		match /{collection}/{document} {
 			allow read: if collection in ['items', 'history', 'instances'] &&
-										(resource.data.user == "anonymous" ||
-			      				  ('shared' in resource.data.attr && resource.data.attr.shared != null) ||
-						 	      	request.auth.uid == resource.data.user) && user_not_blocked();
+										((collection == 'items' &&
+										  (resource.data.user == "anonymous" ||
+										   ('shared' in resource.data.attr && resource.data.attr.shared != null))) ||
+										 (request.auth != null && request.auth.uid == resource.data.user)) && user_not_blocked();
 			// the client's limbo check on a deleted item must answer absent (resource == null),
 			// or PERMISSION_DENIED writes a readTime-0 sentinel that other tabs never read
 			allow get: if collection == 'items' && request.auth != null && resource == null && user_not_blocked();
@@ -132,7 +134,9 @@ service firebase.storage {
 		// <owner>/uploads/public/...
 		// same rules as uploads above, except ANYONE can read
 		match /{owner}/uploads/public/{path=**} {
-      allow read: if user_not_blocked();
+      // fetch known files only (no folder listing for visitors); owner and anonymous
+      // still get full read (get + list) via the overlapping /{owner}/uploads/{path=**} rule
+      allow get: if user_not_blocked();
 			allow write: if ((request.auth.uid == "y2swh7JY2ScO5soV7mJMHVltAOX2" && owner == "anonymous") ||
 											 request.auth.uid == owner) && user_not_blocked();
     }
