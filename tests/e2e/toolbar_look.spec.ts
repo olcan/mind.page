@@ -2849,3 +2849,412 @@ test('Page mode todo row tap jump (linked _hold_scroll): mindpage-jump hides pla
   }
 })
 
+test('plain width-change turn rule (always on): Body and Page modes, MindBox and item editor, preserved draft/selection/editing, unchanged model text with no outstanding save, and tap back with working input', async ({
+  browser,
+  browserName,
+}) => {
+  const db = firestore()
+  const [snapItems, snapInst, snapUser] = await Promise.all([
+    db.collection('items').where('user', '==', ADMIN.uid).get(),
+    db.collection('instances').where('user', '==', ADMIN.uid).get(),
+    db.collection('users').doc(ADMIN.uid).get(),
+  ])
+  const keepItems = new Set(snapItems.docs.map(d => d.id))
+  const keepInst = new Set(snapInst.docs.map(d => d.id))
+  const context = await browser.newContext({
+    viewport: { width: 402, height: 874 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+    userAgent: PHONE_UA,
+  })
+  const page = await context.newPage()
+  const pageErrors: string[] = []
+  const turnWarns: string[] = []
+  let reloading = false
+  page.on('dialog', d => {
+    if (d.type() == 'beforeunload') {
+      void d.accept()
+      return
+    }
+    void d.dismiss()
+  })
+  page.on('pageerror', err => void (!isWebKitReloadAbort(browserName, reloading, err) && pageErrors.push(err.message)))
+  page.on('console', msg => {
+    if (msg.type() === 'warning' && msg.text().startsWith('kb-turn ')) turnWarns.push(msg.text())
+  })
+
+  const waitFrames = () =>
+    page.evaluate(async () => {
+      for (let i = 0; i < 3; i++) await new Promise(r => requestAnimationFrame(r))
+    })
+
+  const installBlurCounter = (elId: string) =>
+    page.evaluate(id => {
+      const el = document.getElementById(id)
+      if (!el) throw new Error(`missing element #${id}`)
+      const prev = (window as any).__ptBlurClean as (() => void) | undefined
+      prev?.()
+      let count = 0
+      const onBlur = () => {
+        count++
+      }
+      el.addEventListener('blur', onBlur)
+      ;(window as any).__ptBlurCount = () => count
+      ;(window as any).__ptBlurClean = () => el.removeEventListener('blur', onBlur)
+    }, elId)
+
+  const readBlurCount = () => page.evaluate(() => ((window as any).__ptBlurCount?.() as number | undefined) ?? -1)
+
+  const readRows = () =>
+    page.evaluate(() => {
+      const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
+      const keys = document.querySelector<HTMLElement>('[data-key-buttons="keyboard"]')
+      return {
+        barHidden: bar?.hidden ?? true,
+        keysHidden: keys?.hidden ?? true,
+        shown: (window as any)._key_buttons?.shown ?? null,
+      }
+    })
+
+  const readSelection = (elId: string) =>
+    page.evaluate(id => {
+      const el = document.getElementById(id) as HTMLTextAreaElement | null
+      return el ? [el.selectionStart, el.selectionEnd] : null
+    }, elId)
+
+  const tapField = async (elId: string) => {
+    const loc = page.locator(`#${elId}`)
+    const b = await loc.boundingBox()
+    expect(b, `boundingBox for #${elId}`).not.toBeNull()
+    await page.touchscreen.tap(b!.x + b!.width / 2, b!.y + b!.height / 2)
+    await expect(loc, `#${elId} focused after tap`).toBeFocused({ timeout: 5_000 })
+  }
+
+  const exerciseLayout = async (mode: 'body' | 'page') => {
+    const tag = `${browserName}/${mode}`
+    expect(
+      await page.evaluate(() => [
+        (window as any)._scroller_mode ?? null,
+        document.documentElement.dataset.scroller ?? null,
+      ]),
+      `${tag}: expected scroller mode`,
+    ).toEqual([mode, mode === 'page' ? 'page' : null])
+
+    // Switch and trial warning line are removed; rule is active immediately with no command
+    expect(
+      await page.evaluate(() => [
+        typeof (window as any)._key_buttons?.turn_on,
+        typeof (window as any)._key_buttons?.set_turn,
+      ]),
+      `${tag}: controller switch methods removed`,
+    ).toEqual(['undefined', 'undefined'])
+
+    await page.setViewportSize({ width: 402, height: 874 })
+    await setSimulatedKeyboard(page, 'down', 0)
+    await waitFrames()
+
+    const barLoc = page.locator('[data-key-buttons="bar"]')
+    const keysLoc = page.locator('[data-key-buttons="keyboard"]')
+    const box = mindbox(page)
+
+    // 1. MindBox: within-2 px tolerance control, then forward (402 -> 669) and reverse (669 -> 402) turns,
+    //    one blur each, right row afterwards, draft & selection kept, no submission, tap back + working input
+    await page.evaluate(() => {
+      ;(window as any)._mindbox_clear?.()
+      ;((window as any)._scroller?.() ?? document.body).scrollTo(0, 0)
+    })
+    await focusMindbox(page)
+    const boxDraft = 'turn draft alpha'
+    await box.fill(boxDraft)
+    await page.evaluate(() => {
+      const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      ta.focus()
+      ta.setSelectionRange(5, 10)
+    })
+    await expect(box, `${tag}/mindbox: focused before resize`).toBeFocused()
+    await expect(box, `${tag}/mindbox: draft present before resize`).toHaveValue(boxDraft)
+    expect(await readSelection('textarea-mindbox'), `${tag}/mindbox: selection set before resize`).toEqual([5, 10])
+    await setSimulatedKeyboard(page, 'up', 0)
+    await expect(keysLoc, `${tag}/mindbox: keyboard row visible before resize`).toBeVisible({ timeout: 5_000 })
+    await expect(barLoc, `${tag}/mindbox: main bar hidden before resize`).toBeHidden({ timeout: 5_000 })
+
+    // Within-2 px tolerance control (402 -> 404 -> 402): 0 blurs, stays focused (also confirms no independent blur)
+    const itemsBeforeBox = await page.evaluate(() => ((window as any).__items as any[]).length)
+    turnWarns.length = 0
+    await installBlurCounter('textarea-mindbox')
+    await page.setViewportSize({ width: 404, height: 874 })
+    await waitFrames()
+    expect(await readBlurCount(), `${tag}/mindbox/tol: 0 blurs on +2 px`).toBe(0)
+    await expect(box, `${tag}/mindbox/tol: stays focused on +2 px`).toBeFocused()
+    expect(await readRows(), `${tag}/mindbox/tol: keyboard row stays active`).toEqual({ barHidden: true, keysHidden: false, shown: 'keyboard' })
+    await page.setViewportSize({ width: 402, height: 874 })
+    await waitFrames()
+    expect(await readBlurCount(), `${tag}/mindbox/tol: 0 blurs returning to 402`).toBe(0)
+    expect(await readSelection('textarea-mindbox'), `${tag}/mindbox/tol: selection intact`).toEqual([5, 10])
+
+    // Forward turn (402 -> 669)
+    await page.setViewportSize({ width: 669, height: 874 })
+    await expect(box, `${tag}/mindbox/fwd: blurred on 402->669 width change`).not.toBeFocused({ timeout: 5_000 })
+    await waitFrames()
+
+    expect(await readBlurCount(), `${tag}/mindbox/fwd: exactly 1 blur`).toBe(1)
+    expect(turnWarns, `${tag}/mindbox/fwd: zero kb-turn warnings`).toEqual([])
+    await expect(keysLoc, `${tag}/mindbox/fwd: keyboard row hidden after blur`).toBeHidden({ timeout: 5_000 })
+    await expect(barLoc, `${tag}/mindbox/fwd: main bar visible after blur`).toBeVisible({ timeout: 5_000 })
+    expect(await readRows(), `${tag}/mindbox/fwd: main row shown`).toEqual({ barHidden: false, keysHidden: true, shown: 'main' })
+    expect(await box.inputValue(), `${tag}/mindbox/fwd: draft preserved`).toBe(boxDraft)
+    expect(await readSelection('textarea-mindbox'), `${tag}/mindbox/fwd: selection preserved`).toEqual([5, 10])
+    expect(
+      await page.evaluate(() => ((window as any).__items as any[]).length),
+      `${tag}/mindbox/fwd: no submission / item count unchanged`,
+    ).toBe(itemsBeforeBox)
+
+    // Tap back into MindBox at 669 + working input + reverse turn (669 -> 402)
+    await setSimulatedKeyboard(page, 'down', 0)
+    await tapField('textarea-mindbox')
+    await page.evaluate(() => {
+      const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      ta.setSelectionRange(ta.value.length, ta.value.length)
+    })
+    await setSimulatedKeyboard(page, 'up', 0)
+    await expect(keysLoc, `${tag}/mindbox/refocus: keyboard row returns on tap back`).toBeVisible({ timeout: 5_000 })
+    await page.keyboard.type(' +more')
+    await expect(box, `${tag}/mindbox/refocus: typing works after tap back`).toHaveValue(`${boxDraft} +more`)
+    await expect(box, `${tag}/mindbox/refocus: stays focused while typing`).toBeFocused()
+    await page.evaluate(() => {
+      const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      ta.setSelectionRange(5, 10)
+    })
+
+    turnWarns.length = 0
+    await installBlurCounter('textarea-mindbox')
+    await page.setViewportSize({ width: 402, height: 874 })
+    await expect(box, `${tag}/mindbox/rev: blurred on 669->402`).not.toBeFocused({ timeout: 5_000 })
+    await waitFrames()
+    expect(await readBlurCount(), `${tag}/mindbox/rev: exactly 1 blur`).toBe(1)
+    expect(turnWarns, `${tag}/mindbox/rev: zero kb-turn warnings`).toEqual([])
+    expect(await readRows(), `${tag}/mindbox/rev: main row shown`).toEqual({ barHidden: false, keysHidden: true, shown: 'main' })
+    expect(await box.inputValue(), `${tag}/mindbox/rev: updated draft preserved`).toBe(`${boxDraft} +more`)
+    expect(await readSelection('textarea-mindbox'), `${tag}/mindbox/rev: selection preserved`).toEqual([5, 10])
+    expect(
+      await page.evaluate(() => ((window as any).__items as any[]).length),
+      `${tag}/mindbox/rev: no submission / item count unchanged`,
+    ).toBe(itemsBeforeBox)
+
+    await setSimulatedKeyboard(page, 'down', 0)
+    await page.evaluate(() => (window as any)._mindbox_clear?.())
+    await waitFrames()
+
+    // 2. Item editor (#pt_edit): forward (402 -> 669) and reverse (669 -> 402) turns,
+    //    one blur each, right row afterwards, draft/selection/editing kept, extended snapshot confirms unchanged model text and no outstanding save at observation,
+    //    tap back + working input
+    const editId = await page.evaluate(() => window._item('#pt_edit', true)?.id ?? '')
+    expect(Boolean(editId), `${tag}/item: #pt_edit exists`).toBe(true)
+    const editOrig = await page.evaluate(() => window._item('#pt_edit', true)?.text ?? '')
+    const editTaId = `textarea-${editId}`
+    const editLoc = page.locator(`#${editTaId}`)
+
+    await page.evaluate(() => {
+      ;(window as any).MindBox.set('#pt_edit')
+      ;(document.activeElement as HTMLElement | null)?.blur?.()
+    })
+    await expect
+      .poll(() => page.evaluate(() => (document.querySelector('.container.target mark.label') as HTMLElement | null)?.title ?? null), {
+        message: `${tag}/item: #pt_edit targeted`,
+        timeout: 5_000,
+      })
+      .toBe('#pt_edit')
+    await page.keyboard.press('Enter')
+    await expect(editLoc, `${tag}/item: item editor opened and focused`).toBeFocused({ timeout: 5_000 })
+
+    const itemDraft = '#pt_edit unsaved draft'
+    await editLoc.fill(itemDraft)
+    await page.evaluate(id => {
+      const ta = document.getElementById(id) as HTMLTextAreaElement
+      ta.focus()
+      ta.setSelectionRange(9, 16)
+    }, editTaId)
+    await setSimulatedKeyboard(page, 'up', 0)
+    await expect(keysLoc, `${tag}/item/fwd: keyboard row visible before resize`).toBeVisible({ timeout: 5_000 })
+    await expect(barLoc, `${tag}/item/fwd: main bar hidden before resize`).toBeHidden({ timeout: 5_000 })
+
+    const readItemState = () =>
+      page.evaluate(
+        id => {
+          const it = ((window as any).__items as any[]).find(x => x.id === id)
+          const ta = document.getElementById(`textarea-${id}`) as HTMLTextAreaElement | null
+          return {
+            editing: Boolean(it?.editing),
+            editorText: typeof it?.editorText == 'string' ? it.editorText.replace(/\u200B/g, '') : null,
+            text: it?.text ?? null,
+            savedText: it?.savedText ?? null,
+            saving: Boolean(it?.saving),
+            saveTask: Boolean(it?.saveTask),
+            unacked: (it?.unackedWrites?.length ?? 0) as number,
+            val: ta?.value ?? null,
+            sel: ta ? [ta.selectionStart, ta.selectionEnd] : null,
+          }
+        },
+        editId,
+      )
+
+    const itemsBeforeItem = await page.evaluate(() => ((window as any).__items as any[]).length)
+
+    // Item forward turn (402 -> 669)
+    turnWarns.length = 0
+    await installBlurCounter(editTaId)
+    await page.setViewportSize({ width: 669, height: 874 })
+    await expect(editLoc, `${tag}/item/fwd: blurred on 402->669`).not.toBeFocused({ timeout: 5_000 })
+    await waitFrames()
+
+    expect(await readBlurCount(), `${tag}/item/fwd: exactly 1 blur`).toBe(1)
+    expect(turnWarns, `${tag}/item/fwd: zero kb-turn warnings`).toEqual([])
+    await expect(keysLoc, `${tag}/item/fwd: keyboard row hidden after blur`).toBeHidden({ timeout: 5_000 })
+    await expect(barLoc, `${tag}/item/fwd: main bar visible after blur`).toBeVisible({ timeout: 5_000 })
+    expect(await readRows(), `${tag}/item/fwd: main row shown`).toEqual({ barHidden: false, keysHidden: true, shown: 'main' })
+    expect(await readItemState(), `${tag}/item/fwd: draft, selection, editing preserved, model text unchanged, and no outstanding save at observation`).toEqual({
+      editing: true,
+      editorText: itemDraft,
+      text: editOrig,
+      savedText: editOrig,
+      saving: false,
+      saveTask: false,
+      unacked: 0,
+      val: itemDraft,
+      sel: [9, 16],
+    })
+    expect(
+      await page.evaluate(() => ((window as any).__items as any[]).length),
+      `${tag}/item/fwd: item count unchanged`,
+    ).toBe(itemsBeforeItem)
+
+    // Tap back into item editor at 669 + working input + reverse turn (669 -> 402)
+    await setSimulatedKeyboard(page, 'down', 0)
+    await tapField(editTaId)
+    await page.evaluate(id => {
+      const ta = document.getElementById(id) as HTMLTextAreaElement
+      ta.setSelectionRange(ta.value.length, ta.value.length)
+    }, editTaId)
+    await setSimulatedKeyboard(page, 'up', 0)
+    await expect(keysLoc, `${tag}/item/refocus: keyboard row visible after tap back`).toBeVisible({ timeout: 5_000 })
+    await page.keyboard.type(' ok')
+    await expect(editLoc, `${tag}/item/refocus: typing works after tap back`).toHaveValue(`${itemDraft} ok`)
+    await page.evaluate(id => {
+      const ta = document.getElementById(id) as HTMLTextAreaElement
+      ta.setSelectionRange(9, 16)
+    }, editTaId)
+
+    turnWarns.length = 0
+    await installBlurCounter(editTaId)
+    await page.setViewportSize({ width: 402, height: 874 })
+    await expect(editLoc, `${tag}/item/rev: blurred on 669->402`).not.toBeFocused({ timeout: 5_000 })
+    await waitFrames()
+
+    expect(await readBlurCount(), `${tag}/item/rev: exactly 1 blur`).toBe(1)
+    expect(turnWarns, `${tag}/item/rev: zero kb-turn warnings`).toEqual([])
+    await expect(keysLoc, `${tag}/item/rev: keyboard row hidden after blur`).toBeHidden({ timeout: 5_000 })
+    await expect(barLoc, `${tag}/item/rev: main bar visible after blur`).toBeVisible({ timeout: 5_000 })
+    expect(await readRows(), `${tag}/item/rev: main row shown`).toEqual({ barHidden: false, keysHidden: true, shown: 'main' })
+    expect(await readItemState(), `${tag}/item/rev: updated draft, selection, editing preserved, model text unchanged, and no outstanding save at observation`).toEqual({
+      editing: true,
+      editorText: `${itemDraft} ok`,
+      text: editOrig,
+      savedText: editOrig,
+      saving: false,
+      saveTask: false,
+      unacked: 0,
+      val: `${itemDraft} ok`,
+      sel: [9, 16],
+    })
+    expect(
+      await page.evaluate(() => ((window as any).__items as any[]).length),
+      `${tag}/item/rev: item count unchanged`,
+    ).toBe(itemsBeforeItem)
+
+    // Tap back into item editor at 402 + working input + clean exit without saving
+    await setSimulatedKeyboard(page, 'down', 0)
+    await tapField(editTaId)
+    await page.evaluate(id => {
+      const ta = document.getElementById(id) as HTMLTextAreaElement
+      ta.setSelectionRange(ta.value.length, ta.value.length)
+    }, editTaId)
+    await page.keyboard.type('!')
+    await expect(editLoc, `${tag}/item/rev-refocus: typing works after tap back`).toHaveValue(`${itemDraft} ok!`)
+    await editLoc.fill(editOrig)
+    await page.keyboard.press('Escape')
+    await expect(editLoc, `${tag}/item/cleanup: editor closed`).toBeHidden({ timeout: 5_000 })
+  }
+
+  try {
+    const filler = Array.from({ length: 60 }, (_, i) => `plain turn filler line ${i + 1}`).join('\n')
+    await setupPhoneToolbar(
+      page,
+      ADMIN,
+      secretFor(ADMIN, 'plain turn phrase'),
+      [
+        ['#pt_todo_1', '#todo first plain turn todo'],
+        ['#pt_todo_2', '#todo second plain turn todo'],
+        ['#pt_edit', '#pt_edit original line'],
+        ['#pt_tall', filler],
+      ],
+      v => (reloading = v),
+    )
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+
+    // Exercise default Body layout first (active immediately after initial load, no command)
+    await exerciseLayout('body')
+
+    // Switch to Page layout via /_scroller (reloads the page) and exercise the same full lifecycle with no command
+    const chooser = page.locator(`#${SCROLLER_CHOOSER_ID}`)
+    const refusal = page.locator('.background.visible .modal').filter({ hasText: '/_scroller:' })
+    await expect(async () => {
+      if ((await page.evaluate(() => document.activeElement?.id)) !== 'textarea-mindbox') {
+        await focusMindbox(page)
+      }
+      await mindbox(page).fill('/_scroller')
+      await page.keyboard.press('Shift+Enter')
+      await expect(chooser.or(refusal).first()).toBeVisible({ timeout: 15_000 })
+      if (await refusal.isVisible()) {
+        await page.keyboard.press('Escape')
+        await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+        throw new Error('refused')
+      }
+    }).toPass({ timeout: 30_000 })
+
+    reloading = true
+    try {
+      await chooser.locator('[data-scroller-choice="page"]').click()
+      await waitForApp(page)
+    } finally {
+      reloading = false
+    }
+    await expect
+      .poll(() => page.evaluate(() => (window as any)._key_buttons?.disposed === false), {
+        message: `${browserName}/page: #key_buttons live`,
+        timeout: 15_000,
+      })
+      .toBe(true)
+
+    await exerciseLayout('page')
+
+    expect(pageErrors, `${browserName}: no pageerrors`).toEqual([])
+  } finally {
+    await context.close()
+    const [curItems, curInst] = await Promise.all([
+      db.collection('items').where('user', '==', ADMIN.uid).get(),
+      db.collection('instances').where('user', '==', ADMIN.uid).get(),
+    ])
+    const refs = [
+      ...curItems.docs.filter(d => !keepItems.has(d.id)).map(d => d.ref),
+      ...curInst.docs.filter(d => !keepInst.has(d.id)).map(d => d.ref),
+    ]
+    for (let i = 0; i < refs.length; i += 400) {
+      const b = db.batch()
+      for (const r of refs.slice(i, i + 400)) b.delete(r)
+      await b.commit()
+    }
+    if (snapUser.exists) await db.collection('users').doc(ADMIN.uid).set(snapUser.data()!)
+  }
+})
+
