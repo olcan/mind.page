@@ -497,6 +497,7 @@
     window['_exists'] = _exists
     window['_create'] = _create
     window['_mindbox_clear'] = () => editor?.clear() ?? false
+    window['_mindbox_reset'] = resetToTop
     window['_name_item'] = (id: string) => nameItemAsking(id)
     window['_name_item_default'] = (id: string) => nameItemDefault(id)
     window['_selection_quote'] = () => {
@@ -2460,13 +2461,20 @@
   // scroll to the top with a HISTORY ENTRY, so Back returns to the position (the owner, 2026-10-03):
   // the current state keeps the live position (the scroll listener's copy can be 250 ms stale), a
   // copy of it at the top is pushed as a final state like a tag click's, then the page scrolls;
-  // nothing when the top is already in view. Returns whether it scrolled
-  function scrollToTopWithHistory() {
+  // nothing when the top is already in view. With `push: false` (an entry already owned by Clear in
+  // resetToTop), scroll to the header and stamp its destination onto that entry without pushing a
+  // second step. Returns whether it scrolled
+  function scrollToTopWithHistory({ push = true }: { push?: boolean } = {}) {
     if (scrolledToTop()) return false
     // header beyond the scroll range: nothing to scroll to, so push no entry and leave the key to its caller
     const headerTop = pageTop()
     if (scroller.scrollTop < headerTop && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2) return false
     noteReaderScroll()
+    if (!push) {
+      scrollTo(headerTop)
+      if (headerScrolled) updateState(scrollStamp(headerTop))
+      return true
+    }
     if (historyOffEntry() || launchKeeps()) {
       scrollTo(headerTop) // no entry where the session has no place in the browser's history
       return true
@@ -2490,6 +2498,49 @@
     pushState(top)
     scrollTo(targetTop)
     return true
+  }
+
+  // clear the MindBox and scroll to the header as ONE history step (for the key bar's Reset button):
+  // one Back returns to the last applied query and live reading position, one Forward returns to
+  // empty at the header; an unapplied draft over an empty entry is discarded and delegated to Up
+  function resetToTop(): boolean {
+    if (!initialized || modal.visible() || fixed || !userInput()) return false
+    const box = textArea(-1)
+    const hasLiveText = !!box?.value
+    if (!hasLiveText && !editorChangePending) return scrollToTopWithHistory()
+
+    const appliedText =
+      returning() && stopView?.index === null ? (window['_mindboxApplied'] ?? '') : (currentState().editorText ?? '')
+    const clearsAppliedQuery = appliedText !== ''
+
+    if (clearsAppliedQuery) {
+      if (headerScrolled && !popStateScrollPending) updateState(scrollStamp(scroller.scrollTop))
+      forceNewStateOnEditorChange = true
+      finalizeStateOnEditorChange = true
+      replaceStateOnEditorChange = false
+    } else {
+      forceNewStateOnEditorChange = false
+      finalizeStateOnEditorChange = false
+      replaceStateOnEditorChange = true
+    }
+
+    lastEditorChangeTime = 0
+    if (hasLiveText) {
+      if (!editor?.clear()) {
+        forceNewStateOnEditorChange = false
+        finalizeStateOnEditorChange = false
+        replaceStateOnEditorChange = false
+        return false
+      }
+    } else {
+      onEditorChange('')
+    }
+
+    if (clearsAppliedQuery) {
+      scrollToTopWithHistory({ push: false })
+      return true
+    }
+    return scrollToTopWithHistory() || true
   }
 
   // the inverse (the owner, 2026-10-03): Down UNDOES an Up. Back when the current entry is the one an Up

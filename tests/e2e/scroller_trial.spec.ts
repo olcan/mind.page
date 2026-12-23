@@ -1,5 +1,5 @@
 import { expect, test, type Page, type Route } from '@playwright/test'
-import { focusMindbox, mindbox } from './editor_helpers.js'
+import { asUser, focusMindbox, mindbox } from './editor_helpers.js'
 import { decryptWithSecret } from '../../src/crypto.js'
 import { PUBLISHER_UID, SCROLLER_CHOOSER_ID, SCROLLER_INVITE_KEY, SCROLLER_PREF_KEY } from '../../src/scroller_trial.js'
 import {
@@ -2013,7 +2013,403 @@ test('iPhone setup: Page mode with hide-top-edge adopts the measured top band di
     expect(await phone.evaluate(() => document.activeElement?.id ?? ''), 'Page unfocused _mindbox_clear does not steal focus').toBe('')
     await waitHistorySettled()
     await phone.evaluate(() => window._scroll_to(window._page_top!()))
-    await waitFrames()
+    await waitHistorySettled()
+
+    type ResetEntry = { editorText?: string; scrollPosition?: number; final?: boolean; scrolledToTop?: boolean }
+    type ResetWin = {
+      _history?: ResetEntry[]
+      _history_index?: number
+      _mindboxApplied?: string
+      _editor_change_pending?: boolean
+      _mindboxDebounced?: boolean
+    }
+    const historyIndex = () => phone.evaluate(() => (window as unknown as ResetWin)._history_index ?? -1)
+    const goHistory = async (dir: 'back' | 'forward', expectedIdx: number, label: string) => {
+      await phone.evaluate(d => (d === 'back' ? history.back() : history.forward()), dir)
+      await expect.poll(historyIndex, { timeout: 5_000, message: `${label}: ${dir} reaches index ${expectedIdx}` }).toBe(expectedIdx)
+      await waitHistorySettled()
+    }
+
+    const checkResetFromScrolledQuery = async (label: string, query: string) => {
+      expect(
+        await asUser(phone, q => (window._item(q, true) as unknown as { select: () => boolean }).select(), query),
+        `${label}: select ${query}`,
+      ).toBe(true)
+      await waitHistorySettled()
+      await phone.evaluate(() => {
+        ;(document.activeElement as HTMLElement | null)?.blur?.()
+        window._scroll_to(window._page_top!())
+      })
+      await waitHistorySettled()
+      const turn = await asUser(
+        phone,
+        offset => {
+          const w = window as unknown as ResetWin
+          const sc = window._scroller!()
+          const beforeIdx = w._history_index ?? -1
+          const savedBefore = (history.state as ResetEntry | null)?.scrollPosition ?? null
+          const pageTop = window._page_top?.() ?? 0
+          sc.scrollTop = pageTop + offset
+          const liveY = sc.scrollTop
+          const acted = window._mindbox_reset!()
+          const afterIdx = w._history_index ?? -1
+          const departed = beforeIdx >= 0 ? w._history?.[beforeIdx] : undefined
+          const current = afterIdx >= 0 ? w._history?.[afterIdx] : undefined
+          return {
+            acted,
+            beforeIdx,
+            afterIdx,
+            savedBefore,
+            liveY,
+            appliedAfter: w._mindboxApplied,
+            pendingAfter: w._editor_change_pending,
+            debouncedAfter: w._mindboxDebounced,
+            boxAfter: (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value,
+            departedScroll: departed?.scrollPosition ?? null,
+            currentText: current?.editorText ?? null,
+            currentFinal: current?.final ?? null,
+            currentUpMark: current?.scrolledToTop ?? null,
+          }
+        },
+        250,
+      )
+      expect(turn.liveY - (turn.savedBefore ?? 0), `${label}: live scroll differs from saved offset before reset`).toBeGreaterThanOrEqual(150)
+      expect(turn.acted, `${label}: _mindbox_reset returns true`).toBe(true)
+      expect(turn.afterIdx, `${label}: _mindbox_reset advances history index by +1`).toBe(turn.beforeIdx + 1)
+      expect(turn.appliedAfter, `${label}: _mindboxApplied is empty immediately`).toBe('')
+      expect(turn.pendingAfter, `${label}: _editor_change_pending is false immediately`).toBe(false)
+      expect(turn.debouncedAfter, `${label}: _mindboxDebounced is false immediately`).toBe(false)
+      expect(turn.boxAfter, `${label}: MindBox is empty immediately`).toBe('')
+      expect(turn.currentText, `${label}: reset entry editorText is empty`).toBe('')
+      expect(turn.currentFinal, `${label}: reset entry is final`).toBe(true)
+      expect(turn.currentUpMark, `${label}: reset entry has no Up mark`).toBeNull()
+      expect(
+        Math.abs((turn.departedScroll ?? -1) - turn.liveY),
+        `${label}: departed entry stamped with live scroll position (saved=${turn.departedScroll}, live=${turn.liveY})`,
+      ).toBeLessThanOrEqual(2)
+
+      await waitHistorySettled()
+      const atTop = await readState()
+      expect(
+        Math.abs(atTop.scrollTop - (atTop.pageTop ?? -1)),
+        `${label}: viewport settles within 2 px of pageTop() (scrollTop=${atTop.scrollTop.toFixed(1)}, pageTop=${atTop.pageTop})`,
+      ).toBeLessThanOrEqual(2)
+
+      await goHistory('back', turn.beforeIdx, label)
+      const afterBack = await phone.evaluate(() => ({
+        box: (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value,
+        applied: (window as unknown as ResetWin)._mindboxApplied,
+        scrollTop: window._scroller!().scrollTop,
+      }))
+      expect(afterBack.box, `${label}: Back restores query`).toBe(query)
+      expect(afterBack.applied, `${label}: Back restores _mindboxApplied`).toBe(query)
+      expect(
+        Math.abs(afterBack.scrollTop - turn.liveY),
+        `${label}: Back restores live scroll offset within 2 px (expected=${turn.liveY.toFixed(1)}, got=${afterBack.scrollTop.toFixed(1)})`,
+      ).toBeLessThanOrEqual(2)
+
+      await goHistory('forward', turn.afterIdx, label)
+      const afterFwd = await readState()
+      expect(await mindbox(phone).inputValue(), `${label}: Forward restores empty MindBox`).toBe('')
+      expect(
+        await phone.evaluate(() => (window as unknown as ResetWin)._mindboxApplied),
+        `${label}: Forward restores empty _mindboxApplied`,
+      ).toBe('')
+      expect(
+        Math.abs(afterFwd.scrollTop - (afterFwd.pageTop ?? -1)),
+        `${label}: Forward restores viewport within 2 px of pageTop() (scrollTop=${afterFwd.scrollTop.toFixed(1)}, pageTop=${afterFwd.pageTop})`,
+      ).toBeLessThanOrEqual(2)
+    }
+
+    // 1a-reset-step. window._mindbox_reset() in Page mode (band 20) plus each branch once:
+    await checkResetFromScrolledQuery('Page band 20', '#tb_fill_1')
+
+    // Branch: non-final non-target query at top -> pushes +1, Back restores typed query, Forward restores empty at top
+    await focusMindbox(phone)
+    await mindbox(phone).fill('tb_fill')
+    await waitHistorySettled()
+    await phone.evaluate(() => window._scroll_to(window._page_top!()))
+    await waitHistorySettled()
+    const nonTargetPremise = await phone.evaluate(() => {
+      const st = history.state as ResetEntry | null
+      return {
+        text: st?.editorText ?? null,
+        final: st?.final ?? null,
+        hasTarget: !!document.querySelector('.container.target'),
+        distTop: Math.abs(window._scroller!().scrollTop - (window._page_top?.() ?? 0)),
+      }
+    })
+    expect(nonTargetPremise.text, 'non-target premise: query applied').toBe('tb_fill')
+    expect(nonTargetPremise.final, 'non-target premise: entry is not final').toBe(false)
+    expect(nonTargetPremise.hasTarget, 'non-target premise: no .container.target').toBe(false)
+    expect(nonTargetPremise.distTop, 'non-target premise: at pageTop()').toBeLessThanOrEqual(2)
+    const nonTargetTurn = await asUser(phone, () => {
+      const w = window as unknown as ResetWin
+      const beforeIdx = w._history_index ?? -1
+      const acted = window._mindbox_reset!()
+      const afterIdx = w._history_index ?? -1
+      const current = afterIdx >= 0 ? w._history?.[afterIdx] : undefined
+      return {
+        acted,
+        beforeIdx,
+        afterIdx,
+        appliedAfter: w._mindboxApplied,
+        boxAfter: (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value,
+        currentFinal: current?.final ?? null,
+        currentUpMark: current?.scrolledToTop ?? null,
+      }
+    })
+    expect(nonTargetTurn.acted, 'non-target at top: _mindbox_reset returns true').toBe(true)
+    expect(nonTargetTurn.afterIdx, 'non-target at top: pushes +1 entry').toBe(nonTargetTurn.beforeIdx + 1)
+    expect(nonTargetTurn.appliedAfter, 'non-target at top: _mindboxApplied empty immediately').toBe('')
+    expect(nonTargetTurn.boxAfter, 'non-target at top: MindBox empty').toBe('')
+    expect(nonTargetTurn.currentFinal, 'non-target at top: entry is final').toBe(true)
+    expect(nonTargetTurn.currentUpMark, 'non-target at top: no Up mark').toBeNull()
+    await waitHistorySettled()
+    await goHistory('back', nonTargetTurn.beforeIdx, 'non-target at top')
+    expect(await mindbox(phone).inputValue(), 'non-target at top: Back restores typed query').toBe('tb_fill')
+    await goHistory('forward', nonTargetTurn.afterIdx, 'non-target at top')
+    expect(await mindbox(phone).inputValue(), 'non-target at top: Forward restores empty').toBe('')
+    const nonTargetFwd = await readState()
+    expect(Math.abs(nonTargetFwd.scrollTop - (nonTargetFwd.pageTop ?? -1)), 'non-target at top: Forward at pageTop()').toBeLessThanOrEqual(2)
+
+    // Branch: pending text over a target (asserted pending before and cleared immediately after in one asUser turn)
+    expect(
+      await asUser(phone, () => (window._item('#tb_fill_1', true) as unknown as { select: () => boolean }).select()),
+      'pending-text premise: select #tb_fill_1',
+    ).toBe(true)
+    await waitHistorySettled()
+    const pendTextTurn = await asUser(
+      phone,
+      offset => {
+        const w = window as unknown as ResetWin
+        const sc = window._scroller!()
+        const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+        const beforeIdx = w._history_index ?? -1
+        ta.focus({ preventScroll: true })
+        ta.setRangeText('x', ta.value.length, ta.value.length, 'end')
+        ta.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: 'x' }))
+        const pendingBefore = w._editor_change_pending === true
+        const debouncedBefore = w._mindboxDebounced === true
+        const appliedBefore = w._mindboxApplied
+        sc.scrollTop = (window._page_top?.() ?? 0) + offset
+        const liveY = sc.scrollTop
+        const acted = window._mindbox_reset!()
+        const afterIdx = w._history_index ?? -1
+        const current = afterIdx >= 0 ? w._history?.[afterIdx] : undefined
+        return {
+          pendingBefore,
+          debouncedBefore,
+          appliedBefore,
+          liveY,
+          acted,
+          beforeIdx,
+          afterIdx,
+          pendingAfter: w._editor_change_pending,
+          debouncedAfter: w._mindboxDebounced,
+          appliedAfter: w._mindboxApplied,
+          boxAfter: ta.value,
+          currentFinal: current?.final ?? null,
+          currentUpMark: current?.scrolledToTop ?? null,
+        }
+      },
+      250,
+    )
+    expect(pendTextTurn.pendingBefore, 'pending text over target: debounce pending before reset').toBe(true)
+    expect(pendTextTurn.debouncedBefore, 'pending text over target: _mindboxDebounced true before reset').toBe(true)
+    expect(pendTextTurn.appliedBefore, 'pending text over target: target still applied before reset').toBe('#tb_fill_1')
+    expect(pendTextTurn.acted, 'pending text over target: _mindbox_reset returns true').toBe(true)
+    expect(pendTextTurn.pendingAfter, 'pending text over target: pending cleared immediately').toBe(false)
+    expect(pendTextTurn.debouncedAfter, 'pending text over target: _mindboxDebounced false immediately').toBe(false)
+    expect(pendTextTurn.appliedAfter, 'pending text over target: _mindboxApplied empty immediately').toBe('')
+    expect(pendTextTurn.boxAfter, 'pending text over target: MindBox empty immediately').toBe('')
+    expect(pendTextTurn.afterIdx, 'pending text over target: advances index by +1').toBe(pendTextTurn.beforeIdx + 1)
+    expect(pendTextTurn.currentFinal, 'pending text over target: entry is final').toBe(true)
+    expect(pendTextTurn.currentUpMark, 'pending text over target: no Up mark').toBeNull()
+    await waitHistorySettled()
+    const pendTextTop = await readState()
+    expect(Math.abs(pendTextTop.scrollTop - (pendTextTop.pageTop ?? -1)), 'pending text over target: settles at pageTop()').toBeLessThanOrEqual(2)
+    await goHistory('back', pendTextTurn.beforeIdx, 'pending text over target')
+    expect(await mindbox(phone).inputValue(), 'pending text over target: Back restores target query, discarding draft').toBe('#tb_fill_1')
+    expect(Math.abs((await readState()).scrollTop - pendTextTurn.liveY), 'pending text over target: Back restores live scroll offset').toBeLessThanOrEqual(2)
+    await goHistory('forward', pendTextTurn.afterIdx, 'pending text over target')
+    expect(await mindbox(phone).inputValue(), 'pending text over target: Forward restores empty').toBe('')
+
+    // Branch: pending deletion over a target (textarea empty while target still applied -> +1, no Up mark, immediate clear)
+    expect(
+      await asUser(phone, () => (window._item('#tb_fill_2', true) as unknown as { select: () => boolean }).select()),
+      'pending-deletion premise: select #tb_fill_2',
+    ).toBe(true)
+    await waitHistorySettled()
+    const pendDelTurn = await asUser(
+      phone,
+      offset => {
+        const w = window as unknown as ResetWin
+        const sc = window._scroller!()
+        const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+        const beforeIdx = w._history_index ?? -1
+        ta.focus({ preventScroll: true })
+        ta.setRangeText('x', ta.value.length, ta.value.length, 'end')
+        ta.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: 'x' }))
+        ta.setRangeText('', 0, ta.value.length, 'end')
+        ta.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }))
+        const valueBefore = ta.value
+        const pendingBefore = w._editor_change_pending === true
+        const appliedBefore = w._mindboxApplied
+        sc.scrollTop = (window._page_top?.() ?? 0) + offset
+        const liveY = sc.scrollTop
+        const acted = window._mindbox_reset!()
+        const afterIdx = w._history_index ?? -1
+        const current = afterIdx >= 0 ? w._history?.[afterIdx] : undefined
+        return {
+          valueBefore,
+          pendingBefore,
+          appliedBefore,
+          liveY,
+          acted,
+          beforeIdx,
+          afterIdx,
+          pendingAfter: w._editor_change_pending,
+          debouncedAfter: w._mindboxDebounced,
+          appliedAfter: w._mindboxApplied,
+          currentFinal: current?.final ?? null,
+          currentUpMark: current?.scrolledToTop ?? null,
+        }
+      },
+      250,
+    )
+    expect(pendDelTurn.valueBefore, 'pending deletion: textarea empty before reset').toBe('')
+    expect(pendDelTurn.pendingBefore, 'pending deletion: debounce pending before reset').toBe(true)
+    expect(pendDelTurn.appliedBefore, 'pending deletion: target still applied before reset').toBe('#tb_fill_2')
+    expect(pendDelTurn.acted, 'pending deletion: _mindbox_reset returns true').toBe(true)
+    expect(pendDelTurn.afterIdx, 'pending deletion: advances history index by +1 (not +2)').toBe(pendDelTurn.beforeIdx + 1)
+    expect(pendDelTurn.pendingAfter, 'pending deletion: pending cleared immediately').toBe(false)
+    expect(pendDelTurn.debouncedAfter, 'pending deletion: _mindboxDebounced false immediately').toBe(false)
+    expect(pendDelTurn.appliedAfter, 'pending deletion: _mindboxApplied empty immediately').toBe('')
+    expect(pendDelTurn.currentFinal, 'pending deletion: entry is final').toBe(true)
+    expect(pendDelTurn.currentUpMark, 'pending deletion: no Up mark').toBeNull()
+    await waitHistorySettled()
+    const pendDelTop = await readState()
+    expect(Math.abs(pendDelTop.scrollTop - (pendDelTop.pageTop ?? -1)), 'pending deletion: settles at pageTop()').toBeLessThanOrEqual(2)
+    await goHistory('back', pendDelTurn.beforeIdx, 'pending deletion')
+    expect(await mindbox(phone).inputValue(), 'pending deletion: Back restores #tb_fill_2').toBe('#tb_fill_2')
+    expect(Math.abs((await readState()).scrollTop - pendDelTurn.liveY), 'pending deletion: Back restores live scroll offset').toBeLessThanOrEqual(2)
+    await goHistory('forward', pendDelTurn.afterIdx, 'pending deletion')
+    expect(await mindbox(phone).inputValue(), 'pending deletion: Forward restores empty').toBe('')
+
+    // Branch: draft over empty entry below header -> delegates to Up (scrolledToTop: true), undone by Down
+    await phone.evaluate(() => {
+      ;(document.activeElement as HTMLElement | null)?.blur?.()
+      window._scroller!().scrollTop = (window._page_top?.() ?? 0) + 250
+    })
+    await waitHistorySettled()
+    const draftOverEmptyTurn = await asUser(
+      phone,
+      offset => {
+        const w = window as unknown as ResetWin
+        const sc = window._scroller!()
+        const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+        const beforeIdx = w._history_index ?? -1
+        ta.focus({ preventScroll: true })
+        ta.setRangeText('tb_draft', 0, ta.value.length, 'end')
+        ta.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: 'tb_draft' }))
+        const pendingBefore = w._editor_change_pending === true
+        const appliedBefore = w._mindboxApplied
+        const pageTop = window._page_top?.() ?? 0
+        sc.scrollTop = pageTop + offset
+        const liveY = sc.scrollTop
+        const acted = window._mindbox_reset!()
+        const afterIdx = w._history_index ?? -1
+        const current = afterIdx >= 0 ? w._history?.[afterIdx] : undefined
+        return {
+          pendingBefore,
+          appliedBefore,
+          pageTop,
+          liveY,
+          acted,
+          beforeIdx,
+          afterIdx,
+          pendingAfter: w._editor_change_pending,
+          debouncedAfter: w._mindboxDebounced,
+          appliedAfter: w._mindboxApplied,
+          boxAfter: ta.value,
+          currentFinal: current?.final ?? null,
+          currentUpMark: current?.scrolledToTop ?? null,
+        }
+      },
+      250,
+    )
+    expect(draftOverEmptyTurn.pendingBefore, 'draft over empty: debounce pending before reset').toBe(true)
+    expect(draftOverEmptyTurn.appliedBefore, 'draft over empty: applied query empty before reset').toBe('')
+    expect(draftOverEmptyTurn.liveY - draftOverEmptyTurn.pageTop, 'draft over empty: started below header').toBeGreaterThanOrEqual(150)
+    expect(draftOverEmptyTurn.acted, 'draft over empty: _mindbox_reset returns true').toBe(true)
+    expect(draftOverEmptyTurn.pendingAfter, 'draft over empty: pending cleared immediately').toBe(false)
+    expect(draftOverEmptyTurn.debouncedAfter, 'draft over empty: _mindboxDebounced false immediately').toBe(false)
+    expect(draftOverEmptyTurn.appliedAfter, 'draft over empty: _mindboxApplied empty immediately').toBe('')
+    expect(draftOverEmptyTurn.boxAfter, 'draft over empty: MindBox empty immediately').toBe('')
+    expect(draftOverEmptyTurn.afterIdx, 'draft over empty: advances index by +1').toBe(draftOverEmptyTurn.beforeIdx + 1)
+    expect(draftOverEmptyTurn.currentFinal, 'draft over empty: Up entry is final').toBe(true)
+    expect(draftOverEmptyTurn.currentUpMark, 'draft over empty: Up mark set for Down undo').toBe(true)
+    await waitHistorySettled()
+    const draftAtTop = await readState()
+    expect(Math.abs(draftAtTop.scrollTop - (draftAtTop.pageTop ?? -1)), 'draft over empty: settles at pageTop()').toBeLessThanOrEqual(2)
+    await phone.keyboard.press('Control+Alt+ArrowDown')
+    await expect.poll(historyIndex, { timeout: 5_000, message: 'draft over empty: Down undoes Up to beforeIdx' }).toBe(draftOverEmptyTurn.beforeIdx)
+    await waitHistorySettled()
+    const afterDraftDown = await readState()
+    expect(await mindbox(phone).inputValue(), 'draft over empty: Down keeps empty MindBox').toBe('')
+    expect(
+      Math.abs(afterDraftDown.scrollTop - draftOverEmptyTurn.liveY),
+      `draft over empty: Down restores scrolled offset within 2 px (expected=${draftOverEmptyTurn.liveY.toFixed(1)}, got=${afterDraftDown.scrollTop.toFixed(1)})`,
+    ).toBeLessThanOrEqual(2)
+
+    // Branch: empty box at top with Forward available -> zero steps and Forward still works;
+    // plus passive call (without user origin) while scrolled down -> returns false, pushes nothing, Forward survives
+    await phone.evaluate(() => {
+      ;(document.activeElement as HTMLElement | null)?.blur?.()
+      window._scroll_to(window._page_top!())
+    })
+    await waitHistorySettled()
+    expect(
+      await asUser(phone, () => (window._item('#tb_fill_3', true) as unknown as { select: () => boolean }).select()),
+      'forward-branch premise: select #tb_fill_3',
+    ).toBe(true)
+    await waitHistorySettled()
+    const fwdBranchIdx = await historyIndex()
+    await goHistory('back', fwdBranchIdx - 1, 'forward-branch setup')
+    const emptyAtTopTurn = await asUser(phone, () => {
+      const w = window as unknown as ResetWin
+      const beforeIdx = w._history_index ?? -1
+      const acted = window._mindbox_reset!()
+      return { acted, beforeIdx, afterIdx: w._history_index ?? -1 }
+    })
+    expect(emptyAtTopTurn.acted, 'empty at top with Forward: _mindbox_reset returns false').toBe(false)
+    expect(emptyAtTopTurn.afterIdx, 'empty at top with Forward: zero history steps').toBe(emptyAtTopTurn.beforeIdx)
+
+    await phone.evaluate(() => {
+      window._scroller!().scrollTop = (window._page_top?.() ?? 0) + 250
+    })
+    await waitHistorySettled()
+    const passiveReset = await phone.evaluate(() => {
+      const w = window as unknown as ResetWin
+      const beforeIdx = w._history_index ?? -1
+      const beforeY = window._scroller!().scrollTop
+      const acted = window._mindbox_reset!()
+      return { acted, beforeIdx, afterIdx: w._history_index ?? -1, beforeY, afterY: window._scroller!().scrollTop }
+    })
+    expect(passiveReset.acted, 'passive _mindbox_reset without user origin returns false').toBe(false)
+    expect(passiveReset.afterIdx, 'passive _mindbox_reset adds no history step').toBe(passiveReset.beforeIdx)
+    expect(Math.abs(passiveReset.afterY - passiveReset.beforeY), 'passive _mindbox_reset does not scroll').toBeLessThanOrEqual(2)
+
+    await goHistory('forward', fwdBranchIdx, 'empty at top with Forward')
+    expect(await mindbox(phone).inputValue(), 'empty at top with Forward: Forward still restores #tb_fill_3').toBe('#tb_fill_3')
+    expect(await asUser(phone, () => window._mindbox_reset!()), 'cleanup after reset branches').toBe(true)
+    await phone.evaluate(() => {
+      ;(document.activeElement as HTMLElement | null)?.blur?.()
+      window._scroll_to(window._page_top!())
+    })
+    await waitHistorySettled()
+
     await phone.evaluate(() => void window._create('/_zoom 0.85', { command: true }))
     await expect.poll(() => phone.evaluate(() => parseFloat(getComputedStyle(document.querySelector<HTMLElement>('.items')!).zoom) || 1), { timeout: 10_000 }).toBeCloseTo(0.85, 2)
     await waitFrames()
@@ -2252,6 +2648,9 @@ test('iPhone setup: Page mode with hide-top-edge adopts the measured top band di
     expect(await phone.evaluate(() => document.activeElement?.id ?? ''), 'Body unfocused _mindbox_clear does not steal focus').toBe('')
     await waitHistorySettled()
     await clearEmptyNoop('Body post-clear empty')
+    await checkResetFromScrolledQuery('Body mode', '#tb_fill_1')
+    await phone.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await waitHistorySettled()
 
     // 4. Page mode with hide-top-edge ON and band = 0: plain top 0
     await setBand(0)

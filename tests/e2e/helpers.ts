@@ -39,6 +39,7 @@ declare global {
     _decrypt_bytes: (cipher: Uint8Array) => Promise<Uint8Array> // the application bytes wrapper (v0 and v1)
     _create: (text: string, options?: object, attr?: Record<string, unknown> | null) => unknown
     _mindbox_clear?: () => boolean
+    _mindbox_reset?: () => boolean
     _exists: (name: string) => boolean
     _scroll_to: (y: number) => void
     _page_top?: () => number
