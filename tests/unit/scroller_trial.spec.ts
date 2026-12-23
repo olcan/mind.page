@@ -497,16 +497,22 @@ test('showBrowserScrollerChooser DOM handlers enforce trusted clicks, pre-fill s
     const root = body.find(el => el.id === SCROLLER_CHOOSER_ID)!
     const byChoice = (c: string) => root.find(el => el.attrs.get('data-scroller-choice') === c)
     const byOpt = (o: string) => root.find(el => el.attrs.get('data-scroller-opt') === o)!
+    const desc = () => root.find(el => el.textContent.startsWith('Choose before the notebook starts.'))!
     const notice = () => root.find(el => el.attrs.has('data-scroller-notice'))!
     const key = (k: string) => { for (const fn of [...(docListeners.get('keydown') ?? [])]) fn({ key: k, preventDefault() {} }) }
-    return { promise, root, byChoice, byOpt, notice, key }
+    return { promise, root, desc, byChoice, byOpt, notice, key }
   }
+  const baseDesc =
+    'Choose before the notebook starts. "Use ... once" applies to this load only. "Remember Page" saves your switches here (browser and Home Screen icons keep separate storage).'
+  const pendingSentence =
+    "A remembered Page start hasn't been confirmed yet. If new loads keep opening in Body, choose Remember Page again or Reset to Body."
 
   try {
     // Pre-filled switches, synthetic clicks blocked on Page/Remember/Reset, Escape leaves storage alone
     const loc1 = makeStorage({ [SCROLLER_PREF_KEY]: prefJson(null, true, false) })
     const m1 = mount({ savedPref: parseScrollerPref(prefJson(null, true, false)), hasSavedKey: true }, loc1.storage)
     expect([m1.byOpt('hide-top-edge').checked, m1.byOpt('hide-modal-backdrop').checked, !!m1.byChoice('reset')]).toEqual([true, false, true])
+    expect(m1.desc().textContent, 'ready saved choice omits unconfirmed-start sentence').toBe(baseDesc)
     m1.byChoice('page')!.dispatch('click', { isTrusted: false })
     m1.byChoice('remember')!.dispatch('click', { isTrusted: false })
     m1.byChoice('reset')!.dispatch('click', { isTrusted: false })
@@ -537,6 +543,7 @@ test('showBrowserScrollerChooser DOM handlers enforce trusted clicks, pre-fill s
     // No saved pref + Use Body once stays silent (reason: null)
     const locOneOff = makeStorage()
     const mOneOff = mount({ hasSavedKey: false }, locOneOff.storage)
+    expect(mOneOff.desc().textContent, 'no saved choice omits unconfirmed-start sentence').toBe(baseDesc)
     mOneOff.byChoice('body')!.dispatch('click', {})
     expect(await mOneOff.promise).toEqual({ state: BODY_SCROLLER_STATE, pendingRaw: null, reason: null })
 
@@ -552,7 +559,13 @@ test('showBrowserScrollerChooser DOM handlers enforce trusted clicks, pre-fill s
     })
     expect(locOk.data.get(SCROLLER_PREF_KEY)).toBe(prefJson('att-dom', true, false))
 
+    const mPending = mount({ savedPref: parseScrollerPref(prefJson('att-dom', true, false)), hasSavedKey: true }, locOk.storage)
+    expect(mPending.desc().textContent, 'pending saved choice explains unconfirmed start').toBe(`${baseDesc} ${pendingSentence}`)
+    mPending.byChoice('body')!.dispatch('click', {})
+    expect(await mPending.promise).toEqual({ state: BODY_SCROLLER_STATE, pendingRaw: null, reason: 'chooser' })
+
     const mReset = mount({ hasSavedKey: true }, locOk.storage)
+    expect(mReset.desc().textContent, 'unparsed saved key omits unconfirmed-start sentence').toBe(baseDesc)
     mReset.byChoice('reset')!.dispatch('click', { isTrusted: true })
     expect(await mReset.promise).toEqual({ state: BODY_SCROLLER_STATE, pendingRaw: null, reason: null })
     expect(locOk.data.has(SCROLLER_PREF_KEY)).toBe(false)

@@ -549,7 +549,11 @@ export function showBrowserScrollerChooser(opts: ScrollerChooserOptions): Promis
       title.style.cssText = 'font-size:17px;font-weight:600;margin:0 0 6px 0;'
 
       const desc = document.createElement('p')
-      desc.textContent = 'Choose before the notebook starts. "Use ... once" applies to this load only. "Remember Page" saves your switches here (browser and Home Screen icons keep separate storage).'
+      desc.textContent =
+        'Choose before the notebook starts. "Use ... once" applies to this load only. "Remember Page" saves your switches here (browser and Home Screen icons keep separate storage).' +
+        (opts.savedPref?.attempt
+          ? " A remembered Page start hasn't been confirmed yet. If new loads keep opening in Body, choose Remember Page again or Reset to Body."
+          : '')
       desc.style.cssText = 'margin:0 0 14px 0;color:#b8b8c0;font-size:14px;'
 
       const makeOption = (attr: string, labelText: string, checked: boolean) => {

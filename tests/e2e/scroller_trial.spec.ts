@@ -3261,6 +3261,7 @@ test('remembered Page flow: real taps with both options, reload, ?scroller=body 
     await openChooser()
     await expect(chooser.locator('[data-scroller-choice="reset"]')).toHaveCount(0)
     await expect(chooser).toContainText('here')
+    await expect(chooser).not.toContainText("A remembered Page start hasn't been confirmed yet.")
     await chooser.locator('[data-scroller-opt="hide-top-edge"]').check()
     await chooser.locator('[data-scroller-opt="hide-modal-backdrop"]').check()
     expect(
@@ -3336,6 +3337,15 @@ test('remembered Page flow: real taps with both options, reload, ?scroller=body 
 
     // 4. Chooser pre-fills switches; synthetic Reset refused; real Reset clears + clean reload stays Body and silent
     await openChooser()
+    await expect(
+      chooser.locator('p').filter({
+        hasText:
+          "A remembered Page start hasn't been confirmed yet. If new loads keep opening in Body, choose Remember Page again or Reset to Body.",
+      }),
+    ).toBeVisible()
+    if (process.env.SCROLLER_CHOOSER_SHOT) {
+      await page.screenshot({ path: process.env.SCROLLER_CHOOSER_SHOT })
+    }
     await expect(chooser.locator('[data-scroller-opt="hide-top-edge"]')).toBeChecked()
     await expect(chooser.locator('[data-scroller-opt="hide-modal-backdrop"]')).toBeChecked()
     expect(
