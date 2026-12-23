@@ -5372,7 +5372,7 @@
     for (const hold of deleteHolds.entries()) {
       if (hold.id && listed.has(hold.id)) continue
       if (hold.id) listed.add(hold.id)
-      entries.push({ name: hold.name || unsavedName('', ''), state: 'deleting' })
+      entries.push({ name: hold.name || unsavedName('', ''), state: hold.state })
     }
     for (const hold of reloadHolds) {
       if (hold.id && listed.has(hold.id)) continue
@@ -5410,17 +5410,23 @@
   function onBeforeUnload(e) {
     if (reloading_after_restore) return // no browser discard prompt on top of the restore's own
     const hasUnsaved = processed && items.some(unsaved)
-    const hasDeletes = deleteHolds.hasAny()
-    if (!hasUnsaved && !hasDeletes && !reloadHolds.size) return
-    // (the box is asked for by an unsaved text, a pending owner delete, or a standing push hold; once
-    // it is, the list for a kept page names what the app's own reload question names: saves that are
-    // not finished, pending deletes, and held pushes too)
+    const hasLocalHolds = deleteHolds.hasAny()
+    if (!hasUnsaved && !hasLocalHolds && !reloadHolds.size) return
+    const holdEntries = hasLocalHolds ? deleteHolds.entries() : []
+    const hasDeletes = holdEntries.some(h => h.state == 'deleting')
+    const hasCommands = holdEntries.some(h => h.state == 'commanding')
+    // (the box is asked for by an unsaved text, a pending owner delete or command, or a standing push
+    // hold; once it is, the list for a kept page names what the app's own reload question names)
     listUnsavedIfKept(unsavedEntries(item => unsaved(item) || hasLocalIntent(item)))
     const msg = hasUnsaved
       ? 'Discard unsaved changes?'
-      : hasDeletes
+      : hasDeletes && !hasCommands
         ? 'Leave with deletes pending?'
-        : 'Leave with pushes pending?'
+        : hasCommands && !hasDeletes && !reloadHolds.size
+          ? 'Leave with commands pending?'
+          : hasCommands
+            ? 'Leave with work pending?'
+            : 'Leave with pushes pending?'
     // see https://stackoverflow.com/a/7317311
     e.returnValue = msg // gecko + ie
     return msg // gecko + webkit, safari, chrome, etc
@@ -7711,7 +7717,7 @@
           return alert(`/_signin_trial: ${signInTrialLabel || `default popup (${signInConfig.authDomain})`}. Usage: /_signin_trial redirect | own-popup | off`)
         }
         if (reloading || signingIn || signingOut || pageRecovering() || clearingFirestoreCache || firestore_shutdown_prompted || hasPendingUnloadWork()) {
-          return alert('/_signin_trial: wait until sign-in, reload, recovery, edits, deletes, or pushes finish.')
+          return alert('/_signin_trial: wait until sign-in, reload, recovery, edits, deletes, commands, or pushes finish.')
         }
         const mode: SignInParamValue | null = arg === 'off' ? null : arg
         const nextUrl = buildSignInTrialUrl(location.href, mode)
@@ -7779,7 +7785,7 @@
           // Reuse reloadOnRequest's clean-branch predicate plus owed hidden-store saves: refuse rather than
           // offering a cancelable discard prompt or dropping a queued/in-flight store save.
           if (hasPendingUnloadWork()) {
-            return alert('/_scroller: save edits and wait for pending saves, deletes, or pushes before switching scroller.')
+            return alert('/_scroller: save edits and wait for pending saves, deletes, commands, or pushes before switching scroller.')
           }
           const bodyOverride = hasScrollerBodyOverride(location.search)
           const stale = staleScrollerItems(items)
@@ -12797,7 +12803,7 @@
 
   function navigateSignInUrl(mode: SignInParamValue | null) {
     if (hasPendingUnloadWork()) {
-      _modal_alert('Save edits and wait for pending saves, deletes, or pushes before switching sign-in mode.')
+      _modal_alert('Save edits and wait for pending saves, deletes, commands, or pushes before switching sign-in mode.')
       return false
     }
     // Release the auth transition guard and clear stored markers, keeping signInRecovery active while user is absent.
@@ -12842,7 +12848,7 @@
       return
     }
     if (hasPendingUnloadWork()) {
-      _modal_alert('Save edits and wait for pending saves, deletes, or pushes before signing in.')
+      _modal_alert('Save edits and wait for pending saves, deletes, commands, or pushes before signing in.')
       return
     }
     signingIn = signInRecovery = true
@@ -15464,18 +15470,27 @@
     if (anonymous) throw new Error('enqueueHiddenDocument called on anonymous account')
     if (typeof name != 'string' || !name) throw new Error('enqueueHiddenDocument: name required')
     if (id != null && (typeof id != 'string' || !id)) throw new Error('enqueueHiddenDocument: invalid id')
-    const text = JSON.stringify({ name, item })
-    await acquireV0Secret(true /* new_phrase */)
-    const data = await encryptItem({ hidden: true, time: Date.now(), attr: null, text })
-    if (typeof data.cipher != 'string') throw new Error('enqueueHiddenDocument: document not encrypted')
-    if (new TextEncoder().encode(data.cipher).length > HIDDEN_DOCUMENT_CAP)
-      throw new Error(`document too large (over ${HIDDEN_DOCUMENT_CAP} encrypted bytes)`)
-    fenceV1Item(data)
-    const docId = id ?? doc(collection(getFirestore(firebase), 'items')).id
-    // setDoc AT the id: a retry with the same id after a terminal failure rewrites that document
-    // instead of creating a second one; the plaintext user field is required for creates
-    const written = setDoc(doc(getFirestore(firebase), 'items', docId), { ...data, user: user.uid })
-    return { id: docId, written }
+    const hold = deleteHolds.beginCommand()
+    try {
+      const text = JSON.stringify({ name, item })
+      await acquireV0Secret(true /* new_phrase */)
+      const data = await encryptItem({ hidden: true, time: Date.now(), attr: null, text })
+      if (typeof data.cipher != 'string') throw new Error('enqueueHiddenDocument: document not encrypted')
+      if (new TextEncoder().encode(data.cipher).length > HIDDEN_DOCUMENT_CAP)
+        throw new Error(`document too large (over ${HIDDEN_DOCUMENT_CAP} encrypted bytes)`)
+      fenceV1Item(data)
+      if (!hold.isLive() || !user?.uid) throw new Error('enqueueHiddenDocument: superseded')
+      const db = getFirestore(firebase)
+      const docId = id ?? doc(collection(db, 'items')).id
+      // setDoc AT the id: a retry with the same id after a terminal failure rewrites that document
+      // instead of creating a second one; the plaintext user field is required for creates
+      const written = setDoc(doc(db, 'items', docId), { ...data, user: user.uid })
+      hold.arm(db, written)
+      return { id: docId, written }
+    } catch (e) {
+      hold.cancel()
+      throw e
+    }
   }
 
   function hiddenItemChangedRemotely(name, change_type) {

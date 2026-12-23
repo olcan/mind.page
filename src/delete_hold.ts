@@ -1,13 +1,22 @@
-// Scoped reload holds for owner deletes in `deleteItem` (row 1 only; not pre-ack creates).
-// One microtask batches synchronous deletes per client behind a fresh `onSnapshotsInSync` barrier;
-// a positively persistent client finishes only its own group, else holds stand until settlement or
-// teardown. Fatal clears disarm without calling back into the SDK.
+// Scoped reload holds for owner deletes (`deleteItem`) and queued agent commands
+// (`enqueueHiddenDocument`). Commands wait unarmed until `setDoc` is issued, then join the same
+// microtask-batched `onSnapshotsInSync` barrier per client; a positively persistent client finishes
+// only its own group, else holds stand until settlement or teardown. Fatal clears disarm without
+// calling back into the SDK.
 
-export type DeleteHoldEntry = { readonly id: string; readonly name: string }
+export type DeleteHoldState = 'deleting' | 'commanding'
+export type DeleteHoldEntry = { readonly id: string; readonly name: string; readonly state: DeleteHoldState }
 type Group = { readonly db: unknown; readonly items: Set<DeleteHoldEntry>; active: boolean; skipStop?: boolean; stop?: (() => void) | null }
+
+export interface CommandHoldHandle {
+  isLive: () => boolean
+  cancel: () => void
+  arm: (db: unknown, written: Promise<unknown>) => void
+}
 
 export interface DeleteHoldController {
   take: (db: unknown, id: string, name?: string) => () => void
+  beginCommand: () => CommandHoldHandle
   clear: (skipUnsubscribe?: boolean) => void
   hasAny: () => boolean
   entries: () => DeleteHoldEntry[]
@@ -28,6 +37,7 @@ const stopQuietly = (fn?: (() => void) | null) => {
 
 export function createDeleteHoldController(registerSyncObserver: (db: unknown, cb: () => void) => () => void): DeleteHoldController {
   const groups = new Set<Group>()
+  const waiting = new Set<DeleteHoldEntry>()
   let pending: Group | null = null
 
   const retire = (group: Group, callUnsub: boolean) => {
@@ -63,8 +73,7 @@ export function createDeleteHoldController(registerSyncObserver: (db: unknown, c
     } else group.stop = stop
   }
 
-  const take = (db: unknown, id: string, name = ''): (() => void) => {
-    const item: DeleteHoldEntry = { id: String(id ?? ''), name: String(name ?? '') }
+  const addToGroup = (db: unknown, item: DeleteHoldEntry): (() => void) => {
     let group = pending
     if (!group || group.db !== db) {
       const fresh: Group = { db, items: new Set(), active: db != null }
@@ -83,7 +92,30 @@ export function createDeleteHoldController(registerSyncObserver: (db: unknown, c
     }
   }
 
+  const take = (db: unknown, id: string, name = ''): (() => void) =>
+    addToGroup(db, { id: String(id ?? ''), name: String(name ?? ''), state: 'deleting' })
+
+  const beginCommand = (): CommandHoldHandle => {
+    const entry: DeleteHoldEntry = { id: '', name: 'Agent command', state: 'commanding' }
+    waiting.add(entry)
+    let releaseArmed: (() => void) | null = null
+    return {
+      isLive: () => waiting.has(entry),
+      cancel: () => {
+        if (waiting.delete(entry)) return
+        releaseArmed?.()
+      },
+      arm: (db: unknown, written: Promise<unknown>) => {
+        if (!waiting.delete(entry)) return
+        const release = addToGroup(db, entry)
+        releaseArmed = release
+        void written.then(release, release)
+      },
+    }
+  }
+
   const clear = (skipUnsubscribe = false) => {
+    waiting.clear()
     const detached = [...groups]
     pending = null
     groups.clear()
@@ -101,9 +133,10 @@ export function createDeleteHoldController(registerSyncObserver: (db: unknown, c
 
   return {
     take,
+    beginCommand,
     clear,
-    hasAny: () => groups.size > 0,
-    entries: () => [...groups].flatMap(group => [...group.items]),
+    hasAny: () => groups.size > 0 || waiting.size > 0,
+    entries: () => [...[...groups].flatMap(group => [...group.items]), ...waiting],
   }
 }
 

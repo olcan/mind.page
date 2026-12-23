@@ -188,6 +188,33 @@ test('pending deletes render as being deleted, escape a hostile name, and format
   }
 })
 
+test('pending agent commands render as being sent, escape hostile names, and format command-only vs mixed lists', () => {
+  const hostile = '<img src=x onerror="window.__hit=1"> https://evil.example/c'
+  const cmdHostile = [entry(hostile, 'commanding')]
+  const html = unsavedListHtml(cmdHostile)
+  expect(html.includes('\n') || html.includes('://')).toBe(false)
+  expect(tags(html)).toEqual(['ul', 'li', 'span', '/span', 'span', '/span', '/li', '/ul'])
+  expect(html).toContain(`<span class="name">${unsavedText(hostile)}</span> <span class="state" style="opacity:0.6">(being sent)</span>`)
+
+  const oneCmd = [entry('Agent command', 'commanding')]
+  const twoCmds = [entry('Agent command', 'commanding'), entry('Agent command', 'commanding')]
+  expect(unsavedListHtml(oneCmd)).toContain('<span class="name">Agent command</span> <span class="state" style="opacity:0.6">(being sent)</span>')
+
+  const cases: Array<[UnsavedEntry[], string, string]> = [
+    [oneCmd, 'Reload with one command pending?', 'When the page was about to go, one command was pending:'],
+    [twoCmds, 'Reload with 2 commands pending?', 'When the page was about to go, 2 commands were pending:'],
+    [[...oneCmd, entry('#d1', 'deleting')], 'Reload with work pending?', 'When the page was about to go, there was pending work:'],
+    [[...oneCmd, entry('#p1', 'pushing')], 'Reload with work pending?', 'When the page was about to go, there was pending work:'],
+    [[...oneCmd, entry('#d1', 'deleting'), entry('#p1', 'pushing')], 'Reload with work pending?', 'When the page was about to go, there was pending work:'],
+    [[entry('#a', 'editing'), ...oneCmd], 'Reload and discard unsaved changes?', 'When the page was about to go, there was pending work:'],
+    [[entry('#a', 'unsaved'), ...oneCmd, entry('#d1', 'deleting')], 'Reload and discard unsaved changes?', 'When the page was about to go, there was pending work:'],
+  ]
+  for (const [list, q, n] of cases) {
+    expect(reloadQuestion(list)).toBe(`${q}\n\n${unsavedListHtml(list)}`)
+    expect(unsavedNotice(list)).toBe(`${n}\n\n${unsavedListHtml(list)}`)
+  }
+})
+
 test('hasChangedAttrs: live vs saved attributes, defaults, fixed owner vs visitor, key/index changes, restoration, and ignored fields', () => {
   const own = { readonly: false, fixed: false, equal: _.isEqual }
   const fixedOwner = { readonly: false, fixed: true, equal: _.isEqual }

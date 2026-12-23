@@ -1,5 +1,6 @@
 import { expect, test, type Page, type Route } from '@playwright/test'
 import { focusMindbox, mindbox } from './editor_helpers.js'
+import { decryptWithSecret } from '../../src/crypto.js'
 import { PUBLISHER_UID, SCROLLER_CHOOSER_ID, SCROLLER_INVITE_KEY, SCROLLER_PREF_KEY } from '../../src/scroller_trial.js'
 import {
   ADMIN,
@@ -261,7 +262,7 @@ test('lifecycle: /_scroller refuses ineligible/dirty/pending/owed-hidden/stale s
         release()
       }
     })
-    expect(holdAlert).toContain('pending saves, deletes, or pushes')
+    expect(holdAlert).toContain('pending saves, deletes, commands, or pushes')
     expect(await page.evaluate(k => sessionStorage.getItem(k), SCROLLER_INVITE_KEY)).toBeNull()
 
     // 3d. Refused when an installed scroller-aware item is outdated (lacks window._scroller?.())
@@ -3124,7 +3125,7 @@ test('delete hold: blocks /_scroller, beforeunload, and window._reload while Ind
       ['#dh_target', SCROLLER_INVITE_KEY] as const,
     )
     expect(sameTurn.deleted, 'delete(false) returns true').toBe(true)
-    expect(sameTurn.scrollerAlert, '/_scroller refuses pending delete').toContain('pending saves, deletes, or pushes')
+    expect(sameTurn.scrollerAlert, '/_scroller refuses pending delete').toContain('pending saves, deletes, commands, or pushes')
     expect(sameTurn.invite, 'no scroller invite written').toBeNull()
     expect(sameTurn.initTime, 'initialization unchanged after /_scroller refusal').toBe(initBefore)
 
@@ -3314,7 +3315,7 @@ test('unshare hold: guards same-turn unshare across beforeunload, /_scroller, an
       return { unload: String(ev.returnValue ?? ''), scrollerAlert, invite }
     }, SCROLLER_INVITE_KEY)
     expect(sameTurn.unload, 'same-turn unshare asks on beforeunload').toBe('Discard unsaved changes?')
-    expect(sameTurn.scrollerAlert, 'same-turn unshare refuses /_scroller').toContain('pending saves, deletes, or pushes')
+    expect(sameTurn.scrollerAlert, 'same-turn unshare refuses /_scroller').toContain('pending saves, deletes, commands, or pushes')
     expect(sameTurn.invite, 'same-turn refusal writes no scroller invite').toBeNull()
     const modal = page.locator('.background.visible .modal')
     await expect(modal, 'same-turn _reload() opens named reload question').toContainText('Reload and discard unsaved changes?', { timeout: 5_000 })
@@ -3409,6 +3410,305 @@ test('unshare hold: guards same-turn unshare across beforeunload, /_scroller, an
     expect(await askBeforeUnload(), 'guard clean after Escape return save settles').toBe('')
     expect(pageErrors, 'no unexpected pageerrors').toEqual([])
   } finally {
+    settling = true
+    await page.unroute(/Firestore\/Write\/channel/).catch(() => {})
+    releaseWrites()
+    await ctx.close()
+    await cleanupAccount(adminSnapshot)
+  }
+})
+
+test('command hold: protects enqueue through encryption and IndexedDB commit, releases on failure and on persistent local commit before Write ack, and finishes delivery after reload', async ({
+  browser,
+  browserName,
+}) => {
+  const adminSnapshot = await snapshotAccount(ADMIN.uid)
+  let settling = false
+  const pageErrors: string[] = []
+  const isAbort = makeWebKitAbortFilter(browserName, () => settling)
+  const ctx = await browser.newContext()
+  const page = await ctx.newPage()
+  page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+
+  let holdingWrites = false
+  let releaseWritesFn: (() => void) | null = null
+  let writeFailSafe: ReturnType<typeof setTimeout> | null = null
+  const writeGate = new Promise<void>(resolve => (releaseWritesFn = resolve))
+  const releaseWrites = () => {
+    if (writeFailSafe) clearTimeout(writeFailSafe)
+    writeFailSafe = null
+    holdingWrites = false
+    releaseWritesFn?.()
+  }
+  let reloadCancel: Promise<boolean | null> | null = null
+
+  try {
+    await prepareAdminPersonal(page)
+    await page.evaluate(() => {
+      window._create('#ch_anchor keeps cached snapshot non-empty')
+    })
+    await waitWritesSettled(page, '#ch_anchor')
+    const anchorId = await page.evaluate(async () => {
+      const a = window._item('#ch_anchor', true)!
+      await window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase))
+      return String(a.saved_id)
+    })
+
+    const askBeforeUnload = () =>
+      page.evaluate(() => {
+        const event = document.createEvent('BeforeUnloadEvent')
+        event.initEvent('beforeunload', false, true)
+        window.dispatchEvent(event)
+        return String(event.returnValue ?? '')
+      })
+    expect(await askBeforeUnload(), 'clean page has no unload prompt').toBe('')
+
+    // Pre-check: preparation failure (size cap) on a still-signed-in page releases the hold cleanly
+    const capErr = await page.evaluate(async taskId => {
+      const w = window as unknown as {
+        _enqueue_hidden_document: (name: string, item: Record<string, unknown>) => Promise<unknown>
+        _readonly: boolean
+        _user: { uid: string }
+      }
+      try {
+        await w._enqueue_hidden_document('task_command_oversize', {
+          task: taskId,
+          id: 'oversize',
+          kind: 'takeback',
+          body: 'x'.repeat(300_000),
+        })
+        return { error: null, readonly: w._readonly, uid: w._user?.uid ?? null }
+      } catch (e) {
+        return { error: String((e as Error)?.message ?? e), readonly: w._readonly, uid: w._user?.uid ?? null }
+      }
+    }, anchorId)
+    expect(capErr.error, 'oversize command rejects before setDoc').toMatch(/document too large/)
+    expect(capErr.readonly, 'page remains signed in after size-cap error').toBe(false)
+    expect(capErr.uid, 'principal unchanged after size-cap error').toBe(ADMIN.uid)
+    expect(await askBeforeUnload(), 'preparation failure leaves unload guard clean').toBe('')
+
+    // Gate 1: hold Write POSTs separately from storage with bounded fail-safe
+    await page.route(/Firestore\/Write\/channel/, async (route: Route) => {
+      if (holdingWrites && route.request().method() === 'POST') {
+        await writeGate
+        await route.abort().catch(() => {})
+        return
+      }
+      await route.continue()
+    })
+    holdingWrites = true
+    writeFailSafe = setTimeout(() => releaseWritesFn?.(), 25_000)
+
+    // Gate 2: hold a granted competing IndexedDB readwrite transaction with explicit release and bounded fail-safe
+    await page.evaluate(async failSafeMs => {
+      const dbs = (await indexedDB.databases()).filter(d => d.name?.startsWith('firestore/'))
+      if (!dbs.length) throw new Error('no firestore IndexedDB found')
+      let released = false
+      const deadline = Date.now() + failSafeMs
+      ;(window as unknown as { __ch_release_idb?: () => void }).__ch_release_idb = () => { released = true }
+      await Promise.all(
+        dbs.map(
+          info =>
+            new Promise<void>((resolve, reject) => {
+              const req = indexedDB.open(info.name!)
+              req.onerror = () => reject(req.error)
+              req.onsuccess = () => {
+                const db = req.result
+                const names = Array.from(db.objectStoreNames)
+                const tx = db.transaction(names, 'readwrite')
+                const store = tx.objectStore(names[0])
+                let granted = false
+                const pump = () => {
+                  if (!granted) { granted = true; resolve() }
+                  if (!released && Date.now() < deadline) store.count().onsuccess = pump
+                }
+                store.count().onsuccess = pump
+                tx.oncomplete = () => db.close()
+                tx.onabort = () => db.close()
+              }
+            }),
+        ),
+      )
+    }, 20_000)
+
+    // Gate 3: hold crypto.subtle.encrypt one-shot with explicit release and bounded fail-safe
+    await page.evaluate(failSafeMs => {
+      const w = window as unknown as { __ch_enc_hit?: boolean; __ch_release_enc?: () => void }
+      const subtle = crypto.subtle
+      const orig = subtle.encrypt.bind(subtle)
+      let released = false
+      let releaseFn: (() => void) | null = null
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const restore = () => {
+        if (timer) clearTimeout(timer)
+        timer = null
+        try { delete (subtle as unknown as { encrypt?: unknown }).encrypt } catch {}
+      }
+      w.__ch_enc_hit = false
+      w.__ch_release_enc = () => {
+        released = true
+        restore()
+        const fn = releaseFn
+        releaseFn = null
+        fn?.()
+      }
+      let used = false
+      Object.defineProperty(subtle, 'encrypt', {
+        configurable: true,
+        writable: true,
+        value: async (...args: Parameters<SubtleCrypto['encrypt']>) => {
+          if (!used) {
+            used = true
+            restore()
+            w.__ch_enc_hit = true
+            if (!released) {
+              await new Promise<void>(resolve => {
+                releaseFn = resolve
+                timer = setTimeout(() => {
+                  releaseFn = null
+                  resolve()
+                }, failSafeMs)
+              })
+            }
+          }
+          return orig(...args)
+        },
+      })
+    }, 20_000)
+
+    // 1. Same JS turn before any await: start command, require /_scroller refusal with no invite; then verify encryption gate and _reload() question
+    const cmdId = 'ch' + Date.now().toString(16)
+    const initBefore = await page.evaluate(() => window._init_time)
+    const sameTurn = await page.evaluate(
+      ([taskId, cid, invKey]) => {
+        const w = window as unknown as {
+          _enqueue_hidden_document: (name: string, item: Record<string, unknown>) => Promise<{ id: string; written: Promise<unknown> }>
+          __ch_doc_id?: string | null
+          __ch_written?: string | null
+          __ch_err?: string | null
+        }
+        w.__ch_doc_id = null
+        w.__ch_written = null
+        w.__ch_err = null
+        void w
+          ._enqueue_hidden_document('task_command_' + cid, { task: taskId, id: cid, kind: 'takeback', epoch: 0, at: Date.now() })
+          .then(
+            res => {
+              w.__ch_doc_id = res.id
+              void res.written.then(
+                () => { w.__ch_written = 'resolved' },
+                err => { w.__ch_written = 'rejected:' + String((err as Error)?.message ?? err) },
+              )
+            },
+            err => { w.__ch_err = String((err as Error)?.message ?? err) },
+          )
+        return {
+          scrollerAlert: window._create('/_scroller', { command: true, return_alerts: true }) as string,
+          invite: sessionStorage.getItem(invKey),
+          initTime: window._init_time,
+        }
+      },
+      [anchorId, cmdId, SCROLLER_INVITE_KEY] as const,
+    )
+    expect(sameTurn.scrollerAlert, 'same-turn /_scroller refuses pending command').toContain('pending saves, deletes, commands, or pushes')
+    expect(sameTurn.invite, 'same-turn refusal writes no scroller invite').toBeNull()
+    expect(sameTurn.initTime, 'initialization unchanged after /_scroller refusal').toBe(initBefore)
+
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __ch_enc_hit?: boolean }).__ch_enc_hit === true), {
+        message: 'command reached encryption gate',
+        timeout: 10_000,
+      })
+      .toBe(true)
+
+    const modal = page.locator('.background.visible .modal')
+    reloadCancel = page
+      .evaluate(() => (window as unknown as { _reload: () => Promise<boolean> })._reload())
+      .catch(() => null)
+    await expect(modal, 'window._reload() prompts during held encryption').toContainText('Reload with one command pending?', { timeout: 5_000 })
+    await expect(modal.locator('.unsaved-items li')).toHaveText(['Agent command (being sent)'])
+    await modal.locator('.button.cancel', { hasText: /^Cancel$/ }).click()
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+    expect(await reloadCancel, 'Cancel returns false').toBe(false)
+    reloadCancel = null
+    expect(await page.evaluate(() => window._init_time), 'Cancel does not navigate').toBe(initBefore)
+
+    // 2. Release encryption ONLY into blocked IndexedDB: enqueue returns while storage is blocked; unload & kept-page notice list the command
+    await page.evaluate(() => (window as unknown as { __ch_release_enc?: () => void }).__ch_release_enc?.())
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __ch_doc_id?: string | null }).__ch_doc_id ?? null), {
+        message: 'enqueue returned doc id while IndexedDB stays blocked',
+        timeout: 10_000,
+      })
+      .toBeTruthy()
+    const docId = (await page.evaluate(() => (window as unknown as { __ch_doc_id?: string | null }).__ch_doc_id))!
+    expect(await page.evaluate(() => (window as unknown as { __ch_err?: string | null }).__ch_err), 'no enqueue error').toBeNull()
+    expect(await page.evaluate(() => (window as unknown as { __ch_written?: string | null }).__ch_written), 'written still pending while storage blocked').toBeNull()
+
+    expect(await askBeforeUnload(), 'beforeunload asks while storage is blocked').toBe('Leave with commands pending?')
+    await expect(modal, 'delayed kept-page notice opens after cancelled unload').toBeVisible({ timeout: 5_000 })
+    await expect(modal).toContainText('When the page was about to go, one command was pending:')
+    await expect(modal.locator('.unsaved-items li')).toHaveText(['Agent command (being sent)'])
+    await modal.locator('.button.confirm', { hasText: /^OK$/ }).click()
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+
+    // 3. Release storage ONLY (Write POSTs remain blocked): guard clears at local commit while written stays pending and server doc is absent
+    await page.evaluate(() => (window as unknown as { __ch_release_idb?: () => void }).__ch_release_idb?.())
+    await expect
+      .poll(() => askBeforeUnload(), { message: 'guard clears on local commit while Write POSTs stay blocked', timeout: 10_000 })
+      .toBe('')
+    expect(await page.evaluate(() => (window as unknown as { __ch_written?: string | null }).__ch_written), 'written remains unsettled while Write POSTs are held').toBeNull()
+    expect((await firestore().collection('items').doc(docId).get()).exists, 'command absent on emulator before writes unblock').toBe(false)
+
+    const seenDialogs: string[] = []
+    const onDialog = async (d: { type: () => string; accept: () => Promise<void> }) => { seenDialogs.push(d.type()); await d.accept() }
+    page.on('dialog', onDialog)
+    settling = true
+    const loadP = page.waitForEvent('load', { timeout: 30_000 })
+    await page.evaluate(() => void (window as unknown as { _reload: () => Promise<boolean> })._reload()).catch(() => {})
+    await loadP
+    page.off('dialog', onDialog)
+    expect(seenDialogs, 'no browser dialog on post-commit requested reload').toEqual([])
+
+    await waitForApp(page)
+    await expect(page.locator('.loading.visible')).toBeHidden({ timeout: 30_000 })
+    expect(await page.evaluate(() => window._init_time), 'new initialization after requested reload').not.toBe(initBefore)
+    expect((await firestore().collection('items').doc(docId).get()).exists, 'command still absent on emulator before writes unblock').toBe(false)
+
+    // 4. Restore writes and verify the exact returned document ID and decrypted command payload reach the emulator
+    await page.unroute(/Firestore\/Write\/channel/)
+    releaseWrites()
+    await expect.poll(() => page.evaluate(() => !!window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    settling = false
+    await expect
+      .poll(async () => (await firestore().collection('items').doc(docId).get()).exists, {
+        message: 'command document arrives on emulator after writes unblock',
+        timeout: 30_000,
+      })
+      .toBe(true)
+    const raw = (await firestore().collection('items').doc(docId).get()).data()!
+    expect([raw.hidden, raw.text, raw.user], 'command stored encrypted under owner account').toEqual([true, null, ADMIN.uid])
+    const wrapper = JSON.parse(JSON.parse(await decryptWithSecret(raw.cipher as string, ADMIN_SECRET)).text)
+    expect(wrapper.name, 'command wrapper name matches command id').toBe('task_command_' + cmdId)
+    expect(wrapper.item, 'decrypted command payload preserves id, task, and kind').toMatchObject({
+      id: cmdId,
+      task: anchorId,
+      kind: 'takeback',
+      epoch: 0,
+    })
+    expect(pageErrors, 'no unexpected pageerrors').toEqual([])
+  } finally {
+    await page
+      .evaluate(() => {
+        const w = window as unknown as { __ch_release_enc?: () => void; __ch_release_idb?: () => void }
+        w.__ch_release_enc?.()
+        w.__ch_release_idb?.()
+      })
+      .catch(() => {})
+    if (reloadCancel) {
+      await page.locator('.background.visible .modal .button.cancel').click({ timeout: 2_000 }).catch(() => {})
+      await reloadCancel.catch(() => null)
+    }
     settling = true
     await page.unroute(/Firestore\/Write\/channel/).catch(() => {})
     releaseWrites()

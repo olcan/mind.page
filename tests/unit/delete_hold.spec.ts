@@ -17,6 +17,8 @@ type BrowserSdk = {
   disableNetwork: (db: unknown) => Promise<void>
   doc: (db: unknown, ...segments: string[]) => unknown
   deleteDoc: (ref: unknown) => Promise<void>
+  setDoc: (ref: unknown, data: Record<string, unknown>) => Promise<void>
+  getDocFromCache: (ref: unknown) => Promise<{ exists: () => boolean; data: () => Record<string, unknown> | undefined }>
   onSnapshotsInSync: (db: unknown, cb: () => void) => () => void
   setLogLevel: (level: string) => void
   terminate: (db: unknown) => Promise<void>
@@ -249,6 +251,179 @@ test('controller: group transitions, client isolation, failed registration, unkn
   ctrlOrd.clear(true)
 })
 
+test('beginCommand: waiting visibility, zero premature syncs, clear/stale-arm safety, mixed/overlapping batches, and controlled settlement', async () => {
+  const cbs: Array<{ db: unknown; cb: () => void; unsubs: number }> = []
+  const ctrl = createDeleteHoldController((db, cb) => {
+    const rec = { db, cb, unsubs: 0 }
+    cbs.push(rec)
+    return () => { rec.unsubs++ }
+  })
+
+  // 1. Immediate visibility with zero registrations across turns + idempotent early cancel
+  const early = ctrl.beginCommand()
+  expect([ctrl.hasAny(), early.isLive(), ctrl.entries()], 'waiting command visible immediately').toEqual([
+    true,
+    true,
+    [{ id: '', name: 'Agent command', state: 'commanding' }],
+  ])
+  await flush()
+  expect(cbs, 'no sync observer registered while waiting').toHaveLength(0)
+  early.cancel()
+  early.cancel()
+  expect([ctrl.hasAny(), early.isLive(), ctrl.entries().length, cbs.length], 'early cancel clears cleanly with zero regs').toEqual([false, false, 0, 0])
+
+  // 2. Clear during preparation prevents issuance; stale arm/cancel after clear leave newer work untouched
+  const c1 = ctrl.beginCommand()
+  ctrl.clear()
+  expect([c1.isLive(), ctrl.hasAny()], 'clear detaches waiting command').toEqual([false, false])
+  const c2 = ctrl.beginCommand()
+  const c3 = ctrl.beginCommand()
+  c1.arm(persistentDb, new Promise<void>(() => {}))
+  await flush()
+  expect([cbs.length, c2.isLive(), c3.isLive(), ctrl.entries().length], 'stale arm after clear registers nothing and adds no zombie entry').toEqual([0, true, true, 2])
+  c1.cancel()
+  expect([cbs.length, c2.isLive(), c3.isLive(), ctrl.entries().length], 'stale cancel after clear leaves newer waiting tokens untouched').toEqual([0, true, true, 2])
+  c2.cancel()
+  expect([c2.isLive(), c3.isLive(), ctrl.entries().length], 'two concurrent commands release independently by identity').toEqual([false, true, 1])
+  c3.cancel()
+
+  // 3. Mix armed delete + waiting command, overlap two batches on one client, fire old callback -> later command stays held
+  const relDel = ctrl.take(persistentDb, 'd1', '#d1')
+  const waitingCmd = ctrl.beginCommand()
+  await flush()
+  expect(cbs, 'only delete registered while command still waiting').toHaveLength(1)
+  expect(ctrl.entries().map(e => [e.name, e.state])).toEqual([['#d1', 'deleting'], ['Agent command', 'commanding']])
+  waitingCmd.arm(persistentDb, new Promise<void>(() => {}))
+  await flush()
+  expect(cbs, 'later armed command on same client gets fresh observer').toHaveLength(2)
+  cbs[0].cb() // old callback releases delete batch ONLY
+  expect(ctrl.entries().map(e => [e.name, e.state]), 'old callback must not release later command').toEqual([['Agent command', 'commanding']])
+  expect(cbs[0].unsubs).toBe(1)
+  cbs[1].cb() // second callback releases command batch
+  expect([ctrl.hasAny(), cbs[1].unsubs]).toEqual([false, 1])
+  relDel()
+
+  // 4. Synchronous mixed delete + armed command shares one observer
+  const beforeMixed = cbs.length
+  ctrl.take(persistentDb, 'd2', '#d2')
+  const syncCmd = ctrl.beginCommand()
+  syncCmd.arm(persistentDb, new Promise<void>(() => {}))
+  await flush()
+  expect(cbs.length - beforeMixed, 'synchronous mixed delete + command shares one registration').toBe(1)
+  cbs[beforeMixed].cb()
+  expect(ctrl.hasAny(), 'shared barrier releases both delete and command').toBe(false)
+
+  // 5. Controlled settlement (resolve and reject) on memory fallback; caller still receives rejection
+  let resolveW!: () => void
+  const pOk = new Promise<void>(r => (resolveW = r))
+  const m1 = ctrl.beginCommand()
+  m1.arm(memoryDb, pOk)
+  const memIdx = cbs.length
+  await flush()
+  cbs[memIdx].cb() // memory fallback stays held past onSnapshotsInSync
+  expect(ctrl.hasAny(), 'memory command survives onSnapshotsInSync').toBe(true)
+  resolveW()
+  await flush()
+  expect(ctrl.hasAny(), 'memory command releases on resolve').toBe(false)
+
+  let rejectW!: (err: Error) => void
+  const pErr = new Promise<void>((_, j) => (rejectW = j))
+  const callerErrors: unknown[] = []
+  void pErr.catch(e => callerErrors.push(e))
+  const m2 = ctrl.beginCommand()
+  m2.arm(memoryDb, pErr)
+  await flush()
+  const boom = new Error('permission-denied')
+  rejectW(boom)
+  await flush()
+  expect([ctrl.hasAny(), callerErrors], 'memory command releases on reject and preserves caller rejection').toEqual([false, [boom]])
+
+  // 6. Ordinary clear detaches waiting before invoking stop; fatal clear(true) detaches waiting + armed without unsubscribe
+  let stopSawWaiting: boolean | null = null
+  const ctrlOrd = createDeleteHoldController(() => () => {
+    stopSawWaiting = ctrlOrd.hasAny()
+    ctrlOrd.beginCommand()
+  })
+  ctrlOrd.take(persistentDb, 'o1', '#o1')
+  const wOrd = ctrlOrd.beginCommand()
+  await flush()
+  ctrlOrd.clear()
+  expect([stopSawWaiting, wOrd.isLive(), ctrlOrd.entries().length], 'ordinary clear detaches waiting before stop; new command inside stop survives').toEqual([false, false, 1])
+  ctrlOrd.clear(true)
+
+  let fatalUnsubs = 0
+  const ctrlFatal = createDeleteHoldController(() => () => void fatalUnsubs++)
+  const wFatal = ctrlFatal.beginCommand()
+  const aFatal = ctrlFatal.beginCommand()
+  aFatal.arm(persistentDb, new Promise<void>(() => {}))
+  await flush()
+  ctrlFatal.clear(true)
+  wFatal.arm(persistentDb, new Promise<void>(() => {}))
+  expect([ctrlFatal.hasAny(), wFatal.isLive(), fatalUnsubs], 'fatal clear(true) detaches waiting and armed without SDK unsubscribe').toEqual([false, false, 0])
+})
+
+test('real browser SDK: offline setDoc command releases on persistent local commit and stays held on memory fallback', async () => {
+  // 1. Persistent multi-tab offline: waiting survives early sync; armed setDoc releases on post-write sync while unsettled offline
+  await withOfflineBrowserDb(createFakeIndexedDB(), async (sdk, db) => {
+    let regs = 0
+    let onObserved: (() => void) | null = null
+    const nextObserved = () => new Promise<void>(r => (onObserved = r))
+    const ctrl = createDeleteHoldController((capturedDb, cb) => {
+      regs++
+      return sdk.onSnapshotsInSync(capturedDb, () => { cb(); onObserved?.(); onObserved = null })
+    })
+
+    const cmd = ctrl.beginCommand()
+    await flush()
+    expect([ctrl.hasAny(), cmd.isLive(), regs], 'waiting command stays live with zero regs').toEqual([true, true, 0])
+
+    // An independent earlier onSnapshotsInSync before setDoc must not release the waiting command
+    await new Promise<void>(r => {
+      const u = sdk.onSnapshotsInSync(db, () => { u(); r() })
+    })
+    expect([ctrl.hasAny(), cmd.isLive()], 'early sync before setDoc leaves command held').toEqual([true, true])
+
+    let settled = 0
+    const ref = sdk.doc(db, 'items', 'cmd-offline-1')
+    const syncDone = nextObserved()
+    const written = sdk.setDoc(ref, { hidden: true, time: Date.now(), attr: null, text: null, cipher: 'c1', user: 'u1' })
+    void written.then(() => void settled++, () => void settled++)
+    cmd.arm(db, written)
+    await syncDone
+    const cached = await sdk.getDocFromCache(ref)
+    expect([regs, isPersistentFirestoreClient(db), ctrl.hasAny(), settled, cached.exists()], 'persistent setDoc releases on local commit while unsettled offline').toEqual([
+      1,
+      true,
+      false,
+      0,
+      true,
+    ])
+  })
+
+  // 2. Real IDB-unavailable fallback with warnings suppressed: setDoc command survives onSnapshotsInSync
+  const warns: unknown[][] = []
+  const origWarn = console.warn
+  console.warn = (...a: unknown[]) => warns.push(a)
+  try {
+    await withOfflineBrowserDb(undefined, async (sdk, db) => {
+      let onObserved: (() => void) | null = null
+      const synced = new Promise<void>(r => (onObserved = r))
+      const ctrl = createDeleteHoldController((capturedDb, cb) =>
+        sdk.onSnapshotsInSync(capturedDb, () => { cb(); onObserved?.(); onObserved = null })
+      )
+      const cmd = ctrl.beginCommand()
+      const written = sdk.setDoc(sdk.doc(db, 'items', 'cmd-mem-1'), { hidden: true, time: Date.now(), attr: null, text: null, cipher: 'c2', user: 'u1' })
+      cmd.arm(db, written)
+      await synced
+      expect(warns, 'setLogLevel("error") suppressed fallback warnings').toEqual([])
+      expect([isPersistentFirestoreClient(db), ctrl.hasAny()], 'memory fallback setDoc stays held past sync').toEqual([false, true])
+      ctrl.clear()
+    })
+  } finally {
+    console.warn = origWarn
+  }
+})
+
 // Static wiring checks on `src/routes/index.svelte`: verify the five teardown hook entries (fatal
 // disarm before early returns on logger-invoked hooks), the shared recovery predicate, deleteItem's
 // production helper call, and the installer's awaited reload question.
@@ -266,6 +441,12 @@ test('index.svelte wiring: teardown hooks (including fatal disarm), recovery sit
     ['installer awaits reloadOnRequest directly', /if \(reload\) await reloadOnRequest\(\)/],
     ['saveItem records ackedSaveSeq after onSaveDone', /const seq = \(item\.saveSeq = \(item\.saveSeq \?\? 0\) \+ 1\)[\s\S]{0,3000}await onSaveDone\(item\.id, written\)\n          item\.ackedSaveSeq = seq/],
     ['onItemEditing compares staged attr against outstanding writes via attrNeedsSave', /if \(attrNeedsSave\(item\)\) saveItem\(item\.id\)/],
+    ['clearDeleteHolds forwards skipUnsubscribe to deleteHolds.clear', /const clearDeleteHolds = \(skipUnsubscribe = false\) => deleteHolds\.clear\(skipUnsubscribe\)/],
+    ['unsavedEntries forwards hold.state rather than hardcoding deleting', /entries\.push\(\{ name: hold\.name \|\| unsavedName\('', ''\), state: hold\.state \}\)/],
+    [
+      'enqueueHiddenDocument takes command hold before serialization and first await, checks liveness before setDoc, arms after setDoc, and cancels on catch',
+      /const hold = deleteHolds\.beginCommand\(\)\n    try \{\n      const text = JSON\.stringify\(\{ name, item \}\)\n      await acquireV0Secret\([\s\S]{0,600}if \(!hold\.isLive\(\) \|\| !user\?\.uid\) throw new Error\('enqueueHiddenDocument: superseded'\)[\s\S]{0,400}const written = setDoc\([\s\S]{0,120}\)\n      hold\.arm\(db, written\)\n      return \{ id: docId, written \}\n    \} catch \(e\) \{\n      hold\.cancel\(\)\n      throw e\n    \}/,
+    ],
   ]
   for (const [label, pattern] of wiring) expect(pattern.test(INDEX_SOURCE), label).toBe(true)
 })
