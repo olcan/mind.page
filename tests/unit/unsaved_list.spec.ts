@@ -2,6 +2,8 @@ import { expect, test } from '@playwright/test'
 
 import _ from 'lodash'
 import {
+  HIDDEN_UNSAVED_ENTRY,
+  HIDDEN_UNSAVED_NAME,
   UNSAVED_LIST_MAX,
   UNSAVED_NAME_MAX,
   hasChangedAttrs,
@@ -259,4 +261,59 @@ test('hasPendingItemWrite and hasUnsavedAttr: pre-microtask touch(true), history
   expect(hasUnsavedAttr(unshared, unshared, [{ attr: pub0 }], _.isEqual), 'editor Escape unshare while earlier share is still in unackedWrites').toBe(true)
   expect(hasUnsavedAttr(unshared, pub0, [], _.isEqual), 'differs from savedAttr').toBe(true)
   expect(hasUnsavedAttr(pub0, pub0, [{ attr: pub0 }], _.isEqual), 'matches both savedAttr and in-flight write').toBe(false)
+})
+
+test('hidden app state renders one fixed group row without leaking store names, stays visible at and past the cap, and avoids imprecise item counts', () => {
+  const hiddenOnly: UnsavedEntry[] = [HIDDEN_UNSAVED_ENTRY]
+  const html = unsavedListHtml(hiddenOnly)
+  expect(html.includes('\n'), 'one line').toBe(false)
+  expect(tags(html)).toEqual(['ul', 'li', 'span', '/span', 'span', '/span', '/li', '/ul'])
+  expect(html).toContain(`<span class="name">${HIDDEN_UNSAVED_NAME}</span> <span class="state" style="opacity:0.6">(save unconfirmed)</span>`)
+
+  // Never leaks a caller-supplied store name, key, or markup, and collapses duplicate hidden rows to one
+  const leakAttempt: UnsavedEntry[] = [
+    { name: 'global_store_secret_id <img src=x onerror=1> https://evil.example/s', state: 'hidden' },
+    { name: 'another_store_key', state: 'hidden' },
+  ]
+  const cleanHtml = unsavedListHtml(leakAttempt)
+  expect(cleanHtml).toBe(html)
+  expect(cleanHtml).not.toContain('global_store_secret_id')
+  expect(cleanHtml).not.toContain('another_store_key')
+
+  // First in the scrollable list even when named rows reach or exceed UNSAVED_LIST_MAX (never clipped or dropped into "and N more")
+  const hiddenLi = '<li><span class="name">Hidden app state</span> <span class="state" style="opacity:0.6">(save unconfirmed)</span></li>'
+  const atCap = [...Array.from({ length: UNSAVED_LIST_MAX }, (_, i) => entry(`item ${i + 1}`)), HIDDEN_UNSAVED_ENTRY]
+  const atCapHtml = unsavedListHtml(atCap)
+  expect(atCapHtml, 'hidden row is first at the 12-row cap').toContain(`>${hiddenLi}<li><span class="name">item 1</span>`)
+  expect(atCapHtml, 'no false "and 1 more" when all 12 named items are shown').not.toContain('more')
+
+  const overCap = [...Array.from({ length: UNSAVED_LIST_MAX + 3 }, (_, i) => entry(`item ${i + 1}`)), HIDDEN_UNSAVED_ENTRY]
+  const overCapHtml = unsavedListHtml(overCap)
+  expect(overCapHtml, 'hidden row is first past the 12-row cap').toContain(`>${hiddenLi}<li><span class="name">item 1</span>`)
+  expect(overCapHtml, 'more counts only omitted named items at the end, never the hidden group').toMatch(
+    /<li class="more"[^>]*>and 3 more<\/li><\/ul>$/
+  )
+  expect(overCapHtml).not.toContain('and 4 more')
+
+  const smallCapHtml = unsavedListHtml([entry('one'), entry('two'), HIDDEN_UNSAVED_ENTRY], 1)
+  expect(smallCapHtml, 'hidden row precedes named row and omitted count').toContain(`>${hiddenLi}<li><span class="name">one</span>`)
+  expect(smallCapHtml).toMatch(/<li class="more"[^>]*>and 1 more<\/li><\/ul>$/)
+
+  // Headings: hidden alone uses unconfirmed wording; mixed never claims a precise number of items
+  const cases: Array<[UnsavedEntry[], string, string]> = [
+    [hiddenOnly, 'Reload with hidden app state unconfirmed?', 'When the page was about to go, hidden app state was not confirmed saved:'],
+    [[entry('#a', 'unsaved'), HIDDEN_UNSAVED_ENTRY], 'Reload and discard unsaved changes?', 'When the page was about to go, there was pending work:'],
+    [[entry('#a', 'editing'), entry('#b', 'saving'), HIDDEN_UNSAVED_ENTRY], 'Reload and discard unsaved changes?', 'When the page was about to go, there was pending work:'],
+    [[entry('#d1', 'deleting'), HIDDEN_UNSAVED_ENTRY], 'Reload with work pending?', 'When the page was about to go, there was pending work:'],
+    [[entry('#p1', 'pushing'), HIDDEN_UNSAVED_ENTRY], 'Reload with work pending?', 'When the page was about to go, there was pending work:'],
+    [[entry('Agent command', 'commanding'), HIDDEN_UNSAVED_ENTRY], 'Reload with work pending?', 'When the page was about to go, there was pending work:'],
+    [[entry('#d1', 'deleting'), entry('#p1', 'pushing'), HIDDEN_UNSAVED_ENTRY], 'Reload with work pending?', 'When the page was about to go, there was pending work:'],
+    [[entry('#a', 'unsaved'), entry('#d1', 'deleting'), entry('#p1', 'pushing'), HIDDEN_UNSAVED_ENTRY], 'Reload and discard unsaved changes?', 'When the page was about to go, there was pending work:'],
+  ]
+  for (const [list, q, n] of cases) {
+    expect(reloadQuestion(list)).toBe(`${q}\n\n${unsavedListHtml(list)}`)
+    expect(unsavedNotice(list)).toBe(`${n}\n\n${unsavedListHtml(list)}`)
+    expect(q, 'no imprecise item count in mixed reload question').not.toMatch(/\d+/)
+    expect(n, 'no imprecise item count in mixed notice').not.toMatch(/\d+/)
+  }
 })

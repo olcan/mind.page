@@ -3857,3 +3857,108 @@ test('owesAny reflects any accepted hidden write across queued, issued, failed, 
   await checkpoint()
   expect(controller.owesAny(), 'cleared once committed and settled').toBe(false)
 })
+
+test('owesAppState excludes focus alone, includes mixed and non-focus across queued, building, issued, failed, stopped, and superseded-then-acknowledged phases', async () => {
+  const focusEnc = deferred<void>()
+  const focusWrite = deferred<void>()
+  const storeEnc = deferred<void>()
+  const storeWrite1 = deferred<void>()
+  const storeWrite2 = deferred<void>()
+  let storeWrites = 0
+  let blockFocusEncrypt = true
+  let blockStoreEncrypt = true
+
+  const { idx, controller, ingress } = harness({
+    encryptState: async state => {
+      const parsed = JSON.parse(state.text) as { name: string }
+      if (parsed.name == 'focus' && blockFocusEncrypt) await focusEnc.promise
+      if (parsed.name == 'store_a' && blockStoreEncrypt) await storeEnc.promise
+      const encrypted: any = state
+      encrypted.cipher = 'cipher:' + state.text
+      encrypted.text = null
+      encrypted.attr = null
+      return encrypted
+    },
+    updateDoc: async id => {
+      if (id == 'doc_focus') return focusWrite.promise
+      storeWrites++
+      if (storeWrites == 1) return storeWrite1.promise
+      return storeWrite2.promise
+    },
+  })
+
+  await arrive(controller, idx, { id: 'doc_focus', name: 'focus', item: { index: 0 }, pending_create: false, adopt_id: null }, ingress)
+  await arrive(controller, idx, { id: 'doc_a', name: 'store_a', item: { v: 0 }, pending_create: false, adopt_id: null }, ingress)
+
+  expect([controller.owesAny(), controller.owesAppState()], 'clean initial state').toEqual([false, false])
+
+  // Focus alone across queued -> building -> issued -> failed: owesAny is true, owesAppState stays false
+  const hold = ingress.open('hold_focus', 'cipher:hold_focus')
+  expect(controller.save('focus', { index: 1 })).toBe(true)
+  expect([controller.owesAny(), controller.owesAppState()], 'focus alone queued').toEqual([true, false])
+  hold.ready(() => Promise.resolve())
+  await hold.done
+  await checkpoint()
+  expect([controller.owesAny(), controller.owesAppState(), controller.isSaving('focus')], 'focus alone building').toEqual([true, false, true])
+  focusEnc.resolve()
+  await checkpoint()
+  expect([controller.owesAny(), controller.owesAppState(), controller.isSaving('focus')], 'focus alone issued').toEqual([true, false, false])
+  focusWrite.reject(new Error('unavailable'))
+  await checkpoint()
+  expect([controller.owesAny(), controller.owesAppState()], 'focus alone failed').toEqual([true, false])
+
+  // Mixed (focus still owed + real store): owesAppState becomes true across queued -> building -> issued -> superseded -> settled
+  const hold2 = ingress.open('hold_store', 'cipher:hold_store')
+  expect(controller.save('store_a', { v: 1 })).toBe(true)
+  expect([controller.owesAny(), controller.owesAppState()], 'mixed: store queued while focus failed').toEqual([true, true])
+  hold2.ready(() => Promise.resolve())
+  await hold2.done
+  await checkpoint()
+  expect([controller.owesAny(), controller.owesAppState(), controller.isSaving('store_a')], 'mixed: store building').toEqual([true, true, true])
+  blockStoreEncrypt = false
+  storeEnc.resolve()
+  await checkpoint()
+  expect(storeWrites, 'first store write issued').toBe(1)
+  expect([controller.owesAny(), controller.owesAppState(), controller.isSaving('store_a')], 'mixed: store issued (isSaving false, owesAppState true)').toEqual([true, true, false])
+
+  // Supersede gen 1 while issued, then acknowledge gen 1: owesAppState MUST stay true until gen 2 settles
+  expect(controller.save('store_a', { v: 2 })).toBe(true)
+  await checkpoint()
+  expect(storeWrites, 'second store write issued').toBe(2)
+  storeWrite1.resolve()
+  await checkpoint()
+  expect([controller.owesAny(), controller.owesAppState()], 'stale gen 1 ack does not clear superseded gen 2').toEqual([true, true])
+  storeWrite2.resolve()
+  await checkpoint()
+  expect([controller.owesAny(), controller.owesAppState()], 'after gen 2 settles, only failed focus remains').toEqual([true, false])
+
+  // Non-focus failed write and retained state after stop()
+  const storeWrite3 = deferred<void>()
+  const { idx: idx2, controller: c2, ingress: ing2 } = harness({
+    updateDoc: async id => (id == 'doc_focus2' ? Promise.reject(new Error('denied')) : storeWrite3.promise),
+  })
+  await arrive(c2, idx2, { id: 'doc_focus2', name: 'focus', item: { index: 0 }, pending_create: false, adopt_id: null }, ing2)
+  await arrive(c2, idx2, { id: 'doc_b', name: 'store_b', item: { v: 0 }, pending_create: false, adopt_id: null }, ing2)
+  expect(c2.save('focus', { index: 2 })).toBe(true)
+  await checkpoint()
+  c2.stop()
+  expect([c2.owesAny(), c2.owesAppState()], 'focus alone retained after stop stays false for owesAppState').toEqual([true, false])
+
+  // Post-stop non-focus save retains owed intent without scheduling
+  expect(c2.save('store_b', { v: 1 })).toBe(true)
+  expect([c2.owesAny(), c2.owesAppState(), c2.isSaving('store_b')], 'post-stop non-focus save retained').toEqual([true, true, false])
+
+  // Pre-stop issued non-focus write retained after stop until settled, and failed non-focus write retained after stop
+  const issuedWrite = deferred<void>()
+  const { idx: idx3, controller: c3, ingress: ing3 } = harness({
+    updateDoc: async () => issuedWrite.promise,
+  })
+  await arrive(c3, idx3, { id: 'doc_c', name: 'store_c', item: { v: 0 }, pending_create: false, adopt_id: null }, ing3)
+  expect(c3.save('store_c', { v: 1 })).toBe(true)
+  await checkpoint()
+  c3.stop()
+  expect([c3.owesAny(), c3.owesAppState()], 'issued non-focus write retained after stop').toEqual([true, true])
+  issuedWrite.reject(new Error('offline'))
+  await checkpoint()
+  expect([c3.owesAny(), c3.owesAppState()], 'failed non-focus write stays owed after stop').toEqual([true, true])
+})

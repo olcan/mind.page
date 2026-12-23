@@ -2132,7 +2132,7 @@ test('wake nudge: accepted trade during a 31-minute check — failed replacement
 
 // Proxies Write/channel GET responses so a test can let an update POST reach and commit on the
 // emulator while holding the acknowledgement frame on that Write channel's GET, then release it
-async function installWriteAckHold(page: Page, target: string | ((docName: string) => boolean)) {
+async function installWriteAckHold(page: Page, target: string | ((docName: string) => boolean), reusable = false) {
   const match = typeof target == 'function' ? target : (name: string) => name.endsWith(`/documents/items/${target}`)
   const pattern = /Firestore\/Write\/channel/
   let currentSid: string | null = null
@@ -2159,10 +2159,9 @@ async function installWriteAckHold(page: Page, target: string | ((docName: strin
       return route.continue().catch(() => {})
     }
 
+    if (sid) currentSid = sid
     // After release, or on any fresh Write channel opened after a restart, stream directly
     if (released || (heldSid && sid !== heldSid)) return route.continue().catch(() => {})
-
-    if (sid) currentSid = sid
     const reqHeaders: Record<string, string> = {}
     for (const [k, v] of Object.entries(req.headers())) {
       if (k.toLowerCase() !== 'accept-encoding') reqHeaders[k] = v
@@ -2236,12 +2235,14 @@ async function installWriteAckHold(page: Page, target: string | ((docName: strin
 
   return {
     hold() {
+      released = false
       holding = true
       heldSid = currentSid
     },
     release() {
       holding = false
-      released = true
+      if (!reusable) released = true
+      heldSid = null
       for (const fn of flushHolders.splice(0)) fn()
     },
     posts: () => itemWritePosts,
@@ -2462,6 +2463,250 @@ test('wake nudge: a hidden save under way holds the restart until it settles', a
     await page.evaluate(() => localStorage.removeItem('mindpage_device_name')).catch(() => {})
     await writeAck.stop()
     await cut.stop()
+    for (const id of [itemId, storeDocId]) await firestore().collection('items').doc(id).delete().catch(() => {})
+  }
+})
+
+test('owed hidden app state warns on unload, reloadPage overlay, window._reload() (Cancel and queued late arrival), restore, stays quiet for focus alone and after release or sign-out', async ({
+  page,
+}) => {
+  await asPhoneApp(page)
+  const ts = Date.now()
+  const itemId = `e2e_hidden_warn_owner_${ts}`
+  const storeDocId = `e2e_hidden_warn_store_${ts}`
+  const LABEL = `#${itemId}`
+  const STORE_NAME = `global_store_${itemId}`
+  await writeAliceItem(itemId, `${LABEL}\nowner`)
+  await writeHiddenStore(storeDocId, STORE_NAME, { v: 0 })
+
+  const { decryptWithSecret } = await import('../../src/crypto.js')
+  const secret = secretFor(ALICE, PHRASE)
+  const serverStore = async () => {
+    const snap = await firestore().doc(`items/${storeDocId}`).get()
+    expect(snap.exists, 'hidden store exists on server').toBe(true)
+    const outer = JSON.parse(await decryptWithSecret(snap.data()!.cipher, secret))
+    return JSON.parse(outer.text) as { name: string; item: { v: number } }
+  }
+  const findFocusDocId = async (): Promise<string> => {
+    const snap = await firestore().collection('items').where('user', '==', ALICE.uid).where('hidden', '==', true).get()
+    for (const doc of snap.docs) {
+      const cipher = doc.data()?.cipher
+      if (!cipher) continue
+      try {
+        const outer = JSON.parse(await decryptWithSecret(cipher, secret))
+        const parsed = JSON.parse(outer.text) as { name?: string }
+        if (parsed.name == 'focus') return doc.id
+      } catch {}
+    }
+    throw new Error('focus hidden doc not found for ALICE')
+  }
+
+  let activeTargetId = storeDocId
+  const writeAck = await installWriteAckHold(page, name => name.endsWith(`/documents/items/${activeTargetId}`), true)
+  const pageErrors: string[] = []
+  page.on('pageerror', e => pageErrors.push(e.message))
+
+  const askUnload = () =>
+    page.evaluate(() => {
+      const event = document.createEvent('BeforeUnloadEvent')
+      event.initEvent('beforeunload', false, true)
+      window.dispatchEvent(event)
+      return event.returnValue
+    })
+  const overlayClasses = () =>
+    page.evaluate(() => {
+      const el = document.querySelector('#sapper > .loading')
+      return { visible: !!el?.classList.contains('visible'), translucent: !!el?.classList.contains('translucent') }
+    })
+
+  try {
+    await loadReturning(page)
+    await expect
+      .poll(() => page.evaluate(l => (window._item(l, true) as any)?._global_store?.v ?? null, LABEL), { timeout: 15_000 })
+      .toBe(0)
+    await waitForStartupSettled(page)
+    await expect.poll(() => page.evaluate(n => window.__hiddenSettled(n), STORE_NAME), { timeout: 10_000 }).toBe(true)
+
+    // Default body layout must stay covered
+    expect(
+      await page.evaluate(() => [window._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
+      'runs in default body layout'
+    ).toEqual(['body', null])
+
+    const modal = page.locator('.background.visible .modal')
+    const list = modal.locator('.unsaved-items')
+    const okBtn = modal.locator('.button.confirm', { hasText: /^OK$/ })
+    const before = await page.evaluate(() => window._init_time)
+
+    // 1. Focus-only owed write does NOT trigger beforeunload (excludes mobile focus hint alone)
+    const focusDocId = await findFocusDocId()
+    activeTargetId = focusDocId
+    const postsBeforeFocus = writeAck.posts()
+    writeAck.hold()
+    await page.evaluate(() => {
+      localStorage.setItem('mindpage_focus_index', String(Date.now() + 60_000))
+      ;(window as any)._focus()
+    })
+    await expect.poll(() => writeAck.posts(), { timeout: 10_000 }).toBeGreaterThan(postsBeforeFocus)
+    expect(await page.evaluate(() => window.__hiddenSettled('focus')), 'focus write is actively owed').toBe(false)
+    expect(await page.evaluate(n => window.__hiddenSettled(n), STORE_NAME), 'app store still settled').toBe(true)
+    expect(await askUnload(), 'focus-only owed state does not prompt on beforeunload').toBe('')
+    await page.waitForTimeout(550)
+    await expect(modal, 'no kept-page notice for focus-only debt').toBeHidden()
+    writeAck.release()
+    await expect.poll(() => page.evaluate(() => window.__hiddenSettled('focus')), { timeout: 10_000 }).toBe(true)
+
+    // 2. Hidden-only app-store debt (Write ack held): beforeunload + kept-page notice + window._reload() Cancel + clean after release
+    activeTargetId = storeDocId
+    const postsBeforeStore1 = writeAck.posts()
+    writeAck.hold()
+    await page.evaluate(l => void ((window._item(l, true)!.global_store as any).v = 1), LABEL)
+    await expect.poll(() => writeAck.posts(), { timeout: 10_000 }).toBeGreaterThan(postsBeforeStore1)
+    expect(await page.evaluate(n => window.__hiddenSettled(n), STORE_NAME), 'store write is actively owed').toBe(false)
+
+    // 2a. Hidden-only beforeunload and kept-page notice
+    expect(await askUnload(), 'hidden-only debt asks on beforeunload').toBe('Leave with work pending?')
+    await expect(list, 'kept-page notice lists hidden app state').toBeVisible({ timeout: 10_000 })
+    await expect(modal).toContainText('When the page was about to go, hidden app state was not confirmed saved:')
+    expect(await list.locator('li').allTextContents()).toEqual(['Hidden app state (save unconfirmed)'])
+    const noticeText = (await modal.textContent()) ?? ''
+    expect(noticeText, 'no store doc id leaked').not.toContain(storeDocId)
+    expect(noticeText, 'no store name leaked').not.toContain(STORE_NAME)
+    await okBtn.click()
+    await expect(modal).toBeHidden()
+
+    // 2b. Hidden-only window._reload() asks and Cancel keeps the page
+    const hiddenReload = page.evaluate(() => (window as any)._reload() as Promise<boolean>)
+    await expect(modal, 'window._reload() prompts for hidden-only debt').toContainText('Reload with hidden app state unconfirmed?', {
+      timeout: 10_000,
+    })
+    expect(await list.locator('li').allTextContents()).toEqual(['Hidden app state (save unconfirmed)'])
+    expect(await overlayClasses(), 'no loading overlay while reload modal is open').toEqual({ visible: false, translucent: false })
+    await modal.locator('.button.cancel', { hasText: /^Cancel$/ }).click()
+    expect(await hiddenReload, 'cancelled hidden-only reload returns false').toBe(false)
+    await expect(modal).toBeHidden()
+    expect(await page.evaluate(() => window._init_time), 'no reload after Cancel').toBe(before)
+
+    // 2c. Release Write ack -> settled and clean on beforeunload
+    writeAck.release()
+    await expect.poll(() => page.evaluate(n => window.__hiddenSettled(n), STORE_NAME), { timeout: 10_000 }).toBe(true)
+    expect((await serverStore()).item.v, 'hidden store v=1 committed').toBe(1)
+    expect(await askUnload(), 'beforeunload stays quiet after release').toBe('')
+    await page.waitForTimeout(550)
+    await expect(modal, 'no kept-page notice after release').toBeHidden()
+
+    // 3. Late arrival on window._reload() while its question is QUEUED behind another modal
+    const postsBeforeStore2 = writeAck.posts()
+    writeAck.hold()
+    await page.evaluate(() => {
+      ;(window as any).__e2eReleasePush = (window as any)._hold_reload('e2e_late_push', 'late push')
+      ;(window as any)._modal('blocker before reload question', { confirm: 'OK' })
+    })
+    await expect(modal, 'blocker modal is visible').toContainText('blocker before reload question', { timeout: 5_000 })
+    const queuedReload = page.evaluate(() => (window as any)._reload() as Promise<boolean>)
+    // Hidden work arrives while window._reload()'s question is still queued behind the blocker
+    await page.evaluate(l => void ((window._item(l, true)!.global_store as any).v = 2), LABEL)
+    await expect.poll(() => writeAck.posts(), { timeout: 10_000 }).toBeGreaterThan(postsBeforeStore2)
+    expect(await page.evaluate(n => window.__hiddenSettled(n), STORE_NAME), 'late hidden write is owed').toBe(false)
+
+    await okBtn.click()
+    await expect(modal, 'queued reload question opens with its pre-arrival push-only snapshot').toContainText(
+      'Reload with one push pending?',
+      { timeout: 10_000 }
+    )
+    expect(await list.locator('li').allTextContents()).toEqual(['late push (not pushed yet)'])
+    // Clicking Reload must intercept before bypass, NOT navigate, and show the updated question once
+    await modal.locator('.button.confirm', { hasText: /^Reload$/ }).click()
+    await expect(modal, 'updated reload question opens once with mixed work heading (no imprecise count)').toContainText(
+      'Reload with work pending?',
+      { timeout: 10_000 }
+    )
+    expect(await page.evaluate(() => window._init_time), 'late arrival stopped reload before navigation').toBe(before)
+    expect((await list.locator('li').allTextContents()).sort()).toEqual(
+      ['Hidden app state (save unconfirmed)', 'late push (not pushed yet)'].sort()
+    )
+    await modal.locator('.button.cancel', { hasText: /^Cancel$/ }).click()
+    expect(await queuedReload, 'cancelling updated late-arrival question returns false').toBe(false)
+    await expect(modal).toBeHidden()
+    await page.evaluate(() => (window as any).__e2eReleasePush?.())
+    writeAck.release()
+    await expect.poll(() => page.evaluate(n => window.__hiddenSettled(n), STORE_NAME), { timeout: 10_000 }).toBe(true)
+
+    // 4. Persisted pageshow restore with hidden-only debt asks instead of reloading, and deliberate Reload bypasses beforeunload
+    const postsBeforeStore3 = writeAck.posts()
+    writeAck.hold()
+    await page.evaluate(l => void ((window._item(l, true)!.global_store as any).v = 3), LABEL)
+    await expect.poll(() => writeAck.posts(), { timeout: 10_000 }).toBeGreaterThan(postsBeforeStore3)
+    expect(await page.evaluate(n => window.__hiddenSettled(n), STORE_NAME), 'store v=3 owed before restore').toBe(false)
+
+    await restore(page)
+    await expect(modal, 'restore prompts instead of silent reload when hidden app state is owed').toContainText(
+      'MindPage was restored from the browser',
+      { timeout: 10_000 }
+    )
+    expect(await list.locator('li').allTextContents()).toEqual(['Hidden app state (save unconfirmed)'])
+    expect(await page.evaluate(() => window._init_time), 'restore did not silently reload').toBe(before)
+
+    const seenAfterConfirm = dialogs(page)
+    const loadAfterRestore = page.waitForEvent('load')
+    await modal.locator('.button.extra', { hasText: /^Reload$/ }).click().catch(() => {})
+    await loadAfterRestore
+    writeAck.release()
+    await waitForApp(page)
+    expect(seenAfterConfirm, 'confirmed Reload keeps the beforeunload bypass').toEqual([])
+    const afterRestoreInit = await page.evaluate(() => window._init_time)
+    expect(afterRestoreInit, 'confirmed Reload loaded a fresh page').toBeGreaterThan(before)
+
+    // 5. reloadPage() overlay decision with hidden-only debt: unconfirmed /_clear_cache reload triggers beforeunload and does NOT paint a stuck overlay
+    await expect.poll(() => page.evaluate(n => window.__hiddenSettled(n), STORE_NAME), { timeout: 15_000 }).toBe(true)
+    const postsBeforeOverlay = writeAck.posts()
+    writeAck.hold()
+    await page.evaluate(l => void ((window._item(l, true)!.global_store as any).v = 4), LABEL)
+    await expect.poll(() => writeAck.posts(), { timeout: 10_000 }).toBeGreaterThan(postsBeforeOverlay)
+    expect(await page.evaluate(n => window.__hiddenSettled(n), STORE_NAME), 'store v=4 owed before /_clear_cache').toBe(false)
+
+    const overlayDialogs: string[] = []
+    page.removeAllListeners('dialog')
+    page.once('dialog', d => {
+      overlayDialogs.push(d.type())
+      void d.dismiss()
+    })
+    await page.evaluate(() => void window._create('/_clear_cache', { command: true }))
+    await expect.poll(() => overlayDialogs, { timeout: 15_000 }).toEqual(['beforeunload'])
+    expect(await overlayClasses(), 'reloadPage leaves loading overlay hidden when beforeunload can ask for hidden state').toEqual({
+      visible: false,
+      translucent: false,
+    })
+    expect(await page.evaluate(() => window._init_time), 'dismissed beforeunload kept page').toBe(afterRestoreInit)
+
+    // 6. Explicit sign-out clears state and introduces NO beforeunload prompt even when hidden app state was owed
+    writeAck.release()
+    page.removeAllListeners('dialog')
+    page.once('dialog', d => void d.accept())
+    await page.reload()
+    await waitForApp(page)
+    await expect.poll(() => page.evaluate(n => window.__hiddenSettled(n), STORE_NAME), { timeout: 15_000 }).toBe(true)
+    const postsBeforeSignOut = writeAck.posts()
+    writeAck.hold()
+    await page.evaluate(l => void ((window._item(l, true)!.global_store as any).v = 5), LABEL)
+    await expect.poll(() => writeAck.posts(), { timeout: 10_000 }).toBeGreaterThan(postsBeforeSignOut)
+    expect(await page.evaluate(n => window.__hiddenSettled(n), STORE_NAME), 'store v=5 owed before sign-out').toBe(false)
+
+    const signOutDialogs: string[] = []
+    page.removeAllListeners('dialog')
+    page.on('dialog', d => {
+      signOutDialogs.push(d.type())
+      void d.accept()
+    })
+    const loadAfterSignOut = page.waitForEvent('load')
+    await page.evaluate(() => void window._create('/_signout', { command: true }))
+    await loadAfterSignOut
+    expect(signOutDialogs, 'explicit sign-out triggers no beforeunload prompt for cleared hidden state').toEqual([])
+    await expect(page.getByText('Stay Anonymous', { exact: true })).toBeVisible({ timeout: 30_000 })
+    expect(pageErrors, 'no pageerror').toEqual([])
+  } finally {
+    await page.evaluate(() => localStorage.removeItem('mindpage_focus_index')).catch(() => {})
+    await writeAck.stop()
     for (const id of [itemId, storeDocId]) await firestore().collection('items').doc(id).delete().catch(() => {})
   }
 })

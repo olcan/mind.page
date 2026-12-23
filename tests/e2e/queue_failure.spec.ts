@@ -395,3 +395,176 @@ test('wrapped IndexedDbTransactionError is caught and retried without killing th
     await context.close()
   }
 })
+
+test('queue failure with owed hidden app state: late arrival updates once before reload, Later keeps sign and debt, reopening lists visible row and buttons at phone width, deliberate Reload stays clean', async ({
+  browser,
+}) => {
+  const { context, page1 } = await openPhonePair(browser)
+  try {
+    // Default body layout must stay covered
+    expect(
+      await page1.evaluate(() => [window._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
+      'runs in default body layout'
+    ).toEqual(['body', null])
+
+    const seedId = await page1.evaluate(() => window._item('#queue_note', true)!.saved_id!)
+    const storeName = `global_store_${seedId}`
+
+    // Seed a real hidden store on #queue_note and wait until settled on the server and locally
+    await page1.evaluate(() => {
+      ;(window._item('#queue_note', true)!.global_store as any).v = 1
+    })
+    await expect
+      .poll(() => page1.evaluate(n => window.__hiddenSettled(n), storeName), { timeout: 15_000 })
+      .toBe(true)
+
+    const before = await page1.evaluate(() => window._init_time)
+    const modal = page1.locator('.background.visible .modal')
+    const list = modal.locator('.unsaved-items')
+    const laterBtn = modal.locator('.button.cancel', { hasText: /^Later$/ })
+    const reloadBtn = modal.locator('.button.extra', { hasText: /^Reload$/ })
+    const signText = page1.locator('.pagehide-note span')
+    const reopenBtn = page1.locator('.pagehide-note button', { hasText: /^Review & reload$/ })
+
+    const assertPhoneRowAndButtonsVisible = async (stage: string) => {
+      const hiddenRow = list.locator('li', { hasText: /^Hidden app state \(save unconfirmed\)$/ })
+      await expect(hiddenRow, `${stage}: hidden app state row visible`).toBeVisible({ timeout: 5_000 })
+      await expect(laterBtn, `${stage}: Later button visible`).toBeVisible({ timeout: 5_000 })
+      await expect(reloadBtn, `${stage}: Reload button visible`).toBeVisible({ timeout: 5_000 })
+      for (const [label, loc] of [
+        ['hidden row', hiddenRow],
+        ['Later button', laterBtn],
+        ['Reload button', reloadBtn],
+      ] as const) {
+        const box = (await loc.boundingBox())!
+        expect(box, `${stage}: ${label} has bounding box`).toBeTruthy()
+        expect(box.x, `${stage}: ${label} left edge in viewport`).toBeGreaterThanOrEqual(0)
+        expect(box.x + box.width, `${stage}: ${label} right edge in viewport`).toBeLessThanOrEqual(PHONE_VIEWPORT.width + 0.5)
+        expect(box.y, `${stage}: ${label} top edge in viewport`).toBeGreaterThanOrEqual(0)
+        expect(box.y + box.height, `${stage}: ${label} bottom edge in viewport`).toBeLessThanOrEqual(PHONE_VIEWPORT.height + 0.5)
+        const hitInside = await loc.evaluate(el => {
+          const r = el.getBoundingClientRect()
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+          return !!hit && (el === hit || el.contains(hit))
+        })
+        expect(hitInside, `${stage}: ${label} is uncovered at center point`).toBe(true)
+      }
+    }
+
+    // Kill primary queue with neutral UnknownError right after hide
+    await page1.evaluate(() => {
+      const makeErr = () => new DOMException('Connection closed', 'UnknownError')
+      IDBDatabase.prototype.transaction = function () {
+        throw makeErr()
+      }
+      IDBFactory.prototype.open = function () {
+        throw makeErr()
+      }
+      Object.defineProperty(document, 'visibilityState', { get: () => 'hidden', configurable: true })
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    await firestore().collection('items').doc(seedId).update({ updated: Date.now(), queue_probe: 'hidden_late' })
+
+    // Initial recovery prompt opens with NO unsaved list (store is still settled at snapshot time)
+    await expect(modal, 'initial queue-failure recovery prompt opens').toBeVisible({ timeout: 15_000 })
+    await expect(list, 'no unsaved list before late hidden save').toHaveCount(0)
+    await expect(signText).toHaveText('Saving has stopped. Copy edits.')
+
+    // Late arrival while recovery prompt is VISIBLE: mutate the real seeded hidden store -> fails on dead queue and becomes owed
+    await page1.evaluate(() => {
+      ;(window._item('#queue_note', true)!.global_store as any).v = 2
+    })
+    await expect
+      .poll(() => page1.evaluate(n => window.__hiddenSettled(n), storeName), { timeout: 10_000 })
+      .toBe(false)
+    await expect
+      .poll(
+        () =>
+          page1.evaluate(() => {
+            const raw = sessionStorage.getItem('mindpage_fault_notes')
+            return raw ? Object.keys(JSON.parse(raw) as Record<string, unknown>) : []
+          }),
+        { timeout: 10_000 }
+      )
+      .toContain('dlg:save-hidden:other')
+
+    // Click Reload on the stale initial question -> intercepted BEFORE bypass, does NOT reload,
+    // shows queued save-hidden failure alert (if ahead in modal queue) and the updated recovery question once
+    await reloadBtn.click()
+    await expect(modal, 'save-hidden alert or updated recovery prompt opens without reloading').toBeVisible({ timeout: 10_000 })
+    expect(await page1.evaluate(() => window._init_time), 'late arrival prevented premature reload').toBe(before)
+    if ((await modal.textContent())?.includes('Could not save hidden state for')) {
+      // _modal_alert shows no OK button; clicking the backdrop dismisses it
+      await page1.mouse.click(5, 5)
+    }
+    await expect(modal, 'updated recovery prompt opens once with hidden app state row').toContainText(
+      'Saving has stopped in this window',
+      { timeout: 10_000 }
+    )
+    expect(await list.locator('li').allTextContents()).toEqual(['Hidden app state (save unconfirmed)'])
+    const updatedModalText = (await modal.textContent()) ?? ''
+    expect(updatedModalText, 'updated modal does not leak store name').not.toContain(storeName)
+    expect(updatedModalText, 'updated modal does not leak item id').not.toContain(seedId)
+    await assertPhoneRowAndButtonsVisible('updated late-arrival prompt')
+
+    // Choose Later: modal closes, red sign stays visible, actual hidden debt remains owed
+    await laterBtn.click()
+    await expect(page1.locator('.background.visible'), 'modal closed after Later').toBeHidden()
+    await expect(signText, 'red sign remains visible after Later').toBeVisible()
+    await expect(reopenBtn, 'Review & reload button remains visible after Later').toBeVisible()
+    expect(await page1.evaluate(n => window.__hiddenSettled(n), storeName), 'actual hidden debt stays owed after Later').toBe(false)
+
+    // Take 13 distinct reload holds on synthetic IDs with long wrapping names so the list overflows 40vh at phone width
+    await page1.evaluate(() => {
+      const hold = (window as any)._hold_reload as (id: string, name: string) => () => void
+      for (let i = 1; i <= 13; i++) {
+        hold(
+          `e2e_wrap_hold_${i}`,
+          `Long wrapping push hold entry number ${i} with enough words to wrap across multiple lines on a phone`
+        )
+      }
+    })
+
+    // Reopen notice from the red sign: hidden warning is first and visible without scrolling above the 12 capped holds + "and 1 more"
+    await reopenBtn.click()
+    await expect(modal, 'reopened recovery prompt is visible').toBeVisible({ timeout: 5_000 })
+    const reopenedRows = await list.locator('li').allTextContents()
+    expect(reopenedRows[0], 'hidden app state warning is the first row').toBe('Hidden app state (save unconfirmed)')
+    expect(reopenedRows[reopenedRows.length - 1], 'omitted count stays last').toBe('and 1 more')
+    expect(reopenedRows.length, 'hidden row + 12 named holds + omitted count').toBe(14)
+    expect(
+      await list.evaluate(el => ({ scrollTop: el.scrollTop, overflows: el.scrollHeight > el.clientHeight })),
+      'list overflows 40vh at phone width without scrolling'
+    ).toEqual({ scrollTop: 0, overflows: true })
+    await assertPhoneRowAndButtonsVisible('reopened prompt')
+
+    // One deliberate Reload: reloads immediately in one click, zero browser beforeunload dialog, prior-faults logged
+    const priorWarns: string[] = []
+    page1.on('console', msg => {
+      if (msg.type() === 'warning' && msg.text().includes('prior faults:')) priorWarns.push(msg.text())
+    })
+    const seenDialogs = trackDialogs(page1)
+    const loadEv = page1.waitForEvent('load')
+    await reloadBtn.click().catch(() => {})
+    await loadEv
+    await waitForApp(page1)
+
+    expect(seenDialogs, 'no browser beforeunload prompt after deliberate Reload').toEqual([])
+    expect(await page1.evaluate(() => window._init_time), 'page reloaded cleanly').toBeGreaterThan(before)
+    expect(priorWarns.length, 'fresh page emits one prior-faults line').toBe(1)
+    expect(priorWarns[0]).toContain('dlg:queue x1')
+    expect(priorWarns[0]).toContain('dlg:save-hidden:other x1')
+    expect(priorWarns[0]).toContain('sdk:unhandled:n-unknown x1')
+    expect(priorWarns[0]).toContain('sdk:unhandled:other x1')
+
+    // Warning does not pretend to save: reloaded page holds the pre-failure seeded value v=1, settled
+    await expect
+      .poll(() => page1.evaluate(() => (window._item('#queue_note', true) as any)?._global_store?.v ?? null), { timeout: 15_000 })
+      .toBe(1)
+    await expect
+      .poll(() => page1.evaluate(n => window.__hiddenSettled(n), storeName), { timeout: 15_000 })
+      .toBe(true)
+  } finally {
+    await context.close()
+  }
+})

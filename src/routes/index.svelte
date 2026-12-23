@@ -101,7 +101,7 @@
   import { scrollOffset } from '../scroll_offset'
   import { parseZoomValue, type ZoomValue } from '../zoom_value'
   import { parseWikiLinksConfig, wikiLinkHtml, wikiLinkRegExp } from '../wiki_links'
-  import { hasChangedAttrs, hasPendingItemWrite, hasUnsavedAttr, reloadQuestion, unsavedListHtml, unsavedName, unsavedNotice, type UnsavedEntry } from '../unsaved_list'
+  import { HIDDEN_UNSAVED_ENTRY, hasChangedAttrs, hasPendingItemWrite, hasUnsavedAttr, reloadQuestion, unsavedListHtml, unsavedName, unsavedNotice, type UnsavedEntry } from '../unsaved_list'
   import { createLastChangeController, findPreviousCopy, type LastChangeView } from '../last_change'
   import Editor from '../components/Editor.svelte'
   import Item from '../components/Item.svelte'
@@ -5438,6 +5438,7 @@
       const item = index != null ? items[index] : undefined
       entries.push({ name: item ? nameOf(item) : unsavedName(hold.name, ''), state: 'pushing' })
     }
+    if (hasOwedHiddenState()) entries.push(HIDDEN_UNSAVED_ENTRY)
     return entries
   }
 
@@ -5464,24 +5465,28 @@
   }
   const dropUnsavedNotice = () => clearTimeout(unsavedNoticeTimer)
 
+  const hasOwedHiddenState = () => !signedOut && hiddenPersistence.owesAppState()
+
   function onBeforeUnload(e) {
     if (reloading_after_restore) return // no browser discard prompt on top of the restore's own
     const hasUnsaved = processed && items.some(unsaved)
     const hasLocalHolds = deleteHolds.hasAny()
-    if (!hasUnsaved && !hasLocalHolds && !reloadHolds.size) return
+    const hasHidden = hasOwedHiddenState()
+    if (!hasUnsaved && !hasLocalHolds && !reloadHolds.size && !hasHidden) return
     const holdEntries = hasLocalHolds ? deleteHolds.entries() : []
     const hasDeletes = holdEntries.some(h => h.state == 'deleting')
     const hasCommands = holdEntries.some(h => h.state == 'commanding')
-    // (the box is asked for by an unsaved text, a pending owner delete or command, or a standing push
-    // hold; once it is, the list for a kept page names what the app's own reload question names)
-    listUnsavedIfKept(unsavedEntries(item => unsaved(item) || hasLocalIntent(item)))
+    // (the box is asked for by an unsaved text, a pending owner delete or command, a standing push
+    // hold, or owed hidden app state; once it is, the list for a kept page names what the app's own
+    // reload question names)
+    listUnsavedIfKept(unsavedEntries(item => processed && (unsaved(item) || hasLocalIntent(item))))
     const msg = hasUnsaved
       ? 'Discard unsaved changes?'
-      : hasDeletes && !hasCommands
+      : hasDeletes && !hasCommands && !hasHidden
         ? 'Leave with deletes pending?'
-        : hasCommands && !hasDeletes && !reloadHolds.size
+        : hasCommands && !hasDeletes && !reloadHolds.size && !hasHidden
           ? 'Leave with commands pending?'
-          : hasCommands
+          : hasCommands || hasHidden
             ? 'Leave with work pending?'
             : 'Leave with pushes pending?'
     // see https://stackoverflow.com/a/7317311
@@ -5505,7 +5510,8 @@
       } catch {}
     }
     const mayAskBeforeUnload =
-      !reloading_after_restore && ((processed && items.some(unsaved)) || deleteHolds.hasAny() || reloadHolds.size > 0)
+      !reloading_after_restore &&
+      ((processed && items.some(unsaved)) || deleteHolds.hasAny() || reloadHolds.size > 0 || hasOwedHiddenState())
     if (!mayAskBeforeUnload) reloading = true
     clearTimeout(reloadingTimer)
     reloadingTimer = setTimeout(() => {
@@ -5541,10 +5547,20 @@
       return true
     }
     const lost = item => unsaved(item) || hasLocalIntent(item)
-    if (!items.some(lost) && !deleteHolds.hasAny() && !reloadHolds.size) return Promise.resolve(reload())
+    if (!items.some(lost) && !deleteHolds.hasAny() && !reloadHolds.size && !hasOwedHiddenState())
+      return Promise.resolve(reload())
     // (the question lists what would be lost, by name: the owner, 2026-11-23: "Can the reload prompt be a
     // modal that lists items?")
-    return _modal(reloadQuestion(unsavedEntries(lost)), { confirm: 'Reload', cancel: 'Cancel' }).then(ok => ok === true && reload())
+    const ask = (rechecked: boolean): Promise<boolean> => {
+      const entries = unsavedEntries(lost)
+      const hadHidden = entries.some(e => e.state == 'hidden')
+      return _modal(reloadQuestion(entries), { confirm: 'Reload', cancel: 'Cancel' }).then(ok => {
+        if (ok !== true) return false
+        if (!rechecked && !hadHidden && hasOwedHiddenState()) return ask(true)
+        return reload()
+      })
+    }
+    return ask(false)
   }
 
   // THE PAGE-CACHE RESTORE (see src/page_lifecycle.ts, table-tested): the browser fired pagehide
@@ -5567,16 +5583,26 @@
     if (!modal) { recoveryPromptDeferred = true; return }
     recoveryPromptDeferred = false
     const { stamp, message, log } = recoveryPrompt
-    const entries = processed ? unsavedEntries(item => unsaved(item) || hasLocalIntent(item)) : []
-    _modal(
-      `${message} Reloading discards any draft in an open editor or in the top box.${entries.length ? `\n\n${unsavedListHtml(entries)}` : ''}`,
-      {
-        cancel: 'Later', extra: 'Reload', canConfirm: () => false, background: 'cancel',
-        style: 'max-height: 90vh; max-height: 90dvh; overflow-y: auto',
-        onCancel: () => { if (log) console.warn('pagehide return choice: later') },
-        onExtra: () => { if (log) console.warn('pagehide return choice: reload'); try { stamp() } catch {}; reloading_after_restore = true; reloadPage() },
-      }
-    )
+    const show = (rechecked: boolean) => {
+      const entries = unsavedEntries(item => processed && (unsaved(item) || hasLocalIntent(item)))
+      const hadHidden = entries.some(e => e.state == 'hidden')
+      _modal(
+        `${message} Reloading discards any draft in an open editor or in the top box.${entries.length ? `\n\n${unsavedListHtml(entries)}` : ''}`,
+        {
+          cancel: 'Later', extra: 'Reload', canConfirm: () => false, background: 'cancel',
+          style: 'max-height: 90vh; max-height: 90dvh; overflow-y: auto',
+          onCancel: () => { if (log) console.warn('pagehide return choice: later') },
+          onExtra: () => {
+            if (!rechecked && !hadHidden && hasOwedHiddenState()) return show(true)
+            if (log) console.warn('pagehide return choice: reload')
+            try { stamp() } catch {}
+            reloading_after_restore = true
+            reloadPage()
+          },
+        }
+      )
+    }
+    show(false)
   }
   function placePageHideNote(node: HTMLElement) {
     const place = () => {
@@ -5657,7 +5683,7 @@
       'Sign-in ended. Copy drafts.'
     )
   }
-  const hasUnsavedOrPendingDeletes = () => items.some(unsaved) || deleteHolds.hasAny()
+  const hasUnsavedOrPendingDeletes = () => items.some(unsaved) || deleteHolds.hasAny() || hasOwedHiddenState()
   const pageReturn = createPageReturn({
     isVisible: () => document.visibilityState == 'visible',
     hasPersistentCache: () => !isSharedOrigin(hostname), // persisted fallback keeps shared-origin check alone
@@ -5972,6 +5998,7 @@
   }
 
   let signingOut = false
+  let signedOut = false // set once explicit signOut() clears local state
   // clears firestore's local cache (see client.ts); this terminates firestore, so caller must reload
   // resolves to false (after logging) if clearing failed or was blocked by other open tabs of this
   // origin, which hold the database open: clearIndexedDbPersistence then rejects w/ failed-precondition
@@ -6023,6 +6050,7 @@
     // is not gated, so owner code running there could otherwise write a consent key for the uid
     // that just signed out and have it honored when that account signs back in
     resetUser()
+    signedOut = true
     getAuth(firebase)
       .signOut()
       .then(async () => {

@@ -1439,6 +1439,14 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
       return owed.size > 0
     },
 
+    // true when any hidden name other than the mobile focus hint ('focus') still owes the server a
+    // local change, in any phase (queued, building, issued, failed, or retained after stop), until
+    // settled. Used by reload, unload, and recovery prompts so a failed focus-only mirror (already
+    // written to localStorage) does not repeatedly imply lost app state.
+    owesAppState() {
+      return owed.size > (owed.has('focus') ? 1 : 0)
+    },
+
     // whether this NAME has a change being built or waiting to be built. DERIVED from the state
     // that already owns the answer rather than tracked separately: a parallel set diverged three
     // ways (a healed block never re-added the name, a re-block shared the report-once early

@@ -16,13 +16,18 @@
 // what would be lost of an item: text typed into its open editor (`editing`), a save that is not
 // finished (`saving`), a text that differs from the saved one with neither (`unsaved`), a pending
 // owner delete held until local persistence or settlement (`deleting`), a queued agent command held
-// through preparation and local persistence (`commanding`), or a pending mirror push held through
-// `window._hold_reload` (`pushing`)
-export type UnsavedState = 'editing' | 'saving' | 'unsaved' | 'deleting' | 'commanding' | 'pushing'
+// through preparation and local persistence (`commanding`), a pending mirror push held through
+// `window._hold_reload` (`pushing`), or owed hidden app state whose save is unconfirmed (`hidden`)
+export type UnsavedState = 'editing' | 'saving' | 'unsaved' | 'deleting' | 'commanding' | 'pushing' | 'hidden'
 export type UnsavedEntry = { name: string; state: UnsavedState }
 
 export const UNSAVED_NAME_MAX = 60 // characters of an item's first line that stand for its name
 export const UNSAVED_LIST_MAX = 12 // items listed by name; the rest are counted
+export const HIDDEN_UNSAVED_NAME = 'Hidden app state'
+export const HIDDEN_UNSAVED_ENTRY: Readonly<UnsavedEntry> = Object.freeze({
+  name: HIDDEN_UNSAVED_NAME,
+  state: 'hidden',
+})
 
 const STATE_WORDS: Record<UnsavedState, string> = {
   editing: 'being edited',
@@ -31,6 +36,7 @@ const STATE_WORDS: Record<UnsavedState, string> = {
   deleting: 'being deleted',
   commanding: 'being sent',
   pushing: 'not pushed yet',
+  hidden: 'save unconfirmed',
 }
 const ZWSP = String.fromCharCode(0x200b) // the editor adds these to long addresses (src/zwsp.ts)
 
@@ -61,18 +67,33 @@ export function unsavedText(text: string): string {
 }
 
 // the list, as one line of markup: at most `max` items by name, each with what would be lost of
-// it, then the count of the rest
+// it, then the count of the rest. Any owed hidden app state appears once as its fixed group row,
+// even when named rows reach the cap, and never exposes store names, keys, or contents.
 export function unsavedListHtml(entries: UnsavedEntry[], max = UNSAVED_LIST_MAX): string {
-  const shown = entries.slice(0, max)
-  const rows = shown
-    .map(e => `<li><span class="name">${unsavedText(e.name)}</span> <span class="state" style="opacity:0.6">(${STATE_WORDS[e.state] ?? STATE_WORDS.unsaved})</span></li>`)
-    .join('')
-  const more = entries.length > shown.length ? `<li class="more" style="list-style:none;opacity:0.6">and ${entries.length - shown.length} more</li>` : ''
-  return `<ul class="unsaved-items" style="text-align:left;margin:10px 0 0 0;padding-left:22px;max-height:40vh;overflow-y:auto">${rows}${more}</ul>`
+  const hasHidden = entries.some(e => e.state == 'hidden')
+  const rest = hasHidden ? entries.filter(e => e.state != 'hidden') : entries
+  const shown = rest.slice(0, max)
+  const render = (e: UnsavedEntry) =>
+    `<li><span class="name">${unsavedText(e.name)}</span> <span class="state" style="opacity:0.6">(${STATE_WORDS[e.state] ?? STATE_WORDS.unsaved})</span></li>`
+  const rows = shown.map(render).join('')
+  const more =
+    rest.length > shown.length
+      ? `<li class="more" style="list-style:none;opacity:0.6">and ${rest.length - shown.length} more</li>`
+      : ''
+  const hiddenRow = hasHidden ? render(HIDDEN_UNSAVED_ENTRY) : ''
+  return `<ul class="unsaved-items" style="text-align:left;margin:10px 0 0 0;padding-left:22px;max-height:40vh;overflow-y:auto">${hiddenRow}${rows}${more}</ul>`
 }
 
 // the app's own reload question, with the list under it
 export function reloadQuestion(entries: UnsavedEntry[]): string {
+  if (entries.some(e => e.state == 'hidden')) {
+    const head = entries.every(e => e.state == 'hidden')
+      ? 'Reload with hidden app state unconfirmed?'
+      : entries.every(e => e.state == 'hidden' || e.state == 'commanding' || e.state == 'deleting' || e.state == 'pushing')
+        ? 'Reload with work pending?'
+        : 'Reload and discard unsaved changes?'
+    return `${head}\n\n${unsavedListHtml(entries)}`
+  }
   if (entries.some(e => e.state == 'commanding')) {
     const head = entries.every(e => e.state == 'commanding')
       ? `Reload with ${entries.length == 1 ? 'one command' : `${entries.length} commands`} pending?`
@@ -97,6 +118,12 @@ export function reloadQuestion(entries: UnsavedEntry[]): string {
 // what the app shows on a page that was kept after the browser's own box: the items the box was
 // about, as they were when it was asked for (one of them may have been saved since)
 export function unsavedNotice(entries: UnsavedEntry[]): string {
+  if (entries.some(e => e.state == 'hidden')) {
+    const head = entries.every(e => e.state == 'hidden')
+      ? 'When the page was about to go, hidden app state was not confirmed saved:'
+      : 'When the page was about to go, there was pending work:'
+    return `${head}\n\n${unsavedListHtml(entries)}`
+  }
   if (entries.some(e => e.state == 'commanding')) {
     const head = entries.every(e => e.state == 'commanding')
       ? `When the page was about to go, ${entries.length == 1 ? 'one command was' : `${entries.length} commands were`} pending:`
