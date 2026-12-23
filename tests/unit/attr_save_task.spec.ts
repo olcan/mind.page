@@ -14,17 +14,45 @@ const source = readFileSync(resolve(process.cwd(), 'src/routes/index.svelte'), '
 const body = source.match(/\n    _update_attr_async\(prop\) \{\n([\s\S]*?)\n    \}\n\n    get elem\(\)/)?.[1]
 if (!body) throw new Error('_update_attr_async not found in index.svelte')
 
-const witness = ({ confirmed, exists = true, stored = null, editing = false }: { confirmed: boolean; exists?: boolean; stored?: any; editing?: boolean }) => {
+const witness = ({
+  confirmed,
+  exists = true,
+  stored = null,
+  editing = false,
+  held = false,
+}: {
+  confirmed: boolean
+  exists?: boolean
+  stored?: any
+  editing?: boolean
+  held?: boolean
+}) => {
   const window = { _server_confirmed: confirmed }
   const record = { id: 'x', editable: false, shared: null, attr: stored, savedAttr: _.cloneDeep(stored) } // as onEditorDone leaves a plain item
   let saves = 0
   let changed = 0
   let turn: (() => any) | undefined
-  const self = { id: 'x', editable: false, editing, dispatch_task: (_name: string, fn: () => any) => void (turn = fn), save: () => void saves++ }
+  const self = { id: 'x', editable: false, editing, dispatch_task: (_name: string, fn: () => any) => void (turn = fn) }
   const method = new Function(
-    'attrSaveStep', '_', '_exists', 'item', 'itemAttrChanged', 'window',
+    'attrSaveStep',
+    '_',
+    '_exists',
+    'item',
+    'itemAttrChanged',
+    'hasFixedRemovalHold',
+    'saveItem',
+    'window',
     `return function (prop) {${body}}`
-  )(attrSaveStep, _, () => exists, () => record, () => void changed++, window)
+  )(
+    attrSaveStep,
+    _,
+    () => exists,
+    () => record,
+    () => void changed++,
+    () => held,
+    () => void saves++,
+    window
+  )
   method.call(self, 'editable') // the setter's dispatch
   return { record, run: () => turn!(), saves: () => saves, changed: () => changed }
 }
@@ -71,4 +99,12 @@ test('unconfirmed retry and editor-open mirrored turn both register as changedAt
   expect(openEditor.record.attr, 'editor-open turn mirrored attr without saving').toEqual({ editable: false })
   expect(openEditor.saves()).toBe(0)
   expect(hasChangedAttrs(openEditor.record, opts), 'editor-open mirrored attr with no saveTask stays dirty vs savedAttr').toBe(true)
+})
+
+test('a fixed-page remotely removed item suppresses staging and saving even when confirmed', () => {
+  const w = witness({ confirmed: true, held: true, stored: { shared: { keys: ['k'], indices: { k: 0 } } } })
+  expect(w.run()).toBeUndefined()
+  expect(w.record.attr).toEqual({ shared: { keys: ['k'], indices: { k: 0 } } })
+  expect(w.saves()).toBe(0)
+  expect(w.changed()).toBe(0)
 })

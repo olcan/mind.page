@@ -131,8 +131,24 @@ function harness(mode: PageMode = OWNER) {
 
   // schedules one admitted delivery through the REAL scheduleDelivery, with the payload prepared
   // as the listener would (a removal fabricates the old-side item)
+  let deferRemoval = false
+  let editing = false
+  let deferredRemovals = 0
   const schedule = (delivery: Delivery, item: any, wrapper: { id: string; name: string } | null = null) =>
-    scheduleDelivery(delivery, { item, wrapper }, depsFor(delivery.change.doc.id))
+    scheduleDelivery(
+      delivery,
+      { item, wrapper },
+      {
+        ...depsFor(delivery.change.doc.id),
+        deferVisibleRemoval: deferRemoval
+          ? () => {
+              if (!localIntent && !editing) return false
+              deferredRemovals++
+              return true
+            }
+          : undefined,
+      }
+    )
 
   return {
     ingress,
@@ -152,6 +168,9 @@ function harness(mode: PageMode = OWNER) {
       stopWaiters.stop(new Error('hidden ingress stopped'))
     },
     membershipReadCount: () => membershipReads,
+    setDeferRemoval: (v: boolean) => void (deferRemoval = v),
+    setEditing: (v: boolean) => void (editing = v),
+    deferredRemovalCount: () => deferredRemovals,
     setLocalIntent: (v: boolean) => void (localIntent = v),
     readStarted: readStarted.promise,
     reserved: reserved.promise,
@@ -744,4 +763,80 @@ test('OFF-OWNER SCOPE: read-only and anonymous pages never take a membership rea
     expect(await outcomeOf(deliveries[0])).toBe('applied')
     expect(h.membershipReadCount(), 'no membership read off-owner').toBe(0)
   }
+})
+
+test('OWNER-FIXED PURE VISIBLE REMOVAL defers under local intent without blocking, while hidden transition still throws', async () => {
+  const h = harness(OWNER)
+  h.visible.add('v1')
+  h.server.set('v1', { item: { hidden: false } })
+  h.setLocalIntent(true)
+  h.setDeferRemoval(true)
+  const { deliveries: dVis } = h.receive([changeOf('v1', 'removed', { hidden: false })])
+  h.schedule(dVis[0], { hidden: false, text: '' })
+  expect(await outcomeOf(dVis[0]), 'pure visible removal defers cleanly instead of blocking').toBe('applied')
+  expect(h.deferredRemovalCount()).toBe(1)
+  expect(h.visible.has('v1'), 'row stays until ordinary reconciliation runs').toBe(true)
+  expect(h.applyErrors).toEqual([])
+
+  // A real visible -> hidden transition still fails closed with local intent held
+  h.visible.add('v2')
+  h.server.set('v2', { item: { hidden: true, text: 'w' }, name: 'global_store_v2' })
+  const { deliveries: dHid } = h.receive([changeOf('v2', 'removed', { hidden: false })])
+  h.schedule(dHid[0], { hidden: false, text: '' })
+  expect(await outcomeOf(dHid[0]), 'hidden transition still blocks under local intent').toBe('blocked')
+  expect(h.applyErrors.some(e => String(e).includes('local intent held'))).toBe(true)
+})
+
+test('OWNER-FIXED EDITING-ONLY REMOVAL defers cleanly without local intent while hidden transitions stay unaffected', async () => {
+  const h = harness(OWNER)
+  h.visible.add('v_edit')
+  h.server.set('v_edit', { item: { hidden: false } })
+  // No local intent — only an active fixed-page editor holds the row
+  h.setLocalIntent(false)
+  h.setEditing(true)
+  h.setDeferRemoval(true)
+  const { deliveries } = h.receive([changeOf('v_edit', 'removed', { hidden: false })])
+  h.schedule(deliveries[0], { hidden: false, text: '' })
+  expect(await outcomeOf(deliveries[0]), 'editing-only pure visible removal defers cleanly').toBe('applied')
+  expect(h.deferredRemovalCount()).toBe(1)
+  expect(h.visible.has('v_edit'), 'open editor row stays until close/reconciliation').toBe(true)
+  expect(h.applyErrors).toEqual([])
+})
+
+test('receiveChanges invokes onVisibleRemoved only for non-hidden removals using the single guarded doc.data() read', () => {
+  const seen: string[] = []
+  let dataReads = 0
+  const mkChange = (id: string, type: string, hidden: boolean) => ({
+    type,
+    doc: {
+      id,
+      data: () => {
+        dataReads++
+        return { hidden }
+      },
+    },
+  })
+  const alloc = createRecordAllocator({ onBlindError: () => {} })
+  const ingress = createHiddenIngress()
+  receiveChanges(
+    [
+      mkChange('vis_rem', 'removed', false),
+      mkChange('hid_rem', 'removed', true),
+      mkChange('vis_mod', 'modified', false),
+    ],
+    {
+      mode: OWNER,
+      pendingBoundary: () => undefined,
+      tracksDocument: () => false,
+      visibleNow: () => false,
+      hasLiveBlind: () => false,
+      hasOutstanding: () => false,
+      onVisibleRemoved: id => seen.push(id),
+      open: (id, cipher) => ingress.open(id, cipher),
+      allocate: (reqs, revoke) => alloc.allocate(reqs, revoke),
+      revoke: () => {},
+    }
+  )
+  expect(seen, 'only non-hidden removals notify onVisibleRemoved').toEqual(['vis_rem'])
+  expect(dataReads, 'each change reads doc.data() exactly once').toBe(3)
 })

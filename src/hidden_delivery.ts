@@ -151,6 +151,8 @@ export function receiveChanges(
     // whether an earlier BLIND (not-hidden) record for the id is still live in the allocator —
     // its body may install the visible side before this delivery's turn (see sideUncertain)
     hasLiveBlind: (id: string) => boolean
+    // optional receipt-time hook for a non-hidden removal (reuses the single guarded doc.data() read)
+    onVisibleRemoved?: (id: string) => void
     open: (id: string, cipher: string | undefined) => RecordHandle
     // the record allocator (createRecordAllocator), with the callback's own revocation
     allocate: (requests: AllocationRequest[], revoke: (reason: string) => void) => Batch
@@ -167,6 +169,7 @@ export function receiveChanges(
     // fact could disagree with the one admission used
     const data = change.doc.data()
     const rawHidden = !!data.hidden
+    if (removed && !rawHidden) deps.onVisibleRemoved?.(id)
     const boundary = deps.pendingBoundary(id)
     const tracked = deps.tracksDocument(id)
     const visible = deps.visibleNow(id)
@@ -264,6 +267,9 @@ export type AdmittedDeliveryDeps = {
   applyRemote: (names: (string | undefined)[], body: () => undefined) => Promise<void>
   // fail-closed local intent: an admitted transition may not defer (see the design)
   hasLocalIntent: () => boolean
+  // optional deferral for a pure visible-item query removal on an owner-fixed page once evidence
+  // has confirmed the document is neither hidden nor tracked in the hidden index
+  deferVisibleRemoval?: () => boolean
   // ---- the real reducers, injected ----
   // remove the visible representation of a document that is now hidden
   removeVisibleForHidden: (snap: unknown) => undefined
@@ -384,6 +390,11 @@ export async function applyAdmittedDelivery(
         deps.hiddenChanged(droppedName, applyChange.type)
         deps.markCleanupPending()
       }
+      return undefined
+    }
+    // pure visible-item removal (evidence proved not-hidden and hidden index does not track id):
+    // defer to ordinary reconciliation when local intent or an active fixed-page editor owns it
+    if (!saved?.hidden && gone && !deps.hiddenIndexed() && deps.deferVisibleRemoval?.()) {
       return undefined
     }
     // LOCAL INTENT, fail-closed: ordinary reconciliation owns no coordinator handle and cannot

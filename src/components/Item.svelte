@@ -115,6 +115,7 @@
   export let failedTests = false
   export let editing = false
   export let remoteConflict = false
+  export let remoteRemoved = false
   export let focused = false
   export let saving = false
   // a RUNNING item is marked by a small spinning circle left of its number, and left of the edit
@@ -3075,7 +3076,11 @@
       <!-- always mounted while editing so a screen reader's live region announces the overlap notice
            when it appears without moving focus out of the textarea -->
       <div class="remote-conflict-region" role="status" aria-live="polite">
-        {#if remoteConflict}
+        {#if remoteRemoved}
+          <div class="remote-conflict">
+            No longer shared on this page — saving is blocked so sharing is not restored.
+          </div>
+        {:else if remoteConflict}
           <div class="remote-conflict">
             Changed elsewhere while editing — saving will replace that change.
           </div>

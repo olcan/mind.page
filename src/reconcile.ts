@@ -14,6 +14,8 @@
 //
 // the scheduling loop stays in the component: it is timer plumbing over this decision.
 
+import { canReleaseHold, consumeFixedWithdrawal, type FixedWithdrawalState } from './share_tags.js'
+
 export type ReconcileItem = {
   savedId?: string | null
   savedText?: string | null
@@ -32,13 +34,27 @@ export type ReconcileDeps = {
   decryptItem: (data: any) => Promise<any>
   // applies the settled outcome through the listener's own path, so deferral and delivery share
   // one application routine
-  applyRemote: (type: 'removed' | 'modified', id: string, savedItem: any) => void
+  applyRemote: (type: 'removed' | 'modified', id: string, savedItem: any, seenHold?: number) => void
   // true while anything local is still going to write this item (an in-flight write, a queued save
   // task, or a save in progress)
   hasLocalIntent: (item: ReconcileItem) => boolean
   // the generation at which this document's latest remote change was deferred, or undefined
   deferredGeneration: (id: string) => number | undefined
   clearDeferral: (id: string) => void
+  // optional query-membership check (fixed shared pages): a document that still exists on the
+  // server but no longer matches the page's sharing key must be removed rather than settled equal
+  matchesQuery?: (savedItem: any) => boolean
+  // optional current removal-hold token by document ID (must stay unchanged across awaits)
+  currentHold?: (id: string) => number | undefined
+  // optional hold for query/document removal while an active editor holds a draft on a fixed page
+  holdRemoval?: (
+    item: ReconcileItem,
+    savedItem: any | null,
+    seenHold: number | undefined,
+    matchesSaved: boolean
+  ) => boolean
+  // optional release for a matching fixed-page removal hold on a definitive outcome
+  releaseHold?: (id: string, seenHold: number | undefined) => void
 }
 
 // wraps the listener's application routine so a LIVE delivery supersedes a deferral for the same
@@ -49,11 +65,11 @@ export type ReconcileDeps = {
 // reconciliation does NOT go through this: it clears only its own generation, through `settle`
 // below, so an older read cannot clear a newer deferral's marker.
 export function supersedingApplier<D extends { id: string }>(
-  apply: (change: any, doc: D, savedItem: any) => void,
+  apply: (change: any, doc: D, savedItem: any, releaseSeq?: number) => void,
   deferrals: { delete: (id: string) => void }
 ) {
-  return (change: any, doc: D, savedItem: any) => {
-    apply(change, doc, savedItem)
+  return (change: any, doc: D, savedItem: any, releaseSeq?: number) => {
+    apply(change, doc, savedItem, releaseSeq)
     deferrals.delete(doc.id) // AFTER, never before
   }
 }
@@ -106,8 +122,12 @@ export async function reconcileDeferred(
   if (!id || deps.deferredGeneration(id) !== generation) return true // superseded or gone
   if (deps.hasLocalIntent(item)) return true // more local intent queued: reconcile when IT settles
   const seenSaveSeq = item.saveSeq ?? 0
+  const seenHold = deps.currentHold?.(id)
   const stale = () =>
-    deps.deferredGeneration(id) !== generation || deps.hasLocalIntent(item) || (item.saveSeq ?? 0) !== seenSaveSeq
+    deps.deferredGeneration(id) !== generation ||
+    deps.hasLocalIntent(item) ||
+    (item.saveSeq ?? 0) !== seenSaveSeq ||
+    deps.currentHold?.(id) !== seenHold
   // the marker is cleared only on a terminal outcome, and only if it is still OURS
   const settle = <T>(result: T): T => {
     if (deps.deferredGeneration(id) === generation) deps.clearDeferral(id)
@@ -117,24 +137,36 @@ export async function reconcileDeferred(
     const snapshot = await deps.readFromServer(id)
     if (stale()) return true // a newer deferral or new local intent owns this document now
     if (!snapshot.exists) {
+      if (deps.holdRemoval?.(item, null, seenHold, false)) return true // keep deferral until active editor closes
       // application BEFORE settle: it is fallible, and clearing the marker first meant a throwing
       // apply returned "retryable" with nothing left to retry from
-      deps.applyRemote('removed', id, { hidden: false, text: '' })
+      deps.applyRemote('removed', id, { hidden: false, text: '' }, seenHold)
       return settle(true)
     }
     const savedItem = await deps.decryptItem(Object.assign(snapshot.data, { id }))
     if (stale()) return true
-    if (savedItem.hidden) return settle(true) // not an ordinary item any more
-    // the server already holds our state: nothing was lost, and applying would be a no-op. this
-    // also covers the half of the race where the competing save reached the server BEFORE the
-    // read, since the snapshot then carries it
-    if (
+    if (savedItem.hidden) {
+      deps.releaseHold?.(id, seenHold)
+      return settle(true) // not an ordinary item any more
+    }
+    const matchesSaved =
       savedItem.text == item.savedText &&
       savedItem.time == item.savedTime &&
       deepEqual(savedItem.attr, item.savedAttr)
-    )
+    if (deps.matchesQuery && !deps.matchesQuery(savedItem)) {
+      if (deps.holdRemoval?.(item, savedItem, seenHold, matchesSaved)) return true // keep deferral while editing on fixed page
+      deps.applyRemote('removed', id, { hidden: false, text: '' }, seenHold)
       return settle(true)
-    deps.applyRemote('modified', id, savedItem) // before settle: see the removal branch above
+    }
+    // the server already holds our state: nothing was lost, and applying would be a no-op. this
+    // also covers the half of the race where the competing save reached the server BEFORE the
+    // read, since the snapshot then carries it
+    if (matchesSaved) {
+      deps.releaseHold?.(id, seenHold)
+      return settle(true)
+    }
+    deps.applyRemote('modified', id, savedItem, seenHold) // before settle: see the removal branch above
+    deps.releaseHold?.(id, seenHold)
     return settle(true)
   } catch (e) {
     // transient read/decrypt failure: the marker stays, the caller retries
@@ -154,4 +186,88 @@ function deepEqual(a: any, b: any): boolean {
   const kb = Object.keys(b)
   if (ka.length != kb.length) return false
   return ka.every(k => deepEqual(a[k], b[k]))
+}
+
+export type FixedDeferralItem = ReconcileItem &
+  FixedWithdrawalState & {
+    editing?: boolean
+  }
+
+// Coordinates ordinary remote-change deferrals with fixed-page removal holds so an older
+// snapshot's deferral cannot settle or clear a newer removal's hold:
+// - Arming a hold at receipt retires any older deferral for that document ID.
+// - Both listener deferral sites (admitted visible removal and blind deferral) skip creating a
+//   deferral when the originating snapshot predates the current hold.
+// - Reconcile's own `holdRemoval` callback shares the same state so holds created by
+//   reconciliation itself keep their deferral and settle cleanly on close.
+export function createFixedHoldDeferrals() {
+  const deferrals = new Map<string, number>()
+  const holds = new Map<string, number>()
+  let deferSeq = 0
+  let holdSeq = 0
+
+  const canDefer = (id: string, snapshotSeq: number | undefined): boolean => {
+    const currentHold = holds.get(id)
+    return currentHold === undefined || canReleaseHold(currentHold, snapshotSeq)
+  }
+
+  const recordRemovalReceipt = (id: string, local: FixedDeferralItem | null | undefined): boolean => {
+    if (local?.savedId && consumeFixedWithdrawal(local)) return false
+    holds.set(id, ++holdSeq)
+    deferrals.delete(id)
+    return true
+  }
+
+  const releaseHold = (id: string | null | undefined, seenSeq: number | undefined): boolean => {
+    if (!id || !canReleaseHold(holds.get(id), seenSeq)) return false
+    holds.delete(id)
+    return true
+  }
+
+  const deferVisibleRemoval = (
+    local: FixedDeferralItem | null | undefined,
+    hasIntent: boolean,
+    snapshotSeq: number | undefined
+  ): { handled: boolean; shouldReconcile: boolean } => {
+    if (!local?.savedId || (!hasIntent && !local.editing)) return { handled: false, shouldReconcile: false }
+    if (!canDefer(local.savedId, snapshotSeq)) return { handled: true, shouldReconcile: false }
+    deferrals.set(local.savedId, ++deferSeq)
+    return { handled: true, shouldReconcile: !hasIntent }
+  }
+
+  const deferBlindChange = (id: string, snapshotSeq: number | undefined): boolean => {
+    if (!canDefer(id, snapshotSeq)) return false
+    deferrals.set(id, ++deferSeq)
+    return true
+  }
+
+  const holdRemoval = (
+    sharedKey: string,
+    current: FixedDeferralItem | null | undefined,
+    savedItem: any | null,
+    seenHold: number | undefined,
+    matchesSaved: boolean
+  ): { held: boolean; changed: boolean } => {
+    if (!current?.editing) return { held: false, changed: false }
+    const id = current.savedId
+    if (savedItem && matchesSaved && !current.savedAttr?.shared?.keys?.includes(sharedKey)) {
+      return { held: true, changed: releaseHold(id, seenHold) }
+    }
+    if (id && !holds.has(id)) {
+      holds.set(id, ++holdSeq)
+      return { held: true, changed: true }
+    }
+    return { held: true, changed: false }
+  }
+
+  return {
+    deferrals,
+    holds,
+    snapshotSeq: () => holdSeq,
+    recordRemovalReceipt,
+    releaseHold,
+    deferVisibleRemoval,
+    deferBlindChange,
+    holdRemoval,
+  }
 }

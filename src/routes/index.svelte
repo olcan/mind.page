@@ -102,6 +102,15 @@
   import { parseZoomValue, type ZoomValue } from '../zoom_value'
   import { parseWikiLinksConfig, wikiLinkHtml, wikiLinkRegExp } from '../wiki_links'
   import { HIDDEN_UNSAVED_ENTRY, hasChangedAttrs, hasPendingItemWrite, hasUnsavedAttr, reloadQuestion, unsavedListHtml, unsavedName, unsavedNotice, type UnsavedEntry } from '../unsaved_list'
+  import {
+    departedShareKeys,
+    invalidateFixedWithdrawal,
+    isOwnPendingAdded,
+    pruneShareKeys,
+    shareTagKeys,
+    shouldClearShareLostToken,
+    submitWithFixedWithdrawal,
+  } from '../share_tags'
   import { createLastChangeController, findPreviousCopy, type LastChangeView } from '../last_change'
   import Editor from '../components/Editor.svelte'
   import Item from '../components/Item.svelte'
@@ -460,6 +469,7 @@
     Object.defineProperty(window, '__layout', { value: () => updateItemLayout() }) // a layout pass on demand (tests: a geometry layout at a chosen moment)
     // hidden-index authority (see hiddenAuthorityUsable), asserted by cache/authority e2e tests
     Object.defineProperty(window, '__hiddenAuthoritative', { get: () => hiddenAuthorityUsable() })
+    Object.defineProperty(window, '__fixedRemovalHolds', { get: () => [...fixedRemovalHolds.keys()] })
     // whether this tab holds a SETTLED record under a hidden name and owes it no save: deleteItem's
     // condition for noting the store's cleanup (see runOwedStoreCleanups). e2e rows wait for it,
     // since the server can hold the record before this tab has taken its own write's acknowledgment in
@@ -954,6 +964,12 @@
       return item(this.id).shared
     }
 
+    // one-shot transition flag: true during the local _on_item_change turn right after key-removal
+    // pruning cleared the last sharing grant, so #sharer can delete tracked public images locally
+    get _share_lost(): boolean {
+      return !!item(this.id).shareLostToken
+    }
+
     // share item under key (unique at user level) at index (or no index if hidden)
     share(key, index) {
       if (!key) throw new Error('sharing key is required')
@@ -963,6 +979,9 @@
       if (index !== undefined)
         if (!Number.isInteger(index) || index < 0) throw new Error('sharing index must be integer >= 0')
       const _item = item(this.id)
+      delete _item.shareLostToken
+      if (_item.pendingShareRemovals?.delete(key) && _item.pendingShareRemovals.size === 0)
+        delete _item.pendingShareRemovals
       _item.shared ??= {}
       _item.shared.keys ??= []
       if (!_item.shared.keys.includes(key)) _item.shared.keys.push(key)
@@ -996,6 +1015,7 @@
       this.dispatch_task('_update_attr_async.' + prop, () => {
         if (!_exists(this.id)) return // item deleted, just cancel
         const _item = item(this.id)
+        if (hasFixedRemovalHold(_item)) return // never stage/save stale attributes while removal hold is active
         // HELD until the corpus is SERVER-CONFIRMED (attrSaveStep in src/welcome.ts): the save
         // below writes the whole item, and from a cache-served corpus that rewrote a stale text
         // over the server's newer revision (2026-09-07); a welcome fallback (offline, timeout)
@@ -1014,7 +1034,7 @@
           _item.attr[prop] = _.cloneDeep(this[prop])
           itemAttrChanged(this.id, false /* remote */) // invoke _on_attr_change on item or listeners
           // console.debug('saving in _update_attr_async', prop)
-          if (!this.editing) this.save() // skip save if editing, to allow better user control over timing of saves while editing (see onItemSave), as long as we detect/save attribute changes in onItemEditing
+          if (!this.editing) saveItem(this.id) // skip save if editing, to allow better user control over timing of saves while editing (see onItemSave), as long as we detect/save attribute changes in onItemEditing
         }
       })
     }
@@ -1527,6 +1547,12 @@
         if (!confirm(`Write ${text.length} characters (type '${type}') into ${this.name}?`)) return false // cancel write
       }
       let __item = item(this.id) // writeable item
+      if (hasFixedRemovalHold(__item)) {
+        console.warn(
+          `ignoring write (${text.length} bytes, type '${type}') to item ${this.name}: no longer shared on this page`
+        )
+        return false
+      }
       if (type.trim()) {
         // typed-block writes run the block primitives over the GRAMMAR VIEW and restore
         // the raw vault_result envelopes (review 149 §2): a malformed candidate can
@@ -1566,7 +1592,7 @@
       // update all other item state (including dependents)
       // note this can be slow on items with many dependents, e.g. #util/core
       // also note this can trigger saving indirectly via listeners that save item or modify item attributes
-      itemTextChanged(this.index, this.text, true /*update_deps*/, true /*run_deps*/, options['keep_time'])
+      itemTextChanged(this.index, this.text, true /*update_deps*/, true /*run_deps*/, options['keep_time'], false /*remote*/, !options['skip_save'] /*save_intent*/)
 
       // invalidate element cache & force render even if text/deephash/html unchanged because writing to an item is a non-trivial operation that may be accompanied w/ external changes not captured in deephash (e.g. document-level css, highlight.js plugins, etc)
       this.invalidate_elem_cache({ force_render: true })
@@ -1747,7 +1773,7 @@
 
     // triggers a save to persistent store, even if item is not modified
     save() {
-      return saveItem(this.id)
+      return saveItem(this.id, null, true)
     }
 
     // evaluates given code in context of this item
@@ -4230,11 +4256,14 @@
         items = [target, ..._.without(items, target)]
         hideIndexMinimal = hideIndexFixed = hideIndex = 1
       } else {
-        items = _.sortBy(items, item => item.attr.shared.indices?.[shared_key] ?? Infinity)
+        items = _.sortBy(
+          items,
+          item => item.attr?.shared?.indices?.[shared_key] ?? (item.editing ? Number.MAX_SAFE_INTEGER : Infinity)
+        )
         hideIndexMinimal =
           hideIndexFixed =
           hideIndex =
-            _.sumBy(items, item => (item.shared.indices?.[shared_key] >= 0 ? 1 : 0))
+            _.sumBy(items, item => (item.shared?.indices?.[shared_key] >= 0 || item.editing ? 1 : 0))
       }
       updateItemLayout()
     } else {
@@ -6086,9 +6115,9 @@
   // that read was pending: the older response then cleared the newer marker and the newer change
   // was lost. the marker also survives a failed read, so a transient failure retries instead of
   // forgetting the change permanently
-  const deferredRemoteChanges = new Map()
-  let deferredRemoteSeq = 0
-  const deferRemoteChange = id => deferredRemoteChanges.set(id, ++deferredRemoteSeq)
+  const fixedDeferrals = createFixedHoldDeferrals()
+  const deferredRemoteChanges = fixedDeferrals.deferrals
+  const fixedRemovalHolds = fixedDeferrals.holds
   let applyRemoteChangeRef = null // set by the items listener (applyRemoteChange is closure-scoped)
 
   // true while anything local is still going to write this item: an in-flight write, a queued
@@ -6155,18 +6184,44 @@
         decryptItem,
         // through applyRestoringWitness: a partial application that copied saved* and then threw
         // would otherwise make the RETRY's equality check settle without replaying the failure
-        applyRemote: (type, id, savedItem) =>
+        applyRemote: (type, id, savedItem, seenHold) =>
           applyRestoringWitness(
-            () => applyRemoteChangeRef?.({ type }, { id, metadata: { hasPendingWrites: false } }, savedItem),
+            () => applyRemoteChangeRef?.({ type }, { id, metadata: { hasPendingWrites: false } }, savedItem, seenHold),
             item
           ),
         hasLocalIntent,
         deferredGeneration: id => deferredRemoteChanges.get(id),
         clearDeferral: id => deferredRemoteChanges.delete(id),
+        matchesQuery: fixed ? savedItem => !!savedItem.attr?.shared?.keys?.includes(shared_key) : undefined,
+        currentHold: fixed ? id => fixedRemovalHolds.get(id) : undefined,
+        holdRemoval: fixed
+          ? (current: any, savedItem, seenHold, matchesSaved) => {
+              const { held, changed } = fixedDeferrals.holdRemoval(shared_key, current, savedItem, seenHold, matchesSaved)
+              if (changed) items = items
+              return held
+            }
+          : undefined,
+        releaseHold: fixed
+          ? (id, seenHold) => {
+              const local = items[indexFromId.get(tempIdFromSavedId.get(id) ?? id) ?? -1]
+              if (local) invalidateFixedWithdrawal(local)
+              releaseFixedRemovalHold(id, seenHold)
+            }
+          : undefined,
       },
       item,
       generation
     )
+
+  let fixedWithdrawalSeq = 0
+  const hasFixedRemovalHold = item => !!(fixed && item?.savedId && fixedRemovalHolds.has(item.savedId))
+  function recordFixedRemovalReceipt(id: string) {
+    const local = items[indexFromId.get(tempIdFromSavedId.get(id) ?? id) ?? -1]
+    if (fixedDeferrals.recordRemovalReceipt(id, local) && local) items = items
+  }
+  function releaseFixedRemovalHold(id: string | null | undefined, seenSeq: number | undefined) {
+    if (fixedDeferrals.releaseHold(id, seenSeq)) items = items
+  }
 
   // chat.js's is_chat_item: the item's ordered closure begins with the unique #chat item's closure
   // and #chat itself (the install seam classifies a local tag parent candidate by it)
@@ -6512,6 +6567,38 @@
     }
   }
 
+  // Apply and clear pending departed sharing keys once, independently on staged attr.shared
+  // and live shared, preserving unrelated keys/attributes, null-attr no-ops, and server-confirm
+  // holds on live additions.
+  let shareLostSeq = 0
+  function consumeShareRemovals(item, fromTextChange = false): number {
+    const keys = item.pendingShareRemovals
+    if (!keys?.size) return 0
+    delete item.pendingShareRemovals
+    const hadShared = !!(item.attr?.shared || item.shared)
+    if (item.attr?.shared) {
+      const res = pruneShareKeys(item.attr.shared, keys)
+      if (res.changed) item.attr.shared = res.shared
+    }
+    if (item.shared) {
+      const res = pruneShareKeys(item.shared, keys)
+      if (res.changed) item.shared = res.shared
+    }
+    let lostToken = 0
+    if (hadShared && !item.attr?.shared && !item.shared) {
+      lostToken = ++shareLostSeq
+      item.shareLostToken = lostToken
+      if (!fromTextChange) {
+        setTimeout(() => {
+          if (_exists(item.id) && shouldClearShareLostToken(item.shareLostToken, lostToken)) {
+            delete item.shareLostToken
+          }
+        })
+      }
+    }
+    return lostToken
+  }
+
   let tagCounts = new Map<string, number>()
   function itemTextChanged(
     index: number,
@@ -6519,11 +6606,12 @@
     update_deps = true,
     run_deps = true,
     keep_time = false,
-    remote = false
+    remote = false,
+    save_intent = false
   ) {
     busyRecord.start(BUSY_STEPS.index)
     try {
-      return _itemTextChanged(index, text, update_deps, run_deps, keep_time, remote)
+      return _itemTextChanged(index, text, update_deps, run_deps, keep_time, remote, save_intent)
     } finally {
       busyRecord.end()
     }
@@ -6534,7 +6622,8 @@
     update_deps = true,
     run_deps = true,
     keep_time = false,
-    remote = false
+    remote = false,
+    save_intent = false
   ) {
     const item = items[index]
 
@@ -6572,6 +6661,7 @@
     // only changes in local repo (detected in fetchPreview) can set previewable
     if (text == item.previewText) item.previewable = false
 
+    const prevTags = item.tags
     const tags = parseTags(item.lctext)
     item.tags = tags.all
     item.tagsVisible = tags.visible
@@ -6662,6 +6752,22 @@
       item.tagsRaw = resolveTags(item.label, item.tagsRaw)
       item.tagsAlt = resolveTags(item.label, item.tagsAlt)
       item.tagsHiddenAlt = resolveTags(item.label, item.tagsHiddenAlt)
+    }
+    let lostToken = 0
+    if (!readonly && update_deps && !remote && !expandedPass && text === item.text && prevTags) {
+      const departed = departedShareKeys(prevTags, item.tags)
+      if (item.pendingShareRemovals?.size) {
+        const currentKeys = shareTagKeys(item.tags)
+        for (const k of currentKeys) item.pendingShareRemovals.delete(k)
+        if (item.pendingShareRemovals.size === 0) delete item.pendingShareRemovals
+      }
+      if (departed.length && (item.attr?.shared || item.shared)) {
+        const pending = (item.pendingShareRemovals ??= new Set())
+        for (const k of departed) pending.add(k)
+      }
+      if (save_intent && item.pendingShareRemovals?.size) {
+        lostToken = consumeShareRemovals(item, true)
+      }
     }
     // the visible tags that only an inert body's child tags name, resolved like the rest above: a token
     // of the owner's own text naming the same tag, absolute or relative, keeps it out (updateMissingTags)
@@ -6787,7 +6893,7 @@
       // if deephash has changed, invoke _on_item_change on all _listen (or self) items
       // also warn about modified (based on deephash) _init or _welcome items
       // also install new/modified style items
-      function invoke_listeners_for_changed_item(id, label, prev_label, dependency = false) {
+      function invoke_listeners_for_changed_item(id, label, prev_label, dependency = false, clearShareLostToken = 0) {
         const item = __item(id)
         if ((item.init || item.welcome) && id != new_init_welcome_item_id && !dependency) {
           console.warn(
@@ -6799,26 +6905,43 @@
         if ((item.style || prev_style) && !dependency) installStyleItem(item) // install new/modified style item
         setTimeout(() => {
           const deleted = !indexFromId.has(id)
-          items.forEach(item => {
-            if (!item.listen && item.id != id) return // must be listener or self
-            if (!itemDefinesFunction(item, '_on_item_change')) return
-            // pass the six notification arguments through options.context instead of interpolating
-            // them into the call text, so a fixed listener with a fixed expanded prefix can reuse
-            // compiled code (code macros still run per evaluation, and identical source alone does
-            // not guarantee a single retained script or cache entry)
-            Promise.resolve(
-              _item(item.id).eval('_on_item_change(...__eval_context)', {
-                trigger: item.listen ? 'listen' : 'change',
-                async: item.deepasync, // run async if item is async or has async deps
-                async_simple: true, // use simple wrapper (e.g. no output/logging into item) if async
-                context: [id, label, prev_label, deleted, remote, dependency],
-                bind_context: true,
-              })
-            ).catch(e => {}) // already logged
-          })
+          try {
+            items.forEach(item => {
+              if (!item.listen && item.id != id) return // must be listener or self
+              if (!itemDefinesFunction(item, '_on_item_change')) return
+              // pass the six notification arguments through options.context instead of interpolating
+              // them into the call text, so a fixed listener with a fixed expanded prefix can reuse
+              // compiled code (code macros still run per evaluation, and identical source alone does
+              // not guarantee a single retained script or cache entry)
+              Promise.resolve(
+                _item(item.id).eval('_on_item_change(...__eval_context)', {
+                  trigger: item.listen ? 'listen' : 'change',
+                  async: item.deepasync, // run async if item is async or has async deps
+                  async_simple: true, // use simple wrapper (e.g. no output/logging into item) if async
+                  context: [id, label, prev_label, deleted, remote, dependency],
+                  bind_context: true,
+                })
+              ).catch(e => {}) // already logged
+            })
+          } finally {
+            if (indexFromId.has(id)) {
+              const cur = __item(id)
+              if (shouldClearShareLostToken(cur.shareLostToken, clearShareLostToken, { remote, dependency })) {
+                delete cur.shareLostToken
+              }
+            }
+          }
         })
       }
-      if (item.deephash != prevDeepHash) invoke_listeners_for_changed_item(item.id, item.label, prevLabel ?? '')
+      if (item.deephash != prevDeepHash) {
+        invoke_listeners_for_changed_item(item.id, item.label, prevLabel ?? '', false, lostToken)
+      } else if (lostToken) {
+        setTimeout(() => {
+          if (_exists(item.id) && shouldClearShareLostToken(item.shareLostToken, lostToken)) {
+            delete item.shareLostToken
+          }
+        })
+      }
 
       // update deps and deephash as needed for all dependent items: after a derivation every
       // item whose closure changed (this item's dependents, and any item whose ancestry or parent
@@ -9667,11 +9790,51 @@
   // the shared mutation queue carries a server-assigned id no local map knows yet, so it is
   // recognized as our own by payload (see isOwnPendingChange)
 
-  function saveItem(id: string, silent = null) {
+  // Keep or reopen unsent text on a blocked fixed-page save (preserving any newer open typing)
+  function blockFixedSave(item, unsentText: string, rejectBlocked = false) {
+    let reopened = false
+    if (unsentText != item.savedText) {
+      if (!item.editing) {
+        const idx = indexFromId.get(item.id)
+        if (idx !== undefined) {
+          editItem(idx)
+          item.editorText = insertZWSP(unsentText)
+          reopened = true
+        }
+      }
+      item.text = item.savedText
+    }
+    if (item.savedId && deferredRemoteChanges.has(item.savedId) && !hasLocalIntent(item)) scheduleReconcile(item)
+    if (reopened) {
+      items = items
+      lastEditorChangeTime = 0
+      onEditorChange(editorText)
+    }
+    if (!rejectBlocked) return Promise.resolve()
+    return Promise.reject(
+      Object.assign(new Error('save blocked: item is no longer shared on this page'), { code: 'FIXED_REMOVED_BLOCKED' })
+    )
+  }
+
+  function submitItemUpdate(item, written, itemToSave) {
+    return submitWithFixedWithdrawal(
+      item,
+      {
+        fixed,
+        savedHasKey: !!item.savedAttr?.shared?.keys?.includes(shared_key),
+        outgoingHasKey: !!written.attr?.shared?.keys?.includes(shared_key),
+        token: ++fixedWithdrawalSeq,
+      },
+      () => updateDoc(doc(getFirestore(firebase), 'items', item.savedId), itemToSave)
+    )
+  }
+
+  function saveItem(id: string, silent = null, rejectBlocked = false) {
     // console.debug('saving item', id)
     const index = indexFromId.get(id)
     if (index == undefined) return // item deleted
     let item = items[index]
+    if (hasFixedRemovalHold(item)) return blockFixedSave(item, item.text, rejectBlocked)
     if (item.text.includes('\u200B')) {
       console.warn(`saveItem: removing ZWSPs in ${item.name}`)
       item.text = item.text.replaceAll('\u200B', '')
@@ -9698,6 +9861,14 @@
           if (item.createFailed) throw item.createFailed
           await _delay(1000)
         }
+        if (hasFixedRemovalHold(item)) return blockFixedSave(item, item.text, rejectBlocked)
+        if (!readonly) {
+          const curIndex = indexFromId.get(item.id)
+          if (curIndex !== undefined && item.hash !== hash(item.text)) {
+            itemTextChanged(curIndex, item.text, true, false, true, false, true /* save_intent */)
+          }
+          if (item.pendingShareRemovals?.size) consumeShareRemovals(item)
+        }
         let itemToSave = {
           // NOTE: using set is no longer necessary since we are no longer converting older unencrypted items, and update is desirable because it fails (with permission error) when the item has been deleted, preventing zombie items due to saves from stale tabs (especially background writes/saves that trigger without chance to reload).
           // user: user.uid, // allows us to use set() instead of update()
@@ -9720,7 +9891,8 @@
         try {
           itemToSave = await encryptItem(itemToSave)
           fenceV1Item(itemToSave) // the publication fence, at THIS enqueue seam (review 92 §2)
-          await updateDoc(doc(getFirestore(firebase), 'items', item.savedId), itemToSave)
+          if (hasFixedRemovalHold(item)) return blockFixedSave(item, item.text, rejectBlocked)
+          await submitItemUpdate(item, written, itemToSave)
           // the PLAINTEXT SNAPSHOT goes to onSaveDone (review 93 §2.1): passing the encrypted
           // payload let its awaited in-place decrypt strip the cipher BEFORE the history spread
           // below — publishing PLAINTEXT history on every update since 7089dc4d (2024-06-27).
@@ -10083,6 +10255,12 @@
       (cancelled
         ? !(item.savingText ?? item.savedText).trim()
         : !!e?.['_delete'] || !!e?.['_deleteClick'] || (draft ?? '').trim().length == 0)
+    if (!editing && !cancelled && !deleteIntent && hasFixedRemovalHold(item) && draft != item.savedText) {
+      item.editing = true
+      items = items
+      blockFixedSave(item, draft)
+      return
+    }
     if (editing) item.editorText = item.text
     else if (!asks && !deleteIntent) item.text = draft
 
@@ -10181,8 +10359,8 @@
       return // item deleted (or kept open on cancel)
     }
 
-    // update time for non-log item
-    if (!item.log) item.time = Date.now()
+    // update time for non-log item (suppress automatic touch while a fixed-page removal hold is active)
+    if (!item.log && !hasFixedRemovalHold(item)) item.time = Date.now()
 
     if (editing) {
       // started editing
@@ -10218,11 +10396,11 @@
         item.focused = false
       }
       const selection = selectionOf(item) // read before the text changes the item's name
-      itemTextChanged(index, item.text)
+      itemTextChanged(index, item.text, true, true, false, false, !cancelled /* save_intent */)
       // clear _output and execute javascript unless cancelled
       if (run && !cancelled && item.runnable /* just updated */) {
         item.text = clearRunArtifacts(item.text)
-        itemTextChanged(index, item.text) // updates tags, label, deps, etc before JS eval
+        itemTextChanged(index, item.text, true, true, false, false, true /* save_intent */) // updates tags, label, deps, etc before JS eval
         appendJSOutput(index)
       }
       // remember item for resumeLastEdit
@@ -10230,11 +10408,10 @@
       lastEditItem = item.id
       // if alt/option+cmd are held together, restore (i.e. do not modify) savedTime
       if (e?.altKey && e?.metaKey) item.time = item.savedTime
-      if (
-        !cancelled &&
-        (item.time != item.savedTime || item.text != item.savedText || attrNeedsSave(item))
-      )
+      if (!cancelled && (item.time != item.savedTime || item.text != item.savedText || attrNeedsSave(item)))
         saveItem(item.id)
+      if (fixed && item.savedId && deferredRemoteChanges.has(item.savedId) && !hasLocalIntent(item))
+        scheduleReconcile(item)
 
       // a query that selected the item follows it to its new name, unless a run's code has navigated since
       // (followSelection)
@@ -10499,6 +10676,7 @@
     if (index < 0) index = focusedItem
     const item = items[index]
     if (!item.editing) return // should not happen unless editing
+    if (hasFixedRemovalHold(item)) return void blockFixedSave(item, item.savedText)
     flushPendingRemoteToOpenEditor(item)
     // fetch editor text into item.text, remove any ZWSPs
     item.text = item.editorText.replace(/\u200B/g, '')
@@ -10507,7 +10685,7 @@
     // note we want to trigger itemTextChanged, which e.g. will trigger _on_item_change based on deephash change, NOT based on change from savedText, which can be somewhat arbitrary when saves get delayed/chained and cause user edits (to item.text) to get bundled into the delayed save without triggering itemTextChanged/_on_item_change; note coupling itemTextChanged/_on_item_change with user-triggered save is pretty intuitive even though technically it is not necessary (e.g. triggering could always get delayed until close of editing as a rule)
     // if (item.text != item.savedText) itemTextChanged(index, item.text)
     const selection = selectionOf(item) // read before the text changes the item's name
-    itemTextChanged(index, item.text) // updates item.time on deephash change
+    itemTextChanged(index, item.text, true, true, false, false, true /* save_intent */) // updates item.time on deephash change
     saveItem(item.id, false /* silent */) // save and indicate saving
 
     // a query that selected the item follows it to its new name (followSelection)
@@ -11437,7 +11615,7 @@
     isSharedOrigin,
     sharedOriginRedirect,
   } from '../host.js'
-  import { applyRestoringWitness, reconcileDeferred, supersedingApplier } from '../reconcile'
+  import { applyRestoringWitness, createFixedHoldDeferrals, reconcileDeferred, supersedingApplier } from '../reconcile'
   import { autodepParent } from '../install_deps'
   import { Lineage, compareIntegerChildren, integerSuffix, levelsMatch } from '../lineage'
   import { isMarkWalkable, labelTextOf } from '../child_tags'
@@ -12725,12 +12903,12 @@
 
     // in fixed mode, determine fixed ordering and hideIndex == maxRenderedAtInit before rendering
     if (fixed) {
-      items = _.sortBy(items, item => item.attr.shared.indices?.[shared_key] ?? Infinity)
+      items = _.sortBy(items, item => item.attr?.shared?.indices?.[shared_key] ?? Infinity)
       maxRenderedAtInit =
         hideIndexMinimal =
         hideIndexFixed =
         hideIndex =
-          _.sumBy(items, item => (item.shared.indices?.[shared_key] >= 0 ? 1 : 0))
+          _.sumBy(items, item => (item.shared?.indices?.[shared_key] >= 0 ? 1 : 0))
     }
     const unpinnedIndex = _.findLastIndex(items, item => item.pinned) + 1
     await renderRange(
@@ -13541,12 +13719,19 @@
           const index = indexFromId.get(tempIdFromSavedId.get(doc.id) ?? doc.id)
           if (change.type == 'removed') return index === undefined // already removed locally
           if (change.type == 'added') {
-            // our own creates are classified by IDENTITY: the document id is preallocated and
-            // mapped to the temp id BEFORE the write is issued (see setDoc in the create flow),
-            // so two tabs creating identical content in the same millisecond cannot skip each
-            // other's documents (the mapping also covers a create whose item was deleted
-            // before the write settled — its removal follows separately)
-            return index !== undefined || tempIdFromSavedId.has(doc.id)
+            const local = index === undefined ? null : items[index]
+            return isOwnPendingAdded({
+              fixed,
+              hasTempId: tempIdFromSavedId.has(doc.id),
+              present: index !== undefined,
+              retainedRemoval: !!(fixedRemovalHolds.has(doc.id) || deferredRemoteChanges.has(doc.id)),
+              matchesUnacked: !!local?.unackedWrites?.some(matchesWrite),
+              matchesSaved:
+                !!local &&
+                local.savedText == savedItem.text &&
+                local.savedTime == savedItem.time &&
+                _.isEqual(local.savedAttr, savedItem.attr),
+            })
           }
           if (index === undefined) return false // not present here: another tab has it
           const item = items[index]
@@ -13570,7 +13755,7 @@
         // applies a live delivery and, ONLY on success, supersedes any deferral for that document
         // (see supersedingApplier in src/reconcile.ts, where the ordering is pinned)
         const applyRemoteChangeAndSupersede = supersedingApplier(
-          (change, doc, savedItem) => applyRemoteChange(change, doc, savedItem),
+          (change, doc, savedItem, releaseSeq?: number) => applyRemoteChange(change, doc, savedItem, releaseSeq),
           deferredRemoteChanges
         )
 
@@ -13595,7 +13780,7 @@
         // a document): one discriminator contract, never two
         removeVisibleForHiddenId = id => removeVisibleForHidden({ id })
 
-        function applyRemoteChange(change, doc, savedItem) {
+        function applyRemoteChange(change, doc, savedItem, releaseSeq?: number) {
 
           // the marker is cleared AFTER this returns, not here: everything below is fallible, and
           // clearing first meant a throwing reducer left reconciliation reporting "retryable" with
@@ -13608,7 +13793,16 @@
                   onFocus() // focused = document.hasFocus()
 
                   // console.debug("detected remote change:", change.type, doc.id);
-                  if (change.type === 'added') {
+                  // A retained fixed-page row rejoining the query arrives as a fresh `added`:
+                  // update the existing row in place rather than prepending a duplicate ID.
+                  const effectiveType =
+                    fixed &&
+                    change.type === 'added' &&
+                    !savedItem.hidden &&
+                    indexFromId.has(tempIdFromSavedId.get(doc.id) ?? doc.id)
+                      ? 'modified'
+                      : change.type
+                  if (effectiveType === 'added') {
                     if (savedItem.hidden) {
                       const wrapper = parseHiddenWrapper(doc.id, savedItem.text)
                       if (!wrapper) return // quarantined
@@ -13620,6 +13814,7 @@
                       // an IGNORED delivery (a quarantined duplicate) must not drive downstream
                       // effects either — those reach checkFocus and the owner's store
                       if (applied) hiddenItemChangedRemotely(wrapper.name, change.type)
+                      releaseFixedRemovalHold(doc.id, releaseSeq)
                       return
                     }
                     // NOTE: remote add is similar to onEditorDone without js, saving, etc
@@ -13651,18 +13846,23 @@
                     // hideIndex++; // show one more item (skip this for remote add)
                     onEditorChange(editorText) // integrate new item at index 0
                     requestHiddenCleanup() // an arriving owner can un-orphan a retained store
-                  } else if (change.type == 'removed') {
+                    releaseFixedRemovalHold(doc.id, releaseSeq)
+                  } else if (effectiveType == 'removed') {
                     if (savedItem.hidden) {
                       // NOTE: a miss is fine: hasPendingWrites can be false for local deletes,
                       // see https://stackoverflow.com/q/54884508
                       const { removed } = removeHidden(hiddenIndex(), doc.id)
                       if (removed) hiddenItemChangedRemotely(removed.name, change.type)
+                      releaseFixedRemovalHold(doc.id, releaseSeq)
                       return
                     }
                     // NOTE: remote remove is similar to deleteItem
                     // NOTE: document may be under temporary id if it was added locally
                     let index = indexFromId.get(tempIdFromSavedId.get(doc.id) ?? doc.id)
-                    if (index === undefined) return // nothing to remove
+                    if (index === undefined) {
+                      releaseFixedRemovalHold(doc.id, releaseSeq)
+                      return // nothing to remove
+                    }
                     let item = items[index]
                     // console.debug('removing item', item.name)
                     item.expanded = null // no expansion for a deleted item (see deleteItem)
@@ -13680,6 +13880,7 @@
                     // fallible item-code hook (itemTextChanged) deliberately runs ABOVE the splice,
                     // so what follows is index bookkeeping that does not run user code
                     items.splice(index, 1)
+                    releaseFixedRemovalHold(doc.id, releaseSeq)
                     if (index < hideIndex) hideIndex-- // back up hide index
                     // update indices as needed by onEditorChange
                     indexFromId = new Map<string, number>()
@@ -13697,13 +13898,14 @@
                     // requestHiddenCleanup); an ADD can likewise un-orphan a retained store
                     requestHiddenCleanup()
                     if (item.running || item.acting) notifyRunningChange()
-                  } else if (change.type == 'modified') {
+                  } else if (effectiveType == 'modified') {
                     if (savedItem.hidden) {
                       const wrapper = parseHiddenWrapper(doc.id, savedItem.text)
                       if (!wrapper) return // quarantined
                       const { warning, applied } = applyRemoteModified(hiddenIndex(), wrapper)
                       if (warning) console.warn(warning)
                       if (applied) hiddenItemChangedRemotely(wrapper.name, change.type) // see above
+                      releaseFixedRemovalHold(doc.id, releaseSeq)
                       return
                     }
                     // NOTE: remote modify is similar to item.write without saving
@@ -13733,6 +13935,10 @@
                     item.editable = (item.attr?.editable ?? true) || fixed
                     item.pushable = pushable // transient, decided above (see set pushable)
                     item.shared = _.cloneDeep(item.attr?.shared) ?? null
+                    delete item.pendingShareRemovals
+                    if (item.shared) delete item.shareLostToken
+                    invalidateFixedWithdrawal(item)
+                    releaseFixedRemovalHold(doc.id, releaseSeq)
                     // if attr is modified, invoke _on_attr_change on item or listeners
                     // note it is important to do this after updating dependent properties like item.shared
                     if (attr_modified) itemAttrChanged(item.id, true /* remote */)
@@ -14049,6 +14255,7 @@
               visibleNow: id => indexFromId.has(tempIdFromSavedId.get(id) ?? id),
               hasLiveBlind: id => recordAllocator.hasLiveBlind(id),
               hasOutstanding: id => hiddenIngress.hasOutstanding(id),
+              onVisibleRemoved: fixed && !readonly && !anonymous ? recordFixedRemovalReceipt : undefined,
               open: (id, cipher) => hiddenIngress.open(id, cipher),
               allocate: (requests, revoke) => recordAllocator.allocate(requests, revoke),
               // this callback's OWN state-only revocation, not a fresh outside-callback ordinal:
@@ -14073,6 +14280,7 @@
             })()
             if (received === null) return
             const { batch, deliveries } = received
+            const snapshotSeq = fixed && !readonly && !anonymous ? fixedDeferrals.snapshotSeq() : undefined
             // this callback is ACTIVE until every one of its records terminalizes. AGGREGATE
             // FINALIZATION is the sole remover: a stop aborts the records but must not delete a
             // context whose work is still live
@@ -14169,9 +14377,21 @@
                         const local = items[indexFromId.get(tempIdFromSavedId.get(doc.id) ?? doc.id) ?? -1]
                         return !!local?.savedId && hasLocalIntent(local)
                       },
+                      deferVisibleRemoval: fixed
+                        ? () => {
+                            const local = items[indexFromId.get(tempIdFromSavedId.get(doc.id) ?? doc.id) ?? -1]
+                            const { handled, shouldReconcile } = fixedDeferrals.deferVisibleRemoval(
+                              local,
+                              !!local?.savedId && hasLocalIntent(local),
+                              snapshotSeq
+                            )
+                            if (shouldReconcile) scheduleReconcile(local)
+                            return handled
+                          }
+                        : undefined,
                       removeVisibleForHidden: snap => removeVisibleForHidden(snap as { id: string }),
                       applyUnified: (applyChange, snap, item) =>
-                        void applyRemoteChangeAndSupersede(applyChange, snap as { id: string }, item),
+                        void applyRemoteChangeAndSupersede(applyChange, snap as { id: string }, item, snapshotSeq),
                       removeHiddenRecord: () => ({
                         droppedName: removeHidden(hiddenIndex(), doc.id).removed?.name,
                       }),
@@ -14207,15 +14427,15 @@
                   if (local?.savedId && hasLocalIntent(local)) {
                     // NO scheduleReconcile here: local intent is known present, so a zero-delay
                     // attempt could only bail. the two places that CLEAR intent both schedule
-                    deferRemoteChange(local.savedId)
-                    deferred++
+                    if (fixed && change.type !== 'removed') invalidateFixedWithdrawal(local)
+                    if (fixedDeferrals.deferBlindChange(local.savedId, snapshotSeq)) deferred++
                     return
                   }
                   applied.push(
                     `${change.type} '${savedItem!.text.split('\n', 1)[0].slice(0, 40)}' (${doc.id})` +
                       `${doc.metadata.hasPendingWrites ? ' pending' : ''}`
                   )
-                  applyRemoteChangeAndSupersede(change, doc, savedItem)
+                  applyRemoteChangeAndSupersede(change, doc, savedItem, snapshotSeq)
                 })
             }
 
@@ -15993,7 +16213,7 @@
             <div class="status" class:hasDots={dotCount > 0} on:click={onStatusClick}>
               {#if fixed && items.length > 0}
                 <div class="left">
-                  {#if items[0].shared.indices?.[shared_key] != 0}
+                  {#if items[0].shared?.indices?.[shared_key] != 0}
                     <span class="triangle" on:click={clearMindbox}>◀</span>
                   {/if}
                   <span title={(items[0].labelText ?? '').replace(/^#/, '')}>
@@ -16106,6 +16326,7 @@
                 bind:editorText={item.editorText}
                 bind:editing={item.editing}
                 remoteConflict={!!item.remoteConflict}
+                remoteRemoved={hasFixedRemovalHold(item)}
                 bind:focused={item.focused}
                 editable={item.editable}
                 pushable={item.pushable}

@@ -1,11 +1,14 @@
 import { expect, test } from '@playwright/test'
 import {
   applyRestoringWitness,
+  createFixedHoldDeferrals,
   reconcileDeferred,
   supersedingApplier,
+  type FixedDeferralItem,
   type ReconcileDeps,
   type ReconcileItem,
 } from '../../src/reconcile.js'
+import { beginFixedWithdrawal, invalidateFixedWithdrawal } from '../../src/share_tags.js'
 
 // schedules for deferred-change reconciliation (see src/reconcile.ts). these exist as unit tests
 // because the schedule that matters CANNOT be staged from outside the browser: the app talks to
@@ -249,4 +252,517 @@ test('applyRestoringWitness leaves the witness alone when application succeeds',
     item.savedTime = 2
   }, item)
   expect([item.savedText, item.savedTime]).toEqual(['server', 2])
+})
+
+test('fixed-page matchesQuery removes an otherwise equal document that left the shared key, and holdRemoval waits for editing to end', async () => {
+  let editing = true
+  const { deps, item, deferrals, applied } = harness({
+    readFromServer: async () => ({ exists: true, data: { text: 'local', time: 1, attr: { shared: null } } }),
+    matchesQuery: savedItem => !!savedItem.attr?.shared?.keys?.includes('k_fixed'),
+    holdRemoval: () => editing,
+  })
+  item.savedAttr = { shared: null }
+  // While editing is active: deferral stays held and item is NOT removed (active draft preserved)
+  expect(await reconcileDeferred(deps, item, 1), 'held while editing').toBe(true)
+  expect(applied, 'not removed while editing').toEqual([])
+  expect(deferrals.get('d1'), 'deferral marker preserved while editing').toBe(1)
+
+  // Once editing ends: document still exists and equals saved*, but fails matchesQuery -> removed
+  editing = false
+  expect(await reconcileDeferred(deps, item, 1), 'settled after editing ends').toBe(true)
+  expect(applied, 'removed because document left shared key').toEqual([{ type: 'removed', id: 'd1', savedItem: { hidden: false, text: '' } }])
+  expect(deferrals.has('d1'), 'deferral cleared after removal').toBe(false)
+})
+
+test('fixed-page holdRemoval distinguishes own acknowledged no-key payload from stale copy or concurrent private edit', async () => {
+  // 1. Writer's own acknowledged no-key payload matches server -> releases provisional hold and keeps editor unblocked
+  {
+    const holds = new Map<string, number>([['d1', 1]])
+    let holdSeq = 1
+    let editing = true
+    const { deps, item, deferrals, applied } = harness({
+      readFromServer: async () => ({ exists: true, data: { text: 'local', time: 1, attr: null } }),
+      matchesQuery: savedItem => !!savedItem.attr?.shared?.keys?.includes('k_fixed'),
+      currentHold: id => holds.get(id),
+      holdRemoval: (cur, savedItem, seenHold, matchesSaved) => {
+        if (!editing) return false
+        const id = cur.savedId!
+        if (savedItem && matchesSaved && !cur.savedAttr?.shared?.keys?.includes('k_fixed')) {
+          if (holds.get(id) === seenHold) holds.delete(id)
+        } else if (!holds.has(id)) holds.set(id, ++holdSeq)
+        return true
+      },
+    })
+    item.savedAttr = null
+    expect(await reconcileDeferred(deps, item, 1)).toBe(true)
+    expect(holds.has('d1'), 'own acknowledged no-key payload releases provisional hold').toBe(false)
+    expect(applied, 'writer editor stays open').toEqual([])
+    expect(deferrals.get('d1'), 'deferral stays armed until editing ends').toBe(1)
+
+    editing = false
+    expect(await reconcileDeferred(deps, item, 1)).toBe(true)
+    expect(applied, 'row leaves cleanly once editing ends').toEqual([
+      { type: 'removed', id: 'd1', savedItem: { hidden: false, text: '' } },
+    ])
+    expect(deferrals.has('d1')).toBe(false)
+  }
+
+  // 2. Stale copy (savedAttr still grants k_fixed) or different private edit on server -> arms hold while editing
+  for (const scenario of [
+    { name: 'stale copy with savedAttr granting k_fixed', savedAttr: { shared: { keys: ['k_fixed'], indices: { k_fixed: 0 } } }, serverText: 'private from A' },
+    { name: 'concurrent private edit after own withdrawal', savedAttr: null, serverText: 'private from A after withdrawal' },
+  ]) {
+    const holds = new Map<string, number>()
+    let holdSeq = 0
+    const { deps, item, deferrals } = harness({
+      readFromServer: async () => ({ exists: true, data: { text: scenario.serverText, time: 2, attr: null } }),
+      matchesQuery: savedItem => !!savedItem.attr?.shared?.keys?.includes('k_fixed'),
+      currentHold: id => holds.get(id),
+      holdRemoval: (cur, savedItem, seenHold, matchesSaved) => {
+        const id = cur.savedId!
+        if (savedItem && matchesSaved && !cur.savedAttr?.shared?.keys?.includes('k_fixed')) {
+          if (holds.get(id) === seenHold) holds.delete(id)
+        } else if (!holds.has(id)) holds.set(id, ++holdSeq)
+        return true
+      },
+    })
+    item.savedAttr = scenario.savedAttr
+    expect(await reconcileDeferred(deps, item, 1)).toBe(true)
+    expect(holds.get('d1'), `hold armed for ${scenario.name}`).toBe(1)
+    expect(deferrals.get('d1')).toBe(1)
+  }
+})
+
+test('fixed-page equal re-entry releases matching removal hold, while failed read, newer hold, and stale generation preserve it', async () => {
+  // 1. Confirmed equal re-entry releases matching hold without calling applyRemote
+  let released: Array<[string, number | undefined]> = []
+  {
+    const holds = new Map<string, number>([['d1', 1]])
+    const { deps, item, deferrals, applied } = harness({
+      readFromServer: async () => ({
+        exists: true,
+        data: { text: 'local', time: 1, attr: { shared: { keys: ['k_fixed'], indices: { k_fixed: 0 } } } },
+      }),
+      matchesQuery: savedItem => !!savedItem.attr?.shared?.keys?.includes('k_fixed'),
+      currentHold: id => holds.get(id),
+      releaseHold: (id, seenHold) => {
+        released.push([id, seenHold])
+        if (holds.get(id) === seenHold) holds.delete(id)
+      },
+    })
+    item.savedAttr = { shared: { keys: ['k_fixed'], indices: { k_fixed: 0 } } }
+    expect(await reconcileDeferred(deps, item, 1)).toBe(true)
+    expect(released, 'equal re-entry releases matching hold').toEqual([['d1', 1]])
+    expect(holds.has('d1'), 'matching removal hold cleared on equal re-entry').toBe(false)
+    expect(applied, 'equality shortcut does not re-apply modified').toEqual([])
+    expect(deferrals.has('d1'), 'deferral settled on confirmed equal re-entry').toBe(false)
+  }
+
+  // 2. Failed readFromServer authorizes no write (hold and deferral stay intact, retryable false)
+  released = []
+  {
+    const holds = new Map<string, number>([['d1', 1]])
+    const origErr = console.error
+    console.error = () => {}
+    try {
+      const { deps, item, deferrals } = harness({
+        readFromServer: async () => {
+          throw new Error('offline')
+        },
+        matchesQuery: savedItem => !!savedItem.attr?.shared?.keys?.includes('k_fixed'),
+        currentHold: id => holds.get(id),
+        releaseHold: (id, seenHold) => {
+          released.push([id, seenHold])
+          holds.delete(id)
+        },
+      })
+      item.savedAttr = { shared: { keys: ['k_fixed'], indices: { k_fixed: 0 } } }
+      expect(await reconcileDeferred(deps, item, 1), 'failed read stays retryable').toBe(false)
+      expect(released, 'failed read does not release hold').toEqual([])
+      expect(holds.get('d1'), 'hold stays armed across failed read').toBe(1)
+      expect(deferrals.get('d1')).toBe(1)
+    } finally {
+      console.error = origErr
+    }
+  }
+
+  // 3. Stale recovery read: a newer removal hold arrives during readFromServer -> older read must NOT release newer hold or clear deferral
+  released = []
+  {
+    const holds = new Map<string, number>([['d1', 1]])
+    let resolveRead!: (v: any) => void
+    const readP = new Promise<any>(r => (resolveRead = r))
+    const { deps, item, deferrals, applied } = harness({
+      readFromServer: () => readP,
+      matchesQuery: savedItem => !!savedItem.attr?.shared?.keys?.includes('k_fixed'),
+      currentHold: id => holds.get(id),
+      releaseHold: (id, seenHold) => {
+        released.push([id, seenHold])
+        holds.delete(id)
+      },
+    })
+    item.savedAttr = { shared: { keys: ['k_fixed'], indices: { k_fixed: 0 } } }
+    const recP = reconcileDeferred(deps, item, 1)
+    // A second removal arrives at receipt while the older read is still in flight (even before deferral generation bumps!)
+    holds.set('d1', 2)
+    resolveRead({
+      exists: true,
+      data: { text: 'local', time: 1, attr: { shared: { keys: ['k_fixed'], indices: { k_fixed: 0 } } } },
+    })
+    expect(await recP).toBe(true)
+    expect(released, 'newer removal hold during readFromServer makes older recovery read stale').toEqual([])
+    expect(holds.get('d1'), 'newer hold token 2 survives stale read').toBe(2)
+    expect(applied).toEqual([])
+    expect(deferrals.get('d1'), 'deferral marker stays intact when newer hold arrived').toBe(1)
+  }
+
+  // 4. Stale deferral generation during readFromServer -> older read must NOT release hold or clear newer deferral
+  released = []
+  {
+    const holds = new Map<string, number>([['d1', 1]])
+    let resolveRead!: (v: any) => void
+    const readP = new Promise<any>(r => (resolveRead = r))
+    const { deps, item, deferrals, applied } = harness({
+      readFromServer: () => readP,
+      matchesQuery: savedItem => !!savedItem.attr?.shared?.keys?.includes('k_fixed'),
+      currentHold: id => holds.get(id),
+      releaseHold: (id, seenHold) => {
+        released.push([id, seenHold])
+        holds.delete(id)
+      },
+    })
+    item.savedAttr = { shared: { keys: ['k_fixed'], indices: { k_fixed: 0 } } }
+    const recP = reconcileDeferred(deps, item, 1)
+    deferrals.set('d1', 2)
+    resolveRead({
+      exists: true,
+      data: { text: 'temp reshare', time: 2, attr: { shared: { keys: ['k_fixed'], indices: { k_fixed: 0 } } } },
+    })
+    expect(await recP).toBe(true)
+    expect(released, 'stale deferral generation does not release hold').toEqual([])
+    expect(holds.get('d1'), 'hold survives stale generation').toBe(1)
+    expect(applied).toEqual([])
+    expect(deferrals.get('d1'), 'newer deferral generation stays intact').toBe(2)
+  }
+})
+
+function makeFixedProdDeps(
+  state: ReturnType<typeof createFixedHoldDeferrals>,
+  serverDoc: () => { exists: boolean; data?: any },
+  hasIntent: () => boolean
+) {
+  let readCount = 0
+  const applied: Array<{ type: string; id: string; seenHold?: number }> = []
+  const deps: ReconcileDeps = {
+    readFromServer: async () => {
+      readCount++
+      return serverDoc()
+    },
+    decryptItem: async d => d,
+    applyRemote: (type, id, _savedItem, seenHold) => {
+      applied.push({ type, id, seenHold })
+      state.releaseHold(id, seenHold)
+    },
+    hasLocalIntent: hasIntent,
+    deferredGeneration: id => state.deferrals.get(id),
+    clearDeferral: id => {
+      state.deferrals.delete(id)
+    },
+    matchesQuery: savedItem => !!savedItem.attr?.shared?.keys?.includes('k_fixed'),
+    currentHold: id => state.holds.get(id),
+    holdRemoval: (cur, savedItem, seenHold, matchesSaved) =>
+      state.holdRemoval('k_fixed', cur as FixedDeferralItem, savedItem, seenHold, matchesSaved).held,
+    releaseHold: (id, seenHold) => {
+      state.releaseHold(id, seenHold)
+    },
+  }
+  return { deps, applied, getReadCount: () => readCount }
+}
+
+test('fixed-page deferral ordering (open editor): newer hold armed after or before old deferral survives equal private read and delayed add', async () => {
+  const SHARED_ATTR = { shared: { keys: ['k_fixed'], indices: { k_fixed: 0 } } }
+
+  // 1a. Newer hold armed just AFTER old deferral is recorded (before timer runs)
+  {
+    const state = createFixedHoldDeferrals()
+    const item: FixedDeferralItem = {
+      savedId: 'd1',
+      savedText: '#x\nB_private',
+      savedTime: 100,
+      savedAttr: { shared: null },
+      saveSeq: 1,
+      editing: true,
+    }
+    const { deps, applied, getReadCount } = makeFixedProdDeps(
+      state,
+      () => ({ exists: true, data: { text: '#x\nB_private', time: 100, attr: { shared: null } } }),
+      () => false
+    )
+    beginFixedWithdrawal(item, { savedHasKey: true, outgoingHasKey: false, token: 1 })
+    expect(state.recordRemovalReceipt('d1', item)).toBe(false)
+    const snap1 = state.snapshotSeq()
+    const addSnap = state.snapshotSeq()
+
+    const r1 = state.deferVisibleRemoval(item, false, snap1)
+    expect(r1).toEqual({ handled: true, shouldReconcile: true })
+    const oldGen = state.deferrals.get('d1')!
+
+    // Second removal arms hold 1 BEFORE timer runs -> retires oldGen
+    expect(state.recordRemovalReceipt('d1', item)).toBe(true)
+    const snap2 = state.snapshotSeq()
+    expect(state.holds.get('d1')).toBe(1)
+
+    // Old timer fires reconcileDeferred against identical private server copy, then delayed add applies
+    expect(await reconcileDeferred(deps, item, oldGen)).toBe(true)
+    item.savedAttr = SHARED_ATTR
+    invalidateFixedWithdrawal(item)
+    expect(state.releaseHold('d1', addSnap)).toBe(false)
+
+    expect(
+      state.holds.get('d1'),
+      'Order 1 (armed after deferral): newer hold survives old deferral read and delayed add'
+    ).toBe(1)
+    expect(getReadCount(), 'retired old deferral performs no server read').toBe(0)
+    expect(applied).toEqual([])
+    expect(state.deferrals.has('d1'), 'retired deferral stays absent until newer removal turn').toBe(false)
+
+    // Second removal (snap2 = 1) still gets its own deferral turn
+    expect(state.deferVisibleRemoval(item, false, snap2)).toEqual({ handled: true, shouldReconcile: true })
+    expect(state.deferrals.has('d1')).toBe(true)
+  }
+
+  // 1b. Newer hold armed just BEFORE old deferral is recorded
+  {
+    const state = createFixedHoldDeferrals()
+    const item: FixedDeferralItem = {
+      savedId: 'd1',
+      savedText: '#x\nB_private',
+      savedTime: 100,
+      savedAttr: { shared: null },
+      saveSeq: 1,
+      editing: true,
+    }
+    const { deps, getReadCount } = makeFixedProdDeps(
+      state,
+      () => ({ exists: true, data: { text: '#x\nB_private', time: 100, attr: { shared: null } } }),
+      () => false
+    )
+    beginFixedWithdrawal(item, { savedHasKey: true, outgoingHasKey: false, token: 1 })
+    expect(state.recordRemovalReceipt('d1', item)).toBe(false)
+    const snap1 = state.snapshotSeq()
+    const addSnap = state.snapshotSeq()
+
+    // Second removal arms hold 1 BEFORE first removal reaches deferVisibleRemoval
+    expect(state.recordRemovalReceipt('d1', item)).toBe(true)
+    const snap2 = state.snapshotSeq()
+    expect(state.holds.get('d1')).toBe(1)
+
+    // First removal (snap1 = 0) reaches deferVisibleRemoval; if mistakenly deferred, timer runs reconcileDeferred
+    const r1 = state.deferVisibleRemoval(item, false, snap1)
+    if (r1.shouldReconcile && state.deferrals.has('d1')) {
+      await reconcileDeferred(deps, item, state.deferrals.get('d1')!)
+    }
+    item.savedAttr = SHARED_ATTR
+    expect(state.releaseHold('d1', addSnap)).toBe(false)
+
+    expect(
+      state.holds.get('d1'),
+      'Order 1 (armed before deferral): newer hold survives old removal deferral and delayed add'
+    ).toBe(1)
+    expect(r1, 'older removal skips deferral without splicing open editor').toEqual({
+      handled: true,
+      shouldReconcile: false,
+    })
+    expect(getReadCount()).toBe(0)
+    expect(state.deferrals.has('d1')).toBe(false)
+
+    // Second removal (snap2 = 1) still gets its own turn
+    expect(state.deferVisibleRemoval(item, false, snap2)).toEqual({ handled: true, shouldReconcile: true })
+  }
+})
+
+test('fixed-page deferral ordering (closed editor): newer hold survives untouched close before delayed add', async () => {
+  const SHARED_ATTR = { shared: { keys: ['k_fixed'], indices: { k_fixed: 0 } } }
+
+  for (const armOrder of ['after_deferral', 'before_deferral'] as const) {
+    const state = createFixedHoldDeferrals()
+    const item: FixedDeferralItem = {
+      savedId: 'd1',
+      savedText: '#x\nB_private',
+      savedTime: 100,
+      savedAttr: { shared: null },
+      saveSeq: 1,
+      editing: true,
+    }
+    const { deps, applied, getReadCount } = makeFixedProdDeps(
+      state,
+      () => ({ exists: true, data: { text: '#x\nA_second_private', time: 200, attr: null } }),
+      () => false
+    )
+    beginFixedWithdrawal(item, { savedHasKey: true, outgoingHasKey: false, token: 1 })
+    expect(state.recordRemovalReceipt('d1', item)).toBe(false)
+    const snap1 = state.snapshotSeq()
+    const addSnap = state.snapshotSeq()
+
+    if (armOrder === 'after_deferral') {
+      state.deferVisibleRemoval(item, false, snap1)
+      expect(state.recordRemovalReceipt('d1', item)).toBe(true)
+    } else {
+      expect(state.recordRemovalReceipt('d1', item)).toBe(true)
+      state.deferVisibleRemoval(item, false, snap1)
+    }
+    const snap2 = state.snapshotSeq()
+    expect(state.holds.get('d1')).toBe(1)
+
+    // B closes untouched before delayed add applies -> close runs reconcile ONLY if a deferral exists
+    item.editing = false
+    const genAtClose = state.deferrals.get('d1')
+    if (genAtClose !== undefined) await reconcileDeferred(deps, item, genAtClose)
+    // Delayed older add (addSnap = 0) reinstalls row
+    item.savedAttr = SHARED_ATTR
+    expect(state.releaseHold('d1', addSnap)).toBe(false)
+
+    expect(
+      state.holds.get('d1'),
+      `Order 2 (${armOrder}): newer hold survives untouched close and older add`
+    ).toBe(1)
+    expect(getReadCount(), `Order 2 (${armOrder}): untouched close runs no stale deferral read`).toBe(0)
+    expect(applied, `Order 2 (${armOrder}): old deferral does not remove row or clear hold`).toEqual([])
+
+    // Second removal (snap2 = 1) with editor closed falls through to live removal and clears hold 1
+    expect(state.deferVisibleRemoval(item, false, snap2)).toEqual({ handled: false, shouldReconcile: false })
+    expect(state.releaseHold('d1', snap2)).toBe(true)
+    expect(state.holds.has('d1')).toBe(false)
+  }
+})
+
+test('fixed-page deferral ordering (blind deferral & positive controls): stale blind snapshot skipped while newer snapshot, matching writer, invalidated writer, and reconcile-created hold still settle', async () => {
+  // 1. Site 2 (blind deferral behind local intent): older snapshot skipped while newer hold exists
+  {
+    const state = createFixedHoldDeferrals()
+    let intent = true
+    const item: FixedDeferralItem = {
+      savedId: 'd1',
+      savedText: '#x\nB_private',
+      savedTime: 100,
+      savedAttr: { shared: null },
+      saveSeq: 1,
+      editing: true,
+    }
+    const { deps, getReadCount } = makeFixedProdDeps(
+      state,
+      () => ({ exists: true, data: { text: '#x\nB_private', time: 100, attr: { shared: null } } }),
+      () => intent
+    )
+    const oldSnap = state.snapshotSeq() // 0
+    expect(state.recordRemovalReceipt('d1', item)).toBe(true)
+    const newerSnap = state.snapshotSeq() // 1
+
+    const deferredOld = state.deferBlindChange('d1', oldSnap)
+    // Local intent settles -> if a stale deferral was recorded, reconcile runs and clears hold 1
+    intent = false
+    if (state.deferrals.has('d1')) await reconcileDeferred(deps, item, state.deferrals.get('d1')!)
+    expect(state.releaseHold('d1', oldSnap)).toBe(false)
+
+    expect(
+      state.holds.get('d1'),
+      'Site 2 (blind deferral): newer hold survives stale blind deferral and delayed add'
+    ).toBe(1)
+    expect(deferredOld, 'Site 2: older snapshot blind deferral returns false').toBe(false)
+    expect(getReadCount()).toBe(0)
+
+    // A newer snapshot (re-entry under local intent, snapshotSeq >= currentHold) still defers normally
+    expect(state.deferBlindChange('d1', newerSnap), 'Site 2: newer snapshot still creates deferral').toBe(true)
+    expect(state.deferrals.has('d1')).toBe(true)
+  }
+
+  // 2. Genuine matching writer withdrawal (token consumed -> no hold, reconciles equal copy, leaves cleanly on close)
+  {
+    const state = createFixedHoldDeferrals()
+    const item: FixedDeferralItem = {
+      savedId: 'd1',
+      savedText: '#x\nB_private',
+      savedTime: 100,
+      savedAttr: { shared: null },
+      saveSeq: 1,
+      editing: true,
+    }
+    const { deps, applied } = makeFixedProdDeps(
+      state,
+      () => ({ exists: true, data: { text: '#x\nB_private', time: 100, attr: { shared: null } } }),
+      () => false
+    )
+    beginFixedWithdrawal(item, { savedHasKey: true, outgoingHasKey: false, token: 1 })
+    expect(state.recordRemovalReceipt('d1', item)).toBe(false)
+    expect(state.deferVisibleRemoval(item, false, state.snapshotSeq())).toEqual({
+      handled: true,
+      shouldReconcile: true,
+    })
+    expect(await reconcileDeferred(deps, item, state.deferrals.get('d1')!)).toBe(true)
+    expect(state.holds.has('d1'), 'genuine writer matching withdrawal stays unblocked').toBe(false)
+    expect(applied).toEqual([])
+
+    item.editing = false
+    expect(await reconcileDeferred(deps, item, state.deferrals.get('d1')!)).toBe(true)
+    expect(applied.length, 'genuine writer row leaves cleanly on close').toBe(1)
+    expect(state.deferrals.has('d1')).toBe(false)
+  }
+
+  // 3. Writer whose token was invalidated still recovers when its own removal (snapshotSeq === hold) reconciles equal copy
+  {
+    const state = createFixedHoldDeferrals()
+    const item: FixedDeferralItem = {
+      savedId: 'd1',
+      savedText: '#x\nB_private',
+      savedTime: 100,
+      savedAttr: { shared: null },
+      saveSeq: 1,
+      editing: true,
+    }
+    const { deps } = makeFixedProdDeps(
+      state,
+      () => ({ exists: true, data: { text: '#x\nB_private', time: 100, attr: { shared: null } } }),
+      () => false
+    )
+    beginFixedWithdrawal(item, { savedHasKey: true, outgoingHasKey: false, token: 1 })
+    invalidateFixedWithdrawal(item)
+    expect(state.recordRemovalReceipt('d1', item)).toBe(true)
+    const ownSnap = state.snapshotSeq()
+    expect(state.holds.get('d1')).toBe(1)
+    expect(state.deferVisibleRemoval(item, false, ownSnap)).toEqual({ handled: true, shouldReconcile: true })
+    expect(await reconcileDeferred(deps, item, state.deferrals.get('d1')!)).toBe(true)
+    expect(state.holds.has('d1'), 'invalidated-token writer recovers on its own matching withdrawal read').toBe(false)
+  }
+
+  // 4. Hold created by reconciliation itself (not by receipt) keeps its deferral and settles cleanly on close
+  {
+    const state = createFixedHoldDeferrals()
+    const item: FixedDeferralItem = {
+      savedId: 'd1',
+      savedText: '#x\nB_private',
+      savedTime: 100,
+      savedAttr: { shared: null },
+      saveSeq: 1,
+      editing: true,
+    }
+    const { deps, applied } = makeFixedProdDeps(
+      state,
+      () => ({ exists: true, data: { text: '#x\nA_different_private', time: 200, attr: null } }),
+      () => false
+    )
+    expect(state.deferVisibleRemoval(item, false, state.snapshotSeq())).toEqual({
+      handled: true,
+      shouldReconcile: true,
+    })
+    const gen = state.deferrals.get('d1')!
+    expect(await reconcileDeferred(deps, item, gen)).toBe(true)
+    expect(state.holds.get('d1'), 'reconcile holdRemoval arms hold on mismatch while editing').toBe(1)
+    expect(state.deferrals.get('d1'), 'reconcile-created hold preserves deferral for close').toBe(gen)
+
+    item.editing = false
+    expect(await reconcileDeferred(deps, item, gen)).toBe(true)
+    expect(applied.length, 'reconcile-created hold removes row on close').toBe(1)
+    expect(state.holds.has('d1'), 'reconcile-created hold clears on close').toBe(false)
+    expect(state.deferrals.has('d1')).toBe(false)
+  }
 })
