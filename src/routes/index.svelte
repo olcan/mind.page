@@ -101,7 +101,19 @@
   import { scrollOffset } from '../scroll_offset'
   import { parseZoomValue, type ZoomValue } from '../zoom_value'
   import { parseWikiLinksConfig, wikiLinkHtml, wikiLinkRegExp } from '../wiki_links'
-  import { HIDDEN_UNSAVED_ENTRY, hasChangedAttrs, hasPendingItemWrite, hasUnsavedAttr, reloadQuestion, unsavedListHtml, unsavedName, unsavedNotice, type UnsavedEntry } from '../unsaved_list'
+  import {
+    HIDDEN_UNSAVED_ENTRY,
+    hasChangedAttrs,
+    hasPendingItemWrite,
+    hasUnsavedAttr,
+    reloadQuestion,
+    topBoxCopyState,
+    unsavedCopyText,
+    unsavedListHtml,
+    unsavedName,
+    unsavedNotice,
+    type UnsavedEntry,
+  } from '../unsaved_list'
   import {
     departedShareKeys,
     invalidateFixedWithdrawal,
@@ -5450,9 +5462,11 @@
       if (!lost(item)) continue
       listed.add(item.id)
       const typed = editorUnsaved(item)
+      const hasBody = item.text != item.savedText || typed || itemWritePending(item)
       entries.push({
         name: nameOf(item),
         state: typed ? 'editing' : hasLocalIntent(item) ? 'saving' : item.editing ? 'editing' : 'unsaved',
+        ...(hasBody ? { body: item.editing ? (item.editorText ?? item.text ?? '') : (item.text ?? '') } : {}),
       })
     }
     for (const hold of deleteHolds.entries()) {
@@ -5612,12 +5626,29 @@
     if (!modal) { recoveryPromptDeferred = true; return }
     recoveryPromptDeferred = false
     const { stamp, message, log } = recoveryPrompt
+    const lost = item => processed && (unsaved(item) || hasLocalIntent(item))
+    const topBox = () => (fixed ? '' : editorText)
     const show = (rechecked: boolean) => {
-      const entries = unsavedEntries(item => processed && (unsaved(item) || hasLocalIntent(item)))
+      const entries = unsavedEntries(lost)
       const hadHidden = entries.some(e => e.state == 'hidden')
+      const boxState = topBoxCopyState(topBox())
+      const canCopy = entries.some(e => e.body != null) || boxState === 'copyable'
+      const notes: string[] = []
+      if (canCopy) notes.push('Copy includes current note text and the top box.')
+      if (boxState === 'excluded') notes.push('Top-box command excluded.')
+      if (hadHidden) notes.push('Hidden app state cannot be copied (it has no note text).')
+      const detail = notes.length ? ` ${notes.join(' ')}` : ''
       _modal(
-        `${message} Reloading discards any draft in an open editor or in the top box.${entries.length ? `\n\n${unsavedListHtml(entries)}` : ''}`,
+        `${message} Reloading discards any draft in an open editor or in the top box.${detail}${entries.length ? `\n\n${unsavedListHtml(entries)}` : ''}`,
         {
+          ...(canCopy
+            ? {
+                copy: {
+                  label: 'Copy unsaved',
+                  getText: () => unsavedCopyText(unsavedEntries(lost), topBox()),
+                },
+              }
+            : {}),
           cancel: 'Later', extra: 'Reload', canConfirm: () => false, background: 'cancel',
           style: 'max-height: 90vh; max-height: 90dvh; overflow-y: auto',
           onCancel: () => { if (log) console.warn('pagehide return choice: later') },

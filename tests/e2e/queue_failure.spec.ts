@@ -1,6 +1,6 @@
 // Multi-tab IndexedDB queue-failure reproduction, immediate recovery warning, and fault-note tokens
 // (runs in both Chromium and WebKit under E2E_WEBKIT=1 at phone width 469x844).
-import { expect, test, type Browser, type Page } from '@playwright/test'
+import { expect, test, type Browser, type Locator, type Page } from '@playwright/test'
 import { firestore, loadUser, secretFor, waitForApp, waitWritesSettled, type TestUser } from './helpers.js'
 
 const USER: TestUser = { uid: 'fb_queue_e2e', displayName: 'FB Queue Test', email: 'fb_queue@e2e.test' }
@@ -21,6 +21,30 @@ async function cleanAccount(uid: string) {
     }
   }
   await db.collection('users').doc(uid).delete().catch(() => {})
+}
+
+async function assertVisibleAndUncovered(
+  stage: string,
+  targets: readonly (readonly [string, Locator])[],
+  viewport: { width: number; height: number } = PHONE_VIEWPORT,
+  scrollIntoView = false
+) {
+  for (const [label, loc] of targets) {
+    await expect(loc, `${stage}: ${label} visible`).toBeVisible({ timeout: 5_000 })
+    if (scrollIntoView) await loc.scrollIntoViewIfNeeded()
+    const box = (await loc.boundingBox())!
+    expect(box, `${stage}: ${label} has bounding box`).toBeTruthy()
+    expect(box.x, `${stage}: ${label} left edge in viewport`).toBeGreaterThanOrEqual(0)
+    expect(box.x + box.width, `${stage}: ${label} right edge in viewport`).toBeLessThanOrEqual(viewport.width + 0.5)
+    expect(box.y, `${stage}: ${label} top edge in viewport`).toBeGreaterThanOrEqual(0)
+    expect(box.y + box.height, `${stage}: ${label} bottom edge in viewport`).toBeLessThanOrEqual(viewport.height + 0.5)
+    const hitInside = await loc.evaluate(el => {
+      const r = el.getBoundingClientRect()
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+      return !!hit && (el === hit || el.contains(hit))
+    })
+    expect(hitInside, `${stage}: ${label} is uncovered at center point`).toBe(true)
+  }
 }
 
 function trackDialogs(page: Page): string[] {
@@ -428,27 +452,11 @@ test('queue failure with owed hidden app state: late arrival updates once before
 
     const assertPhoneRowAndButtonsVisible = async (stage: string) => {
       const hiddenRow = list.locator('li', { hasText: /^Hidden app state \(save unconfirmed\)$/ })
-      await expect(hiddenRow, `${stage}: hidden app state row visible`).toBeVisible({ timeout: 5_000 })
-      await expect(laterBtn, `${stage}: Later button visible`).toBeVisible({ timeout: 5_000 })
-      await expect(reloadBtn, `${stage}: Reload button visible`).toBeVisible({ timeout: 5_000 })
-      for (const [label, loc] of [
+      await assertVisibleAndUncovered(stage, [
         ['hidden row', hiddenRow],
         ['Later button', laterBtn],
         ['Reload button', reloadBtn],
-      ] as const) {
-        const box = (await loc.boundingBox())!
-        expect(box, `${stage}: ${label} has bounding box`).toBeTruthy()
-        expect(box.x, `${stage}: ${label} left edge in viewport`).toBeGreaterThanOrEqual(0)
-        expect(box.x + box.width, `${stage}: ${label} right edge in viewport`).toBeLessThanOrEqual(PHONE_VIEWPORT.width + 0.5)
-        expect(box.y, `${stage}: ${label} top edge in viewport`).toBeGreaterThanOrEqual(0)
-        expect(box.y + box.height, `${stage}: ${label} bottom edge in viewport`).toBeLessThanOrEqual(PHONE_VIEWPORT.height + 0.5)
-        const hitInside = await loc.evaluate(el => {
-          const r = el.getBoundingClientRect()
-          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
-          return !!hit && (el === hit || el.contains(hit))
-        })
-        expect(hitInside, `${stage}: ${label} is uncovered at center point`).toBe(true)
-      }
+      ])
     }
 
     // Kill primary queue with neutral UnknownError right after hide
@@ -505,6 +513,10 @@ test('queue failure with owed hidden app state: late arrival updates once before
     const updatedModalText = (await modal.textContent()) ?? ''
     expect(updatedModalText, 'updated modal does not leak store name').not.toContain(storeName)
     expect(updatedModalText, 'updated modal does not leak item id').not.toContain(seedId)
+    expect(updatedModalText, 'hidden-only notice says hidden app state cannot be copied').toContain(
+      'Hidden app state cannot be copied (it has no note text).'
+    )
+    await expect(modal.locator('.button.copy'), 'no Copy unsaved button when only hidden state is owed').toHaveCount(0)
     await assertPhoneRowAndButtonsVisible('updated late-arrival prompt')
 
     // Choose Later: modal closes, red sign stays visible, actual hidden debt remains owed
@@ -564,6 +576,442 @@ test('queue failure with owed hidden app state: late arrival updates once before
     await expect
       .poll(() => page1.evaluate(n => window.__hiddenSettled(n), storeName), { timeout: 15_000 })
       .toBe(true)
+  } finally {
+    await context.close()
+  }
+})
+
+test('recovery notice Copy unsaved: live copy, excluded command, single in-flight write, keyboard recovery without stale Reload, refusal focus and narrow reachability', async ({
+  browser,
+  browserName,
+}) => {
+  const { context, page1 } = await openPhonePair(browser)
+  try {
+    await page1.bringToFront()
+    if (browserName === 'chromium') {
+      await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+    }
+
+    // Default body layout (notice shares Modal.svelte markup across body and page layouts; Page mode has its own cover/touch handling)
+    expect(
+      await page1.evaluate(() => [window._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
+      'runs in default body layout'
+    ).toEqual(['body', null])
+
+    // Seed two fresh notes right before breaking IndexedDB
+    await page1.evaluate(() => {
+      if (!window._item('#copy_open_note', true)) void window._create('#copy_open_note\ninitial open body')
+    })
+    await waitWritesSettled(page1, '#copy_open_note')
+    await page1.evaluate(() => {
+      if (!window._item('#copy_unsaved_note', true)) void window._create('#copy_unsaved_note\ninitial second body')
+    })
+    await waitWritesSettled(page1, '#copy_unsaved_note')
+
+    const before = await page1.evaluate(() => window._init_time)
+    const seedId = await page1.evaluate(() => window._item('#queue_note', true)!.saved_id!)
+    const queueLocalId = await page1.evaluate(() => window._item('#queue_note', true)!.id)
+    const openLocalId = await page1.evaluate(() => window._item('#copy_open_note', true)!.id)
+
+    // Force a real queue failure on the primary page
+    await breakIndexedDB(page1, 'sync_tx_and_open')
+    await firestore().collection('items').doc(seedId).update({ updated: Date.now(), queue_probe: 'copy_unsaved' })
+
+    const modal = page1.locator('.background.visible .modal')
+    const laterBtn = modal.locator('.button.cancel', { hasText: /^Later$/ })
+    const reloadBtn = modal.locator('.button.extra', { hasText: /^Reload$/ })
+    const copyBtn = modal.locator('.button.copy', { hasText: /^Copy unsaved$/ })
+    const copyStatus = modal.locator('.copy-status')
+    const fallbackField = modal.locator('textarea.copy-fallback')
+    const reopenBtn = page1.locator('.pagehide-note button', { hasText: /^Review & reload$/ })
+    const mindboxEl = page1.locator('#textarea-mindbox')
+
+    // Nothing unsaved yet: no Copy unsaved button and no scope/excluded note
+    await expect(modal, 'initial recovery notice opens').toBeVisible({ timeout: 15_000 })
+    await expect(copyBtn, 'Copy unsaved absent when nothing is unsaved').toHaveCount(0)
+    await expect(modal).not.toContainText('Copy includes current note text and the top box.')
+    await laterBtn.click()
+    await expect(page1.locator('.background.visible'), 'notice closes after Later').toBeHidden()
+
+    // Excluded sensitive top-box command alone: Copy button absent, notice states exclusion without echoing argument
+    const fakeSecretArg = 'fake_proxy_arg_9911'
+    await page1.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus())
+    await mindboxEl.fill(`/_proxy_secret ${fakeSecretArg}`)
+    await expect
+      .poll(() =>
+        page1.evaluate(() => [
+          (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value,
+          (window as unknown as { _editor_change_pending?: boolean })._editor_change_pending,
+        ])
+      )
+      .toEqual([`/_proxy_secret ${fakeSecretArg}`, false])
+
+    await reopenBtn.click()
+    await expect(modal, 'notice reopens with excluded top-box command').toBeVisible({ timeout: 5_000 })
+    await expect(modal, 'excluded top-box command is announced').toContainText('Top-box command excluded.')
+    expect((await modal.textContent()) ?? '', 'excluded command argument never echoed in notice').not.toContain(
+      fakeSecretArg
+    )
+    await expect(copyBtn, 'Copy unsaved absent when only an excluded top-box command is present').toHaveCount(0)
+    await laterBtn.click()
+    await expect(page1.locator('.background.visible')).toBeHidden()
+
+    // 1. Reveal #copy_open_note via MindBox and open its editor with a typed draft (real U+200B ZWSPs)
+    await page1.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus())
+    await mindboxEl.fill('#copy_open_note')
+    const paragraph = page1.locator(`#item-${openLocalId} p`).first()
+    await expect(paragraph, 'open-editor target note is visible').toBeVisible({ timeout: 10_000 })
+    const pBox = (await paragraph.boundingBox())!
+    await paragraph.click({ position: { x: pBox.width / 2, y: pBox.height / 2 } })
+    const itemTextarea = page1.locator(`#textarea-${openLocalId}`)
+    await expect(itemTextarea, 'open editor textarea is visible').toBeVisible({ timeout: 10_000 })
+    const editorSuffix = ' open draft https://example.com/path/with-long-segment-for-zwsp'
+    await itemTextarea.pressSequentially(editorSuffix)
+    await expect(itemTextarea).toHaveValue(/with-long-segment-for-zwsp/)
+
+    const openEditorState = await page1.evaluate(id => {
+      const it = window.__items.find(i => i.id === id) as unknown as {
+        editing?: boolean
+        text?: string
+        editorText?: string
+      }
+      return {
+        editing: !!it?.editing,
+        text: it?.text ?? '',
+        editorText: it?.editorText ?? '',
+        hasZwsp: (it?.editorText ?? '').includes('\u200B'),
+      }
+    }, openLocalId)
+    expect(openEditorState.editing, 'item editor stays open').toBe(true)
+    expect(openEditorState.hasZwsp, 'open editor holds real U+200B zero-width spaces').toBe(true)
+    const openDraftRaw = openEditorState.editorText.replaceAll('\u200B', '')
+    expect(openDraftRaw, 'open editor draft differs from saved note text').not.toBe(openEditorState.text)
+
+    // 2. Ordinary top-box draft typed into MindBox (also gets real U+200B ZWSPs)
+    const topBoxDraft = 'top box draft https://example.com/top-box-long-segment'
+    await page1.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus())
+    await mindboxEl.fill('')
+    await mindboxEl.pressSequentially(topBoxDraft)
+    await expect
+      .poll(() =>
+        page1.evaluate(() => [
+          (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value.replaceAll('\u200B', ''),
+          (window as unknown as { _editor_change_pending?: boolean })._editor_change_pending,
+        ])
+      )
+      .toEqual([topBoxDraft, false])
+
+    // 3. Unsaved closed note + push-only hold on already-saved #queue_note (listed, but omitted from copy)
+    const secondUnsavedText = '#copy_unsaved_note\nunsaved note body after stop'
+    await page1.evaluate(
+      ([text, qId]) => {
+        ;(window._item('#copy_unsaved_note') as any).write(text, '')
+        ;(window as unknown as { _hold_reload: (id: string, name: string) => () => void })._hold_reload(qId, '#queue_note')
+      },
+      [secondUnsavedText, queueLocalId] as const
+    )
+
+    // Prepare clipboard readback BEFORE reopening (verify nothing writes before activation)
+    if (browserName === 'chromium') {
+      await page1.evaluate(() => navigator.clipboard.writeText('before-tap-sentinel'))
+      await expect.poll(() => page1.evaluate(() => navigator.clipboard.readText())).toBe('before-tap-sentinel')
+    } else {
+      await page1.evaluate(() => {
+        const w = window as unknown as { __e2e_copied?: Array<{ text: string; active: boolean | null }> }
+        w.__e2e_copied = []
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: {
+            writeText: (text: string) => {
+              w.__e2e_copied!.push({
+                text,
+                active: 'userActivation' in navigator ? !!navigator.userActivation?.isActive : null,
+              })
+              return Promise.resolve()
+            },
+          },
+        })
+      })
+    }
+
+    // Reopen recovery notice via the red sign
+    await reopenBtn.click()
+    await expect(modal, 'recovery notice reopens with unsaved list').toBeVisible({ timeout: 5_000 })
+    const listRows = await modal.locator('.unsaved-items li').allTextContents()
+    expect(listRows.length, 'open editor, unsaved note, and push-only hold are all listed').toBe(3)
+    expect(listRows[0], 'open editor note listed first in notice order').toContain('#copy_open_note')
+    expect(listRows[1], 'unsaved note listed second in notice order').toContain('#copy_unsaved_note')
+    expect(listRows[2], 'already-saved push hold listed third').toContain('#queue_note (not pushed yet)')
+    await expect(modal, 'scope line is explicit before tap').toContainText(
+      'Copy includes current note text and the top box.'
+    )
+    await expect(modal).not.toContainText('Top-box command excluded.')
+    await expect(copyStatus, 'no status line before tapping Copy unsaved').toHaveCount(0)
+    await expect(fallbackField, 'no fallback field before tapping Copy unsaved').toHaveCount(0)
+
+    await assertVisibleAndUncovered('phone notice before tap', [
+      ['Copy unsaved', copyBtn],
+      ['Later', laterBtn],
+      ['Reload', reloadBtn],
+    ])
+
+    // Opt-in screenshot only when COPY_UNSAVED_SCREENSHOT is set
+    if (process.env.COPY_UNSAVED_SCREENSHOT) {
+      await page1.screenshot({ path: process.env.COPY_UNSAVED_SCREENSHOT })
+    }
+
+    // Unlit plain Enter neither writes to clipboard nor reloads or closes the notice
+    await page1.keyboard.press('Enter')
+    await page1.waitForTimeout(200)
+    await expect(modal, 'plain unlit Enter leaves notice open').toBeVisible()
+    expect(await page1.evaluate(() => window._init_time), 'plain unlit Enter does not reload').toBe(before)
+    if (browserName === 'chromium') {
+      expect(await page1.evaluate(() => navigator.clipboard.readText()), 'no clipboard write on unlit Enter').toBe(
+        'before-tap-sentinel'
+      )
+    } else {
+      expect(
+        await page1.evaluate(() => (window as unknown as { __e2e_copied?: unknown[] }).__e2e_copied?.length ?? -1),
+        'no clipboard write on unlit Enter'
+      ).toBe(0)
+    }
+
+    // Change one body while the notice is already open to catch snapshotting at show time
+    const liveSecondText = `${secondUnsavedText}\nlive change while notice open`
+    await page1.evaluate(text => {
+      const it = window.__items.find(i => i.labelText === '#copy_unsaved_note') as unknown as { text: string }
+      it.text = text
+    }, liveSecondText)
+
+    const expectedBundle = [
+      `=== #copy_open_note ===\n${openDraftRaw}`,
+      `=== #copy_unsaved_note ===\n${liveSecondText}`,
+      `=== top box ===\n${topBoxDraft}`,
+    ].join('\n\n')
+    expect(expectedBundle.includes('\u200B'), 'expected bundle has no ZWSPs').toBe(false)
+
+    // Case 1: Real tap copies live bundle (without push-only #queue_note), stays open with short status
+    await copyBtn.tap()
+    await expect(copyStatus, 'copied status is visible in the notice').toBeVisible({ timeout: 5_000 })
+
+    if (browserName === 'chromium') {
+      await expect
+        .poll(() => page1.evaluate(() => navigator.clipboard.readText()), {
+          message: 'clipboard holds live unsaved bundle in list order with open-editor draft and top box',
+          timeout: 5_000,
+        })
+        .toBe(expectedBundle)
+    } else {
+      const writes = await page1.evaluate(
+        () => (window as unknown as { __e2e_copied?: Array<{ text: string; active: boolean | null }> }).__e2e_copied ?? []
+      )
+      expect(writes.length, 'exactly one clipboard write after tap').toBe(1)
+      expect(writes[0]!.text, 'clipboard received live unsaved bundle').toBe(expectedBundle)
+      if (writes[0]!.active !== null) expect(writes[0]!.active, 'WebKit tap carried transient user activation').toBe(true)
+    }
+
+    expect(expectedBundle, 'push-only already-saved note omitted from copy').not.toContain('#queue_note')
+    expect(expectedBundle, 'excluded command secret never enters bundle').not.toContain(fakeSecretArg)
+    await expect(copyStatus).toHaveText('Text copied.')
+    await expect(fallbackField, 'no fallback textarea on clipboard success').toHaveCount(0)
+    await expect(modal, 'notice stays open after tapping Copy unsaved').toBeVisible()
+    await expect(page1.locator('.pagehide-note span')).toHaveText('Saving has stopped. Copy edits.')
+    expect(await page1.evaluate(() => window._init_time), 'Copy unsaved does not reload').toBe(before)
+
+    // Case 2: Controlled pending write — stale Reload disarmed on non-focusing click, "Copying…" replaces old status,
+    // second tap blocked while pending, Later stays usable, and held rejection across Later + reopen is ignored
+    await page1.evaluate(() => {
+      const w = window as unknown as {
+        __e2e_clip?: {
+          calls: number
+          lastText: string
+          mode: 'defer' | 'reject'
+          rejectors: Array<(err: unknown) => void>
+          resolvers: Array<() => void>
+        }
+      }
+      const state = {
+        calls: 0,
+        lastText: '',
+        mode: 'defer' as 'defer' | 'reject',
+        rejectors: [] as Array<(err: unknown) => void>,
+        resolvers: [] as Array<() => void>,
+      }
+      w.__e2e_clip = state
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: (text: string) => {
+            state.calls++
+            state.lastText = text
+            if (state.mode === 'reject') {
+              return Promise.reject(new DOMException('Clipboard permission denied', 'NotAllowedError'))
+            }
+            return new Promise<void>((resolve, reject) => {
+              state.resolvers.push(resolve)
+              state.rejectors.push(reject)
+            })
+          },
+        },
+      })
+    })
+
+    // Three Right presses highlight Reload; a non-focusing click on Copy disarms Reload so Enter does not reload
+    await page1.keyboard.press('ArrowRight')
+    await page1.keyboard.press('ArrowRight')
+    await page1.keyboard.press('ArrowRight')
+    await expect(modal.locator('.button.extra.lit'), 'three Right presses highlight Reload').toHaveCount(1)
+
+    await copyBtn.dispatchEvent('click')
+    await expect(modal.locator('.button.lit'), 'Copy click without focus disarms stale Reload highlight').toHaveCount(0)
+    await expect(copyStatus, 'pending retry replaces old status with Copying…').toBeVisible({ timeout: 5_000 })
+    await expect(copyStatus).toHaveText('Copying…')
+    expect(
+      await page1.evaluate(() => (window as unknown as { __e2e_clip: { calls: number } }).__e2e_clip.calls),
+      'one clipboard write started'
+    ).toBe(1)
+
+    // Plain Enter now does NOT invoke stale Reload and does NOT start a second write
+    await page1.keyboard.press('Enter')
+    await page1.waitForTimeout(200)
+    await expect(modal, 'Enter after Copy click does not trigger stale Reload').toBeVisible()
+    expect(await page1.evaluate(() => window._init_time), 'no stale Reload on Enter').toBe(before)
+    expect(
+      await page1.evaluate(() => (window as unknown as { __e2e_clip: { calls: number } }).__e2e_clip.calls),
+      'Enter does not issue a duplicate write'
+    ).toBe(1)
+
+    // Second tap while first write is still pending is ignored
+    await copyBtn.tap()
+    expect(
+      await page1.evaluate(() => (window as unknown as { __e2e_clip: { calls: number } }).__e2e_clip.calls),
+      'second tap blocked while a write is already pending'
+    ).toBe(1)
+    await expect(copyStatus).toHaveText('Copying…')
+
+    // Later stays usable while a write is pending; reopening ignores the held rejection from the closed notice
+    await laterBtn.click()
+    await expect(page1.locator('.background.visible'), 'Later closes notice while write is pending').toBeHidden()
+    await reopenBtn.click()
+    await expect(modal, 'notice reopens cleanly').toBeVisible({ timeout: 5_000 })
+    await expect(copyStatus, 'reopened notice starts with no status').toHaveCount(0)
+    await expect(fallbackField, 'reopened notice starts with no fallback field').toHaveCount(0)
+
+    await page1.evaluate(() => {
+      const clip = (window as unknown as { __e2e_clip: { rejectors: Array<(err: unknown) => void> } }).__e2e_clip
+      clip.rejectors.shift()?.(new DOMException('Late rejection from closed notice', 'NotAllowedError'))
+    })
+    await page1.waitForTimeout(150)
+    await expect(copyStatus, 'late rejection from prior notice ignored after reopen').toHaveCount(0)
+    await expect(fallbackField, 'late rejection opens no fallback after reopen').toHaveCount(0)
+
+    // Case 3: Refusal from keyboard — Arrow + Enter, focused Space once, focused Enter once, actual focus & selection,
+    // and narrower-width reachability after refusal
+    await page1.evaluate(() => {
+      const clip = (window as unknown as { __e2e_clip: { calls: number; mode: 'defer' | 'reject' } }).__e2e_clip
+      clip.calls = 0
+      clip.mode = 'reject'
+    })
+
+    const assertFieldFocusedAndSelected = async (stage: string) => {
+      const state = await fallbackField.evaluate(el => {
+        const ta = el as HTMLTextAreaElement
+        return {
+          focused: document.activeElement === ta,
+          readOnly: ta.readOnly,
+          selectedAll: ta.selectionStart === 0 && ta.selectionEnd === ta.value.length && ta.value.length > 0,
+        }
+      })
+      expect(state, `${stage}: product focuses and selects readonly fallback field`).toEqual({
+        focused: true,
+        readOnly: true,
+        selectedAll: true,
+      })
+    }
+
+    // Arrow to Copy + Enter triggers one write, clears highlight, focuses & selects fallback field
+    await page1.keyboard.press('ArrowRight')
+    await expect(modal.locator('.button.copy.lit'), 'first ArrowRight highlights Copy unsaved').toHaveCount(1)
+    await page1.keyboard.press('Enter')
+    await expect(copyStatus, 'refusal status is visible in the notice').toBeVisible({ timeout: 5_000 })
+    await expect(copyStatus).toHaveText('Could not copy to the clipboard. Select and copy the text below:')
+    await expect(fallbackField, 'fallback selectable field is visible on refusal').toBeVisible({ timeout: 5_000 })
+    await expect(fallbackField, 'fallback field holds exact live bundle').toHaveValue(expectedBundle)
+    await expect(modal.locator('.button.lit'), 'Copy highlight cleared after activation').toHaveCount(0)
+    await assertFieldFocusedAndSelected('arrow + Enter refusal')
+    expect(
+      await page1.evaluate(() => (window as unknown as { __e2e_clip: { calls: number } }).__e2e_clip.calls),
+      'arrow + Enter issued exactly one write'
+    ).toBe(1)
+
+    // Plain Enter while fallback field is focused neither retries Copy nor reloads
+    await page1.keyboard.press('Enter')
+    await page1.waitForTimeout(150)
+    expect(
+      await page1.evaluate(() => (window as unknown as { __e2e_clip: { calls: number } }).__e2e_clip.calls),
+      'Enter in fallback field does not retry Copy'
+    ).toBe(1)
+    expect(await page1.evaluate(() => window._init_time), 'Enter in fallback field does not reload').toBe(before)
+
+    // Focused Space and focused Enter on Copy button each activate exactly once and re-focus/select the field on refusal
+    await copyBtn.focus()
+    await page1.keyboard.press('Space')
+    await expect
+      .poll(() => page1.evaluate(() => (window as unknown as { __e2e_clip: { calls: number } }).__e2e_clip.calls))
+      .toBe(2)
+    await assertFieldFocusedAndSelected('focused Space refusal')
+
+    await copyBtn.focus()
+    await page1.keyboard.press('Enter')
+    await expect
+      .poll(() => page1.evaluate(() => (window as unknown as { __e2e_clip: { calls: number } }).__e2e_clip.calls))
+      .toBe(3)
+    await assertFieldFocusedAndSelected('focused Enter refusal')
+
+    // Controls remain reachable inside a narrower phone width (320x568) after refusal
+    const narrowViewport = { width: 320, height: 568 }
+    await page1.setViewportSize(narrowViewport)
+    await assertVisibleAndUncovered(
+      'narrow refusal reachability (320x568)',
+      [
+        ['refusal status', copyStatus],
+        ['fallback field', fallbackField],
+        ['Copy unsaved', copyBtn],
+        ['Later', laterBtn],
+        ['Reload', reloadBtn],
+      ],
+      narrowViewport,
+      true
+    )
+    await page1.setViewportSize(PHONE_VIEWPORT)
+
+    // Later closes the notice and clears the fallback; window._reload still lists both notes and asks before reloading
+    await laterBtn.click()
+    await expect(page1.locator('.background.visible'), 'notice closes after Later').toBeHidden()
+    await expect(page1.locator('textarea.copy-fallback'), 'fallback cleared on close').toHaveCount(0)
+    await expect(reopenBtn, 'Review & reload sign stays visible').toBeVisible()
+
+    const reloadPromptResult = page1.evaluate(() => (window as unknown as { _reload: () => Promise<boolean> })._reload())
+    await expect(modal, 'window._reload still asks before reloading').toBeVisible({ timeout: 5_000 })
+    const reloadList = modal.locator('.unsaved-items')
+    await expect(reloadList, 'reload question lists open-editor note').toContainText('#copy_open_note')
+    await expect(reloadList, 'reload question lists unsaved note').toContainText('#copy_unsaved_note')
+    await modal.locator('.button.cancel', { hasText: /^Cancel$/ }).click()
+    expect(await reloadPromptResult, 'cancelled reload request returns false').toBe(false)
+    await expect(page1.locator('.background.visible')).toBeHidden()
+    expect(await page1.evaluate(() => window._init_time), 'cancelled reload does not reload').toBe(before)
+
+    // Deliberate Reload from the recovery notice reloads cleanly with no browser beforeunload prompt
+    await reopenBtn.click()
+    await expect(modal).toBeVisible({ timeout: 5_000 })
+    const seenDialogs = trackDialogs(page1)
+    const loadEv = page1.waitForEvent('load')
+    await reloadBtn.click().catch(() => {})
+    await loadEv
+    await waitForApp(page1)
+
+    expect(seenDialogs, 'no browser beforeunload prompt after deliberate Reload').toEqual([])
+    expect(await page1.evaluate(() => window._init_time), 'page reloaded cleanly').toBeGreaterThan(before)
   } finally {
     await context.close()
   }

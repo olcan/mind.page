@@ -12,6 +12,13 @@
   let confirm = ''
   let cancel = ''
   let extra = ''
+  type ModalCopy = { label: string; getText: () => string }
+  let copy: ModalCopy | null = null
+  let copyStatus = ''
+  let copyFallback = ''
+  let copyPending: Promise<unknown> | null = null
+  let copyField: HTMLTextAreaElement | null = null
+  let copyButton: HTMLButtonElement | null = null
   let input = null
   let password = false
   let username = ''
@@ -31,12 +38,17 @@
   let lastActiveElement = null // element last active when _visible=true (triggering blur and input focus)
   let lastKeyDown: KeyboardEvent = null // the page's last keydown, noted at the window in the capture phase (before its target's and the bubble phase's handlers)
   let keyAtShow: KeyboardEvent = null // lastKeyDown when the visible modal was shown (see onKeyDown)
-  type ModalButton = 'cancel' | 'extra' | 'confirm'
+  type ModalButton = 'copy' | 'cancel' | 'extra' | 'confirm'
   let lit: ModalButton | null = null // keyboard-highlighted dialog button (cleared on open, close, button change, or focus inside the dialog)
   let litResetCount = 0
   function clearLit() {
     lit = null
     litResetCount++
+  }
+  function resetCopyState() {
+    copyStatus = ''
+    copyFallback = ''
+    copyPending = null
   }
   let pointerMoved = false // true after a real non-touch pointer move since the modal was shown
   let lastPointer: [number, number] | null = null
@@ -55,6 +67,7 @@
     confirm,
     cancel,
     extra,
+    copy,
     input,
     password,
     username,
@@ -97,6 +110,7 @@
             restoreFocus()
             _visible = false
             clearLit()
+            resetCopyState()
             promise_visible = null
             resolve_visible(output)
             resolve_visible = null
@@ -107,6 +121,7 @@
             confirm,
             cancel,
             extra,
+            copy,
             input,
             password,
             username,
@@ -125,6 +140,7 @@
           selected_images = []
           ready_image_count = 0
           clearLit()
+          resetCopyState()
           pointerMoved = false
           _visible = true
           keyAtShow = lastKeyDown
@@ -169,12 +185,14 @@
       return promise
     }
     // update visible modal
-    const prevButtons = [cancel, extra, confirm]
+    const prevCopy = copy
+    const prevButtons = [copy?.label ?? '', cancel, extra, confirm]
     ;({
       content,
       confirm,
       cancel,
       extra,
+      copy,
       input,
       password,
       username,
@@ -194,6 +212,7 @@
         confirm,
         cancel,
         extra,
+        copy,
         input,
         password,
         username,
@@ -210,7 +229,14 @@
       },
       options
     ))
-    if (cancel !== prevButtons[0] || extra !== prevButtons[1] || confirm !== prevButtons[2]) clearLit()
+    if (copy !== prevCopy) resetCopyState()
+    if (
+      (copy?.label ?? '') !== prevButtons[0] ||
+      cancel !== prevButtons[1] ||
+      extra !== prevButtons[2] ||
+      confirm !== prevButtons[3]
+    )
+      clearLit()
     return promise
   }
 
@@ -239,6 +265,7 @@
       restoreFocus()
       _visible = false
       clearLit()
+      resetCopyState()
       promise_visible = null
       resolve_visible(output)
       resolve_visible = null
@@ -265,6 +292,7 @@
       restoreFocus()
       _visible = false
       clearLit()
+      resetCopyState()
       promise_visible = null
       resolve_visible(output)
       resolve_visible = null
@@ -281,6 +309,7 @@
     restoreFocus()
     _visible = false
     clearLit()
+    resetCopyState()
     promise_visible = null
     resolve_visible(output)
     resolve_visible = null
@@ -294,6 +323,46 @@
     onExtra()
     // resolve and close visible modal (unless already closed in onExtra)
     if (_visible) close(promise_visible, 'extra')
+  }
+
+  async function _onCopy(e: MouseEvent | KeyboardEvent | null = null) {
+    if (e && 'button' in e && e.button != null && (e.button !== 0 || e.ctrlKey)) return
+    e?.stopPropagation()
+    e?.preventDefault()
+    const dlg = promise_visible
+    if (!copy || !dlg) return
+    clearLit()
+    if (copyPending === dlg) {
+      if (e?.type === 'click') copyButton?.blur()
+      return
+    }
+    const text = copy.getText()
+    if (!text) {
+      copyFallback = ''
+      copyStatus = 'Nothing to copy.'
+      if (e?.type === 'click') copyButton?.blur()
+      return
+    }
+    copyPending = dlg
+    copyFallback = ''
+    copyStatus = 'Copying…'
+    try {
+      const writing = navigator.clipboard.writeText(text)
+      if (e?.type === 'click') copyButton?.blur()
+      await writing
+      if (promise_visible !== dlg) return
+      copyPending = null
+      copyStatus = 'Text copied.'
+    } catch {
+      if (promise_visible !== dlg) return
+      copyPending = null
+      copyStatus = 'Could not copy to the clipboard. Select and copy the text below:'
+      copyFallback = text
+      await tick()
+      if (promise_visible !== dlg || !copyField) return
+      copyField.focus()
+      copyField.select()
+    }
   }
 
   let modaldiv
@@ -572,7 +641,7 @@
     }
     e?.stopPropagation()
     e?.preventDefault()
-    if (!confirm && !cancel && !extra && background.toLowerCase() != 'block') close(promise_visible)
+    if (!copy && !confirm && !cancel && !extra && background.toLowerCase() != 'block') close(promise_visible)
     else if (confirm && background.toLowerCase() == 'confirm') _onConfirm(e)
     else if (cancel && background.toLowerCase() == 'cancel') _onCancel(e)
     // else block
@@ -582,6 +651,7 @@
 
   function shownButtons(): ModalButton[] {
     const out: ModalButton[] = []
+    if (copy) out.push('copy')
     if (cancel) out.push('cancel')
     if (extra) out.push('extra')
     if (confirm) out.push('confirm')
@@ -612,13 +682,23 @@
     // NOTE: modal is on top of the page and handles ALL key events
     if (!_visible) return // ignore if not visible
     const alreadyPrevented = e.defaultPrevented
+    const target = e.target as HTMLElement | null
+    const copyFocused = !!copy && !!copyButton && (target === copyButton || document.activeElement === copyButton)
+    const copyFocusKey =
+      copyFocused &&
+      (key == 'Enter' || key == 'Space' || key == ' ') &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.shiftKey
 
-    // always stop Enter and Escape
+    // always stop Enter and Escape (and focused Space on the copy button)
     // also stop all non-modal non-modifier key events as a modal should
     if (
       key == 'Enter' ||
       key == 'Escape' ||
-      (!(e.target as HTMLElement).closest('.modal') && !e.metaKey && !e.ctrlKey && !e.altKey)
+      copyFocusKey ||
+      (!target?.closest?.('.modal') && !e.metaKey && !e.ctrlKey && !e.altKey)
     ) {
       e.stopPropagation()
       e.preventDefault()
@@ -633,8 +713,13 @@
     // listener gets the event first, the modal is still hidden and the check above returns
     if (e.repeat || e == keyAtShow) return
 
+    if (copyFocusKey) {
+      if (!alreadyPrevented) void _onCopy(e)
+      return
+    }
+
     // (a key sent to the document or the window itself has a target without `closest`: it is outside)
-    const outsideDialog = !(e.target as HTMLElement)?.closest?.('.modal') && !contains(document.activeElement)
+    const outsideDialog = !target?.closest?.('.modal') && !contains(document.activeElement)
     const stops = shownButtons()
     const handlesArrow =
       ARROW_KEYS.has(key) &&
@@ -647,6 +732,13 @@
       stops.length > 0
     if (handlesArrow) {
       moveLit(key, stops)
+      return
+    }
+
+    // handle highlighted Copy synchronously before the generic timer so clipboard writes keep
+    // user activation and cannot leave a stale highlight behind
+    if (key == 'Enter' && outsideDialog && lit == 'copy') {
+      void _onCopy(e)
       return
     }
 
@@ -768,8 +860,33 @@
         </div>
       {/if}
     {/if}
-    {#if confirm || cancel || extra}
+    {#if _visible && copyStatus}
+      <div class="copy-status" role="status">{copyStatus}</div>
+    {/if}
+    {#if _visible && copyFallback}
+      <textarea
+        class="copy-fallback"
+        readonly
+        rows="5"
+        aria-label="Unsaved text to copy"
+        bind:this={copyField}
+        value={copyFallback}
+      ></textarea>
+    {/if}
+    {#if copy || confirm || cancel || extra}
       <div class="buttons" class:hoverable={pointerMoved}>
+        {#if copy}
+          <button
+            type="button"
+            class="button copy"
+            class:lit={lit == 'copy'}
+            aria-busy={copyPending === promise_visible}
+            bind:this={copyButton}
+            on:click={_onCopy}
+          >
+            {copy.label}
+          </button>
+        {/if}
         {#if cancel}
           <div class="button cancel" class:lit={lit == 'cancel'} on:mousedown={_onCancel} on:touchend={_onCancel}>
             {cancel}
@@ -856,7 +973,8 @@
   :global(html[data-scroller='page']) .background.visible :global(.modal pre),
   :global(html[data-scroller='page']) .background.visible :global(.modal .delete-list),
   :global(html[data-scroller='page']) .background.visible :global(.modal .shortcuts-menu),
-  :global(html[data-scroller='page']) .background.visible :global(.modal .unsaved-items) {
+  :global(html[data-scroller='page']) .background.visible :global(.modal .unsaved-items),
+  :global(html[data-scroller='page']) .background.visible :global(.modal .copy-fallback) {
     overscroll-behavior: contain;
   }
   .modal {
@@ -938,6 +1056,45 @@
     -webkit-touch-callout: none;
     -webkit-user-select: none;
     user-select: none;
+  }
+  .copy-status {
+    margin-top: 10px;
+    font-size: 15px;
+    line-height: 21px;
+    color: #333;
+  }
+  .copy-fallback {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+    margin-top: 8px;
+    padding: 8px;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    background: #fff;
+    color: #111;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 13px;
+    line-height: 18px;
+    min-height: 90px;
+    max-height: 28vh;
+    resize: vertical;
+    overscroll-behavior: contain;
+  }
+  button.button {
+    font: inherit;
+    line-height: inherit;
+    margin: 0;
+  }
+  .copy {
+    color: #333;
+  }
+  .buttons.hoverable .copy:hover,
+  .copy:active,
+  .copy.lit {
+    background: #333;
+    color: white;
+    border-color: white;
   }
   .buttons.hoverable .extra:hover,
   .extra:active,

@@ -19,7 +19,7 @@
 // through preparation and local persistence (`commanding`), a pending mirror push held through
 // `window._hold_reload` (`pushing`), or owed hidden app state whose save is unconfirmed (`hidden`)
 export type UnsavedState = 'editing' | 'saving' | 'unsaved' | 'deleting' | 'commanding' | 'pushing' | 'hidden'
-export type UnsavedEntry = { name: string; state: UnsavedState }
+export type UnsavedEntry = { name: string; state: UnsavedState; body?: string }
 
 export const UNSAVED_NAME_MAX = 60 // characters of an item's first line that stand for its name
 export const UNSAVED_LIST_MAX = 12 // items listed by name; the rest are counted
@@ -188,4 +188,36 @@ export function hasUnsavedAttr(
   equal: (a: unknown, b: unknown) => boolean
 ): boolean {
   return !equal(attr, savedAttr) || !!unackedWrites?.some(w => !equal(attr, w.attr))
+}
+
+const stripZwsp = (s: string | null | undefined) => String(s ?? '').split(ZWSP).join('')
+const EXCLUDED_TOP_BOX_CMD = /^\/_(?:proxy_secret(?:\s|$)|(?:install|update)\b)/i
+
+export type TopBoxCopyState = 'empty' | 'excluded' | 'copyable'
+
+// classifies the top box for recovery copy: skips commands whose arguments can hold secrets
+// (`/_proxy_secret`, `/_install`, `/_update`) while keeping ordinary drafts, searches and commands
+export function topBoxCopyState(topBox: string | null | undefined): TopBoxCopyState {
+  const raw = String(topBox ?? '').trim()
+  const trimmed = stripZwsp(raw).trim()
+  if (!trimmed) return 'empty'
+  return EXCLUDED_TOP_BOX_CMD.test(trimmed) || EXCLUDED_TOP_BOX_CMD.test(raw) ? 'excluded' : 'copyable'
+}
+
+// formats what a reload would lose into one plain-text bundle for the recovery notice's
+// "Copy unsaved" action: each entry carrying a raw `body` (editor ZWSPs stripped, body
+// whitespace preserved, including entries past UNSAVED_LIST_MAX) under a line naming it,
+// in list order, followed by an eligible top-box draft
+export function unsavedCopyText(entries: readonly UnsavedEntry[], topBox: string | null | undefined = ''): string {
+  const parts: string[] = []
+  for (const entry of entries) {
+    if (entry.body == null) continue
+    const body = stripZwsp(entry.body)
+    const heading = stripZwsp(entry.name).replace(/\s+/g, ' ').trim() || unsavedName('', body)
+    parts.push(body ? `=== ${heading} ===\n${body}` : `=== ${heading} ===`)
+  }
+  if (topBoxCopyState(topBox) === 'copyable') {
+    parts.push(`=== top box ===\n${stripZwsp(topBox)}`)
+  }
+  return parts.join('\n\n')
 }

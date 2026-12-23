@@ -10,6 +10,8 @@ import {
   hasPendingItemWrite,
   hasUnsavedAttr,
   reloadQuestion,
+  topBoxCopyState,
+  unsavedCopyText,
   unsavedListHtml,
   unsavedName,
   unsavedNotice,
@@ -315,5 +317,92 @@ test('hidden app state renders one fixed group row without leaking store names, 
     expect(unsavedNotice(list)).toBe(`${n}\n\n${unsavedListHtml(list)}`)
     expect(q, 'no imprecise item count in mixed reload question').not.toMatch(/\d+/)
     expect(n, 'no imprecise item count in mixed notice').not.toMatch(/\d+/)
+  }
+})
+
+test('unsavedCopyText formats entries with bodies in list order, preserves cleared drafts and whitespace, strips ZWSPs, and names unnamed entries', () => {
+  const zwjEmoji = '👩\u200d💻'
+  const entries: UnsavedEntry[] = [
+    { name: '#second', state: 'unsaved', body: '  indented line\n\ntrailing  ' },
+    { name: `#url${ZWSP}draft`, state: 'editing', body: `draft https://exam${ZWSP}ple.com/a${ZWSP}b ${zwjEmoji}` },
+    { name: '#cleared', state: 'editing', body: '' },
+    { name: '', state: 'unsaved', body: 'first unnamed line\nsecond line' },
+    { name: '   ', state: 'editing', body: '' },
+  ]
+  const out = unsavedCopyText(entries, `  top box https://exam${ZWSP}ple.com/top${ZWSP}box  `)
+  expect(out.includes(ZWSP), 'no U+200B left in copied text').toBe(false)
+  expect(out).toBe(
+    [
+      '=== #second ===\n  indented line\n\ntrailing  ',
+      `=== #urldraft ===\ndraft https://example.com/ab ${zwjEmoji}`,
+      '=== #cleared ===',
+      '=== first unnamed line ===\nfirst unnamed line\nsecond line',
+      '=== an empty item ===',
+      '=== top box ===\n  top box https://example.com/topbox  ',
+    ].join('\n\n')
+  )
+})
+
+test('unsavedCopyText skips mixed non-body holds, includes all entries past the 12-name display cap, and handles empty or box-only cases', () => {
+  const mixed: UnsavedEntry[] = [
+    { name: '#keep_edit', state: 'editing', body: '#keep_edit\nopen draft' },
+    { name: '#attr_only', state: 'unsaved' },
+    { name: '#history_only', state: 'saving' },
+    { name: '#del_item', state: 'deleting' },
+    { name: 'Agent command', state: 'commanding' },
+    { name: '#push_only', state: 'pushing' },
+    { name: '#pending_same_text', state: 'saving', body: '#pending_same_text\nre-queued A' },
+    HIDDEN_UNSAVED_ENTRY,
+  ]
+  expect(unsavedCopyText(mixed)).toBe(
+    ['=== #keep_edit ===\n#keep_edit\nopen draft', '=== #pending_same_text ===\n#pending_same_text\nre-queued A'].join(
+      '\n\n'
+    )
+  )
+
+  const overCap: UnsavedEntry[] = Array.from({ length: UNSAVED_LIST_MAX + 3 }, (_, i) => ({
+    name: `#note_${i + 1}`,
+    state: 'unsaved',
+    body: `body ${i + 1}`,
+  }))
+  const overCapOut = unsavedCopyText(overCap)
+  expect(overCapOut).toContain('=== #note_1 ===\nbody 1')
+  expect(overCapOut).toContain(`=== #note_${UNSAVED_LIST_MAX + 3} ===\nbody ${UNSAVED_LIST_MAX + 3}`)
+  expect(overCapOut.split('\n\n').length).toBe(UNSAVED_LIST_MAX + 3)
+
+  expect(unsavedCopyText([], 'scratch box draft')).toBe('=== top box ===\nscratch box draft')
+  for (const blank of ['', '   \n\t ', `${ZWSP}  ${ZWSP}`, null, undefined]) {
+    expect(topBoxCopyState(blank)).toBe('empty')
+    expect(unsavedCopyText([], blank)).toBe('')
+  }
+  expect(unsavedCopyText([HIDDEN_UNSAVED_ENTRY, { name: '#push_only', state: 'pushing' }], '')).toBe('')
+})
+
+test('topBoxCopyState and unsavedCopyText exclude sensitive top-box commands without leaking arguments while keeping ordinary text and commands', () => {
+  const excluded: Array<[string, string]> = [
+    ['/_proxy_secret fake_proxy_arg_111', 'fake_proxy_arg_111'],
+    ['  /_install demo/item.md repo main owner fake_install_arg_222', 'fake_install_arg_222'],
+    ['/_update #demo repo main owner fake_update_arg_333', 'fake_update_arg_333'],
+    [`/_install${ZWSP} demo/item.md fake_zwsp_arg_444`, 'fake_zwsp_arg_444'],
+    ['/_UPDATE\nmultiline fake_upper_arg_555', 'fake_upper_arg_555'],
+    ['/_install/demo.md repo main owner DUMMY', 'DUMMY'],
+    ['/_update#demo repo main owner DUMMY', 'DUMMY'],
+    [`/_install${ZWSP}demo/a.md repo main owner DUMMY`, 'DUMMY'],
+    ['/_proxy_secret', ''],
+    ['/_install', ''],
+    ['/_update', ''],
+  ]
+  const note: UnsavedEntry = { name: '#safe', state: 'unsaved', body: '#safe\nkeep me' }
+  for (const [cmd, secret] of excluded) {
+    expect(topBoxCopyState(cmd), cmd).toBe('excluded')
+    expect(unsavedCopyText([], cmd), `excluded alone: ${cmd}`).toBe('')
+    const withNote = unsavedCopyText([note], cmd)
+    expect(withNote, `excluded with note: ${cmd}`).toBe('=== #safe ===\n#safe\nkeep me')
+    if (secret) expect(withNote, `argument never echoed: ${secret}`).not.toContain(secret)
+  }
+
+  for (const allowed of ['/_zoom 0.9', '/_updates', '/help', '#search term', 'notes about /_install', 'note\n/_update #demo']) {
+    expect(topBoxCopyState(allowed), allowed).toBe('copyable')
+    expect(unsavedCopyText([], allowed), allowed).toBe(`=== top box ===\n${allowed}`)
   }
 })
