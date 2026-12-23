@@ -3197,6 +3197,658 @@ test("an inline-code command in an inert section is a quiet link: one-tap /_upda
   })
 })
 
+test('declining the large-write confirmation on /_update or replacing /_install restores attr, leaves the target unchanged, and succeeds on retry', async ({ page }, testInfo) => {
+  await loadAdmin(page)
+  const pageErrors: string[] = []
+  page.on('pageerror', err => pageErrors.push(err.message))
+
+  expect(await page.evaluate(() => (window as any)._server_confirmed), 'premise: corpus is server-confirmed').toBe(true)
+  const THRESHOLD = 512 * 1024
+  expect(
+    await page.evaluate(() => (window as any)._write_confirm_length?.whole),
+    'premise: whole-item write confirmation threshold is 524,288 characters',
+  ).toBe(THRESHOLD)
+
+  const padPastThreshold = (body: string) => {
+    const target = THRESHOLD + 16
+    const prefix = `${body}\n<!-- `
+    const suffix = ' -->\n'
+    const padLen = target - prefix.length - suffix.length
+    if (padLen <= 0) throw new Error('body already past threshold target')
+    return prefix + 'x'.repeat(padLen) + suffix
+  }
+
+  const v1UpdText = [
+    '#e2e_ld_upd made-up item v1',
+    '```js',
+    'function _on_update(it) {',
+    "  window.__e2e_ld_hooks.push({ hook: 'update', ver: 'v1', len: it.text.length, sha: it.attr?.sha ?? null })",
+    '}',
+    '```',
+  ].join('\n')
+  const v2UpdText = padPastThreshold(
+    [
+      '#e2e_ld_upd made-up item v2',
+      '```js',
+      'function _on_update(it) {',
+      "  window.__e2e_ld_hooks.push({ hook: 'update', ver: 'v2', len: it.text.length, sha: it.attr?.sha ?? null })",
+      '}',
+      '```',
+    ].join('\n'),
+  )
+  const v1InstText = [
+    '#e2e_ld_inst made-up existing item v1',
+    '```js',
+    'function _on_install(it) {',
+    "  window.__e2e_ld_hooks.push({ hook: 'install', ver: 'v1', len: it.text.length, sha: it.attr?.sha ?? null })",
+    '}',
+    '```',
+  ].join('\n')
+  const v2InstText = padPastThreshold(
+    [
+      '#e2e_ld_inst made-up replacement item v2',
+      '```js',
+      'function _on_install(it) {',
+      "  window.__e2e_ld_hooks.push({ hook: 'install', ver: 'v2', len: it.text.length, sha: it.attr?.sha ?? null })",
+      '}',
+      '```',
+    ].join('\n'),
+  )
+
+  const files: Record<string, { sha: string; text: string }> = {
+    'e2e_ld_upd.md': { sha: 'e2e-ld-upd-v1', text: v1UpdText },
+    'e2e_ld_inst.md': { sha: 'e2e-ld-inst-v2', text: v2InstText },
+  }
+
+  await page.route('**/file/mind.items/**', route => {
+    const file = decodeURIComponent(new URL(route.request().url()).pathname.replace(/^.*\/file\/mind\.items\//, ''))
+    if (file in files) return route.fulfill({ status: 200, contentType: 'text/plain', body: files[file].text })
+    return route.fallback()
+  })
+  await page.route('https://api.github.com/repos/olcan/mind.items/**', route => {
+    const url = new URL(route.request().url())
+    const apiPath = url.pathname.replace('/repos/olcan/mind.items/', '')
+    const json = (status: number, body: unknown) =>
+      route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) })
+    if (apiPath == 'commits') {
+      const file = url.searchParams.get('path') ?? ''
+      if (file in files) {
+        return json(200, [{ sha: files[file].sha, commit: { message: 'synthetic large-write fixture', author: { date: new Date().toISOString() } } }])
+      }
+      return route.fallback()
+    }
+    if (apiPath.startsWith('contents/')) {
+      const file = decodeURIComponent(apiPath.slice('contents/'.length))
+      if (file in files) {
+        return json(200, {
+          type: 'file',
+          path: file,
+          name: file.split('/').pop(),
+          sha: files[file].sha,
+          content: Buffer.from(files[file].text).toString('base64'),
+          encoding: 'base64',
+        })
+      }
+      return route.fallback()
+    }
+    return route.fallback()
+  })
+
+  await page.evaluate(() => {
+    const w = window as any
+    w.__e2e_ld_hooks = []
+    w.__e2e_ld_modals = []
+    const m = document.querySelector('.modal')!
+    const bg = m.closest('.background')!
+    const record = () => {
+      if (bg.classList.contains('visible')) w.__e2e_ld_modals.push((m.textContent ?? '').trim())
+    }
+    const obs = new MutationObserver(record)
+    obs.observe(m, { childList: true, subtree: true, characterData: true })
+    obs.observe(bg, { attributes: true, attributeFilter: ['class'] })
+    w.__e2e_ld_obs = obs
+  })
+
+  const modalBg = page.locator('.background.visible')
+  const modal = modalBg.locator('.modal')
+
+  const armDialog = (accept: boolean) => {
+    let seen: { type: string; message: string } | null = null
+    const done = new Promise<{ type: string; message: string }>(resolve => {
+      page.once('dialog', async dialog => {
+        seen = { type: dialog.type(), message: dialog.message() }
+        if (accept) await dialog.accept()
+        else await dialog.dismiss()
+        resolve(seen)
+      })
+    })
+    return { done, seen: () => seen }
+  }
+
+  const readFullState = (label: string) =>
+    page.evaluate(name => {
+      const raw = (window as any).__items.find((i: any) => i.labelText == name)
+      if (!raw) return null
+      return {
+        id: raw.id as string,
+        savedId: (raw.savedId ?? null) as string | null,
+        editing: !!raw.editing,
+        editable: !!raw.editable,
+        pushable: !!raw.pushable,
+        time: raw.time as number,
+        savedTime: raw.savedTime as number,
+        textLen: (raw.text as string).length,
+        textHead: (raw.text as string).slice(0, 240),
+        textMatches: raw.text === raw.savedText,
+        attr: JSON.parse(JSON.stringify(raw.attr ?? null)),
+        savedAttr: JSON.parse(JSON.stringify(raw.savedAttr ?? null)),
+        attrMatches: !!(window as any)._.isEqual(raw.attr, raw.savedAttr),
+        saving: !!raw.saving,
+        saveTask: !!raw.saveTask,
+        unacked: (raw.unackedWrites?.length ?? 0) as number,
+        attrTaskPending: !!raw.tasks?.['_update_attr_async.editable'],
+      }
+    }, label)
+
+  const waitAllQuiet = async (label: string) => {
+    await page.evaluate(() => new Promise<void>(r => setTimeout(r, 350)))
+    await expect
+      .poll(
+        async () => {
+          const s = await readFullState(label)
+          return !!s && !s.saving && !s.saveTask && s.unacked === 0 && !s.attrTaskPending
+        },
+        { message: `${label} async attr tasks and saves settled`, timeout: 30_000 },
+      )
+      .toBe(true)
+  }
+
+  const dismissModal = async () => {
+    const confirmBtn = modal.locator('.button.confirm')
+    if (await confirmBtn.isVisible()) await confirmBtn.click()
+    else await modalBg.click({ position: { x: 8, y: 8 } })
+    await expect(modalBg, 'modal closes after dismissal').toBeHidden({ timeout: 15_000 })
+  }
+
+  const sortHistDesc = <T extends { raw: Record<string, any> }>(rows: T[]) =>
+    [...rows].sort(
+      (a, b) =>
+        (b.raw.saved_at?.seconds ?? 0) - (a.raw.saved_at?.seconds ?? 0) ||
+        (b.raw.saved_at?.nanoseconds ?? 0) - (a.raw.saved_at?.nanoseconds ?? 0) ||
+        (b.raw.time ?? 0) - (a.raw.time ?? 0),
+    )
+
+  let updId: string | null = null
+  let instId: string | null = null
+  let refusedDeletes = 0
+  try {
+    // --- PART 1: Existing item's /_update (decline -> decline with pushable -> accepted retry) ---
+    expect(await install(page, 'e2e_ld_upd'), 'initial /_install e2e_ld_upd v1').toBeNull()
+    await waitWritesSettled(page, '#e2e_ld_upd')
+    updId = (await savedId(page, '#e2e_ld_upd'))!
+    expect(updId, '#e2e_ld_upd has a saved id').toBeTruthy()
+
+    // make the installed item editable (with editor closed) and let that attr save settle on Firestore
+    await page.evaluate(() => {
+      ;(window._item('#e2e_ld_upd') as any).editable = true
+    })
+    await waitAllQuiet('#e2e_ld_upd')
+    await expect
+      .poll(
+        async () => {
+          const s = await readFullState('#e2e_ld_upd')
+          const rec = await itemRecord(updId!)
+          return {
+            editable: s?.editable ?? false,
+            editing: s?.editing ?? true,
+            attrMatches: s?.attrMatches ?? false,
+            savedEditable: rec.raw.attr?.editable ?? null,
+            savedSha: rec.raw.attr?.sha ?? null,
+          }
+        },
+        { message: '#e2e_ld_upd editable=true settled live and in Firestore', timeout: 30_000 },
+      )
+      .toEqual({ editable: true, editing: false, attrMatches: true, savedEditable: true, savedSha: 'e2e-ld-upd-v1' })
+
+    const updStateBefore = (await readFullState('#e2e_ld_upd'))!
+    const updHistBefore = new Set((await historyRecords(updId)).map(h => h.id))
+
+    // publish remote v2 just past the 524,288-character write confirmation threshold
+    files['e2e_ld_upd.md'] = { sha: 'e2e-ld-upd-v2', text: v2UpdText }
+    await page.evaluate(() => {
+      ;(window as any).__e2e_ld_hooks = []
+      ;(window as any).__e2e_ld_modals = []
+    })
+
+    // 1a. Decline large-write confirmation on /_update (pushable=false so "Updating ..." is open during confirm)
+    const updDecline1 = armDialog(false)
+    const updCmd1 = page.evaluate(() =>
+      Promise.resolve(window._create('/_update #e2e_ld_upd', { command: true })).then(() => null),
+    )
+    const updDialog1 = await updDecline1.done
+    await expect
+      .poll(
+        async () => {
+          if (!(await modal.isVisible())) return null
+          const t = ((await modal.textContent()) ?? '').trim()
+          return !t || /^Updating\b/.test(t) ? null : t
+        },
+        { message: 'declined /_update settles past Updating progress modal', timeout: 15_000 },
+      )
+      .not.toBeNull()
+    const updModal1 = ((await modal.textContent()) ?? '').trim()
+    await dismissModal()
+    await updCmd1
+    await waitAllQuiet('#e2e_ld_upd')
+
+    const updLive1 = (await readFullState('#e2e_ld_upd'))!
+    const updHooks1 = await page.evaluate(() => ((window as any).__e2e_ld_hooks as any[]).slice())
+    const updSawUpdated1 = await page.evaluate(() =>
+      ((window as any).__e2e_ld_modals as string[]).some(t => t.includes('Updated #e2e_ld_upd')),
+    )
+    const updSavedDoc1 = await itemRecord(updId)
+    const updNewHist1 = sortHistDesc((await historyRecords(updId)).filter(h => !updHistBefore.has(h.id)))
+
+    expect
+      .soft(updDialog1, 'declined /_update confirm dialog uses characters unit')
+      .toEqual({ type: 'confirm', message: `Write ${v2UpdText.length} characters (type '') into #e2e_ld_upd?` })
+    expect.soft(updModal1, 'declined /_update shows failure modal instead of Updated').toContain('update failed for e2e_ld_upd.md')
+    expect.soft(updModal1, 'declined /_update failure modal says the large write was declined and the item was not replaced').toContain('the large write to #e2e_ld_upd was declined. The item was not replaced.')
+    expect.soft(updSawUpdated1, 'declined /_update never showed Updated modal').toBe(false)
+    expect.soft(updHooks1, 'declined /_update does not invoke _on_update hook').toEqual([])
+    expect
+      .soft(
+        { editable: updLive1.editable, pushable: updLive1.pushable, editing: updLive1.editing },
+        'declined /_update preserves editable and pushable flags',
+      )
+      .toEqual({ editable: true, pushable: false, editing: false })
+    expect
+      .soft({ attr: updLive1.attr, attrMatches: updLive1.attrMatches }, 'declined /_update restores original live attr')
+      .toEqual({ attr: updStateBefore.attr, attrMatches: true })
+    expect
+      .soft(
+        { textLen: updLive1.textLen, textHead: updLive1.textHead, textMatches: updLive1.textMatches, time: updLive1.time },
+        'declined /_update preserves original live text and time',
+      )
+      .toEqual({
+        textLen: v1UpdText.length,
+        textHead: v1UpdText.slice(0, 240),
+        textMatches: true,
+        time: updStateBefore.time,
+      })
+    expect
+      .soft(
+        {
+          savedTextLen: (updSavedDoc1.raw.text as string).length,
+          savedTextMatchesV1: updSavedDoc1.raw.text === v1UpdText,
+          savedAttrSha: updSavedDoc1.raw.attr?.sha ?? null,
+          savedAttrEditable: updSavedDoc1.raw.attr?.editable ?? null,
+          newHistoryCount: updNewHist1.length,
+          newestHistoryTextMatchesV1: updNewHist1[0] ? updNewHist1[0].raw.text === v1UpdText : null,
+          newestHistoryAttrSha: updNewHist1[0]?.raw.attr?.sha ?? null,
+          newestHistoryAttrEditable: updNewHist1[0]?.raw.attr?.editable ?? null,
+        },
+        'declined /_update leaves saved Firestore item and history untouched',
+      )
+      .toEqual({
+        savedTextLen: v1UpdText.length,
+        savedTextMatchesV1: true,
+        savedAttrSha: 'e2e-ld-upd-v1',
+        savedAttrEditable: true,
+        newHistoryCount: 0,
+        newestHistoryTextMatchesV1: null,
+        newestHistoryAttrSha: null,
+        newestHistoryAttrEditable: null,
+      })
+    expect(testInfo.errors.length, 'declined /_update (1a) had no failures').toBe(0)
+
+    // 1b. Decline /_update when pushable=true (after confirming Overwrite) preserves pushable=true too
+    await page.evaluate(() => {
+      ;(window._item('#e2e_ld_upd') as any).pushable = true
+      ;(window as any).__e2e_ld_modals = []
+    })
+    const updDecline2 = armDialog(false)
+    const updCmd2 = page.evaluate(() =>
+      Promise.resolve(window._create('/_update #e2e_ld_upd', { command: true })).then(() => null),
+    )
+    await expect(modal, 'pushable /_update asks to overwrite unpushed changes').toContainText('Overwrite unpushed changes in #e2e_ld_upd?', {
+      timeout: 15_000,
+    })
+    await modal.locator('.button.confirm', { hasText: 'Overwrite' }).click()
+    await updDecline2.done
+    await expect(modal, 'declined pushable /_update shows failure modal').toContainText('update failed for e2e_ld_upd.md', {
+      timeout: 15_000,
+    })
+    await dismissModal()
+    await updCmd2
+    await waitAllQuiet('#e2e_ld_upd')
+    const updLive2 = (await readFullState('#e2e_ld_upd'))!
+    expect(
+      { editable: updLive2.editable, pushable: updLive2.pushable, sha: updLive2.attr?.sha ?? null, attrMatches: updLive2.attrMatches },
+      'declined pushable /_update keeps editable=true, pushable=true, and v1 attr',
+    ).toEqual({ editable: true, pushable: true, sha: 'e2e-ld-upd-v1', attrMatches: true })
+    expect(await page.evaluate(() => ((window as any).__e2e_ld_hooks as any[]).slice()), 'declined pushable /_update did not run _on_update').toEqual([])
+
+    // 1c. Accepted retry of /_update succeeds (proving `installing` was cleared and write + attr + flags + hook + save complete)
+    const updAccept = armDialog(true)
+    const updRetryCmd = page.evaluate(() =>
+      Promise.resolve(window._create('/_update #e2e_ld_upd', { command: true })).then(() => null),
+    )
+    await expect(modal, 'retry /_update asks to overwrite unpushed changes').toContainText('Overwrite unpushed changes in #e2e_ld_upd?', {
+      timeout: 15_000,
+    })
+    await modal.locator('.button.confirm', { hasText: 'Overwrite' }).click()
+    const updAcceptDialog = await updAccept.done
+    expect(updAcceptDialog, 'accepted retry /_update confirm uses characters unit').toEqual({
+      type: 'confirm',
+      message: `Write ${v2UpdText.length} characters (type '') into #e2e_ld_upd?`,
+    })
+    await expect(modal, 'accepted retry /_update shows Updated modal').toContainText('Updated #e2e_ld_upd', { timeout: 15_000 })
+    await modal.locator('.button.confirm', { hasText: 'OK' }).click()
+    await expect(modalBg, 'Updated modal hides after OK').toBeHidden({ timeout: 15_000 })
+    await updRetryCmd
+    await waitAllQuiet('#e2e_ld_upd')
+    await expect
+      .poll(
+        async () => {
+          const s = await readFullState('#e2e_ld_upd')
+          const rec = await itemRecord(updId!)
+          const nh = sortHistDesc((await historyRecords(updId!)).filter(h => !updHistBefore.has(h.id)))
+          return {
+            settled: !!s && !s.saving && !s.saveTask && s.unacked === 0 && !s.attrTaskPending && s.textMatches && s.attrMatches,
+            savedEditable: rec.raw.attr?.editable ?? null,
+            savedSha: rec.raw.attr?.sha ?? null,
+            newestHistEditable: nh[0]?.raw.attr?.editable ?? null,
+            newestHistSha: nh[0]?.raw.attr?.sha ?? null,
+          }
+        },
+        { message: 'accepted retry /_update settled v2 text and editable=false attr in Firestore and history', timeout: 30_000 },
+      )
+      .toEqual({
+        settled: true,
+        savedEditable: false,
+        savedSha: 'e2e-ld-upd-v2',
+        newestHistEditable: false,
+        newestHistSha: 'e2e-ld-upd-v2',
+      })
+
+    const updLiveAfter = (await readFullState('#e2e_ld_upd'))!
+    const updTextAfter = await page.evaluate(() => window._item('#e2e_ld_upd')?.text ?? '')
+    const updSavedAfter = await itemRecord(updId)
+    const updNewHistAfter = sortHistDesc((await historyRecords(updId)).filter(h => !updHistBefore.has(h.id)))
+    expect(updTextAfter === v2UpdText, 'accepted retry /_update updated live text to v2').toBe(true)
+    expect(
+      { editable: updLiveAfter.editable, pushable: updLiveAfter.pushable, sha: updLiveAfter.attr?.sha ?? null, attrEditable: updLiveAfter.attr?.editable ?? null, attrMatches: updLiveAfter.attrMatches },
+      'accepted retry /_update updated attr and cleared editable and pushable',
+    ).toEqual({ editable: false, pushable: false, sha: 'e2e-ld-upd-v2', attrEditable: false, attrMatches: true })
+    expect(
+      await page.evaluate(() => ((window as any).__e2e_ld_hooks as any[]).slice()),
+      'accepted retry /_update invoked v2 _on_update hook once',
+    ).toEqual([{ hook: 'update', ver: 'v2', len: v2UpdText.length, sha: 'e2e-ld-upd-v2' }])
+    expect(
+      {
+        savedTextMatchesV2: updSavedAfter.raw.text === v2UpdText,
+        savedAttrSha: updSavedAfter.raw.attr?.sha ?? null,
+        savedAttrEditable: updSavedAfter.raw.attr?.editable ?? null,
+        newestHistMatchesV2: updNewHistAfter[0]?.raw.text === v2UpdText,
+        newestHistSha: updNewHistAfter[0]?.raw.attr?.sha ?? null,
+      },
+      'accepted retry /_update persisted v2 text and attr to Firestore items and history',
+    ).toEqual({
+      savedTextMatchesV2: true,
+      savedAttrSha: 'e2e-ld-upd-v2',
+      savedAttrEditable: false,
+      newestHistMatchesV2: true,
+      newestHistSha: 'e2e-ld-upd-v2',
+    })
+
+    // --- PART 2: Replacing /_install on an existing item (decline -> accepted retry) ---
+    await page.evaluate(text => void window._create(text), v1InstText)
+    await waitWritesSettled(page, '#e2e_ld_inst')
+    instId = (await savedId(page, '#e2e_ld_inst'))!
+    expect(instId, '#e2e_ld_inst has a saved id').toBeTruthy()
+    await page.evaluate(() => {
+      const it = window._item('#e2e_ld_inst') as any
+      it.editable = true
+      it.pushable = true
+      ;(window as any).__e2e_ld_hooks = []
+      ;(window as any).__e2e_ld_modals = []
+    })
+    await waitAllQuiet('#e2e_ld_inst')
+    await expect
+      .poll(
+        async () => {
+          const s = await readFullState('#e2e_ld_inst')
+          const rec = await itemRecord(instId!)
+          return {
+            editable: s?.editable ?? false,
+            pushable: s?.pushable ?? false,
+            editing: s?.editing ?? true,
+            attrMatches: s?.attrMatches ?? false,
+            savedEditable: rec.raw.attr?.editable ?? null,
+            savedSha: rec.raw.attr?.sha ?? null,
+          }
+        },
+        { message: '#e2e_ld_inst existing plain item settled editable=true', timeout: 30_000 },
+      )
+      .toEqual({ editable: true, pushable: true, editing: false, attrMatches: true, savedEditable: true, savedSha: null })
+
+    const instStateBefore = (await readFullState('#e2e_ld_inst'))!
+    const instHistBefore = new Set((await historyRecords(instId)).map(h => h.id))
+
+    // 2a. Decline large-write confirmation on replacing /_install
+    const instDecline = armDialog(false)
+    const instCmd1 = page.evaluate(() =>
+      Promise.resolve(window._create('/_install e2e_ld_inst', { command: true })).then(() => null),
+    )
+    await expect(modal, 'replacing /_install asks to replace existing item').toContainText('Replace existing #e2e_ld_inst?', {
+      timeout: 15_000,
+    })
+    await modal.locator('.button.confirm', { hasText: 'Replace' }).click()
+    const instDialog1 = await instDecline.done
+    await expect
+      .poll(
+        async () => {
+          if (!(await modal.isVisible())) return null
+          const t = ((await modal.textContent()) ?? '').trim()
+          return !t || /^(Installing|Replace existing)\b/.test(t) ? null : t
+        },
+        { message: 'declined replacing /_install settles to result modal', timeout: 15_000 },
+      )
+      .not.toBeNull()
+    const instModal1 = ((await modal.textContent()) ?? '').trim()
+    await dismissModal()
+    await instCmd1
+    await waitAllQuiet('#e2e_ld_inst')
+
+    const instLive1 = (await readFullState('#e2e_ld_inst'))!
+    const instHooks1 = await page.evaluate(() => ((window as any).__e2e_ld_hooks as any[]).slice())
+    const instSawInstalled1 = await page.evaluate(() =>
+      ((window as any).__e2e_ld_modals as string[]).some(t => t.includes('Installed #e2e_ld_inst')),
+    )
+    const instSavedDoc1 = await itemRecord(instId)
+    const instNewHist1 = sortHistDesc((await historyRecords(instId)).filter(h => !instHistBefore.has(h.id)))
+
+    expect
+      .soft(instDialog1, 'declined replacing /_install confirm dialog uses characters unit')
+      .toEqual({ type: 'confirm', message: `Write ${v2InstText.length} characters (type '') into #e2e_ld_inst?` })
+    expect.soft(instModal1, 'declined replacing /_install shows failure modal instead of Installed').toContain('install failed for e2e_ld_inst.md')
+    expect.soft(instModal1, 'declined replacing /_install failure modal says the large write was declined and the item was not replaced').toContain('the large write to #e2e_ld_inst was declined. The item was not replaced.')
+    expect.soft(instSawInstalled1, 'declined replacing /_install never showed Installed modal').toBe(false)
+    expect.soft(instHooks1, 'declined replacing /_install does not invoke _on_install hook').toEqual([])
+    expect
+      .soft(
+        { editable: instLive1.editable, pushable: instLive1.pushable, editing: instLive1.editing },
+        'declined replacing /_install preserves editable and pushable flags',
+      )
+      .toEqual({ editable: true, pushable: true, editing: false })
+    expect
+      .soft({ attr: instLive1.attr, attrMatches: instLive1.attrMatches }, 'declined replacing /_install restores original live attr')
+      .toEqual({ attr: instStateBefore.attr, attrMatches: true })
+    expect
+      .soft(
+        { textLen: instLive1.textLen, textHead: instLive1.textHead, textMatches: instLive1.textMatches, time: instLive1.time },
+        'declined replacing /_install preserves original live text and time',
+      )
+      .toEqual({
+        textLen: v1InstText.length,
+        textHead: v1InstText.slice(0, 240),
+        textMatches: true,
+        time: instStateBefore.time,
+      })
+    expect
+      .soft(
+        {
+          savedTextMatchesV1: instSavedDoc1.raw.text === v1InstText,
+          savedAttr: instSavedDoc1.raw.attr ?? null,
+          newHistoryCount: instNewHist1.length,
+        },
+        'declined replacing /_install leaves saved Firestore item and history untouched',
+      )
+      .toEqual({
+        savedTextMatchesV1: true,
+        savedAttr: instStateBefore.attr,
+        newHistoryCount: 0,
+      })
+    expect(testInfo.errors.length, 'declined replacing /_install (2a) had no failures').toBe(0)
+
+    // 2b. Accepted retry of replacing /_install succeeds
+    const instAccept = armDialog(true)
+    const instRetryCmd = page.evaluate(() =>
+      Promise.resolve(window._create('/_install e2e_ld_inst', { command: true })).then(() => null),
+    )
+    await expect(modal, 'retry replacing /_install asks to replace existing item').toContainText('Replace existing #e2e_ld_inst?', {
+      timeout: 15_000,
+    })
+    await modal.locator('.button.confirm', { hasText: 'Replace' }).click()
+    const instAcceptDialog = await instAccept.done
+    expect(instAcceptDialog, 'accepted retry replacing /_install confirm uses characters unit').toEqual({
+      type: 'confirm',
+      message: `Write ${v2InstText.length} characters (type '') into #e2e_ld_inst?`,
+    })
+    await expect(modal, 'accepted retry replacing /_install shows Installed modal').toContainText('Installed #e2e_ld_inst', {
+      timeout: 15_000,
+    })
+    await modal.locator('.button.confirm', { hasText: 'OK' }).click()
+    await expect(modalBg, 'Installed modal hides after OK').toBeHidden({ timeout: 15_000 })
+    await instRetryCmd
+    await waitAllQuiet('#e2e_ld_inst')
+    await expect
+      .poll(
+        async () => {
+          const s = await readFullState('#e2e_ld_inst')
+          const rec = await itemRecord(instId!)
+          const nh = sortHistDesc((await historyRecords(instId!)).filter(h => !instHistBefore.has(h.id)))
+          return {
+            settled: !!s && !s.saving && !s.saveTask && s.unacked === 0 && !s.attrTaskPending && s.textMatches && s.attrMatches,
+            savedEditable: rec.raw.attr?.editable ?? null,
+            savedSha: rec.raw.attr?.sha ?? null,
+            newestHistEditable: nh[0]?.raw.attr?.editable ?? null,
+            newestHistSha: nh[0]?.raw.attr?.sha ?? null,
+          }
+        },
+        { message: 'accepted retry replacing /_install settled v2 text and attr in Firestore and history', timeout: 30_000 },
+      )
+      .toEqual({
+        settled: true,
+        savedEditable: false,
+        savedSha: 'e2e-ld-inst-v2',
+        newestHistEditable: false,
+        newestHistSha: 'e2e-ld-inst-v2',
+      })
+
+    const instLiveAfter = (await readFullState('#e2e_ld_inst'))!
+    const instTextAfter = await page.evaluate(() => window._item('#e2e_ld_inst')?.text ?? '')
+    const instSavedAfter = await itemRecord(instId)
+    const instNewHistAfter = sortHistDesc((await historyRecords(instId)).filter(h => !instHistBefore.has(h.id)))
+    expect(instTextAfter === v2InstText, 'accepted retry replacing /_install updated live text to v2').toBe(true)
+    expect(
+      {
+        editable: instLiveAfter.editable,
+        pushable: instLiveAfter.pushable,
+        sha: instLiveAfter.attr?.sha ?? null,
+        path: instLiveAfter.attr?.path ?? null,
+        attrEditable: instLiveAfter.attr?.editable ?? null,
+        attrMatches: instLiveAfter.attrMatches,
+      },
+      'accepted retry replacing /_install updated install attr and cleared editable and pushable',
+    ).toEqual({
+      editable: false,
+      pushable: false,
+      sha: 'e2e-ld-inst-v2',
+      path: 'e2e_ld_inst.md',
+      attrEditable: false,
+      attrMatches: true,
+    })
+    expect(
+      await page.evaluate(() => ((window as any).__e2e_ld_hooks as any[]).slice()),
+      'accepted retry replacing /_install invoked v2 _on_install hook once',
+    ).toEqual([{ hook: 'install', ver: 'v2', len: v2InstText.length, sha: 'e2e-ld-inst-v2' }])
+    expect(
+      {
+        savedTextMatchesV2: instSavedAfter.raw.text === v2InstText,
+        savedAttrSha: instSavedAfter.raw.attr?.sha ?? null,
+        savedAttrEditable: instSavedAfter.raw.attr?.editable ?? null,
+        newestHistMatchesV2: instNewHistAfter[0]?.raw.text === v2InstText,
+        newestHistSha: instNewHistAfter[0]?.raw.attr?.sha ?? null,
+      },
+      'accepted retry replacing /_install persisted v2 text and attr to Firestore items and history',
+    ).toEqual({
+      savedTextMatchesV2: true,
+      savedAttrSha: 'e2e-ld-inst-v2',
+      savedAttrEditable: false,
+      newestHistMatchesV2: true,
+      newestHistSha: 'e2e-ld-inst-v2',
+    })
+    expect(pageErrors, 'no uncaught page errors').toEqual([])
+  } finally {
+    const foundIds = await page
+      .evaluate(() => {
+        const w = window as any
+        w.__e2e_ld_obs?.disconnect()
+        delete w.__e2e_ld_obs
+        delete w.__e2e_ld_hooks
+        delete w.__e2e_ld_modals
+        const ids = (w.__items as any[])
+          .filter(i => i.labelText?.startsWith('#e2e_ld_'))
+          .map(i => i.savedId ?? null)
+          .filter((id: string | null): id is string => !!id)
+        for (const name of ['#e2e_ld_upd', '#e2e_ld_inst']) window._item(name, true)?.delete(false)
+        return ids
+      })
+      .catch(() => [] as string[])
+    const toDelete = new Set<string>(foundIds)
+    if (updId) toDelete.add(updId)
+    if (instId) toDelete.add(instId)
+    const db = firestore()
+    for (const id of toDelete) {
+      await db
+        .collection('items')
+        .doc(id)
+        .delete()
+        .catch(() => {
+          refusedDeletes++
+        })
+      const hist = await db
+        .collection('history')
+        .where('item', '==', id)
+        .get()
+        .catch(() => {
+          refusedDeletes++
+          return null
+        })
+      if (hist) {
+        for (const d of hist.docs) {
+          await d.ref.delete().catch(() => {
+            refusedDeletes++
+          })
+        }
+      }
+    }
+  }
+  expect(refusedDeletes, 'all created items and history deleted on server').toBe(0)
+})
+
 test('a deleted child that held macro expansions turns its tags missing (dangling for the frame\'s relative marks): the marks in the frame and plain tags alike', async ({ page }) => {
   // the owner's report (2026-10-01): the bridge's children carry an `<<agent(...)>>` macro, so a
   // child once rendered or pre-expanded holds expansion state (expanded.item); deleting it cleared

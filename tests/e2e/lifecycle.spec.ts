@@ -1414,7 +1414,7 @@ test('an app-started reload shows the translucent loading overlay while waiting 
   }
 })
 
-// THE QUESTION BEFORE A LARGE WRITE INTO AN ITEM (Item.write: "Write N bytes ... into ...?") stands at 512 KB
+// THE QUESTION BEFORE A LARGE WRITE INTO AN ITEM (Item.write: "Write N characters ... into ...?") stands at 512 KB
 // since 2026-11-30 (the owner: "let's double the item size limit (that todoer now exceeds)"): an installed item's
 // update is such a write, and the todoer's text, about 347,000 characters, was asked about at every update while
 // the line stood at 256 KB. A text of the old line's length and one a character under the new line are written
@@ -1449,7 +1449,7 @@ test('a write of 256 KB into an item is not asked about; one of 512 KB asks firs
   expect(await write(512 * 1024 - 1), 'one character under 512 KB: written, nothing asked').toEqual([524287, true, 'written'])
   expect(asked, 'no question so far').toEqual([])
   expect(await write(512 * 1024), '512 KB: asked first, and the refusal writes nothing').toEqual([524288, false, 'as before'])
-  expect(asked, 'the one question, with the size and the item').toEqual([`confirm: Write 524288 bytes (type '') into ${BIG}?`])
+  expect(asked, 'the one question, with the size and the item').toEqual([`confirm: Write 524288 characters (type '') into ${BIG}?`])
   // a block's write of 256 KB, with the default type: asked about as before, and the refusal writes nothing
   expect(
     await page.evaluate(
@@ -1462,7 +1462,7 @@ test('a write of 256 KB into an item is not asked about; one of 512 KB asks firs
     ),
     "a block's write of 256 KB: refused at its question, the item as it was"
   ).toEqual([false, true])
-  expect(asked.slice(1), "the block's own question, at the old line").toEqual([`confirm: Write 262144 bytes (type '_output') into ${BIG}?`])
+  expect(asked.slice(1), "the block's own question, at the old line").toEqual([`confirm: Write 262144 characters (type '_output') into ${BIG}?`])
   await deleteSettled(page, BIG)
 })
 

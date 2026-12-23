@@ -1517,7 +1517,7 @@
       // is of the text's characters, not of the bytes it is stored in
       const writeConfirmLength = type.trim() ? WRITE_CONFIRM_BLOCK_LENGTH : WRITE_CONFIRM_WHOLE_LENGTH
       if (text.length >= writeConfirmLength) {
-        if (!confirm(`Write ${text.length} bytes (type '${type}') into ${this.name}?`)) return false // cancel write
+        if (!confirm(`Write ${text.length} characters (type '${type}') into ${this.name}?`)) return false // cancel write
       }
       let __item = item(this.id) // writeable item
       if (type.trim()) {
@@ -8667,8 +8667,12 @@
                     // maintain editable & shared flags before replacing attr (pushable is transient)
                     attr.editable = item.editable
                     attr.shared = _.cloneDeep(item.shared)
+                    const prev_attr = __item(item.id).attr
                     __item(item.id).attr = attr
-                    item.write(text, '')
+                    if (!item.write(text, '')) {
+                      __item(item.id).attr = prev_attr
+                      throw new Error(`the large write to ${item.name} was declined. The item was not replaced.`)
+                    }
                   } else {
                     item = _create(text, {}, attr)
                   }
