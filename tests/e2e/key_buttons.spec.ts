@@ -1,7 +1,13 @@
 import { expect, test, type BrowserContext, type Page } from '@playwright/test'
 import { mkdirSync } from 'fs'
 import { resolve } from 'path'
-import { firestore, install, loadAdmin, waitForApp, waitWritesSettled } from './helpers.js'
+import {
+  firestore,
+  install,
+  loadAdmin,
+  waitForApp,
+  waitWritesSettled,
+} from './helpers.js'
 
 // pictures of the strip states, written only where KEY_BUTTONS_SHOTS names a directory for them
 const SHOTS = process.env.KEY_BUTTONS_SHOTS
@@ -88,6 +94,7 @@ const STRIP_KEYS: [string, string][] = [
   ['create', 'Shift+Enter'],
 ]
 const ABOVE_NAMES = ['slash', 'underscore', 'hash', 'backtick', 'percent', 'outdent', 'indent', 'done']
+const ABOVE_MINDBOX_NAMES = ['slash', 'underscore', 'hash', 'backtick', 'percent', 'outdent', 'indent', 'clear', 'done']
 // expected contiguous hit widths for the keyboard row: each button absorbs half of each adjacent gap
 const aboveWidths = (names: readonly string[], spaced: boolean, look: Look) =>
   names.map((n, i) => {
@@ -3095,6 +3102,44 @@ test('phone second-row reset button clears the query and scrolls to the top in o
       await expect(reset, 'phone shows the second-row reset button').toBeVisible()
       phone.on('pageerror', err => void errors.push(`phone: ${err.message}`))
 
+      // Assert the old layout (Body mode, page layout off) explicitly
+      expect(
+        await phone.evaluate(() => [
+          (window as any)._scroller_mode ?? null,
+          document.documentElement.dataset.scroller ?? null,
+        ]),
+        'phone reset row runs in Body mode (page layout off)'
+      ).toEqual(['body', null])
+
+      const applied = () => phone.evaluate(() => (window as any)._mindboxApplied)
+      // Set MindBox without `{ scroll: true }` so Core's 100 ms delayed target scroll cannot race
+      // the manual scroll positions below (page_lift_review_feedback_23).
+      const nameNoScroll = async (label: string) => {
+        await phone.evaluate(l => (window as any).MindBox.set(l), label)
+        await shown(phone, label)
+        await blur(phone)
+      }
+      const waitSettled = async (label: string) => {
+        await expect
+          .poll(
+            () =>
+              phone.evaluate(() => {
+                const w = window as any
+                return (
+                  !w._history_update_pending &&
+                  !w._popstate_scroll_pending &&
+                  !w._editor_change_pending &&
+                  !w._mindboxDebounced
+                )
+              }),
+            { message: `${label}: history/editor settled`, timeout: 5_000 }
+          )
+          .toBe(true)
+        await phone.evaluate(async () => {
+          for (let i = 0; i < 3; i++) await new Promise(r => requestAnimationFrame(r))
+        })
+      }
+
       const LOOK: Look = await phone.evaluate(() => (window._item('#key_buttons', true) as any).eval('KEY_BUTTONS_LOOK'))
       const touchGrow = (LOOK.size - SPARKLE[2]) / 2
       const touchLeft = LOOK.reload.left - touchGrow
@@ -3132,21 +3177,27 @@ test('phone second-row reset button clears the query and scrolls to the top in o
         distinctIcon: true,
       })
 
-      // Name the fixture item in the box (unfocused) and scroll well below the header
-      await name(phone, resetLabel)
+      // Name the fixture item in the box (unfocused, no delayed scroll) and scroll well below the header
+      await nameNoScroll(resetLabel)
+      await waitSettled('after naming resetLabel')
+      expect(await applied(), 'exact _mindboxApplied before below-header reset tap').toBe(resetLabel)
       const top = await headerTop(phone)
       await expect
         .poll(
           async () => {
             await phone.evaluate(y => document.body.scrollTo(0, y), top + 600)
-            await phone.waitForTimeout(150)
             return scrollTop(phone)
           },
           { message: 'phone page scrolled below the header' }
         )
         .toBeGreaterThan(top + 300)
+      await waitSettled('scrolled below header')
+      const [lenBefore, idxBefore] = await entries(phone)
+      const beforePos = await scrollTop(phone)
+      expect(beforePos, 'reading position stays below header immediately before reset tap').toBeGreaterThan(top + 300)
 
-      // One tap on the reset button clears the box and scrolls to the top without focusing MindBox
+      // One tap on the reset button clears the box, scrolls to the top, and adds ONE history entry
+      // without focusing MindBox; one Back returns to the applied query and reading offset
       const resetBox = (await reset.boundingBox())!
       await phone.touchscreen.tap(resetBox.x + resetBox.width / 2, resetBox.y + resetBox.height / 2)
       await expect
@@ -3158,29 +3209,60 @@ test('phone second-row reset button clears the query and scrolls to the top in o
           timeout: 5_000,
         })
         .toBe(true)
-      await phone.waitForTimeout(300)
+      await expect
+        .poll(() => entries(phone), { message: 'reset tap adds exactly one history step', timeout: 5_000 })
+        .toEqual([lenBefore + 1, idxBefore + 1])
+      await waitSettled('after below-header reset tap')
       expect(
         [
           await query(phone),
+          await applied(),
           Math.abs((await scrollTop(phone)) - top) <= 2,
           await phone.evaluate(() => document.activeElement?.id === 'textarea-mindbox'),
+          await entries(phone),
         ],
-        'settled state: box empty, page at top, MindBox unfocused'
-      ).toEqual(['', true, false])
+        'settled state: box & exact _mindboxApplied empty, page at top, MindBox unfocused, +1 history step'
+      ).toEqual(['', '', true, false, [lenBefore + 1, idxBefore + 1]])
+
+      // One Back returns to the query and live scrolled offset; one Forward returns to empty at top
+      await phone.evaluate(() => history.back())
+      await expect
+        .poll(() => entries(phone), { message: 'Back returns to previous history step', timeout: 5_000 })
+        .toEqual([lenBefore + 1, idxBefore])
+      await waitSettled('after Back from reset tap')
+      expect(
+        [
+          await query(phone),
+          await applied(),
+          Math.abs((await scrollTop(phone)) - beforePos) <= 2,
+        ],
+        'Back restores exact query, exact _mindboxApplied, and live scroll offset'
+      ).toEqual([resetLabel, resetLabel, true])
+      await phone.evaluate(() => history.forward())
+      await expect
+        .poll(() => entries(phone), { message: 'Forward returns to reset entry', timeout: 5_000 })
+        .toEqual([lenBefore + 1, idxBefore + 1])
+      await waitSettled('after Forward to reset entry')
+      expect(
+        [await query(phone), await applied(), Math.abs((await scrollTop(phone)) - top) <= 2],
+        'Forward returns to empty query and exact _mindboxApplied at top'
+      ).toEqual(['', '', true])
 
       // Scrolled ABOVE the header: one tap on reset clears the box and scrolls DOWN to the header
-      await name(phone, resetLabel)
+      await nameNoScroll(resetLabel)
+      await waitSettled('after naming resetLabel above header')
+      expect(await applied(), 'exact _mindboxApplied before above-header reset tap').toBe(resetLabel)
       const aboveTarget = Math.max(0, Math.round(top / 2))
       await expect
         .poll(
           async () => {
             await phone.evaluate(y => document.body.scrollTo(0, y), aboveTarget)
-            await phone.waitForTimeout(150)
             return scrollTop(phone)
           },
           { message: 'phone page scrolled above the header' }
         )
         .toBeLessThan(top - 100)
+      await waitSettled('scrolled above header')
       const abovePos = await scrollTop(phone)
       expect(abovePos, 'phone page positioned above the header before reset tap').toBeLessThan(top - 2)
       const resetBoxAbove = (await reset.boundingBox())!
@@ -3194,31 +3276,37 @@ test('phone second-row reset button clears the query and scrolls to the top in o
           timeout: 5_000,
         })
         .toBe(true)
-      await phone.waitForTimeout(300)
+      await waitSettled('after above-header reset tap')
       expect(
         [
           await query(phone),
+          await applied(),
           Math.abs((await scrollTop(phone)) - top) <= 2,
           await phone.evaluate(() => document.activeElement?.id === 'textarea-mindbox'),
         ],
-        'settled above-header state: box empty, page at top, MindBox unfocused'
-      ).toEqual(['', true, false])
+        'settled above-header state: box & exact _mindboxApplied empty, page at top, MindBox unfocused'
+      ).toEqual(['', '', true, false])
 
-      // Focused MindBox with keyboard down: one tap still clears the query (unlike Escape) and scrolls to top
-      await name(phone, resetLabel)
+      // Focused MindBox with keyboard down: one tap still clears the query (unlike Escape), keeps focus, and scrolls to top
+      await nameNoScroll(resetLabel)
+      await waitSettled('after naming resetLabel for focused box')
+      expect(await applied(), 'exact _mindboxApplied before focused-box reset tap').toBe(resetLabel)
       await expect
         .poll(
           async () => {
             await phone.evaluate(y => document.body.scrollTo(0, y), top + 600)
-            await phone.waitForTimeout(150)
             return scrollTop(phone)
           },
           { message: 'phone page scrolled below the header before focused-box reset tap' }
         )
         .toBeGreaterThan(top + 300)
+      await waitSettled('scrolled below header before focused-box reset tap')
       await phone.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
       await expect(phone.locator('#textarea-mindbox'), 'MindBox focused with keyboard down').toBeFocused()
       await expect(reset, 'reset button stays visible with MindBox focused and keyboard down').toBeVisible()
+      expect(await scrollTop(phone), 'focused-box reading position stays below header immediately before reset tap').toBeGreaterThan(
+        top + 300
+      )
       const resetBoxFocused = (await reset.boundingBox())!
       await phone.touchscreen.tap(resetBoxFocused.x + resetBoxFocused.width / 2, resetBoxFocused.y + resetBoxFocused.height / 2)
       await expect
@@ -3230,15 +3318,16 @@ test('phone second-row reset button clears the query and scrolls to the top in o
           timeout: 5_000,
         })
         .toBe(true)
-      await phone.waitForTimeout(600)
+      await waitSettled('after focused-box reset tap')
       expect(
         [
           await query(phone),
-          await phone.evaluate(() => (window as any)._mindboxApplied ?? ''),
+          await applied(),
           Math.abs((await scrollTop(phone)) - top) <= 2,
+          await phone.evaluate(() => document.activeElement?.id === 'textarea-mindbox'),
         ],
-        'settled focused-box state: query and applied search empty, page at top'
-      ).toEqual(['', '', true])
+        'settled focused-box state: query and exact _mindboxApplied empty, page at top, MindBox focus kept'
+      ).toEqual(['', '', true, true])
       await blur(phone)
 
       // Open item editor with a save of older text B held and a newer draft C (keyboard dismissed so
@@ -3268,7 +3357,7 @@ test('phone second-row reset button clears the query and scrolls to the top in o
         await route.continue()
       })
       try {
-        await name(phone, resetLabel)
+        await nameNoScroll(resetLabel)
         await phone.keyboard.press('Enter')
         await expect(editTextarea, 'item editor opens and takes focus').toBeFocused()
         await phone.evaluate(id => {
@@ -3288,16 +3377,21 @@ test('phone second-row reset button clears the query and scrolls to the top in o
         await expect(editTextarea, 'editor holds newer draft C while save of B is still in flight').toHaveValue(editTextC)
         await blur(phone)
         await expect(reset, 'reset button visible with editor open and keyboard dismissed').toBeVisible()
+        await waitSettled('before open-editor reset tap')
+        expect(await applied(), 'exact _mindboxApplied before open-editor reset tap').toBe(resetLabel)
         await expect
           .poll(
             async () => {
               await phone.evaluate(y => document.body.scrollTo(0, y), top + 600)
-              await phone.waitForTimeout(150)
               return scrollTop(phone)
             },
             { message: 'phone page scrolled below the header with open item editor' }
           )
           .toBeGreaterThan(top + 300)
+        await waitSettled('scrolled below header with open item editor')
+        expect(await scrollTop(phone), 'open-editor reading position stays below header immediately before reset tap').toBeGreaterThan(
+          top + 300
+        )
         const resetBoxEdit = (await reset.boundingBox())!
         await phone.touchscreen.tap(resetBoxEdit.x + resetBoxEdit.width / 2, resetBoxEdit.y + resetBoxEdit.height / 2)
         await expect
@@ -3309,15 +3403,15 @@ test('phone second-row reset button clears the query and scrolls to the top in o
             timeout: 5_000,
           })
           .toBe(true)
-        await phone.waitForTimeout(300)
+        await waitSettled('after open-editor reset tap')
         expect(
           [
             await query(phone),
-            await phone.evaluate(() => (window as any)._mindboxApplied ?? ''),
+            await applied(),
             Math.abs((await scrollTop(phone)) - top) <= 2,
             await phone.evaluate(id => (window._item(id, true) as any).editing, editId),
           ],
-          'settled open-editor state: box empty, applied search empty, page at top, editor still open'
+          'settled open-editor state: box empty, exact _mindboxApplied empty, page at top, editor still open'
         ).toEqual(['', '', true, true])
         await expect(editTextarea, 'newer draft C stays intact in the open editor').toHaveValue(editTextC)
         await expect(phone.locator('.modal'), 'no discard prompt shown by reset tap').toBeHidden()
@@ -4010,7 +4104,7 @@ test.describe('wide touch single-row bar', () => {
       }
       await expect(phone.locator(ABOVE), 'keyboard row shown above keyboard').toBeVisible()
       const kbdLook = await rowLook(phone, ABOVE)
-      expect(kbdLook.names, 'keyboard row buttons unchanged').toEqual(ABOVE_NAMES)
+      expect(kbdLook.names, 'wide touch MindBox keyboard row shows Clear and Create pair').toEqual(ABOVE_MINDBOX_NAMES)
       expect(Math.round(kbdLook.bottom), 'keyboard row sits above simulated keyboard').toBe(viewH - LOOK.above)
       expect(Math.round(910 - kbdLook.right), 'keyboard row right edge unchanged').toBe(LOOK.edge)
 
@@ -5422,14 +5516,17 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
     expect(await phone.evaluate(label => window._item(label, true)!.text, editFixture)).toBe(editInitial)
     await keyboard(phone, 'down')
 
-    // ---- Phase 3: Layout across widths (320/334 seven keys spaced, 340 eight packed, 390/402 eight spaced) + glass bar look + glyph check + screenshots
-    const ABOVE_SEVEN = ['slash', 'underscore', 'hash', 'backtick', 'outdent', 'indent', 'done']
+    // ---- Phase 3: MindBox layout across widths (320 seven packed 272, 334 seven spaced 284,
+    //      375 eight spaced 322, 390 nine packed 348, 402 nine spaced 360) + 12 px bar-swallowed
+    //      action gap + visible Clear/Create icons, labels & tints + screenshots (Body layout)
+    const MB_SEVEN = ['slash', 'underscore', 'hash', 'outdent', 'indent', 'clear', 'done']
+    const MB_EIGHT = ['slash', 'underscore', 'hash', 'backtick', 'outdent', 'indent', 'clear', 'done']
     const WIDTHS = [
-      { width: 320, height: 844, names: ABOVE_SEVEN, spaced: true },
-      { width: 334, height: 951, names: ABOVE_SEVEN, spaced: true },
-      { width: 340, height: 844, names: ABOVE_NAMES, spaced: false },
-      { width: 390, height: 844, names: ABOVE_NAMES, spaced: true },
-      { width: 402, height: 874, names: ABOVE_NAMES, spaced: true },
+      { width: 320, height: 844, names: MB_SEVEN, spaced: false, barWidth: 272 },
+      { width: 334, height: 951, names: MB_SEVEN, spaced: true, barWidth: 284 },
+      { width: 375, height: 844, names: MB_EIGHT, spaced: true, barWidth: 322 },
+      { width: 390, height: 844, names: ABOVE_MINDBOX_NAMES, spaced: false, barWidth: 348 },
+      { width: 402, height: 874, names: ABOVE_MINDBOX_NAMES, spaced: true, barWidth: 360 },
     ]
     const parseRgba = (s: string) => {
       const m = s.match(/^rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\s*\)$/)
@@ -5443,7 +5540,7 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
       percent: '%',
     }
     await phone.evaluate(() => (window as any).MindBox.set('/_update '))
-    for (const { width, height, names, spaced } of WIDTHS) {
+    for (const { width, height, names, spaced, barWidth } of WIDTHS) {
       await keyboard(phone, 'down')
       await phone.setViewportSize({ width, height })
       await expect.poll(() => phone!.evaluate(() => window.visualViewport?.width)).toBe(width)
@@ -5452,6 +5549,10 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
       const [viewH] = await keyboard(phone, 'up')
       await expect(above).toBeVisible()
       await expect.poll(async () => (await rowLook(phone!, ABOVE)).names, { message: `visible keys at ${width}px` }).toEqual(names)
+      await expect(phone.locator(`${ABOVE} > button[data-key="clear"]`), `Clear button visible at ${width}px`).toBeVisible()
+      await expect(phone.locator(`${ABOVE} > button[data-key="clear"] > svg`), `Clear icon visible at ${width}px`).toBeVisible()
+      await expect(phone.locator(`${ABOVE} > button[data-key="done"]`), `Create button visible at ${width}px`).toBeVisible()
+      await expect(phone.locator(`${ABOVE} > button[data-key="done"] > svg`), `Create icon visible at ${width}px`).toBeVisible()
 
       const geom = await phone.evaluate(
         ([sel, vw, vh]) => {
@@ -5477,6 +5578,9 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
             const cornerHit = document.elementFromPoint(r.left + pl + 2, r.top + 2)
             return {
               name: b.dataset.key!,
+              ariaLabel: b.getAttribute('aria-label'),
+              title: b.title,
+              svgPath: b.querySelector('svg path')?.getAttribute('d') ?? null,
               left: Math.round(r.left),
               top: Math.round(r.top),
               right: Math.round(r.right),
@@ -5499,12 +5603,22 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
               touchAction: bs.touchAction,
             }
           })
-          // scan the horizontal midline of the bar every 2 px to verify zero dead gaps across the bar
+          // scan the horizontal midline every 2 px: typing/indent & Clear/Create must be contiguous,
+          // and ONLY the 12 px bar-swallowed margin between indent and clear hits the bar itself
+          const indentBox = btns.find(b => b.name === 'indent')!
+          const clearBox = btns.find(b => b.name === 'clear')!
           const midY = barRect.top + barRect.height / 2
-          const missedMidX: number[] = []
+          const unexpectedMissX: number[] = []
+          let gapHitsBar = 0
           for (let x = Math.ceil(barRect.left + 1); x <= Math.floor(barRect.right - 1); x += 2) {
             const h = document.elementFromPoint(x, midY)
-            if (!h || !visible.some(b => h === b || b.contains(h))) missedMidX.push(x)
+            const inActionGap = x >= indentBox.right && x < clearBox.left
+            if (inActionGap) {
+              if (h === bar) gapHitsBar++
+              else unexpectedMissX.push(x)
+            } else if (!h || !visible.some(b => h === b || b.contains(h))) {
+              unexpectedMissX.push(x)
+            }
           }
           const overlaps: [string, string][] = []
           for (let i = 0; i < btns.length; i++) {
@@ -5538,7 +5652,8 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
               touchAction: barStyle.touchAction,
               userSelect: barStyle.userSelect,
             },
-            missedMidX,
+            unexpectedMissX,
+            gapHitsBar,
             btns,
             overlaps,
           }
@@ -5557,8 +5672,10 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
       expect(geom.barLook.touchAction, `keyboard bar blocks scroll gestures at ${width}px`).toBe('none')
       expect(geom.barLook.userSelect, `keyboard bar blocks selection at ${width}px`).toBe('none')
       expect(geom.overlaps, `no overlaps at ${width}px`).toEqual([])
-      expect(geom.missedMidX, `bar covered edge to edge with zero midline gaps at ${width}px`).toEqual([])
+      expect(geom.unexpectedMissX, `typing/indent & pair contiguous, only 12 px action margin hits bar at ${width}px`).toEqual([])
+      expect(geom.gapHitsBar, `12 px action margin hits bar surface at ${width}px`).toBeGreaterThanOrEqual(4)
       expect(geom.barClass.split(/\s+/).includes('spaced'), `spaced class at ${width}px`).toBe(spaced)
+      expect(geom.barBox.width, `MindBox bar width at ${width}px`).toBe(barWidth)
       const expectedWidths = aboveWidths(names, spaced, LOOK)
       expect(geom.btns[0]!.left, `first button flush with bar left at ${width}px`).toBe(geom.barBox.left)
       expect(geom.btns[geom.btns.length - 1]!.right, `last button flush with bar right at ${width}px`).toBe(geom.barBox.right)
@@ -5573,7 +5690,8 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
           true,
         ])
         if (i > 0) {
-          expect(b.left - geom.btns[i - 1]!.right, `zero gap between ${geom.btns[i - 1]!.name} and ${b.name} at ${width}px`).toBe(0)
+          const expectedGap = b.name === 'clear' ? LOOK.group - LOOK.gap : 0
+          expect(b.left - geom.btns[i - 1]!.right, `edge gap between ${geom.btns[i - 1]!.name} and ${b.name} at ${width}px`).toBe(expectedGap)
         }
         if (i > 0 && i < geom.btns.length - 1) {
           expect(b.hitCornerSelf, `${b.name} former circular corner hits button at ${width}px`).toBe(true)
@@ -5582,7 +5700,9 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
         expect(b.left, `${b.name} left margin at ${width}px`).toBeGreaterThanOrEqual(LOOK.edge)
         expect(b.right, `${b.name} right margin at ${width}px`).toBeLessThanOrEqual(width - LOOK.edge)
         expect(Math.abs(b.bottom - (viewH - LOOK.above)) <= 1, `${b.name} sits above keyboard at ${width}px`).toBe(true)
-        expect(b.color, `${b.name} white sign colour at ${width}px`).toBe('rgb(255, 255, 255)')
+        const expectedColor =
+          b.name === 'clear' ? 'rgb(255, 187, 187)' : b.name === 'done' ? 'rgb(153, 255, 153)' : 'rgb(255, 255, 255)'
+        expect(b.color, `${b.name} sign colour at ${width}px`).toBe(expectedColor)
         expect(b.bg, `${b.name} transparent button background at ${width}px`).toBe('rgba(0, 0, 0, 0)')
         expect(b.shadow, `${b.name} no per-button shadow at ${width}px`).toBe('none')
         expect(b.touchAction, `${b.name} blocks scroll gestures at ${width}px`).toBe('none')
@@ -5592,20 +5712,30 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
           expect([b.hasSvg, b.charText], `${b.name} drawn as svg icon at ${width}px`).toEqual([true, null])
         }
       }
-      // Released controls keep their exact fixed glyph slots at every width, and content gap matches CSS
+      // MindBox controls keep their exact right-aligned glyph slots, labels, icons & separation at every width
       const byName = new Map(geom.btns.map(b => [b.name, b]))
       const expectedTop = Math.round(viewH - LOOK.above - LOOK.size)
-      const lastChar = names[names.length - 4]!
-      expect(byName.get('outdent')!.contentLeft, `outdent fixed glyph slot left at ${width}px`).toBe(width - LOOK.edge - 108)
-      expect(byName.get('indent')!.contentLeft, `indent fixed glyph slot left at ${width}px`).toBe(width - LOOK.edge - 70)
-      expect(byName.get('done')!.contentLeft, `done fixed glyph slot left at ${width}px`).toBe(width - LOOK.edge - 32)
+      const lastChar = names[names.length - 5]!
+      expect(byName.get('outdent')!.contentLeft, `outdent fixed glyph slot left at ${width}px`).toBe(width - LOOK.edge - 158)
+      expect(byName.get('indent')!.contentLeft, `indent fixed glyph slot left at ${width}px`).toBe(width - LOOK.edge - 120)
+      expect(byName.get('clear')!.contentLeft, `clear fixed glyph slot left at ${width}px`).toBe(width - LOOK.edge - 70)
+      expect(byName.get('done')!.contentLeft, `create fixed glyph slot left at ${width}px`).toBe(width - LOOK.edge - 32)
       expect(byName.get('outdent')!.contentLeft - byName.get(lastChar)!.contentRight, `group glyph gap at ${width}px`).toBe(spaced ? LOOK.group : LOOK.gap)
-      for (const k of ['outdent', 'indent', 'done']) {
+      expect(byName.get('clear')!.contentLeft - byName.get('indent')!.contentRight, `action glyph gap at ${width}px`).toBe(LOOK.group)
+      expect(byName.get('done')!.contentLeft - byName.get('clear')!.contentRight, `pair inner gap at ${width}px`).toBe(LOOK.gap)
+      expect(byName.get('clear')!.ariaLabel, `Clear label at ${width}px`).toBe('Clear the box')
+      expect(byName.get('clear')!.svgPath, `Clear cross icon at ${width}px`).toBe('M4.5 4.5l7 7M11.5 4.5l-7 7')
+      expect(byName.get('done')!.ariaLabel, `Create label at ${width}px`).toBe('Create from the box (Shift+Enter)')
+      expect(byName.get('done')!.svgPath, `Create plus icon at ${width}px`).toBe('M8 3.5v9M3.5 8h9')
+      for (const k of ['outdent', 'indent', 'clear', 'done']) {
         expect(Math.abs(byName.get(k)!.top - expectedTop) <= 1, `${k} fixed top at ${width}px`).toBe(true)
       }
 
       const clipH = Math.min(100, viewH)
       await shot(phone, `keyboard_row_${browserName}_${width}`, { x: 0, y: Math.max(0, viewH - clipH), width, height: clipH })
+      if (width === 390) {
+        await shot(phone, `s4_pair_body_${browserName}`, { x: 0, y: Math.max(0, viewH - clipH), width, height: clipH })
+      }
     }
 
     // ---- Phase 4: Trusted taps in former gaps & former circular corner send keys and keep focus (at 402x874)
@@ -5669,6 +5799,74 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
     await expect(box, 'MindBox keeps focus after direct bar press').toBeFocused()
     await expect(box, 'direct bar press inserts no text').toHaveValue('/%#')
 
+    // Trusted tap on the 12 px separator gap does nothing; fresh typing + trusted Clear empties box
+    // while keeping focus and native undo; trusted Clear on an empty box is a no-op (Body layout)
+    const pairPts = await phone.evaluate(sel => {
+      const bar = document.querySelector<HTMLElement>(sel)!
+      const indent = bar.querySelector<HTMLElement>('button[data-key="indent"]')!.getBoundingClientRect()
+      const clear = bar.querySelector<HTMLElement>('button[data-key="clear"]')!.getBoundingClientRect()
+      const midY = (clear.top + clear.bottom) / 2
+      const gapX = (indent.right + clear.left) / 2
+      return {
+        gap: { x: gapX, y: midY },
+        gapHitIsBar: document.elementFromPoint(gapX, midY) === bar,
+        clear: { x: clear.left + clear.width / 2, y: midY },
+      }
+    }, ABOVE)
+    expect(pairPts.gapHitIsBar, '12 px action gap midpoint hits keyboard bar surface').toBe(true)
+    await phone.touchscreen.tap(pairPts.gap.x, pairPts.gap.y)
+    await expect(box, 'trusted tap on 12 px action gap keeps focus').toBeFocused()
+    await expect(box, 'trusted tap on 12 px action gap changes nothing').toHaveValue('/%#')
+    await phone.keyboard.type(' draft')
+    await expect(box, 'fresh typing appended before Clear tap').toHaveValue('/%# draft')
+    await expect(phone.locator(`${ABOVE} > button[data-key="clear"]`), 'Clear button visible before trusted tap').toBeVisible()
+    await phone.evaluate(() => {
+      const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      const undos: string[] = []
+      const onIn = (e: Event) => {
+        if ((e as InputEvent).inputType === 'historyUndo') undos.push(ta.value)
+      }
+      ta.addEventListener('input', onIn)
+      ;(window as any).__kb_undo_probe = { undos, stop: () => ta.removeEventListener('input', onIn) }
+    })
+    await phone.touchscreen.tap(pairPts.clear.x, pairPts.clear.y)
+    await expect(box, 'trusted Clear tap empties MindBox after fresh typing').toHaveValue('')
+    await expect(box, 'MindBox keeps focus after trusted Clear tap').toBeFocused()
+    await phone.keyboard.press('ControlOrMeta+z')
+    const freshUndos = await phone.evaluate(() => {
+      const p = (window as any).__kb_undo_probe as { undos: string[]; stop: () => void }
+      p.stop()
+      delete (window as any).__kb_undo_probe
+      return p.undos
+    })
+    // Chromium restores '/%# draft' in one step; macOS WebKit NSUndoManager groups fresh typing
+    // with the immediately following forwardDelete so one Cmd+Z fires historyUndo -> '/%# draft'
+    // then immediately pops the typing step back to ''. Both record native forwardDelete undo.
+    expect(freshUndos[0], 'native forwardDelete undo step restored freshly typed text').toBe('/%# draft')
+    if (browserName !== 'webkit') {
+      await expect(box, 'native undo leaves freshly typed text in MindBox').toHaveValue('/%# draft')
+    }
+    await expect(box, 'MindBox keeps focus after undo of Clear').toBeFocused()
+    // Committed query in focused MindBox: trusted Clear tap + native Cmd+Z restores final value in BOTH engines
+    await phone.evaluate(() => {
+      const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      ta.blur()
+      ta.value = '/%# keep'
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await focusBoxWithKeyboard()
+    await phone.touchscreen.tap(pairPts.clear.x, pairPts.clear.y)
+    await expect(box, 'trusted Clear tap empties committed query').toHaveValue('')
+    await expect(box, 'MindBox keeps focus after clearing committed query').toBeFocused()
+    await phone.keyboard.press('ControlOrMeta+z')
+    await expect(box, 'native undo restores committed query after trusted Clear tap').toHaveValue('/%# keep')
+    await expect(box, 'MindBox keeps focus after committed undo').toBeFocused()
+    await phone.touchscreen.tap(pairPts.clear.x, pairPts.clear.y)
+    await expect(box, 'second trusted Clear tap empties MindBox again').toHaveValue('')
+    await phone.touchscreen.tap(pairPts.clear.x, pairPts.clear.y)
+    await expect(box, 'trusted Clear tap on empty MindBox is a no-op').toHaveValue('')
+    await expect(box, 'MindBox stays focused after empty Clear no-op').toBeFocused()
+
     // ---- Phase 5: Trusted Done tap over actionable content (item editor save & MindBox submit)
     //      saves/submits once, leaks no mouse/click underneath, and leaves focus as intended
     const doneEditSaved = `${editInitial} done_ok`
@@ -5680,6 +5878,59 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
     await expect(ed5).toBeFocused()
     await keyboard(phone, 'up')
     await expect(above).toBeVisible()
+    await expect(phone.locator(`${ABOVE} > button[data-key="clear"]`), 'Clear button hidden in item editor').toBeHidden()
+    await expect(phone.locator(`${ABOVE} > button[data-key="done"]`), 'Body layout: editor Done visible').toBeVisible()
+    await expect(phone.locator(`${ABOVE} > button[data-key="done"] > svg`), 'Body layout: editor Done tick visible').toBeVisible()
+    const itemDoneLook = await phone.evaluate(sel => {
+      const bar = document.querySelector<HTMLElement>(sel)!
+      const br = bar.getBoundingClientRect()
+      const vis = Array.from(bar.children).filter(el => !(el as HTMLElement).hidden).map(el => (el as HTMLElement).dataset.key)
+      const ind = bar.querySelector<HTMLElement>('button[data-key="indent"]')!.getBoundingClientRect()
+      const dn = bar.querySelector<HTMLElement>('button[data-key="done"]')!
+      const dr = dn.getBoundingClientRect()
+      const midY = (dr.top + dr.bottom) / 2
+      const gapX = (ind.right + dr.left) / 2
+      return {
+        vis,
+        ariaLabel: dn.getAttribute('aria-label'),
+        svgPath: dn.querySelector('svg path')?.getAttribute('d') ?? null,
+        color: getComputedStyle(dn).color,
+        gapPx: Math.round(dr.left - ind.right),
+        gapHitIsBar: document.elementFromPoint(gapX, midY) === bar,
+        gapPt: { x: gapX, y: midY },
+        barBox: { top: Math.round(br.top), width: Math.round(br.width) },
+      }
+    }, ABOVE)
+    expect(
+      {
+        vis: itemDoneLook.vis,
+        ariaLabel: itemDoneLook.ariaLabel,
+        svgPath: itemDoneLook.svgPath,
+        color: itemDoneLook.color,
+        gapPx: itemDoneLook.gapPx,
+        gapHitIsBar: itemDoneLook.gapHitIsBar,
+        barWidth: itemDoneLook.barBox.width,
+      },
+      'Body layout: item editor Done keeps 8 keys, tick icon, Done label, Create green, and 12 px bar-swallowed gap',
+    ).toEqual({
+      vis: ABOVE_NAMES,
+      ariaLabel: 'Done: save the item, or create from the box (Shift+Enter)',
+      svgPath: 'M3 8.5l3.5 3.5L13 4.5',
+      color: 'rgb(153, 255, 153)',
+      gapPx: 12,
+      gapHitIsBar: true,
+      barWidth: 322,
+    })
+    await shot(phone, `s6_editor_done_body_${browserName}`, {
+      x: 0,
+      y: Math.max(0, itemDoneLook.barBox.top - 120),
+      width: 402,
+      height: 170,
+    })
+    // Trusted tap in the 12 px gap before editor Done does nothing and keeps focus/editor open
+    await phone.touchscreen.tap(itemDoneLook.gapPt.x, itemDoneLook.gapPt.y)
+    await expect(ed5, 'Body layout: trusted tap in editor Done gap keeps focus').toBeFocused()
+    await expect(ed5, 'Body layout: trusted tap in editor Done gap changes nothing').toHaveValue(editInitial)
     await phone.evaluate(
       ([id, val]) => {
         const el = document.querySelector<HTMLTextAreaElement>(`#textarea-${id}`)!
@@ -5809,6 +6060,21 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
       const top = document.elementFromPoint(pt.x, pt.y)
       return { ...pt, coveredByDone: !!top && (top === btn || btn.contains(top)) }
     }, ABOVE)
+    await expect(phone.locator(`${ABOVE} > button[data-key="done"]`), 'MindBox Create button visible before trusted tap').toBeVisible()
+    await expect(phone.locator(`${ABOVE} > button[data-key="done"] > svg`), 'MindBox Create icon visible before trusted tap').toBeVisible()
+    const boxCreateLook = await phone.evaluate(sel => {
+      const dn = document.querySelector<HTMLElement>(`${sel} > button[data-key="done"]`)!
+      return {
+        ariaLabel: dn.getAttribute('aria-label'),
+        svgPath: dn.querySelector('svg path')?.getAttribute('d') ?? null,
+        color: getComputedStyle(dn).color,
+      }
+    }, ABOVE)
+    expect(boxCreateLook, 'MindBox Create shows plus icon, Create label and green tint').toEqual({
+      ariaLabel: 'Create from the box (Shift+Enter)',
+      svgPath: 'M8 3.5v9M3.5 8h9',
+      color: 'rgb(153, 255, 153)',
+    })
     expect(donePtBox.coveredByDone, 'Done button covers underlying target before submit tap').toBe(true)
     await phone.touchscreen.tap(donePtBox.x, donePtBox.y)
     await expect
@@ -5852,8 +6118,12 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
       click: 0,
       focus: 0,
     })
+    expect(itemDoneLook.color, 'Body layout: editor Done green equals MindBox Create green').toBe(boxCreateLook.color)
     expect(afterBoxDone.editingTexts, 'only the newly created item is editing (no item underneath opened)').toEqual([submitTag])
     expect(afterBoxDone.activeId, 'focus stayed on the newly created item editor, not underneath').toBe(`textarea-${afterBoxDone.createdId}`)
+
+    // Page-layout editor Done checks are folded into `toolbar_look.spec.ts` ('Page mode toolbar lift')
+    // right after Create hands focus to the new note's editor (avoiding a second login/install/reload).
     expect(pageErrors, 'zero page errors').toEqual([])
   } finally {
     let cleanupRefusals = 0

@@ -35,7 +35,8 @@ export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--dns-result-order=ipv4first
 # On macOS, raise the Firestore emulator JVM heap cap unless the caller set JAVA_TOOL_OPTIONS
 # (2026-12-11): on this Mac the JVM's default maximum heap was about 30 GiB, and two full gates
 # exhausted it (`java.lang.OutOfMemoryError: Java heap space`), surfacing in a lane's last row
-# `afterAll` clean-up; see docs/mind_page_testing.md.
+# `afterAll` clean-up; see docs/mind_page_testing.md. The cap was 64 GiB until 2026-12-23, when a
+# full gate of 1,863 rows exhausted that too, ten rows before its end; it is 128 GiB since.
 # Other systems stay on the JVM default because host RAM ignores container limits and was not measured.
 if [ -z "${JAVA_TOOL_OPTIONS+x}" ] && [ "$(uname -s 2>/dev/null || true)" = "Darwin" ]; then
   e2e_heap_gb=0
@@ -46,8 +47,8 @@ if [ -z "${JAVA_TOOL_OPTIONS+x}" ] && [ "$(uname -s 2>/dev/null || true)" = "Dar
       *) e2e_heap_gb=$(( e2e_mem_bytes / 2147483648 )) ;;
     esac
   fi
-  if [ "$e2e_heap_gb" -gt 64 ]; then
-    e2e_heap_gb=64
+  if [ "$e2e_heap_gb" -gt 128 ]; then
+    e2e_heap_gb=128
   fi
   if [ "$e2e_heap_gb" -ge 4 ]; then
     export JAVA_TOOL_OPTIONS="-Xmx${e2e_heap_gb}g"

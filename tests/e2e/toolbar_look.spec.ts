@@ -1265,6 +1265,208 @@ test('Page mode toolbar lift: placed bounds, real sparkle lifecycle, drag hide/r
       'trusted tap on Slash inserted one slash in MindBox at kept caret while toolbar is away',
     ).toHaveValue('keep/ me')
     await expect(mindbox(page), 'MindBox kept focus after trusted Slash tap').toBeFocused()
+
+    // Part B (Page layout): MindBox Create/Clear pair visible with 12 px bar-swallowed gap,
+    // distinct icons/tints, screenshot above simulated keyboard, trusted gap no-op, trusted Clear
+    // with kept focus + native undo + empty no-op, and trusted Create once with focus handoff
+    // reverting the keyboard bar to the 8-button item layout.
+    const kbClear = page.locator('[data-key-buttons="keyboard"] > button[data-key="clear"]')
+    const kbCreate = page.locator('[data-key-buttons="keyboard"] > button[data-key="done"]')
+    await expect(kbClear, 'Page mode: MindBox Clear button visible').toBeVisible()
+    await expect(kbClear.locator('svg'), 'Page mode: MindBox Clear icon visible').toBeVisible()
+    await expect(kbCreate, 'Page mode: MindBox Create button visible').toBeVisible()
+    await expect(kbCreate.locator('svg'), 'Page mode: MindBox Create icon visible').toBeVisible()
+    const pagePair = await page.evaluate(() => {
+      const bar = document.querySelector<HTMLElement>('[data-key-buttons="keyboard"]')!
+      const br = bar.getBoundingClientRect()
+      const indent = bar.querySelector<HTMLElement>('button[data-key="indent"]')!.getBoundingClientRect()
+      const clear = bar.querySelector<HTMLElement>('button[data-key="clear"]')!
+      const cr = clear.getBoundingClientRect()
+      const create = bar.querySelector<HTMLElement>('button[data-key="done"]')!
+      const dr = create.getBoundingClientRect()
+      const midY = (cr.top + cr.bottom) / 2
+      const gapX = (indent.right + cr.left) / 2
+      return {
+        barBox: { top: Math.round(br.top), bottom: Math.round(br.bottom), width: Math.round(br.width) },
+        gapPx: Math.round(cr.left - indent.right),
+        gapHitIsBar: document.elementFromPoint(gapX, midY) === bar,
+        gap: { x: gapX, y: midY },
+        clear: {
+          x: cr.left + cr.width / 2,
+          y: midY,
+          label: clear.getAttribute('aria-label'),
+          path: clear.querySelector('svg path')?.getAttribute('d') ?? null,
+          color: getComputedStyle(clear).color,
+        },
+        create: {
+          x: dr.left + dr.width / 2,
+          y: midY,
+          label: create.getAttribute('aria-label'),
+          path: create.querySelector('svg path')?.getAttribute('d') ?? null,
+          color: getComputedStyle(create).color,
+        },
+      }
+    })
+    expect(pagePair.barBox.width, 'Page mode: 9-key MindBox bar width at 669 px').toBe(360)
+    expect(pagePair.gapPx, 'Page mode: 12 px action margin between indent and clear').toBe(12)
+    expect(pagePair.gapHitIsBar, 'Page mode: action gap midpoint hits bar surface').toBe(true)
+    expect([pagePair.clear.label, pagePair.clear.path, pagePair.clear.color], 'Page mode: Clear look').toEqual([
+      'Clear the box',
+      'M4.5 4.5l7 7M11.5 4.5l-7 7',
+      'rgb(255, 187, 187)',
+    ])
+    expect([pagePair.create.label, pagePair.create.path, pagePair.create.color], 'Page mode: Create look').toEqual([
+      'Create from the box (Shift+Enter)',
+      'M8 3.5v9M3.5 8h9',
+      'rgb(153, 255, 153)',
+    ])
+    mkdirSync(SHOTS_DIR, { recursive: true })
+    await page.screenshot({
+      path: resolve(SHOTS_DIR, `s4_pair_page_${browserName}.png`),
+      clip: { x: 0, y: Math.max(0, pagePair.barBox.top - 52), width: 669, height: 100 },
+    })
+    // Trusted tap on the 12 px gap changes nothing and keeps focus
+    await page.touchscreen.tap(pagePair.gap.x, pagePair.gap.y)
+    await expect(mindbox(page), 'Page mode: gap tap keeps MindBox value').toHaveValue('keep/ me')
+    await expect(mindbox(page), 'Page mode: gap tap keeps MindBox focus').toBeFocused()
+    // Fresh typing + trusted Clear empties box, keeps focus, and supports native undo; empty Clear is a no-op
+    await page.keyboard.type(' ok')
+    await expect(mindbox(page)).toHaveValue('keep/ ok me')
+    await page.evaluate(() => {
+      const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      const undos: string[] = []
+      const onIn = (e: Event) => {
+        if ((e as InputEvent).inputType === 'historyUndo') undos.push(ta.value)
+      }
+      ta.addEventListener('input', onIn)
+      ;(window as any).__pl_undo_probe = { undos, stop: () => ta.removeEventListener('input', onIn) }
+    })
+    await page.touchscreen.tap(pagePair.clear.x, pagePair.clear.y)
+    await expect(mindbox(page), 'Page mode: trusted Clear empties MindBox after fresh typing').toHaveValue('')
+    await expect(mindbox(page), 'Page mode: MindBox keeps focus after Clear').toBeFocused()
+    await page.keyboard.press('ControlOrMeta+z')
+    const pageFreshUndos = await page.evaluate(() => {
+      const p = (window as any).__pl_undo_probe as { undos: string[]; stop: () => void }
+      p.stop()
+      delete (window as any).__pl_undo_probe
+      return p.undos
+    })
+    expect(pageFreshUndos[0], 'Page mode: native forwardDelete undo step restored freshly typed text').toBe('keep/ ok me')
+    if (browserName !== 'webkit') {
+      await expect(mindbox(page), 'Page mode: native undo leaves freshly typed text in MindBox').toHaveValue('keep/ ok me')
+    }
+    await expect(mindbox(page), 'Page mode: MindBox keeps focus after undo').toBeFocused()
+    // Committed query in focused MindBox: trusted Clear tap + Cmd+Z restores final value in BOTH engines
+    await page.evaluate(() => {
+      const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      ta.blur()
+      ta.value = 'keep page'
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
+      ta.focus({ preventScroll: true })
+    })
+    await expect(mindbox(page)).toBeFocused()
+    await expect(kbClear, 'Page mode: Clear visible again on committed query').toBeVisible()
+    await page.touchscreen.tap(pagePair.clear.x, pagePair.clear.y)
+    await expect(mindbox(page), 'Page mode: trusted Clear empties committed query').toHaveValue('')
+    await expect(mindbox(page), 'Page mode: MindBox keeps focus after committed Clear').toBeFocused()
+    await page.keyboard.press('ControlOrMeta+z')
+    await expect(mindbox(page), 'Page mode: native undo restores committed query after Clear').toHaveValue('keep page')
+    await expect(mindbox(page), 'Page mode: MindBox keeps focus after committed undo').toBeFocused()
+    await page.touchscreen.tap(pagePair.clear.x, pagePair.clear.y)
+    await expect(mindbox(page)).toHaveValue('')
+    await page.touchscreen.tap(pagePair.clear.x, pagePair.clear.y)
+    await expect(mindbox(page), 'Page mode: empty Clear is a no-op').toHaveValue('')
+    await expect(mindbox(page), 'Page mode: focus stays on empty Clear no-op').toBeFocused()
+    // Fresh typing + trusted Create creates once and hands focus into the new note's editor (reverting bar to 8-key item Done)
+    const pairTag = '#pl_pair_created'
+    await page.keyboard.type(pairTag)
+    await expect(mindbox(page)).toHaveValue(pairTag)
+    await page.touchscreen.tap(pagePair.create.x, pagePair.create.y)
+    await expect
+      .poll(() => page.evaluate(t => (window.__items as any[]).filter(i => i.text === t).length, pairTag), {
+        message: 'Page mode: trusted Create creates item exactly once',
+        timeout: 10_000,
+      })
+      .toBe(1)
+    const newPairId = await page.evaluate(t => (window.__items as any[]).find(i => i.text === t)?.id ?? null, pairTag)
+    expect(newPairId, 'Page mode: created item id exists').toBeTruthy()
+    const newEditor = page.locator(`#textarea-${newPairId}`)
+    await expect(newEditor, 'Page mode: focus moved to new note editor').toBeFocused()
+    await expect(kbClear, 'Page mode: Clear hides once focus moves into new note editor').toBeHidden()
+    // Folded Page-layout editor Done checks (review 21): Done visible, tick icon, Done label,
+    // computed color equal to MindBox Create green, 12 px bar-swallowed gap, trusted gap tap
+    // no-op, and trusted Done center tap saves the edited note.
+    await expect(page.locator('[data-key-buttons="keyboard"] > button[data-key="done"]'), 'Page mode: editor Done visible').toBeVisible()
+    await expect(page.locator('[data-key-buttons="keyboard"] > button[data-key="done"] > svg'), 'Page mode: editor Done tick visible').toBeVisible()
+    const pageDoneLook = await page.evaluate(() => {
+      const bar = document.querySelector<HTMLElement>('[data-key-buttons="keyboard"]')!
+      const br = bar.getBoundingClientRect()
+      const vis = Array.from(bar.children)
+        .filter(el => !(el as HTMLElement).hidden)
+        .map(el => (el as HTMLElement).dataset.key)
+      const ind = bar.querySelector<HTMLElement>('button[data-key="indent"]')!
+      const dn = bar.querySelector<HTMLElement>('button[data-key="done"]')!
+      const ir = ind.getBoundingClientRect()
+      const dr = dn.getBoundingClientRect()
+      const gapX = (ir.right + dr.left) / 2
+      const gapY = (dr.top + dr.bottom) / 2
+      const gapHit = document.elementFromPoint(gapX, gapY)
+      return {
+        vis,
+        ariaLabel: dn.getAttribute('aria-label'),
+        svgPath: dn.querySelector('svg path')?.getAttribute('d') ?? null,
+        color: getComputedStyle(dn).color,
+        gapPx: Math.round(dr.left - ir.right),
+        gapHitIsBar: gapHit === bar,
+        barWidth: Math.round(br.width),
+        gapPt: { x: gapX, y: gapY },
+        donePt: { x: dr.left + dr.width / 2, y: dr.top + dr.height / 2 },
+      }
+    })
+    expect(
+      {
+        vis: pageDoneLook.vis,
+        ariaLabel: pageDoneLook.ariaLabel,
+        svgPath: pageDoneLook.svgPath,
+        color: pageDoneLook.color,
+        gapPx: pageDoneLook.gapPx,
+        gapHitIsBar: pageDoneLook.gapHitIsBar,
+        barWidth: pageDoneLook.barWidth,
+      },
+      'Page mode: new note editor Done keeps 8 keys, tick icon, Done label, Create green, and 12 px bar-swallowed gap',
+    ).toEqual({
+      vis: ['slash', 'underscore', 'hash', 'backtick', 'percent', 'outdent', 'indent', 'done'],
+      ariaLabel: 'Done: save the item, or create from the box (Shift+Enter)',
+      svgPath: 'M3 8.5l3.5 3.5L13 4.5',
+      color: pagePair.create.color,
+      gapPx: 12,
+      gapHitIsBar: true,
+      barWidth: 322,
+    })
+    // Trusted tap in the 12 px gap before editor Done does nothing and keeps focus/editor open
+    await page.touchscreen.tap(pageDoneLook.gapPt.x, pageDoneLook.gapPt.y)
+    await expect(newEditor, 'Page mode: trusted tap in editor Done gap keeps focus').toBeFocused()
+    await expect(newEditor, 'Page mode: trusted tap in editor Done gap changes nothing').toHaveValue(pairTag)
+    // Edit note text and save via trusted tap at editor Done center
+    const savedPageText = `${pairTag} page_ok`
+    await page.evaluate(
+      ([id, val]) => {
+        const el = document.querySelector<HTMLTextAreaElement>(`#textarea-${id}`)!
+        el.focus()
+        el.setSelectionRange(el.value.length, el.value.length)
+        document.execCommand('insertText', false, val)
+      },
+      [newPairId!, ' page_ok'] as const,
+    )
+    await page.touchscreen.tap(pageDoneLook.donePt.x, pageDoneLook.donePt.y)
+    await expect
+      .poll(() => page.evaluate(id => Boolean((window.__items as any[]).find(i => i.id === id)?.editing), newPairId))
+      .toBe(false)
+    await expect
+      .poll(() => page.evaluate(id => (window.__items as any[]).find(i => i.id === id)?.text ?? '', newPairId))
+      .toBe(savedPageText)
+    await waitWritesSettled(page, pairTag)
+    await expect(page.locator('[data-key-buttons="keyboard"]'), 'Page mode: keyboard row hides after editor Done save').toBeHidden()
     await setSimulatedKeyboard(page, 'down', 0)
 
     expect(pageErrors, `${browserName}: no pageerrors`).toEqual([])
@@ -1286,3 +1488,1364 @@ test('Page mode toolbar lift: placed bounds, real sparkle lifecycle, drag hide/r
     if (snapUser.exists) await db.collection('users').doc(ADMIN.uid).set(snapUser.data()!)
   }
 })
+
+test('Page mode jump scroll: placed toolbar hides before first frame of real todo row and tag jumps and returns placed cleanly', async ({
+  browser,
+  browserName,
+}) => {
+  const db = firestore()
+  const [snapItems, snapInst, snapUser] = await Promise.all([
+    db.collection('items').where('user', '==', ADMIN.uid).get(),
+    db.collection('instances').where('user', '==', ADMIN.uid).get(),
+    db.collection('users').doc(ADMIN.uid).get(),
+  ])
+  const keepItems = new Set(snapItems.docs.map(d => d.id))
+  const keepInst = new Set(snapInst.docs.map(d => d.id))
+  const context = await browser.newContext({
+    viewport: { width: 669, height: 951 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+    userAgent: PHONE_UA,
+  })
+  const page = await context.newPage()
+  const pageErrors: string[] = []
+  let reloading = false
+  page.on('dialog', d => void (d.type() == 'beforeunload' ? d.accept() : d.dismiss()))
+  page.on('pageerror', err => void (!isWebKitReloadAbort(browserName, reloading, err) && pageErrors.push(err.message)))
+  try {
+    const lines = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => `${prefix} line ${i + 1}`).join('\n')
+    const { firstId: bodyTodoId, secondId: jumpTodoId } = await setupPhoneToolbar(
+      page,
+      ADMIN,
+      secretFor(ADMIN, 'page jump phrase'),
+      [
+        ['#pl_jump_other', '#todo other jump todo'],
+        ['#pl_jump_low', `#todo jump far down target\n${lines('low', 40)}`],
+        ['#pl_jump_tag', `tag jump far target\n${lines('tag', 40)}`],
+        ['#pl_pad_1', lines('pad1', 55)],
+        ['#pl_pad_2', lines('pad2', 55)],
+        ['#pl_pad_3', lines('pad3', 55)],
+        ['#pl_pinned', `#_pin\n${lines('pinned', 65)}`],
+        ['#pl_tag_host', '#_pin\n#pl_jump_tag'],
+      ],
+      v => (reloading = v),
+      ['status', 'vault'],
+    )
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+
+    // Old layout (Body mode, page layout off): a real todo row tap sends `mindpage-jump`
+    // and the key bar does not react (remains fixed, visible, with no lift/moving state).
+    expect(
+      await page.evaluate(() => [
+        (window as any)._scroller_mode ?? null,
+        document.documentElement.dataset.scroller ?? null,
+      ]),
+      `${browserName}: starts in Body mode (page layout off)`,
+    ).toEqual(['body', null])
+    await page.evaluate(() => {
+      ;(document.activeElement as HTMLElement | null)?.blur?.()
+      ;(window as any).MindBox.set('')
+    })
+    await expect.poll(() => page.evaluate(() => (window as any)._mindboxDebounced === false), { timeout: 5_000 }).toBe(true)
+    await page.evaluate(() => {
+      const hdr = document.querySelector<HTMLElement>('.header')
+      if (hdr) document.body.scrollTo(0, hdr.offsetTop)
+    })
+    await settled(page)
+    const bodyRowBox = await page.evaluate(id => {
+      const row = document.querySelector<HTMLElement>(`.todoer-widget .list > .list-item-container[data-id="${id}"] .list-item`)
+      if (!row) return null
+      row.scrollIntoView({ block: 'center' })
+      const r = row.getBoundingClientRect()
+      // Tap the row's plain text near its right side (off any leading label or #todo <mark>)
+      const x = r.right - 12
+      const y = r.top + r.height / 2
+      const hit = document.elementFromPoint(x, y)
+      return {
+        x,
+        y,
+        w: r.width,
+        h: r.height,
+        onRowText: Boolean(hit && (hit === row || row.contains(hit)) && !hit.closest('mark')),
+      }
+    }, bodyTodoId)
+    expect(
+      bodyRowBox && bodyRowBox.w > 0 && bodyRowBox.h > 0 && bodyRowBox.onRowText,
+      `${browserName}: Body todo row plain text visible for tap (${JSON.stringify(bodyRowBox)})`,
+    ).toBe(true)
+    await page.evaluate(() => {
+      const w = window as any
+      w.__bodyJumpRec = { count: 0, atEvent: null as any }
+      w.__bodyJumpFn = () => {
+        w.__bodyJumpRec.count++
+        const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
+        const bcs = bar ? getComputedStyle(bar) : null
+        w.__bodyJumpRec.atEvent = {
+          lift: document.documentElement.dataset.keyButtonsLift ?? null,
+          moving: document.documentElement.dataset.keyButtonsMoving ?? null,
+          barPos: bcs?.position ?? null,
+          barVisible: Boolean(bar && !bar.hidden && bcs?.display !== 'none' && bcs?.visibility !== 'hidden'),
+        }
+      }
+      window.addEventListener('mindpage-jump', w.__bodyJumpFn)
+    })
+    await page.touchscreen.tap(bodyRowBox!.x, bodyRowBox!.y)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            id => document.querySelector<HTMLElement>('.column:not(.hidden) .super-container.target')?.id === `super-container-${id}`,
+            bodyTodoId,
+          ),
+        { message: `${browserName}: Body todo row tap selects destination`, timeout: 10_000 },
+      )
+      .toBe(true)
+    const bodyJump = await page.evaluate(() => {
+      const w = window as any
+      window.removeEventListener('mindpage-jump', w.__bodyJumpFn)
+      const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
+      const bcs = bar ? getComputedStyle(bar) : null
+      return {
+        ...w.__bodyJumpRec,
+        after: {
+          lift: document.documentElement.dataset.keyButtonsLift ?? null,
+          moving: document.documentElement.dataset.keyButtonsMoving ?? null,
+          barPos: bcs?.position ?? null,
+          barVisible: Boolean(bar && !bar.hidden && bcs?.display !== 'none' && bcs?.visibility !== 'hidden'),
+        },
+      }
+    })
+    expect(bodyJump, `${browserName}: Body mode todo tap emits mindpage-jump and key bar does not react`).toEqual({
+      count: 1,
+      atEvent: { lift: null, moving: null, barPos: 'fixed', barVisible: true },
+      after: { lift: null, moving: null, barPos: 'fixed', barVisible: true },
+    })
+    // In Body mode (page layout off) the app's own scrollTo / _scroll_to emits ZERO mindpage-jump events
+    const bodyAppScroll = await page.evaluate(() => {
+      let count = 0
+      const onJump = () => {
+        count++
+      }
+      window.addEventListener('mindpage-jump', onJump)
+      const sc = (window as any)._scroller() as HTMLElement
+      const hdr = document.querySelector<HTMLElement>('.header')
+      const baseTop = hdr?.offsetTop ?? 0
+      const before = sc.scrollTop
+      const target = Math.abs(before - (baseTop + 260)) < 120 ? baseTop : baseTop + 260
+      ;(window as any)._scroll_to(target)
+      const after = sc.scrollTop
+      window.removeEventListener('mindpage-jump', onJump)
+      return { count, moved: Math.abs(after - before) >= 50 }
+    })
+    expect(bodyAppScroll, `${browserName}: Body mode app _scroll_to moves without emitting mindpage-jump`).toEqual({
+      count: 0,
+      moved: true,
+    })
+
+    const chooser = page.locator(`#${SCROLLER_CHOOSER_ID}`)
+    const refusal = page.locator('.background.visible .modal').filter({ hasText: '/_scroller:' })
+    await expect(async () => {
+      if ((await page.evaluate(() => document.activeElement?.id)) !== 'textarea-mindbox') {
+        await focusMindbox(page)
+      }
+      await mindbox(page).fill('/_scroller')
+      await page.keyboard.press('Shift+Enter')
+      await expect(chooser.or(refusal).first()).toBeVisible({ timeout: 15_000 })
+      if (await refusal.isVisible()) {
+        await page.keyboard.press('Escape')
+        await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+        throw new Error('refused')
+      }
+    }).toPass({ timeout: 30_000 })
+
+    reloading = true
+    try {
+      await chooser.locator('[data-scroller-choice="page"]').click()
+      await waitForApp(page)
+    } finally {
+      reloading = false
+    }
+    expect(await page.evaluate(() => document.documentElement.dataset.scroller), 'entered Page mode').toBe('page')
+
+    // Show the real #vault sparkle so first-frame hiding and placed return cover it too
+    await page.evaluate(() => {
+      const now = Date.now()
+      const host = 'e2e-host'
+      const st = window._item('#status', true) as any
+      st._global_store._status = {
+        v: 1,
+        hosts: { [host]: { v: 1, updated: now, boot: 1, publisher: 'bridge', runs: [], finished: [], tasks: [] } },
+      }
+      const vt = window._item('#vault', true) as any
+      vt._global_store._bridge = {
+        v: 1,
+        host,
+        boot: 1,
+        updated: now,
+        runs: {},
+        queued: {},
+        workers: {},
+        worktrees: {},
+        watcher: { host, agent: 'claude-fable-5-2-max', took: '2026-12-21T10:00:00.000Z', updated: now, pid: 1 },
+      }
+      ;(window as any)._vault_sparkle?.show?.()
+    })
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const el = document.querySelector<HTMLElement>('body > .vault-sparkle')
+            return Boolean(el && !el.hidden && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0)
+          }),
+        { message: 'real #vault sparkle visible at baseline', timeout: 10_000 },
+      )
+      .toBe(true)
+
+    await expect(page.locator('[data-key-buttons="bar"]'), 'key_buttons main bar mounted after Page reload').toBeVisible({
+      timeout: 20_000,
+    })
+    const baseBarBottom = await page.evaluate(() => {
+      const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
+      return bar ? bar.getBoundingClientRect().bottom : null
+    })
+    const baseSparkleBottom = await page.evaluate(() => {
+      const sp = document.querySelector<HTMLElement>('body > .vault-sparkle')
+      return sp ? sp.getBoundingClientRect().bottom : null
+    })
+    expect(baseBarBottom, 'baseline bar bottom').not.toBeNull()
+    expect(baseSparkleBottom, 'baseline sparkle bottom').not.toBeNull()
+
+    const setGap = (gap: number, top: number) =>
+      page.evaluate(
+        ([g, t]) => {
+          const v = window.visualViewport!
+          if (g <= 0) {
+            delete (v as any).height
+            delete (v as any).offsetTop
+          } else {
+            Object.defineProperty(v, 'height', { configurable: true, get: () => window.innerHeight - g })
+            Object.defineProperty(v, 'offsetTop', { configurable: true, get: () => g })
+          }
+          document.documentElement.scrollTop = t
+          v.dispatchEvent(new Event('resize'))
+          v.dispatchEvent(new Event('scroll'))
+        },
+        [gap, top] as const,
+      )
+
+    const armFirstFrameProbe = (startY: number) =>
+      page.evaluate(sy => {
+        const w = window as any
+        if (!w.__jumpOrigRaf) w.__jumpOrigRaf = window.requestAnimationFrame.bind(window)
+        w.__jumpObs?.disconnect?.()
+        const probe = { startY: sy, scrollEvents: 0, firstJump: null as any, active: true }
+        w.__jumpProbe = probe
+        if (w.__jumpOnScroll) window.removeEventListener('scroll', w.__jumpOnScroll, true)
+        w.__jumpOnScroll = () => {
+          if (probe.active && !probe.firstJump) probe.scrollEvents++
+        }
+        window.addEventListener('scroll', w.__jumpOnScroll, { capture: true, passive: true })
+        const sample = (phase: string) => {
+          if (!probe.active || probe.firstJump) return
+          const dy = window.scrollY - probe.startY
+          if (Math.abs(dy) < 100) return
+          const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
+          const sp = document.querySelector<HTMLElement>('body > .vault-sparkle')
+          const bcs = bar ? getComputedStyle(bar) : null
+          const scs = sp ? getComputedStyle(sp) : null
+          probe.firstJump = {
+            phase,
+            scrollY: Math.round(window.scrollY),
+            dy: Math.round(dy),
+            lift: document.documentElement.dataset.keyButtonsLift ?? null,
+            moving: document.documentElement.dataset.keyButtonsMoving ?? null,
+            barDisplay: bcs?.display ?? null,
+            barVisibility: bcs?.visibility ?? null,
+            barBottom: bar ? Math.round(bar.getBoundingClientRect().bottom) : null,
+            sparkleDisplay: scs?.display ?? null,
+            sparkleVisibility: scs?.visibility ?? null,
+            scrollEventsBefore: probe.scrollEvents,
+          }
+          w.__jumpObs?.disconnect?.()
+        }
+        // Microtask right after Svelte's tick() DOM update (before Step 7 scroll event fires):
+        // captures jumps applied synchronously in tick().then(scrollToTarget).
+        const itemsRoot = document.querySelector('.items') ?? document.body
+        const obs = new MutationObserver(() => {
+          queueMicrotask(() => sample('post-tick'))
+        })
+        obs.observe(itemsRoot, { childList: true, subtree: true, attributes: true })
+        w.__jumpObs = obs
+        window.requestAnimationFrame = (cb: FrameRequestCallback) =>
+          w.__jumpOrigRaf((ts: number) => {
+            cb(ts)
+            // Microtask right after rAF callbacks (Step 10) and before paint (Step 11):
+            // captures jumps applied inside update_dom().then(scrollToTarget) or onPopState
+            // before the next frame's scroll event fires.
+            Promise.resolve().then(() => sample('post-raf'))
+          })
+      }, startY)
+
+    const clearToHeaderPlaced = async () => {
+      await page.evaluate(() => {
+        ;(document.activeElement as HTMLElement | null)?.blur?.()
+        ;(window as any).MindBox.set('')
+      })
+      await expect.poll(() => page.evaluate(() => (window as any)._mindboxDebounced === false), { timeout: 5_000 }).toBe(true)
+      await page.evaluate(() => (window as any)._update_dom?.())
+      await settled(page)
+      const hdrTop = await page.evaluate(() => document.querySelector<HTMLElement>('.header')?.offsetTop ?? 0)
+      await setGap(68, hdrTop)
+      await expect
+        .poll(() => page.evaluate(() => document.documentElement.dataset.keyButtonsLift), {
+          message: 'toolbar placed at header before jump',
+          timeout: 5_000,
+        })
+        .toBe('placed')
+      return hdrTop
+    }
+
+    const assertPlacedReturned = async (label: string, expectedTargetId?: string) => {
+      await expect
+        .poll(
+          () =>
+            page.evaluate(tid => {
+              const lift = document.documentElement.dataset.keyButtonsLift ?? null
+              if (!tid) return { lift, targetOk: true }
+              const target = document.querySelector<HTMLElement>('.column:not(.hidden) .super-container.target')
+              if (!target || target.id !== `super-container-${tid}`) return { lift, targetOk: false }
+              const r = target.getBoundingClientRect()
+              return { lift, targetOk: r.top >= -2 && r.top <= window.innerHeight - 150 }
+            }, expectedTargetId ?? null),
+          {
+            message: `${label}: toolbar returns to placed with intended target in view`,
+            timeout: 5_000,
+          },
+        )
+        .toEqual({ lift: 'placed', targetOk: true })
+      const settledInfo = await page.evaluate(() => {
+        const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
+        const sp = document.querySelector<HTMLElement>('body > .vault-sparkle')
+        const br = bar?.getBoundingClientRect()
+        const sr = sp?.getBoundingClientRect()
+        const bHit = br ? document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2) : null
+        const sHit = sr ? document.elementFromPoint(sr.left + sr.width / 2, sr.top + sr.height / 2) : null
+        return {
+          barPos: bar ? getComputedStyle(bar).position : null,
+          barBottom: br?.bottom ?? null,
+          barHit: Boolean(bar && bHit && (bHit === bar || bar.contains(bHit))),
+          spPos: sp ? getComputedStyle(sp).position : null,
+          spBottom: sr?.bottom ?? null,
+          spHit: Boolean(sp && sHit && (sHit === sp || sp.contains(sHit))),
+        }
+      })
+      expect(settledInfo.barPos, `${label}: bar position:absolute`).toBe('absolute')
+      expect(
+        settledInfo.barBottom !== null && Math.abs(settledInfo.barBottom - baseBarBottom!) <= 2,
+        `${label}: bar bottom ${settledInfo.barBottom} matches baseline ${baseBarBottom}`,
+      ).toBe(true)
+      expect(settledInfo.barHit, `${label}: placed bar hit by elementFromPoint`).toBe(true)
+      expect(settledInfo.spPos, `${label}: sparkle position:absolute`).toBe('absolute')
+      expect(
+        settledInfo.spBottom !== null && Math.abs(settledInfo.spBottom - baseSparkleBottom!) <= 2,
+        `${label}: sparkle bottom ${settledInfo.spBottom} matches baseline ${baseSparkleBottom}`,
+      ).toBe(true)
+      expect(settledInfo.spHit, `${label}: placed sparkle hit by elementFromPoint`).toBe(true)
+    }
+
+    // 1. Real todo row tap jump (#pl_jump_low is below hideIndex and below #pl_pinned)
+    const hdr1 = await clearToHeaderPlaced()
+    const todoRowBox = await page.evaluate(id => {
+      const row = document.querySelector<HTMLElement>(`.todoer-widget .list > .list-item-container[data-id="${id}"] .list-item`)
+      if (!row) return null
+      const r = row.getBoundingClientRect()
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }
+    }, jumpTodoId)
+    expect(todoRowBox && todoRowBox.w > 0 && todoRowBox.h > 0, 'todo row visible for real tap').toBe(true)
+    expect(
+      await page.evaluate(
+        id => Boolean(document.querySelector(`.column:not(.hidden) #super-container-${id}`)),
+        jumpTodoId,
+      ),
+      '#pl_jump_low starts hidden below fold',
+    ).toBe(false)
+
+    await armFirstFrameProbe(hdr1)
+    // Capture toolbar & sparkle visibility at the exact entry of `item.select()` (before blur,
+    // query change, reordering, or scroll) to verify Part F's pre-selection `mindpage-jump`.
+    await page.evaluate(tid => {
+      const w = window as any
+      const sampleItem = window._item('#pl_jump_low', true)
+      const proto = sampleItem ? Object.getPrototypeOf(sampleItem) : null
+      w.__selJumpCount = 0
+      w.__selSnap = null
+      w.__selJumpFn = () => {
+        w.__selJumpCount++
+      }
+      window.addEventListener('mindpage-jump', w.__selJumpFn)
+      if (proto && typeof proto.select === 'function') {
+        const orig = proto.select
+        w.__selRestore = () => {
+          proto.select = orig
+          window.removeEventListener('mindpage-jump', w.__selJumpFn)
+        }
+        proto.select = function (...args: any[]) {
+          if (this.id === tid && !w.__selSnap) {
+            const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
+            const sp = document.querySelector<HTMLElement>('body > .vault-sparkle')
+            const bcs = bar ? getComputedStyle(bar) : null
+            const scs = sp ? getComputedStyle(sp) : null
+            w.__selSnap = {
+              jumpEventsBeforeSelect: w.__selJumpCount,
+              lift: document.documentElement.dataset.keyButtonsLift ?? null,
+              barHidden: Boolean(bar && (bar.hidden || bcs?.display === 'none' || bcs?.visibility === 'hidden')),
+              sparkleHidden: Boolean(sp && (sp.hidden || scs?.display === 'none' || scs?.visibility === 'hidden')),
+            }
+          }
+          return orig.apply(this, args)
+        }
+      }
+    }, jumpTodoId)
+    await page.touchscreen.tap(todoRowBox!.x, todoRowBox!.y)
+    let todoFirstFrame: any = null
+    await expect
+      .poll(
+        async () => {
+          todoFirstFrame = await page.evaluate(() => (window as any).__jumpProbe?.firstJump ?? null)
+          return Boolean(todoFirstFrame)
+        },
+        { message: `${browserName}: captured first jumped frame after real todo row tap`, timeout: 10_000 },
+      )
+      .toBe(true)
+    const selectSnap = await page.evaluate(() => {
+      const w = window as any
+      w.__selRestore?.()
+      return w.__selSnap
+    })
+    expect(
+      selectSnap,
+      `${browserName}: placed toolbar & sparkle already hidden at item.select() entry on todo row tap`,
+    ).toEqual({
+      jumpEventsBeforeSelect: 1,
+      lift: 'away',
+      barHidden: true,
+      sparkleHidden: true,
+    })
+    const assertFirstFrameHidden = (label: string, frame: any) => {
+      const barHidden = frame.barDisplay === 'none' || frame.barVisibility === 'hidden'
+      const sparkleHidden = frame.sparkleDisplay === 'none' || frame.sparkleVisibility === 'hidden'
+      expect(Math.abs(frame.dy), `${label}: jumped >= 200 px`).toBeGreaterThanOrEqual(200)
+      expect(
+        [barHidden, sparkleHidden, frame.scrollEventsBefore, frame.lift],
+        `${browserName}: placed toolbar & sparkle hidden BEFORE scroll event / first frame paint on ${label} (${JSON.stringify(frame)})`,
+      ).toEqual([true, true, 0, 'away'])
+    }
+
+    assertFirstFrameHidden('real todo row jump', todoFirstFrame)
+    await assertPlacedReturned('after todo row jump', jumpTodoId)
+
+    // Verify controls on the returned bar are immediately usable via a real touch tap (`nav:top`)
+    const topAfterTodo = await page.evaluate(() => {
+      const b = document.querySelector<HTMLElement>('[data-key-buttons="bar"] > button[data-key="top"]')
+      if (!b || b.hidden) return null
+      const r = b.getBoundingClientRect()
+      return r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null
+    })
+    expect(topAfterTodo, `${browserName}: returned nav:top visible after todo row jump`).not.toBeNull()
+    await page.touchscreen.tap(topAfterTodo!.x, topAfterTodo!.y)
+    await expect
+      .poll(() => page.evaluate(ht => Math.abs(window.scrollY - ht), hdr1), {
+        message: `${browserName}: real tap on returned nav:top scrolls back to header`,
+        timeout: 5_000,
+      })
+      .toBeLessThanOrEqual(4)
+
+    // 2. Real tag <mark> tap jump (#pl_tag_host -> #pl_jump_tag, below hideIndex and below #pl_pinned)
+    const hdr2 = await clearToHeaderPlaced()
+    const tagMarkBox = await page.evaluate(() => {
+      const host = window._item('#pl_tag_host', true)
+      const mark = host?.elem?.querySelector<HTMLElement>('mark[title="#pl_jump_tag"]')
+      if (!mark) return null
+      const r = mark.getBoundingClientRect()
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }
+    })
+    expect(tagMarkBox && tagMarkBox.w > 0 && tagMarkBox.h > 0, 'tag mark visible for real tap').toBe(true)
+    const tagTargetId = await page.evaluate(() => window._item('#pl_jump_tag', true)?.id ?? '')
+    expect(Boolean(tagTargetId), '#pl_jump_tag id resolved').toBe(true)
+    expect(
+      await page.evaluate(
+        id => Boolean(document.querySelector(`.column:not(.hidden) #super-container-${id}`)),
+        tagTargetId,
+      ),
+      '#pl_jump_tag starts hidden below fold',
+    ).toBe(false)
+
+    await armFirstFrameProbe(hdr2)
+    await page.touchscreen.tap(tagMarkBox!.x, tagMarkBox!.y)
+    let tagFirstFrame: any = null
+    await expect
+      .poll(
+        async () => {
+          tagFirstFrame = await page.evaluate(() => (window as any).__jumpProbe?.firstJump ?? null)
+          return Boolean(tagFirstFrame)
+        },
+        { message: `${browserName}: captured first jumped frame after real tag tap`, timeout: 10_000 },
+      )
+      .toBe(true)
+    assertFirstFrameHidden('real tag jump', tagFirstFrame)
+    await assertPlacedReturned('after tag jump', tagTargetId)
+
+    // 3. Real Back (onPopState rAF) jump: tap placed nav:top -> settle placed at header -> tap placed nav:back
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() =>
+            typeof history.state?.scrollPosition === 'number'
+              ? Math.abs(history.state.scrollPosition - window.scrollY)
+              : 9999,
+          ),
+        { message: 'history scrollPosition settled before Top/Back jump', timeout: 5_000 },
+      )
+      .toBeLessThanOrEqual(4)
+    const tapBarBtn = async (key: string) => {
+      const pt = await page.evaluate(k => {
+        const b = document.querySelector<HTMLElement>(`[data-key-buttons="bar"] > button[data-key="${k}"]`)
+        if (!b || b.hidden) return null
+        const r = b.getBoundingClientRect()
+        return r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null
+      }, key)
+      expect(pt, `visible placed nav:${key}`).not.toBeNull()
+      await page.touchscreen.tap(pt!.x, pt!.y)
+    }
+    await tapBarBtn('top')
+    await expect
+      .poll(() => page.evaluate(ht => Math.abs(window.scrollY - ht), hdr2), {
+        message: 'nav:top returned to header',
+        timeout: 5_000,
+      })
+      .toBeLessThanOrEqual(4)
+    await assertPlacedReturned('at header before Back jump')
+    await armFirstFrameProbe(hdr2)
+    await tapBarBtn('back')
+    let backFirstFrame: any = null
+    await expect
+      .poll(
+        async () => {
+          backFirstFrame = await page.evaluate(() => (window as any).__jumpProbe?.firstJump ?? null)
+          return Boolean(backFirstFrame)
+        },
+        { message: `${browserName}: captured first jumped frame after real Back (onPopState rAF) tap`, timeout: 10_000 },
+      )
+      .toBe(true)
+    assertFirstFrameHidden('real Back (onPopState rAF) jump', backFirstFrame)
+    await assertPlacedReturned('after Back jump', tagTargetId)
+
+    // 4. Reviewer's Down counterexample from aligned prone-fixed at p=0 WITHOUT synthetic resize:
+    //    manually scroll from placed to header at p=0 (retaining prone & fixedEligible, no Up to undo),
+    //    verify no scroller.scrollTo wrapper exists, press Down (nav:back -> scrollToTargetWithHistory),
+    //    and assert the app's mindpage-jump hid bar & sparkle BEFORE native scrollTo entry, reached
+    //    #pl_jump_tag, and recovered aligned fixed cleanly.
+    expect(
+      await page.evaluate(() => document.documentElement.scrollTo === HTMLElement.prototype.scrollTo),
+      `${browserName}: key_buttons does not wrap scroller.scrollTo`,
+    ).toBe(true)
+    expect(
+      await page.evaluate(() => Boolean(history.state?.scrolledToTop)),
+      `${browserName}: no Up entry to undo before Down counterexample`,
+    ).toBe(false)
+
+    // Clear visualViewport gap and manually scroll to header WITHOUT dispatching `resize` so `prone` stays true
+    await page.evaluate(ht => {
+      const v = window.visualViewport!
+      delete (v as any).height
+      delete (v as any).offsetTop
+      document.documentElement.scrollTop = ht
+      window.dispatchEvent(new Event('scroll'))
+    }, hdr2)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(tid => {
+            const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
+            const target = document.querySelector<HTMLElement>(`.column:not(.hidden) #super-container-${tid}`)
+            const tr = target?.getBoundingClientRect()
+            return {
+              lift: document.documentElement.dataset.keyButtonsLift ?? null,
+              barPos: bar ? getComputedStyle(bar).position : null,
+              targetOffscreen: Boolean(tr && tr.top > window.innerHeight),
+            }
+          }, tagTargetId),
+        { message: `${browserName}: settled aligned fixed at p=0 with #pl_jump_tag offscreen below`, timeout: 5_000 },
+      )
+      .toEqual({ lift: null, barPos: 'fixed', targetOffscreen: true })
+
+    // Instrument native scroller.scrollTo entry + jump/history events (test-side only, restored in finally)
+    await page.evaluate(() => {
+      const w = window as any
+      const root = document.documentElement
+      const orig = root.scrollTo
+      const rec = { jumpEvents: 0, popstateEvents: 0, hashchangeEvents: 0, entry: null as any }
+      const onJump = () => {
+        rec.jumpEvents++
+      }
+      const onPop = () => {
+        rec.popstateEvents++
+      }
+      const onHash = () => {
+        rec.hashchangeEvents++
+      }
+      window.addEventListener('mindpage-jump', onJump)
+      window.addEventListener('popstate', onPop)
+      window.addEventListener('hashchange', onHash)
+      root.scrollTo = function (...args: any[]) {
+        if (!rec.entry) {
+          const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
+          const sp = document.querySelector<HTMLElement>('body > .vault-sparkle')
+          const bcs = bar ? getComputedStyle(bar) : null
+          const scs = sp ? getComputedStyle(sp) : null
+          const toY = typeof args[0] === 'object' && args[0] !== null ? args[0].top : args[1]
+          rec.entry = {
+            fromY: Math.round(root.scrollTop),
+            toY: Math.round(Number(toY)),
+            jumpEventsBefore: rec.jumpEvents,
+            popstateBefore: rec.popstateEvents,
+            hashchangeBefore: rec.hashchangeEvents,
+            lift: root.dataset.keyButtonsLift ?? null,
+            barHidden: !bar || bar.hidden || bcs?.display === 'none' || bcs?.visibility === 'hidden',
+            sparkleHidden: !sp || sp.hidden || scs?.display === 'none' || scs?.visibility === 'hidden',
+          }
+        }
+        return (orig as any).apply(this, args)
+      }
+      w.__downProbe = rec
+      w.__downCleanup = () => {
+        if (root.scrollTo !== orig) delete (root as any).scrollTo
+        window.removeEventListener('mindpage-jump', onJump)
+        window.removeEventListener('popstate', onPop)
+        window.removeEventListener('hashchange', onHash)
+      }
+    })
+    try {
+      await tapBarBtn('back')
+      let downEntry: any = null
+      await expect
+        .poll(
+          async () => {
+            downEntry = await page.evaluate(() => (window as any).__downProbe?.entry ?? null)
+            return Boolean(downEntry)
+          },
+          { message: `${browserName}: captured native scrollTo entry on Down from aligned prone-fixed`, timeout: 10_000 },
+        )
+        .toBe(true)
+      expect(Math.abs(downEntry.toY - downEntry.fromY), `${browserName}: Down jump distance >= 200 px`).toBeGreaterThanOrEqual(200)
+      expect(
+        [
+          downEntry.jumpEventsBefore,
+          downEntry.popstateBefore,
+          downEntry.hashchangeBefore,
+          downEntry.lift,
+          downEntry.barHidden,
+          downEntry.sparkleHidden,
+        ],
+        `${browserName}: app emitted mindpage-jump and hid prone-fixed bar & sparkle BEFORE native scrollTo entry (${JSON.stringify(downEntry)})`,
+      ).toEqual([1, 0, 0, 'away', true, true])
+    } finally {
+      await page.evaluate(() => (window as any).__downCleanup?.())
+    }
+
+    // Verify Down destination reached and aligned fixed bar & sparkle recover cleanly
+    await expect
+      .poll(
+        () =>
+          page.evaluate(tid => {
+            const lift = document.documentElement.dataset.keyButtonsLift ?? null
+            const target = document.querySelector<HTMLElement>(`.column:not(.hidden) #super-container-${tid}`)
+            const tr = target?.getBoundingClientRect()
+            return {
+              lift,
+              targetOk: Boolean(tr && tr.top >= -2 && tr.top <= window.innerHeight - 150),
+            }
+          }, tagTargetId),
+        { message: `${browserName}: Down reached #pl_jump_tag and toolbar recovered to aligned fixed`, timeout: 5_000 },
+      )
+      .toEqual({ lift: null, targetOk: true })
+    const fixedRecovered = await page.evaluate(() => {
+      const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
+      const sp = document.querySelector<HTMLElement>('body > .vault-sparkle')
+      const br = bar?.getBoundingClientRect()
+      const sr = sp?.getBoundingClientRect()
+      const bHit = br ? document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2) : null
+      const sHit = sr ? document.elementFromPoint(sr.left + sr.width / 2, sr.top + sr.height / 2) : null
+      return {
+        barPos: bar ? getComputedStyle(bar).position : null,
+        barBottom: br?.bottom ?? null,
+        barHit: Boolean(bar && bHit && (bHit === bar || bar.contains(bHit))),
+        spPos: sp ? getComputedStyle(sp).position : null,
+        spBottom: sr?.bottom ?? null,
+        spHit: Boolean(sp && sHit && (sHit === sp || sp.contains(sHit))),
+      }
+    })
+    expect(fixedRecovered.barPos, `${browserName}: recovered bar position:fixed`).toBe('fixed')
+    expect(
+      fixedRecovered.barBottom !== null && Math.abs(fixedRecovered.barBottom - baseBarBottom!) <= 2,
+      `${browserName}: recovered bar bottom ${fixedRecovered.barBottom} matches baseline ${baseBarBottom}`,
+    ).toBe(true)
+    expect(fixedRecovered.barHit, `${browserName}: recovered fixed bar hit by elementFromPoint`).toBe(true)
+    expect(fixedRecovered.spPos, `${browserName}: recovered sparkle position:fixed`).toBe('fixed')
+    expect(
+      fixedRecovered.spBottom !== null && Math.abs(fixedRecovered.spBottom - baseSparkleBottom!) <= 2,
+      `${browserName}: recovered sparkle bottom ${fixedRecovered.spBottom} matches baseline ${baseSparkleBottom}`,
+    ).toBe(true)
+    expect(fixedRecovered.spHit, `${browserName}: recovered fixed sparkle hit by elementFromPoint`).toBe(true)
+
+    // 5a. Compensation sends NO mindpage-jump on iOS (header padding hold + zoom synchronization)
+    // Clear query first so layout passes during height/zoom compensation do not auto-scroll to #pl_jump_tag
+    await page.evaluate(() => {
+      ;(document.activeElement as HTMLElement | null)?.blur?.()
+      ;(window as any).MindBox.set('')
+    })
+    await expect.poll(() => page.evaluate(() => (window as any)._mindboxDebounced === false), { timeout: 5_000 }).toBe(true)
+    await page.evaluate(() => (window as any)._update_dom?.())
+    await settled(page)
+    await page.evaluate(ht => {
+      ;(document.activeElement as HTMLElement | null)?.blur?.()
+      ;(window as any)._scroll_to(ht)
+    }, hdr2)
+    await expect
+      .poll(() => page.evaluate(ht => Math.abs(window.scrollY - ht), hdr2), {
+        message: `${browserName}: returned to header before iOS compensation check`,
+        timeout: 5_000,
+      })
+      .toBeLessThanOrEqual(4)
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.dataset.keyButtonsLift ?? null), {
+        message: `${browserName}: fixed bar settled at header before iOS compensation check`,
+        timeout: 5_000,
+      })
+      .toBeNull()
+
+    await page.evaluate(() => {
+      const w = window as any
+      const root = document.documentElement
+      const orig = root.scrollTo
+      const rec = { jumpEvents: 0, scrollCalls: 0 }
+      const onJump = () => {
+        rec.jumpEvents++
+      }
+      window.addEventListener('mindpage-jump', onJump)
+      root.scrollTo = function (...args: any[]) {
+        rec.scrollCalls++
+        return (orig as any).apply(this, args)
+      }
+      w.__compProbe = rec
+      w.__compCleanup = () => {
+        if (root.scrollTo !== orig) delete (root as any).scrollTo
+        window.removeEventListener('mindpage-jump', onJump)
+      }
+    })
+    try {
+      // Direct iOS header compensation (holdHeaderOnPaddingChange) on 85vh height growth
+      // (WebKit lacks CSS scroll anchoring so holdHeaderOnPaddingChange calls native scrollTo directly;
+      //  Chromium CSS scroll anchoring keeps header aligned natively; neither may emit mindpage-jump)
+      await page.setViewportSize({ width: 402, height: 1044 })
+      await expect
+        .poll(
+          () =>
+            page.evaluate(() => {
+              const pad = document.querySelector<HTMLElement>('.column:first-child .column-padding')
+              return pad ? Math.abs(pad.offsetHeight - 0.85 * 1044) : 9999
+            }),
+          { message: `${browserName}: iOS 85vh padding grew to ~887 px`, timeout: 10_000 },
+        )
+        .toBeLessThanOrEqual(4)
+      if (browserName === 'webkit') {
+        await expect
+          .poll(() => page.evaluate(() => (window as any).__compProbe?.scrollCalls ?? 0), {
+            message: `${browserName}: iOS holdHeaderOnPaddingChange called native scrollTo`,
+            timeout: 5_000,
+          })
+          .toBeGreaterThanOrEqual(1)
+      }
+      expect(
+        await page.evaluate(() => (window as any).__compProbe?.jumpEvents ?? -1),
+        `${browserName}: iOS header compensation sent zero mindpage-jump events`,
+      ).toBe(0)
+
+      // Zoom synchronization while resting at header sends zero mindpage-jump events
+      const callsBeforeZoom = await page.evaluate(() => (window as any).__compProbe?.scrollCalls ?? 0)
+      await page.evaluate(() => {
+        localStorage.setItem('mindpage_zoom', '90%')
+        window.onstorage?.(new Event('storage') as StorageEvent)
+      })
+      await expect
+        .poll(
+          () =>
+            page.evaluate(prev => ({
+              zoom: document.querySelector<HTMLElement>('.items')?.style.zoom ?? '',
+              calls: (window as any).__compProbe?.scrollCalls ?? 0,
+              prev,
+            }), callsBeforeZoom),
+          { message: `${browserName}: zoom sync adjusted scrollTo while resting at header`, timeout: 10_000 },
+        )
+        .toEqual(expect.objectContaining({ zoom: '90%' }))
+      await expect
+        .poll(() => page.evaluate(() => (window as any).__compProbe?.scrollCalls ?? 0), {
+          message: `${browserName}: zoom sync called scrollTo`,
+          timeout: 5_000,
+        })
+        .toBeGreaterThan(callsBeforeZoom)
+      expect(
+        await page.evaluate(() => (window as any).__compProbe?.jumpEvents ?? -1),
+        `${browserName}: zoom synchronization sent zero mindpage-jump events`,
+      ).toBe(0)
+    } finally {
+      await page.evaluate(() => {
+        localStorage.removeItem('mindpage_zoom')
+        window.onstorage?.(new Event('storage') as StorageEvent)
+        ;(window as any).__compCleanup?.()
+      })
+      await page.setViewportSize({ width: 402, height: 874 })
+    }
+
+    // 5b. Non-iOS updateVerticalPadding compensation sends NO mindpage-jump (reuses seeded ADMIN Page mode)
+    const ANDROID_UA =
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36'
+    const nonIosCtx = await browser.newContext({
+      viewport: { width: 402, height: 874 },
+      deviceScaleFactor: 2,
+      isMobile: true,
+      hasTouch: true,
+      userAgent: ANDROID_UA,
+    })
+    try {
+      const nonIosPage = await nonIosCtx.newPage()
+      nonIosPage.on('dialog', d => void (d.type() == 'beforeunload' ? d.accept() : d.dismiss()))
+      nonIosPage.on('pageerror', err => void (!isWebKitReloadAbort(browserName, reloading, err) && pageErrors.push(err.message)))
+      await interceptMindItems(nonIosPage)
+      await nonIosPage.addInitScript(
+        ([tok, sec]) => {
+          localStorage.setItem('mindpage_github_token', tok)
+          localStorage.setItem('mindpage_secret', sec)
+          localStorage.setItem('mindpage_kdf', 'off')
+        },
+        [FAKE_GITHUB_TOKEN, secretFor(ADMIN, 'page jump phrase')] as const,
+      )
+      reloading = true
+      try {
+        await loadUser(nonIosPage, ADMIN)
+        await waitForApp(nonIosPage)
+      } finally {
+        reloading = false
+      }
+      await expect.poll(() => nonIosPage.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+      const nonIosChooser = nonIosPage.locator(`#${SCROLLER_CHOOSER_ID}`)
+      const nonIosRefusal = nonIosPage.locator('.background.visible .modal').filter({ hasText: '/_scroller:' })
+      await expect(async () => {
+        if ((await nonIosPage.evaluate(() => document.activeElement?.id)) !== 'textarea-mindbox') {
+          await focusMindbox(nonIosPage)
+        }
+        await mindbox(nonIosPage).fill('/_scroller')
+        await nonIosPage.keyboard.press('Shift+Enter')
+        await expect(nonIosChooser.or(nonIosRefusal).first()).toBeVisible({ timeout: 15_000 })
+        if (await nonIosRefusal.isVisible()) {
+          await nonIosPage.keyboard.press('Escape')
+          await expect(nonIosPage.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+          throw new Error('refused')
+        }
+      }).toPass({ timeout: 30_000 })
+      reloading = true
+      try {
+        await nonIosChooser.locator('[data-scroller-choice="page"]').click()
+        await waitForApp(nonIosPage)
+      } finally {
+        reloading = false
+      }
+      expect(await nonIosPage.evaluate(() => (window as any)._scroller_mode), `${browserName}/non-ios: Page mode active`).toBe('page')
+      await expect
+        .poll(
+          () =>
+            nonIosPage.evaluate(() => {
+              const pad = document.querySelector<HTMLElement>('.column:first-child .column-padding')
+              const h = pad ? parseFloat(pad.style.height || '0') : 0
+              return Math.abs(h - 0.85 * 874)
+            }),
+          { message: `${browserName}/non-ios: initial updateVerticalPadding applied inline height`, timeout: 15_000 },
+        )
+        .toBeLessThanOrEqual(4)
+      await nonIosPage.evaluate(() => {
+        ;(document.activeElement as HTMLElement | null)?.blur?.()
+        const w = window as any
+        const root = document.documentElement
+        const orig = root.scrollTo
+        const rec = { jumpEvents: 0, scrollCalls: 0 }
+        const onJump = () => {
+          rec.jumpEvents++
+        }
+        window.addEventListener('mindpage-jump', onJump)
+        root.scrollTo = function (...args: any[]) {
+          rec.scrollCalls++
+          return (orig as any).apply(this, args)
+        }
+        w.__padProbe = rec
+        w.__padCleanup = () => {
+          if (root.scrollTo !== orig) delete (root as any).scrollTo
+          window.removeEventListener('mindpage-jump', onJump)
+        }
+      })
+      try {
+        await nonIosPage.setViewportSize({ width: 402, height: 1044 })
+        await expect
+          .poll(
+            () =>
+              nonIosPage.evaluate(() => {
+                const pad = document.querySelector<HTMLElement>('.column:first-child .column-padding')
+                const h = pad ? parseFloat(pad.style.height || '0') : 0
+                return {
+                  padDiff: Math.abs(h - 0.85 * 1044),
+                  scrollCalls: (window as any).__padProbe?.scrollCalls ?? 0,
+                }
+              }),
+            { message: `${browserName}/non-ios: updateVerticalPadding grew padding and called scrollTo`, timeout: 10_000 },
+          )
+          .toEqual(expect.objectContaining({ padDiff: expect.any(Number) }))
+        await expect
+          .poll(
+            () =>
+              nonIosPage.evaluate(() => {
+                const pad = document.querySelector<HTMLElement>('.column:first-child .column-padding')
+                const h = pad ? parseFloat(pad.style.height || '0') : 0
+                return Math.abs(h - 0.85 * 1044) <= 4 && ((window as any).__padProbe?.scrollCalls ?? 0) >= 1
+              }),
+            { message: `${browserName}/non-ios: updateVerticalPadding compensation executed scrollTo`, timeout: 10_000 },
+          )
+          .toBe(true)
+        expect(
+          await nonIosPage.evaluate(() => (window as any).__padProbe?.jumpEvents ?? -1),
+          `${browserName}/non-ios: updateVerticalPadding compensation sent zero mindpage-jump events`,
+        ).toBe(0)
+      } finally {
+        await nonIosPage.evaluate(() => (window as any).__padCleanup?.())
+      }
+    } finally {
+      await nonIosCtx.close()
+    }
+
+    expect(pageErrors, `${browserName}: no pageerrors`).toEqual([])
+  } finally {
+    await context.close()
+    const [curItems, curInst] = await Promise.all([
+      db.collection('items').where('user', '==', ADMIN.uid).get(),
+      db.collection('instances').where('user', '==', ADMIN.uid).get(),
+    ])
+    const refs = [
+      ...curItems.docs.filter(d => !keepItems.has(d.id)).map(d => d.ref),
+      ...curInst.docs.filter(d => !keepInst.has(d.id)).map(d => d.ref),
+    ]
+    for (let i = 0; i < refs.length; i += 400) {
+      const b = db.batch()
+      for (const r of refs.slice(i, i + 400)) b.delete(r)
+      await b.commit()
+    }
+    if (snapUser.exists) await db.collection('users').doc(ADMIN.uid).set(snapUser.data()!)
+  }
+})
+
+test('Page mode todo row tap jump (linked _hold_scroll): mindpage-jump hides placed toolbar before direct scrollTop write and first frame', async ({
+  browser,
+  browserName,
+}) => {
+  const db = firestore()
+  const [snapItems, snapInst, snapUser] = await Promise.all([
+    db.collection('items').where('user', '==', ADMIN.uid).get(),
+    db.collection('instances').where('user', '==', ADMIN.uid).get(),
+    db.collection('users').doc(ADMIN.uid).get(),
+  ])
+  const keepItems = new Set(snapItems.docs.map(d => d.id))
+  const keepInst = new Set(snapInst.docs.map(d => d.id))
+  const context = await browser.newContext({
+    viewport: { width: 669, height: 951 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+    userAgent: PHONE_UA,
+  })
+  const page = await context.newPage()
+  const pageErrors: string[] = []
+  let reloading = false
+  page.on('dialog', d => void (d.type() == 'beforeunload' ? d.accept() : d.dismiss()))
+  page.on('pageerror', err => void (!isWebKitReloadAbort(browserName, reloading, err) && pageErrors.push(err.message)))
+  try {
+    const lines = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => `${prefix} line ${i + 1}`).join('\n')
+    const todos: [string, string][] = [
+      ['#pl_hold_1', '#todo linked hold row 1'],
+      ['#pl_hold_2', '#todo linked hold row 2'],
+      ...Array.from({ length: 18 }, (_, i) => [`#pl_hold_${i + 3}`, `#todo linked hold row ${i + 3}`] as [string, string]),
+      ['#pl_hold_pinned', `#_pin\n${lines('holdpin', 95)}`],
+    ]
+    await setupPhoneToolbar(
+      page,
+      ADMIN,
+      secretFor(ADMIN, 'page todo hold jump phrase'),
+      todos,
+      v => (reloading = v),
+      ['status', 'vault'],
+    )
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+
+    const chooser = page.locator(`#${SCROLLER_CHOOSER_ID}`)
+    const refusal = page.locator('.background.visible .modal').filter({ hasText: '/_scroller:' })
+    await expect(async () => {
+      if ((await page.evaluate(() => document.activeElement?.id)) !== 'textarea-mindbox') {
+        await focusMindbox(page)
+      }
+      await mindbox(page).fill('/_scroller')
+      await page.keyboard.press('Shift+Enter')
+      await expect(chooser.or(refusal).first()).toBeVisible({ timeout: 15_000 })
+      if (await refusal.isVisible()) {
+        await page.keyboard.press('Escape')
+        await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+        throw new Error('refused')
+      }
+    }).toPass({ timeout: 30_000 })
+
+    reloading = true
+    try {
+      await chooser.locator('[data-scroller-choice="page"]').click()
+      await waitForApp(page)
+    } finally {
+      reloading = false
+    }
+    expect(await page.evaluate(() => document.documentElement.dataset.scroller), 'entered Page mode').toBe('page')
+
+    // Show the real #vault sparkle so pre-write and first-frame hiding cover it alongside the bar
+    await page.evaluate(() => {
+      const now = Date.now()
+      const host = 'e2e-host'
+      const st = window._item('#status', true) as any
+      st._global_store._status = {
+        v: 1,
+        hosts: { [host]: { v: 1, updated: now, boot: 1, publisher: 'bridge', runs: [], finished: [], tasks: [] } },
+      }
+      const vt = window._item('#vault', true) as any
+      vt._global_store._bridge = {
+        v: 1,
+        host,
+        boot: 1,
+        updated: now,
+        runs: {},
+        queued: {},
+        workers: {},
+        worktrees: {},
+        watcher: { host, agent: 'claude-fable-5-2-max', took: '2026-12-21T10:00:00.000Z', updated: now, pid: 1 },
+      }
+      ;(window as any)._vault_sparkle?.show?.()
+    })
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const el = document.querySelector<HTMLElement>('body > .vault-sparkle')
+            return Boolean(el && !el.hidden && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0)
+          }),
+        { message: 'real #vault sparkle visible at baseline', timeout: 10_000 },
+      )
+      .toBe(true)
+
+    await expect(page.locator('[data-key-buttons="bar"]'), 'key_buttons main bar mounted after Page reload').toBeVisible({
+      timeout: 20_000,
+    })
+    const baseBarBottom = await page.evaluate(() => {
+      const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
+      return bar ? bar.getBoundingClientRect().bottom : null
+    })
+    const baseSparkleBottom = await page.evaluate(() => {
+      const sp = document.querySelector<HTMLElement>('body > .vault-sparkle')
+      return sp ? sp.getBoundingClientRect().bottom : null
+    })
+    expect(baseBarBottom, 'baseline bar bottom').not.toBeNull()
+    expect(baseSparkleBottom, 'baseline sparkle bottom').not.toBeNull()
+
+    const placeAt = async (top: number, query: string) => {
+      await page.evaluate(q => {
+        ;(document.activeElement as HTMLElement | null)?.blur?.()
+        ;(window as any).MindBox.set(q)
+      }, query)
+      await expect.poll(() => page.evaluate(() => (window as any)._mindboxDebounced === false), { timeout: 5_000 }).toBe(true)
+      await page.evaluate(() => (window as any)._update_dom?.())
+      await settled(page)
+      await page.evaluate(
+        ([g, t]) => {
+          const v = window.visualViewport!
+          Object.defineProperty(v, 'height', { configurable: true, get: () => window.innerHeight - g })
+          Object.defineProperty(v, 'offsetTop', { configurable: true, get: () => g })
+          document.documentElement.scrollTop = t
+          v.dispatchEvent(new Event('resize'))
+          v.dispatchEvent(new Event('scroll'))
+        },
+        [68, top] as const,
+      )
+      await expect
+        .poll(() => page.evaluate(() => document.documentElement.dataset.keyButtonsLift), {
+          message: 'toolbar placed before linked todo row tap',
+          timeout: 5_000,
+        })
+        .toBe('placed')
+    }
+
+    const hdrTop = await page.evaluate(() => document.querySelector<HTMLElement>('.header')?.offsetTop ?? 0)
+    await placeAt(hdrTop, '#pl_hold_1 ')
+
+    // Link a real BroadcastChannel peer holding a target so tapping a todo row in this window
+    // (which also holds target `#pl_hold_1`) runs `_select_item` -> `_update_dom().then(() => _hold_scroll(to_y))`,
+    // jumping via direct `scroller.scrollTop = to_y` without calling `scroller.scrollTo`.
+    await page.evaluate(() => {
+      const t = window._item('#todoer', true) as any
+      const chName = t.eval('SEND_CHANNEL')
+      const uid = t.eval('_send_account()')
+      const w = (window as any)._todoer_windows
+      const peerId = 'e2e-linked-peer'
+      const bc = new BroadcastChannel(chName)
+      ;(window as any).__e2eLinkedBC = bc
+      const hello = () =>
+        bc.postMessage({
+          type: 'hello',
+          id: peerId,
+          uid,
+          at: Date.now(),
+          used: Date.now(),
+          on: true,
+          to: w.me,
+          since: Date.now() - 1000,
+          target: 'peer-target-id',
+        })
+      bc.onmessage = (ev: MessageEvent) => {
+        const m = ev.data
+        if (!m || m.id === peerId) return
+        if (m.type === 'hello' || m.type === 'who') hello()
+      }
+      if (!t.eval('_send_on()')) t.eval('_send_toggle(true)')
+      hello()
+    })
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const t = window._item('#todoer', true) as any
+            const p = t.eval('_send_partner()')
+            const peer = p ? (window as any)._todoer_windows?.peers?.get(p) : null
+            return { linked: Boolean(p), peerTarget: peer?.target ?? null }
+          }),
+        { message: 'linked BroadcastChannel peer established with target', timeout: 10_000 },
+      )
+      .toEqual({ linked: true, peerTarget: 'peer-target-id' })
+
+    // Pick a row well down the list and scroll so its top 6 px are clipped (`_row_view_top != top`,
+    // giving a >= 200 px direct `scroller.scrollTop = to_y` jump when tapped).
+    const prep = await page.evaluate(() => {
+      const rows = Array.from(document.querySelectorAll<HTMLElement>('.todoer-widget .list-item-container'))
+      const pick = rows[Math.min(rows.length - 1, 14)]
+      const el = pick?.querySelector<HTMLElement>('.list-item')
+      if (!pick || !el) return null
+      const r = el.getBoundingClientRect()
+      const absY = r.top + window.scrollY
+      return { id: pick.getAttribute('data-id')!, targetScroll: Math.round(absY + 6) }
+    })
+    expect(prep, 'picked clipped todo row for linked jump').not.toBeNull()
+    await placeAt(prep!.targetScroll, '#pl_hold_1 ')
+
+    const rowState = await page.evaluate(id => {
+      const t = window._item('#todoer', true) as any
+      const scroller = (window as any)._scroller?.() ?? document.documentElement
+      const top = scroller.scrollTop
+      const toY = t.eval(`_row_view_top(_item(${JSON.stringify(id)}), ${top})`)
+      const el = document.querySelector<HTMLElement>(`.todoer-widget .list-item-container[data-id="${id}"] .list-item`)
+      const r = el?.getBoundingClientRect()
+      return {
+        top: Math.round(top),
+        toY: Math.round(toY),
+        mine: Boolean(t.eval('_window_target()')),
+        partner: Boolean(t.eval('_send_partner()')),
+        box: r ? { x: r.right - 20, y: Math.max(4, r.top + r.height - 6) } : null,
+      }
+    }, prep!.id)
+    expect(rowState.mine && rowState.partner && rowState.box !== null, 'linked state ready with tap target').toBe(true)
+    expect(Math.abs(rowState.toY - rowState.top), 'linked _hold_scroll jump >= 200 px').toBeGreaterThanOrEqual(200)
+
+    // Spy on direct `scroller.scrollTop = ...` writes, `scroller.scrollTo` calls, and the post-rAF
+    // microtask before the next frame's `window:scroll` event.
+    await page.evaluate(sy => {
+      const w = window as any
+      const scroller = w._scroller?.() ?? document.documentElement
+      const protoDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop')!
+      const origScrollTo = scroller.scrollTo
+      const origRaf = window.requestAnimationFrame.bind(window)
+      const probe = (w.__todoHoldProbe = {
+        startY: sy,
+        scrollEvents: 0,
+        scrollToCalls: 0,
+        writeRecord: null as any,
+        firstJump: null as any,
+        active: true,
+      })
+      const readVis = () => {
+        const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
+        const sp = document.querySelector<HTMLElement>('body > .vault-sparkle')
+        const bcs = bar ? getComputedStyle(bar) : null
+        const scs = sp ? getComputedStyle(sp) : null
+        return {
+          lift: document.documentElement.dataset.keyButtonsLift ?? null,
+          moving: document.documentElement.dataset.keyButtonsMoving ?? null,
+          barDisplay: bcs?.display ?? null,
+          barVisibility: bcs?.visibility ?? null,
+          barBottom: bar ? Math.round(bar.getBoundingClientRect().bottom) : null,
+          sparkleDisplay: scs?.display ?? null,
+          sparkleVisibility: scs?.visibility ?? null,
+        }
+      }
+      window.addEventListener(
+        'scroll',
+        () => {
+          if (probe.active && !probe.firstJump) probe.scrollEvents++
+        },
+        { capture: true, passive: true },
+      )
+      scroller.scrollTo = function (...args: any[]) {
+        if (probe.active) probe.scrollToCalls++
+        return origScrollTo.apply(this, args)
+      }
+      Object.defineProperty(scroller, 'scrollTop', {
+        configurable: true,
+        get() {
+          return protoDesc.get!.call(this)
+        },
+        set(v: number) {
+          const fromY = Math.round(protoDesc.get!.call(this))
+          const before = readVis()
+          const scrollEventsBeforeWrite = probe.scrollEvents
+          protoDesc.set!.call(this, v)
+          const toY = Math.round(protoDesc.get!.call(this))
+          if (probe.active && !probe.writeRecord && Math.abs(toY - fromY) >= 100) {
+            probe.writeRecord = {
+              fromY,
+              toY,
+              scrollToCalls: probe.scrollToCalls,
+              scrollEventsBeforeWrite,
+              liftBeforeWrite: before.lift,
+              barDisplayBeforeWrite: before.barDisplay,
+              barVisibilityBeforeWrite: before.barVisibility,
+              sparkleDisplayBeforeWrite: before.sparkleDisplay,
+              sparkleVisibilityBeforeWrite: before.sparkleVisibility,
+            }
+          }
+        },
+      })
+      window.requestAnimationFrame = (cb: FrameRequestCallback) =>
+        origRaf((ts: number) => {
+          cb(ts)
+          Promise.resolve().then(() => {
+            if (!probe.active || probe.firstJump) return
+            const dy = Math.round(window.scrollY - probe.startY)
+            if (Math.abs(dy) < 100) return
+            probe.firstJump = {
+              scrollY: Math.round(window.scrollY),
+              dy,
+              scrollEventsBefore: probe.scrollEvents,
+              ...readVis(),
+            }
+          })
+        })
+    }, rowState.top)
+
+    await page.touchscreen.tap(rowState.box!.x, rowState.box!.y)
+    let captured: { writeRecord: any; firstJump: any } | null = null
+    await expect
+      .poll(
+        async () => {
+          captured = await page.evaluate(() => {
+            const p = (window as any).__todoHoldProbe
+            return p?.writeRecord && p?.firstJump ? { writeRecord: p.writeRecord, firstJump: p.firstJump } : null
+          })
+          return Boolean(captured)
+        },
+        { message: `${browserName}: captured direct scrollTop write and first jumped frame on linked todo row tap`, timeout: 10_000 },
+      )
+      .toBe(true)
+
+    const { writeRecord, firstJump } = captured!
+    const barHiddenBeforeWrite =
+      writeRecord.barDisplayBeforeWrite === 'none' || writeRecord.barVisibilityBeforeWrite === 'hidden'
+    const sparkleHiddenBeforeWrite =
+      writeRecord.sparkleDisplayBeforeWrite === 'none' || writeRecord.sparkleVisibilityBeforeWrite === 'hidden'
+    expect(writeRecord.scrollToCalls, `${browserName}: jump bypassed scroller.scrollTo`).toBe(0)
+    expect(Math.abs(writeRecord.toY - writeRecord.fromY), `${browserName}: direct scrollTop jump >= 200 px`).toBeGreaterThanOrEqual(200)
+    expect(
+      [barHiddenBeforeWrite, sparkleHiddenBeforeWrite, writeRecord.scrollEventsBeforeWrite, writeRecord.liftBeforeWrite],
+      `${browserName}: placed toolbar & sparkle hidden BEFORE direct scroller.scrollTop write (${JSON.stringify(writeRecord)})`,
+    ).toEqual([true, true, 0, 'away'])
+
+    const barHiddenFirst = firstJump.barDisplay === 'none' || firstJump.barVisibility === 'hidden'
+    const sparkleHiddenFirst = firstJump.sparkleDisplay === 'none' || firstJump.sparkleVisibility === 'hidden'
+    expect(Math.abs(firstJump.dy), `${browserName}: first frame jumped >= 200 px`).toBeGreaterThanOrEqual(200)
+    expect(
+      [barHiddenFirst, sparkleHiddenFirst, firstJump.scrollEventsBefore, firstJump.lift],
+      `${browserName}: placed toolbar & sparkle hidden BEFORE first frame / scroll event on linked todo row tap (${JSON.stringify(firstJump)})`,
+    ).toEqual([true, true, 0, 'away'])
+
+    // Verify clean return to placed at baseline bottom after the jump settles
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.dataset.keyButtonsLift ?? null), {
+        message: `${browserName}: toolbar returns to placed after linked todo row jump`,
+        timeout: 5_000,
+      })
+      .toBe('placed')
+    const settledInfo = await page.evaluate(() => {
+      const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
+      const sp = document.querySelector<HTMLElement>('body > .vault-sparkle')
+      const br = bar?.getBoundingClientRect()
+      const sr = sp?.getBoundingClientRect()
+      const bHit = br ? document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2) : null
+      const sHit = sr ? document.elementFromPoint(sr.left + sr.width / 2, sr.top + sr.height / 2) : null
+      return {
+        barPos: bar ? getComputedStyle(bar).position : null,
+        barBottom: br?.bottom ?? null,
+        barHit: Boolean(bar && bHit && (bHit === bar || bar.contains(bHit))),
+        spPos: sp ? getComputedStyle(sp).position : null,
+        spBottom: sr?.bottom ?? null,
+        spHit: Boolean(sp && sHit && (sHit === sp || sp.contains(sHit))),
+      }
+    })
+    expect(settledInfo.barPos, `${browserName}: bar position:absolute`).toBe('absolute')
+    expect(
+      settledInfo.barBottom !== null && Math.abs(settledInfo.barBottom - baseBarBottom!) <= 2,
+      `${browserName}: bar bottom ${settledInfo.barBottom} matches baseline ${baseBarBottom}`,
+    ).toBe(true)
+    expect(settledInfo.barHit, `${browserName}: placed bar hit by elementFromPoint`).toBe(true)
+    expect(settledInfo.spPos, `${browserName}: sparkle position:absolute`).toBe('absolute')
+    expect(
+      settledInfo.spBottom !== null && Math.abs(settledInfo.spBottom - baseSparkleBottom!) <= 2,
+      `${browserName}: sparkle bottom ${settledInfo.spBottom} matches baseline ${baseSparkleBottom}`,
+    ).toBe(true)
+    expect(settledInfo.spHit, `${browserName}: placed sparkle hit by elementFromPoint`).toBe(true)
+
+    await page.evaluate(() => (window as any).__e2eLinkedBC?.close?.())
+    expect(pageErrors, `${browserName}: no pageerrors`).toEqual([])
+  } finally {
+    await context.close()
+    const [curItems, curInst] = await Promise.all([
+      db.collection('items').where('user', '==', ADMIN.uid).get(),
+      db.collection('instances').where('user', '==', ADMIN.uid).get(),
+    ])
+    const refs = [
+      ...curItems.docs.filter(d => !keepItems.has(d.id)).map(d => d.ref),
+      ...curInst.docs.filter(d => !keepInst.has(d.id)).map(d => d.ref),
+    ]
+    for (let i = 0; i < refs.length; i += 400) {
+      const b = db.batch()
+      for (const r of refs.slice(i, i + 400)) b.delete(r)
+      await b.commit()
+    }
+    if (snapUser.exists) await db.collection('users').doc(ADMIN.uid).set(snapUser.data()!)
+  }
+})
+

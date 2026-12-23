@@ -563,7 +563,7 @@
     window['_modal_prompt'] = _modal_prompt
     window['_delay'] = _delay
     window['_update_dom'] = update_dom
-    window['_scroll_to'] = scrollTo
+    window['_scroll_to'] = y => scrollTo(y)
     window['_page_top'] = pageTop
     window['_scroller'] = () => scroller
     window['_scroller_mode'] = pageScrollMode ? 'page' : 'body'
@@ -2668,14 +2668,16 @@
     return true
   }
 
-  function scrollTo(y) {
+  const JUMP_EVENT = 'mindpage-jump'
+
+  function scrollTo(y, { announce = true } = {}) {
     // NOTE: we add scrollOffset(...) = innerHeight * pinchScale - document.body.offsetHeight on ios
     //       (pinchScale from layout/visual widths rather than visualViewport.scale so page zoom
     //       <100% keeps the delta at 0 while pinch zoom and old-iOS keyboard height deltas hold)
-    scroller.scrollTo(
-      0,
-      y + scrollOffset(innerHeight, document.body.offsetHeight, document.documentElement.clientWidth, visualViewport),
-    )
+    const dest =
+      y + scrollOffset(innerHeight, document.body.offsetHeight, document.documentElement.clientWidth, visualViewport)
+    if (pageScrollMode && announce) window.dispatchEvent(new Event(JUMP_EVENT))
+    scroller.scrollTo(0, dest)
     if (ios && headerScrolled && headerdiv && trackedHeaderTop !== null) {
       const headerTop = pageTop()
       if (headerTop === trackedHeaderTop) restedAtHeader = Math.abs(scroller.scrollTop - headerTop) <= 2
@@ -2706,7 +2708,7 @@
     itemsdiv.style.paddingBottom = padding + topBand() / appliedZoom + 'px'
     itemsdiv.style.setProperty('--view-height', viewHeight + 'px') // (the first column's least height, in the styles)
     lastViewHeight = viewHeight
-    if (!skip_scroll) scrollTo(prevScrollTop + (padding - prevPadding) * appliedZoom) // both paddings are local pixels
+    if (!skip_scroll) scrollTo(prevScrollTop + (padding - prevPadding) * appliedZoom, { announce: false }) // both paddings are local pixels
   }
 
   // On iOS, keep a page resting at the header aligned when the first column's padding changes.
@@ -2877,7 +2879,7 @@
       if (appliedZoom != 1 || hasStartupZoom) itemsdiv.classList.add('zoomed')
       lastZoomElem = itemsdiv
       lastAppliedZoom = nextZoom
-      if (wasAtTop && headerdiv && itemsdiv.style.zoom != prevZoom) scrollTo(pageTop())
+      if (wasAtTop && headerdiv && itemsdiv.style.zoom != prevZoom) scrollTo(pageTop(), { announce: false })
       if (ios && itemsdiv.style.zoom != prevZoom) syncHeaderTop()
     }
     const documentWidth = getDocumentWidth()
