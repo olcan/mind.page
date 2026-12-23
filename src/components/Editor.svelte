@@ -1093,19 +1093,23 @@
     onDone((editorText = textarea.value), { code: 'Enter' })
   }
 
+  export function clear(): boolean {
+    if (!textarea?.value) return false
+    if (focused) {
+      textarea.selectionStart = 0
+      textarea.selectionEnd = textarea.value.length
+      document.execCommand('forwardDelete')
+    } else {
+      textarea.value = ''
+    }
+    onInput()
+    return !textarea.value
+  }
+
   function onClear(e) {
     e.stopPropagation()
     e.preventDefault()
-    if (textarea.value) {
-      if (focused) {
-        textarea.selectionStart = 0
-        textarea.selectionEnd = textarea.value.length
-        document.execCommand('forwardDelete')
-      } else {
-        textarea.value = ''
-      }
-      onInput()
-    }
+    clear()
   }
 
   function onImage(e) {
