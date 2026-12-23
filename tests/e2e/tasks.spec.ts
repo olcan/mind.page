@@ -17287,7 +17287,9 @@ test('untimed item shows its time whenever it carries the upper-right label in t
   const page = await context.newPage()
   const errors: string[] = []
   page.on('dialog', d => void (d.type() == 'beforeunload' ? d.accept() : d.dismiss()))
-  page.on('console', m => void (m.type() == 'error' && !/ERR_NAME_NOT_RESOLVED|#template\/example/.test(m.text()) && errors.push(m.text())))
+  // the clock jump below can meet the sync client's four-second refresh: a lease stamped inside
+  // the jump is ahead of the clock at the next refresh, and the client logs that as an error
+  page.on('console', m => void (m.type() == 'error' && !/ERR_NAME_NOT_RESOLVED|#template\/example|Detected an update time that is in the future/.test(m.text()) && errors.push(m.text())))
   page.on('pageerror', e => void errors.push(`pageerror: ${e.message}`))
 
   try {

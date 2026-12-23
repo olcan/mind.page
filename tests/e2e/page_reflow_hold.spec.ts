@@ -269,6 +269,40 @@ test('width reflow withholds target scroll while editable is focused outside dia
     return startedAt
   }
 
+  // Prime the route's visualViewport resize handler (250 ms checkLayout quiet guard) before
+  // setViewportSize so a due 250 ms checkLayout tick cannot see the new clientWidth ahead of
+  // the browser's own deferred visualViewport resize event.
+  const primeResizeGuard = () =>
+    page.evaluate(() => {
+      const vv = window.visualViewport
+      if (!vv) throw new Error('visualViewport unavailable')
+      vv.dispatchEvent(new Event('resize'))
+    })
+
+  const resizeAndLayoutOnce = async (width: number, height = 931) => {
+    await primeResizeGuard()
+    await page.setViewportSize({ width, height })
+    const box: { layouts: number | null } = { layouts: null }
+    await expect
+      .poll(
+        async () => {
+          box.layouts = await page.evaluate(targetWidth => {
+            if (document.documentElement.clientWidth !== targetWidth) {
+              window.visualViewport?.dispatchEvent(new Event('resize'))
+              return null
+            }
+            ;(window as unknown as { __layout: () => void }).__layout()
+            return (window as unknown as { __layoutCount: number }).__layoutCount
+          }, width)
+          return box.layouts !== null
+        },
+        { timeout: 5_000, intervals: [50], message: `clientWidth reached ${width}` },
+      )
+      .toBe(true)
+    lastWidthAt = Date.now()
+    return box.layouts!
+  }
+
   const setFillerHeight = (fillId: string, px: number) =>
     page.evaluate(
       ([id, h]) => {
@@ -497,11 +531,8 @@ test('width reflow withholds target scroll while editable is focused outside dia
         .toBeGreaterThan(0)
       expect((await snap()).layouts, 'Phase 5a premise: old-width filler layout ran').toBe(p5aBefore.layouts + 1)
       await focusMindboxNoClick(page)
-      await page.setViewportSize({ width: 669, height: 931 })
-      await expect.poll(() => page.evaluate(() => document.documentElement.clientWidth), { timeout: 5_000 }).toBe(669)
-      await page.evaluate(() => (window as unknown as { __layout: () => void }).__layout())
-      lastWidthAt = Date.now()
-      expect((await snap()).layouts, 'Phase 5a premise: intervening width layout ran before flush').toBe(p5aBefore.layouts + 2)
+      const p5aWidthLayouts = await resizeAndLayoutOnce(669, 931)
+      expect(p5aWidthLayouts, 'Phase 5a premise: intervening width layout ran before flush').toBe(p5aBefore.layouts + 2)
     } finally {
       await releaseRAFs()
     }
@@ -526,11 +557,8 @@ test('width reflow withholds target scroll while editable is focused outside dia
       await waitAppliedQuery(page, '#pdr_target_2')
       await expect.poll(heldRAFCount, { timeout: 5_000, message: 'Phase 5b Order 2 premise: changed-query scroll queued' }).toBeGreaterThan(0)
       expect((await snap()).layouts, 'Phase 5b Order 2 premise: query layout ran at old width').toBe(p5b2Before.layouts + 1)
-      await page.setViewportSize({ width: 931, height: 931 })
-      await expect.poll(() => page.evaluate(() => document.documentElement.clientWidth), { timeout: 5_000 }).toBe(931)
-      await page.evaluate(() => (window as unknown as { __layout: () => void }).__layout())
-      lastWidthAt = Date.now()
-      expect((await snap()).layouts, 'Phase 5b Order 2 premise: width layout ran before query flush').toBe(p5b2Before.layouts + 2)
+      const p5b2WidthLayouts = await resizeAndLayoutOnce(931, 931)
+      expect(p5b2WidthLayouts, 'Phase 5b Order 2 premise: width layout ran before query flush').toBe(p5b2Before.layouts + 2)
     } finally {
       await releaseRAFs()
     }
@@ -541,8 +569,9 @@ test('width reflow withholds target scroll while editable is focused outside dia
     expect(p5b2After.activeId, 'Phase 5b Order 2: MindBox focus survives').toBe('textarea-mindbox')
 
     // Phase 5b (Order 1): Genuine changed query applied on the VERY FIRST layout at the new width.
-    // Hold the 500 ms MindBox debounce timer, resize width so checkLayout's 250 ms quiet guard starts,
-    // then release the held debounce immediately so onEditorChange itself runs the first layout at 669.
+    // Hold the 500 ms MindBox debounce timer, prime checkLayout's 250 ms visualViewport resize guard
+    // before resizing, then read the new width/pre-release count and release the held debounce in one
+    // evaluation so onEditorChange itself runs the first layout at 669.
     await waitNoPendingLayout()
     await scrollToHeader()
     await focusMindboxNoClick(page)
@@ -570,7 +599,7 @@ test('width reflow withholds target scroll while editable is focused outside dia
         else w.__prhClearTimeout!(id)
       }
     })
-    let o1Snap: { layouts: number; width: number } | null = null
+    const o1Box: { snap: { preLayouts: number; layouts: number; width: number } | null } = { snap: null }
     try {
       await mindbox(page).fill('#pdr_target')
       await expect
@@ -582,24 +611,39 @@ test('width reflow withholds target scroll while editable is focused outside dia
       expect((await snap()).layouts, 'Phase 5b Order 1 premise: no layout ran before resize').toBe(p5b1Before.layouts)
       // Wait past the 500 ms debounce check before resizing so releasing the held callback runs onEditorChange immediately.
       await page.waitForTimeout(520)
+      await primeResizeGuard()
       await page.setViewportSize({ width: 669, height: 931 })
-      await expect.poll(() => page.evaluate(() => document.documentElement.clientWidth), { timeout: 5_000 }).toBe(669)
-      expect((await snap()).layouts, 'Phase 5b Order 1 premise: no resize layout ran before query').toBe(p5b1Before.layouts)
-      o1Snap = await page.evaluate(() => {
-        const w = window as unknown as {
-          __prhSetTimeout?: typeof window.setTimeout
-          __prhClearTimeout?: typeof window.clearTimeout
-          __prhHeldTimers?: { cb: (...a: unknown[]) => void; args: unknown[] }[]
-        }
-        if (w.__prhSetTimeout) window.setTimeout = w.__prhSetTimeout
-        if (w.__prhClearTimeout) window.clearTimeout = w.__prhClearTimeout
-        const late = w.__prhHeldTimers?.splice(0) ?? []
-        for (const h of late) h.cb(...h.args)
-        return {
-          layouts: (window as unknown as { __layoutCount: number }).__layoutCount,
-          width: document.documentElement.clientWidth,
-        }
-      })
+      await expect
+        .poll(
+          async () => {
+            o1Box.snap = await page.evaluate(() => {
+              const width = document.documentElement.clientWidth
+              if (width !== 669) {
+                window.visualViewport?.dispatchEvent(new Event('resize'))
+                return null
+              }
+              const w = window as unknown as {
+                __prhSetTimeout?: typeof window.setTimeout
+                __prhClearTimeout?: typeof window.clearTimeout
+                __prhHeldTimers?: { cb: (...a: unknown[]) => void; args: unknown[] }[]
+              }
+              const preLayouts = (window as unknown as { __layoutCount: number }).__layoutCount
+              if (w.__prhSetTimeout) window.setTimeout = w.__prhSetTimeout
+              if (w.__prhClearTimeout) window.clearTimeout = w.__prhClearTimeout
+              const late = w.__prhHeldTimers?.splice(0) ?? []
+              for (const h of late) h.cb(...h.args)
+              return {
+                preLayouts,
+                layouts: (window as unknown as { __layoutCount: number }).__layoutCount,
+                width: document.documentElement.clientWidth,
+              }
+            })
+            return o1Box.snap !== null
+          },
+          { timeout: 5_000, intervals: [50], message: 'Phase 5b Order 1 premise: clientWidth reached 669' },
+        )
+        .toBe(true)
+      expect(o1Box.snap?.preLayouts, 'Phase 5b Order 1 premise: no resize layout ran before query').toBe(p5b1Before.layouts)
       lastWidthAt = Date.now()
       await waitAppliedQuery(page, '#pdr_target')
       await waitFrames(page, 8)
@@ -616,8 +660,8 @@ test('width reflow withholds target scroll while editable is focused outside dia
         for (const h of late) h.cb(...h.args)
       })
     }
-    expect(o1Snap?.width, 'Phase 5b Order 1 premise: query applied at new width 669').toBe(669)
-    expect(o1Snap?.layouts, 'Phase 5b Order 1 premise: query triggered first layout at new width').toBe(p5b1Before.layouts + 1)
+    expect(o1Box.snap?.width, 'Phase 5b Order 1 premise: query applied at new width 669').toBe(669)
+    expect(o1Box.snap?.layouts, 'Phase 5b Order 1 premise: query triggered first layout at new width').toBe(p5b1Before.layouts + 1)
     const p5b1After = await snap()
     expect(p5b1After.targetId, 'Phase 5b Order 1: target is #pdr_target').toBe(targetId)
     expect(p5b1After.targetInBand, 'Phase 5b Order 1: changed query on first width layout reaches target').toBe(true)
