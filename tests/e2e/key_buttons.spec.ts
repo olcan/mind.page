@@ -5868,7 +5868,15 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
     await expect(box, 'MindBox stays focused after empty Clear no-op').toBeFocused()
 
     // ---- Phase 5: Trusted Done tap over actionable content (item editor save & MindBox submit)
+    //      mirrors item Save (empty: dim & inert; saving with text: dim & usable; else bright),
     //      saves/submits once, leaks no mouse/click underneath, and leaves focus as intended
+    expect(
+      await phone.evaluate(() => [
+        (window as any)._scroller_mode ?? null,
+        document.documentElement.dataset.scroller ?? null,
+      ]),
+      'Phase 5 runs in Body mode (page layout off)'
+    ).toEqual(['body', null])
     const doneEditSaved = `${editInitial} done_ok`
     await phone.evaluate(() => (window as any).MindBox.set(''))
     await expect.poll(() => phone!.evaluate(() => (window as any)._mindboxApplied)).toBe('')
@@ -5931,15 +5939,7 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
     await phone.touchscreen.tap(itemDoneLook.gapPt.x, itemDoneLook.gapPt.y)
     await expect(ed5, 'Body layout: trusted tap in editor Done gap keeps focus').toBeFocused()
     await expect(ed5, 'Body layout: trusted tap in editor Done gap changes nothing').toHaveValue(editInitial)
-    await phone.evaluate(
-      ([id, val]) => {
-        const el = document.querySelector<HTMLTextAreaElement>(`#textarea-${id}`)!
-        el.focus()
-        el.setSelectionRange(el.value.length, el.value.length)
-        document.execCommand('insertText', false, val)
-      },
-      [editId, ' done_ok'] as const
-    )
+
     const donePt = await phone.evaluate(sel => {
       const bar = document.querySelector<HTMLElement>(sel)!
       const btn = bar.querySelector<HTMLElement>('button[data-key="done"]')!
@@ -5961,7 +5961,7 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
         zIndex: String(Math.max(1, barZ - 1)),
         opacity: '0.01',
       })
-      // Reuse one counter object across save & submit, reset in place between taps
+      // Reuse one counter object across empty, saving, save & submit taps, reset in place between taps
       const hits = {
         mousedown: 0,
         mouseup: 0,
@@ -5994,40 +5994,250 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
       const top = document.elementFromPoint(pt.x, pt.y)
       return { ...pt, coveredByDone: !!top && (top === btn || btn.contains(top)) }
     }, ABOVE)
-    expect(donePt.coveredByDone, 'Done button covers underlying target before save tap').toBe(true)
-    // Trusted Done tap saves item editor once and leaks no mouse/click underneath
-    await phone.touchscreen.tap(donePt.x, donePt.y)
-    await expect.poll(() => phone!.evaluate(label => (window._item(label, true) as any)?.editing, editFixture)).toBe(false)
-    await expect.poll(() => phone!.evaluate(label => window._item(label, true)?.text, editFixture)).toBe(doneEditSaved)
-    await expect(above, 'keyboard row hides after Done save').toBeHidden()
-    await waitWritesSettled(phone, editFixture)
-    await phone.waitForTimeout(250)
-    const afterEditDone = await phone.evaluate(pt => {
-      const hits = (window as any).__kb_under_hits
-      return {
-        hits: { mousedown: hits.mousedown, mouseup: hits.mouseup, click: hits.click, focus: hits.focus },
-        shiftEnter: hits.shiftEnter,
-        exposedAtKeydown: hits.exposedAtKeydown,
-        exposedAfter: (document.elementFromPoint(pt.x, pt.y) as HTMLElement | null)?.id ?? null,
-        editingCount: (window.__items as any[]).filter(i => i.editing).length,
-        activeId: (document.activeElement as HTMLElement | null)?.id ?? null,
+    expect(donePt.coveredByDone, 'Done button covers underlying target before empty/save taps').toBe(true)
+
+    const lookDim = await phone.evaluate(() => String((window._item('#key_buttons', true) as any).eval('KEY_BUTTONS_LOOK').dim))
+    const lookPair = () =>
+      phone!.evaluate(
+        ([id, sel]) => {
+          const saveBtn = document.querySelector<HTMLElement>(`[data-item-id="${id}"] .edit-menu .button.save`)!
+          const container = saveBtn.closest<HTMLElement>('.container')!
+          const dn = document.querySelector<HTMLElement>(`${sel} > button[data-key="done"]`)!
+          const svg = dn.querySelector<SVGElement>('svg')!
+          return {
+            menuSaveable: container.classList.contains('saveable'),
+            menuSaving: container.classList.contains('saving'),
+            menuBg: getComputedStyle(saveBtn).backgroundColor,
+            menuCursor: getComputedStyle(saveBtn).cursor,
+            doneDim: dn.classList.contains('dim'),
+            doneAriaDisabled: dn.getAttribute('aria-disabled'),
+            doneColor: getComputedStyle(dn).color,
+            doneSvgOpacity: getComputedStyle(svg).opacity,
+          }
+        },
+        [editId, ABOVE] as const
+      )
+    const setDraft = async (val: string) => {
+      await phone!.evaluate(
+        ([id, v]) => {
+          const el = document.querySelector<HTMLTextAreaElement>(`#textarea-${id}`)!
+          el.focus()
+          el.setSelectionRange(0, el.value.length)
+          if (v) document.execCommand('insertText', false, v)
+          else document.execCommand('delete')
+        },
+        [editId, val] as const
+      )
+      await expect(ed5).toHaveValue(val)
+    }
+    const dialogs: string[] = []
+    const onDialog = (d: { message: () => string; dismiss: () => Promise<void> }) => {
+      dialogs.push(d.message())
+      void d.dismiss()
+    }
+    phone.on('dialog', onDialog)
+    let releasePending = () => {}
+    let routeInstalled = false
+    try {
+      const brightPair = {
+        menuSaveable: true,
+        menuSaving: false,
+        menuBg: 'rgb(119, 170, 119)',
+        menuCursor: 'pointer',
+        doneDim: false,
+        doneAriaDisabled: null,
+        doneColor: 'rgb(153, 255, 153)',
+        doneSvgOpacity: '1',
       }
-    }, donePt)
-    expect(afterEditDone.shiftEnter, 'Done save dispatches Shift+Enter exactly once').toBe(1)
-    expect(afterEditDone.exposedAtKeydown, 'underlying button is exposed at tap point when row leaves on save').toBe('__kb_under_done')
-    expect(afterEditDone.exposedAfter, 'underlying button remains exposed at tap point after save').toBe('__kb_under_done')
-    expect(afterEditDone.hits, 'Done save leaks no mouse/click/focus to actionable target underneath').toEqual({
-      mousedown: 0,
-      mouseup: 0,
-      click: 0,
-      focus: 0,
-    })
-    expect(afterEditDone.editingCount, 'no item underneath opened for editing').toBe(0)
-    expect(afterEditDone.activeId, 'focus did not move onto target underneath').not.toBe('__kb_under_done')
+      const emptyPair = {
+        menuSaveable: false,
+        menuSaving: false,
+        menuBg: 'rgb(68, 68, 68)',
+        menuCursor: 'not-allowed',
+        doneDim: true,
+        doneAriaDisabled: 'true',
+        doneColor: 'rgb(153, 255, 153)',
+        doneSvgOpacity: lookDim,
+      }
+      expect(await lookPair(), 'non-empty idle draft: both menu Save and key bar Done are bright').toEqual(brightPair)
+
+      const tapEmptyAndVerify = async (draft: string, label: string, expectedItemText: string, expectedPair: typeof emptyPair) => {
+        await setDraft(draft)
+        await expect.poll(lookPair, { message: `${label}: menu Save and key bar Done both dimmed & inert`, timeout: 5_000 }).toEqual(expectedPair)
+        await phone!.touchscreen.tap(donePt.x, donePt.y)
+        await phone!.waitForTimeout(250)
+        const state = await phone!.evaluate(
+          id => {
+            const hits = (window as any).__kb_under_hits
+            const it = (window.__items as any[]).find(i => i.id == id)
+            const ta = document.getElementById(`textarea-${id}`) as HTMLTextAreaElement | null
+            return {
+              hits: { mousedown: hits.mousedown, mouseup: hits.mouseup, click: hits.click, focus: hits.focus },
+              shiftEnter: hits.shiftEnter,
+              modalVisible: !!(window as any)._modal_visible?.(),
+              editing: !!it?.editing,
+              itemText: it?.text ?? null,
+              draft: ta?.value ?? null,
+              activeId: (document.activeElement as HTMLElement | null)?.id ?? null,
+            }
+          },
+          editId
+        )
+        expect(state, `${label}: empty Done tap sends zero Shift+Enters, leaks nothing, keeps item/draft/focus`).toEqual({
+          hits: { mousedown: 0, mouseup: 0, click: 0, focus: 0 },
+          shiftEnter: 0,
+          modalVisible: false,
+          editing: true,
+          itemText: expectedItemText,
+          draft,
+          activeId: `textarea-${editId}`,
+        })
+        expect(dialogs, `${label}: zero native dialogs`).toEqual([])
+        await expect(above, `${label}: keyboard row stays visible`).toBeVisible()
+      }
+
+      // Empty draft and whitespace + U+200B draft: dim & inert, matching the edit menu's Save button
+      await tapEmptyAndVerify('', 'empty draft', editInitial, emptyPair)
+      await tapEmptyAndVerify(' \u200B\n ', 'whitespace + U+200B draft', editInitial, emptyPair)
+
+      // Refill restores full brightness on both menu Save and key bar Done
+      await setDraft(editInitial)
+      await expect.poll(lookPair, { message: 'refilled draft brightens both menu Save and key bar Done', timeout: 5_000 }).toEqual(brightPair)
+
+      // Real pending-state coverage (held-write pattern): saving with text dims Done without aria-disabled
+      // and keeps it usable; empty while saving is dim & inert; save completion restores brightness via tick
+      const editSaves = () =>
+        phone!.evaluate(
+          id =>
+            ((it: any) => ({
+              editing: !!it.editing,
+              text: it.text,
+              saved: it.savedText,
+              saving: !!it.saving,
+              out: (it.unackedWrites ?? []).map((w: any) => w.text),
+            }))(((window as any).__items as any[]).find(it => it.id == id)),
+          editId
+        )
+      const editSaving1 = `${editInitial} saving_1`
+      const editSaving2 = `${editInitial} saving_2`
+      let pendingGate = new Promise<void>(resolve => (releasePending = resolve))
+      await phone.route(WRITES, async route => {
+        if (route.request().method() == 'POST') await pendingGate
+        await route.continue()
+      })
+      routeInstalled = true
+      await setDraft(editSaving1)
+      await phone.keyboard.press('Control+s')
+      await expect
+        .poll(editSaves, { message: 'held save of saving_1 is in flight', timeout: 10_000 })
+        .toEqual({ editing: true, text: editSaving1, saved: editInitial, saving: true, out: [editSaving1] })
+      const savingNonemptyPair = {
+        menuSaveable: true,
+        menuSaving: true,
+        menuBg: 'rgb(68, 68, 68)',
+        menuCursor: 'not-allowed',
+        doneDim: true,
+        doneAriaDisabled: null,
+        doneColor: 'rgb(153, 255, 153)',
+        doneSvgOpacity: lookDim,
+      }
+      await expect
+        .poll(lookPair, { message: 'saving with non-empty text dims both Save and Done without aria-disabled', timeout: 5_000 })
+        .toEqual(savingNonemptyPair)
+
+      // Empty while saving: still dim & inert (aria-disabled='true', zero Shift+Enters)
+      await tapEmptyAndVerify('', 'empty while saving', editSaving1, { ...savingNonemptyPair, menuSaveable: false, doneAriaDisabled: 'true' })
+
+      // Refill while saving: dimmed without aria-disabled; releasing held write brightens Done via 200 ms tick
+      await setDraft(editSaving2)
+      await expect
+        .poll(lookPair, { message: 'refill while saving stays dim without aria-disabled', timeout: 5_000 })
+        .toEqual(savingNonemptyPair)
+      releasePending()
+      await phone.unroute(WRITES)
+      routeInstalled = false
+      await expect
+        .poll(editSaves, { message: 'held save of saving_1 settles after release', timeout: 30_000 })
+        .toEqual({ editing: true, text: editSaving1, saved: editSaving1, saving: false, out: [] })
+      await expect
+        .poll(lookPair, { message: 'save completion brightens menu Save and key bar Done via tick', timeout: 5_000 })
+        .toEqual(brightPair)
+
+      // Hold a second write and verify a dimmed non-empty saving Done tap STILL saves & closes once
+      pendingGate = new Promise<void>(resolve => (releasePending = resolve))
+      await phone.route(WRITES, async route => {
+        if (route.request().method() == 'POST') await pendingGate
+        await route.continue()
+      })
+      routeInstalled = true
+      await phone.keyboard.press('Control+s')
+      await expect
+        .poll(editSaves, { message: 'held save of saving_2 is in flight', timeout: 10_000 })
+        .toEqual({ editing: true, text: editSaving2, saved: editSaving1, saving: true, out: [editSaving2] })
+      await expect
+        .poll(lookPair, { message: 'Done dims again while saving_2 is in flight', timeout: 5_000 })
+        .toEqual(savingNonemptyPair)
+      await setDraft(doneEditSaved)
+      await expect
+        .poll(lookPair, { message: 'draft done_ok while saving_2 is in flight stays dim and usable', timeout: 5_000 })
+        .toEqual(savingNonemptyPair)
+
+      // Trusted Done tap while saving with non-empty text saves item editor once and leaks no mouse/click underneath
+      await phone.touchscreen.tap(donePt.x, donePt.y)
+      await expect.poll(() => phone!.evaluate(label => (window._item(label, true) as any)?.editing, editFixture)).toBe(false)
+      await expect.poll(() => phone!.evaluate(label => window._item(label, true)?.text, editFixture)).toBe(doneEditSaved)
+      await expect(above, 'keyboard row hides after Done save').toBeHidden()
+      releasePending()
+      await phone.unroute(WRITES)
+      routeInstalled = false
+      await waitWritesSettled(phone, editFixture)
+      await phone.waitForTimeout(250)
+      const afterEditDone = await phone.evaluate(pt => {
+        const hits = (window as any).__kb_under_hits
+        return {
+          hits: { mousedown: hits.mousedown, mouseup: hits.mouseup, click: hits.click, focus: hits.focus },
+          shiftEnter: hits.shiftEnter,
+          exposedAtKeydown: hits.exposedAtKeydown,
+          exposedAfter: (document.elementFromPoint(pt.x, pt.y) as HTMLElement | null)?.id ?? null,
+          editingCount: (window.__items as any[]).filter(i => i.editing).length,
+          activeId: (document.activeElement as HTMLElement | null)?.id ?? null,
+        }
+      }, donePt)
+      expect(afterEditDone.shiftEnter, 'Done save dispatches Shift+Enter exactly once').toBe(1)
+      expect(afterEditDone.exposedAtKeydown, 'underlying button is exposed at tap point when row leaves on save').toBe('__kb_under_done')
+      expect(afterEditDone.exposedAfter, 'underlying button remains exposed at tap point after save').toBe('__kb_under_done')
+      expect(afterEditDone.hits, 'Done save leaks no mouse/click/focus to actionable target underneath').toEqual({
+        mousedown: 0,
+        mouseup: 0,
+        click: 0,
+        focus: 0,
+      })
+      expect(afterEditDone.editingCount, 'no item underneath opened for editing').toBe(0)
+      expect(afterEditDone.activeId, 'focus did not move onto target underneath').not.toBe('__kb_under_done')
+      expect(dialogs, 'zero native dialogs across Phase 5 editor checks').toEqual([])
+    } finally {
+      releasePending()
+      if (routeInstalled) await phone.unroute(WRITES).catch(() => {})
+      phone.off('dialog', onDialog)
+    }
 
     // Trusted Done tap in MindBox submits once, leaks no mouse/click underneath, and keeps MindBox clean
     const submitTag = `${tagFixture}_done_submit`
     await focusBoxWithKeyboard()
+    // Empty MindBox keeps Create/Done bright and enabled (not dimmed or aria-disabled)
+    await expect(box).toHaveValue('')
+    expect(
+      await phone.evaluate(sel => {
+        const dn = document.querySelector<HTMLElement>(`${sel} > button[data-key="done"]`)!
+        const svg = dn.querySelector<SVGElement>('svg')!
+        return {
+          dim: dn.classList.contains('dim'),
+          ariaDisabled: dn.getAttribute('aria-disabled'),
+          svgOpacity: getComputedStyle(svg).opacity,
+        }
+      }, ABOVE),
+      'empty MindBox keeps Create/Done bright and enabled'
+    ).toEqual({ dim: false, ariaDisabled: null, svgOpacity: '1' })
     await phone.evaluate(val => {
       const el = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
       el.focus()
