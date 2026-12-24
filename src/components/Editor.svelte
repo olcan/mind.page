@@ -416,6 +416,7 @@
     highlightPositions(unmatched_positions, 'unmatched')
 
     syncHeight()
+    if (ownCaretEl) scheduleOwnCaret()
   }
   // the textarea is as tall as the backdrop that shows its text (written only where it differs)
   function syncHeight() {
@@ -462,6 +463,7 @@
     textarea.selectionEnd = Math.min(end, textarea.value.length)
     // on Safari, setting the selection can auto-focus so we have to blur
     if (!wasFocused) textarea.blur()
+    else if (ownCaretEl) textarea.selectionStart !== textarea.selectionEnd ? clearOwnCaret() : scheduleOwnCaret()
   }
 
   export function insertImages(create: boolean = false) {
@@ -1146,7 +1148,110 @@
     textarea.focus()
   }
 
-  import { afterUpdate, onMount, onDestroy } from 'svelte'
+  import { afterUpdate, getContext, onMount, onDestroy } from 'svelte'
+  import type { Readable } from 'svelte/store'
+  // Opt-in editor caret: one steady 2px bar placed from the backdrop's text at the collapsed
+  // selection, leaving native caret-color untouched and avoiding extra DOM, observers, walks
+  // and measurements while disabled (subscription and guard checks remain).
+  const ownCaretStore = getContext<Readable<{ enabled: boolean; zoom: number }> | undefined>('ownCaret')
+  let composing = false
+  let ownCaretRequested = false
+  let ownCaretEnabled = false
+  let ownCaretZoom = 1
+  let ownCaretEl: HTMLDivElement | null = null
+  let ownCaretRaf = 0
+  let ownCaretOffset = -1
+  let ownCaretEdW = -1
+  let ownCaretEdH = -1
+  $: ownCaretActive = ownCaretEnabled && focused && editable
+  const unsubOwnCaret = ownCaretStore?.subscribe(s => {
+    const prevEnabled = ownCaretEnabled, prevZoom = ownCaretZoom
+    ownCaretRequested = s.enabled
+    ownCaretEnabled = ownCaretRequested && !composing
+    ownCaretZoom = s.zoom
+    if (!ownCaretEnabled) { if (prevEnabled) clearOwnCaret() }
+    else if (ownCaretEl && (prevZoom !== s.zoom || !prevEnabled)) scheduleOwnCaret()
+  })
+  function clearOwnCaret() {
+    if (ownCaretRaf) { cancelAnimationFrame(ownCaretRaf); ownCaretRaf = 0 }
+    ownCaretOffset = ownCaretEdW = ownCaretEdH = -1
+    if (ownCaretEl) ownCaretEl.style.display = 'none'
+  }
+  function scheduleOwnCaret() {
+    if (ownCaretRaf || !ownCaretEl || !ownCaretActive) return
+    ownCaretRaf = requestAnimationFrame(paintOwnCaret)
+  }
+  // Walk highlights by UTF-16 offset, measure one next-character range and a fresh editor rect
+  // in one read phase, and validate scale, internal scroll and bounds before writing the bar.
+  function measureOwnCaret() {
+    if (!ownCaretEl || !ownCaretActive || !textarea || !highlights || !editor) return null
+    if (document.activeElement !== textarea || textarea.selectionStart !== textarea.selectionEnd) return null
+    const value = textarea.value
+    const offset = textarea.selectionStart
+    const expected = (value || placeholder) + '\n'
+    if (value !== shownValue || offset < 0 || offset > value.length || highlights.textContent !== expected) return null
+    const walker = document.createTreeWalker(highlights, NodeFilter.SHOW_TEXT)
+    let node: Text | null, target: Text | null = null, acc = 0, local = 0
+    while ((node = walker.nextNode() as Text | null)) {
+      const len = node.length
+      if (!len) continue
+      if (offset < acc + len) { target = node; local = offset - acc; break }
+      acc += len
+    }
+    if (!target || textarea.scrollTop !== 0 || textarea.scrollLeft !== 0) return null
+    const isZwsp = target.data[local] === '\u200B'
+    let end = local + 1
+    if (isZwsp) while (end < target.length && target.data[end] === '\u200B') end++
+    const range = document.createRange()
+    range.setStart(target, local)
+    range.setEnd(target, end)
+    const rect = range.getClientRects()[0]
+    const edRect = editor.getBoundingClientRect()
+    const zoom = ownCaretZoom
+    if (!rect || !Number.isFinite(zoom) || zoom <= 0) return null
+    const x = ((isZwsp ? rect.right : rect.left) - edRect.left) / zoom
+    const y = (rect.top - edRect.top) / zoom
+    const h = rect.height / zoom
+    const edW = edRect.width / zoom
+    const edH = edRect.height / zoom
+    if (![x, y, h, edW, edH].every(Number.isFinite) || h <= 0 || x < 0 || y < 0 || x + 2 > edW || y + h > edH)
+      return null
+    return { x, y, h, edW, edH, offset }
+  }
+  function paintOwnCaret() {
+    ownCaretRaf = 0
+    const m = measureOwnCaret()
+    if (!m || !ownCaretEl) return clearOwnCaret()
+    ownCaretOffset = m.offset
+    ownCaretEdW = m.edW
+    ownCaretEdH = m.edH
+    Object.assign(ownCaretEl.style, { left: `${m.x}px`, top: `${m.y}px`, height: `${m.h}px`, display: 'block' })
+  }
+  function attachOwnCaret(el: HTMLDivElement) {
+    ownCaretEl = el
+    let lastW = -1, lastH = -1
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(entries => {
+      const r = entries[entries.length - 1]?.contentRect
+      if (!r) return
+      const init = lastW < 0, changed = r.width !== lastW || r.height !== lastH
+      lastW = r.width; lastH = r.height
+      if (!init && changed && (Math.abs(r.width - ownCaretEdW) > 0.5 || Math.abs(r.height - ownCaretEdH) > 0.5))
+        scheduleOwnCaret()
+    }) : null
+    if (ro && editor) ro.observe(editor)
+    const fonts = document.fonts
+    fonts?.addEventListener?.('loadingdone', scheduleOwnCaret)
+    fonts?.ready?.then(() => ownCaretEl === el && scheduleOwnCaret())
+    scheduleOwnCaret()
+    return {
+      destroy() {
+        ro?.disconnect()
+        fonts?.removeEventListener?.('loadingdone', scheduleOwnCaret)
+        clearOwnCaret()
+        if (ownCaretEl === el) ownCaretEl = null
+      },
+    }
+  }
   // THE BACKDROP IS REDRAWN FOR A CHANGED TEXT, NOT FOR A MOVED CARET. updateTextDivs colours the
   // whole text again and replaces the backdrop's content, and it ran here after EVERY update of
   // the component. A move of the caret is such an update, since onSelectionChange writes the
@@ -1195,10 +1300,17 @@
   function onSelectionChange(marks: Event | boolean = true) {
     // NOTE: onSelectionChange can get invoked repeatedly for multiple textareas on the page (e.g. mindbox editor and item editors) even though the focus is on a specific textarea and the selection is not really changing for other textareas. We can easily filter such spurious calls by filtering by document.activeElement and textarea.selectionStart/End. Another more important problem is that onSelectionChange may fail to get invoked in certain situations in a browser and content dependent way: e.g. tail newline insertions can fail in Safari, and newlines preceding tail spaces on nonempty lines can fail in Chrome). This latter issue we can work around by invoking onSelectionChange from onInput, which is of course harmless if selection has not changed.
     if (!document.activeElement.isSameNode(textarea)) return
-    if (selectionStart != textarea.selectionStart || selectionEnd != textarea.selectionEnd) {
-      // console.debug('onSelectionChange', textarea.selectionStart, textarea.selectionEnd)
-      selectionStart = textarea.selectionStart
-      selectionEnd = textarea.selectionEnd
+    const start = textarea.selectionStart
+    const end = textarea.selectionEnd
+    const changed = selectionStart != start || selectionEnd != end
+    if (changed) {
+      // console.debug('onSelectionChange', start, end)
+      selectionStart = start
+      selectionEnd = end
+    }
+    if (ownCaretEl && (changed || start !== end || start !== ownCaretOffset)) {
+      if (start !== end) clearOwnCaret()
+      else scheduleOwnCaret()
     }
     if (marks && marksOff()) updateTextDivs()
   }
@@ -1289,13 +1401,15 @@
       })
     }
   })
-  let composing = false
   function onCompositionStart() {
     composing = true
+    ownCaretEnabled = false
+    clearOwnCaret()
     onCompositionChange(true)
   }
   function onCompositionEnd() {
     composing = false
+    ownCaretEnabled = ownCaretRequested
     editorText = insertZWSP(textarea.value)
     onCompositionChange(false, textarea.value)
     if (textarea) editorText = insertZWSP(textarea.value)
@@ -1318,6 +1432,8 @@
   }
 
   onDestroy(() => {
+    unsubOwnCaret?.()
+    clearOwnCaret()
     document.removeEventListener('selectionchange', onSelectionChange)
     if (composing) {
       composing = false
@@ -1345,6 +1461,9 @@
   <div class="backdrop" class:focused bind:this={backdrop} on:click={onBackdropClick}>
     <div bind:this={highlights}>{placeholder}</div>
   </div>
+  {#if ownCaretActive}
+    <div class="own-caret" aria-hidden="true" inert use:attachOwnCaret></div>
+  {/if}
   <!-- name="search": on the owner's iPhone the keyboard stopped offering credit cards in the app's text
        boxes once they carried this name (2026-12-17, tried with a reload); Safari reads several AutoFill
        signals and is documented to ignore autocomplete="off" -->
@@ -1363,6 +1482,7 @@
     on:focus={() => onFocused((focused = true))}
     on:blur={() => {
       const wasFocused = focused
+      clearOwnCaret()
       onFocused((focused = false))
       textarea.style.visibility = '' // hidden again, active element or not (see syncFocusVisibility)
       // a removed textarea blurs too, still connected at the event (Chromium): once the removal shows, note
@@ -1460,6 +1580,18 @@
   }
   .editor.focused > textarea {
     visibility: visible; /* see onBackdropClick for comments */
+  }
+  .own-caret {
+    position: absolute;
+    display: none;
+    width: 2px;
+    background: red;
+    pointer-events: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  :global(html.invert) .own-caret {
+    background: #0ff;
   }
   textarea:not(.editable) {
     cursor: auto; /* better for selection */

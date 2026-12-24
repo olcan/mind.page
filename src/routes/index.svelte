@@ -2872,6 +2872,7 @@
       itemsdiv.style.zoom = nextZoom
       appliedZoom = parseFloat(getComputedStyle(itemsdiv).zoom) || 1
       itemsdiv.style.setProperty('--zoom-factor', String(appliedZoom)) // (the `t` icon's inset, below, is divided by it)
+      ownCaret.update(s => (s.zoom === appliedZoom ? s : { ...s, zoom: appliedZoom }))
       // the first column's floor (in the styles) is for a window that has had a zoom (including a
       // nonempty startup setting that now resolves to 1, such as `calc(85%)` or `100%`), and stays
       // for it: a short page must still reach the header when a zoom is cleared or ignored. A window
@@ -6049,8 +6050,21 @@
     onError: e => console.error('last change error:', e),
   })
 
+  // Opt-in editor caret trial (/_caret on | off): route-local store shared via context,
+  // scoped to the owner's signed-in personal notebook and cleared on reset/account exit.
+  const ownCaret = writable({ enabled: false, zoom: 1 })
+  let ownCaretLeft = false
+  setContext('ownCaret', ownCaret)
+  const setOwnCaret = (enabled: boolean) =>
+    ownCaret.update(s => (s.enabled === enabled ? s : { ...s, enabled }))
+  const canUseOwnCaret = () =>
+    !ownCaretLeft && !fixed && !isSharedOrigin(hostname) && !hasScrollerUrlVeto(location.hostname, location.search) &&
+    signedin && !anonymous && user?.uid === PUBLISHER_UID &&
+    !(typeof window !== 'undefined' && (window as unknown as RelayWindowLike)._notification_account_left)
+
   function resetUser(clearCachedUser = true) {
     clearDeleteHolds()
+    setOwnCaret(false)
     lastChangeController.reset()
     user = null
     // NOTE: we do not modify secret since resetUser() is used for initialization in onAuthStateChanged
@@ -8291,6 +8305,10 @@
                 localStorage.removeItem('mindpage_zoom')
                 zoom = null // will affect next checkLayout call
               }
+              clearMindbox()
+              return
+            } else if (cmd == '/_caret' && (raw_args == 'on' || raw_args == 'off') && canUseOwnCaret()) {
+              setOwnCaret(raw_args == 'on')
               clearMindbox()
               return
             } else if (cmd == '/_narrate') {
@@ -11582,7 +11600,8 @@
     console.debug(`previewed ${item.name} from ${repo}/${path}`)
   }
 
-  import { onMount, onDestroy } from 'svelte'
+  import { onMount, onDestroy, setContext } from 'svelte'
+  import { writable } from 'svelte/store'
   import {
     canonicalizeHost,
     getHostDir,
@@ -13321,6 +13340,8 @@
             invalidateKeys: () => invalidateKeyState('external auth transition'),
             onAccountLeft: () => {
               clearDeleteHolds()
+              ownCaretLeft = true
+              setOwnCaret(false)
               lastChangeController.leaveAccount()
               if (confirmedUid) stopIngress('account left')
             },
@@ -16516,6 +16537,9 @@
     }
     textarea {
       caret-color: #0ff !important; /* maintain red (#f00) caret */
+    }
+    .own-caret {
+      background: #0ff !important; /* maintain red (#f00) own caret */
     }
   </style>
 {/if}
