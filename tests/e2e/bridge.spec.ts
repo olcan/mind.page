@@ -314,13 +314,23 @@ test("a reply's typeset math survives the item's re-renders through the element 
     const w = window as any
     const elem = window._item(label, true)!.elem!
     const frame = elem.querySelector('.vault-result')!
+    const unattributed = new Set<object>()
     w.__mc = {
       frame,
       frameMath: [...frame.querySelectorAll('mjx-container')],
       ownerMath: [...elem.querySelectorAll('mjx-container')].filter(c => !c.closest('.vault-result')),
       tex: 0,
+      unattributed,
       typesets: 0,
       invalidations: 0,
+    }
+    const allFromOtherItem = (elems: unknown): boolean => {
+      const chatElem = window._item(label, true)?.elem
+      if (!chatElem || !Array.isArray(elems) || elems.length === 0) return false
+      return elems.every((e: any) => {
+        const ownerEl = e?.closest?.('.item')
+        return !!ownerEl && ownerEl !== chatElem && !chatElem.contains(e)
+      })
     }
     // every _item() call hands out a FROZEN instance (index.svelte _item): the counter goes on the class
     const item = window._item(label, true)! as any
@@ -330,15 +340,39 @@ test("a reply's typeset math survives the item's re-renders through the element 
       if (this.id === item.id) w.__mc.invalidations++
       return invalidate.apply(this, args)
     }
+    // attribute TeX parsers and typesetPromise calls to CHAT (fail-closed: any unattributed parser
+    // or unscoped typesetPromise still counts): idle expandMacros() can re-render earlier lane
+    // fixtures with broken macros (e.g. #e2e_inert_math*), invalidating their caches and creating
+    // inert-frame TeX parsers unrelated to CHAT's navigation
     const constructors = w.MathJax.startup.constructors
     const TeX = constructors.tex
     constructors.tex = function (...args: unknown[]) {
-      w.__mc.tex++
-      return new TeX(...args)
+      const inst = new TeX(...args)
+      unattributed.add(inst)
+      return inst
+    }
+    const handlerProto = constructors.HTMLHandler.prototype
+    const createDoc = handlerProto.create
+    handlerProto.create = function (this: any, docNode: unknown, opts: any, ...rest: unknown[]) {
+      const doc = createDoc.call(this, docNode, opts, ...rest)
+      const inputJax = opts?.InputJax
+      const render = doc.render.bind(doc)
+      let seen = false
+      doc.render = () => {
+        if (!seen) {
+          seen = true
+          if (inputJax && unattributed.has(inputJax)) {
+            unattributed.delete(inputJax)
+            if (!allFromOtherItem(doc.options?.elements)) w.__mc.tex++
+          }
+        }
+        return render()
+      }
+      return doc
     }
     const typesetPromise = w.MathJax.typesetPromise
     w.MathJax.typesetPromise = (...args: unknown[]) => {
-      w.__mc.typesets++
+      if (!allFromOtherItem(args[0])) w.__mc.typesets++
       return typesetPromise(...args)
     }
   }, CHAT)
@@ -359,7 +393,7 @@ test("a reply's typeset math survives the item's re-renders through the element 
         frameRerendered: frame !== w.__mc.frame, // the premise: the item's html was re-rendered, the frame with it
         frameSame: frameMath.length === w.__mc.frameMath.length && frameMath.every((c, i) => c === w.__mc.frameMath[i] && c.isConnected),
         ownerSame: ownerMath.length === w.__mc.ownerMath.length && ownerMath.every((c, i) => c === w.__mc.ownerMath[i] && c.isConnected),
-        tex: w.__mc.tex,
+        tex: w.__mc.tex + w.__mc.unattributed.size,
         typesets: w.__mc.typesets,
         invalidations: w.__mc.invalidations,
         selected: [...frame.querySelectorAll('mark[data-tag]')].map(m => m.classList.contains('selected')),

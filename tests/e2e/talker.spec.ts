@@ -1137,19 +1137,30 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
   expect(unnamedIds.c).not.toBe('')
   await waitAllSaved(page)
 
+  const readMindbox = () =>
+    page.evaluate(() => {
+      const w = window as unknown as {
+        _voice_talk_target?: () => { id: string; unnamed?: boolean } | null
+        _mindboxDebounced?: boolean
+        _mindboxApplied?: string
+        _editor_change_pending?: boolean
+      }
+      const target = typeof w._voice_talk_target == 'function' ? w._voice_talk_target() : null
+      return {
+        target,
+        debounced: Boolean(w._mindboxDebounced),
+        pending: Boolean(w._editor_change_pending),
+        applied: w._mindboxApplied ?? null,
+      }
+    })
+
   const selectUnnamedTodo = async (id: string) => {
     await page.evaluate(targetId => {
       ;(window as unknown as { MindBox: { set: (q: string) => void } }).MindBox.set('id:' + targetId)
     }, id)
     await expect
-      .poll(() =>
-        page.evaluate(() => {
-          const fn = (window as unknown as { _voice_talk_target?: () => { id: string; unnamed?: boolean } | null })
-            ._voice_talk_target
-          return typeof fn == 'function' ? fn() : null
-        })
-      )
-      .toMatchObject({ id, unnamed: true })
+      .poll(readMindbox)
+      .toMatchObject({ target: { id, unnamed: true }, debounced: false, pending: false, applied: 'id:' + id })
   }
 
   // Select unnamed todo A, open via round button, press Tell me -> A gets default label and one child chat.
@@ -1210,6 +1221,19 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
       page.evaluate(() => (window as unknown as { _talker?: { state?: { thread?: { id?: string } | null } } })._talker?.state?.thread?.id ?? null)
     )
     .toBe(unnamedIds.c)
+  // Drain index.svelte's 1 s expansionRerankTimer (from <<user>> on #chat/vault/0/0 or A's child):
+  // it checks private editorChangePending, not _mindboxDebounced, so firing mid-click resets both fields.
+  await page.evaluate(aId => {
+    const w = window as unknown as { __item: (x: string) => { expanded: unknown }; _mindboxApplied?: string }
+    const aName = window._item(aId, true)?.name ?? ''
+    const child = (aName.startsWith('#') ? window._item(aName + '/0', true) : null) as
+      | ({ id: string; read?: (t?: string, o?: { eval_macros?: boolean }) => string } | null)
+    if (!child?.read) throw new Error('missing child chat for unnamed item A')
+    w.__item(child.id).expanded = null
+    child.read('', { eval_macros: true })
+    w._mindboxApplied = '__awaiting_expansion_rerank__'
+  }, unnamedIds.a)
+  await expect.poll(readMindbox).toMatchObject({ debounced: false, pending: false, applied: 'id:' + unnamedIds.c })
   await page.evaluate(b => {
     const w = window as unknown as { _mindboxDebounced?: boolean; _mindboxApplied?: string }
     w._mindboxDebounced = true
@@ -1218,9 +1242,15 @@ test('talker voice chat walk, reply TTS playback, hostile transcript narrowing, 
   await panel.getByRole('button', { name: 'Tell me about this', exact: true }).click()
   await expect(phase).toHaveText('Voice')
   await expect(statusEl).toHaveText("This item could not be given a label. Select it again, or give it a unique label.")
-  await page.evaluate(() => {
-    ;(window as unknown as { _mindboxDebounced?: boolean })._mindboxDebounced = false
+  expect(await readMindbox(), 'synthetic mismatch must still hold at Tell me click time').toMatchObject({
+    debounced: true,
+    applied: 'id:' + unnamedIds.b,
   })
+  await page.evaluate(c => {
+    const w = window as unknown as { _mindboxDebounced?: boolean; _mindboxApplied?: string }
+    w._mindboxDebounced = false
+    w._mindboxApplied = 'id:' + c
+  }, unnamedIds.c)
   const afterChanged = await page.evaluate(
     ({ b, c }) => ({
       bText: window._item(b, true)?.text ?? '',

@@ -3218,6 +3218,23 @@ test('the deleted item draws no sparkle, and the sign-out after its install agai
   await expect.poll(async () => (await hidden()).some(d => d.wrapper.name == reinstalled), { timeout: POLL_MS }).toBe(true)
   await watched(page, { name: AGENT, took: TOOK, state: 'watching' })
   await expect.poll(() => sparkle(page), { timeout: POLL_MS }).toEqual(shown(`${AGENT} is watching`))
+  // settle the earlier #vault delete, the reinstalled item write, and its hidden store on this
+  // page before voluntary /_signout (server-side checks can pass before the page receives its own
+  // write acknowledgments, leaving hasVoluntarySignOutWork() true)
+  await page.evaluate(() => window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)))
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          name =>
+            window.__items.every(
+              (i: any) => i.savedId && !i.saving && !i.saveTask && !i.unackedWrites?.length && i.text === i.savedText
+            ) && window.__hiddenSettled(name),
+          reinstalled
+        ),
+      { message: 'reinstalled #vault item and store settled on page before /_signout', timeout: POLL_MS }
+    )
+    .toBe(true)
   await page.evaluate(() => void window._create('/_signout', { command: true }))
   await expect.poll(() => page.evaluate(() => window._readonly === true && window._init_time > 0).catch(() => false), { timeout: 90_000 }).toBe(true)
   expect(await sparkle(page)).toMatchObject({ nodes: 0, styles: 0, menus: 0, layers: 0 })

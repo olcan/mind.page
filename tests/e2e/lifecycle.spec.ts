@@ -320,6 +320,7 @@ test('post-pagehide non-persisted return warns over a MindBox draft, ignores Ent
   await installDeferredFirstInstanceRead(page)
   await loadReturning(page)
   await instanceRecorded(page)
+  await waitAllItemsClean(page)
   const CLEAN = '#e2e_clean_probe_item clean saved item'
   await page.evaluate(text => void window._create(text), CLEAN)
   await expect.poll(() => saveState(page, '#e2e_clean_probe_item'), { timeout: 30_000 }).toEqual({
@@ -5055,6 +5056,26 @@ async function cleanupTestAccount(uid: string): Promise<number> {
 
 const dropSecrets = (page: Page) => page.evaluate(() => { localStorage.removeItem('mindpage_secret'); localStorage.removeItem('mindpage_key1') })
 const drainWrites = (page: Page) => page.evaluate(() => window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)))
+// Waits for startup /_welcome (or other async create) to land and every item to settle through
+// onSaveDone, then drains Firestore's queue (waitForPendingWrites misses writes not yet enqueued
+// by getDoc/encryptItem and resolves before post-ack async onSaveDone decryption clears saving).
+async function waitAllItemsClean(page: Page, minItems = 1): Promise<void> {
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          min =>
+            window.__items.length >= min &&
+            (window.__items as any[]).every(
+              it => !!it.savedId && !it.saving && !it.saveTask && !it.unackedWrites?.length && it.text == it.savedText
+            ),
+          minItems
+        ),
+      { timeout: 30_000 }
+    )
+    .toBe(true)
+  await drainWrites(page)
+}
 const afterModalKey = (page: Page) => page.evaluate(() => new Promise<void>(r => setTimeout(() => requestAnimationFrame(() => r()), 0)))
 const currentAuthUid = (page: Page) => page.evaluate(() => (window.firebase.auth.getAuth(window.firebase) as { currentUser?: { uid?: string } | null }).currentUser?.uid ?? null)
 
@@ -5138,6 +5159,7 @@ test('auth refusal mid-session and ask-first: holds reload for queued save, keep
       await enterPhraseModal(page, /Confirm your new secret phrase/, phrase, 'Confirm')
       await waitForApp(page)
       await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+      await waitAllItemsClean(page)
 
       const textA = '#ar_edit initial synced'
       const textB = '#ar_edit held intermediate B'
@@ -5282,6 +5304,7 @@ test('failed decryption on Reload: clears keys without marking notebook ready, r
     await page.evaluate(sec => { localStorage.setItem('mindpage_secret', sec); localStorage.setItem('mindpage_kdf', 'off') }, secretFor(u, phrase))
     await loadUser(page, u)
     await waitForApp(page)
+    await waitAllItemsClean(page)
     await page.evaluate(() => window._create('#ar_dec initial secret'))
     await waitWritesSettled(page, '#ar_dec')
     await drainWrites(page)
@@ -5363,7 +5386,7 @@ test('auth refusal departure: holds top-box draft and publisher edit, and auto-r
       await page.evaluate(sec => { localStorage.setItem('mindpage_secret', sec); localStorage.setItem('mindpage_kdf', 'off') }, secretFor(u, phrase))
       await loadUser(page, u)
       await waitForApp(page)
-      await drainWrites(page)
+      await waitAllItemsClean(page)
 
       // Part A (Mend 1a): top MindBox draft alone with every item clean holds reload and survives Later
       expect(

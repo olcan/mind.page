@@ -4,7 +4,7 @@ import { expect, test, type Page, type Request, type Route } from '@playwright/t
 import { FieldValue } from 'firebase-admin/firestore'
 import { isolateEmulatorWebChannelPosts, type WebChannelTransport } from './emulator_webchannel.js'
 import { OWED_STORE_CLEANUPS_KEY, parseOwedStoreCleanups } from '../../src/hidden_gc.js'
-import { ALICE, customToken, firestore, loadUser, secretFor, waitForApp, lanePort, laneProjectId, type TestUser } from './helpers.js'
+import { ALICE, customToken, firestore, loadUser, secretFor, waitForApp, waitWritesSettled, lanePort, laneProjectId, type TestUser } from './helpers.js'
 import { isPermissionError } from './permission_lines.js'
 // @ts-expect-error host.js is plain js shared with the node server, without a declaration file
 import { SHARED_LOCAL_HOST } from '../../src/host.js'
@@ -965,6 +965,7 @@ test("a save from the owner's own shared page updates its store rather than dupl
     .toMatchObject({
       attr: { shared: { keys: ['e2e-key'] } },
     })
+  await waitWritesSettled(page, '#e2e_shared')
   // a pre-existing store (saved from the main page): the shared-page saves below must update this
   // document, not duplicate it, even when the save itself triggers the phrase prompt
   const hiddenCount = async () =>
@@ -974,8 +975,18 @@ test("a save from the owner's own shared page updates its store rather than dupl
   // their stores behind. what this test is about is that the shared-page saves below UPDATE this
   // store rather than duplicating it
   const hiddenBefore = await hiddenCount()
+  const sharedId = (await savedId(page, '#e2e_shared'))!
   await page.evaluate(() => void (window._item('#e2e_shared')!.global_store._e2e_pre = 1))
   await expect.poll(hiddenCount, { timeout: 30_000 }).toBe(hiddenBefore + 1)
+  // wait for the page to receive its own hidden-store write acknowledgment: the server holds the
+  // document before the client ack clears hiddenPersistence.owesAppState(), so an immediate
+  // voluntary /_signout otherwise sees unsettled hidden state and raises the discard question
+  await expect
+    .poll(() => page.evaluate(name => window.__hiddenSettled(name), `global_store_${sharedId}`), {
+      message: '#e2e_shared store write settled on page before /_signout',
+      timeout: 30_000,
+    })
+    .toBe(true)
   const hiddenExpected = hiddenBefore + 1
   await page.evaluate(() => void window._create('/_signout', { command: true }))
   await expect(page.getByText('Stay Anonymous', { exact: true })).toBeVisible({ timeout: 60_000 })
