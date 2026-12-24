@@ -890,3 +890,92 @@ test('native shell handover and recovery: restored success and refusal, Later pl
   await enterDemo(page)
   expect(await page.evaluate(() => ({ ro: window._readonly, hasItems: (window.__items?.length ?? 0) > 0 }))).toEqual({ ro: true, hasItems: true })
 })
+
+test('marked native shell sign-in fits Reload bar inside safe area and keeps shell edges active through reload', async ({
+  context,
+  page,
+  browserName,
+}) => {
+  await clearFixtureDocs(FIXTURE.uid)
+  await page.setViewportSize({ width: 390, height: 844 })
+  const origin = ipOrigin()
+  const rootUrl = `${origin}/`
+  const coverViewport = 'width=device-width,initial-scale=1,maximum-scale=1,user-scalable=0,viewport-fit=cover'
+  if (browserName === 'chromium') await context.grantPermissions(['local-network-access'])
+  const cdp = browserName === 'chromium' ? await context.newCDPSession(page) : null
+  if (cdp) await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, left: 20, right: 40, bottom: 34 } })
+  let holdReload = false
+  await context.route('**/*', async route => {
+    const req = route.request()
+    if (req.resourceType() === 'document' && req.url() === rootUrl) {
+      if (holdReload) {
+        await route.abort('aborted')
+        return
+      }
+      const res = await route.fetch()
+      await route.fulfill({ response: res, body: (await res.text()).replace(/<html(?=[\s>])/, '<html data-mindpage-edges') })
+      return
+    }
+    await route.continue()
+  })
+  await installNativeBridge(context, { autoToken: syntheticIdToken(FIXTURE) })
+  await page.clock.install()
+  try {
+    await enterDemo(page, rootUrl)
+    expect(
+      await page.evaluate(() => ({
+        marked: document.documentElement.hasAttribute('data-mindpage-edges'),
+        translucent: document.documentElement.getAttribute('data-translucent'),
+        viewport: document.querySelector('meta[name="viewport"]')?.getAttribute('content'),
+      })),
+      'marked root active before sign-in',
+    ).toEqual({ marked: true, translucent: 'active', viewport: coverViewport })
+
+    holdReload = true
+    await page.locator('img.user').click()
+    await expect(page.locator('.signin-bar')).toContainText('Reloading…', { timeout: 15_000 })
+    await page.clock.fastForward(20_500)
+    await expect(page.locator('.signin-bar button')).toHaveText('Reload', { timeout: 5_000 })
+    if (cdp) {
+      const bar = await page.evaluate(() => {
+        const r = document.querySelector<HTMLElement>('.signin-bar')!.getBoundingClientRect()
+        return { left: Math.round(r.left), right: Math.round(r.right), bottom: Math.round(r.bottom) }
+      })
+      expect(bar.bottom, 'Reload bar clears bottom safe inset + 24px').toBeLessThanOrEqual(844 - 34 - 24)
+      expect(bar.left, 'Reload bar inside left safe inset').toBeGreaterThanOrEqual(20)
+      expect(bar.right, 'Reload bar inside right safe inset').toBeLessThanOrEqual(390 - 40)
+    }
+
+    holdReload = false
+    await Promise.all([page.waitForEvent('load'), page.locator('.signin-bar button').click()])
+    await waitForApp(page)
+    expect(
+      await page.evaluate(() => ({
+        uid: window._user?.uid,
+        ro: window._readonly,
+        marked: document.documentElement.hasAttribute('data-mindpage-edges'),
+        translucent: document.documentElement.getAttribute('data-translucent'),
+        viewport: [...document.querySelectorAll('meta[name="viewport"]')].map(m => m.getAttribute('content')),
+        overflowX: document.body.scrollWidth - document.body.clientWidth,
+        boxTop: Math.round(document.querySelector('.header-container')!.getBoundingClientRect().top),
+        userRight: Math.round(document.querySelector('.header .user')!.getBoundingClientRect().right),
+      })),
+      'marked native sign-in preserves edges across reload',
+    ).toEqual({
+      uid: FIXTURE.uid,
+      ro: false,
+      marked: true,
+      translucent: 'active',
+      viewport: [coverViewport],
+      overflowX: 0,
+      boxTop: cdp ? 59 : 0,
+      userRight: expect.any(Number),
+    })
+    if (cdp) {
+      const userRight = await page.evaluate(() => Math.round(document.querySelector('.header .user')!.getBoundingClientRect().right))
+      expect(userRight, 'signed-in avatar inside right safe inset').toBeLessThanOrEqual(390 - 40)
+    }
+  } finally {
+    await clearFixtureDocs(FIXTURE.uid)
+  }
+})

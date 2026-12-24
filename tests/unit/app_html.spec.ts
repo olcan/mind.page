@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 import { readFileSync } from 'fs'
+import { runInNewContext } from 'vm'
 
 // the app shell's script ORDER is what stops item code evaluating before the globals it uses exist:
 // kit's bootstrap is an inline import(), which unlike sapper's classic bundle tag is not
@@ -41,5 +42,54 @@ test('every required cdn loader is present, classic, parser-blocking, and above 
   for (const script of html.matchAll(/<script\b[^>]*\bsrc="(https:\/\/[^"]+)"[^>]*>/g)) {
     expect(script.index, `${script[1]} precedes the app container`).toBeLessThan(body)
     expect(script[0], `${script[1]} loads with CORS`).toMatch(/\bcrossorigin="anonymous"/)
+  }
+})
+
+test('shell-edges head script follows the single viewport tag, precedes styles and width probe, and activates only on marked top-level exact root', () => {
+  const vpMatch = html.match(/<meta name="viewport"(?=[\s/>])[^>]*>/g) ?? []
+  expect(vpMatch, 'single viewport meta tag').toHaveLength(1)
+  const vpTag = vpMatch[0]!
+  const vpEnd = html.indexOf(vpTag) + vpTag.length
+  const afterVp = html.slice(vpEnd)
+  const scriptMatch = afterVp.match(/^\s*<script>([\s\S]*?)<\/script>/)
+  expect(scriptMatch, 'inline shell-edges script immediately follows viewport tag').toBeTruthy()
+  const scriptEnd = vpEnd + scriptMatch![0].length
+  const noComments = html.replace(/<!--[\s\S]*?-->/g, m => ' '.repeat(m.length))
+  const firstStylesheet = noComments.search(/<link\b[^>]*\brel="stylesheet"[^>]*>/)
+  expect(firstStylesheet, 'first actual stylesheet link exists').toBeGreaterThan(-1)
+  expect(scriptEnd, 'precedes first actual stylesheet').toBeLessThan(firstStylesheet)
+  expect(scriptEnd, 'precedes width probe').toBeLessThan(html.indexOf('classic-scrollbars'))
+  const code = scriptMatch![1]
+  const base = 'width=device-width,initial-scale=1,maximum-scale=1,user-scalable=0'
+  const runCase = (opts: { marked?: boolean; href: string; origin?: string; framed?: boolean; build1?: boolean; viewport?: string }) => {
+    const attrs = new Map<string, string>()
+    if (opts.marked) attrs.set('data-mindpage-edges', '')
+    let vpContent = opts.viewport ?? base
+    const vpEl = { getAttribute: (k: string) => (k === 'content' ? vpContent : null), setAttribute: (k: string, v: string) => { if (k === 'content') vpContent = v } }
+    const dataset: Record<string, string> = {}
+    const selfObj: Record<string, unknown> = opts.build1 ? { webkit: { messageHandlers: { mindPageAuthV1: { postMessage() {} } } } } : {}
+    runInNewContext(code, {
+      self: selfObj,
+      top: opts.framed ? {} : selfObj,
+      location: { href: opts.href, origin: opts.origin ?? 'https://olcan.com' },
+      document: {
+        documentElement: { hasAttribute: (k: string) => attrs.has(k), dataset },
+        querySelector: (s: string) => (s === 'meta[name="viewport"]' ? vpEl : null),
+      },
+    })
+    return { viewport: vpContent, translucent: dataset.translucent ?? null }
+  }
+  expect(runCase({ marked: true, href: 'https://olcan.com/' }), 'marked root').toEqual({ viewport: `${base},viewport-fit=cover`, translucent: 'active' })
+  expect(runCase({ marked: true, href: 'https://olcan.com/#item/1' }), 'marked root with fragment').toEqual({ viewport: `${base},viewport-fit=cover`, translucent: 'active' })
+  expect(runCase({ marked: true, href: 'https://olcan.com/', viewport: `${base},viewport-fit=cover` }), 'idempotent cover append').toEqual({ viewport: `${base},viewport-fit=cover`, translucent: 'active' })
+  for (const [label, opts] of [
+    ['marked /?', { marked: true, href: 'https://olcan.com/?' }],
+    ['marked /?user=anonymous', { marked: true, href: 'https://olcan.com/?user=anonymous' }],
+    ['marked /t/', { marked: true, href: 'https://olcan.com/t/' }],
+    ['marked iframe', { marked: true, href: 'https://olcan.com/', framed: true }],
+    ['unmarked root', { marked: false, href: 'https://olcan.com/' }],
+    ['build 1 handler only', { marked: false, href: 'https://olcan.com/', build1: true }],
+  ] as const) {
+    expect(runCase(opts), label).toEqual({ viewport: base, translucent: null })
   }
 })

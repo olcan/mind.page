@@ -4,6 +4,22 @@
     <meta charset="utf-8" />
     <meta name="description" content="Secure private notebook for your mind." />
     <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=0" />
+    <script>
+      {
+        // native iOS shell opt-in (build 2+ sets `data-mindpage-edges` at document start):
+        // top-level exact root only (keeps fragments, excludes even `/?`); appends cover once
+        // and activates the translucent/edge rules before stylesheets or layout run
+        const root = document.documentElement
+        if (root.hasAttribute('data-mindpage-edges') && self === top && location.href.split('#')[0] === location.origin + '/') {
+          const vp = document.querySelector('meta[name="viewport"]')
+          const content = vp?.getAttribute('content') ?? ''
+          if (vp && !/(^|,)\s*viewport-fit=/i.test(content)) {
+            vp.setAttribute('content', content ? `${content},viewport-fit=cover` : 'viewport-fit=cover')
+          }
+          root.dataset.translucent = 'active'
+        }
+      }
+    </script>
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="theme-color" content="#111" />

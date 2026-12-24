@@ -1267,6 +1267,110 @@ test('chooser refuses Page mode when visualViewport height is more than 24 px be
   }
 })
 
+test('scroller chooser honors safe-area insets only in the marked active shell with full backdrop, scrolling card, and trusted tap', async ({
+  browser,
+  browserName,
+}) => {
+  const adminSnapshot = await snapshotAccount(ADMIN.uid)
+  let settling = false
+  let markEdges = false
+  const pageErrors: string[] = []
+  const isAbort = makeWebKitAbortFilter(browserName, () => settling)
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, userAgent: IPHONE_UA })
+  const page = await ctx.newPage()
+  page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+  try {
+    if (browserName === 'chromium') await ctx.grantPermissions(['local-network-access'])
+    await ctx.route('**/*', async route => {
+      const req = route.request()
+      const u = new URL(req.url())
+      if (markEdges && req.resourceType() === 'document' && u.pathname === '/' && u.search === '') {
+        const res = await route.fetch()
+        await route.fulfill({ response: res, body: (await res.text()).replace(/<html(?=[\s>])/, '<html data-mindpage-edges') })
+        return
+      }
+      await route.fallback()
+    })
+    const cdp = browserName === 'chromium' ? await ctx.newCDPSession(page) : null
+    if (cdp) await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, left: 59, right: 21, bottom: 34 } })
+
+    await prepareAdminPersonal(page, '/')
+    await expect.poll(() => page.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+
+    const readChooser = () =>
+      page.evaluate(id => {
+        const ov = document.getElementById(id)!
+        const card = ov.firstElementChild as HTMLElement
+        const cb = ov.querySelector<HTMLElement>('[data-scroller-opt="hide-top-edge"]')!
+        const ovR = ov.getBoundingClientRect()
+        const cR = card.getBoundingClientRect()
+        const cbR = cb.getBoundingClientRect()
+        return {
+          marked: document.documentElement.hasAttribute('data-mindpage-edges'),
+          translucent: document.documentElement.getAttribute('data-translucent'),
+          padLeft: getComputedStyle(ov).paddingLeft,
+          ov: { left: Math.round(ovR.left), top: Math.round(ovR.top), width: Math.round(ovR.width), height: Math.round(ovR.height) },
+          card: { left: Math.round(cR.left), right: Math.round(cR.right), top: Math.round(cR.top), bottom: Math.round(cR.bottom), scrollable: card.scrollHeight > card.clientHeight },
+          cbLeft: Math.round(cbR.left),
+        }
+      }, SCROLLER_CHOOSER_ID)
+
+    // 1. Unmarked control: overlay keeps 20px padding even when safe-area insets are non-zero
+    settling = true
+    const unmarked = await launchScroller(page)
+    const ctrl = await readChooser()
+    expect(ctrl.marked).toBe(false)
+    expect(ctrl.translucent).toBeNull()
+    expect(ctrl.padLeft, 'unmarked chooser keeps 20px padding').toBe('20px')
+    await unmarked.locator('[data-scroller-choice="body"]').tap()
+    await waitForApp(page)
+    settling = false
+
+    // 2. Marked active shell: portrait checkbox clears left strip, short landscape card fits [59, 306] & scrolls, trusted tap enters Page
+    markEdges = true
+    settling = true
+    const marked = await launchScroller(page)
+    const port = await readChooser()
+    expect([port.marked, port.translucent]).toEqual([true, 'active'])
+    expect(port.ov, 'portrait chooser backdrop stays full viewport').toEqual({ left: 0, top: 0, width: 390, height: 844 })
+    if (cdp) {
+      expect(port.card.left >= 59 && port.card.right <= 390 - 21 && port.card.top >= 59 && port.card.bottom <= 844 - 34, 'portrait card inside safe area').toBe(true)
+      expect(port.cbLeft, 'portrait first checkbox clears 59 px left strip').toBeGreaterThanOrEqual(59)
+    }
+
+    await page.setViewportSize({ width: 844, height: 340 })
+    await expect.poll(async () => (await readChooser()).ov.height).toBe(340)
+    const land = await readChooser()
+    expect(land.ov, 'short landscape chooser backdrop stays full viewport').toEqual({ left: 0, top: 0, width: 844, height: 340 })
+    expect(land.card.scrollable, 'short landscape chooser card scrolls').toBe(true)
+    if (cdp) {
+      expect(land.card.top >= 59 && land.card.bottom <= 340 - 34 && land.card.left >= 59 && land.card.right <= 844 - 21, 'short landscape card fits [59, 306] and side insets').toBe(true)
+    }
+    const pageBtn = marked.locator('[data-scroller-choice="page"]')
+    await pageBtn.scrollIntoViewIfNeeded()
+    if (cdp) {
+      const btnRect = await pageBtn.evaluate(el => {
+        const r = el.getBoundingClientRect()
+        return { top: Math.round(r.top), bottom: Math.round(r.bottom), left: Math.round(r.left), right: Math.round(r.right) }
+      })
+      expect(btnRect.top >= 59 && btnRect.bottom <= 340 - 34 && btnRect.left >= 59 && btnRect.right <= 844 - 21, 'scrolled Page button inside safe rect').toBe(true)
+    }
+    await pageBtn.tap()
+    await waitForApp(page)
+    settling = false
+    await expect(marked).toHaveCount(0)
+    expect(await page.evaluate(() => ({ mode: window._scroller_mode, marked: document.documentElement.hasAttribute('data-mindpage-edges'), t: document.documentElement.getAttribute('data-translucent') }))).toEqual({
+      mode: 'page',
+      marked: true,
+      t: 'active',
+    })
+    expect(pageErrors, 'no unexpected pageerrors').toEqual([])
+  } finally {
+    await ctx.close()
+    await cleanupAccount(adminSnapshot)
+  }
+})
+
 test('saved scroll position and Up/Down top entry survive an 85vh padding height change in both Body and Page mode', async ({
   browser,
   browserName,

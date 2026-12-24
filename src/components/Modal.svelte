@@ -977,6 +977,18 @@
   :global(html[data-scroller='page']) .background.visible :global(.modal .copy-fallback) {
     overscroll-behavior: contain;
   }
+  /* marked native shell: keep backdrop full-screen (including Page measured placement) while
+     bounding dialogs and their scrollable contents/actions inside the safe area on short screens */
+  :global(html[data-mindpage-edges][data-translucent='active']) .background {
+    box-sizing: border-box;
+    padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px)
+      env(safe-area-inset-left, 0px);
+  }
+  :global(html[data-mindpage-edges][data-translucent='active']) .background.visible .modal {
+    max-height: 100% !important;
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
   .modal {
     box-sizing: border-box;
     /* note we use css variables that can be modified in style attribute */

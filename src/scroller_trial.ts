@@ -533,9 +533,14 @@ export function showBrowserScrollerChooser(opts: ScrollerChooserOptions): Promis
       overlay.setAttribute('role', 'dialog')
       overlay.setAttribute('aria-modal', 'true')
       overlay.setAttribute('aria-labelledby', `${SCROLLER_CHOOSER_ID}-title`)
+      const root = document.documentElement
+      const shellEdges = !!root?.hasAttribute?.('data-mindpage-edges') && root?.dataset?.translucent === 'active'
+      const overlayPadding = shellEdges
+        ? 'padding:max(20px,env(safe-area-inset-top,0px)) max(20px,env(safe-area-inset-right,0px)) max(20px,env(safe-area-inset-bottom,0px)) max(20px,env(safe-area-inset-left,0px));'
+        : 'padding:20px;'
       overlay.style.cssText =
         'position:fixed;inset:0;z-index:2000;display:flex;align-items:center;justify-content:center;' +
-        'background:rgba(17,17,17,0.96);padding:20px;box-sizing:border-box;'
+        `background:rgba(17,17,17,0.96);${overlayPadding}box-sizing:border-box;`
 
       const card = document.createElement('div')
       card.style.cssText =

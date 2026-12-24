@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type BrowserContext, type CDPSession, type Page } from '@playwright/test'
 import { createHmac } from 'crypto'
 import { execSync, spawn } from 'child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
@@ -6,7 +6,8 @@ import { tmpdir } from 'os'
 import { createServer, type Server } from 'http'
 import { delimiter, join, resolve } from 'path'
 import { fileURLToPath } from 'url'
-import { ADMIN, ALICE, PROFILE_ONLY, firestore, waitForApp } from './helpers.js'
+import { ADMIN, ALICE, PROFILE_ONLY, firestore, secretFor, signIn, waitForApp } from './helpers.js'
+import { SCROLLER_PREF_KEY } from '../../src/scroller_trial.js'
 import { E2E_LANES, lanePort, laneProject } from '../../src/e2e_lanes.js'
 import { REWRITER, VENDOR_HOSTS } from '../../src/server/vendor_shell.js'
 import { getApps, initializeApp } from 'firebase-admin/app'
@@ -299,8 +300,9 @@ test.describe('pwa scopes', () => {
       expect(openHtmlTag(html, prefix), `${prefix} opening <html> has no translucent mark`).not.toContain(
         'data-translucent',
       )
-      expect(html, `${prefix} keeps original viewport`).toContain(`<meta name="viewport" content="${baseViewport}" />`)
-      expect(html, `${prefix} has no viewport-fit=cover`).not.toContain('viewport-fit=cover')
+      expect(html.match(/<meta name="viewport"(?=[\s/>])[^>]*>/g) ?? [], `${prefix} has exact single non-cover viewport tag`).toEqual([
+        `<meta name="viewport" content="${baseViewport}" />`,
+      ])
       expect(html, `${prefix} has no status bar style tag`).not.toContain('apple-mobile-web-app-status-bar-style')
     }
 
@@ -685,6 +687,583 @@ test.describe('pwa scopes', () => {
       expect(state.mark).toBe('active')
       expect(state.bodyHeight - state.innerHeight, 'innerHeight was held 82 px shorter than body during boot').toBe(82)
       expect(state.gap, 'first scroll landed within 2 px of header.offsetTop').toBeLessThanOrEqual(2)
+    } finally {
+      await context.close()
+    }
+  })
+
+  const routeMarkEdges = async (ctx: BrowserContext, browserName: string, pred: (u: URL) => boolean) => {
+    if (browserName === 'chromium') await ctx.grantPermissions(['local-network-access'])
+    await ctx.route('**/*', async route => {
+      const req = route.request()
+      if (req.resourceType() === 'document' && pred(new URL(req.url()))) {
+        const res = await route.fetch()
+        await route.fulfill({ response: res, body: (await res.text()).replace(/<html(?=[\s>])/, '<html data-mindpage-edges') })
+        return
+      }
+      await route.fallback()
+    })
+  }
+
+  // Shared geometry snapshot and clip-observer check for Body and Page
+  const geom = () => {
+    const rnd = (n: number) => Math.round(n) || 0
+    const items = document.querySelector('.items') as HTMLElement
+    const col = document.querySelector('.column:not(.hidden)') as HTMLElement
+    const cols = [...document.querySelectorAll<HTMLElement>('.column:not(.hidden)')].map(c => {
+      const r = c.getBoundingClientRect()
+      return { left: rnd(r.left), right: rnd(r.right), width: rnd(r.width) }
+    })
+    const boxR = document.querySelector('.header-container')!.getBoundingClientRect()
+    const padR = document.querySelector('.column:first-child .column-padding')!.getBoundingClientRect()
+    const edR = document.querySelector('.header .editor')!.getBoundingClientRect()
+    const userR = document.querySelector('.header .user')!.getBoundingClientRect()
+    const veilR = document.querySelector('.top-veil')?.getBoundingClientRect()
+    const sc = document.documentElement.getAttribute('data-scroller') === 'page' ? document.documentElement : document.body
+    return {
+      mode: window._scroller_mode,
+      initTime: window._init_time,
+      overflowX: sc.scrollWidth - sc.clientWidth,
+      cols,
+      boxRect: { left: rnd(boxR.left), right: rnd(boxR.right), top: rnd(boxR.top) },
+      padRect: { left: rnd(padR.left), right: rnd(padR.right) },
+      edLeft: rnd(edR.left),
+      userRight: rnd(userR.right),
+      veilRect: veilR ? { left: rnd(veilR.left), right: rnd(veilR.right), height: rnd(veilR.height) } : null,
+      topEdges: document.querySelectorAll('.top-edge').length,
+      topBand: items.style.getPropertyValue('--top-band'),
+      multiCol: items.classList.contains('multi-column'),
+      colLeft: rnd(col.getBoundingClientRect().left),
+      colRight: rnd(col.getBoundingClientRect().right),
+      htmlOverflow: getComputedStyle(document.documentElement).overflow,
+      bodyOverflow: getComputedStyle(document.body).overflow,
+    }
+  }
+
+  const assertClipRefreshOnTopInsetOnly = async (
+    target: Page,
+    cdp: CDPSession,
+    isPageMode: boolean,
+    baseInsets: { top: number; left: number; right: number; bottom: number },
+    nextTop: number,
+    label: string,
+  ) => {
+    await target.evaluate(pm => {
+      const sc = pm ? document.documentElement : document.body
+      sc.scrollTo(0, (document.querySelector('.header') as HTMLElement).offsetTop)
+      return new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r())))
+    }, isPageMode)
+    const hitCreate = () =>
+      target.evaluate(() => {
+        const r = (document.querySelector('.header .editor .buttons .create') as HTMLElement).getBoundingClientRect()
+        return {
+          cutPart: !!document.elementFromPoint(r.left + r.width / 2, r.top + 4)?.classList.contains('create'),
+          label: !!document.elementFromPoint(r.left + r.width / 2, r.bottom - 4)?.classList.contains('create'),
+        }
+      })
+    await target.evaluate(() => {
+      ;(document.querySelector('.header .editor .buttons') as HTMLElement).style.clipPath = 'inset(99% 0px 0px)'
+    })
+    expect(await hitCreate(), `${label}: sentinel blocks Create label before top inset changes`).toEqual({ cutPart: false, label: false })
+    await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { ...baseInsets, top: nextTop } })
+    await expect
+      .poll(hitCreate, { message: `${label}: veil observer refreshes clip on top-only inset change` })
+      .toEqual({ cutPart: false, label: true })
+  }
+
+  const assertBottomPaddingAndLastItem = async (
+    target: Page,
+    cdp: CDPSession,
+    isPageMode: boolean,
+    label: string,
+  ) => {
+    const readPadBottom = () => target.evaluate(() => parseFloat(getComputedStyle(document.querySelector('.items')!).paddingBottom))
+    const padWith34 = await readPadBottom()
+    await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, right: 0, bottom: 0, left: 0 } })
+    await expect.poll(async () => Math.round(padWith34 - (await readPadBottom())), `${label}: bottom padding delta matches 34px inset`).toBe(34)
+    await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, right: 0, bottom: 34, left: 0 } })
+    await expect.poll(async () => Math.round(await readPadBottom()), `${label}: bottom padding restored`).toBe(Math.round(padWith34))
+    const lastRect = await target.evaluate(pm => {
+      const sc = pm ? document.documentElement : document.body
+      const vis = [...document.querySelectorAll<HTMLElement>('.column:not(.hidden) .super-container:not(.hidden)')]
+      const last = vis[vis.length - 1]
+      const cur = last.getBoundingClientRect()
+      const wantTop = Math.max(0, Math.min(sc.scrollHeight - sc.clientHeight, sc.scrollTop + cur.bottom - (844 - 122)))
+      sc.scrollTo(0, wantTop)
+      const r = last.getBoundingClientRect()
+      return { top: Math.round(r.top), bottom: Math.round(r.bottom) }
+    }, isPageMode)
+    expect(lastRect.bottom, `${label}: last item clears 122 px bottom controls`).toBeLessThanOrEqual(844 - 122)
+    expect(lastRect.bottom, `${label}: last item stays visible below 59 px top bar`).toBeGreaterThan(59)
+  }
+
+  test('marked shell activates on exact root (with fragment) only, handles all four edges, capped bleed, inset changes without resize, zoom, recovery, and modals in Body', async ({
+    browser,
+    browserName,
+  }) => {
+    test.skip(browserName !== 'chromium', 'CDP Emulation.setSafeAreaInsetsOverride runs in Chromium; WebKit coverage is in the row below')
+    const baseViewport = 'width=device-width,initial-scale=1,maximum-scale=1,user-scalable=0'
+    const coverViewport = `${baseViewport},viewport-fit=cover`
+    const readHead = () => ({
+      marked: document.documentElement.hasAttribute('data-mindpage-edges'),
+      translucent: document.documentElement.getAttribute('data-translucent'),
+      viewport: [...document.querySelectorAll('meta[name="viewport"]')].map(m => m.getAttribute('content')),
+      statusBar: document.querySelectorAll('meta[name="apple-mobile-web-app-status-bar-style"]').length,
+      standalone: (navigator as Navigator & { standalone?: boolean }).standalone ?? null,
+    })
+
+    // 1. Negatives: build 1 (handler only, no marker), marked /?, and marked iframe stay dormant
+    const negCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+    try {
+      await negCtx.addInitScript(() => {
+        Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' })
+        Object.defineProperty(window, 'webkit', { value: { messageHandlers: { mindPageAuthV1: { postMessage: () => Promise.resolve({}) } } }, configurable: true })
+      })
+      await routeMarkEdges(negCtx, browserName, u => u.href.endsWith('/?'))
+      const negPage = await negCtx.newPage()
+      await negPage.goto('/')
+      await negPage.getByText('Stay Anonymous', { exact: true }).click({ timeout: 60_000 })
+      await waitForApp(negPage)
+      expect(await negPage.evaluate(readHead), 'build 1 with handler only stays unmarked and dormant').toEqual({
+        marked: false,
+        translucent: null,
+        viewport: [baseViewport],
+        statusBar: 0,
+        standalone: null,
+      })
+      expect([await negPage.locator('.top-veil').count(), await negPage.locator('.top-edge').count()]).toEqual([0, 1])
+
+      await negPage.goto('/?')
+      await negPage.getByText('Stay Anonymous', { exact: true }).click({ timeout: 60_000 })
+      await waitForApp(negPage)
+      expect(await negPage.evaluate(readHead), 'marked /? never activates').toEqual({
+        marked: true,
+        translucent: null,
+        viewport: [baseViewport],
+        statusBar: 0,
+        standalone: null,
+      })
+
+      const frameCtx = await browser.newContext({ viewport: { width: 390, height: 844 } })
+      try {
+        await routeMarkEdges(frameCtx, browserName, u => u.pathname === '/')
+        await frameCtx.route('**/_frame_host', route =>
+          route.fulfill({ contentType: 'text/html', body: '<!doctype html><iframe id="f" src="/"></iframe>' }),
+        )
+        const fp = await frameCtx.newPage()
+        await fp.goto('/_frame_host')
+        await expect
+          .poll(() =>
+            fp.frameLocator('#f').locator('html').evaluate(el => ({
+              m: el.hasAttribute('data-mindpage-edges'),
+              t: el.getAttribute('data-translucent'),
+              vp: el.ownerDocument.querySelector('meta[name="viewport"]')?.getAttribute('content') ?? null,
+            })),
+          )
+          .toEqual({ m: true, t: null, vp: baseViewport })
+      } finally {
+        await frameCtx.close()
+      }
+    } finally {
+      await negCtx.close()
+    }
+
+    // 2. Body scroller: portrait -> bottom delta/last item -> swapped sides -> 1450 capped bleed + 700px columns -> zoom -> clip -> zero -> recovery & short-screen modal
+    const bodyCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+    try {
+      await bodyCtx.addInitScript(() => Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' }))
+      await routeMarkEdges(bodyCtx, browserName, u => u.pathname === '/')
+      const page = await bodyCtx.newPage()
+      const cdp = await bodyCtx.newCDPSession(page)
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, right: 0, bottom: 34, left: 0 } })
+      await page.goto('/#shell_frag')
+      await waitForApp(page)
+
+      expect(await page.evaluate(readHead), 'marked /#shell_frag activates with cover and no status meta').toEqual({
+        marked: true,
+        translucent: 'active',
+        viewport: [coverViewport],
+        statusBar: 0,
+        standalone: null,
+      })
+      const initTime = await page.evaluate(() => window._init_time)
+      expect(await page.evaluate(geom), 'portrait Body geometry').toMatchObject({
+        mode: 'body',
+        overflowX: 0,
+        boxRect: { left: 0, right: 390, top: 59 },
+        padRect: { left: 0, right: 390 },
+        veilRect: { left: 0, right: 390, height: 59 },
+        topEdges: 0,
+      })
+      await page.touchscreen.tap(195, 25)
+      await page.waitForTimeout(80)
+      expect(await page.locator('.background.visible').count(), 'shell omits /t/ top-strip alert').toBe(0)
+      await page.locator('.header .backdrop').first().tap()
+      await expect(page.locator('#textarea-mindbox')).toBeFocused()
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+      await assertBottomPaddingAndLastItem(page, cdp, false, 'Body')
+
+      // Landscape with swapped asymmetric sides (NO resize between swaps)
+      await page.setViewportSize({ width: 844, height: 390 })
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, left: 59, right: 21, bottom: 21 } })
+      await page.evaluate(() => document.body.scrollTo(0, (document.querySelector('.header') as HTMLElement).offsetTop))
+      await expect.poll(() => page.evaluate(() => Math.round(document.querySelector('.column:not(.hidden)')!.getBoundingClientRect().left))).toBe(59)
+      const landA = await page.evaluate(geom)
+      expect(landA).toMatchObject({ overflowX: 0, initTime, boxRect: { left: 0, right: 844, top: 0 }, padRect: { left: 0, right: 844 }, colLeft: 59 })
+      expect(landA.colRight).toBeLessThanOrEqual(844 - 21)
+      expect(landA.edLeft).toBeGreaterThanOrEqual(59)
+      expect(landA.userRight).toBeLessThanOrEqual(844 - 21)
+
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, left: 21, right: 59, bottom: 21 } })
+      await expect.poll(() => page.evaluate(() => Math.round(document.querySelector('.column:not(.hidden)')!.getBoundingClientRect().left))).toBe(21)
+      const landB = await page.evaluate(geom)
+      expect(landB).toMatchObject({ overflowX: 0, initTime, boxRect: { left: 0, right: 844, top: 0 }, colLeft: 21 })
+      expect(landB.colRight).toBeLessThanOrEqual(844 - 59)
+      expect(landB.edLeft).toBeGreaterThanOrEqual(21)
+      expect(landB.userRight).toBeLessThanOrEqual(844 - 59)
+
+      // 1450x600 zoom 1: wait for inset change before measuring capped single-column full-bleed header/padding, then 700px 2-col switch without resize
+      await page.setViewportSize({ width: 1450, height: 600 })
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, left: 59, right: 21, bottom: 0 } })
+      await expect
+        .poll(() => page.evaluate(() => [document.querySelectorAll('.column:not(.hidden)').length, Math.round(document.querySelector('.column:not(.hidden)')!.getBoundingClientRect().left)]))
+        .toEqual([1, 59])
+      const capBody = await page.evaluate(geom)
+      expect(capBody, 'Body 1450x600 zoom 1 keeps 1000px reading cap while header & strip bleed to 1450').toMatchObject({
+        overflowX: 0,
+        cols: [{ left: 59, right: 1059, width: 1000 }],
+        boxRect: { left: 0, right: 1450 },
+        padRect: { left: 0, right: 1450 },
+        userRight: 1054,
+      })
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, left: 20, right: 20, bottom: 0 } })
+      await expect.poll(() => page.evaluate(() => document.querySelectorAll('.column:not(.hidden)').length)).toBe(2)
+      const mc = await page.evaluate(geom)
+      expect(mc.multiCol, 'multi-column active at 1410 usable').toBe(true)
+      expect(mc.cols[0].left, 'multi-column keeps 8px left gutter + 20px inset').toBe(28)
+      expect(mc.cols[1].right, 'multi-column keeps right inset + 8px gutter').toBeLessThanOrEqual(1450 - 20 - 8)
+      expect(mc.overflowX, 'multi-column no overflow').toBe(0)
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, left: 59, right: 21, bottom: 0 } })
+      await expect
+        .poll(() => page.evaluate(() => [document.querySelectorAll('.column:not(.hidden)').length, Math.round(document.querySelector('.column:not(.hidden)')!.getBoundingClientRect().left)]))
+        .toEqual([1, 59])
+      expect(await page.evaluate(geom), 'returning to 1 col at 1450 keeps full-bleed right').toMatchObject({
+        boxRect: { left: 0, right: 1450 },
+        padRect: { left: 0, right: 1450 },
+        userRight: 1054,
+      })
+
+      // /_zoom 0.75 at 669x844, then top-inset-only clip refresh, then zero inset
+      await page.setViewportSize({ width: 669, height: 844 })
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, left: 59, right: 21, bottom: 34 } })
+      await page.evaluate(() => document.body.scrollTo(0, (document.querySelector('.header') as HTMLElement).offsetTop))
+      const runZoom = async (cmd: string, expected: string) => {
+        await page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
+        await page.locator('#textarea-mindbox').fill(cmd)
+        await page.locator('#textarea-mindbox').press('Shift+Enter')
+        await expect.poll(() => page.evaluate(() => getComputedStyle(document.querySelector('.items')!).zoom)).toBe(expected)
+        await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+      }
+      await runZoom('/_zoom 0.75', '0.75')
+      await expect.poll(() => page.evaluate(() => Math.round(document.querySelector('.header-container')!.getBoundingClientRect().top))).toBe(59)
+      const zg = await page.evaluate(geom)
+      expect(zg).toMatchObject({ overflowX: 0, boxRect: { left: 0, right: 669, top: 59 }, padRect: { left: 0, right: 669 }, veilRect: { left: 0, right: 669, height: 59 }, colLeft: 59 })
+      expect(zg.colRight).toBeLessThanOrEqual(669 - 21)
+      expect(zg.edLeft).toBeGreaterThanOrEqual(59)
+      expect(zg.userRight).toBeLessThanOrEqual(669 - 21)
+      expect(
+        await page.evaluate(() => {
+          const r = (document.querySelector('.header .editor .buttons .create') as HTMLElement).getBoundingClientRect()
+          return !!document.elementFromPoint(r.left + r.width / 2, r.bottom - 4)?.classList.contains('create')
+        }),
+        'zoomed Create button hit below veil',
+      ).toBe(true)
+      await runZoom('/_zoom', '1')
+
+      await assertClipRefreshOnTopInsetOnly(page, cdp, false, { top: 59, left: 59, right: 21, bottom: 34 }, 40, 'Body')
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, left: 0, right: 0, bottom: 0 } })
+      await expect.poll(() => page.evaluate(() => Math.round(document.querySelector('.header-container')!.getBoundingClientRect().top))).toBe(0)
+      expect(await page.evaluate(geom), 'zero inset returns to edge').toMatchObject({ initTime, overflowX: 0, colLeft: 0, veilRect: { left: 0, right: 669, height: 0 } })
+
+      // Short-screen modal + recovery banner (.pagehide-note) actual bounds, button hit, keyboard clearance & live bottom inset change
+      await page.setViewportSize({ width: 844, height: 340 })
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, left: 59, right: 21, bottom: 34 } })
+      await page.evaluate(() => {
+        window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false }))
+        window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: false }))
+      })
+      const modal = page.locator('.background.visible .modal')
+      await expect(modal).toBeVisible({ timeout: 5_000 })
+      const mBox = await page.evaluate(() => {
+        const bg = document.querySelector('.background.visible')!.getBoundingClientRect()
+        const m = document.querySelector('.background.visible .modal')!.getBoundingClientRect()
+        return { bg: { left: Math.round(bg.left), top: Math.round(bg.top), width: Math.round(bg.width), height: Math.round(bg.height) }, m: { left: Math.round(m.left), right: Math.round(m.right), top: Math.round(m.top), bottom: Math.round(m.bottom) } }
+      })
+      expect(mBox.bg, 'Body modal backdrop spans full screen').toEqual({ left: 0, top: 0, width: 844, height: 340 })
+      expect(mBox.m.top >= 59 && mBox.m.bottom <= 340 - 34 && mBox.m.left >= 59 && mBox.m.right <= 844 - 21, 'Body modal inside safe rect').toBe(true)
+      await modal.getByText('Later', { exact: true }).click()
+      await expect(page.locator('.pagehide-note')).toBeVisible({ timeout: 5_000 })
+
+      const readRecovery = () =>
+        page.evaluate(() => {
+          const note = document.querySelector<HTMLElement>('.pagehide-note')!
+          const btn = note.querySelector<HTMLElement>('button')!
+          const nr = note.getBoundingClientRect()
+          const br = btn.getBoundingClientRect()
+          const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2)
+          return {
+            left: Math.round(nr.left),
+            right: Math.round(nr.right),
+            bottom: Math.round(nr.bottom),
+            fromBottom: Math.round(window.innerHeight - nr.bottom),
+            btnTop: Math.round(br.top),
+            btnBottom: Math.round(br.bottom),
+            btnLeft: Math.round(br.left),
+            btnRight: Math.round(br.right),
+            btnHit: hit === btn || !!hit?.closest('.pagehide-note button'),
+          }
+        })
+      // Short landscape 844x340 recovery button itself is inside safe area and hittable
+      const shortRec = await readRecovery()
+      expect(shortRec.btnHit, 'short-landscape recovery button hittable').toBe(true)
+      expect(shortRec.btnTop >= 59 && shortRec.btnBottom <= 340 - 34 && shortRec.btnLeft >= 59 && shortRec.btnRight <= 844 - 21, 'short-landscape recovery button in safe rect').toBe(true)
+
+      await page.setViewportSize({ width: 390, height: 844 })
+      await expect.poll(async () => (await readRecovery()).fromBottom).toBe(130)
+      const noteDown = await readRecovery()
+      expect(noteDown.bottom, 'recovery note clears two 44px rows + 34px bottom inset (122px)').toBeLessThanOrEqual(844 - 122)
+      expect(noteDown.left >= 59 && noteDown.right <= 390 - 21 && noteDown.btnHit, 'portrait recovery note & button in safe sides').toBe(true)
+      // Simulated keyboard 300px: greater obstruction wins (344px from bottom, NOT 344 + 34)
+      await page.evaluate(() => {
+        const v = window.visualViewport!
+        Object.defineProperty(v, 'height', { configurable: true, get: () => 544 })
+        Object.defineProperty(v, 'offsetTop', { configurable: true, get: () => 0 })
+        v.dispatchEvent(new Event('resize'))
+      })
+      await expect.poll(async () => (await readRecovery()).fromBottom, 'keyboard uses greater obstruction with no double home gap').toBe(344)
+      await page.evaluate(() => {
+        const v = window.visualViewport!
+        delete (v as any).height
+        delete (v as any).offsetTop
+        v.dispatchEvent(new Event('resize'))
+      })
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, left: 0, right: 0, bottom: 0 } })
+      await expect.poll(async () => (await readRecovery()).fromBottom, 'bottom inset 0 drops floor back to 96px without resize').toBe(96)
+    } finally {
+      await bodyCtx.close()
+    }
+
+  })
+
+  test('marked shell in Page mode handles all four edges, capped zoom bleed, top-only clip, bottom clearance, and measured modal cover', async ({
+    browser,
+    browserName,
+  }) => {
+    test.skip(browserName !== 'chromium', 'CDP Emulation.setSafeAreaInsetsOverride runs in Chromium; WebKit coverage is in the row below')
+    const db = firestore()
+    const [origUser, origItems, origInst] = await Promise.all([
+      db.collection('users').doc(ADMIN.uid).get(),
+      db.collection('items').where('user', '==', ADMIN.uid).get(),
+      db.collection('instances').where('user', '==', ADMIN.uid).get(),
+    ])
+    const keepItems = new Set(origItems.docs.map(d => d.id))
+    const keepInst = new Set(origInst.docs.map(d => d.id))
+    const pageCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+    try {
+      const now = Date.now()
+      await Promise.all([
+        db.collection('items').doc('shell-edges-pg-1').set({ user: ADMIN.uid, text: '#_pin #shell_pg_1\n<div style="height:400px">page item 1</div>', time: now }),
+        db.collection('items').doc('shell-edges-pg-2').set({ user: ADMIN.uid, text: '#_pin #shell_pg_2\n<div style="height:400px">page item 2</div>', time: now - 1000 }),
+      ])
+      const adminSecret = secretFor(ADMIN, 'shell-edges-page')
+      await pageCtx.addInitScript(
+        ([uid, sec, prefKey]) => {
+          Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' })
+          if (window === window.top && location.protocol.startsWith('http')) {
+            localStorage.setItem('mindpage_secret', sec)
+            localStorage.setItem('mindpage_kdf', 'off')
+            localStorage.setItem('mindpage_user', JSON.stringify({ uid }))
+            localStorage.setItem(prefKey, JSON.stringify({ v: 1, hideTopEdge: true, hideModalBackdrop: false, attempt: null }))
+          }
+        },
+        [ADMIN.uid, adminSecret, SCROLLER_PREF_KEY] as const,
+      )
+      await routeMarkEdges(pageCtx, browserName, u => u.pathname === '/')
+      const p = await pageCtx.newPage()
+      const cdp = await pageCtx.newCDPSession(p)
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, right: 0, bottom: 34, left: 0 } })
+      await signIn(p, ADMIN, '/')
+      await waitForApp(p)
+      await p.reload()
+      await waitForApp(p)
+
+      const pg0 = await p.evaluate(geom)
+      expect(pg0, 'Page mode keeps html/body scroll owners, no top-band, full-bleed header/veil').toMatchObject({
+        mode: 'page',
+        htmlOverflow: 'auto',
+        bodyOverflow: 'visible',
+        topBand: '',
+        topEdges: 0,
+        overflowX: 0,
+        boxRect: { left: 0, right: 390, top: 59 },
+        veilRect: { left: 0, right: 390, height: 59 },
+      })
+      const pInit = pg0.initTime
+      await p.locator('.header .backdrop').first().tap()
+      await expect(p.locator('#textarea-mindbox')).toBeFocused()
+      await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+      await assertBottomPaddingAndLastItem(p, cdp, true, 'Page')
+
+      await p.setViewportSize({ width: 844, height: 340 })
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, left: 59, right: 21, bottom: 34 } })
+      await p.evaluate(() => document.documentElement.scrollTo(0, (document.querySelector('.header') as HTMLElement).offsetTop))
+      await expect.poll(() => p.evaluate(() => Math.round(document.querySelector('.column:not(.hidden)')!.getBoundingClientRect().left))).toBe(59)
+      const pgSideA = await p.evaluate(geom)
+      expect(pgSideA).toMatchObject({ initTime: pInit, overflowX: 0, boxRect: { left: 0, right: 844 }, padRect: { left: 0, right: 844 }, colLeft: 59 })
+      expect(pgSideA.edLeft >= 59 && pgSideA.userRight <= 844 - 21).toBe(true)
+
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, left: 21, right: 59, bottom: 34 } })
+      await expect.poll(() => p.evaluate(() => Math.round(document.querySelector('.column:not(.hidden)')!.getBoundingClientRect().left))).toBe(21)
+      const pgSideB = await p.evaluate(geom)
+      expect(pgSideB).toMatchObject({ initTime: pInit, overflowX: 0, boxRect: { left: 0, right: 844 }, colLeft: 21 })
+      expect(pgSideB.userRight).toBeLessThanOrEqual(844 - 59)
+
+      // Page clip refresh on top-inset-only change (left/right/bottom held fixed at 59/21/34)
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, left: 59, right: 21, bottom: 34 } })
+      await expect.poll(() => p.evaluate(() => Math.round(document.querySelector('.column:not(.hidden)')!.getBoundingClientRect().left))).toBe(59)
+      await assertClipRefreshOnTopInsetOnly(p, cdp, true, { top: 59, left: 59, right: 21, bottom: 34 }, 40, 'Page')
+
+      // Page 844x340 zoom 0.75: capped 1000 local px (750 screen px) column keeps avatar at 805 while header & strip bleed to 844
+      await p.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
+      await p.locator('#textarea-mindbox').fill('/_zoom 0.75')
+      await p.locator('#textarea-mindbox').press('Shift+Enter')
+      await expect.poll(() => p.evaluate(() => getComputedStyle(document.querySelector('.items')!).zoom)).toBe('0.75')
+      await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+      const pgZoom = await p.evaluate(geom)
+      expect(pgZoom, 'Page 844x340 zoom 0.75 keeps 750px capped column and full-bleed 844 header/strip').toMatchObject({
+        initTime: pInit,
+        overflowX: 0,
+        cols: [{ left: 59, right: 809, width: 750 }],
+        boxRect: { left: 0, right: 844 },
+        padRect: { left: 0, right: 844 },
+        userRight: 805,
+      })
+      await p.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
+      await p.locator('#textarea-mindbox').fill('/_zoom')
+      await p.locator('#textarea-mindbox').press('Shift+Enter')
+      await expect.poll(() => p.evaluate(() => getComputedStyle(document.querySelector('.items')!).zoom)).toBe('1')
+      await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, left: 0, right: 0, bottom: 0 } })
+      await expect.poll(() => p.evaluate(() => Math.round(document.querySelector('.column:not(.hidden)')!.getBoundingClientRect().left))).toBe(0)
+      expect((await p.evaluate(geom)).initTime, 'Page zero inset keeps same document').toBe(pInit)
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, left: 59, right: 21, bottom: 34 } })
+
+      // Long modal in scrolled Page mode on short screen (844x340): full measured cover, zero scrollHeight growth, bounded scrollable modal
+      const beforeScrollH = await p.evaluate(() => {
+        document.documentElement.scrollTo(0, (document.querySelector('.header') as HTMLElement).offsetTop + 40)
+        return document.documentElement.scrollHeight
+      })
+      await p.evaluate(() => {
+        const lines = Array.from({ length: 40 }, (_, i) => `Short-screen modal line ${i + 1}`).join('\n\n')
+        ;(window as any)._modal(lines, { confirm: 'Done', cancel: 'Cancel', style: 'max-height: calc(100dvh - 20px); overflow-y: auto' })
+      })
+      await expect(p.locator('.background.visible .modal')).toBeVisible({ timeout: 5_000 })
+      const pm = await p.evaluate(() => {
+        const bg = document.querySelector<HTMLElement>('.background.visible')!
+        const m = document.querySelector<HTMLElement>('.background.visible .modal')!
+        m.scrollTop = m.scrollHeight
+        const bgR = bg.getBoundingClientRect()
+        const mR = m.getBoundingClientRect()
+        const btnR = m.querySelector('.button.confirm')!.getBoundingClientRect()
+        return {
+          pos: getComputedStyle(bg).position,
+          scrollH: document.documentElement.scrollHeight,
+          bg: { left: Math.round(bgR.left), top: Math.round(bgR.top), width: Math.round(bgR.width), height: Math.round(bgR.height) },
+          m: { top: Math.round(mR.top), bottom: Math.round(mR.bottom), scrollable: m.scrollHeight > m.clientHeight },
+          btnInSafe: btnR.top >= 59 && btnR.bottom <= 340 - 34,
+        }
+      })
+      expect(pm.pos, 'Page cover stays position:absolute').toBe('absolute')
+      expect(pm.scrollH, 'Page cover does not extend scrollHeight').toBeLessThanOrEqual(beforeScrollH + 1)
+      expect(pm.bg, 'Page modal backdrop stays full screen').toEqual({ left: 0, top: 0, width: 844, height: 340 })
+      expect(pm.m.scrollable && pm.m.top >= 59 && pm.m.bottom <= 340 - 34 && pm.btnInSafe, 'Page modal bounded, scrollable, actionable').toBe(true)
+      await p.locator('.background.visible .modal .button.confirm').click()
+      await expect(p.locator('.background.visible')).toHaveCount(0)
+    } finally {
+      await pageCtx.close()
+      const [curItems, curInst] = await Promise.all([
+        db.collection('items').where('user', '==', ADMIN.uid).get(),
+        db.collection('instances').where('user', '==', ADMIN.uid).get(),
+      ])
+      await Promise.all([
+        ...curItems.docs.filter(d => !keepItems.has(d.id)).map(d => d.ref.delete()),
+        ...curInst.docs.filter(d => !keepInst.has(d.id)).map(d => d.ref.delete()),
+        origUser.exists ? db.collection('users').doc(ADMIN.uid).set(origUser.data()!) : Promise.resolve(),
+      ])
+    }
+  })
+
+  test('focused WebKit shell-edges activation, negatives, and short-screen modal without Chromium emulation', async ({
+    browser,
+    browserName,
+  }) => {
+    const baseViewport = 'width=device-width,initial-scale=1,maximum-scale=1,user-scalable=0'
+    const coverViewport = `${baseViewport},viewport-fit=cover`
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true })
+    try {
+      await routeMarkEdges(context, browserName, u => u.pathname === '/')
+      const page = await context.newPage()
+      await page.goto('/#wk')
+      await waitForApp(page)
+      expect(
+        await page.evaluate(() => ({
+          marked: document.documentElement.hasAttribute('data-mindpage-edges'),
+          translucent: document.documentElement.getAttribute('data-translucent'),
+          viewport: [...document.querySelectorAll('meta[name="viewport"]')].map(m => m.getAttribute('content')),
+          statusBar: document.querySelectorAll('meta[name="apple-mobile-web-app-status-bar-style"]').length,
+          veil: document.querySelectorAll('.top-veil').length,
+          probe: document.querySelectorAll('.edge-probe').length,
+          overflowX: document.body.scrollWidth - document.body.clientWidth,
+        })),
+        'WebKit marked root activates head, veil, probe, and zero overflow',
+      ).toEqual({
+        marked: true,
+        translucent: 'active',
+        viewport: [coverViewport],
+        statusBar: 0,
+        veil: 1,
+        probe: 1,
+        overflowX: 0,
+      })
+      await page.locator('.header .backdrop').first().tap()
+      await expect(page.locator('#textarea-mindbox')).toBeFocused()
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+      await page.setViewportSize({ width: 669, height: 320 })
+      await page.evaluate(() => {
+        const lines = Array.from({ length: 30 }, (_, i) => `WebKit modal line ${i + 1}`).join('\n\n')
+        ;(window as any)._modal(lines, { confirm: 'OK', cancel: 'Cancel', style: 'max-height: 90vh; overflow-y: auto' })
+      })
+      await expect(page.locator('.background.visible .modal')).toBeVisible({ timeout: 5_000 })
+      const wkModal = await page.evaluate(() => {
+        const m = document.querySelector<HTMLElement>('.background.visible .modal')!
+        const r = m.getBoundingClientRect()
+        return { top: Math.round(r.top), bottom: Math.round(r.bottom), scrollable: m.scrollHeight > m.clientHeight }
+      })
+      expect(wkModal.scrollable && wkModal.top >= 0 && wkModal.bottom <= 320, 'WebKit short-screen modal bounded and scrollable').toBe(true)
+      await page.locator('.background.visible .modal .button.confirm').click()
+      await expect(page.locator('.background.visible')).toHaveCount(0)
+
+      await page.goto('/?')
+      await page.getByText('Stay Anonymous', { exact: true }).click({ timeout: 60_000 })
+      await waitForApp(page)
+      expect(
+        await page.evaluate(() => ({
+          marked: document.documentElement.hasAttribute('data-mindpage-edges'),
+          translucent: document.documentElement.getAttribute('data-translucent'),
+          viewport: document.querySelector('meta[name="viewport"]')?.getAttribute('content'),
+        })),
+        'WebKit marked /? stays dormant',
+      ).toEqual({ marked: true, translucent: null, viewport: baseViewport })
     } finally {
       await context.close()
     }
