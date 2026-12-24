@@ -2983,6 +2983,40 @@ test('plain width-change turn rule (always on): Body and Page modes, MindBox and
     const itemsBeforeBox = await page.evaluate(() => ((window as any).__items as any[]).length)
     turnWarns.length = 0
     await installBlurCounter('textarea-mindbox')
+    const pinchSteps = await page.evaluate(() => {
+      const view = window.visualViewport!
+      const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
+      const keys = document.querySelector<HTMLElement>('[data-key-buttons="keyboard"]')
+      const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      const kb = (window as any)._key_buttons
+      const props = ['width', 'height', 'scale'] as const
+      const saved = props.map(k => [k, Object.getOwnPropertyDescriptor(view, k)] as const)
+      const cur = { scale: 1, width: 402, height: 538 }
+      for (const k of props) Object.defineProperty(view, k, { configurable: true, get: () => cur[k] })
+      const steps: [number, number, number][] = [
+        [1.03, 353, 472],
+        [402 / 312, 312, 418],
+        [1.29, 293, 392],
+        [1.29, 293, 637],
+        [1.29, 293, 392],
+      ]
+      try {
+        return steps.map(([scale, width, height]) => {
+          Object.assign(cur, { scale, width, height })
+          view.dispatchEvent(new Event('resize'))
+          return [kb?.shown ?? null, bar?.hidden ?? true, keys?.hidden ?? true, document.activeElement === ta, ta.selectionStart, ta.selectionEnd, (window as any).__ptBlurCount?.() ?? -1]
+        })
+      } finally {
+        for (const [k, d] of saved) {
+          if (d) Object.defineProperty(view, k, d)
+          else delete (view as any)[k]
+        }
+        view.dispatchEvent(new Event('resize'))
+      }
+    })
+    const kbPinch = ['keyboard', true, false, true, 5, 10, 0]
+    const mainPinch = ['main', false, true, true, 5, 10, 0]
+    expect(pinchSteps, `${tag}/mindbox/pinch: stays keyboard across pinch drift and handles zoomed close/reopen`).toEqual([kbPinch, kbPinch, kbPinch, mainPinch, kbPinch])
     await page.setViewportSize({ width: 404, height: 874 })
     await waitFrames()
     expect(await readBlurCount(), `${tag}/mindbox/tol: 0 blurs on +2 px`).toBe(0)
