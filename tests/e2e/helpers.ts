@@ -48,6 +48,8 @@ declare global {
     _measure_top_band?: () => number
     _reader_scroll_seq?: number
     _last_reader_scroll_time?: number
+    readonly _dialog_ms?: number
+    readonly _warn_diagnostic?: (line: string) => void
     _autodep_parent: (opts: {
       label: string
       text: string

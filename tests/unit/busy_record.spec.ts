@@ -14,23 +14,27 @@ import {
   BUSY_WINDOW_MS,
   cleanBusyLabel,
   createBusyRecord,
+  createDialogTimer,
   formatBusyLine,
 } from '../../src/busy_record.js'
 import { labelTextOf } from '../../src/child_tags.js'
 import { createConsoleRecord, sanitizeText, type ConsoleKey } from '../../src/console_record.js'
 
-function harness(opts: { hidden?: boolean; ringSize?: number } = {}) {
+function harness(opts: { hidden?: boolean; ringSize?: number; box?: boolean } = {}) {
   let t = 0
   let clockReads = 0
   let hidden = opts.hidden ?? false
   const warns: string[] = []
+  const now = () => {
+    clockReads++
+    return t
+  }
+  const timer = opts.box ? createDialogTimer(now) : null
   const rec = createBusyRecord({
-    now: () => {
-      clockReads++
-      return t
-    },
+    now,
     warn: line => warns.push(line),
     isHidden: () => hidden,
+    boxMs: timer?.ms,
     ringSize: opts.ringSize,
   })
   const run = (label: string, ms: number) => {
@@ -38,10 +42,12 @@ function harness(opts: { hidden?: boolean; ringSize?: number } = {}) {
     t += ms
     rec.end()
   }
+  const box = (ms: number) => timer!.time(() => { t += ms; return false })
   return {
     rec,
     warns,
     run,
+    box,
     get t() {
       return t
     },
@@ -343,6 +349,14 @@ const postInitConsoleSlice = extractRoute(
   /          let replay = true, replayUid: string \| null = null[\s\S]*?\n          replay = false/,
   'post-init console wrapper and replay'
 )
+const replaceDialogSlice = extractRoute(
+  /  if \(isClient\) \{\n    const replace_dialog = method => \{[\s\S]*?\n  \}/,
+  'replace_dialog setup'
+)
+const warnDiagnosticPropSlice = extractRoute(
+  /    Object\.defineProperty\(window, '_warn_diagnostic', \{[\s\S]*?\n    \}\)/,
+  '_warn_diagnostic property'
+)
 
 const routeCompiled = ts.transpileModule(
   `let consoleLog: any[] = []
@@ -386,7 +400,15 @@ ${startupConsoleSlice}
   const finishConsoleMount = () => {
 ${postInitConsoleSlice}
   }
+  const installDialogs = (window: any, ios: boolean) => {
+    const isClient = true
+${replaceDialogSlice}
+  }
+  const installWarnDiagnostic = (window: any) => {
+${warnDiagnosticPropSlice}
+  }
   return {
+    dialogTimer,
     busyRecord,
     busyItemLabel,
     warnDiagnostic,
@@ -396,6 +418,8 @@ ${postInitConsoleSlice}
     _item,
     installStartupConsole,
     finishConsoleMount,
+    installDialogs,
+    installWarnDiagnostic,
   }`,
   { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, removeComments: true } }
 ).outputText
@@ -414,6 +438,7 @@ const routeHarnessFactory = new Function(
   'invalidateElemCache',
   'labelTextOf',
   'createBusyRecord',
+  'createDialogTimer',
   'consoleRecord',
   'getUser',
   routeCompiled.replace(/\buser\?\.uid\b/g, 'getUser()?.uid')
@@ -498,6 +523,7 @@ function createRouteHarness() {
     () => {},
     labelTextOf,
     createBusyRecord,
+    createDialogTimer,
     consoleRecord,
     () => currentUser
   )
@@ -560,28 +586,41 @@ test('fault 1 regression: busy line reaches native warn and consoleRecord once, 
   })
   await h.drainMicrotasks()
 
+  const diagWin: Record<string, any> = {}
+  h.route.installWarnDiagnostic(diagWin)
+  const diagDesc = Object.getOwnPropertyDescriptor(diagWin, '_warn_diagnostic')
+  expect(diagDesc).toMatchObject({ writable: false, configurable: false })
+
+  const expectedTicker = 'key buttons: the page did not respond for 1050 ms, until 12:00:00; box 1250 ms since tick'
   h.route._item('idB').invoke(() => {
     h.t += 1200
   })
+  diagWin._warn_diagnostic(expectedTicker)
+  diagWin._warn_diagnostic('')
+  diagWin._warn_diagnostic(123)
   h.fakeConsole.warn('ordinary-sentinel')
   releaseA()
   await runA
   await h.drainMicrotasks()
 
-  const expectedBusy = 'app: busy 1200 ms: #İstanbul/İzmir%c%s%o x1 1200 ms'
-  expect(itemA.blocks._log, 'item A receives the ordinary empty-stack sentinel').toBe('WARNING: ordinary-sentinel')
+  const expectedBusy = 'app: busy 1200 ms: #İstanbul/İzmir%c%s%o x1 1200 ms (box 0 ms)'
+  expect(itemA.blocks._log, 'item A receives only the ordinary empty-stack sentinel').toBe('WARNING: ordinary-sentinel')
   expect(itemA.blocks._log, 'busy line never enters item A log').not.toContain('app: busy')
+  expect(itemA.blocks._log, 'ticker diagnostic never enters item A log').not.toContain('; box ')
   expect(itemA.blocks._log, 'item B label never leaks into item A log').not.toContain('İstanbul')
 
-  expect(h.nativeWarns, 'native console gets busy line (1 arg) and sentinel once each').toEqual([
+  expect(h.nativeWarns, 'native console gets busy line, ticker diagnostic, and sentinel once each').toEqual([
     [expectedBusy],
+    [expectedTicker],
     ['ordinary-sentinel'],
   ])
   expect(h.consoleRecord.lines.map(l => ({ level: l.level, item: l.item, text: l.text }))).toEqual([
     { level: 'warn', item: null, text: expectedBusy },
+    { level: 'warn', item: null, text: expectedTicker },
     { level: 'warn', item: null, text: 'ordinary-sentinel' },
   ])
   expect(sanitizeText(expectedBusy)).toBe(expectedBusy)
+  expect(sanitizeText(expectedTicker)).toBe(expectedTicker)
 
   // Part B: startup replay — order preserved, no double native warn, and uid ownership respected
   const hBoot = createRouteHarness()
@@ -600,7 +639,7 @@ test('fault 1 regression: busy line reaches native warn and consoleRecord once, 
   expect(hBoot.nativeWarns.length, 'replay never double-emits to native console').toBe(3)
   expect(hBoot.consoleRecord.lines.map(l => l.text)).toEqual([
     'early-pre-user',
-    'app: busy 1200 ms: #early x1 1200 ms',
+    'app: busy 1200 ms: #early x1 1200 ms (box 0 ms)',
     'early-cached-A',
   ])
   expect(hBoot.route.consoleLog.map((e: any) => e.text), 'busy line never enters consoleLog on replay').toEqual([
@@ -608,11 +647,13 @@ test('fault 1 regression: busy line reaches native warn and consoleRecord once, 
     'early-cached-A',
   ])
 
-  // Generic diagnostic line via warnDiagnostic reaches native warn + consoleRecord (item: null), never consoleLog
+  // Generic diagnostic line via _warn_diagnostic reaches native warn + consoleRecord (item: null), never consoleLog
   const hDiag = createRouteHarness()
   hDiag.user = { uid: 'uid-owner' }
   hDiag.route.installStartupConsole()
-  hDiag.route.warnDiagnostic('scroller body pending')
+  const bootDiagWin: Record<string, any> = {}
+  hDiag.route.installWarnDiagnostic(bootDiagWin)
+  bootDiagWin._warn_diagnostic('scroller body pending')
   expect(hDiag.nativeWarns).toEqual([['scroller body pending']])
   hDiag.route.finishConsoleMount()
   expect(hDiag.nativeWarns.length, 'replay never double-emits diagnostic line').toBe(1)
@@ -684,7 +725,7 @@ test('point 6 regression: dispatch_task and start time synchronous pre-await bod
   await h.flushTimers()
   expect(stackInsideTask, 'evalStack stays unchanged (empty) inside dispatch_task func').toEqual([])
   expect(doneOut).toBe('ok')
-  expect(h.nativeWarns).toEqual([['app: busy 1200 ms: #task_item x1 1200 ms']])
+  expect(h.nativeWarns).toEqual([['app: busy 1200 ms: #task_item x1 1200 ms (box 0 ms)']])
 
   // 2. Async dispatch_task func: times ONLY pre-await sync body, never across pending promise
   h.t += BUSY_QUIET_MS
@@ -707,7 +748,7 @@ test('point 6 regression: dispatch_task and start time synchronous pre-await bod
   }
   await h.flushTimers()
   // Warning emitted already at the first await — BEFORE the promise resolves!
-  expect(h.nativeWarns).toEqual([['app: busy 1100 ms: #task_item x1 1100 ms']])
+  expect(h.nativeWarns).toEqual([['app: busy 1100 ms: #task_item x1 1100 ms (box 0 ms)']])
   h.t += 5000 // pending wait time must NOT be timed
   resolveAsyncTask()
   await h.drainMicrotasks()
@@ -731,7 +772,7 @@ test('point 6 regression: dispatch_task and start time synchronous pre-await bod
   }
   await h.flushTimers()
   expect((caughtErr as Error)?.message).toBe('task-failed')
-  expect(h.nativeWarns).toEqual([['app: busy 1300 ms: #task_item x1 1300 ms']])
+  expect(h.nativeWarns).toEqual([['app: busy 1300 ms: #task_item x1 1300 ms (box 0 ms)']])
 
   // 4. _Item.start(async_func): times ONLY pre-await sync body, never across pending promise
   h.t += BUSY_QUIET_MS
@@ -745,7 +786,7 @@ test('point 6 regression: dispatch_task and start time synchronous pre-await bod
     return 'start-out'
   })
   await h.drainMicrotasks()
-  expect(h.nativeWarns).toEqual([['app: busy 1250 ms: #async_item x1 1250 ms']])
+  expect(h.nativeWarns).toEqual([['app: busy 1250 ms: #async_item x1 1250 ms (box 0 ms)']])
   h.t += 5000 // pending wait time must NOT be timed
   resolveStart()
   expect(await startPromise).toBe('start-out')
@@ -795,4 +836,238 @@ test('busy_record module references no browser or Node globals and fixed step la
     expect(step.startsWith('#')).toBe(false)
     expect(step.startsWith('id:')).toBe(false)
   }
+})
+
+test('dialog timer and route replace_dialog: nested reentry, throws, recovery, clock failures, plain call, iOS warning outside timer, and pre-init placement', () => {
+  // Placement check: after ios init and before initialization executor (covers alert(server_error))
+  const iosPos = routeSource.indexOf('const ios = isIOS()')
+  const dlgPos = routeSource.indexOf('const replace_dialog = method =>')
+  const initPos = routeSource.indexOf('let initialization')
+  expect(iosPos).toBeGreaterThan(0)
+  expect(dlgPos).toBeGreaterThan(iosPos)
+  expect(initPos).toBeGreaterThan(dlgPos)
+  expect(routeSource).toContain("Object.defineProperty(window, '_dialog_ms', { get: () => dialogTimer.ms() })")
+
+  // Pure timer: nested reentry, throwing inner/outer + recovery, throwing/non-finite/decreasing clock
+  let t = 100
+  let clockMode: 'ok' | 'throwStart' | 'throwEnd' | 'nan' | 'back' = 'ok'
+  let calls = 0
+  const timer = createDialogTimer(() => {
+    calls++
+    if (clockMode === 'throwStart' && calls % 2 === 1) throw new Error('clock-start')
+    if (clockMode === 'throwEnd' && calls % 2 === 0) throw new Error('clock-end')
+    if (clockMode === 'nan') return NaN
+    return t
+  })
+  // Nested reentry counts outer span once (not inner + outer)
+  const nestedOut = timer.time(() => {
+    t += 200
+    const inner = timer.time(() => {
+      t += 300
+      return false
+    })
+    t += 100
+    return inner
+  })
+  expect(nestedOut).toBe(false)
+  expect(timer.ms()).toBe(600)
+
+  // Throwing inner + outer cleans up depth in finally and recovers on the next call
+  expect(() =>
+    timer.time(() => {
+      t += 50
+      timer.time(() => {
+        t += 150
+        throw new Error('inner-boom')
+      })
+    })
+  ).toThrow('inner-boom')
+  expect(timer.ms()).toBe(800)
+  expect(timer.time(() => { t += 100; return null })).toBeNull()
+  expect(timer.ms()).toBe(900)
+
+  // Failed timing reads never prevent the call or mask return/exception, and recover cleanly
+  calls = 0
+  clockMode = 'throwStart'
+  expect(timer.time(() => { t += 250; return false })).toBe(false)
+  expect(timer.ms()).toBe(900)
+  calls = 0
+  clockMode = 'throwEnd'
+  expect(() => timer.time(() => { t += 250; throw new Error('orig-err') })).toThrow('orig-err')
+  expect(timer.ms()).toBe(900)
+  clockMode = 'nan'
+  expect(timer.time(() => { t += 250; return 'ok' })).toBe('ok')
+  expect(timer.ms()).toBe(900)
+  clockMode = 'ok'
+  expect(timer.time(() => { t -= 50; return 'back' })).toBe('back')
+  expect(timer.ms()).toBe(900)
+  expect(timer.time(() => { t += 150; return 'recovered' })).toBe('recovered')
+  expect(timer.ms()).toBe(1050)
+
+  // Real route replace_dialog across alert, confirm, prompt
+  const h = createRouteHarness()
+  const seen: { method: string; recv: unknown; argCount: number; args: unknown[] }[] = []
+  const fakeWin: Record<string, any> = {
+    alert(...args: unknown[]) {
+      seen.push({ method: 'alert', recv: this, argCount: arguments.length, args })
+      h.t += 400
+      String(args[0]) // triggers toString coercion inside native alert
+      return undefined
+    },
+    confirm(...args: unknown[]) {
+      seen.push({ method: 'confirm', recv: this, argCount: arguments.length, args })
+      h.t += 300
+      return false
+    },
+    prompt(...args: unknown[]) {
+      seen.push({ method: 'prompt', recv: this, argCount: arguments.length, args })
+      h.t += 200
+      return null
+    },
+  }
+  const origWarn = h.fakeConsole.warn
+  h.fakeConsole.warn = (...args: unknown[]) => {
+    h.t += 500 // iOS warning must stay outside the timer
+    origWarn(...args)
+  }
+  h.route.installDialogs(fakeWin, true)
+
+  // Borrowed confirm discards receiver, preserves false, keeps iOS warn outside timer
+  const borrowed = { c: fakeWin.confirm }
+  expect(borrowed.c('q')).toBe(false)
+  expect(h.route.dialogTimer.ms()).toBe(300)
+  expect(seen[0]).toEqual({ method: 'confirm', recv: undefined, argCount: 1, args: ['q'] })
+
+  // Prompt preserves 0-arg call and null return
+  expect(fakeWin.prompt()).toBeNull()
+  expect(h.route.dialogTimer.ms()).toBe(500)
+  expect(seen[1]).toEqual({ method: 'prompt', recv: undefined, argCount: 0, args: [] })
+
+  // String coercion reentry into confirm counts outer alert span once
+  expect(
+    fakeWin.alert({
+      toString() {
+        fakeWin.confirm('nested')
+        return 'coerced'
+      },
+    })
+  ).toBeUndefined()
+  // Outer alert (+400) + nested iOS warn (+500 inside outer alert) + nested confirm (+300) = 1200 once
+  expect(h.route.dialogTimer.ms()).toBe(1700)
+  expect(h.nativeWarns.length).toBe(4)
+})
+
+test('busy record with boxMs: earlier-piece example, trigger sum not inflated, gap, expiry, eviction, 4th label, single rounding, zero extra clock reads', () => {
+  // 1. Box time is NOT added to trigger sum: 600 ms piece with 500 ms box stays silent (< 1,000 ms)
+  const hQuiet = harness({ box: true })
+  hQuiet.rec.start('#work')
+  hQuiet.t += 100
+  hQuiet.box(500)
+  hQuiet.rec.end()
+  expect(hQuiet.warns).toEqual([])
+  // A piece with no dialog still reads clock exactly twice
+  const readsBefore = hQuiet.clockReads
+  hQuiet.rec.start('#nodlg')
+  hQuiet.t += 50
+  hQuiet.rec.end()
+  expect(hQuiet.clockReads - readsBefore).toBe(2)
+
+  // 2. Feedback example: 700 ms box in first piece + 400 ms search -> busy 1100 ms and (box 700 ms)
+  const hEx = harness({ box: true })
+  hEx.rec.start('#first')
+  hEx.box(700)
+  hEx.rec.end()
+  expect(hEx.warns).toEqual([])
+  hEx.rec.start(BUSY_STEPS.search)
+  hEx.t += 400
+  hEx.rec.end()
+  expect(hEx.warns).toEqual(['app: busy 1100 ms: #first x1 700 ms; search x1 400 ms (box 700 ms)'])
+
+  // 3. Single 4.9 s call keeps full duration and box time
+  hEx.t += BUSY_QUIET_MS
+  hEx.rec.start('#click')
+  hEx.box(4900)
+  hEx.rec.end()
+  expect(hEx.warns[1]).toBe('app: busy 4900 ms: #click x1 4900 ms (box 4900 ms)')
+
+  // 4. Dialog in gap between pieces contributes 0 and does not trigger
+  const hGap = harness({ box: true })
+  hGap.rec.start('#a')
+  hGap.t += 600
+  hGap.rec.end()
+  hGap.box(1200) // between pieces!
+  expect(hGap.warns).toEqual([])
+  hGap.rec.start('#b')
+  hGap.t += 500
+  hGap.rec.end()
+  expect(hGap.warns).toEqual(['app: busy 1100 ms: #a x1 600 ms; #b x1 500 ms (box 0 ms)'])
+
+  // 5. Expiry: earlier piece with box slides out after 2 s -> later burst says (box 0 ms)
+  const hExp = harness({ box: true })
+  hExp.rec.start('#old')
+  hExp.box(500)
+  hExp.rec.end()
+  hExp.t += BUSY_WINDOW_MS + 1
+  hExp.rec.start('#fresh')
+  hExp.t += 1000
+  hExp.rec.end()
+  expect(hExp.warns).toEqual(['app: busy 1000 ms: #fresh x1 1000 ms (box 0 ms)'])
+
+  // 6. Eviction: oldest slot's box time drops out when ring capacity is exceeded
+  const hEvict = harness({ box: true, ringSize: 3 })
+  hEvict.rec.start('#p0'); hEvict.box(300); hEvict.rec.end() // evicted when #p3 enters
+  hEvict.rec.start('#p1'); hEvict.t += 300; hEvict.rec.end()
+  hEvict.rec.start('#p2'); hEvict.t += 200; hEvict.box(100); hEvict.rec.end()
+  expect(hEvict.warns).toEqual([]) // 300 + 300 + 300 = 900
+  hEvict.rec.start('#p3'); hEvict.t += 400; hEvict.rec.end() // live: p1(300,0) + p2(300,100) + p3(400,0) = 1000
+  expect(hEvict.warns).toEqual(['app: busy 1000 ms: #p3 x1 400 ms; #p1 x1 300 ms; #p2 x1 300 ms (box 100 ms)'])
+
+  // 7. Labels outside top 3 contribute box time, and fractional box deltas round once
+  const hTop = harness({ box: true })
+  hTop.rec.start('#first'); hTop.t += 350; hTop.rec.end()
+  hTop.rec.start('#second'); hTop.box(300.4); hTop.rec.end()
+  hTop.rec.start('#third'); hTop.t += 200; hTop.rec.end()
+  hTop.rec.start('#fourth'); hTop.box(150.4); hTop.rec.end() // 4th label (omitted from top 3); 300.4 + 150.4 = 450.8 -> 451
+  expect(hTop.warns).toEqual(['app: busy 1001 ms: #first x1 350 ms; #second x1 300 ms; #third x1 200 ms (box 451 ms)'])
+})
+
+test('formatBusyLine with box suffix: budgets both suffixes under 200 units and produces all six synthetic shapes', () => {
+  const longEntries = [
+    { label: cleanBusyLabel('e'.repeat(30) + '\u{1F600}' + 'z'.repeat(10)), count: 1234, ms: 60000 },
+    { label: cleanBusyLabel('#' + 'b'.repeat(50)), count: 2345, ms: 40000 },
+    { label: cleanBusyLabel('#' + 'c'.repeat(50)), count: 3456, ms: 23456 },
+  ]
+  const bothLong = formatBusyLine(123456, longEntries, true, 78900)
+  expect(bothLong.length).toBeLessThanOrEqual(BUSY_LINE_MAX)
+  expect(bothLong.endsWith(' (box 78900 ms) (window hidden)')).toBe(true)
+  expect(/[\p{Cc}\p{Cs}]/u.test(bothLong)).toBe(false)
+  expect(sanitizeText(bothLong)).toBe(bothLong)
+
+  const zeroLong = formatBusyLine(123456, longEntries, false, 0)
+  expect(zeroLong.length).toBeLessThanOrEqual(BUSY_LINE_MAX)
+  expect(zeroLong.endsWith(' (box 0 ms)')).toBe(true)
+  expect(sanitizeText(zeroLong)).toBe(zeroLong)
+
+  // Six synthetic shapes for reader parity (absent, zero, positive x visible, hidden)
+  const sample = [
+    { label: '#work', count: 1, ms: 700 },
+    { label: BUSY_STEPS.search, count: 1, ms: 400 },
+  ]
+  const shapes = [
+    formatBusyLine(1100, sample, false),
+    formatBusyLine(1100, sample, true),
+    formatBusyLine(1100, sample, false, 0),
+    formatBusyLine(1100, sample, true, 0),
+    formatBusyLine(1100, sample, false, 700),
+    formatBusyLine(1100, sample, true, 700),
+  ]
+  expect(shapes).toEqual([
+    'app: busy 1100 ms: #work x1 700 ms; search x1 400 ms',
+    'app: busy 1100 ms: #work x1 700 ms; search x1 400 ms (window hidden)',
+    'app: busy 1100 ms: #work x1 700 ms; search x1 400 ms (box 0 ms)',
+    'app: busy 1100 ms: #work x1 700 ms; search x1 400 ms (box 0 ms) (window hidden)',
+    'app: busy 1100 ms: #work x1 700 ms; search x1 400 ms (box 700 ms)',
+    'app: busy 1100 ms: #work x1 700 ms; search x1 400 ms (box 700 ms) (window hidden)',
+  ])
+  for (const s of shapes) expect(sanitizeText(s)).toBe(s)
 })

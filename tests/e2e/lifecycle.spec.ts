@@ -4442,11 +4442,14 @@ test('busy-time warning: keeps item logs clean, strips prose after İ, names dis
   const cleanLabel = '#İstanbul/İzmir%c%s%o'
   const pageErrors: string[] = []
   const busyWarns: { text: string; argsCount: number }[] = []
+  const tickerWarns: { text: string; argsCount: number }[] = []
+  const tickerSample = 'key buttons: the page did not respond for 1050 ms, until 12:00:00; box 1250 ms since tick'
   page.on('pageerror', e => pageErrors.push(e.message))
   page.on('console', msg => {
-    if (msg.type() === 'warning' && msg.text().includes('app: busy ')) {
-      busyWarns.push({ text: msg.text(), argsCount: msg.args().length })
-    }
+    if (msg.type() !== 'warning') return
+    if (msg.text().includes('app: busy ')) busyWarns.push({ text: msg.text(), argsCount: msg.args().length })
+    if (msg.text().includes('key buttons: the page did not respond'))
+      tickerWarns.push({ text: msg.text(), argsCount: msg.args().length })
   })
 
   await writeAliceItem(
@@ -4463,6 +4466,16 @@ test('busy-time warning: keeps item logs clean, strips prose after İ, names dis
   let cleanupRefusals = 0
 
   try {
+    await page.addInitScript(() => {
+      const origConfirm = window.confirm.bind(window)
+      window.confirm = ((msg?: string) => {
+        if (msg === 'e2e-box-secret-question' && typeof (window as any).__advanceBusyClock === 'function') {
+          ;(window as any).__advanceBusyClock(700)
+          return false
+        }
+        return origConfirm(msg)
+      }) as typeof window.confirm
+    })
     await loadReturning(page)
     const instanceId = await instanceRecorded(page)
     await expect
@@ -4512,20 +4525,49 @@ test('busy-time warning: keeps item logs clean, strips prose after İ, names dis
     }, holderId)
     await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseBusyHolder === 'function'), { timeout: 15_000 }).toBe(true)
 
-    await page.evaluate(bId => {
-      console.warn('e2e-busy-sentinel')
-      ;(window as any).__busyTaskDone = false
-      const t = (window._item(bId) as any).dispatch_task(
-        'busy_probe',
-        () => {
-          ;(window as any).__advanceBusyClock(1200)
-        },
-        0
-      )
-      t._on_done = () => {
-        ;(window as any).__busyTaskDone = true
+    const dialogAccessor = await page.evaluate(() => {
+      const desc = Object.getOwnPropertyDescriptor(window, '_dialog_ms')
+      const diagDesc = Object.getOwnPropertyDescriptor(window, '_warn_diagnostic')
+      return {
+        before: window._dialog_ms,
+        hasGetter: typeof desc?.get === 'function',
+        hasSetter: desc?.set !== undefined,
+        configurable: desc?.configurable,
+        hasWarnDiag: typeof diagDesc?.value === 'function',
+        warnDiagWritable: diagDesc?.writable,
+        warnDiagConfigurable: diagDesc?.configurable,
       }
-    }, busyId)
+    })
+    expect(dialogAccessor, 'read-only _dialog_ms accessor and _warn_diagnostic entry point').toEqual({
+      before: 0,
+      hasGetter: true,
+      hasSetter: false,
+      configurable: false,
+      hasWarnDiag: true,
+      warnDiagWritable: false,
+      warnDiagConfigurable: false,
+    })
+
+    await page.evaluate(
+      ({ bId, sample }) => {
+        console.warn('e2e-busy-sentinel')
+        window._warn_diagnostic?.(sample)
+        ;(window as any).__busyTaskDone = false
+        ;(window as any).__confirmReturn = undefined
+        const t = (window._item(bId) as any).dispatch_task(
+          'busy_probe',
+          () => {
+            ;(window as any).__confirmReturn = window.confirm('e2e-box-secret-question')
+            ;(window as any).__advanceBusyClock(500)
+          },
+          0
+        )
+        t._on_done = () => {
+          ;(window as any).__busyTaskDone = true
+        }
+      },
+      { bId: busyId, sample: tickerSample }
+    )
     await expect.poll(() => page.evaluate(() => (window as any).__busyTaskDone), { timeout: 15_000 }).toBe(true)
 
     await page.evaluate(() => (window as any).__releaseBusyHolder())
@@ -4542,8 +4584,21 @@ test('busy-time warning: keeps item logs clean, strips prose after İ, names dis
       .toBe(true)
 
     const logA = await page.evaluate(hId => (window._item(hId) as any).read('_log') as string, holderId)
+    const confirmRet = await page.evaluate(() => (window as any).__confirmReturn)
+    const boxAfter = await page.evaluate(() => window._dialog_ms)
+    expect(confirmRet, 'wrapped confirm preserves false return value').toBe(false)
+    expect(typeof boxAfter, '_dialog_ms stays numeric').toBe('number')
+    expect(Math.round(boxAfter!), '_dialog_ms records stubbed confirm duration (rounded)').toBeGreaterThanOrEqual(700)
+    expect(boxAfter!, '_dialog_ms stays bounded to dialog duration').toBeLessThan(1000)
+
     expect(logA, 'item A _log keeps the ordinary empty-stack sentinel').toContain('e2e-busy-sentinel')
     expect(logA, 'busy diagnostic never enters item A _log').not.toContain('app: busy')
+    expect(logA, 'app busy box suffix never enters item A _log').not.toContain('(box ')
+    expect(logA, 'ticker diagnostic via _warn_diagnostic never enters item A _log').not.toContain('; box ')
+    expect(logA, 'dialog message never leaks into item A _log').not.toContain('e2e-box-secret-question')
+    expect(tickerWarns, '_warn_diagnostic emits ticker line once as single-arg native warn').toEqual([
+      { text: tickerSample, argsCount: 1 },
+    ])
     expect(logA, 'item B label never leaks into item A _log').not.toContain('İstanbul')
     expect(logA, 'item B label never leaks into item A _log').not.toContain('İzmir')
 
@@ -4551,9 +4606,12 @@ test('busy-time warning: keeps item logs clean, strips prose after İ, names dis
     expect(busyWarns[0].argsCount, 'single-arg native warn prevents format-string substitution').toBe(1)
     const visibleLine = busyWarns[0].text
     expect(visibleLine.length, 'line stays within 200-char console record bound').toBeLessThanOrEqual(200)
-    expect(visibleLine, 'names only the actual label (no trailing prose after İ) with shorter wording').toMatch(
-      /^app: busy \d+ ms: #İstanbul\/İzmir%c%s%o x[12] (\d+) ms(?:; .+)?$/
+    const visibleMatch = visibleLine.match(
+      /^app: busy \d+ ms: #İstanbul\/İzmir%c%s%o x[12] (\d+) ms(?:; .+)? \(box (\d+) ms\)$/
     )
+    expect(visibleMatch, `names only the actual label and carries (box N ms): ${visibleLine}`).not.toBeNull()
+    expect(Number(visibleMatch![2]), 'box suffix matches _dialog_ms delta').toBe(Math.round(boxAfter!))
+    expect(visibleLine).not.toContain('e2e-box-secret-question')
     expect(visibleLine).not.toContain('#İstanbul/İzmir%c%s%o t')
     expect(visibleLine).not.toContain('of the last 2 s')
     expect(visibleLine).not.toMatch(/\(window hidden\)$/)
@@ -4579,6 +4637,12 @@ test('busy-time warning: keeps item logs clean, strips prose after İ, names dis
     expect(recBusy1.length, 'console record holds exactly one busy line').toBe(1)
     expect(recBusy1[0].item, 'busy line carries null item').toBeNull()
     expect(recBusy1[0].text, 'console record stores exact plain-text line').toBe(visibleLine)
+    const recTicker1 = lines1.filter(l => l.level === 'warn' && l.text === tickerSample)
+    expect(recTicker1.length, 'console record holds exactly one ticker line via _warn_diagnostic').toBe(1)
+    expect(recTicker1[0].item, 'ticker diagnostic carries null item').toBeNull()
+    expect(JSON.stringify(lines1), 'dialog message never leaks into console record').not.toContain(
+      'e2e-box-secret-question'
+    )
     expect(lines1.some(l => l.level === 'warn' && l.text === 'e2e-busy-sentinel'), 'sentinel recorded too').toBe(true)
 
     // Phase 2 (hidden, same page after advancing past 60 s quiet period): real layout + invoke while hidden
@@ -4601,9 +4665,10 @@ test('busy-time warning: keeps item logs clean, strips prose after İ, names dis
     expect(busyWarns[0].argsCount).toBe(1)
     const hiddenLine = busyWarns[0].text
     expect(hiddenLine.length).toBeLessThanOrEqual(200)
-    expect(hiddenLine, 'hidden warning ends with (window hidden)').toMatch(
-      /^app: busy \d+ ms: #İstanbul\/İzmir%c%s%o x1 (\d+) ms(?:; .+)? \(window hidden\)$/
+    expect(hiddenLine, 'hidden warning carries (box 0 ms) before (window hidden)').toMatch(
+      /^app: busy \d+ ms: #İstanbul\/İzmir%c%s%o x1 (\d+) ms(?:; .+)? \(box 0 ms\) \(window hidden\)$/
     )
+    expect(await page.evaluate(() => window._dialog_ms), 'hidden phase adds no dialog time').toBe(boxAfter)
 
     await page.evaluate(() => {
       localStorage.setItem('mindpage_device_name', 'busy-rec-2')
@@ -4627,7 +4692,10 @@ test('busy-time warning: keeps item logs clean, strips prose after İ, names dis
     expect(recBusy2[1].text).toBe(hiddenLine)
     expect(pageErrors, 'no pageerror').toEqual([])
   } finally {
-    await page.evaluate(() => (window as any).__restoreBusyClock?.()).catch(() => {})
+    await page.evaluate(() => {
+      delete (window as any).__confirmReturn
+      ;(window as any).__restoreBusyClock?.()
+    }).catch(() => {})
     await page.evaluate(() => localStorage.removeItem('mindpage_device_name')).catch(() => {})
     for (const id of [holderId, busyId]) {
       await firestore()

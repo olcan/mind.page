@@ -25,7 +25,32 @@ export type BusyRecordOptions = {
   now: () => number
   warn: (line: string) => void
   isHidden?: () => boolean
+  boxMs?: () => number
   ringSize?: number
+}
+
+export function createDialogTimer(now: () => number) {
+  let total = 0
+  let depth = 0
+  let startedAt = NaN
+  const safeNow = () => {
+    try { const t = now(); return Number.isFinite(t) ? t : NaN } catch { return NaN }
+  }
+  return {
+    ms: () => total,
+    time<T>(fn: () => T): T {
+      const outer = depth++ === 0
+      if (outer) startedAt = safeNow()
+      try { return fn() } finally {
+        depth--
+        if (outer) {
+          const delta = safeNow() - startedAt
+          startedAt = NaN
+          if (delta > 0 && Number.isFinite(delta)) total += delta
+        }
+      }
+    },
+  }
 }
 
 // Same cleaning as console_record.ts (`item` field): cut to `n` UTF-16 units, then replace
@@ -35,9 +60,10 @@ export const cleanCut = (s: string, n: number): string =>
 
 export const cleanBusyLabel = (raw: string): string => cleanCut(raw, BUSY_LABEL_MAX) || 'unknown'
 
-export function formatBusyLine(totalMs: number, top: BusyEntry[], hidden: boolean): string {
+export function formatBusyLine(totalMs: number, top: BusyEntry[], hidden: boolean, boxMs: number | null = null): string {
   const prefix = `app: busy ${Math.round(totalMs)} ms: `
-  const suffix = hidden ? ' (window hidden)' : ''
+  const box = boxMs !== null && Number.isFinite(boxMs) && boxMs >= 0 ? ` (box ${Math.round(boxMs)} ms)` : ''
+  const suffix = box + (hidden ? ' (window hidden)' : '')
   for (let take = top.length; take >= 1; take--) {
     const slice = top.slice(0, take)
     const tails = slice.map(e => ` x${e.count} ${Math.round(e.ms)} ms`)
@@ -58,9 +84,11 @@ export function formatBusyLine(totalMs: number, top: BusyEntry[], hidden: boolea
 export function createBusyRecord(opts: BusyRecordOptions) {
   const { now, warn } = opts
   const isHidden = opts.isHidden ?? (() => false)
+  const readBox = opts.boxMs
   const capacity = Math.max(1, opts.ringSize ?? BUSY_RING_SIZE)
   const ringEnd = new Float64Array(capacity)
   const ringMs = new Float64Array(capacity)
+  const ringBox = readBox ? new Float64Array(capacity) : null
   const ringLabel: string[] = new Array<string>(capacity).fill('')
 
   let head = 0
@@ -68,6 +96,7 @@ export function createBusyRecord(opts: BusyRecordOptions) {
   let windowMs = 0
   let depth = 0
   let openStart = 0
+  let openBox = 0
   let openLabel = ''
   let lastWarnAt = -Infinity
 
@@ -76,6 +105,7 @@ export function createBusyRecord(opts: BusyRecordOptions) {
       if (depth++ > 0) return
       openLabel = typeof label === 'string' ? label : ''
       openStart = now()
+      if (readBox) openBox = readBox()
     },
     end(): void {
       if (depth <= 0 || --depth > 0) return
@@ -103,13 +133,22 @@ export function createBusyRecord(opts: BusyRecordOptions) {
       const tail = (head + count) % capacity
       ringEnd[tail] = endedAt
       ringMs[tail] = ms
+      if (ringBox && readBox) {
+        const d = readBox() - openBox
+        ringBox[tail] = d > 0 && Number.isFinite(d) ? d : 0
+      }
       ringLabel[tail] = label
       count++
       windowMs += ms
 
       if (windowMs >= BUSY_THRESHOLD_MS - 1e-6 && endedAt - lastWarnAt >= BUSY_QUIET_MS) {
         let total = 0
-        for (let i = 0; i < count; i++) total += ringMs[(head + i) % capacity]
+        let boxTotal = 0
+        for (let i = 0; i < count; i++) {
+          const idx = (head + i) % capacity
+          total += ringMs[idx]
+          if (ringBox) boxTotal += ringBox[idx]
+        }
         windowMs = total
         if (total >= BUSY_THRESHOLD_MS) {
           lastWarnAt = endedAt
@@ -140,7 +179,7 @@ export function createBusyRecord(opts: BusyRecordOptions) {
               count: n,
               ms: totalEntryMs,
             }))
-          const line = formatBusyLine(total, top, isHidden())
+          const line = formatBusyLine(total, top, isHidden(), ringBox ? boxTotal : null)
           try {
             warn(line)
           } catch {

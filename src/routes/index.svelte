@@ -193,10 +193,13 @@
       else consoleRecord.push(Date.now(), 'warn', null, line, user?.uid)
     } catch {}
   }
+  const busyNow = () => (typeof performance != 'undefined' ? performance.now() : Date.now())
+  const dialogTimer = createDialogTimer(busyNow)
   const busyRecord = createBusyRecord({
-    now: () => (typeof performance != 'undefined' ? performance.now() : Date.now()),
+    now: busyNow,
     warn: warnDiagnostic,
     isHidden: () => typeof document != 'undefined' && document.visibilityState != 'visible',
+    boxMs: dialogTimer.ms,
   })
   function withBusy<T>(label: string, fn: () => T): T {
     busyRecord.start(label)
@@ -456,6 +459,12 @@
     Object.defineProperty(window, '_that', { get: () => _item(evalStack[0]) })
     Object.defineProperty(window, '_focused', { get: () => focused })
     Object.defineProperty(window, '_focus_time', { get: () => focus_time })
+    Object.defineProperty(window, '_dialog_ms', { get: () => dialogTimer.ms() })
+    Object.defineProperty(window, '_warn_diagnostic', {
+      value: (line: unknown) => {
+        if (typeof line == 'string' && line) warnDiagnostic(line)
+      },
+    })
     window['_focus'] = requestAppFocus
     Object.defineProperty(window, '_instance', { get: () => instance })
     Object.defineProperty(window, '_instance_id', { get: () => instanceId })
@@ -11838,7 +11847,7 @@
   import { layoutItems, regroupMovesReader } from '../layout'
   import { createConsoleRecord } from '../console_record'
   import { createFaultNotes, createQueueErrorNameReader, faultToken, formatFaultNotes, isQueueFailureToken, sdkFaultTokens } from '../fault_note'
-  import { BUSY_STEPS, createBusyRecord } from '../busy_record'
+  import { BUSY_STEPS, createBusyRecord, createDialogTimer } from '../busy_record'
   import { resolveEmbedPath, resolvePreviewEmbeds, watchRepoOnce } from '../preview_embeds'
 
   let consoleLog = []
@@ -13215,6 +13224,20 @@
     anonymous = true
     // anonymous account should not have a server cookie (even if admin)
     clearSessionMarker()
+  }
+
+  // replace window.{alert,confirm,prompt} to time native dialogs and warn that they may stop working on iOS devices
+  // known bug since 2016, see e.g. https://stackoverflow.com/questions/38083702/alert-confirm-and-prompt-not-working-after-using-history-api-on-safari-ios
+  if (isClient) {
+    const replace_dialog = method => {
+      const _dialog = window[method] as any
+      window[method] = function (...args) {
+        if (ios)
+          console.warn(`window.${method} can stop working on iOS devices; consider using _modal_${method} instead`)
+        return dialogTimer.time(() => _dialog(...args))
+      } as any
+    }
+    ;['alert', 'confirm', 'prompt'].forEach(replace_dialog)
   }
 
   let initialization
@@ -16124,20 +16147,6 @@
         if ([message, ...(args ?? [])].some(isFirestoreShutdown)) onFirestoreShutdown()
       } catch {}
     })
-
-  // replace window.{alert,confirm,prompt} to warn that they may stop working on iOS devices
-  // known bug since 2016, see e.g. https://stackoverflow.com/questions/38083702/alert-confirm-and-prompt-not-working-after-using-history-api-on-safari-ios
-  if (isClient) {
-    const replace_dialog = method => {
-      const _dialog = window[method] as any
-      window[method] = function (...args) {
-        if (ios)
-          console.warn(`window.${method} can stop working on iOS devices; consider using _modal_${method} instead`)
-        return _dialog(...args)
-      } as any
-    }
-    ;['alert', 'confirm', 'prompt'].forEach(replace_dialog)
-  }
 
   // convenient _modal-based async replacement for window.alert
   // note we do not display the 'OK' button and instead allow clicking on background
