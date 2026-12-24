@@ -8,6 +8,7 @@ import { ADMIN, ALICE, firestore, interceptMindItems, loadAnonymous, secretFor, 
 test.describe.configure({ mode: 'serial' })
 
 const ADMIN_SECRET = secretFor(ADMIN, 'own-caret-secret')
+const OWN_CARET_KEY = 'mindpage_own_caret'
 
 // Match scroller_trial.spec.ts: ignore only WebKit's synthetic Firestore WebChannel abort raised
 // when reload cancels an in-flight cross-origin emulator stream.
@@ -335,7 +336,7 @@ function buildLongNote(): string {
   return parts.join('\n\n')
 }
 
-test('scope, item dispatch preservation, off invariance, reload reset, and account exit', async ({
+test('scope, item dispatch preservation, off invariance, reload persistence, and account exit', async ({
   browser,
   browserName,
 }) => {
@@ -369,11 +370,12 @@ test('scope, item dispatch preservation, off invariance, reload reset, and accou
     try {
       await alicePage.goto('/')
       await alicePage.evaluate(
-        secret => {
+        ([secret, key]) => {
           localStorage.setItem('mindpage_secret', secret)
           localStorage.setItem('mindpage_kdf', 'off')
+          localStorage.setItem(key, 'on')
         },
-        secretFor(ALICE, 'alice-caret-secret'),
+        [secretFor(ALICE, 'alice-caret-secret'), OWN_CARET_KEY] as const,
       )
       await signIn(alicePage, ALICE, '/')
       await waitForApp(alicePage)
@@ -398,11 +400,13 @@ test('scope, item dispatch preservation, off invariance, reload reset, and accou
       await ensureMindboxFocused(alicePage)
       await waitFrames(alicePage, 2)
       expect((await readBarState(alicePage, '#textarea-mindbox')).count, 'no bar for non-owner').toBe(0)
+      expect(await alicePage.evaluate(k => localStorage.getItem(k), OWN_CARET_KEY), 'non-owner leaves key').toBe('on')
     } finally {
       await aliceCtx.close()
     }
 
-    // 3. Owner with URL veto (/?user=anonymous): refused and falls through
+    // 3. Owner with URL veto (/?user=anonymous): seeded key stays inactive and untouched
+    await page.evaluate(k => localStorage.setItem(k, 'auto'), OWN_CARET_KEY)
     await prepareAdminPersonal(page, '/?user=anonymous')
     const vetoRes = await page.evaluate(
       () => window._create('/_caret on', { command: true, return_alerts: true }) as string,
@@ -415,13 +419,17 @@ test('scope, item dispatch preservation, off invariance, reload reset, and accou
     await ensureMindboxFocused(page)
     await waitFrames(page, 2)
     expect((await readBarState(page, '#textarea-mindbox')).count, 'no bar under URL veto').toBe(0)
+    expect(await page.evaluate(k => localStorage.getItem(k), OWN_CARET_KEY), 'URL veto leaves key').toBe('auto')
 
-    // 4. Owner on personal notebook (/)
+    // 4. Owner on personal notebook (/) in Body layout: malformed key stays off and untouched
+    await page.evaluate(k => localStorage.setItem(k, 'ON'), OWN_CARET_KEY)
     settling = true
     await page.goto('/')
     await waitForApp(page)
     settling = false
     await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    expect(await page.evaluate(() => window._scroller_mode), 'row 1 runs in Body layout').toBe('body')
+    expect(await page.evaluate(k => localStorage.getItem(k), OWN_CARET_KEY), 'malformed key left as-is').toBe('ON')
 
     // Default OFF: zero .own-caret DOM nodes, and isolated compositionstart triggers zero backdrop.scrollHeight reads
     await ensureMindboxFocused(page)
@@ -470,19 +478,11 @@ test('scope, item dispatch preservation, off invariance, reload reset, and accou
     await waitFrames(page, 2)
     expect((await readBarState(page, '#textarea-mindbox')).count, 'unrelated args keep switch off').toBe(0)
 
-    // Exact /_caret on: enables bar, clears MindBox, writes no storage, shows no modal
-    const storageBefore = await page.evaluate(() => ({
-      ls: Object.keys(localStorage).sort(),
-      ss: Object.keys(sessionStorage).sort(),
-    }))
+    // Exact /_caret on: enables bar, clears MindBox, saves exact 'on', shows no modal
     await runMindboxCommand(page, '/_caret on')
     await expect.poll(() => mindbox(page).inputValue()).toBe('')
     await expect(page.locator('.background.visible .modal')).toHaveCount(0)
-    const storageAfter = await page.evaluate(() => ({
-      ls: Object.keys(localStorage).sort(),
-      ss: Object.keys(sessionStorage).sort(),
-    }))
-    expect(storageAfter, 'no storage persistence for /_caret').toEqual(storageBefore)
+    expect(await page.evaluate(k => localStorage.getItem(k), OWN_CARET_KEY), '/_caret on saves on').toBe('on')
 
     await ensureMindboxFocused(page)
     await waitFrames(page, 3)
@@ -495,33 +495,61 @@ test('scope, item dispatch preservation, off invariance, reload reset, and accou
     expectNear(onSt.bar!.width, 2, 0.5, 'bar width 2px')
     expect(onSt.caretColor, 'native caret-color untouched').toBe('rgb(255, 0, 0)')
 
-    // Exact /_caret off: removes bar cleanly
+    // Exact /_caret off: removes bar and key cleanly
     await runMindboxCommand(page, '/_caret off')
     await expect.poll(() => mindbox(page).inputValue()).toBe('')
+    expect(await page.evaluate(k => localStorage.getItem(k), OWN_CARET_KEY), '/_caret off removes key').toBeNull()
     await ensureMindboxFocused(page)
     await waitFrames(page, 2)
     expect((await readBarState(page, '#textarea-mindbox')).count, '/_caret off removes bar').toBe(0)
 
-    // Exact /_caret auto: shows pair on entry, clears MindBox, writes no storage, shows no modal; /_caret off clears
+    // Exact /_caret auto: shows pair on entry, saves exact 'auto', shows no modal; /_caret off removes key
     await runMindboxCommand(page, '/_caret auto')
     await expect.poll(() => mindbox(page).inputValue()).toBe('')
     await expect(page.locator('.background.visible .modal')).toHaveCount(0)
-    const storageAfterAuto = await page.evaluate(() => ({
-      ls: Object.keys(localStorage).sort(),
-      ss: Object.keys(sessionStorage).sort(),
-    }))
-    expect(storageAfterAuto, 'no storage persistence for /_caret auto').toEqual(storageBefore)
+    expect(await page.evaluate(k => localStorage.getItem(k), OWN_CARET_KEY), '/_caret auto saves auto').toBe('auto')
     await ensureMindboxFocused(page)
     await waitFrames(page, 3)
     expectPair(await readBarState(page, '#textarea-mindbox'), 'entry into auto shows pair in MindBox')
     await runMindboxCommand(page, '/_caret off')
+    expect(await page.evaluate(k => localStorage.getItem(k), OWN_CARET_KEY), '/_caret off removes auto key').toBeNull()
     await ensureMindboxFocused(page)
     await waitFrames(page, 2)
     const offAfterAuto = await readBarState(page, '#textarea-mindbox')
     expect(offAfterAuto.count, '/_caret off removes auto bar').toBe(0)
     expect(offAfterAuto.caretColor, '/_caret off restores native caret').toBe(RED)
 
-    // Reload resets /_caret auto to off (no persistence)
+    // Storage throws on OWN_CARET_KEY alone: memory applies, fixed warns, other storage works, repeat writes
+    const caretWarns: string[] = []
+    const onWarn = (m: { type: () => string; text: () => string }) => void (m.type() === 'warning' && caretWarns.push(m.text()))
+    page.on('console', onWarn)
+    const faultRes = await page.evaluate(async k => {
+      const p = Storage.prototype, origSet = p.setItem, origRem = p.removeItem
+      const rafs = () => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+      try {
+        p.setItem = function (key, val) { if (this === localStorage && key === k) throw new DOMException('quota', 'QuotaExceededError'); return origSet.call(this, key, val) }
+        window._create('/_caret on', { command: true })
+        ;(document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus()
+        await rafs()
+        const onVisible = document.querySelectorAll('.own-caret[data-paint="pair"]').length === 1
+        localStorage.setItem('mindpage_caret_probe', 'ok')
+        const probe = localStorage.getItem('mindpage_caret_probe')
+        localStorage.removeItem('mindpage_caret_probe')
+        const afterFailSave = localStorage.getItem(k)
+        p.setItem = origSet
+        window._create('/_caret on', { command: true })
+        const afterRepeatSave = localStorage.getItem(k)
+        p.removeItem = function (key) { if (this === localStorage && key === k) throw new DOMException('denied', 'SecurityError'); return origRem.call(this, key) }
+        window._create('/_caret off', { command: true })
+        await rafs()
+        return [onVisible, probe, afterFailSave, afterRepeatSave, document.querySelectorAll('.own-caret').length, localStorage.getItem(k)]
+      } finally { p.setItem = origSet; p.removeItem = origRem }
+    }, OWN_CARET_KEY)
+    page.off('console', onWarn)
+    expect(faultRes, 'storage throw keeps memory, other storage, repeat save, and prior key').toEqual([true, 'ok', null, 'on', 0, 'on'])
+    expect(caretWarns.filter(t => t.startsWith('own caret:')), 'fixed warns on throw').toEqual(['own caret: could not save mode', 'own caret: could not remove saved mode'])
+
+    // Reload in Body layout restores /_caret auto, and typing enters solo
     await runMindboxCommand(page, '/_caret auto')
     await ensureMindboxFocused(page)
     await waitFrames(page, 3)
@@ -530,13 +558,17 @@ test('scope, item dispatch preservation, off invariance, reload reset, and accou
     await page.reload()
     await waitForApp(page)
     settling = false
+    expect(await page.evaluate(() => window._scroller_mode), 'auto reload stays in Body layout').toBe('body')
     await ensureMindboxFocused(page)
-    await waitFrames(page, 2)
-    const afterReload = await readBarState(page, '#textarea-mindbox')
-    expect(afterReload.count, 'reload resets auto switch to off').toBe(0)
-    expect(afterReload.caretColor, 'reload leaves native caret red').toBe(RED)
+    await waitFrames(page, 3)
+    expectPair(await readBarState(page, '#textarea-mindbox'), 'reload in Body restores auto pair')
+    await page.keyboard.type('ab')
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, '#textarea-mindbox'), 'reloaded auto typing enters solo')
+    await mindbox(page).fill('')
+    expect(await page.evaluate(k => localStorage.getItem(k), OWN_CARET_KEY), 'auto key survives reload').toBe('auto')
 
-    // Explicit /_signout clears the bar synchronously via resetUser
+    // Explicit /_signout clears the bar and removes the saved key synchronously
     const signoutCtx = await browser.newContext()
     const signoutPage = await signoutCtx.newPage()
     signoutPage.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
@@ -546,8 +578,13 @@ test('scope, item dispatch preservation, off invariance, reload reset, and accou
       await ensureMindboxFocused(signoutPage)
       await waitFrames(signoutPage, 3)
       expect((await readBarState(signoutPage, '#textarea-mindbox')).visible, 'bar visible before /_signout').toBe(true)
+      expect(await signoutPage.evaluate(k => localStorage.getItem(k), OWN_CARET_KEY), 'key set before /_signout').toBe('on')
       settling = true
-      await signoutPage.evaluate(() => window._create('/_signout', { command: true }))
+      const keyAfterSignout = await signoutPage.evaluate(k => {
+        window._create('/_signout', { command: true })
+        return localStorage.getItem(k)
+      }, OWN_CARET_KEY)
+      expect(keyAfterSignout, '/_signout removes key synchronously').toBeNull()
       await expect
         .poll(() => signoutPage.evaluate(() => document.querySelectorAll('.own-caret').length), { timeout: 15_000 })
         .toBe(0)
@@ -556,18 +593,20 @@ test('scope, item dispatch preservation, off invariance, reload reset, and accou
       await signoutCtx.close()
     }
 
-    // Account exit (onAccountLeft while reload stalls on unsaved recovery prompt) clears and blocks re-arming
+    // Account exit (onAccountLeft while reload stalls on unsaved recovery prompt) clears, forgets, and blocks re-arming
     await runMindboxCommand(page, '/_caret on')
     const taSel = await openItemEditor(page, '#caret_exit_note')
     await page.keyboard.type(' unsaved')
     await waitFrames(page, 3)
     expect((await readBarState(page, taSel)).visible, 'bar visible before account exit').toBe(true)
+    expect(await page.evaluate(k => localStorage.getItem(k), OWN_CARET_KEY), 'key set before account exit').toBe('on')
     await page.evaluate(() =>
       (window.firebase.auth.getAuth(window.firebase) as { signOut: () => Promise<void> }).signOut(),
     )
     await expect
       .poll(() => page.evaluate(() => document.querySelectorAll('.own-caret').length), { timeout: 15_000 })
       .toBe(0)
+    expect(await page.evaluate(k => localStorage.getItem(k), OWN_CARET_KEY), 'onAccountLeft removes key').toBeNull()
     // Even if page stays open (stalled reload / recovery modal), neither /_caret on nor /_caret auto can re-arm
     await page.evaluate(() => window._create('/_caret on', { command: true, return_alerts: true }))
     await page.evaluate(() => window._create('/_caret auto', { command: true, return_alerts: true }))
@@ -579,6 +618,7 @@ test('scope, item dispatch preservation, off invariance, reload reset, and accou
       await page.evaluate(() => document.querySelectorAll('.own-caret').length),
       'still 0 bars after re-arm try',
     ).toBe(0)
+    expect(await page.evaluate(k => localStorage.getItem(k), OWN_CARET_KEY), 'key stays null after re-arm try').toBeNull()
 
     expect(pageErrors, 'no page errors').toEqual([])
   } finally {
@@ -1256,7 +1296,14 @@ test('behaviour: both editors, Enter, redraw refresh, refocus, selection, compos
     settling = false
     expect(await page.evaluate(() => window._scroller_mode), 'now in Page layout').toBe('page')
 
-    // Short off -> auto -> on sequence in Page layout after layout reload
+    // Body->Page reload restores prior /_caret on (typing keeps pair), then explicit off before Page sequence
+    await ensureMindboxFocused(page)
+    await waitFrames(page, 3)
+    expectPair(await readBarState(page, '#textarea-mindbox'), 'Body->Page reload restores on pair')
+    await page.keyboard.type('xy')
+    await waitFrames(page, 3)
+    expectPair(await readBarState(page, '#textarea-mindbox'), 'restored on keeps pair while typing')
+    await runMindboxCommand(page, '/_caret off')
     await ensureMindboxFocused(page)
     await waitFrames(page, 2)
     const pageOff = await readBarState(page, '#textarea-mindbox')

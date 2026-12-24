@@ -6059,8 +6059,9 @@
     onError: e => console.error('last change error:', e),
   })
 
-  // Opt-in editor caret trial (/_caret on | auto | off): route-local store shared via context,
-  // scoped to the owner's signed-in personal notebook and cleared on reset/account exit.
+  // Opt-in editor caret (/_caret on | auto | off): route-local store shared via context,
+  // scoped to the owner's signed-in personal notebook; choice remembered in one localStorage key.
+  const OWN_CARET_KEY = 'mindpage_own_caret'
   const ownCaret = writable<{ mode: 'off' | 'on' | 'auto'; zoom: number }>({ mode: 'off', zoom: 1 })
   let ownCaretLeft = false
   setContext('ownCaret', ownCaret)
@@ -6070,6 +6071,21 @@
     !ownCaretLeft && !fixed && !isSharedOrigin(hostname) && !hasScrollerUrlVeto(location.hostname, location.search) &&
     signedin && !anonymous && user?.uid === PUBLISHER_UID &&
     !(typeof window !== 'undefined' && (window as unknown as RelayWindowLike)._notification_account_left)
+  const readOwnCaret = (): 'on' | 'auto' | null => {
+    try {
+      const saved = localStorage.getItem(OWN_CARET_KEY)
+      return saved === 'on' || saved === 'auto' ? saved : null
+    } catch { return null }
+  }
+  const removeOwnCaret = () => {
+    try { localStorage.removeItem(OWN_CARET_KEY) }
+    catch { console.warn('own caret: could not remove saved mode') }
+  }
+  const saveOwnCaret = (mode: 'off' | 'on' | 'auto') => {
+    if (mode === 'off') return removeOwnCaret()
+    try { localStorage.setItem(OWN_CARET_KEY, mode) }
+    catch { console.warn('own caret: could not save mode') }
+  }
 
   function resetUser(clearCachedUser = true) {
     clearDeleteHolds()
@@ -6131,6 +6147,7 @@
     markNotificationAccountLeft(window as unknown as RelayWindowLike)
     clearNotificationRelayAccount(localStorage)
     const clearedRelay = clearRelay(() => notificationRelayAccountIs(localStorage, null))
+    if (getAuth(firebase).currentUser?.uid === PUBLISHER_UID) removeOwnCaret()
     // and every remembered foreign-code consent, plus the principal marker: an ANONYMOUS visit
     // is not gated, so owner code running there could otherwise write a consent key for the uid
     // that just signed out and have it honored when that account signs back in
@@ -8319,6 +8336,7 @@
             } else if (cmd == '/_caret' && (raw_args == 'on' || raw_args == 'auto' || raw_args == 'off') && canUseOwnCaret()) {
               clearMindbox()
               setOwnCaret(raw_args)
+              saveOwnCaret(raw_args)
               return
             } else if (cmd == '/_narrate') {
               narrating = !narrating
@@ -13363,8 +13381,10 @@
             invalidateKeys: () => invalidateKeyState('external auth transition'),
             onAccountLeft: () => {
               clearDeleteHolds()
+              const leavePublisher = !ownCaretLeft && confirmedUid === PUBLISHER_UID
               ownCaretLeft = true
               setOwnCaret('off')
+              if (leavePublisher) removeOwnCaret()
               lastChangeController.leaveAccount()
               if (confirmedUid) stopIngress('account left')
             },
@@ -13503,6 +13523,10 @@
               // firebase hosting forwards (see https://stackoverflow.com/a/44935288), so the
               // name stays even though the value no longer means anything
               setSessionMarker()
+            }
+            if (canUseOwnCaret()) {
+              const saved = readOwnCaret()
+              if (saved) setOwnCaret(saved)
             }
             if (scrollerBodyReason) {
               const line = !admin && !anonymous && !fixed && user?.uid === PUBLISHER_UID ? scrollerBodyDiagnosticLine(scrollerBodyReason) : null
