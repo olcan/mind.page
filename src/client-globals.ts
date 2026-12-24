@@ -9,7 +9,7 @@ window['_'] = _
 // import/expose firebase on window
 import { firebaseConfig } from '../firebase-config.js' // ~0
 import { isSharedOrigin } from './host.js'
-import { resolveSignInConfig } from './signin_trial'
+import { readNativeAuthHandler, resolveSignInConfig } from './signin_trial'
 import { initializeApp, onLog } from 'firebase/app' // ~10K
 import {
   EMULATOR_CACHE_SIZE_KEY,
@@ -23,6 +23,7 @@ import {
 // concurrent lanes keep their Firestore state apart (auth is one shared namespace of immutable
 // identity fixtures); never in production (no lane port there)
 const USING_EMULATORS = isEmulatorLocation(location.hostname, location.port)
+const HAS_NATIVE_SIGNIN = readNativeAuthHandler(window, new URL(location.href).searchParams.has('shared')) !== null
 const signInConfig = resolveSignInConfig(new URL(location.href), firebaseConfig.authDomain, USING_EMULATORS)
 const firebase = initializeApp({
   ...firebaseConfig,
@@ -86,6 +87,7 @@ import {
   GoogleAuthProvider,
   signInWithPopup,
   signInWithRedirect,
+  signInWithCredential,
   signInWithCustomToken,
   getRedirectResult,
   setPersistence,
@@ -97,6 +99,9 @@ Object.assign((firebase['auth'] = {}), {
   GoogleAuthProvider,
   signInWithPopup,
   signInWithRedirect,
+  // signInWithCredential is exposed ONLY inside the native shell capability boundary
+  // (exact root URL + callable window.webkit.messageHandlers.mindPageAuthV1.postMessage)
+  ...(HAS_NATIVE_SIGNIN ? { signInWithCredential } : {}),
   // signInWithCustomToken bypasses the authorized-domains check that gates the OAuth flows, so
   // it is exposed ONLY on the emulator origin the e2e stack runs on: it has no production use,
   // and shipping it left a sign-in path that domain authorization does not cover

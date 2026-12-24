@@ -25,6 +25,7 @@
     GoogleAuthProvider,
     signInWithPopup,
     signInWithRedirect,
+    signInWithCredential,
     getRedirectResult,
   } = firebase?.auth ?? {}
   const signInConfig: SignInConfig =
@@ -2784,10 +2785,18 @@
   let headerdiv
   let consolediv
   let headerScrolled = false
+  const nativeShellAtLoad = isClient && readNativeAuthHandler(window, fixed) !== null
+  let nativeAttemptStarted = false, nativePageHidden = false, nativeNeedsReload = false, authStateReceived = false
+  let nativeSignIn: { id: string; phase: 'waiting' | 'submitted'; handler: NativeAuthHandler } | null = null
+  let nativeSignInPhase: 'waiting' | 'submitted' | null = null
+  let nativeDeferredRestoreStamp: (() => void) | null = null
+  let reloadAfterExternalAuth: ReturnType<typeof createExternalAuthReloader> | null = null
+  $: useNativeShellUi = nativeShellAtLoad || nativeAttemptStarted
+  $: nativeGuardActive = useNativeShellUi && (nativeSignInPhase === 'submitted' || nativeNeedsReload || signingOut || signedOut)
   let loadingVisible = true
   let signInRecovery = false
-  $: loadingVisible = !user || !initialized || !headerScrolled || renderingVisibleItems || signingIn || signingOut || reloading
-  $: showSignInWaitingBar = loadingVisible && (signingIn || signInRecovery) && !signingOut
+  $: loadingVisible = !user || !initialized || !headerScrolled || renderingVisibleItems || signingIn || signingOut || reloading || nativeNeedsReload || (useNativeShellUi && signedOut)
+  $: showSignInWaitingBar = loadingVisible && (nativeNeedsReload || ((signingIn || signInRecovery) && !signingOut))
   $: showSignInBar =
     showSignInWaitingBar ||
     (isClient && !loadingVisible && !!signInTrialLabel && !signedin && !fixed && !isSharedOrigin(location.hostname))
@@ -5512,9 +5521,10 @@
   const UNSAVED_NOTICE_MS = 400
   let unsavedNoticeTimer
   function listUnsavedIfKept(entries: UnsavedEntry[]) {
+    if (isNativeGuarded()) return
     clearTimeout(unsavedNoticeTimer)
     unsavedNoticeTimer = setTimeout(() => {
-      if (_modal_visible()) return
+      if (_modal_visible() || isNativeGuarded()) return
       _modal(unsavedNotice(entries), { confirm: 'OK', background: 'confirm' })
     }, UNSAVED_NOTICE_MS)
   }
@@ -5596,7 +5606,9 @@
   // beforeunload on a refresh. a reload confirmed here is not prompted for again. resolves to whether the
   // page is being reloaded (false: the question was cancelled, or closed some other way)
   function reloadOnRequest(): Promise<boolean> {
+    if (isNativeGuarded()) return Promise.resolve(false)
     const reload = () => {
+      if (isNativeGuarded()) return false
       reloading_after_restore = true // confirmed in the modal below, or nothing to lose (see onBeforeUnload)
       reloadPage()
       return true
@@ -5610,7 +5622,7 @@
       const entries = unsavedEntries(lost)
       const hadHidden = entries.some(e => e.state == 'hidden')
       return _modal(reloadQuestion(entries), { confirm: 'Reload', cancel: 'Cancel' }).then(ok => {
-        if (ok !== true) return false
+        if (ok !== true || isNativeGuarded()) return false
         if (!rechecked && !hadHidden && hasOwedHiddenState()) return ask(true)
         return reload()
       })
@@ -5635,6 +5647,7 @@
   const sdkBranch = () => navigator.userAgent.includes('Safari') && !navigator.userAgent.includes('Chrome') && /(?:Version|Mobile)\/1[456]/.test(navigator.appVersion + ' ' + navigator.userAgent) ? 'restricted' : 'shutdown'
   function openRecoveryPrompt() {
     if (!recoveryPrompt) return
+    if (isNativeGuarded()) { recoveryPromptDeferred = true; return }
     if (!modal) { recoveryPromptDeferred = true; return }
     recoveryPromptDeferred = false
     const { stamp, message, log } = recoveryPrompt
@@ -5665,6 +5678,7 @@
           style: 'max-height: 90vh; max-height: 90dvh; overflow-y: auto',
           onCancel: () => { if (log) console.warn('pagehide return choice: later') },
           onExtra: () => {
+            if (isNativeGuarded()) return
             if (!rechecked && !hadHidden && hasOwedHiddenState()) return show(true)
             if (log) console.warn('pagehide return choice: reload')
             try { stamp() } catch {}
@@ -5710,9 +5724,36 @@
   // the RECOVERY of a dead client (page-cache restore, post-pagehide return, resume probe):
   // clean first restore/timeout reloads at once; any unsolicited question marks warned before
   // queuing one safe dialog (Later + deliberate extra Reload) and keeps a reachable sign.
+  // Shell-only guard: submitted sign-in, finishing reload, and local sign-out (including Try Again).
+  const isNativeGuarded = () => (nativeShellAtLoad || nativeAttemptStarted) && (nativeSignIn?.phase === 'submitted' || nativeNeedsReload || signingOut || signedOut)
+  function triggerNativeReload(passive = false) {
+    if (!nativeNeedsReload || reloading) return
+    reloading = true
+    try { reloadPage(undefined, passive) } catch {}
+  }
+  function enterNativeReload(passive = false) {
+    const stamp = nativeDeferredRestoreStamp
+    nativeDeferredRestoreStamp = null
+    if (stamp) try { stamp() } catch {}
+    nativeNeedsReload = true
+    modal?.close()
+    triggerNativeReload(passive)
+  }
   function recover(action: 'reload' | 'prompt', stamp: () => void, message: string, note?: string) {
+    if (isNativeGuarded()) {
+      if (action == 'reload') {
+        if (nativeNeedsReload) try { stamp() } catch {}
+        else nativeDeferredRestoreStamp = stamp
+      } else if (nativeSignIn?.phase === 'submitted' && !recoveryPrompt) {
+        pageReturn.markWarned()
+        recoveryPrompt = { stamp, message, note }
+        recoveryPromptDeferred = true
+      }
+      return
+    }
     if (recoveryPrompt) return
     if (action == 'reload') {
+      if (nativeSignIn?.phase === 'waiting') cancelWaitingNativeSignIn()
       try { stamp() } catch {}
       reloading_after_restore = true // the reload's beforeunload must not prompt again (see onBeforeUnload)
       return reloadPage(undefined, true)
@@ -5768,6 +5809,7 @@
         `MindPage was restored from the browser's page cache, which shut down its local data store: changes made elsewhere no longer arrive, and edits can no longer be saved from this page. Copy any unsaved edits, then reload.`)
     },
     onWarn: (action, info) => {
+      if (useNativeShellUi && (signingOut || signedOut || nativeNeedsReload)) return
       console.warn(`pagehide return: signal=${info.signal} persisted=${info.persisted} after=${Math.round((Date.now() - info.at) / 1000)}s branch=${sdkBranch()}`)
       recoveryPrompt = {
         stamp: () => {}, log: true,
@@ -6128,8 +6170,11 @@
     return clearNotificationRelay(typeof navigator !== 'undefined' ? navigator.serviceWorker : null, undefined, wanted)
   }
   function signOut() {
+    if (useNativeShellUi && (signingOut || nativeSignIn?.phase === 'submitted' || nativeNeedsReload)) return
+    if (useNativeShellUi) cancelWaitingNativeSignIn()
     if (window.sessionStorage.getItem('mindpage_signin_pending')) console.warn('signing out while signin pending ...')
     signingOut = true
+    if (useNativeShellUi) { dropUnsavedNotice(); modal?.close() }
 
     // blur active element as caret can show through loading div
     // (can require dispatch on chrome if triggered from active element)
@@ -6159,8 +6204,9 @@
         console.debug('signed out')
         // also clear local firestore cache, best-effort since other open tabs can block it; note cached
         // items are encrypted (see encryptItem) and secret was removed above, so this is only hygiene
-        await Promise.all([clearFirestoreCache(3000), clearedRelay])
-        reloadPage()
+        await Promise.all([clearFirestoreCache(3000), useNativeShellUi ? Promise.resolve(clearedRelay).catch(() => {}) : clearedRelay])
+        if (useNativeShellUi) enterNativeReload()
+        else reloadPage()
       })
       .catch(e => {
         // the local state above is already cleared (deliberately before the network call: a
@@ -7991,6 +8037,7 @@
         return alert(value ? 'proxy secret stored for this browser profile' : 'proxy secret cleared')
       }
       if (/^\/_signin_trial(\s|$)/.test(text.trim())) {
+        if (useNativeShellUi) return alert('/_signin_trial is not available in the native app.')
         if (fixed || isSharedOrigin(location.hostname)) return alert('/_signin_trial is not available on shared pages.')
         if (signedin) return alert('/_signin_trial is only available while signed out.')
         const arg = text.trim().slice('/_signin_trial'.length).trim()
@@ -11730,7 +11777,7 @@
   import { stepKeptTimes } from '../kept_times'
   import { isEmulatorLocation } from '../e2e_lanes.js'
   import { matchAuthRefusalTarget, maybePassThroughAuthRefusal, parseFetchTarget, resolveFetchMethod, shouldPassThroughFetchError } from '../fetch_policy'
-  import { buildSignInTrialUrl, resolveSignInConfig, resolveStartupAuthState, safeAuthErrorCode, type SignInConfig, type SignInParamValue } from '../signin_trial'
+  import { buildSignInTrialUrl, createNativeAuthId, isPromiseLike, nativeSignInFailureMessage, parseNativeSignInReply, readNativeAuthHandler, resolveSignInConfig, resolveStartupAuthState, safeAuthErrorCode, type NativeAuthErrorWord, type NativeAuthHandler, type SignInConfig, type SignInParamValue } from '../signin_trial'
   import { createDeleteHoldController, holdOwnerDelete } from '../delete_hold'
   import { freeChildSuffix, freeName, labeledText, nameLabel, nameRefusal } from '../item_name'
   import {
@@ -13148,6 +13195,7 @@
   const replaceOrReloadSignInUrl = (nextUrl: string, onFail?: () => void) => (nextUrl === location.href ? reloadPage(onFail) : location.replace(nextUrl))
 
   function navigateSignInUrl(mode: SignInParamValue | null) {
+    if (nativeNeedsReload) return false
     if (hasPendingUnloadWork()) {
       _modal_alert('Save edits and wait for pending saves, deletes, commands, or pushes before switching sign-in mode.')
       return false
@@ -13160,33 +13208,160 @@
     replaceOrReloadSignInUrl(buildSignInTrialUrl(location.href, mode), () => { signInRecovery = true })
     return true
   }
+  const setNativeSignIn = (next: { id: string; phase: 'waiting' | 'submitted'; handler: NativeAuthHandler } | null) => {
+    nativeSignIn = next
+    nativeSignInPhase = next?.phase ?? null
+  }
+  function clearPendingSignInMarkers() {
+    try { if (window.sessionStorage.getItem(SIGNIN_PENDING_KEY) === '1') window.sessionStorage.removeItem(SIGNIN_PENDING_KEY) } catch {}
+    if (/(?:^|;\s*)__session=signin_pending(?:;|$)/.test(document.cookie)) clearSessionMarker()
+  }
+  function cancelWaitingNativeSignIn(): boolean {
+    if (!nativeSignIn || nativeSignIn.phase !== 'waiting') return false
+    const attempt = nativeSignIn
+    setNativeSignIn(null) // invalidate locally first; waiting never mutated shared state
+    signingIn = false
+    try {
+      const ret = attempt.handler.postMessage({ op: 'cancel', id: attempt.id })
+      if (isPromiseLike(ret)) void Promise.resolve(ret).then(() => {}, () => {})
+    } catch {}
+    return true
+  }
+  const onNativeSignInPageHide = () => {
+    if (!useNativeShellUi) return
+    nativePageHidden = true
+    cancelWaitingNativeSignIn()
+  }
+  function cancelNativeSignInToDemo() {
+    if (isNativeGuarded()) return false
+    cancelWaitingNativeSignIn()
+    if (user) { signingIn = false; return true }
+    if (hasPendingUnloadWork()) {
+      _modal_alert('Save edits and wait for pending saves, deletes, commands, or pushes before cancelling sign-in.')
+      return false
+    }
+    signingIn = false
+    signInRecovery = true
+    try { reloadPage(() => { signInRecovery = true }) } catch { signInRecovery = true }
+    return true
+  }
   const backToPopupSignIn = () => navigateSignInUrl('popup')
-  const cancelSignInToDemo = () => navigateSignInUrl(null)
+  const cancelSignInToDemo = () => (useNativeShellUi ? cancelNativeSignInToDemo() : navigateSignInUrl(null))
 
   function showSignInFailureModal(
     code: string | null,
-    { offerPopupEscape, popupBlocked = false, reloadOnRetry = false, background }: { offerPopupEscape: boolean; popupBlocked?: boolean; reloadOnRetry?: boolean; background?: string }
+    { offerPopupEscape, popupBlocked = false, reloadOnRetry = false, background, message }: { offerPopupEscape: boolean; popupBlocked?: boolean; reloadOnRetry?: boolean; background?: string; message?: string }
   ) {
-    const base = popupBlocked
+    const allowPopupEscape = offerPopupEscape && !useNativeShellUi
+    const base = message ?? (popupBlocked
       ? 'MindPage could not open a popup required to sign you in to your Google account. Please change your browser settings to allow popups and try again.'
-      : offerPopupEscape
+      : allowPopupEscape
         ? 'Google sign-in didn’t finish. You can try again or use popup sign-in.'
-        : 'MindPage could not sign you in to your Google account.'
-    _modal(!popupBlocked && code ? `${base} (${code})` : base, {
+        : 'MindPage could not sign you in to your Google account.')
+    const show = () => void _modal(!popupBlocked && code ? `${base} (${code})` : base, {
       confirm: reloadOnRetry ? 'Reload' : 'Try Again',
-      ...(offerPopupEscape ? { extra: 'Back to popup sign-in', onExtra: () => backToPopupSignIn() } : {}),
+      ...(allowPopupEscape ? { extra: 'Back to popup sign-in', onExtra: () => backToPopupSignIn() } : {}),
       cancel: 'Cancel',
       ...(background ? { background } : {}),
       onConfirm: () => (reloadOnRetry ? reloadPage(() => { signInRecovery = true }) : signIn()),
       onCancel: () => cancelSignInToDemo(),
-    })
+    }).then(() => { if (useNativeShellUi && recoveryPromptDeferred && recoveryPrompt && !isNativeGuarded() && !signingIn && !reloading && !nativeSignIn) openRecoveryPrompt() })
+    if (!useNativeShellUi || modal) show()
+    else void modalReady.then(() => { if (!user && !signingIn && !reloading && !isNativeGuarded()) show() })
   }
 
   let signingIn = false
+  async function runNativeSignIn(handler: NativeAuthHandler) {
+    // Phase 1 (waiting): cancellable; zero shared account, key, relay, storage, or cookie mutations.
+    nativeAttemptStarted = true
+    const attempt = { id: createNativeAuthId(), phase: 'waiting' as 'waiting' | 'submitted', handler }
+    setNativeSignIn(attempt)
+    signingIn = true
+    setTimeout(() => (document.activeElement as HTMLElement)?.blur?.())
+    const isCurrentWaiting = () =>
+      nativeSignIn === attempt && attempt.phase === 'waiting' && !signingOut && !signedOut && !reloading && !nativePageHidden && !nativeNeedsReload && document.defaultView === window
+    const failWaiting = (reason: NativeAuthErrorWord | 'malformed' | 'auth', code: string | null = null, message?: string) => {
+      if (nativeSignIn !== attempt || attempt.phase !== 'waiting') return
+      setNativeSignIn(null)
+      signingIn = false
+      showSignInFailureModal(code, { offerPopupEscape: false, message: message ?? nativeSignInFailureMessage(reason), background: 'cancel' })
+    }
+    let rawPromise: unknown
+    try { rawPromise = handler.postMessage({ op: 'signIn', id: attempt.id }) } catch { rawPromise = null }
+    if (!isPromiseLike(rawPromise)) {
+      if (isCurrentWaiting()) { console.error('native sign-in failed: non-promise'); failWaiting('failed') }
+      return
+    }
+    let rawReply: unknown
+    try { rawReply = await rawPromise } catch {
+      if (isCurrentWaiting()) { console.error('native sign-in failed: rejected'); failWaiting('failed') }
+      return
+    }
+    // Pre-submission rechecks (still Phase 1): drop token unused with zero shared changes if any check fails.
+    if (!isCurrentWaiting()) return
+    const auth = getAuth(firebase)
+    if (auth.currentUser) {
+      setNativeSignIn(null)
+      signingIn = false
+      if (authStateReceived && reloadAfterExternalAuth) void reloadAfterExternalAuth(auth.currentUser.uid)
+      else enterNativeReload()
+      return
+    }
+    const parsed = parseNativeSignInReply(rawReply)
+    if ('error' in parsed) {
+      console.error('native sign-in failed:', parsed.error)
+      return failWaiting(parsed.error)
+    }
+    const liveHandler = readNativeAuthHandler(window, fixed)
+    if (!liveHandler || liveHandler !== attempt.handler || typeof signInWithCredential !== 'function') {
+      console.error('native sign-in failed: capability lost')
+      return failWaiting('denied')
+    }
+    if (hasPendingUnloadWork()) {
+      return failWaiting('failed', null, 'Save edits and wait for pending saves, deletes, commands, or pushes before signing in.')
+    }
+    let cred: unknown
+    try { cred = GoogleAuthProvider.credential(parsed.idToken) } catch {
+      if (isCurrentWaiting()) { console.error('native sign-in failed: invalid credential'); failWaiting('failed') }
+      return
+    }
+    if (!isCurrentWaiting()) return
+
+    // Phase 2 (submitted): not cancellable; shared resets/markers happen only here, then reconcile Auth.
+    attempt.phase = nativeSignInPhase = 'submitted'
+    if (reconcileNotificationRelayAccount(localStorage, null)) void clearRelay(() => notificationRelayAccountIs(localStorage, null))
+    resetUser()
+    clearAllKeyState('sign-in start')
+    signInRecovery = true
+    let authErr: unknown = null
+    let wrotePending = false
+    try {
+      window.sessionStorage.setItem(SIGNIN_PENDING_KEY, '1') // prevents anonymous user on reload
+      document.cookie = '__session=signin_pending;max-age=600;path=/;samesite=lax'
+      wrotePending = true
+      auth.useDeviceLanguage()
+      await signInWithCredential(auth, cred)
+    } catch (e) {
+      authErr = e
+    }
+    if (nativeSignIn === attempt) setNativeSignIn(null)
+    if (auth.currentUser) return enterNativeReload()
+    const code = safeAuthErrorCode(authErr)
+    console.error('native sign-in failed:', code ?? 'unknown')
+    signingIn = false
+    if (wrotePending) clearPendingSignInMarkers()
+    if (nativeDeferredRestoreStamp) return enterNativeReload(true)
+    showSignInFailureModal(code, { offerPopupEscape: false, message: nativeSignInFailureMessage('auth'), background: 'cancel' })
+  }
+
   async function signIn() {
     // signing in from someone else's shared page happens in a NEW TAB on the account domain (see SHARED_HOST)
     if (fixed && sharer && sharer != user?.uid) {
       window.open(`https://${ACCOUNT_HOST}/`, '_blank', 'noopener,noreferrer')
+      return
+    }
+    if (useNativeShellUi && (signingIn || signingOut || signedOut || reloading || nativeSignIn || nativeNeedsReload)) {
+      console.warn('attempted to sign in while transition already in progress; ignoring')
       return
     }
     if (getAuth(firebase).currentUser) {
@@ -13197,6 +13372,15 @@
       _modal_alert('Save edits and wait for pending saves, deletes, commands, or pushes before signing in.')
       return
     }
+    const nativeHandler = isClient ? readNativeAuthHandler(window, fixed) : null
+    if (nativePageHidden && (nativeHandler || nativeAttemptStarted)) {
+      console.warn('attempted native sign-in while page hidden; ignoring')
+      return
+    }
+    if (!nativeHandler && nativeAttemptStarted) {
+      return void showSignInFailureModal(null, { offerPopupEscape: false, message: nativeSignInFailureMessage('unavailable'), background: 'cancel' })
+    }
+    if (nativeHandler) return await runNativeSignIn(nativeHandler)
     signingIn = signInRecovery = true
     setTimeout(() => (document.activeElement as HTMLElement)?.blur?.())
     if (reconcileNotificationRelayAccount(localStorage, null)) void clearRelay(() => notificationRelayAccountIs(localStorage, null))
@@ -13330,24 +13514,30 @@
             '**Welcome to MindPage!** This is an _anonymous demo account_. Your edits will be discarded when you close or reload this page, and are _never sent or stored anywhere_.' +
             (signInTrialLabel ? `\n\n_${signInTrialLabel}._` : ''),
           confirm: 'Stay Anonymous',
-          ...(signInTrialLabel ? { extra: 'Sign In', onExtra: () => signIn() } : { cancel: 'Sign In', onCancel: () => signIn() }),
+          ...(signInTrialLabel || useNativeShellUi ? { extra: 'Sign In', onExtra: () => signIn() } : { cancel: 'Sign In', onCancel: () => signIn() }),
           background: 'confirm',
         })
-      let authStateReceived = false
+      authStateReceived = false
       let confirmedUid: string | null = null
       let externalWorkAtRisk = false
       const hasDepartureWork = () => !!editorText.trim() || hasPendingUnloadWork()
-      let reloadAfterExternalAuth: ReturnType<typeof createExternalAuthReloader> | null = null
+      reloadAfterExternalAuth = null
       onAuthStateChanged(
         getAuth(firebase),
         authUser => {
           init_log('user:', authUser?.email || 'anonymous')
 
+          // While waiting on the native shell bridge (before Phase 2 submission),
+          // an auth change is external: invalidate locally first and send cancel before early return.
+          if (nativeSignIn?.phase === 'waiting' && (authStateReceived || !!authUser)) {
+            cancelWaitingNativeSignIn()
+          }
+
           // the branch decision is extracted and table-tested (see authStateAction in
           // src/session.ts); this callback owns every effect
           const action = authStateAction({
-            signingIn,
-            signingOut,
+            signingIn: signingIn || nativeNeedsReload,
+            signingOut: signingOut || (useNativeShellUi && signedOut),
             authStateReceived,
             hasUser: !!authUser,
             anonymous: startupAuth.expectsAnonymous,
@@ -13460,8 +13650,8 @@
             try { currentCachedRaw = localStorage.getItem('mindpage_user') } catch {}
             resetUser(startupAuth.cachedUser !== null && currentCachedRaw === startupCachedRaw)
             const showFailed = (code: string | null) =>
-              showSignInFailureModal(code, { offerPopupEscape: startupAuth.pendingRedirect || !!signInConfig.trial })
-            if (startupAuth.pendingRedirect) {
+              showSignInFailureModal(code, { offerPopupEscape: !useNativeShellUi && (startupAuth.pendingRedirect || !!signInConfig.trial) })
+            if (!useNativeShellUi && startupAuth.pendingRedirect) {
               void getRedirectResult(getAuth(firebase)).then(
                 () => showFailed(null),
                 e => {
@@ -14607,7 +14797,7 @@
 
       onMount(() => {
         resolveModalReady?.()
-        if (recoveryPromptDeferred && !clearingFirestoreCache && !signingOut && !reloading && !reloading_after_restore && !firestore_shutdown_prompted)
+        if (recoveryPromptDeferred && !clearingFirestoreCache && !signingOut && !reloading && !reloading_after_restore && !firestore_shutdown_prompted && !isNativeGuarded())
           openRecoveryPrompt()
         window.addEventListener('keydown', e => {
           if (e.defaultPrevented || !READER_SCROLL_KEYS.has(eventKey(e))) return
@@ -16491,7 +16681,7 @@
 
 <div
   class="loading"
-  class:translucent={renderingVisibleItems || (reloading && !!user && initialized && headerScrolled && !signingIn && !signingOut)}
+  class:translucent={!nativeGuardActive && (renderingVisibleItems || (reloading && !!user && initialized && headerScrolled && !signingIn && !signingOut))}
   class:visible={loadingVisible}
 >
   <Jumper size="20" unit="vw" color="#48f" duration="1.2s" />
@@ -16502,9 +16692,25 @@
 <!-- the note of a stop (noteStop) -->
 <div class="stop-note" class:visible={!!stopNote} role="status">{stopNote}</div>
 {#if showSignInBar}
-  <div class="signin-bar" role="status">{#if signInTrialLabel}<span>{signInTrialLabel}</span>{/if}<button type="button" on:click|stopPropagation={backToPopupSignIn} on:keydown={e => onOverlayButtonKeyDown(e, backToPopupSignIn)} on:keyup={onPageHideButtonKeyUp}>Back to popup sign-in</button></div>
+  <div class="signin-bar" role="status">
+    {#if useNativeShellUi}
+      {#if nativeNeedsReload}
+        {#if reloading}
+          <span>Reloading…</span>
+        {:else}
+          <span>Reload to continue.</span><button type="button" on:click|stopPropagation={() => triggerNativeReload()} on:keydown={e => onOverlayButtonKeyDown(e, () => triggerNativeReload())} on:keyup={onPageHideButtonKeyUp}>Reload</button>
+        {/if}
+      {:else if nativeSignInPhase === 'submitted'}
+        <span>Signing in…</span>
+      {:else}
+        {#if !signingIn && !reloading && authStateReceived}<button type="button" on:click|stopPropagation={() => signIn()} on:keydown={e => onOverlayButtonKeyDown(e, () => signIn())} on:keyup={onPageHideButtonKeyUp}>Try Again</button>{/if}<button type="button" on:click|stopPropagation={cancelNativeSignInToDemo} on:keydown={e => onOverlayButtonKeyDown(e, cancelNativeSignInToDemo)} on:keyup={onPageHideButtonKeyUp}>Cancel</button>
+      {/if}
+    {:else}
+      {#if signInTrialLabel}<span>{signInTrialLabel}</span>{/if}<button type="button" on:click|stopPropagation={backToPopupSignIn} on:keydown={e => onOverlayButtonKeyDown(e, backToPopupSignIn)} on:keyup={onPageHideButtonKeyUp}>Back to popup sign-in</button>
+    {/if}
+  </div>
 {/if}
-{#if recoveryPrompt}
+{#if recoveryPrompt && !nativeGuardActive}
   <div class="pagehide-note" role="alert" use:placePageHideNote><span>{recoveryPrompt.note ?? 'Saving may have stopped. Copy edits.'}</span><button type="button" on:click|stopPropagation={openRecoveryPrompt} on:keydown={e => onOverlayButtonKeyDown(e, openRecoveryPrompt)} on:keyup={onPageHideButtonKeyUp}>Review &amp; reload</button></div>
 {/if}
 
@@ -16528,7 +16734,17 @@
   on:resize={invalidateTopBand}
   on:popstate={onPopState}
   on:beforeunload={onBeforeUnload}
-  on:pageshow={e => pageReturn.onReturn('pageshow', e.persisted)}
+  on:pageshow={e => {
+    if (useNativeShellUi) nativePageHidden = false
+    if (e.persisted && isNativeGuarded() && !isSharedOrigin(hostname)) {
+      const stamp = () => sessionStorage.setItem(RESTORED_RELOAD_KEY, String(Date.now()))
+      if (nativeNeedsReload) try { stamp() } catch {}
+      else if (signedOut || !hasUnsavedOrPendingDeletes()) nativeDeferredRestoreStamp = stamp
+      return
+    }
+    pageReturn.onReturn('pageshow', e.persisted)
+  }}
+  on:pagehide={onNativeSignInPageHide}
   on:pagehide={e => pageReturn.onPageHide(e.persisted)}
   on:pagehide={dropUnsavedNotice}
   on:pagehide={retireReturn}
