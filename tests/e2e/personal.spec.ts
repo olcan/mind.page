@@ -1084,6 +1084,7 @@ test('signing out clears legacy session cookies at every scope, not just the roo
   await withSecret(page)
   await loadUser(page, ALICE)
   await waitForApp(page)
+  await expect.poll(() => page.evaluate(() => window.__items.every(i => i.savedId && !i.saving && (i as { text?: string }).text === i.savedText)), { timeout: 15_000 }).toBe(true)
   const origin = new URL(page.url()).origin
   // seed cookies exactly as old builds left them: a token value, at scoped paths, both spellings
   // NOTE: domain+path explicitly — deriving from a url takes the DIRECTORY of that url, so
@@ -1097,7 +1098,18 @@ test('signing out clears legacy session cookies at every scope, not just the roo
   // invisible from '/', which is exactly why the previous assertion could not see them
   const sessionCookies = async () => (await context.cookies()).filter(c => c.name == '__session')
   expect((await sessionCookies()).length, 'seeded at several scopes').toBeGreaterThan(1)
-  await page.evaluate(() => void window._create('/_signout', { command: true }))
+  // Literal top-box control: a typed tag in MindBox cannot be told from a search and must not
+  // prompt on voluntary sign-out (clean /_signout stays synchronous)
+  const box = page.locator('#textarea-mindbox')
+  await page.locator('.header .backdrop').first().click()
+  await expect(box).toBeFocused()
+  await page.keyboard.type('#e2e_typed_tag')
+  await expect(box).toHaveValue('#e2e_typed_tag')
+  const userAfterSignout = await page.evaluate(() => {
+    window._create('/_signout', { command: true })
+    return localStorage.getItem('mindpage_user')
+  })
+  expect(userAfterSignout, 'typed top-box tag does not hold /_signout').toBeNull()
   await expect(page.getByText('Stay Anonymous', { exact: true })).toBeVisible({ timeout: 60_000 })
   // inspected across the whole context, not through one document: nothing may survive
   const remaining = await sessionCookies()

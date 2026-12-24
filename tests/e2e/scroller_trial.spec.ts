@@ -4410,3 +4410,364 @@ test('command hold: protects enqueue through encryption and IndexedDB commit, re
     await cleanupAccount(adminSnapshot)
   }
 })
+
+test('voluntary sign-out: asks once in Body and Page for unsaved edits and unsettled deletes/commands past local commit, keeps state on Enter/Cancel, rejects stale consent after account leave, and skips a second browser prompt on Discard', async ({
+  browser,
+  browserName,
+}) => {
+  const adminSnapshot = await snapshotAccount(ADMIN.uid)
+  let settling = false
+  const pageErrors: string[] = []
+  const isAbort = makeWebKitAbortFilter(browserName, () => settling)
+  const ctx = await browser.newContext()
+  const page = await ctx.newPage()
+  page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+
+  let holdingWrites = false
+  let releaseWritesFn: (() => void) | null = null
+  let writeFailSafe: ReturnType<typeof setTimeout> | null = null
+  const writeGate = new Promise<void>(resolve => (releaseWritesFn = resolve))
+  const releaseWrites = () => {
+    if (writeFailSafe) clearTimeout(writeFailSafe)
+    writeFailSafe = null
+    holdingWrites = false
+    releaseWritesFn?.()
+  }
+
+  const DISCARD_MSG = "Signing out can permanently discard changes on this device that haven't reached the server."
+  const modal = page.locator('.background.visible .modal')
+
+  const askBeforeUnload = () =>
+    page.evaluate(() => {
+      const event = document.createEvent('BeforeUnloadEvent')
+      event.initEvent('beforeunload', false, true)
+      window.dispatchEvent(event)
+      return String(event.returnValue ?? '')
+    })
+
+  const openAndTypeDraft = async (label: string, suffix: string) => {
+    await revealAllItems(page, label)
+    const id = await page.evaluate(lbl => window._item(lbl, true)!.id, label)
+    const taSel = `.column:not(.hidden) #textarea-${id}`
+    if ((await page.locator(taSel).count()) === 0) {
+      const box = page.locator(`.column:not(.hidden) #item-${id}`).first()
+      await expect(box).toBeVisible({ timeout: 15_000 })
+      await box.click({ position: { x: 12, y: 12 } })
+    }
+    const ta = page.locator(taSel).first()
+    await expect(ta).toBeVisible({ timeout: 15_000 })
+    await ta.evaluate((el: HTMLTextAreaElement) => {
+      el.focus()
+      el.setSelectionRange(el.value.length, el.value.length)
+    })
+    await expect(ta).toBeFocused({ timeout: 15_000 })
+    await page.keyboard.type(suffix)
+    await expect(ta).toHaveValue(new RegExp(`${suffix.trim()}$`))
+    return ta
+  }
+
+  const assertDiscardModal = async (label: string) => {
+    await expect(modal, `${label}: discard modal visible`).toBeVisible({ timeout: 10_000 })
+    await expect(modal, `${label}: discard message`).toContainText(DISCARD_MSG)
+    await expect(modal.locator('.button.cancel', { hasText: /^Stay Signed In$/ }), `${label}: safe label`).toBeVisible()
+    await expect(modal.locator('.button.extra', { hasText: /^Sign Out & Discard$/ }), `${label}: discard label`).toBeVisible()
+  }
+
+  try {
+    // 1. Body layout: prepare settled items
+    await prepareAdminPersonal(page)
+    expect(
+      await page.evaluate(() => [window._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
+      'starts in Body layout',
+    ).toEqual(['body', null])
+    await page.evaluate(() => {
+      window._create('#so_anchor keeps cached snapshot non-empty')
+      window._create('#so_edit settled item for voluntary sign-out')
+      window._create('#so_del settled item deleted offline before sign-out')
+    })
+    await waitWritesSettled(page, '#so_anchor')
+    await waitWritesSettled(page, '#so_edit')
+    await waitWritesSettled(page, '#so_del')
+    const { anchorId, delSavedId } = await page.evaluate(async () => {
+      const a = window._item('#so_anchor', true)!
+      const d = window._item('#so_del', true)!
+      await window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase))
+      return { anchorId: String(a.saved_id), delSavedId: String(d.saved_id) }
+    })
+    expect((await firestore().collection('items').doc(delSavedId).get()).exists, '#so_del settled on emulator').toBe(true)
+
+    // 2. Held delete + held agent command past IndexedDB local commit while Write POSTs remain blocked:
+    //    reload hold clears (beforeunload === ''), but sign-out STILL asks for both callers and Cancel preserves both writes
+    await page.route(/Firestore\/Write\/channel/, async (route: Route) => {
+      if (holdingWrites && route.request().method() === 'POST') {
+        await writeGate
+        await route.abort().catch(() => {})
+        return
+      }
+      await route.continue()
+    })
+    holdingWrites = true
+    writeFailSafe = setTimeout(() => releaseWritesFn?.(), 25_000)
+
+    await page.evaluate(async failSafeMs => {
+      const dbs = (await indexedDB.databases()).filter(d => d.name?.startsWith('firestore/'))
+      if (!dbs.length) throw new Error('no firestore IndexedDB found')
+      let released = false
+      const deadline = Date.now() + failSafeMs
+      ;(window as unknown as { __so_release_idb?: () => void }).__so_release_idb = () => { released = true }
+      await Promise.all(
+        dbs.map(
+          info =>
+            new Promise<void>((resolve, reject) => {
+              const req = indexedDB.open(info.name!)
+              req.onerror = () => reject(req.error)
+              req.onsuccess = () => {
+                const db = req.result
+                const names = Array.from(db.objectStoreNames)
+                const tx = db.transaction(names, 'readwrite')
+                const store = tx.objectStore(names[0])
+                let granted = false
+                const pump = () => {
+                  if (!granted) { granted = true; resolve() }
+                  if (!released && Date.now() < deadline) store.count().onsuccess = pump
+                }
+                store.count().onsuccess = pump
+                tx.oncomplete = () => db.close()
+                tx.onabort = () => db.close()
+              }
+            }),
+        ),
+      )
+    }, 20_000)
+
+    const cmdId = 'so' + Date.now().toString(16)
+    const heldInit = await page.evaluate(() => window._init_time)
+    const heldSecret = await page.evaluate(() => localStorage.getItem('mindpage_secret'))
+    const cmdDocId = await page.evaluate(
+      async ([taskId, cid]) => {
+        const it = window._item('#so_del', true)
+        if (!it || !it.delete(false)) throw new Error('delete #so_del failed')
+        const res = await (
+          window as unknown as {
+            _enqueue_hidden_document: (name: string, item: Record<string, unknown>) => Promise<{ id: string; written: Promise<unknown> }>
+          }
+        )._enqueue_hidden_document('task_command_' + cid, { task: taskId, id: cid, kind: 'takeback', epoch: 0, at: Date.now() })
+        return res.id
+      },
+      [anchorId, cmdId] as const,
+    )
+    expect(cmdDocId, 'queued agent command returned doc id').toBeTruthy()
+    await page.evaluate(() => (window as unknown as { __so_release_idb?: () => void }).__so_release_idb?.())
+    let sawPreCommitNotice = false
+    await expect
+      .poll(
+        async () => {
+          const msg = await askBeforeUnload()
+          if (msg) sawPreCommitNotice = true
+          return msg
+        },
+        { message: 'reload hold released at local commit while Write POSTs stay blocked', timeout: 10_000 },
+      )
+      .toBe('')
+    if (sawPreCommitNotice) {
+      await expect(modal, 'dismiss kept-page notice armed by pre-commit poll').toBeVisible({ timeout: 5_000 })
+      await modal.locator('.button.confirm', { hasText: /^OK$/ }).click()
+      await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+    }
+    expect(
+      await page.evaluate(id => (window.__items as unknown as { savedId?: string }[]).some(i => i.savedId === id), delSavedId),
+      '#so_del already removed from items list after local commit',
+    ).toBe(false)
+    expect((await firestore().collection('items').doc(delSavedId).get()).exists, '#so_del still on emulator while writes held').toBe(true)
+    expect((await firestore().collection('items').doc(cmdDocId).get()).exists, 'command absent on emulator while writes held').toBe(false)
+
+    await page.locator('img.user').click()
+    await assertDiscardModal('held local-commit img.user')
+    await page.keyboard.press('Enter')
+    await page.waitForTimeout(100)
+    await expect(modal, 'plain Enter leaves discard modal open after local commit').toBeVisible()
+    await modal.locator('.button.cancel', { hasText: /^Stay Signed In$/ }).click()
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+    expect(
+      await page.evaluate(() => [window._init_time, window._user?.uid, localStorage.getItem('mindpage_secret')]),
+      'Cancel after local commit keeps page, account, and keys',
+    ).toEqual([heldInit, ADMIN.uid, heldSecret])
+
+    const cmdRet = await page.evaluate(() => window._create('/_signout', { command: true }))
+    expect(cmdRet, '/_signout return value stays undefined').toBeUndefined()
+    await assertDiscardModal('held local-commit /_signout')
+    await page.keyboard.press('Escape')
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+    expect(await page.evaluate(() => window._init_time), 'Escape on /_signout keeps page').toBe(heldInit)
+
+    await page.unroute(/Firestore\/Write\/channel/)
+    releaseWrites()
+    await expect
+      .poll(async () => (await firestore().collection('items').doc(delSavedId).get()).exists, {
+        message: 'queued delete reached emulator after Cancel and write unblock',
+        timeout: 30_000,
+      })
+      .toBe(false)
+    await expect
+      .poll(async () => (await firestore().collection('items').doc(cmdDocId).get()).exists, {
+        message: 'queued command reached emulator after Cancel and write unblock',
+        timeout: 30_000,
+      })
+      .toBe(true)
+
+    // 3. Body layout: dirty edit -> img.user -> plain Enter -> Stay Signed In -> verify draft/account/keys/page
+    //    and preserved ordinary beforeunload -> /_signout -> Sign Out & Discard -> zero browser dialogs + anonymous landing
+    const bodyTa = await openAndTypeDraft('#so_edit', ' draft-body')
+    const bodyStateBefore = await page.evaluate(() => ({
+      initTime: window._init_time,
+      uid: window._user?.uid ?? null,
+      secret: localStorage.getItem('mindpage_secret'),
+      cachedUser: localStorage.getItem('mindpage_user'),
+      mode: window._scroller_mode,
+    }))
+    expect(bodyStateBefore.mode, 'still Body layout before sign-out').toBe('body')
+    await page.locator('img.user').click()
+    await assertDiscardModal('Body img.user')
+    await page.keyboard.press('Enter')
+    await page.waitForTimeout(100)
+    await expect(modal, 'Body: plain Enter does nothing').toBeVisible()
+    await modal.locator('.button.cancel', { hasText: /^Stay Signed In$/ }).click()
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+    await expect(bodyTa, 'Body Cancel preserves exact draft').toHaveValue(/draft-body$/)
+    expect(
+      await page.evaluate(() => ({
+        initTime: window._init_time,
+        uid: window._user?.uid ?? null,
+        secret: localStorage.getItem('mindpage_secret'),
+        cachedUser: localStorage.getItem('mindpage_user'),
+        mode: window._scroller_mode,
+      })),
+      'Body Cancel preserves account, keys, page, and layout',
+    ).toEqual(bodyStateBefore)
+
+    // Ordinary unload and kept-page notice are preserved after Cancel
+    expect(await askBeforeUnload(), 'ordinary beforeunload still asks after Cancel').toBe('Discard unsaved changes?')
+    await expect(modal, 'ordinary kept-page notice still opens after Cancel').toContainText('#so_edit', { timeout: 5_000 })
+    await modal.locator('.button.confirm', { hasText: /^OK$/ }).click()
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+
+    const bodyDialogs: string[] = []
+    const onBodyDialog = (d: { type: () => string; accept: () => Promise<void> }) => {
+      bodyDialogs.push(d.type())
+      void d.accept()
+    }
+    page.on('dialog', onBodyDialog)
+    const bodyLoad = page.waitForEvent('load', { timeout: 30_000 })
+    settling = true
+    expect(await page.evaluate(() => window._create('/_signout', { command: true })), 'Body /_signout returns undefined').toBeUndefined()
+    await assertDiscardModal('Body /_signout')
+    await modal.locator('.button.extra', { hasText: /^Sign Out & Discard$/ }).click()
+    await bodyLoad
+    settling = false
+    page.off('dialog', onBodyDialog)
+    expect(bodyDialogs, 'Body Discard reloads with zero browser dialogs').toEqual([])
+    await expect(page.getByText('Stay Anonymous', { exact: true })).toBeVisible({ timeout: 30_000 })
+    expect(
+      await page.evaluate(() => [localStorage.getItem('mindpage_secret'), localStorage.getItem('mindpage_user')]),
+      'Body Discard cleared keys and cached user',
+    ).toEqual([null, null])
+
+    // 4. Page layout via launchScroller: same edit -> img.user -> plain Enter -> Stay Signed In -> verify state -> /_signout + Discard
+    await prepareAdminPersonal(page)
+    await expect.poll(() => page.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+    await waitAllSaved(page)
+    settling = true
+    const chooser = await launchScroller(page)
+    await chooser.locator('[data-scroller-choice="page"]').click()
+    await waitForApp(page)
+    settling = false
+    expect(
+      await page.evaluate(() => [window._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
+      'switched into Page layout',
+    ).toEqual(['page', 'page'])
+
+    const pageTa = await openAndTypeDraft('#so_edit', ' draft-page')
+    const pageStateBefore = await page.evaluate(() => ({
+      initTime: window._init_time,
+      uid: window._user?.uid ?? null,
+      secret: localStorage.getItem('mindpage_secret'),
+      cachedUser: localStorage.getItem('mindpage_user'),
+      mode: window._scroller_mode,
+    }))
+    await page.locator('img.user').click()
+    await assertDiscardModal('Page img.user')
+    await page.keyboard.press('Enter')
+    await page.waitForTimeout(100)
+    await expect(modal, 'Page: plain Enter does nothing').toBeVisible()
+    await modal.locator('.button.cancel', { hasText: /^Stay Signed In$/ }).click()
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+    await expect(pageTa, 'Page Cancel preserves exact draft').toHaveValue(/draft-page$/)
+    expect(
+      await page.evaluate(() => ({
+        initTime: window._init_time,
+        uid: window._user?.uid ?? null,
+        secret: localStorage.getItem('mindpage_secret'),
+        cachedUser: localStorage.getItem('mindpage_user'),
+        mode: window._scroller_mode,
+      })),
+      'Page Cancel preserves account, keys, page, and Page layout',
+    ).toEqual(pageStateBefore)
+
+    const pageDialogs: string[] = []
+    const onPageDialog = (d: { type: () => string; accept: () => Promise<void> }) => {
+      pageDialogs.push(d.type())
+      void d.accept()
+    }
+    page.on('dialog', onPageDialog)
+    const pageLoad = page.waitForEvent('load', { timeout: 30_000 })
+    settling = true
+    expect(await page.evaluate(() => window._create('/_signout', { command: true })), 'Page /_signout returns undefined').toBeUndefined()
+    await assertDiscardModal('Page /_signout')
+    await modal.locator('.button.extra', { hasText: /^Sign Out & Discard$/ }).click()
+    await pageLoad
+    settling = false
+    page.off('dialog', onPageDialog)
+    expect(pageDialogs, 'Page Discard reloads with zero browser dialogs').toEqual([])
+    await expect(page.getByText('Stay Anonymous', { exact: true })).toBeVisible({ timeout: 30_000 })
+
+    // 5. Guard both sides of the human wait: account leaves while discard dialog is open -> stale consent rejected
+    await prepareAdminPersonal(page)
+    await openAndTypeDraft('#so_edit', ' draft-stale')
+    const staleBefore = await page.evaluate(() => ({
+      initTime: window._init_time,
+      secret: localStorage.getItem('mindpage_secret'),
+    }))
+    await page.locator('img.user').click()
+    await assertDiscardModal('stale-consent img.user')
+    await page.evaluate(() =>
+      (window.firebase.auth.getAuth(window.firebase) as { signOut: () => Promise<void> }).signOut(),
+    )
+    await expect
+      .poll(() => page.evaluate(() => Boolean((window as unknown as { _notification_account_left?: boolean })._notification_account_left)), {
+        message: 'account marked left while discard dialog waited',
+        timeout: 15_000,
+      })
+      .toBe(true)
+    await modal.locator('.button.extra', { hasText: /^Sign Out & Discard$/ }).click()
+    await expect(modal, 'stale consent rejected; queued expired-session recovery dialog takes over').toContainText(
+      'Copy unsaved',
+      { timeout: 10_000 },
+    )
+    expect(
+      await page.evaluate(() => ({
+        initTime: window._init_time,
+        secret: localStorage.getItem('mindpage_secret'),
+      })),
+      'rejected stale consent did not run signOut() teardown or reload',
+    ).toEqual(staleBefore)
+
+    expect(pageErrors, 'no unexpected pageerrors').toEqual([])
+  } finally {
+    await page.evaluate(() => (window as unknown as { __so_release_idb?: () => void }).__so_release_idb?.()).catch(() => {})
+    settling = true
+    await page.unroute(/Firestore\/Write\/channel/).catch(() => {})
+    releaseWrites()
+    await ctx.close()
+    await cleanupAccount(adminSnapshot)
+  }
+})

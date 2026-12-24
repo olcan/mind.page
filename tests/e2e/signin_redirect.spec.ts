@@ -570,6 +570,7 @@ test('native shell waiting and sequencing: boundary, shared state untouched, sta
   await page.reload()
   await waitForApp(page)
   expect(await page.evaluate(() => window._user?.uid)).toBe(FIXTURE_OTHER.uid)
+  await completeSecretPrompt(page)
   await Promise.all([page.waitForEvent('load'), page.evaluate(() => void window._create('/_signout', { command: true }))])
   await enterDemo(page)
 

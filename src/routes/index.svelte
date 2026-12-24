@@ -5447,6 +5447,9 @@
   // set by the page-cache restore's reload (onPageShow) and by a reload asked for on the page (reloadOnRequest):
   // the discard was confirmed in the app's modal, or there was nothing to lose
   let reloading_after_restore = false
+  // set only after the user confirms Discard on a voluntary sign-out; suppresses a second
+  // beforeunload prompt and the kept-page notice without changing ordinary unload or forced flows
+  let voluntarySignOutConfirmed = false
 
   // in-memory register of reload holds taken by item code (window._hold_reload: e.g. #pusher while a
   // push or deletion waits or runs); releasing a hold twice is harmless
@@ -5524,10 +5527,10 @@
   const UNSAVED_NOTICE_MS = 400
   let unsavedNoticeTimer
   function listUnsavedIfKept(entries: UnsavedEntry[]) {
-    if (isNativeGuarded()) return
+    if (isNativeGuarded() || voluntarySignOutConfirmed) return
     clearTimeout(unsavedNoticeTimer)
     unsavedNoticeTimer = setTimeout(() => {
-      if (_modal_visible() || isNativeGuarded()) return
+      if (_modal_visible() || isNativeGuarded() || voluntarySignOutConfirmed) return
       _modal(unsavedNotice(entries), { confirm: 'OK', background: 'confirm' })
     }, UNSAVED_NOTICE_MS)
   }
@@ -5536,7 +5539,7 @@
   const hasOwedHiddenState = () => !signedOut && hiddenPersistence.owesAppState()
 
   function onBeforeUnload(e) {
-    if (reloading_after_restore) return // no browser discard prompt on top of the restore's own
+    if (reloading_after_restore || voluntarySignOutConfirmed) return // no browser discard prompt on top of the restore's own or a confirmed voluntary sign-out
     const hasUnsaved = processed && items.some(unsaved)
     const hasLocalHolds = deleteHolds.hasAny()
     const hasHidden = hasOwedHiddenState()
@@ -5579,6 +5582,7 @@
     }
     const mayAskBeforeUnload =
       !reloading_after_restore &&
+      !voluntarySignOutConfirmed &&
       ((processed && items.some(unsaved)) || deleteHolds.hasAny() || reloadHolds.size > 0 || hasOwedHiddenState())
     if (!mayAskBeforeUnload) reloading = true
     clearTimeout(reloadingTimer)
@@ -6227,6 +6231,44 @@
           onConfirm: signOut,
         })
       })
+  }
+
+  let askingSignOut = false
+  const hasVoluntarySignOutWork = () =>
+    (processed && items.some(unsaved)) ||
+    deleteHolds.hasUnsettled() ||
+    reloadHolds.size > 0 ||
+    hasOwedHiddenState()
+  const canVoluntarySignOut = () =>
+    signedin &&
+    !!user &&
+    !signingOut &&
+    !signedOut &&
+    !isNativeGuarded() &&
+    !(typeof window !== 'undefined' && (window as unknown as RelayWindowLike)._notification_account_left)
+  // Voluntary sign-out wrapper for the signed-in picture and /_signout: clean calls stay
+  // synchronous; unsaved/unsettled work asks once before teardown, guards both sides of the
+  // human wait, and leaves signOut() (including its Try Again callback) unchanged.
+  function requestSignOut() {
+    if (askingSignOut || !canVoluntarySignOut()) return
+    if (!hasVoluntarySignOutWork()) {
+      signOut()
+      return
+    }
+    const uid = user?.uid ?? null
+    askingSignOut = true
+    void askDiscardOnSignOut('Stay Signed In').then(
+      confirmed => {
+        askingSignOut = false
+        if (!confirmed || !canVoluntarySignOut() || (user?.uid ?? null) !== uid) return
+        voluntarySignOutConfirmed = true
+        dropUnsavedNotice()
+        signOut()
+      },
+      () => {
+        askingSignOut = false
+      }
+    )
   }
 
   let idsFromLabel = new Map<string, string[]>()
@@ -8088,7 +8130,7 @@
         }
         case '/_signout': {
           if (!signedin) return alert('already signed out')
-          signOut()
+          requestSignOut()
           return
         }
         case '/_signin': {
@@ -16514,7 +16556,7 @@
                   alt={user.displayName || user.email}
                   title={user.displayName || user.email}
                   referrerpolicy="no-referrer"
-                  on:click|stopPropagation={() => (!signedin ? signIn() : signOut())}
+                  on:click|stopPropagation={() => (!signedin ? signIn() : requestSignOut())}
                 />
               {/if}
             </div>

@@ -85,6 +85,7 @@ test('real browser SDK: persistent burst of 10 releases early offline with one o
     expect(regs, 'burst of 10 used one observer').toBe(1)
     expect(isPersistentFirestoreClient(db)).toBe(true)
     expect(ctrl.hasAny(), 'persistent client released all 10 holds on local commit').toBe(false)
+    expect(ctrl.hasUnsettled(), 'sign-out tracking keeps all 10 offline deletes until settlement').toBe(true)
     expect(settled, 'deleteDoc promises remain unsettled offline').toBe(0)
 
     const secondSync = nextObserved()
@@ -92,6 +93,7 @@ test('real browser SDK: persistent burst of 10 releases early offline with one o
     await secondSync
     expect(regs, 'later delete received a fresh observer').toBe(2)
     expect(ctrl.hasAny()).toBe(false)
+    expect(ctrl.hasUnsettled()).toBe(true)
   })
 
   // 2. Real IDB-unavailable fallback with warnings suppressed -> hold survives onSnapshotsInSync
@@ -391,10 +393,11 @@ test('real browser SDK: offline setDoc command releases on persistent local comm
     cmd.arm(db, written)
     await syncDone
     const cached = await sdk.getDocFromCache(ref)
-    expect([regs, isPersistentFirestoreClient(db), ctrl.hasAny(), settled, cached.exists()], 'persistent setDoc releases on local commit while unsettled offline').toEqual([
+    expect([regs, isPersistentFirestoreClient(db), ctrl.hasAny(), ctrl.hasUnsettled(), settled, cached.exists()], 'persistent setDoc releases reload hold on local commit while staying unsettled for sign-out').toEqual([
       1,
       true,
       false,
+      true,
       0,
       true,
     ])
@@ -422,6 +425,109 @@ test('real browser SDK: offline setDoc command releases on persistent local comm
   } finally {
     console.warn = origWarn
   }
+})
+
+test('hasUnsettled: tracks deletes and waiting/armed commands past persistent local commit until settlement or clear', async () => {
+  const cbs: Array<{ db: unknown; cb: () => void; unsubs: number }> = []
+  const ctrl = createDeleteHoldController((db, cb) => {
+    const rec = { db, cb, unsubs: 0 }
+    cbs.push(rec)
+    return () => { rec.unsubs++ }
+  })
+
+  // 1. Delete on persistent client: onSnapshotsInSync releases hasAny() only; hasUnsettled() clears on settlement
+  const relDel = ctrl.take(persistentDb, 'd1', '#d1')
+  expect([ctrl.hasAny(), ctrl.hasUnsettled()]).toEqual([true, true])
+  await flush()
+  cbs[0].cb()
+  expect([ctrl.hasAny(), ctrl.entries().length, ctrl.hasUnsettled()], 'group release keeps delete unsettled for sign-out').toEqual([false, 0, true])
+  relDel()
+  expect([ctrl.hasAny(), ctrl.hasUnsettled()], 'settlement after group release clears hasUnsettled').toEqual([false, false])
+  relDel()
+  expect(ctrl.hasUnsettled()).toBe(false)
+
+  // 2. holdOwnerDelete on persistent client: stays unsettled past local commit, clears before onSuccess / onError
+  let resolveDel!: () => void
+  let unsettledInSuccess: boolean | null = null
+  holdOwnerDelete(
+    ctrl,
+    persistentDb,
+    'd2',
+    '#d2',
+    () => new Promise<void>(r => (resolveDel = r)),
+    () => { unsettledInSuccess = ctrl.hasUnsettled() },
+    () => { throw new Error('unexpected error') }
+  )
+  await flush()
+  cbs[1].cb()
+  expect([ctrl.hasAny(), ctrl.hasUnsettled()], 'holdOwnerDelete stays unsettled after persistent sync').toEqual([false, true])
+  resolveDel()
+  await flush()
+  expect([unsettledInSuccess, ctrl.hasUnsettled()], 'hasUnsettled cleared before onSuccess').toEqual([false, false])
+
+  let rejectDel!: (err: Error) => void
+  let unsettledInError: boolean | null = null
+  holdOwnerDelete(
+    ctrl,
+    persistentDb,
+    'd3',
+    '#d3',
+    () => new Promise<void>((_, j) => (rejectDel = j)),
+    () => { throw new Error('unexpected success') },
+    () => { unsettledInError = ctrl.hasUnsettled() }
+  )
+  await flush()
+  cbs[2].cb()
+  expect([ctrl.hasAny(), ctrl.hasUnsettled()], 'rejected delete stays unsettled until rejection').toEqual([false, true])
+  rejectDel(new Error('offline abort'))
+  await flush()
+  expect([unsettledInError, ctrl.hasUnsettled()], 'hasUnsettled cleared before onError').toEqual([false, false])
+
+  // 3. beginCommand: waiting command counts before arm, clears on early cancel, survives local commit after arm until written settles
+  const earlyCmd = ctrl.beginCommand()
+  expect([ctrl.hasAny(), ctrl.hasUnsettled()], 'waiting command counts for sign-out').toEqual([true, true])
+  earlyCmd.cancel()
+  expect([ctrl.hasAny(), ctrl.hasUnsettled()], 'early cancel clears waiting command').toEqual([false, false])
+
+  let resolveCmd!: () => void
+  const armedOk = ctrl.beginCommand()
+  armedOk.arm(persistentDb, new Promise<void>(r => (resolveCmd = r)))
+  await flush()
+  cbs[3].cb()
+  expect([ctrl.hasAny(), ctrl.hasUnsettled()], 'armed command stays unsettled after persistent local commit').toEqual([false, true])
+  resolveCmd()
+  await flush()
+  expect(ctrl.hasUnsettled(), 'armed command clears on resolve').toBe(false)
+
+  let rejectCmd!: (err: Error) => void
+  const pCmdErr = new Promise<void>((_, j) => (rejectCmd = j))
+  void pCmdErr.catch(() => {})
+  const armedErr = ctrl.beginCommand()
+  armedErr.arm(persistentDb, pCmdErr)
+  await flush()
+  cbs[4].cb()
+  expect([ctrl.hasAny(), ctrl.hasUnsettled()], 'armed command stays unsettled past sync until reject').toEqual([false, true])
+  rejectCmd(new Error('denied'))
+  await flush()
+  expect(ctrl.hasUnsettled(), 'armed command clears on reject').toBe(false)
+
+  // 4. clear() detaches unsettled + waiting before stop(); stale release/arm/cancel cannot disturb newer entries
+  let stopSawUnsettled: boolean | null = null
+  const ctrlOrd = createDeleteHoldController(() => () => {
+    stopSawUnsettled = ctrlOrd.hasUnsettled()
+    ctrlOrd.take(persistentDb, 'inside-stop', '#inside-stop')
+  })
+  const staleRel = ctrlOrd.take(persistentDb, 'old', '#old')
+  const staleCmd = ctrlOrd.beginCommand()
+  await flush()
+  ctrlOrd.clear()
+  expect([stopSawUnsettled, ctrlOrd.hasUnsettled()], 'clear detaches unsettled before stop; new take in stop survives').toEqual([false, true])
+  staleRel()
+  staleCmd.arm(persistentDb, new Promise<void>(() => {}))
+  staleCmd.cancel()
+  expect(ctrlOrd.hasUnsettled(), 'stale release/arm/cancel leave newer unsettled entry intact').toBe(true)
+  ctrlOrd.clear(true)
+  expect(ctrlOrd.hasUnsettled(), 'fatal clear(true) clears unsettled without unsubscribe').toBe(false)
 })
 
 // Static wiring checks on `src/routes/index.svelte`: verify the five teardown hook entries (fatal

@@ -2679,7 +2679,7 @@ test('owed hidden app state warns on unload, reloadPage overlay, window._reload(
     })
     expect(await page.evaluate(() => window._init_time), 'dismissed beforeunload kept page').toBe(afterRestoreInit)
 
-    // 6. Explicit sign-out clears state and introduces NO beforeunload prompt even when hidden app state was owed
+    // 6. Explicit sign-out asks once before discarding owed hidden state, then reloads with NO browser beforeunload prompt
     writeAck.release()
     page.removeAllListeners('dialog')
     page.once('dialog', d => void d.accept())
@@ -2700,6 +2700,13 @@ test('owed hidden app state warns on unload, reloadPage overlay, window._reload(
     })
     const loadAfterSignOut = page.waitForEvent('load')
     await page.evaluate(() => void window._create('/_signout', { command: true }))
+    const discardModal = page.locator('.background.visible .modal')
+    await expect(discardModal, 'voluntary /_signout asks before discarding owed hidden state').toContainText(
+      "Signing out can permanently discard changes on this device that haven't reached the server.",
+      { timeout: 10_000 },
+    )
+    await expect(discardModal.locator('.button.cancel', { hasText: /^Stay Signed In$/ })).toBeVisible()
+    await discardModal.locator('.button.extra', { hasText: /^Sign Out & Discard$/ }).click()
     await loadAfterSignOut
     expect(signOutDialogs, 'explicit sign-out triggers no beforeunload prompt for cleared hidden state').toEqual([])
     await expect(page.getByText('Stay Anonymous', { exact: true })).toBeVisible({ timeout: 30_000 })

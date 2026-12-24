@@ -1,7 +1,8 @@
 // Scoped reload holds for owner deletes (`deleteItem`) and queued agent commands
 // (`enqueueHiddenDocument`). Commands wait unarmed until `setDoc` is issued, then join the same
 // microtask-batched `onSnapshotsInSync` barrier per client; a positively persistent client finishes
-// only its own group, else holds stand until settlement or teardown. Fatal clears disarm without
+// only its own group, else holds stand until settlement or teardown. Issued entries are also tracked
+// separately until settlement (alongside waiting commands) for sign-out. Fatal clears disarm without
 // calling back into the SDK.
 
 export type DeleteHoldState = 'deleting' | 'commanding'
@@ -19,6 +20,7 @@ export interface DeleteHoldController {
   beginCommand: () => CommandHoldHandle
   clear: (skipUnsubscribe?: boolean) => void
   hasAny: () => boolean
+  hasUnsettled: () => boolean
   entries: () => DeleteHoldEntry[]
 }
 
@@ -38,6 +40,7 @@ const stopQuietly = (fn?: (() => void) | null) => {
 export function createDeleteHoldController(registerSyncObserver: (db: unknown, cb: () => void) => () => void): DeleteHoldController {
   const groups = new Set<Group>()
   const waiting = new Set<DeleteHoldEntry>()
+  const unsettled = new Set<DeleteHoldEntry>()
   let pending: Group | null = null
 
   const retire = (group: Group, callUnsub: boolean) => {
@@ -85,8 +88,10 @@ export function createDeleteHoldController(registerSyncObserver: (db: unknown, c
       group = fresh
     }
     group.items.add(item)
+    unsettled.add(item)
     const own = group
     return () => {
+      unsettled.delete(item)
       if (!own.items.delete(item)) return
       if (own.items.size === 0) finish(own, true)
     }
@@ -116,6 +121,7 @@ export function createDeleteHoldController(registerSyncObserver: (db: unknown, c
 
   const clear = (skipUnsubscribe = false) => {
     waiting.clear()
+    unsettled.clear()
     const detached = [...groups]
     pending = null
     groups.clear()
@@ -136,6 +142,7 @@ export function createDeleteHoldController(registerSyncObserver: (db: unknown, c
     beginCommand,
     clear,
     hasAny: () => groups.size > 0 || waiting.size > 0,
+    hasUnsettled: () => unsettled.size > 0 || waiting.size > 0,
     entries: () => [...[...groups].flatMap(group => [...group.items]), ...waiting],
   }
 }
