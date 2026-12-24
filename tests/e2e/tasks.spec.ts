@@ -1,4 +1,4 @@
-import { chromium, expect, test, type BrowserContext, type Page } from '@playwright/test'
+import { chromium, expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { resolve } from 'path'
 import { OFFLINE_BROWSER_ARGS } from '../../src/e2e_lanes.js'
@@ -17046,13 +17046,7 @@ test('snooze dialog offers someday, puts someday rows at the bottom of the snooz
   }
 })
 
-// SNOOZED TARGET ITEM MARK & SNOOZED LIST ORANGE (snooze_mark):
-// in the old Body layout (default), a targeted snoozed todo shows its time-left mark at upper right
-// in dimmed snooze orange via window._set_item_meta (with or without a mounted snoozed list),
-// matches the snoozed row's orange time label and tooltip, leaves item height and items below
-// unchanged between snoozed and not, ignores clicks without stealing clicks from the item, appears
-// and clears live across two windows without reload, and shows nothing for non-snoozed states.
-test('targeted snoozed todo shows upper-right orange mark without changing height, syncs across windows, and snoozed list labels use snooze orange', async ({ browser }) => {
+async function setupSnoozePairTodoer(browser: Browser) {
   const db = firestore()
   const stale = await db.collection('items').where('user', '==', SNOOZE_PAIR_USER.uid).get()
   for (const doc of stale.docs) await doc.ref.delete()
@@ -17063,10 +17057,22 @@ test('targeted snoozed todo shows upper-right orange mark without changing heigh
   const errors: string[] = []
   const attachErrorWatch = (p: Page, tag: string) => {
     p.on('dialog', dialog => void (dialog.type() == 'beforeunload' ? dialog.accept() : dialog.dismiss()))
-    p.on('console', msg => void (msg.type() == 'error' && !/ERR_NAME_NOT_RESOLVED|#template\/example/.test(msg.text()) && errors.push(`${tag}: ${msg.text()}`)))
+    p.on('console', msg => {
+      if (msg.type() != 'error') return
+      const txt = msg.text()
+      const loc = msg.location()?.url ?? ''
+      if (/ERR_NAME_NOT_RESOLVED|#template\/example|Failed to preconnect to https:\/\/fonts\.gstatic\.com\//.test(txt)) return
+      if (/Failed to load resource: Could not connect to the server/.test(txt) && !/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::|\/|$)/.test(loc)) return
+      errors.push(`${tag}: ${txt}${loc ? ` (${loc})` : ''}`)
+    })
     p.on('pageerror', err => void errors.push(`${tag} pageerror: ${err.message}`))
   }
   attachErrorWatch(page, 'p1')
+  const saved = (p: Page) =>
+    expect
+      .poll(() => p.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { message: 'all items saved', timeout: 60_000 })
+      .toBe(true)
+  const idOf = (p: Page, lbl: string) => p.evaluate(l => window._item(l, true)?.id ?? null, lbl)
   try {
     expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
     await page.addInitScript(() => localStorage.setItem('mindpage_github_token', 'e2e-local'))
@@ -17075,14 +17081,44 @@ test('targeted snoozed todo shows upper-right orange mark without changing heigh
     await enterPhrase(page, /Confirm your new secret phrase/, PHRASE, 'Confirm')
     await waitForApp(page)
     expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
-    const saved = (p: Page) =>
-      expect
-        .poll(() => p.evaluate(() => window.__items.every(item => item.savedId && !item.saving)), { message: 'all items saved', timeout: 60_000 })
-        .toBe(true)
     await saved(page)
     await page.reload()
     await loaded(page)
     errors.length = 0
+  } catch (err) {
+    await context.close()
+    throw err
+  }
+  return { context, page, errors, attachErrorWatch, saved, idOf }
+}
+
+function measureTargetGeometry(p: Page, tid: string, bid: string) {
+  return p.evaluate(
+    ([t, b]) => {
+      const sc = document.getElementById('super-container-' + t)!.getBoundingClientRect()
+      const cont = document.querySelector(`#super-container-${t} > .container`)!.getBoundingClientRect()
+      const below = document.getElementById('super-container-' + b)!.getBoundingClientRect()
+      const r = (v: number) => Math.round(v * 10) / 10
+      return {
+        scHeight: r(sc.height),
+        contHeight: r(cont.height),
+        belowFromTargetTop: r(below.top - sc.top),
+        belowFromContBottom: r(below.top - cont.bottom),
+      }
+    },
+    [tid, bid] as const,
+  )
+}
+
+// SNOOZED TARGET ITEM MARK & SNOOZED LIST ORANGE (snooze_mark):
+// in the old Body layout (default), a targeted snoozed todo shows its time-left mark at upper right
+// in dimmed snooze orange via window._set_item_meta (with or without a mounted snoozed list),
+// matches the snoozed row's orange time label and tooltip, leaves item height and items below
+// unchanged between snoozed and not, ignores clicks without stealing clicks from the item, appears
+// and clears live across two windows without reload, and shows nothing for non-snoozed states.
+test('targeted snoozed todo shows upper-right orange mark without changing height, syncs across windows, and snoozed list labels use snooze orange', async ({ browser }) => {
+  const { context, page, errors, attachErrorWatch, saved, idOf } = await setupSnoozePairTodoer(browser)
+  try {
 
     // Prove old Body layout (default) is active
     expect(
@@ -17123,7 +17159,6 @@ test('targeted snoozed todo shows upper-right orange mark without changing heigh
       SNOOZE_PAIR_SECRET,
     )
 
-    const idOf = (p: Page, lbl: string) => p.evaluate(l => window._item(l, true)?.id ?? null, lbl)
     const targetId = (await idOf(page, '#sm_target'))!
     const belowId = (await idOf(page, '#sm_below'))!
     const somedayId = (await idOf(page, '#sm_someday'))!
@@ -17138,22 +17173,7 @@ test('targeted snoozed todo shows upper-right orange mark without changing heigh
     const meta1 = page.locator(`#super-container-${targetId} > .item-meta`)
     await expect(meta1, 'unsnoozed target has no upper-right mark').toHaveCount(0)
 
-    const measureTarget = (p: Page, tid: string, bid: string) =>
-      p.evaluate(
-        ([t, b]) => {
-          const sc = document.getElementById('super-container-' + t)!.getBoundingClientRect()
-          const cont = document.querySelector(`#super-container-${t} > .container`)!.getBoundingClientRect()
-          const below = document.getElementById('super-container-' + b)!.getBoundingClientRect()
-          const r = (v: number) => Math.round(v * 10) / 10
-          return {
-            scHeight: r(sc.height),
-            contHeight: r(cont.height),
-            belowFromTargetTop: r(below.top - sc.top),
-            belowFromContBottom: r(below.top - cont.bottom),
-          }
-        },
-        [tid, bid] as const,
-      )
+    const measureTarget = measureTargetGeometry
     const geoBefore = await measureTarget(page, targetId, belowId)
 
     // Open a second window on the same account targeting #sm_target directly by address
@@ -17473,6 +17493,287 @@ test('untimed item shows its time whenever it carries the upper-right label in t
     expect(await page.evaluate(id => ((window as any).__items as any[]).find(it => it.id === id).timeString, snzId)).toBe('')
 
     expect(errors, 'no console errors or pageerrors in label_time row').toEqual([])
+  } finally {
+    await context.close()
+  }
+})
+
+// SCORED TODOS (scored_todos):
+// in the old Body layout (default), points parsed from line 1 (`3p`, `+3p`, `-2p`, `0p`, `03.0p`)
+// render as tinted row pills (pastel green/red, untinted zero) while being omitted from row words
+// (including mending `#sc_mended #todo -2p forecast` and leaving `item.text` untouched), split
+// cleanly across `scored: true` / `scored: false` snoozed widgets (with `0p` scored and live
+// movement on edit), target their item when clicking `mark.score` (not searching for `+3`),
+// publish on the targeted item's upper-right `.item-meta` (alone or beside years+days `3y9d`
+// snooze time using a browser-local date 3y+9d ahead), leave timed-item height and items below
+// unchanged, ignore later-line tokens, keep hostile markup strictly inert, and sync live across
+// two windows without reload.
+test('scored todos show tinted row pills, omit score from row words, split snoozed lists, format years+days, keep height stable, stay hostile-safe, and sync live', async ({ browser }) => {
+  const { context, page, errors, attachErrorWatch, saved, idOf } = await setupSnoozePairTodoer(browser)
+  try {
+    // Prove old Body layout (default) is active
+    expect(
+      await page.evaluate(() => [(window as any)._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
+      'old Body layout is active',
+    ).toEqual(['body', null])
+
+    await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
+    await page.evaluate(() => void window._create('#sc_snz_list #_pin #_menu\n<<todoer_widget({snoozed: true})>>\n#_todoer'))
+    await page.evaluate(
+      () => void window._create('#sc_snz_split #_pin #_menu\n<<todoer_widget({snoozed: true, scored: true})>>\n<<todoer_widget({snoozed: true, scored: false})>>\n#_todoer'),
+    )
+    for (const txt of [
+      '#sc_target #todo baseline height and live score target\nextra line below for stable box height',
+      '#sc_below\nitem directly below scored target',
+      '#sc_pos #todo positive future world state 3p',
+      '#sc_neg #todo negative risk -2p',
+      '#sc_zero #todo neutral case 0p',
+      '#sc_unsc_snz #todo unscored snoozed item',
+      '#sc_mended #todo -2p forecast',
+      '#sc_quoted #todo revisit scoring rubric\nnotes from earlier discussion\n> "each state could be 3p, +2p, or -1p depending on outcome"',
+      '#sc_hostile #todo <b>hi</b> <<opener 03.0p <span data-bad="1">tail</span>',
+    ]) {
+      await page.evaluate(t => void window._create(t), txt)
+      await page.waitForTimeout(30)
+    }
+    await saved(page)
+    await expect.poll(() => page.locator('.column:not(.hidden) .todoer-widget').count(), { timeout: 30_000 }).toBe(5)
+
+    const posSid = (await savedId(page, '#sc_pos'))!
+    const negSid = (await savedId(page, '#sc_neg'))!
+    const zeroSid = (await savedId(page, '#sc_zero'))!
+    const unscSnzSid = (await savedId(page, '#sc_unsc_snz'))!
+    // One browser-local date 3 years + 9 days ahead (no calendar expiry)
+    const farFuture = await page.evaluate(() => {
+      const now = Date.now()
+      const d = new Date(now + (3 * 365 + 9) * 86_400_000)
+      d.setSeconds(0, 0)
+      const pad = (n: number) => String(n).padStart(2, '0')
+      const isoLocal = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+      return { now, ms: d.getTime(), isoLocal }
+    })
+    await writeStore('e2e-sc-pos', `global_store_${posSid}`, { _todoer: { snoozed: farFuture.ms, snooze_count: 1, snooze_first: farFuture.now - 60_000 } }, SNOOZE_PAIR_USER, SNOOZE_PAIR_SECRET)
+    await writeStore('e2e-sc-neg', `global_store_${negSid}`, { _todoer: { snoozed: farFuture.now + 3 * 3_600_000, snooze_count: 1, snooze_first: farFuture.now - 60_000 } }, SNOOZE_PAIR_USER, SNOOZE_PAIR_SECRET)
+    await writeStore('e2e-sc-zero', `global_store_${zeroSid}`, { _todoer: { snoozed: Number.MAX_SAFE_INTEGER, snooze_count: 1, snooze_first: farFuture.now - 60_000 } }, SNOOZE_PAIR_USER, SNOOZE_PAIR_SECRET)
+    await writeStore('e2e-sc-unsc', `global_store_${unscSnzSid}`, { _todoer: { snoozed: farFuture.now + 5 * 3_600_000, snooze_count: 1, snooze_first: farFuture.now - 60_000 } }, SNOOZE_PAIR_USER, SNOOZE_PAIR_SECRET)
+
+    const targetId = (await idOf(page, '#sc_target'))!
+    const belowId = (await idOf(page, '#sc_below'))!
+    const posId = (await idOf(page, '#sc_pos'))!
+    const negId = (await idOf(page, '#sc_neg'))!
+    const zeroId = (await idOf(page, '#sc_zero'))!
+    const unscSnzId = (await idOf(page, '#sc_unsc_snz'))!
+    const mendedId = (await idOf(page, '#sc_mended'))!
+    const quotedId = (await idOf(page, '#sc_quoted'))!
+    const hostileId = (await idOf(page, '#sc_hostile'))!
+    const snzAllHostId = (await idOf(page, '#sc_snz_list'))!
+    const snzSplitHostId = (await idOf(page, '#sc_snz_split'))!
+
+    const snzAllWidget = page.locator(`#super-container-${snzAllHostId} .todoer-widget`)
+    const snzScoredWidget = page.locator(`#super-container-${snzSplitHostId} .todoer-widget`).nth(0)
+    const snzUnscoredWidget = page.locator(`#super-container-${snzSplitHostId} .todoer-widget`).nth(1)
+    const rowMark = (id: string, sel: string, root = page.locator('.column:not(.hidden) .todoer-widget')) =>
+      root.locator(`.list-item-container[data-id="${id}"] ${sel}`).first()
+    const rowIdsOf = (w: typeof snzAllWidget) =>
+      w.locator('.list > .list-item-container').evaluateAll(els => els.map(el => el.getAttribute('data-id')))
+
+    // Choice 1 + Choice 2: years+days (`3y9d`) + snoozed `scored: true`/`false` split (`0p` counts as scored)
+    await expect(rowMark(posId, 'mark.age', snzAllWidget), 'snoozed 3y+9d row time-left is visible').toBeVisible({ timeout: 15_000 })
+    await expect(rowMark(posId, 'mark.age', snzAllWidget), 'snoozed 3y+9d row time-left shows 3y9d').toHaveText('3y9d')
+    await expect.poll(() => rowIdsOf(snzAllWidget), { message: 'unfiltered snoozed widget lists all 4 snoozed rows', timeout: 15_000 }).toEqual([negId, unscSnzId, posId, zeroId])
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'scored:true snoozed widget lists only scored rows (including 0p)', timeout: 15_000 }).toEqual([negId, posId, zeroId])
+    await expect.poll(() => rowIdsOf(snzUnscoredWidget), { message: 'scored:false snoozed widget lists only unscored rows', timeout: 15_000 }).toEqual([unscSnzId])
+
+    await expect(rowMark(posId, 'mark.score', snzScoredWidget), 'positive snoozed row score pill is visible').toBeVisible({ timeout: 15_000 })
+    await expect(rowMark(posId, 'mark.score', snzScoredWidget)).toHaveText('+3')
+    await expect(rowMark(negId, 'mark.score', snzScoredWidget)).toHaveText('-2')
+    await expect(rowMark(zeroId, 'mark.score', snzScoredWidget)).toHaveText('0')
+    await expect(rowMark(mendedId, 'mark.score'), 'mended row score pill is -2').toHaveText('-2', { timeout: 15_000 })
+    await expect(rowMark(quotedId, 'mark.score'), 'quoted later-line todo has no row score pill').toHaveCount(0)
+    await expect(rowMark(hostileId, 'mark.score'), 'hostile first-line 03.0p emits strictly parsed +3').toHaveText('+3', { timeout: 15_000 })
+
+    // Choice 3 + computed colours + inert hostile pill DOM: score omitted from row words, `#sc_mended #todo -2p forecast` keeps `forecast`, `item.text` untouched
+    const rowCheck = await page.evaluate(
+      ([pid, nid, zid, mid, hid, scoredHost]) => {
+        const scoredRoot = document.getElementById('super-container-' + scoredHost)!.querySelectorAll('.todoer-widget')[0]
+        const readMark = (root: ParentNode, id: string, sel: string) => {
+          const el = root.querySelector(`.list-item-container[data-id="${id}"] ${sel}`) as HTMLElement | null
+          if (!el) return null
+          const cs = getComputedStyle(el)
+          return { color: cs.color, bg: cs.backgroundColor, text: el.textContent, title: el.title, childElems: el.childElementCount }
+        }
+        const rowWords = (root: ParentNode, id: string) => {
+          const item = root.querySelector(`.list-item-container[data-id="${id}"] .list-item`) as HTMLElement | null
+          if (!item) return ''
+          const clone = item.cloneNode(true) as HTMLElement
+          clone.querySelectorAll('mark.age, mark.score, mark.waits').forEach(m => m.remove())
+          return (clone.textContent ?? '').replace(/\s+/g, ' ').trim()
+        }
+        const col = document.querySelector('.column:not(.hidden)')!
+        return {
+          posAge: readMark(scoredRoot, pid, 'mark.age'),
+          posScore: readMark(scoredRoot, pid, 'mark.score'),
+          negScore: readMark(scoredRoot, nid, 'mark.score'),
+          zeroScore: readMark(scoredRoot, zid, 'mark.score'),
+          hostileScore: readMark(col, hid, 'mark.score'),
+          words: {
+            pos: rowWords(scoredRoot, pid),
+            neg: rowWords(scoredRoot, nid),
+            zero: rowWords(scoredRoot, zid),
+            mended: rowWords(col, mid),
+            hostile: rowWords(col, hid),
+          },
+          rawTexts: {
+            pos: (window._item('#sc_pos', true) as any)?.text,
+            mended: (window._item('#sc_mended', true) as any)?.text,
+          },
+        }
+      },
+      [posId, negId, zeroId, mendedId, hostileId, snzSplitHostId] as const,
+    )
+    expect(rowCheck.posAge, 'snoozed row age uses snooze orange').toEqual({
+      color: 'rgb(255, 170, 68)',
+      bg: 'rgba(255, 170, 68, 0.15)',
+      text: rowCheck.posAge?.text,
+      title: rowCheck.posAge?.title,
+      childElems: 0,
+    })
+    expect(rowCheck.posScore, 'positive pill uses pastel green + score: +3 title').toEqual({
+      color: 'rgb(136, 221, 153)',
+      bg: 'rgba(136, 221, 153, 0.15)',
+      text: '+3',
+      title: 'score: +3',
+      childElems: 0,
+    })
+    expect(rowCheck.negScore, 'negative pill uses pastel red + score: -2 title').toEqual({
+      color: 'rgb(242, 139, 130)',
+      bg: 'rgba(242, 139, 130, 0.15)',
+      text: '-2',
+      title: 'score: -2',
+      childElems: 0,
+    })
+    expect(rowCheck.zeroScore, 'zero pill uses untinted neutral style + score: 0 title').toEqual({
+      color: 'rgb(153, 153, 153)',
+      bg: 'rgba(255, 255, 255, 0.07)',
+      text: '0',
+      title: 'score: 0',
+      childElems: 0,
+    })
+    expect(rowCheck.hostileScore, 'hostile pill emits strictly +3 with 0 child elements').toEqual({
+      color: 'rgb(136, 221, 153)',
+      bg: 'rgba(136, 221, 153, 0.15)',
+      text: '+3',
+      title: 'score: +3',
+      childElems: 0,
+    })
+    expect(rowCheck.words.pos, 'positive row words omit 3p').not.toContain('3p')
+    expect(rowCheck.words.neg, 'negative row words omit -2p').not.toContain('-2p')
+    expect(rowCheck.words.zero, 'zero row words omit 0p').not.toContain('0p')
+    expect(rowCheck.words.hostile, 'hostile row words omit 03.0p').not.toContain('03.0p')
+    expect(rowCheck.words.mended, '#sc_mended #todo -2p forecast keeps forecast').toContain('forecast')
+    expect(rowCheck.words.mended, '#sc_mended #todo -2p forecast omits -2p from words').not.toContain('-2p')
+    expect(rowCheck.rawTexts, 'item.text stays untouched').toEqual({
+      pos: '#sc_pos #todo positive future world state 3p',
+      mended: '#sc_mended #todo -2p forecast',
+    })
+
+    // Clicking mark.score targets #sc_pos (not searching for `+3`) and displays `3y9d · +3` in dimmed snooze orange
+    await rowMark(posId, 'mark.score', snzScoredWidget).click()
+    await expect.poll(() => page.evaluate(() => ((window as any).MindBox.get() as string).trim()), { timeout: 10_000 }).toBe('#sc_pos')
+    const posMeta = page.locator(`#super-container-${posId} > .item-meta`)
+    await expect(posMeta, 'targeted snoozed scored item upper-right label is visible').toBeVisible({ timeout: 15_000 })
+    await expect(posMeta, 'targeted snoozed 3y+9d scored item combines years+days and +3').toHaveText('3y9d · +3')
+    expect(
+      await posMeta.evaluate(el => ({ wake: el.classList.contains('wake'), color: getComputedStyle(el).color, childElems: el.childElementCount })),
+      'targeted snoozed scored item upper-right label uses dimmed snooze orange',
+    ).toEqual({ wake: true, color: 'rgba(255, 170, 68, 0.6)', childElems: 0 })
+
+    await userSet(page, '#sc_hostile')
+    const hostileMeta = page.locator(`#super-container-${hostileId} > .item-meta`)
+    await expect(hostileMeta, 'hostile first-line targeted item upper-right label is visible').toBeVisible({ timeout: 15_000 })
+    await expect(hostileMeta, 'hostile first-line targeted item emits strictly +3').toHaveText('+3')
+    expect(
+      await hostileMeta.evaluate(el => ({ wake: el.classList.contains('wake'), color: getComputedStyle(el).color, childElems: el.childElementCount })),
+      'unsnoozed hostile target upper-right label is inert plain text in default item-meta colour',
+    ).toEqual({ wake: false, color: 'rgba(102, 170, 255, 0.6)', childElems: 0 })
+
+    await userSet(page, '#sc_quoted')
+    await expect(page.locator(`#super-container-${quotedId} > .item-meta`), 'targeted quoted-body todo has no upper-right label').toHaveCount(0)
+
+    // Timed-item height stability + live two-window sync across unscored -> +3 -> -2 -> snoozed 3y+9d (`3y9d · -2`, moves into scored:true) -> score removed (`3y9d`, moves into scored:false)
+    await userSet(page, `#sc_target id:${belowId}`)
+    await expect(page.locator(`#super-container-${targetId}`)).toBeVisible({ timeout: 15_000 })
+    await expect(page.locator(`#super-container-${belowId}`)).toBeVisible({ timeout: 15_000 })
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+
+    const meta1 = page.locator(`#super-container-${targetId} > .item-meta`)
+    await expect(meta1, 'unscored unsnoozed target starts without upper-right label').toHaveCount(0)
+    const geoBefore = await measureTargetGeometry(page, targetId, belowId)
+
+    const page2 = await context.newPage()
+    attachErrorWatch(page2, 'p2')
+    expect(await interceptMindItems(page2), 'mind.items checkout on page2').toBe(true)
+    await page2.goto('/#sc_target')
+    await loaded(page2)
+    const targetId2 = (await idOf(page2, '#sc_target'))!
+    const meta2 = page2.locator(`#super-container-${targetId2} > .item-meta`)
+    await expect(meta2, 'second window unscored target starts without upper-right label').toHaveCount(0)
+
+    // Edit in page2 to add +3p -> both windows and main row update live without reload, height unchanged
+    await page2.evaluate(() => {
+      ;(window._item('#sc_target') as any).write('#sc_target #todo baseline height and live score target +3p\nextra line below for stable box height', '')
+    })
+    await expect(meta2, 'second window upper-right label shows +3 live without reload').toBeVisible({ timeout: 15_000 })
+    await expect(meta2).toHaveText('+3')
+    await expect(meta1, 'first window upper-right label shows +3 live without reload').toBeVisible({ timeout: 15_000 })
+    await expect(meta1).toHaveText('+3')
+    await expect(rowMark(targetId, 'mark.score'), 'main row score pill appears live as +3').toHaveText('+3', { timeout: 15_000 })
+    expect(await measureTargetGeometry(page, targetId, belowId), 'item height and item below unchanged when score appears').toEqual(geoBefore)
+
+    // Edit in page2 to change +3p -> -2p -> both windows and row update live, height unchanged
+    await page2.evaluate(() => {
+      ;(window._item('#sc_target') as any).write('#sc_target #todo baseline height and live score target -2p\nextra line below for stable box height', '')
+    })
+    await expect(meta2, 'second window upper-right label updates to -2 live').toHaveText('-2', { timeout: 15_000 })
+    await expect(meta1, 'first window upper-right label updates to -2 live').toHaveText('-2', { timeout: 15_000 })
+    await expect(rowMark(targetId, 'mark.score'), 'main row score pill updates live to -2').toHaveText('-2', { timeout: 15_000 })
+    expect(await measureTargetGeometry(page, targetId, belowId), 'item height and item below unchanged when score changes').toEqual(geoBefore)
+
+    // Snooze #sc_target to browser-local 3y+9d using the real snooze dialog from page2 (WebKit-safe input dispatch)
+    await page2.bringToFront()
+    await page2.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await page2.keyboard.press('s')
+    const snoozeDlg = page2.locator('.snooze-modal')
+    await expect(snoozeDlg, 'snooze dialog opens for 3y+9d date').toBeVisible({ timeout: 10_000 })
+    await page2.evaluate(iso => {
+      const inp = document.querySelector('.snooze-modal .custom input') as HTMLInputElement
+      inp.focus()
+      inp.value = iso
+      inp.dispatchEvent(new Event('input', { bubbles: true }))
+      inp.dispatchEvent(new Event('change', { bubbles: true }))
+    }, farFuture.isoLocal)
+    await snoozeDlg.locator('.button.snooze').click()
+    await expect(snoozeDlg).toBeHidden({ timeout: 10_000 })
+
+    await page.bringToFront()
+    await expect(meta1, 'targeted snoozed 3y+9d scored item combines years+days and -2 live').toHaveText('3y9d · -2', { timeout: 15_000 })
+    await expect(rowMark(targetId, 'mark.age', snzScoredWidget), 'snoozed 3y+9d row lands in scored:true widget').toHaveText('3y9d', { timeout: 15_000 })
+    await expect(rowMark(targetId, 'mark.score', snzScoredWidget), 'snoozed 3y+9d row keeps -2 pill in scored:true widget').toHaveText('-2', { timeout: 15_000 })
+    await expect.poll(() => rowIdsOf(snzUnscoredWidget), { message: 'scored snoozed target stays out of scored:false widget', timeout: 15_000 }).toEqual([unscSnzId])
+    expect(await measureTargetGeometry(page, targetId, belowId), 'item height and item below unchanged when snoozed 3y+9d with score').toEqual(geoBefore)
+
+    // Edit in page2 to remove score while snoozed -> score drops live, row moves from scored:true to scored:false without reload, height unchanged
+    await page2.evaluate(() => {
+      ;(window._item('#sc_target') as any).write('#sc_target #todo baseline height and live score target\nextra line below for stable box height', '')
+    })
+    await expect(meta1, 'removing score leaves snooze years+days label alone live').toHaveText('3y9d', { timeout: 15_000 })
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'unscored target leaves scored:true widget live', timeout: 15_000 }).toEqual([negId, posId, zeroId])
+    await expect.poll(() => rowIdsOf(snzUnscoredWidget), { message: 'unscored target moves into scored:false widget live', timeout: 15_000 }).toEqual([unscSnzId, targetId])
+    await expect(rowMark(targetId, 'mark.score', snzUnscoredWidget), 'moved unscored row has no score pill').toHaveCount(0, { timeout: 15_000 })
+    expect(await measureTargetGeometry(page, targetId, belowId), 'item height and item below unchanged when score is removed').toEqual(geoBefore)
+
+    await page2.close()
+    expect(errors, 'no console errors or pageerrors in scored todos row').toEqual([])
   } finally {
     await context.close()
   }
