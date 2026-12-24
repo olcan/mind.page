@@ -5,7 +5,7 @@
 // (pane and floor) with left/right edges inside the viewport, non-overlap, bounds inside the
 // viewport and bottom 140 px picture crop, header clearance, elementFromPoint centre hits, and
 // zero pageerrors (ignoring only WebKit's known Firestore emulator channel abort during reload).
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type BrowserContext, type Page } from '@playwright/test'
 import { mkdirSync } from 'fs'
 import { dirname, resolve } from 'path'
 import { fileURLToPath } from 'url'
@@ -3292,3 +3292,666 @@ test('plain width-change turn rule (always on): Body and Page modes, MindBox and
   }
 })
 
+async function routeMarkShellEdges(context: BrowserContext, browserName: string, htmlAttr: () => string) {
+  if (browserName === 'chromium') await context.grantPermissions(['local-network-access'])
+  await context.route('**/*', async route => {
+    const req = route.request()
+    const attr = htmlAttr()
+    if (attr && req.resourceType() === 'document' && new URL(req.url()).pathname === '/') {
+      const res = await route.fetch()
+      await route.fulfill({ response: res, body: (await res.text()).replace(/<html(?=[\s>])/, `<html ${attr}`) })
+      return
+    }
+    await route.fallback()
+  })
+}
+
+async function activateRealSparkle(page: Page) {
+  await page.evaluate(() => {
+    const now = Date.now()
+    const host = 'e2e-shell-host'
+    const st = window._item('#status', true) as any
+    st._global_store._status = {
+      v: 1,
+      hosts: { [host]: { v: 1, updated: now, boot: 1, publisher: 'bridge', runs: [], finished: [], tasks: [] } },
+    }
+    const vt = window._item('#vault', true) as any
+    vt._global_store._bridge = {
+      v: 1,
+      host,
+      boot: 1,
+      updated: now,
+      runs: {},
+      queued: {},
+      workers: {},
+      worktrees: {},
+      watcher: { host, name: 'claude-fable-5-2-max', agent: 'claude-fable-5-2-max', took: '2026-12-24T10:00:00.000Z', updated: now, pid: 1 },
+    }
+    ;(window as any)._vault_sparkle?.show?.()
+  })
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const el = document.querySelector<HTMLElement>('body > .vault-sparkle')
+          if (!el || el.hidden) return false
+          const r = el.getBoundingClientRect()
+          return getComputedStyle(el).display !== 'none' && r.width > 0 && r.height > 0
+        }),
+      { message: 'real #vault sparkle visible', timeout: 10_000 },
+    )
+    .toBe(true)
+}
+
+async function switchToPageScroller(page: Page, setReloading: (v: boolean) => void) {
+  const chooser = page.locator(`#${SCROLLER_CHOOSER_ID}`)
+  const refusal = page.locator('.background.visible .modal').filter({ hasText: '/_scroller:' })
+  await expect(async () => {
+    if ((await page.evaluate(() => document.activeElement?.id)) !== 'textarea-mindbox') await focusMindbox(page)
+    await mindbox(page).fill('/_scroller')
+    await page.keyboard.press('Shift+Enter')
+    await expect(chooser.or(refusal).first()).toBeVisible({ timeout: 15_000 })
+    if (await refusal.isVisible()) {
+      await page.keyboard.press('Escape')
+      await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+      throw new Error('refused')
+    }
+  }).toPass({ timeout: 30_000 })
+  setReloading(true)
+  try {
+    await chooser.locator('[data-scroller-choice="page"]').click()
+    await waitForApp(page)
+  } finally {
+    setReloading(false)
+  }
+  expect(await page.evaluate(() => document.documentElement.dataset.scroller), 'entered Page mode').toBe('page')
+}
+
+test('marked native shell installed controls (Body and Page): bounds, real taps, glass over target, side/bottom packing, keyboard edge, sparkle & menu, Page lift/recovery, and unmarked controls', async ({
+  browser,
+  browserName,
+}) => {
+  test.skip(browserName !== 'chromium', 'CDP Emulation.setSafeAreaInsetsOverride runs in Chromium; WebKit row is below')
+  const db = firestore()
+  const [snapItems, snapInst, snapUser] = await Promise.all([
+    db.collection('items').where('user', '==', ADMIN.uid).get(),
+    db.collection('instances').where('user', '==', ADMIN.uid).get(),
+    db.collection('users').doc(ADMIN.uid).get(),
+  ])
+  const keepItems = new Set(snapItems.docs.map(d => d.id))
+  const keepInst = new Set(snapInst.docs.map(d => d.id))
+  const context = await browser.newContext({
+    viewport: { width: 669, height: 951 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+    userAgent: PHONE_UA,
+  })
+  let htmlAttr = 'data-mindpage-edges'
+  await routeMarkShellEdges(context, browserName, () => htmlAttr)
+  const page = await context.newPage()
+  const cdp = await context.newCDPSession(page)
+  const pageErrors: string[] = []
+  let reloading = false
+  page.on('dialog', d => void (d.type() == 'beforeunload' ? d.accept() : d.dismiss()))
+  page.on('pageerror', err => void (!isWebKitReloadAbort(browserName, reloading, err) && pageErrors.push(err.message)))
+
+  const setInsets = (insets: { top: number; left: number; right: number; bottom: number }) =>
+    cdp.send('Emulation.setSafeAreaInsetsOverride', { insets })
+
+  const readControls = () =>
+    page.evaluate(() => {
+      const rnd = (n: number) => Math.round(n)
+      const rect = (sel: string) => {
+        const el = document.querySelector<HTMLElement>(sel)
+        if (!el || el.hidden) return null
+        const cs = getComputedStyle(el)
+        if (cs.display === 'none' || cs.visibility === 'hidden') return null
+        const r = el.getBoundingClientRect()
+        if (r.width <= 0 || r.height <= 0) return null
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+        return {
+          left: rnd(r.left),
+          top: rnd(r.top),
+          right: rnd(r.right),
+          bottom: rnd(r.bottom),
+          width: rnd(r.width),
+          height: rnd(r.height),
+          hitSelf: hit === el || el.contains(hit),
+        }
+      }
+      const guests = [...document.querySelectorAll<HTMLElement>('.key-buttons-guests > button')]
+        .filter(b => !b.hidden && getComputedStyle(b).display !== 'none' && b.getBoundingClientRect().width > 0)
+        .map(b => {
+          const r = b.getBoundingClientRect()
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+          return {
+            name: b.dataset.guest ?? '',
+            left: rnd(r.left),
+            top: rnd(r.top),
+            right: rnd(r.right),
+            bottom: rnd(r.bottom),
+            hitSelf: hit === b || b.contains(hit),
+          }
+        })
+      return {
+        marked: document.documentElement.hasAttribute('data-mindpage-edges'),
+        translucent: document.documentElement.getAttribute('data-translucent'),
+        lift: document.documentElement.dataset.keyButtonsLift ?? '',
+        probeCount: document.querySelectorAll('.key-buttons-safe').length,
+        safe: (window as any)._key_buttons?.safe ?? null,
+        bar: rect('[data-key-buttons="bar"]'),
+        reload: rect('[data-key-buttons="reload"]'),
+        reset: rect('[data-key-buttons="reset"]'),
+        pane: rect('.key-buttons-bg-pane'),
+        floor: rect('.key-buttons-bg-floor'),
+        sparkle: rect('body > .vault-sparkle'),
+        menu: rect('.vault-sparkle-menu'),
+        keys: rect('[data-key-buttons="keyboard"]'),
+        guests,
+      }
+    })
+
+  const probeGlassPair = async (label: string) => {
+    await page.evaluate(() => {
+      document.getElementById('shell-glass-probe')?.remove()
+      const btn = document.createElement('button')
+      btn.id = 'shell-glass-probe'
+      btn.type = 'button'
+      Object.assign(btn.style, {
+        position: 'fixed',
+        left: '280px',
+        bottom: '0px',
+        width: '90px',
+        height: '120px',
+        zIndex: '1',
+        opacity: '0',
+        border: '0',
+        padding: '0',
+      })
+      ;(window as any).__shellGlassHits = []
+      btn.addEventListener('click', e => (window as any).__shellGlassHits.push([Math.round(e.clientX), Math.round(e.clientY)]))
+      document.body.appendChild(btn)
+    })
+    try {
+      await page.touchscreen.tap(325, 891)
+      await page.touchscreen.tap(325, 930)
+      const hits = await page.evaluate(() => (window as any).__shellGlassHits as number[][])
+      expect(hits, `${label}: glass blocks (325, 891) and passes (325, 930)`).toEqual([[325, 930]])
+    } finally {
+      await page.evaluate(() => document.getElementById('shell-glass-probe')?.remove())
+    }
+  }
+
+  try {
+    await setInsets({ top: 59, left: 0, right: 0, bottom: 34 })
+    const filler = '#sh_todo_1 #sh_todo_2\n' + Array.from({ length: 90 }, (_, i) => `shell filler line ${i + 1}`).join('\n')
+    const { firstId, secondId } = await setupPhoneToolbar(
+      page,
+      ADMIN,
+      secretFor(ADMIN, 'shell edges phrase'),
+      [
+        ['#sh_todo_1', '#todo first shell todo'],
+        ['#sh_todo_2', '#todo second shell todo'],
+        ['#sh_tall', filler],
+      ],
+      v => (reloading = v),
+      ['status', 'vault'],
+    )
+
+    const selectRow = async (id: string) => {
+      const row = page.locator(`.todoer-widget .list > .list-item-container[data-id="${id}"] .list-item`)
+      await expect(row).toBeVisible({ timeout: 20_000 })
+      await row.evaluate(el => (el as HTMLElement).click())
+      await expect(page.locator('.key-buttons-guests > button[data-guest="down"]')).toBeVisible({ timeout: 15_000 })
+    }
+
+    const exerciseShell = async (mode: 'body' | 'page') => {
+      const tag = `chromium/${mode}`
+      await page.setViewportSize({ width: 669, height: 951 })
+      await setInsets({ top: 59, left: 0, right: 0, bottom: 34 })
+      await selectRow(firstId)
+      await activateRealSparkle(page)
+      await settled(page)
+
+      // 1. Portrait 669x951 with bottom=34: 2-row toolbar (122 px from bottom) + sparkle + glass + real taps + sparkle menu
+      await expect
+        .poll(async () => {
+          const s = await readControls()
+          return [s.marked, s.translucent, s.probeCount, s.safe?.bottom, s.bar?.bottom, s.sparkle?.bottom, s.pane?.bottom, s.pane?.top]
+        }, { message: `${tag}: lifted portrait bounds`, timeout: 10_000 })
+        .toEqual([true, 'active', 1, 34, 911, 911, 917, 829])
+
+      const port = await readControls()
+      expect([port.reload?.left, port.reload?.bottom, port.sparkle?.right], `${tag}: portrait reload & sparkle edges`).toEqual([10, 911, 659])
+      expect(port.reset?.bottom, `${tag}: portrait 2nd-floor reset bottom`).toBe(867)
+      expect(port.guests.every(g => g.bottom === 867 && g.hitSelf), `${tag}: portrait 2nd-floor guests lifted & hit`).toBe(true)
+
+      // Real trusted tap on lifted guest:down moves selection to second todo
+      const downGuest = port.guests.find(g => g.name === 'down')!
+      await page.touchscreen.tap((downGuest.left + downGuest.right) / 2, (downGuest.top + downGuest.bottom) / 2)
+      await expect
+        .poll(() => page.evaluate(() => document.querySelector<HTMLElement>('.todoer-widget .list-item-container.selected')?.dataset.id ?? ''), {
+          message: `${tag}: lifted guest:down tap selects second todo`,
+          timeout: 10_000,
+        })
+        .toBe(secondId)
+
+      // Real trusted tap on lifted sparkle opens menu inside safe area, backdrop tap closes it
+      await page.touchscreen.tap((port.sparkle!.left + port.sparkle!.right) / 2, (port.sparkle!.top + port.sparkle!.bottom) / 2)
+      await expect
+        .poll(async () => {
+          const m = (await readControls()).menu
+          return Boolean(m && m.bottom <= 951 - 34 - 46 && m.top >= 59 && m.right <= 669 - 14 && m.left >= 0)
+        }, { message: `${tag}: sparkle menu opens inside safe bounds`, timeout: 10_000 })
+        .toBe(true)
+      await page.touchscreen.tap(20, 200)
+      await expect.poll(async () => (await readControls()).menu, { message: `${tag}: sparkle menu closes`, timeout: 10_000 }).toBeNull()
+
+      // Glass hit test at reviewer's exact 669x951 pair over real underlying target
+      await probeGlassPair(`${tag}/fixed`)
+
+      // 2. Side insets WITHOUT window resize at 402x874: 0/0/34 -> 59/21/21 -> swapped 21/59/21 -> 0/0/0
+      await page.setViewportSize({ width: 402, height: 874 })
+      await setInsets({ top: 0, left: 0, right: 0, bottom: 34 })
+      await expect
+        .poll(async () => {
+          const s = await readControls()
+          return [Boolean(s.reload), s.bar?.right, s.bar?.bottom, s.sparkle?.right, s.sparkle?.bottom]
+        }, { message: `${tag}: 402x874 baseline with reload shown`, timeout: 10_000 })
+        .toEqual([true, 356, 834, 392, 834])
+
+      await setInsets({ top: 0, left: 59, right: 21, bottom: 21 })
+      await expect
+        .poll(async () => {
+          const s = await readControls()
+          return [s.safe, Boolean(s.reload), s.bar?.right, s.bar?.bottom, s.sparkle?.right, s.sparkle?.bottom]
+        }, { message: `${tag}: 402x874 asymmetric 59/21/21 without resize hides reload & shifts controls`, timeout: 10_000 })
+        .toEqual([{ left: 59, right: 21, bottom: 21 }, false, 335, 847, 371, 847])
+      const land = await readControls()
+      expect(land.bar!.left, `${tag}: bar clears left 59 inset`).toBeGreaterThanOrEqual(59)
+      expect(
+        land.guests.every(g => g.left >= 59 && g.right <= 402 - 21 && g.bottom === 803 && g.hitSelf),
+        `${tag}: guests pack inside [59, 381]`,
+      ).toBe(true)
+
+      expect(Math.min(...land.guests.map(g => g.left)), `${tag}: 59/21 leftmost guest starts at 59 + 10`).toBe(69)
+
+      await setInsets({ top: 0, left: 21, right: 59, bottom: 21 })
+      await expect
+        .poll(async () => {
+          const s = await readControls()
+          const minLeft = s.guests.length ? Math.min(...s.guests.map(g => g.left)) : null
+          return [s.safe, Boolean(s.reload), s.bar?.right, s.sparkle?.right, minLeft]
+        }, { message: `${tag}: swapped 21/59/21 without resize updates bar, sparkle & floor`, timeout: 10_000 })
+        .toEqual([{ left: 21, right: 59, bottom: 21 }, false, 297, 333, 31])
+      const swap = await readControls()
+      expect(
+        swap.guests.every(g => g.left >= 21 && g.right <= 402 - 59 && g.hitSelf),
+        `${tag}: swapped guests pack inside [21, 343]`,
+      ).toBe(true)
+
+      // Open sparkle menu during asymmetric 21/59/21 swap: check both horizontal edges & perform real tap on entry
+      await page.touchscreen.tap((swap.sparkle!.left + swap.sparkle!.right) / 2, (swap.sparkle!.top + swap.sparkle!.bottom) / 2)
+      await expect
+        .poll(async () => {
+          const m = (await readControls()).menu
+          return Boolean(m && m.left >= 21 && m.right <= 402 - 59 - 14 && m.bottom <= 874 - 21 - 46 && m.top >= 0)
+        }, { message: `${tag}: swapped 21/59/21 sparkle menu stays within both safe edges`, timeout: 10_000 })
+        .toBe(true)
+      const stopBtn = await page.evaluate(() => {
+        const el = document.querySelector<HTMLElement>('.vault-sparkle-menu > button[data-vault-entry="stop"]')
+        if (!el) return null
+        const r = el.getBoundingClientRect()
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+        return {
+          left: Math.round(r.left),
+          right: Math.round(r.right),
+          cx: r.left + r.width / 2,
+          cy: r.top + r.height / 2,
+          hitSelf: hit === el || el.contains(hit),
+        }
+      })
+      expect(stopBtn && stopBtn.left >= 21 && stopBtn.right <= 402 - 59 - 14 && stopBtn.hitSelf, `${tag}: swapped menu Stop Watching entry inside safe bounds and hit`).toBe(true)
+      await page.touchscreen.tap(stopBtn!.cx, stopBtn!.cy)
+      await expect
+        .poll(
+          () =>
+            page.evaluate(() => [
+              document.querySelector('.vault-sparkle-menu') === null,
+              Boolean((window as any)._vault_sparkle?.marks?.stopping),
+            ]),
+          { message: `${tag}: real tap on swapped sparkle menu entry closes menu and acts`, timeout: 10_000 },
+        )
+        .toEqual([true, true])
+      await page.evaluate(() => {
+        const sp = (window as any)._vault_sparkle
+        if (sp?.marks) sp.marks.stopping = null
+        sp?.show?.()
+      })
+
+      // 3. Keyboard UP with side + bottom insets: stays vertically at keyboard edge (no extra bottom gap) & clears sides
+      await setInsets({ top: 0, left: 21, right: 59, bottom: 34 })
+      await focusMindbox(page)
+      await setSimulatedKeyboard(page, 'up', 0)
+      await expect
+        .poll(async () => {
+          const s = await readControls()
+          return [s.bar === null, s.sparkle === null, s.keys?.bottom, s.keys?.right]
+        }, { message: `${tag}: keyboard row at visible keyboard edge and safe right`, timeout: 10_000 })
+        .toEqual([true, true, 874 - KEYBOARD_PX, 402 - 59 - 20])
+      const kbSnap = await readControls()
+      expect(kbSnap.keys!.left, `${tag}: keyboard row clears left 21 + 20 margin`).toBeGreaterThanOrEqual(41)
+      const hashBtn = page.locator('[data-key-buttons="keyboard"] > button[data-key="hash"]')
+      const hashBox = (await hashBtn.boundingBox())!
+      await mindbox(page).fill('')
+      await page.touchscreen.tap(hashBox.x + hashBox.width / 2, hashBox.y + hashBox.height / 2)
+      await expect(mindbox(page), `${tag}: keyboard-row tap inserts # at inset place`).toHaveValue('#')
+      await mindbox(page).fill('')
+      await setSimulatedKeyboard(page, 'down')
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+
+      // Zero insets without resize restores baseline & reload
+      await setInsets({ top: 0, left: 0, right: 0, bottom: 0 })
+      await expect
+        .poll(async () => {
+          const s = await readControls()
+          return [s.safe, Boolean(s.reload), s.bar?.right, s.bar?.bottom, s.sparkle?.right, s.sparkle?.bottom]
+        }, { message: `${tag}: zero insets restore baseline without resize`, timeout: 10_000 })
+        .toEqual([{ left: 0, right: 0, bottom: 0 }, true, 356, 868, 392, 868])
+
+      // 4. Page lift baseline & recovery + post-pagehide clearance above 122 px lifted 2-row toolbar
+      if (mode === 'page') {
+        await page.setViewportSize({ width: 669, height: 951 })
+        await setInsets({ top: 59, left: 0, right: 0, bottom: 34 })
+        await expect.poll(async () => (await readControls()).bar?.bottom, { timeout: 10_000 }).toBe(911)
+        await page.waitForTimeout(750)
+        expect((await readControls()).lift, `${tag}: no false lift at bottom=34 baseline`).toBe('')
+
+        await expect
+          .poll(
+            () =>
+              page.evaluate(() => {
+                if (document.documentElement.scrollHeight >= 1650) return true
+                document.querySelector<HTMLElement>('.column:not(.hidden) .toggle.show')?.click()
+                return false
+              }),
+            { message: `${tag}: page tall enough for lift scroll`, timeout: 15_000 },
+          )
+          .toBe(true)
+        await page.evaluate(() => {
+          const v = window.visualViewport!
+          Object.defineProperty(v, 'height', { configurable: true, get: () => window.innerHeight - 469 })
+          Object.defineProperty(v, 'offsetTop', { configurable: true, get: () => 469 })
+          document.documentElement.scrollTop = 620
+          v.dispatchEvent(new Event('resize'))
+          v.dispatchEvent(new Event('scroll'))
+        })
+        await expect.poll(async () => (await readControls()).lift, { message: `${tag}: enters placed lift`, timeout: 10_000 }).toBe('placed')
+        const lifted = await readControls()
+        expect([lifted.bar?.bottom, lifted.sparkle?.bottom, lifted.pane?.bottom], `${tag}: placed controls keep 34 px clearance`).toEqual([911, 911, 917])
+        await probeGlassPair(`${tag}/placed`)
+
+        // Drop frame back and confirm recovery to fixed at 911
+        await page.evaluate(() => {
+          const v = window.visualViewport!
+          delete (v as any).height
+          delete (v as any).offsetTop
+          document.documentElement.scrollTop = 0
+          v.dispatchEvent(new Event('resize'))
+          v.dispatchEvent(new Event('scroll'))
+        })
+        await expect.poll(async () => (await readControls()).lift, { message: `${tag}: recovers to fixed`, timeout: 10_000 }).toBe('')
+        expect((await readControls()).bar?.bottom, `${tag}: recovered fixed bar bottom`).toBe(911)
+
+        // Post-pagehide note clears 122 px lifted 2-row toolbar
+        await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false })))
+        await page.locator('.header .backdrop').first().tap()
+        await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+        const noteBtn = page.locator('.pagehide-note button')
+        await expect(noteBtn, `${tag}: pagehide note visible`).toBeVisible({ timeout: 5_000 })
+        const noteBottom = await page.evaluate(() => Math.round(document.querySelector<HTMLElement>('.pagehide-note')!.getBoundingClientRect().bottom))
+        expect(noteBottom, `${tag}: pagehide note clears 122 px 2-row lifted toolbar`).toBeLessThanOrEqual(951 - 122)
+      }
+    }
+
+    // Body first, then Page
+    await exerciseShell('body')
+    await switchToPageScroller(page, v => (reloading = v))
+    await exerciseShell('page')
+
+    // 5. Unmarked & single-attribute controls (ordinary browser, marked /?, and translucent-only /t/ icon)
+    await page.setViewportSize({ width: 669, height: 951 })
+    await setInsets({ top: 59, left: 59, right: 21, bottom: 34 })
+
+    // 5a. Marked /? (data-mindpage-edges alone, data-translucent absent)
+    reloading = true
+    try {
+      await page.goto('/?')
+      await waitForApp(page)
+    } finally {
+      reloading = false
+    }
+    await activateRealSparkle(page)
+    await expect
+      .poll(async () => {
+        const s = await readControls()
+        return [s.marked, s.translucent, s.probeCount, s.safe, s.bar?.bottom, s.bar?.right, s.sparkle?.bottom, s.sparkle?.right]
+      }, { message: 'edges-only (marked /?) stays unshifted despite live insets', timeout: 10_000 })
+      .toEqual([true, null, 0, { left: 0, right: 0, bottom: 0 }, 945, 623, 945, 659])
+
+    // 5b. Unmarked ordinary browser (neither attribute)
+    htmlAttr = ''
+    reloading = true
+    try {
+      await page.goto('/')
+      await waitForApp(page)
+    } finally {
+      reloading = false
+    }
+    await activateRealSparkle(page)
+    await expect
+      .poll(async () => {
+        const s = await readControls()
+        return [s.marked, s.translucent, s.probeCount, s.safe, s.bar?.bottom, s.bar?.right, s.sparkle?.bottom, s.sparkle?.right]
+      }, { message: 'unmarked page stays unshifted despite live insets', timeout: 10_000 })
+      .toEqual([false, null, 0, { left: 0, right: 0, bottom: 0 }, 945, 623, 945, 659])
+
+    // 5c. Single-attribute translucent-only (t Home Screen icon: data-translucent='active' without data-mindpage-edges)
+    htmlAttr = 'data-translucent="active"'
+    reloading = true
+    try {
+      await page.goto('/')
+      await waitForApp(page)
+    } finally {
+      reloading = false
+    }
+    await activateRealSparkle(page)
+    await expect
+      .poll(async () => {
+        const s = await readControls()
+        return [s.marked, s.translucent, s.probeCount, s.safe, s.bar?.bottom, s.bar?.right, s.sparkle?.bottom, s.sparkle?.right]
+      }, { message: 'translucent-only (/t/ icon) stays unshifted despite live insets', timeout: 10_000 })
+      .toEqual([false, 'active', 0, { left: 0, right: 0, bottom: 0 }, 945, 623, 945, 659])
+
+    expect(pageErrors, 'chromium: no pageerrors').toEqual([])
+  } finally {
+    await context.close()
+    const [curItems, curInst] = await Promise.all([
+      db.collection('items').where('user', '==', ADMIN.uid).get(),
+      db.collection('instances').where('user', '==', ADMIN.uid).get(),
+    ])
+    const refs = [
+      ...curItems.docs.filter(d => !keepItems.has(d.id)).map(d => d.ref),
+      ...curInst.docs.filter(d => !keepInst.has(d.id)).map(d => d.ref),
+    ]
+    for (let i = 0; i < refs.length; i += 400) {
+      const b = db.batch()
+      for (const r of refs.slice(i, i + 400)) b.delete(r)
+      await b.commit()
+    }
+    if (snapUser.exists) await db.collection('users').doc(ADMIN.uid).set(snapUser.data()!)
+  }
+})
+
+test('focused WebKit marked shell installed controls (Body and Page): activation, real taps, glass, sparkle menu, keyboard edge, and single-attr control without Chromium emulation', async ({
+  browser,
+  browserName,
+}) => {
+  test.skip(browserName !== 'webkit', 'focused WebKit coverage; Chromium runs the marked inset row above')
+  const db = firestore()
+  const [snapItems, snapInst, snapUser] = await Promise.all([
+    db.collection('items').where('user', '==', ADMIN.uid).get(),
+    db.collection('instances').where('user', '==', ADMIN.uid).get(),
+    db.collection('users').doc(ADMIN.uid).get(),
+  ])
+  const keepItems = new Set(snapItems.docs.map(d => d.id))
+  const keepInst = new Set(snapInst.docs.map(d => d.id))
+  const context = await browser.newContext({
+    viewport: { width: 402, height: 874 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+    userAgent: PHONE_UA,
+  })
+  let htmlAttr = 'data-mindpage-edges'
+  await routeMarkShellEdges(context, browserName, () => htmlAttr)
+  const page = await context.newPage()
+  const pageErrors: string[] = []
+  let reloading = false
+  page.on('dialog', d => void (d.type() == 'beforeunload' ? d.accept() : d.dismiss()))
+  page.on('pageerror', err => void (!isWebKitReloadAbort(browserName, reloading, err) && pageErrors.push(err.message)))
+
+  try {
+    const { firstId, secondId } = await setupPhoneToolbar(
+      page,
+      ADMIN,
+      secretFor(ADMIN, 'webkit shell phrase'),
+      [
+        ['#wk_todo_1', '#todo first webkit shell todo'],
+        ['#wk_todo_2', '#todo second webkit shell todo'],
+      ],
+      v => (reloading = v),
+      ['status', 'vault'],
+    )
+
+    const exerciseWebKit = async (mode: 'body' | 'page') => {
+      const tag = `${browserName}/${mode}`
+      const firstRow = page.locator(`.todoer-widget .list > .list-item-container[data-id="${firstId}"] .list-item`)
+      await expect(firstRow).toBeVisible({ timeout: 20_000 })
+      await firstRow.evaluate(el => (el as HTMLElement).click())
+      await expect(page.locator('.key-buttons-guests > button[data-guest="down"]')).toBeVisible({ timeout: 15_000 })
+      await activateRealSparkle(page)
+      await settled(page)
+
+      const state = await page.evaluate(() => {
+        const probe = document.querySelector<HTMLElement>('.key-buttons-safe')
+        const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')!.getBoundingClientRect()
+        const sp = document.querySelector<HTMLElement>('body > .vault-sparkle')!.getBoundingClientRect()
+        const down = document.querySelector<HTMLElement>('.key-buttons-guests > button[data-guest="down"]')!.getBoundingClientRect()
+        return {
+          marked: document.documentElement.hasAttribute('data-mindpage-edges'),
+          translucent: document.documentElement.getAttribute('data-translucent'),
+          probeCount: document.querySelectorAll('.key-buttons-safe').length,
+          probeTag: probe?.dataset?.keyButtons ?? null,
+          barBottom: Math.round(bar.bottom),
+          sparkleBottom: Math.round(sp.bottom),
+          downCenter: [down.left + down.width / 2, down.top + down.height / 2],
+          sparkleCenter: [sp.left + sp.width / 2, sp.top + sp.height / 2],
+        }
+      })
+      expect([state.marked, state.translucent, state.probeCount, state.probeTag, state.barBottom, state.sparkleBottom], `${tag}: marked shell active`).toEqual([
+        true,
+        'active',
+        1,
+        null,
+        868,
+        868,
+      ])
+
+      // Real trusted tap on guest:down & real trusted tap on sparkle opening menu
+      await page.touchscreen.tap(state.downCenter[0], state.downCenter[1])
+      await expect
+        .poll(() => page.evaluate(() => document.querySelector<HTMLElement>('.todoer-widget .list-item-container.selected')?.dataset.id ?? ''), {
+          message: `${tag}: guest:down tap selects second todo`,
+          timeout: 10_000,
+        })
+        .toBe(secondId)
+      await page.touchscreen.tap(state.sparkleCenter[0], state.sparkleCenter[1])
+      await expect(page.locator('.vault-sparkle-menu')).toBeVisible({ timeout: 5_000 })
+      await page.touchscreen.tap(20, 200)
+      await expect(page.locator('.vault-sparkle-menu')).toBeHidden({ timeout: 5_000 })
+
+      // Keyboard row sits at visible keyboard edge
+      await focusMindbox(page)
+      await setSimulatedKeyboard(page, 'up', 0)
+      await expect
+        .poll(() => page.evaluate(() => Math.round(document.querySelector<HTMLElement>('[data-key-buttons="keyboard"]')?.getBoundingClientRect().bottom ?? -1)), {
+          message: `${tag}: keyboard row at visible edge`,
+          timeout: 10_000,
+        })
+        .toBe(874 - KEYBOARD_PX)
+      await setSimulatedKeyboard(page, 'down')
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+    }
+
+    await exerciseWebKit('body')
+    await switchToPageScroller(page, v => (reloading = v))
+    await exerciseWebKit('page')
+
+    // Single-attribute marked /? mounts no safe-area probe
+    reloading = true
+    try {
+      await page.goto('/?')
+      await waitForApp(page)
+    } finally {
+      reloading = false
+    }
+    await expect
+      .poll(() =>
+        page.evaluate(() => [
+          document.documentElement.hasAttribute('data-mindpage-edges'),
+          document.documentElement.getAttribute('data-translucent'),
+          document.querySelectorAll('.key-buttons-safe').length,
+        ]),
+      )
+      .toEqual([true, null, 0])
+
+    // Unmarked / mounts no safe-area probe
+    htmlAttr = ''
+    reloading = true
+    try {
+      await page.goto('/')
+      await waitForApp(page)
+    } finally {
+      reloading = false
+    }
+    await expect
+      .poll(() =>
+        page.evaluate(() => [
+          document.documentElement.hasAttribute('data-mindpage-edges'),
+          document.documentElement.getAttribute('data-translucent'),
+          document.querySelectorAll('.key-buttons-safe').length,
+        ]),
+      )
+      .toEqual([false, null, 0])
+
+    expect(pageErrors, `${browserName}: no pageerrors`).toEqual([])
+  } finally {
+    await context.close()
+    const [curItems, curInst] = await Promise.all([
+      db.collection('items').where('user', '==', ADMIN.uid).get(),
+      db.collection('instances').where('user', '==', ADMIN.uid).get(),
+    ])
+    const refs = [
+      ...curItems.docs.filter(d => !keepItems.has(d.id)).map(d => d.ref),
+      ...curInst.docs.filter(d => !keepInst.has(d.id)).map(d => d.ref),
+    ]
+    for (let i = 0; i < refs.length; i += 400) {
+      const b = db.batch()
+      for (const r of refs.slice(i, i + 400)) b.delete(r)
+      await b.commit()
+    }
+    if (snapUser.exists) await db.collection('users').doc(ADMIN.uid).set(snapUser.data()!)
+  }
+})
