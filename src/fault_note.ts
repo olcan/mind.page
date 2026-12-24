@@ -54,6 +54,12 @@ const QUEUE_ERROR_NAMES: ReadonlyMap<string, string> = new Map([
   ['FirebaseError', 'n-firebase'],
   ['Error', 'n-error'],
 ])
+// Closed in-place refinements for `n-unknown` (`UnknownError` on `queue.jc`), verified on Playwright WebKit 27.2.
+const UNKNOWN_ERROR_WORDS = new Set(['u-set', 'u-open', 'u-txop', 'u-empty', 'u-store'])
+const UNKNOWN_TXOP_FRAME =
+  /^(?:objectStore|index|get|put|add|delete|getAll|openCursor|openKeyCursor|count|commit)@\[native code\]$/
+const UNKNOWN_STORE_MSG =
+  /object store|database file|unable to (?:open cursor|count records|lookup index record)|object info table|database version in database/i
 const SHAPE_CLASSES = new Set([
   'null-core',
   'undef-core',
@@ -65,6 +71,7 @@ const SHAPE_CLASSES = new Set([
   'nonstr',
   'excl-access',
   ...QUEUE_ERROR_NAMES.values(),
+  ...UNKNOWN_ERROR_WORDS,
 ])
 // Exact 263/278-unit exclusive-access message from installed @firebase/firestore@4.17.1 (common-DgYLOK_k.esm.js:21342).
 const EXCL_ACCESS_MSG =
@@ -258,6 +265,23 @@ export function sdkFaultToken(msg: unknown, args?: unknown[], type?: unknown): s
   return k === 'sdk:other' && s === 'other' ? 'sdk:other' : `${k}:${s}`
 }
 
+function classifyUnknownQueueError(failure: unknown): string {
+  const stack = prop(failure, 'stack')
+  if (typeof stack === 'string') {
+    const frame = firstLineOf(stack.slice(0, MAX_SHAPE_LINE_CHARS))
+    if (frame === 'setItem@[native code]') return 'u-set'
+    if (frame === 'open@[native code]') return 'u-open'
+    if (UNKNOWN_TXOP_FRAME.test(frame)) return 'u-txop'
+  }
+  const message = prop(failure, 'message')
+  if (typeof message === 'string') {
+    const prefix = message.slice(0, MAX_SHAPE_LINE_CHARS)
+    if (message.length <= MAX_SHAPE_LINE_CHARS && prefix.trim() === '') return 'u-empty'
+    if (UNKNOWN_STORE_MSG.test(firstLineOf(prefix))) return 'u-store'
+  }
+  return 'UnknownError'
+}
+
 // Private, version-specific one-shot observation of the pinned @firebase/firestore@4.17.1 default queue
 // (`db._queue.jc`, dist/common-DgYLOK_k.esm.js:27314, 27518-27523, 27581). Not a public API and not
 // per-client attribution across multiple Firestore instances; every miss falls back unchanged.
@@ -286,8 +310,9 @@ export function createQueueErrorNameReader(db: unknown): (args?: unknown[], type
       if ((db as Record<string, unknown>)._queue !== queue) return null
       const failure = queue.jc
       if (failure == null || (typeof failure !== 'object' && typeof failure !== 'function')) return null
-      const name = (failure as Record<string, unknown>).name
-      return typeof name === 'string' && QUEUE_ERROR_NAMES.has(name) ? name : null
+      const name = prop(failure, 'name')
+      if (typeof name !== 'string' || name.length > MAX_SHAPE_LINE_CHARS || !QUEUE_ERROR_NAMES.has(name)) return null
+      return name === 'UnknownError' ? classifyUnknownQueueError(failure) : name
     } catch {
       return null
     }
@@ -315,7 +340,10 @@ function unhandledDetailToken(tok: string, detail: unknown, queueErrorName?: str
   if (typeof detail !== 'string') return 'sdk:unhandled:nonstr'
   const line = firstLineOf(detail)
   if (!line) return 'sdk:unhandled:empty'
-  const named = typeof queueErrorName === 'string' ? QUEUE_ERROR_NAMES.get(queueErrorName) : undefined
+  const named =
+    typeof queueErrorName === 'string'
+      ? (QUEUE_ERROR_NAMES.get(queueErrorName) ?? (UNKNOWN_ERROR_WORDS.has(queueErrorName) ? queueErrorName : undefined))
+      : undefined
   if (line.length > MAX_SHAPE_LINE_CHARS) {
     if (isExactFirstLine(line, EXCL_ACCESS_MSG) || isExactFirstLine(line, EXCL_ACCESS_CR)) {
       return 'sdk:unhandled:excl-access'

@@ -14,6 +14,7 @@ import {
   type FaultRecord,
   type StorageLike,
 } from '../../src/fault_note.js'
+import { sanitizeText } from '../../src/console_record.js'
 
 const ALL_FS_CODES = [
   'cancelled',
@@ -1690,4 +1691,438 @@ test('createQueueErrorNameReader reads once from the captured healthy queue and 
     },
   })
   expect(readThrowName(fatalArgs(), FS_LOG)).toBeNull()
+})
+
+const UNKNOWN_REFINEMENT_WORDS = ['u-set', 'u-open', 'u-txop', 'u-empty', 'u-store'] as const
+
+const readUnknownOnce = (failure: unknown, detail = 'neutral detail') => {
+  const q: { jc: unknown } = { jc: null }
+  const read = createQueueErrorNameReader({ _queue: q })
+  q.jc = failure
+  const label = read([U_HEAD, detail], FS_LOG)
+  const toks = fsUnhandled(detail, label)
+  return { label, toks }
+}
+
+test('UnknownError refinements replace n-unknown in place by closed set, native frame before message, and fallback', () => {
+  const closedTable: Array<{ label: string; failure: unknown; detail?: string; expectedRead: string; expectedWord: string }> = [
+    // 1. Native first stack frame (WebKit 27.2 verified)
+    {
+      label: 'u-set via setItem@[native code]',
+      failure: { name: 'UnknownError', stack: 'setItem@[native code]\nwriteSeq@https://mind.page/a.js:1:2', message: 'The quota has been exceeded.' },
+      expectedRead: 'u-set',
+      expectedWord: 'u-set',
+    },
+    ...(['\r\n', '\r', '\u2028', '\u2029'] as const).map(sep => ({
+      label: `u-set with line terminator ${JSON.stringify(sep)}`,
+      failure: { name: 'UnknownError', stack: `setItem@[native code]${sep}caller@app.js:1:2`, message: 'any' },
+      expectedRead: 'u-set',
+      expectedWord: 'u-set',
+    })),
+    {
+      label: 'u-open via open@[native code]',
+      failure: { name: 'UnknownError', stack: 'open@[native code]\n@app.js:1:2', message: 'opaque' },
+      expectedRead: 'u-open',
+      expectedWord: 'u-open',
+    },
+    ...(
+      ['objectStore', 'index', 'get', 'put', 'add', 'delete', 'getAll', 'openCursor', 'openKeyCursor', 'count', 'commit'] as const
+    ).map(fn => ({
+      label: `u-txop via ${fn}@[native code]`,
+      failure: { name: 'UnknownError', stack: `${fn}@[native code]\n@app.js:1:2`, message: 'sync txop' },
+      expectedRead: 'u-txop',
+      expectedWord: 'u-txop',
+    })),
+    // 2. Priority order: native first stack frame beats message buckets (u-empty and u-store)
+    {
+      label: 'priority: u-set beats u-empty',
+      failure: { name: 'UnknownError', stack: 'setItem@[native code]\nwriteSeq@', message: '' },
+      detail: 'setItem@[native code]\nwriteSeq@',
+      expectedRead: 'u-set',
+      expectedWord: 'u-set',
+    },
+    {
+      label: 'priority: u-set beats u-store',
+      failure: { name: 'UnknownError', stack: 'setItem@[native code]\nwriteSeq@', message: 'Unable to open database file on disk' },
+      expectedRead: 'u-set',
+      expectedWord: 'u-set',
+    },
+    {
+      label: 'priority: u-open beats u-empty',
+      failure: { name: 'UnknownError', stack: 'open@[native code]', message: '' },
+      detail: 'open@[native code]',
+      expectedRead: 'u-open',
+      expectedWord: 'u-open',
+    },
+    {
+      label: 'priority: u-open beats u-store',
+      failure: { name: 'UnknownError', stack: 'open@[native code]', message: 'Unable to open database file on disk' },
+      expectedRead: 'u-open',
+      expectedWord: 'u-open',
+    },
+    {
+      label: 'priority: u-txop beats u-empty',
+      failure: { name: 'UnknownError', stack: 'put@[native code]', message: '' },
+      detail: 'put@[native code]',
+      expectedRead: 'u-txop',
+      expectedWord: 'u-txop',
+    },
+    {
+      label: 'priority: u-txop beats u-store',
+      failure: { name: 'UnknownError', stack: 'put@[native code]', message: 'Unable to store record in object store' },
+      expectedRead: 'u-txop',
+      expectedWord: 'u-txop',
+    },
+    // 3. u-empty (WebKit getMessageOrStack emits stack line when message === '')
+    {
+      label: 'u-empty WebKit DOMException frame detail',
+      failure: { name: 'UnknownError', stack: 'DOMException@[native code]\n@', message: '' },
+      detail: 'DOMException@[native code]',
+      expectedRead: 'u-empty',
+      expectedWord: 'u-empty',
+    },
+    {
+      label: 'u-empty WebKit async @ detail',
+      failure: { name: 'UnknownError', stack: '@', message: '' },
+      detail: '@',
+      expectedRead: 'u-empty',
+      expectedWord: 'u-empty',
+    },
+    {
+      label: 'u-empty whitespace-only message',
+      failure: { name: 'UnknownError', stack: undefined, message: '   \t\n' },
+      detail: '   ',
+      expectedRead: 'u-empty',
+      expectedWord: 'u-empty',
+    },
+    // 4. u-store (all 10 Playwright WebKit 27.2 observed SQLiteIDBBackingStore UnknownError messages)
+    ...[
+      'Unable to open database file on disk',
+      'Unable to establish IDB database file',
+      'Stored object info table is invalid',
+      'Failed to store new database version in database',
+      'Unable to store record in object store',
+      'Failed to delete record from object store',
+      'Error looking up record in object store by key range',
+      'Unable to count records',
+      'Unable to open cursor',
+      'Unable to lookup index record in database',
+    ].map(msg => ({
+      label: `u-store real WebKit message: ${msg}`,
+      failure: { name: 'UnknownError', stack: '@', message: msg },
+      detail: `${msg}\n@`,
+      expectedRead: 'u-store',
+      expectedWord: 'u-store',
+    })),
+    {
+      label: 'u-store without stack (Chromium async shape)',
+      failure: { name: 'UnknownError', stack: undefined, message: 'Unable to store record in object store' },
+      detail: 'Unable to store record in object store',
+      expectedRead: 'u-store',
+      expectedWord: 'u-store',
+    },
+    // 5. Fallback to n-unknown (no match, second-line match, past 256-char bound, generic messages)
+    {
+      label: 'fallback: neutral synthetic message',
+      failure: { name: 'UnknownError', stack: '@', message: 'The connection is closing.' },
+      expectedRead: 'UnknownError',
+      expectedWord: 'n-unknown',
+    },
+    {
+      label: 'fallback: Chromium live-corrupt generic message',
+      failure: { name: 'UnknownError', stack: undefined, message: 'Unknown error' },
+      detail: 'Unknown error',
+      expectedRead: 'UnknownError',
+      expectedWord: 'n-unknown',
+    },
+    {
+      label: 'fallback: native frame on second stack line ignored',
+      failure: { name: 'UnknownError', stack: '@app.js:1:2\nsetItem@[native code]', message: 'plain' },
+      expectedRead: 'UnknownError',
+      expectedWord: 'n-unknown',
+    },
+    {
+      label: 'fallback: prefixed/suffixed frame ignored',
+      failure: { name: 'UnknownError', stack: 'my_setItem@[native code]', message: 'plain' },
+      expectedRead: 'UnknownError',
+      expectedWord: 'n-unknown',
+    },
+    {
+      label: 'fallback: trailing text on native frame ignored',
+      failure: { name: 'UnknownError', stack: 'setItem@[native code] extra', message: 'plain' },
+      expectedRead: 'UnknownError',
+      expectedWord: 'n-unknown',
+    },
+    {
+      label: 'fallback: store phrase on line 2 of message ignored',
+      failure: { name: 'UnknownError', stack: '@', message: 'line 1\nUnable to open database file on disk' },
+      expectedRead: 'UnknownError',
+      expectedWord: 'n-unknown',
+    },
+    {
+      label: 'fallback: >256 leading spaces + text not misclassified as u-empty',
+      failure: { name: 'UnknownError', stack: '@', message: `${' '.repeat(MAX_SHAPE_LINE_CHARS + 1)}nonempty` },
+      expectedRead: 'UnknownError',
+      expectedWord: 'n-unknown',
+    },
+    {
+      label: 'fallback: store phrase past 256-char prefix ignored',
+      failure: { name: 'UnknownError', stack: '@', message: `${'x'.repeat(MAX_SHAPE_LINE_CHARS)}Unable to open database file on disk` },
+      expectedRead: 'UnknownError',
+      expectedWord: 'n-unknown',
+    },
+  ]
+
+  const reached = new Set<string>()
+  for (const row of closedTable) {
+    const { label, toks } = readUnknownOnce(row.failure, row.detail)
+    expect(label, `${row.label}: reader output`).toBe(row.expectedRead)
+    expect(toks, `${row.label}: exactly 2 tokens (replaces n-unknown, never adds a 3rd)`).toEqual([
+      'sdk:unhandled:other',
+      `sdk:unhandled:${row.expectedWord}`,
+    ])
+    if (row.expectedWord !== 'n-unknown') {
+      expect(toks, `${row.label}: n-unknown must not appear beside refined word`).not.toContain('sdk:unhandled:n-unknown')
+    }
+    reached.add(row.expectedWord)
+  }
+  expect([...reached].sort()).toEqual([...UNKNOWN_REFINEMENT_WORDS, 'n-unknown'].sort())
+
+  // Non-UnknownError names keep their own n-* word even with native frame; forged u-set name rejected; idb & empty precedence kept
+  expect(
+    readUnknownOnce({ name: 'QuotaExceededError', stack: 'setItem@[native code]', message: 'The quota has been exceeded.' })
+  ).toEqual({ label: 'QuotaExceededError', toks: ['sdk:unhandled:other', 'sdk:unhandled:n-quota'] })
+  expect(readUnknownOnce({ name: 'u-set', stack: 'setItem@[native code]', message: '' })).toEqual({
+    label: null,
+    toks: ['sdk:unhandled:other', 'sdk:unhandled:str'],
+  })
+  expect(
+    readUnknownOnce(
+      { name: 'UnknownError', stack: 'open@[native code]', message: 'Connection to Indexed Database server lost' },
+      'Connection to Indexed Database server lost'
+    ).toks
+  ).toEqual(['sdk:unhandled:idb'])
+  expect(readUnknownOnce({ name: 'UnknownError', stack: undefined, message: '' }, '').toks).toEqual([
+    'sdk:unhandled:other',
+    'sdk:unhandled:empty',
+  ])
+
+  // isTok and isQueueFailureToken accept all 5 new words and reject malformed/unlisted u-* variants
+  const validNew = UNKNOWN_REFINEMENT_WORDS.map(w => `sdk:unhandled:${w}`)
+  const rejectedNew = [
+    'sdk:unhandled:u-set:foo',
+    'sdk:assert:u-set',
+    'dlg:save-new:u-store',
+    'sdk:other:u-open',
+    'u-set',
+    'u-store',
+    'sdk:unhandled:u-sqlite',
+    'sdk:unhandled:u-deleted',
+    'sdk:unhandled:u-internal',
+    'sdk:unhandled:u-closing',
+    'sdk:unhandled:u-aborted',
+  ]
+  for (const tok of validNew) expect(isQueueFailureToken(tok), tok).toBe(true)
+  const e = { count: 1, first: 1_000, last: 1_000 }
+  const s = memStorage()
+  s.setItem(FAULT_NOTE_KEY, JSON.stringify(Object.fromEntries([...validNew, ...rejectedNew].map(k => [k, e]))))
+  expect(Object.keys(createFaultNotes(() => s, () => 2_000).take()).sort()).toEqual([...validNew].sort())
+})
+
+test('real-record length budgets (216-char 1747 and 206-char 1656 shapes) never grow under any UnknownError refinement', () => {
+  const failures: Array<[string, unknown, string]> = [
+    ['n-unknown', { name: 'UnknownError', stack: '@', message: 'The connection is closing.' }, 'The connection is closing.'],
+    ['u-set', { name: 'UnknownError', stack: 'setItem@[native code]\nwriteSeq@', message: 'x' }, 'x'],
+    ['u-open', { name: 'UnknownError', stack: 'open@[native code]\nopenDb@', message: 'x' }, 'x'],
+    ['u-txop', { name: 'UnknownError', stack: 'put@[native code]\ntxFn@', message: 'x' }, 'x'],
+    ['u-empty', { name: 'UnknownError', stack: '@', message: '' }, '@'],
+    ['u-store', { name: 'UnknownError', stack: '@', message: 'Unable to open database file on disk' }, 'Unable to open database file on disk'],
+  ]
+
+  const build1747 = (failure: unknown, detail: string) => {
+    const s = memStorage()
+    const now = 600_000
+    let t = now - 500_000
+    const notes = createFaultNotes(() => s, () => t, true)
+    const { toks } = readUnknownOnce(failure, detail)
+    for (const tok of toks) notes.note(tok)
+    notes.note('dlg:queue')
+    t = now - 490_000
+    notes.note('dlg:save-hidden:other')
+    t = now - 500_000
+    notes.queueFailed()
+    for (let i = 0; i < 99; i++) notes.note('sdk:assert:b815')
+    t = now - 3_000
+    notes.pagehide()
+    notes.note('sdk:assert:b815')
+    const parsed = notes.take()
+    const line = formatFaultNotes(parsed, now)!
+    return { parsed, line, pub: sanitizeText(line) }
+  }
+
+  const build1656 = (failure: unknown, detail: string) => {
+    const s = memStorage()
+    const now = 2_000_000
+    let t = now - 100_000
+    const notes = createFaultNotes(() => s, () => t)
+    // hidden 6 minutes -> vis:hidden:5-30m when queueFailed runs at t
+    t = now - 460_000
+    notes.hidden()
+    t = now - 100_000
+    const { toks } = readUnknownOnce(failure, detail)
+    for (const tok of toks) notes.note(tok)
+    notes.note('dlg:queue')
+    notes.note('sdk:other')
+    notes.queueFailed()
+    for (let i = 0; i < 99; i++) notes.note('sdk:assert:b815')
+    t = now - 84_000
+    notes.pagehide()
+    t = now - 16_000
+    notes.note('sdk:assert:b815')
+    const parsed = notes.take()
+    const line = formatFaultNotes(parsed, now)!
+    return { parsed, line, pub: sanitizeText(line) }
+  }
+
+  // Baseline n-unknown matches the reviewer's exact 216-char and 206-char figures
+  const base1747 = build1747(failures[0][1], failures[0][2])
+  const base1656 = build1656(failures[0][1], failures[0][2])
+  expect(base1747.line.length, '1747 baseline length').toBe(216)
+  expect(base1656.line.length, '1656 baseline length').toBe(206)
+
+  for (const [word, failure, detail] of failures) {
+    const r1747 = build1747(failure, detail)
+    const r1656 = build1656(failure, detail)
+    const expectedDelta = word.length - 'n-unknown'.length
+    expect(Object.keys(r1747.parsed).length, `1747 ${word}: token count unchanged`).toBe(7)
+    expect(Object.keys(r1656.parsed).length, `1656 ${word}: token count unchanged`).toBe(7)
+    expect(r1747.line.length, `1747 ${word}: length never grows past 216`).toBe(216 + expectedDelta)
+    expect(r1747.line.length, `1747 ${word}: <= 216`).toBeLessThanOrEqual(216)
+    expect(r1747.pub, `1747 ${word}: keeps sdk:assert:b815 inside 200 chars`).toContain('sdk:assert:b815 x100 (500s..3s)')
+    expect(r1747.pub, `1747 ${word}: keeps vis:hidden:0-10s inside 200 chars`).toContain('vis:hidden:0-10s x1 (500s)')
+
+    expect(r1656.line.length, `1656 ${word}: length never grows past 206`).toBe(206 + expectedDelta)
+    expect(r1656.line.length, `1656 ${word}: <= 206`).toBeLessThanOrEqual(206)
+    expect(r1656.pub, `1656 ${word}: keeps vis:hidden:5-30m inside 200 chars`).toContain('vis:hidden:5-30m x1 (100s)')
+    expect(r1656.pub, `1656 ${word}: keeps sdk:other inside 200 chars`).toContain('sdk:other x1 (100s)')
+    expect(r1656.pub, `1656 ${word}: keeps pagehide prefix inside 200 chars`).toContain('pagehide x1')
+  }
+})
+
+test('hostile error text, long strings, line breaks, non-strings, and throwing getters never escape or leak into the note', () => {
+  const ALLOWED_READS = new Set(['UnknownError', ...UNKNOWN_REFINEMENT_WORDS])
+  const secretA = 'SECRET_ITEM_BODY_X7Q2 #private_note https://u:p@example.test/doc?k=tok'
+  const secretB = 'OTHER_PRIVATE_NOTE_M9K4 #journal body'
+
+  const hostilePairs: Array<[string, unknown, unknown, string, string]> = [
+    [
+      'u-set',
+      { name: 'UnknownError', stack: `setItem@[native code]\n${secretA}@app.js:1:2`, message: secretA },
+      { name: 'UnknownError', stack: `setItem@[native code]\r\n${secretB}@app.js:9:8`, message: secretB },
+      secretA,
+      secretB,
+    ],
+    [
+      'u-open',
+      { name: 'UnknownError', stack: `open@[native code]\u2028${secretA}`, message: `${secretA}\n${'z'.repeat(10_000)}` },
+      { name: 'UnknownError', stack: `open@[native code]\u2029${secretB}`, message: secretB },
+      secretA,
+      secretB,
+    ],
+    [
+      'u-store',
+      { name: 'UnknownError', stack: `@\n${secretA}`, message: `Unable to store record in object store: ${secretA}` },
+      { name: 'UnknownError', stack: undefined, message: `Unable to open database file on disk: ${secretB}` },
+      `Unable to store record in object store: ${secretA}`,
+      `Unable to open database file on disk: ${secretB}`,
+    ],
+    [
+      'n-unknown',
+      { name: 'UnknownError', stack: `${'f'.repeat(10_000)}\n${secretA}`, message: `${secretA}\r\n${'m'.repeat(10_000)}` },
+      { name: 'UnknownError', stack: `${secretB}`, message: `${secretB}` },
+      secretA,
+      secretB,
+    ],
+  ]
+
+  for (const [word, fA, fB, dA, dB] of hostilePairs) {
+    const rA = readUnknownOnce(fA, dA)
+    const rB = readUnknownOnce(fB, dB)
+    expect(ALLOWED_READS.has(rA.label!), `${word} A closed word`).toBe(true)
+    expect(ALLOWED_READS.has(rB.label!), `${word} B closed word`).toBe(true)
+    expect(rA.toks, `${word} A exact closed token pair`).toEqual(['sdk:unhandled:other', `sdk:unhandled:${word}`])
+    expect(rB.toks, `${word} B exact closed token pair`).toEqual(['sdk:unhandled:other', `sdk:unhandled:${word}`])
+    const recA = recordOne(dA, rA.label)
+    const recB = recordOne(dB, rB.label)
+    expect(recA.raw, `${word}: identical stored JSON across distinct hostile texts`).toBe(recB.raw)
+    expect(recA.line, `${word}: identical warning line across distinct hostile texts`).toBe(recB.line)
+    for (const leak of [secretA, secretB, 'SECRET_ITEM', 'OTHER_PRIVATE', 'private_note', 'example.test', 'journal', 'zzzzz', 'mmmmm']) {
+      expect(rA.toks.join(' '), `${word} toks leak ${leak}`).not.toContain(leak)
+      expect(recA.raw, `${word} raw leak ${leak}`).not.toContain(leak)
+      expect(recA.line, `${word} line leak ${leak}`).not.toContain(leak)
+    }
+  }
+
+  // Non-string stack/message/name values never throw and fall back to n-unknown (or null for bad name)
+  for (const bad of [123, null, undefined, {}, [], true, Symbol('s')]) {
+    const res = readUnknownOnce({ name: 'UnknownError', stack: bad, message: bad })
+    expect(res, `non-string ${String(bad)}`).toEqual({
+      label: 'UnknownError',
+      toks: ['sdk:unhandled:other', 'sdk:unhandled:n-unknown'],
+    })
+  }
+  expect(readUnknownOnce({ name: 'x'.repeat(10_000), stack: 'setItem@[native code]', message: '' }).label).toBeNull()
+
+  // Throwing getters on stack and/or message never escape and degrade gracefully
+  const throwStackStoreMsg = Object.defineProperty(
+    { name: 'UnknownError', message: 'Unable to open database file on disk' },
+    'stack',
+    { get() { throw new Error('boom stack') } }
+  )
+  expect(readUnknownOnce(throwStackStoreMsg), 'throwing stack still reads store message').toEqual({
+    label: 'u-store',
+    toks: ['sdk:unhandled:other', 'sdk:unhandled:u-store'],
+  })
+
+  const throwStackNeutral = Object.defineProperty(
+    { name: 'UnknownError', message: 'neutral' },
+    'stack',
+    { get() { throw new Error('boom stack') } }
+  )
+  expect(readUnknownOnce(throwStackNeutral), 'throwing stack falls back to n-unknown').toEqual({
+    label: 'UnknownError',
+    toks: ['sdk:unhandled:other', 'sdk:unhandled:n-unknown'],
+  })
+
+  const throwMsgWithSetFrame = Object.defineProperty(
+    { name: 'UnknownError', stack: 'setItem@[native code]' },
+    'message',
+    { get() { throw new Error('boom message') } }
+  )
+  expect(readUnknownOnce(throwMsgWithSetFrame), 'frame matched before throwing message').toEqual({
+    label: 'u-set',
+    toks: ['sdk:unhandled:other', 'sdk:unhandled:u-set'],
+  })
+
+  const throwMsgPlainStack = Object.defineProperty(
+    { name: 'UnknownError', stack: '@' },
+    'message',
+    { get() { throw new Error('boom message') } }
+  )
+  expect(readUnknownOnce(throwMsgPlainStack), 'throwing message falls back to n-unknown').toEqual({
+    label: 'UnknownError',
+    toks: ['sdk:unhandled:other', 'sdk:unhandled:n-unknown'],
+  })
+
+  const throwBoth = Object.defineProperties(
+    { name: 'UnknownError' },
+    {
+      stack: { get() { throw new Error('boom stack') } },
+      message: { get() { throw new Error('boom message') } },
+    }
+  )
+  expect(readUnknownOnce(throwBoth), 'both stack and message throwing falls back to n-unknown').toEqual({
+    label: 'UnknownError',
+    toks: ['sdk:unhandled:other', 'sdk:unhandled:n-unknown'],
+  })
 })
