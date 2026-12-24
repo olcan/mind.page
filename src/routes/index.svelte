@@ -6050,13 +6050,13 @@
     onError: e => console.error('last change error:', e),
   })
 
-  // Opt-in editor caret trial (/_caret on | off): route-local store shared via context,
+  // Opt-in editor caret trial (/_caret on | auto | off): route-local store shared via context,
   // scoped to the owner's signed-in personal notebook and cleared on reset/account exit.
-  const ownCaret = writable({ enabled: false, zoom: 1 })
+  const ownCaret = writable<{ mode: 'off' | 'on' | 'auto'; zoom: number }>({ mode: 'off', zoom: 1 })
   let ownCaretLeft = false
   setContext('ownCaret', ownCaret)
-  const setOwnCaret = (enabled: boolean) =>
-    ownCaret.update(s => (s.enabled === enabled ? s : { ...s, enabled }))
+  const setOwnCaret = (mode: 'off' | 'on' | 'auto') =>
+    ownCaret.update(s => (s.mode === mode ? s : { ...s, mode }))
   const canUseOwnCaret = () =>
     !ownCaretLeft && !fixed && !isSharedOrigin(hostname) && !hasScrollerUrlVeto(location.hostname, location.search) &&
     signedin && !anonymous && user?.uid === PUBLISHER_UID &&
@@ -6064,7 +6064,7 @@
 
   function resetUser(clearCachedUser = true) {
     clearDeleteHolds()
-    setOwnCaret(false)
+    setOwnCaret('off')
     lastChangeController.reset()
     user = null
     // NOTE: we do not modify secret since resetUser() is used for initialization in onAuthStateChanged
@@ -8307,9 +8307,9 @@
               }
               clearMindbox()
               return
-            } else if (cmd == '/_caret' && (raw_args == 'on' || raw_args == 'off') && canUseOwnCaret()) {
-              setOwnCaret(raw_args == 'on')
+            } else if (cmd == '/_caret' && (raw_args == 'on' || raw_args == 'auto' || raw_args == 'off') && canUseOwnCaret()) {
               clearMindbox()
+              setOwnCaret(raw_args)
               return
             } else if (cmd == '/_narrate') {
               narrating = !narrating
@@ -13341,7 +13341,7 @@
             onAccountLeft: () => {
               clearDeleteHolds()
               ownCaretLeft = true
-              setOwnCaret(false)
+              setOwnCaret('off')
               lastChangeController.leaveAccount()
               if (confirmedUid) stopIngress('account left')
             },

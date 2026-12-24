@@ -463,7 +463,7 @@
     textarea.selectionEnd = Math.min(end, textarea.value.length)
     // on Safari, setting the selection can auto-focus so we have to blur
     if (!wasFocused) textarea.blur()
-    else if (ownCaretEl) textarea.selectionStart !== textarea.selectionEnd ? clearOwnCaret() : scheduleOwnCaret()
+    else syncOwnCaretSelection(textarea.selectionStart, textarea.selectionEnd, false)
   }
 
   export function insertImages(create: boolean = false) {
@@ -1059,7 +1059,7 @@
   let lastInputInsertText
   let lastInputInsertTextTime = 0
   function onInput(e = null) {
-    onSelectionChange(false) // workaround for missing selectionchange events; see comment in onSelectionChange
+    onSelectionChange(false, true) // workaround for missing selectionchange events; see comment in onSelectionChange
     if (e?.inputType == 'insertText' || e?.inputType == 'insertCompositionText') {
       // to help disambiguate some "Unidentified" keys (e.g. "Space") for some android keyboards, in particular gboard which is said to do this to allow content-dependent "compositions", but this seems non-standard and requires further research
       // NOTE: this is a limited experiment and not extended to many other problematic keys, e.g. Enter, which seem to be content-sensitive (e.g. key is Enter after a space, but Unidentified otherwise)
@@ -1151,11 +1151,11 @@
   import { afterUpdate, getContext, onMount, onDestroy } from 'svelte'
   import type { Readable } from 'svelte/store'
   // Opt-in editor caret: one steady 2px bar placed from the backdrop's text at the collapsed
-  // selection, leaving native caret-color untouched and avoiding extra DOM, observers, walks
-  // and measurements while disabled (subscription and guard checks remain).
-  const ownCaretStore = getContext<Readable<{ enabled: boolean; zoom: number }> | undefined>('ownCaret')
+  // selection, leaving native caret-color untouched in `on` and hiding it via data-paint="solo" in `auto`.
+  const OWN_CARET_IDLE_MS = 750
+  const ownCaretStore = getContext<Readable<{ mode: 'off' | 'on' | 'auto'; zoom: number }> | undefined>('ownCaret')
   let composing = false
-  let ownCaretRequested = false
+  let ownCaretMode: 'off' | 'on' | 'auto' = 'off'
   let ownCaretEnabled = false
   let ownCaretZoom = 1
   let ownCaretEl: HTMLDivElement | null = null
@@ -1163,23 +1163,61 @@
   let ownCaretOffset = -1
   let ownCaretEdW = -1
   let ownCaretEdH = -1
+  let ownCaretHideAt = -1
+  let ownCaretTimer: ReturnType<typeof setTimeout> | null = null
+  let ownCaretTimerAt = -1
   $: ownCaretActive = ownCaretEnabled && focused && editable
   const unsubOwnCaret = ownCaretStore?.subscribe(s => {
-    const prevEnabled = ownCaretEnabled, prevZoom = ownCaretZoom
-    ownCaretRequested = s.enabled
-    ownCaretEnabled = ownCaretRequested && !composing
+    const prevMode = ownCaretMode, prevEnabled = ownCaretEnabled, prevZoom = ownCaretZoom
+    ownCaretMode = s.mode
+    ownCaretEnabled = s.mode !== 'off' && !composing
     ownCaretZoom = s.zoom
+    if (prevMode !== s.mode) {
+      cancelOwnCaretTimer()
+      ownCaretHideAt = -1
+      if (s.mode === 'on' && ownCaretEl?.dataset.paint === 'solo') ownCaretEl.dataset.paint = 'pair'
+    }
     if (!ownCaretEnabled) { if (prevEnabled) clearOwnCaret() }
-    else if (ownCaretEl && (prevZoom !== s.zoom || !prevEnabled)) scheduleOwnCaret()
+    else if (ownCaretEl && (prevZoom !== s.zoom || !prevEnabled || prevMode !== s.mode)) scheduleOwnCaret()
   })
+  function cancelOwnCaretTimer() {
+    if (ownCaretTimer !== null) { clearTimeout(ownCaretTimer); ownCaretTimer = null }
+    ownCaretTimerAt = -1
+  }
+  function armOwnCaretTimer(offset: number) {
+    const bar = ownCaretEl
+    if (!bar || ownCaretMode !== 'auto') return
+    cancelOwnCaretTimer()
+    ownCaretTimerAt = offset
+    ownCaretTimer = setTimeout(() => {
+      ownCaretTimer = null; ownCaretTimerAt = -1
+      if (ownCaretEl !== bar || ownCaretMode !== 'auto' || !ownCaretActive || !textarea) return
+      if (document.activeElement !== textarea || textarea.selectionStart !== offset || textarea.selectionEnd !== offset) return
+      ownCaretHideAt = offset; scheduleOwnCaret()
+    }, OWN_CARET_IDLE_MS)
+  }
   function clearOwnCaret() {
     if (ownCaretRaf) { cancelAnimationFrame(ownCaretRaf); ownCaretRaf = 0 }
-    ownCaretOffset = ownCaretEdW = ownCaretEdH = -1
-    if (ownCaretEl) ownCaretEl.style.display = 'none'
+    cancelOwnCaretTimer()
+    ownCaretOffset = ownCaretEdW = ownCaretEdH = ownCaretHideAt = -1
+    if (ownCaretEl) ownCaretEl.removeAttribute('data-paint')
   }
   function scheduleOwnCaret() {
     if (ownCaretRaf || !ownCaretEl || !ownCaretActive) return
     ownCaretRaf = requestAnimationFrame(paintOwnCaret)
+  }
+  function syncOwnCaretSelection(start: number, end: number, edit: boolean) {
+    if (!ownCaretEl) return
+    if (start !== end) return clearOwnCaret()
+    if (ownCaretMode === 'auto') {
+      if (edit) { cancelOwnCaretTimer(); ownCaretHideAt = start; return scheduleOwnCaret() }
+      if (start !== ownCaretHideAt) {
+        if (ownCaretHideAt >= 0) { ownCaretHideAt = -1; if (ownCaretEl.dataset.paint === 'solo') ownCaretEl.dataset.paint = 'pair' }
+        if (ownCaretTimer !== null && start !== ownCaretTimerAt) cancelOwnCaretTimer()
+      }
+    }
+    const want = ownCaretMode === 'auto' && start === ownCaretHideAt ? 'solo' : 'pair'
+    if (edit || start !== ownCaretOffset || ownCaretEl.dataset.paint !== want) scheduleOwnCaret()
   }
   // Walk highlights by UTF-16 offset, measure one next-character range and a fresh editor rect
   // in one read phase, and validate scale, internal scroll and bounds before writing the bar.
@@ -1220,12 +1258,21 @@
   }
   function paintOwnCaret() {
     ownCaretRaf = 0
-    const m = measureOwnCaret()
+    let m: ReturnType<typeof measureOwnCaret> = null
+    try { m = measureOwnCaret() } catch { return clearOwnCaret() }
     if (!m || !ownCaretEl) return clearOwnCaret()
+    const moved = ownCaretOffset !== m.offset
     ownCaretOffset = m.offset
     ownCaretEdW = m.edW
     ownCaretEdH = m.edH
-    Object.assign(ownCaretEl.style, { left: `${m.x}px`, top: `${m.y}px`, height: `${m.h}px`, display: 'block' })
+    const solo = ownCaretMode === 'auto' && m.offset === ownCaretHideAt
+    if (solo) cancelOwnCaretTimer()
+    else if (ownCaretMode === 'auto') {
+      ownCaretHideAt = -1
+      if (moved || ownCaretTimer === null) armOwnCaretTimer(m.offset)
+    }
+    Object.assign(ownCaretEl.style, { left: `${m.x}px`, top: `${m.y}px`, height: `${m.h}px` })
+    ownCaretEl.dataset.paint = solo ? 'solo' : 'pair'
   }
   function attachOwnCaret(el: HTMLDivElement) {
     ownCaretEl = el
@@ -1297,7 +1344,7 @@
 
   // `marks`: whether the caret's marks are redrawn here where they are off. Not from onInput,
   // whose own pass follows; the document's selectionchange passes its event, which is a yes
-  function onSelectionChange(marks: Event | boolean = true) {
+  function onSelectionChange(marks: Event | boolean = true, edit = false) {
     // NOTE: onSelectionChange can get invoked repeatedly for multiple textareas on the page (e.g. mindbox editor and item editors) even though the focus is on a specific textarea and the selection is not really changing for other textareas. We can easily filter such spurious calls by filtering by document.activeElement and textarea.selectionStart/End. Another more important problem is that onSelectionChange may fail to get invoked in certain situations in a browser and content dependent way: e.g. tail newline insertions can fail in Safari, and newlines preceding tail spaces on nonempty lines can fail in Chrome). This latter issue we can work around by invoking onSelectionChange from onInput, which is of course harmless if selection has not changed.
     if (!document.activeElement.isSameNode(textarea)) return
     const start = textarea.selectionStart
@@ -1308,10 +1355,7 @@
       selectionStart = start
       selectionEnd = end
     }
-    if (ownCaretEl && (changed || start !== end || start !== ownCaretOffset)) {
-      if (start !== end) clearOwnCaret()
-      else scheduleOwnCaret()
-    }
+    syncOwnCaretSelection(start, end, edit)
     if (marks && marksOff()) updateTextDivs()
   }
   // the textarea is `visibility: hidden` behind its backdrop until the editor is focused (find-in-page
@@ -1409,7 +1453,7 @@
   }
   function onCompositionEnd() {
     composing = false
-    ownCaretEnabled = ownCaretRequested
+    ownCaretEnabled = ownCaretMode !== 'off'
     editorText = insertZWSP(textarea.value)
     onCompositionChange(false, textarea.value)
     if (textarea) editorText = insertZWSP(textarea.value)
@@ -1590,6 +1634,8 @@
     user-select: none;
     -webkit-user-select: none;
   }
+  .own-caret:global([data-paint]) { display: block; }
+  .own-caret:global([data-paint="solo"]) + textarea:focus { caret-color: transparent !important; }
   :global(html.invert) .own-caret {
     background: #0ff;
   }

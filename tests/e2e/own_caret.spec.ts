@@ -138,9 +138,14 @@ async function waitFrames(page: Page, count = 3) {
 }
 
 type Box = { left: number; top: number; width: number; height: number; right: number; bottom: number }
+const RED = 'rgb(255, 0, 0)'
+const CYAN = 'rgb(0, 255, 255)'
+const TRANSPARENT = 'rgba(0, 0, 0, 0)'
+
 type BarState = {
   count: number
   visible: boolean
+  paint: string | null
   display: string | null
   ariaHidden: string | null
   inert: boolean
@@ -173,6 +178,7 @@ async function readBarState(page: Page, textareaSelector: string): Promise<BarSt
     return {
       count: all.length,
       visible,
+      paint: bar?.getAttribute('data-paint') ?? null,
       display: cs?.display ?? null,
       ariaHidden: bar?.getAttribute('aria-hidden') ?? null,
       inert: Boolean(bar?.hasAttribute('inert')),
@@ -291,6 +297,29 @@ function expectNear(actual: number, expected: number, tol: number, label: string
   expect(Math.abs(actual - expected), `${label}: actual=${actual} expected=${expected}`).toBeLessThanOrEqual(tol)
 }
 
+function expectSolo(st: BarState, msg: string, bg = RED) {
+  expectInsideEditor(st, msg)
+  expect(
+    { paint: st.paint, caretColor: st.caretColor, background: st.background },
+    `${msg}: solo bar + transparent native caret`,
+  ).toEqual({ paint: 'solo', caretColor: TRANSPARENT, background: bg })
+}
+
+function expectPair(st: BarState, msg: string, color = RED, bg = color) {
+  expectInsideEditor(st, msg)
+  expect(
+    { paint: st.paint, caretColor: st.caretColor, background: st.background },
+    `${msg}: pair bar + visible native caret`,
+  ).toEqual({ paint: 'pair', caretColor: color, background: bg })
+}
+
+function expectWithheld(st: BarState, msg: string, color = RED) {
+  expect(
+    { visible: st.visible, paint: st.paint, caretColor: st.caretColor },
+    `${msg}: bar hidden, data-paint cleared, native caret restored`,
+  ).toEqual({ visible: false, paint: null, caretColor: color })
+}
+
 function buildLongNote(): string {
   const parts: string[] = ['#caret_long_note']
   for (let i = 0; i < 78; i++) {
@@ -320,12 +349,16 @@ test('scope, item dispatch preservation, off invariance, reload reset, and accou
   page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
 
   try {
-    // 1. Anonymous visitor: /_caret on is ineligible and falls through (no bar mounted)
+    // 1. Anonymous visitor: /_caret on and /_caret auto are ineligible and fall through (no bar mounted)
     await loadAnonymous(page)
     const anonRes = await page.evaluate(
       () => window._create('/_caret on', { command: true, return_alerts: true }) as string,
     )
     expect(anonRes, 'anonymous /_caret on falls through').toContain('unknown command /_caret on')
+    const anonAutoRes = await page.evaluate(
+      () => window._create('/_caret auto', { command: true, return_alerts: true }) as string,
+    )
+    expect(anonAutoRes, 'anonymous /_caret auto falls through').toContain('unknown command /_caret auto')
     await ensureMindboxFocused(page)
     await waitFrames(page, 2)
     expect((await readBarState(page, '#textarea-mindbox')).count, 'no bar in anonymous view').toBe(0)
@@ -358,6 +391,10 @@ test('scope, item dispatch preservation, off invariance, reload reset, and accou
       await expect
         .poll(() => alicePage.evaluate(() => (window as unknown as { __alice_caret_arg?: string }).__alice_caret_arg))
         .toBe('on')
+      await alicePage.evaluate(() => window._create('/_caret auto', { command: true, return_alerts: true }))
+      await expect
+        .poll(() => alicePage.evaluate(() => (window as unknown as { __alice_caret_arg?: string }).__alice_caret_arg))
+        .toBe('auto')
       await ensureMindboxFocused(alicePage)
       await waitFrames(alicePage, 2)
       expect((await readBarState(alicePage, '#textarea-mindbox')).count, 'no bar for non-owner').toBe(0)
@@ -371,6 +408,10 @@ test('scope, item dispatch preservation, off invariance, reload reset, and accou
       () => window._create('/_caret on', { command: true, return_alerts: true }) as string,
     )
     expect(vetoRes, 'url-vetoed /_caret on falls through').toContain('unknown command /_caret on')
+    const vetoAutoRes = await page.evaluate(
+      () => window._create('/_caret auto', { command: true, return_alerts: true }) as string,
+    )
+    expect(vetoAutoRes, 'url-vetoed /_caret auto falls through').toContain('unknown command /_caret auto')
     await ensureMindboxFocused(page)
     await waitFrames(page, 2)
     expect((await readBarState(page, '#textarea-mindbox')).count, 'no bar under URL veto').toBe(0)
@@ -419,12 +460,12 @@ test('scope, item dispatch preservation, off invariance, reload reset, and accou
       window._create('#caret_exit_note\ninitial text')
     })
     await waitAllSaved(page)
-    for (const arg of ['/_caret', '/_caret status', '/_caret on extra', '/_caret ON']) {
+    for (const arg of ['/_caret', '/_caret status', '/_caret on extra', '/_caret ON', '/_caret auto extra', '/_caret AUTO']) {
       await page.evaluate(c => window._create(c, { command: true, return_alerts: true }), arg)
     }
     await expect
       .poll(() => page.evaluate(() => (window as unknown as { __caret_item_args?: string[] }).__caret_item_args))
-      .toEqual(['', 'status', 'on extra', 'ON'])
+      .toEqual(['', 'status', 'on extra', 'ON', 'auto extra', 'AUTO'])
     await ensureMindboxFocused(page)
     await waitFrames(page, 2)
     expect((await readBarState(page, '#textarea-mindbox')).count, 'unrelated args keep switch off').toBe(0)
@@ -461,18 +502,39 @@ test('scope, item dispatch preservation, off invariance, reload reset, and accou
     await waitFrames(page, 2)
     expect((await readBarState(page, '#textarea-mindbox')).count, '/_caret off removes bar').toBe(0)
 
-    // Reload resets switch (no persistence)
-    await runMindboxCommand(page, '/_caret on')
+    // Exact /_caret auto: shows pair on entry, clears MindBox, writes no storage, shows no modal; /_caret off clears
+    await runMindboxCommand(page, '/_caret auto')
+    await expect.poll(() => mindbox(page).inputValue()).toBe('')
+    await expect(page.locator('.background.visible .modal')).toHaveCount(0)
+    const storageAfterAuto = await page.evaluate(() => ({
+      ls: Object.keys(localStorage).sort(),
+      ss: Object.keys(sessionStorage).sort(),
+    }))
+    expect(storageAfterAuto, 'no storage persistence for /_caret auto').toEqual(storageBefore)
     await ensureMindboxFocused(page)
     await waitFrames(page, 3)
-    expect((await readBarState(page, '#textarea-mindbox')).visible, 'on before reload').toBe(true)
+    expectPair(await readBarState(page, '#textarea-mindbox'), 'entry into auto shows pair in MindBox')
+    await runMindboxCommand(page, '/_caret off')
+    await ensureMindboxFocused(page)
+    await waitFrames(page, 2)
+    const offAfterAuto = await readBarState(page, '#textarea-mindbox')
+    expect(offAfterAuto.count, '/_caret off removes auto bar').toBe(0)
+    expect(offAfterAuto.caretColor, '/_caret off restores native caret').toBe(RED)
+
+    // Reload resets /_caret auto to off (no persistence)
+    await runMindboxCommand(page, '/_caret auto')
+    await ensureMindboxFocused(page)
+    await waitFrames(page, 3)
+    expect((await readBarState(page, '#textarea-mindbox')).visible, 'auto before reload').toBe(true)
     settling = true
     await page.reload()
     await waitForApp(page)
     settling = false
     await ensureMindboxFocused(page)
     await waitFrames(page, 2)
-    expect((await readBarState(page, '#textarea-mindbox')).count, 'reload resets switch to off').toBe(0)
+    const afterReload = await readBarState(page, '#textarea-mindbox')
+    expect(afterReload.count, 'reload resets auto switch to off').toBe(0)
+    expect(afterReload.caretColor, 'reload leaves native caret red').toBe(RED)
 
     // Explicit /_signout clears the bar synchronously via resetUser
     const signoutCtx = await browser.newContext()
@@ -506,11 +568,12 @@ test('scope, item dispatch preservation, off invariance, reload reset, and accou
     await expect
       .poll(() => page.evaluate(() => document.querySelectorAll('.own-caret').length), { timeout: 15_000 })
       .toBe(0)
-    // Even if page stays open (stalled reload / recovery modal), /_caret on cannot re-arm
+    // Even if page stays open (stalled reload / recovery modal), neither /_caret on nor /_caret auto can re-arm
     await page.evaluate(() => window._create('/_caret on', { command: true, return_alerts: true }))
+    await page.evaluate(() => window._create('/_caret auto', { command: true, return_alerts: true }))
     await expect
       .poll(() => page.evaluate(() => (window as unknown as { __caret_item_args?: string[] }).__caret_item_args))
-      .toEqual(['on'])
+      .toEqual(['on', 'auto'])
     await waitFrames(page, 2)
     expect(
       await page.evaluate(() => document.querySelectorAll('.own-caret').length),
@@ -1193,10 +1256,34 @@ test('behaviour: both editors, Enter, redraw refresh, refocus, selection, compos
     settling = false
     expect(await page.evaluate(() => window._scroller_mode), 'now in Page layout').toBe('page')
 
-    // Switch-off invariance in Page layout after layout reload
+    // Short off -> auto -> on sequence in Page layout after layout reload
     await ensureMindboxFocused(page)
     await waitFrames(page, 2)
-    expect((await readBarState(page, '#textarea-mindbox')).count, 'Page switch-off mounts 0 bars').toBe(0)
+    const pageOff = await readBarState(page, '#textarea-mindbox')
+    expect(pageOff.count, 'Page switch-off mounts 0 bars').toBe(0)
+    expect(pageOff.caretColor, 'Page switch-off native caret red').toBe(RED)
+
+    await runMindboxCommand(page, '/_caret auto')
+    await ensureMindboxFocused(page)
+    await waitFrames(page, 3)
+    expectPair(await readBarState(page, '#textarea-mindbox'), 'Page auto entry shows pair')
+    await page.keyboard.type('ab')
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, '#textarea-mindbox'), 'Page auto typing hides native caret')
+    await page.keyboard.press('ArrowLeft')
+    await waitFrames(page, 3)
+    expectPair(await readBarState(page, '#textarea-mindbox'), 'Page auto move restores pair')
+    await page.keyboard.type('c')
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, '#textarea-mindbox'), 'Page auto second edit hides native caret')
+    await page.evaluate(() => window._create('/_caret on', { command: true }))
+    await waitFrames(page, 2)
+    expectPair(await readBarState(page, '#textarea-mindbox'), 'Page auto -> on with same field focused shows pair')
+    await mindbox(page).fill('')
+    await runMindboxCommand(page, '/_caret off')
+    await ensureMindboxFocused(page)
+    await waitFrames(page, 2)
+    expect((await readBarState(page, '#textarea-mindbox')).count, 'Page /_caret off removes bar').toBe(0)
 
     // Re-enable /_caret on after layout reload, and scroll an ALREADY DRAWN mark in Page layout
     await runMindboxCommand(page, '/_caret on')
@@ -1426,6 +1513,42 @@ test('costs on ~11,850-char note: extra reads and backdrop writes, off and scrol
     ).toEqual([0, 0, 0, 0])
     expect(onScroll.taScrollReads - offScroll.taScrollReads, 'on scroll: zero extra scrollTop reads').toBe(0)
 
+    // C. Switch AUTO: no extra geometry queries per key or on scroll vs ON
+    await page.evaluate(() => window._create('/_caret auto', { command: true }))
+    await page
+      .locator(taSel)
+      .first()
+      .evaluate((el: HTMLTextAreaElement) => el.focus())
+    await setCaret(page, taSel, plainOff)
+    expectPair(await readBarState(page, taSel), 'auto active on long note')
+    const autoMove = await measureAction(async () => {
+      await page.keyboard.press('ArrowRight')
+    })
+    const autoType = await measureAction(async () => {
+      await page.keyboard.type('x')
+    })
+    expectSolo(await readBarState(page, taSel), 'auto type on long note hides native caret')
+    await page.keyboard.press('Backspace')
+    const autoScroll = await measureAction(async () => {
+      await page.evaluate(() => {
+        const sc = window._scroller!()
+        sc.scrollTop += 400
+        sc.scrollTop -= 200
+      })
+    })
+    expect(autoMove.backdropWrites, 'auto plain move: 0 backdrop redraws').toBe(0)
+    expect(autoMove.walkerCalls, 'auto plain move: 1 TreeWalker pass').toBe(1)
+    expect(autoMove.rangeRects, 'auto plain move: 1 range read').toBe(1)
+    expect(autoMove.editorRects, 'auto plain move: 1 editor rect read').toBe(1)
+    expect(autoType.backdropWrites, 'auto type: same backdrop writes as off').toBe(offType.backdropWrites)
+    expect(autoType.rangeRects, 'auto type: 1..2 range reads').toBeGreaterThanOrEqual(1)
+    expect(autoType.rangeRects, 'auto type: coalesced range reads').toBeLessThanOrEqual(2)
+    expect(autoType.editorRects, 'auto type: matches range reads').toBe(autoType.rangeRects)
+    expect(
+      [autoScroll.rangeRects, autoScroll.editorRects, autoScroll.walkerCalls, autoScroll.backdropWrites],
+      'auto scroll: zero added measurements or redraws',
+    ).toEqual([0, 0, 0, 0])
+
     if (process.env.OWN_CARET_METRICS_DIR) {
       mkdirSync(process.env.OWN_CARET_METRICS_DIR, { recursive: true })
       writeFileSync(
@@ -1444,6 +1567,586 @@ test('costs on ~11,850-char note: extra reads and backdrop writes, off and scrol
     }
 
     await page.evaluate(() => (window as unknown as { __restoreCaretCounters?: () => void }).__restoreCaretCounters?.())
+    expect(pageErrors, 'no page errors').toEqual([])
+  } finally {
+    await ctx.close()
+    await cleanupAccount(adminSnap)
+  }
+})
+
+test('auto mode in Body: edit hide, immediate move, rest, repaint guard, event races, range, composition, blur, fallback, recovery, inversion, mode switches, disable, and remount', async ({
+  browser,
+  browserName,
+}) => {
+  const adminSnap = await snapshotAccount(ADMIN.uid)
+  let settling = false
+  const pageErrors: string[] = []
+  const isAbort = makeWebKitAbortFilter(browserName, () => settling)
+  const ctx = await browser.newContext({ viewport: { width: 1000, height: 800 } })
+  const page = await ctx.newPage()
+  page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+
+  try {
+    await prepareAdminPersonal(page, '/')
+    expect(await page.evaluate(() => window._scroller_mode), 'starts in Body layout').toBe('body')
+
+    // Seed two items so 1-col -> 2-col remount places #caret_auto in column 1
+    await page.evaluate(() => {
+      window._create('#caret_auto\nhello world')
+    })
+    await page.waitForTimeout(25)
+    await page.evaluate(() => {
+      window._create('#caret_auto_pin\n\n<div style="height: 1200px"></div>\n#_pin')
+    })
+    await waitAllSaved(page)
+
+    // Pass-through spy on real 750ms timeouts (no fake clock; real timing preserved)
+    await page.evaluate(() => {
+      const w = window as unknown as Record<string, unknown>
+      const origSet = window.setTimeout.bind(window)
+      const origClear = window.clearTimeout.bind(window)
+      const active = new Set<number>()
+      const stats = { arms: 0, clears: 0, fires: 0 }
+      w.__caretTimerStats = () => ({ ...stats, active: active.size })
+      w.__caretTimerReset = () => {
+        stats.arms = 0
+        stats.clears = 0
+        stats.fires = 0
+      }
+      window.setTimeout = ((fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+        if (delay === 750 && typeof fn === 'function') {
+          stats.arms++
+          let id = 0
+          id = origSet(() => {
+            active.delete(id)
+            stats.fires++
+            fn(...args)
+          }, delay)
+          active.add(id)
+          return id
+        }
+        return origSet(fn, delay, ...args)
+      }) as typeof window.setTimeout
+      window.clearTimeout = ((id?: number) => {
+        if (typeof id === 'number' && active.delete(id)) stats.clears++
+        return origClear(id)
+      }) as typeof window.clearTimeout
+      w.__restoreCaretTimerSpy = () => {
+        window.setTimeout = origSet
+        window.clearTimeout = origClear
+      }
+    })
+
+    type TimerStats = { arms: number; clears: number; fires: number; active: number }
+    const timerStats = () =>
+      page.evaluate(() => (window as unknown as { __caretTimerStats: () => TimerStats }).__caretTimerStats())
+    const resetTimerStats = () =>
+      page.evaluate(() => (window as unknown as { __caretTimerReset: () => void }).__caretTimerReset())
+
+    const taSel = await openItemEditor(page, '#caret_auto')
+
+    // 1. First focus in auto shows both (pair) and arms one 750ms timeout
+    await page.evaluate(sel => document.querySelector<HTMLTextAreaElement>(sel)!.blur(), taSel)
+    await waitFrames(page, 2)
+    await page.evaluate(() => window._create('/_caret auto', { command: true }))
+    await resetTimerStats()
+    await page.locator(taSel).first().evaluate((el: HTMLTextAreaElement) => el.focus())
+    await waitFrames(page, 3)
+    expectPair(await readBarState(page, taSel), 'first focus in auto shows both')
+    expect((await timerStats()).active, 'first focus arms 1 idle timeout').toBe(1)
+
+    // 2. Switching on -> auto with the same field focused refreshes the mounted bar even when enabled and zoom are unchanged
+    await page.evaluate(() => window._create('/_caret on', { command: true }))
+    await waitFrames(page, 3)
+    expectPair(await readBarState(page, taSel), 'on mode shows pair')
+    expect((await timerStats()).active, 'on mode cancels idle timeout').toBe(0)
+    await resetTimerStats()
+    await page.evaluate(() => window._create('/_caret auto', { command: true }))
+    await waitFrames(page, 3)
+    expectPair(await readBarState(page, taSel), 'on -> auto entry shows pair with same field focused')
+    expect((await timerStats()).active, 'on -> auto refreshes mounted bar and arms idle timeout').toBe(1)
+
+    // 3. Typing, manual Tab/Enter edits, and an edit at an unchanged offset all hide native caret after valid paint
+    await page.evaluate(sel => {
+      const ta = document.querySelector<HTMLTextAreaElement>(sel)!
+      ta.value = '  abcdef'
+      ta.setSelectionRange(5, 5)
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
+    }, taSel)
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, taSel), 'initial edit hides native caret')
+    expect((await timerStats()).active, 'edit cancels idle timeout').toBe(0)
+
+    await page.keyboard.press('ArrowLeft')
+    await waitFrames(page, 3)
+    expectPair(await readBarState(page, taSel), 'ArrowLeft restores pair')
+
+    await page.keyboard.type('Z')
+    await waitFrames(page, 3)
+    const afterType = await readBarState(page, taSel)
+    const afterTypeOff = await page.evaluate(sel => document.querySelector<HTMLTextAreaElement>(sel)!.selectionStart, taSel)
+    const afterTypeGlyph = (await measureKnownChar(page, taSel, afterTypeOff))!
+    expectSolo(afterType, 'typing hides native caret immediately after paint')
+    expectNear(afterType.bar!.left, afterTypeGlyph.left, 1.5, 'typed bar x')
+    expectNear(afterType.bar!.top, afterTypeGlyph.top, 1.5, 'typed bar y')
+    expect((await timerStats()).active, 'typing cancels idle timeout').toBe(0)
+
+    // Manual Tab edit (calls onInput directly)
+    await page.keyboard.press('ArrowLeft')
+    await waitFrames(page, 3)
+    expectPair(await readBarState(page, taSel), 'pair before Tab')
+    await page.keyboard.press('Tab')
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, taSel), 'manual Tab edit hides native caret')
+
+    // Manual indented Enter edit (onKeyUp calls onInput directly)
+    await page.keyboard.press('ArrowLeft')
+    await waitFrames(page, 3)
+    expectPair(await readBarState(page, taSel), 'pair before indented Enter')
+    await page.keyboard.press('Enter')
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, taSel), 'manual indented Enter edit hides native caret')
+
+    // Edit at UNCHANGED offset (forward Delete while pair)
+    await page.evaluate(sel => {
+      const ta = document.querySelector<HTMLTextAreaElement>(sel)!
+      ta.value = 'abcdef'
+      ta.setSelectionRange(2, 2)
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
+    }, taSel)
+    await waitFrames(page, 3)
+    await setCaret(page, taSel, 3)
+    expectPair(await readBarState(page, taSel), 'pair at offset 3 before forward Delete')
+    await page.keyboard.press('Delete')
+    await waitFrames(page, 3)
+    expect(
+      await page.evaluate(sel => document.querySelector<HTMLTextAreaElement>(sel)!.selectionStart, taSel),
+      'forward Delete keeps offset 3',
+    ).toBe(3)
+    expectSolo(await readBarState(page, taSel), 'edit at unchanged offset hides native caret')
+
+    // 4. Immediate move releases suppression synchronously BEFORE queued paint, then paints pair at new glyph
+    const syncMove = await page.evaluate(sel => {
+      const ta = document.querySelector<HTMLTextAreaElement>(sel)!
+      const bar = ta.closest('.editor')!.querySelector<HTMLElement>('.own-caret')!
+      ta.setSelectionRange(4, 4)
+      document.dispatchEvent(new Event('selectionchange'))
+      return {
+        paint: bar.getAttribute('data-paint'),
+        display: getComputedStyle(bar).display,
+        caretColor: getComputedStyle(ta).caretColor,
+      }
+    }, taSel)
+    expect(syncMove, 'move releases suppression synchronously before rAF paint').toEqual({
+      paint: 'pair',
+      display: 'block',
+      caretColor: RED,
+    })
+    await waitFrames(page, 3)
+    const afterSyncMove = await readBarState(page, taSel)
+    const moveGlyph4 = (await measureKnownChar(page, taSel, 4))!
+    expectPair(afterSyncMove, 'move paints pair at new offset')
+    expectNear(afterSyncMove.bar!.left, moveGlyph4.left, 1.5, 'move bar x')
+
+    // 5. ONE real 750ms rest interval + repaint guard (repaints & duplicate notifications must NOT re-arm timeout)
+    await setCaret(page, taSel, 1)
+    expectPair(await readBarState(page, taSel), 'pair at offset 1 at start of rest interval')
+    expect((await timerStats()).active, '1 active rest timer after move').toBe(1)
+    await resetTimerStats()
+
+    // Trigger repaints & duplicate selectionchange during rest; timer must NOT be re-armed
+    await page.waitForTimeout(180)
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('resize'))
+      document.fonts?.dispatchEvent?.(new Event('loadingdone'))
+      document.dispatchEvent(new Event('selectionchange'))
+    })
+    await waitFrames(page, 2)
+    expect((await timerStats()).arms, 'repaints and duplicate selectionchange arm 0 new timeouts (1)').toBe(0)
+    expectPair(await readBarState(page, taSel), 'still pair midway through rest')
+
+    await page.waitForTimeout(200)
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('resize'))
+      document.fonts?.dispatchEvent?.(new Event('loadingdone'))
+    })
+    await waitFrames(page, 2)
+    expect((await timerStats()).arms, 'repaints arm 0 new timeouts (2)').toBe(0)
+
+    // Poll through the remainder of the single 750ms rest interval
+    await expect
+      .poll(async () => {
+        const st = await readBarState(page, taSel)
+        return [st.visible, st.paint, st.caretColor]
+      }, { timeout: 2_500 })
+      .toEqual([true, 'solo', TRANSPARENT])
+    expectSolo(await readBarState(page, taSel), 'rest interval hides native caret after valid revalidation')
+    expect((await timerStats()).arms, 'rest transition itself armed 0 extra timeouts').toBe(0)
+    expect((await timerStats()).active, 'no timer active after rest hides').toBe(0)
+
+    // Repaints while already solo (resize + zoom) keep solo and arm 0 timeouts
+    await page.evaluate(() => window.dispatchEvent(new Event('resize')))
+    await page.evaluate(() => window._create('/_zoom 0.85', { command: true, return_alerts: true }))
+    await expect
+      .poll(() => page.evaluate(() => parseFloat(getComputedStyle(document.querySelector('.items')!).zoom) || 1))
+      .toBeCloseTo(0.85, 2)
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, taSel), 'zoom repaint while solo stays solo')
+    expect((await timerStats()).arms, 'repaints while solo arm 0 timeouts').toBe(0)
+    await page.evaluate(() => window._create('/_zoom', { command: true, return_alerts: true }))
+    await expect
+      .poll(() => page.evaluate(() => parseFloat(getComputedStyle(document.querySelector('.items')!).zoom) || 1))
+      .toBeCloseTo(1, 2)
+    await waitFrames(page, 3)
+
+    // 6. Controlled event-order races (no sleeping)
+    // 6a. Move away AND back to old edit offset BEFORE paint invalidates the old edit
+    await page.evaluate(sel => {
+      const ta = document.querySelector<HTMLTextAreaElement>(sel)!
+      ta.value = 'abcdef'
+      ta.setSelectionRange(2, 2)
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
+    }, taSel)
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, taSel), '6a setup solo at 2')
+    const backBeforePaint = await page.evaluate(sel => {
+      const ta = document.querySelector<HTMLTextAreaElement>(sel)!
+      const bar = ta.closest('.editor')!.querySelector<HTMLElement>('.own-caret')!
+      ta.setSelectionRange(4, 4)
+      document.dispatchEvent(new Event('selectionchange'))
+      ta.setSelectionRange(2, 2)
+      document.dispatchEvent(new Event('selectionchange'))
+      return { paint: bar.getAttribute('data-paint'), caretColor: getComputedStyle(ta).caretColor }
+    }, taSel)
+    expect(backBeforePaint, '6a immediate release on move-away-and-back before paint').toEqual({
+      paint: 'pair',
+      caretColor: RED,
+    })
+    await waitFrames(page, 3)
+    expectPair(await readBarState(page, taSel), '6a old edit stays invalidated even after moving back before paint')
+    expect((await timerStats()).active, '6a armed idle timer after move back').toBe(1)
+
+    // 6b. Move right after edit BEFORE the edit paint runs
+    await page.evaluate(sel => {
+      const ta = document.querySelector<HTMLTextAreaElement>(sel)!
+      ta.value = 'abcdefg'
+      ta.setSelectionRange(3, 3)
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
+      ta.setSelectionRange(5, 5)
+      document.dispatchEvent(new Event('selectionchange'))
+    }, taSel)
+    await waitFrames(page, 3)
+    expectPair(await readBarState(page, taSel), '6b move before edit paint yields pair at new offset')
+
+    // 6c. Reordered notification: selectionchange arrives BEFORE input (ensuing input supplies final edit offset)
+    await page.evaluate(sel => {
+      const ta = document.querySelector<HTMLTextAreaElement>(sel)!
+      ta.value = 'abcdefgh'
+      ta.setSelectionRange(6, 6)
+      document.dispatchEvent(new Event('selectionchange'))
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
+    }, taSel)
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, taSel), '6c selectionchange before input still hides on ensuing input')
+
+    // 6d. Duplicate selectionchange at edit offset while paint is pending (start !== ownCaretOffset) and after paint
+    await page.evaluate(sel => {
+      const ta = document.querySelector<HTMLTextAreaElement>(sel)!
+      ta.value = 'abcdefghi'
+      ta.setSelectionRange(7, 7)
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
+      document.dispatchEvent(new Event('selectionchange'))
+      document.dispatchEvent(new Event('selectionchange'))
+    }, taSel)
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, taSel), '6d duplicate selectionchange while paint pending keeps solo')
+    await page.evaluate(() => document.dispatchEvent(new Event('selectionchange')))
+    await waitFrames(page, 2)
+    expectSolo(await readBarState(page, taSel), '6d duplicate selectionchange after paint keeps solo')
+
+    // 6e. Missing selectionchange: selection moved without selectionchange, then paint runs and compares live offset
+    await page.evaluate(sel => {
+      const ta = document.querySelector<HTMLTextAreaElement>(sel)!
+      ta.setSelectionRange(1, 1)
+      window.dispatchEvent(new Event('resize'))
+    }, taSel)
+    await waitFrames(page, 3)
+    const missingSc = await readBarState(page, taSel)
+    const glyph1 = (await measureKnownChar(page, taSel, 1))!
+    expectPair(missingSc, '6e missing selectionchange still shows pair on paint-time recheck')
+    expectNear(missingSc.bar!.left, glyph1.left, 1.5, '6e bar moved to offset 1')
+
+    // 6f. Missing selectionchange on edit (only input, zero selectionchange)
+    await page.evaluate(sel => {
+      const ta = document.querySelector<HTMLTextAreaElement>(sel)!
+      ta.value = 'abcdefghij'
+      ta.setSelectionRange(4, 4)
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
+    }, taSel)
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, taSel), '6f input without selectionchange still hides')
+
+    // 7. Range selection clears bar, restores native, cancels timer; collapsing back to prior edit offset shows pair
+    await page.keyboard.press('Shift+ArrowRight')
+    await waitFrames(page, 3)
+    expectWithheld(await readBarState(page, taSel), 'range clears bar and restores native caret')
+    expect((await timerStats()).active, 'range cancels idle timer').toBe(0)
+    await page.keyboard.press('ArrowLeft')
+    await waitFrames(page, 3)
+    expectPair(await readBarState(page, taSel), 'collapse after range shows pair even at prior edit offset')
+    expect((await timerStats()).active, 'collapse after range arms idle timer').toBe(1)
+
+    // 8. Composition clears bar, cancels timer, restores native; compositionend restores pair
+    await page.keyboard.type('m')
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, taSel), 'solo before composition')
+    await page.evaluate(sel => {
+      document.querySelector<HTMLTextAreaElement>(sel)!.dispatchEvent(new CompositionEvent('compositionstart'))
+    }, taSel)
+    await waitFrames(page, 2)
+    const compSt = await readBarState(page, taSel)
+    expect(compSt.count, 'compositionstart unmounts bar').toBe(0)
+    expect(compSt.caretColor, 'compositionstart restores native caret').toBe(RED)
+    expect((await timerStats()).active, 'compositionstart has 0 idle timers').toBe(0)
+    await page.evaluate(sel => {
+      document.querySelector<HTMLTextAreaElement>(sel)!.dispatchEvent(new CompositionEvent('compositionend'))
+    }, taSel)
+    await waitFrames(page, 3)
+    expectPair(await readBarState(page, taSel), 'compositionend shows pair')
+    expect((await timerStats()).active, 'compositionend arms idle timer').toBe(1)
+
+    // 9. Blur unmounts bar, restores native, cancels timer; refocus shows pair
+    await page.keyboard.type('n')
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, taSel), 'solo before blur')
+    await page.evaluate(sel => document.querySelector<HTMLTextAreaElement>(sel)!.blur(), taSel)
+    await waitFrames(page, 2)
+    const blurSt = await readBarState(page, taSel)
+    expect(blurSt.count, 'blur unmounts bar').toBe(0)
+    expect(blurSt.caretColor, 'blur restores native caret').toBe(RED)
+    expect((await timerStats()).active, 'blur cancels idle timer').toBe(0)
+    await page.locator(taSel).first().evaluate((el: HTMLTextAreaElement) => el.focus())
+    await waitFrames(page, 3)
+    expectPair(await readBarState(page, taSel), 'refocus shows pair')
+
+    // 10. Invalid geometry, lost parity, thrown measurement from solo all clear suppression; recovery works
+    // 10a. Lost parity from solo
+    await page.keyboard.type('p')
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, taSel), 'solo before parity loss')
+    await page.evaluate(sel => {
+      const ta = document.querySelector<HTMLTextAreaElement>(sel)!
+      ta.value = 'prefix\n<!-- hidden -->\nsecret\n<!-- /hidden -->\nafter'
+      ta.setSelectionRange(0, 0)
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
+    }, taSel)
+    await waitFrames(page, 3)
+    expectWithheld(await readBarState(page, taSel), 'lost parity hides bar and restores native caret')
+    expect((await timerStats()).active, 'lost parity leaves 0 active timers').toBe(0)
+
+    // Recovery via edit -> solo
+    await page.evaluate(sel => {
+      const ta = document.querySelector<HTMLTextAreaElement>(sel)!
+      ta.value = 'line1\nline2\nline3\nline4\nline5\nline6'
+      ta.setSelectionRange(5, 5)
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
+    }, taSel)
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, taSel), 'recovery via edit paints solo')
+
+    // 10b. Invalid geometry (internal scroll) from solo -> withheld, then recovery -> pair
+    await page.evaluate(sel => {
+      const ta = document.querySelector<HTMLTextAreaElement>(sel)!
+      ta.style.maxHeight = '40px'
+      ta.scrollTop = 24
+      window.dispatchEvent(new Event('resize'))
+    }, taSel)
+    await waitFrames(page, 3)
+    expectWithheld(await readBarState(page, taSel), 'internal scroll from solo clears suppression')
+    await page.evaluate(sel => {
+      const ta = document.querySelector<HTMLTextAreaElement>(sel)!
+      ta.style.maxHeight = ''
+      ta.scrollTop = 0
+    }, taSel)
+    await setCaret(page, taSel, 6)
+    expectPair(await readBarState(page, taSel), 'recovery after internal scroll shows pair')
+
+    // 10c. Thrown measurement from solo -> withheld, then recovery -> pair
+    await page.keyboard.type('t')
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, taSel), 'solo before thrown measurement')
+    await page.evaluate(() => {
+      const w = window as unknown as { __caretThrowOrig?: typeof Range.prototype.getClientRects; __caretThrowTripped?: boolean }
+      const orig = Range.prototype.getClientRects
+      w.__caretThrowOrig = orig
+      w.__caretThrowTripped = false
+      Range.prototype.getClientRects = function () {
+        if (!w.__caretThrowTripped) {
+          w.__caretThrowTripped = true
+          Range.prototype.getClientRects = orig
+          throw new Error('injected measurement failure')
+        }
+        return orig.call(this)
+      }
+      window.dispatchEvent(new Event('resize'))
+    })
+    await waitFrames(page, 3)
+    const throwTripped = await page.evaluate(() => {
+      const w = window as unknown as { __caretThrowOrig?: typeof Range.prototype.getClientRects; __caretThrowTripped?: boolean }
+      if (w.__caretThrowOrig) Range.prototype.getClientRects = w.__caretThrowOrig
+      const hit = Boolean(w.__caretThrowTripped)
+      delete w.__caretThrowOrig
+      delete w.__caretThrowTripped
+      return hit
+    })
+    expect(throwTripped, 'injected measurement throw actually fired').toBe(true)
+    expectWithheld(await readBarState(page, taSel), 'thrown measurement clears suppression without pageerror')
+    await setCaret(page, taSel, 2)
+    expectPair(await readBarState(page, taSel), 'recovery after thrown measurement shows pair')
+
+    // 11. Inversion (/_invert) while hidden (solo) and restored (pair), plus auto -> on under /_invert
+    await page.keyboard.type('v')
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, taSel), 'solo before /_invert', RED)
+    await page.evaluate(() => window._create('/_invert', { command: true }))
+    await waitFrames(page, 2)
+    expectSolo(await readBarState(page, taSel), 'solo under /_invert keeps native transparent and bar cyan', CYAN)
+    await page.keyboard.press('ArrowLeft')
+    await waitFrames(page, 3)
+    expectPair(await readBarState(page, taSel), 'move under /_invert restores native cyan', CYAN, CYAN)
+    await page.keyboard.type('w')
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, taSel), 'solo under /_invert before auto -> on', CYAN)
+    const invAutoToOn = await page.evaluate(sel => {
+      const ta = document.querySelector<HTMLTextAreaElement>(sel)!
+      const bar = ta.closest('.editor')!.querySelector<HTMLElement>('.own-caret')!
+      window._create('/_caret on', { command: true })
+      return {
+        paint: bar.getAttribute('data-paint'),
+        display: getComputedStyle(bar).display,
+        caretColor: getComputedStyle(ta).caretColor,
+      }
+    }, taSel)
+    expect(invAutoToOn, 'auto -> on under /_invert releases synchronously to cyan').toEqual({
+      paint: 'pair',
+      display: 'block',
+      caretColor: CYAN,
+    })
+    await waitFrames(page, 2)
+    expectPair(await readBarState(page, taSel), 'auto -> on under /_invert stays cyan pair', CYAN, CYAN)
+    await page.evaluate(() => window._create('/_invert', { command: true }))
+    await waitFrames(page, 2)
+
+    // 12. auto -> on with the same field focused in normal theme releases synchronously and cancels timer
+    await page.evaluate(() => window._create('/_caret auto', { command: true }))
+    await waitFrames(page, 2)
+    await page.keyboard.type('k')
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, taSel), 'solo before normal auto -> on')
+    const normAutoToOn = await page.evaluate(sel => {
+      const ta = document.querySelector<HTMLTextAreaElement>(sel)!
+      const bar = ta.closest('.editor')!.querySelector<HTMLElement>('.own-caret')!
+      window._create('/_caret on', { command: true })
+      return {
+        paint: bar.getAttribute('data-paint'),
+        display: getComputedStyle(bar).display,
+        caretColor: getComputedStyle(ta).caretColor,
+      }
+    }, taSel)
+    expect(normAutoToOn, 'auto -> on releases suppression synchronously with same field focused').toEqual({
+      paint: 'pair',
+      display: 'block',
+      caretColor: RED,
+    })
+    await waitFrames(page, 2)
+    expectPair(await readBarState(page, taSel), 'auto -> on stays pair after paint')
+    expect((await timerStats()).active, 'auto -> on has 0 idle timers').toBe(0)
+
+    // 13. Remount (1-col -> 2-col) with a pending timeout cancels old timer and resumes cleanly in pair
+    await page.evaluate(() => window._create('/_caret auto', { command: true }))
+    await waitFrames(page, 3)
+    expectPair(await readBarState(page, taSel), 'pair with pending timeout before remount')
+    expect((await timerStats()).active, 'pending timeout active before remount').toBe(1)
+    const clearsBeforeRemount = (await timerStats()).clears
+    await page.evaluate(sel => {
+      ;(window as unknown as { __caretPreRemountTa?: Element | null }).__caretPreRemountTa = document.querySelector(sel)
+    }, taSel)
+    await page.setViewportSize({ width: 1500, height: 800 })
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const it = window.__items.find(i => i.labelText === '#caret_auto') as unknown as
+              | { column?: number }
+              | undefined
+            return [document.querySelectorAll('.column:not(.hidden)').length >= 2, it?.column ?? -1]
+          }),
+        { timeout: 15_000 },
+      )
+      .toEqual([true, 1])
+    await waitFrames(page, 5)
+    const remountInfo = await page.evaluate(sel => {
+      const pre = (window as unknown as { __caretPreRemountTa?: Element | null }).__caretPreRemountTa ?? null
+      const cur = document.querySelector(sel)
+      delete (window as unknown as { __caretPreRemountTa?: Element | null }).__caretPreRemountTa
+      return {
+        hadPre: Boolean(pre),
+        hasCur: Boolean(cur),
+        changed: Boolean(pre && cur && pre !== cur),
+        preDisconnected: Boolean(pre && !pre.isConnected),
+      }
+    }, taSel)
+    expect(remountInfo, 'column switch remounted editor with pending timeout').toEqual({
+      hadPre: true,
+      hasCur: true,
+      changed: true,
+      preDisconnected: true,
+    })
+    expect((await timerStats()).clears, 'teardown cancelled old bar pending timeout').toBeGreaterThan(clearsBeforeRemount)
+    const afterRemount = await readBarState(page, taSel)
+    expectPair(afterRemount, 'remounted editor resumes in pair')
+    expect(afterRemount.count, '1 bar after remount').toBe(1)
+
+    await page.setViewportSize({ width: 1000, height: 800 })
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const it = window.__items.find(i => i.labelText === '#caret_auto') as unknown as
+              | { column?: number }
+              | undefined
+            return [document.querySelectorAll('.column:not(.hidden)').length, it?.column ?? -1]
+          }),
+        { timeout: 15_000 },
+      )
+      .toEqual([1, 0])
+    await waitFrames(page, 4)
+
+    // 14. Disable (/_caret off) from solo removes bar, restores native caret, cancels timers
+    await page.keyboard.type('d')
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, taSel), 'solo before disable')
+    await page.evaluate(() => window._create('/_caret off', { command: true }))
+    await waitFrames(page, 2)
+    const afterDisable = await readBarState(page, taSel)
+    expect(afterDisable.count, 'disable removes bar').toBe(0)
+    expect(afterDisable.caretColor, 'disable restores native caret').toBe(RED)
+    expect((await timerStats()).active, 'disable leaves 0 idle timers').toBe(0)
+
+    // Exercise Editor.setSelection via MindBox tag click while MindBox stays focused in solo
+    await runMindboxCommand(page, '/_caret auto')
+    await ensureMindboxFocused(page)
+    await page.keyboard.type('hi')
+    await waitFrames(page, 3)
+    expectSolo(await readBarState(page, '#textarea-mindbox'), 'MindBox typing hides native caret')
+    await page.locator('.column:not(.hidden) mark').filter({ hasText: 'caret_auto_pin' }).first().click()
+    await waitFrames(page, 4)
+    expect(await page.evaluate(() => document.activeElement?.id), 'MindBox stays focused on tag click').toBe('textarea-mindbox')
+    expect(await mindbox(page).inputValue(), 'tag click populated MindBox').toBe('#caret_auto_pin ')
+    expectPair(await readBarState(page, '#textarea-mindbox'), 'MindBox setSelection from tag click shows pair')
+    await runMindboxCommand(page, '/_caret off')
+
+    await page.evaluate(() => (window as unknown as { __restoreCaretTimerSpy?: () => void }).__restoreCaretTimerSpy?.())
     expect(pageErrors, 'no page errors').toEqual([])
   } finally {
     await ctx.close()
