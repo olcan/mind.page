@@ -127,6 +127,7 @@
   } from '../share_tags'
   import { createLastChangeController, findPreviousCopy, type LastChangeView } from '../last_change'
   import { NATIVE_PUSH_EVENT, PUSH_MESSAGES, createNativePushController, formatPushStatus, isTrustedPushOnSubmission, parsePushCommand, readNativePushHandler } from '../native_push'
+  import { createShellSwipeController, type NavigationLike } from '../shell_swipe'
   import Editor from '../components/Editor.svelte'
   import Item from '../components/Item.svelte'
   export let items = []
@@ -7644,6 +7645,34 @@
   })
   const onNativePushChange = () => pushController.onPushChangeEvent()
   if (isClient) window.addEventListener(NATIVE_PUSH_EVENT, onNativePushChange)
+  onMount(() => {
+    if (!nativeShellAtLoad || !document.documentElement.hasAttribute('data-mindpage-edges')) return
+    const ctrl = createShellSwipeController({
+      win: window, doc: document, getContentRoot: () => itemsdiv ?? null,
+      canSwipe: () => {
+        const held = removeZWSP(currentState().editorText ?? ''), box = textArea(-1)
+        return nativeShellAtLoad && document.documentElement.hasAttribute('data-mindpage-edges') &&
+          window.self === window.top && !fixed && !isSharedOrigin(hostname) && isAllowedNativeSignInUrl(location.href) &&
+          document.defaultView === window && document.visibilityState === 'visible' &&
+          !!user && initialized && processed && headerScrolled && !renderingVisibleItems && !loadingVisible &&
+          !modal?.visible() && !document.getElementById(SCROLLER_CHOOSER_ID) &&
+          !signingIn && !signInRecovery && nativeSignIn === null && nativeSignInPhase === null &&
+          !signingOut && !signedOut && !reloading && !reloading_after_restore && !nativeNeedsReload &&
+          !isNativeGuarded() && !pageRecovering() && !recoveryPrompt && !clearingFirestoreCache &&
+          !firestore_shutdown_prompted && !ingressStopped && !(window as unknown as RelayWindowLike)._notification_account_left &&
+          !historyUnsettled() && !scrollBackPending && !popStateScrollPending && !historyUpdatePending && !stopPending &&
+          !editorChangePending && !launchQueryKept && !items.some(item => item.editing || item.composing) &&
+          removeZWSP(editorText) === held && (!box || removeZWSP(box.value) === held)
+      },
+      getEntryToken: () => {
+        const cur = (window as unknown as { navigation?: NavigationLike }).navigation?.currentEntry
+        return `${historyOwner ?? ''}\x00${typeof cur?.key === 'string' ? cur.key : ''}\x00${typeof cur?.index === 'number' ? cur.index : -1}\x00${sessionRun}\x00${sessionStateHistoryIndex}\x00${positionUnknown ? 1 : 0}\x00${location.href}`
+      },
+    })
+    const laneHook = isEmulatorLocation(location.hostname, location.port)
+    if (laneHook) window['__shellSwipeTraverse'] = ctrl.traverse
+    return () => { ctrl.destroy(); if (laneHook) delete window['__shellSwipeTraverse'] }
+  })
   // maps a session outcome for every consumer that can own or join a REQUIRED prompt (review 88
   // §2.5): 'cancelled' signs out once and rejects with the legacy message (callers often swallow
   // the rejection, which used to leave the page signed in and re-prompting per save); a
@@ -11889,7 +11918,7 @@
   import { stepKeptTimes } from '../kept_times'
   import { isEmulatorLocation } from '../e2e_lanes.js'
   import { matchAuthRefusalTarget, maybePassThroughAuthRefusal, parseFetchTarget, resolveFetchMethod, shouldPassThroughFetchError } from '../fetch_policy'
-  import { buildSignInTrialUrl, createNativeAuthId, isPromiseLike, nativeSignInFailureMessage, parseNativeSignInReply, readNativeAuthHandler, resolveSignInConfig, resolveStartupAuthState, safeAuthErrorCode, type NativeAuthErrorWord, type NativeAuthHandler, type SignInConfig, type SignInParamValue } from '../signin_trial'
+  import { buildSignInTrialUrl, createNativeAuthId, isAllowedNativeSignInUrl, isPromiseLike, nativeSignInFailureMessage, parseNativeSignInReply, readNativeAuthHandler, resolveSignInConfig, resolveStartupAuthState, safeAuthErrorCode, type NativeAuthErrorWord, type NativeAuthHandler, type SignInConfig, type SignInParamValue } from '../signin_trial'
   import { createDeleteHoldController, holdOwnerDelete } from '../delete_hold'
   import { freeChildSuffix, freeName, labeledText, nameLabel, nameRefusal } from '../item_name'
   import {
@@ -11982,7 +12011,7 @@
     type WakeHistoryEntry, type WakeUnsent,
   } from '../page_lifecycle'
   import {
-    BODY_SCROLLER_STATE, PUBLISHER_UID, SIGNIN_PENDING_KEY, clampTopBand, createBodyRestarter, getScrollerBodyReason,
+    BODY_SCROLLER_STATE, PUBLISHER_UID, SCROLLER_CHOOSER_ID, SIGNIN_PENDING_KEY, clampTopBand, createBodyRestarter, getScrollerBodyReason,
     getScrollerTrialState, hasScrollerBodyOverride, hasScrollerPref, hasScrollerUrlVeto, isScrollerRemembered,
     measureTopBandDiff, normalizeScopePath, removeScrollerInviteIfMatch, removeScrollerPref,
     scrollerBodyDiagnosticLine, shouldRestartBodyForConfirmedUser, staleScrollerItems, writeScrollerInvite,
