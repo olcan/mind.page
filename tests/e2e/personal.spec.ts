@@ -1,6 +1,6 @@
 import { EventEmitter } from 'events'
 import http from 'http'
-import { expect, test, type Page, type Request, type Route } from '@playwright/test'
+import { expect, test, type ConsoleMessage, type Page, type Request, type Route } from '@playwright/test'
 import { FieldValue } from 'firebase-admin/firestore'
 import { isolateEmulatorWebChannelPosts, type WebChannelTransport } from './emulator_webchannel.js'
 import { OWED_STORE_CLEANUPS_KEY, parseOwedStoreCleanups } from '../../src/hidden_gc.js'
@@ -2039,13 +2039,25 @@ test('/_gc deletes exactly the previewed orphans, and an owner restored mid-conf
     // revocation fires during startup -- it must log at DEBUG, never as a warning: nothing
     // usable is stripped at startup (edge-triggered levels, owner-directed 2026-08-29)
     const cachedRevocations: string[] = []
-    page.on('console', m => {
-      if (m.text().includes('authority revoked: cached revision')) cachedRevocations.push(m.type())
+    const reloadMarker = '__gc_reload_new_document__'
+    let inNewDocument = false
+    // init-script sentinel marks the new document (unlike framenavigated, which replaceState fires)
+    await page.addInitScript(marker => {
+      if (window === window.top) console.debug(marker)
+    }, reloadMarker)
+    const onConsole = (m: ConsoleMessage) => {
+      if (m.type() == 'debug' && m.text() == reloadMarker) inNewDocument = true
+      else if (inNewDocument && m.text().includes('authority revoked: cached revision')) cachedRevocations.push(m.type())
+    }
+    page.on('console', onConsole)
+    await page.evaluate(() => {
+      window.addEventListener('beforeunload', () => console.warn('hidden-index authority revoked: cached revision'))
     })
     await page.reload()
     await waitForApp(page)
     await isolateEmulatorWebChannelPosts(page)
     await expect.poll(authority, { timeout: 30_000 }).toBe(true)
+    page.off('console', onConsole)
     expect(cachedRevocations.length, 'cached first snapshot revoked at startup').toBeGreaterThan(0)
     expect(cachedRevocations.every(type => type == 'debug'), 'startup revocations are exactly debug').toBe(true)
     // /_gc: the preview must include BOTH of this row's orphans. the suite is STATEFUL --
