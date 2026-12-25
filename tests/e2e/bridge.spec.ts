@@ -18,7 +18,7 @@ import {
   loadAdmin,
   readItemState,
   secretFor,
-  signIn,
+  signInRecovering,
   waitForApp,
   waitWritesSettled,
   type TestUser,
@@ -7087,7 +7087,7 @@ test('numbered children fold into hundreds and tens ranges while keeping taps, s
       localStorage.setItem('mindpage_secret', secret)
       localStorage.setItem('mindpage_kdf', 'off')
     }, SECRET)
-    await signIn(p, USER)
+    await signInRecovering(p, USER)
     await waitForApp(p)
     p.on('console', msg => {
       if (msg.type() === 'error') consoleErrors.push(msg.text())
