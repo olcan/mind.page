@@ -41,7 +41,7 @@ export type ShellSwipeDeps = { readonly win: Window; readonly doc: Document; rea
 export type ShellSwipeController = { readonly traverse: (direction: number) => boolean; readonly destroy: () => void }
 
 export const SWIPE = Object.freeze({
-  minDist: 60, maxMs: 500, minRatio: 3, maxVert: 40, earlyVert: 12, signLock: 8, maxRev: 10,
+  minDist: 60, maxMs: 500, minRatio: 3, maxVert: 56, earlyVert: 12, signLock: 8, maxRev: 10,
   minSep: 10, maxSepDelta: 20, maxSepRatio: 0.25, maxRot: Math.PI / 12,
   prePairMove: 12, pairGapMs: 150, staggerMs: 150, liftDrift: 25, liftVert: 15, recentScrollMs: 150,
 })
@@ -189,18 +189,47 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
   const { win, doc } = deps, obs = deps.observer ?? null
   const now = deps.now ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()))
   const safe = (fn: () => void) => { try { fn() } catch {} }
-  let state: SwipeState = IDLE_SWIPE_STATE, startToken: string | null = null, startScroll: number[] | null = null
+  type PairTargets = { readonly idA: number; readonly targetA: EventTarget | null; readonly idB: number; readonly targetB: EventTarget | null }
+  type PendingHalf =
+    | { readonly kind: 'start'; readonly time: number; readonly arr: number; readonly te: TouchEvent; readonly s0: TouchSample; readonly s1: TouchSample; readonly t0: EventTarget; readonly t1: EventTarget; readonly needS: TouchSample; readonly needT: EventTarget; readonly changed: readonly TouchSample[]; readonly eligWhy: SwipeReason | null; readonly eligible: boolean }
+    | { readonly kind: 'end'; readonly time: number; readonly arr: number; readonly te: TouchEvent; readonly end: TouchSample; readonly remId: number; readonly remTarget: EventTarget }
+  let state: SwipeState = IDLE_SWIPE_STATE, startToken: string | null = null, startScroll: number[] | null = null, oneHadSel = false
+  let pairTargets: PairTargets | null = null, pending: PendingHalf | null = null
   let busyId = 0, nextBusyId = 0, composing = false, lastScrollTime = -Infinity
-  const dropStart = () => { startToken = null; startScroll = null }
-  const clearAttempt = (why?: 'reset_pop' | 'reset_comp' | 'reset_blur') => { const prev = state; state = IDLE_SWIPE_STATE; dropStart(); if (obs && why) safe(() => obs.onReset?.(why, prev)) }
-  const closeAttempt = (why: 'hide' | 'end', openWhy: 'reset_hide' | 'reset_vis' | 'reset_end') => { const prev = state; composing = false; state = IDLE_SWIPE_STATE; dropStart(); if (obs) safe(() => obs.onClose?.(why, openWhy, prev.phase)) }
+  const dropStart = () => { startToken = null; startScroll = null; pairTargets = null }
+  const flushPending = (forInterrupt: boolean) => {
+    const p = pending
+    if (!p) return
+    pending = null
+    if (p.kind === 'start') {
+      state = REJECTED; dropStart()
+      if (obs) safe(() => obs.onTouch?.('touchstart', p.te, IDLE_SWIPE_STATE, state, p.time, p.arr, [p.s0, p.s1], p.changed, p.eligWhy ?? (forInterrupt ? null : 'bad_list'), null))
+      return
+    }
+    const prev = state
+    if (forInterrupt) { if (obs) safe(() => obs.onTouch?.('touchend', p.te, prev, prev, p.time, p.arr, [], [p.end], null, null)); return }
+    const step = stepSwipeSequence(prev, { type: 'touchend', time: p.time, touches: [], changed: [p.end] })
+    state = step.state; dropStart()
+    if (obs) safe(() => obs.onTouch?.('touchend', p.te, prev, state, p.time, p.arr, [], [p.end], step.reason, null))
+  }
+  const clearAttempt = (why?: 'reset_pop' | 'reset_comp' | 'reset_blur') => {
+    const prev = pending?.kind === 'start' ? IDLE_SWIPE_STATE : state
+    flushPending(true); state = IDLE_SWIPE_STATE; oneHadSel = false; dropStart()
+    if (obs && why) safe(() => obs.onReset?.(why, prev))
+  }
+  const closeAttempt = (why: 'hide' | 'end', openWhy: 'reset_hide' | 'reset_vis' | 'reset_end') => {
+    const openPh = pending?.kind === 'start' ? 'idle' : state.phase
+    flushPending(true); composing = false; state = IDLE_SWIPE_STATE; oneHadSel = false; dropStart()
+    if (obs) safe(() => obs.onClose?.(why, openWhy, openPh))
+  }
   const eventTime = (e?: Event): number => (e && typeof e.timeStamp === 'number' ? e.timeStamp : now())
-  const envRefusal = (at = now()): SwipeReason | null => {
-    const scale = win.visualViewport?.scale, sel = win.getSelection?.()
+  const hasSelection = (): boolean => { const sel = win.getSelection?.(); return !!sel && !sel.isCollapsed }
+  const envRefusal = (at = now(), latchedSel = false): SwipeReason | null => {
+    const scale = win.visualViewport?.scale
     if (busyId !== 0) return 'busy'
     if (composing) return 'comp'
     if (typeof scale === 'number' && Math.abs(scale - 1) > 0.01) return 'zoom'
-    if (sel && !sel.isCollapsed) return 'sel'
+    if (latchedSel || hasSelection()) return 'sel'
     if (!Number.isFinite(at)) return 'bad_time'
     if (at - lastScrollTime < SWIPE.recentScrollMs) return 'recent_scroll'
     if (deps.getRouteRefusal) return deps.getRouteRefusal()
@@ -247,15 +276,70 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
       return true
     } catch { release(); if (fromPair && obs) safe(() => obs.onDispatch?.('trav', 'trav_throw')); return false }
   }
+  const dispatchAction = (action: SwipeDirection, time: number) => {
+    const token = startToken, snap = startScroll
+    dropStart()
+    const curSnap = token !== null && snap !== null && token === deps.getEntryToken() ? readScroll() : null
+    const sd = curSnap && snap ? snapDiff(snap, curSnap) : null
+    if (curSnap && !sd) runTraverse(action, time, token, true)
+    else if (obs) safe(() => obs.onDispatch?.('disp', sd ?? 'token'))
+  }
   const onTouch = (type: 'touchstart' | 'touchmove' | 'touchend') => (e: Event) => {
     const te = e as TouchEvent
     if (!te.isTrusted) return
+    const arr = obs ? now() : 0
+    if (pending) {
+      const p = pending, time = eventTime(te), touches = sample(te.touches), changed = type === 'touchmove' ? [] : sample(te.changedTouches)
+      if (p.kind === 'start' && type === 'touchstart' && touches.length === 2 && changed.length === 1 && Number.isFinite(time) && time === p.time) {
+        const i0 = touches.findIndex(t => t.id === p.s0.id), i1 = touches.findIndex(t => t.id === p.s1.id)
+        if (i0 >= 0 && i1 >= 0 && i0 !== i1 && sameSample(touches[i0], p.s0) && sameSample(touches[i1], p.s1) && te.touches[i0]?.target === p.t0 && te.touches[i1]?.target === p.t1 && sameSample(changed[0], p.needS) && te.changedTouches[0]?.target === p.needT) {
+          pending = null
+          const step = stepSwipeSequence(IDLE_SWIPE_STATE, { type: 'touchstart', time: p.time, touches: [p.s0, p.s1], changed: [p.s0, p.s1], eligible: p.eligible })
+          state = step.state
+          if (state.phase === 'tracking') pairTargets = { idA: p.s0.id, targetA: p.t0, idB: p.s1.id, targetB: p.t1 }
+          else dropStart()
+          const why = step.reason === 'ineligible' ? (p.eligWhy ?? 'route') : step.reason
+          if (obs) {
+            safe(() => obs.onTouch?.('touchstart', p.te, IDLE_SWIPE_STATE, state, p.time, p.arr, [p.s0, p.s1], p.changed, why, null))
+            safe(() => obs.onTouch?.('touchstart', te, state, state, time, arr, touches, changed, null, null))
+          }
+          return
+        }
+      } else if (p.kind === 'end' && type === 'touchend' && touches.length === 0 && changed.length === 1 && Number.isFinite(time) && time === p.time && finite(changed[0]) && changed[0].id === p.remId && te.changedTouches[0]?.target === p.remTarget) {
+        pending = null
+        const prev = state, step = stepSwipeSequence(prev, { type: 'touchend', time, touches: [], changed: [p.end, changed[0]] })
+        state = step.state
+        if (obs) {
+          safe(() => obs.onTouch?.('touchend', p.te, prev, prev, p.time, p.arr, [], [p.end], null, null))
+          safe(() => obs.onTouch?.('touchend', te, prev, state, time, arr, [], changed, step.reason, step.action))
+        }
+        if (step.action !== null) dispatchAction(step.action, time)
+        else dropStart()
+        return
+      }
+      flushPending(false)
+    }
     if (type === 'touchmove' && (state.phase === 'idle' || state.phase === 'rejected')) { if (obs) safe(() => obs.onSkipMove?.(te)); return }
     if (type === 'touchend' && state.phase === 'idle' && (te.touches?.length ?? 0) === 0) { if (obs) safe(() => obs.onIdleEnd?.()); return }
-    const prev = state, arr = obs ? now() : 0, time = eventTime(te), touches = sample(te.touches), changed = type === 'touchmove' ? [] : sample(te.changedTouches)
+    const prev = state, time = eventTime(te), touches = sample(te.touches), changed = type === 'touchmove' ? [] : sample(te.changedTouches)
+    if (type === 'touchstart' && state.phase === 'idle' && touches.length === 2 && changed.length === 1 && Number.isFinite(time)) {
+      const s0 = touches[0], s1 = touches[1], t0 = te.touches[0]?.target ?? null, t1 = te.touches[1]?.target ?? null, ch = changed[0], chT = te.changedTouches[0]?.target ?? null
+      const match0 = sameSample(ch, s0) && chT === t0, match1 = sameSample(ch, s1) && chT === t1
+      if (finite(s0) && finite(s1) && s0.id !== s1.id && t0 !== null && t1 !== null && t0 !== t1 && (match0 || match1)) {
+        const eligWhy = envRefusal(time) ?? targetRefusal(t0) ?? targetRefusal(t1), eligible = eligWhy === null
+        if (eligible) { startToken = deps.getEntryToken(); startScroll = readScroll() }
+        pending = { kind: 'start', time, arr, te, s0, s1, t0, t1, needS: match0 ? s1 : s0, needT: match0 ? t1 : t0, changed, eligWhy, eligible }
+        return
+      }
+    }
+    if (type === 'touchend' && state.phase === 'tracking' && touches.length === 0 && changed.length === 1 && pairTargets && pairTargets.targetA !== null && pairTargets.targetB !== null && pairTargets.targetA !== pairTargets.targetB && Number.isFinite(time) && time >= state.startTime && finite(changed[0])) {
+      const ch = changed[0], chT = te.changedTouches[0]?.target ?? null
+      if (ch.id === pairTargets.idA && chT === pairTargets.targetA) { pending = { kind: 'end', time, arr, te, end: ch, remId: pairTargets.idB, remTarget: pairTargets.targetB }; return }
+      if (ch.id === pairTargets.idB && chT === pairTargets.targetB) { pending = { kind: 'end', time, arr, te, end: ch, remId: pairTargets.idA, remTarget: pairTargets.targetA }; return }
+    }
     let eligWhy: SwipeReason | null = null, eligible = false
     if (type === 'touchstart' && touches.length === 2 && ((state.phase === 'idle' && changed.length === 2) || (state.phase === 'one' && changed.length === 1))) {
-      eligWhy = envRefusal(time) ?? targetRefusal(te.touches[0].target) ?? targetRefusal(te.touches[1].target)
+      eligWhy = envRefusal(time, state.phase === 'one' && oneHadSel) ?? targetRefusal(te.touches[0].target) ?? targetRefusal(te.touches[1].target)
       eligible = eligWhy === null
       if (eligible) { startToken = deps.getEntryToken(); startScroll = readScroll() }
     }
@@ -264,27 +348,38 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
       type === 'touchstart' ? { type, time, touches, changed, eligible } : type === 'touchend' ? { type, time, touches, changed } : { type, time, touches },
     )
     state = step.state
+    if (prev.phase === 'idle' && state.phase === 'one') oneHadSel = hasSelection()
+    else if (state.phase !== 'one') oneHadSel = false
+    if ((prev.phase === 'idle' || prev.phase === 'one') && state.phase === 'tracking') {
+      pairTargets = { idA: touches[0].id, targetA: te.touches[0]?.target ?? null, idB: touches[1].id, targetB: te.touches[1]?.target ?? null }
+    }
     const why = step.reason === 'ineligible' ? (eligWhy ?? 'route') : step.reason
     if (obs) safe(() => obs.onTouch?.(type, te, prev, state, time, arr, touches, changed, why, step.action))
-    if (step.action !== null) {
-      const token = startToken, snap = startScroll
-      dropStart()
-      const curSnap = token !== null && snap !== null && token === deps.getEntryToken() ? readScroll() : null
-      const sd = curSnap && snap ? snapDiff(snap, curSnap) : null
-      if (curSnap && !sd) runTraverse(step.action, time, token, true)
-      else if (obs) safe(() => obs.onDispatch?.('disp', sd ?? 'token'))
-    } else if (state.phase !== 'tracking' && state.phase !== 'lifting') dropStart()
+    if (step.action !== null) dispatchAction(step.action, time)
+    else if (state.phase !== 'tracking' && state.phase !== 'lifting') dropStart()
   }
   const onScrollOrScale = (kind: 'scroll' | 'vp_scroll' | 'vp_resize') => (e: Event) => {
-    const t = eventTime(e), prev = state
+    const t = eventTime(e)
     lastScrollTime = Number.isFinite(t) ? t : now()
-    if (state.phase !== 'idle') { state = stepSwipeSequence(state, { type: 'scroll' }).state; dropStart() }
-    if (obs && prev.phase !== 'idle') safe(() => obs.onScroll?.(kind, prev))
+    if (pending?.kind === 'end') {
+      const p = pending, prev = state
+      pending = null; state = IDLE_SWIPE_STATE; oneHadSel = false; dropStart()
+      if (obs) {
+        safe(() => obs.onScroll?.(kind, prev))
+        safe(() => obs.onTouch?.('touchend', p.te, prev, IDLE_SWIPE_STATE, p.time, p.arr, [], [p.end], kind, null))
+      }
+      return
+    }
+    const wasPendingStart = pending?.kind === 'start'
+    flushPending(true)
+    const prev = wasPendingStart ? IDLE_SWIPE_STATE : state
+    if (state.phase !== 'idle') { state = stepSwipeSequence(state, { type: 'scroll' }).state; oneHadSel = false; dropStart() }
+    if (obs && (prev.phase !== 'idle' || wasPendingStart)) safe(() => obs.onScroll?.(kind, prev))
   }
   const pc: AddEventListenerOptions = { capture: true, passive: true }, pa: AddEventListenerOptions = { passive: true }
   const binds: [EventTarget, string, EventListener, AddEventListenerOptions?][] = [
     [win, 'touchstart', onTouch('touchstart'), pc], [win, 'touchmove', onTouch('touchmove'), pc], [win, 'touchend', onTouch('touchend'), pc],
-    [win, 'touchcancel', e => { const te = e as TouchEvent; if (te.isTrusted) { const prev = state; state = stepSwipeSequence(state, { type: 'cancel', touches: sample(te.touches) }).state; dropStart(); if (obs) safe(() => obs.onCancel?.(te, prev, state)) } }, pc],
+    [win, 'touchcancel', e => { const te = e as TouchEvent; if (te.isTrusted) { const wasPendingStart = pending?.kind === 'start'; flushPending(true); const prev = wasPendingStart ? IDLE_SWIPE_STATE : state; state = stepSwipeSequence(state, { type: 'cancel', touches: sample(te.touches) }).state; oneHadSel = false; dropStart(); if (obs) safe(() => obs.onCancel?.(te, prev, state)) } }, pc],
     [win, 'scroll', onScrollOrScale('scroll'), pc], [win, 'popstate', () => clearAttempt('reset_pop'), pc],
     [win, 'compositionstart', () => { composing = true; clearAttempt('reset_comp') }, pc], [win, 'compositionend', () => { composing = false }, pc],
     [win, 'blur', () => { composing = false; clearAttempt('reset_blur') }], [win, 'pagehide', () => { busyId = 0; closeAttempt('hide', 'reset_hide') }],

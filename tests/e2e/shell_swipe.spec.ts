@@ -3,7 +3,7 @@ import { asUser, focusMindbox, mindbox } from './editor_helpers.js'
 import { SCROLLER_CHOOSER_ID } from '../../src/scroller_trial.js'
 import { SWIPE } from '../../src/shell_swipe.js'
 import { SWIPE_DIAG_EXPIRY_MS } from '../../src/shell_swipe_diag.js'
-import { ADMIN, firestore, interceptMindItems, loadAnonymous, secretFor, signInRecovering, waitForApp } from './helpers.js'
+import { ADMIN, firestore, install, interceptMindItems, loadAnonymous, secretFor, signInRecovering, waitForApp } from './helpers.js'
 
 test.describe.configure({ mode: 'serial' })
 
@@ -593,7 +593,7 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
       // requires scroll delivery, restored offset, expired cooldown, completed 250 ms write, and gesture <= 500 ms)
       await runScrollAndReturnCheck(page, cdp, spot, bBodyPos, 'body', bKey, 'scrolling wins: scroll-then-return rejects swipe')
 
-      // 3:1 direction rule (2.5:1 diagonal: 75 px horizontal, 30 px vertical <= maxVert 40 so only 3:1 rejects)
+      // 3:1 direction rule (2.5:1 diagonal: 75 px horizontal, 30 px vertical <= maxVert 56 so only 3:1 rejects)
       const ratioScrolls = await waitScrollQuiet(page)
       await cdpTwoFingerSwipe(cdp, spot, [
         { dx: 30, dy: 12 },
@@ -1124,4 +1124,529 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
     await ctx.close()
     await cleanupAccount(adminSnapshot)
   }
+})
+
+// Shared Body & Page layout runner for two-finger swipes over the live #todoer list (Part 2, 3, 4, 5).
+async function runTodoerTwoFingerRow(
+  browser: import('@playwright/test').Browser,
+  browserName: string,
+  mode: 'body' | 'page',
+) {
+  const adminSnapshot = await snapshotAccount(ADMIN.uid)
+  let settling = false
+  const pageErrors: string[] = []
+  const isAbort = makeWebKitAbortFilter(browserName, () => settling)
+
+  const ctx = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+    userAgent: IPHONE_UA,
+  })
+  if (browserName === 'chromium') await ctx.grantPermissions(['local-network-access'])
+  await ctx.addInitScript(installScrollObserver)
+  await ctx.addInitScript(() => {
+    Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' })
+    Object.defineProperty(window, 'webkit', {
+      value: { messageHandlers: { mindPageAuthV1: { postMessage: () => Promise.resolve({ error: 'cancelled' }) } } },
+      configurable: true,
+    })
+  })
+  await ctx.route('**/*', async route => {
+    const req = route.request()
+    const u = new URL(req.url())
+    if (req.resourceType() === 'document' && u.pathname === '/' && u.search === '') {
+      const res = await route.fetch()
+      await route.fulfill({ response: res, body: (await res.text()).replace(/<html(?=[\s>])/, '<html data-mindpage-edges') })
+      return
+    }
+    await route.fallback()
+  })
+
+  const page = await ctx.newPage()
+  page.on('dialog', d => void (d.type() === 'beforeunload' ? d.accept() : d.dismiss()))
+  page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+  const cdp = browserName === 'chromium' ? await ctx.newCDPSession(page) : null
+
+  try {
+    expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
+    await page.goto('/')
+    await page.evaluate(secret => {
+      localStorage.setItem('mindpage_github_token', 'e2e-local')
+      localStorage.setItem('mindpage_secret', secret)
+      localStorage.setItem('mindpage_kdf', 'off')
+    }, ADMIN_SECRET)
+    settling = true
+    await signInRecovering(page, ADMIN, '/')
+    await waitForApp(page)
+    settling = false
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+
+    // Install #todoer from local MIND_ITEMS_DIR checkout, save, and reload into the target layout
+    expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+    await waitAllSaved(page)
+    settling = true
+    if (mode === 'page') {
+      const chooser = await launchScroller(page)
+      await chooser.locator('[data-scroller-choice="page"]').tap()
+      await waitForApp(page)
+      await expect(chooser).toHaveCount(0)
+    } else {
+      await page.reload()
+      await waitForApp(page)
+    }
+    settling = false
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    await expect.poll(() => page.evaluate(() => (window as unknown as { __hiddenAuthoritative?: boolean }).__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+
+    // Assert exact layout mode (Body vs Page) and marked shell
+    const layoutCheck = await page.evaluate(() => ({
+      mode: window._scroller_mode,
+      marked: document.documentElement.hasAttribute('data-mindpage-edges'),
+    }))
+    expect(layoutCheck, `active layout must be ${mode}`).toEqual({ mode, marked: true })
+
+    // Create pinned todoer widget, three todos with plain text right of their tags, a destination item, and tall prose below
+    await page.evaluate(() => (window._item('#todoer') as unknown as { eval: (s: string) => unknown }).eval('create_pinned_item()'))
+    await expect.poll(() => page.locator('.todoer-widget').count(), { timeout: 30_000 }).toBe(2)
+
+    const filler = (tag: string) =>
+      Array.from({ length: 10 }, (_, k) => `Paragraph ${k + 1} for ${tag}: ordinary reading prose below the todo widget.`).join('\n\n')
+    await page.evaluate(async texts => {
+      for (const t of texts) {
+        window._create(t)
+        await new Promise(r => setTimeout(r, 15))
+      }
+    }, [
+      `#tw_dest Destination note for two-finger swipe.\n\n${filler('dest')}`,
+      `#tw_prose Plain prose note below todoer.\n\n${filler('prose')}`,
+      '#tw_c #todo Charlie plain text for two finger swipe test',
+      '#tw_b #todo Bravo plain text for two finger swipe test',
+      '#tw_a #todo Alpha plain text for two finger swipe test',
+    ])
+    await waitAllSaved(page)
+
+    const rowOrder = () =>
+      page.evaluate(() =>
+        Array.from(document.querySelectorAll('.todoer-widget:first-of-type .list > .list-item-container:not(.sortable-fallback)')).map(el => {
+          const id = el.getAttribute('data-id') ?? ''
+          return (window._item(id, true) as unknown as { label?: string } | null)?.label ?? id
+        }),
+      )
+    await expect.poll(rowOrder, { message: 'three todos mounted in main widget', timeout: 20_000 }).toEqual(['#tw_a', '#tw_b', '#tw_c'])
+    // Wait for initial order save and watch install
+    await expect.poll(() => page.evaluate(() => !!(window as unknown as { _todoer_touch_watch?: unknown })._todoer_touch_watch), { timeout: 10_000 }).toBe(true)
+    if (mode === 'page') {
+      expect(await page.evaluate(() => (window as unknown as { _todoer_reader?: unknown })._todoer_reader ?? null), 'watch is independent of Body-only reader watch in Page mode').toBeNull()
+    }
+
+    // Verify generic _clickable exclusion on all bins and on dnd-row
+    const binClickable = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('.todoer-widget:first-of-type .bin')).every(el => el.hasAttribute('_clickable')),
+    )
+    expect(binClickable, 'all bins carry generic _clickable exclusion').toBe(true)
+
+    // Create adjacent Back/Forward history entries: #tw_prose -> Entry A ('', todoer at top) -> #tw_dest -> Back onto Entry A
+    await revealAllItems(page)
+    const headerTop = await page.evaluate(() => (document.querySelector('.header') as HTMLElement).offsetTop)
+    await asUser(page, q => void (window._item(q, true) as unknown as { select: () => boolean }).select(), '#tw_prose')
+    await expect(mindbox(page)).toHaveValue('#tw_prose')
+    await waitScrollQuiet(page)
+    await asUser(page, () => void window._mindbox_reset!())
+    await waitSettledTraversal(page, '')
+    const aPos2 = await scrollAndRecord(page, headerTop, mode)
+    await asUser(page, q => void (window._item(q, true) as unknown as { select: () => boolean }).select(), '#tw_dest')
+    await expect(mindbox(page)).toHaveValue('#tw_dest')
+    await waitScrollQuiet(page)
+    await page.goBack()
+    await waitSettledTraversal(page, '')
+    await scrollAndRecord(page, aPos2, mode)
+    // Now on Entry A ('' with todoer at top): Back = #tw_prose, Forward = #tw_dest!
+
+    const readTodoerSpot = async () =>
+      page.evaluate(sel => {
+        const w = document.querySelector<HTMLElement>('.todoer-widget')
+        if (!w) return null
+        const rows = Array.from(w.querySelectorAll<HTMLElement>('.list > .list-item-container'))
+        const plainPoint = (row: HTMLElement) => {
+          const item = row.querySelector<HTMLElement>('.list-item')
+          if (!item) return null
+          const r = item.getBoundingClientRect()
+          const y = Math.round(r.top + r.height / 2)
+          for (let x = Math.round(r.right - 20); x >= Math.round(r.left + 8); x -= 12) {
+            const hit = document.elementFromPoint(x, y)
+            if (hit && item.contains(hit) && !hit.closest(sel)) return { x, y }
+          }
+          return null
+        }
+        const markPoint = (row: HTMLElement) => {
+          const m = row.querySelector<HTMLElement>('.list-item mark')
+          if (!m) return null
+          const r = m.getBoundingClientRect()
+          const x = Math.round(r.left + r.width / 2), y = Math.round(r.top + r.height / 2)
+          return document.elementFromPoint(x, y)?.closest('mark') ? { x, y } : null
+        }
+        const pA = rows[0] ? plainPoint(rows[0]) : null
+        const pB = rows[1] ? plainPoint(rows[1]) : null
+        const pC = rows[2] ? plainPoint(rows[2]) : null
+        const mA = rows[0] ? markPoint(rows[0]) : null
+        // Find an off-list ordinary prose spot below the widgets (inside #tw_prose's .item)
+        let off: { x: number; y: number; proseId: string } | null = null
+        const proseItem = window._item('#tw_prose', true) as unknown as { id?: string } | null
+        const proseEl = proseItem?.id ? document.querySelector<HTMLElement>(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${proseItem.id}"] .item`) : null
+        if (proseEl) {
+          const pr = proseEl.getBoundingClientRect()
+          for (let y = Math.max(Math.round(pr.top + 20), 120); y < Math.min(Math.round(pr.bottom - 10), window.innerHeight - 60); y += 24) {
+            const x = Math.round(pr.left + 120)
+            const hit = document.elementFromPoint(x, y)
+            if (hit && proseEl.contains(hit) && !hit.closest(sel)) { off = { x, y, proseId: proseItem!.id! }; break }
+          }
+        }
+        const wr = w.getBoundingClientRect()
+        return { pA, pB, pC, mA, off, widgetRight: Math.round(wr.right) }
+      }, REAL_CONTROL_SELECTOR)
+
+    const dragClean = () =>
+      page.evaluate(() => {
+        const S = (window as unknown as { Sortable?: { active?: unknown; dragged?: unknown; ghost?: unknown } }).Sortable
+        const w = document.querySelector('.todoer-widget')
+        return {
+          active: !!S?.active,
+          dragged: !!S?.dragged,
+          ghost: !!S?.ghost,
+          dragging: !!w?.classList.contains('dragging'),
+          chosen: document.querySelectorAll('.todoer-widget .sortable-chosen, .todoer-widget .sortable-ghost').length,
+          editing: (window.__items as unknown as { editing?: boolean }[]).some(it => it.editing),
+          modal: !!document.querySelector('.background.visible'),
+        }
+      })
+
+    if (cdp) {
+      const spot = await readTodoerSpot()
+      expect(spot?.pA && spot?.pB && spot?.pC && spot?.mA && spot?.off, `premise: plain row points, mark, and off-list prose found in ${mode}`).toBeTruthy()
+      const pA = spot!.pA!, pB = spot!.pB!, pC = spot!.pC!, mA = spot!.mA!, off = spot!.off!
+      const cleanExpected = { active: false, dragged: false, ghost: false, dragging: false, chosen: 0, editing: false, modal: false }
+
+      // 1. Staggered two-finger swipe over plain todo rows with 48 px vertical drift (41..56 px trial band)
+      //    traverses Forward (#tw_dest) and Back ('') cleanly, restoring scroll with no todo drag/activation
+      const swipeX = Math.min(pA.x, pC.x)
+      await waitScrollQuiet(page)
+      // Leftward (Forward -> #tw_dest) with dy = 48, staggered finger 1 -> finger 2
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: swipeX, y: pA.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: swipeX, y: pA.y, id: 1 }, { x: swipeX, y: pC.y, id: 2 }] })
+      for (const [dx, dy] of [[-60, 16], [-120, 32], [-180, 48]]) {
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: swipeX + dx, y: pA.y + dy, id: 1 }, { x: swipeX + dx, y: pC.y + dy, id: 2 }] })
+      }
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [{ x: swipeX - 180, y: pC.y + 48, id: 2 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await waitSettledTraversal(page, '#tw_dest')
+
+      // Back to Entry A ('') with rightward +180, +48 drift
+      const destSpot = await findReadingSpot(page)
+      await cdpTwoFingerSwipe(cdp, destSpot, [{ dx: 60, dy: 16 }, { dx: 120, dy: 32 }, { dx: 180, dy: 48 }])
+      await waitSettledTraversal(page, '')
+      const scrollAfterBack = await page.evaluate(m => (m === 'page' ? window.scrollY : document.body.scrollTop), mode)
+      expect(Math.abs(scrollAfterBack - aPos2), `${mode}: scroll restored after two-finger swipe over todoer`).toBeLessThanOrEqual(2)
+      expect(await rowOrder(), `${mode}: todo order unchanged after swipe`).toEqual(['#tw_a', '#tw_b', '#tw_c'])
+      expect(await dragClean(), `${mode}: no residual drag/editor after swipe`).toEqual(cleanExpected)
+
+      // 2. Early sideways grab (>= 10 px horizontal on row B) cancelled by OFF-LIST 2nd finger, then next real tap ON list and OFF list both work
+      await waitScrollQuiet(page)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: pB.x, y: pB.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: pB.x + 12, y: pB.y, id: 1 }] })
+      // Premise: sideways grab actually fired (row B is chosen/dragged before finger 2 lands!)
+      await expect.poll(() => page.evaluate(() => !!(window as unknown as { Sortable?: { dragged?: Element | null } }).Sortable?.dragged?.classList?.contains('sortable-chosen')), { timeout: 5_000 }).toBe(true)
+      // Push 6 px further so fallback _onDragStart sets ignoreNextClick (before first 50 ms drag-over!)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: pB.x + 18, y: pB.y, id: 1 }] })
+      // Finger 2 lands OFF the list on prose -> cancels synchronously!
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: pB.x + 18, y: pB.y, id: 1 }, { x: off.x, y: off.y, id: 2 }] })
+      expect(await dragClean(), `${mode}: sideways grab cancelled synchronously by off-list 2nd finger`).toEqual(cleanExpected)
+      // Lift both fingers -> pair must NOT select or open editor
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [{ x: off.x, y: off.y, id: 2 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await page.waitForTimeout(80)
+      expect(await mindbox(page).inputValue(), `${mode}: cancelled sideways grab does not select todo`).toBe('')
+      expect(await dragClean(), `${mode}: no editor/drag after lifting cancelled sideways grab`).toEqual(cleanExpected)
+      expect(await rowOrder()).toEqual(['#tw_a', '#tw_b', '#tw_c'])
+
+      // Next real tap ON the list (row B) MUST act (selects #tw_b)
+      await page.touchscreen.tap(pB.x, pB.y)
+      await expect(mindbox(page), `${mode}: next real tap on todo row acts after cancel`).toHaveValue('#tw_b', { timeout: 10_000 })
+      await page.goBack()
+      await waitSettledTraversal(page, '')
+      await scrollAndRecord(page, aPos2, mode)
+
+      // Repeat early sideways cancel, then next real tap OFF the list (prose item) MUST act (opens its editor)
+      const spot2 = (await readTodoerSpot())!
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: spot2.pB!.x, y: spot2.pB!.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spot2.pB!.x + 12, y: spot2.pB!.y, id: 1 }] })
+      await expect.poll(() => page.evaluate(() => !!(window as unknown as { Sortable?: { dragged?: Element | null } }).Sortable?.dragged?.classList?.contains('sortable-chosen')), { timeout: 5_000 }).toBe(true)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spot2.pB!.x + 18, y: spot2.pB!.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: spot2.pB!.x + 18, y: spot2.pB!.y, id: 1 }, { x: spot2.off!.x, y: spot2.off!.y, id: 2 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await page.waitForTimeout(80)
+      await page.touchscreen.tap(spot2.off!.x, spot2.off!.y)
+      await expect(page.locator(`#textarea-${spot2.off!.proseId}`), `${mode}: next real tap off the list opens prose editor after cancel`).toBeVisible({ timeout: 10_000 })
+      await page.keyboard.press('Escape')
+      await expect(page.locator(`#textarea-${spot2.off!.proseId}`)).toBeHidden({ timeout: 10_000 })
+      await scrollAndRecord(page, aPos2, mode)
+
+      // 2b. Unrelated prose pinch does NOT arm mouse guard; scripted button.click() & keyboard Enter (detail===0) pass even while guard IS armed
+      const spotPinch = (await readTodoerSpot())!
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: spotPinch.off!.x, y: spotPinch.off!.y, id: 1 }, { x: spotPinch.off!.x, y: spotPinch.off!.y + 40, id: 2 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotPinch.off!.x, y: spotPinch.off!.y - 10, id: 1 }, { x: spotPinch.off!.x, y: spotPinch.off!.y + 50, id: 2 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      expect(await page.evaluate(() => !!(window as unknown as { _todoer_touch_watch?: { suppress_mouse?: boolean } })._todoer_touch_watch?.suppress_mouse), `${mode}: unrelated prose pinch does not arm mouse guard`).toBe(false)
+      await page.touchscreen.tap(spotPinch.off!.x, spotPinch.off!.y)
+      await expect(page.locator(`#textarea-${spotPinch.off!.proseId}`), `${mode}: tap after unrelated prose pinch opens editor`).toBeVisible({ timeout: 10_000 })
+      await page.keyboard.press('Escape')
+      await expect(page.locator(`#textarea-${spotPinch.off!.proseId}`)).toBeHidden({ timeout: 10_000 })
+      await scrollAndRecord(page, aPos2, mode)
+
+      // Arm guard with a widget-touching pair; scripted btn.click() (isTrusted===false) & keyboard Enter (detail===0) MUST pass without retiring guard
+      const spotGuard = (await readTodoerSpot())!
+      await page.evaluate(() => {
+        const b = document.createElement('button')
+        b.id = 'tw-probe-btn'
+        b.textContent = 'probe'
+        b.style.cssText = 'position:fixed;left:4px;bottom:4px;z-index:9999'
+        ;(window as unknown as { __twProbeLog?: [boolean, number][] }).__twProbeLog = []
+        b.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') ev.stopPropagation() })
+        b.addEventListener('keyup', ev => { if (ev.key === 'Enter' || ev.key === ' ') ev.stopPropagation() })
+        b.addEventListener('click', ev => { (window as unknown as { __twProbeLog: [boolean, number][] }).__twProbeLog.push([ev.isTrusted, ev.detail]) })
+        document.body.appendChild(b)
+      })
+      try {
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: spotGuard.pB!.x, y: spotGuard.pB!.y, id: 1 }, { x: spotGuard.off!.x, y: spotGuard.off!.y, id: 2 }] })
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotGuard.pB!.x + 30, y: spotGuard.pB!.y, id: 1 }, { x: spotGuard.off!.x + 30, y: spotGuard.off!.y, id: 2 }] })
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+        const armedNow = await page.evaluate(() => !!(window as unknown as { _todoer_touch_watch?: { suppress_mouse?: boolean } })._todoer_touch_watch?.suppress_mouse)
+        expect(armedNow, `${mode}: premise: widget pair armed mouse guard`).toBe(true)
+        await page.evaluate(() => document.getElementById('tw-probe-btn')?.click())
+        await page.focus('#tw-probe-btn')
+        await page.keyboard.press('Enter')
+        const probeRes = await page.evaluate(() => ({
+          log: (window as unknown as { __twProbeLog?: [boolean, number][] }).__twProbeLog ?? [],
+          stillArmed: !!(window as unknown as { _todoer_touch_watch?: { suppress_mouse?: boolean } })._todoer_touch_watch?.suppress_mouse,
+        }))
+        expect(probeRes, `${mode}: scripted click (isTrusted===false) & keyboard Enter (isTrusted===true, detail===0) pass while guard stays armed`).toEqual({
+          log: [[false, 0], [true, 0]],
+          stillArmed: true,
+        })
+      } finally {
+        await page.evaluate(() => { document.getElementById('tw-probe-btn')?.remove(); delete (window as unknown as { __twProbeLog?: [boolean, number][] }).__twProbeLog })
+      }
+
+      // 3. Late off-list 2nd finger AFTER bin entry (even with no swipe traversal): restores row B to index 1, zero bin action
+      const spot3 = (await readTodoerSpot())!
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: spot3.pB!.x, y: spot3.pB!.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spot3.pB!.x + 14, y: spot3.pB!.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spot3.pB!.x + 22, y: spot3.pB!.y, id: 1 }] })
+      await expect.poll(() => page.evaluate(() => document.querySelector('.todoer-widget')?.classList.contains('dragging') ?? false), { message: 'drag started', timeout: 5_000 }).toBe(true)
+      const dragGeom = await page.evaluate(() => {
+        const l = document.querySelector<HTMLElement>('.todoer-widget .list')?.getBoundingClientRect()
+        const b = document.querySelector<HTMLElement>('.todoer-widget .done.bin')?.getBoundingClientRect()
+        return l && b && b.width > 0
+          ? { wakeX: Math.round(l.left + 30), doneX: Math.round(b.left + b.width / 2), doneY: Math.round(b.top + b.height / 2) }
+          : null
+      })
+      expect(dragGeom, 'premise: done bin visible during drag').toBeTruthy()
+      // Move left of dragging list's right edge first so bins-asleep wakes (if pressed on the right half)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: dragGeom!.wakeX, y: spot3.pB!.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: dragGeom!.doneX, y: dragGeom!.doneY, id: 1 }] })
+      await expect.poll(() => page.evaluate(() => document.querySelector('.todoer-widget .done.bin')?.children.length ?? 0), { message: 'row B entered done bin', timeout: 5_000 }).toBe(1)
+      // Late 2nd finger lands OFF the list -> cancels drag even without navigation
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: dragGeom!.doneX, y: dragGeom!.doneY, id: 1 }, { x: spot3.off!.x, y: spot3.off!.y, id: 2 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await page.waitForTimeout(100)
+      expect(await dragClean(), `${mode}: late bin cancel cleans up completely`).toEqual(cleanExpected)
+      expect(await rowOrder(), `${mode}: row B restored at index 1 after bin cancel`).toEqual(['#tw_a', '#tw_b', '#tw_c'])
+      expect(await page.evaluate(() => (window._item('#tw_b', true) as unknown as { text?: string })?.text ?? ''), `${mode}: #tw_b stays #todo (done bin did not act)`).toContain('#todo')
+      expect(await page.evaluate(() => document.querySelector('.todoer-widget .done.bin')?.children.length ?? -1)).toBe(0)
+
+      // 4. Exclusions: real rendered <mark> tag in todo row + .dnd-row reject swipe (reusing real tag negative pattern)
+      const curKey = () => page.evaluate(() => (window as unknown as { navigation: { currentEntry: { key: string } } }).navigation.currentEntry.key)
+      const kBeforeExcl = await curKey()
+      await waitScrollQuiet(page)
+      // Real <mark> tag in row A + plain text in row C -> rejected, no tag click
+      await cdpTwoFingerSwipe(cdp, { x: mA.x, y1: mA.y, y2: spot3.pC!.y }, [{ dx: -60, dy: 0 }, { dx: -120, dy: 0 }])
+      await page.waitForTimeout(150)
+      expect({ key: await curKey(), query: await mindbox(page).inputValue() }, `${mode}: real <mark> in todo row rejects swipe without clicking tag`).toEqual({ key: kBeforeExcl, query: '' })
+
+      // Orange do-not-disturb target (.dnd-row > .list-item) rejects swipe without toggling DND off
+      await page.evaluate(() => (window._item('#todoer') as unknown as { eval: (s: string) => unknown }).eval('_dnd_toggle(true)'))
+      await expect.poll(() => page.locator('.todoer-widget .dnd-row').count(), { timeout: 10_000 }).toBe(1)
+      const dndSpot = await page.evaluate(() => {
+        const dnd = document.querySelector<HTMLElement>('.todoer-widget .dnd-row > .list-item')
+        const r = dnd?.getBoundingClientRect()
+        return r ? { x: Math.round(r.right - 20), y: Math.round(r.top + r.height / 2), hasClickable: !!dnd?.closest('[_clickable]') } : null
+      })
+      expect(dndSpot?.hasClickable, 'premise: .dnd-row carries generic _clickable').toBe(true)
+      const spotWithDnd = (await readTodoerSpot())!
+      await waitScrollQuiet(page)
+      await cdpTwoFingerSwipe(cdp, { x: dndSpot!.x, y1: dndSpot!.y, y2: spotWithDnd.pC!.y }, [{ dx: -60, dy: 0 }, { dx: -120, dy: 0 }])
+      await page.waitForTimeout(150)
+      expect({ key: await curKey(), dndStillOn: await page.locator('.todoer-widget .dnd-row').count() }, `${mode}: .dnd-row rejects swipe and stays on`).toEqual({ key: kBeforeExcl, dndStillOn: 1 })
+      await page.evaluate(() => (window._item('#todoer') as unknown as { eval: (s: string) => unknown }).eval('_dnd_toggle(false)'))
+      await expect.poll(() => page.locator('.todoer-widget .dnd-row').count(), { timeout: 10_000 }).toBe(0)
+
+      // 5. Selection latch at first touch: text selected before finger 1, cleared by Sortable sideways choose before finger 2 -> swipe still refused
+      const spotSel = (await readTodoerSpot())!
+      const selCreated = await page.evaluate(proseId => {
+        const ps = Array.from(document.querySelectorAll(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${proseId}"] .item p`))
+        const txt = ps.flatMap(p => Array.from(p.childNodes)).find(n => n.nodeType === Node.TEXT_NODE && (n.textContent?.trim().length ?? 0) >= 8)
+        if (!txt) return false
+        const range = document.createRange()
+        range.setStart(txt, 0)
+        range.setEnd(txt, Math.min(12, txt.textContent?.length ?? 0))
+        const sel = window.getSelection()!
+        sel.removeAllRanges()
+        sel.addRange(range)
+        return !sel.isCollapsed
+      }, spotSel.off!.proseId)
+      expect(selCreated, 'premise: non-collapsed selection standing before first touch').toBe(true)
+      const kBeforeSel = await curKey()
+      await waitScrollQuiet(page)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: spotSel.pA!.x, y: spotSel.pA!.y, id: 1 }] })
+      // Move 11 px sideways (fits <= prePairMove 12 px, triggers Sortable sideways choose which clears selection!)
+      // Send finger 2 immediately without a multi-second poll so we stay inside the 150 ms pairing window (deterministic unit tests pin causality)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotSel.pA!.x - 11, y: spotSel.pA!.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: spotSel.pA!.x - 11, y: spotSel.pA!.y, id: 1 }, { x: spotSel.pC!.x - 11, y: spotSel.pC!.y, id: 2 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotSel.pA!.x - 70, y: spotSel.pA!.y, id: 1 }, { x: spotSel.pC!.x - 70, y: spotSel.pC!.y, id: 2 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotSel.pA!.x - 130, y: spotSel.pA!.y, id: 1 }, { x: spotSel.pC!.x - 130, y: spotSel.pC!.y, id: 2 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await page.waitForTimeout(150)
+      expect(await curKey(), `${mode}: selection latched at first touch rejects swipe even after Sortable clears it`).toBe(kBeforeSel)
+      expect(await dragClean()).toEqual(cleanExpected)
+
+      // 6. Regular one-finger sideways drag still works afterwards (no added delay, no broken recovery)
+      const spotDrag = (await readTodoerSpot())!
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: spotDrag.pB!.x, y: spotDrag.pB!.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotDrag.pB!.x + 12, y: spotDrag.pB!.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotDrag.pB!.x + 18, y: spotDrag.pB!.y, id: 1 }] })
+      await expect.poll(() => page.evaluate(() => document.querySelector('.todoer-widget')?.classList.contains('dragging') ?? false), { timeout: 5_000 }).toBe(true)
+      const topRowBox = await page.evaluate(() => {
+        const r = document.querySelector<HTMLElement>('.todoer-widget .list > .list-item-container:not(.sortable-fallback)')?.getBoundingClientRect()
+        return r ? { x: Math.round(r.left + 40), y: Math.round(r.top + 4) } : null
+      })
+      expect(topRowBox, 'premise: live top row box during drag').toBeTruthy()
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: topRowBox!.x, y: topRowBox!.y, id: 1 }] })
+      await expect.poll(rowOrder, { timeout: 5_000 }).toEqual(['#tw_b', '#tw_a', '#tw_c'])
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await expect.poll(() => page.evaluate(() => document.querySelector('.todoer-widget')?.classList.contains('dragging') ?? false), { timeout: 5_000 }).toBe(false)
+      expect(await rowOrder(), `${mode}: regular one-finger sideways drag still reorders`).toEqual(['#tw_b', '#tw_a', '#tw_c'])
+    } else {
+      // WebKit (E2E_WEBKIT=1): exercises real Safari-mode Sortable 1.15.0 (touchstart path, supportPointer=false),
+      // separating clean first real taps (on list and off list, with NO intervening synthetic click!) from
+      // unrelated prose pinch and scripted button activation checks
+      const cancelSafariDrag = () =>
+        page.evaluate(async () => {
+          const w = document.querySelector<HTMLElement>('.todoer-widget')!
+          const list = w.querySelector<HTMLElement>('.list')!
+          const rowB = list.children[1] as HTMLElement
+          const rowBDiv = rowB.querySelector<HTMLElement>('.list-item')!
+          const r = rowBDiv.getBoundingClientRect()
+          const x = Math.round(r.right - 20), y = Math.round(r.top + r.height / 2)
+          const mkTouchEv = (type: string, pts: [number, number, number][]) => {
+            const ev = new Event(type, { bubbles: true, cancelable: true })
+            const arr = pts.map(([id, cx, cy]) => ({ identifier: id, target: rowBDiv, clientX: cx, clientY: cy }))
+            Object.defineProperty(ev, 'touches', { value: arr })
+            Object.defineProperty(ev, 'changedTouches', { value: arr })
+            return ev
+          }
+          // Start real Sortable touchstart press on row B, wait 270 ms for choose, move 10 px to enter fallback _onDragStart (sets ignoreNextClick)
+          rowBDiv.dispatchEvent(mkTouchEv('touchstart', [[1, x, y]]))
+          await new Promise(res => setTimeout(res, 270))
+          document.dispatchEvent(mkTouchEv('touchmove', [[1, x + 10, y]]))
+          const chosenBefore = rowB.classList.contains('sortable-chosen')
+          // 2nd finger lands -> cancels synchronously before first drag-over (NO synthetic click injected!)
+          window.dispatchEvent(mkTouchEv('touchstart', [[1, x + 10, y], [2, x + 10, y + 60]]))
+          window.dispatchEvent(mkTouchEv('touchend', []))
+          const S = (window as unknown as { Sortable?: { active?: unknown; dragged?: unknown } }).Sortable
+          return {
+            chosenBefore,
+            activeAfter: !!S?.active,
+            draggedAfter: !!S?.dragged,
+            draggingAfter: w.classList.contains('dragging'),
+            tapX: x,
+            tapY: y,
+          }
+        })
+
+      // 1. First real tap ON the list after cancel (no intervening synthetic click!) -> selects #tw_b
+      const wk1 = await cancelSafariDrag()
+      expect(wk1.chosenBefore, 'WebKit premise: Sortable chose row B via touchstart path').toBe(true)
+      expect([wk1.activeAfter, wk1.draggedAfter, wk1.draggingAfter]).toEqual([false, false, false])
+      expect(await mindbox(page).inputValue()).toBe('')
+      await page.touchscreen.tap(wk1.tapX, wk1.tapY)
+      await expect(mindbox(page), `WebKit ${mode}: next real tap on todo row acts after cancel`).toHaveValue('#tw_b', { timeout: 10_000 })
+      await performSwipe(page, null, -1)
+      await waitSettledTraversal(page, '')
+      await scrollAndRecord(page, aPos2, mode)
+
+      // 2. First real tap OFF the list after a separate clean cancel (no intervening synthetic click!) -> opens prose editor
+      const wkSpot = (await readTodoerSpot())!
+      expect(wkSpot?.off, `WebKit ${mode}: off-list prose spot found`).toBeTruthy()
+      const wk2 = await cancelSafariDrag()
+      expect(wk2.chosenBefore).toBe(true)
+      expect([wk2.activeAfter, wk2.draggedAfter, wk2.draggingAfter]).toEqual([false, false, false])
+      await page.touchscreen.tap(wkSpot.off!.x, wkSpot.off!.y)
+      await expect(page.locator(`#textarea-${wkSpot.off!.proseId}`), `WebKit ${mode}: next real tap off the list opens prose editor after cancel`).toBeVisible({ timeout: 10_000 })
+      await page.keyboard.press('Escape')
+      await expect(page.locator(`#textarea-${wkSpot.off!.proseId}`)).toBeHidden({ timeout: 10_000 })
+      await scrollAndRecord(page, aPos2, mode)
+
+      // 3. Separate: unrelated prose pinch does NOT arm mouse guard; scripted button.click() passes while guard IS armed
+      const wkGuard = await page.evaluate(proseId => {
+        const proseEl = document.querySelector<HTMLElement>(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${proseId}"] .item p`)!
+        const rowBDiv = document.querySelector<HTMLElement>('.todoer-widget .list > .list-item-container:nth-of-type(2) .list-item')!
+        const mkT = (type: string, targets: HTMLElement[]) => {
+          const ev = new Event(type, { bubbles: true, cancelable: true })
+          const arr = targets.map((target, i) => ({ identifier: i + 1, target, clientX: 100, clientY: 100 + i * 50 }))
+          Object.defineProperty(ev, 'touches', { value: arr })
+          Object.defineProperty(ev, 'changedTouches', { value: arr })
+          return ev
+        }
+        const w = (window as unknown as { _todoer_touch_watch?: { suppress_mouse?: boolean } })._todoer_touch_watch!
+        // Reset guard via single touch on prose, then unrelated 2-finger pinch on prose
+        proseEl.dispatchEvent(mkT('touchstart', [proseEl]))
+        proseEl.dispatchEvent(mkT('touchstart', [proseEl, proseEl]))
+        const armedAfterProsePinch = !!w.suppress_mouse
+        // Now arm via widget-touching pair and invoke scripted btn.click() (isTrusted===false)
+        rowBDiv.dispatchEvent(mkT('touchstart', [rowBDiv, proseEl]))
+        const armedAfterWidgetPair = !!w.suppress_mouse
+        const b = document.createElement('button')
+        let scriptedClicks = 0
+        b.addEventListener('click', () => { scriptedClicks++ })
+        document.body.appendChild(b)
+        b.click()
+        const stillArmedAfterScripted = !!w.suppress_mouse
+        b.remove()
+        return { armedAfterProsePinch, armedAfterWidgetPair, scriptedClicks, stillArmedAfterScripted }
+      }, wkSpot.off!.proseId)
+      expect(wkGuard, `WebKit ${mode}: prose pinch leaves guard off; scripted btn.click() passes while armed`).toEqual({
+        armedAfterProsePinch: false,
+        armedAfterWidgetPair: true,
+        scriptedClicks: 1,
+        stillArmedAfterScripted: true,
+      })
+      expect(await page.evaluate(() => window._scroller_mode)).toBe(mode)
+    }
+
+    expect(pageErrors, 'no unexpected pageerrors').toEqual([])
+  } finally {
+    if (cdp) await cdp.detach().catch(() => {})
+    await ctx.close()
+    await cleanupAccount(adminSnapshot)
+  }
+}
+
+test('todoer two-finger swipe in Body layout lets go, restores order, blocks bin actions, and keeps next tap working', async ({ browser, browserName }) => {
+  test.setTimeout(180_000)
+  await runTodoerTwoFingerRow(browser, browserName, 'body')
+})
+
+test('todoer two-finger swipe in Page layout lets go, restores order, blocks bin actions, and keeps next tap working', async ({ browser, browserName }) => {
+  test.setTimeout(180_000)
+  await runTodoerTwoFingerRow(browser, browserName, 'page')
 })

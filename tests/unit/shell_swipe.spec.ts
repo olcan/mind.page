@@ -84,7 +84,30 @@ const PATH_TABLE: ReadonlyArray<{ name: string; inputs: SwipeInput[]; expected: 
   },
   { name: 'exact 3:1 horizontal/vertical ratio (60 dx, 20 dy) -> Back (-1)', inputs: rightSwipe(60, 20, 200), expected: [-1] },
   { name: 'just worse than 3:1 (60 dx, 21 dy) -> ignored', inputs: rightSwipe(60, 21, 200), expected: [] },
-  { name: 'hard vertical cap exceeded (150 dx, 41 dy, even > 3:1) -> ignored', inputs: rightSwipe(150, 41, 200), expected: [] },
+  { name: 'trial maxVert 56: physical right at exact 180 dx, 56 dy -> Back (-1)', inputs: rightSwipe(180, 56, 200), expected: [-1] },
+  { name: 'trial maxVert 56: physical left at exact -180 dx, 56 dy -> Forward (+1)', inputs: rightSwipe(-180, 56, 200), expected: [1] },
+  { name: 'trial maxVert 56: physical right exceeds cap (180 dx, 57 dy, even > 3:1) -> ignored', inputs: rightSwipe(180, 57, 200), expected: [] },
+  { name: 'trial maxVert 56: physical left exceeds cap (-180 dx, 57 dy, even > 3:1) -> ignored', inputs: rightSwipe(-180, 57, 200), expected: [] },
+  {
+    name: 'trial maxVert 56: linear leftward pair-2 drift (-267,38 and -259,47) -> Forward (+1)',
+    inputs: [
+      down(0, [t(1, 320, 200), t(2, 320, 260)]),
+      move(100, [t(1, 186, 219), t(2, 190, 283)]),
+      move(180, [t(1, 53, 238), t(2, 61, 307)]),
+      up(200, [], [t(1, 53, 238), t(2, 61, 307)]),
+    ],
+    expected: [1],
+  },
+  {
+    name: 'trial maxVert 56: early vertical drift (13 px at ~23 px sideways) still rejected',
+    inputs: [
+      down(0, [t(1, 320, 200), t(2, 320, 260)]),
+      move(30, [t(1, 297, 213), t(2, 297, 273)]),
+      move(180, [t(1, 53, 238), t(2, 61, 307)]),
+      up(200, [], [t(1, 53, 238), t(2, 61, 307)]),
+    ],
+    expected: [],
+  },
   {
     name: 'exact 500 ms duration from pair start -> Back (-1)',
     inputs: [
@@ -775,6 +798,30 @@ test('controller: busy flag, committed/finished rejections, throws, composition,
     a.setSelCollapsed(false)
     a.swipeRight(a.contentEl)
     a.setSelCollapsed(true)
+    // Selection latch at first touch: selection present at finger 1 down, collapsed before finger 2 down
+    // (as Sortable's choose calls getSelection().removeAllRanges()) still rejects the pair
+    {
+      const c1 = a.mkTouch(1, 100, 200, a.contentEl), c2 = a.mkTouch(2, 100, 260, a.contentEl)
+      a.setSelCollapsed(false)
+      a.win.emit('touchstart', { isTrusted: true, timeStamp: a.getClock(), touches: [c1], changedTouches: [c1] })
+      a.advance(10)
+      a.setSelCollapsed(true) // cleared before pair eligibility
+      a.win.emit('touchstart', { isTrusted: true, timeStamp: a.getClock(), touches: [c1, c2], changedTouches: [c2] })
+      a.advance(50)
+      const m1 = a.mkTouch(1, 190, 200, a.contentEl), m2 = a.mkTouch(2, 190, 260, a.contentEl)
+      a.win.emit('touchmove', { isTrusted: true, timeStamp: a.getClock(), touches: [m1, m2] })
+      a.advance(20)
+      a.win.emit('touchend', { isTrusted: true, timeStamp: a.getClock(), touches: [], changedTouches: [m1, m2] })
+    }
+    // Single finger down with selection then lifts -> latch cleared, fresh swipe succeeds later
+    {
+      const s1 = a.mkTouch(1, 100, 200, a.contentEl)
+      a.setSelCollapsed(false)
+      a.win.emit('touchstart', { isTrusted: true, timeStamp: a.getClock(), touches: [s1], changedTouches: [s1] })
+      a.advance(20)
+      a.win.emit('touchend', { isTrusted: true, timeStamp: a.getClock(), touches: [], changedTouches: [s1] })
+      a.setSelCollapsed(true)
+    }
     a.vv.scale = 1.5
     a.swipeRight(a.contentEl)
     a.vv.scale = 1
@@ -1411,6 +1458,71 @@ test('diagnostic observer: armed line, split lists, every first refusal, missing
       eIdle.ctrl.destroy()
       expect(eIdle.lines[1]).toContain('ph=trk why=bad_end dir=b st=1 ss=2/2 es=0/1 m=1')
       expect(eIdle.lines[2]).toBe('swipe1 close why=end ts=1 te=2 p=1 rec=1 sup=0')
+
+      // Phone replays & selection latch (review 61):
+      // Pair 2 linear (-267,38 and -259,47) traverses Forward at maxVert=56; early 13px vertical drift at ~23px sideways still fails vert
+      const eP2 = makeDiagEnv()
+      const p2a0 = eP2.mkTouch(1, 320, 200, eP2.elA), p2b0 = eP2.mkTouch(2, 320, 260, eP2.elB)
+      eP2.win.emit('touchstart', { isTrusted: true, timeStamp: eP2.getClock(), touches: [p2a0, p2b0], changedTouches: [p2a0, p2b0] })
+      eP2.advance(100)
+      eP2.win.emit('touchmove', { isTrusted: true, timeStamp: eP2.getClock(), touches: [eP2.mkTouch(1, 186, 219, eP2.elA), eP2.mkTouch(2, 190, 283, eP2.elB)] })
+      eP2.advance(80)
+      const p2a2 = eP2.mkTouch(1, 53, 238, eP2.elA), p2b2 = eP2.mkTouch(2, 61, 307, eP2.elB)
+      eP2.win.emit('touchmove', { isTrusted: true, timeStamp: eP2.getClock(), touches: [p2a2, p2b2] })
+      eP2.advance(20)
+      eP2.win.emit('touchend', { isTrusted: true, timeStamp: eP2.getClock(), touches: [], changedTouches: [p2a2, p2b2] })
+      await eP2.flush()
+      expect(eP2.lines[1]).toContain('ph=trav why=trav_fin dir=f st=0 ')
+      expect(eP2.lines[1]).toContain('tr=-267,38;-259,47')
+      // Early 13px drift at ~23px sideways still rejected with vert
+      eP2.advance(1100)
+      const d1 = eP2.mkTouch(3, 320, 200, eP2.elA), d2 = eP2.mkTouch(4, 320, 260, eP2.elB)
+      eP2.win.emit('touchstart', { isTrusted: true, timeStamp: eP2.getClock(), touches: [d1, d2], changedTouches: [d1, d2] })
+      eP2.advance(15)
+      eP2.win.emit('touchmove', { isTrusted: true, timeStamp: eP2.getClock(), touches: [eP2.mkTouch(3, 308, 202, eP2.elA), eP2.mkTouch(4, 308, 262, eP2.elB)] })
+      eP2.advance(15)
+      eP2.win.emit('touchmove', { isTrusted: true, timeStamp: eP2.getClock(), touches: [eP2.mkTouch(3, 297, 213, eP2.elA), eP2.mkTouch(4, 297, 273, eP2.elB)] })
+      eP2.advance(120)
+      eP2.win.emit('touchend', { isTrusted: true, timeStamp: eP2.getClock(), touches: [], changedTouches: [eP2.mkTouch(3, 53, 238, eP2.elA), eP2.mkTouch(4, 61, 307, eP2.elB)] })
+      expect(eP2.lines[2]).toContain('ph=trk why=vert dir=f st=0 ')
+      // Pair 3 shape: one -> finger 2 on excluded control -> 0/1 lift leaves second finger travel 0,0
+      eP2.advance(1100)
+      const c1 = eP2.mkTouch(5, 100, 200, eP2.elA), c2 = eP2.mkTouch(6, 100, 260, eP2.elCtrl)
+      eP2.win.emit('touchstart', { isTrusted: true, timeStamp: eP2.getClock(), touches: [c1], changedTouches: [c1] })
+      eP2.advance(20)
+      eP2.win.emit('touchstart', { isTrusted: true, timeStamp: eP2.getClock(), touches: [c1, c2], changedTouches: [c2] })
+      eP2.advance(80)
+      eP2.win.emit('touchend', { isTrusted: true, timeStamp: eP2.getClock(), touches: [], changedTouches: [eP2.mkTouch(5, 361, 209, eP2.elA)] })
+      expect(eP2.lines[3]).toContain('ph=one why=target_ctrl dir=- st=0 ss=1/1,2/1 es=0/1 ')
+      expect(eP2.lines[3]).toContain('tr=261,9;0,0')
+      // Split 2/1 + 2/1 on distinct targets (st=0) with matching split 0/1 + 0/1 end joins cleanly, keeping raw ss/es shapes and ts/te counts
+      eP2.advance(1100)
+      const stT = eP2.getClock()
+      const s1 = eP2.mkTouch(7, 100, 200, eP2.elA), s2 = eP2.mkTouch(8, 100, 260, eP2.elB)
+      eP2.win.emit('touchstart', { isTrusted: true, timeStamp: stT, touches: [s1, s2], changedTouches: [s2] })
+      eP2.win.emit('touchstart', { isTrusted: true, timeStamp: stT, touches: [s1, s2], changedTouches: [s1] })
+      eP2.advance(40)
+      const enT = eP2.getClock()
+      const s1e = eP2.mkTouch(7, 280, 200, eP2.elA), s2e = eP2.mkTouch(8, 280, 260, eP2.elB)
+      eP2.win.emit('touchend', { isTrusted: true, timeStamp: enT, touches: [], changedTouches: [s2e] })
+      eP2.win.emit('touchend', { isTrusted: true, timeStamp: enT, touches: [], changedTouches: [s1e] })
+      await eP2.flush()
+      expect(eP2.lines[4]).toContain('ph=trav why=trav_fin dir=b st=0 ss=2/1,2/1 es=0/1,0/1 ')
+      expect(eP2.lines[4]).toContain('tr=180,0;180,0')
+      eP2.ctrl.destroy()
+
+      // Selection latch at first touch emits ph=one why=sel even when selection collapses before finger 2
+      const eSel = makeDiagEnv()
+      eSel.setSelCollapsed(false)
+      const l1 = eSel.mkTouch(1, 100, 200, eSel.elA), l2 = eSel.mkTouch(2, 100, 260, eSel.elB)
+      eSel.win.emit('touchstart', { isTrusted: true, timeStamp: eSel.getClock(), touches: [l1], changedTouches: [l1] })
+      eSel.advance(20)
+      eSel.setSelCollapsed(true)
+      eSel.win.emit('touchstart', { isTrusted: true, timeStamp: eSel.getClock(), touches: [l1, l2], changedTouches: [l2] })
+      eSel.advance(60)
+      eSel.win.emit('touchend', { isTrusted: true, timeStamp: eSel.getClock(), touches: [], changedTouches: [eSel.mkTouch(1, 200, 200, eSel.elA), eSel.mkTouch(2, 200, 260, eSel.elB)] })
+      eSel.ctrl.destroy()
+      expect(eSel.lines[1]).toContain('ph=one why=sel dir=- st=0 ss=1/1,2/1 es=0/2 ')
     }
 
     // 3. Every refusal category (first refusal kept, never overwritten!)
@@ -2035,5 +2147,819 @@ test('observer: onTraverseIssued returns null after close with zero post-close t
     expect(eClosed.getTokenReads(), 'only start capture + lift comparison, no post-finish token read').toBe(2)
     expect(eClosed.observer?.onTraverseIssued?.()).toBeNull()
     eClosed.ctrl.destroy()
+  })
+})
+
+test('controller split-half join: Simulator 9-split table (raw, starts-only, both joined), Page b whole, Body e replacement, and arrival-time skew', async () => {
+  const SIM_SPLITS = [
+  {
+    "name": "body/a prose_right_180_200ms",
+    "expectedDir": -1,
+    "s0": [
+      -1969860718,
+      103,
+      206
+    ],
+    "s1": [
+      -1969860717,
+      103,
+      150
+    ],
+    "e0": [
+      -1969860718,
+      283,
+      206
+    ],
+    "e1": [
+      -1969860717,
+      283,
+      150
+    ],
+    "startOrder": [
+      1,
+      0
+    ],
+    "endOrder": [
+      1,
+      0
+    ],
+    "startT": [
+      222,
+      222
+    ],
+    "endT": [
+      237,
+      237
+    ]
+  },
+  {
+    "name": "body/b prose_left_180_200ms",
+    "expectedDir": 1,
+    "s0": [
+      -1969860716,
+      345,
+      166
+    ],
+    "s1": [
+      -1969860715,
+      345,
+      110
+    ],
+    "e0": [
+      -1969860716,
+      165,
+      166
+    ],
+    "e1": [
+      -1969860715,
+      165,
+      110
+    ],
+    "startOrder": [
+      1,
+      0
+    ],
+    "endOrder": [
+      1,
+      0
+    ],
+    "startT": [
+      175,
+      176
+    ],
+    "endT": [
+      179,
+      179
+    ]
+  },
+  {
+    "name": "body/c prose_right_vdrift48",
+    "expectedDir": -1,
+    "s0": [
+      -1969860714,
+      103,
+      206
+    ],
+    "s1": [
+      -1969860713,
+      103,
+      150
+    ],
+    "e0": [
+      -1969860714,
+      283,
+      254
+    ],
+    "e1": [
+      -1969860713,
+      283,
+      198
+    ],
+    "startOrder": [
+      1,
+      0
+    ],
+    "endOrder": [
+      1,
+      0
+    ],
+    "startT": [
+      217,
+      217
+    ],
+    "endT": [
+      232,
+      232
+    ]
+  },
+  {
+    "name": "body/d prose_right_vdrift56",
+    "expectedDir": -1,
+    "s0": [
+      -1969860712,
+      103,
+      206
+    ],
+    "s1": [
+      -1969860711,
+      103,
+      150
+    ],
+    "e0": [
+      -1969860712,
+      283,
+      262
+    ],
+    "e1": [
+      -1969860711,
+      283,
+      206
+    ],
+    "startOrder": [
+      1,
+      0
+    ],
+    "endOrder": [
+      1,
+      0
+    ],
+    "startT": [
+      228,
+      229
+    ],
+    "endT": [
+      232,
+      232
+    ]
+  },
+  {
+    "name": "body/f prose_right_sep10",
+    "expectedDir": -1,
+    "s0": [
+      -1969860707,
+      103,
+      206
+    ],
+    "s1": [
+      -1969860706,
+      103,
+      150
+    ],
+    "e0": [
+      -1969860707,
+      283,
+      211
+    ],
+    "e1": [
+      -1969860706,
+      283,
+      145
+    ],
+    "startOrder": [
+      1,
+      0
+    ],
+    "endOrder": [
+      1,
+      0
+    ],
+    "startT": [
+      211,
+      212
+    ],
+    "endT": [
+      227,
+      227
+    ]
+  },
+  {
+    "name": "page/a prose_right_180_200ms",
+    "expectedDir": -1,
+    "s0": [
+      1922628234,
+      103,
+      398
+    ],
+    "s1": [
+      1922628235,
+      103,
+      454.33
+    ],
+    "e0": [
+      1922628234,
+      283,
+      398
+    ],
+    "e1": [
+      1922628235,
+      283,
+      454.33
+    ],
+    "startOrder": [
+      0,
+      1
+    ],
+    "endOrder": [
+      0,
+      1
+    ],
+    "startT": [
+      322,
+      322
+    ],
+    "endT": [
+      335,
+      335
+    ]
+  },
+  {
+    "name": "page/c prose_right_vdrift48",
+    "expectedDir": -1,
+    "s0": [
+      1922628238,
+      103,
+      398
+    ],
+    "s1": [
+      1922628239,
+      103,
+      454.33
+    ],
+    "e0": [
+      1922628238,
+      283,
+      446
+    ],
+    "e1": [
+      1922628239,
+      283,
+      502.33
+    ],
+    "startOrder": [
+      1,
+      0
+    ],
+    "endOrder": [
+      1,
+      0
+    ],
+    "startT": [
+      217,
+      217
+    ],
+    "endT": [
+      226,
+      226
+    ]
+  },
+  {
+    "name": "page/d prose_right_vdrift56",
+    "expectedDir": -1,
+    "s0": [
+      1922628240,
+      103,
+      454.33
+    ],
+    "s1": [
+      1922628241,
+      103,
+      398
+    ],
+    "e0": [
+      1922628240,
+      283,
+      510.33
+    ],
+    "e1": [
+      1922628241,
+      283,
+      454
+    ],
+    "startOrder": [
+      0,
+      1
+    ],
+    "endOrder": [
+      0,
+      1
+    ],
+    "startT": [
+      221,
+      221
+    ],
+    "endT": [
+      226,
+      226
+    ]
+  },
+  {
+    "name": "page/f prose_right_sep10",
+    "expectedDir": -1,
+    "s0": [
+      1922628245,
+      103,
+      454.33
+    ],
+    "s1": [
+      1922628246,
+      103,
+      398
+    ],
+    "e0": [
+      1922628245,
+      283,
+      459.33
+    ],
+    "e1": [
+      1922628246,
+      283,
+      393
+    ],
+    "startOrder": [
+      0,
+      1
+    ],
+    "endOrder": [
+      0,
+      1
+    ],
+    "startT": [
+      228,
+      229
+    ],
+    "endT": [
+      230,
+      230
+    ]
+  }
+] as const
+
+  // Row 1 (raw boundaries directly into strict reducer): all 9 fail bad_list
+  const rawReasons = SIM_SPLITS.map(rec => {
+    const s0 = { id: rec.s0[0], x: rec.s0[1], y: rec.s0[2] }, s1 = { id: rec.s1[0], x: rec.s1[1], y: rec.s1[2] }
+    const ch0 = rec.startOrder[0] === 0 ? s0 : s1
+    const step = stepSwipeSequence(IDLE_SWIPE_STATE, { type: 'touchstart', time: rec.startT[0], touches: [s0, s1], changed: [ch0], eligible: true })
+    return step.reason
+  })
+  expect(rawReasons).toEqual(Array(9).fill('bad_list'))
+
+  // Row 2 (join starts only into strict reducer): all 9 fail bad_end on the first 0/1 end
+  const startsOnlyReasons = SIM_SPLITS.map(rec => {
+    const s0 = { id: rec.s0[0], x: rec.s0[1], y: rec.s0[2] }, s1 = { id: rec.s1[0], x: rec.s1[1], y: rec.s1[2] }
+    const e0 = { id: rec.e0[0], x: rec.e0[1], y: rec.e0[2] }, e1 = { id: rec.e1[0], x: rec.e1[1], y: rec.e1[2] }
+    const st = stepSwipeSequence(IDLE_SWIPE_STATE, { type: 'touchstart', time: rec.startT[0], touches: [s0, s1], changed: [s0, s1], eligible: true })
+    expect(st.state.phase).toBe('tracking')
+    const chE = rec.endOrder[0] === 0 ? e0 : e1
+    const end = stepSwipeSequence(st.state, { type: 'touchend', time: rec.endT[0], touches: [], changed: [chE] })
+    return end.reason
+  })
+  expect(startsOnlyReasons).toEqual(Array(9).fill('bad_end'))
+
+  // Row 3 (join both at controller boundary with equal event.timeStamp per boundary): 8 Back (k0), 1 Forward (k2)
+  await withFakeElement(async () => {
+    let backCount = 0, fwdCount = 0
+    for (const rec of SIM_SPLITS) {
+      const e = makeDiagEnv()
+      const t0 = e.getClock()
+      const s0 = e.mkTouch(rec.s0[0], rec.s0[1], rec.s0[2], e.elA), s1 = e.mkTouch(rec.s1[0], rec.s1[1], rec.s1[2], e.elB)
+      const sPair = [s0, s1]
+      e.resetStyleReads()
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: sPair, changedTouches: [sPair[rec.startOrder[0]]] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: sPair, changedTouches: [sPair[rec.startOrder[1]]] })
+      const styleAfterStart = e.getStyleReads()
+      expect(styleAfterStart).toBeGreaterThan(0)
+      e.resetStyleReads()
+      const dt = Math.max(1, rec.endT[0] - rec.startT[0])
+      e.advance(dt)
+      const t1 = e.getClock()
+      const e0 = e.mkTouch(rec.e0[0], rec.e0[1], rec.e0[2], e.elA), e1 = e.mkTouch(rec.e1[0], rec.e1[1], rec.e1[2], e.elB)
+      const ePair = [e0, e1]
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t1, touches: [], changedTouches: [ePair[rec.endOrder[0]]] })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t1, touches: [], changedTouches: [ePair[rec.endOrder[1]]] })
+      await e.flush()
+      expect(e.getStyleReads(), `${rec.name}: zero layout/style reads after start`).toBe(0)
+      const wantKey = rec.expectedDir === -1 ? 'k0' : 'k2'
+      expect(e.traversed, rec.name).toEqual([wantKey])
+      if (rec.expectedDir === -1) backCount++
+      else fwdCount++
+      expect(e.lines[1], rec.name).toContain(`ph=trav why=trav_fin dir=${rec.expectedDir === -1 ? 'b' : 'f'} st=0 ss=2/1,2/1 es=0/1,0/1 `)
+      e.ctrl.destroy()
+      expect(e.lines[2], rec.name).toBe('swipe1 close why=end ts=2 te=2 p=1 rec=1 sup=0')
+    }
+    expect({ backCount, fwdCount }).toEqual({ backCount: 8, fwdCount: 1 })
+
+    // Arrival-time 1 ms skew check: feeding Simulator arrival t verbatim rejects the 4 unequal-start records with bad_list while the 5 equal-start records traverse
+    let arrivalStepped = 0, arrivalBadList = 0
+    for (const rec of SIM_SPLITS) {
+      const e = makeDiagEnv()
+      const base = e.getClock()
+      const s0 = e.mkTouch(rec.s0[0], rec.s0[1], rec.s0[2], e.elA), s1 = e.mkTouch(rec.s1[0], rec.s1[1], rec.s1[2], e.elB)
+      const sPair = [s0, s1]
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: base + rec.startT[0], touches: sPair, changedTouches: [sPair[rec.startOrder[0]]] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: base + rec.startT[1], touches: sPair, changedTouches: [sPair[rec.startOrder[1]]] })
+      const e0 = e.mkTouch(rec.e0[0], rec.e0[1], rec.e0[2], e.elA), e1 = e.mkTouch(rec.e1[0], rec.e1[1], rec.e1[2], e.elB)
+      const ePair = [e0, e1]
+      e.win.emit('touchend', { isTrusted: true, timeStamp: base + rec.endT[0], touches: [], changedTouches: [ePair[rec.endOrder[0]]] })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: base + rec.endT[1], touches: [], changedTouches: [ePair[rec.endOrder[1]]] })
+      await e.flush()
+      if (e.traversed.length === 1) arrivalStepped++
+      else if (e.lines[1]?.includes('why=bad_list')) arrivalBadList++
+      e.ctrl.destroy()
+    }
+    expect({ arrivalStepped, arrivalBadList }).toEqual({ arrivalStepped: 5, arrivalBadList: 4 })
+
+    // Page b (same-target p/p 2/2 -> 0/2) still steps Forward; Body e (3-ID contact replacement A, B, C) rejected
+    {
+      const e = makeDiagEnv()
+      const t0 = e.getClock()
+      const s0 = e.mkTouch(1922628236, 345, 358, e.elA)
+      const s1 = e.mkTouch(1922628237, 345, 414.33, e.elA)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: [s0, s1], changedTouches: [s0, s1] })
+      e.advance(2)
+      const e0 = e.mkTouch(1922628236, 165, 358, e.elA)
+      const e1 = e.mkTouch(1922628237, 165, 414.33, e.elA)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e0, e1] })
+      await e.flush()
+      expect(e.traversed).toEqual(['k2'])
+      e.ctrl.destroy()
+    }
+    {
+      const e = makeDiagEnv()
+      const a0 = e.mkTouch(-1969860710, 103, 150, e.elA)
+      const b0 = e.mkTouch(-1969860709, 103, 206, e.elB)
+      const c0 = e.mkTouch(-1969860708, 106, 206, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0], changedTouches: [a0] })
+      e.advance(11)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [b0] })
+      e.advance(1)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [a0], changedTouches: [b0] })
+      e.advance(1)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, c0], changedTouches: [c0] })
+      e.advance(3)
+      const a1 = e.mkTouch(-1969860710, 283, 206, e.elA), c1 = e.mkTouch(-1969860708, 238, 206, e.elB)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [a1], changedTouches: [c1] })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a1] })
+      await e.flush()
+      expect(e.traversed).toEqual([])
+      e.ctrl.destroy()
+    }
+  })
+})
+
+test('controller split-half join: reversed order, independent boundaries, guard failures, phase bounds, interruptions, and orphaned-end recovery', async () => {
+  await withFakeElement(async () => {
+    // 1. Reversed touches order in 2nd start half + reversed end order -> Back
+    {
+      const e = makeDiagEnv()
+      const t0 = e.getClock()
+      const a0 = e.mkTouch(1, 100, 200, e.elA), b0 = e.mkTouch(2, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: [a0, b0], changedTouches: [a0] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: [b0, a0], changedTouches: [b0] })
+      e.advance(50)
+      e.resetStyleReads()
+      const am = e.mkTouch(1, 190, 200, e.elA), bm = e.mkTouch(2, 190, 260, e.elB)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [bm, am] })
+      expect(e.getStyleReads()).toBe(0)
+      e.advance(30)
+      const t1 = e.getClock()
+      const ae = e.mkTouch(1, 260, 200, e.elA), be = e.mkTouch(2, 260, 260, e.elB)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t1, touches: [], changedTouches: [be] })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t1, touches: [], changedTouches: [ae] })
+      await e.flush()
+      expect(e.traversed).toEqual(['k0'])
+      e.ctrl.destroy()
+    }
+
+    // 2. Both split boundaries independently:
+    //    (a) split start 2/1+2/1 + ordinary staggered lift 1/1 -> 0/1
+    //    (b) staggered start 1/1 -> 2/1 + split end 0/1+0/1
+    //    (c) whole 2/2 start (distinct targets) + split end 0/1+0/1
+    {
+      const e = makeDiagEnv()
+      const t0 = e.getClock()
+      const a0 = e.mkTouch(1, 100, 200, e.elA), b0 = e.mkTouch(2, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: [a0, b0], changedTouches: [b0] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: [a0, b0], changedTouches: [a0] })
+      e.advance(60)
+      const ae = e.mkTouch(1, 260, 200, e.elA), be = e.mkTouch(2, 260, 260, e.elB)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [ae], changedTouches: [be] })
+      e.advance(10)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [ae] })
+      await e.flush()
+      expect(e.traversed).toEqual(['k0'])
+      e.ctrl.destroy()
+    }
+    {
+      const e = makeDiagEnv()
+      const a0 = e.mkTouch(1, 100, 200, e.elA), b0 = e.mkTouch(2, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0], changedTouches: [a0] })
+      e.advance(20)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [b0] })
+      e.advance(60)
+      const t1 = e.getClock()
+      const ae = e.mkTouch(1, 260, 200, e.elA), be = e.mkTouch(2, 260, 260, e.elB)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t1, touches: [], changedTouches: [ae] })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t1, touches: [], changedTouches: [be] })
+      await e.flush()
+      expect(e.traversed).toEqual(['k0'])
+      expect(e.lines[1]).toContain('ph=trav why=trav_fin dir=b st=0 ss=1/1,2/1 es=0/1,0/1 ')
+      e.ctrl.destroy()
+    }
+    {
+      const e = makeDiagEnv()
+      const a0 = e.mkTouch(1, 100, 200, e.elA), b0 = e.mkTouch(2, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [a0, b0] })
+      e.advance(60)
+      const t1 = e.getClock()
+      const ae = e.mkTouch(1, 260, 200, e.elA), be = e.mkTouch(2, 260, 260, e.elB)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t1, touches: [], changedTouches: [be] })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t1, touches: [], changedTouches: [ae] })
+      await e.flush()
+      expect(e.traversed).toEqual(['k0'])
+      e.ctrl.destroy()
+    }
+
+    // 3. Guard & identity failure pins:
+    //    - interleaving touchmove between 2/1 and 2/1 -> bad_list, never joins
+    //    - unequal positions for an ID between start halves -> bad_list
+    //    - unequal timeStamp (1 ms) on start or end -> bad_list / bad_end
+    //    - duplicate changed ID on start or end -> bad_list / bad_end
+    //    - changed target between start halves or on end -> bad_list / bad_end
+    //    - end join NEVER infers endpoint from a move (orphaned 0/1 after 180 px move -> 0 traversals)
+    {
+      // Interleaving touchmove between start halves
+      const e = makeDiagEnv()
+      const t0 = e.getClock()
+      const a0 = e.mkTouch(1, 100, 200, e.elA), b0 = e.mkTouch(2, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: [a0, b0], changedTouches: [a0] })
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: t0, touches: [a0, b0] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: [a0, b0], changedTouches: [b0] })
+      e.advance(60)
+      const t1 = e.getClock()
+      const ae = e.mkTouch(1, 260, 200, e.elA), be = e.mkTouch(2, 260, 260, e.elB)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t1, touches: [], changedTouches: [ae] })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t1, touches: [], changedTouches: [be] })
+      await e.flush()
+      expect(e.traversed).toEqual([])
+      expect(e.lines[1]).toContain('ph=idle why=bad_list ')
+      e.ctrl.destroy()
+    }
+    {
+      // Unequal positions for an ID between start halves
+      const e = makeDiagEnv()
+      const t0 = e.getClock()
+      const a0 = e.mkTouch(1, 100, 200, e.elA), b0 = e.mkTouch(2, 100, 260, e.elB)
+      const a0Shifted = e.mkTouch(1, 101, 200, e.elA)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: [a0, b0], changedTouches: [a0] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: [a0Shifted, b0], changedTouches: [b0] })
+      e.advance(60)
+      const t1 = e.getClock()
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t1, touches: [], changedTouches: [e.mkTouch(1, 260, 200, e.elA)] })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t1, touches: [], changedTouches: [e.mkTouch(2, 260, 260, e.elB)] })
+      await e.flush()
+      expect(e.traversed).toEqual([])
+      expect(e.lines[1]).toContain('ph=idle why=bad_list ')
+      e.ctrl.destroy()
+    }
+    {
+      // Duplicate changed ID & target mismatch on start
+      const e = makeDiagEnv()
+      const t0 = e.getClock()
+      const a0 = e.mkTouch(1, 100, 200, e.elA), b0 = e.mkTouch(2, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: [a0, b0], changedTouches: [a0] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: [a0, b0], changedTouches: [a0] })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t0 + 20, touches: [], changedTouches: [a0] })
+      expect(e.lines[1]).toContain('ph=idle why=bad_list ')
+      e.advance(1100)
+      const t2 = e.getClock()
+      const c0 = e.mkTouch(3, 100, 200, e.elA), d0 = e.mkTouch(4, 100, 260, e.elB)
+      const d0WrongT = e.mkTouch(4, 100, 260, e.elCtrl)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t2, touches: [c0, d0], changedTouches: [c0] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t2, touches: [c0, d0WrongT], changedTouches: [d0WrongT] })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t2 + 20, touches: [], changedTouches: [c0] })
+      expect(e.lines[2]).toContain('ph=idle why=bad_list ')
+      expect(e.traversed).toEqual([])
+      e.ctrl.destroy()
+    }
+    {
+      // End join: unequal timeStamp (1 ms), wrong target, duplicate end ID, and NEVER infer endpoint from a move!
+      const runBadEnd = async (finish: (e: ReturnType<typeof makeDiagEnv>, tEnd: number) => void) => {
+        const e = makeDiagEnv()
+        const a0 = e.mkTouch(1, 100, 200, e.elA), b0 = e.mkTouch(2, 100, 260, e.elB)
+        e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [a0, b0] })
+        e.advance(40)
+        // Move both 180 px right (already past minDist!) so inferring from move would falsely traverse!
+        const am = e.mkTouch(1, 280, 200, e.elA), bm = e.mkTouch(2, 280, 260, e.elB)
+        e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [am, bm] })
+        e.advance(20)
+        finish(e, e.getClock())
+        await e.flush()
+        const out = { traversed: [...e.traversed], line1: e.lines[1] ?? '' }
+        e.ctrl.destroy()
+        return out
+      }
+      // Unequal timeStamp (1 ms) on end
+      const skewEnd = await runBadEnd((e, t) => {
+        e.win.emit('touchend', { isTrusted: true, timeStamp: t, touches: [], changedTouches: [e.mkTouch(1, 280, 200, e.elA)] })
+        e.win.emit('touchend', { isTrusted: true, timeStamp: t + 1, touches: [], changedTouches: [e.mkTouch(2, 280, 260, e.elB)] })
+      })
+      expect(skewEnd.traversed).toEqual([])
+      expect(skewEnd.line1).toContain('ph=trk why=bad_end ')
+      // Wrong target on 2nd end half
+      const wrongTargetEnd = await runBadEnd((e, t) => {
+        e.win.emit('touchend', { isTrusted: true, timeStamp: t, touches: [], changedTouches: [e.mkTouch(1, 280, 200, e.elA)] })
+        e.win.emit('touchend', { isTrusted: true, timeStamp: t, touches: [], changedTouches: [e.mkTouch(2, 280, 260, e.elA)] })
+      })
+      expect(wrongTargetEnd.traversed).toEqual([])
+      expect(wrongTargetEnd.line1).toContain('ph=trk why=bad_end ')
+      // Duplicate end ID
+      const dupEnd = await runBadEnd((e, t) => {
+        e.win.emit('touchend', { isTrusted: true, timeStamp: t, touches: [], changedTouches: [e.mkTouch(1, 280, 200, e.elA)] })
+        e.win.emit('touchend', { isTrusted: true, timeStamp: t, touches: [], changedTouches: [e.mkTouch(1, 280, 200, e.elA)] })
+      })
+      expect(dupEnd.traversed).toEqual([])
+      expect(dupEnd.line1).toContain('ph=trk why=bad_end ')
+      // Orphaned 0/1 end followed by interleaving move (never infers B's final position from move!)
+      const inferMove = await runBadEnd((e, t) => {
+        e.win.emit('touchend', { isTrusted: true, timeStamp: t, touches: [], changedTouches: [e.mkTouch(1, 280, 200, e.elA)] })
+        e.win.emit('touchmove', { isTrusted: true, timeStamp: t, touches: [e.mkTouch(2, 280, 260, e.elB)] })
+      })
+      expect(inferMove.traversed).toEqual([])
+      expect(inferMove.line1).toContain('ph=trk why=bad_end ')
+    }
+
+    // 4. Phase bounds: start join INACTIVE outside idle (tracking/rejected -> extra_start, never re-tracks); end join INACTIVE outside tracking (rejected/one/idle)
+    {
+      const e = makeDiagEnv()
+      // Rejected state: 2/1 + 2/1 must NOT start tracking!
+      const s0 = e.mkTouch(1, 100, 200, e.elCtrl), s1 = e.mkTouch(2, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s0, s1], changedTouches: [s0, s1] })
+      const t2 = e.getClock() + 10
+      const p0 = e.mkTouch(3, 100, 200, e.elA), p1 = e.mkTouch(4, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t2, touches: [p0, p1], changedTouches: [p0] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t2, touches: [p0, p1], changedTouches: [p1] })
+      const t3 = t2 + 60
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t3, touches: [], changedTouches: [e.mkTouch(3, 280, 200, e.elA)] })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t3, touches: [], changedTouches: [e.mkTouch(4, 280, 260, e.elB)] })
+      await e.flush()
+      expect(e.traversed).toEqual([])
+      expect(e.lines[1]).toContain('ph=idle why=target_ctrl ')
+      e.ctrl.destroy()
+    }
+    {
+      // Tracking state: extra 2/1 + 2/1 rejects with extra_start instead of resetting/re-joining!
+      const e = makeDiagEnv()
+      const a0 = e.mkTouch(1, 100, 200, e.elA), b0 = e.mkTouch(2, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [a0, b0] })
+      const t2 = e.getClock() + 10
+      const c0 = e.mkTouch(3, 100, 200, e.elA), d0 = e.mkTouch(4, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t2, touches: [c0, d0], changedTouches: [c0] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t2, touches: [c0, d0], changedTouches: [d0] })
+      const t3 = t2 + 60
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t3, touches: [], changedTouches: [e.mkTouch(3, 280, 200, e.elA)] })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t3, touches: [], changedTouches: [e.mkTouch(4, 280, 260, e.elB)] })
+      await e.flush()
+      expect(e.traversed).toEqual([])
+      expect(e.lines[1]).toContain('ph=trk why=extra_start ')
+      e.ctrl.destroy()
+    }
+    {
+      // Lifting state: 0/1 end finishes staggered lift cleanly without holding for a second 0/1!
+      const e = makeDiagEnv()
+      const a0 = e.mkTouch(1, 100, 200, e.elA), b0 = e.mkTouch(2, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [a0, b0] })
+      e.advance(60)
+      const ae = e.mkTouch(1, 260, 200, e.elA), be = e.mkTouch(2, 260, 260, e.elB)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [ae], changedTouches: [be] })
+      e.advance(10)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [ae] })
+      await e.flush()
+      expect(e.traversed).toEqual(['k0'])
+      e.ctrl.destroy()
+    }
+
+    // 5. Earlier veto on first 2/1 half never overwritten (target_ctrl, sel, route_draft) + single getRouteRefusal + dispatch checks (token/snap_pos)
+    {
+      const e = makeDiagEnv()
+      e.setRouteWhy('route_draft')
+      e.resetRouteRefusalCalls()
+      const t0 = e.getClock()
+      const a0 = e.mkTouch(1, 100, 200, e.elA), b0 = e.mkTouch(2, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: [a0, b0], changedTouches: [a0] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: [a0, b0], changedTouches: [b0] })
+      e.advance(60)
+      const t1 = e.getClock()
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t1, touches: [], changedTouches: [e.mkTouch(1, 260, 200, e.elA)] })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t1, touches: [], changedTouches: [e.mkTouch(2, 260, 260, e.elB)] })
+      expect(e.getRouteRefusalCalls()).toBe(1)
+      expect(e.lines[1]).toContain('ph=idle why=route_draft ')
+      expect(e.traversed).toEqual([])
+      e.ctrl.destroy()
+    }
+    {
+      // Dispatch check (entry token changed before joined 0/1+0/1 end -> disp/token)
+      const e = makeDiagEnv()
+      const t0 = e.getClock()
+      const a0 = e.mkTouch(1, 100, 200, e.elA), b0 = e.mkTouch(2, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: [a0, b0], changedTouches: [a0] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: [a0, b0], changedTouches: [b0] })
+      e.setToken('owner\x00changed')
+      e.advance(60)
+      const t1 = e.getClock()
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t1, touches: [], changedTouches: [e.mkTouch(1, 260, 200, e.elA)] })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t1, touches: [], changedTouches: [e.mkTouch(2, 260, 260, e.elB)] })
+      expect(e.traversed).toEqual([])
+      expect(e.lines[1]).toContain('ph=disp why=token ')
+      e.ctrl.destroy()
+    }
+
+    // 6. Interruptions clear pending start and pending end; fresh start after orphaned 0/1 end works immediately!
+    {
+      const e = makeDiagEnv()
+      // Interruption on pending start: blur clears pending 2/1; subsequent fresh split swipe succeeds
+      const t0 = e.getClock()
+      const a0 = e.mkTouch(1, 100, 200, e.elA), b0 = e.mkTouch(2, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: [a0, b0], changedTouches: [a0] })
+      e.win.emit('blur')
+      expect(e.lines[1]).toContain('why=reset_blur ')
+      e.advance(1100)
+      const t1 = e.getClock()
+      const c0 = e.mkTouch(3, 100, 200, e.elA), d0 = e.mkTouch(4, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t1, touches: [c0, d0], changedTouches: [c0] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t1, touches: [c0, d0], changedTouches: [d0] })
+      e.advance(60)
+      // Orphaned zero-active 0/1 end (only c lifts; d's end never arrives!)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e.mkTouch(3, 260, 200, e.elA)] })
+      expect(e.traversed).toEqual([])
+      // Fresh split start arrives right after the orphaned 0/1 end -> flushes old bad_end and new swipe traverses!
+      e.advance(1100)
+      const t2 = e.getClock()
+      const f0 = e.mkTouch(5, 100, 200, e.elA), g0 = e.mkTouch(6, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t2, touches: [f0, g0], changedTouches: [f0] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t2, touches: [f0, g0], changedTouches: [g0] })
+      e.advance(60)
+      const t3 = e.getClock()
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t3, touches: [], changedTouches: [e.mkTouch(5, 260, 200, e.elA)] })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t3, touches: [], changedTouches: [e.mkTouch(6, 260, 260, e.elB)] })
+      await e.flush()
+      expect(e.traversed).toEqual(['k0'])
+      expect(e.lines[2]).toContain('ph=trk why=bad_end ')
+      // 3rd pair finished 60 ms after pair 2 flushed (< 1000 ms minGapMs), so traversal succeeded while diagnostic suppressed line 3
+      e.ctrl.destroy()
+      expect(e.lines[3]).toBe('swipe1 close why=end ts=5 te=3 p=3 rec=2 sup=1')
+    }
+    {
+      // Scroll & touchcancel on pending start and pending end
+      const e = makeDiagEnv()
+      const t0 = e.getClock()
+      const a0 = e.mkTouch(1, 100, 200, e.elA), b0 = e.mkTouch(2, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t0, touches: [a0, b0], changedTouches: [a0] })
+      e.win.emit('scroll', { timeStamp: t0 })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: t0 + 10, touches: [], changedTouches: [a0] })
+      expect(e.lines[1]).toContain('why=scroll ')
+      expect(e.lines[1]).toContain('sc=1 ')
+      e.advance(1100)
+      const t1 = e.getClock()
+      const c0 = e.mkTouch(3, 100, 200, e.elA), d0 = e.mkTouch(4, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t1, touches: [c0, d0], changedTouches: [c0] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t1, touches: [c0, d0], changedTouches: [d0] })
+      e.advance(50)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e.mkTouch(3, 260, 200, e.elA)] })
+      e.win.emit('scroll', { timeStamp: e.getClock() })
+      expect(e.lines[2]).toContain('ph=trk why=scroll ')
+      expect(e.lines[2]).toContain('sc=1 ')
+      e.advance(1100)
+      const t2 = e.getClock()
+      const f0 = e.mkTouch(5, 100, 200, e.elA), g0 = e.mkTouch(6, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t2, touches: [f0, g0], changedTouches: [f0] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: t2, touches: [f0, g0], changedTouches: [g0] })
+      e.advance(50)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e.mkTouch(5, 260, 200, e.elA)] })
+      e.win.emit('touchcancel', { isTrusted: true, timeStamp: e.getClock(), touches: [] })
+      expect(e.lines[3]).toContain('ph=trk why=cancel ')
+      expect(e.lines[3]).toContain('c=1 ')
+      expect(e.traversed).toEqual([])
+      e.ctrl.destroy()
+    }
   })
 })
