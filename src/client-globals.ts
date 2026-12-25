@@ -124,6 +124,7 @@ import {
   addDoc,
   updateDoc,
   deleteDoc,
+  deleteField,
   runTransaction,
   query,
   where,
@@ -150,6 +151,7 @@ Object.assign((firebase['firestore'] = {}), {
   addDoc,
   updateDoc,
   deleteDoc,
+  deleteField,
   runTransaction, // available to item code; the app itself uses ordinary queued writes
   query,
   where,

@@ -1092,7 +1092,7 @@
   function onCreate(e) {
     e.stopPropagation()
     e.preventDefault()
-    onDone((editorText = textarea.value), { code: 'Enter' })
+    onDone((editorText = textarea.value), { code: 'Enter', isTrusted: e?.isTrusted === true })
   }
 
   export function clear(): boolean {

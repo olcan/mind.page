@@ -20,6 +20,7 @@ import {
   setDoc,
   updateDoc,
   deleteDoc,
+  deleteField,
   where,
 } from 'firebase/firestore'
 import { deleteObject, getBytes, getMetadata, listAll, ref, uploadBytes } from 'firebase/storage'
@@ -327,6 +328,72 @@ test('kdf metadata: exact shape enforced, immutable once set, and merge refreshe
   await assertSucceeds(setDoc(doc(alice, 'users/alice'), { email: 'new@x', lastUpdateAt: 2 }, { merge: true }))
   const after = await getDoc(doc(alice, 'users/alice'))
   expect(after.data()?.kdf).toEqual({ v: 1, salt: SALT })
+})
+
+test('users nativePushV1: owner add, replace, and delete preserve kdf and sibling; foreign and blocked denied', async () => {
+  const SALT = 'BwcHBwcHBwcHBwcHBwcHBw=='
+  await env.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore()
+    await setDoc(doc(db, 'users/push-owner'), { email: 'owner@e2e.test', sibling: 'keep-me', kdf: { v: 1, salt: SALT } })
+    await setDoc(doc(db, 'users/mallory'), { email: 'm@e2e.test', sibling: 'keep-blocked', kdf: { v: 1, salt: SALT } })
+  })
+  const owner = env.authenticatedContext('push-owner').firestore()
+  const bob = env.authenticatedContext('bob').firestore()
+  const mallory = env.authenticatedContext('mallory').firestore() // seeded in blocked_users/mallory
+
+  // Owner add, replace, and delete of nativePushV1 preserve kdf and sibling
+  await assertSucceeds(updateDoc(doc(owner, 'users/push-owner'), { nativePushV1: '1!000000000000000000000000AAAAAAAAAAAAAAAAAAAAAA==' }))
+  let snap = await getDoc(doc(owner, 'users/push-owner'))
+  expect(snap.data()).toEqual({
+    email: 'owner@e2e.test',
+    sibling: 'keep-me',
+    kdf: { v: 1, salt: SALT },
+    nativePushV1: '1!000000000000000000000000AAAAAAAAAAAAAAAAAAAAAA==',
+  })
+
+  await assertSucceeds(updateDoc(doc(owner, 'users/push-owner'), { nativePushV1: '1!111111111111111111111111BBBBBBBBBBBBBBBBBBBBBB==' }))
+  snap = await getDoc(doc(owner, 'users/push-owner'))
+  expect(snap.data()?.nativePushV1).toBe('1!111111111111111111111111BBBBBBBBBBBBBBBBBBBBBB==')
+  expect(snap.data()?.kdf).toEqual({ v: 1, salt: SALT })
+  expect(snap.data()?.sibling).toBe('keep-me')
+
+  await assertSucceeds(updateDoc(doc(owner, 'users/push-owner'), { nativePushV1: deleteField() }))
+  snap = await getDoc(doc(owner, 'users/push-owner'))
+  expect('nativePushV1' in (snap.data() ?? {})).toBe(false)
+  expect(snap.data()?.kdf).toEqual({ v: 1, salt: SALT })
+  expect(snap.data()?.sibling).toBe('keep-me')
+  await assertFails(deleteDoc(doc(owner, 'users/push-owner')))
+
+  // Foreign and blocked controls: add on absent field denied, then seed a present field on both
+  // targets and verify read, replace, and delete are all denied while leaving the field intact.
+  const SEEDED_PUSH = '1!333333333333333333333333DDDDDDDDDDDDDDDDDDDDDD=='
+  const ATTACK_PUSH = '1!222222222222222222222222CCCCCCCCCCCCCCCCCCCCCC=='
+  for (const [who, db, target] of [
+    ['foreign', bob, 'users/push-owner'],
+    ['blocked-foreign', mallory, 'users/push-owner'],
+    ['blocked-own', mallory, 'users/mallory'],
+  ] as const) {
+    await assertFails(updateDoc(doc(db, target), { nativePushV1: ATTACK_PUSH })).catch(() => { throw new Error(`${who} add allowed`) })
+  }
+  await env.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore()
+    await updateDoc(doc(db, 'users/push-owner'), { nativePushV1: SEEDED_PUSH })
+    await updateDoc(doc(db, 'users/mallory'), { nativePushV1: SEEDED_PUSH })
+  })
+  for (const [who, db, target] of [
+    ['foreign', bob, 'users/push-owner'],
+    ['blocked-foreign', mallory, 'users/push-owner'],
+    ['blocked-own', mallory, 'users/mallory'],
+  ] as const) {
+    await assertFails(getDoc(doc(db, target))).catch(() => { throw new Error(`${who} read allowed`) })
+    await assertFails(updateDoc(doc(db, target), { nativePushV1: ATTACK_PUSH })).catch(() => { throw new Error(`${who} replace allowed`) })
+    await assertFails(updateDoc(doc(db, target), { nativePushV1: deleteField() })).catch(() => { throw new Error(`${who} delete allowed`) })
+  }
+  await env.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore()
+    expect((await getDoc(doc(db, 'users/push-owner'))).data()?.nativePushV1).toBe(SEEDED_PUSH)
+    expect((await getDoc(doc(db, 'users/mallory'))).data()?.nativePushV1).toBe(SEEDED_PUSH)
+  })
 })
 
 // ---- H0: history and instances are readable ONLY by their authenticated matching owner --------

@@ -45,6 +45,7 @@
     addDoc: rawAddDoc,
     updateDoc: rawUpdateDoc,
     deleteDoc: rawDeleteDoc,
+    deleteField,
     runTransaction,
     query,
     where,
@@ -125,6 +126,7 @@
     submitWithFixedWithdrawal,
   } from '../share_tags'
   import { createLastChangeController, findPreviousCopy, type LastChangeView } from '../last_change'
+  import { NATIVE_PUSH_EVENT, PUSH_MESSAGES, createNativePushController, formatPushStatus, isTrustedPushOnSubmission, parsePushCommand, readNativePushHandler } from '../native_push'
   import Editor from '../components/Editor.svelte'
   import Item from '../components/Item.svelte'
   export let items = []
@@ -2787,6 +2789,7 @@
   let headerScrolled = false
   const nativeShellAtLoad = isClient && readNativeAuthHandler(window, fixed) !== null
   let nativeAttemptStarted = false, nativePageHidden = false, nativeNeedsReload = false, authStateReceived = false
+  let confirmedUid: string | null = null
   let nativeSignIn: { id: string; phase: 'waiting' | 'submitted'; handler: NativeAuthHandler } | null = null
   let nativeSignInPhase: 'waiting' | 'submitted' | null = null
   let nativeDeferredRestoreStamp: (() => void) | null = null
@@ -5906,6 +5909,7 @@
       if (ios || android) completePendingFocus()
     }
     lastChangeController.onVisibilityChange()
+    if (document.visibilityState == 'visible') pushController.onVisibleReturn()
     if (!instance) return
     if (document.visibilityState == 'hidden') {
       instance.hidden_time = Date.now()
@@ -6180,6 +6184,7 @@
     if (useNativeShellUi) cancelWaitingNativeSignIn()
     if (window.sessionStorage.getItem('mindpage_signin_pending')) console.warn('signing out while signin pending ...')
     signingOut = true
+    pushController.onSignOut()
     if (useNativeShellUi) { dropUnsavedNotice(); modal?.close() }
 
     // blur active element as caret can show through loading div
@@ -6651,6 +6656,8 @@
 
   let expansionRerankTimer: ReturnType<typeof setTimeout> | null = null
   onDestroy(() => {
+    if (isClient) window.removeEventListener(NATIVE_PUSH_EVENT, onNativePushChange)
+    pushController.onPageDeparture()
     if (expansionRerankTimer != null) {
       clearTimeout(expansionRerankTimer)
       expansionRerankTimer = null
@@ -7600,6 +7607,43 @@
     importKey: keyBytes => importV1Key(keyBytes as Uint8Array<ArrayBuffer>, ['encrypt', 'decrypt']),
     onWarn: message => void _modal_alert(message),
   })
+  const pushController = createNativePushController({
+    ownerUid: PUBLISHER_UID,
+    now: () => Date.now(),
+    document: () => (isClient && document.defaultView === window ? document : null),
+    handler: () => (isClient ? readNativePushHandler(window, fixed) : null),
+    auth: () => (isClient && getAuth ? getAuth(firebase) : null),
+    authStateReceived: () => authStateReceived,
+    confirmedUid: () => confirmedUid,
+    actingUid: () => user?.uid ?? null,
+    signedIn: () => signedin,
+    isWritablePersonal: () => !fixed && !isSharedOrigin(hostname) && !admin && !anonymous && !readonly,
+    pageReady: () => initialized && processed && !!window['_server_confirmed'],
+    inBlockedLifecycle: () =>
+      signingIn || signInRecovery || nativeSignIn !== null || pageRecovering() || reloading || reloading_after_restore ||
+      nativeNeedsReload || clearingFirestoreCache || firestore_shutdown_prompted || ingressStopped,
+    inSignOutOrDeparture: () =>
+      signingOut || signedOut || !!(isClient && (window as unknown as RelayWindowLike)._notification_account_left),
+    kdfEnabled,
+    kdfGeneration: () => kdfSession.generation(),
+    kdfCurrent: () => kdfSession.current(),
+    profileStore: {
+      readServer: async uid => {
+        const s = await getDocFromServer(doc(getFirestore(firebase), 'users', uid))
+        return { exists: s.exists(), data: s.data() as Record<string, unknown> | undefined, fromCache: !!s.metadata?.fromCache, hasPendingWrites: !!s.metadata?.hasPendingWrites }
+      },
+      runTransaction: (uid, body) => {
+        const db = getFirestore(firebase), ref = doc(db, 'users', uid)
+        return runTransaction(db, tx => body({
+          get: async () => { const s = await tx.get(ref); return { exists: s.exists(), data: s.data() as Record<string, unknown> | undefined } },
+          update: patch => void tx.update(ref, patch),
+        }))
+      },
+      deleteSentinel: () => deleteField(),
+    },
+  })
+  const onNativePushChange = () => pushController.onPushChangeEvent()
+  if (isClient) window.addEventListener(NATIVE_PUSH_EVENT, onNativePushChange)
   // maps a session outcome for every consumer that can own or join a REQUIRED prompt (review 88
   // §2.5): 'cancelled' signs out once and rejects with the legacy message (callers often swallow
   // the rejection, which used to leave the page signed in and re-prompting per save); a
@@ -7623,6 +7667,8 @@
         throw new Error('encryption key state conflict: this device holds keys from two different phrases')
       if (outcome.reason == 'representation changed')
         throw new Error('encryption key state changed underneath this session: reload to re-evaluate')
+    } else {
+      pushController.onKeysReady(outcome.keys)
     }
     return outcome
   }
@@ -8098,6 +8144,20 @@
         }
         replaceOrReloadSignInUrl(nextUrl)
         return
+      }
+      const pushCmd = parsePushCommand(text)
+      if (pushCmd !== null) {
+        if (pushCmd === 'invalid') return alert(PUSH_MESSAGES.invalidSyntax)
+        if (!pushController.canUseBasicContext()) return alert(PUSH_MESSAGES.requiresApp)
+        if (pushCmd === 'on') {
+          if (!isTrustedPushOnSubmission(mindbox, e, return_alerts)) return alert(PUSH_MESSAGES.useCreateInMindbox)
+          if (!pushController.canEnrollNow()) return alert(PUSH_MESSAGES.requiresApp)
+          clearMindbox()
+          return (window['_mindbox_return'] = pushController.enable().then(msg => (msg ? alert(msg) : undefined), () => alert(PUSH_MESSAGES.enrollmentUnconfirmed)))
+        }
+        clearMindbox()
+        const run = pushCmd === 'off' ? pushController.disableExplicit() : pushController.status()
+        return (window['_mindbox_return'] = run.then(msg => (msg ? alert(msg) : undefined), () => alert(pushCmd === 'off' ? PUSH_MESSAGES.stopFailed : formatPushStatus('unknown', 'unverified'))))
       }
       switch (text.trim()) {
         case '/_clear_cache': {
@@ -12324,6 +12384,7 @@
     window['_server_confirmed'] = true
     init_log('server-confirmed corpus')
     resolveServerConfirmed()
+    pushController.onPageReady()
   }
   let resolveServerConfirmed: () => void = () => {}
   let latestReceipt: Receipt = { n: 0, current: false } // the latest items snapshot's receipt (src/live_signal.ts)
@@ -13098,6 +13159,7 @@
     ).then(() => {
       init_log(`initialized ${items.length} items`)
       initialized = true
+      pushController.onPageReady()
       // a traversal that arrived while the page was starting is applied now, as the popstate of the entry
       // the browser is on (its view, or its fragment when it holds no state), unless that is the entry the
       // session is on as it holds it (a restored tab can send a popstate for the entry it starts on). The
@@ -13570,7 +13632,7 @@
           background: 'confirm',
         })
       authStateReceived = false
-      let confirmedUid: string | null = null
+      confirmedUid = null
       let externalWorkAtRisk = false
       const hasDepartureWork = () => !!editorText.trim() || hasPendingUnloadWork()
       reloadAfterExternalAuth = null
@@ -13608,6 +13670,7 @@
             // a canceled reload leaves later auth transitions active.
             scrollerRemembered = false
             console.warn('auth state modified, reloading ...')
+            pushController.invalidateWork()
             externalWorkAtRisk = externalWorkAtRisk || hasDepartureWork()
             void reloadAfterExternalAuth?.(authUser?.uid ?? null)
             return
@@ -13616,6 +13679,7 @@
           // reconcile the origin-shared notification account record against the confirmed Firebase
           // uid (never the acting `anonymous` user in admin mode) before any redirect or reset
           confirmedUid = authUser?.uid ?? null
+          pushController.onFirstAuthResolved(confirmedUid)
           reloadAfterExternalAuth = createExternalAuthReloader({
             storage: localStorage,
             win: window as unknown as RelayWindowLike,
@@ -13623,6 +13687,7 @@
             invalidateKeys: () => invalidateKeyState('external auth transition'),
             onAccountLeft: () => {
               clearDeleteHolds()
+              if (confirmedUid === PUBLISHER_UID) pushController.onAccountDeparture()
               const leavePublisher = !ownCaretLeft && confirmedUid === PUBLISHER_UID
               ownCaretLeft = true
               setOwnCaret('off')
@@ -13782,6 +13847,7 @@
             // awaited (v0/offline initialization must not block on it); ineligible modes return
             // not-ready synchronously inside; readiness is observable via __kdfReady for the
             // rollout checklist
+            if (!admin && confirmedUid === PUBLISHER_UID) void pushController.pull()
             if (!admin && kdfEnabled())
               kdfSession.acquire().then(
                 outcome => {
@@ -16797,6 +16863,7 @@
     pageReturn.onReturn('pageshow', e.persisted)
   }}
   on:pagehide={onNativeSignInPageHide}
+  on:pagehide={() => pushController.onPageDeparture()}
   on:pagehide={e => pageReturn.onPageHide(e.persisted)}
   on:pagehide={dropUnsavedNotice}
   on:pagehide={retireReturn}
