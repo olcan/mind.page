@@ -1632,7 +1632,7 @@ test('selected delegated todo shows status line right of time label, hides while
   const longSavedId = (await savedId(page, '#meta_long'))!
 
   const now = Date.now()
-  const nextDec18 = new Date(new Date(now).getFullYear() + 1, 11, 18, 18, 0, 0, 0)
+  const wakeThreeDays = now + 2 * 86_400_000 + 12 * 3_600_000
   await writeStore(
     'e2e-meta-mid-store',
     `global_store_${midSavedId}`,
@@ -1663,8 +1663,8 @@ test('selected delegated todo shows status line right of time label, hides while
           epoch: 2,
           rev: 1,
           updated: now - (4 * 86_400 + 3600) * 1000,
-          wake: nextDec18.getTime(),
-          stats: { children: 3, workers: 22, cost: 61.47, sub: 12.5, since: now - 10 * 86_400_000 },
+          wake: wakeThreeDays,
+          stats: { children: 12, workers: 122, cost: 1614.7, sub: 1125, unknown: 1, since: now - 10 * 86_400_000 },
         },
       },
     },
@@ -1689,7 +1689,7 @@ test('selected delegated todo shows status line right of time label, hides while
   const midId = (await itemIdOf('#meta_grp/mid'))!
   const grpId = (await itemIdOf('#meta_grp'))!
   const childId = (await itemIdOf('#meta_grp/mid/child'))!
-  const expectedLongLine = '4d · 3c · 22w · $61.47 (sub $12.50) · wake 12/18 18:00'
+  const expectedLongLine = '4d · 12c · 122w · $1614.70+? (sub $1125.00) · wake in 3d'
   const expectedMidLine = '41m · 1w · $10.79 (sub)'
 
   const clickRow = async (widget: ReturnType<Page['locator']>, id: string, expectedQuery: string) => {
@@ -1725,6 +1725,7 @@ test('selected delegated todo shows status line right of time label, hides while
       color: ms.color,
       bg: ms.backgroundColor,
       tooltipMatchesMark: meta.getAttribute('title') === rowAge.getAttribute('title'),
+      tooltipHasNextWake: (meta.getAttribute('title') ?? '').includes('\nnext wake '),
       rowMark: [rowAge.classList.contains('wake'), rs.color, rs.backgroundColor, getComputedStyle(rowAge, '::after').backgroundColor],
     }
   }, longId)
@@ -1735,6 +1736,7 @@ test('selected delegated todo shows status line right of time label, hides while
     color: 'rgba(255, 170, 68, 0.6)',
     bg: 'rgba(0, 0, 0, 0)',
     tooltipMatchesMark: true,
+    tooltipHasNextWake: true,
     rowMark: [true, 'rgb(255, 170, 68)', 'rgba(255, 170, 68, 0.15)', 'rgb(255, 170, 68)'],
   })
   // an agent at work on the todo (it runs: the sparkle lists it then) takes the blue back on the line and the
@@ -1930,6 +1932,30 @@ test('selected delegated todo shows status line right of time label, hides while
     await page.evaluate(id => (document.querySelector(`#super-container-${id} > .time`) as any)?.__kept ?? null, midId),
     'the .time DOM node is still retained when leaving edit mode',
   ).toBe(42)
+
+  // 8) Representative minute-beat transition on the wake status line, read before the real clock
+  //    is restored (the boundary matrix lives in the Node table)
+  await clickRow(delWidget, longId, '#meta_long')
+  await expect(longMeta, 're-selecting delegated wake todo restores days-away wake label').toHaveText(expectedLongLine, { timeout: 10_000 })
+  const wakeStep = await page.evaluate(
+    async ([id, atMs]) => {
+      const realNow = Date.now
+      Date.now = () => atMs
+      try {
+        ;(window._item('#todoer') as any).eval('_sync_item_meta()')
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        const meta = document.querySelector(`#super-container-${id} > .item-meta`) as HTMLElement | null
+        return { text: meta?.textContent ?? null, hasNextWake: (meta?.getAttribute('title') ?? '').includes('\nnext wake ') }
+      } finally {
+        Date.now = realNow
+      }
+    },
+    [longId, wakeThreeDays - 21 * 60_000] as const,
+  )
+  expect(wakeStep, 'minute beat advances wake status line and keeps full local next wake in tooltip').toEqual({
+    text: '6d · 12c · 122w · $1614.70+? (sub $1125.00) · wake in 21m',
+    hasNextWake: true,
+  })
 })
 
 test('dragging a row grabbed on the right keeps bins asleep until dragged over the list, while a left grab wakes bins at once', async ({ page }) => {
@@ -9129,8 +9155,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     // and an uncleared checkin bell: mark.age.wake shows bare age with drawn clock ::after matching
     // the bell while its tooltip begins with the full stats/wake status line; bell stays whole and
     // trailing #todo clicks into MindBox
-    const projWake = new Date(Date.now() + 24 * 3600_000)
-    projWake.setHours(15, 12, 0, 0)
+    const projWake = new Date(Date.now() + 2 * 86_400_000 + 12 * 3_600_000)
     await writeStore(
       (await storeDocId(`global_store_${jkBId}`, BIN_USER, BIN_SECRET)) ?? 'e2e-bin-store-jk-b',
       `global_store_${jkBId}`,
@@ -9203,7 +9228,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
             Math.abs(clockH - bellH) <= 0.5 &&
             clockAfter.marginLeft === bellBefore.marginRight,
           ageHasTooltip: ageTitle.includes('next wake'),
-          ageTitleStartsWithFullLine: ageTitle.split('\n')[0].startsWith('5m · 3c · 5w · $41.20 (sub $12.50) · wake '),
+          ageTitleStartsWithFullLine: ageTitle.split('\n')[0] === '5m · 3c · 5w · $41.20 (sub $12.50) · wake in 3d',
           hitAgeSelf: !!hitAge && (hitAge === age || age.contains(hitAge)),
           bellText: bell.textContent ?? '',
           bellInRow:
@@ -9409,7 +9434,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
                 Math.abs(clockH - bellH) <= 0.5 &&
                 clockAfter.marginLeft === bellBefore.marginRight,
               ageHasTooltip: ageTitle.includes('next wake'),
-              ageTitleStartsWithFullLine: ageTitle.split('\n')[0].startsWith('5m · 3c · 5w · $41.20 (sub $12.50) · wake '),
+              ageTitleStartsWithFullLine: ageTitle.split('\n')[0] === '5m · 3c · 5w · $41.20 (sub $12.50) · wake in 3d',
               hitAgeSelf: !!hitAge && (hitAge === age || age.contains(hitAge)),
               bellText: bell.textContent ?? '',
               bellInRow:
