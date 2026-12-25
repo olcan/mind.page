@@ -58,9 +58,12 @@ and the dev server (`npm run dev`) are independent and can run concurrently.
 ## Tests
 
 Tests run as fourteen projects (see `playwright.config.ts`): `unit` (no browser) and thirteen browser
-LANES — `chromium` (the shared-fixture baseline lane: not read-only, its server tests mutate
-anonymous and prerender state its render tests inspect, which is why it stays serial inside),
-`admin`, `editor`, `bridge`, `renderer`, `propagation`, `personal`, `editor2`, `contract`, `tasks`, `lifecycle`, `editor3` and `editor4` — each capped to one worker,
+LANES — `chromium` (the shared-fixture baseline lane, including `server` and
+`render`: not read-only, its server tests mutate anonymous and prerender state its render tests
+inspect, which is why it stays serial inside), `admin` (with `tasks2.spec.ts`), `editor`, `bridge`,
+`renderer` (with `scroller_trial.spec.ts` and `toolbar_look.spec.ts`), `propagation`, `personal`
+(with `layout.spec.ts`), `editor2`, `contract` (with `tasks3.spec.ts`), `tasks` (`tasks.spec.ts`),
+`lifecycle`, `editor3` (with `talker.spec.ts`) and `editor4` — each capped to one worker,
 all running at once (one worker per project). Lanes no longer depend on each other: each has its
 own project id and its own copy of the seed, so there is no chain and nothing for `--no-deps` to
 skip; naming one spec runs only its rows (every lane's server still starts and every lane's
@@ -111,6 +114,12 @@ own Firestore project (`helpers.ts`: `adminAuth()` vs `admin()`/`firestore()`).
   Playwright makes it: every spec file goes to exactly one lane, every lane gets one, and the unit
   project reads `tests/unit` alone. A spec file that holds no test still passes it: the rows
   themselves are compared with `npx playwright test --list`.
+- `tasks.spec.ts`, `tasks2.spec.ts`, `tasks3.spec.ts` - the serial todoer suite split across three
+  files (20 / 11 / 18 rows) sharing `tasks_helpers.ts`, assigned to `tasks`, `admin`, and `contract`
+  respectively so the browser gate rebalances across the existing 13 lanes. Run all three together
+  with `tests/e2e/run.sh 'tests/e2e/tasks(2|3)?\.spec\.ts$'` (running `tests/e2e/tasks.spec.ts` or
+  `--project tasks` alone selects only file one's 20 rows). Each file preserves `serial`, `300_000`
+  timeout, `hasTouch: true`, and its own partitioned `beforeAll`/`afterAll` account cleanup.
 - `personal.spec.ts` - a regular account (`alice_e2e`): the first sign-in copies the welcome item
   and prompts for a new secret phrase, items are then stored as `cipher` with `text` and `attr`
   nulled, reloading decrypts silently, a new device is prompted for the phrase and a wrong one can

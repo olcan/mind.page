@@ -78,7 +78,7 @@ const lane = (name: string, extra: object) => ({
 // lane with its own port and its own project id on the shared emulators, so the lanes overlap
 // freely and only the rows inside a lane are serial (a one-worker cap per project)
 const WRITE_SPECS =
-  /(admin|admin_live|editor|editor2|editor3|editor4|personal|bridge|store_propagation|sparkle|key_buttons|vault_renderer|renderer_contract|tasks|lifecycle|target_reuse_gc)\.spec\.ts/
+  /(admin|admin_live|editor|editor2|editor3|editor4|personal|layout|bridge|store_propagation|sparkle|key_buttons|vault_renderer|scroller_trial|toolbar_look|renderer_contract|tasks|tasks2|tasks3|lifecycle|target_reuse_gc|talker)\.spec\.ts/
 
 export default defineConfig({
   testDir: 'tests',
@@ -100,27 +100,31 @@ export default defineConfig({
     // deadlock should fail fast inside the full gate too; browser projects keep the long default
     { name: 'unit', testDir: 'tests/unit', workers: 1, timeout: 5_000 },
     lane('chromium', { testIgnore: WRITE_SPECS }),
-    lane('admin', { testMatch: /admin(_live)?\.spec\.ts/ }),
+    // admin fixtures plus the second serial tasks slice (dedicated personal accounts beside admin's anonymous writes)
+    lane('admin', { testMatch: /(admin(_live)?|tasks2)\.spec\.ts/ }),
     lane('editor', { testMatch: /editor\.spec\.ts/ }),
     lane('bridge', { testMatch: /bridge\.spec\.ts/ }),
-    lane('renderer', { testMatch: /vault_renderer\.spec\.ts/ }),
+    // vault_renderer plus scroller_trial and toolbar_look (kept together, away from personal's Alice and editor's mutated anonymous corpus)
+    lane('renderer', { testMatch: /(vault_renderer|scroller_trial|toolbar_look)\.spec\.ts/ }),
     // with the #vault item's sparkle rows over an account of their own (a short lane, and no lane more),
     // and the #key_buttons item's row over the lane's anonymous account, which the other two leave alone
     lane('propagation', { testMatch: /(store_propagation|sparkle|key_buttons)\.spec\.ts/ }),
-    lane('personal', { testMatch: /personal\.spec\.ts/ }),
+    // personal plus layout (distinct documents/keys under crawl_e2e: trap vs e2e_init_stale)
+    lane('personal', { testMatch: /(personal|layout)\.spec\.ts/ }),
     // the two longest lanes split in two (see tests/e2e/README.md): the editor's self-contained long rows
     // and the admin lane's renderer contract row run beside the rest of their suites
     lane('editor2', { testMatch: /editor2\.spec\.ts/ }),
-    lane('contract', { testMatch: /renderer_contract\.spec\.ts/ }),
-    // the todoer rows: the task agents' over a dedicated account; a launch's history, a reload's and a sign-out's over one of their own each
+    // renderer_contract plus the third serial tasks slice (dedicated personal accounts beside contract's anonymous writes)
+    lane('contract', { testMatch: /(renderer_contract|tasks3)\.spec\.ts/ }),
+    // the todoer suite's first serial slice (rows 1-20; tasks2 runs on admin and tasks3 on contract)
     lane('tasks', { testMatch: /tasks\.spec\.ts/ }),
     // the page-cache restore rows: they write as admin, reload the page, and one of them kills the
     // page's Firestore client with a real pagehide
     lane('lifecycle', { testMatch: /(lifecycle|target_reuse_gc)\.spec\.ts/ }),
     // the editor suite's later rows, cut in two more lanes in their order (2026-11-21, see tests/e2e/README.md):
-    // Down with two modifiers to the stops, then the width row to the end; each lane's first row creates the
-    // navigation row's items that its rows name
-    lane('editor3', { testMatch: /editor3\.spec\.ts/ }),
+    // Down with two modifiers to the stops (with talker's dedicated users beside editor3's anonymous fixtures),
+    // then the width row to the end; each lane's first row creates the navigation row's items that its rows name
+    lane('editor3', { testMatch: /(editor3|talker)\.spec\.ts/ }),
     lane('editor4', { testMatch: /editor4\.spec\.ts/ }),
   ],
   // one server per lane, started by playwright (see the lane note above). FIREBASE_CONFIG (set by
