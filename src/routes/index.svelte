@@ -5850,6 +5850,23 @@
   let lastWakeRestartAt = -Infinity
   let nudgingOnline = false // skips our own onOnline while a synthetic `online` event restarts Firestore
   let wakeHideUnsent: WakeUnsent | undefined, wakeAttemptUnsent: { hide?: WakeUnsent; woke: WakeUnsent } | undefined
+  let pushProfileReadsInFlight = 0
+  const wakeTrace = isClient
+    ? createWakeTrace({
+        warn: warnDiagnostic,
+        env: () => ({
+          shell: nativeShellAtLoad,
+          platform: navigator.platform,
+          standalone: (navigator as { standalone?: unknown }).standalone,
+        }),
+      })
+    : null
+  const noteWake = (fn: (t: WakeTrace) => void) => {
+    if (!wakeTrace) return
+    try {
+      fn(wakeTrace)
+    } catch {}
+  }
   const ownWrites = createOwnWriteTracker()
   const pageRecovering = () => pageReturn.hasPendingHide() || !!recoveryPrompt || reloading || reloading_after_restore
   let syncSignState: SyncSignState | null = null
@@ -5891,7 +5908,13 @@
       hiddenOwes: hiddenPersistence.owesAny(),
       recovering: pageRecovering(),
     }),
-    alone: () => queryTabLocks().then(wakeNudgeAloneFromLocks),
+    alone: () => {
+      const q = queryTabLocks()
+      const res = q.then(wakeNudgeAloneFromLocks)
+      noteWake(t => t.onLockQuery(q))
+      return res
+    },
+    onSlow: () => noteWake(t => t.onSlow(pushProfileReadsInFlight > 0)),
     onRecord: (facts, trigger) => {
       window['_wake_nudge'] = facts
       if (instance) instance.wakes = appendWakeHistory(instance.wakes, facts, wakeAttemptUnsent, trigger)
@@ -5923,6 +5946,8 @@
     ownWriteAge: () => ownWrites.age(Date.now()),
   })
   function onVisibilityChange() {
+    const visAt = Date.now()
+    noteWake(t => t.onVisibility(document.visibilityState == 'hidden'))
     if (document.visibilityState == 'hidden') faultNotes.hidden()
     else faultNotes.visible()
     if (document.visibilityState == 'hidden') {
@@ -5961,12 +5986,14 @@
     // unwrapped: the nudge's / probe's own read must not hold its own restart; fresh random id
     // under items per call (like serverCheck.ask) because repeating one document reuses a cached
     // target record with an old sequence number, which GC can evict before primary takes it up
+    const readAt = Date.now()
     const read = nudge != 'none' ? rawGetDocFromServer(doc(collection(getFirestore(firebase), 'items'))) : undefined
     if (read) syncSign.onWakeStart(read)
     if (due) void probeLiveness(due, read)
     if (read) {
       wakeAttemptUnsent = { ...(hide ? { hide } : {}), woke: { ops: serverOpsInFlight, owes: hiddenPersistence.owesAny() } }
       wakeNudge.start(hiddenMs, read, nudge == 'nudge')
+      noteWake(t => t.onWakeStart(visAt, readAt, read))
     }
     updateSyncSign()
   }
@@ -5983,6 +6010,7 @@
     }, RESUME_ONLINE_GRACE_MS)
   }
   function onOffline() {
+    noteWake(t => t.onCancel('off'))
     resumeSchedule.invalidate() // a pending attempt's read can only fail or time out now; the check stays
     wakeNudge.cancel()
     syncSign.setOnline(false)
@@ -5996,7 +6024,10 @@
   if (isClient) window['_server_check'] = () => (serverCheck ? serverCheck.check() : Promise.resolve(false))
   async function probeLiveness(hiddenMs: number, sharedRead?: Promise<unknown>): Promise<ProbeOutcome | 'stale'> {
     if (!instanceId) return 'error' // before sign-in there is no record to read (and no stream to lose)
-    if (!sharedRead) wakeNudge.cancel() // standalone probe takes over: drop any older nudge before starting a new check
+    if (!sharedRead) {
+      noteWake(t => t.onCancel('can'))
+      wakeNudge.cancel() // standalone probe takes over: drop any older nudge before starting a new check
+    }
     const attempt = resumeSchedule.begin() // a fresh attempt with a fresh deadline (never joining an older one)
     const started = Date.now()
     const deadline = Number(window['_probe_timeout_ms']) || RESUME_PROBE_TIMEOUT_MS
@@ -7668,8 +7699,13 @@
     kdfCurrent: () => kdfSession.current(),
     profileStore: {
       readServer: async uid => {
-        const s = await getDocFromServer(doc(getFirestore(firebase), 'users', uid))
-        return { exists: s.exists(), data: s.data() as Record<string, unknown> | undefined, fromCache: !!s.metadata?.fromCache, hasPendingWrites: !!s.metadata?.hasPendingWrites }
+        pushProfileReadsInFlight++
+        try {
+          const s = await getDocFromServer(doc(getFirestore(firebase), 'users', uid))
+          return { exists: s.exists(), data: s.data() as Record<string, unknown> | undefined, fromCache: !!s.metadata?.fromCache, hasPendingWrites: !!s.metadata?.hasPendingWrites }
+        } finally {
+          pushProfileReadsInFlight--
+        }
       },
       runTransaction: (uid, body) => {
         const db = getFirestore(firebase), ref = doc(db, 'users', uid)
@@ -11957,6 +11993,7 @@
   import { stepKeptTimes } from '../kept_times'
   import { isEmulatorLocation } from '../e2e_lanes.js'
   import { matchAuthRefusalTarget, maybePassThroughAuthRefusal, parseFetchTarget, resolveFetchMethod, shouldPassThroughFetchError } from '../fetch_policy'
+  import { createWakeTrace, type WakeTrace, type WakeTraceFetchHandle } from '../wake_trace'
   import { buildSignInTrialUrl, createNativeAuthId, isAllowedNativeSignInUrl, isPromiseLike, nativeSignInFailureMessage, parseNativeSignInReply, readNativeAuthHandler, resolveSignInConfig, resolveStartupAuthState, safeAuthErrorCode, type NativeAuthErrorWord, type NativeAuthHandler, type SignInConfig, type SignInParamValue } from '../signin_trial'
   import { createDeleteHoldController, holdOwnerDelete } from '../delete_hold'
   import { freeChildSuffix, freeName, labeledText, nameLabel, nameRefusal } from '../item_name'
@@ -12548,6 +12585,10 @@
           window['_server_current'] = true
           syncSign.onApplied(receipt)
           if (confirmsServer) hiddenPersistence.retryUnavailable()
+        })
+      if (wakeTrace && receipt.current)
+        void lease.done.then(() => {
+          noteWake(t => t.onServerApplied(receipt.n, outcome == 'seal' && !ingressStopped))
         })
     }
     return { settle, revoke, lease }
@@ -13365,6 +13406,7 @@
       const sentAt = instance.update_time
       const write = rawSetDoc(doc(getFirestore(firebase), 'instances', instanceId), instance)
       ownWrites.track(write, sentAt)
+      noteWake(t => t.onInstanceWrite(write))
       write.catch(console.error).finally(() => {
         setTimeout(task, 1000 * 60) // update again in ~60 (+setDoc time)
       })
@@ -14570,6 +14612,9 @@
               // state that was never applied
               stopIngress('sync disabled')
               return
+            }
+            if (!firstSnapshot && !facts.fromCache) {
+              noteWake(t => t.onServerReceipt(latestReceipt.n, facts.changeCount > 0))
             }
             if (action == 'ignore_metadata_only') {
               // no data changes, but a server confirmation can still grant authority (e.g. the
@@ -16463,7 +16508,22 @@
         headers.set(PROXY_OPT_IN_HEADER, secret)
         init = { ...init, headers }
       }
-      const resp = await _fetch(input, init, ...rest)
+      let traceReq: WakeTraceFetchHandle | null = null
+      try {
+        traceReq = wakeTrace?.onFetchStart(target, method, usingEmulators) ?? null
+      } catch {}
+      let resp: Response
+      try {
+        resp = await _fetch(input, init, ...rest)
+      } catch (err) {
+        try {
+          traceReq?.onReject()
+        } catch {}
+        throw err
+      }
+      try {
+        traceReq?.onResponse(resp.status)
+      } catch {}
       if (!resp.ok) {
         // pass through an unread HTTP 400 on the initial Firestore WebChannel backchannel (AID=0)
         // so WebChannel reopens a dead brand-new SID immediately instead of retrying for 15-45 s;

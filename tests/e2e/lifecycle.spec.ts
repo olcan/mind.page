@@ -7,6 +7,8 @@ import { focusMindbox, mindbox } from './editor_helpers.js'
 import { ADMIN, ALICE, FAKE_GITHUB_TOKEN, adminAuth, customToken, firestore, install, interceptMindItems, laneProjectId, loadAdmin, loadAnonymous, loadUser, secretFor, waitForApp, waitWritesSettled, type TestUser } from './helpers.js'
 import { savedId } from './editor_helpers.js'
 import { isEmulatorChannel400, timeoutWithWait } from './lifecycle_helpers.js'
+import { sanitizeText } from '../../src/console_record.js'
+import { WAKE_TRACE_END_MS } from '../../src/wake_trace.js'
 
 // the PAGE-CACHE RESTORE (see src/page_lifecycle.ts and onPageShow in index.svelte): the browser
 // fires pagehide when it parks a page in its back/forward cache (a back navigation; on iOS every
@@ -1527,6 +1529,8 @@ async function installSilentCut(page: Page) {
   let stopped = false
   let handshakes = 0
   let failedHandshakes = 0
+  let refuseDeadGetStatus: number | null = null
+  let refusedDeadGets = 0
   let targetFails = 0
   let resolveFails: (() => void) | null = null
   let heldGetReady = false
@@ -1543,6 +1547,7 @@ async function installSilentCut(page: Page) {
     flushNow: () => void
     detachToHold: () => void
     failNow: () => void
+    noopNow: () => void
   }
   let activeGet: ActiveGet | null = null
 
@@ -1577,6 +1582,7 @@ async function installSilentCut(page: Page) {
           .catch(() => {})
       }
       if (armed && sid && sid === deadSid) {
+        if (refuseDeadGetStatus !== null) return route.continue().catch(() => {})
         heldDeadRoutes.push(route)
         return
       }
@@ -1615,6 +1621,22 @@ async function installSilentCut(page: Page) {
         .catch(() => {})
     }
     if (armed && sid === deadSid) {
+      if (refuseDeadGetStatus !== null && params.get('RID') === 'rpc') {
+        refusedDeadGets++
+        const origin = req.headers()['origin'] || new URL(page.url()).origin
+        return route
+          .fulfill({
+            status: refuseDeadGetStatus,
+            headers: {
+              'content-type': 'text/plain; charset=utf-8',
+              'access-control-allow-origin': origin,
+              'access-control-allow-credentials': 'true',
+              vary: 'Origin',
+            },
+            body: 'Unknown SID',
+          })
+          .catch(() => {})
+      }
       heldDeadRoutes.push(route)
       markHeldGet()
       return
@@ -1724,6 +1746,23 @@ async function installSilentCut(page: Page) {
           })
           .catch(() => {})
       },
+      noopNow: () => {
+        if (finished) return
+        finished = true
+        clearTimeout(flushTimer)
+        if (activeGet?.route === route) activeGet = null
+        reqOut.destroy()
+        const origin = req.headers()['origin'] || new URL(page.url()).origin
+        const nextAid = Number(params.get('AID') || 0) + 1
+        const frame = JSON.stringify([[nextAid, ['noop']]])
+        void route
+          .fulfill({
+            status: 200,
+            headers: { 'content-type': 'text/plain; charset=utf-8', 'access-control-allow-origin': origin, 'access-control-allow-credentials': 'true' },
+            body: `${frame.length}\n${frame}`,
+          })
+          .catch(() => {})
+      },
     }
     activeGet = entry
   })
@@ -1773,17 +1812,86 @@ async function installSilentCut(page: Page) {
       released = true
       for (const r of heldNewRoutes.splice(0)) void r.continue().catch(() => {})
     },
+    holdForRefusal() {
+      armed = true
+      released = true
+      refuseDeadGetStatus = null
+      refusedDeadGets = 0
+      deadSid = currentSid
+      if (activeGet && activeGet.sid === deadSid) {
+        if (activeGet.hasData()) activeGet.flushNow()
+        else activeGet.detachToHold()
+      }
+    },
+    refuseHeldGets(status: number) {
+      refuseDeadGetStatus = status
+      if (activeGet && activeGet.sid === deadSid) activeGet.noopNow()
+      for (const r of heldDeadRoutes.splice(0)) {
+        const req = r.request()
+        if (req.method() === 'GET') {
+          const origin = req.headers()['origin'] || new URL(page.url()).origin
+          const nextAid = Number(new URL(req.url()).searchParams.get('AID') || 0) + 1
+          const frame = JSON.stringify([[nextAid, ['noop']]])
+          void r
+            .fulfill({
+              status: 200,
+              headers: {
+                'content-type': 'text/plain; charset=utf-8',
+                'access-control-allow-origin': origin,
+                'access-control-allow-credentials': 'true',
+              },
+              body: `${frame.length}\n${frame}`,
+            })
+            .catch(() => {})
+        } else {
+          void r.continue().catch(() => {})
+        }
+      }
+    },
+    restoreProxied() {
+      armed = false
+      failing = false
+      failNewHandshakes = false
+      stallNewAfterOpen = false
+      stalledNewSid = null
+      refuseDeadGetStatus = null
+      released = true
+      deadSid = null
+      for (const r of heldDeadRoutes.splice(0)) {
+        const req = r.request()
+        if (req.method() === 'GET') {
+          const origin = req.headers()['origin'] || new URL(page.url()).origin
+          const aid = Number(new URL(req.url()).searchParams.get('AID') || 0)
+          const frame = JSON.stringify([[aid, ['noop']]])
+          void r
+            .fulfill({
+              status: 200,
+              headers: {
+                'content-type': 'text/plain; charset=utf-8',
+                'access-control-allow-origin': origin,
+                'access-control-allow-credentials': 'true',
+              },
+              body: `${frame.length}\n${frame}`,
+            })
+            .catch(() => {})
+        } else {
+          void r.continue().catch(() => {})
+        }
+      }
+      for (const r of heldNewRoutes.splice(0)) void r.continue().catch(() => {})
+    },
     restore() {
       armed = false
       failing = false
       failNewHandshakes = false
       stallNewAfterOpen = false
       stalledNewSid = null
+      refuseDeadGetStatus = null
       released = true
       deadSid = null
       for (const r of [...heldDeadRoutes.splice(0), ...heldNewRoutes.splice(0)]) void r.continue().catch(() => {})
     },
-    stats: () => ({ deadSid, handshakes, stalledNewSid }),
+    stats: () => ({ deadSid, currentSid, hasActiveGet: activeGet !== null, handshakes, stalledNewSid, refusedDeadGets }),
     async stop() {
       stopped = true
       if (activeGet) {
@@ -5539,6 +5647,311 @@ test('auth refusal departure: holds top-box draft and publisher edit, and auto-r
       await page.unroute(tokenUrl).catch(() => {})
     }
   })
+})
+
+test('wake trace: slow return emits one bounded wake1 line with held write untouched, silent on fast return, and counts later-AID Listen GET 400s', async ({
+  page,
+}) => {
+  await asPhoneApp(page)
+  const suffix = String(Date.now())
+  const itemId = `e2e_wake_trace_write_${suffix}`
+  const replyId = `e2e_wake_trace_reply_${suffix}`
+  const LABEL = `#${itemId}`
+  const REPLY_LABEL = `#${replyId}`
+  const INITIAL = `${LABEL}\ninitial`
+  const X = `${LABEL}\nclient edit X`
+  const Y = `${LABEL}\nother writer edit Y`
+  const REPLY_V1 = `${REPLY_LABEL}\nreply v1`
+  const REPLY_V2 = `${REPLY_LABEL}\nreply v2 arrived`
+  await writeAliceItem(itemId, INITIAL)
+  await writeAliceItem(replyId, REPLY_V1)
+
+  const cut = await installSilentCut(page)
+  const writeAck = await installWriteAckHold(page, itemId)
+  const { decryptWithSecret } = await import('../../src/crypto.js')
+  const serverText = async (id: string) => {
+    const snap = await firestore().doc(`items/${id}`).get()
+    expect(snap.exists, `item ${id} exists on server`).toBe(true)
+    return JSON.parse(await decryptWithSecret(snap.data()!.cipher, secretFor(ALICE, PHRASE))).text as string
+  }
+
+  const WAKE1_RE =
+    /^wake1 v=\d{1,13} r=(?:\d{1,5}|-) a=(?:\d{1,5}|-) s=(?:\d{1,5}|-) p=(?:\d{1,5}|-) k=[cm-] end=(?:ok|err|lim|hide|off|can) sh=[01] pl=(?:iph|ipa|ipo|mac|win|lin|oth) st=[01u] w=(?:[1-9]\d?|-|u) pr=[01-] iw=(?:-|[pe]|\d{1,5}) ch=(?:-|[LW][GPO][ilto][sn](?:2|3|400|4x|5x|ox|e|u):[1-9]\d{0,2}(?:,[LW][GPO][ilto][sn](?:2|3|400|4x|5x|ox|e|u):[1-9]\d{0,2})*(?:,\+[1-9]\d{0,2})?)$/
+
+  const parseWake1 = (line: string) => {
+    const fields: Record<string, string> = {}
+    for (const part of line.slice('wake1 '.length).split(' ')) {
+      const idx = part.indexOf('=')
+      if (idx > 0) fields[part.slice(0, idx)] = part.slice(idx + 1)
+    }
+    return fields
+  }
+
+  const pageErrors: string[] = []
+  const jsConsoleErrors: string[] = []
+  const unexpectedResourceErrors: string[] = []
+  const warnLines: string[] = []
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+  const projectId = laneProjectId()
+  let cleanupRefusals = 0
+
+  try {
+    await loadReturning(page)
+    const instanceId = await instanceRecorded(page)
+    await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', LABEL), { timeout: 15_000 }).toBe(INITIAL)
+    await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', REPLY_LABEL), { timeout: 15_000 }).toBe(REPLY_V1)
+    await waitForStartupSettled(page)
+
+    const browserNow = () => page.evaluate(() => Date.now())
+    // Runs in default old (Body) layout
+    expect(
+      await page.evaluate(() => [window._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
+      'runs in default Body layout'
+    ).toEqual(['body', null])
+
+    const beforeInit = await page.evaluate(() => window._init_time)
+    page.on('pageerror', e => pageErrors.push(e.message))
+    page.on('console', msg => {
+      if (msg.type() === 'warning') warnLines.push(msg.text())
+      if (msg.type() !== 'error') return
+      const loc = msg.location()
+      if (msg.args().length > 0) {
+        jsConsoleErrors.push(msg.text())
+        return
+      }
+      if (isEmulatorChannel400({ text: msg.text(), location: loc, argsCount: 0 }, { emulatorHost, projectId })) return
+      // WebKit formats network-level 400 resource errors with slightly different status text
+      if (
+        msg.text().includes('status of 400') &&
+        loc.url.startsWith(`http://${emulatorHost}/google.firestore.v1.Firestore/`) &&
+        loc.url.includes('RID=rpc')
+      ) {
+        return
+      }
+      unexpectedResourceErrors.push(loc.url ? `${msg.text()} (${loc.url})` : msg.text())
+    })
+
+    let phase3Sid: string | null = null
+    let phase3Browser400s = 0
+    page.on('response', resp => {
+      if (!phase3Sid || resp.status() !== 400 || resp.request().method() !== 'GET') return
+      try {
+        const u = new URL(resp.url())
+        const sids = u.searchParams.getAll('SID')
+        const rids = u.searchParams.getAll('RID')
+        const aids = u.searchParams.getAll('AID')
+        if (
+          u.pathname === '/google.firestore.v1.Firestore/Listen/channel' &&
+          sids.length === 1 &&
+          sids[0] === phase3Sid &&
+          rids.length === 1 &&
+          rids[0] === 'rpc' &&
+          aids.length === 1 &&
+          /^[1-9]\d*$/.test(aids[0]) &&
+          !u.searchParams.getAll('TYPE').some(t => t.toLowerCase() === 'terminate')
+        ) {
+          void resp.finished().then(
+            () => {
+              phase3Browser400s++
+            },
+            () => {}
+          )
+        }
+      } catch {}
+    })
+
+    const wake1Lines = () => warnLines.filter(l => l.startsWith('wake1 '))
+
+    // Phase 1: held Write acknowledgement + silent Listen cut + changed reply + recovery
+    const p1Start = await browserNow()
+    await cut.arm()
+    cut.release()
+    const phase1Sid = cut.stats().deadSid
+    const handshakesAtCut = cut.stats().handshakes
+    writeAck.hold()
+
+    await page.evaluate(([l, t]) => void window._item(l, true)!.write(t, ''), [LABEL, X] as const)
+    await expect.poll(() => serverText(itemId), { timeout: 10_000 }).toBe(X)
+    expect(await saveState(page, LABEL), 'client save is still awaiting acknowledgement').toEqual({
+      saving: true,
+      savedText: INITIAL,
+    })
+    expect(writeAck.posts(), 'write sent once so far').toBe(1)
+
+    await writeAliceItem(itemId, Y)
+    await writeAliceItem(replyId, REPLY_V2)
+
+    await page.evaluate(() => {
+      ;(window as any).__e2e_online_dispatches = 0
+      window.addEventListener('online', () => (window as any).__e2e_online_dispatches++)
+    })
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 8_000 }).toBe('held')
+    const nudge1 = await page.evaluate(() => window._wake_nudge!)
+    expect(wake1Lines(), 'no wake1 line before read settles, limit, or hide').toEqual([])
+
+    cut.restoreProxied()
+    await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', REPLY_LABEL), { timeout: 15_000 }).toBe(
+      REPLY_V2
+    )
+    // Confirm read settled BEFORE releasing the held Write acknowledgement so f1.iw is deterministic
+    await expect.poll(() => page.evaluate(() => window._wake_nudge_measure?.late?.outcome ?? null), { timeout: 15_000 }).toBe(
+      'ok'
+    )
+    writeAck.release()
+    await expect.poll(() => saveState(page, LABEL), { timeout: 15_000 }).toEqual({ saving: false, savedText: Y })
+    const p1End = await browserNow()
+    expect(await serverText(itemId), 'server stays at Y (held write not replayed)').toBe(Y)
+    expect(writeAck.posts(), 'write sent once only').toBe(1)
+    expect(cut.stats().handshakes, 'no Listen stream restart').toBe(handshakesAtCut)
+    expect(await page.evaluate(() => (window as any).__e2e_online_dispatches), 'zero synthetic online dispatches').toBe(0)
+
+    const assertPhase1Line = (line1: string) => {
+      expect(line1.length, 'line1 strictly under 200 chars').toBeLessThan(200)
+      expect(sanitizeText(line1), 'line1 passes console_record sanitizeText unchanged').toBe(line1)
+      expect(line1, 'line1 matches strict wake1 grammar').toMatch(WAKE1_RE)
+      for (const bad of [phase1Sid ?? 'NO_SID', ALICE.uid, '127.0.0.1', 'http', itemId, replyId, 'Firestore']) {
+        expect(line1, `line1 omits ${bad}`).not.toContain(bad)
+      }
+      const f1 = parseWake1(line1)
+      expect(f1.end).toBe('ok')
+      expect(f1.sh).toBe('0')
+      expect(f1.pl).toBe('iph')
+      expect(f1.st).toBe('1')
+      expect(f1.pr).toBe('0')
+      expect(f1.iw, 'instances write cannot show fulfilled while Write ACK is held').toMatch(/^(?:p|-)$/)
+      expect(Number(f1.a), 'read answer past 3s mark').toBeGreaterThanOrEqual(2_500)
+      expect(f1.k, 'first non-cache receipt carried doc changes').toBe('c')
+      expect(Number(f1.s), 'receipt time recorded').toBeGreaterThanOrEqual(2_500)
+      expect(Number(f1.p), 'ordered apply >= receipt').toBeGreaterThanOrEqual(Number(f1.s))
+      expect(f1.ch, 'Listen channel activity recorded').toMatch(/L[GPO][ilto][sn]/)
+    }
+    if (p1End < WAKE_TRACE_END_MS) {
+      await expect.poll(() => wake1Lines().length, { timeout: 5_000 }).toBe(1)
+      assertPhase1Line(wake1Lines()[0])
+    } else if (p1Start >= WAKE_TRACE_END_MS) {
+      await page.evaluate(() => new Promise(r => setTimeout(r, 200)))
+      expect(wake1Lines(), 'zero wake1 lines at or after end date').toEqual([])
+    } else {
+      await page.evaluate(() => new Promise(r => setTimeout(r, 200)))
+      expect(wake1Lines().length, 'straddling Phase 1 emits at most 1 wake1 line').toBeLessThanOrEqual(1)
+      if (wake1Lines().length === 1) assertPhase1Line(wake1Lines()[0])
+    }
+
+    // warnDiagnostic bypasses item consoleLog / get_log and adds no field to instance.wakes
+    const itemLog = await page.evaluate(
+      l => (window._item(l, true) as any).get_log({ since: 0, level: 'warn', source: 'any' }) as string[],
+      REPLY_LABEL
+    )
+    expect(itemLog.filter(l => l.includes('wake1 ')), 'wake1 stays out of item get_log').toEqual([])
+    await expect.poll(async () => (await instanceRecord(instanceId)).wakes?.length ?? 0, { timeout: 10_000 }).toBeGreaterThanOrEqual(1)
+    const wakeKeys = Object.keys((await instanceRecord(instanceId)).wakes[0]).sort()
+    for (const k of wakeKeys) {
+      expect(['dry', 'hidden_ms', 'hide', 'late', 'ms', 'outcome', 'reason', 'time', 'trigger', 'woke']).toContain(k)
+    }
+
+    // Phase 2: fast healthy return (<3s) emits zero additional wake1 lines
+    const countAfterP1 = wake1Lines().length
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    await expect
+      .poll(
+        () => page.evaluate(prev => (window._wake_nudge && window._wake_nudge.time > prev ? window._wake_nudge.outcome : null), nudge1.time),
+        { timeout: 10_000 }
+      )
+      .toBe('ok')
+    const nudge2 = await page.evaluate(() => window._wake_nudge!)
+    await page.evaluate(() => new Promise(r => setTimeout(r, 150)))
+    expect(wake1Lines().length, 'fast return emits no wake1 line').toBe(countAfterP1)
+
+    // Phase 3: later-AID Listen backchannel GET HTTP 400 on pre-hide SID crosses 3s and closes on hide
+    const beforeP3 = wake1Lines().length
+    await expect.poll(() => cut.stats().hasActiveGet, { timeout: 10_000 }).toBe(true)
+    cut.holdForRefusal()
+    phase3Sid = cut.stats().deadSid
+    expect(phase3Sid, 'captured pre-hide Listen SID in test harness').toBeTruthy()
+    const p3Start = await browserNow()
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    cut.refuseHeldGets(400)
+    await expect
+      .poll(
+        () => page.evaluate(prev => (window._wake_nudge && window._wake_nudge.time > prev ? window._wake_nudge.outcome : null), nudge2.time),
+        { timeout: 10_000 }
+      )
+      .toBe('held')
+    const nudge3 = await page.evaluate(() => window._wake_nudge!)
+    // Healthy Write stream acknowledges the post-slow instances write while Listen GETs return 400
+    await expect
+      .poll(async () => ((await instanceRecord(instanceId)).wakes ?? []).some((w: { time?: number }) => w.time === nudge3.time), {
+        timeout: 10_000,
+      })
+      .toBe(true)
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timed out waiting for Phase 3 instance write ack')), 10_000)
+      drainWrites(page).then(
+        () => {
+          clearTimeout(timer)
+          resolve()
+        },
+        err => {
+          clearTimeout(timer)
+          reject(err)
+        }
+      )
+    })
+    await expect.poll(() => phase3Browser400s, { timeout: 10_000 }).toBeGreaterThanOrEqual(2)
+    await page.evaluate(() => Promise.resolve())
+    await setVisibility(page, 'hidden')
+    const p3End = await browserNow()
+
+    const assertPhase3Line = (line2: string) => {
+      expect(line2.length, 'line2 strictly under 200 chars').toBeLessThan(200)
+      expect(sanitizeText(line2), 'line2 passes console_record sanitizeText unchanged').toBe(line2)
+      expect(line2, 'line2 matches strict wake1 grammar').toMatch(WAKE1_RE)
+      for (const bad of [phase3Sid!, ALICE.uid, '127.0.0.1', 'http', itemId, replyId, 'Firestore']) {
+        expect(line2, `line2 omits ${bad}`).not.toContain(bad)
+      }
+      const f2 = parseWake1(line2)
+      expect(f2.end).toBe('hide')
+      expect(f2.a).toBe('-')
+      expect(f2.sh).toBe('0')
+      expect(f2.pl).toBe('iph')
+      expect(f2.st).toBe('1')
+      expect(f2.iw, 'records Write acknowledgement ms during Listen 400 stall').toMatch(/^\d{4,5}$/)
+      expect(Number(f2.iw), 'iw elapsed ms is after the 3s slow mark').toBeGreaterThanOrEqual(2_500)
+      expect(f2.ch, 'counts refused later-AID same-session Listen GET 400s').toMatch(/LGls400:[2-9]/)
+    }
+    if (p3End < WAKE_TRACE_END_MS) {
+      await expect.poll(() => wake1Lines().length, { timeout: 5_000 }).toBe(beforeP3 + 1)
+      assertPhase3Line(wake1Lines()[beforeP3])
+    } else if (p3Start >= WAKE_TRACE_END_MS) {
+      await page.evaluate(() => new Promise(r => setTimeout(r, 200)))
+      expect(wake1Lines().length, 'zero additional wake1 lines at or after end date').toBe(beforeP3)
+    } else {
+      await page.evaluate(() => new Promise(r => setTimeout(r, 200)))
+      expect(wake1Lines().length, 'straddling Phase 3 emits at most 1 wake1 line').toBeGreaterThanOrEqual(beforeP3)
+      expect(wake1Lines().length, 'straddling Phase 3 emits at most 1 wake1 line').toBeLessThanOrEqual(beforeP3 + 1)
+      if (wake1Lines().length === beforeP3 + 1) assertPhase3Line(wake1Lines()[beforeP3])
+    }
+
+    expect(await page.evaluate(() => window._init_time), 'page never reloaded').toBe(beforeInit)
+    expect(pageErrors, 'no pageerror').toEqual([])
+    expect(jsConsoleErrors, 'no JS console error').toEqual([])
+    expect(unexpectedResourceErrors, 'no unexpected resource error').toEqual([])
+  } finally {
+    await writeAck.stop()
+    await cut.stop()
+    for (const id of [itemId, replyId]) {
+      try {
+        await firestore().collection('items').doc(id).delete()
+      } catch {
+        cleanupRefusals++
+      }
+    }
+  }
+  expect(cleanupRefusals, 'server-side fixture cleanup had zero refusals').toBe(0)
 })
 
 // pictures of the sync sign states, written only where SYNC_SIGN_SHOTS names a directory for them

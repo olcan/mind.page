@@ -550,6 +550,7 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
   followupRead?: () => Promise<unknown>
   waitForPendingWrites?: () => Promise<unknown>
   ownWriteAge?: () => number | undefined
+  onSlow?: (now: number) => void
 }) {
   let attempt = 0
   let timer: Timer | undefined
@@ -819,6 +820,11 @@ export function createWakeNudgeRunner<Timer = ReturnType<typeof setTimeout>>(dep
       const now = deps.now()
       const sync = deps.restartFacts(now)
       if (sync.recovering) return cancel()
+      if (trigger == 'timer') {
+        try {
+          deps.onSlow?.(now)
+        } catch {}
+      }
       const syncReason = wakeNudgeHoldReason({ ...sync, alone: 'alone', trigger, allowRestart })
       if (syncReason) return finish('held', now, { reason: syncReason, trigger, sync })
       askingAlone = true
