@@ -127,7 +127,8 @@
   } from '../share_tags'
   import { createLastChangeController, findPreviousCopy, type LastChangeView } from '../last_change'
   import { NATIVE_PUSH_EVENT, PUSH_MESSAGES, createNativePushController, formatPushStatus, isTrustedPushOnSubmission, parsePushCommand, readNativePushHandler } from '../native_push'
-  import { createShellSwipeController, type NavigationLike } from '../shell_swipe'
+  import { createShellSwipeController, type NavigationLike, type RouteSwipeRefusal } from '../shell_swipe'
+  import { createShellSwipeDiag } from '../shell_swipe_diag'
   import Editor from '../components/Editor.svelte'
   import Item from '../components/Item.svelte'
   export let items = []
@@ -7647,11 +7648,8 @@
   if (isClient) window.addEventListener(NATIVE_PUSH_EVENT, onNativePushChange)
   onMount(() => {
     if (!nativeShellAtLoad || !document.documentElement.hasAttribute('data-mindpage-edges')) return
-    const ctrl = createShellSwipeController({
-      win: window, doc: document, getContentRoot: () => itemsdiv ?? null,
-      canSwipe: () => {
-        const held = removeZWSP(currentState().editorText ?? ''), box = textArea(-1)
-        return nativeShellAtLoad && document.documentElement.hasAttribute('data-mindpage-edges') &&
+    const routeRefusal = (): RouteSwipeRefusal | null => {
+      if (!(nativeShellAtLoad && document.documentElement.hasAttribute('data-mindpage-edges') &&
           window.self === window.top && !fixed && !isSharedOrigin(hostname) && isAllowedNativeSignInUrl(location.href) &&
           document.defaultView === window && document.visibilityState === 'visible' &&
           !!user && initialized && processed && headerScrolled && !renderingVisibleItems && !loadingVisible &&
@@ -7659,11 +7657,15 @@
           !signingIn && !signInRecovery && nativeSignIn === null && nativeSignInPhase === null &&
           !signingOut && !signedOut && !reloading && !reloading_after_restore && !nativeNeedsReload &&
           !isNativeGuarded() && !pageRecovering() && !recoveryPrompt && !clearingFirestoreCache &&
-          !firestore_shutdown_prompted && !ingressStopped && !(window as unknown as RelayWindowLike)._notification_account_left &&
-          !historyUnsettled() && !scrollBackPending && !popStateScrollPending && !historyUpdatePending && !stopPending &&
-          !editorChangePending && !launchQueryKept && !items.some(item => item.editing || item.composing) &&
-          removeZWSP(editorText) === held && (!box || removeZWSP(box.value) === held)
-      },
+          !firestore_shutdown_prompted && !ingressStopped && !(window as unknown as RelayWindowLike)._notification_account_left)) return 'route_ready'
+      if (historyUnsettled() || scrollBackPending || popStateScrollPending || historyUpdatePending || stopPending || editorChangePending || launchQueryKept) return 'route_hist'
+      const held = removeZWSP(currentState().editorText ?? ''), box = textArea(-1)
+      return !items.some(item => item.editing || item.composing) && removeZWSP(editorText) === held && (!box || removeZWSP(box.value) === held) ? null : 'route_draft'
+    }
+    const ctrl = createShellSwipeController({
+      win: window, doc: document, getContentRoot: () => itemsdiv ?? null,
+      getRouteRefusal: routeRefusal,
+      observer: createShellSwipeDiag({ win: window, layout: pageScrollMode ? 'page' : 'body', sink: warnDiagnostic }),
       getEntryToken: () => {
         const cur = (window as unknown as { navigation?: NavigationLike }).navigation?.currentEntry
         return `${historyOwner ?? ''}\x00${typeof cur?.key === 'string' ? cur.key : ''}\x00${typeof cur?.index === 'number' ? cur.index : -1}\x00${sessionRun}\x00${sessionStateHistoryIndex}\x00${positionUnknown ? 1 : 0}\x00${location.href}`

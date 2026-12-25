@@ -1,18 +1,39 @@
 import { expect, test } from '@playwright/test'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import _ from 'lodash'
+import ts from 'typescript'
+import { createBusyRecord, createDialogTimer } from '../../src/busy_record.js'
+import { labelTextOf } from '../../src/child_tags.js'
+import { createConsoleRecord, sanitizeText, type ConsoleKey } from '../../src/console_record.js'
 import {
   IDLE_SWIPE_STATE,
   SWIPE,
   createShellSwipeController,
   isAllowedSwipeTargetUrl,
   pickAdjacentSwipeEntry,
+  probeSwipeCapabilities,
   stepSwipeSequence,
   type NavEntryLike,
   type NavigationLike,
+  type RouteSwipeRefusal,
   type SwipeDirection,
   type SwipeInput,
+  type SwipeReason,
   type SwipeState,
   type TouchSample,
 } from '../../src/shell_swipe.js'
+import {
+  SWIPE_DIAG_EXPIRY_ISO,
+  SWIPE_DIAG_EXPIRY_MS,
+  SWIPE_DIAG_LIMITS,
+  bucketSpanMs,
+  createShellSwipeDiag,
+  formatSwipeArmedLine,
+  formatSwipeCloseLine,
+  formatSwipePairLine,
+  type SwipeLayout,
+} from '../../src/shell_swipe_diag.js'
 
 const t = (id: number, x: number, y: number): TouchSample => ({ id, x, y })
 const down = (time: number, touches: TouchSample[], changed: TouchSample[] = touches, eligible = true): SwipeInput => ({
@@ -995,4 +1016,1024 @@ test('controller: busy flag, committed/finished rejections, throws, composition,
     if (!hadElement) delete (globalThis as Record<string, unknown>).Element
     else (globalThis as Record<string, unknown>).Element = prevElement
   }
+})
+
+test('reducer reasons: pure reason codes for split lists, motion (rotation vs separation), timing, lift straight to idle, and zero-move lift', () => {
+  const stepReasons = (inputs: readonly SwipeInput[]) => {
+    let state: SwipeState = IDLE_SWIPE_STATE
+    const actions: SwipeDirection[] = []
+    const reasons: (SwipeReason | null)[] = []
+    for (const input of inputs) {
+      const step = stepSwipeSequence(state, input)
+      state = step.state
+      if (step.action !== null) actions.push(step.action)
+      if (step.reason !== null) reasons.push(step.reason)
+    }
+    return { state, actions, reasons }
+  }
+
+  // Review 51 Body [e] split lists
+  // 1/1 -> 2/1 at equal times, then 1/1 -> 0/1 -> Back (-1), zero refusals
+  expect(
+    stepReasons([
+      down(100, [t(1, 100, 200)], [t(1, 100, 200)]),
+      down(100, [t(1, 100, 200), t(2, 100, 260)], [t(2, 100, 260)]),
+      move(200, [t(1, 180, 200), t(2, 180, 260)]),
+      up(210, [t(1, 180, 200)], [t(2, 180, 260)]),
+      up(210, [], [t(1, 180, 200)]),
+    ]),
+  ).toEqual({ state: IDLE_SWIPE_STATE, actions: [-1], reasons: [] })
+
+  // 2/1 -> 2/1 fails malformed list before target checks (even if eligible=false)
+  expect(
+    stepReasons([
+      down(100, [t(1, 100, 200), t(2, 100, 260)], [t(1, 100, 200)], false),
+      down(100, [t(1, 100, 200), t(2, 100, 260)], [t(2, 100, 260)], false),
+      up(200, [], [t(1, 180, 200)]),
+    ]).reasons[0],
+  ).toBe('bad_list')
+
+  // 2/2 -> 2/2 begins tracking then rejects second start with extra_start
+  expect(
+    stepReasons([
+      down(100, [t(1, 100, 200), t(2, 100, 260)], [t(1, 100, 200), t(2, 100, 260)]),
+      down(100, [t(1, 100, 200), t(2, 100, 260)], [t(1, 100, 200), t(2, 100, 260)]),
+      up(200, [], [t(1, 180, 200), t(2, 180, 260)]),
+    ]).reasons,
+  ).toEqual(['extra_start'])
+
+  // 0/1 -> 0/1: first lift goes straight to idle with bad_end
+  {
+    let st = stepSwipeSequence(IDLE_SWIPE_STATE, down(0, [t(1, 100, 200), t(2, 100, 260)])).state
+    st = stepSwipeSequence(st, move(80, [t(1, 180, 200), t(2, 180, 260)])).state
+    const lift1 = stepSwipeSequence(st, up(100, [], [t(1, 180, 200)]))
+    expect(lift1).toEqual({ state: IDLE_SWIPE_STATE, action: null, reason: 'bad_end' })
+  }
+
+  // Review 51 rotation replay: 60 px vertical sep, both travel 180 px right in 210 ms,
+  // temporary 17 px lead rotates 15.8 deg (> 15 deg) -> 'rot' (distinct from 'sep'!)
+  expect(
+    stepReasons([
+      down(0, [t(1, 100, 200), t(2, 100, 260)]),
+      move(100, [t(1, 197, 200), t(2, 180, 260)]), // 17 px lead -> atan2(60, -17) vs 90 deg = 15.82 deg, sep 62.36 (delta 2.36 <= 15)
+      move(180, [t(1, 280, 200), t(2, 280, 260)]),
+      up(210, [], [t(1, 280, 200), t(2, 280, 260)]),
+    ]),
+  ).toEqual({ state: IDLE_SWIPE_STATE, actions: [], reasons: ['rot'] })
+
+  // 16 px lead in same setup rotates 14.93 deg (< 15 deg) -> succeeds
+  expect(
+    stepReasons([
+      down(0, [t(1, 100, 200), t(2, 100, 260)]),
+      move(100, [t(1, 196, 200), t(2, 180, 260)]),
+      move(180, [t(1, 280, 200), t(2, 280, 260)]),
+      up(210, [], [t(1, 280, 200), t(2, 280, 260)]),
+    ]),
+  ).toEqual({ state: IDLE_SWIPE_STATE, actions: [-1], reasons: [] })
+
+  // Separation change (pinch without rotation) -> 'sep'
+  expect(
+    stepReasons([
+      down(0, [t(1, 100, 200), t(2, 100, 260)]),
+      move(60, [t(1, 120, 212), t(2, 120, 248)]),
+      up(100, [], [t(1, 180, 200), t(2, 180, 260)]),
+    ]).reasons,
+  ).toEqual(['sep'])
+
+  // Distinct motion, timing, and lift reasons
+  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 205)]), up(50, [], [t(1, 180, 200), t(2, 180, 205)])]).reasons).toEqual(['sep_min'])
+  expect(stepReasons([down(0, [t(1, 100, 200)]), move(20, [t(1, 115, 200)]), up(30, [], [t(1, 115, 200)])]).reasons).toEqual(['pre_move'])
+  expect(stepReasons([down(0, [t(1, 100, 200)]), down(160, [t(1, 100, 200), t(2, 100, 260)], [t(2, 100, 260)]), up(200, [], [t(1, 180, 200), t(2, 180, 260)])]).reasons).toEqual(['pair_gap'])
+  expect(stepReasons([down(100, [t(1, 100, 200), t(2, 100, 260)]), move(90, [t(1, 150, 200), t(2, 150, 260)]), up(120, [], [t(1, 180, 200), t(2, 180, 260)])]).reasons).toEqual(['bad_time'])
+  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), move(501, [t(1, 180, 200), t(2, 180, 260)]), up(520, [], [t(1, 180, 200), t(2, 180, 260)])]).reasons).toEqual(['max_ms'])
+  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 160, 200)]), move(40, [t(1, 88, 200), t(2, 172, 200)]), up(80, [], [t(1, 180, 200), t(2, 240, 200)])]).reasons).toEqual(['sep'])
+  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 300)]), move(40, [t(1, 110, 200), t(2, 90, 300)]), up(80, [], [t(1, 180, 200), t(2, 180, 300)])]).reasons).toEqual(['opp'])
+  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), move(40, [t(1, 120, 224), t(2, 120, 284)]), up(80, [], [t(1, 180, 200), t(2, 180, 260)])]).reasons).toEqual(['vert'])
+  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), move(50, [t(1, 170, 200), t(2, 170, 260)]), move(80, [t(1, 159, 200), t(2, 159, 260)]), up(100, [], [t(1, 180, 200), t(2, 180, 260)])]).reasons).toEqual(['rev'])
+  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), move(60, [t(1, 150, 200), t(2, 150, 260)]), up(80, [], [t(1, 150, 200), t(2, 150, 260)])]).reasons).toEqual(['short'])
+  // Reaches >= 60 px after (70, 22) and small 9 px pullback to (61, 20): passes stepContact, fails 3:1 ratio at lift
+  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), move(50, [t(1, 170, 222), t(2, 170, 282)]), up(90, [], [t(1, 161, 220), t(2, 161, 280)])]).reasons).toEqual(['ratio'])
+  // Staggered lift timing and drift (straight to idle)
+  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), move(80, [t(1, 180, 200), t(2, 180, 260)]), up(100, [t(1, 180, 200)], [t(2, 180, 260)]), up(260, [], [t(1, 180, 200)])]).reasons).toEqual(['stagger_ms'])
+  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), move(80, [t(1, 180, 200), t(2, 180, 260)]), up(100, [t(1, 180, 200)], [t(2, 180, 260)]), up(120, [], [t(1, 210, 200)])]).reasons).toEqual(['lift_drift'])
+  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), down(20, [t(1, 100, 200), t(2, 100, 260), t(3, 100, 320)], [t(3, 100, 320)]), up(50, [], [t(1, 100, 200), t(2, 100, 260), t(3, 100, 320)])]).reasons).toEqual(['third'])
+  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)], [t(1, 100, 200), t(2, 100, 260)], false), up(50, [], [t(1, 180, 200), t(2, 180, 260)])]).reasons).toEqual(['ineligible'])
+  // Round 48 backfill: zero-move swipe (100 -> 180 on lift alone) qualifies
+  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), up(100, [], [t(1, 180, 200), t(2, 180, 260)])])).toEqual({ state: IDLE_SWIPE_STATE, actions: [-1], reasons: [] })
+})
+
+type DiagHandler = { fn: EventListener; opt?: AddEventListenerOptions }
+class DiagFakeTarget {
+  listeners = new Map<string, DiagHandler[]>()
+  addEventListener(type: string, fn: EventListener, opt?: AddEventListenerOptions) {
+    const list = this.listeners.get(type) ?? []
+    list.push({ fn, opt })
+    this.listeners.set(type, list)
+  }
+  removeEventListener(type: string, fn: EventListener, opt?: AddEventListenerOptions) {
+    const list = this.listeners.get(type) ?? []
+    this.listeners.set(type, list.filter(h => !(h.fn === fn && !!h.opt?.capture === !!opt?.capture)))
+  }
+  emit(type: string, ev: Record<string, unknown> = {}) {
+    for (const h of [...(this.listeners.get(type) ?? [])]) h.fn(ev as unknown as Event)
+  }
+}
+async function withFakeElement(fn: () => void | Promise<void>) {
+  const hadElement = 'Element' in globalThis
+  const prevElement = (globalThis as Record<string, unknown>).Element
+  if (!hadElement) (globalThis as Record<string, unknown>).Element = class FakeElement {}
+  try {
+    await fn()
+  } finally {
+    if (!hadElement) delete (globalThis as Record<string, unknown>).Element
+    else (globalThis as Record<string, unknown>).Element = prevElement
+  }
+}
+type DiagTimerEntry = { id: number; at: number; fn: () => void; cleared: boolean }
+function makeDiagEnv(opts: {
+  layout?: SwipeLayout
+  withDiag?: boolean
+  wallClock?: number
+  throwingSink?: boolean
+  throwingTimer?: boolean
+  delayTimers?: boolean
+  onEntries?: (setWall: (v: number) => void) => void
+  onSink?: (line: string, count: number, setWall: (v: number) => void) => void
+  navMode?: 'both' | 'back-only' | 'none' | 'missing'
+  useRouteRefusal?: boolean
+} = {}) {
+  let clock = 10_000
+  let wallClock = opts.wallClock ?? SWIPE_DIAG_EXPIRY_MS - 3_600_000
+  let styleReads = 0
+  let entriesCalls = 0
+  let routeRefusalCalls = 0
+  let tokenReads = 0
+  let routeWhy: RouteSwipeRefusal | null = null
+  let canSwipeFlag = true
+  let token = 'owner\x00k1\x001\x000\x001\x000\x00https://olcan.com/'
+  let selCollapsed = true
+  let traverseMode: 'ok' | 'same' | 'hold' | 'reject' | 'no-promise' | 'throw' = 'ok'
+  let releaseHeld: (() => void) | null = null
+  let nextTimerId = 1
+  const timers: DiagTimerEntry[] = []
+  const lines: string[] = []
+  const traversed: string[] = []
+  const setWall = (v: number) => { wallClock = v }
+  const vv = Object.assign(new DiagFakeTarget(), { scale: 1, offsetLeft: 0, offsetTop: 0 })
+  const body = { scrollLeft: 0, scrollTop: 100 }
+  const de = { scrollLeft: 0, scrollTop: 0 }
+
+  const makeEl = (cfg: { inRoot?: boolean; ctrl?: boolean; hscroll?: boolean } = {}) => {
+    const el = Object.create(Element.prototype) as Record<string, unknown>
+    el.isConnected = true
+    el.parentElement = null
+    el.scrollWidth = cfg.hscroll ? 600 : 390
+    el.clientWidth = 390
+    el._overflowX = cfg.hscroll ? 'auto' : 'visible'
+    el.closest = () => (cfg.ctrl ? el : null)
+    el._inRoot = cfg.inRoot ?? true
+    return el as unknown as HTMLElement
+  }
+  const elA = makeEl({ inRoot: true })
+  const elB = makeEl({ inRoot: true })
+  const elOut = makeEl({ inRoot: false })
+  const elCtrl = makeEl({ inRoot: true, ctrl: true })
+  const elHScroll = makeEl({ inRoot: true, hscroll: true })
+  const root = { contains: (n: unknown) => !!(n as { _inRoot?: boolean })?._inRoot } as unknown as HTMLElement
+
+  const navMode = opts.navMode ?? 'both'
+  const navEntries: NavEntryLike[] =
+    navMode === 'both'
+      ? [
+          { key: 'k0', index: 0, url: 'https://olcan.com/', sameDocument: true },
+          { key: 'k1', index: 1, url: 'https://olcan.com/#cur', sameDocument: true },
+          { key: 'k2', index: 2, url: 'https://olcan.com/#fwd', sameDocument: true },
+        ]
+      : navMode === 'back-only'
+        ? [
+            { key: 'k0', index: 0, url: 'https://olcan.com/', sameDocument: true },
+            { key: 'k1', index: 1, url: 'https://olcan.com/#cur', sameDocument: true },
+            { key: 'k2', index: 2, url: 'https://olcan.com/#fwd', sameDocument: false },
+          ]
+        : [{ key: 'k1', index: 0, url: 'https://olcan.com/#cur', sameDocument: true }]
+  const nav: NavigationLike | undefined =
+    navMode === 'missing'
+      ? undefined
+      : {
+          currentEntry: { key: 'k1', index: navMode === 'none' ? 0 : 1 },
+          entries: () => {
+            entriesCalls++
+            opts.onEntries?.(setWall)
+            return navEntries
+          },
+          traverseTo: (key: string) => {
+            traversed.push(key)
+            if (traverseMode === 'throw') throw new Error('secret-exception-detail')
+            if (traverseMode === 'no-promise') return undefined
+            if (traverseMode === 'reject') return { committed: Promise.reject(new Error('c-err')), finished: Promise.reject(new Error('f-err')) }
+            if (traverseMode === 'hold') {
+              const p = new Promise<void>(r => { releaseHeld = () => { token = `owner\x00${key}\x000\x000\x000\x000\x00https://olcan.com/`; r() } })
+              return { committed: p, finished: p }
+            }
+            if (traverseMode === 'ok') token = `owner\x00${key}\x000\x000\x000\x000\x00https://olcan.com/`
+            return { committed: Promise.resolve(), finished: Promise.resolve() }
+          },
+        }
+
+  const doc = Object.assign(new DiagFakeTarget(), { visibilityState: 'visible', body, documentElement: de })
+  const win = Object.assign(new DiagFakeTarget(), {
+    location: { origin: 'https://olcan.com' },
+    visualViewport: vv,
+    navigation: nav,
+    scrollX: 0,
+    scrollY: 0,
+    getSelection: () => ({ isCollapsed: selCollapsed }),
+    getComputedStyle: (el: { _overflowX?: string }) => { styleReads++; return { overflowX: el._overflowX ?? 'visible' } },
+    setTimeout: (fn: () => void, ms: number) => {
+      if (opts.throwingTimer) throw new Error('timer-boom')
+      const entry: DiagTimerEntry = { id: nextTimerId++, at: clock + ms, fn, cleared: false }
+      timers.push(entry)
+      return entry.id
+    },
+    clearTimeout: (id: number) => { const f = timers.find(tm => tm.id === id); if (f) f.cleared = true },
+  })
+
+  const sink = (line: string) => {
+    lines.push(line)
+    opts.onSink?.(line, lines.length, setWall)
+    if (opts.throwingSink) throw new Error('sink-failed-secret')
+  }
+  const observer = opts.withDiag === false ? null : createShellSwipeDiag({
+    win: win as unknown as Window,
+    layout: opts.layout ?? 'body',
+    sink,
+    now: () => clock,
+    wallNow: () => wallClock,
+  })
+  const readRouteRefusal = (): RouteSwipeRefusal | null => {
+    routeRefusalCalls++
+    return routeWhy
+  }
+  const ctrl = createShellSwipeController({
+    win: win as unknown as Window,
+    doc: doc as unknown as Document,
+    getContentRoot: () => root,
+    canSwipe: opts.useRouteRefusal === false ? () => canSwipeFlag : () => readRouteRefusal() === null,
+    getRouteRefusal: opts.useRouteRefusal === false ? undefined : readRouteRefusal,
+    getEntryToken: () => { tokenReads++; return token },
+    now: () => clock,
+    observer,
+  })
+  const mkTouch = (id: number, x: number, y: number, target: HTMLElement = elA) => ({ identifier: id, clientX: x, clientY: y, target })
+  const fireTimers = () => {
+    for (const tm of [...timers]) {
+      if (!tm.cleared && tm.at <= clock) { tm.cleared = true; tm.fn() }
+    }
+  }
+  const advance = (ms: number) => {
+    clock += ms
+    if (!opts.delayTimers) fireTimers()
+  }
+  const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve() }
+  const swipe = (dx: number, dy = 0, cfg: { x0?: number; y0?: number; target0?: HTMLElement; target1?: HTMLElement; dt?: number } = {}) => {
+    const x0 = cfg.x0 ?? 100, y0 = cfg.y0 ?? 200, dt = cfg.dt ?? 100
+    const t0 = cfg.target0 ?? elA, t1 = cfg.target1 ?? t0
+    const s1 = mkTouch(1, x0, y0, t0), s2 = mkTouch(2, x0, y0 + 60, t1)
+    win.emit('touchstart', { isTrusted: true, timeStamp: clock, touches: [s1, s2], changedTouches: [s1, s2] })
+    advance(Math.round(dt / 2))
+    win.emit('touchmove', { isTrusted: true, timeStamp: clock, touches: [mkTouch(1, x0 + dx / 2, y0 + dy / 2, t0), mkTouch(2, x0 + dx / 2, y0 + 60 + dy / 2, t1)] })
+    advance(dt - Math.round(dt / 2))
+    const e1 = mkTouch(1, x0 + dx, y0 + dy, t0), e2 = mkTouch(2, x0 + dx, y0 + 60 + dy, t1)
+    win.emit('touchend', { isTrusted: true, timeStamp: clock, touches: [], changedTouches: [e1, e2] })
+  }
+  return {
+    ctrl, observer, win, doc, vv, body, lines, traversed, timers, elA, elB, elOut, elCtrl, elHScroll, mkTouch, advance, fireTimers, flush, swipe,
+    getClock: () => clock,
+    setWall,
+    setRouteWhy: (r: RouteSwipeRefusal | null) => { routeWhy = r },
+    setCanSwipe: (v: boolean) => { canSwipeFlag = v },
+    setToken: (v: string) => { token = v },
+    setSelCollapsed: (v: boolean) => { selCollapsed = v },
+    setTraverseMode: (m: typeof traverseMode) => { traverseMode = m },
+    releaseHeld: () => { releaseHeld?.(); releaseHeld = null },
+    getStyleReads: () => styleReads,
+    resetStyleReads: () => { styleReads = 0 },
+    getEntriesCalls: () => entriesCalls,
+    resetEntriesCalls: () => { entriesCalls = 0 },
+    getRouteRefusalCalls: () => routeRefusalCalls,
+    resetRouteRefusalCalls: () => { routeRefusalCalls = 0 },
+    getTokenReads: () => tokenReads,
+    resetTokenReads: () => { tokenReads = 0 },
+  }
+}
+
+test('diagnostic observer: armed line, split lists, every first refusal, missing ends, caps, expiry, throwing sink, coordinate privacy, and unchanged counts', async () => {
+  await withFakeElement(async () => {
+    // 1. Armed lines: layout + nav + same-document neighbors, single entries() call at setup
+    {
+      const eBody = makeDiagEnv({ layout: 'body', navMode: 'both' })
+      expect(eBody.lines).toEqual(['swipe1 arm lay=body nav=1 b=1 f=1'])
+      expect(eBody.getEntriesCalls()).toBe(1)
+      eBody.ctrl.destroy()
+
+      const ePage = makeDiagEnv({ layout: 'page', navMode: 'back-only' })
+      expect(ePage.lines).toEqual(['swipe1 arm lay=page nav=1 b=1 f=0'])
+      ePage.ctrl.destroy()
+
+      const eMissing = makeDiagEnv({ layout: 'body', navMode: 'missing' })
+      expect(eMissing.lines).toEqual(['swipe1 arm lay=body nav=0 b=0 f=0'])
+      expect(eMissing.getEntriesCalls()).toBe(0)
+      eMissing.ctrl.destroy()
+      expect(probeSwipeCapabilities(undefined, 'https://olcan.com')).toEqual({ nav: false, back: false, fwd: false })
+    }
+
+    // 2. Split lists (1/1->2/1 equal times, 2/1->2/1, 2/2->2/2, 0/1->0/1) & same-target bit
+    {
+      const e = makeDiagEnv()
+      // 1/1 -> 2/1 equal times on distinct targets -> st=0 ss=1/1,2/1 es=1/1,0/1 why=trav_fin
+      const ts0 = e.getClock()
+      const a1 = e.mkTouch(1, 100, 200, e.elA), b1 = e.mkTouch(2, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: ts0, touches: [a1], changedTouches: [a1] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: ts0, touches: [a1, b1], changedTouches: [b1] })
+      e.advance(60)
+      const a2 = e.mkTouch(1, 190, 200, e.elA), b2 = e.mkTouch(2, 190, 260, e.elB)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [a2, b2] })
+      e.advance(20)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [a2], changedTouches: [b2] })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a2] })
+      await e.flush()
+      expect(e.lines[1]).toBe('swipe1 pair ph=trav why=trav_fin dir=b st=0 ss=1/1,2/1 es=1/1,0/1 m=1 c=0 sc=0 vp=0 et=<150 at=<150 tr=90,0;90,0')
+
+      // 2/1 -> 2/1 fails before target checks -> zero style reads, why=bad_list
+      e.advance(1100)
+      e.resetStyleReads()
+      const p1 = e.mkTouch(3, 100, 200, e.elA), p2 = e.mkTouch(4, 100, 260, e.elA)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [p1, p2], changedTouches: [p1] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [p1, p2], changedTouches: [p2] })
+      e.advance(40)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [p1] })
+      expect(e.getStyleReads()).toBe(0)
+      expect(e.lines[2]).toContain('ph=idle why=bad_list dir=- st=1 ss=2/1,2/1 es=0/1')
+
+      // 2/2 -> 2/2 begins tracking then rejects duplicate start with extra_start
+      e.advance(1100)
+      const q1 = e.mkTouch(5, 100, 200, e.elA), q2 = e.mkTouch(6, 100, 260, e.elA)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [q1, q2], changedTouches: [q1, q2] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [q1, q2], changedTouches: [q1, q2] })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [q1, q2] })
+      expect(e.lines[3]).toContain('ph=trk why=extra_start dir=- st=1 ss=2/2,2/2 es=0/2')
+
+      // 0/1 -> 0/1 as pair 4: first lift goes straight to idle with bad_end, closing pair 4 and the trial (te=5);
+      // the second 0/1 lift arrives after close and is ignored.
+      e.advance(1100)
+      const r1 = e.mkTouch(7, 100, 200, e.elA), r2 = e.mkTouch(8, 100, 260, e.elA)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [r1, r2], changedTouches: [r1, r2] })
+      e.advance(60)
+      const r1m = e.mkTouch(7, 190, 200, e.elA), r2m = e.mkTouch(8, 190, 260, e.elA)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [r1m, r2m] })
+      e.advance(20)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [r1m] })
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [r2m] })
+      expect(e.lines[4]).toContain('ph=trk why=bad_end dir=b st=1 ss=2/2 es=0/1 m=1')
+      expect(e.lines[5]).toBe('swipe1 close why=cap ts=7 te=5 p=4 rec=4 sup=0')
+      e.ctrl.destroy()
+
+      // 0/1 -> 0/1 while trial stays open (pair 1): second idle lift IS counted in te without starting a second pair
+      const eIdle = makeDiagEnv()
+      const u1 = eIdle.mkTouch(1, 100, 200, eIdle.elA), u2 = eIdle.mkTouch(2, 100, 260, eIdle.elA)
+      eIdle.win.emit('touchstart', { isTrusted: true, timeStamp: eIdle.getClock(), touches: [u1, u2], changedTouches: [u1, u2] })
+      eIdle.advance(60)
+      const u1m = eIdle.mkTouch(1, 190, 200, eIdle.elA), u2m = eIdle.mkTouch(2, 190, 260, eIdle.elA)
+      eIdle.win.emit('touchmove', { isTrusted: true, timeStamp: eIdle.getClock(), touches: [u1m, u2m] })
+      eIdle.advance(20)
+      eIdle.win.emit('touchend', { isTrusted: true, timeStamp: eIdle.getClock(), touches: [], changedTouches: [u1m] })
+      eIdle.win.emit('touchend', { isTrusted: true, timeStamp: eIdle.getClock(), touches: [], changedTouches: [u2m] })
+      eIdle.ctrl.destroy()
+      expect(eIdle.lines[1]).toContain('ph=trk why=bad_end dir=b st=1 ss=2/2 es=0/1 m=1')
+      expect(eIdle.lines[2]).toBe('swipe1 close why=end ts=1 te=2 p=1 rec=1 sup=0')
+    }
+
+    // 3. Every refusal category (first refusal kept, never overwritten!)
+    const captureOne = async (run: (e: ReturnType<typeof makeDiagEnv>) => void | Promise<void>, cfg?: Parameters<typeof makeDiagEnv>[0]) => {
+      const e = makeDiagEnv(cfg)
+      await run(e)
+      await e.flush()
+      const out = [...e.lines]
+      e.ctrl.destroy()
+      return out
+    }
+    // Target refusals
+    expect((await captureOne(e => e.swipe(90, 0, { target0: e.elOut })))[1]).toContain('ph=idle why=target_out ')
+    expect((await captureOne(e => e.swipe(90, 0, { target1: e.elCtrl })))[1]).toContain('ph=idle why=target_ctrl ')
+    expect((await captureOne(e => e.swipe(90, 0, { target0: e.elHScroll })))[1]).toContain('ph=idle why=target_hscroll ')
+    // Recent scroll (150 ms quiet period) vs baseline scale (±0.01) vs env (busy, comp, sel)
+    expect((await captureOne(e => { e.win.emit('scroll', { timeStamp: e.getClock() }); e.advance(100); e.swipe(90) }))[1]).toContain('ph=idle why=recent_scroll ')
+    expect((await captureOne(e => { e.vv.scale = 1.02; e.swipe(90) }))[1]).toContain('ph=idle why=zoom ')
+    expect((await captureOne(e => { e.vv.scale = 1.005; e.swipe(90) }))[1]).toContain('ph=trav why=trav_fin ')
+    expect((await captureOne(e => { e.setSelCollapsed(false); e.swipe(90) }))[1]).toContain('ph=idle why=sel ')
+    expect((await captureOne(e => { e.win.emit('compositionstart'); e.swipe(90) }))[1]).toContain('ph=idle why=comp ')
+    expect((await captureOne(e => {
+      e.setTraverseMode('hold')
+      e.swipe(90)
+      e.advance(1100)
+      e.swipe(90)
+      e.releaseHeld()
+    }))[1]).toContain('ph=idle why=busy ')
+    // Route readiness / history / draft / fallback
+    expect((await captureOne(e => { e.setRouteWhy('route_ready'); e.swipe(90) }))[1]).toContain('ph=idle why=route_ready ')
+    expect((await captureOne(e => { e.setRouteWhy('route_hist'); e.swipe(90) }))[1]).toContain('ph=idle why=route_hist ')
+    expect((await captureOne(e => { e.setRouteWhy('route_draft'); e.swipe(90) }))[1]).toContain('ph=idle why=route_draft ')
+    expect((await captureOne(e => { e.setCanSwipe(false); e.swipe(90) }, { useRouteRefusal: false }))[1]).toContain('ph=idle why=route ')
+    // Motion: rotation over 15 deg with 180 px final travel (keeps 'rot', shows tr=180,0;180,0) vs separation
+    expect((await captureOne(e => {
+      const s1 = e.mkTouch(1, 100, 200), s2 = e.mkTouch(2, 100, 260)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s1, s2], changedTouches: [s1, s2] })
+      e.advance(80)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 197, 200), e.mkTouch(2, 180, 260)] })
+      e.advance(80)
+      // Ignored move while rejected still increments move count!
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 240, 200), e.mkTouch(2, 240, 260)] })
+      e.advance(50)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e.mkTouch(1, 280, 200), e.mkTouch(2, 280, 260)] })
+    }))[1]).toBe('swipe1 pair ph=trk why=rot dir=- st=1 ss=2/2 es=0/2 m=2 c=0 sc=0 vp=0 et=<300 at=<300 tr=180,0;180,0')
+    // Pre-pair refusal preserved when 2nd finger lands
+    expect((await captureOne(e => {
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 100, 200)], changedTouches: [e.mkTouch(1, 100, 200)] })
+      e.advance(20)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 120, 200)] })
+      e.advance(20)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 120, 200), e.mkTouch(2, 120, 260)], changedTouches: [e.mkTouch(2, 120, 260)] })
+      e.advance(30)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e.mkTouch(1, 200, 200), e.mkTouch(2, 200, 260)] })
+    }))[1]).toContain('ph=one why=pre_move dir=- st=1 ss=1/1,2/1 es=0/2')
+    // Timing: mismatched event span (810 ms) vs arrival span (65 ms)
+    expect((await captureOne(e => {
+      const ts0 = e.getClock()
+      const s1 = e.mkTouch(1, 100, 200), s2 = e.mkTouch(2, 100, 260)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: ts0, touches: [s1, s2], changedTouches: [s1, s2] })
+      e.advance(20)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: ts0 + 300, touches: [e.mkTouch(1, 140, 200), e.mkTouch(2, 140, 260)] })
+      e.advance(20)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: ts0 + 480, touches: [e.mkTouch(1, 180, 200), e.mkTouch(2, 180, 260)] })
+      e.advance(25)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: ts0 + 810, touches: [], changedTouches: [e.mkTouch(1, 180, 200), e.mkTouch(2, 180, 260)] })
+    }))[1]).toContain('ph=trk why=max_ms dir=b st=1 ss=2/2 es=0/2 m=2 c=0 sc=0 vp=0 et=>500 at=<150 ')
+    // Scroll vs visualViewport scroll vs visualViewport resize
+    expect((await captureOne(e => {
+      const s1 = e.mkTouch(1, 100, 200), s2 = e.mkTouch(2, 100, 260)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s1, s2], changedTouches: [s1, s2] })
+      e.advance(30)
+      e.win.emit('scroll', { timeStamp: e.getClock() })
+      e.advance(30)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e.mkTouch(1, 180, 200), e.mkTouch(2, 180, 260)] })
+    }))[1]).toContain('ph=trk why=scroll dir=- st=1 ss=2/2 es=0/2 m=0 c=0 sc=1 vp=0 ')
+    expect((await captureOne(e => {
+      const s1 = e.mkTouch(1, 100, 200), s2 = e.mkTouch(2, 100, 260)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s1, s2], changedTouches: [s1, s2] })
+      e.advance(30)
+      e.vv.emit('scroll', { timeStamp: e.getClock() })
+      e.advance(30)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e.mkTouch(1, 180, 200), e.mkTouch(2, 180, 260)] })
+    }))[1]).toContain('ph=trk why=vp_scroll dir=- st=1 ss=2/2 es=0/2 m=0 c=0 sc=0 vp=1 ')
+    expect((await captureOne(e => {
+      const s1 = e.mkTouch(1, 100, 200), s2 = e.mkTouch(2, 100, 260)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s1, s2], changedTouches: [s1, s2] })
+      e.advance(30)
+      e.vv.emit('resize', { timeStamp: e.getClock() })
+      e.advance(30)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e.mkTouch(1, 180, 200), e.mkTouch(2, 180, 260)] })
+    }))[1]).toContain('ph=trk why=vp_resize dir=- st=1 ss=2/2 es=0/2 m=0 c=0 sc=0 vp=1 ')
+    // Cancellation and resets (popstate, compositionstart, blur)
+    expect((await captureOne(e => {
+      const s1 = e.mkTouch(1, 100, 200), s2 = e.mkTouch(2, 100, 260)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s1, s2], changedTouches: [s1, s2] })
+      e.advance(30)
+      e.win.emit('touchcancel', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [s1, s2] })
+    }))[1]).toContain('ph=trk why=cancel dir=- st=1 ss=2/2 es=- m=0 c=1 ')
+    expect((await captureOne(e => {
+      const s1 = e.mkTouch(1, 100, 200), s2 = e.mkTouch(2, 100, 260)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s1, s2], changedTouches: [s1, s2] })
+      e.win.emit('popstate')
+    }))[1]).toContain('ph=trk why=reset_pop dir=- st=1 ss=2/2 es=- ')
+    expect((await captureOne(e => {
+      const s1 = e.mkTouch(1, 100, 200), s2 = e.mkTouch(2, 100, 260)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s1, s2], changedTouches: [s1, s2] })
+      e.win.emit('compositionstart')
+    }))[1]).toContain('ph=trk why=reset_comp dir=- st=1 ss=2/2 es=- ')
+    expect((await captureOne(e => {
+      const s1 = e.mkTouch(1, 100, 200), s2 = e.mkTouch(2, 100, 260)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s1, s2], changedTouches: [s1, s2] })
+      e.win.emit('blur')
+    }))[1]).toContain('ph=trk why=reset_blur dir=- st=1 ss=2/2 es=- ')
+    // Post-lift token & snapshot changes (> 0.001 scale vs > 0.5 px pos)
+    expect((await captureOne(e => {
+      const s1 = e.mkTouch(1, 100, 200), s2 = e.mkTouch(2, 100, 260)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s1, s2], changedTouches: [s1, s2] })
+      e.advance(60)
+      e.setToken('owner\x00k9\x009\x000\x009\x000\x00https://olcan.com/')
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e.mkTouch(1, 190, 200), e.mkTouch(2, 190, 260)] })
+    }))[1]).toContain('ph=disp why=token dir=b ')
+    expect((await captureOne(e => {
+      const s1 = e.mkTouch(1, 100, 200), s2 = e.mkTouch(2, 100, 260)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s1, s2], changedTouches: [s1, s2] })
+      e.advance(60)
+      e.vv.scale = 1.002 // > 0.001 snapshot limit, still <= 0.01 baseline scale
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e.mkTouch(1, 190, 200), e.mkTouch(2, 190, 260)] })
+    }))[1]).toContain('ph=disp why=snap_scale dir=b ')
+    expect((await captureOne(e => {
+      const s1 = e.mkTouch(1, 100, 200), s2 = e.mkTouch(2, 100, 260)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s1, s2], changedTouches: [s1, s2] })
+      e.advance(60)
+      e.body.scrollTop = 101 // > 0.5 px snapshot change without scroll event
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e.mkTouch(1, 190, 200), e.mkTouch(2, 190, 260)] })
+    }))[1]).toContain('ph=disp why=snap_pos dir=b ')
+    // Missing API, no neighbor, and every traversal result (trav_fin, trav_same, trav_rej, trav_unk, trav_throw)
+    expect((await captureOne(e => e.swipe(90), { navMode: 'missing' }))[1]).toContain('ph=disp why=no_nav dir=b ')
+    expect((await captureOne(e => e.swipe(90), { navMode: 'none' }))[1]).toContain('ph=disp why=no_neighbor dir=b ')
+    expect((await captureOne(e => { e.setTraverseMode('ok'); e.swipe(90) }))[1]).toContain('ph=trav why=trav_fin dir=b ')
+    expect((await captureOne(e => { e.setTraverseMode('same'); e.swipe(90) }))[1]).toContain('ph=trav why=trav_same dir=b ')
+    expect((await captureOne(e => { e.setTraverseMode('reject'); e.swipe(90) }))[1]).toContain('ph=trav why=trav_rej dir=b ')
+    expect((await captureOne(e => { e.setTraverseMode('no-promise'); e.swipe(90) }))[1]).toContain('ph=trav why=trav_unk dir=b ')
+    expect((await captureOne(e => { e.setTraverseMode('throw'); e.swipe(90) }))[1]).toContain('ph=trav why=trav_throw dir=b ')
+
+    // 4. Coordinate privacy & 200-char sanitization bound (catches coordinate-leak mutant!)
+    {
+      const e = makeDiagEnv()
+      e.swipe(90, 4, { x0: 317, y0: 523 })
+      await e.flush()
+      e.setToken('owner\x00k1\x001\x000\x001\x000\x00https://olcan.com/')
+      e.advance(1100)
+      e.swipe(90, 4, { x0: 419, y0: 613 })
+      await e.flush()
+      expect(e.lines[1]).toBe(e.lines[2])
+      expect(e.lines[1]).toContain('tr=90,4;90,4')
+      for (const forbidden of ['317', '523', '419', '613', '407', '527', '509', '617', 'olcan.com', 'k0', 'k1', 'owner', 'secret']) {
+        expect(e.lines[1]).not.toContain(forbidden)
+      }
+      for (const l of e.lines) {
+        expect(l.length).toBeLessThan(200)
+        expect(sanitizeText(l)).toBe(l)
+      }
+      e.ctrl.destroy()
+    }
+
+    // 5. Missing ends: incomplete pair closed once on 60 s timer (from tracking and from lifting), visibility hide, and pending traversal flushed as trav_unk
+    {
+      const eTime = makeDiagEnv()
+      // 1-finger tap 120 s after setup starts NO timer
+      eTime.advance(120_000)
+      const f1 = eTime.mkTouch(1, 100, 200)
+      eTime.win.emit('touchstart', { isTrusted: true, timeStamp: eTime.getClock(), touches: [f1], changedTouches: [f1] })
+      eTime.win.emit('touchmove', { isTrusted: true, timeStamp: eTime.getClock(), touches: [eTime.mkTouch(1, 130, 200)] })
+      eTime.win.emit('touchend', { isTrusted: true, timeStamp: eTime.getClock(), touches: [], changedTouches: [eTime.mkTouch(1, 130, 200)] })
+      expect(eTime.timers.length, '1-finger gesture schedules zero timers').toBe(0)
+      expect(eTime.lines.length, '1-finger gesture emits no pair line').toBe(1)
+
+      // Pair enters lifting (first lift arrives, second lift never arrives) -> 60 s timer closes it as incomplete
+      const s1 = eTime.mkTouch(1, 100, 200), s2 = eTime.mkTouch(2, 100, 260)
+      eTime.win.emit('touchstart', { isTrusted: true, timeStamp: eTime.getClock(), touches: [s1, s2], changedTouches: [s1, s2] })
+      expect(eTime.timers.length, 'exactly one trial timer scheduled on first pair').toBe(1)
+      eTime.advance(80)
+      eTime.win.emit('touchend', { isTrusted: true, timeStamp: eTime.getClock(), touches: [eTime.mkTouch(1, 180, 200)], changedTouches: [eTime.mkTouch(2, 180, 260)] })
+      eTime.advance(SWIPE_DIAG_LIMITS.windowMs - 81)
+      expect(eTime.lines.length, 'still open 1 ms before 60 s window').toBe(1)
+      eTime.advance(1)
+      expect(eTime.lines.length).toBe(3)
+      expect(eTime.lines[1]).toContain('ph=lift why=incomplete dir=b st=1 ss=2/2 es=1/1 ')
+      expect(eTime.lines[2]).toBe('swipe1 close why=time ts=2 te=2 p=1 rec=1 sup=0')
+      // Nothing more after close
+      eTime.advance(2000)
+      eTime.swipe(90)
+      await eTime.flush()
+      expect(eTime.lines.length).toBe(3)
+      eTime.ctrl.destroy()
+      expect(eTime.lines.length).toBe(3)
+    }
+    {
+      // Visibility hide flushes pending traversal as trav_unk and closes with why=hide; late resolution writes nothing
+      const eHide = makeDiagEnv()
+      eHide.setTraverseMode('hold')
+      eHide.swipe(90)
+      expect(eHide.lines.length).toBe(1) // waiting on held traversal
+      eHide.doc.visibilityState = 'hidden'
+      eHide.doc.emit('visibilitychange')
+      expect(eHide.lines.length).toBe(3)
+      expect(eHide.lines[1]).toContain('ph=trav why=trav_unk dir=b ')
+      expect(eHide.lines[2]).toBe('swipe1 close why=hide ts=1 te=1 p=1 rec=1 sup=0')
+      expect(eHide.timers[0].cleared, 'timer cleared on hide').toBe(true)
+      eHide.releaseHeld()
+      await eHide.flush()
+      eHide.ctrl.destroy()
+      expect(eHide.lines.length).toBe(3)
+    }
+
+    // 6. Caps: 1 s spacing, max 4 pairs, max 6 lines total, shape capping (> 4 shapes), timer cleared on cap
+    {
+      const eCap = makeDiagEnv()
+      eCap.swipe(90) // pair 1 -> recorded (at t0)
+      await eCap.flush()
+      eCap.advance(400)
+      eCap.swipe(90) // pair 2 at +500 ms -> suppressed
+      await eCap.flush()
+      eCap.advance(399)
+      eCap.swipe(90) // pair 3 at +999 ms -> suppressed
+      await eCap.flush()
+      eCap.advance(1)
+      eCap.swipe(90) // pair 4 at +1100 ms -> recorded #2
+      await eCap.flush()
+      eCap.advance(1100)
+      eCap.swipe(-90) // pair 5 -> recorded #3
+      await eCap.flush()
+      eCap.advance(1100)
+      // Pair 6 has 5 starts (> maxShapes=4) -> capped with '+'
+      const z1 = eCap.mkTouch(1, 100, 200), z2 = eCap.mkTouch(2, 100, 260)
+      for (let i = 0; i < 5; i++) eCap.win.emit('touchstart', { isTrusted: true, timeStamp: eCap.getClock(), touches: [z1, z2], changedTouches: [z1, z2] })
+      eCap.win.emit('touchend', { isTrusted: true, timeStamp: eCap.getClock(), touches: [], changedTouches: [z1, z2] })
+      expect(eCap.lines.length).toBe(6)
+      expect(eCap.lines[4]).toContain('ss=2/2,2/2,2/2,2/2+ ')
+      expect(eCap.lines[5]).toBe('swipe1 close why=cap ts=10 te=6 p=6 rec=4 sup=2')
+      expect(eCap.timers[0].cleared, 'timer cleared when 4-pair cap closes trial').toBe(true)
+      // Further swipes emit zero lines while traversal STILL works
+      const beforeTrav = eCap.traversed.length
+      eCap.advance(2000)
+      eCap.swipe(90)
+      await eCap.flush()
+      expect(eCap.traversed.length).toBe(beforeTrav + 1)
+      expect(eCap.lines.length).toBe(6)
+      eCap.ctrl.destroy()
+    }
+
+    // 7. End date (2026-12-27T08:00:00Z): enforced at setup AND mid-trial
+    {
+      expect(SWIPE_DIAG_EXPIRY_ISO).toBe('2026-12-27T08:00:00Z')
+      expect(SWIPE_DIAG_EXPIRY_MS).toBe(Date.parse('2026-12-27T08:00:00Z'))
+      const eExp = makeDiagEnv({ wallClock: SWIPE_DIAG_EXPIRY_MS })
+      expect(eExp.observer).toBeNull()
+      expect(eExp.lines).toEqual([])
+      expect(eExp.getEntriesCalls()).toBe(0)
+      eExp.swipe(90)
+      await eExp.flush()
+      expect(eExp.traversed, 'swipe behaviour unchanged after expiry').toEqual(['k0'])
+      expect(eExp.lines).toEqual([])
+      eExp.ctrl.destroy()
+
+      // Mid-trial expiry: armed 1 ms before expiry, then wall clock crosses expiry -> nothing more recorded or written (not even close!)
+      const eMid = makeDiagEnv({ wallClock: SWIPE_DIAG_EXPIRY_MS - 1 })
+      expect(eMid.lines.length).toBe(1)
+      eMid.setWall(SWIPE_DIAG_EXPIRY_MS)
+      eMid.swipe(90)
+      await eMid.flush()
+      eMid.doc.visibilityState = 'hidden'
+      eMid.doc.emit('visibilitychange')
+      eMid.ctrl.destroy()
+      expect(eMid.lines.length, 'no pair or closing line after wall clock crosses expiry').toBe(1)
+      expect(eMid.traversed).toEqual(['k0'])
+    }
+
+    // 8. Throwing sink: behaviour 100% unchanged (swipes still step, refusals still refuse, destroy still cleans listeners)
+    {
+      const eThrow = makeDiagEnv({ throwingSink: true })
+      expect(eThrow.lines.length).toBe(1)
+      eThrow.swipe(90) // Back
+      await eThrow.flush()
+      eThrow.advance(1100)
+      eThrow.swipe(-90) // Forward
+      await eThrow.flush()
+      eThrow.advance(1100)
+      eThrow.swipe(30) // Short -> refused
+      await eThrow.flush()
+      expect(eThrow.traversed).toEqual(['k0', 'k2'])
+      expect(eThrow.lines.length).toBe(4) // arm + 3 pairs (sink called and caught each time)
+      eThrow.ctrl.destroy()
+      for (const hs of eThrow.win.listeners.values()) expect(hs).toEqual([])
+      for (const hs of eThrow.doc.listeners.values()) expect(hs).toEqual([])
+      for (const hs of eThrow.vv.listeners.values()) expect(hs).toEqual([])
+    }
+
+    // 9. Unchanged traversal and layout-read counts: with diagnostic vs without diagnostic
+    {
+      const off = makeDiagEnv({ withDiag: false })
+      const on = makeDiagEnv({ withDiag: true })
+      expect(off.getEntriesCalls()).toBe(0)
+      expect(on.getEntriesCalls()).toBe(1) // single entries() call at arming only
+      off.resetEntriesCalls(); on.resetEntriesCalls()
+      for (const env of [off, on]) {
+        // 1-finger move
+        const t1 = env.mkTouch(1, 100, 200)
+        env.win.emit('touchstart', { isTrusted: true, timeStamp: env.getClock(), touches: [t1], changedTouches: [t1] })
+        env.advance(10)
+        env.win.emit('touchmove', { isTrusted: true, timeStamp: env.getClock(), touches: [env.mkTouch(1, 120, 200)] })
+        env.advance(10)
+        env.win.emit('touchend', { isTrusted: true, timeStamp: env.getClock(), touches: [], changedTouches: [env.mkTouch(1, 120, 200)] })
+        // Excluded target, valid Back, valid Forward, 2/1 malformed
+        env.advance(1100); env.swipe(90, 0, { target1: env.elCtrl }); await env.flush()
+        env.advance(1100); env.swipe(90); await env.flush()
+        env.advance(1100); env.swipe(-90); await env.flush()
+        env.advance(1100)
+        const s1 = env.mkTouch(1, 100, 200), s2 = env.mkTouch(2, 100, 260)
+        env.win.emit('touchstart', { isTrusted: true, timeStamp: env.getClock(), touches: [s1, s2], changedTouches: [s1] })
+        env.win.emit('touchend', { isTrusted: true, timeStamp: env.getClock(), touches: [], changedTouches: [s1] })
+      }
+      expect(on.traversed, 'traversal sequence identical with diagnostic enabled').toEqual(off.traversed)
+      expect(on.getStyleReads(), 'layout-read count identical with diagnostic enabled').toBe(off.getStyleReads())
+      expect(on.getEntriesCalls(), 'zero extra history scans during gestures').toBe(off.getEntriesCalls())
+      off.ctrl.destroy(); on.ctrl.destroy()
+    }
+
+    // 10. Formatting bucket sanity
+    expect(bucketSpanMs(NaN, 10)).toBe('nan')
+    expect(bucketSpanMs(10, 5)).toBe('neg')
+    expect(bucketSpanMs(10, 10)).toBe('0')
+    expect(bucketSpanMs(0, 49)).toBe('<50')
+    expect(bucketSpanMs(0, 149)).toBe('<150')
+    expect(bucketSpanMs(0, 299)).toBe('<300')
+    expect(bucketSpanMs(0, 500)).toBe('<=500')
+    expect(bucketSpanMs(0, 1000)).toBe('>500')
+    expect(bucketSpanMs(0, 1001)).toBe('>1s')
+    expect(formatSwipeArmedLine('body', { nav: true, back: false, fwd: true })).toBe('swipe1 arm lay=body nav=1 b=0 f=1')
+    expect(formatSwipeCloseLine('end', 3, 2, 1, 1, 0)).toBe('swipe1 close why=end ts=3 te=2 p=1 rec=1 sup=0')
+    expect(formatSwipePairLine({
+      phase: 'tracking', reason: 'rot', dir: 'b', sameTarget: 1, starts: ['2/2'], ends: ['0/2'],
+      moves: 3, cancels: 0, sc: false, vp: false, et0: 0, et1: 210, at0: 0, at1: 210, travel: [180, 0, 180, 0],
+    })).toBe('swipe1 pair ph=trk why=rot dir=b st=1 ss=2/2 es=0/2 m=3 c=0 sc=0 vp=0 et=<300 at=<300 tr=180,0;180,0')
+  })
+})
+
+test('route warning routing (busy_record pattern): swipe1 lines go through warnDiagnostic to native warn and consoleRecord only, never consoleLog or item write_log', async () => {
+  const routeSource = readFileSync(resolve(process.cwd(), 'src/routes/index.svelte'), 'utf8')
+  const extract = (pattern: RegExp, label: string) => {
+    const m = routeSource.match(pattern)
+    if (!m) throw new Error(`${label} not found in index.svelte`)
+    return m[0]
+  }
+  const swipeMountBlock = extract(
+    /  onMount\(\(\) => \{\n    if \(!nativeShellAtLoad \|\| !document\.documentElement\.hasAttribute\('data-mindpage-edges'\)\) return[\s\S]*?\n  \}\)/,
+    'swipe onMount block',
+  )
+  // Verify the route wires warnDiagnostic (not console.warn), layout, and all 3 route refusal buckets
+  expect(swipeMountBlock).toContain("observer: createShellSwipeDiag({ win: window, layout: pageScrollMode ? 'page' : 'body', sink: warnDiagnostic })")
+  expect(swipeMountBlock).toContain('getRouteRefusal: routeRefusal')
+  expect(swipeMountBlock).not.toContain('canSwipe:')
+  expect(swipeMountBlock).toContain("return 'route_ready'")
+  expect(swipeMountBlock).toContain("return 'route_hist'")
+  expect(swipeMountBlock).toContain("'route_draft'")
+  expect(swipeMountBlock).not.toContain('console.warn')
+
+  const busyBlock = extract(/  let evalStack = \[\][\s\S]*?function withBusy<T>\([\s\S]*?\n  \}/, 'busyRecord setup')
+  const getLogSlice = extract(/    get_log\(options = \{\}\) \{[\s\S]*?\n    \}/, 'get_log')
+  const writeLogSlice = extract(/    write_log\(options\) \{[\s\S]*?\n    \}/, 'write_log')
+  const startSlice = extract(/    start\(async_func, log_options\) \{[\s\S]*?\n    \}/, 'start')
+  const schedulerSlice = extract(/    invoke\(func\) \{[\s\S]*?(?=\n    \/\/ console logging functions pre-attached to this item)/, 'scheduler methods')
+  const startupConsoleSlice = extract(/      \/\/ set up replay log until \.console is set up in onMount[\s\S]*?\n      \}\)/, 'startup replay_log')
+  const postInitConsoleSlice = extract(/          let replay = true, replayUid: string \| null = null[\s\S]*?\n          replay = false/, 'post-init console')
+
+  const compiled = ts.transpileModule(
+    `let consoleLog: any[] = []
+    const consoleLogMaxSize = 10000, statusLogExpiration = 15000, log_levels = ['debug', 'info', 'log', 'warn', 'error']
+    const errorMessage = (e: any) => (e && typeof e == 'object' && e.message ? e.message : undefined)
+    const consolediv = { style: { display: 'none' }, childNodes: [] as any[], appendChild(el: any) { this.childNodes.push(el) } }
+    const summarydiv = { style: { visibility: 'hidden', cursor: 'auto' }, childElementCount: 0, title: '', appendChild() { this.childElementCount++ } }
+${busyBlock}
+    class RouteItem {
+      id: string; running = false
+      constructor(id: string) { this.id = id }
+      read(type: string) { return item(this.id).blocks?.[type] ?? '' }
+      write(text: string, type = '') { const raw = item(this.id); raw.blocks ??= {}; raw.blocks[type] = text }
+      show_logs() {}
+${getLogSlice}
+${writeLogSlice}
+${startSlice}
+${schedulerSlice}
+    }
+    const _item = (id: string) => new RouteItem(id)
+    const installStartupConsole = () => {\n${startupConsoleSlice}\n    }
+    const finishConsoleMount = () => {\n${postInitConsoleSlice}\n    }
+    return { warnDiagnostic, consoleLog, _item, installStartupConsole, finishConsoleMount }`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, removeComments: true } },
+  ).outputText
+
+  const factory = new Function(
+    '_', 'console', 'performance', 'document', 'setTimeout', 'items', 'indexFromId', 'item', '_exists',
+    'update_dom', 'invalidateElemCache', 'labelTextOf', 'createBusyRecord', 'createDialogTimer', 'consoleRecord', 'getUser',
+    compiled.replace(/\buser\?\.uid\b/g, 'getUser()?.uid'),
+  )
+  let currentUser: { uid: string } | null = null
+  const nativeWarns: unknown[][] = []
+  const fakeConsole: Record<string, any> = { debug() {}, info() {}, log() {}, warn(...a: unknown[]) { nativeWarns.push(a) }, error() {} }
+  const fakeDoc = { visibilityState: 'visible', createElement: () => ({ classList: { add() {} }, setAttribute() {}, remove() {}, textContent: '', innerText: '' }) }
+  const items: any[] = [{ id: 'idA', label: '#a', labelText: '#a', labelUnique: true, name: '#a', blocks: {} }]
+  const indexFromId = new Map<string, number>([['idA', 0]])
+  const consoleRecord = createConsoleRecord()
+  const route = factory(
+    _, fakeConsole, { now: () => 0 }, fakeDoc, () => 0, items, indexFromId,
+    (id: string) => items[indexFromId.get(id)!], (id: string) => indexFromId.has(id),
+    () => Promise.resolve(), () => {}, labelTextOf, createBusyRecord, createDialogTimer, consoleRecord, () => currentUser,
+  )
+
+  // Startup armed line queues through replay_log, replays into consoleRecord once without double native warn or consoleLog entry
+  route.installStartupConsole()
+  const diag = createShellSwipeDiag({
+    win: { setTimeout: () => 1, clearTimeout() {}, location: { origin: 'https://olcan.com' }, navigation: undefined },
+    layout: 'body',
+    sink: route.warnDiagnostic,
+    now: () => 1000,
+    wallNow: () => SWIPE_DIAG_EXPIRY_MS - 10_000,
+  })!
+  expect(nativeWarns).toEqual([['swipe1 arm lay=body nav=0 b=0 f=0']])
+  currentUser = { uid: 'uid-owner' }
+  route.finishConsoleMount()
+  expect(nativeWarns.length, 'replay never double-emits armed line').toBe(1)
+
+  // Post-init closing line while an item start() is active: reaches native warn + consoleRecord only, never item _log or consoleLog
+  let releaseItem!: () => void
+  const runA = route._item('idA').start(async () => { await new Promise<void>(r => { releaseItem = r }) })
+  await Promise.resolve()
+  diag.onClose?.('end', 'reset_end', 'idle')
+  fakeConsole.warn('ordinary-sentinel')
+  releaseItem()
+  await runA
+
+  expect(items[0].blocks._log).toBe('WARNING: ordinary-sentinel')
+  expect(items[0].blocks._log).not.toContain('swipe1')
+  expect(route.consoleLog.map((e: any) => e.text)).toEqual(['ordinary-sentinel'])
+  expect(nativeWarns).toEqual([
+    ['swipe1 arm lay=body nav=0 b=0 f=0'],
+    ['swipe1 close why=end ts=0 te=0 p=0 rec=0 sup=0'],
+    ['ordinary-sentinel'],
+  ])
+  expect(consoleRecord.lines.map(l => ({ level: l.level, item: l.item, text: l.text }))).toEqual([
+    { level: 'warn', item: null, text: 'swipe1 arm lay=body nav=0 b=0 f=0' },
+    { level: 'warn', item: null, text: 'swipe1 close why=end ts=0 te=0 p=0 rec=0 sup=0' },
+    { level: 'warn', item: null, text: 'ordinary-sentinel' },
+  ])
+  // Confirming another uid empties cached lines
+  const keyB: ConsoleKey = { uid: 'uid-other', v1: true, gen: 1, slot: {} }
+  let encrypted = ''
+  const readB = await consoleRecord.prepare(() => keyB, async s => { encrypted = s; return 'cipher' })
+  expect(readB?.()).toBe('cipher')
+  expect(JSON.parse(encrypted)).toEqual([])
+})
+
+test('diagnostic clock: delayed timer closes on second pair at 65.1 s using only prior data (p=1 rec=1 sup=0)', async () => {
+  await withFakeElement(async () => {
+    const e = makeDiagEnv({ delayTimers: true })
+    // Pair 1 starts at t=10_000, short swipe ends at t=10_100
+    e.swipe(30)
+    expect(e.lines.length).toBe(2)
+    expect(e.lines[1]).toContain('why=short')
+
+    // Timer is delayed: advance to 65.1 s from first pair start (10_000 + 65_100 = 75_100) without firing timer
+    e.advance(65_000)
+    expect(e.getClock()).toBe(75_100)
+    e.swipe(90)
+    await e.flush()
+
+    // Closed once on prior data before consuming pair 2; pair 2 still traverses normally
+    expect(e.traversed).toEqual(['k0'])
+    expect(e.lines.length).toBe(3)
+    expect(e.lines[2]).toBe('swipe1 close why=time ts=1 te=1 p=1 rec=1 sup=0')
+    expect(e.timers[0].cleared).toBe(true)
+
+    // Firing delayed timers or destroying emits nothing further
+    e.fireTimers()
+    e.ctrl.destroy()
+    expect(e.lines.length).toBe(3)
+  })
+})
+
+test('diagnostic clock: traversal settlement at exactly 60 s closes with trav_unk before clearing pending', async () => {
+  await withFakeElement(async () => {
+    const e = makeDiagEnv({ delayTimers: true })
+    e.setTraverseMode('hold')
+    // Pair 1 starts at t=10_000 (deadline = 70_000) and lifts at t=10_100
+    e.swipe(90)
+    expect(e.lines.length).toBe(1)
+
+    // Advance to exact 60 s deadline (70_000) with delayed timer still unfired, then settle traversal
+    e.advance(SWIPE_DIAG_LIMITS.windowMs - 100)
+    expect(e.getClock()).toBe(70_000)
+    e.releaseHeld()
+    await e.flush()
+
+    expect(e.lines[1]).toContain('ph=trav why=trav_unk dir=b ')
+    expect(e.lines.length).toBe(3)
+    expect(e.lines[2]).toBe('swipe1 close why=time ts=1 te=1 p=1 rec=1 sup=0')
+    expect(e.timers[0].cleared).toBe(true)
+    e.ctrl.destroy()
+    expect(e.lines.length).toBe(3)
+  })
+})
+
+test('diagnostic clock: UTC cutoff crossed during setup entries() emits no arm line and returns null', async () => {
+  await withFakeElement(async () => {
+    const eSetup = makeDiagEnv({
+      wallClock: SWIPE_DIAG_EXPIRY_MS - 1,
+      onEntries: setWall => setWall(SWIPE_DIAG_EXPIRY_MS),
+    })
+    expect(eSetup.observer).toBeNull()
+    expect(eSetup.lines).toEqual([])
+    eSetup.swipe(90)
+    await eSetup.flush()
+    expect(eSetup.traversed).toEqual(['k0'])
+    expect(eSetup.lines).toEqual([])
+    eSetup.ctrl.destroy()
+  })
+})
+
+test('diagnostic clock: UTC cutoff crossed during last flush emits no close line', async () => {
+  await withFakeElement(async () => {
+    // 1. Cutoff crossed while close('hide') flushes an open pair -> no close line emitted
+    const eFlush = makeDiagEnv({
+      wallClock: SWIPE_DIAG_EXPIRY_MS - 1,
+      onSink: (line, _count, setWall) => {
+        if (line.startsWith('swipe1 pair ')) setWall(SWIPE_DIAG_EXPIRY_MS)
+      },
+    })
+    expect(eFlush.lines.length).toBe(1)
+    const s1 = eFlush.mkTouch(1, 100, 200), s2 = eFlush.mkTouch(2, 100, 260)
+    eFlush.win.emit('touchstart', { isTrusted: true, timeStamp: eFlush.getClock(), touches: [s1, s2], changedTouches: [s1, s2] })
+    eFlush.doc.visibilityState = 'hidden'
+    eFlush.doc.emit('visibilitychange')
+    expect(eFlush.lines.length).toBe(2)
+    expect(eFlush.lines[1]).toContain('why=reset_vis')
+    expect(eFlush.lines.some(l => l.startsWith('swipe1 close '))).toBe(false)
+    eFlush.ctrl.destroy()
+    expect(eFlush.lines.length).toBe(2)
+
+    // 2. Cutoff crossed while flushing pair 4 at cap -> no close line emitted
+    const eCap = makeDiagEnv({
+      wallClock: SWIPE_DIAG_EXPIRY_MS - 1,
+      onSink: (_line, count, setWall) => {
+        if (count === 5) setWall(SWIPE_DIAG_EXPIRY_MS) // 1 arm + 4th pair
+      },
+    })
+    for (let i = 0; i < 4; i++) {
+      if (i > 0) eCap.advance(1100)
+      eCap.swipe(30)
+    }
+    expect(eCap.lines.length).toBe(5)
+    expect(eCap.lines.some(l => l.startsWith('swipe1 close '))).toBe(false)
+    eCap.ctrl.destroy()
+    expect(eCap.lines.length).toBe(5)
+  })
+})
+
+test('diagnostic clock: failed timer install stops collecting while leaving traversal working', async () => {
+  await withFakeElement(async () => {
+    const e = makeDiagEnv({ throwingTimer: true })
+    expect(e.lines.length).toBe(1) // armed line emitted before first pair
+
+    // First pair triggers setTimeout throw -> stops collecting (no pair or close line), traversal still works
+    e.swipe(90)
+    await e.flush()
+    expect(e.traversed).toEqual(['k0'])
+    expect(e.lines.length).toBe(1)
+
+    // Subsequent swipes continue traversing cleanly with zero diagnostic output
+    e.advance(1100)
+    e.swipe(-90)
+    await e.flush()
+    expect(e.traversed).toEqual(['k0', 'k2'])
+    expect(e.lines.length).toBe(1)
+
+    e.ctrl.destroy()
+    expect(e.lines.length).toBe(1)
+  })
+})
+
+test('controller: single routeRefusal call per veto before and after expiry', async () => {
+  await withFakeElement(async () => {
+    const eActive = makeDiagEnv()
+    eActive.setRouteWhy('route_draft')
+    eActive.resetRouteRefusalCalls()
+    eActive.swipe(90)
+    expect(eActive.getRouteRefusalCalls()).toBe(1)
+    expect(eActive.lines[1]).toContain('why=route_draft')
+    eActive.ctrl.destroy()
+
+    const eExpired = makeDiagEnv({ wallClock: SWIPE_DIAG_EXPIRY_MS })
+    expect(eExpired.observer).toBeNull()
+    eExpired.setRouteWhy('route_draft')
+    eExpired.resetRouteRefusalCalls()
+    eExpired.swipe(90)
+    expect(eExpired.getRouteRefusalCalls()).toBe(1)
+    eExpired.ctrl.destroy()
+  })
+})
+
+test('observer: onTraverseIssued returns null after close with zero post-close token read', async () => {
+  await withFakeElement(async () => {
+    const eClosed = makeDiagEnv()
+    eClosed.doc.visibilityState = 'hidden'
+    eClosed.doc.emit('visibilitychange')
+    eClosed.doc.visibilityState = 'visible'
+    expect(eClosed.lines.length).toBe(2)
+    eClosed.resetTokenReads()
+    eClosed.swipe(90)
+    await eClosed.flush()
+    expect(eClosed.traversed).toEqual(['k0'])
+    expect(eClosed.getTokenReads(), 'only start capture + lift comparison, no post-finish token read').toBe(2)
+    expect(eClosed.observer?.onTraverseIssued?.()).toBeNull()
+    eClosed.ctrl.destroy()
+  })
 })

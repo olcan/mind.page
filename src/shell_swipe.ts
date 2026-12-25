@@ -18,10 +18,26 @@ export type SwipeState =
   | { readonly phase: 'tracking'; readonly a: Contact; readonly b: Contact; readonly sep0: number; readonly ang0: number; readonly startTime: number; readonly sign: -1 | 0 | 1 }
   | { readonly phase: 'lifting'; readonly direction: SwipeDirection; readonly sign: -1 | 1; readonly startTime: number; readonly liftTime: number; readonly remId: number; readonly remX: number; readonly remY: number }
   | { readonly phase: 'rejected' }
-export type SwipeStep = { readonly state: SwipeState; readonly action: SwipeDirection | null }
+export type RouteSwipeRefusal = 'route_ready' | 'route_hist' | 'route_draft'
+export type SwipePhase = SwipeState['phase'] | 'disp' | 'trav'
+export type SwipeReason =
+  | 'bad_list' | 'bad_end' | 'ineligible' | 'sep_min' | 'pre_move' | 'pair_gap' | 'bad_time' | 'max_ms' | 'stagger_ms'
+  | 'sep' | 'rot' | 'opp' | 'vert' | 'rev' | 'short' | 'ratio' | 'lift_drift' | 'third' | 'extra_start' | 'cancel'
+  | 'scroll' | 'vp_scroll' | 'vp_resize' | 'busy' | 'comp' | 'zoom' | 'sel' | 'recent_scroll' | 'route' | RouteSwipeRefusal
+  | 'target_out' | 'target_ctrl' | 'target_hscroll' | 'token' | 'snap_scale' | 'snap_pos' | 'no_nav' | 'no_neighbor'
+  | 'trav_throw' | 'trav_rej' | 'trav_fin' | 'trav_same' | 'trav_unk' | 'reset_pop' | 'reset_comp' | 'reset_blur' | 'reset_hide' | 'reset_vis' | 'reset_end' | 'incomplete'
+export type SwipeStep = { readonly state: SwipeState; readonly action: SwipeDirection | null; readonly reason: SwipeReason | null }
+export type SwipeObserver = {
+  readonly onTouch?: (type: 'touchstart' | 'touchmove' | 'touchend', te: TouchEvent, prev: SwipeState, next: SwipeState, time: number, arr: number, touches: readonly TouchSample[], changed: readonly TouchSample[], reason: SwipeReason | null, action: SwipeDirection | null) => void
+  readonly onSkipMove?: (te: TouchEvent) => void; readonly onIdleEnd?: () => void
+  readonly onCancel?: (te: TouchEvent, prev: SwipeState, next: SwipeState) => void; readonly onScroll?: (kind: 'scroll' | 'vp_scroll' | 'vp_resize', prev: SwipeState) => void
+  readonly onReset?: (reason: 'reset_pop' | 'reset_comp' | 'reset_blur', prev: SwipeState) => void; readonly onDispatch?: (phase: 'disp' | 'trav', reason: SwipeReason) => void
+  readonly onTraverseIssued?: () => ((reason: SwipeReason) => void) | null
+  readonly onClose?: (why: 'hide' | 'end', openWhy: 'reset_hide' | 'reset_vis' | 'reset_end', openPh: SwipeState['phase']) => void
+}
 export type NavEntryLike = { readonly key?: unknown; readonly index?: unknown; readonly url?: unknown; readonly sameDocument?: unknown }
 export type NavigationLike = { readonly currentEntry?: NavEntryLike | null; readonly entries?: () => readonly NavEntryLike[]; readonly traverseTo?: (key: string) => { committed?: Promise<unknown>; finished?: Promise<unknown> } | undefined }
-export type ShellSwipeDeps = { readonly win: Window; readonly doc: Document; readonly getContentRoot: () => HTMLElement | null; readonly canSwipe: () => boolean; readonly getEntryToken: () => string; readonly now?: () => number }
+export type ShellSwipeDeps = { readonly win: Window; readonly doc: Document; readonly getContentRoot: () => HTMLElement | null; readonly canSwipe?: () => boolean; readonly getEntryToken: () => string; readonly now?: () => number; readonly getRouteRefusal?: () => RouteSwipeRefusal | null; readonly observer?: SwipeObserver | null }
 export type ShellSwipeController = { readonly traverse: (direction: number) => boolean; readonly destroy: () => void }
 
 export const SWIPE = Object.freeze({
@@ -31,114 +47,106 @@ export const SWIPE = Object.freeze({
 })
 export const IDLE_SWIPE_STATE: SwipeState = Object.freeze({ phase: 'idle' })
 const REJECTED: SwipeState = Object.freeze({ phase: 'rejected' })
-const ok = (state: SwipeState, action: SwipeDirection | null = null): SwipeStep => ({ state, action })
-const reject = (): SwipeStep => ({ state: REJECTED, action: null })
+const ok = (state: SwipeState, action: SwipeDirection | null = null, reason: SwipeReason | null = null): SwipeStep => ({ state, action, reason })
+const reject = (reason: SwipeReason): SwipeStep => ({ state: REJECTED, action: null, reason })
 type TrackingState = Extract<SwipeState, { phase: 'tracking' }>
 type LiftingState = Extract<SwipeState, { phase: 'lifting' }>
 const finite = (t: TouchSample): boolean => Number.isFinite(t.id) && Number.isFinite(t.x) && Number.isFinite(t.y)
 const sameSample = (a: TouchSample, b: TouchSample): boolean => a.id === b.id && a.x === b.x && a.y === b.y
 const byId = (list: readonly TouchSample[], id: number): TouchSample | null => list.find(t => t.id === id) ?? null
 const mkContact = (t: TouchSample): Contact => ({ id: t.id, x0: t.x, y0: t.y, prog: 0, maxProg: 0, maxAbsY: 0 })
-const qualifiedContact = (c: Contact): boolean => c.prog >= SWIPE.minDist && c.prog >= SWIPE.minRatio * c.maxAbsY
+const qualifyReason = (s: TrackingState): 'short' | 'ratio' | null =>
+  s.sign === 0 || s.a.prog < SWIPE.minDist || s.b.prog < SWIPE.minDist ? 'short' : s.a.prog < SWIPE.minRatio * s.a.maxAbsY || s.b.prog < SWIPE.minRatio * s.b.maxAbsY ? 'ratio' : null
 const liftDriftOk = (state: LiftingState, t: TouchSample): boolean => {
   if (!finite(t)) return false
   const rdx = t.x - state.remX, rdy = t.y - state.remY
   return rdx * state.sign >= -SWIPE.maxRev && Math.abs(rdy) <= SWIPE.liftVert && Math.hypot(rdx, rdy) <= SWIPE.liftDrift
 }
 
-function stepContact(c: Contact, t: TouchSample, sign: -1 | 0 | 1): Contact | null {
+function stepContact(c: Contact, t: TouchSample, sign: -1 | 0 | 1): Contact | 'vert' | 'rev' {
   const dx = t.x - c.x0, absY = Math.abs(t.y - c.y0)
-  if (absY > SWIPE.maxVert || absY > Math.max(SWIPE.earlyVert, Math.abs(dx) / SWIPE.minRatio)) return null
+  if (absY > SWIPE.maxVert || absY > Math.max(SWIPE.earlyVert, Math.abs(dx) / SWIPE.minRatio)) return 'vert'
   const maxAbsY = Math.max(c.maxAbsY, absY)
   if (sign === 0) return { ...c, maxAbsY }
   const prog = dx * sign, maxProg = Math.max(c.maxProg, prog)
-  return prog < -SWIPE.maxRev || maxProg - prog > SWIPE.maxRev ? null : { ...c, prog, maxProg, maxAbsY }
+  return prog < -SWIPE.maxRev || maxProg - prog > SWIPE.maxRev ? 'rev' : { ...c, prog, maxProg, maxAbsY }
 }
 
 function startTracking(t0: TouchSample, t1: TouchSample, time: number): SwipeStep {
-  if (!finite(t0) || !finite(t1) || t0.id === t1.id) return reject()
+  if (!finite(t0) || !finite(t1) || t0.id === t1.id) return reject('bad_list')
   const vx = t1.x - t0.x, vy = t1.y - t0.y, sep0 = Math.hypot(vx, vy)
-  if (sep0 < SWIPE.minSep) return reject()
-  return ok({ phase: 'tracking', a: mkContact(t0), b: mkContact(t1), sep0, ang0: Math.atan2(vy, vx), startTime: time, sign: 0 })
+  return sep0 < SWIPE.minSep ? reject('sep_min') : ok({ phase: 'tracking', a: mkContact(t0), b: mkContact(t1), sep0, ang0: Math.atan2(vy, vx), startTime: time, sign: 0 })
 }
 
-function stepPair(state: TrackingState, ta: TouchSample, tb: TouchSample, time: number): TrackingState | null {
-  if (time < state.startTime || time - state.startTime > SWIPE.maxMs || !finite(ta) || !finite(tb)) return null
-  const vx = tb.x - ta.x, vy = tb.y - ta.y, sepDelta = Math.abs(Math.hypot(vx, vy) - state.sep0)
-  const dAng = Math.abs(Math.atan2(vy, vx) - state.ang0)
-  if (sepDelta > SWIPE.maxSepDelta || sepDelta > state.sep0 * SWIPE.maxSepRatio || Math.min(dAng, 2 * Math.PI - dAng) > SWIPE.maxRot) return null
+function stepPair(state: TrackingState, ta: TouchSample, tb: TouchSample, time: number): TrackingState | SwipeReason {
+  if (time < state.startTime) return 'bad_time'
+  if (time - state.startTime > SWIPE.maxMs) return 'max_ms'
+  if (!finite(ta) || !finite(tb)) return 'bad_list'
+  const vx = tb.x - ta.x, vy = tb.y - ta.y, sepDelta = Math.abs(Math.hypot(vx, vy) - state.sep0), dAng = Math.abs(Math.atan2(vy, vx) - state.ang0)
+  if (sepDelta > SWIPE.maxSepDelta || sepDelta > state.sep0 * SWIPE.maxSepRatio) return 'sep'
+  if (Math.min(dAng, 2 * Math.PI - dAng) > SWIPE.maxRot) return 'rot'
   let sign = state.sign
   if (sign === 0) {
     const dax = ta.x - state.a.x0, dbx = tb.x - state.b.x0
-    if (Math.abs(dax) >= SWIPE.signLock && Math.abs(dbx) >= SWIPE.signLock && dax * dbx < 0) return null
-    if (Math.abs(dax) >= SWIPE.signLock || Math.abs(dbx) >= SWIPE.signLock) {
-      if (dax + dbx === 0) return null
-      sign = dax + dbx > 0 ? 1 : -1
-    }
+    if (Math.abs(dax) >= SWIPE.signLock && Math.abs(dbx) >= SWIPE.signLock && dax * dbx < 0) return 'opp'
+    if (Math.abs(dax) >= SWIPE.signLock || Math.abs(dbx) >= SWIPE.signLock) { if (dax + dbx === 0) return 'opp'; sign = dax + dbx > 0 ? 1 : -1 }
   }
-  const a = stepContact(state.a, ta, sign), b = stepContact(state.b, tb, sign)
-  return a && b ? { ...state, a, b, sign } : null
+  const a = stepContact(state.a, ta, sign), b = typeof a === 'string' ? a : stepContact(state.b, tb, sign)
+  return typeof a === 'string' ? a : typeof b === 'string' ? b : { ...state, a, b, sign }
 }
 
 export function stepSwipeSequence(state: SwipeState, input: SwipeInput): SwipeStep {
-  if (input.type === 'cancel') return ok(input.touches.length === 0 ? IDLE_SWIPE_STATE : REJECTED)
-  if (input.type === 'scroll') return ok(state.phase === 'idle' ? IDLE_SWIPE_STATE : REJECTED)
+  if (input.type === 'cancel') return ok(input.touches.length === 0 ? IDLE_SWIPE_STATE : REJECTED, null, 'cancel')
+  if (input.type === 'scroll') return ok(state.phase === 'idle' ? IDLE_SWIPE_STATE : REJECTED, null, state.phase === 'idle' ? null : 'scroll')
   const { touches, time } = input, n = touches.length
-  if (!Number.isFinite(time)) return ok(n === 0 ? IDLE_SWIPE_STATE : REJECTED)
+  if (!Number.isFinite(time)) return ok(n === 0 ? IDLE_SWIPE_STATE : REJECTED, null, 'bad_time')
 
   if (input.type === 'touchstart') {
     if (n === 0) return ok(IDLE_SWIPE_STATE)
-    if (n >= 3 || state.phase === 'rejected' || state.phase === 'tracking' || state.phase === 'lifting') return reject()
+    if (n >= 3 || state.phase === 'rejected' || state.phase === 'tracking' || state.phase === 'lifting') return reject(n >= 3 ? 'third' : 'extra_start')
     const { changed } = input
     if (state.phase === 'idle') {
-      if (n === 1) return changed.length === 1 && finite(touches[0]) && sameSample(changed[0], touches[0]) ? ok({ phase: 'one', ...touches[0], time }) : reject()
+      if (n === 1) return changed.length === 1 && finite(touches[0]) && sameSample(changed[0], touches[0]) ? ok({ phase: 'one', ...touches[0], time }) : reject('bad_list')
       const c0 = byId(changed, touches[0].id), c1 = byId(changed, touches[1].id)
-      return input.eligible && changed.length === 2 && c0 && c1 && sameSample(c0, touches[0]) && sameSample(c1, touches[1]) ? startTracking(touches[0], touches[1], time) : reject()
+      return changed.length !== 2 || !c0 || !c1 || !sameSample(c0, touches[0]) || !sameSample(c1, touches[1]) ? reject('bad_list') : input.eligible ? startTracking(touches[0], touches[1], time) : reject('ineligible')
     }
-    const prev = n === 2 ? byId(touches, state.id) : null
-    const next = prev ? (prev === touches[0] ? touches[1] : touches[0]) : null
-    if (!prev || !next || !input.eligible || changed.length !== 1 || !sameSample(changed[0], next) || time < state.time || time - state.time > SWIPE.pairGapMs) return reject()
-    return Math.hypot(prev.x - state.x, prev.y - state.y) > SWIPE.prePairMove ? reject() : startTracking(prev, next, time)
+    const prev = n === 2 ? byId(touches, state.id) : null, next = prev ? (prev === touches[0] ? touches[1] : touches[0]) : null
+    return !prev || !next || changed.length !== 1 || !sameSample(changed[0], next) ? reject('bad_list') : !input.eligible ? reject('ineligible') : time < state.time ? reject('bad_time') : time - state.time > SWIPE.pairGapMs ? reject('pair_gap') : Math.hypot(prev.x - state.x, prev.y - state.y) > SWIPE.prePairMove ? reject('pre_move') : startTracking(prev, next, time)
   }
 
   if (input.type === 'touchmove') {
     if (state.phase === 'idle' || state.phase === 'rejected') return ok(n === 0 ? IDLE_SWIPE_STATE : state)
-    if (state.phase === 'one') {
-      if (n !== 1 || touches[0].id !== state.id || !finite(touches[0]) || time < state.time || time - state.time > SWIPE.pairGapMs) return reject()
-      return Math.hypot(touches[0].x - state.x, touches[0].y - state.y) > SWIPE.prePairMove ? reject() : ok(state)
-    }
-    if (state.phase === 'lifting') {
-      if (n !== 1 || touches[0].id !== state.remId || time < state.liftTime || time - state.startTime > SWIPE.maxMs || time - state.liftTime > SWIPE.staggerMs) return reject()
-      return liftDriftOk(state, touches[0]) ? ok(state) : reject()
-    }
-    if (n !== 2) return reject()
+    if (state.phase === 'one') return n !== 1 || touches[0].id !== state.id || !finite(touches[0]) ? reject(n >= 3 ? 'third' : 'bad_list') : time < state.time ? reject('bad_time') : time - state.time > SWIPE.pairGapMs ? reject('pair_gap') : Math.hypot(touches[0].x - state.x, touches[0].y - state.y) > SWIPE.prePairMove ? reject('pre_move') : ok(state)
+    if (state.phase === 'lifting') return n !== 1 || touches[0].id !== state.remId || !finite(touches[0]) ? reject(n >= 3 ? 'third' : 'bad_list') : time < state.liftTime ? reject('bad_time') : time - state.startTime > SWIPE.maxMs ? reject('max_ms') : time - state.liftTime > SWIPE.staggerMs ? reject('stagger_ms') : liftDriftOk(state, touches[0]) ? ok(state) : reject('lift_drift')
+    if (n !== 2) return reject(n >= 3 ? 'third' : 'bad_list')
     const ta = byId(touches, state.a.id), tb = byId(touches, state.b.id)
-    const next = ta && tb && ta !== tb ? stepPair(state, ta, tb, time) : null
-    return next ? ok(next) : reject()
+    const next = ta && tb && ta !== tb ? stepPair(state, ta, tb, time) : 'bad_list'
+    return typeof next === 'string' ? reject(next) : ok(next)
   }
 
   const { changed } = input
-  if (state.phase === 'idle' || state.phase === 'one' || state.phase === 'rejected') return ok(n === 0 ? IDLE_SWIPE_STATE : REJECTED)
+  if (state.phase === 'idle' || state.phase === 'one' || state.phase === 'rejected') return ok(n === 0 ? IDLE_SWIPE_STATE : REJECTED, null, n !== 0 && state.phase !== 'rejected' ? 'bad_end' : null)
   if (state.phase === 'lifting') {
-    if (n !== 0) return reject()
+    if (n !== 0) return reject('bad_end')
     const end = changed.length === 1 && changed[0].id === state.remId ? changed[0] : null
-    const valid = !!end && time >= state.liftTime && time - state.startTime <= SWIPE.maxMs && time - state.liftTime <= SWIPE.staggerMs && liftDriftOk(state, end)
-    return ok(IDLE_SWIPE_STATE, valid ? state.direction : null)
+    const why: SwipeReason | null = !end || !finite(end) ? 'bad_end' : time < state.liftTime ? 'bad_time' : time - state.startTime > SWIPE.maxMs ? 'max_ms' : time - state.liftTime > SWIPE.staggerMs ? 'stagger_ms' : liftDriftOk(state, end) ? null : 'lift_drift'
+    return ok(IDLE_SWIPE_STATE, why ? null : state.direction, why)
   }
   if (n === 0) {
-    const ta = changed.length === 2 ? byId(changed, state.a.id) : null
-    const tb = changed.length === 2 ? byId(changed, state.b.id) : null
-    const next = ta && tb && ta !== tb ? stepPair(state, ta, tb, time) : null
-    const qualified = !!next && next.sign !== 0 && qualifiedContact(next.a) && qualifiedContact(next.b)
-    return ok(IDLE_SWIPE_STATE, qualified ? (next.sign > 0 ? -1 : 1) : null)
+    const ta = changed.length === 2 ? byId(changed, state.a.id) : null, tb = changed.length === 2 ? byId(changed, state.b.id) : null
+    const next = ta && tb && ta !== tb ? stepPair(state, ta, tb, time) : 'bad_end'
+    const qr = typeof next === 'string' ? next : qualifyReason(next)
+    return qr ? ok(IDLE_SWIPE_STATE, null, qr) : ok(IDLE_SWIPE_STATE, (next as TrackingState).sign > 0 ? -1 : 1)
   }
-  if (n !== 1 || changed.length !== 1) return reject()
+  if (n !== 1 || changed.length !== 1) return reject('bad_end')
   const rem = touches[0], end = changed[0]
   const ta = rem.id === state.a.id && end.id === state.b.id ? rem : end.id === state.a.id && rem.id === state.b.id ? end : null
   const tb = ta === rem ? end : ta === end ? rem : null
-  const next = ta && tb ? stepPair(state, ta, tb, time) : null
-  if (!next || next.sign === 0 || !qualifiedContact(next.a) || !qualifiedContact(next.b)) return reject()
-  return ok({ phase: 'lifting', direction: next.sign > 0 ? -1 : 1, sign: next.sign, startTime: next.startTime, liftTime: time, remId: rem.id, remX: rem.x, remY: rem.y })
+  const next = ta && tb ? stepPair(state, ta, tb, time) : 'bad_end'
+  const qr = typeof next === 'string' ? next : qualifyReason(next)
+  if (qr) return reject(qr)
+  const s = next as TrackingState, sign: -1 | 1 = s.sign > 0 ? 1 : -1
+  return ok({ phase: 'lifting', direction: sign > 0 ? -1 : 1, sign, startTime: s.startTime, liftTime: time, remId: rem.id, remX: rem.x, remY: rem.y })
 }
 
 export function isAllowedSwipeTargetUrl(targetUrl: unknown, origin: string): boolean {
@@ -147,15 +155,26 @@ export function isAllowedSwipeTargetUrl(targetUrl: unknown, origin: string): boo
   return bare === `${origin}/` && isAllowedNativeSignInUrl(bare)
 }
 
-export function pickAdjacentSwipeEntry(nav: NavigationLike | null | undefined, direction: number, origin: string): string | null {
-  if ((direction !== -1 && direction !== 1) || !nav || typeof nav.entries !== 'function' || typeof nav.traverseTo !== 'function') return null
+const validNavEntries = (nav: NavigationLike | null | undefined): { idx: number; entries: readonly NavEntryLike[] } | null => {
+  if (!nav || typeof nav.entries !== 'function' || typeof nav.traverseTo !== 'function') return null
   const cur = nav.currentEntry, idx = cur?.index
   if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0) return null
   const entries = nav.entries()
-  if (!Array.isArray(entries) || (typeof cur?.key === 'string' && entries[idx]?.key !== cur.key)) return null
-  const target = entries[idx + direction]
-  if (!target || target.sameDocument !== true || typeof target.key !== 'string' || !target.key) return null
-  return isAllowedSwipeTargetUrl(target.url, origin) ? target.key : null
+  return !Array.isArray(entries) || (typeof cur?.key === 'string' && entries[idx]?.key !== cur.key) ? null : { idx, entries }
+}
+const allowedEntryKey = (e: NavEntryLike | undefined, origin: string): string | null =>
+  e && e.sameDocument === true && typeof e.key === 'string' && e.key && isAllowedSwipeTargetUrl(e.url, origin) ? e.key : null
+export function pickAdjacentSwipeEntry(nav: NavigationLike | null | undefined, direction: number, origin: string): string | null {
+  if (direction !== -1 && direction !== 1) return null
+  const v = validNavEntries(nav)
+  return v ? allowedEntryKey(v.entries[v.idx + direction], origin) : null
+}
+export function probeSwipeCapabilities(nav: NavigationLike | null | undefined, origin: string): { readonly nav: boolean; readonly back: boolean; readonly fwd: boolean } {
+  if (!nav || typeof nav.entries !== 'function' || typeof nav.traverseTo !== 'function') return { nav: false, back: false, fwd: false }
+  try {
+    const v = validNavEntries(nav)
+    return v ? { nav: true, back: !!allowedEntryKey(v.entries[v.idx - 1], origin), fwd: !!allowedEntryKey(v.entries[v.idx + 1], origin) } : { nav: true, back: false, fwd: false }
+  } catch { return { nav: true, back: false, fwd: false } }
 }
 
 const EXCLUDED_START_SELECTOR =
@@ -167,56 +186,77 @@ const EXCLUDED_START_SELECTOR =
   '[contenteditable]:not([contenteditable="false" i]), [role="button"], [role="link"], [role="menuitem"], [role="checkbox"], [role="radio"], [role="switch"], [role="slider"], [role="textbox"], [role="combobox"], [role="tab"], [tabindex]:not([tabindex="-1"])'
 
 export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeController {
-  const { win, doc } = deps
+  const { win, doc } = deps, obs = deps.observer ?? null
   const now = deps.now ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()))
+  const safe = (fn: () => void) => { try { fn() } catch {} }
   let state: SwipeState = IDLE_SWIPE_STATE, startToken: string | null = null, startScroll: number[] | null = null
   let busyId = 0, nextBusyId = 0, composing = false, lastScrollTime = -Infinity
   const dropStart = () => { startToken = null; startScroll = null }
-  const clearAttempt = () => { state = IDLE_SWIPE_STATE; dropStart() }, resetWindow = () => { composing = false; clearAttempt() }
+  const clearAttempt = (why?: 'reset_pop' | 'reset_comp' | 'reset_blur') => { const prev = state; state = IDLE_SWIPE_STATE; dropStart(); if (obs && why) safe(() => obs.onReset?.(why, prev)) }
+  const closeAttempt = (why: 'hide' | 'end', openWhy: 'reset_hide' | 'reset_vis' | 'reset_end') => { const prev = state; composing = false; state = IDLE_SWIPE_STATE; dropStart(); if (obs) safe(() => obs.onClose?.(why, openWhy, prev.phase)) }
   const eventTime = (e?: Event): number => (e && typeof e.timeStamp === 'number' ? e.timeStamp : now())
-  const envReady = (at = now()) => {
+  const envRefusal = (at = now()): SwipeReason | null => {
     const scale = win.visualViewport?.scale, sel = win.getSelection?.()
-    return busyId === 0 && !composing && !(typeof scale === 'number' && Math.abs(scale - 1) > 0.01) &&
-      !(sel && !sel.isCollapsed) && Number.isFinite(at) && at - lastScrollTime >= SWIPE.recentScrollMs && deps.canSwipe()
+    if (busyId !== 0) return 'busy'
+    if (composing) return 'comp'
+    if (typeof scale === 'number' && Math.abs(scale - 1) > 0.01) return 'zoom'
+    if (sel && !sel.isCollapsed) return 'sel'
+    if (!Number.isFinite(at)) return 'bad_time'
+    if (at - lastScrollTime < SWIPE.recentScrollMs) return 'recent_scroll'
+    if (deps.getRouteRefusal) return deps.getRouteRefusal()
+    return deps.canSwipe?.() ? null : 'route'
   }
   const readScroll = () => {
     const vv = win.visualViewport, de = doc.documentElement, b = doc.body
     return [b?.scrollLeft ?? 0, b?.scrollTop ?? 0, de?.scrollLeft ?? 0, de?.scrollTop ?? 0, win.scrollX ?? 0, win.scrollY ?? 0, vv?.offsetLeft ?? 0, vv?.offsetTop ?? 0, vv?.scale ?? 1]
   }
-  const scrollMoved = (a: number[], b: number[]) => a.some((v, i) => Math.abs(v - b[i]) > (i === 8 ? 0.001 : 0.5))
-  const isEligibleTarget = (target: EventTarget | null): boolean => {
+  const snapDiff = (a: number[], b: number[]): 'snap_scale' | 'snap_pos' | null =>
+    Math.abs(a[8] - b[8]) > 0.001 ? 'snap_scale' : a.some((v, i) => i < 8 && Math.abs(v - b[i]) > 0.5) ? 'snap_pos' : null
+  const targetRefusal = (target: EventTarget | null): 'target_out' | 'target_ctrl' | 'target_hscroll' | null => {
     const root = deps.getContentRoot(), el = target instanceof Element ? target : (target as Node | null)?.parentElement ?? null
-    if (!root || !el || !el.isConnected || !root.contains(el) || el.closest(EXCLUDED_START_SELECTOR)) return false
+    if (!root || !el || !el.isConnected || !root.contains(el)) return 'target_out'
+    if (el.closest(EXCLUDED_START_SELECTOR)) return 'target_ctrl'
     for (let cur: Element | null = el; cur && cur !== doc.body && cur !== doc.documentElement; cur = cur.parentElement) {
       const ox = win.getComputedStyle(cur).overflowX
-      if (ox === 'scroll' || ((ox === 'auto' || ox === 'overlay') && cur.scrollWidth > cur.clientWidth + 1)) return false
+      if (ox === 'scroll' || ((ox === 'auto' || ox === 'overlay') && cur.scrollWidth > cur.clientWidth + 1)) return 'target_hscroll'
     }
-    return true
+    return null
   }
   const sample = (list?: TouchList | null): TouchSample[] => (list ? Array.from(list, t => ({ id: t.identifier, x: t.clientX, y: t.clientY })) : [])
-  const runTraverse = (direction: number, at = now()): boolean => {
-    if ((direction !== -1 && direction !== 1) || !envReady(at)) return false
+  const runTraverse = (direction: number, at = now(), token: string | null = null, fromPair = false): boolean => {
+    if (direction !== -1 && direction !== 1) return false
+    const envWhy = envRefusal(at)
+    if (envWhy) { if (fromPair && obs) safe(() => obs.onDispatch?.('disp', envWhy)); return false }
     const nav = (win as unknown as { navigation?: NavigationLike }).navigation
+    if (!nav || typeof nav.entries !== 'function' || typeof nav.traverseTo !== 'function') { if (fromPair && obs) safe(() => obs.onDispatch?.('disp', 'no_nav')); return false }
     const targetKey = pickAdjacentSwipeEntry(nav, direction, win.location.origin)
-    if (!targetKey || typeof nav?.traverseTo !== 'function') return false
+    if (!targetKey) { if (fromPair && obs) safe(() => obs.onDispatch?.('disp', 'no_neighbor')); return false }
     const id = (busyId = ++nextBusyId), release = () => { if (busyId === id) busyId = 0 }
     try {
       const res = nav.traverseTo(targetKey)
       const c = isPromiseLike(res?.committed) ? res.committed : null, f = isPromiseLike(res?.finished) ? res.finished : null
-      c?.then(undefined, release)
-      if (f) f.then(release, release)
-      else if (c) c.then(release, release)
-      else release()
+      let settle: ((r: SwipeReason) => void) | null = null, done = false
+      if (fromPair && obs) safe(() => { settle = obs.onTraverseIssued?.() ?? null })
+      const report = (r: SwipeReason) => { if (!done) { done = true; if (settle) safe(() => settle!(r)) } }
+      const onRej = () => { release(); report('trav_rej') }
+      const onFin = () => { release(); let same = false; if (settle && token !== null) safe(() => { same = deps.getEntryToken() === token }); report(same ? 'trav_same' : 'trav_fin') }
+      c?.then(undefined, onRej)
+      if (f) f.then(onFin, onRej)
+      else if (c) c.then(onFin, onRej)
+      else { release(); report('trav_unk') }
       return true
-    } catch { release(); return false }
+    } catch { release(); if (fromPair && obs) safe(() => obs.onDispatch?.('trav', 'trav_throw')); return false }
   }
   const onTouch = (type: 'touchstart' | 'touchmove' | 'touchend') => (e: Event) => {
     const te = e as TouchEvent
-    if (!te.isTrusted || (type === 'touchmove' && (state.phase === 'idle' || state.phase === 'rejected')) || (type === 'touchend' && state.phase === 'idle' && (te.touches?.length ?? 0) === 0)) return
-    const time = eventTime(te), touches = sample(te.touches), changed = type === 'touchmove' ? [] : sample(te.changedTouches)
-    let eligible = false
+    if (!te.isTrusted) return
+    if (type === 'touchmove' && (state.phase === 'idle' || state.phase === 'rejected')) { if (obs) safe(() => obs.onSkipMove?.(te)); return }
+    if (type === 'touchend' && state.phase === 'idle' && (te.touches?.length ?? 0) === 0) { if (obs) safe(() => obs.onIdleEnd?.()); return }
+    const prev = state, arr = obs ? now() : 0, time = eventTime(te), touches = sample(te.touches), changed = type === 'touchmove' ? [] : sample(te.changedTouches)
+    let eligWhy: SwipeReason | null = null, eligible = false
     if (type === 'touchstart' && touches.length === 2 && ((state.phase === 'idle' && changed.length === 2) || (state.phase === 'one' && changed.length === 1))) {
-      eligible = envReady(time) && isEligibleTarget(te.touches[0].target) && isEligibleTarget(te.touches[1].target)
+      eligWhy = envRefusal(time) ?? targetRefusal(te.touches[0].target) ?? targetRefusal(te.touches[1].target)
+      eligible = eligWhy === null
       if (eligible) { startToken = deps.getEntryToken(); startScroll = readScroll() }
     }
     const step = stepSwipeSequence(
@@ -224,27 +264,33 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
       type === 'touchstart' ? { type, time, touches, changed, eligible } : type === 'touchend' ? { type, time, touches, changed } : { type, time, touches },
     )
     state = step.state
+    const why = step.reason === 'ineligible' ? (eligWhy ?? 'route') : step.reason
+    if (obs) safe(() => obs.onTouch?.(type, te, prev, state, time, arr, touches, changed, why, step.action))
     if (step.action !== null) {
       const token = startToken, snap = startScroll
       dropStart()
-      if (token !== null && snap !== null && token === deps.getEntryToken() && !scrollMoved(snap, readScroll())) runTraverse(step.action, time)
+      const curSnap = token !== null && snap !== null && token === deps.getEntryToken() ? readScroll() : null
+      const sd = curSnap && snap ? snapDiff(snap, curSnap) : null
+      if (curSnap && !sd) runTraverse(step.action, time, token, true)
+      else if (obs) safe(() => obs.onDispatch?.('disp', sd ?? 'token'))
     } else if (state.phase !== 'tracking' && state.phase !== 'lifting') dropStart()
   }
-  const onScrollOrScale = (e: Event) => {
-    const t = eventTime(e)
+  const onScrollOrScale = (kind: 'scroll' | 'vp_scroll' | 'vp_resize') => (e: Event) => {
+    const t = eventTime(e), prev = state
     lastScrollTime = Number.isFinite(t) ? t : now()
     if (state.phase !== 'idle') { state = stepSwipeSequence(state, { type: 'scroll' }).state; dropStart() }
+    if (obs && prev.phase !== 'idle') safe(() => obs.onScroll?.(kind, prev))
   }
   const pc: AddEventListenerOptions = { capture: true, passive: true }, pa: AddEventListenerOptions = { passive: true }
   const binds: [EventTarget, string, EventListener, AddEventListenerOptions?][] = [
     [win, 'touchstart', onTouch('touchstart'), pc], [win, 'touchmove', onTouch('touchmove'), pc], [win, 'touchend', onTouch('touchend'), pc],
-    [win, 'touchcancel', e => { const te = e as TouchEvent; if (te.isTrusted) { state = stepSwipeSequence(state, { type: 'cancel', touches: sample(te.touches) }).state; dropStart() } }, pc],
-    [win, 'scroll', onScrollOrScale, pc], [win, 'popstate', clearAttempt, pc],
-    [win, 'compositionstart', () => { composing = true; clearAttempt() }, pc], [win, 'compositionend', () => { composing = false }, pc],
-    [win, 'blur', resetWindow], [win, 'pagehide', () => { busyId = 0; resetWindow() }],
-    [doc, 'visibilitychange', () => { if (doc.visibilityState !== 'visible') resetWindow() }],
+    [win, 'touchcancel', e => { const te = e as TouchEvent; if (te.isTrusted) { const prev = state; state = stepSwipeSequence(state, { type: 'cancel', touches: sample(te.touches) }).state; dropStart(); if (obs) safe(() => obs.onCancel?.(te, prev, state)) } }, pc],
+    [win, 'scroll', onScrollOrScale('scroll'), pc], [win, 'popstate', () => clearAttempt('reset_pop'), pc],
+    [win, 'compositionstart', () => { composing = true; clearAttempt('reset_comp') }, pc], [win, 'compositionend', () => { composing = false }, pc],
+    [win, 'blur', () => { composing = false; clearAttempt('reset_blur') }], [win, 'pagehide', () => { busyId = 0; closeAttempt('hide', 'reset_hide') }],
+    [doc, 'visibilitychange', () => { if (doc.visibilityState !== 'visible') closeAttempt('hide', 'reset_vis') }],
   ]
-  if (win.visualViewport) binds.push([win.visualViewport, 'scroll', onScrollOrScale, pa], [win.visualViewport, 'resize', onScrollOrScale, pa])
+  if (win.visualViewport) binds.push([win.visualViewport, 'scroll', onScrollOrScale('vp_scroll'), pa], [win.visualViewport, 'resize', onScrollOrScale('vp_resize'), pa])
   for (const [t, ev, fn, opt] of binds) t.addEventListener(ev, fn, opt)
-  return { traverse: (direction: number) => runTraverse(direction), destroy() { for (const [t, ev, fn, opt] of binds) t.removeEventListener(ev, fn, opt); busyId = 0; resetWindow() } }
+  return { traverse: (direction: number) => runTraverse(direction), destroy() { for (const [t, ev, fn, opt] of binds) t.removeEventListener(ev, fn, opt); busyId = 0; closeAttempt('end', 'reset_end') } }
 }
