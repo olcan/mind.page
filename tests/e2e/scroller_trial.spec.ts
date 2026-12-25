@@ -3365,7 +3365,6 @@ test('remembered Page flow: real taps with both options, reload, ?scroller=body 
     await openChooser()
     await expect(chooser.locator('[data-scroller-choice="reset"]')).toHaveCount(0)
     await expect(chooser).toContainText('here')
-    await expect(chooser).not.toContainText("A remembered Page start hasn't been confirmed yet.")
     await chooser.locator('[data-scroller-opt="hide-top-edge"]').check()
     await chooser.locator('[data-scroller-opt="hide-modal-backdrop"]').check()
     expect(
@@ -3381,75 +3380,69 @@ test('remembered Page flow: real taps with both options, reload, ?scroller=body 
     await nav()
     await expect.poll(() => facts(), { timeout: 10_000 }).toEqual(pageFacts(true, true))
 
-    // 2. Forced ?scroller=body keeps URL & pref untouched; clean / resumes Page
+    // 2. Forced ?scroller=body keeps URL & pref untouched and records exact veto diagnostic; clean / resumes Page
     await nav('/?scroller=body')
     expect(new URL(page.url()).search).toBe('?scroller=body')
     expect(await facts()).toEqual(bodyFacts({ v: 1, hideTopEdge: true, hideModalBackdrop: true, attempt: null }))
+    const vetoDiag = (await decryptedInstanceConsole(page, ADMIN_SECRET)).filter(l => l.text.startsWith('scroller body'))
+    expect(
+      vetoDiag.map(l => ({ level: l.level, item: l.item, text: l.text })),
+      '?scroller=body override records one fixed veto warning with null item in decrypted emulator instance',
+    ).toEqual([{ level: 'warn', item: null, text: 'scroller body veto' }])
+    expect(Object.keys(vetoDiag[0]).sort()).toEqual(['item', 'level', 'text', 'time'])
+    expect(typeof vetoDiag[0].time).toBe('number')
     await nav('/')
     await expect.poll(() => facts(), { timeout: 10_000 }).toEqual(pageFacts(true, true))
 
-    // 3. Interrupted start (_initialize_stall_ms) requires _init_time > 0 + pending + loader -> reopen gives Body
-    await page.evaluate(() => sessionStorage.setItem('e2e_stall_once', '1'))
+    // 3. Seed legacy unfinished record; stall A in Page; sibling B and reopen after interrupting A stay in Page with unchanged raw storage
+    const legacyRaw = JSON.stringify({ v: 1, hideTopEdge: true, hideModalBackdrop: true, attempt: 'legacy-att-1' })
+    await page.evaluate(([k, raw]) => {
+      localStorage.setItem(k, raw)
+      sessionStorage.setItem('e2e_stall_once', '1')
+    }, [SCROLLER_PREF_KEY, legacyRaw] as const)
     settling = true
     await page.reload({ waitUntil: 'domcontentloaded' })
     await expect
       .poll(
         () =>
-          page.evaluate(key => {
-            const p = JSON.parse(localStorage.getItem(key) ?? 'null')
-            return {
-              attr: document.documentElement.getAttribute('data-scroller'),
-              initStarted: window._init_time > 0,
-              pending: typeof p?.attempt === 'string' && p.attempt.length > 0,
-              loadingVisible: Boolean(document.querySelector('#sapper > .loading')?.classList.contains('visible')),
-            }
-          }, SCROLLER_PREF_KEY),
+          page.evaluate(key => ({
+            attr: document.documentElement.getAttribute('data-scroller'),
+            initStarted: window._init_time > 0,
+            raw: localStorage.getItem(key),
+            loadingVisible: Boolean(document.querySelector('#sapper > .loading')?.classList.contains('visible')),
+          }), SCROLLER_PREF_KEY),
         { timeout: 15_000 },
       )
-      .toEqual({ attr: 'page', initStarted: true, pending: true, loadingVisible: true })
-    // Second window in the same context starting while the first window's start is unfinished -> Body naming pending or changed
+      .toEqual({ attr: 'page', initStarted: true, raw: legacyRaw, loadingVisible: true })
     const sibling = await ctx.newPage()
     sibling.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
-    let siblingMode: { mode: string | undefined; isBody: boolean; attr: string | null }
-    let siblingDiag: DecryptedConsoleLine[]
     try {
       await sibling.goto('/')
       await waitForApp(sibling)
-      siblingMode = await sibling.evaluate(() => ({
-        mode: window._scroller_mode,
-        isBody: window._scroller?.() === document.body,
-        attr: document.documentElement.getAttribute('data-scroller'),
-      }))
-      siblingDiag = (await decryptedInstanceConsole(sibling, ADMIN_SECRET)).filter(l => l.text.startsWith('scroller body'))
+      expect(
+        await sibling.evaluate(key => ({
+          mode: window._scroller_mode,
+          isRoot: window._scroller?.() === document.scrollingElement,
+          scrollerAttr: document.documentElement.getAttribute('data-scroller'),
+          edgeAttr: document.documentElement.getAttribute('data-scroller-hide-edge'),
+          backdropAttr: document.documentElement.getAttribute('data-scroller-hide-backdrop'),
+          raw: localStorage.getItem(key),
+        }), SCROLLER_PREF_KEY),
+        'second window while first is stalled stays in Page with both switches and unchanged raw storage',
+      ).toEqual({ mode: 'page', isRoot: true, scrollerAttr: 'page', edgeAttr: '1', backdropAttr: '1', raw: legacyRaw })
+      expect(
+        await page.evaluate(() => Boolean(document.querySelector('#sapper > .loading')?.classList.contains('visible'))),
+        'first window still stalled while second finished',
+      ).toBe(true)
     } finally {
       await sibling.close()
     }
     await nav('/')
-    expect(await facts(), 'reopen after interrupted start runs in Body layout').toMatchObject(bodyFacts({ v: 1, hideTopEdge: true, hideModalBackdrop: true }))
-    expect(typeof (await facts()).pref?.attempt).toBe('string')
-    const pendingDiag = (await decryptedInstanceConsole(page, ADMIN_SECRET)).filter(l => l.text.startsWith('scroller body'))
-    expect(
-      pendingDiag.map(l => ({ level: l.level, item: l.item, text: l.text })),
-      'interrupted-start reopen records one fixed pending warning with null item in decrypted emulator instance',
-    ).toEqual([{ level: 'warn', item: null, text: 'scroller body pending' }])
-    expect(Object.keys(pendingDiag[0]).sort()).toEqual(['item', 'level', 'text', 'time'])
-    expect(typeof pendingDiag[0].time).toBe('number')
-    expect(siblingMode, 'second window during unfinished start runs in Body layout').toEqual({ mode: 'body', isBody: true, attr: null })
-    expect(siblingDiag.length, 'second window records one scroller diagnostic').toBe(1)
-    expect(['scroller body pending', 'scroller body changed']).toContain(siblingDiag[0].text)
-    expect([siblingDiag[0].level, siblingDiag[0].item]).toEqual(['warn', null])
+    expect(await facts(), 'reopen after interrupted legacy start stays in Page with both switches').toEqual(pageFacts(true, true, 'legacy-att-1'))
+    expect(await page.evaluate(k => localStorage.getItem(k), SCROLLER_PREF_KEY), 'reopen leaves legacy raw bytes untouched').toBe(legacyRaw)
 
     // 4. Chooser pre-fills switches; synthetic Reset refused; real Reset clears + clean reload stays Body and silent
     await openChooser()
-    await expect(
-      chooser.locator('p').filter({
-        hasText:
-          "A remembered Page start hasn't been confirmed yet. If new loads keep opening in Body, choose Remember Page again or Reset to Body.",
-      }),
-    ).toBeVisible()
-    if (process.env.SCROLLER_CHOOSER_SHOT) {
-      await page.screenshot({ path: process.env.SCROLLER_CHOOSER_SHOT })
-    }
     await expect(chooser.locator('[data-scroller-opt="hide-top-edge"]')).toBeChecked()
     await expect(chooser.locator('[data-scroller-opt="hide-modal-backdrop"]')).toBeChecked()
     expect(
@@ -3473,7 +3466,7 @@ test('remembered Page flow: real taps with both options, reload, ?scroller=body 
       'clean reload after Reset stays silent',
     ).toEqual([])
 
-    // 5. Stale item withholds ready -> reload gives Body -> stale-only direct Reset (keyboard isolation, synthetic refusal, cancel, trusted Enter)
+    // 5. Stale item alerts once in Page with unchanged preference; direct Reset works right there (keyboard isolation, synthetic refusal, cancel, trusted Enter)
     await openChooser()
     await chooser.locator('[data-scroller-opt="hide-top-edge"]').check()
     await chooser.locator('[data-scroller-choice="remember"]').click()
@@ -3481,17 +3474,18 @@ test('remembered Page flow: real taps with both options, reload, ?scroller=body 
     settling = false
     await waitReady()
     await expect.poll(() => facts(), { timeout: 10_000 }).toEqual(pageFacts(true, false))
+    const stalePrefRaw = await page.evaluate(k => localStorage.getItem(k), SCROLLER_PREF_KEY)
     await page.evaluate(() => void window._create('#todoer\n```js\nfunction old() { return document.body.scrollTop }\n```'))
     await waitAllSaved(page)
     await nav()
     await expect(modal.filter({ hasText: '#todoer' })).toBeVisible({ timeout: 10_000 })
-    await expect(modal).toContainText('reload for Body')
-    expect((await facts()).mode).toBe('page')
-    expect(typeof (await facts()).pref?.attempt).toBe('string')
+    await expect(modal).toContainText('Update them, or use /_scroller to reset to Body, then reload.')
+    await expect(modal).not.toContainText('kept pending')
+    await expect(modal).not.toContainText('reload for Body')
+    expect(await facts()).toEqual(pageFacts(true, false))
+    expect(await page.evaluate(k => localStorage.getItem(k), SCROLLER_PREF_KEY)).toBe(stalePrefRaw)
     await page.keyboard.press('Escape')
     await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
-    await nav()
-    expect((await facts()).mode).toBe('body')
     await waitReady()
 
     const initBeforeStaleReset = await page.evaluate(() => window._init_time)
@@ -3582,7 +3576,7 @@ test('remembered Page flow: real taps with both options, reload, ?scroller=body 
   }
 })
 
-test('startup safety: sign-out while chooser waits restarts anonymous in Body, cached publisher with real Alice auth restarts in Body, and failed ready write alerts visibly', async ({
+test('startup safety: sign-out while chooser waits restarts anonymous in Body, and cached publisher with real Alice auth restarts in Body', async ({
   browser,
   browserName,
 }) => {
@@ -3592,57 +3586,19 @@ test('startup safety: sign-out while chooser waits restarts anonymous in Body, c
   const pageErrors: string[] = []
   const isAbort = makeWebKitAbortFilter(browserName, () => settling)
   const ctx = await browser.newContext()
-  await ctx.addInitScript(() => {
-    try {
-      if (sessionStorage.getItem('e2e_fail_ready_once') !== '1') return
-      sessionStorage.removeItem('e2e_fail_ready_once')
-      const origSet = Storage.prototype.setItem
-      Storage.prototype.setItem = function (k: string, v: string) {
-        if (k === 'mindpage_scroller_v1' && v.includes('"attempt":null')) throw new Error('QuotaExceededError')
-        return origSet.call(this, k, v)
-      }
-    } catch {}
-  })
   const page = await ctx.newPage()
   page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
 
   try {
-    // 1. Failed ready write reports visibly and leaves pending -> next reload returns to Body
+    // 1. Sign out in second window while chooser waits -> null auth restarts in Body before anonymous notebook opens
     await prepareAdminPersonal(page, '/')
-    await expect.poll(() => page.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
-    await waitAllSaved(page)
-    settling = true
-    const chooser = await launchScroller(page)
-    await chooser.locator('[data-scroller-choice="remember"]').click()
-    await waitForApp(page)
-    settling = false
-    await expect.poll(() => page.evaluate(k => JSON.parse(localStorage.getItem(k) ?? 'null')?.attempt, SCROLLER_PREF_KEY)).toBeNull()
-
-    await page.evaluate(() => sessionStorage.setItem('e2e_fail_ready_once', '1'))
-    settling = true
-    await page.reload()
-    await waitForApp(page)
-    settling = false
-    const failModal = page.locator('.background.visible .modal').filter({ hasText: 'Could not finish saving Page mode here' })
-    await expect(failModal).toBeVisible({ timeout: 10_000 })
-    expect(typeof (await page.evaluate(k => JSON.parse(localStorage.getItem(k) ?? 'null')?.attempt, SCROLLER_PREF_KEY))).toBe('string')
-    await page.keyboard.press('Escape')
-    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
-    settling = true
-    await page.reload()
-    await waitForApp(page)
-    settling = false
-    expect(await page.evaluate(() => [window._scroller_mode, document.documentElement.getAttribute('data-scroller')])).toEqual(['body', null])
-
-    // 2. Sign out in second window while chooser waits -> null auth restarts in Body before anonymous notebook opens
-    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
     await expect.poll(() => page.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
     await waitAllSaved(page)
     const page2 = await ctx.newPage()
     await page2.goto('/')
     await waitForApp(page2)
     settling = true
-    await launchScroller(page)
+    const chooser = await launchScroller(page)
     await page2.evaluate(() => window._create('/_signout', { command: true }))
     await expect(page2.getByText('Stay Anonymous', { exact: true })).toBeVisible({ timeout: 30_000 })
     await expect.poll(() => page.evaluate(() => localStorage.getItem('mindpage_user'))).toBeNull()
@@ -3655,7 +3611,7 @@ test('startup safety: sign-out while chooser waits restarts anonymous in Body, c
       'anonymous notebook restarted in Body',
     ).toEqual({ mode: 'body', attr: null })
 
-    // 3. Cached publisher UID + real Alice auth -> cache corrected and restarted in Body before Alice's notebook opens
+    // 2. Cached publisher UID + real Alice auth -> cache corrected and restarted in Body before Alice's notebook opens
     const aliceCtx = await browser.newContext()
     const alicePage = await aliceCtx.newPage()
     alicePage.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
@@ -3667,10 +3623,14 @@ test('startup safety: sign-out while chooser waits restarts anonymous in Body, c
       }, secretFor(ALICE, 'alice-scroller-mismatch'))
       await signIn(alicePage, ALICE, '/')
       await waitForApp(alicePage)
-      await alicePage.evaluate(([pubUid, prefKey]) => {
+      const seededPrefRaw = JSON.stringify({ v: 1, hideTopEdge: false, hideModalBackdrop: false, attempt: null })
+      await alicePage.evaluate(([pubUid, prefKey, raw]) => {
         localStorage.setItem('mindpage_user', JSON.stringify({ uid: pubUid, email: 'owner@mind.page' }))
-        localStorage.setItem(prefKey, JSON.stringify({ v: 1, hideTopEdge: false, hideModalBackdrop: false, attempt: null }))
-      }, [PUBLISHER_UID, SCROLLER_PREF_KEY] as const)
+        localStorage.setItem(prefKey, raw)
+      }, [PUBLISHER_UID, SCROLLER_PREF_KEY, seededPrefRaw] as const)
+      const aliceConsole: string[] = []
+      const onAliceConsole = (msg: { text: () => string }) => void aliceConsole.push(msg.text())
+      alicePage.on('console', onAliceConsole)
       settling = true
       await alicePage.reload()
       const secretInput = alicePage.locator('.background.visible #modal-input')
@@ -3680,24 +3640,28 @@ test('startup safety: sign-out while chooser waits restarts anonymous in Body, c
       await alicePage.keyboard.press('Enter')
       await waitForApp(alicePage)
       settling = false
+      alicePage.off('console', onAliceConsole)
+      expect(
+        aliceConsole.some(l => l.includes('confirmed account is not the scroller owner: restarting in Body mode')),
+        'first load tried Page and logged the non-owner restart warning before final Body',
+      ).toBe(true)
       expect(
         await alicePage.evaluate(prefKey => {
-          const pref = JSON.parse(localStorage.getItem(prefKey) ?? 'null')
           const cached = JSON.parse(localStorage.getItem('mindpage_user') ?? 'null')
           return {
             mode: window._scroller_mode,
             attr: document.documentElement.getAttribute('data-scroller'),
             userUid: window._user?.uid ?? null,
             cachedUid: cached?.uid ?? null,
-            prefPending: typeof pref?.attempt === 'string' && pref.attempt.length > 0,
+            prefRaw: localStorage.getItem(prefKey),
           }
         }, SCROLLER_PREF_KEY),
-      ).toEqual({ mode: 'body', attr: null, userUid: ALICE.uid, cachedUid: ALICE.uid, prefPending: true })
+      ).toEqual({ mode: 'body', attr: null, userUid: ALICE.uid, cachedUid: ALICE.uid, prefRaw: seededPrefRaw })
       expect(
         (await decryptedInstanceConsole(alicePage, secretFor(ALICE, 'alice-scroller-mismatch'), 'alice-mismatch-silence')).filter(l =>
           l.text.startsWith('scroller body'),
         ),
-        'restarted Alice notebook stays silent despite pending pref',
+        'restarted Alice notebook stays silent despite saved pref',
       ).toEqual([])
     } finally {
       await aliceCtx.close()

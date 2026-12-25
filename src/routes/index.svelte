@@ -8,7 +8,7 @@
   // mounts on document.body
   const scrollerTrial = isClient ? getScrollerTrialState() : BODY_SCROLLER_STATE
   const pageScrollMode = isClient && scrollerTrial.mode === 'page'
-  let scrollerPendingRaw = isClient && pageScrollMode ? getScrollerPendingRaw() : null
+  let scrollerRemembered = isClient && pageScrollMode && isScrollerRemembered()
   let scrollerBodyReason = isClient && !pageScrollMode ? getScrollerBodyReason() : null
   let staleScrollerLabels: string[] | null = null
   const scroller: HTMLElement | null = isClient
@@ -2800,15 +2800,12 @@
   $: showSignInBar =
     showSignInWaitingBar ||
     (isClient && !loadingVisible && !!signInTrialLabel && !signedin && !fixed && !isSharedOrigin(location.hostname))
-  $: if (isClient && scrollerPendingRaw && !loadingVisible && modal && signedin && !anonymous && !admin && !fixed && user?.uid === PUBLISHER_UID && !clearingFirestoreCache && !firestore_shutdown_prompted) {
-    const pending = scrollerPendingRaw
-    scrollerPendingRaw = null
+  $: if (isClient && scrollerRemembered && !loadingVisible && modal && signedin && !anonymous && !admin && !fixed && user?.uid === PUBLISHER_UID && !clearingFirestoreCache && !firestore_shutdown_prompted) {
+    scrollerRemembered = false
     if (staleScrollerLabels) {
       const labels = staleScrollerLabels.join(', ')
       staleScrollerLabels = null
-      _modal_alert(literalText(`Remembered Page mode kept pending: outdated items (${labels}). Update them, or reload for Body.`))
-    } else if (markScrollerPrefReady(() => window.localStorage, pending) === 'failed') {
-      _modal_alert('Could not finish saving Page mode here. The next reload may return to Body.')
+      _modal_alert(literalText(`Remembered Page mode: outdated items (${labels}). Update them, or use /_scroller to reset to Body, then reload.`))
     }
   }
   let dotCount = 0
@@ -11926,8 +11923,8 @@
   } from '../page_lifecycle'
   import {
     BODY_SCROLLER_STATE, PUBLISHER_UID, SIGNIN_PENDING_KEY, clampTopBand, createBodyRestarter, getScrollerBodyReason,
-    getScrollerPendingRaw, getScrollerTrialState, hasScrollerBodyOverride, hasScrollerPref, hasScrollerUrlVeto,
-    markScrollerPrefReady, measureTopBandDiff, normalizeScopePath, removeScrollerInviteIfMatch, removeScrollerPref,
+    getScrollerTrialState, hasScrollerBodyOverride, hasScrollerPref, hasScrollerUrlVeto, isScrollerRemembered,
+    measureTopBandDiff, normalizeScopePath, removeScrollerInviteIfMatch, removeScrollerPref,
     scrollerBodyDiagnosticLine, shouldRestartBodyForConfirmedUser, staleScrollerItems, writeScrollerInvite,
   } from '../scroller_trial'
   import { insertZWSP, rawOffset, removeZWSP, zwspOffset } from '../zwsp'
@@ -13071,9 +13068,9 @@
     })
     })
 
-    if (scrollerPendingRaw) {
+    if (scrollerRemembered) {
       const stale = staleScrollerItems(items)
-      if (stale.length > 0) { staleScrollerLabels = stale; console.warn(`Remembered Page mode kept pending: outdated items (${stale.join(', ')}).`) }
+      if (stale.length > 0) { staleScrollerLabels = stale; console.warn(`Remembered Page mode: outdated items (${stale.join(', ')}). Update them, or use /_scroller to reset to Body, then reload.`) }
     }
     initItems() // invoke _init on items
 
@@ -13609,7 +13606,7 @@
             // first, asks for a relay clear only if the previous shared record disagreed with the
             // newly confirmed uid, and releases any cleanup guard before requesting navigation so
             // a canceled reload leaves later auth transitions active.
-            scrollerPendingRaw = null
+            scrollerRemembered = false
             console.warn('auth state modified, reloading ...')
             externalWorkAtRisk = externalWorkAtRisk || hasDepartureWork()
             void reloadAfterExternalAuth?.(authUser?.uid ?? null)
@@ -13686,7 +13683,7 @@
           }
 
           const restartInBody = () => {
-            scrollerPendingRaw = null
+            scrollerRemembered = false
             console.warn('confirmed account is not the scroller owner: restarting in Body mode')
             const run = createBodyRestarter(
               onFail => reloadPage(onFail, true),
