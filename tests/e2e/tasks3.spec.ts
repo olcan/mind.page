@@ -4170,11 +4170,6 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
   page.on('console', msg => void (msg.type() == 'error' && !/ERR_NAME_NOT_RESOLVED|#template\/example/.test(msg.text()) && errors.push(msg.text())))
   page.on('pageerror', err => void errors.push(`pageerror: ${err.message}`))
 
-  const loaded = async (p: Page) => {
-    await waitForApp(p)
-    await expect.poll(() => p.evaluate(() => !document.querySelector('.loading.visible')), { timeout: 30_000 }).toBe(true)
-  }
-
   let historyQueries = 0
   let gateHistory: Promise<void> | null = null
   let gateSavedId: string | null = null
@@ -4217,6 +4212,12 @@ test('last-change feedback part C: no +/- gutter, icon history button beside clo
     await saved()
     await page.reload()
     await loaded(page)
+    await expect
+      .poll(() => page.evaluate(() => !!window._server_confirmed && typeof (window as any)._snooze_group === 'function'), {
+        message: 'welcome pass settled before installing #pusher',
+        timeout: 30_000,
+      })
+      .toBe(true)
     expect(await install(page, 'pusher'), '/_install pusher').toBeNull()
     await saved()
     const pusherId = (await savedId(page, '#pusher'))!
