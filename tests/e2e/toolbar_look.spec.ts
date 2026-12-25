@@ -3581,6 +3581,20 @@ test('marked native shell matches real /t/ Home Screen icon geometry at 669x951 
           .toBeNull()
       }
 
+      // the sync sign makes the unmarked veil yield its paint while incoming updates are unconfirmed
+      // (a cached startup under load): the veil is measured on a confirmed, current page with no sign
+      await expect
+        .poll(
+          () =>
+            page.evaluate(() => [
+              window._server_confirmed === true,
+              window._server_current === true,
+              document.querySelectorAll('.sync-sign').length,
+            ]),
+          { message: `${tag}: server-confirmed and current with no sync sign before the veil is measured`, timeout: 30_000 },
+        )
+        .toEqual([true, true, 0])
+
       const meta = await page.evaluate(() => {
         const veil = document.querySelector<HTMLElement>('.top-veil')
         const cs = veil ? getComputedStyle(veil) : null

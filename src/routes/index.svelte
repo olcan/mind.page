@@ -5755,6 +5755,8 @@
         recoveryPrompt = { stamp, message, note }
         recoveryPromptDeferred = true
       }
+      syncSign.onRecovery()
+      updateSyncSign()
       return
     }
     if (recoveryPrompt) return
@@ -5762,10 +5764,14 @@
       if (nativeSignIn?.phase === 'waiting') cancelWaitingNativeSignIn()
       try { stamp() } catch {}
       reloading_after_restore = true // the reload's beforeunload must not prompt again (see onBeforeUnload)
+      syncSign.onRecovery()
+      updateSyncSign()
       return reloadPage(undefined, true)
     }
     pageReturn.markWarned()
     recoveryPrompt = { stamp, message, note }
+    syncSign.onRecovery()
+    updateSyncSign()
     openRecoveryPrompt()
   }
   let queueFailureSeen = false
@@ -5821,6 +5827,8 @@
         stamp: () => {}, log: true,
         message: 'The browser put this window away and brought it back. Its local data store may have shut down, so changes may no longer arrive and edits may no longer be saved. Copy any unsaved edits, then reload.',
       }
+      syncSign.onRecovery()
+      updateSyncSign()
       if (action == 'warn') openRecoveryPrompt()
     },
   })
@@ -5844,6 +5852,26 @@
   let wakeHideUnsent: WakeUnsent | undefined, wakeAttemptUnsent: { hide?: WakeUnsent; woke: WakeUnsent } | undefined
   const ownWrites = createOwnWriteTracker()
   const pageRecovering = () => pageReturn.hasPendingHide() || !!recoveryPrompt || reloading || reloading_after_restore
+  let syncSignState: SyncSignState | null = null
+  let syncInSyncUnsub: (() => void) | null = null
+  const syncSignContext = () => ({
+    eligible: signedin && !anonymous && !admin && !fixed,
+    visible: !isClient || document.visibilityState == 'visible',
+    suppressed: loadingVisible || signingIn || signingOut || signedOut || isNativeGuarded() || nativeNeedsReload || pageRecovering() || clearingFirestoreCache || firestore_shutdown_prompted || activationPromptActive || encryptionErrorActive,
+  })
+  const syncSign = createSyncSign({
+    now: Date.now,
+    setTimer: (fn, ms) => setTimeout(fn, ms),
+    clearTimer: id => clearTimeout(id),
+    online: isClient ? navigator.onLine : true,
+    context: { eligible: false, visible: !isClient || document.visibilityState == 'visible', suppressed: true },
+    onChange: next => { syncSignState = next },
+  })
+  const updateSyncSign = () => syncSign.setContext(syncSignContext())
+  $: {
+    void [signedin, anonymous, admin, fixed, loadingVisible, signingIn, signingOut, signedOut, reloading, reloading_after_restore, recoveryPrompt, clearingFirestoreCache, firestore_shutdown_prompted, activationPromptActive, encryptionErrorActive, nativeGuardActive, nativeNeedsReload, nativeSignInPhase, nativeAttemptStarted]
+    updateSyncSign()
+  }
   const wakeNudge = createWakeNudgeRunner({
     now: Date.now,
     setTimer: (fn, ms) => setTimeout(fn, ms),
@@ -5907,19 +5935,25 @@
     }
     lastChangeController.onVisibilityChange()
     if (document.visibilityState == 'visible') pushController.onVisibleReturn()
-    if (!instance) return
+    if (!instance) {
+      if (document.visibilityState == 'visible') syncSign.setOnline(navigator.onLine)
+      updateSyncSign()
+      return
+    }
     if (document.visibilityState == 'hidden') {
       instance.hidden_time = Date.now()
       wakeHideUnsent = { ops: serverOpsInFlight, owes: hiddenPersistence.owesAny() }
       wakeAttemptUnsent = undefined
       resumeSchedule.invalidate() // a pending attempt's result is stale now; the check stays
       wakeNudge.cancel()
+      updateSyncSign()
       return
     }
     instance.visible_time = Date.now()
     const hide = wakeHideUnsent
     wakeHideUnsent = undefined
     const hiddenMs = instance.hidden_time ? instance.visible_time - instance.hidden_time : 0
+    syncSign.setOnline(navigator.onLine)
     const due = resumeSchedule.shown({ hiddenMs, online: navigator.onLine, anonymous })
     const nudge = window['_wake_nudge_off'] || !instanceId || pageRecovering()
       ? 'none'
@@ -5928,14 +5962,17 @@
     // under items per call (like serverCheck.ask) because repeating one document reuses a cached
     // target record with an old sequence number, which GC can evict before primary takes it up
     const read = nudge != 'none' ? rawGetDocFromServer(doc(collection(getFirestore(firebase), 'items'))) : undefined
+    if (read) syncSign.onWakeStart(read)
     if (due) void probeLiveness(due, read)
     if (read) {
       wakeAttemptUnsent = { ...(hide ? { hide } : {}), woke: { ops: serverOpsInFlight, owes: hiddenPersistence.owesAny() } }
       wakeNudge.start(hiddenMs, read, nudge == 'nudge')
     }
+    updateSyncSign()
   }
   function onOnline() {
     if (nudgingOnline) return
+    syncSign.setOnline(true)
     lastWakeRestartAt = Date.now() // real `online` restarts Firestore streams too: counts toward cooldown
     // after the grace the SDK needs to restart its streams (a read issued at once fails fast);
     // the check runs only while the page is still visible and online then
@@ -5948,6 +5985,7 @@
   function onOffline() {
     resumeSchedule.invalidate() // a pending attempt's read can only fail or time out now; the check stays
     wakeNudge.cancel()
+    syncSign.setOnline(false)
   }
   // exposed for a tethered console: the probe for a hide of the given length, whatever the
   // visibility events said; window._probe_timeout_ms shortens the deadline (the lifecycle rows)
@@ -5966,6 +6004,7 @@
     // unwrapped: the probe's own read (shared with the wake nudge when both run); fresh random id
     // under items per call so repeated probes do not reuse a cached target with an old sequence number
     const read = sharedRead ?? rawGetDocFromServer(doc(collection(getFirestore(firebase), 'items')))
+    if (!sharedRead) syncSign.onWakeStart(read)
     const outcome: ProbeOutcome = await Promise.race([
       read.then(
         () => 'ok' as const,
@@ -6655,6 +6694,9 @@
   onDestroy(() => {
     if (isClient) window.removeEventListener(NATIVE_PUSH_EVENT, onNativePushChange)
     pushController.onPageDeparture()
+    syncSign.destroy()
+    syncInSyncUnsub?.()
+    syncInSyncUnsub = null
     if (expansionRerankTimer != null) {
       clearTimeout(expansionRerankTimer)
       expansionRerankTimer = null
@@ -11984,6 +12026,7 @@
   import { pushableAfterRemoteModify, serverConfirmed, snapshotDecision } from '../snapshot'
   import { attrSaveStep, settleCorpus, WELCOME_CONFIRMATION_TIMEOUT_MS } from '../welcome'
   import { raisesLiveSignal, receiveSnapshot, type Receipt } from '../live_signal'
+  import { createSyncSign, type SyncSignState } from '../sync_sign'
   import {
     createPageReturn,
     RESTORED_RELOAD_KEY,
@@ -12333,6 +12376,7 @@
     if (ingressStopped) return // first false-to-true transition only
     ingressStopped = true
     window['_server_current'] = false // no further application will land (see src/live_signal.ts)
+    syncSign.onStop()
     serverCheck?.stop()
     console.warn(`hidden ingress STOPPED for this page: ${reason} (reload to recover)`)
     ingressStopWaiters.stop(new Error(`hidden ingress stopped: ${reason}`)) // releases held delivery waiters
@@ -12408,6 +12452,7 @@
   function markServerConfirmed() {
     if (ingressStopped || window['_server_confirmed']) return
     window['_server_confirmed'] = true
+    syncSign.onConfirmed()
     init_log('server-confirmed corpus')
     resolveServerConfirmed()
     pushController.onPageReady()
@@ -12501,6 +12546,7 @@
         void lease.done.then(() => {
           if (!raisesLiveSignal({ applied: receipt, latest: latestReceipt, stopped: ingressStopped })) return
           window['_server_current'] = true
+          syncSign.onApplied(receipt)
           if (confirmsServer) hiddenPersistence.retryUnavailable()
         })
     }
@@ -13739,6 +13785,7 @@
               setOwnCaret('off')
               if (leavePublisher) removeOwnCaret()
               lastChangeController.leaveAccount()
+              syncSign.onAccountChange()
               if (confirmedUid) stopIngress('account left')
             },
             clearRelay,
@@ -14097,7 +14144,7 @@
               // unwrapped: a server check must not inflate serverOpsInFlight or hold wakeNudge restarts;
               // doc(collection(db, 'items')) allocates a fresh random id per call without writing
               ask: () => rawGetDocFromServer(doc(collection(db, 'items'))),
-              onSnapshotsInSync: cb => onSnapshotsInSync(db, cb),
+              onSnapshotsInSync: cb => (syncInSyncUnsub = onSnapshotsInSync(db, () => { try { cb() } finally { syncSign.onSnapshotsInSync() } })),
             })
           }
           onSnapshot(
@@ -14493,6 +14540,7 @@
             // the receipt this lease will report its application for is captured below
             latestReceipt = receiveSnapshot(latestReceipt, facts.fromCache)
             window['_server_current'] = false
+            syncSign.onReceipt(latestReceipt)
             // the sync facts (see onVisibilityChange): the time of the last snapshot that satisfied
             // the app's current-view predicate (`serverConfirmed`: not from the cache, no pending
             // write overlaid; review 0 R3: a local add's or edit's overlay arrives with fromCache
@@ -16855,6 +16903,10 @@
 
 <!-- the note of a stop (noteStop) -->
 <div class="stop-note" class:visible={!!stopNote} role="status">{stopNote}</div>
+{#if syncSignState}
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <div class="sync-sign" class:checking={syncSignState.kind === 'checking'} class:warn={syncSignState.kind === 'offline' || syncSignState.kind === 'unconfirmed'} class:stopped={syncSignState.kind === 'stopped'} role="status" aria-live="polite" on:mousedown|preventDefault><span>{syncSignState.text}</span></div>
+{/if}
 {#if showSignInBar}
   <div class="signin-bar" role="status">
     {#if useNativeShellUi}
@@ -16882,7 +16934,7 @@
   on:keydown|capture={endStopNote}
   on:keydown|capture={onKeyDownCapture}
   on:pointerdown|capture={endStopNote}
-  on:pointerdown|capture={e => pageReturn.hasPendingHide() && e.isTrusted && pageReturn.onReturn('press')}
+  on:pointerdown|capture={e => { if (pageReturn.hasPendingHide() && e.isTrusted) { pageReturn.onReturn('press'); updateSyncSign() } }}
   on:click|capture={onTopStripClick}
   on:keyup|capture={onKeyUpCapture}
   on:keydown={onKeyDown}
@@ -16907,10 +16959,11 @@
       return
     }
     pageReturn.onReturn('pageshow', e.persisted)
+    updateSyncSign()
   }}
   on:pagehide={onNativeSignInPageHide}
   on:pagehide={() => pushController.onPageDeparture()}
-  on:pagehide={e => pageReturn.onPageHide(e.persisted)}
+  on:pagehide={e => { pageReturn.onPageHide(e.persisted); if (pageReturn.hasPendingHide()) syncSign.onRecovery(); updateSyncSign() }}
   on:pagehide={dropUnsavedNotice}
   on:pagehide={retireReturn}
   on:pagehide={endStopNote}
@@ -17317,6 +17370,11 @@
   .pagehide-note button { pointer-events: auto; flex-shrink: 0; min-height: 36px; min-width: 44px; padding: 6px 12px; border-radius: 4px; border: 1px solid #d88; background: #fff; color: #222; font-size: 13px; font-weight: 600; cursor: pointer; }
   .signin-bar { position: fixed; z-index: 95; bottom: 24px; left: 50%; transform: translateX(-50%); width: max-content; box-sizing: border-box; display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px); padding: 6px 10px; border-radius: 6px; background: #1e2a3a; color: #dce8ff; border: 1px solid #48f; font-size: 13px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5); }
   .signin-bar button { flex-shrink: 0; min-height: 36px; min-width: 44px; padding: 6px 12px; border-radius: 4px; border: 1px solid #68a; background: #263448; color: #eef; font-size: 13px; font-weight: 600; cursor: pointer; }
+  .sync-sign { position: fixed; z-index: 25; top: 0; left: 0; width: 100%; height: calc(env(safe-area-inset-top, 0px) + 28px); box-sizing: border-box; padding: env(safe-area-inset-top, 0px) calc(12px + env(safe-area-inset-right, 0px)) 0 calc(12px + env(safe-area-inset-left, 0px)); display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 500; line-height: 16px; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85), 0 0 4px rgba(0, 0, 0, 0.55); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); pointer-events: auto; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  .sync-sign > span { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sync-sign.checking { background: rgba(255, 255, 255, 0.08); box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.14); color: #f2f4f8; }
+  .sync-sign.warn { background: rgba(240, 165, 45, 0.24); box-shadow: inset 0 -1px 0 rgba(240, 165, 45, 0.38); color: #fff0cc; }
+  .sync-sign.stopped { background: rgba(230, 70, 70, 0.28); box-shadow: inset 0 -1px 0 rgba(230, 70, 70, 0.42); color: #ffe2e2; }
   :global(html[data-mindpage-edges][data-translucent='active']) :is(.stop-note, .pagehide-note, .signin-bar) { left: calc(50% + (env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) / 2); }
   :global(html[data-mindpage-edges][data-translucent='active']) .stop-note { max-width: calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 40px); }
   :global(html[data-mindpage-edges][data-translucent='active']) .pagehide-note { bottom: max(calc(96px + env(safe-area-inset-bottom, 0px)), var(--keyboard-clearance, 0px)); max-width: calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 24px); }
@@ -17380,6 +17438,11 @@
     background: rgba(255, 255, 255, 0.08);
     -webkit-backdrop-filter: blur(3px);
     backdrop-filter: blur(3px);
+  }
+  :global(html[data-translucent='active']:not([data-mindpage-edges])) .top-veil:has(~ .sync-sign) {
+    background: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
   .header {
     max-width: 100%;

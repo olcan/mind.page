@@ -188,6 +188,7 @@ test('primary queue failure at phone width: warns once with visible sign, Later 
     const signText = page1.locator('.pagehide-note span')
     await expect(signText, 'queue-failure sign text is visible at phone width').toBeVisible({ timeout: 15_000 })
     await expect(signText).toHaveText('Saving has stopped. Copy edits.')
+    await expect(page1.locator('.sync-sign'), 'queue-failure recovery suppresses passive sync sign').toHaveCount(0)
     const signBox = (await page1.locator('.pagehide-note').boundingBox())!
     expect(signBox.x, 'sign fits left edge at 469 px width').toBeGreaterThanOrEqual(0)
     expect(signBox.x + signBox.width, 'sign fits right edge at 469 px width').toBeLessThanOrEqual(PHONE_VIEWPORT.width + 0.5)
@@ -227,6 +228,7 @@ test('primary queue failure at phone width: warns once with visible sign, Later 
     await expect(page1.locator('.background.visible'), 'question shown once (no second modal queued after b815s)').toBeHidden()
     await expect(signText, 'Later keeps the red sign visible').toBeVisible()
     await expect(page1.locator('.pagehide-note button', { hasText: /^Review & reload$/ })).toBeVisible()
+    await expect(page1.locator('.sync-sign'), 'passive sync sign stays suppressed after Later on queue failure').toHaveCount(0)
     expect(await page1.evaluate(() => window._init_time), 'no reload after Later').toBe(before)
 
     // 3. Edit an item AFTER the failure; reopening via the sign lists the edit as unsaved

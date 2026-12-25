@@ -1915,6 +1915,9 @@ test('offline reload while the stack is unreachable still restores kdf keys and 
       .poll(() => page.evaluate(() => window._item('#e2e_offline_v1', true)?.text ?? null), { timeout: 30_000 })
       .toContain('offline v1 fixture 88888')
     expect(await page.locator('#modal-input').count(), 'no prompt on offline restore').toBe(0)
+    await expect(page.locator('.sync-sign'), 'cached startup marks usable notebook after loader leaves').toBeVisible({ timeout: 5_000 })
+    await expect(page.locator('.sync-sign')).toHaveText(/^(Checking for updates…|Updates unconfirmed)$/)
+    await expect(page.locator('.sync-sign'), 'cached startup escalates to Updates unconfirmed while unreachable').toHaveText('Updates unconfirmed', { timeout: 6_000 })
 
     let queuedLastUpdateAt = 0
     await expect
@@ -1989,6 +1992,8 @@ test('offline reload while the stack is unreachable still restores kdf keys and 
       v: 1,
       salt: SALT,
     })
+    await expect.poll(() => page.evaluate(() => window._server_confirmed && window._server_current), { timeout: 15_000 }).toBe(true)
+    await expect(page.locator('.sync-sign'), 'cached startup sign clears after server confirmation').toHaveCount(0, { timeout: 10_000 })
   } finally {
     await page.unroute('http://127.0.0.1:8080/**', blockStack).catch(() => {})
     await page.unroute('http://127.0.0.1:9099/**', blockStack).catch(() => {})
@@ -6108,6 +6113,8 @@ test('first hidden store save rejected as unavailable retries automatically on r
       clearTimeout(offlineTimer)
     }
     await expect.poll(() => page.evaluate(() => window._server_current), { timeout: 5_000 }).toBe(false)
+    await expect(page.locator('.sync-sign'), 'sign warns when Listen drops without browser offline event').toBeVisible({ timeout: 5_000 })
+    await expect(page.locator('.sync-sign')).toHaveText(/^(Checking for updates…|Updates unconfirmed)$/)
 
     // First save of the hidden store while confirmation cannot reach the server.
     await page.evaluate(l => void (window._item(l)!.global_store.v = 42), label)
@@ -6125,6 +6132,7 @@ test('first hidden store save rejected as unavailable retries automatically on r
     released = true
 
     await expect.poll(() => page.evaluate(() => window._server_current), { timeout: 8_000 }).toBe(true)
+    await expect(page.locator('.sync-sign'), 'sign clears after Listen reconnects without browser online event').toHaveCount(0, { timeout: 5_000 })
     await expect
       .poll(
         async () => {

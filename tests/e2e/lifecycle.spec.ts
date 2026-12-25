@@ -1,7 +1,10 @@
+import { mkdirSync } from 'fs'
 import http from 'http'
+import { resolve } from 'path'
 import { expect, test, type Page, type Route } from '@playwright/test'
+import { SCROLLER_PREF_KEY } from '../../src/scroller_trial.js'
 import { focusMindbox, mindbox } from './editor_helpers.js'
-import { ALICE, FAKE_GITHUB_TOKEN, adminAuth, customToken, firestore, install, interceptMindItems, laneProjectId, loadAdmin, loadAnonymous, loadUser, secretFor, waitForApp, waitWritesSettled, type TestUser } from './helpers.js'
+import { ADMIN, ALICE, FAKE_GITHUB_TOKEN, adminAuth, customToken, firestore, install, interceptMindItems, laneProjectId, loadAdmin, loadAnonymous, loadUser, secretFor, waitForApp, waitWritesSettled, type TestUser } from './helpers.js'
 import { savedId } from './editor_helpers.js'
 import { isEmulatorChannel400, timeoutWithWait } from './lifecycle_helpers.js'
 
@@ -398,10 +401,12 @@ test('post-pagehide non-persisted return warns over a MindBox draft, ignores Ent
   const sign = page.locator('.pagehide-note')
   await expect(sign, 'persistent sign shown after Later').toBeVisible()
   await expect(sign).toContainText('Saving may have stopped. Copy edits.')
+  await expect(page.locator('.sync-sign'), 'recovery notice suppresses passive sync sign after Later').toHaveCount(0)
 
   // Wait out the hanging resume probe timeout AND dispatch a late persisted pageshow:
   // probe records 'timeout', but ONE question total and NO reload (even on Enter)
   await expect.poll(() => page.evaluate(() => (window._instance.probe as any)?.outcome), { timeout: 6_000 }).toBe('timeout')
+  await expect(page.locator('.sync-sign'), 'passive sync sign stays suppressed after probe timeout under recovery').toHaveCount(0)
   await restore(page)
   await page.waitForTimeout(250)
   await expect(page.locator('.background.visible'), 'no second prompt after probe timeout or late restore').toBeHidden()
@@ -684,10 +689,12 @@ test('the live server signal drops while offline and rises with the reconnect; t
   try {
     await expect.poll(() => page.evaluate(() => window._server_current), { timeout: 30_000 }).toBe(false)
     expect(await page.evaluate(() => window._server_confirmed), 'the confirmation is sticky').toBe(true)
+    await expect(page.locator('.sync-sign'), 'anonymous notebook never shows passive sync sign offline').toHaveCount(0)
   } finally {
     await page.context().setOffline(false)
   }
   await expect.poll(() => page.evaluate(() => window._server_current), { timeout: 60_000 }).toBe(true)
+  await expect(page.locator('.sync-sign'), 'anonymous notebook stays silent after reconnect').toHaveCount(0)
 })
 
 // a child created by Ctrl+Enter on a unique label (`<label>/0`, editing and focused) and deleted at
@@ -1908,7 +1915,45 @@ test('wake nudge: a healthy channel after a 3-minute hide settles ok with no str
   })
   await loadReturning(page)
   const instanceId = await instanceRecorded(page)
+  await expect.poll(() => page.evaluate(() => window._server_confirmed && window._server_current), { timeout: 15_000 }).toBe(true)
+  await expect(page.locator('.sync-sign'), 'quiet healthy notebook starts silent').toHaveCount(0)
   const before = await page.evaluate(() => window._init_time)
+
+  // Observe the DOM through a normal save (create + edit) to catch any sync-sign flash
+  const saveLabel = `#e2e_sync_save_${Date.now()}`
+  let savedDocId: string | null = null
+  let refusedDeletes = 0
+  try {
+    await page.evaluate(() => {
+      ;(window as any).__e2e_sync_sign_flashes = []
+      const obs = new MutationObserver(() => {
+        const el = document.querySelector('.sync-sign')
+        if (el) (window as any).__e2e_sync_sign_flashes.push(el.textContent ?? '')
+      })
+      obs.observe(document.body, { childList: true, subtree: true, characterData: true })
+      ;(window as any).__e2e_sync_sign_obs = obs
+    })
+    await page.evaluate(l => void window._create(`${l}\nfirst save`), saveLabel)
+    await expect.poll(async () => (savedDocId = await savedId(page, saveLabel)), { timeout: 15_000 }).toBeTruthy()
+    await waitWritesSettled(page, saveLabel)
+    await page.evaluate(l => window._item(l, true)?.write(`${l}\nsecond save`, ''), saveLabel)
+    await waitWritesSettled(page, saveLabel)
+    await page.waitForTimeout(150)
+    expect(
+      await page.evaluate(() => (window as any).__e2e_sync_sign_flashes as string[]),
+      'normal saves never flash .sync-sign'
+    ).toEqual([])
+    await deleteSettled(page, saveLabel)
+    savedDocId = null
+    await expect.poll(() => page.evaluate(() => window._server_current), { timeout: 10_000 }).toBe(true)
+  } finally {
+    await page.evaluate(() => (window as any).__e2e_sync_sign_obs?.disconnect?.()).catch(() => {})
+    if (savedDocId) {
+      await firestore().collection('items').doc(savedDocId).delete().catch(() => { refusedDeletes++ })
+    }
+  }
+  expect(refusedDeletes, 'cleanup delete accepted').toBe(0)
+
   const handshakesBefore = handshakes
   await page.evaluate(() => {
     ;(window as any).__e2e_server_reads = []
@@ -1916,6 +1961,7 @@ test('wake nudge: a healthy channel after a 3-minute hide settles ok with no str
   await setVisibility(page, 'hidden')
   await setVisibility(page, 'visible', 180_000)
   await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 5_000 }).toBe('ok')
+  await expect(page.locator('.sync-sign'), 'healthy wake stays silent').toHaveCount(0)
   const nudge = await page.evaluate(() => window._wake_nudge!)
   expect(nudge.hidden_ms).toBeGreaterThanOrEqual(180_000)
   expect(nudge.ms).toBeLessThan(3_000)
@@ -1988,10 +2034,13 @@ test('wake nudge: a 31-minute hide on a silent cut restarts with the switch on, 
 
     await setVisibility(page, 'hidden')
     await setVisibility(page, 'visible', 1_860_000)
+    await expect(page.locator('.sync-sign'), 'sign warns during 31m silent cut before restart').toBeVisible({ timeout: 3_000 })
+    await expect(page.locator('.sync-sign')).toHaveText('Checking for updates…')
 
     // Restart runs at 3 s while the 30-min probe waits on the shared read -> replacement stream
     // resolves the shared read, settles probe ok, delivers the live edit, and completes follow-up
     await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', label), { timeout: 10_000 }).toBe(updated)
+    await expect(page.locator('.sync-sign'), 'sign clears after replacement stream delivers update').toHaveCount(0, { timeout: 10_000 })
     await expect.poll(() => page.evaluate(() => (window._instance.probe as any)?.outcome ?? null), { timeout: 10_000 }).toBe('ok')
     const nudge = await page.evaluate(() => window._wake_nudge)
     expect(nudge?.outcome, 'restart ran while probe was pending').toBe('restart')
@@ -3247,6 +3296,14 @@ test('wake measure: with the switch off on the phone app, a silent cut logs held
   page,
 }) => {
   await asPhoneApp(page)
+  const sentinelId = `e2e_sync_cut_${Date.now()}`
+  const sentinelLabel = `#${sentinelId}`
+  const sentinelInitial = `${sentinelLabel}\nbefore cut`
+  const sentinelUpdated = `${sentinelLabel}\nremote behind cut`
+  const localLabel = `#e2e_sync_local_${Date.now()}`
+  let localSavedId: string | null = null
+  let refusedDeletes = 0
+  await writeAliceItem(sentinelId, sentinelInitial)
   const cut = await installSilentCut(page)
   const pageErrors: string[] = []
   const debugLogs: string[] = []
@@ -3257,9 +3314,11 @@ test('wake measure: with the switch off on the phone app, a silent cut logs held
   try {
     await loadReturning(page)
     const instanceId = await instanceRecorded(page)
+    await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', sentinelLabel), { timeout: 15_000 }).toBe(sentinelInitial)
     await waitForStartupSettled(page)
     const before = await page.evaluate(() => window._init_time)
     await cut.arm()
+    await writeAliceItem(sentinelId, sentinelUpdated)
     cut.release()
     const handshakesAtCut = cut.stats().handshakes
     await page.evaluate(() => {
@@ -3269,6 +3328,9 @@ test('wake measure: with the switch off on the phone app, a silent cut logs held
     // Switch intentionally OFF (released default)
     await setVisibility(page, 'hidden')
     await setVisibility(page, 'visible', 180_000)
+    await expect(page.locator('.sync-sign'), 'sign shows Checking while silent cut holds wake read').toHaveText('Checking for updates…', { timeout: 2_500 })
+    expect(await page.evaluate(() => window._server_current), '_server_current stays true during silent cut (pins shortcut 1)').toBe(true)
+    await expect(page.locator('.sync-sign'), 'sign escalates to Updates unconfirmed after 3 s').toHaveText('Updates unconfirmed', { timeout: 5_000 })
     await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 8_000 }).toBe('held')
     await expect.poll(() => page.evaluate(() => window._wake_nudge_measure?.dry?.outcome ?? null), { timeout: 5_000 }).toBe('restart')
 
@@ -3302,9 +3364,39 @@ test('wake measure: with the switch off on the phone app, a silent cut logs held
     expect(entry1.dry?.outcome, 'dry outcome').toBe('restart')
     expect(entry1.late, 'late not settled yet while cut').toBeUndefined()
 
-    // End the silent cut so the original wake read settles on its own
+    // A successful local write while Listen is still cut must NOT clear the warning
+    await page.evaluate(l => void window._create(`${l}\nlocal write while cut`), localLabel)
+    await expect.poll(async () => (localSavedId = await savedId(page, localLabel)), { timeout: 15_000 }).toBeTruthy()
+    await expect.poll(async () => (await firestore().doc(`items/${localSavedId}`).get()).exists, { timeout: 15_000 }).toBe(true)
+    await waitWritesSettled(page, localLabel)
+    await expect(page.locator('.sync-sign'), 'warning survives successful local writes during cut').toHaveText('Updates unconfirmed')
+    expect(await page.evaluate(l => window._item(l, true)?.text ?? '', sentinelLabel), 'remote edit still missing behind cut').toBe(sentinelInitial)
+
+    // Watch DOM so any disappearance of .sync-sign before the remote edit lands is caught
+    await page.evaluate(l => {
+      ;(window as any).__e2e_cleared_before_catchup = false
+      const obs = new MutationObserver(() => {
+        if (!document.querySelector('.sync-sign') && window._item(l, true)?.text !== (window as any).__e2e_expected_updated) {
+          ;(window as any).__e2e_cleared_before_catchup = true
+        }
+      })
+      obs.observe(document.body, { childList: true, subtree: true })
+      ;(window as any).__e2e_catchup_obs = obs
+    }, sentinelLabel)
+    await page.evaluate(u => { ;(window as any).__e2e_expected_updated = u }, sentinelUpdated)
+
+    // End the silent cut so the original wake read settles on its own and remote edit arrives
     cut.restore()
+    await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', sentinelLabel), { timeout: 15_000 }).toBe(sentinelUpdated)
     await expect.poll(() => page.evaluate(() => window._wake_nudge_measure?.late?.outcome ?? null), { timeout: 15_000 }).toBe('ok')
+    await expect(page.locator('.sync-sign'), 'warning clears after late catch-up').toHaveCount(0, { timeout: 10_000 })
+    expect(
+      await page.evaluate(() => {
+        ;(window as any).__e2e_catchup_obs?.disconnect?.()
+        return (window as any).__e2e_cleared_before_catchup
+      }),
+      'sign never disappeared before remote edit landed'
+    ).toBe(false)
     await expect.poll(() => wakeLines().length, { timeout: 5_000 }).toBe(3)
     expect(wakeLines()[2], 'late answer line after cut ends').toMatch(/^wake: the server answered \d+\.\d s after the wake$/)
 
@@ -3333,7 +3425,11 @@ test('wake measure: with the switch off on the phone app, a silent cut logs held
     expect(pageErrors, 'no pageerror').toEqual([])
   } finally {
     await cut.stop()
+    await page.evaluate(() => (window as any).__e2e_catchup_obs?.disconnect?.()).catch(() => {})
+    await firestore().collection('items').doc(sentinelId).delete().catch(() => { refusedDeletes++ })
+    if (localSavedId) await firestore().collection('items').doc(localSavedId).delete().catch(() => { refusedDeletes++ })
   }
+  expect(refusedDeletes, 'all cleanup deletes accepted').toBe(0)
 })
 
 test('wake measure: a raw-SDK write with held acknowledgement keeps the page counter zero and makes the dry decision hold for pending writes', async ({
@@ -5443,6 +5539,735 @@ test('auth refusal departure: holds top-box draft and publisher edit, and auto-r
       await page.unroute(tokenUrl).catch(() => {})
     }
   })
+})
+
+// pictures of the sync sign states, written only where SYNC_SIGN_SHOTS names a directory for them
+const SYNC_SIGN_SHOTS = process.env.SYNC_SIGN_SHOTS
+const syncSignShot = async (page: Page, name: string) => {
+  if (!SYNC_SIGN_SHOTS) return
+  mkdirSync(SYNC_SIGN_SHOTS, { recursive: true })
+  await page.screenshot({ path: resolve(SYNC_SIGN_SHOTS, `${name}.png`) })
+}
+const SYNC_SIGN_PHONE_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.5 Mobile/15E148 Safari/604.1'
+
+function isWebKitReloadAbort(browserName: string, settling: () => boolean, err: Error) {
+  const host = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+  return (
+    browserName === 'webkit' &&
+    settling() &&
+    (err.message.startsWith(`/${host}/google.firestore.v1.Firestore/`) ||
+      err.message.startsWith(`Fetch API cannot load http://${host}/google.firestore.v1.Firestore/`)) &&
+    /\/(Listen|Write)\/channel\?.* due to access control checks\.$/.test(err.message)
+  )
+}
+
+test('sync sign: passive look, fixed placement, top-bar blocking, focus/typing/scroll, and controls across Body and Page layouts at desktop, narrow touch, and top inset', async ({
+  browser,
+  browserName,
+}) => {
+  test.setTimeout(240_000)
+  const secret = secretFor(ADMIN, 'sync-sign-look-secret')
+  const { encryptWithSecret } = await import('../../src/crypto.js')
+  const prefix = `e2e_sync_look_${Date.now()}`
+  const createdIds: string[] = []
+  let refusedDeletes = 0
+  const baseTime = Date.now()
+
+  for (let i = 0; i < 18; i++) {
+    const id = `${prefix}_${i}`
+    const time = baseTime - i * 60_000
+    const body = `#${id}\nNote ${i + 1} for sync sign layout and scroll verification across Body and Page scrollers.\n\nParagraph two adds vertical body height so both desktop columns scroll well past the header.\n\nParagraph three ensures scrolled screenshots show live notes filling the viewport behind the fixed top overlay.`
+    const cipher = await encryptWithSecret(JSON.stringify({ time, attr: null, text: body }), secret)
+    await firestore().collection('items').doc(id).set({ user: ADMIN.uid, time, text: null, attr: null, cipher })
+    createdIds.push(id)
+  }
+
+  try {
+    const combos: readonly { layout: 'body' | 'page'; kind: 'desktop' | 'narrow'; insetTop: number; hideTopEdge: boolean }[] = [
+      { layout: 'body', kind: 'desktop', insetTop: 0, hideTopEdge: false },
+      { layout: 'body', kind: 'narrow', insetTop: 0, hideTopEdge: false },
+      { layout: 'page', kind: 'desktop', insetTop: 0, hideTopEdge: false },
+      { layout: 'page', kind: 'narrow', insetTop: 0, hideTopEdge: true },
+      ...(browserName === 'chromium'
+        ? [{ layout: 'page' as const, kind: 'narrow' as const, insetTop: 59, hideTopEdge: false }]
+        : []),
+    ]
+
+    for (const { layout, kind, insetTop, hideTopEdge } of combos) {
+      const shotTag = insetTop > 0 ? `${layout}_${kind}_inset${insetTop}` : `${layout}_${kind}`
+      const viewport = kind === 'desktop' ? { width: 1280, height: 720 } : { width: 390, height: 844 }
+      const context = await browser.newContext(
+        kind === 'desktop'
+          ? { viewport, deviceScaleFactor: 2 }
+          : { viewport, deviceScaleFactor: 2, isMobile: true, hasTouch: true, userAgent: SYNC_SIGN_PHONE_UA }
+      )
+      if (insetTop > 0) await context.grantPermissions(['local-network-access'])
+      const page = await context.newPage()
+      const cdp = insetTop > 0 ? await context.newCDPSession(page) : null
+      let settling = false
+      const pageErrors: string[] = []
+      page.on('dialog', d => void (d.type() === 'beforeunload' ? d.accept() : d.dismiss()))
+      page.on('pageerror', e => void (!isWebKitReloadAbort(browserName, () => settling, e) && pageErrors.push(e.message)))
+
+      const listenRoute = (route: Route) => route.abort('internetdisconnected')
+      let listenBlocked = false
+      const setListenBlocked = async (block: boolean) => {
+        if (block === listenBlocked) return
+        listenBlocked = block
+        if (block) await page.route(/Firestore\/Listen\/channel/, listenRoute)
+        else await page.unroute(/Firestore\/Listen\/channel/, listenRoute)
+      }
+
+      try {
+        await page.addInitScript(
+          ([sec, uid, prefKey, wantPage, wantHideEdge]) => {
+            localStorage.setItem('mindpage_secret', sec)
+            localStorage.setItem('mindpage_kdf', 'off')
+            localStorage.setItem('mindpage_user', JSON.stringify({ uid }))
+            if (wantPage) {
+              localStorage.setItem(
+                prefKey,
+                JSON.stringify({ v: 1, hideTopEdge: wantHideEdge, hideModalBackdrop: false, attempt: null })
+              )
+            } else {
+              localStorage.removeItem(prefKey)
+            }
+          },
+          [secret, ADMIN.uid, SCROLLER_PREF_KEY, layout === 'page', hideTopEdge] as const
+        )
+
+        settling = true
+        await loadUser(page, ADMIN)
+        await waitForApp(page)
+        // the saved Page preference yields to a pending sign-in marker (`scroller body stamp`), and
+        // the load that signs in carries that marker whenever the helper sets it after the app's
+        // first auth answer: Page is entered by one ordinary load after sign-in, as in the older rows
+        if (layout === 'page') {
+          if (insetTop > 0) {
+            const isRoot = (url: URL) => url.pathname === '/'
+            const markDoc = async (route: Route) => {
+              if (route.request().resourceType() === 'document') {
+                const res = await route.fetch()
+                await route.fulfill({
+                  response: res,
+                  body: (await res.text()).replace(/<html(?=[\s>])/, '<html data-mindpage-edges'),
+                })
+                return
+              }
+              await route.fallback()
+            }
+            await page.route(isRoot, markDoc)
+            try {
+              await page.reload()
+            } finally {
+              await page.unroute(isRoot, markDoc)
+            }
+            await waitForApp(page)
+          } else {
+            await page.reload()
+            await waitForApp(page)
+          }
+        }
+        if (cdp && insetTop > 0) {
+          await cdp.send('Emulation.setSafeAreaInsetsOverride', {
+            insets: { top: insetTop, left: 0, right: 0, bottom: 0 },
+          })
+          await expect
+            .poll(
+              () =>
+                page.evaluate(() => {
+                  const probe = document.createElement('div')
+                  probe.style.cssText =
+                    'position:fixed;visibility:hidden;pointer-events:none;padding-top:env(safe-area-inset-top,0px)'
+                  document.body.appendChild(probe)
+                  const top = Math.round(parseFloat(getComputedStyle(probe).paddingTop))
+                  probe.remove()
+                  return top
+                }),
+              { message: `${shotTag}: CSS env(safe-area-inset-top) live`, timeout: 10_000 }
+            )
+            .toBe(insetTop)
+        }
+        settling = false
+
+        await expect
+          .poll(() => page.evaluate(() => window._server_confirmed && window._server_current), { timeout: 20_000 })
+          .toBe(true)
+        await expect(page.locator('.sync-sign'), `${shotTag}: clean load stays silent`).toHaveCount(0)
+
+        const waitQuerySettled = async (q: string) => {
+          await expect
+            .poll(
+              () =>
+                page.evaluate(
+                  expected =>
+                    (window as any)._mindboxApplied === expected &&
+                    !(window as any)._editor_change_pending &&
+                    !(window as any).__layoutPending,
+                  q
+                ),
+              { message: `${shotTag}: query ${JSON.stringify(q)} settled`, timeout: 10_000 }
+            )
+            .toBe(true)
+        }
+
+        const ensureNotesExpandedAndScrollable = async () => {
+          if ((await page.locator('.toggle.show').count()) > 0) {
+            await page.locator('.toggle.show').first().click()
+          }
+          await expect
+            .poll(
+              () =>
+                page.evaluate(isPage => {
+                  const scroller = isPage ? document.documentElement : document.body
+                  const header = document.querySelector<HTMLElement>('.header')
+                  const headerDocTop = header ? Math.round(header.getBoundingClientRect().top + scroller.scrollTop) : 0
+                  const headerHeight = header ? Math.round(header.getBoundingClientRect().height) : 90
+                  const maxScrollTop = scroller.scrollHeight - scroller.clientHeight
+                  return (
+                    !(window as any).__layoutPending &&
+                    !document.querySelector('.toggle.show') &&
+                    maxScrollTop > headerDocTop + headerHeight + 100
+                  )
+                }, layout === 'page'),
+              { message: `${shotTag}: notes expanded with offscreen scroll room`, timeout: 10_000 }
+            )
+            .toBe(true)
+        }
+
+        await ensureNotesExpandedAndScrollable()
+
+        const mode = await page.evaluate(() => ({
+          attr: document.documentElement.getAttribute('data-scroller'),
+          hideEdge: document.documentElement.getAttribute('data-scroller-hide-edge'),
+          topEdgeDisplay: (() => {
+            const el = document.querySelector<HTMLElement>('.top-edge')
+            return el ? getComputedStyle(el).display : null
+          })(),
+          isBody: (window as any)._scroller?.() === document.body,
+          isRoot: (window as any)._scroller?.() === document.documentElement,
+        }))
+        if (layout === 'body') {
+          expect({ attr: mode.attr, isBody: mode.isBody, isRoot: mode.isRoot }, 'Body layout active').toEqual({
+            attr: null,
+            isBody: true,
+            isRoot: false,
+          })
+        } else {
+          expect({ attr: mode.attr, isBody: mode.isBody, isRoot: mode.isRoot }, 'Page layout active').toEqual({
+            attr: 'page',
+            isBody: false,
+            isRoot: true,
+          })
+          if (hideTopEdge) {
+            expect(mode.hideEdge, `${shotTag}: data-scroller-hide-edge active`).toBe('1')
+            expect(mode.topEdgeDisplay, `${shotTag}: .top-edge hidden`).toBe('none')
+          }
+        }
+
+        const readUnmarkedVeil = () =>
+          page.evaluate(() => {
+            const root = document.documentElement
+            const hadEdges = root.hasAttribute('data-mindpage-edges')
+            if (hadEdges) root.removeAttribute('data-mindpage-edges')
+            const veil = document.querySelector<HTMLElement>('.top-veil')
+            const out = veil
+              ? (() => {
+                  const cs = getComputedStyle(veil)
+                  return {
+                    height: Math.round(veil.getBoundingClientRect().height),
+                    backgroundColor: cs.backgroundColor,
+                    backdropFilter: cs.backdropFilter,
+                  }
+                })()
+              : null
+            if (hadEdges) root.setAttribute('data-mindpage-edges', '')
+            return out
+          })
+
+        if (insetTop > 0) {
+          const veilSilent = await readUnmarkedVeil()
+          expect(veilSilent, `${shotTag}: unmarked .top-veil frosted when sign is silent`).not.toBeNull()
+          expect(veilSilent!.height, `${shotTag}: .top-veil matches top inset`).toBe(insetTop)
+          expect(veilSilent!.backdropFilter, `${shotTag}: .top-veil blurs when sign is silent`).toContain('blur(')
+          expect(veilSilent!.backgroundColor, `${shotTag}: .top-veil tinted when sign is silent`).not.toBe(
+            'rgba(0, 0, 0, 0)'
+          )
+        }
+
+        const scrollToPos = async (scrolled: boolean) => {
+          await page.evaluate(
+            ([wantScrolled, isPage]) => {
+              const scroller = isPage ? document.documentElement : document.body
+              const header = document.querySelector<HTMLElement>('.header')
+              const headerDocTop = header ? Math.round(header.getBoundingClientRect().top + scroller.scrollTop) : 0
+              const headerHeight = header ? Math.round(header.getBoundingClientRect().height) : 90
+              scroller.scrollTop = wantScrolled ? headerDocTop + headerHeight + 480 : headerDocTop
+            },
+            [scrolled, layout === 'page'] as const
+          )
+          await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+          const metrics = await page.evaluate(isPage => {
+            const scroller = isPage ? document.documentElement : document.body
+            const header = document.querySelector<HTMLElement>('.header')?.getBoundingClientRect()
+            return { scrollTop: scroller.scrollTop, headerTop: header?.top ?? 0, headerBottom: header?.bottom ?? 0 }
+          }, layout === 'page')
+          if (scrolled) {
+            expect(metrics.scrollTop, `${shotTag}: scroller moved down`).toBeGreaterThan(100)
+            expect(metrics.headerBottom, `${shotTag}: header scrolled out of viewport`).toBeLessThan(0)
+          } else {
+            expect(metrics.headerTop, `${shotTag}: header at top of viewport`).toBeGreaterThanOrEqual(-2)
+            expect(metrics.headerTop, `${shotTag}: header near top of viewport`).toBeLessThan(80)
+            expect(metrics.headerBottom, `${shotTag}: header visible at top`).toBeGreaterThan(0)
+          }
+        }
+
+        const assertSignGeometry = async (expectedText: string, scrolled: boolean) => {
+          const sign = page.locator('.sync-sign')
+          await expect(sign, `${shotTag}/${scrolled ? 'scrolled' : 'top'}: visible`).toBeVisible({ timeout: 6_000 })
+          await expect(sign).toHaveText(expectedText)
+          await expect(sign).toBeInViewport()
+          const info = await page.evaluate(inset => {
+            const el = document.querySelector<HTMLElement>('.sync-sign')!
+            const span = el.firstElementChild as HTMLElement | null
+            const r = el.getBoundingClientRect()
+            const sr = span?.getBoundingClientRect() ?? null
+            const cs = getComputedStyle(el)
+            const bandCenterY = inset + (r.bottom - inset) / 2
+            const hitBand = document.elementFromPoint(r.left + r.width / 2, bandCenterY)
+            const hitInset = inset > 0 ? document.elementFromPoint(r.left + r.width / 2, inset / 2) : hitBand
+            return {
+              left: r.left,
+              right: r.right,
+              top: r.top,
+              bottom: r.bottom,
+              width: r.width,
+              height: r.height,
+              vw: window.innerWidth,
+              vh: window.innerHeight,
+              position: cs.position,
+              pointerEvents: cs.pointerEvents,
+              touchAction: cs.touchAction,
+              tabIndex: el.tabIndex,
+              hitIsSign: hitBand === el || el.contains(hitBand),
+              hitInsetIsSign: hitInset === el || el.contains(hitInset),
+              span: sr
+                ? { left: sr.left, right: sr.right, top: sr.top, bottom: sr.bottom, width: sr.width, height: sr.height }
+                : null,
+            }
+          }, insetTop)
+          expect(info.position, `${shotTag}: fixed positioning`).toBe('fixed')
+          expect(info.pointerEvents, `${shotTag}: blocks pointer events`).toBe('auto')
+          expect(info.touchAction, `${shotTag}: blocks touch scrolling on bar`).toBe('none')
+          expect(info.tabIndex, `${shotTag}: not focusable`).toBe(-1)
+          expect(info.hitIsSign, `${shotTag}: elementFromPoint at band is sign`).toBe(true)
+          expect(info.hitInsetIsSign, `${shotTag}: elementFromPoint at inset is sign`).toBe(true)
+          expect(Math.abs(info.top), `${shotTag}: fixed along top edge`).toBeLessThanOrEqual(0.5)
+          expect(Math.abs(info.left), `${shotTag}: flush with left viewport edge`).toBeLessThanOrEqual(0.5)
+          expect(Math.abs(info.right - info.vw), `${shotTag}: flush with right viewport edge`).toBeLessThanOrEqual(0.5)
+          expect(Math.abs(info.width - info.vw), `${shotTag}: full viewport width`).toBeLessThanOrEqual(1)
+          expect(Math.abs(info.height - (insetTop + 28)), `${shotTag}: height is inset + 28 px band`).toBeLessThanOrEqual(2)
+          expect(info.bottom, `${shotTag}: fits bottom viewport edge`).toBeLessThanOrEqual(info.vh + 0.5)
+          expect(info.span, `${shotTag}: child span present`).not.toBeNull()
+          const s = info.span!
+          expect(s.height, `${shotTag}: single-line text height`).toBeGreaterThan(8)
+          expect(s.height, `${shotTag}: single-line text height cap`).toBeLessThanOrEqual(24)
+          expect(s.left, `${shotTag}: words inside left viewport`).toBeGreaterThanOrEqual(0)
+          expect(s.right, `${shotTag}: words inside right viewport`).toBeLessThanOrEqual(info.vw + 0.5)
+          expect(s.top, `${shotTag}: words below top inset`).toBeGreaterThanOrEqual(insetTop - 0.5)
+          expect(s.bottom, `${shotTag}: words inside bar bottom`).toBeLessThanOrEqual(info.bottom + 0.5)
+          expect(Math.abs((s.left + s.right) / 2 - info.vw / 2), `${shotTag}: words horizontally centred`).toBeLessThanOrEqual(2)
+          const bandCenter = insetTop + (info.bottom - insetTop) / 2
+          expect(Math.abs((s.top + s.bottom) / 2 - bandCenter), `${shotTag}: words vertically centred in band`).toBeLessThanOrEqual(2)
+          return info
+        }
+
+        const takeShots = async (
+          pos: 'top' | 'scrolled',
+          state: 'offline' | 'checking' | 'unconfirmed' | 'stopped'
+        ) => {
+          await syncSignShot(page, `sync_sign_${browserName}_${shotTag}_${pos}_${state}`)
+          if (SYNC_SIGN_SHOTS && insetTop > 0) {
+            const styleTag = await page.addStyleTag({
+              content:
+                '.sync-sign { height: env(safe-area-inset-top, 0px) !important; padding: 0 16px !important; justify-content: flex-start !important; }',
+            })
+            await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+            await syncSignShot(page, `sync_sign_${browserName}_${shotTag}_variant_row_${pos}_${state}`)
+            await styleTag.evaluate(el => (el as Element).remove())
+            await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+          }
+        }
+
+        const setOfflineState = async (offline: boolean) => {
+          await context.setOffline(offline)
+          // Playwright WebKit blocks network on setOffline() without always flipping navigator.onLine
+          // or firing window offline/online events; dispatch only when the browser did not flip itself.
+          const needSynthetic = await page.evaluate(wantOff => navigator.onLine === wantOff, offline)
+          if (needSynthetic) {
+            await page.evaluate(wantOff => {
+              Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => !wantOff })
+              window.dispatchEvent(new Event(wantOff ? 'offline' : 'online'))
+            }, offline)
+          }
+        }
+
+        const pressAt = async (x: number, y: number) => {
+          if (kind === 'narrow') await page.touchscreen.tap(x, y)
+          else await page.mouse.click(x, y)
+        }
+
+        // 1. Offline · edits may be unsent (top + scrolled)
+        await setListenBlocked(true)
+        await setOfflineState(true)
+        await scrollToPos(false)
+        const topOff = await assertSignGeometry('Offline · edits may be unsent', false)
+        if (insetTop > 0) {
+          const veilYield = await readUnmarkedVeil()
+          expect(veilYield, `${shotTag}: .top-veil still mounted while sign shows`).not.toBeNull()
+          expect(veilYield!.height, `${shotTag}: .top-veil height untouched while yielding`).toBe(insetTop)
+          expect(veilYield!.backdropFilter, `${shotTag}: .top-veil yields blur while sign shows`).toBe('none')
+          expect(veilYield!.backgroundColor, `${shotTag}: .top-veil yields tint while sign shows`).toBe(
+            'rgba(0, 0, 0, 0)'
+          )
+        }
+        await takeShots('top', 'offline')
+        await scrollToPos(true)
+        const scrOff = await assertSignGeometry('Offline · edits may be unsent', true)
+        expect(Math.abs(scrOff.top - topOff.top), `${shotTag}: fixed vertical spot across scroll`).toBeLessThanOrEqual(1.5)
+        expect(Math.abs(scrOff.height - topOff.height), `${shotTag}: fixed height across scroll`).toBeLessThanOrEqual(1.5)
+        await takeShots('scrolled', 'offline')
+
+        // 2. Checking for updates… (scrolled + top, right after coming online while Listen stays blocked)
+        await setOfflineState(false)
+        await assertSignGeometry('Checking for updates…', true)
+        await takeShots('scrolled', 'checking')
+        if (SYNC_SIGN_SHOTS && insetTop > 0) {
+          // fresh 3 s checking window before taking the top + variant_row checking shots
+          await setOfflineState(true)
+          await expect(page.locator('.sync-sign')).toHaveText('Offline · edits may be unsent', { timeout: 4_000 })
+          await setOfflineState(false)
+        }
+        await scrollToPos(false)
+        await assertSignGeometry('Checking for updates…', false)
+        await takeShots('top', 'checking')
+
+        // 3. Updates unconfirmed (escalates at 3 s; top + scrolled)
+        await expect(page.locator('.sync-sign')).toHaveText('Updates unconfirmed', { timeout: 6_000 })
+        await assertSignGeometry('Updates unconfirmed', false)
+        await takeShots('top', 'unconfirmed')
+        await scrollToPos(true)
+        const scrUnc = await assertSignGeometry('Updates unconfirmed', true)
+        await takeShots('scrolled', 'unconfirmed')
+
+        // 4. Real click / touch tap on bar blocks interaction and keeps editor focus, selection, state, and scroll unchanged
+        const readEditorState = () =>
+          page.evaluate(isPage => {
+            const scroller = isPage ? document.documentElement : document.body
+            const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+            const ed = ta.closest('.editor') as HTMLElement
+            return {
+              activeId: document.activeElement?.id ?? document.activeElement?.tagName ?? '',
+              value: ta.value,
+              selStart: ta.selectionStart,
+              selEnd: ta.selectionEnd,
+              editorFocused: ed.classList.contains('focused'),
+              taVisibility: getComputedStyle(ta).visibility,
+              scrollTop: scroller.scrollTop,
+            }
+          }, layout === 'page')
+
+        // 4a. Scrolled down: focus MindBox, type + select, scroll down, press bar centre
+        await scrollToPos(false)
+        await page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement)?.focus({ preventScroll: true }))
+        await expect(mindbox(page), `${shotTag}: MindBox focused before bar press`).toBeFocused()
+        await mindbox(page).fill('')
+        // query matches all 18 seeded notes so debounced filtering keeps full scrollable height
+        await page.keyboard.type('sync sign')
+        await waitQuerySettled('sync sign')
+        await page.evaluate(() => {
+          const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+          ta.setSelectionRange(0, 4)
+        })
+        await scrollToPos(true)
+        const beforeScr = await readEditorState()
+        expect(beforeScr.activeId, `${shotTag}: MindBox still focused after scroll`).toBe('textarea-mindbox')
+        expect([beforeScr.selStart, beforeScr.selEnd], `${shotTag}: selection armed`).toEqual([0, 4])
+        expect(beforeScr.editorFocused, `${shotTag}: editor focused class`).toBe(true)
+        expect(beforeScr.taVisibility, `${shotTag}: textarea visible`).toBe('visible')
+        expect(beforeScr.scrollTop, `${shotTag}: scrolled before bar press`).toBeGreaterThan(100)
+
+        await page.evaluate(() => {
+          ;(window as any).__e2e_sign_clicks = []
+          window.addEventListener(
+            'click',
+            e => {
+              const t = e.target as HTMLElement | null
+              ;(window as any).__e2e_sign_clicks.push(Boolean(t?.closest?.('.sync-sign')))
+            },
+            { capture: true, once: true }
+          )
+        })
+        const cx = scrUnc.left + scrUnc.width / 2
+        const cy = insetTop + (scrUnc.bottom - insetTop) / 2
+        await pressAt(cx, cy)
+        await expect
+          .poll(() => page.evaluate(() => ((window as any).__e2e_sign_clicks as boolean[]).length), { timeout: 5_000 })
+          .toBe(1)
+        const afterScr = await readEditorState()
+        const scrHitSign = await page.evaluate(() => (window as any).__e2e_sign_clicks as boolean[])
+        expect(scrHitSign[0], `${shotTag}: press landed on .sync-sign`).toBe(true)
+        expect(afterScr.activeId, `${shotTag}: bar press keeps editor focused`).toBe('textarea-mindbox')
+        expect(afterScr.value, `${shotTag}: bar press keeps editor value`).toBe('sync sign')
+        expect([afterScr.selStart, afterScr.selEnd], `${shotTag}: bar press keeps selection`).toEqual([0, 4])
+        expect(afterScr.editorFocused, `${shotTag}: bar press keeps editor focused state`).toBe(true)
+        expect(afterScr.taVisibility, `${shotTag}: bar press keeps textarea visible`).toBe('visible')
+        expect(Math.abs(afterScr.scrollTop - beforeScr.scrollTop), `${shotTag}: bar press keeps scroll position`).toBeLessThanOrEqual(1)
+
+        if (kind === 'desktop') {
+          await page.mouse.move(cx, cy)
+          await page.mouse.wheel(0, 160)
+          if (layout === 'page') {
+            await expect
+              .poll(() => page.evaluate(() => document.documentElement.scrollTop), {
+                message: `${shotTag}: mouse wheel over bar scrolls Page scroller`,
+                timeout: 5_000,
+              })
+              .toBeGreaterThan(beforeScr.scrollTop + 20)
+          } else {
+            // in Body layout, position:fixed chains wheel to the non-scrolling viewport rather than body
+            await page.waitForTimeout(250)
+            const bodyAfterBarWheel = await page.evaluate(() => document.body.scrollTop)
+            expect(Math.abs(bodyAfterBarWheel - beforeScr.scrollTop), `${shotTag}: mouse wheel over bar does not chain into Body scroller`).toBeLessThanOrEqual(1)
+            await page.mouse.move(cx, Math.ceil(scrUnc.bottom) + 40)
+            await page.mouse.wheel(0, 160)
+            await expect
+              .poll(() => page.evaluate(() => document.body.scrollTop), {
+                message: `${shotTag}: mouse wheel below bar scrolls Body scroller`,
+                timeout: 5_000,
+              })
+              .toBeGreaterThan(beforeScr.scrollTop + 20)
+          }
+        }
+
+        // 4b. At top: press directly over .header .user behind the bar -> blocked (no sign-out dialog, editor unchanged)
+        await scrollToPos(false)
+        await page.evaluate(() => {
+          const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+          ta.focus({ preventScroll: true })
+          ta.setSelectionRange(0, 4)
+        })
+        const beforeTop = await readEditorState()
+        const coverPts = await page.evaluate(inset => {
+          const bar = document.querySelector<HTMLElement>('.sync-sign')!.getBoundingClientRect()
+          const user = document.querySelector<HTMLElement>('.header .user')!.getBoundingClientRect()
+          const ed = document.querySelector<HTMLElement>('.header .editor')!.getBoundingClientRect()
+          const ux = user.left + user.width / 2
+          const uy = Math.max(bar.top + 4, Math.min(bar.bottom - 4, inset + 14))
+          const hitUser = document.elementFromPoint(ux, uy)
+          const signEl = document.querySelector<HTMLElement>('.sync-sign')!
+          const belowX = ed.left + ed.width / 2
+          const belowY = Math.ceil(bar.bottom) + 8
+          const hitBelow = document.elementFromPoint(belowX, belowY)
+          return {
+            userOverlapsBar: user.top < bar.bottom && user.bottom > bar.top && uy >= user.top && uy <= user.bottom,
+            ux,
+            uy,
+            hitOverUserIsSign: hitUser === signEl || signEl.contains(hitUser),
+            belowX,
+            belowY,
+            belowInsideEditor: belowY > bar.bottom && belowY < ed.bottom,
+            hitBelowIsSign: hitBelow === signEl || signEl.contains(hitBelow),
+          }
+        }, insetTop)
+        expect(coverPts.userOverlapsBar, `${shotTag}: .header .user sits under bar at top`).toBe(true)
+        expect(coverPts.hitOverUserIsSign, `${shotTag}: bar covers .header .user`).toBe(true)
+        await pressAt(coverPts.ux, coverPts.uy)
+        await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+        await expect(page.locator('.background.visible'), `${shotTag}: bar blocked .header .user (no modal)`).toHaveCount(0)
+        const afterTop = await readEditorState()
+        expect(afterTop.activeId, `${shotTag}: bar press over control keeps editor focused`).toBe('textarea-mindbox')
+        expect(afterTop.value, `${shotTag}: bar press over control keeps value`).toBe('sync sign')
+        expect([afterTop.selStart, afterTop.selEnd], `${shotTag}: bar press over control keeps selection`).toEqual([0, 4])
+        expect(afterTop.editorFocused, `${shotTag}: bar press over control keeps editor state`).toBe(true)
+        expect(afterTop.taVisibility, `${shotTag}: bar press over control keeps textarea visible`).toBe('visible')
+        expect(Math.abs(afterTop.scrollTop - beforeTop.scrollTop), `${shotTag}: bar press over control keeps scroll`).toBeLessThanOrEqual(1)
+
+        // 5. Click/tap just below the bar works as before, typing stays live, and header controls below bar stay clickable
+        await page.evaluate(() => (document.activeElement as HTMLElement)?.blur?.())
+        await expect(mindbox(page), `${shotTag}: MindBox blurred before below-bar press`).not.toBeFocused()
+        expect(coverPts.belowInsideEditor, `${shotTag}: point just below bar lies inside MindBox`).toBe(true)
+        expect(coverPts.hitBelowIsSign, `${shotTag}: point just below bar is outside sign`).toBe(false)
+        await pressAt(coverPts.belowX, coverPts.belowY)
+        await expect(mindbox(page), `${shotTag}: press just below bar focuses MindBox`).toBeFocused()
+        await mindbox(page).fill('')
+        await page.keyboard.type('typing stays live')
+        await expect(mindbox(page), `${shotTag}: typing unaffected by sign`).toHaveValue('typing stays live')
+        await expect(mindbox(page)).toBeFocused()
+        await page.locator('.header .status .console-summary').click()
+        await expect(page.locator('.header .status .console'), `${shotTag}: header console control stays usable`).toBeVisible()
+        await page.locator('.header .status .console').click()
+        await expect(page.locator('.header .status .console')).toBeHidden()
+
+        // Let the nonempty draft's search settle before clearing so clearing exercises the folded-notes case
+        await waitQuerySettled('typing stays live')
+
+        // 5b. Covered buttons at top: Create & Clear sit inside the 28 px band; pressing covered Clear leaves draft intact
+        await scrollToPos(false)
+        const coveredButtons = await page.evaluate(inset => {
+          const signEl = document.querySelector<HTMLElement>('.sync-sign')!
+          const bar = signEl.getBoundingClientRect()
+          const createBtn = document.querySelector<HTMLElement>('.header .editor .buttons .button.create')!
+          const clearBtn = document.querySelector<HTMLElement>('.header .editor .buttons .button.clear')!
+          const cr = createBtn.getBoundingClientRect()
+          const cl = clearBtn.getBoundingClientRect()
+          const cxClear = cl.left + cl.width / 2
+          const cyClear = Math.max(inset + 4, Math.min(bar.bottom - 4, cl.bottom - 8))
+          const hit = document.elementFromPoint(cxClear, cyClear)
+          return {
+            barBottom: bar.bottom,
+            createBottom: cr.bottom,
+            clearBottom: cl.bottom,
+            clearClearable: clearBtn.classList.contains('clearable'),
+            cxClear,
+            cyClear,
+            clearCoversPoint: cyClear >= cl.top && cyClear <= cl.bottom,
+            hitIsSign: hit === signEl || signEl.contains(hit),
+          }
+        }, insetTop)
+        expect(coveredButtons.clearClearable, `${shotTag}: Clear button armed while draft is nonempty`).toBe(true)
+        expect(coveredButtons.createBottom, `${shotTag}: Create sits inside bar band at top`).toBeLessThanOrEqual(
+          coveredButtons.barBottom + 0.5
+        )
+        expect(coveredButtons.clearBottom, `${shotTag}: Clear sits inside bar band at top`).toBeLessThanOrEqual(
+          coveredButtons.barBottom + 0.5
+        )
+        expect(coveredButtons.clearCoversPoint, `${shotTag}: covered Clear test point lies on Clear`).toBe(true)
+        expect(coveredButtons.hitIsSign, `${shotTag}: bar intercepts covered Clear at top`).toBe(true)
+        await pressAt(coveredButtons.cxClear, coveredButtons.cyClear)
+        await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+        await expect(mindbox(page), `${shotTag}: press over covered Clear leaves draft unchanged`).toHaveValue(
+          'typing stays live'
+        )
+
+        // 5c. Scroll toward document start (into 85vh column-padding) so buttons clear the still-visible warning,
+        // verify both Create and Clear hit targets, then clear the draft with a trusted tap/click on Clear
+        await page.evaluate(isPage => {
+          const scroller = isPage ? document.documentElement : document.body
+          const header = document.querySelector<HTMLElement>('.header')
+          const headerDocTop = header ? Math.round(header.getBoundingClientRect().top + scroller.scrollTop) : 0
+          scroller.scrollTop = Math.max(0, headerDocTop - 60)
+        }, layout === 'page')
+        await expect(page.locator('.sync-sign'), `${shotTag}: warning still visible after lowering header`).toHaveText(
+          'Updates unconfirmed'
+        )
+        await expect
+          .poll(
+            () =>
+              page.evaluate(() => {
+                const bar = document.querySelector<HTMLElement>('.sync-sign')!.getBoundingClientRect()
+                const row = document.querySelector<HTMLElement>('.header .editor .buttons')!
+                const cr = row.querySelector<HTMLElement>('.button.create')!.getBoundingClientRect()
+                const cl = row.querySelector<HTMLElement>('.button.clear')!.getBoundingClientRect()
+                return cr.top > bar.bottom + 2 && cl.top > bar.bottom + 2 && getComputedStyle(row).clipPath === 'none'
+              }),
+            { message: `${shotTag}: Create and Clear scrolled clear below warning`, timeout: 5_000 }
+          )
+          .toBe(true)
+        const uncoveredButtons = await page.evaluate(() => {
+          const bar = document.querySelector<HTMLElement>('.sync-sign')!.getBoundingClientRect()
+          const createBtn = document.querySelector<HTMLElement>('.header .editor .buttons .button.create')!
+          const clearBtn = document.querySelector<HTMLElement>('.header .editor .buttons .button.clear')!
+          const cr = createBtn.getBoundingClientRect()
+          const cl = clearBtn.getBoundingClientRect()
+          const cxCreate = cr.left + cr.width / 2
+          const cyCreate = cr.bottom - 11
+          const cxClear = cl.left + cl.width / 2
+          const cyClear = cl.bottom - 11
+          const hitCreate = document.elementFromPoint(cxCreate, cyCreate)
+          const hitClear = document.elementFromPoint(cxClear, cyClear)
+          return {
+            barBottom: bar.bottom,
+            createTop: cr.top,
+            clearTop: cl.top,
+            hitCreateIsCreate: hitCreate === createBtn || createBtn.contains(hitCreate),
+            hitClearIsClear: hitClear === clearBtn || clearBtn.contains(hitClear),
+            cxClear,
+            cyClear,
+          }
+        })
+        expect(uncoveredButtons.createTop, `${shotTag}: Create below warning`).toBeGreaterThan(uncoveredButtons.barBottom + 2)
+        expect(uncoveredButtons.clearTop, `${shotTag}: Clear below warning`).toBeGreaterThan(uncoveredButtons.barBottom + 2)
+        expect(uncoveredButtons.hitCreateIsCreate, `${shotTag}: Create hit target reachable below warning`).toBe(true)
+        expect(uncoveredButtons.hitClearIsClear, `${shotTag}: Clear hit target reachable below warning`).toBe(true)
+        await pressAt(uncoveredButtons.cxClear, uncoveredButtons.cyClear)
+        await expect(mindbox(page), `${shotTag}: trusted press on uncovered Clear empties draft`).toHaveValue('')
+        await page.evaluate(() => (document.activeElement as HTMLElement)?.blur?.())
+        await waitQuerySettled('')
+        await ensureNotesExpandedAndScrollable()
+
+        // 6. Recovery clears sign (wait for both server flags and a completed fresh wake before asserting absence),
+        // and uncovered stop shows 'Sync stopped' in every combination (top + scrolled)
+        await setListenBlocked(false)
+        await expect
+          .poll(() => page.evaluate(() => window._server_confirmed === true && window._server_current === true), {
+            message: `${shotTag}: Listen stream reconnected with confirmed+current flags`,
+            timeout: 20_000,
+          })
+          .toBe(true)
+        const prevWakeTime = await page.evaluate(() => ((window as any)._wake_nudge?.time as number | undefined) ?? 0)
+        await setVisibility(page, 'hidden')
+        await setVisibility(page, 'visible', 30_000)
+        await expect
+          .poll(
+            () =>
+              page.evaluate(prev => {
+                const wake = (window as any)._wake_nudge as { time?: number; outcome?: string } | undefined
+                return (
+                  window._server_confirmed === true &&
+                  window._server_current === true &&
+                  (wake?.time ?? 0) > prev &&
+                  wake?.outcome === 'ok'
+                )
+              }, prevWakeTime),
+            { message: `${shotTag}: fresh wake answered ok with confirmed+current flags`, timeout: 15_000 }
+          )
+          .toBe(true)
+        await expect(page.locator('.sync-sign'), `${shotTag}: sign clears once connection and wake recover`).toHaveCount(0, {
+          timeout: 10_000,
+        })
+
+        await page.evaluate(() => {
+          ;(window as any)._disable_sync = true
+        })
+        await firestore().collection('items').doc(createdIds[0]!).update({ time: Date.now() })
+        await expect(page.locator('.sync-sign'), `${shotTag}: uncovered terminal stop shows Sync stopped`).toHaveText(
+          'Sync stopped',
+          { timeout: 10_000 }
+        )
+        await scrollToPos(false)
+        await assertSignGeometry('Sync stopped', false)
+        await takeShots('top', 'stopped')
+        await scrollToPos(true)
+        await assertSignGeometry('Sync stopped', true)
+        await takeShots('scrolled', 'stopped')
+
+        expect(pageErrors, `${browserName}/${shotTag}: zero pageerrors`).toEqual([])
+      } finally {
+        await setListenBlocked(false).catch(() => {})
+        await context.setOffline(false).catch(() => {})
+        await context.close()
+      }
+    }
+  } finally {
+    for (const id of createdIds) {
+      await firestore().collection('items').doc(id).delete().catch(() => {
+        refusedDeletes++
+      })
+    }
+  }
+  expect(refusedDeletes, 'all look-row cleanup deletes accepted').toBe(0)
 })
 
 test('early _warn_diagnostic parser stub hands off to the locked route hook and encrypted console record', async ({ page, context, browserName }) => {
