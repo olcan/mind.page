@@ -92,7 +92,7 @@ async function makeHarness(init: { doc?: Record<string, unknown> | null; sharedD
 
   const makeHandler = (): NativePushHandler => ({
     postMessage(req: NativePushRequest) {
-      bridgeCalls.push({ ...req }); counts[req.op]++
+      bridgeCalls.push({ ...req }); if (req.op === 'status' || req.op === 'enable' || req.op === 'refresh' || req.op === 'disable') counts[req.op]++
       enterFake()
       let out: unknown
       try { out = onBridge(req) } catch (e) { leaveFake(); throw e }
@@ -267,19 +267,23 @@ test('command parser, trusted gate, handler URL boundary, and exact fixed messag
     setupCancelled: 'Push setup cancelled.',
     enrollmentUnconfirmed: 'Enrollment unconfirmed. Check /_push status online.',
     allowAlertsInSettings: 'Allow alerts in iOS Settings, then run /_push on.',
-    enrolled: 'Enrollment saved. Mac delivery unverified.',
+    enrolled: 'Generic enrollment saved. Mac delivery unverified.',
+    enrolledSealed: 'Sealed enrollment saved. Mac delivery unverified.',
+    updateAppToReplaceSealed: 'Update the Mind.Page app before replacing a sealed enrollment.',
     stopFailed: 'Could not confirm alerts are off on this phone. Retry /_push off.',
     offSaved: 'Stop saved on this phone. Alerts may still arrive. Check /_push status online after both windows finish.',
   })
-  expect(formatPushStatus('ready', 'matched')).toBe('Phone: ready. Account: matched. Mac delivery: unknown. Desktop settings are separate.')
+  expect(formatPushStatus('ready', 'matched')).toBe('Phone: ready. Account: matched. Mac delivery: unknown. Your saved /notify list controls which alerts reach your phone. Run /notify to check it. Without a saved list, your phone stays quiet.')
+  expect(formatPushStatus('ready', 'matched', { mode: 'v2' })).toBe('Phone: ready (sealed). Account: matched. Mac delivery: unknown. Your saved /notify list controls which alerts reach your phone. Run /notify to check it. Without a saved list, your phone stays quiet.')
+  expect(formatPushStatus('ready', 'different', { mode: 'v1', accountMode: 'v2' })).toBe('Phone: ready (generic). Account: different (sealed). Mac delivery: unknown. Your saved /notify list controls which alerts reach your phone. Run /notify to check it. Without a saved list, your phone stays quiet.')
   expect(formatPushStatus('off', 'Entry present, match unverified')).toBe(
-    'Phone: off. Account: Entry present, match unverified. Mac delivery: unknown. Desktop settings are separate.',
+    'Phone: off. Account: Entry present, match unverified. Mac delivery: unknown. Your saved /notify list controls which alerts reach your phone. Run /notify to check it. Without a saved list, your phone stays quiet.',
   )
   expect(formatPushStatus('denied', 'absent', 'allow-settings')).toBe(
-    'Phone: denied. Account: absent. Mac delivery: unknown. Desktop settings are separate. Allow alerts in iOS Settings, then run /_push on.',
+    'Phone: denied. Account: absent. Mac delivery: unknown. Your saved /notify list controls which alerts reach your phone. Run /notify to check it. Without a saved list, your phone stays quiet. Allow alerts in iOS Settings, then run /_push on.',
   )
   expect(formatPushStatus('denied', 'unverified', 'stop-failed')).toBe(
-    'Phone: denied. Account: unverified. Mac delivery: unknown. Desktop settings are separate. Could not confirm alerts are off on this phone. Retry /_push off.',
+    'Phone: denied. Account: unverified. Mac delivery: unknown. Your saved /notify list controls which alerts reach your phone. Run /notify to check it. Without a saved list, your phone stays quiet. Could not confirm alerts are off on this phone. Retry /_push off.',
   )
 })
 
@@ -428,7 +432,7 @@ test('context gating: browser/old shell, non-owner, pending auth, locked, read-o
   h3.setOnBridge(req => req.op === 'status' ? Promise.resolve({ state: 'ready' }) : Promise.resolve({ disabled: true, enrollmentId: ID1 }))
   expect(await h3.ctrl.enable()).toBe(PUSH_MESSAGES.requiresApp)
   expect(h3.counts).toEqual({ status: 0, enable: 0, refresh: 0, disable: 0, readServer: 0, runTransaction: 0, txGet: 0, txUpdate: 0 })
-  expect(await h3.ctrl.status()).toBe(formatPushStatus('ready', 'unverified'))
+  expect(await h3.ctrl.status()).toBe(formatPushStatus('ready', 'unverified', { mode: 'v1' }))
   expect(h3.counts.status).toBe(1)
   expect(h3.counts.refresh + h3.counts.readServer).toBe(0)
   expect(await h3.ctrl.disableExplicit()).toBe(PUSH_MESSAGES.offSaved)
@@ -547,7 +551,7 @@ test('blocked profile: rejected at preflight, status, tx attempt/retry, and sign
     : req.op === 'refresh' ? Promise.resolve({ enrollmentId: ID1, token: TOK1, registeredAtMs: CLOCK - 5000 })
     : Promise.resolve({ disabled: true, enrollmentId: ID1 }),
   )
-  expect(await h1.ctrl.status()).toBe(formatPushStatus('ready', 'unverified'))
+  expect(await h1.ctrl.status()).toBe(formatPushStatus('ready', 'unverified', { mode: 'v1' }))
   expect(await h1.ctrl.disableExplicit()).toBe(PUSH_MESSAGES.offSaved)
   await h1.waitSettled()
   expect(h1.counts.disable, 'local stop always allowed even on blocked profile').toBe(1)
@@ -672,7 +676,7 @@ test('busy: occupied or stopping answers on and status with Busy. Try again. and
   h1.setKdfCurrentHook(null)
   expect(h1.counts.txUpdate).toBe(1)
   expect(h1.counts.readServer, '4 change signals coalesced into 1 follow-up pull').toBe(2)
-  expect(await h1.ctrl.status()).toBe(formatPushStatus('ready', 'matched'))
+  expect(await h1.ctrl.status()).toBe(formatPushStatus('ready', 'matched', { mode: 'v1' }))
 
   // 2. Stopping (awaiting disable ack OR running scheduled delete) answers on & status with Busy
   const h2 = await makeHarness()
@@ -808,7 +812,7 @@ test('two-window late write followed by online retry: no global confirmation, st
   await winA.waitSettled()
   const surviving = sharedDoc.doc![NATIVE_PUSH_FIELD]
   expect((await openPushRecord(surviving, OWNER, winB.keys!.key, CLOCK))?.enrollmentId).toBe(ID1)
-  expect(await winB.ctrl.status()).toBe(formatPushStatus('off', 'Entry present, match unverified'))
+  expect(await winB.ctrl.status()).toBe(formatPushStatus('off', 'Entry present, match unverified', { accountMode: 'v1' }))
 
   // Online retry in Window B removes the surviving matching slot and subsequent status reports off/absent
   expect(await winB.ctrl.disableExplicit()).toBe(PUSH_MESSAGES.offSaved)
@@ -1032,7 +1036,7 @@ test('lifecycle: sticky failed-stop warning across status until retry or superse
   })
   expect(await h1.ctrl.disableExplicit()).toBe(PUSH_MESSAGES.stopFailed)
   expect(h1.counts.runTransaction).toBe(0)
-  expect(await h1.ctrl.status(), 'failed-stop warning preserved on later off status').toBe(formatPushStatus('off', 'Entry present, match unverified', 'stop-failed'))
+  expect(await h1.ctrl.status(), 'failed-stop warning preserved on later off status').toBe(formatPushStatus('off', 'Entry present, match unverified', { accountMode: 'v1', suffix: 'stop-failed' }))
   failStatus1 = true
   expect(await h1.ctrl.status(), 'failed-stop warning preserved on unknown status').toBe(formatPushStatus('unknown', 'unverified', 'stop-failed'))
   failStatus1 = false; failDisable1 = false
@@ -1057,14 +1061,14 @@ test('lifecycle: sticky failed-stop warning across status until retry or superse
   })
   await h2.ctrl.pull()
   expect(state2).toBe('off')
-  expect(await h2.ctrl.status(), 'automatic stop failure preserved on off status').toBe(formatPushStatus('off', 'Entry present, match unverified', 'stop-failed'))
+  expect(await h2.ctrl.status(), 'automatic stop failure preserved on off status').toBe(formatPushStatus('off', 'Entry present, match unverified', { accountMode: 'v1', suffix: 'stop-failed' }))
   expect(await h2.ctrl.enable()).toBe(PUSH_MESSAGES.setupCancelled)
-  expect(await h2.ctrl.status(), 'cancelled enable does not clear failed-stop warning').toBe(formatPushStatus('off', 'Entry present, match unverified', 'stop-failed'))
+  expect(await h2.ctrl.status(), 'cancelled enable does not clear failed-stop warning').toBe(formatPushStatus('off', 'Entry present, match unverified', { accountMode: 'v1', suffix: 'stop-failed' }))
   enableOutcome2 = 'ok'
   expect(await h2.ctrl.enable()).toBe(PUSH_MESSAGES.enrolled)
-  expect(await h2.ctrl.status()).toBe(formatPushStatus('ready', 'matched'))
+  expect(await h2.ctrl.status()).toBe(formatPushStatus('ready', 'matched', { mode: 'v1' }))
   state2 = 'off'
-  expect(await h2.ctrl.status(), 'genuinely superseding enrollment cleared failed-stop warning').toBe(formatPushStatus('off', 'Entry present, match unverified'))
+  expect(await h2.ctrl.status(), 'genuinely superseding enrollment cleared failed-stop warning').toBe(formatPushStatus('off', 'Entry present, match unverified', { accountMode: 'v1' }))
 
   // 3. Permission refusal (enable -> denied, recheck -> off => 0 disable) vs permission loss (refresh -> denied -> stop)
   const h3 = await makeHarness()
@@ -1096,13 +1100,13 @@ test('lifecycle: sticky failed-stop warning across status until retry or superse
   const h6 = await makeHarness()
   h6.setOnBridge(req => req.op === 'status' ? Promise.resolve({ state: 'ready' }) : req.op === 'refresh' ? Promise.resolve({ enrollmentId: ID1, token: TOK1, registeredAtMs: CLOCK }) : Promise.resolve({ error: 'failed' }))
   expect(await h6.ctrl.enable()).toBe(PUSH_MESSAGES.runOffFirst)
-  expect(await h6.ctrl.status()).toBe(formatPushStatus('ready', 'absent'))
+  expect(await h6.ctrl.status()).toBe(formatPushStatus('ready', 'absent', { mode: 'v1' }))
   h6.doc![NATIVE_PUSH_FIELD] = await sealPushRecord({ uid: OWNER, enrollmentId: ID1, registeredAtMs: CLOCK, token: TOK1 }, h6.keys!.key, CLOCK)
-  expect(await h6.ctrl.status()).toBe(formatPushStatus('ready', 'matched'))
+  expect(await h6.ctrl.status()).toBe(formatPushStatus('ready', 'matched', { mode: 'v1' }))
   h6.doc![NATIVE_PUSH_FIELD] = await sealPushRecord({ uid: OWNER, enrollmentId: ID1, registeredAtMs: CLOCK - 1, token: TOK1 }, h6.keys!.key, CLOCK)
-  expect(await h6.ctrl.status()).toBe(formatPushStatus('ready', 'different'))
+  expect(await h6.ctrl.status()).toBe(formatPushStatus('ready', 'different', { mode: 'v1', accountMode: 'v1' }))
   h6.setOnBridge(req => req.op === 'status' ? Promise.resolve({ state: 'off' }) : Promise.resolve({ error: 'unavailable' }))
-  expect(await h6.ctrl.status()).toBe(formatPushStatus('off', 'Entry present, match unverified'))
+  expect(await h6.ctrl.status()).toBe(formatPushStatus('off', 'Entry present, match unverified', { accountMode: 'v1' }))
   h6.setOnBridge(req => req.op === 'status' ? Promise.resolve({ state: 'denied' }) : Promise.resolve({ error: 'failed' }))
   expect(await h6.ctrl.status()).toBe(formatPushStatus('denied', 'unverified', 'stop-failed'))
 
@@ -1250,7 +1254,7 @@ test('no disclosure: console never logs tokens, enrollment IDs, or raw errors ac
     expect(await h.ctrl.enable()).toBe(PUSH_MESSAGES.enrolled)
     t = CLOCK + 5000; tok = TOK2
     await h.ctrl.pull()
-    expect(await h.ctrl.status()).toBe(formatPushStatus('ready', 'matched'))
+    expect(await h.ctrl.status()).toBe(formatPushStatus('ready', 'matched', { mode: 'v1' }))
     expect(await h.ctrl.disableExplicit()).toBe(PUSH_MESSAGES.offSaved)
     await h.waitSettled()
 

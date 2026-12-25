@@ -126,7 +126,11 @@
     submitWithFixedWithdrawal,
   } from '../share_tags'
   import { createLastChangeController, findPreviousCopy, type LastChangeView } from '../last_change'
-  import { NATIVE_PUSH_EVENT, PUSH_MESSAGES, createNativePushController, formatPushStatus, isTrustedPushOnSubmission, parsePushCommand, readNativePushHandler } from '../native_push'
+  import {
+    NATIVE_PUSH_EVENT, NATIVE_PUSH_TAP_EVENT, PUSH_MESSAGES,
+    createNativePushController, formatPushStatus, isTrustedPushOnSubmission, parsePushCommand, readNativePushBridge,
+    type PushTapTargetResult,
+  } from '../native_push'
   import { createShellSwipeController, type NavigationLike, type RouteSwipeRefusal } from '../shell_swipe'
   import { createShellSwipeDiag } from '../shell_swipe_diag'
   import Editor from '../components/Editor.svelte'
@@ -139,6 +143,9 @@
   export let client_ip
   let user = null
   let deletedItems = []
+  let deletedSavedIds = new Set<string>()
+  let mindboxComposing = false
+  let selectingNativeTap = false
   let editingItems = []
   let focusedItem = -1
   let editorFocused = false
@@ -3444,6 +3451,7 @@
   function pushState(state) {
     // console.debug('pushState', state)
     if (historyUnsettled()) return
+    if (!selectingNativeTap && !launchStateOnEditorChange && window['_launch_fragment_done'] === true) pushController.onNavigation()
     // a navigation from a position that holds no entry of the notebook's (onPopState) starts a new run of
     // entries: how far the position is from the entries held is not known, and the browser drops whatever
     // lay ahead of it
@@ -3722,11 +3730,21 @@
   }
   if (isClient) {
     for (const type of INPUT_EVENTS)
-      window.addEventListener(type, e => void (eventInputActive(e) && (inputEvents = [...inputEvents.filter(eventInputActive), e])), { capture: true })
-    navigator.serviceWorker?.addEventListener(
-      'message',
-      e => void (notificationClickActive(e) && (inputEvents = [...inputEvents.filter(eventInputActive), e]))
-    )
+      window.addEventListener(
+        type,
+        e => {
+          if (!eventInputActive(e)) return
+          inputEvents = [...inputEvents.filter(eventInputActive), e]
+          pushController.onUserInput()
+        },
+        { capture: true }
+      )
+    window.addEventListener('compositionstart', e => void (e.isTrusted && pushController.onUserInput()), { capture: true })
+    navigator.serviceWorker?.addEventListener('message', e => {
+      if (!notificationClickActive(e)) return
+      inputEvents = [...inputEvents.filter(eventInputActive), e]
+      pushController.onUserInput()
+    })
     // Strict handshake with the active service worker (protocol v2, src/notification_click.ts):
     // accepts `relay` ONLY from the exact worker asked, sets `window._notification_click_relay`
     // and `window._notification_click_worker`, and notifies item code on each newly confirmed
@@ -3750,7 +3768,14 @@
     }
     // reader's own scroll input (wheel, touchmove; scroll keys in onMount and app key scrolls in onKeyDown)
     for (const type of ['wheel', 'touchmove'])
-      window.addEventListener(type, e => noteReaderScroll((!ios && !android) || e.isTrusted), { capture: true, passive: true })
+      window.addEventListener(
+        type,
+        e => {
+          noteReaderScroll((!ios && !android) || e.isTrusted)
+          if (e.isTrusted) pushController.onUserInput()
+        },
+        { capture: true, passive: true }
+      )
     window['_user_input'] = userInput
     window['_carry_input'] = carryInput
     window['_carry_channel_input'] = carryChannelInput
@@ -3962,6 +3987,7 @@
       else if (editorChangeInput !== editorText) editorChangeInput = null
       if (!editorChangePending) {
         editorChangePending = true
+        pushController.onBlockerStateChange()
         editorChangeTimer = setTimeout(() => {
           if (!editorChangePending) return // change handled via debounce-bypass
           editorChangePending = false
@@ -3989,7 +4015,11 @@
     }
     lastEditorChangeTime = Infinity // force minimum wait for next change
     window['_mindboxDebounced'] = false
+    const prevMindboxApplied = typeof window['_mindboxApplied'] === 'string' ? window['_mindboxApplied'] : ''
     window['_mindboxApplied'] = editorText // applied query as written (exact case), for item code while a newer draft is debounced
+    if (!selectingNativeTap && !launchStateOnEditorChange && window['_launch_fragment_done'] === true && editorText !== prevMindboxApplied) {
+      pushController.onNavigation()
+    }
     if (explicitScrollQuery !== null && explicitScrollQuery !== editorText) explicitScrollQuery = null // a new query: its layouts scroll as usual
     if (editorTextModified) armNoTargetScroll()
     const keepNoTargetScroll = allowNoTargetScroll && readerScrollSeq === allowNoTargetScrollSeq
@@ -5142,6 +5172,7 @@
   let scrollToTopOnPopState = false
   let skipScrollForPopState = false
   function onPopState(e) {
+    pushController.onNavigation()
     endStopNote() // the note of an earlier stop is not this traversal's (see noteStop)
     scrollBackPending = false // a navigation landed (see scrollBackWithHistory)
     clearTimeout(scrollBackTimer)
@@ -6723,7 +6754,10 @@
 
   let expansionRerankTimer: ReturnType<typeof setTimeout> | null = null
   onDestroy(() => {
-    if (isClient) window.removeEventListener(NATIVE_PUSH_EVENT, onNativePushChange)
+    if (isClient) {
+      window.removeEventListener(NATIVE_PUSH_EVENT, onNativePushChange)
+      window.removeEventListener(NATIVE_PUSH_TAP_EVENT, onNativePushTap)
+    }
     pushController.onPageDeparture()
     syncSign.destroy()
     syncInSyncUnsub?.()
@@ -7677,11 +7711,72 @@
     importKey: keyBytes => importV1Key(keyBytes as Uint8Array<ArrayBuffer>, ['encrypt', 'decrypt']),
     onWarn: message => void _modal_alert(message),
   })
+  function noteDeletedSavedId(savedId: string | null | undefined) {
+    if (!savedId) return
+    if (pushController.canUseBasicContext()) deletedSavedIds.add(savedId)
+    pushController.onItemDeleted(savedId)
+  }
+  function hasMindboxDraft(): boolean {
+    if (editorChangePending || window['_mindboxDebounced'] || mindboxComposing) return true
+    const liveText = removeZWSP(editorText ?? '')
+    const box = textArea(-1)
+    const boxText = box ? removeZWSP(box.value ?? '') : liveText
+    if (boxText !== liveText && boxText !== '') return true
+    if (typeof window['_mindboxApplied'] === 'string' && removeZWSP(window['_mindboxApplied']) !== liveText) return true
+    if (window['_launch_fragment_done'] !== true) return liveText !== '' || boxText !== ''
+    const cur = currentState()
+    const held = removeZWSP(cur?.editorText ?? '')
+    if (liveText !== held) return true
+    return liveText.trim() !== '' && (cur as { final?: boolean } | null | undefined)?.final !== true
+  }
+  function hasTapBlocker(): boolean {
+    return (
+      hasMindboxDraft() ||
+      editingItems.length > 0 ||
+      items.some(item => item.editing || item.composing) ||
+      _modal_visible() ||
+      !!document.getElementById(SCROLLER_CHOOSER_ID)
+    )
+  }
+  function resolveNativeTapTarget(savedId: string): PushTapTargetResult {
+    if (hiddenIndex().byId.has(savedId) || deletedSavedIds.has(savedId)) return { kind: 'cancel' }
+    const mappedId = tempIdFromSavedId.get(savedId) ?? savedId
+    const idx = indexFromId.get(mappedId)
+    let matchCount = 0
+    for (const it of items) if (it.savedId === savedId) matchCount++
+    if (idx === undefined) return matchCount > 0 ? { kind: 'cancel' } : { kind: 'missing' }
+    const item = items[idx]
+    if (!item || item.hidden || item.savedId !== savedId || matchCount !== 1) return { kind: 'cancel' }
+    if (
+      deferredRemoteChanges.has(savedId) ||
+      fixedRemovalHolds.has(savedId) ||
+      !!item.remoteConflict ||
+      item.pendingRemoteBase != null ||
+      item.editing ||
+      item.composing ||
+      hasLocalIntent(item) ||
+      unsaved(item)
+    ) return { kind: 'cancel' }
+    return { kind: 'ready', localId: item.id }
+  }
+  function selectItemAsTap(localId: string): boolean {
+    const outer = inputCarried
+    const prevSelecting = selectingNativeTap
+    inputCarried = true
+    selectingNativeTap = true
+    try {
+      return selectItem(localId)
+    } finally {
+      selectingNativeTap = prevSelecting
+      inputCarried = outer
+    }
+  }
   const pushController = createNativePushController({
     ownerUid: PUBLISHER_UID,
     now: () => Date.now(),
+    monoNow: () => performance.now(),
     document: () => (isClient && document.defaultView === window ? document : null),
-    handler: () => (isClient ? readNativePushHandler(window, fixed) : null),
+    bridge: () => (isClient ? readNativePushBridge(window, fixed) : null),
     auth: () => (isClient && getAuth ? getAuth(firebase) : null),
     authStateReceived: () => authStateReceived,
     confirmedUid: () => confirmedUid,
@@ -7689,6 +7784,14 @@
     signedIn: () => signedin,
     isWritablePersonal: () => !fixed && !isSharedOrigin(hostname) && !admin && !anonymous && !readonly,
     pageReady: () => initialized && processed && !!window['_server_confirmed'],
+    notebookReady: () => initialized && processed,
+    launchDone: () => window['_launch_fragment_done'] === true,
+    serverConfirmed: () => window['_server_confirmed'] === true,
+    serverCurrent: () => window['_server_current'] === true,
+    serverCheck: () => (typeof window['_server_check'] === 'function' ? Promise.resolve(window['_server_check']()) : Promise.resolve(false)),
+    hasDraftOrEditorOrModal: hasTapBlocker,
+    resolveTapTarget: resolveNativeTapTarget,
+    selectTapTarget: selectItemAsTap,
     inBlockedLifecycle: () =>
       signingIn || signInRecovery || nativeSignIn !== null || pageRecovering() || reloading || reloading_after_restore ||
       nativeNeedsReload || clearingFirestoreCache || firestore_shutdown_prompted || ingressStopped,
@@ -7718,7 +7821,11 @@
     },
   })
   const onNativePushChange = () => pushController.onPushChangeEvent()
-  if (isClient) window.addEventListener(NATIVE_PUSH_EVENT, onNativePushChange)
+  const onNativePushTap = () => pushController.onPushTapEvent()
+  if (isClient) {
+    window.addEventListener(NATIVE_PUSH_EVENT, onNativePushChange)
+    window.addEventListener(NATIVE_PUSH_TAP_EVENT, onNativePushTap)
+  }
   onMount(() => {
     if (!nativeShellAtLoad || !document.documentElement.hasAttribute('data-mindpage-edges')) return
     const routeRefusal = (): RouteSwipeRefusal | null => {
@@ -10356,6 +10463,7 @@
       attr: _.cloneDeep(item.savedAttr),
       text: item.savingText ?? item.savedText, // use saving text if was saving
     }) // for /undelete
+    noteDeletedSavedId(savedId)
     if (!readonly && savedId) {
       // the item's hidden store goes with it, but only once THIS delete has resolved: a rejected
       // owner delete never cascades (it is logged, as before, and a store it leaves is reported
@@ -10703,6 +10811,7 @@
       item.pendingRemoteBase = null
       item.composing = false
       editingItems.push(index)
+      pushController.onBlockerStateChange()
       lastEditorChangeTime = 0 // disable debounce even if editor focused
       onEditorChange(editorText) // editing state (and possibly time) has changed
       // retreat to minimal hide index to focus on edited item
@@ -11242,6 +11351,7 @@
     // read as an edit of the whole item with nothing typed)
     items[index].editorText = items[index].text
     editingItems.push(index)
+    pushController.onBlockerStateChange()
   }
 
   // the selection of an item's open editor: its ends by raw characters (the ZWSPs aside) and its
@@ -11334,6 +11444,7 @@
     if (index === undefined) return
     const item = items[index]
     item.composing = composing
+    if (composing) pushController.onBlockerStateChange()
     if (!composing && item.pendingRemoteBase != null) {
       if (value !== undefined && item.editing) item.editorText = insertZWSP(value)
       if (item.editing) {
@@ -12415,6 +12526,7 @@
     window['_server_current'] = false // no further application will land (see src/live_signal.ts)
     syncSign.onStop()
     serverCheck?.stop()
+    pushController.onIngressStop()
     console.warn(`hidden ingress STOPPED for this page: ${reason} (reload to recover)`)
     ingressStopWaiters.stop(new Error(`hidden ingress stopped: ${reason}`)) // releases held delivery waiters
     // 0. the corpus first: a held server read or phrase prompt must release its caller, boundary
@@ -12584,6 +12696,7 @@
           if (!raisesLiveSignal({ applied: receipt, latest: latestReceipt, stopped: ingressStopped })) return
           window['_server_current'] = true
           syncSign.onApplied(receipt)
+          pushController.onTapStateChange()
           if (confirmsServer) hiddenPersistence.retryUnavailable()
         })
       if (wakeTrace && receipt.current)
@@ -13123,6 +13236,7 @@
     items.forEach(item => {
       if (!item.hidden) existing_ids.add(item.id)
     })
+    deletedSavedIds = new Set<string>()
     hiddenItems = new Map()
     hiddenItemsByName = new Map()
     storePublisher.clear()
@@ -13982,7 +14096,6 @@
             // awaited (v0/offline initialization must not block on it); ineligible modes return
             // not-ready synchronously inside; readiness is observable via __kdfReady for the
             // rollout checklist
-            if (!admin && confirmedUid === PUBLISHER_UID) void pushController.pull()
             if (!admin && kdfEnabled())
               kdfSession.acquire().then(
                 outcome => {
@@ -14027,6 +14140,10 @@
             else welcomePending = true
           }
           signInRecovery = false
+          if (action == 'apply_user' && !admin && confirmedUid === PUBLISHER_UID) {
+            void pushController.pull()
+            void pushController.pullTap()
+          }
           initFirebaseRealtime()
         },
         e => {
@@ -14389,6 +14506,7 @@
                     lastEditorChangeTime = 0 // disable debounce even if editor focused
                     // hideIndex++; // show one more item (skip this for remote add)
                     onEditorChange(editorText) // integrate new item at index 0
+                    if (deletedSavedIds.size > 0) deletedSavedIds.delete(doc.id)
                     requestHiddenCleanup() // an arriving owner can un-orphan a retained store
                     releaseFixedRemovalHold(doc.id, releaseSeq)
                   } else if (effectiveType == 'removed') {
@@ -14402,6 +14520,7 @@
                     }
                     // NOTE: remote remove is similar to deleteItem
                     // NOTE: document may be under temporary id if it was added locally
+                    noteDeletedSavedId(doc.id)
                     let index = indexFromId.get(tempIdFromSavedId.get(doc.id) ?? doc.id)
                     if (index === undefined) {
                       releaseFixedRemovalHold(doc.id, releaseSeq)
@@ -14440,6 +14559,7 @@
                     // this item's global_store (if any) just became an ORPHAN, with no hidden
                     // change to trigger reclassification — mark cleanup owed (see
                     // requestHiddenCleanup); an ADD can likewise un-orphan a retained store
+                    if (item.savedId && item.savedId !== doc.id) noteDeletedSavedId(item.savedId)
                     requestHiddenCleanup()
                     if (item.running || item.acting) notifyRunningChange()
                   } else if (effectiveType == 'modified') {
@@ -15234,6 +15354,7 @@
               launchStateOnEditorChange = false // (nothing is written where the address names nothing and no entry was kept)
             }
             window['_launch_fragment_done'] = true
+            pushController.onTapStateChange()
 
             // finalize dom, then evaluate _on_welcome on welcome items once the corpus SETTLED (see
             // settleCorpusForWelcome): not while a server confirmation is still due within the wait;
@@ -16736,6 +16857,10 @@
                   propagateArrowUpDownAtEdges={true}
                   {onEditorKeyDown}
                   onEdited={onEditorChange}
+                  onCompositionChange={c => {
+                    mindboxComposing = c
+                    if (c) pushController.onBlockerStateChange()
+                  }}
                   onFocused={onEditorFocused}
                   {onPastedImage}
                   onDone={onEditorDone}
@@ -16959,7 +17084,7 @@
   <Jumper size="20" unit="vw" color="#48f" duration="1.2s" />
 </div>
 
-<Modal bind:this={modal} {onPastedImage} />
+<Modal bind:this={modal} {onPastedImage} onShow={() => pushController.onBlockerStateChange()} />
 
 <!-- the note of a stop (noteStop) -->
 <div class="stop-note" class:visible={!!stopNote} role="status">{stopNote}</div>
@@ -17009,6 +17134,7 @@
   on:unhandledrejection={onError}
   on:resize={invalidateTopBand}
   on:popstate={onPopState}
+  on:hashchange={() => pushController.onNavigation()}
   on:beforeunload={onBeforeUnload}
   on:pageshow={e => {
     if (useNativeShellUi) nativePageHidden = false

@@ -7,6 +7,7 @@
   import { SCROLLER_MODE_ATTR } from '../scroller_trial'
   import type { FullAutoFill } from 'svelte/elements'
   export let onPastedImage = (url: string, file: File, size_handler = null) => {}
+  export let onShow = () => {}
 
   let content = ''
   let confirm = ''
@@ -143,6 +144,7 @@
           resetCopyState()
           pointerMoved = false
           _visible = true
+          onShow()
           keyAtShow = lastKeyDown
           lastActiveElement ??= document.activeElement
           ;(document.activeElement as HTMLElement)?.blur()

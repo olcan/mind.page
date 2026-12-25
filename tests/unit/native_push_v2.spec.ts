@@ -1,0 +1,1498 @@
+import { inspect } from 'node:util'
+import { expect, test } from '@playwright/test'
+import { importV1Key } from '../../src/crypto.js'
+import type { KdfSessionKeys } from '../../src/kdf_session.js'
+import {
+  NATIVE_PUSH_FIELD,
+  PUSH_MAX_CIPHERTEXT_CHARS,
+  PUSH_MAX_PLAINTEXT_BYTES,
+  PUSH_MESSAGES,
+  PUSH_TAP_READY_TTL_MS,
+  PUSH_TAP_TTL_MS,
+  createNativePushController,
+  formatPushStatus,
+  getNativePushBridge,
+  isValidAlertKey,
+  isValidPushItemId,
+  openPushRecord,
+  parseNativePushV2Reply,
+  parsePushRecord,
+  sealPushRecord,
+  serializePushRecord,
+  type NativePushBridge,
+  type NativePushHandler,
+  type NativePushRequest,
+  type PushProfileStore,
+  type PushTapTargetResult,
+} from '../../src/native_push.js'
+
+const OWNER = 'test-owner'
+const CLOCK = 1_800_000_000_000
+const SALT = 'BwcHBwcHBwcHBwcHBwcHBw=='
+const ID1 = '00000000-0000-4000-8000-000000000001'
+const ID2 = '00000000-0000-4000-8000-000000000002'
+const ID3 = '00000000-0000-4000-8000-000000000003'
+const TOK1 = '00ab'
+const TOK2 = '00cd'
+const KEY1_B64 = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8='
+const KEY2_B64 = 'AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA='
+const DELETE_SENTINEL = Symbol('deleteField')
+
+// Literal JSON examples from notes/design/mind_native_push.md §§5.2 & 5.4
+const WIRE_V1_EXAMPLE =
+  '{"v":1,"purpose":"mindpage.nativePush","uid":"test-owner","topic":"com.mind.page","environment":"production","enrollmentId":"00000000-0000-4000-8000-000000000001","registeredAtMs":1800000000000,"token":"00ab"}'
+const WIRE_V2_EXAMPLE =
+  '{"v":2,"purpose":"mindpage.nativePush","uid":"test-owner","topic":"com.mind.page","environment":"production","enrollmentId":"00000000-0000-4000-8000-000000000001","registeredAtMs":1800000000000,"token":"00ab","alertKey":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}'
+const LITERAL_TAP = Object.freeze({
+  tapId: ID2,
+  id: 'todo-123',
+  enrollmentId: ID1,
+  tappedAtMs: 1_800_000_010_000,
+  expiresAtMs: 1_800_000_040_000,
+})
+
+const makeKey = (byte: number) => importV1Key(new Uint8Array(32).fill(byte) as Uint8Array<ArrayBuffer>)
+const makeSessionKeys = async (byte = 7, uid = OWNER, salt = SALT): Promise<KdfSessionKeys> => ({
+  uid, salt, key: await makeKey(byte), v0Secret: 'synthetic-v0',
+})
+
+type Deferred<T = unknown> = { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void }
+function deferred<T = unknown>(): Deferred<T> {
+  let resolve!: (v: T) => void, reject!: (e: unknown) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+class FakeClock {
+  wallMs: number
+  monoMs: number
+  private nextId = 1
+  private timers = new Map<number, { dueMono: number; fn: () => void }>()
+  constructor(wallMs = CLOCK, monoMs = 10_000) { this.wallMs = wallMs; this.monoMs = monoMs }
+  setTimer = (fn: () => void, ms: number) => {
+    const id = this.nextId++
+    this.timers.set(id, { dueMono: this.monoMs + Math.max(0, ms), fn })
+    return id
+  }
+  clearTimer = (id: unknown) => { this.timers.delete(id as number) }
+  activeTimerCount = () => this.timers.size
+  advance(ms: number) {
+    this.wallMs += ms
+    this.monoMs += ms
+    this.fireDue()
+  }
+  // Simulates OS/JS timer suspension: clocks advance without firing timer callbacks yet.
+  suspend(ms: number) {
+    this.wallMs += ms
+    this.monoMs += ms
+  }
+  fireDue() {
+    while (true) {
+      let next: { id: number; dueMono: number; fn: () => void } | null = null
+      for (const [id, t] of this.timers) {
+        if (t.dueMono <= this.monoMs && (!next || t.dueMono < next.dueMono)) next = { id, ...t }
+      }
+      if (!next) return
+      this.timers.delete(next.id)
+      next.fn()
+    }
+  }
+}
+
+async function flushMicrotasks(n = 32) {
+  for (let i = 0; i < n; i++) await Promise.resolve()
+}
+
+async function makeV2Harness(init: {
+  version?: 1 | 2
+  clock?: FakeClock
+  doc?: Record<string, unknown> | null
+  sharedDoc?: { doc: Record<string, unknown> | null }
+  keyByte?: number
+  notebookReady?: boolean
+  launchDone?: boolean
+  serverConfirmed?: boolean
+  serverCurrent?: boolean
+} = {}) {
+  const clock = init.clock ?? new FakeClock(CLOCK, 10_000)
+  const version: 1 | 2 = init.version ?? 2
+  let docObj: object | null = { tag: 'doc-1' }
+  let currentUser: { uid: string } | null = { uid: OWNER }
+  let authObj: { currentUser: { uid: string } | null } | null = {
+    get currentUser() { return currentUser }, set currentUser(u) { currentUser = u },
+  }
+  let authStateReceived = true
+  let confirmedUid: string | null = OWNER
+  let actingUid: string | null = OWNER
+  let signedIn = true
+  let isWritablePersonal = true
+  let pageReady = true
+  let inBlockedLifecycle = false
+  let inSignOutOrDeparture = false
+  let kdfEnabled = true
+  let kdfGen = 1
+  let keys: KdfSessionKeys | null = await makeSessionKeys(init.keyByte ?? 7)
+  let notebookReady = init.notebookReady ?? true
+  let launchDone = init.launchDone ?? true
+  let serverConfirmed = init.serverConfirmed ?? true
+  let serverCurrent = init.serverCurrent ?? true
+  let hasBlocker = false
+  let hasBlockerFn = () => hasBlocker
+  let resolveTarget: (savedId: string) => PushTapTargetResult = id => ({ kind: 'ready', localId: `local-${id}` })
+  let serverCheckFn: () => Promise<boolean> = () => Promise.resolve(true)
+  const selectedIds: string[] = []
+  let serverCheckCalls = 0
+
+  const bridgeCalls: NativePushRequest[] = []
+  const counts = { status: 0, enable: 0, refresh: 0, disable: 0, takeTap: 0, claimTap: 0, readServer: 0, runTransaction: 0, txGet: 0, txUpdate: 0 }
+  const updates = { write: 0, delete: 0 }
+  let inFlight = 0
+  const idleCbs = new Set<() => void>()
+  const enter = () => { inFlight++ }
+  const leave = () => { if (--inFlight === 0 && idleCbs.size > 0) { const list = [...idleCbs]; idleCbs.clear(); for (const r of list) r() } }
+  const waitSettled = async () => {
+    while (true) {
+      if (inFlight > 0) await new Promise<void>(r => idleCbs.add(r))
+      await new Promise<void>(r => setImmediate(r))
+      if (inFlight === 0) return
+    }
+  }
+
+  let onBridge: (req: NativePushRequest) => unknown = req =>
+    req.op === 'status' ? Promise.resolve(version === 2 ? { state: 'off', mode: null } : { state: 'off' })
+      : req.op === 'disable' ? Promise.resolve({ disabled: true, enrollmentId: null })
+      : req.op === 'takeTap' ? Promise.resolve({ tap: null })
+      : req.op === 'claimTap' ? Promise.resolve({ claimed: false })
+      : Promise.resolve({ error: 'unavailable' })
+
+  const makeHandler = (): NativePushHandler => ({
+    postMessage(req: NativePushRequest) {
+      bridgeCalls.push({ ...req })
+      counts[req.op]++
+      enter()
+      let out: unknown
+      try { out = onBridge(req) } catch (e) { leave(); throw e }
+      try {
+        if (out && (typeof out === 'object' || typeof out === 'function') && typeof (out as { then?: unknown }).then === 'function') {
+          return Promise.resolve(out).finally(leave)
+        }
+      } catch {}
+      leave()
+      return out
+    },
+  })
+  let bridge: NativePushBridge | null = Object.freeze({ version, handler: makeHandler() })
+
+  const docBox = init.sharedDoc ?? { doc: init.doc === undefined ? { kdf: { v: 1, salt: SALT }, email: 'owner@test' } : init.doc }
+  let txGetHook: ((attempt: number, doc: Record<string, unknown> | null) => Promise<void> | void) | null = null
+  let txCommitHook: ((attempt: number, patch: Record<string, unknown>) => Promise<'retry' | 'ok' | 'fail'> | 'retry' | 'ok' | 'fail') | null = null
+
+  const profileStore: PushProfileStore = {
+    readServer: async () => {
+      counts.readServer++; enter()
+      try {
+        return { exists: docBox.doc !== null, data: docBox.doc ? { ...docBox.doc } : undefined, fromCache: false, hasPendingWrites: false }
+      } finally { leave() }
+    },
+    runTransaction: async (_uid, body) => {
+      counts.runTransaction++; enter()
+      try {
+        for (let attempt = 1; attempt <= 5; attempt++) {
+          let pendingPatch: { nativePushV1: unknown } | null = null
+          const res = await body({
+            get: async () => {
+              counts.txGet++
+              if (txGetHook) await txGetHook(attempt, docBox.doc)
+              return { exists: docBox.doc !== null, data: docBox.doc ? { ...docBox.doc } : undefined }
+            },
+            update: patch => {
+              counts.txUpdate++
+              if (patch.nativePushV1 === DELETE_SENTINEL) updates.delete++
+              else updates.write++
+              pendingPatch = patch
+            },
+          })
+          const applied = pendingPatch as { nativePushV1: unknown } | null
+          if (applied) {
+            const decision = txCommitHook ? await txCommitHook(attempt, applied) : 'ok'
+            if (decision === 'retry') continue
+            if (decision === 'fail') throw new Error('tx-commit-failed')
+            if (docBox.doc) {
+              if (applied.nativePushV1 === DELETE_SENTINEL) delete docBox.doc[NATIVE_PUSH_FIELD]
+              else docBox.doc[NATIVE_PUSH_FIELD] = applied.nativePushV1
+            }
+          }
+          return res
+        }
+        throw new Error('tx-too-many-retries')
+      } finally { leave() }
+    },
+    deleteSentinel: () => DELETE_SENTINEL,
+  }
+
+  const ctrl = createNativePushController({
+    ownerUid: OWNER,
+    now: () => clock.wallMs,
+    monoNow: () => clock.monoMs,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    document: () => docObj,
+    bridge: () => bridge,
+    auth: () => authObj,
+    authStateReceived: () => authStateReceived,
+    confirmedUid: () => confirmedUid,
+    actingUid: () => actingUid,
+    signedIn: () => signedIn,
+    isWritablePersonal: () => isWritablePersonal,
+    pageReady: () => pageReady,
+    inBlockedLifecycle: () => inBlockedLifecycle,
+    inSignOutOrDeparture: () => inSignOutOrDeparture,
+    kdfEnabled: () => kdfEnabled,
+    kdfGeneration: () => kdfGen,
+    kdfCurrent: () => keys,
+    profileStore,
+    notebookReady: () => notebookReady,
+    launchDone: () => launchDone,
+    serverConfirmed: () => serverConfirmed,
+    serverCurrent: () => serverCurrent,
+    serverCheck: () => { serverCheckCalls++; return serverCheckFn() },
+    hasDraftOrEditorOrModal: () => hasBlockerFn(),
+    resolveTapTarget: id => resolveTarget(id),
+    selectTapTarget: localId => { selectedIds.push(localId); return true },
+  })
+
+  return {
+    ctrl, clock, bridgeCalls, counts, updates, selectedIds,
+    get serverCheckCalls() { return serverCheckCalls },
+    get doc() { return docBox.doc }, set doc(d) { docBox.doc = d },
+    get keys() { return keys }, set keys(k) { keys = k },
+    set bridge(b: NativePushBridge | null) { bridge = b },
+    set docObj(d: object | null) { docObj = d },
+    set authObj(a: { currentUser: { uid: string } | null } | null) { authObj = a },
+    set currentUser(u: { uid: string } | null) { currentUser = u },
+    set authStateReceived(v: boolean) { authStateReceived = v },
+    set confirmedUid(v: string | null) { confirmedUid = v },
+    set actingUid(v: string | null) { actingUid = v },
+    set signedIn(v: boolean) { signedIn = v },
+    set isWritablePersonal(v: boolean) { isWritablePersonal = v },
+    set pageReady(v: boolean) { pageReady = v },
+    set inBlockedLifecycle(v: boolean) { inBlockedLifecycle = v },
+    set inSignOutOrDeparture(v: boolean) { inSignOutOrDeparture = v },
+    set kdfEnabled(v: boolean) { kdfEnabled = v },
+    set kdfGen(v: number) { kdfGen = v },
+    set notebookReady(v: boolean) { notebookReady = v },
+    set launchDone(v: boolean) { launchDone = v },
+    set serverConfirmed(v: boolean) { serverConfirmed = v },
+    set serverCurrent(v: boolean) { serverCurrent = v },
+    set hasBlocker(v: boolean) { hasBlocker = v },
+    setHasBlocker: (fn: () => boolean) => { hasBlockerFn = fn },
+    setResolveTarget: (fn: (id: string) => PushTapTargetResult) => { resolveTarget = fn },
+    setServerCheck: (fn: () => Promise<boolean>) => { serverCheckFn = fn },
+    setOnBridge: (fn: (req: NativePushRequest) => unknown) => { onBridge = fn },
+    setTxGetHook: (fn: typeof txGetHook) => { txGetHook = fn },
+    setTxCommitHook: (fn: typeof txCommitHook) => { txCommitHook = fn },
+    waitSettled,
+  }
+}
+
+test('5.2 codec: V1 & V2 literal examples, max 16-digit V2 size, alertKey & whole-string rejections', async () => {
+  expect(serializePushRecord({ uid: OWNER, enrollmentId: ID1, registeredAtMs: CLOCK, token: TOK1 }, CLOCK)).toBe(WIRE_V1_EXAMPLE)
+  expect(serializePushRecord({ v: 2, uid: OWNER, enrollmentId: ID1, registeredAtMs: CLOCK, token: TOK1, alertKey: KEY1_B64 }, CLOCK)).toBe(WIRE_V2_EXAMPLE)
+
+  const parsedV1 = parsePushRecord(WIRE_V1_EXAMPLE, OWNER, CLOCK)
+  expect(parsedV1).toEqual({
+    v: 1, purpose: 'mindpage.nativePush', uid: OWNER, topic: 'com.mind.page', environment: 'production',
+    enrollmentId: ID1, registeredAtMs: CLOCK, token: TOK1,
+  })
+  const parsedV2 = parsePushRecord(WIRE_V2_EXAMPLE, OWNER, CLOCK)
+  expect(parsedV2).toEqual({
+    v: 2, purpose: 'mindpage.nativePush', uid: OWNER, topic: 'com.mind.page', environment: 'production',
+    enrollmentId: ID1, registeredAtMs: CLOCK, token: TOK1, alertKey: KEY1_B64,
+  })
+
+  // Sealed 1! round-trip for both V1 and V2
+  const key = await makeKey(7)
+  const cipherV1 = await sealPushRecord({ v: 1, uid: OWNER, enrollmentId: ID1, registeredAtMs: CLOCK, token: TOK1 }, key, CLOCK)
+  const cipherV2 = await sealPushRecord({ v: 2, uid: OWNER, enrollmentId: ID1, registeredAtMs: CLOCK, token: TOK1, alertKey: KEY1_B64 }, key, CLOCK)
+  expect(await openPushRecord(cipherV1, OWNER, key, CLOCK)).toEqual(parsedV1)
+  expect(await openPushRecord(cipherV2, OWNER, key, CLOCK)).toEqual(parsedV2)
+
+  // Max V2 sizes from §5.2: 128-char uid, 2048-char hex token, 44-char alertKey, 16-digit safe int timestamp = 2,432 bytes / 3,290 framed chars
+  const maxUid = 'a'.repeat(128), maxTok = '0f'.repeat(1024)
+  const maxPlain = serializePushRecord({ v: 2, uid: maxUid, enrollmentId: ID1, registeredAtMs: Number.MAX_SAFE_INTEGER, token: maxTok, alertKey: KEY1_B64 }, Number.MAX_SAFE_INTEGER)
+  expect(new TextEncoder().encode(maxPlain).length).toBe(2_432)
+  expect(maxPlain.length).toBeLessThanOrEqual(PUSH_MAX_PLAINTEXT_BYTES)
+  const maxCipher = await sealPushRecord({ v: 2, uid: maxUid, enrollmentId: ID1, registeredAtMs: Number.MAX_SAFE_INTEGER, token: maxTok, alertKey: KEY1_B64 }, key, Number.MAX_SAFE_INTEGER)
+  expect(maxCipher.length).toBe(3_290)
+  expect(maxCipher.length).toBeLessThanOrEqual(PUSH_MAX_CIPHERTEXT_CHARS)
+  expect((await openPushRecord(maxCipher, maxUid, key, Number.MAX_SAFE_INTEGER))?.v).toBe(2)
+
+  // alertKey validation: canonical 44-char padded Base64 decoding to 32 bytes with zeroed trailing pad bits
+  expect(isValidAlertKey(KEY1_B64)).toBe(true)
+  for (const badKey of [
+    '', 'AA==', KEY1_B64.slice(0, 43), `${KEY1_B64}=`, `${KEY1_B64}\n`,
+    'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9=', // non-zero trailing pad bits (9 instead of 8)
+    'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8',  // unpadded
+    'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh-_', // URL-safe base64
+    ` ${KEY1_B64}`, `${KEY1_B64} `,
+    Buffer.alloc(31, 1).toString('base64'),
+    Buffer.alloc(33, 1).toString('base64'),
+  ]) {
+    expect(isValidAlertKey(badKey), `bad alertKey ${JSON.stringify(badKey)}`).toBe(false)
+    expect(() => serializePushRecord({ v: 2, uid: OWNER, enrollmentId: ID1, registeredAtMs: CLOCK, token: TOK1, alertKey: badKey }, CLOCK)).toThrow()
+  }
+
+  // V1 forbids alertKey; V2 requires alertKey; exact key order, duplicates, float v, trailing newlines rejected
+  expect(() => serializePushRecord({ v: 1, uid: OWNER, enrollmentId: ID1, registeredAtMs: CLOCK, token: TOK1, alertKey: KEY1_B64 } as unknown as Parameters<typeof serializePushRecord>[0], CLOCK)).toThrow()
+  for (const bad of [
+    WIRE_V1_EXAMPLE.replace('}', `,"alertKey":"${KEY1_B64}"}`), // V1 with alertKey
+    WIRE_V2_EXAMPLE.replace(`,"alertKey":"${KEY1_B64}"`, ''),    // V2 missing alertKey
+    WIRE_V2_EXAMPLE.replace('"v":2', '"v":2.0'),
+    WIRE_V2_EXAMPLE.replace('"v":2', '"v":"2"'),
+    WIRE_V2_EXAMPLE.replace('"v":2', '"v":true'),
+    WIRE_V2_EXAMPLE.replace('"v":2', '"v":3'),
+    // Reordered keys (alertKey before token)
+    `{"v":2,"purpose":"mindpage.nativePush","uid":"test-owner","topic":"com.mind.page","environment":"production","enrollmentId":"${ID1}","registeredAtMs":${CLOCK},"alertKey":"${KEY1_B64}","token":"${TOK1}"}`,
+    // Duplicate key
+    WIRE_V2_EXAMPLE.replace('}', `,"alertKey":"${KEY1_B64}"}`),
+    // Trailing newline inside string fields
+    WIRE_V2_EXAMPLE.replace(`"${ID1}"`, `"${ID1}\\n"`),
+    WIRE_V2_EXAMPLE.replace(`"${TOK1}"`, `"${TOK1}\\n"`),
+    WIRE_V2_EXAMPLE.replace(`"${KEY1_B64}"`, `"${KEY1_B64}\\n"`),
+    `${WIRE_V2_EXAMPLE}\n`,
+  ]) {
+    expect(parsePushRecord(bad, OWNER, CLOCK), `reject ${bad}`).toBeNull()
+  }
+})
+
+test('5.4 bridge selection & literal V2 JSON examples and strict reply validation', () => {
+  const h1: NativePushHandler = { postMessage: () => Promise.resolve({ state: 'off' }) }
+  const h2: NativePushHandler = { postMessage: () => Promise.resolve({ state: 'off', mode: null }) }
+  expect(getNativePushBridge({ href: 'https://olcan.com/', isTopLevel: true, handlerV2: h2, handlerV1: h1 })).toEqual({ version: 2, handler: h2 })
+  expect(getNativePushBridge({ href: 'https://olcan.com/', isTopLevel: true, handlerV2: undefined, handlerV1: h1 })).toEqual({ version: 1, handler: h1 })
+  expect(getNativePushBridge({ href: 'https://olcan.com/', isTopLevel: true, handlerV2: null, handlerV1: h1 })).toEqual({ version: 1, handler: h1 })
+  // Broken non-null V2 handler must NOT silently fall back to V1
+  expect(getNativePushBridge({ href: 'https://olcan.com/', isTopLevel: true, handlerV2: {}, handlerV1: h1 })).toBeNull()
+
+  // Literal §5.4 examples
+  expect(parseNativePushV2Reply('status', JSON.parse('{"state":"ready","mode":"v2"}'), CLOCK)).toEqual({ ok: true, state: 'ready', mode: 'v2' })
+  expect(parseNativePushV2Reply('status', JSON.parse('{"state":"off","mode":null}'), CLOCK)).toEqual({ ok: true, state: 'off', mode: null })
+  expect(parseNativePushV2Reply('status', { state: 'failed', mode: 'v2' }, CLOCK)).toEqual({ ok: true, state: 'failed', mode: 'v2' })
+  expect(parseNativePushV2Reply('status', { state: 'registering', mode: 'v1' }, CLOCK)).toEqual({ ok: true, state: 'registering', mode: 'v1' })
+  expect(parseNativePushV2Reply('status', { state: 'denied', mode: null }, CLOCK)).toEqual({ ok: true, state: 'denied', mode: null })
+  for (const badStatus of [
+    { state: 'ready' }, { state: 'off' }, { state: 'ready', mode: null }, { state: 'failed', mode: null },
+    { state: 'registering', mode: null }, { state: 'off', mode: 'v2' }, { state: 'denied', mode: 'v1' },
+    { state: 'ready', mode: 'v3' }, { state: 'ready', mode: 'v2', extra: 1 },
+  ]) {
+    expect(parseNativePushV2Reply('status', badStatus, CLOCK), JSON.stringify(badStatus)).toEqual({ ok: false, error: 'malformed' })
+  }
+
+  expect(
+    parseNativePushV2Reply('enable', JSON.parse('{"enrollmentId":"00000000-0000-4000-8000-000000000001","token":"00ab","registeredAtMs":1800000000000,"alertKey":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}'), CLOCK),
+  ).toEqual({ ok: true, tuple: { enrollmentId: ID1, token: TOK1, registeredAtMs: CLOCK, alertKey: KEY1_B64 } })
+  expect(parseNativePushV2Reply('enable', { enrollmentId: ID1, token: TOK1, registeredAtMs: CLOCK }, CLOCK)).toEqual({ ok: false, error: 'malformed' })
+  expect(parseNativePushV2Reply('enable', { enrollmentId: ID1, token: TOK1, registeredAtMs: CLOCK, alertKey: KEY1_B64, mode: 'v2' }, CLOCK)).toEqual({ ok: false, error: 'malformed' })
+
+  expect(
+    parseNativePushV2Reply('refresh', JSON.parse('{"enrollmentId":"00000000-0000-4000-8000-000000000001","token":"00ab","registeredAtMs":1800000000000,"mode":"v2"}'), CLOCK),
+  ).toEqual({ ok: true, tuple: { enrollmentId: ID1, token: TOK1, registeredAtMs: CLOCK, mode: 'v2' } })
+  expect(
+    parseNativePushV2Reply('refresh', JSON.parse('{"enrollmentId":"00000000-0000-4000-8000-000000000001","token":"00ab","registeredAtMs":1800000000000,"mode":"v1"}'), CLOCK),
+  ).toEqual({ ok: true, tuple: { enrollmentId: ID1, token: TOK1, registeredAtMs: CLOCK, mode: 'v1' } })
+  expect(parseNativePushV2Reply('refresh', { enrollmentId: ID1, token: TOK1, registeredAtMs: CLOCK }, CLOCK)).toEqual({ ok: false, error: 'malformed' })
+  expect(parseNativePushV2Reply('refresh', { enrollmentId: ID1, token: TOK1, registeredAtMs: CLOCK, mode: null }, CLOCK)).toEqual({ ok: false, error: 'malformed' })
+  expect(parseNativePushV2Reply('refresh', { enrollmentId: ID1, token: TOK1, registeredAtMs: CLOCK, alertKey: KEY1_B64 }, CLOCK)).toEqual({ ok: false, error: 'malformed' })
+
+  expect(parseNativePushV2Reply('disable', JSON.parse('{"disabled":true,"enrollmentId":"00000000-0000-4000-8000-000000000001"}'), CLOCK)).toEqual({ ok: true, disabled: true, enrollmentId: ID1 })
+
+  const tapNow = LITERAL_TAP.tappedAtMs
+  expect(
+    parseNativePushV2Reply('takeTap', JSON.parse('{"tap":{"tapId":"00000000-0000-4000-8000-000000000002","id":"todo-123","enrollmentId":"00000000-0000-4000-8000-000000000001","tappedAtMs":1800000010000,"expiresAtMs":1800000040000}}'), tapNow),
+  ).toEqual({ ok: true, tap: LITERAL_TAP })
+  expect(parseNativePushV2Reply('takeTap', JSON.parse('{"tap":null}'), tapNow)).toEqual({ ok: true, tap: null })
+  // Strict 30 s clock: no future skew, exact 30,000 ms delta, expiresAtMs exclusive
+  expect(parseNativePushV2Reply('takeTap', { tap: LITERAL_TAP }, LITERAL_TAP.tappedAtMs - 1)).toEqual({ ok: false, error: 'malformed' })
+  expect(parseNativePushV2Reply('takeTap', { tap: LITERAL_TAP }, LITERAL_TAP.expiresAtMs)).toEqual({ ok: false, error: 'malformed' })
+  expect(parseNativePushV2Reply('takeTap', { tap: LITERAL_TAP }, LITERAL_TAP.expiresAtMs - 1)).toEqual({ ok: true, tap: LITERAL_TAP })
+  expect(parseNativePushV2Reply('takeTap', { tap: { ...LITERAL_TAP, expiresAtMs: LITERAL_TAP.tappedAtMs + PUSH_TAP_TTL_MS + 1 } }, tapNow)).toEqual({ ok: false, error: 'malformed' })
+  expect(parseNativePushV2Reply('takeTap', { tap: { ...LITERAL_TAP, id: 'todo-123\n' } }, tapNow)).toEqual({ ok: false, error: 'malformed' })
+  expect(parseNativePushV2Reply('takeTap', { tap: { ...LITERAL_TAP, id: 'a'.repeat(65) } }, tapNow)).toEqual({ ok: false, error: 'malformed' })
+  expect(parseNativePushV2Reply('takeTap', { tap: { ...LITERAL_TAP, label: 'leak' } }, tapNow)).toEqual({ ok: false, error: 'malformed' })
+  expect(isValidPushItemId('todo-123')).toBe(true)
+  expect(isValidPushItemId('todo-123\n')).toBe(false)
+  expect(isValidPushItemId('')).toBe(false)
+
+  expect(parseNativePushV2Reply('claimTap', JSON.parse('{"claimed":true}'), tapNow)).toEqual({ ok: true, claimed: true })
+  expect(parseNativePushV2Reply('claimTap', JSON.parse('{"claimed":false}'), tapNow)).toEqual({ ok: true, claimed: false })
+  expect(parseNativePushV2Reply('claimTap', JSON.parse('{"error":"denied"}'), tapNow)).toEqual({ ok: false, error: 'denied' })
+  expect(parseNativePushV2Reply('claimTap', { claimed: 1 }, tapNow)).toEqual({ ok: false, error: 'malformed' })
+})
+
+test('5.4 compatibility matrix: V2 enable/refresh/status, V1-on-V2-shell, old-shell V2 guards, no V1 fallback on V2 error', async () => {
+  // 1. New page + new shell: V2 enable -> V2 refresh preserves alertKey -> status checks version/mode -> repeatable off cleans V2
+  const h = await makeV2Harness({ version: 2 })
+  let state: 'off' | 'ready' | 'failed' = 'off'
+  let tok = TOK1, regMs = CLOCK
+  h.setOnBridge(req => {
+    if (req.op === 'status') return Promise.resolve(state === 'off' ? { state: 'off', mode: null } : { state, mode: 'v2' })
+    if (req.op === 'enable') { state = 'ready'; return Promise.resolve({ enrollmentId: ID1, token: tok, registeredAtMs: regMs, alertKey: KEY1_B64 }) }
+    if (req.op === 'refresh') return Promise.resolve({ enrollmentId: ID1, token: tok, registeredAtMs: regMs, mode: 'v2' })
+    if (req.op === 'disable') { state = 'off'; return Promise.resolve({ disabled: true, enrollmentId: ID1 }) }
+    return Promise.resolve({ tap: null })
+  })
+  expect(await h.ctrl.enable()).toBe(PUSH_MESSAGES.enrolledSealed)
+  const rec1 = await openPushRecord(h.doc![NATIVE_PUSH_FIELD], OWNER, h.keys!.key, CLOCK)
+  expect(rec1).toEqual({
+    v: 2, purpose: 'mindpage.nativePush', uid: OWNER, topic: 'com.mind.page', environment: 'production',
+    enrollmentId: ID1, registeredAtMs: CLOCK, token: TOK1, alertKey: KEY1_B64,
+  })
+  expect(await h.ctrl.status()).toBe(formatPushStatus('ready', 'matched', { mode: 'v2' }))
+
+  // Refresh updates token & timestamp while preserving alertKey
+  tok = TOK2; regMs = CLOCK + 5_000
+  await h.ctrl.pull()
+  const rec2 = await openPushRecord(h.doc![NATIVE_PUSH_FIELD], OWNER, h.keys!.key, CLOCK + 5_000)
+  expect(rec2?.v).toBe(2)
+  expect(rec2?.token).toBe(TOK2)
+  expect(rec2?.registeredAtMs).toBe(CLOCK + 5_000)
+  expect(rec2?.v === 2 ? rec2.alertKey : null).toBe(KEY1_B64)
+  expect(await h.ctrl.status()).toBe(formatPushStatus('ready', 'matched', { mode: 'v2' }))
+
+  // Failed V2 key state reports failed (sealed) and blocks enable until off
+  state = 'failed'
+  expect(await h.ctrl.status()).toBe(formatPushStatus('failed', 'Entry present, match unverified', { mode: 'v2', accountMode: 'v2' }))
+  expect(await h.ctrl.enable()).toBe(PUSH_MESSAGES.runOffFirst)
+
+  // Repeatable off cleans up V2 record
+  expect(await h.ctrl.disableExplicit()).toBe(PUSH_MESSAGES.offSaved)
+  await h.waitSettled()
+  expect(h.doc![NATIVE_PUSH_FIELD]).toBeUndefined()
+  expect(await h.ctrl.status()).toBe(formatPushStatus('off', 'absent'))
+
+  // 2. Refresh NEVER creates when slot is absent (V2 and V1)
+  const hNoCreate = await makeV2Harness({ version: 2 })
+  hNoCreate.setOnBridge(req =>
+    req.op === 'status' ? Promise.resolve({ state: 'ready', mode: 'v2' })
+      : req.op === 'refresh' ? Promise.resolve({ enrollmentId: ID1, token: TOK1, registeredAtMs: CLOCK + 5_000, mode: 'v2' })
+      : Promise.resolve({ tap: null }),
+  )
+  await hNoCreate.ctrl.pull()
+  await hNoCreate.waitSettled()
+  expect(hNoCreate.counts.txUpdate, 'refresh must never create absent V2 slot').toBe(0)
+  expect(hNoCreate.doc![NATIVE_PUSH_FIELD]).toBeUndefined()
+
+  const hNoCreateV1 = await makeV2Harness({ version: 1 })
+  hNoCreateV1.setOnBridge(req =>
+    req.op === 'status' ? Promise.resolve({ state: 'ready' })
+      : Promise.resolve({ enrollmentId: ID1, token: TOK1, registeredAtMs: CLOCK + 5_000 }),
+  )
+  await hNoCreateV1.ctrl.pull()
+  await hNoCreateV1.waitSettled()
+  expect(hNoCreateV1.counts.txUpdate, 'refresh must never create absent V1 slot').toBe(0)
+  expect(hNoCreateV1.doc![NATIVE_PUSH_FIELD]).toBeUndefined()
+
+  // 3. New page + new shell with existing V1 enrollment: stays V1, refreshes V1, detects V2 slot as different
+  const hLegacyOnV2 = await makeV2Harness({ version: 2 })
+  const v1Cipher = await sealPushRecord({ v: 1, uid: OWNER, enrollmentId: ID1, registeredAtMs: CLOCK, token: TOK1 }, hLegacyOnV2.keys!.key, CLOCK)
+  hLegacyOnV2.doc![NATIVE_PUSH_FIELD] = v1Cipher
+  hLegacyOnV2.setOnBridge(req =>
+    req.op === 'status' ? Promise.resolve({ state: 'ready', mode: 'v1' })
+      : req.op === 'refresh' ? Promise.resolve({ enrollmentId: ID1, token: TOK2, registeredAtMs: CLOCK + 5_000, mode: 'v1' })
+      : Promise.resolve({ tap: null }),
+  )
+  await hLegacyOnV2.ctrl.pull()
+  await hLegacyOnV2.waitSettled()
+  const refreshedV1 = await openPushRecord(hLegacyOnV2.doc![NATIVE_PUSH_FIELD], OWNER, hLegacyOnV2.keys!.key, CLOCK + 5_000)
+  expect(refreshedV1?.v).toBe(1)
+  expect(refreshedV1?.token).toBe(TOK2)
+  expect(await hLegacyOnV2.ctrl.status()).toBe(formatPushStatus('ready', 'matched', { mode: 'v1' }))
+  // If server holds V2 with same tuple, status reports different (sealed) because mode != version
+  hLegacyOnV2.doc![NATIVE_PUSH_FIELD] = await sealPushRecord(
+    { v: 2, uid: OWNER, enrollmentId: ID1, registeredAtMs: CLOCK + 5_000, token: TOK2, alertKey: KEY1_B64 },
+    hLegacyOnV2.keys!.key, CLOCK + 5_000,
+  )
+  expect(await hLegacyOnV2.ctrl.status()).toBe(formatPushStatus('ready', 'different', { mode: 'v1', accountMode: 'v2' }))
+
+  // 4. New page + old shell (V2 absent, V1 present): refuses V1 replacing V2, refuses V1 refreshing V2, cleans V2 on off, 0 tap ops
+  const hOld = await makeV2Harness({ version: 1 })
+  const sealedV2 = await sealPushRecord({ v: 2, uid: OWNER, enrollmentId: ID1, registeredAtMs: CLOCK - 10_000, token: TOK1, alertKey: KEY1_B64 }, hOld.keys!.key, CLOCK)
+  hOld.doc![NATIVE_PUSH_FIELD] = sealedV2
+  hOld.setOnBridge(req =>
+    req.op === 'status' ? Promise.resolve({ state: 'off' })
+      : req.op === 'enable' ? Promise.resolve({ enrollmentId: ID2, token: TOK2, registeredAtMs: CLOCK })
+      : req.op === 'refresh' ? Promise.resolve({ enrollmentId: ID1, token: TOK2, registeredAtMs: CLOCK })
+      : Promise.resolve({ disabled: true, enrollmentId: ID1 }),
+  )
+  expect(await hOld.ctrl.enable()).toBe(PUSH_MESSAGES.updateAppToReplaceSealed)
+  expect(hOld.counts.enable, 'refuses V1 replacement of V2 BEFORE native consent').toBe(0)
+  expect(hOld.counts.txUpdate, 'refuses V1 replacement of V2 with 0 writes').toBe(0)
+  expect(hOld.doc![NATIVE_PUSH_FIELD], 'V2 slot preserved verbatim').toBe(sealedV2)
+
+  // Old shell never refreshes or overwrites a V2 server record
+  hOld.setOnBridge(req =>
+    req.op === 'status' ? Promise.resolve({ state: 'ready' })
+      : req.op === 'refresh' ? Promise.resolve({ enrollmentId: ID1, token: TOK2, registeredAtMs: CLOCK })
+      : Promise.resolve({ disabled: true, enrollmentId: ID1 }),
+  )
+  await hOld.ctrl.pull()
+  await hOld.waitSettled()
+  expect(hOld.counts.txUpdate, 'old shell must never refresh V2 record').toBe(0)
+  expect(hOld.doc![NATIVE_PUSH_FIELD]).toBe(sealedV2)
+
+  // Old shell never sends takeTap or claimTap
+  await hOld.ctrl.pullTap()
+  hOld.ctrl.onPushTapEvent()
+  hOld.ctrl.onVisibleReturn()
+  await hOld.waitSettled()
+  expect(hOld.counts.takeTap + hOld.counts.claimTap).toBe(0)
+
+  // Old shell /_push off still cleans matching V2 slot
+  expect(await hOld.ctrl.disableExplicit()).toBe(PUSH_MESSAGES.offSaved)
+  await hOld.waitSettled()
+  expect(hOld.doc![NATIVE_PUSH_FIELD]).toBeUndefined()
+
+  // 5. V2 error never falls back to V1
+  let v1Calls = 0
+  const v1Spy: NativePushHandler = { postMessage: () => { v1Calls++; return Promise.resolve({ state: 'off' }) } }
+  const v2Fail: NativePushHandler = { postMessage: () => Promise.resolve({ error: 'failed' }) }
+  const hNoFallback = await makeV2Harness({ version: 2 })
+  hNoFallback.bridge = getNativePushBridge({ href: 'https://olcan.com/', isTopLevel: true, handlerV2: v2Fail, handlerV1: v1Spy })
+  expect(await hNoFallback.ctrl.status()).toBe(formatPushStatus('unknown', 'unverified'))
+  expect(await hNoFallback.ctrl.enable()).toBe(PUSH_MESSAGES.enrollmentUnconfirmed)
+  expect(await hNoFallback.ctrl.disableExplicit()).toBe(PUSH_MESSAGES.stopFailed)
+  await hNoFallback.ctrl.pullTap()
+  expect(v1Calls, 'mindPagePushV1 must never be called on a mindPagePushV2 error').toBe(0)
+})
+
+test('5.4 competing write held across confirmation (replacement bytes survive) & both sides of enqueue on stop', async () => {
+  // 1. Competing write held across native confirmation -> Window B's replacement bytes survive
+  const h1 = await makeV2Harness({ version: 2 })
+  const oldV1 = await sealPushRecord({ v: 1, uid: OWNER, enrollmentId: ID1, registeredAtMs: CLOCK - 10_000, token: TOK1 }, h1.keys!.key, CLOCK)
+  h1.doc![NATIVE_PUSH_FIELD] = oldV1
+  const enableEntered = deferred<void>(), enableGate = deferred<unknown>()
+  h1.setOnBridge(req =>
+    req.op === 'status' ? Promise.resolve({ state: 'off', mode: null })
+      : req.op === 'enable' ? (enableEntered.resolve(), enableGate.promise)
+      : Promise.resolve({ tap: null }),
+  )
+  const onP = h1.ctrl.enable()
+  await enableEntered.promise
+  const replacementBytes = await sealPushRecord(
+    { v: 2, uid: OWNER, enrollmentId: ID3, registeredAtMs: CLOCK - 1_000, token: TOK2, alertKey: KEY2_B64 },
+    h1.keys!.key, CLOCK,
+  )
+  h1.doc![NATIVE_PUSH_FIELD] = replacementBytes
+  enableGate.resolve({ enrollmentId: ID2, token: TOK1, registeredAtMs: CLOCK, alertKey: KEY1_B64 })
+  expect(await onP).toBe(PUSH_MESSAGES.enrollmentUnconfirmed)
+  expect(h1.counts.txUpdate, 'competing write prevents tx.update').toBe(0)
+  expect(h1.doc![NATIVE_PUSH_FIELD], 'replacement bytes survive intact').toBe(replacementBytes)
+
+  // 2. Refresh transaction retry observes raw slot change -> aborts and preserves replacement bytes
+  const hRefRetry = await makeV2Harness({ version: 2 })
+  const baseV2 = await sealPushRecord({ v: 2, uid: OWNER, enrollmentId: ID1, registeredAtMs: CLOCK - 5_000, token: TOK1, alertKey: KEY1_B64 }, hRefRetry.keys!.key, CLOCK)
+  hRefRetry.doc![NATIVE_PUSH_FIELD] = baseV2
+  hRefRetry.setOnBridge(req =>
+    req.op === 'status' ? Promise.resolve({ state: 'ready', mode: 'v2' })
+      : req.op === 'refresh' ? Promise.resolve({ enrollmentId: ID1, token: TOK2, registeredAtMs: CLOCK, mode: 'v2' })
+      : Promise.resolve({ tap: null }),
+  )
+  const replDuringRetry = await sealPushRecord({ v: 2, uid: OWNER, enrollmentId: ID1, registeredAtMs: CLOCK - 1_000, token: TOK2, alertKey: KEY2_B64 }, hRefRetry.keys!.key, CLOCK)
+  hRefRetry.setTxCommitHook(attempt => {
+    if (attempt === 1) { hRefRetry.doc![NATIVE_PUSH_FIELD] = replDuringRetry; return 'retry' }
+    return 'ok'
+  })
+  await hRefRetry.ctrl.pull()
+  await hRefRetry.waitSettled()
+  expect(hRefRetry.counts.txGet).toBe(2)
+  expect(hRefRetry.counts.txUpdate).toBe(1) // attempt 2 aborted before tx.update
+  expect(hRefRetry.doc![NATIVE_PUSH_FIELD]).toBe(replDuringRetry)
+
+  // 3a. Stop BEFORE enqueue (held at tx.get): invalidation prevents tx.update
+  const hPre = await makeV2Harness({ version: 2 })
+  const getEntered = deferred<void>(), getGate = deferred<void>()
+  let preState: 'off' | 'ready' = 'off'
+  hPre.setOnBridge(req => {
+    if (req.op === 'status') return Promise.resolve(preState === 'off' ? { state: 'off', mode: null } : { state: 'ready', mode: 'v2' })
+    if (req.op === 'enable') { preState = 'ready'; return Promise.resolve({ enrollmentId: ID1, token: TOK1, registeredAtMs: CLOCK, alertKey: KEY1_B64 }) }
+    preState = 'off'; return Promise.resolve({ disabled: true, enrollmentId: ID1 })
+  })
+  let gatedGet = false
+  hPre.setTxGetHook(async () => { if (!gatedGet) { gatedGet = true; getEntered.resolve(); await getGate.promise } })
+  const onPre = hPre.ctrl.enable()
+  await getEntered.promise
+  expect(await hPre.ctrl.disableExplicit()).toBe(PUSH_MESSAGES.offSaved)
+  getGate.resolve()
+  expect(await onPre).toBeNull()
+  await hPre.waitSettled()
+  expect(hPre.counts.txUpdate, 'stop before enqueue prevents tx.update').toBe(0)
+  expect(hPre.doc![NATIVE_PUSH_FIELD]).toBeUndefined()
+
+  // 3b. Stop AFTER enqueue (tx.update already submitted, commit held): stale completion rejected, online cleanup removes matching V2 slot
+  const hPost = await makeV2Harness({ version: 2 })
+  const commitEntered = deferred<void>(), commitGate = deferred<'ok'>()
+  hPost.setOnBridge(req =>
+    req.op === 'status' ? Promise.resolve({ state: 'off', mode: null })
+      : req.op === 'enable' ? Promise.resolve({ enrollmentId: ID1, token: TOK1, registeredAtMs: CLOCK, alertKey: KEY1_B64 })
+      : Promise.resolve({ disabled: true, enrollmentId: ID1 }),
+  )
+  let gatedCommit = false
+  hPost.setTxCommitHook(async () => { if (!gatedCommit) { gatedCommit = true; commitEntered.resolve(); return commitGate.promise } return 'ok' })
+  const onPost = hPost.ctrl.enable()
+  await commitEntered.promise
+  expect(hPost.updates.write).toBe(1)
+  expect(await hPost.ctrl.disableExplicit()).toBe(PUSH_MESSAGES.offSaved)
+  commitGate.resolve('ok')
+  expect(await onPost, 'stale enable completion rejected as null').toBeNull()
+  await hPost.waitSettled()
+  expect(hPost.updates.delete, 'online cleanup removes matching V2 slot').toBe(1)
+  expect(hPost.doc![NATIVE_PUSH_FIELD]).toBeUndefined()
+})
+
+test('5.4/5.6 worked two-window revocation case (Window B stops while Window A waits) & positive claimTap + busy independence', async () => {
+  // Shared fake shell matching the worked example in §5.4 literally
+  const clock = new FakeClock(1_800_000_010_000, 50_000)
+  const sharedDoc = { doc: { kdf: { v: 1, salt: SALT }, email: 'owner@test' } as Record<string, unknown> | null }
+  let consentEnabled = true
+  let pendingTap: typeof LITERAL_TAP | null = LITERAL_TAP
+  let receipt: { tapId: string; owner: 'A' | 'B' } | null = null
+
+  const makeWindowBridge = (win: 'A' | 'B') => (req: NativePushRequest) => {
+    if (req.op === 'status') return Promise.resolve(consentEnabled ? { state: 'ready', mode: 'v2' } : { state: 'off', mode: null })
+    if (req.op === 'disable') {
+      consentEnabled = false
+      pendingTap = null
+      receipt = null
+      return Promise.resolve({ disabled: true, enrollmentId: ID1 })
+    }
+    if (req.op === 'takeTap') {
+      if (!consentEnabled) return Promise.resolve({ error: 'unavailable' })
+      if (win === 'A' && pendingTap) {
+        const out = pendingTap
+        pendingTap = null
+        receipt = { tapId: out.tapId, owner: 'A' }
+        return Promise.resolve({ tap: out })
+      }
+      return Promise.resolve({ tap: null })
+    }
+    if (req.op === 'claimTap') {
+      if (consentEnabled && receipt && receipt.owner === win && receipt.tapId === req.tapId) {
+        receipt = null
+        return Promise.resolve({ claimed: true })
+      }
+      return Promise.resolve({ claimed: false })
+    }
+    return Promise.resolve({ error: 'unavailable' })
+  }
+
+  const winA = await makeV2Harness({ version: 2, clock, sharedDoc })
+  const winB = await makeV2Harness({ version: 2, clock, sharedDoc })
+  winA.setOnBridge(makeWindowBridge('A'))
+  winB.setOnBridge(makeWindowBridge('B'))
+
+  // Step 1-2: Window A wakes and pulls literal tap; _server_check() held
+  const checkGate = deferred<boolean>()
+  winA.setServerCheck(() => checkGate.promise)
+  winA.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(winA.counts.takeTap).toBe(1)
+  expect(winA.serverCheckCalls).toBe(1)
+  expect(winB.counts.takeTap).toBe(0)
+
+  // Step 3: Window B stops push -> shell invalidates Window A's handed-out receipt
+  expect(await winB.ctrl.disableExplicit()).toBe(PUSH_MESSAGES.offSaved)
+  expect(winB.counts.disable).toBe(1)
+
+  // Step 4: At 1800000011000 Window A's _server_check resolves true -> claimTap gets {claimed:false} -> 0 selections
+  clock.advance(1_000)
+  checkGate.resolve(true)
+  await flushMicrotasks()
+  expect(winA.bridgeCalls.at(-1)).toEqual({ op: 'claimTap', uid: OWNER, tapId: ID2 })
+  expect(winA.selectedIds, 'revoked claimTap cancels permanently without calling selectItem').toEqual([])
+  expect(clock.activeTimerCount()).toBe(0)
+
+  // Positive control: unrevoked claimTap returns {claimed:true} and selects synchronously even while token refresh is busy
+  consentEnabled = true
+  pendingTap = LITERAL_TAP
+  receipt = null
+  const clock2 = new FakeClock(1_800_000_010_000, 60_000)
+  const winPos = await makeV2Harness({ version: 2, clock: clock2 })
+  const statusHold = deferred<unknown>()
+  winPos.setOnBridge(req => req.op === 'status' ? statusHold.promise : makeWindowBridge('A')(req))
+  const pullP = winPos.ctrl.pull() // holds busy === true!
+  await flushMicrotasks()
+  winPos.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(winPos.counts.takeTap, 'tap pull runs independently while token refresh is busy').toBe(1)
+  expect(winPos.counts.claimTap).toBe(1)
+  expect(winPos.selectedIds).toEqual(['local-todo-123'])
+  expect(clock2.activeTimerCount()).toBe(0)
+  statusHold.resolve({ state: 'registering', mode: 'v2' })
+  await pullP
+})
+
+test('5.6 coalescing wakes, non-cancelling {tap:null}, input during takeTap, cached/deferred/missing/deleted/conflicting targets', async () => {
+  // 1. Overlapping wakes coalesce into 1 trailing pull; duplicate {tap:null} never cancels waiting tap
+  const clock = new FakeClock(1_800_000_010_000, 100_000)
+  const h = await makeV2Harness({ version: 2, clock })
+  const take1 = deferred<unknown>(), take2 = deferred<unknown>()
+  let takeN = 0
+  h.setOnBridge(req => {
+    if (req.op === 'takeTap') return ++takeN === 1 ? take1.promise : takeN === 2 ? take2.promise : Promise.resolve({ tap: null })
+    if (req.op === 'claimTap') return Promise.resolve({ claimed: true })
+    return Promise.resolve({ state: 'registering', mode: 'v2' })
+  })
+  const checkGate = deferred<boolean>()
+  h.setServerCheck(() => checkGate.promise)
+  h.ctrl.onPushTapEvent()
+  h.ctrl.onPushTapEvent()
+  h.ctrl.onPushTapEvent()
+  h.ctrl.onPushTapEvent()
+  expect(h.counts.takeTap).toBe(1)
+  take1.resolve({ tap: LITERAL_TAP })
+  await flushMicrotasks()
+  expect(h.counts.takeTap, 'overlapping wakes coalesce to exactly 1 trailing pull').toBe(2)
+  // Trailing pull returns {tap:null} -> MUST NOT cancel waiting tap
+  take2.resolve({ tap: null })
+  await flushMicrotasks()
+  expect(h.serverCheckCalls, 'exactly one _server_check per eligible tap, never on {tap:null}').toBe(1)
+  checkGate.resolve(true)
+  await flushMicrotasks()
+  expect(h.selectedIds).toEqual(['local-todo-123'])
+
+  // 2. User input or navigation DURING takeTap cancels the returned tap
+  for (const act of [(x: typeof h) => x.ctrl.onUserInput(), (x: typeof h) => x.ctrl.onNavigation()]) {
+    const hIn = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 100_000) })
+    const g = deferred<unknown>()
+    hIn.setOnBridge(req => req.op === 'takeTap' ? g.promise : Promise.resolve({ claimed: true }))
+    hIn.ctrl.onPushTapEvent()
+    act(hIn)
+    g.resolve({ tap: LITERAL_TAP })
+    await flushMicrotasks()
+    expect(hIn.serverCheckCalls).toBe(0)
+    expect(hIn.counts.claimTap).toBe(0)
+    expect(hIn.selectedIds).toEqual([])
+  }
+
+  // 3. Deferred target & temporarily false _server_current: _server_check resolves true BEFORE snapshot applies -> waits -> selects once applied
+  const clockDef = new FakeClock(1_800_000_010_000, 200_000)
+  const hDef = await makeV2Harness({ version: 2, clock: clockDef, serverCurrent: false })
+  let present = false
+  hDef.setResolveTarget(id => (present ? { kind: 'ready', localId: `local-${id}` } : { kind: 'missing' }))
+  hDef.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hDef.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(hDef.serverCheckCalls).toBe(1)
+  expect(hDef.counts.claimTap, 'waits while _server_current is false and target missing').toBe(0)
+  // Target arrives but _server_current still false -> still waits
+  present = true
+  hDef.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  expect(hDef.counts.claimTap).toBe(0)
+  // Snapshot application completes -> _server_current rises -> claims & selects synchronously with NO second _server_check
+  hDef.serverCurrent = true
+  hDef.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  expect(hDef.serverCheckCalls, 'never runs a second _server_check on incoming snapshots').toBe(1)
+  expect(hDef.counts.claimTap).toBe(1)
+  expect(hDef.selectedIds).toEqual(['local-todo-123'])
+
+  // 4. Veto (_server_check -> false), hang (deadline), missing target (deadline), deletion, conflict/ambiguity ('cancel')
+  const hVeto = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 300_000) })
+  hVeto.setServerCheck(() => Promise.resolve(false))
+  hVeto.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hVeto.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(hVeto.counts.claimTap).toBe(0)
+  expect(hVeto.selectedIds).toEqual([])
+
+  const clockHang = new FakeClock(1_800_000_010_000, 300_000)
+  const hHang = await makeV2Harness({ version: 2, clock: clockHang })
+  const hungCheck = deferred<boolean>()
+  hHang.setServerCheck(() => hungCheck.promise)
+  hHang.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hHang.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  clockHang.advance(PUSH_TAP_READY_TTL_MS)
+  hungCheck.resolve(true)
+  await flushMicrotasks()
+  expect(hHang.counts.claimTap, 'deadline outside _server_check cancels hung check').toBe(0)
+  expect(hHang.selectedIds).toEqual([])
+
+  const hDel = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 300_000) })
+  const delCheck = deferred<boolean>()
+  hDel.setServerCheck(() => delCheck.promise)
+  hDel.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hDel.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  hDel.ctrl.onItemDeleted('todo-123')
+  delCheck.resolve(true)
+  await flushMicrotasks()
+  expect(hDel.counts.claimTap).toBe(0)
+  expect(hDel.selectedIds).toEqual([])
+
+  const hConf = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 300_000) })
+  hConf.setResolveTarget(() => ({ kind: 'cancel' }))
+  hConf.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hConf.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(hConf.serverCheckCalls).toBe(0)
+  expect(hConf.counts.claimTap).toBe(0)
+  expect(hConf.selectedIds).toEqual([])
+
+  // 5. Fix 1 (queued wake cancellation): hold startup takeTap, send second wake, type or navigate,
+  //    return {tap:null} then a tap -> drained stale pull produces 0 checks, 0 claims, 0 selections.
+  for (const act of [(x: typeof h) => x.ctrl.onUserInput(), (x: typeof h) => x.ctrl.onNavigation()]) {
+    const hQ = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 400_000) })
+    const t1 = deferred<unknown>(), t2 = deferred<unknown>()
+    let n = 0
+    hQ.setOnBridge(req => req.op === 'takeTap' ? (++n === 1 ? t1.promise : t2.promise) : Promise.resolve({ claimed: true }))
+    void hQ.ctrl.pullTap()
+    hQ.ctrl.onPushTapEvent()
+    act(hQ)
+    t1.resolve({ tap: null })
+    await flushMicrotasks()
+    expect(hQ.counts.takeTap, 'stale trailing pull still drains native slot').toBe(2)
+    t2.resolve({ tap: LITERAL_TAP })
+    await flushMicrotasks()
+    expect(hQ.serverCheckCalls, 'queued wake after older trigger cancelled by input/nav: 0 checks').toBe(0)
+    expect(hQ.counts.claimTap, 'queued wake cancelled by input/nav: 0 claims').toBe(0)
+    expect(hQ.selectedIds, 'queued wake cancelled by input/nav: 0 selections').toEqual([])
+  }
+
+  // 5b. Fix 1 (genuinely later wake after input is preserved even while earlier takeTap is held)
+  const hLater = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 400_000) })
+  const lt1 = deferred<unknown>(), lt2 = deferred<unknown>()
+  let ln = 0
+  hLater.setOnBridge(req => req.op === 'takeTap' ? (++ln === 1 ? lt1.promise : lt2.promise) : Promise.resolve({ claimed: true }))
+  void hLater.ctrl.pullTap()
+  hLater.ctrl.onUserInput()
+  hLater.ctrl.onPushTapEvent()
+  lt1.resolve({ tap: null })
+  await flushMicrotasks()
+  expect(hLater.counts.takeTap).toBe(2)
+  lt2.resolve({ tap: LITERAL_TAP })
+  await flushMicrotasks()
+  expect(hLater.serverCheckCalls, 'genuinely later wake after input runs check').toBe(1)
+  expect(hLater.counts.claimTap, 'genuinely later wake after input claims').toBe(1)
+  expect(hLater.selectedIds, 'genuinely later wake after input selects').toEqual(['local-todo-123'])
+
+  // 5c. Fix 1 (dialog already open at pull time OR opened programmatically during pull, then closed BEFORE reply)
+  const hOpenAtPull = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 410_000) })
+  const gOpen = deferred<unknown>()
+  hOpenAtPull.hasBlocker = true
+  hOpenAtPull.setOnBridge(req => req.op === 'takeTap' ? gOpen.promise : Promise.resolve({ claimed: true }))
+  hOpenAtPull.ctrl.onPushTapEvent()
+  hOpenAtPull.hasBlocker = false // dialog closes BEFORE takeTap replies
+  gOpen.resolve({ tap: LITERAL_TAP })
+  await flushMicrotasks()
+  expect(hOpenAtPull.counts.takeTap).toBe(1)
+  expect(hOpenAtPull.serverCheckCalls, 'dialog open at pull time prevents check even if closed before reply').toBe(0)
+  expect(hOpenAtPull.counts.claimTap, 'dialog open at pull time: 0 claims').toBe(0)
+  expect(hOpenAtPull.selectedIds, 'dialog open at pull time: 0 selections').toEqual([])
+
+  const hOpenMid = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 410_000) })
+  const gMid = deferred<unknown>()
+  hOpenMid.setOnBridge(req => req.op === 'takeTap' ? gMid.promise : Promise.resolve({ claimed: true }))
+  hOpenMid.ctrl.onPushTapEvent()
+  hOpenMid.hasBlocker = true
+  hOpenMid.ctrl.onBlockerStateChange() // dialog appears programmatically during pull
+  hOpenMid.hasBlocker = false // closes before reply
+  gMid.resolve({ tap: LITERAL_TAP })
+  await flushMicrotasks()
+  expect(hOpenMid.serverCheckCalls, 'dialog appearing during pull prevents check even if closed before reply').toBe(0)
+  expect(hOpenMid.counts.claimTap, 'dialog appearing during pull: 0 claims').toBe(0)
+  expect(hOpenMid.selectedIds, 'dialog appearing during pull: 0 selections').toEqual([])
+
+  // 5d. Fix 1 (queued wake while dialog open, closed before queued pull replies)
+  const hQDlg = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 410_000) })
+  const qd1 = deferred<unknown>(), qd2 = deferred<unknown>()
+  let qdn = 0
+  hQDlg.setOnBridge(req => req.op === 'takeTap' ? (++qdn === 1 ? qd1.promise : qd2.promise) : Promise.resolve({ claimed: true }))
+  void hQDlg.ctrl.pullTap()
+  hQDlg.hasBlocker = true
+  hQDlg.ctrl.onPushTapEvent()
+  hQDlg.hasBlocker = false
+  qd1.resolve({ tap: null })
+  await flushMicrotasks()
+  qd2.resolve({ tap: LITERAL_TAP })
+  await flushMicrotasks()
+  expect(hQDlg.counts.takeTap).toBe(2)
+  expect(hQDlg.serverCheckCalls).toBe(0)
+  expect(hQDlg.counts.claimTap).toBe(0)
+  expect(hQDlg.selectedIds).toEqual([])
+
+  // 6. Fix 4 (known deletion final for this tap across active & trailing pulls, even if later live)
+  const hDelInFlight = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 420_000) })
+  const gDel = deferred<unknown>()
+  hDelInFlight.setOnBridge(req => req.op === 'takeTap' ? gDel.promise : Promise.resolve({ claimed: true }))
+  hDelInFlight.ctrl.onPushTapEvent()
+  hDelInFlight.ctrl.onItemDeleted('todo-123')
+  // Target is live (e.g. re-added) when takeTap replies
+  gDel.resolve({ tap: LITERAL_TAP })
+  await flushMicrotasks()
+  expect(hDelInFlight.serverCheckCalls, 'deletion during takeTap is final even when reply sees live target').toBe(0)
+  expect(hDelInFlight.counts.claimTap).toBe(0)
+  expect(hDelInFlight.selectedIds).toEqual([])
+
+  const hDelTrail = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 420_000) })
+  const dt1 = deferred<unknown>(), dt2 = deferred<unknown>()
+  let dtn = 0
+  hDelTrail.setOnBridge(req => req.op === 'takeTap' ? (++dtn === 1 ? dt1.promise : dt2.promise) : Promise.resolve({ claimed: true }))
+  void hDelTrail.ctrl.pullTap()
+  hDelTrail.ctrl.onPushTapEvent()
+  hDelTrail.ctrl.onItemDeleted('todo-123')
+  dt1.resolve({ tap: null })
+  await flushMicrotasks()
+  dt2.resolve({ tap: LITERAL_TAP })
+  await flushMicrotasks()
+  expect(hDelTrail.counts.takeTap).toBe(2)
+  expect(hDelTrail.serverCheckCalls, 'deletion remembered for queued trailing pull').toBe(0)
+  expect(hDelTrail.counts.claimTap).toBe(0)
+  expect(hDelTrail.selectedIds).toEqual([])
+
+  // Unrelated deletion during takeTap does not cancel target
+  const hDelOther = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 420_000) })
+  const gOther = deferred<unknown>()
+  hDelOther.setOnBridge(req => req.op === 'takeTap' ? gOther.promise : Promise.resolve({ claimed: true }))
+  hDelOther.ctrl.onPushTapEvent()
+  hDelOther.ctrl.onItemDeleted('other-999')
+  gOther.resolve({ tap: LITERAL_TAP })
+  await flushMicrotasks()
+  expect(hDelOther.serverCheckCalls).toBe(1)
+  expect(hDelOther.counts.claimTap).toBe(1)
+  expect(hDelOther.selectedIds).toEqual(['local-todo-123'])
+
+  // 7. Nonblocking scan check: repeated onTapStateChange while check pending or _server_current false does 0 scans
+  const hScan = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 430_000), serverCurrent: false })
+  let resolveCount = 0
+  const scanCheck = deferred<boolean>()
+  hScan.setServerCheck(() => scanCheck.promise)
+  hScan.setResolveTarget(id => { resolveCount++; return { kind: 'ready', localId: `local-${id}` } })
+  hScan.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hScan.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(resolveCount, '1 initial scan before starting _server_check').toBe(1)
+  for (let i = 0; i < 5; i++) hScan.ctrl.onTapStateChange()
+  expect(resolveCount, 'zero scans while _server_check is pending').toBe(1)
+  scanCheck.resolve(true)
+  await flushMicrotasks()
+  for (let i = 0; i < 5; i++) hScan.ctrl.onTapStateChange()
+  expect(resolveCount, 'zero scans while _server_current is false').toBe(1)
+  hScan.serverCurrent = true
+  hScan.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  expect(resolveCount, 'only pre-claim + final post-claim scans once _server_current rises').toBe(3)
+  expect(hScan.serverCheckCalls).toBe(1)
+  expect(hScan.counts.claimTap).toBe(1)
+  expect(hScan.selectedIds).toEqual(['local-todo-123'])
+})
+
+test('5.6 nested 30 s / 5 s deadlines, 4 readiness gates (_launch_fragment_done), suspended timers, clock shifts, drafts & departure', async () => {
+  // 1. Cold launch: tap pulled before _launch_fragment_done -> 5 s starts at max(tapPulledAt, readyAt)
+  const clockCold = new FakeClock(1_800_000_010_000, 10_000)
+  const hCold = await makeV2Harness({ version: 2, clock: clockCold, notebookReady: true, launchDone: false })
+  let tapReady = false
+  hCold.setResolveTarget(id => (tapReady ? { kind: 'ready', localId: `local-${id}` } : { kind: 'missing' }))
+  hCold.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hCold.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(hCold.serverCheckCalls, 'must wait for actual _launch_fragment_done').toBe(0)
+  // 12 seconds pass before launch completes (within 30 s total cap) -> 5 s post-ready cap starts at +12 s (expires at +17 s)
+  clockCold.advance(12_000)
+  hCold.launchDone = true
+  hCold.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  expect(hCold.serverCheckCalls).toBe(1)
+  clockCold.advance(4_000) // +16 s total, +4 s post-ready -> still within 5 s!
+  tapReady = true
+  hCold.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  expect(hCold.selectedIds, 'selects within 5 s post-ready window').toEqual(['local-todo-123'])
+
+  // 2. Cold launch becoming ready at +27 s is still capped at +30 s (not +32 s)
+  const clockCap = new FakeClock(1_800_000_010_000, 10_000)
+  const hCap = await makeV2Harness({ version: 2, clock: clockCap, launchDone: false })
+  let capPresent = false
+  hCap.setResolveTarget(id => (capPresent ? { kind: 'ready', localId: `local-${id}` } : { kind: 'missing' }))
+  hCap.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hCap.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  clockCap.advance(27_000)
+  hCap.launchDone = true
+  hCap.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  clockCap.advance(3_000) // hits 30 s total cap even though only 3 s post-ready
+  capPresent = true
+  hCap.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  expect(hCap.counts.claimTap, 'total 30 s cap overrides remaining 5 s post-ready').toBe(0)
+  expect(hCap.selectedIds).toEqual([])
+
+  // 3. Suspended timer: clocks jump past 5 s deadline WITHOUT timer firing -> recheck before claim & selection refuses late jump
+  const clockSusp = new FakeClock(1_800_000_010_000, 10_000)
+  const hSusp = await makeV2Harness({ version: 2, clock: clockSusp })
+  const claimGate = deferred<unknown>()
+  hSusp.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : claimGate.promise)
+  hSusp.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(hSusp.counts.claimTap).toBe(1)
+  clockSusp.suspend(PUSH_TAP_READY_TTL_MS + 1) // suspended past deadline; timer did NOT fire yet
+  claimGate.resolve({ claimed: true })
+  await flushMicrotasks()
+  expect(hSusp.selectedIds, 'never jumps late after timer suspension').toEqual([])
+
+  // 4. Backward wall clock shift cannot extend deadline (monotonic bound still enforces 5 s)
+  const clockShift = new FakeClock(1_800_000_010_000, 10_000)
+  const hShift = await makeV2Harness({ version: 2, clock: clockShift })
+  const checkShift = deferred<boolean>()
+  hShift.setServerCheck(() => checkShift.promise)
+  hShift.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hShift.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  clockShift.wallMs -= 2_000 // wall shifts backward
+  clockShift.monoMs += PUSH_TAP_READY_TTL_MS + 1 // monotonic exceeds 5 s
+  checkShift.resolve(true)
+  await flushMicrotasks()
+  expect(hShift.counts.claimTap, 'backward wall clock shift cannot extend deadline').toBe(0)
+  expect(hShift.selectedIds).toEqual([])
+
+  // 5. Draft / editor / modal cancels permanently: (a) before pull, (b) during wait then closed, (c) appearing during claimTap
+  const hDraft1 = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  hDraft1.hasBlocker = true
+  hDraft1.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hDraft1.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  hDraft1.hasBlocker = false
+  hDraft1.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  expect(hDraft1.selectedIds, 'closing draft later does nothing').toEqual([])
+
+  const hDraft2 = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const cDraft2 = deferred<boolean>()
+  hDraft2.setServerCheck(() => cDraft2.promise)
+  hDraft2.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hDraft2.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  hDraft2.hasBlocker = true
+  hDraft2.ctrl.onBlockerStateChange()
+  hDraft2.hasBlocker = false
+  cDraft2.resolve(true)
+  await flushMicrotasks()
+  expect(hDraft2.counts.claimTap, 'draft appearing and closing during wait still cancelled permanently').toBe(0)
+  expect(hDraft2.selectedIds).toEqual([])
+
+  const hDraft3 = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const claimDraft3 = deferred<unknown>()
+  hDraft3.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : claimDraft3.promise)
+  hDraft3.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(hDraft3.counts.claimTap).toBe(1)
+  hDraft3.hasBlocker = true // draft appeared during claimTap!
+  claimDraft3.resolve({ claimed: true })
+  await flushMicrotasks()
+  expect(hDraft3.selectedIds, 'draft appearing during claimTap blocks selection synchronously').toEqual([])
+
+  // 6. Auth loss, ingress stop, sign-out, pagehide cancel pending tap and clear timer
+  for (const trigger of [
+    (x: typeof hDraft1) => { x.confirmedUid = 'other-uid'; x.ctrl.onTapStateChange() },
+    (x: typeof hDraft1) => x.ctrl.onIngressStop(),
+    (x: typeof hDraft1) => x.ctrl.onSignOut(),
+    (x: typeof hDraft1) => x.ctrl.onPageDeparture(),
+  ]) {
+    const ck = new FakeClock(1_800_000_010_000, 10_000)
+    const hx = await makeV2Harness({ version: 2, clock: ck })
+    const g = deferred<boolean>()
+    hx.setServerCheck(() => g.promise)
+    hx.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ disabled: true, enrollmentId: ID1 }))
+    hx.ctrl.onPushTapEvent()
+    await flushMicrotasks()
+    expect(ck.activeTimerCount()).toBe(1)
+    trigger(hx)
+    expect(ck.activeTimerCount(), 'cancellation clears deadline timer').toBe(0)
+    g.resolve(true)
+    await flushMicrotasks()
+    expect(hx.counts.claimTap).toBe(0)
+    expect(hx.selectedIds).toEqual([])
+  }
+
+  // 6b. Cached target already present at pull time STILL runs 1 fresh _server_check before claimTap;
+  //     already-ready-for-hours window gets full 5 s from tapPulledAt (4,999 ms ok; 5,000 ms expires);
+  //     registering & registration-only failed status do not cancel waiting tap, whereas off cancels.
+  const clockHours = new FakeClock(1_800_000_010_000, 10_000_000)
+  const hCached = await makeV2Harness({ version: 2, clock: clockHours })
+  const checkCached = deferred<boolean>()
+  let stCached: 'registering' | 'failed' | 'off' = 'registering'
+  hCached.setServerCheck(() => checkCached.promise)
+  hCached.setOnBridge(req =>
+    req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP })
+      : req.op === 'claimTap' ? Promise.resolve({ claimed: true })
+      : req.op === 'status' ? Promise.resolve(stCached === 'off' ? { state: 'off', mode: null } : { state: stCached, mode: 'v2' })
+      : Promise.resolve({ error: 'unavailable' }),
+  )
+  hCached.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(hCached.serverCheckCalls, 'cached target still runs fresh _server_check').toBe(1)
+  expect(hCached.counts.claimTap, 'must not claim before _server_check resolves').toBe(0)
+  // status -> registering and status -> failed (v2) do not cancel waiting tap
+  await hCached.ctrl.pull()
+  stCached = 'failed'
+  await hCached.ctrl.pull()
+  clockHours.advance(PUSH_TAP_READY_TTL_MS - 1) // 4,999 ms from tapPulledAt: still alive!
+  checkCached.resolve(true)
+  await flushMicrotasks()
+  expect(hCached.counts.claimTap).toBe(1)
+  expect(hCached.selectedIds).toEqual(['local-todo-123'])
+
+  // Missing target expires at exact 5,000 ms post-ready even after _server_check returned true
+  const clockMiss = new FakeClock(1_800_000_010_000, 10_000_000)
+  const hMiss = await makeV2Harness({ version: 2, clock: clockMiss })
+  let missPresent = false
+  hMiss.setResolveTarget(id => (missPresent ? { kind: 'ready', localId: `local-${id}` } : { kind: 'missing' }))
+  hMiss.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hMiss.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(hMiss.serverCheckCalls).toBe(1)
+  clockMiss.advance(PUSH_TAP_READY_TTL_MS) // hits exact 5,000 ms deadline
+  missPresent = true
+  hMiss.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  expect(hMiss.counts.claimTap, 'missing target past 5 s deadline never claims').toBe(0)
+  expect(hMiss.selectedIds).toEqual([])
+
+  // status -> off cancels an active waiting tap immediately
+  const hOffCancel = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const checkOff = deferred<boolean>()
+  hOffCancel.setServerCheck(() => checkOff.promise)
+  hOffCancel.setOnBridge(req =>
+    req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP })
+      : req.op === 'status' ? Promise.resolve({ state: 'off', mode: null })
+      : Promise.resolve({ claimed: true }),
+  )
+  hOffCancel.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  await hOffCancel.ctrl.pull()
+  checkOff.resolve(true)
+  await flushMicrotasks()
+  expect(hOffCancel.counts.claimTap, 'observed off status cancels active tap').toBe(0)
+  expect(hOffCancel.selectedIds).toEqual([])
+
+  // 6c. Fix 3 (startup pull blocked during signInRecovery / blocked lifecycle, succeeds once cleared)
+  const hRec = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  hRec.inBlockedLifecycle = true
+  hRec.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  await hRec.ctrl.pullTap()
+  expect(hRec.counts.takeTap, 'blocked lifecycle skips pullTap').toBe(0)
+  expect(hRec.serverCheckCalls).toBe(0)
+  expect(hRec.counts.claimTap).toBe(0)
+  expect(hRec.selectedIds).toEqual([])
+  hRec.inBlockedLifecycle = false
+  await hRec.ctrl.pullTap()
+  await flushMicrotasks()
+  expect(hRec.counts.takeTap).toBe(1)
+  expect(hRec.serverCheckCalls).toBe(1)
+  expect(hRec.counts.claimTap).toBe(1)
+  expect(hRec.selectedIds).toEqual(['local-todo-123'])
+
+  // 6d. Fix 5 (clock crossing 4,999 -> 5,000 ms INSIDE resolveTapTarget prevents each synchronous action)
+  // (i) Inside pre-claim lookup -> 1 check, 0 claims, 0 selections
+  const ckPreClaim = new FakeClock(1_800_000_010_000, 10_000)
+  const hPreClaim = await makeV2Harness({ version: 2, clock: ckPreClaim })
+  const checkPreClaim = deferred<boolean>()
+  let preClaimLookups = 0
+  hPreClaim.setServerCheck(() => checkPreClaim.promise)
+  hPreClaim.setResolveTarget(id => {
+    preClaimLookups++
+    if (preClaimLookups === 2) ckPreClaim.suspend(1) // 4,999 -> 5,000 ms inside pre-claim lookup
+    return { kind: 'ready', localId: `local-${id}` }
+  })
+  hPreClaim.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hPreClaim.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  ckPreClaim.advance(PUSH_TAP_READY_TTL_MS - 1) // 4,999 ms
+  checkPreClaim.resolve(true)
+  await flushMicrotasks()
+  expect(hPreClaim.serverCheckCalls, 'pre-claim deadline crossing ran 1 check').toBe(1)
+  expect(hPreClaim.counts.claimTap, 'crossing 4,999 -> 5,000 ms inside pre-claim lookup must not claim').toBe(0)
+  expect(hPreClaim.selectedIds, 'crossing inside pre-claim lookup must not select').toEqual([])
+
+  // (ii) Inside final post-claim lookup -> 1 check, 1 claim, 0 selections
+  const ckPostClaim = new FakeClock(1_800_000_010_000, 10_000)
+  const hPostClaim = await makeV2Harness({ version: 2, clock: ckPostClaim })
+  const claimPost = deferred<unknown>()
+  let postClaimLookups = 0
+  hPostClaim.setResolveTarget(id => {
+    postClaimLookups++
+    if (postClaimLookups === 3) ckPostClaim.suspend(1) // 4,999 -> 5,000 ms inside final lookup
+    return { kind: 'ready', localId: `local-${id}` }
+  })
+  hPostClaim.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : claimPost.promise)
+  hPostClaim.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  ckPostClaim.advance(PUSH_TAP_READY_TTL_MS - 1) // 4,999 ms
+  claimPost.resolve({ claimed: true })
+  await flushMicrotasks()
+  expect(hPostClaim.serverCheckCalls).toBe(1)
+  expect(hPostClaim.counts.claimTap).toBe(1)
+  expect(hPostClaim.selectedIds, 'crossing 4,999 -> 5,000 ms inside final lookup must not select').toEqual([])
+
+  // (iii) Inside pre-check lookup -> 0 checks, 0 claims, 0 selections
+  const ckPreCheck = new FakeClock(1_800_000_010_000, 10_000)
+  const hPreCheck = await makeV2Harness({ version: 2, clock: ckPreCheck, launchDone: false })
+  hPreCheck.setResolveTarget(id => {
+    ckPreCheck.suspend(1) // 29,999 -> 30,000 ms inside pre-check lookup
+    return { kind: 'ready', localId: `local-${id}` }
+  })
+  hPreCheck.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hPreCheck.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  ckPreCheck.advance(PUSH_TAP_TTL_MS - 1) // 29,999 ms
+  hPreCheck.launchDone = true
+  hPreCheck.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  expect(hPreCheck.serverCheckCalls, 'crossing deadline inside pre-check lookup must not start _server_check').toBe(0)
+  expect(hPreCheck.counts.claimTap).toBe(0)
+  expect(hPreCheck.selectedIds).toEqual([])
+
+  // 7. No alertKey ever logged across V2 enable, refresh, status, off
+  const seen: string[] = []
+  const verbs = ['log', 'debug', 'info', 'warn', 'error'] as const
+  const orig = Object.fromEntries(verbs.map(v => [v, console[v]])) as Record<(typeof verbs)[number], typeof console.log>
+  for (const v of verbs) console[v] = (...args: unknown[]) => { seen.push(args.map(a => `${String(a)} ${inspect(a)}`).join(' ')) }
+  try {
+    const hLog = await makeV2Harness({ version: 2 })
+    let st: 'off' | 'ready' = 'off'
+    hLog.setOnBridge(req => {
+      if (req.op === 'status') return Promise.resolve(st === 'off' ? { state: 'off', mode: null } : { state: 'ready', mode: 'v2' })
+      if (req.op === 'enable') { st = 'ready'; return Promise.resolve({ enrollmentId: ID1, token: TOK1, registeredAtMs: CLOCK, alertKey: KEY1_B64 }) }
+      if (req.op === 'refresh') return Promise.resolve({ enrollmentId: ID1, token: TOK2, registeredAtMs: CLOCK + 5_000, mode: 'v2' })
+      return Promise.resolve({ disabled: true, enrollmentId: ID1 })
+    })
+    expect(await hLog.ctrl.enable()).toBe(PUSH_MESSAGES.enrolledSealed)
+    await hLog.ctrl.pull()
+    expect(await hLog.ctrl.status()).toBe(formatPushStatus('ready', 'matched', { mode: 'v2' }))
+    expect(await hLog.ctrl.disableExplicit()).toBe(PUSH_MESSAGES.offSaved)
+    await hLog.waitSettled()
+  } finally {
+    for (const v of verbs) console[v] = orig[v]
+  }
+  expect(seen.join('\n').includes(KEY1_B64), 'alertKey never logged').toBe(false)
+})
+
+test('review 27 (1a): superseded tap A retires when successor B is discarded after deletion during pull', async () => {
+  const tapA = LITERAL_TAP
+  const tapB = Object.freeze({ tapId: ID3, id: 'todo-456', enrollmentId: ID1, tappedAtMs: 1_800_000_010_000, expiresAtMs: 1_800_000_040_000 })
+
+  // Schedule 1: hold A's _server_check(), pull B, delete B during pull, deliver B, release A's check -> 1 check, 0 claims, 0 selections
+  const h1 = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const checkA = deferred<boolean>()
+  const takeB = deferred<unknown>()
+  let takes1 = 0
+  h1.setServerCheck(() => checkA.promise)
+  h1.setOnBridge(req =>
+    req.op === 'takeTap' ? (++takes1 === 1 ? Promise.resolve({ tap: tapA }) : takeB.promise)
+      : req.op === 'claimTap' ? Promise.resolve({ claimed: true })
+      : Promise.resolve({ state: 'ready', mode: 'v2' }),
+  )
+  h1.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(h1.serverCheckCalls).toBe(1)
+  h1.ctrl.onPushTapEvent()
+  h1.ctrl.onItemDeleted('todo-456')
+  takeB.resolve({ tap: tapB })
+  await flushMicrotasks()
+  checkA.resolve(true)
+  await flushMicrotasks()
+  expect(h1.serverCheckCalls, 'superseded A after discarded B: 1 check').toBe(1)
+  expect(h1.counts.claimTap, 'superseded A after discarded B: 0 claims').toBe(0)
+  expect(h1.selectedIds, 'superseded A after discarded B: 0 selections').toEqual([])
+
+  // Schedule 2 (held already-granted claim reply for A): B arrives and is discarded before A's claim settles -> 1 check, 1 claim, 0 selections
+  const h2 = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const claimA = deferred<unknown>()
+  const takeB2 = deferred<unknown>()
+  let takes2 = 0
+  h2.setOnBridge(req =>
+    req.op === 'takeTap' ? (++takes2 === 1 ? Promise.resolve({ tap: tapA }) : takeB2.promise)
+      : req.op === 'claimTap' ? claimA.promise
+      : Promise.resolve({ state: 'ready', mode: 'v2' }),
+  )
+  h2.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(h2.counts.claimTap).toBe(1)
+  h2.ctrl.onPushTapEvent()
+  h2.ctrl.onItemDeleted('todo-456')
+  takeB2.resolve({ tap: tapB })
+  await flushMicrotasks()
+  claimA.resolve({ claimed: true })
+  await flushMicrotasks()
+  expect(h2.serverCheckCalls).toBe(1)
+  expect(h2.counts.claimTap).toBe(1)
+  expect(h2.selectedIds, 'held claim reply for superseded A must not select').toEqual([])
+})
+
+test('review 27 (1b): duplicate {tap:null} still preserves active tap A', async () => {
+  const h = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const checkA = deferred<boolean>()
+  let takes = 0
+  h.setServerCheck(() => checkA.promise)
+  h.setOnBridge(req =>
+    req.op === 'takeTap' ? (++takes === 1 ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ tap: null }))
+      : req.op === 'claimTap' ? Promise.resolve({ claimed: true })
+      : Promise.resolve({ state: 'ready', mode: 'v2' }),
+  )
+  h.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(h.serverCheckCalls).toBe(1)
+  h.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(h.counts.takeTap).toBe(2)
+  checkA.resolve(true)
+  await flushMicrotasks()
+  expect(h.serverCheckCalls).toBe(1)
+  expect(h.counts.claimTap).toBe(1)
+  expect(h.selectedIds).toEqual(['local-todo-123'])
+})
+
+test('review 27 (2a): applied target conflict cancels permanently during held _server_check even if cleared before release', async () => {
+  const h = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000), serverConfirmed: true, serverCurrent: true })
+  const checkGate = deferred<boolean>()
+  let conflicted = false
+  h.setServerCheck(() => checkGate.promise)
+  h.setResolveTarget(id => (conflicted ? { kind: 'cancel' } : { kind: 'ready', localId: `local-${id}` }))
+  h.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  h.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(h.serverCheckCalls).toBe(1)
+  conflicted = true
+  h.ctrl.onTapStateChange()
+  conflicted = false
+  checkGate.resolve(true)
+  await flushMicrotasks()
+  expect(h.serverCheckCalls, 'applied conflict during held check: 1 check').toBe(1)
+  expect(h.counts.claimTap, 'applied conflict during held check: 0 claims').toBe(0)
+  expect(h.selectedIds, 'applied conflict during held check: 0 selections').toEqual([])
+})
+
+test('review 27 (2b): applied target conflict cancels permanently during held claimTap even if cleared before release', async () => {
+  const h = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000), serverConfirmed: true, serverCurrent: true })
+  const claimGate = deferred<unknown>()
+  let conflicted = false
+  h.setResolveTarget(id => (conflicted ? { kind: 'cancel' } : { kind: 'ready', localId: `local-${id}` }))
+  h.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : claimGate.promise)
+  h.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(h.serverCheckCalls).toBe(1)
+  expect(h.counts.claimTap).toBe(1)
+  conflicted = true
+  h.ctrl.onTapStateChange()
+  conflicted = false
+  claimGate.resolve({ claimed: true })
+  await flushMicrotasks()
+  expect(h.serverCheckCalls, 'applied conflict during held claim: 1 check').toBe(1)
+  expect(h.counts.claimTap, 'applied conflict during held claim: 1 claim').toBe(1)
+  expect(h.selectedIds, 'applied conflict during held claim: 0 selections').toEqual([])
+})
+
+test('review 27 (3a): expiry during final blocker scan before server check at 30,000 ms total', async () => {
+  const clock = new FakeClock(1_800_000_010_000, 10_000)
+  const h = await makeV2Harness({ version: 2, clock, launchDone: false })
+  let sawLookup = false
+  h.setResolveTarget(id => { sawLookup = true; return { kind: 'ready', localId: `local-${id}` } })
+  h.setHasBlocker(() => { if (sawLookup) { sawLookup = false; clock.suspend(1) } return false })
+  h.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  h.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  clock.advance(PUSH_TAP_TTL_MS - 1) // 29,999 ms total
+  h.launchDone = true
+  h.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  expect(h.serverCheckCalls, 'expiry in final blocker scan before check: 0 checks').toBe(0)
+  expect(h.counts.claimTap, 'expiry in final blocker scan before check: 0 claims').toBe(0)
+  expect(h.selectedIds, 'expiry in final blocker scan before check: 0 selections').toEqual([])
+})
+
+test('review 27 (3b): expiry during final blocker scan before claim at 5,000 ms ready', async () => {
+  const clock = new FakeClock(1_800_000_010_000, 10_000)
+  const h = await makeV2Harness({ version: 2, clock })
+  const checkGate = deferred<boolean>()
+  h.setServerCheck(() => checkGate.promise)
+  h.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  h.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(h.serverCheckCalls).toBe(1)
+  clock.advance(PUSH_TAP_READY_TTL_MS - 1) // 4,999 ms ready
+  let sawLookup = false
+  h.setResolveTarget(id => { sawLookup = true; return { kind: 'ready', localId: `local-${id}` } })
+  h.setHasBlocker(() => { if (sawLookup) { sawLookup = false; clock.suspend(1) } return false })
+  checkGate.resolve(true)
+  await flushMicrotasks()
+  expect(h.serverCheckCalls, 'expiry in final blocker scan before claim: 1 check').toBe(1)
+  expect(h.counts.claimTap, 'expiry in final blocker scan before claim: 0 claims').toBe(0)
+  expect(h.selectedIds, 'expiry in final blocker scan before claim: 0 selections').toEqual([])
+})
+
+test('review 27 (3c): expiry during final blocker scan before selection at 5,000 ms ready', async () => {
+  const clock = new FakeClock(1_800_000_010_000, 10_000)
+  const h = await makeV2Harness({ version: 2, clock })
+  const claimGate = deferred<unknown>()
+  h.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : claimGate.promise)
+  h.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(h.serverCheckCalls).toBe(1)
+  expect(h.counts.claimTap).toBe(1)
+  clock.advance(PUSH_TAP_READY_TTL_MS - 1) // 4,999 ms ready
+  let sawLookup = false
+  h.setResolveTarget(id => { sawLookup = true; return { kind: 'ready', localId: `local-${id}` } })
+  h.setHasBlocker(() => { if (sawLookup) { sawLookup = false; clock.suspend(1) } return false })
+  claimGate.resolve({ claimed: true })
+  await flushMicrotasks()
+  expect(h.serverCheckCalls, 'expiry in final blocker scan before selection: 1 check').toBe(1)
+  expect(h.counts.claimTap, 'expiry in final blocker scan before selection: 1 claim').toBe(1)
+  expect(h.selectedIds, 'expiry in final blocker scan before selection: 0 selections').toEqual([])
+})
+
+test('review 27 (3d): warm-path 5 s window starts at pulledAt despite 10 ms blocker scan (no selection at 5,001 ms)', async () => {
+  const clock = new FakeClock(1_800_000_010_000, 10_000)
+  const h = await makeV2Harness({ version: 2, clock, notebookReady: true, launchDone: true })
+  const takeGate = deferred<unknown>()
+  const checkGate = deferred<boolean>()
+  h.setServerCheck(() => checkGate.promise)
+  h.setOnBridge(req => req.op === 'takeTap' ? takeGate.promise : Promise.resolve({ claimed: true }))
+  h.ctrl.onPushTapEvent()
+  let spent = false
+  h.setHasBlocker(() => { if (!spent) { spent = true; clock.suspend(10) } return false })
+  takeGate.resolve({ tap: LITERAL_TAP })
+  await flushMicrotasks()
+  expect(h.serverCheckCalls).toBe(1)
+  clock.suspend(PUSH_TAP_READY_TTL_MS + 1 - 10) // total 5,001 ms since tap & page were both ready at t=0
+  checkGate.resolve(true)
+  await flushMicrotasks()
+  expect(h.serverCheckCalls, 'warm 5,001 ms after 10 ms blocker scan: 1 check').toBe(1)
+  expect(h.counts.claimTap, 'warm 5,001 ms after 10 ms blocker scan: 0 claims').toBe(0)
+  expect(h.selectedIds, 'warm 5,001 ms after 10 ms blocker scan: 0 selections').toEqual([])
+})
+
+test('review 27 (3e): cold-path 5 s window starts at first readiness before 10 ms blocker scan (no selection at 5,001 ms)', async () => {
+  const clock = new FakeClock(1_800_000_010_000, 10_000)
+  const h = await makeV2Harness({ version: 2, clock, notebookReady: true, launchDone: false })
+  const checkGate = deferred<boolean>()
+  h.setServerCheck(() => checkGate.promise)
+  h.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  h.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(h.serverCheckCalls).toBe(0)
+  clock.advance(12_000) // readyAt = +12,000 ms
+  h.launchDone = true
+  let spent = false
+  h.setHasBlocker(() => { if (!spent) { spent = true; clock.suspend(10) } return false })
+  h.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  expect(h.serverCheckCalls).toBe(1)
+  clock.suspend(PUSH_TAP_READY_TTL_MS + 1 - 10) // total 5,001 ms after first readiness at +12,000 ms
+  checkGate.resolve(true)
+  await flushMicrotasks()
+  expect(h.serverCheckCalls, 'cold 5,001 ms after 10 ms blocker scan: 1 check').toBe(1)
+  expect(h.counts.claimTap, 'cold 5,001 ms after 10 ms blocker scan: 0 claims').toBe(0)
+  expect(h.selectedIds, 'cold 5,001 ms after 10 ms blocker scan: 0 selections').toEqual([])
+})

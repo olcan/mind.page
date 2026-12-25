@@ -10,6 +10,7 @@ import {
   openPushRecord,
   sealPushRecord,
 } from '../../src/native_push.js'
+import { SCROLLER_PREF_KEY } from '../../src/scroller_trial.js'
 import { ADMIN, firestore, secretFor, signIn, waitForApp, waitWritesSettled } from './helpers.js'
 import { focusMindbox, mindbox } from './editor_helpers.js'
 
@@ -533,7 +534,7 @@ test('browser, older shell, invalid syntax, synthetic vs real Create & trusted k
 
     // Fresh /_push status -> matched
     expect(await page.evaluate(() => window._create('/_push status', { command: true, return_alerts: true }))).toBe(
-      formatPushStatus('ready', 'matched'),
+      formatPushStatus('ready', 'matched', { mode: 'v1' }),
     )
     // Turn off (immediate offSaved receipt), observe background cleanup settle, then enroll via trusted keyboard Shift+Enter
     expect(await page.evaluate(() => window._create('/_push off', { command: true, return_alerts: true }))).toBe(PUSH_MESSAGES.offSaved)
@@ -586,7 +587,7 @@ test('same-ID rotation, voluntary sign-out Stay vs Discard, offline off + relaun
       return rec ? [rec.enrollmentId, rec.token, rec.registeredAtMs] : null
     }, { timeout: 20_000 }).toEqual([makeSentinelId(3), makeSentinelToken(4), rotatedAt])
     expect(await page1.evaluate(() => window._create('/_push status', { command: true, return_alerts: true }))).toBe(
-      formatPushStatus('ready', 'matched'),
+      formatPushStatus('ready', 'matched', { mode: 'v1' }),
     )
 
     // Create settled item, open editor with unsaved typing -> Stay causes ZERO teardown, Discard stops immediately
@@ -677,7 +678,7 @@ test('same-ID rotation, voluntary sign-out Stay vs Discard, offline off + relaun
     await firestore().collection('users').doc(ADMIN.uid).update({ [NATIVE_PUSH_FIELD]: replacementCipher })
     expect(await page3.evaluate(() => window._create('/_push off', { command: true, return_alerts: true }))).toBe(PUSH_MESSAGES.offSaved)
     await expect.poll(() => page3.evaluate(() => window._create('/_push status', { command: true, return_alerts: true })), { timeout: 10_000 }).toBe(
-      formatPushStatus('off', 'Entry present, match unverified'),
+      formatPushStatus('off', 'Entry present, match unverified', { accountMode: 'v1' }),
     )
     expect((await firestore().collection('users').doc(ADMIN.uid).get()).data()?.[NATIVE_PUSH_FIELD]).toBe(replacementCipher)
 
@@ -717,7 +718,7 @@ test('disclosure & explicitly retained Playwright trace inspection + deliberate-
     await mindbox(page).fill('/_push on')
     await page.locator('.header-container .button.create').click()
     await dismissAlertModal(page, PUSH_MESSAGES.enrolled)
-    expect(await page.evaluate(() => window._create('/_push status', { command: true, return_alerts: true }))).toBe(formatPushStatus('ready', 'matched'))
+    expect(await page.evaluate(() => window._create('/_push status', { command: true, return_alerts: true }))).toBe(formatPushStatus('ready', 'matched', { mode: 'v1' }))
     const enrolledRec = (await openPushRecord((await firestore().collection('users').doc(ADMIN.uid).get()).data()?.[NATIVE_PUSH_FIELD], ADMIN.uid, key, Date.now()))!
     await page.evaluate(t => (window as unknown as { __pushFake: { rotate: (n: number, ms: number) => boolean } }).__pushFake.rotate(11, t), enrolledRec.registeredAtMs + 5000)
     await expect.poll(async () => (await openPushRecord((await firestore().collection('users').doc(ADMIN.uid).get()).data()?.[NATIVE_PUSH_FIELD], ADMIN.uid, key, Date.now() + 10_000))?.token).toBe(makeSentinelToken(11))
@@ -785,4 +786,499 @@ test('disclosure & explicitly retained Playwright trace inspection + deliberate-
   } finally {
     await restoreAdmin(snap)
   }
+})
+
+const FIXTURE_ALERT_KEY_B64 = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8='
+type TapTestWin = Window & {
+  _mindboxApplied?: string
+  _editor_change_pending?: boolean
+  _history_update_pending?: boolean
+  _popstate_scroll_pending?: boolean
+  _history_index?: number
+  _launch_fragment_done?: boolean
+  _launch_fragment_gate?: Promise<void>
+  _release_launch_fragment?: () => void
+  _mindbox_clear?: () => boolean
+  _modal_visible?: () => boolean
+  __kdfReady?: boolean
+  __tapServerChecks?: number
+  __pushV2Fake?: { counts: () => { takeTap: number; claimTap: number }; claimedTapIds: () => string[]; queueTap: (a: string, b: string) => void }
+}
+const WEBKIT_RELOAD_ABORT_RE =
+  /^Fetch API cannot load http:\/\/127\.0\.0\.1:8080\/google\.firestore\.v1\.Firestore\/(Listen|Write)\/channel\?.* due to access control checks\.$/
+
+async function installFakePushV2Handler(
+  target: Page,
+  opts: { initialState?: 'off' | 'ready'; enrollmentIdIndex?: number; nextEnableIndex?: number } = {},
+) {
+  await target.addInitScript(
+    ({ initialState, enrollmentIdIndex, nextEnableIndex, expectedUid, alertKeyB64 }) => {
+      const mkId = (n: number) => `00000000-0000-4000-8000-${(n * 97 + 13).toString(16).padStart(12, '0')}`
+      const mkTok = (n: number) =>
+        Array.from({ length: 16 }, (_, i) => ((i * 17 + n * 29 + 5) & 0xff).toString(16).padStart(2, '0')).join('')
+      let state: string = initialState
+      let mode: 'v2' | null = initialState === 'ready' ? 'v2' : null
+      let enrollmentId: string | null = enrollmentIdIndex != null ? mkId(enrollmentIdIndex) : null
+      let memTuple: { enrollmentId: string; token: string; registeredAtMs: number; mode: 'v2' } | null =
+        initialState === 'ready' && enrollmentId
+          ? { enrollmentId, token: mkTok(enrollmentIdIndex!), registeredAtMs: Date.now() - 10_000, mode: 'v2' }
+          : null
+      let nextIdx = nextEnableIndex
+      let pendingTap: { tapId: string; id: string; enrollmentId: string; tappedAtMs: number; expiresAtMs: number } | null = null
+      try {
+        const bootTapRaw = sessionStorage.getItem('__push_v2_boot_tap')
+        if (bootTapRaw) {
+          sessionStorage.removeItem('__push_v2_boot_tap')
+          const bt = JSON.parse(bootTapRaw) as { tapId: string; id: string }
+          const now = Date.now()
+          pendingTap = { tapId: bt.tapId, id: bt.id, enrollmentId: enrollmentId ?? mkId(1), tappedAtMs: now, expiresAtMs: now + 30_000 }
+        }
+        if (sessionStorage.getItem('__push_v2_boot_gate') === '1') {
+          sessionStorage.removeItem('__push_v2_boot_gate')
+          const w = window as unknown as { _launch_fragment_gate?: Promise<void>; _release_launch_fragment?: () => void }
+          w._launch_fragment_gate = new Promise<void>(resolve => { w._release_launch_fragment = resolve })
+        }
+      } catch {}
+      let receiptTapId: string | null = null
+      const claimedTapIds: string[] = []
+      const counts = { status: 0, enable: 0, refresh: 0, disable: 0, takeTap: 0, claimTap: 0, badReq: 0 }
+
+      const authHandler = { postMessage: () => Promise.resolve({ error: 'cancelled' }) }
+      const pushV2 = {
+        postMessage(req: Record<string, unknown>) {
+          const keys = req && typeof req === 'object' ? Object.keys(req).sort() : []
+          const op = req?.op
+          if (op === 'claimTap') {
+            if (keys.length !== 3 || keys[0] !== 'op' || keys[1] !== 'tapId' || keys[2] !== 'uid' || req.uid !== expectedUid) {
+              counts.badReq++
+              return Promise.resolve({ error: 'denied' })
+            }
+            counts.claimTap++
+            if (mode === 'v2' && receiptTapId && receiptTapId === req.tapId) {
+              receiptTapId = null
+              claimedTapIds.push(req.tapId as string)
+              return Promise.resolve({ claimed: true })
+            }
+            return Promise.resolve({ claimed: false })
+          }
+          if (keys.length !== 2 || keys[0] !== 'op' || keys[1] !== 'uid' || req.uid !== expectedUid) {
+            counts.badReq++
+            return Promise.resolve({ error: 'denied' })
+          }
+          if (op === 'status') { counts.status++; return Promise.resolve({ state, mode }) }
+          if (op === 'enable') {
+            counts.enable++
+            if (state !== 'off') return Promise.resolve({ error: 'busy' })
+            const idx = nextIdx++
+            enrollmentId = mkId(idx)
+            state = 'ready'
+            mode = 'v2'
+            const registeredAtMs = Date.now() - 10_000
+            const token = mkTok(idx)
+            memTuple = { enrollmentId, token, registeredAtMs, mode: 'v2' }
+            window.dispatchEvent(new Event('mindpagepushchange'))
+            return Promise.resolve({ enrollmentId, token, registeredAtMs, alertKey: alertKeyB64 })
+          }
+          if (op === 'refresh') {
+            counts.refresh++
+            return state === 'ready' && memTuple ? Promise.resolve({ ...memTuple }) : Promise.resolve({ error: 'unavailable' })
+          }
+          if (op === 'disable') {
+            counts.disable++
+            state = 'off'; mode = null; memTuple = null; pendingTap = null; receiptTapId = null
+            window.dispatchEvent(new Event('mindpagepushchange'))
+            return Promise.resolve({ disabled: true, enrollmentId })
+          }
+          if (op === 'takeTap') {
+            counts.takeTap++
+            if (mode !== 'v2') return Promise.resolve({ error: 'unavailable' })
+            if (!pendingTap) return Promise.resolve({ tap: null })
+            const out = pendingTap
+            pendingTap = null
+            receiptTapId = out.tapId
+            return Promise.resolve({ tap: out })
+          }
+          counts.badReq++
+          return Promise.resolve({ error: 'denied' })
+        },
+      }
+      const handlers = { mindPageAuthV1: authHandler, mindPagePushV2: pushV2 }
+      try {
+        Object.defineProperty(window, 'webkit', { value: { messageHandlers: handlers }, configurable: true })
+      } catch {
+        const w = window as unknown as { webkit?: { messageHandlers?: Record<string, unknown> } }
+        if (w.webkit?.messageHandlers) Object.assign(w.webkit.messageHandlers, handlers)
+      }
+      ;(window as unknown as Record<string, unknown>).__pushV2Fake = {
+        counts: () => ({ ...counts }),
+        claimedTapIds: () => [...claimedTapIds],
+        queueTap: (tapId: string, itemId: string) => {
+          const tappedAtMs = Date.now()
+          pendingTap = { tapId, id: itemId, enrollmentId: enrollmentId ?? mkId(1), tappedAtMs, expiresAtMs: tappedAtMs + 30_000 }
+          window.dispatchEvent(new Event('mindpagepushtap'))
+        },
+      }
+    },
+    {
+      initialState: opts.initialState ?? 'off',
+      enrollmentIdIndex: opts.enrollmentIdIndex ?? null,
+      nextEnableIndex: opts.nextEnableIndex ?? 20,
+      expectedUid: ADMIN.uid,
+      alertKeyB64: FIXTURE_ALERT_KEY_B64,
+    },
+  )
+}
+
+test('V2 enrollment, tap snapshot application, Back step, and draft guard in Body and Page layouts', async ({ browser }) => {
+  const snap = await snapshotAdmin()
+  await seedAdminKdfProfile()
+  const key = await importV1Key(KEY_BYTES)
+  const createdIds: string[] = []
+  let refusedDeletes = 0
+  const otherId = `push_tap_other_${Date.now()}`
+  const targetId = `push_tap_target_${Date.now()}`
+  try {
+    // Seed context item ahead of load so it renders above the fold.
+    await firestore().collection('items').doc(otherId).set({
+      user: ADMIN.uid, time: Date.now() + 60_000, attr: null, text: '#push_tap_other context item',
+    })
+    createdIds.push(otherId)
+
+    // --- Phase A: Old (Body) layout ---
+    const ctx1 = await browser.newContext()
+    const page1 = await ctx1.newPage()
+    await installFakePushV2Handler(page1, { nextEnableIndex: 21 })
+    await openUnlockedAdminAtRoot(page1)
+    await expect.poll(() => page1.evaluate(() => (window as unknown as { _launch_fragment_done?: boolean })._launch_fragment_done), { timeout: 20_000 }).toBe(true)
+    await expect.poll(() => page1.evaluate(() => window._server_current), { timeout: 20_000 }).toBe(true)
+    // Startup pullTap runs once signInRecovery clears on the successful owner path
+    await expect.poll(() => page1.evaluate(() => (window as TapTestWin).__pushV2Fake!.counts().takeTap), { timeout: 10_000 }).toBe(1)
+
+    // Explicit V2 /_push on -> canonical V2 slot with alertKey, sealed status, zero alertKey leaks
+    await ensureMindboxFocused(page1)
+    await mindbox(page1).fill('/_push on')
+    await page1.locator('.header-container .button.create').click()
+    await dismissAlertModal(page1, PUSH_MESSAGES.enrolledSealed)
+    const v2Raw = (await firestore().collection('users').doc(ADMIN.uid).get()).data()?.[NATIVE_PUSH_FIELD]
+    const v2Rec = await openPushRecord(v2Raw, ADMIN.uid, key, Date.now())
+    expect(v2Rec?.v).toBe(2)
+    expect(v2Rec?.v === 2 ? v2Rec.alertKey : null).toBe(FIXTURE_ALERT_KEY_B64)
+    expect(await page1.evaluate(() => window._create('/_push status', { command: true, return_alerts: true }))).toBe(
+      formatPushStatus('ready', 'matched', { mode: 'v2' }),
+    )
+    expect(await page1.evaluate(k => document.body.innerText.includes(k), FIXTURE_ALERT_KEY_B64)).toBe(false)
+
+    // Establish a settled current search (#push_tap_other) via real click on its number
+    const otherIdxBtn = page1.locator(`.column:not(.hidden) .container[data-item-id="${otherId}"] .button.index`).first()
+    await expect(otherIdxBtn).toBeVisible({ timeout: 15_000 })
+    await otherIdxBtn.click()
+    await expect.poll(() => page1.evaluate(() => {
+      const w = window as TapTestWin
+      return [w._mindboxApplied, w._editor_change_pending, w._history_update_pending]
+    }), { timeout: 15_000 }).toEqual(['#push_tap_other', false, false])
+    const beforeBody = await page1.evaluate(() => {
+      const w = window as TapTestWin
+      return { idx: w._history_index ?? 0, q: w._mindboxApplied ?? '' }
+    })
+
+    // Count real window._server_check calls without replacing its behaviour
+    await page1.evaluate(() => {
+      const w = window as unknown as { _server_check: () => Promise<boolean>; __tapServerChecks?: number }
+      w.__tapServerChecks = 0
+      const orig = w._server_check
+      w._server_check = () => { w.__tapServerChecks = (w.__tapServerChecks ?? 0) + 1; return orig() }
+    })
+
+    // Queue tap for an item NOT YET in the account (outside current search), then write it via Admin SDK so real snapshot application drives selection
+    const tapId1 = makeSentinelId(31)
+    const takesBeforeTap1 = await page1.evaluate(() => (window as TapTestWin).__pushV2Fake!.counts().takeTap)
+    await page1.evaluate(([tid, itemId]) => {
+      ;(window as unknown as { __pushV2Fake: { queueTap: (a: string, b: string) => void } }).__pushV2Fake.queueTap(tid, itemId)
+    }, [tapId1, targetId] as const)
+    await expect.poll(() => page1.evaluate(prev => [
+      (window as TapTestWin).__pushV2Fake!.counts().takeTap - prev,
+      (window as TapTestWin).__tapServerChecks ?? 0,
+      (window as TapTestWin).__pushV2Fake!.counts().claimTap,
+    ], takesBeforeTap1), { timeout: 15_000 }).toEqual([1, 1, 0])
+
+    createdIds.push(targetId)
+    await firestore().collection('items').doc(targetId).set({
+      user: ADMIN.uid, time: Date.now(), attr: null, text: '#push_tap_body_target arrived via snapshot',
+    })
+    await expect.poll(() => page1.evaluate(() => {
+      const w = window as TapTestWin
+      return [w._mindboxApplied, w._history_index, w.__pushV2Fake!.claimedTapIds(), w.__tapServerChecks ?? 0]
+    }), { timeout: 20_000 }).toEqual(['#push_tap_body_target', beforeBody.idx + 1, [tapId1], 1])
+    await expect(page1.locator(`.column:not(.hidden) .container.target[data-item-id="${targetId}"]`)).toBeVisible({ timeout: 15_000 })
+
+    // One Back step returns to the prior view (#push_tap_other) in Body layout
+    await page1.goBack()
+    await expect.poll(() => page1.evaluate(() => {
+      const w = window as TapTestWin
+      return [w._history_index, w._mindboxApplied, w._popstate_scroll_pending, w._history_update_pending]
+    }), { timeout: 15_000 }).toEqual([beforeBody.idx, beforeBody.q, false, false])
+
+    // Draft in MindBox cancels jump permanently; clearing draft later does nothing
+    await ensureMindboxFocused(page1)
+    await mindbox(page1).fill('unsaved mindbox draft')
+    const idxAtDraft = await page1.evaluate(() => (window as TapTestWin)._history_index ?? 0)
+    const takesBeforeDraft = await page1.evaluate(() => (window as TapTestWin).__pushV2Fake!.counts().takeTap)
+    await page1.evaluate(([tid, itemId]) => {
+      ;(window as unknown as { __pushV2Fake: { queueTap: (a: string, b: string) => void } }).__pushV2Fake.queueTap(tid, itemId)
+    }, [makeSentinelId(32), targetId] as const)
+    await expect.poll(() => page1.evaluate(prev => (window as TapTestWin).__pushV2Fake!.counts().takeTap - prev, takesBeforeDraft), { timeout: 10_000 }).toBe(1)
+    await page1.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+    expect(await page1.evaluate(() => {
+      const w = window as TapTestWin
+      return [w.__pushV2Fake!.counts().claimTap, (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value.replace(/\u200B/g, ''), w._history_index]
+    })).toEqual([1, 'unsaved mindbox draft', idxAtDraft])
+    await page1.evaluate(() => (window as TapTestWin)._mindbox_clear?.())
+    await page1.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+    expect(await page1.evaluate(() => (window as unknown as { __pushV2Fake: { counts: () => { claimTap: number } } }).__pushV2Fake.counts().claimTap)).toBe(1)
+    await ctx1.close()
+
+    // --- Phase B: Page layout (window._scroller_mode === 'page') reload with retained query, pending startup tap, and _launch_fragment_gate ---
+    const ctx2 = await browser.newContext()
+    const page2 = await ctx2.newPage()
+    await installFakePushV2Handler(page2, { initialState: 'ready', enrollmentIdIndex: 21 })
+    await openUnlockedAdminAtRoot(page2)
+    await expect.poll(() => page2.evaluate(() => (window as TapTestWin)._launch_fragment_done), { timeout: 20_000 }).toBe(true)
+
+    // Establish a final retained query (#push_tap_other) before switching to Page layout and reloading
+    const otherIdxBtn2 = page2.locator(`.column:not(.hidden) .container[data-item-id="${otherId}"] .button.index`).first()
+    await expect(otherIdxBtn2).toBeVisible({ timeout: 15_000 })
+    await otherIdxBtn2.click()
+    await expect.poll(() => page2.evaluate(() => {
+      const w = window as TapTestWin
+      return [w._mindboxApplied, w._editor_change_pending, w._history_update_pending]
+    }), { timeout: 15_000 }).toEqual(['#push_tap_other', false, false])
+    const beforePage = await page2.evaluate(() => {
+      const w = window as TapTestWin
+      return { idx: w._history_index ?? 0, q: w._mindboxApplied ?? '' }
+    })
+
+    const tapIdPage = makeSentinelId(33)
+    await page2.evaluate(
+      ([prefKey, tid, itemId]) => {
+        localStorage.setItem(prefKey, JSON.stringify({ v: 1, hideTopEdge: false, hideModalBackdrop: false, attempt: null }))
+        sessionStorage.setItem('__push_v2_boot_gate', '1')
+        sessionStorage.setItem('__push_v2_boot_tap', JSON.stringify({ tapId: tid, id: itemId }))
+      },
+      [SCROLLER_PREF_KEY, tapIdPage, targetId] as const,
+    )
+    await page2.reload()
+    await waitForApp(page2)
+    // While _launch_fragment_gate holds launch over the retained #push_tap_other query: startup takeTap runs, ZERO early claim
+    await expect.poll(() => page2.evaluate(() => {
+      const w = window as TapTestWin
+      return [window._scroller_mode, document.documentElement.getAttribute('data-scroller'), window._server_confirmed, window._server_current, w.__pushV2Fake!.counts().takeTap]
+    }), { timeout: 30_000 }).toEqual(['page', 'page', true, true, 1])
+    await page2.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+    expect(await page2.evaluate(() => {
+      const w = window as TapTestWin
+      return [Boolean(w._launch_fragment_done), w._mindboxApplied ?? '', w.__pushV2Fake!.counts().claimTap, w.__pushV2Fake!.claimedTapIds(), Boolean(w._modal_visible?.())]
+    }), 'no early claim while _launch_fragment_gate holds retained query').toEqual([false, '', 0, [], false])
+
+    // Release _launch_fragment_gate -> retained #push_tap_other applies, then exactly one claim & selection
+    await page2.evaluate(() => (window as TapTestWin)._release_launch_fragment?.())
+    await expect.poll(() => page2.evaluate(() => {
+      const w = window as TapTestWin
+      return [Boolean(w._launch_fragment_done), w._mindboxApplied, w._history_index, w.__pushV2Fake!.claimedTapIds(), w.__pushV2Fake!.counts().claimTap]
+    }), { timeout: 20_000 }).toEqual([true, '#push_tap_body_target', beforePage.idx + 1, [tapIdPage], 1])
+    await expect(page2.locator(`.column:not(.hidden) .container.target[data-item-id="${targetId}"]`)).toBeVisible({ timeout: 15_000 })
+
+    // One Back step returns to #push_tap_other in Page layout
+    await page2.goBack()
+    await expect.poll(() => page2.evaluate(() => {
+      const w = window as TapTestWin
+      return [w._history_index, (w._mindboxApplied ?? '').trim(), w._popstate_scroll_pending, w._history_update_pending]
+    }), { timeout: 15_000 }).toEqual([beforePage.idx, beforePage.q, false, false])
+    await ctx2.close()
+  } finally {
+    for (const id of createdIds) {
+      await firestore().collection('items').doc(id).delete().catch(() => { refusedDeletes++ })
+    }
+    await restoreAdmin(snap)
+  }
+  expect(refusedDeletes, 'all created test items deleted cleanly on server').toBe(0)
+})
+
+test('two-window tap revocation: Window B stops push while Window A waits', async ({ browser }) => {
+  const snap = await snapshotAdmin()
+  await seedAdminKdfProfile()
+  const key = await importV1Key(KEY_BYTES)
+  const createdIds: string[] = []
+  let refusedDeletes = 0
+  const targetId = `push_tw_target_${Date.now()}`
+  const isWebKit = process.env.E2E_WEBKIT === '1'
+  const pageErrors: string[] = []
+  try {
+    await firestore().collection('items').doc(targetId).set({
+      user: ADMIN.uid, time: Date.now() + 60_000, attr: null, text: '#push_tw_target two-window target',
+    })
+    createdIds.push(targetId)
+
+    // Shared Node-side mock shell state across Window A and Window B (scene-scoped tap + receipt)
+    const shell = {
+      state: 'off' as 'off' | 'ready',
+      mode: null as 'v2' | null,
+      enrollmentId: null as string | null,
+      tuple: null as { enrollmentId: string; token: string; registeredAtMs: number; mode: 'v2' } | null,
+      pendingTap: null as { scene: 'A' | 'B'; tap: { tapId: string; id: string; enrollmentId: string; tappedAtMs: number; expiresAtMs: number } } | null,
+      receipt: null as { scene: 'A' | 'B'; tapId: string } | null,
+      takeCalls: { A: 0, B: 0 },
+      claimCalls: [] as Array<{ scene: 'A' | 'B'; tapId: string; claimed: boolean }>,
+      disableCalls: [] as Array<'A' | 'B'>,
+    }
+    const handleShellCall = (scene: 'A' | 'B', req: Record<string, unknown>) => {
+      const op = req?.op
+      if (req?.uid !== ADMIN.uid) return { error: 'denied' }
+      if (op === 'status') return { state: shell.state, mode: shell.mode }
+      if (op === 'enable') {
+        if (shell.state !== 'off') return { error: 'busy' }
+        shell.enrollmentId = makeSentinelId(41)
+        shell.state = 'ready'
+        shell.mode = 'v2'
+        const registeredAtMs = Date.now() - 10_000
+        const token = makeSentinelToken(41)
+        shell.tuple = { enrollmentId: shell.enrollmentId, token, registeredAtMs, mode: 'v2' }
+        return { enrollmentId: shell.enrollmentId, token, registeredAtMs, alertKey: FIXTURE_ALERT_KEY_B64 }
+      }
+      if (op === 'refresh') return shell.state === 'ready' && shell.tuple ? { ...shell.tuple } : { error: 'unavailable' }
+      if (op === 'disable') {
+        shell.disableCalls.push(scene)
+        shell.state = 'off'; shell.mode = null; shell.tuple = null; shell.pendingTap = null; shell.receipt = null
+        return { disabled: true, enrollmentId: shell.enrollmentId }
+      }
+      if (op === 'takeTap') {
+        shell.takeCalls[scene]++
+        if (shell.mode !== 'v2') return { error: 'unavailable' }
+        if (shell.pendingTap && shell.pendingTap.scene === scene) {
+          const tap = shell.pendingTap.tap
+          shell.pendingTap = null
+          shell.receipt = { scene, tapId: tap.tapId }
+          return { tap }
+        }
+        return { tap: null }
+      }
+      if (op === 'claimTap') {
+        const tapId = String(req.tapId ?? '')
+        const ok = shell.mode === 'v2' && shell.receipt !== null && shell.receipt.scene === scene && shell.receipt.tapId === tapId
+        if (ok) shell.receipt = null
+        shell.claimCalls.push({ scene, tapId, claimed: ok })
+        return { claimed: ok }
+      }
+      return { error: 'denied' }
+    }
+    const wireScene = async (page: Page, scene: 'A' | 'B') => {
+      let reloading = true
+      page.on('pageerror', e => {
+        if (isWebKit && reloading && WEBKIT_RELOAD_ABORT_RE.test(e.message)) return
+        pageErrors.push(`${scene}: ${e.message}`)
+      })
+      await page.exposeFunction('__mockPushV2', (req: Record<string, unknown>) => handleShellCall(scene, req))
+      await page.addInitScript(() => {
+        const authHandler = { postMessage: () => Promise.resolve({ error: 'cancelled' }) }
+        const pushV2 = {
+          postMessage: (req: Record<string, unknown>) =>
+            (window as unknown as { __mockPushV2: (r: Record<string, unknown>) => Promise<unknown> }).__mockPushV2(req),
+        }
+        const handlers = { mindPageAuthV1: authHandler, mindPagePushV2: pushV2 }
+        try {
+          Object.defineProperty(window, 'webkit', { value: { messageHandlers: handlers }, configurable: true })
+        } catch {
+          const w = window as unknown as { webkit?: { messageHandlers?: Record<string, unknown> } }
+          if (w.webkit?.messageHandlers) Object.assign(w.webkit.messageHandlers, handlers)
+        }
+      })
+      return { endReload: () => { reloading = false } }
+    }
+
+    const ctx = await browser.newContext()
+    const pageA = await ctx.newPage()
+    const errA = await wireScene(pageA, 'A')
+    await openUnlockedAdminAtRoot(pageA)
+    await expect.poll(() => pageA.evaluate(() => [
+      (window as unknown as { _launch_fragment_done?: boolean })._launch_fragment_done, window._server_current,
+    ]), { timeout: 20_000 }).toEqual([true, true])
+    errA.endReload()
+
+    // Window A enrolls V2
+    await ensureMindboxFocused(pageA)
+    await mindbox(pageA).fill('/_push on')
+    await pageA.locator('.header-container .button.create').click()
+    await dismissAlertModal(pageA, PUSH_MESSAGES.enrolledSealed)
+    const enrolledV2 = await openPushRecord((await firestore().collection('users').doc(ADMIN.uid).get()).data()?.[NATIVE_PUSH_FIELD], ADMIN.uid, key, Date.now())
+    expect(enrolledV2?.v).toBe(2)
+
+    // Window B opens in the same browser profile (same signed-in account)
+    const pageB = await ctx.newPage()
+    const errB = await wireScene(pageB, 'B')
+    await pageB.goto('/')
+    await waitForApp(pageB)
+    await expect.poll(() => pageB.evaluate(() => [
+      window._server_confirmed,
+      window._server_current,
+      (window as unknown as { __kdfReady?: boolean }).__kdfReady,
+      (window as unknown as { _launch_fragment_done?: boolean })._launch_fragment_done,
+    ]), { timeout: 30_000 }).toEqual([true, true, true, true])
+    errB.endReload()
+    await pageA.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+
+    const beforeA = await pageA.evaluate(() => { const w = window as TapTestWin; return { idx: w._history_index ?? 0, q: w._mindboxApplied ?? '' } })
+    const beforeB = await pageB.evaluate(() => { const w = window as TapTestWin; return { idx: w._history_index ?? 0, q: w._mindboxApplied ?? '' } })
+
+    // Hold Window A's _server_check() so Window B can run /_push off while Window A waits
+    await pageA.evaluate(() => {
+      const w = window as unknown as {
+        _server_check: () => Promise<boolean>
+        __twCheckEntered?: boolean
+        __twReleaseCheck?: () => void
+      }
+      const orig = w._server_check
+      w.__twCheckEntered = false
+      w._server_check = () => {
+        w.__twCheckEntered = true
+        return new Promise<boolean>(resolve => {
+          w.__twReleaseCheck = () => void orig().then(resolve, () => resolve(false))
+        })
+      }
+    })
+
+    // Tap bound to Window A only; Window A pulls takeTap and enters held _server_check()
+    const tapId = makeSentinelId(42)
+    const tappedAtMs = Date.now()
+    const takeBAtTap = shell.takeCalls.B
+    shell.pendingTap = {
+      scene: 'A',
+      tap: { tapId, id: targetId, enrollmentId: shell.enrollmentId!, tappedAtMs, expiresAtMs: tappedAtMs + 30_000 },
+    }
+    await pageA.evaluate(() => window.dispatchEvent(new Event('mindpagepushtap')))
+    await expect.poll(() => pageA.evaluate(() => (window as unknown as { __twCheckEntered?: boolean }).__twCheckEntered), { timeout: 15_000 }).toBe(true)
+    expect(shell.receipt).toEqual({ scene: 'A', tapId })
+    expect(shell.takeCalls.B, 'Window B never receives Window A tap').toBe(takeBAtTap)
+
+    // Window B runs /_push off -> invalidates Window A's handed-out receipt and cleans up the V2 server slot
+    const disablesBeforeOff = shell.disableCalls.length
+    expect(await pageB.evaluate(() => window._create('/_push off', { command: true, return_alerts: true }))).toBe(PUSH_MESSAGES.offSaved)
+    expect(shell.disableCalls.slice(disablesBeforeOff)).toEqual(['B'])
+    expect(shell.receipt).toBeNull()
+
+    // Release Window A's real _server_check() -> Window A calls claimTap -> {claimed:false} -> 0 selections
+    await pageA.evaluate(() => (window as unknown as { __twReleaseCheck?: () => void }).__twReleaseCheck?.())
+    await expect.poll(() => shell.claimCalls.length, { timeout: 20_000 }).toBe(1)
+    expect(shell.claimCalls).toEqual([{ scene: 'A', tapId, claimed: false }])
+    await pageA.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+    expect(await pageA.evaluate(() => { const w = window as TapTestWin; return { idx: w._history_index ?? 0, q: w._mindboxApplied ?? '' } })).toEqual(beforeA)
+    expect(await pageB.evaluate(() => { const w = window as TapTestWin; return { idx: w._history_index ?? 0, q: w._mindboxApplied ?? '' } })).toEqual(beforeB)
+    await expect.poll(async () => (await firestore().collection('users').doc(ADMIN.uid).get()).data()?.[NATIVE_PUSH_FIELD], { timeout: 15_000 }).toBeUndefined()
+    await ctx.close()
+    expect(pageErrors, 'zero unexpected pageerrors across both windows').toEqual([])
+  } finally {
+    for (const id of createdIds) {
+      await firestore().collection('items').doc(id).delete().catch(() => { refusedDeletes++ })
+    }
+    await restoreAdmin(snap)
+  }
+  expect(refusedDeletes, 'all created test items deleted cleanly on server').toBe(0)
 })
