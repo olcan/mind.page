@@ -973,8 +973,22 @@ test('marked native shell sign-in fits Reload bar inside safe area and keeps she
       userRight: expect.any(Number),
     })
     if (cdp) {
-      const userRight = await page.evaluate(() => Math.round(document.querySelector('.header .user')!.getBoundingClientRect().right))
-      expect(userRight, 'signed-in avatar inside right safe inset').toBeLessThanOrEqual(390 - 40)
+      // Ordinary 390px edge under @media (max-width: 600px): 390px column (0 margin-right)
+      // - 6px .header-container padding-right + 5px .user negative margin-right = 389px.
+      // Marked shell drops build 2's side insets, so the avatar ignores the live 40px right inset.
+      const { userRight, rightInset } = await page.evaluate(() => {
+        const p = document.createElement('div')
+        p.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;padding-right:env(safe-area-inset-right,0px)'
+        document.body.appendChild(p)
+        const rightInset = Math.round(parseFloat(getComputedStyle(p).paddingRight))
+        p.remove()
+        return {
+          userRight: Math.round(document.querySelector('.header .user')!.getBoundingClientRect().right),
+          rightInset,
+        }
+      })
+      expect(rightInset, '40px right safe-area inset active after reload').toBe(40)
+      expect(userRight, 'signed-in avatar stays at ordinary unshifted edge (ignores 40px right inset)').toBe(389)
     }
   } finally {
     await clearFixtureDocs(FIXTURE.uid)

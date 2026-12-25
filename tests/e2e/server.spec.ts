@@ -718,7 +718,9 @@ test.describe('pwa scopes', () => {
     const padR = document.querySelector('.column:first-child .column-padding')!.getBoundingClientRect()
     const edR = document.querySelector('.header .editor')!.getBoundingClientRect()
     const userR = document.querySelector('.header .user')!.getBoundingClientRect()
-    const veilR = document.querySelector('.top-veil')?.getBoundingClientRect()
+    const veilEl = document.querySelector('.top-veil') as HTMLElement | null
+    const veilR = veilEl?.getBoundingClientRect()
+    const veilCs = veilEl ? getComputedStyle(veilEl) : null
     const sc = document.documentElement.getAttribute('data-scroller') === 'page' ? document.documentElement : document.body
     return {
       mode: window._scroller_mode,
@@ -730,15 +732,41 @@ test.describe('pwa scopes', () => {
       edLeft: rnd(edR.left),
       userRight: rnd(userR.right),
       veilRect: veilR ? { left: rnd(veilR.left), right: rnd(veilR.right), height: rnd(veilR.height) } : null,
+      veilStyle: veilCs
+        ? {
+            bg: veilCs.backgroundColor,
+            blur: veilCs.backdropFilter || veilCs.getPropertyValue('-webkit-backdrop-filter') || 'none',
+            pointerEvents: veilCs.pointerEvents,
+          }
+        : null,
       topEdges: document.querySelectorAll('.top-edge').length,
       topBand: items.style.getPropertyValue('--top-band'),
       multiCol: items.classList.contains('multi-column'),
       colLeft: rnd(col.getBoundingClientRect().left),
       colRight: rnd(col.getBoundingClientRect().right),
+      colMinHeight: getComputedStyle(col).minHeight,
       htmlOverflow: getComputedStyle(document.documentElement).overflow,
       bodyOverflow: getComputedStyle(document.body).overflow,
     }
   }
+
+  const readEnvInsets = (target: Page) =>
+    target.evaluate(() => {
+      const p = document.createElement('div')
+      p.style.cssText =
+        'position:fixed;visibility:hidden;pointer-events:none;' +
+        'padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)'
+      document.body.appendChild(p)
+      const cs = getComputedStyle(p)
+      const out = {
+        top: Math.round(parseFloat(cs.paddingTop)),
+        right: Math.round(parseFloat(cs.paddingRight)),
+        bottom: Math.round(parseFloat(cs.paddingBottom)),
+        left: Math.round(parseFloat(cs.paddingLeft)),
+      }
+      p.remove()
+      return out
+    })
 
   const assertClipRefreshOnTopInsetOnly = async (
     target: Page,
@@ -771,33 +799,36 @@ test.describe('pwa scopes', () => {
       .toEqual({ cutPart: false, label: true })
   }
 
-  const assertBottomPaddingAndLastItem = async (
+  const assertSharedBottomPaddingAndLastItem = async (
     target: Page,
     cdp: CDPSession,
     isPageMode: boolean,
     label: string,
   ) => {
     const readPadBottom = () => target.evaluate(() => parseFloat(getComputedStyle(document.querySelector('.items')!).paddingBottom))
+    await expect.poll(() => readEnvInsets(target), `${label}: bottom 34 env live`).toEqual({ top: 59, right: 0, bottom: 34, left: 0 })
     const padWith34 = await readPadBottom()
     await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, right: 0, bottom: 0, left: 0 } })
-    await expect.poll(async () => Math.round(padWith34 - (await readPadBottom())), `${label}: bottom padding delta matches 34px inset`).toBe(34)
+    await expect.poll(() => readEnvInsets(target), `${label}: bottom 0 env live`).toEqual({ top: 59, right: 0, bottom: 0, left: 0 })
+    const padWith0 = await readPadBottom()
+    expect(Math.round(padWith34 - padWith0), `${label}: bottom padding ignores bottom safe-area inset`).toBe(0)
     await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, right: 0, bottom: 34, left: 0 } })
-    await expect.poll(async () => Math.round(await readPadBottom()), `${label}: bottom padding restored`).toBe(Math.round(padWith34))
+    await expect.poll(() => readEnvInsets(target), `${label}: bottom 34 env restored`).toEqual({ top: 59, right: 0, bottom: 34, left: 0 })
     const lastRect = await target.evaluate(pm => {
       const sc = pm ? document.documentElement : document.body
       const vis = [...document.querySelectorAll<HTMLElement>('.column:not(.hidden) .super-container:not(.hidden)')]
       const last = vis[vis.length - 1]
       const cur = last.getBoundingClientRect()
-      const wantTop = Math.max(0, Math.min(sc.scrollHeight - sc.clientHeight, sc.scrollTop + cur.bottom - (844 - 122)))
+      const wantTop = Math.max(0, Math.min(sc.scrollHeight - sc.clientHeight, sc.scrollTop + cur.bottom - (844 - 88)))
       sc.scrollTo(0, wantTop)
       const r = last.getBoundingClientRect()
       return { top: Math.round(r.top), bottom: Math.round(r.bottom) }
     }, isPageMode)
-    expect(lastRect.bottom, `${label}: last item clears 122 px bottom controls`).toBeLessThanOrEqual(844 - 122)
+    expect(lastRect.bottom, `${label}: last item reachable above ordinary bottom area`).toBeLessThanOrEqual(844 - 88)
     expect(lastRect.bottom, `${label}: last item stays visible below 59 px top bar`).toBeGreaterThan(59)
   }
 
-  test('marked shell activates on exact root (with fragment) only, handles all four edges, capped bleed, inset changes without resize, zoom, recovery, and modals in Body', async ({
+  test('marked shell activates on exact root (with fragment) only, shares icon layout, clears top veil, keeps 1450 2-col, zoom, top-only clip, recovery, and modals in Body', async ({
     browser,
     browserName,
   }) => {
@@ -868,7 +899,7 @@ test.describe('pwa scopes', () => {
       await negCtx.close()
     }
 
-    // 2. Body scroller: portrait -> bottom delta/last item -> swapped sides -> 1450 capped bleed + 700px columns -> zoom -> clip -> zero -> recovery & short-screen modal
+    // 2. Body scroller: portrait + clear veil + padding press -> shared bottom/last item -> 1450 2-col -> ordinary zoom -> clip -> zero -> recovery & short-screen modal
     const bodyCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
     try {
       await bodyCtx.addInitScript(() => Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' }))
@@ -887,75 +918,47 @@ test.describe('pwa scopes', () => {
         standalone: null,
       })
       const initTime = await page.evaluate(() => window._init_time)
-      expect(await page.evaluate(geom), 'portrait Body geometry').toMatchObject({
+      expect(await page.evaluate(geom), 'portrait Body geometry and clear shell veil at positive top').toMatchObject({
         mode: 'body',
         overflowX: 0,
         boxRect: { left: 0, right: 390, top: 59 },
         padRect: { left: 0, right: 390 },
         veilRect: { left: 0, right: 390, height: 59 },
+        veilStyle: { bg: 'rgba(0, 0, 0, 0)', blur: 'none', pointerEvents: 'none' },
         topEdges: 0,
       })
+      const off = () =>
+        page.evaluate(() => Math.round(document.body.scrollTop) - (document.querySelector('.header') as HTMLElement).offsetTop)
+      await page.evaluate(() => document.body.scrollBy(0, -30))
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+      expect(await off(), 'pulled down before top-strip tap').toBe(-30)
       await page.touchscreen.tap(195, 25)
-      await page.waitForTimeout(80)
-      expect(await page.locator('.background.visible').count(), 'shell omits /t/ top-strip alert').toBe(0)
+      await expect.poll(off, { message: 'padding receives press in clear top strip and returns to header' }).toBe(0)
+      expect(
+        await page.evaluate(() => ({ told: document.querySelectorAll('.background.visible').length, active: document.activeElement?.tagName })),
+        'shell omits /t/ top-strip alert and keeps focus off MindBox',
+      ).toEqual({ told: 0, active: 'BODY' })
       await page.locator('.header .backdrop').first().tap()
       await expect(page.locator('#textarea-mindbox')).toBeFocused()
       await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
-      await assertBottomPaddingAndLastItem(page, cdp, false, 'Body')
+      await assertSharedBottomPaddingAndLastItem(page, cdp, false, 'Body')
 
-      // Landscape with swapped asymmetric sides (NO resize between swaps)
-      await page.setViewportSize({ width: 844, height: 390 })
-      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, left: 59, right: 21, bottom: 21 } })
-      await page.evaluate(() => document.body.scrollTo(0, (document.querySelector('.header') as HTMLElement).offsetTop))
-      await expect.poll(() => page.evaluate(() => Math.round(document.querySelector('.column:not(.hidden)')!.getBoundingClientRect().left))).toBe(59)
-      const landA = await page.evaluate(geom)
-      expect(landA).toMatchObject({ overflowX: 0, initTime, boxRect: { left: 0, right: 844, top: 0 }, padRect: { left: 0, right: 844 }, colLeft: 59 })
-      expect(landA.colRight).toBeLessThanOrEqual(844 - 21)
-      expect(landA.edLeft).toBeGreaterThanOrEqual(59)
-      expect(landA.userRight).toBeLessThanOrEqual(844 - 21)
-
-      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, left: 21, right: 59, bottom: 21 } })
-      await expect.poll(() => page.evaluate(() => Math.round(document.querySelector('.column:not(.hidden)')!.getBoundingClientRect().left))).toBe(21)
-      const landB = await page.evaluate(geom)
-      expect(landB).toMatchObject({ overflowX: 0, initTime, boxRect: { left: 0, right: 844, top: 0 }, colLeft: 21 })
-      expect(landB.colRight).toBeLessThanOrEqual(844 - 59)
-      expect(landB.edLeft).toBeGreaterThanOrEqual(21)
-      expect(landB.userRight).toBeLessThanOrEqual(844 - 59)
-
-      // 1450x600 zoom 1: wait for inset change before measuring capped single-column full-bleed header/padding, then 700px 2-col switch without resize
+      // 1450x600 zoom 1 with 59/21 side insets: no side subtraction -> 2 columns with ordinary 8px gutters
       await page.setViewportSize({ width: 1450, height: 600 })
       await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, left: 59, right: 21, bottom: 0 } })
-      await expect
-        .poll(() => page.evaluate(() => [document.querySelectorAll('.column:not(.hidden)').length, Math.round(document.querySelector('.column:not(.hidden)')!.getBoundingClientRect().left)]))
-        .toEqual([1, 59])
-      const capBody = await page.evaluate(geom)
-      expect(capBody, 'Body 1450x600 zoom 1 keeps 1000px reading cap while header & strip bleed to 1450').toMatchObject({
-        overflowX: 0,
-        cols: [{ left: 59, right: 1059, width: 1000 }],
-        boxRect: { left: 0, right: 1450 },
-        padRect: { left: 0, right: 1450 },
-        userRight: 1054,
-      })
-      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, left: 20, right: 20, bottom: 0 } })
+      await expect.poll(() => readEnvInsets(page), 'Body 1450x600 side insets live').toEqual({ top: 0, left: 59, right: 21, bottom: 0 })
       await expect.poll(() => page.evaluate(() => document.querySelectorAll('.column:not(.hidden)').length)).toBe(2)
       const mc = await page.evaluate(geom)
-      expect(mc.multiCol, 'multi-column active at 1410 usable').toBe(true)
-      expect(mc.cols[0].left, 'multi-column keeps 8px left gutter + 20px inset').toBe(28)
-      expect(mc.cols[1].right, 'multi-column keeps right inset + 8px gutter').toBeLessThanOrEqual(1450 - 20 - 8)
+      expect(mc.initTime, 'Body 1450x600 keeps same document').toBe(initTime)
+      expect(mc.multiCol, 'multi-column active at 1450 even with 59/21 side insets').toBe(true)
+      expect(mc.cols[0].left, 'multi-column keeps ordinary 8px left gutter').toBe(8)
+      expect(mc.cols[1].right, 'multi-column keeps ordinary 8px right gutter').toBe(1442)
       expect(mc.overflowX, 'multi-column no overflow').toBe(0)
-      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, left: 59, right: 21, bottom: 0 } })
-      await expect
-        .poll(() => page.evaluate(() => [document.querySelectorAll('.column:not(.hidden)').length, Math.round(document.querySelector('.column:not(.hidden)')!.getBoundingClientRect().left)]))
-        .toEqual([1, 59])
-      expect(await page.evaluate(geom), 'returning to 1 col at 1450 keeps full-bleed right').toMatchObject({
-        boxRect: { left: 0, right: 1450 },
-        padRect: { left: 0, right: 1450 },
-        userRight: 1054,
-      })
 
-      // /_zoom 0.75 at 669x844, then top-inset-only clip refresh, then zero inset
+      // /_zoom 0.75 at 669x844 (ordinary unshifted geometry), then top-inset-only clip refresh, then zero inset
       await page.setViewportSize({ width: 669, height: 844 })
       await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, left: 59, right: 21, bottom: 34 } })
+      await expect.poll(() => readEnvInsets(page), 'Body 669x844 insets live').toEqual({ top: 59, left: 59, right: 21, bottom: 34 })
       await page.evaluate(() => document.body.scrollTo(0, (document.querySelector('.header') as HTMLElement).offsetTop))
       const runZoom = async (cmd: string, expected: string) => {
         await page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
@@ -967,10 +970,14 @@ test.describe('pwa scopes', () => {
       await runZoom('/_zoom 0.75', '0.75')
       await expect.poll(() => page.evaluate(() => Math.round(document.querySelector('.header-container')!.getBoundingClientRect().top))).toBe(59)
       const zg = await page.evaluate(geom)
-      expect(zg).toMatchObject({ overflowX: 0, boxRect: { left: 0, right: 669, top: 59 }, padRect: { left: 0, right: 669 }, veilRect: { left: 0, right: 669, height: 59 }, colLeft: 59 })
-      expect(zg.colRight).toBeLessThanOrEqual(669 - 21)
-      expect(zg.edLeft).toBeGreaterThanOrEqual(59)
-      expect(zg.userRight).toBeLessThanOrEqual(669 - 21)
+      expect(zg, 'zoomed Body keeps ordinary full width with no side insets').toMatchObject({
+        overflowX: 0,
+        boxRect: { left: 0, top: 59 },
+        padRect: { left: 0 },
+        veilRect: { left: 0, right: 669, height: 59 },
+        colLeft: 0,
+      })
+      expect(zg.colRight, 'zoomed Body column reaches right edge without right inset').toBeGreaterThanOrEqual(668)
       expect(
         await page.evaluate(() => {
           const r = (document.querySelector('.header .editor .buttons .create') as HTMLElement).getBoundingClientRect()
@@ -1055,7 +1062,7 @@ test.describe('pwa scopes', () => {
 
   })
 
-  test('marked shell in Page mode handles all four edges, capped zoom bleed, top-only clip, bottom clearance, and measured modal cover', async ({
+  test('marked shell clears loading on an initially short notebook in Body and Page, shares icon layout, keeps top-only clip, ordinary zoom cap, and measured modal cover', async ({
     browser,
     browserName,
   }) => {
@@ -1070,35 +1077,46 @@ test.describe('pwa scopes', () => {
     const keepInst = new Set(origInst.docs.map(d => d.id))
     const pageCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
     try {
-      const now = Date.now()
-      await Promise.all([
-        db.collection('items').doc('shell-edges-pg-1').set({ user: ADMIN.uid, text: '#_pin #shell_pg_1\n<div style="height:400px">page item 1</div>', time: now }),
-        db.collection('items').doc('shell-edges-pg-2').set({ user: ADMIN.uid, text: '#_pin #shell_pg_2\n<div style="height:400px">page item 2</div>', time: now - 1000 }),
-      ])
       const adminSecret = secretFor(ADMIN, 'shell-edges-page')
       await pageCtx.addInitScript(
-        ([uid, sec, prefKey]) => {
+        ([uid, sec]) => {
           Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' })
           if (window === window.top && location.protocol.startsWith('http')) {
             localStorage.setItem('mindpage_secret', sec)
             localStorage.setItem('mindpage_kdf', 'off')
             localStorage.setItem('mindpage_user', JSON.stringify({ uid }))
-            localStorage.setItem(prefKey, JSON.stringify({ v: 1, hideTopEdge: true, hideModalBackdrop: false, attempt: null }))
           }
         },
-        [ADMIN.uid, adminSecret, SCROLLER_PREF_KEY] as const,
+        [ADMIN.uid, adminSecret] as const,
       )
       await routeMarkEdges(pageCtx, browserName, u => u.pathname === '/')
       const p = await pageCtx.newPage()
       const cdp = await pageCtx.newCDPSession(p)
+
+      const now = Date.now()
+      // Initially short notebook (1 short item) reaches header and clears loading in Body and Page with no forced 100vh first-column minimum
+      await db.collection('items').doc('shell-edges-short').set({ user: ADMIN.uid, text: '#shell_short hi', time: now + 1000 })
       await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, right: 0, bottom: 34, left: 0 } })
       await signIn(p, ADMIN, '/')
       await waitForApp(p)
+      expect(await p.evaluate(geom), 'short Body notebook reaches header, clears loading, and keeps ordinary min-height').toMatchObject({
+        mode: 'body',
+        boxRect: { left: 0, right: 390, top: 59 },
+        veilRect: { left: 0, right: 390, height: 59 },
+        veilStyle: { bg: 'rgba(0, 0, 0, 0)', blur: 'none', pointerEvents: 'none' },
+        colMinHeight: '100%',
+      })
+
+      // Same initially short notebook reaches header and clears loading in Page mode with no forced 100vh first-column minimum
+      await p.evaluate(
+        prefKey => localStorage.setItem(prefKey, JSON.stringify({ v: 1, hideTopEdge: true, hideModalBackdrop: false, attempt: null })),
+        SCROLLER_PREF_KEY,
+      )
       await p.reload()
       await waitForApp(p)
 
       const pg0 = await p.evaluate(geom)
-      expect(pg0, 'Page mode keeps html/body scroll owners, no top-band, full-bleed header/veil').toMatchObject({
+      expect(pg0, 'short Page notebook reaches header, keeps html/body scroll owners, no top-band, clear veil, ordinary min-height').toMatchObject({
         mode: 'page',
         htmlOverflow: 'auto',
         bodyOverflow: 'visible',
@@ -1107,46 +1125,40 @@ test.describe('pwa scopes', () => {
         overflowX: 0,
         boxRect: { left: 0, right: 390, top: 59 },
         veilRect: { left: 0, right: 390, height: 59 },
+        veilStyle: { bg: 'rgba(0, 0, 0, 0)', blur: 'none', pointerEvents: 'none' },
+        colMinHeight: '100%',
       })
+      await Promise.all([
+        db.collection('items').doc('shell-edges-pg-1').set({ user: ADMIN.uid, text: '#_pin #shell_pg_1\n<div style="height:400px">page item 1</div>', time: now }),
+        db.collection('items').doc('shell-edges-pg-2').set({ user: ADMIN.uid, text: '#_pin #shell_pg_2\n<div style="height:400px">page item 2</div>', time: now - 1000 }),
+      ])
+      await expect.poll(() => p.locator('.column:not(.hidden) .super-container:not(.hidden)').count(), { timeout: 15_000 }).toBeGreaterThanOrEqual(2)
+
       const pInit = pg0.initTime
       await p.locator('.header .backdrop').first().tap()
       await expect(p.locator('#textarea-mindbox')).toBeFocused()
       await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
-      await assertBottomPaddingAndLastItem(p, cdp, true, 'Page')
-
-      await p.setViewportSize({ width: 844, height: 340 })
-      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, left: 59, right: 21, bottom: 34 } })
-      await p.evaluate(() => document.documentElement.scrollTo(0, (document.querySelector('.header') as HTMLElement).offsetTop))
-      await expect.poll(() => p.evaluate(() => Math.round(document.querySelector('.column:not(.hidden)')!.getBoundingClientRect().left))).toBe(59)
-      const pgSideA = await p.evaluate(geom)
-      expect(pgSideA).toMatchObject({ initTime: pInit, overflowX: 0, boxRect: { left: 0, right: 844 }, padRect: { left: 0, right: 844 }, colLeft: 59 })
-      expect(pgSideA.edLeft >= 59 && pgSideA.userRight <= 844 - 21).toBe(true)
-
-      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, left: 21, right: 59, bottom: 34 } })
-      await expect.poll(() => p.evaluate(() => Math.round(document.querySelector('.column:not(.hidden)')!.getBoundingClientRect().left))).toBe(21)
-      const pgSideB = await p.evaluate(geom)
-      expect(pgSideB).toMatchObject({ initTime: pInit, overflowX: 0, boxRect: { left: 0, right: 844 }, colLeft: 21 })
-      expect(pgSideB.userRight).toBeLessThanOrEqual(844 - 59)
+      await assertSharedBottomPaddingAndLastItem(p, cdp, true, 'Page')
 
       // Page clip refresh on top-inset-only change (left/right/bottom held fixed at 59/21/34)
+      await p.setViewportSize({ width: 844, height: 340 })
       await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, left: 59, right: 21, bottom: 34 } })
-      await expect.poll(() => p.evaluate(() => Math.round(document.querySelector('.column:not(.hidden)')!.getBoundingClientRect().left))).toBe(59)
+      await expect.poll(() => readEnvInsets(p), 'Page 844x340 insets live').toEqual({ top: 59, left: 59, right: 21, bottom: 34 })
       await assertClipRefreshOnTopInsetOnly(p, cdp, true, { top: 59, left: 59, right: 21, bottom: 34 }, 40, 'Page')
 
-      // Page 844x340 zoom 0.75: capped 1000 local px (750 screen px) column keeps avatar at 805 while header & strip bleed to 844
+      // Page 844x340 zoom 0.75: ordinary 1000 local px (750 screen px) cap starting at left 0 with no side shift or forced bleed
       await p.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
       await p.locator('#textarea-mindbox').fill('/_zoom 0.75')
       await p.locator('#textarea-mindbox').press('Shift+Enter')
       await expect.poll(() => p.evaluate(() => getComputedStyle(document.querySelector('.items')!).zoom)).toBe('0.75')
       await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
       const pgZoom = await p.evaluate(geom)
-      expect(pgZoom, 'Page 844x340 zoom 0.75 keeps 750px capped column and full-bleed 844 header/strip').toMatchObject({
+      expect(pgZoom, 'Page 844x340 zoom 0.75 keeps ordinary 750px capped column from left 0').toMatchObject({
         initTime: pInit,
         overflowX: 0,
-        cols: [{ left: 59, right: 809, width: 750 }],
-        boxRect: { left: 0, right: 844 },
-        padRect: { left: 0, right: 844 },
-        userRight: 805,
+        cols: [{ left: 0, right: 750, width: 750 }],
+        boxRect: { left: 0, right: 750 },
+        padRect: { left: 0, right: 750 },
       })
       await p.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).focus({ preventScroll: true }))
       await p.locator('#textarea-mindbox').fill('/_zoom')
@@ -1154,7 +1166,7 @@ test.describe('pwa scopes', () => {
       await expect.poll(() => p.evaluate(() => getComputedStyle(document.querySelector('.items')!).zoom)).toBe('1')
       await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
       await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, left: 0, right: 0, bottom: 0 } })
-      await expect.poll(() => p.evaluate(() => Math.round(document.querySelector('.column:not(.hidden)')!.getBoundingClientRect().left))).toBe(0)
+      await expect.poll(() => p.evaluate(() => Math.round(document.querySelector('.header-container')!.getBoundingClientRect().top))).toBe(0)
       expect((await p.evaluate(geom)).initTime, 'Page zero inset keeps same document').toBe(pInit)
       await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, left: 59, right: 21, bottom: 34 } })
 
@@ -1222,17 +1234,21 @@ test.describe('pwa scopes', () => {
           viewport: [...document.querySelectorAll('meta[name="viewport"]')].map(m => m.getAttribute('content')),
           statusBar: document.querySelectorAll('meta[name="apple-mobile-web-app-status-bar-style"]').length,
           veil: document.querySelectorAll('.top-veil').length,
+          veilBg: getComputedStyle(document.querySelector('.top-veil')!).backgroundColor,
+          veilBlur: getComputedStyle(document.querySelector('.top-veil')!).backdropFilter || getComputedStyle(document.querySelector('.top-veil')!).getPropertyValue('-webkit-backdrop-filter') || 'none',
           probe: document.querySelectorAll('.edge-probe').length,
           overflowX: document.body.scrollWidth - document.body.clientWidth,
         })),
-        'WebKit marked root activates head, veil, probe, and zero overflow',
+        'WebKit marked root activates head, clear veil, no probe, and zero overflow',
       ).toEqual({
         marked: true,
         translucent: 'active',
         viewport: [coverViewport],
         statusBar: 0,
         veil: 1,
-        probe: 1,
+        veilBg: 'rgba(0, 0, 0, 0)',
+        veilBlur: 'none',
+        probe: 0,
         overflowX: 0,
       })
       await page.locator('.header .backdrop').first().tap()

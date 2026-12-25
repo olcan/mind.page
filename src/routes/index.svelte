@@ -2715,9 +2715,7 @@
     // padding += Math.max(0, 20 - (prevScrollTop + padding - prevPadding))
     itemsdiv.querySelectorAll('.column-padding').forEach((div: HTMLElement) => (div.style.height = padding + 'px'))
     // adjust bottom padding and then scroll position to prevent jumping
-    itemsdiv.style.paddingBottom = shellEdges
-      ? `calc(${padding + topBand() / appliedZoom}px + var(--local-bottom-inset, 0px))`
-      : padding + topBand() / appliedZoom + 'px'
+    itemsdiv.style.paddingBottom = padding + topBand() / appliedZoom + 'px'
     itemsdiv.style.setProperty('--view-height', viewHeight + 'px') // (the first column's least height, in the styles)
     lastViewHeight = viewHeight
     if (!skip_scroll) scrollTo(prevScrollTop + (padding - prevPadding) * appliedZoom, { announce: false }) // both paddings are local pixels
@@ -2777,7 +2775,7 @@
     // we use document width because it is invariant to zoom scale but sensitive to font size
     // also window.outerWidth can be stale after device rotation in iOS Safari
     // we divide by the validated zoom factor (never appliedZoom, which refreshes inside layout)
-    return Math.max(0, document.documentElement.clientWidth - (shellEdges ? shellInsetX : 0)) / (zoom?.factor ?? 1)
+    return document.documentElement.clientWidth / (zoom?.factor ?? 1)
   }
 
   let indexFromId = new Map<string, number>() // present and empty before the first indexing: the receipt path's `visibleNow` reads it during initialization (see hiddenItems)
@@ -11331,22 +11329,6 @@
   // pointer's press is closed again by that same tap's click. only a real press counts: a click made
   // by code (the route dispatches bare click events itself, and an item may call click()) or by a
   // key has no place of its own, and must not spend the one notice
-  // cached horizontal shell safe-area sum for usable-width column decisions,
-  // updated on geometry changes via ResizeObserver on `.edge-probe`
-  let shellInsetX = 0
-  function observeShellEdges(node: HTMLElement) {
-    const sync = (fromObserver: boolean) => {
-      const nextX = node.getBoundingClientRect().width
-      const xChanged = nextX !== shellInsetX
-      shellInsetX = nextX
-      if (fromObserver && xChanged) cutHeaderButtons()
-    }
-    sync(false)
-    if (typeof ResizeObserver == 'undefined') return
-    const observer = new ResizeObserver(() => sync(true))
-    observer.observe(node)
-    return { destroy() { observer.disconnect() } }
-  }
   function observeTopVeil(node: HTMLElement, active: boolean) {
     if (!active || typeof ResizeObserver == 'undefined') return
     const observer = new ResizeObserver(() => cutHeaderButtons())
@@ -16764,7 +16746,6 @@
 
 <!-- the note of a stop (noteStop) -->
 <div class="stop-note" class:visible={!!stopNote} role="status">{stopNote}</div>
-{#if shellEdges}<div class="edge-probe" aria-hidden="true" use:observeShellEdges></div>{/if}
 {#if showSignInBar}
   <div class="signin-bar" role="status">
     {#if useNativeShellUi}
@@ -17226,7 +17207,6 @@
   .pagehide-note button { pointer-events: auto; flex-shrink: 0; min-height: 36px; min-width: 44px; padding: 6px 12px; border-radius: 4px; border: 1px solid #d88; background: #fff; color: #222; font-size: 13px; font-weight: 600; cursor: pointer; }
   .signin-bar { position: fixed; z-index: 95; bottom: 24px; left: 50%; transform: translateX(-50%); width: max-content; box-sizing: border-box; display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px); padding: 6px 10px; border-radius: 6px; background: #1e2a3a; color: #dce8ff; border: 1px solid #48f; font-size: 13px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5); }
   .signin-bar button { flex-shrink: 0; min-height: 36px; min-width: 44px; padding: 6px 12px; border-radius: 4px; border: 1px solid #68a; background: #263448; color: #eef; font-size: 13px; font-weight: 600; cursor: pointer; }
-  .edge-probe { position: fixed; top: 0; left: 0; width: calc(env(safe-area-inset-left, 0px) + env(safe-area-inset-right, 0px)); height: 0; visibility: hidden; pointer-events: none; }
   :global(html[data-mindpage-edges][data-translucent='active']) :is(.stop-note, .pagehide-note, .signin-bar) { left: calc(50% + (env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) / 2); }
   :global(html[data-mindpage-edges][data-translucent='active']) .stop-note { max-width: calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 40px); }
   :global(html[data-mindpage-edges][data-translucent='active']) .pagehide-note { bottom: max(calc(96px + env(safe-area-inset-bottom, 0px)), var(--keyboard-clearance, 0px)); max-width: calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 24px); }
@@ -17281,13 +17261,15 @@
     width: 100%;
     height: env(safe-area-inset-top, 0px);
     z-index: 20;
+    pointer-events: none;
+  }
+  :global(html[data-translucent='active']:not([data-mindpage-edges])) .top-veil {
     /* a faint frosted glass (the owner, 2026-12-17: "probably light and blurry like glass", then of two
        tried on the phone: "frost is better but can be lighter (less white) and less blurred"); no
-       edge line, which would show at a zero height */
+       edge line, which would show at a zero height; unmarked icon only (clear in the marked shell) */
     background: rgba(255, 255, 255, 0.08);
     -webkit-backdrop-filter: blur(3px);
     backdrop-filter: blur(3px);
-    pointer-events: none;
   }
   .header {
     max-width: 100%;
@@ -17521,8 +17503,7 @@
      the route measures where it replaces `vh` (updateVerticalPadding: everywhere but iOS).
      Only in a window that has had a zoom (`zoomed`, set with the first one and kept): without
      one, a page too short to reach its header stays as it was */
-  .items:global(.zoomed) .column:first-child,
-  :global(html[data-mindpage-edges][data-translucent='active']) .column:first-child {
+  .items:global(.zoomed) .column:first-child {
     min-height: calc(var(--view-height, 100vh) / var(--zoom-factor, 1));
   }
   /* column padding allows scrolling top items to ~anywhere on screen */
@@ -17544,31 +17525,6 @@
   .items.multi-column {
     padding-left: 8px;
     box-sizing: border-box; /* include added padding */
-  }
-  /* marked native shell: side and bottom safe-area insets inside `.items` (divided once by
-     `--zoom-factor`), full-bleed header backing in single-column, preserved multi-column gutter
-     and 85vh scroll range, and extra bottom clearance behind the home area */
-  :global(html[data-mindpage-edges][data-translucent='active']) .items {
-    --local-left-inset: calc(env(safe-area-inset-left, 0px) / var(--zoom-factor, 1));
-    --local-right-inset: calc(env(safe-area-inset-right, 0px) / var(--zoom-factor, 1));
-    --local-bottom-inset: calc(env(safe-area-inset-bottom, 0px) / var(--zoom-factor, 1));
-    --header-pad-right: 10px;
-    box-sizing: border-box;
-    padding-left: var(--local-left-inset);
-    padding-right: var(--local-right-inset);
-    padding-bottom: calc(85vh + var(--top-band, 0px) / var(--zoom-factor, 1) + var(--local-bottom-inset));
-  }
-  :global(html[data-mindpage-edges][data-translucent='active']) .items.multi-column {
-    padding-left: calc(8px + var(--local-left-inset));
-  }
-  :global(html[data-mindpage-edges][data-translucent='active']) .items:not(.multi-column) :is(.column:first-child .column-padding, .header-container) {
-    --bleed-right: calc(100vw / var(--zoom-factor, 1) - var(--local-left-inset) - 100%);
-    margin-left: calc(-1 * var(--local-left-inset));
-    margin-right: calc(-1 * var(--bleed-right));
-  }
-  :global(html[data-mindpage-edges][data-translucent='active']) .items:not(.multi-column) .header-container {
-    padding-left: calc(10px + var(--local-left-inset));
-    padding-right: calc(var(--header-pad-right) + var(--bleed-right));
   }
 
   .items:not(.focused) :global(.item-menu),
@@ -17757,9 +17713,6 @@
 
   /* adapt to smaller windows/devices */
   @media only screen and (max-width: 600px) {
-    :global(html[data-mindpage-edges][data-translucent='active']) .items {
-      --header-pad-right: 6px;
-    }
     .column:not(.multi-column) {
       margin-right: 0; /* consistent w/ 0 padding-left of .super-container on small screen */
     }
