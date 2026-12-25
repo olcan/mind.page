@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 import { readFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import _ from 'lodash'
@@ -342,8 +343,8 @@ const schedulerSlice = extractRoute(
   'scheduler methods'
 )
 const startupConsoleSlice = extractRoute(
-  /      \/\/ set up replay log until \.console is set up in onMount[\s\S]*?\n      \}\)/,
-  'startup replay_log setup'
+  /      \/\/ set up replay log until \.console is set up in onMount[\s\S]*?(?=\n\n      if \(server_warning\))/,
+  'startup replay_log and _warn_diagnostic setup'
 )
 const postInitConsoleSlice = extractRoute(
   /          let replay = true, replayUid: string \| null = null[\s\S]*?\n          replay = false/,
@@ -352,10 +353,6 @@ const postInitConsoleSlice = extractRoute(
 const replaceDialogSlice = extractRoute(
   /  if \(isClient\) \{\n    const replace_dialog = method => \{[\s\S]*?\n  \}/,
   'replace_dialog setup'
-)
-const warnDiagnosticPropSlice = extractRoute(
-  /    Object\.defineProperty\(window, '_warn_diagnostic', \{[\s\S]*?\n    \}\)/,
-  '_warn_diagnostic property'
 )
 
 const routeCompiled = ts.transpileModule(
@@ -394,7 +391,7 @@ ${startSlice}
 ${schedulerSlice}
   }
   const _item = (id: string) => new RouteItem(id)
-  const installStartupConsole = () => {
+  const installStartupConsole = (window: any = {}, nativeShellAtLoad = false) => {
 ${startupConsoleSlice}
   }
   const finishConsoleMount = () => {
@@ -403,9 +400,6 @@ ${postInitConsoleSlice}
   const installDialogs = (window: any, ios: boolean) => {
     const isClient = true
 ${replaceDialogSlice}
-  }
-  const installWarnDiagnostic = (window: any) => {
-${warnDiagnosticPropSlice}
   }
   return {
     dialogTimer,
@@ -419,7 +413,6 @@ ${warnDiagnosticPropSlice}
     installStartupConsole,
     finishConsoleMount,
     installDialogs,
-    installWarnDiagnostic,
   }`,
   { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, removeComments: true } }
 ).outputText
@@ -444,9 +437,10 @@ const routeHarnessFactory = new Function(
   routeCompiled.replace(/\buser\?\.uid\b/g, 'getUser()?.uid')
 )
 
-function createRouteHarness() {
+function createRouteHarness(opts: { marked?: boolean } = {}) {
   let t = 0
   let hidden = false
+  let marked = opts.marked ?? false
   let currentUser: { uid: string } | null = { uid: 'uid-A' }
   const nativeWarns: unknown[][] = []
   const nativeErrors: unknown[][] = []
@@ -463,6 +457,9 @@ function createRouteHarness() {
   }
   const fakePerf = { now: () => t }
   const fakeDoc = {
+    documentElement: {
+      hasAttribute: (k: string) => k === 'data-mindpage-edges' && marked,
+    },
     get visibilityState() {
       return hidden ? 'hidden' : 'visible'
     },
@@ -557,6 +554,9 @@ function createRouteHarness() {
     set hidden(v: boolean) {
       hidden = v
     },
+    set marked(v: boolean) {
+      marked = v
+    },
     set user(u: { uid: string } | null) {
       currentUser = u
     },
@@ -566,7 +566,8 @@ function createRouteHarness() {
 test('fault 1 regression: busy line reaches native warn and consoleRecord once, never item write_log, and keeps startup replay order and ownership', async () => {
   // Part A: post-init — item A awaits while item B triggers busy warning + ordinary empty-stack sentinel
   const h = createRouteHarness()
-  h.route.installStartupConsole()
+  const diagWin: Record<string, any> = {}
+  h.route.installStartupConsole(diagWin)
   h.route.finishConsoleMount()
 
   const itemA = h.addItem('idA', { label: '#shared_a', labelText: '#shared_a', labelUnique: true })
@@ -586,10 +587,8 @@ test('fault 1 regression: busy line reaches native warn and consoleRecord once, 
   })
   await h.drainMicrotasks()
 
-  const diagWin: Record<string, any> = {}
-  h.route.installWarnDiagnostic(diagWin)
   const diagDesc = Object.getOwnPropertyDescriptor(diagWin, '_warn_diagnostic')
-  expect(diagDesc).toMatchObject({ writable: false, configurable: false })
+  expect(diagDesc).toMatchObject({ writable: false, configurable: false, enumerable: false })
 
   const expectedTicker = 'key buttons: the page did not respond for 1050 ms, until 12:00:00; box 1250 ms since tick'
   h.route._item('idB').invoke(() => {
@@ -650,9 +649,13 @@ test('fault 1 regression: busy line reaches native warn and consoleRecord once, 
   // Generic diagnostic line via _warn_diagnostic reaches native warn + consoleRecord (item: null), never consoleLog
   const hDiag = createRouteHarness()
   hDiag.user = { uid: 'uid-owner' }
-  hDiag.route.installStartupConsole()
   const bootDiagWin: Record<string, any> = {}
-  hDiag.route.installWarnDiagnostic(bootDiagWin)
+  hDiag.route.installStartupConsole(bootDiagWin)
+  expect(Object.getOwnPropertyDescriptor(bootDiagWin, '_warn_diagnostic')).toMatchObject({
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  })
   bootDiagWin._warn_diagnostic('scroller body pending')
   expect(hDiag.nativeWarns).toEqual([['scroller body pending']])
   hDiag.route.finishConsoleMount()
@@ -1070,4 +1073,288 @@ test('formatBusyLine with box suffix: budgets both suffixes under 200 units and 
     'app: busy 1100 ms: #work x1 700 ms; search x1 400 ms (box 700 ms) (window hidden)',
   ])
   for (const s of shapes) expect(sanitizeText(s)).toBe(s)
+})
+
+test('_warn_diagnostic handover: installed after replay_log/consoleRecord, locks flags, drains app.html stub once in order, and resists bad handovers', async () => {
+  // 1. Placement in src/routes/index.svelte: installed once after consoleRecord & replay_log, before server_warning
+  const propToken = "Object.defineProperty(window, '_warn_diagnostic'"
+  const firstProp = routeSource.indexOf(propToken)
+  expect(firstProp, '_warn_diagnostic defined in route').toBeGreaterThan(-1)
+  expect(routeSource.indexOf(propToken, firstProp + 1), 'defined in exactly one location').toBe(-1)
+  expect(firstProp, 'defined after consoleRecord').toBeGreaterThan(routeSource.indexOf('const consoleRecord = createConsoleRecord()'))
+  expect(firstProp, 'defined after replay_log setup').toBeGreaterThan(routeSource.indexOf('replay_log = []'))
+  expect(firstProp, 'defined before server_warning').toBeLessThan(routeSource.indexOf('if (server_warning)'))
+
+  // Extract the actual head script from src/app.html
+  const appHtml = readFileSync(resolve(process.cwd(), 'src/app.html'), 'utf8')
+  const vpTag = appHtml.match(/<meta name="viewport"(?=[\s/>])[^>]*>/)![0]
+  const headScript = appHtml.slice(appHtml.indexOf(vpTag) + vpTag.length).match(/^\s*<script>([\s\S]*?)<\/script>/)![1]
+  const runHeadStub = (href = 'https://olcan.com/') => {
+    const win: Record<string, any> = {}
+    runInNewContext(headScript, {
+      self: win,
+      top: win,
+      location: { href, origin: 'https://olcan.com' },
+      document: {
+        documentElement: { hasAttribute: (k: string) => k === 'data-mindpage-edges', dataset: {} },
+        querySelector: () => null,
+      },
+    })
+    return win
+  }
+  const runShellScript = (win: Record<string, any>, line: unknown) =>
+    runInNewContext(
+      `(() => { try{if(typeof window._warn_diagnostic==='function'){var r=window._warn_diagnostic(line);if(r&&typeof r.catch==='function')r.catch(function(){});}}catch(_){}return true; })()`,
+      { window: win, line }
+    )
+
+  const line200 = 'wkstop1 ' + 'a'.repeat(192)
+  const line201 = 'wkstop1 ' + 'x'.repeat(193)
+  const earlyValid = [line200, 'wkstop1 at=2 second', 'wkstop1 at=3 third', 'wkstop1 at=4 fourth']
+  const earlyExcess = 'wkstop1 at=5 fifth'
+  const earlyInputs: unknown[] = [
+    null,
+    123,
+    new String('wkstop1 boxed'),
+    'generic-before-route',
+    'wkstop1 ',
+    'wkstop1   ',
+    'wkstop1 a\nb',
+    'wkstop1 caf\u00e9',
+    line201,
+    ...earlyValid,
+    earlyExcess,
+  ]
+
+  // 2. Direct inspection on a separate stub pins the intake cap independently of drain truncation
+  const separateWin = runHeadStub('https://olcan.com/#item')
+  for (const input of earlyInputs) expect(runShellScript(separateWin, input)).toBe(true)
+  const separateStub = Object.getOwnPropertyDescriptor(separateWin, '_warn_diagnostic')?.value
+  expect(separateStub.take(), 'separate stub intake capped at 4 valid lines').toEqual(earlyValid)
+  expect(separateStub.take(), 'separate stub second take() returns []').toEqual([])
+  separateStub('wkstop1 after-separate-take')
+  expect(separateStub.take(), 'separate stub ignores calls after take()').toEqual([])
+
+  // 3. Full startup handover -> queued call -> onMount replay -> ready call -> encrypted publish
+  const win = runHeadStub('https://olcan.com/')
+  const oldStub = Object.getOwnPropertyDescriptor(win, '_warn_diagnostic')?.value
+  for (const input of earlyInputs) expect(runShellScript(win, input)).toBe(true)
+
+  const h = createRouteHarness({ marked: true })
+  h.user = null // identity unresolved at client init
+  h.route.installStartupConsole(win, true)
+
+  const postDesc = Object.getOwnPropertyDescriptor(win, '_warn_diagnostic')
+  expect(postDesc, 'real hook explicitly locked after replacing configurable stub').toMatchObject({
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  })
+  expect(postDesc?.value, 'stub replaced, not retained').not.toBe(oldStub)
+  expect((postDesc?.value as any).take, 'real hook exposes no take()').toBeUndefined()
+  expect(Object.keys(win), 'real hook is non-enumerable').not.toContain('_warn_diagnostic')
+
+  // Stale retained stub reference does nothing after handover
+  oldStub('wkstop1 stale-after-handover')
+  expect(oldStub.take(), 'retained stub second take() is empty').toEqual([])
+
+  expect(h.nativeWarns, '4 early lines drained to native warn once each').toEqual(earlyValid.map(l => [l]))
+
+  // Queued call during startup (replay_log active) accepts generic non-wkstop1 strings
+  win._warn_diagnostic('queued generic startup diagnostic')
+  expect(h.nativeWarns.length).toBe(5)
+
+  h.route.finishConsoleMount()
+  expect(h.nativeWarns.length, 'replay never double-warns drained or queued lines').toBe(5)
+
+  // Ready call after console mount
+  h.user = { uid: 'uid-owner' }
+  win._warn_diagnostic('ready generic post-mount diagnostic')
+  expect(h.nativeWarns.length).toBe(6)
+
+  const expectedAll = [...earlyValid, 'queued generic startup diagnostic', 'ready generic post-mount diagnostic']
+  expect(h.consoleRecord.lines.map(l => ({ level: l.level, item: l.item, text: l.text }))).toEqual(
+    expectedAll.map(text => ({ level: 'warn', item: null, text }))
+  )
+  expect(h.route.consoleLog, 'diagnostic lines never enter consoleLog').toEqual([])
+
+  // Unowned drained lines reach the first writable account under console_record.ts
+  let published = ''
+  const keyOwner: ConsoleKey = { uid: 'uid-owner', v1: true, gen: 1, slot: {} }
+  const readOwner = await h.consoleRecord.prepare(
+    () => keyOwner,
+    async plain => {
+      published = plain
+      return 'cipher-owner'
+    }
+  )
+  expect(readOwner?.()).toBe('cipher-owner')
+  expect((JSON.parse(published) as Array<{ text: string }>).map(l => l.text)).toEqual(expectedAll)
+
+  // 4. Explicit locking against an ordinary pre-existing assignment (writable/configurable/enumerable all true)
+  const ordWin: Record<string, any> = {}
+  const ordFn = () => {}
+  ordWin._warn_diagnostic = ordFn
+  expect(Object.getOwnPropertyDescriptor(ordWin, '_warn_diagnostic')).toMatchObject({
+    writable: true,
+    configurable: true,
+    enumerable: true,
+  })
+  const hOrd = createRouteHarness({ marked: false })
+  hOrd.route.installStartupConsole(ordWin, false)
+  const ordDesc = Object.getOwnPropertyDescriptor(ordWin, '_warn_diagnostic')
+  expect(ordDesc, 'all three flags locked even over ordinary assignment').toMatchObject({
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  })
+  expect(ordDesc?.value).not.toBe(ordFn)
+  ordWin._warn_diagnostic('after ordinary assignment')
+  hOrd.route.finishConsoleMount()
+  expect(hOrd.consoleRecord.lines.map(l => l.text)).toEqual(['after ordinary assignment'])
+
+  // 5. Gating: neither nativeShellAtLoad=false nor missing marker calls take(), yet real hook still installs
+  for (const [label, nativeShell, marked] of [
+    ['non-native with marker', false, true],
+    ['native without marker', true, false],
+  ] as const) {
+    let takeCalls = 0
+    const gWin: Record<string, any> = {}
+    const fakeStub: any = () => {}
+    fakeStub.take = () => {
+      takeCalls++
+      return ['wkstop1 gated']
+    }
+    Object.defineProperty(gWin, '_warn_diagnostic', { value: fakeStub, writable: false, configurable: true, enumerable: false })
+    const hGate = createRouteHarness({ marked })
+    hGate.route.installStartupConsole(gWin, nativeShell)
+    expect(takeCalls, `${label}: take() not called`).toBe(0)
+    expect(Object.getOwnPropertyDescriptor(gWin, '_warn_diagnostic')).toMatchObject({
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    })
+    expect(gWin._warn_diagnostic).not.toBe(fakeStub)
+    gWin._warn_diagnostic('generic works on every client')
+    hGate.route.finishConsoleMount()
+    expect(hGate.consoleRecord.lines.map(l => l.text)).toEqual(['generic works on every client'])
+  }
+
+  // 6. Install-before-take ordering + drain-side re-bounding and re-validation
+  const drainCases: Array<{ label: string; batch: unknown[]; expected: string[] }> = [
+    {
+      label: 'oversized batch capped to 4',
+      batch: ['wkstop1 1', 'wkstop1 2', 'wkstop1 3', 'wkstop1 4', 'wkstop1 5', 'wkstop1 6'],
+      expected: ['wkstop1 1', 'wkstop1 2', 'wkstop1 3', 'wkstop1 4'],
+    },
+    {
+      label: '200 kept, 201 and wrong prefix dropped',
+      batch: [line200, line201, 'not-wkstop1', 'wkstop1 ok'],
+      expected: [line200, 'wkstop1 ok'],
+    },
+    {
+      label: 'non-primitive, blank payload, and control chars dropped',
+      batch: [123, new String('wkstop1 boxed'), 'wkstop1   ', 'wkstop1 a\nb'],
+      expected: [],
+    },
+    {
+      label: 'non-ASCII, DEL, empty payload dropped; boundary printable ASCII kept',
+      batch: ['wkstop1 caf\u00e9', 'wkstop1 a\x7fb', 'wkstop1 ', 'wkstop1 !~'],
+      expected: ['wkstop1 !~'],
+    },
+  ]
+  for (const dc of drainCases) {
+    const dWin: Record<string, any> = {}
+    let hookLockedDuringTake = false
+    const customStub: any = () => {}
+    customStub.take = () => {
+      const d = Object.getOwnPropertyDescriptor(dWin, '_warn_diagnostic')
+      hookLockedDuringTake =
+        !!d && d.value !== customStub && d.writable === false && d.configurable === false && d.enumerable === false
+      return dc.batch
+    }
+    Object.defineProperty(dWin, '_warn_diagnostic', { value: customStub, writable: false, configurable: true, enumerable: false })
+    const hDrain = createRouteHarness({ marked: true })
+    hDrain.route.installStartupConsole(dWin, true)
+    hDrain.route.finishConsoleMount()
+    expect(hookLockedDuringTake, `${dc.label}: real hook installed and locked before take()`).toBe(true)
+    expect(hDrain.consoleRecord.lines.map(l => l.text), dc.label).toEqual(dc.expected)
+  }
+
+  // 7. Missing, non-function, accessor, or throwing handovers leave startup working
+  let getterCalled = 0
+  let nonFnTakeCalled = 0
+  const hostileSetups: Array<{ label: string; setup: (w: Record<string, any>) => void }> = [
+    {
+      label: 'throwing accessor descriptor (getOwnPropertyDescriptor avoids invoking getter)',
+      setup: w =>
+        Object.defineProperty(w, '_warn_diagnostic', {
+          get() {
+            getterCalled++
+            throw new Error('getter boom')
+          },
+          configurable: true,
+        }),
+    },
+    {
+      label: 'throwing take getter',
+      setup: w => {
+        const s: any = () => {}
+        Object.defineProperty(s, 'take', { get() { throw new Error('take getter boom') } })
+        Object.defineProperty(w, '_warn_diagnostic', { value: s, configurable: true })
+      },
+    },
+    {
+      label: 'throwing take()',
+      setup: w => {
+        const s: any = () => {}
+        s.take = () => { throw new Error('take call boom') }
+        Object.defineProperty(w, '_warn_diagnostic', { value: s, configurable: true })
+      },
+    },
+    {
+      label: 'non-array take() result',
+      setup: w => {
+        const s: any = () => {}
+        s.take = () => 'wkstop1 not-array'
+        Object.defineProperty(w, '_warn_diagnostic', { value: s, configurable: true })
+      },
+    },
+    {
+      label: 'array with throwing element getter',
+      setup: w => {
+        const s: any = () => {}
+        const arr: any[] = []
+        Object.defineProperty(arr, 0, { get() { throw new Error('index boom') }, enumerable: true })
+        arr.length = 1
+        s.take = () => arr
+        Object.defineProperty(w, '_warn_diagnostic', { value: s, configurable: true })
+      },
+    },
+    {
+      label: 'non-function object with take()',
+      setup: w => {
+        Object.defineProperty(w, '_warn_diagnostic', {
+          value: { take: () => { nonFnTakeCalled++; return ['wkstop1 nope'] } },
+          configurable: true,
+        })
+      },
+    },
+  ]
+  for (const hs of hostileSetups) {
+    const hWin: Record<string, any> = {}
+    hs.setup(hWin)
+    const hHostile = createRouteHarness({ marked: true })
+    expect(() => hHostile.route.installStartupConsole(hWin, true), hs.label).not.toThrow()
+    expect(Object.getOwnPropertyDescriptor(hWin, '_warn_diagnostic'), hs.label).toMatchObject({
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    })
+    hWin._warn_diagnostic('post-hostile ok')
+    hHostile.route.finishConsoleMount()
+    expect(hHostile.consoleRecord.lines.map(l => l.text), hs.label).toEqual(['post-hostile ok'])
+  }
+  expect(getterCalled, 'descriptor read never invoked throwing getter').toBe(0)
+  expect(nonFnTakeCalled, 'non-function stub take() never invoked').toBe(0)
 })

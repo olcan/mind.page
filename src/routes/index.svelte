@@ -465,11 +465,6 @@
     Object.defineProperty(window, '_focused', { get: () => focused })
     Object.defineProperty(window, '_focus_time', { get: () => focus_time })
     Object.defineProperty(window, '_dialog_ms', { get: () => dialogTimer.ms() })
-    Object.defineProperty(window, '_warn_diagnostic', {
-      value: (line: unknown) => {
-        if (typeof line == 'string' && line) warnDiagnostic(line)
-      },
-    })
     window['_focus'] = requestAppFocus
     Object.defineProperty(window, '_instance', { get: () => instance })
     Object.defineProperty(window, '_instance_id', { get: () => instanceId })
@@ -13601,6 +13596,26 @@
           return console['_' + verb](...args)
         }
       })
+
+      // install _warn_diagnostic once replay_log and console._warn exist, then drain parser stub once
+      // (marker/prefix forgeable; user unresolved, console timestamps drain, no delivery promised)
+      const prevWarnDiagnostic = Object.getOwnPropertyDescriptor(window, '_warn_diagnostic')?.value
+      Object.defineProperty(window, '_warn_diagnostic', {
+        value: (line: unknown) => { if (typeof line == 'string' && line) warnDiagnostic(line) },
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      })
+      try {
+        if (nativeShellAtLoad && document.documentElement?.hasAttribute('data-mindpage-edges') && typeof prevWarnDiagnostic == 'function' && typeof prevWarnDiagnostic.take == 'function') {
+          const batch = prevWarnDiagnostic.take()
+          if (Array.isArray(batch))
+            for (let i = 0, n = Math.min(batch.length, 4); i < n; i++) {
+              const line = batch[i]
+              if (typeof line == 'string' && line.length <= 200 && /^wkstop1 +[\x21-\x7e][\x20-\x7e]*$/.test(line)) warnDiagnostic(line)
+            }
+        }
+      } catch {}
 
       if (server_warning) console.warn(server_warning)
       if (priorFaults) console.warn(priorFaults)

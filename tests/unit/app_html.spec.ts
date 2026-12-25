@@ -77,11 +77,37 @@ test('shell-edges head script follows the single viewport tag, precedes styles a
         querySelector: (s: string) => (s === 'meta[name="viewport"]' ? vpEl : null),
       },
     })
-    return { viewport: vpContent, translucent: dataset.translucent ?? null }
+    const desc = Object.getOwnPropertyDescriptor(selfObj, '_warn_diagnostic')
+    return {
+      viewport: vpContent,
+      translucent: dataset.translucent ?? null,
+      diag: desc
+        ? {
+            fn: typeof desc.value === 'function',
+            take: typeof (desc.value as { take?: unknown })?.take === 'function',
+            writable: desc.writable,
+            configurable: desc.configurable,
+            enumerable: desc.enumerable,
+          }
+        : null,
+    }
   }
-  expect(runCase({ marked: true, href: 'https://olcan.com/' }), 'marked root').toEqual({ viewport: `${base},viewport-fit=cover`, translucent: 'active' })
-  expect(runCase({ marked: true, href: 'https://olcan.com/#item/1' }), 'marked root with fragment').toEqual({ viewport: `${base},viewport-fit=cover`, translucent: 'active' })
-  expect(runCase({ marked: true, href: 'https://olcan.com/', viewport: `${base},viewport-fit=cover` }), 'idempotent cover append').toEqual({ viewport: `${base},viewport-fit=cover`, translucent: 'active' })
+  const activeDiag = { fn: true, take: true, writable: false, configurable: true, enumerable: false }
+  expect(runCase({ marked: true, href: 'https://olcan.com/' }), 'marked root').toEqual({
+    viewport: `${base},viewport-fit=cover`,
+    translucent: 'active',
+    diag: activeDiag,
+  })
+  expect(runCase({ marked: true, href: 'https://olcan.com/#item/1' }), 'marked root with fragment').toEqual({
+    viewport: `${base},viewport-fit=cover`,
+    translucent: 'active',
+    diag: activeDiag,
+  })
+  expect(runCase({ marked: true, href: 'https://olcan.com/', viewport: `${base},viewport-fit=cover` }), 'idempotent cover append').toEqual({
+    viewport: `${base},viewport-fit=cover`,
+    translucent: 'active',
+    diag: activeDiag,
+  })
   for (const [label, opts] of [
     ['marked /?', { marked: true, href: 'https://olcan.com/?' }],
     ['marked /?user=anonymous', { marked: true, href: 'https://olcan.com/?user=anonymous' }],
@@ -90,6 +116,125 @@ test('shell-edges head script follows the single viewport tag, precedes styles a
     ['unmarked root', { marked: false, href: 'https://olcan.com/' }],
     ['build 1 handler only', { marked: false, href: 'https://olcan.com/', build1: true }],
   ] as const) {
-    expect(runCase(opts), label).toEqual({ viewport: base, translucent: null })
+    expect(runCase(opts), label).toEqual({ viewport: base, translucent: null, diag: null })
   }
+})
+
+test('head _warn_diagnostic stub filters inputs without coercion or logging, caps intake at 4, and detaches on one-shot take()', () => {
+  const vpTag = html.match(/<meta name="viewport"(?=[\s/>])[^>]*>/)![0]
+  const scriptMatch = html.slice(html.indexOf(vpTag) + vpTag.length).match(/^\s*<script>([\s\S]*?)<\/script>/)
+  expect(scriptMatch).toBeTruthy()
+  const code = scriptMatch![1]
+
+  const createStub = (href = 'https://olcan.com/') => {
+    const logged: unknown[][] = []
+    const fakeConsole = {
+      log: (...a: unknown[]) => logged.push(['log', ...a]),
+      warn: (...a: unknown[]) => logged.push(['warn', ...a]),
+      error: (...a: unknown[]) => logged.push(['error', ...a]),
+      info: (...a: unknown[]) => logged.push(['info', ...a]),
+      debug: (...a: unknown[]) => logged.push(['debug', ...a]),
+    }
+    const selfObj: Record<string, unknown> = {}
+    runInNewContext(code, {
+      self: selfObj,
+      top: selfObj,
+      console: fakeConsole,
+      location: { href, origin: 'https://olcan.com' },
+      document: {
+        documentElement: { hasAttribute: (k: string) => k === 'data-mindpage-edges', dataset: {} },
+        querySelector: () => null,
+      },
+    })
+    const stub = Object.getOwnPropertyDescriptor(selfObj, '_warn_diagnostic')?.value as ((line: unknown) => unknown) & {
+      take: () => unknown[]
+    }
+    return { selfObj, stub, logged }
+  }
+
+  // Exact iOS shell dispatch body runs cleanly and returns true against the parser stub
+  const shellDispatch = (win: Record<string, unknown>, line: unknown) =>
+    runInNewContext(
+      `(() => { try{if(typeof window._warn_diagnostic==='function'){var r=window._warn_diagnostic(line);if(r&&typeof r.catch==='function')r.catch(function(){});}}catch(_){}return true; })()`,
+      { window: win, line }
+    )
+
+  const { selfObj, stub, logged } = createStub('https://olcan.com/#frag')
+  expect(Object.keys(selfObj), 'stub is non-enumerable').not.toContain('_warn_diagnostic')
+  expect(Object.getOwnPropertyDescriptor(selfObj, '_warn_diagnostic')).toMatchObject({
+    writable: false,
+    configurable: true,
+    enumerable: false,
+  })
+
+  let coerced = 0
+  const coercionObj = {
+    toString() {
+      coerced++
+      return 'wkstop1 coerced'
+    },
+    valueOf() {
+      coerced++
+      return 'wkstop1 coerced'
+    },
+  }
+  const line200 = 'wkstop1 ' + 'a'.repeat(192)
+  const line201 = 'wkstop1 ' + 'x'.repeat(193)
+  expect(line200.length).toBe(200)
+  expect(line201.length).toBe(201)
+
+  const invalidInputs: unknown[] = [
+    undefined,
+    null,
+    123,
+    true,
+    Symbol('wkstop1 sym'),
+    new String('wkstop1 boxed'),
+    coercionObj,
+    ['wkstop1 arr'],
+    '',
+    'other diagnostic',
+    'WKSTOP1 upper',
+    'wkstop1',
+    'wkstop1nospace',
+    'wkstop1 ',
+    'wkstop1    ',
+    'wkstop1\tpayload',
+    'wkstop1 a\nb',
+    'wkstop1 a\rb',
+    'wkstop1 a\tb',
+    'wkstop1 a\x00b',
+    'wkstop1 a\x1fb',
+    'wkstop1 a\x7fb',
+    'wkstop1 caf\u00e9',
+    'wkstop1 a\u0080b',
+    line201,
+  ]
+  for (const bad of invalidInputs) {
+    expect(shellDispatch(selfObj, bad)).toBe(true)
+  }
+  expect(coerced, 'invalid inputs never coerced').toBe(0)
+  expect(logged, 'invalid inputs never logged').toEqual([])
+
+  // Direct inspection of take() on the stub catches intake cap removal even when drain also truncates
+  const validLines = [line200, 'wkstop1 !~', 'wkstop1 at=2 third', 'wkstop1 at=3 fourth', 'wkstop1 at=4 fifth']
+  for (const line of validLines) {
+    expect(shellDispatch(selfObj, line)).toBe(true)
+  }
+  const taken = stub.take()
+  expect(taken, 'keeps exact first four valid lines including 200-char boundary, drops 5th').toEqual(validLines.slice(0, 4))
+  expect(logged, 'excess/valid calls never logged').toEqual([])
+
+  // One-shot take(): mutating returned array, second take(), and retained old reference all do nothing
+  taken.push('mutated-caller-copy')
+  expect(stub.take(), 'second take() returns empty array').toEqual([])
+  stub('wkstop1 after-take')
+  expect(stub.take(), 'retained reference after take() drops calls').toEqual([])
+  expect(logged).toEqual([])
+
+  // Untouched stub: empty one-shot take() also detaches
+  const empty = createStub()
+  expect(empty.stub.take()).toEqual([])
+  empty.stub('wkstop1 after-empty-take')
+  expect(empty.stub.take()).toEqual([])
 })

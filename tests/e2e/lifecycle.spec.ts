@@ -5444,3 +5444,187 @@ test('auth refusal departure: holds top-box draft and publisher edit, and auto-r
     }
   })
 })
+
+test('early _warn_diagnostic parser stub hands off to the locked route hook and encrypted console record', async ({ page, context, browserName }) => {
+  const { decryptWithSecret } = await import('../../src/crypto.js')
+  type DecryptedLine = { time: number; level: string; item: string | null; text: string }
+
+  const earlyLines = [
+    'wkstop1 at=1001 seq=1',
+    'wkstop1 at=1002 seq=2',
+    'wkstop1 at=1003 seq=3',
+    'wkstop1 at=1004 ' + 'a'.repeat(184),
+  ]
+  const invalidPrefixLine = 'early non-wkstop diagnostic'
+  const overlongLine = 'wkstop1 at=1000 ' + 'x'.repeat(185)
+  const excessLine = 'wkstop1 at=1005 seq=5'
+  const staleLine = 'wkstop1 at=1006 stale'
+  const lateLine = 'late generic diagnostic after boot'
+  expect(earlyLines[3].length, '4th early line hits exact 200-char bound').toBe(200)
+  expect(overlongLine.length, 'overlong early line is 201 chars').toBe(201)
+
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+  let reloading = false
+  const pageErrors: string[] = []
+  const isWebKitAbort = (err: Error) =>
+    browserName === 'webkit' &&
+    reloading &&
+    (err.message.startsWith(`/${emulatorHost}/google.firestore.v1.Firestore/`) ||
+      err.message.startsWith(`Fetch API cannot load http://${emulatorHost}/google.firestore.v1.Firestore/`)) &&
+    /\/(Listen|Write)\/channel\?.* due to access control checks\.$/.test(err.message)
+  page.on('pageerror', err => void (!isWebKitAbort(err) && pageErrors.push(err.message)))
+
+  const injectedCalls = [invalidPrefixLine, overlongLine, ...earlyLines, excessLine]
+  const injectedScript = `<script>(() => {
+    const desc = Object.getOwnPropertyDescriptor(window, '_warn_diagnostic')
+    const lines = ${JSON.stringify(injectedCalls)}
+    const dispatch = line => { try{if(typeof window._warn_diagnostic==='function'){var r=window._warn_diagnostic(line);if(r&&typeof r.catch==='function')r.catch(function(){});}}catch(_){}return true; }
+    const results = lines.map(dispatch)
+    window.__e2e_old_stub = desc && desc.value
+    window.__e2e_early_diag = {
+      readyState: document.readyState,
+      hasUserProp: Object.getOwnPropertyDescriptor(window, '_user') !== undefined,
+      stubDesc: desc ? {
+        hasValue: typeof desc.value === 'function',
+        hasTake: typeof desc.value?.take === 'function',
+        writable: desc.writable,
+        configurable: desc.configurable,
+        enumerable: desc.enumerable,
+      } : null,
+      results,
+    }
+  })()</script>`
+
+  let interceptReload = false
+  let injectedDoc = false
+  let sapperFound = false
+
+  try {
+    const waitClean = async () => {
+      await expect
+        .poll(
+          () => page.evaluate(() => window.__hiddenAuthoritative && window.__items.every(i => i.savedId && !i.saving)),
+          { timeout: 15_000 }
+        )
+        .toBe(true)
+      await page.evaluate(() =>
+        Promise.race([
+          window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for startup writes')), 10_000)),
+        ])
+      )
+    }
+
+    reloading = true
+    await loadReturning(page)
+    reloading = false
+    const firstInstanceId = await instanceRecorded(page)
+    await waitClean()
+
+    if (browserName === 'chromium') await context.grantPermissions(['local-network-access'])
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'webkit', {
+        value: { messageHandlers: { mindPageAuthV1: { postMessage: () => Promise.resolve({ error: 'cancelled' }) } } },
+        configurable: true,
+      })
+    })
+    await page.route('**/*', async route => {
+      const req = route.request()
+      const u = new URL(req.url())
+      if (interceptReload && req.resourceType() === 'document' && u.pathname === '/' && u.search === '') {
+        interceptReload = false
+        const res = await route.fetch()
+        const raw = await res.text()
+        sapperFound = raw.includes('<div id="sapper"')
+        const body = raw
+          .replace(/<html(?=[\s>])/, '<html data-mindpage-edges')
+          .replace('<div id="sapper"', `${injectedScript}<div id="sapper"`)
+        injectedDoc = true
+        await route.fulfill({ response: res, body })
+        return
+      }
+      await route.fallback()
+    })
+
+    interceptReload = true
+    reloading = true
+    await page.reload()
+    await waitForApp(page)
+    reloading = false
+
+    const secondInstanceId = await instanceRecorded(page)
+    expect(secondInstanceId, 'signed-in reload creates a new instance').not.toBe(firstInstanceId)
+    await waitClean()
+
+    expect(injectedDoc && sapperFound, 'reload response marked and early script injected before #sapper').toBe(true)
+    expect(await page.evaluate(() => window._scroller_mode), 'runs in Body layout').toBe('body')
+
+    const earlyProbe = await page.evaluate(() => (window as any).__e2e_early_diag)
+    expect(earlyProbe, 'calls ran while HTML was parsing and before route installed _user').toEqual({
+      readyState: 'loading',
+      hasUserProp: false,
+      stubDesc: { hasValue: true, hasTake: true, writable: false, configurable: true, enumerable: false },
+      results: injectedCalls.map(() => true),
+    })
+
+    const postHook = await page.evaluate(stale => {
+      const d = Object.getOwnPropertyDescriptor(window, '_warn_diagnostic')
+      const oldStub = (window as any).__e2e_old_stub
+      oldStub?.(stale)
+      const secondTake = typeof oldStub?.take === 'function' ? oldStub.take() : 'missing'
+      return {
+        fn: typeof d?.value === 'function',
+        replaced: d?.value !== oldStub,
+        hasTake: typeof (d?.value as any)?.take !== 'undefined',
+        writable: d?.writable,
+        configurable: d?.configurable,
+        enumerable: d?.enumerable,
+        secondTake,
+      }
+    }, staleLine)
+    expect(postHook, 'real hook replaced stub, locked all flags, and detached old stub reference').toEqual({
+      fn: true,
+      replaced: true,
+      hasTake: false,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+      secondTake: [],
+    })
+
+    await page.evaluate(line => window._warn_diagnostic?.(line), lateLine)
+
+    const deviceTag = 'wkstop-hook-stub-e2e'
+    await page.evaluate(tag => {
+      localStorage.setItem('mindpage_device_name', tag)
+      window.dispatchEvent(new Event('storage'))
+    }, deviceTag)
+    await expect.poll(async () => (await instanceRecord(secondInstanceId)).device_name ?? null, { timeout: 15_000 }).toBe(deviceTag)
+    await page.evaluate(() =>
+      Promise.race([
+        window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for wkstop-hook-stub-e2e')), 10_000)),
+      ])
+    )
+
+    const rec = await instanceRecord(secondInstanceId)
+    expect(typeof rec.console, 'new instance record carries encrypted console').toBe('string')
+    const lines = JSON.parse(await decryptWithSecret(rec.console, secretFor(ALICE, PHRASE))) as DecryptedLine[]
+    const tracked = new Set([...earlyLines, invalidPrefixLine, overlongLine, excessLine, staleLine, lateLine])
+    const matched = lines
+      .filter(l => tracked.has(l.text) || l.text.startsWith('wkstop1 '))
+      .map(l => ({ level: l.level, item: l.item, text: l.text }))
+    expect(matched, 'new instance console record keeps exact ordered early lines and late generic call').toEqual([
+      ...earlyLines.map(text => ({ level: 'warn', item: null, text })),
+      { level: 'warn', item: null, text: lateLine },
+    ])
+    expect(pageErrors, 'no unexpected pageerror').toEqual([])
+  } finally {
+    await page.unroute('**/*').catch(() => {})
+    await page.evaluate(() => {
+      localStorage.removeItem('mindpage_device_name')
+      delete (window as any).__e2e_early_diag
+      delete (window as any).__e2e_old_stub
+    }).catch(() => {})
+  }
+})
