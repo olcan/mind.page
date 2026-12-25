@@ -5901,20 +5901,51 @@
   const ownWrites = createOwnWriteTracker()
   const pageRecovering = () => pageReturn.hasPendingHide() || !!recoveryPrompt || reloading || reloading_after_restore
   let syncSignState: SyncSignState | null = null
+  let pressedSyncSign: SyncSignState | null = null
+  let pressedSyncSignTouchId: number | null = null
   let syncInSyncUnsub: (() => void) | null = null
   const syncSignContext = () => ({
     eligible: signedin && !anonymous && !admin && !fixed,
     visible: !isClient || document.visibilityState == 'visible',
     suppressed: loadingVisible || signingIn || signingOut || signedOut || isNativeGuarded() || nativeNeedsReload || pageRecovering() || clearingFirestoreCache || firestore_shutdown_prompted || activationPromptActive || encryptionErrorActive,
   })
+  const clearSyncSignPress = () => { pressedSyncSign = null; pressedSyncSignTouchId = null }
   const syncSign = createSyncSign({
     now: Date.now,
     setTimer: (fn, ms) => setTimeout(fn, ms),
     clearTimer: id => clearTimeout(id),
     online: isClient ? navigator.onLine : true,
     context: { eligible: false, visible: !isClient || document.visibilityState == 'visible', suppressed: true },
-    onChange: next => { syncSignState = next },
+    hasPendingWork: () => serverOpsInFlight > 0 || deferredRemoteChanges.size > 0 || hasVoluntarySignOutWork(),
+    onChange: next => { syncSignState = next; if (!next) clearSyncSignPress() },
   })
+  const onSyncSignPointerDown = (e: PointerEvent) => { if (e.pointerType === 'touch') return; pressedSyncSign = syncSignState; pressedSyncSignTouchId = null }
+  const onSyncSignMouseDown = () => { if (!pressedSyncSign) pressedSyncSign = syncSignState }
+  const onSyncSignTouchStart = (e: TouchEvent) => {
+    if (e.touches.length !== 1 || e.changedTouches.length !== 1) { clearSyncSignPress(); return }
+    pressedSyncSign = syncSignState
+    pressedSyncSignTouchId = e.changedTouches[0].identifier
+  }
+  const onSyncSignTouchEnd = (e: TouchEvent) => {
+    const target = pressedSyncSign
+    const touchId = pressedSyncSignTouchId
+    clearSyncSignPress()
+    if (!target || touchId === null || e.touches.length > 0 || e.changedTouches.length !== 1) return
+    const touch = e.changedTouches[0]
+    if (!touch || touch.identifier !== touchId) return
+    const btn = e.currentTarget as HTMLElement | null
+    if (!btn || !btn.isConnected) return
+    const hit = document.elementFromPoint(touch.clientX, touch.clientY)
+    if (hit !== btn && !btn.contains(hit)) return
+    syncSign.dismiss(target)
+  }
+  const onSyncSignClick = (e: MouseEvent) => {
+    const target = pressedSyncSign
+    clearSyncSignPress()
+    if (target) syncSign.dismiss(target)
+    else if (e.detail === 0) syncSign.dismiss()
+  }
+  const dismissSyncSignFromKey = () => { clearSyncSignPress(); syncSign.dismiss() }
   const updateSyncSign = () => syncSign.setContext(syncSignContext())
   $: {
     void [signedin, anonymous, admin, fixed, loadingVisible, signingIn, signingOut, signedOut, reloading, reloading_after_restore, recoveryPrompt, clearingFirestoreCache, firestore_shutdown_prompted, activationPromptActive, encryptionErrorActive, nativeGuardActive, nativeNeedsReload, nativeSignInPhase, nativeAttemptStarted]
@@ -11612,6 +11643,7 @@
   function onTopStripClick(e: MouseEvent) {
     if (!translucent || shellEdges || topStripTapTold) return
     if (!e.isTrusted || !(e.detail > 0)) return
+    if ((e.target as Element | null)?.closest?.('.sync-sign')) return
     const veil = document.querySelector('.top-veil') as HTMLElement
     if (!veil || !(e.clientY >= 0 && e.clientY < veil.offsetHeight)) return
     topStripTapTold = true
@@ -12695,7 +12727,7 @@
         void lease.done.then(() => {
           if (!raisesLiveSignal({ applied: receipt, latest: latestReceipt, stopped: ingressStopped })) return
           window['_server_current'] = true
-          syncSign.onApplied(receipt)
+          syncSign.onApplied(receipt, confirmsServer)
           pushController.onTapStateChange()
           if (confirmsServer) hiddenPersistence.retryUnavailable()
         })
@@ -17089,8 +17121,7 @@
 <!-- the note of a stop (noteStop) -->
 <div class="stop-note" class:visible={!!stopNote} role="status">{stopNote}</div>
 {#if syncSignState}
-  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-  <div class="sync-sign" class:checking={syncSignState.kind === 'checking'} class:warn={syncSignState.kind === 'offline' || syncSignState.kind === 'unconfirmed'} class:stopped={syncSignState.kind === 'stopped'} role="status" aria-live="polite" on:mousedown|preventDefault><span>{syncSignState.text}</span></div>
+  <div class="sync-sign" class:checking={syncSignState.kind === 'checking'} class:warn={syncSignState.kind === 'offline' || (syncSignState.kind === 'unconfirmed' && !syncSignState.rejected)} class:rejected={syncSignState.kind === 'unconfirmed' && syncSignState.rejected} class:stopped={syncSignState.kind === 'stopped'} class:checked={syncSignState.kind === 'checked'} role="status" aria-live="polite"><span class="sync-sign-text"><span class="sync-sign-label">{syncSignState.text}</span>{#if syncSignState.elapsed}<span class="sync-sign-elapsed" aria-hidden="true">{syncSignState.elapsed}</span>{/if}</span><button type="button" class="sync-sign-dismiss" aria-label="Dismiss sync message" on:pointerdown={onSyncSignPointerDown} on:pointercancel={clearSyncSignPress} on:mousedown|preventDefault={onSyncSignMouseDown} on:touchstart|nonpassive|preventDefault={onSyncSignTouchStart} on:touchend|preventDefault={onSyncSignTouchEnd} on:touchcancel={clearSyncSignPress} on:click|stopPropagation={onSyncSignClick} on:keydown={e => onOverlayButtonKeyDown(e, dismissSyncSignFromKey)} on:keyup={onPageHideButtonKeyUp}></button></div>
 {/if}
 {#if showSignInBar}
   <div class="signin-bar" role="status">
@@ -17558,9 +17589,14 @@
   .signin-bar button { flex-shrink: 0; min-height: 36px; min-width: 44px; padding: 6px 12px; border-radius: 4px; border: 1px solid #68a; background: #263448; color: #eef; font-size: 13px; font-weight: 600; cursor: pointer; }
   .sync-sign { position: fixed; z-index: 25; top: 0; left: 0; width: 100%; height: calc(env(safe-area-inset-top, 0px) + 28px); box-sizing: border-box; padding: env(safe-area-inset-top, 0px) calc(12px + env(safe-area-inset-right, 0px)) 0 calc(12px + env(safe-area-inset-left, 0px)); display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 500; line-height: 16px; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85), 0 0 4px rgba(0, 0, 0, 0.55); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); pointer-events: auto; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
   .sync-sign > span { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sync-sign-dismiss { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; cursor: pointer; touch-action: none; -webkit-tap-highlight-color: transparent; }
+  .sync-sign-dismiss:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
   .sync-sign.checking { background: rgba(255, 255, 255, 0.08); box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.14); color: #f2f4f8; }
-  .sync-sign.warn { background: rgba(240, 165, 45, 0.24); box-shadow: inset 0 -1px 0 rgba(240, 165, 45, 0.38); color: #fff0cc; }
+  .sync-sign.warn { background: rgba(240, 205, 50, 0.24); box-shadow: inset 0 -1px 0 rgba(240, 205, 50, 0.40); color: #fff8cc; }
+  .sync-sign.rejected { background: rgba(245, 115, 35, 0.28); box-shadow: inset 0 -1px 0 rgba(245, 115, 35, 0.44); color: #ffe8d6; }
   .sync-sign.stopped { background: rgba(230, 70, 70, 0.28); box-shadow: inset 0 -1px 0 rgba(230, 70, 70, 0.42); color: #ffe2e2; }
+  .sync-sign.checked { background: rgba(65, 195, 115, 0.24); box-shadow: inset 0 -1px 0 rgba(65, 195, 115, 0.38); color: #dcffea; }
+  .sync-sign-elapsed { font-variant-numeric: tabular-nums; }
   :global(html[data-mindpage-edges][data-translucent='active']) :is(.stop-note, .pagehide-note, .signin-bar) { left: calc(50% + (env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) / 2); }
   :global(html[data-mindpage-edges][data-translucent='active']) .stop-note { max-width: calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 40px); }
   :global(html[data-mindpage-edges][data-translucent='active']) .pagehide-note { bottom: max(calc(96px + env(safe-area-inset-bottom, 0px)), var(--keyboard-clearance, 0px)); max-width: calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 24px); }

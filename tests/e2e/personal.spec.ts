@@ -1916,8 +1916,10 @@ test('offline reload while the stack is unreachable still restores kdf keys and 
       .toContain('offline v1 fixture 88888')
     expect(await page.locator('#modal-input').count(), 'no prompt on offline restore').toBe(0)
     await expect(page.locator('.sync-sign'), 'cached startup marks usable notebook after loader leaves').toBeVisible({ timeout: 5_000 })
-    await expect(page.locator('.sync-sign')).toHaveText(/^(Checking for updates…|Updates unconfirmed)$/)
-    await expect(page.locator('.sync-sign'), 'cached startup escalates to Updates unconfirmed while unreachable').toHaveText('Updates unconfirmed', { timeout: 6_000 })
+    await expect(page.locator('.sync-sign .sync-sign-label')).toHaveText('Waiting for sync…')
+    await expect(page.locator('.sync-sign.warn:not(.checking):not(.rejected)'), 'cached startup escalates to yellow while unreachable').toBeVisible({ timeout: 6_000 })
+    await expect(page.locator('.sync-sign.warn .sync-sign-label')).toHaveText('Waiting for sync…')
+    await expect(page.locator('.sync-sign.warn')).toHaveText(/^Waiting for sync… \d+[smh]$/)
 
     let queuedLastUpdateAt = 0
     await expect
@@ -6113,8 +6115,8 @@ test('first hidden store save rejected as unavailable retries automatically on r
       clearTimeout(offlineTimer)
     }
     await expect.poll(() => page.evaluate(() => window._server_current), { timeout: 5_000 }).toBe(false)
-    await expect(page.locator('.sync-sign'), 'sign warns when Listen drops without browser offline event').toBeVisible({ timeout: 5_000 })
-    await expect(page.locator('.sync-sign')).toHaveText(/^(Checking for updates…|Updates unconfirmed)$/)
+    await expect(page.locator('.sync-sign:not(.rejected):not(.checked):not(.stopped)'), 'sign warns when Listen drops without browser offline event').toBeVisible({ timeout: 5_000 })
+    await expect(page.locator('.sync-sign .sync-sign-label')).toHaveText('Waiting for sync…')
 
     // First save of the hidden store while confirmation cannot reach the server.
     await page.evaluate(l => void (window._item(l)!.global_store.v = 42), label)

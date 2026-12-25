@@ -1,18 +1,37 @@
-// Passive sync sign (`sync_sign`): pure timing and state-machine decisions for the route's fixed,
-// top status overlay on signed-in personal notebooks.
-// Silence after the display delay means no known delay in incoming updates (never "Synced" or
-// "All saved", and silent foreground stalls or sleep without visibility changes can escape it).
+// Sync sign (`sync_sign`): pure timing and state-machine decisions for the route's fixed, top
+// status overlay on signed-in personal notebooks ("Waiting for sync…" in neutral, yellow, or
+// orange on a rejected check, plus Offline, Sync stopped, and a brief green "Synced in …"
+// confirmation after a wake check, visible startup wait, or shown loss of contact resolves with
+// a server-confirming latest receipt and no vetoed pending work).
+// Silence can mean no known delay, a dismissed message for the current episode (surviving ticks
+// and neutral-to-yellow escalation, resurfacing on rejection, fresh check, Offline, or Stopped),
+// or a stall/sleep without visibility changes; "Synced in …" reports only that this tab processed
+// its latest server snapshot with no known unsaved notebook edits, deferred conflicts, or tracked
+// server ops.
 import type { Receipt } from './live_signal.js'
 
 export const SYNC_SIGN_DELAY_MS = 500
 export const SYNC_SIGN_UNCONFIRMED_MS = 3_000
-export type SyncSignKind = 'checking' | 'offline' | 'unconfirmed' | 'stopped'
-export type SyncSignState = { readonly kind: SyncSignKind; readonly text: string }
+export const SYNC_SIGN_CHECKED_MS = 2_000
+export type SyncSignKind = 'checking' | 'offline' | 'unconfirmed' | 'stopped' | 'checked'
+type SyncSignMessage = 'waiting' | 'rejected' | 'offline' | 'stopped' | 'checked'
+const messageOf = (kind: SyncSignKind, isRejected: boolean): SyncSignMessage =>
+  kind === 'checking' || (kind === 'unconfirmed' && !isRejected) ? 'waiting'
+  : kind === 'unconfirmed' ? 'rejected'
+  : kind
+export type SyncSignState = {
+  readonly kind: SyncSignKind
+  readonly text: string
+  readonly elapsed: string
+  readonly episode: number
+  readonly rejected: boolean
+}
 export const SYNC_SIGN_TEXT: Readonly<Record<SyncSignKind, string>> = Object.freeze({
-  checking: 'Checking for updates…',
+  checking: 'Waiting for sync…',
   offline: 'Offline · edits may be unsent',
-  unconfirmed: 'Updates unconfirmed',
+  unconfirmed: 'Waiting for sync…',
   stopped: 'Sync stopped',
+  checked: 'Synced in',
 })
 export type SyncSignContext = { eligible: boolean; visible: boolean; suppressed: boolean }
 export type SyncSignDeps<Timer = ReturnType<typeof setTimeout>> = {
@@ -21,67 +40,134 @@ export type SyncSignDeps<Timer = ReturnType<typeof setTimeout>> = {
   clearTimer?: (id: Timer | undefined) => void
   online?: boolean
   context?: SyncSignContext
+  hasPendingWork?: () => boolean
   onChange?: (state: SyncSignState | null) => void
+}
+
+function formatElapsed(ms: number, underOne: boolean): string {
+  const clamped = Math.max(0, ms)
+  if (clamped < 1_000) return underOne ? '<1s' : ''
+  if (clamped < 60_000) return `${Math.floor(clamped / 1_000)}s`
+  if (clamped < 3_600_000) return `${Math.floor(clamped / 60_000)}m`
+  return `${Math.floor(clamped / 3_600_000)}h`
+}
+
+function nextElapsedTickAt(startAt: number, elapsed: number): number {
+  const step = elapsed < 60_000 ? 1_000 : elapsed < 3_600_000 ? 60_000 : 3_600_000
+  return startAt + (Math.floor(elapsed / step) + 1) * step
 }
 
 export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: SyncSignDeps<Timer> = {}) {
   const now = deps.now ?? Date.now
   const setT = deps.setTimer ?? (((fn: () => void, ms: number) => setTimeout(fn, ms)) as unknown as (fn: () => void, ms: number) => Timer)
   const clearT = deps.clearTimer ?? ((id: Timer | undefined) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>))
+  const hasPendingWork = deps.hasPendingWork ?? (() => false)
 
   let eligible = deps.context?.eligible ?? false
   let visible = deps.context?.visible ?? true
   let suppressed = deps.context?.suppressed ?? true
   let online = deps.online ?? true
-  let confirmed = false, current = false, stopped = false, destroyed = false
+  let confirmed = false, current = false, latestConfirmed = false, stopped = false, destroyed = false
   let latestReceipt: Receipt = { n: 0, current: false }
   let inCache = false, cacheReceiptN = 0
   let attemptId = 0, wakeState: 'idle' | 'pending' | 'awaiting_sync' = 'idle'
-  let doubt = false, sawCacheSinceDoubt = false, unconfirmed = false
-  let episodeAt: number | null = null, shown = false
-  let timer: Timer | undefined, currentState: SyncSignState | null = null
+  let doubt = false, sawCacheSinceDoubt = false, unconfirmed = false, rejected = false
+  let episodeAt: number | null = null, episodeId = 1, shown = false
+  let pendingGreen = false, checkedUntil: number | null = null, checkedElapsedMs = 0
+  let dismissed: { episode: number; message: SyncSignMessage } | null = null
+  let timer: Timer | undefined, timerAt: number | null = null, currentState: SyncSignState | null = null
 
-  const clearTimer = () => { if (timer !== undefined) { clearT(timer); timer = undefined } }
-  const armTimer = (wait: number) => {
-    if (timer === undefined) timer = setT(() => { timer = undefined; reconcile() }, Math.max(0, wait))
+  const clearTimer = () => {
+    if (timer !== undefined) { clearT(timer); timer = undefined }
+    timerAt = null
+  }
+  const armAt = (at: number, t: number) => {
+    if (timer !== undefined && timerAt === at) return
+    clearTimer()
+    timerAt = at
+    timer = setT(() => { timer = undefined; timerAt = null; reconcile() }, Math.max(0, at - t))
   }
   const emit = (next: SyncSignState | null) => {
-    if (currentState?.kind === next?.kind && currentState?.text === next?.text) return
+    if (
+      currentState?.kind === next?.kind &&
+      currentState?.text === next?.text &&
+      currentState?.elapsed === next?.elapsed &&
+      currentState?.episode === next?.episode &&
+      currentState?.rejected === next?.rejected
+    ) return
     currentState = next
     deps.onChange?.(next)
   }
-  const show = (kind: SyncSignKind) => emit({ kind, text: SYNC_SIGN_TEXT[kind] })
+  const showState = (kind: SyncSignKind, text: string, elapsed = '', isRejected = false) =>
+    emit({ kind, text, elapsed, episode: episodeId, rejected: isRejected })
+  const isDismissed = (message: SyncSignMessage) =>
+    dismissed !== null && dismissed.episode === episodeId && dismissed.message === message
   const invalidateWake = (fromHide: boolean) => {
     attemptId++
     if (wakeState === 'idle') return
     wakeState = 'idle'
-    if (fromHide) { doubt = true; unconfirmed = true; clearTimer() }
+    if (fromHide) { doubt = true; sawCacheSinceDoubt = inCache; unconfirmed = true; clearTimer() }
   }
 
   const reconcile = () => {
     if (destroyed) return clearTimer()
     const uncertain = !confirmed || !current || doubt || wakeState !== 'idle'
+    const canDisplay = eligible && visible && !suppressed
     if (!stopped && online && !uncertain) {
-      episodeAt = null; shown = false; unconfirmed = false; clearTimer(); return emit(null)
-    }
-    if (!eligible || !visible || suppressed) {
-      if (!stopped && online && uncertain && episodeAt === null && (latestReceipt.n > 0 || doubt)) episodeAt = now()
+      const t = now()
+      const hadPending = pendingGreen
+      const frozen = episodeAt === null ? 0 : Math.max(0, t - episodeAt)
+      pendingGreen = false
+      episodeAt = null; shown = false; unconfirmed = false; rejected = false; dismissed = null
+      if (hadPending && canDisplay && latestConfirmed && !hasPendingWork()) {
+        episodeId++
+        checkedElapsedMs = frozen
+        checkedUntil = t + SYNC_SIGN_CHECKED_MS
+      }
+      if (checkedUntil !== null) {
+        if (!canDisplay || t >= checkedUntil) checkedUntil = null
+        else {
+          armAt(checkedUntil, t)
+          return showState('checked', `${SYNC_SIGN_TEXT.checked} ${formatElapsed(checkedElapsedMs, true)}`)
+        }
+      }
       clearTimer(); return emit(null)
     }
-    if (stopped) { clearTimer(); return show('stopped') }
-    if (!online) { shown = true; clearTimer(); return show('offline') }
+    checkedUntil = null
+    if (!canDisplay) {
+      if (!stopped && online && uncertain && episodeAt === null && (latestReceipt.n > 0 || doubt)) {
+        episodeAt = now(); episodeId++; rejected = false
+      }
+      clearTimer(); return emit(null)
+    }
+    if (stopped) {
+      clearTimer()
+      if (isDismissed('stopped')) return emit(null)
+      dismissed = null
+      return showState('stopped', SYNC_SIGN_TEXT.stopped)
+    }
+    if (!online) {
+      shown = true; clearTimer()
+      if (isDismissed('offline')) return emit(null)
+      dismissed = null
+      return showState('offline', SYNC_SIGN_TEXT.offline)
+    }
     const t = now()
-    if (episodeAt === null) episodeAt = t
+    if (episodeAt === null) { episodeAt = t; episodeId++; rejected = false }
     const elapsed = Math.max(0, t - episodeAt)
-    if (unconfirmed || elapsed >= SYNC_SIGN_UNCONFIRMED_MS) {
-      unconfirmed = true; shown = true; clearTimer(); return show('unconfirmed')
+    if (elapsed >= SYNC_SIGN_UNCONFIRMED_MS) unconfirmed = true
+    if (unconfirmed || shown || elapsed >= SYNC_SIGN_DELAY_MS) {
+      shown = true
+      if (!confirmed || inCache || doubt) pendingGreen = true
+      const kind: SyncSignKind = unconfirmed ? 'unconfirmed' : 'checking'
+      const isRejected = unconfirmed && rejected
+      if (isDismissed(messageOf(kind, isRejected))) { clearTimer(); return emit(null) }
+      dismissed = null
+      const unit = formatElapsed(elapsed, false)
+      armAt(nextElapsedTickAt(episodeAt, elapsed), t)
+      return showState(kind, SYNC_SIGN_TEXT[kind], unit ? ` ${unit}` : '', isRejected)
     }
-    if (shown || elapsed >= SYNC_SIGN_DELAY_MS) {
-      if (!shown) { shown = true; clearTimer() }
-      armTimer(SYNC_SIGN_UNCONFIRMED_MS - elapsed)
-      return show('checking')
-    }
-    armTimer(SYNC_SIGN_DELAY_MS - elapsed)
+    armAt(episodeAt + SYNC_SIGN_DELAY_MS, t)
     emit(null)
   }
 
@@ -92,30 +178,33 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
     setContext: (next: SyncSignContext) => {
       if (destroyed) return
       const hiding = visible && !next.visible
+      const returning = !visible && next.visible
       eligible = next.eligible; visible = next.visible; suppressed = next.suppressed
       if (hiding) invalidateWake(true)
+      if (stopped && returning) { dismissed = null; episodeId++ }
       reconcile()
     },
     setOnline: (nextOnline: boolean) => {
-      if (destroyed) return
+      if (destroyed || stopped) return
       if (nextOnline === online) return reconcile()
       online = nextOnline
       if (!online) { invalidateWake(false); doubt = latestReceipt.n > 0; sawCacheSinceDoubt = inCache }
-      unconfirmed = false; episodeAt = now(); clearTimer(); reconcile()
+      else pendingGreen = false
+      unconfirmed = false; rejected = false; episodeAt = now(); episodeId++; dismissed = null; clearTimer(); reconcile()
     },
     onReceipt: (receipt: Receipt) => {
       if (destroyed || stopped) return
-      latestReceipt = receipt; current = false
+      latestReceipt = receipt; current = false; latestConfirmed = false
       if (!receipt.current) { inCache = true; cacheReceiptN = receipt.n; if (doubt) sawCacheSinceDoubt = true }
       else inCache = false
       reconcile()
     },
-    onApplied: (applied: Receipt) => {
+    onApplied: (applied: Receipt, confirmsServer = false) => {
       if (destroyed || stopped || !applied.current || applied.n !== latestReceipt.n) return
-      current = true
+      current = true; latestConfirmed = confirmsServer
       if (doubt && sawCacheSinceDoubt && applied.n > cacheReceiptN) {
         sawCacheSinceDoubt = false
-        if (wakeState === 'idle') { doubt = false; unconfirmed = false }
+        if (wakeState === 'idle') { doubt = false; unconfirmed = false; rejected = false }
       }
       reconcile()
     },
@@ -123,10 +212,13 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
     onWakeStart: (read: Promise<unknown>) => {
       if (destroyed || stopped) return
       const id = ++attemptId
-      const keepShown = currentState !== null
-      if (episodeAt === null || unconfirmed || !visible) episodeAt = now()
+      const t = now()
+      const keepShown = currentState !== null && currentState.kind !== 'checked'
+      const pastUnconfirmed = unconfirmed || (episodeAt !== null && Math.max(0, t - episodeAt) >= SYNC_SIGN_UNCONFIRMED_MS)
+      if (episodeAt === null || pastUnconfirmed || !visible) episodeAt = t
+      episodeId++; dismissed = null; pendingGreen = true
       wakeState = 'pending'; doubt = true; sawCacheSinceDoubt = inCache
-      unconfirmed = false; shown = keepShown; clearTimer()
+      unconfirmed = false; rejected = false; shown = keepShown; clearTimer()
       Promise.resolve(read).then(
         () => {
           if (destroyed || stopped || id !== attemptId || wakeState !== 'pending') return
@@ -134,7 +226,7 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
         },
         () => {
           if (destroyed || stopped || id !== attemptId || wakeState !== 'pending') return
-          wakeState = 'idle'; doubt = true; unconfirmed = true; shown = true; clearTimer(); reconcile()
+          wakeState = 'idle'; doubt = true; sawCacheSinceDoubt = inCache; unconfirmed = true; rejected = true; shown = true; clearTimer(); reconcile()
         }
       )
       reconcile()
@@ -143,9 +235,23 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
       if (destroyed || stopped || wakeState !== 'awaiting_sync') return
       wakeState = 'idle'; doubt = false; sawCacheSinceDoubt = false; reconcile()
     },
-    onStop: () => { if (!destroyed) { stopped = true; current = false; invalidateWake(false); clearTimer(); reconcile() } },
-    onRecovery: () => { if (!destroyed) { invalidateWake(false); clearTimer(); reconcile() } },
-    onAccountChange: () => { if (!destroyed) { invalidateWake(false); clearTimer(); reconcile() } },
-    destroy: () => { destroyed = true; attemptId++; wakeState = 'idle'; clearTimer() },
+    dismiss: (target?: Pick<SyncSignState, 'kind' | 'episode' | 'rejected'>) => {
+      if (destroyed || currentState === null) return
+      const currentMessage = messageOf(currentState.kind, currentState.rejected)
+      if (target && (messageOf(target.kind, target.rejected) !== currentMessage || target.episode !== currentState.episode)) return
+      if (currentState.kind === 'checked') { checkedUntil = null; return reconcile() }
+      dismissed = { episode: currentState.episode, message: currentMessage }
+      reconcile()
+    },
+    onStop: () => {
+      if (!destroyed) {
+        stopped = true; current = false; latestConfirmed = false; rejected = false
+        pendingGreen = false; checkedUntil = null; dismissed = null; episodeId++
+        invalidateWake(false); clearTimer(); reconcile()
+      }
+    },
+    onRecovery: () => { if (!destroyed) { pendingGreen = false; checkedUntil = null; invalidateWake(false); clearTimer(); reconcile() } },
+    onAccountChange: () => { if (!destroyed) { pendingGreen = false; checkedUntil = null; invalidateWake(false); clearTimer(); reconcile() } },
+    destroy: () => { destroyed = true; attemptId++; wakeState = 'idle'; rejected = false; pendingGreen = false; checkedUntil = null; clearTimer() },
   }
 }
