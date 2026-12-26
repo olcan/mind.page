@@ -3295,6 +3295,51 @@ test('plain width-change turn rule (always on): Body and Page modes, MindBox and
 
   const readBlurCount = () => page.evaluate(() => ((window as any).__ptBlurCount?.() as number | undefined) ?? -1)
 
+  const expectBlurred = async (
+    loc: ReturnType<Page['locator']>,
+    message: string,
+    itemTaId: string | null = null,
+  ) => {
+    try {
+      await expect(loc, message).not.toBeFocused({ timeout: 5_000 })
+    } catch (err) {
+      const diag = await page
+        .evaluate(itemId => {
+          const el = document.activeElement
+          let active = 'none'
+          if (el instanceof Element) {
+            if (el.id === 'textarea-mindbox') {
+              active = 'mindbox'
+            } else if (itemId && el.id === itemId) {
+              active = 'item'
+            } else if (el.id.startsWith('textarea-')) {
+              active = 'other-item'
+            } else {
+              active = el.tagName.toLowerCase()
+            }
+          }
+          return {
+            blurCount: ((window as any).__ptBlurCount?.() as number | undefined) ?? -1,
+            active,
+            width: window.innerWidth,
+            shown: (window as any)._key_buttons?.shown ?? null,
+          }
+        }, itemTaId)
+        .catch(() => null)
+      const note = diag
+        ? `blurCount=${diag.blurCount} active=${diag.active} width=${diag.width} shown=${diag.shown}`
+        : 'diag=unavailable'
+      if (err instanceof Error) {
+        err.message = `${err.message}\n${note}`
+        const mr = (err as Error & { matcherResult?: { message?: string } }).matcherResult
+        if (mr && typeof mr.message === 'string') {
+          mr.message = err.message
+        }
+      }
+      throw err
+    }
+  }
+
   const readRows = () =>
     page.evaluate(() => {
       const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
@@ -3505,7 +3550,7 @@ test('plain width-change turn rule (always on): Body and Page modes, MindBox and
 
     // Forward turn (402 -> 669)
     await page.setViewportSize({ width: 669, height: 874 })
-    await expect(box, `${tag}/mindbox/fwd: blurred on 402->669 width change`).not.toBeFocused({ timeout: 5_000 })
+    await expectBlurred(box, `${tag}/mindbox/fwd: blurred on 402->669 width change`)
     await waitFrames()
 
     expect(await readBlurCount(), `${tag}/mindbox/fwd: exactly 1 blur`).toBe(1)
@@ -3540,7 +3585,7 @@ test('plain width-change turn rule (always on): Body and Page modes, MindBox and
     turnWarns.length = 0
     await installBlurCounter('textarea-mindbox')
     await page.setViewportSize({ width: 402, height: 874 })
-    await expect(box, `${tag}/mindbox/rev: blurred on 669->402`).not.toBeFocused({ timeout: 5_000 })
+    await expectBlurred(box, `${tag}/mindbox/rev: blurred on 669->402`)
     await waitFrames()
     expect(await readBlurCount(), `${tag}/mindbox/rev: exactly 1 blur`).toBe(1)
     expect(turnWarns, `${tag}/mindbox/rev: zero kb-turn warnings`).toEqual([])
@@ -3586,8 +3631,15 @@ test('plain width-change turn rule (always on): Body and Page modes, MindBox and
       ta.setSelectionRange(9, 16)
     }, editTaId)
     await setSimulatedKeyboard(page, 'up', 0)
+    await page.evaluate(async () => {
+      await (window as any)._update_dom()
+      await (window as any)._update_dom()
+    })
+    await expect(editLoc, `${tag}/item/fwd: focused before resize`).toBeFocused({ timeout: 5_000 })
+    expect(await readSelection(editTaId), `${tag}/item/fwd: selection before resize`).toEqual([9, 16])
     await expect(keysLoc, `${tag}/item/fwd: keyboard row visible before resize`).toBeVisible({ timeout: 5_000 })
     await expect(barLoc, `${tag}/item/fwd: main bar hidden before resize`).toBeHidden({ timeout: 5_000 })
+    expect(await page.evaluate(() => window.innerWidth), `${tag}/item/fwd: width 402 before resize`).toBe(402)
 
     const readItemState = () =>
       page.evaluate(
@@ -3602,6 +3654,7 @@ test('plain width-change turn rule (always on): Body and Page modes, MindBox and
             saving: Boolean(it?.saving),
             saveTask: Boolean(it?.saveTask),
             unacked: (it?.unackedWrites?.length ?? 0) as number,
+            focused: document.activeElement === ta,
             val: ta?.value ?? null,
             sel: ta ? [ta.selectionStart, ta.selectionEnd] : null,
           }
@@ -3615,7 +3668,7 @@ test('plain width-change turn rule (always on): Body and Page modes, MindBox and
     turnWarns.length = 0
     await installBlurCounter(editTaId)
     await page.setViewportSize({ width: 669, height: 874 })
-    await expect(editLoc, `${tag}/item/fwd: blurred on 402->669`).not.toBeFocused({ timeout: 5_000 })
+    await expectBlurred(editLoc, `${tag}/item/fwd: blurred on 402->669`, editTaId)
     await waitFrames()
 
     expect(await readBlurCount(), `${tag}/item/fwd: exactly 1 blur`).toBe(1)
@@ -3631,6 +3684,7 @@ test('plain width-change turn rule (always on): Body and Page modes, MindBox and
       saving: false,
       saveTask: false,
       unacked: 0,
+      focused: false,
       val: itemDraft,
       sel: [9, 16],
     })
@@ -3658,7 +3712,7 @@ test('plain width-change turn rule (always on): Body and Page modes, MindBox and
     turnWarns.length = 0
     await installBlurCounter(editTaId)
     await page.setViewportSize({ width: 402, height: 874 })
-    await expect(editLoc, `${tag}/item/rev: blurred on 669->402`).not.toBeFocused({ timeout: 5_000 })
+    await expectBlurred(editLoc, `${tag}/item/rev: blurred on 669->402`, editTaId)
     await waitFrames()
 
     expect(await readBlurCount(), `${tag}/item/rev: exactly 1 blur`).toBe(1)
@@ -3674,6 +3728,7 @@ test('plain width-change turn rule (always on): Body and Page modes, MindBox and
       saving: false,
       saveTask: false,
       unacked: 0,
+      focused: false,
       val: `${itemDraft} ok`,
       sel: [9, 16],
     })
