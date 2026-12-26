@@ -467,9 +467,14 @@ type LayoutTimerRelease = {
   retries: number[]
 }
 
+type LayoutTimerReleaseOpts = {
+  holdNext?: boolean
+  freshScrollMode?: 'body' | 'page'
+}
+
 type LayoutTimerHandle = {
   read: () => Promise<LayoutTimerReport>
-  release: () => Promise<LayoutTimerRelease>
+  release: (opts?: LayoutTimerReleaseOpts) => Promise<LayoutTimerRelease>
 }
 
 const EMPTY_TIMER: LayoutTimerReport = { captured: false, delay: null, released: false, cleared: false, retries: [] }
@@ -482,7 +487,7 @@ async function withFirstLayoutTimer<T>(
   await page.evaluate(hold => {
     type TimerTrap = {
       read: () => LayoutTimerReport
-      release: () => LayoutTimerRelease
+      release: (opts?: LayoutTimerReleaseOpts) => LayoutTimerRelease
       restore: () => LayoutTimerReport
     }
     const w = window as unknown as {
@@ -500,6 +505,7 @@ async function withFirstLayoutTimer<T>(
     let heldFn: ((...a: unknown[]) => void) | null = null
     let heldArgs: unknown[] = []
     let released = false
+    let holdRetry = false
     let cleared = false
     let restored = false
     const retries: number[] = []
@@ -522,7 +528,14 @@ async function withFirstLayoutTimer<T>(
         released = true
         return origSet.apply(window, args as Parameters<typeof window.setTimeout>)
       }
-      if (captured && typeof handler === 'function' && handler === heldFn) retries.push(ms)
+      if (captured && typeof handler === 'function' && handler === heldFn) {
+        retries.push(ms)
+        if (holdRetry) {
+          holdRetry = false
+          released = false
+          return (heldId = origSet.call(window, () => {}, 600_000))
+        }
+      }
       return origSet.apply(window, args as Parameters<typeof window.setTimeout>)
     } as unknown as typeof window.setTimeout
     window.clearTimeout = function (id?: ReturnType<typeof window.setTimeout>) {
@@ -535,11 +548,23 @@ async function withFirstLayoutTimer<T>(
     } as unknown as typeof window.clearTimeout
     w.__csTimerTrap = {
       read: snap,
-      release: () => {
+      release: (releaseOpts?: LayoutTimerReleaseOpts) => {
         if (hold && captured && !released && !cleared) {
           released = true
+          holdRetry = !!releaseOpts?.holdNext
           clearHeld()
-          heldFn?.(...heldArgs)
+          try {
+            // Freshness control: dispatch a same-position scroll on the mode's target immediately before
+            // invoking the held callback so a slow driver cannot age lastScrollTime past 500 ms.
+            if (releaseOpts?.freshScrollMode) {
+              const s = (w as unknown as { _scroller?: () => HTMLElement })._scroller?.() ?? document.body
+              const target: EventTarget = releaseOpts.freshScrollMode === 'page' ? window : s
+              target.dispatchEvent(new Event('scroll'))
+            }
+            heldFn?.(...heldArgs)
+          } finally {
+            holdRetry = false
+          }
         }
         return {
           layouts: w.__layoutCount ?? 0,
@@ -565,21 +590,21 @@ async function withFirstLayoutTimer<T>(
         const w = window as unknown as { __csTimerTrap?: { read: () => LayoutTimerReport } }
         return w.__csTimerTrap?.read() ?? empty
       }, EMPTY_TIMER),
-    release: () =>
-      page.evaluate(() => {
+    release: (releaseOpts?: LayoutTimerReleaseOpts) =>
+      page.evaluate(opts => {
         const w = window as unknown as {
           __layoutCount?: number
           __layoutPending?: boolean
-          __csTimerTrap?: { release: () => LayoutTimerRelease }
+          __csTimerTrap?: { release: (o?: LayoutTimerReleaseOpts) => LayoutTimerRelease }
         }
         return (
-          w.__csTimerTrap?.release() ?? {
+          w.__csTimerTrap?.release(opts) ?? {
             layouts: w.__layoutCount ?? 0,
             pending: !!w.__layoutPending,
             retries: [],
           }
         )
-      }),
+      }, releaseOpts),
   }
 
   try {
@@ -792,15 +817,17 @@ async function runInLayouts(
   notes: string[],
   modes: readonly ('body' | 'page')[],
   run: (ctx: { page: Page; cdp: CDPSession | null; mode: 'body' | 'page' }) => Promise<void>,
+  ctxOpts?: { viewport?: { width: number; height: number }; hasTouch?: boolean },
 ) {
   const adminSnapshot = await snapshotAccount(ADMIN.uid)
   let settling = false
   const pageErrors: string[] = []
   const isAbort = makeWebKitAbortFilter(browserName, () => settling)
-  const context = await browser.newContext({ viewport: { width: 430, height: 844 }, hasTouch: true })
+  const hasTouch = ctxOpts?.hasTouch ?? true
+  const context = await browser.newContext({ viewport: ctxOpts?.viewport ?? { width: 430, height: 844 }, hasTouch })
   const page = await context.newPage()
   page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
-  const cdp = browserName === 'chromium' ? await context.newCDPSession(page) : null
+  const cdp = hasTouch && browserName === 'chromium' ? await context.newCDPSession(page) : null
   try {
     await prepareAdminPersonal(page)
     await seedNotes(page, notes)
@@ -2197,3 +2224,267 @@ test('header floor clamping, zero-room no-write, and wholly lower card stay put 
     expect(lowerRun.result.scrollTop, `${mode} lower-card: scrollTop unchanged`).toBe(beforeLower.scrollTop)
   })
 })
+
+type ScrollRange = { scrollTop: number; maxScroll: number }
+
+async function readScrollRange(page: Page): Promise<ScrollRange> {
+  return page.evaluate(() => {
+    const s = (window as unknown as { _scroller?: () => HTMLElement })._scroller?.() ?? document.body
+    return { scrollTop: s.scrollTop, maxScroll: Math.max(0, s.scrollHeight - s.clientHeight) }
+  })
+}
+
+async function withScrollCounter<T>(
+  page: Page,
+  mode: 'body' | 'page',
+  fn: (readCount: () => Promise<number>) => Promise<T>,
+): Promise<T> {
+  await page.evaluate(m => {
+    const w = window as unknown as {
+      _scroller?: () => HTMLElement
+      __csScrollWatch?: { count: number; stop: () => void }
+    }
+    w.__csScrollWatch?.stop()
+    const target: EventTarget = m === 'page' ? window : (w._scroller?.() ?? document.body)
+    const onScroll = () => { state.count++ }
+    const state = { count: 0, stop: () => target.removeEventListener('scroll', onScroll) }
+    target.addEventListener('scroll', onScroll, { passive: true })
+    w.__csScrollWatch = state
+  }, mode)
+  try {
+    return await fn(() =>
+      page.evaluate(() => (window as unknown as { __csScrollWatch?: { count: number } }).__csScrollWatch?.count ?? 0),
+    )
+  } finally {
+    if (!page.isClosed()) {
+      await page.evaluate(() => {
+        const w = window as unknown as { __csScrollWatch?: { stop: () => void } }
+        w.__csScrollWatch?.stop()
+        delete w.__csScrollWatch
+      })
+    }
+  }
+}
+
+function assertDeferred(label: string, rel: LayoutTimerRelease, beforeLayouts: number, retries = [250]) {
+  expect(rel.layouts, `${label}: layout deferred`).toBe(beforeLayouts)
+  expect(rel.pending, `${label}: layout stays pending`).toBe(true)
+  expect(rel.retries, `${label}: ordinary retry timers`).toEqual(retries)
+}
+
+for (const targetMode of ['body', 'page'] as const) {
+  test(`desktop mouse clamp near bottom: immediate remaining step and controls in ${targetMode === 'body' ? 'Body' : 'Page'} layout`, async ({
+    browser,
+    browserName,
+  }) => {
+    const notes = [
+      '#cs_clamp_tail\n\n<div style="height: 450px"></div>',
+      makeInertNote('#cs_clamp_reply', makeTallInertBody(90)),
+      ...FILLER_TOP,
+    ]
+    await runInLayouts(
+      browser,
+      browserName,
+      notes,
+      [targetMode],
+      async ({ page, mode }) => {
+        expect(mode, 'expected target layout').toBe(targetMode)
+        const id = await itemIdByLabel(page, '#cs_clamp_reply')
+        const closedInit = await readGeometry(page, id)
+        const closedDocTop = closedInit.scrollTop + closedInit.cardRect.top
+        const closedH = closedInit.cardRect.height
+        const closedMax = (await readScrollRange(page)).maxScroll
+        expect(closedMax, `${mode}: closedMax leaves closed card above viewport`).toBeGreaterThan(
+          closedDocTop + closedH + 220,
+        )
+        expect(closedDocTop - closedInit.pageTop, `${mode}: room above pageTop`).toBeGreaterThan(600)
+
+        const readerSeq = () =>
+          page.evaluate(() => (window as unknown as { _reader_scroll_seq?: number })._reader_scroll_seq ?? 0)
+
+        const openAndScroll = async (dest: (openMax: number) => number) => {
+          const openLoc = page.locator(`#item-${id} .inert-block.opened`)
+          if (!(await openLoc.isVisible())) {
+            const h = await readGeometry(page, id)
+            await scrollAndWaitQuiet(page, Math.max(h.pageTop, h.itemOffsetTop - 120))
+            const openPt = await visiblePointIn(page, `#item-${id} .inert-block .inert-line`)
+            await page.mouse.click(openPt.x, openPt.y)
+            await expect(openLoc).toBeVisible({ timeout: 5_000 })
+            await waitLayoutSettled(page)
+          }
+          const openRange = await readScrollRange(page)
+          await scrollAndWaitQuiet(page, dest(openRange.maxScroll))
+          return readGeometry(page, id)
+        }
+
+        const runClampedHeld = async (
+          label: string,
+          onHeld: (ctx: {
+            before: ItemGeom
+            mid: ItemGeom
+            midRange: ScrollRange
+            timer: LayoutTimerHandle
+            scrollCount: () => Promise<number>
+          }) => Promise<void>,
+        ) => {
+          const before = await openAndScroll(openMax => Math.min(openMax - 80, closedMax + 900))
+          expect(before.mode, `${label}: expected layout mode`).toBe(mode)
+          expect(before.pending, `${label}: settled before click`).toBe(false)
+          expect(before.scrollTop, `${label}: prior scrollTop exceeds closedMax`).toBeGreaterThan(closedMax + 300)
+          const pt = await visiblePointIn(page, `#item-${id} .inert-block`)
+          const run = await withScrollerWriteCounter(page, () =>
+            withFirstLayoutTimer(page, { hold: true }, timer =>
+              withScrollCounter(page, mode, async scrollCount => {
+                await page.mouse.click(pt.x, pt.y)
+                await expect(page.locator(`#item-${id} .inert-block.closed`)).toBeVisible({ timeout: 5_000 })
+                const held = await timer.read()
+                expect(held.captured, `${label}: captured first layout timer`).toBe(true)
+                expect(held.delay, `${label}: quiet tap requested delay 0`).toBe(0)
+                await expect.poll(scrollCount, { timeout: 5_000 }).toBeGreaterThanOrEqual(1)
+                const mid = await readGeometry(page, id)
+                const midRange = await readScrollRange(page)
+                expect(before.scrollTop, `${label}: previous position exceeds new max`).toBeGreaterThan(
+                  midRange.maxScroll + 200,
+                )
+                expect(Math.abs(mid.scrollTop - midRange.maxScroll), `${label}: clamped to new max`)
+                  .toBeLessThanOrEqual(1)
+                expect(mid.layouts, `${label}: layout held during clamp`).toBe(before.layouts)
+                expect(mid.pending, `${label}: layout pending while held`).toBe(true)
+                await onHeld({ before, mid, midRange, timer, scrollCount })
+                await waitLayoutSettled(page, before.layouts + 1)
+                return { before, mid, midRange, after: await readGeometry(page, id) }
+              }),
+            ),
+          )
+          return { ...run.result.result, report: run.report }
+        }
+
+        const runUnclampedHeld = async (
+          label: string,
+          dest: number,
+          checkRange: (r: ScrollRange) => void,
+        ) => {
+          const before = await openAndScroll(() => dest)
+          const pt = await visiblePointIn(page, `#item-${id} .inert-block`)
+          const run = await withScrollerWriteCounter(page, () =>
+            withFirstLayoutTimer(page, { hold: true }, timer =>
+              withScrollCounter(page, mode, async scrollCount => {
+                await page.mouse.click(pt.x, pt.y)
+                await expect(page.locator(`#item-${id} .inert-block.closed`)).toBeVisible({ timeout: 5_000 })
+                expect((await timer.read()).delay, `${label}: delay 0`).toBe(0)
+                await waitFrames(page, 2)
+                const midRange = await readScrollRange(page)
+                checkRange(midRange)
+                expect(midRange.scrollTop, `${label}: zero native move`).toBe(before.scrollTop)
+                expect(await scrollCount(), `${label}: zero clamp scroll events`).toBe(0)
+                assertDeferred(label, await timer.release({ freshScrollMode: mode }), before.layouts)
+                await waitLayoutSettled(page, before.layouts + 1)
+                return readGeometry(page, id)
+              }),
+            ),
+          )
+          assertCollapsedWrite(label, mode, before, run.result.result, run.report)
+        }
+
+        // 1) Browser clamp near bottom: immediate layout on release, no retry, one app write, quarter line.
+        const clampRun = await runClampedHeld(`${mode} clamp`, async ({ before, mid, timer }) => {
+          expect(before.scrollTop - mid.scrollTop, `${mode} clamp: native clamp moved upward`).toBeGreaterThan(200)
+          expect(mid.cardRect.bottom, `${mode} clamp: remaining step owed after clamp`).toBeLessThan(
+            mid.vpTop + mid.vh / 4 - 40,
+          )
+          const released = await timer.release({ freshScrollMode: mode })
+          expect(released.layouts, `${mode} clamp: immediate layout on release`).toBe(before.layouts + 1)
+          expect(released.pending, `${mode} clamp: layout no longer pending`).toBe(false)
+          expect(released.retries, `${mode} clamp: no retry timer`).toEqual([])
+        })
+        const appMove = clampRun.mid.scrollTop - clampRun.after.scrollTop
+        assertCollapsedWrite(`${mode} clamp`, mode, clampRun.before, clampRun.after, clampRun.report)
+        expect(appMove, `${mode} clamp: app moved remaining distance upward`).toBeGreaterThan(40)
+        expect(clampRun.report.calls[0].y, `${mode} clamp: app write above clamped top`).toBeLessThan(
+          clampRun.mid.scrollTop - 30,
+        )
+
+        // 2) Control: room below (no browser move) — fresh general scroll while held still defers to 250 ms.
+        const exactClosedMax = (await readScrollRange(page)).maxScroll
+        const roomDest = Math.round(closedDocTop + closedH + 100)
+        expect(roomDest, `${mode} room-below: room remains below`).toBeLessThan(exactClosedMax - 100)
+        await runUnclampedHeld(`${mode} room-below`, roomDest, r => {
+          expect(r.maxScroll - r.scrollTop, `${mode} room-below: room below persists`).toBeGreaterThan(100)
+        })
+
+        // 3) Control: already at exact closedMax (zero native move) — fresh general scroll defers to 250 ms.
+        await runUnclampedHeld(`${mode} at-max`, exactClosedMax, r => {
+          expect(Math.abs(r.maxScroll - r.scrollTop), `${mode} at-max: stands at closedMax`).toBeLessThanOrEqual(1)
+        })
+
+        // 4) Control: room appears below after clamp while held (no longer at max) — defers to 250 ms.
+        const savedPad = await page.evaluate(
+          () => document.querySelector<HTMLElement>('.items')?.style.paddingBottom ?? '',
+        )
+        try {
+          const growRun = await runClampedHeld(`${mode} grow-below`, async ({ before, midRange, timer }) => {
+            await page.evaluate(() => {
+              const el = document.querySelector<HTMLElement>('.items')
+              if (el) el.style.paddingBottom = `${parseFloat(getComputedStyle(el).paddingBottom) + 250}px`
+            })
+            const grew = await readScrollRange(page)
+            expect(grew.scrollTop, `${mode} grow-below: scrollTop unchanged`).toBe(midRange.scrollTop)
+            expect(grew.maxScroll - grew.scrollTop, `${mode} grow-below: not at max`).toBeGreaterThan(150)
+            assertDeferred(`${mode} grow-below`, await timer.release({ freshScrollMode: mode }), before.layouts)
+          })
+          assertCollapsedWrite(`${mode} grow-below`, mode, growRun.before, growRun.after, growRun.report)
+        } finally {
+          await page.evaluate(pad => {
+            const el = document.querySelector<HTMLElement>('.items')
+            if (el) el.style.paddingBottom = pad
+          }, savedPad)
+        }
+
+        // 5) Control: movement away by 4 px while held (no reader input) — defers to 250 ms.
+        const movedRun = await runClampedHeld(`${mode} moved-away`, async ({ before, midRange, timer, scrollCount }) => {
+          const countBefore = await scrollCount()
+          await page.evaluate(dest => {
+            const s = (window as unknown as { _scroller?: () => HTMLElement })._scroller?.() ?? document.body
+            Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop')?.set?.call(s, dest)
+          }, midRange.scrollTop - 4)
+          await expect.poll(scrollCount, { timeout: 5_000 }).toBeGreaterThan(countBefore)
+          expect((await readScrollRange(page)).scrollTop, `${mode} moved-away: moved ~4 px`).toBeLessThanOrEqual(
+            midRange.scrollTop - 3,
+          )
+          expect(await readerSeq(), `${mode} moved-away: readerSeq unchanged`).toBe(before.readerSeq)
+          assertDeferred(`${mode} moved-away`, await timer.release({ freshScrollMode: mode }), before.layouts)
+        })
+        assertCollapsedWrite(`${mode} moved-away`, mode, movedRun.before, movedRun.after, movedRun.report)
+
+        // 6) Control: reader cancellation while held after clamp + ordinary retry keeps 500 ms scroll guard.
+        const readerRun = await runClampedHeld(`${mode} reader-cancel`, async ({ before, midRange, timer }) => {
+          await page.evaluate(() => window.dispatchEvent(new WheelEvent('wheel', { deltaY: 0 })))
+          const curRange = await readScrollRange(page)
+          expect(await readerSeq(), `${mode} reader-cancel: readerSeq incremented`).toBe(before.readerSeq + 1)
+          expect(curRange.scrollTop, `${mode} reader-cancel: stayed at clampTop`).toBe(midRange.scrollTop)
+          expect(Math.abs(curRange.maxScroll - curRange.scrollTop), `${mode} reader-cancel: still at max`)
+            .toBeLessThanOrEqual(1)
+          assertDeferred(
+            `${mode} reader-cancel recheck`,
+            await timer.release({ holdNext: true, freshScrollMode: mode }),
+            before.layouts,
+            [250],
+          )
+          assertDeferred(
+            `${mode} reader-cancel retry`,
+            await timer.release({ freshScrollMode: mode }),
+            before.layouts,
+            [250, 250],
+          )
+        })
+        expect(readerRun.report.calls, `${mode} reader-cancel: zero app writes`).toEqual([])
+        expect(readerRun.report.jumps, `${mode} reader-cancel: zero Page jumps`).toBe(0)
+        expect(
+          Math.abs(readerRun.after.scrollTop - readerRun.midRange.scrollTop),
+          `${mode} reader-cancel: stayed at clamp`,
+        ).toBeLessThanOrEqual(1)
+      },
+      { viewport: { width: 1280, height: 800 }, hasTouch: false },
+    )
+  })
+}

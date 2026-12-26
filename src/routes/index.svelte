@@ -10356,7 +10356,10 @@
       if (!layoutPending) {
         layoutPending = true
         const fromUser = userInput()
-        const fastReady = () => {
+        const atClampMax = (pos: number) =>
+          Math.abs(Math.max(0, scroller.scrollHeight - scroller.clientHeight) - pos) <= 1
+        let clampTop: number | null = null
+        const fastReady = (allowClamp = false) => {
           const now = Date.now()
           return (
             fromUser &&
@@ -10368,20 +10371,26 @@
             lastDocumentWidth > 0 && getDocumentWidth() == lastDocumentWidth &&
             editingItems.length == 0 && focusedItem < 0 &&
             !editorChangePending && !disableScrollingOnLayout && !popStateScrollPending &&
-            now - lastEditTime >= 500 && now - lastScrollTime >= 500 && now - lastReaderScrollTime >= 500
+            now - lastEditTime >= 500 &&
+            now - lastReaderScrollTime >= 500 &&
+            (now - lastScrollTime >= 500 ||
+              (allowClamp && clampTop != null && scroller.scrollTop === clampTop && atClampMax(clampTop)))
           )
         }
         let fast = fastReady()
+        if (fast && lastObservedScrollTop != null) {
+          const cur = scroller.scrollTop
+          if (cur < lastObservedScrollTop && atClampMax(cur)) clampTop = cur
+        }
         const tryLayout = () => {
           if (fast) {
             fast = false
-            if (!fastReady()) {
+            if (!fastReady(true)) {
               layoutTimer = setTimeout(tryLayout, totalItemHeight > 0 ? 250 : 50)
               return
             }
-          }
-          // NOTE: checking lastEditTime helps reduce editor issues (e.g. jumping of cursor) related to resizing while editing, but does NOT solve all issues, especially those not related to resizing.
-          if (Date.now() - lastEditTime < 500 || Date.now() - lastScrollTime < 500) {
+          } else if (Date.now() - lastEditTime < 500 || Date.now() - lastScrollTime < 500) {
+            // NOTE: checking lastEditTime helps reduce editor issues (e.g. jumping of cursor) related to resizing while editing, but does NOT solve all issues, especially those not related to resizing.
             // try again later
             layoutTimer = setTimeout(tryLayout, 250)
             return
@@ -11934,6 +11943,7 @@
   }
 
   let lastScrollTime = 0
+  let lastObservedScrollTop: number | null = null
   let historyUpdatePending = false
   let historyUpdateView: ViewEntry | null = null // the view the pending write was armed in (viewEntry)
   let historyUpdateTimer = null
@@ -11988,6 +11998,7 @@
     const y = scrollTop - headerTop
     const dist = scrollTop - top
     sampleAtTop(top, scrollTop)
+    lastObservedScrollTop = scrollTop
     if (ios && headerScrolled && trackedHeaderTop !== null && top === trackedHeaderTop)
       restedAtHeader = atTop
     if (dist < 24) {
