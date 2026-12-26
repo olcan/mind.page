@@ -10289,15 +10289,40 @@
       (item.layoutHeight != null && Math.abs(height - item.layoutHeight) > 300)
       // height < 0.5 * prevHeight ||
       // height > prevHeight + 100
+    let snap: CollapsedToggle | null = null
     if (toggleCollapsed) {
-      const snap: CollapsedToggle = { id, scrollSeq: readerScrollSeq, inputSeq: toggleInputSeq, editTime: lastEditTime, editorText }
+      snap = { id, scrollSeq: readerScrollSeq, inputSeq: toggleInputSeq, editTime: lastEditTime, editorText }
       if (needsLayout || layoutPending) collapsedToggle = snap
       else tick().then(() => { if (!disableScrollingOnLayout) scrollCollapsedToggle(snap) })
     }
     if (needsLayout) {
       if (!layoutPending) {
         layoutPending = true
+        const fromUser = userInput()
+        const fastReady = () => {
+          const now = Date.now()
+          return (
+            fromUser &&
+            snap != null &&
+            collapsedToggle === snap &&
+            collapsedToggleActive(snap) &&
+            rendered && !loadingVisible && !renderingVisibleItems && !hasUnrenderedVisibleItems() &&
+            !just_rendered && totalItemHeight > 0 &&
+            lastDocumentWidth > 0 && getDocumentWidth() == lastDocumentWidth &&
+            editingItems.length == 0 && focusedItem < 0 &&
+            !editorChangePending && !disableScrollingOnLayout && !popStateScrollPending &&
+            now - lastEditTime >= 500 && now - lastScrollTime >= 500 && now - lastReaderScrollTime >= 500
+          )
+        }
+        let fast = fastReady()
         const tryLayout = () => {
+          if (fast) {
+            fast = false
+            if (!fastReady()) {
+              layoutTimer = setTimeout(tryLayout, totalItemHeight > 0 ? 250 : 50)
+              return
+            }
+          }
           // NOTE: checking lastEditTime helps reduce editor issues (e.g. jumping of cursor) related to resizing while editing, but does NOT solve all issues, especially those not related to resizing.
           if (Date.now() - lastEditTime < 500 || Date.now() - lastScrollTime < 500) {
             // try again later
@@ -10309,7 +10334,7 @@
           layoutPending = false
         }
         // if totalItemHeight == 0, then we have not yet done any layout with item heights available, so we do not want to delay too long, but just want to give it enough time for heights to be reasonably accurate
-        layoutTimer = setTimeout(tryLayout, totalItemHeight > 0 ? 250 : 50) // try now
+        layoutTimer = setTimeout(tryLayout, fast ? 0 : totalItemHeight > 0 ? 250 : 50) // try now
       }
       // when the last unrendered visible item finishes rendering while the loading overlay is up,
       // queue ONE check after the sibling afterUpdate delay-0 reports from this pass and recheck

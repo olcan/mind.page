@@ -453,6 +453,195 @@ async function withScrollerWriteCounter<T>(
   }
 }
 
+type LayoutTimerReport = {
+  captured: boolean
+  delay: number | null
+  released: boolean
+  cleared: boolean
+  retries: number[]
+}
+
+type LayoutTimerRelease = {
+  layouts: number
+  pending: boolean
+  retries: number[]
+}
+
+type LayoutTimerHandle = {
+  read: () => Promise<LayoutTimerReport>
+  release: () => Promise<LayoutTimerRelease>
+}
+
+const EMPTY_TIMER: LayoutTimerReport = { captured: false, delay: null, released: false, cleared: false, retries: [] }
+
+async function withFirstLayoutTimer<T>(
+  page: Page,
+  opts: { hold: boolean },
+  fn: (handle: LayoutTimerHandle) => Promise<T>,
+): Promise<{ result: T; timer: LayoutTimerReport }> {
+  await page.evaluate(hold => {
+    type TimerTrap = {
+      read: () => LayoutTimerReport
+      release: () => LayoutTimerRelease
+      restore: () => LayoutTimerReport
+    }
+    const w = window as unknown as {
+      __layoutCount?: number
+      __layoutPending?: boolean
+      __csTimerTrap?: TimerTrap
+    }
+    w.__csTimerTrap?.restore()
+    if (w.__layoutPending) throw new Error('withFirstLayoutTimer requires a settled fixture (__layoutPending === false)')
+    const origSet = window.setTimeout
+    const origClear = window.clearTimeout
+    let captured = false
+    let delay: number | null = null
+    let heldId: ReturnType<typeof window.setTimeout> | null = null
+    let heldFn: ((...a: unknown[]) => void) | null = null
+    let heldArgs: unknown[] = []
+    let released = false
+    let cleared = false
+    let restored = false
+    const retries: number[] = []
+    const snap = (): LayoutTimerReport => ({ captured, delay, released, cleared, retries: retries.slice() })
+    const clearHeld = () => {
+      if (heldId !== null) {
+        origClear.call(window, heldId)
+        heldId = null
+      }
+    }
+    window.setTimeout = function (...args: unknown[]) {
+      const handler = args[0]
+      const ms = args[1] === undefined ? 0 : Number(args[1])
+      if (!captured && w.__layoutPending && typeof handler === 'function') {
+        captured = true
+        delay = ms
+        heldFn = handler as (...a: unknown[]) => void
+        heldArgs = args.slice(2)
+        if (hold) return (heldId = origSet.call(window, () => {}, 600_000))
+        released = true
+        return origSet.apply(window, args as Parameters<typeof window.setTimeout>)
+      }
+      if (captured && typeof handler === 'function' && handler === heldFn) retries.push(ms)
+      return origSet.apply(window, args as Parameters<typeof window.setTimeout>)
+    } as unknown as typeof window.setTimeout
+    window.clearTimeout = function (id?: ReturnType<typeof window.setTimeout>) {
+      if (hold && heldId !== null && id === heldId) {
+        cleared = true
+        clearHeld()
+        return
+      }
+      return origClear.call(window, id)
+    } as unknown as typeof window.clearTimeout
+    w.__csTimerTrap = {
+      read: snap,
+      release: () => {
+        if (hold && captured && !released && !cleared) {
+          released = true
+          clearHeld()
+          heldFn?.(...heldArgs)
+        }
+        return {
+          layouts: w.__layoutCount ?? 0,
+          pending: !!w.__layoutPending,
+          retries: retries.slice(),
+        }
+      },
+      restore: () => {
+        if (!restored) {
+          restored = true
+          clearHeld()
+          window.setTimeout = origSet
+          window.clearTimeout = origClear
+        }
+        return snap()
+      },
+    }
+  }, opts.hold)
+
+  const handle: LayoutTimerHandle = {
+    read: () =>
+      page.evaluate(empty => {
+        const w = window as unknown as { __csTimerTrap?: { read: () => LayoutTimerReport } }
+        return w.__csTimerTrap?.read() ?? empty
+      }, EMPTY_TIMER),
+    release: () =>
+      page.evaluate(() => {
+        const w = window as unknown as {
+          __layoutCount?: number
+          __layoutPending?: boolean
+          __csTimerTrap?: { release: () => LayoutTimerRelease }
+        }
+        return (
+          w.__csTimerTrap?.release() ?? {
+            layouts: w.__layoutCount ?? 0,
+            pending: !!w.__layoutPending,
+            retries: [],
+          }
+        )
+      }),
+  }
+
+  try {
+    const result = await fn(handle)
+    const timer = await page.evaluate(empty => {
+      const w = window as unknown as { __csTimerTrap?: { restore: () => LayoutTimerReport } }
+      const out = w.__csTimerTrap?.restore() ?? empty
+      delete w.__csTimerTrap
+      return out
+    }, EMPTY_TIMER)
+    return { result, timer }
+  } finally {
+    if (!page.isClosed()) {
+      await page.evaluate(() => {
+        const w = window as unknown as { __csTimerTrap?: { restore: () => LayoutTimerReport } }
+        w.__csTimerTrap?.restore()
+        delete w.__csTimerTrap
+      })
+    }
+  }
+}
+
+async function waitScrollStable(page: Page) {
+  await page.evaluate(
+    () =>
+      new Promise<void>(resolve => {
+        const scroller = (window as unknown as { _scroller?: () => HTMLElement })._scroller?.() ?? document.body
+        let prev = scroller.scrollTop
+        let stable = 0
+        const step = () => {
+          const cur = scroller.scrollTop
+          if (Math.abs(cur - prev) <= 0.5 && ++stable >= 3) return resolve()
+          if (Math.abs(cur - prev) > 0.5) {
+            stable = 0
+            prev = cur
+          }
+          requestAnimationFrame(step)
+        }
+        requestAnimationFrame(step)
+      }),
+  )
+}
+
+function assertCollapsedWrite(
+  label: string,
+  mode: 'body' | 'page',
+  before: ItemGeom,
+  after: ItemGeom,
+  report: ScrollerWriteReport,
+) {
+  expect(after.mode, `${label}: layout mode unchanged`).toBe(mode)
+  expect(after.layouts, `${label}: exactly one layout pass`).toBe(before.layouts + 1)
+  expect(after.pending, `${label}: layout settled`).toBe(false)
+  expect(report.calls.length, `${label}: exactly one scroller write`).toBe(1)
+  expect(report.calls[0].y, `${label}: write moved upward`).toBeLessThan(before.scrollTop)
+  expect(report.jumps, `${label}: Page jump matches layout`).toBe(mode === 'page' ? 1 : 0)
+  expect(
+    Math.abs(after.cardRect.bottom - (after.vpTop + after.vh / 4)),
+    `${label}: closed card bottom lands within 1 px of vpTop + vh/4`,
+  ).toBeLessThanOrEqual(1)
+}
+
 async function readOffsetMetrics(page: Page) {
   return page.evaluate(() => ({
     innerHeight: window.innerHeight,
@@ -573,14 +762,14 @@ function makeInertNote(label: string, body: string, preamble = ''): string {
   return `${label} first line of ${label.split(' ')[0].slice(1)}\n${preamble}<!--inert-->\n${body}\n<!--/inert-->`
 }
 
-function makeCodeToggleNote(label: string, bodyHeight = 2200): string {
+function makeCodeToggleNote(label: string, bodyHeight = 2200, trigger = 'toggle'): string {
   const closed =
     `<span class="cs-code-closed" style="display:none;cursor:pointer" ` +
-    `onclick="event.stopPropagation();event.preventDefault();const c=this.closest('.container');c.querySelector('.cs-code-open').style.display='block';this.style.display='none';window._item_hooks?.[c.dataset.itemId]?.resize('toggle')">` +
+    `onclick="event.stopPropagation();event.preventDefault();const c=this.closest('.container');c.querySelector('.cs-code-open').style.display='block';this.style.display='none';window._item_hooks?.[c.dataset.itemId]?.resize('${trigger}')">` +
     `show code section</span>`
   const open =
     `<div class="cs-code-open" style="cursor:pointer" ` +
-    `onclick="event.stopPropagation();event.preventDefault();const c=this.closest('.container');this.style.display='none';c.querySelector('.cs-code-closed').style.display='inline';window._item_hooks?.[c.dataset.itemId]?.resize('toggle')">` +
+    `onclick="event.stopPropagation();event.preventDefault();const c=this.closest('.container');this.style.display='none';c.querySelector('.cs-code-closed').style.display='inline';window._item_hooks?.[c.dataset.itemId]?.resize('${trigger}')">` +
     `<div style="height:${bodyHeight}px;background:rgba(255,255,255,0.04)">tall item-code toggle body</div>` +
     `</div>`
   return `${label} first line of item-code toggle\n\n${closed}\n${open}`
@@ -668,6 +857,8 @@ for (const targetMode of ['body', 'page'] as const) {
       // Scroll deep inside the tall open reply so the item's top sits far above the viewport.
       await scrollAndWaitQuiet(page, opened.itemOffsetTop + 1300)
       const beforeInert = await readGeometry(page, replyId)
+      expect(beforeInert.mode, `${mode}: expected layout mode`).toBe(targetMode)
+      expect(beforeInert.pending, `${mode}: premise — inert fixture is settled`).toBe(false)
       expect(
         beforeInert.itemRect.top,
         `${mode}: premise — inert item top is above viewport before collapse`,
@@ -675,14 +866,25 @@ for (const targetMode of ['body', 'page'] as const) {
 
       const collapsePt = await visiblePointIn(page, `#item-${replyId} .inert-block`)
       await startScrollTrace(page)
-      await tapPoint(page, cdp, collapsePt.x, collapsePt.y)
-      await expect(page.locator(`#item-${replyId} .inert-block.closed`)).toBeVisible({ timeout: 5_000 })
-      await waitLayoutSettled(page, beforeInert.layouts + 1)
-
-      const afterInert = await readGeometry(page, replyId)
-      console.info(
-        `[collapse_scroll ${browserName} ${mode} inert] before scrollTop=${beforeInert.scrollTop.toFixed(1)} rect=${JSON.stringify(beforeInert.itemRect)} -> after scrollTop=${afterInert.scrollTop.toFixed(1)} rect=${JSON.stringify(afterInert.itemRect)} firstLine=${JSON.stringify(afterInert.firstLineRect)}`,
+      const inertRun = await withScrollerWriteCounter(page, () =>
+        withFirstLayoutTimer(page, { hold: false }, async () => {
+          await tapPoint(page, cdp, collapsePt.x, collapsePt.y)
+          await expect(page.locator(`#item-${replyId} .inert-block.closed`)).toBeVisible({ timeout: 5_000 })
+          await waitLayoutSettled(page, beforeInert.layouts + 1)
+          const settled = await readGeometry(page, replyId)
+          await finishScrollTraceAndAssertOnce(page, beforeInert.scrollTop, settled.scrollTop, `${mode} inert`)
+          return settled
+        }),
       )
+      const afterInert = inertRun.result.result
+      const inertTimer = inertRun.result.timer
+      console.info(
+        `[collapse_scroll ${browserName} ${mode} inert] delay=${inertTimer.delay} writes=${inertRun.report.calls.length} jumps=${inertRun.report.jumps} before scrollTop=${beforeInert.scrollTop.toFixed(1)} -> after scrollTop=${afterInert.scrollTop.toFixed(1)}`,
+      )
+      expect(inertTimer.captured, `${mode}: inert collapse captured layout timer`).toBe(true)
+      expect(inertTimer.delay, `${mode}: quiet inert collapse requests delay 0`).toBe(0)
+      expect(inertTimer.retries, `${mode}: quiet inert collapse needs no retry timer`).toEqual([])
+      assertCollapsedWrite(`${mode} inert`, targetMode, beforeInert, afterInert, inertRun.report)
       expect(afterInert.firstLineRect.height, `${mode}: inert item first line has positive height`).toBeGreaterThan(0)
       expect(afterInert.firstLineRect.width, `${mode}: inert item first line has positive width`).toBeGreaterThan(0)
       expect(afterInert.firstLineRect.top, `${mode}: inert item first line top inside viewport`).toBeGreaterThanOrEqual(
@@ -695,11 +897,6 @@ for (const targetMode of ['body', 'page'] as const) {
       expect(afterInert.scrollTop, `${mode}: inert collapse had room above pageTop`).toBeGreaterThan(
         afterInert.pageTop + 1,
       )
-      expect(
-        Math.abs(afterInert.cardRect.bottom - (afterInert.vpTop + afterInert.vh / 4)),
-        `${mode}: inert closed card bottom lands within 1 px of vpTop + vh/4`,
-      ).toBeLessThanOrEqual(1)
-      await finishScrollTraceAndAssertOnce(page, beforeInert.scrollTop, afterInert.scrollTop, `${mode} inert`)
 
       // 2) Item-code toggle (`resize('toggle')`): starts open, scroll deep inside, tap to collapse.
       const codeId = await itemIdByLabel(page, '#cs_code_toggle')
@@ -708,6 +905,8 @@ for (const targetMode of ['body', 'page'] as const) {
 
       await scrollAndWaitQuiet(page, codeOpen.itemOffsetTop + 1300)
       const beforeCode = await readGeometry(page, codeId)
+      expect(beforeCode.mode, `${mode}: expected layout mode`).toBe(targetMode)
+      expect(beforeCode.pending, `${mode}: premise — code-toggle fixture is settled`).toBe(false)
       expect(
         beforeCode.itemRect.top,
         `${mode}: premise — item-code toggle top is above viewport before collapse`,
@@ -715,14 +914,25 @@ for (const targetMode of ['body', 'page'] as const) {
 
       const codePt = await visiblePointIn(page, `#item-${codeId} .cs-code-open`)
       await startScrollTrace(page)
-      await tapPoint(page, cdp, codePt.x, codePt.y)
-      await expect(page.locator(`#item-${codeId} .cs-code-open`)).toBeHidden({ timeout: 5_000 })
-      await waitLayoutSettled(page, beforeCode.layouts + 1)
-
-      const afterCode = await readGeometry(page, codeId)
-      console.info(
-        `[collapse_scroll ${browserName} ${mode} code-toggle] before scrollTop=${beforeCode.scrollTop.toFixed(1)} rect=${JSON.stringify(beforeCode.itemRect)} -> after scrollTop=${afterCode.scrollTop.toFixed(1)} rect=${JSON.stringify(afterCode.itemRect)} firstLine=${JSON.stringify(afterCode.firstLineRect)}`,
+      const codeRun = await withScrollerWriteCounter(page, () =>
+        withFirstLayoutTimer(page, { hold: false }, async () => {
+          await tapPoint(page, cdp, codePt.x, codePt.y)
+          await expect(page.locator(`#item-${codeId} .cs-code-open`)).toBeHidden({ timeout: 5_000 })
+          await waitLayoutSettled(page, beforeCode.layouts + 1)
+          const settled = await readGeometry(page, codeId)
+          await finishScrollTraceAndAssertOnce(page, beforeCode.scrollTop, settled.scrollTop, `${mode} code-toggle`)
+          return settled
+        }),
       )
+      const afterCode = codeRun.result.result
+      const codeTimer = codeRun.result.timer
+      console.info(
+        `[collapse_scroll ${browserName} ${mode} code-toggle] delay=${codeTimer.delay} writes=${codeRun.report.calls.length} jumps=${codeRun.report.jumps} before scrollTop=${beforeCode.scrollTop.toFixed(1)} -> after scrollTop=${afterCode.scrollTop.toFixed(1)}`,
+      )
+      expect(codeTimer.captured, `${mode}: code-toggle collapse captured layout timer`).toBe(true)
+      expect(codeTimer.delay, `${mode}: quiet code-toggle collapse requests delay 0`).toBe(0)
+      expect(codeTimer.retries, `${mode}: quiet code-toggle collapse needs no retry timer`).toEqual([])
+      assertCollapsedWrite(`${mode} code-toggle`, targetMode, beforeCode, afterCode, codeRun.report)
       expect(afterCode.firstLineRect.height, `${mode}: code-toggle first line has positive height`).toBeGreaterThan(0)
       expect(afterCode.firstLineRect.width, `${mode}: code-toggle first line has positive width`).toBeGreaterThan(0)
       expect(afterCode.firstLineRect.top, `${mode}: code-toggle first line top inside viewport`).toBeGreaterThanOrEqual(
@@ -735,11 +945,6 @@ for (const targetMode of ['body', 'page'] as const) {
       expect(afterCode.scrollTop, `${mode}: code-toggle collapse had room above pageTop`).toBeGreaterThan(
         afterCode.pageTop + 1,
       )
-      expect(
-        Math.abs(afterCode.cardRect.bottom - (afterCode.vpTop + afterCode.vh / 4)),
-        `${mode}: code-toggle closed card bottom lands within 1 px of vpTop + vh/4`,
-      ).toBeLessThanOrEqual(1)
-      await finishScrollTraceAndAssertOnce(page, beforeCode.scrollTop, afterCode.scrollTop, `${mode} code-toggle`)
     })
   })
 }
@@ -806,11 +1011,16 @@ test('control: expand keeps scroll unchanged in Body and Page layouts even when 
     const before = await readGeometry(page, id)
     expect(before.itemRect.top, `${mode}: premise — item top is above viewport before expand`).toBeLessThan(-700)
 
+    expect(before.mode, `${mode}: expected layout mode`).toBe(mode)
+    expect(before.pending, `${mode}: premise — expand fixture is settled`).toBe(false)
     const headPt = await visiblePointIn(page, `#item-${id} .inert-block .inert-line`)
-    await tapPoint(page, cdp, headPt.x, headPt.y)
-    await expect(page.locator(`#item-${id} .inert-block.opened`)).toBeVisible({ timeout: 5_000 })
-    await waitLayoutSettled(page, before.layouts + 1)
-    await page.waitForTimeout(400)
+    const { timer: expandTimer } = await withFirstLayoutTimer(page, { hold: false }, async () => {
+      await tapPoint(page, cdp, headPt.x, headPt.y)
+      await expect(page.locator(`#item-${id} .inert-block.opened`)).toBeVisible({ timeout: 5_000 })
+      await waitLayoutSettled(page, before.layouts + 1)
+    })
+    expect(expandTimer.captured, `${mode}: expand captured layout timer`).toBe(true)
+    expect(expandTimer.delay, `${mode}: expand stays on ordinary 250 ms timer`).toBe(250)
 
     const after = await readGeometry(page, id)
     expect(after.itemRect.height, `${mode}: item grew on expand`).toBeGreaterThan(before.itemRect.height + 1000)
@@ -1016,56 +1226,59 @@ test('control: reader scroll before layout pass runs wins over collapse in Body 
     const opened = await readGeometry(page, id)
     await scrollAndWaitQuiet(page, opened.itemOffsetTop + 1300)
     const before = await readGeometry(page, id)
+    expect(before.mode, `${mode}: expected layout mode`).toBe(mode)
+    expect(before.pending, `${mode}: premise — wheel control starts settled`).toBe(false)
     expect(before.itemRect.top, `${mode}: premise — item top far above viewport`).toBeLessThan(-1000)
 
     const collapsePt = await visiblePointIn(page, `#item-${id} .inert-block`)
-    await tapPoint(page, cdp, collapsePt.x, collapsePt.y)
-    await expect(page.locator(`#item-${id} .inert-block.closed`)).toBeVisible({ timeout: 5_000 })
+    let readerPos: ItemGeom | null = null
+    const wheelRun = await withScrollerWriteCounter(page, async () => {
+      await withFirstLayoutTimer(page, { hold: true }, async timer => {
+        await tapPoint(page, cdp, collapsePt.x, collapsePt.y)
+        await expect(page.locator(`#item-${id} .inert-block.closed`)).toBeVisible({ timeout: 5_000 })
 
-    // Verify layout is still pending (has not run yet) when the reader's own wheel scroll arrives.
-    const mid = await readGeometry(page, id)
-    expect(mid.pending, `${mode}: premise — layout pass is pending when reader scrolls`).toBe(true)
-    expect(mid.layouts, `${mode}: premise — layout pass has not yet run`).toBe(before.layouts)
+        const held = await timer.read()
+        expect(held.captured, `${mode} wheel: captured first layout timer`).toBe(true)
+        expect(held.delay, `${mode} wheel: quiet tap requested delay 0`).toBe(0)
+        const mid = await readGeometry(page, id)
+        expect(mid.pending, `${mode}: premise — layout pass held pending when reader scrolls`).toBe(true)
+        expect(mid.layouts, `${mode}: premise — layout pass has not yet run`).toBe(before.layouts)
 
-    await page.mouse.move(215, 420)
-    await page.mouse.wheel(0, 180)
-    await expect
-      .poll(
-        () =>
-          page.evaluate(() => ({
-            seq: (window as unknown as { _reader_scroll_seq?: number })._reader_scroll_seq ?? 0,
-            top: (window._scroller?.() ?? document.body).scrollTop,
-          })),
-        { timeout: 5_000, message: `${mode}: reader wheel scrolled page` },
-      )
-      .toEqual({
-        seq: expect.any(Number),
-        top: expect.any(Number),
+        await page.mouse.move(215, 420)
+        await page.mouse.wheel(0, 180)
+        await expect
+          .poll(
+            () => page.evaluate(() => (window as unknown as { _reader_scroll_seq?: number })._reader_scroll_seq ?? 0),
+            { timeout: 5_000 },
+          )
+          .toBeGreaterThan(before.readerSeq)
+        await expect
+          .poll(() => page.evaluate(() => (window._scroller?.() ?? document.body).scrollTop), { timeout: 5_000 })
+          .toBeGreaterThan(before.scrollTop + 40)
+        await waitScrollStable(page)
+
+        readerPos = await readGeometry(page, id)
+        expect(readerPos.layouts, `${mode}: premise — layout still held while reader scrolled`).toBe(before.layouts)
+
+        const released = await timer.release()
+        expect(released.layouts, `${mode} wheel: task recheck deferred layout after wheel`).toBe(before.layouts)
+        expect(released.pending, `${mode} wheel: layout stays pending on ordinary timing`).toBe(true)
+        expect(released.retries[0], `${mode} wheel: recheck handed off to 250 ms timer`).toBe(250)
       })
-    await expect
-      .poll(() => page.evaluate(() => (window as unknown as { _reader_scroll_seq?: number })._reader_scroll_seq ?? 0), {
-        timeout: 5_000,
-      })
-      .toBeGreaterThan(before.readerSeq)
-    await expect
-      .poll(() => page.evaluate(() => (window._scroller?.() ?? document.body).scrollTop), { timeout: 5_000 })
-      .toBeGreaterThan(before.scrollTop + 40)
-
-    // Let wheel finish before tryLayout's 500 ms post-scroll deferral expires, then snapshot the reader's position.
-    await page.waitForTimeout(150)
-    const readerPos = await readGeometry(page, id)
-    expect(readerPos.layouts, `${mode}: premise — layout still deferred while reader settled`).toBe(before.layouts)
-
-    await waitLayoutSettled(page, before.layouts + 1)
-    await page.waitForTimeout(400)
-
-    const after = await readGeometry(page, id)
+      await waitLayoutSettled(page, before.layouts + 1)
+      return readGeometry(page, id)
+    })
+    const after = wheelRun.result
+    expect(after.mode, `${mode}: wheel layout mode unchanged`).toBe(mode)
+    expect(after.layouts, `${mode} wheel: single ordinary layout pass completed`).toBe(before.layouts + 1)
+    expect(wheelRun.report.calls, `${mode}: reader wheel cancelled collapse scroll (zero writes)`).toEqual([])
+    expect(wheelRun.report.jumps, `${mode}: reader wheel cancelled Page jump`).toBe(0)
     expect(
-      Math.abs(after.scrollTop - readerPos.scrollTop),
+      Math.abs(after.scrollTop - readerPos!.scrollTop),
       `${mode}: reader scroll wins — scroll stays within 1 px of where reader scrolled`,
     ).toBeLessThanOrEqual(1)
 
-    // Also verify typing after a collapse tap before the layout pass runs cancels the collapse scroll.
+    // Also verify a keypress before the delay-0 task runs fails the task recheck (hands off to 250 ms) and cancels.
     const headAgain = await readGeometry(page, id)
     await scrollAndWaitQuiet(page, headAgain.itemOffsetTop - 120)
     const reopenPt = await visiblePointIn(page, `#item-${id} .inert-block .inert-line`)
@@ -1076,26 +1289,334 @@ test('control: reader scroll before layout pass runs wins over collapse in Body 
     const reopened = await readGeometry(page, id)
     await scrollAndWaitQuiet(page, reopened.itemOffsetTop + 1300)
     const beforeKey = await readGeometry(page, id)
+    expect(beforeKey.mode, `${mode}: expected layout mode`).toBe(mode)
+    expect(beforeKey.pending, `${mode}: premise — key control starts settled`).toBe(false)
     expect(beforeKey.itemRect.top, `${mode}: premise — item top far above viewport before typed control`).toBeLessThan(
       -1000,
     )
 
     const collapsePt2 = await visiblePointIn(page, `#item-${id} .inert-block`)
-    await tapPoint(page, cdp, collapsePt2.x, collapsePt2.y)
-    await expect(page.locator(`#item-${id} .inert-block.closed`)).toBeVisible({ timeout: 5_000 })
-    const midKey = await readGeometry(page, id)
-    expect(midKey.pending, `${mode}: premise — layout pending when reader types`).toBe(true)
-    expect(midKey.layouts, `${mode}: premise — layout not yet run before keypress`).toBe(beforeKey.layouts)
+    const keyRun = await withScrollerWriteCounter(page, async () => {
+      await withFirstLayoutTimer(page, { hold: true }, async timer => {
+        await tapPoint(page, cdp, collapsePt2.x, collapsePt2.y)
+        await expect(page.locator(`#item-${id} .inert-block.closed`)).toBeVisible({ timeout: 5_000 })
 
-    await page.keyboard.press('Shift')
-    await waitLayoutSettled(page, beforeKey.layouts + 1)
-    await page.waitForTimeout(400)
+        const held = await timer.read()
+        expect(held.captured, `${mode} key: captured first layout timer`).toBe(true)
+        expect(held.delay, `${mode} key: quiet tap requested delay 0`).toBe(0)
+        const midKey = await readGeometry(page, id)
+        expect(midKey.pending, `${mode}: premise — layout held pending when reader types`).toBe(true)
+        expect(midKey.layouts, `${mode}: premise — layout not yet run before keypress`).toBe(beforeKey.layouts)
 
-    const afterKey = await readGeometry(page, id)
+        await page.keyboard.press('Shift')
+        const released = await timer.release()
+        expect(released.layouts, `${mode} key: task recheck deferred layout after keypress`).toBe(beforeKey.layouts)
+        expect(released.pending, `${mode} key: layout stays pending on ordinary timing`).toBe(true)
+        expect(released.retries, `${mode} key: recheck handed off to ordinary 250 ms timer`).toEqual([250])
+      })
+      await waitLayoutSettled(page, beforeKey.layouts + 1)
+      return readGeometry(page, id)
+    })
+    const afterKey = keyRun.result
+    expect(afterKey.mode, `${mode}: key layout mode unchanged`).toBe(mode)
+    expect(afterKey.layouts, `${mode} key: single ordinary layout pass completed`).toBe(beforeKey.layouts + 1)
+    expect(keyRun.report.calls, `${mode}: keypress cancelled collapse scroll (zero writes)`).toEqual([])
+    expect(keyRun.report.jumps, `${mode}: keypress cancelled Page jump`).toBe(0)
     expect(
       Math.abs(afterKey.scrollTop - beforeKey.scrollTop),
       `${mode}: reader keypress before layout cancels collapse scroll within 1 px`,
     ).toBeLessThanOrEqual(1)
+  })
+})
+
+test('ordinary 250 ms path: recent scroll/wheel event controls, non-toggle resize, scripted toggle, already-pending pass, and editor-focused collapse in Body and Page layouts', async ({
+  browser,
+  browserName,
+}) => {
+  const notes = [
+    ...FILLER_TOP,
+    ...FILLER_BOTTOM,
+    makeCodeToggleNote('#cs_ord_nontoggle', 2200, 'content'),
+    '#cs_ord_editor editable note with enough text for a caret\n\nsecond line of editable note',
+    makeCodeToggleNote('#cs_ord_code'),
+    makeInertNote('#cs_ord_reply', makeTallInertBody(90)),
+  ]
+  await runInBothLayouts(browser, browserName, notes, async ({ page, cdp, mode }) => {
+    const replyId = await itemIdByLabel(page, '#cs_ord_reply')
+    const codeId = await itemIdByLabel(page, '#cs_ord_code')
+    const nonToggleId = await itemIdByLabel(page, '#cs_ord_nontoggle')
+    const editorId = await itemIdByLabel(page, '#cs_ord_editor')
+
+    const openReplyAndScrollDeep = async () => {
+      const h = await readGeometry(page, replyId)
+      await scrollAndWaitQuiet(page, h.itemOffsetTop - 120)
+      const openPt = await visiblePointIn(page, `#item-${replyId} .inert-block .inert-line`)
+      await tapPoint(page, cdp, openPt.x, openPt.y)
+      await expect(page.locator(`#item-${replyId} .inert-block.opened`)).toBeVisible({ timeout: 5_000 })
+      await waitLayoutSettled(page)
+      const opened = await readGeometry(page, replyId)
+      expect(opened.itemRect.height, `${mode}: opened reply is tall`).toBeGreaterThan(1800)
+      await scrollAndWaitQuiet(page, opened.itemOffsetTop + 1300)
+      return readGeometry(page, replyId)
+    }
+
+    const withTrustedClickEvent = async <T>(
+      kind: 'scroll' | 'wheel',
+      fn: () => Promise<T>,
+    ): Promise<{ value: T; fired: boolean }> => {
+      await page.evaluate(
+        ([k, m]) => {
+          const w = window as unknown as {
+            _scroller?: () => HTMLElement
+            __csClickEvent?: { fired: boolean; cleanup: () => void }
+          }
+          w.__csClickEvent?.cleanup()
+          const state = {
+            fired: false,
+            cleanup: () => {
+              window.removeEventListener('click', onClick, { capture: true })
+            },
+          }
+          const onClick = (e: MouseEvent) => {
+            if (!e.isTrusted) return
+            state.fired = true
+            state.cleanup()
+            if (k === 'scroll') {
+              const target: EventTarget = m === 'page' ? window : (w._scroller?.() ?? document.body)
+              target.dispatchEvent(new Event('scroll'))
+            } else {
+              window.dispatchEvent(new WheelEvent('wheel', { deltaY: 0 }))
+            }
+          }
+          w.__csClickEvent = state
+          window.addEventListener('click', onClick, { capture: true })
+        },
+        [kind, mode] as const,
+      )
+      try {
+        const value = await fn()
+        const fired = await page.evaluate(() => {
+          const w = window as unknown as { __csClickEvent?: { fired: boolean; cleanup: () => void } }
+          const out = !!w.__csClickEvent?.fired
+          w.__csClickEvent?.cleanup()
+          delete w.__csClickEvent
+          return out
+        })
+        return { value, fired }
+      } finally {
+        if (!page.isClosed()) {
+          await page.evaluate(() => {
+            const w = window as unknown as { __csClickEvent?: { cleanup: () => void } }
+            w.__csClickEvent?.cleanup()
+            delete w.__csClickEvent
+          })
+        }
+      }
+    }
+
+    // 1a) Event control: synchronous scroll event on mode's scroll target just before toggle resize
+    // (`lastScrollTime < 500`, `lastReaderScrollTime >= 500`).
+    const beforeScroll = await openReplyAndScrollDeep()
+    expect(beforeScroll.mode, `${mode}: expected layout mode`).toBe(mode)
+    const readerTimeBeforeScroll = await page.evaluate(
+      () => (window as unknown as { _last_reader_scroll_time?: number })._last_reader_scroll_time ?? 0,
+    )
+    const ptScroll = await visiblePointIn(page, `#item-${replyId} .inert-block`)
+    const scrollCtrl = await withTrustedClickEvent('scroll', () =>
+      withScrollerWriteCounter(page, () =>
+        withFirstLayoutTimer(page, { hold: false }, async () => {
+          await tapPoint(page, cdp, ptScroll.x, ptScroll.y)
+          await expect(page.locator(`#item-${replyId} .inert-block.closed`)).toBeVisible({ timeout: 5_000 })
+          await waitLayoutSettled(page, beforeScroll.layouts + 1)
+          return readGeometry(page, replyId)
+        }),
+      ),
+    )
+    const readerTimeAfterScroll = await page.evaluate(
+      () => (window as unknown as { _last_reader_scroll_time?: number })._last_reader_scroll_time ?? 0,
+    )
+    expect(scrollCtrl.fired, `${mode} recent-scroll event control: capture listener fired on trusted click`).toBe(true)
+    expect(scrollCtrl.value.result.result.readerSeq, `${mode} recent-scroll event control: readerSeq unchanged`).toBe(
+      beforeScroll.readerSeq,
+    )
+    expect(readerTimeAfterScroll, `${mode} recent-scroll event control: reader clock unchanged`).toBe(
+      readerTimeBeforeScroll,
+    )
+    expect(scrollCtrl.value.result.timer.captured, `${mode} recent-scroll event control: captured timer`).toBe(true)
+    expect(
+      scrollCtrl.value.result.timer.delay,
+      `${mode} recent-scroll event control: stays on ordinary 250 ms timer`,
+    ).toBe(250)
+    assertCollapsedWrite(
+      `${mode} recent-scroll event control`,
+      mode,
+      beforeScroll,
+      scrollCtrl.value.result.result,
+      scrollCtrl.value.report,
+    )
+
+    // 1b) Event control: synchronous zero-movement wheel event on window just before toggle resize
+    // (`lastReaderScrollTime < 500`, `lastScrollTime >= 500`).
+    const beforeWheel = await openReplyAndScrollDeep()
+    const readerTimeBeforeWheel = await page.evaluate(
+      () => (window as unknown as { _last_reader_scroll_time?: number })._last_reader_scroll_time ?? 0,
+    )
+    const ptWheel = await visiblePointIn(page, `#item-${replyId} .inert-block`)
+    const wheelCtrl = await withTrustedClickEvent('wheel', () =>
+      withScrollerWriteCounter(page, () =>
+        withFirstLayoutTimer(page, { hold: false }, async () => {
+          await tapPoint(page, cdp, ptWheel.x, ptWheel.y)
+          await expect(page.locator(`#item-${replyId} .inert-block.closed`)).toBeVisible({ timeout: 5_000 })
+          await waitLayoutSettled(page, beforeWheel.layouts + 1)
+          return readGeometry(page, replyId)
+        }),
+      ),
+    )
+    const readerTimeAfterWheel = await page.evaluate(
+      () => (window as unknown as { _last_reader_scroll_time?: number })._last_reader_scroll_time ?? 0,
+    )
+    expect(wheelCtrl.fired, `${mode} recent-wheel event control: capture listener fired on trusted click`).toBe(true)
+    expect(wheelCtrl.value.result.result.readerSeq, `${mode} recent-wheel event control: readerSeq incremented`).toBe(
+      beforeWheel.readerSeq + 1,
+    )
+    expect(readerTimeAfterWheel, `${mode} recent-wheel event control: reader clock advanced`).toBeGreaterThan(
+      readerTimeBeforeWheel,
+    )
+    expect(wheelCtrl.value.result.timer.captured, `${mode} recent-wheel event control: captured timer`).toBe(true)
+    expect(
+      wheelCtrl.value.result.timer.delay,
+      `${mode} recent-wheel event control: stays on ordinary 250 ms timer`,
+    ).toBe(250)
+    assertCollapsedWrite(
+      `${mode} recent-wheel event control`,
+      mode,
+      beforeWheel,
+      wheelCtrl.value.result.result,
+      wheelCtrl.value.report,
+    )
+
+    // 2a) Non-toggle shrink from trusted user tap stays on ordinary 250 ms path with zero scroller writes.
+    const ntOpen = await readGeometry(page, nonToggleId)
+    await scrollAndWaitQuiet(page, ntOpen.itemOffsetTop + 1300)
+    const beforeNT = await readGeometry(page, nonToggleId)
+    expect(beforeNT.pending, `${mode} non-toggle: settled before tap`).toBe(false)
+    const ntPt = await visiblePointIn(page, `#item-${nonToggleId} .cs-code-open`)
+    const ntRun = await withScrollerWriteCounter(page, () =>
+      withFirstLayoutTimer(page, { hold: false }, async () => {
+        await tapPoint(page, cdp, ntPt.x, ntPt.y)
+        await expect(page.locator(`#item-${nonToggleId} .cs-code-open`)).toBeHidden({ timeout: 5_000 })
+        await waitLayoutSettled(page, beforeNT.layouts + 1)
+        return readGeometry(page, nonToggleId)
+      }),
+    )
+    expect(ntRun.result.timer.captured, `${mode} non-toggle: captured timer`).toBe(true)
+    expect(ntRun.result.timer.delay, `${mode} non-toggle: stays on ordinary 250 ms timer`).toBe(250)
+    expect(ntRun.result.result.layouts, `${mode} non-toggle: one layout pass`).toBe(beforeNT.layouts + 1)
+    expect(ntRun.report.calls, `${mode} non-toggle: zero scroller writes`).toEqual([])
+    expect(ntRun.report.jumps, `${mode} non-toggle: zero Page jumps`).toBe(0)
+
+    // 2b) Scripted (non-user) toggle shrink stays on ordinary 250 ms path (`userInput() === false`).
+    const codeOpen = await readGeometry(page, codeId)
+    await scrollAndWaitQuiet(page, codeOpen.itemOffsetTop + 1300)
+    const beforeScripted = await readGeometry(page, codeId)
+    expect(beforeScripted.pending, `${mode} scripted-toggle: settled before click`).toBe(false)
+    const scriptedRun = await withFirstLayoutTimer(page, { hold: false }, async () => {
+      await page.evaluate(itemId => {
+        const el = document.querySelector<HTMLElement>(`#item-${itemId} .cs-code-open`)
+        el?.click()
+      }, codeId)
+      await expect(page.locator(`#item-${codeId} .cs-code-open`)).toBeHidden({ timeout: 5_000 })
+      await waitLayoutSettled(page, beforeScripted.layouts + 1)
+      return readGeometry(page, codeId)
+    })
+    expect(scriptedRun.timer.captured, `${mode} scripted-toggle: captured timer`).toBe(true)
+    expect(scriptedRun.timer.delay, `${mode} scripted-toggle: stays on ordinary 250 ms timer`).toBe(250)
+    expect(scriptedRun.result.layouts, `${mode} scripted-toggle: one layout pass`).toBe(beforeScripted.layouts + 1)
+
+    // 3) Collapse while a layout pass is already pending leaves that existing pass alone (no delay-0 takeover).
+    const beforePend = await openReplyAndScrollDeep()
+    expect(beforePend.pending, `${mode} pending-pass: settled before triggering pending layout`).toBe(false)
+    const pendPt = await visiblePointIn(page, `#item-${replyId} .inert-block`)
+    const pendRun = await withScrollerWriteCounter(page, () =>
+      withFirstLayoutTimer(page, { hold: true }, async timer => {
+        await page.evaluate(itemId => {
+          const c = document.querySelector<HTMLElement>(`#super-container-${itemId} > .container`)
+          const openEl = c?.querySelector<HTMLElement>('.cs-code-open')
+          const closedEl = c?.querySelector<HTMLElement>('.cs-code-closed')
+          if (!c || !openEl || !closedEl) throw new Error('missing non-toggle elements')
+          openEl.style.display = 'block'
+          closedEl.style.display = 'none'
+          ;(window as unknown as { _item_hooks?: Record<string, { resize: (t: string) => void }> })._item_hooks?.[
+            itemId
+          ]?.resize('content')
+        }, nonToggleId)
+        const held = await timer.read()
+        expect(held.captured, `${mode} pending-pass: captured existing non-toggle timer`).toBe(true)
+        expect(held.delay, `${mode} pending-pass: existing non-toggle timer is 250 ms`).toBe(250)
+        const midPend = await readGeometry(page, replyId)
+        expect(midPend.pending, `${mode} pending-pass: layoutPending is true before collapse tap`).toBe(true)
+        expect(midPend.layouts, `${mode} pending-pass: no layout ran yet`).toBe(beforePend.layouts)
+
+        await tapPoint(page, cdp, pendPt.x, pendPt.y)
+        await expect(page.locator(`#item-${replyId} .inert-block.closed`)).toBeVisible({ timeout: 5_000 })
+        await waitFrames(page, 2)
+
+        const whileHeld = await readGeometry(page, replyId)
+        const stateWhileHeld = await timer.read()
+        expect(stateWhileHeld.cleared, `${mode} pending-pass: existing layout timer was not cleared`).toBe(false)
+        expect(whileHeld.pending, `${mode} pending-pass: existing pass remains pending until released`).toBe(true)
+        expect(whileHeld.layouts, `${mode} pending-pass: collapse did not run ahead of pending pass`).toBe(
+          beforePend.layouts,
+        )
+        expect(Math.abs(whileHeld.scrollTop - beforePend.scrollTop), `${mode} pending-pass: no premature scroll`)
+          .toBeLessThanOrEqual(1)
+
+        await timer.release()
+        await waitLayoutSettled(page, beforePend.layouts + 1)
+        return readGeometry(page, replyId)
+      }),
+    )
+    assertCollapsedWrite(`${mode} pending-pass`, mode, beforePend, pendRun.result.result, pendRun.report)
+
+    // 4) Editor-focused collapse stays on the ordinary 250 ms path, keeps editor focus, and scrolls up once.
+    const edGeom = await readGeometry(page, editorId)
+    await scrollAndWaitQuiet(page, edGeom.itemOffsetTop - 120)
+    await page.locator(`#item-${editorId} p`).first().click()
+    await expect(page.locator(`#textarea-${editorId}`)).toBeFocused({ timeout: 5_000 })
+    await waitLayoutSettled(page)
+
+    const beforeEd = await openReplyAndScrollDeep()
+    await page.evaluate(id => {
+      const ta = document.getElementById(`textarea-${id}`) as HTMLTextAreaElement
+      ta.focus({ preventScroll: true })
+      ta.setSelectionRange(4, 4)
+    }, editorId)
+    await waitFrames(page, 2)
+    expect(beforeEd.pending, `${mode} editor-collapse: settled before collapse`).toBe(false)
+    expect(
+      await page.evaluate(() => document.activeElement?.id ?? null),
+      `${mode} editor-collapse: premise — editor focused before collapse tap`,
+    ).toBe(`textarea-${editorId}`)
+
+    const edPt = await visiblePointIn(page, `#item-${replyId} .inert-block`)
+    const edRun = await withScrollerWriteCounter(page, () =>
+      withFirstLayoutTimer(page, { hold: false }, async () => {
+        await tapPoint(page, cdp, edPt.x, edPt.y)
+        await expect(page.locator(`#item-${replyId} .inert-block.closed`)).toBeVisible({ timeout: 5_000 })
+        await waitLayoutSettled(page, beforeEd.layouts + 1)
+        return readGeometry(page, replyId)
+      }),
+    )
+    expect(edRun.result.timer.captured, `${mode} editor-collapse: captured layout timer`).toBe(true)
+    expect(edRun.result.timer.delay, `${mode} editor-collapse: stays on ordinary 250 ms timer`).toBe(250)
+    assertCollapsedWrite(`${mode} editor-collapse`, mode, beforeEd, edRun.result.result, edRun.report)
+    expect(
+      await page.evaluate(() => document.activeElement?.id ?? null),
+      `${mode} editor-collapse: editor kept keyboard focus after collapse`,
+    ).toBe(`textarea-${editorId}`)
+    await page.keyboard.press('Escape')
+    await expect(page.locator(`#textarea-${editorId}`)).toBeHidden({ timeout: 5_000 })
+    await waitLayoutSettled(page)
   })
 })
 
