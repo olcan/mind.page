@@ -9,6 +9,7 @@ import { savedId } from './editor_helpers.js'
 import { isEmulatorChannel400, timeoutWithWait } from './lifecycle_helpers.js'
 import { sanitizeText } from '../../src/console_record.js'
 import { WAKE_TRACE_END_MS } from '../../src/wake_trace.js'
+import { SYNC_GREEN_DIAG, SYNC_GREEN_DIAG_RE } from '../../src/sync_green_diag.js'
 
 // the PAGE-CACHE RESTORE (see src/page_lifecycle.ts and onPageShow in index.svelte): the browser
 // fires pagehide when it parks a page in its back/forward cache (a back navigation; on iOS every
@@ -7070,14 +7071,20 @@ test('sync sign: passive look, fixed placement, top-bar blocking, focus/typing/s
 
 test('sync sign: held write acknowledgement vetoes green during a succeeding wake and stays silent on ordinary settlement', async ({
   page,
+  browser,
+  browserName,
 }) => {
   const itemId = `e2e_sync_veto_${Date.now()}`
   const LABEL = `#${itemId}`
   const INITIAL = `${LABEL}\ninitial`
   const EDITED = `${LABEL}\nedited while ack held`
+  const aliceWarns: string[] = []
+  page.on('console', msg => {
+    if (msg.type() === 'warning') aliceWarns.push(msg.text())
+  })
   await writeAliceItem(itemId, INITIAL)
   const writeAck = await installWriteAckHold(page, itemId)
-  const { decryptWithSecret } = await import('../../src/crypto.js')
+  const { decryptWithSecret, encryptWithSecret } = await import('../../src/crypto.js')
   const serverText = async () => {
     const snap = await firestore().doc(`items/${itemId}`).get()
     expect(snap.exists, 'item exists on server').toBe(true)
@@ -7143,6 +7150,148 @@ test('sync sign: held write acknowledgement vetoes green during a succeeding wak
       .toBe('ok')
     await expect(page.locator('.sync-sign.checked'), 'clean wake after settlement confirms green').toBeVisible({ timeout: 5_000 })
     await expect(page.locator('.sync-sign'), 'green expires cleanly').toHaveCount(0, { timeout: 5_000 })
+    expect(aliceWarns.filter(l => l.startsWith('green1 ')), 'non-owner emits zero green1 lines').toEqual([])
+
+    // Temporary owner green1 check in the default old (Body) layout: runs only while well before expiry
+    if (Date.now() + test.info().timeout < SYNC_GREEN_DIAG.endMs) {
+      const ownerItemId = `e2e_sync_green_owner_${Date.now()}`
+      let ownerContext: Awaited<ReturnType<typeof browser.newContext>> | null = null
+      let ownerWriteAck: Awaited<ReturnType<typeof installWriteAckHold>> | null = null
+      let ownerItemCreated = false
+      try {
+        ownerContext = await browser.newContext()
+        const ownerPage = await ownerContext.newPage()
+        const ownerSecret = secretFor(ADMIN, 'sync-sign-look-secret')
+        const OWNER_LABEL = `#${ownerItemId}`
+        const OWNER_INITIAL = `${OWNER_LABEL}\nowner initial`
+        const OWNER_EDITED = `${OWNER_LABEL}\nowner edited while ack held`
+        const ownerCipher = await encryptWithSecret(JSON.stringify({ time: Date.now(), attr: null, text: OWNER_INITIAL }), ownerSecret)
+        await firestore().collection('items').doc(ownerItemId).set({ user: ADMIN.uid, time: Date.now(), text: null, attr: null, cipher: ownerCipher })
+        ownerItemCreated = true
+        const ownerServerText = async () => {
+          const snap = await firestore().doc(`items/${ownerItemId}`).get()
+          expect(snap.exists, 'owner item exists on server').toBe(true)
+          return JSON.parse(await decryptWithSecret(snap.data()!.cipher, ownerSecret)).text as string
+        }
+        const ownerWarns: string[] = []
+        const ownerPageErrors: string[] = []
+        let ownerSettling = true
+        ownerPage.on('dialog', d => void (d.type() === 'beforeunload' ? d.accept() : d.dismiss()))
+        ownerPage.on('pageerror', e => void (!isWebKitReloadAbort(browserName, () => ownerSettling, e) && ownerPageErrors.push(e.message)))
+        ownerPage.on('console', msg => {
+          if (msg.type() === 'warning') ownerWarns.push(msg.text())
+        })
+        const ownerGreen1 = () => ownerWarns.filter(l => l.startsWith('green1 '))
+        ownerWriteAck = await installWriteAckHold(ownerPage, ownerItemId)
+        await ownerPage.addInitScript(
+          ([sec, prefKey]) => {
+            localStorage.setItem('mindpage_secret', sec)
+            localStorage.setItem('mindpage_kdf', 'off')
+            localStorage.removeItem(prefKey)
+          },
+          [ownerSecret, SCROLLER_PREF_KEY] as const,
+        )
+        await loadUser(ownerPage, ADMIN)
+        await waitForApp(ownerPage)
+        ownerSettling = false
+        const ownerInstanceId = await instanceRecorded(ownerPage)
+        await expect.poll(() => ownerPage.evaluate(l => window._item(l, true)?.text ?? '', OWNER_LABEL), { timeout: 15_000 }).toBe(OWNER_INITIAL)
+        await expect.poll(() => ownerPage.evaluate(() => window._server_confirmed && window._server_current), { timeout: 15_000 }).toBe(true)
+        expect(
+          await ownerPage.evaluate(() => [window._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
+          'owner green1 check runs in old (Body) layout',
+        ).toEqual(['body', null])
+
+        const runOwnerWake = async () => {
+          const prev = await ownerPage.evaluate(() => window._wake_nudge?.time ?? 0)
+          await setVisibility(ownerPage, 'hidden')
+          await setVisibility(ownerPage, 'visible', 180_000)
+          await expect
+            .poll(() => ownerPage.evaluate(p => (window._wake_nudge && window._wake_nudge.time !== p ? window._wake_nudge.outcome : null), prev), {
+              timeout: 8_000,
+            })
+            .toBe('ok')
+        }
+
+        // 1. Held write ack -> receipt-blocked, consumed once on settlement
+        ownerWriteAck.hold()
+        await ownerPage.evaluate(([l, text]) => void window._item(l, true)!.write(text, ''), [OWNER_LABEL, OWNER_EDITED] as const)
+        await expect.poll(ownerServerText, { timeout: 10_000 }).toBe(OWNER_EDITED)
+        expect(await saveState(ownerPage, OWNER_LABEL), 'owner write awaiting ack').toEqual({ saving: true, savedText: OWNER_INITIAL })
+        await runOwnerWake()
+        await expect.poll(() => ownerGreen1().length, { timeout: 5_000 }).toBe(1)
+        expect(ownerGreen1()[0], 'held-write line matches full grammar').toMatch(SYNC_GREEN_DIAG_RE)
+        expect(ownerGreen1()[0], 'held-write line reports receipt-blocked').toContain(' r=receipt-blocked w=-')
+        await expect(ownerPage.locator('.sync-sign.checked'), 'owner no green during held write').toHaveCount(0)
+
+        ownerWriteAck.release()
+        await expect.poll(() => saveState(ownerPage, OWNER_LABEL), { timeout: 10_000 }).toEqual({ saving: false, savedText: OWNER_EDITED })
+        await expect.poll(() => ownerPage.evaluate(() => window._server_current), { timeout: 10_000 }).toBe(true)
+        expect(ownerGreen1().length, 'no second green1 line on ordinary settlement').toBe(1)
+
+        // 2. Reload hold -> work-blocked w=other (without touching items or extra ops)
+        await ownerPage.evaluate(() => {
+          ;(window as any).__e2e_green_release = (window as any)._hold_reload('e2e-green-diag', 'hold')
+        })
+        await runOwnerWake()
+        await expect.poll(() => ownerGreen1().length, { timeout: 5_000 }).toBe(2)
+        expect(ownerGreen1()[1], 'work-blocked line matches full grammar').toMatch(SYNC_GREEN_DIAG_RE)
+        expect(ownerGreen1()[1], 'work-blocked line reports work-blocked w=other').toContain(' r=work-blocked w=other')
+        await expect(ownerPage.locator('.sync-sign.checked'), 'owner no green under reload hold').toHaveCount(0)
+        await ownerPage.evaluate(() => {
+          ;(window as any).__e2e_green_release?.()
+          delete (window as any).__e2e_green_release
+        })
+
+        // 3. Clean wake -> green shown + green1 r=shown w=-
+        await runOwnerWake()
+        await expect(ownerPage.locator('.sync-sign.checked'), 'owner clean wake shows green').toBeVisible({ timeout: 5_000 })
+        await expect(ownerPage.locator('.sync-sign'), 'owner green expires cleanly').toHaveCount(0, { timeout: 5_000 })
+        await expect.poll(() => ownerGreen1().length, { timeout: 5_000 }).toBe(3)
+        expect(ownerGreen1()[2], 'shown line matches full grammar').toMatch(SYNC_GREEN_DIAG_RE)
+        expect(ownerGreen1()[2], 'shown line reports shown w=-').toContain(' r=shown w=-')
+
+        for (const line of ownerGreen1()) {
+          expect(line.length, 'green1 line under 200 chars').toBeLessThan(200)
+          for (const forbidden of [ADMIN.uid, ownerItemId, 'owner edited']) {
+            expect(line, 'green1 line carries no id or text').not.toContain(forbidden)
+          }
+        }
+
+        // warnDiagnostic stays out of item get_log (since: 1 because 0 falls back to 'eval') and rides the encrypted console record with item=null
+        const ownerItemLog = await ownerPage.evaluate(
+          l => (window._item(l, true) as any).get_log({ since: 1, level: 'warn', source: 'any' }) as string[],
+          OWNER_LABEL,
+        )
+        expect(ownerItemLog.filter(l => l.includes('green1 ')), 'green1 stays out of item get_log').toEqual([])
+        await ownerPage.evaluate(() => {
+          localStorage.setItem('mindpage_device_name', 'green-diag-owner')
+          window.dispatchEvent(new Event('storage'))
+        })
+        await expect.poll(async () => (await instanceRecord(ownerInstanceId)).device_name ?? null, { timeout: 15_000 }).toBe('green-diag-owner')
+        const ownerRec = await instanceRecord(ownerInstanceId)
+        expect(typeof ownerRec.console, 'owner window record carries encrypted console').toBe('string')
+        const ownerConsole = JSON.parse(await decryptWithSecret(ownerRec.console, ownerSecret)) as {
+          time: number
+          level: string
+          item: string | null
+          text: string
+        }[]
+        expect(
+          ownerConsole.filter(e => e.text.startsWith('green1 ')).map(e => [e.level, e.item, e.text]),
+          'all three green1 lines land in encrypted console record with level=warn and item=null',
+        ).toEqual(ownerGreen1().map(line => ['warn', null, line]))
+        expect(ownerPageErrors, 'zero owner pageerrors').toEqual([])
+      } finally {
+        await ownerWriteAck?.stop().catch(() => {})
+        await ownerContext?.close().catch(() => {})
+        if (ownerItemCreated) {
+          await firestore().collection('items').doc(ownerItemId).delete().catch(() => {
+            refusedDeletes++
+          })
+        }
+      }
+    }
   } finally {
     await writeAck.stop().catch(() => {})
     await firestore().collection('items').doc(itemId).delete().catch(() => {

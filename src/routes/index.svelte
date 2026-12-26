@@ -5925,15 +5925,16 @@
   })()
   const wakeTrialProjectId = isClient && typeof firebase?.options?.projectId === 'string' && firebase.options.projectId ? firebase.options.projectId : null
   const wakeTrialDatabase = wakeTrialProjectId ? `projects/${wakeTrialProjectId}/databases/(default)` : null
+  const isPersonalOwnerNow = (): boolean => isPersonalOwner({
+    ownerUid: PUBLISHER_UID, authStateReceived, confirmedUid, currentUid: (getAuth ? getAuth(firebase) : null)?.currentUser?.uid ?? null, actingUid: user?.uid ?? null,
+    signedIn: signedin, fixed, sharedOrigin: isSharedOrigin(hostname), admin, anonymous, readonly,
+    signingIn, signingOut, signedOut, accountLeft: !!(isClient && (window as unknown as RelayWindowLike)._notification_account_left),
+  })
   const isWakeTrialContext = (): boolean => {
     if (!wakeTrialEligibleAtLoad) return false
     if (document.defaultView !== window || !wakeNudgePhoneApp({ platform: navigator.platform })) return false
-    const auth = getAuth ? getAuth(firebase) : null
-    if (!auth || !authStateReceived) return false
-    if (confirmedUid !== PUBLISHER_UID || auth.currentUser?.uid !== PUBLISHER_UID || (user?.uid ?? null) !== PUBLISHER_UID) return false
-    if (!signedin || fixed || isSharedOrigin(hostname) || admin || anonymous || readonly) return false
-    return !signingIn && !signingOut && !signedOut && !(window as unknown as RelayWindowLike)._notification_account_left &&
-      !ingressStopped && !pageRecovering() && !clearingFirestoreCache && !firestore_shutdown_prompted && !nativeNeedsReload
+    if (!isPersonalOwnerNow()) return false
+    return !ingressStopped && !pageRecovering() && !clearingFirestoreCache && !firestore_shutdown_prompted && !nativeNeedsReload
   }
   const wakeTrial = wakeTrialEligibleAtLoad
     ? createWakeTrial({
@@ -5965,6 +5966,11 @@
     context: { eligible: false, visible: !isClient || document.visibilityState == 'visible', suppressed: true },
     hasPendingWork: () => serverOpsInFlight > 0 || deferredRemoteChanges.size > 0 || hasVoluntarySignOutWork(),
     onChange: next => { syncSignState = next; if (!next) clearSyncSignPress() },
+    onGreenDecision: createSyncGreenDiag({
+      sink: warnDiagnostic,
+      isOwner: isPersonalOwnerNow,
+      readWorkFlags: () => ({ ops: serverOpsInFlight > 0, pr: pushProfileReadsInFlight > 0, def: deferredRemoteChanges.size > 0 }),
+    }),
   })
   const onSyncSignPointerDown = (e: PointerEvent) => { if (e.pointerType === 'touch') return; pressedSyncSign = syncSignState; pressedSyncSignTouchId = null }
   const onSyncSignMouseDown = () => { if (!pressedSyncSign) pressedSyncSign = syncSignState }
@@ -12337,6 +12343,7 @@
   import { attrSaveStep, settleCorpus, WELCOME_CONFIRMATION_TIMEOUT_MS } from '../welcome'
   import { raisesLiveSignal, receiveSnapshot, type Receipt } from '../live_signal'
   import { createSyncSign, type SyncSignState } from '../sync_sign'
+  import { createSyncGreenDiag, isPersonalOwner } from '../sync_green_diag'
   import {
     createPageReturn,
     RESTORED_RELOAD_KEY,
