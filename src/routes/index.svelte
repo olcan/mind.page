@@ -134,7 +134,7 @@
   import { createShellSwipeController, type NavigationLike, type RouteSwipeRefusal } from '../shell_swipe'
   import { createShellSwipeDiag } from '../shell_swipe_diag'
   import {
-    HAPTICS_MESSAGES, createHapticGlobal, installHaptics, parseHapticsCommand,
+    HAPTICS_MESSAGES, createHapticClaimDiag, createHapticGlobal, installHaptics, parseHapticsCommand,
     postHaptic, readHapticsPreference, writeHapticsPreference,
   } from '../haptics'
   import Editor from '../components/Editor.svelte'
@@ -7951,7 +7951,7 @@
     return () => { ctrl.destroy(); if (laneHook) delete window['__shellSwipeTraverse'] }
   })
   onMount(() => {
-    const ctrl = installHaptics(window, document, { fixed })
+    const ctrl = installHaptics(window, document, { fixed, onClaimRefused: createHapticClaimDiag(warnDiagnostic) })
     return () => ctrl.destroy()
   })
   // maps a session outcome for every consumer that can own or join a REQUIRED prompt (review 88
