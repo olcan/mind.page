@@ -17,8 +17,10 @@ import {
   classifyListenRequest,
   createWakeTrial,
   formatWakeTrialStatus,
+  isWakeTrialLoadEligible,
   parseWakeTrialCommand,
   type WakeTrial,
+  type WakeTrialLoadFacts,
   type WakeTrialResponseLike,
 } from '../../src/wake_trial.js'
 
@@ -211,6 +213,68 @@ function makeHarness(overrides: {
   }
 }
 
+test('load-eligibility predicate accepts exact iPhone top-level non-fixed non-shared allowed roots only', () => {
+  const ok: WakeTrialLoadFacts = {
+    platform: 'iPhone',
+    isTopLevel: true,
+    fixed: false,
+    sharedOrigin: false,
+    href: 'https://olcan.com/',
+  }
+  const cases: [string, Partial<WakeTrialLoadFacts>, boolean][] = [
+    ['prod root', {}, true],
+    ['prod root with fragment', { href: 'https://olcan.com/#inbox' }, true],
+    ['prod root with empty fragment', { href: 'https://olcan.com/#' }, true],
+    ['first e2e lane root (localhost)', { href: 'http://localhost:3100/' }, true],
+    ['lifecycle e2e lane root (127.0.0.1)', { href: 'http://127.0.0.1:3110/' }, true],
+    ['e2e lane root with fragment', { href: 'http://127.0.0.1:3110/#tag' }, true],
+    ['last e2e lane root', { href: 'http://localhost:3112/' }, true],
+    ['bare query', { href: 'https://olcan.com/?' }, false],
+    ['bare query with fragment', { href: 'https://olcan.com/?#tag' }, false],
+    ['e2e lane bare query', { href: 'http://localhost:3110/?' }, false],
+    ['sign-in query', { href: 'https://olcan.com/?signin=redirect' }, false],
+    ['layout query', { href: 'https://olcan.com/?scroller=body' }, false],
+    ['shared query', { href: 'https://olcan.com/?shared=abc' }, false],
+    ['scoped path /0/', { href: 'https://olcan.com/0/' }, false],
+    ['scoped path /t/', { href: 'https://olcan.com/t/' }, false],
+    ['scoped path /0t/', { href: 'https://olcan.com/0t/' }, false],
+    ['scoped path /2f/', { href: 'https://olcan.com/2f/' }, false],
+    ['arbitrary subpath', { href: 'https://olcan.com/other' }, false],
+    ['e2e lane scoped path /0/', { href: 'http://localhost:3110/0/' }, false],
+    ['wrong host mind.page', { href: 'https://mind.page/' }, false],
+    ['wrong host mindbox.io', { href: 'https://mindbox.io/' }, false],
+    ['wrong host shared.mind.page', { href: 'https://shared.mind.page/' }, false],
+    ['wrong host shared.localhost', { href: 'http://shared.localhost:3110/' }, false],
+    ['wrong scheme http prod', { href: 'http://olcan.com/' }, false],
+    ['explicit default port prod', { href: 'https://olcan.com:443/' }, false],
+    ['URL with credentials', { href: 'https://user:pass@olcan.com/' }, false],
+    ['empty URL', { href: '' }, false],
+    ['wrong lane port below range', { href: 'http://localhost:3099/' }, false],
+    ['wrong lane port above range', { href: 'http://localhost:3113/' }, false],
+    ['dev server port', { href: 'http://localhost:5173/' }, false],
+    ['leading-zero lane port', { href: 'http://localhost:03100/' }, false],
+    ['https lane root', { href: 'https://localhost:3100/' }, false],
+    ['iframe (not top level)', { isTopLevel: false }, false],
+    ['fixed shared page mode', { fixed: true }, false],
+    ['isolated shared origin', { sharedOrigin: true }, false],
+    ['non-iPhone platform iPad', { platform: 'iPad' }, false],
+    ['non-iPhone platform iPod', { platform: 'iPod' }, false],
+    ['non-iPhone platform iPad Simulator', { platform: 'iPad Simulator' }, false],
+    ['non-iPhone platform iPhone Simulator', { platform: 'iPhone Simulator' }, false],
+    ['non-iPhone platform iPod Simulator', { platform: 'iPod Simulator' }, false],
+    ['non-iPhone platform MacIntel', { platform: 'MacIntel' }, false],
+    ['non-iPhone platform Win32', { platform: 'Win32' }, false],
+    ['non-iPhone platform Linux x86_64', { platform: 'Linux x86_64' }, false],
+    ['non-iPhone platform Linux armv8l', { platform: 'Linux armv8l' }, false],
+    ['non-iPhone platform Android', { platform: 'Android' }, false],
+    ['empty platform', { platform: '' }, false],
+    ['undefined platform', { platform: undefined }, false],
+  ]
+  for (const [label, override, expected] of cases) {
+    expect(isWakeTrialLoadEligible({ ...ok, ...override }), label).toBe(expected)
+  }
+})
+
 test('command parsing, owner context, status formatting, and departure clearing', () => {
   expect(parseWakeTrialCommand('/_wake_trial on')).toBe('on')
   expect(parseWakeTrialCommand('  /_wake_trial   on  ')).toBe('on')
@@ -227,7 +291,7 @@ test('command parsing, owner context, status formatting, and departure clearing'
   expect(parseWakeTrialCommand('hello')).toBeNull()
   expect(WAKE_TRIAL_MESSAGES).toEqual({
     invalidSyntax: 'Use /_wake_trial on, /_wake_trial off or /_wake_trial status.',
-    requiresApp: 'Wake trial requires your signed-in notebook in the Mind.Page iPhone app.',
+    requiresApp: 'Wake trial requires your signed-in notebook opened at the main address on an iPhone.',
   })
 
   // Controller starts off; requires eligible context; standalone=false and peers present stay eligible

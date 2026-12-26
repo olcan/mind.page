@@ -1896,10 +1896,70 @@ async function installSilentCut(page: Page, opts?: { proxyFresh?: boolean }) {
       deadSid = null
       for (const r of [...heldDeadRoutes.splice(0), ...heldNewRoutes.splice(0)]) void r.continue().catch(() => {})
     },
+    nudgeHeldGetsToNextHeld() {
+      refuseDeadGetStatus = null
+      if (activeGet && activeGet.sid === deadSid) activeGet.noopNow()
+      for (const r of heldDeadRoutes.splice(0)) {
+        const req = r.request()
+        if (req.method() === 'GET') {
+          const origin = req.headers()['origin'] || new URL(page.url()).origin
+          const nextAid = Number(new URL(req.url()).searchParams.get('AID') || 0) + 1
+          const frame = JSON.stringify([[nextAid, ['noop']]])
+          void r
+            .fulfill({
+              status: 200,
+              headers: {
+                'content-type': 'text/plain; charset=utf-8',
+                'access-control-allow-origin': origin,
+                'access-control-allow-credentials': 'true',
+              },
+              body: `${frame.length}\n${frame}`,
+            })
+            .catch(() => {})
+        } else {
+          void r.continue().catch(() => {})
+        }
+      }
+    },
+    failHeldDeadGetsNow(status: number) {
+      refuseDeadGetStatus = status
+      if (activeGet && activeGet.sid === deadSid) activeGet.noopNow()
+      for (const r of heldDeadRoutes.splice(0)) {
+        const req = r.request()
+        if (req.method() === 'GET' && new URL(req.url()).searchParams.get('RID') === 'rpc') {
+          refusedDeadGets++
+          refusedDeadGetCb?.(refusedDeadGets, req.url())
+          const origin = req.headers()['origin'] || new URL(page.url()).origin
+          void r
+            .fulfill({
+              status,
+              headers: {
+                'content-type': 'text/plain; charset=utf-8',
+                'access-control-allow-origin': origin,
+                'access-control-allow-credentials': 'true',
+                vary: 'Origin',
+              },
+              body: 'Unknown SID',
+            })
+            .catch(() => {})
+        } else {
+          void r.continue().catch(() => {})
+        }
+      }
+    },
     onRefusedDeadGet(cb: ((count: number, url: string) => void) | null) {
       refusedDeadGetCb = cb
     },
-    stats: () => ({ deadSid, currentSid, hasActiveGet: activeGet !== null, handshakes, failedHandshakes, stalledNewSid, refusedDeadGets }),
+    stats: () => ({
+      deadSid,
+      currentSid,
+      hasActiveGet: activeGet !== null,
+      heldDeadGets: heldDeadRoutes.length,
+      handshakes,
+      failedHandshakes,
+      stalledNewSid,
+      refusedDeadGets,
+    }),
     async stop() {
       stopped = true
       if (activeGet) {
@@ -7568,11 +7628,11 @@ test('early _warn_diagnostic parser stub hands off to the locked route hook and 
   }
 })
 
-test('wake trial: owner shell single-pass Listen GET 400 recovery with held write, changed reply, off controls, failed replacement, hidden confirmation, and peer safety (Body and Page)', async ({
+test('wake trial: owner shell and iPhone web single-pass Listen GET 400 recovery with held write, changed reply, off controls, failed replacement, hidden confirmation, and peer safety (Body and Page)', async ({
   browser,
   browserName,
 }) => {
-  test.setTimeout(240_000)
+  test.setTimeout(360_000)
   const secret = secretFor(ADMIN, 'sync-sign-look-secret')
   const { decryptWithSecret, encryptWithSecret } = await import('../../src/crypto.js')
   const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
@@ -7629,9 +7689,23 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
   const createdIds: string[] = []
   let cleanupRefusals = 0
 
+  const cases: readonly {
+    label: string
+    mode: 'shell' | 'web'
+    standalone: boolean
+    layout: 'body' | 'page'
+  }[] = [
+    { label: 'shell/body', mode: 'shell', standalone: false, layout: 'body' },
+    { label: 'shell/page', mode: 'shell', standalone: false, layout: 'page' },
+    { label: 'web-ordinary/body', mode: 'web', standalone: false, layout: 'body' },
+    { label: 'web-standalone/page', mode: 'web', standalone: true, layout: 'page' },
+  ]
+
   try {
-    for (const layout of ['body', 'page'] as const) {
-      const suffix = `${layout}_${Date.now()}`
+    for (const c of cases) {
+      const { layout, mode, standalone } = c
+      const tagPrefix = c.label
+      const suffix = `${c.label.replace(/[^a-z0-9]+/gi, '_')}_${Date.now()}`
       const itemId = `e2e_wt_write_${suffix}`
       const replyId = `e2e_wt_reply_${suffix}`
       const hiddenOwnerId = `e2e_wt_hidden_${suffix}`
@@ -7651,6 +7725,8 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
       const REPLY_V3 = `${REPLY_LABEL} #_pin\nreply v3 after recovery`
       const HIDDEN_TEXT = `${HIDDEN_LABEL}\nhidden store owner`
       const PEER_V1 = `${PEER_LABEL}\npeer v1`
+      const PEER_SEC = `${PEER_LABEL}\npeer v1b secondary wake`
+      const PEER_HEALTHY = `${PEER_LABEL}\npeer v1c healthy primary`
       const PEER_V2 = `${PEER_LABEL}\npeer v2 saved`
 
       await writeOwnerItem(itemId, INITIAL)
@@ -7667,6 +7743,7 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
         const url = req.url()
         if (/^https?:\/\/www\.google\.com\/images\/cleardot\.gif(?:\?|$)/.test(url)) {
           externalPings.push(url)
+          if (mode === 'web') return route.abort()
           return route.fulfill({ status: 200, contentType: 'image/png', body: oneByOnePng })
         }
         if (req.resourceType() === 'image') {
@@ -7683,13 +7760,15 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
       })
 
       await context.addInitScript(
-        ([sec, uid, prefKey, wantPage]) => {
+        ([sec, uid, prefKey, wantPage, isShell, isStandalone]) => {
           Object.defineProperty(navigator, 'platform', { get: () => 'iPhone', configurable: true })
-          Object.defineProperty(navigator, 'standalone', { get: () => false, configurable: true })
-          Object.defineProperty(window, 'webkit', {
-            value: { messageHandlers: { mindPageAuthV1: { postMessage: () => Promise.resolve({ error: 'cancelled' }) } } },
-            configurable: true,
-          })
+          Object.defineProperty(navigator, 'standalone', { get: () => isStandalone, configurable: true })
+          if (isShell) {
+            Object.defineProperty(window, 'webkit', {
+              value: { messageHandlers: { mindPageAuthV1: { postMessage: () => Promise.resolve({ error: 'cancelled' }) } } },
+              configurable: true,
+            })
+          }
           localStorage.setItem('mindpage_secret', sec)
           localStorage.setItem('mindpage_kdf', 'off')
           localStorage.setItem('mindpage_user', JSON.stringify({ uid }))
@@ -7699,7 +7778,7 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
             localStorage.removeItem(prefKey)
           }
         },
-        [secret, ADMIN.uid, SCROLLER_PREF_KEY, layout === 'page'] as const
+        [secret, ADMIN.uid, SCROLLER_PREF_KEY, layout === 'page', mode === 'shell', standalone] as const
       )
 
       const page = await context.newPage()
@@ -7736,6 +7815,13 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
           ) {
             return
           }
+          if (
+            mode === 'web' &&
+            /^https?:\/\/www\.google\.com\/images\/cleardot\.gif(?:\?|$)/.test(loc.url) &&
+            msg.text().startsWith('Failed to load resource')
+          ) {
+            return
+          }
           if (browserName === 'webkit' && msg.text().startsWith('Failed to preconnect to https://fonts.gstatic.com/')) {
             return
           }
@@ -7743,6 +7829,11 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
         })
       }
       attachLogChecks(page, 'p1')
+      let p1ListenReqs = 0
+      let p2ListenReqs = 0
+      page.on('request', req => {
+        if (req.url().includes('/google.firestore.v1.Firestore/Listen/channel')) p1ListenReqs++
+      })
 
       const cut = await installSilentCut(page, { proxyFresh: true })
       const writeAck = await installWriteAckHold(page, itemId, true)
@@ -7760,63 +7851,197 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
         await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', LABEL), { timeout: 15_000 }).toBe(INITIAL)
         await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', REPLY_LABEL), { timeout: 15_000 }).toBe(REPLY_V1)
         await waitForStartupSettled(page)
-        expect(await page.evaluate(() => window._scroller_mode), `${layout}: p1 window._scroller_mode`).toBe(layout)
-        expect(
-          await page.evaluate(() => ({
-            platform: navigator.platform,
-            standalone: (navigator as { standalone?: unknown }).standalone,
-            hasPush: !!(window as unknown as { webkit?: { messageHandlers?: { mindPagePushV1?: unknown; mindPagePushV2?: unknown } } }).webkit?.messageHandlers?.mindPagePushV1,
-          })),
-          `${layout}: owner shell context with standalone=false and no push bridge`
-        ).toEqual({ platform: 'iPhone', standalone: false, hasPush: false })
+        expect(await page.evaluate(() => window._scroller_mode), `${tagPrefix}: p1 window._scroller_mode`).toBe(layout)
+        if (mode === 'shell') {
+          expect(
+            await page.evaluate(() => ({
+              platform: navigator.platform,
+              standalone: (navigator as { standalone?: unknown }).standalone,
+              hasAuth: !!(window as unknown as { webkit?: { messageHandlers?: { mindPageAuthV1?: unknown } } }).webkit?.messageHandlers?.mindPageAuthV1,
+              hasPush: !!(window as unknown as { webkit?: { messageHandlers?: { mindPagePushV1?: unknown; mindPagePushV2?: unknown } } }).webkit?.messageHandlers?.mindPagePushV1,
+            })),
+            `${tagPrefix}: owner shell context with standalone=false, auth handler present, and no push bridge`
+          ).toEqual({ platform: 'iPhone', standalone: false, hasAuth: true, hasPush: false })
+        } else {
+          expect(
+            await page.evaluate(() => ({
+              platform: navigator.platform,
+              standalone: (navigator as { standalone?: unknown }).standalone,
+              hasAuth: !!(window as unknown as { webkit?: { messageHandlers?: { mindPageAuthV1?: unknown } } }).webkit?.messageHandlers?.mindPageAuthV1,
+            })),
+            `${tagPrefix}: owner iPhone web context with auth handler absent`
+          ).toEqual({ platform: 'iPhone', standalone, hasAuth: false })
+        }
 
         // Peer window in same context (shared multi-tab connection, w=2)
         page2 = await context.newPage()
         attachLogChecks(page2, 'p2')
+        page2.on('request', req => {
+          if (req.url().includes('/google.firestore.v1.Firestore/Listen/channel')) p2ListenReqs++
+        })
         settling = true
         await page2.goto('/')
         await waitForApp(page2)
         settling = false
         await expect.poll(() => page2!.evaluate(l => window._item(l, true)?.text ?? '', REPLY_LABEL), { timeout: 15_000 }).toBe(REPLY_V1)
-        expect(await page2.evaluate(() => window._scroller_mode), `${layout}: p2 window._scroller_mode`).toBe(layout)
+        await expect.poll(() => page2!.evaluate(l => window._item(l, true)?.text ?? '', PEER_LABEL), { timeout: 15_000 }).toBe(PEER_V1)
+        expect(await page2.evaluate(() => window._scroller_mode), `${tagPrefix}: p2 window._scroller_mode`).toBe(layout)
+        if (mode === 'web') {
+          expect(
+            await page2.evaluate(() => ({
+              platform: navigator.platform,
+              standalone: (navigator as { standalone?: unknown }).standalone,
+              hasAuth: !!(window as unknown as { webkit?: { messageHandlers?: { mindPageAuthV1?: unknown } } }).webkit?.messageHandlers?.mindPageAuthV1,
+            })),
+            `${tagPrefix}: p2 iPhone web context with auth handler absent`
+          ).toEqual({ platform: 'iPhone', standalone, hasAuth: false })
+        }
 
         const beforeInit = await page.evaluate(() => window._init_time)
         const beforeInit2 = await page2.evaluate(() => window._init_time)
-        await page.evaluate(() => {
-          ;(window as unknown as { __e2e_online_dispatches?: number }).__e2e_online_dispatches = 0
-          window.addEventListener('online', () => {
-            const w = window as unknown as { __e2e_online_dispatches?: number }
-            w.__e2e_online_dispatches = (w.__e2e_online_dispatches ?? 0) + 1
+        for (const p of [page, page2]) {
+          await p.evaluate(() => {
+            ;(window as unknown as { __e2e_online_dispatches?: number }).__e2e_online_dispatches = 0
+            window.addEventListener('online', () => {
+              const w = window as unknown as { __e2e_online_dispatches?: number }
+              w.__e2e_online_dispatches = (w.__e2e_online_dispatches ?? 0) + 1
+            })
           })
-        })
+        }
 
-        // Phase A: Automatic ON on returning window without any `on` command; peer switched OFF
-        // programmatically and left OFF through recovery.
-        expect(
-          await page2.evaluate(() => window._create('/_wake_trial off', { command: true, return_alerts: true })),
-          `${layout}: peer switched off programmatically`
-        ).toBe('Wake trial: off in this window until reload. Last armed wake: none.')
+        // Phase A: Check BOTH initial statuses before any return (both default ON with no `on` command),
+        // observe which page actually holds the Listen feed (p1 primary, p2 secondary), wake the enabled
+        // secondary alone while p1 holds the feed, then switch p2 off and exercise a healthy primary return.
+        await expect.poll(() => cut.stats().hasActiveGet, { timeout: 10_000 }).toBe(true)
+        expect(p1ListenReqs, `${tagPrefix}: p1 (primary) sends Listen traffic`).toBeGreaterThan(0)
+        expect(p2ListenReqs, `${tagPrefix}: p2 (secondary) sends zero local Listen traffic`).toBe(0)
+
         const statusDefault = await runMindboxCmd(page, '/_wake_trial status')
-        expect(statusDefault, `${layout}: returning window defaults ON with no result`).toBe(
+        expect(statusDefault, `${tagPrefix}: primary defaults ON with no result`).toBe(
           'Wake trial: on. Last armed wake: none.'
         )
-        await expect(mindbox(page), `${layout}: MindBox cleared after status`).toHaveValue('')
+        await expect(mindbox(page), `${tagPrefix}: MindBox cleared after status`).toHaveValue('')
+        expect(
+          await page2.evaluate(() => window._create('/_wake_trial status', { command: true, return_alerts: true })),
+          `${tagPrefix}: secondary defaults ON with no result`
+        ).toBe('Wake trial: on. Last armed wake: none.')
+
+        // Boundary 2a: Wake enabled secondary (p2) alone while primary (p1) holds the Listen feed
+        const secHandshakesBefore = cut.stats().handshakes
+        const secSidBefore = cut.stats().currentSid
+        const secPingsBefore = externalPings.length
+        const secWakeBefore2 = await page2.evaluate(() => window._wake_nudge?.time ?? 0)
+        await setVisibility(page2, 'hidden')
+        await writeOwnerItem(peerItemId, PEER_SEC)
+        await setVisibility(page2, 'visible', 180_000)
+        await expect
+          .poll(
+            () =>
+              page2!.evaluate(prev => {
+                const n = window._wake_nudge
+                if (!n || n.time <= prev) return null
+                if (n.outcome === 'ok') return 'ok'
+                const m = window._wake_nudge_measure
+                return m && m.time === n.time ? (m.late?.outcome ?? null) : null
+              }, secWakeBefore2),
+            { timeout: 10_000 }
+          )
+          .toBe('ok')
+        await expect.poll(() => page2!.evaluate(l => window._item(l, true)?.text ?? '', PEER_LABEL), { timeout: 10_000 }).toBe(PEER_SEC)
+        await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', PEER_LABEL), { timeout: 10_000 }).toBe(PEER_SEC)
+        expect(p2ListenReqs, `${tagPrefix}: secondary wake sent zero local Listen requests`).toBe(0)
+        expect(cut.stats().handshakes, `${tagPrefix}: secondary wake did not reopen primary Listen`).toBe(secHandshakesBefore)
+        expect(cut.stats().currentSid, `${tagPrefix}: secondary wake kept primary Listen SID`).toBe(secSidBefore)
+        expect(externalPings.length, `${tagPrefix}: secondary wake caused zero connectivity pings`).toBe(secPingsBefore)
+        expect(
+          await page2.evaluate(() => window._create('/_wake_trial status', { command: true, return_alerts: true })),
+          `${tagPrefix}: secondary wake did not arm or use a pass`
+        ).toBe('Wake trial: on. Last armed wake: none.')
+        expect(
+          await page.evaluate(() => window._create('/_wake_trial status', { command: true, return_alerts: true })),
+          `${tagPrefix}: primary remained unarmed during secondary wake`
+        ).toBe('Wake trial: on. Last armed wake: none.')
+        expect(await page.evaluate(() => window._init_time), `${tagPrefix}: p1 no reload on secondary wake`).toBe(beforeInit)
+        expect(await page2.evaluate(() => window._init_time), `${tagPrefix}: p2 no reload on secondary wake`).toBe(beforeInit2)
+        expect(
+          await page.evaluate(() => (window as unknown as { __e2e_online_dispatches?: number }).__e2e_online_dispatches),
+          `${tagPrefix}: p1 zero synthetic online on secondary wake`
+        ).toBe(0)
+        expect(
+          await page2.evaluate(() => (window as unknown as { __e2e_online_dispatches?: number }).__e2e_online_dispatches),
+          `${tagPrefix}: p2 zero synthetic online on secondary wake`
+        ).toBe(0)
+
+        // Boundary 2b: Switch peer (p2) OFF and exercise a healthy primary (p1) return
+        expect(
+          await page2.evaluate(() => window._create('/_wake_trial off', { command: true, return_alerts: true })),
+          `${tagPrefix}: peer switched off programmatically`
+        ).toBe('Wake trial: off in this window until reload. Last armed wake: none.')
+        await expect.poll(() => cut.stats().hasActiveGet, { timeout: 10_000 }).toBe(true)
+        const healthyHandshakesBefore = cut.stats().handshakes
+        const healthySidBefore = cut.stats().currentSid
+        const healthyPingsBefore = externalPings.length
+        const healthyWakeBefore = await page.evaluate(() => window._wake_nudge?.time ?? 0)
+        await setVisibility(page, 'hidden')
+        await writeOwnerItem(peerItemId, PEER_HEALTHY)
+        await setVisibility(page, 'visible', 180_000)
+        await expect
+          .poll(
+            () =>
+              page.evaluate(prev => {
+                const n = window._wake_nudge
+                if (!n || n.time <= prev) return null
+                if (n.outcome === 'ok') return 'ok'
+                const m = window._wake_nudge_measure
+                return m && m.time === n.time ? (m.late?.outcome ?? null) : null
+              }, healthyWakeBefore),
+            { timeout: 10_000 }
+          )
+          .toBe('ok')
+        await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', PEER_LABEL), { timeout: 10_000 }).toBe(PEER_HEALTHY)
+        await expect.poll(() => page2!.evaluate(l => window._item(l, true)?.text ?? '', PEER_LABEL), { timeout: 10_000 }).toBe(PEER_HEALTHY)
+        expect(p1ListenReqs, `${tagPrefix}: p1 holds Listen traffic on healthy return`).toBeGreaterThan(0)
+        expect(p2ListenReqs, `${tagPrefix}: p2 still sends zero local Listen traffic`).toBe(0)
+        expect(cut.stats().handshakes, `${tagPrefix}: healthy primary return did not reopen Listen`).toBe(healthyHandshakesBefore)
+        expect(cut.stats().currentSid, `${tagPrefix}: healthy primary return kept Listen SID`).toBe(healthySidBefore)
+        expect(externalPings.length, `${tagPrefix}: healthy primary return caused zero connectivity pings`).toBe(healthyPingsBefore)
+        const statusAfterHealthy = await runMindboxCmd(page, '/_wake_trial status')
+        const healthyMatch = statusAfterHealthy.match(
+          /^Wake trial: on\. Last armed wake: (\d{13}) \([^)]+\), pass not used\.$/
+        )
+        expect(healthyMatch, `${tagPrefix}: healthy primary return armed without using pass (${statusAfterHealthy})`).not.toBeNull()
+        const healthyStatusWakeTime = Number(healthyMatch![1])
+        expect(await page.evaluate(() => window._init_time), `${tagPrefix}: p1 no reload on healthy return`).toBe(beforeInit)
+        expect(await page2.evaluate(() => window._init_time), `${tagPrefix}: p2 no reload on healthy return`).toBe(beforeInit2)
+        expect(
+          await page.evaluate(() => (window as unknown as { __e2e_online_dispatches?: number }).__e2e_online_dispatches),
+          `${tagPrefix}: p1 zero synthetic online on healthy return`
+        ).toBe(0)
+        expect(
+          await page2.evaluate(() => (window as unknown as { __e2e_online_dispatches?: number }).__e2e_online_dispatches),
+          `${tagPrefix}: p2 zero synthetic online on healthy return`
+        ).toBe(0)
+
+        // Fresh wake and traffic baselines AFTER healthy primary return so its answer cannot satisfy Phase B
         const offWakeTime = await page.evaluate(() => window._wake_nudge?.time ?? 0)
+        expect(offWakeTime, `${tagPrefix}: fresh wake baseline advances past healthy return`).toBeGreaterThan(healthyWakeBefore)
+        const pingsBeforePhaseB = externalPings.length
+        const p1ListenBeforePhaseB = p1ListenReqs
 
         // Phase B: Automatic ON recovery (with neither `on` command submitted on p1 and p2 left OFF) ->
         // held Write ACK + changed reply + single-pass Listen GET 400 recovery
         await expect.poll(() => cut.stats().hasActiveGet, { timeout: 10_000 }).toBe(true)
 
         const writeSidBefore = writeAck.currentSid()
-        expect(writeSidBefore, `${layout}: Write channel SID established before hold`).toBeTruthy()
+        expect(writeSidBefore, `${tagPrefix}: Write channel SID established before hold`).toBeTruthy()
         writeAck.hold()
         await page.evaluate(([l, t]) => void window._item(l, true)!.write(t, ''), [LABEL, X] as const)
         await expect.poll(() => serverText(itemId), { timeout: 10_000 }).toBe(X)
-        expect(await saveState(page, LABEL), `${layout}: client save still awaiting held Write ACK`).toEqual({
+        expect(await saveState(page, LABEL), `${tagPrefix}: client save still awaiting held Write ACK`).toEqual({
           saving: true,
           savedText: INITIAL,
         })
-        expect(writeAck.posts(), `${layout}: X sent once so far`).toBe(1)
+        expect(writeAck.posts(), `${tagPrefix}: X sent once so far`).toBe(1)
 
         // Establish the Listen cut BEFORE either external edit so the old Listen cannot deliver Y or V2 before hide
         await cut.arm()
@@ -7890,16 +8115,19 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
         expect((await saveState(page, LABEL))?.saving, `${layout}: client write still awaiting held ACK`).toBe(true)
 
         const statusAfterUse = await runMindboxCmd(page, '/_wake_trial status')
-        expect(statusAfterUse, `${layout}: local status reports single pass used`).toMatch(
-          /Wake trial: on\. Last armed wake: \d{13} \([^)]+\), pass used in \d{1,4} ms\./
+        const usedMatch = statusAfterUse.match(
+          /^Wake trial: on\. Last armed wake: (\d{13}) \([^)]+\), pass used in (\d{1,4}) ms\.$/
         )
-        const elapsedMatch = statusAfterUse.match(/pass used in (\d+) ms\./)
-        expect(Number(elapsedMatch?.[1]), `${layout}: pass elapsed ms < 5000`).toBeLessThan(5_000)
+        expect(usedMatch, `${tagPrefix}: local status reports single pass used (${statusAfterUse})`).not.toBeNull()
+        expect(Number(usedMatch![1]), `${tagPrefix}: Phase B wake time advances past healthy return`).toBeGreaterThan(healthyStatusWakeTime)
+        expect(Number(usedMatch![2]), `${tagPrefix}: pass elapsed ms < 5000`).toBeLessThan(5_000)
         for (const forbidden of [onDeadSid!, ADMIN.uid, 'http', itemId, replyId]) {
-          expect(statusAfterUse, `${layout}: status omits ${forbidden}`).not.toContain(forbidden)
+          expect(statusAfterUse, `${tagPrefix}: status omits ${forbidden}`).not.toContain(forbidden)
         }
-        expect(externalPings.length, `${layout}: Google connectivity ping intercepted locally`).toBeGreaterThanOrEqual(1)
-        for (const pingUrl of externalPings) {
+        expect(p1ListenReqs, `${tagPrefix}: Phase B Listen traffic observed on p1`).toBeGreaterThan(p1ListenBeforePhaseB)
+        expect(p2ListenReqs, `${tagPrefix}: p2 still sent zero local Listen traffic`).toBe(0)
+        expect(externalPings.length - pingsBeforePhaseB, `${tagPrefix}: Google connectivity ping intercepted locally during Phase B`).toBeGreaterThanOrEqual(1)
+        for (const pingUrl of externalPings.slice(pingsBeforePhaseB)) {
           expect(pingUrl).toMatch(/^https?:\/\/www\.google\.com\/images\/cleardot\.gif\?/)
           for (const forbidden of [onDeadSid!, ADMIN.uid, itemId, replyId, 'client edit']) {
             expect(pingUrl, `${layout}: ping omits ${forbidden}`).not.toContain(forbidden)
@@ -8008,18 +8236,48 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
         cut.refuseHeldGets(400)
         await expect.poll(() => cut.stats().refusedDeadGets, { timeout: 10_000 }).toBeGreaterThanOrEqual(2)
         expect(cut.stats().handshakes, `${layout}: OFF control did not reopen Listen on first 400`).toBe(handshakesBeforeOff)
-        expect(await runMindboxCmd(page, '/_wake_trial status'), `${layout}: OFF wake did not alter local result`).toBe(offMsg)
+        expect(await runMindboxCmd(page, '/_wake_trial status'), `${tagPrefix}: OFF wake did not alter local result`).toBe(offMsg)
+        // Focus and non-persisted pageshow must NOT re-enable the switch once turned off
+        await page.evaluate(() => {
+          window.dispatchEvent(new Event('focus'))
+          window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: false }))
+        })
+        expect(await runMindboxCmd(page, '/_wake_trial status'), `${tagPrefix}: focus and non-persisted pageshow keep trial OFF`).toBe(offMsg)
         cut.restoreProxied()
 
         settling = true
         await page.reload()
         await waitForApp(page)
         settling = false
-        expect(await runMindboxCmd(page, '/_wake_trial status'), `${layout}: reload from OFF defaults back ON with no result`).toBe(
+        expect(await runMindboxCmd(page, '/_wake_trial status'), `${tagPrefix}: reload from OFF defaults back ON with no result`).toBe(
           'Wake trial: on. Last armed wake: none.'
         )
 
-        expect(unexpectedExternal, `${layout}: zero unexpected external requests`).toEqual([])
+        if (c.label === 'web-ordinary/body') {
+          // A notebook opened at another address (/0/) stays off for that page's lifetime,
+          // even if history.replaceState later rewrites the path to `/`.
+          settling = true
+          await page.goto('/0/')
+          await waitForApp(page)
+          settling = false
+          expect(await page.evaluate(() => location.pathname), `${tagPrefix}: opened at /0/`).toBe('/0/')
+          for (const cmd of ['/_wake_trial status', '/_wake_trial on']) {
+            expect(
+              await page.evaluate(s => window._create(s, { command: true, return_alerts: true }), cmd),
+              `${tagPrefix}: ${cmd} rejected at /0/`
+            ).toBe('Wake trial requires your signed-in notebook opened at the main address on an iPhone.')
+          }
+          await page.evaluate(() => history.replaceState(null, '', '/'))
+          expect(await page.evaluate(() => location.pathname), `${tagPrefix}: URL rewritten to /`).toBe('/')
+          for (const cmd of ['/_wake_trial status', '/_wake_trial on']) {
+            expect(
+              await page.evaluate(s => window._create(s, { command: true, return_alerts: true }), cmd),
+              `${tagPrefix}: ${cmd} stays rejected for page life after replaceState to /`
+            ).toBe('Wake trial requires your signed-in notebook opened at the main address on an iPhone.')
+          }
+        }
+
+        expect(unexpectedExternal, `${tagPrefix}: zero unexpected external requests`).toEqual([])
         expect(pageErrors, `${layout}: zero pageerrors`).toEqual([])
         expect(jsConsoleErrors, `${layout}: zero JS console errors`).toEqual([])
         expect(unexpectedResourceErrors, `${layout}: zero unexpected resource errors`).toEqual([])
@@ -8032,8 +8290,8 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
       }
     }
 
-    // Rejected non-shell (owner in ordinary browser) and non-owner (ALICE in iPhone shell) controls
-    for (const kind of ['non-shell', 'non-owner'] as const) {
+    // Rejected desktop-owner (explicit desktop platform, no auth handler) and non-owner (ALICE in iPhone shell) controls
+    for (const kind of ['desktop-owner', 'non-owner'] as const) {
       const rejUser = kind === 'non-owner' ? ALICE : ADMIN
       const rejSecret = kind === 'non-owner' ? secretFor(ALICE, PHRASE) : secret
       const rejCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 })
@@ -8049,6 +8307,8 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
                 value: { messageHandlers: { mindPageAuthV1: { postMessage: () => Promise.resolve({ error: 'cancelled' }) } } },
                 configurable: true,
               })
+            } else {
+              Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel', configurable: true })
             }
           },
           [rejSecret, kind === 'non-owner'] as const
@@ -8056,11 +8316,20 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
         const rejPage = await rejCtx.newPage()
         await loadUser(rejPage, rejUser)
         await waitForApp(rejPage)
+        if (kind === 'desktop-owner') {
+          expect(
+            await rejPage.evaluate(() => ({
+              platform: navigator.platform,
+              hasAuth: !!(window as unknown as { webkit?: { messageHandlers?: { mindPageAuthV1?: unknown } } }).webkit?.messageHandlers?.mindPageAuthV1,
+            })),
+            'desktop-owner control runs on explicit desktop platform without auth handler'
+          ).toEqual({ platform: 'MacIntel', hasAuth: false })
+        }
         for (const cmd of ['/_wake_trial status', '/_wake_trial on']) {
           expect(
             await rejPage.evaluate(c => window._create(c, { command: true, return_alerts: true }), cmd),
             `${kind}: ${cmd} rejected`
-          ).toBe('Wake trial requires your signed-in notebook in the Mind.Page iPhone app.')
+          ).toBe('Wake trial requires your signed-in notebook opened at the main address on an iPhone.')
         }
       } finally {
         await rejCtx.close().catch(() => {})
@@ -8073,6 +8342,272 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
       } catch {
         cleanupRefusals++
       }
+    }
+  }
+  expect(cleanupRefusals, 'server-side fixture cleanup had zero refusals').toBe(0)
+})
+
+test('wake trial: pagehide clears an outstanding attempt on iPhone web (SDK restricted UA + iPhone platform), restore prompt and reload win, with no stale pass or re-arm on pageshow', async ({
+  browser,
+  browserName,
+}) => {
+  test.setTimeout(180_000)
+  const secret = secretFor(ADMIN, 'sync-sign-look-secret')
+  const { encryptWithSecret } = await import('../../src/crypto.js')
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+  const projectId = laneProjectId()
+  const oneByOnePng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII',
+    'base64'
+  )
+  const itemId = `e2e_wt_pagehide_${Date.now()}`
+  const LABEL = `#${itemId}`
+  const INITIAL = `${LABEL}\ninitial before pagehide`
+  const cipher = await encryptWithSecret(JSON.stringify({ time: Date.now(), attr: null, text: INITIAL }), secret)
+  await firestore().collection('items').doc(itemId).set({ user: ADMIN.uid, time: Date.now(), text: null, attr: null, cipher })
+
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 2,
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1',
+  })
+  const externalPings: string[] = []
+  const unexpectedExternal: string[] = []
+  await context.route(/^https?:\/\/(?!(?:[\w-]+\.)*localhost|127\.0\.0\.1)/, route => {
+    const req = route.request()
+    const url = req.url()
+    if (/^https?:\/\/www\.google\.com\/images\/cleardot\.gif(?:\?|$)/.test(url)) {
+      externalPings.push(url)
+      return route.abort()
+    }
+    if (req.resourceType() === 'image') {
+      return route.fulfill({ status: 200, contentType: 'image/png', body: oneByOnePng })
+    }
+    if (url.startsWith('https://fonts.googleapis.com/')) {
+      return route.fulfill({ status: 200, contentType: 'text/css', body: '' })
+    }
+    if (url.startsWith('https://apis.google.com/js/api.js')) {
+      return route.abort()
+    }
+    unexpectedExternal.push(`${req.method()} ${url}`)
+    return route.abort()
+  })
+
+  await context.addInitScript(
+    ([sec, uid, prefKey]) => {
+      Object.defineProperty(navigator, 'platform', { get: () => 'iPhone', configurable: true })
+      Object.defineProperty(navigator, 'standalone', { get: () => false, configurable: true })
+      localStorage.setItem('mindpage_secret', sec)
+      localStorage.setItem('mindpage_kdf', 'off')
+      localStorage.setItem('mindpage_user', JSON.stringify({ uid }))
+      localStorage.removeItem(prefKey)
+    },
+    [secret, ADMIN.uid, SCROLLER_PREF_KEY] as const
+  )
+
+  const page = await context.newPage()
+  let settling = false
+  const pageErrors: string[] = []
+  const jsConsoleErrors: string[] = []
+  const unexpectedResourceErrors: string[] = []
+  page.on('dialog', d => void (d.type() === 'beforeunload' ? d.accept() : d.dismiss()))
+  page.on('pageerror', e => void (!isWebKitReloadAbort(browserName, () => settling, e) && pageErrors.push(e.message)))
+  page.on('console', msg => {
+    if (msg.type() !== 'error') return
+    const loc = msg.location()
+    if (msg.args().length > 0) {
+      jsConsoleErrors.push(msg.text())
+      return
+    }
+    if (isEmulatorChannel400({ text: msg.text(), location: loc, argsCount: 0 }, { emulatorHost, projectId })) return
+    if (
+      msg.text().includes('status of 400') &&
+      loc.url.startsWith(`http://${emulatorHost}/google.firestore.v1.Firestore/`) &&
+      loc.url.includes('RID=rpc')
+    ) {
+      return
+    }
+    if (
+      loc.url.startsWith('https://apis.google.com/js/api.js') &&
+      msg.text().startsWith('Failed to load resource')
+    ) {
+      return
+    }
+    if (browserName === 'webkit' && msg.text().startsWith('Failed to preconnect to https://fonts.gstatic.com/')) {
+      return
+    }
+    unexpectedResourceErrors.push(loc.url ? `${msg.text()} (${loc.url})` : msg.text())
+  })
+
+  const cut = await installSilentCut(page, { proxyFresh: true })
+  let cleanupRefusals = 0
+  try {
+    settling = true
+    await loadUser(page, ADMIN)
+    await waitForApp(page)
+    settling = false
+    await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', LABEL), { timeout: 15_000 }).toBe(INITIAL)
+    await waitForStartupSettled(page)
+    expect(await page.evaluate(() => window._scroller_mode), 'runs in old Body layout').toBe('body')
+    expect(
+      await page.evaluate(() => ({
+        platform: navigator.platform,
+        standalone: (navigator as { standalone?: unknown }).standalone,
+        hasAuth: !!(window as unknown as { webkit?: { messageHandlers?: { mindPageAuthV1?: unknown } } }).webkit?.messageHandlers?.mindPageAuthV1,
+        hasSafariMobileUa: /Mobile\/15E148/.test(navigator.userAgent) && navigator.userAgent.includes('Safari') && !navigator.userAgent.includes('Chrome'),
+      })),
+      'enabled iPhone web context with both SDK restricted UA and iPhone platform and no auth handler'
+    ).toEqual({ platform: 'iPhone', standalone: false, hasAuth: false, hasSafariMobileUa: true })
+    expect(
+      await page.evaluate(() => window._create('/_wake_trial status', { command: true, return_alerts: true })),
+      'auto-enabled on iPhone web with no command'
+    ).toBe('Wake trial: on. Last armed wake: none.')
+
+    // Part 1: Outstanding armed attempt + unsaved edit -> pagehide clears attempt -> in-flight 400 gets NO stale pass ->
+    // persisted pageshow opens the normal restore prompt -> Later keeps no re-arm -> Review & reload recovers cleanly.
+    await expect.poll(() => cut.stats().hasActiveGet, { timeout: 10_000 }).toBe(true)
+    const beforeInit1 = await page.evaluate(() => window._init_time)
+    await cut.arm()
+    cut.holdForRefusal()
+    await expect.poll(() => cut.stats().heldDeadGets, { timeout: 5_000 }).toBeGreaterThanOrEqual(1)
+    const handshakesBefore1 = cut.stats().handshakes
+    const pingsBefore1 = externalPings.length
+
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    expect(
+      await page.evaluate(() => window._create('/_wake_trial status', { command: true, return_alerts: true })),
+      'attempt is armed before pagehide'
+    ).toMatch(/^Wake trial: on\. Last armed wake: \d{13} \([^)]+\), pass not used\.$/)
+
+    // Start a matching Listen GET DURING the armed attempt and hold it in flight across pagehide
+    cut.nudgeHeldGetsToNextHeld()
+    await expect.poll(() => cut.stats().heldDeadGets, { timeout: 5_000 }).toBeGreaterThanOrEqual(1)
+
+    // Create an unsaved edit so persisted pageshow opens the normal restore prompt instead of auto-reloading immediately
+    await page.evaluate(label => {
+      const id = window._item(label, true)!.id
+      const item = window.__items.find(it => it.id == id) as unknown as { text: string }
+      item.text += ' (unsaved)'
+    }, LABEL)
+
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
+    cut.failHeldDeadGetsNow(400)
+    await expect.poll(() => cut.stats().refusedDeadGets, { timeout: 5_000 }).toBeGreaterThanOrEqual(1)
+    await page.waitForTimeout(400)
+    expect(cut.stats().handshakes, 'no stale pass or Listen reopen after pagehide').toBe(handshakesBefore1)
+    expect(externalPings.length, 'no connectivity ping after pagehide').toBe(pingsBefore1)
+    expect(await page.evaluate(() => window._init_time), 'no reload yet before pageshow').toBe(beforeInit1)
+
+    // Persisted pageshow -> normal restore prompt wins, with no re-arm
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
+    const laterBtn = page.locator('.button.cancel', { hasText: /^Later$/ })
+    const reloadBtn = page.locator('.button.extra', { hasText: /^Reload$/ })
+    await expect(laterBtn, 'restore prompt shows Later').toBeVisible({ timeout: 5_000 })
+    await expect(reloadBtn, 'restore prompt shows Reload').toBeVisible()
+    await expect(page.locator('.background.visible .modal')).toContainText(/restored from the browser's page cache/i)
+    await laterBtn.click()
+    await expect(laterBtn).toBeHidden()
+    const sign = page.locator('.pagehide-note')
+    await expect(sign, 'persistent recovery sign visible after Later').toBeVisible()
+    expect(await page.evaluate(() => window._init_time), 'page stays alive after Later').toBe(beforeInit1)
+    for (const cmd of ['/_wake_trial status', '/_wake_trial on']) {
+      expect(
+        await page.evaluate(c => window._create(c, { command: true, return_alerts: true }), cmd),
+        `after pagehide + pageshow, ${cmd} is rejected`
+      ).toBe('Wake trial requires your signed-in notebook opened at the main address on an iPhone.')
+    }
+    expect(cut.stats().handshakes, 'no re-arm or Listen reopen after pageshow').toBe(handshakesBefore1)
+    expect(externalPings.length, 'still no connectivity ping after pageshow').toBe(pingsBefore1)
+
+    // Deliberate Review & reload brings back a fresh page
+    cut.restoreProxied()
+    await sign.getByRole('button', { name: /^Review & reload$/ }).click()
+    await expect(reloadBtn).toBeVisible()
+    settling = true
+    const load1 = page.waitForEvent('load')
+    await reloadBtn.click().catch(() => {})
+    await load1
+    await waitForApp(page)
+    settling = false
+    await waitForStartupSettled(page)
+    expect(await page.evaluate(() => window._init_time), 'new initialization after deliberate reload').toBeGreaterThan(beforeInit1)
+    expect(
+      await page.evaluate(() => window._create('/_wake_trial status', { command: true, return_alerts: true })),
+      'fresh page after reload starts ON with no result'
+    ).toBe('Wake trial: on. Last armed wake: none.')
+
+    // Part 2: Non-persisted pageshow and focus while OFF must NOT re-enable the trial
+    expect(
+      await page.evaluate(() => window._create('/_wake_trial off', { command: true, return_alerts: true })),
+      'switched off before non-persisted pageshow check'
+    ).toBe('Wake trial: off in this window until reload. Last armed wake: none.')
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('focus'))
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: false }))
+    })
+    expect(
+      await page.evaluate(() => window._create('/_wake_trial status', { command: true, return_alerts: true })),
+      'non-persisted pageshow and focus did not re-enable trial'
+    ).toBe('Wake trial: off in this window until reload. Last armed wake: none.')
+    expect(
+      await page.evaluate(() => window._create('/_wake_trial on', { command: true, return_alerts: true })),
+      're-enabled manually for clean pagehide reload check'
+    ).toBe('Wake trial: on. Last armed wake: none.')
+
+    // Part 3: Clean page (no unsaved edit) with an outstanding armed attempt -> pagehide clears attempt ->
+    // in-flight 400 gets NO stale pass -> persisted pageshow triggers normal reload.
+    await expect.poll(() => cut.stats().hasActiveGet, { timeout: 10_000 }).toBe(true)
+    const beforeInit2 = await page.evaluate(() => window._init_time)
+    await cut.arm()
+    cut.holdForRefusal()
+    await expect.poll(() => cut.stats().heldDeadGets, { timeout: 5_000 }).toBeGreaterThanOrEqual(1)
+    const handshakesBefore2 = cut.stats().handshakes
+    const pingsBefore2 = externalPings.length
+
+    await setVisibility(page, 'hidden')
+    await setVisibility(page, 'visible', 180_000)
+    expect(
+      await page.evaluate(() => window._create('/_wake_trial status', { command: true, return_alerts: true })),
+      'clean page attempt is armed before pagehide'
+    ).toMatch(/^Wake trial: on\. Last armed wake: \d{13} \([^)]+\), pass not used\.$/)
+
+    cut.nudgeHeldGetsToNextHeld()
+    await expect.poll(() => cut.stats().heldDeadGets, { timeout: 5_000 }).toBeGreaterThanOrEqual(1)
+
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
+    cut.failHeldDeadGetsNow(400)
+    await expect.poll(() => cut.stats().refusedDeadGets, { timeout: 5_000 }).toBeGreaterThanOrEqual(1)
+    await page.waitForTimeout(400)
+    expect(cut.stats().handshakes, 'clean page: no stale pass or Listen reopen after pagehide').toBe(handshakesBefore2)
+    expect(externalPings.length, 'clean page: no connectivity ping after pagehide').toBe(pingsBefore2)
+
+    settling = true
+    const load2 = page.waitForEvent('load')
+    await restore(page)
+    await load2
+    cut.restoreProxied()
+    await waitForApp(page)
+    settling = false
+    await waitForStartupSettled(page)
+    expect(await page.evaluate(() => window._init_time), 'clean page: normal reload won on persisted pageshow').toBeGreaterThan(beforeInit2)
+    expect(
+      await page.evaluate(() => window._create('/_wake_trial status', { command: true, return_alerts: true })),
+      'clean page: reloaded page starts ON with no result'
+    ).toBe('Wake trial: on. Last armed wake: none.')
+
+    expect(unexpectedExternal, 'zero unexpected external requests').toEqual([])
+    expect(pageErrors, 'zero pageerrors').toEqual([])
+    expect(jsConsoleErrors, 'zero JS console errors').toEqual([])
+    expect(unexpectedResourceErrors, 'zero unexpected resource errors').toEqual([])
+  } finally {
+    await cut.stop().catch(() => {})
+    await context.close().catch(() => {})
+    try {
+      await firestore().collection('items').doc(itemId).delete()
+    } catch {
+      cleanupRefusals++
     }
   }
   expect(cleanupRefusals, 'server-side fixture cleanup had zero refusals').toBe(0)

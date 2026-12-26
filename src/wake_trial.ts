@@ -1,21 +1,40 @@
 // Single-pass wake trial for the Firestore Listen backchannel (controller starts off; route
-// enables once after confirmed owner sign-in in the iPhone app, off in this window until reload).
+// enables once after confirmed owner sign-in at the main address on an iPhone, off in this window until reload).
 // Kept independent of wake_trace.ts (no six-line cap, no removal date, strict SID/database tracking)
 // and of fetch_policy.ts (initial AID=0, Write, POST, auth, and proxy rules stay untouched).
 // Adds zero timers, zero storage writes, zero network requests, and zero publications.
 
 import { EMULATOR_FIRESTORE_ORIGIN, PROD_FIRESTORE_ORIGIN } from './fetch_policy.js'
-import { RESUME_PROBE_AFTER_MS, WAKE_NUDGE_AFTER_MS, type WakeNudgeAction } from './page_lifecycle.js'
+import { RESUME_PROBE_AFTER_MS, WAKE_NUDGE_AFTER_MS, wakeNudgePhoneApp, type WakeNudgeAction } from './page_lifecycle.js'
+import { isAllowedNativeSignInUrl } from './signin_trial.js'
 
 export const WAKE_TRIAL_WINDOW_MS = 5_000
 export const WAKE_TRIAL_MIN_HIDE_MS = WAKE_NUDGE_AFTER_MS
 export const WAKE_TRIAL_MAX_HIDE_MS = RESUME_PROBE_AFTER_MS
 
+export type WakeTrialLoadFacts = {
+  readonly platform: unknown
+  readonly isTopLevel: boolean
+  readonly fixed: boolean
+  readonly sharedOrigin: boolean
+  readonly href: string
+}
+
+export function isWakeTrialLoadEligible(facts: WakeTrialLoadFacts): boolean {
+  return (
+    wakeNudgePhoneApp({ platform: facts.platform }) &&
+    facts.isTopLevel === true &&
+    facts.fixed === false &&
+    facts.sharedOrigin === false &&
+    isAllowedNativeSignInUrl(facts.href)
+  )
+}
+
 export type WakeTrialCommand = 'on' | 'off' | 'status' | 'invalid'
 
 export const WAKE_TRIAL_MESSAGES = Object.freeze({
   invalidSyntax: 'Use /_wake_trial on, /_wake_trial off or /_wake_trial status.',
-  requiresApp: 'Wake trial requires your signed-in notebook in the Mind.Page iPhone app.',
+  requiresApp: 'Wake trial requires your signed-in notebook opened at the main address on an iPhone.',
 })
 
 export type WakeTrialResult = {

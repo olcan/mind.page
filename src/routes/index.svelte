@@ -5905,11 +5905,23 @@
       fn(wakeTrace)
     } catch {}
   }
-  const isIPhoneAtLoad = isClient && wakeNudgePhoneApp({ platform: navigator.platform })
+  const wakeTrialEligibleAtLoad = isClient && (() => {
+    try {
+      return isWakeTrialLoadEligible({
+        platform: navigator.platform,
+        isTopLevel: window.self === window.top,
+        fixed,
+        sharedOrigin: isSharedOrigin(location.hostname),
+        href: location.href,
+      })
+    } catch {
+      return false
+    }
+  })()
   const wakeTrialProjectId = isClient && typeof firebase?.options?.projectId === 'string' && firebase.options.projectId ? firebase.options.projectId : null
   const wakeTrialDatabase = wakeTrialProjectId ? `projects/${wakeTrialProjectId}/databases/(default)` : null
   const isWakeTrialContext = (): boolean => {
-    if (!isClient || !nativeShellAtLoad || !isIPhoneAtLoad) return false
+    if (!wakeTrialEligibleAtLoad) return false
     if (document.defaultView !== window || !wakeNudgePhoneApp({ platform: navigator.platform })) return false
     const auth = getAuth ? getAuth(firebase) : null
     if (!auth || !authStateReceived) return false
@@ -5918,7 +5930,7 @@
     return !signingIn && !signingOut && !signedOut && !(window as unknown as RelayWindowLike)._notification_account_left &&
       !ingressStopped && !pageRecovering() && !clearingFirestoreCache && !firestore_shutdown_prompted && !nativeNeedsReload
   }
-  const wakeTrial = isClient && nativeShellAtLoad && isIPhoneAtLoad
+  const wakeTrial = wakeTrialEligibleAtLoad
     ? createWakeTrial({
         usingEmulators: isEmulatorLocation(location.hostname, location.port),
         appDatabase: wakeTrialDatabase,
@@ -12213,7 +12225,7 @@
   import { isEmulatorLocation } from '../e2e_lanes.js'
   import { matchAuthRefusalTarget, maybePassThroughAuthRefusal, parseFetchTarget, resolveFetchMethod, shouldPassThroughFetchError } from '../fetch_policy'
   import { createWakeTrace, type WakeTrace, type WakeTraceFetchHandle } from '../wake_trace'
-  import { WAKE_TRIAL_MESSAGES, createWakeTrial, parseWakeTrialCommand, type WakeTrialFetchHandle } from '../wake_trial'
+  import { WAKE_TRIAL_MESSAGES, createWakeTrial, isWakeTrialLoadEligible, parseWakeTrialCommand, type WakeTrialFetchHandle } from '../wake_trial'
   import { buildSignInTrialUrl, createNativeAuthId, isAllowedNativeSignInUrl, isPromiseLike, nativeSignInFailureMessage, parseNativeSignInReply, readNativeAuthHandler, resolveSignInConfig, resolveStartupAuthState, safeAuthErrorCode, type NativeAuthErrorWord, type NativeAuthHandler, type SignInConfig, type SignInParamValue } from '../signin_trial'
   import { createDeleteHoldController, holdOwnerDelete } from '../delete_hold'
   import { freeChildSuffix, freeName, labeledText, nameLabel, nameRefusal } from '../item_name'
