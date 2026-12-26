@@ -138,6 +138,7 @@ function buildRouteFetchWrapper(opts: {
   href: string
   usingEmulators: boolean
   wakeTrace: { onFetchStart: (target: URL | null, method: string, usingEmulators: boolean) => WakeTraceFetchHandle | null } | null
+  wakeTrial?: { onFetchStart: (target: URL | null, method: string, usingEmulators: boolean) => { onResponse: (resp: Response) => boolean } | null } | null
   proxySecret?: string | null
   currentRefreshToken?: string | null
 }): RouteFetchWrapperHarness {
@@ -153,6 +154,7 @@ function buildRouteFetchWrapper(opts: {
     'proxySecretFor',
     'PROXY_OPT_IN_HEADER',
     'wakeTrace',
+    'wakeTrial',
     'shouldPassThroughFetchError',
     'maybePassThroughAuthRefusal',
     'getAuth',
@@ -173,6 +175,7 @@ function buildRouteFetchWrapper(opts: {
         : null,
     'X-MindPage-Proxy-Secret',
     opts.wakeTrace,
+    opts.wakeTrial ?? null,
     shouldPassThroughFetchError,
     maybePassThroughAuthRefusal,
     () => ({

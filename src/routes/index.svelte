@@ -5777,6 +5777,7 @@
     triggerNativeReload(passive)
   }
   function recover(action: 'reload' | 'prompt', stamp: () => void, message: string, note?: string) {
+    wakeTrial?.cancel()
     if (isNativeGuarded()) {
       if (action == 'reload') {
         if (nativeNeedsReload) try { stamp() } catch {}
@@ -5858,6 +5859,7 @@
         stamp: () => {}, log: true,
         message: 'The browser put this window away and brought it back. Its local data store may have shut down, so changes may no longer arrive and edits may no longer be saved. Copy any unsaved edits, then reload.',
       }
+      wakeTrial?.cancel()
       syncSign.onRecovery()
       updateSyncSign()
       if (action == 'warn') openRecoveryPrompt()
@@ -5898,6 +5900,29 @@
       fn(wakeTrace)
     } catch {}
   }
+  const isIPhoneAtLoad = isClient && wakeNudgePhoneApp({ platform: navigator.platform })
+  const wakeTrialProjectId = isClient && typeof firebase?.options?.projectId === 'string' && firebase.options.projectId ? firebase.options.projectId : null
+  const wakeTrialDatabase = wakeTrialProjectId ? `projects/${wakeTrialProjectId}/databases/(default)` : null
+  const isWakeTrialContext = (): boolean => {
+    if (!isClient || !nativeShellAtLoad || !isIPhoneAtLoad) return false
+    if (document.defaultView !== window || !wakeNudgePhoneApp({ platform: navigator.platform })) return false
+    const auth = getAuth ? getAuth(firebase) : null
+    if (!auth || !authStateReceived) return false
+    if (confirmedUid !== PUBLISHER_UID || auth.currentUser?.uid !== PUBLISHER_UID || (user?.uid ?? null) !== PUBLISHER_UID) return false
+    if (!signedin || fixed || isSharedOrigin(hostname) || admin || anonymous || readonly) return false
+    return !signingIn && !signingOut && !signedOut && !(window as unknown as RelayWindowLike)._notification_account_left &&
+      !ingressStopped && !pageRecovering() && !clearingFirestoreCache && !firestore_shutdown_prompted && !nativeNeedsReload
+  }
+  const wakeTrial = isClient && nativeShellAtLoad && isIPhoneAtLoad
+    ? createWakeTrial({
+        usingEmulators: isEmulatorLocation(location.hostname, location.port),
+        appDatabase: wakeTrialDatabase,
+        initialHidden: document.visibilityState == 'hidden',
+        isEligibleContext: isWakeTrialContext,
+        isVisible: () => document.visibilityState == 'visible',
+        isOnline: () => navigator.onLine,
+      })
+    : null
   const ownWrites = createOwnWriteTracker()
   const pageRecovering = () => pageReturn.hasPendingHide() || !!recoveryPrompt || reloading || reloading_after_restore
   let syncSignState: SyncSignState | null = null
@@ -5989,6 +6014,7 @@
     },
     onPublish: updateInstance,
     onRestart: now => {
+      wakeTrial?.onNetworkRestart()
       lastWakeRestartAt = now
       // Firestore's BrowserConnectivityMonitor listens on window `online` and calls restartNetwork
       // (OnlineState.Unknown, backoff reset; synchronous with restartFacts so no await sits between)
@@ -6010,6 +6036,7 @@
   function onVisibilityChange() {
     const visAt = Date.now()
     noteWake(t => t.onVisibility(document.visibilityState == 'hidden'))
+    if (document.visibilityState == 'hidden') wakeTrial?.onHidden()
     if (document.visibilityState == 'hidden') faultNotes.hidden()
     else faultNotes.visible()
     if (document.visibilityState == 'hidden') {
@@ -6023,6 +6050,7 @@
     lastChangeController.onVisibilityChange()
     if (document.visibilityState == 'visible') pushController.onVisibleReturn()
     if (!instance) {
+      if (document.visibilityState != 'hidden') wakeTrial?.onVisibleReturn()
       if (document.visibilityState == 'visible') syncSign.setOnline(navigator.onLine)
       updateSyncSign()
       return
@@ -6050,6 +6078,17 @@
     // target record with an old sequence number, which GC can evict before primary takes it up
     const readAt = Date.now()
     const read = nudge != 'none' ? rawGetDocFromServer(doc(collection(getFirestore(firebase), 'items'))) : undefined
+    wakeTrial?.onVisibleReturn({
+      wakeTime: visAt,
+      hiddenMs,
+      online: navigator.onLine,
+      visible: document.visibilityState == 'visible',
+      nudge,
+      dueProbe: !!due,
+      recovering: pageRecovering(),
+      stopped: ingressStopped,
+      read,
+    })
     if (read) syncSign.onWakeStart(read)
     if (due) void probeLiveness(due, read)
     if (read) {
@@ -6061,6 +6100,7 @@
   }
   function onOnline() {
     if (nudgingOnline) return
+    wakeTrial?.onNetworkRestart()
     syncSign.setOnline(true)
     lastWakeRestartAt = Date.now() // real `online` restarts Firestore streams too: counts toward cooldown
     // after the grace the SDK needs to restart its streams (a read issued at once fails fast);
@@ -6072,6 +6112,7 @@
     }, RESUME_ONLINE_GRACE_MS)
   }
   function onOffline() {
+    wakeTrial?.onOffline()
     noteWake(t => t.onCancel('off'))
     resumeSchedule.invalidate() // a pending attempt's read can only fail or time out now; the check stays
     wakeNudge.cancel()
@@ -6087,6 +6128,7 @@
   async function probeLiveness(hiddenMs: number, sharedRead?: Promise<unknown>): Promise<ProbeOutcome | 'stale'> {
     if (!instanceId) return 'error' // before sign-in there is no record to read (and no stream to lose)
     if (!sharedRead) {
+      wakeTrial?.cancel()
       noteWake(t => t.onCancel('can'))
       wakeNudge.cancel() // standalone probe takes over: drop any older nudge before starting a new check
     }
@@ -6270,6 +6312,7 @@
 
   function resetUser(clearCachedUser = true) {
     clearDeleteHolds()
+    wakeTrial?.clear()
     setOwnCaret('off')
     lastChangeController.reset()
     user = null
@@ -6288,6 +6331,7 @@
   let clearingFirestoreCache = false // suppresses shutdown prompt (see firebase.onLog) in this tab
   async function clearFirestoreCache(timeout = 5000) {
     clearDeleteHolds()
+    wakeTrial?.cancel()
     clearingFirestoreCache = true
     try {
       const db = getFirestore(firebase)
@@ -6313,6 +6357,7 @@
     if (useNativeShellUi) cancelWaitingNativeSignIn()
     if (window.sessionStorage.getItem('mindpage_signin_pending')) console.warn('signing out while signin pending ...')
     signingOut = true
+    wakeTrial?.clear()
     pushController.onSignOut()
     if (useNativeShellUi) { dropUnsavedNotice(); modal?.close() }
 
@@ -6789,6 +6834,7 @@
       window.removeEventListener(NATIVE_PUSH_EVENT, onNativePushChange)
       window.removeEventListener(NATIVE_PUSH_TAP_EVENT, onNativePushTap)
     }
+    wakeTrial?.clear()
     pushController.onPageDeparture()
     syncSign.destroy()
     syncInSyncUnsub?.()
@@ -8400,6 +8446,15 @@
         clearMindbox()
         const run = pushCmd === 'off' ? pushController.disableExplicit() : pushController.status()
         return (window['_mindbox_return'] = run.then(msg => (msg ? alert(msg) : undefined), () => alert(pushCmd === 'off' ? PUSH_MESSAGES.stopFailed : formatPushStatus('unknown', 'unverified'))))
+      }
+      const wakeTrialCmd = parseWakeTrialCommand(text)
+      if (wakeTrialCmd !== null) {
+        if (wakeTrialCmd === 'invalid') return alert(WAKE_TRIAL_MESSAGES.invalidSyntax)
+        if (!wakeTrial || !isWakeTrialContext()) return alert(WAKE_TRIAL_MESSAGES.requiresApp)
+        if (!isTrustedPushOnSubmission(mindbox, e, return_alerts)) return alert(WAKE_TRIAL_MESSAGES.useCreateInMindbox)
+        clearMindbox()
+        const res = wakeTrialCmd === 'status' ? wakeTrial.status() : wakeTrial.setEnabled(wakeTrialCmd === 'on')
+        return alert(res.status)
       }
       switch (text.trim()) {
         case '/_clear_cache': {
@@ -12137,6 +12192,7 @@
   import { isEmulatorLocation } from '../e2e_lanes.js'
   import { matchAuthRefusalTarget, maybePassThroughAuthRefusal, parseFetchTarget, resolveFetchMethod, shouldPassThroughFetchError } from '../fetch_policy'
   import { createWakeTrace, type WakeTrace, type WakeTraceFetchHandle } from '../wake_trace'
+  import { WAKE_TRIAL_MESSAGES, createWakeTrial, parseWakeTrialCommand, type WakeTrialFetchHandle } from '../wake_trial'
   import { buildSignInTrialUrl, createNativeAuthId, isAllowedNativeSignInUrl, isPromiseLike, nativeSignInFailureMessage, parseNativeSignInReply, readNativeAuthHandler, resolveSignInConfig, resolveStartupAuthState, safeAuthErrorCode, type NativeAuthErrorWord, type NativeAuthHandler, type SignInConfig, type SignInParamValue } from '../signin_trial'
   import { createDeleteHoldController, holdOwnerDelete } from '../delete_hold'
   import { freeChildSuffix, freeName, labeledText, nameLabel, nameRefusal } from '../item_name'
@@ -12556,6 +12612,7 @@
     if (ingressStopped) return // first false-to-true transition only
     ingressStopped = true
     window['_server_current'] = false // no further application will land (see src/live_signal.ts)
+    wakeTrial?.onStop()
     syncSign.onStop()
     serverCheck?.stop()
     pushController.onIngressStop()
@@ -13950,6 +14007,7 @@
             // a canceled reload leaves later auth transitions active.
             scrollerRemembered = false
             console.warn('auth state modified, reloading ...')
+            wakeTrial?.cancel()
             pushController.invalidateWork()
             externalWorkAtRisk = externalWorkAtRisk || hasDepartureWork()
             void reloadAfterExternalAuth?.(authUser?.uid ?? null)
@@ -13959,6 +14017,7 @@
           // reconcile the origin-shared notification account record against the confirmed Firebase
           // uid (never the acting `anonymous` user in admin mode) before any redirect or reset
           confirmedUid = authUser?.uid ?? null
+          if (confirmedUid !== PUBLISHER_UID) wakeTrial?.clear()
           pushController.onFirstAuthResolved(confirmedUid)
           reloadAfterExternalAuth = createExternalAuthReloader({
             storage: localStorage,
@@ -13967,6 +14026,7 @@
             invalidateKeys: () => invalidateKeyState('external auth transition'),
             onAccountLeft: () => {
               clearDeleteHolds()
+              wakeTrial?.clear()
               if (confirmedUid === PUBLISHER_UID) pushController.onAccountDeparture()
               const leavePublisher = !ownCaretLeft && confirmedUid === PUBLISHER_UID
               ownCaretLeft = true
@@ -16665,6 +16725,10 @@
       try {
         traceReq = wakeTrace?.onFetchStart(target, method, usingEmulators) ?? null
       } catch {}
+      let trialReq: WakeTrialFetchHandle | null = null
+      try {
+        trialReq = wakeTrial?.onFetchStart(target, method, usingEmulators) ?? null
+      } catch {}
       let resp: Response
       try {
         resp = await _fetch(input, init, ...rest)
@@ -16682,6 +16746,11 @@
         // so WebChannel reopens a dead brand-new SID immediately instead of retrying for 15-45 s;
         // narrow Auth 400 invalidations are checked below; everything else stays thrown
         if (shouldPassThroughFetchError(target, method, resp.status, usingEmulators)) return resp
+        let passTrial = false
+        try {
+          passTrial = trialReq?.onResponse(resp) === true
+        } catch {}
+        if (passTrial) return resp
         if (authEndpoint && resp.status === 400) {
           const authResp = await maybePassThroughAuthRefusal(resp, authEndpoint, authReqBody, () => {
             const u = getAuth(firebase).currentUser
@@ -17179,7 +17248,7 @@
     updateSyncSign()
   }}
   on:pagehide={onNativeSignInPageHide}
-  on:pagehide={() => pushController.onPageDeparture()}
+  on:pagehide={() => { wakeTrial?.clear(); pushController.onPageDeparture() }}
   on:pagehide={e => { pageReturn.onPageHide(e.persisted); if (pageReturn.hasPendingHide()) syncSign.onRecovery(); updateSyncSign() }}
   on:pagehide={dropUnsavedNotice}
   on:pagehide={retireReturn}

@@ -1516,8 +1516,10 @@ function parseWebChannelPayloads(postData: string | null): Record<string, any>[]
 // Holds a loaded Listen WebChannel's open backchannel GET without bytes and blocks every later
 // request of that channel (same SID), with no `offline` or `online` event, while letting any new
 // channel (handshake without SID or a fresh SID) through once `release()` is called
-async function installSilentCut(page: Page) {
+async function installSilentCut(page: Page, opts?: { proxyFresh?: boolean }) {
+  const proxyFresh = opts?.proxyFresh === true
   const pattern = /Firestore\/Listen\/channel/
+  let refusedDeadGetCb: ((count: number, url: string) => void) | null = null
   let currentSid: string | null = null
   let deadSid: string | null = null
   let armed = false
@@ -1587,6 +1589,7 @@ async function installSilentCut(page: Page) {
         return
       }
       if (armed && failNewHandshakes && !sid) {
+        failedHandshakes++
         const origin = req.headers()['origin'] || new URL(page.url()).origin
         return route
           .fulfill({ status: 503, headers: { 'access-control-allow-origin': origin, 'access-control-allow-credentials': 'true' }, body: '' })
@@ -1623,6 +1626,7 @@ async function installSilentCut(page: Page) {
     if (armed && sid === deadSid) {
       if (refuseDeadGetStatus !== null && params.get('RID') === 'rpc') {
         refusedDeadGets++
+        refusedDeadGetCb?.(refusedDeadGets, url)
         const origin = req.headers()['origin'] || new URL(page.url()).origin
         return route
           .fulfill({
@@ -1651,7 +1655,7 @@ async function installSilentCut(page: Page) {
       }
       return route.continue().catch(() => {})
     }
-    if (armed && released) return route.continue().catch(() => {})
+    if (armed && released && !proxyFresh) return route.continue().catch(() => {})
     if (armed && !released) {
       heldNewRoutes.push(route)
       return
@@ -1793,6 +1797,7 @@ async function installSilentCut(page: Page) {
       ])
     },
     failNew() {
+      failedHandshakes = 0
       failNewHandshakes = true
       stallNewAfterOpen = false
       stalledNewSid = null
@@ -1891,7 +1896,10 @@ async function installSilentCut(page: Page) {
       deadSid = null
       for (const r of [...heldDeadRoutes.splice(0), ...heldNewRoutes.splice(0)]) void r.continue().catch(() => {})
     },
-    stats: () => ({ deadSid, currentSid, hasActiveGet: activeGet !== null, handshakes, stalledNewSid, refusedDeadGets }),
+    onRefusedDeadGet(cb: ((count: number, url: string) => void) | null) {
+      refusedDeadGetCb = cb
+    },
+    stats: () => ({ deadSid, currentSid, hasActiveGet: activeGet !== null, handshakes, failedHandshakes, stalledNewSid, refusedDeadGets }),
     async stop() {
       stopped = true
       if (activeGet) {
@@ -2409,6 +2417,8 @@ async function installWriteAckHold(page: Page, target: string | ((docName: strin
       for (const fn of flushHolders.splice(0)) fn()
     },
     posts: () => itemWritePosts,
+    currentSid: () => currentSid,
+    heldSid: () => heldSid,
     async stop() {
       stopped = true
       for (const r of activeReqs) r.destroy()
@@ -7556,4 +7566,451 @@ test('early _warn_diagnostic parser stub hands off to the locked route hook and 
       delete (window as any).__e2e_old_stub
     }).catch(() => {})
   }
+})
+
+test('wake trial: owner shell single-pass Listen GET 400 recovery with held write, changed reply, off controls, failed replacement, hidden confirmation, and peer safety (Body and Page)', async ({
+  browser,
+  browserName,
+}) => {
+  test.setTimeout(240_000)
+  const secret = secretFor(ADMIN, 'sync-sign-look-secret')
+  const { decryptWithSecret, encryptWithSecret } = await import('../../src/crypto.js')
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
+  const projectId = laneProjectId()
+  const oneByOnePng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII',
+    'base64'
+  )
+
+  const writeOwnerItem = async (id: string, textBody: string) => {
+    const time = Date.now()
+    const cipher = await encryptWithSecret(JSON.stringify({ time, attr: null, text: textBody }), secret)
+    await firestore().collection('items').doc(id).set({ user: ADMIN.uid, time, text: null, attr: null, cipher })
+  }
+  const serverText = async (id: string) => {
+    const snap = await firestore().doc(`items/${id}`).get()
+    expect(snap.exists, `item ${id} exists on server`).toBe(true)
+    return JSON.parse(await decryptWithSecret(snap.data()!.cipher, secret)).text as string
+  }
+  const runMindboxCmd = async (page: Page, cmd: string) => {
+    const signBtn = page.locator('.sync-sign .sync-sign-dismiss')
+    if (await signBtn.isVisible().catch(() => false)) {
+      await signBtn.click().catch(() => {})
+      await expect(page.locator('.sync-sign')).toHaveCount(0, { timeout: 5_000 })
+    }
+    if ((await page.evaluate(() => document.activeElement?.id)) !== 'textarea-mindbox') {
+      await focusMindbox(page)
+    }
+    await mindbox(page).fill(cmd)
+    await page.locator('.header-container .button.create').click()
+    const modal = page.locator('.background.visible .modal')
+    await expect(modal, `${cmd}: modal opens`).toBeVisible({ timeout: 10_000 })
+    const msg = (await modal.innerText()).trim()
+    await page.keyboard.press('Escape')
+    await expect(page.locator('.background.visible'), `${cmd}: modal closes`).toBeHidden({ timeout: 10_000 })
+    return msg
+  }
+
+  const createdIds: string[] = []
+  let cleanupRefusals = 0
+
+  try {
+    for (const layout of ['body', 'page'] as const) {
+      const suffix = `${layout}_${Date.now()}`
+      const itemId = `e2e_wt_write_${suffix}`
+      const replyId = `e2e_wt_reply_${suffix}`
+      const hiddenOwnerId = `e2e_wt_hidden_${suffix}`
+      const peerItemId = `e2e_wt_peer_${suffix}`
+      const LABEL = `#${itemId}`
+      const REPLY_LABEL = `#${replyId}`
+      const HIDDEN_LABEL = `#${hiddenOwnerId}`
+      const PEER_LABEL = `#${peerItemId}`
+      const HIDDEN_STORE = `global_store_${hiddenOwnerId}`
+      const INITIAL = `${LABEL}\ninitial`
+      const X = `${LABEL}\nclient edit X`
+      const Y = `${LABEL}\nother writer edit Y`
+      const REPLY_V1_LINE = 'reply v1'
+      const REPLY_V2_LINE = 'reply v2 arrived'
+      const REPLY_V1 = `${REPLY_LABEL} #_pin\n${REPLY_V1_LINE}`
+      const REPLY_V2 = `${REPLY_LABEL} #_pin\n${REPLY_V2_LINE}`
+      const REPLY_V3 = `${REPLY_LABEL} #_pin\nreply v3 after recovery`
+      const HIDDEN_TEXT = `${HIDDEN_LABEL}\nhidden store owner`
+      const PEER_V1 = `${PEER_LABEL}\npeer v1`
+      const PEER_V2 = `${PEER_LABEL}\npeer v2 saved`
+
+      await writeOwnerItem(itemId, INITIAL)
+      await writeOwnerItem(replyId, REPLY_V1)
+      await writeOwnerItem(hiddenOwnerId, HIDDEN_TEXT)
+      await writeOwnerItem(peerItemId, PEER_V1)
+      createdIds.push(itemId, replyId, hiddenOwnerId, peerItemId)
+
+      const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 })
+      const externalPings: string[] = []
+      const unexpectedExternal: string[] = []
+      await context.route(/^https?:\/\/(?!(?:[\w-]+\.)*localhost|127\.0\.0\.1)/, route => {
+        const req = route.request()
+        const url = req.url()
+        if (/^https?:\/\/www\.google\.com\/images\/cleardot\.gif(?:\?|$)/.test(url)) {
+          externalPings.push(url)
+          return route.fulfill({ status: 200, contentType: 'image/png', body: oneByOnePng })
+        }
+        if (req.resourceType() === 'image') {
+          return route.fulfill({ status: 200, contentType: 'image/png', body: oneByOnePng })
+        }
+        if (url.startsWith('https://fonts.googleapis.com/')) {
+          return route.fulfill({ status: 200, contentType: 'text/css', body: '' })
+        }
+        if (url.startsWith('https://apis.google.com/js/api.js')) {
+          return route.abort()
+        }
+        unexpectedExternal.push(`${req.method()} ${url}`)
+        return route.abort()
+      })
+
+      await context.addInitScript(
+        ([sec, uid, prefKey, wantPage]) => {
+          Object.defineProperty(navigator, 'platform', { get: () => 'iPhone', configurable: true })
+          Object.defineProperty(navigator, 'standalone', { get: () => false, configurable: true })
+          Object.defineProperty(window, 'webkit', {
+            value: { messageHandlers: { mindPageAuthV1: { postMessage: () => Promise.resolve({ error: 'cancelled' }) } } },
+            configurable: true,
+          })
+          localStorage.setItem('mindpage_secret', sec)
+          localStorage.setItem('mindpage_kdf', 'off')
+          localStorage.setItem('mindpage_user', JSON.stringify({ uid }))
+          if (wantPage) {
+            localStorage.setItem(prefKey, JSON.stringify({ v: 1, hideTopEdge: false, hideModalBackdrop: false, attempt: null }))
+          } else {
+            localStorage.removeItem(prefKey)
+          }
+        },
+        [secret, ADMIN.uid, SCROLLER_PREF_KEY, layout === 'page'] as const
+      )
+
+      const page = await context.newPage()
+      let settling = false
+      let allowFailedReplacement503 = false
+      const pageErrors: string[] = []
+      const jsConsoleErrors: string[] = []
+      const unexpectedResourceErrors: string[] = []
+      const attachLogChecks = (p: Page, tag: string) => {
+        p.on('dialog', d => void (d.type() === 'beforeunload' ? d.accept() : d.dismiss()))
+        p.on('pageerror', e => void (!isWebKitReloadAbort(browserName, () => settling, e) && pageErrors.push(`${tag}: ${e.message}`)))
+        p.on('console', msg => {
+          if (msg.type() !== 'error') return
+          const loc = msg.location()
+          if (msg.args().length > 0) {
+            if (allowFailedReplacement503 && msg.text().includes(`persisting hidden item '${HIDDEN_STORE}' failed:`)) {
+              return
+            }
+            jsConsoleErrors.push(`${tag}: ${msg.text()}`)
+            return
+          }
+          if (isEmulatorChannel400({ text: msg.text(), location: loc, argsCount: 0 }, { emulatorHost, projectId })) return
+          if (
+            msg.text().includes('status of 400') &&
+            loc.url.startsWith(`http://${emulatorHost}/google.firestore.v1.Firestore/`) &&
+            loc.url.includes('RID=rpc')
+          ) {
+            return
+          }
+          if (
+            allowFailedReplacement503 &&
+            msg.text().includes('503') &&
+            loc.url.startsWith(`http://${emulatorHost}/google.firestore.v1.Firestore/Listen/channel`)
+          ) {
+            return
+          }
+          if (browserName === 'webkit' && msg.text().startsWith('Failed to preconnect to https://fonts.gstatic.com/')) {
+            return
+          }
+          unexpectedResourceErrors.push(`${tag}: ${loc.url ? `${msg.text()} (${loc.url})` : msg.text()}`)
+        })
+      }
+      attachLogChecks(page, 'p1')
+
+      const cut = await installSilentCut(page, { proxyFresh: true })
+      const writeAck = await installWriteAckHold(page, itemId, true)
+
+      let page2: Page | null = null
+      try {
+        settling = true
+        await loadUser(page, ADMIN)
+        await waitForApp(page)
+        if (layout === 'page') {
+          await page.reload()
+          await waitForApp(page)
+        }
+        settling = false
+        await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', LABEL), { timeout: 15_000 }).toBe(INITIAL)
+        await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', REPLY_LABEL), { timeout: 15_000 }).toBe(REPLY_V1)
+        await waitForStartupSettled(page)
+        expect(await page.evaluate(() => window._scroller_mode), `${layout}: p1 window._scroller_mode`).toBe(layout)
+        expect(
+          await page.evaluate(() => ({
+            platform: navigator.platform,
+            standalone: (navigator as { standalone?: unknown }).standalone,
+            hasPush: !!(window as unknown as { webkit?: { messageHandlers?: { mindPagePushV1?: unknown; mindPagePushV2?: unknown } } }).webkit?.messageHandlers?.mindPagePushV1,
+          })),
+          `${layout}: owner shell context with standalone=false and no push bridge`
+        ).toEqual({ platform: 'iPhone', standalone: false, hasPush: false })
+
+        // Peer window in same context (shared multi-tab connection, w=2)
+        page2 = await context.newPage()
+        attachLogChecks(page2, 'p2')
+        settling = true
+        await page2.goto('/')
+        await waitForApp(page2)
+        settling = false
+        await expect.poll(() => page2!.evaluate(l => window._item(l, true)?.text ?? '', REPLY_LABEL), { timeout: 15_000 }).toBe(REPLY_V1)
+        expect(await page2.evaluate(() => window._scroller_mode), `${layout}: p2 window._scroller_mode`).toBe(layout)
+
+        const beforeInit = await page.evaluate(() => window._init_time)
+        const beforeInit2 = await page2.evaluate(() => window._init_time)
+        await page.evaluate(() => {
+          ;(window as unknown as { __e2e_online_dispatches?: number }).__e2e_online_dispatches = 0
+          window.addEventListener('online', () => {
+            const w = window as unknown as { __e2e_online_dispatches?: number }
+            w.__e2e_online_dispatches = (w.__e2e_online_dispatches ?? 0) + 1
+          })
+        })
+
+        // Phase A: Default OFF and untrusted submission rejection
+        expect(
+          await page.evaluate(() => window._create('/_wake_trial on', { command: true, return_alerts: true })),
+          `${layout}: untrusted _create rejected`
+        ).toBe('Use Create in the MindBox to run /_wake_trial.')
+        const statusDefault = await runMindboxCmd(page, '/_wake_trial status')
+        expect(statusDefault, `${layout}: default OFF status`).toContain('Wake trial: off. Last armed wake: none.')
+        await expect(mindbox(page), `${layout}: MindBox cleared after status`).toHaveValue('')
+        const offWakeTime = await page.evaluate(() => window._wake_nudge?.time ?? 0)
+
+        // Phase B: Switch ON -> held Write ACK + changed reply + single-pass Listen GET 400 recovery
+        const onMsg = await runMindboxCmd(page, '/_wake_trial on')
+        expect(onMsg, `${layout}: enabled in this document`).toContain('Wake trial: on (this document only). Last armed wake: none.')
+        await expect(mindbox(page), `${layout}: MindBox cleared after on`).toHaveValue('')
+        await expect.poll(() => cut.stats().hasActiveGet, { timeout: 10_000 }).toBe(true)
+
+        const writeSidBefore = writeAck.currentSid()
+        expect(writeSidBefore, `${layout}: Write channel SID established before hold`).toBeTruthy()
+        writeAck.hold()
+        await page.evaluate(([l, t]) => void window._item(l, true)!.write(t, ''), [LABEL, X] as const)
+        await expect.poll(() => serverText(itemId), { timeout: 10_000 }).toBe(X)
+        expect(await saveState(page, LABEL), `${layout}: client save still awaiting held Write ACK`).toEqual({
+          saving: true,
+          savedText: INITIAL,
+        })
+        expect(writeAck.posts(), `${layout}: X sent once so far`).toBe(1)
+
+        // Establish the Listen cut BEFORE either external edit so the old Listen cannot deliver Y or V2 before hide
+        await cut.arm()
+        cut.holdForRefusal()
+        const onDeadSid = cut.stats().deadSid
+        const handshakesBefore = cut.stats().handshakes
+        expect(onDeadSid, `${layout}: captured pre-hide Listen SID for ON recovery`).toBeTruthy()
+
+        let failOnSecondOldGet!: (err: Error) => void
+        const secondOldGetGuard = new Promise<never>((_, reject) => {
+          failOnSecondOldGet = reject
+        })
+        cut.onRefusedDeadGet((count, url) => {
+          if (count >= 2) {
+            failOnSecondOldGet(new Error(`${layout}: dispatched ${count} old-SID Listen GETs while wake trial ON (${url})`))
+          }
+        })
+        const raceGuard = async <T>(p: Promise<T>): Promise<T> => Promise.race([p, secondOldGetGuard])
+        const replyBody = (p: Page) =>
+          p.locator(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${replyId}"] .item > .content`)
+
+        await setVisibility(page, 'hidden')
+        await writeOwnerItem(itemId, Y)
+        await writeOwnerItem(replyId, REPLY_V2)
+
+        // Both windows must still hold V1 (unseen V2) before the wake return and refusal
+        expect(await page.evaluate(l => window._item(l, true)?.text ?? '', REPLY_LABEL), `${layout}: p1 model still V1 before wake`).toBe(REPLY_V1)
+        expect(await page2!.evaluate(l => window._item(l, true)?.text ?? '', REPLY_LABEL), `${layout}: p2 model still V1 before wake`).toBe(REPLY_V1)
+        await expect(replyBody(page), `${layout}: p1 rendered reply still V1 before wake`).toContainText(REPLY_V1_LINE)
+        await expect(replyBody(page), `${layout}: p1 rendered reply does not show V2 before wake`).not.toContainText(REPLY_V2_LINE)
+        await expect(replyBody(page2!), `${layout}: p2 rendered reply still V1 before wake`).toContainText(REPLY_V1_LINE)
+        await expect(replyBody(page2!), `${layout}: p2 rendered reply does not show V2 before wake`).not.toContainText(REPLY_V2_LINE)
+
+        await setVisibility(page, 'visible', 180_000)
+        cut.refuseHeldGets(400)
+
+        // Require fresh Listen, successful read, and rendered + visible V2 reply (plus model checks) on p1 and peer p2 BEFORE releasing Write ACK
+        await raceGuard(expect.poll(() => cut.stats().handshakes, { timeout: 10_000 }).toBeGreaterThan(handshakesBefore))
+        await raceGuard(
+          expect.poll(() => cut.stats().currentSid, { timeout: 10_000 }).not.toBe(onDeadSid)
+        )
+        await raceGuard(
+          expect
+            .poll(
+              () =>
+                page.evaluate(prev => {
+                  const n = window._wake_nudge
+                  if (!n || n.time <= prev) return null
+                  if (n.outcome === 'ok') return 'ok'
+                  const m = window._wake_nudge_measure
+                  return m && m.time === n.time ? (m.late?.outcome ?? null) : null
+                }, offWakeTime),
+              { timeout: 10_000 }
+            )
+            .toBe('ok')
+        )
+        await raceGuard(expect(replyBody(page), `${layout}: p1 rendered reply shows V2 before Write ACK release`).toContainText(REPLY_V2_LINE, { timeout: 10_000 }))
+        await raceGuard(expect(replyBody(page), `${layout}: p1 rendered reply is visible before Write ACK release`).toBeVisible({ timeout: 10_000 }))
+        await raceGuard(expect(replyBody(page2!), `${layout}: p2 rendered reply shows V2 before Write ACK release`).toContainText(REPLY_V2_LINE, { timeout: 10_000 }))
+        await raceGuard(expect(replyBody(page2!), `${layout}: p2 rendered reply is visible before Write ACK release`).toBeVisible({ timeout: 10_000 }))
+        await raceGuard(
+          expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', REPLY_LABEL), { timeout: 10_000 }).toBe(REPLY_V2)
+        )
+        await raceGuard(
+          expect.poll(() => page2!.evaluate(l => window._item(l, true)?.text ?? '', REPLY_LABEL), { timeout: 10_000 }).toBe(REPLY_V2)
+        )
+        cut.onRefusedDeadGet(null)
+
+        expect(cut.stats().refusedDeadGets, `${layout}: exactly one old-SID Listen GET 400 dispatched`).toBe(1)
+        expect(writeAck.posts(), `${layout}: X still sent only once before release`).toBe(1)
+        expect((await saveState(page, LABEL))?.saving, `${layout}: client write still awaiting held ACK`).toBe(true)
+
+        const statusAfterUse = await runMindboxCmd(page, '/_wake_trial status')
+        expect(statusAfterUse, `${layout}: local status reports single pass used`).toMatch(
+          /Wake trial: on \(this document only\)\. Last armed wake: \d{13} \([^)]+\), pass used in \d{1,4} ms\./
+        )
+        const elapsedMatch = statusAfterUse.match(/pass used in (\d+) ms\./)
+        expect(Number(elapsedMatch?.[1]), `${layout}: pass elapsed ms < 5000`).toBeLessThan(5_000)
+        for (const forbidden of [onDeadSid!, ADMIN.uid, 'http', itemId, replyId]) {
+          expect(statusAfterUse, `${layout}: status omits ${forbidden}`).not.toContain(forbidden)
+        }
+        expect(externalPings.length, `${layout}: Google connectivity ping intercepted locally`).toBeGreaterThanOrEqual(1)
+        for (const pingUrl of externalPings) {
+          expect(pingUrl).toMatch(/^https?:\/\/www\.google\.com\/images\/cleardot\.gif\?/)
+          for (const forbidden of [onDeadSid!, ADMIN.uid, itemId, replyId, 'client edit']) {
+            expect(pingUrl, `${layout}: ping omits ${forbidden}`).not.toContain(forbidden)
+          }
+        }
+
+        // Release held Write ACK -> intervening Y stands on server and both windows, same Write session, X sent once
+        writeAck.release()
+        await expect.poll(() => saveState(page, LABEL), { timeout: 15_000 }).toEqual({ saving: false, savedText: Y })
+        expect(await serverText(itemId), `${layout}: server stays at intervening Y`).toBe(Y)
+        expect(writeAck.posts(), `${layout}: X sent once total`).toBe(1)
+        expect(writeAck.currentSid(), `${layout}: Write channel kept the exact same SID`).toBe(writeSidBefore)
+        await expect.poll(() => page2!.evaluate(l => window._item(l, true)?.text ?? '', LABEL), { timeout: 10_000 }).toBe(Y)
+
+        // Peer safety: peer window saves cleanly after recovery and p1 receives it
+        await page2.evaluate(([l, t]) => void window._item(l, true)!.write(t, ''), [PEER_LABEL, PEER_V2] as const)
+        await expect.poll(() => serverText(peerItemId), { timeout: 10_000 }).toBe(PEER_V2)
+        await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', PEER_LABEL), { timeout: 10_000 }).toBe(PEER_V2)
+
+        expect(await page.evaluate(() => window._init_time), `${layout}: p1 never reloaded`).toBe(beforeInit)
+        expect(await page2.evaluate(() => window._init_time), `${layout}: p2 never reloaded`).toBe(beforeInit2)
+        expect(
+          await page.evaluate(() => (window as unknown as { __e2e_online_dispatches?: number }).__e2e_online_dispatches),
+          `${layout}: zero synthetic online dispatches`
+        ).toBe(0)
+
+        // Phase C: Failed replacement + hidden-save confirmation recovery + switch OFF (unpersisted)
+        await expect.poll(() => cut.stats().hasActiveGet, { timeout: 10_000 }).toBe(true)
+        allowFailedReplacement503 = true
+        cut.holdForRefusal()
+        cut.failNew()
+        let failOnSecondOldGetC!: (err: Error) => void
+        const secondOldGetGuardC = new Promise<never>((_, reject) => {
+          failOnSecondOldGetC = reject
+        })
+        cut.onRefusedDeadGet((count, url) => {
+          if (count >= 2) {
+            failOnSecondOldGetC(new Error(`${layout}/PhaseC: dispatched ${count} old-SID Listen GETs (${url})`))
+          }
+        })
+        await setVisibility(page, 'hidden')
+        await setVisibility(page, 'visible', 180_000)
+        cut.refuseHeldGets(400)
+        await Promise.race([
+          expect.poll(() => cut.stats().failedHandshakes, { timeout: 10_000 }).toBeGreaterThanOrEqual(1),
+          secondOldGetGuardC,
+        ])
+        cut.onRefusedDeadGet(null)
+        expect(cut.stats().refusedDeadGets, `${layout}/PhaseC: only one old-SID 400 pass`).toBe(1)
+
+        // Start a brand-new hidden store save while replacement Listen fails -> yields unavailable & awaits confirmation
+        await page.evaluate(l => void ((window._item(l, true)!.global_store as { v?: number }).v = 7), HIDDEN_LABEL)
+        const hiddenAlert = page.locator('.background.visible .modal')
+        await expect(hiddenAlert, `${layout}: failed replacement yields unavailable hidden-save alert`).toContainText(
+          `Could not save hidden state for ${hiddenOwnerId}:`,
+          { timeout: 20_000 }
+        )
+        expect(await page.evaluate(n => window.__hiddenSettled(n), HIDDEN_STORE), `${layout}: hidden save unconfirmed during failed replacement`).toBe(false)
+        await page.keyboard.press('Escape')
+        await expect(page.locator('.background.visible'), `${layout}: hidden-save alert dismissed`).toBeHidden({ timeout: 5_000 })
+
+        // Restore Listen -> replacement connects, automatic retryUnavailable confirms & commits hidden save, and remote reply arrives
+        cut.release()
+        await expect.poll(() => page.evaluate(n => window.__hiddenSettled(n), HIDDEN_STORE), { timeout: 20_000 }).toBe(true)
+        allowFailedReplacement503 = false
+        await writeOwnerItem(replyId, REPLY_V3)
+        await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', REPLY_LABEL), { timeout: 15_000 }).toBe(REPLY_V3)
+        await expect.poll(() => page2!.evaluate(l => window._item(l, true)?.text ?? '', REPLY_LABEL), { timeout: 15_000 }).toBe(REPLY_V3)
+        const hiddenSnap = await firestore().collection('items').where('user', '==', ADMIN.uid).where('hidden', '==', true).get()
+        let foundStoreV: number | null = null
+        for (const docSnap of hiddenSnap.docs) {
+          try {
+            const outer = JSON.parse(await decryptWithSecret(docSnap.data().cipher, secret))
+            const inner = JSON.parse(outer.text)
+            if (inner.name === HIDDEN_STORE) {
+              foundStoreV = inner.item?.v ?? null
+              createdIds.push(docSnap.id)
+            }
+          } catch {}
+        }
+        expect(foundStoreV, `${layout}: hidden store committed to server after replacement recovered`).toBe(7)
+
+        // Phase D: Switch OFF keeps last wake result in this document, OFF refusal control retries old SID (>= 2 GETs, no fresh Listen), and reload clears state
+        const offMsg = await runMindboxCmd(page, '/_wake_trial off')
+        expect(offMsg, `${layout}: off keeps last wake result in this document`).toContain('Wake trial: off. Last armed wake:')
+        expect(await page.evaluate(() => window._init_time), `${layout}: still zero reloads before explicit reload`).toBe(beforeInit)
+
+        await expect.poll(() => cut.stats().hasActiveGet, { timeout: 10_000 }).toBe(true)
+        const handshakesBeforeOff = cut.stats().handshakes
+        cut.holdForRefusal()
+        expect(cut.stats().deadSid, `${layout}: captured pre-hide Listen SID for OFF control`).toBeTruthy()
+        await setVisibility(page, 'hidden')
+        await setVisibility(page, 'visible', 180_000)
+        cut.refuseHeldGets(400)
+        await expect.poll(() => cut.stats().refusedDeadGets, { timeout: 10_000 }).toBeGreaterThanOrEqual(2)
+        expect(cut.stats().handshakes, `${layout}: OFF control did not reopen Listen on first 400`).toBe(handshakesBeforeOff)
+        expect(await runMindboxCmd(page, '/_wake_trial status'), `${layout}: OFF wake did not alter local result`).toBe(offMsg)
+        cut.restoreProxied()
+
+        settling = true
+        await page.reload()
+        await waitForApp(page)
+        settling = false
+        expect(await runMindboxCmd(page, '/_wake_trial status'), `${layout}: reload clears switch and last result`).toContain(
+          'Wake trial: off. Last armed wake: none.'
+        )
+
+        expect(unexpectedExternal, `${layout}: zero unexpected external requests`).toEqual([])
+        expect(pageErrors, `${layout}: zero pageerrors`).toEqual([])
+        expect(jsConsoleErrors, `${layout}: zero JS console errors`).toEqual([])
+        expect(unexpectedResourceErrors, `${layout}: zero unexpected resource errors`).toEqual([])
+      } finally {
+        cut.onRefusedDeadGet(null)
+        await writeAck.stop().catch(() => {})
+        await cut.stop().catch(() => {})
+        await page2?.close().catch(() => {})
+        await context.close().catch(() => {})
+      }
+    }
+  } finally {
+    for (const id of createdIds) {
+      try {
+        await firestore().collection('items').doc(id).delete()
+      } catch {
+        cleanupRefusals++
+      }
+    }
+  }
+  expect(cleanupRefusals, 'server-side fixture cleanup had zero refusals').toBe(0)
 })
