@@ -1693,7 +1693,7 @@ test('createQueueErrorNameReader reads once from the captured healthy queue and 
   expect(readThrowName(fatalArgs(), FS_LOG)).toBeNull()
 })
 
-const UNKNOWN_REFINEMENT_WORDS = ['u-set', 'u-open', 'u-txop', 'u-empty', 'u-store'] as const
+const UNKNOWN_REFINEMENT_WORDS = ['u-set', 'u-open', 'u-txop', 'u-empty', 'u-store', 'u-cursor'] as const
 
 const readUnknownOnce = (failure: unknown, detail = 'neutral detail') => {
   const q: { jc: unknown } = { jc: null }
@@ -1733,7 +1733,7 @@ test('UnknownError refinements replace n-unknown in place by closed set, native 
       expectedRead: 'u-txop',
       expectedWord: 'u-txop',
     })),
-    // 2. Priority order: native first stack frame beats message buckets (u-empty and u-store)
+    // 2. Priority order: native first stack frame beats message buckets (u-empty, u-store, and u-cursor)
     {
       label: 'priority: u-set beats u-empty',
       failure: { name: 'UnknownError', stack: 'setItem@[native code]\nwriteSeq@', message: '' },
@@ -1772,6 +1772,46 @@ test('UnknownError refinements replace n-unknown in place by closed set, native 
       failure: { name: 'UnknownError', stack: 'put@[native code]', message: 'Unable to store record in object store' },
       expectedRead: 'u-txop',
       expectedWord: 'u-txop',
+    },
+    {
+      label: 'priority: u-set beats u-cursor',
+      failure: {
+        name: 'UnknownError',
+        stack: 'setItem@[native code]\nwriteSeq@',
+        message: "Attempt to iterate a cursor that doesn't exist",
+      },
+      expectedRead: 'u-set',
+      expectedWord: 'u-set',
+    },
+    {
+      label: 'priority: u-open beats u-cursor',
+      failure: {
+        name: 'UnknownError',
+        stack: 'open@[native code]',
+        message: "Attempt to iterate a cursor that doesn't exist",
+      },
+      expectedRead: 'u-open',
+      expectedWord: 'u-open',
+    },
+    {
+      label: 'priority: u-txop beats u-cursor',
+      failure: {
+        name: 'UnknownError',
+        stack: 'put@[native code]',
+        message: "Attempt to iterate a cursor that doesn't exist",
+      },
+      expectedRead: 'u-txop',
+      expectedWord: 'u-txop',
+    },
+    {
+      label: 'priority: u-store beats u-cursor on synthetic overlap',
+      failure: {
+        name: 'UnknownError',
+        stack: '@',
+        message: "Attempt to iterate a cursor that doesn't exist: Unable to open database file on disk",
+      },
+      expectedRead: 'u-store',
+      expectedWord: 'u-store',
     },
     // 3. u-empty (WebKit getMessageOrStack emits stack line when message === '')
     {
@@ -1821,7 +1861,41 @@ test('UnknownError refinements replace n-unknown in place by closed set, native 
       expectedRead: 'u-store',
       expectedWord: 'u-store',
     },
-    // 5. Fallback to n-unknown (no match, second-line match, past 256-char bound, generic messages)
+    // 5. u-cursor (WebKit SQLiteIDBBackingStore::iterateCursor UnknownError messages)
+    {
+      label: 'u-cursor real iPhone record shape (single script frame)',
+      failure: {
+        name: 'UnknownError',
+        message: "Attempt to iterate a cursor that doesn't exist",
+        stack: '@https://example.invalid/_app/immutable/chunks/chunkA.js:44:135839',
+      },
+      detail: "Attempt to iterate a cursor that doesn't exist\n@https://example.invalid/_app/immutable/chunks/chunkA.js:44:135839",
+      expectedRead: 'u-cursor',
+      expectedWord: 'u-cursor',
+    },
+    ...[
+      'Attempt to iterate a cursor without an in-progress transaction',
+      'Attempt to iterate cursor failed',
+      'Attempt to advance cursor failed',
+    ].map(msg => ({
+      label: `u-cursor WebKit sister message: ${msg}`,
+      failure: {
+        name: 'UnknownError',
+        message: msg,
+        stack: '@https://example.invalid/_app/immutable/chunks/chunkA.js:44:135839',
+      },
+      detail: `${msg}\n@https://example.invalid/_app/immutable/chunks/chunkA.js:44:135839`,
+      expectedRead: 'u-cursor',
+      expectedWord: 'u-cursor',
+    })),
+    {
+      label: 'u-cursor without stack (stackless shape)',
+      failure: { name: 'UnknownError', stack: undefined, message: "Attempt to iterate a cursor that doesn't exist" },
+      detail: "Attempt to iterate a cursor that doesn't exist",
+      expectedRead: 'u-cursor',
+      expectedWord: 'u-cursor',
+    },
+    // 6. Fallback to n-unknown (no match, second-line match, past 256-char bound, generic messages)
     {
       label: 'fallback: neutral synthetic message',
       failure: { name: 'UnknownError', stack: '@', message: 'The connection is closing.' },
@@ -1871,6 +1945,80 @@ test('UnknownError refinements replace n-unknown in place by closed set, native 
       expectedRead: 'UnknownError',
       expectedWord: 'n-unknown',
     },
+    {
+      label: 'fallback: cursor sentence preceded by text on first line ignored',
+      failure: {
+        name: 'UnknownError',
+        stack: '@https://example.invalid/_app/immutable/chunks/chunkA.js:44:135839',
+        message: "prefix: Attempt to iterate a cursor that doesn't exist",
+      },
+      expectedRead: 'UnknownError',
+      expectedWord: 'n-unknown',
+    },
+    {
+      label: 'fallback: cursor sentence on line 2 of message ignored',
+      failure: {
+        name: 'UnknownError',
+        stack: '@https://example.invalid/_app/immutable/chunks/chunkA.js:44:135839',
+        message: "line 1\nAttempt to iterate a cursor that doesn't exist",
+      },
+      expectedRead: 'UnknownError',
+      expectedWord: 'n-unknown',
+    },
+    {
+      label: 'fallback: resembling cursor message (Attempt to open a cursor)',
+      failure: {
+        name: 'UnknownError',
+        stack: '@https://example.invalid/_app/immutable/chunks/chunkA.js:44:135839',
+        message: 'Attempt to open a cursor',
+      },
+      expectedRead: 'UnknownError',
+      expectedWord: 'n-unknown',
+    },
+    {
+      label: 'fallback: resembling WebKit openCursor message',
+      failure: {
+        name: 'UnknownError',
+        stack: '@https://example.invalid/_app/immutable/chunks/chunkA.js:44:135839',
+        message: 'Attempt to open a cursor in database without an in-progress transaction',
+      },
+      expectedRead: 'UnknownError',
+      expectedWord: 'n-unknown',
+    },
+    {
+      label: 'fallback: lowercase cursor message ignored (anchored on capital A)',
+      failure: {
+        name: 'UnknownError',
+        stack: '@https://example.invalid/_app/immutable/chunks/chunkA.js:44:135839',
+        message: "attempt to iterate a cursor that doesn't exist",
+      },
+      expectedRead: 'UnknownError',
+      expectedWord: 'n-unknown',
+    },
+    {
+      label: 'fallback: non-WebKit advance-a-cursor phrasing ignored',
+      failure: { name: 'UnknownError', stack: '@', message: 'Attempt to advance a cursor failed' },
+      expectedRead: 'UnknownError',
+      expectedWord: 'n-unknown',
+    },
+    {
+      label: 'fallback: truncated iterate-a-cursor phrasing ignored',
+      failure: { name: 'UnknownError', stack: '@', message: 'Attempt to iterate a cursor' },
+      expectedRead: 'UnknownError',
+      expectedWord: 'n-unknown',
+    },
+    {
+      label: 'fallback: iterate-cursor without failed ignored',
+      failure: { name: 'UnknownError', stack: '@', message: 'Attempt to iterate cursor' },
+      expectedRead: 'UnknownError',
+      expectedWord: 'n-unknown',
+    },
+    {
+      label: 'fallback: word-continuation past failed ignored',
+      failure: { name: 'UnknownError', stack: '@', message: 'Attempt to iterate cursor failedly' },
+      expectedRead: 'UnknownError',
+      expectedWord: 'n-unknown',
+    },
   ]
 
   const reached = new Set<string>()
@@ -1896,6 +2044,10 @@ test('UnknownError refinements replace n-unknown in place by closed set, native 
     label: null,
     toks: ['sdk:unhandled:other', 'sdk:unhandled:str'],
   })
+  expect(readUnknownOnce({ name: 'u-cursor', stack: '@', message: "Attempt to iterate a cursor that doesn't exist" })).toEqual({
+    label: null,
+    toks: ['sdk:unhandled:other', 'sdk:unhandled:str'],
+  })
   expect(
     readUnknownOnce(
       { name: 'UnknownError', stack: 'open@[native code]', message: 'Connection to Indexed Database server lost' },
@@ -1907,15 +2059,19 @@ test('UnknownError refinements replace n-unknown in place by closed set, native 
     'sdk:unhandled:empty',
   ])
 
-  // isTok and isQueueFailureToken accept all 5 new words and reject malformed/unlisted u-* variants
+  // isTok and isQueueFailureToken accept all 6 refinement words and reject malformed/unlisted u-* variants
   const validNew = UNKNOWN_REFINEMENT_WORDS.map(w => `sdk:unhandled:${w}`)
   const rejectedNew = [
     'sdk:unhandled:u-set:foo',
+    'sdk:unhandled:u-cursor:foo',
     'sdk:assert:u-set',
+    'sdk:assert:u-cursor',
     'dlg:save-new:u-store',
+    'dlg:save-new:u-cursor',
     'sdk:other:u-open',
     'u-set',
     'u-store',
+    'u-cursor',
     'sdk:unhandled:u-sqlite',
     'sdk:unhandled:u-deleted',
     'sdk:unhandled:u-internal',
@@ -1937,6 +2093,15 @@ test('real-record length budgets (216-char 1747 and 206-char 1656 shapes) never 
     ['u-txop', { name: 'UnknownError', stack: 'put@[native code]\ntxFn@', message: 'x' }, 'x'],
     ['u-empty', { name: 'UnknownError', stack: '@', message: '' }, '@'],
     ['u-store', { name: 'UnknownError', stack: '@', message: 'Unable to open database file on disk' }, 'Unable to open database file on disk'],
+    [
+      'u-cursor',
+      {
+        name: 'UnknownError',
+        stack: '@https://example.invalid/_app/immutable/chunks/chunkA.js:44:135839',
+        message: "Attempt to iterate a cursor that doesn't exist",
+      },
+      "Attempt to iterate a cursor that doesn't exist\n@https://example.invalid/_app/immutable/chunks/chunkA.js:44:135839",
+    ],
   ]
 
   const build1747 = (failure: unknown, detail: string) => {
@@ -1993,6 +2158,7 @@ test('real-record length budgets (216-char 1747 and 206-char 1656 shapes) never 
   for (const [word, failure, detail] of failures) {
     const r1747 = build1747(failure, detail)
     const r1656 = build1656(failure, detail)
+    expect(word.length, `${word}: not longer than n-unknown`).toBeLessThanOrEqual('n-unknown'.length)
     const expectedDelta = word.length - 'n-unknown'.length
     expect(Object.keys(r1747.parsed).length, `1747 ${word}: token count unchanged`).toBe(7)
     expect(Object.keys(r1656.parsed).length, `1656 ${word}: token count unchanged`).toBe(7)
@@ -2037,6 +2203,21 @@ test('hostile error text, long strings, line breaks, non-strings, and throwing g
       `Unable to open database file on disk: ${secretB}`,
     ],
     [
+      'u-cursor',
+      {
+        name: 'UnknownError',
+        stack: `@https://example.invalid/_app/immutable/chunks/chunkA.js:44:135839\n${secretA}`,
+        message: `Attempt to iterate a cursor that doesn't exist: ${secretA} ${'z'.repeat(1_000)}`,
+      },
+      {
+        name: 'UnknownError',
+        stack: undefined,
+        message: `Attempt to advance cursor failed: ${secretB} ${'m'.repeat(1_000)}`,
+      },
+      `Attempt to iterate a cursor that doesn't exist: ${secretA} ${'z'.repeat(1_000)}`,
+      `Attempt to advance cursor failed: ${secretB} ${'m'.repeat(1_000)}`,
+    ],
+    [
       'n-unknown',
       { name: 'UnknownError', stack: `${'f'.repeat(10_000)}\n${secretA}`, message: `${secretA}\r\n${'m'.repeat(10_000)}` },
       { name: 'UnknownError', stack: `${secretB}`, message: `${secretB}` },
@@ -2056,7 +2237,20 @@ test('hostile error text, long strings, line breaks, non-strings, and throwing g
     const recB = recordOne(dB, rB.label)
     expect(recA.raw, `${word}: identical stored JSON across distinct hostile texts`).toBe(recB.raw)
     expect(recA.line, `${word}: identical warning line across distinct hostile texts`).toBe(recB.line)
-    for (const leak of [secretA, secretB, 'SECRET_ITEM', 'OTHER_PRIVATE', 'private_note', 'example.test', 'journal', 'zzzzz', 'mmmmm']) {
+    for (const leak of [
+      secretA,
+      secretB,
+      'SECRET_ITEM',
+      'OTHER_PRIVATE',
+      'private_note',
+      'example.test',
+      'journal',
+      'zzzzz',
+      'mmmmm',
+      'Attempt to',
+      'iterate',
+      'advance',
+    ]) {
       expect(rA.toks.join(' '), `${word} toks leak ${leak}`).not.toContain(leak)
       expect(recA.raw, `${word} raw leak ${leak}`).not.toContain(leak)
       expect(recA.line, `${word} line leak ${leak}`).not.toContain(leak)
@@ -2082,6 +2276,16 @@ test('hostile error text, long strings, line breaks, non-strings, and throwing g
   expect(readUnknownOnce(throwStackStoreMsg), 'throwing stack still reads store message').toEqual({
     label: 'u-store',
     toks: ['sdk:unhandled:other', 'sdk:unhandled:u-store'],
+  })
+
+  const throwStackCursorMsg = Object.defineProperty(
+    { name: 'UnknownError', message: "Attempt to iterate a cursor that doesn't exist" },
+    'stack',
+    { get() { throw new Error('boom stack') } }
+  )
+  expect(readUnknownOnce(throwStackCursorMsg), 'throwing stack still reads cursor message').toEqual({
+    label: 'u-cursor',
+    toks: ['sdk:unhandled:other', 'sdk:unhandled:u-cursor'],
   })
 
   const throwStackNeutral = Object.defineProperty(

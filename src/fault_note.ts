@@ -55,11 +55,13 @@ const QUEUE_ERROR_NAMES: ReadonlyMap<string, string> = new Map([
   ['Error', 'n-error'],
 ])
 // Closed in-place refinements for `n-unknown` (`UnknownError` on `queue.jc`), verified on Playwright WebKit 27.2.
-const UNKNOWN_ERROR_WORDS = new Set(['u-set', 'u-open', 'u-txop', 'u-empty', 'u-store'])
+const UNKNOWN_ERROR_WORDS = new Set(['u-set', 'u-open', 'u-txop', 'u-empty', 'u-store', 'u-cursor'])
 const UNKNOWN_TXOP_FRAME =
   /^(?:objectStore|index|get|put|add|delete|getAll|openCursor|openKeyCursor|count|commit)@\[native code\]$/
 const UNKNOWN_STORE_MSG =
   /object store|database file|unable to (?:open cursor|count records|lookup index record)|object info table|database version in database/i
+const UNKNOWN_CURSOR_MSG =
+  /^Attempt to (?:iterate a cursor (?:that doesn't exist|without an in-progress transaction)|(?:iterate|advance) cursor failed)\b/
 const SHAPE_CLASSES = new Set([
   'null-core',
   'undef-core',
@@ -277,7 +279,9 @@ function classifyUnknownQueueError(failure: unknown): string {
   if (typeof message === 'string') {
     const prefix = message.slice(0, MAX_SHAPE_LINE_CHARS)
     if (message.length <= MAX_SHAPE_LINE_CHARS && prefix.trim() === '') return 'u-empty'
-    if (UNKNOWN_STORE_MSG.test(firstLineOf(prefix))) return 'u-store'
+    const line = firstLineOf(prefix)
+    if (UNKNOWN_STORE_MSG.test(line)) return 'u-store'
+    if (UNKNOWN_CURSOR_MSG.test(line)) return 'u-cursor'
   }
   return 'UnknownError'
 }
