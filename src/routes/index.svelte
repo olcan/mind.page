@@ -3033,6 +3033,8 @@
     // from this point we try to auto-scroll for layout changes
     // we need to be careful as layout updates are often triggered in the background
     const toggled = toggleResized // (a toggle's tap, and no input of the owner's since: see onItemResized)
+    const collapsed = collapsedToggle
+    collapsedToggle = null
     if (disableScrollingOnLayout) return // scrolling disabled explicitly
     const noTargetScrollSeq =
       allowNoTargetScroll && readerScrollSeq === allowNoTargetScrollSeq ? allowNoTargetScrollSeq : null
@@ -3068,7 +3070,10 @@
           if (!toggled) restoreItemEditor(activeEditItem)
         }
         lastFocusedEditElement = textarea // prevent scroll-to-caret on next layout
+        scrollCollapsedToggle(collapsed)
       })
+    } else if (collapsedToggleActive(collapsed)) {
+      update_dom().then(() => scrollCollapsedToggle(collapsed))
     } else {
       // at this point we know we are not actively editing any item
       // if target (highlighted) item exists and has moved, we scroll it back into view if needed
@@ -3757,7 +3762,7 @@
     if (navigator.serviceWorker && durableNotificationRelay(location.hostname)) {
       attachNotificationRelayHandshake(navigator.serviceWorker, window as unknown as RelayWindowLike)
     }
-    for (const type of ['keydown', 'pointerdown', 'mousedown']) window.addEventListener(type, () => void (toggleResized = false), { capture: true }) // (see toggleResized)
+    for (const type of ['keydown', 'pointerdown', 'mousedown']) window.addEventListener(type, () => { toggleResized = false; toggleInputSeq++ }, { capture: true }) // (see toggleResized)
     // trusted local press/key/click/dictation dispatch tracking; mobile/tablet only (desktop follows document focus unchanged)
     if (isIOS() || isAndroid()) {
       for (const type of FOCUS_INPUT_EVENTS)
@@ -10058,9 +10063,39 @@
   // textarea too, and scrolls to no caret, whatever queued it (the toggle's own growth, or a picture in the opened
   // part that loads afterwards): as on the app before the give-back, where the tap left the focus on the body. A
   // key or a pointer press of the owner's ends it (heard at the window, below INPUT_EVENTS' listeners)
+  type CollapsedToggle = { id: string; scrollSeq: number; inputSeq: number; editTime: number; editorText: string }
   let toggleResized = false
+  let toggleInputSeq = 0
+  let collapsedToggle: CollapsedToggle | null = null
+  function collapsedToggleActive(c: CollapsedToggle | null): c is CollapsedToggle {
+    return (
+      !!c &&
+      !modal?.visible() &&
+      !deleteConfirmPending &&
+      readerScrollSeq === c.scrollSeq &&
+      toggleInputSeq === c.inputSeq &&
+      lastEditTime === c.editTime &&
+      editorText === c.editorText
+    )
+  }
+  function scrollCollapsedToggle(c: CollapsedToggle | null) {
+    if (!collapsedToggleActive(c)) return
+    const elem = document.getElementById('super-container-' + c.id)
+    if (!elem || elem.classList.contains('hidden') || elem.closest('.column')?.classList.contains('hidden')) return
+    const box = (elem.querySelector(':scope > .container') as HTMLElement | null) ?? elem
+    const rect = box.getBoundingClientRect()
+    if (rect.height <= 0 || rect.width <= 0) return
+    const vpTop = visualViewport?.offsetTop ?? 0
+    const vpHeight = visualViewport?.height ?? innerHeight
+    if (rect.bottom > vpTop && rect.top < vpTop + vpHeight) return
+    scrollTo(Math.max(pageTop(), scrollTopOf(elem) - vpHeight / 4))
+  }
   function onItemResized(id, container, trigger: string) {
-    if (trigger?.endsWith('toggle')) toggleResized = true
+    const isToggle = !!trigger?.endsWith('toggle')
+    if (isToggle) {
+      toggleResized = true
+      collapsedToggle = null
+    }
     if (!container) return
     const index = indexFromId.get(id)
     if (index == undefined) return // item was deleted
@@ -10124,9 +10159,10 @@
     // console.debug(`item ${item.name} height changed from ${prevHeight}} to ${height}`);
 
     item.height = height
+    const toggleCollapsed = isToggle && prevHeight > 0 && height < prevHeight
 
     // NOTE: Heights can fluctuate due to async scripts that generate div contents (e.g. charts), especially where the height of the output is not known and can not be specified via CSS, e.g. as an inline style on the div. We tolerate these changes for now, but if this becomes problematic we can skip or delay some layout updates, especially when the height is decreasing, postponing layout update to other events, e.g. reordering of items.
-    if (
+    const needsLayout =
       just_rendered ||
       height == 0 ||
       prevHeight == 0 ||
@@ -10137,7 +10173,12 @@
       (item.layoutHeight != null && Math.abs(height - item.layoutHeight) > 300)
       // height < 0.5 * prevHeight ||
       // height > prevHeight + 100
-    ) {
+    if (toggleCollapsed) {
+      const snap: CollapsedToggle = { id, scrollSeq: readerScrollSeq, inputSeq: toggleInputSeq, editTime: lastEditTime, editorText }
+      if (needsLayout || layoutPending) collapsedToggle = snap
+      else tick().then(() => { if (!disableScrollingOnLayout) scrollCollapsedToggle(snap) })
+    }
+    if (needsLayout) {
       if (!layoutPending) {
         layoutPending = true
         const tryLayout = () => {
