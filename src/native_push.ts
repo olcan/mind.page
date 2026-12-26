@@ -878,6 +878,7 @@ export function createNativePushController(deps: PushControllerDeps) {
 
   return {
     canUseBasicContext: isBasicOwnerContext, canEnrollNow: () => captureAuthorized() !== null,
+    isIdle: () => !busy && stop === null && !wantPull,
     enable, disableExplicit, status, pull, pullTap: triggerTapPull, onSignOut, invalidateWork,
     onPushChangeEvent: () => triggerPull(true),
     onPushTapEvent: () => void triggerTapPull(),

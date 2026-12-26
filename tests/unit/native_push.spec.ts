@@ -844,17 +844,25 @@ test('lifecycle: external departure vs same-owner reload, event bursts coalescin
   expect(h2.counts.status, '5-event burst triggers 0 extra status calls while enable is busy').toBe(1)
   expect(h2.counts.readServer, '0 extra profile reads during enable burst').toBe(1)
   expect(h2.counts.refresh, '0 refreshes during enable burst').toBe(0)
-  let h2PostReadKdf = 0
-  const h2Pull2Done = deferred<void>()
-  h2.setKdfCurrentHook(() => { if (h2.counts.readServer === 2 && ++h2PostReadKdf === 3) h2Pull2Done.resolve(); return h2.keys })
+  const read2Entered = deferred<void>()
+  const read2Release = deferred<void>()
+  h2.setReadHook(async n => {
+    if (n === 2) {
+      read2Entered.resolve()
+      await read2Release.promise
+    }
+  })
   phoneState = 'ready'
   enGate2.resolve(phoneTuple)
   expect(await on2).toBe(PUSH_MESSAGES.enrolled)
-  await h2Pull2Done.promise
-  await h2.waitSettled()
-  h2.setKdfCurrentHook(null)
+  await read2Entered.promise
+  expect(h2.ctrl.isIdle()).toBe(false)
+  read2Release.resolve()
+  await expect.poll(() => h2.ctrl.isIdle(), { timeout: 5_000 }).toBe(true)
+  h2.setReadHook(null)
   expect(h2.counts.readServer).toBe(2) // baseline + 1 coalesced follow-up pull
   expect(h2.counts.txUpdate).toBe(1) // identical tuple cost 0 writes
+  expect(await h2.ctrl.status()).toBe(formatPushStatus('ready', 'matched', { mode: 'v1' }))
 
   // 3. registering -> failed -> late recovery (strictly newer callback updates matching ID, even if only time changed)
   const readsBefore = h2.counts.readServer

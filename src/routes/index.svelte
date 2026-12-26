@@ -8051,6 +8051,13 @@
     window.addEventListener(NATIVE_PUSH_EVENT, onNativePushChange)
     window.addEventListener(NATIVE_PUSH_TAP_EVENT, onNativePushTap)
   }
+  onMount(() => {
+    const laneHook = isEmulatorLocation(location.hostname, location.port)
+    if (laneHook) window['__pushIdle'] = pushController.isIdle
+    return () => {
+      if (laneHook) delete window['__pushIdle']
+    }
+  })
   const swipeCueShell = nativeShellAtLoad && document.documentElement.hasAttribute('data-mindpage-edges')
   let swipeCueEl: HTMLDivElement | null = null, swipeBackEl: HTMLSpanElement | null = null, swipeFwdEl: HTMLSpanElement | null = null
   onMount(() => {

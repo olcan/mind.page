@@ -650,6 +650,11 @@ test('browser, older shell, invalid syntax, synthetic Shift+Enter, _create, rend
     expect(await page.evaluate(() => localStorage.getItem('mindpage_kdf_write'))).toBeNull()
 
     // Fresh /_push status -> matched
+    await page.waitForFunction(
+      () => (window as unknown as { __pushIdle?: () => boolean }).__pushIdle?.() === true,
+      null,
+      { timeout: 15_000 },
+    )
     expect(await page.evaluate(() => window._create('/_push status', { command: true, return_alerts: true }))).toBe(
       formatPushStatus('ready', 'matched', { mode: 'v1' }),
     )
@@ -704,6 +709,11 @@ test('same-ID rotation, voluntary sign-out Stay vs Discard, offline off + relaun
       const rec = await openPushRecord(raw, ADMIN.uid, key, Date.now() + 10_000)
       return rec ? [rec.enrollmentId, rec.token, rec.registeredAtMs] : null
     }, { timeout: 20_000 }).toEqual([makeSentinelId(3), makeSentinelToken(4), rotatedAt])
+    await page1.waitForFunction(
+      () => (window as unknown as { __pushIdle?: () => boolean }).__pushIdle?.() === true,
+      null,
+      { timeout: 15_000 },
+    )
     expect(await page1.evaluate(() => window._create('/_push status', { command: true, return_alerts: true }))).toBe(
       formatPushStatus('ready', 'matched', { mode: 'v1' }),
     )
@@ -840,6 +850,11 @@ test('disclosure & explicitly retained Playwright trace inspection + deliberate-
     await mindbox(page).fill('/_push on')
     await page.locator('.header-container .button.create').click()
     await dismissAlertModal(page, PUSH_MESSAGES.enrolled)
+    await page.waitForFunction(
+      () => (window as unknown as { __pushIdle?: () => boolean }).__pushIdle?.() === true,
+      null,
+      { timeout: 15_000 },
+    )
     expect(await page.evaluate(() => window._create('/_push status', { command: true, return_alerts: true }))).toBe(formatPushStatus('ready', 'matched', { mode: 'v1' }))
     const enrolledRec = (await openPushRecord((await firestore().collection('users').doc(ADMIN.uid).get()).data()?.[NATIVE_PUSH_FIELD], ADMIN.uid, key, Date.now()))!
     await page.evaluate(t => (window as unknown as { __pushFake: { rotate: (n: number, ms: number) => boolean } }).__pushFake.rotate(11, t), enrolledRec.registeredAtMs + 5000)
@@ -1087,6 +1102,11 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
     const v2Rec = await openPushRecord(v2Raw, ADMIN.uid, key, Date.now())
     expect(v2Rec?.v).toBe(2)
     expect(v2Rec?.v === 2 ? v2Rec.alertKey : null).toBe(FIXTURE_ALERT_KEY_B64)
+    await page1.waitForFunction(
+      () => (window as unknown as { __pushIdle?: () => boolean }).__pushIdle?.() === true,
+      null,
+      { timeout: 15_000 },
+    )
     expect(await page1.evaluate(() => window._create('/_push status', { command: true, return_alerts: true }))).toBe(
       formatPushStatus('ready', 'matched', { mode: 'v2' }),
     )
