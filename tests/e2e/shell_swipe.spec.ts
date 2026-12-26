@@ -1384,7 +1384,8 @@ async function runTodoerTwoFingerRow(
     if (cdp) {
       const spot = await readTodoerSpot()
       expect(spot?.pA && spot?.pB && spot?.pC && spot?.mA && spot?.off, `premise: plain row points, mark, and off-list prose found in ${mode}`).toBeTruthy()
-      const pA = spot!.pA!, pB = spot!.pB!, pC = spot!.pC!, mA = spot!.mA!, off = spot!.off!
+      const pA = spot!.pA!, pC = spot!.pC!
+      let pB = spot!.pB!, off = spot!.off!
       const cleanExpected = { active: false, dragged: false, ghost: false, dragging: false, chosen: 0, editing: false, modal: false }
 
       // 1. Staggered two-finger swipe over plain todo rows with 48 px vertical drift (41..56 px trial band)
@@ -1412,6 +1413,123 @@ async function runTodoerTwoFingerRow(
       expect(Math.abs(scrollAfterBack - aPos2), `${mode}: scroll restored after two-finger swipe over todoer`).toBeLessThanOrEqual(2)
       expect(await rowOrder(), `${mode}: todo order unchanged after swipe`).toEqual(['#tw_a', '#tw_b', '#tw_c'])
       expect(await dragClean(), `${mode}: no residual drag/editor after swipe`).toEqual(cleanExpected)
+
+      // 1b. Two-finger swipe starting on a guarded todo row <mark> (row A) + certified plain text (row C)
+      //     goes right (Back -> #tw_prose) in bounds with one light, zero choose/start/tag/row clicks, then returns
+      await waitScrollQuiet(page)
+      const markBack = await page.evaluate(sel => {
+        const nav = (window as unknown as { navigation?: { currentEntry?: { index?: number }; entries?: () => { key?: string }[] } }).navigation
+        const idx = nav?.currentEntry?.index
+        const backKey = typeof idx === 'number' && idx > 0 ? (nav?.entries?.()[idx - 1]?.key ?? null) : null
+        const w = document.querySelector<HTMLElement>('.todoer-widget')
+        const rows = w ? Array.from(w.querySelectorAll<HTMLElement>('.list > .list-item-container[data-id]')) : []
+        const m = rows[0]?.querySelector<HTMLElement>('.list-item mark')
+        const itemC = rows[2]?.querySelector<HTMLElement>('.list-item')
+        if (!m || !itemC) return null
+        const mr = m.getBoundingClientRect()
+        const x1 = Math.round(mr.left + mr.width / 2), y1 = Math.round(mr.top + mr.height / 2)
+        const hit1 = document.elementFromPoint(x1, y1)
+        const markHit =
+          !!hit1?.closest('mark')?.closest('.todoer-widget > .list > .list-item-container[data-id] > .list-item') &&
+          !hit1.closest('a[href], [_clickable], button')
+        const cr = itemC.getBoundingClientRect()
+        const y2 = Math.round(cr.top + cr.height / 2)
+        let x2: number | null = null
+        for (let x = Math.ceil(cr.left + 8); x <= Math.min(Math.floor(cr.right - 8), window.innerWidth - 130); x += 8) {
+          const hit2 = document.elementFromPoint(x, y2)
+          if (hit2 && itemC.contains(hit2) && !hit2.closest(sel)) { x2 = x; break }
+        }
+        return x2 !== null && markHit && x1 >= 10 && x1 + 120 <= window.innerWidth - 10
+          ? { backKey, x1, y1, x2, y2 }
+          : null
+      }, REAL_CONTROL_SELECTOR)
+      expect(markBack?.backKey, `${mode}: premise hit-tested todo row mark + plain row C points in bounds and adjacent Back key`).toBeTruthy()
+      await takeHaptics(page)
+      await page.evaluate(() => {
+        const counts = { choose: 0, start: 0, tagClicks: 0, rowClicks: 0 }
+        const onChoose = (e: Event) => { if (e.target instanceof Element && e.target.matches('.todoer-widget > .list')) counts.choose++ }
+        const onStart = (e: Event) => { if (e.target instanceof Element && e.target.matches('.todoer-widget > .list')) counts.start++ }
+        const onClick = (e: Event) => {
+          if (!(e.target instanceof Element) || !e.target.closest('.todoer-widget > .list > .list-item-container[data-id] > .list-item')) return
+          if (e.target.closest('mark')) counts.tagClicks++
+          else counts.rowClicks++
+        }
+        document.addEventListener('choose', onChoose, true)
+        document.addEventListener('start', onStart, true)
+        document.addEventListener('click', onClick, true)
+        ;(window as unknown as { __markSwipeProbe?: { counts: typeof counts; off: () => void } }).__markSwipeProbe = {
+          counts,
+          off: () => {
+            document.removeEventListener('choose', onChoose, true)
+            document.removeEventListener('start', onStart, true)
+            document.removeEventListener('click', onClick, true)
+          },
+        }
+      })
+      let markSwipeCounts: { choose: number; start: number; tagClicks: number; rowClicks: number }
+      try {
+        await cdp.send('Input.dispatchTouchEvent', {
+          type: 'touchStart',
+          touchPoints: [
+            { x: markBack!.x1, y: markBack!.y1, id: 1 },
+            { x: markBack!.x2, y: markBack!.y2, id: 2 },
+          ],
+        })
+        for (const dx of [60, 120]) {
+          await cdp.send('Input.dispatchTouchEvent', {
+            type: 'touchMove',
+            touchPoints: [
+              { x: markBack!.x1 + dx, y: markBack!.y1, id: 1 },
+              { x: markBack!.x2 + dx, y: markBack!.y2, id: 2 },
+            ],
+          })
+        }
+        await cdp.send('Input.dispatchTouchEvent', {
+          type: 'touchEnd',
+          touchPoints: [{ x: markBack!.x2 + 120, y: markBack!.y2, id: 2 }],
+        })
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+        await waitSettledTraversal(page, '#tw_prose')
+      } finally {
+        markSwipeCounts = await page.evaluate(() => {
+          const w = window as unknown as {
+            __markSwipeProbe?: { counts: { choose: number; start: number; tagClicks: number; rowClicks: number }; off: () => void }
+          }
+          const res = w.__markSwipeProbe?.counts ?? { choose: -1, start: -1, tagClicks: -1, rowClicks: -1 }
+          w.__markSwipeProbe?.off()
+          delete w.__markSwipeProbe
+          return res
+        })
+      }
+      expect(
+        {
+          key: await page.evaluate(() => (window as unknown as { navigation: { currentEntry: { key: string } } }).navigation.currentEntry.key),
+          query: await mindbox(page).inputValue(),
+        },
+        `${mode}: two-finger swipe starting on guarded todo row mark traverses Back to #tw_prose`,
+      ).toEqual({ key: markBack!.backKey, query: '#tw_prose' })
+      expect(await takeHaptics(page), `${mode}: todo row mark swipe Back emits one light`).toEqual(['light'])
+      expect(markSwipeCounts, `${mode}: todo row mark swipe triggers zero choose/start/tag/row clicks`).toEqual({
+        choose: 0,
+        start: 0,
+        tagClicks: 0,
+        rowClicks: 0,
+      })
+      expect(await rowOrder(), `${mode}: todo order unchanged after mark swipe`).toEqual(['#tw_a', '#tw_b', '#tw_c'])
+      expect(await dragClean(), `${mode}: drag state clean after mark swipe`).toEqual(cleanExpected)
+
+      // Return Forward to Entry A ('') and refresh coordinates
+      await performSwipe(page, cdp, 1)
+      await waitSettledTraversal(page, '')
+      expect(await takeHaptics(page), `${mode}: return swipe Forward to Entry A emits one light`).toEqual(['light'])
+      const scrollAfterMarkReturn = await page.evaluate(m => (m === 'page' ? window.scrollY : document.body.scrollTop), mode)
+      expect(Math.abs(scrollAfterMarkReturn - aPos2), `${mode}: scroll restored after returning from mark swipe`).toBeLessThanOrEqual(2)
+      expect(await rowOrder(), `${mode}: todo order unchanged after returning from mark swipe`).toEqual(['#tw_a', '#tw_b', '#tw_c'])
+      expect(await dragClean(), `${mode}: drag state clean after returning from mark swipe`).toEqual(cleanExpected)
+      const spotAfterMark = (await readTodoerSpot())!
+      expect(spotAfterMark?.pB && spotAfterMark?.off, `${mode}: refreshed todoer coordinates after mark swipe`).toBeTruthy()
+      pB = spotAfterMark.pB!
+      off = spotAfterMark.off!
 
       // 2. Early sideways grab (>= 10 px horizontal on row B) cancelled by OFF-LIST 2nd finger, then next real tap ON list and OFF list both work
       await waitScrollQuiet(page)
@@ -1535,18 +1653,9 @@ async function runTodoerTwoFingerRow(
       expect(await page.evaluate(() => document.querySelector('.todoer-widget .done.bin')?.children.length ?? -1)).toBe(0)
       expect(await takeHaptics(page), `${mode}: cancelled Done-bin drop emits pickup medium only`).toEqual(['medium'])
 
-      // 4. Exclusions: real rendered <mark> tag in todo row + .dnd-row reject swipe (reusing real tag negative pattern)
+      // 4. Exclusion: orange do-not-disturb target (.dnd-row > .list-item) rejects swipe without toggling DND off
       const curKey = () => page.evaluate(() => (window as unknown as { navigation: { currentEntry: { key: string } } }).navigation.currentEntry.key)
       const kBeforeExcl = await curKey()
-      await waitScrollQuiet(page)
-      // Real <mark> tag in row A + plain text in row C -> rejected, no tag click
-      await takeHaptics(page)
-      await cdpTwoFingerSwipe(cdp, { x: mA.x, y1: mA.y, y2: spot3.pC!.y }, [{ dx: -60, dy: 0 }, { dx: -120, dy: 0 }])
-      await page.waitForTimeout(150)
-      expect({ key: await curKey(), query: await mindbox(page).inputValue() }, `${mode}: real <mark> in todo row rejects swipe without clicking tag`).toEqual({ key: kBeforeExcl, query: '' })
-      expect(await takeHaptics(page), `${mode}: two-finger gesture over todo tag emits nothing`).toEqual([])
-
-      // Orange do-not-disturb target (.dnd-row > .list-item) rejects swipe without toggling DND off
       await page.evaluate(() => (window._item('#todoer') as unknown as { eval: (s: string) => unknown }).eval('_dnd_toggle(true)'))
       await expect.poll(() => page.locator('.todoer-widget .dnd-row').count(), { timeout: 10_000 }).toBe(1)
       const dndSpot = await page.evaluate(() => {

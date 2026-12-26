@@ -3138,3 +3138,384 @@ test('onCommit fires once on committed fulfillment for fromPair only while curre
       else (globalThis as Record<string, unknown>).Element = prevElement
     }
 })
+
+const TODO_ROW_SELECTOR = '.todoer-widget > .list > .list-item-container[data-id] > .list-item'
+const TODO_LIST_SELECTOR = '.todoer-widget > .list'
+
+function makeTodoMarkEnv(opts: { watch?: boolean } = {}) {
+  let clock = 1000
+  let styleReads = 0
+  const traversed: string[] = []
+  const reasons: SwipeReason[] = []
+  const vv = Object.assign(new DiagFakeTarget(), { scale: 1, offsetLeft: 0, offsetTop: 0 })
+  const body = { scrollLeft: 0, scrollTop: 100 }
+  const de = { scrollLeft: 0, scrollTop: 0 }
+
+  const matchesSimple = (
+    el: { tag: string; classes: Set<string>; attrs: Record<string, string> },
+    raw: string,
+  ): boolean => {
+    const s = raw.trim()
+    if (!s || /\s|>|\+|~/.test(s) || s.includes(':not(')) return false
+    let rest = s
+    const tagM = /^[a-z]+/i.exec(rest)
+    if (tagM) {
+      if (el.tag !== tagM[0].toLowerCase()) return false
+      rest = rest.slice(tagM[0].length)
+    }
+    while (rest) {
+      if (rest.startsWith('.')) {
+        const m = /^\.([a-z0-9_-]+)/i.exec(rest)
+        if (!m || !el.classes.has(m[1])) return false
+        rest = rest.slice(m[0].length)
+      } else if (rest.startsWith('[')) {
+        const m = /^\[([a-z0-9_-]+)(?:="([^"]*)")?\]/i.exec(rest)
+        if (!m || !(m[1] in el.attrs)) return false
+        if (m[2] !== undefined && el.attrs[m[1]] !== m[2]) return false
+        rest = rest.slice(m[0].length)
+      } else return false
+    }
+    return true
+  }
+
+  type FakeElOpts = {
+    inRoot?: boolean
+    tag?: string
+    classes?: string[]
+    attrs?: Record<string, string>
+    parent?: HTMLElement | null
+    todoRow?: boolean
+    todoList?: boolean
+    overflowX?: string
+    scrollWidth?: number
+    clientWidth?: number
+  }
+  const makeEl = (cfg: FakeElOpts = {}) => {
+    const el = Object.create(Element.prototype) as Record<string, unknown>
+    const shape = {
+      tag: (cfg.tag ?? 'p').toLowerCase(),
+      classes: new Set(cfg.classes ?? []),
+      attrs: cfg.attrs ?? {},
+    }
+    const matchesSel = (sel: string): boolean =>
+      sel.split(',').some(part => {
+        const s = part.trim()
+        if (s === TODO_ROW_SELECTOR) return !!cfg.todoRow
+        if (s === TODO_LIST_SELECTOR) return !!cfg.todoList
+        return matchesSimple(shape, s)
+      })
+    el.isConnected = true
+    el.parentElement = cfg.parent ?? null
+    el.scrollWidth = cfg.scrollWidth ?? 390
+    el.clientWidth = cfg.clientWidth ?? 390
+    el._overflowX = cfg.overflowX ?? 'visible'
+    el._inRoot = cfg.inRoot ?? true
+    el.matches = matchesSel
+    el.closest = (sel: string) => {
+      for (
+        let cur: Record<string, unknown> | null = el;
+        cur;
+        cur = (cur.parentElement as Record<string, unknown> | null) ?? null
+      ) {
+        if (typeof cur.matches === 'function' && (cur.matches as (q: string) => boolean)(sel)) {
+          return cur
+        }
+      }
+      return null
+    }
+    return el as unknown as HTMLElement
+  }
+
+  const root = {
+    contains: (n: unknown) => !!(n as { _inRoot?: boolean })?._inRoot,
+  } as unknown as HTMLElement
+  const nav: NavigationLike = {
+    currentEntry: { key: 'k1', index: 1 },
+    entries: () => [
+      { key: 'k0', index: 0, url: 'https://olcan.com/', sameDocument: true },
+      { key: 'k1', index: 1, url: 'https://olcan.com/#cur', sameDocument: true },
+      { key: 'k2', index: 2, url: 'https://olcan.com/#fwd', sameDocument: true },
+    ],
+    traverseTo: (key: string) => {
+      traversed.push(key)
+      return { committed: Promise.resolve(), finished: Promise.resolve() }
+    },
+  }
+  const doc = Object.assign(new DiagFakeTarget(), {
+    visibilityState: 'visible',
+    body,
+    documentElement: de,
+  })
+  const win = Object.assign(new DiagFakeTarget(), {
+    location: { origin: 'https://olcan.com' },
+    navigation: nav,
+    visualViewport: vv,
+    scrollX: 0,
+    scrollY: 0,
+    getSelection: () => ({ isCollapsed: true }),
+    getComputedStyle: (el: { _overflowX?: string }) => {
+      styleReads++
+      return { overflowX: el._overflowX ?? 'visible' }
+    },
+    ...(opts.watch ? { _todoer_touch_watch: { disarmed: false, gen: 1 } } : {}),
+  })
+  const ctrl = createShellSwipeController({
+    win: win as unknown as Window,
+    doc: doc as unknown as Document,
+    getContentRoot: () => root,
+    canSwipe: () => true,
+    getEntryToken: () => 'owner\x00k1\x001\x000\x001\x000\x00https://olcan.com/',
+    now: () => clock,
+    observer: {
+      onTouch: (_type, _te, _prev, _next, _time, _arr, _ts, _ch, why) => {
+        if (why) reasons.push(why)
+      },
+    },
+  })
+
+  const mkTouch = (id: number, x: number, y: number, target: unknown) => ({
+    identifier: id,
+    clientX: x,
+    clientY: y,
+    target,
+  })
+  const swipeRight = (t1: HTMLElement, t2: HTMLElement = t1, simultaneous = false) => {
+    const a0 = mkTouch(1, 100, 200, t1)
+    const b0 = mkTouch(2, 100, 260, t2)
+    if (simultaneous) {
+      win.emit('touchstart', { isTrusted: true, timeStamp: clock, touches: [a0, b0], changedTouches: [a0, b0] })
+    } else {
+      win.emit('touchstart', { isTrusted: true, timeStamp: clock, touches: [a0], changedTouches: [a0] })
+      clock += 10
+      win.emit('touchstart', { isTrusted: true, timeStamp: clock, touches: [a0, b0], changedTouches: [b0] })
+    }
+    clock += 50
+    win.emit('touchmove', {
+      isTrusted: true,
+      timeStamp: clock,
+      touches: [mkTouch(1, 140, 200, t1), mkTouch(2, 140, 260, t2)],
+    })
+    clock += 50
+    const a2 = mkTouch(1, 180, 200, t1)
+    const b2 = mkTouch(2, 180, 260, t2)
+    win.emit('touchmove', { isTrusted: true, timeStamp: clock, touches: [a2, b2] })
+    clock += 20
+    win.emit('touchend', { isTrusted: true, timeStamp: clock, touches: [], changedTouches: [a2, b2] })
+  }
+  const splitSwipeRight = (t1: HTMLElement, t2: HTMLElement) => {
+    const ts0 = clock
+    const a0 = mkTouch(1, 100, 200, t1)
+    const b0 = mkTouch(2, 100, 260, t2)
+    win.emit('touchstart', { isTrusted: true, timeStamp: ts0, touches: [a0, b0], changedTouches: [a0] })
+    win.emit('touchstart', { isTrusted: true, timeStamp: ts0, touches: [a0, b0], changedTouches: [b0] })
+    clock += 60
+    const a2 = mkTouch(1, 180, 200, t1)
+    const b2 = mkTouch(2, 180, 260, t2)
+    win.emit('touchmove', { isTrusted: true, timeStamp: clock, touches: [a2, b2] })
+    clock += 20
+    win.emit('touchend', { isTrusted: true, timeStamp: clock, touches: [], changedTouches: [a2, b2] })
+  }
+  const flush = async () => {
+    for (let i = 0; i < 4; i++) await Promise.resolve()
+  }
+
+  return {
+    win, doc, vv, ctrl, makeEl, mkTouch, swipeRight, splitSwipeRight, traversed, reasons, flush,
+    getClock: () => clock,
+    advance: (ms: number) => { clock += ms },
+    getStyleReads: () => styleReads,
+    resetStyleReads: () => { styleReads = 0 },
+  }
+}
+
+test('todo row mark: allows swipe with either or both fingers on a guarded row mark (simultaneous, staggered, and split)', async () => {
+  await withFakeElement(async () => {
+    const e = makeTodoMarkEnv({ watch: true })
+    const content = e.makeEl({ tag: 'p' })
+    const row1 = e.makeEl({ tag: 'div', classes: ['list-item'], todoRow: true })
+    const row2 = e.makeEl({ tag: 'div', classes: ['list-item'], todoRow: true })
+    const mark1 = e.makeEl({ tag: 'mark', classes: ['label'], parent: row1 })
+    const mark2 = e.makeEl({ tag: 'mark', parent: row2 })
+    const markChild = e.makeEl({ tag: 'span', parent: mark1 })
+
+    e.swipeRight(mark1, content)
+    await e.flush()
+    e.swipeRight(content, mark1)
+    await e.flush()
+    e.swipeRight(mark1, mark2, true)
+    await e.flush()
+    e.swipeRight(markChild, mark1)
+    await e.flush()
+    e.splitSwipeRight(mark1, content)
+    await e.flush()
+    expect(e.traversed).toEqual(['k0', 'k0', 'k0', 'k0', 'k0'])
+    e.ctrl.destroy()
+  })
+})
+
+test('todo row mark: rejects row mark without _todoer_touch_watch', async () => {
+  await withFakeElement(async () => {
+    const e = makeTodoMarkEnv({ watch: false })
+    const content = e.makeEl({ tag: 'p' })
+    const row = e.makeEl({ tag: 'div', classes: ['list-item'], todoRow: true })
+    const mark = e.makeEl({ tag: 'mark', classes: ['label'], parent: row })
+
+    e.swipeRight(mark, content)
+    e.swipeRight(content, mark)
+    e.swipeRight(mark, mark, true)
+    await e.flush()
+    expect(e.traversed).toEqual([])
+    expect(e.reasons).toEqual(['target_ctrl', 'target_ctrl', 'target_ctrl'])
+    e.ctrl.destroy()
+  })
+})
+
+test('todo row mark: keeps unrelated marks, other controls, and nested links excluded even with watch', async () => {
+  await withFakeElement(async () => {
+    const e = makeTodoMarkEnv({ watch: true })
+    const content = e.makeEl({ tag: 'p' })
+    const row = e.makeEl({ tag: 'div', classes: ['list-item'], todoRow: true })
+    const unrelatedMark = e.makeEl({ tag: 'mark', classes: ['label'] })
+    const plainListItem = e.makeEl({ tag: 'div', classes: ['list-item'] })
+    const nonTodoListItemMark = e.makeEl({ tag: 'mark', parent: plainListItem })
+    const rowButton = e.makeEl({ tag: 'button', parent: row })
+    const clickableMark = e.makeEl({ tag: 'mark', attrs: { _clickable: '' }, parent: row })
+    const foldButton = e.makeEl({ tag: 'button', classes: ['lc-fold'] })
+    const linkInRow = e.makeEl({ tag: 'a', attrs: { href: 'https://example.com' }, parent: row })
+    const markInLink = e.makeEl({ tag: 'mark', parent: linkInRow })
+    const markInRow = e.makeEl({ tag: 'mark', parent: row })
+    const linkInMark = e.makeEl({ tag: 'a', attrs: { href: 'https://example.com' }, parent: markInRow })
+
+    for (const bad of [unrelatedMark, nonTodoListItemMark, rowButton, clickableMark, foldButton, markInLink, linkInMark]) {
+      e.swipeRight(bad, content)
+      e.swipeRight(content, bad)
+    }
+    await e.flush()
+    expect(e.traversed).toEqual([])
+    expect(e.reasons).toEqual(Array(14).fill('target_ctrl'))
+    e.ctrl.destroy()
+  })
+})
+
+test('todo row mark: admitted row mark still enforces horizontal scrolling ancestor check', async () => {
+  await withFakeElement(async () => {
+    const e = makeTodoMarkEnv({ watch: true })
+    const content = e.makeEl({ tag: 'p' })
+    const scroller = e.makeEl({ tag: 'div', overflowX: 'auto', scrollWidth: 600, clientWidth: 390 })
+    const row = e.makeEl({ tag: 'div', classes: ['list-item'], todoRow: true, parent: scroller })
+    const mark = e.makeEl({ tag: 'mark', classes: ['label'], parent: row })
+
+    e.resetStyleReads()
+    e.swipeRight(mark, content)
+    await e.flush()
+    expect(e.traversed).toEqual([])
+    expect(e.reasons).toEqual(['target_hscroll'])
+    expect(e.getStyleReads()).toBeGreaterThan(0)
+    e.ctrl.destroy()
+  })
+})
+
+test('todo row mark: split start with excluded contact second is rejected', async () => {
+  await withFakeElement(async () => {
+    const e = makeTodoMarkEnv({ watch: true })
+    const row = e.makeEl({ tag: 'div', classes: ['list-item'], todoRow: true })
+    const rowMark = e.makeEl({ tag: 'mark', classes: ['label'], parent: row })
+    const unrelatedMark = e.makeEl({ tag: 'mark', classes: ['label'] })
+    const rowButton = e.makeEl({ tag: 'button', parent: row })
+    const linkInRow = e.makeEl({ tag: 'a', attrs: { href: 'https://example.com' }, parent: row })
+    const markInLink = e.makeEl({ tag: 'mark', parent: linkInRow })
+
+    for (const excluded of [unrelatedMark, rowButton, markInLink]) {
+      e.splitSwipeRight(rowMark, excluded)
+    }
+    await e.flush()
+    expect(e.traversed).toEqual([])
+    expect(e.reasons).toEqual(['target_ctrl', 'target_ctrl', 'target_ctrl'])
+    e.ctrl.destroy()
+  })
+})
+
+test('todo choice veto: untrusted choose on todo list before pairing rejects swipe after cancellation and allows fresh recovery', async () => {
+  await withFakeElement(async () => {
+    const e = makeTodoMarkEnv({ watch: true })
+    const content = e.makeEl({ tag: 'p' })
+    const todoList = e.makeEl({ tag: 'div', classes: ['list'], todoList: true })
+    const row = e.makeEl({ tag: 'div', classes: ['list-item'], todoRow: true, parent: todoList })
+    const rowMark = e.makeEl({ tag: 'mark', classes: ['label'], parent: row })
+
+    const replayChooseThenCancel = (t1: HTMLElement) => {
+      const a0 = e.mkTouch(1, 50, 200, t1)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0], changedTouches: [a0] })
+      e.advance(20)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 61, 200, t1)] })
+      e.win.emit('choose', { isTrusted: false, target: todoList })
+      e.advance(20)
+      const a1 = e.mkTouch(1, 55, 200, t1)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [a1] })
+      // Drag cancelled by nonprimary pointerdown before finger 2 touchstart pairs
+      e.win.emit('unchoose', { isTrusted: false, target: todoList })
+      e.win.emit('end', { isTrusted: false, target: todoList })
+      e.advance(30)
+      const b0 = e.mkTouch(2, 55, 260, content)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a1, b0], changedTouches: [b0] })
+      e.advance(50)
+      const a2 = e.mkTouch(1, 135, 200, t1)
+      const b2 = e.mkTouch(2, 135, 260, content)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [a2, b2] })
+      e.advance(20)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a2, b2] })
+    }
+
+    replayChooseThenCancel(content)
+    replayChooseThenCancel(rowMark)
+    await e.flush()
+    expect(e.traversed, 'choose before pairing vetoes both plain-row and row-mark swipes').toEqual([])
+
+    // Fresh recovery after veto succeeds on both row mark and plain text
+    e.swipeRight(rowMark, content)
+    await e.flush()
+    e.swipeRight(content, content)
+    await e.flush()
+    expect(e.traversed).toEqual(['k0', 'k0'])
+
+    const chooseHandlers = e.win.listeners.get('choose') ?? []
+    expect(chooseHandlers.length, 'choose registered once').toBe(1)
+    expect(chooseHandlers[0].opt, 'choose passive capture').toEqual({ capture: true, passive: true })
+    e.ctrl.destroy()
+    for (const hs of e.win.listeners.values()) expect(hs).toEqual([])
+  })
+})
+
+test('todo choice veto: ignores choose from unrelated elements and choose while idle', async () => {
+  await withFakeElement(async () => {
+    const e = makeTodoMarkEnv({ watch: true })
+    const content = e.makeEl({ tag: 'p' })
+    const todoList = e.makeEl({ tag: 'div', classes: ['list'], todoList: true })
+    const otherList = e.makeEl({ tag: 'div', classes: ['list'] })
+
+    // choose on todo list while idle does not wedge next swipe
+    e.win.emit('choose', { isTrusted: false, target: todoList })
+    e.swipeRight(content, content)
+    await e.flush()
+    expect(e.traversed).toEqual(['k0'])
+
+    // choose on another element (even with .list class) or non-Element during phase 'one' does not veto
+    const a0 = e.mkTouch(1, 100, 200, content)
+    const b0 = e.mkTouch(2, 100, 260, content)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0], changedTouches: [a0] })
+    e.win.emit('choose', { isTrusted: false, target: otherList })
+    e.win.emit('choose', { isTrusted: false, target: null })
+    e.advance(10)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [b0] })
+    e.advance(50)
+    const a2 = e.mkTouch(1, 180, 200, content)
+    const b2 = e.mkTouch(2, 180, 260, content)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [a2, b2] })
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a2, b2] })
+    await e.flush()
+    expect(e.traversed).toEqual(['k0', 'k0'])
+
+    e.ctrl.destroy()
+  })
+})

@@ -179,7 +179,7 @@ export function probeSwipeCapabilities(nav: NavigationLike | null | undefined, o
 
 const EXCLUDED_START_SELECTOR =
   '.header, .editor, .item-menu, .edit-menu, .state-marks, .button, .toggle, ' +
-  'mark, [_clickable], .log-summary, .deps-summary, .dependents-summary, .deps-title, .dependents-title, ' +
+  '[_clickable], .log-summary, .deps-summary, .dependents-summary, .deps-title, .dependents-title, ' +
   'code[data-tag-link], code[data-command-link], .lc-header, .lc-uncertain, .lc-close, .lc-fold, ' +
   '.column-padding, .column.hidden, .super-container.hidden, ' +
   'a[href], button, input, select, textarea, summary, label, audio, video, canvas, svg, iframe, frame, object, embed, ' +
@@ -245,6 +245,9 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     const root = deps.getContentRoot(), el = target instanceof Element ? target : (target as Node | null)?.parentElement ?? null
     if (!root || !el || !el.isConnected || !root.contains(el)) return 'target_out'
     if (el.closest(EXCLUDED_START_SELECTOR)) return 'target_ctrl'
+    const mark = el.closest('mark')
+    if (mark && (!(win as Window & { _todoer_touch_watch?: unknown })._todoer_touch_watch ||
+      !mark.closest('.todoer-widget > .list > .list-item-container[data-id] > .list-item'))) return 'target_ctrl'
     for (let cur: Element | null = el; cur && cur !== doc.body && cur !== doc.documentElement; cur = cur.parentElement) {
       const ox = win.getComputedStyle(cur).overflowX
       if (ox === 'scroll' || ((ox === 'auto' || ox === 'overlay') && cur.scrollWidth > cur.clientWidth + 1)) return 'target_hscroll'
@@ -385,6 +388,9 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
   const pc: AddEventListenerOptions = { capture: true, passive: true }, pa: AddEventListenerOptions = { passive: true }
   const binds: [EventTarget, string, EventListener, AddEventListenerOptions?][] = [
     [win, 'touchstart', onTouch('touchstart'), pc], [win, 'touchmove', onTouch('touchmove'), pc], [win, 'touchend', onTouch('touchend'), pc],
+    [win, 'choose', e => {
+      if (state.phase === 'one' && e.target instanceof Element && e.target.matches('.todoer-widget > .list')) state = REJECTED
+    }, pc],
     [win, 'touchcancel', e => { const te = e as TouchEvent; if (te.isTrusted) { const wasPendingStart = pending?.kind === 'start'; flushPending(true); const prev = wasPendingStart ? IDLE_SWIPE_STATE : state; state = stepSwipeSequence(state, { type: 'cancel', touches: sample(te.touches) }).state; oneHadSel = false; dropStart(); if (obs) safe(() => obs.onCancel?.(te, prev, state)) } }, pc],
     [win, 'scroll', onScrollOrScale('scroll'), pc], [win, 'popstate', () => clearAttempt('reset_pop'), pc],
     [win, 'compositionstart', () => { composing = true; clearAttempt('reset_comp') }, pc], [win, 'compositionend', () => { composing = false }, pc],
