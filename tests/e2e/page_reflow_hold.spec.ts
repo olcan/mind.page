@@ -317,6 +317,89 @@ test('width reflow withholds target scroll while editable is focused outside dia
       [fillId, px] as const,
     )
 
+  const shrinkFillerAndLayout = async (fillId: string, tId: string, px: number, label: string) => {
+    const res = await page.evaluate(
+      ([fId, expectedTargetId, h]) => {
+        const w = window as unknown as { __layoutCount: number; __layout: () => void }
+        const list = window.__items as unknown as {
+          id: string
+          height: number
+          target?: boolean
+          lastVisible?: boolean
+          column?: number
+          pos?: number
+          mover?: boolean
+        }[]
+        const container = document.getElementById('super-container-' + fId)?.querySelector<HTMLElement>('.container') ?? null
+        const block = container?.querySelector<HTMLElement>('.item > .content div[style]') ?? null
+        const fillRec = list.find(it => it.id === fId) ?? null
+        const readTarget = () => {
+          const rec = list.find(it => it.id === expectedTargetId) ?? null
+          const shown = document.querySelector<HTMLElement>('.column:not(.hidden) .super-container.target')
+          const shownId = shown?.id.startsWith('super-container-') ? shown.id.slice('super-container-'.length) : null
+          return {
+            exists: !!rec,
+            id: rec?.id ?? null,
+            shown: shownId === expectedTargetId && !!rec?.lastVisible && !!rec?.target,
+            column: rec?.column ?? null,
+            pos: rec?.pos ?? null,
+            mover: !!rec?.mover,
+          }
+        }
+        const layoutsBefore = w.__layoutCount
+        const fillerMeasuredBefore = container ? container.offsetHeight : null
+        const fillerStoredBefore = fillRec?.height ?? null
+        const targetBefore = readTarget()
+        if (container && block && fillRec) {
+          block.style.height = `${h}px`
+          fillRec.height = container.offsetHeight
+          w.__layout()
+        }
+        const layoutsAfter = w.__layoutCount
+        const fillerMeasuredAfter = container ? container.offsetHeight : null
+        const fillerStoredAfter = fillRec?.height ?? null
+        const targetAfter = readTarget()
+        return {
+          layoutsBefore,
+          layoutsAfter,
+          fillerMeasuredBefore,
+          fillerMeasuredAfter,
+          fillerStoredBefore,
+          fillerStoredAfter,
+          targetExistsBefore: targetBefore.exists,
+          targetExistsAfter: targetAfter.exists,
+          targetIdBefore: targetBefore.id,
+          targetIdAfter: targetAfter.id,
+          targetShownBefore: targetBefore.shown,
+          targetShownAfter: targetAfter.shown,
+          targetColumnBefore: targetBefore.column,
+          targetColumnAfter: targetAfter.column,
+          targetPosBefore: targetBefore.pos,
+          targetPosAfter: targetAfter.pos,
+          targetMoverBefore: targetBefore.mover,
+          targetMoverAfter: targetAfter.mover,
+        }
+      },
+      [fillId, tId, px] as const,
+    )
+    expect(res.layoutsAfter, `${label}: exactly one layout pass ran`).toBe(res.layoutsBefore + 1)
+    expect(res.fillerMeasuredBefore, `${label}: filler measured height before shrink`).not.toBeNull()
+    expect(res.fillerStoredBefore, `${label}: filler stored height before shrink`).not.toBeNull()
+    expect(res.fillerMeasuredAfter, `${label}: filler measured height shrank`).toBeLessThan(res.fillerMeasuredBefore!)
+    expect(res.fillerStoredAfter, `${label}: filler stored height matched measured height`).toBe(res.fillerMeasuredAfter)
+    expect(res.fillerStoredAfter, `${label}: filler stored height shrank`).toBeLessThan(res.fillerStoredBefore!)
+    expect(res.targetExistsBefore && res.targetExistsAfter, `${label}: target record exists before and after`).toBe(true)
+    expect(res.targetIdBefore, `${label}: target id before shrink`).toBe(tId)
+    expect(res.targetIdAfter, `${label}: same target id after shrink`).toBe(res.targetIdBefore)
+    expect(res.targetShownBefore && res.targetShownAfter, `${label}: target shown before and after shrink`).toBe(true)
+    expect(res.targetColumnBefore, `${label}: target column before shrink`).not.toBeNull()
+    expect(res.targetColumnAfter, `${label}: target stayed in same column`).toBe(res.targetColumnBefore)
+    expect(res.targetPosBefore, `${label}: target pos before shrink`).not.toBeNull()
+    expect(res.targetPosAfter, `${label}: same shown target moved up`).toBeLessThan(res.targetPosBefore!)
+    expect(res.targetMoverAfter, `${label}: filler shrink moved target`).toBe(true)
+    return res
+  }
+
   const recordScrollCalls = async (fn: () => Promise<unknown>): Promise<number[]> => {
     await page.evaluate(() => {
       const w = window as unknown as {
@@ -523,9 +606,8 @@ test('width reflow withholds target scroll while editable is focused outside dia
     expect(p5aBefore.activeId, 'Phase 5a premise: blurred at old-width dispatch').not.toBe('textarea-mindbox')
     await holdRAFs()
     try {
-      await setFillerHeight(fill1Id, 200)
-      await page.evaluate(() => (window as unknown as { __layout: () => void }).__layout())
-      expect(await itemMover(targetId), 'Phase 5a premise: filler shrink moved target at old width').toBe(true)
+      const p5aShrink = await shrinkFillerAndLayout(fill1Id, targetId, 200, 'Phase 5a premise')
+      expect(p5aShrink.layoutsAfter, 'Phase 5a premise: old-width filler shrink ran as next layout').toBe(p5aBefore.layouts + 1)
       await expect
         .poll(heldRAFCount, { timeout: 5_000, message: 'Phase 5a premise: genuine moved=true queued target scroll at old width' })
         .toBeGreaterThan(0)
@@ -710,10 +792,8 @@ test('width reflow withholds target scroll while editable is focused outside dia
     expect(await itemMover(targetId), 'Phase 6 premise: stationary #pdr_target kept lastScrolledTarget unstamped').toBe(false)
     expect(Math.abs((await snap()).scrollTop - p6Departed), 'Phase 6 premise: still departed from reflowScrollTop before mover').toBeLessThanOrEqual(4)
     // Now shrink filler inside the same 2000 ms window so #pdr_target qualifies via moved=true while reflowCorrecting()=false.
-    await setFillerHeight(fill1Id, 200)
-    await page.evaluate(() => (window as unknown as { __layout: () => void }).__layout())
+    await shrinkFillerAndLayout(fill1Id, targetId, 200, 'Phase 6 premise')
     expect(Date.now() - p6ReflowAt, 'Phase 6 premise: mover layout ran inside 2000 ms window').toBeLessThan(2000)
-    expect(await itemMover(targetId), 'Phase 6 premise: filler shrink moved #pdr_target').toBe(true)
     await waitFrames(page, 8)
     const p6After = await snap()
     expect(p6After.targetInBand, 'Phase 6: mover inside 2s window withheld even after position correction stopped').toBe(false)
@@ -748,18 +828,47 @@ test('width reflow withholds target scroll while editable is focused outside dia
 
     // Phase 7c: Height-only resize starts no width window — focused filler move still scrolls to target.
     await selectStationaryTargetWithUnstampedId()
+    expect(Date.now() - lastWidthAt, 'Phase 7c premise: outside previous width window').toBeGreaterThanOrEqual(2000)
     await focusMindboxNoClick(page)
+    const p7cBeforeResize = await snap()
+    expect(p7cBeforeResize.clientWidth, 'Phase 7c premise: starts at width 931').toBe(931)
+    expect(
+      await page.evaluate(() => ((window as unknown as { _mindboxApplied?: string })._mindboxApplied ?? '').trim()),
+      'Phase 7c premise: query starts on #pdr_target',
+    ).toBe('#pdr_target')
+    const p7cHeightChangeAt = Date.now()
     await page.setViewportSize({ width: 931, height: 780 })
     await expect.poll(() => page.evaluate(() => window.innerHeight), { timeout: 5_000 }).toBe(780)
     await page.waitForTimeout(320)
     await page.evaluate(() => (window as unknown as { __layout: () => void }).__layout())
     await waitFrames(page, 4)
-    expect((await snap()).activeId, 'Phase 7c premise: MindBox still focused after height-only resize').toBe('textarea-mindbox')
-    expect((await snap()).targetInBand, 'Phase 7c premise: target still out of band after height-only resize').toBe(false)
-    await setFillerHeight(fill1Id, 200)
-    await page.evaluate(() => (window as unknown as { __layout: () => void }).__layout())
-    expect(await itemMover(targetId), 'Phase 7c premise: filler shrink moved target').toBe(true)
-    await expect.poll(async () => (await snap()).targetInBand, { timeout: 5_000, message: 'Phase 7c: height-only resize started no width window so mover scrolled to target' }).toBe(true)
+    const p7cBefore = await snap()
+    expect(p7cBefore.clientWidth, 'Phase 7c premise: width unchanged after height-only resize').toBe(p7cBeforeResize.clientWidth)
+    expect(
+      await page.evaluate(() => ((window as unknown as { _mindboxApplied?: string })._mindboxApplied ?? '').trim()),
+      'Phase 7c premise: query unchanged after height-only resize',
+    ).toBe('#pdr_target')
+    expect(p7cBefore.activeId, 'Phase 7c premise: MindBox still focused after height-only resize').toBe('textarea-mindbox')
+    expect(p7cBefore.targetId, 'Phase 7c premise: target unchanged after height-only resize').toBe(targetId)
+    expect(p7cBefore.targetInBand, 'Phase 7c premise: target still out of band after height-only resize').toBe(false)
+    await shrinkFillerAndLayout(fill1Id, targetId, 200, 'Phase 7c premise')
+    expect(Date.now() - p7cHeightChangeAt, 'Phase 7c premise: filler shrink ran within 2000 ms of height change').toBeLessThan(2000)
+    let p7cAfter = p7cBefore
+    let p7cMovedAt = 0
+    await expect
+      .poll(
+        async () => {
+          p7cAfter = await snap()
+          p7cMovedAt = Date.now()
+          return p7cAfter.targetId === targetId && p7cAfter.targetInBand && p7cAfter.scrollTop > p7cBefore.scrollTop
+        },
+        { timeout: 5_000, message: 'Phase 7c: height-only resize started no width window so mover scrolled to target' },
+      )
+      .toBe(true)
+    expect(p7cMovedAt - p7cHeightChangeAt, 'Phase 7c: move happened within 2000 ms of height change').toBeLessThan(2000)
+    expect(p7cAfter.targetId, 'Phase 7c: same target in band after height-only move').toBe(targetId)
+    expect(p7cAfter.targetInBand, 'Phase 7c: target in band after flush').toBe(true)
+    expect(p7cAfter.scrollTop, 'Phase 7c: scroll increased to bring target into band').toBeGreaterThan(p7cBefore.scrollTop)
   } finally {
     await ctx.close()
     await cleanupAccount(adminSnapshot)
