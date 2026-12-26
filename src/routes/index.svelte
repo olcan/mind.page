@@ -10093,8 +10093,16 @@
     if (rect.height <= 0 || rect.width <= 0) return
     const vpTop = visualViewport?.offsetTop ?? 0
     const vpHeight = visualViewport?.height ?? innerHeight
-    if (rect.bottom > vpTop && rect.top < vpTop + vpHeight) return
-    scrollTo(Math.max(pageTop(), scrollTopOf(elem) - vpHeight / 4))
+    if (rect.top >= vpTop) return
+    const up = vpTop + vpHeight / 4 - rect.bottom
+    if (up <= 0) return
+    const current = scroller.scrollTop
+    const target = Math.max(pageTop(), current - up)
+    if (target >= current) return
+    // This target is already in scrollTop coordinates. Cancel the offset scrollTo adds.
+    const offset =
+      scrollOffset(innerHeight, document.body.offsetHeight, document.documentElement.clientWidth, visualViewport)
+    scrollTo(target - offset)
   }
   function onItemResized(id, container, trigger: string) {
     const isToggle = !!trigger?.endsWith('toggle')

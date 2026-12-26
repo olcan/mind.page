@@ -1,5 +1,6 @@
 import { expect, test, type Browser, type CDPSession, type Page } from '@playwright/test'
 import { encryptWithSecret } from '../../src/crypto.js'
+import { scrollOffset } from '../../src/scroll_offset.js'
 import { SCROLLER_CHOOSER_ID } from '../../src/scroller_trial.js'
 import { mindbox } from './editor_helpers.js'
 import { ADMIN, firestore, secretFor, signIn, waitForApp } from './helpers.js'
@@ -202,6 +203,8 @@ async function visiblePointIn(page: Page, selector: string): Promise<{ x: number
 type ItemGeom = {
   mode: string
   scrollTop: number
+  pageTop: number
+  vpTop: number
   vh: number
   layouts: number
   pending: boolean
@@ -238,6 +241,7 @@ async function readGeometry(page: Page, itemId: string): Promise<ItemGeom> {
     const w = window as unknown as {
       _scroller?: () => HTMLElement
       _scroller_mode?: string
+      _page_top?: () => number
       __layoutCount?: number
       __layoutPending?: boolean
       _reader_scroll_seq?: number
@@ -254,6 +258,8 @@ async function readGeometry(page: Page, itemId: string): Promise<ItemGeom> {
     return {
       mode: w._scroller_mode ?? 'unknown',
       scrollTop: scroller.scrollTop,
+      pageTop: w._page_top?.() ?? 0,
+      vpTop: window.visualViewport?.offsetTop ?? 0,
       vh: window.visualViewport?.height ?? window.innerHeight,
       layouts: w.__layoutCount ?? 0,
       pending: !!w.__layoutPending,
@@ -275,6 +281,223 @@ async function scrollAndWaitQuiet(page: Page, y: number) {
   await page.waitForTimeout(550)
   await waitLayoutSettled(page)
 }
+async function centerPointIn(page: Page, selector: string): Promise<{ x: number; y: number }> {
+  const pt = await page.evaluate(sel => {
+    const el = document.querySelector<HTMLElement>(sel)
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    const top = Math.max(r.top + 2, 10)
+    const bottom = Math.min(r.bottom - 2, window.innerHeight - 10)
+    if (bottom <= top || r.width <= 4) return null
+    const x = Math.round(r.left + r.width / 2)
+    const y = Math.round((top + bottom) / 2)
+    const hit = document.elementFromPoint(x, y)
+    if (!hit || (!el.contains(hit) && !hit.contains(el))) return null
+    return { x, y }
+  }, selector)
+  expect(pt, `hit-testable center point inside ${selector}`).toBeTruthy()
+  return pt!
+}
+
+async function scrollToQuietSub300(page: Page, y: number) {
+  await page.evaluate(dest => window._scroll_to(dest), y)
+  await waitFrames(page, 4)
+}
+
+type ViewportOverrides = {
+  innerHeight?: number
+  vpTop?: number
+  vpHeight?: number
+  vpWidth?: number
+}
+
+async function withViewportMetrics<T>(
+  page: Page,
+  overrides: ViewportOverrides,
+  fn: () => Promise<T>,
+): Promise<T> {
+  await page.evaluate(ov => {
+    type Saved = { obj: object; key: string; hadOwn: boolean; desc: PropertyDescriptor | undefined }
+    const saved: Saved[] = []
+    const apply = (obj: object, key: string, val: number) => {
+      const hadOwn = Object.prototype.hasOwnProperty.call(obj, key)
+      const desc = hadOwn ? Object.getOwnPropertyDescriptor(obj, key) : undefined
+      saved.push({ obj, key, hadOwn, desc })
+      Object.defineProperty(obj, key, { configurable: true, get: () => val })
+    }
+    if (ov.innerHeight !== undefined) apply(window, 'innerHeight', ov.innerHeight)
+    const vv = window.visualViewport
+    if (!vv && (ov.vpTop !== undefined || ov.vpHeight !== undefined || ov.vpWidth !== undefined)) {
+      throw new Error('visualViewport unavailable')
+    }
+    if (vv) {
+      if (ov.vpTop !== undefined) apply(vv, 'offsetTop', ov.vpTop)
+      if (ov.vpHeight !== undefined) apply(vv, 'height', ov.vpHeight)
+      if (ov.vpWidth !== undefined) apply(vv, 'width', ov.vpWidth)
+    }
+    ;(window as unknown as { __csSavedMetrics?: Saved[] }).__csSavedMetrics = saved
+  }, overrides)
+  try {
+    return await fn()
+  } finally {
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        __csSavedMetrics?: { obj: object; key: string; hadOwn: boolean; desc: PropertyDescriptor | undefined }[]
+      }
+      const saved = w.__csSavedMetrics ?? []
+      for (let i = saved.length - 1; i >= 0; i--) {
+        const entry = saved[i]
+        if (entry.hadOwn && entry.desc) Object.defineProperty(entry.obj, entry.key, entry.desc)
+        else delete (entry.obj as Record<string, unknown>)[entry.key]
+      }
+      delete w.__csSavedMetrics
+    })
+  }
+}
+
+type ScrollerWriteReport = {
+  calls: { method: string; y: number }[]
+  jumps: number
+}
+
+async function withScrollerWriteCounter<T>(
+  page: Page,
+  fn: () => Promise<T>,
+): Promise<{ result: T; report: ScrollerWriteReport }> {
+  await page.evaluate(() => {
+    const w = window as unknown as {
+      _scroller?: () => HTMLElement
+      __csWriteTrap?: { stop: () => ScrollerWriteReport }
+    }
+    w.__csWriteTrap?.stop()
+    const scroller = w._scroller?.() ?? document.body
+    const calls: { method: string; y: number }[] = []
+    let jumps = 0
+    const onJump = () => {
+      jumps++
+    }
+    window.addEventListener('mindpage-jump', onJump)
+
+    const hadScrollTo = Object.prototype.hasOwnProperty.call(scroller, 'scrollTo')
+    const origScrollToDesc = hadScrollTo ? Object.getOwnPropertyDescriptor(scroller, 'scrollTo') : undefined
+    const origScrollTo = scroller.scrollTo
+    scroller.scrollTo = function (this: HTMLElement, ...args: unknown[]) {
+      const y =
+        typeof args[0] === 'object' && args[0] !== null
+          ? Number((args[0] as ScrollToOptions).top ?? 0)
+          : Number(args[1] ?? 0)
+      calls.push({ method: 'scrollTo', y })
+      return origScrollTo.apply(this, args as Parameters<HTMLElement['scrollTo']>)
+    } as typeof scroller.scrollTo
+
+    const hadScrollBy = Object.prototype.hasOwnProperty.call(scroller, 'scrollBy')
+    const origScrollByDesc = hadScrollBy ? Object.getOwnPropertyDescriptor(scroller, 'scrollBy') : undefined
+    const origScrollBy = scroller.scrollBy
+    scroller.scrollBy = function (this: HTMLElement, ...args: unknown[]) {
+      const y =
+        typeof args[0] === 'object' && args[0] !== null
+          ? Number((args[0] as ScrollToOptions).top ?? 0)
+          : Number(args[1] ?? 0)
+      calls.push({ method: 'scrollBy', y })
+      return origScrollBy.apply(this, args as Parameters<HTMLElement['scrollBy']>)
+    } as typeof scroller.scrollBy
+
+    const hadScrollTop = Object.prototype.hasOwnProperty.call(scroller, 'scrollTop')
+    const origScrollTopDesc = hadScrollTop ? Object.getOwnPropertyDescriptor(scroller, 'scrollTop') : undefined
+    const protoScrollTop = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop')
+    if (protoScrollTop?.get && protoScrollTop?.set) {
+      Object.defineProperty(scroller, 'scrollTop', {
+        configurable: true,
+        get() {
+          return protoScrollTop.get!.call(this)
+        },
+        set(v: number) {
+          calls.push({ method: 'scrollTop', y: v })
+          protoScrollTop.set!.call(this, v)
+        },
+      })
+    }
+
+    let stopped = false
+    w.__csWriteTrap = {
+      stop: () => {
+        if (stopped) return { calls, jumps }
+        stopped = true
+        window.removeEventListener('mindpage-jump', onJump)
+        if (hadScrollTo && origScrollToDesc) Object.defineProperty(scroller, 'scrollTo', origScrollToDesc)
+        else delete (scroller as unknown as Record<string, unknown>).scrollTo
+        if (hadScrollBy && origScrollByDesc) Object.defineProperty(scroller, 'scrollBy', origScrollByDesc)
+        else delete (scroller as unknown as Record<string, unknown>).scrollBy
+        if (hadScrollTop && origScrollTopDesc) Object.defineProperty(scroller, 'scrollTop', origScrollTopDesc)
+        else delete (scroller as unknown as Record<string, unknown>).scrollTop
+        return { calls, jumps }
+      },
+    }
+  })
+  try {
+    const result = await fn()
+    const report = await page.evaluate(() => {
+      const w = window as unknown as { __csWriteTrap?: { stop: () => ScrollerWriteReport } }
+      const out = w.__csWriteTrap?.stop() ?? { calls: [], jumps: 0 }
+      delete w.__csWriteTrap
+      return out
+    })
+    return { result, report }
+  } catch (err) {
+    await page.evaluate(() => {
+      const w = window as unknown as { __csWriteTrap?: { stop: () => ScrollerWriteReport } }
+      w.__csWriteTrap?.stop()
+      delete w.__csWriteTrap
+    })
+    throw err
+  }
+}
+
+async function readOffsetMetrics(page: Page) {
+  return page.evaluate(() => ({
+    innerHeight: window.innerHeight,
+    bodyHeight: document.body.offsetHeight,
+    clientWidth: document.documentElement.clientWidth,
+    vvWidth: window.visualViewport?.width ?? null,
+    vvHeight: window.visualViewport?.height ?? window.innerHeight,
+    vvTop: window.visualViewport?.offsetTop ?? 0,
+  }))
+}
+
+async function readInertLineRect(page: Page, itemId: string) {
+  return page.evaluate(id => {
+    const el = document.querySelector<HTMLElement>(`#item-${id} .inert-block .inert-line`)
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { top: r.top, bottom: r.bottom, height: r.height, width: r.width }
+  }, itemId)
+}
+
+async function ensureCodeToggleOpen(page: Page, cdp: CDPSession | null, itemId: string) {
+  const openLoc = page.locator(`#item-${itemId} .cs-code-open`)
+  if (await openLoc.isVisible()) return
+  const g = await readGeometry(page, itemId)
+  await scrollToQuietSub300(page, Math.max(g.pageTop, g.scrollTop + g.cardRect.top - 120))
+  const closedPt = await centerPointIn(page, `#item-${itemId} .cs-code-closed`)
+  await tapPoint(page, cdp, closedPt.x, closedPt.y)
+  await expect(openLoc).toBeVisible({ timeout: 5_000 })
+  await waitFrames(page, 4)
+}
+
+async function ensureInertOpen(page: Page, cdp: CDPSession | null, itemId: string) {
+  const openedLoc = page.locator(`#item-${itemId} .inert-block.opened`)
+  if (await openedLoc.isVisible()) return
+  const line = await readInertLineRect(page, itemId)
+  if (!line || line.top < 40 || line.bottom > 760) {
+    const g = await readGeometry(page, itemId)
+    await scrollToQuietSub300(page, Math.max(g.pageTop, g.scrollTop + g.cardRect.bottom - 200))
+  }
+  const linePt = await centerPointIn(page, `#item-${itemId} .inert-block .inert-line`)
+  await tapPoint(page, cdp, linePt.x, linePt.y)
+  await expect(openedLoc).toBeVisible({ timeout: 5_000 })
+  await waitFrames(page, 4)
+}
+
 
 async function startScrollTrace(page: Page) {
   await page.evaluate(() => {
@@ -469,6 +692,13 @@ for (const targetMode of ['body', 'page'] as const) {
         afterInert.firstLineRect.bottom,
         `${mode}: inert item first line bottom inside viewport`,
       ).toBeLessThanOrEqual(afterInert.vh)
+      expect(afterInert.scrollTop, `${mode}: inert collapse had room above pageTop`).toBeGreaterThan(
+        afterInert.pageTop + 1,
+      )
+      expect(
+        Math.abs(afterInert.cardRect.bottom - (afterInert.vpTop + afterInert.vh / 4)),
+        `${mode}: inert closed card bottom lands within 1 px of vpTop + vh/4`,
+      ).toBeLessThanOrEqual(1)
       await finishScrollTraceAndAssertOnce(page, beforeInert.scrollTop, afterInert.scrollTop, `${mode} inert`)
 
       // 2) Item-code toggle (`resize('toggle')`): starts open, scroll deep inside, tap to collapse.
@@ -502,6 +732,13 @@ for (const targetMode of ['body', 'page'] as const) {
         afterCode.firstLineRect.bottom,
         `${mode}: code-toggle first line bottom inside viewport`,
       ).toBeLessThanOrEqual(afterCode.vh)
+      expect(afterCode.scrollTop, `${mode}: code-toggle collapse had room above pageTop`).toBeGreaterThan(
+        afterCode.pageTop + 1,
+      )
+      expect(
+        Math.abs(afterCode.cardRect.bottom - (afterCode.vpTop + afterCode.vh / 4)),
+        `${mode}: code-toggle closed card bottom lands within 1 px of vpTop + vh/4`,
+      ).toBeLessThanOrEqual(1)
       await finishScrollTraceAndAssertOnce(page, beforeCode.scrollTop, afterCode.scrollTop, `${mode} code-toggle`)
     })
   })
@@ -544,6 +781,10 @@ test('control: collapse that leaves the item in view keeps scroll unchanged in B
     expect(after.cardRect.height, `${mode}: closed card has positive height`).toBeGreaterThan(0)
     expect(after.cardRect.top, `${mode}: whole closed card top inside viewport`).toBeGreaterThanOrEqual(0)
     expect(after.cardRect.bottom, `${mode}: whole closed card bottom inside viewport`).toBeLessThanOrEqual(after.vh)
+    expect(
+      after.cardRect.bottom - after.vpTop,
+      `${mode}: lower-200 closed card bottom stays at or below quarter line (b >= q)`,
+    ).toBeGreaterThanOrEqual(after.vh / 4)
     expect(
       Math.abs(after.scrollTop - before.scrollTop),
       `${mode}: in-view collapse keeps scroll unchanged within 1 px`,
@@ -597,6 +838,14 @@ test('control: expand keeps scroll unchanged in Body and Page layouts even when 
       `[collapse_scroll_b2 ${browserName} ${mode} preamble-collapse] before scrollTop=${after.scrollTop.toFixed(1)} -> after scrollTop=${afterCollapse.scrollTop.toFixed(1)} card=${JSON.stringify(afterCollapse.cardRect)} closedLine=${JSON.stringify(closedLine)}`,
     )
     expect(
+      afterCollapse.cardRect.top - afterCollapse.vpTop,
+      `${mode}: tall-preamble closed card top stays above viewport (t < 0)`,
+    ).toBeLessThan(0)
+    expect(
+      afterCollapse.cardRect.bottom - afterCollapse.vpTop,
+      `${mode}: tall-preamble closed card bottom stays at or below quarter line (b >= q)`,
+    ).toBeGreaterThanOrEqual(afterCollapse.vh / 4)
+    expect(
       Math.abs(afterCollapse.scrollTop - after.scrollTop),
       `${mode}: preamble collapse keeps scroll unchanged within 1 px`,
     ).toBeLessThanOrEqual(1)
@@ -628,10 +877,6 @@ test('sub-300 px collapse off-screen brings item into view without queuing a lay
     expect(before.pending, `${mode}: premise — settled fixture has no pending layout`).toBe(false)
     expect(before.cardRect.top, `${mode}: premise — card top above viewport`).toBeLessThan(0)
     expect(before.cardRect.bottom, `${mode}: premise — open toggle body peeks into viewport`).toBeGreaterThan(60)
-    expect(
-      before.cardRect.bottom - bodyHeight,
-      `${mode}: premise — shrinking by ${bodyHeight} px moves closed card wholly above viewport`,
-    ).toBeLessThan(0)
 
     const togglePt = await visiblePointIn(page, `#item-${id} .cs-code-open`)
     await startScrollTrace(page)
@@ -649,11 +894,28 @@ test('sub-300 px collapse off-screen brings item into view without queuing a lay
 
     const after = await readGeometry(page, id)
     const shrink = before.cardRect.height - after.cardRect.height
+    const beforeDocTop = before.scrollTop + before.cardRect.top
+    const afterDocTop = after.scrollTop + after.cardRect.top
     console.info(
-      `[collapse_scroll_b2 ${browserName} ${mode} sub-300] shrink=${shrink.toFixed(1)} before scrollTop=${before.scrollTop.toFixed(1)} card=${JSON.stringify(before.cardRect)} -> after scrollTop=${after.scrollTop.toFixed(1)} card=${JSON.stringify(after.cardRect)} firstLine=${JSON.stringify(after.firstLineRect)} layouts=${before.layouts}->${after.layouts}`,
+      `[collapse_scroll_b2 ${browserName} ${mode} sub-300] shrink=${shrink.toFixed(1)} ` +
+        `before=${before.scrollTop.toFixed(1)} after=${after.scrollTop.toFixed(1)} ` +
+        `cardBottom=${after.cardRect.bottom.toFixed(1)} layouts=${before.layouts}->${after.layouts}`,
     )
     expect(shrink, `${mode}: actual shrink is positive`).toBeGreaterThan(100)
     expect(shrink, `${mode}: actual shrink is under 300 px`).toBeLessThan(300)
+    expect(
+      Math.abs(afterDocTop - beforeDocTop),
+      `${mode}: stable-top fixture kept card document top unchanged`,
+    ).toBeLessThanOrEqual(1)
+    expect(
+      before.cardRect.bottom - shrink,
+      `${mode}: premise — measured shrink leaves uncorrected closed bottom above vpTop`,
+    ).toBeLessThan(before.vpTop)
+    expect(after.scrollTop, `${mode}: sub-300 px collapse had room above pageTop`).toBeGreaterThan(after.pageTop + 1)
+    expect(
+      Math.abs(after.cardRect.bottom - (after.vpTop + after.vh / 4)),
+      `${mode}: sub-300 px closed card bottom lands within 1 px of vpTop + vh/4`,
+    ).toBeLessThanOrEqual(1)
     expect(after.scrollTop, `${mode}: sub-300 px collapse moved scroll upward`).toBeLessThan(before.scrollTop - 100)
     expect(after.firstLineRect.height, `${mode}: first line has positive height`).toBeGreaterThan(0)
     expect(after.firstLineRect.width, `${mode}: first line has positive width`).toBeGreaterThan(0)
@@ -898,5 +1160,519 @@ test('2026-11-20 focus rule: after a toggle tap with an editor focused, the page
       Math.abs(after.scrollTop - before.scrollTop),
       `${mode}: page followed no caret after toggle tap (scroll unchanged within 1 px)`,
     ).toBeLessThanOrEqual(1)
+  })
+})
+
+const PREAMBLE_Q_HTML = '<div style="height: 360px">tall preamble for quarter-line checks</div>\n\n'
+
+for (const targetMode of ['body', 'page'] as const) {
+  const rowTitle =
+    targetMode === 'body'
+      ? 'Body (old layout) · collapse to the quarter line'
+      : 'Page · collapse to the quarter line'
+  test(rowTitle, async ({ browser, browserName }) => {
+    const notes = [
+      ...FILLER_BOTTOM,
+      makeCodeToggleNote('#cs_small_q', 180),
+      makeInertNote('#cs_preamble_q', makeTallInertBody(3), PREAMBLE_Q_HTML),
+      ...FILLER_TOP,
+    ]
+    await runInLayouts(browser, browserName, notes, [targetMode], async ({ page, cdp, mode }) => {
+      expect(mode, 'expected target layout').toBe(targetMode)
+
+      // Measure closed small-toggle geometry first (starts open).
+      const smallId = await itemIdByLabel(page, '#cs_small_q')
+      const smallInit = await readGeometry(page, smallId)
+      await scrollToQuietSub300(page, smallInit.scrollTop + smallInit.cardRect.top - 120)
+      const firstClosePt = await visiblePointIn(page, `#item-${smallId} .cs-code-open`)
+      await tapPoint(page, cdp, firstClosePt.x, firstClosePt.y)
+      await expect(page.locator(`#item-${smallId} .cs-code-open`)).toBeHidden({ timeout: 5_000 })
+      await waitFrames(page, 6)
+      const smallClosed = await readGeometry(page, smallId)
+      const smallH = smallClosed.cardRect.height
+      const smallDocTop = smallClosed.scrollTop + smallClosed.cardRect.top
+      const q = smallClosed.vh / 4
+      expect(smallH, `${mode}: small closed height > 1 so b = 1 clips top`).toBeGreaterThan(1)
+      expect(smallH, `${mode}: small closed height < q`).toBeLessThan(q)
+
+      // 1) b = 1 (sliver) -> moves up q - 1; 2) b = -4 (narrow miss above screen) -> moves up q + 4.
+      for (const spec of [
+        { name: 'b = 1', targetB: 1, nominalUp: q - 1 },
+        { name: 'b = -4', targetB: -4, nominalUp: q + 4 },
+      ]) {
+        await ensureCodeToggleOpen(page, cdp, smallId)
+        await scrollToQuietSub300(page, Math.round(smallDocTop + smallH - spec.targetB))
+        const before = await readGeometry(page, smallId)
+        const uncorrectedB = before.cardRect.top + smallH - before.vpTop
+        const t = before.cardRect.top - before.vpTop
+        expect(before.pending, `${mode} ${spec.name}: no pending layout before tap`).toBe(false)
+        expect(t, `${mode} ${spec.name}: clipped above viewport (t < 0)`).toBeLessThan(0)
+        expect(Math.abs(uncorrectedB - spec.targetB), `${mode} ${spec.name}: uncorrected b matches`).toBeLessThanOrEqual(
+          1,
+        )
+        if (spec.targetB > 0) expect(uncorrectedB, `${mode} ${spec.name}: positive sliver > 0`).toBeGreaterThan(0)
+        else expect(uncorrectedB, `${mode} ${spec.name}: strictly above viewport < 0`).toBeLessThan(0)
+        expect(before.scrollTop - before.pageTop, `${mode} ${spec.name}: room to scroll`).toBeGreaterThan(
+          spec.nominalUp + 20,
+        )
+
+        const pt = await visiblePointIn(page, `#item-${smallId} .cs-code-open`)
+        const { result: after, report } = await withScrollerWriteCounter(page, async () => {
+          await tapPoint(page, cdp, pt.x, pt.y)
+          await expect(page.locator(`#item-${smallId} .cs-code-open`)).toBeHidden({ timeout: 5_000 })
+          await waitFrames(page, 6)
+          return readGeometry(page, smallId)
+        })
+        const expectedUp = q - uncorrectedB
+        const movedUp = before.scrollTop - after.scrollTop
+        expect(report.calls.length, `${mode} ${spec.name}: exactly one scroller write`).toBe(1)
+        if (mode === 'page') expect(report.jumps, `${mode} ${spec.name}: one Page jump`).toBe(1)
+        expect(Math.abs(movedUp - expectedUp), `${mode} ${spec.name}: upward travel matches q - b`).toBeLessThanOrEqual(
+          1,
+        )
+        expect(Math.abs(movedUp - spec.nominalUp), `${mode} ${spec.name}: matches nominal travel`).toBeLessThanOrEqual(
+          1.5,
+        )
+        expect(
+          Math.abs(after.cardRect.bottom - (after.vpTop + q)),
+          `${mode} ${spec.name}: closed bottom lands at vpTop + q`,
+        ).toBeLessThanOrEqual(1)
+        expect(after.layouts, `${mode} ${spec.name}: sub-300 px queued no layout`).toBe(before.layouts)
+      }
+
+      // Measure tall-preamble closed geometry first (starts closed).
+      const preId = await itemIdByLabel(page, '#cs_preamble_q')
+      const preInit = await readGeometry(page, preId)
+      const preDocTop = preInit.scrollTop + preInit.cardRect.top
+      const preH = preInit.cardRect.height
+      const preLineInit = await readInertLineRect(page, preId)
+      expect(preLineInit, `${mode}: preamble closed inert line exists`).toBeTruthy()
+      const preLineTopOffset = preLineInit!.top - preInit.cardRect.top
+      const preLineHeight = preLineInit!.height
+      expect(preH, `${mode}: tall-preamble closed height exceeds q + 50 so t < 0`).toBeGreaterThan(q + 50)
+
+      // 3) b = q - 4 (tall preamble, t < 0): moves up 4 px and keeps fully visible closed line visible.
+      await ensureInertOpen(page, cdp, preId)
+      await scrollToQuietSub300(page, Math.round(preDocTop + preH - (q - 4)))
+      const beforeQMinus4 = await readGeometry(page, preId)
+      const uncorrectedQM4 = beforeQMinus4.cardRect.top + preH - beforeQMinus4.vpTop
+      expect(beforeQMinus4.cardRect.top - beforeQMinus4.vpTop, `${mode} q-4: t < 0`).toBeLessThan(0)
+      expect(Math.abs(uncorrectedQM4 - (q - 4)), `${mode} q-4: uncorrected b near q - 4`).toBeLessThanOrEqual(1)
+      expect(uncorrectedQM4, `${mode} q-4: strictly above quarter line`).toBeLessThan(q - 2)
+      expect(
+        beforeQMinus4.cardRect.top + preLineTopOffset,
+        `${mode} q-4: closed line already inside viewport top before move`,
+      ).toBeGreaterThanOrEqual(beforeQMinus4.vpTop)
+      expect(
+        beforeQMinus4.cardRect.top + preLineTopOffset + preLineHeight,
+        `${mode} q-4: closed line already inside viewport bottom before move`,
+      ).toBeLessThanOrEqual(beforeQMinus4.vpTop + beforeQMinus4.vh)
+
+      const qm4Pt = await visiblePointIn(page, `#item-${preId} .inert-block`)
+      const qm4Run = await withScrollerWriteCounter(page, async () => {
+        await tapPoint(page, cdp, qm4Pt.x, qm4Pt.y)
+        await expect(page.locator(`#item-${preId} .inert-block.closed`)).toBeVisible({ timeout: 5_000 })
+        await waitFrames(page, 6)
+        return { geom: await readGeometry(page, preId), line: await readInertLineRect(page, preId) }
+      })
+      const afterQM4 = qm4Run.result.geom
+      const movedQM4 = beforeQMinus4.scrollTop - afterQM4.scrollTop
+      expect(qm4Run.report.calls.length, `${mode} q-4: exactly one scroller write`).toBe(1)
+      if (mode === 'page') expect(qm4Run.report.jumps, `${mode} q-4: one Page jump`).toBe(1)
+      expect(Math.abs(movedQM4 - (q - uncorrectedQM4)), `${mode} q-4: upward travel matches q - b`).toBeLessThanOrEqual(
+        1,
+      )
+      expect(Math.abs(movedQM4 - 4), `${mode} q-4: upward travel near 4 px`).toBeLessThanOrEqual(1.5)
+      expect(
+        Math.abs(afterQM4.cardRect.bottom - (afterQM4.vpTop + q)),
+        `${mode} q-4: closed bottom lands at vpTop + q`,
+      ).toBeLessThanOrEqual(1)
+      expect(afterQM4.cardRect.top - afterQM4.vpTop, `${mode} q-4: card top still clipped`).toBeLessThan(0)
+      expect(qm4Run.result.line, `${mode} q-4: closed line exists after move`).toBeTruthy()
+      expect(qm4Run.result.line!.top, `${mode} q-4: closed line stays inside viewport top`).toBeGreaterThanOrEqual(
+        afterQM4.vpTop,
+      )
+      expect(qm4Run.result.line!.bottom, `${mode} q-4: closed line stays inside viewport bottom`).toBeLessThanOrEqual(
+        afterQM4.vpTop + afterQM4.vh,
+      )
+
+      // 4) b = q (exact equality via temporary vpTop from measured fractional closed bottom): zero writes.
+      await scrollToQuietSub300(page, Math.round(preDocTop + preH - (q + 20)))
+      const closedExactRef = await readGeometry(page, preId)
+      const exactVpTop = closedExactRef.cardRect.bottom - q
+      expect(exactVpTop, `${mode} b=q: positive temporary vpTop`).toBeGreaterThan(10)
+      expect(closedExactRef.cardRect.top - exactVpTop, `${mode} b=q: t < 0`).toBeLessThan(0)
+      expect(exactVpTop + q - closedExactRef.cardRect.bottom, `${mode} b=q: IEEE-754 exact zero`).toBe(0)
+
+      await ensureInertOpen(page, cdp, preId)
+      await scrollToQuietSub300(page, closedExactRef.scrollTop)
+      const beforeExact = await readGeometry(page, preId)
+      expect(beforeExact.scrollTop, `${mode} b=q: returned to exact measured scrollTop`).toBe(closedExactRef.scrollTop)
+      expect(beforeExact.cardRect.top, `${mode} b=q: stable card top`).toBe(closedExactRef.cardRect.top)
+      const exactPt = await visiblePointIn(page, `#item-${preId} .inert-block`)
+      const exactRun = await withViewportMetrics(page, { vpTop: exactVpTop }, () =>
+        withScrollerWriteCounter(page, async () => {
+          await tapPoint(page, cdp, exactPt.x, exactPt.y)
+          await expect(page.locator(`#item-${preId} .inert-block.closed`)).toBeVisible({ timeout: 5_000 })
+          await waitFrames(page, 6)
+          return readGeometry(page, preId)
+        }),
+      )
+      expect(exactRun.result.cardRect.top - exactRun.result.vpTop, `${mode} b=q: t < 0 after close`).toBeLessThan(0)
+      expect(
+        exactRun.result.vpTop + exactRun.result.vh / 4 - exactRun.result.cardRect.bottom,
+        `${mode} b=q: exact up === 0`,
+      ).toBe(0)
+      expect(exactRun.report.calls, `${mode} b=q: zero scroller writes at exact quarter line`).toEqual([])
+      expect(exactRun.report.jumps, `${mode} b=q: zero Page jump announcements`).toBe(0)
+      expect(exactRun.result.scrollTop, `${mode} b=q: scrollTop unchanged`).toBe(beforeExact.scrollTop)
+
+      // 5) b = q + 2 (below quarter line, tall preamble t < 0): zero writes.
+      await ensureInertOpen(page, cdp, preId)
+      await scrollToQuietSub300(page, Math.round(preDocTop + preH - (q + 2)))
+      const beforeQP2 = await readGeometry(page, preId)
+      const uncorrectedQP2 = beforeQP2.cardRect.top + preH - beforeQP2.vpTop
+      expect(beforeQP2.cardRect.top - beforeQP2.vpTop, `${mode} q+2: t < 0`).toBeLessThan(0)
+      expect(uncorrectedQP2, `${mode} q+2: strictly below quarter line`).toBeGreaterThan(q + 0.5)
+      expect(Math.abs(uncorrectedQP2 - (q + 2)), `${mode} q+2: uncorrected b near q + 2`).toBeLessThanOrEqual(1)
+      const qp2Pt = await visiblePointIn(page, `#item-${preId} .inert-block`)
+      const qp2Run = await withScrollerWriteCounter(page, async () => {
+        await tapPoint(page, cdp, qp2Pt.x, qp2Pt.y)
+        await expect(page.locator(`#item-${preId} .inert-block.closed`)).toBeVisible({ timeout: 5_000 })
+        await waitFrames(page, 6)
+        return readGeometry(page, preId)
+      })
+      expect(qp2Run.report.calls, `${mode} q+2: zero scroller writes below quarter line`).toEqual([])
+      expect(qp2Run.report.jumps, `${mode} q+2: zero Page jump announcements`).toBe(0)
+      expect(qp2Run.result.scrollTop, `${mode} q+2: scrollTop unchanged`).toBe(beforeQP2.scrollTop)
+      expect(qp2Run.result.cardRect.bottom - qp2Run.result.vpTop, `${mode} q+2: b > q`).toBeGreaterThan(q)
+    })
+  })
+}
+
+test('top-edge guard spares wholly visible cards and clips at vpTop in Body and Page layouts', async ({
+  browser,
+  browserName,
+}) => {
+  const notes = [...FILLER_BOTTOM, makeCodeToggleNote('#cs_top_guard', 180), ...FILLER_TOP]
+  await runInBothLayouts(browser, browserName, notes, async ({ page, cdp, mode }) => {
+    const id = await itemIdByLabel(page, '#cs_top_guard')
+    const init = await readGeometry(page, id)
+    await scrollToQuietSub300(page, init.scrollTop + init.cardRect.top - 120)
+    const firstPt = await visiblePointIn(page, `#item-${id} .cs-code-open`)
+    await tapPoint(page, cdp, firstPt.x, firstPt.y)
+    await expect(page.locator(`#item-${id} .cs-code-open`)).toBeHidden({ timeout: 5_000 })
+    await waitFrames(page, 6)
+
+    const closed = await readGeometry(page, id)
+    const closedH = closed.cardRect.height
+    const docTop = closed.scrollTop + closed.cardRect.top
+    const q = closed.vh / 4
+    expect(closedH, `${mode}: small toggle closed height < q`).toBeLessThan(q - 40)
+
+    // 1) Positive top (0 < t < b < q) with ample travel: zero writes.
+    await ensureCodeToggleOpen(page, cdp, id)
+    await scrollToQuietSub300(page, Math.round(docTop - 8))
+    const beforePos = await readGeometry(page, id)
+    expect(beforePos.scrollTop - beforePos.pageTop, `${mode} t>0: ample travel`).toBeGreaterThan(q)
+    expect(beforePos.cardRect.top - beforePos.vpTop, `${mode} t>0: positive top`).toBeGreaterThan(0)
+    expect(beforePos.cardRect.top + closedH - beforePos.vpTop, `${mode} t>0: b < q`).toBeLessThan(q)
+    const posPt = await visiblePointIn(page, `#item-${id} .cs-code-open`)
+    const posRun = await withScrollerWriteCounter(page, async () => {
+      await tapPoint(page, cdp, posPt.x, posPt.y)
+      await expect(page.locator(`#item-${id} .cs-code-open`)).toBeHidden({ timeout: 5_000 })
+      await waitFrames(page, 6)
+      return readGeometry(page, id)
+    })
+    expect(posRun.report.calls, `${mode} t>0: zero writes for wholly visible card above q`).toEqual([])
+    expect(posRun.report.jumps, `${mode} t>0: zero Page jumps`).toBe(0)
+    expect(posRun.result.scrollTop, `${mode} t>0: scrollTop unchanged`).toBe(beforePos.scrollTop)
+
+    // 2) Exact t = 0 with vpTop ≈ 20 (b < q): zero writes.
+    await ensureCodeToggleOpen(page, cdp, id)
+    await scrollToQuietSub300(page, Math.round(docTop - 20))
+    const beforeZero = await readGeometry(page, id)
+    const vpTopZero = beforeZero.cardRect.top
+    expect(vpTopZero, `${mode} t=0: vpTop near 20`).toBeGreaterThan(15)
+    expect(vpTopZero, `${mode} t=0: vpTop near 20`).toBeLessThan(25)
+    expect(closedH, `${mode} t=0: b < q`).toBeLessThan(q)
+    const zeroPt = await visiblePointIn(page, `#item-${id} .cs-code-open`)
+    const zeroRun = await withViewportMetrics(page, { vpTop: vpTopZero }, () =>
+      withScrollerWriteCounter(page, async () => {
+        await tapPoint(page, cdp, zeroPt.x, zeroPt.y)
+        await expect(page.locator(`#item-${id} .cs-code-open`)).toBeHidden({ timeout: 5_000 })
+        await waitFrames(page, 6)
+        return readGeometry(page, id)
+      }),
+    )
+    expect(zeroRun.result.cardRect.top - zeroRun.result.vpTop, `${mode} t=0: exact t === 0`).toBe(0)
+    expect(zeroRun.result.cardRect.bottom - zeroRun.result.vpTop, `${mode} t=0: b < q`).toBeLessThan(q)
+    expect(zeroRun.report.calls, `${mode} t=0: zero writes at exact top edge`).toEqual([])
+    expect(zeroRun.report.jumps, `${mode} t=0: zero Page jumps`).toBe(0)
+    expect(zeroRun.result.scrollTop, `${mode} t=0: scrollTop unchanged`).toBe(beforeZero.scrollTop)
+
+    // 3) t = -1 with vpTop ≈ 20 (cardRect.top > 0 so comparing to 0 fails): moves up q - b, whole card inside.
+    await ensureCodeToggleOpen(page, cdp, id)
+    await scrollToQuietSub300(page, Math.round(docTop - 19))
+    const beforeNeg1 = await readGeometry(page, id)
+    const vpTopNeg1 = beforeNeg1.cardRect.top + 1
+    expect(beforeNeg1.cardRect.top, `${mode} t=-1: raw rect.top > 0 so >= 0 guard fails`).toBeGreaterThan(15)
+    expect(vpTopNeg1, `${mode} t=-1: vpTop near 20`).toBeGreaterThan(15)
+    expect(vpTopNeg1, `${mode} t=-1: vpTop near 20`).toBeLessThan(25)
+    const expectedB = closedH - 1
+    const expectedUp = q - expectedB
+    expect(expectedUp, `${mode} t=-1: positive upward move`).toBeGreaterThan(40)
+    const neg1Pt = await visiblePointIn(page, `#item-${id} .cs-code-open`)
+    const neg1Run = await withViewportMetrics(page, { vpTop: vpTopNeg1 }, () =>
+      withScrollerWriteCounter(page, async () => {
+        await tapPoint(page, cdp, neg1Pt.x, neg1Pt.y)
+        await expect(page.locator(`#item-${id} .cs-code-open`)).toBeHidden({ timeout: 5_000 })
+        await waitFrames(page, 6)
+        return readGeometry(page, id)
+      }),
+    )
+    const movedNeg1 = beforeNeg1.scrollTop - neg1Run.result.scrollTop
+    expect(neg1Run.report.calls.length, `${mode} t=-1: exactly one upward write`).toBe(1)
+    if (mode === 'page') expect(neg1Run.report.jumps, `${mode} t=-1: one Page jump`).toBe(1)
+    expect(Math.abs(movedNeg1 - expectedUp), `${mode} t=-1: moved up by q - b`).toBeLessThanOrEqual(1)
+    expect(
+      Math.abs(neg1Run.result.cardRect.bottom - (neg1Run.result.vpTop + q)),
+      `${mode} t=-1: closed bottom lands at vpTop + q`,
+    ).toBeLessThanOrEqual(1)
+    expect(neg1Run.result.cardRect.top, `${mode} t=-1: whole card top inside visual viewport`).toBeGreaterThanOrEqual(
+      neg1Run.result.vpTop,
+    )
+    expect(
+      neg1Run.result.cardRect.bottom,
+      `${mode} t=-1: whole card bottom inside visual viewport`,
+    ).toBeLessThanOrEqual(neg1Run.result.vpTop + neg1Run.result.vh)
+  })
+})
+
+test('nonzero viewport offset and scrollTo wrapper offset compensation in Body and Page layouts', async ({
+  browser,
+  browserName,
+}) => {
+  const notes = [
+    ...FILLER_BOTTOM,
+    makeCodeToggleNote('#cs_offset_small', 180),
+    makeInertNote('#cs_offset_pre', makeTallInertBody(3), PREAMBLE_Q_HTML),
+    ...FILLER_TOP,
+  ]
+  await runInBothLayouts(browser, browserName, notes, async ({ page, cdp, mode }) => {
+    const smallId = await itemIdByLabel(page, '#cs_offset_small')
+    const smallInit = await readGeometry(page, smallId)
+    await scrollToQuietSub300(page, smallInit.scrollTop + smallInit.cardRect.top - 120)
+    const initPt = await visiblePointIn(page, `#item-${smallId} .cs-code-open`)
+    await tapPoint(page, cdp, initPt.x, initPt.y)
+    await expect(page.locator(`#item-${smallId} .cs-code-open`)).toBeHidden({ timeout: 5_000 })
+    await waitFrames(page, 6)
+    const smallClosed = await readGeometry(page, smallId)
+    const smallH = smallClosed.cardRect.height
+    const smallDocTop = smallClosed.scrollTop + smallClosed.cardRect.top
+    expect(smallH, `${mode}: small closed height > 40 so bottom 40 clips top`).toBeGreaterThan(40)
+
+    // 1) Nonzero vpTop = 250, vh = 400 (viewport 250-650), bottom = 230, scrollOffset = 0 -> 120 px up to 350.
+    await ensureCodeToggleOpen(page, cdp, smallId)
+    await scrollToQuietSub300(page, Math.round(smallDocTop + smallH - 230))
+    const beforeVp = await readGeometry(page, smallId)
+    const uncorrectedVpBottom = beforeVp.cardRect.top + smallH
+    expect(beforeVp.cardRect.top, `${mode} vpTop=250: card top < 250`).toBeLessThan(250)
+    expect(Math.abs(uncorrectedVpBottom - 230), `${mode} vpTop=250: uncorrected bottom near 230`).toBeLessThanOrEqual(1)
+    const vpPt = await visiblePointIn(page, `#item-${smallId} .cs-code-open`)
+    const vpRun = await withViewportMetrics(page, { vpTop: 250, vpHeight: 400 }, async () => {
+      const m = await readOffsetMetrics(page)
+      expect(scrollOffset(m.innerHeight, m.bodyHeight, m.clientWidth, { width: m.vvWidth })).toBe(0)
+      return withScrollerWriteCounter(page, async () => {
+        await tapPoint(page, cdp, vpPt.x, vpPt.y)
+        await expect(page.locator(`#item-${smallId} .cs-code-open`)).toBeHidden({ timeout: 5_000 })
+        await waitFrames(page, 6)
+        return readGeometry(page, smallId)
+      })
+    })
+    const movedVp = beforeVp.scrollTop - vpRun.result.scrollTop
+    const expectedVpUp = 250 + 400 / 4 - uncorrectedVpBottom
+    expect(vpRun.report.calls.length, `${mode} vpTop=250: one upward write`).toBe(1)
+    expect(Math.abs(movedVp - expectedVpUp), `${mode} vpTop=250: moved up ~120 px`).toBeLessThanOrEqual(1)
+    expect(Math.abs(movedVp - 120), `${mode} vpTop=250: near 120 px`).toBeLessThanOrEqual(1.5)
+    expect(Math.abs(vpRun.result.cardRect.bottom - 350), `${mode} vpTop=250: bottom lands at 350`).toBeLessThanOrEqual(1)
+
+    // 2) Negative scrollOffset = -300 (pinch: innerHeight=272, vv.height=272, vv.width=clientWidth/2, t < 0, bottom=40).
+    // Desired move: 68 - 40 = 28 px up (not 328 px without subtracting offset).
+    await ensureCodeToggleOpen(page, cdp, smallId)
+    await scrollToQuietSub300(page, Math.round(smallDocTop + smallH - 40))
+    const beforeNeg = await readGeometry(page, smallId)
+    const uncorrectedNegBottom = beforeNeg.cardRect.top + smallH
+    expect(beforeNeg.cardRect.top, `${mode} offset=-300: card top clipped above 0`).toBeLessThan(0)
+    expect(Math.abs(uncorrectedNegBottom - 40), `${mode} offset=-300: bottom near 40`).toBeLessThanOrEqual(1)
+    const baseM = await readOffsetMetrics(page)
+    const negPt = await visiblePointIn(page, `#item-${smallId} .cs-code-open`)
+    const negRun = await withViewportMetrics(
+      page,
+      { innerHeight: 272, vpTop: 0, vpHeight: 272, vpWidth: baseM.clientWidth / 2 },
+      async () => {
+        const m = await readOffsetMetrics(page)
+        expect(scrollOffset(m.innerHeight, m.bodyHeight, m.clientWidth, { width: m.vvWidth })).toBe(-300)
+        return withScrollerWriteCounter(page, async () => {
+          await tapPoint(page, cdp, negPt.x, negPt.y)
+          await expect(page.locator(`#item-${smallId} .cs-code-open`)).toBeHidden({ timeout: 5_000 })
+          await waitFrames(page, 6)
+          return readGeometry(page, smallId)
+        })
+      },
+    )
+    const movedNeg = beforeNeg.scrollTop - negRun.result.scrollTop
+    const expectedNegUp = 272 / 4 - uncorrectedNegBottom
+    expect(negRun.report.calls.length, `${mode} offset=-300: one upward write`).toBe(1)
+    expect(Math.abs(movedNeg - expectedNegUp), `${mode} offset=-300: moved up ~28 px, not 328`).toBeLessThanOrEqual(1)
+    expect(Math.abs(movedNeg - 28), `${mode} offset=-300: near 28 px`).toBeLessThanOrEqual(1.5)
+    expect(Math.abs(negRun.result.cardRect.bottom - 68), `${mode} offset=-300: bottom lands at 68`).toBeLessThanOrEqual(
+      1,
+    )
+
+    // 3) Positive scrollOffset = +120 (tall preamble t < 0, bottom = q - 20): moves 20 px up, not 100 px down.
+    const preId = await itemIdByLabel(page, '#cs_offset_pre')
+    const preInit = await readGeometry(page, preId)
+    const preH = preInit.cardRect.height
+    const preDocTop = preInit.scrollTop + preInit.cardRect.top
+    const q = preInit.vh / 4
+    await ensureInertOpen(page, cdp, preId)
+    await scrollToQuietSub300(page, Math.round(preDocTop + preH - (q - 20)))
+    const beforePosOff = await readGeometry(page, preId)
+    const uncorrectedPosOffBottom = beforePosOff.cardRect.top + preH
+    expect(beforePosOff.cardRect.top, `${mode} offset=+120: card top clipped above 0`).toBeLessThan(0)
+    expect(Math.abs(uncorrectedPosOffBottom - (q - 20)), `${mode} offset=+120: bottom near q - 20`).toBeLessThanOrEqual(
+      1,
+    )
+    const posOffPt = await visiblePointIn(page, `#item-${preId} .inert-block`)
+    const posOffRun = await withViewportMetrics(
+      page,
+      { innerHeight: baseM.bodyHeight + 120, vpTop: 0, vpHeight: baseM.vvHeight, vpWidth: baseM.clientWidth },
+      async () => {
+        const m = await readOffsetMetrics(page)
+        expect(scrollOffset(m.innerHeight, m.bodyHeight, m.clientWidth, { width: m.vvWidth })).toBe(120)
+        return withScrollerWriteCounter(page, async () => {
+          await tapPoint(page, cdp, posOffPt.x, posOffPt.y)
+          await expect(page.locator(`#item-${preId} .inert-block.closed`)).toBeVisible({ timeout: 5_000 })
+          await waitFrames(page, 6)
+          return readGeometry(page, preId)
+        })
+      },
+    )
+    const movedPosOff = beforePosOff.scrollTop - posOffRun.result.scrollTop
+    const expectedPosOffUp = q - uncorrectedPosOffBottom
+    expect(posOffRun.report.calls.length, `${mode} offset=+120: one upward write`).toBe(1)
+    expect(
+      Math.abs(movedPosOff - expectedPosOffUp),
+      `${mode} offset=+120: moved up ~20 px, not 100 px down`,
+    ).toBeLessThanOrEqual(1)
+    expect(Math.abs(movedPosOff - 20), `${mode} offset=+120: near 20 px`).toBeLessThanOrEqual(1.5)
+    expect(
+      Math.abs(posOffRun.result.cardRect.bottom - q),
+      `${mode} offset=+120: bottom lands at q`,
+    ).toBeLessThanOrEqual(1)
+  })
+})
+
+test('header floor clamping, zero-room no-write, and wholly lower card stay put in Body and Page layouts', async ({
+  browser,
+  browserName,
+}) => {
+  const notes = [
+    ...FILLER_BOTTOM,
+    makeCodeToggleNote('#cs_lower_card', 180),
+    ...FILLER_TOP,
+    makeCodeToggleNote('#cs_floor_toggle #_pin', 180),
+  ]
+  await runInBothLayouts(browser, browserName, notes, async ({ page, cdp, mode }) => {
+    const floorId = await itemIdByLabel(page, '#cs_floor_toggle')
+    const floorInit = await readGeometry(page, floorId)
+    await scrollToQuietSub300(page, floorInit.pageTop)
+    const floorClosePt = await visiblePointIn(page, `#item-${floorId} .cs-code-open`)
+    await tapPoint(page, cdp, floorClosePt.x, floorClosePt.y)
+    await expect(page.locator(`#item-${floorId} .cs-code-open`)).toBeHidden({ timeout: 5_000 })
+    await waitFrames(page, 6)
+    const floorClosed = await readGeometry(page, floorId)
+    const floorH = floorClosed.cardRect.height
+    const q = floorClosed.vh / 4
+    expect(floorH, `${mode} floor: closed height < q - 50`).toBeLessThan(q - 50)
+
+    // 1) Limited room above pageTop (room = 50 px < up): clamps to pageTop without overshooting.
+    await ensureCodeToggleOpen(page, cdp, floorId)
+    await scrollToQuietSub300(page, Math.round(floorClosed.pageTop + 50))
+    const beforeLim = await readGeometry(page, floorId)
+    const limRoom = beforeLim.scrollTop - beforeLim.pageTop
+    const limVpTop = Math.ceil(beforeLim.cardRect.top + 30)
+    const limUp = limVpTop + q - (beforeLim.cardRect.top + floorH)
+    expect(limRoom, `${mode} limited-room: ~50 px above pageTop`).toBeGreaterThan(40)
+    expect(limRoom, `${mode} limited-room: < desired up`).toBeLessThan(limUp - 40)
+    expect(beforeLim.cardRect.top - limVpTop, `${mode} limited-room: t < 0`).toBeLessThan(0)
+    const limPt = await visiblePointIn(page, `#item-${floorId} .cs-code-open`)
+    const limRun = await withViewportMetrics(page, { vpTop: limVpTop }, () =>
+      withScrollerWriteCounter(page, async () => {
+        await tapPoint(page, cdp, limPt.x, limPt.y)
+        await expect(page.locator(`#item-${floorId} .cs-code-open`)).toBeHidden({ timeout: 5_000 })
+        await waitFrames(page, 6)
+        return readGeometry(page, floorId)
+      }),
+    )
+    expect(limRun.report.calls.length, `${mode} limited-room: one clamped write`).toBe(1)
+    if (mode === 'page') expect(limRun.report.jumps, `${mode} limited-room: one Page jump`).toBe(1)
+    expect(Math.abs(limRun.result.scrollTop - limRun.result.pageTop), `${mode} limited-room: stopped at pageTop`)
+      .toBeLessThanOrEqual(1)
+    expect(
+      limRun.result.cardRect.bottom,
+      `${mode} limited-room: bottom stayed short of vpTop + q`,
+    ).toBeLessThan(limRun.result.vpTop + q - 20)
+
+    // 2) Zero room above pageTop (current <= pageTop, t < 0, up > 0): zero writes and zero Page jumps.
+    await ensureCodeToggleOpen(page, cdp, floorId)
+    await scrollToQuietSub300(page, Math.floor(floorClosed.pageTop))
+    const beforeZeroRoom = await readGeometry(page, floorId)
+    const zeroRoomVpTop = Math.ceil(beforeZeroRoom.cardRect.top + 30)
+    const zeroRoomUp = zeroRoomVpTop + q - (beforeZeroRoom.cardRect.top + floorH)
+    expect(beforeZeroRoom.scrollTop, `${mode} zero-room: at or above pageTop`).toBeLessThanOrEqual(
+      beforeZeroRoom.pageTop,
+    )
+    expect(Math.abs(beforeZeroRoom.scrollTop - beforeZeroRoom.pageTop), `${mode} zero-room: at pageTop`).toBeLessThanOrEqual(
+      1,
+    )
+    expect(beforeZeroRoom.cardRect.top - zeroRoomVpTop, `${mode} zero-room: t < 0`).toBeLessThan(0)
+    expect(zeroRoomUp, `${mode} zero-room: positive up request`).toBeGreaterThan(40)
+    const zeroRoomPt = await visiblePointIn(page, `#item-${floorId} .cs-code-open`)
+    const zeroRoomRun = await withViewportMetrics(page, { vpTop: zeroRoomVpTop }, () =>
+      withScrollerWriteCounter(page, async () => {
+        await tapPoint(page, cdp, zeroRoomPt.x, zeroRoomPt.y)
+        await expect(page.locator(`#item-${floorId} .cs-code-open`)).toBeHidden({ timeout: 5_000 })
+        await waitFrames(page, 6)
+        return readGeometry(page, floorId)
+      }),
+    )
+    expect(zeroRoomRun.report.calls, `${mode} zero-room: zero writes when already at pageTop`).toEqual([])
+    expect(zeroRoomRun.report.jumps, `${mode} zero-room: zero Page jump announcements`).toBe(0)
+    expect(zeroRoomRun.result.scrollTop, `${mode} zero-room: scrollTop unchanged`).toBe(beforeZeroRoom.scrollTop)
+
+    // 3) Wholly lower card (closed card wholly below visual viewport [0, 400]): zero writes, drops below-recovery.
+    const lowerId = await itemIdByLabel(page, '#cs_lower_card')
+    const lowerInit = await readGeometry(page, lowerId)
+    const lowerDocTop = lowerInit.scrollTop + lowerInit.cardRect.top
+    await scrollToQuietSub300(page, Math.round(lowerDocTop - 500))
+    const beforeLower = await readGeometry(page, lowerId)
+    expect(beforeLower.cardRect.top, `${mode} lower-card: card top >= 400 (wholly below [0, 400])`).toBeGreaterThan(480)
+    const lowerPt = await visiblePointIn(page, `#item-${lowerId} .cs-code-open`)
+    const lowerRun = await withViewportMetrics(page, { vpTop: 0, vpHeight: 400 }, () =>
+      withScrollerWriteCounter(page, async () => {
+        await tapPoint(page, cdp, lowerPt.x, lowerPt.y)
+        await expect(page.locator(`#item-${lowerId} .cs-code-open`)).toBeHidden({ timeout: 5_000 })
+        await waitFrames(page, 6)
+        return readGeometry(page, lowerId)
+      }),
+    )
+    expect(lowerRun.result.cardRect.top, `${mode} lower-card: closed card remains wholly below viewport`).toBeGreaterThan(
+      lowerRun.result.vpTop + lowerRun.result.vh,
+    )
+    expect(lowerRun.report.calls, `${mode} lower-card: zero writes for wholly lower card`).toEqual([])
+    expect(lowerRun.report.jumps, `${mode} lower-card: zero Page jump announcements`).toBe(0)
+    expect(lowerRun.result.scrollTop, `${mode} lower-card: scrollTop unchanged`).toBe(beforeLower.scrollTop)
   })
 })
