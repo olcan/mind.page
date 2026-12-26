@@ -2697,6 +2697,7 @@
     //       <100% keeps the delta at 0 while pinch zoom and old-iOS keyboard height deltas hold)
     const dest =
       y + scrollOffset(innerHeight, document.body.offsetHeight, document.documentElement.clientWidth, visualViewport)
+    shiftHost?.active?.noteAppJump()
     if (pageScrollMode && announce) window.dispatchEvent(new Event(JUMP_EVENT))
     scroller.scrollTo(0, dest)
     if (ios && headerScrolled && headerdiv && trackedHeaderTop !== null) {
@@ -2763,6 +2764,7 @@
       Math.abs(scroller.scrollTop - prevHeaderTop) <= 2 &&
       Math.abs(scroller.scrollTop - nextHeaderTop) > 0.5
     ) {
+      shiftHost?.active?.noteAppJump()
       scroller.scrollTo(0, nextHeaderTop)
     }
     restedAtHeader = Math.abs(scroller.scrollTop - nextHeaderTop) <= 2
@@ -2918,7 +2920,9 @@
     if (reflow) {
       widthChangeTime = Date.now()
       reflowScrollTop = null
+      shiftHost?.active?.onReflow()
     }
+    if (queryChanged) shiftHost?.active?.onNavigation()
     const minColumnWidth = 700 // the column-count divisor: one column per 700 px of document width (columns grow to .column max-width)
     columnCount = Math.max(1, Math.floor(documentWidth / minColumnWidth))
     let target = null
@@ -5183,6 +5187,7 @@
   let skipScrollForPopState = false
   function onPopState(e) {
     pushController.onNavigation()
+    shiftHost?.active?.onNavigation()
     endStopNote() // the note of an earlier stop is not this traversal's (see noteStop)
     scrollBackPending = false // a navigation landed (see scrollBackWithHistory)
     clearTimeout(scrollBackTimer)
@@ -5972,6 +5977,90 @@
       readWorkFlags: () => ({ ops: serverOpsInFlight > 0, pr: pushProfileReadsInFlight > 0, def: deferredRemoteChanges.size > 0 }),
     }),
   })
+  const isShiftOwnerNow = () =>
+    isPersonalOwnerNow() &&
+    window.self === window.top &&
+    document.defaultView === window &&
+    document.visibilityState == 'visible' &&
+    !ingressStopped &&
+    !pageRecovering() &&
+    !clearingFirestoreCache &&
+    !firestore_shutdown_prompted &&
+    !nativeNeedsReload
+  const canStartShiftRec = () =>
+    authStateReceived &&
+    confirmedUid === PUBLISHER_UID &&
+    !!user &&
+    !loadingVisible &&
+    initialized &&
+    headerScrolled &&
+    !renderingVisibleItems &&
+    signedin &&
+    !recoveryPrompt &&
+    !reloading &&
+    !reloading_after_restore &&
+    isShiftOwnerNow()
+  const shiftHost =
+    isClient && Date.now() < SHIFT_REC_END_MS
+      ? createShiftHost({
+          create: ({ onDisarm, onStop }) =>
+            createShiftRecorder({
+              layout: pageScrollMode ? 'page' : 'body',
+              sink: warnDiagnostic,
+              isOwner: isShiftOwnerNow,
+              isReady: () =>
+                !loadingVisible &&
+                initialized &&
+                headerScrolled &&
+                !renderingVisibleItems &&
+                !popStateScrollPending &&
+                !modal?.visible() &&
+                !deleteConfirmPending,
+              readFrame: ref => readShiftDomFrame(document, window, scroller, appliedZoom, columnCount, ref),
+              itemIndex: id => indexFromId.get(id),
+              readerScrollSeq: () => readerScrollSeq,
+              lastReaderScrollTime: () => lastReaderScrollTime,
+              lastEditTime: () => lastEditTime,
+              observeWidgets: (ids, fn) => observeShiftWidgets(document, ids, fn),
+              onDisarm,
+              onStop,
+            }),
+          bind: rec => bindShiftDom(window, scrollEventTarget, rec),
+          canStart: canStartShiftRec,
+        })
+      : null
+  $: {
+    void [
+      authStateReceived,
+      confirmedUid,
+      user,
+      loadingVisible,
+      initialized,
+      headerScrolled,
+      renderingVisibleItems,
+      signedin,
+      recoveryPrompt,
+      reloading,
+      reloading_after_restore,
+      ingressStopped,
+      clearingFirestoreCache,
+      firestore_shutdown_prompted,
+      nativeNeedsReload,
+    ]
+    if (
+      recoveryPrompt ||
+      reloading ||
+      reloading_after_restore ||
+      ingressStopped ||
+      clearingFirestoreCache ||
+      firestore_shutdown_prompted ||
+      nativeNeedsReload
+    ) {
+      shiftHost?.active?.onRecovery()
+    } else {
+      shiftHost?.start()
+    }
+  }
   const onSyncSignPointerDown = (e: PointerEvent) => { if (e.pointerType === 'touch') return; pressedSyncSign = syncSignState; pressedSyncSignTouchId = null }
   const onSyncSignMouseDown = () => { if (!pressedSyncSign) pressedSyncSign = syncSignState }
   const onSyncSignTouchStart = (e: TouchEvent) => {
@@ -6064,7 +6153,12 @@
   function onVisibilityChange() {
     const visAt = Date.now()
     noteWake(t => t.onVisibility(document.visibilityState == 'hidden'))
-    if (document.visibilityState == 'hidden') wakeTrial?.onHidden()
+    if (document.visibilityState == 'hidden') {
+      wakeTrial?.onHidden()
+      shiftHost?.active?.onHide()
+    } else {
+      shiftHost?.start()
+    }
     if (document.visibilityState == 'hidden') faultNotes.hidden()
     else faultNotes.visible()
     if (document.visibilityState == 'hidden') {
@@ -6386,6 +6480,7 @@
     if (window.sessionStorage.getItem('mindpage_signin_pending')) console.warn('signing out while signin pending ...')
     signingOut = true
     wakeTrial?.clear()
+    shiftHost?.active?.onAccountChange()
     pushController.onSignOut()
     if (useNativeShellUi) { dropUnsavedNotice(); modal?.close() }
 
@@ -6864,6 +6959,7 @@
     }
     wakeTrial?.clear()
     pushController.onPageDeparture()
+    shiftHost?.active?.destroy()
     syncSign.destroy()
     syncInSyncUnsub?.()
     syncInSyncUnsub = null
@@ -10173,6 +10269,9 @@
     // console.debug(`item ${item.name} height changed from ${prevHeight}} to ${height}`);
 
     item.height = height
+    if (prevHeight > 0 && height > 0 && height !== prevHeight && !(item.dotted && !showDotted)) {
+      shiftHost?.active?.noteItemHeight(id, index, (height - prevHeight) * appliedZoom)
+    }
     const toggleCollapsed = isToggle && prevHeight > 0 && height < prevHeight
 
     // NOTE: Heights can fluctuate due to async scripts that generate div contents (e.g. charts), especially where the height of the output is not known and can not be specified via CSS, e.g. as an inline style on the div. We tolerate these changes for now, but if this becomes problematic we can skip or delay some layout updates, especially when the height is decreasing, postponing layout update to other events, e.g. reordering of items.
@@ -12353,6 +12452,14 @@
   import { createSyncSign, type SyncSignState } from '../sync_sign'
   import { createSyncGreenDiag, isPersonalOwner } from '../sync_green_diag'
   import {
+    bindShiftDom,
+    createShiftHost,
+    createShiftRecorder,
+    observeShiftWidgets,
+    readShiftDomFrame,
+    SHIFT_REC_END_MS,
+  } from '../shift_rec'
+  import {
     createPageReturn,
     RESTORED_RELOAD_KEY,
     ResumeSchedule,
@@ -14106,7 +14213,10 @@
           // reconcile the origin-shared notification account record against the confirmed Firebase
           // uid (never the acting `anonymous` user in admin mode) before any redirect or reset
           confirmedUid = authUser?.uid ?? null
-          if (confirmedUid !== PUBLISHER_UID) wakeTrial?.clear()
+          if (confirmedUid !== PUBLISHER_UID) {
+            wakeTrial?.clear()
+            shiftHost?.active?.onAccountChange()
+          }
           pushController.onFirstAuthResolved(confirmedUid)
           reloadAfterExternalAuth = createExternalAuthReloader({
             storage: localStorage,
@@ -14122,6 +14232,7 @@
               setOwnCaret('off')
               if (leavePublisher) removeOwnCaret()
               lastChangeController.leaveAccount()
+              shiftHost?.active?.onAccountChange()
               syncSign.onAccountChange()
               if (confirmedUid) stopIngress('account left')
             },
@@ -14766,6 +14877,8 @@
                     // without saving, and which a partial apply leaves mutated across a witness retry)
                     const baseText = item.savedText
                     const pushable = pushableAfterRemoteModify(item, savedItem.text)
+                    const shiftStamp =
+                      savedItem.time !== item.time ? shiftHost?.active?.beforeRemoteStamp(item.id, index) : null
                     item.time = item.savedTime = savedItem.time
                     item.text = item.savedText = savedItem.text
                     // LIVE attr, deliberately (round 36 reversed round 35 here): itemAttrChanged
@@ -14801,6 +14914,7 @@
 
                     lastEditorChangeTime = 0 // disable debounce even if editor focused
                     onEditorChange(editorText) // item time/text has changed
+                    if (shiftStamp) shiftHost?.active?.afterRemoteStamp(shiftStamp)
                     // reset preview hash to prevent warning when previews are synced across tabs
                     delete item.local_store?._preview_hash
                   }
@@ -17326,7 +17440,10 @@
   on:unhandledrejection={onError}
   on:resize={invalidateTopBand}
   on:popstate={onPopState}
-  on:hashchange={() => pushController.onNavigation()}
+  on:hashchange={() => {
+    pushController.onNavigation()
+    shiftHost?.active?.onNavigation()
+  }}
   on:beforeunload={onBeforeUnload}
   on:pageshow={e => {
     if (useNativeShellUi) nativePageHidden = false
@@ -17340,7 +17457,11 @@
     updateSyncSign()
   }}
   on:pagehide={onNativeSignInPageHide}
-  on:pagehide={() => { wakeTrial?.clear(); pushController.onPageDeparture() }}
+  on:pagehide={() => {
+    wakeTrial?.clear()
+    pushController.onPageDeparture()
+    shiftHost?.active?.onHide()
+  }}
   on:pagehide={e => { pageReturn.onPageHide(e.persisted); if (pageReturn.hasPendingHide()) syncSign.onRecovery(); updateSyncSign() }}
   on:pagehide={dropUnsavedNotice}
   on:pagehide={retireReturn}

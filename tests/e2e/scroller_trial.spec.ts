@@ -2,6 +2,7 @@ import { expect, test, type Page, type Route } from '@playwright/test'
 import { asUser, focusMindbox, mindbox } from './editor_helpers.js'
 import { decryptWithSecret } from '../../src/crypto.js'
 import { PUBLISHER_UID, SCROLLER_CHOOSER_ID, SCROLLER_INVITE_KEY, SCROLLER_PREF_KEY } from '../../src/scroller_trial.js'
+import { SHIFT_EV, SHIFT_REC_END_MS, SHIFT_REC_LIMITS, SHIFT_REC_RE, SHIFT_VAL } from '../../src/shift_rec.js'
 import {
   ADMIN,
   ALICE,
@@ -4731,6 +4732,197 @@ test('voluntary sign-out: asks once in Body and Page for unsaved edits and unset
     settling = true
     await page.unroute(/Firestore\/Write\/channel/).catch(() => {})
     releaseWrites()
+    await ctx.close()
+    await cleanupAccount(adminSnapshot)
+  }
+})
+
+test('shift recorder: event wiring and visible-reference survival in Body and Page modes', async ({
+  browser,
+  browserName,
+}) => {
+  test.setTimeout(180_000)
+  test.skip(Date.now() + test.info().timeout >= SHIFT_REC_END_MS, 'shift1 diagnostic expired')
+  const adminSnapshot = await snapshotAccount(ADMIN.uid)
+  let settling = false
+  const pageErrors: string[] = []
+  const isAbort = makeWebKitAbortFilter(browserName, () => settling)
+  const ctx = await browser.newContext({ viewport: { width: 430, height: 844 } })
+  const page = await ctx.newPage()
+  const warns: string[] = []
+  page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+  page.on('console', msg => { if (msg.type() === 'warning') warns.push(msg.text()) })
+
+  const parseShift = (line: string) => {
+    expect(line, 'shift1 line matches full grammar').toMatch(SHIFT_REC_RE)
+    expect(line.length, 'shift1 line under 200 chars').toBeLessThan(200)
+    const map = Object.fromEntries(line.split(' ').slice(1).map(tok => tok.split('=')))
+    return {
+      layout: map.l,
+      ref: map.r,
+      ev: parseInt(map.e, 16),
+      val: parseInt(map.v, 16),
+      dw: Number(map.dw),
+      da: Number(map.da),
+      ds: Number(map.ds),
+      dv: map.dv.split(',').map(Number),
+      m: map.m.split(',').map(Number),
+      vc: Number(map.vc),
+    }
+  }
+  const shiftLines = () => warns.filter(l => l.startsWith('shift1 '))
+
+  try {
+    await prepareAdminPersonal(page, '/')
+    expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+    await waitAllSaved(page)
+    settling = true
+    await page.reload()
+    await waitForApp(page)
+    settling = false
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    await expect.poll(() => page.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+
+    await page.evaluate(() => (window._item('#todoer') as unknown as { eval: (s: string) => void }).eval('create_pinned_item()'))
+    await expect.poll(() => page.locator('.todoer-widget').count(), { timeout: 30_000 }).toBeGreaterThanOrEqual(1)
+    await waitAllSaved(page)
+
+    const filler = Array.from({ length: 16 }, (_, i) => {
+      const idx = 16 - i
+      const lines = Array.from({ length: 6 }, (_, l) => `Line ${l + 1} of filler note ${idx} for shift recorder.`).join('\n')
+      return `#sr_fill_${idx}\n${lines}`
+    })
+    const notes = [
+      ...filler.slice(0, 8),
+      '#sr_ref\nReference card below todo list for shift recorder fixture.\nSecond line of reference card.\nThird line of reference card.',
+      ...filler.slice(8),
+      '#sr_t7\n#todo seventh standing todo item',
+      '#sr_t6\n#todo sixth standing todo item',
+      '#sr_t5\n#todo fifth standing todo item',
+      '#sr_t4\n#todo fourth standing todo item',
+      '#sr_t3\n#todo third standing todo item',
+      '#sr_t2\n#todo second standing todo item',
+      '#sr_t1\n#todo first standing todo item',
+      '#sr_extra\n#note extra toggleable item',
+    ]
+    await page.evaluate(async texts => {
+      for (const t of texts) {
+        window._create(t)
+        await new Promise(r => setTimeout(r, 5))
+      }
+    }, notes)
+    await waitAllSaved(page)
+    await revealAllItems(page, '#sr_ref')
+    await expect(page.locator('.todoer-widget').first().locator('.list > .list-item-container')).toHaveCount(7, { timeout: 30_000 })
+
+    const runCardAndRowChecks = async (expectedMode: 'body' | 'page') => {
+      const modeCheck = await page.evaluate(() => [window._scroller_mode, document.documentElement.dataset.scroller ?? null])
+      expect(modeCheck, `assert window._scroller_mode === ${expectedMode}`).toEqual([expectedMode, expectedMode === 'page' ? 'page' : null])
+
+      // 1. Visible card below widget: position #sr_ref at 0.45 * vpHeight with widget wholly above viewport
+      const cardReady = await page.evaluate(() => {
+        const refEl = window._item('#sr_ref', true)?.elem
+        const widget = document.querySelector<HTMLElement>('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget')
+        const scroller = window._scroller?.() ?? document.body
+        if (!refEl || !widget) return null
+        const targetY = Math.max(0, scroller.scrollTop + refEl.getBoundingClientRect().top - window.innerHeight * 0.42)
+        window._scroll_to(targetY)
+        window.dispatchEvent(new Event('pointerdown'))
+        return { widgetBottom: widget.getBoundingClientRect().bottom, refTop: refEl.getBoundingClientRect().top }
+      })
+      expect(cardReady, `${expectedMode}: #sr_ref positioned`).toBeTruthy()
+      expect(cardReady!.widgetBottom, `${expectedMode}: widget wholly above viewport`).toBeLessThan(-10)
+      await page.waitForTimeout(SHIFT_REC_LIMITS.quietMs + 500)
+
+      const countBeforeCard = shiftLines().length
+      await page.evaluate(() => {
+        const it = window._item('#sr_extra', true) as unknown as { text: string; write: (t: string, m: string) => void }
+        const next = it.text.includes('#todo') ? it.text.replace('#todo', '#note') : it.text.replace('#note', '#todo')
+        it.write(next, '')
+      })
+      await expect.poll(() => shiftLines().length, { timeout: 10_000 }).toBe(countBeforeCard + 1)
+      const cardLine = shiftLines()[countBeforeCard]
+      const cardRec = parseShift(cardLine)
+      expect(cardRec.layout, `${expectedMode} card line layout`).toBe(expectedMode)
+      expect(cardRec.ref, `${expectedMode} card ref kind`).toBe('card')
+      expect(cardRec.ev & SHIFT_EV.widgetChild, `${expectedMode} widget direct childList bit`).toBe(SHIFT_EV.widgetChild)
+      expect(cardRec.ev & SHIFT_EV.scroll, `${expectedMode} scroll event wired on active scroller`).toBe(SHIFT_EV.scroll)
+      expect(cardRec.val & (SHIFT_VAL.refMissing | SHIFT_VAL.refHidden | SHIFT_VAL.refAmbig | SHIFT_VAL.refReordered), `${expectedMode} card ref valid`).toBe(0)
+      expect(Math.abs(cardRec.dw), `${expectedMode} widget delta non-trivial`).toBeGreaterThan(10)
+      expect(Math.abs(cardRec.ds), `${expectedMode} compensation scroll measured`).toBeGreaterThan(10)
+      expect(Math.abs(cardRec.m[2]), `${expectedMode} compensated card stayed near steady`).toBeLessThanOrEqual(3)
+
+      // 2. Visible row inside main widget: survive full .list rebuild when an earlier row above it is removed
+      const rowSetup = await page.evaluate(() => {
+        const col = document.querySelector<HTMLElement>('.column:not(.hidden):not(.multi-column)')
+        const widget = col?.querySelector<HTMLElement>('.super-container:not(.hidden) .todoer-widget')
+        const scroller = window._scroller?.() ?? document.body
+        if (!col || !widget) return null
+        const rows = Array.from(widget.querySelectorAll<HTMLElement>(':scope > .list > .list-item-container[data-id]'))
+        if (rows.length < 4) return null
+        const topId = rows[0].getAttribute('data-id')!
+        const targetRow = rows[3]
+        const targetId = targetRow.getAttribute('data-id')!
+        const r = targetRow.getBoundingClientRect()
+        const targetY = Math.max(0, scroller.scrollTop + r.top + r.height / 2 - window.innerHeight * 0.45)
+        window._scroll_to(targetY)
+        const cr = col.getBoundingClientRect()
+        const x = Math.max(1, Math.min(window.innerWidth - 2, cr.left + cr.width / 2))
+        const hit = document.elementFromPoint(x, window.innerHeight * 0.45)?.closest('.list-item-container')?.getAttribute('data-id') ?? null
+        window.dispatchEvent(new Event('pointerdown'))
+        return { topId, targetId, hit, count: rows.length }
+      })
+      expect(rowSetup, `${expectedMode}: main widget rows positioned`).toBeTruthy()
+      expect(rowSetup!.hit, `${expectedMode}: point-hit lands on surviving row below top row`).toBe(rowSetup!.targetId)
+      expect(rowSetup!.topId).not.toBe(rowSetup!.targetId)
+      await page.waitForTimeout(SHIFT_REC_LIMITS.quietMs + 500)
+
+      const countBeforeRow = shiftLines().length
+      await page.evaluate(({ topId, fireVp }) => {
+        const it = window._item(topId) as unknown as { text: string; write: (t: string, m: string) => void }
+        it.write(it.text.replace('#todo', '#note'), '')
+        if (fireVp) window.visualViewport?.dispatchEvent(new Event('resize'))
+      }, { topId: rowSetup!.topId, fireVp: expectedMode === 'page' })
+      await expect.poll(() => shiftLines().length, { timeout: 10_000 }).toBe(countBeforeRow + 1)
+      const rowLine = shiftLines()[countBeforeRow]
+      const rowRec = parseShift(rowLine)
+      expect(rowRec.layout, `${expectedMode} row line layout`).toBe(expectedMode)
+      expect(rowRec.ref, `${expectedMode} row ref kind`).toBe('main')
+      expect(rowRec.ev & SHIFT_EV.widgetChild, `${expectedMode} row rebuild widgetChild bit`).toBe(SHIFT_EV.widgetChild)
+      expect(rowRec.val & (SHIFT_VAL.refMissing | SHIFT_VAL.refHidden | SHIFT_VAL.refAmbig | SHIFT_VAL.refReordered), `${expectedMode} row ref survived .list rebuild cleanly`).toBe(0)
+      expect(Math.abs(rowRec.m[1]), `${expectedMode} surviving row shifted when row above removed`).toBeGreaterThanOrEqual(SHIFT_REC_LIMITS.minMovePx)
+      if (expectedMode === 'page') {
+        expect(rowRec.ev & SHIFT_EV.viewport, 'Page mode visualViewport listener wired').toBe(SHIFT_EV.viewport)
+        expect(rowRec.vc, 'Page mode viewport event counted').toBeGreaterThanOrEqual(1)
+      }
+      for (const l of [cardLine, rowLine]) {
+        expect(l).not.toContain('sr_ref')
+        expect(l).not.toContain(rowSetup!.targetId)
+        expect(l).not.toContain('todoer-widget')
+      }
+    }
+
+    // ---- Phase 1: Old (Body) layout ----
+    await runCardAndRowChecks('body')
+    const stored = await decryptedInstanceConsole(page, ADMIN_SECRET, 'shift-rec-body')
+    const storedShift = stored.filter(l => l.text.startsWith('shift1 '))
+    expect(storedShift.length, 'shift1 lines persisted via warnDiagnostic into encrypted console').toBeGreaterThanOrEqual(2)
+    for (const entry of storedShift) expect(entry.text).toMatch(SHIFT_REC_RE)
+
+    // ---- Phase 2: Page layout (same fixture, fresh document) ----
+    await waitAllSaved(page)
+    settling = true
+    const chooser = await launchScroller(page)
+    await chooser.locator('[data-scroller-choice="page"]').click()
+    await waitForApp(page)
+    settling = false
+    await expect(chooser).toHaveCount(0)
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    await revealAllItems(page, '#sr_ref')
+    await runCardAndRowChecks('page')
+
+    expect(pageErrors, 'no unexpected pageerrors').toEqual([])
+  } finally {
     await ctx.close()
     await cleanupAccount(adminSnapshot)
   }
