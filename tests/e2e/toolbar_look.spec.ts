@@ -9,6 +9,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { mkdirSync } from 'fs'
 import { dirname, resolve } from 'path'
 import { fileURLToPath } from 'url'
+import { HAPTIC_DIAG } from '../../src/haptics.js'
 import { SCROLLER_CHOOSER_ID, SCROLLER_PREF_KEY } from '../../src/scroller_trial.js'
 import { focusMindbox, mindbox, settled } from './editor_helpers.js'
 import {
@@ -225,6 +226,256 @@ function readToolbarLook(page: Page, cropTop: number) {
       backdrops,
     }
   }, cropTop)
+}
+
+const HAPT2_RE = new RegExp(
+  '^hapt2 row=bar mode=(body|page) ' +
+    'r=(unarm|move|scroll|cancel|rep|dur|hit|down|rel|noown|wall|age|ctl|type|ptype|pid|detail|emit|post) ' +
+    'ty=(c|u|d|m|x|o) pt=(t|m|p|e|o|-) id=(s|d|x|n) det=(0|1|-) ' +
+    'dt=(0|-?[1-9][0-9]{0,3}) w=(0|-?[1-9][0-9]{0,3})$',
+)
+
+async function verifyMainRowTopTap(
+  page: Page,
+  browserName: string,
+  mode: 'body' | 'page',
+  hapt2Warns: string[],
+) {
+  expect(
+    await page.evaluate(() => (window as any)._scroller_mode ?? null),
+    `${browserName} ${mode}: active scroller mode`,
+  ).toBe(mode)
+  expect(
+    await page.evaluate(() => document.documentElement.dataset.scroller ?? null),
+    `${browserName} ${mode}: dataset.scroller matches layout`,
+  ).toBe(mode === 'page' ? 'page' : null)
+
+  const readScrollTop = () =>
+    page.evaluate(m => (m === 'page' ? window.scrollY : document.body.scrollTop), mode)
+
+  const hdrTop = await page.evaluate(() => document.querySelector<HTMLElement>('.header')?.offsetTop ?? 0)
+  await page.evaluate(y => window._scroll_to(y), hdrTop + 320)
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          ([m, ht]) => {
+            const pos = m === 'page' ? window.scrollY : document.body.scrollTop
+            const hist = typeof history.state?.scrollPosition === 'number' ? history.state.scrollPosition : 9999
+            return pos >= ht + 200 && Math.abs(hist - pos) <= 4
+          },
+          [mode, hdrTop] as const,
+        ),
+      { message: `${browserName} ${mode}: settled scroll away from header before top tap`, timeout: 5_000 },
+    )
+    .toBe(true)
+  await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+  expect(await readScrollTop(), `${browserName} ${mode}: still scrolled away from header`).toBeGreaterThanOrEqual(
+    hdrTop + 200,
+  )
+
+  const topInfo = await page.evaluate(() => {
+    const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')
+    const btn = document.querySelector<HTMLElement>('[data-key-buttons="bar"] > button[data-key="top"]')
+    if (!bar || bar.hidden || !btn || btn.hidden) return null
+    const bcs = getComputedStyle(bar)
+    const cs = getComputedStyle(btn)
+    if (bcs.display === 'none' || bcs.visibility === 'hidden') return null
+    if (cs.display === 'none' || cs.visibility === 'hidden') return null
+    const r = btn.getBoundingClientRect()
+    if (r.width <= 0 || r.height <= 0) return null
+    const cx = r.left + r.width / 2
+    const cy = r.top + r.height / 2
+    const hit = document.elementFromPoint(cx, cy)
+    return {
+      cx,
+      cy,
+      hapticAttr: btn.getAttribute('data-haptic'),
+      hitSelf: hit === btn || btn.contains(hit),
+    }
+  })
+  expect(topInfo, `${browserName} ${mode}: visible main-row top button`).not.toBeNull()
+  expect(topInfo!.hapticAttr, `${browserName} ${mode}: main-row top carries data-haptic=own`).toBe('own')
+  expect(topInfo!.hitSelf, `${browserName} ${mode}: main-row top centre hit lands on button`).toBe(true)
+
+  hapt2Warns.splice(0)
+  await page.evaluate(() => {
+    const w = window as unknown as {
+      __haptics?: unknown[]
+      _haptic?: { claim: (c: unknown, e: unknown, k?: unknown) => boolean }
+      __topTapProbe?: {
+        events: {
+          type: string
+          isTrusted: boolean
+          pointerType: string | null
+          pointerId: number | null
+          isPrimary: boolean | null
+          button: number | null
+          detail: number | null
+          postsBefore: number
+        }[]
+        claims: {
+          sameBtn: boolean
+          eventType: string | null
+          isTrusted: boolean | null
+          kind: unknown
+          postsBefore: number
+          result: boolean
+          postsAfter: number
+        }[]
+        stop: () => void
+      }
+    }
+    ;(w.__haptics ??= []).splice(0)
+    const btn = document.querySelector<HTMLElement>('[data-key-buttons="bar"] > button[data-key="top"]')
+    const events: NonNullable<typeof w.__topTapProbe>['events'] = []
+    const claims: NonNullable<typeof w.__topTapProbe>['claims'] = []
+    const types = ['pointerdown', 'pointerup', 'click', 'touchstart', 'touchend', 'mousedown', 'mouseup'] as const
+    const listener = (e: Event) => {
+      const pe = e as Partial<PointerEvent>
+      events.push({
+        type: e.type,
+        isTrusted: e.isTrusted,
+        pointerType: typeof pe.pointerType === 'string' ? pe.pointerType : null,
+        pointerId: typeof pe.pointerId === 'number' ? pe.pointerId : null,
+        isPrimary: typeof pe.isPrimary === 'boolean' ? pe.isPrimary : null,
+        button: typeof pe.button === 'number' ? pe.button : null,
+        detail: typeof pe.detail === 'number' ? pe.detail : null,
+        postsBefore: (w.__haptics ?? []).length,
+      })
+    }
+    for (const ty of types) {
+      window.addEventListener(ty, listener, { capture: true, passive: true })
+    }
+    const hapticObj = w._haptic
+    const origClaim = hapticObj?.claim
+    if (hapticObj && typeof origClaim === 'function') {
+      hapticObj.claim = function (control: unknown, e: unknown, kind?: unknown) {
+        const postsBefore = (w.__haptics ?? []).length
+        const result = origClaim.call(this, control, e, kind)
+        const ev = e as { type?: unknown; isTrusted?: unknown } | null | undefined
+        claims.push({
+          sameBtn: control === btn,
+          eventType: typeof ev?.type === 'string' ? ev.type : null,
+          isTrusted: typeof ev?.isTrusted === 'boolean' ? ev.isTrusted : null,
+          kind: kind ?? 'light',
+          postsBefore,
+          result,
+          postsAfter: (w.__haptics ?? []).length,
+        })
+        return result
+      }
+    }
+    w.__topTapProbe = {
+      events,
+      claims,
+      stop: () => {
+        for (const ty of types) {
+          window.removeEventListener(ty, listener, { capture: true })
+        }
+        if (hapticObj && typeof origClaim === 'function') {
+          hapticObj.claim = origClaim
+        }
+      },
+    }
+  })
+
+  let probeResult: {
+    events: {
+      type: string
+      isTrusted: boolean
+      pointerType: string | null
+      pointerId: number | null
+      isPrimary: boolean | null
+      button: number | null
+      detail: number | null
+      postsBefore: number
+    }[]
+    claims: {
+      sameBtn: boolean
+      eventType: string | null
+      isTrusted: boolean | null
+      kind: unknown
+      postsBefore: number
+      result: boolean
+      postsAfter: number
+    }[]
+    posts: unknown[]
+  }
+  try {
+    await page.touchscreen.tap(topInfo!.cx, topInfo!.cy)
+    await expect
+      .poll(() => readScrollTop().then(pos => Math.abs(pos - hdrTop)), {
+        message: `${browserName} ${mode}: trusted tap on main-row top scrolled to header`,
+        timeout: 5_000,
+      })
+      .toBeLessThanOrEqual(4)
+  } finally {
+    probeResult = await page.evaluate(() => {
+      const w = window as unknown as {
+        __haptics?: unknown[]
+        __topTapProbe?: { events: any[]; claims: any[]; stop: () => void }
+      }
+      const p = w.__topTapProbe
+      p?.stop()
+      delete w.__topTapProbe
+      return {
+        events: p?.events ?? [],
+        claims: p?.claims ?? [],
+        posts: (w.__haptics ?? []).splice(0),
+      }
+    })
+  }
+
+  const downIdx = probeResult.events.findIndex(
+    ev => ev.type === 'pointerdown' && ev.isTrusted && ev.pointerType === 'touch' && ev.isPrimary === true && ev.button === 0,
+  )
+  const upIdx = probeResult.events.findIndex(
+    (ev, idx) => idx > downIdx && ev.type === 'pointerup' && ev.isTrusted && ev.pointerType === 'touch' && ev.button === 0,
+  )
+  const clickIdx = probeResult.events.findIndex((ev, idx) => idx > upIdx && ev.type === 'click' && ev.isTrusted)
+  expect(downIdx, `${browserName} ${mode}: trusted primary touch pointerdown`).toBeGreaterThanOrEqual(0)
+  expect(upIdx, `${browserName} ${mode}: trusted touch pointerup after pointerdown`).toBeGreaterThan(downIdx)
+  expect(clickIdx, `${browserName} ${mode}: trusted click after pointerup`).toBeGreaterThan(upIdx)
+
+  const betweenDowns = probeResult.events.slice(upIdx + 1, clickIdx).filter(ev => ev.type === 'pointerdown')
+  expect(betweenDowns, `${browserName} ${mode}: no intervening pointerdown between up and click`).toEqual([])
+
+  const upEv = probeResult.events[upIdx]!
+  const clickEv = probeResult.events[clickIdx]!
+  expect(upEv.postsBefore, `${browserName} ${mode}: zero haptic posts at pointerup`).toBe(0)
+  expect(clickEv.postsBefore, `${browserName} ${mode}: zero haptic posts in click capture before claim`).toBe(0)
+  expect(clickEv.detail, `${browserName} ${mode}: click carries positive detail`).toBe(1)
+  expect(clickEv.pointerType, `${browserName} ${mode}: click pointerType matches engine input premise`).toBe(
+    browserName === 'webkit' ? 'mouse' : 'touch',
+  )
+
+  expect(probeResult.claims, `${browserName} ${mode}: click claim on main-row top`).toEqual([
+    {
+      sameBtn: true,
+      eventType: 'click',
+      isTrusted: true,
+      kind: 'light',
+      postsBefore: 0,
+      result: true,
+      postsAfter: 1,
+    },
+  ])
+  expect(probeResult.posts, `${browserName} ${mode}: exactly one light haptic posted`).toEqual(['light'])
+
+  if (Date.now() < HAPTIC_DIAG.endMs) {
+    await expect
+      .poll(() => hapt2Warns.length, { message: `${browserName} ${mode}: hapt2 diagnostic warning emitted`, timeout: 5_000 })
+      .toBe(1)
+    const diagLine = hapt2Warns[0]!
+    expect(diagLine, `${browserName} ${mode}: hapt2 line matches exact grammar`).toMatch(HAPT2_RE)
+    const expPt = browserName === 'webkit' ? 'm' : 't'
+    const expId = browserName === 'webkit' ? 'd' : 's'
+    expect(diagLine, `${browserName} ${mode}: hapt2 mode/reason/type/id/detail`).toContain(
+      `hapt2 row=bar mode=${mode} r=post ty=c pt=${expPt} id=${expId} det=1 `,
+    )
+  }
+  return hdrTop
 }
 
 test.beforeAll(cleanup)
@@ -511,8 +762,12 @@ test('Page mode toolbar lift: placed bounds, real sparkle lifecycle, drag hide/r
   })
   const page = await context.newPage()
   const pageErrors: string[] = []
+  const hapt2Warns: string[] = []
   let reloading = false
   page.on('dialog', d => void (d.type() == 'beforeunload' ? d.accept() : d.dismiss()))
+  page.on('console', msg => {
+    if (msg.type() === 'warning' && msg.text().startsWith('hapt2 ')) hapt2Warns.push(msg.text())
+  })
   page.on('pageerror', err => void (!isWebKitReloadAbort(browserName, reloading, err) && pageErrors.push(err.message)))
   try {
     const filler =
@@ -533,6 +788,48 @@ test('Page mode toolbar lift: placed bounds, real sparkle lifecycle, drag hide/r
       ['status', 'vault'],
     )
     await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+
+    // Body layout positive check for main-row Top haptic (before switching to Page mode)
+    await page.evaluate(() => (window as any)._update_dom?.())
+    await settled(page)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const active = document.activeElement as HTMLElement | null
+            if (active?.tagName === 'TEXTAREA') {
+              active.blur()
+              return false
+            }
+            return true
+          }),
+        { message: 'no focused textarea before Body main-row top tap', timeout: 5_000 },
+      )
+      .toBe(true)
+    let bodyTallId = ''
+    await expect
+      .poll(
+        async () => {
+          bodyTallId = await page.evaluate(() => window._item('#pl_tall', true)?.id ?? '')
+          return Boolean(bodyTallId)
+        },
+        { message: '#pl_tall item present in Body layout', timeout: 15_000 },
+      )
+      .toBe(true)
+    const bodyTallSel = `.column:not(.hidden) .container[data-item-id="${bodyTallId}"] .item`
+    await expect
+      .poll(
+        () =>
+          page.evaluate(s => {
+            const el = document.querySelector<HTMLElement>(s)
+            if (el && el.getBoundingClientRect().height > 0) return true
+            document.querySelector<HTMLElement>('.column:not(.hidden) .toggle.show')?.click()
+            return false
+          }, bodyTallSel),
+        { message: '#pl_tall visible in Body layout before main-row top tap', timeout: 15_000 },
+      )
+      .toBe(true)
+    await verifyMainRowTopTap(page, browserName, 'body', hapt2Warns)
 
     const chooser = page.locator(`#${SCROLLER_CHOOSER_ID}`)
     const refusal = page.locator('.background.visible .modal').filter({ hasText: '/_scroller:' })
@@ -1039,28 +1336,8 @@ test('Page mode toolbar lift: placed bounds, real sparkle lifecycle, drag hide/r
 
     const tappedMain: string[] = []
     await ensureTallVisible('before main-row scroll taps')
-    const hdrTop = await page.evaluate(() => document.querySelector<HTMLElement>('.header')?.offsetTop ?? 0)
-    await page.evaluate(y => window._scroll_to(y), hdrTop + 320)
-    await expect
-      .poll(
-        () =>
-          page.evaluate(() =>
-            typeof history.state?.scrollPosition === 'number'
-              ? Math.abs(history.state.scrollPosition - window.scrollY)
-              : 9999,
-          ),
-        { message: 'history scrollPosition settled before main-row top tap', timeout: 5_000 },
-      )
-      .toBeLessThanOrEqual(4)
-
-    await tapVisible('[data-key-buttons="bar"]', 'top')
+    const hdrTop = await verifyMainRowTopTap(page, browserName, 'page', hapt2Warns)
     tappedMain.push('top')
-    await expect
-      .poll(() => page.evaluate(ht => Math.abs(window.scrollY - ht), hdrTop), {
-        message: 'trusted tap on main-row top scrolled to header',
-        timeout: 5_000,
-      })
-      .toBeLessThanOrEqual(4)
 
     await tapVisible('[data-key-buttons="bar"]', 'back')
     tappedMain.push('back')

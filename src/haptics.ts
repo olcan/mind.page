@@ -22,12 +22,28 @@ export type TapPointerEvent = Partial<
 export type TapClaimEvent = Partial<
   Pick<PointerEvent, 'isTrusted' | 'type' | 'pointerType' | 'pointerId' | 'button' | 'detail' | 'timeStamp'>
 >
+export type HapticLayout = 'body' | 'page'
+export type HapticDiagReason =
+  | 'unarm' | 'move' | 'scroll' | 'cancel' | 'rep' | 'dur' | 'hit' | 'down' | 'rel'
+  | 'noown' | 'wall' | 'age' | 'ctl' | 'type' | 'ptype' | 'pid' | 'detail' | 'emit' | 'post'
+export type HapticDiagEventType = 'c' | 'u' | 'd' | 'm' | 'x' | 'o'
+export type HapticDiagPointerType = 't' | 'm' | 'p' | 'e' | 'o' | '-'
+export type HapticDiagPointerId = 's' | 'd' | 'x' | 'n'
+export type HapticDiagDetail = '0' | '1' | '-'
+export type HapticDiagRecord = {
+  readonly reason: HapticDiagReason; readonly ty: HapticDiagEventType; readonly pt: HapticDiagPointerType
+  readonly id: HapticDiagPointerId; readonly det: HapticDiagDetail; readonly dt: number; readonly w: number
+}
+export type HapticDiagOptions = { readonly layout: HapticLayout; readonly sink: (line: string) => void; readonly wallNow?: () => number }
+export type HapticDiagSink = ((record: HapticDiagRecord) => void) & { readonly active?: () => boolean }
 export type TapRecognizerDeps<T> = {
   readonly resolveTarget: (target: unknown) => ResolvedControl<T> | null
   readonly hitTest: (x: number, y: number) => ResolvedControl<T> | null
   readonly isScrollRelevant?: (scrollTarget: unknown, control: T) => boolean
   readonly now?: () => number
   readonly emit: (kind: HapticKind) => boolean
+  readonly isSampledTarget?: (target: unknown) => T | null
+  readonly onSample?: HapticDiagSink
 }
 
 export const HAPTIC_TAP = Object.freeze({ maxMovePx: 8, maxMs: 500, claimMs: 500 })
@@ -133,69 +149,255 @@ export function resolveHapticControl(target: unknown): ResolvedControl<Element> 
 const stamp = (e: { readonly timeStamp?: number }) =>
   typeof e.timeStamp === 'number' && Number.isFinite(e.timeStamp) && e.timeStamp > 0 ? e.timeStamp : undefined
 
+export const HAPTIC_DIAG = Object.freeze({
+  version: 'hapt2', maxLines: 4, endIso: '2027-01-08T08:00:00Z', endMs: Date.parse('2027-01-08T08:00:00Z'), maxAgeMs: 9999,
+})
+
+const clampDiagMs = (n: number): number => {
+  if (!Number.isFinite(n)) return n > 0 ? HAPTIC_DIAG.maxAgeMs : n < 0 ? -HAPTIC_DIAG.maxAgeMs : 0
+  return Math.max(-HAPTIC_DIAG.maxAgeMs, Math.min(HAPTIC_DIAG.maxAgeMs, Math.round(n))) || 0
+}
+
+const diagEventType = (type: unknown): HapticDiagEventType =>
+  type === 'click' ? 'c' : type === 'pointerup' ? 'u' : type === 'pointerdown' ? 'd' : type === 'pointermove' ? 'm' : 'o'
+
+const diagEv = (
+  reason: HapticDiagReason,
+  ty: HapticDiagEventType,
+  e: TapPointerEvent | TapClaimEvent | null,
+  refPid: number | null,
+  dt: number,
+  w: number,
+  withDet = false,
+): HapticDiagRecord => {
+  const pt = e?.pointerType
+  const pid = e?.pointerId
+  const det = withDet ? (e as TapClaimEvent | null)?.detail : undefined
+  return {
+    reason, ty, dt, w,
+    pt: pt === 'touch' ? 't' : pt === 'mouse' ? 'm' : pt === 'pen' ? 'p' : pt === '' ? 'e' : typeof pt === 'string' ? 'o' : '-',
+    id: typeof pid !== 'number' ? 'n' : !Number.isFinite(pid) || pid < 0 ? 'x' : refPid !== null && pid === refPid ? 's' : 'd',
+    det: typeof det !== 'number' ? '-' : det > 0 ? '1' : '0',
+  }
+}
+
+export function isMainBarButton(target: unknown, body: Element | null | undefined): Element | null {
+  if (!body) return null
+  for (let cur = toElem(target); cur; cur = cur.parentElement) {
+    if ((cur.tagName ?? '').toUpperCase() === 'BUTTON') {
+      const bar = cur.parentElement
+      return bar?.getAttribute('data-key-buttons') === 'bar' && bar.parentElement === body ? cur : null
+    }
+  }
+  return null
+}
+
+export function formatHapticDiag(layout: HapticLayout, r: HapticDiagRecord): string {
+  const dt = clampDiagMs(r.dt), w = clampDiagMs(r.w)
+  return `${HAPTIC_DIAG.version} row=bar mode=${layout} r=${r.reason} ty=${r.ty} pt=${r.pt} id=${r.id} det=${r.det} dt=${dt} w=${w}`
+}
+
+export function createHapticDiag(opts: HapticDiagOptions): HapticDiagSink {
+  const wallNow = opts.wallNow ?? Date.now
+  const openTime = (): boolean => {
+    try { const t = wallNow(); return Number.isFinite(t) && t < HAPTIC_DIAG.endMs } catch { return false }
+  }
+  let emitted = 0
+  let sawSuccess = false
+  let done = !openTime()
+  const active = () => {
+    if (done) return false
+    if (emitted >= HAPTIC_DIAG.maxLines || !openTime()) { done = true; return false }
+    return true
+  }
+  const emit = (r: HapticDiagRecord) => {
+    if (!active() || (r.reason === 'post' && sawSuccess)) return
+    emitted++
+    if (emitted >= HAPTIC_DIAG.maxLines) done = true
+    if (r.reason === 'post') sawSuccess = true
+    try { opts.sink(formatHapticDiag(opts.layout, r)) } catch {}
+  }
+  return Object.assign(emit, { active })
+}
+
+type DiagSample<T> = { control: T; pointerId: number | null; refTime: number; refAt: number; rec: HapticDiagRecord }
+
 export function createTapRecognizer<T>(deps: TapRecognizerDeps<T>) {
   const now = deps.now ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()))
   let pending: { pointerId: number; control: T; mode: HapticMode; startX: number; startY: number; downTime: number; downAt: number } | null = null
   let owned: { control: T; pointerId: number; releaseTime: number; releaseAt: number } | null = null
+  let sample: DiagSample<T> | null = null
+  let closed = false
   const elapsed = (t: number | undefined, refTs: number, refAt: number) =>
     typeof t === 'number' && Number.isFinite(t) && Number.isFinite(refTs) && (t > 1e11) === (refTs > 1e11) ? t - refTs : now() - refAt
+  const observe = (fn: () => void) => {
+    if (!deps.onSample) return
+    try {
+      if (deps.onSample.active && !deps.onSample.active()) { sample = null; closed = false; return }
+      fn()
+      if (deps.onSample.active && !deps.onSample.active()) { sample = null; closed = false }
+    } catch {}
+  }
+  const isLive = (prevP: unknown, prevO: { releaseAt: number } | null, at: number): boolean =>
+    !!sample &&
+    ((!!prevP && sample.rec.reason === 'down') ||
+      (sample.rec.reason === 'rel' && !!prevO && at - prevO.releaseAt >= 0 && at - prevO.releaseAt < HAPTIC_TAP.claimMs))
+  const drop = (reason: HapticDiagReason, ty: HapticDiagEventType, e: TapPointerEvent | null, dt?: number, w?: number) =>
+    observe(() => {
+      if (!sample || sample.rec.reason !== 'down') return
+      const wall = w ?? now() - sample.refAt
+      sample.rec = diagEv(reason, ty, e, sample.pointerId, dt ?? (e ? elapsed(stamp(e), sample.refTime, sample.refAt) : wall), wall)
+    })
+  const cancel = (prevP: unknown, prevO: { releaseAt: number } | null, e: TapPointerEvent | null) =>
+    observe(() => {
+      const at = now()
+      if (!isLive(prevP, prevO, at)) return
+      const wall = at - sample!.refAt
+      sample!.rec = diagEv('cancel', 'x', e, sample!.pointerId, e ? elapsed(stamp(e), sample!.refTime, sample!.refAt) : wall, wall)
+    })
 
   return {
     onPointerDown(e: TapPointerEvent) {
       if (e.isTrusted !== true) return
+      const prevP = pending, prevO = owned
       pending = null; owned = null
-      if (e.pointerType !== 'touch' || e.isPrimary !== true || e.button !== 0) return
-      const id = e.pointerId, x = e.clientX, y = e.clientY, at = now()
-      if (typeof id !== 'number' || !Number.isFinite(id) || typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(at)) return
-      const res = deps.resolveTarget(e.target)
-      if (res) pending = { pointerId: id, control: res.control, mode: res.mode, startX: x, startY: y, downTime: stamp(e) ?? at, downAt: at }
+      let at = NaN
+      if (e.pointerType === 'touch' && e.isPrimary === true && e.button === 0) {
+        const id = e.pointerId, x = e.clientX, y = e.clientY
+        at = now()
+        const ok = typeof id === 'number' && Number.isFinite(id) && typeof x === 'number' && typeof y === 'number' && Number.isFinite(x) && Number.isFinite(y)
+        if (ok && Number.isFinite(at)) {
+          const res = deps.resolveTarget(e.target)
+          if (res) pending = { pointerId: id, control: res.control, mode: res.mode, startX: x, startY: y, downTime: stamp(e) ?? at, downAt: at }
+        }
+      }
+      observe(() => {
+        closed = false
+        const sampled = deps.isSampledTarget?.(e.target) ?? null
+        const diagAt = Number.isFinite(at) ? at : now()
+        if (isLive(prevP, prevO, diagAt) && (!sampled || !pending)) {
+          sample!.rec = diagEv('rep', 'd', e, sample!.pointerId, elapsed(stamp(e), sample!.refTime, sample!.refAt), diagAt - sample!.refAt)
+          return
+        }
+        if (!sampled) return
+        if (sample) {
+          const s = sample
+          sample = null
+          const wait = s.rec.reason === 'down' || s.rec.reason === 'rel'
+          deps.onSample!(wait ? { ...s.rec, dt: elapsed(stamp(e), s.refTime, s.refAt), w: diagAt - s.refAt } : s.rec)
+          if (deps.onSample!.active && !deps.onSample!.active()) return
+        }
+        const pid = pending
+          ? pending.pointerId
+          : e.pointerType === 'touch' && typeof e.pointerId === 'number' && Number.isFinite(e.pointerId) ? e.pointerId : null
+        sample = {
+          control: sampled,
+          pointerId: pid,
+          refTime: pending ? pending.downTime : (stamp(e) ?? diagAt),
+          refAt: pending ? pending.downAt : diagAt,
+          rec: diagEv(pending ? 'down' : 'unarm', 'd', e, pid, 0, 0),
+        }
+      })
     },
     onPointerMove(e: TapPointerEvent) {
       if (e.isTrusted !== true || !pending || e.pointerType !== 'touch' || e.pointerId !== pending.pointerId) return
       const x = e.clientX, y = e.clientY
-      if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) { pending = null; return }
-      const dx = x - pending.startX, dy = y - pending.startY
-      if (dx * dx + dy * dy >= MOVE_SQ) pending = null
+      if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) pending = null
+      else {
+        const dx = x - pending.startX, dy = y - pending.startY
+        if (dx * dx + dy * dy >= MOVE_SQ) pending = null
+      }
+      if (!pending) drop('move', 'm', e)
     },
     onPointerUp(e: TapPointerEvent) {
       if (e.isTrusted !== true || !pending || e.pointerType !== 'touch' || e.pointerId !== pending.pointerId) return
       const p = pending; pending = null
-      if (typeof e.button === 'number' && e.button !== 0) return
+      if (typeof e.button === 'number' && e.button !== 0) { drop('cancel', 'u', e); return }
       const x = e.clientX, y = e.clientY, at = now()
-      if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) return
-      const ts = stamp(e), dt = elapsed(ts, p.downTime, p.downAt), dx = x - p.startX, dy = y - p.startY
-      if (!Number.isFinite(dt) || dt < 0 || dt >= HAPTIC_TAP.maxMs || dx * dx + dy * dy >= MOVE_SQ) return
+      if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) {
+        drop('move', 'u', e, undefined, at - p.downAt)
+        return
+      }
+      const ts = stamp(e), dt = elapsed(ts, p.downTime, p.downAt), dx = x - p.startX, dy = y - p.startY, w = at - p.downAt
+      if (!Number.isFinite(dt) || dt < 0 || dt >= HAPTIC_TAP.maxMs) { drop('dur', 'u', e, dt, w); return }
+      if (dx * dx + dy * dy >= MOVE_SQ) { drop('move', 'u', e, dt, w); return }
       const hit = deps.hitTest(x, y)
-      if (!hit || hit.control !== p.control || hit.mode !== p.mode) return
-      if (p.mode === 'tap') deps.emit('light')
-      else owned = { control: p.control, pointerId: p.pointerId, releaseTime: ts ?? at, releaseAt: at }
+      if (!hit || hit.control !== p.control || hit.mode !== p.mode) { drop('hit', 'u', e, dt, w); return }
+      if (p.mode === 'tap') {
+        const ok = deps.emit('light')
+        observe(() => {
+          if (!sample || sample.rec.reason !== 'down') return
+          const pid = sample.pointerId
+          sample = null; closed = true
+          deps.onSample!(diagEv(ok ? 'post' : 'emit', 'u', e, pid, dt, w))
+        })
+        return
+      }
+      owned = { control: p.control, pointerId: p.pointerId, releaseTime: ts ?? at, releaseAt: at }
+      observe(() => {
+        if (!sample || sample.rec.reason !== 'down') return
+        sample.refTime = owned!.releaseTime; sample.refAt = owned!.releaseAt
+        sample.rec = diagEv('rel', 'u', e, sample.pointerId, dt, w)
+      })
     },
     onPointerCancel(e: TapPointerEvent) {
-      if (e.isTrusted === true && e.pointerType === 'touch') { pending = null; owned = null }
+      if (e.isTrusted !== true || e.pointerType !== 'touch') return
+      const prevP = pending, prevO = owned
+      pending = null; owned = null
+      cancel(prevP, prevO, e)
     },
     onScroll(scrollTarget?: unknown, isViewport = false) {
-      if (pending && (isViewport || !deps.isScrollRelevant || deps.isScrollRelevant(scrollTarget, pending.control))) pending = null
+      if (pending && (isViewport || !deps.isScrollRelevant || deps.isScrollRelevant(scrollTarget, pending.control))) {
+        pending = null
+        drop('scroll', 'x', null)
+      }
     },
-    onCancel() { pending = null; owned = null },
+    onCancel() {
+      const prevP = pending, prevO = owned
+      pending = null; owned = null
+      cancel(prevP, prevO, null)
+    },
     claim(control: T | null | undefined, e: TapClaimEvent | null | undefined, kind: HapticKind = 'light') {
-      if (!owned || !control || !e || e.isTrusted !== true || !isHapticKind(kind)) return false
-      const wall = now() - owned.releaseAt
-      if (!Number.isFinite(wall) || wall < 0 || wall >= HAPTIC_TAP.claimMs) { owned = null; return false }
-      const dt = elapsed(stamp(e), owned.releaseTime, owned.releaseAt)
-      if (!Number.isFinite(dt) || dt < 0 || dt >= HAPTIC_TAP.claimMs) { owned = null; return false }
-      if (control !== owned.control) return false
+      if (!control || !e || e.isTrusted !== true || !isHapticKind(kind)) return false
+      const cur = owned
+      const wall = cur ? now() - cur.releaseAt : 0
+      const finish = (reason: HapticDiagReason, dtVal?: number): false => {
+        observe(() => {
+          if (closed) return
+          const sampled = deps.isSampledTarget?.(control) ?? null
+          if (!sampled) return
+          const matched = !cur && sample && sample.control === sampled ? sample : null
+          sample = null; closed = true
+          const r = matched && matched.rec.reason !== 'rel' ? matched.rec.reason : reason
+          const pid = cur ? cur.pointerId : matched ? matched.pointerId : null
+          const dt = dtVal ?? (cur ? elapsed(stamp(e), cur.releaseTime, cur.releaseAt) : matched ? elapsed(stamp(e), matched.refTime, matched.refAt) : 0)
+          const w = cur ? wall : matched ? now() - matched.refAt : 0
+          deps.onSample!(diagEv(r, diagEventType(e.type), e, pid, dt, w, true))
+        })
+        return false
+      }
+      if (!cur) return finish('noown')
+      if (!Number.isFinite(wall) || wall < 0 || wall >= HAPTIC_TAP.claimMs) { owned = null; return finish('wall') }
+      const dt = elapsed(stamp(e), cur.releaseTime, cur.releaseAt)
+      if (!Number.isFinite(dt) || dt < 0 || dt >= HAPTIC_TAP.claimMs) { owned = null; return finish('age', dt) }
+      if (control !== cur.control) return finish('ctl', dt)
       if (e.type === 'pointerup') {
-        if (e.pointerType !== 'touch' || e.pointerId !== owned.pointerId || (typeof e.button === 'number' && e.button !== 0)) return false
+        if (e.pointerType !== 'touch') return finish('ptype', dt)
+        if (e.pointerId !== cur.pointerId) return finish('pid', dt)
+        if (typeof e.button === 'number' && e.button !== 0) return finish('detail', dt)
       } else if (e.type === 'click') {
-        if (typeof e.pointerType === 'string' && e.pointerType !== 'touch' && e.pointerType !== 'mouse') return false
+        if (typeof e.pointerType === 'string' && e.pointerType !== 'touch' && e.pointerType !== 'mouse') return finish('ptype', dt)
         if (e.pointerType === 'mouse') {
-          if (typeof e.pointerId === 'number' && (!Number.isFinite(e.pointerId) || e.pointerId < 0)) return false
-          if (typeof e.detail !== 'number' || !(e.detail > 0)) return false
-        } else if (typeof e.pointerId === 'number') { if (e.pointerId < 0 || e.pointerId !== owned.pointerId) return false }
-        else if (typeof e.pointerType !== 'string' && (typeof e.detail !== 'number' || !(e.detail > 0))) return false
-      } else return false
+          if (typeof e.pointerId === 'number' && (!Number.isFinite(e.pointerId) || e.pointerId < 0)) return finish('pid', dt)
+          if (typeof e.detail !== 'number' || !(e.detail > 0)) return finish('detail', dt)
+        } else if (typeof e.pointerId === 'number') {
+          if (e.pointerId < 0 || e.pointerId !== cur.pointerId) return finish('pid', dt)
+        } else if (typeof e.pointerType !== 'string' && (typeof e.detail !== 'number' || !(e.detail > 0))) return finish('detail', dt)
+      } else return finish('type', dt)
       owned = null
-      return deps.emit(kind)
+      const ok = deps.emit(kind)
+      finish(ok ? 'post' : 'emit', dt)
+      return ok
     },
   }
 }
@@ -211,16 +413,24 @@ export function createHapticGlobal(win: Window | undefined, fixed = false): Hapt
   return fn
 }
 
-export function installHaptics(win: Window, doc: Document, opts: { readonly fixed?: boolean; readonly now?: () => number } = {}) {
+export function installHaptics(
+  win: Window,
+  doc: Document,
+  opts: { readonly fixed?: boolean; readonly now?: () => number; readonly diag?: HapticDiagOptions } = {},
+) {
   const fixed = !!opts.fixed
   if (!readNativeHapticHandler(win, fixed, false)) return { destroy() {} }
   activeByWin.get(win)?.destroy()
+  const diag = opts.diag ? createHapticDiag(opts.diag) : undefined
+  const diagOn = diag?.active?.() ? diag : undefined
   const rec = createTapRecognizer<Element>({
     resolveTarget: resolveHapticControl,
     hitTest: (x, y) => { try { return resolveHapticControl(doc.elementFromPoint?.(x, y) ?? null) } catch { return null } },
     isScrollRelevant: (t, c) => t === win || t === doc || t === doc.documentElement || t === doc.body || (!!t && typeof (t as Element).contains === 'function' && (t === c || (t as Element).contains(c))),
     now: opts.now,
     emit: kind => postHaptic(kind, win, fixed),
+    isSampledTarget: diagOn ? t => isMainBarButton(t, doc.body) : undefined,
+    onSample: diagOn,
   })
   const pc: AddEventListenerOptions = { capture: true, passive: true }
   const binds: [EventTarget, string, EventListener, AddEventListenerOptions?][] = [

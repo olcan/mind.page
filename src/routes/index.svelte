@@ -8058,7 +8058,10 @@
     return () => { ctrl.destroy(); if (laneHook) delete window['__shellSwipeTraverse'] }
   })
   onMount(() => {
-    const ctrl = installHaptics(window, document, { fixed })
+    const ctrl = installHaptics(window, document, {
+      fixed,
+      diag: { layout: pageScrollMode ? 'page' : 'body', sink: warnDiagnostic },
+    })
     return () => ctrl.destroy()
   })
   // maps a session outcome for every consumer that can own or join a REQUIRED prompt (review 88

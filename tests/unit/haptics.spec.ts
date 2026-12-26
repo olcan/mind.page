@@ -2,11 +2,15 @@ import { expect, test } from '@playwright/test'
 import {
   HAPTICS_MESSAGES,
   HAPTICS_STORAGE_KEY,
+  HAPTIC_DIAG,
   HAPTIC_TAP,
   NATIVE_HAPTIC_HANDLER,
+  createHapticDiag,
   createHapticGlobal,
   createTapRecognizer,
+  formatHapticDiag,
   installHaptics,
+  isMainBarButton,
   parseHapticsCommand,
   postHaptic,
   readHapticsPreference,
@@ -904,7 +908,14 @@ test('claim still refuses other control, expiry past 500 ms, untrusted, other to
   expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 1, timeStamp: relTs + HAPTIC_TAP.claimMs }, 'light')).toBe(false)
   expect(take()).toEqual([])
 
-  // Any click with no owned release before it (real desktop mouse press+release and bare clicks)
+  // Unsupported event type (neither click nor pointerup)
+  releaseOwned(39)
+  clock += 10
+  expect(rec.claim(OWN, { isTrusted: true, type: 'mouseup', pointerType: 'mouse', pointerId: 1, detail: 1, timeStamp: clock }, 'light')).toBe(false)
+  expect(take()).toEqual([])
+
+  // Live owned release cleared by real desktop mouse press+release (and bare clicks with no owned release)
+  releaseOwned(38)
   rec.onPointerDown({ isTrusted: true, pointerType: 'mouse', pointerId: 1, isPrimary: true, button: 0, clientX: 40, clientY: 40, timeStamp: clock, target: OWN })
   clock += 20
   rec.onPointerUp({ isTrusted: true, pointerType: 'mouse', pointerId: 1, button: 0, clientX: 40, clientY: 40, timeStamp: clock, target: OWN })
@@ -913,4 +924,908 @@ test('claim still refuses other control, expiry past 500 ms, untrusted, other to
   expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'touch', pointerId: 1, detail: 1, timeStamp: clock }, 'light')).toBe(false)
   expect(rec.claim(OWN, { isTrusted: true, type: 'click', detail: 1, timeStamp: clock }, 'light')).toBe(false)
   expect(take()).toEqual([])
+})
+
+const HAPT2_RE = new RegExp(
+  '^hapt2 row=bar mode=(body|page) ' +
+    'r=(unarm|move|scroll|cancel|rep|dur|hit|down|rel|noown|wall|age|ctl|type|ptype|pid|detail|emit|post) ' +
+    'ty=(c|u|d|m|x|o) pt=(t|m|p|e|o|-) id=(s|d|x|n) det=(0|1|-) ' +
+    'dt=(0|-?[1-9][0-9]{0,3}) w=(0|-?[1-9][0-9]{0,3})$',
+)
+
+test('hapt2 diagnostic produces every stage in Body and Page layouts and ignores non-bar controls', () => {
+  const beforeEnd = HAPTIC_DIAG.endMs - 60_000
+  for (const mode of ['body', 'page'] as const) {
+    const runCase = (fn: (ctx: {
+      env: ReturnType<typeof makeFakeWin>
+      bar: FakeEl
+      btn1: FakeEl
+      btn2: FakeEl
+      helper: ReturnType<typeof createHapticGlobal>
+      lines: string[]
+      now: () => number
+      tick: (ms: number) => void
+      down: (target: FakeEl, opts?: Record<string, unknown>) => void
+      move: (x: number, y: number, opts?: Record<string, unknown>) => void
+      up: (x?: number, y?: number, opts?: Record<string, unknown>) => void
+      click: (btn: FakeEl, opts?: Record<string, unknown>) => boolean
+    }) => void) => {
+      let clock = 5000
+      const env = makeFakeWin()
+      const bar = makeEl('div', { classes: ['key-buttons'], attrs: { 'data-key-buttons': 'bar' }, parent: env.body })
+      const btn1 = makeEl('button', { attrs: { 'data-haptic': 'own', 'data-key': 'top' }, parent: bar })
+      const btn2 = makeEl('button', { attrs: { 'data-haptic': 'own', 'data-key': 'back' }, parent: bar })
+      const lines: string[] = []
+      const helper = createHapticGlobal(env.win, false)
+      const mounted = installHaptics(env.win, env.doc, {
+        now: () => clock,
+        diag: { layout: mode, sink: line => lines.push(line), wallNow: () => beforeEnd },
+      })
+      const down = (target: FakeEl, opts: Record<string, unknown> = {}) => {
+        env.win.emit('pointerdown', {
+          isTrusted: true,
+          pointerType: 'touch',
+          pointerId: 12,
+          isPrimary: true,
+          button: 0,
+          clientX: 40,
+          clientY: 40,
+          timeStamp: clock,
+          target,
+          ...opts,
+        })
+      }
+      const move = (x: number, y: number, opts: Record<string, unknown> = {}) => {
+        env.win.emit('pointermove', {
+          isTrusted: true,
+          pointerType: 'touch',
+          pointerId: 12,
+          clientX: x,
+          clientY: y,
+          timeStamp: clock,
+          ...opts,
+        })
+      }
+      const up = (x = 40, y = 40, opts: Record<string, unknown> = {}) => {
+        env.win.emit('pointerup', {
+          isTrusted: true,
+          pointerType: 'touch',
+          pointerId: 12,
+          button: 0,
+          clientX: x,
+          clientY: y,
+          timeStamp: clock,
+          ...opts,
+        })
+      }
+      const click = (btn: FakeEl, opts: Record<string, unknown> = {}) =>
+        helper.claim(
+          btn,
+          { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 1, timeStamp: clock, ...opts },
+          'light',
+        )
+      try {
+        fn({
+          env,
+          bar,
+          btn1,
+          btn2,
+          helper,
+          lines,
+          now: () => clock,
+          tick: ms => {
+            clock += ms
+          },
+          down,
+          move,
+          up,
+          click,
+        })
+        for (const line of lines) {
+          expect(line).toMatch(HAPT2_RE)
+        }
+      } finally {
+        mounted.destroy()
+      }
+    }
+
+    // post (successful submission, mouse compatibility click) + zero extra hit tests
+    runCase(({ env, btn1, lines, tick, down, up, click }) => {
+      env.setHit(btn1)
+      down(btn1)
+      tick(30)
+      up()
+      expect(env.getHitCalls()).toBe(1)
+      tick(14)
+      expect(click(btn1)).toBe(true)
+      expect(env.posts).toEqual(['light'])
+      expect(env.getHitCalls()).toBe(1)
+      expect(lines).toEqual([`hapt2 row=bar mode=${mode} r=post ty=c pt=m id=d det=1 dt=14 w=14`])
+    })
+
+    // unarm (mouse-only press reaching click; disabled touch press flushed on next bar press)
+    runCase(({ env, bar, btn1, lines, tick, down, click }) => {
+      down(btn1, { pointerType: 'mouse', pointerId: 1 })
+      tick(12)
+      expect(click(btn1)).toBe(false)
+      expect(env.posts).toEqual([])
+      const disabledBtn = makeEl('button', {
+        attrs: { 'data-haptic': 'own', 'data-key': 'create' },
+        parent: bar,
+        disabled: true,
+      })
+      down(disabledBtn)
+      tick(20)
+      down(btn1)
+      expect(lines).toEqual([
+        `hapt2 row=bar mode=${mode} r=unarm ty=c pt=m id=d det=1 dt=12 w=12`,
+        `hapt2 row=bar mode=${mode} r=unarm ty=d pt=t id=s det=- dt=0 w=0`,
+      ])
+    })
+
+    // move (8 px on move -> click, 8 px on move flushed without click, 8 px on up -> click; zero hit tests)
+    runCase(({ env, btn1, lines, tick, down, move, up, click }) => {
+      env.setHit(btn1)
+      down(btn1)
+      tick(10)
+      move(48, 40)
+      tick(15)
+      up(48, 40)
+      expect(click(btn1)).toBe(false)
+      expect(env.getHitCalls()).toBe(0)
+      down(btn1)
+      tick(9)
+      move(40, 48)
+      tick(100)
+      down(btn1)
+      tick(15)
+      up(48, 40)
+      tick(5)
+      expect(click(btn1)).toBe(false)
+      expect(env.getHitCalls()).toBe(0)
+      expect(lines).toEqual([
+        `hapt2 row=bar mode=${mode} r=move ty=c pt=m id=d det=1 dt=25 w=25`,
+        `hapt2 row=bar mode=${mode} r=move ty=m pt=t id=s det=- dt=9 w=9`,
+        `hapt2 row=bar mode=${mode} r=move ty=c pt=m id=d det=1 dt=20 w=20`,
+      ])
+    })
+
+    // scroll (body scroll before up -> click; visualViewport scroll without click flushed on next bar press)
+    runCase(({ env, btn1, lines, tick, down, up, click }) => {
+      env.setHit(btn1)
+      down(btn1)
+      tick(10)
+      env.win.emit('scroll', { isTrusted: true, target: env.body })
+      tick(15)
+      up()
+      expect(click(btn1)).toBe(false)
+      down(btn1)
+      tick(8)
+      env.vv.emit('scroll', { isTrusted: true })
+      tick(200)
+      down(btn1)
+      expect(lines).toEqual([
+        `hapt2 row=bar mode=${mode} r=scroll ty=c pt=m id=d det=1 dt=25 w=25`,
+        `hapt2 row=bar mode=${mode} r=scroll ty=x pt=- id=n det=- dt=8 w=8`,
+      ])
+    })
+
+    // cancel (explicit helper.cancel -> click; pointercancel flushed without click)
+    runCase(({ env, btn1, helper, lines, now, tick, down, up, click }) => {
+      env.setHit(btn1)
+      down(btn1)
+      tick(10)
+      helper.cancel()
+      tick(15)
+      up()
+      expect(click(btn1)).toBe(false)
+      down(btn1)
+      tick(7)
+      env.win.emit('pointercancel', { isTrusted: true, pointerType: 'touch', pointerId: 12, timeStamp: now() })
+      tick(100)
+      down(btn1)
+      expect(lines).toEqual([
+        `hapt2 row=bar mode=${mode} r=cancel ty=c pt=m id=d det=1 dt=25 w=25`,
+        `hapt2 row=bar mode=${mode} r=cancel ty=x pt=t id=s det=- dt=7 w=7`,
+      ])
+    })
+
+    // rep (intervening mouse pointerdown after release -> click; second finger on prose flushed without click)
+    runCase(({ env, btn1, lines, tick, down, up, click }) => {
+      env.setHit(btn1)
+      down(btn1)
+      tick(20)
+      up()
+      tick(5)
+      down(btn1, { pointerType: 'mouse', pointerId: 1 })
+      tick(13)
+      expect(click(btn1)).toBe(false)
+      const prose = makeEl('div', { parent: env.body })
+      down(btn1)
+      tick(11)
+      down(prose, { pointerType: 'touch', pointerId: 13, isPrimary: false })
+      tick(50)
+      down(btn1)
+      expect(lines).toEqual([
+        `hapt2 row=bar mode=${mode} r=rep ty=c pt=m id=d det=1 dt=18 w=18`,
+        `hapt2 row=bar mode=${mode} r=rep ty=d pt=t id=d det=- dt=11 w=11`,
+      ])
+    })
+
+    // dur (500 ms press -> click, and flushed without click)
+    runCase(({ env, btn1, lines, tick, down, up, click }) => {
+      env.setHit(btn1)
+      down(btn1)
+      tick(HAPTIC_TAP.maxMs)
+      up()
+      tick(12)
+      expect(click(btn1)).toBe(false)
+      down(btn1)
+      tick(HAPTIC_TAP.maxMs)
+      up()
+      tick(50)
+      down(btn1)
+      expect(lines).toEqual([
+        `hapt2 row=bar mode=${mode} r=dur ty=c pt=m id=d det=1 dt=512 w=512`,
+        `hapt2 row=bar mode=${mode} r=dur ty=u pt=t id=s det=- dt=500 w=500`,
+      ])
+    })
+
+    // hit (release hit mismatch -> click, and flushed without click)
+    runCase(({ env, btn1, btn2, lines, tick, down, up, click }) => {
+      env.setHit(btn2)
+      down(btn1)
+      tick(30)
+      up()
+      tick(10)
+      expect(click(btn1)).toBe(false)
+      down(btn1)
+      tick(22)
+      up()
+      tick(50)
+      down(btn1)
+      expect(lines).toEqual([
+        `hapt2 row=bar mode=${mode} r=hit ty=c pt=m id=d det=1 dt=40 w=40`,
+        `hapt2 row=bar mode=${mode} r=hit ty=u pt=t id=s det=- dt=22 w=22`,
+      ])
+    })
+
+    // unfinished samples flushed on next main-bar press: down (no up) and rel (no click/claim)
+    runCase(({ env, btn1, btn2, lines, tick, down, up }) => {
+      env.setHit(btn1)
+      down(btn1)
+      tick(120)
+      down(btn1)
+      tick(25)
+      up()
+      tick(600)
+      down(btn2)
+      expect(lines).toEqual([
+        `hapt2 row=bar mode=${mode} r=down ty=d pt=t id=s det=- dt=120 w=120`,
+        `hapt2 row=bar mode=${mode} r=rel ty=u pt=t id=s det=- dt=600 w=600`,
+      ])
+    })
+
+    // noown (bare click), wall/age claim refusals, and legacy untyped click without detail
+    runCase(({ env, btn1, helper, lines, now, tick, down, up, click }) => {
+      env.setHit(btn1)
+      expect(click(btn1)).toBe(false)
+      down(btn1)
+      tick(20)
+      const relWallTs = now()
+      up()
+      tick(HAPTIC_TAP.claimMs)
+      expect(click(btn1, { timeStamp: relWallTs + 10 })).toBe(false)
+      down(btn1)
+      tick(20)
+      const relAgeTs = now()
+      up()
+      tick(10)
+      expect(click(btn1, { timeStamp: relAgeTs - 1 })).toBe(false)
+      down(btn1)
+      tick(20)
+      up()
+      tick(12)
+      expect(helper.claim(btn1, { isTrusted: true, type: 'click', timeStamp: now() }, 'light')).toBe(false)
+      expect(lines).toEqual([
+        `hapt2 row=bar mode=${mode} r=noown ty=c pt=m id=d det=1 dt=0 w=0`,
+        `hapt2 row=bar mode=${mode} r=wall ty=c pt=m id=d det=1 dt=10 w=500`,
+        `hapt2 row=bar mode=${mode} r=age ty=c pt=m id=d det=1 dt=-1 w=10`,
+        `hapt2 row=bar mode=${mode} r=detail ty=c pt=- id=n det=- dt=12 w=12`,
+      ])
+    })
+
+    // ctl, type, ptype (empty and pen) claim refusals
+    runCase(({ env, btn1, btn2, lines, tick, down, up, click }) => {
+      env.setHit(btn1)
+      down(btn1)
+      tick(20)
+      up()
+      tick(12)
+      expect(click(btn2)).toBe(false)
+      down(btn1)
+      tick(20)
+      up()
+      tick(12)
+      expect(click(btn1, { type: 'mouseup' })).toBe(false)
+      down(btn1)
+      tick(20)
+      up()
+      tick(12)
+      expect(click(btn1, { pointerType: '' })).toBe(false)
+      down(btn1)
+      tick(20)
+      up()
+      tick(12)
+      expect(click(btn1, { pointerType: 'pen' })).toBe(false)
+      expect(lines).toEqual([
+        `hapt2 row=bar mode=${mode} r=ctl ty=c pt=m id=d det=1 dt=12 w=12`,
+        `hapt2 row=bar mode=${mode} r=type ty=o pt=m id=d det=1 dt=12 w=12`,
+        `hapt2 row=bar mode=${mode} r=ptype ty=c pt=e id=d det=1 dt=12 w=12`,
+        `hapt2 row=bar mode=${mode} r=ptype ty=c pt=p id=d det=1 dt=12 w=12`,
+      ])
+    })
+
+    // pid (mismatched touch id and negative mouse id), detail (zero), and emit failure (muted)
+    runCase(({ env, btn1, lines, tick, down, up, click }) => {
+      env.setHit(btn1)
+      down(btn1)
+      tick(20)
+      up()
+      tick(12)
+      expect(click(btn1, { pointerType: 'touch', pointerId: 13 })).toBe(false)
+      down(btn1)
+      tick(20)
+      up()
+      tick(12)
+      expect(click(btn1, { pointerType: 'mouse', pointerId: -1 })).toBe(false)
+      down(btn1)
+      tick(20)
+      up()
+      tick(12)
+      expect(click(btn1, { pointerType: 'mouse', detail: 0 })).toBe(false)
+      down(btn1)
+      tick(20)
+      up()
+      tick(12)
+      env.store.set(HAPTICS_STORAGE_KEY, 'off')
+      expect(click(btn1)).toBe(false)
+      expect(env.posts).toEqual([])
+      expect(lines).toEqual([
+        `hapt2 row=bar mode=${mode} r=pid ty=c pt=t id=d det=1 dt=12 w=12`,
+        `hapt2 row=bar mode=${mode} r=pid ty=c pt=m id=x det=1 dt=12 w=12`,
+        `hapt2 row=bar mode=${mode} r=detail ty=c pt=m id=d det=0 dt=12 w=12`,
+        `hapt2 row=bar mode=${mode} r=emit ty=c pt=m id=d det=1 dt=12 w=12`,
+      ])
+    })
+
+    // Non-bar controls and spoofed nested bar inside .item emit zero diagnostic lines
+    runCase(({ env, bar, btn1, lines, tick, down, up, click }) => {
+      const kbBar = makeEl('div', { attrs: { 'data-key-buttons': 'keyboard' }, parent: env.body })
+      const kbBtn = makeEl('button', { attrs: { 'data-haptic': 'own' }, parent: kbBar })
+      const guestBar = makeEl('div', { attrs: { 'data-key-buttons': 'guests' }, parent: env.body })
+      const guestBtn = makeEl('button', { attrs: { 'data-haptic': 'own' }, parent: guestBar })
+      const reloadBtn = makeEl('button', { attrs: { 'data-key-buttons': 'reload', 'data-haptic': 'own' }, parent: env.body })
+      const itemBox = makeEl('div', { classes: ['item'], parent: env.body })
+      const spoofBar = makeEl('div', { attrs: { 'data-key-buttons': 'bar' }, parent: itemBox })
+      const spoofBtn = makeEl('button', { attrs: { 'data-haptic': 'own' }, parent: spoofBar })
+      const svgIcon = makeEl('svg', { parent: btn1 })
+      expect(isMainBarButton(svgIcon, env.doc.body)).toBe(btn1)
+      expect(isMainBarButton(bar, env.doc.body)).toBeNull()
+      for (const nonBar of [kbBtn, guestBtn, reloadBtn, spoofBtn]) {
+        expect(isMainBarButton(nonBar, env.doc.body)).toBeNull()
+        env.setHit(nonBar)
+        down(nonBar)
+        tick(20)
+        up()
+        tick(10)
+        expect(click(nonBar)).toBe(true)
+        expect(click(nonBar)).toBe(false)
+      }
+      expect(lines).toEqual([])
+    })
+  }
+})
+
+test('hapt2 diagnostic enforces 4-line cap, one-success limit, 2027-01-08T08:00:00Z cutoff, age bounds, and inert throwing sink', () => {
+  expect(HAPTIC_DIAG.maxLines).toBe(4)
+  expect(HAPTIC_DIAG.endIso).toBe('2027-01-08T08:00:00Z')
+  expect(HAPTIC_DIAG.endMs).toBe(Date.parse('2027-01-08T08:00:00Z'))
+
+  // Age clamping and canonical signed-integer formatting
+  const clampedLow = formatHapticDiag('body', { reason: 'age', ty: 'c', pt: 'm', id: 'd', det: '1', dt: -50_000, w: -0 })
+  const clampedHigh = formatHapticDiag('page', { reason: 'wall', ty: 'c', pt: 'o', id: 'n', det: '-', dt: 50_000, w: NaN })
+  const clampedInf = formatHapticDiag('page', { reason: 'dur', ty: 'u', pt: 't', id: 's', det: '-', dt: Infinity, w: -Infinity })
+  expect(clampedLow).toBe('hapt2 row=bar mode=body r=age ty=c pt=m id=d det=1 dt=-9999 w=0')
+  expect(clampedHigh).toBe('hapt2 row=bar mode=page r=wall ty=c pt=o id=n det=- dt=9999 w=0')
+  expect(clampedInf).toBe('hapt2 row=bar mode=page r=dur ty=u pt=t id=s det=- dt=9999 w=-9999')
+  for (const s of [clampedLow, clampedHigh, clampedInf]) {
+    expect(s).toMatch(HAPT2_RE)
+  }
+
+  // One-success limit reserves room for failures, capped at 4 lines per installation
+  let wall = HAPTIC_DIAG.endMs - 10_000
+  const env = makeFakeWin()
+  const bar = makeEl('div', { attrs: { 'data-key-buttons': 'bar' }, parent: env.body })
+  const btn = makeEl('button', { attrs: { 'data-haptic': 'own' }, parent: bar })
+  const lines: string[] = []
+  let clock = 1000
+  const helper = createHapticGlobal(env.win, false)
+  const m1 = installHaptics(env.win, env.doc, {
+    now: () => clock,
+    diag: { layout: 'page', sink: line => lines.push(line), wallNow: () => wall },
+  })
+  const tapSuccess = (id: number) => {
+    env.setHit(btn)
+    env.win.emit('pointerdown', {
+      isTrusted: true,
+      pointerType: 'touch',
+      pointerId: id,
+      isPrimary: true,
+      button: 0,
+      clientX: 40,
+      clientY: 40,
+      timeStamp: clock,
+      target: btn,
+    })
+    clock += 20
+    env.win.emit('pointerup', {
+      isTrusted: true,
+      pointerType: 'touch',
+      pointerId: id,
+      button: 0,
+      clientX: 40,
+      clientY: 40,
+      timeStamp: clock,
+    })
+    clock += 10
+    return helper.claim(btn, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 1, timeStamp: clock }, 'light')
+  }
+  for (let i = 10; i < 15; i++) {
+    expect(tapSuccess(i)).toBe(true)
+  }
+  expect(env.posts.splice(0)).toEqual(['light', 'light', 'light', 'light', 'light'])
+  expect(lines).toEqual(['hapt2 row=bar mode=page r=post ty=c pt=m id=d det=1 dt=10 w=10'])
+
+  const tapFail = (id: number) => {
+    env.setHit(btn)
+    env.win.emit('pointerdown', {
+      isTrusted: true,
+      pointerType: 'touch',
+      pointerId: id,
+      isPrimary: true,
+      button: 0,
+      clientX: 40,
+      clientY: 40,
+      timeStamp: clock,
+      target: btn,
+    })
+    clock += 20
+    env.win.emit('pointerup', {
+      isTrusted: true,
+      pointerType: 'touch',
+      pointerId: id,
+      button: 0,
+      clientX: 40,
+      clientY: 40,
+      timeStamp: clock,
+    })
+    clock += 10
+    return helper.claim(btn, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 0, timeStamp: clock }, 'light')
+  }
+
+  // 3 more fresh failing presses fill the 4-line cap; 4th failure is dropped
+  for (let i = 15; i < 19; i++) {
+    expect(tapFail(i)).toBe(false)
+  }
+  expect(lines.length).toBe(4)
+  expect(lines.slice(1)).toEqual([
+    'hapt2 row=bar mode=page r=detail ty=c pt=m id=d det=0 dt=10 w=10',
+    'hapt2 row=bar mode=page r=detail ty=c pt=m id=d det=0 dt=10 w=10',
+    'hapt2 row=bar mode=page r=detail ty=c pt=m id=d det=0 dt=10 w=10',
+  ])
+  m1.destroy()
+
+  // 4 fresh failing presses consume the cap so a subsequent success emits 0 more lines while still posting
+  const failLines: string[] = []
+  const m2 = installHaptics(env.win, env.doc, {
+    now: () => clock,
+    diag: { layout: 'body', sink: line => failLines.push(line), wallNow: () => wall },
+  })
+  for (let i = 20; i < 24; i++) {
+    expect(tapFail(i)).toBe(false)
+  }
+  expect(tapSuccess(25)).toBe(true)
+  expect(env.posts.splice(0)).toEqual(['light'])
+  expect(failLines.length).toBe(4)
+  m2.destroy()
+
+  // End date: endMs - 1 emits; endMs and after emit nothing; bad wallNow emits nothing
+  const cutoffLines: string[] = []
+  const diagCutoff = createHapticDiag({ layout: 'page', sink: line => cutoffLines.push(line), wallNow: () => wall })
+  const recSample = { reason: 'noown' as const, ty: 'c' as const, pt: 'm' as const, id: 'd' as const, det: '1' as const, dt: 0, w: 0 }
+  wall = HAPTIC_DIAG.endMs - 1
+  diagCutoff(recSample)
+  wall = HAPTIC_DIAG.endMs
+  diagCutoff(recSample)
+  wall = HAPTIC_DIAG.endMs + 1
+  diagCutoff(recSample)
+  expect(cutoffLines).toEqual(['hapt2 row=bar mode=page r=noown ty=c pt=m id=d det=1 dt=0 w=0'])
+
+  const badClockLines: string[] = []
+  createHapticDiag({ layout: 'body', sink: line => badClockLines.push(line), wallNow: () => NaN })(recSample)
+  createHapticDiag({
+    layout: 'body',
+    sink: line => badClockLines.push(line),
+    wallNow: () => {
+      throw new Error('clock boom')
+    },
+  })(recSample)
+  expect(badClockLines).toEqual([])
+
+  // Inert throwing sink never disrupts recognizer decisions, posts, or flush, and obeys cap
+  let sinkCalls = 0
+  const m3 = installHaptics(env.win, env.doc, {
+    now: () => clock,
+    diag: {
+      layout: 'page',
+      sink: () => {
+        sinkCalls++
+        throw new Error('sink boom')
+      },
+      wallNow: () => HAPTIC_DIAG.endMs - 1000,
+    },
+  })
+  expect(tapSuccess(30)).toBe(true)
+  expect(env.posts.splice(0)).toEqual(['light'])
+  expect(sinkCalls).toBe(1)
+  // Unfinished sample flushed into throwing sink still arms and succeeds on the next tap
+  env.setHit(btn)
+  env.win.emit('pointerdown', {
+    isTrusted: true,
+    pointerType: 'touch',
+    pointerId: 31,
+    isPrimary: true,
+    button: 0,
+    clientX: 40,
+    clientY: 40,
+    timeStamp: clock,
+    target: btn,
+  })
+  clock += 30
+  expect(tapSuccess(32)).toBe(true)
+  expect(env.posts.splice(0)).toEqual(['light'])
+  expect(sinkCalls).toBe(2)
+  // Fresh refused presses also swallow sink throws and respect the 4-line cap
+  for (let i = 33; i < 38; i++) {
+    expect(tapFail(i)).toBe(false)
+  }
+  expect(sinkCalls).toBe(4)
+  m3.destroy()
+
+  // Throwing event getter (detail on matching touch click) never turns a successful claim into false
+  const getterLines: string[] = []
+  const mGetter = installHaptics(env.win, env.doc, {
+    now: () => clock,
+    diag: { layout: 'page', sink: line => getterLines.push(line), wallNow: () => HAPTIC_DIAG.endMs - 1000 },
+  })
+  env.setHit(btn)
+  env.win.emit('pointerdown', {
+    isTrusted: true,
+    pointerType: 'touch',
+    pointerId: 50,
+    isPrimary: true,
+    button: 0,
+    clientX: 40,
+    clientY: 40,
+    timeStamp: clock,
+    target: btn,
+  })
+  clock += 20
+  env.win.emit('pointerup', {
+    isTrusted: true,
+    pointerType: 'touch',
+    pointerId: 50,
+    button: 0,
+    clientX: 40,
+    clientY: 40,
+    timeStamp: clock,
+  })
+  clock += 10
+  const badClick: Record<string, unknown> = {
+    isTrusted: true,
+    type: 'click',
+    pointerType: 'touch',
+    pointerId: 50,
+    timeStamp: clock,
+  }
+  Object.defineProperty(badClick, 'detail', {
+    get() {
+      throw new Error('detail getter boom')
+    },
+    enumerable: true,
+  })
+  expect(helper.claim(btn, badClick, 'light')).toBe(true)
+  expect(env.posts.splice(0)).toEqual(['light'])
+  expect(getterLines).toEqual([])
+  // Follow-up duplicate claim after throwing getter stays suppressed
+  expect(helper.claim(btn, { isTrusted: true, type: 'click', pointerType: 'touch', pointerId: 50, detail: 1, timeStamp: clock }, 'light')).toBe(false)
+  expect(env.posts.splice(0)).toEqual([])
+  expect(getterLines).toEqual([])
+  mGetter.destroy()
+
+  // Untrusted events never emit diagnostic lines or disturb a live bar tap
+  const synthLines: string[] = []
+  const m4 = installHaptics(env.win, env.doc, {
+    now: () => clock,
+    diag: { layout: 'page', sink: line => synthLines.push(line), wallNow: () => HAPTIC_DIAG.endMs - 1000 },
+  })
+  env.setHit(btn)
+  env.win.emit('pointerdown', {
+    isTrusted: true,
+    pointerType: 'touch',
+    pointerId: 40,
+    isPrimary: true,
+    button: 0,
+    clientX: 40,
+    clientY: 40,
+    timeStamp: clock,
+    target: btn,
+  })
+  env.win.emit('pointermove', { isTrusted: false, pointerType: 'touch', pointerId: 40, clientX: 500, clientY: 500 })
+  env.win.emit('pointercancel', { isTrusted: false, pointerType: 'touch', pointerId: 40 })
+  clock += 20
+  env.win.emit('pointerup', {
+    isTrusted: true,
+    pointerType: 'touch',
+    pointerId: 40,
+    button: 0,
+    clientX: 40,
+    clientY: 40,
+    timeStamp: clock,
+  })
+  expect(helper.claim(btn, { isTrusted: false, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 1, timeStamp: clock }, 'light')).toBe(false)
+  expect(synthLines).toEqual([])
+  clock += 10
+  expect(helper.claim(btn, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 1, timeStamp: clock }, 'light')).toBe(true)
+  expect(env.posts.splice(0)).toEqual(['light'])
+  expect(synthLines).toEqual(['hapt2 row=bar mode=page r=post ty=c pt=m id=d det=1 dt=10 w=10'])
+  m4.destroy()
+
+  // Already-expired installation skips extra wallNow/walk on taps while still posting
+  let expiredClockCalls = 0
+  const expiredLines: string[] = []
+  const mExp = installHaptics(env.win, env.doc, {
+    now: () => clock,
+    diag: {
+      layout: 'page',
+      sink: line => expiredLines.push(line),
+      wallNow: () => {
+        expiredClockCalls++
+        return HAPTIC_DIAG.endMs
+      },
+    },
+  })
+  const callsAtInstall = expiredClockCalls
+  expect(callsAtInstall).toBeGreaterThanOrEqual(1)
+  expect(tapSuccess(60)).toBe(true)
+  expect(env.posts.splice(0)).toEqual(['light'])
+  expect(expiredLines).toEqual([])
+  expect(expiredClockCalls).toBe(callsAtInstall)
+  mExp.destroy()
+
+  // Exhausted 4-line installation stops calling wallNow on subsequent taps while still posting
+  let capClockCalls = 0
+  const capLines: string[] = []
+  const mCap = installHaptics(env.win, env.doc, {
+    now: () => clock,
+    diag: {
+      layout: 'body',
+      sink: line => capLines.push(line),
+      wallNow: () => {
+        capClockCalls++
+        return HAPTIC_DIAG.endMs - 1000
+      },
+    },
+  })
+  for (let i = 61; i < 65; i++) {
+    expect(tapFail(i)).toBe(false)
+  }
+  expect(capLines.length).toBe(4)
+  const callsAfterCap = capClockCalls
+  expect(tapSuccess(66)).toBe(true)
+  expect(env.posts.splice(0)).toEqual(['light'])
+  expect(capClockCalls).toBe(callsAfterCap)
+  mCap.destroy()
+})
+
+test('hapt2 diagnostic closes each bar sample once and ignores non-bar claim callers', () => {
+  const beforeEnd = HAPTIC_DIAG.endMs - 60_000
+  const runSeq = (fn: (ctx: {
+    env: ReturnType<typeof makeFakeWin>
+    bar: FakeEl
+    btn1: FakeEl
+    btn2: FakeEl
+    guestBtn: FakeEl
+    prose: FakeEl
+    helper: ReturnType<typeof createHapticGlobal>
+    lines: string[]
+    tick: (ms: number) => void
+    down: (target: FakeEl, opts?: Record<string, unknown>) => void
+    up: (opts?: Record<string, unknown>) => void
+    click: (btn: FakeEl, opts?: Record<string, unknown>) => boolean
+  }) => void) => {
+    let clock = 6000
+    const env = makeFakeWin()
+    const bar = makeEl('div', { classes: ['key-buttons'], attrs: { 'data-key-buttons': 'bar' }, parent: env.body })
+    const btn1 = makeEl('button', { attrs: { 'data-haptic': 'own', 'data-key': 'top' }, parent: bar })
+    const btn2 = makeEl('button', { attrs: { 'data-haptic': 'own', 'data-key': 'back' }, parent: bar })
+    const guestBar = makeEl('div', { attrs: { 'data-key-buttons': 'guests' }, parent: env.body })
+    const guestBtn = makeEl('button', { attrs: { 'data-haptic': 'own' }, parent: guestBar })
+    const prose = makeEl('div', { parent: env.body })
+    const lines: string[] = []
+    const helper = createHapticGlobal(env.win, false)
+    const mounted = installHaptics(env.win, env.doc, {
+      now: () => clock,
+      diag: { layout: 'page', sink: line => lines.push(line), wallNow: () => beforeEnd },
+    })
+    const down = (target: FakeEl, opts: Record<string, unknown> = {}) => {
+      env.win.emit('pointerdown', {
+        isTrusted: true,
+        pointerType: 'touch',
+        pointerId: 12,
+        isPrimary: true,
+        button: 0,
+        clientX: 40,
+        clientY: 40,
+        timeStamp: clock,
+        target,
+        ...opts,
+      })
+    }
+    const up = (opts: Record<string, unknown> = {}) => {
+      env.win.emit('pointerup', {
+        isTrusted: true,
+        pointerType: 'touch',
+        pointerId: 12,
+        button: 0,
+        clientX: 40,
+        clientY: 40,
+        timeStamp: clock,
+        ...opts,
+      })
+    }
+    const click = (btn: FakeEl, opts: Record<string, unknown> = {}) =>
+      helper.claim(
+        btn,
+        { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 1, timeStamp: clock, ...opts },
+        'light',
+      )
+    try {
+      fn({
+        env,
+        bar,
+        btn1,
+        btn2,
+        guestBtn,
+        prose,
+        helper,
+        lines,
+        tick: ms => {
+          clock += ms
+        },
+        down,
+        up,
+        click,
+      })
+      for (const line of lines) {
+        expect(line).toMatch(HAPT2_RE)
+      }
+    } finally {
+      mounted.destroy()
+    }
+  }
+
+  // 1. Remove own from Top, then let its normal click claim run: one generic release post, click claim false, ONLY post ty=u
+  runSeq(({ env, bar, lines, tick, down, up, click }) => {
+    const unmarked = makeEl('button', { attrs: { 'data-key': 'top' }, parent: bar })
+    env.setHit(unmarked)
+    down(unmarked)
+    tick(20)
+    up()
+    expect(env.posts).toEqual(['light'])
+    tick(10)
+    expect(click(unmarked)).toBe(false)
+    expect(env.posts).toEqual(['light'])
+    expect(lines).toEqual(['hapt2 row=bar mode=page r=post ty=u pt=t id=s det=- dt=20 w=20'])
+  })
+
+  // 1b. Same unmarked Top after the one-success slot is spent: generic post hidden by cap, click claim still emits NO noown
+  runSeq(({ env, bar, btn1, lines, tick, down, up, click }) => {
+    env.setHit(btn1)
+    down(btn1)
+    tick(20)
+    up()
+    tick(10)
+    expect(click(btn1)).toBe(true)
+    expect(env.posts.splice(0)).toEqual(['light'])
+    const unmarked = makeEl('button', { attrs: { 'data-key': 'top' }, parent: bar })
+    env.setHit(unmarked)
+    down(unmarked, { pointerId: 14 })
+    tick(20)
+    up({ pointerId: 14 })
+    expect(env.posts.splice(0)).toEqual(['light'])
+    tick(10)
+    expect(click(unmarked)).toBe(false)
+    expect(env.posts).toEqual([])
+    expect(lines).toEqual(['hapt2 row=bar mode=page r=post ty=c pt=m id=d det=1 dt=10 w=10'])
+  })
+
+  // 2. Valid bar release, guest claims (false, ignored), then Top claims (true, posts once): ONLY post
+  runSeq(({ env, btn1, guestBtn, lines, tick, down, up, click }) => {
+    env.setHit(btn1)
+    down(btn1)
+    tick(20)
+    up()
+    tick(6)
+    expect(click(guestBtn)).toBe(false)
+    expect(env.posts).toEqual([])
+    expect(lines).toEqual([])
+    tick(6)
+    expect(click(btn1)).toBe(true)
+    expect(env.posts).toEqual(['light'])
+    expect(lines).toEqual(['hapt2 row=bar mode=page r=post ty=c pt=m id=d det=1 dt=12 w=12'])
+  })
+
+  // 3. Wrong touch ID (false, records pid), then valid claim on that release (true, posts once): ONLY pid
+  runSeq(({ env, btn1, lines, tick, down, up, click }) => {
+    env.setHit(btn1)
+    down(btn1)
+    tick(20)
+    up()
+    tick(10)
+    expect(click(btn1, { pointerType: 'touch', pointerId: 13 })).toBe(false)
+    expect(env.posts).toEqual([])
+    tick(5)
+    expect(click(btn1, { pointerType: 'touch', pointerId: 12 })).toBe(true)
+    expect(env.posts).toEqual(['light'])
+    expect(lines).toEqual(['hapt2 row=bar mode=page r=pid ty=c pt=t id=d det=1 dt=10 w=10'])
+  })
+
+  // 4. Valid click followed by duplicate claim: true then false, one post, ONLY post
+  runSeq(({ env, btn1, prose, lines, tick, down, up, click }) => {
+    env.setHit(btn1)
+    down(btn1)
+    tick(20)
+    up()
+    tick(10)
+    expect(click(btn1)).toBe(true)
+    expect(click(btn1)).toBe(false)
+    expect(env.posts).toEqual(['light'])
+    expect(lines).toEqual(['hapt2 row=bar mode=page r=post ty=c pt=m id=d det=1 dt=10 w=10'])
+    // A later trusted down outside the bar reopens orphan tracking so a true orphan click still logs noown
+    down(prose, { pointerId: 15 })
+    tick(10)
+    expect(click(btn1)).toBe(false)
+    expect(env.posts).toEqual(['light'])
+    expect(lines).toEqual([
+      'hapt2 row=bar mode=page r=post ty=c pt=m id=d det=1 dt=10 w=10',
+      'hapt2 row=bar mode=page r=noown ty=c pt=m id=d det=1 dt=0 w=0',
+    ])
+  })
+
+  // Wrong bar button still logs ctl and preserves real ownership for Top retry without a second line
+  runSeq(({ env, btn1, btn2, lines, tick, down, up, click }) => {
+    env.setHit(btn1)
+    down(btn1)
+    tick(20)
+    up()
+    tick(10)
+    expect(click(btn2)).toBe(false)
+    expect(env.posts).toEqual([])
+    tick(5)
+    expect(click(btn1)).toBe(true)
+    expect(env.posts).toEqual(['light'])
+    expect(lines).toEqual(['hapt2 row=bar mode=page r=ctl ty=c pt=m id=d det=1 dt=10 w=10'])
+  })
 })
