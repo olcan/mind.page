@@ -172,6 +172,10 @@ test('an item mark renders in both places with its title, takes its own click wi
     digits: String(before.index + 1),
   })
 
+  // Drain any startup layout timer queued during initial render (onItemResized -> tryLayout)
+  // before measuring layout deltas.
+  await expect.poll(() => page.evaluate(() => (window as any).__layoutPending)).toBe(false)
+
   // Equal call redraws nothing and causes zero DOM mutations, offsetHeight reads, layout passes,
   // ranking changes, or saves. Uses takeRecords() BEFORE disconnect(), proves a deliberate write
   // and deliberate offsetHeight read are seen by the instrumentation, and checks both an equal
@@ -620,8 +624,10 @@ test('the element pairing matches the released pseudo-element pairing pixel by p
   ]
 
   for (const cfg of setups) {
-    // Open two clean pages side by side (A: released ::before pairing, B: new .item-mark pairing)
-    // so both paint identically from scratch with no in-place partial-damage tile differences
+    // Open two pages side by side (A: released ::before pairing, B: new .item-mark pairing) and
+    // reuse them across all nine states; numberClip temporarily squares and restores the target's
+    // upper-right corner so this checks settled appearance after restoring it, not incremental
+    // painting during a transition.
     const ctxOpts = {
       viewport: cfg.viewport,
       deviceScaleFactor: cfg.scale,
@@ -696,9 +702,20 @@ test('the element pairing matches the released pseudo-element pairing pixel by p
 
     const numberClip = async (page: Page, box: string) =>
       page.evaluate(async box => {
+        const frames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
         const el = document.querySelector(box) as HTMLElement
         el.scrollIntoView({ block: 'center' })
-        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+        // Temporarily square and restore only this target's upper-right corner so both pages
+        // settle the corner after its own CSS wins again.
+        const style = document.createElement('style')
+        style.textContent = `${box} { border-top-right-radius: 0 !important }`
+        document.head.appendChild(style)
+        try {
+          await frames()
+        } finally {
+          style.remove()
+        }
+        await frames()
         const menu = el.querySelector('.item-menu') as HTMLElement
         const r = menu.getBoundingClientRect()
         const width = 130
