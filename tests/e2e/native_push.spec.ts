@@ -99,14 +99,20 @@ async function openUnlockedAdminAtRoot(page: Page) {
   ).toEqual(['', 'body', null, null])
 }
 
-// Spies on firebase.firestore.getDocFromServer, firebase.firestore.runTransaction, and
+// Spies on firebase.firestore.getDocFromServer, setDoc, runTransaction, and
 // firebase.auth.getAuth().signOut BEFORE index.svelte destructures them (as in lifecycle.spec.ts).
+type ProfileReadRecord = { ok: false } | { ok: true; exists: boolean; fromCache: boolean; hasPendingWrites: boolean }
+
 async function installFirebaseSpies(target: Page | BrowserContext) {
-  await target.addInitScript(() => {
+  await target.addInitScript(profilePath => {
     const w = window as unknown as Record<string, unknown>
     const docTag = `doc-${Math.random().toString(36).slice(2)}-${Date.now()}`
     w.__pushDocTag = docTag
     w.__e2e_server_reads = [] as string[]
+    w.__e2e_profile_reads = [] as ProfileReadRecord[]
+    const profileWrites = [] as Promise<unknown>[]
+    const unsettledWrites = new Set<Promise<unknown>>()
+    w.__e2e_profile_writes = { all: profileWrites, unsettled: unsettledWrites }
     w.__e2e_transactions = 0
     const rec = (ev: Record<string, unknown>) => {
       const fn = w.__recordPushEvent as ((e: Record<string, unknown>) => void) | undefined
@@ -133,9 +139,50 @@ async function installFirebaseSpies(target: Page | BrowserContext) {
                 rawRead &&
                 function (this: unknown, ref: { path?: string }, ...rest: unknown[]) {
                   ;(w.__e2e_server_reads as string[]).push(ref?.path ?? String(ref))
-                  return rawRead!.call(this, ref, ...rest)
+                  if (ref?.path !== profilePath) return rawRead!.call(this, ref, ...rest)
+                  const reads = w.__e2e_profile_reads as ProfileReadRecord[]
+                  let result: unknown
+                  try {
+                    result = rawRead!.call(this, ref, ...rest)
+                  } catch (err) {
+                    reads.push({ ok: false })
+                    throw err
+                  }
+                  Promise.resolve(result).then(
+                    snap => {
+                      const s = snap as { exists?: () => boolean; metadata?: { fromCache?: boolean; hasPendingWrites?: boolean } } | null | undefined
+                      reads.push({
+                        ok: true,
+                        exists: typeof s?.exists === 'function' ? Boolean(s.exists()) : false,
+                        fromCache: Boolean(s?.metadata?.fromCache),
+                        hasPendingWrites: Boolean(s?.metadata?.hasPendingWrites),
+                      })
+                    },
+                    () => {
+                      reads.push({ ok: false })
+                    },
+                  )
+                  return result
                 },
               set(fn: (...args: unknown[]) => unknown) { rawRead = fn },
+            })
+            let rawSetDoc: ((...args: unknown[]) => unknown) | undefined
+            Object.defineProperty(fs, 'setDoc', {
+              configurable: true,
+              enumerable: true,
+              get: () =>
+                rawSetDoc &&
+                function (this: unknown, ref: { path?: string }, ...rest: unknown[]) {
+                  if (ref?.path !== profilePath) return rawSetDoc!.call(this, ref, ...rest)
+                  const result = rawSetDoc!.call(this, ref, ...rest)
+                  const p = Promise.resolve(result)
+                  profileWrites.push(p)
+                  unsettledWrites.add(p)
+                  const done = () => void unsettledWrites.delete(p)
+                  p.then(done, done)
+                  return result
+                },
+              set(fn: (...args: unknown[]) => unknown) { rawSetDoc = fn },
             })
             let rawTx: ((...args: unknown[]) => unknown) | undefined
             Object.defineProperty(fs, 'runTransaction', {
@@ -187,7 +234,14 @@ async function installFirebaseSpies(target: Page | BrowserContext) {
         })
       },
     })
-  })
+  }, `users/${ADMIN.uid}`)
+}
+
+async function waitForStartupProfileWrite(page: Page) {
+  await expect.poll(() => page.evaluate(() => {
+    const s = (window as unknown as { __e2e_profile_writes?: { all: Promise<unknown>[]; unsettled: Set<Promise<unknown>> } }).__e2e_profile_writes
+    return (s?.all.length ?? 0) > 0 && (s?.unsettled.size ?? 0) === 0
+  }), { message: 'startup profile write settled', timeout: 30_000 }).toBe(true)
 }
 
 async function readProfileSpyCounts(page: Page): Promise<{ userReads: number; transactions: number }> {
@@ -381,10 +435,29 @@ async function ensureMindboxFocused(page: Page) {
   }
 }
 
-async function dismissAlertModal(page: Page, expectedText: string) {
+async function readPushEnrollDiag(page: Page, fakeEnableOverride?: number): Promise<string> {
+  const diag = await page.evaluate(enableOverride => {
+    const w = window as unknown as {
+      __e2e_profile_reads?: ProfileReadRecord[]
+      __e2e_transactions?: number
+      __pushFake?: { counts: () => { enable: number } }
+      __pushV2Fake?: { counts: () => { enable: number } }
+    }
+    const enable = enableOverride ?? w.__pushFake?.counts().enable ?? w.__pushV2Fake?.counts().enable ?? null
+    return {
+      reads: w.__e2e_profile_reads ?? [],
+      enable,
+      transactions: w.__e2e_transactions ?? 0,
+    }
+  }, fakeEnableOverride ?? null)
+  return `profileReads=${JSON.stringify(diag.reads)} fakeEnable=${diag.enable} transactions=${diag.transactions}`
+}
+
+async function dismissAlertModal(page: Page, expectedText: string, getEnableCount?: () => number) {
   const modal = page.locator('.background.visible .modal')
   await expect(modal).toBeVisible({ timeout: 15_000 })
-  await expect(modal).toContainText(expectedText)
+  const diag = await readPushEnrollDiag(page, getEnableCount?.())
+  await expect(modal, diag).toContainText(expectedText)
   await page.keyboard.press('Escape')
   await expect(page.locator('.background.visible')).toBeHidden({ timeout: 10_000 })
 }
@@ -459,6 +532,7 @@ test('browser, older shell, invalid syntax, synthetic Shift+Enter, _create, rend
     await installFirebaseSpies(page)
     await installFakePushHandler(page, { nextEnableIndex: 1 })
     await openUnlockedAdminAtRoot(page)
+    await waitForStartupProfileWrite(page)
     await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
 
     // Create an item carrying an inert inline `/_push on` command link matched by the draft string `draftkeep`.
@@ -612,6 +686,7 @@ test('same-ID rotation, voluntary sign-out Stay vs Discard, offline off + relaun
     await installFirebaseSpies(page1)
     await installFakePushHandler(page1, { nextEnableIndex: 3 })
     await openUnlockedAdminAtRoot(page1)
+    await waitForStartupProfileWrite(page1)
 
     await ensureMindboxFocused(page1)
     await mindbox(page1).fill('/_push on')
@@ -687,8 +762,10 @@ test('same-ID rotation, voluntary sign-out Stay vs Discard, offline off + relaun
     await seedAdminKdfProfile()
     const ctx2 = await browser.newContext()
     const page2 = await ctx2.newPage()
+    await installFirebaseSpies(page2)
     await installFakePushHandler(page2, { nextEnableIndex: 5 })
     await openUnlockedAdminAtRoot(page2)
+    await waitForStartupProfileWrite(page2)
     await ensureMindboxFocused(page2)
     await mindbox(page2).fill('/_push on')
     await page2.locator('.header-container .button.create').click()
@@ -754,8 +831,10 @@ test('disclosure & explicitly retained Playwright trace inspection + deliberate-
     const logs: string[] = []
     page.on('console', m => logs.push(m.text()))
     page.on('pageerror', e => logs.push(e.message))
+    await installFirebaseSpies(page)
     await installFakePushHandler(page, { nextEnableIndex: 10 })
     await openUnlockedAdminAtRoot(page)
+    await waitForStartupProfileWrite(page)
 
     await ensureMindboxFocused(page)
     await mindbox(page).fill('/_push on')
@@ -990,6 +1069,7 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
     // --- Phase A: Old (Body) layout ---
     const ctx1 = await browser.newContext()
     const page1 = await ctx1.newPage()
+    await installFirebaseSpies(page1)
     await installFakePushV2Handler(page1, { nextEnableIndex: 21 })
     await openUnlockedAdminAtRoot(page1)
     await expect.poll(() => page1.evaluate(() => (window as unknown as { _launch_fragment_done?: boolean })._launch_fragment_done), { timeout: 20_000 }).toBe(true)
@@ -998,6 +1078,7 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
     await expect.poll(() => page1.evaluate(() => (window as TapTestWin).__pushV2Fake!.counts().takeTap), { timeout: 10_000 }).toBe(1)
 
     // Explicit V2 /_push on -> canonical V2 slot with alertKey, sealed status, zero alertKey leaks
+    await waitForStartupProfileWrite(page1)
     await ensureMindboxFocused(page1)
     await mindbox(page1).fill('/_push on')
     await page1.locator('.header-container .button.create').click()
@@ -1169,6 +1250,7 @@ test('two-window tap revocation: Window B stops push while Window A waits', asyn
       tuple: null as { enrollmentId: string; token: string; registeredAtMs: number; mode: 'v2' } | null,
       pendingTap: null as { scene: 'A' | 'B'; tap: { tapId: string; id: string; enrollmentId: string; tappedAtMs: number; expiresAtMs: number } } | null,
       receipt: null as { scene: 'A' | 'B'; tapId: string } | null,
+      enableCalls: 0,
       takeCalls: { A: 0, B: 0 },
       claimCalls: [] as Array<{ scene: 'A' | 'B'; tapId: string; claimed: boolean }>,
       disableCalls: [] as Array<'A' | 'B'>,
@@ -1178,6 +1260,7 @@ test('two-window tap revocation: Window B stops push while Window A waits', asyn
       if (req?.uid !== ADMIN.uid) return { error: 'denied' }
       if (op === 'status') return { state: shell.state, mode: shell.mode }
       if (op === 'enable') {
+        shell.enableCalls++
         if (shell.state !== 'off') return { error: 'busy' }
         shell.enrollmentId = makeSentinelId(41)
         shell.state = 'ready'
@@ -1239,6 +1322,7 @@ test('two-window tap revocation: Window B stops push while Window A waits', asyn
 
     const ctx = await browser.newContext()
     const pageA = await ctx.newPage()
+    await installFirebaseSpies(pageA)
     const errA = await wireScene(pageA, 'A')
     await openUnlockedAdminAtRoot(pageA)
     await expect.poll(() => pageA.evaluate(() => [
@@ -1247,10 +1331,11 @@ test('two-window tap revocation: Window B stops push while Window A waits', asyn
     errA.endReload()
 
     // Window A enrolls V2
+    await waitForStartupProfileWrite(pageA)
     await ensureMindboxFocused(pageA)
     await mindbox(pageA).fill('/_push on')
     await pageA.locator('.header-container .button.create').click()
-    await dismissAlertModal(pageA, PUSH_MESSAGES.enrolledSealed)
+    await dismissAlertModal(pageA, PUSH_MESSAGES.enrolledSealed, () => shell.enableCalls)
     const enrolledV2 = await openPushRecord((await firestore().collection('users').doc(ADMIN.uid).get()).data()?.[NATIVE_PUSH_FIELD], ADMIN.uid, key, Date.now())
     expect(enrolledV2?.v).toBe(2)
 
