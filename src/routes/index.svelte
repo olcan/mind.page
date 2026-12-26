@@ -134,7 +134,7 @@
   import { createShellSwipeController, type NavigationLike, type RouteSwipeRefusal } from '../shell_swipe'
   import { createShellSwipeDiag } from '../shell_swipe_diag'
   import {
-    HAPTICS_MESSAGES, createHapticClaimDiag, createHapticGlobal, installHaptics, parseHapticsCommand,
+    HAPTICS_MESSAGES, createHapticGlobal, installHaptics, parseHapticsCommand,
     postHaptic, readHapticsPreference, writeHapticsPreference,
   } from '../haptics'
   import Editor from '../components/Editor.svelte'
@@ -7956,7 +7956,7 @@
     return () => { ctrl.destroy(); if (laneHook) delete window['__shellSwipeTraverse'] }
   })
   onMount(() => {
-    const ctrl = installHaptics(window, document, { fixed, onClaimRefused: createHapticClaimDiag(warnDiagnostic) })
+    const ctrl = installHaptics(window, document, { fixed })
     return () => ctrl.destroy()
   })
   // maps a session outcome for every consumer that can own or join a REQUIRED prompt (review 88
@@ -17015,7 +17015,7 @@
         class:focused
         class:editorFocused
       >
-        <div class="column-padding" on:mousedown={onColumnPaddingMouseDown} use:observeHeaderPadding={ios && column == 0}></div>
+        <div class="column-padding" data-haptic="tap" on:mousedown={onColumnPaddingMouseDown} use:observeHeaderPadding={ios && column == 0}></div>
         {#if column == 0}
           <div class="header" bind:this={headerdiv} on:click={() => textArea(-1).focus()}>
             <div class="header-container" class:focused={editorFocused} use:observeHeaderTopEdge>

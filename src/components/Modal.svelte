@@ -840,7 +840,7 @@
     {/if}
     {#if images}
       <form>
-        <label class="button">
+        <label class="button" data-haptic="tap">
           Select Images
           <input type="file" accept="image/*,application/pdf" multiple on:input={onFilesSelected} />
         </label>

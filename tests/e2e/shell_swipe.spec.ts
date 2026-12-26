@@ -1437,7 +1437,7 @@ async function runTodoerTwoFingerRow(
       // Next real tap ON the list (row B) MUST act (selects #tw_b)
       await page.touchscreen.tap(pB.x, pB.y)
       await expect(mindbox(page), `${mode}: next real tap on todo row acts after cancel`).toHaveValue('#tw_b', { timeout: 10_000 })
-      expect(await takeHaptics(page), `${mode}: plain todo row text tap stays quiet`).toEqual([])
+      expect(await takeHaptics(page), `${mode}: plain todo row text tap emits one light`).toEqual(['light'])
       await page.goBack()
       await waitSettledTraversal(page, '')
       expect(await takeHaptics(page), `${mode}: programmatic history back stays quiet`).toEqual([])
@@ -1557,11 +1557,14 @@ async function runTodoerTwoFingerRow(
       expect(dndSpot?.hasClickable, 'premise: .dnd-row carries generic _clickable').toBe(true)
       const spotWithDnd = (await readTodoerSpot())!
       await waitScrollQuiet(page)
+      await takeHaptics(page)
       await cdpTwoFingerSwipe(cdp, { x: dndSpot!.x, y1: dndSpot!.y, y2: spotWithDnd.pC!.y }, [{ dx: -60, dy: 0 }, { dx: -120, dy: 0 }])
       await page.waitForTimeout(150)
       expect({ key: await curKey(), dndStillOn: await page.locator('.todoer-widget .dnd-row').count() }, `${mode}: .dnd-row rejects swipe and stays on`).toEqual({ key: kBeforeExcl, dndStillOn: 1 })
-      await page.evaluate(() => (window._item('#todoer') as unknown as { eval: (s: string) => unknown }).eval('_dnd_toggle(false)'))
+      expect(await takeHaptics(page), `${mode}: two-finger swipe on .dnd-row emits nothing`).toEqual([])
+      await cdpTap(cdp, dndSpot!.x, dndSpot!.y)
       await expect.poll(() => page.locator('.todoer-widget .dnd-row').count(), { timeout: 10_000 }).toBe(0)
+      expect(await takeHaptics(page), `${mode}: ordinary tap on .dnd-row toggles DND off and emits one light`).toEqual(['light'])
 
       // 5. Selection latch at first touch: text selected before finger 1, cleared by Sortable sideways choose before finger 2 -> swipe still refused
       const spotSel = (await readTodoerSpot())!
@@ -1611,6 +1614,102 @@ async function runTodoerTwoFingerRow(
       expect(await rowOrder(), `${mode}: regular one-finger sideways drag still reorders`).toEqual(['#tw_b', '#tw_a', '#tw_c'])
       expect(await takeHaptics(page), `${mode}: one-finger sideways reorder emits pickup medium and landing light only`).toEqual(['medium', 'light'])
 
+      // 6a. Same-spot drop taken by the list emits pickup medium then exactly one light; touchCancel in-list emits medium only
+      const waitRowsSettled = () =>
+        expect.poll(
+          () => page.evaluate(() => Array.from(document.querySelectorAll('.todoer-widget .list > .list-item-container')).every(r => !(r as unknown as { animated?: unknown }).animated)),
+          { timeout: 5_000 },
+        ).toBe(true)
+      await waitRowsSettled()
+      const spotSame = (await readTodoerSpot())!
+      expect(spotSame?.pB, `${mode}: row 1 point for same-spot drop`).toBeTruthy()
+      await takeHaptics(page)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: spotSame.pB!.x, y: spotSame.pB!.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotSame.pB!.x - 12, y: spotSame.pB!.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotSame.pB!.x - 18, y: spotSame.pB!.y, id: 1 }] })
+      await expect.poll(() => page.evaluate(() => document.querySelector('.todoer-widget')?.classList.contains('dragging') ?? false), { timeout: 5_000 }).toBe(true)
+      // Let Sortable's 50 ms _emulateDragOver run once after _onDragStart so its private ignoreNextClick clears naturally
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotSame.pB!.x - 19, y: spotSame.pB!.y, id: 1 }] })
+      await page.waitForTimeout(80)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await expect.poll(() => page.evaluate(() => document.querySelector('.todoer-widget')?.classList.contains('dragging') ?? false), { timeout: 5_000 }).toBe(false)
+      expect(await rowOrder(), `${mode}: same-spot drop keeps row order`).toEqual(['#tw_b', '#tw_a', '#tw_c'])
+      expect(await takeHaptics(page), `${mode}: same-spot drop emits pickup medium then one light`).toEqual(['medium', 'light'])
+
+      await waitRowsSettled()
+      const spotCancel = (await readTodoerSpot())!
+      await takeHaptics(page)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: spotCancel.pB!.x, y: spotCancel.pB!.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotCancel.pB!.x - 12, y: spotCancel.pB!.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotCancel.pB!.x - 18, y: spotCancel.pB!.y, id: 1 }] })
+      await expect.poll(() => page.evaluate(() => document.querySelector('.todoer-widget')?.classList.contains('dragging') ?? false), { timeout: 5_000 }).toBe(true)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotCancel.pB!.x - 19, y: spotCancel.pB!.y, id: 1 }] })
+      await page.waitForTimeout(80)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] })
+      await expect.poll(() => page.evaluate(() => document.querySelector('.todoer-widget')?.classList.contains('dragging') ?? false), { timeout: 5_000 }).toBe(false)
+      expect(await dragClean(), `${mode}: in-list touchCancel cleans up drag`).toEqual(cleanExpected)
+      expect(await rowOrder(), `${mode}: in-list touchCancel keeps row order`).toEqual(['#tw_b', '#tw_a', '#tw_c'])
+      expect(await takeHaptics(page), `${mode}: in-list touchCancel emits pickup medium only`).toEqual(['medium'])
+
+      // 6b. Todo row tap -> 1 light; inner tag tap -> exactly 1 light (not 2); scroll starting on row -> 0 ticks
+      const spotTap = (await readTodoerSpot())!
+      expect(spotTap?.pB && spotTap?.mA, `${mode}: row 1 plain text and row 0 mark points`).toBeTruthy()
+      await takeHaptics(page)
+      await cdpTap(cdp, spotTap.pB!.x, spotTap.pB!.y)
+      await expect(mindbox(page), `${mode}: plain todo row tap selects #tw_a`).toHaveValue('#tw_a', { timeout: 10_000 })
+      expect(await takeHaptics(page), `${mode}: plain todo row tap emits one light`).toEqual(['light'])
+      await asUser(page, () => void window._mindbox_reset!())
+      await waitSettledTraversal(page, '')
+      await scrollAndRecord(page, aPos2, mode)
+
+      const spotInner = (await readTodoerSpot())!
+      expect(spotInner?.mA, `${mode}: inner tag mark inside row 0`).toBeTruthy()
+      await takeHaptics(page)
+      await cdpTap(cdp, spotInner.mA!.x, spotInner.mA!.y)
+      await expect(mindbox(page), `${mode}: inner tag tap navigates to #tw_b`).toHaveValue(/^#tw_b\b/, { timeout: 10_000 })
+      expect(await takeHaptics(page), `${mode}: inner tag tap inside todo row emits exactly one light`).toEqual(['light'])
+      await asUser(page, () => void window._mindbox_reset!())
+      await waitSettledTraversal(page, '')
+      await scrollAndRecord(page, aPos2, mode)
+
+      const spotRowScroll = (await readTodoerSpot())!
+      await takeHaptics(page)
+      // Wait for scrollend on the active scroll target (window in Page mode, document.body in Body
+      // mode — matching scrollEventTarget in src/routes/index.svelte): a Chromium touch fling that
+      // rubber-bands at scrollTop 0 emits no DOM scroll events for ~400–700 ms while the compositor
+      // fling is still active, so waitScrollQuiet alone can return before scrollend and let
+      // _scroll_to(aPos2) race the remaining fling tail.
+      await page.evaluate(m => {
+        const w = window as unknown as { __rowScrollDone?: { scrolled: boolean; ended: boolean } }
+        const target: EventTarget = m === 'page' ? window : document.body
+        const state: { scrolled: boolean; ended: boolean } = { scrolled: false, ended: false }
+        w.__rowScrollDone = state
+        const onScroll = () => {
+          state.scrolled = true
+        }
+        const onEnd = () => {
+          state.ended = true
+          target.removeEventListener('scroll', onScroll)
+          target.removeEventListener('scrollend', onEnd)
+        }
+        target.addEventListener('scroll', onScroll, { passive: true })
+        target.addEventListener('scrollend', onEnd, { passive: true })
+      }, mode)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: spotRowScroll.pB!.x, y: spotRowScroll.pB!.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotRowScroll.pB!.x, y: spotRowScroll.pB!.y - 24, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotRowScroll.pB!.x, y: spotRowScroll.pB!.y - 52, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await expect
+        .poll(
+          () => page.evaluate(() => (window as unknown as { __rowScrollDone?: { scrolled: boolean; ended: boolean } }).__rowScrollDone),
+          { message: `${mode}: scroll starting on todo row finished (scroll + scrollend)`, timeout: 5_000 },
+        )
+        .toEqual({ scrolled: true, ended: true })
+      await waitScrollQuiet(page)
+      expect(await mindbox(page).inputValue(), `${mode}: scroll starting on todo row does not select row`).toBe('')
+      expect(await takeHaptics(page), `${mode}: scroll starting on todo row emits nothing`).toEqual([])
+      await scrollAndRecord(page, aPos2, mode)
+
       // 7. Page & item haptics with real CDP touches in active layout (Body or Page)
       await page.evaluate(text => void window._create(text), [
         '#tw_haptic_note #tw_dest [go dest](#tw_dest) [**ext**](https://example.invalid/haptic)',
@@ -1618,6 +1717,9 @@ async function runTodoerTwoFingerRow(
         'agent',
         '- run `/_haptics`',
         '<!--/inert-->',
+        '```_log',
+        'INFO: haptic log line',
+        '```',
       ].join('\n'))
       await waitAllSaved(page)
       await revealAllItems(page)
@@ -1625,20 +1727,21 @@ async function runTodoerTwoFingerRow(
       expect(hNoteId, `${mode}: #tw_haptic_note mounted`).toBeTruthy()
       const hNoteSel = `.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${hNoteId}"]`
 
-      // 7a. Closed inert-status command copy -> silent (0 ticks) and toggles block open; live command link -> 1 light + Run dialog -> 1 light + status dialog -> 1 light
+      // 7a. Closed inert block tap (even on inert command copy) toggles block open (no modal) and emits 1 light;
+      //     live command link inside open block emits exactly 1 light (not 2); tapping open block closes it and emits 1 light
       expect(await page.evaluate(s => document.querySelector(`${s} .inert-block`)?.classList.contains('opened') ?? null, hNoteSel), `${mode}: inert block starts closed`).toBe(false)
       const closedCmdPt = await centerOf(page, `${hNoteSel} .inert-block > .inert-line > .inert-status code.command-link[data-command-link="/_haptics"]`)
       await takeHaptics(page)
       await cdpTap(cdp, closedCmdPt.x, closedCmdPt.y)
       await expect.poll(() => page.evaluate(s => document.querySelector(`${s} .inert-block`)?.classList.contains('opened') ?? false, hNoteSel), { timeout: 10_000 }).toBe(true)
       expect(await page.locator('.background.visible').count(), `${mode}: closed inert command copy does not open modal`).toBe(0)
-      expect(await takeHaptics(page), `${mode}: closed inert-status command copy stays silent`).toEqual([])
+      expect(await takeHaptics(page), `${mode}: tapping closed inert block toggles it open and emits one light`).toEqual(['light'])
 
       const liveCmdPt = await centerOf(page, `${hNoteSel} .vault-result[data-child-tags-wired] code.command-link[data-command-link="/_haptics"]`)
       await takeHaptics(page)
       await cdpTap(cdp, liveCmdPt.x, liveCmdPt.y)
       await expect(page.locator('.background.visible .modal'), `${mode}: live command link opens confirmation modal`).toBeVisible({ timeout: 10_000 })
-      expect(await takeHaptics(page), `${mode}: live command link tap emits one light`).toEqual(['light'])
+      expect(await takeHaptics(page), `${mode}: live command link inside open inert block emits exactly one light`).toEqual(['light'])
 
       const runBtnPt = await centerOf(page, '.background.visible .modal .button.confirm', { scroll: false })
       await takeHaptics(page)
@@ -1650,6 +1753,47 @@ async function runTodoerTwoFingerRow(
       await page.keyboard.press('Escape')
       await expect(page.locator('.background.visible')).toBeHidden({ timeout: 10_000 })
       expect(await takeHaptics(page), `${mode}: Escape dismissing status modal emits nothing`).toEqual([])
+
+      const openInertNamePt = await centerOf(page, `${hNoteSel} .inert-block > .inert-line > .inert-name`)
+      await takeHaptics(page)
+      await cdpTap(cdp, openInertNamePt.x, openInertNamePt.y)
+      await expect.poll(() => page.evaluate(s => document.querySelector(`${s} .inert-block`)?.classList.contains('opened') ?? true, hNoteSel), { timeout: 10_000 }).toBe(false)
+      expect(await takeHaptics(page), `${mode}: tapping open inert block closes it and emits one light`).toEqual(['light'])
+
+      // 7a2. Item footer section toggle (.log-summary) opens and closes logs with 1 light each
+      const logSumPt = await centerOf(page, `${hNoteSel} .log-summary`)
+      await takeHaptics(page)
+      await cdpTap(cdp, logSumPt.x, logSumPt.y)
+      await expect.poll(() => page.evaluate(s => document.querySelector(s)?.classList.contains('showLogs') ?? false, hNoteSel), { timeout: 10_000 }).toBe(true)
+      expect(await takeHaptics(page), `${mode}: .log-summary open tap emits one light`).toEqual(['light'])
+      const logSumPt2 = await centerOf(page, `${hNoteSel} .log-summary`)
+      await takeHaptics(page)
+      await cdpTap(cdp, logSumPt2.x, logSumPt2.y)
+      await expect.poll(() => page.evaluate(s => document.querySelector(s)?.classList.contains('showLogs') ?? true, hNoteSel), { timeout: 10_000 }).toBe(false)
+      expect(await takeHaptics(page), `${mode}: .log-summary close tap emits one light`).toEqual(['light'])
+
+      // 7a3. Top .column-padding tap jumps to page top and emits 1 light
+      await page.evaluate(m => {
+        if (m === 'page') window.scrollTo(0, 0)
+        else document.body.scrollTop = 0
+      }, mode)
+      await waitScrollQuiet(page)
+      const colPadPt = await page.evaluate(() => {
+        const el = document.querySelector<HTMLElement>('.column:not(.hidden) .column-padding')
+        const r = el?.getBoundingClientRect()
+        if (!el || !r || r.height < 120) return null
+        const x = Math.round(r.left + r.width / 2)
+        const y = Math.round(Math.min(Math.max(r.top + r.height / 2, 160), r.bottom - 40))
+        return document.elementFromPoint(x, y) === el ? { x, y } : null
+      })
+      expect(colPadPt, `${mode}: .column-padding hittable above header when scrolled to 0`).toBeTruthy()
+      await takeHaptics(page)
+      await cdpTap(cdp, colPadPt!.x, colPadPt!.y)
+      await expect.poll(
+        () => page.evaluate(m => (m === 'page' ? window.scrollY : document.body.scrollTop), mode),
+        { message: `${mode}: .column-padding tap scrolls to page top`, timeout: 5_000 },
+      ).toBeGreaterThan(200)
+      expect(await takeHaptics(page), `${mode}: .column-padding scroll-to-top tap emits one light`).toEqual(['light'])
 
       // 7b. Real anchor <a href> -> 1 light + click runs
       await page.evaluate(s => {
@@ -1907,10 +2051,26 @@ async function runTodoerTwoFingerRow(
         })
 
       // 1. First real tap ON the list after cancel (no intervening synthetic click!) -> selects #tw_b
+      await takeHaptics(page)
       const wk1 = await cancelSafariDrag()
       expect(wk1.chosenBefore, 'WebKit premise: Sortable chose row B via touchstart path').toBe(true)
       expect([wk1.activeAfter, wk1.draggedAfter, wk1.draggingAfter]).toEqual([false, false, false])
+      expect(await takeHaptics(page), `WebKit ${mode}: Safari drag cancelled before onStart emits nothing`).toEqual([])
+
       expect(await mindbox(page).inputValue()).toBe('')
+      const wkMarks = await page.evaluate(() => {
+        const rows = Array.from(document.querySelectorAll<HTMLElement>('.todoer-widget .list > .list-item-container'))
+        return {
+          rowDivsMarked: rows.length > 0 && rows.every(r => r.querySelector('.list-item')?.getAttribute('data-haptic') === 'tap'),
+          rowBoxesUnmarked: rows.every(r => !r.hasAttribute('data-haptic')),
+          colPadMarked: document.querySelector('.column:not(.hidden) .column-padding')?.getAttribute('data-haptic') === 'tap',
+        }
+      })
+      expect(wkMarks, `WebKit ${mode}: todo rows and .column-padding carry data-haptic=tap`).toEqual({
+        rowDivsMarked: true,
+        rowBoxesUnmarked: true,
+        colPadMarked: true,
+      })
       await page.touchscreen.tap(wk1.tapX, wk1.tapY)
       await expect(mindbox(page), `WebKit ${mode}: next real tap on todo row acts after cancel`).toHaveValue('#tw_b', { timeout: 10_000 })
       await performSwipe(page, null, -1)
@@ -1928,6 +2088,45 @@ async function runTodoerTwoFingerRow(
       await page.keyboard.press('Escape')
       await expect(page.locator(`#textarea-${wkSpot.off!.proseId}`)).toBeHidden({ timeout: 10_000 })
       await scrollAndRecord(page, aPos2, mode)
+
+      // 1b. Started Safari drag (reaches onStart / .dragging): same-spot drop emits medium + light; 2nd-finger cancel emits medium only
+      const runStartedSafariDrag = (cancelWithSecondFinger: boolean) =>
+        page.evaluate(async doCancel => {
+          const w = document.querySelector<HTMLElement>('.todoer-widget')!
+          const list = w.querySelector<HTMLElement>('.list')!
+          const rowB = list.children[1] as HTMLElement
+          const rowBDiv = rowB.querySelector<HTMLElement>('.list-item')!
+          const r = rowBDiv.getBoundingClientRect()
+          const x = Math.round(r.left + Math.min(80, r.width / 2)), y = Math.round(r.top + r.height / 2)
+          const mkTouchEv = (type: string, pts: [number, number, number][]) => {
+            const ev = new Event(type, { bubbles: true, cancelable: true })
+            const arr = pts.map(([id, cx, cy]) => ({ identifier: id, target: rowBDiv, clientX: cx, clientY: cy }))
+            Object.defineProperty(ev, 'touches', { value: arr })
+            Object.defineProperty(ev, 'changedTouches', { value: arr })
+            return ev
+          }
+          rowBDiv.dispatchEvent(mkTouchEv('touchstart', [[1, x, y]]))
+          await new Promise(res => setTimeout(res, 270))
+          document.dispatchEvent(mkTouchEv('touchmove', [[1, x - 8, y]]))
+          document.dispatchEvent(mkTouchEv('touchmove', [[1, x - 14, y]]))
+          await new Promise(res => setTimeout(res, 20))
+          const draggingStarted = w.classList.contains('dragging')
+          if (doCancel) {
+            window.dispatchEvent(mkTouchEv('touchstart', [[1, x - 14, y], [2, x - 14, y + 60]]))
+            window.dispatchEvent(mkTouchEv('touchend', []))
+          } else {
+            document.dispatchEvent(mkTouchEv('touchend', [[1, x - 14, y]]))
+          }
+          return { draggingStarted, draggingAfter: w.classList.contains('dragging') }
+        }, cancelWithSecondFinger)
+      await takeHaptics(page)
+      const wkSame = await runStartedSafariDrag(false)
+      expect(wkSame, `WebKit ${mode}: started Safari same-spot drag enters and leaves dragging`).toEqual({ draggingStarted: true, draggingAfter: false })
+      expect(await takeHaptics(page), `WebKit ${mode}: started Safari same-spot drop emits medium then light`).toEqual(['medium', 'light'])
+      await takeHaptics(page)
+      const wkCanc = await runStartedSafariDrag(true)
+      expect(wkCanc, `WebKit ${mode}: started Safari drag cancelled by 2nd finger enters and leaves dragging`).toEqual({ draggingStarted: true, draggingAfter: false })
+      expect(await takeHaptics(page), `WebKit ${mode}: started Safari drag cancelled by 2nd finger emits medium only`).toEqual(['medium'])
 
       // 3. Separate: unrelated prose pinch does NOT arm mouse guard; scripted button.click() passes while guard IS armed
       const wkGuard = await page.evaluate(proseId => {

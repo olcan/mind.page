@@ -900,13 +900,13 @@
       text += '\n' + FOOTER_MARKED
       if (depsString) {
         depsTitle = `${depsString.split(' ').length} dependencies`
-        text += `<span class="deps"><span class="deps-title" onclick="_handleDepsSummaryClick('${id}',event)">${depsTitle}</span> ${depsStringToHtml(
+        text += `<span class="deps"><span class="deps-title" data-haptic="tap" onclick="_handleDepsSummaryClick('${id}',event)">${depsTitle}</span> ${depsStringToHtml(
           depsString
         )}</span> `
       }
       if (dependentsString) {
         dependentsTitle = `${dependentsString.split(' ').length} dependents`
-        text += `<span class="dependents"><span class="dependents-title" onclick="_handleDependentsSummaryClick('${id}',event)">${dependentsTitle}</span> ${depsStringToHtml(
+        text += `<span class="dependents"><span class="dependents-title" data-haptic="tap" onclick="_handleDependentsSummaryClick('${id}',event)">${dependentsTitle}</span> ${depsStringToHtml(
           dependentsString
         )}</span>`
       }
@@ -1595,7 +1595,7 @@
                 : 'log'
         summary += `<span class="log-dot console-${type}">⸱</span>`
       })
-      footer += `\n<div class="log-summary" onclick="_handleLogSummaryClick('${id}',event)" title="${lines.length} log lines">${summary}</div>`
+      footer += `\n<div class="log-summary" data-haptic="tap" onclick="_handleLogSummaryClick('${id}',event)" title="${lines.length} log lines">${summary}</div>`
     }
 
     // append dependencies ("deps") summary
@@ -1606,7 +1606,7 @@
           .split(' ')
           .map(dep => `<span class="deps-dot${dep.endsWith('(async)') ? ' async' : ''}">⸱</span>`)
           .join('')
-      footer += `\n<div class="deps-summary" onclick="_handleDepsSummaryClick('${id}',event)" title="${depsTitle}">${summary}</div>`
+      footer += `\n<div class="deps-summary" data-haptic="tap" onclick="_handleDepsSummaryClick('${id}',event)" title="${depsTitle}">${summary}</div>`
     }
     // append dependents ("deps") summary
     if (dependentsString) {
@@ -1616,7 +1616,7 @@
           .split(' ')
           .map(dep => `<span class="dependents-dot${dep.endsWith('(visible)') ? ' visible' : ''}">⸱</span>`)
           .join('')
-      footer += `\n<div class="dependents-summary" onclick="_handleDependentsSummaryClick('${id}',event)" title="${dependentsTitle}">${summary}</div>`
+      footer += `\n<div class="dependents-summary" data-haptic="tap" onclick="_handleDependentsSummaryClick('${id}',event)" title="${dependentsTitle}">${summary}</div>`
     }
 
 

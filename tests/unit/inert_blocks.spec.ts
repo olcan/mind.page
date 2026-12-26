@@ -116,7 +116,13 @@ class Elem {
     }
     return { contains: (name: string) => names().has(name), toggle, remove }
   }
-  setAttribute() {}
+  attrs = new Map<string, string>()
+  setAttribute(name: string, value: string) {
+    this.attrs.set(name, String(value))
+  }
+  getAttribute(name: string) {
+    return this.attrs.get(name) ?? null
+  }
   appendChild(child: Elem) {
     child.parentElement = this
     this.children.push(child)
@@ -333,4 +339,9 @@ test('holdsTerm matches a literal term and holdsTag ignores literals even when t
   expect(holdsTag(['#p'], '"#p '), 'literal matching mark title does not satisfy holdsTag').toBe(false)
   expect(holdsTag(['#p/alpha'], '"#p/alpha '), 'nested literal does not satisfy holdsTag').toBe(false)
   expect(holdsTag(['#p'], '#p '), 'plain tag still satisfies holdsTag').toBe(true)
+})
+
+test('inertBlocks marks each collapsible .inert-block with data-haptic=tap', () => {
+  const s = staged(new Doc(), 'haptic_block')
+  expect(s.block.getAttribute('data-haptic')).toBe('tap')
 })

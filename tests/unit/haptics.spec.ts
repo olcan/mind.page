@@ -2,13 +2,10 @@ import { expect, test } from '@playwright/test'
 import {
   HAPTICS_MESSAGES,
   HAPTICS_STORAGE_KEY,
-  HAPTIC_CLAIM_DIAG,
   HAPTIC_TAP,
   NATIVE_HAPTIC_HANDLER,
-  createHapticClaimDiag,
   createHapticGlobal,
   createTapRecognizer,
-  formatHapticClaimRefusal,
   installHaptics,
   parseHapticsCommand,
   postHaptic,
@@ -16,7 +13,6 @@ import {
   readNativeHapticHandler,
   resolveHapticControl,
   writeHapticsPreference,
-  type HapticClaimRefusal,
   type HapticKind,
   type ResolvedControl,
 } from '../../src/haptics.js'
@@ -390,6 +386,59 @@ test('resolveHapticControl covers semantic defaults, data-haptic tap/own/off, di
   expect(resolveHapticControl(unwiredCmd)).toBeNull()
   expect(resolveHapticControl(closedCmd)).toBeNull()
   expect(resolveHapticControl(closedTag)).toBeNull()
+
+  // Todo row (.list-item[data-haptic=tap]) & DND row (.dnd-row[data-haptic=tap]): innermost control wins
+  const rowBox = makeEl('div', { classes: ['list-item-container'], parent: itemDiv })
+  const rowItem = makeEl('div', { classes: ['list-item'], attrs: { 'data-haptic': 'tap' }, parent: rowBox })
+  const rowText = makeEl('span', { classes: ['ltr-text'], parent: rowItem })
+  const rowAge = makeEl('mark', { classes: ['age'], attrs: { title: '2h' }, parent: rowItem })
+  const rowScore = makeEl('mark', { classes: ['score'], attrs: { title: 'score: +5' }, parent: rowItem })
+  const rowTag = makeEl('mark', { attrs: { title: '#work', 'data-haptic': 'tap' }, parent: rowItem })
+  const rowBell = makeEl('mark', { classes: ['waits'], attrs: { 'data-haptic': 'tap' }, parent: rowItem })
+  const rowLink = makeEl('a', { attrs: { href: 'https://example.invalid/r' }, parent: rowItem })
+  const dndRow = makeEl('div', { classes: ['dnd-row'], attrs: { 'data-haptic': 'tap' }, parent: itemDiv })
+  const dndInner = makeEl('div', { classes: ['list-item'], parent: dndRow })
+  const dndMark = makeEl('mark', { classes: ['dnd'], parent: dndInner })
+  expect(resolveHapticControl(rowBox)).toBeNull()
+  expect(resolveHapticControl(rowText)).toEqual({ control: rowItem, mode: 'tap' })
+  expect(resolveHapticControl(rowAge)).toEqual({ control: rowItem, mode: 'tap' })
+  expect(resolveHapticControl(rowScore)).toEqual({ control: rowItem, mode: 'tap' })
+  expect(resolveHapticControl(rowTag)).toEqual({ control: rowTag, mode: 'tap' })
+  expect(resolveHapticControl(rowBell)).toEqual({ control: rowBell, mode: 'tap' })
+  expect(resolveHapticControl(rowLink)).toEqual({ control: rowLink, mode: 'tap' })
+  expect(resolveHapticControl(dndMark)).toEqual({ control: dndRow, mode: 'tap' })
+
+  // Part 3 marks: .column-padding, .inert-block (innermost wins; dangling stops walk), item footer toggles, Select Images label, talker head/target
+  const colPad = makeEl('div', { classes: ['column-padding'], attrs: { 'data-haptic': 'tap' } })
+  const inertBlock = makeEl('span', { classes: ['inert-block'], attrs: { 'data-haptic': 'tap' }, parent: itemDiv })
+  const inertLine = makeEl('span', { classes: ['inert-line'], parent: inertBlock })
+  const inertStatus = makeEl('span', { classes: ['inert-status'], parent: inertLine })
+  const closedCmdInBlock = makeEl('code', { attrs: { 'data-command-link': '/_haptics' }, parent: inertStatus })
+  const openVrInBlock = makeEl('div', { classes: ['vault-result'], attrs: { 'data-child-tags-wired': '' }, parent: inertBlock })
+  const openPlainInBlock = makeEl('p', { parent: openVrInBlock })
+  const openCmdInBlock = makeEl('code', { attrs: { 'data-command-link': '/_haptics' }, parent: openVrInBlock })
+  const openDanglingInBlock = makeEl('mark', { classes: ['dangling'], attrs: { 'data-tag': '#/gone' }, parent: openVrInBlock })
+  const logSummary = makeEl('div', { classes: ['log-summary'], attrs: { 'data-haptic': 'tap' }, parent: itemDiv })
+  const logDot = makeEl('span', { classes: ['log-dot'], parent: logSummary })
+  const depsSummary = makeEl('div', { classes: ['deps-summary'], attrs: { 'data-haptic': 'tap' }, parent: itemDiv })
+  const depTitle = makeEl('span', { classes: ['deps-title'], attrs: { 'data-haptic': 'tap' }, parent: depsBox })
+  const imgLabel = makeEl('label', { classes: ['button'], attrs: { 'data-haptic': 'tap' } })
+  const talkerHead = makeEl('div', { classes: ['talker-head'], attrs: { 'data-haptic': 'tap' } })
+  const talkerPhase = makeEl('span', { classes: ['talker-phase'], parent: talkerHead })
+  const talkerTargetOn = makeEl('span', { classes: ['talker-target'], attrs: { 'data-haptic': 'tap' }, parent: talkerHead })
+  const talkerTargetOff = makeEl('span', { classes: ['talker-target'], attrs: { 'data-haptic': 'off' }, parent: talkerHead })
+  expect(resolveHapticControl(colPad)).toEqual({ control: colPad, mode: 'tap' })
+  expect(resolveHapticControl(closedCmdInBlock)).toEqual({ control: inertBlock, mode: 'tap' })
+  expect(resolveHapticControl(openPlainInBlock)).toEqual({ control: inertBlock, mode: 'tap' })
+  expect(resolveHapticControl(openCmdInBlock)).toEqual({ control: openCmdInBlock, mode: 'tap' })
+  expect(resolveHapticControl(openDanglingInBlock)).toBeNull()
+  expect(resolveHapticControl(logDot)).toEqual({ control: logSummary, mode: 'tap' })
+  expect(resolveHapticControl(depsSummary)).toEqual({ control: depsSummary, mode: 'tap' })
+  expect(resolveHapticControl(depTitle)).toEqual({ control: depTitle, mode: 'tap' })
+  expect(resolveHapticControl(imgLabel)).toEqual({ control: imgLabel, mode: 'tap' })
+  expect(resolveHapticControl(talkerPhase)).toEqual({ control: talkerHead, mode: 'tap' })
+  expect(resolveHapticControl(talkerTargetOn)).toEqual({ control: talkerTargetOn, mode: 'tap' })
+  expect(resolveHapticControl(talkerTargetOff)).toBeNull()
 })
 
 test('pure tap recognizer enforces distance, duration, slide-off/back, replacement, overlap lift orders, cancel, scroll, and owned claims', () => {
@@ -680,6 +729,19 @@ test('installHaptics skips absent bridge, ignores element blur, cancels on scrol
   })
   expect(env.posts.splice(0)).toEqual([])
 
+  // Nested control inside a marked todo row emits exactly one light; drag cancel or scroll on row emits zero
+  const todoRow = makeEl('div', { classes: ['list-item'], attrs: { 'data-haptic': 'tap' }, parent: env.body })
+  const todoTag = makeEl('mark', { attrs: { title: '#todo', 'data-haptic': 'tap' }, parent: todoRow })
+  const todoPlain = makeEl('span', { parent: todoRow })
+  tap(todoPlain, 21)
+  expect(env.posts.splice(0)).toEqual(['light'])
+  tap(todoTag, 22)
+  expect(env.posts.splice(0)).toEqual(['light'])
+  tap(todoPlain, 23, () => { helper.cancel(); helper('medium') })
+  expect(env.posts.splice(0)).toEqual(['medium'])
+  tap(todoPlain, 24, () => env.win.emit('scroll', { isTrusted: true, target: env.body }))
+  expect(env.posts.splice(0)).toEqual([])
+
   // Owned control claimed through createHapticGlobal.claim
   tap(ownBtn, 13)
   expect(env.posts.splice(0)).toEqual([])
@@ -851,193 +913,4 @@ test('claim still refuses other control, expiry past 500 ms, untrusted, other to
   expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'touch', pointerId: 1, detail: 1, timeStamp: clock }, 'light')).toBe(false)
   expect(rec.claim(OWN, { isTrusted: true, type: 'click', detail: 1, timeStamp: clock }, 'light')).toBe(false)
   expect(take()).toEqual([])
-})
-
-test('claim refusal callback reports exact facts for each reason and stays silent when no release is pending, untrusted, or accepted', () => {
-  const OWN = { name: 'OWN' }, OTHER = { name: 'OTHER' }
-  const map = new Map<unknown, ResolvedControl<object>>([
-    [OWN, { control: OWN, mode: 'own' }],
-    [OTHER, { control: OTHER, mode: 'own' }],
-  ])
-  let clock = 5000
-  const emitted: HapticKind[] = []
-  const refusals: HapticClaimRefusal[] = []
-  const rec = createTapRecognizer<object>({
-    resolveTarget: t => map.get(t) ?? null,
-    hitTest: () => ({ control: OWN, mode: 'own' }),
-    now: () => clock,
-    emit: kind => { emitted.push(kind); return true },
-    onClaimRefused: r => refusals.push(r),
-  })
-  const releaseOwned = (pointerId: number) => {
-    rec.onPointerDown({ isTrusted: true, pointerType: 'touch', pointerId, isPrimary: true, button: 0, clientX: 30, clientY: 30, timeStamp: clock, target: OWN })
-    clock += 20
-    rec.onPointerUp({ isTrusted: true, pointerType: 'touch', pointerId, button: 0, clientX: 30, clientY: 30, timeStamp: clock, target: OWN })
-  }
-  const takeRefusals = () => refusals.splice(0, refusals.length)
-
-  // No pending owned release -> silent
-  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 1, timeStamp: clock }, 'light')).toBe(false)
-  expect(takeRefusals()).toEqual([])
-
-  // Untrusted and invalid-kind calls while pending -> silent and do not consume
-  releaseOwned(50)
-  clock += 10
-  expect(rec.claim(OWN, { isTrusted: false, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 1, timeStamp: clock }, 'light')).toBe(false)
-  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 1, timeStamp: clock }, 'heavy' as unknown as HapticKind)).toBe(false)
-  expect(takeRefusals()).toEqual([])
-
-  // ctl, type, ptype, pid, detail refusals (non-expiry; slot remains usable)
-  expect(rec.claim(OTHER, { isTrusted: true, type: 'click', pointerType: 'touch', pointerId: 50, detail: 1, timeStamp: clock }, 'light')).toBe(false)
-  expect(rec.claim(OWN, { isTrusted: true, type: 'touchend', timeStamp: clock }, 'light')).toBe(false)
-  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'pen', pointerId: 50, detail: 1, timeStamp: clock }, 'light')).toBe(false)
-  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: '', pointerId: -1, detail: 0, timeStamp: clock }, 'light')).toBe(false)
-  expect(rec.claim(OWN, { isTrusted: true, type: 'pointerup', pointerType: 'mouse', pointerId: 1, button: 0, timeStamp: clock }, 'light')).toBe(false)
-  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'touch', pointerId: 51, detail: 1, timeStamp: clock }, 'light')).toBe(false)
-  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: -1, detail: 1, timeStamp: clock }, 'light')).toBe(false)
-  expect(rec.claim(OWN, { isTrusted: true, type: 'pointerup', pointerType: 'touch', pointerId: 51, button: 0, timeStamp: clock }, 'light')).toBe(false)
-  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 0, timeStamp: clock }, 'light')).toBe(false)
-  expect(rec.claim(OWN, { isTrusted: true, type: 'click', detail: 0, timeStamp: clock }, 'light')).toBe(false)
-  expect(rec.claim(OWN, { isTrusted: true, type: 'pointerup', pointerType: 'touch', pointerId: 50, button: 2, timeStamp: clock }, 'light')).toBe(false)
-  expect(takeRefusals()).toEqual([
-    { reason: 'ctl', eventType: 'click', pointerType: 'touch', pointerId: 'same', dt: 10, wall: 10 },
-    { reason: 'type', eventType: 'other', pointerType: 'other', pointerId: 'absent', dt: 10, wall: 10 },
-    { reason: 'ptype', eventType: 'click', pointerType: 'pen', pointerId: 'same', dt: 10, wall: 10 },
-    { reason: 'ptype', eventType: 'click', pointerType: 'other', pointerId: 'different', dt: 10, wall: 10 },
-    { reason: 'ptype', eventType: 'pointerup', pointerType: 'mouse', pointerId: 'different', dt: 10, wall: 10 },
-    { reason: 'pid', eventType: 'click', pointerType: 'touch', pointerId: 'different', dt: 10, wall: 10 },
-    { reason: 'pid', eventType: 'click', pointerType: 'mouse', pointerId: 'different', dt: 10, wall: 10 },
-    { reason: 'pid', eventType: 'pointerup', pointerType: 'touch', pointerId: 'different', dt: 10, wall: 10 },
-    { reason: 'detail', eventType: 'click', pointerType: 'mouse', pointerId: 'different', dt: 10, wall: 10 },
-    { reason: 'detail', eventType: 'click', pointerType: 'other', pointerId: 'absent', dt: 10, wall: 10 },
-    { reason: 'detail', eventType: 'pointerup', pointerType: 'touch', pointerId: 'same', dt: 10, wall: 10 },
-  ])
-  // Accepted click stays silent and consumes owned slot
-  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 1, timeStamp: clock }, 'light')).toBe(true)
-  expect(emitted.splice(0)).toEqual(['light'])
-  expect(takeRefusals()).toEqual([])
-
-  // wall expiry reports once and drops slot
-  releaseOwned(52)
-  const relWall = clock
-  clock += HAPTIC_TAP.claimMs + 20
-  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 1, timeStamp: relWall + 15 }, 'light')).toBe(false)
-  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 1, timeStamp: relWall + 15 }, 'light')).toBe(false)
-  expect(takeRefusals()).toEqual([
-    { reason: 'wall', eventType: 'click', pointerType: 'mouse', pointerId: 'different', dt: 15, wall: 520 },
-  ])
-
-  // age expiry (negative dt and >= 500 ms dt) reports once and drops slot
-  releaseOwned(53)
-  const relNeg = clock
-  clock += 12
-  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 1, timeStamp: relNeg - 7 }, 'light')).toBe(false)
-  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 1, timeStamp: relNeg + 5 }, 'light')).toBe(false)
-  expect(takeRefusals()).toEqual([
-    { reason: 'age', eventType: 'click', pointerType: 'mouse', pointerId: 'different', dt: -7, wall: 12 },
-  ])
-
-  releaseOwned(54)
-  const relLate = clock
-  clock += 18
-  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 1, timeStamp: relLate + 600 }, 'light')).toBe(false)
-  expect(takeRefusals()).toEqual([
-    { reason: 'age', eventType: 'click', pointerType: 'mouse', pointerId: 'different', dt: 600, wall: 18 },
-  ])
-
-  // Throwing callback is swallowed
-  const throwingRec = createTapRecognizer<object>({
-    resolveTarget: t => map.get(t) ?? null,
-    hitTest: () => ({ control: OWN, mode: 'own' }),
-    now: () => clock,
-    emit: () => true,
-    onClaimRefused: () => { throw new Error('diag boom') },
-  })
-  throwingRec.onPointerDown({ isTrusted: true, pointerType: 'touch', pointerId: 55, isPrimary: true, button: 0, clientX: 30, clientY: 30, timeStamp: clock, target: OWN })
-  clock += 20
-  throwingRec.onPointerUp({ isTrusted: true, pointerType: 'touch', pointerId: 55, button: 0, clientX: 30, clientY: 30, timeStamp: clock, target: OWN })
-  expect(throwingRec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'pen', pointerId: 55, detail: 1, timeStamp: clock }, 'light')).toBe(false)
-})
-
-test('haptic claim diagnostic formats exact grammar, clamps dt and w, caps at 4 per document, and stops at end date', () => {
-  expect(HAPTIC_CLAIM_DIAG.maxLines).toBe(4)
-  expect(HAPTIC_CLAIM_DIAG.endIso).toBe('2027-01-08T08:00:00Z')
-  expect(HAPTIC_CLAIM_DIAG.endMs).toBe(Date.parse('2027-01-08T08:00:00Z'))
-
-  // Exact text across all field codes and dt/w rounding + clamping (-9999..9999, no -0/NaN/Infinity)
-  expect(formatHapticClaimRefusal({ reason: 'age', eventType: 'click', pointerType: 'mouse', pointerId: 'different', dt: -12.6, wall: 18.4 }))
-    .toBe('hapt1 r=age ty=c pt=m id=d dt=-13 w=18')
-  expect(formatHapticClaimRefusal({ reason: 'pid', eventType: 'pointerup', pointerType: 'touch', pointerId: 'same', dt: -0.2, wall: 0 }))
-    .toBe('hapt1 r=pid ty=u pt=t id=s dt=0 w=0')
-  expect(formatHapticClaimRefusal({ reason: 'type', eventType: 'other', pointerType: 'other', pointerId: 'absent', dt: 25000, wall: -25000 }))
-    .toBe('hapt1 r=type ty=o pt=- id=n dt=9999 w=-9999')
-  expect(formatHapticClaimRefusal({ reason: 'ptype', eventType: 'click', pointerType: 'pen', pointerId: 'different', dt: Infinity, wall: -Infinity }))
-    .toBe('hapt1 r=ptype ty=c pt=p id=d dt=9999 w=-9999')
-  expect(formatHapticClaimRefusal({ reason: 'wall', eventType: 'click', pointerType: 'mouse', pointerId: 'absent', dt: Number.NaN, wall: 512.7 }))
-    .toBe('hapt1 r=wall ty=c pt=m id=n dt=0 w=513')
-  expect(formatHapticClaimRefusal({ reason: 'detail', eventType: 'click', pointerType: 'other', pointerId: 'absent', dt: 4, wall: 9 }))
-    .toBe('hapt1 r=detail ty=c pt=- id=n dt=4 w=9')
-  expect(formatHapticClaimRefusal({ reason: 'ctl', eventType: 'click', pointerType: 'touch', pointerId: 'same', dt: 7, wall: 7 }))
-    .toBe('hapt1 r=ctl ty=c pt=t id=s dt=7 w=7')
-
-  // Cap of 4 lines per document (5th and beyond suppressed)
-  const beforeEnd = Date.parse('2027-01-08T07:59:59.999Z')
-  const sample: HapticClaimRefusal = { reason: 'ptype', eventType: 'click', pointerType: 'pen', pointerId: 'different', dt: 14, wall: 14 }
-  const lines: string[] = []
-  const diag = createHapticClaimDiag(line => lines.push(line), () => beforeEnd)
-  for (let i = 0; i < 6; i++) diag({ ...sample, dt: 10 + i, wall: 10 + i })
-  expect(lines).toEqual([
-    'hapt1 r=ptype ty=c pt=p id=d dt=10 w=10',
-    'hapt1 r=ptype ty=c pt=p id=d dt=11 w=11',
-    'hapt1 r=ptype ty=c pt=p id=d dt=12 w=12',
-    'hapt1 r=ptype ty=c pt=p id=d dt=13 w=13',
-  ])
-
-  // End date boundary: emits at endMs - 1, emits nothing at endMs or after, or when wallNow throws / returns NaN
-  let wallMs = Date.parse('2027-01-08T07:59:59.999Z')
-  const timedLines: string[] = []
-  const timedDiag = createHapticClaimDiag(line => timedLines.push(line), () => wallMs)
-  timedDiag(sample)
-  expect(timedLines).toEqual(['hapt1 r=ptype ty=c pt=p id=d dt=14 w=14'])
-  wallMs = Date.parse('2027-01-08T08:00:00.000Z')
-  timedDiag(sample)
-  wallMs = Date.parse('2027-01-08T08:00:01.000Z')
-  timedDiag(sample)
-  wallMs = Number.NaN
-  timedDiag(sample)
-  expect(timedLines).toEqual(['hapt1 r=ptype ty=c pt=p id=d dt=14 w=14'])
-
-  const throwClockLines: string[] = []
-  const throwClockDiag = createHapticClaimDiag(line => throwClockLines.push(line), () => { throw new Error('clock boom') })
-  throwClockDiag(sample)
-  expect(throwClockLines).toEqual([])
-
-  // End-to-end through installHaptics + createHapticGlobal.claim
-  let clock = 6000
-  const env = makeFakeWin()
-  const ownBtn = makeEl('button', { attrs: { 'data-haptic': 'own' }, parent: env.body })
-  const helper = createHapticGlobal(env.win, false)
-  const mountedLines: string[] = []
-  const mounted = installHaptics(env.win, env.doc, {
-    now: () => clock,
-    onClaimRefused: createHapticClaimDiag(line => mountedLines.push(line), () => beforeEnd),
-  })
-  env.setHit(ownBtn)
-  env.win.emit('pointerdown', { isTrusted: true, pointerType: 'touch', pointerId: 60, isPrimary: true, button: 0, clientX: 50, clientY: 50, timeStamp: clock, target: ownBtn })
-  clock += 25
-  env.win.emit('pointerup', { isTrusted: true, pointerType: 'touch', pointerId: 60, button: 0, clientX: 50, clientY: 50, timeStamp: clock, target: ownBtn })
-  clock += 11
-  for (let i = 0; i < 5; i++) {
-    expect(helper.claim(ownBtn, { isTrusted: true, type: 'click', pointerType: 'pen', pointerId: 1, detail: 1, timeStamp: clock + i }, 'light')).toBe(false)
-  }
-  expect(mountedLines).toEqual([
-    'hapt1 r=ptype ty=c pt=p id=d dt=11 w=11',
-    'hapt1 r=ptype ty=c pt=p id=d dt=12 w=11',
-    'hapt1 r=ptype ty=c pt=p id=d dt=13 w=11',
-    'hapt1 r=ptype ty=c pt=p id=d dt=14 w=11',
-  ])
-  expect(helper.claim(ownBtn, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 1, timeStamp: clock + 5 }, 'light')).toBe(true)
-  expect(env.posts.splice(0)).toEqual(['light'])
-  expect(mountedLines).toHaveLength(4)
-  mounted.destroy()
 })

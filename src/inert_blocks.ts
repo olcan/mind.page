@@ -307,6 +307,7 @@ export function inertBlocks(
     const doc = root.ownerDocument
     const block = doc.createElement('span')
     block.className = 'inert-block'
+    block.setAttribute('data-haptic', 'tap')
     const head = doc.createElement('span')
     head.className = 'inert-line'
     // the marker: the disclosure control (css lays it over the block; `sayExpanded` gives it its state)

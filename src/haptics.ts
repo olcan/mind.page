@@ -22,22 +22,12 @@ export type TapPointerEvent = Partial<
 export type TapClaimEvent = Partial<
   Pick<PointerEvent, 'isTrusted' | 'type' | 'pointerType' | 'pointerId' | 'button' | 'detail' | 'timeStamp'>
 >
-export type HapticClaimRefusalReason = 'type' | 'ptype' | 'pid' | 'detail' | 'age' | 'wall' | 'ctl'
-export type HapticClaimRefusal = {
-  readonly reason: HapticClaimRefusalReason
-  readonly eventType: 'click' | 'pointerup' | 'other'
-  readonly pointerType: 'touch' | 'mouse' | 'pen' | 'other'
-  readonly pointerId: 'same' | 'different' | 'absent'
-  readonly dt: number
-  readonly wall: number
-}
 export type TapRecognizerDeps<T> = {
   readonly resolveTarget: (target: unknown) => ResolvedControl<T> | null
   readonly hitTest: (x: number, y: number) => ResolvedControl<T> | null
   readonly isScrollRelevant?: (scrollTarget: unknown, control: T) => boolean
   readonly now?: () => number
   readonly emit: (kind: HapticKind) => boolean
-  readonly onClaimRefused?: (refusal: HapticClaimRefusal) => void
 }
 
 export const HAPTIC_TAP = Object.freeze({ maxMovePx: 8, maxMs: 500, claimMs: 500 })
@@ -189,33 +179,21 @@ export function createTapRecognizer<T>(deps: TapRecognizerDeps<T>) {
     onCancel() { pending = null; owned = null },
     claim(control: T | null | undefined, e: TapClaimEvent | null | undefined, kind: HapticKind = 'light') {
       if (!owned || !control || !e || e.isTrusted !== true || !isHapticKind(kind)) return false
-      const cur = owned
-      const wall = now() - cur.releaseAt
-      const dt = elapsed(stamp(e), cur.releaseTime, cur.releaseAt)
-      const refuse = (reason: HapticClaimRefusalReason): false => {
-        if (deps.onClaimRefused) {
-          const eventType = e.type === 'click' ? 'click' : e.type === 'pointerup' ? 'pointerup' : 'other'
-          const pointerType = e.pointerType === 'touch' ? 'touch' : e.pointerType === 'mouse' ? 'mouse' : e.pointerType === 'pen' ? 'pen' : 'other'
-          const pointerId = typeof e.pointerId !== 'number' || !Number.isFinite(e.pointerId) ? 'absent' : e.pointerId === cur.pointerId ? 'same' : 'different'
-          try { deps.onClaimRefused({ reason, eventType, pointerType, pointerId, dt, wall }) } catch {}
-        }
-        return false
-      }
-      if (!Number.isFinite(wall) || wall < 0 || wall >= HAPTIC_TAP.claimMs) { owned = null; return refuse('wall') }
-      if (!Number.isFinite(dt) || dt < 0 || dt >= HAPTIC_TAP.claimMs) { owned = null; return refuse('age') }
-      if (control !== cur.control) return refuse('ctl')
+      const wall = now() - owned.releaseAt
+      if (!Number.isFinite(wall) || wall < 0 || wall >= HAPTIC_TAP.claimMs) { owned = null; return false }
+      const dt = elapsed(stamp(e), owned.releaseTime, owned.releaseAt)
+      if (!Number.isFinite(dt) || dt < 0 || dt >= HAPTIC_TAP.claimMs) { owned = null; return false }
+      if (control !== owned.control) return false
       if (e.type === 'pointerup') {
-        if (e.pointerType !== 'touch') return refuse('ptype')
-        if (e.pointerId !== cur.pointerId) return refuse('pid')
-        if (typeof e.button === 'number' && e.button !== 0) return refuse('detail')
+        if (e.pointerType !== 'touch' || e.pointerId !== owned.pointerId || (typeof e.button === 'number' && e.button !== 0)) return false
       } else if (e.type === 'click') {
-        if (typeof e.pointerType === 'string' && e.pointerType !== 'touch' && e.pointerType !== 'mouse') return refuse('ptype')
+        if (typeof e.pointerType === 'string' && e.pointerType !== 'touch' && e.pointerType !== 'mouse') return false
         if (e.pointerType === 'mouse') {
-          if (typeof e.pointerId === 'number' && (!Number.isFinite(e.pointerId) || e.pointerId < 0)) return refuse('pid')
-          if (typeof e.detail !== 'number' || !(e.detail > 0)) return refuse('detail')
-        } else if (typeof e.pointerId === 'number') { if (e.pointerId < 0 || e.pointerId !== cur.pointerId) return refuse('pid') }
-        else if (typeof e.pointerType !== 'string' && (typeof e.detail !== 'number' || !(e.detail > 0))) return refuse('detail')
-      } else return refuse('type')
+          if (typeof e.pointerId === 'number' && (!Number.isFinite(e.pointerId) || e.pointerId < 0)) return false
+          if (typeof e.detail !== 'number' || !(e.detail > 0)) return false
+        } else if (typeof e.pointerId === 'number') { if (e.pointerId < 0 || e.pointerId !== owned.pointerId) return false }
+        else if (typeof e.pointerType !== 'string' && (typeof e.detail !== 'number' || !(e.detail > 0))) return false
+      } else return false
       owned = null
       return deps.emit(kind)
     },
@@ -233,39 +211,7 @@ export function createHapticGlobal(win: Window | undefined, fixed = false): Hapt
   return fn
 }
 
-export const HAPTIC_CLAIM_DIAG = Object.freeze({
-  maxLines: 4,
-  endIso: '2027-01-08T08:00:00Z',
-  endMs: Date.parse('2027-01-08T08:00:00Z'),
-})
-
-const clampDiagMs = (n: number): number =>
-  !Number.isFinite(n) ? (n > 0 ? 9999 : n < 0 ? -9999 : 0) : Math.max(-9999, Math.min(9999, Math.round(n))) || 0
-
-export function formatHapticClaimRefusal(r: HapticClaimRefusal): string {
-  const ty = r.eventType === 'click' ? 'c' : r.eventType === 'pointerup' ? 'u' : 'o'
-  const pt = r.pointerType === 'touch' ? 't' : r.pointerType === 'mouse' ? 'm' : r.pointerType === 'pen' ? 'p' : '-'
-  const id = r.pointerId === 'same' ? 's' : r.pointerId === 'different' ? 'd' : 'n'
-  return `hapt1 r=${r.reason} ty=${ty} pt=${pt} id=${id} dt=${clampDiagMs(r.dt)} w=${clampDiagMs(r.wall)}`
-}
-
-export function createHapticClaimDiag(sink: (line: string) => void, wallNow: () => number = Date.now): (r: HapticClaimRefusal) => void {
-  let emitted = 0
-  return r => {
-    if (emitted >= HAPTIC_CLAIM_DIAG.maxLines) return
-    let t: number
-    try { t = wallNow() } catch { return }
-    if (!Number.isFinite(t) || t >= HAPTIC_CLAIM_DIAG.endMs) return
-    emitted++
-    try { sink(formatHapticClaimRefusal(r)) } catch {}
-  }
-}
-
-export function installHaptics(
-  win: Window,
-  doc: Document,
-  opts: { readonly fixed?: boolean; readonly now?: () => number; readonly onClaimRefused?: (refusal: HapticClaimRefusal) => void } = {},
-) {
+export function installHaptics(win: Window, doc: Document, opts: { readonly fixed?: boolean; readonly now?: () => number } = {}) {
   const fixed = !!opts.fixed
   if (!readNativeHapticHandler(win, fixed, false)) return { destroy() {} }
   activeByWin.get(win)?.destroy()
@@ -275,7 +221,6 @@ export function installHaptics(
     isScrollRelevant: (t, c) => t === win || t === doc || t === doc.documentElement || t === doc.body || (!!t && typeof (t as Element).contains === 'function' && (t === c || (t as Element).contains(c))),
     now: opts.now,
     emit: kind => postHaptic(kind, win, fixed),
-    onClaimRefused: opts.onClaimRefused,
   })
   const pc: AddEventListenerOptions = { capture: true, passive: true }
   const binds: [EventTarget, string, EventListener, AddEventListenerOptions?][] = [
