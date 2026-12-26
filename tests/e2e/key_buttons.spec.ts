@@ -2,11 +2,16 @@ import { expect, test, type BrowserContext, type Page } from '@playwright/test'
 import { mkdirSync } from 'fs'
 import { resolve } from 'path'
 import {
+  FAKE_GITHUB_TOKEN,
   firestore,
   install,
+  interceptMindItems,
   loadAdmin,
+  loadUser,
+  secretFor,
   waitForApp,
   waitWritesSettled,
+  type TestUser,
 } from './helpers.js'
 
 // pictures of the strip states, written only where KEY_BUTTONS_SHOTS names a directory for them
@@ -5205,14 +5210,47 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
       hasTouch: true,
       userAgent: PHONE_UA,
     })
+    await phoneCtx.addInitScript(() => {
+      const w = window as unknown as {
+        webkit?: { messageHandlers?: Record<string, unknown> }
+        __haptics?: unknown[]
+      }
+      const handlers = { ...(w.webkit?.messageHandlers ?? {}) }
+      handlers.mindPageHapticV1 = {
+        postMessage: (word: unknown) => {
+          ;(w.__haptics ??= []).push(word)
+        },
+      }
+      Object.defineProperty(window, 'webkit', {
+        value: { ...(w.webkit ?? {}), messageHandlers: handlers },
+        configurable: true,
+      })
+    })
     phone = await phoneCtx.newPage()
     phone.on('pageerror', err => {
       if (!isWebKitReloadAbort(err)) pageErrors.push(err.message)
     })
 
+    // Sign into a dedicated personal account at the exact root `/` (no `?user=anonymous` query)
+    // so native haptic root-URL checks allow the recording bridge while keeping anonymous untouched.
+    const kbRowUser: TestUser = {
+      uid: `e2e-kb-row-${uniq}`,
+      email: `e2e-kb-row-${uniq}@example.com`,
+      displayName: 'E2E KB Row',
+    }
+    expect(await interceptMindItems(phone), 'mind.items local checkout required').toBe(true)
+    await phoneCtx.addInitScript(
+      ([tok, sec]) => {
+        localStorage.setItem('mindpage_github_token', tok)
+        localStorage.setItem('mindpage_secret', sec)
+        localStorage.setItem('mindpage_kdf', 'off')
+      },
+      [FAKE_GITHUB_TOKEN, secretFor(kbRowUser, 'kb-row-secret')] as const,
+    )
     reloading = true
     try {
-      await loadAdmin(phone)
+      await loadUser(phone, kbRowUser)
+      await waitForApp(phone)
     } finally {
       reloading = false
     }
@@ -5243,19 +5281,28 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
       }
       expect(out ?? null, '/_update key_buttons succeeded').toBeNull()
     } else {
+      expect(await install(phone, 'util/core'), '/_install util/core').toBeNull()
       expect(await install(phone, 'key_buttons'), '/_install key_buttons').toBeNull()
     }
     // allow up to 60 s right after sign-in in case WebKit hits a cold emulator Write/channel backoff
     await expect
       .poll(
         () =>
-          phone!.evaluate(() => {
-            const raw = (window.__items as any[]).find(i => i.label == '#key_buttons')
-            return !!raw && !!raw.savedId && !raw.saving && !raw.saveTask && !(raw.unackedWrites?.length ?? 0)
-          }),
+          phone!.evaluate(() =>
+            (window.__items as any[]).every(raw => !!raw.savedId && !raw.saving && !raw.saveTask && !(raw.unackedWrites?.length ?? 0))
+          ),
         { message: '#key_buttons writes settled', timeout: 60_000 }
       )
       .toBe(true)
+    if (!hadKeyButtons) {
+      reloading = true
+      try {
+        await phone.reload()
+        await waitForApp(phone)
+      } finally {
+        reloading = false
+      }
+    }
     await expect
       .poll(
         () =>
@@ -5813,12 +5860,18 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
         clear: { x: clear.left + clear.width / 2, y: midY },
       }
     }, ABOVE)
+    const takePhoneHaptics = () =>
+      phone!.evaluate(() => ((window as unknown as { __haptics?: unknown[] }).__haptics ?? []).splice(0))
+    expect(await phone.evaluate(() => (window as any)._scroller_mode ?? null), 'Body mode active for keyboard bar haptics').toBe('body')
     expect(pairPts.gapHitIsBar, '12 px action gap midpoint hits keyboard bar surface').toBe(true)
+    await takePhoneHaptics()
     await phone.touchscreen.tap(pairPts.gap.x, pairPts.gap.y)
     await expect(box, 'trusted tap on 12 px action gap keeps focus').toBeFocused()
     await expect(box, 'trusted tap on 12 px action gap changes nothing').toHaveValue('/%#')
+    expect(await takePhoneHaptics(), 'Body mode: trusted tap on 12 px keyboard bar gap emits zero haptics').toEqual([])
     await phone.keyboard.type(' draft')
     await expect(box, 'fresh typing appended before Clear tap').toHaveValue('/%# draft')
+    expect(await takePhoneHaptics(), 'Body mode: hardware keyboard typing emits zero haptics').toEqual([])
     await expect(phone.locator(`${ABOVE} > button[data-key="clear"]`), 'Clear button visible before trusted tap').toBeVisible()
     await phone.evaluate(() => {
       const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
@@ -5829,8 +5882,12 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
       ta.addEventListener('input', onIn)
       ;(window as any).__kb_undo_probe = { undos, stop: () => ta.removeEventListener('input', onIn) }
     })
+    await takePhoneHaptics()
     await phone.touchscreen.tap(pairPts.clear.x, pairPts.clear.y)
     await expect(box, 'trusted Clear tap empties MindBox after fresh typing').toHaveValue('')
+    if (browserName === 'chromium') {
+      expect(await takePhoneHaptics(), 'Body mode: trusted Clear tap emits one light').toEqual(['light'])
+    }
     await expect(box, 'MindBox keeps focus after trusted Clear tap').toBeFocused()
     await phone.keyboard.press('ControlOrMeta+z')
     const freshUndos = await phone.evaluate(() => {
@@ -5936,8 +5993,10 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
       height: 170,
     })
     // Trusted tap in the 12 px gap before editor Done does nothing and keeps focus/editor open
+    await takePhoneHaptics()
     await phone.touchscreen.tap(itemDoneLook.gapPt.x, itemDoneLook.gapPt.y)
     await expect(ed5, 'Body layout: trusted tap in editor Done gap keeps focus').toBeFocused()
+    expect(await takePhoneHaptics(), 'Body mode: trusted tap in editor Done gap emits zero haptics').toEqual([])
     await expect(ed5, 'Body layout: trusted tap in editor Done gap changes nothing').toHaveValue(editInitial)
 
     const donePt = await phone.evaluate(sel => {
@@ -6331,6 +6390,72 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
     expect(itemDoneLook.color, 'Body layout: editor Done green equals MindBox Create green').toBe(boxCreateLook.color)
     expect(afterBoxDone.editingTexts, 'only the newly created item is editing (no item underneath opened)').toEqual([submitTag])
     expect(afterBoxDone.activeId, 'focus stayed on the newly created item editor, not underneath').toBe(`textarea-${afterBoxDone.createdId}`)
+
+    // Rejected frosted-glass press over an underlying link stays silent ([]); off-glass link ticks (['light'])
+    await phone.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await expect(phone.locator(BAR), 'Body layout: main bar visible after keyboard leaves').toBeVisible()
+    await expect(phone.locator('.key-buttons-bg:not([hidden]) .key-buttons-bg-pane'), 'Body layout: frosted backdrop visible').toBeVisible()
+    expect(await phone.evaluate(() => (window as any)._scroller_mode ?? null), 'Body mode active for rejected-glass link check').toBe('body')
+    const glassPts = await phone.evaluate(sel => {
+      const bar = document.querySelector<HTMLElement>(sel)!
+      const btns = Array.from(bar.querySelectorAll<HTMLElement>('button')).filter(b => !b.hidden && b.getBoundingClientRect().width > 0)
+      const r0 = btns[0].getBoundingClientRect()
+      const r1 = btns[1].getBoundingClientRect()
+      const gapX = Math.round((r0.right + r1.left) / 2)
+      const gapY = Math.round((r0.top + r0.bottom) / 2)
+      const mk = (id: string, left: number, top: number, z: number) => {
+        const a = document.createElement('a')
+        a.id = id
+        a.href = '#' + id
+        a.textContent = id
+        Object.assign(a.style, {
+          position: 'fixed',
+          left: `${left}px`,
+          top: `${top}px`,
+          width: '48px',
+          height: '32px',
+          zIndex: String(z),
+        })
+        document.body.appendChild(a)
+        return a
+      }
+      const under = mk('__kb_glass_under', gapX - 24, gapY - 16, 1)
+      const off = mk('__kb_glass_off', 40, 200, 50)
+      const counts = { under: 0, off: 0 }
+      ;(window as any).__kb_glass_counts = counts
+      under.addEventListener('click', e => { e.preventDefault(); counts.under++ })
+      off.addEventListener('click', e => { e.preventDefault(); counts.off++ })
+      const offR = off.getBoundingClientRect()
+      const offX = Math.round(offR.left + offR.width / 2)
+      const offY = Math.round(offR.top + offR.height / 2)
+      return {
+        gapX,
+        gapY,
+        offX,
+        offY,
+        underHit: document.elementFromPoint(gapX, gapY) === under,
+        offHit: document.elementFromPoint(offX, offY) === off,
+      }
+    }, BAR)
+    try {
+      expect([glassPts.underHit, glassPts.offHit], 'Body layout: hit test reaches link behind frosted bar and off-glass link').toEqual([true, true])
+      await takePhoneHaptics()
+      await phone.touchscreen.tap(glassPts.gapX, glassPts.gapY)
+      expect(await takePhoneHaptics(), 'Body layout: rejected frosted-glass tap over link emits zero haptics').toEqual([])
+      expect(await phone.evaluate(() => (window as any).__kb_glass_counts.under), 'Body layout: rejected glass tap blocks link click').toBe(0)
+      await takePhoneHaptics()
+      await phone.touchscreen.tap(glassPts.offX, glassPts.offY)
+      expect(await phone.evaluate(() => (window as any).__kb_glass_counts.off), 'Body layout: off-glass link click runs').toBe(1)
+      if (browserName === 'chromium') {
+        expect(await takePhoneHaptics(), 'Body layout: off-glass link tap emits one light').toEqual(['light'])
+      }
+    } finally {
+      await phone.evaluate(() => {
+        document.getElementById('__kb_glass_under')?.remove()
+        document.getElementById('__kb_glass_off')?.remove()
+        delete (window as any).__kb_glass_counts
+      })
+    }
 
     // Page-layout editor Done checks are folded into `toolbar_look.spec.ts` ('Page mode toolbar lift')
     // right after Create hands focus to the new note's editor (avoiding a second login/install/reload).

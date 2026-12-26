@@ -69,6 +69,40 @@ async function waitAllSaved(page: Page) {
     .toBe(true)
 }
 
+async function cdpTap(cdp: CDPSession, x: number, y: number) {
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y, id: 1 }] })
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+}
+
+function takeHaptics(page: Page): Promise<unknown[]> {
+  return page.evaluate(() => {
+    const w = window as unknown as { __haptics?: unknown[] }
+    return (w.__haptics ?? []).splice(0)
+  })
+}
+
+async function centerOf(page: Page, selector: string, opts: { scroll?: boolean } = {}): Promise<{ x: number; y: number }> {
+  const pt = await page.evaluate(
+    async ({ sel, doScroll }) => {
+      const el = document.querySelector<HTMLElement>(sel)
+      if (!el) return null
+      if (doScroll) {
+        el.scrollIntoView({ block: 'center', inline: 'nearest' })
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+      }
+      const r = el.getBoundingClientRect()
+      const x = Math.round(r.left + r.width / 2)
+      const y = Math.round(r.top + r.height / 2)
+      const top = document.elementFromPoint(x, y)
+      const hit = !!top && (top === el || el.contains(top) || top.contains(el))
+      return r.width > 0 && r.height > 0 && hit ? { x, y } : null
+    },
+    { sel: selector, doScroll: opts.scroll !== false },
+  )
+  expect(pt, `visible hit-testable target for ${selector}`).toBeTruthy()
+  return pt!
+}
+
 async function revealAllItems(page: Page) {
   for (let i = 0; i < 6; i++) {
     const clicked = await page.evaluate(() => {
@@ -1113,6 +1147,19 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
       }))
       expect(afterUnmarked, 'unmarked browser does nothing on two-finger swipe').toEqual(beforeUnmarked)
       expect(unmarkedDiag, 'unmarked browser emits zero swipe1 diagnostic lines').toEqual([])
+      const unmarkedHaptics = await unmarked.evaluate(() => ({
+        hasHandler: typeof (window as unknown as { webkit?: { messageHandlers?: { mindPageHapticV1?: unknown } } }).webkit?.messageHandlers?.mindPageHapticV1,
+        direct: (window as unknown as { _haptic?: (k: string) => boolean })._haptic?.('light') ?? null,
+      }))
+      expect(unmarkedHaptics, 'unmarked browser has no haptic bridge and _haptic returns false').toEqual({
+        hasHandler: 'undefined',
+        direct: false,
+      })
+      if (unmarkedCdp) {
+        const clearBtn = await centerOf(unmarked, '.header .editor .buttons > .button.clear', { scroll: false })
+        await cdpTap(unmarkedCdp, clearBtn.x, clearBtn.y)
+        await expect(mindbox(unmarked), 'unmarked browser Clear tap still works with no haptic bridge').toHaveValue('')
+      }
     } finally {
       if (unmarkedCdp) await unmarkedCdp.detach().catch(() => {})
       await unmarkedCtx.close()
@@ -1126,7 +1173,7 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
   }
 })
 
-// Shared Body & Page layout runner for two-finger swipes over the live #todoer list (Part 2, 3, 4, 5).
+// Shared Body & Page layout runner for two-finger swipes and haptics over the live #todoer list (Body & Page).
 async function runTodoerTwoFingerRow(
   browser: import('@playwright/test').Browser,
   browserName: string,
@@ -1148,7 +1195,16 @@ async function runTodoerTwoFingerRow(
   await ctx.addInitScript(() => {
     Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' })
     Object.defineProperty(window, 'webkit', {
-      value: { messageHandlers: { mindPageAuthV1: { postMessage: () => Promise.resolve({ error: 'cancelled' }) } } },
+      value: {
+        messageHandlers: {
+          mindPageAuthV1: { postMessage: () => Promise.resolve({ error: 'cancelled' }) },
+          mindPageHapticV1: {
+            postMessage: (word: unknown) => {
+              ;((window as unknown as { __haptics?: unknown[] }).__haptics ??= []).push(word)
+            },
+          },
+        },
+      },
       configurable: true,
     })
   })
@@ -1164,7 +1220,11 @@ async function runTodoerTwoFingerRow(
   })
 
   const page = await ctx.newPage()
-  page.on('dialog', d => void (d.type() === 'beforeunload' ? d.accept() : d.dismiss()))
+  const dialogMessages: string[] = []
+  page.on('dialog', d => {
+    if (d.type() !== 'beforeunload') dialogMessages.push(d.message())
+    void (d.type() === 'beforeunload' ? d.accept() : d.dismiss())
+  })
   page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
   const cdp = browserName === 'chromium' ? await ctx.newCDPSession(page) : null
 
@@ -1331,6 +1391,7 @@ async function runTodoerTwoFingerRow(
       //    traverses Forward (#tw_dest) and Back ('') cleanly, restoring scroll with no todo drag/activation
       const swipeX = Math.min(pA.x, pC.x)
       await waitScrollQuiet(page)
+      await takeHaptics(page)
       // Leftward (Forward -> #tw_dest) with dy = 48, staggered finger 1 -> finger 2
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: swipeX, y: pA.y, id: 1 }] })
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: swipeX, y: pA.y, id: 1 }, { x: swipeX, y: pC.y, id: 2 }] })
@@ -1340,11 +1401,13 @@ async function runTodoerTwoFingerRow(
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [{ x: swipeX - 180, y: pC.y + 48, id: 2 }] })
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
       await waitSettledTraversal(page, '#tw_dest')
+      expect(await takeHaptics(page), `${mode}: two-finger swipe Forward emits one light`).toEqual(['light'])
 
       // Back to Entry A ('') with rightward +180, +48 drift
       const destSpot = await findReadingSpot(page)
       await cdpTwoFingerSwipe(cdp, destSpot, [{ dx: 60, dy: 16 }, { dx: 120, dy: 32 }, { dx: 180, dy: 48 }])
       await waitSettledTraversal(page, '')
+      expect(await takeHaptics(page), `${mode}: two-finger swipe Back emits one light`).toEqual(['light'])
       const scrollAfterBack = await page.evaluate(m => (m === 'page' ? window.scrollY : document.body.scrollTop), mode)
       expect(Math.abs(scrollAfterBack - aPos2), `${mode}: scroll restored after two-finger swipe over todoer`).toBeLessThanOrEqual(2)
       expect(await rowOrder(), `${mode}: todo order unchanged after swipe`).toEqual(['#tw_a', '#tw_b', '#tw_c'])
@@ -1352,6 +1415,7 @@ async function runTodoerTwoFingerRow(
 
       // 2. Early sideways grab (>= 10 px horizontal on row B) cancelled by OFF-LIST 2nd finger, then next real tap ON list and OFF list both work
       await waitScrollQuiet(page)
+      await takeHaptics(page)
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: pB.x, y: pB.y, id: 1 }] })
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: pB.x + 12, y: pB.y, id: 1 }] })
       // Premise: sideways grab actually fired (row B is chosen/dragged before finger 2 lands!)
@@ -1368,12 +1432,15 @@ async function runTodoerTwoFingerRow(
       expect(await mindbox(page).inputValue(), `${mode}: cancelled sideways grab does not select todo`).toBe('')
       expect(await dragClean(), `${mode}: no editor/drag after lifting cancelled sideways grab`).toEqual(cleanExpected)
       expect(await rowOrder()).toEqual(['#tw_a', '#tw_b', '#tw_c'])
+      expect(await takeHaptics(page), `${mode}: cancelled sideways grab emits pickup medium only`).toEqual(['medium'])
 
       // Next real tap ON the list (row B) MUST act (selects #tw_b)
       await page.touchscreen.tap(pB.x, pB.y)
       await expect(mindbox(page), `${mode}: next real tap on todo row acts after cancel`).toHaveValue('#tw_b', { timeout: 10_000 })
+      expect(await takeHaptics(page), `${mode}: plain todo row text tap stays quiet`).toEqual([])
       await page.goBack()
       await waitSettledTraversal(page, '')
+      expect(await takeHaptics(page), `${mode}: programmatic history back stays quiet`).toEqual([])
       await scrollAndRecord(page, aPos2, mode)
 
       // Repeat early sideways cancel, then next real tap OFF the list (prose item) MUST act (opens its editor)
@@ -1422,9 +1489,11 @@ async function runTodoerTwoFingerRow(
         await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
         const armedNow = await page.evaluate(() => !!(window as unknown as { _todoer_touch_watch?: { suppress_mouse?: boolean } })._todoer_touch_watch?.suppress_mouse)
         expect(armedNow, `${mode}: premise: widget pair armed mouse guard`).toBe(true)
+        await takeHaptics(page)
         await page.evaluate(() => document.getElementById('tw-probe-btn')?.click())
         await page.focus('#tw-probe-btn')
         await page.keyboard.press('Enter')
+        expect(await takeHaptics(page), `${mode}: scripted click and keyboard Enter emit zero haptics`).toEqual([])
         const probeRes = await page.evaluate(() => ({
           log: (window as unknown as { __twProbeLog?: [boolean, number][] }).__twProbeLog ?? [],
           stillArmed: !!(window as unknown as { _todoer_touch_watch?: { suppress_mouse?: boolean } })._todoer_touch_watch?.suppress_mouse,
@@ -1439,6 +1508,7 @@ async function runTodoerTwoFingerRow(
 
       // 3. Late off-list 2nd finger AFTER bin entry (even with no swipe traversal): restores row B to index 1, zero bin action
       const spot3 = (await readTodoerSpot())!
+      await takeHaptics(page)
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: spot3.pB!.x, y: spot3.pB!.y, id: 1 }] })
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spot3.pB!.x + 14, y: spot3.pB!.y, id: 1 }] })
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spot3.pB!.x + 22, y: spot3.pB!.y, id: 1 }] })
@@ -1463,15 +1533,18 @@ async function runTodoerTwoFingerRow(
       expect(await rowOrder(), `${mode}: row B restored at index 1 after bin cancel`).toEqual(['#tw_a', '#tw_b', '#tw_c'])
       expect(await page.evaluate(() => (window._item('#tw_b', true) as unknown as { text?: string })?.text ?? ''), `${mode}: #tw_b stays #todo (done bin did not act)`).toContain('#todo')
       expect(await page.evaluate(() => document.querySelector('.todoer-widget .done.bin')?.children.length ?? -1)).toBe(0)
+      expect(await takeHaptics(page), `${mode}: cancelled Done-bin drop emits pickup medium only`).toEqual(['medium'])
 
       // 4. Exclusions: real rendered <mark> tag in todo row + .dnd-row reject swipe (reusing real tag negative pattern)
       const curKey = () => page.evaluate(() => (window as unknown as { navigation: { currentEntry: { key: string } } }).navigation.currentEntry.key)
       const kBeforeExcl = await curKey()
       await waitScrollQuiet(page)
       // Real <mark> tag in row A + plain text in row C -> rejected, no tag click
+      await takeHaptics(page)
       await cdpTwoFingerSwipe(cdp, { x: mA.x, y1: mA.y, y2: spot3.pC!.y }, [{ dx: -60, dy: 0 }, { dx: -120, dy: 0 }])
       await page.waitForTimeout(150)
       expect({ key: await curKey(), query: await mindbox(page).inputValue() }, `${mode}: real <mark> in todo row rejects swipe without clicking tag`).toEqual({ key: kBeforeExcl, query: '' })
+      expect(await takeHaptics(page), `${mode}: two-finger gesture over todo tag emits nothing`).toEqual([])
 
       // Orange do-not-disturb target (.dnd-row > .list-item) rejects swipe without toggling DND off
       await page.evaluate(() => (window._item('#todoer') as unknown as { eval: (s: string) => unknown }).eval('_dnd_toggle(true)'))
@@ -1521,6 +1594,7 @@ async function runTodoerTwoFingerRow(
 
       // 6. Regular one-finger sideways drag still works afterwards (no added delay, no broken recovery)
       const spotDrag = (await readTodoerSpot())!
+      await takeHaptics(page)
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: spotDrag.pB!.x, y: spotDrag.pB!.y, id: 1 }] })
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotDrag.pB!.x + 12, y: spotDrag.pB!.y, id: 1 }] })
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotDrag.pB!.x + 18, y: spotDrag.pB!.y, id: 1 }] })
@@ -1535,6 +1609,265 @@ async function runTodoerTwoFingerRow(
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
       await expect.poll(() => page.evaluate(() => document.querySelector('.todoer-widget')?.classList.contains('dragging') ?? false), { timeout: 5_000 }).toBe(false)
       expect(await rowOrder(), `${mode}: regular one-finger sideways drag still reorders`).toEqual(['#tw_b', '#tw_a', '#tw_c'])
+      expect(await takeHaptics(page), `${mode}: one-finger sideways reorder emits pickup medium and landing light only`).toEqual(['medium', 'light'])
+
+      // 7. Page & item haptics with real CDP touches in active layout (Body or Page)
+      await page.evaluate(text => void window._create(text), [
+        '#tw_haptic_note #tw_dest [go dest](#tw_dest) [**ext**](https://example.invalid/haptic)',
+        '<!--inert-->',
+        'agent',
+        '- run `/_haptics`',
+        '<!--/inert-->',
+      ].join('\n'))
+      await waitAllSaved(page)
+      await revealAllItems(page)
+      const hNoteId = await page.evaluate(() => (window._item('#tw_haptic_note', true) as unknown as { id?: string } | null)?.id ?? null)
+      expect(hNoteId, `${mode}: #tw_haptic_note mounted`).toBeTruthy()
+      const hNoteSel = `.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${hNoteId}"]`
+
+      // 7a. Closed inert-status command copy -> silent (0 ticks) and toggles block open; live command link -> 1 light + Run dialog -> 1 light + status dialog -> 1 light
+      expect(await page.evaluate(s => document.querySelector(`${s} .inert-block`)?.classList.contains('opened') ?? null, hNoteSel), `${mode}: inert block starts closed`).toBe(false)
+      const closedCmdPt = await centerOf(page, `${hNoteSel} .inert-block > .inert-line > .inert-status code.command-link[data-command-link="/_haptics"]`)
+      await takeHaptics(page)
+      await cdpTap(cdp, closedCmdPt.x, closedCmdPt.y)
+      await expect.poll(() => page.evaluate(s => document.querySelector(`${s} .inert-block`)?.classList.contains('opened') ?? false, hNoteSel), { timeout: 10_000 }).toBe(true)
+      expect(await page.locator('.background.visible').count(), `${mode}: closed inert command copy does not open modal`).toBe(0)
+      expect(await takeHaptics(page), `${mode}: closed inert-status command copy stays silent`).toEqual([])
+
+      const liveCmdPt = await centerOf(page, `${hNoteSel} .vault-result[data-child-tags-wired] code.command-link[data-command-link="/_haptics"]`)
+      await takeHaptics(page)
+      await cdpTap(cdp, liveCmdPt.x, liveCmdPt.y)
+      await expect(page.locator('.background.visible .modal'), `${mode}: live command link opens confirmation modal`).toBeVisible({ timeout: 10_000 })
+      expect(await takeHaptics(page), `${mode}: live command link tap emits one light`).toEqual(['light'])
+
+      const runBtnPt = await centerOf(page, '.background.visible .modal .button.confirm', { scroll: false })
+      await takeHaptics(page)
+      await cdpTap(cdp, runBtnPt.x, runBtnPt.y)
+      await expect(page.locator('.background.visible .modal'), `${mode}: /_haptics status modal shows on`).toContainText('Haptics: on.', { timeout: 10_000 })
+      expect(await takeHaptics(page), `${mode}: modal confirm button tap emits one light`).toEqual(['light'])
+
+      await takeHaptics(page)
+      await page.keyboard.press('Escape')
+      await expect(page.locator('.background.visible')).toBeHidden({ timeout: 10_000 })
+      expect(await takeHaptics(page), `${mode}: Escape dismissing status modal emits nothing`).toEqual([])
+
+      // 7b. Real anchor <a href> -> 1 light + click runs
+      await page.evaluate(s => {
+        const a = document.querySelector<HTMLAnchorElement>(`${s} a[href="https://example.invalid/haptic"]`)!
+        ;(window as unknown as { __hapticAnchorClicks?: number }).__hapticAnchorClicks = 0
+        a.addEventListener('click', e => {
+          e.preventDefault()
+          const w = window as unknown as { __hapticAnchorClicks?: number }
+          w.__hapticAnchorClicks = (w.__hapticAnchorClicks ?? 0) + 1
+        })
+      }, hNoteSel)
+      const anchorPt = await centerOf(page, `${hNoteSel} a[href="https://example.invalid/haptic"] strong`)
+      await takeHaptics(page)
+      await cdpTap(cdp, anchorPt.x, anchorPt.y)
+      await expect.poll(() => page.evaluate(() => (window as unknown as { __hapticAnchorClicks?: number }).__hapticAnchorClicks ?? 0), { timeout: 5_000 }).toBe(1)
+      expect(await takeHaptics(page), `${mode}: real anchor tap emits one light`).toEqual(['light'])
+
+      // 7c. Real live tag <mark> -> 1 light + navigates MindBox
+      const tagPt = await centerOf(page, `${hNoteSel} mark[title="#tw_dest"]:not(.link)`)
+      await takeHaptics(page)
+      await cdpTap(cdp, tagPt.x, tagPt.y)
+      await expect(mindbox(page), `${mode}: live tag tap selects #tw_dest`).toHaveValue(/^#tw_dest\b/, { timeout: 10_000 })
+      expect(await takeHaptics(page), `${mode}: live tag tap emits one light`).toEqual(['light'])
+      await asUser(page, () => void window._mindbox_reset!())
+      await waitSettledTraversal(page, '')
+      await revealAllItems(page)
+
+      // 7d. Real item link mark.link -> 1 light + navigates MindBox
+      const itemLinkPt = await centerOf(page, `${hNoteSel} mark.link[title="#tw_dest"]`)
+      await takeHaptics(page)
+      await cdpTap(cdp, itemLinkPt.x, itemLinkPt.y)
+      await expect(mindbox(page), `${mode}: item link tap selects #tw_dest`).toHaveValue(/^#tw_dest\b/, { timeout: 10_000 })
+      expect(await takeHaptics(page), `${mode}: item link tap emits one light`).toEqual(['light'])
+      await asUser(page, () => void window._mindbox_reset!())
+      await waitSettledTraversal(page, '')
+      await revealAllItems(page)
+
+      // 7e. App button (.item-menu > .button.index) -> 1 light + selects item
+      const iconBtnPt = await centerOf(page, `${hNoteSel} .item-menu > .button.index`)
+      await takeHaptics(page)
+      await cdpTap(cdp, iconBtnPt.x, iconBtnPt.y)
+      await expect(mindbox(page), `${mode}: .button.index tap selects item`).toHaveValue('#tw_haptic_note', { timeout: 10_000 })
+      expect(await takeHaptics(page), `${mode}: app button tap emits one light`).toEqual(['light'])
+      await asUser(page, () => void window._mindbox_reset!())
+      await waitSettledTraversal(page, '')
+      await revealAllItems(page)
+
+      // 7f. Active-layout scroll cancels pending tap (0 px finger travel), two-finger overlap (both lift orders), real touchCancel
+      const negBtnPt = await centerOf(page, `${hNoteSel} .item-menu > .button.index`)
+      await takeHaptics(page)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: negBtnPt.x, y: negBtnPt.y, id: 1 }] })
+      const scrolledBy = await page.evaluate(
+        m =>
+          new Promise<number>(resolve => {
+            const before = m === 'page' ? window.scrollY : document.body.scrollTop
+            const max = m === 'page' ? document.documentElement.scrollHeight - window.innerHeight : document.body.scrollHeight - document.body.clientHeight
+            const delta = before + 30 <= max ? 30 : -30
+            if (m === 'page') window.scrollBy(0, delta)
+            else document.body.scrollTop = before + delta
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve((m === 'page' ? window.scrollY : document.body.scrollTop) - before)))
+          }),
+        mode,
+      )
+      expect(Math.abs(scrolledBy), `${mode}: active layout scroller moved during pending touch`).toBeGreaterThan(5)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await page.waitForTimeout(40)
+      expect(await takeHaptics(page), `${mode}: active-layout scroll cancels pending tap`).toEqual([])
+      if ((await mindbox(page).inputValue()) !== '') {
+        await asUser(page, () => void window._mindbox_reset!())
+        await waitSettledTraversal(page, '')
+      }
+      await revealAllItems(page)
+
+      const ensureNegBtn = async () => {
+        if (await page.locator('.container.editing').count()) {
+          await page.keyboard.press('Escape')
+          await expect(page.locator('.container.editing')).toHaveCount(0, { timeout: 5_000 })
+        }
+        if ((await mindbox(page).inputValue()) !== '') {
+          await asUser(page, () => void window._mindbox_reset!())
+          await waitSettledTraversal(page, '')
+        }
+        await revealAllItems(page)
+        return centerOf(page, `${hNoteSel} .item-menu > .button.index`)
+      }
+
+      const negBtnPt2 = await ensureNegBtn()
+      const otherY = negBtnPt2.y + 80 < 780 ? negBtnPt2.y + 80 : negBtnPt2.y - 80
+      await takeHaptics(page)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: negBtnPt2.x, y: negBtnPt2.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: negBtnPt2.x, y: negBtnPt2.y, id: 1 }, { x: negBtnPt2.x, y: otherY, id: 2 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [{ x: negBtnPt2.x, y: negBtnPt2.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await page.waitForTimeout(40)
+      expect(await takeHaptics(page), `${mode}: 2-finger overlap (lift 2 then 1) emits nothing`).toEqual([])
+
+      const negBtnPt3 = await ensureNegBtn()
+      const otherY3 = negBtnPt3.y + 80 < 780 ? negBtnPt3.y + 80 : negBtnPt3.y - 80
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: negBtnPt3.x, y: negBtnPt3.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: negBtnPt3.x, y: negBtnPt3.y, id: 1 }, { x: negBtnPt3.x, y: otherY3, id: 2 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [{ x: negBtnPt3.x, y: otherY3, id: 2 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await page.waitForTimeout(40)
+      expect(await takeHaptics(page), `${mode}: 2-finger overlap (lift 1 then 2) emits nothing`).toEqual([])
+
+      const negBtnPt4 = await ensureNegBtn()
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: negBtnPt4.x, y: negBtnPt4.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] })
+      await page.waitForTimeout(40)
+      expect(await takeHaptics(page), `${mode}: real touchCancel emits nothing`).toEqual([])
+
+      // 7g. Todo Done button (refused -> light only; accepted -> success only) and Done bin drop -> medium + success
+      await asUser(page, q => void (window._item(q, true) as unknown as { select: () => boolean }).select(), '#tw_c')
+      await expect(mindbox(page)).toHaveValue('#tw_c')
+      await expect(page.locator('.todoer-bin-buttons > button.done')).toBeVisible({ timeout: 10_000 })
+      const twCId = await page.evaluate(() => (window._item('#tw_c', true) as unknown as { id?: string } | null)?.id ?? null)
+      expect(twCId).toBeTruthy()
+      await page.locator(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${twCId}"] .item`).click()
+      const twCEd = page.locator(`#textarea-${twCId}`)
+      await expect(twCEd).toBeVisible({ timeout: 10_000 })
+      await twCEd.fill((await twCEd.inputValue()) + ' unsaved_draft')
+      const doneBtnPt = await centerOf(page, '.todoer-bin-buttons > button.done', { scroll: false })
+      dialogMessages.length = 0
+      await takeHaptics(page)
+      await cdpTap(cdp, doneBtnPt.x, doneBtnPt.y)
+      await expect.poll(() => dialogMessages.length, { message: `${mode}: refused Done tap triggers refusal alert`, timeout: 10_000 }).toBeGreaterThan(0)
+      expect(await page.evaluate(() => (window._item('#tw_c', true) as unknown as { text?: string } | null)?.text ?? ''), `${mode}: refused Done leaves #tw_c as #todo`).toContain('#todo')
+      expect(await takeHaptics(page), `${mode}: refused Done tap emits light only`).toEqual(['light'])
+      await twCEd.focus()
+      await page.keyboard.press('Escape')
+      if (await page.locator('.background.visible .modal .button.confirm').isVisible({ timeout: 1_500 }).catch(() => false)) {
+        await page.locator('.background.visible .modal .button.confirm').click()
+      }
+      await expect(twCEd).toBeHidden({ timeout: 10_000 })
+      await expect(page.locator('.todoer-bin-buttons > button.done')).toBeVisible({ timeout: 10_000 })
+      const doneBtnPt2 = await centerOf(page, '.todoer-bin-buttons > button.done', { scroll: false })
+      await takeHaptics(page)
+      await cdpTap(cdp, doneBtnPt2.x, doneBtnPt2.y)
+      await expect.poll(() => page.evaluate(id => (window._item(id, true) as unknown as { text?: string } | null)?.text ?? '', twCId!), { timeout: 10_000 }).not.toContain('#todo')
+      expect(await takeHaptics(page), `${mode}: accepted Done tap emits success only`).toEqual(['success'])
+      await waitAllSaved(page)
+
+      // Done bin drop on #tw_a (currently row 1 after #tw_b, #tw_a) -> ['medium', 'success']
+      await asUser(page, () => void window._mindbox_reset!())
+      await waitSettledTraversal(page, '')
+      await scrollAndRecord(page, aPos2, mode)
+      await expect.poll(rowOrder, { timeout: 10_000 }).toEqual(['#tw_b', '#tw_a'])
+      const spotDone = (await readTodoerSpot())!
+      expect(spotDone?.pB, `${mode}: #tw_a row point for Done bin drop`).toBeTruthy()
+      await takeHaptics(page)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: spotDone.pB!.x, y: spotDone.pB!.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotDone.pB!.x + 14, y: spotDone.pB!.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: spotDone.pB!.x + 22, y: spotDone.pB!.y, id: 1 }] })
+      await expect.poll(() => page.evaluate(() => document.querySelector('.todoer-widget')?.classList.contains('dragging') ?? false), { timeout: 5_000 }).toBe(true)
+      const doneGeom = await page.evaluate(() => {
+        const l = document.querySelector<HTMLElement>('.todoer-widget .list')?.getBoundingClientRect()
+        const b = document.querySelector<HTMLElement>('.todoer-widget .done.bin')?.getBoundingClientRect()
+        return l && b && b.width > 0
+          ? { wakeX: Math.round(l.left + 30), doneX: Math.round(b.left + b.width / 2), doneY: Math.round(b.top + b.height / 2) }
+          : null
+      })
+      expect(doneGeom).toBeTruthy()
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: doneGeom!.wakeX, y: spotDone.pB!.y, id: 1 }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: doneGeom!.doneX, y: doneGeom!.doneY, id: 1 }] })
+      await expect.poll(() => page.evaluate(() => document.querySelector('.todoer-widget .done.bin')?.children.length ?? 0), { timeout: 5_000 }).toBe(1)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await expect.poll(() => page.evaluate(() => document.querySelector('.todoer-widget')?.classList.contains('dragging') ?? false), { timeout: 5_000 }).toBe(false)
+      await expect.poll(() => page.evaluate(() => (window._item('#tw_a', true) as unknown as { text?: string } | null)?.text ?? ''), { timeout: 10_000 }).not.toContain('#todo')
+      expect(await takeHaptics(page), `${mode}: Done bin drop emits medium and success only`).toEqual(['medium', 'success'])
+      await waitAllSaved(page)
+
+      // 7h. Real remote Firestore update (remotely completing #tw_b using #tw_c's saved #done cipher) -> silent
+      const remoteIds = await page.evaluate(() => {
+        const items = window.__items as unknown as { label?: string; savedId?: string; id?: string }[]
+        return {
+          doneDocId: items.find(i => i.label === '#tw_c')?.savedId ?? null,
+          targetDocId: items.find(i => i.label === '#tw_b')?.savedId ?? null,
+        }
+      })
+      expect(remoteIds.doneDocId && remoteIds.targetDocId).toBeTruthy()
+      await takeHaptics(page)
+      const doneSnap = await firestore().collection('items').doc(remoteIds.doneDocId!).get()
+      await firestore().collection('items').doc(remoteIds.targetDocId!).update({
+        cipher: doneSnap.data()!.cipher,
+        time: Date.now() + 5000,
+      })
+      await expect.poll(
+        () => page.evaluate(docId => (window.__items as unknown as { savedId?: string; text?: string }[]).find(i => i.savedId === docId)?.text ?? '', remoteIds.targetDocId!),
+        { message: `${mode}: remote Firestore update arrived`, timeout: 15_000 },
+      ).not.toContain('#todo')
+      expect(await takeHaptics(page), `${mode}: real remote Firestore update emits nothing`).toEqual([])
+
+      // 7i. /_haptics off silences real taps and _haptic(); bare status, invalid arg, /_haptics on restores
+      const offMsg = await page.evaluate(() => window._create('/_haptics off', { command: true, return_alerts: true }))
+      expect(offMsg).toBe('Haptics: off.')
+      expect(await page.evaluate(() => localStorage.getItem('mindpage_haptics'))).toBe('off')
+      await revealAllItems(page)
+      const mutedBtnPt = await centerOf(page, `${hNoteSel} .item-menu > .button.index`)
+      await takeHaptics(page)
+      await cdpTap(cdp, mutedBtnPt.x, mutedBtnPt.y)
+      await expect(mindbox(page), `${mode}: muted tap still selects item`).toHaveValue('#tw_haptic_note', { timeout: 10_000 })
+      expect(await page.evaluate(() => (window as unknown as { _haptic?: (k: string) => boolean })._haptic?.('light') ?? null), `${mode}: muted _haptic returns false`).toBe(false)
+      expect(await takeHaptics(page), `${mode}: muted real tap and _haptic emit nothing`).toEqual([])
+      expect(await page.evaluate(() => window._create('/_haptics', { command: true, return_alerts: true }))).toBe('Haptics: off.')
+      expect(await page.evaluate(() => window._create('/_haptics bogus', { command: true, return_alerts: true }))).toBe('Use /_haptics, /_haptics on, or /_haptics off.')
+      expect(await page.evaluate(() => localStorage.getItem('mindpage_haptics'))).toBe('off')
+      expect(await page.evaluate(() => window._create('/_haptics on', { command: true, return_alerts: true }))).toBe('Haptics: on.')
+      expect(await page.evaluate(() => localStorage.getItem('mindpage_haptics'))).toBeNull()
+      await asUser(page, () => void window._mindbox_reset!())
+      await waitSettledTraversal(page, '')
+      await revealAllItems(page)
+      const proseId = await page.evaluate(() => (window._item('#tw_prose', true) as unknown as { id?: string } | null)?.id ?? null)
+      const unmutedBtnPt = await centerOf(page, `.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${proseId}"] .item-menu > .button.index`)
+      await takeHaptics(page)
+      await cdpTap(cdp, unmutedBtnPt.x, unmutedBtnPt.y)
+      await expect(mindbox(page), `${mode}: unmuted tap selects #tw_prose`).toHaveValue('#tw_prose', { timeout: 10_000 })
+      expect(await takeHaptics(page), `${mode}: unmuted real tap emits one light`).toEqual(['light'])
+      expect(await page.evaluate(() => window._scroller_mode), `${mode}: layout mode preserved`).toBe(mode)
     } else {
       // WebKit (E2E_WEBKIT=1): exercises real Safari-mode Sortable 1.15.0 (touchstart path, supportPointer=false),
       // separating clean first real taps (on list and off list, with NO intervening synthetic click!) from
@@ -1630,6 +1963,40 @@ async function runTodoerTwoFingerRow(
         scriptedClicks: 1,
         stillArmedAfterScripted: true,
       })
+      // WebKit haptics checks that do not require CDP multi-touch: direct bridge, scripted/keyboard silence, remote update, /_haptics command & mute
+      await takeHaptics(page)
+      expect(await page.evaluate(() => (window as unknown as { _haptic?: (k: string) => boolean })._haptic?.('light') ?? null), `WebKit ${mode}: _haptic posts when on`).toBe(true)
+      expect(await takeHaptics(page), `WebKit ${mode}: direct _haptic posts light`).toEqual(['light'])
+      await page.evaluate(() => {
+        const b = document.createElement('button')
+        b.id = 'wk-haptic-probe'
+        b.textContent = 'probe'
+        document.body.appendChild(b)
+        b.click()
+        b.focus()
+      })
+      await page.keyboard.press('Enter')
+      await page.evaluate(() => document.getElementById('wk-haptic-probe')?.remove())
+      expect(await takeHaptics(page), `WebKit ${mode}: scripted click and keyboard Enter stay silent`).toEqual([])
+
+      expect(await page.evaluate(() => window._create('/_haptics', { command: true, return_alerts: true }))).toBe('Haptics: on.')
+      expect(await page.evaluate(() => window._create('/_haptics off', { command: true, return_alerts: true }))).toBe('Haptics: off.')
+      expect(await page.evaluate(() => (window as unknown as { _haptic?: (k: string) => boolean })._haptic?.('light') ?? null)).toBe(false)
+      expect(await takeHaptics(page), `WebKit ${mode}: muted _haptic posts nothing`).toEqual([])
+      expect(await page.evaluate(() => window._create('/_haptics', { command: true, return_alerts: true }))).toBe('Haptics: off.')
+      expect(await page.evaluate(() => window._create('/_haptics bogus', { command: true, return_alerts: true }))).toBe('Use /_haptics, /_haptics on, or /_haptics off.')
+      expect(await page.evaluate(() => window._create('/_haptics on', { command: true, return_alerts: true }))).toBe('Haptics: on.')
+      expect(await page.evaluate(() => (window as unknown as { _haptic?: (k: string) => boolean })._haptic?.('light') ?? null)).toBe(true)
+      expect(await takeHaptics(page), `WebKit ${mode}: unmuted _haptic posts light`).toEqual(['light'])
+
+      // Real remote Firestore deletion stays silent in WebKit too
+      const wkRemoteId = await page.evaluate(() => (window._item('#tw_c', true) as unknown as { saved_id?: string } | null)?.saved_id ?? null)
+      expect(wkRemoteId).toBeTruthy()
+      await takeHaptics(page)
+      await firestore().collection('items').doc(wkRemoteId!).delete()
+      await expect.poll(() => page.evaluate(() => !!window._item('#tw_c', true)), { timeout: 15_000 }).toBe(false)
+      expect(await takeHaptics(page), `WebKit ${mode}: remote Firestore update stays silent`).toEqual([])
+
       expect(await page.evaluate(() => window._scroller_mode)).toBe(mode)
     }
 

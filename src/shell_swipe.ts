@@ -37,7 +37,7 @@ export type SwipeObserver = {
 }
 export type NavEntryLike = { readonly key?: unknown; readonly index?: unknown; readonly url?: unknown; readonly sameDocument?: unknown }
 export type NavigationLike = { readonly currentEntry?: NavEntryLike | null; readonly entries?: () => readonly NavEntryLike[]; readonly traverseTo?: (key: string) => { committed?: Promise<unknown>; finished?: Promise<unknown> } | undefined }
-export type ShellSwipeDeps = { readonly win: Window; readonly doc: Document; readonly getContentRoot: () => HTMLElement | null; readonly canSwipe?: () => boolean; readonly getEntryToken: () => string; readonly now?: () => number; readonly getRouteRefusal?: () => RouteSwipeRefusal | null; readonly observer?: SwipeObserver | null }
+export type ShellSwipeDeps = { readonly win: Window; readonly doc: Document; readonly getContentRoot: () => HTMLElement | null; readonly canSwipe?: () => boolean; readonly getEntryToken: () => string; readonly now?: () => number; readonly getRouteRefusal?: () => RouteSwipeRefusal | null; readonly observer?: SwipeObserver | null; readonly onCommit?: () => void }
 export type ShellSwipeController = { readonly traverse: (direction: number) => boolean; readonly destroy: () => void }
 
 export const SWIPE = Object.freeze({
@@ -195,7 +195,7 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     | { readonly kind: 'end'; readonly time: number; readonly arr: number; readonly te: TouchEvent; readonly end: TouchSample; readonly remId: number; readonly remTarget: EventTarget }
   let state: SwipeState = IDLE_SWIPE_STATE, startToken: string | null = null, startScroll: number[] | null = null, oneHadSel = false
   let pairTargets: PairTargets | null = null, pending: PendingHalf | null = null
-  let busyId = 0, nextBusyId = 0, composing = false, lastScrollTime = -Infinity
+  let busyId = 0, nextBusyId = 0, destroyed = false, composing = false, lastScrollTime = -Infinity
   const dropStart = () => { startToken = null; startScroll = null; pairTargets = null }
   const flushPending = (forInterrupt: boolean) => {
     const p = pending
@@ -264,12 +264,18 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     try {
       const res = nav.traverseTo(targetKey)
       const c = isPromiseLike(res?.committed) ? res.committed : null, f = isPromiseLike(res?.finished) ? res.finished : null
-      let settle: ((r: SwipeReason) => void) | null = null, done = false
+      let settle: ((r: SwipeReason) => void) | null = null, done = false, committedDone = false
       if (fromPair && obs) safe(() => { settle = obs.onTraverseIssued?.() ?? null })
       const report = (r: SwipeReason) => { if (!done) { done = true; if (settle) safe(() => settle!(r)) } }
+      const onCommit = () => {
+        if (committedDone || !fromPair || destroyed || busyId !== id || doc.visibilityState !== 'visible') return
+        if ((win as unknown as { navigation?: NavigationLike }).navigation?.currentEntry?.key !== targetKey) return
+        committedDone = true
+        safe(() => deps.onCommit?.())
+      }
       const onRej = () => { release(); report('trav_rej') }
       const onFin = () => { release(); let same = false; if (settle && token !== null) safe(() => { same = deps.getEntryToken() === token }); report(same ? 'trav_same' : 'trav_fin') }
-      c?.then(undefined, onRej)
+      c?.then(onCommit, onRej)
       if (f) f.then(onFin, onRej)
       else if (c) c.then(onFin, onRej)
       else { release(); report('trav_unk') }
@@ -387,5 +393,5 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
   ]
   if (win.visualViewport) binds.push([win.visualViewport, 'scroll', onScrollOrScale('vp_scroll'), pa], [win.visualViewport, 'resize', onScrollOrScale('vp_resize'), pa])
   for (const [t, ev, fn, opt] of binds) t.addEventListener(ev, fn, opt)
-  return { traverse: (direction: number) => runTraverse(direction), destroy() { for (const [t, ev, fn, opt] of binds) t.removeEventListener(ev, fn, opt); busyId = 0; closeAttempt('end', 'reset_end') } }
+  return { traverse: (direction: number) => runTraverse(direction), destroy() { destroyed = true; for (const [t, ev, fn, opt] of binds) t.removeEventListener(ev, fn, opt); busyId = 0; closeAttempt('end', 'reset_end') } }
 }

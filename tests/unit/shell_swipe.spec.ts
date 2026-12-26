@@ -2963,3 +2963,178 @@ test('controller split-half join: reversed order, independent boundaries, guard 
     }
   })
 })
+
+test('onCommit fires once on committed fulfillment for fromPair only while current, visible, and at targetKey', async () => {
+  class CommitTarget {
+    listeners = new Map<string, EventListener[]>()
+    addEventListener(type: string, fn: EventListener) {
+      const list = this.listeners.get(type) ?? []
+      list.push(fn)
+      this.listeners.set(type, list)
+    }
+    removeEventListener(type: string, fn: EventListener) {
+      const list = this.listeners.get(type)
+      if (list) this.listeners.set(type, list.filter(x => x !== fn))
+    }
+    emit(type: string, ev: Record<string, unknown>) {
+      for (const fn of [...(this.listeners.get(type) ?? [])]) fn({ type, ...ev } as unknown as Event)
+    }
+  }
+  const hadElement = 'Element' in globalThis
+  const prevElement = (globalThis as Record<string, unknown>).Element
+  if (!hadElement) (globalThis as Record<string, unknown>).Element = class Element {}
+  try {
+    const makeCommitEnv = () => {
+      let clock = 1000
+      let curKey = 'k1'
+      let curIdx = 1
+      let commits = 0
+      let mode: 'advance' | 'unchanged' | 'missing' | 'throw' | 'reject-both' | 'split-reject-fin' | 'hold' = 'advance'
+      let resolveHeld: (() => void) | null = null
+      let advanceHeld = true
+      const el = Object.assign(new (globalThis as unknown as { Element: new () => object }).Element(), {
+        isConnected: true, parentElement: null, scrollWidth: 390, clientWidth: 390,
+        closest: () => null, _inRoot: true,
+      })
+      const root = { contains: (n: unknown) => !!(n as { _inRoot?: boolean })?._inRoot } as unknown as HTMLElement
+      const doc = Object.assign(new CommitTarget(), {
+        visibilityState: 'visible',
+        body: { scrollLeft: 0, scrollTop: 0 },
+        documentElement: { scrollLeft: 0, scrollTop: 0 },
+      })
+      const entries = [
+        { key: 'k0', index: 0, url: 'https://olcan.com/', sameDocument: true },
+        { key: 'k1', index: 1, url: 'https://olcan.com/#cur', sameDocument: true },
+        { key: 'k2', index: 2, url: 'https://olcan.com/#fwd', sameDocument: true },
+      ]
+      const nav: NavigationLike = {
+        get currentEntry() { return { key: curKey, index: curIdx } },
+        entries: () => entries,
+        traverseTo: (key: string) => {
+          const target = entries.find(e => e.key === key)
+          if (mode === 'throw') throw new Error('boom')
+          if (mode === 'missing') {
+            if (target) { curKey = target.key; curIdx = target.index }
+            return { finished: Promise.resolve() }
+          }
+          if (mode === 'reject-both') {
+            return { committed: Promise.reject(new Error('c')), finished: Promise.reject(new Error('f')) }
+          }
+          if (mode === 'split-reject-fin') {
+            if (target) { curKey = target.key; curIdx = target.index }
+            return { committed: Promise.resolve(), finished: Promise.reject(new Error('f')) }
+          }
+          if (mode === 'hold') {
+            const p = new Promise<void>(r => {
+              resolveHeld = () => {
+                if (advanceHeld && target) { curKey = target.key; curIdx = target.index }
+                r()
+              }
+            })
+            return { committed: p, finished: p }
+          }
+          if (mode === 'advance' && target) { curKey = target.key; curIdx = target.index }
+          return { committed: Promise.resolve(), finished: Promise.resolve() }
+        },
+      }
+      const win = Object.assign(new CommitTarget(), {
+        location: { origin: 'https://olcan.com' },
+        navigation: nav,
+        visualViewport: Object.assign(new CommitTarget(), { offsetLeft: 0, offsetTop: 0, scale: 1 }),
+          scrollX: 0, scrollY: 0,
+          getSelection: () => ({ isCollapsed: true }),
+          getComputedStyle: () => ({ overflowX: 'visible' }),
+        })
+        const ctrl = createShellSwipeController({
+          win: win as unknown as Window,
+          doc: doc as unknown as Document,
+          getContentRoot: () => root,
+          canSwipe: () => true,
+          getEntryToken: () => `${curKey}:${curIdx}`,
+          now: () => clock,
+          onCommit: () => { commits++ },
+        })
+        const swipe = (dir: -1 | 1) => {
+          const dx = dir === -1 ? 90 : -90
+          const a0 = { identifier: 1, clientX: 150, clientY: 200, target: el }
+          const b0 = { identifier: 2, clientX: 150, clientY: 260, target: el }
+          win.emit('touchstart', { isTrusted: true, timeStamp: clock, touches: [a0, b0], changedTouches: [a0, b0] })
+          clock += 40
+          const a1 = { identifier: 1, clientX: 150 + dx, clientY: 200, target: el }
+          const b1 = { identifier: 2, clientX: 150 + dx, clientY: 260, target: el }
+          win.emit('touchmove', { isTrusted: true, timeStamp: clock, touches: [a1, b1] })
+          clock += 20
+          win.emit('touchend', { isTrusted: true, timeStamp: clock, touches: [], changedTouches: [a1, b1] })
+          clock += 100
+        }
+        const flush = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve() }
+        return {
+          win, doc, ctrl, swipe, flush,
+          takeCommits: () => { const n = commits; commits = 0; return n },
+          setMode: (m: typeof mode) => { mode = m },
+          resetPos: () => { curKey = 'k1'; curIdx = 1 },
+          release: (adv = true) => { advanceHeld = adv; resolveHeld?.(); resolveHeld = null },
+        }
+      }
+
+      // 1. Positive pair advancing to targetKey fires once
+      const e = makeCommitEnv()
+      e.swipe(-1)
+      await e.flush()
+      expect(e.takeCommits()).toBe(1)
+
+      // 2. Unchanged currentEntry stays silent
+      e.resetPos(); e.setMode('unchanged')
+      e.swipe(-1)
+      await e.flush()
+      expect(e.takeCommits()).toBe(0)
+
+      // 3. Missing committed, throw, and rejected committed stay silent
+      for (const bad of ['missing', 'throw', 'reject-both'] as const) {
+        e.resetPos(); e.setMode(bad)
+        e.swipe(-1)
+        await e.flush()
+        expect(e.takeCommits(), bad).toBe(0)
+      }
+
+      // 4. Split commit/finish: committed fires once, later finished rejection leaves cue alone
+      e.resetPos(); e.setMode('split-reject-fin')
+      e.swipe(-1)
+      await e.flush()
+      expect(e.takeCommits()).toBe(1)
+
+      // 5. Programmatic traverse stays silent even when targetKey advances
+      e.resetPos(); e.setMode('advance')
+      expect(e.ctrl.traverse(-1)).toBe(true)
+      await e.flush()
+      expect(e.takeCommits()).toBe(0)
+
+      // 6. Held committed resolved while hidden stays silent
+      e.resetPos(); e.setMode('hold')
+      e.swipe(-1)
+      e.doc.visibilityState = 'hidden'
+      e.release(true)
+      await e.flush()
+      expect(e.takeCommits()).toBe(0)
+      e.doc.visibilityState = 'visible'
+
+      // 7. Held committed resolved after pagehide (stale busyId) stays silent
+      e.resetPos(); e.setMode('hold')
+      e.swipe(-1)
+      e.win.emit('pagehide', {})
+      e.release(true)
+      await e.flush()
+      expect(e.takeCommits()).toBe(0)
+
+      // 8. Held committed resolved after destroy() stays silent
+      e.resetPos(); e.setMode('hold')
+      e.swipe(-1)
+      e.ctrl.destroy()
+      e.release(true)
+      await e.flush()
+      expect(e.takeCommits()).toBe(0)
+    } finally {
+      if (!hadElement) delete (globalThis as Record<string, unknown>).Element
+      else (globalThis as Record<string, unknown>).Element = prevElement
+    }
+})

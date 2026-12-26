@@ -890,13 +890,13 @@
           </button>
         {/if}
         {#if cancel}
-          <div class="button cancel" class:lit={lit == 'cancel'} on:mousedown={_onCancel} on:touchend={_onCancel}>
+          <div class="button cancel" data-haptic="tap" class:lit={lit == 'cancel'} on:mousedown={_onCancel} on:touchend={_onCancel}>
             {cancel}
           </div>
         {/if}
         {#if extra}
           <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div class="button extra" class:lit={lit == 'extra'} on:mousedown={_onExtra} on:touchend={_onExtra}>
+          <div class="button extra" data-haptic="tap" class:lit={lit == 'extra'} on:mousedown={_onExtra} on:touchend={_onExtra}>
             {extra}
           </div>
         {/if}
@@ -904,6 +904,7 @@
           <div
             class="button confirm"
             class:enabled
+            data-haptic={enabled ? 'tap' : 'off'}
             class:lit={lit == 'confirm'}
             on:mousedown={_onConfirm}
             on:touchend={_onConfirm}

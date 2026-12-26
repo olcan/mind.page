@@ -611,6 +611,7 @@
         if (!editItemMark) {
           editItemMark = document.createElement('div')
           editItemMark.className = 'item-mark'
+          editItemMark.setAttribute('data-haptic', 'tap')
           editItemMark.addEventListener('mousedown', onEditItemMarkMouseDown)
           editItemMark.addEventListener('click', onEditItemMarkClick)
         }
@@ -3034,42 +3035,42 @@
     {#if editing}
       <div class="edit-menu" use:itemMarkEdit>
         {#if runnable}
-          <div class="button run" on:click={onRunClick}>run</div>
+          <div class="button run" data-haptic="tap" on:click={onRunClick}>run</div>
         {/if}
         {#if editable}
-          <div class="button save" on:click={onSaveClick}>save</div>
+          <div class="button save" data-haptic="tap" on:click={onSaveClick}>save</div>
         {/if}
         {#if pushable}
-          <div class="button push" on:click={onPushClick}>
+          <div class="button push" data-haptic="tap" on:click={onPushClick}>
             <img src="/arrow.up.svg" alt="push" title="push" />
             <!-- <span class="optional-label">push</span> -->
           </div>
         {/if}
         {#if source && labelUnique}
-          <div class="button update" on:click={onUpdateClick}>
+          <div class="button update" data-haptic="tap" on:click={onUpdateClick}>
             <img src="/arrow.down.svg" alt="update" title="update" />
             <!-- <span class="optional-label">update</span> -->
           </div>
         {/if}
         {#if source}
-          <div class="button source" on:click={onSourceClick}>
+          <div class="button source" data-haptic="tap" on:click={onSourceClick}>
             <img src="/external-link.svg" alt={path} title={path} />
             <span class="optional-label">{path}</span>
           </div>
         {/if}
         {#if editable}
-          <div class="button image" on:click={onImageClick}>
+          <div class="button image" data-haptic="tap" on:click={onImageClick}>
             <img src="/photo.fill.svg" alt="+img" title="+img" />
             <!-- <span class="optional-label">img</span> -->
           </div>
         {/if}
-        <div class="button cancel" on:click={onCancelClick}>close</div>
+        <div class="button cancel" data-haptic="tap" on:click={onCancelClick}>close</div>
         {#if !fixed}
-          <div class="button delete" on:click={onDeleteClick}>delete</div>
+          <div class="button delete" data-haptic="tap" on:click={onDeleteClick}>delete</div>
         {/if}
         {#if running || acting}
           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-          <div class="running-mark" class:noted={runningNote} use:runningMark on:mousedown|preventDefault on:click={onRunningMarkClick}></div>
+          <div class="running-mark" data-haptic="tap" class:noted={runningNote} use:runningMark on:mousedown|preventDefault on:click={onRunningMarkClick}></div>
         {/if}
       </div>
 
@@ -3114,10 +3115,10 @@
     {:else}
       <div class="item-menu">
         {#if runnable}
-          <div class="button run" on:click={onRunClick}>run</div>
+          <div class="button run" data-haptic="tap" on:click={onRunClick}>run</div>
         {/if}
         <!-- (the running mark and item code's .item-mark come after the digits, which stay the number's first child, and are shown before them by their order; their clicks are told from the number's in onIndexClick) -->
-        <div class="button index" class:leader class:matching class:reserved={menuDigits(index) > 0} style:--index-digits={menuDigits(index)} use:itemMarkIndex on:click={onIndexClick}>
+        <div class="button index" data-haptic="tap" class:leader class:matching class:reserved={menuDigits(index) > 0} style:--index-digits={menuDigits(index)} use:itemMarkIndex on:click={onIndexClick}>
           {index + 1}{#if running || acting}<span class="running-mark" class:noted={runningNote} use:runningMark></span>{/if}
         </div>
         <!-- (the state circles: the menu's last child, shown before the number by its order. no listener of their own: their presses and clicks are told from the item's by these two elements, see ownStateMark) -->

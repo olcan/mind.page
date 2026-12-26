@@ -1548,9 +1548,9 @@
     <!-- we cancel the click at the parent (.buttons), which works if it doesn't shrink during the click -->
     <div class="buttons" class:focused on:click={cancel}>
       <!-- on:mousedown keeps focus on textarea and generally works better (e.g. allows us to refocus on iOS without going outside of scope of click handler) but we have to cancel subsequent click to avoid side effects (e.g. focus going back to editor after creating a new item) -->
-      <div class="button create" on:mousedown={onCreate}>create</div>
-      <div class="button image" on:mousedown={onImage}>+img</div>
-      <div class="button clear" class:clearable={text.length} on:mousedown={onClear}>clear</div>
+      <div class="button create" data-haptic="tap" on:mousedown={onCreate}>create</div>
+      <div class="button image" data-haptic="tap" on:mousedown={onImage}>+img</div>
+      <div class="button clear" class:clearable={text.length} data-haptic={text.length ? 'tap' : 'off'} on:mousedown={onClear}>clear</div>
     </div>
   {/if}
 </div>

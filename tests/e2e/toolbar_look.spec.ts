@@ -493,6 +493,22 @@ test('Page mode toolbar lift: placed bounds, real sparkle lifecycle, drag hide/r
     hasTouch: true,
     userAgent: PHONE_UA,
   })
+  await context.addInitScript(() => {
+    const w = window as unknown as {
+      webkit?: { messageHandlers?: Record<string, unknown> }
+      __haptics?: unknown[]
+    }
+    const handlers = { ...(w.webkit?.messageHandlers ?? {}) }
+    handlers.mindPageHapticV1 = {
+      postMessage: (word: unknown) => {
+        ;(w.__haptics ??= []).push(word)
+      },
+    }
+    Object.defineProperty(window, 'webkit', {
+      value: { ...(w.webkit ?? {}), messageHandlers: handlers },
+      configurable: true,
+    })
+  })
   const page = await context.newPage()
   const pageErrors: string[] = []
   let reloading = false
@@ -1325,13 +1341,19 @@ test('Page mode toolbar lift: placed bounds, real sparkle lifecycle, drag hide/r
       path: resolve(SHOTS_DIR, `s4_pair_page_${browserName}.png`),
       clip: { x: 0, y: Math.max(0, pagePair.barBox.top - 52), width: 669, height: 100 },
     })
+    const takePageHaptics = () =>
+      page.evaluate(() => ((window as unknown as { __haptics?: unknown[] }).__haptics ?? []).splice(0))
+    expect(await page.evaluate(() => (window as any)._scroller_mode ?? null), 'Page mode active for keyboard bar haptics').toBe('page')
     // Trusted tap on the 12 px gap changes nothing and keeps focus
+    await takePageHaptics()
     await page.touchscreen.tap(pagePair.gap.x, pagePair.gap.y)
     await expect(mindbox(page), 'Page mode: gap tap keeps MindBox value').toHaveValue('keep/ me')
     await expect(mindbox(page), 'Page mode: gap tap keeps MindBox focus').toBeFocused()
+    expect(await takePageHaptics(), 'Page mode: trusted tap on 12 px keyboard bar gap emits zero haptics').toEqual([])
     // Fresh typing + trusted Clear empties box, keeps focus, and supports native undo; empty Clear is a no-op
     await page.keyboard.type(' ok')
     await expect(mindbox(page)).toHaveValue('keep/ ok me')
+    expect(await takePageHaptics(), 'Page mode: hardware keyboard typing emits zero haptics').toEqual([])
     await page.evaluate(() => {
       const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
       const undos: string[] = []
@@ -1341,8 +1363,12 @@ test('Page mode toolbar lift: placed bounds, real sparkle lifecycle, drag hide/r
       ta.addEventListener('input', onIn)
       ;(window as any).__pl_undo_probe = { undos, stop: () => ta.removeEventListener('input', onIn) }
     })
+    await takePageHaptics()
     await page.touchscreen.tap(pagePair.clear.x, pagePair.clear.y)
     await expect(mindbox(page), 'Page mode: trusted Clear empties MindBox after fresh typing').toHaveValue('')
+    if (browserName === 'chromium') {
+      expect(await takePageHaptics(), 'Page mode: trusted Clear tap emits one light').toEqual(['light'])
+    }
     await expect(mindbox(page), 'Page mode: MindBox keeps focus after Clear').toBeFocused()
     await page.keyboard.press('ControlOrMeta+z')
     const pageFreshUndos = await page.evaluate(() => {
@@ -1381,7 +1407,11 @@ test('Page mode toolbar lift: placed bounds, real sparkle lifecycle, drag hide/r
     const pairTag = '#pl_pair_created'
     await page.keyboard.type(pairTag)
     await expect(mindbox(page)).toHaveValue(pairTag)
+    await takePageHaptics()
     await page.touchscreen.tap(pagePair.create.x, pagePair.create.y)
+    if (browserName === 'chromium') {
+      expect(await takePageHaptics(), 'Page mode: trusted Create tap emits one light').toEqual(['light'])
+    }
     await expect
       .poll(() => page.evaluate(t => (window.__items as any[]).filter(i => i.text === t).length, pairTag), {
         message: 'Page mode: trusted Create creates item exactly once',
@@ -1468,6 +1498,69 @@ test('Page mode toolbar lift: placed bounds, real sparkle lifecycle, drag hide/r
     await waitWritesSettled(page, pairTag)
     await expect(page.locator('[data-key-buttons="keyboard"]'), 'Page mode: keyboard row hides after editor Done save').toBeHidden()
     await setSimulatedKeyboard(page, 'down', 0)
+    await expect(page.locator('[data-key-buttons="bar"]'), 'Page layout: main bar visible after keyboard leaves').toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('.key-buttons-bg:not([hidden]) .key-buttons-bg-pane'), 'Page layout: frosted backdrop visible').toBeVisible({ timeout: 10_000 })
+    expect(await page.evaluate(() => (window as any)._scroller_mode ?? null), 'Page mode active for rejected-glass link check').toBe('page')
+    const pageGlassPts = await page.evaluate(() => {
+      const bar = document.querySelector<HTMLElement>('[data-key-buttons="bar"]')!
+      const btns = Array.from(bar.querySelectorAll<HTMLElement>('button')).filter(b => !b.hidden && b.getBoundingClientRect().width > 0)
+      const r0 = btns[0].getBoundingClientRect()
+      const r1 = btns[1].getBoundingClientRect()
+      const gapX = Math.round((r0.right + r1.left) / 2)
+      const gapY = Math.round((r0.top + r0.bottom) / 2)
+      const mk = (id: string, left: number, top: number, z: number) => {
+        const a = document.createElement('a')
+        a.id = id
+        a.href = '#' + id
+        a.textContent = id
+        Object.assign(a.style, {
+          position: 'fixed',
+          left: `${left}px`,
+          top: `${top}px`,
+          width: '48px',
+          height: '32px',
+          zIndex: String(z),
+        })
+        document.body.appendChild(a)
+        return a
+      }
+      const under = mk('__tl_glass_under', gapX - 24, gapY - 16, 1)
+      const off = mk('__tl_glass_off', 40, 200, 50)
+      const counts = { under: 0, off: 0 }
+      ;(window as any).__tl_glass_counts = counts
+      under.addEventListener('click', e => { e.preventDefault(); counts.under++ })
+      off.addEventListener('click', e => { e.preventDefault(); counts.off++ })
+      const offR = off.getBoundingClientRect()
+      const offX = Math.round(offR.left + offR.width / 2)
+      const offY = Math.round(offR.top + offR.height / 2)
+      return {
+        gapX,
+        gapY,
+        offX,
+        offY,
+        underHit: document.elementFromPoint(gapX, gapY) === under,
+        offHit: document.elementFromPoint(offX, offY) === off,
+      }
+    })
+    try {
+      expect([pageGlassPts.underHit, pageGlassPts.offHit], 'Page layout: hit test reaches link behind frosted bar and off-glass link').toEqual([true, true])
+      await takePageHaptics()
+      await page.touchscreen.tap(pageGlassPts.gapX, pageGlassPts.gapY)
+      expect(await takePageHaptics(), 'Page layout: rejected frosted-glass tap over link emits zero haptics').toEqual([])
+      expect(await page.evaluate(() => (window as any).__tl_glass_counts.under), 'Page layout: rejected glass tap blocks link click').toBe(0)
+      await takePageHaptics()
+      await page.touchscreen.tap(pageGlassPts.offX, pageGlassPts.offY)
+      expect(await page.evaluate(() => (window as any).__tl_glass_counts.off), 'Page layout: off-glass link click runs').toBe(1)
+      if (browserName === 'chromium') {
+        expect(await takePageHaptics(), 'Page layout: off-glass link tap emits one light').toEqual(['light'])
+      }
+    } finally {
+      await page.evaluate(() => {
+        document.getElementById('__tl_glass_under')?.remove()
+        document.getElementById('__tl_glass_off')?.remove()
+        delete (window as any).__tl_glass_counts
+      })
+    }
 
     expect(pageErrors, `${browserName}: no pageerrors`).toEqual([])
   } finally {

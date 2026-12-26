@@ -133,6 +133,10 @@
   } from '../native_push'
   import { createShellSwipeController, type NavigationLike, type RouteSwipeRefusal } from '../shell_swipe'
   import { createShellSwipeDiag } from '../shell_swipe_diag'
+  import {
+    HAPTICS_MESSAGES, createHapticGlobal, installHaptics, parseHapticsCommand,
+    postHaptic, readHapticsPreference, writeHapticsPreference,
+  } from '../haptics'
   import Editor from '../components/Editor.svelte'
   import Item from '../components/Item.svelte'
   export let items = []
@@ -541,6 +545,7 @@
     window['_exists'] = _exists
     window['_create'] = _create
     window['_mindbox_clear'] = () => editor?.clear() ?? false
+    window['_haptic'] = createHapticGlobal(window, fixed)
     window['_mindbox_reset'] = resetToTop
     window['_name_item'] = (id: string) => nameItemAsking(id)
     window['_name_item_default'] = (id: string) => nameItemDefault(id)
@@ -7922,6 +7927,7 @@
     const ctrl = createShellSwipeController({
       win: window, doc: document, getContentRoot: () => itemsdiv ?? null,
       getRouteRefusal: routeRefusal,
+      onCommit: () => { postHaptic('light', window, fixed) },
       observer: createShellSwipeDiag({ win: window, layout: pageScrollMode ? 'page' : 'body', sink: warnDiagnostic }),
       getEntryToken: () => {
         const cur = (window as unknown as { navigation?: NavigationLike }).navigation?.currentEntry
@@ -7931,6 +7937,10 @@
     const laneHook = isEmulatorLocation(location.hostname, location.port)
     if (laneHook) window['__shellSwipeTraverse'] = ctrl.traverse
     return () => { ctrl.destroy(); if (laneHook) delete window['__shellSwipeTraverse'] }
+  })
+  onMount(() => {
+    const ctrl = installHaptics(window, document, { fixed })
+    return () => ctrl.destroy()
   })
   // maps a session outcome for every consumer that can own or join a REQUIRED prompt (review 88
   // §2.5): 'cancelled' signs out once and rejects with the legacy message (callers often swallow
@@ -8453,6 +8463,19 @@
         clearMindbox()
         const res = wakeTrialCmd === 'status' ? wakeTrial.status() : wakeTrial.setEnabled(wakeTrialCmd === 'on')
         return alert(res.status)
+      }
+      const hapticsCmd = parseHapticsCommand(removeZWSP(text))
+      if (hapticsCmd !== null) {
+        if (hapticsCmd === 'invalid') return alert(HAPTICS_MESSAGES.invalidSyntax)
+        if (hapticsCmd === 'status') {
+          const pref = readHapticsPreference(window)
+          if (pref === null) return alert(HAPTICS_MESSAGES.readFailed)
+          clearMindbox()
+          return alert(pref === 'off' ? HAPTICS_MESSAGES.statusOff : HAPTICS_MESSAGES.statusOn)
+        }
+        if (!writeHapticsPreference(window, hapticsCmd)) return alert(HAPTICS_MESSAGES.writeFailed)
+        clearMindbox()
+        return alert(hapticsCmd === 'off' ? HAPTICS_MESSAGES.statusOff : HAPTICS_MESSAGES.statusOn)
       }
       switch (text.trim()) {
         case '/_clear_cache': {
@@ -16980,15 +17003,16 @@
                   alt={user.displayName || user.email}
                   title={user.displayName || user.email}
                   referrerpolicy="no-referrer"
+                  data-haptic="tap"
                   on:click|stopPropagation={() => (!signedin ? signIn() : requestSignOut())}
                 />
               {/if}
             </div>
-            <div class="status" class:hasDots={dotCount > 0} on:click={onStatusClick}>
+            <div class="status" class:hasDots={dotCount > 0} data-haptic={dotCount > 0 ? 'tap' : undefined} on:click={onStatusClick}>
               {#if fixed && items.length > 0}
                 <div class="left">
                   {#if items[0].shared?.indices?.[shared_key] != 0}
-                    <span class="triangle" on:click={clearMindbox}>◀</span>
+                    <span class="triangle" data-haptic="tap" on:click={clearMindbox}>◀</span>
                   {/if}
                   <span title={(items[0].labelText ?? '').replace(/^#/, '')}>
                     {(items[0].labelText ?? '').replace(/^#/, '')}
@@ -17004,7 +17028,7 @@
                   {/if}
                 </div>
               {/if}
-              <span class="console-summary" bind:this={summarydiv} on:click={onConsoleSummaryClick}></span>
+              <span class="console-summary" data-haptic="tap" bind:this={summarydiv} on:click={onConsoleSummaryClick}></span>
               {#if dotCount > 0}
                 {#if showDotted}
                   <div class="triangle">▲</div>
@@ -17025,7 +17049,7 @@
                   {/if}
                 </div>
               {/if}
-              <div class="console" bind:this={consolediv} on:click={onConsoleClick}></div>
+              <div class="console" data-haptic="tap" bind:this={consolediv} on:click={onConsoleClick}></div>
             </div>
             <div class="history">
               <div class="history-container">
@@ -17033,6 +17057,7 @@
                   <div
                     class="history-item"
                     class:current={link.delta == 0}
+                    data-haptic="tap"
                     on:mousedown={e => onHistoryItemMouseDown(e, link.delta)}
                   >
                     {link.text}
@@ -17049,7 +17074,7 @@
               {#if item.index == hideIndex}
                 {#each toggles as toggle}
                   {#if toggle.start <= hideIndex && hideIndex < toggle.end}
-                    <div class="toggle show" on:click={() => toggleItems(toggle.end)}>
+                    <div class="toggle show" data-haptic="tap" on:click={() => toggleItems(toggle.end)}>
                       ▼ {toggle.positionBased
                         ? ''
                         : item.timeString || itemTimeString(item.time)}
@@ -17060,7 +17085,7 @@
               {:else if item.index < hideIndex}
                 {#each toggles as toggle}
                   {#if item.index == toggle.start}
-                    <div class="toggle hide" on:click={() => toggleItems(toggle.start)}>
+                    <div class="toggle hide" data-haptic="tap" on:click={() => toggleItems(toggle.start)}>
                       ▲ {toggle.positionBased
                         ? ''
                         : items[toggle.start].timeString || itemTimeString(items[toggle.start].time)}
