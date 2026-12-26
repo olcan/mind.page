@@ -9,7 +9,6 @@ import {
   resolveFetchMethod,
   shouldPassThroughFetchError,
 } from '../../src/fetch_policy.js'
-import { isTrustedPushOnSubmission } from '../../src/native_push.js'
 import {
   WAKE_TRIAL_MAX_HIDE_MS,
   WAKE_TRIAL_MESSAGES,
@@ -212,7 +211,7 @@ function makeHarness(overrides: {
   }
 }
 
-test('command parsing, trusted submission, owner context, status formatting, and departure clearing', () => {
+test('command parsing, owner context, status formatting, and departure clearing', () => {
   expect(parseWakeTrialCommand('/_wake_trial on')).toBe('on')
   expect(parseWakeTrialCommand('  /_wake_trial   on  ')).toBe('on')
   expect(parseWakeTrialCommand('/_wake_trial off')).toBe('off')
@@ -226,15 +225,12 @@ test('command parsing, trusted submission, owner context, status formatting, and
   expect(parseWakeTrialCommand('/_wake_trial_extra on')).toBeNull()
   expect(parseWakeTrialCommand('/_push on')).toBeNull()
   expect(parseWakeTrialCommand('hello')).toBeNull()
+  expect(WAKE_TRIAL_MESSAGES).toEqual({
+    invalidSyntax: 'Use /_wake_trial on, /_wake_trial off or /_wake_trial status.',
+    requiresApp: 'Wake trial requires your signed-in notebook in the Mind.Page iPhone app.',
+  })
 
-  // Follows /_push trusted MindBox submission rule
-  expect(isTrustedPushOnSubmission(true, { isTrusted: true }, false)).toBe(true)
-  expect(isTrustedPushOnSubmission(true, { isTrusted: false }, false)).toBe(false)
-  expect(isTrustedPushOnSubmission(true, null, false)).toBe(false)
-  expect(isTrustedPushOnSubmission(false, { isTrusted: true }, false)).toBe(false)
-  expect(isTrustedPushOnSubmission(true, { isTrusted: true }, true)).toBe(false)
-
-  // Default off; requires eligible context; standalone=false and peers present stay eligible
+  // Controller starts off; requires eligible context; standalone=false and peers present stay eligible
   const h = makeHarness({ eligible: false })
   expect(h.wakeTrial.isEnabled()).toBe(false)
   expect(h.wakeTrial.getLastResult()).toBeNull()
@@ -245,13 +241,13 @@ test('command parsing, trusted submission, owner context, status formatting, and
   expect(h.wakeTrial.status()).toEqual({
     ok: true,
     enabled: false,
-    status: 'Wake trial: off. Last armed wake: none.',
+    status: 'Wake trial: off in this window until reload. Last armed wake: none.',
   })
   const onRes = h.wakeTrial.setEnabled(true)
   expect(onRes).toEqual({
     ok: true,
     enabled: true,
-    status: 'Wake trial: on (this document only). Last armed wake: none.',
+    status: 'Wake trial: on. Last armed wake: none.',
   })
   expect(h.wakeTrial.isEnabled()).toBe(true)
 
@@ -283,7 +279,7 @@ test('command parsing, trusted submission, owner context, status formatting, and
   const offRes = h.wakeTrial.setEnabled(false)
   expect(offRes.ok).toBe(true)
   expect(offRes.enabled).toBe(false)
-  expect(offRes.status).toContain('Wake trial: off.')
+  expect(offRes.status).toContain('Wake trial: off in this window until reload.')
   expect(offRes.status).toContain('pass used in 137 ms')
   expect(h.wakeTrial.getLastResult()).toEqual({ wakeTime: wakeAt, used: true, elapsedMs: 137 })
 
@@ -292,7 +288,7 @@ test('command parsing, trusted submission, owner context, status formatting, and
   h.wakeTrial.clear()
   expect(h.wakeTrial.isEnabled()).toBe(false)
   expect(h.wakeTrial.getLastResult()).toBeNull()
-  expect(h.wakeTrial.status().status).toBe('Wake trial: off. Last armed wake: none.')
+  expect(h.wakeTrial.status().status).toBe('Wake trial: off in this window until reload. Last armed wake: none.')
 })
 
 test('Listen SID tracking, actual-hide snapshot, invalidation while hidden, emulator lane DB, and malformed skips', () => {

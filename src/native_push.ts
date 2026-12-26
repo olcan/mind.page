@@ -24,7 +24,6 @@ export const PUSH_RECORD_TOPIC = 'com.mind.page'
 export const PUSH_RECORD_ENVIRONMENT = 'production'
 export const PUSH_FUTURE_SKEW_MS = 300_000
 export const PUSH_TAP_TTL_MS = 30_000
-export const PUSH_TAP_READY_TTL_MS = 5_000
 export const PUSH_MAX_PLAINTEXT_BYTES = 3_072
 export const PUSH_MAX_CIPHERTEXT_CHARS = 4_146
 export const NATIVE_PUSH_STATES = ['off', 'registering', 'ready', 'denied', 'failed'] as const
@@ -75,7 +74,6 @@ export type PushStatusFormatOptions = { readonly mode?: NativePushMode | null; r
 export const PUSH_MESSAGES = Object.freeze({
   invalidSyntax: 'Use /_push on, /_push off or /_push status.',
   requiresApp: 'Push requires your signed-in notebook in the Mind.Page app.',
-  useCreateInMindbox: 'Use Create in the MindBox to run /_push on.',
   busy: 'Busy. Try again.',
   runOffFirst: 'Run /_push off before enrolling again.',
   setupCancelled: 'Push setup cancelled.',
@@ -132,9 +130,6 @@ export function parsePushCommand(text: string): PushCommand | null {
   const arg = trimmed.slice('/_push'.length).trim()
   return arg === '' || arg === 'status' ? 'status' : arg === 'on' || arg === 'off' ? arg : 'invalid'
 }
-
-export const isTrustedPushOnSubmission = (mindbox: boolean, e: unknown, returnAlerts: boolean): boolean =>
-  !!mindbox && !returnAlerts && (e as { isTrusted?: unknown } | null | undefined)?.isTrusted === true
 
 const isEligiblePushRoot = (env: { href: string; isTopLevel: boolean; documentAttached?: boolean; fixed?: boolean; sharedOrigin?: boolean }) =>
   env.isTopLevel && env.documentAttached !== false && !env.fixed && !env.sharedOrigin && isAllowedNativeSignInUrl(env.href)
@@ -361,8 +356,8 @@ type NormalizedRefresh = { readonly ok: true; readonly tuple: NativePushV2Refres
 type TapPullReq = { readonly cancelSeq: number; readonly blockedAtTrigger: boolean; deletedIds: Set<string> | null }
 type TapWait = {
   readonly epoch: number; readonly B: Binding; readonly tap: NativePushTap; readonly startCancelSeq: number
-  readonly pulledWall: number; readonly pulledMono: number; readonly totalMonoDeadline: number
-  readyWall: number | null; readyMono: number | null; serverCheckState: 'idle' | 'pending' | 'ok'; claiming: boolean; timer: unknown | undefined
+  readonly pulledMono: number; readonly totalMonoDeadline: number
+  serverCheckState: 'idle' | 'pending' | 'ok'; claiming: boolean; timer: unknown | undefined
 }
 type SlotWriteSpec =
   | { readonly kind: 'enable'; readonly targetVersion: 1 | 2; readonly baselineRaw: string | undefined; readonly input: PushRecordInput }
@@ -758,9 +753,7 @@ export function createNativePushController(deps: PushControllerDeps) {
   const remainingTapMs = (w: TapWait): number => {
     const nowWall = safeNow(), nowMono = safeMonoNow()
     if (!Number.isFinite(nowWall) || !Number.isFinite(nowMono) || nowWall < w.tap.tappedAtMs || nowMono < w.pulledMono) return 0
-    const wallLimit = w.readyWall === null ? w.tap.expiresAtMs : Math.min(w.tap.expiresAtMs, w.readyWall + PUSH_TAP_READY_TTL_MS)
-    const monoLimit = w.readyMono === null ? w.totalMonoDeadline : Math.min(w.totalMonoDeadline, w.readyMono + PUSH_TAP_READY_TTL_MS)
-    return Math.min(wallLimit - nowWall, monoLimit - nowMono)
+    return Math.min(w.tap.expiresAtMs - nowWall, w.totalMonoDeadline - nowMono)
   }
   function armTapTimer(w: TapWait): void {
     clearT(w.timer); w.timer = undefined
@@ -777,13 +770,6 @@ export function createNativePushController(deps: PushControllerDeps) {
     if (activeTap !== w) return
     if (!isTapLive(w) || remainingTapMs(w) <= 0) { endTapWait(w); return }
     const ready = safeNotebookReady() && safeLaunchDone()
-    if (ready && w.readyWall === null) {
-      const nowWall = safeNow(), nowMono = safeMonoNow()
-      if (!Number.isFinite(nowWall) || !Number.isFinite(nowMono)) { endTapWait(w); return }
-      w.readyWall = nowWall; w.readyMono = nowMono
-      armTapTimer(w)
-      if (activeTap !== w) return
-    }
     if (!isTapLive(w) || safeHasBlocker() || remainingTapMs(w) <= 0) { endTapWait(w); return }
     if (!ready) return
     if (w.serverCheckState === 'idle') {
@@ -822,10 +808,8 @@ export function createNativePushController(deps: PushControllerDeps) {
   function beginTapWait(B: Binding, tap: NativePushTap, startCancelSeq: number, pulledWall: number, pulledMono: number): void {
     const totalRem = tap.expiresAtMs - pulledWall
     if (!Number.isFinite(pulledWall) || !Number.isFinite(pulledMono) || totalRem <= 0) return
-    const alreadyReady = safeNotebookReady() && safeLaunchDone()
     const wait: TapWait = {
-      epoch: ++tapEpoch, B, tap, startCancelSeq, pulledWall, pulledMono, totalMonoDeadline: pulledMono + totalRem,
-      readyWall: alreadyReady ? pulledWall : null, readyMono: alreadyReady ? pulledMono : null,
+      epoch: ++tapEpoch, B, tap, startCancelSeq, pulledMono, totalMonoDeadline: pulledMono + totalRem,
       serverCheckState: 'idle', claiming: false, timer: undefined,
     }
     activeTap = wait

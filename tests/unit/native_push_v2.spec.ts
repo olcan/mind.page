@@ -7,7 +7,6 @@ import {
   PUSH_MAX_CIPHERTEXT_CHARS,
   PUSH_MAX_PLAINTEXT_BYTES,
   PUSH_MESSAGES,
-  PUSH_TAP_READY_TTL_MS,
   PUSH_TAP_TTL_MS,
   createNativePushController,
   formatPushStatus,
@@ -813,7 +812,7 @@ test('5.6 coalescing wakes, non-cancelling {tap:null}, input during takeTap, cac
   hHang.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
   hHang.ctrl.onPushTapEvent()
   await flushMicrotasks()
-  clockHang.advance(PUSH_TAP_READY_TTL_MS)
+  clockHang.advance(PUSH_TAP_TTL_MS)
   hungCheck.resolve(true)
   await flushMicrotasks()
   expect(hHang.counts.claimTap, 'deadline outside _server_check cancels hung check').toBe(0)
@@ -988,8 +987,8 @@ test('5.6 coalescing wakes, non-cancelling {tap:null}, input during takeTap, cac
   expect(hScan.selectedIds).toEqual(['local-todo-123'])
 })
 
-test('5.6 nested 30 s / 5 s deadlines, 4 readiness gates (_launch_fragment_done), suspended timers, clock shifts, drafts & departure', async () => {
-  // 1. Cold launch: tap pulled before _launch_fragment_done -> 5 s starts at max(tapPulledAt, readyAt)
+test('5.6 single 30 s deadline from tap receipt, 4 readiness gates (_launch_fragment_done), suspended timers, clock shifts, drafts & departure', async () => {
+  // 1. Cold launch: tap pulled before _launch_fragment_done -> readiness gates _server_check(), full remainder of 30 s still applies
   const clockCold = new FakeClock(1_800_000_010_000, 10_000)
   const hCold = await makeV2Harness({ version: 2, clock: clockCold, notebookReady: true, launchDone: false })
   let tapReady = false
@@ -998,19 +997,21 @@ test('5.6 nested 30 s / 5 s deadlines, 4 readiness gates (_launch_fragment_done)
   hCold.ctrl.onPushTapEvent()
   await flushMicrotasks()
   expect(hCold.serverCheckCalls, 'must wait for actual _launch_fragment_done').toBe(0)
-  // 12 seconds pass before launch completes (within 30 s total cap) -> 5 s post-ready cap starts at +12 s (expires at +17 s)
+  // 12 seconds pass before launch completes -> target arrives at +27 s (+15 s post-ready, within 30 s cap)
   clockCold.advance(12_000)
   hCold.launchDone = true
   hCold.ctrl.onTapStateChange()
   await flushMicrotasks()
   expect(hCold.serverCheckCalls).toBe(1)
-  clockCold.advance(4_000) // +16 s total, +4 s post-ready -> still within 5 s!
+  clockCold.advance(15_000) // +27 s total (old 5 s post-ready cap would have expired at +17 s)
   tapReady = true
   hCold.ctrl.onTapStateChange()
   await flushMicrotasks()
-  expect(hCold.selectedIds, 'selects within 5 s post-ready window').toEqual(['local-todo-123'])
+  expect(hCold.serverCheckCalls, 'still one _server_check across full wait').toBe(1)
+  expect(hCold.counts.claimTap).toBe(1)
+  expect(hCold.selectedIds, 'selects within single 30 s window at +12 s ready / +27 s cold').toEqual(['local-todo-123'])
 
-  // 2. Cold launch becoming ready at +27 s is still capped at +30 s (not +32 s)
+  // 2. Cold launch becoming ready at +27 s still expires at exact +30 s
   const clockCap = new FakeClock(1_800_000_010_000, 10_000)
   const hCap = await makeV2Harness({ version: 2, clock: clockCap, launchDone: false })
   let capPresent = false
@@ -1022,14 +1023,14 @@ test('5.6 nested 30 s / 5 s deadlines, 4 readiness gates (_launch_fragment_done)
   hCap.launchDone = true
   hCap.ctrl.onTapStateChange()
   await flushMicrotasks()
-  clockCap.advance(3_000) // hits 30 s total cap even though only 3 s post-ready
+  clockCap.advance(3_000) // hits exact 30,000 ms cap
   capPresent = true
   hCap.ctrl.onTapStateChange()
   await flushMicrotasks()
-  expect(hCap.counts.claimTap, 'total 30 s cap overrides remaining 5 s post-ready').toBe(0)
+  expect(hCap.counts.claimTap, 'exact 30 s cap refuses claim').toBe(0)
   expect(hCap.selectedIds).toEqual([])
 
-  // 3. Suspended timer: clocks jump past 5 s deadline WITHOUT timer firing -> recheck before claim & selection refuses late jump
+  // 3. Suspended timer: clocks hit exact 30,000 ms WITHOUT timer firing -> recheck before selection refuses late jump
   const clockSusp = new FakeClock(1_800_000_010_000, 10_000)
   const hSusp = await makeV2Harness({ version: 2, clock: clockSusp })
   const claimGate = deferred<unknown>()
@@ -1037,12 +1038,12 @@ test('5.6 nested 30 s / 5 s deadlines, 4 readiness gates (_launch_fragment_done)
   hSusp.ctrl.onPushTapEvent()
   await flushMicrotasks()
   expect(hSusp.counts.claimTap).toBe(1)
-  clockSusp.suspend(PUSH_TAP_READY_TTL_MS + 1) // suspended past deadline; timer did NOT fire yet
+  clockSusp.suspend(PUSH_TAP_TTL_MS) // suspended at exact 30,000 ms; timer did NOT fire yet
   claimGate.resolve({ claimed: true })
   await flushMicrotasks()
-  expect(hSusp.selectedIds, 'never jumps late after timer suspension').toEqual([])
+  expect(hSusp.selectedIds, 'never jumps late after timer suspension at 30,000 ms').toEqual([])
 
-  // 4. Backward wall clock shift cannot extend deadline (monotonic bound still enforces 5 s)
+  // 4. Monotonic expiry while wall time is still valid (+20 s wall, +30 s mono, suspended callbacks -> exposes wall-only mutant)
   const clockShift = new FakeClock(1_800_000_010_000, 10_000)
   const hShift = await makeV2Harness({ version: 2, clock: clockShift })
   const checkShift = deferred<boolean>()
@@ -1050,12 +1051,57 @@ test('5.6 nested 30 s / 5 s deadlines, 4 readiness gates (_launch_fragment_done)
   hShift.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
   hShift.ctrl.onPushTapEvent()
   await flushMicrotasks()
-  clockShift.wallMs -= 2_000 // wall shifts backward
-  clockShift.monoMs += PUSH_TAP_READY_TTL_MS + 1 // monotonic exceeds 5 s
+  clockShift.wallMs += 20_000 // wall still has 10 s left (tappedAtMs <= nowWall < expiresAtMs)
+  clockShift.monoMs += PUSH_TAP_TTL_MS // monotonic hits exact 30,000 ms with suspended callbacks
   checkShift.resolve(true)
   await flushMicrotasks()
-  expect(hShift.counts.claimTap, 'backward wall clock shift cannot extend deadline').toBe(0)
+  expect(hShift.counts.claimTap, 'monotonic 30 s bound rejects even when wall clock is only at +20 s').toBe(0)
   expect(hShift.selectedIds).toEqual([])
+
+  // 4a. Wall expiry while monotonic time is still valid (+30 s wall, +20 s mono, suspended callbacks -> exposes monotonic-only mutant)
+  const clockWallCheck = new FakeClock(1_800_000_010_000, 10_000)
+  const hWallCheck = await makeV2Harness({ version: 2, clock: clockWallCheck })
+  const checkWall = deferred<boolean>()
+  hWallCheck.setServerCheck(() => checkWall.promise)
+  hWallCheck.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hWallCheck.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  clockWallCheck.wallMs += PUSH_TAP_TTL_MS // wall hits exact 30,000 ms with suspended callbacks
+  clockWallCheck.monoMs += 20_000 // monotonic still has 10 s left
+  checkWall.resolve(true)
+  await flushMicrotasks()
+  expect(hWallCheck.counts.claimTap, 'wall 30 s bound rejects after delayed check even when monotonic clock is only at +20 s').toBe(0)
+  expect(hWallCheck.selectedIds).toEqual([])
+
+  const clockWallClaim = new FakeClock(1_800_000_010_000, 10_000)
+  const hWallClaim = await makeV2Harness({ version: 2, clock: clockWallClaim })
+  const claimWall = deferred<unknown>()
+  hWallClaim.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : claimWall.promise)
+  hWallClaim.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(hWallClaim.counts.claimTap).toBe(1)
+  clockWallClaim.wallMs += PUSH_TAP_TTL_MS // wall hits exact 30,000 ms with suspended callbacks
+  clockWallClaim.monoMs += 20_000 // monotonic still has 10 s left
+  claimWall.resolve({ claimed: true })
+  await flushMicrotasks()
+  expect(hWallClaim.selectedIds, 'wall 30 s bound refuses selection after delayed claim even when monotonic clock is only at +20 s').toEqual([])
+
+  // 4b. Clock sanity checks: wall rolled before tappedAtMs OR monotonic rolled before pulledMono independently reject
+  for (const kind of ['wall-before-tap', 'mono-before-pull'] as const) {
+    const ckSan = new FakeClock(1_800_000_010_000, 10_000)
+    const hSan = await makeV2Harness({ version: 2, clock: ckSan })
+    const gSan = deferred<boolean>()
+    hSan.setServerCheck(() => gSan.promise)
+    hSan.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+    hSan.ctrl.onPushTapEvent()
+    await flushMicrotasks()
+    if (kind === 'wall-before-tap') { ckSan.wallMs -= 1; ckSan.monoMs += 1_000 }
+    else { ckSan.wallMs += 1_000; ckSan.monoMs -= 1 }
+    gSan.resolve(true)
+    await flushMicrotasks()
+    expect(hSan.counts.claimTap, `clock sanity check rejects ${kind}`).toBe(0)
+    expect(hSan.selectedIds).toEqual([])
+  }
 
   // 5. Draft / editor / modal cancels permanently: (a) before pull, (b) during wait then closed, (c) appearing during claimTap
   const hDraft1 = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
@@ -1117,7 +1163,7 @@ test('5.6 nested 30 s / 5 s deadlines, 4 readiness gates (_launch_fragment_done)
   }
 
   // 6b. Cached target already present at pull time STILL runs 1 fresh _server_check before claimTap;
-  //     already-ready-for-hours window gets full 5 s from tapPulledAt (4,999 ms ok; 5,000 ms expires);
+  //     already-ready-for-hours window gets full 30 s from tappedAtMs (29,999 ms ok; 30,000 ms expires);
   //     registering & registration-only failed status do not cancel waiting tap, whereas off cancels.
   const clockHours = new FakeClock(1_800_000_010_000, 10_000_000)
   const hCached = await makeV2Harness({ version: 2, clock: clockHours })
@@ -1138,13 +1184,13 @@ test('5.6 nested 30 s / 5 s deadlines, 4 readiness gates (_launch_fragment_done)
   await hCached.ctrl.pull()
   stCached = 'failed'
   await hCached.ctrl.pull()
-  clockHours.advance(PUSH_TAP_READY_TTL_MS - 1) // 4,999 ms from tapPulledAt: still alive!
+  clockHours.advance(PUSH_TAP_TTL_MS - 1) // 29,999 ms from tappedAtMs: still alive!
   checkCached.resolve(true)
   await flushMicrotasks()
   expect(hCached.counts.claimTap).toBe(1)
   expect(hCached.selectedIds).toEqual(['local-todo-123'])
 
-  // Missing target expires at exact 5,000 ms post-ready even after _server_check returned true
+  // Missing target expires at exact 30,000 ms even after _server_check returned true
   const clockMiss = new FakeClock(1_800_000_010_000, 10_000_000)
   const hMiss = await makeV2Harness({ version: 2, clock: clockMiss })
   let missPresent = false
@@ -1153,11 +1199,11 @@ test('5.6 nested 30 s / 5 s deadlines, 4 readiness gates (_launch_fragment_done)
   hMiss.ctrl.onPushTapEvent()
   await flushMicrotasks()
   expect(hMiss.serverCheckCalls).toBe(1)
-  clockMiss.advance(PUSH_TAP_READY_TTL_MS) // hits exact 5,000 ms deadline
+  clockMiss.advance(PUSH_TAP_TTL_MS) // hits exact 30,000 ms deadline
   missPresent = true
   hMiss.ctrl.onTapStateChange()
   await flushMicrotasks()
-  expect(hMiss.counts.claimTap, 'missing target past 5 s deadline never claims').toBe(0)
+  expect(hMiss.counts.claimTap, 'missing target at exact 30 s deadline never claims').toBe(0)
   expect(hMiss.selectedIds).toEqual([])
 
   // status -> off cancels an active waiting tap immediately
@@ -1194,7 +1240,7 @@ test('5.6 nested 30 s / 5 s deadlines, 4 readiness gates (_launch_fragment_done)
   expect(hRec.counts.claimTap).toBe(1)
   expect(hRec.selectedIds).toEqual(['local-todo-123'])
 
-  // 6d. Fix 5 (clock crossing 4,999 -> 5,000 ms INSIDE resolveTapTarget prevents each synchronous action)
+  // 6d. Fix 5 (clock crossing 29,999 -> 30,000 ms INSIDE resolveTapTarget prevents each synchronous action)
   // (i) Inside pre-claim lookup -> 1 check, 0 claims, 0 selections
   const ckPreClaim = new FakeClock(1_800_000_010_000, 10_000)
   const hPreClaim = await makeV2Harness({ version: 2, clock: ckPreClaim })
@@ -1203,17 +1249,17 @@ test('5.6 nested 30 s / 5 s deadlines, 4 readiness gates (_launch_fragment_done)
   hPreClaim.setServerCheck(() => checkPreClaim.promise)
   hPreClaim.setResolveTarget(id => {
     preClaimLookups++
-    if (preClaimLookups === 2) ckPreClaim.suspend(1) // 4,999 -> 5,000 ms inside pre-claim lookup
+    if (preClaimLookups === 2) ckPreClaim.suspend(1) // 29,999 -> 30,000 ms inside pre-claim lookup
     return { kind: 'ready', localId: `local-${id}` }
   })
   hPreClaim.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
   hPreClaim.ctrl.onPushTapEvent()
   await flushMicrotasks()
-  ckPreClaim.advance(PUSH_TAP_READY_TTL_MS - 1) // 4,999 ms
+  ckPreClaim.advance(PUSH_TAP_TTL_MS - 1) // 29,999 ms
   checkPreClaim.resolve(true)
   await flushMicrotasks()
   expect(hPreClaim.serverCheckCalls, 'pre-claim deadline crossing ran 1 check').toBe(1)
-  expect(hPreClaim.counts.claimTap, 'crossing 4,999 -> 5,000 ms inside pre-claim lookup must not claim').toBe(0)
+  expect(hPreClaim.counts.claimTap, 'crossing 29,999 -> 30,000 ms inside pre-claim lookup must not claim').toBe(0)
   expect(hPreClaim.selectedIds, 'crossing inside pre-claim lookup must not select').toEqual([])
 
   // (ii) Inside final post-claim lookup -> 1 check, 1 claim, 0 selections
@@ -1223,18 +1269,18 @@ test('5.6 nested 30 s / 5 s deadlines, 4 readiness gates (_launch_fragment_done)
   let postClaimLookups = 0
   hPostClaim.setResolveTarget(id => {
     postClaimLookups++
-    if (postClaimLookups === 3) ckPostClaim.suspend(1) // 4,999 -> 5,000 ms inside final lookup
+    if (postClaimLookups === 3) ckPostClaim.suspend(1) // 29,999 -> 30,000 ms inside final lookup
     return { kind: 'ready', localId: `local-${id}` }
   })
   hPostClaim.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : claimPost.promise)
   hPostClaim.ctrl.onPushTapEvent()
   await flushMicrotasks()
-  ckPostClaim.advance(PUSH_TAP_READY_TTL_MS - 1) // 4,999 ms
+  ckPostClaim.advance(PUSH_TAP_TTL_MS - 1) // 29,999 ms
   claimPost.resolve({ claimed: true })
   await flushMicrotasks()
   expect(hPostClaim.serverCheckCalls).toBe(1)
   expect(hPostClaim.counts.claimTap).toBe(1)
-  expect(hPostClaim.selectedIds, 'crossing 4,999 -> 5,000 ms inside final lookup must not select').toEqual([])
+  expect(hPostClaim.selectedIds, 'crossing 29,999 -> 30,000 ms inside final lookup must not select').toEqual([])
 
   // (iii) Inside pre-check lookup -> 0 checks, 0 claims, 0 selections
   const ckPreCheck = new FakeClock(1_800_000_010_000, 10_000)
@@ -1412,7 +1458,7 @@ test('review 27 (3a): expiry during final blocker scan before server check at 30
   expect(h.selectedIds, 'expiry in final blocker scan before check: 0 selections').toEqual([])
 })
 
-test('review 27 (3b): expiry during final blocker scan before claim at 5,000 ms ready', async () => {
+test('review 27 (3b): expiry during final blocker scan before claim at 30,000 ms total', async () => {
   const clock = new FakeClock(1_800_000_010_000, 10_000)
   const h = await makeV2Harness({ version: 2, clock })
   const checkGate = deferred<boolean>()
@@ -1421,7 +1467,7 @@ test('review 27 (3b): expiry during final blocker scan before claim at 5,000 ms 
   h.ctrl.onPushTapEvent()
   await flushMicrotasks()
   expect(h.serverCheckCalls).toBe(1)
-  clock.advance(PUSH_TAP_READY_TTL_MS - 1) // 4,999 ms ready
+  clock.advance(PUSH_TAP_TTL_MS - 1) // 29,999 ms total
   let sawLookup = false
   h.setResolveTarget(id => { sawLookup = true; return { kind: 'ready', localId: `local-${id}` } })
   h.setHasBlocker(() => { if (sawLookup) { sawLookup = false; clock.suspend(1) } return false })
@@ -1432,7 +1478,7 @@ test('review 27 (3b): expiry during final blocker scan before claim at 5,000 ms 
   expect(h.selectedIds, 'expiry in final blocker scan before claim: 0 selections').toEqual([])
 })
 
-test('review 27 (3c): expiry during final blocker scan before selection at 5,000 ms ready', async () => {
+test('review 27 (3c): expiry during final blocker scan before selection at 30,000 ms total', async () => {
   const clock = new FakeClock(1_800_000_010_000, 10_000)
   const h = await makeV2Harness({ version: 2, clock })
   const claimGate = deferred<unknown>()
@@ -1441,7 +1487,7 @@ test('review 27 (3c): expiry during final blocker scan before selection at 5,000
   await flushMicrotasks()
   expect(h.serverCheckCalls).toBe(1)
   expect(h.counts.claimTap).toBe(1)
-  clock.advance(PUSH_TAP_READY_TTL_MS - 1) // 4,999 ms ready
+  clock.advance(PUSH_TAP_TTL_MS - 1) // 29,999 ms total
   let sawLookup = false
   h.setResolveTarget(id => { sawLookup = true; return { kind: 'ready', localId: `local-${id}` } })
   h.setHasBlocker(() => { if (sawLookup) { sawLookup = false; clock.suspend(1) } return false })
@@ -1452,7 +1498,7 @@ test('review 27 (3c): expiry during final blocker scan before selection at 5,000
   expect(h.selectedIds, 'expiry in final blocker scan before selection: 0 selections').toEqual([])
 })
 
-test('review 27 (3d): warm-path 5 s window starts at pulledAt despite 10 ms blocker scan (no selection at 5,001 ms)', async () => {
+test('review 27 (3d): warm-path 30 s window starts at tappedAtMs despite 10 ms blocker scan (no selection at 30,000 ms)', async () => {
   const clock = new FakeClock(1_800_000_010_000, 10_000)
   const h = await makeV2Harness({ version: 2, clock, notebookReady: true, launchDone: true })
   const takeGate = deferred<unknown>()
@@ -1465,15 +1511,15 @@ test('review 27 (3d): warm-path 5 s window starts at pulledAt despite 10 ms bloc
   takeGate.resolve({ tap: LITERAL_TAP })
   await flushMicrotasks()
   expect(h.serverCheckCalls).toBe(1)
-  clock.suspend(PUSH_TAP_READY_TTL_MS + 1 - 10) // total 5,001 ms since tap & page were both ready at t=0
+  clock.suspend(PUSH_TAP_TTL_MS - 10) // exact 30,000 ms since tap receipt at t=0
   checkGate.resolve(true)
   await flushMicrotasks()
-  expect(h.serverCheckCalls, 'warm 5,001 ms after 10 ms blocker scan: 1 check').toBe(1)
-  expect(h.counts.claimTap, 'warm 5,001 ms after 10 ms blocker scan: 0 claims').toBe(0)
-  expect(h.selectedIds, 'warm 5,001 ms after 10 ms blocker scan: 0 selections').toEqual([])
+  expect(h.serverCheckCalls, 'warm 30,000 ms after 10 ms blocker scan: 1 check').toBe(1)
+  expect(h.counts.claimTap, 'warm 30,000 ms after 10 ms blocker scan: 0 claims').toBe(0)
+  expect(h.selectedIds, 'warm 30,000 ms after 10 ms blocker scan: 0 selections').toEqual([])
 })
 
-test('review 27 (3e): cold-path 5 s window starts at first readiness before 10 ms blocker scan (no selection at 5,001 ms)', async () => {
+test('review 27 (3e): cold-path 30 s window starts at tappedAtMs despite 10 ms blocker scan at readiness (no selection at 30,000 ms)', async () => {
   const clock = new FakeClock(1_800_000_010_000, 10_000)
   const h = await makeV2Harness({ version: 2, clock, notebookReady: true, launchDone: false })
   const checkGate = deferred<boolean>()
@@ -1489,10 +1535,182 @@ test('review 27 (3e): cold-path 5 s window starts at first readiness before 10 m
   h.ctrl.onTapStateChange()
   await flushMicrotasks()
   expect(h.serverCheckCalls).toBe(1)
-  clock.suspend(PUSH_TAP_READY_TTL_MS + 1 - 10) // total 5,001 ms after first readiness at +12,000 ms
+  clock.suspend(PUSH_TAP_TTL_MS - 12_000 - 10) // exact 30,000 ms after tap receipt at t=0
   checkGate.resolve(true)
   await flushMicrotasks()
-  expect(h.serverCheckCalls, 'cold 5,001 ms after 10 ms blocker scan: 1 check').toBe(1)
-  expect(h.counts.claimTap, 'cold 5,001 ms after 10 ms blocker scan: 0 claims').toBe(0)
-  expect(h.selectedIds, 'cold 5,001 ms after 10 ms blocker scan: 0 selections').toEqual([])
+  expect(h.serverCheckCalls, 'cold 30,000 ms after 10 ms blocker scan: 1 check').toBe(1)
+  expect(h.counts.claimTap, 'cold 30,000 ms after 10 ms blocker scan: 0 claims').toBe(0)
+  expect(h.selectedIds, 'cold 30,000 ms after 10 ms blocker scan: 0 selections').toEqual([])
+})
+
+test('push_words (round 34): full 30 s tap wait from receipt (14.5 s warm, +12 s/+27 s cold, 29,999/30,000 ms, late pull +19 s, delayed claim, input after 5 s, one check)', async () => {
+  // 1. 14.5 s warm case (missed by old 5 s post-ready cap), with repeated snapshots and one _server_check()
+  const ckWarm145 = new FakeClock(1_800_000_010_000, 10_000)
+  const hWarm145 = await makeV2Harness({ version: 2, clock: ckWarm145, serverConfirmed: false, serverCurrent: false })
+  const check145 = deferred<boolean>()
+  let present145 = false
+  hWarm145.setServerCheck(() => check145.promise)
+  hWarm145.setResolveTarget(id => (present145 ? { kind: 'ready', localId: `local-${id}` } : { kind: 'missing' }))
+  hWarm145.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hWarm145.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(hWarm145.serverCheckCalls).toBe(1)
+  ckWarm145.advance(6_000)
+  hWarm145.ctrl.onTapStateChange()
+  ckWarm145.advance(6_000) // +12 s: _server_check resolves while target is still missing and _server_current is false
+  hWarm145.serverConfirmed = true
+  check145.resolve(true)
+  await flushMicrotasks()
+  expect(hWarm145.counts.claimTap).toBe(0)
+  ckWarm145.advance(2_500) // +14.5 s total: target arrives and _server_current rises
+  present145 = true
+  hWarm145.serverCurrent = true
+  hWarm145.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  expect(hWarm145.serverCheckCalls, '14.5 s warm case runs exactly one _server_check').toBe(1)
+  expect(hWarm145.counts.claimTap).toBe(1)
+  expect(hWarm145.selectedIds, '14.5 s warm case opens once').toEqual(['local-todo-123'])
+
+  // 2. +12 s ready / +27 s cold case (missed by old 5 s post-ready cap), waiting through lowered freshness flags
+  const ckCold27 = new FakeClock(1_800_000_010_000, 10_000)
+  const hCold27 = await makeV2Harness({ version: 2, clock: ckCold27, notebookReady: false, launchDone: false, serverConfirmed: false, serverCurrent: false })
+  const checkCold27 = deferred<boolean>()
+  let presentCold27 = false
+  hCold27.setServerCheck(() => checkCold27.promise)
+  hCold27.setResolveTarget(id => (presentCold27 ? { kind: 'ready', localId: `local-${id}` } : { kind: 'missing' }))
+  hCold27.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hCold27.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(hCold27.serverCheckCalls).toBe(0)
+  ckCold27.advance(12_000) // +12 s: notebook ready & launch done -> starts 1 _server_check
+  hCold27.notebookReady = true
+  hCold27.launchDone = true
+  hCold27.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  expect(hCold27.serverCheckCalls).toBe(1)
+  ckCold27.advance(8_000) // +20 s: check succeeds, freshness temporarily lowered
+  hCold27.serverConfirmed = true
+  checkCold27.resolve(true)
+  await flushMicrotasks()
+  hCold27.ctrl.onTapStateChange()
+  ckCold27.advance(7_000) // +27 s total (+15 s post-ready): target arrives and _server_current rises
+  presentCold27 = true
+  hCold27.serverCurrent = true
+  hCold27.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  expect(hCold27.serverCheckCalls, '+12 s/+27 s cold case runs exactly one _server_check').toBe(1)
+  expect(hCold27.counts.claimTap).toBe(1)
+  expect(hCold27.selectedIds, '+12 s ready / +27 s cold case opens once').toEqual(['local-todo-123'])
+
+  // 3. Exact boundary: 29,999 ms selects; 30,000 ms refuses (both live timer and suspended timer)
+  const ck29999 = new FakeClock(1_800_000_010_000, 10_000)
+  const h29999 = await makeV2Harness({ version: 2, clock: ck29999 })
+  const check29999 = deferred<boolean>()
+  h29999.setServerCheck(() => check29999.promise)
+  h29999.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  h29999.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  ck29999.advance(PUSH_TAP_TTL_MS - 1) // 29,999 ms
+  check29999.resolve(true)
+  await flushMicrotasks()
+  expect(h29999.counts.claimTap).toBe(1)
+  expect(h29999.selectedIds, '29,999 ms selects').toEqual(['local-todo-123'])
+
+  for (const mode of ['advance', 'suspend'] as const) {
+    const ck30000 = new FakeClock(1_800_000_010_000, 10_000)
+    const h30000 = await makeV2Harness({ version: 2, clock: ck30000 })
+    const check30000 = deferred<boolean>()
+    h30000.setServerCheck(() => check30000.promise)
+    h30000.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+    h30000.ctrl.onPushTapEvent()
+    await flushMicrotasks()
+    if (mode === 'advance') ck30000.advance(PUSH_TAP_TTL_MS)
+    else ck30000.suspend(PUSH_TAP_TTL_MS)
+    check30000.resolve(true)
+    await flushMicrotasks()
+    expect(h30000.counts.claimTap, `30,000 ms (${mode}) refuses claim`).toBe(0)
+    expect(h30000.selectedIds, `30,000 ms (${mode}) refuses selection`).toEqual([])
+  }
+
+  // 4. Late pull at +19 s has exactly 11 s left (succeeds at +10,999 ms = +29,999 ms total; fails at +11,000 ms = +30,000 ms total)
+  const ckLateOk = new FakeClock(1_800_000_029_000, 29_000) // +19 s after LITERAL_TAP.tappedAtMs
+  const hLateOk = await makeV2Harness({ version: 2, clock: ckLateOk })
+  const checkLateOk = deferred<boolean>()
+  hLateOk.setServerCheck(() => checkLateOk.promise)
+  hLateOk.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hLateOk.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  ckLateOk.advance(10_999) // +29,999 ms total
+  checkLateOk.resolve(true)
+  await flushMicrotasks()
+  expect(hLateOk.serverCheckCalls).toBe(1)
+  expect(hLateOk.counts.claimTap).toBe(1)
+  expect(hLateOk.selectedIds, 'late pull at +19 s succeeds at +10,999 ms (+29,999 ms total)').toEqual(['local-todo-123'])
+
+  const ckLateExp = new FakeClock(1_800_000_029_000, 29_000) // +19 s after LITERAL_TAP.tappedAtMs
+  const hLateExp = await makeV2Harness({ version: 2, clock: ckLateExp, launchDone: false })
+  const checkLateExp = deferred<boolean>()
+  hLateExp.setServerCheck(() => checkLateExp.promise)
+  hLateExp.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+  hLateExp.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  ckLateExp.advance(3_000) // +22 s total: cold launch finishes -> no extra timer budget beyond +30 s
+  hLateExp.launchDone = true
+  hLateExp.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  expect(hLateExp.serverCheckCalls).toBe(1)
+  ckLateExp.advance(8_000) // +30,000 ms total (+11,000 ms after pull)
+  checkLateExp.resolve(true)
+  await flushMicrotasks()
+  expect(hLateExp.counts.claimTap, 'late pull at +19 s expires at +11,000 ms (+30,000 ms total)').toBe(0)
+  expect(hLateExp.selectedIds).toEqual([])
+
+  // 5. Delayed claim: resolving at 29,999 ms selects; resolving at 30,000 ms refuses selection
+  const ckClaimOk = new FakeClock(1_800_000_010_000, 10_000)
+  const hClaimOk = await makeV2Harness({ version: 2, clock: ckClaimOk })
+  const claimOk = deferred<unknown>()
+  hClaimOk.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : claimOk.promise)
+  hClaimOk.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(hClaimOk.counts.claimTap).toBe(1)
+  ckClaimOk.advance(PUSH_TAP_TTL_MS - 1) // 29,999 ms while awaiting claim
+  claimOk.resolve({ claimed: true })
+  await flushMicrotasks()
+  expect(hClaimOk.selectedIds, 'delayed claim resolving at 29,999 ms selects').toEqual(['local-todo-123'])
+
+  const ckClaimExp = new FakeClock(1_800_000_010_000, 10_000)
+  const hClaimExp = await makeV2Harness({ version: 2, clock: ckClaimExp })
+  const claimExp = deferred<unknown>()
+  hClaimExp.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : claimExp.promise)
+  hClaimExp.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(hClaimExp.counts.claimTap).toBe(1)
+  ckClaimExp.advance(PUSH_TAP_TTL_MS) // hits exact 30,000 ms while awaiting claim
+  claimExp.resolve({ claimed: true })
+  await flushMicrotasks()
+  expect(hClaimExp.selectedIds, 'delayed claim resolving at 30,000 ms refuses selection').toEqual([])
+
+  // 6. User input, navigation, or blocker AFTER 5 s (at +6.5 s) still cancels permanently
+  for (const cancel of [
+    (x: typeof hWarm145) => x.ctrl.onUserInput(),
+    (x: typeof hWarm145) => x.ctrl.onNavigation(),
+    (x: typeof hWarm145) => { x.hasBlocker = true; x.ctrl.onBlockerStateChange(); x.hasBlocker = false },
+  ]) {
+    const ckIn = new FakeClock(1_800_000_010_000, 10_000)
+    const hIn = await makeV2Harness({ version: 2, clock: ckIn })
+    const gIn = deferred<boolean>()
+    hIn.setServerCheck(() => gIn.promise)
+    hIn.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
+    hIn.ctrl.onPushTapEvent()
+    await flushMicrotasks()
+    ckIn.advance(6_500) // past the old 5 s mark, still waiting
+    expect(ckIn.activeTimerCount(), 'tap wait still active at +6.5 s before input').toBe(1)
+    cancel(hIn)
+    expect(ckIn.activeTimerCount(), 'input after 5 s clears deadline timer').toBe(0)
+    ckIn.advance(2_000)
+    gIn.resolve(true)
+    await flushMicrotasks()
+    expect(hIn.counts.claimTap, 'input after 5 s cancels tap permanently').toBe(0)
+    expect(hIn.selectedIds).toEqual([])
+  }
 })

@@ -128,7 +128,7 @@
   import { createLastChangeController, findPreviousCopy, type LastChangeView } from '../last_change'
   import {
     NATIVE_PUSH_EVENT, NATIVE_PUSH_TAP_EVENT, PUSH_MESSAGES,
-    createNativePushController, formatPushStatus, isTrustedPushOnSubmission, parsePushCommand, readNativePushBridge,
+    createNativePushController, formatPushStatus, parsePushCommand, readNativePushBridge,
     type PushTapTargetResult,
   } from '../native_push'
   import { createShellSwipeController, type NavigationLike, type RouteSwipeRefusal } from '../shell_swipe'
@@ -8438,7 +8438,6 @@
         if (pushCmd === 'invalid') return alert(PUSH_MESSAGES.invalidSyntax)
         if (!pushController.canUseBasicContext()) return alert(PUSH_MESSAGES.requiresApp)
         if (pushCmd === 'on') {
-          if (!isTrustedPushOnSubmission(mindbox, e, return_alerts)) return alert(PUSH_MESSAGES.useCreateInMindbox)
           if (!pushController.canEnrollNow()) return alert(PUSH_MESSAGES.requiresApp)
           clearMindbox()
           return (window['_mindbox_return'] = pushController.enable().then(msg => (msg ? alert(msg) : undefined), () => alert(PUSH_MESSAGES.enrollmentUnconfirmed)))
@@ -8451,7 +8450,6 @@
       if (wakeTrialCmd !== null) {
         if (wakeTrialCmd === 'invalid') return alert(WAKE_TRIAL_MESSAGES.invalidSyntax)
         if (!wakeTrial || !isWakeTrialContext()) return alert(WAKE_TRIAL_MESSAGES.requiresApp)
-        if (!isTrustedPushOnSubmission(mindbox, e, return_alerts)) return alert(WAKE_TRIAL_MESSAGES.useCreateInMindbox)
         clearMindbox()
         const res = wakeTrialCmd === 'status' ? wakeTrial.status() : wakeTrial.setEnabled(wakeTrialCmd === 'on')
         return alert(res.status)
@@ -14233,6 +14231,7 @@
           }
           signInRecovery = false
           if (action == 'apply_user' && !admin && confirmedUid === PUBLISHER_UID) {
+            wakeTrial?.setEnabled(true)
             void pushController.pull()
             void pushController.pullTap()
           }

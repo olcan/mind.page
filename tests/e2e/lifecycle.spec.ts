@@ -7592,7 +7592,7 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
     expect(snap.exists, `item ${id} exists on server`).toBe(true)
     return JSON.parse(await decryptWithSecret(snap.data()!.cipher, secret)).text as string
   }
-  const runMindboxCmd = async (page: Page, cmd: string) => {
+  const runMindboxCmd = async (page: Page, cmd: string, via: 'create' | 'toolbar' = 'create') => {
     const signBtn = page.locator('.sync-sign .sync-sign-dismiss')
     if (await signBtn.isVisible().catch(() => false)) {
       await signBtn.click().catch(() => {})
@@ -7602,7 +7602,22 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
       await focusMindbox(page)
     }
     await mindbox(page).fill(cmd)
-    await page.locator('.header-container .button.create').click()
+    if (via === 'toolbar') {
+      // Exact synthetic Shift+Enter sequence sent by key_buttons.js Create/Done toolbar
+      await page.evaluate(() => {
+        const ta = document.getElementById('textarea-mindbox')!
+        for (const [type, init] of [
+          ['keydown', { key: 'Shift', code: 'ShiftLeft', shiftKey: true, bubbles: true, cancelable: true, composed: true }],
+          ['keydown', { key: 'Enter', code: 'Enter', shiftKey: true, bubbles: true, cancelable: true, composed: true }],
+          ['keyup', { key: 'Enter', code: 'Enter', shiftKey: true, bubbles: true, cancelable: true, composed: true }],
+          ['keyup', { key: 'Shift', code: 'ShiftLeft', shiftKey: false, bubbles: true, cancelable: true, composed: true }],
+        ] as const) {
+          ta.dispatchEvent(new KeyboardEvent(type, init))
+        }
+      })
+    } else {
+      await page.locator('.header-container .button.create').click()
+    }
     const modal = page.locator('.background.visible .modal')
     await expect(modal, `${cmd}: modal opens`).toBeVisible({ timeout: 10_000 })
     const msg = (await modal.innerText()).trim()
@@ -7775,20 +7790,21 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
           })
         })
 
-        // Phase A: Default OFF and untrusted submission rejection
+        // Phase A: Automatic ON on returning window without any `on` command; peer switched OFF
+        // programmatically and left OFF through recovery.
         expect(
-          await page.evaluate(() => window._create('/_wake_trial on', { command: true, return_alerts: true })),
-          `${layout}: untrusted _create rejected`
-        ).toBe('Use Create in the MindBox to run /_wake_trial.')
+          await page2.evaluate(() => window._create('/_wake_trial off', { command: true, return_alerts: true })),
+          `${layout}: peer switched off programmatically`
+        ).toBe('Wake trial: off in this window until reload. Last armed wake: none.')
         const statusDefault = await runMindboxCmd(page, '/_wake_trial status')
-        expect(statusDefault, `${layout}: default OFF status`).toContain('Wake trial: off. Last armed wake: none.')
+        expect(statusDefault, `${layout}: returning window defaults ON with no result`).toBe(
+          'Wake trial: on. Last armed wake: none.'
+        )
         await expect(mindbox(page), `${layout}: MindBox cleared after status`).toHaveValue('')
         const offWakeTime = await page.evaluate(() => window._wake_nudge?.time ?? 0)
 
-        // Phase B: Switch ON -> held Write ACK + changed reply + single-pass Listen GET 400 recovery
-        const onMsg = await runMindboxCmd(page, '/_wake_trial on')
-        expect(onMsg, `${layout}: enabled in this document`).toContain('Wake trial: on (this document only). Last armed wake: none.')
-        await expect(mindbox(page), `${layout}: MindBox cleared after on`).toHaveValue('')
+        // Phase B: Automatic ON recovery (with neither `on` command submitted on p1 and p2 left OFF) ->
+        // held Write ACK + changed reply + single-pass Listen GET 400 recovery
         await expect.poll(() => cut.stats().hasActiveGet, { timeout: 10_000 }).toBe(true)
 
         const writeSidBefore = writeAck.currentSid()
@@ -7875,7 +7891,7 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
 
         const statusAfterUse = await runMindboxCmd(page, '/_wake_trial status')
         expect(statusAfterUse, `${layout}: local status reports single pass used`).toMatch(
-          /Wake trial: on \(this document only\)\. Last armed wake: \d{13} \([^)]+\), pass used in \d{1,4} ms\./
+          /Wake trial: on\. Last armed wake: \d{13} \([^)]+\), pass used in \d{1,4} ms\./
         )
         const elapsedMatch = statusAfterUse.match(/pass used in (\d+) ms\./)
         expect(Number(elapsedMatch?.[1]), `${layout}: pass elapsed ms < 5000`).toBeLessThan(5_000)
@@ -7898,10 +7914,17 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
         expect(writeAck.currentSid(), `${layout}: Write channel kept the exact same SID`).toBe(writeSidBefore)
         await expect.poll(() => page2!.evaluate(l => window._item(l, true)?.text ?? '', LABEL), { timeout: 10_000 }).toBe(Y)
 
-        // Peer safety: peer window saves cleanly after recovery and p1 receives it
+        // Peer stayed OFF through recovery, saves cleanly, and can be switched ON manually afterward
+        expect(
+          await page2.evaluate(() => window._create('/_wake_trial status', { command: true, return_alerts: true })),
+          `${layout}: peer remained OFF through recovery`
+        ).toBe('Wake trial: off in this window until reload. Last armed wake: none.')
         await page2.evaluate(([l, t]) => void window._item(l, true)!.write(t, ''), [PEER_LABEL, PEER_V2] as const)
         await expect.poll(() => serverText(peerItemId), { timeout: 10_000 }).toBe(PEER_V2)
         await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', PEER_LABEL), { timeout: 10_000 }).toBe(PEER_V2)
+        const peerOnMsg = await runMindboxCmd(page2, '/_wake_trial on')
+        expect(peerOnMsg, `${layout}: manual ON in peer succeeds`).toBe('Wake trial: on. Last armed wake: none.')
+        await expect(mindbox(page2), `${layout}: peer MindBox cleared after manual on`).toHaveValue('')
 
         expect(await page.evaluate(() => window._init_time), `${layout}: p1 never reloaded`).toBe(beforeInit)
         expect(await page2.evaluate(() => window._init_time), `${layout}: p2 never reloaded`).toBe(beforeInit2)
@@ -7966,9 +7989,14 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
         }
         expect(foundStoreV, `${layout}: hidden store committed to server after replacement recovered`).toBe(7)
 
-        // Phase D: Switch OFF keeps last wake result in this document, OFF refusal control retries old SID (>= 2 GETs, no fresh Listen), and reload clears state
-        const offMsg = await runMindboxCmd(page, '/_wake_trial off')
-        expect(offMsg, `${layout}: off keeps last wake result in this document`).toContain('Wake trial: off. Last armed wake:')
+        // Phase D: Switch OFF via toolbar synthetic Shift+Enter keeps timestamped last result in this
+        // window, OFF refusal control retries old SID (>= 2 GETs, no fresh Listen), and reload from OFF
+        // returns to automatic ON with no result.
+        const offMsg = await runMindboxCmd(page, '/_wake_trial off', 'toolbar')
+        expect(offMsg, `${layout}: toolbar synthetic Shift+Enter off keeps timestamped last result`).toMatch(
+          /^Wake trial: off in this window until reload\. Last armed wake: \d{13} \([^)]+\), pass (?:used in \d{1,4} ms|not used)\.$/
+        )
+        await expect(mindbox(page), `${layout}: MindBox cleared after synthetic toolbar off`).toHaveValue('')
         expect(await page.evaluate(() => window._init_time), `${layout}: still zero reloads before explicit reload`).toBe(beforeInit)
 
         await expect.poll(() => cut.stats().hasActiveGet, { timeout: 10_000 }).toBe(true)
@@ -7987,8 +8015,8 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
         await page.reload()
         await waitForApp(page)
         settling = false
-        expect(await runMindboxCmd(page, '/_wake_trial status'), `${layout}: reload clears switch and last result`).toContain(
-          'Wake trial: off. Last armed wake: none.'
+        expect(await runMindboxCmd(page, '/_wake_trial status'), `${layout}: reload from OFF defaults back ON with no result`).toBe(
+          'Wake trial: on. Last armed wake: none.'
         )
 
         expect(unexpectedExternal, `${layout}: zero unexpected external requests`).toEqual([])
@@ -8001,6 +8029,41 @@ test('wake trial: owner shell single-pass Listen GET 400 recovery with held writ
         await cut.stop().catch(() => {})
         await page2?.close().catch(() => {})
         await context.close().catch(() => {})
+      }
+    }
+
+    // Rejected non-shell (owner in ordinary browser) and non-owner (ALICE in iPhone shell) controls
+    for (const kind of ['non-shell', 'non-owner'] as const) {
+      const rejUser = kind === 'non-owner' ? ALICE : ADMIN
+      const rejSecret = kind === 'non-owner' ? secretFor(ALICE, PHRASE) : secret
+      const rejCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 })
+      try {
+        await rejCtx.addInitScript(
+          ([sec, isShell]) => {
+            localStorage.setItem('mindpage_secret', sec)
+            localStorage.setItem('mindpage_kdf', 'off')
+            if (isShell) {
+              Object.defineProperty(navigator, 'platform', { get: () => 'iPhone', configurable: true })
+              Object.defineProperty(navigator, 'standalone', { get: () => false, configurable: true })
+              Object.defineProperty(window, 'webkit', {
+                value: { messageHandlers: { mindPageAuthV1: { postMessage: () => Promise.resolve({ error: 'cancelled' }) } } },
+                configurable: true,
+              })
+            }
+          },
+          [rejSecret, kind === 'non-owner'] as const
+        )
+        const rejPage = await rejCtx.newPage()
+        await loadUser(rejPage, rejUser)
+        await waitForApp(rejPage)
+        for (const cmd of ['/_wake_trial status', '/_wake_trial on']) {
+          expect(
+            await rejPage.evaluate(c => window._create(c, { command: true, return_alerts: true }), cmd),
+            `${kind}: ${cmd} rejected`
+          ).toBe('Wake trial requires your signed-in notebook in the Mind.Page iPhone app.')
+        }
+      } finally {
+        await rejCtx.close().catch(() => {})
       }
     }
   } finally {

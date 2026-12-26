@@ -13,7 +13,6 @@ import {
   createNativePushController,
   formatPushStatus,
   getNativePushHandler,
-  isTrustedPushOnSubmission,
   openPushRecord,
   parseNativePushReply,
   parsePushCommand,
@@ -232,13 +231,6 @@ test('command parser, trusted gate, handler URL boundary, and exact fixed messag
   ]
   for (const [text, want] of cases) expect(parsePushCommand(text), text).toBe(want)
 
-  expect(isTrustedPushOnSubmission(true, { code: 'Enter', isTrusted: true }, false)).toBe(true)
-  expect(isTrustedPushOnSubmission(true, { code: 'Enter', isTrusted: false }, false)).toBe(false)
-  expect(isTrustedPushOnSubmission(true, { code: 'Enter' }, false)).toBe(false)
-  expect(isTrustedPushOnSubmission(true, null, false)).toBe(false)
-  expect(isTrustedPushOnSubmission(false, { isTrusted: true }, false)).toBe(false)
-  expect(isTrustedPushOnSubmission(true, { isTrusted: true }, true)).toBe(false)
-
   const h = { postMessage: () => Promise.resolve({ state: 'off' }) }
   for (const href of ['https://olcan.com/', 'https://olcan.com/#notes/top', 'http://localhost:3100/', 'http://127.0.0.1:3100/#x']) {
     expect(getNativePushHandler({ href, isTopLevel: true, documentAttached: true, fixed: false, sharedOrigin: false, handler: h }), href).toBe(h)
@@ -261,7 +253,6 @@ test('command parser, trusted gate, handler URL boundary, and exact fixed messag
   expect(PUSH_MESSAGES).toEqual({
     invalidSyntax: 'Use /_push on, /_push off or /_push status.',
     requiresApp: 'Push requires your signed-in notebook in the Mind.Page app.',
-    useCreateInMindbox: 'Use Create in the MindBox to run /_push on.',
     busy: 'Busy. Try again.',
     runOffFirst: 'Run /_push off before enrolling again.',
     setupCancelled: 'Push setup cancelled.',

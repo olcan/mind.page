@@ -1,4 +1,5 @@
-// Single-pass wake trial for the Firestore Listen backchannel (in-document, default off).
+// Single-pass wake trial for the Firestore Listen backchannel (controller starts off; route
+// enables once after confirmed owner sign-in in the iPhone app, off in this window until reload).
 // Kept independent of wake_trace.ts (no six-line cap, no removal date, strict SID/database tracking)
 // and of fetch_policy.ts (initial AID=0, Write, POST, auth, and proxy rules stay untouched).
 // Adds zero timers, zero storage writes, zero network requests, and zero publications.
@@ -15,7 +16,6 @@ export type WakeTrialCommand = 'on' | 'off' | 'status' | 'invalid'
 export const WAKE_TRIAL_MESSAGES = Object.freeze({
   invalidSyntax: 'Use /_wake_trial on, /_wake_trial off or /_wake_trial status.',
   requiresApp: 'Wake trial requires your signed-in notebook in the Mind.Page iPhone app.',
-  useCreateInMindbox: 'Use Create in the MindBox to run /_wake_trial.',
 })
 
 export type WakeTrialResult = {
@@ -66,7 +66,7 @@ export function parseWakeTrialCommand(text: string): WakeTrialCommand | null {
 }
 
 export function formatWakeTrialStatus(enabled: boolean, lastResult: WakeTrialResult | null): string {
-  const mode = enabled ? 'Wake trial: on (this document only).' : 'Wake trial: off.'
+  const mode = enabled ? 'Wake trial: on.' : 'Wake trial: off in this window until reload.'
   if (!lastResult) return `${mode} Last armed wake: none.`
   const iso = Number.isFinite(lastResult.wakeTime) ? new Date(lastResult.wakeTime).toISOString() : 'unknown'
   const detail = lastResult.used ? `pass used in ${lastResult.elapsedMs} ms` : 'pass not used'

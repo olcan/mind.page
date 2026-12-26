@@ -221,6 +221,7 @@ async function installFakePushHandler(
       let memTuple: { enrollmentId: string; token: string; registeredAtMs: number } | null = null
       let nextIdx = nextEnableIndex
       let authCalls = 0
+      let enableBehavior: 'ok' | 'cancel' = 'ok'
       let disableBehavior: 'ok' | 'hold' | 'reject' = 'ok'
       const emittedSentinels: string[] = []
       const counts = { status: 0, enable: 0, refresh: 0, disable: 0, registrations: 0, badReq: 0 }
@@ -253,6 +254,7 @@ async function installFakePushHandler(
           if (op === 'enable') {
             counts.enable++
             if (state !== 'off') return Promise.resolve({ error: 'busy' })
+            if (enableBehavior === 'cancel') return Promise.resolve({ error: 'cancelled' })
             const idx = nextIdx++
             const id = mkId(idx), tok = mkTok(idx)
             emittedSentinels.push(id, tok)
@@ -294,6 +296,7 @@ async function installFakePushHandler(
         counts: () => ({ ...counts, authCalls }),
         state: () => state,
         hasDurableId: () => durableId !== null,
+        setEnableBehavior: (mode: 'ok' | 'cancel') => { enableBehavior = mode },
         setDisableBehavior: (mode: 'ok' | 'hold' | 'reject') => { disableBehavior = mode },
         rotate: (tokIdx: number, registeredAtMs: number) => {
           if (!durableId || state !== 'ready') return false
@@ -418,7 +421,7 @@ function scanZipForNeedles(zipPath: string, needles: string[]): { entries: numbe
   return { entries: total, hits }
 }
 
-test('browser, older shell, invalid syntax, synthetic vs real Create & trusted keyboard /_push on, fresh status', async ({ browser }) => {
+test('browser, older shell, invalid syntax, synthetic Shift+Enter, _create, rendered link & real Create/keyboard /_push on, fresh status', async ({ browser }) => {
   const snap = await snapshotAdmin()
   await seedAdminKdfProfile()
   const key = await importV1Key(KEY_BYTES)
@@ -449,7 +452,8 @@ test('browser, older shell, invalid syntax, synthetic vs real Create & trusted k
       await ctx.close()
     }
 
-    // 2. Native shell (both mindPageAuthV1 and mindPagePushV1): synthetic rejections + real Create + trusted keyboard
+    // 2. Native shell (both mindPageAuthV1 and mindPagePushV1): synthetic Shift+Enter, awaited _create,
+    //    rendered command link (Cancel vs Run preserving draft), plus real Create & trusted keyboard
     const ctx = await browser.newContext()
     const page = await ctx.newPage()
     await installFirebaseSpies(page)
@@ -457,72 +461,111 @@ test('browser, older shell, invalid syntax, synthetic vs real Create & trusted k
     await openUnlockedAdminAtRoot(page)
     await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
 
-    const itemsBefore = await page.evaluate(() => window.__items.length)
-    const countsBeforeSynthetic = await page.evaluate(() => (window as unknown as { __pushFake: { counts: () => Record<string, number> } }).__pushFake.counts())
-    const spyBeforeSynthetic = await readProfileSpyCounts(page)
-    // Synthetic mousedown on header Create
-    await ensureMindboxFocused(page)
-    await mindbox(page).fill('/_push on')
-    await page.evaluate(() => document.querySelector('.header-container .button.create')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })))
-    await dismissAlertModal(page, PUSH_MESSAGES.useCreateInMindbox)
+    // Create an item carrying an inert inline `/_push on` command link matched by the draft string `draftkeep`.
+    await page.evaluate(() =>
+      window._create('#push_link\n<!--inert-->\n- try `/_push on` for draftkeep\n<!--/inert-->'),
+    )
+    await waitWritesSettled(page, '#push_link')
+    const pushLink = page
+      .locator('.column:not(.hidden) .super-container:not(.hidden) .vault-result code.command-link[data-command-link="/_push on"]')
+      .first()
 
-    // Synthetic Shift+Enter on MindBox textarea
+    const readCounts = () =>
+      page.evaluate(() => (window as unknown as { __pushFake: { counts: () => Record<string, number> } }).__pushFake.counts())
+    // Cancel native consent before allocating an ID so each trigger proves baseline read + native gate
+    // with zero registrations, zero transactions, and zero new items.
+    await page.evaluate(() =>
+      (window as unknown as { __pushFake: { setEnableBehavior: (m: 'ok' | 'cancel') => void } }).__pushFake.setEnableBehavior('cancel'),
+    )
+    const itemsBefore = await page.evaluate(() => window.__items.length)
+
+    // 2a. Synthetic Shift+Enter on MindBox textarea (phone key bar shortcut)
+    const c0 = await readCounts()
+    const s0 = await readProfileSpyCounts(page)
     await ensureMindboxFocused(page)
     await mindbox(page).fill('/_push on')
     await page.evaluate(() => {
       const ta = document.getElementById('textarea-mindbox')!
-      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', shiftKey: true, bubbles: true, cancelable: true }))
-      ta.dispatchEvent(new KeyboardEvent('keyup', { key: 'Shift', code: 'ShiftLeft', bubbles: true, cancelable: true }))
+      for (const [type, init] of [
+        ['keydown', { key: 'Shift', code: 'ShiftLeft', shiftKey: true, bubbles: true, cancelable: true, composed: true }],
+        ['keydown', { key: 'Enter', code: 'Enter', shiftKey: true, bubbles: true, cancelable: true, composed: true }],
+        ['keyup', { key: 'Enter', code: 'Enter', shiftKey: true, bubbles: true, cancelable: true, composed: true }],
+        ['keyup', { key: 'Shift', code: 'ShiftLeft', shiftKey: false, bubbles: true, cancelable: true, composed: true }],
+      ] as const) {
+        ta.dispatchEvent(new KeyboardEvent(type, init))
+      }
     })
-    await dismissAlertModal(page, PUSH_MESSAGES.useCreateInMindbox)
-
-    // _create with command, history, emulate_button, and both return_alerts values
-    for (const opts of [
-      { command: true, return_alerts: true },
-      { command: true, history: true, return_alerts: true },
-      { command: true, emulate_button: true, return_alerts: true },
-    ]) {
-      expect(await page.evaluate(o => window._create('/_push on', o), opts)).toBe(PUSH_MESSAGES.useCreateInMindbox)
-    }
-    for (const opts of [{ command: true, return_alerts: false }, { command: true, emulate_button: true, return_alerts: false }]) {
-      await page.evaluate(o => window._create('/_push on', o), opts)
-      await dismissAlertModal(page, PUSH_MESSAGES.useCreateInMindbox)
-    }
-
-    // Inside an unrelated REAL user gesture (navigator.userActivation.isActive === true)
-    await page.evaluate(() => {
-      const btn = document.createElement('button')
-      btn.id = 'e2e-gesture-btn'
-      btn.textContent = 'Trigger'
-      btn.style.cssText = 'position:fixed;top:60px;right:10px;z-index:9999'
-      btn.addEventListener('click', () => {
-        ;(window as unknown as Record<string, unknown>).__gestureResult = {
-          active: navigator.userActivation?.isActive ?? true,
-          ret: window._create('/_push on', { command: true, emulate_button: true, return_alerts: true }),
-        }
-      })
-      document.body.appendChild(btn)
-    })
-    await page.locator('#e2e-gesture-btn').click()
-    expect(await page.evaluate(() => (window as unknown as Record<string, unknown>).__gestureResult)).toEqual({
-      active: true,
-      ret: PUSH_MESSAGES.useCreateInMindbox,
-    })
-
-    // Assert zero push calls (any op), zero getDocFromServer/runTransaction calls, zero item fallbacks from all synthetic paths
-    expect(await page.evaluate(() => (window as unknown as { __pushFake: { counts: () => Record<string, number> } }).__pushFake.counts())).toEqual(countsBeforeSynthetic)
-    expect(await readProfileSpyCounts(page), 'zero getDocFromServer/runTransaction on synthetic enrollment').toEqual(spyBeforeSynthetic)
-    expect(await page.evaluate(() => window.__items.length)).toBe(itemsBefore)
+    await dismissAlertModal(page, PUSH_MESSAGES.setupCancelled)
+    await expect(mindbox(page), 'MindBox cleared after synthetic Shift+Enter').toHaveValue('')
+    const c1 = await readCounts()
+    const s1 = await readProfileSpyCounts(page)
+    expect(c1.status, 'synthetic Shift+Enter checked status once').toBe(c0.status + 1)
+    expect(c1.enable, 'synthetic Shift+Enter reached enable once').toBe(c0.enable + 1)
+    expect(c1.registrations, 'declined consent records zero registrations').toBe(0)
+    expect(s1.userReads, 'synthetic Shift+Enter read fresh baseline once').toBe(s0.userReads + 1)
+    expect(s1.transactions, 'declined consent runs zero transactions').toBe(s0.transactions)
+    expect(await page.evaluate(() => window.__items.length), 'synthetic Shift+Enter creates zero items').toBe(itemsBefore)
     expect((await firestore().collection('users').doc(ADMIN.uid).get()).data()?.[NATIVE_PUSH_FIELD]).toBeUndefined()
 
-    // Real header Create submission -> enrolled! Also proves both spies increment on the positive path.
+    // 2b. Awaited `_create('/_push on', { command: true, return_alerts: true })`
+    expect(
+      await page.evaluate(() => window._create('/_push on', { command: true, return_alerts: true })),
+      'awaited _create returns cancellation message',
+    ).toBe(PUSH_MESSAGES.setupCancelled)
+    const c2 = await readCounts()
+    const s2 = await readProfileSpyCounts(page)
+    expect(c2.status, '_create checked status once').toBe(c1.status + 1)
+    expect(c2.enable, '_create reached enable once').toBe(c1.enable + 1)
+    expect(c2.registrations, '_create declined consent records zero registrations').toBe(0)
+    expect(s2.userReads, '_create read fresh baseline once').toBe(s1.userReads + 1)
+    expect(s2.transactions, '_create declined consent runs zero transactions').toBe(s1.transactions)
+    expect(await page.evaluate(() => window.__items.length), '_create creates zero items').toBe(itemsBefore)
+    expect((await firestore().collection('users').doc(ADMIN.uid).get()).data()?.[NATIVE_PUSH_FIELD]).toBeUndefined()
+
+    // 2c. Rendered command link: Cancel makes zero calls; Run preserves MindBox draft and reaches enable once
+    await ensureMindboxFocused(page)
+    await mindbox(page).fill('draftkeep')
+    await expect(pushLink, 'rendered `/_push on` command link is visible').toBeVisible({ timeout: 15_000 })
+
+    await pushLink.click()
+    const confirmCancel = page.locator('.background.visible .modal')
+    await expect(confirmCancel).toBeVisible({ timeout: 5_000 })
+    await expect(confirmCancel).toContainText('Run this command?')
+    await confirmCancel.locator('.button.cancel').click()
+    await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+    expect(await readCounts(), 'link Cancel makes zero push handler calls').toEqual(c2)
+    expect(await readProfileSpyCounts(page), 'link Cancel makes zero profile reads or transactions').toEqual(s2)
+    expect(await mindbox(page).inputValue(), 'link Cancel preserves MindBox draft').toBe('draftkeep')
+    expect(await page.evaluate(() => window.__items.length), 'link Cancel creates zero items').toBe(itemsBefore)
+
+    await pushLink.click()
+    const confirmRun = page.locator('.background.visible .modal')
+    await expect(confirmRun).toBeVisible({ timeout: 5_000 })
+    await expect(confirmRun).toContainText('Run this command?')
+    await confirmRun.locator('.button.confirm').click()
+    await dismissAlertModal(page, PUSH_MESSAGES.setupCancelled)
+    expect(await mindbox(page).inputValue(), 'link Run preserves MindBox draft').toBe('draftkeep')
+    const c3 = await readCounts()
+    const s3 = await readProfileSpyCounts(page)
+    expect(c3.status, 'link Run checked status once').toBe(c2.status + 1)
+    expect(c3.enable, 'link Run reached enable once').toBe(c2.enable + 1)
+    expect(c3.registrations, 'link Run declined consent records zero registrations').toBe(0)
+    expect(s3.userReads, 'link Run read fresh baseline once').toBe(s2.userReads + 1)
+    expect(s3.transactions, 'link Run declined consent runs zero transactions').toBe(s2.transactions)
+    expect(await page.evaluate(() => window.__items.length), 'link Run creates zero items').toBe(itemsBefore)
+    expect((await firestore().collection('users').doc(ADMIN.uid).get()).data()?.[NATIVE_PUSH_FIELD]).toBeUndefined()
+
+    // 2d. Real header Create submission -> enrolled! Also proves both spies increment on the positive path.
+    await page.evaluate(() =>
+      (window as unknown as { __pushFake: { setEnableBehavior: (m: 'ok' | 'cancel') => void } }).__pushFake.setEnableBehavior('ok'),
+    )
     await ensureMindboxFocused(page)
     await mindbox(page).fill('/_push on')
     await page.locator('.header-container .button.create').click()
     await dismissAlertModal(page, PUSH_MESSAGES.enrolled)
     const spyAfterEnroll = await readProfileSpyCounts(page)
-    expect(spyAfterEnroll.userReads, 'positive path increments getDocFromServer spy').toBeGreaterThan(spyBeforeSynthetic.userReads)
-    expect(spyAfterEnroll.transactions, 'positive path increments runTransaction spy').toBeGreaterThan(spyBeforeSynthetic.transactions)
+    expect(spyAfterEnroll.userReads, 'positive path increments getDocFromServer spy').toBeGreaterThan(s3.userReads)
+    expect(spyAfterEnroll.transactions, 'positive path increments runTransaction spy').toBeGreaterThan(s3.transactions)
     expect(await page.evaluate(() => (window as unknown as { __pushFake: { counts: () => { authCalls: number } } }).__pushFake.counts().authCalls), 'push never touches auth handler').toBe(0)
     const server1 = (await firestore().collection('users').doc(ADMIN.uid).get()).data()!
     const rec1 = await openPushRecord(server1[NATIVE_PUSH_FIELD], ADMIN.uid, key, Date.now())
