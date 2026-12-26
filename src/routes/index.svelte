@@ -2529,8 +2529,20 @@
   // nothing when the top is already in view. With `push: false` (an entry already owned by Clear in
   // resetToTop), scroll to the header and stamp its destination onto that entry without pushing a
   // second step. Returns whether it scrolled
-  function scrollToTopWithHistory({ push = true }: { push?: boolean } = {}) {
-    if (scrolledToTop()) return false
+  function scrollToTopWithHistory({
+    push = true,
+    toggleBox = null,
+  }: { push?: boolean; toggleBox?: HTMLTextAreaElement | null } = {}) {
+    if (scrolledToTop()) {
+      if (!headerdiv || !toggleBox) return false
+      if (document.activeElement === toggleBox) {
+        toggleBox.blur()
+        forgetMindboxRestore()
+        return document.activeElement !== toggleBox
+      }
+      toggleBox.focus({ preventScroll: true })
+      return document.activeElement === toggleBox
+    }
     // header beyond the scroll range: nothing to scroll to, so push no entry and leave the key to its caller
     const headerTop = pageTop()
     if (scroller.scrollTop < headerTop && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2) return false
@@ -2568,11 +2580,12 @@
   // clear the MindBox and scroll to the header as ONE history step (for the key bar's Reset button):
   // one Back returns to the last applied query and live reading position, one Forward returns to
   // empty at the header; an unapplied draft over an empty entry is discarded and delegated to Up
-  function resetToTop(): boolean {
+  function resetToTop(options?: { toggleFocus?: boolean }): boolean {
     if (!initialized || modal.visible() || fixed || !userInput()) return false
     const box = textArea(-1)
     const hasLiveText = !!box?.value
-    if (!hasLiveText && !editorChangePending) return scrollToTopWithHistory()
+    if (!hasLiveText && !editorChangePending)
+      return scrollToTopWithHistory(options?.toggleFocus ? { toggleBox: box } : undefined)
 
     const appliedText =
       returning() && stopView?.index === null ? (window['_mindboxApplied'] ?? '') : (currentState().editorText ?? '')
@@ -2702,7 +2715,7 @@
     scroller.scrollTo(0, dest)
     if (ios && headerScrolled && headerdiv && trackedHeaderTop !== null) {
       const headerTop = pageTop()
-      if (headerTop === trackedHeaderTop) restedAtHeader = Math.abs(scroller.scrollTop - headerTop) <= 2
+      if (headerTop === trackedHeaderTop) restedAtHeader = sampleAtTop(headerTop)
     }
     // console.trace()
   }
@@ -2738,11 +2751,19 @@
   // header's top matches `trackedHeaderTop`; the observer only keeps or clears it.
   let trackedHeaderTop: number | null = null
   let restedAtHeader = false
+  let atTop = false
+  let lastScrollTop: number | null = null
+
+  function sampleAtTop(top: number, scrollTop = scroller.scrollTop): boolean {
+    lastScrollTop = scrollTop
+    atTop = Math.abs(scrollTop - top) <= 2
+    return atTop
+  }
 
   function syncHeaderTop() {
     if (!ios || !headerdiv) return
     trackedHeaderTop = pageTop()
-    restedAtHeader = headerScrolled && Math.abs(scroller.scrollTop - trackedHeaderTop) <= 2
+    restedAtHeader = sampleAtTop(trackedHeaderTop) && headerScrolled
   }
 
   function holdHeaderOnPaddingChange() {
@@ -2751,6 +2772,7 @@
     const prevHeaderTop = trackedHeaderTop
     const nextHeaderTop = pageTop()
     trackedHeaderTop = nextHeaderTop
+    if (lastScrollTop !== null) atTop = Math.abs(lastScrollTop - nextHeaderTop) <= 2
     if (!restedAtHeader) return
     if (!headerScrolled || prevHeaderTop === null || nextHeaderTop === prevHeaderTop) return
     const active = document.activeElement
@@ -2767,7 +2789,7 @@
       shiftHost?.active?.noteAppJump()
       scroller.scrollTo(0, nextHeaderTop)
     }
-    restedAtHeader = Math.abs(scroller.scrollTop - nextHeaderTop) <= 2
+    restedAtHeader = sampleAtTop(nextHeaderTop)
   }
 
   function observeHeaderPadding(node: HTMLElement, active: boolean) {
@@ -3030,7 +3052,9 @@
       // quantization) while target can be fractional/rounded, so the gap can reach ~2px --
       // observed live 2026-08-31 (scrollTop 1251.82 vs offsetTop 1253), which left
       // headerScrolled false forever and the loading overlay opaque over a fine page
-      headerScrolled = scroller.scrollTop >= headerTop - 2
+      const scrollTop = scroller.scrollTop
+      headerScrolled = scrollTop >= headerTop - 2
+      sampleAtTop(headerTop, scrollTop)
       if (ios && headerScrolled) syncHeaderTop()
     }
 
@@ -8417,6 +8441,13 @@
   let installed_dependencies = new Set<string>()
   let editorText = ''
   let editor
+  let mindboxClearTop = false
+  function setMindboxClearTop(next: boolean) {
+    if (next === mindboxClearTop) return
+    mindboxClearTop = next
+    document.documentElement.toggleAttribute('data-mindbox-clear-top', next)
+  }
+  $: if (isClient) setMindboxClearTop(!fixed && !!headerdiv && atTop && editorText === '' && !editorChangePending)
 
   // nodes whose selections belong to an editable field or a dialog rather than the page's own text
   const EDITABLE_SELECTION =
@@ -11957,9 +11988,10 @@
     const band = topBand()
     const headerTop = scrollTopOf(headerdiv)
     const top = headerTop + band
-    const y = scroller.scrollTop - headerTop
-    const dist = scroller.scrollTop - top
-    const atTop = Math.abs(dist) <= 2
+    const scrollTop = scroller.scrollTop
+    const y = scrollTop - headerTop
+    const dist = scrollTop - top
+    sampleAtTop(top, scrollTop)
     if (ios && headerScrolled && trackedHeaderTop !== null && top === trackedHeaderTop)
       restedAtHeader = atTop
     if (dist < 24) {

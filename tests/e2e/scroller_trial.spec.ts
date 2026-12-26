@@ -1672,6 +1672,7 @@ test('iPhone setup: header stays within 2 px when 85vh padding changes after loa
         headerRectTop: header.getBoundingClientRect().top,
         scrollTop: scroller.scrollTop,
         activeId: document.activeElement?.id ?? '',
+        clearTop: document.documentElement.hasAttribute('data-mindbox-clear-top'),
       }
     })
 
@@ -1701,6 +1702,7 @@ test('iPhone setup: header stays within 2 px when 85vh padding changes after loa
     expect(before.padInlineHeight, `${mode}: iOS leaves .column-padding on CSS 85vh`).toBe('')
     expect(Math.abs(before.padHeight - 0.85 * 844), `${mode}: initial 85vh padding`).toBeLessThanOrEqual(4)
     expect(Math.abs(before.headerRectTop), `${mode}: load rests at header top`).toBeLessThanOrEqual(2)
+    expect(before.clearTop, `${mode}: clear-top flag set at initial rest`).toBe(true)
 
     // 1. Grow viewport height 844 -> 1044 (+200 px -> ~+170 px in 85vh padding) before any navigation/scroll
     await phone.setViewportSize({ width: 390, height: 1044 })
@@ -1741,6 +1743,7 @@ test('iPhone setup: header stays within 2 px when 85vh padding changes after loa
       smallScrolledBefore.scrollTop - smallScrolledBefore.headerTop,
       `${mode}: premise: reader scrolled only a few px past 2 px band`,
     ).toBeLessThanOrEqual(8)
+    expect(smallScrolledBefore.clearTop, `${mode}: clear-top flag off when scrolled +6 px`).toBe(false)
 
     // Multi-step growth passing through the reader's scroll position (844 -> 851 puts header top ~723,
     // matching the reader's 723) must not turn a stationary reader into one following the header on 851 -> 1044
@@ -1755,6 +1758,7 @@ test('iPhone setup: header stays within 2 px when 85vh padding changes after loa
       Math.abs(smallScrolledMid.scrollTop - smallScrolledBefore.scrollTop),
       `${mode}: intermediate 851 height leaves reader scroll unchanged (before=${smallScrolledBefore.scrollTop.toFixed(1)}, mid=${smallScrolledMid.scrollTop.toFixed(1)})`,
     ).toBeLessThanOrEqual(1)
+    expect(smallScrolledMid.clearTop, `${mode}: clear-top flag on when 851 resize brings header onto stationary reader`).toBe(true)
 
     await phone.setViewportSize({ width: 390, height: 1044 })
     await waitPaddingNear(1044, `${mode} small-scrolled grown 1044`)
@@ -1767,6 +1771,7 @@ test('iPhone setup: header stays within 2 px when 85vh padding changes after loa
       Math.abs(smallScrolledAfter.scrollTop - smallScrolledBefore.scrollTop),
       `${mode}: +6 px reader scroll stays put across 85vh growth (before=${smallScrolledBefore.scrollTop.toFixed(1)}, after=${smallScrolledAfter.scrollTop.toFixed(1)})`,
     ).toBeLessThanOrEqual(1)
+    expect(smallScrolledAfter.clearTop, `${mode}: clear-top flag off when 1044 resize moves header past stationary reader`).toBe(false)
 
     await phone.evaluate(() => {
       const header = document.querySelector<HTMLElement>('.header')!
@@ -2521,6 +2526,47 @@ test('iPhone setup: Page mode with hide-top-edge adopts the measured top band di
     expect(emptyAtTopTurn.acted, 'empty at top with Forward: _mindbox_reset returns false').toBe(false)
     expect(emptyAtTopTurn.afterIdx, 'empty at top with Forward: zero history steps').toBe(emptyAtTopTurn.beforeIdx)
 
+    // Passive refusal and opt-in focus toggle at Page band 20 before Forward (no scroll, no history step)
+    const passiveAtTop = await phone.evaluate(() => {
+      const w = window as unknown as ResetWin
+      const acted = window._mindbox_reset!({ toggleFocus: true })
+      return { acted, activeId: document.activeElement?.id ?? '', idx: w._history_index ?? -1 }
+    })
+    expect(passiveAtTop, 'passive _mindbox_reset({ toggleFocus: true }) at top refuses without focusing or pushing').toEqual({
+      acted: false,
+      activeId: '',
+      idx: emptyAtTopTurn.beforeIdx,
+    })
+    const beforeOptIn = await readState()
+    expect(Math.abs(beforeOptIn.headerRectTop + 20), 'opt-in premise: resting at band -20').toBeLessThanOrEqual(2)
+    const optFocusIn = await asUser(phone, () => {
+      const w = window as unknown as ResetWin
+      const acted = window._mindbox_reset!({ toggleFocus: true })
+      return {
+        acted,
+        activeId: document.activeElement?.id ?? '',
+        idx: w._history_index ?? -1,
+        scrollTop: window._scroller!().scrollTop,
+        headerRectTop: document.querySelector<HTMLElement>('.header')!.getBoundingClientRect().top,
+      }
+    })
+    expect(Math.abs(optFocusIn.scrollTop - beforeOptIn.scrollTop), 'opt-in focus does not scroll page').toBeLessThanOrEqual(1)
+    expect(Math.abs(optFocusIn.headerRectTop + 20), `opt-in focus keeps band -20 (got ${optFocusIn.headerRectTop.toFixed(1)})`).toBeLessThanOrEqual(2)
+    expect(
+      [optFocusIn.acted, optFocusIn.activeId, optFocusIn.idx],
+      'opt-in at band 20 focuses MindBox with zero history steps',
+    ).toEqual([true, 'textarea-mindbox', beforeOptIn.historyIndex])
+    const optFocusOut = await asUser(phone, () => {
+      const w = window as unknown as ResetWin
+      const acted = window._mindbox_reset!({ toggleFocus: true })
+      return { acted, activeId: document.activeElement?.id ?? '', idx: w._history_index ?? -1, scrollTop: window._scroller!().scrollTop }
+    })
+    expect(
+      [optFocusOut.acted, optFocusOut.activeId, optFocusOut.idx],
+      'second opt-in at band 20 blurs MindBox with zero history steps',
+    ).toEqual([true, '', beforeOptIn.historyIndex])
+    expect(Math.abs(optFocusOut.scrollTop - beforeOptIn.scrollTop), 'opt-in blur keeps scroll position').toBeLessThanOrEqual(1)
+
     await phone.evaluate(() => {
       window._scroller!().scrollTop = (window._page_top?.() ?? 0) + 250
     })
@@ -2538,7 +2584,73 @@ test('iPhone setup: Page mode with hide-top-edge adopts the measured top band di
 
     await goHistory('forward', fwdBranchIdx, 'empty at top with Forward')
     expect(await mindbox(phone).inputValue(), 'empty at top with Forward: Forward still restores #tb_fill_3').toBe('#tb_fill_3')
-    expect(await asUser(phone, () => window._mindbox_reset!()), 'cleanup after reset branches').toBe(true)
+
+    // Pending deletion at top: root attribute stays unset until settled, and toggleFocus settles (+1 history) without blurring
+    await phone.evaluate(() => window._scroll_to(window._page_top!()))
+    await waitHistorySettled()
+    const pendDelAttr = await phone.evaluate(
+      () =>
+        new Promise<{ value: string; pending: boolean; atTop: boolean; attr: boolean }>(resolve => {
+          const w = window as unknown as ResetWin
+          const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+          ta.focus({ preventScroll: true })
+          ta.setRangeText('x', ta.value.length, ta.value.length, 'end')
+          ta.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: 'x' }))
+          ta.setRangeText('', 0, ta.value.length, 'end')
+          ta.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }))
+          requestAnimationFrame(() =>
+            resolve({
+              value: ta.value,
+              pending: w._editor_change_pending === true,
+              atTop: Math.abs(window._scroller!().scrollTop - window._page_top!()) <= 2,
+              attr: document.documentElement.hasAttribute('data-mindbox-clear-top'),
+            }),
+          )
+        }),
+    )
+    expect(pendDelAttr, 'pending deletion at top keeps data-mindbox-clear-top unset').toEqual({ value: '', pending: true, atTop: true, attr: false })
+    await waitHistorySettled()
+    expect(
+      await phone.evaluate(() => document.documentElement.hasAttribute('data-mindbox-clear-top')),
+      'settled deletion at top sets data-mindbox-clear-top',
+    ).toBe(true)
+    expect(
+      await asUser(phone, () => (window._item('#tb_fill_3', true) as unknown as { select: () => boolean }).select()),
+      'pending-deletion opt-in premise: select #tb_fill_3',
+    ).toBe(true)
+    await phone.evaluate(() => window._scroll_to(window._page_top!()))
+    await waitHistorySettled()
+    const pendDelOptIdx = await historyIndex()
+    const pendDelOpt = await asUser(phone, () => {
+      const w = window as unknown as ResetWin
+      const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      const beforeIdx = w._history_index ?? -1
+      ta.focus({ preventScroll: true })
+      ta.setRangeText('x', ta.value.length, ta.value.length, 'end')
+      ta.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: 'x' }))
+      ta.setRangeText('', 0, ta.value.length, 'end')
+      ta.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }))
+      const pendingBefore = w._editor_change_pending === true
+      const acted = window._mindbox_reset!({ toggleFocus: true })
+      return {
+        pendingBefore,
+        acted,
+        pendingAfter: w._editor_change_pending === true,
+        appliedAfter: w._mindboxApplied,
+        activeId: document.activeElement?.id ?? '',
+        beforeIdx,
+        afterIdx: w._history_index ?? -1,
+      }
+    })
+    expect(pendDelOpt, 'pending deletion at top with toggleFocus settles (+1 history) without blurring MindBox').toEqual({
+      pendingBefore: true,
+      acted: true,
+      pendingAfter: false,
+      appliedAfter: '',
+      activeId: 'textarea-mindbox',
+      beforeIdx: pendDelOptIdx,
+      afterIdx: pendDelOptIdx + 1,
+    })
     await phone.evaluate(() => {
       ;(document.activeElement as HTMLElement | null)?.blur?.()
       window._scroll_to(window._page_top!())

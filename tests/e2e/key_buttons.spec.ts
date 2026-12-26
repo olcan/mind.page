@@ -3253,6 +3253,24 @@ test('phone second-row reset button clears the query and scrolls to the top in o
         'Forward returns to empty query and exact _mindboxApplied at top'
       ).toEqual(['', '', true])
 
+      // Already at the top with a query in the box (unfocused): one tap clears without toggling focus
+      await nameNoScroll(resetLabel)
+      await waitSettled('after naming resetLabel at top')
+      expect(Math.abs((await scrollTop(phone)) - top) <= 2, 'premise: at top before clear-at-top reset tap').toBe(true)
+      const resetBoxAtTop = (await reset.boundingBox())!
+      await phone.touchscreen.tap(resetBoxAtTop.x + resetBoxAtTop.width / 2, resetBoxAtTop.y + resetBoxAtTop.height / 2)
+      await expect.poll(() => query(phone), { message: 'at-top reset tap clears the MindBox', timeout: 5_000 }).toBe('')
+      await waitSettled('after at-top reset tap')
+      expect(
+        [
+          await query(phone),
+          await applied(),
+          Math.abs((await scrollTop(phone)) - top) <= 2,
+          await phone.evaluate(() => document.activeElement?.id === 'textarea-mindbox'),
+        ],
+        'settled clear-at-top state: box & _mindboxApplied empty, page at top, MindBox stays unfocused'
+      ).toEqual(['', '', true, false])
+
       // Scrolled ABOVE the header: one tap on reset clears the box and scrolls DOWN to the header
       await nameNoScroll(resetLabel)
       await waitSettled('after naming resetLabel above header')

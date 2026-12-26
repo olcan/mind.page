@@ -3345,7 +3345,94 @@ test('plain width-change turn rule (always on): Body and Page modes, MindBox and
 
     const barLoc = page.locator('[data-key-buttons="bar"]')
     const keysLoc = page.locator('[data-key-buttons="keyboard"]')
+    const resetLoc = page.locator('[data-key-buttons="reset"]')
     const box = mindbox(page)
+
+    // 0. Clear-and-top reset button: first-frame SVG swap on typing, settled clear, and scroll away/back
+    //    without tapping; two trusted taps with keyboard down toggle MindBox focus with text, scroll, and history unchanged
+    await expect(resetLoc, `${tag}/top-focus: reset button visible`).toBeVisible({ timeout: 5_000 })
+    const readResetFrame = (act: 'none' | 'type' | 'clear' | 'away' | 'back') =>
+      page.evaluate(
+        a =>
+          new Promise<{ attr: boolean; svgs: string[]; y: number; top: number }>(resolve => {
+            const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+            const sc = (window as any)._scroller?.() ?? document.body
+            if (a === 'type') {
+              ta.value = 'x'
+              ta.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: 'x' }))
+            } else if (a === 'clear') (window as any)._mindbox_clear?.()
+            else if (a === 'away') sc.scrollTop = window._page_top!() + 240
+            else if (a === 'back') sc.scrollTop = window._page_top!()
+            requestAnimationFrame(() =>
+              resolve({
+                attr: document.documentElement.hasAttribute('data-mindbox-clear-top'),
+                svgs: [...document.querySelectorAll<SVGElement>('[data-key-buttons="reset"] > svg')].map(s => getComputedStyle(s).display),
+                y: sc.scrollTop,
+                top: window._page_top!(),
+              }),
+            )
+          }),
+        act,
+      )
+    await page.evaluate(() => {
+      ;(document.activeElement as HTMLElement | null)?.blur?.()
+      ;(window as any)._mindbox_clear?.()
+      window._scroll_to(window._page_top!())
+    })
+    await expect
+      .poll(() => page.evaluate(() => !(window as any)._editor_change_pending && !(window as any)._history_update_pending), {
+        timeout: 5_000,
+      })
+      .toBe(true)
+    const initReset = await readResetFrame('none')
+    expect([initReset.attr, initReset.svgs], `${tag}/top-focus: clear at top shows focus SVG`).toEqual([true, ['none', 'block']])
+    await focusMindbox(page)
+    const typedReset = await readResetFrame('type')
+    expect([typedReset.attr, typedReset.svgs], `${tag}/top-focus: typing shows reset SVG by first frame`).toEqual([false, ['block', 'none']])
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await expect(box, `${tag}/top-focus: blurred before settled clear`).not.toBeFocused({ timeout: 5_000 })
+    const clearedReset = await readResetFrame('clear')
+    expect([clearedReset.attr, clearedReset.svgs], `${tag}/top-focus: settled clear shows focus SVG by first frame`).toEqual([true, ['none', 'block']])
+    const awayReset = await readResetFrame('away')
+    expect(awayReset.y - awayReset.top, `${tag}/top-focus: scrolled away premise`).toBeGreaterThanOrEqual(100)
+    expect([awayReset.attr, awayReset.svgs], `${tag}/top-focus: scroll away shows reset SVG by first frame`).toEqual([false, ['block', 'none']])
+    const backReset = await readResetFrame('back')
+    expect(Math.abs(backReset.y - backReset.top), `${tag}/top-focus: scrolled back premise`).toBeLessThanOrEqual(2)
+    expect([backReset.attr, backReset.svgs], `${tag}/top-focus: scroll back shows focus SVG by first frame`).toEqual([true, ['none', 'block']])
+    await expect
+      .poll(() => page.evaluate(() => !(window as any)._history_update_pending && document.documentElement.dataset.keyButtonsLift !== 'away'), { timeout: 5_000 })
+      .toBe(true)
+    const tapSnap = () =>
+      page.evaluate(() => {
+        const w = window as any
+        return {
+          active: document.activeElement?.id ?? '',
+          text: (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value,
+          y: (w._scroller?.() ?? document.body).scrollTop as number,
+          idx: (w._history_index ?? -1) as number,
+          len: (w._history?.length ?? -1) as number,
+        }
+      })
+    const tapReset = async () => {
+      const b = (await resetLoc.boundingBox())!
+      await page.touchscreen.tap(b.x + b.width / 2, b.y + b.height / 2)
+    }
+    const beforeTaps = await tapSnap()
+    expect([beforeTaps.active, beforeTaps.text], `${tag}/top-focus: unfocused empty before taps`).toEqual(['', ''])
+    await tapReset()
+    await expect(box, `${tag}/top-focus: first tap focuses MindBox`).toBeFocused({ timeout: 5_000 })
+    const tap1 = await tapSnap()
+    expect(
+      [tap1.text, Math.abs(tap1.y - beforeTaps.y) <= 1, tap1.idx, tap1.len],
+      `${tag}/top-focus: first tap keeps text, scroll, history`,
+    ).toEqual(['', true, beforeTaps.idx, beforeTaps.len])
+    await tapReset()
+    await expect(box, `${tag}/top-focus: second tap blurs MindBox`).not.toBeFocused({ timeout: 5_000 })
+    const tap2 = await tapSnap()
+    expect(
+      [tap2.text, Math.abs(tap2.y - beforeTaps.y) <= 1, tap2.idx, tap2.len],
+      `${tag}/top-focus: second tap keeps text, scroll, history`,
+    ).toEqual(['', true, beforeTaps.idx, beforeTaps.len])
 
     // 1. MindBox: within-2 px tolerance control, then forward (402 -> 669) and reverse (669 -> 402) turns,
     //    one blur each, right row afterwards, draft & selection kept, no submission, tap back + working input
