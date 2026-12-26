@@ -5254,6 +5254,30 @@ const headOf = async (page: import('@playwright/test').Page, label: string, n = 
 }
 // a click on the head's left end, where its small name stands (the status line can hold a link)
 const clickHead = async (page: import('@playwright/test').Page, label: string, n = 0) => (await headOf(page, label, n)).click({ position: { x: 5, y: 8 } })
+// wait for the server-confirmed corpus and the background macro-expansion first pass over items
+// left by earlier rows to finish before creating and querying: while `expandMacros` runs, newly
+// found macro errors trigger `onEditorChange`, inserting error items ahead of search matches,
+// raising the translucent `.loading` overlay, and shifting or scrolling the page
+const waitForCorpusSettled = (page: Page) =>
+  expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const w = window as any
+          const items = w.__items as any[]
+          const expanded = items.every(
+            i =>
+              i.expanded &&
+              (i.expanded.error
+                ? !!i.hasError
+                : i.expanded.deephash == i.deephash && i.expanded.version == i.version)
+          )
+          const loading = document.querySelector('#sapper > .loading')?.classList.contains('visible') ?? false
+          return !!w._server_confirmed && expanded && !loading && !w.__layoutPending
+        }),
+      { message: 'server corpus and background macro expansion settled', timeout: 60_000 }
+    )
+    .toBe(true)
 
 test("an inert section is one line until its item is selected, the search has a match inside it or its head is clicked: the click decides, across redraws, until its item's selection or the search changes", async ({ page }) => {
   await loadAdmin(page)
@@ -5437,29 +5461,7 @@ test("an inert section is one line until its item is selected, the search has a 
 test('inert sections that follow each other are one block under one head, a line of the owner keeps them apart; a link in the head is followed without a toggle; an open block is full width', async ({ page, context }) => {
   await loadAdmin(page)
   const clearLoading = () => expect(page.locator('#sapper > .loading')).not.toHaveClass(/visible/, { timeout: 30_000 })
-  // wait for the server-confirmed corpus and the background macro-expansion first pass over items
-  // left by earlier rows to finish before querying: while `expandMacros` runs, newly found macro
-  // errors trigger `onEditorChange`, inserting error items ahead of `foldmore` matches, raising the
-  // translucent `.loading` overlay, and scrolling upward when no editor is focused
-  await expect
-    .poll(
-      () =>
-        page.evaluate(() => {
-          const w = window as any
-          const items = w.__items as any[]
-          const expanded = items.every(
-            i =>
-              i.expanded &&
-              (i.expanded.error
-                ? !!i.hasError
-                : i.expanded.deephash == i.deephash && i.expanded.version == i.version)
-          )
-          const loading = document.querySelector('#sapper > .loading')?.classList.contains('visible') ?? false
-          return !!w._server_confirmed && expanded && !loading && !w.__layoutPending
-        }),
-      { message: 'server corpus and background macro expansion settled', timeout: 60_000 }
-    )
-    .toBe(true)
+  await waitForCorpusSettled(page)
   const link = new URL('/server_id', page.url()).href
   const tree = region(`agent\n- working: sorting the tools · [notes](${link})\n    - [x] empty the shelves`)
   const request = region('request\nPlease tidy the shed.\n\nKeep the red toolbox.')
@@ -6056,6 +6058,11 @@ test("a phone's width: a closed section is one line, a long status line cut with
   const page = await context.newPage()
   try {
     await loadAdmin(page)
+    await waitForCorpusSettled(page)
+    expect(
+      await page.evaluate(() => [window._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
+      'runs in the Body layout'
+    ).toEqual(['body', null])
     const LABEL = '#e2e_fold_phone'
     const long = 'working: sorting every tool of the shed by its size and its colour, then the screws, the nails and the hooks'
     await page.evaluate(text => void window._create(text), `${LABEL} foldphone\n${region(`agent\n- ${long}\n    - [ ] sort the tools`)}`)
@@ -6101,9 +6108,66 @@ test("a phone's width: a closed section is one line, a long status line cut with
         return !!at && !!before && at.join() == before.join()
       }, 'the head rests in the window')
       .toBe(true)
-    const tapped = page.evaluate(() => new Promise<boolean>(resolve => document.addEventListener('click', e => resolve(!!(e.target as Element).closest('.inert-line')), { capture: true, once: true })))
+    const tapped = page.evaluate(
+      label =>
+        new Promise<{
+          matched: boolean
+          hitHead: boolean
+          expectedId: string | null
+          hitId: string | null
+          hitLabel: string | null
+          hitTarget: string | null
+        }>(resolve =>
+          document.addEventListener(
+            'click',
+            e => {
+              const w = window as any
+              const target = e.target instanceof Element ? e.target : ((e.target as Node | null)?.parentElement ?? null)
+              const hitHead = target?.closest('.inert-line') ?? null
+              const expectedItem = w._item(label, true)
+              const expectedContainer =
+                expectedItem &&
+                (document.querySelector(
+                  `.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${expectedItem.id}"]`
+                ) as HTMLElement | null)
+              const expectedHead = expectedContainer?.querySelector('.inert-block > .inert-line') ?? null
+              const hitContainer = (hitHead ?? target)?.closest('.container[data-item-id]') as HTMLElement | null
+              const hitId = hitContainer?.getAttribute('data-item-id') ?? null
+              const hitItem = hitId ? (w.__items as any[]).find((i: any) => i.id == hitId) : null
+              const hitTarget = target
+                ? `${target.tagName.toLowerCase()}${target.id ? '#' + target.id : ''}${
+                    typeof target.className == 'string' && target.className.trim()
+                      ? '.' + target.className.trim().split(/\s+/).join('.')
+                      : ''
+                  }`
+                : null
+              resolve({
+                matched: !!hitHead && !!expectedHead && hitHead === expectedHead,
+                hitHead: !!hitHead,
+                expectedId: expectedItem?.id ?? null,
+                hitId,
+                hitLabel: hitItem?.labelText || hitItem?.label || null,
+                hitTarget,
+              })
+            },
+            { capture: true, once: true }
+          )
+        ),
+      LABEL
+    )
     await page.touchscreen.tap(at![0], at![1])
-    expect(await tapped, 'the tap came with its click, on the head').toBe(true)
+    const tap = await tapped
+    const hitDesc = tap.hitId
+      ? `${tap.hitLabel ?? '(unlabeled)'} (id ${tap.hitId})`
+      : `no item (target ${tap.hitTarget ?? 'none'})`
+    expect(
+      tap.matched,
+      tap.hitHead
+        ? tap.hitId && tap.hitId !== tap.expectedId
+          ? `the tap's click hit the head of ${hitDesc} instead of ${LABEL} (id ${tap.expectedId})`
+          : `the tap's click hit a different head on ${hitDesc} instead of the current head of ${LABEL} (id ${tap.expectedId})`
+        : `the tap's click missed any section head (hit ${hitDesc}, target ${tap.hitTarget ?? 'none'})`
+    ).toBe(true)
     await expect.poll(async () => (await fold(page, LABEL))?.blocks.map(b => [b.state, b.memory]), 'a tap on the head opens it').toEqual([['open', 'opened']])
     expect((await measure()).edges, 'open, the block is as wide as the item').toEqual([0, 0])
     expect(await page.evaluate(label => !!(window as any)._item(label, true).elem.querySelector('.container.editing'), LABEL), 'the tap opened no editor').toBe(false)
