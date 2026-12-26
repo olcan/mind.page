@@ -1,5 +1,5 @@
 // Passive two-finger horizontal swipe recognizer for Back/Forward inside the marked native iOS shell.
-// Scrolling wins: passive capture listeners only, zero layout reads per move, zero CSS or focus changes,
+// Scrolling wins: passive capture listeners only, zero layout reads per move, zero focus changes, an optional passive cue view updated only when progress changes,
 // and same-document adjacent Navigation API traversal with no unchecked fallback.
 import { isAllowedNativeSignInUrl, isPromiseLike } from './signin_trial.js'
 
@@ -37,7 +37,10 @@ export type SwipeObserver = {
 }
 export type NavEntryLike = { readonly key?: unknown; readonly index?: unknown; readonly url?: unknown; readonly sameDocument?: unknown }
 export type NavigationLike = { readonly currentEntry?: NavEntryLike | null; readonly entries?: () => readonly NavEntryLike[]; readonly traverseTo?: (key: string) => { committed?: Promise<unknown>; finished?: Promise<unknown> } | undefined }
-export type ShellSwipeDeps = { readonly win: Window; readonly doc: Document; readonly getContentRoot: () => HTMLElement | null; readonly canSwipe?: () => boolean; readonly getEntryToken: () => string; readonly now?: () => number; readonly getRouteRefusal?: () => RouteSwipeRefusal | null; readonly observer?: SwipeObserver | null; readonly onCommit?: () => void }
+export type SwipeCueTone = 'ok' | 'no' | null
+export type SwipeCueShow = { readonly side: SwipeDirection; readonly backText: string; readonly fwdText: string; readonly backTone: SwipeCueTone; readonly fwdTone: SwipeCueTone; readonly progress: number }
+export type SwipeCueView = { readonly show: (cue: SwipeCueShow) => boolean | void; readonly update: (progress: number) => void; readonly hide: () => void }
+export type ShellSwipeDeps = { readonly win: Window; readonly doc: Document; readonly getContentRoot: () => HTMLElement | null; readonly canSwipe?: () => boolean; readonly getEntryToken: () => string; readonly now?: () => number; readonly getRouteRefusal?: () => RouteSwipeRefusal | null; readonly observer?: SwipeObserver | null; readonly cue?: SwipeCueView | null; readonly onReveal?: () => void; readonly onCommit?: () => void }
 export type ShellSwipeController = { readonly traverse: (direction: number) => boolean; readonly destroy: () => void }
 
 export const SWIPE = Object.freeze({
@@ -55,8 +58,15 @@ const finite = (t: TouchSample): boolean => Number.isFinite(t.id) && Number.isFi
 const sameSample = (a: TouchSample, b: TouchSample): boolean => a.id === b.id && a.x === b.x && a.y === b.y
 const byId = (list: readonly TouchSample[], id: number): TouchSample | null => list.find(t => t.id === id) ?? null
 const mkContact = (t: TouchSample): Contact => ({ id: t.id, x0: t.x, y0: t.y, prog: 0, maxProg: 0, maxAbsY: 0 })
-const qualifyReason = (s: TrackingState): 'short' | 'ratio' | null =>
-  s.sign === 0 || s.a.prog < SWIPE.minDist || s.b.prog < SWIPE.minDist ? 'short' : s.a.prog < SWIPE.minRatio * s.a.maxAbsY || s.b.prog < SWIPE.minRatio * s.b.maxAbsY ? 'ratio' : null
+const CUE_DIST = 20, CUE_COUNT_CAP = 100
+const qualifyReason = (s: TrackingState, minDist: number = SWIPE.minDist): 'short' | 'ratio' | null =>
+  s.sign === 0 || s.a.prog < minDist || s.b.prog < minDist ? 'short' : s.a.prog < SWIPE.minRatio * s.a.maxAbsY || s.b.prog < SWIPE.minRatio * s.b.maxAbsY ? 'ratio' : null
+const contactCueProg = (c: Contact): number =>
+  (c.prog - CUE_DIST) / (Math.max(SWIPE.minDist, SWIPE.minRatio * c.maxAbsY) - CUE_DIST)
+const cueProgress = (s: TrackingState): number =>
+  Math.max(0, Math.min(1, Math.min(contactCueProg(s.a), contactCueProg(s.b))))
+const formatCueCount = (n: number | null): string => (n === null ? '?' : n > 99 ? '99+' : String(n))
+const cueTone = (n: number | null): SwipeCueTone => (n === null ? null : n > 0 ? 'ok' : 'no')
 const liftDriftOk = (state: LiftingState, t: TouchSample): boolean => {
   if (!finite(t)) return false
   const rdx = t.x - state.remX, rdy = t.y - state.remY
@@ -155,15 +165,37 @@ export function isAllowedSwipeTargetUrl(targetUrl: unknown, origin: string): boo
   return bare === `${origin}/` && isAllowedNativeSignInUrl(bare)
 }
 
-const validNavEntries = (nav: NavigationLike | null | undefined): { idx: number; entries: readonly NavEntryLike[] } | null => {
+const validNavEntries = (nav: NavigationLike | null | undefined): { idx: number; entries: readonly NavEntryLike[]; cur: NavEntryLike | null | undefined } | null => {
   if (!nav || typeof nav.entries !== 'function' || typeof nav.traverseTo !== 'function') return null
   const cur = nav.currentEntry, idx = cur?.index
   if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0) return null
   const entries = nav.entries()
-  return !Array.isArray(entries) || (typeof cur?.key === 'string' && entries[idx]?.key !== cur.key) ? null : { idx, entries }
+  return !Array.isArray(entries) || (typeof cur?.key === 'string' && entries[idx]?.key !== cur.key) ? null : { idx, entries, cur }
 }
 const allowedEntryKey = (e: NavEntryLike | undefined, origin: string): string | null =>
   e && e.sameDocument === true && typeof e.key === 'string' && e.key && isAllowedSwipeTargetUrl(e.url, origin) ? e.key : null
+const UNKNOWN_COUNTS: { readonly back: number | null; readonly fwd: number | null } = Object.freeze({ back: null, fwd: null })
+const readCueCounts = (win: Window): { readonly back: number | null; readonly fwd: number | null } => {
+  try {
+    const v = validNavEntries((win as unknown as { navigation?: NavigationLike }).navigation)
+    if (!v) return UNKNOWN_COUNTS
+    const { idx, entries, cur } = v, curKey = cur?.key
+    if (idx >= entries.length || !(idx in entries) || typeof curKey !== 'string' || !curKey || entries[idx]?.key !== curKey) return UNKNOWN_COUNTS
+    const origin = win.location.origin
+    let back = 0, fwd = 0
+    for (let i = idx - 1; i >= 0 && back < CUE_COUNT_CAP; i--) {
+      if (!(i in entries) || !allowedEntryKey(entries[i], origin)) break
+      back++
+    }
+    for (let i = idx + 1; i < entries.length && fwd < CUE_COUNT_CAP; i++) {
+      if (!(i in entries) || !allowedEntryKey(entries[i], origin)) break
+      fwd++
+    }
+    return { back, fwd }
+  } catch {
+    return UNKNOWN_COUNTS
+  }
+}
 export function pickAdjacentSwipeEntry(nav: NavigationLike | null | undefined, direction: number, origin: string): string | null {
   if (direction !== -1 && direction !== 1) return null
   const v = validNavEntries(nav)
@@ -186,17 +218,69 @@ const EXCLUDED_START_SELECTOR =
   '[contenteditable]:not([contenteditable="false" i]), [role="button"], [role="link"], [role="menuitem"], [role="checkbox"], [role="radio"], [role="switch"], [role="slider"], [role="textbox"], [role="combobox"], [role="tab"], [tabindex]:not([tabindex="-1"])'
 
 export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeController {
-  const { win, doc } = deps, obs = deps.observer ?? null
+  const { win, doc } = deps, obs = deps.observer ?? null, cue = deps.cue ?? null
   const now = deps.now ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()))
   const safe = (fn: () => void) => { try { fn() } catch {} }
-  type PairTargets = { readonly idA: number; readonly targetA: EventTarget | null; readonly idB: number; readonly targetB: EventTarget | null }
+  type PairTargets = { readonly idA: number; readonly targetA: EventTarget | null; readonly idB: number; readonly targetB: EventTarget | null; revealed: boolean }
   type PendingHalf =
     | { readonly kind: 'start'; readonly time: number; readonly arr: number; readonly te: TouchEvent; readonly s0: TouchSample; readonly s1: TouchSample; readonly t0: EventTarget; readonly t1: EventTarget; readonly needS: TouchSample; readonly needT: EventTarget; readonly changed: readonly TouchSample[]; readonly eligWhy: SwipeReason | null; readonly eligible: boolean }
     | { readonly kind: 'end'; readonly time: number; readonly arr: number; readonly te: TouchEvent; readonly end: TouchSample; readonly remId: number; readonly remTarget: EventTarget }
   let state: SwipeState = IDLE_SWIPE_STATE, startToken: string | null = null, startScroll: number[] | null = null, oneHadSel = false
   let pairTargets: PairTargets | null = null, pending: PendingHalf | null = null
   let busyId = 0, nextBusyId = 0, destroyed = false, composing = false, lastScrollTime = -Infinity
-  const dropStart = () => { startToken = null; startScroll = null; pairTargets = null }
+  let cueTimer: number | null = null, cueShown = false, cueProg = -1
+  const clearCueTimer = () => {
+    if (cueTimer !== null) { const id = cueTimer; cueTimer = null; safe(() => win.clearTimeout(id)) }
+  }
+  const hideCue = (force = false) => {
+    clearCueTimer()
+    if (!cueShown && !force) return
+    cueShown = false
+    cueProg = -1
+    if (cue) safe(() => cue.hide())
+  }
+  const updateCue = (s: TrackingState, time: number) => {
+    if (!cue || !pairTargets) return
+    if (pairTargets.revealed) {
+      if (!cueShown) return
+      const p = cueProgress(s)
+      if (p !== cueProg) {
+        cueProg = p
+        try { cue.update(p) } catch { hideCue(true) }
+      }
+      return
+    }
+    if (qualifyReason(s, CUE_DIST) !== null) return
+    const pair = pairTargets
+    pair.revealed = true
+    if (doc.visibilityState !== 'visible') return
+    const p = cueProgress(s), side: SwipeDirection = s.sign > 0 ? -1 : 1
+    const counts = readCueCounts(win)
+    const remaining = Math.max(0, SWIPE.maxMs - (time - s.startTime))
+    try {
+      cueTimer = win.setTimeout(() => { if (pairTargets === pair) hideCue() }, remaining)
+    } catch {
+      return
+    }
+    try {
+      const res = cue.show({
+        side,
+        backText: formatCueCount(counts.back),
+        fwdText: formatCueCount(counts.fwd),
+        backTone: side === -1 ? cueTone(counts.back) : null,
+        fwdTone: side === 1 ? cueTone(counts.fwd) : null,
+        progress: p,
+      })
+      if (res === false) { hideCue(true); return }
+      cueShown = true
+      cueProg = p
+    } catch {
+      hideCue(true)
+      return
+    }
+    safe(() => deps.onReveal?.())
+  }
+  const dropStart = () => { startToken = null; startScroll = null; pairTargets = null; hideCue() }
   const flushPending = (forInterrupt: boolean) => {
     const p = pending
     if (!p) return
@@ -296,6 +380,7 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
   const onTouch = (type: 'touchstart' | 'touchmove' | 'touchend') => (e: Event) => {
     const te = e as TouchEvent
     if (!te.isTrusted) return
+    if (type === 'touchend') hideCue()
     const arr = obs ? now() : 0
     if (pending) {
       const p = pending, time = eventTime(te), touches = sample(te.touches), changed = type === 'touchmove' ? [] : sample(te.changedTouches)
@@ -305,7 +390,7 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
           pending = null
           const step = stepSwipeSequence(IDLE_SWIPE_STATE, { type: 'touchstart', time: p.time, touches: [p.s0, p.s1], changed: [p.s0, p.s1], eligible: p.eligible })
           state = step.state
-          if (state.phase === 'tracking') pairTargets = { idA: p.s0.id, targetA: p.t0, idB: p.s1.id, targetB: p.t1 }
+          if (state.phase === 'tracking') pairTargets = { idA: p.s0.id, targetA: p.t0, idB: p.s1.id, targetB: p.t1, revealed: false }
           else dropStart()
           const why = step.reason === 'ineligible' ? (p.eligWhy ?? 'route') : step.reason
           if (obs) {
@@ -360,12 +445,13 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     if (prev.phase === 'idle' && state.phase === 'one') oneHadSel = hasSelection()
     else if (state.phase !== 'one') oneHadSel = false
     if ((prev.phase === 'idle' || prev.phase === 'one') && state.phase === 'tracking') {
-      pairTargets = { idA: touches[0].id, targetA: te.touches[0]?.target ?? null, idB: touches[1].id, targetB: te.touches[1]?.target ?? null }
+      pairTargets = { idA: touches[0].id, targetA: te.touches[0]?.target ?? null, idB: touches[1].id, targetB: te.touches[1]?.target ?? null, revealed: false }
     }
     const why = step.reason === 'ineligible' ? (eligWhy ?? 'route') : step.reason
     if (obs) safe(() => obs.onTouch?.(type, te, prev, state, time, arr, touches, changed, why, step.action))
     if (step.action !== null) dispatchAction(step.action, time)
     else if (state.phase !== 'tracking' && state.phase !== 'lifting') dropStart()
+    else if (type === 'touchmove' && state.phase === 'tracking') updateCue(state, time)
   }
   const onScrollOrScale = (kind: 'scroll' | 'vp_scroll' | 'vp_resize') => (e: Event) => {
     const t = eventTime(e)

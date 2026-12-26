@@ -17,6 +17,8 @@ import {
   type NavEntryLike,
   type NavigationLike,
   type RouteSwipeRefusal,
+  type SwipeCueShow,
+  type SwipeCueView,
   type SwipeDirection,
   type SwipeInput,
   type SwipeReason,
@@ -1207,6 +1209,13 @@ function makeDiagEnv(opts: {
   onEntries?: (setWall: (v: number) => void) => void
   onSink?: (line: string, count: number, setWall: (v: number) => void) => void
   navMode?: 'both' | 'back-only' | 'none' | 'missing'
+  navEntries?: readonly NavEntryLike[]
+  curEntry?: NavEntryLike | null
+  throwingEntries?: boolean
+  advanceCurrentEntry?: boolean
+  cue?: SwipeCueView
+  onReveal?: () => void
+  onCommit?: () => void
   useRouteRefusal?: boolean
 } = {}) {
   let clock = 10_000
@@ -1249,8 +1258,9 @@ function makeDiagEnv(opts: {
   const root = { contains: (n: unknown) => !!(n as { _inRoot?: boolean })?._inRoot } as unknown as HTMLElement
 
   const navMode = opts.navMode ?? 'both'
-  const navEntries: NavEntryLike[] =
-    navMode === 'both'
+  const navEntries: readonly NavEntryLike[] =
+    opts.navEntries ??
+    (navMode === 'both'
       ? [
           { key: 'k0', index: 0, url: 'https://olcan.com/', sameDocument: true },
           { key: 'k1', index: 1, url: 'https://olcan.com/#cur', sameDocument: true },
@@ -1262,15 +1272,18 @@ function makeDiagEnv(opts: {
             { key: 'k1', index: 1, url: 'https://olcan.com/#cur', sameDocument: true },
             { key: 'k2', index: 2, url: 'https://olcan.com/#fwd', sameDocument: false },
           ]
-        : [{ key: 'k1', index: 0, url: 'https://olcan.com/#cur', sameDocument: true }]
+        : [{ key: 'k1', index: 0, url: 'https://olcan.com/#cur', sameDocument: true }])
+  let curEntry: NavEntryLike | null =
+    'curEntry' in opts ? (opts.curEntry ?? null) : { key: 'k1', index: navMode === 'none' ? 0 : 1 }
   const nav: NavigationLike | undefined =
     navMode === 'missing'
       ? undefined
       : {
-          currentEntry: { key: 'k1', index: navMode === 'none' ? 0 : 1 },
+          get currentEntry() { return curEntry },
           entries: () => {
             entriesCalls++
             opts.onEntries?.(setWall)
+            if (opts.throwingEntries) throw new Error('entries-boom')
             return navEntries
           },
           traverseTo: (key: string) => {
@@ -1282,7 +1295,13 @@ function makeDiagEnv(opts: {
               const p = new Promise<void>(r => { releaseHeld = () => { token = `owner\x00${key}\x000\x000\x000\x000\x00https://olcan.com/`; r() } })
               return { committed: p, finished: p }
             }
-            if (traverseMode === 'ok') token = `owner\x00${key}\x000\x000\x000\x000\x00https://olcan.com/`
+            if (traverseMode === 'ok') {
+              token = `owner\x00${key}\x000\x000\x000\x000\x00https://olcan.com/`
+              if (opts.advanceCurrentEntry) {
+                const hit = navEntries.find(it => it?.key === key)
+                if (hit) curEntry = hit
+              }
+            }
             return { committed: Promise.resolve(), finished: Promise.resolve() }
           },
         }
@@ -1330,6 +1349,9 @@ function makeDiagEnv(opts: {
     getEntryToken: () => { tokenReads++; return token },
     now: () => clock,
     observer,
+    cue: opts.cue,
+    onReveal: opts.onReveal,
+    onCommit: opts.onCommit,
   })
   const mkTouch = (id: number, x: number, y: number, target: HTMLElement = elA) => ({ identifier: id, clientX: x, clientY: y, target })
   const fireTimers = () => {
@@ -3517,5 +3539,444 @@ test('todo choice veto: ignores choose from unrelated elements and choose while 
     expect(e.traversed).toEqual(['k0', 'k0'])
 
     e.ctrl.destroy()
+  })
+})
+
+function makeCueSpy(cfg: { throwShow?: boolean; returnFalse?: boolean; throwUpdate?: boolean; throwHide?: boolean } = {}) {
+  const shows: SwipeCueShow[] = []
+  const updates: number[] = []
+  let hides = 0
+  let visible = false
+  const view: SwipeCueView = {
+    show(c) {
+      if (cfg.throwShow) throw new Error('cue-show-boom')
+      if (cfg.returnFalse) return false
+      shows.push(c)
+      visible = true
+      return true
+    },
+    update(p) {
+      if (cfg.throwUpdate) throw new Error('cue-update-boom')
+      updates.push(p)
+    },
+    hide() {
+      hides++
+      visible = false
+      if (cfg.throwHide) throw new Error('cue-hide-boom')
+    },
+  }
+  return { view, shows, updates, getHides: () => hides, isVisible: () => visible }
+}
+
+test('swipe cue: reveals once at 20 px with 3:1 ratio in tracking only, uses slower-finger progress and clamps, shrinks on retreat and clears past maxRev', async () => {
+  await withFakeElement(async () => {
+    let reveals = 0
+    const cue = makeCueSpy()
+    const e = makeDiagEnv({ withDiag: false, cue: cue.view, onReveal: () => { reveals++ } })
+    const startPair = (x = 150) => {
+      const a = e.mkTouch(1, x, 200, e.elA), b = e.mkTouch(2, x, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a, b], changedTouches: [a, b] })
+      return x
+    }
+    const movePair = (x0: number, dxa: number, dya: number, dxb = dxa, dyb = dya) => {
+      e.advance(20)
+      e.win.emit('touchmove', {
+        isTrusted: true,
+        timeStamp: e.getClock(),
+        touches: [e.mkTouch(1, x0 + dxa, 200 + dya, e.elA), e.mkTouch(2, x0 + dxb, 260 + dyb, e.elB)],
+      })
+    }
+    const endPair = async (x0: number, dx: number, dy = 0) => {
+      e.advance(10)
+      const a = e.mkTouch(1, x0 + dx, 200 + dy, e.elA), b = e.mkTouch(2, x0 + dx, 260 + dy, e.elB)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a, b] })
+      await e.flush()
+    }
+
+    // Single-finger ('one') move >= 20 px stays completely silent
+    const one0 = e.mkTouch(9, 150, 200, e.elA)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [one0], changedTouches: [one0] })
+    e.advance(20)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(9, 185, 200, e.elA)] })
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e.mkTouch(9, 185, 200, e.elA)] })
+    expect({ shows: cue.shows.length, reveals, entries: e.getEntriesCalls(), timers: e.timers.length }).toEqual({ shows: 0, reveals: 0, entries: 0, timers: 0 })
+
+    // Pairing, < 20 px, one finger short, and ratio failure (< 3 * maxAbsY) do not reveal; (21, 7) reveals once
+    let x0 = startPair()
+    expect({ shows: cue.shows.length, reveals, entries: e.getEntriesCalls(), timers: e.timers.length }).toEqual({ shows: 0, reveals: 0, entries: 0, timers: 0 })
+    movePair(x0, 19, 0)
+    movePair(x0, 25, 0, 19, 0)
+    movePair(x0, 20, 7)
+    expect({ shows: cue.shows.length, reveals, visible: cue.isVisible() }).toEqual({ shows: 0, reveals: 0, visible: false })
+    movePair(x0, 21, 7)
+    expect(cue.shows).toEqual([{ side: -1, backText: '1', fwdText: '1', backTone: 'ok', fwdTone: null, progress: 1 / 40 }])
+    expect({ reveals, entries: e.getEntriesCalls(), visible: cue.isVisible() }).toEqual({ reveals: 1, entries: 1, visible: true })
+    await endPair(x0, 21, 7)
+
+    // Slower-finger progress (48 / 40 -> 0.5), unchanged/clamped moves skip writes, direct jump to 60 shows 1 immediately
+    x0 = startPair()
+    movePair(x0, 20, 0)
+    expect(cue.shows[1]).toEqual({ side: -1, backText: '1', fwdText: '1', backTone: 'ok', fwdTone: null, progress: 0 })
+    expect(cue.updates).toEqual([])
+    movePair(x0, 48, 0, 40, 0)
+    expect(cue.updates).toEqual([0.5])
+    movePair(x0, 52, 0, 40, 0) // faster finger moves, slower unchanged -> zero write
+    expect(cue.updates).toEqual([0.5])
+    movePair(x0, 60, 0)
+    movePair(x0, 80, 0) // clamped at 1 -> zero write
+    expect(cue.updates).toEqual([0.5, 1])
+    expect(reveals).toBe(2)
+    await endPair(x0, 80, 0)
+
+    x0 = startPair()
+    movePair(x0, 60, 0)
+    expect(cue.shows[2].progress).toBe(1)
+    expect(cue.updates).toEqual([0.5, 1])
+    await endPair(x0, 60, 0)
+
+    // Retreat from (70, 23) to (60, 0) survives 10 px retreat and shrinks below remembered 69 px ratio; 59 rejects and clears
+    x0 = startPair()
+    movePair(x0, 70, 23)
+    expect(cue.shows[3].progress).toBe(1)
+    movePair(x0, 60, 0)
+    expect(cue.updates[2]).toBeCloseTo(40 / 49, 10)
+    expect(cue.isVisible()).toBe(true)
+    movePair(x0, 59, 0)
+    expect(cue.isVisible()).toBe(false)
+    expect(e.timers.at(-1)?.cleared).toBe(true)
+    await endPair(x0, 59, 0)
+
+    // Physical left lights right Forward (+1) with tint on forward side only
+    x0 = startPair(250)
+    movePair(x0, -30, 0)
+    expect(cue.shows[4]).toEqual({ side: 1, backText: '1', fwdText: '1', backTone: null, fwdTone: 'ok', progress: 0.25 })
+    await endPair(x0, -30, 0)
+    e.ctrl.destroy()
+  })
+})
+
+test('swipe cue: counts both sides from one snapshot across holes, missing keys, cross-document, disallowed roots, 99+ cap, known zero, and unknown', async () => {
+  await withFakeElement(async () => {
+    const revealOnce = (cfg: Parameters<typeof makeDiagEnv>[0], dx = 25, secondDx = 45) => {
+      let reveals = 0
+      const cue = makeCueSpy()
+      const e = makeDiagEnv({ withDiag: false, ...cfg, cue: cue.view, onReveal: () => { reveals++ } })
+      const a0 = e.mkTouch(1, 150, 200, e.elA), b0 = e.mkTouch(2, 150, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [a0, b0] })
+      e.advance(20)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 150 + dx, 200, e.elA), e.mkTouch(2, 150 + dx, 260, e.elB)] })
+      e.advance(20)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 150 + secondDx, 200, e.elA), e.mkTouch(2, 150 + secondDx, 260, e.elB)] })
+      const out = { show: cue.shows[0], reveals, entries: e.getEntriesCalls() }
+      e.ctrl.destroy()
+      return out
+    }
+
+    // Sparse hole on back, missing key on forward, repeats & fragments counted, single entries() snapshot across moves
+    const sparse: NavEntryLike[] = [
+      { key: 'k0', index: 0, url: 'https://olcan.com/', sameDocument: true },
+      { key: 'k1', index: 1, url: 'https://olcan.com/', sameDocument: true },
+      { key: 'k2', index: 2, url: 'https://olcan.com/#a', sameDocument: true },
+      { key: 'k3', index: 3, url: 'https://olcan.com/#a', sameDocument: true },
+      { key: 'k4', index: 4, url: 'https://olcan.com/', sameDocument: true },
+      { key: 'k5', index: 5, url: 'https://olcan.com/#b', sameDocument: true },
+      { key: '', index: 6, url: 'https://olcan.com/#c', sameDocument: true },
+      { key: 'k7', index: 7, url: 'https://olcan.com/#d', sameDocument: true },
+    ]
+    delete sparse[1]
+    const rSparse = revealOnce({ navEntries: sparse, curEntry: { key: 'k4', index: 4 } })
+    expect(rSparse).toEqual({
+      show: { side: -1, backText: '2', fwdText: '1', backTone: 'ok', fwdTone: null, progress: 0.125 },
+      reveals: 1,
+      entries: 1,
+    })
+
+    // Cross-document on back, disallowed root on forward -> known zero, red tint on selected side only, onReveal fires
+    const rZero = revealOnce({
+      navEntries: [
+        { key: 'k0', index: 0, url: 'https://olcan.com/', sameDocument: false },
+        { key: 'k1', index: 1, url: 'https://olcan.com/', sameDocument: true },
+        { key: 'k2', index: 2, url: 'https://olcan.com/other', sameDocument: true },
+      ],
+      curEntry: { key: 'k1', index: 1 },
+    })
+    expect(rZero.show).toEqual({ side: -1, backText: '0', fwdText: '0', backTone: 'no', fwdTone: null, progress: 0.125 })
+    expect(rZero.reveals).toBe(1)
+
+    // 100th entry cap: 105 valid back -> '99+' (stops at 100th without reading slot 0), 99 valid fwd -> '99'
+    let farReads = 0
+    const capEntries: NavEntryLike[] = Array.from({ length: 205 }, (_, i) => ({
+      key: `k${i}`, index: i, url: `https://olcan.com/#p${i}`, sameDocument: true,
+    }))
+    Object.defineProperty(capEntries, 0, {
+      enumerable: true, configurable: true,
+      get() { farReads++; return { key: 'k0', index: 0, url: 'https://olcan.com/', sameDocument: true } },
+    })
+    const rCap = revealOnce({ navEntries: capEntries, curEntry: { key: 'k105', index: 105 } })
+    expect(rCap.show).toEqual({ side: -1, backText: '99+', fwdText: '99', backTone: 'ok', fwdTone: null, progress: 0.125 })
+    expect(farReads).toBe(0)
+
+    // Unknown ('?', neutral tone, onReveal still fires): missing API, out-of-range, empty key, hole at current, mismatch, throwing entries
+    const holeCur: NavEntryLike[] = [{ key: 'k0', index: 0, url: 'https://olcan.com/', sameDocument: true }]
+    delete holeCur[0]
+    const unknowns: Array<Parameters<typeof makeDiagEnv>[0]> = [
+      { navMode: 'missing' },
+      { curEntry: { key: 'k9', index: 9 } },
+      { curEntry: { key: '', index: 1 } },
+      { navEntries: holeCur, curEntry: { key: 'k0', index: 0 } },
+      { curEntry: { key: 'wrong', index: 1 } },
+      { throwingEntries: true },
+    ]
+    for (const cfg of unknowns) {
+      const r = revealOnce(cfg)
+      expect(r.show).toEqual({ side: -1, backText: '?', fwdText: '?', backTone: null, fwdTone: null, progress: 0.125 })
+      expect(r.reveals).toBe(1)
+    }
+  })
+})
+
+test('swipe cue: arms one hide timer for remaining 500 ms, ignores stale expiry, hides at first trusted lift, and clears on all interrupts', async () => {
+  await withFakeElement(async () => {
+    // 1. Remaining 500 ms timer: expiry hides without rearming or discarding token; exact 500 ms lift still traverses
+    {
+      let reveals = 0
+      const cue = makeCueSpy()
+      const e = makeDiagEnv({ withDiag: false, cue: cue.view, onReveal: () => { reveals++ } })
+      const a0 = e.mkTouch(1, 100, 200, e.elA), b0 = e.mkTouch(2, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [a0, b0] })
+      e.advance(120)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 130, 200, e.elA), e.mkTouch(2, 130, 260, e.elB)] })
+      expect(e.timers.length).toBe(1)
+      expect(e.timers[0].at).toBe(10_500)
+      e.advance(379)
+      expect(cue.isVisible()).toBe(true)
+      e.advance(1) // exact 500 ms -> expires
+      expect(cue.isVisible()).toBe(false)
+      expect(e.timers.length).toBe(1) // not rearmed
+      expect(reveals).toBe(1)
+      // Further move and lift at exact 500 ms do not re-show, yet lift still qualifies and traverses
+      const a1 = e.mkTouch(1, 175, 200, e.elA), b1 = e.mkTouch(2, 175, 260, e.elB)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [a1, b1] })
+      expect(cue.shows.length).toBe(1)
+      expect(cue.updates.length).toBe(0)
+      expect(e.timers.length).toBe(1)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a1, b1] })
+      await e.flush()
+      expect(e.traversed).toEqual(['k0'])
+      e.ctrl.destroy()
+    }
+
+    // 2. Stale timer callback from pair 1 is inert on pair 2
+    {
+      const cue = makeCueSpy()
+      const e = makeDiagEnv({ withDiag: false, delayTimers: true, cue: cue.view })
+      const a0 = e.mkTouch(1, 100, 200, e.elA), b0 = e.mkTouch(2, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [a0, b0] })
+      e.advance(30)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 130, 200, e.elA), e.mkTouch(2, 130, 260, e.elB)] })
+      const staleTimer = e.timers[0]
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e.mkTouch(1, 130, 200, e.elA), e.mkTouch(2, 130, 260, e.elB)] })
+      e.advance(50)
+      const c0 = e.mkTouch(3, 100, 200, e.elA), d0 = e.mkTouch(4, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [c0, d0], changedTouches: [c0, d0] })
+      e.advance(30)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(3, 130, 200, e.elA), e.mkTouch(4, 130, 260, e.elB)] })
+      expect(cue.isVisible()).toBe(true)
+      staleTimer.fn()
+      expect(cue.isVisible()).toBe(true)
+      expect(e.timers[1].cleared).toBe(false)
+      e.ctrl.destroy()
+    }
+
+    // 3. First trusted lift hides immediately before early returns (split 0/1->0/1 and staggered 1/1->0/1); untrusted lift ignored
+    for (const mode of ['split', 'staggered'] as const) {
+      const cue = makeCueSpy()
+      const e = makeDiagEnv({ withDiag: false, cue: cue.view })
+      const a0 = e.mkTouch(1, 100, 200, e.elA), b0 = e.mkTouch(2, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [a0, b0] })
+      e.advance(40)
+      const a1 = e.mkTouch(1, 175, 200, e.elA), b1 = e.mkTouch(2, 175, 260, e.elB)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [a1, b1] })
+      expect(cue.isVisible()).toBe(true)
+      e.win.emit('touchend', { isTrusted: false, timeStamp: e.getClock(), touches: [], changedTouches: [a1] })
+      expect(cue.isVisible()).toBe(true)
+      e.advance(10)
+      if (mode === 'split') {
+        const ts = e.getClock()
+        e.win.emit('touchend', { isTrusted: true, timeStamp: ts, touches: [], changedTouches: [a1] })
+        expect(cue.isVisible()).toBe(false)
+        expect(e.timers[0].cleared).toBe(true)
+        expect(e.traversed).toEqual([])
+        e.win.emit('touchend', { isTrusted: true, timeStamp: ts, touches: [], changedTouches: [b1] })
+      } else {
+        e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [a1], changedTouches: [b1] })
+        expect(cue.isVisible()).toBe(false)
+        expect(e.timers[0].cleared).toBe(true)
+        expect(e.traversed).toEqual([])
+        e.advance(10)
+        e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a1] })
+      }
+      await e.flush()
+      expect(e.traversed).toEqual(['k0'])
+      e.ctrl.destroy()
+    }
+
+    // 4. Clearing on rejection, cancel, scroll, viewport scroll/resize, blur, popstate, compositionstart, pagehide, visibilitychange, destroy
+    const interrupts: Array<(e: ReturnType<typeof makeDiagEnv>) => void> = [
+      e => {
+        const t3 = e.mkTouch(3, 150, 320, e.elA)
+        e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 130, 200, e.elA), e.mkTouch(2, 130, 260, e.elB), t3], changedTouches: [t3] })
+      },
+      e => e.win.emit('touchcancel', { isTrusted: true, touches: [] }),
+      e => e.win.emit('scroll', { timeStamp: e.getClock() }),
+      e => e.vv.emit('scroll', { timeStamp: e.getClock() }),
+      e => e.vv.emit('resize', { timeStamp: e.getClock() }),
+      e => e.win.emit('blur'),
+      e => e.win.emit('popstate'),
+      e => e.win.emit('compositionstart'),
+      e => e.win.emit('pagehide'),
+      e => { e.doc.visibilityState = 'hidden'; e.doc.emit('visibilitychange') },
+      e => e.ctrl.destroy(),
+    ]
+    for (const fire of interrupts) {
+      const cue = makeCueSpy()
+      const e = makeDiagEnv({ withDiag: false, cue: cue.view })
+      const a0 = e.mkTouch(1, 100, 200, e.elA), b0 = e.mkTouch(2, 100, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [a0, b0] })
+      e.advance(30)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 130, 200, e.elA), e.mkTouch(2, 130, 260, e.elB)] })
+      expect(cue.isVisible()).toBe(true)
+      fire(e)
+      expect(cue.isVisible()).toBe(false)
+      expect(e.timers[0].cleared).toBe(true)
+      e.ctrl.destroy()
+    }
+  })
+})
+
+test('swipe cue: isolates preview, timer, and reveal-callback failures, respects hidden/failed display, and allows lift-only swipe without preview', async () => {
+  await withFakeElement(async () => {
+    const runPair = async (e: ReturnType<typeof makeDiagEnv>, moves: number[], dxEnd: number) => {
+      const a0 = e.mkTouch(1, 150, 200, e.elA), b0 = e.mkTouch(2, 150, 260, e.elB)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [a0, b0] })
+      for (const dx of moves) {
+        e.advance(20)
+        e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 150 + dx, 200, e.elA), e.mkTouch(2, 150 + dx, 260, e.elB)] })
+      }
+      e.advance(20)
+      const a1 = e.mkTouch(1, 150 + dxEnd, 200, e.elA), b1 = e.mkTouch(2, 150 + dxEnd, 260, e.elB)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a1, b1] })
+      await e.flush()
+    }
+
+    // 1. Throwing cue.show: clears timer, cleans up via hide, skips onReveal, no retry, traversal and onCommit still succeed
+    {
+      let reveals = 0, commits = 0
+      const cue = makeCueSpy({ throwShow: true })
+      const e = makeDiagEnv({ withDiag: false, advanceCurrentEntry: true, cue: cue.view, onReveal: () => { reveals++ }, onCommit: () => { commits++ } })
+      await runPair(e, [25, 50], 75)
+      expect({ reveals, commits, traversed: e.traversed, hides: cue.getHides(), timerCleared: e.timers[0]?.cleared }).toEqual({
+        reveals: 0, commits: 1, traversed: ['k0'], hides: 1, timerCleared: true,
+      })
+      e.ctrl.destroy()
+    }
+
+    // 2. cue.show returning false: cleans up, skips onReveal, traversal still succeeds
+    {
+      let reveals = 0, commits = 0
+      const cue = makeCueSpy({ returnFalse: true })
+      const e = makeDiagEnv({ withDiag: false, advanceCurrentEntry: true, cue: cue.view, onReveal: () => { reveals++ }, onCommit: () => { commits++ } })
+      await runPair(e, [25, 50], 75)
+      expect({ reveals, commits, traversed: e.traversed, hides: cue.getHides(), timerCleared: e.timers[0]?.cleared }).toEqual({
+        reveals: 0, commits: 1, traversed: ['k0'], hides: 1, timerCleared: true,
+      })
+      e.ctrl.destroy()
+    }
+
+    // 3. Throwing cue.update: cleans up and lets traversal succeed
+    {
+      let reveals = 0, commits = 0
+      const cue = makeCueSpy({ throwUpdate: true })
+      const e = makeDiagEnv({ withDiag: false, advanceCurrentEntry: true, cue: cue.view, onReveal: () => { reveals++ }, onCommit: () => { commits++ } })
+      await runPair(e, [25, 50], 75)
+      expect({ reveals, commits, traversed: e.traversed, visible: cue.isVisible() }).toEqual({
+        reveals: 1, commits: 1, traversed: ['k0'], visible: false,
+      })
+      e.ctrl.destroy()
+    }
+
+    // 4. Throwing timer: skips cue.show and onReveal, lets traversal succeed
+    {
+      let reveals = 0, commits = 0
+      const cue = makeCueSpy()
+      const e = makeDiagEnv({ withDiag: false, throwingTimer: true, advanceCurrentEntry: true, cue: cue.view, onReveal: () => { reveals++ }, onCommit: () => { commits++ } })
+      await runPair(e, [25, 50], 75)
+      expect({ shows: cue.shows.length, reveals, commits, traversed: e.traversed }).toEqual({
+        shows: 0, reveals: 0, commits: 1, traversed: ['k0'],
+      })
+      e.ctrl.destroy()
+    }
+
+    // 5. Throwing onReveal: cue stays visible and updates, traversal and onCommit still succeed
+    {
+      let reveals = 0, commits = 0
+      const cue = makeCueSpy()
+      const e = makeDiagEnv({
+        withDiag: false, advanceCurrentEntry: true, cue: cue.view,
+        onReveal: () => { reveals++; throw new Error('reveal-boom') },
+        onCommit: () => { commits++ },
+      })
+      await runPair(e, [25, 50], 75)
+      expect({ reveals, commits, updates: cue.updates, traversed: e.traversed, visible: cue.isVisible() }).toEqual({
+        reveals: 1, commits: 1, updates: [0.75], traversed: ['k0'], visible: false,
+      })
+      e.ctrl.destroy()
+    }
+
+    // 6. Hidden document: no show, no timer, no onReveal
+    {
+      let reveals = 0
+      const cue = makeCueSpy()
+      const e = makeDiagEnv({ withDiag: false, cue: cue.view, onReveal: () => { reveals++ } })
+      e.doc.visibilityState = 'hidden'
+      await runPair(e, [30], 75)
+      expect({ shows: cue.shows.length, timers: e.timers.length, reveals }).toEqual({ shows: 0, timers: 0, reveals: 0 })
+      e.ctrl.destroy()
+    }
+
+    // 7. Lift-only swipe succeeds without preview or onReveal, firing onCommit once
+    {
+      let reveals = 0, commits = 0
+      const cue = makeCueSpy()
+      const e = makeDiagEnv({ withDiag: false, advanceCurrentEntry: true, cue: cue.view, onReveal: () => { reveals++ }, onCommit: () => { commits++ } })
+      await runPair(e, [], 80)
+      expect({ shows: cue.shows.length, reveals, commits, traversed: e.traversed }).toEqual({
+        shows: 0, reveals: 0, commits: 1, traversed: ['k0'],
+      })
+      e.ctrl.destroy()
+    }
+
+    // 8. Refused lift after reveal (0 forward neighbor): onReveal once, onCommit zero, cue hidden
+    {
+      let reveals = 0, commits = 0
+      const cue = makeCueSpy()
+      const e = makeDiagEnv({ withDiag: false, navMode: 'back-only', advanceCurrentEntry: true, cue: cue.view, onReveal: () => { reveals++ }, onCommit: () => { commits++ } })
+      await runPair(e, [-30, -60], -75)
+      expect({ shows: cue.shows.length, side: cue.shows[0]?.side, tone: cue.shows[0]?.fwdTone, reveals, commits, traversed: e.traversed, visible: cue.isVisible() }).toEqual({
+        shows: 1, side: 1, tone: 'no', reveals: 1, commits: 0, traversed: [], visible: false,
+      })
+      e.ctrl.destroy()
+    }
+
+    // 9. Absent cue view: no onReveal, no timers, no extra entries() scan
+    {
+      let reveals = 0, commits = 0
+      const e = makeDiagEnv({ withDiag: false, advanceCurrentEntry: true, onReveal: () => { reveals++ }, onCommit: () => { commits++ } })
+      await runPair(e, [30, 60], 75)
+      expect({ reveals, commits, timers: e.timers.length, entries: e.getEntriesCalls(), traversed: e.traversed }).toEqual({
+        reveals: 0, commits: 1, timers: 0, entries: 1, traversed: ['k0'],
+      })
+      e.ctrl.destroy()
+    }
   })
 })

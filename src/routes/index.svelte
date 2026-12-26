@@ -131,7 +131,7 @@
     createNativePushController, formatPushStatus, parsePushCommand, readNativePushBridge,
     type PushTapTargetResult,
   } from '../native_push'
-  import { createShellSwipeController, type NavigationLike, type RouteSwipeRefusal } from '../shell_swipe'
+  import { createShellSwipeController, type NavigationLike, type RouteSwipeRefusal, type SwipeCueTone, type SwipeCueView } from '../shell_swipe'
   import { createShellSwipeDiag } from '../shell_swipe_diag'
   import {
     HAPTICS_MESSAGES, createHapticGlobal, installHaptics, parseHapticsCommand,
@@ -8027,6 +8027,8 @@
     window.addEventListener(NATIVE_PUSH_EVENT, onNativePushChange)
     window.addEventListener(NATIVE_PUSH_TAP_EVENT, onNativePushTap)
   }
+  const swipeCueShell = nativeShellAtLoad && document.documentElement.hasAttribute('data-mindpage-edges')
+  let swipeCueEl: HTMLDivElement | null = null, swipeBackEl: HTMLSpanElement | null = null, swipeFwdEl: HTMLSpanElement | null = null
   onMount(() => {
     if (!nativeShellAtLoad || !document.documentElement.hasAttribute('data-mindpage-edges')) return
     const routeRefusal = (): RouteSwipeRefusal | null => {
@@ -8043,9 +8045,37 @@
       const held = removeZWSP(currentState().editorText ?? ''), box = textArea(-1)
       return !items.some(item => item.editing || item.composing) && removeZWSP(editorText) === held && (!box || removeZWSP(box.value) === held) ? null : 'route_draft'
     }
+    let activeCueEl: HTMLSpanElement | null = null
+    const setTone = (el: HTMLSpanElement, tone: SwipeCueTone) => {
+      if (tone) el.setAttribute('data-tone', tone)
+      else el.removeAttribute('data-tone')
+    }
+    const resetCueTri = (el: HTMLSpanElement) => {
+      el.removeAttribute('data-active'); el.removeAttribute('data-tone'); el.style.removeProperty('--p')
+    }
+    const cue: SwipeCueView | null = swipeCueEl && swipeBackEl && swipeFwdEl ? {
+      show(c) {
+        swipeBackEl!.textContent = c.backText; swipeFwdEl!.textContent = c.fwdText
+        const active = c.side === -1 ? swipeBackEl! : swipeFwdEl!
+        const other = c.side === -1 ? swipeFwdEl! : swipeBackEl!
+        other.removeAttribute('data-active'); other.style.removeProperty('--p')
+        setTone(swipeBackEl!, c.backTone); setTone(swipeFwdEl!, c.fwdTone)
+        active.setAttribute('data-active', '1'); active.style.setProperty('--p', String(c.progress))
+        activeCueEl = active
+        swipeCueEl!.setAttribute('data-show', '1')
+      },
+      update(p) { activeCueEl?.style.setProperty('--p', String(p)) },
+      hide() {
+        swipeCueEl!.removeAttribute('data-show')
+        resetCueTri(swipeBackEl!); resetCueTri(swipeFwdEl!)
+        activeCueEl = null
+      },
+    } : null
     const ctrl = createShellSwipeController({
       win: window, doc: document, getContentRoot: () => itemsdiv ?? null,
       getRouteRefusal: routeRefusal,
+      cue,
+      onReveal: () => { postHaptic('light', window, fixed) },
       onCommit: () => { postHaptic('light', window, fixed) },
       observer: createShellSwipeDiag({ win: window, layout: pageScrollMode ? 'page' : 'body', sink: warnDiagnostic }),
       getEntryToken: () => {
@@ -17423,6 +17453,9 @@
 
 <!-- the note of a stop (noteStop) -->
 <div class="stop-note" class:visible={!!stopNote} role="status">{stopNote}</div>
+{#if swipeCueShell}
+  <div class="swipe-cue" aria-hidden="true" bind:this={swipeCueEl}><span class="swipe-cue-tri swipe-cue-back" bind:this={swipeBackEl}></span><span class="swipe-cue-tri swipe-cue-fwd" bind:this={swipeFwdEl}></span></div>
+{/if}
 {#if syncSignState}
   <div class="sync-sign" class:checking={syncSignState.kind === 'checking'} class:warn={syncSignState.kind === 'offline' || (syncSignState.kind === 'unconfirmed' && !syncSignState.rejected)} class:rejected={syncSignState.kind === 'unconfirmed' && syncSignState.rejected} class:stopped={syncSignState.kind === 'stopped'} class:checked={syncSignState.kind === 'checked'} role="status" aria-live="polite"><span class="sync-sign-text"><span class="sync-sign-label">{syncSignState.text}</span>{#if syncSignState.elapsed}<span class="sync-sign-elapsed" aria-hidden="true">{syncSignState.elapsed}</span>{/if}</span><button type="button" class="sync-sign-dismiss" aria-label="Dismiss sync message" on:pointerdown={onSyncSignPointerDown} on:pointercancel={clearSyncSignPress} on:mousedown|preventDefault={onSyncSignMouseDown} on:touchstart|nonpassive|preventDefault={onSyncSignTouchStart} on:touchend|preventDefault={onSyncSignTouchEnd} on:touchcancel={clearSyncSignPress} on:click|stopPropagation={onSyncSignClick} on:keydown={e => onOverlayButtonKeyDown(e, dismissSyncSignFromKey)} on:keyup={onPageHideButtonKeyUp}></button></div>
 {/if}
@@ -17892,6 +17925,42 @@
   }
   .stop-note.visible {
     visibility: visible;
+  }
+  .swipe-cue {
+    position: fixed; z-index: 21;
+    top: max(calc(20% - 44px), calc(env(safe-area-inset-top, 0px) + 40px));
+    left: calc(50% + (env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) / 2);
+    transform: translateX(-50%);
+    width: 170px; height: 88px; box-sizing: border-box; padding: 0 24px;
+    display: flex; align-items: center; justify-content: center; gap: 8px; direction: ltr;
+    pointer-events: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+    visibility: hidden;
+  }
+  .swipe-cue:global([data-show='1']) { visibility: visible; }
+  .swipe-cue-tri {
+    width: 57px; height: 62px; flex: none; box-sizing: border-box;
+    display: inline-flex; align-items: center; justify-content: center; white-space: nowrap;
+    font-size: 14px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums;
+    color: #f2f4f8; background: rgba(56, 60, 68, 0.78);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85), 0 0 4px rgba(0, 0, 0, 0.55);
+    pointer-events: none; -webkit-user-select: none; user-select: none;
+  }
+  .swipe-cue-back { -webkit-clip-path: polygon(0 50%, 100% 0, 100% 100%); clip-path: polygon(0 50%, 100% 0, 100% 100%); padding-left: 19px; transform-origin: 100% 50%; }
+  .swipe-cue-fwd { -webkit-clip-path: polygon(100% 50%, 0 0, 0 100%); clip-path: polygon(100% 50%, 0 0, 0 100%); padding-right: 19px; transform-origin: 0% 50%; }
+  .swipe-cue-tri:global([data-active='1']) { transform: scale(calc(1 + 0.41421356 * var(--p, 0))); }
+  .swipe-cue-tri:global([data-tone='ok']) { color: #dcffea; background: rgba(42, 145, 84, 0.78); }
+  .swipe-cue-tri:global([data-tone='no']) { color: #ffe2e2; background: rgba(185, 52, 52, 0.78); }
+  @supports ((-webkit-backdrop-filter: blur(3px)) or (backdrop-filter: blur(3px))) {
+    .swipe-cue-tri { -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); background: rgba(120, 128, 140, 0.34); }
+    .swipe-cue-tri:global([data-tone='ok']) { background: rgba(65, 195, 115, 0.36); background: rgba(65, 195, 115, calc(0.24 + 0.24 * var(--p, 0))); }
+    .swipe-cue-tri:global([data-tone='no']) { background: rgba(230, 70, 70, 0.40); background: rgba(230, 70, 70, calc(0.28 + 0.24 * var(--p, 0))); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .swipe-cue-tri:global([data-active='1']) { transform: none; }
+    @supports ((-webkit-backdrop-filter: blur(3px)) or (backdrop-filter: blur(3px))) {
+      .swipe-cue-tri:global([data-tone='ok']) { background: rgba(65, 195, 115, 0.36); }
+      .swipe-cue-tri:global([data-tone='no']) { background: rgba(230, 70, 70, 0.40); }
+    }
   }
   .pagehide-note { position: fixed; z-index: 90; bottom: 96px; left: 50%; transform: translateX(-50%); width: max-content; box-sizing: border-box; display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px); padding: 6px 10px; border-radius: 6px; background: #422; color: #fdd; border: 1px solid #a55; font-size: 13px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5); pointer-events: none; }
   .pagehide-note button { pointer-events: auto; flex-shrink: 0; min-height: 36px; min-width: 44px; padding: 6px 12px; border-radius: 4px; border: 1px solid #d88; background: #fff; color: #222; font-size: 13px; font-weight: 600; cursor: pointer; }

@@ -81,6 +81,128 @@ function takeHaptics(page: Page): Promise<unknown[]> {
   })
 }
 
+type CueRect = { top: number; left: number; right: number; bottom: number; width: number; height: number }
+type CueMoveSnap = {
+  visible: boolean; ariaHidden: string | null; zIndex: string | null; outsideItems: boolean
+  backText: string | null; fwdText: string | null
+  backActive: string | null; fwdActive: string | null
+  backTone: string | null; fwdTone: string | null
+  backP: string; fwdP: string; backBg: string; fwdBg: string
+  wrapRect: CueRect | null; backRect: CueRect | null; fwdRect: CueRect | null
+  pointerEvents: (string | null)[]; hitThrough: boolean; haptics: unknown[]
+}
+type CueEndSnap = {
+  touches: number; visible: boolean; dataShow: string | null
+  backActive: string | null; fwdActive: string | null
+  backTone: string | null; fwdTone: string | null
+  backP: string; fwdP: string; haptics: unknown[]
+}
+
+async function readExpectedCueCounts(page: Page): Promise<{ back: number; fwd: number }> {
+  return page.evaluate(() => {
+    const nav = (window as unknown as {
+      navigation?: { currentEntry?: { index?: number; key?: string }; entries?: () => { key?: string; url?: string; sameDocument?: boolean }[] }
+    }).navigation
+    const idx = nav?.currentEntry?.index ?? -1
+    const entries = nav?.entries?.() ?? []
+    const ok = (e: { key?: string; url?: string; sameDocument?: boolean } | undefined) =>
+      !!e && e.sameDocument === true && typeof e.key === 'string' && !!e.key && typeof e.url === 'string' && e.url.split('#')[0] === `${location.origin}/`
+    let back = 0, fwd = 0
+    for (let i = idx - 1; i >= 0 && back < 100; i--) { if (!ok(entries[i])) break; back++ }
+    for (let i = idx + 1; i < entries.length && fwd < 100; i++) { if (!ok(entries[i])) break; fwd++ }
+    return { back, fwd }
+  })
+}
+
+async function startCueProbe(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const rect = (el: HTMLElement | null) => {
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      return { top: r.top, left: r.left, right: r.right, bottom: r.bottom, width: r.width, height: r.height }
+    }
+    const moves: CueMoveSnap[] = []
+    const ends: CueEndSnap[] = []
+    const onMove = (e: Event) => {
+      if (!e.isTrusted) return
+      const wrap = document.querySelector<HTMLElement>('.swipe-cue')
+      const back = wrap?.querySelector<HTMLElement>('.swipe-cue-back') ?? null
+      const fwd = wrap?.querySelector<HTMLElement>('.swipe-cue-fwd') ?? null
+      const visible = !!wrap && getComputedStyle(wrap).visibility === 'visible' && wrap.getAttribute('data-show') === '1'
+      const backActive = back?.getAttribute('data-active') ?? null
+      const fwdActive = fwd?.getAttribute('data-active') ?? null
+      const activeEl = backActive === '1' ? back : fwdActive === '1' ? fwd : null
+      let hitThrough = false
+      if (visible && wrap && activeEl) {
+        const ar = activeEl.getBoundingClientRect()
+        const hit = document.elementFromPoint(Math.round(ar.left + ar.width / 2), Math.round(ar.top + ar.height / 2))
+        hitThrough = !!hit && !wrap.contains(hit)
+      }
+      moves.push({
+        visible,
+        ariaHidden: wrap?.getAttribute('aria-hidden') ?? null,
+        zIndex: wrap ? getComputedStyle(wrap).zIndex : null,
+        outsideItems: !!wrap && !document.querySelector('.items')?.contains(wrap),
+        backText: back?.textContent ?? null,
+        fwdText: fwd?.textContent ?? null,
+        backActive,
+        fwdActive,
+        backTone: back?.getAttribute('data-tone') ?? null,
+        fwdTone: fwd?.getAttribute('data-tone') ?? null,
+        backP: back?.style.getPropertyValue('--p') ?? '',
+        fwdP: fwd?.style.getPropertyValue('--p') ?? '',
+        backBg: back ? getComputedStyle(back).backgroundColor : '',
+        fwdBg: fwd ? getComputedStyle(fwd).backgroundColor : '',
+        wrapRect: rect(wrap),
+        backRect: rect(back),
+        fwdRect: rect(fwd),
+        pointerEvents: [wrap, back, fwd].map(el => (el ? getComputedStyle(el).pointerEvents : null)),
+        hitThrough,
+        haptics: [...((window as unknown as { __haptics?: unknown[] }).__haptics ?? [])],
+      })
+    }
+    const onEnd = (e: Event) => {
+      if (!e.isTrusted) return
+      const wrap = document.querySelector<HTMLElement>('.swipe-cue')
+      const back = wrap?.querySelector<HTMLElement>('.swipe-cue-back') ?? null
+      const fwd = wrap?.querySelector<HTMLElement>('.swipe-cue-fwd') ?? null
+      ends.push({
+        touches: (e as TouchEvent).touches.length,
+        visible: !!wrap && getComputedStyle(wrap).visibility === 'visible',
+        dataShow: wrap?.getAttribute('data-show') ?? null,
+        backActive: back?.getAttribute('data-active') ?? null,
+        fwdActive: fwd?.getAttribute('data-active') ?? null,
+        backTone: back?.getAttribute('data-tone') ?? null,
+        fwdTone: fwd?.getAttribute('data-tone') ?? null,
+        backP: back?.style.getPropertyValue('--p') ?? '',
+        fwdP: fwd?.style.getPropertyValue('--p') ?? '',
+        haptics: [...((window as unknown as { __haptics?: unknown[] }).__haptics ?? [])],
+      })
+    }
+    const opt: AddEventListenerOptions = { capture: true, passive: true }
+    window.addEventListener('touchmove', onMove, opt)
+    window.addEventListener('touchend', onEnd, opt)
+    ;(window as unknown as { __cueProbe?: { moves: CueMoveSnap[]; ends: CueEndSnap[]; off: () => void } }).__cueProbe = {
+      moves,
+      ends,
+      off: () => {
+        window.removeEventListener('touchmove', onMove, opt)
+        window.removeEventListener('touchend', onEnd, opt)
+      },
+    }
+  })
+}
+
+async function finishCueProbe(page: Page): Promise<{ moves: CueMoveSnap[]; ends: CueEndSnap[] }> {
+  return page.evaluate(() => {
+    const w = window as unknown as { __cueProbe?: { moves: CueMoveSnap[]; ends: CueEndSnap[]; off: () => void } }
+    const res = w.__cueProbe ? { moves: w.__cueProbe.moves, ends: w.__cueProbe.ends } : { moves: [], ends: [] }
+    w.__cueProbe?.off()
+    delete w.__cueProbe
+    return res
+  })
+}
+
 async function centerOf(page: Page, selector: string, opts: { scroll?: boolean } = {}): Promise<{ x: number; y: number }> {
   const pt = await page.evaluate(
     async ({ sel, doScroll }) => {
@@ -1389,10 +1511,14 @@ async function runTodoerTwoFingerRow(
       const cleanExpected = { active: false, dragged: false, ghost: false, dragging: false, chosen: 0, editing: false, modal: false }
 
       // 1. Staggered two-finger swipe over plain todo rows with 48 px vertical drift (41..56 px trial band)
-      //    traverses Forward (#tw_dest) and Back ('') cleanly, restoring scroll with no todo drag/activation
+      //    reveals frosted triangle cue with counts, posts reveal light before lift, hides at first lift,
+      //    and traverses Forward (#tw_dest) and Back ('') cleanly with separate commit light
       const swipeX = Math.min(pA.x, pC.x)
       await waitScrollQuiet(page)
+      const expFwd = await readExpectedCueCounts(page)
+      expect(expFwd.fwd, `${mode}: premise one forward entry from Entry A`).toBe(1)
       await takeHaptics(page)
+      await startCueProbe(page)
       // Leftward (Forward -> #tw_dest) with dy = 48, staggered finger 1 -> finger 2
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: swipeX, y: pA.y, id: 1 }] })
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: swipeX, y: pA.y, id: 1 }, { x: swipeX, y: pC.y, id: 2 }] })
@@ -1402,13 +1528,90 @@ async function runTodoerTwoFingerRow(
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [{ x: swipeX - 180, y: pC.y + 48, id: 2 }] })
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
       await waitSettledTraversal(page, '#tw_dest')
-      expect(await takeHaptics(page), `${mode}: two-finger swipe Forward emits one light`).toEqual(['light'])
+      const fwdCue = await finishCueProbe(page)
+      expect(fwdCue.moves.length, `${mode}: captured >= 3 Forward moves`).toBeGreaterThanOrEqual(3)
+      const fm0 = fwdCue.moves[0]
+      expect({
+        visible: fm0.visible, ariaHidden: fm0.ariaHidden, zIndex: fm0.zIndex, outsideItems: fm0.outsideItems,
+        backText: fm0.backText, fwdText: fm0.fwdText,
+        backActive: fm0.backActive, fwdActive: fm0.fwdActive,
+        backTone: fm0.backTone, fwdTone: fm0.fwdTone,
+        pointerEvents: fm0.pointerEvents, hitThrough: fm0.hitThrough, haptics: fm0.haptics,
+      }, `${mode}: Forward reveal shows counts, green forward tint, pointer transparency, and 1 light before lift`).toEqual({
+        visible: true, ariaHidden: 'true', zIndex: '21', outsideItems: true,
+        backText: String(expFwd.back), fwdText: '1',
+        backActive: null, fwdActive: '1',
+        backTone: null, fwdTone: 'ok',
+        pointerEvents: ['none', 'none', 'none'], hitThrough: true, haptics: ['light'],
+      })
+      expect(fwdCue.moves.at(-1)!.haptics, `${mode}: further Forward moves do not duplicate reveal light`).toEqual(['light'])
+      expect(fm0.wrapRect!.top, `${mode}: cue clears sync sign`).toBeGreaterThanOrEqual(40)
+      expect(Math.abs(fm0.fwdRect!.left - fm0.backRect!.right - 8), `${mode}: inner bases 8 px apart`).toBeLessThanOrEqual(1)
+      expect(Math.abs(fm0.backRect!.width - 57), `${mode}: unselected back stays 57 px wide`).toBeLessThanOrEqual(1)
+      expect(Math.abs(fm0.fwdRect!.width - 57 * Math.SQRT2), `${mode}: full forward grows to sqrt(2) width (2x area)`).toBeLessThanOrEqual(1.5)
+      expect(Math.abs(fm0.fwdRect!.height - 62 * Math.SQRT2), `${mode}: full forward grows to sqrt(2) height (2x area)`).toBeLessThanOrEqual(1.5)
+      expect(fwdCue.ends[0], `${mode}: cue hides and resets immediately at first trusted lift`).toEqual({
+        touches: 1, visible: false, dataShow: null, backActive: null, fwdActive: null,
+        backTone: null, fwdTone: null, backP: '', fwdP: '', haptics: ['light'],
+      })
+      expect(await takeHaptics(page), `${mode}: two-finger swipe Forward emits reveal and commit lights`).toEqual(['light', 'light'])
+
+      // At #tw_dest (fwd === 0): pre-reveal rejection stays quiet; boundary-0 red refusal grows progressively and emits reveal light only
+      const destSpot = await findReadingSpot(page)
+      const expDest = await readExpectedCueCounts(page)
+      expect(expDest.fwd, `${mode}: premise zero forward entries at #tw_dest`).toBe(0)
+      await startCueProbe(page)
+      await cdpTwoFingerSwipe(cdp, destSpot, [{ dx: -15, dy: 0 }])
+      const preRej = await finishCueProbe(page)
+      expect(preRej.moves.every(m => !m.visible), `${mode}: pre-reveal <20 px swipe never shows cue`).toBe(true)
+      expect(await takeHaptics(page), `${mode}: pre-reveal rejection emits nothing`).toEqual([])
+
+      await startCueProbe(page)
+      await cdpTwoFingerSwipe(cdp, destSpot, [{ dx: -20, dy: 0 }, { dx: -40, dy: 0 }, { dx: -60, dy: 0 }])
+      const redRef = await finishCueProbe(page)
+      expect(redRef.moves.length, `${mode}: captured >= 3 boundary-0 red moves`).toBeGreaterThanOrEqual(3)
+      expect(redRef.moves.every(m => m.visible && m.haptics.length === 1 && m.haptics[0] === 'light'), `${mode}: every boundary-0 move stays visible with 1 reveal light`).toBe(true)
+      const rm0 = redRef.moves.find(m => m.fwdP === '0')!
+      const rm1 = redRef.moves.find(m => m.fwdP === '0.5')!
+      const rm2 = redRef.moves.find(m => m.fwdP === '1')!
+      expect(Boolean(rm0 && rm1 && rm2), `${mode}: captured boundary-0 progress at 0, 0.5, and 1`).toBe(true)
+      expect({
+        visible: rm0.visible, backText: rm0.backText, fwdText: rm0.fwdText,
+        backTone: rm0.backTone, fwdTone: rm0.fwdTone, haptics: rm0.haptics,
+      }, `${mode}: boundary-0 reveal shows red forward tint and 1 light`).toEqual({
+        visible: true, backText: String(expDest.back), fwdText: '0',
+        backTone: null, fwdTone: 'no', haptics: ['light'],
+      })
+      expect(Math.abs(rm0.fwdRect!.width - 57), `${mode}: equal initial width at 20 px`).toBeLessThanOrEqual(1)
+      expect(Math.abs(rm1.fwdRect!.width - 57 * (1 + (Math.SQRT2 - 1) * 0.5)), `${mode}: mid-swipe width at 40 px`).toBeLessThanOrEqual(1.5)
+      expect(Math.abs(rm2.fwdRect!.width - 57 * Math.SQRT2), `${mode}: full-swipe width at 60 px (2x area)`).toBeLessThanOrEqual(1.5)
+      expect(Math.abs(rm2.backRect!.width - 57), `${mode}: unselected back stays unscaled`).toBeLessThanOrEqual(1)
+      expect(Math.abs(rm2.fwdRect!.left - rm2.backRect!.right - 8), `${mode}: inner bases stay 8 px apart during growth`).toBeLessThanOrEqual(1)
+      expect(rm2.fwdBg, `${mode}: tint alpha deepens from 20 px to 60 px`).not.toBe(rm0.fwdBg)
+      expect(redRef.ends[0].visible, `${mode}: red cue hides at first lift without lingering`).toBe(false)
+      expect(redRef.ends[0].fwdTone, `${mode}: red tone cleared at first lift`).toBeNull()
+      expect(await takeHaptics(page), `${mode}: revealed then refused swipe emits reveal light only`).toEqual(['light'])
+      expect(await mindbox(page).inputValue(), `${mode}: refused forward boundary stays on #tw_dest`).toBe('#tw_dest')
 
       // Back to Entry A ('') with rightward +180, +48 drift
-      const destSpot = await findReadingSpot(page)
+      await startCueProbe(page)
       await cdpTwoFingerSwipe(cdp, destSpot, [{ dx: 60, dy: 16 }, { dx: 120, dy: 32 }, { dx: 180, dy: 48 }])
       await waitSettledTraversal(page, '')
-      expect(await takeHaptics(page), `${mode}: two-finger swipe Back emits one light`).toEqual(['light'])
+      const backCue = await finishCueProbe(page)
+      const bm0 = backCue.moves[0]
+      expect({
+        visible: bm0.visible, backText: bm0.backText, fwdText: bm0.fwdText,
+        backActive: bm0.backActive, fwdActive: bm0.fwdActive, backTone: bm0.backTone, fwdTone: bm0.fwdTone,
+        hitThrough: bm0.hitThrough, haptics: bm0.haptics,
+      }, `${mode}: Back reveal lights left triangle green with counts and 1 light before lift`).toEqual({
+        visible: true, backText: String(expDest.back), fwdText: '0',
+        backActive: '1', fwdActive: null, backTone: 'ok', fwdTone: null,
+        hitThrough: true, haptics: ['light'],
+      })
+      expect(Math.abs(bm0.backRect!.width - 57 * Math.SQRT2), `${mode}: Back triangle doubles in area`).toBeLessThanOrEqual(1.5)
+      expect(Math.abs(bm0.fwdRect!.width - 57), `${mode}: unselected Forward stays 57 px`).toBeLessThanOrEqual(1)
+      expect(backCue.ends[0].visible, `${mode}: Back cue hides at first lift`).toBe(false)
+      expect(await takeHaptics(page), `${mode}: two-finger swipe Back emits reveal and commit lights`).toEqual(['light', 'light'])
       const scrollAfterBack = await page.evaluate(m => (m === 'page' ? window.scrollY : document.body.scrollTop), mode)
       expect(Math.abs(scrollAfterBack - aPos2), `${mode}: scroll restored after two-finger swipe over todoer`).toBeLessThanOrEqual(2)
       expect(await rowOrder(), `${mode}: todo order unchanged after swipe`).toEqual(['#tw_a', '#tw_b', '#tw_c'])
@@ -1467,6 +1670,8 @@ async function runTodoerTwoFingerRow(
         }
       })
       let markSwipeCounts: { choose: number; start: number; tagClicks: number; rowClicks: number }
+      let markCue: { moves: CueMoveSnap[]; ends: CueEndSnap[] } = { moves: [], ends: [] }
+      await startCueProbe(page)
       try {
         await cdp.send('Input.dispatchTouchEvent', {
           type: 'touchStart',
@@ -1491,6 +1696,7 @@ async function runTodoerTwoFingerRow(
         await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
         await waitSettledTraversal(page, '#tw_prose')
       } finally {
+        markCue = await finishCueProbe(page)
         markSwipeCounts = await page.evaluate(() => {
           const w = window as unknown as {
             __markSwipeProbe?: { counts: { choose: number; start: number; tagClicks: number; rowClicks: number }; off: () => void }
@@ -1508,7 +1714,10 @@ async function runTodoerTwoFingerRow(
         },
         `${mode}: two-finger swipe starting on guarded todo row mark traverses Back to #tw_prose`,
       ).toEqual({ key: markBack!.backKey, query: '#tw_prose' })
-      expect(await takeHaptics(page), `${mode}: todo row mark swipe Back emits one light`).toEqual(['light'])
+      expect(markCue.moves[0]?.visible && markCue.moves[0]?.backTone === 'ok' && markCue.moves[0]?.fwdTone === null, `${mode}: mark swipe reveals green Back cue`).toBe(true)
+      expect(markCue.moves[0]?.haptics, `${mode}: mark swipe posts reveal light before lift`).toEqual(['light'])
+      expect(markCue.ends[0]?.visible, `${mode}: mark swipe hides cue at first lift`).toBe(false)
+      expect(await takeHaptics(page), `${mode}: todo row mark swipe Back emits reveal and commit lights`).toEqual(['light', 'light'])
       expect(markSwipeCounts, `${mode}: todo row mark swipe triggers zero choose/start/tag/row clicks`).toEqual({
         choose: 0,
         start: 0,
@@ -1521,7 +1730,7 @@ async function runTodoerTwoFingerRow(
       // Return Forward to Entry A ('') and refresh coordinates
       await performSwipe(page, cdp, 1)
       await waitSettledTraversal(page, '')
-      expect(await takeHaptics(page), `${mode}: return swipe Forward to Entry A emits one light`).toEqual(['light'])
+      expect(await takeHaptics(page), `${mode}: return swipe Forward to Entry A emits reveal and commit lights`).toEqual(['light', 'light'])
       const scrollAfterMarkReturn = await page.evaluate(m => (m === 'page' ? window.scrollY : document.body.scrollTop), mode)
       expect(Math.abs(scrollAfterMarkReturn - aPos2), `${mode}: scroll restored after returning from mark swipe`).toBeLessThanOrEqual(2)
       expect(await rowOrder(), `${mode}: todo order unchanged after returning from mark swipe`).toEqual(['#tw_a', '#tw_b', '#tw_c'])
@@ -2120,6 +2329,22 @@ async function runTodoerTwoFingerRow(
       await cdpTap(cdp, unmutedBtnPt.x, unmutedBtnPt.y)
       await expect(mindbox(page), `${mode}: unmuted tap selects #tw_prose`).toHaveValue('#tw_prose', { timeout: 10_000 })
       expect(await takeHaptics(page), `${mode}: unmuted real tap emits one light`).toEqual(['light'])
+      // Narrow and short landscape window clearance check on the cue envelope
+      for (const vp of [{ width: 667, height: 375, expectTop: 40 }, { width: 320, height: 568, expectTop: null }]) {
+        await page.setViewportSize({ width: vp.width, height: vp.height })
+        const r = await page.evaluate(() => {
+          const el = document.querySelector<HTMLElement>('.swipe-cue')
+          if (!el) return null
+          const b = el.getBoundingClientRect()
+          return { top: b.top, left: b.left, right: b.right, width: b.width, height: b.height }
+        })
+        expect(r, `${mode}: swipe-cue envelope present at ${vp.width}x${vp.height}`).toBeTruthy()
+        expect(r!.top, `${mode}: cue clears sync sign at ${vp.width}x${vp.height}`).toBeGreaterThanOrEqual(40)
+        if (vp.expectTop !== null) expect(Math.abs(r!.top - vp.expectTop), `${mode}: landscape top clamp engages`).toBeLessThanOrEqual(1)
+        expect(r!.left >= 0 && r!.right <= vp.width, `${mode}: cue fits inside ${vp.width} px width`).toBe(true)
+        expect(Math.abs(r!.width - 170) <= 1 && Math.abs(r!.height - 88) <= 1, `${mode}: 170x88 envelope preserved`).toBe(true)
+      }
+      await page.setViewportSize({ width: 390, height: 844 })
       expect(await page.evaluate(() => window._scroller_mode), `${mode}: layout mode preserved`).toBe(mode)
     } else {
       // WebKit (E2E_WEBKIT=1): exercises real Safari-mode Sortable 1.15.0 (touchstart path, supportPointer=false),
