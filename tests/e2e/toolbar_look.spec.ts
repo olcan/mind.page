@@ -2610,6 +2610,17 @@ test('Page mode todo row tap jump (linked _hold_scroll): mindpage-jump hides pla
       reloading = false
     }
     expect(await page.evaluate(() => document.documentElement.dataset.scroller), 'entered Page mode').toBe('page')
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => [
+            window._server_confirmed === true,
+            window._server_current === true,
+            document.querySelectorAll('.sync-sign').length,
+          ]),
+        { message: `${browserName}: server-confirmed and current with no sync sign after Page reload`, timeout: 30_000 },
+      )
+      .toEqual([true, true, 0])
 
     // Show the real #vault sparkle so pre-write and first-frame hiding cover it alongside the bar
     await page.evaluate(() => {
@@ -2754,15 +2765,23 @@ test('Page mode todo row tap jump (linked _hold_scroll): mindpage-jump hides pla
       const toY = t.eval(`_row_view_top(_item(${JSON.stringify(id)}), ${top})`)
       const el = document.querySelector<HTMLElement>(`.todoer-widget .list-item-container[data-id="${id}"] .list-item`)
       const r = el?.getBoundingClientRect()
+      const box = r ? { x: r.right - 20, y: Math.max(4, r.top + r.height - 6) } : null
+      const hit = box ? document.elementFromPoint(box.x, box.y) : null
       return {
         top: Math.round(top),
         toY: Math.round(toY),
         mine: Boolean(t.eval('_window_target()')),
         partner: Boolean(t.eval('_send_partner()')),
-        box: r ? { x: r.right - 20, y: Math.max(4, r.top + r.height - 6) } : null,
+        box,
+        rowHit: Boolean(el && hit && el.contains(hit)),
+        hitDesc: hit ? `${hit.tagName.toLowerCase()}${hit.className ? `.${String(hit.className).trim().replace(/\s+/g, '.')}` : ''}` : null,
       }
     }, prep!.id)
     expect(rowState.mine && rowState.partner && rowState.box !== null, 'linked state ready with tap target').toBe(true)
+    expect(
+      rowState.rowHit,
+      `${browserName}: intended todo row contains hit at (${rowState.box?.x}, ${rowState.box?.y}) (got ${rowState.hitDesc})`,
+    ).toBe(true)
     expect(Math.abs(rowState.toY - rowState.top), 'linked _hold_scroll jump >= 200 px').toBeGreaterThanOrEqual(200)
 
     // Spy on direct `scroller.scrollTop = ...` writes, `scroller.scrollTo` calls, and the post-rAF

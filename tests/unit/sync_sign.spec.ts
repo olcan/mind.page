@@ -382,10 +382,10 @@ test('a second wake invalidates the first attempt, inherits visible episodeAt, a
   await clock.flushMicrotasks()
   sign.onSnapshotsInSync()
 
-  // Return after a short hide (no new wake read): doubt was NOT erased
+  // Return after a short hide (no new wake read): doubt was NOT erased and hidden time is not counted
   await clock.advance(1_000)
   sign.setContext(LIVE)
-  expectView(sign.state(), 'unconfirmed', SYNC_SIGN_TEXT.unconfirmed, ' 1s')
+  expectView(sign.state(), 'unconfirmed', SYNC_SIGN_TEXT.unconfirmed, '')
 
   // Returning wake starts BEFORE visibility refresh (route order) and confirms green on completion
   sign.setContext({ ...LIVE, visible: false })
@@ -429,13 +429,13 @@ test('offline then online with old true stays marked across local writes and ela
     'unconfirmed',
   ])
 
-  // Fresh wake check confirms green
+  // Fresh wake check confirms green with the carried visible wait
   const wake = deferred()
   sign.onWakeStart(wake.promise)
   wake.resolve()
   await clock.flushMicrotasks()
   sign.onSnapshotsInSync()
-  expectView(sign.state(), 'checked', 'Synced in <1s', '')
+  expectView(sign.state(), 'checked', 'Synced in 1m', '')
   await clock.advance(SYNC_SIGN_CHECKED_MS)
   expect(sign.state()).toBeNull()
 
@@ -1063,14 +1063,14 @@ test('cosmetic ticks stop while hidden or dismissed, while escalation and press/
   expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, ' 1s')
   expect(clock.activeCount()).toBe(1)
 
-  // Hiding stops cosmetic ticks (zero timers) and returning escalates from clock
+  // Hiding stops cosmetic ticks (zero timers) and pauses displayed wait while returning escalates from check clock
   sign.setContext({ ...LIVE, visible: false })
   expect(sign.state()).toBeNull()
   expect(clock.activeCount()).toBe(0)
-  await clock.advance(2_500) // total 3.5 s while hidden
+  await clock.advance(2_500) // 2.5 s hidden (excluded from displayed wait; check clock reaches 3.5 s)
   expect(clock.activeCount()).toBe(0)
   sign.setContext(LIVE)
-  expectView(sign.state(), 'unconfirmed', SYNC_SIGN_TEXT.unconfirmed, ' 3s')
+  expectView(sign.state(), 'unconfirmed', SYNC_SIGN_TEXT.unconfirmed, ' 1s')
 
   // Dismissing unconfirmed stops cosmetic ticks (zero timers) and ignores routine recomputation
   const uncState = sign.state()!
@@ -1084,9 +1084,9 @@ test('cosmetic ticks stop while hidden or dismissed, while escalation and press/
   expect(sign.state()).toBeNull()
   expect(clock.activeCount()).toBe(0)
 
-  // Resolution still confirms green even though warning was dismissed
+  // Resolution still confirms green with the carried visible wait even though warning was dismissed
   sign.onApplied(nextReceipt(false), true)
-  expectView(sign.state(), 'checked', 'Synced in 3s', '')
+  expectView(sign.state(), 'checked', 'Synced in 1s', '')
   // Dismissing green ends it immediately and clears the timer
   sign.dismiss(sign.state()!)
   expect(sign.state()).toBeNull()
@@ -1122,10 +1122,10 @@ test('cosmetic ticks stop while hidden or dismissed, while escalation and press/
   // Press spanning neutral -> yellow (same message) DOES dismiss; press spanning waiting -> orange rejection DOES NOT
   const w2 = deferred()
   sign.onWakeStart(w2.promise)
-  expectView(sign.state(), 'checking', 'Waiting for sync…', '', false)
+  expectView(sign.state(), 'checking', 'Waiting for sync…', ' 4s', false)
   const pressedNeutral = sign.state()!
   await clock.advance(SYNC_SIGN_UNCONFIRMED_MS)
-  expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 3s', false)
+  expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 7s', false)
   sign.dismiss(pressedNeutral)
   expect(sign.state()).toBeNull()
 
@@ -1193,17 +1193,17 @@ test('replacing a later armed deadline on the single timer and coalescing overla
   expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 1m', false)
   expect(clock.activeDeadlines()).toEqual([t0 + 120_000])
 
-  // Fresh wake resets episodeAt (past 3 s) and replaces the 120 s deadline with an earlier 1 s tick
+  // Fresh wake resets episodeAt (past 3 s), carries 1m displayed wait, and replaces the 120 s tick with the earlier 3 s escalation deadline
   const w2 = deferred()
   const t2 = clock.now()
   sign.onWakeStart(w2.promise)
-  expectView(sign.state(), 'checking', 'Waiting for sync…', '', false)
+  expectView(sign.state(), 'checking', 'Waiting for sync…', ' 1m', false)
   expect(clock.activeCount()).toBe(1)
-  expect(clock.activeDeadlines()).toEqual([t2 + 1_000])
+  expect(clock.activeDeadlines()).toEqual([t2 + SYNC_SIGN_UNCONFIRMED_MS])
   await clock.advance(1_000)
-  expectView(sign.state(), 'checking', 'Waiting for sync…', ' 1s', false)
+  expectView(sign.state(), 'checking', 'Waiting for sync…', ' 1m', false)
 
-  // Dismissing waiting before 3 s clears timer; a fresh overlapping visible wake BEFORE 3 s inherits episodeAt
+  // Dismissing waiting before 3 s clears timer and carry; a fresh overlapping visible wake BEFORE 3 s inherits episodeAt
   sign.dismiss(sign.state()!)
   expect(sign.state()).toBeNull()
   expect(clock.activeCount()).toBe(0)
@@ -1213,7 +1213,7 @@ test('replacing a later armed deadline on the single timer and coalescing overla
   expectView(sign.state(), 'checking', 'Waiting for sync…', ' 1s', false)
   expect(clock.activeDeadlines()).toEqual([t2 + 2_000])
 
-  // Overlapping reasons (wake + offline + online + unconfirmed) coalesce into one single green confirmation
+  // Overlapping reasons (wake + offline + online + unconfirmed) coalesce into one single green confirmation with carried wait
   sign.setOnline(false)
   expectView(sign.state(), 'offline', SYNC_SIGN_TEXT.offline, '')
   sign.setOnline(true)
@@ -1225,7 +1225,7 @@ test('replacing a later armed deadline on the single timer and coalescing overla
   w3.resolve()
   await clock.flushMicrotasks()
   sign.onSnapshotsInSync()
-  expectView(sign.state(), 'checked', 'Synced in <1s', '')
+  expectView(sign.state(), 'checked', 'Synced in 3s', '')
   await clock.advance(SYNC_SIGN_CHECKED_MS)
   expect(sign.state()).toBeNull()
   expect(history.filter(s => s?.kind === 'checked')).toHaveLength(1)
@@ -1248,11 +1248,11 @@ test('waiting wording, three shades, rejection flag lifecycle, and short return 
   sign.setContext({ ...LIVE, visible: false })
   await clock.advance(1_000)
   sign.setContext(LIVE)
-  expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 1s', false)
+  expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', '', false)
   wHideAns.resolve()
   await clock.flushMicrotasks()
   sign.onSnapshotsInSync()
-  expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 1s', false)
+  expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', '', false)
 
   // Same with a stale rejection after hide during a pending wake: MUST stay yellow (never orange)
   const wHideRej = deferred()
@@ -1261,10 +1261,10 @@ test('waiting wording, three shades, rejection flag lifecycle, and short return 
   sign.setContext({ ...LIVE, visible: false })
   await clock.advance(1_000)
   sign.setContext(LIVE)
-  expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 1s', false)
+  expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', '', false)
   wHideRej.reject(new Error('unavailable'))
   await clock.flushMicrotasks()
-  expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 1s', false)
+  expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', '', false)
 
   // 2. Superseded wake's late rejection never sets rejected on the replacement check
   const wOld = deferred()
@@ -1277,15 +1277,15 @@ test('waiting wording, three shades, rejection flag lifecycle, and short return 
   await clock.advance(SYNC_SIGN_UNCONFIRMED_MS)
   expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 3s', false)
 
-  // 3. Rejection of current attempt sets orange, and a new episode (fresh wake, offline->online, or cache recovery) clears it
+  // 3. Rejection of current attempt sets orange (keeping carried visible wait), and a new episode clears rejected
   const wRej1 = deferred()
   sign.onWakeStart(wRej1.promise)
   await clock.advance(1_200)
   wRej1.reject(new Error('unavailable'))
   await clock.flushMicrotasks()
-  expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 1s', true)
+  expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 4s', true)
 
-  // Offline -> online starts a new episode and clears rejected (stays neutral, then yellow at 3 s)
+  // Offline -> online starts a new episode and clears both carry and rejected (stays neutral, then yellow at 3 s)
   sign.setOnline(false)
   expectView(sign.state(), 'offline', SYNC_SIGN_TEXT.offline, '', false)
   sign.setOnline(true)
@@ -1293,29 +1293,29 @@ test('waiting wording, three shades, rejection flag lifecycle, and short return 
   await clock.advance(SYNC_SIGN_UNCONFIRMED_MS)
   expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 3s', false)
 
-  // Rejection cleared by fresh wake (then stalling 3 s shows yellow, NOT orange)
+  // Rejection cleared by fresh wake (carries 3 s wait; stalling 3 s more shows yellow at 6 s, NOT orange)
   const wRej2 = deferred()
   sign.onWakeStart(wRej2.promise)
   wRej2.reject(new Error('unavailable'))
   await clock.flushMicrotasks()
-  expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', '', true)
+  expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 3s', true)
 
   const wFresh = deferred()
   sign.onWakeStart(wFresh.promise)
-  expectView(sign.state(), 'checking', 'Waiting for sync…', '', false)
+  expectView(sign.state(), 'checking', 'Waiting for sync…', ' 3s', false)
   await clock.advance(SYNC_SIGN_UNCONFIRMED_MS)
-  expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 3s', false)
+  expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 6s', false)
 
-  // Rejection leaves wakeState idle so cache-to-server recovery resolves and clears rejected for later episodes
+  // Rejection leaves wakeState idle so cache-to-server recovery resolves with total carried wait and clears rejected
   const wRej3 = deferred()
   sign.onWakeStart(wRej3.promise)
   await clock.advance(2_000)
   wRej3.reject(new Error('unavailable'))
   await clock.flushMicrotasks()
-  expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 2s', true)
+  expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 8s', true)
   nextReceipt(true)
   sign.onApplied(nextReceipt(false), true)
-  expectView(sign.state(), 'checked', 'Synced in 2s', '', false)
+  expectView(sign.state(), 'checked', 'Synced in 8s', '', false)
   await clock.advance(SYNC_SIGN_CHECKED_MS)
   expect(sign.state()).toBeNull()
 
@@ -1351,4 +1351,812 @@ test('dismissing neutral waiting after 3 s resets episodeAt on a subsequent fres
   await clock.flushMicrotasks()
   sign.onSnapshotsInSync()
   expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
+})
+
+
+test('carried wait: pauses on hide and resumes on both sides of 20 s (fresh check, no-read return, stale completion, pre-label time, and second hide)', async () => {
+  // 1. >= 20 s away with fresh check in route order (setOnline -> onWakeStart -> setContext):
+  //    20.3 s wait + 20 s away + 250 ms confirm -> Synced in 20s (not <1s, not 40s)
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 20s', false)
+
+    sign.setContext({ ...LIVE, visible: false })
+    expect(sign.state()).toBeNull()
+    expect(clock.activeCount()).toBe(0)
+    await clock.advance(20_000) // away 20 s (not counted)
+
+    // Route order on return: setOnline(true), onWakeStart(w2) while !visible, then setContext(LIVE)
+    sign.setOnline(true)
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    expect(sign.state()).toBeNull() // fresh attempt keeps its own 500 ms grace
+
+    // Stale completion of w1 is ignored
+    w1.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expect(sign.state()).toBeNull()
+
+    await clock.advance(250)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in 20s', '', false)
+    await clock.advance(1_500)
+    expectView(sign.state(), 'checked', 'Synced in 20s', '', false) // stays frozen
+    await clock.advance(500)
+    expect(sign.state()).toBeNull()
+    expect(clock.activeCount()).toBe(0)
+  }
+
+  // 2. >= 20 s away with fresh check that stalls past 500 ms and 3 s:
+  //    fresh 500 ms grace, carried count shown in neutral, ticks on carried boundary, escalates to yellow at +3 s
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 20s', false)
+
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(20_000)
+
+    const tRet = clock.now()
+    sign.setOnline(true)
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    expect(sign.state()).toBeNull()
+    expect(clock.activeCount()).toBe(1)
+    expect(clock.activeDeadlines()).toEqual([tRet + SYNC_SIGN_DELAY_MS])
+
+    await clock.advance(SYNC_SIGN_DELAY_MS - 1)
+    expect(sign.state()).toBeNull()
+    await clock.advance(1) // +500 ms -> 20_800 ms displayed
+    expectView(sign.state(), 'checking', 'Waiting for sync…', ' 20s', false)
+    expect(clock.activeCount()).toBe(1)
+    expect(clock.activeDeadlines()).toEqual([tRet + 700]) // 21s tick
+
+    await clock.advance(200) // +700 ms -> 21s
+    expectView(sign.state(), 'checking', 'Waiting for sync…', ' 21s', false)
+    await clock.advance(2_000) // +2_700 ms -> 23s; next tick is +3_700, earlier 3 s check threshold is +3_000
+    expectView(sign.state(), 'checking', 'Waiting for sync…', ' 23s', false)
+    expect(clock.activeCount()).toBe(1)
+    expect(clock.activeDeadlines()).toEqual([tRet + SYNC_SIGN_UNCONFIRMED_MS])
+
+    await clock.advance(299) // +2_999 ms: still neutral
+    expectView(sign.state(), 'checking', 'Waiting for sync…', ' 23s', false)
+    await clock.advance(1) // +3_000 ms: escalates to yellow at fresh attempt's 3 s threshold
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 23s', false)
+    expect(clock.activeCount()).toBe(1)
+    expect(clock.activeDeadlines()).toEqual([tRet + 3_700])
+
+    await clock.advance(700) // +3_700 ms -> 24s
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 24s', false)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in 24s', '', false)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+  }
+
+  // 3. < 20 s away (19 s) without fresh check + stale completion of invalidated wake + cache-to-current recovery:
+  //    resumes at 20s (not 39s), stale answer/rejection ignored, recovery reads Synced in 20s
+  {
+    const { clock, sign, nextReceipt } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 20s', false)
+
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(10_000)
+    w1.resolve() // stale while hidden
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(9_000) // total 19 s away (< 20 s)
+
+    sign.setOnline(true)
+    sign.setContext(LIVE)
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 20s', false)
+    sign.onSnapshotsInSync() // stale in-sync cannot clear
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 20s', false)
+
+    await clock.advance(250) // 20_550 ms total visible
+    nextReceipt(true)
+    sign.onApplied(nextReceipt(false), true)
+    expectView(sign.state(), 'checked', 'Synced in 20s', '', false)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+  }
+
+  // 4. < 20 s away (2 s) WITH a fresh check (interrupted long probe re-running): carries 20 s -> Synced in 20s
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(2_000)
+
+    sign.setOnline(true)
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    expect(sign.state()).toBeNull()
+    await clock.advance(250)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in 20s', '', false)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+  }
+
+  // 5. Keeps time already counted before the first label appeared (< 500 ms before hide)
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(400) // still inside 500 ms grace: first label has not appeared
+    expect(sign.state()).toBeNull()
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(20_000)
+
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    expect(sign.state()).toBeNull()
+    await clock.advance(SYNC_SIGN_DELAY_MS - 1)
+    expect(sign.state()).toBeNull()
+    await clock.advance(1) // +500 ms -> 900 ms total visible (< 1 s)
+    expectView(sign.state(), 'checking', 'Waiting for sync…', '', false)
+    await clock.advance(100) // +600 ms -> 1_000 ms total visible -> 1s
+    expectView(sign.state(), 'checking', 'Waiting for sync…', ' 1s', false)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in 1s', '', false)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+  }
+
+  // 6. Second (and third) hide across mixed fresh-check and no-read returns excludes every hidden interval
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(10_400)
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 10s', false)
+
+    // Hide #1: 20 s away -> return with fresh w2 -> wait 5 s visibly (15.4 s total visible)
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(20_000)
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    expect(sign.state()).toBeNull()
+    await clock.advance(SYNC_SIGN_DELAY_MS)
+    expectView(sign.state(), 'checking', 'Waiting for sync…', ' 10s', false)
+    await clock.advance(SYNC_SIGN_UNCONFIRMED_MS - SYNC_SIGN_DELAY_MS)
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 13s', false)
+    await clock.advance(2_000)
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 15s', false)
+
+    // Hide #2: 30 s away -> return WITHOUT fresh read -> immediately yellow 15s -> wait 600 ms (16.0 s visible)
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(30_000)
+    sign.setContext(LIVE)
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 15s', false)
+    await clock.advance(600)
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 16s', false)
+
+    // Hide #3: 25 s away -> return with fresh w3 -> confirms 250 ms later -> Synced in 16s (75 s away excluded)
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(25_000)
+    const w3 = deferred()
+    sign.onWakeStart(w3.promise)
+    sign.setContext(LIVE)
+    expect(sign.state()).toBeNull()
+    await clock.advance(250)
+    w3.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in 16s', '', false)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+    expect(clock.activeCount()).toBe(0)
+  }
+})
+
+test('carried wait: dismissal clears carry and never revives a dismissed wait on return', async () => {
+  const hideAndReturn = async (
+    clock: ReturnType<typeof createClock>,
+    sign: ReturnType<typeof createSyncSign>,
+    awayMs: number,
+  ) => {
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(awayMs)
+    sign.setContext(LIVE)
+  }
+
+  // 1. Dismissed warning (yellow wake, orange rejected wake, or cache drop) -> hide 10 s -> return without read
+  //    stays silent with zero timers, silently resumes timing on return, and reports 5s on recovery after 5 s
+  for (const mode of ['yellow-wake', 'orange-wake', 'cache'] as const) {
+    const { clock, sign, nextReceipt } = makeSettled()
+    const w1 = mode === 'cache' ? null : deferred()
+    if (w1) sign.onWakeStart(w1.promise)
+    else nextReceipt(true)
+    await clock.advance(20_300)
+    if (mode === 'orange-wake') {
+      w1!.reject(new Error('unavailable'))
+      await clock.flushMicrotasks()
+    }
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 20s', mode === 'orange-wake')
+    sign.dismiss(sign.state()!)
+    expect(sign.state()).toBeNull()
+    expect(clock.activeCount()).toBe(0)
+
+    await hideAndReturn(clock, sign, 10_000)
+    expect(sign.state()).toBeNull()
+    expect(clock.activeCount()).toBe(0)
+
+    await clock.advance(5_000)
+    expect(sign.state()).toBeNull()
+    expect(clock.activeCount()).toBe(0)
+
+    if (mode !== 'cache') nextReceipt(true)
+    sign.onApplied(nextReceipt(false), true)
+    expectView(sign.state(), 'checked', 'Synced in 5s', '', false)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+    expect(clock.activeCount()).toBe(0)
+  }
+
+  // Controls for round 16 table:
+  // (a) Same dismissal and 5 s with NO interruption -> Synced in 25s (wake, orange, and cache warning)
+  for (const mode of ['yellow-wake', 'orange-wake', 'cache'] as const) {
+    const { clock, sign, nextReceipt } = makeSettled()
+    const w1 = mode === 'cache' ? null : deferred()
+    if (w1) sign.onWakeStart(w1.promise)
+    else nextReceipt(true)
+    await clock.advance(20_300)
+    if (mode === 'orange-wake') {
+      w1!.reject(new Error('unavailable'))
+      await clock.flushMicrotasks()
+    }
+    sign.dismiss(sign.state()!)
+    expect(sign.state()).toBeNull()
+    await clock.advance(5_000)
+    expect(sign.state()).toBeNull()
+    if (mode === 'yellow-wake') {
+      w1!.resolve()
+      await clock.flushMicrotasks()
+      sign.onSnapshotsInSync()
+    } else {
+      if (mode === 'orange-wake') nextReceipt(true)
+      sign.onApplied(nextReceipt(false), true)
+    }
+    expectView(sign.state(), 'checked', 'Synced in 25s', '', false)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+  }
+
+  // (b) Same hide 10 s and return without a read, NO dismissal, wait 5 s -> Synced in 25s
+  {
+    const { clock, sign, nextReceipt } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    await hideAndReturn(clock, sign, 10_000)
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 20s', false)
+    await clock.advance(5_000)
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 25s', false)
+    nextReceipt(true)
+    sign.onApplied(nextReceipt(false), true)
+    expectView(sign.state(), 'checked', 'Synced in 25s', '', false)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+  }
+
+  // 2. Dismissed 20 s wait -> hide >= 20 s -> return with fresh check starts from 0 (Synced in <1s, not 20s)
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    sign.dismiss(sign.state()!)
+    expect(sign.state()).toBeNull()
+
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(20_000)
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    expect(sign.state()).toBeNull()
+    await clock.advance(250)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+  }
+
+  // 3. Dismissed 20 s wait -> hide >= 20 s -> fresh check stalling 500 ms / 1 s counts from 0 (not 20s)
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    sign.dismiss(sign.state()!)
+
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(20_000)
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    await clock.advance(SYNC_SIGN_DELAY_MS)
+    expectView(sign.state(), 'checking', 'Waiting for sync…', '', false)
+    await clock.advance(500)
+    expectView(sign.state(), 'checking', 'Waiting for sync…', ' 1s', false)
+  }
+
+  // 4. Dismissed carried wait after first return -> second hide: no-read return stays null, fresh read starts from 0
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(20_000)
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    await clock.advance(SYNC_SIGN_DELAY_MS)
+    expectView(sign.state(), 'checking', 'Waiting for sync…', ' 20s', false)
+    sign.dismiss(sign.state()!)
+    expect(sign.state()).toBeNull()
+
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(10_000)
+    sign.setContext(LIVE)
+    expect(sign.state()).toBeNull()
+    expect(clock.activeCount()).toBe(0)
+
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(20_000)
+    const w3 = deferred()
+    sign.onWakeStart(w3.promise)
+    sign.setContext(LIVE)
+    await clock.advance(250)
+    w3.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+  }
+
+  // 5. Dismissed rejected (orange) wait -> hide -> no-read return stays null, fresh read clears carry
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    w1.reject(new Error('unavailable'))
+    await clock.flushMicrotasks()
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 20s', true)
+    sign.dismiss(sign.state()!)
+    expect(sign.state()).toBeNull()
+
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(10_000)
+    sign.setContext(LIVE)
+    expect(sign.state()).toBeNull()
+
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(20_000)
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    await clock.advance(250)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
+  }
+
+  // 6. Dismissed visible retry after hide must not copy hidden time back from episodeAt
+  {
+    const { clock, sign, nextReceipt } = makeSettled()
+    nextReceipt(true)
+    await clock.advance(600)
+    expectView(sign.state(), 'checking', 'Waiting for sync…', '', false)
+    sign.dismiss(sign.state()!)
+    expect(sign.state()).toBeNull()
+
+    await hideAndReturn(clock, sign, 1_500)
+    expect(sign.state()).toBeNull()
+    expect(clock.activeCount()).toBe(0)
+
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    expectView(sign.state(), 'checking', 'Waiting for sync…', '', false)
+    await clock.advance(100)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    sign.onApplied(nextReceipt(false), true)
+    expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+  }
+})
+
+test('carried wait: hidden completion, vetoed completion, connectivity change, account change, recovery, and stop each clear the carry', async () => {
+  // 1. Completion while hidden: no green on return, and carry cleared for later checks
+  {
+    const { clock, sign, nextReceipt } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(5_000)
+    nextReceipt(true)
+    sign.onApplied(nextReceipt(false), true) // resolves while hidden
+    expect(sign.state()).toBeNull()
+
+    sign.setContext(LIVE)
+    expect(sign.state()).toBeNull() // no green from hidden completion
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(20_000)
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    await clock.advance(250)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
+  }
+
+  // 2. Vetoed completion (hasPendingWork): stays blank, no green later, carry cleared
+  {
+    let pending = true
+    const { clock, sign, nextReceipt } = makeSettled(true, () => pending)
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(20_000)
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    await clock.advance(250)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expect(sign.state()).toBeNull() // vetoed by pending work
+
+    pending = false
+    sign.onApplied(nextReceipt(false), true)
+    expect(sign.state()).toBeNull() // no late green
+
+    const w3 = deferred()
+    sign.onWakeStart(w3.promise)
+    await clock.advance(250)
+    w3.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
+  }
+
+  // 3. Vetoed completion (!latestConfirmed): stays blank, no green later, carry cleared
+  {
+    const { clock, sign, nextReceipt } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    sign.onApplied(nextReceipt(false), false)
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(20_000)
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    await clock.advance(250)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expect(sign.state()).toBeNull() // vetoed by non-confirming latest receipt
+
+    sign.onApplied(nextReceipt(false), true)
+    expect(sign.state()).toBeNull()
+
+    const w3 = deferred()
+    sign.onWakeStart(w3.promise)
+    await clock.advance(250)
+    w3.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
+  }
+
+  // 4. Connectivity change (hidden offline/online AND visible offline/online) clears carry
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(1_000)
+    sign.setOnline(false)
+    await clock.advance(1_000)
+    sign.setOnline(true)
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    await clock.advance(250)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
+  }
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    sign.setOnline(false)
+    expectView(sign.state(), 'offline', 'Offline · edits may be unsent', '', false)
+    sign.setOnline(true)
+    expectView(sign.state(), 'checking', 'Waiting for sync…', '', false)
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    await clock.advance(250)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
+  }
+
+  // 5. Account change (hidden AND visible+ineligible) clears carry
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    sign.setContext({ ...LIVE, visible: false })
+    sign.onAccountChange()
+    await clock.advance(5_000)
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    await clock.advance(250)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
+  }
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    sign.onAccountChange()
+    sign.setContext({ ...LIVE, eligible: false })
+    await clock.advance(5_000)
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    await clock.advance(250)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
+  }
+
+  // 6. Recovery (hidden AND visible+suppressed) clears carry
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    sign.setContext({ ...LIVE, visible: false })
+    sign.onRecovery()
+    await clock.advance(5_000)
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    await clock.advance(250)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
+  }
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    sign.onRecovery()
+    sign.setContext({ ...LIVE, suppressed: true })
+    await clock.advance(5_000)
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    await clock.advance(250)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
+  }
+
+  // 7. Stop clears carry and keeps Sync stopped with no elapsed or timers across hide/return
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    sign.onStop()
+    expectView(sign.state(), 'stopped', 'Sync stopped', '', false)
+    expect(clock.activeCount()).toBe(0)
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(20_000)
+    sign.onWakeStart(deferred().promise)
+    sign.setContext(LIVE)
+    expectView(sign.state(), 'stopped', 'Sync stopped', '', false)
+    expect(clock.activeCount()).toBe(0)
+  }
+})
+
+test('carried wait: post-confirmation suppression excludes suppressed waits and clears carry on loss of eligibility', async () => {
+  // 1. Wait starting from cache while already suppressed after first confirmation excludes suppressed time
+  {
+    const { clock, sign, nextReceipt } = makeSettled()
+    sign.setContext({ ...LIVE, suppressed: true })
+    nextReceipt(true)
+    await clock.advance(8_000)
+    expect(sign.state()).toBeNull()
+
+    sign.setContext(LIVE)
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', '', false)
+    await clock.advance(250)
+    sign.onApplied(nextReceipt(false), true)
+    expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+  }
+
+  // 2. Offline -> online while already suppressed after first confirmation excludes suppressed time
+  {
+    const { clock, sign, nextReceipt } = makeSettled()
+    sign.setContext({ ...LIVE, suppressed: true })
+    sign.setOnline(false)
+    sign.setOnline(true)
+    await clock.advance(8_000)
+    expect(sign.state()).toBeNull()
+
+    sign.setContext(LIVE)
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', '', false)
+    await clock.advance(250)
+    nextReceipt(true)
+    sign.onApplied(nextReceipt(false), true)
+    expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+  }
+
+  // 3. Losing eligibility while already suppressed clears paused carry
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(20_300)
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 20s', false)
+
+    sign.setContext({ ...LIVE, suppressed: true })
+    expect(sign.state()).toBeNull()
+    sign.setContext({ ...LIVE, suppressed: true, eligible: false })
+    await clock.advance(5_000)
+
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    expect(sign.state()).toBeNull()
+    await clock.advance(250)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+  }
+})
+
+test('carried wait: carried minute with fresh attempt keeps its own 500 ms grace, 3 s escalation, and single timer', async () => {
+  // 1. 60 s carried -> 20 s away -> fresh attempt: 500 ms grace -> neutral 1m -> yellow 1m at +3 s -> 2m at +60 s
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(60_000)
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 1m', false)
+
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(20_000)
+
+    const t2 = clock.now()
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    sign.setContext(LIVE)
+    expect(sign.state()).toBeNull()
+    expect(clock.activeCount()).toBe(1)
+    expect(clock.activeDeadlines()).toEqual([t2 + SYNC_SIGN_DELAY_MS])
+
+    await clock.advance(SYNC_SIGN_DELAY_MS - 1)
+    expect(sign.state()).toBeNull()
+    await clock.advance(1) // +500 ms: neutral 1m, single timer at earlier 3 s escalation (not +60 s 2m tick)
+    expectView(sign.state(), 'checking', 'Waiting for sync…', ' 1m', false)
+    expect(clock.activeCount()).toBe(1)
+    expect(clock.activeDeadlines()).toEqual([t2 + SYNC_SIGN_UNCONFIRMED_MS])
+
+    await clock.advance(SYNC_SIGN_UNCONFIRMED_MS - SYNC_SIGN_DELAY_MS - 1) // +2_999 ms: still neutral
+    expectView(sign.state(), 'checking', 'Waiting for sync…', ' 1m', false)
+    await clock.advance(1) // +3_000 ms: escalates to yellow 1m, single timer moves to 2m boundary
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 1m', false)
+    expect(clock.activeCount()).toBe(1)
+    expect(clock.activeDeadlines()).toEqual([t2 + 60_000])
+
+    await clock.advance(57_000) // +60_000 ms: 2m
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 2m', false)
+    expect(clock.activeCount()).toBe(1)
+    expect(clock.activeDeadlines()).toEqual([t2 + 120_000])
+
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in 2m', '', false)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+    expect(clock.activeCount()).toBe(0)
+  }
+
+  // 2. Carried 59.2 s crossing 1m boundary during a fresh attempt's neutral phase:
+  //    schedules +800 ms (1m tick) first, then +3_000 ms (yellow escalation), then +60_800 ms (2m tick)
+  {
+    const { clock, sign } = makeSettled()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(59_200)
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 59s', false)
+
+    sign.setContext({ ...LIVE, visible: false })
+    await clock.advance(20_000)
+
+    const t3 = clock.now()
+    const w3 = deferred()
+    sign.onWakeStart(w3.promise)
+    sign.setContext(LIVE)
+    await clock.advance(SYNC_SIGN_DELAY_MS) // +500 ms -> 59_700 ms total
+    expectView(sign.state(), 'checking', 'Waiting for sync…', ' 59s', false)
+    expect(clock.activeCount()).toBe(1)
+    expect(clock.activeDeadlines()).toEqual([t3 + 800]) // 60_000 ms (1m) before +3_000 ms
+
+    await clock.advance(300) // +800 ms -> 60_000 ms (1m), still neutral; next is +3_000 ms escalation
+    expectView(sign.state(), 'checking', 'Waiting for sync…', ' 1m', false)
+    expect(clock.activeCount()).toBe(1)
+    expect(clock.activeDeadlines()).toEqual([t3 + SYNC_SIGN_UNCONFIRMED_MS])
+
+    await clock.advance(2_200) // +3_000 ms -> yellow 1m; next is +60_800 ms (2m)
+    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 1m', false)
+    expect(clock.activeCount()).toBe(1)
+    expect(clock.activeDeadlines()).toEqual([t3 + 60_800])
+  }
 })
