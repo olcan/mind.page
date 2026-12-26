@@ -131,7 +131,7 @@
     createNativePushController, formatPushStatus, parsePushCommand, readNativePushBridge,
     type PushTapTargetResult,
   } from '../native_push'
-  import { createShellSwipeController, type NavigationLike, type RouteSwipeRefusal, type SwipeCueTone, type SwipeCueView } from '../shell_swipe'
+  import { createShellSwipeController, type NavigationLike, type RouteSwipeRefusal, type SwipeCueView } from '../shell_swipe'
   import { createShellSwipeDiag } from '../shell_swipe_diag'
   import {
     HAPTICS_MESSAGES, createHapticGlobal, installHaptics, parseHapticsCommand,
@@ -8069,38 +8069,34 @@
       const held = removeZWSP(currentState().editorText ?? ''), box = textArea(-1)
       return !items.some(item => item.editing || item.composing) && removeZWSP(editorText) === held && (!box || removeZWSP(box.value) === held) ? null : 'route_draft'
     }
-    let activeCueEl: HTMLSpanElement | null = null
-    const setTone = (el: HTMLSpanElement, tone: SwipeCueTone) => {
-      if (tone) el.setAttribute('data-tone', tone)
-      else el.removeAttribute('data-tone')
+    const createSwipeCueView = (wrap: HTMLDivElement, back: HTMLSpanElement, fwd: HTMLSpanElement): SwipeCueView => {
+      let active: HTMLSpanElement | null = null
+      const clearActive = () => {
+        if (!active) return
+        active.removeAttribute('data-active'); active.removeAttribute('data-tone'); active.style.removeProperty('--p')
+        active = null
+      }
+      return {
+        show(c) {
+          clearActive()
+          back.textContent = c.backText; fwd.textContent = c.fwdText
+          active = c.side === -1 ? back : fwd
+          const tone = c.side === -1 ? c.backTone : c.fwdTone
+          if (tone) active.setAttribute('data-tone', tone)
+          active.setAttribute('data-active', '1'); active.style.setProperty('--p', String(c.progress))
+          wrap.setAttribute('data-show', '1')
+        },
+        update(p) { active?.style.setProperty('--p', String(p)) },
+        hide() { wrap.removeAttribute('data-show'); clearActive() },
+      }
     }
-    const resetCueTri = (el: HTMLSpanElement) => {
-      el.removeAttribute('data-active'); el.removeAttribute('data-tone'); el.style.removeProperty('--p')
-    }
-    const cue: SwipeCueView | null = swipeCueEl && swipeBackEl && swipeFwdEl ? {
-      show(c) {
-        swipeBackEl!.textContent = c.backText; swipeFwdEl!.textContent = c.fwdText
-        const active = c.side === -1 ? swipeBackEl! : swipeFwdEl!
-        const other = c.side === -1 ? swipeFwdEl! : swipeBackEl!
-        other.removeAttribute('data-active'); other.style.removeProperty('--p')
-        setTone(swipeBackEl!, c.backTone); setTone(swipeFwdEl!, c.fwdTone)
-        active.setAttribute('data-active', '1'); active.style.setProperty('--p', String(c.progress))
-        activeCueEl = active
-        swipeCueEl!.setAttribute('data-show', '1')
-      },
-      update(p) { activeCueEl?.style.setProperty('--p', String(p)) },
-      hide() {
-        swipeCueEl!.removeAttribute('data-show')
-        resetCueTri(swipeBackEl!); resetCueTri(swipeFwdEl!)
-        activeCueEl = null
-      },
-    } : null
+    const light = () => { postHaptic('light', window, fixed) }
     const ctrl = createShellSwipeController({
       win: window, doc: document, getContentRoot: () => itemsdiv ?? null,
       getRouteRefusal: routeRefusal,
-      cue,
-      onReveal: () => { postHaptic('light', window, fixed) },
-      onCommit: () => { postHaptic('light', window, fixed) },
+      cue: swipeCueEl && swipeBackEl && swipeFwdEl ? createSwipeCueView(swipeCueEl, swipeBackEl, swipeFwdEl) : null,
+      onReveal: light,
+      onCommit: light,
       observer: createShellSwipeDiag({ win: window, layout: pageScrollMode ? 'page' : 'body', sink: warnDiagnostic }),
       getEntryToken: () => {
         const cur = (window as unknown as { navigation?: NavigationLike }).navigation?.currentEntry

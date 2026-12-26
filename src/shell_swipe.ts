@@ -174,26 +174,22 @@ const validNavEntries = (nav: NavigationLike | null | undefined): { idx: number;
 }
 const allowedEntryKey = (e: NavEntryLike | undefined, origin: string): string | null =>
   e && e.sameDocument === true && typeof e.key === 'string' && e.key && isAllowedSwipeTargetUrl(e.url, origin) ? e.key : null
-const UNKNOWN_COUNTS: { readonly back: number | null; readonly fwd: number | null } = Object.freeze({ back: null, fwd: null })
 const readCueCounts = (win: Window): { readonly back: number | null; readonly fwd: number | null } => {
   try {
     const v = validNavEntries((win as unknown as { navigation?: NavigationLike }).navigation)
-    if (!v) return UNKNOWN_COUNTS
-    const { idx, entries, cur } = v, curKey = cur?.key
-    if (idx >= entries.length || !(idx in entries) || typeof curKey !== 'string' || !curKey || entries[idx]?.key !== curKey) return UNKNOWN_COUNTS
-    const origin = win.location.origin
-    let back = 0, fwd = 0
-    for (let i = idx - 1; i >= 0 && back < CUE_COUNT_CAP; i--) {
-      if (!(i in entries) || !allowedEntryKey(entries[i], origin)) break
-      back++
+    if (!v || v.idx >= v.entries.length || !(v.idx in v.entries) || typeof v.cur?.key !== 'string' || !v.cur.key) return { back: null, fwd: null }
+    const { idx, entries } = v, origin = win.location.origin
+    const count = (step: -1 | 1): number => {
+      let n = 0
+      for (let i = idx + step; i >= 0 && i < entries.length && n < CUE_COUNT_CAP; i += step) {
+        if (!(i in entries) || !allowedEntryKey(entries[i], origin)) break
+        n++
+      }
+      return n
     }
-    for (let i = idx + 1; i < entries.length && fwd < CUE_COUNT_CAP; i++) {
-      if (!(i in entries) || !allowedEntryKey(entries[i], origin)) break
-      fwd++
-    }
-    return { back, fwd }
+    return { back: count(-1), fwd: count(1) }
   } catch {
-    return UNKNOWN_COUNTS
+    return { back: null, fwd: null }
   }
 }
 export function pickAdjacentSwipeEntry(nav: NavigationLike | null | undefined, direction: number, origin: string): string | null {
@@ -228,25 +224,23 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
   let state: SwipeState = IDLE_SWIPE_STATE, startToken: string | null = null, startScroll: number[] | null = null, oneHadSel = false
   let pairTargets: PairTargets | null = null, pending: PendingHalf | null = null
   let busyId = 0, nextBusyId = 0, destroyed = false, composing = false, lastScrollTime = -Infinity
-  let cueTimer: number | null = null, cueShown = false, cueProg = -1
-  const clearCueTimer = () => {
-    if (cueTimer !== null) { const id = cueTimer; cueTimer = null; safe(() => win.clearTimeout(id)) }
-  }
-  const hideCue = (force = false) => {
-    clearCueTimer()
-    if (!cueShown && !force) return
-    cueShown = false
+  let cueTimer: number | null = null, cueProg = -1
+  const hideCue = () => {
+    if (cueTimer === null) return
+    const id = cueTimer
+    cueTimer = null
     cueProg = -1
+    safe(() => win.clearTimeout(id))
     if (cue) safe(() => cue.hide())
   }
   const updateCue = (s: TrackingState, time: number) => {
     if (!cue || !pairTargets) return
     if (pairTargets.revealed) {
-      if (!cueShown) return
+      if (cueTimer === null) return
       const p = cueProgress(s)
       if (p !== cueProg) {
         cueProg = p
-        try { cue.update(p) } catch { hideCue(true) }
+        try { cue.update(p) } catch { hideCue() }
       }
       return
     }
@@ -254,30 +248,23 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     const pair = pairTargets
     pair.revealed = true
     if (doc.visibilityState !== 'visible') return
-    const p = cueProgress(s), side: SwipeDirection = s.sign > 0 ? -1 : 1
-    const counts = readCueCounts(win)
-    const remaining = Math.max(0, SWIPE.maxMs - (time - s.startTime))
+    const p = cueProgress(s), side: SwipeDirection = s.sign > 0 ? -1 : 1, counts = readCueCounts(win)
     try {
-      cueTimer = win.setTimeout(() => { if (pairTargets === pair) hideCue() }, remaining)
-    } catch {
-      return
-    }
+      cueTimer = win.setTimeout(() => { if (pairTargets === pair) hideCue() }, Math.max(0, SWIPE.maxMs - (time - s.startTime)))
+    } catch { return }
+    cueProg = p
+    let shown = false
     try {
-      const res = cue.show({
+      shown = cue.show({
         side,
         backText: formatCueCount(counts.back),
         fwdText: formatCueCount(counts.fwd),
         backTone: side === -1 ? cueTone(counts.back) : null,
         fwdTone: side === 1 ? cueTone(counts.fwd) : null,
         progress: p,
-      })
-      if (res === false) { hideCue(true); return }
-      cueShown = true
-      cueProg = p
-    } catch {
-      hideCue(true)
-      return
-    }
+      }) !== false
+    } catch {}
+    if (!shown) { hideCue(); return }
     safe(() => deps.onReveal?.())
   }
   const dropStart = () => { startToken = null; startScroll = null; pairTargets = null; hideCue() }
