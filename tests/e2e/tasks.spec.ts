@@ -1,4 +1,4 @@
-import { chromium, expect, test, type BrowserContext, type Page } from '@playwright/test'
+import { chromium, expect, test, type BrowserContext, type Dialog, type Page, type TestInfo, type Worker } from '@playwright/test'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { resolve } from 'path'
 import { OFFLINE_BROWSER_ARGS } from '../../src/e2e_lanes.js'
@@ -4681,6 +4681,612 @@ test('a cleared waiting reply and a completed todo leave the saved order and ret
   }
 })
 
+
+type SwNotifyDiagCard = { tag: string; timestamp: number | null; title: string; item: unknown; source: unknown; requireInteraction: boolean }
+type SwNotifyDiagEvent = {
+  recvMs: number
+  kind: string
+  page?: string
+  doc?: string
+  sw?: string
+  srcMs?: number
+  srcEpochMs?: number
+  swOrigin?: number | null
+  detail?: Record<string, unknown>
+}
+type SwNotifyDiagQuery = {
+  phase: string
+  op: 'getNotifications' | 'dispatchClick'
+  tag: string | null
+  sw: string
+  startedAt: number
+  endedAt: number
+  ok: boolean
+  hooked?: boolean
+  workerOrigin?: number | null
+  count?: number
+  dispatched?: boolean
+  cards?: SwNotifyDiagCard[]
+  error?: string
+}
+type SwNotifyHookStatus = {
+  sw: string
+  url: string
+  state: 'pending' | 'installed' | 'failed'
+  startedAt: number
+  endedAt: number | null
+  error: string | null
+}
+type SwNotifyBudget<T> =
+  | { ok: true; value: T; startedAt: number; endedAt: number }
+  | { ok: false; timedOut: boolean; error: string; startedAt: number; endedAt: number }
+
+const SW_DIAG_PREFIX = '__SW_NOTIFY_DIAG__ '
+const SW_DIAG_MAX_EVENTS = 400
+const SW_DIAG_MAX_QUERIES = 120
+const SW_DIAG_PROBE_BUDGET_MS = 2_000
+
+// File-local recorder for the service-worker notification rows (`swBrowser` contexts): captures actual lists inside existing
+// SW evaluations (zero extra pre-reload reads), tracks show/fallback outcomes, document/controller/worker identity, sampled
+// account/left state + cross-tab relay-key storage events, relay clear send/receipt, click/close/notificationclose, dialogs,
+// and minimal pagehide. On the first failure, bounds optional diagnostic reads inside cleanup boundaries while staying red.
+async function createSwNotifyRecorder(context: BrowserContext, testInfo: TestInfo, opts?: { probeBudgetMs?: number }) {
+  const t0 = Date.now()
+  const probeBudgetMs = opts?.probeBudgetMs ?? SW_DIAG_PROBE_BUDGET_MS
+  const events: SwNotifyDiagEvent[] = []
+  const queries: SwNotifyDiagQuery[] = []
+  const swHooks = new Map<string, SwNotifyHookStatus>()
+  const pageIds = new WeakMap<Page, string>()
+  const swIds = new WeakMap<Worker, string>()
+  const attachedSws = new WeakSet<Worker>()
+  let pageSeq = 0
+  let swSeq = 0
+  let captured = false
+  let currentPhase = 'setup'
+  let rowSw: Worker | null = null
+  let lastAttachError: string | null = null
+
+  const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err))
+  const push = (ev: Omit<SwNotifyDiagEvent, 'recvMs'>) => {
+    events.push({ recvMs: Date.now() - t0, ...ev })
+    if (events.length > SW_DIAG_MAX_EVENTS) events.shift()
+  }
+  const pushQuery = (q: SwNotifyDiagQuery) => {
+    queries.push(q)
+    if (queries.length > SW_DIAG_MAX_QUERIES) queries.shift()
+  }
+  const idOf = <K extends object>(map: WeakMap<K, string>, key: K, prefix: string, next: () => number): string => {
+    let id = map.get(key)
+    if (!id) {
+      id = `${prefix}${next()}`
+      map.set(key, id)
+    }
+    return id
+  }
+  const pageIdOf = (p: Page) => idOf(pageIds, p, 'p', () => ++pageSeq)
+  const swIdOf = (w: Worker) => idOf(swIds, w, 'sw#', () => ++swSeq)
+  const toCard = (n: any): SwNotifyDiagCard => ({
+    tag: typeof n?.tag === 'string' ? n.tag : '',
+    timestamp: typeof n?.timestamp === 'number' ? n.timestamp : null,
+    title: typeof n?.title === 'string' ? n.title : '',
+    item: n?.data?.item ?? null,
+    source: n?.data?.source ?? null,
+    requireInteraction: !!n?.requireInteraction,
+  })
+
+  const attachSw = (worker: Worker) => {
+    if (attachedSws.has(worker)) return
+    attachedSws.add(worker)
+    const swId = swIdOf(worker)
+    push({ kind: 'sw_spawn', sw: swId, detail: { url: worker.url(), workerCount: context.serviceWorkers().length } })
+    worker.on('close', () => push({ kind: 'sw_terminated', sw: swId, detail: { url: worker.url() } }))
+    worker.on('console', msg => {
+      const text = msg.text()
+      if (!text.startsWith(SW_DIAG_PREFIX)) return
+      try {
+        const p = JSON.parse(text.slice(SW_DIAG_PREFIX.length)) as Record<string, unknown>
+        if (typeof p.kind !== 'string') return
+        push({
+          kind: p.kind,
+          sw: swId,
+          srcMs: typeof p.srcMs === 'number' ? p.srcMs : undefined,
+          srcEpochMs: typeof p.srcEpochMs === 'number' ? p.srcEpochMs : undefined,
+          swOrigin: typeof p.swOrigin === 'number' ? p.swOrigin : null,
+          detail: p.detail as Record<string, unknown> | undefined,
+        })
+      } catch {}
+    })
+    const hookStatus: SwNotifyHookStatus = { sw: swId, url: worker.url(), state: 'pending', startedAt: Date.now() - t0, endedAt: null, error: null }
+    swHooks.set(swId, hookStatus)
+    void worker
+      .evaluate(prefix => {
+        const g = globalThis as any
+        if (g.__e2eSwDiagInstalled) return
+        g.__e2eSwDiagInstalled = true
+        const swOrigin = typeof g.performance?.timeOrigin === 'number' ? Math.round(g.performance.timeOrigin) : null
+        const emit = (kind: string, detail?: Record<string, unknown>) => {
+          try {
+            const srcMs = typeof g.performance?.now === 'function' ? Math.round(g.performance.now()) : undefined
+            console.debug(prefix + JSON.stringify({ kind, srcMs, srcEpochMs: Date.now(), swOrigin, detail }))
+          } catch {}
+        }
+        const card = (n: any) => ({
+          tag: typeof n?.tag === 'string' ? n.tag : '',
+          timestamp: typeof n?.timestamp === 'number' ? n.timestamp : null,
+          title: typeof n?.title === 'string' ? n.title : '',
+          item: n?.data?.item ?? null,
+          source: n?.data?.source ?? null,
+        })
+        const hint = (s: unknown) => (typeof s === 'string' ? s.split('\n').slice(1, 4).map(l => l.trim()).filter(Boolean).join(' <- ').slice(0, 140) : '')
+        const notifProto = g.Notification?.prototype
+        if (notifProto && typeof notifProto.close === 'function') {
+          const origClose = notifProto.close
+          notifProto.close = function (...args: unknown[]) {
+            try {
+              emit('sw_notif_close_call', { ...card(this), via: hint(new Error().stack) })
+            } catch {}
+            return origClose.apply(this, args)
+          }
+        }
+        g.addEventListener('notificationclick', (ev: any) => {
+          try {
+            emit('sw_notificationclick', { action: ev?.action ?? '', ...card(ev?.notification) })
+          } catch {}
+        })
+        g.addEventListener('notificationclose', (ev: any) => {
+          try {
+            emit('sw_notificationclose', card(ev?.notification))
+          } catch {}
+        })
+        g.addEventListener('message', (ev: any) => {
+          try {
+            const type = typeof ev?.data?.type === 'string' ? ev.data.type : null
+            if (!type || !type.startsWith('mindpage:notificationclick')) return
+            emit('sw_msg_recv', { msgType: type, id: typeof ev.data.id === 'string' ? ev.data.id : null, sourceId: ev?.source?.id ?? null })
+          } catch {}
+        })
+        emit('sw_attached', { scope: g.registration?.scope ?? null, activeState: g.registration?.active?.state ?? null })
+      }, SW_DIAG_PREFIX)
+      .then(
+        () => {
+          hookStatus.state = 'installed'
+          hookStatus.endedAt = Date.now() - t0
+        },
+        err => {
+          hookStatus.state = 'failed'
+          hookStatus.endedAt = Date.now() - t0
+          hookStatus.error = errMsg(err)
+          push({ kind: 'sw_hook_err', sw: swId, detail: { error: hookStatus.error } })
+        },
+      )
+  }
+
+  for (const w of context.serviceWorkers()) attachSw(w)
+  context.on('serviceworker', worker => attachSw(worker))
+
+  await context.exposeBinding('__e2eNotifyDiag', ({ page: p, frame }, payload: Record<string, unknown>) => {
+    if (frame !== p.mainFrame() || typeof payload?.kind !== 'string') return
+    push({
+      kind: payload.kind,
+      page: pageIdOf(p),
+      doc: typeof payload.doc === 'string' ? payload.doc : undefined,
+      srcMs: typeof payload.srcMs === 'number' ? payload.srcMs : undefined,
+      srcEpochMs: typeof payload.srcEpochMs === 'number' ? payload.srcEpochMs : undefined,
+      detail: payload.detail as Record<string, unknown> | undefined,
+    })
+  })
+
+  await context.addInitScript(() => {
+    if (window !== window.top) return
+    const w = window as any
+    if (w.__e2eNotifyDiagInit) return
+    w.__e2eNotifyDiagInit = true
+    const docId = typeof crypto?.randomUUID === 'function' ? crypto.randomUUID().slice(0, 8) : Math.random().toString(36).slice(2, 10)
+    w.__e2eNotifyDiagDoc = docId
+    const wIds = new WeakMap<object, string>()
+    const rIds = new WeakMap<object, string>()
+    let wSeq = 0
+    let rSeq = 0
+    let showSeq = 0
+
+    const emit = (kind: string, detail?: Record<string, unknown>) => {
+      try {
+        if (typeof w.__e2eNotifyDiag !== 'function') return
+        const srcMs = typeof performance?.now === 'function' ? Math.round(performance.now()) : undefined
+        void Promise.resolve(w.__e2eNotifyDiag({ kind, doc: docId, srcMs, srcEpochMs: Date.now(), detail })).catch(() => {})
+      } catch {}
+    }
+    const wInfo = (o: any) => {
+      if (!o || typeof o !== 'object') return null
+      let id = wIds.get(o)
+      if (!id) {
+        id = `${docId}:w${++wSeq}`
+        wIds.set(o, id)
+      }
+      return { id, state: typeof o.state === 'string' ? o.state : null, url: typeof o.scriptURL === 'string' ? o.scriptURL : null }
+    }
+    const rInfo = (reg: any) => {
+      if (!reg || typeof reg !== 'object') return null
+      let id = rIds.get(reg)
+      if (!id) {
+        id = `${docId}:r${++rSeq}`
+        rIds.set(reg, id)
+      }
+      const active = reg.active ?? null
+      return {
+        id,
+        scope: typeof reg.scope === 'string' ? reg.scope : null,
+        active: wInfo(active),
+        activeMatchesConfirmed: !!active && active === w._notification_click_worker,
+        activeMatchesController: !!active && active === navigator.serviceWorker?.controller,
+      }
+    }
+    const readAccountKey = (): string | null => {
+      try {
+        return localStorage.getItem('mindpage_notification_account')
+      } catch {
+        return null
+      }
+    }
+    const sampleState = () => {
+      const ctrl = navigator.serviceWorker?.controller ?? null
+      const conf = w._notification_click_worker ?? null
+      return {
+        controller: wInfo(ctrl),
+        confirmed: wInfo(conf),
+        confirmedMatchesController: !!conf && conf === ctrl,
+        relay: typeof w._notification_click_relay === 'string' ? w._notification_click_relay : null,
+        accountLeft: !!w._notification_account_left,
+        accountKey: readAccountKey(),
+        permission: typeof Notification !== 'undefined' ? Notification.permission : null,
+      }
+    }
+    window.addEventListener('storage', e => {
+      if (e.key === 'mindpage_notification_account' || e.key === null) {
+        emit('account_storage', { op: 'storage_event', key: e.key, prev: e.oldValue, next: e.newValue })
+      }
+    })
+
+    const swRegProto = typeof ServiceWorkerRegistration !== 'undefined' ? ServiceWorkerRegistration.prototype : null
+    if (swRegProto && typeof swRegProto.showNotification === 'function') {
+      const origShow = swRegProto.showNotification
+      swRegProto.showNotification = function (title: string, options?: NotificationOptions) {
+        let seq = 0
+        let started = 0
+        let tag = ''
+        let item: unknown = null
+        try {
+          seq = ++showSeq
+          started = performance.now()
+          tag = typeof options?.tag === 'string' ? options.tag : ''
+          item = (options?.data as { item?: unknown } | undefined)?.item ?? null
+          emit('show_call', { seq, tag, title: String(title ?? ''), item, reg: rInfo(this), ...sampleState() })
+        } catch {}
+        let promise: Promise<void>
+        try {
+          promise = origShow.call(this, title, options)
+        } catch (err) {
+          emit('show_err', { seq, tag, item, dtMs: Math.round(performance.now() - started), err: String(err) })
+          throw err
+        }
+        try {
+          const reg = this
+          void Promise.resolve(promise).then(
+            () => {
+              try {
+                emit('show_ok', { seq, tag, item, dtMs: Math.round(performance.now() - started), reg: rInfo(reg) })
+              } catch {}
+            },
+            err => emit('show_err', { seq, tag, item, dtMs: Math.round(performance.now() - started), err: String(err) }),
+          )
+        } catch {}
+        return promise
+      }
+    }
+
+    const OrigNotification = window.Notification
+    if (typeof OrigNotification === 'function') {
+      w.Notification = new Proxy(OrigNotification, {
+        construct(target, args) {
+          let seq = 0
+          let tag = ''
+          let item: unknown = null
+          try {
+            const [title, options] = args as [string, NotificationOptions | undefined]
+            seq = ++showSeq
+            tag = typeof options?.tag === 'string' ? options.tag : ''
+            item = (options?.data as { item?: unknown } | undefined)?.item ?? null
+            emit('fallback_call', { seq, tag, title: String(title ?? ''), item, ...sampleState() })
+          } catch {}
+          let inst: Notification
+          try {
+            inst = Reflect.construct(target, args) as Notification
+          } catch (err) {
+            emit('fallback_err', { seq, tag, item, err: String(err) })
+            throw err
+          }
+          try {
+            const instItem = (inst.data as { item?: unknown } | null)?.item ?? item
+            const ts = typeof (inst as any).timestamp === 'number' ? (inst as any).timestamp : null
+            emit('fallback_ok', { seq, tag: inst.tag ?? tag, timestamp: ts, item: instItem })
+            inst.addEventListener('close', () => emit('fallback_close', { seq, tag: inst.tag ?? tag, item: instItem }))
+            inst.addEventListener('click', () => emit('fallback_click', { seq, tag: inst.tag ?? tag, item: instItem }))
+            inst.addEventListener('error', () => emit('fallback_error', { seq, tag: inst.tag ?? tag, item: instItem }))
+          } catch {}
+          return inst
+        },
+      })
+    }
+
+    const swProto = typeof ServiceWorker !== 'undefined' ? ServiceWorker.prototype : null
+    if (swProto && typeof swProto.postMessage === 'function') {
+      const origPost = swProto.postMessage
+      swProto.postMessage = function (message: unknown, ...rest: unknown[]) {
+        let type: string | null = null
+        let id: string | null = null
+        try {
+          const msg = message && typeof message === 'object' ? (message as Record<string, unknown>) : null
+          if (typeof msg?.type === 'string' && msg.type.startsWith('mindpage:notificationclick')) {
+            type = msg.type
+            id = typeof msg.id === 'string' ? msg.id : null
+          }
+        } catch {}
+        try {
+          const sent = (origPost as (...a: unknown[]) => unknown).call(this, message, ...rest)
+          if (type) {
+            try {
+              emit('sw_post', { msgType: type, id, ok: true, target: wInfo(this), ...sampleState() })
+            } catch {}
+          }
+          return sent
+        } catch (err) {
+          if (type) {
+            try {
+              emit('sw_post', { msgType: type, id, ok: false, err: String(err), target: wInfo(this), ...sampleState() })
+            } catch {}
+          }
+          throw err
+        }
+      }
+    }
+
+    const swc = navigator.serviceWorker
+    if (swc) {
+      swc.addEventListener('controllerchange', () => emit('sw_controllerchange', sampleState()))
+      swc.ready.then(reg => emit('sw_ready', { reg: rInfo(reg), ...sampleState() }), () => {})
+    }
+    window.addEventListener('mindpage:notificationclick:relay', (ev: Event) => {
+      const d = (ev as CustomEvent).detail as Record<string, unknown> | undefined
+      emit('relay_confirmed', { version: d?.version ?? null, talk: d?.talk === true, ...sampleState() })
+    })
+    window.addEventListener('pagehide', ev => emit('pagehide', { persisted: ev.persisted }))
+    const nav = performance.getEntriesByType?.('navigation')?.[0] as PerformanceNavigationTiming | undefined
+    emit('page_init', { navType: nav?.type ?? null, path: location.pathname, ...sampleState() })
+  })
+
+  const evalSwList = (worker: Worker, tag?: string) =>
+    worker.evaluate(async t => {
+      const g = globalThis as any
+      const list = await g.registration.getNotifications(t ? { tag: t } : undefined)
+      const workerOrigin = typeof g.performance?.timeOrigin === 'number' ? Math.round(g.performance.timeOrigin) : null
+      const items = list.map((n: any) => ({
+        title: n.title,
+        tag: n.tag,
+        body: n.body,
+        requireInteraction: n.requireInteraction,
+        data: n.data,
+        timestamp: typeof n.timestamp === 'number' ? n.timestamp : null,
+      }))
+      return { hooked: !!g.__e2eSwDiagInstalled, workerOrigin, items }
+    }, tag)
+
+  const swNotifications = async (worker: Worker, tag?: string) => {
+    const sw = swIdOf(worker)
+    const phase = currentPhase
+    const startedAt = Date.now() - t0
+    try {
+      const raw = await evalSwList(worker, tag)
+      pushQuery({
+        phase,
+        op: 'getNotifications',
+        tag: tag ?? null,
+        sw,
+        startedAt,
+        endedAt: Date.now() - t0,
+        ok: true,
+        hooked: raw.hooked,
+        workerOrigin: raw.workerOrigin,
+        cards: raw.items.map(toCard),
+      })
+      return raw.items.map(({ title, tag: cardTag, body, requireInteraction, data }: any) => ({ title, tag: cardTag, body, requireInteraction, data }))
+    } catch (err) {
+      pushQuery({ phase, op: 'getNotifications', tag: tag ?? null, sw, startedAt, endedAt: Date.now() - t0, ok: false, error: errMsg(err) })
+      throw err
+    }
+  }
+
+  const dispatchClick = async (worker: Worker, tag: string) => {
+    const sw = swIdOf(worker)
+    const phase = currentPhase
+    const startedAt = Date.now() - t0
+    try {
+      const raw = await worker.evaluate(async t => {
+        const g = globalThis as any
+        const list = await g.registration.getNotifications({ tag: t })
+        const workerOrigin = typeof g.performance?.timeOrigin === 'number' ? Math.round(g.performance.timeOrigin) : null
+        const items = list.map((n: any) => ({
+          tag: n?.tag,
+          timestamp: typeof n?.timestamp === 'number' ? n.timestamp : null,
+          title: n?.title,
+          data: n?.data,
+          requireInteraction: !!n?.requireInteraction,
+        }))
+        const dispatched = list.length === 1
+        if (dispatched) g.dispatchEvent(new g.NotificationEvent('notificationclick', { notification: list[0] }))
+        return { count: list.length, dispatched, hooked: !!g.__e2eSwDiagInstalled, workerOrigin, items }
+      }, tag)
+      pushQuery({
+        phase,
+        op: 'dispatchClick',
+        tag,
+        sw,
+        startedAt,
+        endedAt: Date.now() - t0,
+        ok: true,
+        hooked: raw.hooked,
+        workerOrigin: raw.workerOrigin,
+        count: raw.count,
+        dispatched: raw.dispatched,
+        cards: raw.items.map(toCard),
+      })
+      return { count: raw.count }
+    } catch (err) {
+      pushQuery({ phase, op: 'dispatchClick', tag, sw, startedAt, endedAt: Date.now() - t0, ok: false, error: errMsg(err) })
+      throw err
+    }
+  }
+
+  const withBudget = async <T>(deadline: number, fn: () => Promise<T>): Promise<SwNotifyBudget<T>> => {
+    const startedAt = Date.now() - t0
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return { ok: false, timedOut: true, error: 'probe budget expired', startedAt, endedAt: startedAt }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const value = await Promise.race([
+        fn(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('probe budget expired')), remaining)
+        }),
+      ])
+      return { ok: true, value, startedAt, endedAt: Date.now() - t0 }
+    } catch (err) {
+      const error = errMsg(err)
+      return { ok: false, timedOut: error === 'probe budget expired', error, startedAt, endedAt: Date.now() - t0 }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+
+  const probeSwList = async (worker: Worker | null, deadline: number, tag?: string) => {
+    const startedAt = Date.now() - t0
+    if (!worker) {
+      return { diagnosticOnly: true as const, sw: null, startedAt, endedAt: startedAt, ok: false, timedOut: false, cards: null, error: 'no worker handle' }
+    }
+    const sw = swIdOf(worker)
+    const res = await withBudget(deadline, () => evalSwList(worker, tag))
+    if (res.ok) {
+      return {
+        diagnosticOnly: true as const,
+        sw,
+        startedAt: res.startedAt,
+        endedAt: res.endedAt,
+        ok: true,
+        timedOut: false,
+        hooked: res.value.hooked,
+        workerOrigin: res.value.workerOrigin,
+        cards: res.value.items.map(toCard),
+        error: null,
+      }
+    }
+    return {
+      diagnosticOnly: true as const,
+      sw,
+      startedAt: res.startedAt,
+      endedAt: res.endedAt,
+      ok: false,
+      timedOut: res.timedOut,
+      cards: null,
+      error: res.error,
+    }
+  }
+
+  const readPageDiag = async (activePage: Page | null, todoId: string | null) => {
+    if (!activePage || activePage.isClosed()) return null
+    return await activePage.evaluate(async id => {
+      const w = window as any
+      const swc = navigator.serviceWorker
+      const reg = swc ? await swc.getRegistration().catch(() => null) : null
+      const seenMap = (w._item?.('#todoer') as any)?.store?.notify_seen
+      let accountKey: string | null = null
+      try {
+        accountKey = localStorage.getItem('mindpage_notification_account')
+      } catch {}
+      return {
+        doc: typeof w.__e2eNotifyDiagDoc === 'string' ? w.__e2eNotifyDiagDoc : null,
+        permission: typeof Notification !== 'undefined' ? Notification.permission : null,
+        relay: w._notification_click_relay ?? null,
+        hasConfirmedWorker: !!w._notification_click_worker,
+        confirmedMatchesActive: !!reg?.active && w._notification_click_worker === reg.active,
+        confirmedMatchesController: !!swc?.controller && w._notification_click_worker === swc.controller,
+        controllerState: swc?.controller?.state ?? null,
+        regActiveState: reg?.active?.state ?? null,
+        accountLeft: !!w._notification_account_left,
+        accountKey,
+        serverConfirmed: w._server_confirmed ?? null,
+        notifierStarted: !!seenMap,
+        todoNotifySeen: id && seenMap ? (seenMap[w._item?.('id:' + id, true)?.id ?? id] ?? null) : null,
+        hasNotifyListener: typeof w._todoer_notify_listener === 'function',
+      }
+    }, todoId)
+  }
+
+  const recordDialog = (p: Page, dialog: Dialog, action: 'accept' | 'dismiss') => {
+    push({ kind: 'dialog', page: pageIdOf(p), detail: { type: dialog.type(), action, message: dialog.message().slice(0, 140) } })
+  }
+  const setPhase = (phase: string) => {
+    currentPhase = phase
+  }
+  const setWorker = (worker: Worker) => {
+    rowSw = worker
+    swIdOf(worker)
+  }
+  const captureFailureOnce = async (boundary: string, tag: string, activePage: Page | null, todoId: string | null, err: unknown) => {
+    if (captured) return
+    captured = true
+    const failedAtMs = Date.now() - t0
+    const deadline = Date.now() + probeBudgetMs
+    const worker = rowSw
+    const liveWorkers = context.serviceWorkers().map(w => ({ sw: swIdOf(w), url: w.url() }))
+    const [unfiltered, taggedReread, pageDiag] = await Promise.all([
+      probeSwList(worker, deadline),
+      tag ? probeSwList(worker, deadline, tag) : Promise.resolve(null),
+      withBudget(deadline, () => readPageDiag(activePage, todoId)),
+    ])
+    const payload = {
+      phase: currentPhase,
+      boundary,
+      tag,
+      error: errMsg(err),
+      failedAtMs,
+      probeFinishedAtMs: Date.now() - t0,
+      probeBudgetMs,
+      accountSampling: 'sampled at page_init, show/fallback, sw_post, and failure; cross-tab relay-key storage events retained',
+      rowSw: worker ? swIdOf(worker) : null,
+      liveWorkers,
+      swHooks: [...swHooks.values()],
+      diagnostic: { unfiltered, taggedReread },
+      pageDiag,
+      queries,
+      events,
+    }
+    let body: Buffer
+    try {
+      body = Buffer.from(JSON.stringify(payload, null, 2))
+    } catch (serErr) {
+      const fb = { phase: currentPhase, boundary, tag, error: errMsg(err), failedAtMs, serializeError: errMsg(serErr), swHooks: [...swHooks.values()] }
+      body = Buffer.from(JSON.stringify(fb, null, 2))
+    }
+    try {
+      await testInfo.attach('sw-notify-diag.json', { body, contentType: 'application/json' })
+    } catch (attachErr) {
+      lastAttachError = errMsg(attachErr)
+      console.warn(`sw-notify-diag attach failed: ${lastAttachError}`)
+    }
+  }
+
+  return { recordDialog, setPhase, setWorker, swNotifications, dispatchClick, captureFailureOnce, getLastAttachError: () => lastAttachError }
+}
+
 // SERVICE-WORKER DESKTOP NOTIFICATIONS (protocol v2: hello handshake; outlive page reload;
 // kept-until-received when clicked while reloading before welcome; cold-open stores click addressed
 // to the opened window's real clientId; sign-out clears outgoing cards and stored clicks).
@@ -4689,15 +5295,22 @@ test('a cleared waiting reply and a completed todo leave the saved order and ret
 // permission on the context.
 test('a worker notification survives reload, holds clicks across startup and cold open until received, and clears on sign-out', async ({ context: laneContext }, testInfo) => {
   const swBrowser = await chromium.launch({ channel: 'chromium', args: OFFLINE_BROWSER_ARGS })
+  let diag: Awaited<ReturnType<typeof createSwNotifyRecorder>> | null = null
+  let diagTag = ''
+  let diagTodoId: string | null = null
+  let diagPage: Page | null = null
   try {
     const context = await swBrowser.newContext({
       baseURL: testInfo.project.use.baseURL,
       storageState: await laneContext.storageState(),
       permissions: ['notifications'],
     })
+    diag = await createSwNotifyRecorder(context, testInfo)
     const page = await context.newPage()
+    diagPage = page
     const rowDialogs: string[] = []
     page.on('dialog', dialog => {
+      diag!.recordDialog(page, dialog, 'accept')
       rowDialogs.push(dialog.message())
       void dialog.accept()
     })
@@ -4717,6 +5330,11 @@ test('a worker notification survives reload, holds clicks across startup and col
     await page.evaluate(() => (window._item('#todoer') as any).eval('create_pinned_item()'))
     await expect.poll(() => page.locator('.todoer-widget').count(), { message: 'both todoer widgets mounted', timeout: 30_000 }).toBe(2)
     await saved()
+
+    expect(
+      await page.evaluate(() => [window._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
+      'runs in the Body layout',
+    ).toEqual(['body', null])
 
     // confirm the production/test build registered `/service-worker.js`, granted real permission,
     // and the active worker answered the protocol v2 `hello` handshake setting the page mark
@@ -4753,21 +5371,10 @@ test('a worker notification survives reload, holds clicks across startup and col
       .toBe('|main')
 
     const sw = context.serviceWorkers().find(w => w.url().endsWith('/service-worker.js')) ?? (await context.waitForEvent('serviceworker'))
+    diag.setWorker(sw)
     const box = (p: Page = page) => p.evaluate(() => (window as any).MindBox.get())
-    const swNotifications = (tag?: string) =>
-      sw.evaluate(async t => {
-        const g = globalThis as any
-        const list = await g.registration.getNotifications(t ? { tag: t } : undefined)
-        return list.map((n: any) => ({ title: n.title, tag: n.tag, body: n.body, requireInteraction: n.requireInteraction, data: n.data }))
-      }, tag)
-    const dispatchClick = (tag: string) =>
-      sw.evaluate(async t => {
-        const g = globalThis as any
-        const list = await g.registration.getNotifications({ tag: t })
-        if (list.length !== 1) return { count: list.length }
-        g.dispatchEvent(new g.NotificationEvent('notificationclick', { notification: list[0] }))
-        return { count: list.length }
-      }, tag)
+    const swNotifications = (tag?: string) => diag!.swNotifications(sw, tag)
+    const dispatchClick = (tag: string) => diag!.dispatchClick(sw, tag)
     const pendingRows = () =>
       sw.evaluate(async () => {
         const db = await new Promise<IDBDatabase>((resolve, reject) => {
@@ -4826,27 +5433,35 @@ test('a worker notification survives reload, holds clicks across startup and col
     })
 
     // 1. Hand-back triggers a worker notification (read back via registration.getNotifications)
+    diagTodoId = todoId
+    diagTag = `todoer:${todoId}`
+    diag.setPhase('step1_show')
     await writeStore('e2e-sw-notify-store', `global_store_${todoId}`, state('question', 1, 1, 1), NOTIFY_SW_USER, NOTIFY_SW_SECRET)
-    const expectedNote = [{ title: '[question] survive page reload', tag: `todoer:${todoId}`, body: SW_TODO, requireInteraction: true, data: { source: 'todoer', item: todoId } }]
+    const expectedNote = [
+      { title: '[question] survive page reload', tag: diagTag, body: SW_TODO, requireInteraction: true, data: { source: 'todoer', item: todoId } },
+    ]
     await expect
-      .poll(() => swNotifications(`todoer:${todoId}`), { message: 'todoer notification shown through the service worker', timeout: 30_000 })
+      .poll(() => swNotifications(diagTag), { message: 'todoer notification shown through the service worker', timeout: 30_000 })
       .toEqual(expectedNote)
 
     // 2. RELOAD THE PAGE: notification survives ordinary same-account reload; worker delivers click
     //    once the reloaded page is ready, deletes stored click on `received`, and preserves Back
+    diag.setPhase('step2_reload')
     await page.reload()
     await loaded(page)
     await expect.poll(() => page.locator('.todoer-widget').count(), { message: 'widgets mounted after reload', timeout: 30_000 }).toBe(2)
     await expect
       .poll(() => page.evaluate(id => !!(window._item('#todoer') as any)?.store?.notify_seen?.[id], todoId), {
-        message: 'reloaded tab ran _start_notifier and attached its worker message listener',
+        message: 'reloaded tab seeded notify_seen baseline for the todo',
         timeout: 30_000,
       })
       .toBe(true)
-    expect(await swNotifications(`todoer:${todoId}`), 'worker notification survives a page reload').toEqual(expectedNote)
+    diag.setPhase('step2_after_reload')
+    expect(await swNotifications(diagTag), 'worker notification survives a page reload').toEqual(expectedNote)
 
     expect(await box(), 'MindBox starts empty after reload').toBe('')
-    expect(await dispatchClick(`todoer:${todoId}`), 'worker located the surviving notification and dispatched notificationclick').toEqual({ count: 1 })
+    diag.setPhase('step2_dispatch')
+    expect(await dispatchClick(diagTag), 'worker located the surviving notification and dispatched notificationclick').toEqual({ count: 1 })
     await expect.poll(() => swNotifications(`todoer:${todoId}`), { message: 'worker closed the clicked notification', timeout: 10_000 }).toEqual([])
     await expect.poll(() => box(), { message: 'reloaded page received click message and selected the todo', timeout: 15_000 }).toMatch(new RegExp(`^${SW_TODO} ?$`))
     expect(
@@ -4864,12 +5479,17 @@ test('a worker notification survives reload, holds clicks across startup and col
     //    welcome finishes and todoer posts `ready`.
     const storeDoc = (await storeDocId(`global_store_${todoId}`, NOTIFY_SW_USER, NOTIFY_SW_SECRET)) ?? 'e2e-sw-notify-store'
     await writeStore(storeDoc, `global_store_${todoId}`, state('blocked', 2, 2, 2), NOTIFY_SW_USER, NOTIFY_SW_SECRET)
+    const expectedBlocked = [
+      { title: '[blocked] survive page reload', tag: diagTag, body: SW_TODO, requireInteraction: true, data: { source: 'todoer', item: todoId } },
+    ]
+    diag.setPhase('step3_show')
     await expect
-      .poll(() => swNotifications(`todoer:${todoId}`), { message: 'second worker notification shown', timeout: 30_000 })
-      .toEqual([{ title: '[blocked] survive page reload', tag: `todoer:${todoId}`, body: SW_TODO, requireInteraction: true, data: { source: 'todoer', item: todoId } }])
+      .poll(() => swNotifications(diagTag), { message: 'second worker notification shown', timeout: 30_000 })
+      .toEqual(expectedBlocked)
 
     let releaseReload = await holdListen(page)
     try {
+      diag.setPhase('step3_held_reload')
       await page.reload()
       await expect.poll(() => page.evaluate(() => (window._init_time ?? 0) > 0 && (window.__items?.length ?? 0) > 0), {
         message: 'reloaded page hydrated from persistent cache while welcome is held',
@@ -4882,16 +5502,23 @@ test('a worker notification survives reload, holds clicks across startup and col
         })),
         'welcome has not yet run (todoer listener not attached)'
       ).toEqual({ confirmed: false, notifierStarted: false })
-      expect(await swNotifications(`todoer:${todoId}`), 'notification survived held reload').toHaveLength(1)
+      diag.setPhase('step3_after_held_reload')
+      expect(await swNotifications(diagTag), 'notification survived held reload').toHaveLength(1)
 
       const reloadingClientIds = await windowClientIds()
       expect(reloadingClientIds, 'one reloading window client exists').toHaveLength(1)
-      expect(await dispatchClick(`todoer:${todoId}`), 'dispatched click while welcome is held').toEqual({ count: 1 })
-      await expect.poll(() => swNotifications(`todoer:${todoId}`), { message: 'worker closed clicked notification during held reload', timeout: 10_000 }).toEqual([])
+      diag.setPhase('step3_held_dispatch')
+      expect(await dispatchClick(diagTag), 'dispatched click while welcome is held').toEqual({ count: 1 })
+      await expect
+        .poll(() => swNotifications(diagTag), { message: 'worker closed clicked notification during held reload', timeout: 10_000 })
+        .toEqual([])
       await expect
         .poll(() => pendingRows(), { message: 'worker kept unacknowledged click in IndexedDB unassigned', timeout: 10_000 })
-        .toEqual([{ id: expect.any(String), clientId: null, tag: `todoer:${todoId}`, item: todoId }])
+        .toEqual([{ id: expect.any(String), clientId: null, tag: diagTag, item: todoId }])
       expect(await box(), 'page has not handled the click before welcome').toBe('')
+    } catch (err) {
+      await diag.captureFailureOnce('step3_held_boundary', diagTag, page, todoId, err)
+      throw err
     } finally {
       await releaseReload()
     }
@@ -4909,15 +5536,22 @@ test('a worker notification survives reload, holds clicks across startup and col
     //    (synthetic NotificationEvent lacks native OS activation for openWindow), dispatch a real
     //    notificationclick on the worker, verify the worker persists the click addressed to the opened
     //    window's real clientId, and confirm the opened window drains and acknowledges it on ready.
+    const expectedProposal = [
+      { title: '[proposal] survive page reload', tag: diagTag, body: SW_TODO, requireInteraction: true, data: { source: 'todoer', item: todoId } },
+    ]
+    diag.setPhase('step4_show')
     await writeStore(storeDoc, `global_store_${todoId}`, state('proposal', 3, 3, 3), NOTIFY_SW_USER, NOTIFY_SW_SECRET)
     await expect
-      .poll(() => swNotifications(`todoer:${todoId}`), { message: 'third worker notification shown for cold open', timeout: 30_000 })
-      .toEqual([{ title: '[proposal] survive page reload', tag: `todoer:${todoId}`, body: SW_TODO, requireInteraction: true, data: { source: 'todoer', item: todoId } }])
+      .poll(() => swNotifications(diagTag), { message: 'third worker notification shown for cold open', timeout: 30_000 })
+      .toEqual(expectedProposal)
 
     await page.close()
+    diagPage = null
     await expect.poll(() => windowClientIds(), { message: 'all windows closed before cold open', timeout: 15_000 }).toEqual([])
 
     let page2: Page | null = null
+    const page2Dialogs: string[] = []
+    let acceptPage2Dialogs = false
     let releasePage2: (() => Promise<void>) | null = null
     await sw.evaluate(() => {
       const g = globalThis as any
@@ -4932,8 +5566,9 @@ test('a worker notification survives reload, holds clicks across startup and col
       }
     })
     try {
-      expect(await dispatchClick(`todoer:${todoId}`), 'worker dispatched cold-open notificationclick').toEqual({ count: 1 })
-      await expect.poll(() => swNotifications(`todoer:${todoId}`), { message: 'worker closed cold-open notification', timeout: 10_000 }).toEqual([])
+      diag.setPhase('step4_cold_dispatch')
+      expect(await dispatchClick(diagTag), 'worker dispatched cold-open notificationclick').toEqual({ count: 1 })
+      await expect.poll(() => swNotifications(diagTag), { message: 'worker closed cold-open notification', timeout: 10_000 }).toEqual([])
       await expect
         .poll(() => sw.evaluate(() => (globalThis as any).__openRequestedUrl as string | null), {
           message: 'worker called clients.openWindow with registration.scope',
@@ -4942,6 +5577,17 @@ test('a worker notification survives reload, holds clicks across startup and col
         .toBe(`${testInfo.project.use.baseURL}/`)
 
       page2 = await context.newPage()
+      diagPage = page2
+      page2.on('dialog', dialog => {
+        const accept = acceptPage2Dialogs || dialog.type() === 'beforeunload'
+        diag!.recordDialog(page2!, dialog, accept ? 'accept' : 'dismiss')
+        if (accept) {
+          if (acceptPage2Dialogs) page2Dialogs.push(dialog.message())
+          void dialog.accept()
+        } else {
+          void dialog.dismiss()
+        }
+      })
       releasePage2 = await holdListen(page2)
       await page2.goto(`${testInfo.project.use.baseURL}/`)
       await expect.poll(() => windowClientIds(), { message: 'newly opened tab appeared as a window client', timeout: 15_000 }).toHaveLength(1)
@@ -5007,10 +5653,12 @@ test('a worker notification survives reload, holds clicks across startup and col
           delete w.__rk_held
         })
       }
+      diag.setPhase('step4b_notify_test')
       await expect
-        .poll(() => swNotifications(`todoer:${todoId}`), { message: 'worker /notify test <name> shows notification when its timer fires', timeout: 15_000 })
-        .toEqual([{ title: '[proposal] survive page reload', tag: `todoer:${todoId}`, body: SW_TODO, requireInteraction: true, data: { source: 'todoer', item: todoId } }])
-      expect(await dispatchClick(`todoer:${todoId}`), 'dispatched worker click on /notify test <name> card').toEqual({ count: 1 })
+        .poll(() => swNotifications(diagTag), { message: 'worker /notify test <name> shows notification when its timer fires', timeout: 15_000 })
+        .toEqual(expectedProposal)
+      diag.setPhase('step4b_dispatch')
+      expect(await dispatchClick(diagTag), 'dispatched worker click on /notify test <name> card').toEqual({ count: 1 })
       await expect.poll(() => box(page2!), { message: 'relayed worker click on /notify test <name> selects the item', timeout: 10_000 }).toMatch(new RegExp(`^${SW_TODO} ?$`))
       await expect.poll(() => swNotifications(`todoer:${todoId}`), { message: 'worker closed clicked /notify test <name> card', timeout: 10_000 }).toEqual([])
 
@@ -5024,10 +5672,14 @@ test('a worker notification survives reload, holds clicks across startup and col
       //     Order 3: two targets in `page2`'s box (`id:${todoerId} id:${todoId}`) with `page3` focused
       //     on `#todoer`; click on the SECOND target (`todoId`) still picks `page2` via `item.elem`,
       //     preserves the two-target box, marks only `todoId`, and requests focus on `page2`.
+      diag.setPhase('step4c_two_windows')
       let page3: Page | null = null
       try {
         page3 = await context.newPage()
-        page3.on('dialog', dialog => void dialog.accept())
+        page3.on('dialog', dialog => {
+          diag!.recordDialog(page3!, dialog, 'accept')
+          void dialog.accept()
+        })
         await page3.goto(`${testInfo.project.use.baseURL}/`)
         await loaded(page3)
         await expect
@@ -5038,7 +5690,7 @@ test('a worker notification survives reload, holds clicks across startup and col
           .toBe('mindpage:notificationclick')
         await expect
           .poll(() => page3!.evaluate(id => !!(window._item('#todoer') as any)?.store?.notify_seen?.[window._item('id:' + id, true)?.id ?? ''], todoId), {
-            message: 'second window ran _start_notifier and attached its click listener',
+            message: 'second window seeded notify_seen baseline for the todo',
             timeout: 30_000,
           })
           .toBe(true)
@@ -5267,11 +5919,8 @@ test('a worker notification survives reload, holds clicks across startup and col
       // 5. SIGN-OUT CLEARS OUTGOING WORKER NOTIFICATIONS AND STORED CLICKS:
       //    seed one active worker notification (`/notify test`) and one real worker-stored click
       //    (clicked during a held-welcome reload), then run `/_signout`; both must be gone after sign-out.
-      const page2Dialogs: string[] = []
-      page2.on('dialog', dialog => {
-        page2Dialogs.push(dialog.message())
-        void dialog.accept()
-      })
+      diag.setPhase('step5_signout')
+      acceptPage2Dialogs = true
       await writeStore(storeDoc, `global_store_${todoId}`, state('budget', 7, 7, 7), NOTIFY_SW_USER, NOTIFY_SW_SECRET)
       await expect.poll(() => swNotifications(`todoer:${todoId}`), { message: 'fourth worker notification shown before sign-out check', timeout: 30_000 }).toHaveLength(1)
       expect(await command(page2, '/notify test'), '/notify test shows second worker card').toBeNull()
@@ -5296,6 +5945,9 @@ test('a worker notification survives reload, holds clicks across startup and col
       }).toBe(true)
       await expect.poll(() => swNotifications(), { message: 'sign-out closed outgoing worker notifications', timeout: 10_000 }).toEqual([])
       await expect.poll(() => pendingRows(), { message: 'sign-out dropped outgoing stored pending clicks', timeout: 10_000 }).toEqual([])
+    } catch (err) {
+      await diag.captureFailureOnce('step4_or_5_boundary', diagTag, page2, diagTodoId, err)
+      throw err
     } finally {
       if (releasePage2) await releasePage2()
       await sw
@@ -5309,6 +5961,9 @@ test('a worker notification survives reload, holds clicks across startup and col
         .catch(() => {})
       if (page2) await page2.close().catch(() => {})
     }
+  } catch (err) {
+    if (diag) await diag.captureFailureOnce('row_boundary', diagTag, diagPage, diagTodoId, err)
+    throw err
   } finally {
     await swBrowser.close()
   }
