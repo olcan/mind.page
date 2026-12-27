@@ -1030,6 +1030,12 @@ test('tasks fixture (Body -> Page -> Body): physical scroll owner, 250 ms save, 
     await page.keyboard.press('k')
     await expect.poll(() => mindbox(page).inputValue(), { message: 'k walks back from #tr_a to #tr_b', timeout: 5_000 }).toBe('#tr_b')
     await page.evaluate(() => {
+      ;(window._item('#tr_a', true) as any).write('#tr_a #decision\n#todo first standing todo item', '')
+    })
+    await expect.poll(scoredOrderPage, { message: 'Page decision #tr_a moves ahead of 10p #tr_b', timeout: 15_000 }).toEqual(['#tr_a', '#tr_b'])
+    expect(await mindbox(page).inputValue(), '#tr_b stays selected after #tr_a reorder').toBe('#tr_b')
+    await waitAllSaved(page)
+    await page.evaluate(() => {
       ;(window as any).MindBox.set('')
       ;(document.activeElement as HTMLElement | null)?.blur?.()
     })
@@ -1037,6 +1043,7 @@ test('tasks fixture (Body -> Page -> Body): physical scroll owner, 250 ms save, 
     await setSt('e2e-scroller-tr-a', trAId!, null)
     await setSt('e2e-scroller-tr-b', trBId!, null)
     await expect(page.locator('.todoer-widget').first().locator('.list > .list-item-container')).toHaveCount(4, { timeout: 30_000 })
+    await expect(page.locator('.todoer-widget').first().locator('.list-item-container', { hasText: '#tr_a' }).locator('mark.score.decision')).toHaveText('decision')
 
     // ---- Phase 3: Plain reload returns to Body, and Body hold works again ---------------------
     settling = true

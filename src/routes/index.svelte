@@ -6921,7 +6921,8 @@
     // read as a set, and counts for nothing: it is left as it comes)
     item.missingTags = _.uniq(
       visible
-        .filter(t => !inertOnly.has(t) && missing(t))
+        // A visible #decision can stand alone. Keep #_decision subject to dependency checks.
+        .filter(t => t != '#decision' && !inertOnly.has(t) && missing(t))
         .concat(item.tagsHidden.filter(t => t != item.label && !isSpecialTag(t) && idsFromLabel.get(t)?.length != 1))
     )
   }

@@ -1963,6 +1963,36 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
     await expect(rowMark(targetId, 'mark.score', snzUnscoredWidget), 'moved unscored row has no score pill').toHaveCount(0, { timeout: 15_000 })
     expect(await measureTargetGeometry(page, targetId, belowId), 'item height and item below unchanged when score is removed').toEqual(geoBefore)
 
+    // Append `0p #decision` in window two, then remove only `0p`: same-day decision beats +3p, one pill per copy, retained selection & height
+    for (const firstLine of [
+      '#sc_target #todo baseline height and live score target 0p #decision',
+      '#sc_target #todo baseline height and live score target #decision',
+    ]) {
+      await page2.evaluate(l => {
+        ;(window._item('#sc_target') as any).write(l + '\nextra line below for stable box height', '')
+      }, firstLine)
+      await expect.poll(() => page.evaluate(() => (window._item('#sc_target', true) as any)?.text?.split('\n')[0]), { timeout: 15_000 }).toBe(firstLine)
+      await expect(page.locator(`#super-container-${targetId} .item > .content mark[title="#decision"]:not(.missing)`)).toBeVisible({ timeout: 15_000 })
+      await expect(meta1).toHaveText('3y9d · decision', { timeout: 15_000 })
+      await expect(meta1).not.toHaveAttribute('title', /score: 0/)
+      await expect.poll(() => rowIdsOf(snzScoredWidget), { timeout: 15_000 }).toEqual([negId, targetId, posId, zeroId])
+      await expect.poll(() => rowIdsOf(snzUnscoredWidget), { timeout: 15_000 }).toEqual([unscSnzId])
+      for (const w of [snzScoredWidget, snzAllWidget]) {
+        const pills = w.locator(`.list-item-container[data-id="${targetId}"] mark.score`)
+        await expect(pills).toHaveCount(1)
+        await expect(pills).toHaveClass(/\bdecision\b/)
+        await expect(pills).toHaveText('decision')
+        await expect(pills).toHaveAttribute('title', 'decision')
+      }
+      expect(await snzScoredWidget.locator(`.list-item-container[data-id="${targetId}"] .list-item`).textContent()).not.toMatch(/0p|#decision/)
+      await expect(snzScoredWidget.locator(`.list-item-container.selected[data-id="${targetId}"]`)).toHaveCount(1)
+      expect(await page.evaluate(() => (window as any).MindBox.get())).toBe(`#sc_target id:${belowId}`)
+      expect(await measureTargetGeometry(page, targetId, belowId)).toEqual(geoBefore)
+    }
+    await userSet(page, '#sc_quoted')
+    await rowMark(targetId, 'mark.score.decision', snzScoredWidget).click()
+    await expect.poll(() => page.evaluate(() => (window as any).MindBox.get()), { timeout: 10_000 }).toBe('#sc_target')
+
     await page2.close()
     expect(errors, 'no console errors or pageerrors in scored todos row').toEqual([])
   } finally {

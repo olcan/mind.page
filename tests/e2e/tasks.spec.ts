@@ -10235,7 +10235,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         it?.write?.(it.text.replace('\n', ' +3p\n'), '')
       }, ltrNamedItemId)
       await expect(ltrNamedRow.locator('mark.score')).toHaveText('+3', { timeout: 10_000 })
-      const scored320 = await page.evaluate(id => {
+      const measureScore320 = () => page.evaluate(id => {
         const row = document.querySelector(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${id}"] > .list-item`) as HTMLElement | null
         const age = row?.querySelector(':scope > mark.age.wake') as HTMLElement | null
         const sc = row?.querySelector(':scope > mark.score') as HTMLElement | null
@@ -10253,10 +10253,17 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
           hitTag: hit(t, tag),
         }
       }, ltrNamedItemId)
-      expect(scored320, '320 px row with countdown, score, bell stays one line and clickable').toEqual({ oneLine: true, ordered: true, hitBell: true, hitTag: true })
+      expect(await measureScore320(), '320 px row with countdown, score, bell stays one line and clickable').toEqual({ oneLine: true, ordered: true, hitBell: true, hitTag: true })
+      await page.evaluate(id => {
+        const it = window._item('id:' + id, true) as any
+        it?.write?.(it.text.replace(' +3p\n', ' #decision\n'), '')
+      }, ltrNamedItemId)
+      await expect(ltrNamedRow.locator('mark.score.decision')).toHaveText('decision', { timeout: 10_000 })
+      expect(await measureScore320(), '320 px row with countdown, decision, bell stays one line and clickable').toEqual({ oneLine: true, ordered: true, hitBell: true, hitTag: true })
     } finally {
       await page.setViewportSize({ width: 1280, height: 800 })
       await userSet(page, '')
+      await saved()
       await page.evaluate(id => window._item('id:' + id, true)?.delete(false), ltrNamedItemId)
       await expect.poll(() => page.evaluate(id => window._item('id:' + id, true) ?? null, ltrNamedItemId), { timeout: 15_000 }).toBeNull()
       await expect(ltrNamedRow, 'temporary LTR named project row removed').toHaveCount(0, { timeout: 15_000 })
