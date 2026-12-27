@@ -244,6 +244,14 @@ async function waitForStartupProfileWrite(page: Page) {
   }), { message: 'startup profile write settled', timeout: 30_000 }).toBe(true)
 }
 
+async function waitForPushIdle(page: Page) {
+  await page.waitForFunction(
+    () => (window as unknown as { __pushIdle?: () => boolean }).__pushIdle?.() === true,
+    null,
+    { timeout: 15_000 },
+  )
+}
+
 async function readProfileSpyCounts(page: Page): Promise<{ userReads: number; transactions: number }> {
   return page.evaluate(uid => {
     const w = window as unknown as { __e2e_server_reads?: string[]; __e2e_transactions?: number }
@@ -650,11 +658,7 @@ test('browser, older shell, invalid syntax, synthetic Shift+Enter, _create, rend
     expect(await page.evaluate(() => localStorage.getItem('mindpage_kdf_write'))).toBeNull()
 
     // Fresh /_push status -> matched
-    await page.waitForFunction(
-      () => (window as unknown as { __pushIdle?: () => boolean }).__pushIdle?.() === true,
-      null,
-      { timeout: 15_000 },
-    )
+    await waitForPushIdle(page)
     expect(await page.evaluate(() => window._create('/_push status', { command: true, return_alerts: true }))).toBe(
       formatPushStatus('ready', 'matched', { mode: 'v1' }),
     )
@@ -709,11 +713,7 @@ test('same-ID rotation, voluntary sign-out Stay vs Discard, offline off + relaun
       const rec = await openPushRecord(raw, ADMIN.uid, key, Date.now() + 10_000)
       return rec ? [rec.enrollmentId, rec.token, rec.registeredAtMs] : null
     }, { timeout: 20_000 }).toEqual([makeSentinelId(3), makeSentinelToken(4), rotatedAt])
-    await page1.waitForFunction(
-      () => (window as unknown as { __pushIdle?: () => boolean }).__pushIdle?.() === true,
-      null,
-      { timeout: 15_000 },
-    )
+    await waitForPushIdle(page1)
     expect(await page1.evaluate(() => window._create('/_push status', { command: true, return_alerts: true }))).toBe(
       formatPushStatus('ready', 'matched', { mode: 'v1' }),
     )
@@ -850,11 +850,7 @@ test('disclosure & explicitly retained Playwright trace inspection + deliberate-
     await mindbox(page).fill('/_push on')
     await page.locator('.header-container .button.create').click()
     await dismissAlertModal(page, PUSH_MESSAGES.enrolled)
-    await page.waitForFunction(
-      () => (window as unknown as { __pushIdle?: () => boolean }).__pushIdle?.() === true,
-      null,
-      { timeout: 15_000 },
-    )
+    await waitForPushIdle(page)
     expect(await page.evaluate(() => window._create('/_push status', { command: true, return_alerts: true }))).toBe(formatPushStatus('ready', 'matched', { mode: 'v1' }))
     const enrolledRec = (await openPushRecord((await firestore().collection('users').doc(ADMIN.uid).get()).data()?.[NATIVE_PUSH_FIELD], ADMIN.uid, key, Date.now()))!
     await page.evaluate(t => (window as unknown as { __pushFake: { rotate: (n: number, ms: number) => boolean } }).__pushFake.rotate(11, t), enrolledRec.registeredAtMs + 5000)
@@ -939,7 +935,8 @@ type TapTestWin = Window & {
   _modal_visible?: () => boolean
   __kdfReady?: boolean
   __tapServerChecks?: number
-  __pushV2Fake?: { counts: () => { takeTap: number; claimTap: number }; claimedTapIds: () => string[]; queueTap: (a: string, b: string) => void }
+  _push_badge?: (fn?: () => unknown) => void
+  __pushV2Fake?: { counts: () => { status: number; refresh: number; takeTap: number; claimTap: number; badReq: number }; claimedTapIds: () => string[]; badgeRequests: () => unknown[]; queueTap: (a: string, b: string) => void }
 }
 const WEBKIT_RELOAD_ABORT_RE =
   /^Fetch API cannot load http:\/\/127\.0\.0\.1:8080\/google\.firestore\.v1\.Firestore\/(Listen|Write)\/channel\?.* due to access control checks\.$/
@@ -978,6 +975,7 @@ async function installFakePushV2Handler(
       } catch {}
       let receiptTapId: string | null = null
       const claimedTapIds: string[] = []
+      const badgeRequests: unknown[] = []
       const counts = { status: 0, enable: 0, refresh: 0, disable: 0, takeTap: 0, claimTap: 0, badReq: 0 }
 
       const authHandler = { postMessage: () => Promise.resolve({ error: 'cancelled' }) }
@@ -997,6 +995,10 @@ async function installFakePushV2Handler(
               return Promise.resolve({ claimed: true })
             }
             return Promise.resolve({ claimed: false })
+          }
+          if (op === 'badge') {
+            badgeRequests.push(req)
+            return Promise.resolve({ accepted: true })
           }
           if (keys.length !== 2 || keys[0] !== 'op' || keys[1] !== 'uid' || req.uid !== expectedUid) {
             counts.badReq++
@@ -1049,6 +1051,7 @@ async function installFakePushV2Handler(
       ;(window as unknown as Record<string, unknown>).__pushV2Fake = {
         counts: () => ({ ...counts }),
         claimedTapIds: () => [...claimedTapIds],
+        badgeRequests: () => [...badgeRequests],
         queueTap: (tapId: string, itemId: string) => {
           const tappedAtMs = Date.now()
           pendingTap = { tapId, id: itemId, enrollmentId: enrollmentId ?? mkId(1), tappedAtMs, expiresAtMs: tappedAtMs + 30_000 }
@@ -1102,15 +1105,47 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
     const v2Rec = await openPushRecord(v2Raw, ADMIN.uid, key, Date.now())
     expect(v2Rec?.v).toBe(2)
     expect(v2Rec?.v === 2 ? v2Rec.alertKey : null).toBe(FIXTURE_ALERT_KEY_B64)
-    await page1.waitForFunction(
-      () => (window as unknown as { __pushIdle?: () => boolean }).__pushIdle?.() === true,
-      null,
-      { timeout: 15_000 },
-    )
+    await waitForPushIdle(page1)
     expect(await page1.evaluate(() => window._create('/_push status', { command: true, return_alerts: true }))).toBe(
       formatPushStatus('ready', 'matched', { mode: 'v2' }),
     )
     expect(await page1.evaluate(k => document.body.innerText.includes(k), FIXTURE_ALERT_KEY_B64)).toBe(false)
+
+    // Badge window hook and same-count mindpagepushbadge wake (Body layout wiring check)
+    const badgeWiring = await (
+      await page1.waitForFunction(
+        () => {
+          const w = window as TapTestWin
+          if (document.visibilityState !== 'visible' || !w._server_current) return null
+          const fake = w.__pushV2Fake!
+          const before = fake.counts()
+          const start = fake.badgeRequests().length
+          let active = true
+          w._push_badge?.(() => (active ? 2 : undefined))
+          window.dispatchEvent(new Event('mindpagepushbadge'))
+          active = false
+          w._push_badge?.()
+          const after = fake.counts()
+          return {
+            reqs: fake.badgeRequests().slice(start),
+            statusDelta: after.status - before.status,
+            refreshDelta: after.refresh - before.refresh,
+            badReqDelta: after.badReq - before.badReq,
+          }
+        },
+        null,
+        { timeout: 15_000 },
+      )
+    ).jsonValue()
+    expect(badgeWiring).toEqual({
+      reqs: [
+        { op: 'badge', uid: ADMIN.uid, count: 2 },
+        { op: 'badge', uid: ADMIN.uid, count: 2 },
+      ],
+      statusDelta: 0,
+      refreshDelta: 0,
+      badReqDelta: 0,
+    })
 
     // Establish a settled current search (#push_tap_other) via real click on its number
     const otherIdxBtn = page1.locator(`.column:not(.hidden) .container[data-item-id="${otherId}"] .button.index`).first()

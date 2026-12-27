@@ -112,6 +112,7 @@ async function makeV2Harness(init: {
   launchDone?: boolean
   serverConfirmed?: boolean
   serverCurrent?: boolean
+  pageVisible?: boolean
 } = {}) {
   const clock = init.clock ?? new FakeClock(CLOCK, 10_000)
   const version: 1 | 2 = init.version ?? 2
@@ -135,6 +136,7 @@ async function makeV2Harness(init: {
   let launchDone = init.launchDone ?? true
   let serverConfirmed = init.serverConfirmed ?? true
   let serverCurrent = init.serverCurrent ?? true
+  let pageVisible = init.pageVisible ?? true
   let hasBlocker = false
   let hasBlockerFn = () => hasBlocker
   let resolveTarget: (savedId: string) => PushTapTargetResult = id => ({ kind: 'ready', localId: `local-${id}` })
@@ -143,7 +145,7 @@ async function makeV2Harness(init: {
   let serverCheckCalls = 0
 
   const bridgeCalls: NativePushRequest[] = []
-  const counts = { status: 0, enable: 0, refresh: 0, disable: 0, takeTap: 0, claimTap: 0, readServer: 0, runTransaction: 0, txGet: 0, txUpdate: 0 }
+  const counts = { status: 0, enable: 0, refresh: 0, disable: 0, takeTap: 0, claimTap: 0, badge: 0, readServer: 0, runTransaction: 0, txGet: 0, txUpdate: 0 }
   const updates = { write: 0, delete: 0 }
   let inFlight = 0
   const idleCbs = new Set<() => void>()
@@ -162,6 +164,7 @@ async function makeV2Harness(init: {
       : req.op === 'disable' ? Promise.resolve({ disabled: true, enrollmentId: null })
       : req.op === 'takeTap' ? Promise.resolve({ tap: null })
       : req.op === 'claimTap' ? Promise.resolve({ claimed: false })
+      : req.op === 'badge' ? Promise.resolve({ accepted: true })
       : Promise.resolve({ error: 'unavailable' })
 
   const makeHandler = (): NativePushHandler => ({
@@ -254,6 +257,7 @@ async function makeV2Harness(init: {
     launchDone: () => launchDone,
     serverConfirmed: () => serverConfirmed,
     serverCurrent: () => serverCurrent,
+    pageVisible: () => pageVisible,
     serverCheck: () => { serverCheckCalls++; return serverCheckFn() },
     hasDraftOrEditorOrModal: () => hasBlockerFn(),
     resolveTapTarget: id => resolveTarget(id),
@@ -283,6 +287,7 @@ async function makeV2Harness(init: {
     set launchDone(v: boolean) { launchDone = v },
     set serverConfirmed(v: boolean) { serverConfirmed = v },
     set serverCurrent(v: boolean) { serverCurrent = v },
+    set pageVisible(v: boolean) { pageVisible = v },
     set hasBlocker(v: boolean) { hasBlocker = v },
     setHasBlocker: (fn: () => boolean) => { hasBlockerFn = fn },
     setResolveTarget: (fn: (id: string) => PushTapTargetResult) => { resolveTarget = fn },
@@ -1713,4 +1718,193 @@ test('push_words (round 34): full 30 s tap wait from receipt (14.5 s warm, +12 s
     expect(hIn.counts.claimTap, 'input after 5 s cancels tap permanently').toBe(0)
     expect(hIn.selectedIds).toEqual([])
   }
+})
+
+test('5.4 badge: values, obsolete/unready/invalid, tabled blockers, stale twice, in-reader key loss, old V2 and departure', async () => {
+  expect(parseNativePushV2Reply('badge' as never, { claimed: true }, CLOCK)).toEqual({ ok: false, error: 'malformed' })
+
+  // Positive, unchanged recount (no cache), max, zero, wake, unready null, invalid/throwing, obsolete undefined
+  const h = await makeV2Harness({ version: 2 })
+  let n: unknown = 3
+  h.ctrl.setBadgeSource(() => n)
+  h.ctrl.setBadgeSource()
+  n = 999_999
+  h.ctrl.setBadgeSource()
+  n = 0
+  h.ctrl.setBadgeSource()
+  h.ctrl.onPushBadgeEvent()
+  for (const skip of [-1, 1_000_000, 1.5, Number.NaN, '2', true, null]) {
+    n = skip
+    h.ctrl.setBadgeSource()
+  }
+  h.ctrl.setBadgeSource(() => {
+    throw new Error('boom')
+  })
+  let obsoleteScans = 0
+  h.ctrl.setBadgeSource(() => {
+    obsoleteScans++
+    return undefined
+  })
+  h.ctrl.onPushBadgeEvent()
+  let newerScans = 0
+  h.ctrl.setBadgeSource(() => {
+    h.ctrl.setBadgeSource(() => {
+      newerScans++
+      return 7
+    })
+    return undefined
+  })
+  h.ctrl.onPushBadgeEvent()
+  await h.waitSettled()
+  expect(h.bridgeCalls).toEqual([
+    { op: 'badge', uid: OWNER, count: 3 },
+    { op: 'badge', uid: OWNER, count: 3 },
+    { op: 'badge', uid: OWNER, count: 999_999 },
+    { op: 'badge', uid: OWNER, count: 0 },
+    { op: 'badge', uid: OWNER, count: 0 },
+    { op: 'badge', uid: OWNER, count: 7 },
+    { op: 'badge', uid: OWNER, count: 7 },
+  ])
+  expect([obsoleteScans, newerScans, h.counts.status, h.counts.refresh]).toEqual([1, 2, 0, 0])
+
+  // V1 bridge skips scanning and posting
+  const hV1 = await makeV2Harness({ version: 1 })
+  let v1Scans = 0
+  hV1.ctrl.setBadgeSource(() => {
+    v1Scans++
+    return 2
+  })
+  expect([v1Scans, hV1.bridgeCalls.length]).toEqual([0, 0])
+
+  // Tabled isolated blockers (each tested with all other prerequisites open)
+  type H2 = Awaited<ReturnType<typeof makeV2Harness>>
+  const blockers: Array<{ name: string; block: (hb: H2) => unknown; unblock: (hb: H2, saved: unknown) => void }> = [
+    {
+      name: 'wrong owner',
+      block: hb => {
+        hb.actingUid = 'other'
+        return null
+      },
+      unblock: hb => {
+        hb.actingUid = OWNER
+        hb.ctrl.setBadgeSource()
+      },
+    },
+    {
+      name: 'locked keys',
+      block: hb => {
+        const k = hb.keys!
+        hb.keys = null
+        return k
+      },
+      unblock: (hb, k) => {
+        const keys = k as KdfSessionKeys
+        hb.keys = keys
+        hb.ctrl.onKeysReady(keys)
+      },
+    },
+    {
+      name: 'page not ready',
+      block: hb => {
+        hb.pageReady = false
+        return null
+      },
+      unblock: hb => {
+        hb.pageReady = true
+        hb.ctrl.onPageReady()
+      },
+    },
+    {
+      name: 'hidden',
+      block: hb => {
+        hb.pageVisible = false
+        return null
+      },
+      unblock: hb => {
+        hb.pageVisible = true
+        hb.ctrl.onVisibleReturn()
+      },
+    },
+  ]
+  for (const row of blockers) {
+    const hb = await makeV2Harness({ version: 2 })
+    const saved = row.block(hb)
+    let scans = 0
+    hb.ctrl.setBadgeSource(() => {
+      scans++
+      return 1
+    })
+    expect([scans, hb.counts.badge], row.name).toEqual([0, 0])
+    row.unblock(hb, saved)
+    await hb.waitSettled()
+    expect([scans, hb.counts.badge], row.name).toEqual([1, 1])
+  }
+
+  // Stale alone: transition to current twice without waking -> one scan and one post
+  const hStale = await makeV2Harness({ version: 2, serverCurrent: false })
+  let staleScans = 0
+  hStale.ctrl.setBadgeSource(() => {
+    staleScans++
+    return 4
+  })
+  expect([staleScans, hStale.counts.badge]).toEqual([0, 0])
+  hStale.serverCurrent = true
+  hStale.ctrl.onCurrentSnapshot()
+  hStale.ctrl.onCurrentSnapshot()
+  await hStale.waitSettled()
+  expect([staleScans, hStale.bridgeCalls.filter(c => c.op === 'badge')]).toEqual([
+    1,
+    [{ op: 'badge', uid: OWNER, count: 4 }],
+  ])
+
+  // Key loss during read exercises the post-callback authority check and retries when unlocked
+  const hMid = await makeV2Harness({ version: 2 })
+  let midScans = 0
+  let dropOnce = true
+  hMid.ctrl.setBadgeSource(() => {
+    midScans++
+    if (dropOnce) {
+      dropOnce = false
+      hMid.keys = null
+    }
+    return 6
+  })
+  expect([midScans, hMid.counts.badge]).toEqual([1, 0])
+  const nextKeys = await makeSessionKeys(9)
+  hMid.kdfGen = 2
+  hMid.keys = nextKeys
+  hMid.ctrl.onKeysReady(nextKeys)
+  await hMid.waitSettled()
+  expect([midScans, hMid.bridgeCalls.filter(c => c.op === 'badge')]).toEqual([
+    2,
+    [{ op: 'badge', uid: OWNER, count: 6 }],
+  ])
+
+  // Old V2 denied, malformed reply, and transport rejection cause zero side effects; departure clears reader
+  const hOld = await makeV2Harness({ version: 2 })
+  const replies: Array<() => Promise<unknown>> = [
+    () => Promise.resolve({ error: 'denied' }),
+    () => Promise.resolve({ unexpected: 1 }),
+    () => Promise.reject(new Error('bridge')),
+  ]
+  hOld.setOnBridge(req => (req.op === 'badge' ? (replies.shift() ?? (() => Promise.resolve({ accepted: true })))() : Promise.resolve({ error: 'unavailable' })))
+  let oldScans = 0
+  hOld.ctrl.setBadgeSource(() => {
+    oldScans++
+    return 2
+  })
+  hOld.ctrl.setBadgeSource()
+  hOld.ctrl.setBadgeSource()
+  await hOld.waitSettled()
+  expect([
+    hOld.counts.badge,
+    hOld.counts.disable,
+    hOld.counts.refresh,
+    hOld.counts.readServer,
+    hOld.counts.runTransaction,
+    hOld.counts.takeTap,
+  ]).toEqual([3, 0, 0, 0, 0, 0])
+  hOld.ctrl.onAccountDeparture()
+  hOld.ctrl.onPushBadgeEvent()
+  expect([oldScans, hOld.counts.badge]).toEqual([3, 3])
 })

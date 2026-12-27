@@ -127,7 +127,7 @@
   } from '../share_tags'
   import { createLastChangeController, findPreviousCopy, type LastChangeView } from '../last_change'
   import {
-    NATIVE_PUSH_EVENT, NATIVE_PUSH_TAP_EVENT, PUSH_MESSAGES,
+    NATIVE_PUSH_BADGE_EVENT, NATIVE_PUSH_EVENT, NATIVE_PUSH_TAP_EVENT, PUSH_MESSAGES,
     createNativePushController, formatPushStatus, parsePushCommand, readNativePushBridge,
     type PushTapTargetResult,
   } from '../native_push'
@@ -6980,6 +6980,8 @@
     if (isClient) {
       window.removeEventListener(NATIVE_PUSH_EVENT, onNativePushChange)
       window.removeEventListener(NATIVE_PUSH_TAP_EVENT, onNativePushTap)
+      window.removeEventListener(NATIVE_PUSH_BADGE_EVENT, onNativePushBadge)
+      delete window['_push_badge']
     }
     wakeTrial?.clear()
     pushController.onPageDeparture()
@@ -8013,6 +8015,7 @@
     launchDone: () => window['_launch_fragment_done'] === true,
     serverConfirmed: () => window['_server_confirmed'] === true,
     serverCurrent: () => window['_server_current'] === true,
+    pageVisible: () => isClient && document.visibilityState === 'visible',
     serverCheck: () => (typeof window['_server_check'] === 'function' ? Promise.resolve(window['_server_check']()) : Promise.resolve(false)),
     hasDraftOrEditorOrModal: hasTapBlocker,
     resolveTapTarget: resolveNativeTapTarget,
@@ -8047,9 +8050,14 @@
   })
   const onNativePushChange = () => pushController.onPushChangeEvent()
   const onNativePushTap = () => pushController.onPushTapEvent()
+  const onNativePushBadge = () => pushController.onPushBadgeEvent()
   if (isClient) {
     window.addEventListener(NATIVE_PUSH_EVENT, onNativePushChange)
     window.addEventListener(NATIVE_PUSH_TAP_EVENT, onNativePushTap)
+    window.addEventListener(NATIVE_PUSH_BADGE_EVENT, onNativePushBadge)
+    if (readNativePushBridge(window, fixed)?.version === 2) {
+      window['_push_badge'] = (source?: () => unknown) => pushController.setBadgeSource(source)
+    }
   }
   onMount(() => {
     const laneHook = isEmulatorLocation(location.hostname, location.port)
@@ -13086,6 +13094,7 @@
           window['_server_current'] = true
           syncSign.onApplied(receipt, confirmsServer)
           pushController.onTapStateChange()
+          pushController.onCurrentSnapshot()
           if (confirmsServer) hiddenPersistence.retryUnavailable()
         })
       if (wakeTrace && receipt.current)

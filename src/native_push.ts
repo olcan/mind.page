@@ -16,6 +16,8 @@ export const NATIVE_PUSH_HANDLER_V1 = 'mindPagePushV1'
 export const NATIVE_PUSH_HANDLER_V2 = 'mindPagePushV2'
 export const NATIVE_PUSH_EVENT = 'mindpagepushchange'
 export const NATIVE_PUSH_TAP_EVENT = 'mindpagepushtap'
+export const NATIVE_PUSH_BADGE_EVENT = 'mindpagepushbadge'
+export const PUSH_BADGE_MAX = 999_999
 export const NATIVE_PUSH_FIELD = 'nativePushV1'
 export const PUSH_RECORD_VERSION = 1
 export const PUSH_RECORD_VERSION_V2 = 2
@@ -35,13 +37,14 @@ export type NativePushMode = (typeof NATIVE_PUSH_MODES)[number]
 export type NativePushErrorWord = (typeof NATIVE_PUSH_ERRORS)[number]
 export type NativePushBridgeVersion = 1 | 2
 export type NativePushV1Op = 'status' | 'enable' | 'refresh' | 'disable'
-export type NativePushV2Op = NativePushV1Op | 'takeTap' | 'claimTap'
+export type NativePushV2Op = NativePushV1Op | 'takeTap' | 'claimTap' | 'badge'
 export type NativePushOp = NativePushV2Op
 export type PushCommand = 'on' | 'off' | 'status' | 'invalid'
 export type PushAccountMatch = 'matched' | 'different' | 'absent' | 'Entry present, match unverified' | 'unverified'
 export type NativePushRequest =
   | { readonly op: NativePushV1Op | 'takeTap'; readonly uid: string }
   | { readonly op: 'claimTap'; readonly uid: string; readonly tapId: string }
+  | { readonly op: 'badge'; readonly uid: string; readonly count: number }
 export type NativePushHandler = { postMessage: (message: NativePushRequest) => unknown }
 export type NativePushBridge = { readonly version: NativePushBridgeVersion; readonly handler: NativePushHandler }
 export type NativePushTuple = { readonly enrollmentId: string; readonly token: string; readonly registeredAtMs: number }
@@ -170,6 +173,8 @@ export const isValidPushUid = (uid: unknown): uid is string => typeof uid === 's
 export const isValidEnrollmentId = (id: unknown): id is string => typeof id === 'string' && PUSH_UUIDV4_RE.test(id)
 export const isValidPushItemId = (id: unknown): id is string => typeof id === 'string' && PUSH_ITEM_ID_RE.test(id)
 export const isValidPushToken = (token: unknown): token is string => typeof token === 'string' && PUSH_TOKEN_RE.test(token)
+export const isValidBadgeCount = (count: unknown): count is number =>
+  typeof count === 'number' && Number.isInteger(count) && !Object.is(count, -0) && count >= 0 && count <= PUSH_BADGE_MAX
 export const isValidRegisteredAtMs = (ms: unknown, nowMs: number): ms is number =>
   typeof ms === 'number' && Number.isSafeInteger(ms) && ms > 0 && Number.isFinite(nowMs) && ms <= nowMs + PUSH_FUTURE_SKEW_MS
 
@@ -230,7 +235,7 @@ export function parseNativePushV2Reply(op: 'disable', reply: unknown, nowMs: num
 export function parseNativePushV2Reply(op: 'takeTap', reply: unknown, nowMs: number): NativePushTakeTapReply
 export function parseNativePushV2Reply(op: 'claimTap', reply: unknown, nowMs: number): NativePushClaimTapReply
 export function parseNativePushV2Reply(
-  op: NativePushV2Op, reply: unknown, nowMs: number,
+  op: Exclude<NativePushV2Op, 'badge'>, reply: unknown, nowMs: number,
 ): NativePushV2StatusReply | NativePushV2EnableReply | NativePushV2RefreshReply | NativePushDisableReply | NativePushTakeTapReply | NativePushClaimTapReply {
   const err = parseErr(reply); if (err) return err
   if (op === 'status') {
@@ -259,8 +264,11 @@ export function parseNativePushV2Reply(
     return t && isValidEnrollmentId(t.tapId) && isValidPushItemId(t.id) && isValidEnrollmentId(t.enrollmentId) && isValidTapTimes(t.tappedAtMs, t.expiresAtMs, nowMs)
       ? Object.freeze({ ok: true as const, tap: Object.freeze({ tapId: t.tapId, id: t.id, enrollmentId: t.enrollmentId, tappedAtMs: t.tappedAtMs as number, expiresAtMs: t.expiresAtMs as number }) }) : MALFORMED
   }
-  const one = readPlainOwnData(reply, 1)
-  return one && typeof one.claimed === 'boolean' ? Object.freeze({ ok: true as const, claimed: one.claimed }) : MALFORMED
+  if (op === 'claimTap') {
+    const one = readPlainOwnData(reply, 1)
+    return one && typeof one.claimed === 'boolean' ? Object.freeze({ ok: true as const, claimed: one.claimed }) : MALFORMED
+  }
+  return MALFORMED
 }
 
 const canonicalRecordV1 = (uid: string, enrollmentId: string, registeredAtMs: number, token: string): PushRecordV1 =>
@@ -342,7 +350,7 @@ export type PushControllerDeps = {
   kdfEnabled: () => boolean; kdfGeneration: () => number; kdfCurrent: () => KdfSessionKeys | null
   profileStore: PushProfileStore
   notebookReady?: () => boolean; launchDone?: () => boolean
-  serverConfirmed?: () => boolean; serverCurrent?: () => boolean; serverCheck?: () => Promise<boolean>
+  serverConfirmed?: () => boolean; serverCurrent?: () => boolean; pageVisible?: () => boolean; serverCheck?: () => Promise<boolean>
   hasDraftOrEditorOrModal?: () => boolean; resolveTapTarget?: (savedId: string) => PushTapTargetResult; selectTapTarget?: (localId: string) => boolean
 }
 
@@ -373,6 +381,8 @@ export function createNativePushController(deps: PushControllerDeps) {
   let tapPullInFlight = false, tapPullPromise: Promise<void> | null = null
   let activePull: TapPullReq | null = null, trailingPull: TapPullReq | null = null
   let activeTap: TapWait | null = null
+  let badgeSource: (() => unknown) | null = null
+  let badgeDirty = false
 
   const safeNow = (): number => { try { return deps.now() } catch { return Number.NaN } }
   const safeMonoNow = (): number => {
@@ -432,6 +442,10 @@ export function createNativePushController(deps: PushControllerDeps) {
   const cancelActiveTap = () => { tapEpoch++; clearTapWait(activeTap) }
   const endTapWait = (wait: TapWait) => { if (activeTap === wait) tapEpoch++; clearTapWait(wait) }
   const noteTapCancel = () => { tapCancelSeq++; if (activeTap) cancelActiveTap() }
+  const dropBadgeSource = () => {
+    badgeSource = null
+    badgeDirty = false
+  }
   const invalidateWork = () => { workEpoch++; tapPullEpoch++; activePull = null; trailingPull = null; cancelActiveTap(); wantPull = false; stop = null; seenReadyKeys = new WeakSet() }
 
   async function postBridge(bridge: NativePushBridge, req: NativePushRequest): Promise<{ ok: true; raw: unknown } | { ok: false }> {
@@ -739,6 +753,57 @@ export function createNativePushController(deps: PushControllerDeps) {
   const safeLaunchDone = () => { try { return deps.launchDone ? !!deps.launchDone() : true } catch { return false } }
   const safeServerConfirmed = () => { try { return deps.serverConfirmed ? !!deps.serverConfirmed() : deps.pageReady() } catch { return false } }
   const safeServerCurrent = () => { try { return deps.serverCurrent ? !!deps.serverCurrent() : true } catch { return false } }
+  const safePageVisible = () => { try { return deps.pageVisible ? !!deps.pageVisible() : true } catch { return false } }
+  const canPostBadge = (): boolean =>
+    !isDeparted() && !signOutStopInFlight && !signOutStopConfirmed && stop === null && !stopFailedSticky && safePageVisible() && safeServerCurrent()
+  function flushBadge(): void {
+    try {
+      if (!badgeDirty || !badgeSource || !canPostBadge()) return
+      const source = badgeSource
+      const lease = captureAuthorized()
+      if (!lease || lease.B.bridge.version !== 2) return
+      let raw: unknown
+      try {
+        raw = source()
+      } catch {
+        badgeDirty = false
+        return
+      }
+      if (raw === undefined) {
+        if (badgeSource === source) dropBadgeSource()
+        return
+      }
+      if (badgeSource !== source || raw === null) return
+      if (!isValidBadgeCount(raw)) {
+        badgeDirty = false
+        return
+      }
+      if (!canPostBadge() || !isStillAuthorized(lease)) return
+      badgeDirty = false
+      void postBridge(lease.B.bridge, { op: 'badge', uid: deps.ownerUid, count: raw })
+    } catch {}
+  }
+  const wakeBadge = (): void => {
+    if (!badgeSource) return
+    badgeDirty = true
+    flushBadge()
+  }
+  function setBadgeSource(source?: () => unknown): void {
+    try {
+      if (isDeparted()) {
+        dropBadgeSource()
+        return
+      }
+      if (source === undefined) {
+        wakeBadge()
+        return
+      }
+      if (typeof source !== 'function') return
+      badgeSource = source
+      badgeDirty = true
+      flushBadge()
+    } catch {}
+  }
   const safeHasBlocker = () => { try { return deps.hasDraftOrEditorOrModal ? !!deps.hasDraftOrEditorOrModal() : false } catch { return true } }
   const safeResolveTarget = (id: string): PushTapTargetResult => { try { return deps.resolveTapTarget ? deps.resolveTapTarget(id) : { kind: 'cancel' } } catch { return { kind: 'cancel' } } }
   const safeSelectTarget = (localId: string) => { try { return deps.selectTapTarget ? !!deps.selectTapTarget(localId) : false } catch { return false } }
@@ -860,6 +925,7 @@ export function createNativePushController(deps: PushControllerDeps) {
   }
   function onSignOut(): void {
     try {
+      dropBadgeSource()
       if (departed || signOutStopInFlight || signOutStopConfirmed) return
       invalidateWork()
       const bridge = safeBridge()
@@ -879,11 +945,16 @@ export function createNativePushController(deps: PushControllerDeps) {
   return {
     canUseBasicContext: isBasicOwnerContext, canEnrollNow: () => captureAuthorized() !== null,
     isIdle: () => !busy && stop === null && !wantPull,
-    enable, disableExplicit, status, pull, pullTap: triggerTapPull, onSignOut, invalidateWork,
-    onPushChangeEvent: () => triggerPull(true),
+    enable, disableExplicit, status, pull, pullTap: triggerTapPull, setBadgeSource, onSignOut, invalidateWork,
+    onPushChangeEvent: () => {
+      triggerPull(true)
+      wakeBadge()
+    },
     onPushTapEvent: () => void triggerTapPull(),
-    onKeysReady: (keys: KdfSessionKeys) => { try { if (seenReadyKeys.has(keys) || !isBasicOwnerContext() || keys.uid !== deps.ownerUid || deps.kdfCurrent() !== keys) return; seenReadyKeys.add(keys); if (!deps.inBlockedLifecycle()) wantPull = true; pump() } catch {} },
-    onPageReady: () => { try { if (activeTap) advanceTapWait(activeTap); if (!isBasicOwnerContext() || !deps.pageReady() || lastPageReady) return; lastPageReady = true; if (!deps.inBlockedLifecycle()) wantPull = true; pump() } catch {} },
+    onPushBadgeEvent: wakeBadge,
+    onKeysReady: (keys: KdfSessionKeys) => { try { if (seenReadyKeys.has(keys) || !isBasicOwnerContext() || keys.uid !== deps.ownerUid || deps.kdfCurrent() !== keys) return; seenReadyKeys.add(keys); if (!deps.inBlockedLifecycle()) wantPull = true; pump(); flushBadge() } catch {} },
+    onPageReady: () => { try { if (activeTap) advanceTapWait(activeTap); flushBadge(); if (!isBasicOwnerContext() || !deps.pageReady() || lastPageReady) return; lastPageReady = true; if (!deps.inBlockedLifecycle()) wantPull = true; pump() } catch {} },
+    onCurrentSnapshot: flushBadge,
     onTapStateChange: () => { try { if (activeTap) advanceTapWait(activeTap) } catch {} },
     onUserInput: noteTapCancel,
     onNavigation: noteTapCancel,
@@ -895,9 +966,13 @@ export function createNativePushController(deps: PushControllerDeps) {
       if (trailingPull) (trailingPull.deletedIds ??= new Set()).add(savedId)
     },
     onIngressStop: () => { tapPullEpoch++; activePull = null; trailingPull = null; cancelActiveTap() },
-    onVisibleReturn: () => { triggerPull(false); void triggerTapPull() },
-    onFirstAuthResolved: (uid: string | null) => { try { if (!departed && uid !== deps.ownerUid) { invalidateWork(); const b = safeBridge(); if (b) void callDisable(b) } } catch {} },
-    onAccountDeparture: () => { try { if (!departed) { invalidateWork(); const b = safeBridge(); if (b) void callDisable(b) } } catch {} },
-    onPageDeparture: () => { departed = true; invalidateWork() },
+    onVisibleReturn: () => {
+      triggerPull(false)
+      void triggerTapPull()
+      wakeBadge()
+    },
+    onFirstAuthResolved: (uid: string | null) => { try { if (!departed && uid !== deps.ownerUid) { dropBadgeSource(); invalidateWork(); const b = safeBridge(); if (b) void callDisable(b) } } catch {} },
+    onAccountDeparture: () => { try { dropBadgeSource(); if (!departed) { invalidateWork(); const b = safeBridge(); if (b) void callDisable(b) } } catch {} },
+    onPageDeparture: () => { departed = true; dropBadgeSource(); invalidateWork() },
   }
 }
