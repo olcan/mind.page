@@ -274,55 +274,48 @@ async function revealAllItems(page: Page) {
 // Installed via addInitScript on every test document so we observe the exact same scroll and
 // visualViewport events that src/shell_swipe.ts uses for SWIPE.recentScrollMs.
 function installScrollObserver() {
-  const w = window as unknown as { __swScrollObs?: { count: number; lastAt: number } }
+  const w = window as any
   if (w.__swScrollObs) return
-  const obs = (w.__swScrollObs = { count: 0, lastAt: performance.now() })
+  const obs = (w.__swScrollObs = { count: 0, resizes: 0, lastAt: performance.now() })
   const note = () => {
     obs.count++
     obs.lastAt = performance.now()
   }
   window.addEventListener('scroll', note, { capture: true, passive: true })
   window.visualViewport?.addEventListener('scroll', note, { passive: true })
-  window.visualViewport?.addEventListener('resize', note, { passive: true })
+  window.visualViewport?.addEventListener('resize', () => {
+    obs.resizes++
+    note()
+  }, { passive: true })
 }
 
 async function scrollCount(page: Page): Promise<number> {
   return page.evaluate(() => (window as unknown as { __swScrollObs?: { count: number } }).__swScrollObs?.count ?? -1)
 }
 
-// Wait until route pending states clear AND zero scroll/visualViewport events have fired for
-// at least SWIPE.recentScrollMs + 50 ms (200 ms), guaranteeing the 150 ms moving-view cooldown
-// has expired before any negative row runs.
+// One poll: flags, loading, quiet together (0 allowed).
 async function waitScrollQuiet(page: Page, quietMs = SWIPE.recentScrollMs + 50): Promise<number> {
-  await expect
-    .poll(
-      () =>
-        page.evaluate(() => {
-          const w = window as unknown as { _popstate_scroll_pending?: boolean; _history_update_pending?: boolean; __layoutPending?: boolean }
-          return !w._popstate_scroll_pending && !w._history_update_pending && !w.__layoutPending && !document.querySelector('.loading.visible')
-        }),
-      { message: 'route pending flags clear before swipe', timeout: 15_000 },
-    )
-    .toBe(true)
-  return page.evaluate(ms => {
-    const w = window as unknown as { __swScrollObs?: { count: number; lastAt: number } }
-    if (!w.__swScrollObs) {
-      const obs = (w.__swScrollObs = { count: 0, lastAt: performance.now() })
-      const note = () => { obs.count++; obs.lastAt = performance.now() }
-      window.addEventListener('scroll', note, { capture: true, passive: true })
-      window.visualViewport?.addEventListener('scroll', note, { passive: true })
-      window.visualViewport?.addEventListener('resize', note, { passive: true })
-    }
-    return new Promise<number>(resolve => {
-      const check = () => {
-        const obs = w.__swScrollObs!
-        const elapsed = performance.now() - obs.lastAt
-        if (elapsed >= ms) resolve(obs.count)
-        else setTimeout(check, Math.ceil(ms - elapsed) + 10)
-      }
-      check()
-    })
-  }, quietMs)
+  await page.evaluate(installScrollObserver)
+  let count: number | null = null
+  await expect.poll(async () => {
+    const n = await page.evaluate(ms => {
+      const w = window as any
+      const o = w.__swScrollObs
+      return !w._popstate_scroll_pending && !w._history_update_pending && !w.__layoutPending && !document.querySelector('.loading.visible') && performance.now() - o.lastAt >= ms ? (o.count as number) : null
+    }, quietMs)
+    if (n !== null) count = n
+    return n
+  }, { message: 'scroll quiet', timeout: 15_000, intervals: [50, 50, 50, 100, 200] }).not.toBeNull()
+  return count!
+}
+
+async function resizeViewport(page: Page, width: number, height: number) {
+  const prev = await page.evaluate(() => (window as any).__swScrollObs?.resizes ?? 0)
+  await page.setViewportSize({ width, height })
+  await expect.poll(() => page.evaluate(([w, h, p]) => {
+    const vv = window.visualViewport
+    return innerWidth === w && innerHeight === h && (!vv || (Math.round(vv.width) === w && Math.round(vv.height) === h && (window as any).__swScrollObs.resizes > p))
+  }, [width, height, prev] as const), { timeout: 10_000, intervals: [10, 20, 50, 100] }).toBe(true)
 }
 
 async function scrollAndRecord(page: Page, targetY: number, mode: 'body' | 'page'): Promise<number> {
@@ -1077,6 +1070,31 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
     await waitSettledTraversal(page, '#sw_b')
     const restoredAfterRace = await page.evaluate(() => document.body.scrollTop)
     expect(Math.abs(restoredAfterRace - bMovedTarget), 'Forward restores Entry B saved outgoing scroll offset').toBeLessThanOrEqual(2)
+    await scrollAndRecord(page, bBodyPos, 'body')
+
+    // 1e3. Late scroll arms write during waitScrollQuiet
+    const lateY = bBodyPos - 60
+    await resizeViewport(page, 390, 840)
+    let done = false
+    const wait = waitScrollQuiet(page).then(n => {
+      done = true
+      return n
+    })
+    const armed = await page.evaluate(y => new Promise<[boolean, number, boolean]>(r => {
+      const w = window as any
+      const before = !!w._history_update_pending
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        document.body.addEventListener('scroll', () => r([before, w.__swScrollObs.count, !!w._history_update_pending]), { once: true })
+        document.body.scrollTo(0, y)
+      }))
+    }), lateY)
+    expect([armed[0], done, armed[2]], 'late scroll armed write during wait').toEqual([false, false, true])
+    expect(await wait).toBeGreaterThanOrEqual(armed[1])
+    expect(await page.evaluate(y => {
+      const w = window as any
+      return [!!w._history_update_pending, Math.abs((w._history?.[w._history_index]?.scrollPosition ?? -1) - y) <= 2]
+    }, lateY)).toEqual([false, true])
+    await resizeViewport(page, 390, 844)
     await scrollAndRecord(page, bBodyPos, 'body')
 
     // 1f. Intervening unnamed fragment crossing (must not strand on positionUnknown)
@@ -2449,7 +2467,8 @@ async function runTodoerTwoFingerRow(
       expect(await takeHaptics(page), `${mode}: unmuted real tap emits one light`).toEqual(['light'])
       // Narrow and short landscape window clearance check on the cue envelope
       for (const vp of [{ width: 667, height: 375, expectTop: 40 }, { width: 320, height: 568, expectTop: null }]) {
-        await page.setViewportSize({ width: vp.width, height: vp.height })
+        await resizeViewport(page, vp.width, vp.height)
+        await waitScrollQuiet(page)
         const r = await page.evaluate(() => {
           const el = document.querySelector<HTMLElement>('.swipe-cue')
           if (!el) return null
@@ -2462,7 +2481,8 @@ async function runTodoerTwoFingerRow(
         expect(r!.left >= 0 && r!.right <= vp.width, `${mode}: cue fits inside ${vp.width} px width`).toBe(true)
         expect(Math.abs(r!.width - 170) <= 1 && Math.abs(r!.height - 88) <= 1, `${mode}: 170x88 envelope preserved`).toBe(true)
       }
-      await page.setViewportSize({ width: 390, height: 844 })
+      await resizeViewport(page, 390, 844)
+      await waitScrollQuiet(page)
       expect(await page.evaluate(() => window._scroller_mode), `${mode}: layout mode preserved`).toBe(mode)
     } else {
       // WebKit (E2E_WEBKIT=1): exercises real Safari-mode Sortable 1.15.0 (touchstart path, supportPointer=false),

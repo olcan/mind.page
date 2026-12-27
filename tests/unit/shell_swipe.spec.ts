@@ -1388,6 +1388,19 @@ function makeDiagEnv(opts: {
 
 test('controller: single routeRefusal call per veto', async () => {
   await withFakeElement(async () => {
+    const e = makeDiagEnv({ obs: false })
+    e.swipe(90, 0, { target1: e.elOut })
+    expect(e.traversed, 'outside the content root').toEqual([])
+    e.win.emit('scroll', { timeStamp: e.getClock() })
+    e.advance(149)
+    e.swipe(90)
+    expect(e.traversed, 'start 149 ms after scroll').toEqual([])
+    e.win.emit('scroll', { timeStamp: e.getClock() })
+    e.advance(150)
+    e.swipe(90)
+    expect(e.traversed, 'start 150 ms after scroll').toEqual(['k0'])
+    e.ctrl.destroy()
+
     const eActive = makeDiagEnv()
     eActive.setRouteWhy('route_draft')
     eActive.resetRouteRefusalCalls()
@@ -3296,8 +3309,8 @@ test('swipe cue: yellow glossary, split/staggered/dispatch refusals without obse
       ['split comp', 'not ready', pend(p => p.e.win.emit('compositionstart'))],
       ['split blur', 'interrupted', pend(p => p.e.win.emit('blur'))],
       ['token', 'page changed', disp(p => p.e.setToken('changed'))],
-      ['snap_scale', 'page moved', disp(p => { p.e.vv.scale = 1.005 })],
-      ['snap_pos', 'page moved', disp(p => { p.e.body.scrollTop = 120 })],
+      ['snap_scale', 'page moved', disp(p => { p.e.vv.scale = 1.002 })],
+      ['snap_pos', 'page moved', disp(p => { p.e.body.scrollTop = 101 })],
       ['zoom', 'page moved', async p => { p.e.vv.scale = 1.0095; p.start(); p.move(60); p.e.vv.scale = 1.0104; await p.end(75) }],
       ['sel', 'not ready', disp(p => p.e.setSelCollapsed(false))],
       ['route_ready', 'not ready', disp(p => p.e.setRouteWhy('route_ready'))],
