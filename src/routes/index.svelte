@@ -132,7 +132,6 @@
     type PushTapTargetResult,
   } from '../native_push'
   import { createShellSwipeController, type NavigationLike, type RouteSwipeRefusal, type SwipeCueView } from '../shell_swipe'
-  import { createShellSwipeDiag } from '../shell_swipe_diag'
   import {
     HAPTICS_MESSAGES, createHapticGlobal, installHaptics, parseHapticsCommand,
     postHaptic, readHapticsPreference, writeHapticsPreference,
@@ -8135,7 +8134,6 @@
       cue: swipeCueEl && swipeBackEl && swipeFwdEl ? createSwipeCueView(swipeCueEl, swipeBackEl, swipeFwdEl) : null,
       onReveal: light,
       onCommit: light,
-      observer: createShellSwipeDiag({ win: window, layout: pageScrollMode ? 'page' : 'body', sink: warnDiagnostic }),
       getEntryToken: () => {
         const cur = (window as unknown as { navigation?: NavigationLike }).navigation?.currentEntry
         return `${historyOwner ?? ''}\x00${typeof cur?.key === 'string' ? cur.key : ''}\x00${typeof cur?.index === 'number' ? cur.index : -1}\x00${sessionRun}\x00${sessionStateHistoryIndex}\x00${positionUnknown ? 1 : 0}\x00${location.href}`

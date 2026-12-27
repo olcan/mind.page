@@ -19,7 +19,6 @@ export type SwipeState =
   | { readonly phase: 'lifting'; readonly direction: SwipeDirection; readonly sign: -1 | 1; readonly startTime: number; readonly liftTime: number; readonly remId: number; readonly remX: number; readonly remY: number }
   | { readonly phase: 'rejected' }
 export type RouteSwipeRefusal = 'route_ready' | 'route_hist' | 'route_draft'
-export type SwipePhase = SwipeState['phase'] | 'disp' | 'trav'
 export type SwipeReason =
   | 'bad_list' | 'bad_end' | 'ineligible' | 'sep_min' | 'pre_move' | 'pair_gap' | 'bad_time' | 'max_ms' | 'stagger_ms'
   | 'sep' | 'rot' | 'opp' | 'vert' | 'rev' | 'short' | 'ratio' | 'lift_drift' | 'third' | 'extra_start' | 'cancel'
@@ -211,13 +210,6 @@ export function pickAdjacentSwipeEntry(nav: NavigationLike | null | undefined, d
   if (direction !== -1 && direction !== 1) return null
   const v = validNavEntries(nav)
   return v ? allowedEntryKey(v.entries[v.idx + direction], origin) : null
-}
-export function probeSwipeCapabilities(nav: NavigationLike | null | undefined, origin: string): { readonly nav: boolean; readonly back: boolean; readonly fwd: boolean } {
-  if (!nav || typeof nav.entries !== 'function' || typeof nav.traverseTo !== 'function') return { nav: false, back: false, fwd: false }
-  try {
-    const v = validNavEntries(nav)
-    return v ? { nav: true, back: !!allowedEntryKey(v.entries[v.idx - 1], origin), fwd: !!allowedEntryKey(v.entries[v.idx + 1], origin) } : { nav: true, back: false, fwd: false }
-  } catch { return { nav: true, back: false, fwd: false } }
 }
 
 const EXCLUDED_START_SELECTOR =

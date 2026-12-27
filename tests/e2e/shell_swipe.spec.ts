@@ -2,7 +2,6 @@ import { expect, test, type CDPSession, type Page } from '@playwright/test'
 import { asUser, focusMindbox, mindbox } from './editor_helpers.js'
 import { SCROLLER_CHOOSER_ID } from '../../src/scroller_trial.js'
 import { SWIPE } from '../../src/shell_swipe.js'
-import { SWIPE_DIAG_EXPIRY_MS } from '../../src/shell_swipe_diag.js'
 import { ADMIN, firestore, install, interceptMindItems, loadAnonymous, secretFor, signInRecovering, waitForApp } from './helpers.js'
 
 test.describe.configure({ mode: 'serial' })
@@ -577,18 +576,10 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
   })
 
   const page = await ctx.newPage()
-  const diagLines: string[] = []
-  const onDiagConsole = (msg: { type: () => string; text: () => string }) => {
-    if (msg.type() === 'warning' && msg.text().startsWith('swipe1 ')) diagLines.push(msg.text())
-  }
   page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
   const cdp = browserName === 'chromium' ? await ctx.newCDPSession(page) : null
-  if (cdp) page.on('console', onDiagConsole)
 
   try {
-    const diagStartWall = cdp ? await page.evaluate(() => Date.now()) : SWIPE_DIAG_EXPIRY_MS
-    const diagNotExpired = async () =>
-      diagStartWall < SWIPE_DIAG_EXPIRY_MS && (await page.evaluate(() => Date.now())) < SWIPE_DIAG_EXPIRY_MS
     expect(await interceptMindItems(page), 'mind.items local checkout required').toBe(true)
     await page.goto('/')
     await page.evaluate(secret => {
@@ -1200,7 +1191,6 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
     expect(Math.abs(pageAfterBack.rootTop - aPagePos), 'Page Back scrollingElement.scrollTop matches').toBeLessThanOrEqual(2)
     expect(pageAfterBack.bodyTop, 'Page Back keeps body.scrollTop at 0').toBe(0)
 
-    if (cdp && (await diagNotExpired())) await page.waitForTimeout(1050)
     await performSwipe(page, cdp, 1)
     await waitSettledTraversal(page, '#sw_b')
     const pageAfterFwd = await page.evaluate(() => ({
@@ -1212,48 +1202,11 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
     expect(Math.abs(pageAfterFwd.rootTop - bPagePos), 'Page Forward scrollingElement.scrollTop matches').toBeLessThanOrEqual(2)
     expect(pageAfterFwd.bodyTop, 'Page Forward keeps body.scrollTop at 0').toBe(0)
 
-    // 2b. Scrolling wins in Page mode too, plus route diagnostic lines through warnDiagnostic (Chromium)
+    // 2b. Scrolling wins in Page mode too (Chromium)
     if (cdp) {
       const pageKey = await page.evaluate(() => (window as unknown as { navigation: { currentEntry: { key: string } } }).navigation.currentEntry.key)
       const spot = await findReadingSpot(page)
-      if (await diagNotExpired()) await page.waitForTimeout(1050)
       await runScrollAndReturnCheck(page, cdp, spot, bPagePos, 'page', pageKey, 'Page mode scrolling wins')
-      if (await diagNotExpired()) {
-        await page.waitForTimeout(1050)
-        await cdpTwoFingerSwipe(cdp, spot, [{ dx: 20, dy: 0 }]) // 4th pair (short refusal) closes trial at cap
-      }
-      const diagEndWall = await page.evaluate(() => Date.now())
-      const pageDiag = () => {
-        const armIdx = diagLines.findIndex(l => l.startsWith('swipe1 arm lay=page '))
-        return armIdx >= 0 ? diagLines.slice(armIdx) : []
-      }
-      if (diagStartWall < SWIPE_DIAG_EXPIRY_MS && diagEndWall < SWIPE_DIAG_EXPIRY_MS) {
-        await expect.poll(() => pageDiag().length, { message: 'armed + 4 pairs + closing line emitted', timeout: 5_000 }).toBe(6)
-        const bodyDiag = diagLines.slice(0, diagLines.findIndex(l => l.startsWith('swipe1 arm lay=page ')))
-        expect(bodyDiag.some(l => /^swipe1 arm lay=body nav=1 b=[01] f=[01]$/.test(l)), 'Body document emitted armed line').toBe(true)
-        expect(bodyDiag.some(l => /^swipe1 close why=(cap|time|hide|end) /.test(l)), 'Body document emitted closing line').toBe(true)
-        const lines = pageDiag()
-        expect(lines[0]).toMatch(/^swipe1 arm lay=page nav=1 b=[01] f=[01]$/)
-        expect(lines[1], 'stepped Back pair recorded').toMatch(/^swipe1 pair ph=trav why=trav_fin dir=b /)
-        expect(lines[2], 'stepped Forward pair recorded').toMatch(/^swipe1 pair ph=trav why=trav_fin dir=f /)
-        expect(lines[3], 'refused scroll pair recorded').toMatch(/^swipe1 pair ph=trk why=scroll .* sc=1 /)
-        expect(lines[4], 'refused short pair recorded').toMatch(/^swipe1 pair ph=trk why=short dir=b /)
-        expect(lines[5], 'closing line follows 4th pair').toMatch(/^swipe1 close why=cap ts=\d+ te=\d+ p=4 rec=4 sup=0$/)
-        for (const l of lines) expect(l.length, `line under 200 chars: ${l}`).toBeLessThan(200)
-        expect(await page.evaluate(() => document.querySelector('.console')?.textContent ?? ''), 'diagnostic lines bypass app console UI').not.toContain('swipe1 ')
-        await cdpTwoFingerSwipe(cdp, spot, [{ dx: 20, dy: 0 }])
-        await page.waitForTimeout(150)
-        expect(pageDiag().length, 'no further lines emitted after close').toBe(6)
-      } else if (diagStartWall >= SWIPE_DIAG_EXPIRY_MS) {
-        expect(diagLines, 'trial started at or after expiry emits zero swipe1 lines').toEqual([])
-      } else {
-        for (const l of diagLines) {
-          expect(l).toMatch(/^swipe1 (arm |pair |close )/)
-          expect(l.length, `line under 200 chars: ${l}`).toBeLessThan(200)
-        }
-        expect(await page.evaluate(() => document.querySelector('.console')?.textContent ?? ''), 'diagnostic lines bypass app console UI').not.toContain('swipe1 ')
-      }
-      page.off('console', onDiagConsole)
     }
 
     // ---- Phase 3: Unmarked browser (nothing attached, nothing happens) -------------------------
@@ -1266,8 +1219,6 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
     await unmarkedCtx.addInitScript(installScrollObserver)
     await unmarkedCtx.addInitScript(() => Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' }))
     const unmarked = await unmarkedCtx.newPage()
-    const unmarkedDiag: string[] = []
-    unmarked.on('console', msg => { if (msg.type() === 'warning' && msg.text().startsWith('swipe1 ')) unmarkedDiag.push(msg.text()) })
     unmarked.on('pageerror', err => void pageErrors.push(err.message))
     const unmarkedCdp = browserName === 'chromium' ? await unmarkedCtx.newCDPSession(unmarked) : null
     try {
@@ -1302,7 +1253,6 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
         query: (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value,
       }))
       expect(afterUnmarked, 'unmarked browser does nothing on two-finger swipe').toEqual(beforeUnmarked)
-      expect(unmarkedDiag, 'unmarked browser emits zero swipe1 diagnostic lines').toEqual([])
       const unmarkedHaptics = await unmarked.evaluate(() => ({
         hasHandler: typeof (window as unknown as { webkit?: { messageHandlers?: { mindPageHapticV1?: unknown } } }).webkit?.messageHandlers?.mindPageHapticV1,
         direct: (window as unknown as { _haptic?: (k: string) => boolean })._haptic?.('light') ?? null,
@@ -1748,6 +1698,9 @@ async function runTodoerTwoFingerRow(
       expect([redRef.cancelAnim!.op490, redRef.cancelAnim!.op625, redRef.cancelAnim!.op750].map(v => Math.round(v * 100) / 100), `${mode}: fade curve`).toEqual([1, 0.5, 0])
       expect(await takeHaptics(page), `${mode}: revealed then refused swipe emits reveal light only`).toEqual(['light'])
       expect(await mindbox(page).inputValue(), `${mode}: refused forward boundary stays on #tw_dest`).toBe('#tw_dest')
+      expect(await readLit(), `${mode}: refused forward boundary keeps light, key, query, no editor`).toMatchObject({
+        clk: true, dim: true, live: true, key: lit.key, query: '#tw_dest', editing: false,
+      })
 
       // Immediate green Back to Entry A ('') during/after yellow over lit prose clears all yellow residue
       await startCueProbe(page)
@@ -1775,7 +1728,7 @@ async function runTodoerTwoFingerRow(
       })
       expect(await takeHaptics(page), `${mode}: two-finger swipe Back emits reveal and commit lights`).toEqual(['light', 'light'])
       const scrollAfterBack = await page.evaluate(m => (m === 'page' ? window.scrollY : document.body.scrollTop), mode)
-      expect(Math.abs(scrollAfterBack - aPos2), `${mode}: scroll restored after two-finger swipe over todoer`).toBeLessThanOrEqual(2)
+      expect(Math.abs(scrollAfterBack - aPos2), `${mode}: scroll restored after two-finger swipe over lit prose`).toBeLessThanOrEqual(2)
       expect(await rowOrder(), `${mode}: todo order unchanged after swipe`).toEqual(['#tw_a', '#tw_b', '#tw_c'])
       expect(await dragClean(), `${mode}: no residual drag/editor after swipe`).toEqual(cleanExpected)
 
