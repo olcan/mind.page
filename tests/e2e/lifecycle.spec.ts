@@ -2893,6 +2893,8 @@ test('owed hidden app state warns on unload, reloadPage overlay, window._reload(
     expect(afterRestoreInit, 'confirmed Reload loaded a fresh page').toBeGreaterThan(before)
 
     // 5. reloadPage() overlay decision with hidden-only debt: unconfirmed /_clear_cache reload triggers beforeunload and does NOT paint a stuck overlay
+    // Let the reloaded Write channel finish its initial handshake and drain replayed/startup writes before rearming the hold
+    await waitForStartupSettled(page)
     await expect.poll(() => page.evaluate(n => window.__hiddenSettled(n), STORE_NAME), { timeout: 15_000 }).toBe(true)
     const postsBeforeOverlay = writeAck.posts()
     writeAck.hold()
@@ -2920,6 +2922,7 @@ test('owed hidden app state warns on unload, reloadPage overlay, window._reload(
     page.once('dialog', d => void d.accept())
     await page.reload()
     await waitForApp(page)
+    await waitForStartupSettled(page)
     await expect.poll(() => page.evaluate(n => window.__hiddenSettled(n), STORE_NAME), { timeout: 15_000 }).toBe(true)
     const postsBeforeSignOut = writeAck.posts()
     writeAck.hold()
