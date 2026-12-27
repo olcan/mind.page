@@ -9883,6 +9883,7 @@
       editorText: text, // since we may edit w/o calling onItemEditing (the editor's text is derived below, once)
     })
     items = [item, ...items]
+    if (items.length == 1 && hideIndex == 0) hideIndex = 1 // show first item
 
     // update indices as needed by itemTextChanged
     indexFromId = new Map<string, number>()
@@ -15262,7 +15263,6 @@
                 // if account is empty, copy the welcome item from the anonymous account, which should also trigger a request for the secret phrase in order to encrypt the new welcome item
                 if (items.length == 0) {
                   onEditorDone('/_welcome')
-                  hideIndex = 1 // show first item
                 }
 
                 // if necessary, init secret by triggering a test encryption/decryption

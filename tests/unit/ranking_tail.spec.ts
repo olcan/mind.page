@@ -2940,3 +2940,107 @@ test('onPopState real restore block: Back clamps saved cutoff after deletion whi
   })
   expect([afterPassive.hideIndex, afterPassive.items[1].id, afterPassive.errors]).toEqual([10, 'O3', []])
 })
+
+// Model a settled query. Empty and 'notes' both leave the plain Welcome item unmatched.
+const empty = source.match(/\n {16}if \(items\.length == 0\) \{[\s\S]*?\n {16}\}/)?.[0]
+const welcome = source.match(/\n {8}case '\/_welcome': \{([\s\S]*?)\n {8}\}/)?.[1]
+const create = source.match(/\n {2}function _create\([\s\S]*?\n {2}\}/)?.[0]
+const prepend = source.match(/\n {4}items = \[item, \.\.\.items\]\n[\s\S]*?(?=\n {4}indexFromId = )/)?.[0]
+if (!empty || !welcome || !create || !prepend) throw new Error('missing welcome or insertion step')
+
+const startAccount = new Function(
+  'items',
+  'makeItem',
+  'rank',
+  'read',
+  `
+let hideIndex = 0
+let editorText = ''
+let lastRankedQuery = ''
+let itemIdsOnLastEditorChange = []
+let ignoreEditorChanges = false
+let lastEditorChangeTime = 0
+let disableScrollingOnLayout = false
+const errors = []
+const requests = []
+const firebase = {}
+const getFirestore = () => firebase
+const collection = (_, name) => name
+const doc = (col, id) => col + '/' + id
+const getDoc = ref => {
+  requests.push(ref)
+  return read
+}
+const console = { error: e => errors.push(String(e)) }
+const onEditorChange = text => {
+  if (ignoreEditorChanges) return
+  editorText = text
+  const result = rank({
+    items,
+    text,
+    hideIndex,
+    lastRankedQuery,
+    itemIdsOnLastEditorChange,
+    editorTextModified: text !== lastRankedQuery,
+  })
+  items = result.items
+  hideIndex = result.hideIndex
+  lastRankedQuery = result.lastRankedQuery
+  itemIdsOnLastEditorChange = result.itemIdsOnLastEditorChange
+  errors.push(...result.errors)
+}
+const clearMindbox = () => onEditorChange('')
+${create}
+function onEditorDone(text) {
+  editorText = text
+  if (text === '/_welcome') {
+    ${welcome}
+  }
+  if (text === '/_install todoer') return Promise.resolve()
+  const item = makeItem(text)
+  ${prepend}
+  clearMindbox()
+  return item
+}
+onEditorChange('')
+${empty}
+const state = () => [items.map(it => it.text), editorText, hideIndex, errors]
+return { requests, state, onEditorChange, clearMindbox, create: _create }
+`,
+)
+
+function welcomeAccount(items: any[], read?: Promise<unknown>) {
+  const makeItem = (text: string) => sizedItem('new', NOW + 50, 200, { text })
+  const rank = (s: FullInput) => runLiveFull({ ...s, sessionTime: NOW, now: NOW + 50, layoutConfig: oneColLayout })
+  return startAccount(items, makeItem, rank, read)
+}
+
+for (const query of ['', 'notes']) {
+  test(`pending welcome, then first insertion with query "${query}"`, async () => {
+    let deliver!: () => void
+    const read = new Promise(resolve => {
+      deliver = () => resolve({ data: () => ({ text: 'Welcome' }) })
+    })
+    const h = welcomeAccount([], read)
+    expect(h.requests).toEqual(['items/QbtH06q6y6GY4ONPzq8N'])
+    if (query) {
+      h.onEditorChange(query)
+    } else {
+      h.create('/_install todoer', { command: true })
+      expect(h.state(), 'command restore while pending').toEqual([[], '', 0, []])
+      h.clearMindbox()
+    }
+    expect(h.state()).toEqual([[], query, 0, []])
+    deliver()
+    await read // the route's synchronous .then callback was registered first
+    expect(h.state()).toEqual([['Welcome'], query, 1, []])
+  })
+}
+
+test('programmatic creation keeps a nonempty list folded at zero', () => {
+  const h = welcomeAccount([sizedItem('old', NOW - 48 * HOUR, 200, { text: 'old' })])
+  expect(h.requests).toEqual([])
+  expect(h.state()).toEqual([['old'], '', 0, []])
+  h.create('note')
+  expect(h.state()).toEqual([['note', 'old'], '', 0, []])
+})
