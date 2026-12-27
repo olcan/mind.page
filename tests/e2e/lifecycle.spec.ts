@@ -2122,6 +2122,7 @@ test('wake nudge: a healthy channel after a 3-minute hide settles ok with no str
     ).toEqual([])
     await deleteSettled(page, saveLabel)
     savedDocId = null
+    await waitForStartupSettled(page)
     await expect.poll(() => page.evaluate(() => window._server_current), { timeout: 10_000 }).toBe(true)
   } finally {
     await page.evaluate(() => (window as any).__e2e_sync_sign_obs?.disconnect?.()).catch(() => {})
@@ -7150,9 +7151,12 @@ test('sync sign: held write acknowledgement vetoes green during a succeeding wak
       .toBe('ok')
     await expect(page.locator('.sync-sign.checked'), 'clean wake after settlement confirms green').toBeVisible({ timeout: 5_000 })
     await expect(page.locator('.sync-sign'), 'green expires cleanly').toHaveCount(0, { timeout: 5_000 })
-    expect(aliceWarns.filter(l => l.startsWith('green1 ')), 'non-owner emits zero green1 lines').toEqual([])
+    expect(
+      aliceWarns.filter(l => l.startsWith('green1 ') || l.startsWith('green2 ')),
+      'non-owner emits zero green decision lines',
+    ).toEqual([])
 
-    // Temporary owner green1 check in the default old (Body) layout: runs only while well before expiry
+    // Temporary owner green2 check in the default old (Body) layout: runs only while well before expiry
     if (Date.now() + test.info().timeout < SYNC_GREEN_DIAG.endMs) {
       const ownerItemId = `e2e_sync_green_owner_${Date.now()}`
       let ownerContext: Awaited<ReturnType<typeof browser.newContext>> | null = null
@@ -7181,7 +7185,7 @@ test('sync sign: held write acknowledgement vetoes green during a succeeding wak
         ownerPage.on('console', msg => {
           if (msg.type() === 'warning') ownerWarns.push(msg.text())
         })
-        const ownerGreen1 = () => ownerWarns.filter(l => l.startsWith('green1 '))
+        const ownerGreen2 = () => ownerWarns.filter(l => l.startsWith('green2 '))
         ownerWriteAck = await installWriteAckHold(ownerPage, ownerItemId)
         await ownerPage.addInitScript(
           ([sec, prefKey]) => {
@@ -7199,7 +7203,7 @@ test('sync sign: held write acknowledgement vetoes green during a succeeding wak
         await expect.poll(() => ownerPage.evaluate(() => window._server_confirmed && window._server_current), { timeout: 15_000 }).toBe(true)
         expect(
           await ownerPage.evaluate(() => [window._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
-          'owner green1 check runs in old (Body) layout',
+          'owner green2 check runs in old (Body) layout',
         ).toEqual(['body', null])
 
         const runOwnerWake = async () => {
@@ -7213,48 +7217,53 @@ test('sync sign: held write acknowledgement vetoes green during a succeeding wak
             .toBe('ok')
         }
 
-        // 1. Held write ack -> receipt-blocked, consumed once on settlement
+        // 1. Held write ack -> receipt-blocked with one active local save, consumed once on settlement
         ownerWriteAck.hold()
         await ownerPage.evaluate(([l, text]) => void window._item(l, true)!.write(text, ''), [OWNER_LABEL, OWNER_EDITED] as const)
         await expect.poll(ownerServerText, { timeout: 10_000 }).toBe(OWNER_EDITED)
         expect(await saveState(ownerPage, OWNER_LABEL), 'owner write awaiting ack').toEqual({ saving: true, savedText: OWNER_INITIAL })
         await runOwnerWake()
-        await expect.poll(() => ownerGreen1().length, { timeout: 5_000 }).toBe(1)
-        expect(ownerGreen1()[0], 'held-write line matches full grammar').toMatch(SYNC_GREEN_DIAG_RE)
-        expect(ownerGreen1()[0], 'held-write line reports receipt-blocked').toContain(' r=receipt-blocked w=-')
+        await expect.poll(() => ownerGreen2().length, { timeout: 5_000 }).toBe(1)
+        expect(ownerGreen2()[0], 'held-write line matches full grammar').toMatch(SYNC_GREEN_DIAG_RE)
+        expect(ownerGreen2()[0], 'held-write line reports receipt-blocked and one active save').toMatch(
+          / r=receipt-blocked w=- wait=[01] saves=1$/,
+        )
         await expect(ownerPage.locator('.sync-sign.checked'), 'owner no green during held write').toHaveCount(0)
 
         ownerWriteAck.release()
         await expect.poll(() => saveState(ownerPage, OWNER_LABEL), { timeout: 10_000 }).toEqual({ saving: false, savedText: OWNER_EDITED })
         await expect.poll(() => ownerPage.evaluate(() => window._server_current), { timeout: 10_000 }).toBe(true)
-        expect(ownerGreen1().length, 'no second green1 line on ordinary settlement').toBe(1)
+        expect(ownerGreen2().length, 'no second green2 line on ordinary settlement').toBe(1)
 
-        // 2. Reload hold -> work-blocked w=other (without touching items or extra ops)
+        // 2. Reload hold -> work-blocked w=other with zero active saves after settlement (without touching items or extra ops)
         await ownerPage.evaluate(() => {
           ;(window as any).__e2e_green_release = (window as any)._hold_reload('e2e-green-diag', 'hold')
         })
         await runOwnerWake()
-        await expect.poll(() => ownerGreen1().length, { timeout: 5_000 }).toBe(2)
-        expect(ownerGreen1()[1], 'work-blocked line matches full grammar').toMatch(SYNC_GREEN_DIAG_RE)
-        expect(ownerGreen1()[1], 'work-blocked line reports work-blocked w=other').toContain(' r=work-blocked w=other')
+        await expect.poll(() => ownerGreen2().length, { timeout: 5_000 }).toBe(2)
+        expect(ownerGreen2()[1], 'work-blocked line matches full grammar').toMatch(SYNC_GREEN_DIAG_RE)
+        expect(ownerGreen2()[1], 'work-blocked line reports work-blocked w=other and zero active saves').toMatch(
+          / r=work-blocked w=other wait=[01] saves=0$/,
+        )
         await expect(ownerPage.locator('.sync-sign.checked'), 'owner no green under reload hold').toHaveCount(0)
         await ownerPage.evaluate(() => {
           ;(window as any).__e2e_green_release?.()
           delete (window as any).__e2e_green_release
         })
 
-        // 3. Clean wake -> green shown + green1 r=shown w=-
+        // 3. Clean wake -> green shown + green2 r=shown w=- with zero active saves
         await runOwnerWake()
         await expect(ownerPage.locator('.sync-sign.checked'), 'owner clean wake shows green').toBeVisible({ timeout: 5_000 })
         await expect(ownerPage.locator('.sync-sign'), 'owner green expires cleanly').toHaveCount(0, { timeout: 5_000 })
-        await expect.poll(() => ownerGreen1().length, { timeout: 5_000 }).toBe(3)
-        expect(ownerGreen1()[2], 'shown line matches full grammar').toMatch(SYNC_GREEN_DIAG_RE)
-        expect(ownerGreen1()[2], 'shown line reports shown w=-').toContain(' r=shown w=-')
+        await expect.poll(() => ownerGreen2().length, { timeout: 5_000 }).toBe(3)
+        expect(ownerGreen2()[2], 'shown line matches full grammar').toMatch(SYNC_GREEN_DIAG_RE)
+        expect(ownerGreen2()[2], 'shown line reports shown w=- and zero active saves').toMatch(/ r=shown w=- wait=[01] saves=0$/)
+        expect(ownerWarns.filter(l => l.startsWith('green1 ')), 'owner emits zero legacy green1 lines').toEqual([])
 
-        for (const line of ownerGreen1()) {
-          expect(line.length, 'green1 line under 200 chars').toBeLessThan(200)
+        for (const line of ownerGreen2()) {
+          expect(line.length, 'green2 line under 200 chars').toBeLessThan(200)
           for (const forbidden of [ADMIN.uid, ownerItemId, 'owner edited']) {
-            expect(line, 'green1 line carries no id or text').not.toContain(forbidden)
+            expect(line, 'green2 line carries no id or text').not.toContain(forbidden)
           }
         }
 
@@ -7263,7 +7272,10 @@ test('sync sign: held write acknowledgement vetoes green during a succeeding wak
           l => (window._item(l, true) as any).get_log({ since: 1, level: 'warn', source: 'any' }) as string[],
           OWNER_LABEL,
         )
-        expect(ownerItemLog.filter(l => l.includes('green1 ')), 'green1 stays out of item get_log').toEqual([])
+        expect(
+          ownerItemLog.filter(l => l.includes('green1 ') || l.includes('green2 ')),
+          'green decision lines stay out of item get_log',
+        ).toEqual([])
         await ownerPage.evaluate(() => {
           localStorage.setItem('mindpage_device_name', 'green-diag-owner')
           window.dispatchEvent(new Event('storage'))
@@ -7278,9 +7290,10 @@ test('sync sign: held write acknowledgement vetoes green during a succeeding wak
           text: string
         }[]
         expect(
-          ownerConsole.filter(e => e.text.startsWith('green1 ')).map(e => [e.level, e.item, e.text]),
-          'all three green1 lines land in encrypted console record with level=warn and item=null',
-        ).toEqual(ownerGreen1().map(line => ['warn', null, line]))
+          ownerConsole.filter(e => e.text.startsWith('green2 ')).map(e => [e.level, e.item, e.text]),
+          'all three green2 lines land in encrypted console record with level=warn and item=null',
+        ).toEqual(ownerGreen2().map(line => ['warn', null, line]))
+        expect(ownerConsole.filter(e => e.text.startsWith('green1 ')), 'no legacy green1 lines in console record').toEqual([])
         expect(ownerPageErrors, 'zero owner pageerrors').toEqual([])
       } finally {
         await ownerWriteAck?.stop().catch(() => {})

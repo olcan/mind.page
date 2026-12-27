@@ -91,6 +91,7 @@ function makeSettled(
   online = true,
   hasPendingWork?: () => boolean,
   onGreenDecision?: (decision: SyncSignGreenDecision) => void,
+  readActiveSaves?: () => number,
 ) {
   const clock = createClock()
   const history: (SyncSignState | null)[] = []
@@ -103,6 +104,7 @@ function makeSettled(
     hasPendingWork,
     onChange: s => history.push(s),
     onGreenDecision,
+    readActiveSaves,
   })
   let receipt: Receipt = { n: 0, current: false }
   const nextReceipt = (fromCache: boolean) => {
@@ -845,7 +847,7 @@ test('green requires confirmsServer on latest applied receipt and consumes the r
   sign.onSnapshotsInSync()
   expect(sign.state()).toBeNull()
   expect(workChecks).toBe(0)
-  expect(decisions).toEqual([{ wakeAt, delayMs: 320, result: 'receipt-blocked' }])
+  expect(decisions).toEqual([{ wakeAt, delayMs: 320, result: 'receipt-blocked', waitActive: false, wakeSaves: 'unknown' }])
 
   // Ordinary acknowledgement settling later must NOT replay the consumed wake reason or emit a second decision
   const ack = nextReceipt(false)
@@ -880,7 +882,7 @@ test('green lazy veto callback suppresses green once and is not replayed on ordi
   sign.onSnapshotsInSync()
   expect(checks).toBe(1)
   expect(sign.state()).toBeNull()
-  expect(decisions).toEqual([{ wakeAt, delayMs: 200, result: 'work-blocked' }])
+  expect(decisions).toEqual([{ wakeAt, delayMs: 200, result: 'work-blocked', waitActive: false, wakeSaves: 'unknown' }])
 
   // Clearing dirty work + repeat callbacks or ordinary receipt must NOT flash green or emit a second decision
   dirty = false
@@ -919,7 +921,7 @@ test('hidden or suppressed success is consumed without replay, and green cancels
   sign.onSnapshotsInSync()
   expect(sign.state()).toBeNull()
   expect(workChecks).toBe(0)
-  expect(decisions.splice(0)).toEqual([{ wakeAt: hiddenAt, delayMs: 40, result: 'display-blocked' }])
+  expect(decisions.splice(0)).toEqual([{ wakeAt: hiddenAt, delayMs: 40, result: 'display-blocked', waitActive: false, wakeSaves: 'unknown' }])
   sign.setContext(LIVE)
   expect(sign.state()).toBeNull()
   expect(history).toEqual([])
@@ -952,7 +954,7 @@ test('hidden or suppressed success is consumed without replay, and green cancels
   await clock.advance(1)
   expect(sign.state()).toBeNull()
 
-  expect(decisions.splice(0)).toEqual([{ wakeAt: expect.any(Number), delayMs: 0, result: 'shown' }])
+  expect(decisions.splice(0)).toEqual([{ wakeAt: expect.any(Number), delayMs: 0, result: 'shown', waitActive: false, wakeSaves: 'unknown' }])
 
   // Fresh wake while green is showing MUST wait the full 500 ms grace (not count green as a prior warning)
   const w2 = deferred()
@@ -1067,7 +1069,9 @@ test('elapsed formatting, frozen value at success, 3 s/minute/hour boundaries, l
   expectView(sign.state(), 'unconfirmed', SYNC_SIGN_TEXT.unconfirmed, ' 2h')
 
   // Frozen value at success: stays "Synced in 2h" across clock advances and repeat callbacks
-  const { clock: c2, sign: s2 } = makeSettled()
+  const dec: SyncSignGreenDecision[] = []
+  const { clock: c2, sign: s2 } = makeSettled(true, undefined, d => dec.push(d))
+  const at2 = c2.now()
   const w2 = deferred()
   s2.onWakeStart(w2.promise)
   await c2.advance(15_400)
@@ -1076,6 +1080,7 @@ test('elapsed formatting, frozen value at success, 3 s/minute/hour boundaries, l
   await c2.flushMicrotasks()
   s2.onSnapshotsInSync()
   expectView(s2.state(), 'checked', 'Synced in 15s', '')
+  expect(dec).toEqual([{ wakeAt: at2, delayMs: 15_400, result: 'shown', waitActive: true, wakeSaves: 'unknown' }])
   await c2.advance(1_500) // now 16.9 s since episode start, still frozen at 15s!
   s2.onConfirmed()
   s2.setContext(LIVE)
@@ -1668,7 +1673,9 @@ test('carried wait: dismissal clears carry and never revives a dismissed wait on
   // Controls for round 16 table:
   // (a) Same dismissal and 5 s with NO interruption -> Synced in 25s (wake, orange, and cache warning)
   for (const mode of ['yellow-wake', 'orange-wake', 'cache'] as const) {
-    const { clock, sign, nextReceipt } = makeSettled()
+    const decisions: SyncSignGreenDecision[] = []
+    const { clock, sign, nextReceipt } = makeSettled(true, undefined, d => decisions.push(d))
+    const wakeAt = clock.now()
     const w1 = mode === 'cache' ? null : deferred()
     if (w1) sign.onWakeStart(w1.promise)
     else nextReceipt(true)
@@ -1690,6 +1697,7 @@ test('carried wait: dismissal clears carry and never revives a dismissed wait on
       sign.onApplied(nextReceipt(false), true)
     }
     expectView(sign.state(), 'checked', 'Synced in 25s', '', false)
+    expect(decisions).toEqual(mode === 'yellow-wake' ? [{ wakeAt, delayMs: 25_300, result: 'shown', waitActive: false, wakeSaves: 'unknown' }] : [])
     await clock.advance(SYNC_SIGN_CHECKED_MS)
     expect(sign.state()).toBeNull()
   }
@@ -2231,7 +2239,7 @@ test('green decision: strict veto order, lazy short-circuiting, one emission per
     sign.onSnapshotsInSync()
     expect(sign.state()).toBeNull()
     expect(workChecks).toBe(0)
-    expect(decisions).toEqual([{ wakeAt, delayMs: 125, result: 'display-blocked' }])
+    expect(decisions).toEqual([{ wakeAt, delayMs: 125, result: 'display-blocked', waitActive: false, wakeSaves: 'unknown' }])
     // Unsuppressing + confirming receipt must not emit a second decision
     sign.setContext(LIVE)
     sign.onApplied(nextReceipt(false), true)
@@ -2242,7 +2250,7 @@ test('green decision: strict veto order, lazy short-circuiting, one emission per
   {
     let dirty = true
     const decisions: SyncSignGreenDecision[] = []
-    const { clock, sign, nextReceipt } = makeSettled(true, () => dirty, d => decisions.push(d))
+    const { clock, sign, nextReceipt } = makeSettled(true, () => dirty, d => decisions.push(d), () => (dirty ? 1 : 0))
     const wakeAt = clock.now()
     const w = deferred()
     sign.onWakeStart(w.promise)
@@ -2252,7 +2260,7 @@ test('green decision: strict veto order, lazy short-circuiting, one emission per
     await clock.flushMicrotasks()
     sign.onSnapshotsInSync()
     expect(sign.state()).toBeNull()
-    expect(decisions).toEqual([{ wakeAt, delayMs: 2_761, result: 'work-blocked' }])
+    expect(decisions).toEqual([{ wakeAt, delayMs: 2_761, result: 'work-blocked', waitActive: true, wakeSaves: '1' }])
     await clock.advance(1)
     dirty = false
     sign.onApplied(nextReceipt(false), true)
@@ -2272,8 +2280,8 @@ test('green decision: strict veto order, lazy short-circuiting, one emission per
     sign.onSnapshotsInSync()
     expectView(sign.state(), 'checked', 'Synced in 2s', '', false)
     expect(decisions).toEqual([
-      { wakeAt, delayMs: 2_761, result: 'work-blocked' },
-      { wakeAt: wakeAt2, delayMs: 2_761, result: 'shown' },
+      { wakeAt, delayMs: 2_761, result: 'work-blocked', waitActive: true, wakeSaves: '1' },
+      { wakeAt: wakeAt2, delayMs: 2_761, result: 'shown', waitActive: true, wakeSaves: '1' },
     ])
   }
 
@@ -2303,7 +2311,7 @@ test('green decision: strict veto order, lazy short-circuiting, one emission per
     await clock.flushMicrotasks()
     sign.onSnapshotsInSync()
     expectView(sign.state(), 'checked', 'Synced in 7s', '', false)
-    expect(decisions).toEqual([{ wakeAt, delayMs: 2_761, result: 'shown' }])
+    expect(decisions).toEqual([{ wakeAt, delayMs: 2_761, result: 'shown', waitActive: true, wakeSaves: 'unknown' }])
 
     // Repeat callbacks and green expiry emit nothing further
     sign.onConfirmed()
@@ -2329,7 +2337,7 @@ test('green decision: strict veto order, lazy short-circuiting, one emission per
     await clock.advance(900)
     sign.onApplied(nextReceipt(false), true)
     expectView(sign.state(), 'checked', 'Synced in 1s', '', false)
-    expect(decisions).toEqual([{ wakeAt, delayMs: 1_400, result: 'shown' }])
+    expect(decisions).toEqual([{ wakeAt, delayMs: 1_400, result: 'shown', waitActive: true, wakeSaves: 'unknown' }])
   }
 
   // 4. Non-wake green (shown cache recovery without onWakeStart) emits no wake green decision
@@ -2346,16 +2354,24 @@ test('green decision: strict veto order, lazy short-circuiting, one emission per
 
   // 5. Stale attempts (superseded, hidden while pending/awaiting_sync, rejected, offline, stop/recovery/account/destroy) emit nothing
   {
+    let activeSaves = 1
+    let saveReads = 0
+    const readSaves = () => {
+      saveReads++
+      return activeSaves
+    }
     const decisions: SyncSignGreenDecision[] = []
-    const { clock, sign, nextReceipt } = makeSettled(true, () => false, d => decisions.push(d))
+    const { clock, sign, nextReceipt } = makeSettled(true, () => false, d => decisions.push(d), readSaves)
 
-    // Superseded wake: wOld settling emits nothing; only wNew emits
+    // Superseded wake: wOld settling emits nothing; only wNew emits with re-sampled count
     const wOld = deferred()
     sign.onWakeStart(wOld.promise)
     await clock.advance(400)
+    activeSaves = 2
     const newAt = clock.now()
     const wNew = deferred()
     sign.onWakeStart(wNew.promise)
+    activeSaves = 0
     wOld.resolve()
     await clock.flushMicrotasks()
     sign.onSnapshotsInSync()
@@ -2364,7 +2380,8 @@ test('green decision: strict veto order, lazy short-circuiting, one emission per
     wNew.resolve()
     await clock.flushMicrotasks()
     sign.onSnapshotsInSync()
-    expect(decisions.splice(0)).toEqual([{ wakeAt: newAt, delayMs: 200, result: 'shown' }])
+    expect(saveReads).toBe(2)
+    expect(decisions.splice(0)).toEqual([{ wakeAt: newAt, delayMs: 200, result: 'shown', waitActive: true, wakeSaves: 'multi' }])
 
     // Hidden while awaiting_sync -> late onSnapshotsInSync and later cache-to-server recovery emit nothing
     const wHide = deferred()
@@ -2430,5 +2447,30 @@ test('green decision: strict veto order, lazy short-circuiting, one emission per
     expectView(sign.state(), 'checked', 'Synced in <1s', '')
     await clock.advance(SYNC_SIGN_CHECKED_MS)
     expect(sign.state()).toBeNull()
+  }
+
+  // 7. Zero, invalid, and throwing save-count readers
+  {
+    const throwTag = Symbol('throw')
+    let raw: unknown = 0
+    const decisions: SyncSignGreenDecision[] = []
+    const { clock, sign } = makeSettled(true, () => false, d => decisions.push(d), () => {
+      if (raw === throwTag) throw new Error('saves boom')
+      return raw as number
+    })
+    for (const [val, wakeSaves] of [
+      [0, '0'], [-0, '0'], [-1, 'unknown'], [Number.NaN, 'unknown'], [Infinity, 'unknown'],
+      [1.5, 'unknown'], [Number.MAX_SAFE_INTEGER + 1, 'unknown'], ['1', 'unknown'], [throwTag, 'unknown'],
+    ] as const) {
+      raw = val
+      const wakeAt = clock.now()
+      const w = deferred()
+      sign.onWakeStart(w.promise)
+      w.resolve()
+      await clock.flushMicrotasks()
+      sign.onSnapshotsInSync()
+      expectView(sign.state(), 'checked', 'Synced in <1s', '')
+      expect(decisions.splice(0)).toEqual([{ wakeAt, delayMs: 0, result: 'shown', waitActive: false, wakeSaves }])
+    }
   }
 })

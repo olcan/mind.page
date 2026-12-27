@@ -5987,6 +5987,7 @@
     suppressed: loadingVisible || signingIn || signingOut || signedOut || isNativeGuarded() || nativeNeedsReload || pageRecovering() || clearingFirestoreCache || firestore_shutdown_prompted || activationPromptActive || encryptionErrorActive,
   })
   const clearSyncSignPress = () => { pressedSyncSign = null; pressedSyncSignTouchId = null }
+  const saveTasks = createSaveTaskCounter()
   const syncSign = createSyncSign({
     now: Date.now,
     setTimer: (fn, ms) => setTimeout(fn, ms),
@@ -5994,6 +5995,7 @@
     online: isClient ? navigator.onLine : true,
     context: { eligible: false, visible: !isClient || document.visibilityState == 'visible', suppressed: true },
     hasPendingWork: () => serverOpsInFlight > 0 || deferredRemoteChanges.size > 0 || hasVoluntarySignOutWork(),
+    readActiveSaves: saveTasks.count,
     onChange: next => { syncSignState = next; if (!next) clearSyncSignPress() },
     onGreenDecision: createSyncGreenDiag({
       sink: warnDiagnostic,
@@ -10696,6 +10698,7 @@
     // src/reconcile.ts). item CREATION deliberately does NOT version: deferrals are keyed by
     // savedId, which does not exist until the create's write resolves, so no reconcile can observe
     // a create's intent at all
+    let endSaveTask: (() => void) | null = null
     const seq = (item.saveSeq = (item.saveSeq ?? 0) + 1)
     const task = (item.saveTask = Promise.allSettled([item.saveTask])
       .then(async () => {
@@ -10760,6 +10763,7 @@
         lastChangeController.onHistoryStored(item.id, item.savedId)
       })
       .finally(() => {
+        endSaveTask?.()
         if (item.saveTask == task) {
           delete item.saveTask
           item.saving = false
@@ -10770,6 +10774,7 @@
           scheduleReconcile(item)
         }
       }))
+    endSaveTask = saveTasks.begin()
 
     return task
   }
@@ -12584,7 +12589,7 @@
   import { attrSaveStep, settleCorpus, WELCOME_CONFIRMATION_TIMEOUT_MS } from '../welcome'
   import { raisesLiveSignal, receiveSnapshot, type Receipt } from '../live_signal'
   import { createSyncSign, type SyncSignState } from '../sync_sign'
-  import { createSyncGreenDiag, isPersonalOwner } from '../sync_green_diag'
+  import { createSaveTaskCounter, createSyncGreenDiag, isPersonalOwner } from '../sync_green_diag'
   import {
     bindShiftDom,
     createShiftHost,
