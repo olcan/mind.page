@@ -9,7 +9,6 @@ import { expect, test, type Page } from '@playwright/test'
 import { mkdirSync } from 'fs'
 import { dirname, resolve } from 'path'
 import { fileURLToPath } from 'url'
-import { HAPTIC_DIAG } from '../../src/haptics.js'
 import { SCROLLER_CHOOSER_ID, SCROLLER_PREF_KEY } from '../../src/scroller_trial.js'
 import { focusMindbox, mindbox, settled } from './editor_helpers.js'
 import {
@@ -228,18 +227,10 @@ function readToolbarLook(page: Page, cropTop: number) {
   }, cropTop)
 }
 
-const HAPT2_RE = new RegExp(
-  '^hapt2 row=bar mode=(body|page) ' +
-    'r=(unarm|move|scroll|cancel|rep|dur|hit|down|rel|noown|wall|age|ctl|type|ptype|pid|detail|emit|post) ' +
-    'ty=(c|u|d|m|x|o) pt=(t|m|p|e|o|-) id=(s|d|x|n) det=(0|1|-) ' +
-    'dt=(0|-?[1-9][0-9]{0,3}) w=(0|-?[1-9][0-9]{0,3})$',
-)
-
 async function verifyMainRowTopTap(
   page: Page,
   browserName: string,
   mode: 'body' | 'page',
-  hapt2Warns: string[],
 ) {
   expect(
     await page.evaluate(() => (window as any)._scroller_mode ?? null),
@@ -298,7 +289,6 @@ async function verifyMainRowTopTap(
   expect(topInfo!.hapticAttr, `${browserName} ${mode}: main-row top carries data-haptic=own`).toBe('own')
   expect(topInfo!.hitSelf, `${browserName} ${mode}: main-row top centre hit lands on button`).toBe(true)
 
-  hapt2Warns.splice(0)
   await page.evaluate(() => {
     const w = window as unknown as {
       __haptics?: unknown[]
@@ -462,19 +452,6 @@ async function verifyMainRowTopTap(
     },
   ])
   expect(probeResult.posts, `${browserName} ${mode}: exactly one light haptic posted`).toEqual(['light'])
-
-  if (Date.now() < HAPTIC_DIAG.endMs) {
-    await expect
-      .poll(() => hapt2Warns.length, { message: `${browserName} ${mode}: hapt2 diagnostic warning emitted`, timeout: 5_000 })
-      .toBe(1)
-    const diagLine = hapt2Warns[0]!
-    expect(diagLine, `${browserName} ${mode}: hapt2 line matches exact grammar`).toMatch(HAPT2_RE)
-    const expPt = browserName === 'webkit' ? 'm' : 't'
-    const expId = browserName === 'webkit' ? 'd' : 's'
-    expect(diagLine, `${browserName} ${mode}: hapt2 mode/reason/type/id/detail`).toContain(
-      `hapt2 row=bar mode=${mode} r=post ty=c pt=${expPt} id=${expId} det=1 `,
-    )
-  }
   return hdrTop
 }
 
@@ -762,12 +739,8 @@ test('Page mode toolbar lift: placed bounds, real sparkle lifecycle, drag hide/r
   })
   const page = await context.newPage()
   const pageErrors: string[] = []
-  const hapt2Warns: string[] = []
   let reloading = false
   page.on('dialog', d => void (d.type() == 'beforeunload' ? d.accept() : d.dismiss()))
-  page.on('console', msg => {
-    if (msg.type() === 'warning' && msg.text().startsWith('hapt2 ')) hapt2Warns.push(msg.text())
-  })
   page.on('pageerror', err => void (!isWebKitReloadAbort(browserName, reloading, err) && pageErrors.push(err.message)))
   try {
     const filler =
@@ -829,7 +802,7 @@ test('Page mode toolbar lift: placed bounds, real sparkle lifecycle, drag hide/r
         { message: '#pl_tall visible in Body layout before main-row top tap', timeout: 15_000 },
       )
       .toBe(true)
-    await verifyMainRowTopTap(page, browserName, 'body', hapt2Warns)
+    await verifyMainRowTopTap(page, browserName, 'body')
 
     const chooser = page.locator(`#${SCROLLER_CHOOSER_ID}`)
     const refusal = page.locator('.background.visible .modal').filter({ hasText: '/_scroller:' })
@@ -1336,7 +1309,7 @@ test('Page mode toolbar lift: placed bounds, real sparkle lifecycle, drag hide/r
 
     const tappedMain: string[] = []
     await ensureTallVisible('before main-row scroll taps')
-    const hdrTop = await verifyMainRowTopTap(page, browserName, 'page', hapt2Warns)
+    const hdrTop = await verifyMainRowTopTap(page, browserName, 'page')
     tappedMain.push('top')
 
     await tapVisible('[data-key-buttons="bar"]', 'back')

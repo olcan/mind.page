@@ -1434,7 +1434,7 @@ async function runTodoerTwoFingerRow(
         await new Promise(r => setTimeout(r, 15))
       }
     }, [
-      `#tw_dest Destination note for two-finger swipe.\n\n${filler('dest')}`,
+      `#tw_dest [prose link](#tw_prose) destination note for two-finger swipe.\n\n${filler('dest')}`,
       `#tw_prose Plain prose note below todoer.\n\n${filler('prose')}`,
       '#tw_c #todo Charlie plain text for two finger swipe test',
       '#tw_b #todo Bravo plain text for two finger swipe test',
@@ -1608,10 +1608,52 @@ async function runTodoerTwoFingerRow(
       expect(preRej.lastHaptics, `${mode}: pre-reveal moves emit nothing`).toEqual([])
       expect(await takeHaptics(page), `${mode}: pre-reveal rejection emits nothing`).toEqual([])
 
+      // Light one unique paragraph in #tw_dest via real _light_line; verify lit prose admits swipes while link stays excluded
+      const litLine = 'Paragraph 2 for dest: ordinary reading prose below the todo widget.'
+      const readLit = () =>
+        page.evaluate(line => {
+          const w = window as any
+          const t = document.querySelector('.column:not(.hidden) .container.target') ?? document.querySelector('.container.target')
+          const root = t?.getAttribute('data-item-id') === w._item('#tw_dest', true)?.id ? t?.querySelector<HTMLElement>('.item > .content') : null
+          const nav = w.navigation, idx = nav?.currentEntry?.index ?? -1
+          const ps = root ? Array.from(root.querySelectorAll<HTMLElement>('p')) : []
+          const bP = ps.find(p => p.hasAttribute('data-todoer-line-lit')) ?? ps.find(p => p.textContent?.includes(line)) ?? null
+          const dP = ps.find(p => p !== bP && p.textContent?.includes('Paragraph 3 for dest:')) ?? null
+          const hitP = (p: HTMLElement | null) => {
+            if (!p || !root) return null
+            const r = p.getBoundingClientRect(), y = Math.round((r.top + r.bottom) / 2), el = document.elementFromPoint(180, y)
+            return el && p.contains(el) && root.contains(el) && !el.closest('mark, a[href], button, input, textarea') ? y : null
+          }
+          const lk = root?.querySelector<HTMLElement>('mark.link[title="#tw_prose"], a[href]') ?? null
+          const lr = lk?.getBoundingClientRect() ?? null
+          const lx = lr ? Math.round(lr.left + lr.width / 2) : null, ly = lr ? Math.round(lr.top + lr.height / 2) : null
+          const link = lk && lx !== null && ly !== null && document.elementFromPoint(lx, ly)?.closest('mark.link, a[href]') === lk ? { x: lx, y: ly } : null
+          return {
+            clk: !!root?.hasAttribute('_clickable'), dim: !!root?.hasAttribute('data-todoer-line-dim'),
+            live: !!root && w._todoer_windows?.light?.el === root, hasLight: !!w._todoer_windows?.light,
+            y1: hitP(bP), y2: hitP(dP), link,
+            key: (nav?.currentEntry?.key ?? null) as string | null,
+            backKey: (idx > 0 ? nav?.entries?.()[idx - 1]?.key ?? null : null) as string | null,
+            editing: (w.__items as { editing?: boolean }[]).some(it => it.editing),
+            query: (document.getElementById('textarea-mindbox') as HTMLTextAreaElement | null)?.value ?? null,
+          }
+        }, litLine)
+      const lightDest = async () => {
+        await page.evaluate(line => {
+          ;(window as any)._item('#todoer').eval('_light_line')((window as any)._item('#tw_dest', true), line)
+        }, litLine)
+        await expect.poll(async () => { const s = await readLit(); return s.clk && s.dim && s.live }, { timeout: 10_000 }).toBe(true)
+        await waitScrollQuiet(page)
+        const s = await readLit()
+        expect([s.clk, s.dim, s.live, s.y1 !== null, s.y2 !== null, s.link !== null], `${mode}: lit prose & link hits`).toEqual([true, true, true, true, true, true])
+        return { x: 180, y1: s.y1!, y2: s.y2!, link: s.link!, key: s.key!, backKey: s.backKey! }
+      }
+
+      let lit = await lightDest()
       await page.emulateMedia({ reducedMotion: 'reduce' })
       try {
         await startCueProbe(page)
-        await cdpTwoFingerSwipe(cdp, destSpot, [{ dx: 15, dy: 0 }, { dx: 30, dy: 0 }])
+        await cdpTwoFingerSwipe(cdp, lit, [{ dx: 15, dy: 0 }, { dx: 30, dy: 0 }])
         const rmCue = await finishCueProbe(page)
         expect(rmCue.firstEnd, `${mode}: rm first-lift short`).toMatchObject({ touches: 1, visible: true, dataShow: '1', dataReason: 'too short', backTone: 'cancel' })
         expect(rmCue.lastEnd, `${mode}: rm trailing lift steady`).toMatchObject({
@@ -1625,9 +1667,40 @@ async function runTodoerTwoFingerRow(
       } finally {
         await page.emulateMedia({ reducedMotion: 'no-preference' })
       }
+      await page.waitForTimeout(200)
+      expect(await readLit(), `${mode}: short swipe keeps light, key, query, no editor`).toMatchObject({
+        clk: true, dim: true, live: true, key: lit.key, query: '#tw_dest', editing: false,
+      })
+
+      await cdpTap(cdp, lit.x, lit.y1)
+      await expect.poll(async () => { const s = await readLit(); return [s.clk, s.dim, s.hasLight, s.editing, s.query] }, { timeout: 5_000 }).toEqual([false, false, false, false, '#tw_dest'])
+      await page.waitForTimeout(200)
+      expect(await readLit(), `${mode}: prose tap cleared light without editor`).toMatchObject({ editing: false, query: '#tw_dest', key: lit.key })
+
+      lit = await lightDest()
+      expect(expDest.back).toBeGreaterThan(0)
+      expect(lit.link.x + 120).toBeLessThanOrEqual(380)
+      await expect.poll(() => page.evaluate(() => document.querySelector('.swipe-cue')?.getAttribute('data-show') ?? null), { timeout: 3_000 }).toBeNull()
+      await startCueProbe(page)
+      await takeHaptics(page)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: lit.link.x, y: lit.link.y, id: 1 }, { x: lit.x, y: lit.y1, id: 2 }] })
+      for (const dx of [40, 80, 120]) {
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: lit.link.x + dx, y: lit.link.y, id: 1 }, { x: lit.x + dx, y: lit.y1, id: 2 }] })
+      }
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      const linkCue = await finishCueProbe(page)
+      expect([linkCue.moves.length, linkCue.lastEnd?.visible ?? false, (await takeHaptics(page)).length], `${mode}: link contact blocks reveal/tick`).toEqual([0, false, 0])
+      await page.waitForTimeout(200)
+      const afterLink = await readLit()
+      expect(afterLink, `${mode}: link swipe keeps light, key, query, no editor`).toMatchObject({
+        clk: true, dim: true, live: true, key: lit.key, query: '#tw_dest', editing: false,
+      })
+      expect([afterLink.y1 !== null, afterLink.y2 !== null]).toEqual([true, true])
+      lit = { ...lit, y1: afterLink.y1!, y2: afterLink.y2! }
+      expect(lit.backKey).toBeTruthy()
 
       await startCueProbe(page)
-      await cdpTwoFingerSwipe(cdp, destSpot, [{ dx: -20, dy: 0 }, { dx: -40, dy: 0 }, { dx: -60, dy: 0 }])
+      await cdpTwoFingerSwipe(cdp, lit, [{ dx: -20, dy: 0 }, { dx: -40, dy: 0 }, { dx: -60, dy: 0 }])
       const redRef = await finishCueProbe(page)
       expect(redRef.moveCount, `${mode}: captured >= 3 boundary-0 red moves`).toBeGreaterThanOrEqual(3)
       expect(redRef.hiddenMoves, `${mode}: every boundary-0 move stays visible`).toBe(0)
@@ -1676,10 +1749,11 @@ async function runTodoerTwoFingerRow(
       expect(await takeHaptics(page), `${mode}: revealed then refused swipe emits reveal light only`).toEqual(['light'])
       expect(await mindbox(page).inputValue(), `${mode}: refused forward boundary stays on #tw_dest`).toBe('#tw_dest')
 
-      // Immediate green Back to Entry A ('') during/after yellow with rightward +180, +48 drift clears all yellow residue
+      // Immediate green Back to Entry A ('') during/after yellow over lit prose clears all yellow residue
       await startCueProbe(page)
-      await cdpTwoFingerSwipe(cdp, destSpot, [{ dx: 60, dy: 16 }, { dx: 120, dy: 32 }, { dx: 180, dy: 48 }])
+      await cdpTwoFingerSwipe(cdp, lit, [{ dx: 60, dy: 0 }, { dx: 120, dy: 0 }, { dx: 180, dy: 0 }])
       await waitSettledTraversal(page, '')
+      expect(await page.evaluate(() => (window as any).navigation?.currentEntry?.key ?? null), `${mode}: Back key`).toBe(lit.backKey)
       const backCue = await finishCueProbe(page)
       expect(backCue.moveCount, `${mode}: captured >= 3 Back moves`).toBeGreaterThanOrEqual(3)
       expect(backCue.hiddenMoves, `${mode}: every Back move stays visible`).toBe(0)

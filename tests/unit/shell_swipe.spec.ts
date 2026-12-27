@@ -3564,6 +3564,69 @@ test('todo choice veto: ignores choose from unrelated elements and choose while 
   })
 })
 
+test('lit item prose: allows lit root/children without watch; rejects lookalike/wrong/stale/controls and enforces overflow', async () => {
+  await withFakeElement(async () => {
+    const lit = (env: ReturnType<typeof makeTodoMarkEnv>, extra: Parameters<typeof env.makeEl>[0] = {}) =>
+      env.makeEl({ tag: 'div', classes: ['content'], attrs: { _clickable: '', 'data-todoer-line-dim': '' }, ...extra })
+
+    const e = makeTodoMarkEnv({ watch: false })
+    const plain = e.makeEl({ tag: 'p' }), root = lit(e)
+    const bright = e.makeEl({ tag: 'p', attrs: { 'data-todoer-line-lit': '' }, parent: root })
+    const dimP = e.makeEl({ tag: 'p', parent: root })
+    const dimSpan = e.makeEl({ tag: 'span', classes: ['highlight'], attrs: { 'data-todoer-line-dim-mark': '' }, parent: dimP })
+    Object.assign(e.win, { _todoer_windows: { light: { el: root } } })
+    for (const [a, b, s] of [[root, plain, 0], [plain, bright, 0], [dimSpan, plain, 0], [bright, dimSpan, 1], [root, root, 0], [bright, dimSpan, 2], [plain, root, 2]] as const) {
+      if (s === 2) e.splitSwipeRight(a, b)
+      else e.swipeRight(a, b, s === 1)
+      await e.flush()
+    }
+    expect(e.traversed).toEqual(Array(7).fill('k0'))
+    expect(e.reasons).toEqual([])
+    e.ctrl.destroy()
+
+    const r = makeTodoMarkEnv({ watch: true })
+    const rPlain = r.makeEl({ tag: 'p' }), live = lit(r), liveP = r.makeEl({ tag: 'p', parent: live })
+    const row = r.makeEl({ tag: 'div', classes: ['list-item'], todoRow: true, parent: live })
+    const win = Object.assign(r.win, { _todoer_windows: { light: { el: live } as { el?: HTMLElement } | null } })
+    const bads = [
+      lit(r),
+      r.makeEl({ tag: 'mark', classes: ['label'], parent: row }),
+      ...([
+        { tag: 'div', attrs: { _clickable: '' } },
+        { tag: 'mark', classes: ['label'] },
+        { tag: 'mark', classes: ['label'], attrs: { 'data-todoer-line-dim-mark': '' } },
+        { tag: 'a', attrs: { href: 'https://example.com' } },
+        { tag: 'button' }, { tag: 'input' }, { tag: 'div', attrs: { role: 'button' } }, { tag: 'svg' }, { tag: 'canvas' },
+      ] as Parameters<typeof r.makeEl>[0][]).map(o => r.makeEl({ parent: live, ...o })),
+    ]
+    for (const bad of bads) {
+      r.swipeRight(bad, rPlain); await r.flush()
+      r.splitSwipeRight(liveP, bad); await r.flush()
+    }
+    const outer = r.makeEl({ tag: 'div', attrs: { _clickable: '' } })
+    const nested = lit(r, { parent: outer }), edRoot = lit(r, { classes: ['content', 'editor'] }), other = lit(r)
+    const noDim = r.makeEl({ tag: 'div', classes: ['content'], attrs: { _clickable: '' } })
+    for (const [el, lightEl] of [[nested, nested], [noDim, noDim], [edRoot, edRoot], [liveP, other], [liveP, null]] as const) {
+      win._todoer_windows.light = lightEl ? { el: lightEl } : null
+      r.swipeRight(el, rPlain); await r.flush()
+      r.splitSwipeRight(rPlain, el); await r.flush()
+    }
+    expect(r.traversed).toEqual([])
+    expect(r.reasons).toEqual(Array(bads.length * 2 + 10).fill('target_ctrl'))
+
+    r.reasons.length = 0
+    const scroller = r.makeEl({ tag: 'div', overflowX: 'auto', scrollWidth: 600, clientWidth: 390 })
+    const hRoot = lit(r, { parent: scroller }), hChild = r.makeEl({ tag: 'p', parent: hRoot })
+    win._todoer_windows.light = { el: hRoot }
+    r.resetStyleReads()
+    r.swipeRight(hChild, rPlain); await r.flush()
+    expect(r.traversed).toEqual([])
+    expect(r.reasons).toEqual(['target_hscroll'])
+    expect(r.getStyleReads()).toBeGreaterThan(0)
+    r.ctrl.destroy()
+  })
+})
+
 function makeCuePair(
   cfg: Parameters<typeof makeDiagEnv>[0] & {
     spy?: { throwShow?: boolean; returnFalse?: boolean; throwUpdate?: boolean; throwCancel?: boolean; cancelFalse?: boolean }

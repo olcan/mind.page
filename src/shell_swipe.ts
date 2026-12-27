@@ -222,7 +222,7 @@ export function probeSwipeCapabilities(nav: NavigationLike | null | undefined, o
 
 const EXCLUDED_START_SELECTOR =
   '.header, .editor, .item-menu, .edit-menu, .state-marks, .button, .toggle, ' +
-  '[_clickable], .log-summary, .deps-summary, .dependents-summary, .deps-title, .dependents-title, ' +
+  '.log-summary, .deps-summary, .dependents-summary, .deps-title, .dependents-title, ' +
   'code[data-tag-link], code[data-command-link], .lc-header, .lc-uncertain, .lc-close, .lc-fold, ' +
   '.column-padding, .column.hidden, .super-container.hidden, ' +
   'a[href], button, input, select, textarea, summary, label, audio, video, canvas, svg, iframe, frame, object, embed, ' +
@@ -394,6 +394,12 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     if (!root || !el || !el.isConnected || !root.contains(el)) return 'target_out'
     if (el.closest(EXCLUDED_START_SELECTOR)) return 'target_ctrl'
     const mark = el.closest('mark')
+    const clickable = el.closest('[_clickable]')
+    if (clickable && (
+      mark || clickable !== (win as Window & { _todoer_windows?: { light?: { el?: Element } } })._todoer_windows?.light?.el ||
+      !clickable.matches('.content[data-todoer-line-dim]') ||
+      clickable.parentElement?.closest('[_clickable]')
+    )) return 'target_ctrl'
     if (mark && (!(win as Window & { _todoer_touch_watch?: unknown })._todoer_touch_watch ||
       !mark.closest('.todoer-widget > .list > .list-item-container[data-id] > .list-item'))) return 'target_ctrl'
     for (let cur: Element | null = el; cur && cur !== doc.body && cur !== doc.documentElement; cur = cur.parentElement) {

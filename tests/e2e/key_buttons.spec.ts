@@ -1,7 +1,9 @@
 import { expect, test, type BrowserContext, type Page } from '@playwright/test'
 import { mkdirSync } from 'fs'
 import { resolve } from 'path'
+import { SCROLLER_PREF_KEY } from '../../src/scroller_trial.js'
 import {
+  ADMIN,
   FAKE_GITHUB_TOKEN,
   firestore,
   install,
@@ -11,7 +13,6 @@ import {
   secretFor,
   waitForApp,
   waitWritesSettled,
-  type TestUser,
 } from './helpers.js'
 
 // pictures of the strip states, written only where KEY_BUTTONS_SHOTS names a directory for them
@@ -5249,13 +5250,7 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
       if (!isWebKitReloadAbort(err)) pageErrors.push(err.message)
     })
 
-    // Sign into a dedicated personal account at the exact root `/` (no `?user=anonymous` query)
-    // so native haptic root-URL checks allow the recording bridge while keeping anonymous untouched.
-    const kbRowUser: TestUser = {
-      uid: `e2e-kb-row-${uniq}`,
-      email: `e2e-kb-row-${uniq}@example.com`,
-      displayName: 'E2E KB Row',
-    }
+    // Publisher account at `/` enables haptic root checks and the final Page reload.
     expect(await interceptMindItems(phone), 'mind.items local checkout required').toBe(true)
     await phoneCtx.addInitScript(
       ([tok, sec]) => {
@@ -5263,11 +5258,11 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
         localStorage.setItem('mindpage_secret', sec)
         localStorage.setItem('mindpage_kdf', 'off')
       },
-      [FAKE_GITHUB_TOKEN, secretFor(kbRowUser, 'kb-row-secret')] as const,
+      [FAKE_GITHUB_TOKEN, secretFor(ADMIN, 'kb-row-secret')] as const,
     )
     reloading = true
     try {
-      await loadUser(phone, kbRowUser)
+      await loadUser(phone, ADMIN)
       await waitForApp(phone)
     } finally {
       reloading = false
@@ -6315,6 +6310,60 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
       }, ABOVE),
       'empty MindBox keeps Create/Done bright and enabled'
     ).toEqual({ dim: false, ariaDisabled: null, svgOpacity: '1' })
+
+    const verifyMindBoxClear = async (mode: 'body' | 'page') => {
+      const dlgs: string[] = []
+      const onDlg = (d: { message: () => string; dismiss: () => Promise<void> }) => {
+        dlgs.push(d.message())
+        void d.dismiss()
+      }
+      phone!.on('dialog', onDlg)
+      try {
+        expect(
+          await phone!.evaluate(() => [(window as any)._scroller_mode ?? null, document.documentElement.dataset.scroller ?? null])
+        ).toEqual(mode === 'page' ? ['page', 'page'] : ['body', null])
+        const clearLook = () =>
+          phone!.evaluate(sel => {
+            const c = document.querySelector<HTMLElement>(`${sel} > button[data-key="clear"]`)!
+            return [c.classList.contains('dim'), c.getAttribute('aria-disabled'), getComputedStyle(c).color, getComputedStyle(c.querySelector('svg')!).opacity]
+          }, ABOVE)
+        const dim = [true, 'true', 'rgb(255, 187, 187)', lookDim]
+        const bright = [false, null, 'rgb(255, 187, 187)', '1']
+
+        await expect(box).toHaveValue('')
+        await expect.poll(clearLook, { timeout: 5_000 }).toEqual(dim)
+        const pt = await phone!.evaluate(sel => {
+          const r = document.querySelector<HTMLElement>(`${sel} > button[data-key="clear"]`)!.getBoundingClientRect()
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+        }, ABOVE)
+        await takePhoneHaptics()
+        await phone!.touchscreen.tap(pt.x, pt.y)
+        await expect(box).toHaveValue('')
+        await expect(box).toBeFocused()
+        expect(dlgs).toEqual([])
+        expect(await takePhoneHaptics()).toEqual([])
+        expect(await clearLook()).toEqual(dim)
+
+        await phone!.evaluate(() => {
+          const el = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+          el.focus()
+          document.execCommand('insertText', false, 'x')
+        })
+        await expect(box).toHaveValue('x')
+        await expect.poll(clearLook, { timeout: 5_000 }).toEqual(bright)
+        await takePhoneHaptics()
+        await phone!.touchscreen.tap(pt.x, pt.y)
+        await expect(box).toHaveValue('')
+        await expect(box).toBeFocused()
+        expect(dlgs).toEqual([])
+        if (browserName === 'chromium') expect(await takePhoneHaptics()).toEqual(['light'])
+        await expect.poll(clearLook, { timeout: 5_000 }).toEqual(dim)
+      } finally {
+        phone!.off('dialog', onDlg)
+      }
+    }
+    await verifyMindBoxClear('body')
+
     await phone.evaluate(val => {
       const el = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
       el.focus()
@@ -6474,6 +6523,26 @@ test('keyboard row inserts characters, matches typing in box and editor, undoes,
         delete (window as any).__kb_glass_counts
       })
     }
+
+    await phone.evaluate(
+      k => localStorage.setItem(k, JSON.stringify({ v: 1, hideTopEdge: false, hideModalBackdrop: false, attempt: null })),
+      SCROLLER_PREF_KEY
+    )
+    reloading = true
+    try {
+      await phone.reload()
+      await waitForApp(phone)
+    } finally {
+      reloading = false
+    }
+    await expect
+      .poll(() => phone!.evaluate(() => (window as any)._key_buttons?.disposed === false && document.documentElement.dataset.scroller === 'page'))
+      .toBe(true)
+    await phone.evaluate(() => (window as any).MindBox.set(''))
+    await expect.poll(() => phone!.evaluate(() => (window as any)._mindboxApplied)).toBe('')
+    await focusBoxWithKeyboard()
+    await verifyMindBoxClear('page')
+    await keyboard(phone, 'down')
 
     // Page-layout editor Done checks are folded into `toolbar_look.spec.ts` ('Page mode toolbar lift')
     // right after Create hands focus to the new note's editor (avoiding a second login/install/reload).
