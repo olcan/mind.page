@@ -44,7 +44,7 @@ export type ShellSwipeDeps = { readonly win: Window; readonly doc: Document; rea
 export type ShellSwipeController = { readonly traverse: (direction: number) => boolean; readonly destroy: () => void }
 
 export const SWIPE = Object.freeze({
-  minDist: 60, maxMs: 500, minRatio: 3, maxVert: 56, earlyVert: 12, signLock: 8, maxRev: 10,
+  minDist: 60, maxMs: 1000, minRatio: 3, maxVert: 56, earlyVert: 12, signLock: 8, maxRev: 10,
   minSep: 10, maxSepDelta: 20, maxSepRatio: 0.25, maxRot: Math.PI / 12,
   prePairMove: 12, pairGapMs: 150, staggerMs: 150, liftDrift: 25, liftVert: 15, recentScrollMs: 150,
 })

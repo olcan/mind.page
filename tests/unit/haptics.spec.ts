@@ -825,6 +825,55 @@ test('claim honours phone mouse-shaped click once with requested kind, plus touc
   expect(rec.claim(OWN, { isTrusted: true, type: 'click', detail: 1, timeStamp: clock }, 'light')).toBe(false)
   expect(take()).toEqual([])
 
+  // Negative pointerIds other than -1 (W3C signed long; -1 reserved for non-pointing input)
+  releaseOwned(-7)
+  clock += 12
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: -7, detail: 1, timeStamp: clock }, 'light')).toBe(true)
+  expect(take()).toEqual(['light'])
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: -7, detail: 1, timeStamp: clock }, 'light')).toBe(false)
+  expect(take()).toEqual([])
+
+  releaseOwned(7)
+  clock += 12
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: -9, detail: 0, timeStamp: clock }, 'light')).toBe(false)
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: NaN, detail: 1, timeStamp: clock }, 'light')).toBe(false)
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: Infinity, detail: 1, timeStamp: clock }, 'light')).toBe(false)
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: -Infinity, detail: 1, timeStamp: clock }, 'light')).toBe(false)
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: -1, detail: 1, timeStamp: clock }, 'light')).toBe(false)
+  expect(take()).toEqual([])
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: -9, detail: 1, timeStamp: clock }, 'light')).toBe(true)
+  expect(take()).toEqual(['light'])
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: -9, detail: 1, timeStamp: clock }, 'light')).toBe(false)
+  expect(take()).toEqual([])
+
+  releaseOwned(-12)
+  clock += 10
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'touch', pointerId: -13, detail: 1, timeStamp: clock }, 'medium')).toBe(false)
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'touch', pointerId: NaN, detail: 1, timeStamp: clock }, 'medium')).toBe(false)
+  expect(take()).toEqual([])
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'touch', pointerId: -12, detail: 1, timeStamp: clock }, 'medium')).toBe(true)
+  expect(take()).toEqual(['medium'])
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'touch', pointerId: -12, detail: 1, timeStamp: clock }, 'medium')).toBe(false)
+  expect(take()).toEqual([])
+
+  releaseOwned(-14)
+  clock += 10
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerId: -15, detail: 1, timeStamp: clock }, 'light')).toBe(false)
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerId: Infinity, detail: 1, timeStamp: clock }, 'light')).toBe(false)
+  expect(take()).toEqual([])
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerId: -14, detail: 1, timeStamp: clock }, 'light')).toBe(true)
+  expect(take()).toEqual(['light'])
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerId: -14, detail: 1, timeStamp: clock }, 'light')).toBe(false)
+  expect(take()).toEqual([])
+
+  // Matching -1 is still refused across mouse, touch, and absent-type clicks
+  releaseOwned(-1)
+  clock += 10
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: -1, detail: 1, timeStamp: clock }, 'light')).toBe(false)
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'touch', pointerId: -1, detail: 1, timeStamp: clock }, 'light')).toBe(false)
+  expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerId: -1, detail: 1, timeStamp: clock }, 'light')).toBe(false)
+  expect(take()).toEqual([])
+
   // Phone engine shape through installHaptics + createHapticGlobal.claim
   const env = makeFakeWin()
   const ownBtn = makeEl('button', { attrs: { 'data-haptic': 'own' }, parent: env.body })
@@ -889,7 +938,7 @@ test('claim still refuses other control, expiry past 500 ms, untrusted, other to
   expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'pen', pointerId: 1, detail: 1, timeStamp: clock }, 'light')).toBe(false)
   expect(take()).toEqual([])
 
-  // Non-pointer mouse click (detail 0 or negative pointerId)
+  // Non-pointer mouse click (detail 0 or pointerId -1)
   releaseOwned(35)
   clock += 10
   expect(rec.claim(OWN, { isTrusted: true, type: 'click', pointerType: 'mouse', pointerId: 1, detail: 0, timeStamp: clock }, 'light')).toBe(false)
@@ -1266,7 +1315,7 @@ test('hapt2 diagnostic produces every stage in Body and Page layouts and ignores
       ])
     })
 
-    // pid (mismatched touch id and negative mouse id), detail (zero), and emit failure (muted)
+    // pid (mismatched touch id and mouse id -1), detail (zero), and emit failure (muted)
     runCase(({ env, btn1, lines, tick, down, up, click }) => {
       env.setHit(btn1)
       down(btn1)

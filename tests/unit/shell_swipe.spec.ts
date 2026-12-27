@@ -111,33 +111,43 @@ const PATH_TABLE: ReadonlyArray<{ name: string; inputs: SwipeInput[]; expected: 
     expected: [],
   },
   {
-    name: 'exact 500 ms duration from pair start -> Back (-1)',
+    name: 'exact 1000 ms duration from pair start -> Back (-1)',
     inputs: [
       down(100, [t(1, 100, 200), t(2, 100, 260)]),
-      move(350, [t(1, 140, 200), t(2, 140, 260)]),
-      move(580, [t(1, 170, 200), t(2, 170, 260)]),
-      up(600, [], [t(1, 170, 200), t(2, 170, 260)]),
+      move(550, [t(1, 140, 200), t(2, 140, 260)]),
+      move(980, [t(1, 170, 200), t(2, 170, 260)]),
+      up(1100, [], [t(1, 170, 200), t(2, 170, 260)]),
     ],
     expected: [-1],
   },
   {
-    name: '501 ms duration from pair start -> ignored',
+    name: '1001 ms duration from pair start -> ignored',
     inputs: [
       down(100, [t(1, 100, 200), t(2, 100, 260)]),
-      move(350, [t(1, 140, 200), t(2, 140, 260)]),
-      move(580, [t(1, 170, 200), t(2, 170, 260)]),
-      up(601, [], [t(1, 170, 200), t(2, 170, 260)]),
+      move(550, [t(1, 140, 200), t(2, 140, 260)]),
+      move(980, [t(1, 170, 200), t(2, 170, 260)]),
+      up(1101, [], [t(1, 170, 200), t(2, 170, 260)]),
     ],
     expected: [],
   },
   {
-    name: 'samples spanning 810 ms -> ignored, then fresh swipe succeeds',
+    name: 'samples spanning 810 ms -> Back (-1)',
     inputs: [
       down(100, [t(1, 100, 200), t(2, 100, 260)]),
       move(400, [t(1, 140, 200), t(2, 140, 260)]),
       move(580, [t(1, 180, 200), t(2, 180, 260)]),
       up(910, [], [t(1, 180, 200), t(2, 180, 260)]),
-      ...rightSwipe(75, 0, 160, 1000, 3, 4),
+    ],
+    expected: [-1],
+  },
+  {
+    name: 'samples spanning 1010 ms -> ignored, then fresh swipe succeeds',
+    inputs: [
+      down(100, [t(1, 100, 200), t(2, 100, 260)]),
+      move(500, [t(1, 140, 200), t(2, 140, 260)]),
+      move(900, [t(1, 180, 200), t(2, 180, 260)]),
+      up(1110, [], [t(1, 180, 200), t(2, 180, 260)]),
+      ...rightSwipe(75, 0, 160, 1200, 3, 4),
     ],
     expected: [-1],
   },
@@ -880,7 +890,7 @@ test('controller: busy flag, committed/finished rejections, throws, composition,
       await Promise.resolve()
     }
 
-    // Review 47 timing replay: event timestamps span 810 ms while handlers run within 65 ms -> refused
+    // Review 47 timing replay: event timestamps span 1010 ms while handlers run within 65 ms -> refused
     {
       const before = a.traversed.length
       const ts0 = a.getClock()
@@ -891,9 +901,9 @@ test('controller: busy flag, committed/finished rejections, throws, composition,
       a.advance(20)
       const q1 = a.mkTouch(1, 180, 200), q2 = a.mkTouch(2, 180, 260)
       a.win.emit('touchmove', { isTrusted: true, timeStamp: ts0 + 480, touches: [q1, q2] })
-      a.advance(25) // handler clock elapsed = 65 ms, event timeStamp elapsed = 810 ms
-      a.win.emit('touchend', { isTrusted: true, timeStamp: ts0 + 810, touches: [], changedTouches: [q1, q2] })
-      expect(a.traversed.length, 'event timeStamp spanning 810 ms refused despite 65 ms handler time').toBe(before)
+      a.advance(25) // handler clock elapsed = 65 ms, event timeStamp elapsed = 1010 ms
+      a.win.emit('touchend', { isTrusted: true, timeStamp: ts0 + 1010, touches: [], changedTouches: [q1, q2] })
+      expect(a.traversed.length, 'event timeStamp spanning 1010 ms refused despite 65 ms handler time').toBe(before)
       a.advance(1000)
       a.swipeRight()
       expect(a.traversed.length, 'fresh swipe after slow timeStamp refusal succeeds').toBe(before + 1)
@@ -939,7 +949,7 @@ test('controller: busy flag, committed/finished rejections, throws, composition,
       await Promise.resolve()
     }
 
-    // Scroll then return to exact original offset with expired cooldown, completed 250 ms write, and still-valid gesture duration (< 500 ms) -> ONLY scroll latch rejects
+    // Scroll then return to exact original offset with expired cooldown, completed 250 ms write, and still-valid gesture duration (< 1000 ms) -> ONLY scroll latch rejects
     {
       const before = a.traversed.length
       const p1 = a.mkTouch(1, 100, 200), p2 = a.mkTouch(2, 100, 260)
@@ -949,13 +959,13 @@ test('controller: busy flag, committed/finished rejections, throws, composition,
       a.win.emit('scroll', { timeStamp: a.getClock() })
       a.setCanSwipe(false) // simulate 250 ms historyUpdatePending armed by scroll
       a.body.scrollTop = 100
-      a.advance(260) // +280 ms total (< 500 ms maxMs), +260 ms since scroll (> 150 ms cooldown, > 250 ms write)
+      a.advance(260) // +280 ms total (< 1000 ms maxMs), +260 ms since scroll (> 150 ms cooldown, > 250 ms write)
       a.setCanSwipe(true) // 250 ms write completed before lift
       const m1 = a.mkTouch(1, 180, 200), m2 = a.mkTouch(2, 180, 260)
       a.win.emit('touchmove', { isTrusted: true, timeStamp: a.getClock(), touches: [m1, m2] })
-      a.advance(20) // +300 ms total (< 500 ms)
+      a.advance(20) // +300 ms total (< 1000 ms)
       a.win.emit('touchend', { isTrusted: true, timeStamp: a.getClock(), touches: [], changedTouches: [m1, m2] })
-      expect(a.traversed.length, 'scroll latch still rejects after write completes and cooldown expires inside 500 ms').toBe(before)
+      expect(a.traversed.length, 'scroll latch still rejects after write completes and cooldown expires inside 1000 ms').toBe(before)
       a.advance(SWIPE.recentScrollMs + 10)
     }
 
@@ -1154,7 +1164,7 @@ test('reducer reasons: pure reason codes for split lists, motion (rotation vs se
   expect(stepReasons([down(0, [t(1, 100, 200)]), move(20, [t(1, 115, 200)]), up(30, [], [t(1, 115, 200)])]).reasons).toEqual(['pre_move'])
   expect(stepReasons([down(0, [t(1, 100, 200)]), down(160, [t(1, 100, 200), t(2, 100, 260)], [t(2, 100, 260)]), up(200, [], [t(1, 180, 200), t(2, 180, 260)])]).reasons).toEqual(['pair_gap'])
   expect(stepReasons([down(100, [t(1, 100, 200), t(2, 100, 260)]), move(90, [t(1, 150, 200), t(2, 150, 260)]), up(120, [], [t(1, 180, 200), t(2, 180, 260)])]).reasons).toEqual(['bad_time'])
-  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), move(501, [t(1, 180, 200), t(2, 180, 260)]), up(520, [], [t(1, 180, 200), t(2, 180, 260)])]).reasons).toEqual(['max_ms'])
+  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), move(1001, [t(1, 180, 200), t(2, 180, 260)]), up(1020, [], [t(1, 180, 200), t(2, 180, 260)])]).reasons).toEqual(['max_ms'])
   expect(stepReasons([down(0, [t(1, 100, 200), t(2, 160, 200)]), move(40, [t(1, 88, 200), t(2, 172, 200)]), up(80, [], [t(1, 180, 200), t(2, 240, 200)])]).reasons).toEqual(['sep'])
   expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 300)]), move(40, [t(1, 110, 200), t(2, 90, 300)]), up(80, [], [t(1, 180, 200), t(2, 180, 300)])]).reasons).toEqual(['opp'])
   expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), move(40, [t(1, 120, 224), t(2, 120, 284)]), up(80, [], [t(1, 180, 200), t(2, 180, 260)])]).reasons).toEqual(['vert'])
@@ -1164,6 +1174,10 @@ test('reducer reasons: pure reason codes for split lists, motion (rotation vs se
   expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), move(50, [t(1, 170, 222), t(2, 170, 282)]), up(90, [], [t(1, 161, 220), t(2, 161, 280)])]).reasons).toEqual(['ratio'])
   // Staggered lift timing and drift (straight to idle)
   expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), move(80, [t(1, 180, 200), t(2, 180, 260)]), up(100, [t(1, 180, 200)], [t(2, 180, 260)]), up(260, [], [t(1, 180, 200)])]).reasons).toEqual(['stagger_ms'])
+  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), move(800, [t(1, 180, 200), t(2, 180, 260)]), up(850, [t(1, 180, 200)], [t(2, 180, 260)]), up(1000, [], [t(1, 180, 200)])])).toEqual({ state: IDLE_SWIPE_STATE, actions: [-1], reasons: [] })
+  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), move(700, [t(1, 180, 200), t(2, 180, 260)]), up(800, [t(1, 180, 200)], [t(2, 180, 260)]), up(951, [], [t(1, 180, 200)])]).reasons).toEqual(['stagger_ms'])
+  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), move(900, [t(1, 180, 200), t(2, 180, 260)]), up(950, [t(1, 180, 200)], [t(2, 180, 260)]), up(1001, [], [t(1, 180, 200)])]).reasons).toEqual(['max_ms'])
+  expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), move(800, [t(1, 180, 200), t(2, 180, 260)]), up(851, [t(1, 180, 200)], [t(2, 180, 260)]), up(1001, [], [t(1, 180, 200)])]).reasons).toEqual(['max_ms'])
   expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), move(80, [t(1, 180, 200), t(2, 180, 260)]), up(100, [t(1, 180, 200)], [t(2, 180, 260)]), up(120, [], [t(1, 210, 200)])]).reasons).toEqual(['lift_drift'])
   expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)]), down(20, [t(1, 100, 200), t(2, 100, 260), t(3, 100, 320)], [t(3, 100, 320)]), up(50, [], [t(1, 100, 200), t(2, 100, 260), t(3, 100, 320)])]).reasons).toEqual(['third'])
   expect(stepReasons([down(0, [t(1, 100, 200), t(2, 100, 260)], [t(1, 100, 200), t(2, 100, 260)], false), up(50, [], [t(1, 180, 200), t(2, 180, 260)])]).reasons).toEqual(['ineligible'])
@@ -1600,7 +1614,7 @@ test('diagnostic observer: armed line, split lists, every first refusal, missing
       e.advance(30)
       e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e.mkTouch(1, 200, 200), e.mkTouch(2, 200, 260)] })
     }))[1]).toContain('ph=one why=pre_move dir=- st=1 ss=1/1,2/1 es=0/2')
-    // Timing: mismatched event span (810 ms) vs arrival span (65 ms)
+    // Timing: mismatched event span (1010 ms) vs arrival span (65 ms)
     expect((await captureOne(e => {
       const ts0 = e.getClock()
       const s1 = e.mkTouch(1, 100, 200), s2 = e.mkTouch(2, 100, 260)
@@ -1610,8 +1624,8 @@ test('diagnostic observer: armed line, split lists, every first refusal, missing
       e.advance(20)
       e.win.emit('touchmove', { isTrusted: true, timeStamp: ts0 + 480, touches: [e.mkTouch(1, 180, 200), e.mkTouch(2, 180, 260)] })
       e.advance(25)
-      e.win.emit('touchend', { isTrusted: true, timeStamp: ts0 + 810, touches: [], changedTouches: [e.mkTouch(1, 180, 200), e.mkTouch(2, 180, 260)] })
-    }))[1]).toContain('ph=trk why=max_ms dir=b st=1 ss=2/2 es=0/2 m=2 c=0 sc=0 vp=0 et=>500 at=<150 ')
+      e.win.emit('touchend', { isTrusted: true, timeStamp: ts0 + 1010, touches: [], changedTouches: [e.mkTouch(1, 180, 200), e.mkTouch(2, 180, 260)] })
+    }))[1]).toContain('ph=trk why=max_ms dir=b st=1 ss=2/2 es=0/2 m=2 c=0 sc=0 vp=0 et=>1s at=<150 ')
     // Scroll vs visualViewport scroll vs visualViewport resize
     expect((await captureOne(e => {
       const s1 = e.mkTouch(1, 100, 200), s2 = e.mkTouch(2, 100, 260)
@@ -3727,18 +3741,18 @@ test('swipe cue: counts both sides from one snapshot across holes, missing keys,
   })
 })
 
-test('swipe cue: arms one hide timer for remaining 500 ms, ignores stale expiry, hides at first trusted lift, and clears on all interrupts', async () => {
+test('swipe cue: arms one hide timer for remaining 1000 ms, ignores stale expiry, hides at first trusted lift, and clears on all interrupts', async () => {
   await withFakeElement(async () => {
-    // 1. Remaining 500 ms timer: expiry hides without rearming or discarding token; exact 500 ms lift still traverses
+    // 1. Remaining 1000 ms timer: expiry hides without rearming or discarding token; exact 1000 ms lift still traverses
     {
       const p = makeCuePair()
       p.start(100); p.e.advance(120); p.emitMove(30)
-      expect({ timers: p.e.timers.length, at: p.e.timers[0].at }).toEqual({ timers: 1, at: 10_500 })
-      p.e.advance(379)
+      expect({ timers: p.e.timers.length, at: p.e.timers[0].at }).toEqual({ timers: 1, at: 11_000 })
+      p.e.advance(879)
       expect(p.visible).toBe(true)
-      p.e.advance(1) // exact 500 ms -> expires
+      p.e.advance(1) // exact 1000 ms -> expires
       expect({ visible: p.visible, timers: p.e.timers.length, reveals: p.reveals }).toEqual({ visible: false, timers: 1, reveals: 1 })
-      // Further move and lift at exact 500 ms do not re-show, yet lift still qualifies and traverses
+      // Further move and lift at exact 1000 ms do not re-show, yet lift still qualifies and traverses
       p.emitMove(75)
       expect({ shows: p.shows.length, updates: p.updates.length, timers: p.e.timers.length }).toEqual({ shows: 1, updates: 0, timers: 1 })
       await p.emitEnd(75)

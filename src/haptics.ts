@@ -388,10 +388,10 @@ export function createTapRecognizer<T>(deps: TapRecognizerDeps<T>) {
       } else if (e.type === 'click') {
         if (typeof e.pointerType === 'string' && e.pointerType !== 'touch' && e.pointerType !== 'mouse') return finish('ptype', dt)
         if (e.pointerType === 'mouse') {
-          if (typeof e.pointerId === 'number' && (!Number.isFinite(e.pointerId) || e.pointerId < 0)) return finish('pid', dt)
+          if (typeof e.pointerId === 'number' && (!Number.isFinite(e.pointerId) || e.pointerId === -1)) return finish('pid', dt)
           if (typeof e.detail !== 'number' || !(e.detail > 0)) return finish('detail', dt)
         } else if (typeof e.pointerId === 'number') {
-          if (e.pointerId < 0 || e.pointerId !== cur.pointerId) return finish('pid', dt)
+          if (e.pointerId === -1 || e.pointerId !== cur.pointerId) return finish('pid', dt)
         } else if (typeof e.pointerType !== 'string' && (typeof e.detail !== 'number' || !(e.detail > 0))) return finish('detail', dt)
       } else return finish('type', dt)
       owned = null

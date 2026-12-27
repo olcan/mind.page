@@ -740,7 +740,7 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
       const curKey = () => page.evaluate(() => (window as unknown as { navigation: { currentEntry: { key: string } } }).navigation.currentEntry.key)
 
       // Scrolling wins (scroll Body down and right back to exact original offset mid-swipe;
-      // requires scroll delivery, restored offset, expired cooldown, completed 250 ms write, and gesture <= 500 ms)
+      // requires scroll delivery, restored offset, expired cooldown, completed 250 ms write, and gesture <= 1000 ms)
       await runScrollAndReturnCheck(page, cdp, spot, bBodyPos, 'body', bKey, 'scrolling wins: scroll-then-return rejects swipe')
 
       // 3:1 direction rule (2.5:1 diagonal: 75 px horizontal, 30 px vertical <= maxVert 56 so only 3:1 rejects)
