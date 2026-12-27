@@ -2,7 +2,7 @@ import { expect, test, type BrowserContext, type Page } from '@playwright/test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import { inflateRawSync } from 'zlib'
-import { decryptWithSecret, encryptV1Text, importV1Key } from '../../src/crypto.js'
+import { decryptV1Text, decryptWithSecret, encryptV1Text, importV1Key } from '../../src/crypto.js'
 import {
   NATIVE_PUSH_FIELD,
   PUSH_MESSAGES,
@@ -232,6 +232,11 @@ async function installFirebaseSpies(target: Page | BrowserContext) {
               },
               set(fn: (...a: unknown[]) => unknown) { rawSnap = fn },
             })
+            const hQ: (() => void)[] = [], hS = { id: '', n: 0, rel: () => { hS.id = ''; hQ.splice(0).map(f => f()) } }
+            let rawAdd: typeof rawSnap; w.__bgH = hS
+            Object.defineProperty(fs, 'addDoc', { configurable: true, enumerable: true, set(fn: typeof rawSnap) { rawAdd = fn }, get: () => rawAdd && function (this: unknown, r: { path?: string }, d: { item?: unknown }, ...a: unknown[]) {
+              const f = () => rawAdd!.call(this, r, d, ...a); return hS.id && r?.path === 'history' && d?.item === hS.id ? (hS.n++, new Promise(ok => hQ.push(() => ok(Promise.resolve().then(f))))) : f()
+            } })
             const dp = typeof SubtleCrypto !== 'undefined' ? SubtleCrypto.prototype : crypto?.subtle ? Object.getPrototypeOf(crypto.subtle) : null
             if (!w.__decPatched && dp?.decrypt) {
               w.__decPatched = true
@@ -1535,6 +1540,7 @@ test('background catch-up: visible edit, store-only transition, unchanged contro
   const ts = Date.now()
   const tid = `push_bg_vis_${ts}`
   const sid = `push_bg_st_${ts}`
+  const rid = `bgr_${ts}`, lid = `bgl_${ts}`, hQ = (...i: string[]) => firestore().collection('history').where('item', 'in', i).get()
   const errs: string[] = []
   let refused = 0
   const itemDoc = (id: string) => firestore().collection('items').doc(id)
@@ -1558,6 +1564,7 @@ test('background catch-up: visible edit, store-only transition, unchanged contro
   try {
     await itemDoc(tid).set(await enc('#bg_catchup old'))
     await itemDoc(sid).set(await encSt({ _agent: ag1 }))
+    await itemDoc(rid).set(await enc('#bgr old')); await itemDoc(lid).set(await enc('#bgl #_listen\n```js\nfunction _on_item_change(...a){(window.__hk??=[]).push(a)}\n```'))
     const ctx = await browser.newContext()
     const page = await ctx.newPage()
     page.on('pageerror', e => errs.push(e.message))
@@ -1635,10 +1642,34 @@ test('background catch-up: visible edit, store-only transition, unchanged contro
     })
     expect(await page.evaluate(() => (window as W).__bgSpy!.watches.map(x => [x.path, x.serverSnaps >= 1, x.unsubbed]))).toEqual(wantW)
 
-    await ctx.close()
+    type R = Window['__items'][number] & { text?: string; saveTask?: unknown; unackedWrites?: unknown[]; remoteConflict?: boolean; pendingRemoteBase?: unknown }
+    type HW = W & { __bgH?: { id: string; n: number; rel: () => void }; __hk?: unknown[][] }
+    const sNew = '#bg_catchup saved', rNew = '#bgr new', a1 = makeSentinelId(66), a2 = makeSentinelId(67)
+    const vis = (v: string, act?: string) => page.evaluate(([s, a, id]) => {
+      const w = window as HW, t = w.__pushV2Fake!.counts().takeTap; Object.defineProperty(document, 'visibilityState', { get: () => s, configurable: true }); document.dispatchEvent(new Event('visibilitychange'))
+      if (a === 'rel') w.__bgH!.rel(); else if (a) { document.querySelector<HTMLElement>('.toggle.show')?.click(); w.__hk = []; w.__bgH!.id = id; w.__bgH!.n = 0; if (!w._item(id, true)!.write(a, '')) throw Error('write') }
+      return t
+    }, [v, act, tid] as const)
+    const bg = async (id: string) => (await vis('hidden'), page.evaluate(async ([a, t]) => { const w = window as HW, s = w.__bgSpy!, f = w.__pushV2Fake!; s.watches.length = 0; s.mode = 'pass'; f.queueBgTarget(a, t); return [await w._push_bg_refresh_v1!(a, { expiresAtMs: Date.now() + 4e3, budgetMs: 4e3 }), f.counts().takeBackgroundTarget, s.watches.map(x => [x.path, x.serverSnaps >= 1, x.unsubbed]), w.__bgH!.n, (w.__hk ?? []).filter(e => e[4]).length] }, [id, rid] as const))
+    const dec = async (d?: Record<string, unknown>, v1?: boolean) => d && [d.text, JSON.parse(await (v1 ? decryptV1Text(d.cipher as string, key) : decryptWithSecret(d.cipher as string, ADMIN_SECRET))).text]
+    try {
+      const ti = await vis('visible', sNew)
+      await expect.poll(() => page.evaluate(([id, t]) => { const w = window as HW, r = (w.__items as R[]).find(i => i.savedId === id); return w.__bgH!.n === 1 && r?.saving && r?.saveTask && !r?.unackedWrites?.length && r?.text === r?.savedText && w._server_current && w.__pushIdle?.() && w.__pushV2Fake!.counts().takeTap > t }, [tid, ti] as const), T).toBe(true)
+      expect([await dec((await itemDoc(tid).get()).data()), (await hQ(tid)).size]).toEqual([[null, sNew], 0])
+      expect(await bg(a1)).toEqual([{ attemptId: a1, outcome: 'skip' }, 5, [], 1, 0])
+      await itemDoc(rid).set(await enc(rNew))
+      const t0 = await vis('visible', 'rel')
+      await expect.poll(() => page.evaluate(([h, r, tp]) => {
+        const w = window as HW, all = w.__items as R[], d = (id: string) => document.querySelector(`.column:not(.hidden) #item-${id}`)?.textContent ?? '', si = all.find(i => i.savedId === h), ri = all.find(i => i.savedId === r)
+        return [si?.text, si?.savedText, ri?.text, ri?.savedText, d(h).includes('saved') && !d(h).includes('withheld') && d(r).includes('new') && !d(r).includes('old'), (w.__hk ?? []).filter(e => e[4]), w._server_current && w._server_confirmed && w.__pushIdle?.() && w.__pushV2Fake!.counts().takeTap > tp && !all.some(i => i.saving || i.saveTask || i.unackedWrites?.length || i.remoteConflict || i.pendingRemoteBase != null) && !document.querySelector('.saving,.remote-conflict')]
+      }, [tid, rid, t0] as const), T).toEqual([sNew, sNew, rNew, rNew, true, [[rid, '#bgr', '#bgr', false, true, false]], true])
+      const [ds, dr, hs] = await Promise.all([itemDoc(tid).get(), itemDoc(rid).get(), hQ(tid, rid)]), hd = hs.docs[0]?.data()
+      expect([await dec(ds.data()), await dec(dr.data(), true), hs.size, hd?.user, hd?.item, !!hd?.saved_at, await dec(hd)]).toEqual([[null, sNew], [null, rNew], 1, ADMIN.uid, tid, true, [null, sNew]])
+      expect(await bg(a2)).toEqual([{ attemptId: a2, outcome: 'no_change' }, 6, [[`items/${rid}`, true, true]], 1, 1])
+    } finally { await page.evaluate(() => (window as HW).__bgH?.rel()).catch(() => {}); await ctx.close().catch(() => {}) }
     expect(errs).toEqual([])
   } finally {
-    for (const id of [tid, sid]) await itemDoc(id).delete().catch(() => { refused++ })
+    for (const r of [tid, sid, rid, lid].map(itemDoc).concat((await hQ(tid, rid, lid)).docs.map(d => d.ref))) await r.delete().catch(() => { refused++ })
     await restoreAdmin(snap)
   }
   expect(refused).toBe(0)
