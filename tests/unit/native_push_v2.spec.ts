@@ -1,6 +1,8 @@
-import { inspect } from 'node:util'
+import { inspect, isDeepStrictEqual } from 'node:util'
 import { expect, test } from '@playwright/test'
 import { importV1Key } from '../../src/crypto.js'
+import type { HiddenIndex, HiddenWrapper } from '../../src/hidden.js'
+import type { BgDocSnapshot, BgReceipt } from '../../src/native_push_bg.js'
 import type { KdfSessionKeys } from '../../src/kdf_session.js'
 import {
   NATIVE_PUSH_FIELD,
@@ -137,6 +139,15 @@ async function makeV2Harness(init: {
   let serverConfirmed = init.serverConfirmed ?? true
   let serverCurrent = init.serverCurrent ?? true
   let pageVisible = init.pageVisible ?? true
+  let pageHidden = false
+  let online = true
+  let syncActive = true
+  let hasBgBlocker = false
+  let hasBgBlockerFn = () => hasBgBlocker
+  let storeVisibleFn = (_s: string, _d: string) => true
+  let latestRec: BgReceipt = { n: 1, current: true }
+  const hiddenIdx: HiddenIndex = { byId: new Map(), byName: new Map(), quarantined: new Set() }
+  const watches: Array<{ docId: string; unsubbed: boolean; emit: (s: BgDocSnapshot) => void; err: (e?: unknown) => void }> = []
   let hasBlocker = false
   let hasBlockerFn = () => hasBlocker
   let resolveTarget: (savedId: string) => PushTapTargetResult = id => ({ kind: 'ready', localId: `local-${id}` })
@@ -145,7 +156,7 @@ async function makeV2Harness(init: {
   let serverCheckCalls = 0
 
   const bridgeCalls: NativePushRequest[] = []
-  const counts = { status: 0, enable: 0, refresh: 0, disable: 0, takeTap: 0, claimTap: 0, badge: 0, readServer: 0, runTransaction: 0, txGet: 0, txUpdate: 0 }
+  const counts = { status: 0, enable: 0, refresh: 0, disable: 0, takeTap: 0, claimTap: 0, badge: 0, takeBackgroundTarget: 0, readServer: 0, runTransaction: 0, txGet: 0, txUpdate: 0 }
   const updates = { write: 0, delete: 0 }
   let inFlight = 0
   const idleCbs = new Set<() => void>()
@@ -258,6 +269,19 @@ async function makeV2Harness(init: {
     serverConfirmed: () => serverConfirmed,
     serverCurrent: () => serverCurrent,
     pageVisible: () => pageVisible,
+    pageHidden: () => pageHidden,
+    online: () => online,
+    syncActive: () => syncActive,
+    hasBackgroundBlocker: () => hasBgBlockerFn(),
+    latestReceipt: () => latestRec,
+    hiddenIndex: () => hiddenIdx,
+    rawEqual: isDeepStrictEqual,
+    isStoreVisibleOnOwner: (savedId, storeId) => storeVisibleFn(savedId, storeId),
+    watchItemDoc: (docId, onSnap, onError) => {
+      const w = { docId, unsubbed: false, emit: (s: BgDocSnapshot) => { if (!w.unsubbed) onSnap(s) }, err: (e?: unknown) => { if (!w.unsubbed) onError(e ?? new Error('w')) } }
+      watches.push(w)
+      return () => { w.unsubbed = true }
+    },
     serverCheck: () => { serverCheckCalls++; return serverCheckFn() },
     hasDraftOrEditorOrModal: () => hasBlockerFn(),
     resolveTapTarget: id => resolveTarget(id),
@@ -288,6 +312,14 @@ async function makeV2Harness(init: {
     set serverConfirmed(v: boolean) { serverConfirmed = v },
     set serverCurrent(v: boolean) { serverCurrent = v },
     set pageVisible(v: boolean) { pageVisible = v },
+    set pageHidden(v: boolean) { pageHidden = v },
+    set online(v: boolean) { online = v },
+    set syncActive(v: boolean) { syncActive = v },
+    set hasBgBlocker(v: boolean) { hasBgBlocker = v },
+    setHasBgBlocker: (fn: () => boolean) => { hasBgBlockerFn = fn },
+    setStoreVisible: (fn: typeof storeVisibleFn) => { storeVisibleFn = fn },
+    get latestRec() { return latestRec }, set latestRec(r: BgReceipt) { latestRec = r },
+    hiddenIdx, watches,
     set hasBlocker(v: boolean) { hasBlocker = v },
     setHasBlocker: (fn: () => boolean) => { hasBlockerFn = fn },
     setResolveTarget: (fn: (id: string) => PushTapTargetResult) => { resolveTarget = fn },
@@ -1907,4 +1939,349 @@ test('5.4 badge: values, obsolete/unready/invalid, tabled blockers, stale twice,
   hOld.ctrl.onAccountDeparture()
   hOld.ctrl.onPushBadgeEvent()
   expect([oldScans, hOld.counts.badge]).toEqual([3, 3])
+})
+
+test('bg refresh blocker 1: ordinary V2 tap on build 13 calls only takeTap and claimTap and emits nothing new', async () => {
+  const preCutoff = Date.parse('2026-12-28T00:00:00Z')
+  const clock = new FakeClock(preCutoff, 10_000)
+  const h = await makeV2Harness({ clock })
+  const warns: unknown[][] = []
+  const origWarn = console.warn
+  console.warn = (...args: unknown[]) => { warns.push(args) }
+  try {
+    h.setOnBridge(req =>
+      req.op === 'takeTap'
+        ? Promise.resolve({ tap: { tapId: ID2, id: 'todo-123', enrollmentId: ID1, tappedAtMs: preCutoff, expiresAtMs: preCutoff + PUSH_TAP_TTL_MS } })
+        : req.op === 'claimTap'
+          ? Promise.resolve({ claimed: true })
+          : Promise.resolve({ error: 'denied' }),
+    )
+    await h.ctrl.pullTap()
+    await flushMicrotasks()
+    clock.advance(5_000)
+    await flushMicrotasks()
+    expect(h.bridgeCalls).toEqual([
+      { op: 'takeTap', uid: OWNER },
+      { op: 'claimTap', uid: OWNER, tapId: ID2 },
+    ])
+    expect(h.selectedIds).toEqual(['local-todo-123'])
+    expect(h.counts.takeBackgroundTarget).toBe(0)
+    expect(warns).toEqual([])
+    expect(clock.activeTimerCount()).toBe(0)
+  } finally {
+    console.warn = origWarn
+  }
+})
+
+type BgH = Awaited<ReturnType<typeof makeV2Harness>>
+const vDoc = (text: string) => ({ user: OWNER, text })
+const sDoc = (cipher: string) => ({ user: OWNER, hidden: true, cipher })
+const bgSrv = (data: Record<string, unknown>, exists = true): BgDocSnapshot => ({
+  exists, fromCache: false, hasPendingWrites: false, data: exists ? data : undefined,
+})
+const bgExp = (c: FakeClock, ms = 3_000) => ({ expiresAtMs: c.wallMs + ms, budgetMs: ms })
+const bgEq = (outcome: string, attemptId: string | null = ID1) => ({ attemptId, outcome })
+const bgTap = (c: FakeClock, id = 'todo-9') => ({
+  tapId: ID2, id, enrollmentId: ID1, tappedAtMs: c.wallMs, expiresAtMs: c.wallMs + PUSH_TAP_TTL_MS,
+})
+const bgPut = (h: BgH, id: string, extra?: Partial<HiddenWrapper>) => {
+  const w: HiddenWrapper = { id, name: 'global_store_todo-1', item: {}, ...extra }
+  h.hiddenIdx.byId.set(id, w)
+  h.hiddenIdx.byName.set(w.name, w)
+}
+async function mkBg(opts?: { store?: boolean; v?: 1 | 2 }) {
+  const h = await makeV2Harness({ version: opts?.v ?? 2 })
+  h.pageVisible = false
+  h.pageHidden = true
+  if (opts?.store) bgPut(h, 'store-1', { item: { _agent: { s: 'old' } } })
+  h.setOnBridge(req => (req.op === 'takeBackgroundTarget' ? Promise.resolve({ id: 'todo-1' }) : Promise.resolve({ error: 'denied' })))
+  return h
+}
+const bgRun = (h: BgH, ms = 3_000) => h.ctrl.runBackgroundRefresh(ID1, bgExp(h.clock, ms))
+async function bgStart(opts?: { store?: boolean; v?: 1 | 2 }, ms = 3_000) {
+  const h = await mkBg(opts)
+  const p = bgRun(h, ms)
+  await flushMicrotasks()
+  return [h, p] as const
+}
+function bgLand(h: BgH, n: number, docId: string, rawData: Record<string, unknown>, o?: { kind?: 'visible' | 'hidden'; current?: boolean; confirmed?: boolean; sealed?: boolean; storeName?: string; mutate?: boolean }) {
+  const cur = o?.current ?? true
+  h.latestRec = { n, current: cur }
+  h.ctrl.onObservedReceiptChange(docId, n)
+  if (o?.mutate ?? true) h.ctrl.onObservedMutation({ docId, receiptN: n, kind: o?.kind ?? 'visible', rawData, storeName: o?.storeName })
+  h.ctrl.onReceiptSettled({ n, current: cur, confirmed: o?.confirmed ?? cur, sealed: o?.sealed ?? true })
+}
+
+test('bg refresh point 2: completion outcomes', async () => {
+  const same = vDoc('same')
+  const cases: Array<[BgDocSnapshot, string, { current: boolean; confirmed: boolean; sealed: boolean }?, PushTapTargetResult?]> = [
+    [bgSrv({}, false), 'skip'],
+    [bgSrv({ user: 'other', text: 'x' }), 'skip'],
+    [bgSrv({ user: OWNER, hidden: true, text: 'x' }), 'skip'],
+    [bgSrv(same), 'skip', { current: true, confirmed: false, sealed: true }],
+    [bgSrv(same), 'skip', { current: false, confirmed: false, sealed: true }],
+    [bgSrv(same), 'skip', undefined, { kind: 'cancel' }],
+    [bgSrv(same), 'error', { current: true, confirmed: false, sealed: false }],
+    [bgSrv(same), 'no_change'],
+  ]
+  for (const [snap, want, st, loc] of cases) {
+    const h = await mkBg()
+    if (loc) h.setResolveTarget(() => loc)
+    const p = bgRun(h)
+    await flushMicrotasks()
+    expect(h.watches.length).toBe(1)
+    if (st) {
+      h.latestRec = { n: 2, current: st.current }
+      h.ctrl.onReceiptSettled({ n: 2, ...st })
+    }
+    h.watches[0].emit(snap)
+    h.ctrl.onSnapshotsInSync()
+    expect(await p).toEqual(bgEq(want))
+    expect(h.watches.every(w => w.unsubbed)).toBe(true)
+  }
+
+  for (const setup of [
+    (h: BgH) => { bgPut(h, 's-a'); bgPut(h, 's-b') },
+    (h: BgH) => bgPut(h, 's-p', { pending_create: true }),
+    (h: BgH) => { bgPut(h, 's-q'); h.hiddenIdx.quarantined.add('s-q') },
+  ]) {
+    const h = await mkBg()
+    setup(h)
+    expect(await bgRun(h)).toEqual(bgEq('skip'))
+    expect(h.watches.length).toBe(0)
+  }
+
+  for (const mutate of [
+    (h: BgH) => { bgPut(h, 's-a'); bgPut(h, 's-b') },
+    (h: BgH) => { h.hiddenIdx.byId.clear(); bgPut(h, 'store-2') },
+  ]) {
+    const [h, p] = await bgStart({ store: true })
+    const d = vDoc('updated')
+    bgLand(h, 2, 'todo-1', d)
+    mutate(h)
+    h.watches[0].emit(bgSrv(d))
+    h.watches[1].emit(bgSrv(sDoc('c')))
+    h.ctrl.onSnapshotsInSync()
+    expect(await p).toEqual(bgEq('skip'))
+  }
+})
+
+test('bg refresh point 3: blockers 2, 3 and 4 failing examples', async () => {
+  const h2a = await mkBg()
+  let s2a = 0
+  h2a.setHasBgBlocker(() => { if (++s2a === 2) h2a.clock.suspend(110); return false })
+  expect(await bgRun(h2a, 100)).toEqual(bgEq('timeout'))
+  expect(h2a.watches.length).toBe(0)
+
+  const h2b = await mkBg()
+  let scan2b = false
+  let tapScans = 0
+  h2b.setHasBlocker(() => { tapScans++; return false })
+  h2b.setHasBgBlocker(() => { if (scan2b) h2b.clock.suspend(110); return false })
+  const p2b = bgRun(h2b, 100)
+  await flushMicrotasks()
+  const d2b = vDoc('fresh')
+  bgLand(h2b, 2, 'todo-1', d2b)
+  h2b.watches[0].emit(bgSrv(d2b))
+  scan2b = true
+  h2b.ctrl.onSnapshotsInSync()
+  expect(await p2b).toEqual(bgEq('timeout'))
+  expect(tapScans).toBe(5)
+
+  for (const kind of ['off', 'err'] as const) {
+    const [h, p] = await bgStart(undefined, 100)
+    h.clock.suspend(101)
+    if (kind === 'off') h.ctrl.onOffline()
+    else h.watches[0].err()
+    expect(await p).toEqual(bgEq('timeout'))
+  }
+  const h2d = await mkBg()
+  h2d.hiddenIdx.byId.set('s1', { get name(): string { throw new Error('boom') }, id: 's1' })
+  expect(await bgRun(h2d, 100)).toEqual(bgEq('error'))
+
+  const h3 = await mkBg()
+  const g3 = deferred<unknown>()
+  h3.setOnBridge(() => g3.promise)
+  const p3 = bgRun(h3)
+  await flushMicrotasks()
+  expect([h3.ctrl.isBgObserving(), h3.ctrl.isWatchingBgDoc('todo-1')]).toEqual([false, false])
+  const pre = vDoc('pre')
+  bgLand(h3, 2, 'todo-1', pre)
+  g3.resolve({ id: 'todo-1' })
+  await flushMicrotasks()
+  expect([h3.ctrl.isBgObserving(), h3.ctrl.isWatchingBgDoc('todo-1'), h3.ctrl.isWatchingBgDoc('other')]).toEqual([true, true, false])
+  h3.watches[0].emit(bgSrv(pre))
+  h3.ctrl.onSnapshotsInSync()
+  expect(await p3).toEqual(bgEq('no_change'))
+
+  const [h4a, p4a] = await bgStart({ store: true })
+  const docA = vDoc('A')
+  h4a.watches[0].emit(bgSrv(docA))
+  bgLand(h4a, 2, 'todo-1', docA)
+  bgLand(h4a, 3, 'todo-1', docA, { current: false, confirmed: false, mutate: false })
+  h4a.ctrl.onObservedMutation({ docId: 'todo-1', receiptN: 2, kind: 'visible', rawData: docA })
+  h4a.latestRec = { n: 4, current: true }
+  h4a.ctrl.onReceiptSettled({ n: 4, current: true, confirmed: true, sealed: true })
+  h4a.watches[1].emit(bgSrv(sDoc('same')))
+  h4a.ctrl.onSnapshotsInSync()
+  expect(await p4a).toEqual(bgEq('no_change'))
+
+  const [h4b, p4b] = await bgStart({ store: true })
+  h4b.setStoreVisible(() => false)
+  const sr = sDoc('new-store')
+  h4b.watches[0].emit(bgSrv(vDoc('old')))
+  h4b.watches[1].emit(bgSrv(sr))
+  bgLand(h4b, 2, 'store-1', sr, { kind: 'hidden', storeName: 'global_store_todo-1' })
+  h4b.ctrl.onSnapshotsInSync()
+  expect(await p4b).toEqual(bgEq('no_change'))
+})
+
+test('bg refresh point 4a: held positive (both orders) and stale negative', async () => {
+  const nv = vDoc('new-visible')
+  const h1 = await mkBg()
+  let done1: unknown = null
+  const p1 = bgRun(h1).then(r => (done1 = r))
+  await flushMicrotasks()
+  h1.watches[0].emit({ exists: true, fromCache: true, hasPendingWrites: false, data: nv })
+  h1.watches[0].emit({ exists: true, fromCache: false, hasPendingWrites: true, data: nv })
+  expect(h1.watches[0].unsubbed).toBe(false)
+  h1.watches[0].emit(bgSrv(nv))
+  expect(h1.watches[0].unsubbed).toBe(true)
+  h1.latestRec = { n: 2, current: true }
+  h1.ctrl.onObservedReceiptChange('todo-1', 2)
+  h1.ctrl.onSnapshotsInSync()
+  await flushMicrotasks()
+  expect(done1).toBeNull()
+  h1.ctrl.onObservedMutation({ docId: 'todo-1', receiptN: 2, kind: 'visible', rawData: nv })
+  h1.ctrl.onReceiptSettled({ n: 2, current: true, confirmed: true, sealed: true })
+  await p1
+  expect(done1).toEqual(bgEq('applied'))
+
+  const [h2, p2] = await bgStart({ store: true })
+  const ns = sDoc('store-v2')
+  bgLand(h2, 2, 'store-1', ns, { kind: 'hidden', storeName: 'global_store_todo-1' })
+  bgLand(h2, 3, 'unrelated-9', {}, { mutate: false })
+  h2.watches[0].emit(bgSrv(vDoc('same')))
+  h2.watches[1].emit(bgSrv(ns))
+  h2.ctrl.onSnapshotsInSync()
+  expect(await p2).toEqual(bgEq('applied'))
+  expect(h2.watches.every(w => w.unsubbed)).toBe(true)
+
+  const [h3, p3] = await bgStart()
+  h3.watches[0].emit(bgSrv(nv))
+  h3.kdfGen = 2
+  h3.ctrl.onSnapshotsInSync()
+  expect(await p3).toEqual(bgEq('cancelled'))
+  expect(h3.watches.every(w => w.unsubbed)).toBe(true)
+
+  const [h4, p4] = await bgStart()
+  bgLand(h4, 2, 'todo-1', vDoc('other'))
+  h4.watches[0].emit(bgSrv(nv))
+  h4.ctrl.onSnapshotsInSync()
+  expect(await p4).toEqual(bgEq('no_change'))
+})
+
+test('bg refresh point 4b: hostile IDs, args, vetoes, host errors, and held races', async () => {
+  const logs: unknown[][] = []
+  const ow = console.warn
+  const oe = console.error
+  console.warn = (...a: unknown[]) => { logs.push(a) }
+  console.error = (...a: unknown[]) => { logs.push(a) }
+  try {
+    const replies: Array<[unknown, string]> = [
+      ...['a/b', '../x', '', 'a'.repeat(65), 'a\nb', 123, {}].map(id => [{ id }, 'error'] as [unknown, string]),
+      [{ id: 'todo-1', extra: 1 }, 'error'], [{ id: null }, 'skip'],
+      [{ error: 'denied' }, 'skip'], [{ error: 'busy' }, 'skip'], [{ error: 'unavailable' }, 'skip'],
+      [{ error: 'cancelled' }, 'cancelled'], [{ error: 'failed' }, 'error'],
+    ]
+    for (const [reply, want] of replies) {
+      const h = await mkBg()
+      h.setOnBridge(() => Promise.resolve(reply))
+      expect(await bgRun(h)).toEqual(bgEq(want))
+      expect(h.watches.length).toBe(0)
+    }
+    const hRej = await mkBg()
+    hRej.setOnBridge(() => Promise.reject(new Error('bridge')))
+    expect(await bgRun(hRej)).toEqual(bgEq('error'))
+    expect(logs).toEqual([])
+  } finally {
+    console.warn = ow
+    console.error = oe
+  }
+
+  const hm = await mkBg()
+  const w = hm.clock.wallMs
+  const badArgs: Array<[unknown, unknown, number, unknown]> = [
+    ['bad-id', bgExp(hm.clock), 0, bgEq('skip', null)],
+    [ID1, bgExp(hm.clock), 1, bgEq('skip')],
+    [ID1, { ...bgExp(hm.clock), x: 1 }, 0, bgEq('skip')],
+    [ID1, { expiresAtMs: w + 1000, budgetMs: 0 }, 0, bgEq('skip')],
+    [ID1, { expiresAtMs: w + 1000, budgetMs: 4001 }, 0, bgEq('skip')],
+    [ID1, { expiresAtMs: w, budgetMs: 1000 }, 0, bgEq('timeout')],
+    [ID1, { expiresAtMs: w + 4001, budgetMs: 4000 }, 0, bgEq('skip')],
+  ]
+  for (const [aid, ex, extra, want] of badArgs) expect(await hm.ctrl.runBackgroundRefresh(aid, ex, extra)).toEqual(want)
+  expect(hm.counts.takeBackgroundTarget).toBe(0)
+
+  const vetoes: Array<(h: BgH) => void> = [
+    h => { h.pageHidden = false; h.pageVisible = true }, h => { h.online = false },
+    h => { h.syncActive = false }, h => { h.launchDone = false },
+    h => { h.notebookReady = false }, h => { h.inBlockedLifecycle = true },
+    h => { h.inSignOutOrDeparture = true }, h => { h.hasBlocker = true }, h => { h.hasBgBlocker = true },
+  ]
+  for (const v of vetoes) {
+    const h = await mkBg()
+    v(h)
+    expect(await bgRun(h)).toEqual(bgEq('skip'))
+    expect([h.counts.takeBackgroundTarget, h.watches.length]).toEqual([0, 0])
+  }
+  expect(await bgRun(await mkBg({ v: 1 }))).toEqual(bgEq('skip'))
+  const hTap = await mkBg()
+  hTap.setServerCheck(() => deferred<boolean>().promise)
+  hTap.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: bgTap(hTap.clock) }) : Promise.resolve({ error: 'denied' })))
+  hTap.pageHidden = false; hTap.pageVisible = true
+  void hTap.ctrl.pullTap()
+  await flushMicrotasks()
+  hTap.pageHidden = true; hTap.pageVisible = false
+  expect(await bgRun(hTap)).toEqual(bgEq('skip'))
+  expect(hTap.counts.takeBackgroundTarget).toBe(0)
+
+  const tapBr = (c: FakeClock, g?: ReturnType<typeof deferred<unknown>>) => (req: NativePushRequest) =>
+    req.op === 'takeBackgroundTarget' ? (g ? g.promise : Promise.resolve({ id: 'todo-1' }))
+      : req.op === 'takeTap' ? Promise.resolve({ tap: bgTap(c) })
+        : req.op === 'claimTap' ? Promise.resolve({ claimed: true }) : Promise.resolve({ error: 'denied' })
+
+  for (const stage of ['take', 'watch'] as const) {
+    const races: Array<[string, (h: BgH, g?: ReturnType<typeof deferred<unknown>>) => void, boolean?]> = [
+      ['timeout', h => h.clock.advance(3_000)],
+      ['cancelled', h => h.ctrl.onAccountDeparture()],
+      ['cancelled', h => h.ctrl.onPageDeparture()],
+      ['cancelled', (h, g) => { h.kdfGen = 2; if (g) g.resolve({ id: 'todo-1' }); else h.watches[0].emit(bgSrv(vDoc('x'))) }],
+      ['cancelled', h => { h.pageHidden = false; h.pageVisible = true; h.ctrl.onVisibilityChange() }],
+      ['skip', (h, g) => { h.hasBgBlocker = true; if (g) g.resolve({ id: 'todo-1' }); else h.watches[0].emit(bgSrv(vDoc('x'))) }],
+      ['cancelled', h => { h.pageHidden = false; h.pageVisible = true; void h.ctrl.pullTap() }, true],
+    ]
+    for (const [want, act, isTap] of races) {
+      const h = await mkBg()
+      const g = stage === 'take' ? deferred<unknown>() : undefined
+      h.setOnBridge(tapBr(h.clock, g))
+      const p = bgRun(h)
+      await flushMicrotasks()
+      expect(await h.ctrl.runBackgroundRefresh(ID2, bgExp(h.clock))).toEqual(bgEq('skip', ID2))
+      act(h, g)
+      await flushMicrotasks()
+      expect(await p).toEqual(bgEq(want))
+      if (stage === 'take') {
+        g!.resolve({ id: 'todo-1' })
+        await flushMicrotasks()
+        expect(h.watches.length).toBe(0)
+      } else {
+        expect(h.watches.every(w => w.unsubbed)).toBe(true)
+        h.watches[0].emit(bgSrv(vDoc('late')))
+        h.ctrl.onSnapshotsInSync()
+      }
+      if (isTap) expect([h.counts.takeTap, h.counts.claimTap, h.selectedIds]).toEqual([1, 1, ['local-todo-9']])
+      expect(h.clock.activeTimerCount()).toBe(0)
+    }
+  }
 })

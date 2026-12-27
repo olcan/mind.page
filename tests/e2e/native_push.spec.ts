@@ -2,7 +2,7 @@ import { expect, test, type BrowserContext, type Page } from '@playwright/test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import { inflateRawSync } from 'zlib'
-import { decryptWithSecret, importV1Key } from '../../src/crypto.js'
+import { decryptWithSecret, encryptV1Text, importV1Key } from '../../src/crypto.js'
 import {
   NATIVE_PUSH_FIELD,
   PUSH_MESSAGES,
@@ -196,6 +196,53 @@ async function installFirebaseSpies(target: Page | BrowserContext) {
                 },
               set(fn: (...args: unknown[]) => unknown) { rawTx = fn },
             })
+            const bgW: Array<{ path: string; serverSnaps: number; unsubbed: boolean }> = []
+            const bgH: Array<() => void> = []
+            const decQ: Array<() => void> = []
+            const bgSpy = {
+              watches: bgW, mode: 'pass', holdDec: false, heldDec: 0,
+              heldCount: () => bgH.length,
+              releaseW: () => { while (bgH.length) bgH.shift()!() },
+              releaseDec: () => { bgSpy.holdDec = false; while (decQ.length) decQ.shift()!() },
+            }
+            w.__bgSpy = bgSpy
+            let rawSnap: ((...a: unknown[]) => unknown) | undefined
+            Object.defineProperty(fs, 'onSnapshot', {
+              configurable: true, enumerable: true,
+              get: () => rawSnap && function (this: unknown, ref: { type?: string; path?: string }, ...rest: unknown[]) {
+                if (ref?.type !== 'document' || typeof ref?.path !== 'string' || !ref.path.startsWith('items/')) return rawSnap!.call(this, ref, ...rest)
+                const rec = { path: ref.path, serverSnaps: 0, unsubbed: false }
+                bgW.push(rec)
+                const next = rest[1] as ((s: { metadata?: { fromCache?: boolean; hasPendingWrites?: boolean } }) => void) | undefined
+                const wrap = (s: { metadata?: { fromCache?: boolean; hasPendingWrites?: boolean } }) => {
+                  if (!s?.metadata?.fromCache && !s?.metadata?.hasPendingWrites) {
+                    rec.serverSnaps++
+                    if (bgSpy.mode === 'withhold') return
+                  }
+                  next?.(s)
+                }
+                if (bgSpy.mode === 'hold') {
+                  let u: (() => void) | null = null
+                  let off = false
+                  bgH.push(() => { if (!off) u = rawSnap!.call(this, ref, rest[0], wrap, rest[2]) as () => void })
+                  return () => { off = true; rec.unsubbed = true; u?.() }
+                }
+                const u = rawSnap!.call(this, ref, rest[0], wrap, rest[2]) as () => void
+                return () => { rec.unsubbed = true; return u() }
+              },
+              set(fn: (...a: unknown[]) => unknown) { rawSnap = fn },
+            })
+            const dp = typeof SubtleCrypto !== 'undefined' ? SubtleCrypto.prototype : crypto?.subtle ? Object.getPrototypeOf(crypto.subtle) : null
+            if (!w.__decPatched && dp?.decrypt) {
+              w.__decPatched = true
+              const orig = dp.decrypt as SubtleCrypto['decrypt']
+              dp.decrypt = function (...args: Parameters<SubtleCrypto['decrypt']>) {
+                const p = orig.apply(this, args)
+                if (!bgSpy.holdDec) return p
+                bgSpy.heldDec++
+                return new Promise<ArrayBuffer>(resolve => { decQ.push(() => resolve(p)) })
+              }
+            }
           },
         })
         let au: Record<string, unknown> | undefined
@@ -974,9 +1021,10 @@ async function installFakePushV2Handler(
         }
       } catch {}
       let receiptTapId: string | null = null
+      let pendingBgTarget: { attemptId: string; id: string } | null = null
       const claimedTapIds: string[] = []
       const badgeRequests: unknown[] = []
-      const counts = { status: 0, enable: 0, refresh: 0, disable: 0, takeTap: 0, claimTap: 0, badReq: 0 }
+      const counts = { status: 0, enable: 0, refresh: 0, disable: 0, takeTap: 0, claimTap: 0, takeBackgroundTarget: 0, badReq: 0 }
 
       const authHandler = { postMessage: () => Promise.resolve({ error: 'cancelled' }) }
       const pushV2 = {
@@ -995,6 +1043,19 @@ async function installFakePushV2Handler(
               return Promise.resolve({ claimed: true })
             }
             return Promise.resolve({ claimed: false })
+          }
+          if (op === 'takeBackgroundTarget') {
+            if (keys.length !== 3 || keys[0] !== 'attemptId' || keys[1] !== 'op' || keys[2] !== 'uid' || req.uid !== expectedUid) {
+              counts.badReq++
+              return Promise.resolve({ error: 'denied' })
+            }
+            counts.takeBackgroundTarget++
+            if (mode === 'v2' && pendingBgTarget && pendingBgTarget.attemptId === req.attemptId) {
+              const id = pendingBgTarget.id
+              pendingBgTarget = null
+              return Promise.resolve({ id })
+            }
+            return Promise.resolve({ id: null })
           }
           if (op === 'badge') {
             badgeRequests.push(req)
@@ -1057,6 +1118,7 @@ async function installFakePushV2Handler(
           pendingTap = { tapId, id: itemId, enrollmentId: enrollmentId ?? mkId(1), tappedAtMs, expiresAtMs: tappedAtMs + 30_000 }
           window.dispatchEvent(new Event('mindpagepushtap'))
         },
+        queueBgTarget: (attemptId: string, itemId: string) => { pendingBgTarget = { attemptId, id: itemId } },
       }
     },
     {
@@ -1464,4 +1526,120 @@ test('two-window tap revocation: Window B stops push while Window A waits', asyn
     await restoreAdmin(snap)
   }
   expect(refusedDeletes, 'all created test items deleted cleanly on server').toBe(0)
+})
+
+test('background catch-up: visible edit, store-only transition, unchanged control, and withheld-direct credit pin', async ({ browser }) => {
+  const snap = await snapshotAdmin()
+  await seedAdminKdfProfile()
+  const key = await importV1Key(KEY_BYTES)
+  const ts = Date.now()
+  const tid = `push_bg_vis_${ts}`
+  const sid = `push_bg_st_${ts}`
+  const errs: string[] = []
+  let refused = 0
+  const itemDoc = (id: string) => firestore().collection('items').doc(id)
+  const enc = async (text: string, hidden = false) => ({
+    user: ADMIN.uid, ...(hidden ? { hidden: true } : {}), time: ts, text: null, attr: null,
+    cipher: await encryptV1Text(JSON.stringify({ text, attr: null }), key),
+  })
+  const encSt = (item: Record<string, unknown>) => enc(JSON.stringify({ name: `global_store_${tid}`, item }), true)
+  type Spy = { watches: Array<{ path: string; serverSnaps: number; unsubbed: boolean }>; mode: string; holdDec: boolean; heldDec: number; heldCount: () => number; releaseW: () => void; releaseDec: () => void }
+  type BgItem = { text?: string; _global_store?: { _agent?: unknown } } | null
+  type BgSt = { done: boolean; reply: unknown; text?: string | null; agent?: unknown; cur?: boolean }
+  type W = Omit<TapTestWin, '__pushV2Fake'> & {
+    _push_bg_refresh_v1?: (a: string, e: { expiresAtMs: number; budgetMs: number }) => Promise<unknown>
+    __pushIdle?: () => boolean; __e2e_server_reads?: string[]; __bgSpy?: Spy; __bgState?: BgSt
+    __pushV2Fake?: { counts: () => Record<string, number>; queueBgTarget: (a: string, id: string) => void }
+  }
+  const T = { timeout: 15_000 }
+  const wantW = [[`items/${tid}`, true, true], [`items/${sid}`, true, true]]
+  const ag1 = { state: 'running', step: 1 }
+  const ag2 = { state: 'blocked', step: 2 }
+  try {
+    await itemDoc(tid).set(await enc('#bg_catchup old'))
+    await itemDoc(sid).set(await encSt({ _agent: ag1 }))
+    const ctx = await browser.newContext()
+    const page = await ctx.newPage()
+    page.on('pageerror', e => errs.push(e.message))
+    await installFirebaseSpies(page)
+    await installFakePushV2Handler(page, { initialState: 'ready', enrollmentIdIndex: 51 })
+    await openUnlockedAdminAtRoot(page)
+    await expect.poll(() => page.evaluate(() => {
+      const w = window as W
+      return [w._launch_fragment_done, w._server_current, w.__pushIdle?.(), typeof w._push_bg_refresh_v1]
+    }), { timeout: 20_000 }).toEqual([true, true, true, 'function'])
+    const local = () => page.evaluate(id => {
+      const it = window._item(id, true) as unknown as BgItem
+      return { done: (window as W).__bgState?.done ?? false, text: it?.text ?? null, agent: it?._global_store?._agent ?? null, cur: !!window._server_current }
+    }, tid)
+    await expect.poll(local, T).toEqual({ done: false, text: '#bg_catchup old', agent: ag1, cur: true })
+    const beforeNav = await page.evaluate(() => ({ idx: (window as W)._history_index ?? 0, q: (window as W)._mindboxApplied ?? '' }))
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { get: () => 'hidden', configurable: true })
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    const startBg = (aid: string, mode: string, ms: number) =>
+      page.evaluate(([id, t, m, b]) => {
+        const w = window as W
+        w.__bgSpy!.watches.length = 0; w.__bgSpy!.mode = m; w.__bgSpy!.heldDec = 0
+        w.__pushV2Fake!.queueBgTarget(id, t)
+        const st: BgSt = { done: false, reply: null }
+        w.__bgState = st
+        void w._push_bg_refresh_v1!(id, { expiresAtMs: Date.now() + b, budgetMs: b }).then(r => {
+          const it = window._item(t, true) as unknown as BgItem
+          Object.assign(st, { done: true, reply: r, text: it?.text ?? null, agent: it?._global_store?._agent ?? null, cur: !!w._server_current })
+        })
+      }, [aid, tid, mode, ms] as const)
+
+    const runHeld = async (aid: string, write: () => Promise<void>, held: { text: string; agent: unknown }, after: { text: string; agent: unknown }, outcome = 'applied') => {
+      await startBg(aid, 'hold', 4_000)
+      await expect.poll(() => page.evaluate(() => [(window as W).__bgSpy!.heldCount(), (window as W).__pushIdle?.()]), T).toEqual([2, true])
+      await page.evaluate(() => { (window as W).__bgSpy!.holdDec = true })
+      await write()
+      await expect.poll(() => page.evaluate(() => (window as W).__bgSpy!.heldDec), T).toBeGreaterThanOrEqual(1)
+      await page.evaluate(() => (window as W).__bgSpy!.releaseW())
+      await expect.poll(() => page.evaluate(() => (window as W).__bgSpy!.watches.map(x => [x.path, x.serverSnaps >= 1, x.unsubbed])), T).toEqual(wantW)
+      expect(await local()).toEqual({ done: false, cur: false, ...held })
+      await page.evaluate(() => (window as W).__bgSpy!.releaseDec())
+      await expect.poll(() => page.evaluate(() => (window as W).__bgState), T).toEqual({
+        done: true, reply: { attemptId: aid, outcome }, cur: true, ...after,
+      })
+    }
+
+    await runHeld(makeSentinelId(61), async () => { await itemDoc(tid).set(await enc('#bg_catchup new')) }, { text: '#bg_catchup old', agent: ag1 }, { text: '#bg_catchup new', agent: ag1 })
+    await runHeld(makeSentinelId(62), async () => { await itemDoc(sid).set(await encSt({ _agent: ag2 })) }, { text: '#bg_catchup new', agent: ag1 }, { text: '#bg_catchup new', agent: ag2 })
+    const same = { text: '#bg_catchup new', agent: ag2 }
+    await runHeld(makeSentinelId(65), async () => { await itemDoc(tid).set(await enc(same.text)) }, same, same, 'no_change')
+
+    const a3 = makeSentinelId(63)
+    await startBg(a3, 'pass', 4_000)
+    await expect.poll(() => page.evaluate(() => (window as W).__bgState?.done), T).toBe(true)
+    expect(await page.evaluate(([t, s]) => {
+      const w = window as W
+      return {
+        reply: w.__bgState?.reply,
+        watches: w.__bgSpy!.watches.map(x => [x.path, x.serverSnaps >= 1, x.unsubbed]),
+        nav: { idx: w._history_index ?? 0, q: w._mindboxApplied ?? '' },
+        badReads: (w.__e2e_server_reads ?? []).filter(p => p === `items/${t}` || p === `items/${s}`),
+        takes: w.__pushV2Fake!.counts().takeBackgroundTarget,
+      }
+    }, [tid, sid] as const)).toEqual({ reply: { attemptId: a3, outcome: 'no_change' }, watches: wantW, nav: beforeNav, badReads: [], takes: 4 })
+
+    // Credit pin: withholding direct server result must never report applied even when ordinary application succeeds
+    const a4 = makeSentinelId(64)
+    await startBg(a4, 'withhold', 1_200)
+    await expect.poll(() => page.evaluate(() => (window as W).__bgSpy!.watches.length), T).toBe(2)
+    await itemDoc(tid).set(await enc('#bg_catchup withheld'))
+    await expect.poll(() => page.evaluate(() => (window as W).__bgState), T).toEqual({
+      done: true, reply: { attemptId: a4, outcome: 'timeout' }, text: '#bg_catchup withheld', agent: ag2, cur: true,
+    })
+    expect(await page.evaluate(() => (window as W).__bgSpy!.watches.map(x => [x.path, x.serverSnaps >= 1, x.unsubbed]))).toEqual(wantW)
+
+    await ctx.close()
+    expect(errs).toEqual([])
+  } finally {
+    for (const id of [tid, sid]) await itemDoc(id).delete().catch(() => { refused++ })
+    await restoreAdmin(snap)
+  }
+  expect(refused).toBe(0)
 })

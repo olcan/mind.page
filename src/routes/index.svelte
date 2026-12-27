@@ -131,6 +131,7 @@
     createNativePushController, formatPushStatus, parsePushCommand, readNativePushBridge,
     type PushTapTargetResult,
   } from '../native_push'
+  import { NATIVE_PUSH_BG_REFRESH_FN } from '../native_push_bg'
   import { createShellSwipeController, type NavigationLike, type RouteSwipeRefusal, type SwipeCueView } from '../shell_swipe'
   import {
     HAPTICS_MESSAGES, createHapticGlobal, installHaptics, parseHapticsCommand,
@@ -6195,6 +6196,7 @@
       if (ios || android) completePendingFocus()
     }
     lastChangeController.onVisibilityChange()
+    pushController.onVisibilityChange()
     if (document.visibilityState == 'visible') pushController.onVisibleReturn()
     if (!instance) {
       if (document.visibilityState != 'hidden') wakeTrial?.onVisibleReturn()
@@ -6264,6 +6266,7 @@
     resumeSchedule.invalidate() // a pending attempt's read can only fail or time out now; the check stays
     wakeNudge.cancel()
     syncSign.setOnline(false)
+    pushController.onOffline()
   }
   // exposed for a tethered console: the probe for a hide of the given length, whatever the
   // visibility events said; window._probe_timeout_ms shortens the deadline (the lifecycle rows)
@@ -6984,6 +6987,7 @@
       window.removeEventListener(NATIVE_PUSH_TAP_EVENT, onNativePushTap)
       window.removeEventListener(NATIVE_PUSH_BADGE_EVENT, onNativePushBadge)
       delete window['_push_badge']
+      delete window[NATIVE_PUSH_BG_REFRESH_FN]
     }
     wakeTrial?.clear()
     pushController.onPageDeparture()
@@ -7967,6 +7971,22 @@
       !!document.getElementById(SCROLLER_CHOOSER_ID)
     )
   }
+  function hasBackgroundBlocker(): boolean {
+    return (
+      hasPendingUnloadWork() ||
+      saveTasks.count() > 0 ||
+      serverOpsInFlight > 0 ||
+      pushProfileReadsInFlight > 0 ||
+      deferredRemoteChanges.size > 0 ||
+      items.some(item => !!item.remoteConflict || item.pendingRemoteBase != null)
+    )
+  }
+  function isBgStoreVisibleOnOwner(savedId: string, storeId: string): boolean {
+    const name = 'global_store_' + savedId
+    const w = hiddenIndex().byName.get(name)
+    const local = items[indexFromId.get(tempIdFromSavedId.get(savedId) ?? savedId) ?? -1]
+    return !!w && w.id === storeId && !!local && local.global_store !== undefined && _.isEqual(local.global_store, w.item ?? {})
+  }
   function resolveNativeTapTarget(savedId: string): PushTapTargetResult {
     if (hiddenIndex().byId.has(savedId) || deletedSavedIds.has(savedId)) return { kind: 'cancel' }
     const mappedId = tempIdFromSavedId.get(savedId) ?? savedId
@@ -8018,8 +8038,23 @@
     serverConfirmed: () => window['_server_confirmed'] === true,
     serverCurrent: () => window['_server_current'] === true,
     pageVisible: () => isClient && document.visibilityState === 'visible',
+    pageHidden: () => isClient && document.visibilityState === 'hidden',
+    online: () => isClient && navigator.onLine === true,
+    syncActive: () => !!unsubscribeItems && !ingressStopped && !window['_disable_sync'] && !!instanceId && !isNativeGuarded() && !activationPromptActive && !encryptionErrorActive,
     serverCheck: () => (typeof window['_server_check'] === 'function' ? Promise.resolve(window['_server_check']()) : Promise.resolve(false)),
     hasDraftOrEditorOrModal: hasTapBlocker,
+    hasBackgroundBlocker,
+    latestReceipt: () => latestReceipt,
+    hiddenIndex: () => hiddenIndex(),
+    rawEqual: (a, b) => _.isEqual(a, b),
+    isStoreVisibleOnOwner: isBgStoreVisibleOnOwner,
+    watchItemDoc: (docId, onSnap, onErr) =>
+      onSnapshot(
+        doc(getFirestore(firebase), 'items', docId),
+        { includeMetadataChanges: true },
+        s => onSnap({ exists: s.exists(), fromCache: !!s.metadata?.fromCache, hasPendingWrites: !!s.metadata?.hasPendingWrites, data: s.exists() ? (s.data() as Record<string, unknown>) : undefined }),
+        onErr,
+      ),
     resolveTapTarget: resolveNativeTapTarget,
     selectTapTarget: selectItemAsTap,
     inBlockedLifecycle: () =>
@@ -8059,6 +8094,12 @@
     window.addEventListener(NATIVE_PUSH_BADGE_EVENT, onNativePushBadge)
     if (readNativePushBridge(window, fixed)?.version === 2) {
       window['_push_badge'] = (source?: () => unknown) => pushController.setBadgeSource(source)
+      Object.defineProperty(window, NATIVE_PUSH_BG_REFRESH_FN, {
+        value: (...args: unknown[]) => pushController.runBackgroundRefresh(args[0], args[1], args.length - 2),
+        writable: false,
+        configurable: true,
+        enumerable: false,
+      })
     }
   }
   onMount(() => {
@@ -13111,15 +13152,17 @@
       if (outcome == 'seal' && confirmsServer) void lease.done.then(markServerConfirmed)
       // THE LIVE SIGNAL rides the same turn: a sealed server receipt raises it once its ordered
       // effect is consumed, unless a newer receipt or a stop came first (src/live_signal.ts)
-      if (outcome == 'seal' && receipt.current)
-        void lease.done.then(() => {
-          if (!raisesLiveSignal({ applied: receipt, latest: latestReceipt, stopped: ingressStopped })) return
+      void lease.done.then(() => {
+        const sealedOk = outcome == 'seal' && !ingressStopped
+        if (sealedOk && receipt.current && raisesLiveSignal({ applied: receipt, latest: latestReceipt, stopped: ingressStopped })) {
           window['_server_current'] = true
           syncSign.onApplied(receipt, confirmsServer)
           pushController.onTapStateChange()
           pushController.onCurrentSnapshot()
           if (confirmsServer) hiddenPersistence.retryUnavailable()
-        })
+        }
+        pushController.onReceiptSettled({ n: receipt.n, current: receipt.current, confirmed: confirmsServer, sealed: sealedOk })
+      })
       if (wakeTrace && receipt.current)
         void lease.done.then(() => {
           noteWake(t => t.onServerApplied(receipt.n, outcome == 'seal' && !ingressStopped))
@@ -14732,7 +14775,7 @@
               // unwrapped: a server check must not inflate serverOpsInFlight or hold wakeNudge restarts;
               // doc(collection(db, 'items')) allocates a fresh random id per call without writing
               ask: () => rawGetDocFromServer(doc(collection(db, 'items'))),
-              onSnapshotsInSync: cb => (syncInSyncUnsub = onSnapshotsInSync(db, () => { try { cb() } finally { syncSign.onSnapshotsInSync() } })),
+              onSnapshotsInSync: cb => (syncInSyncUnsub = onSnapshotsInSync(db, () => { try { cb() } finally { try { syncSign.onSnapshotsInSync() } finally { pushController.onSnapshotsInSync() } } })),
             })
           }
           onSnapshot(
@@ -14844,6 +14887,35 @@
         // replayDeferredRemoteChange once a local write settles (hence the component-scope ref)
         // applies a live delivery and, ONLY on success, supersedes any deferral for that document
         // (see supersedingApplier in src/reconcile.ts, where the ordering is pinned)
+        let activeBgApplyObs: { receiptN: number; rawData?: Record<string, unknown> } | null = null
+        const applyWithBgObs = (obs: { receiptN: number; rawData?: Record<string, unknown> } | null, fn: () => void): undefined => {
+          if (!obs) {
+            fn()
+            return undefined
+          }
+          const prev = activeBgApplyObs
+          activeBgApplyObs = obs
+          try { fn() } finally { activeBgApplyObs = prev }
+          return undefined
+        }
+        const noteBgHidden = (docId: string, wrapper: HiddenWrapper, published: boolean) => {
+          if (!activeBgApplyObs?.rawData || !published) return
+          try {
+            const ownerId = wrapper.name.startsWith('global_store_') ? wrapper.name.slice('global_store_'.length) : ''
+            if (ownerId && isBgStoreVisibleOnOwner(ownerId, docId)) {
+              pushController.onObservedMutation({ docId, receiptN: activeBgApplyObs.receiptN, kind: 'hidden', rawData: activeBgApplyObs.rawData, storeName: wrapper.name })
+            }
+          } catch {}
+        }
+        const noteBgVisible = (docId: string) => {
+          if (!activeBgApplyObs?.rawData) return
+          try {
+            pushController.onObservedMutation({ docId, receiptN: activeBgApplyObs.receiptN, kind: 'visible', rawData: activeBgApplyObs.rawData })
+          } catch {}
+        }
+        const noteBgRemoval = (docId: string, receiptN: number) => {
+          try { pushController.onObservedRemoval(docId, receiptN) } catch {}
+        }
         const applyRemoteChangeAndSupersede = supersedingApplier(
           (change, doc, savedItem, releaseSeq?: number) => applyRemoteChange(change, doc, savedItem, releaseSeq),
           deferredRemoteChanges
@@ -14864,6 +14936,7 @@
           if (!indexFromId.has(tempIdFromSavedId.get(doc.id) ?? doc.id)) return
           console.warn(`item ${doc.id} became hidden; removing its visible representation`)
           applyRemoteChange({ type: 'removed' }, doc, { hidden: false, text: '' })
+          noteBgRemoval(doc.id, latestReceipt.n)
           return undefined
         }
         // confirmation's registerTargetRow reaches the SAME operation by id (it has a wrapper, not
@@ -14903,7 +14976,10 @@
                       if (warning) console.warn(warning)
                       // an IGNORED delivery (a quarantined duplicate) must not drive downstream
                       // effects either — those reach checkFocus and the owner's store
-                      if (applied) hiddenItemChangedRemotely(wrapper.name, change.type)
+                      if (applied) {
+                        const published = hiddenItemChangedRemotely(wrapper.name, change.type)
+                        noteBgHidden(doc.id, wrapper, published)
+                      }
                       releaseFixedRemovalHold(doc.id, releaseSeq)
                       return
                     }
@@ -14938,17 +15014,20 @@
                     if (deletedSavedIds.size > 0) deletedSavedIds.delete(doc.id)
                     requestHiddenCleanup() // an arriving owner can un-orphan a retained store
                     releaseFixedRemovalHold(doc.id, releaseSeq)
+                    noteBgVisible(doc.id)
                   } else if (effectiveType == 'removed') {
                     if (savedItem.hidden) {
                       // NOTE: a miss is fine: hasPendingWrites can be false for local deletes,
                       // see https://stackoverflow.com/q/54884508
                       const { removed } = removeHidden(hiddenIndex(), doc.id)
                       if (removed) hiddenItemChangedRemotely(removed.name, change.type)
+                      if (activeBgApplyObs) noteBgRemoval(doc.id, activeBgApplyObs.receiptN)
                       releaseFixedRemovalHold(doc.id, releaseSeq)
                       return
                     }
                     // NOTE: remote remove is similar to deleteItem
                     // NOTE: document may be under temporary id if it was added locally
+                    if (activeBgApplyObs) noteBgRemoval(doc.id, activeBgApplyObs.receiptN)
                     noteDeletedSavedId(doc.id)
                     let index = indexFromId.get(tempIdFromSavedId.get(doc.id) ?? doc.id)
                     if (index === undefined) {
@@ -14997,7 +15076,10 @@
                       if (!wrapper) return // quarantined
                       const { warning, applied } = applyRemoteModified(hiddenIndex(), wrapper)
                       if (warning) console.warn(warning)
-                      if (applied) hiddenItemChangedRemotely(wrapper.name, change.type) // see above
+                      if (applied) {
+                        const published = hiddenItemChangedRemotely(wrapper.name, change.type) // see above
+                        noteBgHidden(doc.id, wrapper, published)
+                      }
                       releaseFixedRemovalHold(doc.id, releaseSeq)
                       return
                     }
@@ -15006,6 +15088,14 @@
                     let index = indexFromId.get(tempIdFromSavedId.get(doc.id) ?? doc.id)
                     if (index === undefined) return // nothing to modify
                     let item = items[index]
+                    const bgVisibleMutated =
+                      !!activeBgApplyObs?.rawData &&
+                      (item.time !== savedItem.time ||
+                        item.savedTime !== savedItem.time ||
+                        item.text !== savedItem.text ||
+                        item.savedText !== savedItem.text ||
+                        !_.isEqual(item.attr, savedItem.attr) ||
+                        !_.isEqual(item.savedAttr, savedItem.attr))
                     // decided BEFORE the text is replaced: an attribute-only remote update keeps the
                     // tab's transient mark (its overwrite protection), a remote edit clears it.
                     // for an open editor, the merge base is the last text shared with the server
@@ -15053,6 +15143,7 @@
                     if (shiftStamp) shiftHost?.active?.afterRemoteStamp(shiftStamp)
                     // reset preview hash to prevent warning when previews are synced across tabs
                     delete item.local_store?._preview_hash
+                    if (bgVisibleMutated) noteBgVisible(doc.id)
                   }
         }
 
@@ -15133,6 +15224,7 @@
             // the live signal drops at every receipt (see its declaration and src/live_signal.ts);
             // the receipt this lease will report its application for is captured below
             latestReceipt = receiveSnapshot(latestReceipt, facts.fromCache)
+            const snapReceipt = latestReceipt
             window['_server_current'] = false
             syncSign.onReceipt(latestReceipt)
             // the sync facts (see onVisibilityChange): the time of the last snapshot that satisfied
@@ -15341,6 +15433,13 @@
             // read once HERE, and iterated in lockstep with the allocated records below (the
             // decision above reads its own length separately, before this branch)
             const changes: DocumentChange[] = snapshot.docChanges()
+            try {
+              if (pushController.isBgObserving()) {
+                for (const c of changes) {
+                  if (pushController.isWatchingBgDoc(c.doc.id)) pushController.onObservedReceiptChange(c.doc.id, snapReceipt.n)
+                }
+              }
+            } catch {}
             // ONE RECEIPT STEP (see receiveChanges in src/hidden_delivery.ts): admission decided
             // per change, every record allocated in the same order, and each change BOUND to its
             // own record, captured boundary and needsEvidence bit — the helper owns the
@@ -15409,6 +15508,16 @@
               }
               if (ingressStopped) return // sticky, rechecked after every real await
               const doc = change.doc
+              let bgObs: { receiptN: number; rawData?: Record<string, unknown> } | null = null
+              try {
+                if (pushController.isWatchingBgDoc(doc.id)) {
+                  if (!facts.fromCache && !facts.hasPendingWrites && !doc.metadata.fromCache && !doc.metadata.hasPendingWrites && change.type !== 'removed') {
+                    bgObs = { receiptN: snapReceipt.n, rawData: doc.data() as Record<string, unknown> }
+                  } else if (change.type === 'removed') {
+                    bgObs = { receiptN: snapReceipt.n }
+                  }
+                }
+              } catch {}
               const couldBeHidden = !!doc.data().hidden // plaintext field, readable without decrypt
                 // a change that cannot be decrypted is logged and skipped: it must not break the
                 // chain for later snapshots (destructive reconciliation stays init-gated)
@@ -15489,11 +15598,17 @@
                           }
                         : undefined,
                       removeVisibleForHidden: snap => removeVisibleForHidden(snap as { id: string }),
-                      applyUnified: (applyChange, snap, item) =>
-                        void applyRemoteChangeAndSupersede(applyChange, snap as { id: string }, item, snapshotSeq),
-                      removeHiddenRecord: () => ({
-                        droppedName: removeHidden(hiddenIndex(), doc.id).removed?.name,
-                      }),
+                      applyUnified: (applyChange, snap, item) => {
+                        if (bgObs && snap !== doc) noteBgRemoval(doc.id, bgObs.receiptN)
+                        return applyWithBgObs(
+                          bgObs && snap === doc ? bgObs : null,
+                          () => void applyRemoteChangeAndSupersede(applyChange, snap as { id: string }, item, snapshotSeq),
+                        )
+                      },
+                      removeHiddenRecord: () => {
+                        if (bgObs) noteBgRemoval(doc.id, bgObs.receiptN)
+                        return { droppedName: removeHidden(hiddenIndex(), doc.id).removed?.name }
+                      },
                       hiddenChanged: (name, changeType) => void hiddenItemChangedRemotely(name, changeType),
                       markCleanupPending: () => void (hiddenCleanupPending = true),
                       // an evidence failure logs its ORIGINAL cause here, then rethrows and is
@@ -15534,7 +15649,7 @@
                     `${change.type} '${savedItem!.text.split('\n', 1)[0].slice(0, 40)}' (${doc.id})` +
                       `${doc.metadata.hasPendingWrites ? ' pending' : ''}`
                   )
-                  applyRemoteChangeAndSupersede(change, doc, savedItem, snapshotSeq)
+                  applyWithBgObs(bgObs, () => applyRemoteChangeAndSupersede(change, doc, savedItem, snapshotSeq))
                 })
             }
 
@@ -16911,7 +17026,7 @@
     // check window focus if "focus" hidden item is changed (added, modified, or removed)
     if (name == 'focus') {
       checkFocus()
-      return
+      return false
     }
 
     // re-render local item for which global_store_<id> is changed remotely
@@ -16927,7 +17042,7 @@
         // any other). a store added or modified for a missing item still warns
         if (change_type == 'removed') storePublisher.forgetOwner(name)
         else console.warn(`missing local item for remote-${change_type} hidden item ${name}`)
-        return
+        return false
       }
       // the owner's dependents re-render for EVERY applied delivery, before the two early returns
       // below: a local save invalidates only the owner (save_global_store), so its own echo (equal
@@ -16950,9 +17065,9 @@
         const delivered = hiddenItemsByName.get(name)?.item ?? {}
         if (storePublisher.overlayForeign(name, delivered))
           _item(id).invalidate_elem_cache({ force_render: true })
-        return
+        return false
       }
-      if (!storePublisher.applyDelivery(name)) return // equal to remembered baseline
+      if (!storePublisher.applyDelivery(name)) return false // equal to remembered baseline
 
       // invoke _on_global_store_change(id, true) on all listener (or self) items
       // NOTE: "deletions" of hidden item correspond to a change to empty store {}
@@ -16978,8 +17093,9 @@
 
       // invalidate element cache and force re-render, unless the owner rendered the change itself
       if (!rendered) _item(id).invalidate_elem_cache({ force_render: true })
-      return
+      return true
     }
+    return false
   }
 
   function itemAttrChanged(id, remote) {

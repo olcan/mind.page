@@ -9,6 +9,20 @@ import { isSharedOrigin } from './host.js'
 import { decodeKdfMetadata } from './kdf_profile.js'
 import type { KdfSessionKeys } from './kdf_session.js'
 import { encryptV1WithSession } from './kdf_writer.js'
+import type { HiddenIndex } from './hidden.js'
+import {
+  PUSH_BG_REFRESH_MAX_BUDGET_MS,
+  isPlainRecord,
+  resolveKnownStore,
+  validateWatchedDoc,
+  type BgObservedMutation,
+  type BgReceipt,
+  type BgReceiptSettlement,
+  type BgRefreshOutcome,
+  type BgRefreshReply,
+  type BgTakeTargetReply,
+  type BgWatchSubscribe,
+} from './native_push_bg.js'
 import { isAllowedNativeSignInUrl, isPromiseLike } from './signin_trial.js'
 
 export const NATIVE_PUSH_HANDLER = 'mindPagePushV1'
@@ -37,7 +51,7 @@ export type NativePushMode = (typeof NATIVE_PUSH_MODES)[number]
 export type NativePushErrorWord = (typeof NATIVE_PUSH_ERRORS)[number]
 export type NativePushBridgeVersion = 1 | 2
 export type NativePushV1Op = 'status' | 'enable' | 'refresh' | 'disable'
-export type NativePushV2Op = NativePushV1Op | 'takeTap' | 'claimTap' | 'badge'
+export type NativePushV2Op = NativePushV1Op | 'takeTap' | 'claimTap' | 'badge' | 'takeBackgroundTarget'
 export type NativePushOp = NativePushV2Op
 export type PushCommand = 'on' | 'off' | 'status' | 'invalid'
 export type PushAccountMatch = 'matched' | 'different' | 'absent' | 'Entry present, match unverified' | 'unverified'
@@ -45,6 +59,7 @@ export type NativePushRequest =
   | { readonly op: NativePushV1Op | 'takeTap'; readonly uid: string }
   | { readonly op: 'claimTap'; readonly uid: string; readonly tapId: string }
   | { readonly op: 'badge'; readonly uid: string; readonly count: number }
+  | { readonly op: 'takeBackgroundTarget'; readonly uid: string; readonly attemptId: string }
 export type NativePushHandler = { postMessage: (message: NativePushRequest) => unknown }
 export type NativePushBridge = { readonly version: NativePushBridgeVersion; readonly handler: NativePushHandler }
 export type NativePushTuple = { readonly enrollmentId: string; readonly token: string; readonly registeredAtMs: number }
@@ -72,6 +87,7 @@ export type NativePushV2EnableReply = { readonly ok: true; readonly tuple: Nativ
 export type NativePushV2RefreshReply = { readonly ok: true; readonly tuple: NativePushV2RefreshTuple } | PushReplyErr
 export type NativePushTakeTapReply = { readonly ok: true; readonly tap: NativePushTap | null } | PushReplyErr
 export type NativePushClaimTapReply = { readonly ok: true; readonly claimed: boolean } | PushReplyErr
+export type NativePushTakeBgTargetReply = BgTakeTargetReply
 export type PushStatusFormatOptions = { readonly mode?: NativePushMode | null; readonly accountMode?: NativePushMode | null; readonly suffix?: 'allow-settings' | 'stop-failed' }
 
 export const PUSH_MESSAGES = Object.freeze({
@@ -234,9 +250,10 @@ export function parseNativePushV2Reply(op: 'refresh', reply: unknown, nowMs: num
 export function parseNativePushV2Reply(op: 'disable', reply: unknown, nowMs: number): NativePushDisableReply
 export function parseNativePushV2Reply(op: 'takeTap', reply: unknown, nowMs: number): NativePushTakeTapReply
 export function parseNativePushV2Reply(op: 'claimTap', reply: unknown, nowMs: number): NativePushClaimTapReply
+export function parseNativePushV2Reply(op: 'takeBackgroundTarget', reply: unknown, nowMs: number): NativePushTakeBgTargetReply
 export function parseNativePushV2Reply(
   op: Exclude<NativePushV2Op, 'badge'>, reply: unknown, nowMs: number,
-): NativePushV2StatusReply | NativePushV2EnableReply | NativePushV2RefreshReply | NativePushDisableReply | NativePushTakeTapReply | NativePushClaimTapReply {
+): NativePushV2StatusReply | NativePushV2EnableReply | NativePushV2RefreshReply | NativePushDisableReply | NativePushTakeTapReply | NativePushClaimTapReply | NativePushTakeBgTargetReply {
   const err = parseErr(reply); if (err) return err
   if (op === 'status') {
     const rec = readPlainOwnData(reply, 2)
@@ -268,7 +285,40 @@ export function parseNativePushV2Reply(
     const one = readPlainOwnData(reply, 1)
     return one && typeof one.claimed === 'boolean' ? Object.freeze({ ok: true as const, claimed: one.claimed }) : MALFORMED
   }
+  if (op === 'takeBackgroundTarget') {
+    const one = readPlainOwnData(reply, 1)
+    if (!one || !hasOwn(one, 'id')) return MALFORMED
+    if (one.id === null) return Object.freeze({ ok: true as const, id: null })
+    return isValidPushItemId(one.id) ? Object.freeze({ ok: true as const, id: one.id }) : MALFORMED
+  }
   return MALFORMED
+}
+
+export function parseBgRefreshArgs(
+  attemptId: unknown,
+  expiry: unknown,
+  extraArgs: number,
+  nowWall: number,
+):
+  | { readonly ok: true; readonly attemptId: string; readonly expiresAtMs: number; readonly budgetMs: number }
+  | { readonly ok: false; readonly attemptId: string | null; readonly outcome: 'skip' | 'timeout' } {
+  if (!isValidEnrollmentId(attemptId)) return Object.freeze({ ok: false as const, attemptId: null, outcome: 'skip' as const })
+  if (extraArgs !== 0) return Object.freeze({ ok: false as const, attemptId, outcome: 'skip' as const })
+  const exp = readPlainOwnData(expiry, 2)
+  if (
+    !exp ||
+    typeof exp.expiresAtMs !== 'number' ||
+    !Number.isSafeInteger(exp.expiresAtMs) ||
+    exp.expiresAtMs <= 0 ||
+    typeof exp.budgetMs !== 'number' ||
+    !Number.isSafeInteger(exp.budgetMs) ||
+    exp.budgetMs <= 0 ||
+    exp.budgetMs > PUSH_BG_REFRESH_MAX_BUDGET_MS ||
+    !Number.isFinite(nowWall)
+  ) return Object.freeze({ ok: false as const, attemptId, outcome: 'skip' as const })
+  if (nowWall >= exp.expiresAtMs) return Object.freeze({ ok: false as const, attemptId, outcome: 'timeout' as const })
+  if (exp.expiresAtMs - nowWall > PUSH_BG_REFRESH_MAX_BUDGET_MS) return Object.freeze({ ok: false as const, attemptId, outcome: 'skip' as const })
+  return Object.freeze({ ok: true as const, attemptId, expiresAtMs: exp.expiresAtMs, budgetMs: exp.budgetMs })
 }
 
 const canonicalRecordV1 = (uid: string, enrollmentId: string, registeredAtMs: number, token: string): PushRecordV1 =>
@@ -352,6 +402,11 @@ export type PushControllerDeps = {
   notebookReady?: () => boolean; launchDone?: () => boolean
   serverConfirmed?: () => boolean; serverCurrent?: () => boolean; pageVisible?: () => boolean; serverCheck?: () => Promise<boolean>
   hasDraftOrEditorOrModal?: () => boolean; resolveTapTarget?: (savedId: string) => PushTapTargetResult; selectTapTarget?: (localId: string) => boolean
+  pageHidden?: () => boolean; online?: () => boolean; syncActive?: () => boolean
+  hasBackgroundBlocker?: () => boolean; latestReceipt?: () => BgReceipt
+  hiddenIndex?: () => HiddenIndex; watchItemDoc?: BgWatchSubscribe
+  rawEqual?: (a: unknown, b: unknown) => boolean
+  isStoreVisibleOnOwner?: (savedId: string, storeId: string) => boolean
 }
 
 type Binding = { readonly g: number; readonly doc: object; readonly bridge: NativePushBridge; readonly auth: { readonly currentUser?: { readonly uid?: string } | null }; readonly user: { readonly uid?: string } }
@@ -441,12 +496,26 @@ export function createNativePushController(deps: PushControllerDeps) {
   const clearTapWait = (wait: TapWait | null) => { if (!wait) return; clearT(wait.timer); wait.timer = undefined; if (activeTap === wait) activeTap = null }
   const cancelActiveTap = () => { tapEpoch++; clearTapWait(activeTap) }
   const endTapWait = (wait: TapWait) => { if (activeTap === wait) tapEpoch++; clearTapWait(wait) }
-  const noteTapCancel = () => { tapCancelSeq++; if (activeTap) cancelActiveTap() }
+  const noteTapCancel = () => {
+    tapCancelSeq++
+    cancelBg('cancelled')
+    if (activeTap) cancelActiveTap()
+  }
   const dropBadgeSource = () => {
     badgeSource = null
     badgeDirty = false
   }
-  const invalidateWork = () => { workEpoch++; tapPullEpoch++; activePull = null; trailingPull = null; cancelActiveTap(); wantPull = false; stop = null; seenReadyKeys = new WeakSet() }
+  const invalidateWork = () => {
+    workEpoch++
+    tapPullEpoch++
+    activePull = null
+    trailingPull = null
+    cancelBg('cancelled')
+    cancelActiveTap()
+    wantPull = false
+    stop = null
+    seenReadyKeys = new WeakSet()
+  }
 
   async function postBridge(bridge: NativePushBridge, req: NativePushRequest): Promise<{ ok: true; raw: unknown } | { ok: false }> {
     try {
@@ -498,6 +567,11 @@ export function createNativePushController(deps: PushControllerDeps) {
     if (bridge.version !== 2 || !isValidEnrollmentId(tapId)) return MALFORMED
     const r = await postBridge(bridge, { op: 'claimTap', uid: deps.ownerUid, tapId })
     return r.ok ? parseNativePushV2Reply('claimTap', r.raw, safeNow()) : MALFORMED
+  }
+  async function callTakeBackgroundTarget(bridge: NativePushBridge, attemptId: string): Promise<NativePushTakeBgTargetReply> {
+    if (bridge.version !== 2 || !isValidEnrollmentId(attemptId)) return MALFORMED
+    const r = await postBridge(bridge, { op: 'takeBackgroundTarget', uid: deps.ownerUid, attemptId })
+    return r.ok ? parseNativePushV2Reply('takeBackgroundTarget', r.raw, safeNow()) : MALFORMED
   }
 
   const isValidProfile = (data: Record<string, unknown> | undefined, expectedSalt: string | null): boolean => {
@@ -596,6 +670,7 @@ export function createNativePushController(deps: PushControllerDeps) {
 
   function runPull(B: Binding): Promise<void> {
     busy = true
+    cancelBg('cancelled')
     return (async () => {
       let handedOff = false
       try {
@@ -659,6 +734,7 @@ export function createNativePushController(deps: PushControllerDeps) {
       pump()
       if (busy || stop !== null) return PUSH_MESSAGES.busy
       busy = true; claimed = true
+      cancelBg('cancelled')
       const B = lease.B, statusReply = await callStatus(B.bridge)
       if (!live(B)) return null
       if (!('error' in statusReply) && statusReply.state === 'denied') { claimed = false; return await offFromOn(B) }
@@ -711,6 +787,7 @@ export function createNativePushController(deps: PushControllerDeps) {
       pump()
       if (busy || stop !== null) return PUSH_MESSAGES.busy
       busy = true; claimed = true
+      cancelBg('cancelled')
       const statusReply = await callStatus(B.bridge)
       if (!live(B)) return null
       if ('error' in statusReply) return fmtStatus('unknown', 'unverified')
@@ -754,6 +831,256 @@ export function createNativePushController(deps: PushControllerDeps) {
   const safeServerConfirmed = () => { try { return deps.serverConfirmed ? !!deps.serverConfirmed() : deps.pageReady() } catch { return false } }
   const safeServerCurrent = () => { try { return deps.serverCurrent ? !!deps.serverCurrent() : true } catch { return false } }
   const safePageVisible = () => { try { return deps.pageVisible ? !!deps.pageVisible() : true } catch { return false } }
+  const safePageHidden = () => { try { return deps.pageHidden ? !!deps.pageHidden() : false } catch { return false } }
+  const safeOnline = () => { try { return deps.online ? !!deps.online() : true } catch { return false } }
+  const safeSyncActive = () => { try { return deps.syncActive ? !!deps.syncActive() : deps.pageReady() } catch { return false } }
+  const safeHasBgBlocker = () => {
+    try { return safeHasBlocker() || (deps.hasBackgroundBlocker ? !!deps.hasBackgroundBlocker() : false) } catch { return true }
+  }
+  const safeLatestReceipt = (): BgReceipt => {
+    try {
+      const r = deps.latestReceipt?.()
+      return typeof r?.n === 'number' && Number.isFinite(r.n) ? { n: r.n, current: !!r.current } : { n: 0, current: false }
+    } catch { return { n: 0, current: false } }
+  }
+  const safeHiddenIndex = (): HiddenIndex | null => {
+    try { return deps.hiddenIndex ? deps.hiddenIndex() : null } catch { return null }
+  }
+  const safeRawEqual = (a: unknown, b: unknown) => {
+    try { return deps.rawEqual ? !!deps.rawEqual(a, b) : Object.is(a, b) } catch { return false }
+  }
+  const safeStoreVisible = (savedId: string, storeId: string) => {
+    try { return deps.isStoreVisibleOnOwner ? !!deps.isStoreVisibleOnOwner(savedId, storeId) : true } catch { return false }
+  }
+  const hasControlOrTap = () =>
+    isDeparted() || busy || stop !== null || stopFailedSticky || signOutStopInFlight || signOutStopConfirmed ||
+    activeTap !== null || tapPullInFlight || activePull !== null || trailingPull !== null
+
+  type BgWatch = { docId: string; hidden: boolean; valid: boolean; raw: Record<string, unknown> | undefined; unsub: (() => void) | null; closed: boolean }
+  type BgSlot = { receiptN: number; raw: Record<string, unknown>; storeName?: string }
+  type BgRun = {
+    attemptId: string; lease: AuthLease; admittedN: number; startWall: number; startMono: number
+    expiresAtMs: number; monoDeadline: number; resolve: (r: BgRefreshReply) => void
+    phase: 'taking' | 'watching' | 'in_sync' | 'apply' | 'done'
+    targetId: string | null; storeId: string | null; watches: BgWatch[]; pending: number
+    targetObs: BgSlot | null; storeObs: BgSlot | null; targetInvalidN: number; storeInvalidN: number
+    failed: boolean; settledN: number; latestConfirmed: boolean; timer: unknown | undefined
+  }
+  let activeBg: BgRun | null = null
+  let globalSettledN = 0
+  let globalSettledConfirmed = false
+  const bgReply = (attemptId: string | null, outcome: BgRefreshOutcome): BgRefreshReply => Object.freeze({ attemptId, outcome })
+  const bgRemaining = (r: BgRun) => {
+    const w = safeNow()
+    const m = safeMonoNow()
+    return !Number.isFinite(w) || !Number.isFinite(m) || w < r.startWall || m < r.startMono ? 0 : Math.min(r.expiresAtMs - w, r.monoDeadline - m)
+  }
+  const closeBgWatch = (w: BgWatch) => {
+    w.closed = true
+    const fn = w.unsub
+    w.unsub = null
+    if (fn) try { fn() } catch {}
+  }
+  // Single centralized exit: deadline checked last so timeout always wins at expiry.
+  const finishBg = (r: BgRun, outcome: BgRefreshOutcome) => {
+    if (r.phase === 'done') return
+    const finalOutcome: BgRefreshOutcome = bgRemaining(r) <= 0 ? 'timeout' : outcome
+    r.phase = 'done'
+    if (activeBg === r) activeBg = null
+    clearT(r.timer)
+    r.timer = undefined
+    for (const w of r.watches) {
+      closeBgWatch(w)
+      w.raw = undefined
+    }
+    r.watches.length = 0
+    r.targetObs = null
+    r.storeObs = null
+    r.resolve(bgReply(r.attemptId, finalOutcome))
+  }
+  const cancelBg = (outcome: 'cancelled' | 'skip' = 'cancelled') => { if (activeBg) finishBg(activeBg, outcome) }
+  const isBgObserving = () => activeBg !== null && activeBg.phase !== 'taking' && activeBg.phase !== 'done'
+  const isWatchingBgDoc = (docId: string) =>
+    isBgObserving() && (docId === activeBg!.targetId || (activeBg!.storeId !== null && docId === activeBg!.storeId))
+  const invalidateBgSlot = (docId: string, receiptN: number) => {
+    if (!isBgObserving() || !activeBg || receiptN <= activeBg.admittedN) return
+    if (docId === activeBg.targetId && receiptN > activeBg.targetInvalidN) {
+      activeBg.targetInvalidN = receiptN
+      activeBg.targetObs = null
+    } else if (activeBg.storeId !== null && docId === activeBg.storeId && receiptN > activeBg.storeInvalidN) {
+      activeBg.storeInvalidN = receiptN
+      activeBg.storeObs = null
+    }
+  }
+  const armBgTimer = (r: BgRun) => {
+    clearT(r.timer)
+    r.timer = undefined
+    const rem = bgRemaining(r)
+    if (rem <= 0) return finishBg(r, 'timeout')
+    r.timer = setT(() => {
+      r.timer = undefined
+      if (activeBg !== r || r.phase === 'done') return
+      if (bgRemaining(r) <= 0) finishBg(r, 'timeout')
+      else armBgTimer(r)
+    }, rem)
+  }
+  const bgLive = (r: BgRun) =>
+    isStillAuthorized(r.lease) && r.lease.B.bridge.version === 2 && safeLaunchDone() && safeNotebookReady() &&
+    safePageHidden() && safeOnline() && safeSyncActive() && !hasControlOrTap()
+
+  function tryCompleteBg(r: BgRun) {
+    if (activeBg !== r || r.phase !== 'apply') return
+    if (!bgLive(r)) return finishBg(r, 'cancelled')
+    const latest = safeLatestReceipt()
+    if (r.settledN < latest.n) {
+      if (bgRemaining(r) <= 0) finishBg(r, 'timeout')
+      return
+    }
+    if (r.failed) return finishBg(r, 'error')
+    if (safeHasBgBlocker()) return finishBg(r, 'skip')
+    if (!latest.current || !r.latestConfirmed || !safeServerConfirmed() || !safeServerCurrent()) return finishBg(r, 'skip')
+    const tid = r.targetId
+    const tw = r.watches[0]
+    if (!tid || !tw?.valid || tw.raw === undefined || safeResolveTarget(tid).kind !== 'ready') return finishBg(r, 'skip')
+    const sw = r.storeId !== null ? r.watches[1] : undefined
+    if (r.storeId !== null && (!sw?.valid || sw.raw === undefined)) return finishBg(r, 'skip')
+    const idx = safeHiddenIndex()
+    if (r.storeId !== null) {
+      const cur = idx ? resolveKnownStore(idx, tid, isValidPushItemId) : { kind: 'rejected' as const }
+      if (cur.kind !== 'known' || cur.id !== r.storeId) return finishBg(r, 'skip')
+    } else if (idx && resolveKnownStore(idx, tid, isValidPushItemId).kind === 'rejected') {
+      return finishBg(r, 'skip')
+    }
+    const tobs = r.targetObs
+    const targetOk =
+      !!tobs && tobs.receiptN === r.targetInvalidN && tobs.receiptN > r.admittedN &&
+      tobs.receiptN <= latest.n && safeRawEqual(tobs.raw, tw.raw)
+    const sobs = r.storeObs
+    const storeOk =
+      !targetOk && r.storeId !== null && !!sw?.valid && sw.raw !== undefined &&
+      !!sobs && sobs.receiptN === r.storeInvalidN && sobs.receiptN > r.admittedN &&
+      sobs.receiptN <= latest.n && sobs.storeName === `global_store_${tid}` &&
+      safeRawEqual(sobs.raw, sw.raw) && safeStoreVisible(tid, r.storeId)
+    finishBg(r, targetOk || storeOk ? 'applied' : 'no_change')
+  }
+
+  function openBgWatches(r: BgRun, subscribe: BgWatchSubscribe) {
+    const specs: Array<{ docId: string; hidden: boolean }> = [{ docId: r.targetId!, hidden: false }]
+    if (r.storeId) specs.push({ docId: r.storeId, hidden: true })
+    r.phase = 'watching'
+    r.pending = specs.length
+    for (const spec of specs) {
+      if (activeBg !== r || r.phase !== 'watching') break
+      if (!bgLive(r)) return finishBg(r, 'cancelled')
+      if (safeHasBgBlocker()) return finishBg(r, 'skip')
+      if (bgRemaining(r) <= 0) return finishBg(r, 'timeout')
+      const w: BgWatch = { docId: spec.docId, hidden: spec.hidden, valid: false, raw: undefined, unsub: null, closed: false }
+      r.watches.push(w)
+      try {
+        const unsub = subscribe(
+          spec.docId,
+          snap => {
+            try {
+              if (w.closed || activeBg !== r || r.phase !== 'watching') return
+              if (!bgLive(r)) return finishBg(r, 'cancelled')
+              if (safeHasBgBlocker()) return finishBg(r, 'skip')
+              if (bgRemaining(r) <= 0) return finishBg(r, 'timeout')
+              if (snap.fromCache || snap.hasPendingWrites) return
+              closeBgWatch(w)
+              const checked = validateWatchedDoc(snap, deps.ownerUid, w.hidden)
+              w.valid = checked.valid
+              w.raw = checked.valid ? checked.rawData : undefined
+              r.pending--
+              if (r.pending === 0) r.phase = 'in_sync'
+            } catch {
+              finishBg(r, 'error')
+            }
+          },
+          () => { if (!w.closed && activeBg === r && r.phase === 'watching') finishBg(r, 'error') },
+        )
+        if (w.closed || activeBg !== r) try { unsub() } catch {}
+        else w.unsub = unsub
+      } catch {
+        return finishBg(r, 'error')
+      }
+    }
+  }
+
+  function runBackgroundRefresh(attemptId: unknown, expiry: unknown, extraArgs = 0): Promise<BgRefreshReply> {
+    try {
+      const startWall = safeNow()
+      const startMono = safeMonoNow()
+      const parsed = parseBgRefreshArgs(attemptId, expiry, extraArgs, startWall)
+      if ('outcome' in parsed) return Promise.resolve(bgReply(parsed.attemptId, parsed.outcome))
+      if (activeBg !== null || !Number.isFinite(startMono)) return Promise.resolve(bgReply(parsed.attemptId, 'skip'))
+      const subscribe = deps.watchItemDoc
+      const lease = typeof subscribe === 'function' ? captureAuthorized() : null
+      if (!lease || lease.B.bridge.version !== 2 || !safeLaunchDone() || !safeNotebookReady() || !safePageHidden() || !safeOnline() || !safeSyncActive() || hasControlOrTap() || safeHasBgBlocker()) {
+        return Promise.resolve(bgReply(parsed.attemptId, 'skip'))
+      }
+      const nowW = safeNow()
+      const nowM = safeMonoNow()
+      const monoDeadline = startMono + Math.min(parsed.budgetMs, parsed.expiresAtMs - startWall)
+      if (!Number.isFinite(nowW) || !Number.isFinite(nowM) || nowW < startWall || nowM < startMono || Math.min(parsed.expiresAtMs - nowW, monoDeadline - nowM) <= 0) {
+        return Promise.resolve(bgReply(parsed.attemptId, 'timeout'))
+      }
+      return new Promise<BgRefreshReply>(resolve => {
+        const r: BgRun = {
+          attemptId: parsed.attemptId, lease, admittedN: 0, startWall, startMono,
+          expiresAtMs: parsed.expiresAtMs, monoDeadline, resolve,
+          phase: 'taking', targetId: null, storeId: null, watches: [], pending: 0,
+          targetObs: null, storeObs: null, targetInvalidN: 0, storeInvalidN: 0,
+          failed: false, settledN: 0, latestConfirmed: false, timer: undefined,
+        }
+        activeBg = r
+        armBgTimer(r)
+        if (activeBg !== r || r.phase !== 'taking') return
+        void callTakeBackgroundTarget(lease.B.bridge, parsed.attemptId).then(
+          reply => {
+            try {
+              if (activeBg !== r || r.phase !== 'taking') return
+              if ('error' in reply) {
+                if (reply.error === 'cancelled') return finishBg(r, 'cancelled')
+                if (reply.error === 'denied' || reply.error === 'busy' || reply.error === 'unavailable') return finishBg(r, 'skip')
+                return finishBg(r, 'error')
+              }
+              if (reply.id === null) return finishBg(r, 'skip')
+              if (!isValidPushItemId(reply.id)) return finishBg(r, 'error')
+              if (!bgLive(r)) return finishBg(r, 'cancelled')
+              if (safeHasBgBlocker()) return finishBg(r, 'skip')
+              const idx = safeHiddenIndex()
+              let storeId: string | null = null
+              if (idx) {
+                const s = resolveKnownStore(idx, reply.id, isValidPushItemId)
+                if (s.kind === 'rejected') return finishBg(r, 'skip')
+                storeId = s.kind === 'known' ? s.id : null
+              }
+              if (bgRemaining(r) <= 0) return finishBg(r, 'timeout')
+              // Credit starts at validated target handoff, immediately before watches open.
+              const handoff = safeLatestReceipt()
+              const initConfirmed =
+                globalSettledN >= handoff.n
+                  ? globalSettledConfirmed
+                  : handoff.current && safeServerConfirmed() && safeServerCurrent()
+              r.targetId = reply.id
+              r.storeId = storeId
+              r.admittedN = handoff.n
+              r.targetInvalidN = handoff.n
+              r.storeInvalidN = handoff.n
+              r.latestConfirmed = initConfirmed
+              r.settledN = Math.max(globalSettledN, initConfirmed ? handoff.n : 0)
+              openBgWatches(r, subscribe!)
+            } catch {
+              finishBg(r, 'error')
+            }
+          },
+          () => { if (activeBg === r && r.phase === 'taking') finishBg(r, 'error') },
+        )
+      })
+    } catch {
+      return Promise.resolve(bgReply(isValidEnrollmentId(attemptId) ? attemptId : null, 'error'))
+    }
+  }
   const canPostBadge = (): boolean =>
     !isDeparted() && !signOutStopInFlight && !signOutStopConfirmed && stop === null && !stopFailedSticky && safePageVisible() && safeServerCurrent()
   function flushBadge(): void {
@@ -873,6 +1200,7 @@ export function createNativePushController(deps: PushControllerDeps) {
   function beginTapWait(B: Binding, tap: NativePushTap, startCancelSeq: number, pulledWall: number, pulledMono: number): void {
     const totalRem = tap.expiresAtMs - pulledWall
     if (!Number.isFinite(pulledWall) || !Number.isFinite(pulledMono) || totalRem <= 0) return
+    cancelBg('cancelled')
     const wait: TapWait = {
       epoch: ++tapEpoch, B, tap, startCancelSeq, pulledMono, totalMonoDeadline: pulledMono + totalRem,
       serverCheckState: 'idle', claiming: false, timer: undefined,
@@ -887,6 +1215,7 @@ export function createNativePushController(deps: PushControllerDeps) {
   }
   function triggerTapPull(): Promise<void> {
     try {
+      cancelBg('cancelled')
       if (!canStartTapPull()) return Promise.resolve()
       const nextReq: TapPullReq = { cancelSeq: tapCancelSeq, blockedAtTrigger: safeHasBlocker(), deletedIds: null }
       if (tapPullInFlight) { if (!trailingPull) trailingPull = nextReq; return tapPullPromise ?? Promise.resolve() }
@@ -950,7 +1279,50 @@ export function createNativePushController(deps: PushControllerDeps) {
       triggerPull(true)
       wakeBadge()
     },
-    onPushTapEvent: () => void triggerTapPull(),
+    runBackgroundRefresh,
+    isBgObserving,
+    isWatchingBgDoc,
+    onSnapshotsInSync: () => {
+      if (!activeBg || activeBg.phase !== 'in_sync') return
+      if (bgRemaining(activeBg) <= 0) return finishBg(activeBg, 'timeout')
+      activeBg.phase = 'apply'
+      tryCompleteBg(activeBg)
+    },
+    onReceiptSettled: (s: BgReceiptSettlement) => {
+      if (typeof s?.n === 'number' && Number.isFinite(s.n) && s.n >= globalSettledN) {
+        globalSettledN = s.n
+        globalSettledConfirmed = s.sealed && s.current && s.confirmed
+      }
+      if (!isBgObserving() || !activeBg) return
+      if (s.n > activeBg.admittedN && !s.sealed) activeBg.failed = true
+      if (s.n >= activeBg.settledN) {
+        activeBg.settledN = s.n
+        activeBg.latestConfirmed = s.sealed && s.current && s.confirmed
+      }
+      if (activeBg.phase === 'apply') tryCompleteBg(activeBg)
+    },
+    onObservedReceiptChange: invalidateBgSlot,
+    onObservedMutation: (m: BgObservedMutation) => {
+      if (!isBgObserving() || !activeBg || m.receiptN <= activeBg.admittedN || !isPlainRecord(m.rawData)) return
+      if (m.docId === activeBg.targetId && m.kind === 'visible' && m.receiptN >= activeBg.targetInvalidN) {
+        activeBg.targetInvalidN = m.receiptN
+        activeBg.targetObs = { receiptN: m.receiptN, raw: m.rawData }
+      } else if (activeBg.storeId !== null && m.docId === activeBg.storeId && m.kind === 'hidden' && m.receiptN >= activeBg.storeInvalidN) {
+        activeBg.storeInvalidN = m.receiptN
+        activeBg.storeObs = { receiptN: m.receiptN, raw: m.rawData, storeName: m.storeName }
+      }
+    },
+    onObservedRemoval: (docId: string, receiptN: number) => {
+      if (!isBgObserving() || !activeBg) return
+      const cur = docId === activeBg.targetId ? activeBg.targetInvalidN : docId === activeBg.storeId ? activeBg.storeInvalidN : 0
+      invalidateBgSlot(docId, Math.max(receiptN, cur + 1))
+    },
+    onVisibilityChange: () => { if (!safePageHidden()) cancelBg('cancelled') },
+    onOffline: () => cancelBg('cancelled'),
+    onPushTapEvent: () => {
+      cancelBg('cancelled')
+      void triggerTapPull()
+    },
     onPushBadgeEvent: wakeBadge,
     onKeysReady: (keys: KdfSessionKeys) => { try { if (seenReadyKeys.has(keys) || !isBasicOwnerContext() || keys.uid !== deps.ownerUid || deps.kdfCurrent() !== keys) return; seenReadyKeys.add(keys); if (!deps.inBlockedLifecycle()) wantPull = true; pump(); flushBadge() } catch {} },
     onPageReady: () => { try { if (activeTap) advanceTapWait(activeTap); flushBadge(); if (!isBasicOwnerContext() || !deps.pageReady() || lastPageReady) return; lastPageReady = true; if (!deps.inBlockedLifecycle()) wantPull = true; pump() } catch {} },
@@ -958,15 +1330,24 @@ export function createNativePushController(deps: PushControllerDeps) {
     onTapStateChange: () => { try { if (activeTap) advanceTapWait(activeTap) } catch {} },
     onUserInput: noteTapCancel,
     onNavigation: noteTapCancel,
-    onBlockerStateChange: noteTapCancel,
+    onBlockerStateChange: () => {
+      tapCancelSeq++
+      cancelBg('skip')
+      if (activeTap) cancelActiveTap()
+    },
     onItemDeleted: (savedId: string | null | undefined) => {
       if (!savedId) return
+      if (isWatchingBgDoc(savedId)) {
+        const cur = savedId === activeBg!.targetId ? activeBg!.targetInvalidN : activeBg!.storeInvalidN
+        invalidateBgSlot(savedId, Math.max(safeLatestReceipt().n, cur + 1))
+      }
       if (activeTap && activeTap.tap.id === savedId) cancelActiveTap()
       if (activePull) (activePull.deletedIds ??= new Set()).add(savedId)
       if (trailingPull) (trailingPull.deletedIds ??= new Set()).add(savedId)
     },
-    onIngressStop: () => { tapPullEpoch++; activePull = null; trailingPull = null; cancelActiveTap() },
+    onIngressStop: () => { tapPullEpoch++; activePull = null; trailingPull = null; cancelBg('cancelled'); cancelActiveTap() },
     onVisibleReturn: () => {
+      cancelBg('cancelled')
       triggerPull(false)
       void triggerTapPull()
       wakeBadge()
