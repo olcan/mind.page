@@ -2200,12 +2200,20 @@ test('Page mode jump scroll: placed toolbar hides before first frame of real tod
     // 1. Real todo row tap jump (#pl_jump_low is below hideIndex and below #pl_pinned)
     const hdr1 = await clearToHeaderPlaced()
     const todoRowBox = await page.evaluate(id => {
-      const row = document.querySelector<HTMLElement>(`.todoer-widget .list > .list-item-container[data-id="${id}"] .list-item`)
-      if (!row) return null
-      const r = row.getBoundingClientRect()
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }
+      const mark = document.querySelector<HTMLElement>(
+        `.todoer-widget .list > .list-item-container[data-id="${id}"] .list-item mark[title="#pl_jump_low"]`,
+      )
+      if (!mark) return null
+      const r = mark.getBoundingClientRect()
+      const x = r.left + r.width / 2
+      const y = r.top + r.height / 2
+      const hit = document.elementFromPoint(x, y)
+      return { x, y, w: r.width, h: r.height, onOwnName: Boolean(hit && (hit === mark || mark.contains(hit))) }
     }, jumpTodoId)
-    expect(todoRowBox && todoRowBox.w > 0 && todoRowBox.h > 0, 'todo row visible for real tap').toBe(true)
+    expect(
+      todoRowBox && todoRowBox.w > 0 && todoRowBox.h > 0 && todoRowBox.onOwnName,
+      'todo row own-name mark visible and hit for real tap',
+    ).toBe(true)
     expect(
       await page.evaluate(
         id => Boolean(document.querySelector(`.column:not(.hidden) #super-container-${id}`)),

@@ -7906,7 +7906,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       const del = [...document.querySelectorAll('.todoer-widget')].find((w: any) => !!w._delegated)
       return [...(del?.querySelectorAll('.list .list-item-container[data-id]') ?? [])].map(r => window._item(r.getAttribute('data-id')!, true)?.name ?? null)
     })
-    expect(delRowNames.length, 'two rows in delegated list').toBe(2)
+    expect(delRowNames, 'newly delegated #bl_del2 ranks above earlier #bl_other').toEqual(['#bl_del2', '#bl_other'])
     await userSet(page, delRowNames[0]!)
     await expect.poll(() => guestState().then(s => s.names), { timeout: 5_000 }).toEqual(['history', 'agent', 'owner', 'dnd', 'up', 'down'])
     await page.evaluate(() => {
@@ -7935,6 +7935,36 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       })
     }
     expect(await boxNow(), 're-delegating first of two delegated rows keeps selection on it').toBe(delRowNames[0])
+
+    // Acknowledge both latest pending delegations so step 11 tests persisted order without stale local overlays
+    const pendingDel = await page.evaluate(() => {
+      const pend = ((window._item('#todoer', true) as any)?.store?.pending ?? {}) as Record<string, { id: string; kind: string }>
+      return ['#bl_del2', '#bl_other'].map(name => {
+        const it = window._item(name, true) as any
+        return { name, id: (it?.id ?? '') as string, sid: (it?.saved_id ?? '') as string, pid: pend[it?.id]?.id ?? '' }
+      })
+    })
+    expect(pendingDel.every(p => p.id && p.sid && p.pid), 'both local delegations carry pending command ids').toBe(true)
+    const ackNow = Date.now()
+    for (const [idx, p] of pendingDel.entries()) {
+      await writeStore(
+        (await storeDocId(`global_store_${p.sid}`, BIN_USER, BIN_SECRET)) ?? `e2e-bin-store-ack-${idx}`,
+        `global_store_${p.sid}`,
+        { _agent: { state: { held: 'agent', reason: 'delegated', epoch: 1, rev: 1, surfaced: 0, updated: ackNow - (idx + 1) * 10_000, acked: { [p.pid]: 'consumed' } } } },
+        BIN_USER,
+        BIN_SECRET,
+      )
+    }
+    await expect
+      .poll(
+        () =>
+          page.evaluate(ids => {
+            const pend = ((window._item('#todoer', true) as any)?.store?.pending ?? {}) as Record<string, unknown>
+            return ids.every(id => !(id in pend) && !document.querySelector(`.todoer-widget .list-item-container[data-id="${id}"][data-pending]`))
+          }, pendingDel.map(p => p.id)),
+        { message: 'both pending delegation overlays cleared after acknowledgement', timeout: 30_000 },
+      )
+      .toBe(true)
 
     // 6. Delete button on a todo WITHOUT a unique label (as `/todo buy milk` makes with other
     //    todos present): asks confirmation; Cancel keeps the row and selection; accepting deletes
@@ -9694,6 +9724,18 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     ).toHaveText('checkin', { timeout: 30_000 })
     const promotedDel = [delBelled, delBefore, delAfter, ...delRows11.slice(3)]
     await expect.poll(delegatedRowNames, { message: 'bell promotes to top', timeout: 15_000 }).toEqual(promotedDel)
+    // Persisted fresh_at on a non-bell fixture promotes it above the bell, then clearing restores baseline order
+    const delAfterSavedId = (await savedId(page, delAfter))!
+    const delAfterBase = await page.evaluate(n => ({ ...((window._item(n, true) as any)?._global_store?._agent?.state ?? {}) }), delAfter)
+    const delAfterStore = (await storeDocId(`global_store_${delAfterSavedId}`, BIN_USER, BIN_SECRET)) ?? 'e2e-bin-store-jk-fresh'
+    await writeStore(delAfterStore, `global_store_${delAfterSavedId}`, { _agent: { state: { ...delAfterBase, rev: (delAfterBase.rev ?? 1) + 1, fresh_at: Date.now() } } }, BIN_USER, BIN_SECRET)
+    await expect.poll(delegatedRowNames, { message: 'fresh_at promotes non-bell row above bell', timeout: 15_000 }).toEqual([delAfter, delBelled, delBefore, ...delRows11.slice(3)])
+    await writeStore(delAfterStore, `global_store_${delAfterSavedId}`, { _agent: { state: { ...delAfterBase, rev: (delAfterBase.rev ?? 1) + 2, fresh_at: null } } }, BIN_USER, BIN_SECRET)
+    await expect.poll(delegatedRowNames, { message: 'clearing fresh_at restores bell-first baseline order', timeout: 15_000 }).toEqual(promotedDel)
+    await writeStore(delAfterStore, `global_store_${delAfterSavedId}`, { _agent: { state: { ...delAfterBase, rev: (delAfterBase.rev ?? 1) + 3, fresh_at: null, turn_open: true } } }, BIN_USER, BIN_SECRET)
+    await expect.poll(delegatedRowNames, { message: 'Body turn_open ranks below bell and above waiting row', timeout: 15_000 }).toEqual([delBelled, delAfter, delBefore, ...delRows11.slice(3)])
+    await writeStore(delAfterStore, `global_store_${delAfterSavedId}`, { _agent: { state: { ...delAfterBase, rev: (delAfterBase.rev ?? 1) + 4, fresh_at: null, turn_open: null } } }, BIN_USER, BIN_SECRET)
+    await expect.poll(delegatedRowNames, { message: 'clearing Body turn_open restores baseline order', timeout: 15_000 }).toEqual(promotedDel)
     const delBeforeId = await page.evaluate(n => window._item(n, true)?.id ?? null, delBefore)
     const delAfterId = await page.evaluate(n => window._item(n, true)?.id ?? null, delAfter)
     await expect(

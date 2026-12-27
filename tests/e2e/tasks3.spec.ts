@@ -1762,7 +1762,7 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
     await expect(rowMark(posId, 'mark.age', snzAllWidget), 'snoozed 3y+9d row time-left is visible').toBeVisible({ timeout: 15_000 })
     await expect(rowMark(posId, 'mark.age', snzAllWidget), 'snoozed 3y+9d row time-left shows 3y9d').toHaveText('3y9d')
     await expect.poll(() => rowIdsOf(snzAllWidget), { message: 'unfiltered snoozed widget lists all 4 snoozed rows', timeout: 15_000 }).toEqual([negId, unscSnzId, posId, zeroId])
-    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'scored:true snoozed widget lists only scored rows (including 0p)', timeout: 15_000 }).toEqual([negId, posId, zeroId])
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'scored:true snoozed widget orders scored rows by local day then score (0p included)', timeout: 15_000 }).toEqual([negId, posId, zeroId])
     await expect.poll(() => rowIdsOf(snzUnscoredWidget), { message: 'scored:false snoozed widget lists only unscored rows', timeout: 15_000 }).toEqual([unscSnzId])
 
     await expect(rowMark(posId, 'mark.score', snzScoredWidget), 'positive snoozed row score pill is visible').toBeVisible({ timeout: 15_000 })
@@ -1940,8 +1940,18 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
     await expect(meta1, 'targeted snoozed 3y+9d scored item combines years+days and -2 live').toHaveText('3y9d · -2', { timeout: 15_000 })
     await expect(rowMark(targetId, 'mark.age', snzScoredWidget), 'snoozed 3y+9d row lands in scored:true widget').toHaveText('3y9d', { timeout: 15_000 })
     await expect(rowMark(targetId, 'mark.score', snzScoredWidget), 'snoozed 3y+9d row keeps -2 pill in scored:true widget').toHaveText('-2', { timeout: 15_000 })
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'same-day -2p snoozed target follows +3p row before someday', timeout: 15_000 }).toEqual([negId, posId, targetId, zeroId])
     await expect.poll(() => rowIdsOf(snzUnscoredWidget), { message: 'scored snoozed target stays out of scored:false widget', timeout: 15_000 }).toEqual([unscSnzId])
     expect(await measureTargetGeometry(page, targetId, belowId), 'item height and item below unchanged when snoozed 3y+9d with score').toEqual(geoBefore)
+
+    // Edit in page2 to raise score to 10p while snoozed -> moves ahead of same-day +3p (after earlier-day -2p) and retains selection
+    await page2.evaluate(() => {
+      ;(window._item('#sc_target') as any).write('#sc_target #todo 10p baseline height and live score target\nextra line below for stable box height', '')
+    })
+    await expect(meta1, 'raising score to 10p updates upper-right label live').toHaveText('3y9d · +10', { timeout: 15_000 })
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: '10p snoozed target moves ahead of same-day +3p row live', timeout: 15_000 }).toEqual([negId, targetId, posId, zeroId])
+    await expect(snzScoredWidget.locator(`.list-item-container.selected[data-id="${targetId}"]`), 'reordered target retains selected row mark').toHaveCount(1)
+    expect(await page.evaluate(() => (window as any).MindBox.get()), 'reordered target retains window selection').toBe(`#sc_target id:${belowId}`)
 
     // Edit in page2 to remove score while snoozed -> score drops live, row moves from scored:true to scored:false without reload, height unchanged
     await page2.evaluate(() => {

@@ -597,7 +597,18 @@ test('tasks fixture (Body -> Page -> Body): physical scroll owner, 250 ms save, 
     await expect.poll(() => page.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
 
     await page.evaluate(() => (window._item('#todoer') as unknown as { eval: (s: string) => void }).eval('create_pinned_item()'))
-    await expect.poll(() => page.locator('.todoer-widget').count(), { timeout: 30_000 }).toBeGreaterThanOrEqual(1)
+    await expect.poll(() => page.locator('.todoer-widget').count(), { timeout: 30_000 }).toBe(2)
+    await page.evaluate(() => {
+      const pin = (window as any).__items.find((i: any) => i.tags?.includes('#pin') && /todoer_widget\(\)/.test(i.text ?? ''))
+      if (pin) {
+        ;(window._item('id:' + pin.id, true) as any).write(
+          '#_pin \n<<todoer_widget()>>\n<<todoer_widget({delegated: true})>>\n<<todoer_widget({snoozed: true, scored: true})>>\n#_todoer',
+          '',
+          { skip_save: false },
+        )
+      }
+    })
+    await expect.poll(() => page.locator('.todoer-widget').count(), { timeout: 30_000 }).toBe(3)
     await waitAllSaved(page)
 
     // Create standing todos, a toggleable extra note, and enough tall notes below #_pin so #tr_ref
@@ -613,8 +624,8 @@ test('tasks fixture (Body -> Page -> Body): physical scroll owner, 250 ms save, 
       ...filler.slice(8),
       '#tr_d\n#todo fourth standing todo item',
       '#tr_c\n#todo third standing todo item',
-      '#tr_b\n#todo second standing todo item',
-      '#tr_a\n#todo first standing todo item',
+      '#tr_b 10p\n#todo second standing todo item',
+      '#tr_a 2p\n#todo first standing todo item',
       '#tr_extra\n#note extra toggleable item',
     ]
     await page.evaluate(async texts => {
@@ -980,6 +991,49 @@ test('tasks fixture (Body -> Page -> Body): physical scroll owner, 250 ms save, 
     await expect.poll(delOrderPage, { timeout: 10_000 }).toEqual(['#tr_b', '#tr_a'])
     await page.evaluate(() => void ((window._item('#tr_b', true) as any).running = false))
     await expect.poll(delOrderPage, { timeout: 10_000 }).toEqual(['#tr_a', '#tr_b'])
+    await setSt('e2e-scroller-tr-b', trBId!, { held: 'agent', reason: 'delegated', epoch: 1, rev: 2, updated: pageNow - 60_000, fresh_at: pageNow })
+    await expect.poll(delOrderPage, { message: 'Page fresh_at promotes clockless #tr_b above timed #tr_a', timeout: 15_000 }).toEqual(['#tr_b', '#tr_a'])
+    expect(await page.evaluate(() => window._scroller_mode), 'Page mode active for fresh delegation').toBe('page')
+    await setSt('e2e-scroller-tr-b', trBId!, { held: 'agent', reason: 'delegated', epoch: 1, rev: 3, updated: pageNow - 60_000, fresh_at: null })
+    await expect.poll(delOrderPage, { message: 'clearing Page fresh_at returns timed #tr_a first', timeout: 15_000 }).toEqual(['#tr_a', '#tr_b'])
+    await setSt('e2e-scroller-tr-b', trBId!, { held: 'agent', reason: 'delegated', epoch: 1, rev: 4, updated: pageNow - 60_000, fresh_at: null, turn_open: true })
+    await expect.poll(delOrderPage, { message: 'Page turn_open promotes clockless #tr_b above timed #tr_a', timeout: 15_000 }).toEqual(['#tr_b', '#tr_a'])
+    await setSt('e2e-scroller-tr-b', trBId!, { held: 'agent', reason: 'delegated', epoch: 1, rev: 5, updated: pageNow - 60_000, fresh_at: null, turn_open: null })
+    await expect.poll(delOrderPage, { message: 'clearing Page turn_open returns timed #tr_a first', timeout: 15_000 }).toEqual(['#tr_a', '#tr_b'])
+    // 2g. Page-layout scored snoozed order (tomorrow 10:00 #tr_a 2p vs 16:00 #tr_b 10p -> B then A, j/k walk)
+    const scoredOrderPage = () =>
+      page.evaluate(() =>
+        [...document.querySelectorAll('.todoer-widget')[2]!.querySelectorAll('.list > .list-item-container[data-id]')].map(
+          el => window._item(el.getAttribute('data-id')!, true)?.name ?? null,
+        ),
+      )
+    const [snzA, snzB] = await page.evaluate(() => {
+      const d = new Date()
+      d.setDate(d.getDate() + 1)
+      d.setMinutes(0, 0, 0)
+      d.setHours(10)
+      const a = d.getTime()
+      d.setHours(16)
+      return [a, d.getTime()]
+    })
+    await writeStore('e2e-scroller-tr-a', `global_store_${trAId}`, { _todoer: { snoozed: snzA, snooze_count: 1 } }, ADMIN, ADMIN_SECRET)
+    await writeStore('e2e-scroller-tr-b', `global_store_${trBId}`, { _todoer: { snoozed: snzB, snooze_count: 1 } }, ADMIN, ADMIN_SECRET)
+    await expect.poll(scoredOrderPage, { timeout: 30_000 }).toEqual(['#tr_b', '#tr_a'])
+    expect(await page.evaluate(() => window._scroller_mode), 'Page mode active for scored snoozed order').toBe('page')
+    await page.evaluate(() => {
+      ;(window as any).MindBox.set('#tr_b')
+      ;(document.activeElement as HTMLElement | null)?.blur?.()
+    })
+    await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-item-id') === window._item('#tr_b', true)?.id), { timeout: 5_000 }).toBe(true)
+    await page.keyboard.press('j')
+    await expect.poll(() => mindbox(page).inputValue(), { message: 'j walks from 10p #tr_b to 2p #tr_a', timeout: 5_000 }).toBe('#tr_a')
+    await page.keyboard.press('k')
+    await expect.poll(() => mindbox(page).inputValue(), { message: 'k walks back from #tr_a to #tr_b', timeout: 5_000 }).toBe('#tr_b')
+    await page.evaluate(() => {
+      ;(window as any).MindBox.set('')
+      ;(document.activeElement as HTMLElement | null)?.blur?.()
+    })
+    await expect.poll(() => mindbox(page).inputValue(), { timeout: 5_000 }).toBe('')
     await setSt('e2e-scroller-tr-a', trAId!, null)
     await setSt('e2e-scroller-tr-b', trBId!, null)
     await expect(page.locator('.todoer-widget').first().locator('.list > .list-item-container')).toHaveCount(4, { timeout: 30_000 })

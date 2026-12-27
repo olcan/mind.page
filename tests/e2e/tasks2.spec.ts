@@ -2520,9 +2520,9 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
     await expect.poll(() => a.locator('.todoer-widget').count(), { timeout: 30_000 }).toBe(2)
     await a.evaluate(count => {
       window._create('#done completed items')
-      window._create('#ow_snz_list\n<<todoer_widget({snoozed: true})>>\n#_todo/pin\n#_todoer')
+      window._create('#ow_snz_list\n<<todoer_widget({snoozed: true, scored: true})>>\n#_todo/pin\n#_todoer')
       window._create('#ow_unlisted\nplain note outside the todoer lists')
-      const snz = window._create('#ow_snz\n#todo snoozed todo for list window') as any
+      const snz = window._create('#ow_snz 3p\n#todo snoozed todo for list window') as any
       snz.global_store._todoer = { snoozed: Date.now() + 7 * 86_400_000, notify: false }
       snz.save_global_store()
       for (let i = 1; i <= count; i++) window._create(`#ow_${i}\n#todo todo number ${i}\nsome words of todo ${i}`)
@@ -2770,10 +2770,12 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
       hasRow: true,
       marked: false,
     })
-    // Clicking the snoozed row keeps #todo and the snoozed list on the page, marks the snoozed row, and shows Unsnooze;
-    // B (targeting #ow_snz) shows its upper-right snoozed label ('7d') while A (targetless list window) shows none
-    expect(await clickRow(a, '#ow_snz'), 'click row in #todo-only snoozed list').toBe(true)
-    await expect.poll(() => boxNow(b), { message: 'B shows snoozed item clicked in A', timeout: 5_000 }).toBe('#ow_snz')
+    // Clicking the snoozed row's own-name mark keeps #todo and the snoozed list on the page, marks the snoozed row, and shows Unsnooze;
+    // B (targeting #ow_snz) shows its upper-right snoozed+score label ('7d · +3') while A (targetless list window) shows none
+    const owSnzMark = a.locator('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget .list-item-container mark[title="#ow_snz"]').first()
+    await expect(owSnzMark, 'visible own-name mark for #ow_snz').toBeVisible({ timeout: 5_000 })
+    await owSnzMark.click()
+    await expect.poll(() => boxNow(b), { message: 'B shows snoozed item clicked via own-name mark in A', timeout: 5_000 }).toBe('#ow_snz')
     await expect.poll(() => snoozedListState(a), { message: 'snoozed list stays visible and marks #ow_snz', timeout: 5_000 }).toEqual({
       visible: true,
       hasRow: true,
@@ -2782,7 +2784,7 @@ test('two windows keep one selection with w: fluid roles hold scroll on row clic
     const owSnzIdB = (await b.evaluate(() => window._item('#ow_snz', true)?.id ?? null))!
     const owSnzMetaB = b.locator(`#super-container-${owSnzIdB} > .item-meta`)
     await expect(owSnzMetaB, 'target window B shows upper-right snoozed mark for #ow_snz').toBeVisible({ timeout: 5_000 })
-    await expect(owSnzMetaB, 'target window B upper-right snoozed mark reads 7d').toHaveText('7d')
+    await expect(owSnzMetaB, 'target window B upper-right snoozed mark reads 7d · +3').toHaveText('7d · +3')
     await expect(a.locator('.item-meta'), 'targetless list window A shows no upper-right mark for partner snoozed target').toHaveCount(0)
     expect(await boxNow(a), 'list window keeps #todo after clicking snoozed row').toBe('#todo')
     expect(
@@ -4614,7 +4616,22 @@ test('Shift+click on a tag or todoer row opens the item or search in the other w
     await expect.poll(() => boxNow(a), { timeout: 5_000 }).toBe('#sc_t1')
     await a.evaluate(y => void (document.body.scrollTop = y), headerTop)
     await expect.poll(() => top(a), { timeout: 3_000 }).toBe(headerTop)
-    await clickRowText(a, '#sc_t1', true)
+    const ownNamePt = await a.evaluate(() => {
+      const id = window._item('#sc_t1', true)?.id
+      const row = [...document.querySelectorAll('.todoer-widget .list-item-container')].find(
+        r => !r.closest('#cache-div, .column.hidden, .super-container.hidden') && r.getAttribute('data-id') == id,
+      )
+      const mark = row?.querySelector('mark[title="#sc_t1"]') as HTMLElement | null
+      if (!mark) return null
+      const r = mark.getBoundingClientRect()
+      const x = r.left + r.width / 2, y = r.top + r.height / 2
+      const hit = document.elementFromPoint(x, y)
+      return { x, y, onMark: Boolean(hit && (hit === mark || mark.contains(hit))) }
+    })
+    expect(ownNamePt?.onMark, '#sc_t1 own-name mark visible and hit for Shift+click').toBe(true)
+    await a.keyboard.down('Shift')
+    await a.mouse.click(ownNamePt!.x, ownNamePt!.y)
+    await a.keyboard.up('Shift')
     await expect.poll(() => boxNow(a), { message: 'own-target row Shift+click still switches A to #todo', timeout: 5_000 }).toBe('#todo')
     await expect.poll(() => boxNow(b), { message: 'own-target row Shift+click shows #sc_t1 in B', timeout: 5_000 }).toBe('#sc_t1')
     expect(await a.locator('.container.editing').count(), 'own-target row Shift+click does not open local editor').toBe(0)
