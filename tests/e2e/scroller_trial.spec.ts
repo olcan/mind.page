@@ -1,5 +1,6 @@
 import { expect, test, type Page, type Route } from '@playwright/test'
 import { asUser, focusMindbox, mindbox } from './editor_helpers.js'
+import { writeStore } from './tasks_helpers.js'
 import { decryptWithSecret } from '../../src/crypto.js'
 import { PUBLISHER_UID, SCROLLER_CHOOSER_ID, SCROLLER_INVITE_KEY, SCROLLER_PREF_KEY } from '../../src/scroller_trial.js'
 import { SHIFT_EV, SHIFT_REC_END_MS, SHIFT_REC_LIMITS, SHIFT_REC_RE, SHIFT_VAL } from '../../src/shift_rec.js'
@@ -950,6 +951,38 @@ test('tasks fixture (Body -> Page -> Body): physical scroll owner, 250 ms save, 
         { timeout: 10_000 },
       )
       .toBe(1)
+
+    // 2f. Page-layout delegated fixed order & countdown (#tr_a timed, #tr_b clockless -> run promotes, stop returns)
+    const [trAId, trBId] = await page.evaluate(() => [
+      window._item('#tr_a', true)?.saved_id ?? null,
+      window._item('#tr_b', true)?.saved_id ?? null,
+    ])
+    expect([trAId, trBId].every(Boolean)).toBe(true)
+    const pageNow = Date.now()
+    const delOrderPage = () =>
+      page.evaluate(() =>
+        [...document.querySelectorAll('.todoer-widget')[1]!.querySelectorAll('.list > .list-item-container[data-id]')].map(
+          el => window._item(el.getAttribute('data-id')!, true)?.name ?? null,
+        ),
+      )
+    const setSt = (doc: string, sid: string, st: Record<string, unknown> | null) =>
+      writeStore(doc, `global_store_${sid}`, st ? { _agent: { state: st } } : {}, ADMIN, ADMIN_SECRET)
+    await setSt('e2e-scroller-tr-a', trAId!, { held: 'agent', reason: 'delegated', epoch: 1, rev: 1, updated: pageNow - 300_000, wake: pageNow + 1_800_000 })
+    await setSt('e2e-scroller-tr-b', trBId!, { held: 'agent', reason: 'delegated', epoch: 1, rev: 1, updated: pageNow - 60_000 })
+    await expect.poll(delOrderPage, { timeout: 30_000 }).toEqual(['#tr_a', '#tr_b'])
+    const pageMark = await page.evaluate(() => {
+      const m = document.querySelectorAll('.todoer-widget')[1]!.querySelector('.list-item-container mark.age.wake') as HTMLElement | null
+      const wl = m?.querySelector('.wake-left') as HTMLElement | null
+      return m && wl ? [window._scroller_mode, m.textContent, parseFloat(getComputedStyle(wl, '::before').width) > 0] : null
+    })
+    expect(pageMark, 'Page countdown & clock').toEqual(['page', '5m 30m', true])
+    await page.evaluate(() => void ((window._item('#tr_b', true) as any).running = true))
+    await expect.poll(delOrderPage, { timeout: 10_000 }).toEqual(['#tr_b', '#tr_a'])
+    await page.evaluate(() => void ((window._item('#tr_b', true) as any).running = false))
+    await expect.poll(delOrderPage, { timeout: 10_000 }).toEqual(['#tr_a', '#tr_b'])
+    await setSt('e2e-scroller-tr-a', trAId!, null)
+    await setSt('e2e-scroller-tr-b', trBId!, null)
+    await expect(page.locator('.todoer-widget').first().locator('.list > .list-item-container')).toHaveCount(4, { timeout: 30_000 })
 
     // ---- Phase 3: Plain reload returns to Body, and Body hold works again ---------------------
     settling = true

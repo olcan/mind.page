@@ -1726,7 +1726,7 @@ test('selected delegated todo shows status line right of time label, hides while
       bg: ms.backgroundColor,
       tooltipMatchesMark: meta.getAttribute('title') === rowAge.getAttribute('title'),
       tooltipHasNextWake: (meta.getAttribute('title') ?? '').includes('\nnext wake '),
-      rowMark: [rowAge.classList.contains('wake'), rs.color, rs.backgroundColor, getComputedStyle(rowAge, '::after').backgroundColor],
+      rowMark: [rowAge.classList.contains('wake'), rs.color, rs.backgroundColor, getComputedStyle(rowAge.querySelector('.wake-left')!, '::before').backgroundColor, rowAge.querySelector('.wake-left')?.textContent ?? null],
     }
   }, longId)
   expect(headerCheck, 'status line stands right of time label on same row in the quiet orange of a todo that waits on its clock, as its row mark and clock, with matching tooltip').toEqual({
@@ -1737,7 +1737,7 @@ test('selected delegated todo shows status line right of time label, hides while
     bg: 'rgba(0, 0, 0, 0)',
     tooltipMatchesMark: true,
     tooltipHasNextWake: true,
-    rowMark: [true, 'rgb(255, 170, 68)', 'rgba(255, 170, 68, 0.15)', 'rgb(255, 170, 68)'],
+    rowMark: [true, 'rgb(255, 170, 68)', 'rgba(255, 170, 68, 0.15)', 'rgb(255, 170, 68)', ' 3d'],
   })
   // an agent at work on the todo (it runs: the sparkle lists it then) takes the blue back on the line and the
   // row at once, the clock staying; the orange returns when the run ends
@@ -1745,12 +1745,13 @@ test('selected delegated todo shows status line right of time label, hides while
     page.evaluate(id => {
       const meta = document.querySelector(`#super-container-${id} > .item-meta`) as HTMLElement
       const rowAge = document.querySelector(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${id}"] mark.age`) as HTMLElement
-      return [getComputedStyle(meta).color, getComputedStyle(rowAge).color, rowAge.classList.contains('wake'), parseFloat(getComputedStyle(rowAge, '::after').width) > 0]
+      const wl = rowAge.querySelector('.wake-left') as HTMLElement
+      return [getComputedStyle(meta).color, getComputedStyle(rowAge).color, rowAge.classList.contains('wake'), parseFloat(getComputedStyle(wl, '::before').width) > 0, wl.textContent]
     }, longId)
   await page.evaluate(id => void ((window as any)._item(id).running = true), longId)
-  await expect.poll(tints, { message: 'a running todo with an armed wake shows the blue on its line and its row, the clock kept', timeout: 10_000 }).toEqual(['rgba(102, 170, 255, 0.6)', 'rgb(102, 170, 255)', true, true])
+  await expect.poll(tints, { message: 'a running todo with an armed wake shows the blue on its line and its row, the clock kept and countdown hidden', timeout: 10_000 }).toEqual(['rgba(102, 170, 255, 0.6)', 'rgb(102, 170, 255)', true, true, ''])
   await page.evaluate(id => void ((window as any)._item(id).running = false), longId)
-  await expect.poll(tints, { message: 'the orange returns on both when the run ends', timeout: 10_000 }).toEqual(['rgba(255, 170, 68, 0.6)', 'rgb(255, 170, 68)', true, true])
+  await expect.poll(tints, { message: 'the orange and countdown return on both when the run ends', timeout: 10_000 }).toEqual(['rgba(255, 170, 68, 0.6)', 'rgb(255, 170, 68)', true, true, ' 3d'])
 
   // 2) Longest line at 375 px gives way with an ellipsis while time label stays whole
   await page.setViewportSize({ width: 375, height: 800 })
@@ -9671,7 +9672,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       })
       .toBe(true)
 
-    // Give the MIDDLE delegated row a checkin bell so unbelled delegated rows sit BOTH before and after it
+    // Give the MIDDLE delegated row a checkin bell (with an older updated time so clearing demotes it)
     const delRows11 = (await delegatedRowNames()).filter((n): n is string => !!n)
     expect(delRows11.length, 'at least three delegated rows for walk').toBeGreaterThanOrEqual(3)
     const delBefore = delRows11[0]!
@@ -9681,7 +9682,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     await writeStore(
       (await storeDocId(`global_store_${delBelledSavedId}`, BIN_USER, BIN_SECRET)) ?? 'e2e-bin-store-jk-bell',
       `global_store_${delBelledSavedId}`,
-      { _agent: { state: { held: 'agent', reason: 'delegated', epoch: 1, rev: 2, surfaced: 1, updated: Date.now() } } },
+      { _agent: { state: { held: 'agent', reason: 'delegated', epoch: 1, rev: 2, surfaced: 1, surfaced_at: Date.now(), updated: Date.now() - 120_000 } } },
       BIN_USER,
       BIN_SECRET,
     )
@@ -9691,11 +9692,13 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       page.locator(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${delBelledId}"] mark.waits`),
       'middle delegated row shows checkin bell',
     ).toHaveText('checkin', { timeout: 30_000 })
+    const promotedDel = [delBelled, delBefore, delAfter, ...delRows11.slice(3)]
+    await expect.poll(delegatedRowNames, { message: 'bell promotes to top', timeout: 15_000 }).toEqual(promotedDel)
     const delBeforeId = await page.evaluate(n => window._item(n, true)?.id ?? null, delBefore)
     const delAfterId = await page.evaluate(n => window._item(n, true)?.id ?? null, delAfter)
     await expect(
       page.locator(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${delBeforeId}"] mark.waits`),
-      'first delegated row has no bell',
+      'second delegated row has no bell',
     ).toHaveCount(0)
     await expect(
       page.locator(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${delAfterId}"] mark.waits`),
@@ -9704,7 +9707,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
 
     const mainRows11 = (await mainRowNames()).filter((n): n is string => !!n)
     expect(mainRows11.length, 'main list holds multiple rows below delegated list').toBeGreaterThanOrEqual(2)
-    const expectedSeq11 = [...delRows11, ...mainRows11]
+    const expectedSeq11 = [...promotedDel, ...mainRows11]
 
     const pressAndRead = async (key: 'j' | 'k', expected: string, msg: string) => {
       await page.keyboard.press(key)
@@ -9712,20 +9715,20 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       return await boxNow()
     }
 
-    // Forward walk from nothing selected: lands on first delegated row (unbelled), walks all delegated rows
+    // Forward walk from nothing selected: lands on promoted bell row, walks all delegated rows
     // and main list in page order, then wraps back to first delegated row
     await userSet(page, '')
     await expect.poll(boxNow, { timeout: 5_000 }).toBe('')
     await unfocus()
     const fwdWalk: string[] = []
-    for (const [i, target] of [...expectedSeq11, delBefore].entries()) {
+    for (const [i, target] of [...expectedSeq11, delBelled].entries()) {
       fwdWalk.push(await pressAndRead('j', target, `j step ${i + 1} lands on ${target}`))
     }
-    expect(fwdWalk, 'j from empty walks every delegated row (unbelled included), then main list, then wraps back to first row').toEqual([...expectedSeq11, delBefore])
+    expect(fwdWalk, 'j walks promoted bell, delegated, main, wraps').toEqual([...expectedSeq11, delBelled])
     expect(fwdWalk.includes(delBefore) && fwdWalk.includes(delAfter), 'j walk stops on unbelled delegated rows').toBe(true)
 
     // Backward walk from first delegated row: wraps to last main row, walks main list and delegated list in reverse
-    const bwdExpected = [...expectedSeq11.slice(1).reverse(), delBefore]
+    const bwdExpected = [...expectedSeq11.slice(1).reverse(), delBelled]
     const bwdWalk: string[] = []
     for (const [i, target] of bwdExpected.entries()) {
       bwdWalk.push(await pressAndRead('k', target, `k step ${i + 1} lands on ${target}`))
@@ -9743,8 +9746,8 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     await userSet(page, '')
     await expect.poll(boxNow, { timeout: 5_000 }).toBe('')
     await unfocus()
-    await pressAndRead('j', delBefore, 'j 1 lands on delBefore')
-    await pressAndRead('j', delBelled, 'j 2 lands on delBelled')
+    await pressAndRead('j', delBelled, 'j 1 lands on promoted delBelled')
+    await pressAndRead('j', delBefore, 'j 2 lands on unbelled delBefore')
     await pressAndRead('j', delAfter, 'j 3 lands on unbelled delAfter')
     await expect
       .poll(() => guestState().then(s => ({ names: s.names, titles: s.titles, nav: [s.colors.up, s.colors.down] })), {
@@ -9795,16 +9798,23 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         titles: ['Show last change (h)', 'Delegate to the agent (a)', 'Take back from the agent (u)', 'Do not disturb (z)', 'Previous row (k; Shift+k in other window)', 'Next row (j; Shift+j in other window)'],
         nav: [LIT_COLOR, LIT_COLOR],
       })
-    await pressAndRead('j', delRows11[3] ?? mainRows11[0]!, 'j from unbelled delegated row steps to next row in page order')
+    await pressAndRead('j', promotedDel[3] ?? mainRows11[0]!, 'j from unbelled delegated row steps to next row in page order')
     await clickDelRow(delAfterId!, delAfter)
-    await pressAndRead('k', delBelled, 'k from unbelled delegated row steps to previous row in page order')
+    await pressAndRead('k', delBefore, 'k from unbelled delegated row steps to previous row in page order')
 
-    // Click unbelled delegated row BEFORE the bell row:
-    // j steps to delBelled, k wraps past start to last row of sequence (mainRows11[last])
+    // Click unbelled delegated row AFTER promoted bell: j -> delAfter, k -> delBelled
     await clickDelRow(delBeforeId!, delBefore)
-    await pressAndRead('j', delBelled, 'j from first unbelled delegated row steps to delBelled')
+    await pressAndRead('j', delAfter, 'j from second delegated row steps to delAfter')
     await clickDelRow(delBeforeId!, delBefore)
-    await pressAndRead('k', mainRows11[mainRows11.length - 1]!, 'k from first unbelled delegated row wraps to last row of sequence')
+    await pressAndRead('k', delBelled, 'k from second delegated row steps to promoted delBelled')
+
+    // Clearing the selected bell moves the row out of the bell group while keeping selection on it
+    await clickDelRow(delBelledId!, delBelled)
+    await page.locator(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${delBelledId}"] mark.waits`).click()
+    await expect(page.locator(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${delBelledId}"] mark.waits`)).toHaveCount(0, { timeout: 15_000 })
+    await expect.poll(delegatedRowNames, { message: 'cleared bell demotes', timeout: 15_000 }).not.toEqual(promotedDel)
+    expect(await boxNow(), 'selection stays after bell clear').toBe(delBelled)
+    await expect(page.locator(`.column:not(.hidden) .todoer-widget .list-item-container.selected[data-id="${delBelledId}"]`)).toHaveCount(1)
 
     // Narrow 420 px delegated project row cut on the left (#jk_del_b) with stats/wake projection
     // and an uncleared checkin bell: mark.age.wake shows bare age with drawn clock ::after matching
@@ -9835,7 +9845,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     const jkBItemId = (await page.evaluate(() => window._item('#jk_del_b', true)?.id ?? null))!
     const projRow = page.locator(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${jkBItemId}"]`)
     await expect(projRow.locator('mark.waits'), 'delegated project row shows checkin bell').toHaveText('checkin', { timeout: 30_000 })
-    await expect(projRow.locator('mark.age.wake'), 'delegated project row shows bare age with wake class').toHaveText('5m', { timeout: 15_000 })
+    await expect(projRow.locator('mark.age.wake'), 'delegated project row shows age and orange clock countdown').toHaveText('5m 3d', { timeout: 15_000 })
     await userSet(page, '')
     await expect.poll(boxNow, { timeout: 5_000 }).toBe('')
     await page.setViewportSize({ width: 420, height: 800 })
@@ -9860,7 +9870,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         const hitBell = hitAt(bellRect)
         const hitTag = hitAt(tagRect)
         const ageTitle = age.getAttribute('title') ?? ''
-        const clockAfter = getComputedStyle(age, '::after')
+        const clockAfter = getComputedStyle(age.querySelector('.wake-left')!, '::before')
         const bellBefore = getComputedStyle(bell, '::before')
         const clockW = parseFloat(clockAfter.width)
         const clockH = parseFloat(clockAfter.height)
@@ -9969,7 +9979,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
     )
     const ltrNamedRow = page.locator(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${ltrNamedItemId}"]`)
     await expect(ltrNamedRow.locator('mark.waits'), 'LTR named project row shows checkin bell').toHaveText('checkin', { timeout: 30_000 })
-    await expect(ltrNamedRow.locator('mark.age.wake'), 'LTR named project row shows bare age with wake class').toHaveText('5m', { timeout: 15_000 })
+    await expect(ltrNamedRow.locator('mark.age.wake'), 'LTR named project row shows age and orange clock countdown').toHaveText('5m 3d', { timeout: 15_000 })
     await userSet(page, '')
     await expect.poll(boxNow, { timeout: 5_000 }).toBe('')
     try {
@@ -9988,7 +9998,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         const bellRect = bell.getBoundingClientRect()
         const plainRect = plainAge.getBoundingClientRect()
         const plainRowRect = plainRow.getBoundingClientRect()
-        const clockAfter = getComputedStyle(age, '::after')
+        const clockAfter = getComputedStyle(age.querySelector('.wake-left')!, '::before')
         const bellBefore = getComputedStyle(bell, '::before')
         const clockW = parseFloat(clockAfter.width)
         const clockH = parseFloat(clockAfter.height)
@@ -10053,7 +10063,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
             const plainRow = plainAge?.parentElement as HTMLElement | null
             const plainRect = plainAge?.getBoundingClientRect() ?? null
             const plainRowRect = plainRow?.getBoundingClientRect() ?? null
-            const clockAfter = getComputedStyle(age, '::after')
+            const clockAfter = getComputedStyle(age.querySelector('.wake-left')!, '::before')
             const bellBefore = getComputedStyle(bell, '::before')
             const clockW = parseFloat(clockAfter.width)
             const clockH = parseFloat(clockAfter.height)
@@ -10067,7 +10077,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
               range.setEnd(afterText, 4)
               alphaStartRect = range.getBoundingClientRect()
             }
-            const beforeTagRight = checkLbl ? labelRect.right : (leadRect?.right ?? bellRect.right)
+            const beforeTagRight = leadRect?.right ?? bellRect.right
             return {
               ageStartsInRow:
                 ageRect.left >= rowRect.left - 0.5 &&
@@ -10100,10 +10110,12 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
                 bell.scrollWidth <= bell.clientWidth + 1,
               hitBellSelf: !!hitBell && (hitBell === bell || bell.contains(hitBell)),
               labelInRow: checkLbl
-                ? labelRect.left > bellRect.right &&
-                  labelRect.right <= rowRect.right + 0.5 &&
-                  labelRect.top >= rowRect.top - 0.5 &&
-                  labelRect.bottom <= rowRect.bottom + 0.5
+                ? !!leadRect &&
+                  leadRect.left > bellRect.right &&
+                  leadRect.width >= 60 &&
+                  leadRect.right <= rowRect.right + 0.5 &&
+                  leadRect.top >= rowRect.top - 0.5 &&
+                  leadRect.bottom <= rowRect.bottom + 0.5
                 : null,
               hitLabelSelf: checkLbl ? !!hitLabel && (hitLabel === label || label.contains(hitLabel)) : null,
               tagText: tag.textContent ?? '',
@@ -10174,6 +10186,32 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       })
       await ltrNamedRow.locator('mark', { hasText: /^#todo$/ }).click()
       await expect.poll(boxNow, { message: 'clicking #todo tag on narrow 320 px LTR named project row sets MindBox to #todo', timeout: 5_000 }).toBe('#todo')
+      await userSet(page, '')
+      await expect.poll(boxNow, { timeout: 5_000 }).toBe('')
+      await page.evaluate(id => {
+        const it = window._item('id:' + id, true) as any
+        it?.write?.(it.text.replace('\n', ' +3p\n'), '')
+      }, ltrNamedItemId)
+      await expect(ltrNamedRow.locator('mark.score')).toHaveText('+3', { timeout: 10_000 })
+      const scored320 = await page.evaluate(id => {
+        const row = document.querySelector(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${id}"] > .list-item`) as HTMLElement | null
+        const age = row?.querySelector(':scope > mark.age.wake') as HTMLElement | null
+        const sc = row?.querySelector(':scope > mark.score') as HTMLElement | null
+        const bell = row?.querySelector(':scope > mark.waits') as HTMLElement | null
+        const tag = [...(row?.querySelectorAll('mark:not(.age):not(.waits):not(.score)') ?? [])].find(m => m.textContent === '#todo') as HTMLElement | null
+        const plain = row?.closest('.list')?.querySelector('.list-item > mark.age:not(.wake)')?.parentElement?.getBoundingClientRect()
+        if (!row || !age || !sc || !bell || !tag || !plain) return null
+        row.scrollIntoView({ block: 'center' })
+        const [r, a, s, b, t] = [row, age, sc, bell, tag].map(e => e.getBoundingClientRect())
+        const hit = (x: DOMRect, el: HTMLElement) => { const h = document.elementFromPoint((x.left + x.right) / 2, (x.top + x.bottom) / 2); return !!h && (h === el || el.contains(h)) }
+        return {
+          oneLine: Math.abs(r.height - plain.height) <= 1.5 && Math.abs(a.top - t.top) <= 2 && Math.abs(b.top - t.top) <= 2,
+          ordered: a.right < s.left && s.right < b.left && b.right < t.left && t.right <= r.right + 0.5,
+          hitBell: hit(b, bell),
+          hitTag: hit(t, tag),
+        }
+      }, ltrNamedItemId)
+      expect(scored320, '320 px row with countdown, score, bell stays one line and clickable').toEqual({ oneLine: true, ordered: true, hitBell: true, hitTag: true })
     } finally {
       await page.setViewportSize({ width: 1280, height: 800 })
       await userSet(page, '')
