@@ -8085,24 +8085,45 @@
       return !items.some(item => item.editing || item.composing) && removeZWSP(editorText) === held && (!box || removeZWSP(box.value) === held) ? null : 'route_draft'
     }
     const createSwipeCueView = (wrap: HTMLDivElement, back: HTMLSpanElement, fwd: HTMLSpanElement): SwipeCueView => {
-      let active: HTMLSpanElement | null = null
+      let active: HTMLSpanElement | null = null, fade: Animation | null = null
+      const clearFade = () => {
+        if (!fade) return
+        const a = fade
+        fade = null
+        try { a.cancel() } catch {}
+      }
       const clearActive = () => {
         if (!active) return
         active.removeAttribute('data-active'); active.removeAttribute('data-tone'); active.style.removeProperty('--p')
         active = null
       }
+      const clearCancel = () => {
+        clearFade()
+        wrap.removeAttribute('data-reason')
+      }
+      const setActive = (side: -1 | 1, tone: string | null, progress: number) => {
+        active = side === -1 ? back : fwd
+        if (tone) active.setAttribute('data-tone', tone)
+        active.setAttribute('data-active', '1'); active.style.setProperty('--p', String(progress))
+      }
       return {
         show(c) {
-          clearActive()
+          clearCancel(); clearActive()
           back.textContent = c.backText; fwd.textContent = c.fwdText
-          active = c.side === -1 ? back : fwd
-          const tone = c.side === -1 ? c.backTone : c.fwdTone
-          if (tone) active.setAttribute('data-tone', tone)
-          active.setAttribute('data-active', '1'); active.style.setProperty('--p', String(c.progress))
+          setActive(c.side, c.side === -1 ? c.backTone : c.fwdTone, c.progress)
           wrap.setAttribute('data-show', '1')
         },
         update(p) { active?.style.setProperty('--p', String(p)) },
-        hide() { wrap.removeAttribute('data-show'); clearActive() },
+        cancel(side, progress, text) {
+          clearCancel(); clearActive()
+          setActive(side, 'cancel', progress)
+          wrap.setAttribute('data-reason', text)
+          wrap.setAttribute('data-show', '1')
+          if (!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches && typeof wrap.animate === 'function') {
+            try { fade = wrap.animate([{ opacity: 1 }, { opacity: 0 }], { delay: 500, duration: 250, easing: 'linear', fill: 'forwards' }) } catch {}
+          }
+        },
+        hide() { clearCancel(); wrap.removeAttribute('data-show'); clearActive() },
       }
     }
     const light = () => { postHaptic('light', window, fixed) }
@@ -17992,6 +18013,15 @@
     visibility: hidden;
   }
   .swipe-cue:global([data-show='1']) { visibility: visible; }
+  .swipe-cue:global([data-reason])::after {
+    content: attr(data-reason);
+    position: absolute; top: calc(100% + 6px); left: 50%; transform: translateX(-50%);
+    padding: 4px 10px; border-radius: 999px; white-space: nowrap; max-width: calc(100vw - 24px); box-sizing: border-box;
+    font-size: 13px; font-weight: 600; line-height: 1.2;
+    color: #1f1700; background: rgba(245, 208, 66, 0.94); border: 1px solid rgba(120, 88, 0, 0.35);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+    pointer-events: none; -webkit-user-select: none; user-select: none;
+  }
   .swipe-cue-tri {
     width: 57px; height: 62px; flex: none; box-sizing: border-box;
     display: inline-flex; align-items: center; justify-content: center; white-space: nowrap;
@@ -18005,16 +18035,19 @@
   .swipe-cue-tri:global([data-active='1']) { transform: scale(calc(1 + 0.41421356 * var(--p, 0))); }
   .swipe-cue-tri:global([data-tone='ok']) { color: #dcffea; background: rgba(42, 145, 84, 0.78); }
   .swipe-cue-tri:global([data-tone='no']) { color: #ffe2e2; background: rgba(185, 52, 52, 0.78); }
+  .swipe-cue-tri:global([data-tone='cancel']) { color: #fff8cc; background: rgba(188, 148, 24, 0.84); }
   @supports ((-webkit-backdrop-filter: blur(3px)) or (backdrop-filter: blur(3px))) {
     .swipe-cue-tri { -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); background: rgba(120, 128, 140, 0.34); }
     .swipe-cue-tri:global([data-tone='ok']) { background: rgba(65, 195, 115, 0.36); background: rgba(65, 195, 115, calc(0.24 + 0.24 * var(--p, 0))); }
     .swipe-cue-tri:global([data-tone='no']) { background: rgba(230, 70, 70, 0.40); background: rgba(230, 70, 70, calc(0.28 + 0.24 * var(--p, 0))); }
+    .swipe-cue-tri:global([data-tone='cancel']) { background: rgba(240, 200, 45, 0.42); background: rgba(240, 200, 45, calc(0.30 + 0.24 * var(--p, 0))); }
   }
   @media (prefers-reduced-motion: reduce) {
     .swipe-cue-tri:global([data-active='1']) { transform: none; }
     @supports ((-webkit-backdrop-filter: blur(3px)) or (backdrop-filter: blur(3px))) {
       .swipe-cue-tri:global([data-tone='ok']) { background: rgba(65, 195, 115, 0.36); }
       .swipe-cue-tri:global([data-tone='no']) { background: rgba(230, 70, 70, 0.40); }
+      .swipe-cue-tri:global([data-tone='cancel']) { background: rgba(240, 200, 45, 0.42); }
     }
   }
   .pagehide-note { position: fixed; z-index: 90; bottom: 96px; left: 50%; transform: translateX(-50%); width: max-content; box-sizing: border-box; display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px); padding: 6px 10px; border-radius: 6px; background: #422; color: #fdd; border: 1px solid #a55; font-size: 13px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5); pointer-events: none; }

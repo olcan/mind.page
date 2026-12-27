@@ -1242,6 +1242,7 @@ function makeDiagEnv(opts: {
   let canSwipeFlag = true
   let token = 'owner\x00k1\x001\x000\x001\x000\x00https://olcan.com/'
   let selCollapsed = true
+  let throwTimer = !!opts.throwingTimer, throwClear = false, throwEntries = !!opts.throwingEntries, throwToken = false
   let traverseMode: 'ok' | 'same' | 'hold' | 'reject' | 'no-promise' | 'throw' = 'ok'
   let releaseHeld: (() => void) | null = null
   let nextTimerId = 1
@@ -1297,7 +1298,7 @@ function makeDiagEnv(opts: {
           entries: () => {
             entriesCalls++
             opts.onEntries?.(setWall)
-            if (opts.throwingEntries) throw new Error('entries-boom')
+            if (throwEntries) throw new Error('entries-boom')
             return navEntries
           },
           traverseTo: (key: string) => {
@@ -1330,12 +1331,12 @@ function makeDiagEnv(opts: {
     getSelection: () => ({ isCollapsed: selCollapsed }),
     getComputedStyle: (el: { _overflowX?: string }) => { styleReads++; return { overflowX: el._overflowX ?? 'visible' } },
     setTimeout: (fn: () => void, ms: number) => {
-      if (opts.throwingTimer) throw new Error('timer-boom')
+      if (throwTimer) throw new Error('timer-boom')
       const entry: DiagTimerEntry = { id: nextTimerId++, at: clock + ms, fn, cleared: false }
       timers.push(entry)
       return entry.id
     },
-    clearTimeout: (id: number) => { const f = timers.find(tm => tm.id === id); if (f) f.cleared = true },
+    clearTimeout: (id: number) => { if (throwClear) throw new Error('clear-boom'); const f = timers.find(tm => tm.id === id); if (f) f.cleared = true },
   })
 
   const sink = (line: string) => {
@@ -1360,7 +1361,7 @@ function makeDiagEnv(opts: {
     getContentRoot: () => root,
     canSwipe: opts.useRouteRefusal === false ? () => canSwipeFlag : () => readRouteRefusal() === null,
     getRouteRefusal: opts.useRouteRefusal === false ? undefined : readRouteRefusal,
-    getEntryToken: () => { tokenReads++; return token },
+    getEntryToken: () => { tokenReads++; if (throwToken) throw new Error('token-boom'); return token },
     now: () => clock,
     observer,
     cue: opts.cue,
@@ -1398,6 +1399,13 @@ function makeDiagEnv(opts: {
     setToken: (v: string) => { token = v },
     setSelCollapsed: (v: boolean) => { selCollapsed = v },
     setTraverseMode: (m: typeof traverseMode) => { traverseMode = m },
+    setCurEntry: (v: NavEntryLike | null) => { curEntry = v },
+    setFail: (f: { timer?: boolean; clear?: boolean; entries?: boolean; token?: boolean }) => {
+      if (f.timer !== undefined) throwTimer = f.timer
+      if (f.clear !== undefined) throwClear = f.clear
+      if (f.entries !== undefined) throwEntries = f.entries
+      if (f.token !== undefined) throwToken = f.token
+    },
     releaseHeld: () => { releaseHeld?.(); releaseHeld = null },
     getStyleReads: () => styleReads,
     resetStyleReads: () => { styleReads = 0 },
@@ -3558,24 +3566,27 @@ test('todo choice veto: ignores choose from unrelated elements and choose while 
 
 function makeCuePair(
   cfg: Parameters<typeof makeDiagEnv>[0] & {
-    spy?: { throwShow?: boolean; returnFalse?: boolean; throwUpdate?: boolean }
+    spy?: { throwShow?: boolean; returnFalse?: boolean; throwUpdate?: boolean; throwCancel?: boolean; cancelFalse?: boolean }
     noCue?: boolean
     throwReveal?: boolean
   } = {},
 ) {
   const { spy: spyCfg, noCue, throwReveal, ...envCfg } = cfg
-  const shows: SwipeCueShow[] = [], updates: number[] = []
-  let hides = 0, visible = false, reveals = 0, commits = 0, x0 = 150, idA = 1, idB = 2
-  const view: SwipeCueView = {
-    show(c) {
+  const shows: SwipeCueShow[] = [], updates: number[] = [], cancels: Array<{ side: SwipeDirection; progress: number; text: string }> = []
+  let hides = 0, visible = false, tone: 'preview' | 'cancel' | null = null, reveals = 0, commits = 0, x0 = 150, idA = 1, idB = 2
+  const view = {
+    show(c: SwipeCueShow) {
       if (spyCfg?.throwShow) throw new Error('cue-show-boom')
       if (spyCfg?.returnFalse) return false
-      shows.push(c)
-      visible = true
-      return true
+      shows.push(c); visible = true; tone = 'preview'; return true
     },
-    update(p) { if (spyCfg?.throwUpdate) throw new Error('cue-update-boom'); updates.push(p) },
-    hide() { hides++; visible = false },
+    update(p: number) { if (spyCfg?.throwUpdate) throw new Error('cue-update-boom'); updates.push(p) },
+    cancel(side: SwipeDirection, progress: number, text: string) {
+      if (spyCfg?.throwCancel) throw new Error('cue-cancel-boom')
+      if (spyCfg?.cancelFalse) return false
+      cancels.push({ side, progress, text }); visible = true; tone = 'cancel'; return true
+    },
+    hide() { hides++; visible = false; tone = null },
   }
   const e = makeDiagEnv({
     withDiag: false, ...envCfg,
@@ -3605,10 +3616,11 @@ function makeCuePair(
     for (const dx of moves) move(dx)
     await end(dxEnd, 0, 20)
   }
+  const emit = (type: 'touchstart' | 'touchmove' | 'touchend', touches: unknown[], changed?: unknown[], timeStamp = e.getClock()) =>
+    e.win.emit(type, changed ? { isTrusted: true, timeStamp, touches, changedTouches: changed } : { isTrusted: true, timeStamp, touches })
   return {
-    e, shows, updates, pair, start, emitMove, move, emitEnd, end, run,
-    get hides() { return hides },
-    get visible() { return visible },
+    e, shows, updates, cancels, pair, emit, start, emitMove, move, emitEnd, end, run,
+    get hides() { return hides }, get visible() { return visible }, get tone() { return tone },
     get reveals() { return reveals },
     get commits() { return commits },
     get entries() { return e.getEntriesCalls() },
@@ -3655,15 +3667,23 @@ test('swipe cue: reveals once at 20 px with 3:1 ratio in tracking only, uses slo
     expect(p.updates).toEqual([0.5, 1])
     await p.end(60)
 
-    // Retreat from (70, 23) to (60, 0) survives 10 px retreat and shrinks below remembered 69 px ratio; 59 rejects and clears
+    // Retreat from (70, 23) to (60, 0) survives 10 px retreat; 59 turns yellow and trailing lift leaves it
     p.start(); p.move(70, 23)
     expect(p.shows[3].progress).toBe(1)
     p.move(60)
     expect(p.updates[2]).toBeCloseTo(40 / 49, 10)
-    expect(p.visible).toBe(true)
+    const revPrev = p.e.timers.at(-1)!
     p.move(59)
-    expect({ visible: p.visible, cleared: p.e.timers.at(-1)?.cleared }).toEqual({ visible: false, cleared: true })
+    const revCan = p.e.timers.at(-1)!
+    expect({ tone: p.tone, prevCleared: revPrev.cleared, ms: revCan.at - p.e.getClock(), text: p.cancels.at(-1)?.text }).toEqual({
+      tone: 'cancel', prevCleared: true, ms: 750, text: 'went back',
+    })
+    expect(p.cancels.at(-1)?.progress).toBeCloseTo(40 / 49, 10)
+    const nCan = p.cancels.length, nTm = p.e.timers.length
     await p.end(59)
+    expect({ tone: p.tone, cancels: p.cancels.length, timers: p.e.timers.length, cleared: revCan.cleared }).toEqual({
+      tone: 'cancel', cancels: nCan, timers: nTm, cleared: false,
+    })
 
     // Physical left lights right Forward (+1) with tint on forward side only
     p.start(250); p.move(-30)
@@ -3752,24 +3772,43 @@ test('swipe cue: arms one hide timer for remaining 1000 ms, ignores stale expiry
       expect(p.visible).toBe(true)
       p.e.advance(1) // exact 1000 ms -> expires
       expect({ visible: p.visible, timers: p.e.timers.length, reveals: p.reveals }).toEqual({ visible: false, timers: 1, reveals: 1 })
-      // Further move and lift at exact 1000 ms do not re-show, yet lift still qualifies and traverses
+      // Further move and lift at exact 1000 ms do not re-show, yet lift still traverses with no yellow
       p.emitMove(75)
-      expect({ shows: p.shows.length, updates: p.updates.length, timers: p.e.timers.length }).toEqual({ shows: 1, updates: 0, timers: 1 })
+      expect({ shows: p.shows.length, updates: p.updates.length, timers: p.e.timers.length, cancels: p.cancels.length }).toEqual({ shows: 1, updates: 0, timers: 1, cancels: 0 })
       await p.emitEnd(75)
-      expect(p.e.traversed).toEqual(['k0'])
+      expect({ traversed: p.e.traversed, visible: p.visible, cancels: p.cancels.length }).toEqual({ traversed: ['k0'], visible: false, cancels: 0 })
+      p.e.ctrl.destroy()
+    }
+    // 1b. Expiry alone invents nothing; late >1000 ms lift starts 750 ms yellow 'too slow'
+    {
+      const p = makeCuePair()
+      p.start(100); p.e.advance(120); p.emitMove(30); p.e.advance(1880)
+      expect({ visible: p.visible, cancels: p.cancels.length }).toEqual({ visible: false, cancels: 0 })
+      await p.emitEnd(75)
+      expect({ tone: p.tone, cancels: p.cancels, traversed: p.e.traversed }).toEqual({
+        tone: 'cancel', cancels: [{ side: -1, progress: 0.25, text: 'too slow' }], traversed: [],
+      })
+      p.e.advance(749)
+      expect(p.visible).toBe(true)
+      p.e.advance(1)
+      expect(p.visible).toBe(false)
       p.e.ctrl.destroy()
     }
 
-    // 2. Stale timer callback from pair 1 is inert on pair 2
+    // 2. Stale preview and yellow timer callbacks from pair 1 are inert on pair 2
     {
       const p = makeCuePair({ delayTimers: true })
       p.start(100); p.e.advance(30); p.emitMove(30)
-      const staleTimer = p.e.timers[0]
+      const stalePrev = p.e.timers[0]
       await p.emitEnd(30)
-      p.e.advance(50); p.start(100, 3, 4); p.e.advance(30); p.emitMove(30)
-      expect(p.visible).toBe(true)
-      staleTimer.fn()
-      expect({ visible: p.visible, cleared: p.e.timers[1].cleared }).toEqual({ visible: true, cleared: false })
+      const staleCan = p.e.timers[1]
+      expect({ tone: p.tone, prevCleared: stalePrev.cleared }).toEqual({ tone: 'cancel', prevCleared: true })
+      p.e.advance(50); p.start(100, 3, 4)
+      expect({ visible: p.visible, canCleared: staleCan.cleared }).toEqual({ visible: false, canCleared: true })
+      p.e.advance(30); p.emitMove(30)
+      stalePrev.fn()
+      staleCan.fn()
+      expect({ visible: p.visible, cleared: p.e.timers[2].cleared }).toEqual({ visible: true, cleared: false })
       p.e.ctrl.destroy()
     }
 
@@ -3792,29 +3831,40 @@ test('swipe cue: arms one hide timer for remaining 1000 ms, ignores stale expiry
       p.e.ctrl.destroy()
     }
 
-    // 4. Clearing on rejection, cancel, scroll, viewport scroll/resize, blur, popstate, compositionstart, pagehide, visibilitychange, destroy
-    const interrupts: Array<(e: ReturnType<typeof makeDiagEnv>) => void> = [
-      e => {
+    // 4. Visible interrupts turn yellow for 750 ms; pagehide, hidden visibilitychange, and destroy stay silent and force cleanup without a pair
+    const interrupts: Array<[string | null, (e: ReturnType<typeof makeDiagEnv>) => void]> = [
+      ['third finger', e => {
         const t3 = e.mkTouch(3, 150, 320, e.elA)
         e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 130, 200, e.elA), e.mkTouch(2, 130, 260, e.elB), t3], changedTouches: [t3] })
-      },
-      e => e.win.emit('touchcancel', { isTrusted: true, touches: [] }),
-      e => e.win.emit('scroll', { timeStamp: e.getClock() }),
-      e => e.vv.emit('scroll', { timeStamp: e.getClock() }),
-      e => e.vv.emit('resize', { timeStamp: e.getClock() }),
-      e => e.win.emit('blur'),
-      e => e.win.emit('popstate'),
-      e => e.win.emit('compositionstart'),
-      e => e.win.emit('pagehide'),
-      e => { e.doc.visibilityState = 'hidden'; e.doc.emit('visibilitychange') },
-      e => e.ctrl.destroy(),
+      }],
+      ['interrupted', e => e.win.emit('touchcancel', { isTrusted: true, touches: [] })],
+      ['page moved', e => e.win.emit('scroll', { timeStamp: e.getClock() })],
+      ['page moved', e => e.vv.emit('scroll', { timeStamp: e.getClock() })],
+      ['page moved', e => e.vv.emit('resize', { timeStamp: e.getClock() })],
+      ['interrupted', e => e.win.emit('blur')],
+      ['page changed', e => e.win.emit('popstate')],
+      ['not ready', e => e.win.emit('compositionstart')],
+      [null, e => e.win.emit('pagehide')],
+      [null, e => { e.doc.visibilityState = 'hidden'; e.doc.emit('visibilitychange') }],
+      [null, e => e.ctrl.destroy()],
     ]
-    for (const fire of interrupts) {
+    for (const [text, fire] of interrupts) {
       const p = makeCuePair()
       p.start(100); p.e.advance(30); p.emitMove(30)
-      expect(p.visible).toBe(true)
       fire(p.e)
-      expect({ visible: p.visible, cleared: p.e.timers[0].cleared }).toEqual({ visible: false, cleared: true })
+      expect(p.e.timers[0].cleared).toBe(true)
+      if (text) {
+        expect({ tone: p.tone, cancels: p.cancels }).toEqual({ tone: 'cancel', cancels: [{ side: -1, progress: 0.25, text }] })
+        p.e.advance(750)
+        expect(p.visible).toBe(false)
+      } else {
+        expect({ visible: p.visible, cancels: p.cancels }).toEqual({ visible: false, cancels: [] })
+        const q = makeCuePair()
+        q.start(100); q.move(30); await q.end(30)
+        fire(q.e)
+        expect({ visible: q.visible, cleared: q.e.timers.at(-1)?.cleared }).toEqual({ visible: false, cleared: true })
+        q.e.ctrl.destroy()
+      }
       p.e.ctrl.destroy()
     }
   })
@@ -3837,8 +3887,10 @@ test('swipe cue: isolates preview, timer, and reveal-callback failures, respects
       { name: 'throw onReveal', cfg: { throwReveal: true }, expect: { reveals: 1, commits: 1, updates: [0.75], traversed: ['k0'], visible: false } },
       { name: 'hidden doc', hidden: true, moves: [30], expect: { shows: 0, timers: 0, reveals: 0 } },
       { name: 'lift-only', moves: [], dxEnd: 80, expect: { shows: 0, reveals: 0, commits: 1, traversed: ['k0'] } },
-      { name: 'refused lift', cfg: { navMode: 'back-only' }, moves: [-30, -60], dxEnd: -75, expect: { shows: 1, side: 1, fwdTone: 'no', reveals: 1, commits: 0, traversed: [], visible: false } },
-      { name: 'absent cue', cfg: { noCue: true }, moves: [30, 60], expect: { reveals: 0, commits: 1, timers: 0, entries: 1, traversed: ['k0'] } },
+      { name: 'refused lift', cfg: { navMode: 'back-only' }, moves: [-30, -60], dxEnd: -75, expect: { shows: 1, side: 1, fwdTone: 'no', reveals: 1, commits: 0, traversed: [], visible: true, cancels: [{ side: 1, progress: 1, text: 'nothing there' }] } },
+      { name: 'throw cancel', cfg: { spy: { throwCancel: true } }, moves: [30], dxEnd: 30, expect: { visible: false, cancels: [] } },
+      { name: 'cancel false', cfg: { spy: { cancelFalse: true } }, moves: [30], dxEnd: 30, expect: { visible: false, cancels: [] } },
+      { name: 'absent cue', cfg: { noCue: true }, moves: [30, 60], expect: { reveals: 0, commits: 1, timers: 0, entries: 1, traversed: ['k0'], cancels: [] } },
     ]
     for (const tc of cases) {
       const p = makeCuePair({ advanceCurrentEntry: true, ...tc.cfg })
@@ -3849,10 +3901,217 @@ test('swipe cue: isolates preview, timer, and reveal-callback failures, respects
           shows: p.shows.length, side: p.shows[0]?.side, fwdTone: p.shows[0]?.fwdTone,
           updates: p.updates, reveals: p.reveals, commits: p.commits, traversed: p.e.traversed,
           hides: p.hides, visible: p.visible, timers: p.e.timers.length,
-          timerCleared: p.e.timers[0]?.cleared, entries: p.entries,
+          timerCleared: p.e.timers[0]?.cleared, entries: p.entries, cancels: p.cancels,
         },
         tc.name,
       ).toMatchObject(tc.expect)
+      if (tc.name === 'refused lift') { p.e.advance(750); expect(p.visible).toBe(false) }
+      if (tc.name === 'throw cancel' || tc.name === 'cancel false') expect(p.e.timers.at(-1)?.cleared).toBe(true)
+      p.e.ctrl.destroy()
+    }
+
+    // Failed display, hidden doc, no preview, cancel-timer/clearTimeout failure, and async post-issue outcomes stay silent
+    for (const [cfg, moves, hideDoc] of [
+      [{ spy: { throwShow: true } }, [30], false],
+      [{ spy: { returnFalse: true } }, [30], false],
+      [{ spy: { throwUpdate: true } }, [25, 45], false],
+      [{ throwingTimer: true }, [30], false],
+      [{}, [30], true],
+      [{}, [], false],
+    ] as Array<[Parameters<typeof makeCuePair>[0], number[], boolean]>) {
+      const p = makeCuePair(cfg)
+      if (hideDoc) p.e.doc.visibilityState = 'hidden'
+      await p.run(moves, 30)
+      expect({ visible: p.visible, cancels: p.cancels }).toEqual({ visible: false, cancels: [] })
+      p.e.ctrl.destroy()
+    }
+    const pt = makeCuePair()
+    pt.start(); pt.move(30); pt.e.setFail({ timer: true }); await pt.end(30)
+    expect({ visible: pt.visible, cancels: pt.cancels }).toEqual({ visible: false, cancels: [] })
+    pt.e.setFail({ timer: false }); await pt.run([30, 60], 75); expect(pt.e.traversed).toEqual(['k0'])
+    pt.e.ctrl.destroy()
+
+    const pc = makeCuePair()
+    pc.start(); pc.move(30); await pc.end(30); pc.e.setFail({ clear: true }); pc.e.advance(750)
+    expect(pc.visible).toBe(false)
+    pc.e.ctrl.destroy()
+
+    const ph = makeCuePair()
+    ph.start(); ph.move(30); ph.e.doc.visibilityState = 'hidden'; await ph.end(30)
+    expect({ visible: ph.visible, cancels: ph.cancels }).toEqual({ visible: false, cancels: [] })
+    ph.e.ctrl.destroy()
+
+    for (const mode of ['ok', 'same', 'reject', 'no-promise'] as const) {
+      const p = makeCuePair({ advanceCurrentEntry: true })
+      p.e.setTraverseMode(mode)
+      await p.run([30, 60], 75)
+      expect({ visible: p.visible, cancels: p.cancels }, mode).toEqual({ visible: false, cancels: [] })
+      p.e.ctrl.destroy()
+    }
+  })
+})
+
+test('swipe cue: yellow glossary, split/staggered/dispatch refusals without observer, and silent pre-reveal set', async () => {
+  await withFakeElement(async () => {
+    type CP = ReturnType<typeof makeCuePair>
+    const lift1 = (p: CP, dx: number, dy = 0) => { const [a, b] = p.pair(dx, dy); p.e.advance(10); p.emit('touchend', [b], [a]); return b }
+    const split1 = (p: CP, dx: number) => {
+      const [a, b] = p.pair(dx); p.e.advance(10); const ts = p.e.getClock()
+      p.emit('touchend', [], [a], ts); expect(p.visible).toBe(false); return { b, ts }
+    }
+    const disp = (mut: (p: CP) => void) => async (p: CP) => { p.start(); p.move(60); mut(p); await p.end(75) }
+    const pend = (fire: (p: CP) => void) => (p: CP) => { p.start(); p.move(70); split1(p, 70); fire(p) }
+    const liveDrop: NavEntryLike[] = [
+      { key: 'k0', index: 0, url: 'https://olcan.com/', sameDocument: true },
+      { key: 'k1', index: 1, url: 'https://olcan.com/#cur', sameDocument: true },
+    ]
+    const rows: Array<[string, string, (p: CP) => void | Promise<void>, Parameters<typeof makeCuePair>[0]?]> = [
+      ['max_ms', 'too slow', async p => { p.start(); p.move(30); p.e.advance(990); await p.emitEnd(75) }],
+      ['short', 'too short', async p => { p.start(); p.move(40); await p.end(40) }],
+      ['short 1st', 'too short', p => { p.start(); p.move(40); lift1(p, 40) }],
+      ['vert', 'not level', p => { p.start(); p.move(30); p.move(60, 60) }],
+      ['ratio 1st', 'not level', p => { p.start(); p.move(70, 23); lift1(p, 65, 23) }],
+      ['sep', 'spread', p => { p.start(); p.move(30); p.move(40, 0, 40, 25) }],
+      ['rot', 'twisted', p => { p.start(); p.move(30); p.move(50, 0, 20, 0) }],
+      ['extra_start', 'extra touch', p => {
+        p.start(); p.move(70); const b = lift1(p, 70); expect(p.visible).toBe(false)
+        const c = p.e.mkTouch(3, 220, 200, p.e.elA); p.e.advance(10); p.emit('touchstart', [b, c], [c])
+      }],
+      ['stagger_ms', 'uneven lift', async p => {
+        p.start(); p.move(70); const b = lift1(p, 70); expect(p.visible).toBe(false)
+        p.e.advance(SWIPE.staggerMs + 1); p.emit('touchend', [], [b]); await p.e.flush()
+      }],
+      ['lift_drift', 'finger moved', p => {
+        p.start(); p.move(70); lift1(p, 70); expect(p.visible).toBe(false)
+        p.e.advance(10); p.emit('touchmove', [p.e.mkTouch(2, 250, 260, p.e.elB)])
+      }],
+      ['bad_list', 'interrupted', p => { p.start(); p.move(30); p.e.advance(10); p.emit('touchmove', [p.pair(30)[0]]) }],
+      ['bad_time', 'interrupted', p => { p.start(); p.move(30); p.emit('touchmove', p.pair(40), undefined, p.e.getClock() - 50) }],
+      ['split short', 'too short', p => { p.start(); p.move(40); const s = split1(p, 40); p.emit('touchend', [], [s.b], s.ts) }],
+      ['split bad', 'interrupted', pend(p => { p.e.advance(10); p.emit('touchmove', []) })],
+      ['split scroll', 'page moved', pend(p => p.e.win.emit('scroll', { timeStamp: p.e.getClock() }))],
+      ['split pop', 'page changed', pend(p => p.e.win.emit('popstate'))],
+      ['split cancel', 'interrupted', pend(p => p.e.win.emit('touchcancel', { isTrusted: true, touches: [] }))],
+      ['split comp', 'not ready', pend(p => p.e.win.emit('compositionstart'))],
+      ['split blur', 'interrupted', pend(p => p.e.win.emit('blur'))],
+      ['token', 'page changed', disp(p => p.e.setToken('changed'))],
+      ['snap_scale', 'page moved', disp(p => { p.e.vv.scale = 1.005 })],
+      ['snap_pos', 'page moved', disp(p => { p.e.body.scrollTop = 120 })],
+      ['zoom', 'page moved', disp(p => { p.e.vv.scale = 1.5 })],
+      ['sel', 'not ready', disp(p => p.e.setSelCollapsed(false))],
+      ['route_ready', 'not ready', disp(p => p.e.setRouteWhy('route_ready'))],
+      ['route_hist', 'not ready', disp(p => p.e.setRouteWhy('route_hist'))],
+      ['route_draft', 'not ready', disp(p => p.e.setRouteWhy('route_draft'))],
+      ['route', 'not ready', disp(p => p.e.setCanSwipe(false)), { useRouteRefusal: false }],
+      ['busy', 'not ready', async p => {
+        p.start(); p.move(60); p.e.setTraverseMode('hold'); expect(p.e.ctrl.traverse(-1)).toBe(true); await p.end(75); p.e.releaseHeld()
+      }],
+      ['changed neighbor', 'nothing there', disp(() => { liveDrop[0] = { key: 'k0', index: 0, url: 'https://olcan.com/other', sameDocument: true } }), { navEntries: liveDrop, curEntry: liveDrop[1] }],
+      ['no_nav', 'unavailable', disp(p => { p.e.win.navigation = undefined })],
+      ['lookup throw', 'error', disp(p => p.e.setFail({ entries: true }))],
+      ['token throw', 'error', disp(p => p.e.setFail({ token: true }))],
+      ['traverse throw', 'error', disp(p => p.e.setTraverseMode('throw'))],
+    ]
+    for (const [name, text, drive, cfg] of rows) {
+      const p = makeCuePair({ advanceCurrentEntry: true, ...cfg })
+      await drive(p)
+      expect({ n: p.cancels.length, tone: p.tone, side: p.cancels[0]?.side, text: p.cancels[0]?.text, reveals: p.reveals, commits: p.commits }, name).toEqual({
+        n: 1, tone: 'cancel', side: -1, text, reveals: 1, commits: 0,
+      })
+      if (name === 'lookup throw' || name === 'token throw') expect(p.e.traversed, name).toEqual([])
+      p.e.advance(749); expect(p.visible, `${name} 749`).toBe(true)
+      p.e.advance(1); expect(p.visible, `${name} 750`).toBe(false)
+      p.e.ctrl.destroy()
+    }
+
+    // No style reads or extra history scan on moves/cancel, and pre-reveal refusals stay silent
+    const pq = makeCuePair()
+    pq.start(); pq.e.resetStyleReads(); pq.move(30); pq.move(45); pq.move(30)
+    expect({ styleReads: pq.e.getStyleReads(), entries: pq.entries, cancels: pq.cancels.length, reveals: pq.reveals }).toEqual({
+      styleReads: 0, entries: 1, cancels: 1, reveals: 1,
+    })
+    pq.e.ctrl.destroy()
+
+    const ps = makeCuePair()
+    ps.start(); ps.move(10, 0, -10, 0); await ps.end(10)
+    for (const ts of [
+      [ps.e.mkTouch(1, 150, 200, ps.e.elA), ps.e.mkTouch(2, 150, 205, ps.e.elB)],
+      ...[ps.e.elOut, ps.e.elCtrl, ps.e.elHScroll].map(el => [ps.e.mkTouch(1, 150, 200, el), ps.e.mkTouch(2, 150, 260, ps.e.elB)]),
+    ]) { ps.emit('touchstart', ts, ts); ps.emit('touchend', [], ts) }
+    const one = ps.e.mkTouch(1, 150, 200, ps.e.elA)
+    ps.emit('touchstart', [one], [one]); ps.e.advance(SWIPE.pairGapMs + 5); ps.emit('touchmove', [one]); ps.emit('touchend', [], [one])
+    ps.emit('touchstart', [one], [one]); ps.e.advance(10); ps.emit('touchmove', [ps.e.mkTouch(1, 170, 200, ps.e.elA)]); ps.emit('touchend', [], [one])
+    expect({ cancels: ps.cancels, visible: ps.visible, reveals: ps.reveals }).toEqual({ cancels: [], visible: false, reveals: 0 })
+    ps.e.ctrl.destroy()
+  })
+})
+
+test('swipe cue: restart during yellow at 0, 490, 620, and 749 ms clears at admission, handles double cancel, and times from refusal', async () => {
+  await withFakeElement(async () => {
+    const nav = (index: number, key: string): NavEntryLike => ({ key, index, url: `https://olcan.com/#${key}`, sameDocument: true })
+    for (const delay of [0, 490, 620, 749]) {
+      for (const shape of ['sim', 'one-two', 'split'] as const) {
+        const entries = [nav(0, 'k0'), nav(1, 'k1'), nav(2, 'k2')]
+        const p = makeCuePair({ navEntries: entries, curEntry: entries[1], advanceCurrentEntry: true })
+        p.start(150, 1, 2); p.move(40); await p.end(40)
+        const tPrev1 = p.e.timers[0], tCan1 = p.e.timers[1]
+        if (delay > 0) p.e.advance(delay)
+        expect(p.tone, `${delay}/${shape}`).toBe('cancel')
+        entries.splice(0, 3, nav(0, 'k_old'), nav(1, 'k_fresh'), nav(2, 'k1'))
+        p.e.setCurEntry(entries[2])
+        const sA = p.e.mkTouch(3, 150, 200, p.e.elA), sB = p.e.mkTouch(4, 150, 260, p.e.elB)
+        if (shape === 'sim') {
+          p.emit('touchstart', [sA, sB], [sA, sB])
+        } else if (shape === 'one-two') {
+          p.emit('touchstart', [sA], [sA]); expect(p.tone).toBe('cancel')
+          p.e.advance(10); p.emit('touchstart', [sA, sB], [sB])
+        } else {
+          const ts = p.e.getClock()
+          p.emit('touchstart', [sA, sB], [sA], ts); expect(p.tone).toBe('cancel')
+          p.emit('touchstart', [sA, sB], [sB], ts)
+        }
+        expect({ visible: p.visible, tone: p.tone, cleared: tCan1.cleared, reveals: p.reveals }, `${delay}/${shape}`).toEqual({
+          visible: false, tone: null, cleared: true, reveals: 1,
+        })
+        tPrev1.fn(); tCan1.fn()
+        p.e.advance(20); p.emit('touchmove', [p.e.mkTouch(3, 190, 200, p.e.elA), p.e.mkTouch(4, 190, 260, p.e.elB)])
+        expect(p.shows[1], `${delay}/${shape}`).toEqual({ side: -1, backText: '2', fwdText: '0', backTone: 'ok', fwdTone: null, progress: 0.5 })
+        tPrev1.fn(); tCan1.fn()
+        expect({ visible: p.visible, tone: p.tone, reveals: p.reveals }).toEqual({ visible: true, tone: 'preview', reveals: 2 })
+        p.e.advance(20); p.emit('touchend', [], [p.e.mkTouch(3, 225, 200, p.e.elA), p.e.mkTouch(4, 225, 260, p.e.elB)])
+        await p.e.flush()
+        expect({ traversed: p.e.traversed, reveals: p.reveals, commits: p.commits, visible: p.visible }).toEqual({
+          traversed: ['k_fresh'], reveals: 2, commits: 1, visible: false,
+        })
+        p.e.ctrl.destroy()
+      }
+    }
+
+    // Cancel twice: second gets its full 750 ms; trailing lift 200 ms after refusal neither clears nor extends
+    const pd = makeCuePair()
+    pd.start(150, 1, 2); pd.move(40); await pd.end(40)
+    const tC1 = pd.e.timers[1]
+    pd.e.advance(300); pd.start(150, 3, 4); pd.move(30); await pd.end(30)
+    const tC2 = pd.e.timers.at(-1)!
+    expect({ cancels: pd.cancels.length, firstCleared: tC1.cleared }).toEqual({ cancels: 2, firstCleared: true })
+    pd.e.advance(450); tC1.fn()
+    expect({ visible: pd.visible, cleared: tC2.cleared }).toEqual({ visible: true, cleared: false })
+    pd.e.advance(299); expect(pd.visible).toBe(true)
+    pd.e.advance(1); expect(pd.visible).toBe(false)
+    pd.e.ctrl.destroy()
+
+    for (const kind of ['move-rev', 'first-lift-short'] as const) {
+      const p = makeCuePair()
+      p.start(150, 1, 2)
+      if (kind === 'move-rev') { p.move(60); p.move(45) }
+      else { p.move(40); const [a, b] = p.pair(40); p.e.advance(10); p.emit('touchend', [b], [a]) }
+      const tCan = p.e.timers.at(-1)!
+      p.e.advance(200)
+      if (kind === 'move-rev') await p.emitEnd(45)
+      else p.emit('touchend', [], [p.pair(40)[1]])
+      expect({ tone: p.tone, cleared: tCan.cleared, cancels: p.cancels.length }, kind).toEqual({ tone: 'cancel', cleared: false, cancels: 1 })
+      p.e.advance(549); expect(p.visible, `${kind} 749`).toBe(true)
+      p.e.advance(1); expect(p.visible, `${kind} 750`).toBe(false)
       p.e.ctrl.destroy()
     }
   })
