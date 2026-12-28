@@ -10258,7 +10258,17 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         const it = window._item('id:' + id, true) as any
         it?.write?.(it.text.replace(' +3p\n', ' #decision\n'), '')
       }, ltrNamedItemId)
-      await expect(ltrNamedRow.locator('mark.score.decision')).toHaveText('decision', { timeout: 10_000 })
+      const decisionPill = ltrNamedRow.locator('mark.score.decision')
+      await expect(decisionPill, 'a decision shows its pill: drawn, named by its title, no word in it').toBeVisible({ timeout: 10_000 })
+      await expect(decisionPill).toHaveAttribute('title', 'decision')
+      await expect(decisionPill).toHaveText('')
+      expect(
+        await decisionPill.evaluate(el => {
+          const glyph = getComputedStyle(el, '::before')
+          return [parseFloat(glyph.width) > 4, parseFloat(glyph.height) > 4, /svg/.test(glyph.maskImage || glyph.webkitMaskImage || '')]
+        }),
+        'the pill holds a glyph: a drawn mask of its own size'
+      ).toEqual([true, true, true])
       expect(await measureScore320(), '320 px row with countdown, decision, bell stays one line and clickable').toEqual({ oneLine: true, ordered: true, hitBell: true, hitTag: true })
     } finally {
       await page.setViewportSize({ width: 1280, height: 800 })

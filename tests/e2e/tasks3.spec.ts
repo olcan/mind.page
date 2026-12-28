@@ -1981,8 +1981,9 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
         const pills = w.locator(`.list-item-container[data-id="${targetId}"] mark.score`)
         await expect(pills).toHaveCount(1)
         await expect(pills).toHaveClass(/\bdecision\b/)
-        await expect(pills).toHaveText('decision')
+        await expect(pills).toHaveText('')
         await expect(pills).toHaveAttribute('title', 'decision')
+        await expect(pills).toHaveAccessibleName('decision')
       }
       expect(await snzScoredWidget.locator(`.list-item-container[data-id="${targetId}"] .list-item`).textContent()).not.toMatch(/0p|#decision/)
       await expect(snzScoredWidget.locator(`.list-item-container.selected[data-id="${targetId}"]`)).toHaveCount(1)

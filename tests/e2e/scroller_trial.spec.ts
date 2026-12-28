@@ -1043,7 +1043,9 @@ test('tasks fixture (Body -> Page -> Body): physical scroll owner, 250 ms save, 
     await setSt('e2e-scroller-tr-a', trAId!, null)
     await setSt('e2e-scroller-tr-b', trBId!, null)
     await expect(page.locator('.todoer-widget').first().locator('.list > .list-item-container')).toHaveCount(4, { timeout: 30_000 })
-    await expect(page.locator('.todoer-widget').first().locator('.list-item-container', { hasText: '#tr_a' }).locator('mark.score.decision')).toHaveText('decision')
+    const trDecisionPill = page.locator('.todoer-widget').first().locator('.list-item-container', { hasText: '#tr_a' }).locator('mark.score.decision')
+    await expect(trDecisionPill, 'the decision pill is drawn in the Page layout').toBeVisible()
+    await expect(trDecisionPill).toHaveAttribute('title', 'decision')
 
     // ---- Phase 3: Plain reload returns to Body, and Body hold works again ---------------------
     settling = true
