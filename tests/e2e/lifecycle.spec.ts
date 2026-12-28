@@ -9,7 +9,6 @@ import { savedId } from './editor_helpers.js'
 import { isEmulatorChannel400, timeoutWithWait } from './lifecycle_helpers.js'
 import { sanitizeText } from '../../src/console_record.js'
 import { WAKE_TRACE_END_MS } from '../../src/wake_trace.js'
-import { SYNC_GREEN_DIAG, SYNC_GREEN_DIAG_RE } from '../../src/sync_green_diag.js'
 
 // the PAGE-CACHE RESTORE (see src/page_lifecycle.ts and onPageShow in index.svelte): the browser
 // fires pagehide when it parks a page in its back/forward cache (a back navigation; on iOS every
@@ -6349,12 +6348,12 @@ test('sync sign: passive look, fixed placement, top-bar blocking, focus/typing/s
         }
 
         const assertSignGeometry = async (
-          expectedClass: 'checking' | 'warn' | 'rejected' | 'stopped' | 'checked',
+          expectedClass: 'checking' | 'warn' | 'rejected' | 'failed' | 'stopped' | 'checked',
           expectedLabel: string | RegExp,
           expectedElapsed: RegExp | null,
           scrolled: boolean
         ) => {
-          const others = (['checking', 'warn', 'rejected', 'stopped', 'checked'] as const).filter(c => c !== expectedClass)
+          const others = (['checking', 'warn', 'rejected', 'failed', 'stopped', 'checked'] as const).filter(c => c !== expectedClass)
           const sign = page.locator(`.sync-sign.${expectedClass}${others.map(c => `:not(.${c})`).join('')}`)
           await expect(sign, `${shotTag}/${scrolled ? 'scrolled' : 'top'}: .${expectedClass} visible`).toBeVisible({
             timeout: 6_000,
@@ -6369,12 +6368,15 @@ test('sync sign: passive look, fixed placement, top-bar blocking, focus/typing/s
           await expect(sign).toBeInViewport()
           const info = await page.evaluate(inset => {
             const el = document.querySelector<HTMLElement>('.sync-sign')!
+            const stack = el.parentElement as HTMLElement | null
             const span = el.firstElementChild as HTMLElement | null
             const btn = el.querySelector<HTMLButtonElement>('button.sync-sign-dismiss')
             const r = el.getBoundingClientRect()
+            const stackRect = stack?.getBoundingClientRect() ?? null
             const sr = span?.getBoundingClientRect() ?? null
             const br = btn?.getBoundingClientRect() ?? null
             const cs = getComputedStyle(el)
+            const scs = stack ? getComputedStyle(stack) : null
             const bcs = btn ? getComputedStyle(btn) : null
             const bandCenterY = inset + (r.bottom - inset) / 2
             const hitBand = document.elementFromPoint(r.left + r.width / 2, bandCenterY)
@@ -6389,6 +6391,13 @@ test('sync sign: passive look, fixed placement, top-bar blocking, focus/typing/s
               vw: window.innerWidth,
               vh: window.innerHeight,
               position: cs.position,
+              stackIsParent: stack?.classList.contains('top-status-stack') === true,
+              stackPosition: scs?.position ?? null,
+              stackPointerEvents: scs?.pointerEvents ?? null,
+              stackTop: stackRect?.top ?? -1,
+              stackLeft: stackRect?.left ?? -1,
+              stackWidth: stackRect?.width ?? -1,
+              stackHeight: stackRect?.height ?? -1,
               pointerEvents: cs.pointerEvents,
               touchAction: cs.touchAction,
               backgroundColor: cs.backgroundColor,
@@ -6397,6 +6406,7 @@ test('sync sign: passive look, fixed placement, top-bar blocking, focus/typing/s
               btnName: btn?.getAttribute('aria-label') ?? null,
               btnTabIndex: btn?.tabIndex ?? -1,
               btnTouchAction: bcs?.touchAction ?? null,
+              btnHeight: br?.height ?? -1,
               btnMatchesBar:
                 !!br &&
                 Math.abs(br.left - r.left) <= 1 &&
@@ -6410,7 +6420,14 @@ test('sync sign: passive look, fixed placement, top-bar blocking, focus/typing/s
                 : null,
             }
           }, insetTop)
-          expect(info.position, `${shotTag}: fixed positioning`).toBe('fixed')
+          expect(info.stackIsParent, `${shotTag}: actual parent is .top-status-stack`).toBe(true)
+          expect(info.stackPosition, `${shotTag}: actual parent .top-status-stack is fixed`).toBe('fixed')
+          expect(info.stackPointerEvents, `${shotTag}: stack passes pointer events outside rows`).toBe('none')
+          expect(Math.abs(info.stackTop), `${shotTag}: stack flush with top viewport edge`).toBeLessThanOrEqual(0.5)
+          expect(Math.abs(info.stackLeft), `${shotTag}: stack flush with left viewport edge`).toBeLessThanOrEqual(0.5)
+          expect(Math.abs(info.stackWidth - info.vw), `${shotTag}: stack full viewport width`).toBeLessThanOrEqual(1)
+          expect(Math.abs(info.stackHeight - info.height), `${shotTag}: stack height matches single row`).toBeLessThanOrEqual(1)
+          expect(info.position, `${shotTag}: sync row is relative inside fixed stack`).toBe('relative')
           expect(info.pointerEvents, `${shotTag}: blocks pointer events`).toBe('auto')
           expect(info.touchAction, `${shotTag}: blocks touch scrolling on bar`).toBe('none')
           expect(info.tabIndex, `${shotTag}: status container itself not focusable`).toBe(-1)
@@ -6418,14 +6435,15 @@ test('sync sign: passive look, fixed placement, top-bar blocking, focus/typing/s
           expect(info.btnName, `${shotTag}: accessible dismiss name`).toBe('Dismiss sync message')
           expect(info.btnTabIndex, `${shotTag}: dismiss button keyboard focusable`).toBe(0)
           expect(info.btnTouchAction, `${shotTag}: dismiss button preserves touch-action: none`).toBe('none')
-          expect(info.btnMatchesBar, `${shotTag}: dismiss button fills entire bar`).toBe(true)
+          expect(info.btnMatchesBar, `${shotTag}: dismiss button fills entire sync row`).toBe(true)
+          expect(Math.abs(info.btnHeight - info.height), `${shotTag}: dismiss button confined to sync row height`).toBeLessThanOrEqual(1)
           expect(info.hitIsButton, `${shotTag}: elementFromPoint at band hits dismiss button`).toBe(true)
           expect(info.hitInsetIsButton, `${shotTag}: elementFromPoint at inset hits dismiss button`).toBe(true)
-          expect(Math.abs(info.top), `${shotTag}: fixed along top edge`).toBeLessThanOrEqual(0.5)
+          expect(Math.abs(info.top), `${shotTag}: row fixed along top edge`).toBeLessThanOrEqual(0.5)
           expect(Math.abs(info.left), `${shotTag}: flush with left viewport edge`).toBeLessThanOrEqual(0.5)
           expect(Math.abs(info.right - info.vw), `${shotTag}: flush with right viewport edge`).toBeLessThanOrEqual(0.5)
           expect(Math.abs(info.width - info.vw), `${shotTag}: full viewport width`).toBeLessThanOrEqual(1)
-          expect(Math.abs(info.height - (insetTop + 28)), `${shotTag}: height is inset + 28 px band`).toBeLessThanOrEqual(2)
+          expect(Math.abs(info.height - (insetTop + 28)), `${shotTag}: row height is inset + 28 px band`).toBeLessThanOrEqual(2)
           expect(info.bottom, `${shotTag}: fits bottom viewport edge`).toBeLessThanOrEqual(info.vh + 0.5)
           expect(info.span, `${shotTag}: child span present`).not.toBeNull()
           const s = info.span!
@@ -6591,7 +6609,7 @@ test('sync sign: passive look, fixed placement, top-bar blocking, focus/typing/s
         await scrollToPos(false)
         await setOfflineState(false)
         await expect(
-          page.locator('.sync-sign.checking:not(.warn):not(.rejected) .sync-sign-elapsed'),
+          page.locator('.sync-sign.checking:not(.warn):not(.rejected):not(.failed) .sync-sign-elapsed'),
           `${shotTag}: neutral Waiting counts seconds`
         ).toHaveText(/^ [12]s$/, { timeout: 2_500 })
         await assertSignGeometry('checking', 'Waiting for sync…', /^ [12]s$/, false)
@@ -6599,7 +6617,7 @@ test('sync sign: passive look, fixed placement, top-bar blocking, focus/typing/s
 
         // 3. Yellow Waiting for sync… (escalates to .warn at 3 s with counting elapsed) -> press 2 over .header .user blocks sign-out & dismisses
         await expect(
-          page.locator('.sync-sign.warn:not(.checking):not(.rejected) .sync-sign-label'),
+          page.locator('.sync-sign.warn:not(.checking):not(.rejected):not(.failed) .sync-sign-label'),
           `${shotTag}: escalates to yellow .warn at 3 s`
         ).toHaveText('Waiting for sync…', { timeout: 6_000 })
         const yellowInfo = await assertSignGeometry('warn', 'Waiting for sync…', /^ \d+s$/, false)
@@ -7073,248 +7091,255 @@ test('sync sign: passive look, fixed placement, top-bar blocking, focus/typing/s
   expect(refusedDeletes, 'all look-row cleanup deletes accepted').toBe(0)
 })
 
-test('sync sign: held write acknowledgement vetoes green during a succeeding wake and stays silent on ordinary settlement', async ({
-  page,
+test('sync sign: honest endings across old Body (Page off) and Page layouts — held write ack, reload hold, and controlled failure through dismissal', async ({
   browser,
   browserName,
 }) => {
-  const itemId = `e2e_sync_veto_${Date.now()}`
-  const LABEL = `#${itemId}`
-  const INITIAL = `${LABEL}\ninitial`
-  const EDITED = `${LABEL}\nedited while ack held`
-  const aliceWarns: string[] = []
-  page.on('console', msg => {
-    if (msg.type() === 'warning') aliceWarns.push(msg.text())
-  })
-  await writeAliceItem(itemId, INITIAL)
-  const writeAck = await installWriteAckHold(page, itemId)
+  test.setTimeout(180_000)
   const { decryptWithSecret, encryptWithSecret } = await import('../../src/crypto.js')
-  const serverText = async () => {
-    const snap = await firestore().doc(`items/${itemId}`).get()
-    expect(snap.exists, 'item exists on server').toBe(true)
-    return JSON.parse(await decryptWithSecret(snap.data()!.cipher, secretFor(ALICE, PHRASE))).text as string
-  }
+  const secret = secretFor(ADMIN, 'sync-sign-look-secret')
+  const baseId = `e2e_sync_honest_${Date.now()}`
+  const createdIds: string[] = []
   let refusedDeletes = 0
+
   try {
-    await loadReturning(page)
-    await instanceRecorded(page)
-    await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', LABEL), { timeout: 15_000 }).toBe(INITIAL)
-    await expect.poll(() => page.evaluate(() => window._server_confirmed && window._server_current), { timeout: 15_000 }).toBe(true)
-    await expect(page.locator('.sync-sign'), 'clean start silent').toHaveCount(0)
+    for (const layout of ['body', 'page'] as const) {
+      const itemId = `${baseId}_${layout}`
+      const LABEL = `#${itemId}`
+      const INITIAL = `${LABEL}\ninitial`
+      const EDITED = `${LABEL}\nedited while ack held`
+      const cipher = await encryptWithSecret(JSON.stringify({ time: Date.now(), attr: null, text: INITIAL }), secret)
+      await firestore().collection('items').doc(itemId).set({ user: ADMIN.uid, time: Date.now(), text: null, attr: null, cipher })
+      createdIds.push(itemId)
 
-    await page.evaluate(() => {
-      ;(window as any).__e2e_sync_veto_events = []
-      const obs = new MutationObserver(() => {
-        const el = document.querySelector<HTMLElement>('.sync-sign')
-        if (el) (window as any).__e2e_sync_veto_events.push(`${el.className}:${el.textContent ?? ''}`)
+      const serverText = async () => {
+        const snap = await firestore().doc(`items/${itemId}`).get()
+        expect(snap.exists, `${layout}: item exists on server`).toBe(true)
+        return JSON.parse(await decryptWithSecret(snap.data()!.cipher, secret)).text as string
+      }
+
+      const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 2 })
+      const page = await context.newPage()
+      let settling = true
+      const pageErrors: string[] = []
+      const warns: string[] = []
+      page.on('dialog', d => void (d.type() === 'beforeunload' ? d.accept() : d.dismiss()))
+      page.on('pageerror', e => void (!isWebKitReloadAbort(browserName, () => settling, e) && pageErrors.push(e.message)))
+      page.on('console', msg => {
+        if (msg.type() === 'warning') warns.push(msg.text())
       })
-      obs.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['class'],
-        characterData: true,
-      })
-      ;(window as any).__e2e_sync_veto_obs = obs
-    })
 
-    // Hold ONLY the write acknowledgement (Listen stream stays healthy)
-    writeAck.hold()
-    await page.evaluate(([l, text]) => void window._item(l, true)!.write(text, ''), [LABEL, EDITED] as const)
-    await expect.poll(serverText, { timeout: 10_000 }).toBe(EDITED)
-    expect(await saveState(page, LABEL), 'write still awaiting ack').toEqual({ saving: true, savedText: INITIAL })
-
-    // Healthy 3-minute wake succeeds while write ack is held -> green MUST be vetoed
-    await setVisibility(page, 'hidden')
-    await setVisibility(page, 'visible', 180_000)
-    await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 8_000 }).toBe('ok')
-    await page.waitForTimeout(300)
-    await expect(page.locator('.sync-sign.checked'), 'no green during held write ack').toHaveCount(0)
-
-    // Release write ack -> ordinary settlement MUST NOT replay the consumed wake green
-    writeAck.release()
-    await expect.poll(() => saveState(page, LABEL), { timeout: 10_000 }).toEqual({ saving: false, savedText: EDITED })
-    await expect.poll(() => page.evaluate(() => window._server_current), { timeout: 10_000 }).toBe(true)
-    await page.waitForTimeout(300)
-    await expect(page.locator('.sync-sign'), 'no green on ordinary settlement after vetoed wake').toHaveCount(0)
-    const seen = await page.evaluate(() => {
-      ;(window as any).__e2e_sync_veto_obs?.disconnect?.()
-      return (window as any).__e2e_sync_veto_events as string[]
-    })
-    expect(seen.filter(s => s.includes('checked') || s.includes('Synced in')), 'zero green flashes during hold or settlement').toEqual([])
-
-    // A subsequent clean wake on the same page DOES show green (proves green works when unvetoed)
-    const prevTime = await page.evaluate(() => window._wake_nudge?.time ?? 0)
-    await setVisibility(page, 'hidden')
-    await setVisibility(page, 'visible', 180_000)
-    await expect
-      .poll(() => page.evaluate(p => (window._wake_nudge && window._wake_nudge.time !== p ? window._wake_nudge.outcome : null), prevTime), {
-        timeout: 8_000,
-      })
-      .toBe('ok')
-    await expect(page.locator('.sync-sign.checked'), 'clean wake after settlement confirms green').toBeVisible({ timeout: 5_000 })
-    await expect(page.locator('.sync-sign'), 'green expires cleanly').toHaveCount(0, { timeout: 5_000 })
-    expect(
-      aliceWarns.filter(l => l.startsWith('green1 ') || l.startsWith('green2 ')),
-      'non-owner emits zero green decision lines',
-    ).toEqual([])
-
-    // Temporary owner green2 check in the default old (Body) layout: runs only while well before expiry
-    if (Date.now() + test.info().timeout < SYNC_GREEN_DIAG.endMs) {
-      const ownerItemId = `e2e_sync_green_owner_${Date.now()}`
-      let ownerContext: Awaited<ReturnType<typeof browser.newContext>> | null = null
-      let ownerWriteAck: Awaited<ReturnType<typeof installWriteAckHold>> | null = null
-      let ownerItemCreated = false
+      const writeAck = await installWriteAckHold(page, itemId)
       try {
-        ownerContext = await browser.newContext()
-        const ownerPage = await ownerContext.newPage()
-        const ownerSecret = secretFor(ADMIN, 'sync-sign-look-secret')
-        const OWNER_LABEL = `#${ownerItemId}`
-        const OWNER_INITIAL = `${OWNER_LABEL}\nowner initial`
-        const OWNER_EDITED = `${OWNER_LABEL}\nowner edited while ack held`
-        const ownerCipher = await encryptWithSecret(JSON.stringify({ time: Date.now(), attr: null, text: OWNER_INITIAL }), ownerSecret)
-        await firestore().collection('items').doc(ownerItemId).set({ user: ADMIN.uid, time: Date.now(), text: null, attr: null, cipher: ownerCipher })
-        ownerItemCreated = true
-        const ownerServerText = async () => {
-          const snap = await firestore().doc(`items/${ownerItemId}`).get()
-          expect(snap.exists, 'owner item exists on server').toBe(true)
-          return JSON.parse(await decryptWithSecret(snap.data()!.cipher, ownerSecret)).text as string
-        }
-        const ownerWarns: string[] = []
-        const ownerPageErrors: string[] = []
-        let ownerSettling = true
-        ownerPage.on('dialog', d => void (d.type() === 'beforeunload' ? d.accept() : d.dismiss()))
-        ownerPage.on('pageerror', e => void (!isWebKitReloadAbort(browserName, () => ownerSettling, e) && ownerPageErrors.push(e.message)))
-        ownerPage.on('console', msg => {
-          if (msg.type() === 'warning') ownerWarns.push(msg.text())
-        })
-        const ownerGreen2 = () => ownerWarns.filter(l => l.startsWith('green2 '))
-        ownerWriteAck = await installWriteAckHold(ownerPage, ownerItemId)
-        await ownerPage.addInitScript(
-          ([sec, prefKey]) => {
+        await installDeferredFirstInstanceRead(page)
+        await page.addInitScript(
+          ([sec, uid, prefKey, wantPage]) => {
             localStorage.setItem('mindpage_secret', sec)
             localStorage.setItem('mindpage_kdf', 'off')
-            localStorage.removeItem(prefKey)
+            localStorage.setItem('mindpage_user', JSON.stringify({ uid }))
+            if (wantPage) {
+              localStorage.setItem(prefKey, JSON.stringify({ v: 1, hideTopEdge: false, hideModalBackdrop: false, attempt: null }))
+            } else {
+              localStorage.removeItem(prefKey)
+            }
           },
-          [ownerSecret, SCROLLER_PREF_KEY] as const,
+          [secret, ADMIN.uid, SCROLLER_PREF_KEY, layout === 'page'] as const,
         )
-        await loadUser(ownerPage, ADMIN)
-        await waitForApp(ownerPage)
-        ownerSettling = false
-        const ownerInstanceId = await instanceRecorded(ownerPage)
-        await expect.poll(() => ownerPage.evaluate(l => window._item(l, true)?.text ?? '', OWNER_LABEL), { timeout: 15_000 }).toBe(OWNER_INITIAL)
-        await expect.poll(() => ownerPage.evaluate(() => window._server_confirmed && window._server_current), { timeout: 15_000 }).toBe(true)
-        expect(
-          await ownerPage.evaluate(() => [window._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
-          'owner green2 check runs in old (Body) layout',
-        ).toEqual(['body', null])
 
-        const runOwnerWake = async () => {
-          const prev = await ownerPage.evaluate(() => window._wake_nudge?.time ?? 0)
-          await setVisibility(ownerPage, 'hidden')
-          await setVisibility(ownerPage, 'visible', 180_000)
+        await loadUser(page, ADMIN)
+        await waitForApp(page)
+        if (layout === 'page') {
+          await page.reload()
+          await waitForApp(page)
+        }
+        settling = false
+
+        // FIRST ASSERTION: explicitly verify old Body layout with Page off (body scrolls) vs Page layout on
+        if (layout === 'body') {
+          expect(
+            await page.evaluate(() => ({
+              mode: window._scroller_mode,
+              dataScroller: document.documentElement.getAttribute('data-scroller'),
+              bodyOverflowY: getComputedStyle(document.body).overflowY,
+            })),
+            'old Body layout with page layout off: window._scroller_mode is body, data-scroller is unset, and body scrolls',
+          ).toEqual({ mode: 'body', dataScroller: null, bodyOverflowY: 'auto' })
+        } else {
+          expect(
+            await page.evaluate(() => ({
+              mode: window._scroller_mode,
+              dataScroller: document.documentElement.getAttribute('data-scroller'),
+              bodyOverflowY: getComputedStyle(document.body).overflowY,
+            })),
+            'Page layout on: window._scroller_mode is page, data-scroller is page, and body overflow is visible',
+          ).toEqual({ mode: 'page', dataScroller: 'page', bodyOverflowY: 'visible' })
+        }
+
+        await instanceRecorded(page)
+        await expect.poll(() => page.evaluate(l => window._item(l, true)?.text ?? '', LABEL), { timeout: 15_000 }).toBe(INITIAL)
+        await expect.poll(() => page.evaluate(() => window._server_confirmed && window._server_current), { timeout: 15_000 }).toBe(true)
+        await expect(page.locator('.sync-sign'), `${layout}: clean start silent`).toHaveCount(0)
+
+        // Transition counter: counts exact non-checked -> checked transitions (immune to unrelated DOM mutations)
+        await page.evaluate(() => {
+          const tracker = { wasChecked: false, greenTransitions: 0 }
+          ;(window as any).__e2e_sync_honest_tracker = tracker
+          const sample = () => {
+            const el = document.querySelector<HTMLElement>('.sync-sign')
+            const isChecked = !!el && el.classList.contains('checked')
+            if (isChecked && !tracker.wasChecked) tracker.greenTransitions++
+            tracker.wasChecked = isChecked
+          }
+          sample()
+          const obs = new MutationObserver(sample)
+          obs.observe(document.body, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['class'],
+            characterData: true,
+          })
+          ;(window as any).__e2e_sync_honest_obs = obs
+        })
+        const resetGreenCount = () =>
+          page.evaluate(() => {
+            const tracker = (window as any).__e2e_sync_honest_tracker
+            tracker.greenTransitions = 0
+            tracker.wasChecked = !!document.querySelector('.sync-sign.checked')
+          })
+        const readGreenCount = () =>
+          page.evaluate(() => (window as any).__e2e_sync_honest_tracker.greenTransitions as number)
+
+        const runCleanWake = async () => {
+          const prev = await page.evaluate(() => window._wake_nudge?.time ?? 0)
+          await setVisibility(page, 'hidden')
+          await setVisibility(page, 'visible', 180_000)
           await expect
-            .poll(() => ownerPage.evaluate(p => (window._wake_nudge && window._wake_nudge.time !== p ? window._wake_nudge.outcome : null), prev), {
-              timeout: 8_000,
-            })
+            .poll(
+              () => page.evaluate(p => (window._wake_nudge && window._wake_nudge.time !== p ? window._wake_nudge.outcome : null), prev),
+              { timeout: 10_000 },
+            )
             .toBe('ok')
         }
 
-        // 1. Held write ack -> receipt-blocked with one active local save, consumed once on settlement
-        ownerWriteAck.hold()
-        await ownerPage.evaluate(([l, text]) => void window._item(l, true)!.write(text, ''), [OWNER_LABEL, OWNER_EDITED] as const)
-        await expect.poll(ownerServerText, { timeout: 10_000 }).toBe(OWNER_EDITED)
-        expect(await saveState(ownerPage, OWNER_LABEL), 'owner write awaiting ack').toEqual({ saving: true, savedText: OWNER_INITIAL })
-        await runOwnerWake()
-        await expect.poll(() => ownerGreen2().length, { timeout: 5_000 }).toBe(1)
-        expect(ownerGreen2()[0], 'held-write line matches full grammar').toMatch(SYNC_GREEN_DIAG_RE)
-        expect(ownerGreen2()[0], 'held-write line reports receipt-blocked and one active save').toMatch(
-          / r=receipt-blocked w=- wait=[01] saves=1$/,
-        )
-        await expect(ownerPage.locator('.sync-sign.checked'), 'owner no green during held write').toHaveCount(0)
+        const waitSignLabel = page.locator('.sync-sign:not(.rejected):not(.failed):not(.stopped):not(.checked) .sync-sign-label')
+        const greenSignLabel = page.locator('.sync-sign.checked:not(.checking):not(.warn):not(.rejected):not(.failed):not(.stopped) .sync-sign-label')
+        const failedSign = page.locator('.sync-sign.failed:not(.checking):not(.warn):not(.rejected):not(.stopped):not(.checked)')
 
-        ownerWriteAck.release()
-        await expect.poll(() => saveState(ownerPage, OWNER_LABEL), { timeout: 10_000 }).toEqual({ saving: false, savedText: OWNER_EDITED })
-        await expect.poll(() => ownerPage.evaluate(() => window._server_current), { timeout: 10_000 }).toBe(true)
-        expect(ownerGreen2().length, 'no second green2 line on ordinary settlement').toBe(1)
+        // 1. Held write ack through visible wait barrier -> zero early green -> release -> ONE green transition after both proofs
+        await resetGreenCount()
+        writeAck.hold()
+        await page.evaluate(([l, text]) => void window._item(l, true)!.write(text, ''), [LABEL, EDITED] as const)
+        await expect.poll(serverText, { timeout: 10_000 }).toBe(EDITED)
+        expect(await saveState(page, LABEL), `${layout}: write awaiting ack`).toEqual({ saving: true, savedText: INITIAL })
 
-        // 2. Reload hold -> work-blocked w=other with zero active saves after settlement (without touching items or extra ops)
-        await ownerPage.evaluate(() => {
-          ;(window as any).__e2e_green_release = (window as any)._hold_reload('e2e-green-diag', 'hold')
+        await runCleanWake()
+        await expect(waitSignLabel, `${layout}: held write ack reaches visible Waiting for sync…`).toHaveText('Waiting for sync…', {
+          timeout: 4_000,
         })
-        await runOwnerWake()
-        await expect.poll(() => ownerGreen2().length, { timeout: 5_000 }).toBe(2)
-        expect(ownerGreen2()[1], 'work-blocked line matches full grammar').toMatch(SYNC_GREEN_DIAG_RE)
-        expect(ownerGreen2()[1], 'work-blocked line reports work-blocked w=other and zero active saves').toMatch(
-          / r=work-blocked w=other wait=[01] saves=0$/,
-        )
-        await expect(ownerPage.locator('.sync-sign.checked'), 'owner no green under reload hold').toHaveCount(0)
-        await ownerPage.evaluate(() => {
-          ;(window as any).__e2e_green_release?.()
-          delete (window as any).__e2e_green_release
+        expect(await readGreenCount(), `${layout}: zero early green while write ack is held`).toBe(0)
+
+        writeAck.release()
+        await expect.poll(() => saveState(page, LABEL), { timeout: 10_000 }).toEqual({ saving: false, savedText: EDITED })
+        await expect.poll(() => page.evaluate(() => window._server_current), { timeout: 10_000 }).toBe(true)
+        await expect(greenSignLabel, `${layout}: releasing held write ack earns visible green`).toHaveText(/^Synced in (<1s|\d+[smh])$/, {
+          timeout: 5_000,
         })
+        await expect(page.locator('.sync-sign'), `${layout}: green expires cleanly after held write`).toHaveCount(0, { timeout: 5_000 })
+        expect(await readGreenCount(), `${layout}: exactly one green transition after held write settles`).toBe(1)
 
-        // 3. Clean wake -> green shown + green2 r=shown w=- with zero active saves
-        await runOwnerWake()
-        await expect(ownerPage.locator('.sync-sign.checked'), 'owner clean wake shows green').toBeVisible({ timeout: 5_000 })
-        await expect(ownerPage.locator('.sync-sign'), 'owner green expires cleanly').toHaveCount(0, { timeout: 5_000 })
-        await expect.poll(() => ownerGreen2().length, { timeout: 5_000 }).toBe(3)
-        expect(ownerGreen2()[2], 'shown line matches full grammar').toMatch(SYNC_GREEN_DIAG_RE)
-        expect(ownerGreen2()[2], 'shown line reports shown w=- and zero active saves').toMatch(/ r=shown w=- wait=[01] saves=0$/)
-        expect(ownerWarns.filter(l => l.startsWith('green1 ')), 'owner emits zero legacy green1 lines').toEqual([])
+        // 2. Opaque reload hold (moved out of retired green2 block) through visible wait barrier -> zero early green -> release -> ONE green transition
+        await resetGreenCount()
+        await page.evaluate(() => {
+          ;(window as any).__e2e_honest_release = (window as any)._hold_reload('e2e-honest-hold', 'hold')
+        })
+        await runCleanWake()
+        await expect(waitSignLabel, `${layout}: reload hold reaches visible Waiting for sync…`).toHaveText('Waiting for sync…', {
+          timeout: 4_000,
+        })
+        expect(await readGreenCount(), `${layout}: zero early green while reload hold is active`).toBe(0)
 
-        for (const line of ownerGreen2()) {
-          expect(line.length, 'green2 line under 200 chars').toBeLessThan(200)
-          for (const forbidden of [ADMIN.uid, ownerItemId, 'owner edited']) {
-            expect(line, 'green2 line carries no id or text').not.toContain(forbidden)
+        await page.evaluate(() => {
+          ;(window as any).__e2e_honest_release?.()
+          delete (window as any).__e2e_honest_release
+        })
+        await expect(greenSignLabel, `${layout}: releasing reload hold earns visible green`).toHaveText(/^Synced in (<1s|\d+[smh])$/, {
+          timeout: 5_000,
+        })
+        await expect(page.locator('.sync-sign'), `${layout}: green expires cleanly after reload hold`).toHaveCount(0, { timeout: 5_000 })
+        expect(await readGreenCount(), `${layout}: exactly one green transition after reload hold releases`).toBe(1)
+
+        // 3. Controlled failure (permission-denied wake refusal) through dismissal -> red Sync check failed, fixed stack parent,
+        //    zero green transitions, dismiss clears cleanly, and fresh clean wake earns green again
+        await resetGreenCount()
+        await page.evaluate(() => {
+          ;(window as any).__e2e_defer_first = true
+          ;(window as any).__e2e_first_deferred = false
+        })
+        await setVisibility(page, 'hidden')
+        await setVisibility(page, 'visible', 30_000)
+        await expect.poll(() => page.evaluate(() => (window as any).__e2e_first_deferred), { timeout: 5_000 }).toBe(true)
+        await expect(waitSignLabel, `${layout}: deferred wake shows Waiting for sync… before failure`).toHaveText('Waiting for sync…', {
+          timeout: 3_000,
+        })
+        await page.evaluate(() => void (window as any).__e2e_reject_first({ code: 'permission-denied' }))
+        await expect(failedSign.locator('.sync-sign-label'), `${layout}: terminal wake refusal surfaces red Sync check failed`).toHaveText(
+          'Sync check failed',
+          { timeout: 5_000 },
+        )
+        const failInfo = await page.evaluate(() => {
+          const el = document.querySelector<HTMLElement>('.sync-sign.failed')!
+          const stack = el.parentElement as HTMLElement | null
+          const r = el.getBoundingClientRect()
+          return {
+            bg: getComputedStyle(el).backgroundColor,
+            stackFixed: stack?.classList.contains('top-status-stack') === true && getComputedStyle(stack).position === 'fixed',
+            x: r.left + r.width / 2,
+            y: r.top + r.height / 2,
           }
-        }
-
-        // warnDiagnostic stays out of item get_log (since: 1 because 0 falls back to 'eval') and rides the encrypted console record with item=null
-        const ownerItemLog = await ownerPage.evaluate(
-          l => (window._item(l, true) as any).get_log({ since: 1, level: 'warn', source: 'any' }) as string[],
-          OWNER_LABEL,
-        )
-        expect(
-          ownerItemLog.filter(l => l.includes('green1 ') || l.includes('green2 ')),
-          'green decision lines stay out of item get_log',
-        ).toEqual([])
-        await ownerPage.evaluate(() => {
-          localStorage.setItem('mindpage_device_name', 'green-diag-owner')
-          window.dispatchEvent(new Event('storage'))
         })
-        await expect.poll(async () => (await instanceRecord(ownerInstanceId)).device_name ?? null, { timeout: 15_000 }).toBe('green-diag-owner')
-        const ownerRec = await instanceRecord(ownerInstanceId)
-        expect(typeof ownerRec.console, 'owner window record carries encrypted console').toBe('string')
-        const ownerConsole = JSON.parse(await decryptWithSecret(ownerRec.console, ownerSecret)) as {
-          time: number
-          level: string
-          item: string | null
-          text: string
-        }[]
+        expect(failInfo.stackFixed, `${layout}: failed bar sits inside fixed .top-status-stack`).toBe(true)
+        const fRgb = failInfo.bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/)
+        expect(fRgb, `${layout}: failed bar has numeric rgb`).not.toBeNull()
+        expect(Number(fRgb![1]), `${layout}: failed bar red dominates green`).toBeGreaterThan(Number(fRgb![2]) + 100)
+        expect(await readGreenCount(), `${layout}: zero green transitions on controlled failure`).toBe(0)
+
+        await page.mouse.click(failInfo.x, failInfo.y)
+        await expect(page.locator('.sync-sign'), `${layout}: clicking failed bar dismisses it`).toHaveCount(0, { timeout: 5_000 })
+        expect(await readGreenCount(), `${layout}: dismissal never promotes failed check to green`).toBe(0)
+
+        // Fresh clean wake after dismissal earns one green and expires cleanly
+        await runCleanWake()
+        await expect(greenSignLabel, `${layout}: fresh clean wake after dismissed failure earns green`).toHaveText(
+          /^Synced in (<1s|\d+[smh])$/,
+          { timeout: 5_000 },
+        )
+        await expect(page.locator('.sync-sign'), `${layout}: post-recovery green expires cleanly`).toHaveCount(0, { timeout: 5_000 })
+        expect(await readGreenCount(), `${layout}: one green transition on fresh check after dismissal`).toBe(1)
+
+        // Retired green2 producer emits zero green1/green2 console warnings
         expect(
-          ownerConsole.filter(e => e.text.startsWith('green2 ')).map(e => [e.level, e.item, e.text]),
-          'all three green2 lines land in encrypted console record with level=warn and item=null',
-        ).toEqual(ownerGreen2().map(line => ['warn', null, line]))
-        expect(ownerConsole.filter(e => e.text.startsWith('green1 ')), 'no legacy green1 lines in console record').toEqual([])
-        expect(ownerPageErrors, 'zero owner pageerrors').toEqual([])
+          warns.filter(l => l.startsWith('green1 ') || l.startsWith('green2 ')),
+          `${layout}: zero retired green1/green2 lines emitted`,
+        ).toEqual([])
+        expect(pageErrors, `${browserName}/${layout}: zero pageerrors`).toEqual([])
+
+        await page.evaluate(() => {
+          ;(window as any).__e2e_sync_honest_obs?.disconnect?.()
+        })
       } finally {
-        await ownerWriteAck?.stop().catch(() => {})
-        await ownerContext?.close().catch(() => {})
-        if (ownerItemCreated) {
-          await firestore().collection('items').doc(ownerItemId).delete().catch(() => {
-            refusedDeletes++
-          })
-        }
+        await writeAck.stop().catch(() => {})
+        await context.close()
       }
     }
   } finally {
-    await writeAck.stop().catch(() => {})
-    await firestore().collection('items').doc(itemId).delete().catch(() => {
-      refusedDeletes++
-    })
+    for (const id of createdIds) {
+      await firestore().collection('items').doc(id).delete().catch(() => {
+        refusedDeletes++
+      })
+    }
   }
-  expect(refusedDeletes, 'cleanup delete accepted').toBe(0)
+  expect(refusedDeletes, 'cleanup deletes accepted').toBe(0)
 })
 
 test('sync sign: keyboard dismiss with visible focus, press spanning tick vs escalation and expiry, and unmarked inset diagnostic exclusion across Body and Page layouts', async ({
@@ -7442,7 +7467,7 @@ test('sync sign: keyboard dismiss with visible focus, press spanning tick vs esc
         await page.mouse.move(escBox.x + escBox.width / 2, escBox.y + escBox.height / 2)
         await page.mouse.down()
         await expect(
-          page.locator('.sync-sign.warn:not(.checking):not(.rejected) .sync-sign-label'),
+          page.locator('.sync-sign.warn:not(.checking):not(.rejected):not(.failed) .sync-sign-label'),
           `${layout}: turns yellow during press`
         ).toHaveText('Waiting for sync…', { timeout: 3_500 })
         await page.mouse.up()
@@ -7462,7 +7487,7 @@ test('sync sign: keyboard dismiss with visible focus, press spanning tick vs esc
         await setVisibility(page, 'hidden')
         await setVisibility(page, 'visible', 30_000)
         await expect.poll(() => page.evaluate(() => (window as any).__e2e_first_deferred), { timeout: 5_000 }).toBe(true)
-        await expect(page.locator('.sync-sign.checking:not(.warn):not(.rejected)')).toBeVisible({ timeout: 2_500 })
+        await expect(page.locator('.sync-sign.checking:not(.warn):not(.rejected):not(.failed)')).toBeVisible({ timeout: 2_500 })
         const dismBox = (await page.locator('.sync-sign').boundingBox())!
         await page.mouse.click(dismBox.x + dismBox.width / 2, dismBox.y + dismBox.height / 2)
         await expect(page.locator('.sync-sign'), `${layout}: neutral waiting dismissed`).toHaveCount(0, { timeout: 5_000 })
@@ -7470,7 +7495,7 @@ test('sync sign: keyboard dismiss with visible focus, press spanning tick vs esc
         await expect(page.locator('.sync-sign'), `${layout}: dismissed waiting stays hidden past 3 s yellow`).toHaveCount(0)
         await page.evaluate(() => void (window as any).__e2e_reject_first({ code: 'unavailable' }))
         await expect(
-          page.locator('.sync-sign.rejected:not(.warn):not(.checking) .sync-sign-label'),
+          page.locator('.sync-sign.rejected:not(.warn):not(.checking):not(.failed) .sync-sign-label'),
           `${layout}: orange rejection brings dismissed bar back`
         ).toHaveText('Waiting for sync…', { timeout: 5_000 })
         await expect(page.locator('.sync-sign.rejected .sync-sign-elapsed')).toHaveText(/^ \d+s$/)
@@ -7499,7 +7524,7 @@ test('sync sign: keyboard dismiss with visible focus, press spanning tick vs esc
         await setVisibility(page, 'hidden')
         await setVisibility(page, 'visible', 30_000)
         await expect.poll(() => page.evaluate(() => (window as any).__e2e_first_deferred), { timeout: 5_000 }).toBe(true)
-        await expect(page.locator('.sync-sign.checking:not(.warn):not(.rejected)')).toBeVisible({ timeout: 2_500 })
+        await expect(page.locator('.sync-sign.checking:not(.warn):not(.rejected):not(.failed)')).toBeVisible({ timeout: 2_500 })
         const clearPt = await page.evaluate(() => {
           const bar = document.querySelector<HTMLElement>('.sync-sign')!.getBoundingClientRect()
           const cl = document.querySelector<HTMLElement>('.header .editor .buttons .button.clear')!.getBoundingClientRect()
@@ -7509,7 +7534,7 @@ test('sync sign: keyboard dismiss with visible focus, press spanning tick vs esc
         await page.mouse.down()
         await page.evaluate(() => void (window as any).__e2e_reject_first({ code: 'unavailable' }))
         await expect(
-          page.locator('.sync-sign.rejected:not(.warn):not(.checking) .sync-sign-label'),
+          page.locator('.sync-sign.rejected:not(.warn):not(.checking):not(.failed) .sync-sign-label'),
           `${layout}: rejects to orange during press`
         ).toHaveText('Waiting for sync…', { timeout: 3_500 })
         await page.mouse.up()
@@ -7519,6 +7544,38 @@ test('sync sign: keyboard dismiss with visible focus, press spanning tick vs esc
           `${layout}: press started on neutral waiting does NOT dismiss replacement orange bar`
         ).toHaveText('Waiting for sync…')
         await expect(mindbox(page), `${layout}: press spanning rejection did not clear draft`).toHaveValue('keep draft')
+
+        // 3d. Press spanning waiting -> red terminal failure (permission-denied) over covered Clear:
+        // must NOT dismiss replacement red bar AND must NOT reach Clear/editor; a fresh tap then dismisses red
+        await page.mouse.click(dismBox.x + dismBox.width / 2, dismBox.y + dismBox.height / 2)
+        await expect(page.locator('.sync-sign'), `${layout}: fresh tap dismisses orange before red press check`).toHaveCount(0, {
+          timeout: 5_000,
+        })
+        await page.evaluate(() => {
+          ;(window as any).__e2e_defer_first = true
+          ;(window as any).__e2e_first_deferred = false
+        })
+        await setVisibility(page, 'hidden')
+        await setVisibility(page, 'visible', 30_000)
+        await expect.poll(() => page.evaluate(() => (window as any).__e2e_first_deferred), { timeout: 5_000 }).toBe(true)
+        await expect(page.locator('.sync-sign.checking:not(.warn):not(.rejected):not(.failed)')).toBeVisible({ timeout: 2_500 })
+        await page.mouse.move(clearPt.x, clearPt.y)
+        await page.mouse.down()
+        await page.evaluate(() => void (window as any).__e2e_reject_first({ code: 'permission-denied' }))
+        await expect(
+          page.locator('.sync-sign.failed:not(.warn):not(.checking):not(.rejected) .sync-sign-label'),
+          `${layout}: rejects to red Sync check failed during press`
+        ).toHaveText('Sync check failed', { timeout: 3_500 })
+        await page.mouse.up()
+        await expect(
+          page.locator('.sync-sign.failed .sync-sign-label'),
+          `${layout}: press started on neutral waiting does NOT dismiss replacement red bar`
+        ).toHaveText('Sync check failed')
+        await expect(mindbox(page), `${layout}: press spanning terminal failure did not clear draft`).toHaveValue('keep draft')
+        await page.mouse.click(dismBox.x + dismBox.width / 2, dismBox.y + dismBox.height / 2)
+        await expect(page.locator('.sync-sign'), `${layout}: fresh tap dismisses red Sync check failed`).toHaveCount(0, {
+          timeout: 5_000,
+        })
 
         // 4. Press spanning green expiry over covered Clear must NOT reach Clear/editor
         await setVisibility(page, 'hidden')

@@ -5,76 +5,14 @@ import {
   SYNC_SIGN_DELAY_MS,
   SYNC_SIGN_TEXT,
   SYNC_SIGN_UNCONFIRMED_MS,
+  SYNC_SIGN_WAIT_TEXT,
   createSyncSign,
   type SyncSignContext,
-  type SyncSignGreenDecision,
   type SyncSignKind,
   type SyncSignState,
 } from '../../src/sync_sign.js'
-
-type Task = { id: number; at: number; fn: () => void; cancelled: boolean }
-
-function createClock(start = 10_000) {
-  let time = start
-  let nextId = 1
-  const tasks: Task[] = []
-  const setTimer = (fn: () => void, ms: number) => {
-    const task: Task = { id: nextId++, at: time + Math.max(0, ms), fn, cancelled: false }
-    tasks.push(task)
-    return task.id
-  }
-  const clearTimer = (id: number | undefined) => {
-    if (id === undefined) return
-    const task = tasks.find(t => t.id === id)
-    if (task) task.cancelled = true
-  }
-  const flushMicrotasks = async () => {
-    for (let i = 0; i < 6; i++) await Promise.resolve()
-  }
-  const advance = async (ms: number) => {
-    const target = time + ms
-    while (true) {
-      let next: Task | null = null
-      for (const t of tasks) {
-        if (t.cancelled || t.at > target) continue
-        if (!next || t.at < next.at || (t.at === next.at && t.id < next.id)) next = t
-      }
-      if (!next) break
-      next.cancelled = true
-      time = next.at
-      next.fn()
-      await flushMicrotasks()
-    }
-    time = target
-    await flushMicrotasks()
-  }
-  const activeCount = () => tasks.filter(t => !t.cancelled).length
-  const activeDeadlines = () => tasks.filter(t => !t.cancelled).map(t => t.at).sort((a, b) => a - b)
-  const jumpAndFireNext = async (newTime: number) => {
-    let next: Task | null = null
-    for (const t of tasks) {
-      if (t.cancelled) continue
-      if (!next || t.at < next.at || (t.at === next.at && t.id < next.id)) next = t
-    }
-    time = newTime
-    if (next) {
-      next.cancelled = true
-      next.fn()
-    }
-    await flushMicrotasks()
-  }
-  return { now: () => time, setTimer, clearTimer, advance, flushMicrotasks, activeCount, activeDeadlines, jumpAndFireNext }
-}
-
-function deferred<T = void>() {
-  let resolve!: (v: T) => void
-  let reject!: (e?: unknown) => void
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res
-    reject = rej
-  })
-  return { promise, resolve, reject }
-}
+import { createSyncWorkTracker, SYNC_FAILURE_TEXT, type SyncFailureLabel } from '../../src/sync_work.js'
+import { createClock, deferred } from './sync_clock.js'
 
 const LIVE: SyncSignContext = { eligible: true, visible: true, suppressed: false }
 
@@ -90,8 +28,6 @@ function expectView(state: SyncSignState | null, kind: SyncSignKind, text: strin
 function makeSettled(
   online = true,
   hasPendingWork?: () => boolean,
-  onGreenDecision?: (decision: SyncSignGreenDecision) => void,
-  readActiveSaves?: () => number,
 ) {
   const clock = createClock()
   const history: (SyncSignState | null)[] = []
@@ -103,8 +39,6 @@ function makeSettled(
     context: LIVE,
     hasPendingWork,
     onChange: s => history.push(s),
-    onGreenDecision,
-    readActiveSaves,
   })
   let receipt: Receipt = { n: 0, current: false }
   const nextReceipt = (fromCache: boolean) => {
@@ -143,8 +77,12 @@ test('fast saves and metadata acknowledgements do not flash the sign or show gre
   expect(clock.activeCount()).toBe(0)
 })
 
-test('sustained ordinary bursts arm once, tick elapsed, escalate at 3 s, and settle silently without green even when slow', async () => {
-  const { clock, sign, history, nextReceipt } = makeSettled()
+test('sustained ordinary bursts arm once, tick elapsed, escalate at 3 s, and end in green when slow', async () => {
+  let workChecks = 0
+  const { clock, sign, history, nextReceipt } = makeSettled(true, () => {
+    workChecks++
+    return false
+  })
 
   const r1 = nextReceipt(false)
   await clock.advance(200)
@@ -168,14 +106,19 @@ test('sustained ordinary bursts arm once, tick elapsed, escalate at 3 s, and set
 
   await clock.advance(1) // 3_000 ms since r1
   expectView(sign.state(), 'unconfirmed', SYNC_SIGN_TEXT.unconfirmed, ' 3s')
+  expect(workChecks).toBe(0)
 
-  sign.onApplied(r3, true) // ordinary incoming change clears silently (no green even after 3 s)
+  sign.onApplied(r3, true) // visible slow application owes a green ending
+  expectView(sign.state(), 'checked', 'Synced in 3s', '')
+  expect(workChecks).toBe(1)
+  await clock.advance(SYNC_SIGN_CHECKED_MS)
   expect(sign.state()).toBeNull()
   expect(history.map(s => (s ? `${s.text}${s.elapsed}` : null))).toEqual([
     SYNC_SIGN_TEXT.checking,
     `${SYNC_SIGN_TEXT.checking} 1s`,
     `${SYNC_SIGN_TEXT.checking} 2s`,
     `${SYNC_SIGN_TEXT.unconfirmed} 3s`,
+    'Synced in 3s',
     null,
   ])
   expect(clock.activeCount()).toBe(0)
@@ -461,6 +404,7 @@ test('offline then online with old true stays marked across local writes and ela
   expect(sign.state()).toBeNull()
 
   // Hidden recovery while still marked offline must NOT replay a false green on setOnline(true)
+  // Visible Offline where cache + clean server application precedes online revalidates on online and ends in green (not blank)
   const { clock: cOff, sign: sOff, nextReceipt: nOff } = makeSettled()
   sOff.setOnline(false)
   expectView(sOff.state(), 'offline', SYNC_SIGN_TEXT.offline, '')
@@ -472,10 +416,12 @@ test('offline then online with old true stays marked across local writes and ela
   expectView(sOff.state(), 'offline', SYNC_SIGN_TEXT.offline, '')
   await cOff.advance(9_000)
   sOff.setOnline(true)
+  expectView(sOff.state(), 'checked', 'Synced in <1s', '')
+  await cOff.advance(SYNC_SIGN_CHECKED_MS)
   expect(sOff.state()).toBeNull()
   expect(cOff.activeCount()).toBe(0)
 
-  // Same when pendingGreen was already armed by a wake right before going offline
+  // Same when a wake was active right before going offline
   const { clock: cOff2, sign: sOff2, nextReceipt: nOff2 } = makeSettled()
   sOff2.onWakeStart(deferred().promise)
   sOff2.setOnline(false)
@@ -488,6 +434,8 @@ test('offline then online with old true stays marked across local writes and ela
   expectView(sOff2.state(), 'offline', SYNC_SIGN_TEXT.offline, '')
   await cOff2.advance(9_000)
   sOff2.setOnline(true)
+  expectView(sOff2.state(), 'checked', 'Synced in <1s', '')
+  await cOff2.advance(SYNC_SIGN_CHECKED_MS)
   expect(sOff2.state()).toBeNull()
   expect(cOff2.activeCount()).toBe(0)
 
@@ -821,98 +769,106 @@ test('regression: first load offline before any receipt clears cleanly when serv
   expect(sign2.state()).toBeNull()
 })
 
-test('green requires confirmsServer on latest applied receipt and consumes the reason once when vetoed', async () => {
+test('green requires confirmsServer on latest applied receipt, reaches waiting display across receipt veto, and ends in green', async () => {
+  let dirty = true
   let workChecks = 0
-  const decisions: SyncSignGreenDecision[] = []
-  const { clock, sign, history, nextReceipt } = makeSettled(
-    true,
-    () => {
-      workChecks++
-      return true
-    },
-    d => decisions.push(d),
-  )
+  const { clock, sign, nextReceipt } = makeSettled(true, () => {
+    workChecks++
+    return dirty
+  })
 
   // Local write overlay applies with confirmsServer = false (hasPendingWrites)
   const overlay = nextReceipt(false)
   sign.onApplied(overlay, false)
 
-  // Wake completes while latest applied receipt did NOT confirm the server -> receipt-blocked without evaluating work
-  const wakeAt = clock.now()
+  // Fast 50 ms wake completes while receipt is unconfirmed -> receipt-blocked without evaluating work
   const wake = deferred()
   sign.onWakeStart(wake.promise)
-  await clock.advance(320)
+  await clock.advance(50)
   wake.resolve()
   await clock.flushMicrotasks()
   sign.onSnapshotsInSync()
   expect(sign.state()).toBeNull()
   expect(workChecks).toBe(0)
-  expect(decisions).toEqual([{ wakeAt, delayMs: 320, result: 'receipt-blocked', waitActive: false, wakeSaves: 'unknown' }])
+  expect(clock.activeCount()).toBe(1)
 
-  // Ordinary acknowledgement settling later must NOT replay the consumed wake reason or emit a second decision
+  // Reaches normal waiting display at 500 ms and ticks to 2 s with zero work checks while unconfirmed
+  await clock.advance(SYNC_SIGN_DELAY_MS - 50)
+  expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, '')
+  await clock.advance(1_500)
+  expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, ' 2s')
+  expect(workChecks).toBe(0)
+
+  // Server acknowledgement advances the unresolved sequence to the work check (still dirty)
   const ack = nextReceipt(false)
   sign.onApplied(ack, true)
-  await clock.advance(5_000)
+  expect(workChecks).toBe(1)
+
+  await clock.advance(1_000)
+  expectView(sign.state(), 'unconfirmed', SYNC_SIGN_TEXT.unconfirmed, ' 3s')
+  expect(workChecks).toBe(1)
+
+  // Clearing work finishes the unresolved sequence in one green
+  dirty = false
+  sign.onWorkChange()
+  expectView(sign.state(), 'checked', 'Synced in 3s', '')
+  expect(workChecks).toBe(2)
+  await clock.advance(SYNC_SIGN_CHECKED_MS)
   expect(sign.state()).toBeNull()
-  expect(history).toEqual([])
-  expect(workChecks).toBe(0)
-  expect(decisions).toHaveLength(1)
   expect(clock.activeCount()).toBe(0)
 })
 
-test('green lazy veto callback suppresses green once and is not replayed on ordinary settlement', async () => {
+test('green lazy veto callback holds sequence open through 20 s without polling and ends in one green once work clears', async () => {
   let dirty = true
   let checks = 0
-  const decisions: SyncSignGreenDecision[] = []
-  const { clock, sign, history, nextReceipt } = makeSettled(
-    true,
-    () => {
-      checks++
-      return dirty
-    },
-    d => decisions.push(d),
-  )
+  const { clock, sign, nextReceipt } = makeSettled(true, () => {
+    checks++
+    return dirty
+  })
 
-  const wakeAt = clock.now()
   const wake = deferred()
   sign.onWakeStart(wake.promise)
-  await clock.advance(200)
+  await clock.advance(50)
   wake.resolve()
   await clock.flushMicrotasks()
   sign.onSnapshotsInSync()
   expect(checks).toBe(1)
   expect(sign.state()).toBeNull()
-  expect(decisions).toEqual([{ wakeAt, delayMs: 200, result: 'work-blocked', waitActive: false, wakeSaves: 'unknown' }])
+  expect(clock.activeCount()).toBe(1)
 
-  // Clearing dirty work + repeat callbacks or ordinary receipt must NOT flash green or emit a second decision
-  dirty = false
-  sign.onConfirmed()
-  sign.setOnline(true)
-  sign.setContext(LIVE)
-  const ack = nextReceipt(false)
-  sign.onApplied(ack, true)
-  await clock.advance(5_000)
+  // Reaches waiting display at 500 ms, escalates at 3 s, and ticks through 20 s with zero per-tick work checks
+  await clock.advance(SYNC_SIGN_DELAY_MS - 50)
+  expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, '')
   expect(checks).toBe(1)
+
+  await clock.advance(SYNC_SIGN_UNCONFIRMED_MS - SYNC_SIGN_DELAY_MS)
+  expectView(sign.state(), 'unconfirmed', SYNC_SIGN_TEXT.unconfirmed, ' 3s')
+  expect(checks).toBe(1)
+
+  await clock.advance(17_000)
+  expectView(sign.state(), 'unconfirmed', SYNC_SIGN_TEXT.unconfirmed, ' 20s')
+  expect(checks).toBe(1)
+  expect(clock.activeCount()).toBe(1)
+
+  // Clearing dirty work and notifying finishes the sequence once with carried 20 s wait
+  dirty = false
+  sign.onApplied(nextReceipt(false), true)
+  expect(checks).toBe(2)
+  expectView(sign.state(), 'checked', 'Synced in 20s', '')
+  await clock.advance(SYNC_SIGN_CHECKED_MS)
   expect(sign.state()).toBeNull()
-  expect(history).toEqual([])
-  expect(decisions).toHaveLength(1)
+  expect(clock.activeCount()).toBe(0)
 })
 
-test('hidden or suppressed success is consumed without replay, and green cancels cleanly without skipping next 500 ms grace', async () => {
-  const decisions: SyncSignGreenDecision[] = []
+test('hidden or suppressed success, green remainder across pause/return, interruptions with Last sync, and fast vs slow metadata follow-up', async () => {
   let workChecks = 0
-  const { clock, sign, history, nextReceipt } = makeSettled(
-    true,
-    () => {
-      workChecks++
-      return false
-    },
-    d => decisions.push(d),
-  )
+  const { clock, sign, history, nextReceipt } = makeSettled(true, () => {
+    workChecks++
+    return false
+  })
 
   // Hidden wake completion never shows, never evaluates work, and never replays on return
   sign.setContext({ ...LIVE, visible: false })
-  const hiddenAt = clock.now()
   const hiddenWake = deferred()
   sign.onWakeStart(hiddenWake.promise)
   await clock.advance(40)
@@ -921,23 +877,24 @@ test('hidden or suppressed success is consumed without replay, and green cancels
   sign.onSnapshotsInSync()
   expect(sign.state()).toBeNull()
   expect(workChecks).toBe(0)
-  expect(decisions.splice(0)).toEqual([{ wakeAt: hiddenAt, delayMs: 40, result: 'display-blocked', waitActive: false, wakeSaves: 'unknown' }])
   sign.setContext(LIVE)
   expect(sign.state()).toBeNull()
   expect(history).toEqual([])
-  expect(decisions).toEqual([])
 
-  // Hidden cache-to-server recovery after a shown warning never replays on return
+  // Visible wait completing while hidden revalidates live on return and ends in green
   nextReceipt(true)
   await clock.advance(SYNC_SIGN_DELAY_MS)
   expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, '')
   sign.setContext({ ...LIVE, visible: false })
   expect(sign.state()).toBeNull()
   sign.onApplied(nextReceipt(false), true)
+  expect(sign.state()).toBeNull()
   sign.setContext(LIVE)
+  expectView(sign.state(), 'checked', 'Synced in <1s', '')
+  await clock.advance(SYNC_SIGN_CHECKED_MS)
   expect(sign.state()).toBeNull()
 
-  // Active green: repeat callbacks do NOT extend expiry; fresh wake cancels green and keeps 500 ms grace
+  // Repeat callbacks during green do NOT extend expiry
   const w1 = deferred()
   sign.onWakeStart(w1.promise)
   w1.resolve()
@@ -954,38 +911,256 @@ test('hidden or suppressed success is consumed without replay, and green cancels
   await clock.advance(1)
   expect(sign.state()).toBeNull()
 
-  expect(decisions.splice(0)).toEqual([{ wakeAt: expect.any(Number), delayMs: 0, result: 'shown', waitActive: false, wakeSaves: 'unknown' }])
+  // Hide or suppress 10 ms into green -> pause remaining 1,990 ms -> revalidate on return -> resume exact remainder
+  for (const mode of ['hide', 'suppress'] as const) {
+    let checks = 0
+    const { clock: c, sign: s } = makeSettled(true, () => {
+      checks++
+      return false
+    })
+    const w = deferred()
+    s.onWakeStart(w.promise)
+    w.resolve()
+    await c.flushMicrotasks()
+    s.onSnapshotsInSync()
+    expectView(s.state(), 'checked', 'Synced in <1s', '')
+    await c.advance(10)
+    s.setContext(mode === 'hide' ? { ...LIVE, visible: false } : { ...LIVE, suppressed: true })
+    expect(s.state()).toBeNull()
+    await c.advance(5_000)
+    const before = checks
+    s.setContext(LIVE)
+    expect(checks, `${mode}: return revalidates before resuming green`).toBeGreaterThan(before)
+    expectView(s.state(), 'checked', 'Synced in <1s', '')
+    await c.advance(1_989)
+    expectView(s.state(), 'checked', 'Synced in <1s', '')
+    await c.advance(1)
+    expect(s.state()).toBeNull()
+  }
 
-  // Fresh wake while green is showing MUST wait the full 500 ms grace (not count green as a prior warning)
-  const w2 = deferred()
-  sign.onWakeStart(w2.promise)
-  w2.resolve()
-  await clock.flushMicrotasks()
-  sign.onSnapshotsInSync()
-  expectView(sign.state(), 'checked', 'Synced in <1s', '')
+  // Hide 10 ms into green, hold taken while hidden -> return shows waiting with Last sync (not blank/green), release earns green
+  {
+    let held = false
+    const { clock: c, sign: s } = makeSettled(true, () => held)
+    const w = deferred()
+    s.onWakeStart(w.promise)
+    w.resolve()
+    await c.flushMicrotasks()
+    s.onSnapshotsInSync()
+    await c.advance(10)
+    s.setContext({ ...LIVE, visible: false })
+    held = true
+    s.setContext(LIVE)
+    expect(s.state()?.kind, 'hold discovered on return shows waiting, never blank or stale green').toBe('checking')
+    expect(s.state()?.secondary).toBe('Last sync · <1s')
+    held = false
+    s.onWorkChange()
+    expectView(s.state(), 'checked', 'Synced in <1s', '')
+  }
 
-  const w3 = deferred()
-  sign.onWakeStart(w3.promise)
-  expect(sign.state()).toBeNull()
-  await clock.advance(SYNC_SIGN_DELAY_MS - 1)
-  expect(sign.state()).toBeNull()
-  await clock.advance(1)
-  expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, '')
-  w3.resolve()
-  await clock.flushMicrotasks()
-  sign.onSnapshotsInSync()
-  expectView(sign.state(), 'checked', 'Synced in <1s', '')
+  // Real return order (setOnline -> onWakeStart -> visible) with green paused after 100 ms shows waiting + Last sync immediately
+  {
+    const { clock: c, sign: s } = makeSettled()
+    const w1 = deferred()
+    s.onWakeStart(w1.promise)
+    w1.resolve()
+    await c.flushMicrotasks()
+    s.onSnapshotsInSync()
+    await c.advance(100)
+    s.setContext({ ...LIVE, visible: false })
+    await c.advance(5_000)
+    const w2 = deferred()
+    s.setOnline(true)
+    s.onWakeStart(w2.promise)
+    s.setContext(LIVE)
+    expect(s.state()?.kind, 'real return order with paused green skips 500 ms blank').toBe('checking')
+    expect(s.state()?.secondary).toBe('Last sync · <1s')
+    await c.advance(1_899)
+    expect(s.state()?.secondary).toBe('Last sync · <1s')
+    await c.advance(1)
+    expect(s.state()?.secondary).toBeUndefined()
+    w2.resolve()
+    await c.flushMicrotasks()
+    s.onSnapshotsInSync()
+    expectView(s.state(), 'checked', 'Synced in 1s', '')
+  }
 
-  // Hide, suppression, fresh receipt, account change, recovery, stop all cancel active green immediately
-  sign.setContext({ ...LIVE, visible: false })
-  expect(sign.state()).toBeNull()
-  sign.setContext(LIVE)
-  expect(sign.state()).toBeNull()
+  // Replacement wake completing entirely under suppression consumes Last sync; 30 s later unrelated wait keeps 500 ms grace
+  {
+    const { clock: c, sign: s, nextReceipt: next } = makeSettled()
+    const w1 = deferred()
+    s.onWakeStart(w1.promise)
+    w1.resolve()
+    await c.flushMicrotasks()
+    s.onSnapshotsInSync()
+    await c.advance(100)
+    s.setContext({ ...LIVE, suppressed: true })
+    const w2 = deferred()
+    s.onWakeStart(w2.promise)
+    w2.resolve()
+    await c.flushMicrotasks()
+    s.onSnapshotsInSync()
+    s.setContext(LIVE)
+    expect(s.state()).toBeNull()
+    await c.advance(30_000)
+    const r = next(false)
+    await c.advance(499)
+    expect(s.state(), 'wholly unseen later wait keeps 500 ms grace').toBeNull()
+    await c.advance(1)
+    expect(s.state()?.kind).toBe('checking')
+    expect(s.state()?.secondary, 'consumed Last sync must not surface 30 s later').toBeUndefined()
+    s.onApplied(r, true)
+    expectView(s.state(), 'checked', 'Synced in <1s', '')
+  }
 
-  // Dedicated checks for each cancellation trigger on active green
+  // Shown wait replaced while hidden and completed under suppression preserves earlier shown wait -> green on lift
+  {
+    const c = createClock()
+    const work = createSyncWorkTracker()
+    let guardCalls = 0
+    const s = createSyncSign({
+      now: c.now,
+      setTimer: c.setTimer,
+      clearTimer: c.clearTimer,
+      online: true,
+      context: LIVE,
+      hasPendingWork: () => {
+        guardCalls++
+        return work.activeCount() > 0
+      },
+      work,
+    })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    s.onReceipt(r0)
+    s.onConfirmed()
+    s.onApplied(r0, true)
+    const endTask = work.begin()
+    const w1 = deferred()
+    s.onWakeStart(w1.promise)
+    await c.advance(SYNC_SIGN_DELAY_MS)
+    expect(s.state()?.kind).toBe('checking')
+    s.setContext({ ...LIVE, visible: false })
+    const w2 = deferred()
+    s.onWakeStart(w2.promise)
+    s.setContext({ ...LIVE, visible: true, suppressed: true })
+    w2.resolve()
+    await c.flushMicrotasks()
+    s.onSnapshotsInSync()
+    endTask()
+    expect(s.state()).toBeNull()
+    const before = guardCalls
+    s.setContext(LIVE)
+    expect(guardCalls).toBeGreaterThan(before)
+    expect(s.state()?.kind).toBe('checked')
+  }
+
+  // Genuine interruptions during green: wake, offline, counted task, raw op, and fast pending-write onApplied(r, false)
+  for (const mode of ['wake', 'offline', 'task', 'raw-op', 'pending-write'] as const) {
+    const c = createClock()
+    const work = createSyncWorkTracker()
+    let receipt = receiveSnapshot({ n: 0, current: false }, false)
+    const s = createSyncSign({
+      now: c.now,
+      setTimer: c.setTimer,
+      clearTimer: c.clearTimer,
+      online: true,
+      context: LIVE,
+      work,
+    })
+    s.onReceipt(receipt)
+    s.onConfirmed()
+    s.onApplied(receipt, true)
+    const w0 = deferred()
+    s.onWakeStart(w0.promise)
+    w0.resolve()
+    await c.flushMicrotasks()
+    s.onSnapshotsInSync()
+    expectView(s.state(), 'checked', 'Synced in <1s', '')
+
+    await c.advance(300)
+    if (mode === 'wake') {
+      const w = deferred()
+      s.onWakeStart(w.promise)
+      expectView(s.state(), 'checking', SYNC_SIGN_TEXT.checking, '')
+      expect(s.state()?.secondary).toBe('Last sync · <1s')
+      await c.advance(1_699)
+      expect(s.state()?.secondary).toBe('Last sync · <1s')
+      await c.advance(1)
+      expect(s.state()?.secondary).toBeUndefined()
+      w.resolve()
+      await c.flushMicrotasks()
+      s.onSnapshotsInSync()
+      expectView(s.state(), 'checked', 'Synced in 1s', '')
+    } else if (mode === 'offline') {
+      s.setOnline(false)
+      expectView(s.state(), 'offline', SYNC_SIGN_TEXT.offline, '')
+      expect(s.state()?.secondary).toBe('Last sync · <1s')
+      await c.advance(1_699)
+      expect(s.state()?.secondary).toBe('Last sync · <1s')
+      await c.advance(1)
+      expect(s.state()?.secondary).toBeUndefined()
+      expect(c.activeCount()).toBe(0)
+    } else if (mode === 'task') {
+      const end = work.begin()
+      expect(s.state()?.kind).toBe('checking')
+      expect(s.state()?.secondary).toBe('Last sync · <1s')
+      end()
+      expectView(s.state(), 'checked', 'Synced in <1s', '')
+    } else if (mode === 'raw-op') {
+      const end = work.enterRawOp()
+      expect(s.state()?.kind).toBe('checking')
+      expect(s.state()?.secondary).toBe('Last sync · <1s')
+      end()
+      expectView(s.state(), 'checked', 'Synced in <1s', '')
+    } else {
+      receipt = receiveSnapshot(receipt, false)
+      s.onReceipt(receipt)
+      s.onApplied(receipt, false)
+      expect(s.state()?.kind, 'pending-write overlay during green interrupts immediately').toBe('checking')
+      expect(s.state()?.secondary).toBe('Last sync · <1s')
+      receipt = receiveSnapshot(receipt, false)
+      s.onReceipt(receipt)
+      s.onApplied(receipt, true)
+      expectView(s.state(), 'checked', 'Synced in <1s', '')
+    }
+  }
+
+  // Fast clean metadata follow-up at +1 ms protects original 2 s green; slow 1,200 ms follow-up includes visible half-second
+  {
+    const { clock: c, sign: s, nextReceipt: next } = makeSettled()
+    const w = deferred()
+    s.onWakeStart(w.promise)
+    w.resolve()
+    await c.flushMicrotasks()
+    s.onSnapshotsInSync()
+    await c.advance(1)
+    const fast = next(false)
+    expectView(s.state(), 'checked', 'Synced in <1s', '')
+    await c.advance(1)
+    s.onApplied(fast, true)
+    expectView(s.state(), 'checked', 'Synced in <1s', '')
+    await c.advance(SYNC_SIGN_CHECKED_MS - 3)
+    expectView(s.state(), 'checked', 'Synced in <1s', '')
+    await c.advance(1)
+    expect(s.state()).toBeNull()
+
+    const w2 = deferred()
+    s.onWakeStart(w2.promise)
+    w2.resolve()
+    await c.flushMicrotasks()
+    s.onSnapshotsInSync()
+    await c.advance(1)
+    const slow = next(false)
+    await c.advance(1_200)
+    expect(s.state()?.kind).toBe('checking')
+    s.onApplied(slow, true)
+    expectView(s.state(), 'checked', 'Synced in 1s', '')
+  }
+
+  // Genuine cancellation triggers on active green
   const cancelCases: Array<{ name: string; trigger: (s: ReturnType<typeof makeSettled>['sign'], next: ReturnType<typeof makeSettled>['nextReceipt']) => void }> = [
     { name: 'suppression', trigger: s => s.setContext({ ...LIVE, suppressed: true }) },
-    { name: 'fresh receipt', trigger: (_s, next) => { next(false) } },
+    { name: 'cache receipt', trigger: (_s, next) => { next(true) } },
     { name: 'account change', trigger: s => s.onAccountChange() },
     { name: 'recovery', trigger: s => s.onRecovery() },
     { name: 'stop', trigger: s => s.onStop() },
@@ -998,13 +1173,11 @@ test('hidden or suppressed success is consumed without replay, and green cancels
     w.resolve()
     await c.flushMicrotasks()
     s.onSnapshotsInSync()
-    expectView(s.state(), 'checked', 'Synced in <1s', '')
     tc.trigger(s, next)
     expect(s.state()?.kind ?? null, `${tc.name} cancels active green`).not.toBe('checked')
   }
 })
-
-test('cache-to-server recovery without browser offline/online confirms green only if shown, and even after warning dismissal', async () => {
+test('cache-to-server recovery without browser offline/online confirms green when shown, and wait dismissal silences late green', async () => {
   // Fast cache blip (< 500 ms, never shown) -> no green
   const { clock: c1, sign: s1, history: h1, nextReceipt: n1 } = makeSettled()
   n1(true)
@@ -1013,7 +1186,7 @@ test('cache-to-server recovery without browser offline/online confirms green onl
   expect(s1.state()).toBeNull()
   expect(h1).toEqual([])
 
-  // Shown cache drop -> dismissed -> recovers -> still confirms green with total wait
+  // Shown cache drop -> dismissed -> recovers -> silenced (no late green); fresh check still surfaces
   const { clock: c2, sign: s2, nextReceipt: n2 } = makeSettled()
   n2(true)
   await c2.advance(SYNC_SIGN_DELAY_MS)
@@ -1024,7 +1197,15 @@ test('cache-to-server recovery without browser offline/online confirms green onl
   expect(s2.state()).toBeNull()
   await c2.advance(1_500) // 2.5 s total
   s2.onApplied(n2(false), true)
-  expectView(s2.state(), 'checked', 'Synced in 2s', '')
+  expect(s2.state()).toBeNull()
+  expect(c2.activeCount()).toBe(0)
+
+  const wFresh = deferred()
+  s2.onWakeStart(wFresh.promise)
+  wFresh.resolve()
+  await c2.flushMicrotasks()
+  s2.onSnapshotsInSync()
+  expectView(s2.state(), 'checked', 'Synced in <1s', '')
   await c2.advance(SYNC_SIGN_CHECKED_MS)
   expect(s2.state()).toBeNull()
 })
@@ -1069,9 +1250,7 @@ test('elapsed formatting, frozen value at success, 3 s/minute/hour boundaries, l
   expectView(sign.state(), 'unconfirmed', SYNC_SIGN_TEXT.unconfirmed, ' 2h')
 
   // Frozen value at success: stays "Synced in 2h" across clock advances and repeat callbacks
-  const dec: SyncSignGreenDecision[] = []
-  const { clock: c2, sign: s2 } = makeSettled(true, undefined, d => dec.push(d))
-  const at2 = c2.now()
+  const { clock: c2, sign: s2 } = makeSettled()
   const w2 = deferred()
   s2.onWakeStart(w2.promise)
   await c2.advance(15_400)
@@ -1080,7 +1259,6 @@ test('elapsed formatting, frozen value at success, 3 s/minute/hour boundaries, l
   await c2.flushMicrotasks()
   s2.onSnapshotsInSync()
   expectView(s2.state(), 'checked', 'Synced in 15s', '')
-  expect(dec).toEqual([{ wakeAt: at2, delayMs: 15_400, result: 'shown', waitActive: true, wakeSaves: 'unknown' }])
   await c2.advance(1_500) // now 16.9 s since episode start, still frozen at 15s!
   s2.onConfirmed()
   s2.setContext(LIVE)
@@ -1135,9 +1313,17 @@ test('cosmetic ticks stop while hidden or dismissed, while escalation and press/
   expect(sign.state()).toBeNull()
   expect(clock.activeCount()).toBe(0)
 
-  // Resolution still confirms green with the carried visible wait even though warning was dismissed
+  // Wait dismissal silences that sequence including late green; a fresh check can earn green and be dismissed
   sign.onApplied(nextReceipt(false), true)
-  expectView(sign.state(), 'checked', 'Synced in 1s', '')
+  expect(sign.state()).toBeNull()
+  expect(clock.activeCount()).toBe(0)
+
+  const wGreen = deferred()
+  sign.onWakeStart(wGreen.promise)
+  wGreen.resolve()
+  await clock.flushMicrotasks()
+  sign.onSnapshotsInSync()
+  expectView(sign.state(), 'checked', 'Synced in <1s', '')
   // Dismissing green ends it immediately and clears the timer
   sign.dismiss(sign.state()!)
   expect(sign.state()).toBeNull()
@@ -1638,7 +1824,7 @@ test('carried wait: dismissal clears carry and never revives a dismissed wait on
   }
 
   // 1. Dismissed warning (yellow wake, orange rejected wake, or cache drop) -> hide 10 s -> return without read
-  //    stays silent with zero timers, silently resumes timing on return, and reports 5s on recovery after 5 s
+  //    stays silent with zero timers and silences late green on recovery
   for (const mode of ['yellow-wake', 'orange-wake', 'cache'] as const) {
     const { clock, sign, nextReceipt } = makeSettled()
     const w1 = mode === 'cache' ? null : deferred()
@@ -1664,18 +1850,14 @@ test('carried wait: dismissal clears carry and never revives a dismissed wait on
 
     if (mode !== 'cache') nextReceipt(true)
     sign.onApplied(nextReceipt(false), true)
-    expectView(sign.state(), 'checked', 'Synced in 5s', '', false)
-    await clock.advance(SYNC_SIGN_CHECKED_MS)
     expect(sign.state()).toBeNull()
     expect(clock.activeCount()).toBe(0)
   }
 
   // Controls for round 16 table:
-  // (a) Same dismissal and 5 s with NO interruption -> Synced in 25s (wake, orange, and cache warning)
+  // (a) Same dismissal and 5 s with NO interruption -> stays silenced (no late green)
   for (const mode of ['yellow-wake', 'orange-wake', 'cache'] as const) {
-    const decisions: SyncSignGreenDecision[] = []
-    const { clock, sign, nextReceipt } = makeSettled(true, undefined, d => decisions.push(d))
-    const wakeAt = clock.now()
+    const { clock, sign, nextReceipt } = makeSettled()
     const w1 = mode === 'cache' ? null : deferred()
     if (w1) sign.onWakeStart(w1.promise)
     else nextReceipt(true)
@@ -1696,10 +1878,8 @@ test('carried wait: dismissal clears carry and never revives a dismissed wait on
       if (mode === 'orange-wake') nextReceipt(true)
       sign.onApplied(nextReceipt(false), true)
     }
-    expectView(sign.state(), 'checked', 'Synced in 25s', '', false)
-    expect(decisions).toEqual(mode === 'yellow-wake' ? [{ wakeAt, delayMs: 25_300, result: 'shown', waitActive: false, wakeSaves: 'unknown' }] : [])
-    await clock.advance(SYNC_SIGN_CHECKED_MS)
     expect(sign.state()).toBeNull()
+    expect(clock.activeCount()).toBe(0)
   }
 
   // (b) Same hide 10 s and return without a read, NO dismissal, wait 5 s -> Synced in 25s
@@ -1855,7 +2035,7 @@ test('carried wait: dismissal clears carry and never revives a dismissed wait on
 })
 
 test('carried wait: hidden completion, vetoed completion, connectivity change, account change, recovery, and stop each clear the carry', async () => {
-  // 1. Completion while hidden: no green on return, and carry cleared for later checks
+  // 1. Visible wait completing while hidden: revalidates on return and finishes in green with carried wait, then fresh wake starts at <1s
   {
     const { clock, sign, nextReceipt } = makeSettled()
     const w1 = deferred()
@@ -1868,7 +2048,10 @@ test('carried wait: hidden completion, vetoed completion, connectivity change, a
     expect(sign.state()).toBeNull()
 
     sign.setContext(LIVE)
-    expect(sign.state()).toBeNull() // no green from hidden completion
+    expectView(sign.state(), 'checked', 'Synced in 20s', '', false)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+
     sign.setContext({ ...LIVE, visible: false })
     await clock.advance(20_000)
     const w2 = deferred()
@@ -1881,7 +2064,7 @@ test('carried wait: hidden completion, vetoed completion, connectivity change, a
     expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
   }
 
-  // 2. Vetoed completion (hasPendingWork): stays blank, no green later, carry cleared
+  // 2. Vetoed completion (hasPendingWork): keeps carry and sequence open until work clears, then fresh wake starts at <1s
   {
     let pending = true
     const { clock, sign, nextReceipt } = makeSettled(true, () => pending)
@@ -1897,11 +2080,17 @@ test('carried wait: hidden completion, vetoed completion, connectivity change, a
     w2.resolve()
     await clock.flushMicrotasks()
     sign.onSnapshotsInSync()
-    expect(sign.state()).toBeNull() // vetoed by pending work
+    expect(sign.state()).toBeNull() // still in w2's 500 ms grace, sequence kept open
+    expect(clock.activeCount()).toBe(1)
+
+    await clock.advance(SYNC_SIGN_DELAY_MS - 250)
+    expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, ' 20s', false)
 
     pending = false
     sign.onApplied(nextReceipt(false), true)
-    expect(sign.state()).toBeNull() // no late green
+    expectView(sign.state(), 'checked', 'Synced in 20s', '', false)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
 
     const w3 = deferred()
     sign.onWakeStart(w3.promise)
@@ -1912,7 +2101,7 @@ test('carried wait: hidden completion, vetoed completion, connectivity change, a
     expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
   }
 
-  // 3. Vetoed completion (!latestConfirmed): stays blank, no green later, carry cleared
+  // 3. Vetoed completion (!latestConfirmed): keeps carry and sequence open until receipt confirms, then fresh wake starts at <1s
   {
     const { clock, sign, nextReceipt } = makeSettled()
     const w1 = deferred()
@@ -1928,9 +2117,15 @@ test('carried wait: hidden completion, vetoed completion, connectivity change, a
     w2.resolve()
     await clock.flushMicrotasks()
     sign.onSnapshotsInSync()
-    expect(sign.state()).toBeNull() // vetoed by non-confirming latest receipt
+    expect(sign.state()).toBeNull() // still in w2's 500 ms grace, sequence kept open
+    expect(clock.activeCount()).toBe(1)
+
+    await clock.advance(SYNC_SIGN_DELAY_MS - 250)
+    expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, ' 20s', false)
 
     sign.onApplied(nextReceipt(false), true)
+    expectView(sign.state(), 'checked', 'Synced in 20s', '', false)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
     expect(sign.state()).toBeNull()
 
     const w3 = deferred()
@@ -1980,9 +2175,9 @@ test('carried wait: hidden completion, vetoed completion, connectivity change, a
     expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
   }
 
-  // 5. Account change (hidden AND visible+ineligible) clears carry
+  // 5. Account change (hidden AND visible+ineligible) discards old evidence and clears carry
   {
-    const { clock, sign } = makeSettled()
+    const { clock, sign, nextReceipt } = makeSettled()
     const w1 = deferred()
     sign.onWakeStart(w1.promise)
     await clock.advance(20_300)
@@ -1996,10 +2191,15 @@ test('carried wait: hidden completion, vetoed completion, connectivity change, a
     w2.resolve()
     await clock.flushMicrotasks()
     sign.onSnapshotsInSync()
+    // Old account's confirmation and clean view were discarded: cannot go green without fresh evidence
+    expect(sign.state()).toBeNull()
+    const fresh = nextReceipt(false)
+    sign.onConfirmed()
+    sign.onApplied(fresh, true)
     expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
   }
   {
-    const { clock, sign } = makeSettled()
+    const { clock, sign, nextReceipt } = makeSettled()
     const w1 = deferred()
     sign.onWakeStart(w1.promise)
     await clock.advance(20_300)
@@ -2013,6 +2213,10 @@ test('carried wait: hidden completion, vetoed completion, connectivity change, a
     w2.resolve()
     await clock.flushMicrotasks()
     sign.onSnapshotsInSync()
+    expect(sign.state()).toBeNull()
+    const fresh = nextReceipt(false)
+    sign.onConfirmed()
+    sign.onApplied(fresh, true)
     expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
   }
 
@@ -2215,43 +2419,49 @@ test('carried wait: carried minute with fresh attempt keeps its own 500 ms grace
   }
 })
 
-test('green decision: strict veto order, lazy short-circuiting, one emission per sampled wake, actual wake start, and stale cancellation', async () => {
-  // 1. Strict order: display-blocked beats unconfirmed receipt and pending work without evaluating work
+test('lazy veto ordering: display and receipt vetoes skip hasPendingWork, and +2761 ms busy wake keeps waiting until clear', async () => {
+  // 1. Display-blocked and unconfirmed-receipt vetoes skip hasPendingWork without consuming the sequence
   {
+    let ops = true
     let workChecks = 0
-    const decisions: SyncSignGreenDecision[] = []
-    const { clock, sign, nextReceipt } = makeSettled(
-      true,
-      () => {
-        workChecks++
-        return true
-      },
-      d => decisions.push(d),
-    )
+    const { clock, sign, nextReceipt } = makeSettled(true, () => {
+      workChecks++
+      return ops
+    })
     sign.onApplied(nextReceipt(false), false)
     sign.setContext({ ...LIVE, suppressed: true })
-    const wakeAt = clock.now()
-    const w = deferred()
-    sign.onWakeStart(w.promise)
-    await clock.advance(125)
-    w.resolve()
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    await clock.advance(50)
+    w1.resolve()
     await clock.flushMicrotasks()
     sign.onSnapshotsInSync()
     expect(sign.state()).toBeNull()
     expect(workChecks).toBe(0)
-    expect(decisions).toEqual([{ wakeAt, delayMs: 125, result: 'display-blocked', waitActive: false, wakeSaves: 'unknown' }])
-    // Unsuppressing + confirming receipt must not emit a second decision
+
+    // Live but still unconfirmed receipt -> hasPendingWork still does not run
     sign.setContext(LIVE)
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    await clock.advance(60)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expect(workChecks).toBe(0)
+
+    // Clean server receipt confirms -> sequence stays open, hasPendingWork runs once and blocks, then finishes green on clear
     sign.onApplied(nextReceipt(false), true)
-    expect(decisions).toHaveLength(1)
+    expect(workChecks).toBe(1)
+    ops = false
+    sign.onWorkChange()
+    expect(workChecks).toBe(2)
+    expectView(sign.state(), 'checked', 'Synced in <1s', '', false)
   }
 
-  // 1b. Reviewer +2761 ms replay: busy at +2761 -> work-blocked with no later green; clear at +2760 -> shown Synced in 2s
+  // 2. Reviewer +2761 ms replay: busy at +2761 keeps waiting until work clears at +2762 -> Synced in 2s
   {
     let dirty = true
-    const decisions: SyncSignGreenDecision[] = []
-    const { clock, sign, nextReceipt } = makeSettled(true, () => dirty, d => decisions.push(d), () => (dirty ? 1 : 0))
-    const wakeAt = clock.now()
+    const { clock, sign, nextReceipt } = makeSettled(true, () => dirty)
     const w = deferred()
     sign.onWakeStart(w.promise)
     await clock.advance(2_761)
@@ -2259,218 +2469,978 @@ test('green decision: strict veto order, lazy short-circuiting, one emission per
     w.resolve()
     await clock.flushMicrotasks()
     sign.onSnapshotsInSync()
-    expect(sign.state()).toBeNull()
-    expect(decisions).toEqual([{ wakeAt, delayMs: 2_761, result: 'work-blocked', waitActive: true, wakeSaves: '1' }])
+    expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, ' 2s', false)
     await clock.advance(1)
     dirty = false
     sign.onApplied(nextReceipt(false), true)
-    await clock.advance(3_000)
-    expect(sign.state()).toBeNull()
-    expect(decisions).toHaveLength(1)
-
-    const wakeAt2 = clock.now()
-    dirty = true
-    const w2 = deferred()
-    sign.onWakeStart(w2.promise)
-    await clock.advance(2_760)
-    dirty = false
-    await clock.advance(1)
-    w2.resolve()
-    await clock.flushMicrotasks()
-    sign.onSnapshotsInSync()
     expectView(sign.state(), 'checked', 'Synced in 2s', '', false)
-    expect(decisions).toEqual([
-      { wakeAt, delayMs: 2_761, result: 'work-blocked', waitActive: true, wakeSaves: '1' },
-      { wakeAt: wakeAt2, delayMs: 2_761, result: 'shown', waitActive: true, wakeSaves: '1' },
-    ])
-  }
-
-  // 2. Fast success emits shown once; actual wake start is reported even when carried wait or earlier episodeAt differs
-  {
-    const decisions: SyncSignGreenDecision[] = []
-    const { clock, sign } = makeSettled(true, () => false, d => decisions.push(d))
-    // Carry 5 s across a hide so waitCarriedMs and episodeAt diverge from the second wake's start
-    const w1 = deferred()
-    sign.onWakeStart(w1.promise)
-    await clock.advance(5_000)
-    expectView(sign.state(), 'unconfirmed', 'Waiting for sync…', ' 5s', false)
-    sign.setContext({ ...LIVE, visible: false })
-    await clock.advance(20_000)
-    // Stale w1 settling late emits nothing
-    w1.resolve()
-    await clock.flushMicrotasks()
-    sign.onSnapshotsInSync()
-    expect(decisions).toEqual([])
-
-    const wakeAt = clock.now()
-    const w2 = deferred()
-    sign.onWakeStart(w2.promise)
-    sign.setContext(LIVE)
-    await clock.advance(2_761)
-    w2.resolve()
-    await clock.flushMicrotasks()
-    sign.onSnapshotsInSync()
-    expectView(sign.state(), 'checked', 'Synced in 7s', '', false)
-    expect(decisions).toEqual([{ wakeAt, delayMs: 2_761, result: 'shown', waitActive: true, wakeSaves: 'unknown' }])
-
-    // Repeat callbacks and green expiry emit nothing further
-    sign.onConfirmed()
-    sign.onSnapshotsInSync()
-    await clock.advance(SYNC_SIGN_CHECKED_MS + 500)
-    expect(sign.state()).toBeNull()
-    expect(decisions).toHaveLength(1)
-  }
-
-  // 3. Cache receipt delays certainty: decision fires once when server receipt applies, measured from actual wake start
-  {
-    const decisions: SyncSignGreenDecision[] = []
-    const { clock, sign, nextReceipt } = makeSettled(true, () => false, d => decisions.push(d))
-    nextReceipt(true)
-    const wakeAt = clock.now()
-    const w = deferred()
-    sign.onWakeStart(w.promise)
-    await clock.advance(500)
-    w.resolve()
-    await clock.flushMicrotasks()
-    sign.onSnapshotsInSync()
-    expect(decisions).toEqual([])
-    await clock.advance(900)
-    sign.onApplied(nextReceipt(false), true)
-    expectView(sign.state(), 'checked', 'Synced in 1s', '', false)
-    expect(decisions).toEqual([{ wakeAt, delayMs: 1_400, result: 'shown', waitActive: true, wakeSaves: 'unknown' }])
-  }
-
-  // 4. Non-wake green (shown cache recovery without onWakeStart) emits no wake green decision
-  {
-    const decisions: SyncSignGreenDecision[] = []
-    const { clock, sign, nextReceipt } = makeSettled(true, () => false, d => decisions.push(d))
-    nextReceipt(true)
-    await clock.advance(SYNC_SIGN_DELAY_MS)
-    expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, '')
-    sign.onApplied(nextReceipt(false), true)
-    expectView(sign.state(), 'checked', 'Synced in <1s', '')
-    expect(decisions).toEqual([])
-  }
-
-  // 5. Stale attempts (superseded, hidden while pending/awaiting_sync, rejected, offline, stop/recovery/account/destroy) emit nothing
-  {
-    let activeSaves = 1
-    let saveReads = 0
-    const readSaves = () => {
-      saveReads++
-      return activeSaves
-    }
-    const decisions: SyncSignGreenDecision[] = []
-    const { clock, sign, nextReceipt } = makeSettled(true, () => false, d => decisions.push(d), readSaves)
-
-    // Superseded wake: wOld settling emits nothing; only wNew emits with re-sampled count
-    const wOld = deferred()
-    sign.onWakeStart(wOld.promise)
-    await clock.advance(400)
-    activeSaves = 2
-    const newAt = clock.now()
-    const wNew = deferred()
-    sign.onWakeStart(wNew.promise)
-    activeSaves = 0
-    wOld.resolve()
-    await clock.flushMicrotasks()
-    sign.onSnapshotsInSync()
-    expect(decisions).toEqual([])
-    await clock.advance(200)
-    wNew.resolve()
-    await clock.flushMicrotasks()
-    sign.onSnapshotsInSync()
-    expect(saveReads).toBe(2)
-    expect(decisions.splice(0)).toEqual([{ wakeAt: newAt, delayMs: 200, result: 'shown', waitActive: true, wakeSaves: 'multi' }])
-
-    // Hidden while awaiting_sync -> late onSnapshotsInSync and later cache-to-server recovery emit nothing
-    const wHide = deferred()
-    sign.onWakeStart(wHide.promise)
-    wHide.resolve()
-    await clock.flushMicrotasks()
-    sign.setContext({ ...LIVE, visible: false })
-    sign.onSnapshotsInSync()
-    sign.setContext(LIVE)
-    nextReceipt(true)
-    sign.onApplied(nextReceipt(false), true)
-    expect(decisions).toEqual([])
-
-    // Rejected wake -> emits nothing, including on subsequent cache-to-server recovery
-    const wRej = deferred()
-    sign.onWakeStart(wRej.promise)
-    wRej.reject(new Error('offline'))
-    await clock.flushMicrotasks()
-    nextReceipt(true)
-    sign.onApplied(nextReceipt(false), true)
-    expect(decisions).toEqual([])
-
-    // Offline -> online cancels wake; subsequent recovery emits nothing
-    const wOff = deferred()
-    sign.onWakeStart(wOff.promise)
-    sign.setOnline(false)
-    wOff.resolve()
-    await clock.flushMicrotasks()
-    sign.setOnline(true)
-    sign.onSnapshotsInSync()
-    nextReceipt(true)
-    sign.onApplied(nextReceipt(false), true)
-    expect(decisions).toEqual([])
-
-    // Recovery and account change cancel wake
-    const wRec = deferred()
-    sign.onWakeStart(wRec.promise)
-    sign.onRecovery()
-    wRec.resolve()
-    await clock.flushMicrotasks()
-    sign.onSnapshotsInSync()
-    expect(decisions).toEqual([])
-
-    const wAcc = deferred()
-    sign.onWakeStart(wAcc.promise)
-    sign.onAccountChange()
-    wAcc.resolve()
-    await clock.flushMicrotasks()
-    sign.onSnapshotsInSync()
-    expect(decisions).toEqual([])
-  }
-
-  // 6. Throwing onGreenDecision never disrupts state emission or timer arming
-  {
-    const { clock, sign } = makeSettled(true, () => false, () => {
-      throw new Error('diag boom')
-    })
-    const w = deferred()
-    sign.onWakeStart(w.promise)
-    w.resolve()
-    await clock.flushMicrotasks()
-    sign.onSnapshotsInSync()
-    expectView(sign.state(), 'checked', 'Synced in <1s', '')
     await clock.advance(SYNC_SIGN_CHECKED_MS)
     expect(sign.state()).toBeNull()
   }
+})
 
-  // 7. Zero, invalid, and throwing save-count readers
-  {
-    const throwTag = Symbol('throw')
-    let raw: unknown = 0
-    const decisions: SyncSignGreenDecision[] = []
-    const { clock, sign } = makeSettled(true, () => false, d => decisions.push(d), () => {
-      if (raw === throwTag) throw new Error('saves boom')
-      return raw as number
+test('unresolved sequence: replacement wake invalidates stale callbacks and inherits unresolved work without dropping wait', async () => {
+  let dirty = true
+  let workChecks = 0
+  const { clock, sign } = makeSettled(true, () => {
+    workChecks++
+    return dirty
+  })
+
+  const w1 = deferred()
+  sign.onWakeStart(w1.promise)
+  await clock.advance(600)
+  expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, '')
+  expect(workChecks).toBe(0)
+
+  // Replacement wake w2 arrives while w1 is still pending and work is dirty
+  const w2 = deferred()
+  sign.onWakeStart(w2.promise)
+  expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, '')
+
+  // Stale w1 settling must be ignored
+  w1.resolve()
+  await clock.flushMicrotasks()
+  sign.onSnapshotsInSync()
+  expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, '')
+  expect(workChecks).toBe(0)
+
+  // w2 settles while work is still pending -> stays waiting with carried elapsed
+  await clock.advance(500)
+  w2.resolve()
+  await clock.flushMicrotasks()
+  sign.onSnapshotsInSync()
+  expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, ' 1s')
+  expect(workChecks).toBe(1)
+
+  // Work finishes via onWorkChange -> ends in one green with total carried wait
+  await clock.advance(1_000)
+  expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, ' 2s')
+  expect(workChecks).toBe(1)
+
+  dirty = false
+  sign.onWorkChange()
+  expectView(sign.state(), 'checked', 'Synced in 2s', '')
+  expect(workChecks).toBe(2)
+
+  await clock.advance(SYNC_SIGN_CHECKED_MS)
+  expect(sign.state()).toBeNull()
+  expect(clock.activeCount()).toBe(0)
+})
+
+test('terminal wake codes, safe labels, persistent red activity, press identity, and independent check preservation across dismissal', async () => {
+  const makeTracked = (opts: { hasPendingWork?: () => boolean; readFailedDebt?: () => SyncFailureLabel | null } = {}) => {
+    const clock = createClock()
+    const work = createSyncWorkTracker()
+    let receipt: Receipt = { n: 0, current: false }
+    const sign = createSyncSign({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      online: true,
+      context: LIVE,
+      work,
+      hasPendingWork: opts.hasPendingWork,
+      readFailedDebt: opts.readFailedDebt,
     })
-    for (const [val, wakeSaves] of [
-      [0, '0'], [-0, '0'], [-1, 'unknown'], [Number.NaN, 'unknown'], [Infinity, 'unknown'],
-      [1.5, 'unknown'], [Number.MAX_SAFE_INTEGER + 1, 'unknown'], ['1', 'unknown'], [throwTag, 'unknown'],
-    ] as const) {
-      raw = val
-      const wakeAt = clock.now()
-      const w = deferred()
-      sign.onWakeStart(w.promise)
-      w.resolve()
-      await clock.flushMicrotasks()
-      sign.onSnapshotsInSync()
-      expectView(sign.state(), 'checked', 'Synced in <1s', '')
-      expect(decisions.splice(0)).toEqual([{ wakeAt, delayMs: 0, result: 'shown', waitActive: false, wakeSaves }])
+    receipt = receiveSnapshot(receipt, false)
+    sign.onReceipt(receipt)
+    sign.onConfirmed()
+    sign.onApplied(receipt, true)
+    const nextReceipt = (fromCache: boolean) => {
+      receipt = receiveSnapshot(receipt, fromCache)
+      sign.onReceipt(receipt)
+      return receipt
+    }
+    return { clock, work, sign, nextReceipt }
+  }
+
+  // 1. All five terminal wake refusal codes go red, stay quiet after dismissal without certifying old view, and allow later receipts; recoverable unavailable stays orange
+  const terminalCodes = [
+    'permission-denied',
+    'unauthenticated',
+    'failed-precondition',
+    'invalid-argument',
+    'unimplemented',
+  ] as const
+  for (const code of terminalCodes) {
+    const { clock, work, sign, nextReceipt } = makeTracked()
+    const w = deferred()
+    sign.onWakeStart(w.promise)
+    w.reject({ code })
+    await clock.flushMicrotasks()
+    expectView(sign.state(), 'failed', SYNC_SIGN_WAIT_TEXT.checkFailed, '', false)
+    sign.dismiss(sign.state()!)
+    expect(sign.state()).toBeNull()
+    await clock.advance(500)
+    expect(sign.state(), `${code}: waiting must not return 500 ms after dismissal`).toBeNull()
+    await clock.advance(3_500)
+    expect(sign.state(), `${code}: waiting must not escalate after dismissal`).toBeNull()
+    expect(clock.activeCount(), `${code}: no timer armed after dismissal`).toBe(0)
+    work.notifyChange()
+    expect(sign.state(), `${code}: old view must not certify green`).toBeNull()
+    const r = nextReceipt(false)
+    await clock.advance(600)
+    expect(sign.state()?.kind).toBe('checking')
+    sign.onApplied(r, true)
+    expect(sign.state()?.kind).toBe('checked')
+  }
+  {
+    const { clock, sign, nextReceipt } = makeTracked()
+    const w = deferred()
+    sign.onWakeStart(w.promise)
+    w.reject({ code: 'unavailable' })
+    await clock.flushMicrotasks()
+    expect(sign.state()?.kind).toBe('unconfirmed')
+    expect(sign.state()?.rejected).toBe(true)
+    sign.dismiss(sign.state()!)
+    await clock.advance(500)
+    expect(sign.state()).toBeNull()
+    nextReceipt(true)
+    sign.onApplied(nextReceipt(false), true)
+    expect(sign.state()).toBeNull()
+  }
+
+  // 2. Safe fixed failure labels, 'Sync failed' fallback (empty or raw error text), and generation-checked reportFailure
+  {
+    const { clock, work, sign } = makeTracked()
+    const endEmpty = work.begin()
+    const w = deferred()
+    sign.onWakeStart(w.promise)
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    endEmpty('' as any)
+    expectView(sign.state(), 'failed', SYNC_FAILURE_TEXT.generic, '', false)
+
+    const endRaw = work.begin()
+    endRaw('FirebaseError: Missing or insufficient permissions (uid=123)' as any)
+    expectView(sign.state(), 'failed', SYNC_FAILURE_TEXT.generic, '', false)
+    sign.dismiss(sign.state()!)
+
+    work.reportFailure('TypeError: raw internal message' as any, work.generation())
+    expectView(sign.state(), 'failed', SYNC_FAILURE_TEXT.generic, '', false)
+    const oldGen = work.generation()
+    work.reset()
+    sign.onAccountChange()
+    work.reportFailure(SYNC_FAILURE_TEXT.save, oldGen)
+    expect(sign.state(), 'stale generation reportFailure ignored after account reset').toBeNull()
+  }
+
+  // 3. Persistent red with and without 'Syncing…' (active task, wake, raw op; never while offline or idle cache) and press identity
+  {
+    const { clock, work, sign, nextReceipt } = makeTracked()
+    const w0 = deferred()
+    sign.onWakeStart(w0.promise)
+    await clock.advance(SYNC_SIGN_DELAY_MS)
+    const waitPress = sign.state()!
+    expect(waitPress.kind).toBe('checking')
+
+    work.reportFailure(SYNC_FAILURE_TEXT.delete, work.generation())
+    const redPress = sign.state()!
+    expectView(redPress, 'failed', SYNC_FAILURE_TEXT.delete, '', false)
+    // Press begun on wait cannot dismiss the failure that replaced it
+    sign.dismiss(waitPress)
+    expectView(sign.state(), 'failed', SYNC_FAILURE_TEXT.delete, '', false)
+
+    // Counted task, wake, and online raw op show 'Syncing…' without changing red press episode; idle cache & offline stay quiet
+    const endTask = work.begin()
+    expect(sign.state()?.secondary).toBe(SYNC_SIGN_WAIT_TEXT.syncing)
+    expect(sign.state()?.episode).toBe(redPress.episode)
+    endTask()
+    expect(sign.state()?.secondary).toBe(SYNC_SIGN_WAIT_TEXT.syncing) // w0 is still pending
+    w0.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expect(sign.state()?.secondary).toBeUndefined()
+
+    nextReceipt(true)
+    expect(sign.state()?.secondary).toBeUndefined()
+    sign.setOnline(false)
+    const endRaw = work.enterRawOp()
+    expect(sign.state()?.secondary, 'offline red never claims Syncing…').toBeUndefined()
+    sign.setOnline(true)
+    expect(sign.state()?.secondary, 'online red with active raw op shows Syncing…').toBe(SYNC_SIGN_WAIT_TEXT.syncing)
+    endRaw()
+    expect(sign.state()?.secondary).toBeUndefined()
+
+    sign.dismiss(redPress)
+    expect(sign.state()).toBeNull()
+  }
+
+  // 4. Acknowledged failure scopes failure to the failed check: subsequent ordinary/cache wait, reconnect, and fresh wake under red earn green
+  {
+    const { clock, work, sign, nextReceipt } = makeTracked()
+    work.reportFailure(SYNC_FAILURE_TEXT.delete, work.generation())
+    sign.dismiss(sign.state()!)
+
+    // Subsequent ordinary slow non-cache receipt
+    const r1 = nextReceipt(false)
+    await clock.advance(600)
+    expect(sign.state()?.kind).toBe('checking')
+    sign.onApplied(r1, true)
+    expect(sign.state()?.kind).toBe('checked')
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+
+    // Subsequent cache catch-up after dismissed failure
+    work.reportFailure(SYNC_FAILURE_TEXT.delete, work.generation())
+    sign.dismiss(sign.state()!)
+    nextReceipt(true)
+    await clock.advance(600)
+    expect(sign.state()?.kind).toBe('checking')
+    sign.onApplied(nextReceipt(false), true)
+    expect(sign.state()?.kind).toBe('checked')
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+
+    // Subsequent offline -> cache -> clean -> online after dismissed failure
+    work.reportFailure(SYNC_FAILURE_TEXT.delete, work.generation())
+    sign.dismiss(sign.state()!)
+    sign.setOnline(false)
+    expect(sign.state()?.kind).toBe('offline')
+    nextReceipt(true)
+    sign.onApplied(nextReceipt(false), true)
+    sign.setOnline(true)
+    expect(sign.state()?.kind).toBe('checked')
+  }
+
+  // 5. Dismissing red A while fresh wake B still has work (raw op, pending write, or live guard) preserves B; completed B & acknowledged debt stay quiet
+  for (const mode of ['raw-op', 'pending-write', 'live-guard', 'completed', 'same-debt'] as const) {
+    let pending = false
+    let debt: SyncFailureLabel | null = null
+    let guardCalls = 0
+    const { clock, work, sign, nextReceipt } = makeTracked({
+      hasPendingWork: () => {
+        guardCalls++
+        return pending || debt !== null
+      },
+      readFailedDebt: () => debt,
+    })
+    if (mode === 'same-debt') debt = SYNC_FAILURE_TEXT.save
+    work.reportFailure(mode === 'same-debt' ? SYNC_FAILURE_TEXT.save : SYNC_FAILURE_TEXT.delete, work.generation())
+    expect(sign.state()?.kind).toBe('failed')
+
+    let releaseRaw: (() => void) | undefined
+    if (mode === 'raw-op') releaseRaw = work.enterRawOp()
+    if (mode === 'live-guard') pending = true
+    const wB = deferred()
+    sign.onWakeStart(wB.promise)
+    if (mode === 'pending-write') sign.onApplied(nextReceipt(false), false)
+    wB.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(600)
+
+    const beforeDismiss = guardCalls
+    sign.dismiss(sign.state()!)
+    if (mode === 'completed') {
+      expect(sign.state(), 'already completed wake B stays quiet on dismissal').toBeNull()
+    } else if (mode === 'same-debt') {
+      expect(sign.state(), 'dismissing own failed debt clears cleanly').toBeNull()
+      const wC = deferred()
+      sign.onWakeStart(wC.promise)
+      expect(sign.state()?.kind, 'next fresh wake resurfaces unhealed failed debt').toBe('failed')
+      expect(sign.state()?.text).toBe(SYNC_FAILURE_TEXT.save)
+    } else {
+      expect(sign.state()?.kind, `${mode}: dismissing red A preserves wake B`).toBe('checking')
+      if (mode === 'live-guard') expect(guardCalls - beforeDismiss, 'guard checked once on dismissal').toBe(1)
+      if (mode === 'raw-op') releaseRaw!()
+      else if (mode === 'pending-write') sign.onApplied(nextReceipt(false), true)
+      else {
+        pending = false
+        work.notifyChange()
+      }
+      expect(sign.state()?.kind, `${mode}: clearing wake B blocker ends green`).toBe('checked')
     }
   }
+})
+
+for (const tc of [
+  {
+    name: 'round 57 group 3 [ordinary current receipt B under red -> 1,200 ms -> dismiss A -> apply B 100 ms later -> checking 1s then Synced in 1s]',
+    mode: 'ordinary-receipt-under-red' as const,
+  },
+  {
+    name: 'round 57 group 3 [explicit wake B begun before visibility update under red -> 1,200 visible ms -> dismiss A -> finishes -> Synced in 1s]',
+    mode: 'wake-before-visible-under-red' as const,
+  },
+  {
+    name: 'round 57 group 3 [control: ordinary receipt B finishes under red before dismissal -> dismissal stays quiet]',
+    mode: 'ordinary-completed-under-red' as const,
+  },
+  {
+    name: 'round 57 group 3 [control: B1 finishes under red then B2 starts -> dismissal tracks B2 elapsed only]',
+    mode: 'second-receipt-after-completed-under-red' as const,
+  },
+]) {
+  test(tc.name, async () => {
+    const clock = createClock()
+    const work = createSyncWorkTracker()
+    let guardCalls = 0
+    let receipt: Receipt = { n: 0, current: false }
+    const sign = createSyncSign({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      online: true,
+      context: LIVE,
+      work,
+      hasPendingWork: () => {
+        guardCalls++
+        return false
+      },
+    })
+    receipt = receiveSnapshot(receipt, false)
+    sign.onReceipt(receipt)
+    sign.onConfirmed()
+    sign.onApplied(receipt, true)
+    guardCalls = 0
+
+    const nextReceipt = (fromCache: boolean) => {
+      receipt = receiveSnapshot(receipt, fromCache)
+      sign.onReceipt(receipt)
+      return receipt
+    }
+
+    work.reportFailure(SYNC_FAILURE_TEXT.delete, work.generation())
+    expectView(sign.state(), 'failed', SYNC_FAILURE_TEXT.delete, '', false)
+
+    if (tc.mode === 'ordinary-receipt-under-red') {
+      const rB = nextReceipt(false)
+      expect(sign.state()?.kind).toBe('failed')
+      expect(sign.state()?.secondary).toBe(SYNC_SIGN_WAIT_TEXT.syncing)
+
+      await clock.advance(1_200)
+      guardCalls = 0
+      sign.dismiss(sign.state()!)
+      expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, ' 1s')
+
+      await clock.advance(100)
+      sign.onApplied(rB, true)
+      expect(guardCalls, 'guard must run before green').toBeGreaterThan(0)
+      expectView(sign.state(), 'checked', 'Synced in 1s', '')
+    } else if (tc.mode === 'wake-before-visible-under-red') {
+      // Hide while red is up, then return in real route order: setOnline -> onWakeStart -> setContext(LIVE)
+      sign.setContext({ ...LIVE, visible: false })
+      expect(sign.state()).toBeNull()
+      await clock.advance(5_000)
+
+      const wB = deferred()
+      sign.setOnline(true)
+      sign.onWakeStart(wB.promise)
+      sign.setContext(LIVE)
+      expect(sign.state()?.kind).toBe('failed')
+      expect(sign.state()?.secondary).toBe(SYNC_SIGN_WAIT_TEXT.syncing)
+
+      await clock.advance(1_200)
+      sign.dismiss(sign.state()!)
+      expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, ' 1s')
+
+      wB.resolve()
+      await clock.flushMicrotasks()
+      sign.onSnapshotsInSync()
+      expectView(sign.state(), 'checked', 'Synced in 1s', '')
+    } else if (tc.mode === 'ordinary-completed-under-red') {
+      const rB = nextReceipt(false)
+      await clock.advance(1_200)
+      sign.onApplied(rB, true)
+      expect(sign.state()?.kind).toBe('failed')
+      expect(sign.state()?.secondary).toBeUndefined()
+
+      sign.dismiss(sign.state()!)
+      expect(sign.state(), 'already completed receipt B stays quiet on dismissal').toBeNull()
+    } else {
+      // B1 arrives and completes quickly under red; 5 s later B2 arrives and takes 100 ms before dismissal
+      const rB1 = nextReceipt(false)
+      await clock.advance(50)
+      sign.onApplied(rB1, true)
+      await clock.advance(5_000)
+
+      const rB2 = nextReceipt(false)
+      await clock.advance(100)
+      sign.dismiss(sign.state()!)
+      expect(sign.state(), 'only 100 ms into B2 stays within 500 ms grace (not 5 s from B1)').toBeNull()
+
+      await clock.advance(400)
+      expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, '')
+      sign.onApplied(rB2, true)
+      expectView(sign.state(), 'checked', 'Synced in <1s', '')
+    }
+  })
+}
+
+// Round 58 point 2: generated permutation table over finishing events while red A owns the row
+function allPermutations<T>(items: readonly T[]): T[][] {
+  if (items.length <= 1) return [items.slice()]
+  const out: T[][] = []
+  for (let i = 0; i < items.length; i++) {
+    const rest = [...items.slice(0, i), ...items.slice(i + 1)]
+    for (const tail of allPermutations(rest)) out.push([items[i], ...tail])
+  }
+  return out
+}
+
+type HeldWorkKind = 'raw-op' | 'counted-task' | 'hidden-save' | 'reload-hold'
+const HELD_WORK_KINDS: readonly HeldWorkKind[] = ['raw-op', 'counted-task', 'hidden-save', 'reload-hold']
+
+type GeneratedRedOrderCase =
+  | {
+      readonly name: string
+      readonly family: 'ordinary-held-slow'
+      readonly workKind: HeldWorkKind
+      readonly order: readonly ('dismiss-A' | 'apply-B' | 'release-work')[]
+    }
+  | {
+      readonly name: string
+      readonly family: 'ordinary-pending-write-slow'
+      readonly order: readonly ('dismiss-A' | 'apply-pending' | 'apply-clean')[]
+    }
+  | {
+      readonly name: string
+      readonly family: 'ordinary-early-dismiss'
+      readonly workKind: HeldWorkKind | 'pending-write'
+      readonly fastFinish: boolean
+    }
+  | {
+      readonly name: string
+      readonly family: 'wake-held-slow'
+      readonly workKind: HeldWorkKind
+      readonly order: readonly ('dismiss-A' | 'finish-wake' | 'release-work')[]
+    }
+  | {
+      readonly name: string
+      readonly family: 'wake-pending-write-slow'
+      readonly order: readonly ('dismiss-A' | 'finish-wake' | 'apply-pending' | 'apply-clean')[]
+    }
+  | {
+      readonly name: string
+      readonly family: 'converse-wake-then-ordinary-B2'
+      readonly priorWork: 'none' | HeldWorkKind
+      readonly b2Slow: boolean
+    }
+
+const GENERATED_RED_ORDER_CASES: readonly GeneratedRedOrderCase[] = [
+  // Family 1a: Ordinary receipt B + held work (4 kinds x 3! = 24 orders)
+  ...HELD_WORK_KINDS.flatMap(workKind =>
+    allPermutations(['dismiss-A', 'apply-B', 'release-work'] as const).map(order => ({
+      name: `round 58 point 2 [ordinary+${workKind} slow: ${order.join(' -> ')}]`,
+      family: 'ordinary-held-slow' as const,
+      workKind,
+      order,
+    })),
+  ),
+  // Family 1b: Ordinary receipt B + pending-write -> clean ack (3 orders)
+  ...allPermutations(['dismiss-A', 'apply-pending', 'apply-clean'] as const)
+    .filter(o => o.indexOf('apply-pending') < o.indexOf('apply-clean'))
+    .map(order => ({
+      name: `round 58 point 2 [ordinary+pending-write slow: ${order.join(' -> ')}]`,
+      family: 'ordinary-pending-write-slow' as const,
+      order,
+    })),
+  // Family 2: Ordinary receipt B applied early (150 ms), red dismissed early (250 ms < 500 ms), work crosses 500 ms vs finishes fast (10 orders)
+  ...([...HELD_WORK_KINDS, 'pending-write'] as const).flatMap(workKind =>
+    ([false, true] as const).map(fastFinish => ({
+      name: `round 58 point 2 [ordinary+${workKind} early-dismiss ${fastFinish ? 'fast-300ms' : 'crosses-500ms'}]`,
+      family: 'ordinary-early-dismiss' as const,
+      workKind,
+      fastFinish,
+    })),
+  ),
+  // Family 3a: Explicit wake B + held work (4 kinds x 3! = 24 orders)
+  ...HELD_WORK_KINDS.flatMap(workKind =>
+    allPermutations(['dismiss-A', 'finish-wake', 'release-work'] as const).map(order => ({
+      name: `round 58 point 2 [wake+${workKind} slow: ${order.join(' -> ')}]`,
+      family: 'wake-held-slow' as const,
+      workKind,
+      order,
+    })),
+  ),
+  // Family 3b: Explicit wake B + pending-write -> clean ack (4!/2 = 12 orders)
+  ...allPermutations(['dismiss-A', 'finish-wake', 'apply-pending', 'apply-clean'] as const)
+    .filter(o => o.indexOf('apply-pending') < o.indexOf('apply-clean'))
+    .map(order => ({
+      name: `round 58 point 2 [wake+pending-write slow: ${order.join(' -> ')}]`,
+      family: 'wake-pending-write-slow' as const,
+      order,
+    })),
+  // Family 4: Converse — explicit wake B1 completes under red A (after 0 or each held work kind), 5 s idle, then ordinary B2 (10 orders)
+  ...(['none', ...HELD_WORK_KINDS] as const).flatMap(priorWork =>
+    ([true, false] as const).map(b2Slow => ({
+      name: `round 58 point 2 [converse wake+${priorWork} -> 5s idle -> B2 ${b2Slow ? 'slow-500ms' : 'fast-200ms'}]`,
+      family: 'converse-wake-then-ordinary-B2' as const,
+      priorWork,
+      b2Slow,
+    })),
+  ),
+]
+
+for (const tc of GENERATED_RED_ORDER_CASES) {
+  test(tc.name, async () => {
+    const clock = createClock()
+    const work = createSyncWorkTracker()
+    const history: Array<SyncSignState | null> = []
+    let hiddenSaving = false
+    let reloadHold = false
+    let guardCalls = 0
+    let receipt: Receipt = { n: 0, current: false }
+
+    const sign = createSyncSign({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      online: true,
+      context: LIVE,
+      work,
+      hasActiveWork: () => hiddenSaving,
+      hasPendingWork: () => {
+        guardCalls++
+        return hiddenSaving || reloadHold
+      },
+      onChange: s => history.push(s),
+    })
+
+    const nextReceipt = (fromCache: boolean) => {
+      receipt = receiveSnapshot(receipt, fromCache)
+      sign.onReceipt(receipt)
+      return receipt
+    }
+
+    const r0 = nextReceipt(false)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+    history.length = 0
+    guardCalls = 0
+
+    const startHeld = (kind: HeldWorkKind): (() => void) => {
+      if (kind === 'raw-op') return work.enterRawOp()
+      if (kind === 'counted-task') return work.begin()
+      if (kind === 'hidden-save') {
+        hiddenSaving = true
+        work.notifyChange()
+        return () => {
+          hiddenSaving = false
+          work.notifyChange()
+        }
+      }
+      reloadHold = true
+      return () => {
+        reloadHold = false
+        work.notifyChange()
+      }
+    }
+
+    // Raise delete failure A on settled view
+    work.reportFailure(SYNC_FAILURE_TEXT.delete, work.generation())
+    const redState = sign.state()!
+    expectView(redState, 'failed', SYNC_FAILURE_TEXT.delete, '', false)
+    history.length = 0
+
+    const greenCount = () => history.filter(s => s?.kind === 'checked').length
+
+    const assertSlowRedStep = (step: string, dismissed: boolean, finished: boolean) => {
+      if (!dismissed) {
+        expect(sign.state()?.kind, `before dismiss (${step}): red stays up`).toBe('failed')
+        expect(greenCount(), `before dismiss (${step}): zero premature green`).toBe(0)
+      } else if (step === 'dismiss-A' && finished) {
+        expect(sign.state(), 'check completed wholly under A stays quiet on dismissal').toBeNull()
+        expect(greenCount(), 'completed check under A never flashes green').toBe(0)
+      } else if (!finished) {
+        expect(sign.state()?.kind, `unfinished after ${step}: must stay waiting, never blank`).toBe('checking')
+        expect(sign.state()?.elapsed).toBe(' 1s')
+        expect(greenCount(), `unfinished after ${step}: zero early green`).toBe(0)
+      } else {
+        expect(sign.state()?.kind, `finished at ${step}: must end green`).toBe('checked')
+        expect(sign.state()?.text).toBe('Synced in 1s')
+        expect(greenCount(), 'exactly one green ending').toBe(1)
+      }
+    }
+
+    if (tc.family === 'ordinary-held-slow') {
+      const rB = nextReceipt(false)
+      const releaseWork = startHeld(tc.workKind)
+      await clock.advance(1_200)
+      let dismissed = false
+      let applied = false
+      let released = false
+      for (const step of tc.order) {
+        if (step === 'dismiss-A') {
+          dismissed = true
+          sign.dismiss(redState)
+        } else if (step === 'apply-B') {
+          applied = true
+          sign.onApplied(rB, true)
+        } else {
+          released = true
+          releaseWork()
+        }
+        assertSlowRedStep(step, dismissed, applied && released)
+        await clock.advance(100)
+      }
+      return
+    }
+
+    if (tc.family === 'ordinary-pending-write-slow') {
+      const rB = nextReceipt(false)
+      await clock.advance(1_200)
+      let dismissed = false
+      let cleanAcked = false
+      for (const step of tc.order) {
+        if (step === 'dismiss-A') {
+          dismissed = true
+          sign.dismiss(redState)
+        } else if (step === 'apply-pending') {
+          sign.onApplied(rB, false)
+        } else {
+          cleanAcked = true
+          const rClean = nextReceipt(false)
+          sign.onApplied(rClean, true)
+        }
+        assertSlowRedStep(step, dismissed, cleanAcked)
+        await clock.advance(100)
+      }
+      return
+    }
+
+    if (tc.family === 'ordinary-early-dismiss') {
+      const rB = nextReceipt(false)
+      const releaseWork = tc.workKind === 'pending-write' ? null : startHeld(tc.workKind)
+      await clock.advance(150)
+      sign.onApplied(rB, tc.workKind !== 'pending-write')
+      await clock.advance(100) // t = 250 ms (< 500 ms grace)
+      sign.dismiss(redState)
+      expect(sign.state(), 'at 250 ms (< 500 ms grace) bar stays quiet').toBeNull()
+      if (tc.fastFinish) {
+        await clock.advance(50) // t = 300 ms
+        if (tc.workKind === 'pending-write') {
+          const rClean = nextReceipt(false)
+          sign.onApplied(rClean, true)
+        } else {
+          releaseWork!()
+        }
+        await clock.advance(500)
+        expect(sign.state(), 'quick check finishing before 500 ms stays quiet').toBeNull()
+        expect(greenCount(), 'quick check emits zero green').toBe(0)
+      } else {
+        await clock.advance(250) // t = 500 ms
+        expect(sign.state()?.kind, 'unfinished check crossing 500 ms after early dismissal shows waiting').toBe('checking')
+        await clock.advance(150) // t = 650 ms
+        if (tc.workKind === 'pending-write') {
+          const rClean = nextReceipt(false)
+          sign.onApplied(rClean, true)
+        } else {
+          releaseWork!()
+        }
+        expect(sign.state()?.kind, 'unfinished check crossing 500 ms ends green on release').toBe('checked')
+        expect(sign.state()?.text).toBe('Synced in <1s')
+        expect(greenCount()).toBe(1)
+      }
+      return
+    }
+
+    if (tc.family === 'wake-held-slow') {
+      const releaseWork = startHeld(tc.workKind)
+      const w = deferred()
+      sign.onWakeStart(w.promise)
+      await clock.advance(1_200)
+      let dismissed = false
+      let wakeDone = false
+      let released = false
+      for (const step of tc.order) {
+        if (step === 'dismiss-A') {
+          dismissed = true
+          sign.dismiss(redState)
+        } else if (step === 'finish-wake') {
+          wakeDone = true
+          w.resolve()
+          await clock.flushMicrotasks()
+          sign.onSnapshotsInSync()
+        } else {
+          released = true
+          releaseWork()
+        }
+        assertSlowRedStep(step, dismissed, wakeDone && released)
+        await clock.advance(100)
+      }
+      return
+    }
+
+    if (tc.family === 'wake-pending-write-slow') {
+      const w = deferred()
+      sign.onWakeStart(w.promise)
+      const rB = nextReceipt(false)
+      await clock.advance(1_200)
+      let dismissed = false
+      let wakeDone = false
+      let cleanAcked = false
+      for (const step of tc.order) {
+        if (step === 'dismiss-A') {
+          dismissed = true
+          sign.dismiss(redState)
+        } else if (step === 'finish-wake') {
+          wakeDone = true
+          w.resolve()
+          await clock.flushMicrotasks()
+          sign.onSnapshotsInSync()
+        } else if (step === 'apply-pending') {
+          sign.onApplied(rB, false)
+        } else {
+          cleanAcked = true
+          const rClean = nextReceipt(false)
+          sign.onApplied(rClean, true)
+        }
+        assertSlowRedStep(step, dismissed, wakeDone && cleanAcked)
+        await clock.advance(100)
+      }
+      return
+    }
+
+    // Family 4: Converse — explicit wake B1 completes under red A, 5 idle seconds pass, then ordinary B2 starts
+    const releasePrior = tc.priorWork === 'none' ? null : startHeld(tc.priorWork)
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    w1.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    if (releasePrior) {
+      await clock.advance(300)
+      releasePrior()
+    }
+    expect(sign.state()?.kind).toBe('failed')
+    expect(sign.state()?.secondary).toBeUndefined()
+
+    // 5 idle seconds under red A
+    await clock.advance(5_000)
+
+    // Start ordinary B2 under red A, dismiss A 100 ms later
+    guardCalls = 0
+    const rB2 = nextReceipt(false)
+    await clock.advance(100)
+    sign.dismiss(redState)
+    expect(sign.state(), 'B2 gets its own 500 ms grace and must not inherit 5 s idle time of A').toBeNull()
+
+    if (!tc.b2Slow) {
+      await clock.advance(100) // 200 ms total
+      sign.onApplied(rB2, true)
+      expect(sign.state(), 'fast B2 stays quiet').toBeNull()
+      expect(greenCount()).toBe(0)
+    } else {
+      await clock.advance(400) // 500 ms total into B2
+      expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, '')
+      sign.onApplied(rB2, true)
+      expectView(sign.state(), 'checked', 'Synced in <1s', '')
+      expect(greenCount()).toBe(1)
+      expect(guardCalls).toBeGreaterThan(0)
+    }
+  })
+}
+
+test('round 59 point 2: 780 mixed start-order and early-dismissal schedules after completed wake under red', async () => {
+  type ActiveWorkKind = 'raw-op' | 'counted-task' | 'hidden-save'
+  type MixedSchedule =
+    | {
+        readonly workKind: ActiveWorkKind
+        readonly startOrder: 'before-B2' | 'after-B2'
+        readonly order: readonly ('dismiss-A' | 'apply-B2' | 'release-work' | 'release-reload')[]
+        readonly preGraceCount: number
+      }
+    | {
+        readonly workKind: 'pending-write'
+        readonly startOrder: 'at-B2'
+        readonly order: readonly ('dismiss-A' | 'apply-pending' | 'apply-clean' | 'release-reload')[]
+        readonly preGraceCount: number
+      }
+
+  const activePerms = allPermutations(['dismiss-A', 'apply-B2', 'release-work', 'release-reload'] as const)
+  const pendingPerms = allPermutations(['dismiss-A', 'apply-pending', 'apply-clean', 'release-reload'] as const).filter(
+    order => order.indexOf('apply-pending') < order.indexOf('apply-clean'),
+  )
+  const splits = [0, 1, 2, 3, 4] as const
+
+  const schedules: MixedSchedule[] = [
+    ...(['raw-op', 'counted-task', 'hidden-save'] as const).flatMap(workKind =>
+      (['before-B2', 'after-B2'] as const).flatMap(startOrder =>
+        activePerms.flatMap(order => splits.map(preGraceCount => ({ workKind, startOrder, order, preGraceCount }))),
+      ),
+    ),
+    ...pendingPerms.flatMap(order =>
+      splits.map(preGraceCount => ({
+        workKind: 'pending-write' as const,
+        startOrder: 'at-B2' as const,
+        order,
+        preGraceCount,
+      })),
+    ),
+  ]
+  expect(schedules.length).toBe(780)
+
+  const failures: string[] = []
+  let passed = 0
+
+  for (const sched of schedules) {
+    const label = `${sched.workKind}/${sched.startOrder} k=${sched.preGraceCount} [${sched.order.join(' -> ')}]`
+    const clock = createClock()
+    const work = createSyncWorkTracker()
+    const history: Array<SyncSignState | null> = []
+    let hiddenSaving = false
+    let reloadHold = false
+    let receipt: Receipt = { n: 0, current: false }
+
+    const sign = createSyncSign({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      online: true,
+      context: LIVE,
+      work,
+      hasActiveWork: () => hiddenSaving,
+      hasPendingWork: () => hiddenSaving || reloadHold,
+      onChange: s => history.push(s),
+    })
+
+    const nextReceipt = (fromCache: boolean) => {
+      receipt = receiveSnapshot(receipt, fromCache)
+      sign.onReceipt(receipt)
+      return receipt
+    }
+
+    const r0 = nextReceipt(false)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    // Delete failure A, completed explicit wake B1 under red A, then 5 idle seconds
+    work.reportFailure(SYNC_FAILURE_TEXT.delete, work.generation())
+    const redState = sign.state()!
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    w1.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(5_000)
+    history.length = 0
+
+    const t0 = clock.now()
+    reloadHold = true
+    let releaseWork: (() => void) | null = null
+    const startActive = (kind: ActiveWorkKind): (() => void) => {
+      if (kind === 'raw-op') return work.enterRawOp()
+      if (kind === 'counted-task') return work.begin()
+      hiddenSaving = true
+      work.notifyChange()
+      return () => {
+        hiddenSaving = false
+        work.notifyChange()
+      }
+    }
+
+    let rB2: Receipt
+    if (sched.workKind === 'pending-write') {
+      rB2 = nextReceipt(false)
+    } else if (sched.startOrder === 'before-B2') {
+      releaseWork = startActive(sched.workKind)
+      rB2 = nextReceipt(false)
+    } else {
+      rB2 = nextReceipt(false)
+      releaseWork = startActive(sched.workKind)
+    }
+
+    let dismissed = false
+    let applied = false
+    let workReleased = sched.workKind === 'pending-write'
+    let cleanAcked = sched.workKind !== 'pending-write'
+    let reloadReleased = false
+    let finishedAtRel: number | null = null
+    let finishedBeforeDismiss = false
+    let mismatch: string | null = null
+
+    const isFinished = () =>
+      sched.workKind === 'pending-write' ? cleanAcked && reloadReleased : applied && workReleased && reloadReleased
+
+    const checkPoint = (point: string, rel: number) => {
+      if (mismatch !== null) return
+      const state = sign.state()
+      const greens = history.filter(s => s?.kind === 'checked').length
+      const finished = isFinished()
+      if (!dismissed) {
+        if (state?.kind !== 'failed' || greens !== 0) {
+          mismatch = `${label} @${rel}ms (${point}): expected failed/0 green before dismiss, got ${state?.kind ?? 'null'} (greens=${greens})`
+        }
+        return
+      }
+      if (finishedBeforeDismiss) {
+        if (state !== null || greens !== 0) {
+          mismatch = `${label} @${rel}ms (${point}): expected quiet/0 green for check completed under red, got ${state?.kind ?? 'null'} (greens=${greens})`
+        }
+        return
+      }
+      if (!finished) {
+        if (rel < SYNC_SIGN_DELAY_MS) {
+          if (state !== null || greens !== 0) {
+            mismatch = `${label} @${rel}ms (${point}): expected quiet during grace, got ${state?.kind ?? 'null'} (greens=${greens})`
+          }
+        } else {
+          if (state?.kind !== 'checking' || state?.elapsed !== '' || greens !== 0) {
+            mismatch = `${label} @${rel}ms (${point}): expected checking (no leaked 5s elapsed) / 0 green, got ${state?.kind ?? 'null'} elapsed=${JSON.stringify(state?.elapsed)} (greens=${greens})`
+          }
+        }
+        return
+      }
+      if (finishedAtRel !== null && finishedAtRel < SYNC_SIGN_DELAY_MS) {
+        if (state !== null || greens !== 0) {
+          mismatch = `${label} @${rel}ms (${point}): expected quiet after <500ms clean finish, got ${state?.kind ?? 'null'} (greens=${greens})`
+        }
+      } else {
+        if (state?.kind !== 'checked' || state?.text !== 'Synced in <1s' || greens !== 1) {
+          mismatch = `${label} @${rel}ms (${point}): expected Synced in <1s (1 green), got ${state?.kind ?? 'null'} text=${JSON.stringify(state?.text)} (greens=${greens})`
+        }
+      }
+    }
+
+    const runStep = (step: MixedSchedule['order'][number], rel: number) => {
+      if (step === 'dismiss-A') {
+        finishedBeforeDismiss = isFinished()
+        dismissed = true
+        sign.dismiss(redState)
+      } else if (step === 'apply-B2') {
+        applied = true
+        sign.onApplied(rB2, true)
+      } else if (step === 'release-work') {
+        workReleased = true
+        releaseWork!()
+      } else if (step === 'apply-pending') {
+        sign.onApplied(rB2, false)
+      } else if (step === 'apply-clean') {
+        cleanAcked = true
+        const rClean = nextReceipt(false)
+        sign.onApplied(rClean, true)
+      } else {
+        reloadReleased = true
+        reloadHold = false
+        work.notifyChange()
+      }
+      if (finishedAtRel === null && isFinished()) finishedAtRel = rel
+    }
+
+    const preEvents = sched.order.slice(0, sched.preGraceCount).map((step, i) => ({ rel: (i + 1) * 100, step }))
+    const postEvents = sched.order.slice(sched.preGraceCount).map((step, i) => ({ rel: 650 + i * 100, step }))
+
+    for (const ev of preEvents) {
+      await clock.advance(t0 + ev.rel - clock.now())
+      runStep(ev.step, ev.rel)
+      checkPoint(ev.step, ev.rel)
+    }
+    await clock.advance(t0 + SYNC_SIGN_DELAY_MS - clock.now())
+    checkPoint('grace-500ms', SYNC_SIGN_DELAY_MS)
+    for (const ev of postEvents) {
+      await clock.advance(t0 + ev.rel - clock.now())
+      runStep(ev.step, ev.rel)
+      checkPoint(ev.step, ev.rel)
+    }
+
+    if (mismatch !== null) failures.push(mismatch)
+    else passed++
+  }
+
+  expect(
+    failures,
+    `mixed schedules: ${failures.length} failed, ${passed} passed of ${schedules.length}; first: ${failures[0] ?? 'none'}`,
+  ).toEqual([])
 })

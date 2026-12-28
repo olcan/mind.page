@@ -5,6 +5,8 @@
 // separately until settlement (alongside waiting commands) for sign-out. Fatal clears disarm without
 // calling back into the SDK.
 
+import { SYNC_FAILURE_TEXT, type SyncFailureLabel } from './sync_work.js'
+
 export type DeleteHoldState = 'deleting' | 'commanding'
 export type DeleteHoldEntry = { readonly id: string; readonly name: string; readonly state: DeleteHoldState }
 type Group = { readonly db: unknown; readonly items: Set<DeleteHoldEntry>; active: boolean; skipStop?: boolean; stop?: (() => void) | null }
@@ -37,11 +39,22 @@ const stopQuietly = (fn?: (() => void) | null) => {
   try { fn() } catch {}
 }
 
-export function createDeleteHoldController(registerSyncObserver: (db: unknown, cb: () => void) => () => void): DeleteHoldController {
+export function createDeleteHoldController(
+  registerSyncObserver: (db: unknown, cb: () => void) => () => void,
+  onSettled?: () => void,
+  onCommandBegin?: () => (failure?: SyncFailureLabel) => void
+): DeleteHoldController {
   const groups = new Set<Group>()
   const waiting = new Set<DeleteHoldEntry>()
   const unsettled = new Set<DeleteHoldEntry>()
   let pending: Group | null = null
+
+  const notifyIfSettled = () => {
+    if (!onSettled || unsettled.size > 0 || waiting.size > 0) return
+    try {
+      onSettled()
+    } catch {}
+  }
 
   const retire = (group: Group, callUnsub: boolean) => {
     group.active = false
@@ -91,9 +104,9 @@ export function createDeleteHoldController(registerSyncObserver: (db: unknown, c
     unsettled.add(item)
     const own = group
     return () => {
-      unsettled.delete(item)
-      if (!own.items.delete(item)) return
-      if (own.items.size === 0) finish(own, true)
+      const removedUnsettled = unsettled.delete(item)
+      if (own.items.delete(item) && own.items.size === 0) finish(own, true)
+      if (removedUnsettled) notifyIfSettled()
     }
   }
 
@@ -103,18 +116,35 @@ export function createDeleteHoldController(registerSyncObserver: (db: unknown, c
   const beginCommand = (): CommandHoldHandle => {
     const entry: DeleteHoldEntry = { id: '', name: 'Agent command', state: 'commanding' }
     waiting.add(entry)
+    const finish = onCommandBegin?.()
     let releaseArmed: (() => void) | null = null
     return {
       isLive: () => waiting.has(entry),
       cancel: () => {
-        if (waiting.delete(entry)) return
-        releaseArmed?.()
+        if (waiting.delete(entry)) {
+          finish?.(SYNC_FAILURE_TEXT.command)
+          notifyIfSettled()
+          return
+        }
+        if (releaseArmed) {
+          finish?.(SYNC_FAILURE_TEXT.command)
+          releaseArmed()
+        }
       },
       arm: (db: unknown, written: Promise<unknown>) => {
         if (!waiting.delete(entry)) return
         const release = addToGroup(db, entry)
         releaseArmed = release
-        void written.then(release, release)
+        void written.then(
+          () => {
+            release()
+            finish?.()
+          },
+          () => {
+            finish?.(SYNC_FAILURE_TEXT.command)
+            release()
+          },
+        )
       },
     }
   }
@@ -154,9 +184,36 @@ export function holdOwnerDelete(
   name: string,
   startDelete: () => Promise<unknown>,
   onSuccess: () => unknown,
-  onError: (err: unknown) => void
+  onError: (err: unknown) => void,
+  beginTask?: () => (failure?: SyncFailureLabel) => void
 ): void {
-  const promise = startDelete()
-  const release = holds.take(db, id, name)
-  promise.then(() => { release(); return onSuccess() }, err => { release(); onError(err) }).catch(console.error)
+  const finish = beginTask?.()
+  let promise: Promise<unknown>
+  try {
+    promise = startDelete()
+  } catch (err) {
+    finish?.(SYNC_FAILURE_TEXT.delete)
+    throw err
+  }
+  let release: () => void
+  try {
+    release = holds.take(db, id, name)
+  } catch (err) {
+    finish?.(SYNC_FAILURE_TEXT.delete)
+    throw err
+  }
+  promise
+    .then(
+      () => {
+        release()
+        finish?.()
+        return onSuccess()
+      },
+      err => {
+        finish?.(SYNC_FAILURE_TEXT.delete)
+        release()
+        onError(err)
+      },
+    )
+    .catch(console.error)
 }

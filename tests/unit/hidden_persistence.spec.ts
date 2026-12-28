@@ -3075,10 +3075,12 @@ test('a SYNCHRONOUS sdk throw disposes the waiter, and leaves nothing a marker c
 test('a BLOCKED echo does not reconcile: the index may still hold the pre-write state', async () => {
   const reconciled: string[] = []
   const warnings: string[] = []
+  const syncEvents: string[] = []
   const ack = deferred<void>()
   const h = harness()
   const controller = createHiddenPersistence({
     ...h.deps,
+    onSyncState: event => void syncEvents.push(event),
     reconcileOwner: n => void reconciled.push(n),
     updateDoc: async (id, data) => {
       h.calls.push({ op: 'update', id, text: data.cipher })
@@ -3103,6 +3105,8 @@ test('a BLOCKED echo does not reconcile: the index may still hold the pre-write 
       warnings.some(w => w.includes('did not apply')),
       'and it says so'
     ).toBe(true)
+    expect(h.ingress.gate(), 'the coordinator keeps the gate blocked until a newer delivery heals d1').toBe('blocked')
+    expect(syncEvents, 'the committed write settles without reporting a save failure').toEqual(['started', 'settled'])
   } finally {
     console.warn = realWarn
   }

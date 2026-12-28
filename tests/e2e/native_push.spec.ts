@@ -1554,7 +1554,11 @@ test('background catch-up: visible edit, store-only transition, unchanged contro
   type BgSt = { done: boolean; reply: unknown; text?: string | null; agent?: unknown; cur?: boolean }
   type W = Omit<TapTestWin, '__pushV2Fake'> & {
     _push_bg_refresh_v1?: (a: string, e: { expiresAtMs: number; budgetMs: number }) => Promise<unknown>
-    __pushIdle?: () => boolean; __e2e_server_reads?: string[]; __bgSpy?: Spy; __bgState?: BgSt
+    __pushIdle?: () => boolean
+    __e2e_server_reads?: string[]
+    __e2e_profile_writes?: { all: Promise<unknown>[]; unsettled: Set<Promise<unknown>> }
+    __bgSpy?: Spy
+    __bgState?: BgSt
     __pushV2Fake?: { counts: () => Record<string, number>; queueBgTarget: (a: string, id: string) => void }
   }
   const T = { timeout: 15_000 }
@@ -1571,6 +1575,7 @@ test('background catch-up: visible edit, store-only transition, unchanged contro
     await installFirebaseSpies(page)
     await installFakePushV2Handler(page, { initialState: 'ready', enrollmentIdIndex: 51 })
     await openUnlockedAdminAtRoot(page)
+    await waitForStartupProfileWrite(page)
     await expect.poll(() => page.evaluate(() => {
       const w = window as W
       return [w._launch_fragment_done, w._server_current, w.__pushIdle?.(), typeof w._push_bg_refresh_v1]
@@ -1590,17 +1595,48 @@ test('background catch-up: visible edit, store-only transition, unchanged contro
         const w = window as W
         w.__bgSpy!.watches.length = 0; w.__bgSpy!.mode = m; w.__bgSpy!.heldDec = 0
         w.__pushV2Fake!.queueBgTarget(id, t)
+        const takesBefore = w.__pushV2Fake!.counts().takeBackgroundTarget ?? 0
+        const startupUnsettled = w.__e2e_profile_writes?.unsettled.size ?? 0
         const st: BgSt = { done: false, reply: null }
         w.__bgState = st
         void w._push_bg_refresh_v1!(id, { expiresAtMs: Date.now() + b, budgetMs: b }).then(r => {
           const it = window._item(t, true) as unknown as BgItem
           Object.assign(st, { done: true, reply: r, text: it?.text ?? null, agent: it?._global_store?._agent ?? null, cur: !!w._server_current })
         })
+        return { takesBefore, startupUnsettled }
       }, [aid, tid, mode, ms] as const)
 
     const runHeld = async (aid: string, write: () => Promise<void>, held: { text: string; agent: unknown }, after: { text: string; agent: unknown }, outcome = 'applied') => {
-      await startBg(aid, 'hold', 4_000)
-      await expect.poll(() => page.evaluate(() => [(window as W).__bgSpy!.heldCount(), (window as W).__pushIdle?.()]), T).toEqual([2, true])
+      const startInfo = await startBg(aid, 'hold', 4_000)
+      await expect.poll(() => page.evaluate(() => {
+        const w = window as W
+        return (w.__bgSpy!.heldCount() === 2 && w.__pushIdle?.() === true) || Boolean(w.__bgState?.done)
+      }), T).toBe(true)
+      expect(await page.evaluate(({ takesBefore, startupUnsettled }) => {
+        const w = window as W
+        const st = w.__bgState
+        const replyOutcome =
+          typeof (st?.reply as { outcome?: unknown } | null)?.outcome === 'string'
+            ? (st!.reply as { outcome: string }).outcome
+            : null
+        return {
+          done: Boolean(st?.done),
+          outcome: replyOutcome,
+          takeDelta: (w.__pushV2Fake!.counts().takeBackgroundTarget ?? 0) - takesBefore,
+          held: w.__bgSpy!.heldCount(),
+          registered: w.__bgSpy!.watches.length,
+          idle: w.__pushIdle?.() ?? false,
+          startupUnsettled,
+        }
+      }, startInfo), 'held watches settled while idle with attempt still running').toEqual({
+        done: false,
+        outcome: null,
+        takeDelta: 1,
+        held: 2,
+        registered: 2,
+        idle: true,
+        startupUnsettled: 0,
+      })
       await page.evaluate(() => { (window as W).__bgSpy!.holdDec = true })
       await write()
       await expect.poll(() => page.evaluate(() => (window as W).__bgSpy!.heldDec), T).toBeGreaterThanOrEqual(1)

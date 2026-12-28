@@ -169,6 +169,7 @@ export async function reconcileDeferred(
     deps.releaseHold?.(id, seenHold)
     return settle(true)
   } catch (e) {
+    if (stale()) return true
     // transient read/decrypt failure: the marker stays, the caller retries
     console.error('could not reconcile deferred remote change (will retry):', id, e)
     return false

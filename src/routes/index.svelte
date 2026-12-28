@@ -65,23 +65,17 @@
   // `rawSetDoc` (updateInstance heartbeat: this tab's own record, harmless if replayed) and
   // `rawGetDocFromServer` (the nudge's / probe's own read) stay unwrapped by design
   let serverOpsInFlight = 0
-  const trackServerOp =
-    <F extends (...args: any[]) => Promise<any>>(fn: F | undefined) =>
-    ((...args: any[]) => {
-      serverOpsInFlight++
-      let p: Promise<any>
-      try {
-        p = fn!(...args)
-      } catch (e) {
+  const syncWork = createSyncWorkTracker()
+  const trackServerOp = <F extends (...args: any[]) => Promise<any>>(fn: F | undefined) =>
+    wrapServerOp(fn, {
+      onEnter: () => {
+        serverOpsInFlight++
+      },
+      onExit: () => {
         serverOpsInFlight--
-        throw e
-      }
-      const done = () => {
-        serverOpsInFlight--
-      }
-      void p.then(done, done)
-      return p
-    }) as F
+      },
+      tracker: syncWork,
+    })
   const getDocFromServer = trackServerOp(rawGetDocFromServer)
   const getDocsFromServer = trackServerOp(rawGetDocsFromServer)
   const setDoc = trackServerOp(rawSetDoc)
@@ -970,12 +964,14 @@
     }
     set editable(editable: boolean) {
       const _item = item(this.id)
-      if (_item.editable != editable) {
+      const changed = _item.editable != editable
+      if (changed) {
         _item.editable = editable
         items = items // trigger svelte render
       }
       // also update & save in attr, but async to allow changes to be combined/batched
       this._update_attr_async('editable')
+      if (changed && syncSign.waitingOnWork() && !changedAttrs(_item)) syncWork.notifyChange()
     }
 
     get pushable(): boolean {
@@ -1013,17 +1009,27 @@
         if (!Number.isInteger(index) || index < 0) throw new Error('sharing index must be integer >= 0')
       const _item = item(this.id)
       delete _item.shareLostToken
-      if (_item.pendingShareRemovals?.delete(key) && _item.pendingShareRemovals.size === 0)
-        delete _item.pendingShareRemovals
+      let changed = false
+      if (_item.pendingShareRemovals?.delete(key)) {
+        changed = true
+        if (_item.pendingShareRemovals.size === 0) delete _item.pendingShareRemovals
+      }
       _item.shared ??= {}
       _item.shared.keys ??= []
-      if (!_item.shared.keys.includes(key)) _item.shared.keys.push(key)
+      if (!_item.shared.keys.includes(key)) {
+        _item.shared.keys.push(key)
+        changed = true
+      }
       if (index !== undefined) {
         _item.shared.indices ??= {}
-        _item.shared.indices[key] = index
+        if (_item.shared.indices[key] !== index) {
+          _item.shared.indices[key] = index
+          changed = true
+        }
       }
       // also update & save in attr, but async to allow changes to be combined/batched
       this._update_attr_async('shared')
+      if (changed && syncSign.waitingOnWork() && !changedAttrs(_item)) syncWork.notifyChange()
     }
 
     // unshare item under key (unique at user level)
@@ -1032,12 +1038,15 @@
       if (typeof key !== 'string') throw new Error('sharing key must be string')
       const _item = item(this.id)
       if (!_item.shared?.keys) return
+      const hadKey = _item.shared.keys.includes(key)
+      const hadIndex = !!_item.shared.indices && key in _item.shared.indices
       _.pull(_item.shared.keys, key)
       delete _item.shared.indices?.[key]
       if (_.isEmpty(_item.shared.indices)) delete _item.shared.indices // for consistency w/ share
       if (!_item.shared.keys.length) _item.shared = null // no longer shared
       // also update & save in attr, but async to allow changes to be combined/batched
       this._update_attr_async('shared')
+      if ((hadKey || hadIndex) && syncSign.waitingOnWork() && !changedAttrs(_item)) syncWork.notifyChange()
     }
 
     // dispatch task to update to this.attr[prop] iff it differs from this[prop]
@@ -5523,14 +5532,18 @@
     const hold = { id: String(id ?? ''), name: String(name ?? '') }
     reloadHolds.add(hold)
     return () => {
-      reloadHolds.delete(hold)
+      if (reloadHolds.delete(hold) && reloadHolds.size === 0) syncWork.notifyChange()
     }
   }
 
   // scoped reload holds for owner deletes in deleteItem (src/delete_hold.ts): released early once
   // a fresh onSnapshotsInSync barrier observes a positively persistent client, else on settlement
   // or explicit teardown; push holds in reloadHolds stay untouched
-  const deleteHolds = createDeleteHoldController((db, cb) => onSnapshotsInSync(db, cb))
+  const deleteHolds = createDeleteHoldController(
+    (db, cb) => onSnapshotsInSync(db, cb),
+    () => syncWork.notifyChange(),
+    () => syncWork.begin()
+  )
   const clearDeleteHolds = (skipUnsubscribe = false) => deleteHolds.clear(skipUnsubscribe)
 
   // what would be lost of each such item, by name, for the two lists below (src/unsaved_list.ts). its
@@ -5988,21 +6001,40 @@
   })
   const clearSyncSignPress = () => { pressedSyncSign = null; pressedSyncSignTouchId = null }
   const saveTasks = createSaveTaskCounter()
+  const blindFailures = createBlindFailureTracker(() => syncWork.notifyChange())
   const syncSign = createSyncSign({
     now: Date.now,
     setTimer: (fn, ms) => setTimeout(fn, ms),
     clearTimer: id => clearTimeout(id),
     online: isClient ? navigator.onLine : true,
     context: { eligible: false, visible: !isClient || document.visibilityState == 'visible', suppressed: true },
-    hasPendingWork: () => serverOpsInFlight > 0 || deferredRemoteChanges.size > 0 || hasVoluntarySignOutWork(),
-    readActiveSaves: saveTasks.count,
+    hasPendingWork: () =>
+      syncWork.rawOpsCount() > 0 ||
+      deferredRemoteChanges.size > 0 ||
+      blindFailures.hasAny() ||
+      deleteHolds.hasUnsettled() ||
+      reloadHolds.size > 0 ||
+      hasOwedHiddenState() ||
+      (!signedOut && hiddenIngress.gate() !== 'writable') ||
+      (processed && items.some(unsaved)),
+    hasActiveWork: () => !signedOut && hiddenPersistence.isSavingAppState(),
+    readFailedDebt: () =>
+      !signedOut && hiddenPersistence.hasFailedAppState()
+        ? SYNC_FAILURE_TEXT.save
+        : deferredReconciler.hasFailedDebt()
+          ? DEFERRED_APPLY_FAILED
+          : !signedOut && !ingressStopped && (hiddenIngress.gate() === 'blocked' || blindFailures.hasAny())
+            ? SYNC_FAILURE_TEXT.apply
+            : null,
+    work: syncWork,
     onChange: next => { syncSignState = next; if (!next) clearSyncSignPress() },
-    onGreenDecision: createSyncGreenDiag({
-      sink: warnDiagnostic,
-      isOwner: isPersonalOwnerNow,
-      readWorkFlags: () => ({ ops: serverOpsInFlight > 0, pr: pushProfileReadsInFlight > 0, def: deferredRemoteChanges.size > 0 }),
-    }),
   })
+  const resetSyncState = () => {
+    blindFailures.reset()
+    deferredReconciler.reset()
+    syncWork.reset()
+    syncSign.onAccountChange()
+  }
   const isShiftOwnerNow = () =>
     isPersonalOwnerNow() &&
     window.self === window.top &&
@@ -6462,6 +6494,7 @@
 
   function resetUser(clearCachedUser = true) {
     clearDeleteHolds()
+    resetSyncState()
     wakeTrial?.clear()
     setOwnCaret('off')
     lastChangeController.reset()
@@ -6560,10 +6593,10 @@
 
   let askingSignOut = false
   const hasVoluntarySignOutWork = () =>
-    (processed && items.some(unsaved)) ||
     deleteHolds.hasUnsettled() ||
     reloadHolds.size > 0 ||
-    hasOwedHiddenState()
+    hasOwedHiddenState() ||
+    (processed && items.some(unsaved))
   const canVoluntarySignOut = () =>
     signedin &&
     !!user &&
@@ -6627,48 +6660,25 @@
   // of saveItem's task and the create path's own clearing hook — and both call this afterwards.
   // an earlier version instead retried every 500ms until intent went away, which shared its
   // counter with the I/O retries below and gave up on a document that was merely being edited
-  const reconcileScheduled = new Set()
-  function scheduleReconcile(item) {
-    const id = item?.savedId
-    if (!id || reconcileScheduled.has(id)) return
-    reconcileScheduled.add(id)
-    // `tries` belongs to a DEFERRAL GENERATION, not to this timer loop. a newer deferral arriving
-    // during the 2s delay is deduplicated against reconcileScheduled (this id is already in it), so
-    // without the generation the old timer would hand the NEW conflict the old, possibly exhausted,
-    // count and it would get a single attempt
-    const attempt = async (tries = 0, triesGeneration = undefined) => {
+  const deferredReconciler = createDeferredReconcileScheduler({
+    deferrals: deferredRemoteChanges,
+    findItem: id => {
       const index = indexFromId.get(tempIdFromSavedId.get(id) ?? id)
-      const current = index === undefined ? null : items[index]
-      if (!current || !deferredRemoteChanges.has(id)) {
-        reconcileScheduled.delete(id)
-        return
-      }
-      if (hasLocalIntent(current)) {
-        // more local intent arrived after this was scheduled; whatever clears IT reschedules
-        reconcileScheduled.delete(id)
-        return
-      }
-      const generation = deferredRemoteChanges.get(id)
-      if (generation !== triesGeneration) tries = 0 // a different deferral: fresh budget
-      reconcileScheduled.delete(id)
-      const settled = await reconcileDeferredRemoteChange(current, generation)
-      // a FAILED read/decrypt leaves the marker in place: retry (bounded) rather than drop the
-      // change, since nothing else will redeliver it
-      if (!settled && deferredRemoteChanges.get(id) === generation && tries < 5) {
-        reconcileScheduled.add(id)
-        setTimeout(() => {
-          reconcileScheduled.delete(id)
-          void attempt(tries + 1, generation)
-        }, 2000)
-      }
-    }
-    setTimeout(() => void attempt(), 0)
+      return index === undefined ? null : items[index]
+    },
+    hasLocalIntent,
+    reconcile: (item, generation) => reconcileDeferredRemoteChange(item, generation),
+    tracker: syncWork,
+  })
+  function scheduleReconcile(item) {
+    deferredReconciler.schedule(item?.savedId)
   }
 
   // the decision itself lives in src/reconcile.ts, table-tested there; this binds it to the
   // component's state. the scheduling loop above is timer plumbing over it
-  const reconcileDeferredRemoteChange = (item, generation) =>
-    reconcileDeferred(
+  const reconcileDeferredRemoteChange = (item, generation) => {
+    const readReceiptN = latestReceipt.n
+    return reconcileDeferred(
       {
         readFromServer: async id => {
           const snapshot = await getDocFromServer(doc(getFirestore(firebase), 'items', id))
@@ -6677,14 +6687,17 @@
         decryptItem,
         // through applyRestoringWitness: a partial application that copied saved* and then threw
         // would otherwise make the RETRY's equality check settle without replaying the failure
-        applyRemote: (type, id, savedItem, seenHold) =>
+        applyRemote: (type, id, savedItem, seenHold) => {
+          const hadRow = type !== 'modified' || indexFromId.has(tempIdFromSavedId.get(id) ?? id)
           applyRestoringWitness(
             () => applyRemoteChangeRef?.({ type }, { id, metadata: { hasPendingWrites: false } }, savedItem, seenHold),
             item
-          ),
+          )
+          if (applyRemoteChangeRef && hadRow) blindFailures.clear(id, readReceiptN)
+        },
         hasLocalIntent,
         deferredGeneration: id => deferredRemoteChanges.get(id),
-        clearDeferral: id => deferredRemoteChanges.delete(id),
+        clearDeferral: id => void deferredReconciler.clearMarker(id),
         matchesQuery: fixed ? savedItem => !!savedItem.attr?.shared?.keys?.includes(shared_key) : undefined,
         currentHold: fixed ? id => fixedRemovalHolds.get(id) : undefined,
         holdRemoval: fixed
@@ -6705,12 +6718,15 @@
       item,
       generation
     )
+  }
 
   let fixedWithdrawalSeq = 0
   const hasFixedRemovalHold = item => !!(fixed && item?.savedId && fixedRemovalHolds.has(item.savedId))
   function recordFixedRemovalReceipt(id: string) {
+    const hadDeferral = deferredRemoteChanges.has(id)
     const local = items[indexFromId.get(tempIdFromSavedId.get(id) ?? id) ?? -1]
     if (fixedDeferrals.recordRemovalReceipt(id, local) && local) items = items
+    if (hadDeferral && !deferredRemoteChanges.has(id)) deferredReconciler.noteReplaced(id)
   }
   function releaseFixedRemovalHold(id: string | null | undefined, seenSeq: number | undefined) {
     if (fixedDeferrals.releaseHold(id, seenSeq)) items = items
@@ -10099,8 +10115,10 @@
     // a FAILED create must SETTLE, not wedge (review 93 §2.4): the item keeps its local text,
     // its saving state clears, the failure is surfaced, and a queued saveItem rejects through
     // the createFailed marker instead of polling savedId forever
+    const finishCreate = !readonly && typeof syncWork !== 'undefined' ? syncWork.begin() : null
     const failCreate = (error: unknown) => {
       if (item.savedId) return // the create itself succeeded; later failures (history) only log
+      finishCreate?.('Save failed')
       item.createFailed = error
       if (indexFromId.get(item.id) != undefined) {
         item.saving = false
@@ -10135,7 +10153,18 @@
             tempIdFromSavedId.set(doc.id, item.id)
             if (index == undefined) {
               // item was deleted before it could be saved
-              deleteDoc(doc).catch(console.error)
+              try {
+                void deleteDoc(doc).then(
+                  () => finishCreate?.(),
+                  e => {
+                    finishCreate?.('Delete failed')
+                    console.error(e)
+                  }
+                )
+              } catch (e) {
+                finishCreate?.('Delete failed')
+                console.error(e)
+              }
               return
             }
             item.savedId = doc.id
@@ -10191,10 +10220,13 @@
             // this gets quite confusing if not editing, so this combination (!save & !edit) is discouraged
             // we could save w/ empty text (commented out above) and auto-delete on init, but feels overkill
             // (especially since programmatic saving is likely, and trying to prevent saving feels contrived)
-            if (!save) return
+            if (!save) {
+              finishCreate?.()
+              return
+            }
 
-            // if (!item.editing) onSaveDone(item.id, written)
-            onSaveDone(item.id, written).finally(() => {
+            const finishHistory = !readonly && typeof syncWork !== 'undefined' ? syncWork.begin() : null
+            const clearCreateSaving = () => {
               // for consistency with saveItem, we have to clear saving flag unless there is a saveTask
               if (!item.saveTask) {
                 item.saving = false
@@ -10202,18 +10234,52 @@
                 items = items // trigger svelte render for saving state change
                 scheduleReconcile(item) // intent cleared here too: see scheduleReconcile
               }
-            })
+            }
+            // if (!item.editing) onSaveDone(item.id, written)
+            try {
+              void onSaveDone(item.id, written).then(
+                () => {
+                  clearCreateSaving()
+                  finishCreate?.()
+                },
+                e => {
+                  console.error(e)
+                  clearCreateSaving()
+                  finishCreate?.('Save failed')
+                }
+              )
+            } catch (e) {
+              console.error(e)
+              clearCreateSaving()
+              finishCreate?.('Save failed')
+            }
 
             // also save to history (using persistent doc.id) ...
             if (!readonly) {
-              fenceV1Item(itemToSave) // the SECOND enqueue of the create payload (review 93 §2.2)
-              addDoc(collection(getFirestore(firebase), 'history'), {
-                item: doc.id,
-                ...itemToSave,
-                saved_at: serverTimestamp(),
-              })
-                .then(() => lastChangeController.onHistoryStored(item.id, doc.id))
-                .catch(console.error)
+              try {
+                fenceV1Item(itemToSave) // the SECOND enqueue of the create payload (review 93 §2.2)
+                void addDoc(collection(getFirestore(firebase), 'history'), {
+                  item: doc.id,
+                  ...itemToSave,
+                  saved_at: serverTimestamp(),
+                }).then(
+                  () => {
+                    try {
+                      lastChangeController.onHistoryStored(item.id, doc.id)
+                    } catch (e) {
+                      console.error(e)
+                    }
+                    finishHistory?.()
+                  },
+                  e => {
+                    finishHistory?.('History save failed')
+                    console.error(e)
+                  }
+                )
+              } catch (e) {
+                finishHistory?.('History save failed')
+                throw e
+              }
             }
           })
           .catch(e => {
@@ -10737,6 +10803,9 @@
     // a create's intent at all
     let endSaveTask: (() => void) | null = null
     const seq = (item.saveSeq = (item.saveSeq ?? 0) + 1)
+    let finishSave: ((failure?: SyncFailureLabel) => void) | null = null
+    let editSaved = false
+    let historySaved = false
     const task = (item.saveTask = Promise.allSettled([item.saveTask])
       .then(async () => {
         // wait for persistent id as long as item is not deleted in mean time — and REJECT if
@@ -10784,6 +10853,7 @@
           // its session acquisition) disappears
           await onSaveDone(item.id, written)
           item.ackedSaveSeq = seq
+          editSaved = true
         } finally {
           const w = item.unackedWrites.indexOf(written)
           if (w >= 0) item.unackedWrites.splice(w, 1)
@@ -10797,7 +10867,12 @@
           ...itemToSave,
           saved_at: serverTimestamp(),
         })
+        historySaved = true
         lastChangeController.onHistoryStored(item.id, item.savedId)
+      })
+      .catch(e => {
+        if (!historySaved) finishSave?.(editSaved ? 'History save failed' : 'Save failed')
+        throw e
       })
       .finally(() => {
         endSaveTask?.()
@@ -10810,7 +10885,9 @@
           // a NEWER task means intent continues, and that task's own finally schedules instead
           scheduleReconcile(item)
         }
+        finishSave?.()
       }))
+    if (!readonly) finishSave = syncWork.begin()
     endSaveTask = saveTasks.begin()
 
     return task
@@ -10942,8 +11019,11 @@
         e => {
           console.error(e)
           settleStoreCascade(store, canonicalHolders(hiddenIndex()).has(store), note)
-        }
+        },
+        () => syncWork.begin()
       )
+    } else {
+      syncWork.notifyChange()
     }
     // this item's global_store_<id>, wherever the cascade leaves it or has yet to delete it, is
     // now an ORPHAN, and the listener echo of our own removal is classified as ours and skipped,
@@ -11299,6 +11379,8 @@
       if (e?.altKey && e?.metaKey) item.time = item.savedTime
       if (!cancelled && (item.time != item.savedTime || item.text != item.savedText || attrNeedsSave(item)))
         saveItem(item.id)
+      else
+        syncWork.notifyChange()
       if (fixed && item.savedId && deferredRemoteChanges.has(item.savedId) && !hasLocalIntent(item))
         scheduleReconcile(item)
 
@@ -11339,6 +11421,9 @@
 
   function onItemEdited(index: number, text: string) {
     lastEditTime = Date.now()
+    if (!syncSign.waitingOnWork()) return
+    const item = items[index]
+    if (item && !unsaved(item)) syncWork.notifyChange()
   }
 
   // `own_editor`: the run was asked for from THIS item's own editor (its edit menu's Run, its Option+Enter):
@@ -11896,6 +11981,7 @@
       if (item.editing) {
         flushPendingRemoteToOpenEditor(item)
         items = items
+        if (!unsaved(item)) syncWork.notifyChange()
       } else {
         item.pendingRemoteBase = null
       }
@@ -12626,7 +12712,16 @@
   import { attrSaveStep, settleCorpus, WELCOME_CONFIRMATION_TIMEOUT_MS } from '../welcome'
   import { raisesLiveSignal, receiveSnapshot, type Receipt } from '../live_signal'
   import { createSyncSign, type SyncSignState } from '../sync_sign'
-  import { createSaveTaskCounter, createSyncGreenDiag, isPersonalOwner } from '../sync_green_diag'
+  import {
+    createBlindFailureTracker,
+    createDeferredReconcileScheduler,
+    createSyncWorkTracker,
+    DEFERRED_APPLY_FAILED,
+    SYNC_FAILURE_TEXT,
+    type SyncFailureLabel,
+    wrapServerOp,
+  } from '../sync_work'
+  import { createSaveTaskCounter, isPersonalOwner } from '../sync_green_diag'
   import {
     bindShiftDom,
     createShiftHost,
@@ -13156,10 +13251,10 @@
         const sealedOk = outcome == 'seal' && !ingressStopped
         if (sealedOk && receipt.current && raisesLiveSignal({ applied: receipt, latest: latestReceipt, stopped: ingressStopped })) {
           window['_server_current'] = true
-          syncSign.onApplied(receipt, confirmsServer)
           pushController.onTapStateChange()
           pushController.onCurrentSnapshot()
           if (confirmsServer) hiddenPersistence.retryUnavailable()
+          syncSign.onApplied(receipt, confirmsServer)
         }
         pushController.onReceiptSettled({ n: receipt.n, current: receipt.current, confirmed: confirmsServer, sealed: sealedOk })
       })
@@ -14412,7 +14507,7 @@
               if (leavePublisher) removeOwnCaret()
               lastChangeController.leaveAccount()
               shiftHost?.active?.onAccountChange()
-              syncSign.onAccountChange()
+              resetSyncState()
               if (confirmedUid) stopIngress('account left')
             },
             clearRelay,
@@ -14918,7 +15013,7 @@
         }
         const applyRemoteChangeAndSupersede = supersedingApplier(
           (change, doc, savedItem, releaseSeq?: number) => applyRemoteChange(change, doc, savedItem, releaseSeq),
-          deferredRemoteChanges
+          { delete: id => void deferredReconciler.clearMarker(id) }
         )
 
         // THE ONE visible-side removal for a visible-to-hidden transition, extracted so the
@@ -14936,6 +15031,7 @@
           if (!indexFromId.has(tempIdFromSavedId.get(doc.id) ?? doc.id)) return
           console.warn(`item ${doc.id} became hidden; removing its visible representation`)
           applyRemoteChange({ type: 'removed' }, doc, { hidden: false, text: '' })
+          blindFailures.clear(doc.id)
           noteBgRemoval(doc.id, latestReceipt.n)
           return undefined
         }
@@ -15483,10 +15579,24 @@
             // FINALIZATION is the sole remover: a stop aborts the records but must not delete a
             // context whose work is still live
             const context = { lease, batch }
+            const batchSyncGen = syncWork.generation()
+            const batchFailedBlindIds = new Set<string>()
             activeIngressContexts.add(context)
             void batch.landed.then(results => {
               activeIngressContexts.delete(context)
-              settleApplied({ failed: batch.failed(results) })
+              const leaseFailed = batch.failed(results)
+              const unresolvedBlindFail =
+                [...batchFailedBlindIds].some(id => blindFailures.isUnresolvedFor(id, snapReceipt.n)) ||
+                results.some(
+                  (r, i) =>
+                    r.status == 'rejected' &&
+                    batch.records[i].kind == 'blind' &&
+                    blindFailures.isUnresolvedFor(batch.records[i].id, snapReceipt.n)
+                )
+              if ((leaseFailed || unresolvedBlindFail) && !ingressStopped) {
+                syncWork.reportFailure(SYNC_FAILURE_TEXT.apply, batchSyncGen, snapReceipt.n)
+              }
+              settleApplied({ failed: leaseFailed })
             })
 
             // PREPARATION: one per (change, record), started immediately. it is no longer a
@@ -15539,7 +15649,12 @@
                   else {
                     // finish() blocks an admitted handle, and the record's blocked outcome
                     // performs the ONE lease revocation — a call here would duplicate it and
-                    // would sit outside the allocator's hook guard
+                    // would sit outside the allocator's hook guard. A blind non-removal's unused
+                    // slot fulfills so the lane keeps moving; mark the batch for the sync bar.
+                    if (record.kind == 'blind') {
+                      batchFailedBlindIds.add(doc.id)
+                      blindFailures.note(doc.id, snapReceipt.n)
+                    }
                     return
                   }
                 }
@@ -15588,11 +15703,15 @@
                       deferVisibleRemoval: fixed
                         ? () => {
                             const local = items[indexFromId.get(tempIdFromSavedId.get(doc.id) ?? doc.id) ?? -1]
+                            const prevGen = local?.savedId ? deferredRemoteChanges.get(local.savedId) : undefined
                             const { handled, shouldReconcile } = fixedDeferrals.deferVisibleRemoval(
                               local,
                               !!local?.savedId && hasLocalIntent(local),
                               snapshotSeq
                             )
+                            if (local?.savedId && deferredRemoteChanges.get(local.savedId) !== prevGen) {
+                              deferredReconciler.noteReplaced(local.savedId)
+                            }
                             if (shouldReconcile) scheduleReconcile(local)
                             return handled
                           }
@@ -15600,10 +15719,15 @@
                       removeVisibleForHidden: snap => removeVisibleForHidden(snap as { id: string }),
                       applyUnified: (applyChange, snap, item) => {
                         if (bgObs && snap !== doc) noteBgRemoval(doc.id, bgObs.receiptN)
-                        return applyWithBgObs(
-                          bgObs && snap === doc ? bgObs : null,
-                          () => void applyRemoteChangeAndSupersede(applyChange, snap as { id: string }, item, snapshotSeq),
-                        )
+                        return applyWithBgObs(bgObs && snap === doc ? bgObs : null, () => {
+                          const applyId = (snap as { id: string }).id
+                          const hadRow =
+                            !!item?.hidden ||
+                            applyChange.type !== 'modified' ||
+                            indexFromId.has(tempIdFromSavedId.get(applyId) ?? applyId)
+                          applyRemoteChangeAndSupersede(applyChange, snap as { id: string }, item, snapshotSeq)
+                          if (hadRow) blindFailures.clear(applyId, snapReceipt.n)
+                        })
                       },
                       removeHiddenRecord: () => {
                         if (bgObs) noteBgRemoval(doc.id, bgObs.receiptN)
@@ -15628,28 +15752,37 @@
                 // body runs on the global lane, in receipt order
                 record.run(() => {
                   if (ingressStopped) return // sticky, immediately before the mutation
-                  // pending writes are skipped only when they are OUR OWN (see isOwnPendingChange)
-                  if (doc.metadata.hasPendingWrites && isOwnPendingChange(change, doc, savedItem)) {
-                    ownSkipped++
-                    return
+                  try {
+                    // pending writes are skipped only when they are OUR OWN (see isOwnPendingChange)
+                    if (doc.metadata.hasPendingWrites && isOwnPendingChange(change, doc, savedItem)) {
+                      ownSkipped++
+                      return
+                    }
+                    // DEFER any remote change — pending or server-confirmed, from this device or
+                    // another — while local intent for the document is unsettled: applying it now
+                    // rolls the item back under that intent, which then persists the rollback. the
+                    // document is reconciled against the server once the intent settles
+                    const local = items[indexFromId.get(tempIdFromSavedId.get(doc.id) ?? doc.id) ?? -1]
+                    if (local?.savedId && hasLocalIntent(local)) {
+                      // NO scheduleReconcile here: local intent is known present, so a zero-delay
+                      // attempt could only bail. the two places that CLEAR intent both schedule
+                      if (fixed && change.type !== 'removed') invalidateFixedWithdrawal(local)
+                      if (fixedDeferrals.deferBlindChange(local.savedId, snapshotSeq)) {
+                        deferred++
+                        deferredReconciler.noteReplaced(local.savedId)
+                      }
+                      return
+                    }
+                    applied.push(
+                      `${change.type} '${savedItem!.text.split('\n', 1)[0].slice(0, 40)}' (${doc.id})` +
+                        `${doc.metadata.hasPendingWrites ? ' pending' : ''}`
+                    )
+                    applyWithBgObs(bgObs, () => applyRemoteChangeAndSupersede(change, doc, savedItem, snapshotSeq))
+                    if (change.type !== 'modified' || local) blindFailures.clear(doc.id, snapReceipt.n)
+                  } catch (e) {
+                    blindFailures.note(doc.id, snapReceipt.n)
+                    throw e
                   }
-                  // DEFER any remote change — pending or server-confirmed, from this device or
-                  // another — while local intent for the document is unsettled: applying it now
-                  // rolls the item back under that intent, which then persists the rollback. the
-                  // document is reconciled against the server once the intent settles
-                  const local = items[indexFromId.get(tempIdFromSavedId.get(doc.id) ?? doc.id) ?? -1]
-                  if (local?.savedId && hasLocalIntent(local)) {
-                    // NO scheduleReconcile here: local intent is known present, so a zero-delay
-                    // attempt could only bail. the two places that CLEAR intent both schedule
-                    if (fixed && change.type !== 'removed') invalidateFixedWithdrawal(local)
-                    if (fixedDeferrals.deferBlindChange(local.savedId, snapshotSeq)) deferred++
-                    return
-                  }
-                  applied.push(
-                    `${change.type} '${savedItem!.text.split('\n', 1)[0].slice(0, 40)}' (${doc.id})` +
-                      `${doc.metadata.hasPendingWrites ? ' pending' : ''}`
-                  )
-                  applyWithBgObs(bgObs, () => applyRemoteChangeAndSupersede(change, doc, savedItem, snapshotSeq))
                 })
             }
 
@@ -16818,8 +16951,18 @@
   // keys, never this tab's copy (see foreignKeys in hidden_persistence.ts)
   const FOREIGN_STORE_KEYS = ['_agent', '_task_chat']
   const foreignStoreKeys = (name: string) => (name.startsWith('global_store_') ? FOREIGN_STORE_KEYS : [])
+  let hiddenSyncGen = syncWork.generation()
   const hiddenPersistence = createHiddenPersistence({
     index: hiddenIndex,
+    onSyncState: event => {
+      if (signedOut) return
+      if (event === 'started') {
+        hiddenSyncGen = syncWork.generation()
+        syncWork.notifyChange()
+      } else if (event === 'failed') syncWork.reportFailure(SYNC_FAILURE_TEXT.save, hiddenSyncGen)
+      else if (event === 'apply-failed') syncWork.reportFailure(SYNC_FAILURE_TEXT.apply, hiddenSyncGen)
+      else syncWork.notifyChange()
+    },
     foreignKeys: foreignStoreKeys,
     encryptState: state => encryptItem(state),
     // the v1 publication fence at the hidden enqueue seam (stage 3, review 92 §2)
@@ -17099,6 +17242,11 @@
   }
 
   function itemAttrChanged(id, remote) {
+    if (!remote) {
+      const targetIndex = indexFromId.get(id)
+      const target = targetIndex === undefined ? null : items[targetIndex]
+      if (target?.editing && !changedAttrs(target)) syncWork.notifyChange()
+    }
     // invoke _on_attr_change(id, remote) on all listener (or self) items
     items.forEach(item => {
       if (!item.listen && item.id != id) return // must be listener or self
@@ -17650,7 +17798,9 @@
   <div class="swipe-cue" aria-hidden="true" bind:this={swipeCueEl}><span class="swipe-cue-tri swipe-cue-back" bind:this={swipeBackEl}></span><span class="swipe-cue-tri swipe-cue-fwd" bind:this={swipeFwdEl}></span></div>
 {/if}
 {#if syncSignState}
-  <div class="sync-sign" class:checking={syncSignState.kind === 'checking'} class:warn={syncSignState.kind === 'offline' || (syncSignState.kind === 'unconfirmed' && !syncSignState.rejected)} class:rejected={syncSignState.kind === 'unconfirmed' && syncSignState.rejected} class:stopped={syncSignState.kind === 'stopped'} class:checked={syncSignState.kind === 'checked'} role="status" aria-live="polite"><span class="sync-sign-text"><span class="sync-sign-label">{syncSignState.text}</span>{#if syncSignState.elapsed}<span class="sync-sign-elapsed" aria-hidden="true">{syncSignState.elapsed}</span>{/if}</span><button type="button" class="sync-sign-dismiss" aria-label="Dismiss sync message" on:pointerdown={onSyncSignPointerDown} on:pointercancel={clearSyncSignPress} on:mousedown|preventDefault={onSyncSignMouseDown} on:touchstart|nonpassive|preventDefault={onSyncSignTouchStart} on:touchend|preventDefault={onSyncSignTouchEnd} on:touchcancel={clearSyncSignPress} on:click|stopPropagation={onSyncSignClick} on:keydown={e => onOverlayButtonKeyDown(e, dismissSyncSignFromKey)} on:keyup={onPageHideButtonKeyUp}></button></div>
+  <div class="top-status-stack">
+    <div class="sync-sign" class:checking={syncSignState.kind === 'checking'} class:warn={syncSignState.kind === 'offline' || (syncSignState.kind === 'unconfirmed' && !syncSignState.rejected)} class:rejected={syncSignState.kind === 'unconfirmed' && syncSignState.rejected} class:failed={syncSignState.kind === 'failed'} class:stopped={syncSignState.kind === 'stopped'} class:checked={syncSignState.kind === 'checked'} role="status" aria-live="polite"><span class="sync-sign-text"><span class="sync-sign-label">{syncSignState.text}</span>{#if syncSignState.elapsed}<span class="sync-sign-elapsed" aria-hidden="true">{syncSignState.elapsed}</span>{/if}{#if syncSignState.secondary}<span class="sync-sign-secondary"> · {syncSignState.secondary}</span>{/if}</span><button type="button" class="sync-sign-dismiss" aria-label="Dismiss sync message" on:pointerdown={onSyncSignPointerDown} on:pointercancel={clearSyncSignPress} on:mousedown|preventDefault={onSyncSignMouseDown} on:touchstart|nonpassive|preventDefault={onSyncSignTouchStart} on:touchend|preventDefault={onSyncSignTouchEnd} on:touchcancel={clearSyncSignPress} on:click|stopPropagation={onSyncSignClick} on:keydown={e => onOverlayButtonKeyDown(e, dismissSyncSignFromKey)} on:keyup={onPageHideButtonKeyUp}></button></div>
+  </div>
 {/if}
 {#if showSignInBar}
   <div class="signin-bar" role="status">
@@ -18171,16 +18321,20 @@
   .pagehide-note button { pointer-events: auto; flex-shrink: 0; min-height: 36px; min-width: 44px; padding: 6px 12px; border-radius: 4px; border: 1px solid #d88; background: #fff; color: #222; font-size: 13px; font-weight: 600; cursor: pointer; }
   .signin-bar { position: fixed; z-index: 95; bottom: 24px; left: 50%; transform: translateX(-50%); width: max-content; box-sizing: border-box; display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px); padding: 6px 10px; border-radius: 6px; background: #1e2a3a; color: #dce8ff; border: 1px solid #48f; font-size: 13px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5); }
   .signin-bar button { flex-shrink: 0; min-height: 36px; min-width: 44px; padding: 6px 12px; border-radius: 4px; border: 1px solid #68a; background: #263448; color: #eef; font-size: 13px; font-weight: 600; cursor: pointer; }
-  .sync-sign { position: fixed; z-index: 25; top: 0; left: 0; width: 100%; height: calc(env(safe-area-inset-top, 0px) + 28px); box-sizing: border-box; padding: env(safe-area-inset-top, 0px) calc(12px + env(safe-area-inset-right, 0px)) 0 calc(12px + env(safe-area-inset-left, 0px)); display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 500; line-height: 16px; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85), 0 0 4px rgba(0, 0, 0, 0.55); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); pointer-events: auto; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  .top-status-stack { position: fixed; z-index: 25; top: 0; left: 0; width: 100%; display: flex; flex-direction: column; pointer-events: none; }
+  .top-status-stack > :first-child { padding-top: calc(env(safe-area-inset-top, 0px) + 6px); min-height: calc(env(safe-area-inset-top, 0px) + 28px); }
+  .sync-sign { position: relative; flex: none; width: 100%; min-height: 28px; box-sizing: border-box; padding: 6px calc(12px + env(safe-area-inset-right, 0px)) 6px calc(12px + env(safe-area-inset-left, 0px)); display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 500; line-height: 16px; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85), 0 0 4px rgba(0, 0, 0, 0.55); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); pointer-events: auto; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
   .sync-sign > span { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sync-sign-dismiss { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; cursor: pointer; touch-action: none; -webkit-tap-highlight-color: transparent; }
   .sync-sign-dismiss:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
   .sync-sign.checking { background: rgba(255, 255, 255, 0.08); box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.14); color: #f2f4f8; }
   .sync-sign.warn { background: rgba(240, 205, 50, 0.24); box-shadow: inset 0 -1px 0 rgba(240, 205, 50, 0.40); color: #fff8cc; }
   .sync-sign.rejected { background: rgba(245, 115, 35, 0.28); box-shadow: inset 0 -1px 0 rgba(245, 115, 35, 0.44); color: #ffe8d6; }
+  .sync-sign.failed { background: rgba(230, 70, 70, 0.30); box-shadow: inset 0 -1px 0 rgba(230, 70, 70, 0.46); color: #ffe2e2; }
   .sync-sign.stopped { background: rgba(230, 70, 70, 0.28); box-shadow: inset 0 -1px 0 rgba(230, 70, 70, 0.42); color: #ffe2e2; }
   .sync-sign.checked { background: rgba(65, 195, 115, 0.24); box-shadow: inset 0 -1px 0 rgba(65, 195, 115, 0.38); color: #dcffea; }
   .sync-sign-elapsed { font-variant-numeric: tabular-nums; }
+  .sync-sign-secondary { opacity: 0.88; }
   :global(html[data-mindpage-edges][data-translucent='active']) :is(.stop-note, .pagehide-note, .signin-bar) { left: calc(50% + (env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) / 2); }
   :global(html[data-mindpage-edges][data-translucent='active']) .stop-note { max-width: calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 40px); }
   :global(html[data-mindpage-edges][data-translucent='active']) .pagehide-note { bottom: max(calc(96px + env(safe-area-inset-bottom, 0px)), var(--keyboard-clearance, 0px)); max-width: calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 24px); }
@@ -18245,7 +18399,7 @@
     -webkit-backdrop-filter: blur(3px);
     backdrop-filter: blur(3px);
   }
-  :global(html[data-translucent='active']:not([data-mindpage-edges])) .top-veil:has(~ .sync-sign) {
+  :global(html[data-translucent='active']:not([data-mindpage-edges])) .top-veil:has(~ .top-status-stack .sync-sign) {
     background: none;
     -webkit-backdrop-filter: none;
     backdrop-filter: none;

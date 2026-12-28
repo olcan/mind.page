@@ -181,6 +181,10 @@ export type HiddenPersistenceDeps = {
   // A BOOLEAN, not a callback: this is fixed for the page's lifetime, and a getter invited a
   // reader to wonder when it could change
   confirmsUpdates: boolean
+  // optional sync-bar observer for non-focus app-state outcomes: `'started'` when a save/retry
+  // enters the queue, `'changed'` when an active save parks or cancels, `'settled'` when the last
+  // owed app-state record clears, and `'failed'` on terminal failure, stand-down, or retry exhaustion
+  onSyncState?: (event: 'started' | 'changed' | 'settled' | 'failed' | 'apply-failed') => void
 }
 
 // JSON-NORMALIZING deep clone, in the payload's STRUCTURAL POSITION: the state is persisted as
@@ -376,6 +380,7 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
     autoRetry?: boolean
     autoRetries?: number
     reportedFailureKey?: string
+    cancelled?: boolean
   }
   const owed = new Map<string, Owed>()
   // THE OWN-UNACKNOWLEDGED-CREATE MARKERS, PER NAME. the writer retains the exact id it issued a
@@ -551,6 +556,25 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
     return target
   }
 
+  const isAppStateName = (name: string) => name !== 'focus'
+  const owesAppStateNow = () => owed.size > (owed.has('focus') ? 1 : 0)
+  const isSavingAppStateNow = () => {
+    if (stopped || !owesAppStateNow()) return false
+    let hasQueued = false
+    for (const [name, op] of owed) {
+      if (!isAppStateName(name)) continue
+      if (op.phase == 'building' || op.phase == 'issued') return true
+      if (op.phase == 'queued') hasQueued = true
+    }
+    return hasQueued && deps.gate() != 'blocked'
+  }
+  function notifySync(event: 'started' | 'changed' | 'settled' | 'failed' | 'apply-failed') {
+    if (!deps.onSyncState) return
+    try {
+      deps.onSyncState(event)
+    } catch {}
+  }
+
   function notifyOnce(name: string, op: Owed, e: unknown) {
     const key = failureKey(e)
     if (op.reportedFailureKey === key) return
@@ -568,7 +592,9 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
     op.generation = ++generationSeq
     op.reportedStop = false
     op.reportedBlocked = false
+    op.cancelled = false
     op.phase = 'queued'
+    if (isAppStateName(name)) notifySync('started')
     scheduleOwed(name)
     return true
   }
@@ -578,6 +604,7 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
     const tries = op.autoRetries ?? 0
     if (tries >= MAX_AUTO_RETRIES) {
       op.retryOnReconnect = false
+      if (isAppStateName(name)) notifySync('failed')
       return false
     }
     op.autoRetries = tries + 1
@@ -619,6 +646,7 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
     } catch (e) {
       console.error('blocked notification failed:', name, e)
     }
+    if (isAppStateName(name)) notifySync('changed')
   }
 
   // a value that CHANGES if a document is removed, renamed, replaced under the same id, or has a
@@ -745,12 +773,26 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
           // has stopped tracking the server, so a stop that landed while this write was in flight
           // must clear the record and stop there — even if an applied echo was already recorded
           if (stopped) return
-          if (echo == 'applied') return void deps.reconcileOwner(name)
-          if (echo == 'blocked') {
+          if (echo == 'applied') {
+            try {
+              deps.reconcileOwner(name)
+            } catch (e) {
+              if (isAppStateName(name)) notifySync('apply-failed')
+              throw e
+            }
+            if (isAppStateName(name)) {
+              if (!owesAppStateNow()) notifySync('settled')
+              else if (!isSavingAppStateNow()) notifySync('changed')
+            }
+            return
+          } else if (echo == 'blocked') {
             // the application FAILED: the index may still hold the pre-write state while the owner
             // holds what we wrote, so reconciling would roll it back with no later echo guaranteed
             console.warn(`hidden echo for '${name}' (${id}) did not apply; owner left as written`)
-            return
+          }
+          if (isAppStateName(name)) {
+            if (!owesAppStateNow()) notifySync('settled')
+            else if (!isSavingAppStateNow()) notifySync('changed')
           }
           // NO RECORDED OUTCOME. on a fixed/shared page the live query is the shared subset, so
           // this write's echo may never arrive at all — the disposal above is what stops it (and
@@ -767,8 +809,11 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
           // a settled permission/validation error, not offline retry (firestore keeps those
           // pending). leave the record IDLE and observable rather than clearing it
           current.phase = 'failed'
+          current.retryOnReconnect = false
           console.error(`hidden write for '${name}' failed:`, e)
-          return void notifyOnce(name, current, e)
+          notifyOnce(name, current, e)
+          if (isAppStateName(name)) notifySync('failed')
+          return
         }
         if (stopped) return // not-found recovery NEVER starts after stop
         deps.invalidateAuthority(`hidden write target ${id} not found`)
@@ -805,6 +850,7 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
       now.phase = 'failed'
       now.retryOnReconnect = false
       now.autoRetry = false
+      if (isAppStateName(name)) notifySync('failed')
       return true
     }
     if (stopped) return true
@@ -1176,15 +1222,29 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
       // nor logged as an error. everything else is a terminal BUILD failure (secret, confirmation,
       // encryption) and is just as invisible as a terminal WRITE failure was — owes() stays true,
       // isSaving() goes false with the phase, and owner notifications stay suppressed
-      if (isCancellation(e)) return
+      if (isCancellation(e)) {
+        if (now) now.cancelled = true
+        if (isAppStateName(name)) notifySync('changed')
+        return
+      }
       console.error(`persisting hidden item '${name}' failed:`, e)
       if (!now) return
-      if (confirmUnavailableAt !== undefined) now.retryOnReconnect = true
+      if (confirmUnavailableAt !== undefined) {
+        if ((now.autoRetries ?? 0) >= MAX_AUTO_RETRIES) {
+          now.retryOnReconnect = false
+        } else {
+          now.retryOnReconnect = true
+        }
+      }
       notifyOnce(name, now, e)
       // Sequence guard: if a server-confirmed snapshot already landed while this confirmation was
       // unwinding, take one bounded automatic retry immediately instead of stranding the record.
       if (confirmUnavailableAt !== undefined && latestServerSeq > confirmUnavailableAt) {
         scheduleUnavailableRetry(name, now)
+      }
+      if (isAppStateName(name)) {
+        if (now.phase === 'failed' && !now.retryOnReconnect) notifySync('failed')
+        else if (!isSavingAppStateNow()) notifySync('changed')
       }
     }
   }
@@ -1293,6 +1353,10 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
           }
           deps.syncOwner(name, baseline, true)
           deps.notifyFailure(name, e)
+          if (isAppStateName(name)) {
+            notifySync('started')
+            notifySync('failed')
+          }
           return false
         }
       // record what the name now OWES and let one routine persist it. the intent belongs to the
@@ -1368,6 +1432,7 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
         op.reportedStop = false // a new generation reports its own outcome (see Owed)
         op.reportedBlocked = false
         op.retryOnReconnect = false
+        op.cancelled = false
         op.autoRetry = false
         op.autoRetries = 0
         op.reportedFailureKey = undefined
@@ -1401,6 +1466,7 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
         }
         return true
       }
+      if (isAppStateName(name)) notifySync('started')
       scheduleOwed(name)
       return true
     },
@@ -1444,7 +1510,20 @@ export function createHiddenPersistence(deps: HiddenPersistenceDeps) {
     // settled. Used by reload, unload, and recovery prompts so a failed focus-only mirror (already
     // written to localStorage) does not repeatedly imply lost app state.
     owesAppState() {
-      return owed.size > (owed.has('focus') ? 1 : 0)
+      return owesAppStateNow()
+    },
+
+    hasFailedAppState() {
+      for (const [name, op] of owed) {
+        if (isAppStateName(name) && op.phase === 'failed' && !op.retryOnReconnect && !op.cancelled) {
+          return true
+        }
+      }
+      return false
+    },
+
+    isSavingAppState() {
+      return isSavingAppStateNow()
     },
 
     // whether this NAME has a change being built or waiting to be built. DERIVED from the state

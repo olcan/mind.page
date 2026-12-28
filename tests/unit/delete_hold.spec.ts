@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { deleteApp, initializeApp } from '@firebase/app'
 import { createDeleteHoldController, holdOwnerDelete, isPersistentFirestoreClient } from '../../src/delete_hold.js'
+import { createSyncWorkTracker, wrapServerOp } from '../../src/sync_work.js'
 // @ts-expect-error firestore_idb_shim.mjs is plain js without a declaration file
 import { createFakeIndexedDB, FakeIDBKeyRange } from './firestore_idb_shim.mjs'
 
@@ -119,51 +120,104 @@ test('real browser SDK: persistent burst of 10 releases early offline with one o
   }
 })
 
-test('holdOwnerDelete: sync throw takes no hold; deferred resolve and reject release before callbacks and cascade only on success', async () => {
-  const ctrl = createDeleteHoldController(() => () => {})
+test('holdOwnerDelete: sync throw takes no hold; deferred resolve and reject order outcomes around hold release and cascade only on success', async () => {
+  let settledCallbacks = 0
+  const tracker = createSyncWorkTracker()
+  const ctrl = createDeleteHoldController(() => () => {}, () => {
+    settledCallbacks++
+    tracker.notifyChange()
+  })
+  const observations: string[] = []
+  let inFlight = 0
+  tracker.connect(notice => {
+    if (notice.failure) {
+      observations.push(`failed:${notice.failure}:hold=${ctrl.hasUnsettled()}:ops=${inFlight}:active=${tracker.activeCount()}`)
+    } else if (tracker.activeCount() === 0 && !ctrl.hasUnsettled() && inFlight === 0) {
+      observations.push(`clear:hold=${ctrl.hasUnsettled()}:ops=${inFlight}:active=${tracker.activeCount()}`)
+    }
+  })
+  const makeWrapped = (fn: () => Promise<unknown>) =>
+    wrapServerOp(fn, {
+      onEnter: () => { inFlight++ },
+      onExit: () => { inFlight-- },
+      tracker,
+    })
+
   let successes = 0
   let errors: unknown[] = []
+  const throwingDelete = makeWrapped(() => { throw new Error('sync boom') })
   expect(() =>
-    holdOwnerDelete(ctrl, memoryDb, 's-throw', '#throw', () => { throw new Error('sync boom') }, () => void successes++, e => void errors.push(e))
+    holdOwnerDelete(
+      ctrl,
+      memoryDb,
+      's-throw',
+      '#throw',
+      () => throwingDelete(),
+      () => void successes++,
+      e => void errors.push(e),
+      () => tracker.begin()
+    )
   ).toThrow('sync boom')
-  expect(ctrl.hasAny()).toBe(false)
-  expect([successes, errors.length]).toEqual([0, 0])
+  expect([ctrl.hasAny(), ctrl.hasUnsettled(), inFlight, tracker.activeCount(), tracker.rawOpsCount()]).toEqual([false, false, 0, 0, 0])
+  expect([successes, errors.length, settledCallbacks]).toEqual([0, 0, 0])
+  expect(observations).toEqual(['failed:Delete failed:hold=false:ops=0:active=0'])
 
-  // Deferred resolve: release runs before onSuccess
+  // Deferred resolve: hold releases BEFORE task success notification and onSuccess
+  observations.length = 0
   let resolveWrite!: () => void
   let heldDuringSuccess: boolean | null = null
+  const okDelete = makeWrapped(() => new Promise<void>(r => (resolveWrite = r)))
   holdOwnerDelete(
     ctrl,
     memoryDb,
     's-ok',
     '#ok',
-    () => new Promise<void>(r => (resolveWrite = r)),
+    () => okDelete(),
     () => { heldDuringSuccess = ctrl.hasAny(); successes++ },
-    e => void errors.push(e)
+    e => void errors.push(e),
+    () => tracker.begin()
   )
-  expect(ctrl.hasAny()).toBe(true)
+  expect([ctrl.hasAny(), inFlight, tracker.activeCount(), tracker.rawOpsCount()]).toEqual([true, 1, 1, 1])
   resolveWrite()
   await flush()
   expect(heldDuringSuccess, 'hold released before success cascade').toBe(false)
-  expect([ctrl.hasAny(), successes, errors.length]).toEqual([false, 1, 0])
+  expect([ctrl.hasAny(), inFlight, tracker.activeCount(), tracker.rawOpsCount(), successes, errors.length]).toEqual([false, 0, 0, 0, 1, 0])
+  expect(settledCallbacks).toBe(1)
+  expect(observations).toEqual(['clear:hold=false:ops=0:active=0'])
 
-  // Deferred reject: release runs before onError; cascade does not run
+  // Deferred reject: failure recorded BEFORE hold releases; release runs before onError; cascade does not run
+  observations.length = 0
   let rejectWrite!: (err: Error) => void
   let heldDuringError: boolean | null = null
+  const errDelete = makeWrapped(() => new Promise<void>((_, j) => (rejectWrite = j)))
   holdOwnerDelete(
     ctrl,
     memoryDb,
     's-err',
     '#err',
-    () => new Promise<void>((_, j) => (rejectWrite = j)),
+    () => errDelete(),
     () => void successes++,
-    e => { heldDuringError = ctrl.hasAny(); errors.push(e) }
+    e => { heldDuringError = ctrl.hasAny(); errors.push(e) },
+    () => tracker.begin()
   )
-  expect(ctrl.hasAny()).toBe(true)
+  expect([ctrl.hasAny(), inFlight, tracker.activeCount(), tracker.rawOpsCount()]).toEqual([true, 1, 1, 1])
   rejectWrite(new Error('permission-denied'))
   await flush()
   expect(heldDuringError, 'hold released before error bookkeeping').toBe(false)
-  expect([ctrl.hasAny(), successes, errors.length]).toEqual([false, 1, 1])
+  expect([ctrl.hasAny(), inFlight, tracker.activeCount(), tracker.rawOpsCount(), successes, errors.length]).toEqual([false, 0, 0, 0, 1, 1])
+  expect(settledCallbacks).toBe(2)
+  expect(observations[0]).toBe('failed:Delete failed:hold=true:ops=0:active=0')
+
+  // onSettled fires only when the last waiting or armed command hold releases
+  const cmd1 = ctrl.beginCommand()
+  const cmd2 = ctrl.beginCommand()
+  cmd1.cancel()
+  expect(settledCallbacks).toBe(2)
+  let resolveCmd!: () => void
+  cmd2.arm(memoryDb, new Promise<void>(r => (resolveCmd = r)))
+  resolveCmd()
+  await flush()
+  expect(settledCallbacks).toBe(3)
 })
 
 test('controller: group transitions, client isolation, failed registration, unknown client, and fatal clear without re-entrant unsubscribe', async () => {
@@ -545,14 +599,9 @@ test('index.svelte wiring: teardown hooks (including fatal disarm), recovery sit
     ['deleteItem acquires hold via holdOwnerDelete keyed by item.id', /holdOwnerDelete\(\s*deleteHolds,\s*db,\s*item\.id,\s*deleteName,\s*\(\) => deleteDoc\(doc\(db, 'items', savedId\)\)/],
     ['/_reload routes through reloadOnRequest', /case '\/_reload': \{\n          void reloadOnRequest\(\)\n          return\n        \}/],
     ['installer awaits reloadOnRequest directly', /if \(reload\) await reloadOnRequest\(\)/],
-    ['saveItem records ackedSaveSeq after onSaveDone', /const seq = \(item\.saveSeq = \(item\.saveSeq \?\? 0\) \+ 1\)[\s\S]{0,3000}await onSaveDone\(item\.id, written\)\n          item\.ackedSaveSeq = seq/],
     ['onItemEditing compares staged attr against outstanding writes via attrNeedsSave', /if \(attrNeedsSave\(item\)\) saveItem\(item\.id\)/],
     ['clearDeleteHolds forwards skipUnsubscribe to deleteHolds.clear', /const clearDeleteHolds = \(skipUnsubscribe = false\) => deleteHolds\.clear\(skipUnsubscribe\)/],
     ['unsavedEntries forwards hold.state rather than hardcoding deleting', /entries\.push\(\{ name: hold\.name \|\| unsavedName\('', ''\), state: hold\.state \}\)/],
-    [
-      'enqueueHiddenDocument takes command hold before serialization and first await, checks liveness before setDoc, arms after setDoc, and cancels on catch',
-      /const hold = deleteHolds\.beginCommand\(\)\n    try \{\n      const text = JSON\.stringify\(\{ name, item \}\)\n      await acquireV0Secret\([\s\S]{0,600}if \(!hold\.isLive\(\) \|\| !user\?\.uid\) throw new Error\('enqueueHiddenDocument: superseded'\)[\s\S]{0,400}const written = setDoc\([\s\S]{0,120}\)\n      hold\.arm\(db, written\)\n      return \{ id: docId, written \}\n    \} catch \(e\) \{\n      hold\.cancel\(\)\n      throw e\n    \}/,
-    ],
   ]
   for (const [label, pattern] of wiring) expect(pattern.test(INDEX_SOURCE), label).toBe(true)
 })
