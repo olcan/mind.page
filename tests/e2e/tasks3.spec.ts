@@ -1963,6 +1963,25 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
     await expect(rowMark(targetId, 'mark.score', snzUnscoredWidget), 'moved unscored row has no score pill').toHaveCount(0, { timeout: 15_000 })
     expect(await measureTargetGeometry(page, targetId, belowId), 'item height and item below unchanged when score is removed').toEqual(geoBefore)
 
+    const checkStakePills = async (id: string, text: string, label: string, odds?: number) => {
+      for (const w of [snzScoredWidget, snzAllWidget]) {
+        const pills = w.locator(`.list-item-container[data-id="${id}"] mark.score`)
+        await expect(pills).toHaveCount(odds == null ? 1 : 2)
+        const decPill = pills.nth(0)
+        await expect(decPill).toHaveClass(/\bdecision\b/)
+        await expect(decPill).toHaveText(text)
+        await expect(decPill).toHaveAttribute('title', label)
+        await expect(decPill).toHaveAccessibleName(label)
+        if (odds != null) {
+          const oddsPill = pills.nth(1)
+          const oddsLabel = `${odds} percent chance of coming up`
+          await expect(oddsPill).not.toHaveClass(/\bdecision\b/)
+          await expect(oddsPill).toHaveText(`${odds}%`)
+          await expect(oddsPill).toHaveAttribute('title', oddsLabel)
+          await expect(oddsPill).toHaveAccessibleName(oddsLabel)
+        }
+      }
+    }
     // Append `0p #decision` in window two, then remove only `0p`: same-day decision beats +3p, one pill per copy, retained selection & height
     for (const firstLine of [
       '#sc_target #todo baseline height and live score target 0p #decision',
@@ -1977,14 +1996,7 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
       await expect(meta1).not.toHaveAttribute('title', /score: 0/)
       await expect.poll(() => rowIdsOf(snzScoredWidget), { timeout: 15_000 }).toEqual([negId, targetId, posId, zeroId])
       await expect.poll(() => rowIdsOf(snzUnscoredWidget), { timeout: 15_000 }).toEqual([unscSnzId])
-      for (const w of [snzScoredWidget, snzAllWidget]) {
-        const pills = w.locator(`.list-item-container[data-id="${targetId}"] mark.score`)
-        await expect(pills).toHaveCount(1)
-        await expect(pills).toHaveClass(/\bdecision\b/)
-        await expect(pills).toHaveText('')
-        await expect(pills).toHaveAttribute('title', 'decision')
-        await expect(pills).toHaveAccessibleName('decision')
-      }
+      await checkStakePills(targetId, '', 'decision')
       expect(await snzScoredWidget.locator(`.list-item-container[data-id="${targetId}"] .list-item`).textContent()).not.toMatch(/0p|#decision/)
       await expect(snzScoredWidget.locator(`.list-item-container.selected[data-id="${targetId}"]`)).toHaveCount(1)
       expect(await page.evaluate(() => (window as any).MindBox.get())).toBe(`#sc_target id:${belowId}`)
@@ -1993,16 +2005,6 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
     // Same-day decision stake reversal via remote edit in page2 (text that fits on one line,
     // retaining the glyph-only control above): measured stake beats bare, higher stake reverses
     // lower stake across both widget copies, zero stake still beats bare, removal restores glyph-only
-    const checkStakePills = async (id: string, text: string, label: string) => {
-      for (const w of [snzScoredWidget, snzAllWidget]) {
-        const pills = w.locator(`.list-item-container[data-id="${id}"] mark.score`)
-        await expect(pills).toHaveCount(1)
-        await expect(pills).toHaveClass(/\bdecision\b/)
-        await expect(pills).toHaveText(text)
-        await expect(pills).toHaveAttribute('title', label)
-        await expect(pills).toHaveAccessibleName(label)
-      }
-    }
     const posStakeLine = '#sc_pos #todo positive state (stake:0.34) #decision'
     await page2.evaluate(l => {
       ;(window._item('#sc_pos') as any).write(l, '')
@@ -2057,11 +2059,114 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
     await expect(meta1).toHaveText('3y9d · decision')
     expect(await measureTargetGeometry(page, targetId, belowId)).toEqual(geoBefore)
 
+    // Same-day decision chance (odds) via remote edit in page2 in Body layout:
+    // both marks in both widget copies, reversal by odds edit alone, exact product tie
+    // (0.30 @ 30% beats 0.10 @ 90% in either direction), explicit 0% (behind positive product,
+    // ahead of bare), removal of odds dropping the second mark, retained selection/badge/geometry,
+    // and clicking each of the two marks selects the row
+    const writeRemoteBoth = async (targetFirst: string, posLine: string) => {
+      await page2.evaluate(([tl, pl]) => {
+        ;(window._item('#sc_target') as any).write(tl + '\nextra line below for stable box height', '')
+        ;(window._item('#sc_pos') as any).write(pl, '')
+      }, [targetFirst, posLine] as const)
+      await expect.poll(() => page.evaluate(() => (window._item('#sc_target', true) as any)?.text?.split('\n')[0]), { timeout: 15_000 }).toBe(targetFirst)
+      await expect.poll(() => page.evaluate(() => (window._item('#sc_pos', true) as any)?.text), { timeout: 15_000 }).toBe(posLine)
+    }
+
+    await writeRemoteBoth(
+      '#sc_target #todo live target (stake:0.49,odds:14%) #decision',
+      '#sc_pos #todo positive state (stake:0.49,odds:80%) #decision',
+    )
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'same-day 0.49@80% #sc_pos beats 0.49@14% #sc_target', timeout: 15_000 }).toEqual([negId, posId, targetId, zeroId])
+    await checkStakePills(posId, '0.49', 'Decision stake 0.49 points', 80)
+    await checkStakePills(targetId, '0.49', 'Decision stake 0.49 points', 14)
+    expect(await snzScoredWidget.locator(`.list-item-container[data-id="${targetId}"] .list-item`).textContent()).not.toMatch(/stake|odds|#decision/)
+    expect(await snzScoredWidget.locator(`.list-item-container[data-id="${posId}"] .list-item`).textContent()).not.toMatch(/stake|odds|#decision/)
+    await expect(meta1).toHaveText('3y9d · decision')
+    await expect(snzScoredWidget.locator(`.list-item-container.selected[data-id="${targetId}"]`)).toHaveCount(1)
+    expect(await page.evaluate(() => (window as any).MindBox.get())).toBe(`#sc_target id:${belowId}`)
+    expect(await measureTargetGeometry(page, targetId, belowId)).toEqual(geoBefore)
+
+    // Remote edit of odds alone on #sc_pos (80% -> 10%) reverses order
+    const posOddsLow = '#sc_pos #todo positive state (stake:0.49,odds:10%) #decision'
+    await page2.evaluate(l => {
+      ;(window._item('#sc_pos') as any).write(l, '')
+    }, posOddsLow)
+    await expect.poll(() => page.evaluate(() => (window._item('#sc_pos', true) as any)?.text), { timeout: 15_000 }).toBe(posOddsLow)
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'remote edit of odds alone turns 0.49@14% #sc_target ahead of 0.49@10% #sc_pos', timeout: 15_000 }).toEqual([negId, targetId, posId, zeroId])
+    await checkStakePills(targetId, '0.49', 'Decision stake 0.49 points', 14)
+    await checkStakePills(posId, '0.49', 'Decision stake 0.49 points', 10)
+    await expect(meta1).toHaveText('3y9d · decision')
+    await expect(snzScoredWidget.locator(`.list-item-container.selected[data-id="${targetId}"]`)).toHaveCount(1)
+    expect(await page.evaluate(() => (window as any).MindBox.get())).toBe(`#sc_target id:${belowId}`)
+    expect(await measureTargetGeometry(page, targetId, belowId)).toEqual(geoBefore)
+
+    // Exact product tie (0.30 @ 30% vs 0.10 @ 90%: integer product 900 ties, 0.30 wins by plain stake in both assignments)
+    await writeRemoteBoth(
+      '#sc_target #todo live target (stake:0.30,odds:30%) #decision',
+      '#sc_pos #todo positive state (stake:0.10,odds:90%) #decision',
+    )
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'exact product tie: 0.30@30% #sc_target beats 0.10@90% #sc_pos', timeout: 15_000 }).toEqual([negId, targetId, posId, zeroId])
+    await checkStakePills(targetId, '0.30', 'Decision stake 0.30 points', 30)
+    await checkStakePills(posId, '0.10', 'Decision stake 0.10 points', 90)
+    await writeRemoteBoth(
+      '#sc_target #todo live target (stake:0.10,odds:90%) #decision',
+      '#sc_pos #todo positive state (stake:0.30,odds:30%) #decision',
+    )
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'exact product tie reversed: 0.30@30% #sc_pos beats 0.10@90% #sc_target', timeout: 15_000 }).toEqual([negId, posId, targetId, zeroId])
+    await checkStakePills(posId, '0.30', 'Decision stake 0.30 points', 30)
+    await checkStakePills(targetId, '0.10', 'Decision stake 0.10 points', 90)
+    await expect(meta1).toHaveText('3y9d · decision')
+    expect(await measureTargetGeometry(page, targetId, belowId)).toEqual(geoBefore)
+
+    // Explicit 0%: loses to positive product, still beats bare decision, shows 0% pill
+    await writeRemoteBoth(
+      '#sc_target #todo live target (stake:5.00,odds:0%) #decision',
+      '#sc_pos #todo positive state (stake:0.10,odds:10%) #decision',
+    )
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'explicit 0% 5.00@0% #sc_target loses to 0.10@10% #sc_pos', timeout: 15_000 }).toEqual([negId, posId, targetId, zeroId])
+    await checkStakePills(targetId, '5.00', 'Decision stake 5.00 points', 0)
+    await checkStakePills(posId, '0.10', 'Decision stake 0.10 points', 10)
+    await page2.evaluate(() => {
+      ;(window._item('#sc_pos') as any).write('#sc_pos #todo positive state #decision', '')
+    })
+    await expect.poll(() => page.evaluate(() => (window._item('#sc_pos', true) as any)?.text), { timeout: 15_000 }).toBe('#sc_pos #todo positive state #decision')
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'explicit 0% 5.00@0% #sc_target beats bare decision #sc_pos', timeout: 15_000 }).toEqual([negId, targetId, posId, zeroId])
+    await checkStakePills(targetId, '5.00', 'Decision stake 5.00 points', 0)
+    await checkStakePills(posId, '', 'decision')
+    await expect(meta1).toHaveText('3y9d · decision')
+    expect(await measureTargetGeometry(page, targetId, belowId)).toEqual(geoBefore)
+
+    // Remove odds from #sc_target by remote edit while #sc_pos carries (stake:0.49,odds:14%):
+    // #sc_target's second mark disappears, implicit 100% beats 14%, badge/selection/geometry hold
+    await writeRemoteBoth(
+      '#sc_target #todo live target (stake:0.49) #decision',
+      '#sc_pos #todo positive state (stake:0.49,odds:14%) #decision',
+    )
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'removing odds from #sc_target restores implicit 100% ahead of 0.49@14% #sc_pos', timeout: 15_000 }).toEqual([negId, targetId, posId, zeroId])
+    await checkStakePills(targetId, '0.49', 'Decision stake 0.49 points')
+    await checkStakePills(posId, '0.49', 'Decision stake 0.49 points', 14)
+    await expect(meta1).toHaveText('3y9d · decision')
+    await expect(snzScoredWidget.locator(`.list-item-container.selected[data-id="${targetId}"]`)).toHaveCount(1)
+    expect(await page.evaluate(() => (window as any).MindBox.get())).toBe(`#sc_target id:${belowId}`)
+    expect(await measureTargetGeometry(page, targetId, belowId)).toEqual(geoBefore)
+
+    // Click each of the two marks on #sc_pos (stake mark and odds mark) and the mark on #sc_target
+    const waitSelectedTarget = async (name: string, id: string) => {
+      await expect.poll(() => page.evaluate(() => (window as any).MindBox.get()), { timeout: 10_000 }).toBe(name)
+      await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-item-id') ?? null), { timeout: 10_000 }).toBe(id)
+      await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-selection') ?? null), { timeout: 10_000 }).toBeTruthy()
+    }
     await userSet(page, '#sc_quoted')
+    await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-item-id') ?? null), { timeout: 10_000 }).toBe(quotedId)
     await rowMark(posId, 'mark.score.decision', snzScoredWidget).click()
-    await expect.poll(() => page.evaluate(() => (window as any).MindBox.get()), { timeout: 10_000 }).toBe('#sc_pos')
+    await waitSelectedTarget('#sc_pos', posId)
+    await userSet(page, '#sc_quoted')
+    await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-item-id') ?? null), { timeout: 10_000 }).toBe(quotedId)
+    await rowMark(posId, 'mark.score:not(.decision)', snzScoredWidget).click()
+    await waitSelectedTarget('#sc_pos', posId)
     await rowMark(targetId, 'mark.score.decision', snzScoredWidget).click()
-    await expect.poll(() => page.evaluate(() => (window as any).MindBox.get()), { timeout: 10_000 }).toBe('#sc_target')
+    await waitSelectedTarget('#sc_target', targetId)
 
     await page2.close()
     expect(errors, 'no console errors or pageerrors in scored todos row').toEqual([])
