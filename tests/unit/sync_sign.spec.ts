@@ -3444,3 +3444,334 @@ test('round 59 point 2: 780 mixed start-order and early-dismissal schedules afte
     `mixed schedules: ${failures.length} failed, ${passed} passed of ${schedules.length}; first: ${failures[0] ?? 'none'}`,
   ).toEqual([])
 })
+
+test('item wait message: new receipt or active save overtakes item wait, rechecks on completion, and preserves elapsed time', async () => {
+  const clock = createClock()
+  const work = createSyncWorkTracker()
+  let pending: boolean | 'item' = 'item'
+  let hiddenSaving = false
+  let guardCalls = 0
+  let receipt: Receipt = { n: 0, current: false }
+
+  const sign = createSyncSign({
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    online: true,
+    context: LIVE,
+    work,
+    hasActiveWork: () => hiddenSaving,
+    hasPendingWork: () => {
+      guardCalls++
+      return pending
+    },
+  })
+
+  const nextReceipt = (fromCache: boolean) => {
+    receipt = receiveSnapshot(receipt, fromCache)
+    sign.onReceipt(receipt)
+    return receipt
+  }
+
+  const r0 = nextReceipt(false)
+  sign.onConfirmed()
+  sign.onApplied(r0, true)
+
+  // Establish visible item wait at 1 s
+  const w = deferred()
+  sign.onWakeStart(w.promise)
+  w.resolve()
+  await clock.flushMicrotasks()
+  sign.onSnapshotsInSync()
+  await clock.advance(1_000)
+  expectView(sign.state(), 'checking', 'An item has unsaved changes', ' 1s')
+  expect(sign.waitingOnWork()).toBe(true)
+  expect(typeof sign.waitingOnWork()).toBe('boolean')
+  const ep = sign.state()!.episode
+
+  // 1. New receipt overtakes item wait -> masks to generic while keeping elapsed & episode, then rechecks on apply
+  guardCalls = 0
+  const r1 = nextReceipt(false)
+  expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, ' 1s')
+  expect(sign.state()!.episode).toBe(ep)
+  expect(guardCalls).toBe(0)
+  await clock.advance(1_000)
+  expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, ' 2s')
+  expect(guardCalls).toBe(0)
+
+  sign.onApplied(r1, true)
+  expect(guardCalls, 'single guard recheck on receipt completion').toBe(1)
+  expectView(sign.state(), 'checking', 'An item has unsaved changes', ' 2s')
+  expect(sign.state()!.episode).toBe(ep)
+
+  // 2. Active save (counted task) overtakes item wait -> masks to generic, rechecks on finish
+  guardCalls = 0
+  const endSave = work.begin()
+  expectView(sign.state(), 'checking', SYNC_SIGN_TEXT.checking, ' 2s')
+  expect(sign.state()!.episode).toBe(ep)
+  expect(guardCalls).toBe(0)
+  await clock.advance(1_000)
+  expectView(sign.state(), 'unconfirmed', SYNC_SIGN_TEXT.unconfirmed, ' 3s')
+  expect(guardCalls).toBe(0)
+
+  endSave()
+  expect(guardCalls, 'single guard recheck when counted save finishes').toBe(1)
+  expectView(sign.state(), 'unconfirmed', 'An item has unsaved changes', ' 3s')
+  expect(sign.state()!.episode).toBe(ep)
+
+  // 3. Raw server op overtakes item wait -> masks to generic, rechecks on finish
+  guardCalls = 0
+  const endRaw = work.enterRawOp()
+  expectView(sign.state(), 'unconfirmed', SYNC_SIGN_TEXT.unconfirmed, ' 3s')
+  expect(guardCalls).toBe(0)
+  endRaw()
+  expect(guardCalls, 'single guard recheck when raw op finishes').toBe(1)
+  expectView(sign.state(), 'unconfirmed', 'An item has unsaved changes', ' 3s')
+
+  // 4. Hidden app-state active save overtakes item wait -> masks to generic, rechecks on finish
+  guardCalls = 0
+  hiddenSaving = true
+  work.notifyChange()
+  expectView(sign.state(), 'unconfirmed', SYNC_SIGN_TEXT.unconfirmed, ' 3s')
+  expect(guardCalls).toBe(0)
+  hiddenSaving = false
+  work.notifyChange()
+  expect(guardCalls, 'single guard recheck when hidden active save finishes').toBe(1)
+  expectView(sign.state(), 'unconfirmed', 'An item has unsaved changes', ' 3s')
+
+  // 5. New receipt arrives, item clears while receipt is in flight -> apply ends directly in green preserving elapsed
+  guardCalls = 0
+  const r2 = nextReceipt(false)
+  expectView(sign.state(), 'unconfirmed', SYNC_SIGN_TEXT.unconfirmed, ' 3s')
+  pending = false
+  sign.onApplied(r2, true)
+  expect(guardCalls).toBe(1)
+  expectView(sign.state(), 'checked', 'Synced in 3s')
+})
+
+test('item wait message: return from hidden green revalidates once into item wait with Last sync and clears on revert', async () => {
+  const clock = createClock()
+  const work = createSyncWorkTracker()
+  let pending: boolean | 'item' = false
+  let guardCalls = 0
+  let receipt: Receipt = { n: 0, current: false }
+
+  const sign = createSyncSign({
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    online: true,
+    context: LIVE,
+    work,
+    hasPendingWork: () => {
+      guardCalls++
+      return pending
+    },
+  })
+
+  const r0 = receiveSnapshot(receipt, false)
+  receipt = r0
+  sign.onReceipt(r0)
+  sign.onConfirmed()
+  sign.onApplied(r0, true)
+
+  // Earn visible green
+  const w = deferred()
+  sign.onWakeStart(w.promise)
+  w.resolve()
+  await clock.flushMicrotasks()
+  sign.onSnapshotsInSync()
+  expectView(sign.state(), 'checked', 'Synced in <1s')
+
+  // Hide after 500 ms (1,500 ms green remaining), item becomes dirty while hidden
+  await clock.advance(500)
+  sign.setContext({ eligible: true, visible: false, suppressed: false })
+  expect(sign.state()).toBeNull()
+  pending = 'item'
+  guardCalls = 0
+
+  // Return to visible: single revalidation check demotes green to Last sync and shows item wait
+  sign.setContext(LIVE)
+  expect(guardCalls, 'return from hidden green checks guard exactly once').toBe(1)
+  expectView(sign.state(), 'checking', 'An item has unsaved changes', '')
+  expect(sign.state()?.secondary).toBe('Last sync · <1s')
+  expect(sign.waitingOnWork()).toBe(true)
+
+  // Display tick at 1 s and Last sync expiry at 1.5 s must not re-query the guard
+  await clock.advance(1_000)
+  expect(guardCalls, 'display tick after hidden-green revalidation must not query guard').toBe(1)
+  expectView(sign.state(), 'checking', 'An item has unsaved changes', ' 1s')
+  expect(sign.state()?.secondary).toBe('Last sync · <1s')
+
+  await clock.advance(500)
+  expect(guardCalls, 'Last sync expiry tick must not query guard').toBe(1)
+  expectView(sign.state(), 'checking', 'An item has unsaved changes', ' 1s')
+  expect(sign.state()?.secondary).toBeUndefined()
+
+  // Clearing the item finishes immediately in green
+  pending = false
+  work.notifyChange()
+  expect(guardCalls).toBe(2)
+  expectView(sign.state(), 'checked', 'Synced in 1s')
+  expect(sign.waitingOnWork()).toBe(false)
+})
+
+test('item wait message: dismissal, escalation, failure priority, and zero extra scans vs generic boolean wait', async () => {
+  // 1. Dismissal of item wait silences 3 s escalation and late green, and press begun on generic wait dismisses item wait in same episode
+  {
+    const clock = createClock()
+    const work = createSyncWorkTracker()
+    let pending: boolean | 'item' = 'item'
+    const sign = createSyncSign({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      online: true,
+      context: LIVE,
+      work,
+      hasPendingWork: () => pending,
+    })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(r0)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    const w = deferred()
+    sign.onWakeStart(w.promise)
+    await clock.advance(SYNC_SIGN_DELAY_MS)
+    const pressStart = sign.state()!
+    expectView(pressStart, 'checking', SYNC_SIGN_TEXT.checking, '')
+
+    // Wake completes onto dirty item -> same episode, text becomes item wait
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    const itemState = sign.state()!
+    expectView(itemState, 'checking', 'An item has unsaved changes', '')
+    expect(itemState.episode).toBe(pressStart.episode)
+
+    // Press begun during generic wait dismisses item wait in same episode
+    sign.dismiss(pressStart)
+    expect(sign.state()).toBeNull()
+
+    // Stays silent past 3 s escalation and silences late green on revert
+    await clock.advance(SYNC_SIGN_UNCONFIRMED_MS)
+    expect(sign.state()).toBeNull()
+    pending = false
+    work.notifyChange()
+    expect(sign.state()).toBeNull()
+  }
+
+  // 2. Failure priority over item wait (direct failure, failed debt at completion, failed debt at hidden-green revalidation, and red dismissal uncovering item wait)
+  {
+    const clock = createClock()
+    const work = createSyncWorkTracker()
+    let pending: boolean | 'item' = 'item'
+    let debt: SyncFailureLabel | null = SYNC_FAILURE_TEXT.save
+    let receipt: Receipt = { n: 0, current: false }
+    const sign = createSyncSign({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      online: true,
+      context: LIVE,
+      work,
+      hasPendingWork: () => pending,
+      readFailedDebt: () => debt,
+    })
+    const nextReceipt = (fromCache: boolean) => {
+      receipt = receiveSnapshot(receipt, fromCache)
+      sign.onReceipt(receipt)
+      return receipt
+    }
+    const r0 = nextReceipt(false)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    // Debt takes priority over 'item' at wake completion
+    const w1 = deferred()
+    sign.onWakeStart(w1.promise)
+    expectView(sign.state(), 'failed', SYNC_FAILURE_TEXT.save)
+    w1.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'failed', SYNC_FAILURE_TEXT.save)
+
+    // Clear debt, dismiss red, verify failure arriving during active item wait overrides it immediately
+    debt = null
+    sign.dismiss(sign.state()!)
+    expect(sign.state()).toBeNull()
+
+    const w2 = deferred()
+    sign.onWakeStart(w2.promise)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(SYNC_SIGN_DELAY_MS)
+    expectView(sign.state(), 'checking', 'An item has unsaved changes', '')
+
+    work.reportFailure(SYNC_FAILURE_TEXT.delete, work.generation())
+    const redDelete = sign.state()!
+    expectView(redDelete, 'failed', SYNC_FAILURE_TEXT.delete)
+
+    // Independent newer receipt under red blocked on dirty item -> dismiss red after 1 s uncovers item wait with preserved elapsed
+    const r1 = nextReceipt(false)
+    sign.onApplied(r1, true)
+    await clock.advance(1_000)
+    expectView(sign.state(), 'failed', SYNC_FAILURE_TEXT.delete)
+    sign.dismiss(redDelete)
+    expectView(sign.state(), 'checking', 'An item has unsaved changes', ' 1s')
+
+    // Return from hidden green with both dirty item and failed debt -> failure wins over item wait
+    pending = false
+    work.notifyChange()
+    expectView(sign.state(), 'checked', 'Synced in 1s')
+    sign.setContext({ eligible: true, visible: false, suppressed: false })
+    pending = 'item'
+    debt = SYNC_FAILURE_TEXT.apply
+    sign.setContext(LIVE)
+    expectView(sign.state(), 'failed', SYNC_FAILURE_TEXT.apply)
+  }
+
+  // 3. Zero extra guard calls for item wording compared with plain boolean wait across ticks and escalation
+  const runWaitCounts = async (reason: true | 'item') => {
+    const clock = createClock()
+    const work = createSyncWorkTracker()
+    let pending: boolean | 'item' = reason
+    let guardCalls = 0
+    const sign = createSyncSign({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      online: true,
+      context: LIVE,
+      work,
+      hasPendingWork: () => {
+        guardCalls++
+        return pending
+      },
+    })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(r0)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    const w = deferred()
+    sign.onWakeStart(w.promise)
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(4_000)
+    const ticksCalls = guardCalls
+    const shownText = sign.state()?.text
+    pending = false
+    work.notifyChange()
+    expect(sign.state()?.kind).toBe('checked')
+    return { ticksCalls, totalCalls: guardCalls, shownText }
+  }
+
+  const withItem = await runWaitCounts('item')
+  const withBool = await runWaitCounts(true)
+  expect(withItem).toEqual({ ticksCalls: 1, totalCalls: 2, shownText: 'An item has unsaved changes' })
+  expect(withBool).toEqual({ ticksCalls: 1, totalCalls: 2, shownText: SYNC_SIGN_TEXT.unconfirmed })
+})

@@ -1595,6 +1595,7 @@
         )
         return false
       }
+      const wasUnsaved = !!(options['skip_save'] ?? this.editing) && syncSign.waitingOnWork() && unsaved(__item)
       if (type.trim()) {
         // typed-block writes run the block primitives over the GRAMMAR VIEW and restore
         // the raw vault_result envelopes (review 149 §2): a malformed candidate can
@@ -1647,6 +1648,7 @@
           onEditorChange(editorText) // item time/text has changed
         })
       )
+      if (options['skip_save'] && wasUnsaved && syncSign.waitingOnWork() && !unsaved(__item)) syncWork.notifyChange()
       return true // the synchronous write path completed: accepted
     }
 
@@ -6016,7 +6018,7 @@
       reloadHolds.size > 0 ||
       hasOwedHiddenState() ||
       (!signedOut && hiddenIngress.gate() !== 'writable') ||
-      (processed && items.some(unsaved)),
+      (processed && items.some(unsaved) ? 'item' : false),
     hasActiveWork: () => !signedOut && hiddenPersistence.isSavingAppState(),
     readFailedDebt: () =>
       !signedOut && hiddenPersistence.hasFailedAppState()
@@ -11301,6 +11303,7 @@
       // do not stack a second delete dialog or delete behind an open modal
       if (deleteConfirmPending || modal.visible()) {
         item.editing = true
+        notifyIfItemClean(item)
         return
       }
       // if this item has items under it in the tree, ask in the app's modal before deleting
@@ -11308,6 +11311,7 @@
       if (descendants.length) {
         item.editing = true
         confirmDeleteWithDescendants(index, { fromEditor: true, descendants })
+        notifyIfItemClean(item)
         return
       }
       // no items under it: preserve existing single-item delete behavior
@@ -11323,6 +11327,7 @@
       if (!deleteItem(index, confirm_delete, confirm_msg)) {
         textArea(item.index)?.focus() // refocus on editor
         item.editing = true
+        notifyIfItemClean(item)
       }
       return // item deleted (or kept open on cancel)
     }
@@ -11419,11 +11424,13 @@
     // );
   }
 
+  function notifyIfItemClean(item) {
+    if (item && syncSign.waitingOnWork() && !unsaved(item)) syncWork.notifyChange()
+  }
+
   function onItemEdited(index: number, text: string) {
     lastEditTime = Date.now()
-    if (!syncSign.waitingOnWork()) return
-    const item = items[index]
-    if (item && !unsaved(item)) syncWork.notifyChange()
+    notifyIfItemClean(items[index])
   }
 
   // `own_editor`: the run was asked for from THIS item's own editor (its edit menu's Run, its Option+Enter):
@@ -11611,6 +11618,7 @@
     const runItem = () => {
       const index = indexFromId.get(item.id)
       if (index === undefined) return // item deleted
+      const wasUnsaved = syncSign.waitingOnWork() && unsaved(item)
       // ONE range for the whole run: the editor's selection as it stands once a held-back remote
       // change is in, by raw characters and with its direction. the run writes the editor twice
       // (the old output cleared, then the new one in), and a range read again at the second write
@@ -11635,6 +11643,7 @@
       followSelection(item, selection)
       lastEditorChangeTime = 0 // force immediate update (editor should not be focused but just in case)
       onEditorChange(editorText) // item time/text has changed
+      if (wasUnsaved && syncSign.waitingOnWork() && !unsaved(item)) syncWork.notifyChange()
       return jsout // can be promise
     }
     // run immediately if touch_first == false OR if item is editing (so touch is redundant)
@@ -11985,6 +11994,8 @@
       } else {
         item.pendingRemoteBase = null
       }
+    } else if (!composing && item.editing) {
+      notifyIfItemClean(item)
     }
   }
 

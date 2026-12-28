@@ -6,6 +6,14 @@ import { createDeleteHoldController, holdOwnerDelete } from '../../src/delete_ho
 import { createSaveTaskCounter } from '../../src/sync_green_diag.js'
 import { hasChangedAttrs } from '../../src/unsaved_list.js'
 import { decideRemoteEditorUpdate } from '../../src/editor_merge.js'
+import lodash from 'lodash'
+import { editInertText } from '../../src/inert.js'
+import { insertZWSP, removeZWSP, zwspOffset } from '../../src/zwsp.js'
+// @ts-expect-error util.js is plain js without a declaration file
+import { blockRegExp } from '../../src/util.js'
+
+;(globalThis as any).window ??= { _shortcut_hosts: [] }
+;(globalThis as any)._ ??= lodash
 import { type HiddenIndex, registerHidden } from '../../src/hidden.js'
 import { createHiddenIngress } from '../../src/hidden_ingress.js'
 import { createRecordAllocator } from '../../src/hidden_listener_records.js'
@@ -325,7 +333,11 @@ function extractCompositionFlushFactory() {
   const start = ROUTE_SOURCE.indexOf('  function applyRemoteToOpenEditor(')
   const end = ROUTE_SOURCE.indexOf('\n  function restoreItemEditor(', start)
   if (start < 0 || end < 0) throw new Error('composition flush block not found in src/routes/index.svelte')
+  const helperStart = ROUTE_SOURCE.indexOf('  function notifyIfItemClean(')
+  const helperEnd = helperStart >= 0 ? ROUTE_SOURCE.indexOf('\n  function onItemEdited(', helperStart) : -1
+  const helperSnippet = helperStart >= 0 && helperEnd > helperStart ? ROUTE_SOURCE.slice(helperStart, helperEnd) + '\n' : ''
   const snippet =
+    helperSnippet +
     ROUTE_SOURCE.slice(start, end) +
     '\nreturn { applyRemoteToOpenEditor, flushPendingRemoteToOpenEditor, onItemCompositionChange }'
   return compileRouteFragment(
@@ -340,6 +352,7 @@ function extractCompositionFlushFactory() {
       'pushController',
       'unsaved',
       'syncWork',
+      'syncSign',
     ],
     snippet,
   )
@@ -680,11 +693,173 @@ function extractSetEditableFactory() {
 }
 
 function extractOnItemEditedFactory() {
-  const start = ROUTE_SOURCE.indexOf('  function onItemEdited(')
+  const helperStart = ROUTE_SOURCE.indexOf('  function notifyIfItemClean(')
+  const start = helperStart >= 0 ? helperStart : ROUTE_SOURCE.indexOf('  function onItemEdited(')
   const end = ROUTE_SOURCE.indexOf('\n  // `own_editor`:', start)
   if (start < 0 || end < 0) throw new Error('onItemEdited not found in src/routes/index.svelte')
   const snippet = ROUTE_SOURCE.slice(start, end) + '\nreturn onItemEdited'
   return compileRouteFragment(['lastEditTime', 'items', 'unsaved', 'syncWork', 'syncSign'], snippet)
+}
+
+function extractOnItemEditingFactory() {
+  const start = ROUTE_SOURCE.indexOf('  function onItemEditing(')
+  const end = ROUTE_SOURCE.indexOf('\n  // WARNING: onItemFocused may NOT be invoked', start)
+  if (start < 0 || end < 0) throw new Error('onItemEditing not found in src/routes/index.svelte')
+  const helperStart = ROUTE_SOURCE.indexOf('  function notifyIfItemClean(')
+  const helperEnd = helperStart >= 0 ? ROUTE_SOURCE.indexOf('\n  function onItemEdited(', helperStart) : -1
+  const helperSnippet = helperStart >= 0 && helperEnd > helperStart ? ROUTE_SOURCE.slice(helperStart, helperEnd) + '\n' : ''
+  const snippet = helperSnippet + ROUTE_SOURCE.slice(start, end) + '\nreturn onItemEditing'
+  return compileRouteFragment(
+    [
+      'items',
+      'indexFromId',
+      'editingItems',
+      'focusedItem',
+      'flushPendingRemoteToOpenEditor',
+      'hasFixedRemovalHold',
+      'blockFixedSave',
+      '_item',
+      'attrNeedsSave',
+      'saveItem',
+      '_modal',
+      'carryInput',
+      'fixed',
+      'textArea',
+      'deleteConfirmPending',
+      'modal',
+      'subtreeDescendants',
+      'confirmDeleteWithDescendants',
+      'deleteItem',
+      'pushController',
+      'lastEditorChangeTime',
+      'onEditorChange',
+      'editorText',
+      'tick',
+      'lastFocusedEditElement',
+      'lastScrollTime',
+      'restoreItemEditor',
+      'selectionOf',
+      'itemTextChanged',
+      'clearRunArtifacts',
+      'appendJSOutput',
+      'lastEditItem',
+      'syncWork',
+      'deferredRemoteChanges',
+      'hasLocalIntent',
+      'scheduleReconcile',
+      'followSelection',
+      'scroller',
+      'focusOnNearestEditingItem',
+      'narrating',
+      'update_dom',
+      'document',
+      'scrollTopOf',
+      'scrollTo',
+      'pageTop',
+      'visualViewport',
+      'unsaved',
+      'syncSign',
+    ],
+    snippet,
+  )
+}
+
+function extractItemWriteFactory() {
+  const start = ROUTE_SOURCE.indexOf("    write(text: string, type: string = '_output', options = {}): boolean {")
+  const end = ROUTE_SOURCE.indexOf('\n    clear(type: string, options) {', start)
+  if (start < 0 || end < 0) throw new Error('write method not found in src/routes/index.svelte')
+  const body =
+    'const obj = {\n' +
+    '  id,\n' +
+    '  get name() { return item(this.id).name ?? "" },\n' +
+    '  get index() { return items.indexOf(item(this.id)) },\n' +
+    '  get text() { return item(this.id).text },\n' +
+    '  get editing() { return !!item(this.id).editing },\n' +
+    '  read_only: false,\n' +
+    '  invalidate_elem_cache: () => {},\n' +
+    ROUTE_SOURCE.slice(start, end) +
+    '\n}\nreturn obj'
+  return compileRouteFragment(
+    [
+      'id',
+      'item',
+      'items',
+      'stringify',
+      'WRITE_CONFIRM_BLOCK_LENGTH',
+      'WRITE_CONFIRM_WHOLE_LENGTH',
+      'confirm',
+      'hasFixedRemovalHold',
+      'editInertText',
+      'removeBlock',
+      'appendBlock',
+      'extractBlock',
+      'saveItem',
+      'writeOpenEditorText',
+      'itemTextChanged',
+      'setTimeout',
+      'carryInput',
+      'lastEditorChangeTime',
+      'onEditorChange',
+      'editorText',
+      'unsaved',
+      'syncWork',
+      'syncSign',
+    ],
+    body,
+  )
+}
+
+function extractRunItemFactory() {
+  const clearStart = ROUTE_SOURCE.indexOf('  function clearRunArtifacts(text: string): string {')
+  const clearEnd = ROUTE_SOURCE.indexOf('\n  function update_dom() {', clearStart)
+  if (clearStart < 0 || clearEnd < 0) throw new Error('clearRunArtifacts not found in src/routes/index.svelte')
+
+  const blockStart = ROUTE_SOURCE.indexOf('  function removeBlock(text: string, type: string) {')
+  const blockEnd = ROUTE_SOURCE.indexOf('\n  function appendBlock(', blockStart)
+  if (blockStart < 0 || blockEnd < 0) throw new Error('removeBlock/clearBlock not found in src/routes/index.svelte')
+
+  const writeEdStart = ROUTE_SOURCE.indexOf('  function writeOpenEditorText(')
+  const writeEdEnd = ROUTE_SOURCE.indexOf('\n  // keeps unsaved typing in an open editor', writeEdStart)
+  if (writeEdStart < 0 || writeEdEnd < 0) throw new Error('writeOpenEditorText not found in src/routes/index.svelte')
+
+  const runStart = ROUTE_SOURCE.indexOf('    const runItem = () => {')
+  const runEnd = ROUTE_SOURCE.indexOf('\n    // run immediately if touch_first == false', runStart)
+  if (runStart < 0 || runEnd < 0) throw new Error('runItem not found in src/routes/index.svelte')
+
+  const snippet = [
+    ROUTE_SOURCE.slice(blockStart, blockEnd),
+    ROUTE_SOURCE.slice(clearStart, clearEnd),
+    ROUTE_SOURCE.slice(writeEdStart, writeEdEnd),
+    ROUTE_SOURCE.slice(runStart, runEnd),
+    'return runItem',
+  ].join('\n')
+
+  return compileRouteFragment(
+    [
+      'blockRegExp',
+      'editInertText',
+      'insertZWSP',
+      'removeZWSP',
+      'zwspOffset',
+      'document',
+      'textArea',
+      'openEditorRange',
+      'item',
+      'indexFromId',
+      'flushPendingRemoteToOpenEditor',
+      'selectionOf',
+      'itemTextChanged',
+      'appendJSOutput',
+      'followSelection',
+      'lastEditorChangeTime',
+      'onEditorChange',
+      'editorText',
+      'unsaved',
+      'syncWork',
+      'syncSign',
+    ],
+    snippet,
+  )
 }
 
 type DeleteOrderCase = {
@@ -4689,6 +4864,7 @@ test('route IME composition-end flush and generation-scoped profile reads (old a
       { onBlockerStateChange: () => {} },
       unsaved,
       trackedWork,
+      h.sign,
     )
 
     item.text = 'B'
@@ -4798,6 +4974,165 @@ test('route IME composition-end flush and generation-scoped profile reads (old a
     }
   }
 })
+
+const COMPOSITION_NO_BASE_CASES = [
+  {
+    name: 'clean restored binding with no pending remote base releases blocked item wait immediately to green',
+    boundAfterEnd: 'A',
+    eventValue: 'A',
+    editingOpen: true,
+    secondBlocker: false,
+    expectNotify: true,
+    expectKindAfter: 'checked' as const,
+  },
+  {
+    name: 'clean restored binding with no pending remote base and second blocker rechecks without early green, then turns green when blocker clears',
+    boundAfterEnd: 'A',
+    eventValue: 'A',
+    editingOpen: true,
+    secondBlocker: true,
+    expectNotify: true,
+    expectKindAfter: 'checking' as const,
+  },
+  {
+    name: 'dirty composition end with no pending remote base keeps item wait with zero notify',
+    boundAfterEnd: 'A draft',
+    eventValue: 'A draft',
+    editingOpen: true,
+    secondBlocker: false,
+    expectNotify: false,
+    expectKindAfter: 'checking' as const,
+  },
+  {
+    name: 'stale teardown value at composition end with open dirty draft is not copied back into item.editorText and keeps item wait',
+    boundAfterEnd: 'A draft',
+    eventValue: 'A',
+    editingOpen: true,
+    secondBlocker: false,
+    expectNotify: false,
+    expectKindAfter: 'checking' as const,
+  },
+  {
+    name: 'deferred composition end after editor closed does not notify on the no-base path',
+    boundAfterEnd: 'A',
+    eventValue: 'A',
+    editingOpen: false,
+    secondBlocker: true,
+    expectNotify: false,
+    expectKindAfter: 'checking' as const,
+  },
+] as const
+
+for (const tc of COMPOSITION_NO_BASE_CASES) {
+  test(`route IME composition-end no-base: ${tc.name}`, async () => {
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    const reloadHolds = new Set<object>()
+    const extraHold = {}
+    if (tc.secondBlocker) reloadHolds.add(extraHold)
+    let workNotices = 0
+    const origNotify = syncWork.notifyChange
+    const trackedWork: SyncWorkTracker = {
+      ...syncWork,
+      notifyChange: () => {
+        workNotices++
+        origNotify()
+      },
+    }
+    const item: any = {
+      id: 'i-ime',
+      editing: true,
+      composing: true,
+      text: 'A',
+      savedText: 'A',
+      editorText: 'A provisional',
+      pendingRemoteBase: null,
+      remoteConflict: false,
+      editable: true,
+      shared: null,
+      attr: { editable: true },
+      savedAttr: { editable: true },
+    }
+    const items = [item]
+    const indexFromId = new Map<string, number>([['i-ime', 0]])
+    const deepEq = (a: any, b: any) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+    const unsaved = (it: any) =>
+      it.text !== it.savedText ||
+      (it.editing && it.editorText != null && removeZWSP(it.editorText) !== removeZWSP(it.text)) ||
+      hasChangedAttrs(it, { readonly: false, fixed: false, equal: deepEq })
+    const history: Array<SyncSignState | null> = []
+    const sign = createRouteSyncSign({
+      clock,
+      syncWork,
+      reloadHolds,
+      items,
+      unsaved,
+      onChange: s => history.push(s),
+    })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(r0)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    const w = deferred<void>()
+    sign.onWakeStart(w.promise)
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(SYNC_SIGN_DELAY_MS)
+    expect(sign.state()?.kind).toBe('checking')
+    expect(sign.state()?.text).toBe(tc.secondBlocker ? SYNC_SIGN_TEXT.checking : 'An item has unsaved changes')
+    expect(sign.waitingOnWork()).toBe(true)
+
+    const fns = extractCompositionFlushFactory()(
+      items,
+      indexFromId,
+      () => null,
+      decideRemoteEditorUpdate,
+      removeZWSP,
+      insertZWSP,
+      (it: any, next: string) => {
+        it.editorText = next
+      },
+      { onBlockerStateChange: () => {} },
+      unsaved,
+      trackedWork,
+      sign,
+    )
+
+    // Model bind:editorText (and optional editor close) before onCompositionChange fires
+    item.editorText = tc.boundAfterEnd
+    item.editing = tc.editingOpen
+    const noticesBefore = workNotices
+    fns.onItemCompositionChange('i-ime', false, tc.eventValue)
+
+    expect(item.composing).toBe(false)
+    expect(item.editorText, 'no-base composition end must not copy event value back over bound editorText').toBe(
+      tc.boundAfterEnd,
+    )
+    expect(workNotices - noticesBefore, 'notify count matches clean open-editor rule').toBe(tc.expectNotify ? 1 : 0)
+    expect(sign.state()?.kind).toBe(tc.expectKindAfter)
+
+    if (tc.expectKindAfter === 'checked') {
+      expect(unsaved(item)).toBe(false)
+      expect(sign.waitingOnWork()).toBe(false)
+      expect(history.filter(s => s?.kind === 'checked')).toHaveLength(1)
+      await clock.advance(SYNC_SIGN_CHECKED_MS)
+      expect(sign.state()).toBeNull()
+    } else {
+      expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+      if (tc.secondBlocker) {
+        reloadHolds.delete(extraHold)
+        syncWork.notifyChange()
+        expect(sign.state()?.kind).toBe('checked')
+        expect(history.filter(s => s?.kind === 'checked')).toHaveLength(1)
+      } else {
+        expect(sign.state()?.text).toBe('An item has unsaved changes')
+        expect(sign.waitingOnWork()).toBe(true)
+      }
+    }
+  })
+}
 
 for (const n of [50, 100, 200] as const) {
   test(`round 59 point 3 [idle enqueue and drain of ${n} hidden stores: zero sign activity queries and separated gate counts]`, async () => {
@@ -5212,3 +5547,1663 @@ test('route scan counts and positive revert controls: 100/200 deferred markers, 
     expect(sign.state()?.kind, 'reverting attribute via real route setter wakes sign to green').toBe('checked')
   }
 })
+
+test('route skipped-save write revert: restoring saved text with skip_save releases blocked sync sign immediately to green', async () => {
+  const makeItemWrite = extractItemWriteFactory()
+  const clock = createClock()
+  const syncWork = createSyncWorkTracker()
+  const item = {
+    id: 'i1',
+    savedId: 'i1',
+    name: '#i1',
+    text: 'A',
+    savedText: 'A',
+    editing: false,
+    editorText: null as string | null,
+    editable: true,
+    shared: null,
+    attr: { editable: true },
+    savedAttr: { editable: true },
+    log: false,
+    time: 0,
+  }
+  const items = [item]
+  const deepEq = (a: any, b: any) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+  const changedAttrs = (it: typeof item) => hasChangedAttrs(it, { readonly: false, fixed: false, equal: deepEq })
+  const unsaved = (it: typeof item) =>
+    it.text !== it.savedText || (it.editing && it.editorText != null && it.editorText !== it.text) || changedAttrs(it)
+  const sign = createRouteSyncSign({ clock, syncWork, items, unsaved })
+  const r0 = receiveSnapshot({ n: 0, current: false }, false)
+  sign.onReceipt(r0)
+  sign.onConfirmed()
+  sign.onApplied(r0, true)
+
+  let saveCalls = 0
+  const proxy = makeItemWrite(
+    item.id,
+    () => item,
+    items,
+    String,
+    256 * 1024,
+    512 * 1024,
+    () => true,
+    () => false,
+    (t: string, fn: (g: string) => string) => fn(t),
+    (t: string) => t,
+    (t: string, _ty: string, b: string) => t + b,
+    () => '',
+    () => {
+      saveCalls++
+    },
+    (it: typeof item, next: string) => {
+      it.editorText = next
+    },
+    () => {},
+    () => {},
+    (fn: () => void) => fn,
+    0,
+    () => {},
+    '',
+    unsaved,
+    syncWork,
+    sign,
+  )
+
+  expect(proxy.write('B', '', { skip_save: true })).toBe(true)
+  expect(saveCalls).toBe(0)
+  expect(item.text).toBe('B')
+  expect(unsaved(item)).toBe(true)
+
+  const w = deferred<void>()
+  sign.onWakeStart(w.promise)
+  w.resolve()
+  await clock.flushMicrotasks()
+  sign.onSnapshotsInSync()
+  await clock.advance(SYNC_SIGN_DELAY_MS)
+  expect(sign.state()?.kind).toBe('checking')
+  expect(sign.waitingOnWork()).toBe(true)
+
+  expect(proxy.write('A', '', { skip_save: true })).toBe(true)
+  expect(saveCalls).toBe(0)
+  expect(item.text).toBe('A')
+  expect(unsaved(item)).toBe(false)
+  expect(sign.state()?.kind, 'restoring saved text with skip_save must release blocked sign immediately to green').toBe(
+    'checked',
+  )
+  expect(sign.waitingOnWork()).toBe(false)
+
+  await clock.advance(SYNC_SIGN_CHECKED_MS)
+  expect(sign.state()).toBeNull()
+})
+
+test('route skipped-save write controls: clean-to-clean and dirty-to-dirty skip_save writes do not re-scan, while implicit skip_save in open editor releases on clean revert', async () => {
+  const makeItemWrite = extractItemWriteFactory()
+
+  const makeProxy = (
+    item: any,
+    items: any[],
+    unsaved: (it: any) => boolean,
+    syncWork: SyncWorkTracker,
+    sign: ReturnType<typeof createSyncSign>,
+    onSave: () => void,
+  ) =>
+    makeItemWrite(
+      item.id,
+      () => item,
+      items,
+      String,
+      256 * 1024,
+      512 * 1024,
+      () => true,
+      () => false,
+      (t: string, fn: (g: string) => string) => fn(t),
+      (t: string) => t,
+      (t: string, _ty: string, b: string) => t + b,
+      () => '',
+      onSave,
+      (it: any, next: string) => {
+        it.editorText = next
+      },
+      () => {},
+      () => {},
+      (fn: () => void) => fn,
+      0,
+      () => {},
+      '',
+      unsaved,
+      syncWork,
+      sign,
+    )
+
+  // Control 1: clean -> clean skip_save write under reload hold does not notify or re-scan
+  {
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    const reloadHolds = new Set<object>([{}])
+    let guardCalls = 0
+    const item = {
+      id: 'i1',
+      name: '#i1',
+      text: 'A',
+      savedText: 'A',
+      editing: false,
+      editorText: null as string | null,
+      editable: true,
+      shared: null,
+      attr: { editable: true },
+      savedAttr: { editable: true },
+      log: false,
+      time: 0,
+    }
+    const items = [item]
+    const deepEq = (a: any, b: any) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+    const unsaved = (it: typeof item) =>
+      it.text !== it.savedText || hasChangedAttrs(it, { readonly: false, fixed: false, equal: deepEq })
+    const sign = createRouteSyncSign({
+      clock,
+      syncWork,
+      reloadHolds,
+      items,
+      unsaved,
+      onGuardCheck: () => {
+        guardCalls++
+      },
+    })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(r0)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    const w = deferred<void>()
+    sign.onWakeStart(w.promise)
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(SYNC_SIGN_DELAY_MS)
+    expect(sign.state()?.kind).toBe('checking')
+    expect(sign.waitingOnWork()).toBe(true)
+
+    guardCalls = 0
+    const proxy = makeProxy(item, items, unsaved, syncWork, sign, () => {})
+    expect(proxy.write('A', '', { skip_save: true })).toBe(true)
+    expect(guardCalls, 'clean-to-clean skip_save write must not trigger guard re-scan').toBe(0)
+    expect(sign.state()?.kind).toBe('checking')
+  }
+
+  // Control 2: dirty -> still-dirty skip_save write does not notify or re-scan
+  {
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    let guardCalls = 0
+    const item = {
+      id: 'i1',
+      name: '#i1',
+      text: 'B',
+      savedText: 'A',
+      editing: false,
+      editorText: null as string | null,
+      editable: true,
+      shared: null,
+      attr: { editable: true },
+      savedAttr: { editable: true },
+      log: false,
+      time: 0,
+    }
+    const items = [item]
+    const deepEq = (a: any, b: any) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+    const unsaved = (it: typeof item) =>
+      it.text !== it.savedText || hasChangedAttrs(it, { readonly: false, fixed: false, equal: deepEq })
+    const sign = createRouteSyncSign({
+      clock,
+      syncWork,
+      items,
+      unsaved,
+      onGuardCheck: () => {
+        guardCalls++
+      },
+    })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(r0)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    const w = deferred<void>()
+    sign.onWakeStart(w.promise)
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(SYNC_SIGN_DELAY_MS)
+    expect(sign.state()?.kind).toBe('checking')
+    expect(sign.waitingOnWork()).toBe(true)
+
+    guardCalls = 0
+    const proxy = makeProxy(item, items, unsaved, syncWork, sign, () => {})
+    expect(proxy.write('C', '', { skip_save: true })).toBe(true)
+    expect(guardCalls, 'dirty-to-dirty skip_save write must not trigger guard re-scan').toBe(0)
+    expect(sign.state()?.kind).toBe('checking')
+  }
+
+  // Control 3: implicit skip_save when item.editing is true updates editorText and releases to green on clean revert
+  {
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    const item = {
+      id: 'i1',
+      name: '#i1',
+      text: 'A',
+      savedText: 'A',
+      editing: true,
+      editorText: 'draft',
+      editable: true,
+      shared: null,
+      attr: { editable: true },
+      savedAttr: { editable: true },
+      log: false,
+      time: 0,
+    }
+    const items = [item]
+    const deepEq = (a: any, b: any) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+    const unsaved = (it: typeof item) =>
+      it.text !== it.savedText ||
+      (it.editing && it.editorText != null && it.editorText !== it.text) ||
+      hasChangedAttrs(it, { readonly: false, fixed: false, equal: deepEq })
+    const sign = createRouteSyncSign({ clock, syncWork, items, unsaved })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(r0)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    const w = deferred<void>()
+    sign.onWakeStart(w.promise)
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(SYNC_SIGN_DELAY_MS)
+    expect(sign.state()?.kind).toBe('checking')
+    expect(sign.waitingOnWork()).toBe(true)
+
+    let saveCalls = 0
+    const proxy = makeProxy(item, items, unsaved, syncWork, sign, () => {
+      saveCalls++
+    })
+    expect(proxy.write('A', '')).toBe(true)
+    expect(saveCalls).toBe(0)
+    expect(item.editorText).toBe('A')
+    expect(unsaved(item)).toBe(false)
+    expect(sign.state()?.kind, 'implicit skip_save write in open editor releases blocked sign to green').toBe('checked')
+  }
+})
+
+test('item wait message: draft, attribute, and skipped-save reverts, and two dirty items cleared one by one', async () => {
+  const makeOnItemEdited = extractOnItemEditedFactory()
+  const makeEditableObj = extractSetEditableFactory()
+  const makeItemWrite = extractItemWriteFactory()
+
+  const makeProxy = (
+    item: any,
+    items: any[],
+    unsaved: (it: any) => boolean,
+    syncWork: SyncWorkTracker,
+    sign: ReturnType<typeof createSyncSign>,
+  ) =>
+    makeItemWrite(
+      item.id,
+      () => item,
+      items,
+      String,
+      256 * 1024,
+      512 * 1024,
+      () => true,
+      () => false,
+      (t: string, fn: (g: string) => string) => fn(t),
+      (t: string) => t,
+      (t: string, _ty: string, b: string) => t + b,
+      () => '',
+      () => {},
+      (it: any, next: string) => {
+        it.editorText = next
+      },
+      () => {},
+      () => {},
+      (fn: () => void) => fn,
+      0,
+      () => {},
+      '',
+      unsaved,
+      syncWork,
+      sign,
+    )
+
+  const deepEq = (a: any, b: any) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+  const makeItem = (id: string, text = 'A') => ({
+    id,
+    savedId: id,
+    name: `#${id}`,
+    text,
+    savedText: text,
+    editing: false,
+    editorText: null as string | null,
+    editable: true,
+    shared: null,
+    attr: { editable: true },
+    savedAttr: { editable: true },
+    log: false,
+    time: 0,
+  })
+  const changedAttrs = (it: ReturnType<typeof makeItem>) =>
+    hasChangedAttrs(it, { readonly: false, fixed: false, equal: deepEq })
+  const unsaved = (it: ReturnType<typeof makeItem>) =>
+    it.text !== it.savedText || (it.editing && it.editorText != null && it.editorText !== it.text) || changedAttrs(it)
+
+  // 1a. Draft revert via real route onItemEdited (through 3 s yellow escalation)
+  {
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    const item = makeItem('i1', 'saved')
+    item.editing = true
+    item.editorText = 'draft'
+    const items = [item]
+    const history: Array<SyncSignState | null> = []
+    const sign = createRouteSyncSign({ clock, syncWork, items, unsaved, onChange: s => history.push(s) })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(r0)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    const w = deferred<void>()
+    sign.onWakeStart(w.promise)
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(SYNC_SIGN_DELAY_MS)
+    expect(sign.state()?.kind).toBe('checking')
+    expect(sign.state()?.text).toBe('An item has unsaved changes')
+    expect(sign.waitingOnWork()).toBe(true)
+    expect(typeof sign.waitingOnWork()).toBe('boolean')
+
+    await clock.advance(SYNC_SIGN_UNCONFIRMED_MS - SYNC_SIGN_DELAY_MS)
+    expect(sign.state()?.kind).toBe('unconfirmed')
+    expect(sign.state()?.text).toBe('An item has unsaved changes')
+    expect(sign.state()?.elapsed).toBe(' 3s')
+    expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+
+    const onItemEdited = makeOnItemEdited(0, items, unsaved, syncWork, sign)
+    item.editorText = 'saved'
+    onItemEdited(0, 'saved')
+    expect(sign.state()?.kind).toBe('checked')
+    expect(sign.state()?.text).toBe('Synced in 3s')
+    expect(sign.waitingOnWork()).toBe(false)
+    expect(history.filter(s => s?.kind === 'checked')).toHaveLength(1)
+  }
+
+  // 1b. Attribute revert via real route set editable
+  {
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    const item = makeItem('i1', 'saved')
+    const items = [item]
+    const sign = createRouteSyncSign({ clock, syncWork, items, unsaved })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(r0)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    const editableProxy = makeEditableObj('i1', () => {}, () => item, items, changedAttrs, syncWork, sign)
+    editableProxy.editable = false
+    const w = deferred<void>()
+    sign.onWakeStart(w.promise)
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(SYNC_SIGN_DELAY_MS)
+    expect(sign.state()?.kind).toBe('checking')
+    expect(sign.state()?.text).toBe('An item has unsaved changes')
+    expect(sign.waitingOnWork()).toBe(true)
+
+    editableProxy.editable = true
+    expect(sign.state()?.kind).toBe('checked')
+    expect(sign.waitingOnWork()).toBe(false)
+  }
+
+  // 1c. Skipped-save revert via real route write(..., { skip_save: true })
+  {
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    const item = makeItem('i1', 'A')
+    const items = [item]
+    const sign = createRouteSyncSign({ clock, syncWork, items, unsaved })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(r0)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    const proxy = makeProxy(item, items, unsaved, syncWork, sign)
+    expect(proxy.write('B', '', { skip_save: true })).toBe(true)
+    const w = deferred<void>()
+    sign.onWakeStart(w.promise)
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(SYNC_SIGN_DELAY_MS)
+    expect(sign.state()?.kind).toBe('checking')
+    expect(sign.state()?.text).toBe('An item has unsaved changes')
+    expect(sign.waitingOnWork()).toBe(true)
+
+    expect(proxy.write('A', '', { skip_save: true })).toBe(true)
+    expect(sign.state()?.kind).toBe('checked')
+    expect(sign.waitingOnWork()).toBe(false)
+  }
+
+  // 1d. Two dirty items: clear the first -> stays on item wait with zero early green; clear the last -> green
+  {
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    const item1 = makeItem('i1', 'A1')
+    item1.editing = true
+    item1.editorText = 'draft1'
+    const item2 = makeItem('i2', 'A2')
+    const items = [item1, item2]
+    const history: Array<SyncSignState | null> = []
+    const sign = createRouteSyncSign({ clock, syncWork, items, unsaved, onChange: s => history.push(s) })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(r0)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    const proxy2 = makeProxy(item2, items, unsaved, syncWork, sign)
+    expect(proxy2.write('B2', '', { skip_save: true })).toBe(true)
+
+    const w = deferred<void>()
+    sign.onWakeStart(w.promise)
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(SYNC_SIGN_DELAY_MS)
+    expect(sign.state()?.kind).toBe('checking')
+    expect(sign.state()?.text).toBe('An item has unsaved changes')
+
+    // Clear first dirty item -> still blocked on second item with same wording and zero early green
+    const onItemEdited = makeOnItemEdited(0, items, unsaved, syncWork, sign)
+    item1.editorText = 'A1'
+    onItemEdited(0, 'A1')
+    expect(sign.state()?.kind).toBe('checking')
+    expect(sign.state()?.text).toBe('An item has unsaved changes')
+    expect(sign.waitingOnWork()).toBe(true)
+    expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+
+    // Clear last dirty item -> immediate green
+    expect(proxy2.write('A2', '', { skip_save: true })).toBe(true)
+    expect(sign.state()?.kind).toBe('checked')
+    expect(sign.waitingOnWork()).toBe(false)
+    expect(history.filter(s => s?.kind === 'checked')).toHaveLength(1)
+  }
+})
+
+test('item wait message: reload hold plus draft in both release orders keeps generic while hold wins with zero early green', async () => {
+  const makeOnItemEdited = extractOnItemEditedFactory()
+  const deepEq = (a: any, b: any) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+
+  for (const order of ['hold-first', 'draft-first'] as const) {
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    const reloadHolds = new Set<object>()
+    const hold = {}
+    reloadHolds.add(hold)
+    let itemChecks = 0
+    const item = {
+      id: 'i1',
+      text: 'saved',
+      savedText: 'saved',
+      editing: true,
+      editorText: 'draft',
+      editable: true,
+      shared: null,
+      attr: { editable: true },
+      savedAttr: { editable: true },
+    }
+    const items = [item]
+    const unsaved = (it: typeof item) => {
+      itemChecks++
+      return (
+        it.text !== it.savedText ||
+        (it.editing && it.editorText != null && it.editorText !== it.text) ||
+        hasChangedAttrs(it, { readonly: false, fixed: false, equal: deepEq })
+      )
+    }
+    const history: Array<SyncSignState | null> = []
+    const sign = createRouteSyncSign({ clock, syncWork, reloadHolds, items, unsaved, onChange: s => history.push(s) })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(r0)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    const w = deferred<void>()
+    sign.onWakeStart(w.promise)
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(1_000)
+    expect(sign.state()?.kind, `${order}: hold wins keeps checking`).toBe('checking')
+    expect(sign.state()?.text, `${order}: hold wins keeps generic Waiting for sync…`).toBe(SYNC_SIGN_TEXT.checking)
+    expect(sign.state()?.elapsed).toBe(' 1s')
+    expect(sign.waitingOnWork()).toBe(true)
+    expect(itemChecks, `${order}: reload hold short-circuits before item scan`).toBe(0)
+    expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+
+    const onItemEdited = makeOnItemEdited(0, items, unsaved, syncWork, sign)
+    if (order === 'hold-first') {
+      reloadHolds.delete(hold)
+      syncWork.notifyChange()
+      expect(sign.state()?.kind, 'hold-first: draft still holds checking').toBe('checking')
+      expect(sign.state()?.text, 'hold-first: after hold releases, draft promotes message to item wait').toBe(
+        'An item has unsaved changes',
+      )
+      expect(sign.state()?.elapsed, 'hold-first: elapsed time preserved across wording change').toBe(' 1s')
+      expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+
+      item.editorText = 'saved'
+      onItemEdited(0, 'saved')
+      expect(sign.state()?.kind).toBe('checked')
+      expect(sign.state()?.text).toBe('Synced in 1s')
+      expect(history.filter(s => s?.kind === 'checked')).toHaveLength(1)
+    } else {
+      item.editorText = 'saved'
+      onItemEdited(0, 'saved')
+      expect(sign.state()?.kind, 'draft-first: reload hold still holds checking').toBe('checking')
+      expect(sign.state()?.text, 'draft-first: stays generic Waiting for sync… while hold remains').toBe(
+        SYNC_SIGN_TEXT.checking,
+      )
+      expect(sign.state()?.elapsed).toBe(' 1s')
+      expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+
+      reloadHolds.delete(hold)
+      syncWork.notifyChange()
+      expect(sign.state()?.kind).toBe('checked')
+      expect(sign.state()?.text).toBe('Synced in 1s')
+      expect(history.filter(s => s?.kind === 'checked')).toHaveLength(1)
+    }
+  }
+})
+
+test('item wait message: route guard counts zero extra item comparisons vs generic wait across display ticks and 3 s escalation', async () => {
+  const makeOnItemEdited = extractOnItemEditedFactory()
+  const deepEq = (a: any, b: any) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+
+  const runScenario = async (mode: 'item-words' | 'plain-boolean' | 'reload-hold') => {
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    const reloadHolds = new Set<object>()
+    const hold = {}
+    if (mode === 'reload-hold') reloadHolds.add(hold)
+    let guardCalls = 0
+    let itemComparisons = 0
+    const dirtyLast = mode !== 'reload-hold'
+    const items = Array.from({ length: 50 }, (_, i) => ({
+      id: `item-${i}`,
+      text: `body-${i}`,
+      savedText: `body-${i}`,
+      editing: i === 49 && dirtyLast,
+      editorText: i === 49 && dirtyLast ? 'dirty-last' : (null as string | null),
+      editable: true,
+      shared: null,
+      attr: { editable: true },
+      savedAttr: { editable: true },
+    }))
+    const unsaved = (it: (typeof items)[number]) => {
+      itemComparisons++
+      return (
+        it.text !== it.savedText ||
+        (it.editing && it.editorText != null && it.editorText !== it.text) ||
+        hasChangedAttrs(it, { readonly: false, fixed: false, equal: deepEq })
+      )
+    }
+    const sign =
+      mode === 'plain-boolean'
+        ? makeRouteSyncSign(
+            (deps: any) =>
+              createSyncSign({
+                ...deps,
+                now: clock.now,
+                setTimer: clock.setTimer,
+                clearTimer: clock.clearTimer,
+                online: true,
+                context: LIVE,
+                hasPendingWork: () => {
+                  guardCalls++
+                  return Boolean(deps.hasPendingWork())
+                },
+                onChange: () => {},
+              }),
+            false,
+            { onLine: true },
+            { visibilityState: 'visible' },
+            syncWork,
+            0,
+            new Map<string, number>(),
+            createBlindFailureTracker(),
+            () => false,
+            { hasUnsettled: () => false },
+            reloadHolds,
+            () => false,
+            true,
+            items,
+            unsaved,
+            false,
+            false,
+            { owesAppState: () => false, hasFailedAppState: () => false, isSavingAppState: () => false },
+            createHiddenIngress(),
+            { hasFailedDebt: () => false },
+            SYNC_FAILURE_TEXT,
+            DEFERRED_APPLY_FAILED,
+            null,
+            () => {},
+            { now: clock.now },
+            clock.setTimer,
+            clock.clearTimer,
+          )
+        : createRouteSyncSign({
+            clock,
+            syncWork,
+            reloadHolds,
+            items,
+            unsaved,
+            onGuardCheck: () => {
+              guardCalls++
+            },
+          })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(r0)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    const w = deferred<void>()
+    sign.onWakeStart(w.promise)
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    const afterWake = { guardCalls, itemComparisons }
+
+    await clock.advance(SYNC_SIGN_DELAY_MS)
+    const at500msText = sign.state()?.text
+    await clock.advance(3_500)
+    const at4sKind = sign.state()?.kind
+    const at4sText = sign.state()?.text
+    const afterTicks = { guardCalls, itemComparisons }
+
+    if (mode === 'reload-hold') {
+      reloadHolds.delete(hold)
+      syncWork.notifyChange()
+    } else {
+      const onItemEdited = makeOnItemEdited(49, items, unsaved, syncWork, sign)
+      items[49].editorText = 'body-49'
+      onItemEdited(49, 'body-49')
+    }
+    expect(sign.state()?.kind).toBe('checked')
+    const afterClear = { guardCalls, itemComparisons }
+    return { afterWake, at500msText, at4sKind, at4sText, afterTicks, afterClear }
+  }
+
+  const withWords = await runScenario('item-words')
+  const withoutWords = await runScenario('plain-boolean')
+  const holdRun = await runScenario('reload-hold')
+
+  expect(withWords.at500msText).toBe('An item has unsaved changes')
+  expect(withWords.at4sKind).toBe('unconfirmed')
+  expect(withWords.at4sText).toBe('An item has unsaved changes')
+  expect(withoutWords.at500msText).toBe(SYNC_SIGN_TEXT.checking)
+  expect(withoutWords.at4sKind).toBe('unconfirmed')
+  expect(withoutWords.at4sText).toBe(SYNC_SIGN_TEXT.unconfirmed)
+  expect(holdRun.at500msText).toBe(SYNC_SIGN_TEXT.checking)
+
+  // Identical guard calls and item comparisons with vs without the item words (zero added scans)
+  expect(withWords.afterWake).toEqual({ guardCalls: 1, itemComparisons: 50 })
+  expect(withWords.afterTicks).toEqual({ guardCalls: 1, itemComparisons: 50 })
+  expect(withWords.afterClear).toEqual({ guardCalls: 2, itemComparisons: 101 })
+  expect(withoutWords.afterWake).toEqual(withWords.afterWake)
+  expect(withoutWords.afterTicks).toEqual(withWords.afterTicks)
+  expect(withoutWords.afterClear).toEqual(withWords.afterClear)
+  expect(holdRun.afterWake).toEqual({ guardCalls: 1, itemComparisons: 0 })
+  expect(holdRun.afterTicks).toEqual({ guardCalls: 1, itemComparisons: 0 })
+  expect(holdRun.afterClear).toEqual({ guardCalls: 2, itemComparisons: 50 })
+})
+
+test('round 61 fast test: no-wake two-delete drain guard stays silent through ordinary receipt, 600 ms wait, and surviving delete release, then earns green on the next slow check', async () => {
+  const h = createRealHarness()
+  const delA = deferred<void>()
+  const delB = deferred<void>()
+  h.startOwnerDelete(() => delA.promise, () => {}, () => {}, 'item-a', '#a')
+  h.startOwnerDelete(() => delB.promise, () => {}, () => {}, 'item-b', '#b')
+
+  // No wake pending: fail delete A -> red -> dismiss red while delete B is still active
+  delA.reject(new Error('denied-a'))
+  await h.clock.flushMicrotasks()
+  const redState = h.sign.state()!
+  expect(redState.kind).toBe('failed')
+  expect(redState.text).toBe(SYNC_FAILURE_TEXT.delete)
+  h.sign.dismiss(redState)
+  expect(h.sign.state()).toBeNull()
+
+  // Apply an ordinary clean receipt while delete B is still draining, wait 600 ms, then finish delete B
+  h.applyClean()
+  expect(h.sign.state(), 'ordinary receipt during surviving delete drain stays silent').toBeNull()
+  await h.clock.advance(600)
+  expect(h.sign.state(), '600 ms wait during surviving delete drain stays silent').toBeNull()
+  expect(h.history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+
+  delB.resolve()
+  await h.clock.flushMicrotasks()
+  expect(h.deleteHolds.hasUnsettled()).toBe(false)
+  expect(h.sign.state(), 'releasing surviving delete after dismissed failure must not flash green').toBeNull()
+  expect(h.history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+
+  // Next slow check (no wake) must show waiting and earn green on clean apply
+  const heldReceipt = h.nextReceipt(false)
+  await h.clock.advance(600)
+  expect(h.sign.state()?.kind).toBe('checking')
+  expect(h.sign.state()?.text).toBe(SYNC_SIGN_TEXT.checking)
+  h.sign.onApplied(heldReceipt, true)
+  expect(h.sign.state()?.kind).toBe('checked')
+  expect(h.sign.state()?.text).toBe('Synced in <1s')
+  expect(h.history.filter(s => s?.kind === 'checked')).toHaveLength(1)
+  await h.clock.advance(SYNC_SIGN_CHECKED_MS)
+  expect(h.sign.state()).toBeNull()
+})
+
+test('round 59 fast test: 200 fast clean receipts over 200 items stay within upper bounds under visible red (zero without red) with a last-item veto control', async () => {
+  const makeOnItemEdited = extractOnItemEditedFactory()
+  const deepEq = (a: any, b: any) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+
+  const runFastReceipts = (withRed: boolean) => {
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    let guardCalls = 0
+    let itemComparisons = 0
+    const items = Array.from({ length: 200 }, (_, i) => ({
+      id: `item-${i}`,
+      text: `body-${i}`,
+      savedText: `body-${i}`,
+      editing: false,
+      editorText: null as string | null,
+      editable: true,
+      shared: null,
+      attr: { editable: true },
+      savedAttr: { editable: true },
+    }))
+    const unsaved = (it: (typeof items)[number]) => {
+      itemComparisons++
+      return (
+        it.text !== it.savedText ||
+        (it.editing && it.editorText != null && it.editorText !== it.text) ||
+        hasChangedAttrs(it, { readonly: false, fixed: false, equal: deepEq })
+      )
+    }
+    const sign = createRouteSyncSign({
+      clock,
+      syncWork,
+      items,
+      unsaved,
+      onGuardCheck: () => {
+        guardCalls++
+      },
+    })
+    let receipt = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(receipt)
+    sign.onConfirmed()
+    sign.onApplied(receipt, true)
+
+    if (withRed) {
+      syncWork.reportFailure(SYNC_FAILURE_TEXT.delete, syncWork.generation())
+      expect(sign.state()?.kind).toBe('failed')
+    }
+
+    guardCalls = 0
+    itemComparisons = 0
+    for (let i = 0; i < 200; i++) {
+      receipt = receiveSnapshot(receipt, false)
+      sign.onReceipt(receipt)
+      sign.onApplied(receipt, true)
+    }
+    return { guardCalls, itemComparisons, kind: sign.state()?.kind ?? null }
+  }
+
+  const withoutRed = runFastReceipts(false)
+  const underRed = runFastReceipts(true)
+
+  expect(withoutRed, '200 fast clean receipts without visible red perform zero guard/item checks').toEqual({
+    guardCalls: 0,
+    itemComparisons: 0,
+    kind: null,
+  })
+  expect(underRed.kind).toBe('failed')
+  expect(underRed.guardCalls, 'guard calls under visible red stay within 200 upper bound').toBeLessThanOrEqual(200)
+  expect(
+    underRed.itemComparisons,
+    'item comparisons under visible red stay within 40,000 upper bound',
+  ).toBeLessThanOrEqual(40_000)
+
+  // Last-item veto control: dirty 200th item under visible red keeps the newer check unretired and preserves its clock across dismissal
+  {
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    const history: Array<SyncSignState | null> = []
+    const items = Array.from({ length: 200 }, (_, i) => ({
+      id: `item-${i}`,
+      text: `body-${i}`,
+      savedText: `body-${i}`,
+      editing: i === 199,
+      editorText: i === 199 ? 'dirty-last-item' : (null as string | null),
+      editable: true,
+      shared: null,
+      attr: { editable: true },
+      savedAttr: { editable: true },
+    }))
+    const unsaved = (it: (typeof items)[number]) =>
+      it.text !== it.savedText ||
+      (it.editing && it.editorText != null && it.editorText !== it.text) ||
+      hasChangedAttrs(it, { readonly: false, fixed: false, equal: deepEq })
+    const sign = createRouteSyncSign({ clock, syncWork, items, unsaved, onChange: s => history.push(s) })
+    let receipt = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(receipt)
+    sign.onConfirmed()
+    sign.onApplied(receipt, true)
+
+    syncWork.reportFailure(SYNC_FAILURE_TEXT.delete, syncWork.generation())
+    const redState = sign.state()!
+    expect(redState.kind).toBe('failed')
+
+    // Ordinary clean receipt arrives under red; dirty 200th item vetoes retiring this check
+    receipt = receiveSnapshot(receipt, false)
+    sign.onReceipt(receipt)
+    sign.onApplied(receipt, true)
+    await clock.advance(1_200)
+    expect(sign.state()?.kind).toBe('failed')
+    expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+
+    // Dismissing red must NOT lose the blocked check or its 1.2 s clock
+    sign.dismiss(redState)
+    expect(sign.state()?.kind).toBe('checking')
+    expect(sign.state()?.text).toBe('An item has unsaved changes')
+    expect(sign.state()?.elapsed).toBe(' 1s')
+    expect(sign.waitingOnWork()).toBe(true)
+
+    // Clearing the 200th item finishes with the preserved 1 s clock
+    const onItemEdited = makeOnItemEdited(199, items, unsaved, syncWork, sign)
+    items[199].editorText = 'body-199'
+    onItemEdited(199, 'body-199')
+    expect(sign.state()?.kind).toBe('checked')
+    expect(sign.state()?.text).toBe('Synced in 1s')
+    expect(sign.waitingOnWork()).toBe(false)
+    expect(history.filter(s => s?.kind === 'checked')).toHaveLength(1)
+  }
+})
+
+test('route runItem open-editor revert (log block): clearing a draft _log block restores saved text and releases blocked item wait to green', async () => {
+  const makeRunItem = extractRunItemFactory()
+  const clock = createClock()
+  const syncWork = createSyncWorkTracker()
+  const saved = '#note'
+  const draft = '#note\n```_log\nx\n```'
+  const item = {
+    id: 'i1',
+    savedId: 'i1',
+    name: '#note',
+    text: saved,
+    savedText: saved,
+    editing: true,
+    editorText: insertZWSP(draft),
+    editable: true,
+    shared: null,
+    attr: { editable: true },
+    savedAttr: { editable: true },
+    runnable: false,
+    time: 0,
+  }
+  const items = [item]
+  const indexFromId = new Map<string, number>([[item.id, 0]])
+  const deepEq = (a: any, b: any) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+  const editorUnsaved = (it: typeof item) =>
+    it.editing && it.editorText != null && removeZWSP(it.editorText) !== removeZWSP(it.text)
+  const unsaved = (it: typeof item) =>
+    it.text !== it.savedText ||
+    editorUnsaved(it) ||
+    hasChangedAttrs(it, { readonly: false, fixed: false, equal: deepEq })
+  const history: Array<SyncSignState | null> = []
+  const sign = createRouteSyncSign({ clock, syncWork, items, unsaved, onChange: s => history.push(s) })
+  const r0 = receiveSnapshot({ n: 0, current: false }, false)
+  sign.onReceipt(r0)
+  sign.onConfirmed()
+  sign.onApplied(r0, true)
+
+  const w = deferred<void>()
+  sign.onWakeStart(w.promise)
+  w.resolve()
+  await clock.flushMicrotasks()
+  sign.onSnapshotsInSync()
+  await clock.advance(SYNC_SIGN_DELAY_MS)
+  expect(sign.state()?.kind).toBe('checking')
+  expect(sign.state()?.text).toBe('An item has unsaved changes')
+  expect(sign.waitingOnWork()).toBe(true)
+  expect(unsaved(item)).toBe(true)
+  expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+
+  const runItem = makeRunItem(
+    blockRegExp,
+    editInertText,
+    insertZWSP,
+    removeZWSP,
+    zwspOffset,
+    { activeElement: null },
+    () => null,
+    () => ({ start: 0, end: 0, dir: 'none' }),
+    item,
+    indexFromId,
+    () => {},
+    () => null,
+    () => {},
+    (idx: number) => items[idx].text,
+    () => {},
+    0,
+    () => {},
+    '',
+    unsaved,
+    syncWork,
+    sign,
+  )
+
+  runItem()
+  expect(item.text).toBe(saved)
+  expect(removeZWSP(item.editorText)).toBe(saved)
+  expect(unsaved(item)).toBe(false)
+  expect(sign.state()?.kind, 'clearing draft _log block in runItem must release blocked item wait to green').toBe(
+    'checked',
+  )
+  expect(sign.waitingOnWork()).toBe(false)
+  expect(history.filter(s => s?.kind === 'checked')).toHaveLength(1)
+
+  await clock.advance(SYNC_SIGN_CHECKED_MS)
+  expect(sign.state()).toBeNull()
+})
+
+test('route runItem open-editor revert (empty output block): clearing a draft filling a saved empty _output block restores saved text and releases blocked item wait to green', async () => {
+  const makeRunItem = extractRunItemFactory()
+  const clock = createClock()
+  const syncWork = createSyncWorkTracker()
+  const saved = '#note\n```_output\n```'
+  const draft = '#note\n```_output\ndraft output\n```'
+  const item = {
+    id: 'i1',
+    savedId: 'i1',
+    name: '#note',
+    text: saved,
+    savedText: saved,
+    editing: true,
+    editorText: insertZWSP(draft),
+    editable: true,
+    shared: null,
+    attr: { editable: true },
+    savedAttr: { editable: true },
+    runnable: false,
+    time: 0,
+  }
+  const items = [item]
+  const indexFromId = new Map<string, number>([[item.id, 0]])
+  const deepEq = (a: any, b: any) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+  const editorUnsaved = (it: typeof item) =>
+    it.editing && it.editorText != null && removeZWSP(it.editorText) !== removeZWSP(it.text)
+  const unsaved = (it: typeof item) =>
+    it.text !== it.savedText ||
+    editorUnsaved(it) ||
+    hasChangedAttrs(it, { readonly: false, fixed: false, equal: deepEq })
+  const history: Array<SyncSignState | null> = []
+  const sign = createRouteSyncSign({ clock, syncWork, items, unsaved, onChange: s => history.push(s) })
+  const r0 = receiveSnapshot({ n: 0, current: false }, false)
+  sign.onReceipt(r0)
+  sign.onConfirmed()
+  sign.onApplied(r0, true)
+
+  const w = deferred<void>()
+  sign.onWakeStart(w.promise)
+  w.resolve()
+  await clock.flushMicrotasks()
+  sign.onSnapshotsInSync()
+  await clock.advance(SYNC_SIGN_DELAY_MS)
+  expect(sign.state()?.kind).toBe('checking')
+  expect(sign.state()?.text).toBe('An item has unsaved changes')
+  expect(sign.waitingOnWork()).toBe(true)
+  expect(unsaved(item)).toBe(true)
+  expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+
+  const runItem = makeRunItem(
+    blockRegExp,
+    editInertText,
+    insertZWSP,
+    removeZWSP,
+    zwspOffset,
+    { activeElement: null },
+    () => null,
+    () => ({ start: 0, end: 0, dir: 'none' }),
+    item,
+    indexFromId,
+    () => {},
+    () => null,
+    () => {},
+    (idx: number) => items[idx].text,
+    () => {},
+    0,
+    () => {},
+    '',
+    unsaved,
+    syncWork,
+    sign,
+  )
+
+  runItem()
+  expect(item.text).toBe(saved)
+  expect(removeZWSP(item.editorText)).toBe(saved)
+  expect(unsaved(item)).toBe(false)
+  expect(
+    sign.state()?.kind,
+    'clearing draft inside saved empty _output block in runItem must release blocked item wait to green',
+  ).toBe('checked')
+  expect(sign.waitingOnWork()).toBe(false)
+  expect(history.filter(s => s?.kind === 'checked')).toHaveLength(1)
+
+  await clock.advance(SYNC_SIGN_CHECKED_MS)
+  expect(sign.state()).toBeNull()
+})
+
+test('route runItem open-editor control: keeping a changed heading or regenerating output leaves the item unsaved and keeps the item wait', async () => {
+  const makeRunItem = extractRunItemFactory()
+  const deepEq = (a: any, b: any) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+
+  // Control 1: heading changed as well as draft _log block -> stays unsaved and keeps item wait
+  {
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    const saved = '#note'
+    const draft = '#note edited\n```_log\nx\n```'
+    const item = {
+      id: 'i1',
+      savedId: 'i1',
+      name: '#note',
+      text: saved,
+      savedText: saved,
+      editing: true,
+      editorText: insertZWSP(draft),
+      editable: true,
+      shared: null,
+      attr: { editable: true },
+      savedAttr: { editable: true },
+      runnable: false,
+      time: 0,
+    }
+    const items = [item]
+    const indexFromId = new Map<string, number>([[item.id, 0]])
+    const editorUnsaved = (it: typeof item) =>
+      it.editing && it.editorText != null && removeZWSP(it.editorText) !== removeZWSP(it.text)
+    const unsaved = (it: typeof item) =>
+      it.text !== it.savedText ||
+      editorUnsaved(it) ||
+      hasChangedAttrs(it, { readonly: false, fixed: false, equal: deepEq })
+    const history: Array<SyncSignState | null> = []
+    const sign = createRouteSyncSign({ clock, syncWork, items, unsaved, onChange: s => history.push(s) })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(r0)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    const w = deferred<void>()
+    sign.onWakeStart(w.promise)
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(SYNC_SIGN_DELAY_MS)
+    expect(sign.state()?.kind).toBe('checking')
+    expect(sign.state()?.text).toBe('An item has unsaved changes')
+
+    const runItem = makeRunItem(
+      blockRegExp,
+      editInertText,
+      insertZWSP,
+      removeZWSP,
+      zwspOffset,
+      { activeElement: null },
+      () => null,
+      () => ({ start: 0, end: 0, dir: 'none' }),
+      item,
+      indexFromId,
+      () => {},
+      () => null,
+      () => {},
+      (idx: number) => items[idx].text,
+      () => {},
+      0,
+      () => {},
+      '',
+      unsaved,
+      syncWork,
+      sign,
+    )
+
+    runItem()
+    expect(item.text).toBe('#note edited')
+    expect(removeZWSP(item.editorText)).toBe('#note edited')
+    expect(unsaved(item)).toBe(true)
+    expect(sign.state()?.kind).toBe('checking')
+    expect(sign.state()?.text).toBe('An item has unsaved changes')
+    expect(sign.waitingOnWork()).toBe(true)
+    expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+
+    await clock.advance(5_000)
+    expect(sign.state()?.kind).toBe('unconfirmed')
+    expect(sign.state()?.text).toBe('An item has unsaved changes')
+    expect(sign.waitingOnWork()).toBe(true)
+    expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+  }
+
+  // Control 2: saved empty _output block cleared mid-run then regenerated by appendJSOutput -> final state is dirty,
+  //            so no intermediate check or early green happens between the two editor writes
+  {
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    const saved = '#note\n```_output\n```'
+    const draft = '#note\n```_output\nold\n```'
+    const regenerated = '#note\n```_output\nnew\n```'
+    const item = {
+      id: 'i1',
+      savedId: 'i1',
+      name: '#note',
+      text: saved,
+      savedText: saved,
+      editing: true,
+      editorText: insertZWSP(draft),
+      editable: true,
+      shared: null,
+      attr: { editable: true },
+      savedAttr: { editable: true },
+      runnable: true,
+      time: 0,
+    }
+    const items = [item]
+    const indexFromId = new Map<string, number>([[item.id, 0]])
+    let guardCalls = 0
+    const editorUnsaved = (it: typeof item) =>
+      it.editing && it.editorText != null && removeZWSP(it.editorText) !== removeZWSP(it.text)
+    const unsaved = (it: typeof item) =>
+      it.text !== it.savedText ||
+      editorUnsaved(it) ||
+      hasChangedAttrs(it, { readonly: false, fixed: false, equal: deepEq })
+    const history: Array<SyncSignState | null> = []
+    const sign = createRouteSyncSign({
+      clock,
+      syncWork,
+      items,
+      unsaved,
+      onChange: s => history.push(s),
+      onGuardCheck: () => {
+        guardCalls++
+      },
+    })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(r0)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    const w = deferred<void>()
+    sign.onWakeStart(w.promise)
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(SYNC_SIGN_DELAY_MS)
+    expect(sign.state()?.kind).toBe('checking')
+    expect(sign.state()?.text).toBe('An item has unsaved changes')
+
+    guardCalls = 0
+    const runItem = makeRunItem(
+      blockRegExp,
+      editInertText,
+      insertZWSP,
+      removeZWSP,
+      zwspOffset,
+      { activeElement: null },
+      () => null,
+      () => ({ start: 0, end: 0, dir: 'none' }),
+      item,
+      indexFromId,
+      () => {},
+      () => null,
+      () => {},
+      (idx: number) => {
+        // After clearRunArtifacts + first writeOpenEditorText, item temporarily equals savedText
+        expect(items[idx].text).toBe(saved)
+        expect(removeZWSP(items[idx].editorText)).toBe(saved)
+        items[idx].text = regenerated
+        return regenerated
+      },
+      () => {},
+      0,
+      () => {},
+      '',
+      unsaved,
+      syncWork,
+      sign,
+    )
+
+    runItem()
+    expect(item.text).toBe(regenerated)
+    expect(removeZWSP(item.editorText)).toBe(regenerated)
+    expect(unsaved(item)).toBe(true)
+    expect(guardCalls, 'regenerated output must not trigger an intermediate or premature guard check').toBe(0)
+    expect(sign.state()?.kind).toBe('checking')
+    expect(sign.state()?.text).toBe('An item has unsaved changes')
+    expect(sign.waitingOnWork()).toBe(true)
+    expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+  }
+})
+
+type EditorExitCase = {
+  readonly name: string
+  readonly mode:
+    | 'direct-escape-declined'
+    | 'recursive-discard-declined'
+    | 'refused-delete-dirty-draft'
+    | 'accepted-delete-no-early-green'
+    | 'held-remote-descendants-clean'
+    | 'held-remote-modal-blocked-clean'
+    | 'held-remote-descendants-conflict-dirty'
+  readonly secondBlocker: boolean
+  readonly expectNotify: boolean
+  readonly expectKindAfter: 'checked' | 'checking'
+}
+
+const EDITOR_EXIT_CASES: readonly EditorExitCase[] = [
+  {
+    name: 'direct Escape on saved-space labelled item (declined Delete) releases immediately to green',
+    mode: 'direct-escape-declined',
+    secondBlocker: false,
+    expectNotify: true,
+    expectKindAfter: 'checked',
+  },
+  {
+    name: 'direct Escape on saved-space labelled item (declined Delete) with second blocker rechecks without early green',
+    mode: 'direct-escape-declined',
+    secondBlocker: true,
+    expectNotify: true,
+    expectKindAfter: 'checking',
+  },
+  {
+    name: 'recursive Discard on saved-space labelled item (accept Discard, decline Delete) releases immediately to green',
+    mode: 'recursive-discard-declined',
+    secondBlocker: false,
+    expectNotify: true,
+    expectKindAfter: 'checked',
+  },
+  {
+    name: 'recursive Discard on saved-space labelled item (accept Discard, decline Delete) with second blocker rechecks without early green',
+    mode: 'recursive-discard-declined',
+    secondBlocker: true,
+    expectNotify: true,
+    expectKindAfter: 'checking',
+  },
+  {
+    name: 'refused delete retaining a dirty draft keeps editing true, stays on item wait, and notifies nothing',
+    mode: 'refused-delete-dirty-draft',
+    secondBlocker: false,
+    expectNotify: false,
+    expectKindAfter: 'checking',
+  },
+  {
+    name: 'accepted real delete on saved-space labelled item never flashes green before deleteItem decides',
+    mode: 'accepted-delete-no-early-green',
+    secondBlocker: false,
+    expectNotify: false,
+    expectKindAfter: 'checking',
+  },
+  {
+    name: 'held remote update flushed on Delete with descendants dialog cancelled releases immediately to green',
+    mode: 'held-remote-descendants-clean',
+    secondBlocker: false,
+    expectNotify: true,
+    expectKindAfter: 'checked',
+  },
+  {
+    name: 'held remote update flushed on Delete with descendants dialog cancelled and second blocker rechecks without early green',
+    mode: 'held-remote-descendants-clean',
+    secondBlocker: true,
+    expectNotify: true,
+    expectKindAfter: 'checking',
+  },
+  {
+    name: 'held remote update flushed on Delete behind open modal (modal.visible) releases immediately to green',
+    mode: 'held-remote-modal-blocked-clean',
+    secondBlocker: false,
+    expectNotify: true,
+    expectKindAfter: 'checked',
+  },
+  {
+    name: 'held remote update flushed on Delete behind open modal with second blocker rechecks without early green',
+    mode: 'held-remote-modal-blocked-clean',
+    secondBlocker: true,
+    expectNotify: true,
+    expectKindAfter: 'checking',
+  },
+  {
+    name: 'held remote update with conflicting dirty draft flushed on Delete with descendants dialog keeps item wait with zero notify',
+    mode: 'held-remote-descendants-conflict-dirty',
+    secondBlocker: false,
+    expectNotify: false,
+    expectKindAfter: 'checking',
+  },
+]
+
+for (const tc of EDITOR_EXIT_CASES) {
+  test(`route onItemEditing exit table: ${tc.name}`, async () => {
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    const reloadHolds = new Set<object>()
+    const extraHold = {}
+    if (tc.secondBlocker) reloadHolds.add(extraHold)
+    let workNotices = 0
+    const origNotify = syncWork.notifyChange
+    const trackedWork: SyncWorkTracker = {
+      ...syncWork,
+      notifyChange: () => {
+        workNotices++
+        origNotify()
+      },
+    }
+
+    const deepEq = (a: any, b: any) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+    const unsaved = (it: any) =>
+      it.text !== it.savedText ||
+      (it.editing && it.editorText != null && removeZWSP(it.editorText) !== removeZWSP(it.text)) ||
+      hasChangedAttrs(it, { readonly: false, fixed: false, equal: deepEq })
+
+    const isSpaceCase =
+      tc.mode === 'direct-escape-declined' ||
+      tc.mode === 'recursive-discard-declined' ||
+      tc.mode === 'accepted-delete-no-early-green'
+    const isHeldRemoteCase =
+      tc.mode === 'held-remote-descendants-clean' ||
+      tc.mode === 'held-remote-modal-blocked-clean' ||
+      tc.mode === 'held-remote-descendants-conflict-dirty'
+
+    const item: any = isSpaceCase
+      ? {
+          id: 'i-edit',
+          savedId: 'i-edit',
+          index: 0,
+          name: '#example',
+          uniqueLabel: '#example',
+          labelUnique: true,
+          text: '#example', // skipped-save write over saved single space
+          savedText: ' ',
+          saving: false,
+          savingText: null,
+          editing: true,
+          composing: false,
+          editorText: tc.mode === 'recursive-discard-declined' ? 'other draft' : ' ',
+          pendingRemoteBase: null,
+          remoteConflict: false,
+          editable: true,
+          shared: null,
+          attr: { editable: true },
+          savedAttr: { editable: true },
+          log: false,
+          time: 100,
+          savedTime: 100,
+        }
+      : isHeldRemoteCase
+        ? {
+            id: 'i-edit',
+            savedId: 'i-edit',
+            index: 0,
+            name: '#note',
+            uniqueLabel: '#note',
+            labelUnique: true,
+            text: 'A',
+            savedText: 'A',
+            saving: false,
+            savingText: null,
+            editing: true,
+            composing: true,
+            editorText: tc.mode === 'held-remote-descendants-conflict-dirty' ? 'A local' : 'A',
+            pendingRemoteBase: null,
+            remoteConflict: false,
+            editable: true,
+            shared: null,
+            attr: { editable: true },
+            savedAttr: { editable: true },
+            log: false,
+            time: 100,
+            savedTime: 100,
+          }
+        : {
+            id: 'i-edit',
+            savedId: 'i-edit',
+            index: 0,
+            name: '#example',
+            uniqueLabel: '#example',
+            labelUnique: true,
+            text: '#example',
+            savedText: '#example',
+            saving: false,
+            savingText: null,
+            editing: true,
+            composing: false,
+            editorText: '#example dirty',
+            pendingRemoteBase: null,
+            remoteConflict: false,
+            editable: true,
+            shared: null,
+            attr: { editable: true },
+            savedAttr: { editable: true },
+            log: false,
+            time: 100,
+            savedTime: 100,
+          }
+
+    const items = [item]
+    const indexFromId = new Map<string, number>([['i-edit', 0]])
+    const editingItems = [0]
+    const history: Array<SyncSignState | null> = []
+    const sign = createRouteSyncSign({
+      clock,
+      syncWork,
+      reloadHolds,
+      items,
+      unsaved,
+      onChange: s => history.push(s),
+    })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(r0)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    const compFns = extractCompositionFlushFactory()(
+      items,
+      indexFromId,
+      () => null,
+      decideRemoteEditorUpdate,
+      removeZWSP,
+      insertZWSP,
+      (it: any, next: string) => {
+        it.editorText = next
+      },
+      { onBlockerStateChange: () => {} },
+      unsaved,
+      trackedWork,
+      sign,
+    )
+
+    if (isHeldRemoteCase) {
+      item.text = 'B'
+      item.savedText = 'B'
+      compFns.applyRemoteToOpenEditor(item, 'A')
+      expect(item.pendingRemoteBase).toBe('A')
+    }
+    expect(unsaved(item)).toBe(true)
+
+    const w = deferred<void>()
+    sign.onWakeStart(w.promise)
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(SYNC_SIGN_DELAY_MS)
+    expect(sign.state()?.kind).toBe('checking')
+    expect(sign.state()?.text).toBe(tc.secondBlocker ? SYNC_SIGN_TEXT.checking : 'An item has unsaved changes')
+    expect(sign.waitingOnWork()).toBe(true)
+
+    let confirmCalls = 0
+    let deleteCommits = 0
+    let descendantModalCalls = 0
+    let finishDelete: (() => void) | null = null
+    let modalGate: ReturnType<typeof deferred<boolean>> | null = null
+
+    const confirmAnswer = tc.mode === 'accepted-delete-no-early-green'
+    const hasDescendants =
+      tc.mode === 'held-remote-descendants-clean' || tc.mode === 'held-remote-descendants-conflict-dirty'
+    const modalOpen = tc.mode === 'held-remote-modal-blocked-clean'
+
+    const deleteItemStub = (idx: number, confirmDelete: boolean | null = null) => {
+      const target = items[idx]
+      // Mirror route lines 10927–10928 exactly: truthy saved/saving text AND labelUnique requires confirm
+      const needsConfirm = confirmDelete ?? Boolean((target.savedText || target.savingText) && target.labelUnique)
+      if (needsConfirm) {
+        confirmCalls++
+        if (!confirmAnswer) return false
+      }
+      // On an accepted real delete, zero green must have flashed before deleteItem commits
+      expect(history.filter(s => s?.kind === 'checked'), 'no premature green before delete decision').toHaveLength(0)
+      deleteCommits++
+      finishDelete = syncWork.begin()
+      items.splice(idx, 1)
+      indexFromId.delete(target.id)
+      return true
+    }
+
+    const onItemEditing = extractOnItemEditingFactory()(
+      items,
+      indexFromId,
+      editingItems,
+      -1,
+      compFns.flushPendingRemoteToOpenEditor,
+      () => false,
+      () => {},
+      () => ({ invalidate_elem_cache: () => {} }),
+      () => false,
+      () => {},
+      () => {
+        modalGate = deferred<boolean>()
+        return modalGate.promise
+      },
+      (fn: (...args: any[]) => any) => fn,
+      false,
+      () => null,
+      false,
+      { visible: () => modalOpen },
+      () => (hasDescendants ? [{ id: 'child-1' }] : []),
+      () => {
+        descendantModalCalls++
+        return Promise.resolve(false) // cancelled
+      },
+      deleteItemStub,
+      { onBlockerStateChange: () => {} },
+      0,
+      () => {},
+      '',
+      () => Promise.resolve(),
+      null,
+      0,
+      () => {},
+      () => null,
+      () => {},
+      (s: string) => s,
+      () => {},
+      null,
+      trackedWork,
+      new Map<string, number>(),
+      () => false,
+      () => {},
+      () => {},
+      { scrollTop: 0 },
+      () => {},
+      true,
+      () => Promise.resolve(),
+      { querySelector: () => null },
+      () => 0,
+      () => {},
+      () => 0,
+      { height: 720 },
+      unsaved,
+      sign,
+    )
+
+    const noticesBefore = workNotices
+
+    // Model Item.svelte setting bind:editing = false before calling onItemEditing
+    item.editing = false
+    if (tc.mode === 'direct-escape-declined' || tc.mode === 'accepted-delete-no-early-green') {
+      onItemEditing(0, false, true /* cancelled */, false, null)
+    } else if (tc.mode === 'recursive-discard-declined') {
+      onItemEditing(0, false, true /* cancelled */, false, null)
+      expect(modalGate).not.toBeNull()
+      expect(item.editing).toBe(true)
+      expect(workNotices - noticesBefore).toBe(0)
+      modalGate!.resolve(true) // accept Discard
+      await clock.flushMicrotasks()
+    } else {
+      onItemEditing(0, false, false /* cancelled */, false, { _deleteClick: true })
+    }
+
+    if (tc.mode === 'accepted-delete-no-early-green') {
+      expect(confirmCalls).toBe(1)
+      expect(deleteCommits).toBe(1)
+      expect(workNotices - noticesBefore, 'accepted delete must not call notifyIfItemClean').toBe(0)
+      expect(sign.state()?.kind).toBe('checking')
+      expect(sign.state()?.text).toBe(SYNC_SIGN_TEXT.checking)
+      expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+      finishDelete!()
+      expect(sign.state()?.kind).toBe('checked')
+      expect(history.filter(s => s?.kind === 'checked')).toHaveLength(1)
+      return
+    }
+
+    expect(item.editing, 'refused/deferred exit keeps editor open').toBe(true)
+    if (tc.mode === 'direct-escape-declined' || tc.mode === 'recursive-discard-declined' || tc.mode === 'refused-delete-dirty-draft') {
+      expect(confirmCalls).toBe(1)
+      expect(deleteCommits).toBe(0)
+    }
+    if (hasDescendants) {
+      expect(descendantModalCalls).toBe(1)
+      expect(item.pendingRemoteBase).toBeNull()
+    }
+    if (modalOpen) {
+      expect(item.pendingRemoteBase).toBeNull()
+    }
+
+    expect(workNotices - noticesBefore, 'helper notify count matches clean vs dirty rule').toBe(tc.expectNotify ? 1 : 0)
+    expect(sign.state()?.kind).toBe(tc.expectKindAfter)
+
+    if (tc.expectKindAfter === 'checked') {
+      expect(unsaved(item)).toBe(false)
+      expect(sign.waitingOnWork()).toBe(false)
+      expect(history.filter(s => s?.kind === 'checked')).toHaveLength(1)
+      await clock.advance(SYNC_SIGN_CHECKED_MS)
+      expect(sign.state()).toBeNull()
+    } else {
+      expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+      if (tc.secondBlocker) {
+        expect(unsaved(item)).toBe(false)
+        reloadHolds.delete(extraHold)
+        syncWork.notifyChange()
+        expect(sign.state()?.kind).toBe('checked')
+        expect(history.filter(s => s?.kind === 'checked')).toHaveLength(1)
+      } else {
+        expect(unsaved(item)).toBe(true)
+        expect(sign.state()?.text).toBe('An item has unsaved changes')
+        expect(sign.waitingOnWork()).toBe(true)
+      }
+    }
+  })
+}

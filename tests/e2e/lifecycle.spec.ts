@@ -7269,6 +7269,59 @@ test('sync sign: honest endings across old Body (Page off) and Page layouts — 
         await expect(page.locator('.sync-sign'), `${layout}: green expires cleanly after reload hold`).toHaveCount(0, { timeout: 5_000 })
         expect(await readGreenCount(), `${layout}: exactly one green transition after reload hold releases`).toBe(1)
 
+        // 2b. Old Body (Page off) skipped-save round trip -> visible "An item has unsaved changes", zero early green,
+        //     and restoring saved text with skip_save releases immediately to ONE green transition
+        if (layout === 'body') {
+          const SKIP_SAVED = `${LABEL}\nunsaved skip_save edit`
+          await resetGreenCount()
+          await page.evaluate(
+            ([l, text]) => {
+              const handle = window._item(l, true) as {
+                write: (text: string, type?: string, options?: { skip_save?: boolean }) => boolean
+              } | null
+              if (!handle?.write(text, '', { skip_save: true })) throw new Error('skip_save edit refused')
+            },
+            [LABEL, SKIP_SAVED] as const,
+          )
+          expect(await saveState(page, LABEL), `${layout}: skip_save write leaves item unsaved without saving`).toEqual({
+            saving: false,
+            savedText: EDITED,
+          })
+          expect(await page.evaluate(l => window._item(l, true)?.text ?? '', LABEL)).toBe(SKIP_SAVED)
+
+          await runCleanWake()
+          await expect(waitSignLabel, `${layout}: skip_save edit reaches visible item-unsaved bar`).toBeVisible({
+            timeout: 4_000,
+          })
+          await expect(waitSignLabel, `${layout}: skip_save edit shows An item has unsaved changes`).toHaveText(
+            'An item has unsaved changes',
+            { timeout: 4_000 },
+          )
+          expect(await readGreenCount(), `${layout}: zero early green while skip_save edit is unsaved`).toBe(0)
+
+          await page.evaluate(
+            ([l, text]) => {
+              const handle = window._item(l, true) as {
+                write: (text: string, type?: string, options?: { skip_save?: boolean }) => boolean
+              } | null
+              if (!handle?.write(text, '', { skip_save: true })) throw new Error('skip_save revert refused')
+            },
+            [LABEL, EDITED] as const,
+          )
+          await expect(greenSignLabel, `${layout}: skip_save revert earns visible green`).toBeVisible({
+            timeout: 5_000,
+          })
+          await expect(greenSignLabel, `${layout}: skip_save revert shows Synced in elapsed`).toHaveText(
+            /^Synced in (<1s|\d+[smh])$/,
+            { timeout: 5_000 },
+          )
+          await expect(page.locator('.sync-sign'), `${layout}: green expires cleanly after skip_save revert`).toHaveCount(0, {
+            timeout: 5_000,
+          })
+          expect(await readGreenCount(), `${layout}: exactly one green transition after skip_save revert`).toBe(1)
+          expect(await serverText(), `${layout}: skip_save round trip never wrote to server`).toBe(EDITED)
+        }
+
         // 3. Controlled failure (permission-denied wake refusal) through dismissal -> red Sync check failed, fixed stack parent,
         //    zero green transitions, dismiss clears cleanly, and fresh clean wake earns green again
         await resetGreenCount()

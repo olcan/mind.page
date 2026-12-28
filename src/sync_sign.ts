@@ -15,6 +15,7 @@ export const SYNC_SIGN_DELAY_MS = 500
 export const SYNC_SIGN_UNCONFIRMED_MS = 3_000
 export const SYNC_SIGN_CHECKED_MS = 2_000
 export type SyncSignKind = 'checking' | 'offline' | 'unconfirmed' | 'stopped' | 'failed' | 'checked'
+export type SyncPendingWork = boolean | 'item'
 type SyncSignMessage = 'waiting' | 'rejected' | 'offline' | 'stopped' | 'failed' | 'checked'
 const messageOf = (kind: SyncSignKind, isRejected: boolean): SyncSignMessage =>
   kind === 'checking' || (kind === 'unconfirmed' && !isRejected) ? 'waiting'
@@ -38,6 +39,7 @@ export const SYNC_SIGN_TEXT: Readonly<Record<SyncSignKind, string>> = Object.fre
 })
 export const SYNC_SIGN_WAIT_TEXT = Object.freeze({
   default: 'Waiting for sync…',
+  item: 'An item has unsaved changes',
   syncing: 'Syncing…',
   lastSync: 'Last sync',
   checkFailed: 'Sync check failed',
@@ -60,7 +62,7 @@ export type SyncSignDeps<Timer = ReturnType<typeof setTimeout>> = {
   clearTimer?: (id: Timer | undefined) => void
   online?: boolean
   context?: SyncSignContext
-  hasPendingWork?: () => boolean
+  hasPendingWork?: () => SyncPendingWork
   hasActiveWork?: () => boolean
   readFailedDebt?: () => SyncFailureLabel | null
   work?: SyncWorkTracker
@@ -84,7 +86,7 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
   const now = deps.now ?? Date.now
   const setT = deps.setTimer ?? (((fn: () => void, ms: number) => setTimeout(fn, ms)) as unknown as (fn: () => void, ms: number) => Timer)
   const clearT = deps.clearTimer ?? ((id: Timer | undefined) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>))
-  const hasPendingWork = deps.hasPendingWork ?? (() => false)
+  const hasPendingWork = deps.hasPendingWork ?? ((): SyncPendingWork => false)
 
   let eligible = deps.context?.eligible ?? false
   let visible = deps.context?.visible ?? true
@@ -102,7 +104,7 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
   let waitSince: number | null = null
   let endingDue = false
   let sequenceShown = false
-  let workBlocked = false
+  let workBlocked: SyncPendingWork = false
   let guardRecheck = false
   let shownFailure: { readonly label: string; readonly episode: number } | null = null
   let checkId = 1
@@ -281,7 +283,8 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
       return { kind: 'failed', failure: surfaceFailure(SYNC_FAILURE_TEXT.apply) }
     }
     if (!latestConfirmed) return { kind: 'incomplete' }
-    if (hasPendingWork()) {
+    const pending = hasPendingWork()
+    if (pending) {
       const debt = deps.readFailedDebt?.()
       if (debt !== undefined && debt !== null) {
         const safeDebt = normalizeSyncFailureLabel(debt)
@@ -290,7 +293,7 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
         }
         return { kind: 'failed', failure: surfaceFailure(safeDebt) }
       }
-      workBlocked = true
+      workBlocked = pending
       return { kind: 'blocked' }
     }
     return { kind: 'complete' }
@@ -398,7 +401,8 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
           let blockedOnRevalidate = false
           if (greenNeedsRevalidate) {
             greenNeedsRevalidate = false
-            if (hasPendingWork()) {
+            const pending = hasPendingWork()
+            if (pending) {
               const debt = deps.readFailedDebt?.()
               if (debt !== undefined && debt !== null) {
                 const failure = surfaceFailure(debt)
@@ -427,7 +431,7 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
                 )
               }
               demoteGreenToLastSync(t)
-              workBlocked = true
+              workBlocked = pending
               if (episodeAt === null) {
                 episodeAt = t
                 episodeId++
@@ -488,7 +492,7 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
         emit(null)
         return
       }
-      const hasPendingNow = () => !latestConfirmed || hasTrackedWork || workBlocked || !!deps.hasActiveWork?.()
+      const hasPendingNow = () => !latestConfirmed || hasTrackedWork || !!workBlocked || !!deps.hasActiveWork?.()
       if (!endingDue && episodeAt !== null && !hasPendingNow() && guardRecheck && !fromTimer) {
         guardRecheck = false
         const rechecked = checkCompletion()
@@ -620,7 +624,16 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
       const baseDeadline = unconfirmed ? nextTick : Math.min(nextTick, episodeAt + SYNC_SIGN_UNCONFIRMED_MS)
       const lastSync = activeLastSync(t)
       armAt(lastSync ? Math.min(baseDeadline, lastSync.until) : baseDeadline, t)
-      return showState(kind, SYNC_SIGN_TEXT[kind], unit ? ` ${unit}` : '', isRejected, lastSync?.note)
+      const waitText =
+        workBlocked === 'item' &&
+        !uncertain &&
+        latestConfirmed &&
+        !inCache &&
+        !hasTrackedWork &&
+        (fromTimer || !deps.hasActiveWork?.())
+          ? SYNC_SIGN_WAIT_TEXT.item
+          : SYNC_SIGN_TEXT[kind]
+      return showState(kind, waitText, unit ? ` ${unit}` : '', isRejected, lastSync?.note)
     }
     armAt(episodeAt + SYNC_SIGN_DELAY_MS, t)
     emit(null)
@@ -644,7 +657,7 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
 
   return {
     state: (): SyncSignState | null => currentState,
-    waitingOnWork: (): boolean => workBlocked,
+    waitingOnWork: (): boolean => workBlocked !== false,
     setContext: (next: SyncSignContext) => {
       if (destroyed) return
       const wasDisplayable = eligible && visible && !suppressed
