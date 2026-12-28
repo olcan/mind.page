@@ -1990,7 +1990,76 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
       expect(await page.evaluate(() => (window as any).MindBox.get())).toBe(`#sc_target id:${belowId}`)
       expect(await measureTargetGeometry(page, targetId, belowId)).toEqual(geoBefore)
     }
+    // Same-day decision stake reversal via remote edit in page2 (text that fits on one line,
+    // retaining the glyph-only control above): measured stake beats bare, higher stake reverses
+    // lower stake across both widget copies, zero stake still beats bare, removal restores glyph-only
+    const checkStakePills = async (id: string, text: string, label: string) => {
+      for (const w of [snzScoredWidget, snzAllWidget]) {
+        const pills = w.locator(`.list-item-container[data-id="${id}"] mark.score`)
+        await expect(pills).toHaveCount(1)
+        await expect(pills).toHaveClass(/\bdecision\b/)
+        await expect(pills).toHaveText(text)
+        await expect(pills).toHaveAttribute('title', label)
+        await expect(pills).toHaveAccessibleName(label)
+      }
+    }
+    const posStakeLine = '#sc_pos #todo positive state (stake:0.34) #decision'
+    await page2.evaluate(l => {
+      ;(window._item('#sc_pos') as any).write(l, '')
+    }, posStakeLine)
+    await expect.poll(() => page.evaluate(() => (window._item('#sc_pos', true) as any)?.text), { timeout: 15_000 }).toBe(posStakeLine)
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'same-day 0.34 stake #sc_pos beats bare decision #sc_target', timeout: 15_000 }).toEqual([negId, posId, targetId, zeroId])
+    await checkStakePills(posId, '0.34', 'Decision stake 0.34 points')
+    await checkStakePills(targetId, '', 'decision')
+    expect(await snzScoredWidget.locator(`.list-item-container[data-id="${posId}"] .list-item`).textContent()).not.toMatch(/stake|#decision/)
+    await expect(meta1).toHaveText('3y9d · decision')
+    await expect(snzScoredWidget.locator(`.list-item-container.selected[data-id="${targetId}"]`)).toHaveCount(1)
+    expect(await page.evaluate(() => (window as any).MindBox.get())).toBe(`#sc_target id:${belowId}`)
+    expect(await measureTargetGeometry(page, targetId, belowId)).toEqual(geoBefore)
+
+    const targetHiLine = '#sc_target #todo baseline live target (stake:0.80) #decision'
+    await page2.evaluate(l => {
+      ;(window._item('#sc_target') as any).write(l + '\nextra line below for stable box height', '')
+    }, targetHiLine)
+    await expect.poll(() => page.evaluate(() => (window._item('#sc_target', true) as any)?.text?.split('\n')[0]), { timeout: 15_000 }).toBe(targetHiLine)
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'same-day 0.80 stake #sc_target reverses 0.34 #sc_pos', timeout: 15_000 }).toEqual([negId, targetId, posId, zeroId])
+    await checkStakePills(targetId, '0.80', 'Decision stake 0.80 points')
+    await checkStakePills(posId, '0.34', 'Decision stake 0.34 points')
+    expect(await snzScoredWidget.locator(`.list-item-container[data-id="${targetId}"] .list-item`).textContent()).not.toMatch(/stake|#decision/)
+    await expect(meta1).toHaveText('3y9d · decision')
+    await expect(snzScoredWidget.locator(`.list-item-container.selected[data-id="${targetId}"]`)).toHaveCount(1)
+    expect(await page.evaluate(() => (window as any).MindBox.get())).toBe(`#sc_target id:${belowId}`)
+    expect(await measureTargetGeometry(page, targetId, belowId)).toEqual(geoBefore)
+
+    const targetZeroLine = '#sc_target #todo baseline live target (stake:0) #decision'
+    const posBareLine = '#sc_pos #todo positive state #decision'
+    await page2.evaluate(([tl, pl]) => {
+      ;(window._item('#sc_target') as any).write(tl + '\nextra line below for stable box height', '')
+      ;(window._item('#sc_pos') as any).write(pl, '')
+    }, [targetZeroLine, posBareLine] as const)
+    await expect.poll(() => page.evaluate(() => (window._item('#sc_target', true) as any)?.text?.split('\n')[0]), { timeout: 15_000 }).toBe(targetZeroLine)
+    await expect.poll(() => page.evaluate(() => (window._item('#sc_pos', true) as any)?.text), { timeout: 15_000 }).toBe(posBareLine)
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'zero stake 0.00 still beats bare decision', timeout: 15_000 }).toEqual([negId, targetId, posId, zeroId])
+    await checkStakePills(targetId, '0.00', 'Decision stake 0.00 points')
+    await checkStakePills(posId, '', 'decision')
+    await expect(meta1).toHaveText('3y9d · decision')
+    expect(await measureTargetGeometry(page, targetId, belowId)).toEqual(geoBefore)
+
+    // Remove stake from #sc_target and restore 0.34 on #sc_pos -> #sc_target returns to glyph-only and falls behind #sc_pos
+    const targetBareLine = '#sc_target #todo baseline live target #decision'
+    await page2.evaluate(([tl, pl]) => {
+      ;(window._item('#sc_target') as any).write(tl + '\nextra line below for stable box height', '')
+      ;(window._item('#sc_pos') as any).write(pl, '')
+    }, [targetBareLine, posStakeLine] as const)
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'removing stake restores bare decision behind 0.34 #sc_pos', timeout: 15_000 }).toEqual([negId, posId, targetId, zeroId])
+    await checkStakePills(targetId, '', 'decision')
+    await checkStakePills(posId, '0.34', 'Decision stake 0.34 points')
+    await expect(meta1).toHaveText('3y9d · decision')
+    expect(await measureTargetGeometry(page, targetId, belowId)).toEqual(geoBefore)
+
     await userSet(page, '#sc_quoted')
+    await rowMark(posId, 'mark.score.decision', snzScoredWidget).click()
+    await expect.poll(() => page.evaluate(() => (window as any).MindBox.get()), { timeout: 10_000 }).toBe('#sc_pos')
     await rowMark(targetId, 'mark.score.decision', snzScoredWidget).click()
     await expect.poll(() => page.evaluate(() => (window as any).MindBox.get()), { timeout: 10_000 }).toBe('#sc_target')
 

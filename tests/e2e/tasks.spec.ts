@@ -10270,6 +10270,83 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         'the pill holds a glyph: a drawn mask of its own size'
       ).toEqual([true, true, true])
       expect(await measureScore320(), '320 px row with countdown, decision, bell stays one line and clickable').toEqual({ oneLine: true, ordered: true, hitBell: true, hitTag: true })
+      // Widest new mark at 320 px (`99.99` beside fork) with countdown, bell, lead, and #todo
+      await page.evaluate(id => {
+        const it = window._item('id:' + id, true) as any
+        it?.write?.(it.text.replace(' #decision\n', ' (stake:99.99) #decision\n'), '')
+      }, ltrNamedItemId)
+      await expect(decisionPill, '320 px decision stake pill shows 99.99').toHaveText('99.99', { timeout: 10_000 })
+      await expect(decisionPill).toHaveAttribute('title', 'Decision stake 99.99 points')
+      await expect(decisionPill).toHaveAccessibleName('Decision stake 99.99 points')
+      expect(
+        await decisionPill.evaluate(el => {
+          const glyph = getComputedStyle(el, '::before')
+          return [parseFloat(glyph.width) > 4, parseFloat(glyph.height) > 4, /svg/.test(glyph.maskImage || glyph.webkitMaskImage || '')]
+        }),
+        '320 px stake pill keeps drawn fork glyph mask'
+      ).toEqual([true, true, true])
+      expect(await measureScore320(), '320 px row with countdown, 99.99 stake, bell stays one line and clickable').toEqual({ oneLine: true, ordered: true, hitBell: true, hitTag: true })
+      expect(
+        await page.evaluate(id => {
+          const sc = document.querySelector(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${id}"] > .list-item > mark.score.decision`) as HTMLElement | null
+          if (!sc) return false
+          const r = sc.getBoundingClientRect()
+          const h = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+          return !!h && (h === sc || sc.contains(h))
+        }, ltrNamedItemId),
+        '320 px stake pill hits itself at centre'
+      ).toBe(true)
+      await decisionPill.click()
+      await expect.poll(boxNow, { message: 'clicking 320 px decision stake pill selects the row', timeout: 5_000 }).toBe(ltrNamedLabel)
+      await ltrNamedRow.locator('mark', { hasText: /^#todo$/ }).click()
+      await expect.poll(boxNow, { message: 'clicking #todo tag on 320 px stake row keeps tag action', timeout: 5_000 }).toBe('#todo')
+      await ltrNamedRow.locator('mark.waits').click()
+      await expect(ltrNamedRow.locator('mark.waits'), 'clicking bell on 320 px stake row keeps bell clear action').toHaveCount(0, { timeout: 10_000 })
+
+      // Prefix decision row at 320 px (`#bl_pref_dec Choose a site #todo (stake:12.34) #decision`)
+      await page.evaluate(() => void window._create('#bl_pref_dec Choose a site #todo (stake:12.34) #decision'))
+      await expect.poll(() => findSaved('#bl_pref_dec'), { message: '320 px prefix decision saved', timeout: 30_000 }).toBeTruthy()
+      const prefDecId = (await page.evaluate(() => window.__items.find(i => (i.savedText ?? '').includes('#bl_pref_dec'))?.id ?? null))!
+      try {
+        const prefRow = page.locator(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${prefDecId}"]`)
+        const prefPill = prefRow.locator('mark.score.decision')
+        await expect(prefPill, '320 px prefix decision shows 12.34 pill').toHaveText('12.34', { timeout: 10_000 })
+        await expect(prefPill).toHaveAttribute('title', 'Decision stake 12.34 points')
+        await expect(prefPill).toHaveAccessibleName('Decision stake 12.34 points')
+        expect(
+          await prefRow.evaluate(c => {
+            const row = c.querySelector(':scope > .list-item') as HTMLElement | null
+            const sc = row?.querySelector(':scope > mark.score.decision') as HTMLElement | null
+            const txt = row?.querySelector(':scope > .rtl-text') as HTMLElement | null
+            const tag = [...(row?.querySelectorAll('mark:not(.age):not(.waits):not(.score)') ?? [])].find(m => m.textContent === '#todo') as HTMLElement | null
+            if (!row || !sc || !txt || !tag) return null
+            row.scrollIntoView({ block: 'center' })
+            const glyph = getComputedStyle(sc, '::before')
+            const [r, s, tx, tg] = [row, sc, txt, tag].map(e => e.getBoundingClientRect())
+            const hit = (x: DOMRect, el: HTMLElement) => { const h = document.elementFromPoint((x.left + x.right) / 2, (x.top + x.bottom) / 2); return !!h && (h === el || el.contains(h)) }
+            return {
+              rtl: row.classList.contains('rtl'),
+              mask: parseFloat(glyph.width) > 4 && parseFloat(glyph.height) > 4 && /svg/.test(glyph.maskImage || glyph.webkitMaskImage || ''),
+              oneLine: r.height <= 30 && Math.abs(s.top - tg.top) <= 2,
+              ordered: s.right < tx.left && tg.right <= r.right + 0.5,
+              hitScore: hit(s, sc),
+              hitTag: hit(tg, tag),
+              omitsGroup: !/(?:stake|#decision)/.test(txt.textContent ?? '') && (txt.textContent ?? '').includes('Choose a site'),
+            }
+          }),
+          '320 px prefix decision row keeps rtl layout, fork mask, one line, hit targets, and clean title'
+        ).toEqual({ rtl: true, mask: true, oneLine: true, ordered: true, hitScore: true, hitTag: true, omitsGroup: true })
+        await prefPill.click()
+        await expect.poll(boxNow, { message: 'clicking 320 px prefix decision stake pill selects #bl_pref_dec', timeout: 5_000 }).toBe('#bl_pref_dec')
+        await prefRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
+        await prefRow.locator('mark', { hasText: /^#todo$/ }).click()
+        await expect.poll(boxNow, { message: 'clicking #todo on 320 px prefix decision row sets MindBox to #todo', timeout: 5_000 }).toBe('#todo')
+      } finally {
+        await userSet(page, '')
+        await saved()
+        await page.evaluate(id => window._item('id:' + id, true)?.delete(false), prefDecId)
+        await expect.poll(() => page.evaluate(id => window._item('id:' + id, true) ?? null, prefDecId), { timeout: 15_000 }).toBeNull()
+      }
     } finally {
       await page.setViewportSize({ width: 1280, height: 800 })
       await userSet(page, '')
@@ -10573,6 +10650,47 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
     await page.locator('.key-buttons-guests > button[data-guest="done"]').tap({ timeout: 5_000 })
     await expect.poll(() => page.evaluate(() => window._item('#bl_phone_1', true)?.text ?? ''), { message: 'tap on done completed #bl_phone_1', timeout: 15_000 }).toContain('#done')
     await expect.poll(() => page.evaluate(() => (window as any).MindBox.get().trim()), { message: 'tap on done selected next row on phone', timeout: 10_000 }).toBe(expectedNext)
+
+    // Mobile touch (hover: none), while sole primary tab at 390x844: real .tap() on decision stake
+    // mark selects the row and shows full item words, while #todo tag and bell keep their actions;
+    // await saves before cleanup
+    expect(await page.evaluate(() => matchMedia('(hover: none)').matches), 'phone touch context matches (hover: none)').toBe(true)
+    await page.evaluate(() => void window._create('#bl_phone_dec Choose a site #todo (stake:0.34) #decision'))
+    await expect.poll(() => savedId(page, '#bl_phone_dec'), { timeout: 30_000 }).toBeTruthy()
+    const phoneDecSid = (await savedId(page, '#bl_phone_dec'))!
+    const phoneDecId = (await page.evaluate(() => window._item('#bl_phone_dec', true)?.id ?? null))!
+    try {
+      await writeStore(
+        'e2e-phone-dec-store',
+        `global_store_${phoneDecSid}`,
+        { _agent: { state: { held: 'owner', reason: 'question', epoch: 1, rev: 2, surfaced: 1, updated: Date.now() } } },
+        BIN_USER,
+        BIN_SECRET,
+      )
+      const phoneDecRow = page.locator(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${phoneDecId}"]`)
+      const phoneDecPill = phoneDecRow.locator('mark.score.decision')
+      const phoneDecBell = phoneDecRow.locator('mark.waits')
+      await expect(phoneDecPill, 'phone decision stake pill shows 0.34').toHaveText('0.34', { timeout: 15_000 })
+      await expect(phoneDecPill).toHaveAccessibleName('Decision stake 0.34 points')
+      await expect(phoneDecBell, 'phone decision row shows question bell').toHaveText('question', { timeout: 15_000 })
+      await phoneDecRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
+      await phoneDecPill.tap({ timeout: 5_000 })
+      await expect.poll(() => page.evaluate(() => (window as any).MindBox.get().trim()), { message: 'real .tap() on phone stake pill selects #bl_phone_dec', timeout: 5_000 }).toBe('#bl_phone_dec')
+      await expect(page.locator(`#super-container-${phoneDecId} .item > .content`), 'selected phone decision item shows full line words').toContainText('(stake:0.34)')
+      await phoneDecRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
+      await phoneDecRow.locator('mark', { hasText: /^#todo$/ }).tap({ timeout: 5_000 })
+      await expect.poll(() => page.evaluate(() => (window as any).MindBox.get().trim()), { message: 'real .tap() on #todo tag keeps tag action on phone', timeout: 5_000 }).toBe('#todo')
+      await phoneDecRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
+      await phoneDecBell.tap({ timeout: 5_000 })
+      await expect(phoneDecBell, 'real .tap() on bell keeps bell clear action on phone').toHaveCount(0, { timeout: 10_000 })
+    } finally {
+      await userSet(page, '')
+      await expect
+        .poll(() => page.evaluate(() => window.__items.every((item: any) => item.savedId && !item.saving && !item.saveTask && !item.unackedWrites?.length)), { timeout: 30_000 })
+        .toBe(true)
+      await page.evaluate(id => window._item('id:' + id, true)?.delete(false), phoneDecId)
+      await expect.poll(() => page.evaluate(id => window._item('id:' + id, true) ?? null, phoneDecId), { timeout: 15_000 }).toBeNull()
+    }
 
     // Maximum 10-button selection on phone (belled saved todo + history + second window peer):
     // 10 buttons (406 px) exceed 390 px and 375 px viewports, so `dnd` drops first while all 9
