@@ -10813,15 +10813,31 @@ test('history passive coalescing fast checks: overlapping bursts, same order, hi
     // F4 (rank -> scroll -> Cmd-click before either timer): generic push merges live scroll
     // position onto the departed entry on departure unless a restore still owns it
     await page.clock.runFor(300)
-    const preScrollF4 = await page.evaluate(() => {
+    const preScrollF4 = await page.evaluate(async () => {
+      const body = document.body
       const h = (document.querySelector('.header') as HTMLElement).offsetTop
-      document.body.scrollTop = h
-      document.body.dispatchEvent(new Event('scroll'))
+      const from = body.scrollTop
+      const heard = new Promise<Event>(resolve => body.addEventListener('scroll', resolve, { once: true }))
+      body.scrollTop = h
+      if (body.scrollTop === from || Math.abs(body.scrollTop - h) > 2) throw new Error('F4 setup did not move to header')
+      if (!(await heard).isTrusted) throw new Error('F4 setup expected browser scroll')
       return h
     })
     await page.clock.runFor(300)
     const f4Start = await readState()
     expect(f4Start.pending, 'F4 premise: settled before rank').toBe(false)
+    expect(
+      typeof f4Start.browser.scrollPosition === 'number'
+        ? Math.abs(f4Start.browser.scrollPosition - preScrollF4)
+        : Number.NaN,
+      `F4 premise: browser saved setup scrollPosition (got ${f4Start.browser.scrollPosition}, expected ${preScrollF4})`,
+    ).toBeLessThanOrEqual(2)
+    expect(
+      typeof f4Start.session?.scrollPosition === 'number'
+        ? Math.abs(f4Start.session.scrollPosition - preScrollF4)
+        : Number.NaN,
+      `F4 premise: session saved setup scrollPosition (got ${f4Start.session?.scrollPosition}, expected ${preScrollF4})`,
+    ).toBeLessThanOrEqual(2)
     await page.clock.runFor(500)
     // Remotely bump an already-rendered matching item (logMatch1, height > 0 so renderingVisibleItems
     // stays false and no .loading overlay covers the viewport) above sc4c
@@ -10837,6 +10853,15 @@ test('history passive coalescing fast checks: overlapping bursts, same order, hi
     )
     const f4AfterRank = await readState()
     expect(f4AfterRank.pending, 'F4 premise: rank write pending with pre-scroll position').toBe(true)
+    expect(f4AfterRank.orderShown, 'F4 premise: remote bump changed shown orderHash').not.toBe(f4Start.orderShown)
+    expect(
+      f4AfterRank.browser.orderHash,
+      'F4 premise: browser orderHash stayed at baseline before rank write commits',
+    ).toBe(f4Start.orderShown)
+    expect(
+      f4AfterRank.session?.orderHash,
+      'F4 premise: session orderHash stayed at baseline before rank write commits',
+    ).toBe(f4Start.orderShown)
     const postScrollF4 = preScrollF4 + 140
     await page.evaluate(y => {
       document.body.scrollTop = y
