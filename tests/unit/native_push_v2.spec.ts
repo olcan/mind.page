@@ -24,6 +24,8 @@ import {
   type NativePushHandler,
   type NativePushRequest,
   type PushProfileStore,
+  type PushTapBlockerReason,
+  type PushTapCueState,
   type PushTapTargetResult,
 } from '../../src/native_push.js'
 
@@ -148,11 +150,14 @@ async function makeV2Harness(init: {
   let latestRec: BgReceipt = { n: 1, current: true }
   const hiddenIdx: HiddenIndex = { byId: new Map(), byName: new Map(), quarantined: new Set() }
   const watches: Array<{ docId: string; unsubbed: boolean; emit: (s: BgDocSnapshot) => void; err: (e?: unknown) => void }> = []
-  let hasBlocker = false
-  let hasBlockerFn = () => hasBlocker
+  let hasBlocker: boolean | PushTapBlockerReason | null = false
+  let hasBlockerFn: () => boolean | PushTapBlockerReason | null = () => hasBlocker
   let resolveTarget: (savedId: string) => PushTapTargetResult = id => ({ kind: 'ready', localId: `local-${id}` })
   let serverCheckFn: () => Promise<boolean> = () => Promise.resolve(true)
   const selectedIds: string[] = []
+  let selectTargetFn: (localId: string) => boolean = localId => { selectedIds.push(localId); return true }
+  const tapCueEvents: PushTapCueState[] = []
+  let onTapCueHook: ((ev: PushTapCueState) => void) | null = null
   let serverCheckCalls = 0
 
   const bridgeCalls: NativePushRequest[] = []
@@ -285,7 +290,11 @@ async function makeV2Harness(init: {
     serverCheck: () => { serverCheckCalls++; return serverCheckFn() },
     hasDraftOrEditorOrModal: () => hasBlockerFn(),
     resolveTapTarget: id => resolveTarget(id),
-    selectTapTarget: localId => { selectedIds.push(localId); return true },
+    selectTapTarget: localId => selectTargetFn(localId),
+    onTapCue: ev => {
+      tapCueEvents.push(ev)
+      if (onTapCueHook) onTapCueHook(ev)
+    },
   })
 
   return {
@@ -320,9 +329,12 @@ async function makeV2Harness(init: {
     setStoreVisible: (fn: typeof storeVisibleFn) => { storeVisibleFn = fn },
     get latestRec() { return latestRec }, set latestRec(r: BgReceipt) { latestRec = r },
     hiddenIdx, watches,
-    set hasBlocker(v: boolean) { hasBlocker = v },
-    setHasBlocker: (fn: () => boolean) => { hasBlockerFn = fn },
+    tapCueEvents,
+    set hasBlocker(v: boolean | PushTapBlockerReason | null) { hasBlocker = v },
+    setHasBlocker: (fn: () => boolean | PushTapBlockerReason | null) => { hasBlockerFn = fn },
     setResolveTarget: (fn: (id: string) => PushTapTargetResult) => { resolveTarget = fn },
+    setSelectTarget: (fn: (localId: string) => boolean) => { selectTargetFn = fn },
+    setOnTapCue: (fn: ((ev: PushTapCueState) => void) | null) => { onTapCueHook = fn },
     setServerCheck: (fn: () => Promise<boolean>) => { serverCheckFn = fn },
     setOnBridge: (fn: (req: NativePushRequest) => unknown) => { onBridge = fn },
     setTxGetHook: (fn: typeof txGetHook) => { txGetHook = fn },
@@ -746,6 +758,11 @@ test('5.4/5.6 worked two-window revocation case (Window B stops while Window A w
   expect(winA.bridgeCalls.at(-1)).toEqual({ op: 'claimTap', uid: OWNER, tapId: ID2 })
   expect(winA.selectedIds, 'revoked claimTap cancels permanently without calling selectItem').toEqual([])
   expect(clock.activeTimerCount()).toBe(0)
+  expect(stripGen(winA.tapCueEvents), 'Window A reports plain refusal on revoked claim').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: null },
+  ])
+  expect(winB.tapCueEvents, 'Window B stays silent when stopping push').toEqual([])
 
   // Positive control: unrevoked claimTap returns {claimed:true} and selects synchronously even while token refresh is busy
   consentEnabled = true
@@ -763,6 +780,10 @@ test('5.4/5.6 worked two-window revocation case (Window B stops while Window A w
   expect(winPos.counts.claimTap).toBe(1)
   expect(winPos.selectedIds).toEqual(['local-todo-123'])
   expect(clock2.activeTimerCount()).toBe(0)
+  expect(stripGen(winPos.tapCueEvents)).toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'clear' },
+  ])
   statusHold.resolve({ state: 'registering', mode: 'v2' })
   await pullP
 })
@@ -810,28 +831,32 @@ test('5.6 coalescing wakes, non-cancelling {tap:null}, input during takeTap, cac
     expect(hIn.selectedIds).toEqual([])
   }
 
-  // 3. Deferred target & temporarily false _server_current: _server_check resolves true BEFORE snapshot applies -> waits -> selects once applied
+  // 3. Deferred target & temporarily false _server_confirmed/_server_current: _server_check resolves true BEFORE snapshot applies -> waits -> selects once applied
   const clockDef = new FakeClock(1_800_000_010_000, 200_000)
-  const hDef = await makeV2Harness({ version: 2, clock: clockDef, serverCurrent: false })
+  const hDef = await makeV2Harness({ version: 2, clock: clockDef, serverConfirmed: false, serverCurrent: false })
   let present = false
   hDef.setResolveTarget(id => (present ? { kind: 'ready', localId: `local-${id}` } : { kind: 'missing' }))
   hDef.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
   hDef.ctrl.onPushTapEvent()
   await flushMicrotasks()
   expect(hDef.serverCheckCalls).toBe(1)
-  expect(hDef.counts.claimTap, 'waits while _server_current is false and target missing').toBe(0)
-  // Target arrives but _server_current still false -> still waits
+  expect(hDef.counts.claimTap, 'waits while _server_confirmed/_server_current are false and target missing').toBe(0)
+  expect(stripGen(hDef.tapCueEvents), 'waiting shown while missing and flags false').toEqual([{ state: 'waiting', replaced: false }])
+  // Target arrives and _server_current rises, but _server_confirmed still false -> still waits
   present = true
+  hDef.serverCurrent = true
   hDef.ctrl.onTapStateChange()
   await flushMicrotasks()
   expect(hDef.counts.claimTap).toBe(0)
-  // Snapshot application completes -> _server_current rises -> claims & selects synchronously with NO second _server_check
-  hDef.serverCurrent = true
+  expect(stripGen(hDef.tapCueEvents), 'still waiting while _server_confirmed is false').toEqual([{ state: 'waiting', replaced: false }])
+  // Snapshot confirmation completes -> _server_confirmed rises -> claims & selects synchronously with NO second _server_check
+  hDef.serverConfirmed = true
   hDef.ctrl.onTapStateChange()
   await flushMicrotasks()
   expect(hDef.serverCheckCalls, 'never runs a second _server_check on incoming snapshots').toBe(1)
   expect(hDef.counts.claimTap).toBe(1)
   expect(hDef.selectedIds).toEqual(['local-todo-123'])
+  expect(stripGen(hDef.tapCueEvents)).toEqual([{ state: 'waiting', replaced: false }, { state: 'clear' }])
 
   // 4. Veto (_server_check -> false), hang (deadline), missing target (deadline), deletion, conflict/ambiguity ('cancel')
   const hVeto = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 300_000) })
@@ -999,7 +1024,7 @@ test('5.6 coalescing wakes, non-cancelling {tap:null}, input during takeTap, cac
   expect(hDelOther.counts.claimTap).toBe(1)
   expect(hDelOther.selectedIds).toEqual(['local-todo-123'])
 
-  // 7. Nonblocking scan check: repeated onTapStateChange while check pending or _server_current false does 0 scans
+  // 7. Target-lookup check while _server_current is false: repeated onTapStateChange while check pending or before _server_current rises adds 0 resolveTapTarget lookups
   const hScan = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 430_000), serverCurrent: false })
   let resolveCount = 0
   const scanCheck = deferred<boolean>()
@@ -1008,20 +1033,21 @@ test('5.6 coalescing wakes, non-cancelling {tap:null}, input during takeTap, cac
   hScan.setOnBridge(req => req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true }))
   hScan.ctrl.onPushTapEvent()
   await flushMicrotasks()
-  expect(resolveCount, '1 initial scan before starting _server_check').toBe(1)
+  expect(resolveCount, '1 initial resolveTapTarget lookup before starting _server_check').toBe(1)
   for (let i = 0; i < 5; i++) hScan.ctrl.onTapStateChange()
-  expect(resolveCount, 'zero scans while _server_check is pending').toBe(1)
+  expect(resolveCount, 'zero extra resolveTapTarget lookups while _server_check is pending with _server_current false').toBe(1)
   scanCheck.resolve(true)
   await flushMicrotasks()
   for (let i = 0; i < 5; i++) hScan.ctrl.onTapStateChange()
-  expect(resolveCount, 'zero scans while _server_current is false').toBe(1)
+  expect(resolveCount, 'zero extra resolveTapTarget lookups while _server_current is false').toBe(1)
   hScan.serverCurrent = true
   hScan.ctrl.onTapStateChange()
   await flushMicrotasks()
-  expect(resolveCount, 'only pre-claim + final post-claim scans once _server_current rises').toBe(3)
+  expect(resolveCount, 'only pre-claim + final post-claim resolveTapTarget lookups once _server_current rises').toBe(3)
   expect(hScan.serverCheckCalls).toBe(1)
   expect(hScan.counts.claimTap).toBe(1)
   expect(hScan.selectedIds).toEqual(['local-todo-123'])
+  expect(stripGen(hScan.tapCueEvents)).toEqual([{ state: 'waiting', replaced: false }, { state: 'clear' }])
 })
 
 test('5.6 single 30 s deadline from tap receipt, 4 readiness gates (_launch_fragment_done), suspended timers, clock shifts, drafts & departure', async () => {
@@ -1298,6 +1324,7 @@ test('5.6 single 30 s deadline from tap receipt, 4 readiness gates (_launch_frag
   expect(hPreClaim.serverCheckCalls, 'pre-claim deadline crossing ran 1 check').toBe(1)
   expect(hPreClaim.counts.claimTap, 'crossing 29,999 -> 30,000 ms inside pre-claim lookup must not claim').toBe(0)
   expect(hPreClaim.selectedIds, 'crossing inside pre-claim lookup must not select').toEqual([])
+  expect(stripGen(hPreClaim.tapCueEvents)).toEqual([{ state: 'waiting', replaced: false }, { state: 'cancelled', reason: 'timeout' }])
 
   // (ii) Inside final post-claim lookup -> 1 check, 1 claim, 0 selections
   const ckPostClaim = new FakeClock(1_800_000_010_000, 10_000)
@@ -1318,6 +1345,7 @@ test('5.6 single 30 s deadline from tap receipt, 4 readiness gates (_launch_frag
   expect(hPostClaim.serverCheckCalls).toBe(1)
   expect(hPostClaim.counts.claimTap).toBe(1)
   expect(hPostClaim.selectedIds, 'crossing 29,999 -> 30,000 ms inside final lookup must not select').toEqual([])
+  expect(stripGen(hPostClaim.tapCueEvents)).toEqual([{ state: 'waiting', replaced: false }, { state: 'cancelled', reason: 'timeout' }])
 
   // (iii) Inside pre-check lookup -> 0 checks, 0 claims, 0 selections
   const ckPreCheck = new FakeClock(1_800_000_010_000, 10_000)
@@ -1336,6 +1364,7 @@ test('5.6 single 30 s deadline from tap receipt, 4 readiness gates (_launch_frag
   expect(hPreCheck.serverCheckCalls, 'crossing deadline inside pre-check lookup must not start _server_check').toBe(0)
   expect(hPreCheck.counts.claimTap).toBe(0)
   expect(hPreCheck.selectedIds).toEqual([])
+  expect(stripGen(hPreCheck.tapCueEvents)).toEqual([{ state: 'waiting', replaced: false }, { state: 'cancelled', reason: 'timeout' }])
 
   // 7. No alertKey ever logged across V2 enable, refresh, status, off
   const seen: string[] = []
@@ -1389,6 +1418,7 @@ test('review 27 (1a): superseded tap A retires when successor B is discarded aft
   expect(h1.serverCheckCalls, 'superseded A after discarded B: 1 check').toBe(1)
   expect(h1.counts.claimTap, 'superseded A after discarded B: 0 claims').toBe(0)
   expect(h1.selectedIds, 'superseded A after discarded B: 0 selections').toEqual([])
+  expect(stripGen(h1.tapCueEvents)).toEqual([{ state: 'waiting', replaced: false }, { state: 'cancelled', reason: 'unavailable' }])
 
   // Schedule 2 (held already-granted claim reply for A): B arrives and is discarded before A's claim settles -> 1 check, 1 claim, 0 selections
   const h2 = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
@@ -1412,6 +1442,7 @@ test('review 27 (1a): superseded tap A retires when successor B is discarded aft
   expect(h2.serverCheckCalls).toBe(1)
   expect(h2.counts.claimTap).toBe(1)
   expect(h2.selectedIds, 'held claim reply for superseded A must not select').toEqual([])
+  expect(stripGen(h2.tapCueEvents)).toEqual([{ state: 'waiting', replaced: false }, { state: 'cancelled', reason: 'unavailable' }])
 })
 
 test('review 27 (1b): duplicate {tap:null} still preserves active tap A', async () => {
@@ -1430,11 +1461,13 @@ test('review 27 (1b): duplicate {tap:null} still preserves active tap A', async 
   h.ctrl.onPushTapEvent()
   await flushMicrotasks()
   expect(h.counts.takeTap).toBe(2)
+  expect(stripGen(h.tapCueEvents), 'duplicate {tap:null} leaves live wait untouched').toEqual([{ state: 'waiting', replaced: false }])
   checkA.resolve(true)
   await flushMicrotasks()
   expect(h.serverCheckCalls).toBe(1)
   expect(h.counts.claimTap).toBe(1)
   expect(h.selectedIds).toEqual(['local-todo-123'])
+  expect(stripGen(h.tapCueEvents)).toEqual([{ state: 'waiting', replaced: false }, { state: 'clear' }])
 })
 
 test('review 27 (2a): applied target conflict cancels permanently during held _server_check even if cleared before release', async () => {
@@ -1455,6 +1488,7 @@ test('review 27 (2a): applied target conflict cancels permanently during held _s
   expect(h.serverCheckCalls, 'applied conflict during held check: 1 check').toBe(1)
   expect(h.counts.claimTap, 'applied conflict during held check: 0 claims').toBe(0)
   expect(h.selectedIds, 'applied conflict during held check: 0 selections').toEqual([])
+  expect(stripGen(h.tapCueEvents), 'review 27 (2a): unavailable cue').toEqual([{ state: 'waiting', replaced: false }, { state: 'cancelled', reason: 'unavailable' }])
 })
 
 test('review 27 (2b): applied target conflict cancels permanently during held claimTap even if cleared before release', async () => {
@@ -1475,6 +1509,7 @@ test('review 27 (2b): applied target conflict cancels permanently during held cl
   expect(h.serverCheckCalls, 'applied conflict during held claim: 1 check').toBe(1)
   expect(h.counts.claimTap, 'applied conflict during held claim: 1 claim').toBe(1)
   expect(h.selectedIds, 'applied conflict during held claim: 0 selections').toEqual([])
+  expect(stripGen(h.tapCueEvents), 'review 27 (2b): unavailable cue').toEqual([{ state: 'waiting', replaced: false }, { state: 'cancelled', reason: 'unavailable' }])
 })
 
 test('review 27 (3a): expiry during final blocker scan before server check at 30,000 ms total', async () => {
@@ -1493,6 +1528,7 @@ test('review 27 (3a): expiry during final blocker scan before server check at 30
   expect(h.serverCheckCalls, 'expiry in final blocker scan before check: 0 checks').toBe(0)
   expect(h.counts.claimTap, 'expiry in final blocker scan before check: 0 claims').toBe(0)
   expect(h.selectedIds, 'expiry in final blocker scan before check: 0 selections').toEqual([])
+  expect(stripGen(h.tapCueEvents), 'review 27 (3a): timeout cue').toEqual([{ state: 'waiting', replaced: false }, { state: 'cancelled', reason: 'timeout' }])
 })
 
 test('review 27 (3b): expiry during final blocker scan before claim at 30,000 ms total', async () => {
@@ -1513,6 +1549,7 @@ test('review 27 (3b): expiry during final blocker scan before claim at 30,000 ms
   expect(h.serverCheckCalls, 'expiry in final blocker scan before claim: 1 check').toBe(1)
   expect(h.counts.claimTap, 'expiry in final blocker scan before claim: 0 claims').toBe(0)
   expect(h.selectedIds, 'expiry in final blocker scan before claim: 0 selections').toEqual([])
+  expect(stripGen(h.tapCueEvents), 'review 27 (3b): timeout cue').toEqual([{ state: 'waiting', replaced: false }, { state: 'cancelled', reason: 'timeout' }])
 })
 
 test('review 27 (3c): expiry during final blocker scan before selection at 30,000 ms total', async () => {
@@ -1533,6 +1570,7 @@ test('review 27 (3c): expiry during final blocker scan before selection at 30,00
   expect(h.serverCheckCalls, 'expiry in final blocker scan before selection: 1 check').toBe(1)
   expect(h.counts.claimTap, 'expiry in final blocker scan before selection: 1 claim').toBe(1)
   expect(h.selectedIds, 'expiry in final blocker scan before selection: 0 selections').toEqual([])
+  expect(stripGen(h.tapCueEvents), 'review 27 (3c): timeout cue').toEqual([{ state: 'waiting', replaced: false }, { state: 'cancelled', reason: 'timeout' }])
 })
 
 test('review 27 (3d): warm-path 30 s window starts at tappedAtMs despite 10 ms blocker scan (no selection at 30,000 ms)', async () => {
@@ -2227,7 +2265,9 @@ test('bg refresh point 4b: hostile IDs, args, vetoes, host errors, and held race
     h => { h.pageHidden = false; h.pageVisible = true }, h => { h.online = false },
     h => { h.syncActive = false }, h => { h.launchDone = false },
     h => { h.notebookReady = false }, h => { h.inBlockedLifecycle = true },
-    h => { h.inSignOutOrDeparture = true }, h => { h.hasBlocker = true }, h => { h.hasBgBlocker = true },
+    h => { h.inSignOutOrDeparture = true }, h => { h.hasBlocker = true },
+    h => { h.hasBlocker = 'mindbox' }, h => { h.hasBlocker = 'editor' }, h => { h.hasBlocker = 'dialog' },
+    h => { h.hasBgBlocker = true },
   ]
   for (const v of vetoes) {
     const h = await mkBg()
@@ -2235,6 +2275,14 @@ test('bg refresh point 4b: hostile IDs, args, vetoes, host errors, and held race
     expect(await bgRun(h)).toEqual(bgEq('skip'))
     expect([h.counts.takeBackgroundTarget, h.watches.length]).toEqual([0, 0])
   }
+  const hQuietBg = await mkBg()
+  hQuietBg.hasBlocker = null
+  const quietBgP = bgRun(hQuietBg)
+  await flushMicrotasks()
+  expect(hQuietBg.counts.takeBackgroundTarget, 'quiet null blocker reaches takeBackgroundTarget').toBe(1)
+  hQuietBg.watches[0].emit(bgSrv(vDoc('quiet')))
+  hQuietBg.ctrl.onSnapshotsInSync()
+  expect(await quietBgP).toEqual(bgEq('no_change'))
   expect(await bgRun(await mkBg({ v: 1 }))).toEqual(bgEq('skip'))
   const hTap = await mkBg()
   hTap.setServerCheck(() => deferred<boolean>().promise)
@@ -2283,5 +2331,938 @@ test('bg refresh point 4b: hostile IDs, args, vetoes, host errors, and held race
       if (isTap) expect([h.counts.takeTap, h.counts.claimTap, h.selectedIds]).toEqual([1, 1, ['local-todo-9']])
       expect(h.clock.activeTimerCount()).toBe(0)
     }
+  }
+})
+
+const stripGen = (events: PushTapCueState[]) => {
+  let prevGen = 0
+  return events.map(ev => {
+    expect(Object.isFrozen(ev), 'tap cue event must be frozen').toBe(true)
+    const gen = ev.generation
+    expect(typeof gen === 'number' && Number.isInteger(gen) && gen > prevGen, 'monotonic generation').toBe(true)
+    prevGen = gen
+    const keys = Object.keys(ev).sort()
+    const state = ev.state
+    if (state === 'waiting') expect(keys).toEqual(['generation', 'replaced', 'state'])
+    else if (state === 'cancelled') expect(keys).toEqual(['generation', 'reason', 'state'])
+    else expect(keys).toEqual(['generation', 'state'])
+    const serialized = JSON.stringify(ev)
+    expect(serialized).not.toContain(ID1)
+    expect(serialized).not.toContain(ID2)
+    expect(serialized).not.toContain(ID3)
+    expect(serialized).not.toContain(OWNER)
+    expect(serialized).not.toContain('todo-123')
+    const out: Record<string, unknown> = { state }
+    if ('replaced' in ev) out.replaced = ev.replaced
+    if ('reason' in ev) out.reason = ev.reason
+    return out
+  })
+}
+
+const makeTap = (clock: FakeClock, tapId = ID2, id = 'todo-123', offsetMs = 0) => ({
+  tapId,
+  id,
+  enrollmentId: ID1,
+  tappedAtMs: clock.wallMs - offsetMs,
+  expiresAtMs: clock.wallMs - offsetMs + PUSH_TAP_TTL_MS,
+})
+
+test('tap cue (point 1): silence on empty/malformed/expired/unbound/bg and no waiting flash on immediate discard', async () => {
+  // 1. Empty, malformed, already expired at parse, bridge error without active tap, wrong-window/unbound -> silent
+  const hSilent = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const silentReplies: unknown[] = [
+    { tap: null },
+    { tap: { bad: true } },
+    { tap: { ...LITERAL_TAP, tappedAtMs: 1_800_000_010_000 - PUSH_TAP_TTL_MS, expiresAtMs: 1_800_000_010_000 } },
+    { error: 'unavailable' },
+    { error: 'denied' },
+    { error: 'failed' },
+    { error: 'cancelled' },
+  ]
+  for (const r of silentReplies) {
+    hSilent.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve(r) : Promise.resolve({ claimed: true })))
+    await hSilent.ctrl.pullTap()
+    await flushMicrotasks()
+  }
+  // Unbound replies (owner UID, document, or bridge handler changed during takeTap) -> silent
+  for (const [label, unbind] of [
+    ['confirmedUid changed', (h: Awaited<ReturnType<typeof makeV2Harness>>) => { h.confirmedUid = 'other-user' }],
+    ['document changed', (h: Awaited<ReturnType<typeof makeV2Harness>>) => { h.docObj = { tag: 'doc-2' } }],
+    ['handler changed', (h: Awaited<ReturnType<typeof makeV2Harness>>) => {
+      h.bridge = Object.freeze({ version: 2, handler: { postMessage: () => Promise.resolve({ tap: null }) } })
+    }],
+  ] as const) {
+    const hUnb = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+    const gUnb = deferred<unknown>()
+    hUnb.setOnBridge(req => (req.op === 'takeTap' ? gUnb.promise : Promise.resolve({ claimed: true })))
+    void hUnb.ctrl.pullTap()
+    unbind(hUnb)
+    gUnb.resolve({ tap: LITERAL_TAP })
+    await flushMicrotasks()
+    expect(hUnb.tapCueEvents, `unbound pull (${label}) earns no cue`).toEqual([])
+  }
+  expect(hSilent.tapCueEvents, 'empty/malformed/expired/error-without-wait earn no cue').toEqual([])
+
+  // 3. Pre-reply blocker at trigger (including closed before reply, throwing probe -> null): direct cancellation, NO waiting flash
+  const blockerCases: Array<[string, () => boolean | 'mindbox' | 'editor' | 'dialog' | null, string | null]> = [
+    ['mindbox', () => 'mindbox', 'mindbox'],
+    ['editor', () => 'editor', 'editor'],
+    ['dialog', () => 'dialog', 'dialog'],
+    ['boolean true', () => true, null],
+    ['throwing probe', () => { throw new Error('probe-boom') }, null],
+  ]
+  for (const [label, probe, wantReason] of blockerCases) {
+    const h = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+    const gate = deferred<unknown>()
+    let active = true
+    h.setHasBlocker(() => (active ? probe() : false))
+    h.setOnBridge(req => (req.op === 'takeTap' ? gate.promise : Promise.resolve({ claimed: true })))
+    h.ctrl.onPushTapEvent()
+    active = false // closed before takeTap returns
+    gate.resolve({ tap: LITERAL_TAP })
+    await flushMicrotasks()
+    expect(stripGen(h.tapCueEvents), `blocker at trigger (${label}): direct cancel, no waiting flash`).toEqual([
+      { state: 'cancelled', reason: wantReason },
+    ])
+    expect([h.serverCheckCalls, h.counts.claimTap, h.selectedIds.length]).toEqual([0, 0, 0])
+  }
+
+  // 4. Transient dialog/editor/mindbox and input/nav during active & trailing pull; first observed wins; later genuine wake starts clean
+  const hActivePull = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const g1 = deferred<unknown>()
+  hActivePull.setOnBridge(req => (req.op === 'takeTap' ? g1.promise : Promise.resolve({ claimed: true })))
+  hActivePull.ctrl.onPushTapEvent()
+  hActivePull.ctrl.onBlockerStateChange('dialog')
+  hActivePull.ctrl.onUserInput() // second event during pull must not overwrite first ('dialog')
+  g1.resolve({ tap: LITERAL_TAP })
+  await flushMicrotasks()
+  expect(stripGen(hActivePull.tapCueEvents), 'transient dialog then input during pull keeps dialog').toEqual([
+    { state: 'cancelled', reason: 'dialog' },
+  ])
+
+  const hTrail = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const tp1 = deferred<unknown>(), tp2 = deferred<unknown>()
+  let tpn = 0
+  hTrail.setOnBridge(req => (req.op === 'takeTap' ? (++tpn === 1 ? tp1.promise : tp2.promise) : Promise.resolve({ claimed: true })))
+  void hTrail.ctrl.pullTap()
+  hTrail.ctrl.onUserInput() // cancels active pull, NOT a later wake
+  hTrail.ctrl.onPushTapEvent() // trailing pull starts clean after earlier input
+  hTrail.ctrl.onBlockerStateChange('editor') // cancels trailing pull with editor
+  tp1.resolve({ tap: null })
+  await flushMicrotasks()
+  tp2.resolve({ tap: LITERAL_TAP })
+  await flushMicrotasks()
+  expect(stripGen(hTrail.tapCueEvents), 'trailing pull keeps its own first reason (editor)').toEqual([
+    { state: 'cancelled', reason: 'editor' },
+  ])
+
+  // Later genuine wake after earlier input stays clean and succeeds
+  const hCleanAfter = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const ca1 = deferred<unknown>(), ca2 = deferred<unknown>()
+  let can = 0
+  hCleanAfter.setOnBridge(req => (req.op === 'takeTap' ? (++can === 1 ? ca1.promise : ca2.promise) : Promise.resolve({ claimed: true })))
+  void hCleanAfter.ctrl.pullTap()
+  hCleanAfter.ctrl.onUserInput()
+  hCleanAfter.ctrl.onPushTapEvent()
+  ca1.resolve({ tap: null })
+  await flushMicrotasks()
+  ca2.resolve({ tap: LITERAL_TAP })
+  await flushMicrotasks()
+  expect(stripGen(hCleanAfter.tapCueEvents), 'later wake after input starts clean and succeeds').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'clear' },
+  ])
+
+  // 4b. onNavigation during pull -> input, no waiting flash
+  const hNavPull = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const gNav = deferred<unknown>()
+  hNavPull.setOnBridge(req => (req.op === 'takeTap' ? gNav.promise : Promise.resolve({ claimed: true })))
+  hNavPull.ctrl.onPushTapEvent()
+  hNavPull.ctrl.onNavigation()
+  gNav.resolve({ tap: LITERAL_TAP })
+  await flushMicrotasks()
+  expect(stripGen(hNavPull.tapCueEvents), 'navigation during pull -> input, no waiting flash').toEqual([
+    { state: 'cancelled', reason: 'input' },
+  ])
+
+  // 5. Deletion during pull: matching ID -> unavailable; unrelated ID -> clean
+  const hDel = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const gDel = deferred<unknown>()
+  hDel.setOnBridge(req => (req.op === 'takeTap' ? gDel.promise : Promise.resolve({ claimed: true })))
+  hDel.ctrl.onPushTapEvent()
+  hDel.ctrl.onItemDeleted('other-999')
+  hDel.ctrl.onItemDeleted('todo-123')
+  gDel.resolve({ tap: LITERAL_TAP })
+  await flushMicrotasks()
+  expect(stripGen(hDel.tapCueEvents), 'deleted during pull -> unavailable, no waiting flash').toEqual([
+    { state: 'cancelled', reason: 'unavailable' },
+  ])
+
+  // 6. Nonfinite initial monotonic reading at beginTapWait (line 1202) -> plain cancel, no waiting flash
+  const ckNan = new FakeClock(1_800_000_010_000, Number.NaN)
+  const hNan = await makeV2Harness({ version: 2, clock: ckNan })
+  hNan.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true })))
+  hNan.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(stripGen(hNan.tapCueEvents), 'nonfinite initial monotonic reading -> plain cancel, no wait flash').toEqual([
+    { state: 'cancelled', reason: null },
+  ])
+  expect([hNan.serverCheckCalls, hNan.counts.claimTap, hNan.selectedIds.length]).toEqual([0, 0, 0])
+
+  // 7. Immediate resolveTapTarget cancel vs throw on first synchronous advance -> no waiting flash
+  for (const [label, fn, wantReason] of [
+    ['unavailable target', () => ({ kind: 'cancel' as const }), 'unavailable'],
+    ['throwing resolver', () => { throw new Error('resolver-boom') }, null],
+  ] as const) {
+    const h = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+    h.setResolveTarget(fn)
+    h.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true })))
+    h.ctrl.onPushTapEvent()
+    await flushMicrotasks()
+    expect(stripGen(h.tapCueEvents), `immediate ${label} -> no waiting flash`).toEqual([
+      { state: 'cancelled', reason: wantReason },
+    ])
+  }
+
+  // 8. __pushIdle excludes tap waits; cancelled tap whose notice alone remains does NOT block background refresh once blockers clear
+  const ckBg = new FakeClock(1_800_000_010_000, 10_000)
+  const hBg = await makeV2Harness({ version: 2, clock: ckBg })
+  const bgTapCheck = deferred<boolean>()
+  hBg.setServerCheck(() => bgTapCheck.promise)
+  hBg.setOnBridge(req =>
+    req.op === 'takeTap'
+      ? Promise.resolve({ tap: makeTap(ckBg, ID2, 'todo-9') })
+      : req.op === 'takeBackgroundTarget'
+        ? Promise.resolve({ id: 'todo-1' })
+        : Promise.resolve({ error: 'denied' }),
+  )
+  hBg.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(hBg.ctrl.isIdle(), 'isIdle() stays true while only tap waits').toBe(true)
+  expect(stripGen(hBg.tapCueEvents)).toEqual([{ state: 'waiting', replaced: false }])
+  hBg.pageHidden = true; hBg.pageVisible = false
+  expect((await hBg.ctrl.runBackgroundRefresh(ID1, { expiresAtMs: ckBg.wallMs + 3_000, budgetMs: 3_000 }, 0)).outcome).toBe('skip')
+  expect(hBg.counts.takeBackgroundTarget, 'live tap wait vetoes background refresh').toBe(0)
+  // Cancel tap with a blocker, then clear blocker (leaving only the cue notice conceptually active) -> bg refresh is admitted!
+  hBg.hasBlocker = 'dialog'
+  hBg.ctrl.onBlockerStateChange('dialog')
+  hBg.hasBlocker = false
+  expect(stripGen(hBg.tapCueEvents)).toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: 'dialog' },
+  ])
+  const bgP = hBg.ctrl.runBackgroundRefresh(ID1, { expiresAtMs: ckBg.wallMs + 3_000, budgetMs: 3_000 }, 0)
+  await flushMicrotasks()
+  expect(hBg.counts.takeBackgroundTarget, 'cancelled tap notice never blocks background admission').toBe(1)
+  hBg.watches[0].emit({ exists: true, fromCache: false, hasPendingWrites: false, data: { user: OWNER, text: 'bg' } })
+  hBg.ctrl.onSnapshotsInSync()
+  expect((await bgP).outcome).toBe('no_change')
+  expect(stripGen(hBg.tapCueEvents), 'background refresh emits no tap cue events').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: 'dialog' },
+  ])
+})
+
+test('tap cue (point 1): wait reasons, deadlines (29,999 vs 30,000 ms, +19 s, hung check/claim, 3 lookups), suspended return & invalid clocks', async () => {
+  // 1. Cold launch wait -> _server_check false, reject, and synchronous throw -> 'check'
+  for (const [label, checkFn] of [
+    ['false', () => Promise.resolve(false)],
+    ['reject', () => Promise.reject(new Error('veto'))],
+    ['sync throw', () => { throw new Error('sync-veto') }],
+  ] as const) {
+    const h = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000), launchDone: false })
+    h.setServerCheck(checkFn)
+    h.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true })))
+    h.ctrl.onPushTapEvent()
+    await flushMicrotasks()
+    expect(stripGen(h.tapCueEvents), `cold wait (${label})`).toEqual([{ state: 'waiting', replaced: false }])
+    h.launchDone = true
+    h.ctrl.onTapStateChange()
+    await flushMicrotasks()
+    expect(stripGen(h.tapCueEvents), `serverCheck ${label} -> check`).toEqual([
+      { state: 'waiting', replaced: false },
+      { state: 'cancelled', reason: 'check' },
+    ])
+  }
+
+  // 3. Late pull (+19 s -> 11 s left), 29,999 vs 30,000 ms, hung check and hung claim -> timeout
+  const ckLate = new FakeClock(1_800_000_029_000, 10_000)
+  const hLate = await makeV2Harness({ version: 2, clock: ckLate, launchDone: false })
+  hLate.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true })))
+  hLate.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  ckLate.advance(10_999) // 29,999 ms total
+  expect(stripGen(hLate.tapCueEvents), '29,999 ms still waiting').toEqual([{ state: 'waiting', replaced: false }])
+  ckLate.advance(1) // 30,000 ms total
+  expect(stripGen(hLate.tapCueEvents), '30,000 ms (+19 s pull + 11 s) -> timeout').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: 'timeout' },
+  ])
+
+  // Hung check reaching 30,000 ms -> timeout
+  const ckHungCheck = new FakeClock(1_800_000_010_000, 10_000)
+  const hHungCheck = await makeV2Harness({ version: 2, clock: ckHungCheck })
+  hHungCheck.setServerCheck(() => deferred<boolean>().promise)
+  hHungCheck.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true })))
+  hHungCheck.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  ckHungCheck.advance(PUSH_TAP_TTL_MS)
+  expect(stripGen(hHungCheck.tapCueEvents)).toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: 'timeout' },
+  ])
+
+  // Hung claim reaching 30,000 ms -> timeout
+  const ckHungClaim = new FakeClock(1_800_000_010_000, 10_000)
+  const hHungClaim = await makeV2Harness({ version: 2, clock: ckHungClaim })
+  hHungClaim.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : deferred<unknown>().promise))
+  hHungClaim.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  ckHungClaim.advance(PUSH_TAP_TTL_MS)
+  expect(stripGen(hHungClaim.tapCueEvents)).toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: 'timeout' },
+  ])
+
+  // 5a. Suspended timer + onVisibleReturn at 30,000 ms: expires to timeout without advancing toward claim; plain hidden/offline don't cancel
+  const ckSusp = new FakeClock(1_800_000_010_000, 10_000)
+  const hSusp = await makeV2Harness({ version: 2, clock: ckSusp, launchDone: false })
+  let takeSusp = 0
+  hSusp.setOnBridge(req =>
+    req.op === 'status'
+      ? Promise.resolve({ state: 'registering', mode: 'v2' })
+      : req.op === 'takeTap'
+        ? Promise.resolve(++takeSusp === 1 ? { tap: LITERAL_TAP } : { tap: null })
+        : Promise.resolve({ claimed: true }),
+  )
+  hSusp.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  hSusp.pageHidden = true; hSusp.pageVisible = false
+  hSusp.ctrl.onVisibilityChange()
+  hSusp.online = false
+  hSusp.ctrl.onOffline()
+  expect(stripGen(hSusp.tapCueEvents), 'plain hide + offline leave wait alive').toEqual([{ state: 'waiting', replaced: false }])
+  ckSusp.suspend(PUSH_TAP_TTL_MS) // timer still pending (not delivered yet)
+  hSusp.pageHidden = false; hSusp.pageVisible = true; hSusp.online = true
+  hSusp.launchDone = true // even if ready now, onVisibleReturn must expire and never advance toward claim
+  hSusp.ctrl.onVisibleReturn()
+  await flushMicrotasks()
+  expect(stripGen(hSusp.tapCueEvents), 'onVisibleReturn expires suspended wait -> timeout').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: 'timeout' },
+  ])
+  expect([hSusp.serverCheckCalls, hSusp.counts.claimTap, hSusp.selectedIds.length]).toEqual([0, 0, 0])
+
+  // 5b. Still-live return twin at 29,999 ms: onVisibleReturn pulls status+takeTap only, NEVER advances toward check/claim/lookup until next state change
+  const ckLiveRet = new FakeClock(1_800_000_010_000, 10_000)
+  const hLiveRet = await makeV2Harness({ version: 2, clock: ckLiveRet, launchDone: false })
+  let takeLiveRet = 0
+  let liveRetLookups = 0
+  hLiveRet.setResolveTarget(id => { liveRetLookups++; return { kind: 'ready', localId: `local-${id}` } })
+  hLiveRet.setOnBridge(req =>
+    req.op === 'status'
+      ? Promise.resolve({ state: 'registering', mode: 'v2' })
+      : req.op === 'takeTap'
+        ? Promise.resolve(++takeLiveRet === 1 ? { tap: LITERAL_TAP } : { tap: null })
+        : Promise.resolve({ claimed: true }),
+  )
+  hLiveRet.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  hLiveRet.pageHidden = true; hLiveRet.pageVisible = false
+  hLiveRet.ctrl.onVisibilityChange()
+  hLiveRet.launchDone = true // becomes ready while hidden
+  ckLiveRet.suspend(PUSH_TAP_TTL_MS - 1) // 29,999 ms: still live
+  hLiveRet.pageHidden = false; hLiveRet.pageVisible = true
+  hLiveRet.ctrl.onVisibleReturn()
+  await flushMicrotasks()
+  expect([hLiveRet.counts.status, hLiveRet.counts.takeTap], 'return ran one normal status and one return takeTap').toEqual([1, 2])
+  expect([liveRetLookups, hLiveRet.serverCheckCalls, hLiveRet.counts.claimTap, hLiveRet.selectedIds.length], 'return does not advance a live wait').toEqual([0, 0, 0, 0])
+  expect(stripGen(hLiveRet.tapCueEvents), 'live wait remains waiting across return').toEqual([{ state: 'waiting', replaced: false }])
+  hLiveRet.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  expect([hLiveRet.serverCheckCalls, hLiveRet.counts.claimTap, hLiveRet.selectedIds], 'next state change selects once').toEqual([1, 1, ['local-todo-123']])
+  expect(stripGen(hLiveRet.tapCueEvents)).toEqual([{ state: 'waiting', replaced: false }, { state: 'clear' }])
+
+  // 6. Invalid clocks during wait (NaN wall, NaN mono, wall rollback, mono rollback) -> plain cancel (null), NOT timeout
+  const invalidMutations: Array<[string, (c: FakeClock) => void]> = [
+    ['NaN wall', c => { c.wallMs = Number.NaN }],
+    ['NaN mono', c => { c.monoMs = Number.NaN }],
+    ['wall rollback', c => { c.wallMs -= 1 }],
+    ['mono rollback', c => { c.monoMs -= 1 }],
+  ]
+  for (const [label, mutate] of invalidMutations) {
+    const ck = new FakeClock(1_800_000_010_000, 10_000)
+    const h = await makeV2Harness({ version: 2, clock: ck, launchDone: false })
+    h.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true })))
+    h.ctrl.onPushTapEvent()
+    await flushMicrotasks()
+    mutate(ck)
+    h.ctrl.onTapStateChange()
+    await flushMicrotasks()
+    expect(stripGen(h.tapCueEvents), `invalid clock (${label}) -> plain cancel, not timeout`).toEqual([
+      { state: 'waiting', replaced: false },
+      { state: 'cancelled', reason: null },
+    ])
+  }
+
+  // 7. During wait: matching vs unrelated deletion, onNavigation, throwing blocker probe & throwing resolver
+  const hDelWait = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000), launchDone: false })
+  hDelWait.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true })))
+  hDelWait.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  hDelWait.ctrl.onItemDeleted('other-999')
+  expect(stripGen(hDelWait.tapCueEvents), 'unrelated deletion keeps wait alive').toEqual([{ state: 'waiting', replaced: false }])
+  hDelWait.ctrl.onItemDeleted('todo-123')
+  expect(stripGen(hDelWait.tapCueEvents), 'matching deletion during wait -> unavailable').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: 'unavailable' },
+  ])
+
+  const hNavWait = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000), launchDone: false })
+  hNavWait.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true })))
+  hNavWait.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  hNavWait.ctrl.onNavigation()
+  expect(stripGen(hNavWait.tapCueEvents), 'navigation during wait -> input').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: 'input' },
+  ])
+
+  const hThrowWait = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000), launchDone: false })
+  hThrowWait.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true })))
+  hThrowWait.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  hThrowWait.setHasBlocker(() => { throw new Error('blocker-wait-boom') })
+  hThrowWait.ctrl.onTapStateChange()
+  expect(stripGen(hThrowWait.tapCueEvents), 'throwing blocker during wait -> plain cancel').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: null },
+  ])
+
+  const hResThrowWait = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const resThrowCheck = deferred<boolean>()
+  let throwNow = false
+  hResThrowWait.setServerCheck(() => resThrowCheck.promise)
+  hResThrowWait.setResolveTarget(id => {
+    if (throwNow) throw new Error('resolver-wait-boom')
+    return { kind: 'ready', localId: `local-${id}` }
+  })
+  hResThrowWait.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true })))
+  hResThrowWait.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  throwNow = true
+  hResThrowWait.ctrl.onTapStateChange()
+  expect(stripGen(hResThrowWait.tapCueEvents), 'throwing resolver during wait -> plain cancel').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: null },
+  ])
+})
+
+test('tap cue (point 1): claim failures, post-claim rechecks, uninterrupted selection (true, already selected, false, throw) & scan counts', async () => {
+  // 1. Claim failures -> plain cancellation (null)
+  for (const [label, claimReply] of [
+    ['claimed false', () => Promise.resolve({ claimed: false })],
+    ['error denied', () => Promise.resolve({ error: 'denied' })],
+    ['malformed', () => Promise.resolve({ nope: 1 })],
+    ['rejected', () => Promise.reject(new Error('bridge-reject'))],
+  ] as const) {
+    const h = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+    h.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : claimReply()))
+    h.ctrl.onPushTapEvent()
+    await flushMicrotasks()
+    expect(stripGen(h.tapCueEvents), `claim ${label} -> plain cancel`).toEqual([
+      { state: 'waiting', replaced: false },
+      { state: 'cancelled', reason: null },
+    ])
+    expect(h.selectedIds).toEqual([])
+  }
+
+  // 2. Post-claim final rechecks: lost currentness / missing target -> plain null; cancelled target -> unavailable; blocker -> editor
+  const postClaimCases: Array<[string, (h: Awaited<ReturnType<typeof makeV2Harness>>) => void, string | null]> = [
+    ['lost serverCurrent', h => { h.serverCurrent = false }, null],
+    ['lost serverConfirmed', h => { h.serverConfirmed = false }, null],
+    ['lost launchDone', h => { h.launchDone = false }, null],
+    ['now missing target', h => { h.setResolveTarget(() => ({ kind: 'missing' })) }, null],
+    ['now cancelled target', h => { h.setResolveTarget(() => ({ kind: 'cancel' })) }, 'unavailable'],
+    ['now editor open', h => { h.hasBlocker = 'editor' }, 'editor'],
+  ]
+  for (const [label, mutate, wantReason] of postClaimCases) {
+    const h = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+    const g = deferred<unknown>()
+    h.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : g.promise))
+    h.ctrl.onPushTapEvent()
+    await flushMicrotasks()
+    mutate(h)
+    g.resolve({ claimed: true })
+    await flushMicrotasks()
+    expect(stripGen(h.tapCueEvents), `post-claim ${label}`).toEqual([
+      { state: 'waiting', replaced: false },
+      { state: 'cancelled', reason: wantReason },
+    ])
+    expect(h.selectedIds).toEqual([])
+  }
+
+  // 3. Selection outcomes: true -> clear, false -> interrupted, throw -> interrupted;
+  //    proves exactly 1 selector entry, deadline timer already detached on entry, and no cue callback before selectTapTarget
+  for (const [label, selectFn, wantLast] of [
+    ['returns true', (id: string, sel: string[]) => { sel.push(id); return true }, { state: 'clear' }],
+    ['returns false', () => false, { state: 'interrupted' }],
+    ['throws', () => { throw new Error('select-boom') }, { state: 'interrupted' }],
+  ] as const) {
+    const h = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+    let selectEntries = 0
+    let timersOnEntry = -1
+    let eventsAtSelect = -1
+    h.setSelectTarget(localId => {
+      selectEntries++
+      timersOnEntry = h.clock.activeTimerCount()
+      eventsAtSelect = h.tapCueEvents.length
+      return selectFn(localId, h.selectedIds)
+    })
+    h.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true })))
+    h.ctrl.onPushTapEvent()
+    await flushMicrotasks()
+    expect(selectEntries, `${label}: exactly one selector entry`).toBe(1)
+    expect(timersOnEntry, `${label}: deadline timer already detached on selector entry`).toBe(0)
+    expect(eventsAtSelect, `${label}: no cue event between detach and selectTapTarget`).toBe(1)
+    expect(stripGen(h.tapCueEvents), `selection ${label}`).toEqual([
+      { state: 'waiting', replaced: false },
+      wantLast,
+    ])
+    expect([h.serverCheckCalls, h.counts.claimTap, h.clock.activeTimerCount()]).toEqual([1, 1, 0])
+  }
+
+})
+
+test('tap cue (point 1): status paths, disableExplicit, takeTap errors, ingress stop & blocked lifecycle', async () => {
+  const startWaiting = async () => {
+    const h = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000), launchDone: false })
+    let tapped = false
+    h.setOnBridge(req => {
+      if (req.op === 'takeTap' && !tapped) { tapped = true; return Promise.resolve({ tap: LITERAL_TAP }) }
+      return Promise.resolve({ state: 'ready', mode: 'v2' })
+    })
+    h.ctrl.onPushTapEvent()
+    await flushMicrotasks()
+    expect(stripGen(h.tapCueEvents)).toEqual([{ state: 'waiting', replaced: false }])
+    return h
+  }
+
+  // 1. Observed status 'off' vs 'v1' (both pull() and status()), 'denied' (via runOff), RPC error, V2 failed/registering
+  for (const via of ['pull', 'status'] as const) {
+    const hOff = await startWaiting()
+    hOff.setOnBridge(req => (req.op === 'status' ? Promise.resolve({ state: 'off', mode: null }) : Promise.resolve({ tap: null })))
+    await (via === 'pull' ? hOff.ctrl.pull() : hOff.ctrl.status())
+    await hOff.waitSettled()
+    expect(stripGen(hOff.tapCueEvents), `${via} status off -> alerts_off`).toEqual([
+      { state: 'waiting', replaced: false },
+      { state: 'cancelled', reason: 'alerts_off' },
+    ])
+
+    const hV1 = await startWaiting()
+    hV1.setOnBridge(req =>
+      req.op === 'status'
+        ? Promise.resolve({ state: 'ready', mode: 'v1' })
+        : req.op === 'refresh'
+          ? Promise.resolve({ error: 'unavailable' })
+          : Promise.resolve({ tap: null }),
+    )
+    await (via === 'pull' ? hV1.ctrl.pull() : hV1.ctrl.status())
+    await hV1.waitSettled()
+    expect(stripGen(hV1.tapCueEvents), `${via} status mode v1 -> plain cancel`).toEqual([
+      { state: 'waiting', replaced: false },
+      { state: 'cancelled', reason: null },
+    ])
+
+    const hDenied = await startWaiting()
+    hDenied.setOnBridge(req =>
+      req.op === 'status'
+        ? Promise.resolve({ state: 'denied', mode: null })
+        : req.op === 'disable'
+          ? Promise.resolve({ disabled: true, enrollmentId: null })
+          : Promise.resolve({ tap: null }),
+    )
+    await (via === 'pull' ? hDenied.ctrl.pull() : hDenied.ctrl.status())
+    await hDenied.waitSettled()
+    expect(stripGen(hDenied.tapCueEvents), `${via} status denied -> plain cancel via stop path`).toEqual([
+      { state: 'waiting', replaced: false },
+      { state: 'cancelled', reason: null },
+    ])
+
+    // Status RPC error, V2 failed, V2 registering leave active wait alone
+    for (const reply of [{ error: 'failed' }, { state: 'failed', mode: 'v2' }, { state: 'registering', mode: 'v2' }]) {
+      const hKeep = await startWaiting()
+      hKeep.setOnBridge(req => (req.op === 'status' ? Promise.resolve(reply) : Promise.resolve({ tap: null })))
+      await (via === 'pull' ? hKeep.ctrl.pull() : hKeep.ctrl.status())
+      await hKeep.waitSettled()
+      expect(stripGen(hKeep.tapCueEvents), `${via} ${JSON.stringify(reply)} keeps wait alive`).toEqual([
+        { state: 'waiting', replaced: false },
+      ])
+    }
+  }
+
+  // 2. Local disableExplicit() invalidates before disable resolves (even if disable fails) -> plain cancel
+  const hDis = await startWaiting()
+  const disGate = deferred<unknown>()
+  hDis.setOnBridge(req => (req.op === 'disable' ? disGate.promise : Promise.resolve({ tap: null })))
+  const disP = hDis.ctrl.disableExplicit()
+  expect(stripGen(hDis.tapCueEvents), 'disableExplicit cancels live wait immediately with plain reason').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: null },
+  ])
+  disGate.resolve({ error: 'failed' })
+  await disP
+  expect(stripGen(hDis.tapCueEvents)).toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: null },
+  ])
+  const hDisIdle = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  hDisIdle.setOnBridge(() => Promise.resolve({ disabled: true, enrollmentId: null }))
+  await hDisIdle.ctrl.disableExplicit()
+  expect(hDisIdle.tapCueEvents, 'disableExplicit with no live wait stays silent').toEqual([])
+
+  // 3. takeTap errors: unavailable/denied/failed cancel existing wait (plain); cancelled/malformed leave it alone
+  for (const err of ['unavailable', 'denied', 'failed'] as const) {
+    const h = await startWaiting()
+    h.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ error: err }) : Promise.resolve({ claimed: true })))
+    await h.ctrl.pullTap()
+    await flushMicrotasks()
+    expect(stripGen(h.tapCueEvents), `takeTap ${err} -> plain cancel`).toEqual([
+      { state: 'waiting', replaced: false },
+      { state: 'cancelled', reason: null },
+    ])
+  }
+  for (const reply of [{ error: 'cancelled' }, { bogus: true }]) {
+    const h = await startWaiting()
+    h.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve(reply) : Promise.resolve({ claimed: true })))
+    await h.ctrl.pullTap()
+    await flushMicrotasks()
+    expect(stripGen(h.tapCueEvents), `takeTap ${JSON.stringify(reply)} leaves wait alive`).toEqual([
+      { state: 'waiting', replaced: false },
+    ])
+  }
+
+  // 4. onIngressStop: owner present -> sync_stopped; owner departed -> clear; no wait -> silent
+  const hIng = await startWaiting()
+  hIng.ctrl.onIngressStop()
+  expect(stripGen(hIng.tapCueEvents)).toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: 'sync_stopped' },
+  ])
+  const hIngDep = await startWaiting()
+  hIngDep.inSignOutOrDeparture = true
+  hIngDep.ctrl.onIngressStop()
+  expect(stripGen(hIngDep.tapCueEvents)).toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'clear' },
+  ])
+  const hIngIdle = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  hIngIdle.ctrl.onIngressStop()
+  expect(hIngIdle.tapCueEvents).toEqual([])
+
+  // 5. Blocked lifecycle (recovery/reload) with same owner -> plain cancel; with auth lost -> clear
+  const hRecSame = await startWaiting()
+  hRecSame.inBlockedLifecycle = true
+  hRecSame.ctrl.onTapStateChange()
+  expect(stripGen(hRecSame.tapCueEvents)).toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: null },
+  ])
+  const hRecLost = await startWaiting()
+  hRecLost.confirmedUid = null
+  hRecLost.ctrl.onTapStateChange()
+  expect(stripGen(hRecLost.tapCueEvents)).toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'clear' },
+  ])
+})
+
+test('tap cue (point 1): live replacement, late old replies, release after replacement, discarded replacement, departure clears & throwing observer', async () => {
+  // 1. Live A replaced by live B -> single update with replaced:true; late A check/claim ignored; release cancels B
+  const ck = new FakeClock(1_800_000_010_000, 10_000)
+  const h = await makeV2Harness({ version: 2, clock: ck })
+  const checkA = deferred<boolean>()
+  const checkB = deferred<boolean>()
+  let checks = 0
+  let takes = 0
+  h.setServerCheck(() => (++checks === 1 ? checkA.promise : checkB.promise))
+  h.setOnBridge(req => {
+    if (req.op === 'takeTap') {
+      takes++
+      return Promise.resolve({ tap: makeTap(ck, takes === 1 ? ID2 : ID3, takes === 1 ? 'todo-123' : 'todo-456') })
+    }
+    return Promise.resolve({ claimed: true })
+  })
+  h.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  h.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(stripGen(h.tapCueEvents), 'live A replaced by live B in one update').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'waiting', replaced: true },
+  ])
+  // Late A check fails -> must be ignored
+  checkA.resolve(false)
+  await flushMicrotasks()
+  expect(stripGen(h.tapCueEvents), 'late A failure ignored').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'waiting', replaced: true },
+  ])
+  // Release (trusted touchend/pointerup -> onUserInput) cancels B
+  h.ctrl.onUserInput()
+  checkB.resolve(true)
+  await flushMicrotasks()
+  expect(stripGen(h.tapCueEvents), 'release after replacement cancels B with input').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'waiting', replaced: true },
+    { state: 'cancelled', reason: 'input' },
+  ])
+  expect([h.counts.claimTap, h.selectedIds.length]).toEqual([0, 0])
+
+  // 3. After A is already cancelled, new live B has replaced: false
+  const ckSeq = new FakeClock(1_800_000_010_000, 10_000)
+  const hSeq = await makeV2Harness({ version: 2, clock: ckSeq, launchDone: false })
+  let sTakes = 0
+  hSeq.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: makeTap(ckSeq, ++sTakes === 1 ? ID2 : ID3) }) : Promise.resolve({ claimed: true })))
+  hSeq.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  hSeq.ctrl.onUserInput()
+  hSeq.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(stripGen(hSeq.tapCueEvents), 'new tap after already-cancelled A is not a live replacement').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: 'input' },
+    { state: 'waiting', replaced: false },
+  ])
+
+  // 4. Departure clears BOTH live wait AND already-displayed cancellation; silent when idle
+  const departureActions: Array<[string, (h: Awaited<ReturnType<typeof makeV2Harness>>) => void]> = [
+    ['onSignOut', h => h.ctrl.onSignOut()],
+    ['onAccountDeparture', h => h.ctrl.onAccountDeparture()],
+    ['onPageDeparture', h => h.ctrl.onPageDeparture()],
+    ['onFirstAuthResolved wrong uid', h => h.ctrl.onFirstAuthResolved('someone-else')],
+    ['invalidateWork', h => h.ctrl.invalidateWork()],
+  ]
+  for (const [label, act] of departureActions) {
+    const hIdle = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+    act(hIdle)
+    expect(hIdle.tapCueEvents, `${label} while idle stays silent`).toEqual([])
+
+    const hWait = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000), launchDone: false })
+    hWait.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ disabled: true, enrollmentId: null })))
+    hWait.ctrl.onPushTapEvent()
+    await flushMicrotasks()
+    act(hWait)
+    expect(stripGen(hWait.tapCueEvents), `${label} clears live wait`).toEqual([
+      { state: 'waiting', replaced: false },
+      { state: 'clear' },
+    ])
+
+    const hDone = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+    hDone.hasBlocker = 'dialog'
+    hDone.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ disabled: true, enrollmentId: null })))
+    hDone.ctrl.onPushTapEvent()
+    await flushMicrotasks()
+    act(hDone)
+    expect(stripGen(hDone.tapCueEvents), `${label} clears already-displayed cancellation`).toEqual([
+      { state: 'cancelled', reason: 'dialog' },
+      { state: 'clear' },
+    ])
+  }
+
+  // 5. Throwing observer leaves outcome, counts, selection, and timers unchanged
+  const hThrow = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  hThrow.setOnTapCue(() => { throw new Error('observer-boom') })
+  hThrow.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true })))
+  hThrow.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect([hThrow.serverCheckCalls, hThrow.counts.claimTap, hThrow.selectedIds, hThrow.clock.activeTimerCount()]).toEqual([
+    1,
+    1,
+    ['local-todo-123'],
+    0,
+  ])
+  expect(stripGen(hThrow.tapCueEvents)).toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'clear' },
+  ])
+})
+
+test('tap cue (round 57 blocking 1): empty or malformed pull during transient blocked lifecycle preserves live wait A, while valid B retires A', async () => {
+  // 1. Empty {tap:null} and malformed pull during transient inBlockedLifecycle must preserve A
+  for (const [label, secondReply] of [
+    ['null reply', { tap: null }],
+    ['malformed reply', { tap: { bad: 1 } }],
+  ] as const) {
+    const ck = new FakeClock(1_800_000_010_000, 10_000)
+    const h = await makeV2Harness({ version: 2, clock: ck })
+    const checkA = deferred<boolean>()
+    const pull2 = deferred<unknown>()
+    let takes = 0
+    h.setServerCheck(() => checkA.promise)
+    h.setOnBridge(req => {
+      if (req.op === 'takeTap') return ++takes === 1 ? Promise.resolve({ tap: makeTap(ck, ID2, 'todo-123') }) : pull2.promise
+      return Promise.resolve({ claimed: true })
+    })
+    h.ctrl.onPushTapEvent()
+    await flushMicrotasks()
+    expect(stripGen(h.tapCueEvents)).toEqual([{ state: 'waiting', replaced: false }])
+
+    // Start second takeTap, flip inBlockedLifecycle true before it settles, then clear flag before A's check resolves
+    void h.ctrl.pullTap()
+    h.inBlockedLifecycle = true
+    pull2.resolve(secondReply)
+    await flushMicrotasks()
+    h.inBlockedLifecycle = false
+    checkA.resolve(true)
+    await flushMicrotasks()
+
+    expect([h.counts.claimTap, h.selectedIds], `${label}: A still claims and selects`).toEqual([1, ['local-todo-123']])
+    expect(stripGen(h.tapCueEvents), `${label}: no spurious cancel on transient blocked empty/malformed pull`).toEqual([
+      { state: 'waiting', replaced: false },
+      { state: 'clear' },
+    ])
+  }
+
+  // 2. Valid nonempty B during transient inBlockedLifecycle retires A and reports only B's plain cancellation
+  const ckB = new FakeClock(1_800_000_010_000, 10_000)
+  const hB = await makeV2Harness({ version: 2, clock: ckB })
+  const checkAB = deferred<boolean>()
+  const pullB = deferred<unknown>()
+  let takesB = 0
+  hB.setServerCheck(() => checkAB.promise)
+  hB.setOnBridge(req => {
+    if (req.op === 'takeTap') return ++takesB === 1 ? Promise.resolve({ tap: makeTap(ckB, ID2, 'todo-123') }) : pullB.promise
+    return Promise.resolve({ claimed: true })
+  })
+  hB.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  void hB.ctrl.pullTap()
+  hB.inBlockedLifecycle = true
+  pullB.resolve({ tap: makeTap(ckB, ID3, 'todo-456') })
+  await flushMicrotasks()
+  hB.inBlockedLifecycle = false
+  checkAB.resolve(true)
+  await flushMicrotasks()
+  expect([hB.counts.claimTap, hB.selectedIds]).toEqual([0, []])
+  expect(stripGen(hB.tapCueEvents), 'valid B during blocked lifecycle reports only B plain cancellation').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: null },
+  ])
+
+  // 3. Control: actual recovery cancellation via onTapStateChange ends A directly even without a coincident pull
+  const ckCtrl = new FakeClock(1_800_000_010_000, 10_000)
+  const hCtrl = await makeV2Harness({ version: 2, clock: ckCtrl })
+  const checkCtrl = deferred<boolean>()
+  hCtrl.setServerCheck(() => checkCtrl.promise)
+  hCtrl.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: makeTap(ckCtrl, ID2, 'todo-123') }) : Promise.resolve({ claimed: true })))
+  hCtrl.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  hCtrl.inBlockedLifecycle = true
+  hCtrl.ctrl.onTapStateChange()
+  hCtrl.inBlockedLifecycle = false
+  checkCtrl.resolve(true)
+  await flushMicrotasks()
+  expect([hCtrl.counts.claimTap, hCtrl.selectedIds]).toEqual([0, []])
+  expect(stripGen(hCtrl.tapCueEvents)).toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: null },
+  ])
+})
+
+test('tap cue (round 57 blocking 2): failed or throwing selection after invalidateWork or changed document stays cleared, never interrupted', async () => {
+  // 1. Selector calls invalidateWork() and returns false -> waiting then clear (never interrupted)
+  const hInv = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  hInv.setSelectTarget(() => {
+    hInv.ctrl.invalidateWork()
+    return false
+  })
+  hInv.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true })))
+  hInv.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(stripGen(hInv.tapCueEvents), 'invalidateWork inside selector returning false stays cleared').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'clear' },
+  ])
+
+  // 2. Selector changes document binding and throws -> waiting then clear (never interrupted)
+  const hDoc = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  hDoc.setSelectTarget(() => {
+    hDoc.docObj = { tag: 'doc-2' }
+    throw new Error('navigated-away')
+  })
+  hDoc.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true })))
+  hDoc.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(stripGen(hDoc.tapCueEvents), 'changed document inside throwing selector clears instead of interrupted').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'clear' },
+  ])
+})
+
+test('tap cue (round 57 blocking 3): cancelSeq captured before initial blocker probe, and replacement bit requires still-live unexpired A', async () => {
+  // 1. First blocker probe calls onNavigation() once and returns false -> direct plain cancel, 0 checks/claims/selections
+  const hNavProbe = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  let probed = false
+  hNavProbe.setHasBlocker(() => {
+    if (!probed) {
+      probed = true
+      hNavProbe.ctrl.onNavigation()
+    }
+    return false
+  })
+  hNavProbe.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true })))
+  hNavProbe.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect([hNavProbe.serverCheckCalls, hNavProbe.counts.claimTap, hNavProbe.selectedIds]).toEqual([0, 0, []])
+  expect(stripGen(hNavProbe.tapCueEvents), 'navigation during first blocker probe discards tap directly').toEqual([
+    { state: 'cancelled', reason: null },
+  ])
+
+  // 2. Replacement bit with A's claim held and timer suspended: 29,999 ms -> replaced:true; 30,000 ms -> replaced:false;
+  //    late positive claim for A is ignored and only B selects (no timeout flash for expired A over B)
+  for (const [elapsedMs, wantReplaced] of [
+    [PUSH_TAP_TTL_MS - 1, true],
+    [PUSH_TAP_TTL_MS, false],
+  ] as const) {
+    const ck = new FakeClock(1_800_000_010_000, 10_000)
+    const h = await makeV2Harness({ version: 2, clock: ck })
+    const claimA = deferred<unknown>()
+    const claimB = deferred<unknown>()
+    let takes = 0
+    let claims = 0
+    h.setOnBridge(req => {
+      if (req.op === 'takeTap') {
+        takes++
+        return Promise.resolve({ tap: makeTap(ck, takes === 1 ? ID2 : ID3, takes === 1 ? 'todo-123' : 'todo-456') })
+      }
+      claims++
+      return claims === 1 ? claimA.promise : claimB.promise
+    })
+    h.ctrl.onPushTapEvent()
+    await flushMicrotasks()
+    expect(h.counts.claimTap).toBe(1)
+
+    // Suspend clock (no timer delivery, no visibility callback) to elapsedMs, then deliver fresh B via tap wake
+    ck.suspend(elapsedMs)
+    h.ctrl.onPushTapEvent()
+    await flushMicrotasks()
+    expect(stripGen(h.tapCueEvents), `elapsed=${elapsedMs}ms -> replaced:${wantReplaced} without flashing expired A`).toEqual([
+      { state: 'waiting', replaced: false },
+      { state: 'waiting', replaced: wantReplaced },
+    ])
+
+    // Release A's late positive claim first, then B's claim -> only B selects
+    claimA.resolve({ claimed: true })
+    await flushMicrotasks()
+    expect(h.selectedIds, `elapsed=${elapsedMs}ms: late A claim ignored`).toEqual([])
+    claimB.resolve({ claimed: true })
+    await flushMicrotasks()
+    expect(h.selectedIds, `elapsed=${elapsedMs}ms: only B selects`).toEqual(['local-todo-456'])
+    expect(stripGen(h.tapCueEvents)).toEqual([
+      { state: 'waiting', replaced: false },
+      { state: 'waiting', replaced: wantReplaced },
+      { state: 'clear' },
+    ])
   }
 })

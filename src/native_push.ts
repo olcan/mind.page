@@ -388,6 +388,25 @@ export async function openPushRecord(cipher: unknown, expectedUid: string, key: 
 export type PushProfileSnapshot = { readonly exists: boolean; readonly data: Record<string, unknown> | undefined; readonly fromCache: boolean; readonly hasPendingWrites: boolean }
 export type PushProfileTx = { get: () => Promise<{ readonly exists: boolean; readonly data: Record<string, unknown> | undefined }>; update: (patch: { nativePushV1: unknown }) => void }
 export type PushProfileStore = { readServer: (uid: string) => Promise<PushProfileSnapshot>; runTransaction: <T>(uid: string, body: (tx: PushProfileTx) => Promise<T>) => Promise<T>; deleteSentinel: () => unknown }
+export const PUSH_TAP_CUE_REASONS = [
+  'input',
+  'mindbox',
+  'editor',
+  'dialog',
+  'timeout',
+  'unavailable',
+  'check',
+  'alerts_off',
+  'sync_stopped',
+] as const
+export type PushTapCueReason = (typeof PUSH_TAP_CUE_REASONS)[number]
+export type PushTapBlockerReason = 'mindbox' | 'editor' | 'dialog'
+export type PushTapCueState =
+  | { readonly state: 'waiting'; readonly generation: number; readonly replaced: boolean }
+  | { readonly state: 'cancelled'; readonly generation: number; readonly reason: PushTapCueReason | null }
+  | { readonly state: 'interrupted'; readonly generation: number }
+  | { readonly state: 'clear'; readonly generation: number }
+export type PushTapCueObserver = (event: PushTapCueState) => void
 export type PushTapTargetResult = { readonly kind: 'ready'; readonly localId: string } | { readonly kind: 'missing' } | { readonly kind: 'cancel' }
 export type PushControllerDeps = {
   ownerUid: string; now: () => number; monoNow?: () => number
@@ -401,7 +420,8 @@ export type PushControllerDeps = {
   profileStore: PushProfileStore
   notebookReady?: () => boolean; launchDone?: () => boolean
   serverConfirmed?: () => boolean; serverCurrent?: () => boolean; pageVisible?: () => boolean; serverCheck?: () => Promise<boolean>
-  hasDraftOrEditorOrModal?: () => boolean; resolveTapTarget?: (savedId: string) => PushTapTargetResult; selectTapTarget?: (localId: string) => boolean
+  hasDraftOrEditorOrModal?: () => boolean | PushTapBlockerReason | null; resolveTapTarget?: (savedId: string) => PushTapTargetResult; selectTapTarget?: (localId: string) => boolean
+  onTapCue?: PushTapCueObserver
   pageHidden?: () => boolean; online?: () => boolean; syncActive?: () => boolean
   hasBackgroundBlocker?: () => boolean; latestReceipt?: () => BgReceipt
   hiddenIndex?: () => HiddenIndex; watchItemDoc?: BgWatchSubscribe
@@ -416,12 +436,20 @@ type PendingStop = { readonly B: Binding; readonly awaiting: boolean; readonly i
 type NormalizedStatus = { readonly ok: true; readonly state: NativePushState; readonly mode: NativePushMode | null } | PushReplyErr
 type NormalizedEnable = { readonly ok: true; readonly v: 1; readonly tuple: NativePushTuple } | { readonly ok: true; readonly v: 2; readonly tuple: NativePushV2EnableTuple } | PushReplyErr
 type NormalizedRefresh = { readonly ok: true; readonly tuple: NativePushV2RefreshTuple } | PushReplyErr
-type TapPullReq = { readonly cancelSeq: number; readonly blockedAtTrigger: boolean; deletedIds: Set<string> | null }
+type TapPullReq = {
+  readonly cancelSeq: number; readonly blockedAtTrigger: boolean
+  firstReason: PushTapCueReason | null | undefined; deletedIds: Set<string> | null
+}
 type TapWait = {
   readonly epoch: number; readonly B: Binding; readonly tap: NativePushTap; readonly startCancelSeq: number
   readonly pulledMono: number; readonly totalMonoDeadline: number
   serverCheckState: 'idle' | 'pending' | 'ok'; claiming: boolean; timer: unknown | undefined
 }
+type TapTimeSample = { readonly kind: 'ok'; readonly remainingMs: number } | { readonly kind: 'expired' } | { readonly kind: 'invalid' }
+type ResolvedTapTarget =
+  | { readonly kind: 'ready'; readonly localId: string }
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'cancel'; readonly unavailable: boolean }
 type SlotWriteSpec =
   | { readonly kind: 'enable'; readonly targetVersion: 1 | 2; readonly baselineRaw: string | undefined; readonly input: PushRecordInput }
   | { readonly kind: 'refresh'; readonly expectedVersion: 1 | 2; readonly baselineRaw: string; readonly input: PushRecordInput }
@@ -436,6 +464,8 @@ export function createNativePushController(deps: PushControllerDeps) {
   let tapPullInFlight = false, tapPullPromise: Promise<void> | null = null
   let activePull: TapPullReq | null = null, trailingPull: TapPullReq | null = null
   let activeTap: TapWait | null = null
+  let tapCueGen = 0
+  let tapCueActive = false
   let badgeSource: (() => unknown) | null = null
   let badgeDirty = false
 
@@ -493,28 +523,82 @@ export function createNativePushController(deps: PushControllerDeps) {
   const fmtStatus = (state: NativePushState | 'unknown', match: PushAccountMatch, opts?: PushStatusFormatOptions): string =>
     formatPushStatus(state, match, { mode: opts?.mode, accountMode: opts?.accountMode, suffix: opts?.suffix ?? (stopFailedSticky && (state === 'off' || state === 'unknown') ? 'stop-failed' : undefined) })
 
+  const isTapBlockerReason = (v: unknown): v is PushTapBlockerReason => v === 'mindbox' || v === 'editor' || v === 'dialog'
+  const emitTapCue = (
+    next:
+      | { readonly state: 'waiting'; readonly replaced: boolean }
+      | { readonly state: 'cancelled'; readonly reason: PushTapCueReason | null }
+      | { readonly state: 'interrupted' }
+      | { readonly state: 'clear' },
+  ): void => {
+    if (next.state === 'clear') {
+      if (!tapCueActive) return
+      tapCueActive = false
+    } else {
+      tapCueActive = true
+    }
+    const generation = ++tapCueGen
+    const event: PushTapCueState =
+      next.state === 'waiting'
+        ? Object.freeze({ state: 'waiting', generation, replaced: next.replaced })
+        : next.state === 'cancelled'
+          ? Object.freeze({ state: 'cancelled', generation, reason: next.reason })
+          : next.state === 'interrupted'
+            ? Object.freeze({ state: 'interrupted', generation })
+            : Object.freeze({ state: 'clear', generation })
+    if (!deps.onTapCue) return
+    try { deps.onTapCue(event) } catch {}
+  }
+  const isOwnerDocBound = (B: Binding): boolean => {
+    try {
+      return !isDeparted() && !signOutStopInFlight && isBasicOwnerContext() &&
+        deps.document() === B.doc && deps.auth() === B.auth &&
+        B.auth.currentUser === B.user && B.user.uid === deps.ownerUid
+    } catch { return false }
+  }
   const clearTapWait = (wait: TapWait | null) => { if (!wait) return; clearT(wait.timer); wait.timer = undefined; if (activeTap === wait) activeTap = null }
-  const cancelActiveTap = () => { tapEpoch++; clearTapWait(activeTap) }
-  const endTapWait = (wait: TapWait) => { if (activeTap === wait) tapEpoch++; clearTapWait(wait) }
+  const detachTap = (wait?: TapWait): TapWait | null => {
+    const target = wait === undefined ? activeTap : activeTap === wait ? wait : null
+    if (wait === undefined || target !== null) tapEpoch++
+    clearTapWait(target)
+    return target
+  }
+  const finishTap = (reason: PushTapCueReason | null = null, wait?: TapWait): void => {
+    const prev = detachTap(wait)
+    if (prev) emitTapCue(isOwnerDocBound(prev.B) ? { state: 'cancelled', reason } : { state: 'clear' })
+  }
+  const notePullCancel = (reason: PushTapCueReason | null) => {
+    if (activePull && activePull.firstReason === undefined) activePull.firstReason = reason
+    if (trailingPull && trailingPull.firstReason === undefined) trailingPull.firstReason = reason
+  }
   const noteTapCancel = () => {
     tapCancelSeq++
+    notePullCancel('input')
     cancelBg('cancelled')
-    if (activeTap) cancelActiveTap()
+    if (activeTap) finishTap('input')
   }
   const dropBadgeSource = () => {
     badgeSource = null
     badgeDirty = false
   }
-  const invalidateWork = () => {
+  const resetWorkState = () => {
     workEpoch++
     tapPullEpoch++
     activePull = null
     trailingPull = null
     cancelBg('cancelled')
-    cancelActiveTap()
     wantPull = false
     stop = null
     seenReadyKeys = new WeakSet()
+  }
+  const invalidateWorkForStop = () => {
+    resetWorkState()
+    finishTap(null)
+  }
+  const invalidateWork = () => {
+    resetWorkState()
+    detachTap()
+    emitTapCue({ state: 'clear' })
   }
 
   async function postBridge(bridge: NativePushBridge, req: NativePushRequest): Promise<{ ok: true; raw: unknown } | { ok: false }> {
@@ -647,7 +731,7 @@ export function createNativePushController(deps: PushControllerDeps) {
   }
 
   function runOff(initB: Binding): Promise<'ok' | 'failed' | 'stale'> {
-    invalidateWork()
+    invalidateWorkForStop()
     const B: Binding = { g: workEpoch, doc: initB.doc, bridge: initB.bridge, auth: initB.auth, user: initB.user }
     const entry: PendingStop = { B, awaiting: true, id: null }
     stop = entry
@@ -677,7 +761,8 @@ export function createNativePushController(deps: PushControllerDeps) {
         const statusReply = await callStatus(B.bridge)
         if (!live(B) || 'error' in statusReply) return
         if (statusReply.state === 'denied') { busy = false; handedOff = true; await runOff(B); return }
-        if (statusReply.state === 'off' || statusReply.mode === 'v1') cancelActiveTap()
+        if (statusReply.state === 'off') finishTap('alerts_off')
+        else if (statusReply.mode === 'v1') finishTap(null)
         if (statusReply.state !== 'ready') return
         const lease = captureAuthorized(B)
         if (!lease) return
@@ -793,7 +878,8 @@ export function createNativePushController(deps: PushControllerDeps) {
       if ('error' in statusReply) return fmtStatus('unknown', 'unverified')
       let observedState: NativePushState | 'unknown' = statusReply.state, observedMode: NativePushMode | null = statusReply.mode
       if (observedState === 'denied') { claimed = false; return await offFromStatus(B) }
-      if (observedState === 'off' || observedMode === 'v1') cancelActiveTap()
+      if (observedState === 'off') finishTap('alerts_off')
+      else if (observedMode === 'v1') finishTap(null)
       const lease = captureAuthorized(B)
       if (!lease) return fmtStatus(observedState, 'unverified', { mode: observedMode })
       let tuple: NativePushV2RefreshTuple | null = null
@@ -1131,8 +1217,29 @@ export function createNativePushController(deps: PushControllerDeps) {
       flushBadge()
     } catch {}
   }
-  const safeHasBlocker = () => { try { return deps.hasDraftOrEditorOrModal ? !!deps.hasDraftOrEditorOrModal() : false } catch { return true } }
-  const safeResolveTarget = (id: string): PushTapTargetResult => { try { return deps.resolveTapTarget ? deps.resolveTapTarget(id) : { kind: 'cancel' } } catch { return { kind: 'cancel' } } }
+  const probeBlocker = (): { readonly blocked: boolean; readonly reason: PushTapBlockerReason | null } => {
+    try {
+      if (!deps.hasDraftOrEditorOrModal) return { blocked: false, reason: null }
+      const v = deps.hasDraftOrEditorOrModal()
+      if (!v) return { blocked: false, reason: null }
+      return { blocked: true, reason: isTapBlockerReason(v) ? v : null }
+    } catch {
+      return { blocked: true, reason: null }
+    }
+  }
+  const safeHasBlocker = () => probeBlocker().blocked
+  const safeResolveTarget = (id: string): ResolvedTapTarget => {
+    try {
+      if (!deps.resolveTapTarget) return { kind: 'cancel', unavailable: false }
+      const r = deps.resolveTapTarget(id)
+      if (r?.kind === 'ready' && typeof r.localId === 'string') return r
+      if (r?.kind === 'missing') return r
+      if (r?.kind === 'cancel') return { kind: 'cancel', unavailable: true }
+      return { kind: 'cancel', unavailable: false }
+    } catch {
+      return { kind: 'cancel', unavailable: false }
+    }
+  }
   const safeSelectTarget = (localId: string) => { try { return deps.selectTapTarget ? !!deps.selectTapTarget(localId) : false } catch { return false } }
   const safeServerCheck = () => { try { return deps.serverCheck ? Promise.resolve(deps.serverCheck()).then(Boolean, () => false) : Promise.resolve(false) } catch { return Promise.resolve(false) } }
 
@@ -1142,64 +1249,102 @@ export function createNativePushController(deps: PushControllerDeps) {
         !signOutStopInFlight && !(stop !== null && stop.awaiting) && tapCancelSeq === w.startCancelSeq
     } catch { return false }
   }
-  const remainingTapMs = (w: TapWait): number => {
+  const sampleTapTime = (w: TapWait): TapTimeSample => {
     const nowWall = safeNow(), nowMono = safeMonoNow()
-    if (!Number.isFinite(nowWall) || !Number.isFinite(nowMono) || nowWall < w.tap.tappedAtMs || nowMono < w.pulledMono) return 0
-    return Math.min(w.tap.expiresAtMs - nowWall, w.totalMonoDeadline - nowMono)
+    if (!Number.isFinite(nowWall) || !Number.isFinite(nowMono) || nowWall < w.tap.tappedAtMs || nowMono < w.pulledMono) {
+      return { kind: 'invalid' }
+    }
+    const remainingMs = Math.min(w.tap.expiresAtMs - nowWall, w.totalMonoDeadline - nowMono)
+    return remainingMs <= 0 ? { kind: 'expired' } : { kind: 'ok', remainingMs }
+  }
+  const checkTapTime = (w: TapWait): boolean => {
+    const time = sampleTapTime(w)
+    if (time.kind === 'ok') return true
+    finishTap(time.kind === 'expired' ? 'timeout' : null, w)
+    return false
+  }
+  const checkTapGuards = (w: TapWait, extraOk?: () => boolean): boolean => {
+    if (!isTapLive(w) || (extraOk && !extraOk())) { finishTap(null, w); return false }
+    const blocker = probeBlocker()
+    if (blocker.blocked) { finishTap(blocker.reason, w); return false }
+    return checkTapTime(w)
   }
   function armTapTimer(w: TapWait): void {
     clearT(w.timer); w.timer = undefined
-    const rem = remainingTapMs(w)
-    if (rem <= 0) { endTapWait(w); return }
+    const time = sampleTapTime(w)
+    if (time.kind !== 'ok') { finishTap(time.kind === 'expired' ? 'timeout' : null, w); return }
     w.timer = setT(() => {
       w.timer = undefined
       if (activeTap !== w) return
-      if (remainingTapMs(w) <= 0) endTapWait(w)
+      const nowSample = sampleTapTime(w)
+      if (nowSample.kind !== 'ok') finishTap(nowSample.kind === 'expired' ? 'timeout' : null, w)
       else armTapTimer(w)
-    }, rem)
+    }, time.remainingMs)
   }
   function advanceTapWait(w: TapWait): void {
     if (activeTap !== w) return
-    if (!isTapLive(w) || remainingTapMs(w) <= 0) { endTapWait(w); return }
+    if (!isTapLive(w)) { finishTap(null, w); return }
+    if (!checkTapTime(w)) return
     const ready = safeNotebookReady() && safeLaunchDone()
-    if (!isTapLive(w) || safeHasBlocker() || remainingTapMs(w) <= 0) { endTapWait(w); return }
+    if (!checkTapGuards(w)) return
     if (!ready) return
     if (w.serverCheckState === 'idle') {
       const target = safeResolveTarget(w.tap.id)
-      if (target.kind === 'cancel' || !isTapLive(w) || safeHasBlocker() || remainingTapMs(w) <= 0) { endTapWait(w); return }
+      if (target.kind === 'cancel') { finishTap(target.unavailable ? 'unavailable' : null, w); return }
+      if (!checkTapGuards(w)) return
       w.serverCheckState = 'pending'
       void safeServerCheck().then(
-        ok => { if (activeTap !== w) return; if (!ok) { endTapWait(w); return }; w.serverCheckState = 'ok'; advanceTapWait(w) },
-        () => { if (activeTap === w) endTapWait(w) },
+        ok => {
+          if (activeTap !== w) return
+          if (!ok) {
+            if (!isTapLive(w)) { finishTap(null, w); return }
+            if (!checkTapTime(w)) return
+            finishTap('check', w)
+            return
+          }
+          w.serverCheckState = 'ok'
+          advanceTapWait(w)
+        },
+        () => { if (activeTap === w) finishTap('check', w) },
       )
       return
     }
     if (!safeServerCurrent()) return
     const target = safeResolveTarget(w.tap.id)
-    if (target.kind === 'cancel') { endTapWait(w); return }
+    if (target.kind === 'cancel') { finishTap(target.unavailable ? 'unavailable' : null, w); return }
     if (w.serverCheckState !== 'ok' || w.claiming || !safeServerConfirmed() || target.kind !== 'ready') return
-    if (!isTapLive(w) || !safeServerConfirmed() || !safeServerCurrent() || safeHasBlocker() || remainingTapMs(w) <= 0) { endTapWait(w); return }
+    if (!checkTapGuards(w, () => safeServerConfirmed() && safeServerCurrent())) return
     w.claiming = true
+    const finalReady = () => safeNotebookReady() && safeLaunchDone() && safeServerConfirmed() && safeServerCurrent()
     void callClaimTap(w.B.bridge, w.tap.tapId).then(
       reply => {
         if (activeTap !== w) return
-        if ('error' in reply || !reply.claimed) { endTapWait(w); return }
-        if (!isTapLive(w) || !safeNotebookReady() || !safeLaunchDone() || !safeServerConfirmed() || !safeServerCurrent() || safeHasBlocker() || remainingTapMs(w) <= 0) {
-          endTapWait(w); return
+        if ('error' in reply || !reply.claimed) {
+          if (!isTapLive(w)) { finishTap(null, w); return }
+          if (!checkTapTime(w)) return
+          finishTap(null, w)
+          return
         }
+        if (!checkTapGuards(w, finalReady)) return
         const finalTarget = safeResolveTarget(w.tap.id)
-        if (finalTarget.kind !== 'ready' || !isTapLive(w) || !safeNotebookReady() || !safeLaunchDone() || !safeServerConfirmed() || !safeServerCurrent() || safeHasBlocker() || remainingTapMs(w) <= 0) {
-          endTapWait(w); return
+        if (finalTarget.kind !== 'ready') {
+          finishTap(finalTarget.kind === 'cancel' && finalTarget.unavailable ? 'unavailable' : null, w)
+          return
         }
-        endTapWait(w)
-        safeSelectTarget(finalTarget.localId)
+        if (!checkTapGuards(w, finalReady)) return
+        detachTap(w)
+        const selected = safeSelectTarget(finalTarget.localId)
+        emitTapCue(selected || !live(w.B) ? { state: 'clear' } : { state: 'interrupted' })
       },
-      () => { if (activeTap === w) endTapWait(w) },
+      () => { if (activeTap === w) finishTap(null, w) },
     )
   }
-  function beginTapWait(B: Binding, tap: NativePushTap, startCancelSeq: number, pulledWall: number, pulledMono: number): void {
+  function beginTapWait(B: Binding, tap: NativePushTap, startCancelSeq: number, pulledWall: number, pulledMono: number, replaced: boolean): void {
     const totalRem = tap.expiresAtMs - pulledWall
-    if (!Number.isFinite(pulledWall) || !Number.isFinite(pulledMono) || totalRem <= 0) return
+    if (!Number.isFinite(pulledWall) || !Number.isFinite(pulledMono) || totalRem <= 0) {
+      emitTapCue({ state: 'cancelled', reason: !Number.isFinite(pulledWall) || !Number.isFinite(pulledMono) ? null : 'timeout' })
+      return
+    }
     cancelBg('cancelled')
     const wait: TapWait = {
       epoch: ++tapEpoch, B, tap, startCancelSeq, pulledMono, totalMonoDeadline: pulledMono + totalRem,
@@ -1208,6 +1353,7 @@ export function createNativePushController(deps: PushControllerDeps) {
     activeTap = wait
     armTapTimer(wait)
     if (activeTap === wait) advanceTapWait(wait)
+    if (activeTap === wait) emitTapCue({ state: 'waiting', replaced })
   }
   const canStartTapPull = () => {
     try { return !isDeparted() && !signOutStopInFlight && !(stop !== null && stop.awaiting) && isBasicOwnerContext() && !deps.inBlockedLifecycle() && safeBridge()?.version === 2 }
@@ -1217,7 +1363,14 @@ export function createNativePushController(deps: PushControllerDeps) {
     try {
       cancelBg('cancelled')
       if (!canStartTapPull()) return Promise.resolve()
-      const nextReq: TapPullReq = { cancelSeq: tapCancelSeq, blockedAtTrigger: safeHasBlocker(), deletedIds: null }
+      const cancelSeq = tapCancelSeq
+      const initBlocker = probeBlocker()
+      const nextReq: TapPullReq = {
+        cancelSeq,
+        blockedAtTrigger: initBlocker.blocked,
+        firstReason: initBlocker.blocked ? initBlocker.reason : undefined,
+        deletedIds: null,
+      }
       if (tapPullInFlight) { if (!trailingPull) trailingPull = nextReq; return tapPullPromise ?? Promise.resolve() }
       tapPullInFlight = true
       let cur: TapPullReq | null = nextReq
@@ -1231,13 +1384,31 @@ export function createNativePushController(deps: PushControllerDeps) {
             const pullEpoch = tapPullEpoch
             const { reply, pulledWall, pulledMono } = await callTakeTap(B.bridge)
             const finished = activePull; activePull = null
-            if (tapPullEpoch !== pullEpoch || !finished || !live(B) || deps.inBlockedLifecycle() || signOutStopInFlight || (stop !== null && stop.awaiting)) return
+            if (tapPullEpoch !== pullEpoch || !finished || !live(B) || signOutStopInFlight || (stop !== null && stop.awaiting)) return
+            if (deps.inBlockedLifecycle()) {
+              if (!('error' in reply) && reply.tap !== null) {
+                detachTap()
+                emitTapCue({ state: 'cancelled', reason: null })
+              }
+              return
+            }
             if ('error' in reply) {
-              if (reply.error === 'unavailable' || reply.error === 'denied' || reply.error === 'failed') cancelActiveTap()
+              if (reply.error === 'unavailable' || reply.error === 'denied' || reply.error === 'failed') finishTap(null)
             } else if (reply.tap !== null) {
-              cancelActiveTap()
-              const stale = finished.blockedAtTrigger || tapCancelSeq !== finished.cancelSeq || safeHasBlocker() || !!finished.deletedIds?.has(reply.tap.id)
-              if (!stale) beginTapWait(B, reply.tap, finished.cancelSeq, pulledWall, pulledMono)
+              const displaced = activeTap !== null && isTapLive(activeTap) && sampleTapTime(activeTap).kind === 'ok'
+              detachTap()
+              if (finished.blockedAtTrigger || tapCancelSeq !== finished.cancelSeq) {
+                emitTapCue({ state: 'cancelled', reason: finished.firstReason ?? null })
+              } else {
+                const blockerNow = probeBlocker()
+                if (blockerNow.blocked) {
+                  emitTapCue({ state: 'cancelled', reason: blockerNow.reason })
+                } else if (finished.deletedIds?.has(reply.tap.id)) {
+                  emitTapCue({ state: 'cancelled', reason: 'unavailable' })
+                } else {
+                  beginTapWait(B, reply.tap, finished.cancelSeq, pulledWall, pulledMono, displaced)
+                }
+              }
             }
             cur = trailingPull; trailingPull = null
           }
@@ -1255,7 +1426,7 @@ export function createNativePushController(deps: PushControllerDeps) {
   function onSignOut(): void {
     try {
       dropBadgeSource()
-      if (departed || signOutStopInFlight || signOutStopConfirmed) return
+      if (departed || signOutStopInFlight || signOutStopConfirmed) { emitTapCue({ state: 'clear' }); return }
       invalidateWork()
       const bridge = safeBridge()
       if (!bridge || deps.confirmedUid() !== deps.ownerUid) return
@@ -1330,10 +1501,12 @@ export function createNativePushController(deps: PushControllerDeps) {
     onTapStateChange: () => { try { if (activeTap) advanceTapWait(activeTap) } catch {} },
     onUserInput: noteTapCancel,
     onNavigation: noteTapCancel,
-    onBlockerStateChange: () => {
+    onBlockerStateChange: (reason?: PushTapBlockerReason) => {
+      const r: PushTapCueReason | null = isTapBlockerReason(reason) ? reason : null
       tapCancelSeq++
+      notePullCancel(r)
       cancelBg('skip')
-      if (activeTap) cancelActiveTap()
+      if (activeTap) finishTap(r)
     },
     onItemDeleted: (savedId: string | null | undefined) => {
       if (!savedId) return
@@ -1341,12 +1514,16 @@ export function createNativePushController(deps: PushControllerDeps) {
         const cur = savedId === activeBg!.targetId ? activeBg!.targetInvalidN : activeBg!.storeInvalidN
         invalidateBgSlot(savedId, Math.max(safeLatestReceipt().n, cur + 1))
       }
-      if (activeTap && activeTap.tap.id === savedId) cancelActiveTap()
+      if (activeTap && activeTap.tap.id === savedId) finishTap('unavailable')
       if (activePull) (activePull.deletedIds ??= new Set()).add(savedId)
       if (trailingPull) (trailingPull.deletedIds ??= new Set()).add(savedId)
     },
-    onIngressStop: () => { tapPullEpoch++; activePull = null; trailingPull = null; cancelBg('cancelled'); cancelActiveTap() },
+    onIngressStop: () => { tapPullEpoch++; activePull = null; trailingPull = null; cancelBg('cancelled'); finishTap('sync_stopped') },
     onVisibleReturn: () => {
+      if (activeTap) {
+        if (!isTapLive(activeTap)) finishTap(null, activeTap)
+        else checkTapTime(activeTap)
+      }
       cancelBg('cancelled')
       triggerPull(false)
       void triggerTapPull()

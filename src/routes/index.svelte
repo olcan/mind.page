@@ -123,9 +123,11 @@
   import {
     NATIVE_PUSH_BADGE_EVENT, NATIVE_PUSH_EVENT, NATIVE_PUSH_TAP_EVENT, PUSH_MESSAGES,
     createNativePushController, formatPushStatus, parsePushCommand, readNativePushBridge,
+    type PushTapBlockerReason,
     type PushTapTargetResult,
   } from '../native_push'
   import { NATIVE_PUSH_BG_REFRESH_FN } from '../native_push_bg'
+  import { createTapCue, type TapCueBounds, type TapCueView } from '../tap_cue'
   import { createShellSwipeController, type NavigationLike, type RouteSwipeRefusal, type SwipeCueView } from '../shell_swipe'
   import {
     HAPTICS_MESSAGES, createHapticGlobal, installHaptics, parseHapticsCommand,
@@ -3784,6 +3786,7 @@
         e => {
           if (!eventInputActive(e)) return
           inputEvents = [...inputEvents.filter(eventInputActive), e]
+          noteTapCueCaptureStart(e)
           pushController.onUserInput()
         },
         { capture: true }
@@ -4036,7 +4039,7 @@
       else if (editorChangeInput !== editorText) editorChangeInput = null
       if (!editorChangePending) {
         editorChangePending = true
-        pushController.onBlockerStateChange()
+        pushController.onBlockerStateChange('mindbox')
         editorChangeTimer = setTimeout(() => {
           if (!editorChangePending) return // change handled via debounce-bypass
           editorChangePending = false
@@ -6036,6 +6039,86 @@
     deferredReconciler.reset()
     syncWork.reset()
     syncSign.onAccountChange()
+    tapCue.clear()
+  }
+  let tapCueState: TapCueView | null = null
+  let tapCueHold: TapCueBounds | null = null
+  let tapCueEl: HTMLDivElement | null = null
+  let pendingTapCuePointerDown: { id: number; bounds: TapCueBounds } | null = null
+  let pendingTapCueTouchBounds: TapCueBounds | null = null
+  let phrasePromptDepth = 0
+  let syncSignHeightPx = 0
+  let tapCueHeightPx = 0
+  const applyTopStatusVars = () => {
+    if (!isClient) return
+    const root = document.documentElement.style
+    root.setProperty('--sync-sign-height', `${syncSignHeightPx}px`)
+    root.setProperty('--tap-cue-height', `${tapCueHeightPx}px`)
+    root.setProperty('--top-status-bottom', `${syncSignHeightPx + tapCueHeightPx}px`)
+  }
+  function observeTopStatusHeight(node: HTMLElement, param: { kind: 'sync' | 'cue'; active: boolean; key?: string | null }) {
+    let cur = param
+    const measure = () => {
+      const h = cur.active ? Math.ceil(node.getBoundingClientRect().height) : 0
+      if (cur.kind === 'sync') syncSignHeightPx = h
+      else tapCueHeightPx = h
+      applyTopStatusVars()
+    }
+    measure()
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null
+    ro?.observe(node)
+    return {
+      update(next: { kind: 'sync' | 'cue'; active: boolean; key?: string | null }) {
+        cur = next
+        measure()
+      },
+      destroy() {
+        ro?.disconnect()
+        if (cur.kind === 'sync') syncSignHeightPx = 0
+        else tapCueHeightPx = 0
+        applyTopStatusVars()
+      },
+    }
+  }
+  const tapCueContext = () => ({
+    eligible:
+      signedin &&
+      !anonymous &&
+      !admin &&
+      !fixed &&
+      !readonly &&
+      confirmedUid === PUBLISHER_UID &&
+      user?.uid === PUBLISHER_UID &&
+      !signingOut &&
+      !signedOut &&
+      !(isClient && (window as unknown as RelayWindowLike)._notification_account_left),
+    visible: !isClient || document.visibilityState == 'visible',
+    covered:
+      signingIn ||
+      isNativeGuarded() ||
+      nativeNeedsReload ||
+      pageRecovering() ||
+      clearingFirestoreCache ||
+      firestore_shutdown_prompted ||
+      activationPromptActive ||
+      encryptionErrorActive ||
+      phrasePromptDepth > 0,
+  })
+  const tapCue = createTapCue({
+    now: Date.now,
+    setTimer: (fn, ms) => setTimeout(fn, ms),
+    clearTimer: id => clearTimeout(id),
+    context: { eligible: false, visible: !isClient || document.visibilityState == 'visible', covered: false },
+    onChange: next => { tapCueState = next },
+    onHoldChange: bounds => { tapCueHold = bounds },
+  })
+  const updateTapCue = () => {
+    const ctx = tapCueContext()
+    if (!ctx.eligible || !ctx.visible || ctx.covered) {
+      pendingTapCuePointerDown = null
+      pendingTapCueTouchBounds = null
+    }
+    tapCue.setContext(ctx)
   }
   const isShiftOwnerNow = () =>
     isPersonalOwnerNow() &&
@@ -6148,10 +6231,91 @@
     else if (e.detail === 0) syncSign.dismiss()
   }
   const dismissSyncSignFromKey = () => { clearSyncSignPress(); syncSign.dismiss() }
+  const tapCueTargetBounds = (el: EventTarget | null): TapCueBounds => {
+    const rect = (el as { getBoundingClientRect?: () => DOMRect } | null)?.getBoundingClientRect?.()
+    if (!rect) return { top: 0, height: 28 }
+    return { top: Math.max(0, rect.top), height: rect.height }
+  }
+  const isTapCueEventTarget = (target: EventTarget | null): boolean =>
+    !!tapCueEl && (target === tapCueEl || (typeof tapCueEl.contains === 'function' && target != null && tapCueEl.contains(target as Node)))
+  const clearPendingTapCueDown = () => {
+    pendingTapCuePointerDown = null
+    pendingTapCueTouchBounds = null
+  }
+  const noteTapCueCaptureStart = (e: Event) => {
+    if (e.type !== 'pointerdown' && e.type !== 'touchstart') return
+    if (!isTapCueEventTarget(e.target)) {
+      clearPendingTapCueDown()
+      return
+    }
+    if (e.type === 'pointerdown') {
+      const pe = e as PointerEvent
+      if (pe.pointerType === 'touch') {
+        pendingTapCueTouchBounds = tapCueTargetBounds(tapCueEl)
+      } else {
+        pendingTapCuePointerDown = { id: pe.pointerId, bounds: tapCueTargetBounds(tapCueEl) }
+      }
+    } else if (pendingTapCueTouchBounds === null) {
+      pendingTapCueTouchBounds = tapCueTargetBounds(tapCueEl)
+    }
+  }
+  const touchIdsOf = (list: TouchList) => Array.from(list, t => t.identifier)
+  const onTapCuePointerDown = (e: PointerEvent) => {
+    if (e.pointerType === 'touch') return
+    const bounds = pendingTapCuePointerDown?.id === e.pointerId ? pendingTapCuePointerDown.bounds : null
+    pendingTapCuePointerDown = null
+    if (!bounds) return
+    const el = e.currentTarget as HTMLElement | null
+    if (typeof el?.setPointerCapture !== 'function') return
+    try {
+      el.setPointerCapture(e.pointerId)
+    } catch {
+      return
+    }
+    tapCue.onPointerDown(e.pointerId, bounds)
+  }
+  const onTapCuePointerUp = (e: PointerEvent) => {
+    if (e.pointerType === 'touch') return
+    if (pendingTapCuePointerDown?.id === e.pointerId) pendingTapCuePointerDown = null
+    try { (e.currentTarget as HTMLElement | null)?.releasePointerCapture?.(e.pointerId) } catch {}
+    tapCue.onPointerUp(e.pointerId)
+  }
+  const onTapCuePointerCancel = (e: PointerEvent) => {
+    if (e.pointerType === 'touch') {
+      pendingTapCueTouchBounds = null
+      return
+    }
+    if (pendingTapCuePointerDown?.id === e.pointerId) pendingTapCuePointerDown = null
+    tapCue.onPointerCancel(e.pointerId)
+  }
+  const onTapCueMouseDown = () => {}
+  const onTapCueTouchStart = (e: TouchEvent) => {
+    const bounds = pendingTapCueTouchBounds
+    pendingTapCueTouchBounds = null
+    if (!bounds) return
+    tapCue.onTouchStart(touchIdsOf(e.changedTouches), bounds)
+  }
+  const onTapCueTouchEnd = (e: TouchEvent) => {
+    pendingTapCueTouchBounds = null
+    tapCue.onTouchEnd(touchIdsOf(e.changedTouches))
+  }
+  const onTapCueTouchCancel = (e: TouchEvent) => {
+    pendingTapCueTouchBounds = null
+    tapCue.onTouchCancel(touchIdsOf(e.changedTouches))
+  }
+  const onTapCueClick = () => tapCue.onClick()
+  const onTapCueWindowBlur = () => {
+    clearPendingTapCueDown()
+    if (tapCue.hasPress()) tapCue.onWindowBlur()
+  }
   const updateSyncSign = () => syncSign.setContext(syncSignContext())
   $: {
     void [signedin, anonymous, admin, fixed, loadingVisible, signingIn, signingOut, signedOut, reloading, reloading_after_restore, recoveryPrompt, clearingFirestoreCache, firestore_shutdown_prompted, activationPromptActive, encryptionErrorActive, nativeGuardActive, nativeNeedsReload, nativeSignInPhase, nativeAttemptStarted]
     updateSyncSign()
+  }
+  $: {
+    void [signedin, anonymous, admin, fixed, readonly, confirmedUid, user, signingIn, signingOut, signedOut, reloading, reloading_after_restore, recoveryPrompt, clearingFirestoreCache, firestore_shutdown_prompted, activationPromptActive, encryptionErrorActive, phrasePromptDepth, nativeGuardActive, nativeNeedsReload, nativeSignInPhase, nativeAttemptStarted]
+    updateTapCue()
   }
   const wakeNudge = createWakeNudgeRunner({
     now: Date.now,
@@ -6232,6 +6396,7 @@
     lastChangeController.onVisibilityChange()
     pushController.onVisibilityChange()
     if (document.visibilityState == 'visible') pushController.onVisibleReturn()
+    updateTapCue()
     if (!instance) {
       if (document.visibilityState != 'hidden') wakeTrial?.onVisibleReturn()
       if (document.visibilityState == 'visible') syncSign.setOnline(navigator.onLine)
@@ -6545,6 +6710,7 @@
     wakeTrial?.clear()
     shiftHost?.active?.onAccountChange()
     pushController.onSignOut()
+    tapCue.clear()
     if (useNativeShellUi) { dropUnsavedNotice(); modal?.close() }
 
     // blur active element as caret can show through loading div
@@ -7011,6 +7177,7 @@
     pushController.onPageDeparture()
     shiftHost?.active?.destroy()
     syncSign.destroy()
+    tapCue.destroy()
     syncInSyncUnsub?.()
     syncInSyncUnsub = null
     if (expansionRerankTimer != null) {
@@ -7575,42 +7742,57 @@
     )
   }
 
+  async function withPhrasePrompt<T>(fn: () => Promise<T>): Promise<T> {
+    phrasePromptDepth++
+    updateTapCue()
+    try {
+      return await fn()
+    } finally {
+      phrasePromptDepth = Math.max(0, phrasePromptDepth - 1)
+      updateTapCue()
+    }
+  }
+
   // the CHOOSE-A-NEW-PHRASE flow (choose + confirm + mismatch retry): shared by the legacy path
   // and kdfSession.promptNewPhrase (invoked only on an AUTHORITATIVELY EMPTY account — review 87 §2.2).
   async function promptNewPhraseFlow(): Promise<string | null> {
-    await tick() // wait until modal is rendered on page
-    const phraseOpts = { cancel: 'Sign Out', input: '', password: true, username: user.email, autocomplete: 'new-password' }
-    return runNewPhrasePrompt({
-      askChoose: () =>
-        modal.show({
-          ...phraseOpts,
-          confirm: 'Continue',
-          content:
-            'Choose a <b>secret phrase</b> to encrypt your items so that they are readable <b>only by you, on your devices</b>. This phrase is never sent or stored anywhere (unless you save it somewhere such as a password manager) and should never be shared with anyone.',
-        }),
-      askConfirm: () => modal.show({ ...phraseOpts, confirm: 'Confirm', content: 'Confirm your new secret phrase:' }),
-      reportMismatch: () =>
-        modal.show({ content: "Confirmed phrase did not match. Let's try again ...", confirm: 'Try Again', background: 'confirm' }),
-      askDiscard: () => askDiscardOnSignOut('Back'),
+    return withPhrasePrompt(async () => {
+      await tick() // wait until modal is rendered on page
+      const phraseOpts = { cancel: 'Sign Out', input: '', password: true, username: user.email, autocomplete: 'new-password' }
+      return runNewPhrasePrompt({
+        askChoose: () =>
+          modal.show({
+            ...phraseOpts,
+            confirm: 'Continue',
+            content:
+              'Choose a <b>secret phrase</b> to encrypt your items so that they are readable <b>only by you, on your devices</b>. This phrase is never sent or stored anywhere (unless you save it somewhere such as a password manager) and should never be shared with anyone.',
+          }),
+        askConfirm: () => modal.show({ ...phraseOpts, confirm: 'Confirm', content: 'Confirm your new secret phrase:' }),
+        reportMismatch: () =>
+          modal.show({ content: "Confirmed phrase did not match. Let's try again ...", confirm: 'Try Again', background: 'confirm' }),
+        askDiscard: () => askDiscardOnSignOut('Back'),
+      })
     })
   }
 
   // the ENTER-YOUR-EXISTING-PHRASE modal, shared by the legacy path and kdfSession.promptPhrase.
   async function promptExistingPhraseFlow(): Promise<string | null> {
-    await tick() // wait until modal is rendered on page
-    return promptRequiredInput(
-      () =>
-        modal.show({
-          content: 'Enter your secret phrase:',
-          confirm: 'Continue',
-          cancel: 'Sign Out',
-          input: '',
-          password: true,
-          username: user.email,
-          autocomplete: 'current-password',
-        }),
-      () => askDiscardOnSignOut('Back')
-    )
+    return withPhrasePrompt(async () => {
+      await tick() // wait until modal is rendered on page
+      return promptRequiredInput(
+        () =>
+          modal.show({
+            content: 'Enter your secret phrase:',
+            confirm: 'Continue',
+            cancel: 'Sign Out',
+            input: '',
+            password: true,
+            username: user.email,
+            autocomplete: 'current-password',
+          }),
+        () => askDiscardOnSignOut('Back')
+      )
+    })
   }
 
   async function getSecretPhrase(new_phrase: boolean = false) {
@@ -7660,11 +7842,13 @@
             () => askDiscardOnSignOut('Try Again')
           ),
         reportWrongPhrase: () =>
-          modal.show({
-            content: "Secret phrase appears incorrect. Let's try again ...",
-            confirm: 'Try Again',
-            background: 'confirm',
-          }),
+          withPhrasePrompt(() =>
+            modal.show({
+              content: "Secret phrase appears incorrect. Let's try again ...",
+              confirm: 'Try Again',
+              background: 'confirm',
+            })
+          ),
         hashPhrase: phrase => hashSecretPhrase(phrase),
         signOut,
         // the v1 half (stage 2) through the session's EXTERNAL handle (review 85 §2.3): the
@@ -7903,30 +8087,32 @@
       }
     },
     randomSalt: () => crypto.getRandomValues(new Uint8Array(16)),
-    promptUpgrade: async () => {
-      await tick() // wait until modal is rendered on page
-      return modal.show({
-        content:
-          'Re-enter your <b>secret phrase</b> once to upgrade the encryption on this device (a one-time step per device).',
-        confirm: 'Upgrade',
-        cancel: 'Not Now',
-        input: '',
-        password: true,
-        username: user.email,
-        autocomplete: 'current-password',
-      })
-    },
+    promptUpgrade: () =>
+      withPhrasePrompt(async () => {
+        await tick() // wait until modal is rendered on page
+        return modal.show({
+          content:
+            'Re-enter your <b>secret phrase</b> once to upgrade the encryption on this device (a one-time step per device).',
+          confirm: 'Upgrade',
+          cancel: 'Not Now',
+          input: '',
+          password: true,
+          username: user.email,
+          autocomplete: 'current-password',
+        })
+      }),
     // REQUIRED prompts (cancel maps to the legacy sign-out contract at the call sites)
     promptPhrase: () => promptExistingPhraseFlow(),
     promptNewPhrase: () => promptNewPhraseFlow(),
     // the blocking notice between required attempts (the same copy the fixed resolver shows)
-    reportWrongPhrase: async () => {
-      await modal.show({
-        content: "Secret phrase appears incorrect. Let's try again ...",
-        confirm: 'Try Again',
-        background: 'confirm',
-      })
-    },
+    reportWrongPhrase: () =>
+      withPhrasePrompt(async () => {
+        await modal.show({
+          content: "Secret phrase appears incorrect. Let's try again ...",
+          confirm: 'Try Again',
+          background: 'confirm',
+        })
+      }),
     hashPhrase: phrase => hashSecretPhrase(phrase),
     publishV0: v0secret => {
       secret = v0secret
@@ -7980,14 +8166,11 @@
     if (liveText !== held) return true
     return liveText.trim() !== '' && (cur as { final?: boolean } | null | undefined)?.final !== true
   }
-  function hasTapBlocker(): boolean {
-    return (
-      hasMindboxDraft() ||
-      editingItems.length > 0 ||
-      items.some(item => item.editing || item.composing) ||
-      _modal_visible() ||
-      !!document.getElementById(SCROLLER_CHOOSER_ID)
-    )
+  function tapBlockerReason(): PushTapBlockerReason | null {
+    if (hasMindboxDraft()) return 'mindbox'
+    if (editingItems.length > 0 || items.some(item => item.editing || item.composing)) return 'editor'
+    if (_modal_visible() || !!document.getElementById(SCROLLER_CHOOSER_ID)) return 'dialog'
+    return null
   }
   function hasBackgroundBlocker(): boolean {
     return (
@@ -8060,7 +8243,7 @@
     online: () => isClient && navigator.onLine === true,
     syncActive: () => !!unsubscribeItems && !ingressStopped && !window['_disable_sync'] && !!instanceId && !isNativeGuarded() && !activationPromptActive && !encryptionErrorActive,
     serverCheck: () => (typeof window['_server_check'] === 'function' ? Promise.resolve(window['_server_check']()) : Promise.resolve(false)),
-    hasDraftOrEditorOrModal: hasTapBlocker,
+    hasDraftOrEditorOrModal: tapBlockerReason,
     hasBackgroundBlocker,
     latestReceipt: () => latestReceipt,
     hiddenIndex: () => hiddenIndex(),
@@ -8075,6 +8258,7 @@
       ),
     resolveTapTarget: resolveNativeTapTarget,
     selectTapTarget: selectItemAsTap,
+    onTapCue: event => { updateTapCue(); tapCue.onEvent(event) },
     inBlockedLifecycle: () =>
       signingIn || signInRecovery || nativeSignIn !== null || pageRecovering() || reloading || reloading_after_restore ||
       nativeNeedsReload || clearingFirestoreCache || firestore_shutdown_prompted || ingressStopped,
@@ -11342,7 +11526,7 @@
       item.pendingRemoteBase = null
       item.composing = false
       editingItems.push(index)
-      pushController.onBlockerStateChange()
+      pushController.onBlockerStateChange('editor')
       lastEditorChangeTime = 0 // disable debounce even if editor focused
       onEditorChange(editorText) // editing state (and possibly time) has changed
       // retreat to minimal hide index to focus on edited item
@@ -11891,7 +12075,7 @@
     // read as an edit of the whole item with nothing typed)
     items[index].editorText = items[index].text
     editingItems.push(index)
-    pushController.onBlockerStateChange()
+    pushController.onBlockerStateChange('editor')
   }
 
   // the selection of an item's open editor: its ends by raw characters (the ZWSPs aside) and its
@@ -11984,7 +12168,7 @@
     if (index === undefined) return
     const item = items[index]
     item.composing = composing
-    if (composing) pushController.onBlockerStateChange()
+    if (composing) pushController.onBlockerStateChange('editor')
     if (!composing && item.pendingRemoteBase != null) {
       if (value !== undefined && item.editing) item.editorText = insertZWSP(value)
       if (item.editing) {
@@ -12156,7 +12340,7 @@
   function onTopStripClick(e: MouseEvent) {
     if (!translucent || shellEdges || topStripTapTold) return
     if (!e.isTrusted || !(e.detail > 0)) return
-    if ((e.target as Element | null)?.closest?.('.sync-sign')) return
+    if ((e.target as Element | null)?.closest?.('.sync-sign, .tap-cue')) return
     const veil = document.querySelector('.top-veil') as HTMLElement
     if (!veil || !(e.clientY >= 0 && e.clientY < veil.offsetHeight)) return
     topStripTapTold = true
@@ -17574,7 +17758,7 @@
                   onEdited={onEditorChange}
                   onCompositionChange={c => {
                     mindboxComposing = c
-                    if (c) pushController.onBlockerStateChange()
+                    if (c) pushController.onBlockerStateChange('mindbox')
                   }}
                   onFocused={onEditorFocused}
                   {onPastedImage}
@@ -17801,7 +17985,7 @@
   <Jumper size="20" unit="vw" color="#48f" duration="1.2s" />
 </div>
 
-<Modal bind:this={modal} {onPastedImage} onShow={() => pushController.onBlockerStateChange()} />
+<Modal bind:this={modal} {onPastedImage} onShow={() => pushController.onBlockerStateChange('dialog')} />
 
 <!-- the note of a stop (noteStop) -->
 <div class="stop-note" class:visible={!!stopNote} role="status">{stopNote}</div>
@@ -17809,8 +17993,33 @@
   <div class="swipe-cue" aria-hidden="true" bind:this={swipeCueEl}><span class="swipe-cue-tri swipe-cue-back" bind:this={swipeBackEl}></span><span class="swipe-cue-tri swipe-cue-fwd" bind:this={swipeFwdEl}></span></div>
 {/if}
 {#if syncSignState}
-  <div class="top-status-stack">
+  <div class="top-status-stack" use:observeTopStatusHeight={{ kind: 'sync', active: true, key: syncSignState.text }}>
     <div class="sync-sign" class:checking={syncSignState.kind === 'checking'} class:warn={syncSignState.kind === 'offline' || (syncSignState.kind === 'unconfirmed' && !syncSignState.rejected)} class:rejected={syncSignState.kind === 'unconfirmed' && syncSignState.rejected} class:failed={syncSignState.kind === 'failed'} class:stopped={syncSignState.kind === 'stopped'} class:checked={syncSignState.kind === 'checked'} role="status" aria-live="polite"><span class="sync-sign-text"><span class="sync-sign-label">{syncSignState.text}</span>{#if syncSignState.elapsed}<span class="sync-sign-elapsed" aria-hidden="true">{syncSignState.elapsed}</span>{/if}{#if syncSignState.secondary}<span class="sync-sign-secondary"> · {syncSignState.secondary}</span>{/if}</span><button type="button" class="sync-sign-dismiss" aria-label="Dismiss sync message" on:pointerdown={onSyncSignPointerDown} on:pointercancel={clearSyncSignPress} on:mousedown|preventDefault={onSyncSignMouseDown} on:touchstart|nonpassive|preventDefault={onSyncSignTouchStart} on:touchend|preventDefault={onSyncSignTouchEnd} on:touchcancel={clearSyncSignPress} on:click|stopPropagation={onSyncSignClick} on:keydown={e => onOverlayButtonKeyDown(e, dismissSyncSignFromKey)} on:keyup={onPageHideButtonKeyUp}></button></div>
+  </div>
+{/if}
+{#if tapCueState || tapCueHold !== null}
+  <div class="top-status-cue" class:with-sync={!!syncSignState} use:observeTopStatusHeight={{ kind: 'cue', active: !!tapCueState, key: tapCueState?.text ?? null }}>
+    <div
+      bind:this={tapCueEl}
+      class="tap-cue"
+      class:tap-cue-shield={!tapCueState}
+      class:tap-cue-holding={!!tapCueState && tapCueHold !== null}
+      style={tapCueHold ? `--tap-cue-hold-top: ${tapCueHold.top}px; --tap-cue-hold-height: ${tapCueHold.height}px` : undefined}
+      role={tapCueState ? 'status' : undefined}
+      aria-live={tapCueState ? 'polite' : undefined}
+      aria-atomic={tapCueState ? 'true' : undefined}
+      aria-hidden={tapCueState ? undefined : 'true'}
+      on:pointerdown|stopPropagation={onTapCuePointerDown}
+      on:pointerup|stopPropagation={onTapCuePointerUp}
+      on:pointercancel|stopPropagation={onTapCuePointerCancel}
+      on:lostpointercapture|stopPropagation={onTapCuePointerCancel}
+      on:mousedown|preventDefault|stopPropagation={onTapCueMouseDown}
+      on:mouseup|stopPropagation
+      on:touchstart|nonpassive|preventDefault|stopPropagation={onTapCueTouchStart}
+      on:touchend|preventDefault|stopPropagation={onTapCueTouchEnd}
+      on:touchcancel|stopPropagation={onTapCueTouchCancel}
+      on:click|preventDefault|stopPropagation={onTapCueClick}
+    >{#if tapCueState}<span class="tap-cue-text">{tapCueState.text}</span>{/if}</div>
   </div>
 {/if}
 {#if showSignInBar}
@@ -17840,7 +18049,7 @@
   on:keydown|capture={endStopNote}
   on:keydown|capture={onKeyDownCapture}
   on:pointerdown|capture={endStopNote}
-  on:pointerdown|capture={e => { if (pageReturn.hasPendingHide() && e.isTrusted) { pageReturn.onReturn('press'); updateSyncSign() } }}
+  on:pointerdown|capture={e => { if (pageReturn.hasPendingHide() && e.isTrusted) { pageReturn.onReturn('press'); updateSyncSign(); updateTapCue() } }}
   on:click|capture={onTopStripClick}
   on:keyup|capture={onKeyUpCapture}
   on:keydown={onKeyDown}
@@ -17849,6 +18058,7 @@
   on:focusin={onFocus}
   on:blur={onFocus}
   on:blur={endRecentWalk}
+  on:blur={onTapCueWindowBlur}
   on:error={onError}
   on:touchstart|passive={onTouchStart}
   on:mousedown={onMouseDown}
@@ -17870,14 +18080,16 @@
     }
     pageReturn.onReturn('pageshow', e.persisted)
     updateSyncSign()
+    updateTapCue()
   }}
   on:pagehide={onNativeSignInPageHide}
   on:pagehide={() => {
     wakeTrial?.clear()
     pushController.onPageDeparture()
+    tapCue.clear()
     shiftHost?.active?.onHide()
   }}
-  on:pagehide={e => { pageReturn.onPageHide(e.persisted); if (pageReturn.hasPendingHide()) syncSign.onRecovery(); updateSyncSign() }}
+  on:pagehide={e => { pageReturn.onPageHide(e.persisted); if (pageReturn.hasPendingHide()) syncSign.onRecovery(); updateSyncSign(); updateTapCue() }}
   on:pagehide={dropUnsavedNotice}
   on:pagehide={retireReturn}
   on:pagehide={endStopNote}
@@ -18282,7 +18494,7 @@
   }
   .swipe-cue {
     position: fixed; z-index: 21;
-    top: max(calc(20% - 44px), calc(env(safe-area-inset-top, 0px) + 40px));
+    top: max(calc(20% - 44px), calc(env(safe-area-inset-top, 0px) + 40px), calc(var(--top-status-bottom, 0px) + 8px));
     left: calc(50% + (env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) / 2);
     transform: translateX(-50%);
     width: 170px; height: 88px; box-sizing: border-box; padding: 0 24px;
@@ -18334,6 +18546,9 @@
   .signin-bar button { flex-shrink: 0; min-height: 36px; min-width: 44px; padding: 6px 12px; border-radius: 4px; border: 1px solid #68a; background: #263448; color: #eef; font-size: 13px; font-weight: 600; cursor: pointer; }
   .top-status-stack { position: fixed; z-index: 25; top: 0; left: 0; width: 100%; display: flex; flex-direction: column; pointer-events: none; }
   .top-status-stack > :first-child { padding-top: calc(env(safe-area-inset-top, 0px) + 6px); min-height: calc(env(safe-area-inset-top, 0px) + 28px); }
+  .top-status-cue { position: fixed; z-index: 25; top: 0; left: 0; width: 100%; display: flex; flex-direction: column; pointer-events: none; }
+  .top-status-cue.with-sync { top: var(--sync-sign-height, 0px); }
+  .top-status-cue:not(.with-sync) > .tap-cue:not(.tap-cue-shield) { padding-top: calc(env(safe-area-inset-top, 0px) + 6px); min-height: calc(env(safe-area-inset-top, 0px) + 28px); }
   .sync-sign { position: relative; flex: none; width: 100%; min-height: 28px; box-sizing: border-box; padding: 6px calc(12px + env(safe-area-inset-right, 0px)) 6px calc(12px + env(safe-area-inset-left, 0px)); display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 500; line-height: 16px; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85), 0 0 4px rgba(0, 0, 0, 0.55); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); pointer-events: auto; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
   .sync-sign > span { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sync-sign-dismiss { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; cursor: pointer; touch-action: none; -webkit-tap-highlight-color: transparent; }
@@ -18346,6 +18561,16 @@
   .sync-sign.checked { background: rgba(65, 195, 115, 0.24); box-shadow: inset 0 -1px 0 rgba(65, 195, 115, 0.38); color: #dcffea; }
   .sync-sign-elapsed { font-variant-numeric: tabular-nums; }
   .sync-sign-secondary { opacity: 0.88; }
+  .tap-cue { position: relative; z-index: 0; flex: none; width: 100%; min-height: 28px; box-sizing: border-box; padding: 6px calc(12px + env(safe-area-inset-right, 0px)) 6px calc(12px + env(safe-area-inset-left, 0px)); display: flex; align-items: center; justify-content: center; text-align: center; font-size: 12px; font-weight: 500; line-height: 16px; color: #f2f4f8; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85), 0 0 4px rgba(0, 0, 0, 0.55); pointer-events: auto; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  .tap-cue::before { content: ''; position: absolute; inset: 0; z-index: -1; background: rgba(28, 30, 34, 0.86); box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.14); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); pointer-events: none; }
+  .tap-cue.tap-cue-holding::after { content: ''; position: fixed; top: var(--tap-cue-hold-top); left: 0; width: 100%; height: var(--tap-cue-hold-height); pointer-events: auto; touch-action: none; background: transparent; }
+  .tap-cue-text { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; pointer-events: none; }
+  .top-status-cue > .tap-cue.tap-cue-shield { position: fixed; top: var(--tap-cue-hold-top); left: 0; width: 100%; height: var(--tap-cue-hold-height); min-height: 0; padding: 0; background: transparent; box-shadow: none; }
+  .tap-cue.tap-cue-shield::before, .tap-cue.tap-cue-shield::after { display: none; }
+  :global(.background.visible) ~ .top-status-cue { top: 0; z-index: 105; }
+  :global(.background.visible) ~ .top-status-cue > .tap-cue:not(.tap-cue-shield) { padding-top: calc(env(safe-area-inset-top, 0px) + 6px); min-height: calc(env(safe-area-inset-top, 0px) + 28px); }
+  :global(.background.visible:has(~ .top-status-cue .tap-cue:not(.tap-cue-shield))) { box-sizing: border-box; padding-top: max(env(safe-area-inset-top, 0px), var(--tap-cue-height, 0px)); }
+  :global(.background.visible:has(~ .top-status-cue .tap-cue:not(.tap-cue-shield)) .modal) { max-height: 100%; overflow: auto; }
   :global(html[data-mindpage-edges][data-translucent='active']) :is(.stop-note, .pagehide-note, .signin-bar) { left: calc(50% + (env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) / 2); }
   :global(html[data-mindpage-edges][data-translucent='active']) .stop-note { max-width: calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 40px); }
   :global(html[data-mindpage-edges][data-translucent='active']) .pagehide-note { bottom: max(calc(96px + env(safe-area-inset-bottom, 0px)), var(--keyboard-clearance, 0px)); max-width: calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 24px); }
@@ -18410,7 +18635,8 @@
     -webkit-backdrop-filter: blur(3px);
     backdrop-filter: blur(3px);
   }
-  :global(html[data-translucent='active']:not([data-mindpage-edges])) .top-veil:has(~ .top-status-stack .sync-sign) {
+  :global(html[data-translucent='active']:not([data-mindpage-edges])) .top-veil:has(~ .top-status-stack .sync-sign),
+  :global(html[data-translucent='active']:not([data-mindpage-edges])) .top-veil:has(~ .top-status-cue .tap-cue:not(.tap-cue-shield)) {
     background: none;
     -webkit-backdrop-filter: none;
     backdrop-filter: none;

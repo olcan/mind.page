@@ -1,4 +1,4 @@
-import { expect, test, type BrowserContext, type Page } from '@playwright/test'
+import { expect, test, type BrowserContext, type CDPSession, type Page } from '@playwright/test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import { inflateRawSync } from 'zlib'
@@ -75,14 +75,14 @@ async function seedAdminKdfProfile() {
 async function openUnlockedAdminAtRoot(page: Page) {
   await page.goto('/')
   await page.evaluate(
-    ([uid, salt, key, v0]) => {
+    ([uid, salt, key, v0, prefKey]) => {
       localStorage.removeItem('mindpage_kdf')
       localStorage.removeItem('mindpage_kdf_write')
-      localStorage.removeItem('mindpage_scroller_pref')
+      localStorage.removeItem(prefKey)
       localStorage.setItem('mindpage_secret', v0)
       localStorage.setItem('mindpage_key1', JSON.stringify({ uid, v: 1, salt, key, v0 }))
     },
-    [ADMIN.uid, SALT, KEY_B64, ADMIN_SECRET],
+    [ADMIN.uid, SALT, KEY_B64, ADMIN_SECRET, SCROLLER_PREF_KEY],
   )
   await signIn(page, ADMIN, '/')
   await waitForApp(page)
@@ -984,9 +984,25 @@ type TapTestWin = Window & {
   _launch_fragment_gate?: Promise<void>
   _release_launch_fragment?: () => void
   _mindbox_clear?: () => boolean
+  _modal?: (content: string, options?: Record<string, unknown>) => Promise<unknown>
+  _modal_close?: () => Promise<unknown>
   _modal_visible?: () => boolean
+  _server_check?: () => Promise<boolean>
   __kdfReady?: boolean
+  __pushIdle?: () => boolean
   __tapServerChecks?: number
+  __tapHoldCheck?: boolean
+  __tapCheckEntered?: boolean
+  __tapRealCheckSettled?: boolean
+  __tapRealCheckValue?: boolean | null
+  __tapCheckResolved?: number
+  __tapLastCheckResult?: boolean | null
+  __tapReleaseCheck?: (() => void) | null
+  __tapReleaseQueue?: Array<() => void>
+  __e2eUnderEvs?: { mousedown: number; click: number }
+  __e2eUnderCleanup?: () => void
+  __e2eHeldCueEl?: HTMLElement | null
+  __e2eExpectedUnderEl?: Element | null
   _push_badge?: (fn?: () => unknown) => void
   __pushV2Fake?: { counts: () => { status: number; refresh: number; takeTap: number; claimTap: number; badReq: number }; claimedTapIds: () => string[]; badgeRequests: () => unknown[]; queueTap: (a: string, b: string) => void }
 }
@@ -1136,7 +1152,7 @@ async function installFakePushV2Handler(
   )
 }
 
-test('V2 enrollment, tap snapshot application, Back step, and draft guard in Body and Page layouts', async ({ browser }) => {
+test('V2 enrollment, tap snapshot application, Back step, and draft guard in Body and Page layouts', async ({ browser, browserName }) => {
   const snap = await snapshotAdmin()
   await seedAdminKdfProfile()
   const key = await importV1Key(KEY_BYTES)
@@ -1144,6 +1160,11 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
   let refusedDeletes = 0
   const otherId = `push_tap_other_${Date.now()}`
   const targetId = `push_tap_target_${Date.now()}`
+  const isWebKit = browserName === 'webkit' || process.env.E2E_WEBKIT === '1'
+  const pageErrors: string[] = []
+  const WAIT_TEXT = 'Opening alert item\u2026  Touching or typing cancels'
+  const REPLACE_WAIT_TEXT = 'Previous jump cancelled · Opening alert item\u2026  Touch or type to cancel'
+  const OFFLINE_LABEL = 'Offline · edits may be unsent'
   try {
     // Seed context item ahead of load so it renders above the fold.
     await firestore().collection('items').doc(otherId).set({
@@ -1151,16 +1172,108 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
     })
     createdIds.push(otherId)
 
-    // --- Phase A: Old (Body) layout ---
-    const ctx1 = await browser.newContext()
+    // --- Phase A: Old (Body) layout with hasTouch and marked native shell before load ---
+    const ctx1 = await browser.newContext({ hasTouch: true })
+    if (browserName === 'chromium') await ctx1.grantPermissions(['local-network-access'])
     const page1 = await ctx1.newPage()
+    let reloading1 = true
+    page1.on('pageerror', e => {
+      if (isWebKit && reloading1 && WEBKIT_RELOAD_ABORT_RE.test(e.message)) return
+      pageErrors.push(`page1: ${e.message}`)
+    })
+    const markShellRoute = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+      const req = route.request()
+      const u = new URL(req.url())
+      if (req.resourceType() === 'document' && u.pathname === '/' && u.search === '') {
+        const res = await route.fetch()
+        await route.fulfill({ response: res, body: (await res.text()).replace(/<html(?=[\s>])/, '<html data-mindpage-edges') })
+        return
+      }
+      await route.fallback()
+    }
+    await page1.route('**/*', markShellRoute)
     await installFirebaseSpies(page1)
     await installFakePushV2Handler(page1, { nextEnableIndex: 21 })
     await openUnlockedAdminAtRoot(page1)
+    await page1.unroute('**/*', markShellRoute)
+    reloading1 = false
+    const cdp: CDPSession | null = browserName === 'chromium' ? await ctx1.newCDPSession(page1) : null
     await expect.poll(() => page1.evaluate(() => (window as unknown as { _launch_fragment_done?: boolean })._launch_fragment_done), { timeout: 20_000 }).toBe(true)
     await expect.poll(() => page1.evaluate(() => window._server_current), { timeout: 20_000 }).toBe(true)
-    // Startup pullTap runs once signInRecovery clears on the successful owner path
+    // Startup pullTap runs once signInRecovery clears on the successful owner path; empty pull shows no cue
     await expect.poll(() => page1.evaluate(() => (window as TapTestWin).__pushV2Fake!.counts().takeTap), { timeout: 10_000 }).toBe(1)
+    await expect(page1.locator('.tap-cue'), 'empty startup pull keeps cue silent').toHaveCount(0)
+    expect(
+      await page1.evaluate(() => ({
+        marked: document.documentElement.hasAttribute('data-mindpage-edges'),
+        swipePresent: document.querySelector('.swipe-cue') !== null,
+      })),
+      'marked native shell mounts swipe-cue envelope in Body layout',
+    ).toEqual({ marked: true, swipePresent: true })
+
+    const setOfflineState = async (offline: boolean) => {
+      await ctx1.setOffline(offline)
+      const needSynthetic = await page1.evaluate(wantOff => navigator.onLine === wantOff, offline)
+      if (needSynthetic) {
+        await page1.evaluate(wantOff => {
+          Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => !wantOff })
+          window.dispatchEvent(new Event(wantOff ? 'offline' : 'online'))
+        }, offline)
+      }
+    }
+
+    const waitTwoFrames = (p: Page) => p.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+
+    const resetUnderEvents = () =>
+      page1.evaluate(() => {
+        const w = window as TapTestWin
+        w.__e2eUnderCleanup?.()
+        const rec = { mousedown: 0, click: 0 }
+        const outsideRows = (t: EventTarget | null) => {
+          const el = t instanceof Element ? t : null
+          return !el?.closest('.tap-cue, .sync-sign')
+        }
+        const onMd = (e: Event) => { if (outsideRows(e.target)) rec.mousedown++ }
+        const onCk = (e: Event) => { if (outsideRows(e.target)) rec.click++ }
+        window.addEventListener('mousedown', onMd, { capture: true })
+        window.addEventListener('click', onCk, { capture: true })
+        w.__e2eUnderEvs = rec
+        w.__e2eUnderCleanup = () => {
+          window.removeEventListener('mousedown', onMd, { capture: true })
+          window.removeEventListener('click', onCk, { capture: true })
+        }
+      })
+
+    const readUnderEvents = () =>
+      page1.evaluate(() => {
+        const w = window as TapTestWin
+        w.__e2eUnderCleanup?.()
+        w.__e2eUnderCleanup = undefined
+        return w.__e2eUnderEvs ?? { mousedown: -1, click: -1 }
+      })
+
+    const focusSettledOther = async () => {
+      await page1.evaluate(() => {
+        const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+        ta.focus({ preventScroll: true })
+        ta.setSelectionRange(0, 5)
+      })
+      await expect.poll(() => page1.evaluate(() => {
+        const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+        return [document.activeElement?.id ?? '', ta.value.replace(/\u200B/g, ''), ta.selectionStart, ta.selectionEnd]
+      }), { timeout: 10_000 }).toEqual(['textarea-mindbox', '#push_tap_other', 0, 5])
+    }
+
+    const readFocusSnap = () =>
+      page1.evaluate(() => {
+        const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+        return {
+          activeId: document.activeElement?.id ?? '',
+          value: ta.value.replace(/\u200B/g, ''),
+          selStart: ta.selectionStart,
+          selEnd: ta.selectionEnd,
+        }
+      })
 
     // Explicit V2 /_push on -> canonical V2 slot with alertKey, sealed status, zero alertKey leaks
     await waitForStartupProfileWrite(page1)
@@ -1227,25 +1340,126 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
       return { idx: w._history_index ?? 0, q: w._mindboxApplied ?? '' }
     })
 
-    // Count real window._server_check calls without replacing its behaviour
+    // Wrap real window._server_check to count calls and optionally hold delivery of a real check's result
     await page1.evaluate(() => {
-      const w = window as unknown as { _server_check: () => Promise<boolean>; __tapServerChecks?: number }
+      const w = window as TapTestWin
       w.__tapServerChecks = 0
-      const orig = w._server_check
-      w._server_check = () => { w.__tapServerChecks = (w.__tapServerChecks ?? 0) + 1; return orig() }
+      w.__tapHoldCheck = false
+      w.__tapCheckEntered = false
+      w.__tapRealCheckSettled = false
+      w.__tapRealCheckValue = null
+      w.__tapCheckResolved = 0
+      w.__tapLastCheckResult = null
+      w.__tapReleaseCheck = null
+      w.__tapReleaseQueue = []
+      const orig = w._server_check!
+      w._server_check = () => {
+        w.__tapServerChecks = (w.__tapServerChecks ?? 0) + 1
+        const realPromise = orig()
+        if (!w.__tapHoldCheck) {
+          return realPromise.then(ok => {
+            w.__tapCheckResolved = (w.__tapCheckResolved ?? 0) + 1
+            w.__tapLastCheckResult = ok
+            return ok
+          })
+        }
+        w.__tapCheckEntered = true
+        w.__tapRealCheckSettled = false
+        w.__tapRealCheckValue = null
+        void realPromise.then(
+          ok => { w.__tapRealCheckSettled = true; w.__tapRealCheckValue = ok },
+          () => { w.__tapRealCheckSettled = true; w.__tapRealCheckValue = false },
+        )
+        const gate = new Promise<void>(resolve => {
+          const release = () => resolve()
+          w.__tapReleaseCheck = release
+          ;(w.__tapReleaseQueue ??= []).push(release)
+        })
+        return Promise.all([realPromise, gate]).then(([ok]) => {
+          w.__tapCheckResolved = (w.__tapCheckResolved ?? 0) + 1
+          w.__tapLastCheckResult = ok
+          return ok
+        })
+      }
     })
 
-    // Queue tap for an item NOT YET in the account (outside current search), then write it via Admin SDK so real snapshot application drives selection
+    const armAndHoldPresentTap = async (tapId: string) => {
+      const snapBefore = await page1.evaluate(() => {
+        const w = window as TapTestWin
+        w.__tapHoldCheck = true
+        w.__tapCheckEntered = false
+        w.__tapRealCheckSettled = false
+        w.__tapRealCheckValue = null
+        return {
+          claims: w.__pushV2Fake!.counts().claimTap,
+          resolved: w.__tapCheckResolved ?? 0,
+          hist: w._history_index ?? 0,
+          q: w._mindboxApplied ?? '',
+        }
+      })
+      await page1.evaluate(([tid, itemId]) => {
+        ;(window as TapTestWin).__pushV2Fake!.queueTap(tid, itemId)
+      }, [tapId, targetId] as const)
+      await expect.poll(() => page1.evaluate(() => {
+        const w = window as TapTestWin
+        return [Boolean(w.__tapCheckEntered), Boolean(w.__tapRealCheckSettled), w.__tapRealCheckValue]
+      }), { timeout: 15_000 }).toEqual([true, true, true])
+      return snapBefore
+    }
+
+    const releaseOldestHeldCheck = async (expectedResolvedAfter: number) => {
+      await page1.evaluate(() => {
+        const w = window as TapTestWin
+        w.__tapReleaseQueue?.shift()?.()
+      })
+      await expect.poll(() => page1.evaluate(() => (window as TapTestWin).__tapCheckResolved ?? 0), { timeout: 10_000 }).toBe(expectedResolvedAfter)
+    }
+
+    const releaseHeldCheckOnline = async (snapBefore: { claims: number; resolved: number; hist: number; q: string }) => {
+      await expect.poll(() => page1.evaluate(() => window._server_current), { timeout: 20_000 }).toBe(true)
+      await page1.evaluate(() => {
+        const w = window as TapTestWin
+        w.__tapHoldCheck = false
+        const fn = w.__tapReleaseQueue?.shift() ?? w.__tapReleaseCheck
+        w.__tapReleaseCheck = null
+        fn?.()
+      })
+      await expect.poll(() => page1.evaluate(() => {
+        const w = window as TapTestWin
+        return [w.__tapCheckResolved ?? 0, w.__tapLastCheckResult, window._server_current]
+      }), { timeout: 15_000 }).toEqual([snapBefore.resolved + 1, true, true])
+      await waitTwoFrames(page1)
+      expect(await page1.evaluate(() => {
+        const w = window as TapTestWin
+        return [w.__pushV2Fake!.counts().claimTap, w._history_index ?? 0, w._mindboxApplied ?? '']
+      }), 'held positive check settling after cancellation makes no extra claim or history change').toEqual([
+        snapBefore.claims,
+        snapBefore.hist,
+        snapBefore.q,
+      ])
+    }
+
+    // Queue tap for an item NOT YET in the account (outside current search), assert waiting cue before write, then write it via Admin SDK
     const tapId1 = makeSentinelId(31)
     const takesBeforeTap1 = await page1.evaluate(() => (window as TapTestWin).__pushV2Fake!.counts().takeTap)
     await page1.evaluate(([tid, itemId]) => {
-      ;(window as unknown as { __pushV2Fake: { queueTap: (a: string, b: string) => void } }).__pushV2Fake.queueTap(tid, itemId)
+      ;(window as TapTestWin).__pushV2Fake!.queueTap(tid, itemId)
     }, [tapId1, targetId] as const)
     await expect.poll(() => page1.evaluate(prev => [
       (window as TapTestWin).__pushV2Fake!.counts().takeTap - prev,
       (window as TapTestWin).__tapServerChecks ?? 0,
       (window as TapTestWin).__pushV2Fake!.counts().claimTap,
     ], takesBeforeTap1), { timeout: 15_000 }).toEqual([1, 1, 0])
+
+    const cue1 = page1.locator('.tap-cue')
+    const cueText1 = page1.locator('.tap-cue .tap-cue-text')
+    await expect(cue1, 'waiting cue visible before missing item arrives').toBeVisible({ timeout: 5_000 })
+    await expect(cueText1, 'waiting words visible before missing item arrives').toBeVisible({ timeout: 5_000 })
+    await expect(cueText1).toHaveText(WAIT_TEXT)
+    await expect(cue1).toHaveAttribute('role', 'status')
+    await expect(cue1).toHaveAttribute('aria-live', 'polite')
+    await expect(cue1).toHaveAttribute('aria-atomic', 'true')
+    expect(await page1.evaluate(() => (window as TapTestWin).__pushIdle?.()), '__pushIdle omits live tap wait').toBe(true)
 
     createdIds.push(targetId)
     await firestore().collection('items').doc(targetId).set({
@@ -1256,6 +1470,7 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
       return [w._mindboxApplied, w._history_index, w.__pushV2Fake!.claimedTapIds(), w.__tapServerChecks ?? 0]
     }), { timeout: 20_000 }).toEqual(['#push_tap_body_target', beforeBody.idx + 1, [tapId1], 1])
     await expect(page1.locator(`.column:not(.hidden) .container.target[data-item-id="${targetId}"]`)).toBeVisible({ timeout: 15_000 })
+    await expect(cue1, 'cue clears on selection').toHaveCount(0, { timeout: 5_000 })
 
     // One Back step returns to the prior view (#push_tap_other) in Body layout
     await page1.goBack()
@@ -1264,28 +1479,564 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
       return [w._history_index, w._mindboxApplied, w._popstate_scroll_pending, w._history_update_pending]
     }), { timeout: 15_000 }).toEqual([beforeBody.idx, beforeBody.q, false, false])
 
-    // Draft in MindBox cancels jump permanently; clearing draft later does nothing
+    // Draft in MindBox cancels jump immediately with visible cue; focus, draft and history stay intact; clearing draft does nothing
     await ensureMindboxFocused(page1)
     await mindbox(page1).fill('unsaved mindbox draft')
     const idxAtDraft = await page1.evaluate(() => (window as TapTestWin)._history_index ?? 0)
     const takesBeforeDraft = await page1.evaluate(() => (window as TapTestWin).__pushV2Fake!.counts().takeTap)
     await page1.evaluate(([tid, itemId]) => {
-      ;(window as unknown as { __pushV2Fake: { queueTap: (a: string, b: string) => void } }).__pushV2Fake.queueTap(tid, itemId)
+      ;(window as TapTestWin).__pushV2Fake!.queueTap(tid, itemId)
     }, [makeSentinelId(32), targetId] as const)
     await expect.poll(() => page1.evaluate(prev => (window as TapTestWin).__pushV2Fake!.counts().takeTap - prev, takesBeforeDraft), { timeout: 10_000 }).toBe(1)
-    await page1.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+    await expect(cueText1, 'direct MindBox draft cancellation shows words').toBeVisible({ timeout: 5_000 })
+    await expect(cueText1).toHaveText('Alert jump cancelled · MindBox busy')
+    await expect(cue1).toHaveAttribute('role', 'status')
+    await expect(cue1).toHaveAttribute('aria-live', 'polite')
+    await expect(cue1).toHaveAttribute('aria-atomic', 'true')
+    await waitTwoFrames(page1)
     expect(await page1.evaluate(() => {
       const w = window as TapTestWin
-      return [w.__pushV2Fake!.counts().claimTap, (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value.replace(/\u200B/g, ''), w._history_index]
-    })).toEqual([1, 'unsaved mindbox draft', idxAtDraft])
+      return [
+        w.__pushV2Fake!.counts().claimTap,
+        document.activeElement?.id ?? '',
+        (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value.replace(/\u200B/g, ''),
+        w._history_index,
+      ]
+    })).toEqual([1, 'textarea-mindbox', 'unsaved mindbox draft', idxAtDraft])
     await page1.evaluate(() => (window as TapTestWin)._mindbox_clear?.())
-    await page1.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
-    expect(await page1.evaluate(() => (window as unknown as { __pushV2Fake: { counts: () => { claimTap: number } } }).__pushV2Fake.counts().claimTap)).toBe(1)
+    await waitTwoFrames(page1)
+    expect(await page1.evaluate(() => (window as TapTestWin).__pushV2Fake!.counts().claimTap)).toBe(1)
+    await expect(cue1, 'MindBox cancellation expires after 3 visible seconds').toHaveCount(0, { timeout: 6_000 })
+
+    // Re-establish #push_tap_other settled before dialog and row-press checks
+    await expect(async () => {
+      if (!(await otherIdxBtn.isVisible())) {
+        const showToggle = page1.locator('.toggle.show').first()
+        if (await showToggle.isVisible()) await showToggle.click()
+      }
+      await expect(otherIdxBtn).toBeVisible({ timeout: 1_000 })
+    }).toPass({ timeout: 15_000 })
+    await otherIdxBtn.click()
+    await expect.poll(() => page1.evaluate(() => {
+      const w = window as TapTestWin
+      return [w._mindboxApplied, w._editor_change_pending, w._history_update_pending]
+    }), { timeout: 15_000 }).toEqual(['#push_tap_other', false, false])
+
+    const expectOfflineSignVisible = async (msg: string) => {
+      await expect(page1.locator('.sync-sign.warn'), msg).toBeVisible({ timeout: 5_000 })
+      await expect(page1.locator('.sync-sign .sync-sign-label'), `${msg} (Offline label)`).toHaveText(OFFLINE_LABEL)
+    }
+
+    // Still-open tall ordinary dialog with Offline sync present:
+    // narrow 210x400 forces dialog cancellation text to wrap; probe real sync dismiss button center BEFORE queuing tap
+    // to prove the modal layer covers sync; verify wrapped height clearance & hit-test on first action; recheck claims/query/history online
+    await page1.setViewportSize({ width: 210, height: 400 })
+    await setOfflineState(true)
+    await expectOfflineSignVisible('Offline sign present before opening dialog')
+    const claimsBeforeDialog = await page1.evaluate(() => (window as TapTestWin).__pushV2Fake!.counts().claimTap)
+    const histBeforeDialog = await page1.evaluate(() => (window as TapTestWin)._history_index ?? 0)
+    await page1.evaluate(() => {
+      const w = window as TapTestWin
+      void w._modal?.(
+        '<button type="button" id="e2e-tall-first-btn">First dialog action</button><div style="height: 900px">Tall modal panel</div>',
+        { confirm: 'Close' },
+      )
+    })
+    await expect(page1.locator('.background.visible')).toBeVisible({ timeout: 5_000 })
+    await expect(page1.locator('#e2e-tall-first-btn')).toBeVisible({ timeout: 5_000 })
+    // Probe the actual sync dismiss button center while dialog is open BEFORE queuing any tap
+    const preTapDialog = await page1.evaluate(() => {
+      const sync = document.querySelector<HTMLElement>('.sync-sign')!
+      const syncBtn = document.querySelector<HTMLElement>('.sync-sign-dismiss')!
+      const bR = syncBtn.getBoundingClientRect()
+      const hit = document.elementFromPoint(Math.round(bR.left + bR.width / 2), Math.round(bR.top + bR.height / 2))
+      return {
+        syncDisplay: getComputedStyle(sync).display,
+        btnWidth: bR.width,
+        btnHeight: bR.height,
+        hitInModalLayer: !!hit?.closest('.background.visible'),
+        hitInSyncSign: !!hit?.closest('.sync-sign'),
+      }
+    })
+    expect(preTapDialog.syncDisplay, 'sync sign stays mounted behind open modal (not display:none)').not.toBe('none')
+    expect(preTapDialog.btnWidth, 'sync dismiss button retains nonzero width behind modal').toBeGreaterThan(0)
+    expect(preTapDialog.btnHeight, 'sync dismiss button retains nonzero height behind modal').toBeGreaterThan(0)
+    expect(preTapDialog.hitInModalLayer, 'sync dismiss button center hits modal layer before tap arrives').toBe(true)
+    expect(preTapDialog.hitInSyncSign, 'sync dismiss button is unreachable through modal backdrop').toBe(false)
+
+    const takesBeforeDialog = await page1.evaluate(() => (window as TapTestWin).__pushV2Fake!.counts().takeTap)
+    await page1.evaluate(([tid, itemId]) => {
+      ;(window as TapTestWin).__pushV2Fake!.queueTap(tid, itemId)
+    }, [makeSentinelId(33), targetId] as const)
+    await expect.poll(() => page1.evaluate(prev => (window as TapTestWin).__pushV2Fake!.counts().takeTap - prev, takesBeforeDialog), { timeout: 10_000 }).toBe(1)
+    await expect(cueText1, 'dialog cancellation shows while dialog is open').toBeVisible({ timeout: 5_000 })
+    await expect(cueText1).toHaveText('Alert jump cancelled · Dialog was open')
+    await expect.poll(() => page1.evaluate(() => {
+      const cue = document.querySelector<HTMLElement>('.tap-cue')
+      const btn = document.querySelector<HTMLElement>('#e2e-tall-first-btn')
+      if (!cue || !btn) return false
+      return btn.getBoundingClientRect().top >= cue.getBoundingClientRect().bottom - 0.5
+    }), { timeout: 5_000 }).toBe(true)
+    const dialogGeom = await page1.evaluate(() => {
+      const cue = document.querySelector<HTMLElement>('.tap-cue')!
+      const txt = document.querySelector<HTMLElement>('.tap-cue-text')!
+      const sync = document.querySelector<HTMLElement>('.sync-sign')!
+      const syncBtn = document.querySelector<HTMLElement>('.sync-sign-dismiss')!
+      const btn = document.querySelector<HTMLElement>('#e2e-tall-first-btn')!
+      const cueR = cue.getBoundingClientRect()
+      const syncBtnR = syncBtn.getBoundingClientRect()
+      const btnR = btn.getBoundingClientRect()
+      const range = document.createRange()
+      range.selectNodeContents(txt)
+      const stripHit = document.elementFromPoint(Math.round(cueR.left + cueR.width / 2), Math.round(cueR.top + cueR.height / 2))
+      const actionHit = document.elementFromPoint(Math.round(btnR.left + btnR.width / 2), Math.round(btnR.top + btnR.height / 2))
+      return {
+        syncDisplay: getComputedStyle(sync).display,
+        syncBtnWidth: syncBtnR.width,
+        syncBtnHeight: syncBtnR.height,
+        cueTop: cueR.top,
+        cueHeight: cueR.height,
+        cueBottom: cueR.bottom,
+        textRects: range.getClientRects().length,
+        textNoOverflow: txt.scrollWidth <= txt.clientWidth + 1,
+        btnTop: btnR.top,
+        stripIsCue: stripHit === cue,
+        actionIsBtn: actionHit === btn,
+      }
+    })
+    expect(dialogGeom.syncDisplay, 'sync sign stays mounted behind modal with cue visible').not.toBe('none')
+    expect(dialogGeom.syncBtnWidth, 'sync button keeps nonzero width behind modal').toBeGreaterThan(0)
+    expect(dialogGeom.syncBtnHeight, 'sync button keeps nonzero height behind modal').toBeGreaterThan(0)
+    expect(dialogGeom.cueTop, 'cue sits at top over modal').toBeLessThanOrEqual(1)
+    expect(dialogGeom.textRects, 'dialog cancellation text actually wraps at 210 px').toBeGreaterThan(1)
+    expect(dialogGeom.cueHeight, 'wrapped dialog cue grows past single-line 28 px').toBeGreaterThan(32)
+    expect(dialogGeom.textNoOverflow, 'wrapped dialog cue text does not overflow horizontally').toBe(true)
+    expect(dialogGeom.btnTop, 'tall modal first action clears wrapped dialog cue height').toBeGreaterThanOrEqual(dialogGeom.cueBottom - 0.5)
+    expect(dialogGeom.stripIsCue, 'top strip hits tap-cue over modal').toBe(true)
+    expect(dialogGeom.actionIsBtn, 'tall modal first action is directly hit-testable').toBe(true)
+    await page1.evaluate(() => void (window as TapTestWin)._modal_close?.())
+    await expect(page1.locator('.background.visible')).toHaveCount(0, { timeout: 5_000 })
+    await expectOfflineSignVisible('sync sign remains visible after closing dialog')
+    await waitTwoFrames(page1)
+    expect(await page1.evaluate(() => {
+      const w = window as TapTestWin
+      return [w.__pushV2Fake!.counts().claimTap, w._mindboxApplied ?? '', w._history_index ?? 0]
+    }), 'closing dialog offline does not revive jump').toEqual([claimsBeforeDialog, '#push_tap_other', histBeforeDialog])
+    await setOfflineState(false)
+    await expect(page1.locator('.sync-sign')).toHaveCount(0, { timeout: 10_000 })
+    await expect.poll(() => page1.evaluate(() => window._server_current), { timeout: 20_000 }).toBe(true)
+    await waitTwoFrames(page1)
+    expect(await page1.evaluate(() => {
+      const w = window as TapTestWin
+      return [w.__pushV2Fake!.counts().claimTap, w._mindboxApplied ?? '', w._history_index ?? 0]
+    }), 'restoring online with current view after closing dialog still does not revive jump').toEqual([
+      claimsBeforeDialog,
+      '#push_tap_other',
+      histBeforeDialog,
+    ])
+    await expect(cue1).toHaveCount(0, { timeout: 6_000 })
+
+    // --- Separate trusted presses on each row (held real check first, then independent Offline sign) ---
+    // Attempt 1: narrow 240x400 for real text wrapping, real top safe-area inset check on Chromium, swipe clearance, and real touch press on alert row
+    await page1.setViewportSize({ width: 240, height: 400 })
+    await focusSettledOther()
+    const beforePressCue = await armAndHoldPresentTap(makeSentinelId(34))
+    await setOfflineState(true)
+    await expectOfflineSignVisible('Offline sync row shown independently')
+    await expect(cueText1, 'alert waiting row shown below sync row').toBeVisible({ timeout: 5_000 })
+    await expect(cueText1).toHaveText(WAIT_TEXT)
+    expect(await page1.evaluate(() => (window as TapTestWin).__pushIdle?.()), '__pushIdle remains true during held tap check').toBe(true)
+
+    const measureSafeInset = () =>
+      page1.evaluate(() => {
+        const probe = document.createElement('div')
+        probe.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;padding-top:env(safe-area-inset-top,0px)'
+        document.body.appendChild(probe)
+        const top = Math.round(parseFloat(getComputedStyle(probe).paddingTop))
+        probe.remove()
+        return top
+      })
+
+    if (cdp) {
+      const REAL_INSET = 47
+      try {
+        await cdp.send('Emulation.setSafeAreaInsetsOverride', {
+          insets: { top: REAL_INSET, left: 0, right: 0, bottom: 0 },
+        })
+        await expect.poll(measureSafeInset, { timeout: 10_000 }).toBe(REAL_INSET)
+        await expect.poll(() => page1.evaluate(() => {
+          const sync = document.querySelector<HTMLElement>('.sync-sign')
+          const cue = document.querySelector<HTMLElement>('.tap-cue')
+          const swipe = document.querySelector<HTMLElement>('.swipe-cue')
+          if (!sync || !cue || !swipe) return false
+          return swipe.getBoundingClientRect().top >= cue.getBoundingClientRect().bottom + 7
+        }), { timeout: 5_000 }).toBe(true)
+        const insetGeom = await page1.evaluate(() => {
+          const sync = document.querySelector<HTMLElement>('.sync-sign')!
+          const cue = document.querySelector<HTMLElement>('.tap-cue')!
+          const swipe = document.querySelector<HTMLElement>('.swipe-cue')!
+          const sR = sync.getBoundingClientRect()
+          const cR = cue.getBoundingClientRect()
+          const swR = swipe.getBoundingClientRect()
+          return {
+            syncTop: sR.top,
+            syncPadTop: parseFloat(getComputedStyle(sync).paddingTop),
+            syncBottom: sR.bottom,
+            cueTop: cR.top,
+            cuePadTop: parseFloat(getComputedStyle(cue).paddingTop),
+            cueBottom: cR.bottom,
+            swipeTop: swR.top,
+          }
+        })
+        expect(insetGeom.syncTop, 'first row starts at viewport top under real inset').toBeLessThanOrEqual(1)
+        expect(Math.abs(insetGeom.syncPadTop - (REAL_INSET + 6)), 'first row takes safe-area inset once').toBeLessThanOrEqual(1)
+        expect(Math.abs(insetGeom.cuePadTop - 6), 'second row does not double-count safe-area inset').toBeLessThanOrEqual(1)
+        expect(Math.abs(insetGeom.cueTop - insetGeom.syncBottom), 'second row sits flush below first row under real inset').toBeLessThanOrEqual(1.5)
+        expect(insetGeom.swipeTop, 'swipe cue clears combined top rows under real inset').toBeGreaterThanOrEqual(insetGeom.cueBottom + 7)
+      } finally {
+        await cdp.send('Emulation.setSafeAreaInsetsOverride', {
+          insets: { top: 0, left: 0, right: 0, bottom: 0 },
+        })
+        await expect.poll(measureSafeInset, { timeout: 10_000 }).toBe(0)
+      }
+    }
+
+    await expect.poll(() => page1.evaluate(() => {
+      const sync = document.querySelector<HTMLElement>('.sync-sign')
+      const cue = document.querySelector<HTMLElement>('.tap-cue')
+      const swipe = document.querySelector<HTMLElement>('.swipe-cue')
+      if (!sync || !cue || !swipe) return false
+      return swipe.getBoundingClientRect().top >= cue.getBoundingClientRect().bottom + 7
+    }), { timeout: 5_000 }).toBe(true)
+    const stackedGeom = await page1.evaluate(() => {
+      const sync = document.querySelector<HTMLElement>('.sync-sign')!
+      const cue = document.querySelector<HTMLElement>('.tap-cue')!
+      const txt = document.querySelector<HTMLElement>('.tap-cue-text')!
+      const swipe = document.querySelector<HTMLElement>('.swipe-cue')!
+      const sR = sync.getBoundingClientRect()
+      const cR = cue.getBoundingClientRect()
+      const swR = swipe.getBoundingClientRect()
+      return {
+        syncTop: sR.top,
+        syncBottom: sR.bottom,
+        cueTop: cR.top,
+        cueHeight: cR.height,
+        cueBottom: cR.bottom,
+        cueMidX: Math.round(cR.left + cR.width / 2),
+        cueMidY: Math.round(cR.top + cR.height / 2),
+        textRects: (() => {
+          const range = document.createRange()
+          range.selectNodeContents(txt)
+          return range.getClientRects().length
+        })(),
+        textNoOverflow: txt.scrollWidth <= txt.clientWidth + 1,
+        swipeTop: swR.top,
+        cueHitIsSelf: document.elementFromPoint(Math.round(cR.left + cR.width / 2), Math.round(cR.top + cR.height / 2)) === cue,
+      }
+    })
+    expect(stackedGeom.syncTop, 'sync row sits at top inset once').toBeLessThanOrEqual(1)
+    expect(Math.abs(stackedGeom.cueTop - stackedGeom.syncBottom), 'alert row sits directly below sync row with no double inset').toBeLessThanOrEqual(1.5)
+    expect(stackedGeom.textRects, 'waiting alert words wrap across lines at 240 px').toBeGreaterThan(1)
+    expect(stackedGeom.cueHeight, 'wrapped alert row grows past single-line 28 px').toBeGreaterThan(32)
+    expect(stackedGeom.textNoOverflow, 'wrapped alert text does not overflow horizontally').toBe(true)
+    expect(stackedGeom.swipeTop, 'swipe cue clears combined wrapped top rows on short 400 px viewport').toBeGreaterThanOrEqual(stackedGeom.cueBottom + 7)
+    expect(stackedGeom.cueHitIsSelf, 'stable .tap-cue receives hit directly over its text').toBe(true)
+
+    await resetUnderEvents()
+    if (cdp) {
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchStart',
+        touchPoints: [{ x: stackedGeom.cueMidX, y: stackedGeom.cueMidY, radiusX: 4, radiusY: 4, force: 1, id: 1 }],
+      })
+      await expect(cueText1, 'press down on alert row cancels live jump before lift').toHaveText('Alert jump cancelled · Input or navigation', { timeout: 5_000 })
+      await expectOfflineSignVisible('sync row stays up while alert row is pressed')
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    } else {
+      await page1.touchscreen.tap(stackedGeom.cueMidX, stackedGeom.cueMidY)
+      await expect(cueText1, 'tap on alert row cancels live jump').toHaveText('Alert jump cancelled · Input or navigation', { timeout: 5_000 })
+    }
+    await waitTwoFrames(page1)
+    expect(await readUnderEvents(), 'press on alert row leaks no underlying mousedown or click').toEqual({ mousedown: 0, click: 0 })
+    expect(await readFocusSnap(), 'press on alert row steals no focus or selection').toEqual({
+      activeId: 'textarea-mindbox', value: '#push_tap_other', selStart: 0, selEnd: 5,
+    })
+    await expectOfflineSignVisible('alert row press leaves sync row untouched')
+    await setOfflineState(false)
+    await releaseHeldCheckOnline(beforePressCue)
+    await expect(page1.locator('.sync-sign')).toHaveCount(0, { timeout: 10_000 })
+
+    // Attempt 2: trusted presses on sync row (aborted touch on Chromium does NOT dismiss sync; completed tap dismisses ONLY original sync on both engines)
+    await page1.setViewportSize({ width: 1280, height: 720 })
+    if (cdp) {
+      await focusSettledOther()
+      const beforeAbortSync = await armAndHoldPresentTap(makeSentinelId(35))
+      await setOfflineState(true)
+      await expectOfflineSignVisible('Offline sign visible for aborted sync press')
+      await expect(cueText1).toHaveText(WAIT_TEXT, { timeout: 5_000 })
+      const syncPt = await page1.evaluate(() => {
+        const r = document.querySelector<HTMLElement>('.sync-sign')!.getBoundingClientRect()
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+      })
+      await resetUnderEvents()
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchStart',
+        touchPoints: [{ x: syncPt.x, y: syncPt.y, radiusX: 4, radiusY: 4, force: 1, id: 2 }],
+      })
+      await expect(cueText1, 'aborted press down on sync row still cancels live jump').toHaveText('Alert jump cancelled · Input or navigation', { timeout: 5_000 })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] })
+      await waitTwoFrames(page1)
+      await expectOfflineSignVisible('cancelled touch on sync row does not dismiss sync sign')
+      expect(await readUnderEvents(), 'aborted touch on sync row leaks no underlying events').toEqual({ mousedown: 0, click: 0 })
+      expect(await readFocusSnap(), 'aborted touch on sync row steals no focus').toEqual({
+        activeId: 'textarea-mindbox', value: '#push_tap_other', selStart: 0, selEnd: 5,
+      })
+      await setOfflineState(false)
+      await releaseHeldCheckOnline(beforeAbortSync)
+      await expect(page1.locator('.sync-sign')).toHaveCount(0, { timeout: 10_000 })
+    }
+
+    await focusSettledOther()
+    const beforeTapSync = await armAndHoldPresentTap(makeSentinelId(36))
+    await setOfflineState(true)
+    await expectOfflineSignVisible('Offline sign visible for completed sync tap')
+    await expect(cueText1).toHaveText(WAIT_TEXT, { timeout: 5_000 })
+    const syncPt2 = await page1.evaluate(() => {
+      const r = document.querySelector<HTMLElement>('.sync-sign')!.getBoundingClientRect()
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+    })
+    await resetUnderEvents()
+    if (cdp) {
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchStart',
+        touchPoints: [{ x: syncPt2.x, y: syncPt2.y, radiusX: 4, radiusY: 4, force: 1, id: 3 }],
+      })
+      await expect(cueText1, 'sync press down cancels jump before lift').toHaveText('Alert jump cancelled · Input or navigation', { timeout: 5_000 })
+      await expectOfflineSignVisible('sync row still visible before lift')
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    } else {
+      await page1.touchscreen.tap(syncPt2.x, syncPt2.y)
+    }
+    await expect(page1.locator('.sync-sign'), 'completed tap on sync row dismisses original sync sign').toHaveCount(0, { timeout: 5_000 })
+    await expect(cueText1, 'alert cancellation remains visible after sync sign dismissal').toHaveText('Alert jump cancelled · Input or navigation')
+    await waitTwoFrames(page1)
+    expect(await readUnderEvents(), 'completed tap on sync row leaks no underlying events').toEqual({ mousedown: 0, click: 0 })
+    expect(await readFocusSnap(), 'completed tap on sync row steals no focus').toEqual({
+      activeId: 'textarea-mindbox', value: '#push_tap_other', selStart: 0, selEnd: 5,
+    })
+    await setOfflineState(false)
+    await releaseHeldCheckOnline(beforeTapSync)
+    await expect(page1.locator('.sync-sign')).toHaveCount(0, { timeout: 10_000 })
+
+    // --- Chromium split-touch press-lifetime proofs (discriminating shrink + visible shift + 3s expiry, then second held wait before lift) ---
+    if (cdp) {
+      // Sub-case A: at 320x480 a live replacement wait wraps (28..72) while cancellation shrinks (28..56).
+      // Establish expected underlying DOM target at the bottom-line point (160, 60) beforehand, press that bottom line,
+      // verify actual shrink and same-node hit below the new bottom BEFORE removing sync, require unconditional visible shift,
+      // then 3rd-second expiry, same hit, lift, removal, and exact pre-established target restoration.
+      await page1.setViewportSize({ width: 320, height: 480 })
+      await focusSettledOther()
+      await expect(page1.locator('.sync-sign')).toHaveCount(0, { timeout: 5_000 })
+      const PRESS_X = 160
+      const PRESS_Y = 60
+      const preUnder = await page1.evaluate(([x, y]) => {
+        const hit = document.elementFromPoint(x, y)
+        ;(window as TapTestWin).__e2eExpectedUnderEl = hit
+        return {
+          found: hit !== null,
+          connected: Boolean(hit?.isConnected),
+          inApp: Boolean(hit?.closest('#sapper')),
+          notCue: !hit?.closest('.tap-cue'),
+        }
+      }, [PRESS_X, PRESS_Y] as const)
+      expect(preUnder, 'expected underlying target established at bottom-line point before overlay mounts').toEqual({
+        found: true,
+        connected: true,
+        inApp: true,
+        notCue: true,
+      })
+
+      const beforeA1 = await armAndHoldPresentTap(makeSentinelId(37))
+      await expect(cueText1).toHaveText(WAIT_TEXT, { timeout: 5_000 })
+      // Live replacement wait (longer text) displaces A1; release superseded A1 check online and keep A2's check held
+      const beforeA2 = await armAndHoldPresentTap(makeSentinelId(42))
+      await releaseOldestHeldCheck(beforeA1.resolved + 1)
+      beforeA2.resolved = beforeA1.resolved + 1
+      await expect(cueText1, 'live replacement wait shows longer text').toHaveText(REPLACE_WAIT_TEXT, { timeout: 5_000 })
+      await setOfflineState(true)
+      await expectOfflineSignVisible('Offline sign visible above wrapped replacement wait')
+
+      const shiftStart = await page1.evaluate(([x, y]) => {
+        const cue = document.querySelector<HTMLElement>('.tap-cue')!
+        const txt = document.querySelector<HTMLElement>('.tap-cue-text')!
+        const cR = cue.getBoundingClientRect()
+        const range = document.createRange()
+        range.selectNodeContents(txt)
+        const lineRects = Array.from(range.getClientRects())
+        const lastLine = lineRects[lineRects.length - 1]
+        ;(window as TapTestWin).__e2eHeldCueEl = cue
+        return {
+          origTop: cR.top,
+          origHeight: cR.height,
+          origBottom: cR.bottom,
+          lineCount: lineRects.length,
+          onLastLine: Boolean(lastLine && y >= lastLine.top - 1 && y <= cR.bottom - 1),
+          hitIsCue: document.elementFromPoint(x, y) === cue,
+        }
+      }, [PRESS_X, PRESS_Y] as const)
+      expect(shiftStart.origTop, 'wrapped replacement wait starts on row 2 below sync').toBeGreaterThanOrEqual(27)
+      expect(shiftStart.lineCount, 'replacement wait wraps across lines at 320 px').toBeGreaterThan(1)
+      expect(shiftStart.origHeight, 'wrapped replacement wait is taller than single line').toBeGreaterThan(36)
+      expect(shiftStart.onLastLine, 'press point (160, 60) lies on the last line of wrapped wait').toBe(true)
+      expect(shiftStart.hitIsCue, 'bottom-line point hits connected .tap-cue before down').toBe(true)
+
+      await resetUnderEvents()
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchStart',
+        touchPoints: [{ x: PRESS_X, y: PRESS_Y, radiusX: 4, radiusY: 4, force: 1, id: 21 }],
+      })
+      await expect(cueText1, 'touchStart on last line cancels replacement wait immediately').toHaveText('Alert jump cancelled · Input or navigation', { timeout: 5_000 })
+      await waitTwoFrames(page1)
+
+      // BEFORE removing sync: verify actual shrink (28..72 -> 28..56) and same-node hit below the new bottom
+      await expectOfflineSignVisible('sync row still present while verifying shrink')
+      const afterShrink = await page1.evaluate(([x, y]) => {
+        const el = (window as TapTestWin).__e2eHeldCueEl!
+        const r = el.getBoundingClientRect()
+        return {
+          connected: el.isConnected,
+          top: r.top,
+          height: r.height,
+          bottom: r.bottom,
+          sameTargetAtOrig: document.elementFromPoint(x, y) === el,
+        }
+      }, [PRESS_X, PRESS_Y] as const)
+      expect(afterShrink.connected, 'same .tap-cue stays connected after shrink').toBe(true)
+      expect(afterShrink.top, 'shrunk row still sits on row 2 while sync is visible').toBeGreaterThanOrEqual(27)
+      expect(afterShrink.height, 'cancellation actually shrinks row height from wrapped wait').toBeLessThan(shiftStart.origHeight - 10)
+      expect(PRESS_Y, 'bottom-line press point sits strictly below shrunk row bottom').toBeGreaterThan(afterShrink.bottom)
+      expect(afterShrink.sameTargetAtOrig, 'original bottom-line point still hits exact same .tap-cue below new bottom').toBe(true)
+
+      // Dismiss sync row immediately via its button while finger stays down -> unconditional visible shift to top:0
+      await page1.evaluate(() => document.querySelector<HTMLButtonElement>('.sync-sign-dismiss')?.click())
+      await expect(page1.locator('.sync-sign'), 'sync row clears immediately to shift alert row up').toHaveCount(0, { timeout: 2_000 })
+      const afterShift = await page1.evaluate(([x, y]) => {
+        const el = (window as TapTestWin).__e2eHeldCueEl!
+        const r = el.getBoundingClientRect()
+        return {
+          connected: el.isConnected,
+          top: r.top,
+          bottom: r.bottom,
+          hasText: el.querySelector('.tap-cue-text') !== null,
+          sameTargetAtOrig: document.elementFromPoint(x, y) === el,
+        }
+      }, [PRESS_X, PRESS_Y] as const)
+      expect(afterShift.connected, 'same .tap-cue stays connected across visible shift').toBe(true)
+      expect(afterShift.hasText, 'notice words remain visible during the row shift').toBe(true)
+      expect(afterShift.top, 'visible alert bar shifted up to top:0').toBeLessThanOrEqual(1)
+      expect(PRESS_Y, 'original bottom-line point sits well below shifted bar bottom').toBeGreaterThan(afterShift.bottom + 20)
+      expect(afterShift.sameTargetAtOrig, 'original bottom-line point still hits same .tap-cue after visible shift').toBe(true)
+
+      // Wait for 3rd-second expiry while finger remains held down (no sleep)
+      await expect(cueText1, 'notice words disappear at 3rd second while finger stays down').toHaveCount(0, { timeout: 6_000 })
+      const atExpiry = await page1.evaluate(([x, y]) => {
+        const el = (window as TapTestWin).__e2eHeldCueEl!
+        return {
+          connected: el.isConnected,
+          shield: el.classList.contains('tap-cue-shield'),
+          role: el.getAttribute('role'),
+          ariaLive: el.getAttribute('aria-live'),
+          ariaAtomic: el.getAttribute('aria-atomic'),
+          ariaHidden: el.getAttribute('aria-hidden'),
+          sameTargetAtOrig: document.elementFromPoint(x, y) === el,
+        }
+      }, [PRESS_X, PRESS_Y] as const)
+      expect(atExpiry, 'expired held row drops words/status and keeps exact same connected target at original bottom-line point').toEqual({
+        connected: true,
+        shield: true,
+        role: null,
+        ariaLive: null,
+        ariaAtomic: null,
+        ariaHidden: 'true',
+        sameTargetAtOrig: true,
+      })
+
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await expect(cue1, 'releasing held shield removes .tap-cue').toHaveCount(0, { timeout: 3_000 })
+      await waitTwoFrames(page1)
+      const afterLiftA = await page1.evaluate(([x, y]) => {
+        const el = (window as TapTestWin).__e2eHeldCueEl!
+        const expected = (window as TapTestWin).__e2eExpectedUnderEl
+        const hit = document.elementFromPoint(x, y)
+        return {
+          disconnected: !el.isConnected,
+          restoredExactExpected: hit !== null && hit === expected,
+        }
+      }, [PRESS_X, PRESS_Y] as const)
+      expect(afterLiftA, 'old target disconnects and exact pre-established underlying target is restored').toEqual({
+        disconnected: true,
+        restoredExactExpected: true,
+      })
+      expect(await readUnderEvents(), 'straddling shrink + visible shift + expiry touch leaks zero underlying events').toEqual({ mousedown: 0, click: 0 })
+      await setOfflineState(false)
+      await releaseHeldCheckOnline(beforeA2)
+      await expect(page1.locator('.sync-sign')).toHaveCount(0, { timeout: 10_000 })
+      await page1.setViewportSize({ width: 1280, height: 720 })
+
+      // Sub-case B: hold across expiry -> second HELD wait arrives before lift -> release cancels second tap -> settle held check & observe cleanup
+      await focusSettledOther()
+      const beforeHoldA = await armAndHoldPresentTap(makeSentinelId(38))
+      await expect(cueText1).toHaveText(WAIT_TEXT, { timeout: 5_000 })
+      const ptB = await page1.evaluate(() => {
+        const cue = document.querySelector<HTMLElement>('.tap-cue')!
+        const txt = document.querySelector<HTMLElement>('.tap-cue-text')!
+        const tR = txt.getBoundingClientRect()
+        const x = Math.round(tR.left + tR.width / 2)
+        const y = Math.round(tR.top + tR.height / 2)
+        ;(window as TapTestWin).__e2eHeldCueEl = cue
+        return { x, y, hitIsCue: document.elementFromPoint(x, y) === cue }
+      })
+      expect(ptB.hitIsCue).toBe(true)
+
+      await resetUnderEvents()
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchStart',
+        touchPoints: [{ x: ptB.x, y: ptB.y, radiusX: 4, radiusY: 4, force: 1, id: 22 }],
+      })
+      await expect(cueText1, 'touchStart cancels first tap and starts 3s notice').toHaveText('Alert jump cancelled · Input or navigation', { timeout: 5_000 })
+      await releaseHeldCheckOnline(beforeHoldA)
+      await expect(cueText1, 'first notice expires while finger remains down').toHaveCount(0, { timeout: 6_000 })
+      expect(await page1.evaluate(([x, y]) => {
+        const el = (window as TapTestWin).__e2eHeldCueEl!
+        return el.isConnected && el.classList.contains('tap-cue-shield') && document.elementFromPoint(x, y) === el
+      }, [ptB.x, ptB.y] as const), 'shield holds original target before second tap arrives').toBe(true)
+
+      // Deliver a second HELD wait while the finger is still down
+      const beforeHoldB = await armAndHoldPresentTap(makeSentinelId(39))
+      await expect(cueText1, 'second held wait appears while finger stays down').toHaveText(WAIT_TEXT, { timeout: 5_000 })
+      expect(await page1.evaluate(([x, y]) => {
+        const el = (window as TapTestWin).__e2eHeldCueEl!
+        return el.isConnected && document.elementFromPoint(x, y) === el
+      }, [ptB.x, ptB.y] as const), 'same connected .tap-cue hosts second wait while held').toBe(true)
+
+      // Lifting the finger cancels the second wait via trusted window capture
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await expect(cueText1, 'real release cancels second held wait').toHaveText('Alert jump cancelled · Input or navigation', { timeout: 5_000 })
+      await releaseHeldCheckOnline(beforeHoldB)
+      await waitTwoFrames(page1)
+      expect(await readUnderEvents(), 'release cancelling second tap leaks zero underlying events').toEqual({ mousedown: 0, click: 0 })
+      await expect(cue1, 'second cancellation notice cleans up cleanly after 3s').toHaveCount(0, { timeout: 6_000 })
+    }
+
     await ctx1.close()
 
     // --- Phase B: Page layout (window._scroller_mode === 'page') reload with retained query, pending startup tap, and _launch_fragment_gate ---
     const ctx2 = await browser.newContext()
     const page2 = await ctx2.newPage()
+    let reloading2 = true
+    page2.on('pageerror', e => {
+      if (isWebKit && reloading2 && WEBKIT_RELOAD_ABORT_RE.test(e.message)) return
+      pageErrors.push(`page2: ${e.message}`)
+    })
     await installFakePushV2Handler(page2, { initialState: 'ready', enrollmentIdIndex: 21 })
     await openUnlockedAdminAtRoot(page2)
     await expect.poll(() => page2.evaluate(() => (window as TapTestWin)._launch_fragment_done), { timeout: 20_000 }).toBe(true)
@@ -1303,7 +2054,7 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
       return { idx: w._history_index ?? 0, q: w._mindboxApplied ?? '' }
     })
 
-    const tapIdPage = makeSentinelId(33)
+    const tapIdPage = makeSentinelId(40)
     await page2.evaluate(
       ([prefKey, tid, itemId]) => {
         localStorage.setItem(prefKey, JSON.stringify({ v: 1, hideTopEdge: false, hideModalBackdrop: false, attempt: null }))
@@ -1314,24 +2065,87 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
     )
     await page2.reload()
     await waitForApp(page2)
-    // While _launch_fragment_gate holds launch over the retained #push_tap_other query: startup takeTap runs, ZERO early claim
+    reloading2 = false
+    // While _launch_fragment_gate holds launch over the retained #push_tap_other query: startup takeTap runs, waiting cue visible, ZERO early claim
     await expect.poll(() => page2.evaluate(() => {
       const w = window as TapTestWin
       return [window._scroller_mode, document.documentElement.getAttribute('data-scroller'), window._server_confirmed, window._server_current, w.__pushV2Fake!.counts().takeTap]
     }), { timeout: 30_000 }).toEqual(['page', 'page', true, true, 1])
+    const cue2 = page2.locator('.tap-cue')
+    const cueText2 = page2.locator('.tap-cue .tap-cue-text')
+    await expect(cue2, 'waiting cue visible during Page launch hold').toBeVisible({ timeout: 5_000 })
+    await expect(cueText2, 'waiting words visible during Page launch hold').toBeVisible({ timeout: 5_000 })
+    await expect(cueText2).toHaveText(WAIT_TEXT)
+    await expect(cue2).toHaveAttribute('role', 'status')
+    await expect(cue2).toHaveAttribute('aria-live', 'polite')
+    await expect(cue2).toHaveAttribute('aria-atomic', 'true')
     await page2.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
     expect(await page2.evaluate(() => {
       const w = window as TapTestWin
       return [Boolean(w._launch_fragment_done), w._mindboxApplied ?? '', w.__pushV2Fake!.counts().claimTap, w.__pushV2Fake!.claimedTapIds(), Boolean(w._modal_visible?.())]
     }), 'no early claim while _launch_fragment_gate holds retained query').toEqual([false, '', 0, [], false])
 
-    // Release _launch_fragment_gate -> retained #push_tap_other applies, then exactly one claim & selection
+    // Release _launch_fragment_gate -> retained #push_tap_other applies, then exactly one claim & selection, cue clears
     await page2.evaluate(() => (window as TapTestWin)._release_launch_fragment?.())
     await expect.poll(() => page2.evaluate(() => {
       const w = window as TapTestWin
-      return [Boolean(w._launch_fragment_done), w._mindboxApplied, w._history_index, w.__pushV2Fake!.claimedTapIds(), w.__pushV2Fake!.counts().claimTap]
-    }), { timeout: 20_000 }).toEqual([true, '#push_tap_body_target', beforePage.idx + 1, [tapIdPage], 1])
+      return [
+        Boolean(w._launch_fragment_done),
+        w._mindboxApplied,
+        w._history_index,
+        w._editor_change_pending,
+        w._history_update_pending,
+        w.__pushV2Fake!.claimedTapIds(),
+        w.__pushV2Fake!.counts().claimTap,
+      ]
+    }), { timeout: 20_000 }).toEqual([true, '#push_tap_body_target', beforePage.idx + 1, false, false, [tapIdPage], 1])
     await expect(page2.locator(`.column:not(.hidden) .container.target[data-item-id="${targetId}"]`)).toBeVisible({ timeout: 15_000 })
+    await waitTwoFrames(page2)
+    expect(await page2.evaluate(() => document.querySelector('.tap-cue')), 'cue clears immediately after first Page selection').toBeNull()
+
+    // Real repeat tap for the already-selected target before Back: focuses settled MindBox without editing,
+    // queues a second tap for the same targetId, observes blur + immediate cue clear + unchanged history index
+    await page2.evaluate(() => {
+      const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      ta.focus({ preventScroll: true })
+    })
+    expect(await page2.evaluate(() => ({
+      activeId: document.activeElement?.id ?? '',
+      value: (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value.replace(/\u200B/g, ''),
+    })), 'settled MindBox focused before repeat tap').toEqual({
+      activeId: 'textarea-mindbox',
+      value: '#push_tap_body_target',
+    })
+    const tapIdPageRepeat = makeSentinelId(41)
+    await page2.evaluate(([tid, itemId]) => {
+      ;(window as TapTestWin).__pushV2Fake!.queueTap(tid, itemId)
+    }, [tapIdPageRepeat, targetId] as const)
+    await expect.poll(() => page2.evaluate(() => {
+      const w = window as TapTestWin
+      return [
+        w.__pushV2Fake!.counts().claimTap,
+        w.__pushV2Fake!.claimedTapIds(),
+        document.activeElement?.id !== 'textarea-mindbox',
+      ]
+    }), { timeout: 15_000 }).toEqual([2, [tapIdPage, tapIdPageRepeat], true])
+    await waitTwoFrames(page2)
+    expect(await page2.evaluate(() => {
+      const w = window as TapTestWin
+      return {
+        cuePresent: document.querySelector('.tap-cue') !== null,
+        query: (w._mindboxApplied ?? '').trim(),
+        historyIndex: w._history_index ?? -1,
+        editorPending: Boolean(w._editor_change_pending),
+        historyPending: Boolean(w._history_update_pending),
+      }
+    }), 'repeat tap clears cue immediately without pushing a duplicate history entry').toEqual({
+      cuePresent: false,
+      query: '#push_tap_body_target',
+      historyIndex: beforePage.idx + 1,
+      editorPending: false,
+      historyPending: false,
+    })
+    await expect(page2.locator(`.column:not(.hidden) .container.target[data-item-id="${targetId}"]`)).toBeVisible({ timeout: 5_000 })
 
     // One Back step returns to #push_tap_other in Page layout
     await page2.goBack()
@@ -1340,6 +2154,7 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
       return [w._history_index, (w._mindboxApplied ?? '').trim(), w._popstate_scroll_pending, w._history_update_pending]
     }), { timeout: 15_000 }).toEqual([beforePage.idx, beforePage.q, false, false])
     await ctx2.close()
+    expect(pageErrors, 'no uncaught page errors across Body and Page runs').toEqual([])
   } finally {
     for (const id of createdIds) {
       await firestore().collection('items').doc(id).delete().catch(() => { refusedDeletes++ })
