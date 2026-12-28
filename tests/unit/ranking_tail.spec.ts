@@ -279,6 +279,7 @@ function runFloor({
 let lastEditorChangeTime = Infinity
 let editorChangeInput = null
 let restartTextModified = false
+const remote = false
 const onEditorChange = (text, keep) => ({ restarted: true, hideIndexMinimal, hideIndex, lastEditorChangeTime, editorChangeInput, restartTextModified, text, keep_times: keep })
 ${floorStep}
 return { restarted: false, hideIndexMinimal, hideIndex, lastEditorChangeTime, editorChangeInput, restartTextModified }`,
@@ -426,6 +427,7 @@ const editorText = ''
 const keep_times = false
 const typedInput = false
 const editorTextModified = false
+const remote = false
 const onEditorChange = () => ({ toggles, unpinnedIndex, nonmatchingIndex, belowFoldIndex, hideIndexMinimal, hideIndex, restarted: true })
 ${needsProminenceStep}
 ${toggleCutoffStep}
@@ -529,6 +531,7 @@ const indexFromId = new Map(items.map((it, i) => [it.id, i]))
 let lastEditorChangeTime = Infinity
 let editorChangeInput = null
 let restartTextModified = false
+const remote = false
 const onEditorChange = (nextText, nextKeep) => restart(nextText, nextKeep, lastEditorChangeTime, editorChangeInput, restartTextModified)
 ${needsProminenceStep}
 ${toggleResetStep}
@@ -1439,6 +1442,7 @@ let topMovers = []
 let lastEditorChangeTime = Infinity
 let editorChangeInput = null
 let restartTextModified = false
+const remote = false
 const typedInput = false
 const editorText = text
 const target = items.find(i => i.target) ?? null

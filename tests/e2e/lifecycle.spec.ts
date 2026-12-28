@@ -1142,11 +1142,11 @@ test('reload holds ask on beforeunload and window._reload(), show markup as text
 // THE RELOAD LOADING OVERLAY (reloadPage in index.svelte): whenever the app itself starts a reload
 // without a browser beforeunload prompt standing in front of it, the loading overlay shows over the
 // dimmed page (visible and translucent, with its spinner) until the new document arrives — and
-// clears itself by a 20 s fail-safe if the navigation fails and the old page stays. In Chromium,
-// client-to-renderer CDP commands (page.evaluate, locators) wait while a main-frame navigation
-// request is held, while the page's own rAF loop and Runtime.bindingCalled (page.exposeFunction)
-// continue running; the row observes the live overlay through that binding while the document
-// request is held, then verifies both completion and failure
+// clears itself by a 20 s fail-safe if the navigation fails and the old page stays. While a
+// main-frame navigation request is held, protocol evaluations wait and WebKit pauses
+// requestAnimationFrame, whereas the page's short setInterval and page.exposeFunction binding keep
+// running in both Chromium and WebKit; the row observes the live overlay DOM state through that
+// binding while the document request is held, then verifies both completion and failure
 test('an app-started reload shows the translucent loading overlay while waiting and clears it if the reload fails', async ({
   page,
 }) => {
@@ -1175,9 +1175,9 @@ test('an app-started reload shows the translucent loading overlay while waiting 
     page.evaluate(() => {
       const w = window as unknown as {
         __e2e_reload_overlay_sample: (sample: OverlaySample) => void
-        __e2e_overlay_raf?: number
+        __e2e_overlay_timer?: ReturnType<typeof setInterval>
       }
-      if (w.__e2e_overlay_raf) return
+      if (w.__e2e_overlay_timer !== undefined) return
       const report = () => {
         const el = document.querySelector('#sapper > .loading')
         const cs = el ? getComputedStyle(el) : null
@@ -1191,17 +1191,17 @@ test('an app-started reload shows the translucent loading overlay while waiting 
           items: document.querySelectorAll('.super-container').length,
           modalVisible: !!document.querySelector('.background.visible'),
         })
-        w.__e2e_overlay_raf = requestAnimationFrame(report)
       }
       report()
+      w.__e2e_overlay_timer = setInterval(report, 25)
     })
 
   const stopWatchingOverlay = () =>
     page.evaluate(() => {
-      const w = window as unknown as { __e2e_overlay_raf?: number }
-      if (w.__e2e_overlay_raf) {
-        cancelAnimationFrame(w.__e2e_overlay_raf)
-        delete w.__e2e_overlay_raf
+      const w = window as unknown as { __e2e_overlay_timer?: ReturnType<typeof setInterval> }
+      if (w.__e2e_overlay_timer !== undefined) {
+        clearInterval(w.__e2e_overlay_timer)
+        delete w.__e2e_overlay_timer
       }
     })
 
@@ -1421,6 +1421,7 @@ test('an app-started reload shows the translucent loading overlay while waiting 
     expect(errors, 'no uncaught page error').toEqual([])
   } finally {
     await releaseActiveHold()
+    await stopWatchingOverlay().catch(() => {})
   }
 })
 
@@ -5079,6 +5080,7 @@ test('fault notes: a dismissed restore prompt survives reload as one warning, cl
 
 test('fetch pass-through: initial Listen/Write backchannel 400 reopens without t=2 while later AID, 503, and non-channel fetches still throw', async ({
   page,
+  browserName,
 }) => {
   const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
   const escapedHost = emulatorHost.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -5093,12 +5095,16 @@ test('fetch pass-through: initial Listen/Write backchannel 400 reopens without t
     'base64'
   )
 
-  // Stub offline external images and fonts so reload produces no unrelated network console errors
+  // Stub offline external images, fonts, and the seeded YouTube iframe so reload produces no unrelated network console errors
   await page.route(/^https?:\/\/(?!(?:[\w-]+\.)*localhost|127\.0\.0\.1)/, route => {
     const req = route.request()
     if (req.resourceType() === 'image') return route.fulfill({ status: 200, contentType: 'image/png', body: oneByOnePng })
     if (req.url().startsWith('https://fonts.googleapis.com/'))
       return route.fulfill({ status: 200, contentType: 'text/css', body: '' })
+    if (req.resourceType() === 'document' && req.url().startsWith('https://www.youtube.com/embed/'))
+      return route.fulfill({ status: 200, contentType: 'text/html', body: '' })
+    if (req.url().startsWith('https://apis.google.com/js/api.js'))
+      return route.abort()
     return route.continue()
   })
 
@@ -5171,6 +5177,15 @@ test('fetch pass-through: initial Listen/Write backchannel 400 reopens without t
     const loc = msg.location()
     if (msg.args().length > 0) jsConsoleErrors.push(msg.text())
     if (isEmulatorChannel400({ text: msg.text(), location: loc, argsCount: msg.args().length }, { emulatorHost, projectId }))
+      return
+    if (
+      browserName === 'webkit' &&
+      msg.args().length === 0 &&
+      loc.lineNumber === 0 &&
+      loc.columnNumber === 0 &&
+      ((loc.url === '' && msg.text().startsWith('Failed to preconnect to https://fonts.gstatic.com/')) ||
+        (loc.url.startsWith('https://apis.google.com/js/api.js') && msg.text().startsWith('Failed to load resource')))
+    )
       return
     consoleErrors.push(loc.url ? `${msg.text()} (${loc.url})` : msg.text())
   })
@@ -8886,4 +8901,2234 @@ test('wake trial: pagehide clears an outstanding attempt on iPhone web (SDK rest
     }
   }
   expect(cleanupRefusals, 'server-side fixture cleanup had zero refusals').toBe(0)
+})
+
+// PERSONAL NOTEBOOK BURST: 120 distinct visible encrypted adds committed together from another
+// client onto a settled returning notebook in the old Body layout (page layout off), on a final
+// entry with Forward available. Counts actual Firestore listener deliveries, native history
+// attempts and throws in this document; verifies all IDs, completion of the burst receipt, zero
+// application or page errors, no red sync sign, final orderHash in browser and session history,
+// zero pushes, bounded rank replacements (one within a single 250 ms interval, or bounded by
+// elapsed intervals with scroll and router counted separately), and intact Forward
+test('personal notebook burst: 120 visible encrypted remote adds coalesce passive history updates without throwing or breaking Forward', async ({
+  page,
+}) => {
+  type HistCall = {
+    t: number
+    kind: 'replaceState' | 'pushState'
+    category: 'router' | 'push' | 'rank' | 'scroll' | 'other'
+    index: number | null
+    editorText: string | null
+    orderHash: string | null
+    threw: boolean
+    errorName: string
+    errorMessage: string
+  }
+  type DeliveryRec = {
+    t: number
+    fromCache: boolean
+    hasPendingWrites: boolean
+    addedIds: string[]
+    modifiedCount: number
+    removedCount: number
+    totalChanges: number
+  }
+  type AppliedRec = {
+    t: number
+    count: number
+    fromCache: boolean
+    text: string
+  }
+  type BurstProbe = {
+    history: HistCall[]
+    deliveries: DeliveryRec[]
+    applied: AppliedRec[]
+  }
+
+  await page.addInitScript(() => {
+    const rec: BurstProbe = { history: [], deliveries: [], applied: [] }
+    ;(window as unknown as { __e2e_hist_burst?: BurstProbe }).__e2e_hist_burst = rec
+    const classify = (
+      kind: 'replaceState' | 'pushState',
+      prev: Record<string, unknown> | null,
+      next: Record<string, unknown> | null,
+    ): HistCall['category'] => {
+      if (!next || typeof next.owner !== 'string') return 'router'
+      if (kind === 'pushState') return 'push'
+      if (next.unknown === true) return 'other'
+      if (
+        prev &&
+        prev.owner === next.owner &&
+        prev.run === next.run &&
+        prev.index === next.index &&
+        prev.editorText === next.editorText
+      ) {
+        if (prev.orderHash !== next.orderHash) return 'rank'
+        if (
+          prev.scrollPosition !== next.scrollPosition ||
+          prev.scrollBase !== next.scrollBase ||
+          prev.scrolledToTop !== next.scrolledToTop
+        )
+          return 'scroll'
+      }
+      return 'other'
+    }
+    for (const kind of ['replaceState', 'pushState'] as const) {
+      const real = History.prototype[kind]
+      History.prototype[kind] = function (this: History, ...args: Parameters<History['replaceState']>) {
+        const prev = (history.state && typeof history.state === 'object' ? history.state : null) as Record<
+          string,
+          unknown
+        > | null
+        const next = (args[0] && typeof args[0] === 'object' ? args[0] : null) as Record<string, unknown> | null
+        const entry: HistCall = {
+          t: performance.now(),
+          kind,
+          category: classify(kind, prev, next),
+          index: typeof next?.index === 'number' ? next.index : null,
+          editorText: typeof next?.editorText === 'string' ? next.editorText : null,
+          orderHash: typeof next?.orderHash === 'string' ? next.orderHash : null,
+          threw: false,
+          errorName: '',
+          errorMessage: '',
+        }
+        rec.history.push(entry)
+        try {
+          return real.apply(this, args)
+        } catch (err) {
+          const e = err as { name?: string; message?: string } | null
+          entry.threw = true
+          entry.errorName = typeof e?.name === 'string' ? e.name : ''
+          entry.errorMessage = typeof e?.message === 'string' ? e.message : String(err)
+          throw err
+        }
+      }
+    }
+    const origDebug = console.debug.bind(console)
+    console.debug = (...args: unknown[]) => {
+      if (typeof args[0] === 'string') {
+        const m = args[0].match(/^applied (\d+) remote changes? \((server|cache)/)
+        if (m) {
+          rec.applied.push({
+            t: performance.now(),
+            count: Number(m[1]),
+            fromCache: m[2] === 'cache',
+            text: args[0],
+          })
+        }
+      }
+      return origDebug(...args)
+    }
+    let fbVal: unknown
+    Object.defineProperty(window, 'firebase', {
+      configurable: true,
+      enumerable: true,
+      get: () => fbVal,
+      set(v: unknown) {
+        fbVal = v
+        if (v && typeof v === 'object') {
+          let fsVal: unknown
+          Object.defineProperty(v, 'firestore', {
+            configurable: true,
+            enumerable: true,
+            get: () => fsVal,
+            set(f: unknown) {
+              fsVal = f
+              if (f && typeof f === 'object') {
+                let snapVal: unknown
+                Object.defineProperty(f, 'onSnapshot', {
+                  configurable: true,
+                  enumerable: true,
+                  get: () => snapVal,
+                  set(fn: unknown) {
+                    if (typeof fn !== 'function') {
+                      snapVal = fn
+                      return
+                    }
+                    snapVal = (...args: unknown[]) => {
+                      const opts = args[1] as { includeMetadataChanges?: boolean } | null
+                      const cb = args[2]
+                      if (opts && opts.includeMetadataChanges === true && typeof cb === 'function') {
+                        args[2] = (snap: {
+                          metadata?: { fromCache?: boolean; hasPendingWrites?: boolean }
+                          docChanges: () => { type: string; doc: { id: string } }[]
+                        }) => {
+                          try {
+                            const changes = snap.docChanges()
+                            const addedIds: string[] = []
+                            let modifiedCount = 0
+                            let removedCount = 0
+                            for (const c of changes) {
+                              if (c.type === 'added') addedIds.push(c.doc.id)
+                              else if (c.type === 'modified') modifiedCount++
+                              else if (c.type === 'removed') removedCount++
+                            }
+                            rec.deliveries.push({
+                              t: performance.now(),
+                              fromCache: !!snap.metadata?.fromCache,
+                              hasPendingWrites: !!snap.metadata?.hasPendingWrites,
+                              addedIds,
+                              modifiedCount,
+                              removedCount,
+                              totalChanges: changes.length,
+                            })
+                          } catch {}
+                          return cb(snap)
+                        }
+                      }
+                      return (fn as (...a: unknown[]) => unknown)(...args)
+                    }
+                  },
+                })
+              }
+            },
+          })
+        }
+      },
+    })
+  })
+
+  const pageErrors: string[] = []
+  const applyErrors: string[] = []
+  const jsConsoleErrors: string[] = []
+  page.on('pageerror', err => void pageErrors.push(err.message))
+  page.on('console', msg => {
+    if (msg.type() !== 'error') return
+    const text = msg.text()
+    if (text.includes('could not apply remote change')) applyErrors.push(text)
+    if (msg.args().length > 0) jsConsoleErrors.push(text)
+  })
+
+  const runTag = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+  const foldSeedIds = Array.from({ length: 10 }, (_, i) => `e2e_hist_fold_${runTag}_${String(i).padStart(2, '0')}`)
+  const burstIds = Array.from({ length: 120 }, (_, i) => `e2e_hist_burst_${runTag}_${String(i).padStart(3, '0')}`)
+  let cleanupRefusals = 0
+
+  try {
+    // Seed 10 older items in 3 time tiers (2 at -2h, 4 at -2d, 4 at -5d) so entry 0 has a real
+    // automatic fold and a .toggle.show expansion that grows +1 on each of the 120 arriving adds
+    {
+      const { encryptWithSecret } = await import('../../src/crypto.js')
+      const secret = secretFor(ALICE, PHRASE)
+      const now0 = Date.now()
+      const offsets = [
+        2 * 3600_000,
+        2 * 3600_000 + 1_000,
+        2 * 86400_000,
+        2 * 86400_000 + 1_000,
+        2 * 86400_000 + 2_000,
+        2 * 86400_000 + 3_000,
+        5 * 86400_000,
+        5 * 86400_000 + 1_000,
+        5 * 86400_000 + 2_000,
+        5 * 86400_000 + 3_000,
+      ]
+      const seedBatch = firestore().batch()
+      for (let i = 0; i < foldSeedIds.length; i++) {
+        const time = now0 - offsets[i]
+        const itemText = `#e2e_burst_fold_${runTag}_${i} older item ${i}`
+        const cipher = await encryptWithSecret(JSON.stringify({ time, attr: null, text: itemText }), secret)
+        seedBatch.set(firestore().collection('items').doc(foldSeedIds[i]), {
+          user: ALICE.uid,
+          time,
+          text: null,
+          attr: null,
+          cipher,
+        })
+      }
+      await seedBatch.commit()
+    }
+
+    await loadReturning(page)
+    jsConsoleErrors.length = 0
+    await page.evaluate(key => localStorage.removeItem(key), SCROLLER_PREF_KEY)
+    expect(
+      await page.evaluate(() => ({
+        mode: window._scroller_mode,
+        dataScroller: document.documentElement.getAttribute('data-scroller'),
+      })),
+      'old Body layout with page layout off',
+    ).toEqual({ mode: 'body', dataScroller: null })
+
+    await instanceRecorded(page)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            () =>
+              window._server_confirmed &&
+              window._server_current &&
+              window.__hiddenAuthoritative &&
+              window.__items.length > 0 &&
+              window.__items.every(i => i.savedId && !i.saving),
+          ),
+        { message: 'settled returning notebook with saved initial items', timeout: 20_000 },
+      )
+      .toBe(true)
+    await page.evaluate(() =>
+      Promise.race([
+        window.firebase.firestore.waitForPendingWrites(window.firebase.firestore.getFirestore(window.firebase)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for startup writes')), 10_000)),
+      ]),
+    )
+    await expect(page.locator('.sync-sign'), 'settled returning notebook starts silent').toHaveCount(0)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            () => !(window as unknown as { _history_update_pending?: boolean })._history_update_pending && !(window as unknown as { _editor_change_pending?: boolean })._editor_change_pending,
+          ),
+        { timeout: 10_000 },
+      )
+      .toBe(true)
+
+    // Move to a second entry and Back so the starting entry is final with Forward available
+    const AHEAD = '#e2e_burst_ahead'
+    await focusMindbox(page)
+    await mindbox(page).pressSequentially(AHEAD)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const w = window as unknown as { _history_update_pending?: boolean; _editor_change_pending?: boolean }
+            return {
+              index: history.state?.index,
+              editorText: history.state?.editorText,
+              pending: !!w._history_update_pending || !!w._editor_change_pending,
+            }
+          }),
+        { timeout: 15_000 },
+      )
+      .toEqual({ index: 1, editorText: AHEAD, pending: false })
+
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await page.goBack()
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const w = window as unknown as { _history_update_pending?: boolean; _popstate_scroll_pending?: boolean }
+            return {
+              index: history.state?.index,
+              editorText: history.state?.editorText,
+              final: history.state?.final,
+              pending: !!w._history_update_pending || !!w._popstate_scroll_pending,
+            }
+          }),
+        { timeout: 15_000 },
+      )
+      .toEqual({ index: 0, editorText: '', final: true, pending: false })
+
+    // Expand the fold once past the automatic cutoff (leaving older tier still folded) so the
+    // 120 arriving adds exercise preserveExpandedHideIndex (+1 per add)
+    const autoHideIndex = await page.evaluate(() => (window as unknown as { __hideIndex: number }).__hideIndex)
+    const totalBeforeBurst = await page.evaluate(() => window.__items.length)
+    expect(autoHideIndex, 'burst premise: automatic fold hides older seeded items').toBeLessThan(totalBeforeBurst)
+    await page.locator('.toggle.show').first().click()
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            prev => {
+              const w = window as unknown as { __hideIndex: number; _history_update_pending?: boolean }
+              return w.__hideIndex > prev && history.state?.hideIndex === w.__hideIndex && !w._history_update_pending
+            },
+            autoHideIndex,
+          ),
+        { message: 'expanded fold committed before 120-add burst', timeout: 10_000 },
+      )
+      .toBe(true)
+
+    const before = await page.evaluate(() => {
+      const rec = (window as unknown as { __e2e_hist_burst: BurstProbe }).__e2e_hist_burst
+      const hideIndex = (window as unknown as { __hideIndex: number }).__hideIndex
+      return {
+        histLen: rec.history.length,
+        deliveriesLen: rec.deliveries.length,
+        appliedLen: rec.applied.length,
+        orderHash: history.state?.orderHash as string,
+        run: history.state?.run as number,
+        hideIndex,
+        totalItems: window.__items.length,
+        tailId: window.__items[hideIndex - 1]?.id as string,
+      }
+    })
+    expect(before.hideIndex, 'burst premise: expanded fold stays strictly below total items').toBeLessThan(before.totalItems)
+
+    // Commit 120 distinct visible encrypted adds together from another client
+    const { encryptWithSecret } = await import('../../src/crypto.js')
+    const secret = secretFor(ALICE, PHRASE)
+    const baseTime = Date.now() + 60_000
+    const encrypted = await Promise.all(
+      burstIds.map(async (id, i) => {
+        const time = baseTime + i
+        const text = `#e2e_burst_${runTag}_${i} personal burst item ${i}`
+        const cipher = await encryptWithSecret(JSON.stringify({ time, attr: null, text }), secret)
+        return { id, time, cipher }
+      }),
+    )
+    const batch = firestore().batch()
+    for (const row of encrypted) {
+      batch.set(firestore().collection('items').doc(row.id), {
+        user: ALICE.uid,
+        time: row.time,
+        text: null,
+        attr: null,
+        cipher: row.cipher,
+      })
+    }
+    await batch.commit()
+
+    // Wait together for all 120 distinct delivered IDs, presence in __items, the matching server
+    // batch summary, _server_current, and idle history state
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            ({ ids, appliedSince, deliveriesSince }) => {
+              const rec = (window as unknown as { __e2e_hist_burst: BurstProbe }).__e2e_hist_burst
+              const idSet = new Set(ids)
+              const delivered = new Set<string>()
+              for (const d of rec.deliveries.slice(deliveriesSince)) {
+                if (d.fromCache) continue
+                for (const id of d.addedIds) if (idSet.has(id)) delivered.add(id)
+              }
+              const itemIds = new Set(window.__items.map(item => item.id))
+              let present = 0
+              for (const id of ids) if (itemIds.has(id)) present++
+              const serverApplied = rec.applied.slice(appliedSince).filter(a => !a.fromCache)
+              const appliedServer = serverApplied.reduce((sum, a) => sum + a.count, 0)
+              const w = window as unknown as { _history_update_pending?: boolean }
+              return {
+                delivered: delivered.size,
+                present,
+                // Aggregate server summary count since baseline; fixture IDs are verified independently by delivered & present
+                aggregateServerApplied: serverApplied.length > 0 && appliedServer >= ids.length,
+                serverCurrent: !!window._server_current,
+                histPending: !!w._history_update_pending,
+              }
+            },
+            { ids: burstIds, appliedSince: before.appliedLen, deliveriesSince: before.deliveriesLen },
+          ),
+        { message: '120 burst adds delivered, present, aggregate server applied, current, and idle', timeout: 45_000 },
+      )
+      .toEqual({ delivered: 120, present: 120, aggregateServerApplied: true, serverCurrent: true, histPending: false })
+
+    // Allow one extra interval so any late failure or stray timer surfaces before measuring
+    await page.waitForTimeout(350)
+
+    const report = await page.evaluate(
+      ({ ids, histSince, deliveriesSince, appliedSince }) => {
+        const rec = (window as unknown as { __e2e_hist_burst: BurstProbe }).__e2e_hist_burst
+        const idSet = new Set(ids)
+        const docHist = rec.history
+        const burstHist = docHist.slice(histSince)
+        const countByCat = (list: HistCall[]) => ({
+          total: list.length,
+          replaceState: list.filter(c => c.kind === 'replaceState').length,
+          ownedReplaceState: list.filter(c => c.kind === 'replaceState' && c.category !== 'router').length,
+          pushState: list.filter(c => c.kind === 'pushState').length,
+          rank: list.filter(c => c.category === 'rank').length,
+          scroll: list.filter(c => c.category === 'scroll').length,
+          push: list.filter(c => c.category === 'push').length,
+          router: list.filter(c => c.category === 'router').length,
+          other: list.filter(c => c.category === 'other').length,
+          throws: list.filter(c => c.threw).length,
+          rankThrows: list.filter(c => c.category === 'rank' && c.threw).length,
+          scrollThrows: list.filter(c => c.category === 'scroll' && c.threw).length,
+          throwNames: [...new Set(list.filter(c => c.threw).map(c => `${c.errorName}:${c.errorMessage}`))],
+        })
+        const burstDeliveries = rec.deliveries
+          .slice(deliveriesSince)
+          .filter(d => d.addedIds.some(id => idSet.has(id)))
+        const deliveredIds = new Set<string>()
+        for (const d of burstDeliveries) {
+          for (const id of d.addedIds) if (idSet.has(id)) deliveredIds.add(id)
+        }
+        const serverBurstDeliveries = burstDeliveries.filter(d => !d.fromCache)
+        const burstApplied = rec.applied.slice(appliedSince).filter(a => !a.fromCache)
+        const firstDeliveryT = burstDeliveries.length ? burstDeliveries[0].t : 0
+        const lastAppliedT = burstApplied.length ? burstApplied[burstApplied.length - 1].t : firstDeliveryT
+        const burstSpanMs = Math.max(0, lastAppliedT - firstDeliveryT)
+        const itemIds = new Set(window.__items.map(item => item.id))
+        const missingIds = ids.filter(id => !itemIds.has(id))
+        const w = window as unknown as {
+          _hash: (s: string) => string
+          _history: ({ orderHash?: string; index?: number; final?: boolean; editorText?: string } | undefined)[]
+          _history_index: number
+        }
+        const expectedOrderHash = w._hash(window.__items.map(item => item.id).join())
+        const sessionCopy = w._history[w._history_index]
+        const syncEl = document.querySelector('.sync-sign')
+        return {
+          doc: countByCat(docHist),
+          burst: countByCat(burstHist),
+          listenerCallbacks: burstDeliveries.length,
+          serverListenerCallbacks: serverBurstDeliveries.length,
+          deliveredIds: deliveredIds.size,
+          appliedServerTotal: burstApplied.reduce((s, a) => s + a.count, 0),
+          burstSpanMs: Math.round(burstSpanMs),
+          missingCount: missingIds.length,
+          expectedOrderHash,
+          browserState: {
+            index: history.state?.index,
+            run: history.state?.run,
+            editorText: history.state?.editorText,
+            final: history.state?.final,
+            orderHash: history.state?.orderHash,
+          },
+          sessionCopy: sessionCopy
+            ? {
+                index: sessionCopy.index,
+                editorText: sessionCopy.editorText,
+                final: sessionCopy.final,
+                orderHash: sessionCopy.orderHash,
+              }
+            : null,
+          serverCurrent: !!window._server_current,
+          syncSignClass: syncEl ? syncEl.className : null,
+          syncSignText: syncEl ? syncEl.textContent : null,
+        }
+      },
+      {
+        ids: burstIds,
+        histSince: before.histLen,
+        deliveriesSince: before.deliveriesLen,
+        appliedSince: before.appliedLen,
+      },
+    )
+
+    console.log(
+      '[personal-burst-counts]',
+      JSON.stringify({
+        ...report,
+        pageErrors: pageErrors.length,
+        applyErrors: applyErrors.length,
+        jsConsoleErrors: jsConsoleErrors.length,
+      }),
+    )
+
+    expect(report.deliveredIds, 'all 120 distinct burst adds delivered by Firestore listener').toBe(120)
+    expect(report.serverListenerCallbacks, 'at least one server listener delivery carried burst adds').toBeGreaterThanOrEqual(1)
+    expect(report.missingCount, 'all 120 burst IDs present in items').toBe(0)
+    expect(report.appliedServerTotal, 'burst receipt application completed for all 120 adds').toBeGreaterThanOrEqual(120)
+    expect(report.serverCurrent, 'burst receipt settled and raised _server_current').toBe(true)
+    expect(report.doc.throws, 'zero native history throws in document').toBe(0)
+    expect(applyErrors, 'zero remote change application errors').toEqual([])
+    expect(pageErrors, 'zero uncaught page errors').toEqual([])
+    expect(jsConsoleErrors, 'zero unexpected JS console errors').toEqual([])
+    await expect(page.locator('.sync-sign.failed, .sync-sign.stopped'), 'no failed or stopped sync sign after burst').toHaveCount(0)
+    expect(report.browserState, 'final browser history entry updated in place with final orderHash').toEqual({
+      index: 0,
+      run: before.run,
+      editorText: '',
+      final: true,
+      orderHash: report.expectedOrderHash,
+    })
+    expect(report.browserState.orderHash, 'orderHash advanced past pre-burst order').not.toBe(before.orderHash)
+    expect(report.sessionCopy, 'session history copy matches final browser state').toEqual({
+      index: 0,
+      editorText: '',
+      final: true,
+      orderHash: report.expectedOrderHash,
+    })
+    const afterFold = await page.evaluate(() => ({
+      hideIndex: (window as unknown as { __hideIndex: number }).__hideIndex,
+      stateHideIndex: history.state?.hideIndex as number | undefined,
+      tailIdAtNewFold: window.__items[(window as unknown as { __hideIndex: number }).__hideIndex - 1]?.id as string,
+      totalItems: window.__items.length,
+    }))
+    expect(afterFold.hideIndex, 'growing expanded fold advanced by all 120 adds').toBe(before.hideIndex + 120)
+    expect(afterFold.stateHideIndex, 'committed history.state.hideIndex matches grown fold').toBe(before.hideIndex + 120)
+    expect(afterFold.tailIdAtNewFold, 'pre-burst tail item remains at the grown fold edge').toBe(before.tailId)
+    expect(afterFold.hideIndex, 'oldest seeded items remain folded below grown cutoff').toBeLessThan(afterFold.totalItems)
+    expect(report.burst.pushState, 'zero native pushes during burst').toBe(0)
+    expect(report.burst.rank, 'at least one rank replacement persisted final order').toBeGreaterThanOrEqual(1)
+    const maxRankAttempts = report.burstSpanMs < 240 ? 1 : Math.floor((report.burstSpanMs + 10) / 250) + 1
+    expect(
+      report.burst.ownedReplaceState,
+      `all owned replacements (${report.burst.ownedReplaceState}: rank=${report.burst.rank}, scroll=${report.burst.scroll}, other=${report.burst.other}, router=${report.burst.router}) bounded by 250 ms intervals over ${report.burstSpanMs} ms`,
+    ).toBeLessThanOrEqual(maxRankAttempts)
+
+    // Verify Forward is intact
+    await page.goForward()
+    await expect(mindbox(page), 'Forward still restores the ahead query').toHaveValue(AHEAD, { timeout: 10_000 })
+    expect(
+      await page.evaluate(() => [history.state?.index, history.state?.editorText]),
+      'Forward landed on entry 1 intact',
+    ).toEqual([1, AHEAD])
+  } finally {
+    await page.close().catch(() => {})
+    const allCleanupIds = [...foldSeedIds, ...burstIds]
+    for (let i = 0; i < allCleanupIds.length; i += 100) {
+      try {
+        const delBatch = firestore().batch()
+        for (const id of allCleanupIds.slice(i, i + 100)) delBatch.delete(firestore().collection('items').doc(id))
+        await delBatch.commit()
+      } catch {
+        cleanupRefusals++
+      }
+    }
+  }
+  expect(cleanupRefusals, 'server cleanup deleted all 120 burst docs cleanly').toBe(0)
+})
+
+// CONTROLLED-TIME FAST CHECKS for passive history coalescing and refusal containment (old Body
+// layout, page layout off): overlapping bursts (250 ms non-restarting timer), same-order user
+// click while a remote reorder is pending (must compare against pending view so Forward is kept)
+// and same-order remote modify, hidden-only traffic (zero history writes), forced WebKit-style
+// rate-limit SecurityError refusal (bookkeeping intact, session copy uncommitted until native
+// success, warn once, at most one delayed retry), and stale cancellation on traversal and
+// superseding writes
+test('history passive coalescing fast checks: overlapping bursts, same order, hidden-only traffic, forced refusal, and stale cancellation on controlled time', async ({
+  page,
+}) => {
+  type CtlCall = {
+    kind: 'replaceState' | 'pushState'
+    index: number | null
+    editorText: string | null
+    orderHash: string | null
+    scrollPosition: number | null
+    scrolledToTop: boolean | null
+    threw: boolean
+  }
+  type HistCtl = {
+    calls: CtlCall[]
+    failNext: number
+    failMsg: string
+    warns: string[]
+  }
+
+  await page.addInitScript(() => {
+    const ctl: HistCtl = {
+      calls: [],
+      failNext: 0,
+      failMsg: 'Attempt to use history.replaceState() more than 100 times per 10 seconds',
+      warns: [],
+    }
+    ;(window as unknown as { __e2e_hist_ctl?: HistCtl }).__e2e_hist_ctl = ctl
+    for (const kind of ['replaceState', 'pushState'] as const) {
+      const real = History.prototype[kind]
+      History.prototype[kind] = function (this: History, ...args: Parameters<History['replaceState']>) {
+        const next = (args[0] && typeof args[0] === 'object' ? args[0] : null) as Record<string, unknown> | null
+        const isOwned = !!next && typeof next.owner === 'string' && next.unknown !== true
+        const rec: CtlCall = {
+          kind,
+          index: typeof next?.index === 'number' ? next.index : null,
+          editorText: typeof next?.editorText === 'string' ? next.editorText : null,
+          orderHash: typeof next?.orderHash === 'string' ? next.orderHash : null,
+          scrollPosition: typeof next?.scrollPosition === 'number' ? next.scrollPosition : null,
+          scrolledToTop: typeof next?.scrolledToTop === 'boolean' ? next.scrolledToTop : null,
+          threw: false,
+        }
+        if (isOwned) ctl.calls.push(rec)
+        if (kind === 'replaceState' && isOwned && ctl.failNext > 0) {
+          ctl.failNext--
+          rec.threw = true
+          throw new DOMException(ctl.failMsg, 'SecurityError')
+        }
+        try {
+          return real.apply(this, args)
+        } catch (err) {
+          rec.threw = true
+          throw err
+        }
+      }
+    }
+    const origWarn = console.warn.bind(console)
+    console.warn = (...args: unknown[]) => {
+      const text = args.map(a => (typeof a === 'string' ? a : String(a))).join(' ')
+      if (/rate[- ]limit|replaceState/i.test(text)) ctl.warns.push(text)
+      return origWarn(...args)
+    }
+  })
+
+  const pageErrors: string[] = []
+  const applyErrors: string[] = []
+  page.on('pageerror', err => void pageErrors.push(err.message))
+  page.on('console', msg => {
+    if (msg.type() === 'error' && msg.text().includes('could not apply remote change')) applyErrors.push(msg.text())
+  })
+
+  const runTag = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`
+  const createdIds: string[] = []
+  let cleanupRefusals = 0
+
+  const addVisible = async (suffix: string, text: string, time = Date.now() + 120_000) => {
+    const id = `e2e_fast_${runTag}_${suffix}`
+    createdIds.push(id)
+    const { encryptWithSecret } = await import('../../src/crypto.js')
+    const cipher = await encryptWithSecret(JSON.stringify({ time, attr: null, text }), secretFor(ALICE, PHRASE))
+    await firestore().collection('items').doc(id).set({ user: ALICE.uid, time, text: null, attr: null, cipher })
+    return { id, time }
+  }
+
+  // Pump incoming Firestore emulator deliveries under a paused clock using zero-advance ticks
+  // (plus at most 20 ms total across the whole wait if an internal timer needs a 1 ms nudge) so
+  // I/O stalls can never advance fake time across a 250 ms passive history window
+  const waitRemoteUnderPause = async (pred: () => Promise<boolean>, label: string) => {
+    const deadline = Date.now() + 20_000
+    let iters = 0
+    let nudged = 0
+    while (Date.now() < deadline) {
+      if (await pred()) return
+      await new Promise(r => setTimeout(r, 20))
+      await page.clock.runFor(0)
+      iters++
+      if (iters % 10 === 0 && nudged < 20) {
+        await page.clock.runFor(1)
+        nudged++
+      }
+    }
+    throw new Error(`timed out under paused clock waiting for ${label}`)
+  }
+
+  const readState = () =>
+    page.evaluate(() => {
+      const w = window as unknown as {
+        __e2e_hist_ctl: HistCtl
+        _hash: (s: string) => string
+        _history: ({ orderHash?: string; index?: number; final?: boolean; editorText?: string; scrollPosition?: number } | undefined)[]
+        _history_index: number
+        _history_update_pending?: boolean
+      }
+      const orderShown = w._hash(window.__items.map(i => i.id).join())
+      const session = w._history[w._history_index]
+      return {
+        callsLen: w.__e2e_hist_ctl.calls.length,
+        warnsLen: w.__e2e_hist_ctl.warns.length,
+        pending: !!w._history_update_pending,
+        orderShown,
+        browser: {
+          index: history.state?.index,
+          editorText: history.state?.editorText,
+          final: history.state?.final,
+          orderHash: history.state?.orderHash,
+          scrollPosition: history.state?.scrollPosition,
+        },
+        session: session
+          ? {
+              index: session.index,
+              editorText: session.editorText,
+              final: session.final,
+              orderHash: session.orderHash,
+              scrollPosition: session.scrollPosition,
+            }
+          : null,
+      }
+    })
+
+  const callsSince = (n: number) =>
+    page.evaluate(idx => (window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl.calls.slice(idx), n)
+
+  try {
+    await page.clock.install()
+    const seedLabel = `#e2e_fast_seed_${runTag}`
+    const seed = await addVisible('seed', `${seedLabel} anchor item for fast checks`, Date.now() - 10_000)
+
+    await loadReturning(page)
+    await page.evaluate(key => localStorage.removeItem(key), SCROLLER_PREF_KEY)
+    expect(
+      await page.evaluate(() => ({
+        mode: window._scroller_mode,
+        dataScroller: document.documentElement.getAttribute('data-scroller'),
+      })),
+      'old Body layout with page layout off',
+    ).toEqual({ mode: 'body', dataScroller: null })
+
+    await instanceRecorded(page)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            id =>
+              window._server_confirmed &&
+              window._server_current &&
+              window.__hiddenAuthoritative &&
+              window.__items.some(i => i.id === id) &&
+              window.__items.every(i => i.savedId && !i.saving),
+            seed.id,
+          ),
+        { message: 'settled returning notebook with seed item', timeout: 20_000 },
+      )
+      .toBe(true)
+
+    // Move onto a NON-launch final entry (#seedLabel at index 1) with Forward available (#ahead at index 2)
+    await page.evaluate(() => {
+      const btn = Object.assign(document.createElement('button'), { id: 'e2e-fast-btn', textContent: 'act' })
+      Object.assign(btn.style, { position: 'fixed', top: '40px', left: '40px', zIndex: '1000' })
+      btn.addEventListener('click', () => {
+        const fn = (window as unknown as { __e2e_fast_click?: () => void }).__e2e_fast_click
+        fn?.()
+      })
+      document.body.appendChild(btn)
+    })
+    const trustedClick = async (setup: () => void | Promise<void>) => {
+      await setup()
+      await page.locator('#e2e-fast-btn').click()
+    }
+    await trustedClick(() =>
+      page.evaluate(label => {
+        ;(window as unknown as { __e2e_fast_click?: () => void }).__e2e_fast_click = () => {
+          ;(window._item(label) as unknown as { select: () => void }).select()
+        }
+      }, seedLabel),
+    )
+    await expect
+      .poll(() => page.evaluate(() => [history.state?.index, history.state?.editorText, history.state?.final]), { timeout: 10_000 })
+      .toEqual([1, seedLabel, true])
+
+    const AHEAD = `#e2e_fast_ahead_${runTag}`
+    await focusMindbox(page)
+    await mindbox(page).fill(AHEAD)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const w = window as unknown as { _history_update_pending?: boolean; _editor_change_pending?: boolean }
+            return [history.state?.index, history.state?.editorText, !!w._history_update_pending || !!w._editor_change_pending]
+          }),
+        { timeout: 10_000 },
+      )
+      .toEqual([2, AHEAD, false])
+
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await page.goBack()
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const w = window as unknown as { _history_update_pending?: boolean; _popstate_scroll_pending?: boolean }
+            return [history.state?.index, history.state?.editorText, history.state?.final, !!w._history_update_pending || !!w._popstate_scroll_pending]
+          }),
+        { timeout: 10_000 },
+      )
+      .toEqual([1, seedLabel, true, false])
+
+    const seedTime = () =>
+      page.evaluate(
+        id => (window.__items.find(i => i.id === id) as unknown as { time: number }).time,
+        seed.id,
+      )
+    const seedTimeAfterBack = await seedTime()
+
+    // Freeze the controlled clock from here
+    await page.clock.pauseAt(Date.now() + 1_000)
+    const nowTime = () => page.evaluate(() => Date.now())
+
+    // (A0) HIDDEN-LOG RESTART: a remote reorder whose first pass promotes an unpromoted editing
+    // #log item past a toggle boundary (restarting onEditorChange at line 4651) still carries
+    // `remote = true` into the second pass so it defers instead of writing immediately
+    const logMatch1 = await addVisible('logm1', `#e2e_fast_logm1_${runTag} matching ${seedLabel}`, Date.now() + 180_001)
+    const logMatch2 = await addVisible('logm2', `#e2e_fast_logm2_${runTag} matching ${seedLabel}`, Date.now() + 180_002)
+    const logMatch3 = await addVisible('logm3', `#e2e_fast_logm3_${runTag} matching ${seedLabel}`, Date.now() + 180_003)
+    await waitRemoteUnderPause(
+      () =>
+        page.evaluate(
+          ids => ids.every(id => window.__items.some(i => i.id === id)),
+          [logMatch1.id, logMatch2.id, logMatch3.id],
+        ),
+      'logMatch1..3',
+    )
+    const logNonMatch = await addVisible('lognm', `#e2e_fast_lognm_${runTag} non-matching anchor`, Date.now() + 170_000)
+    await waitRemoteUnderPause(() => page.evaluate(id => window.__items.some(i => i.id === id), logNonMatch.id), 'logNonMatch')
+    const hiddenLog = await addVisible('logh', `#e2e_fast_logh_${runTag} #_log hidden editor`, Date.now() - 365 * 24 * 3600 * 1000)
+    await waitRemoteUnderPause(() => page.evaluate(id => window.__items.some(i => i.id === id), hiddenLog.id), 'hiddenLog')
+    await page.clock.runFor(300)
+    const logStart = await readState()
+    await page.evaluate(id => {
+      const it = window.__items.find(i => i.id === id) as unknown as { editing: boolean; editingPromoted: boolean }
+      it.editing = true
+      it.editingPromoted = false
+    }, hiddenLog.id)
+    const logTrig = await addVisible('logt', `#e2e_fast_logt_${runTag} trigger hidden-log restart`, Date.now() + 190_000)
+    await waitRemoteUnderPause(() => page.evaluate(id => window.__items.some(i => i.id === id), logTrig.id), 'logTrig')
+    expect(
+      await page.evaluate(id => (window.__items.find(i => i.id === id) as unknown as { editingPromoted: boolean }).editingPromoted, hiddenLog.id),
+      'A0 premise: remote add took the hidden-log restart path (editingPromoted flipped to true)',
+    ).toBe(true)
+    expect(await callsSince(logStart.callsLen), 'A0: restarted remote pass deferred instead of writing immediately').toEqual([])
+    expect((await readState()).pending, 'A0: pending history write armed after hidden-log restart').toBe(true)
+    await page.clock.runFor(260)
+    expect((await callsSince(logStart.callsLen)).length, 'A0: restarted remote pass committed once after 250 ms').toBe(1)
+    await page.evaluate(id => {
+      const it = window.__items.find(i => i.id === id) as unknown as { editing: boolean; editingPromoted: boolean }
+      it.editing = false
+      it.editingPromoted = false
+    }, hiddenLog.id)
+
+    // (A) OVERLAPPING BURSTS: first add arms 250 ms timer, second add at +100 ms updates proposal
+    // WITHOUT restarting the timer, single commit fires at 250 ms from first add
+    const aStart = await readState()
+    const a1 = await addVisible('a1', `#e2e_fast_a1_${runTag} burst one`, Date.now() + 200_000)
+    await waitRemoteUnderPause(() => page.evaluate(id => window.__items.some(i => i.id === id), a1.id), 'fast_a1')
+    const tA1 = await nowTime()
+    const afterA1 = await readState()
+    expect(await seedTime(), 'A1: remote add preserves kept seed time after Back').toBe(seedTimeAfterBack)
+    expect(afterA1.pending, 'A1: passive remote reorder leaves pending write armed').toBe(true)
+    expect(await callsSince(aStart.callsLen), 'A1: zero native history writes before 250 ms').toEqual([])
+    expect(afterA1.browser.orderHash, 'A1: browser state still holds pre-burst hash before flush').toBe(aStart.browser.orderHash)
+
+    await page.clock.runFor(100)
+    const a2 = await addVisible('a2', `#e2e_fast_a2_${runTag} burst two`, Date.now() + 200_001)
+    await waitRemoteUnderPause(() => page.evaluate(id => window.__items.some(i => i.id === id), a2.id), 'fast_a2')
+    const afterA2 = await readState()
+    expect(await seedTime(), 'A2: second remote add preserves kept seed time after Back').toBe(seedTimeAfterBack)
+    expect(afterA2.pending, 'A2: still pending inside original 250 ms window').toBe(true)
+    expect(await callsSince(aStart.callsLen), 'A2: still zero native writes before 250 ms from A1').toEqual([])
+
+    // Advance past 250 ms from A1 (still well before 250 ms from A2, proving timer was NOT restarted)
+    const remainA = Math.max(1, tA1 + 255 - (await nowTime()))
+    await page.clock.runFor(remainA)
+    const flushedA = await readState()
+    const aCalls = await callsSince(aStart.callsLen)
+    expect(aCalls.length, 'A: overlapping burst flushed in exactly 1 native replaceState').toBe(1)
+    expect(aCalls[0].kind, 'A: flush used replaceState, not pushState').toBe('replaceState')
+    expect(flushedA.pending, 'A: pending cleared after flush').toBe(false)
+    expect(flushedA.browser.orderHash, 'A: browser state holds latest orderHash of A1+A2').toBe(flushedA.orderShown)
+    expect(flushedA.session?.orderHash, 'A: session copy matches latest orderHash').toBe(flushedA.orderShown)
+    expect(flushedA.browser.final, 'A: entry stays final').toBe(true)
+
+    // (B) SAME ORDER:
+    // Helper for the repeated same-order trusted touch of the leading item (index 0)
+    const touchLeadingItem = () =>
+      trustedClick(() =>
+        page.evaluate(() => {
+          ;(window as unknown as { __e2e_fast_click?: () => void }).__e2e_fast_click = () => {
+            ;(window._item(window.__items[0].id) as unknown as { touch: () => void }).touch()
+          }
+        }),
+      )
+    const verifyForwardIntact = async (label: string) => {
+      await page.goForward()
+      await waitRemoteUnderPause(
+        () => page.evaluate(ahead => history.state?.index === 2 && history.state?.editorText === ahead, AHEAD),
+        `${label}: Forward to original AHEAD`,
+      )
+      await page.clock.runFor(300)
+      const fwd = await readState()
+      expect([fwd.browser.index, fwd.browser.editorText], `${label}: original Forward destination intact`).toEqual([2, AHEAD])
+      await page.goBack()
+      await waitRemoteUnderPause(
+        () => page.evaluate(lbl => history.state?.index === 1 && history.state?.editorText === lbl, seedLabel),
+        `${label}: Back to entry 1`,
+      )
+      await page.clock.runFor(300)
+    }
+
+    // B1 (Order 1): from clean baseline, while a remote reorder (b1) is pending on a non-launch
+    // final entry, a same-order user click compares against the displayed view so it does NOT push
+    // or lose Forward
+    const bStart = await readState()
+    expect([bStart.pending, bStart.browser.index, bStart.browser.orderHash], 'B1 premise: clean baseline on entry 1').toEqual([
+      false,
+      1,
+      bStart.orderShown,
+    ])
+    const b1 = await addVisible('b1', `#e2e_fast_b1_${runTag} pending before click`, Date.now() + 200_002)
+    await waitRemoteUnderPause(() => page.evaluate(id => window.__items.some(i => i.id === id), b1.id), 'fast_b1')
+    const beforeClickB1 = await readState()
+    expect(beforeClickB1.pending, 'B1: b1 reorder is pending').toBe(true)
+    await touchLeadingItem()
+    const afterClickB1 = await readState()
+    expect(afterClickB1.orderShown, 'B1: shown order unchanged after same-order click').toBe(beforeClickB1.orderShown)
+    expect(afterClickB1.browser.index, 'B1: same-order user click did not push a new entry').toBe(1)
+    expect(
+      (await callsSince(bStart.callsLen)).filter(c => c.kind === 'pushState').length,
+      'B1: zero pushState calls on same-order click during pending reorder',
+    ).toBe(0)
+    await page.clock.runFor(260)
+    const flushedB1 = await readState()
+    expect(flushedB1.pending, 'B1: pending flushed cleanly after 250 ms').toBe(false)
+    expect(flushedB1.browser.orderHash, 'B1: entry holds b1 orderHash').toBe(flushedB1.orderShown)
+    await verifyForwardIntact('B1')
+
+    // B2: remote modify that changes text without changing time or order writes zero history
+    const b2Start = await readState()
+    const { encryptWithSecret } = await import('../../src/crypto.js')
+    const modCipher = await encryptWithSecret(
+      JSON.stringify({ time: b1.time, attr: null, text: `#e2e_fast_b1_${runTag} same-order text edit` }),
+      secretFor(ALICE, PHRASE),
+    )
+    await firestore().collection('items').doc(b1.id).update({ cipher: modCipher })
+    await waitRemoteUnderPause(
+      () => page.evaluate(id => window.__items.find(i => i.id === id)?.savedText?.includes('same-order text edit') ?? false, b1.id),
+      'fast_b1_modify',
+    )
+    await page.clock.runFor(500)
+    expect(await callsSince(b2Start.callsLen), 'B2: same-order remote modify performs zero history writes').toEqual([])
+
+    // (C) HIDDEN-ONLY TRAFFIC: hidden add, modify (waiting for v === 2 before delete), and delete perform zero history writes
+    const cStart = await readState()
+    const hiddenId = `e2e_fast_hidden_${runTag}`
+    const hiddenName = `global_store_${seed.id}`
+    createdIds.push(hiddenId)
+    await writeHiddenStore(hiddenId, hiddenName, { v: 1 })
+    await waitRemoteUnderPause(
+      () =>
+        page.evaluate(
+          ([n, id]) => window.__hiddenSettled(n) && (window._item(id) as unknown as { _global_store?: { v?: number } })._global_store?.v === 1,
+          [hiddenName, seed.id] as const,
+        ),
+      'hidden add v=1',
+    )
+    await page.clock.runFor(500)
+    await writeHiddenStore(hiddenId, hiddenName, { v: 2 })
+    await waitRemoteUnderPause(
+      () => page.evaluate(id => (window._item(id) as unknown as { _global_store?: { v?: number } })._global_store?.v === 2, seed.id),
+      'hidden modify v=2',
+    )
+    await page.clock.runFor(500)
+    await firestore().collection('items').doc(hiddenId).delete()
+    await waitRemoteUnderPause(() => page.evaluate(n => !window.__hiddenSettled(n), hiddenName), 'hidden remove')
+    createdIds.pop()
+    await page.clock.runFor(500)
+    expect(await callsSince(cStart.callsLen), 'C: hidden-only add/modify/remove perform zero history writes').toEqual([])
+    expect((await readState()).pending, 'C: no pending history write from hidden traffic').toBe(false)
+
+    // (D) FORCED REFUSAL: WebKit-style rate-limit SecurityError on passive write is contained,
+    // warns once, leaves session copy uncommitted until native success, and allows at most one
+    // delayed retry of a still-current proposal
+    const d1Start = await readState()
+    await page.evaluate(() => {
+      ;(window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl.failNext = 1
+    })
+    const d1 = await addVisible('d1', `#e2e_fast_d1_${runTag} refused once`, Date.now() + 200_003)
+    await waitRemoteUnderPause(() => page.evaluate(id => window.__items.some(i => i.id === id), d1.id), 'fast_d1')
+    await page.clock.runFor(260)
+    const afterRefusal1 = await readState()
+    const d1CallsAfterFail = await callsSince(d1Start.callsLen)
+    expect(d1CallsAfterFail.length, 'D1: first flush attempted once and threw').toBe(1)
+    expect(d1CallsAfterFail[0].threw, 'D1: injected SecurityError fired').toBe(true)
+    expect(afterRefusal1.browser.orderHash, 'D1: browser state stayed at prior hash on refusal').toBe(d1Start.browser.orderHash)
+    expect(afterRefusal1.session?.orderHash, 'D1: session copy did not commit on failed native call').toBe(d1Start.session?.orderHash)
+    expect(afterRefusal1.warnsLen, 'D1: warned once on rate-limit refusal').toBe(1)
+    expect(afterRefusal1.pending, 'D1: single delayed retry is armed').toBe(true)
+
+    await page.clock.runFor(10_200)
+    const afterRetry1 = await readState()
+    const d1CallsAfterRetry = await callsSince(d1Start.callsLen)
+    expect(d1CallsAfterRetry.length, 'D1: single delayed retry ran once and succeeded').toBe(2)
+    expect(d1CallsAfterRetry[1].threw, 'D1: delayed retry succeeded').toBe(false)
+    expect(afterRetry1.pending, 'D1: pending cleared after successful retry').toBe(false)
+    expect(afterRetry1.browser.orderHash, 'D1: browser state updated after retry').toBe(afterRetry1.orderShown)
+    expect(afterRetry1.session?.orderHash, 'D1: session copy committed after retry success').toBe(afterRetry1.orderShown)
+
+    // D2: repeated refusal allows at most ONE retry (no infinite retry loop) and still warns once
+    const d2Start = await readState()
+    expect([d2Start.pending, d2Start.browser.index, d2Start.browser.orderHash], 'D2 premise: clean baseline on entry 1').toEqual([
+      false,
+      1,
+      d2Start.orderShown,
+    ])
+    await page.evaluate(() => {
+      ;(window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl.failNext = 5
+    })
+    const d2 = await addVisible('d2', `#e2e_fast_d2_${runTag} refused twice`, Date.now() + 200_004)
+    await waitRemoteUnderPause(() => page.evaluate(id => window.__items.some(i => i.id === id), d2.id), 'fast_d2')
+    await page.clock.runFor(260)
+    await page.clock.runFor(10_200)
+    await page.clock.runFor(30_000)
+    const afterD2 = await readState()
+    const d2Calls = await callsSince(d2Start.callsLen)
+    expect(d2Calls.length, 'D2: initial attempt plus at most one delayed retry (2 attempts total)').toBe(2)
+    expect(afterD2.pending, 'D2: pending stops after single retry is refused').toBe(false)
+    expect(afterD2.warnsLen, 'D2: still warned only once across repeated refusals').toBe(1)
+    await page.evaluate(() => {
+      ;(window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl.failNext = 0
+    })
+
+    // Order 3 (retry exhaustion without traversal): refusals are off, pending is null, browser
+    // still holds the pre-D2 hash; a same-order trusted touch compares against the displayed view,
+    // makes zero pushes, and keeps the original Forward destination intact
+    expect(afterD2.browser.orderHash, 'Order 3 premise: browser still holds stale pre-D2 hash').toBe(d2Start.browser.orderHash)
+    expect(afterD2.browser.orderHash, 'Order 3 premise: displayed order differs from stale browser hash').not.toBe(afterD2.orderShown)
+    const order3CallsStart = afterD2.callsLen
+    await touchLeadingItem()
+    const afterOrder3 = await readState()
+    expect(afterOrder3.orderShown, 'Order 3: shown order unchanged after same-order click').toBe(afterD2.orderShown)
+    expect(
+      (await callsSince(order3CallsStart)).filter(c => c.kind === 'pushState').length,
+      'Order 3: zero pushState calls after retry exhaustion',
+    ).toBe(0)
+    expect(afterOrder3.browser.index, 'Order 3: remained on entry 1').toBe(1)
+    await verifyForwardIntact('Order 3')
+
+    // D3: passive scroll timer refusal is contained without pageerror
+    const d3Start = await readState()
+    await page.evaluate(() => {
+      ;(window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl.failNext = 1
+      document.body.scrollTop = 120
+      document.body.dispatchEvent(new Event('scroll'))
+    })
+    await page.clock.runFor(260)
+    const d3Calls = await callsSince(d3Start.callsLen)
+    expect(d3Calls.some(c => c.threw), 'D3: scroll timer hit injected rate-limit refusal without throwing uncaught').toBe(true)
+    await page.clock.runFor(10_200)
+    // Return entry 1 to headerTop (matching AHEAD) so Order 2's Back restore triggers no correcting scroll
+    await page.evaluate(() => {
+      const h = (document.querySelector('.header') as HTMLElement).offsetTop
+      document.body.scrollTop = h
+      document.body.dispatchEvent(new Event('scroll'))
+    })
+    await page.clock.runFor(300)
+
+    // (E) STALE CANCELLATION:
+    // Establish a clean baseline on entry 1 (flushed browser hash === displayed orderHash) before E1
+    const e1Base = await addVisible('e1base', `#e2e_fast_e1base_${runTag} clean baseline for E1`, Date.now() + 200_004)
+    await waitRemoteUnderPause(() => page.evaluate(id => window.__items.some(i => i.id === id), e1Base.id), 'fast_e1base')
+    await page.clock.runFor(260)
+
+    // E1: traversal (Forward) before 250 ms cancels pending write so it never replays onto entry 2
+    const e1Start = await readState()
+    expect([e1Start.pending, e1Start.browser.index, e1Start.browser.orderHash], 'E1 premise: clean baseline on entry 1').toEqual([
+      false,
+      1,
+      e1Start.orderShown,
+    ])
+    const e1 = await addVisible('e1', `#e2e_fast_e1_${runTag} cancelled by forward`, Date.now() + 200_005)
+    await waitRemoteUnderPause(() => page.evaluate(id => window.__items.some(i => i.id === id), e1.id), 'fast_e1')
+    expect((await readState()).pending, 'E1: pending armed on entry 1 before Forward').toBe(true)
+    const beforeFwdCalls = (await readState()).callsLen
+    await page.goForward()
+    await waitRemoteUnderPause(
+      () => page.evaluate(ahead => history.state?.index === 2 && history.state?.editorText === ahead, AHEAD),
+      'Forward onto entry 2',
+    )
+    await page.clock.runFor(11_000)
+    const afterE1 = await readState()
+    const e1PostFwdCalls = await callsSince(beforeFwdCalls)
+    expect(afterE1.browser.index, 'E1: Forward reached entry 2 (also proves B1 kept Forward intact)').toBe(2)
+    expect(afterE1.browser.editorText, 'E1: entry 2 query untouched by stale pending write').toBe(AHEAD)
+    expect(
+      e1PostFwdCalls.filter(c => c.editorText === seedLabel).length,
+      'E1: stale entry-1 proposal never replayed after Forward',
+    ).toBe(0)
+    expect(e1Start.browser.index, 'E1 premise: started on entry 1').toBe(1)
+
+    // Order 2 (Forward before timer -> Back restore -> same-order trusted touch before E2 adds
+    // anything): e1 remains in __items while restore suppressed recording so browser still holds
+    // e1Start's old hash; touching the leading item compares against the displayed view, makes zero
+    // pushes, and keeps original Forward destination AHEAD intact
+    await page.goBack()
+    await waitRemoteUnderPause(
+      () => page.evaluate(lbl => history.state?.index === 1 && history.state?.editorText === lbl, seedLabel),
+      'Back onto entry 1',
+    )
+    await page.clock.runFor(300)
+    const beforeOrder2 = await readState()
+    expect(beforeOrder2.pending, 'Order 2 premise: no pending timer after Forward+Back restore').toBe(false)
+    expect(beforeOrder2.browser.orderHash, 'Order 2 premise: browser still holds stale pre-E1 hash').toBe(e1Start.browser.orderHash)
+    expect(beforeOrder2.browser.orderHash, 'Order 2 premise: restored displayed order differs from stale browser hash').not.toBe(
+      beforeOrder2.orderShown,
+    )
+    await touchLeadingItem()
+    const afterOrder2 = await readState()
+    expect(afterOrder2.orderShown, 'Order 2: shown order unchanged after same-order click').toBe(beforeOrder2.orderShown)
+    expect(
+      (await callsSince(beforeOrder2.callsLen)).filter(c => c.kind === 'pushState').length,
+      'Order 2: zero pushState calls after Forward+Back restore',
+    ).toBe(0)
+    expect(afterOrder2.browser.index, 'Order 2: remained on entry 1').toBe(1)
+    await verifyForwardIntact('Order 2')
+
+    // E2: superseding user push before 250 ms flushes pending on departed entry and leaves no stale timer
+    const e2 = await addVisible('e2', `#e2e_fast_e2_${runTag} flushed before push referencing ${seedLabel}`, Date.now() + 200_006)
+    await waitRemoteUnderPause(() => page.evaluate(id => window.__items.some(i => i.id === id), e2.id), 'fast_e2')
+    const pendingE2 = await readState()
+    expect(pendingE2.pending, 'E2: pending armed before superseding push').toBe(true)
+    const NEXT_Q = `#e2e_fast_e2_${runTag}`
+    await trustedClick(() =>
+      page.evaluate(q => {
+        ;(window as unknown as { __e2e_fast_click?: () => void }).__e2e_fast_click = () => {
+          ;(window._item(q) as unknown as { select: () => void }).select()
+        }
+      }, NEXT_Q),
+    )
+    await page.clock.runFor(10)
+    const afterPushE2 = await readState()
+    expect(afterPushE2.browser.index, 'E2: user action pushed entry 2').toBe(2)
+    expect(afterPushE2.browser.editorText?.trim(), 'E2: entry 2 holds selected query').toBe(NEXT_Q)
+    const departedCopy = await page.evaluate(
+      () => (window as unknown as { _history: ({ orderHash?: string } | undefined)[] })._history[1]?.orderHash,
+    )
+    expect(departedCopy, 'E2: departed entry 1 flushed pending orderHash before push').toBe(pendingE2.orderShown)
+    const postPushCount = afterPushE2.callsLen
+    await page.clock.runFor(11_000)
+    const postPushCalls = await callsSince(postPushCount)
+    expect(
+      postPushCalls.filter(c => c.index === 1 || c.editorText === seedLabel),
+      'E2: zero stale entry-1 writes fired after superseding push',
+    ).toEqual([])
+    const finalE2 = await readState()
+    expect(finalE2.pending, 'E2: all history updates settled after push').toBe(false)
+    expect(finalE2.browser.index, 'E2: browser remained on entry 2').toBe(2)
+    expect(finalE2.browser.editorText?.trim(), 'E2: entry 2 query stayed intact').toBe(NEXT_Q)
+
+    // Deliberate plain tag click on seedLabel from e2 still soft-touches seed
+    const seedTimeBeforeClick = await seedTime()
+    await page.clock.runFor(1_000)
+    const seedTagMark = page.locator(`#item-${e2.id} mark[title="${seedLabel}"]`).first()
+    await expect(seedTagMark, 'premise: e2 renders clickable tag mark for seedLabel').toBeVisible({ timeout: 5_000 })
+    await seedTagMark.click()
+    await page.clock.runFor(10)
+    expect(await seedTime(), 'deliberate plain tag click soft-touches seed').toBeGreaterThan(seedTimeBeforeClick)
+
+    // (F) BACK RESTORE DATA (Requirement 4):
+    // F1 (growing expanded fold): expand past automatic fold to N, insert 1 remote item ahead
+    // so hideIndex grows to N+1, go Back before flush, Forward restores N+1 and post-change tail ID
+    await page.clock.runFor(300)
+    const f1EntryIndex = await page.evaluate(() => history.state?.index as number)
+    const f1EntryQuery = await page.evaluate(() => history.state?.editorText as string)
+    const f1PrevIndex = f1EntryIndex - 1
+    const f1AutoFold = await page.evaluate(() => (window as unknown as { __hideIndex: number }).__hideIndex)
+    await page.locator('.toggle.show').first().click()
+    await page.clock.runFor(10)
+    const f1Expanded = await page.evaluate(() => ({
+      hideIndex: (window as unknown as { __hideIndex: number }).__hideIndex,
+      stateHideIndex: history.state?.hideIndex as number | undefined,
+      total: window.__items.length,
+      tailId: window.__items[(window as unknown as { __hideIndex: number }).__hideIndex - 1]?.id as string,
+      pending: !!(window as unknown as { _history_update_pending?: boolean })._history_update_pending,
+    }))
+    expect(f1Expanded.hideIndex, 'F1 premise: expanded fold exceeds automatic fold').toBeGreaterThan(f1AutoFold)
+    expect(f1Expanded.hideIndex, 'F1 premise: items remain hidden past expanded fold').toBeLessThan(f1Expanded.total)
+    expect(f1Expanded.stateHideIndex, 'F1 premise: expanded fold committed').toBe(f1Expanded.hideIndex)
+    expect(f1Expanded.pending, 'F1 premise: settled before insert').toBe(false)
+    await page.clock.runFor(500)
+    const gf1 = await addVisible('gf1', `#e2e_fast_gf1_${runTag} matching ${seedLabel}`, Date.now() + 200_010)
+    await waitRemoteUnderPause(() => page.evaluate(id => window.__items.some(i => i.id === id), gf1.id), 'fast_gf1')
+    const f1BeforeBack = await page.evaluate(() => ({
+      hideIndex: (window as unknown as { __hideIndex: number }).__hideIndex,
+      stateHideIndex: history.state?.hideIndex as number | undefined,
+      tailIdAtNew: window.__items[(window as unknown as { __hideIndex: number }).__hideIndex - 1]?.id as string,
+      pending: !!(window as unknown as { _history_update_pending?: boolean })._history_update_pending,
+      callsLen: (window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl.calls.length,
+    }))
+    expect(f1BeforeBack.pending, 'F1 premise: pending rank write armed before Back').toBe(true)
+    expect(f1BeforeBack.hideIndex, 'F1 premise: hideIndex grew to N+1 before Back').toBe(f1Expanded.hideIndex + 1)
+    expect(f1BeforeBack.stateHideIndex, 'F1 premise: browser entry still holds uncommitted N').toBe(f1Expanded.hideIndex)
+    expect(f1BeforeBack.tailIdAtNew, 'F1 premise: old tail moved to index N').toBe(f1Expanded.tailId)
+    await page.goBack()
+    await waitRemoteUnderPause(
+      () => page.evaluate(idx => history.state?.index === idx, f1PrevIndex),
+      'F1 Back before flush',
+    )
+    await page.clock.runFor(300)
+    const f1BackCalls = await callsSince(f1BeforeBack.callsLen)
+    expect(
+      f1BackCalls.filter(c => c.index === f1EntryIndex || c.editorText === f1EntryQuery),
+      'F1: departed proposal never flushed onto Back destination',
+    ).toEqual([])
+    await page.goForward()
+    await waitRemoteUnderPause(
+      () => page.evaluate(idx => history.state?.index === idx, f1EntryIndex),
+      'F1 Forward onto entry',
+    )
+    await page.clock.runFor(300)
+    const f1AfterFwd = await page.evaluate(() => ({
+      hideIndex: (window as unknown as { __hideIndex: number }).__hideIndex,
+      tailIdAtNew: window.__items[(window as unknown as { __hideIndex: number }).__hideIndex - 1]?.id as string,
+      orderShown: (window as unknown as { _hash: (s: string) => string })._hash(window.__items.map(i => i.id).join()),
+      statePos: history.state?.scrollPosition as number | undefined,
+      maxScroll: document.body.scrollHeight - window.innerHeight,
+      headerTop: (document.querySelector('.header') as HTMLElement).offsetTop,
+      callsLen: (window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl.calls.length,
+    }))
+    expect(f1AfterFwd.hideIndex, 'F1: Forward restores grown fold N+1').toBe(f1Expanded.hideIndex + 1)
+    expect(f1AfterFwd.tailIdAtNew, 'F1: post-change tail ID sits at index N').toBe(f1Expanded.tailId)
+    await expect(
+      page.locator(`.container[data-item-id="${f1Expanded.tailId}"]`),
+      'F1: post-change tail item is visible after Forward',
+    ).toBeVisible()
+
+    // F1 subsequent scroll write (Round 6 item 2): before another rank, force a distinct scroll,
+    // witness a successful stamp carrying grown hideIndex + corresponding order in BOTH native and
+    // session copies, then traverse Back+Forward again and verify the tail stays visible
+    const f1ScrollTarget =
+      f1AfterFwd.statePos !== undefined && f1AfterFwd.statePos >= 40
+        ? f1AfterFwd.statePos - 25
+        : Math.min(Math.max(f1AfterFwd.headerTop, 40), Math.max(0, f1AfterFwd.maxScroll))
+    expect(f1ScrollTarget, 'F1 scroll premise: distinct target scroll position').not.toBe(f1AfterFwd.statePos)
+    await page.evaluate(y => {
+      document.body.scrollTop = y
+      document.body.dispatchEvent(new Event('scroll'))
+    }, f1ScrollTarget)
+    await page.clock.runFor(300)
+    const f1ScrollCalls = await callsSince(f1AfterFwd.callsLen)
+    expect(
+      f1ScrollCalls.some(c => c.kind === 'replaceState' && !c.threw),
+      'F1 scroll: witnessed a successful replaceState stamp',
+    ).toBe(true)
+    const f1AfterScroll = await page.evaluate(idx => {
+      const sess = (window as unknown as { _history: Record<number, { hideIndex?: number; orderHash?: string; scrollPosition?: number }> })._history[idx]
+      return {
+        nativeHide: history.state?.hideIndex as number | undefined,
+        nativeOrder: history.state?.orderHash as string | undefined,
+        nativePos: history.state?.scrollPosition as number | undefined,
+        sessionHide: sess?.hideIndex,
+        sessionOrder: sess?.orderHash,
+        sessionPos: sess?.scrollPosition,
+      }
+    }, f1EntryIndex)
+    expect(f1AfterScroll, 'F1 scroll: both copies carry grown fold N+1, post-change order, and new scroll').toEqual({
+      nativeHide: f1Expanded.hideIndex + 1,
+      nativeOrder: f1AfterFwd.orderShown,
+      nativePos: f1ScrollTarget,
+      sessionHide: f1Expanded.hideIndex + 1,
+      sessionOrder: f1AfterFwd.orderShown,
+      sessionPos: f1ScrollTarget,
+    })
+    await page.goBack()
+    await waitRemoteUnderPause(
+      () => page.evaluate(idx => history.state?.index === idx, f1PrevIndex),
+      'F1 second Back after scroll stamp',
+    )
+    await page.clock.runFor(300)
+    await page.goForward()
+    await waitRemoteUnderPause(
+      () => page.evaluate(idx => history.state?.index === idx, f1EntryIndex),
+      'F1 second Forward after scroll stamp',
+    )
+    await page.clock.runFor(300)
+    const f1AfterSecondFwd = await page.evaluate(() => ({
+      hideIndex: (window as unknown as { __hideIndex: number }).__hideIndex,
+      tailIdAtNew: window.__items[(window as unknown as { __hideIndex: number }).__hideIndex - 1]?.id as string,
+    }))
+    expect(f1AfterSecondFwd.hideIndex, 'F1: grown fold N+1 survives scroll stamp + second traversal').toBe(f1Expanded.hideIndex + 1)
+    expect(f1AfterSecondFwd.tailIdAtNew, 'F1: tail ID stays at index N after scroll stamp + second traversal').toBe(f1Expanded.tailId)
+    await expect(
+      page.locator(`.container[data-item-id="${f1Expanded.tailId}"]`),
+      'F1: tail item stays visible after scroll stamp + second traversal',
+    ).toBeVisible()
+
+    // F2 (unsaved soft-touched time dropped by remote save): soft-touch A above B, remote save
+    // sets A below B (dropping A from unsavedTimes), go Back before flush, Forward keeps A's new
+    // saved time and post-change order (does NOT reapply obsolete soft-touched time)
+    await page.clock.runFor(500)
+    const utALabel = `#e2e_fast_uta_${runTag}`
+    const utBLabel = `#e2e_fast_utb_${runTag}`
+    const utA = await addVisible('uta', `${utALabel} matching ${seedLabel} soft-touch target`, Date.now() + 200_020)
+    await waitRemoteUnderPause(() => page.evaluate(id => window.__items.some(i => i.id === id), utA.id), 'fast_utA')
+    await page.clock.runFor(500)
+    const utB = await addVisible('utb', `${utBLabel} matching ${seedLabel} newer sibling`, Date.now() + 200_025)
+    await waitRemoteUnderPause(() => page.evaluate(id => window.__items.some(i => i.id === id), utB.id), 'fast_utB')
+    await page.clock.runFor(300)
+    // Soft-touch utA via select, then return to seedLabel so utA ranks ABOVE utB by unsaved time
+    await page.clock.runFor(1_000)
+    await trustedClick(() =>
+      page.evaluate(lbl => {
+        ;(window as unknown as { __e2e_fast_click?: () => void }).__e2e_fast_click = () => {
+          ;(window._item(lbl) as unknown as { select: () => void }).select()
+        }
+      }, utALabel),
+    )
+    await page.clock.runFor(10)
+    await trustedClick(() =>
+      page.evaluate(lbl => {
+        ;(window as unknown as { __e2e_fast_click?: () => void }).__e2e_fast_click = () => {
+          ;(window._item(lbl) as unknown as { select: () => void }).select()
+        }
+      }, seedLabel),
+    )
+    await page.clock.runFor(10)
+    const f2Start = await page.evaluate(
+      ([aId, bId]) => {
+        const a = window.__items.find(i => i.id === aId) as unknown as { time: number; savedTime: number; index: number }
+        const b = window.__items.find(i => i.id === bId) as unknown as { time: number; savedTime: number; index: number }
+        const unsaved = (history.state?.unsavedTimes as { id: string; time: number }[] | undefined) ?? []
+        return {
+          entryIndex: history.state?.index as number,
+          aTime: a.time,
+          aSaved: a.savedTime,
+          aIdx: a.index,
+          bTime: b.time,
+          bIdx: b.index,
+          hasUnsavedA: unsaved.some(u => u.id === aId),
+        }
+      },
+      [utA.id, utB.id] as const,
+    )
+    expect(f2Start.aIdx, 'F2 premise: soft-touched A ranks above B').toBeLessThan(f2Start.bIdx)
+    expect(f2Start.hasUnsavedA, 'F2 premise: committed entry carries A in unsavedTimes').toBe(true)
+    const droppedTime = Math.min(f2Start.aSaved, f2Start.bTime) - 60_000
+    const droppedCipher = await encryptWithSecret(
+      JSON.stringify({ time: droppedTime, attr: null, text: `${utALabel} matching ${seedLabel} saved below B` }),
+      secretFor(ALICE, PHRASE),
+    )
+    await firestore().collection('items').doc(utA.id).update({ time: droppedTime, cipher: droppedCipher })
+    await waitRemoteUnderPause(
+      () => page.evaluate(([id, t]) => (window.__items.find(i => i.id === id) as unknown as { savedTime?: number } | undefined)?.savedTime === t, [utA.id, droppedTime] as const),
+      'fast_utA_saved_below',
+    )
+    const f2BeforeBack = await page.evaluate(
+      ([aId, bId]) => {
+        const a = window.__items.find(i => i.id === aId) as unknown as { time: number; savedTime: number; index: number }
+        const b = window.__items.find(i => i.id === bId) as unknown as { index: number }
+        return {
+          pending: !!(window as unknown as { _history_update_pending?: boolean })._history_update_pending,
+          aTime: a.time,
+          aIdx: a.index,
+          bIdx: b.index,
+        }
+      },
+      [utA.id, utB.id] as const,
+    )
+    expect(f2BeforeBack.pending, 'F2 premise: pending write armed after remote save').toBe(true)
+    expect(f2BeforeBack.aTime, 'F2 premise: A took its new saved time').toBe(droppedTime)
+    expect(f2BeforeBack.bIdx, 'F2 premise: B now ranks above A').toBeLessThan(f2BeforeBack.aIdx)
+    await page.goBack()
+    await waitRemoteUnderPause(
+      () => page.evaluate(idx => history.state?.index === idx, f2Start.entryIndex - 1),
+      'F2 Back before flush',
+    )
+    await page.clock.runFor(300)
+    await page.goForward()
+    await waitRemoteUnderPause(
+      () => page.evaluate(idx => history.state?.index === idx, f2Start.entryIndex),
+      'F2 Forward onto entry',
+    )
+    await page.clock.runFor(300)
+    const f2AfterFwd = await page.evaluate(
+      ([aId, bId]) => {
+        const a = window.__items.find(i => i.id === aId) as unknown as { time: number; savedTime: number; index: number }
+        const b = window.__items.find(i => i.id === bId) as unknown as { index: number }
+        return { aTime: a.time, aSaved: a.savedTime, aIdx: a.index, bIdx: b.index }
+      },
+      [utA.id, utB.id] as const,
+    )
+    expect(f2AfterFwd.aTime, 'F2: Forward keeps A new saved time (does not reapply obsolete soft-touch)').toBe(droppedTime)
+    expect(f2AfterFwd.aSaved, 'F2: A savedTime stays at droppedTime').toBe(droppedTime)
+    expect(f2AfterFwd.bIdx, 'F2: post-change order keeps B above A after Forward').toBeLessThan(f2AfterFwd.aIdx)
+
+    // F2 subsequent scroll write (Round 6 item 2): force a distinct scroll before another rank,
+    // witness a successful stamp in both copies dropping obsolete unsaved A + carrying post-change
+    // order, then traverse Back+Forward again and verify A's saved time and B above A survive
+    const f2ScrollInfo = await page.evaluate(() => ({
+      orderShown: (window as unknown as { _hash: (s: string) => string })._hash(window.__items.map(i => i.id).join()),
+      statePos: history.state?.scrollPosition as number | undefined,
+      maxScroll: document.body.scrollHeight - window.innerHeight,
+      headerTop: (document.querySelector('.header') as HTMLElement).offsetTop,
+      callsLen: (window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl.calls.length,
+    }))
+    const f2ScrollTarget =
+      f2ScrollInfo.statePos !== undefined && f2ScrollInfo.statePos >= 45
+        ? f2ScrollInfo.statePos - 30
+        : Math.min(Math.max(f2ScrollInfo.headerTop, 45), Math.max(0, f2ScrollInfo.maxScroll))
+    expect(f2ScrollTarget, 'F2 scroll premise: distinct target scroll position').not.toBe(f2ScrollInfo.statePos)
+    await page.evaluate(y => {
+      document.body.scrollTop = y
+      document.body.dispatchEvent(new Event('scroll'))
+    }, f2ScrollTarget)
+    await page.clock.runFor(300)
+    const f2ScrollCalls = await callsSince(f2ScrollInfo.callsLen)
+    expect(
+      f2ScrollCalls.some(c => c.kind === 'replaceState' && !c.threw),
+      'F2 scroll: witnessed a successful replaceState stamp',
+    ).toBe(true)
+    const f2AfterScroll = await page.evaluate(
+      ([idx, aId]) => {
+        const sess = (window as unknown as {
+          _history: Record<number, { orderHash?: string; scrollPosition?: number; unsavedTimes?: { id: string; time: number }[] }>
+        })._history[idx]
+        const natUnsaved = (history.state?.unsavedTimes as { id: string; time: number }[] | undefined) ?? []
+        const sessUnsaved = sess?.unsavedTimes ?? []
+        return {
+          nativeOrder: history.state?.orderHash as string | undefined,
+          nativePos: history.state?.scrollPosition as number | undefined,
+          nativeHasObsoleteA: natUnsaved.some(u => u.id === aId),
+          sessionOrder: sess?.orderHash,
+          sessionPos: sess?.scrollPosition,
+          sessionHasObsoleteA: sessUnsaved.some(u => u.id === aId),
+        }
+      },
+      [f2Start.entryIndex, utA.id] as const,
+    )
+    expect(f2AfterScroll, 'F2 scroll: both copies drop obsolete unsaved A and carry post-change order + new scroll').toEqual({
+      nativeOrder: f2ScrollInfo.orderShown,
+      nativePos: f2ScrollTarget,
+      nativeHasObsoleteA: false,
+      sessionOrder: f2ScrollInfo.orderShown,
+      sessionPos: f2ScrollTarget,
+      sessionHasObsoleteA: false,
+    })
+    await page.goBack()
+    await waitRemoteUnderPause(
+      () => page.evaluate(idx => history.state?.index === idx, f2Start.entryIndex - 1),
+      'F2 second Back after scroll stamp',
+    )
+    await page.clock.runFor(300)
+    await page.goForward()
+    await waitRemoteUnderPause(
+      () => page.evaluate(idx => history.state?.index === idx, f2Start.entryIndex),
+      'F2 second Forward after scroll stamp',
+    )
+    await page.clock.runFor(300)
+    const f2AfterSecondFwd = await page.evaluate(
+      ([aId, bId]) => {
+        const a = window.__items.find(i => i.id === aId) as unknown as { time: number; savedTime: number; index: number }
+        const b = window.__items.find(i => i.id === bId) as unknown as { index: number }
+        return { aTime: a.time, aSaved: a.savedTime, aIdx: a.index, bIdx: b.index }
+      },
+      [utA.id, utB.id] as const,
+    )
+    expect(f2AfterSecondFwd.aTime, 'F2: A new saved time survives scroll stamp + second traversal').toBe(droppedTime)
+    expect(f2AfterSecondFwd.aSaved, 'F2: A savedTime stays at droppedTime after second traversal').toBe(droppedTime)
+    expect(f2AfterSecondFwd.bIdx, 'F2: B stays above A after scroll stamp + second traversal').toBeLessThan(f2AfterSecondFwd.aIdx)
+
+    // F3 (reader scroll -> remote rank -> Back before either timer -> Forward restores live position/base)
+    // Add two tall matching items and expand fold so the page has >400 px scroll headroom below header
+    const tallBody = Array.from({ length: 18 }, (_, i) => `tall line ${i}`).join('\n')
+    const tall1 = await addVisible('tall1', `#e2e_fast_tall1_${runTag} matching ${seedLabel}\n${tallBody}`, Date.now() + 200_030)
+    const tall2 = await addVisible('tall2', `#e2e_fast_tall2_${runTag} matching ${seedLabel}\n${tallBody}`, Date.now() + 200_031)
+    await waitRemoteUnderPause(
+      () => page.evaluate(ids => ids.every(id => window.__items.some(i => i.id === id)), [tall1.id, tall2.id]),
+      'tall1..2',
+    )
+    await page.clock.runFor(300)
+    if ((await page.locator('.toggle.show').count()) > 0) {
+      await page.locator('.toggle.show').first().click()
+      await page.clock.runFor(300)
+    }
+    // Pin committed baseline at headerTop so live and committed positions are genuinely distinct (>=120 px)
+    await page.evaluate(() => {
+      const h = (document.querySelector('.header') as HTMLElement).offsetTop
+      document.body.scrollTop = h
+      document.body.dispatchEvent(new Event('scroll'))
+    })
+    await page.clock.runFor(300)
+    const f3Geom = await page.evaluate(() => {
+      const headerTop = (document.querySelector('.header') as HTMLElement).offsetTop
+      return {
+        entryIndex: history.state?.index as number,
+        headerTop,
+        committedPos: history.state?.scrollPosition as number | undefined,
+        maxScroll: document.body.scrollHeight - window.innerHeight,
+      }
+    })
+    const targetScrollF3 = Math.min(f3Geom.headerTop + 220, f3Geom.maxScroll - 20)
+    expect(targetScrollF3 - f3Geom.headerTop, 'F3 premise: sufficient scroll headroom below header').toBeGreaterThanOrEqual(120)
+    await page.evaluate(y => {
+      document.body.scrollTop = y
+      document.body.dispatchEvent(new Event('scroll'))
+    }, targetScrollF3)
+    const f3ScrollBeforeRank = await page.evaluate(() => ({
+      scrollTop: document.body.scrollTop,
+      statePos: history.state?.scrollPosition as number | undefined,
+    }))
+    expect(Math.abs(f3ScrollBeforeRank.scrollTop - targetScrollF3), 'F3 premise: reader scrolled to targetScrollF3').toBeLessThanOrEqual(2)
+    expect(f3ScrollBeforeRank.statePos, 'F3 premise: scroll timer has not committed yet').not.toBe(targetScrollF3)
+    await page.clock.runFor(10)
+    const sc4c = await addVisible('sc4c', `#e2e_fast_sc4c_${runTag} matching ${seedLabel}`, Date.now() + 200_040)
+    await waitRemoteUnderPause(() => page.evaluate(id => window.__items.some(i => i.id === id), sc4c.id), 'fast_sc4c')
+    // Capture the live scroll position right before Back (place-keeping can shift scrollTop by
+    // sc4c's height once it renders above the viewport, and uncommittedRestores tracks it live)
+    const f3LiveBeforeBack = await page.evaluate(() => ({
+      scrollTop: document.body.scrollTop,
+      headerTop: (document.querySelector('.header') as HTMLElement).offsetTop,
+      statePos: history.state?.scrollPosition as number | undefined,
+    }))
+    expect(f3LiveBeforeBack.scrollTop, 'F3 premise: live scroll stayed at or past reader scroll').toBeGreaterThanOrEqual(targetScrollF3 - 2)
+    expect(
+      Math.abs(f3LiveBeforeBack.scrollTop - (f3LiveBeforeBack.statePos ?? -1)),
+      'F3 premise: live and committed positions are genuinely distinct (>=120 px)',
+    ).toBeGreaterThanOrEqual(120)
+    await page.goBack()
+    await waitRemoteUnderPause(
+      () => page.evaluate(idx => history.state?.index === idx, f3Geom.entryIndex - 1),
+      'F3 Back before either timer',
+    )
+    await page.clock.runFor(300)
+    // Hold Forward's restore frames (Round 6 item 2) while an intervening remote rank arrives:
+    // record()'s shown must read the validated held position, never overwriting it with the stale committed position
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        __f3RealRaf?: typeof window.requestAnimationFrame
+        __f3HeldRafs?: FrameRequestCallback[]
+        __f3HoldRaf?: boolean
+      }
+      w.__f3RealRaf = window.requestAnimationFrame.bind(window)
+      w.__f3HeldRafs = []
+      w.__f3HoldRaf = true
+      window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+        if (w.__f3HoldRaf) {
+          w.__f3HeldRafs!.push(cb)
+          return w.__f3HeldRafs!.length
+        }
+        return w.__f3RealRaf!(cb)
+      }
+    })
+    let f3MidId = ''
+    try {
+      await page.goForward()
+      await waitRemoteUnderPause(
+        () =>
+          page.evaluate(
+            idx =>
+              history.state?.index === idx &&
+              !!(window as unknown as { _popstate_scroll_pending?: boolean })._popstate_scroll_pending,
+            f3Geom.entryIndex,
+          ),
+        'F3 Forward restore frames held',
+      )
+      const f3HeldViewport = await page.evaluate(() => document.body.scrollTop)
+      expect(
+        Math.abs(f3HeldViewport - f3LiveBeforeBack.scrollTop),
+        `F3 premise: departed viewport (${f3HeldViewport}) is distinct from held restore position (${f3LiveBeforeBack.scrollTop})`,
+      ).toBeGreaterThanOrEqual(100)
+      // Dispatch a body scroll while restore frames are held before the early frame lands (Round 7 item 3):
+      // its 250 ms timer must NOT commit the departed viewport over the good held position
+      await page.evaluate(() => {
+        document.body.dispatchEvent(new Event('scroll'))
+      })
+      const f3Mid = await addVisible('f3mid', `#e2e_fast_f3mid_${runTag} matching ${seedLabel} during held restore`, Date.now() + 200_045)
+      f3MidId = f3Mid.id
+      await waitRemoteUnderPause(() => page.evaluate(id => window.__items.some(i => i.id === id), f3MidId), 'fast_f3mid')
+      // Let BOTH the scroll timer and the intervening passive rank timer come due with frames still held
+      await page.clock.runFor(300)
+      const f3BeforeRelease = await page.evaluate(idx => {
+        const sess = (window as unknown as { _history: Record<number, { scrollPosition?: number }> })._history[idx]
+        return {
+          popPending: !!(window as unknown as { _popstate_scroll_pending?: boolean })._popstate_scroll_pending,
+          nativePos: history.state?.scrollPosition as number | undefined,
+          sessionPos: sess?.scrollPosition,
+        }
+      }, f3Geom.entryIndex)
+      expect(
+        f3BeforeRelease.popPending,
+        'F3 premise: restore frames stayed held through both 250 ms timers',
+      ).toBe(true)
+      expect(
+        Math.abs((f3BeforeRelease.nativePos ?? -1) - f3LiveBeforeBack.scrollTop),
+        `F3 before release: native scrollPosition kept held ${f3LiveBeforeBack.scrollTop} (got ${f3BeforeRelease.nativePos}, departed viewport was ${f3HeldViewport})`,
+      ).toBeLessThanOrEqual(4)
+      expect(
+        Math.abs((f3BeforeRelease.sessionPos ?? -1) - f3LiveBeforeBack.scrollTop),
+        `F3 before release: session scrollPosition kept held ${f3LiveBeforeBack.scrollTop} (got ${f3BeforeRelease.sessionPos}, departed viewport was ${f3HeldViewport})`,
+      ).toBeLessThanOrEqual(4)
+    } finally {
+      await page.evaluate(() => {
+        const w = window as unknown as {
+          __f3RealRaf?: typeof window.requestAnimationFrame
+          __f3HeldRafs?: FrameRequestCallback[]
+          __f3HoldRaf?: boolean
+        }
+        w.__f3HoldRaf = false
+        if (w.__f3RealRaf) window.requestAnimationFrame = w.__f3RealRaf
+        const q = (w.__f3HeldRafs ?? []).splice(0)
+        for (const cb of q) window.requestAnimationFrame(cb)
+      })
+    }
+    await page.clock.runFor(300)
+    const f3AfterFwd = await page.evaluate(
+      ([origBase, idx]) => {
+        const curBase = (document.querySelector('.header') as HTMLElement).offsetTop
+        const sess = (window as unknown as { _history: Record<number, { scrollPosition?: number }> })._history[idx]
+        return {
+          scrollTop: document.body.scrollTop,
+          baseDelta: curBase - origBase,
+          nativePos: history.state?.scrollPosition as number | undefined,
+          sessionPos: sess?.scrollPosition,
+        }
+      },
+      [f3LiveBeforeBack.headerTop, f3Geom.entryIndex] as const,
+    )
+    expect(
+      Math.abs((f3AfterFwd.nativePos ?? -1) - f3LiveBeforeBack.scrollTop),
+      `F3: intervening rank during held restore kept good held scrollPosition in native state (got ${f3AfterFwd.nativePos}, expected ${f3LiveBeforeBack.scrollTop}, stale was ${f3LiveBeforeBack.statePos})`,
+    ).toBeLessThanOrEqual(4)
+    expect(
+      Math.abs((f3AfterFwd.sessionPos ?? -1) - f3LiveBeforeBack.scrollTop),
+      `F3: intervening rank during held restore kept good held scrollPosition in session state (got ${f3AfterFwd.sessionPos}, expected ${f3LiveBeforeBack.scrollTop})`,
+    ).toBeLessThanOrEqual(4)
+    expect(
+      Math.abs(f3AfterFwd.scrollTop - (f3LiveBeforeBack.scrollTop + f3AfterFwd.baseDelta)),
+      `F3: Forward restores adjusted live position (got ${f3AfterFwd.scrollTop}, expected ${f3LiveBeforeBack.scrollTop + f3AfterFwd.baseDelta})`,
+    ).toBeLessThanOrEqual(4)
+
+    // F4 (rank -> scroll -> Cmd-click before either timer): generic push merges live scroll
+    // position onto the departed entry on departure unless a restore still owns it
+    await page.clock.runFor(300)
+    const preScrollF4 = await page.evaluate(() => {
+      const h = (document.querySelector('.header') as HTMLElement).offsetTop
+      document.body.scrollTop = h
+      document.body.dispatchEvent(new Event('scroll'))
+      return h
+    })
+    await page.clock.runFor(300)
+    const f4Start = await readState()
+    expect(f4Start.pending, 'F4 premise: settled before rank').toBe(false)
+    await page.clock.runFor(500)
+    // Remotely bump an already-rendered matching item (logMatch1, height > 0 so renderingVisibleItems
+    // stays false and no .loading overlay covers the viewport) above sc4c
+    const f4BumpTime = (await nowTime()) + 500_000
+    const f4BumpCipher = await encryptWithSecret(
+      JSON.stringify({ time: f4BumpTime, attr: null, text: `#e2e_fast_logm1_${runTag} matching ${seedLabel} bumped` }),
+      secretFor(ALICE, PHRASE),
+    )
+    await firestore().collection('items').doc(logMatch1.id).update({ time: f4BumpTime, cipher: f4BumpCipher })
+    await waitRemoteUnderPause(
+      () => page.evaluate(([id, t]) => (window.__items.find(i => i.id === id) as unknown as { savedTime?: number } | undefined)?.savedTime === t, [logMatch1.id, f4BumpTime] as const),
+      'fast_f4_bump',
+    )
+    const f4AfterRank = await readState()
+    expect(f4AfterRank.pending, 'F4 premise: rank write pending with pre-scroll position').toBe(true)
+    const postScrollF4 = preScrollF4 + 140
+    await page.evaluate(y => {
+      document.body.scrollTop = y
+      document.body.dispatchEvent(new Event('scroll'))
+    }, postScrollF4)
+    expect(await page.locator('.loading.visible').count(), 'F4 premise: no loading overlay covering viewport').toBe(0)
+    // Pick a visible matching item at index >= 2 with time < previous item whose number button is
+    // strictly inside the viewport (so locator.click does not scroll) and hit-testable
+    const cmdTarget = await page.evaluate(() => {
+      for (let i = 2; i < window.__items.length; i++) {
+        const cur = window.__items[i] as unknown as { id: string; time: number; matching: boolean; log: boolean }
+        const prev = window.__items[i - 1] as unknown as { time: number; matching: boolean; target: boolean }
+        if (!cur.matching || cur.log || prev.target || !prev.matching || cur.time >= prev.time) continue
+        const btn = document.querySelector(`.column:not(.hidden) .container[data-item-id="${cur.id}"] .button.index`) as HTMLElement | null
+        if (!btn) continue
+        const r = btn.getBoundingClientRect()
+        const cx = r.left + r.width / 2
+        const cy = r.top + r.height / 2
+        if (
+          r.width > 0 &&
+          r.height > 0 &&
+          r.top >= 20 &&
+          r.bottom <= window.innerHeight - 20 &&
+          document.elementFromPoint(cx, cy)?.closest('.button.index') === btn
+        ) {
+          return { id: cur.id }
+        }
+      }
+      return null
+    })
+    expect(cmdTarget, 'F4 premise: found in-viewport matching item below a newer matching item for Cmd-click').not.toBeNull()
+    await page
+      .locator(`.column:not(.hidden) .container[data-item-id="${cmdTarget!.id}"] .button.index`)
+      .click({ modifiers: ['Meta'] })
+    await page.clock.runFor(10)
+    const f4AfterCmd = await page.evaluate(
+      depIdx => {
+        const w = window as unknown as {
+          _history: ({ orderHash?: string; scrollPosition?: number; scrollBase?: number } | undefined)[]
+        }
+        return {
+          curIndex: history.state?.index as number,
+          departed: w._history[depIdx] ?? null,
+        }
+      },
+      f4Start.browser.index!,
+    )
+    expect(f4AfterCmd.curIndex, 'F4: Cmd-click pushed a new entry').toBe(f4Start.browser.index! + 1)
+    expect(f4AfterCmd.departed?.orderHash, 'F4: departed entry kept post-rank orderHash').toBe(f4AfterRank.orderShown)
+    expect(
+      Math.abs((f4AfterCmd.departed?.scrollPosition ?? -1) - postScrollF4),
+      `F4: departed entry merged live scrollPosition (got ${f4AfterCmd.departed?.scrollPosition}, expected ${postScrollF4})`,
+    ).toBeLessThanOrEqual(2)
+    await page.goBack()
+    await waitRemoteUnderPause(
+      () => page.evaluate(idx => history.state?.index === idx, f4Start.browser.index!),
+      'F4 Back onto departed entry',
+    )
+    await page.clock.runFor(300)
+    const f4Restored = await page.evaluate(
+      origBase => ({
+        scrollTop: document.body.scrollTop,
+        baseDelta: (document.querySelector('.header') as HTMLElement).offsetTop - origBase,
+      }),
+      preScrollF4,
+    )
+    expect(
+      Math.abs(f4Restored.scrollTop - (postScrollF4 + f4Restored.baseDelta)),
+      `F4: Back restores adjusted live position from Cmd-click departure (got ${f4Restored.scrollTop}, expected ${postScrollF4 + f4Restored.baseDelta})`,
+    ).toBeLessThanOrEqual(4)
+
+    // (G) REFUSAL CONTAINMENT FOR PASSIVE CALLERS AND RELOAD FLUSH (Requirement 5):
+    // G1: passive timer _item(q).select() under rate-limit refusal skips the unnecessary departure
+    // scroll stamp, applies the query cleanly with zero uncaught errors, does NOT record B's
+    // fold/position against committed A across Back+Forward before retry, while an active user click
+    // still propagates its refusal
+    await page.clock.runFor(300)
+    const g1Base = await page.evaluate(() => ({
+      index: history.state?.index as number,
+      query: history.state?.editorText as string,
+      hideIndex: (window as unknown as { __hideIndex: number }).__hideIndex,
+      stateHide: history.state?.hideIndex as number | undefined,
+      scrollPos: history.state?.scrollPosition as number | undefined,
+      headerTop: (document.querySelector('.header') as HTMLElement).offsetTop,
+    }))
+    expect(g1Base.scrollPos, 'G1 premise: committed A holds scrolled position below header').toBeGreaterThan(g1Base.headerTop + 80)
+    await page.evaluate(() => {
+      const ctl = (window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl
+      ctl.failMsg = 'Attempt to use history.replaceState() more than 100 times per 10 seconds'
+      ctl.failNext = 2
+    })
+    await page.evaluate(lbl => {
+      setTimeout(() => {
+        ;(window._item(lbl) as unknown as { select: () => void }).select()
+      }, 0)
+    }, utBLabel)
+    await page.clock.runFor(5)
+    expect(pageErrors, 'G1: passive timer select() did not throw uncaught under rate-limit refusal').toEqual([])
+    expect(
+      await page.evaluate(() => (window as unknown as { _mindboxApplied?: string })._mindboxApplied),
+      'G1: passive timer select() applied target query despite refusal',
+    ).toBe(utBLabel)
+    // Traverse Back+Forward before retry: A must reopen with A's own fold and scroll position,
+    // NOT with refused cross-query B's fields
+    await page.evaluate(() => {
+      ;(window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl.failNext = 0
+    })
+    await page.goBack()
+    await waitRemoteUnderPause(
+      () => page.evaluate(idx => history.state?.index === idx, g1Base.index - 1),
+      'G1 Back before retry',
+    )
+    await page.clock.runFor(300)
+    await page.goForward()
+    await waitRemoteUnderPause(
+      () => page.evaluate(idx => history.state?.index === idx, g1Base.index),
+      'G1 Forward back onto A before retry',
+    )
+    await page.clock.runFor(300)
+    const g1AfterTraversal = await page.evaluate(origBase => {
+      const curBase = (document.querySelector('.header') as HTMLElement).offsetTop
+      return {
+        applied: (window as unknown as { _mindboxApplied?: string })._mindboxApplied,
+        hideIndex: (window as unknown as { __hideIndex: number }).__hideIndex,
+        scrollTop: document.body.scrollTop,
+        baseDelta: curBase - origBase,
+      }
+    }, g1Base.headerTop)
+    expect(g1AfterTraversal.applied, 'G1: Forward restored committed query A').toBe(g1Base.query)
+    expect(g1AfterTraversal.hideIndex, 'G1: Forward kept A fold (not refused cross-query B fold)').toBe(g1Base.hideIndex)
+    expect(
+      Math.abs(g1AfterTraversal.scrollTop - ((g1Base.scrollPos ?? 0) + g1AfterTraversal.baseDelta)),
+      `G1: Forward kept A scroll position (got ${g1AfterTraversal.scrollTop}, expected ${(g1Base.scrollPos ?? 0) + g1AfterTraversal.baseDelta})`,
+    ).toBeLessThanOrEqual(4)
+
+    // G1b: refused clearing of scrolledToTop (Round 6 item 3): Up -> scroll away -> rate-limit refusal
+    // -> return to top by hand -> Back+Forward before retry -> Down must NOT undo Up again
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await page.keyboard.press('Control+Meta+ArrowUp')
+    await page.clock.runFor(50)
+    const g1Up = await page.evaluate(() => ({
+      index: history.state?.index as number,
+      editorText: history.state?.editorText as string | undefined,
+      scrolledToTop: history.state?.scrolledToTop as boolean | undefined,
+      headerTop: (document.querySelector('.header') as HTMLElement).offsetTop,
+      scrollTop: document.body.scrollTop,
+    }))
+    expect(g1Up.index, 'G1b premise: Up pushed a new entry').toBe(g1Base.index + 1)
+    expect(g1Up.scrolledToTop, 'G1b premise: Up entry carries scrolledToTop=true').toBe(true)
+    const g1UpCallsStart = (await readState()).callsLen
+    await page.evaluate(() => {
+      const ctl = (window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl
+      ctl.failMsg = 'Attempt to use history.replaceState() more than 100 times per 10 seconds'
+      ctl.failNext = 2
+    })
+    await page.evaluate(y => {
+      document.body.scrollTop = y
+      document.body.dispatchEvent(new Event('scroll'))
+    }, g1Up.headerTop + 120)
+    await page.clock.runFor(5)
+    const g1UpCalls = await callsSince(g1UpCallsStart)
+    expect(
+      g1UpCalls.some(
+        c =>
+          c.kind === 'replaceState' &&
+          c.threw &&
+          c.index === g1Up.index &&
+          c.editorText === g1Up.editorText &&
+          c.scrolledToTop === false,
+      ),
+      'G1b premise: refused replaceState proposed scrolledToTop=false for this Up index and query',
+    ).toBe(true)
+    const g1UpAfterRefusalCalls = (await readState()).callsLen
+    expect(await page.evaluate(() => history.state?.scrolledToTop), 'G1b premise: browser state still holds scrolledToTop=true').toBe(true)
+    // Return to top by hand before retry, then Back + Forward before retry
+    await page.evaluate(y => {
+      document.body.scrollTop = y
+      document.body.dispatchEvent(new Event('scroll'))
+    }, g1Up.headerTop)
+    await page.clock.runFor(5)
+    await page.evaluate(() => {
+      ;(window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl.failNext = 0
+    })
+    await page.goBack()
+    await waitRemoteUnderPause(
+      () => page.evaluate(idx => history.state?.index === idx, g1Base.index),
+      'G1b Back before retry',
+    )
+    await page.clock.runFor(300)
+    await page.goForward()
+    await waitRemoteUnderPause(
+      () => page.evaluate(idx => history.state?.index === idx, g1Up.index),
+      'G1b Forward onto Up entry before retry',
+    )
+    // Advance just enough for Forward's rAF scroll restore (before any 250 ms timer commits)
+    await page.clock.runFor(50)
+    const g1UpBeforeDown = await page.evaluate(upIdx => {
+      const w = window as unknown as {
+        _popstate_scroll_pending?: boolean
+        _mindboxApplied?: string
+        _history: Record<number, { editorText?: string; scrollPosition?: number; scrollBase?: number; scrolledToTop?: boolean }>
+      }
+      const headerTop = (document.querySelector('.header') as HTMLElement).offsetTop
+      const scrollTop = document.body.scrollTop
+      const prev = w._history[upIdx - 1]
+      const prevAdjustedTop =
+        typeof prev?.scrollPosition === 'number'
+          ? prev.scrollPosition + (typeof prev.scrollBase === 'number' ? headerTop - prev.scrollBase : 0)
+          : null
+      return {
+        index: history.state?.index as number | undefined,
+        popPending: !!w._popstate_scroll_pending,
+        headerTop,
+        scrollTop,
+        applied: w._mindboxApplied,
+        storedQuery: history.state?.editorText as string | undefined,
+        prevQuery: prev?.editorText,
+        prevAdjustedTop,
+        nativeScrolledToTop: history.state?.scrolledToTop as boolean | undefined,
+        sessionScrolledToTop: w._history[upIdx]?.scrolledToTop,
+      }
+    }, g1Up.index)
+    expect(g1UpBeforeDown.index, 'G1b premise: still on Up index before Down').toBe(g1Up.index)
+    expect(g1UpBeforeDown.popPending, 'G1b premise: restore scroll finished before Down').toBe(false)
+    expect(
+      Math.abs(g1UpBeforeDown.scrollTop - g1UpBeforeDown.headerTop),
+      `G1b premise: live position within 2 px of header (scrollTop=${g1UpBeforeDown.scrollTop}, headerTop=${g1UpBeforeDown.headerTop})`,
+    ).toBeLessThanOrEqual(2)
+    expect(g1UpBeforeDown.applied, 'G1b premise: applied query matches Up query').toBe(g1Up.editorText)
+    expect(g1UpBeforeDown.storedQuery, 'G1b premise: stored query matches Up query').toBe(g1Up.editorText)
+    expect(g1UpBeforeDown.prevQuery, 'G1b premise: previous entry holds same query').toBe(g1Up.editorText)
+    expect(
+      g1UpBeforeDown.prevAdjustedTop ?? -Infinity,
+      'G1b premise: previous entry of this query sits below the header',
+    ).toBeGreaterThan(g1UpBeforeDown.scrollTop + 2)
+    expect(g1UpBeforeDown.nativeScrolledToTop, 'G1b premise: native scrolledToTop is still true before Down').toBe(true)
+    expect(g1UpBeforeDown.sessionScrolledToTop, 'G1b premise: session scrolledToTop is still true before Down').toBe(true)
+    const g1UpSinceRefusal = await callsSince(g1UpAfterRefusalCalls)
+    expect(
+      g1UpSinceRefusal.filter(c => c.kind === 'replaceState' && !c.threw && c.index === g1Up.index),
+      'G1b premise: no successful Up replacement since the refusal',
+    ).toEqual([])
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        __g1bBackCalls?: number
+        __g1bHadOwnBack?: boolean
+        __g1bOrigBack?: typeof history.back
+      }
+      w.__g1bBackCalls = 0
+      w.__g1bHadOwnBack = Object.prototype.hasOwnProperty.call(history, 'back')
+      w.__g1bOrigBack = history.back
+      history.back = function (this: History) {
+        w.__g1bBackCalls = (w.__g1bBackCalls ?? 0) + 1
+        return w.__g1bOrigBack!.call(this)
+      }
+    })
+    let g1bBackCalls = -1
+    try {
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+      await page.keyboard.press('Control+Meta+ArrowDown')
+      await page.clock.runFor(300)
+      g1bBackCalls = await page.evaluate(() => (window as unknown as { __g1bBackCalls?: number }).__g1bBackCalls ?? -1)
+    } finally {
+      await page.evaluate(() => {
+        const w = window as unknown as {
+          __g1bHadOwnBack?: boolean
+          __g1bOrigBack?: typeof history.back
+        }
+        if (w.__g1bHadOwnBack && w.__g1bOrigBack) history.back = w.__g1bOrigBack
+        else delete (history as unknown as { back?: unknown }).back
+        delete w.__g1bHadOwnBack
+        delete w.__g1bOrigBack
+      })
+    }
+    expect(g1bBackCalls, 'G1b: Down issued zero history.back requests').toBe(0)
+    expect(
+      await page.evaluate(() => history.state?.index as number),
+      'G1b: Down did NOT undo Up again after refused scrolledToTop clear + traversal',
+    ).toBe(g1Up.index)
+    await page.goBack()
+    await waitRemoteUnderPause(
+      () => page.evaluate(idx => history.state?.index === idx, g1Base.index),
+      'G1b return to base entry before user click check',
+    )
+    await page.clock.runFor(300)
+
+    // User click select() still preserves active errors
+    await page.evaluate(() => {
+      const ctl = (window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl
+      ctl.failMsg = 'Attempt to use history.replaceState() more than 100 times per 10 seconds'
+      ctl.failNext = 1
+      ;(window as unknown as { __g1UserErr?: string | null }).__g1UserErr = null
+    })
+    await trustedClick(() =>
+      page.evaluate(lbl => {
+        ;(window as unknown as { __e2e_fast_click?: () => void }).__e2e_fast_click = () => {
+          try {
+            ;(window._item(lbl) as unknown as { select: () => void }).select()
+          } catch (err) {
+            ;(window as unknown as { __g1UserErr?: string | null }).__g1UserErr = (err as Error)?.message ?? String(err)
+          }
+        }
+      }, utBLabel),
+    )
+    expect(
+      await page.evaluate(() => (window as unknown as { __g1UserErr?: string | null }).__g1UserErr),
+      'G1: active user click select() still propagates refusal error',
+    ).toContain('more than 100 times per 10 seconds')
+    await page.evaluate(() => {
+      ;(window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl.failNext = 0
+    })
+    await page.clock.runFor(300)
+
+    // G1c: cross-query refusal exhausted through retry (Round 7 item 4):
+    // traversal before scroll still reopens A, while staying on B and scrolling commits B as a whole
+    const g1cStart = await page.evaluate(() => ({
+      index: history.state?.index as number,
+      query: history.state?.editorText as string | undefined,
+      headerTop: (document.querySelector('.header') as HTMLElement).offsetTop,
+    }))
+    expect(g1cStart.index, 'G1c premise: still on committed entry A index').toBe(g1Base.index)
+    expect(g1cStart.query, 'G1c premise: still on committed query A').toBe(g1Base.query)
+
+    // Part 1: exhaust retry (two attempts through idle), then traverse Back+Forward before scroll -> A reopens
+    const g1cCalls1 = (await readState()).callsLen
+    await page.evaluate(() => {
+      const ctl = (window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl
+      ctl.failMsg = 'Attempt to use history.replaceState() more than 100 times per 10 seconds'
+      ctl.failNext = 10
+    })
+    await page.evaluate(lbl => {
+      setTimeout(() => {
+        ;(window._item(lbl) as unknown as { select: () => void }).select()
+      }, 0)
+    }, utBLabel)
+    await page.clock.runFor(5)
+    await page.clock.runFor(10_200)
+    await page.evaluate(() => {
+      ;(window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl.failNext = 0
+    })
+    const g1cPart1Calls = await callsSince(g1cCalls1)
+    expect(
+      g1cPart1Calls.filter(c => c.kind === 'replaceState' && c.threw && c.editorText === utBLabel).length,
+      'G1c part 1: at least two refused attempts for B (initial + retry)',
+    ).toBeGreaterThanOrEqual(2)
+    expect(
+      g1cPart1Calls.filter(c => c.kind === 'replaceState' && !c.threw).length,
+      'G1c part 1: zero successful writes during refusal window',
+    ).toBe(0)
+    expect(
+      await page.evaluate(() => ({
+        nativeQuery: history.state?.editorText as string | undefined,
+        applied: (window as unknown as { _mindboxApplied?: string })._mindboxApplied,
+      })),
+      'G1c part 1: after retry exhaustion B stays displayed while A remains committed',
+    ).toEqual({ nativeQuery: g1Base.query, applied: utBLabel })
+    await page.goBack()
+    await waitRemoteUnderPause(
+      () => page.evaluate(idx => history.state?.index === idx, g1Base.index - 1),
+      'G1c Back before scroll',
+    )
+    await page.clock.runFor(300)
+    await page.goForward()
+    await waitRemoteUnderPause(
+      () => page.evaluate(idx => history.state?.index === idx, g1Base.index),
+      'G1c Forward reopens A',
+    )
+    await page.clock.runFor(300)
+    expect(
+      await page.evaluate(() => ({
+        applied: (window as unknown as { _mindboxApplied?: string })._mindboxApplied,
+        nativeQuery: history.state?.editorText as string | undefined,
+        hideIndex: (window as unknown as { __hideIndex: number }).__hideIndex,
+      })),
+      'G1c part 1: traversal before scroll after exhaustion reopens A cleanly',
+    ).toEqual({ applied: g1Base.query, nativeQuery: g1Base.query, hideIndex: g1Base.hideIndex })
+
+    // Part 2: stay on B through retry exhaustion, then scroll on B commits B as a whole
+    const g1cCalls2 = (await readState()).callsLen
+    await page.evaluate(() => {
+      const ctl = (window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl
+      ctl.failMsg = 'Attempt to use history.replaceState() more than 100 times per 10 seconds'
+      ctl.failNext = 10
+    })
+    await page.evaluate(lbl => {
+      setTimeout(() => {
+        ;(window._item(lbl) as unknown as { select: () => void }).select()
+      }, 0)
+    }, utBLabel)
+    await page.clock.runFor(5)
+    await page.clock.runFor(10_200)
+    const g1cPart2Calls = await callsSince(g1cCalls2)
+    expect(
+      g1cPart2Calls.filter(c => c.kind === 'replaceState' && c.threw && c.editorText === utBLabel).length,
+      'G1c part 2: at least two refused attempts for B through exhaustion',
+    ).toBeGreaterThanOrEqual(2)
+    expect(
+      g1cPart2Calls.filter(c => c.kind === 'replaceState' && !c.threw).length,
+      'G1c part 2: zero successful writes during refusal window',
+    ).toBe(0)
+    expect(
+      await page.evaluate(() => ({
+        nativeQuery: history.state?.editorText as string | undefined,
+        applied: (window as unknown as { _mindboxApplied?: string })._mindboxApplied,
+      })),
+      'G1c part 2: before scroll A is still committed and B is displayed',
+    ).toEqual({ nativeQuery: g1Base.query, applied: utBLabel })
+    const g1cScrollY = Math.max(0, g1cStart.headerTop - 80)
+    await page.evaluate(y => {
+      ;(window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl.failNext = 0
+      document.body.scrollTop = y
+      document.body.dispatchEvent(new Event('scroll'))
+    }, g1cScrollY)
+    await page.clock.runFor(300)
+    const g1cAfterScroll = await page.evaluate(idx => {
+      const sess = (window as unknown as { _history: Record<number, { editorText?: string; scrollPosition?: number }> })._history[idx]
+      return {
+        nativeQuery: history.state?.editorText as string | undefined,
+        nativePos: history.state?.scrollPosition as number | undefined,
+        sessionQuery: sess?.editorText,
+        sessionPos: sess?.scrollPosition,
+      }
+    }, g1Base.index)
+    expect(g1cAfterScroll.nativeQuery, 'G1c part 2: scroll after exhaustion commits B query natively (not A)').toBe(utBLabel)
+    expect(g1cAfterScroll.sessionQuery, 'G1c part 2: scroll after exhaustion commits B query in session').toBe(utBLabel)
+    expect(
+      Math.abs((g1cAfterScroll.nativePos ?? -1) - g1cScrollY),
+      `G1c part 2: native scrollPosition matches B scroll (got ${g1cAfterScroll.nativePos}, expected ${g1cScrollY})`,
+    ).toBeLessThanOrEqual(4)
+    expect(
+      Math.abs((g1cAfterScroll.sessionPos ?? -1) - g1cScrollY),
+      `G1c part 2: session scrollPosition matches B scroll (got ${g1cAfterScroll.sessionPos}, expected ${g1cScrollY})`,
+    ).toBeLessThanOrEqual(4)
+
+    // G2: upgradeSettledQuery (id:<tabId> -> id:<savedId>) under rate-limit refusal is passive so
+    // it still invokes _on_search listeners instead of aborting before notifyMindboxListeners
+    const g2ListenText = [
+      `#e2e_fast_g2l_${runTag} #_listen`,
+      '```js',
+      'function _on_search(text) { (window.__g2Searches ??= []).push(text) }',
+      '```',
+    ].join('\n')
+    const g2Listen = await addVisible('g2l', g2ListenText, Date.now() + 200_060)
+    await waitRemoteUnderPause(() => page.evaluate(id => window.__items.some(i => i.id === id), g2Listen.id), 'fast_g2l')
+    await page.clock.runFor(300)
+    const unnamedMarker = `e2e_fast_unnamed_${runTag}`
+    await focusMindbox(page)
+    await mindbox(page).fill(`${unnamedMarker} body for savedId upgrade`)
+    const g2CallsStart = (await readState()).callsLen
+    await page.evaluate(() => {
+      const w = window as unknown as { __g2Searches?: string[]; __e2e_hist_ctl: HistCtl }
+      w.__g2Searches = []
+      w.__e2e_hist_ctl.failMsg = 'Attempt to use history.replaceState() more than 100 times per 10 seconds'
+      w.__e2e_hist_ctl.failNext = 1
+    })
+    await page.locator('.header-container .button.create').click()
+    await waitRemoteUnderPause(
+      () =>
+        page.evaluate(marker => {
+          const it = window.__items.find(i => i.savedText?.includes(marker))
+          return !!(it?.savedId && (window as unknown as { _mindboxApplied?: string })._mindboxApplied === 'id:' + it.savedId)
+        }, unnamedMarker),
+      'G2 unnamed creation savedId upgrade',
+    )
+    const g2SavedId = await page.evaluate(
+      marker => window.__items.find(i => i.savedText?.includes(marker))?.savedId as string,
+      unnamedMarker,
+    )
+    createdIds.push(g2SavedId)
+    await page.clock.runFor(10)
+    const g2Calls = await callsSince(g2CallsStart)
+    expect(
+      g2Calls.some(c => c.threw && c.editorText === `id:${g2SavedId}`),
+      'G2 premise: upgradeSettledQuery hit injected rate-limit refusal',
+    ).toBe(true)
+    expect(
+      await page.evaluate(() => (window as unknown as { __g2Searches?: string[] }).__g2Searches ?? []),
+      'G2: upgradeSettledQuery still delivered _on_search after passive rate-limit refusal',
+    ).toContain(`id:${g2SavedId}`)
+    await page.evaluate(id => {
+      ;(window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl.failNext = 0
+      const it = window.__items.find(i => i.savedId === id) as unknown as { editing?: boolean } | undefined
+      if (it) it.editing = false
+    }, g2SavedId)
+    await page.clock.runFor(10_200)
+
+    // G3: reloadPage() flush inside try: a propagated non-rate-limit error immediately clears the
+    // loading overlay and restores beforeunload discard protection (never stuck until 20 s timeout)
+    // and rethrows
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+    await waitRemoteUnderPause(
+      () => page.evaluate(() => window.__items.every(i => i.savedId && !i.saving)),
+      'G3 all saves settled before _reload()',
+    )
+    const g3Item = await addVisible('g3', `#e2e_fast_g3_${runTag} pending before reload flush`, Date.now() + 200_070)
+    await waitRemoteUnderPause(() => page.evaluate(id => window.__items.some(i => i.id === id), g3Item.id), 'fast_g3')
+    expect((await readState()).pending, 'G3 premise: pending write armed before _reload()').toBe(true)
+    expect(await page.locator('.loading.visible').count(), 'G3 premise: no loading overlay before _reload()').toBe(0)
+    const g3Res = await page.evaluate(async () => {
+      const ctl = (window as unknown as { __e2e_hist_ctl: HistCtl }).__e2e_hist_ctl
+      ctl.failMsg = 'A history state object with URL cannot be created in a document with origin'
+      ctl.failNext = 1
+      let threw = false
+      let errMsg = ''
+      try {
+        await (window as unknown as { _reload: () => Promise<boolean> })._reload()
+      } catch (err) {
+        threw = true
+        errMsg = (err as Error)?.message ?? String(err)
+      } finally {
+        ctl.failNext = 0
+        ctl.failMsg = 'Attempt to use history.replaceState() more than 100 times per 10 seconds'
+      }
+      const overlayVisible = document.querySelectorAll('.loading.visible').length > 0
+      // Probe beforeunload discard protection immediately (must NOT still be bypassed by reloading_after_restore)
+      const probeItem = window.__items[0] as unknown as { editing: boolean; editorText: string; text: string }
+      const prevEditing = probeItem.editing
+      const prevEditorText = probeItem.editorText
+      probeItem.editing = true
+      probeItem.editorText = probeItem.text + ' unsaved_g3_probe'
+      const ev = document.createEvent('BeforeUnloadEvent')
+      ev.initEvent('beforeunload', false, true)
+      window.dispatchEvent(ev)
+      const discardResponse = ev.returnValue
+      probeItem.editing = prevEditing
+      probeItem.editorText = prevEditorText
+      return {
+        threw,
+        errMsg,
+        overlayVisible,
+        discardResponse,
+        pending: !!(window as unknown as { _history_update_pending?: boolean })._history_update_pending,
+      }
+    })
+    await page.clock.runFor(50)
+    expect(g3Res.threw, 'G3: non-rate-limit flush error rethrown from reloadPage').toBe(true)
+    expect(g3Res.errMsg, 'G3: rethrown error is the non-rate-limit SecurityError').toContain('cannot be created in a document with origin')
+    expect(g3Res.overlayVisible, 'G3: loading overlay cleared immediately on flush error').toBe(false)
+    await expect(page.locator('.loading.visible'), 'G3: loading overlay stays cleared after render tick').toHaveCount(0)
+    expect(g3Res.discardResponse, 'G3: beforeunload returns exact discard prompt immediately').toBe('Discard unsaved changes?')
+    expect(g3Res.pending, 'G3: pending history cancelled on flush error').toBe(false)
+
+    expect(pageErrors, 'zero uncaught page errors across all fast checks').toEqual([])
+    expect(applyErrors, 'zero remote apply errors across all fast checks').toEqual([])
+    await expect(page.locator('.sync-sign.failed, .sync-sign.stopped'), 'no red sync sign').toHaveCount(0)
+  } finally {
+    await page.close().catch(() => {})
+    if (createdIds.length) {
+      try {
+        const delBatch = firestore().batch()
+        for (const id of createdIds) delBatch.delete(firestore().collection('items').doc(id))
+        await delBatch.commit()
+      } catch {
+        cleanupRefusals++
+      }
+    }
+  }
+  expect(cleanupRefusals, 'server cleanup deleted all fast-check docs cleanly').toBe(0)
 })

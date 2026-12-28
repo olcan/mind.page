@@ -2351,5 +2351,89 @@ test("while a stop's return is on its way an edit, a re-ranking and a due scroll
   await page.goBack()
   await shows('#e2e_source', posB1, 'Back from the second linked search restores B at the position it was scrolled to during the held return')
   expect(await page.evaluate(() => history.state.scrollPosition), 'restored linked search B holds posB1').toBe(posB1)
+
+  // (12) PENDING REMOTE REORDER ACROSS A HELD STOP RETURN: a passive remote reorder armed on entry 0
+  // before Back onto the cleared position is taken off its timer while away (never writes onto the
+  // cleared position), then re-armed in stopWork on arrival so entry 0 commits the latest orderHash
+  // while keeping Forward intact
+  await page.goBack()
+  await shown('#e2e_target ')
+  await recorded()
+  const orderBeforeStopRemote = await page.evaluate(() => (window as any)._hash((window as any).__items.map((item: any) => item.id).join()) as string)
+  const remoteDocId = await page.evaluate(() => [...(window as any).__items].reverse().find((item: any) => !item.pinned && !item.log && item.savedId).savedId as string)
+  await page.evaluate(() => {
+    const w = window as any
+    const realSet = window.setTimeout.bind(window)
+    const realClear = window.clearTimeout.bind(window)
+    const heldTimers = new Map<number, () => void>()
+    let nextId = 900_000
+    w.__due = heldTimers
+    w.__due_stats = { scheduled: 0, cleared: 0, fired: 0 }
+    ;(window as any).setTimeout = (cb: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      if (ms === 250) {
+        const id = ++nextId
+        w.__due_stats.scheduled++
+        heldTimers.set(id, () => {
+          heldTimers.delete(id)
+          w.__due_stats.fired++
+          cb(...args)
+        })
+        return id
+      }
+      return realSet(cb, ms, ...args)
+    }
+    ;(window as any).clearTimeout = (id?: number) => {
+      if (typeof id === 'number' && heldTimers.delete(id)) {
+        w.__due_stats.cleared++
+        return
+      }
+      realClear(id)
+    }
+    w.__timers = (runSurviving = true) => {
+      ;(window as any).setTimeout = realSet
+      ;(window as any).clearTimeout = realClear
+      const surviving = [...heldTimers.values()]
+      heldTimers.clear()
+      if (runSurviving) for (const fn of surviving) fn()
+      return { ...w.__due_stats, surviving: surviving.length }
+    }
+  })
+  let expectedStopOrder = ''
+  let stopReleased = false
+  try {
+    await firestore().collection('items').doc(remoteDocId).update({ time: Date.now() })
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            prev =>
+              (window as any)._hash((window as any).__items.map((item: any) => item.id).join()) !== prev &&
+              ((window as any).__due?.size ?? 0) > 0,
+            orderBeforeStopRemote,
+          ),
+        { message: 'pending remote reorder armed held 250 ms timer on entry 0 before stop Back', timeout: 15_000 },
+      )
+      .toBe(true)
+    expect(await page.evaluate(() => history.state.orderHash), 'old native hash still uncommitted at stop Back dispatch').toBe(orderBeforeStopRemote)
+    expectedStopOrder = await page.evaluate(() => (window as any)._hash((window as any).__items.map((item: any) => item.id).join()) as string)
+    await page.goBack()
+    await held('Back onto the cleared position with a pending remote reorder: the return held')
+    // Honor cancellation and fire surviving callbacks right while on the held stop (no sleep)
+    const stopHold = await page.evaluate(() => (window as any).__timers(true) as { cleared: number; surviving: number })
+    stopReleased = true
+    expect(stopHold.cleared, 'stop Back cancelled the held pending-history timer').toBeGreaterThanOrEqual(1)
+  } finally {
+    if (!stopReleased) await page.evaluate(() => (window as any).__timers?.(true))
+  }
+  expect(await page.evaluate(() => JSON.stringify(history.state)), 'pending timer cancelled while away on cleared position').toBe(CLEARED)
+  await release('go')
+  await arrived('nothing to go back to', 'the return arrives with the pending remote reorder')
+  await recorded()
+  expect(
+    await page.evaluate(() => [history.state.index, history.state.editorText, history.state.orderHash, (window as any)._history[0]?.orderHash]),
+    'held entry 0 flushed the remote orderHash after stop arrival',
+  ).toEqual([0, '#e2e_target ', expectedStopOrder, expectedStopOrder])
+  await page.goForward()
+  await expect(mindbox(page), 'Forward to #e2e_source still intact after stop arrival flush').toHaveValue('#e2e_source')
   expect(warnings).toEqual([])
 })

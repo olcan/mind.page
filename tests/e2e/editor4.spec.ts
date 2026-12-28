@@ -11,6 +11,60 @@ import { firestore, loadAdmin, loadAnonymous, waitForApp } from './helpers.js'
 test.describe.configure({ mode: 'serial' })
 test.setTimeout(180_000)
 
+// Shared cancel-honoring timer hold helper for history tests: tracks setTimeout(targetMs) with
+// unique IDs, removes cancelled entries on clearTimeout, and releases all surviving callbacks so
+// stale callbacks are exercised while unrelated timers (e.g. scroll) are never stranded
+const holdTimer = async (page: Page, targetMs = 250) => {
+  await page.evaluate(msTarget => {
+    const w = window as any
+    const realSet = window.setTimeout.bind(window)
+    const realClear = window.clearTimeout.bind(window)
+    const held = new Map<number, () => void>()
+    let nextId = 900_000
+    w.__due_hold = held
+    w.__due_stats = { scheduled: 0, cleared: 0, fired: 0 }
+    ;(window as any).setTimeout = (cb: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      if (ms === msTarget) {
+        const id = ++nextId
+        w.__due_stats.scheduled++
+        held.set(id, () => {
+          held.delete(id)
+          w.__due_stats.fired++
+          cb(...args)
+        })
+        return id
+      }
+      return realSet(cb, ms, ...args)
+    }
+    ;(window as any).clearTimeout = (id?: number) => {
+      if (typeof id === 'number' && held.delete(id)) {
+        w.__due_stats.cleared++
+        return
+      }
+      realClear(id)
+    }
+    w.__release_hold = (runSurviving = true) => {
+      ;(window as any).setTimeout = realSet
+      ;(window as any).clearTimeout = realClear
+      const surviving = [...held.values()]
+      held.clear()
+      if (runSurviving) for (const fn of surviving) fn()
+      return { ...w.__due_stats, surviving: surviving.length }
+    }
+  }, targetMs)
+}
+const releaseTimer = (page: Page, runSurviving = true) =>
+  page.evaluate(
+    run =>
+      ((window as any).__release_hold?.(run) ?? { scheduled: 0, cleared: 0, fired: 0, surviving: 0 }) as {
+        scheduled: number
+        cleared: number
+        fired: number
+        surviving: number
+      },
+    runSurviving,
+  )
+
 // the items of editor.spec.ts's navigation row, which rows of this lane name (#e2e_source, #e2e_target and
 // #e2e_target/sub): created first, as that row creates them
 test("setup: the navigation row's items, created as editor.spec.ts creates them", async ({ page }) => {
@@ -1099,6 +1153,197 @@ test("a change from another client is written over a final first view, the launc
   await moveUp(page)
   const moved = await places(page)
   expect([moved.keys.indexOf(moved.at), moved.state.editorText, moved.state.final], "the user's re-ordering on the list opened again: a new entry right after it").toEqual([moved.keys.indexOf(reopened.at) + 1, '', false])
+
+
+
+  // BACK BEFORE FLUSH THEN FORWARD (fold + position), UP/DOWN, AND ONE-STEP RESET while a remote reorder is pending
+  await page.goBack()
+  await expect(mindbox(page)).toHaveValue('')
+  await restoreDone(page)
+  await expand(page)
+  const expandedHide = await page.evaluate(() => (window as any).__hideIndex as number)
+  const oldTailId = await page.evaluate((n: number) => (window as any).__items[n - 1]?.id as string, expandedHide)
+  await recorded()
+  const atExpanded = await place(120)
+  expect(await page.evaluate(() => [history.state.hideIndex, history.state.scrollPosition]), 'premise: fold and scroll recorded before remote reorder').toEqual([expandedHide, atExpanded])
+  const promotedBefore = await page.evaluate((n: number) => {
+    const items = (window as any).__items as any[]
+    const rev = [...items].reverse().findIndex((item: any) => !item.pinned && !item.log && item.savedId)
+    const idx = rev < 0 ? -1 : items.length - 1 - rev
+    return { id: idx >= 0 ? (items[idx].id as string) : '', index: idx, outsideFold: idx >= n }
+  }, expandedHide)
+  expect(promotedBefore.outsideFold, 'premise: chosen remote item starts outside the expanded fold').toBe(true)
+  const shownBeforeBack = await orderShown(page)
+  const nativeBeforeBack = await page.evaluate(() => history.state.orderHash as string)
+  await holdTimer(page, 250)
+  let backReleased = false
+  try {
+    await change()
+    await expect.poll(async () => (await orderShown(page)) !== shownBeforeBack && (await page.evaluate(() => ((window as any).__due_hold?.size ?? 0) > 0)), { message: 'remote reorder armed held 250 ms timer before Back', timeout: 15_000 }).toBe(true)
+    const beforeBack = await page.evaluate(
+      ([promoId, tailId, n]) => {
+        const w = window as any
+        const items = w.__items as any[]
+        const sess = w._history[w._history_index]
+        return {
+          promotedIndex: items.findIndex((item: any) => item.id === promoId),
+          shownHide: w.__hideIndex as number,
+          tailAtN: items[n]?.id === tailId,
+          nativeHash: history.state.orderHash as string,
+          nativeHide: history.state.hideIndex as number,
+          sessionHash: sess?.orderHash as string,
+          sessionHide: sess?.hideIndex as number,
+        }
+      },
+      [promotedBefore.id, oldTailId, expandedHide] as const,
+    )
+    expect(beforeBack.promotedIndex, 'before Back: chosen item entered the visible list').toBeGreaterThanOrEqual(0)
+    expect(beforeBack.promotedIndex, 'before Back: chosen item promoted inside expanded fold').toBeLessThan(expandedHide)
+    expect(
+      {
+        shownHide: beforeBack.shownHide,
+        tailAtN: beforeBack.tailAtN,
+        nativeHash: beforeBack.nativeHash,
+        nativeHide: beforeBack.nativeHide,
+        sessionHash: beforeBack.sessionHash,
+        sessionHide: beforeBack.sessionHide,
+      },
+      'before Back: fold grew to N+1 keeping old tail at index N while native and session bases stayed unmodified',
+    ).toEqual({
+      shownHide: expandedHide + 1,
+      tailAtN: true,
+      nativeHash: nativeBeforeBack,
+      nativeHide: expandedHide,
+      sessionHash: nativeBeforeBack,
+      sessionHide: expandedHide,
+    })
+    await page.goBack()
+    await expect(mindbox(page), 'Back before pending flush reaches tag view').toHaveValue('#e2e_target ')
+    await restoreDone(page)
+    // Release surviving callbacks right while on the Back destination: cancellation must have
+    // cleared the departed pending-history timer, and any surviving callbacks must leave destination intact
+    const backHold = await releaseTimer(page, true)
+    backReleased = true
+    expect(backHold.cleared, 'Back cancelled the departed pending-history timer').toBeGreaterThanOrEqual(1)
+  } finally {
+    if (!backReleased) await releaseTimer(page, true)
+  }
+  expect(await page.evaluate(() => history.state.editorText), 'stale pending reorder did not overwrite Back destination').toBe('#e2e_target ')
+  await page.evaluate(() => {
+    const w = window as any
+    w.__forward_pop_hide = undefined
+    window.addEventListener(
+      'popstate',
+      () => {
+        w.__forward_pop_hide = history.state?.hideIndex
+      },
+      { once: true },
+    )
+  })
+  await page.goForward()
+  await shows('', atExpanded, 'Forward reopens the full list at its saved scroll position')
+  await restoreDone(page)
+  const afterForward = await page.evaluate(
+    ([tailId, n]) => {
+      const w = window as any
+      const items = w.__items as any[]
+      return {
+        nativeAtPop: w.__forward_pop_hide as number | undefined,
+        shownHide: w.__hideIndex as number,
+        tailAtN: items[n]?.id === tailId,
+        tailVisible: !!document.querySelector(`.column:not(.hidden) .container[data-item-id="${tailId}"]`),
+      }
+    },
+    [oldTailId, expandedHide] as const,
+  )
+  expect(afterForward, 'Forward preserves native N at popstate and reopens grown fold N+1 with the old tail visible').toEqual({
+    nativeAtPop: expandedHide,
+    shownHide: expandedHide + 1,
+    tailAtN: true,
+    tailVisible: true,
+  })
+
+  // UP/DOWN before pending flush: Up flushes pending order + live departure scroll, Down undoes Up back to it
+  await recorded()
+  const shownBeforeUp = await orderShown(page)
+  const nativeBeforeUp = await page.evaluate(() => history.state.orderHash as string)
+  let upPendingOrder = ''
+  await holdTimer(page, 250)
+  try {
+    await change()
+    await expect.poll(async () => (await orderShown(page)) !== shownBeforeUp && (await page.evaluate(() => ((window as any).__due_hold?.size ?? 0) > 0)), { message: 'remote reorder armed held 250 ms timer before Up', timeout: 15_000 }).toBe(true)
+    expect(await page.evaluate(() => history.state.orderHash), 'old native hash still uncommitted at Up dispatch').toBe(nativeBeforeUp)
+    upPendingOrder = await orderShown(page)
+    await blur(page)
+    await page.keyboard.press('Control+Meta+ArrowUp')
+  } finally {
+    await releaseTimer(page, true)
+  }
+  await nearTop(page, 'Up before pending flush reaches header')
+  await recorded()
+  const upState = await page.evaluate(() => {
+    const w = window as any
+    const idx = w._history_index as number
+    return {
+      currentOrder: history.state.orderHash,
+      currentUp: history.state.scrolledToTop,
+      departedOrder: w._history[idx - 1]?.orderHash,
+      departedPos: w._history[idx - 1]?.scrollPosition,
+    }
+  })
+  expect(upState, 'Up flushed pending order and kept departed scroll position').toEqual({
+    currentOrder: upPendingOrder,
+    currentUp: true,
+    departedOrder: upPendingOrder,
+    departedPos: atExpanded,
+  })
+  await page.keyboard.press('Control+Meta+ArrowDown')
+  await shows('', atExpanded, 'Down undoes Up back to the departed scroll position')
+  await recorded()
+
+  // ONE-STEP RESET before pending flush: flushes pending order + live departure scroll onto departed query entry
+  await page.goBack()
+  await expect(mindbox(page)).toHaveValue('#e2e_target ')
+  await restoreDone(page)
+  const atResetQuery = await place(100)
+  const shownBeforeReset = await orderShown(page)
+  const nativeBeforeReset = await page.evaluate(() => history.state.orderHash as string)
+  let resetPendingOrder = ''
+  await holdTimer(page, 250)
+  try {
+    await change()
+    await expect.poll(async () => (await orderShown(page)) !== shownBeforeReset && (await page.evaluate(() => ((window as any).__due_hold?.size ?? 0) > 0)), { message: 'remote reorder armed held 250 ms timer before one-step Reset', timeout: 15_000 }).toBe(true)
+    expect(await page.evaluate(() => history.state.orderHash), 'old native hash still uncommitted at Reset dispatch').toBe(nativeBeforeReset)
+    resetPendingOrder = await orderShown(page)
+    const resetActed = await asUser(page, () => (window as any)._mindbox_reset())
+    expect(resetActed, 'one-step Reset acted under user origin').toBe(true)
+  } finally {
+    await releaseTimer(page, true)
+  }
+  await shows('', top, 'one-step Reset cleared query and scrolled to header')
+  await recorded()
+  const afterReset = await page.evaluate(() => {
+    const w = window as any
+    const idx = w._history_index as number
+    return {
+      currentText: history.state.editorText,
+      currentFinal: history.state.final,
+      departedText: w._history[idx - 1]?.editorText,
+      departedOrder: w._history[idx - 1]?.orderHash,
+      departedPos: w._history[idx - 1]?.scrollPosition,
+    }
+  })
+  expect(afterReset, 'one-step Reset flushed pending order and departure scroll onto departed query entry').toEqual({
+    currentText: '',
+    currentFinal: true,
+    departedText: '#e2e_target ',
+    departedOrder: resetPendingOrder,
+    departedPos: atResetQuery,
+  })
+  await page.goBack()
+  await shows('#e2e_target ', atResetQuery, 'Back from one-step Reset restores query at its departure position')
+  await page.goForward()
+  await shows('', top, 'Forward returns to the cleared header entry')
 })
 
 // A RE-RANKING AS THE PAGE STARTS (the owner on the release of 2026-11-18: "i'm still seeing a reload on empty
@@ -1210,6 +1455,84 @@ test("a re-ranking as a reloaded page starts adds no history entry on the full l
     stored: atList,
     held: atList,
   })
+
+  // A REMOTE REORDER while Back is restoring the entry: deferred pending proposal still preserves the
+  // reached entry's saved position (never the departed viewport's) and commits it cleanly after restore
+  await page.goForward()
+  await shows('#e2e_source', atTyped, 'Forward back to typed view before remote-during-restore check')
+  await restoreDone(page)
+  await recorded()
+  await page.evaluate(() => {
+    const w = window as any
+    const realRaf = window.requestAnimationFrame.bind(window)
+    w.__held_rafs = []
+    w.__hold_raf = true
+    window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      if (w.__hold_raf) {
+        w.__held_rafs.push(cb)
+        return w.__held_rafs.length
+      }
+      return realRaf(cb)
+    }
+    w.__release_raf = () => {
+      w.__hold_raf = false
+      window.requestAnimationFrame = realRaf
+      for (const cb of w.__held_rafs.splice(0)) realRaf(cb)
+    }
+  })
+  await page.goBack()
+  await expect.poll(() => page.evaluate(() => !!(window as any)._popstate_scroll_pending), { message: 'Back restore is pending before rAF release', timeout: 10_000 }).toBe(true)
+  // Baseline the REACHED list after Back while rAF frames remain held so Back alone cannot satisfy the change
+  const orderAtPop = await orderShown(page)
+  const remoteTarget = await page.evaluate(() => {
+    const it = [...(window as any).__items].reverse().find((item: any) => !item.pinned && !item.log && item.savedId && item.label != '#e2e_startup_touch')
+    return { savedId: it.savedId as string, savedTime: it.savedTime as number }
+  })
+  const remoteTargetId = remoteTarget.savedId
+  const newTargetTime = Date.now()
+  await firestore().collection('items').doc(remoteTargetId).update({ time: newTargetTime })
+  await expect
+    .poll(
+      async () => {
+        const order = await orderShown(page)
+        return page.evaluate(
+          ([prev, cur, targetId, expectedTime]) => {
+            const target = (window as any).__items.find((item: any) => item.savedId === targetId)
+            return {
+              savedTimeApplied: target?.savedTime === expectedTime,
+              changedFromReached: cur !== prev,
+              restoring: !!(window as any)._popstate_scroll_pending,
+              committed: history.state.orderHash === cur,
+              viewport: document.body.scrollTop,
+            }
+          },
+          [orderAtPop, order, remoteTargetId, newTargetTime] as const,
+        )
+      },
+      { message: 'remote reorder applied new saved time and committed while restore was still pending', intervals: [50, 50, 100], timeout: 15_000 },
+    )
+    .toEqual({ savedTimeApplied: true, changedFromReached: true, restoring: true, committed: true, viewport: atTyped })
+  const restoredRemoteOrder = await orderShown(page)
+  expect(
+    await page.evaluate(() => ({
+      stored: history.state.scrollPosition,
+      held: (window as any)._history[(window as any)._history_index].scrollPosition,
+    })),
+    'while restore was still held at departed viewport, committed remote reorder preserved entry position',
+  ).toEqual({ stored: atList, held: atList })
+  await page.evaluate(() => (window as any).__release_raf())
+  await shows('', top, 'Back restore reached full list header after releasing rAF')
+  await restoreDone(page)
+  await recorded()
+  expect(
+    await page.evaluate(() => ({
+      stored: history.state.scrollPosition,
+      held: (window as any)._history[(window as any)._history_index].scrollPosition,
+      orderHash: history.state.orderHash,
+    })),
+    'remote reorder during restore preserved entry position and committed latest orderHash',
+  ).toEqual({ stored: atList, held: atList, orderHash: restoredRemoteOrder })
+  await firestore().collection('items').doc(remoteTargetId).update({ time: remoteTarget.savedTime })
   await fixture.delete()
 })
 
@@ -1568,6 +1891,79 @@ test("a change that no user action triggered adds no history entry: a re-orderin
   expect([reordered.keys.indexOf(reordered.at), reordered.state.editorText, reordered.state.final], "the user's re-ordering under a label that item code set on the launch's entry: a new entry right after it").toEqual([reordered.keys.indexOf(launchAt.at) + 1, '#e2e_steps', false])
   await page.goBack()
   await expect.poll(async () => (({ at, state }) => [at, state.orderHash])(await places(page)), { message: 'Back reaches the entry that holds the order from before the click' }).toEqual([launchAt.at, grouped.state.orderHash])
+  await restoreDone(page)
+
+  // IMMEDIATE USER ACTION BEFORE PENDING REMOTE FLUSH:
+  // (a) same-order click on non-launch final entry compares against displayed view -> zero push, Forward kept
+  await recorded()
+  const shownBeforeSameClick = await orderShown(page)
+  const nativeBeforeSameClick = await page.evaluate(() => history.state.orderHash as string)
+  await holdTimer(page, 250)
+  try {
+    await remote()
+    await expect.poll(async () => (await orderShown(page)) !== shownBeforeSameClick && (await page.evaluate(() => ((window as any).__due_hold?.size ?? 0) > 0)), { message: 'remote reorder armed held 250 ms timer before same-order click', timeout: 15_000 }).toBe(true)
+    expect(await page.evaluate(() => history.state.orderHash), 'old native hash still uncommitted at same-order click dispatch').toBe(nativeBeforeSameClick)
+    await asUser(page, () => void (window._item(window.__items[0].id) as any).touch())
+    expect((await places(page)).at, 'same-order user click during pending reorder stayed on launchAt without pushing').toBe(launchAt.at)
+  } finally {
+    await releaseTimer(page, true)
+  }
+  await recorded()
+  await page.goForward()
+  expect((await places(page)).at, 'Forward to reordered entry survived same-order user click during pending reorder').toBe(reordered.at)
+  await page.goBack()
+  await expect.poll(async () => (await places(page)).at).toBe(launchAt.at)
+  await restoreDone(page)
+
+  // (b) immediate user re-ordering click before pending remote flush: flushes pending order onto departed entry before push
+  await recorded()
+  const shownBeforeReorderClick = await orderShown(page)
+  const nativeBeforeReorderClick = await page.evaluate(() => history.state.orderHash as string)
+  let pendingOrderBeforePush = ''
+  await holdTimer(page, 250)
+  try {
+    await remote()
+    await expect.poll(async () => (await orderShown(page)) !== shownBeforeReorderClick && (await page.evaluate(() => ((window as any).__due_hold?.size ?? 0) > 0)), { message: 'remote reorder armed held 250 ms timer before user reorder click', timeout: 15_000 }).toBe(true)
+    expect(await page.evaluate(() => history.state.orderHash), 'old native hash still uncommitted at Cmd-click dispatch').toBe(nativeBeforeReorderClick)
+    pendingOrderBeforePush = await orderShown(page)
+    const secondGroupId = await page.evaluate(
+      ([a, b]) => {
+        const ids = (window as any).__items.map((item: any) => item.id) as string[]
+        return ids.indexOf(a) > ids.indexOf(b) ? a : b
+      },
+      [newer.id, older.id] as const,
+    )
+    await page.locator(`.column:not(.hidden) .container[data-item-id="${secondGroupId}"] .button.index`).click({ modifiers: ['Meta'] })
+  } finally {
+    await releaseTimer(page, true)
+  }
+  await expect.poll(() => orderShown(page), { message: 'user reorder moved second #e2e_steps item up' }).not.toBe(pendingOrderBeforePush)
+  await settled(page)
+  const afterImmediateReorder = await places(page)
+  expect(afterImmediateReorder.keys.indexOf(afterImmediateReorder.at), 'immediate user reorder pushed right after launchAt').toBe(afterImmediateReorder.keys.indexOf(launchAt.at) + 1)
+  await page.goBack()
+  await expect.poll(async () => (({ at, state }) => [at, state.orderHash])(await places(page)), { message: 'Back reaches launchAt with flushed pending remote orderHash' }).toEqual([launchAt.at, pendingOrderBeforePush])
+  await restoreDone(page)
+
+  // PENDING TYPING SETTLED EARLY BY A REMOTE CHANGE: hold the 500 ms debounce timer to exclude
+  // ordinary expiry, proving only the remote change settled the typed query under user origin
+  await focusMindboxInPlace(page)
+  await holdTimer(page, 500)
+  try {
+    await page.keyboard.insertText(' remote_typed')
+    expect(await page.evaluate(() => [!!(window as any)._editor_change_pending, ((window as any).__due_hold?.size ?? 0) > 0]), 'premise: typed suffix is held in 500 ms debounce').toEqual([true, true])
+    await remote()
+    await expect.poll(() => page.evaluate(() => history.state.editorText), { message: 'remote change settled held typed query before debounce could fire', timeout: 15_000 }).toBe('#e2e_steps remote_typed')
+  } finally {
+    await releaseTimer(page, true)
+  }
+  await settled(page)
+  const remoteTyped = await places(page)
+  expect([remoteTyped.keys.indexOf(remoteTyped.at), remoteTyped.state.final], 'typed query settled by remote change pushed as user entry right after launchAt').toEqual([remoteTyped.keys.indexOf(launchAt.at) + 1, false])
+  await blur(page)
+  await page.goBack()
+  await expect.poll(async () => (({ at, state }) => [at, state.editorText, state.final])(await places(page)), { message: 'Back returns to launchAt final entry' }).toEqual([launchAt.at, '#e2e_steps', true])
+
   for (const doc of [missing, gone, newer, older, fixture]) await doc.delete()
 })
 

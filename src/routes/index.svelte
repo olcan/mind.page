@@ -479,7 +479,7 @@
     Object.defineProperty(window, '_primary', { get: () => primary })
     Object.defineProperty(window, '_history', { get: () => sessionStateHistory.toArray() }) // sparse, by index
     Object.defineProperty(window, '_history_index', { get: () => sessionStateHistoryIndex })
-    Object.defineProperty(window, '_history_update_pending', { get: () => historyUpdatePending || stopWork.length > 0 }) // the scroll listener's write, or any kept through a stop's return (tests)
+    Object.defineProperty(window, '_history_update_pending', { get: () => historyUpdatePending || pendingHistory.hasPending() || stopWork.length > 0 }) // the scroll listener's write, a pending remote reorder write, or any kept through a stop's return (tests)
     Object.defineProperty(window, '_popstate_scroll_pending', { get: () => popStateScrollPending }) // a traversal's restore has yet to scroll (tests)
     Object.defineProperty(window, '_editor_change_pending', { get: () => editorChangePending }) // the query's debounce (tests)
     Object.defineProperty(window, '_mindbox_history', { get: () => sessionHistory })
@@ -2664,14 +2664,28 @@
     if (scrollBackPending) return true
     if (historyOffEntry()) return false // the browser's previous position is not the session's previous entry
     const entry = (i: number) => sessionStateHistory.get(i)
-    const current = entry(sessionStateHistoryIndex)
+    const current = currentOwnedView() ?? entry(sessionStateHistoryIndex)
     const previous = entry(sessionStateHistoryIndex - 1)
     if (!current?.scrolledToTop || !scrolledToTop()) return false // only the undo of an Up, at its top
     if (!previous || (previous.editorText || '') != (current.editorText || '')) return false
     if ((editorText || '') != (current.editorText || '')) return false // a query typed, not yet in the entry
-    const previousTop = headerdiv ? adjustedScrollPosition(previous, pageTop()) : previous.scrollPosition
+    const heldPrevious = uncommittedRestores.peekFor({
+      unsettled: historyUnsettled(),
+      positionUnknown,
+      owner: historyOwner,
+      run: sessionRun,
+      index: sessionStateHistoryIndex - 1,
+      key: isClient ? previousHistoryKey() : null,
+      browserState: previous,
+    })
+    const previousScroll = heldPrevious
+      ? { scrollPosition: heldPrevious.scrollPosition, scrollBase: heldPrevious.scrollBase }
+      : previous
+    const previousTop = headerdiv ? adjustedScrollPosition(previousScroll, pageTop()) : previousScroll.scrollPosition
     if (!((previousTop ?? -Infinity) > scroller.scrollTop + 2)) return false
     noteReaderScroll()
+    pendingHistory.flush(liveScrollDeparture)
+    pendingHistory.cancel()
     scrollBackPending = true
     scrollBackTimer = setTimeout(() => (scrollBackPending = false), 1000)
     history.back()
@@ -2691,7 +2705,7 @@
   // from the current entry's, the test scrollBackWithHistory makes: its own layout scrolls to its target
   // when it settles; a re-rank's pending debounce is no typed query). Returns whether it scrolled
   function scrollToTargetWithHistory() {
-    const entry = sessionStateHistory.get(sessionStateHistoryIndex)
+    const entry = currentOwnedView() ?? sessionStateHistory.get(sessionStateHistoryIndex)
     if ((editorText || '') != (entry?.editorText || '')) return false
     const y = targetScrollPosition()
     // a destination that is the position (a short view: the in-view rule's lower band and the destination's
@@ -3502,12 +3516,15 @@
   function pushState(state) {
     // console.debug('pushState', state)
     if (historyUnsettled()) return
+    if (!positionUnknown && !fragmentPosition) pendingHistory.flush(liveScrollDeparture)
+    pendingHistory.cancel()
     if (!selectingNativeTap && !launchStateOnEditorChange && window['_launch_fragment_done'] === true) pushController.onNavigation()
     // a navigation from a position that holds no entry of the notebook's (onPopState) starts a new run of
     // entries: how far the position is from the entries held is not known, and the browser drops whatever
     // lay ahead of it
     if (positionUnknown) {
       sessionStateHistory = new SessionEntries()
+      uncommittedRestores.clear()
       sessionStateHistoryIndex = -1
       sessionRun = Date.now()
       positionUnknown = false
@@ -3520,6 +3537,7 @@
     state.owner = historyOwner
     state.run = sessionRun
     sessionStateHistory.truncate(state.index)
+    uncommittedRestores.truncate(state.index)
     // the launch's first view is gone with the branch this push drops (its index in its run, or one before
     // it): the entry now at that index is another one, and a re-ranking there is that entry's own (review 0
     // of reload_rerank: Back from the reloaded list onto a tag's view and a click on the tag's own label
@@ -3535,6 +3553,8 @@
     if (occupy) history.replaceState(state, state.editorText || '(clear)', urlForState(state))
     else history.pushState(state, state.editorText || '(clear)', urlForState(state))
     sessionEntryKey = historyKey() // the browser is on the session's entry (see onPopState, the stop)
+    if (displayedView && displayedView.editorText === state.editorText) noteDisplayedView(state.editorText, displayedView.orderHash)
+    else displayedView = null
     sessionStateHistory.set(state.index, _.cloneDeep(history.state))
     sessionStateHistory = sessionStateHistory // trigger svelte update
     cancelPopStateScroll() // a new entry supersedes any pending traversal scroll restore
@@ -3547,16 +3567,26 @@
   // dropped, and the return left the live position with the old one saved (review 6 of scroll_history); kept
   // for the HELD entry's index, an update of a view shown since (a query changed during the return, then
   // scrolled or shown more of) was dropped once that query's entry was pushed (review 7)
-  function updateState(update, view = viewEntry()) {
+  function updateState(update, view = viewEntry(), passive = false) {
     if (launchKeeps()) return // nothing of the launch's temporary first view is written on the entry it keeps (see launchQueryPending)
     const write = () => {
-      if (sessionStateHistoryIndex === view.index && sessionRun === view.run) replaceState(updatedEntry(currentState(), update))
+      if (sessionStateHistoryIndex === view.index && sessionRun === view.run) replaceState(updatedEntry(currentState(), update), false, passive)
     }
     if (returning()) stopWork.push(write)
     else write()
   }
 
-  function replaceState(state, skip_reset = false) {
+  function commitHistoryEntry(entry: HistoryEntry, foreignAttached = false) {
+    const live = foreignAttached ? null : ownState()
+    const next = live ? preserveForeignKeys(live, entry) : entry
+    history.replaceState(next, next.editorText || '(clear)', urlForState(next))
+    uncommittedRestores.delete(next.index)
+    sessionEntryKey = historyKey() // the browser is on the session's entry (see onPopState, the stop)
+    sessionStateHistory.set(next.index, _.cloneDeep(history.state))
+    sessionStateHistory = sessionStateHistory // trigger svelte update
+  }
+
+  function replaceState(state, skip_reset = false, passive = false) {
     // console.debug('replaceState', state)
     if (historyOffEntry()) return // nothing of the session's is stamped on a position that is not its entry's
     state.index = sessionStateHistoryIndex // the entry the session is on, under this notebook (see pushState)
@@ -3567,10 +3597,20 @@
     // note we can not go back to first entry since that could be chrome://newtab, about:blank, etc
     // note we disabled this since it is not clear we can guarantee that the history is on same app/domain
     // if (state.index == 0 && history.length > 2 && !skip_reset) history.go(-history.length + 2)
-    history.replaceState(state, state.editorText || '(clear)', urlForState(state))
-    sessionEntryKey = historyKey() // the browser is on the session's entry (see onPopState, the stop)
-    sessionStateHistory.set(state.index, _.cloneDeep(history.state))
-    sessionStateHistory = sessionStateHistory // trigger svelte update
+    try {
+      commitHistoryEntry(state)
+      pendingHistory.cancel()
+    } catch (e) {
+      if (passive && isHistoryRateLimitError(e)) {
+        if (pendingHistory.noteRefused(state, e)) {
+          const pos = readHistoryPosition()
+          const active = pendingHistory.current(pos)
+          if (active) uncommittedRestores.record(pos, active, pendingHistory.currentBase(pos) ?? undefined, true)
+        }
+        return
+      }
+      throw e
+    }
   }
 
   // NOTE: Invoke onEditorChange only editor text and/or item content has changed.
@@ -3595,11 +3635,20 @@
   // the browser's state when it is this notebook's entry: null for any other (and after a native fragment
   // navigation, which leaves none)
   const ownState = () => (ownEntry(history.state, historyOwner) ? history.state : null)
-  // the current entry's state as the base of a write: the browser's when it is this notebook's, else the
-  // session's copy, never another state as it is found (the scroll listener, the scroll shortcuts and the
-  // shown count's write copy the whole base into what they write)
+  // the current entry's state as the base of a write: the pending passive proposal when current, else the
+  // browser's when it is this notebook's, else the session's copy, never another state as it is found (the
+  // scroll listener, the scroll shortcuts and the shown count's write copy the whole base into what they write)
+  const currentOwnedView = (): HistoryEntry | null => {
+    const pending = pendingHistory.current()
+    if (pending) return pending
+    const live = ownState()
+    if (!live) return null
+    if (historyOffEntry() || live.run !== sessionRun || live.index !== sessionStateHistoryIndex) return live
+    const held = uncommittedRestores.readFor(readHistoryPosition())
+    return currentHistoryView(null, live, held)
+  }
   const currentState = () =>
-    ownState() ?? sessionStateHistory.get(sessionStateHistoryIndex) ?? { index: sessionStateHistoryIndex, editorText: '' }
+    currentOwnedView() ?? sessionStateHistory.get(sessionStateHistoryIndex) ?? { index: sessionStateHistoryIndex, editorText: '' }
   // the identity of the entry the page was created on (its owner, run and index), kept to tell whether the
   // browser has moved since (compared, never used), and whether a traversal arrived before the page could
   // apply it (onPopState, initialize)
@@ -3622,8 +3671,40 @@
   // its own kept entry); the position the page was created on; and the return of a stop that is on its way
   // (`key`: where to, `forward`: the side of the held position the browser landed on, `since`: when asked)
   const historyKey = (): string | null => window['navigation']?.currentEntry?.key ?? null
+  const previousHistoryKey = (): string | null => previousEntryKey(window['navigation'])
   const launchKey = isClient ? historyKey() : null
   let sessionEntryKey: string | null = null
+  const readHistoryPosition = (): HistoryPosition => ({
+    unsettled: historyUnsettled(),
+    positionUnknown,
+    owner: historyOwner,
+    run: sessionRun,
+    index: sessionStateHistoryIndex,
+    key: isClient ? historyKey() : null,
+    browserState: isClient ? history.state : null,
+  })
+  const uncommittedRestores = new UncommittedRestores()
+  const liveScrollDeparture = (): Partial<HistoryEntry> | undefined =>
+    headerScrolled && !popStateScrollPending ? scrollStamp(scroller.scrollTop) : undefined
+  let displayedView: DisplayedView | null = null
+  function noteDisplayedView(text: string, orderHash: string) {
+    if (historyOffEntry()) return
+    displayedView = {
+      owner: historyOwner,
+      run: sessionRun,
+      index: sessionStateHistoryIndex,
+      key: isClient ? historyKey() : null,
+      editorText: text,
+      orderHash,
+    }
+  }
+  const pendingHistory = createPendingHistoryWriter({
+    setTimer: (fn, ms) => setTimeout(fn, ms),
+    clearTimer: id => clearTimeout(id as ReturnType<typeof setTimeout>),
+    readPosition: readHistoryPosition,
+    commit: entry => commitHistoryEntry(entry, true),
+    onRateLimitWarn: err => console.warn('history.replaceState rate-limited; deferring passive update', err),
+  })
   let stopPending: { key: string; forward: boolean; since: number } | null = null
   // the history writes asked for while a return is on its way, in order: the editor's push-or-replace
   // decision (onEditorChange) and the updates of the held entry (updateState). They are the HELD ENTRY's:
@@ -3927,7 +4008,10 @@
     const matchIdx = targetItem.matchingTerms?.indexOf(oldLower) ?? -1
     if (matchIdx >= 0) targetItem.matchingTerms[matchIdx] = newLower
     notifyMindboxListeners('_on_change')
-    updateState({ editorText: to })
+    if (displayedMatchesPosition(displayedView, readHistoryPosition()) && displayedView?.editorText === from) {
+      displayedView = { ...displayedView, editorText: to }
+    }
+    updateState({ editorText: to }, viewEntry(), true)
     notifyMindboxListeners('_on_search')
     return true
   }
@@ -3937,7 +4021,7 @@
     return e?.item && e.deephash === item.deephash && e.version === item.version ? e.item : item
   }
 
-  function onEditorChange(text: string, keep_times?: boolean) {
+  function onEditorChange(text: string, keep_times?: boolean, remote = false) {
     // console.debug('onEditorChange', text, keep_times)
     if (ignoreEditorChanges) return
     if (channelStepCarried) forgetMindboxRestore()
@@ -3983,6 +4067,8 @@
         editorText.trim() == (sessionStateHistory.get(0)?.editorText.trim() ?? '')
       ) {
         scrollToTopOnPopState = true
+        pendingHistory.flush(liveScrollDeparture)
+        pendingHistory.cancel()
         history.go(-sessionStateHistoryIndex)
         return
       }
@@ -4619,7 +4705,7 @@
         lastEditorChangeTime = 0
         if (typedInput) editorChangeInput = editorText
         restartTextModified = editorTextModified
-        return onEditorChange(editorText, keep_times)
+        return onEditorChange(editorText, keep_times, remote)
       }
 
       // enforce minimal hide index
@@ -4762,10 +4848,14 @@
     // debounce, review 3). Its WRITE comes after, below: none when the view equals the entry's, at once
     // otherwise, and at the return while a stop's return is on its way (stopWork). Nothing else of the temporary
     // first view is written while the entry is kept (see launchQueryPending)
-    if (launchQueryKept && (input || launchQueryReplaced) && !launchStateOnEditorChange) launchQueryKept = false
-    if (!ignoreStateOnEditorChange && !launchKeeps()) {
+    const launchWasKept = launchQueryKept && (input || launchQueryReplaced) && !launchStateOnEditorChange
+    if (launchWasKept) launchQueryKept = false
+    const orderHash = hash(items.map(item => item.id).join())
+    try {
+    if (ignoreStateOnEditorChange && !launchKeeps()) {
+      noteDisplayedView(editorText, orderHash)
+    } else if (!ignoreStateOnEditorChange && !launchKeeps()) {
       // update history, replace unless current state is final (from tag click)
-      const orderHash = hash(items.map(item => item.id).join())
       // the view as it is now, and how it asks to be written (a tag click and the like force a new entry)
       const text = editorText
       const force = forceNewStateOnEditorChange
@@ -4810,10 +4900,17 @@
           intro?: boolean
         } | null = positionUnknown
           ? (sessionStateHistory.get(sessionStateHistoryIndex) ?? { editorText: '' }) // none held yet: the launch's first view
-          : ownState()
+          : currentOwnedView()
+        // compare against the actual view shown before this action (independent of an armed timer
+        // and of the committed browser/session copies) so a same-order click after Back restore or
+        // after retry exhaustion does not push and discard Forward
+        const compare =
+          !launch && !fragmentPosition && !positionUnknown && !launchWasKept && displayedMatchesPosition(displayedView, readHistoryPosition())
+            ? displayedView
+            : shown
         // (a native fragment's own position is written whatever the view shown: an alias of the item shown names
         // the same query and order, and the position is its entry all the same, see onPopState)
-        if (text != shown?.editorText || orderHash != shown?.orderHash || fragmentPosition) {
+        if (text != compare?.editorText || orderHash != compare?.orderHash || fragmentPosition) {
           // need to update history
           // console.debug(history.state.final ? "push" : "replace", state);
           // A STEP IS THE USER'S (the owner, 2026-11-19: "changes that are not triggered by a user action should
@@ -4867,9 +4964,27 @@
             // launch's first write, a new run) there is none. Until 2026-11-19 the launch's take-over of an
             // entry whose order differs wrote its whole view, and dropped the two
             const own = shown ? { final: !!shown.final, intro: shown.intro ?? next.intro, ...(shown.scrolledToTop === undefined ? {} : { scrolledToTop: shown.scrolledToTop }) } : {}
-            replaceState(mode == 'replace' ? next : { ...next, ...own })
+            const proposed = mode == 'replace' ? next : { ...next, ...own }
+            const passive = !input && !launch && mode == 'update'
+            if (remote && passive && same && !historyOffEntry() && !!shown) {
+              const entry = {
+                ...proposed,
+                index: sessionStateHistoryIndex,
+                owner: historyOwner,
+                run: sessionRun,
+                ...(sessionStateHistoryIndex == 0 ? { intro: true } : {}),
+              } as HistoryEntry
+              if (pendingHistory.schedule(entry)) {
+                const pos = readHistoryPosition()
+                const active = pendingHistory.current(pos)
+                if (active) uncommittedRestores.record(pos, active, pendingHistory.currentBase(pos) ?? undefined, true)
+              }
+            } else {
+              replaceState(proposed, false, passive)
+            }
           }
         }
+        noteDisplayedView(text, orderHash)
         // the entry of the launch's first view, whatever the launch did to it (none where it could write none:
         // a traversal while the page was starting has the browser on another position; none once the
         // address's query is written over it, which is no first view: a user's re-ranking there is a step, as
@@ -4892,11 +5007,13 @@
         })
       } else record()
     }
-    forceNewStateOnEditorChange = false // processed above
-    finalizeStateOnEditorChange = false // processed above
-    replaceStateOnEditorChange = false // processed above
-    ignoreStateOnEditorChange = false // processed above
-    launchStateOnEditorChange = false // processed above
+    } finally {
+      forceNewStateOnEditorChange = false // processed above
+      finalizeStateOnEditorChange = false // processed above
+      replaceStateOnEditorChange = false // processed above
+      ignoreStateOnEditorChange = false // processed above
+      launchStateOnEditorChange = false // processed above
+    }
 
     // invoke _on_search on all _listen items, but only if editor text was modified (i.e. not for ranking changes)
     if (editorTextModified) notifyMindboxListeners('_on_search')
@@ -5231,6 +5348,8 @@
     clearTimeout(scrollBackTimer)
     readonly = (anonymous && !admin) || (fixed && sharer != user?.uid)
     if (!initialized) {
+      pendingHistory.cancel()
+      displayedView = null
       // the browser has ALREADY moved (Back or Forward while the page starts; a restored tab can send a
       // popstate too): noted, and applied once the page can show an entry (initialize). Until 2026-11-17
       // this returned and nothing followed: the session stayed on the entry left, and its next write went
@@ -5246,6 +5365,8 @@
     const toTop = scrollToTopOnPopState
     scrollToTopOnPopState = false
     if (!e?.state) {
+      pendingHistory.cancel()
+      displayedView = null
       url_fragment = null // the launch's fragment, when still pending, is superseded (see below)
       const kept = launchQueryKept // (the entry a launch kept is left behind when this navigation's query takes the position: below)
       launchQueryKept = false
@@ -5286,6 +5407,7 @@
 
     // note hash changes seem to produce a history entry with a numeric 'id', that then gets popped when user goes back, so we handle this by decrementing history index and replacing e.state with the state from history; not sure why this happens, could not find official docs on it, may have to do with sapper or svelte but could not confirm. however it seems to work in both chrome and safari
     if (typeof e.state.id != 'undefined' && sessionStateHistoryIndex > 0) {
+      pendingHistory.cancel()
       sessionStateHistoryIndex--
       state = { ...(sessionStateHistory.get(sessionStateHistoryIndex) ?? { index: sessionStateHistoryIndex, editorText: '' }) }
       replaceState(state, true /* skip reset while popping */)
@@ -5327,6 +5449,7 @@
         // notebook's own entries, and a stop there would keep Back from the entries before it
         const landed = historyKey()
         const stop = marker && e.state.fragment === true ? null : stopReturn(window['navigation']?.entries() ?? null, landed, sessionEntryKey)
+        const heldPending = pendingHistory.takeFor(historyOwner, sessionRun, sessionStateHistoryIndex, sessionEntryKey)
         if (landed === sessionEntryKey) sessionEntryKey = null // what that position held has been replaced
         // a landing while an earlier return is still on its way: the new attempt takes its place (the writes
         // kept are the held entry's all the same). Where none is made, ANOTHER NAVIGATION HAS TAKEN OVER, as at
@@ -5336,6 +5459,7 @@
         if (!stop) retireReturn()
         else {
           stopView ??= { run: sessionRun, index: sessionStateHistoryIndex } // the held entry's view, until an edit is kept
+          if (heldPending) stopWork.push(() => void pendingHistory.resume(heldPending))
           const attempt = (stopPending = { ...stop, since: Date.now() })
           const failed = () => refuseReturn(attempt)
           try {
@@ -5376,11 +5500,14 @@
         stopView = null
         noteStop(returned.forward)
       }
+      pendingHistory.cancel()
+      displayedView = null
       // an entry of another run of the notebook's (numbered before a launch on a state that was not its own,
       // or before a navigation from a position that held none): the session moves to that run, and holds
       // nothing of the one it leaves, whose distances from this one are not known
       if (e.state.run != sessionRun) {
         sessionStateHistory = new SessionEntries()
+        uncommittedRestores.clear()
         sessionRun = e.state.run
       }
       // this notebook's entry that the session does not hold as the browser does is TAKEN as the browser
@@ -5414,6 +5541,16 @@
     // note we could be going back or forward w/ jumps allowed
     sessionStateHistoryIndex = state.index
     sessionEntryKey = historyKey() // the browser is on the session's entry (the stop, above)
+    const heldRestore = uncommittedRestores.readFor({
+      unsettled: historyUnsettled(),
+      positionUnknown,
+      owner: historyOwner,
+      run: sessionRun,
+      index: state.index,
+      key: sessionEntryKey,
+      browserState: state,
+    })
+    if (heldRestore) state = { ...state, ...heldRestore }
 
     // restore intro mode for narration
     intro = state.intro
@@ -5675,8 +5812,11 @@
       onFail?.()
     }, RELOAD_OVERLAY_MS)
     try {
+      if (!signingOut && !signedOut) pendingHistory.flush(liveScrollDeparture)
+      pendingHistory.cancel()
       location.reload()
     } catch (e) {
+      pendingHistory.cancel()
       clearTimeout(reloadingTimer)
       reloading = reloading_after_restore = false
       if (ios || android) try { sessionStorage.removeItem(PASSIVE_RELOAD_FOCUS_KEY) } catch {}
@@ -6707,6 +6847,9 @@
     if (useNativeShellUi) cancelWaitingNativeSignIn()
     if (window.sessionStorage.getItem('mindpage_signin_pending')) console.warn('signing out while signin pending ...')
     signingOut = true
+    pendingHistory.resetAccount()
+    uncommittedRestores.clear()
+    displayedView = null
     wakeTrial?.clear()
     shiftHost?.active?.onAccountChange()
     pushController.onSignOut()
@@ -7176,6 +7319,9 @@
     wakeTrial?.clear()
     pushController.onPageDeparture()
     shiftHost?.active?.destroy()
+    pendingHistory.resetAccount()
+    uncommittedRestores.clear()
+    displayedView = null
     syncSign.destroy()
     tapCue.destroy()
     syncInSyncUnsub?.()
@@ -8327,7 +8473,7 @@
           !signingOut && !signedOut && !reloading && !reloading_after_restore && !nativeNeedsReload &&
           !isNativeGuarded() && !pageRecovering() && !recoveryPrompt && !clearingFirestoreCache &&
           !firestore_shutdown_prompted && !ingressStopped && !(window as unknown as RelayWindowLike)._notification_account_left)) return 'route_ready'
-      if (historyUnsettled() || scrollBackPending || popStateScrollPending || historyUpdatePending || stopPending || editorChangePending || launchQueryKept) return 'route_hist'
+      if (historyUnsettled() || scrollBackPending || popStateScrollPending || historyUpdatePending || pendingHistory.hasPending() || stopPending || editorChangePending || launchQueryKept) return 'route_hist'
       const held = removeZWSP(currentState().editorText ?? ''), box = textArea(-1)
       return !items.some(item => item.editing || item.composing) && removeZWSP(editorText) === held && (!box || removeZWSP(box.value) === held) ? null : 'route_draft'
     }
@@ -11989,7 +12135,7 @@
     textArea(-1)?.blur()
     forgetMindboxRestore()
     if (!isSelected(item)) {
-      if (headerScrolled && !popStateScrollPending) updateState(scrollStamp(scroller.scrollTop))
+      if (userInput() && headerScrolled && !popStateScrollPending) updateState(scrollStamp(scroller.scrollTop))
       forceNewStateOnEditorChange = true // a new entry, like a tag's click
       finalizeStateOnEditorChange = true // kept by a reload and by a query typed afterwards
       tick().then(() => editor.setSelection(editorText.length, editorText.length))
@@ -12392,10 +12538,16 @@
     // 0-2, B2: a delayed clearing forgot a departure the page returned from within the write's 250 ms, and
     // a remembered index was reset by a later Up while the entry survived). Not while a traversal's restore
     // is pending: the page still shows the departed view under the destination's index
-    const scrolledEntry = sessionStateHistory.get(sessionStateHistoryIndex)
+    const scrolledEntry = currentOwnedView() ?? sessionStateHistory.get(sessionStateHistoryIndex)
     const popStateReaderMoved = popStateEarlySeq !== null && readerScrollSeq !== popStateEarlySeq
     if ((!popStateScrollPending || popStateReaderMoved) && scrolledEntry?.scrolledToTop && !atTop)
-      updateState({ scrolledToTop: false })
+      updateState({ scrolledToTop: false }, viewEntry(), true)
+    const pendingScroll = pendingHistory.current()
+    if (headerScrolled && !popStateScrollPending && pendingScroll) {
+      const stamp = scrollStamp(scroller.scrollTop)
+      pendingHistory.updateScroll(stamp)
+      if (pendingScroll.editorText === ownState()?.editorText) uncommittedRestores.updateScroll(readHistoryPosition(), stamp)
+    }
     // (no write is ARMED for a launch's temporary first view: the entry it keeps holds its own position until
     // the launch's query or the user's write is recorded there. Checked only when the timer fired, a scroll of
     // the temporary view was stored on the kept entry once a keystroke had ended the keep: review 2 of
@@ -12407,8 +12559,9 @@
       const armed = (historyUpdateView = viewEntry())
       historyUpdateTimer = setTimeout(() => {
         historyUpdatePending = false
+        if (popStateScrollPending && popStateEarlySeq === null) return
         // console.debug("updating history.state.scrollPosition", document.body.scrollTop);
-        updateState(scrollStamp(scroller.scrollTop), armed) // dropped when the view changed under the timer
+        updateState(scrollStamp(scroller.scrollTop), armed, true) // dropped when the view changed under the timer
       }, 250)
     }
   }
@@ -12854,7 +13007,7 @@
     stepRecentWalkBack,
     type RecentWalk,
   } from '../recent_descendant'
-  import { SessionEntries, adjustedScrollPosition, decodedFragment, launchAnchor, launchIdentity, ownEntry, startupPlace, stopReturn, updatedEntry, INPUT_EVENTS, inputActive, channelMessageActive, launchQuery, writeMode } from '../history_entries'
+  import { SessionEntries, UncommittedRestores, adjustedScrollPosition, createPendingHistoryWriter, currentHistoryView, decodedFragment, displayedMatchesPosition, isHistoryRateLimitError, launchAnchor, launchIdentity, ownEntry, preserveForeignKeys, previousEntryKey, startupPlace, stopReturn, updatedEntry, INPUT_EVENTS, inputActive, channelMessageActive, launchQuery, writeMode, type DisplayedView, type HistoryEntry, type HistoryPosition } from '../history_entries'
   import {
     NOTIFICATION_CLICK_TYPE,
     attachNotificationRelayHandshake,
@@ -14060,6 +14213,9 @@
     // [0, 1, 3]; review 3: an older run's query at the same index and address taken for the entry left,
     // and a cleared position renumbered and followed by its address's query, the entry left gone), and the
     // position is applied once the page is initialized (below)
+    pendingHistory.resetAccount()
+    uncommittedRestores.clear()
+    displayedView = null
     historyOwner = [admin ? 'admin' : '', user?.uid ?? '', fixed ? `${sharer}/${shared_key}` : ''].join('|')
     const place = startupPlace(historyOwner, launchEntry, history.state, popStateDeferred)
     sessionStateHistoryIndex = place.index
@@ -14696,6 +14852,9 @@
             invalidateKeys: () => invalidateKeyState('external auth transition'),
             onAccountLeft: () => {
               clearDeleteHolds()
+              pendingHistory.resetAccount()
+              uncommittedRestores.clear()
+              displayedView = null
               wakeTrial?.clear()
               if (confirmedUid === PUBLISHER_UID) pushController.onAccountDeparture()
               const leavePublisher = !ownCaretLeft && confirmedUid === PUBLISHER_UID
@@ -15303,7 +15462,7 @@
                     // console.debug('adding item', item.name)
                     lastEditorChangeTime = 0 // disable debounce even if editor focused
                     // hideIndex++; // show one more item (skip this for remote add)
-                    onEditorChange(editorText) // integrate new item at index 0
+                    onEditorChange(editorText, undefined, true) // integrate new item at index 0
                     if (deletedSavedIds.size > 0) deletedSavedIds.delete(doc.id)
                     requestHiddenCleanup() // an arriving owner can un-orphan a retained store
                     releaseFixedRemovalHold(doc.id, releaseSeq)
@@ -15350,7 +15509,7 @@
                     indexFromId = new Map<string, number>()
                     items.forEach((item, index) => indexFromId.set(item.id, (item.index = index)))
                     lastEditorChangeTime = 0 // disable debounce even if editor focused
-                    onEditorChange(editorText) // deletion can affect ordering (e.g. due to missingTags)
+                    onEditorChange(editorText, undefined, true) // deletion can affect ordering (e.g. due to missingTags)
                     deletedItems.unshift({
                       time: item.savedTime,
                       attr: _.cloneDeep(item.savedAttr),
@@ -15432,7 +15591,7 @@
                     if (item.editing) applyRemoteToOpenEditor(item, baseText)
 
                     lastEditorChangeTime = 0 // disable debounce even if editor focused
-                    onEditorChange(editorText) // item time/text has changed
+                    onEditorChange(editorText, undefined, true) // item time/text has changed
                     if (shiftStamp) shiftHost?.active?.afterRemoteStamp(shiftStamp)
                     // reset preview hash to prevent warning when previews are synced across tabs
                     delete item.local_store?._preview_hash
@@ -16281,6 +16440,8 @@
       // note disabling for now due to target item getting scrolled out of view undesirably
       // scrollToTopOnPopState = true
       skipScrollForPopState = true
+      pendingHistory.flush(liveScrollDeparture)
+      pendingHistory.cancel()
       history.go(delta) // the link's own distance (SessionEntries.links)
     }
   }
@@ -18093,6 +18254,7 @@
   }}
   on:pagehide={e => { pageReturn.onPageHide(e.persisted); if (pageReturn.hasPendingHide()) syncSign.onRecovery(); updateSyncSign(); updateTapCue() }}
   on:pagehide={dropUnsavedNotice}
+  on:pagehide={() => pendingHistory.cancel()}
   on:pagehide={retireReturn}
   on:pagehide={endStopNote}
   on:pagehide={endRecentWalk}

@@ -1,21 +1,36 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { expect, test } from '@playwright/test'
+import { preserveExpandedHideIndex } from '../../src/hide_index.js'
 
 import {
   INPUT_EVENTS,
+  PASSIVE_HISTORY_DELAY_MS,
+  PASSIVE_HISTORY_RETRY_MS,
   SessionEntries,
+  UncommittedRestores,
   adjustedScrollPosition,
   channelMessageActive,
+  createPendingHistoryWriter,
+  currentHistoryView,
   decodedFragment,
+  displayedMatchesPosition,
+  entryBase,
   inputActive,
+  preserveForeignKeys,
+  previousEntryKey,
+  isHistoryRateLimitError,
   launchAnchor,
   launchQuery,
   launchIdentity,
   ownEntry,
+  pendingMatchesPosition,
   startupPlace,
   stopReturn,
   updatedEntry,
   writeMode,
   type HistoryEntry,
+  type HistoryPosition,
   type WriteAsk,
   type WriteMode,
 } from '../../src/history_entries.js'
@@ -380,4 +395,1284 @@ test('a relayed channel message is a trusted BroadcastChannel message in dispatc
   } finally {
     ch.close()
   }
+})
+
+// CONTROLLED-TIME TESTS FOR PASSIVE REMOTE REORDER COALESCING AND REFUSAL CONTAINMENT
+type FakeTimer = { id: number; at: number; fn: () => void; cancelled: boolean }
+function makeFakeClock() {
+  let now = 0
+  let nextId = 1
+  const timers: FakeTimer[] = []
+  return {
+    now: () => now,
+    setTimer: (fn: () => void, ms: number) => {
+      const t: FakeTimer = { id: nextId++, at: now + ms, fn, cancelled: false }
+      timers.push(t)
+      return t
+    },
+    clearTimer: (handle: unknown) => {
+      ;(handle as FakeTimer).cancelled = true
+    },
+    advance: (ms: number) => {
+      const target = now + ms
+      while (true) {
+        const due = timers.filter(t => !t.cancelled && t.at <= target).sort((a, b) => a.at - b.at || a.id - b.id)[0]
+        if (!due) break
+        due.cancelled = true
+        now = due.at
+        due.fn()
+      }
+      now = target
+    },
+    pendingCount: () => timers.filter(t => !t.cancelled).length,
+  }
+}
+
+test('isHistoryRateLimitError matches only browser history rate-limit SecurityError, never other SecurityError or other errors', () => {
+  expect(isHistoryRateLimitError(new DOMException('Attempt to use history.replaceState() more than 100 times per 10 seconds', 'SecurityError'))).toBe(true)
+  expect(isHistoryRateLimitError(new DOMException('Attempt to use history.pushState() more than 100 times per 10 seconds', 'SecurityError'))).toBe(true)
+  expect(isHistoryRateLimitError(new DOMException('Too many calls to Location or History APIs within a short timeframe.', 'SecurityError'))).toBe(true)
+  // other SecurityError causes (cross-origin URL) and non-SecurityError throws must propagate
+  expect(isHistoryRateLimitError(new DOMException("Failed to execute 'replaceState' on 'History': A history state object with URL 'https://other.example/' cannot be created in a document with origin 'https://mind.page'.", 'SecurityError'))).toBe(false)
+  expect(isHistoryRateLimitError(new DOMException('Attempt to use history.replaceState() to change the URL origin', 'SecurityError'))).toBe(false)
+  expect(isHistoryRateLimitError(new DOMException('Blocked operation: more than 100 times per 10 seconds', 'SecurityError'))).toBe(false)
+  expect(isHistoryRateLimitError(new DOMException('Cross-origin: Attempt to use history.replaceState() more than 100 times per 10 seconds', 'SecurityError'))).toBe(false)
+  expect(isHistoryRateLimitError(new DOMException('could not be cloned', 'DataCloneError'))).toBe(false)
+  expect(isHistoryRateLimitError(new TypeError('more than 100 times per 10 seconds'))).toBe(false)
+  expect(isHistoryRateLimitError(null)).toBe(false)
+  expect(isHistoryRateLimitError('SecurityError')).toBe(false)
+})
+
+test('pending history writer coalesces overlapping bursts on a non-restarting 250 ms timer, exposes pending base, and flushes on departure', () => {
+  const clock = makeFakeClock()
+  let browserState: unknown = entry(2, '#q', { orderHash: 'h0', final: true, scrollPosition: 400, hideIndex: 10 })
+  let pos: HistoryPosition = { unsettled: false, positionUnknown: false, owner: OWNER, run: 1, index: 2, key: 'k2', browserState }
+  const committed: HistoryEntry[] = []
+  const warns: unknown[] = []
+  const writer = createPendingHistoryWriter({
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    readPosition: () => ({ ...pos, browserState }),
+    commit: e => {
+      browserState = { ...e }
+      committed.push(e)
+    },
+    onRateLimitWarn: err => warns.push(err),
+  })
+
+  // First proposal at t=0 starts the 250 ms timer
+  expect(writer.schedule(entry(2, '#q', { orderHash: 'h1', final: true, scrollPosition: 400, hideIndex: 10 }))).toBe(true)
+  expect(writer.hasPending()).toBe(true)
+  expect(writer.current()?.orderHash).toBe('h1')
+  expect(committed).toEqual([])
+
+  // Second overlapping proposal at t=100 replaces payload WITHOUT restarting the timer
+  clock.advance(100)
+  expect(writer.schedule(entry(2, '#q', { orderHash: 'h2', final: true, scrollPosition: 400, hideIndex: 10 }))).toBe(true)
+  expect(writer.current()?.orderHash).toBe('h2')
+  expect(committed).toEqual([])
+
+  // At t=249 still not flushed; at t=250 (150 ms after second proposal) flushes ONCE with latest h2
+  clock.advance(149)
+  expect(committed).toEqual([])
+  clock.advance(1)
+  expect(committed.map(e => e.orderHash)).toEqual(['h2'])
+  expect(writer.hasPending()).toBe(false)
+  expect(writer.current()).toBeNull()
+
+  // New burst after flush starts a fresh timer and can be flushed synchronously before an app departure
+  expect(writer.schedule(entry(2, '#q', { orderHash: 'h3', final: true, scrollPosition: 400, hideIndex: 10 }))).toBe(true)
+  clock.advance(50)
+  expect(writer.flush()).toBe(true)
+  expect(committed.map(e => e.orderHash)).toEqual(['h2', 'h3'])
+  expect(writer.hasPending()).toBe(false)
+  clock.advance(PASSIVE_HISTORY_DELAY_MS * 2)
+  expect(committed.length, 'no duplicate commit after flush').toBe(2)
+  expect(warns).toEqual([])
+})
+
+test('pending history writer validates owner, run, index, browser key and browser state, cancelling stale work', () => {
+  const clock = makeFakeClock()
+  const base = entry(3, '#q', { orderHash: 'h0', final: true })
+  let pos: HistoryPosition = { unsettled: false, positionUnknown: false, owner: OWNER, run: 1, index: 3, key: 'k3', browserState: base }
+  const committed: HistoryEntry[] = []
+  const writer = createPendingHistoryWriter({
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    readPosition: () => pos,
+    commit: e => {
+      pos = { ...pos, browserState: e }
+      committed.push(e)
+    },
+    onRateLimitWarn: () => {},
+  })
+
+  const mismatches: [string, Partial<HistoryPosition>][] = [
+    ['account changed (owner)', { owner: '|bob|' }],
+    ['new run at same index', { run: 2, browserState: { ...base, run: 2 } }],
+    ['moved to another index', { index: 4, browserState: entry(4, '#other') }],
+    ['reused (run, index) on a new browser key', { key: 'k3_reused' }],
+    ['same-slot replacement with another valid query at same owner/run/index/key', { browserState: entry(3, '#other_valid', { orderHash: 'h_other', final: true }) }],
+    ['positionUnknown after traversal to foreign state', { positionUnknown: true }],
+    ['unsettled session', { unsettled: true }],
+    ['live browser state replaced by another account', { browserState: { ...base, owner: '|bob|' } }],
+    ['live browser state replaced by cleared marker', { browserState: { owner: OWNER, unknown: true } }],
+    ['live browser state on another index without Navigation API (WebKit key=null)', { key: null, browserState: entry(2, '#prev') }],
+  ]
+
+  for (const [why, patch] of mismatches) {
+    pos = { unsettled: false, positionUnknown: false, owner: OWNER, run: 1, index: 3, key: patch.key === null ? null : 'k3', browserState: base }
+    expect(writer.schedule(entry(3, '#q', { orderHash: 'h1', final: true })), why).toBe(true)
+    pos = { ...pos, ...patch }
+    expect(writer.current(), `current() rejects ${why}`).toBeNull()
+    expect(writer.hasPending(), `cancelled on mismatch: ${why}`).toBe(false)
+    clock.advance(PASSIVE_HISTORY_DELAY_MS + 10)
+    expect(committed, `never commits stale proposal on ${why}`).toEqual([])
+  }
+
+  // Also test timer firing directly when position drifted without calling current() first
+  pos = { unsettled: false, positionUnknown: false, owner: OWNER, run: 1, index: 3, key: 'k3', browserState: base }
+  writer.schedule(entry(3, '#q', { orderHash: 'h_drift', final: true }))
+  pos = { ...pos, key: 'k3_other' }
+  clock.advance(PASSIVE_HISTORY_DELAY_MS)
+  expect(committed, 'timer callback refuses drifted key').toEqual([])
+  expect(writer.hasPending()).toBe(false)
+
+  // Same-slot replacement pinned beside different-key case: timer callback refuses superseded base
+  pos = { unsettled: false, positionUnknown: false, owner: OWNER, run: 1, index: 3, key: 'k3', browserState: base }
+  writer.schedule(entry(3, '#q', { orderHash: 'h_slot_stale', final: true }))
+  pos = { ...pos, browserState: entry(3, '#replaced_in_same_slot', { orderHash: 'h_replaced', final: true }) }
+  clock.advance(PASSIVE_HISTORY_DELAY_MS)
+  expect(committed, 'timer callback refuses same-slot replacement with superseded base').toEqual([])
+  expect(writer.hasPending()).toBe(false)
+
+  // Delayed flush preserves live router metadata keys omitted by the proposal
+  const withRouter = entry(3, '#q', {
+    orderHash: 'h0',
+    final: true,
+    'sveltekit:history': 7,
+    'sveltekit:states': { view: 'kept' },
+  })
+  pos = { unsettled: false, positionUnknown: false, owner: OWNER, run: 1, index: 3, key: 'k3', browserState: withRouter }
+  expect(writer.schedule(entry(3, '#q', { orderHash: 'h_router', final: true }))).toBe(true)
+  clock.advance(PASSIVE_HISTORY_DELAY_MS)
+  expect(committed.length).toBe(1)
+  expect(committed[0].orderHash).toBe('h_router')
+  expect(committed[0]['sveltekit:history'], 'preserved live router history key').toBe(7)
+  expect(committed[0]['sveltekit:states'], 'preserved live router states key').toEqual({ view: 'kept' })
+  expect(
+    preserveForeignKeys({ ...base, 'sveltekit:history': 3 }, entry(3, '#q', { orderHash: 'h_x' }))['sveltekit:history'],
+  ).toBe(3)
+  committed.length = 0
+
+  // Retry after rate-limit refusal takes live router metadata on every attempt: updated foreign
+  // keys overwrite stale ones, deleted foreign keys are never resurrected, and changed app bases
+  // are still rejected
+  const retryClock = makeFakeClock()
+  let retryLive: HistoryEntry = entry(3, '#q', {
+    orderHash: 'h0',
+    final: true,
+    'sveltekit:history': 1,
+    'sveltekit:states': { view: 'initial' },
+    'router:extra': 'drop-me',
+  })
+  let retryPos: HistoryPosition = {
+    unsettled: false,
+    positionUnknown: false,
+    owner: OWNER,
+    run: 1,
+    index: 3,
+    key: 'k3',
+    browserState: retryLive,
+  }
+  let retryFail = 1
+  const retryCommitted: HistoryEntry[] = []
+  const retryWriter = createPendingHistoryWriter({
+    setTimer: retryClock.setTimer,
+    clearTimer: retryClock.clearTimer,
+    now: retryClock.now,
+    readPosition: () => retryPos,
+    commit: e => {
+      if (retryFail > 0) {
+        retryFail--
+        throw new DOMException('Attempt to use history.replaceState() more than 100 times per 10 seconds', 'SecurityError')
+      }
+      retryCommitted.push(e)
+    },
+    onRateLimitWarn: () => {},
+  })
+  expect(
+    retryWriter.schedule(
+      entry(3, '#q', {
+        orderHash: 'h_retry_router',
+        final: true,
+        'sveltekit:history': 1,
+        'router:extra': 'drop-me',
+      }),
+    ),
+  ).toBe(true)
+  retryClock.advance(PASSIVE_HISTORY_DELAY_MS)
+  expect(retryCommitted.length, 'attempt 1 refused').toBe(0)
+  expect(retryWriter.hasPending(), 'retry armed after refusal').toBe(true)
+  // Mutate foreign keys on live browser state (1 -> 2, delete router:extra) while keeping app base intact
+  retryLive = entry(3, '#q', {
+    orderHash: 'h0',
+    final: true,
+    'sveltekit:history': 2,
+    'sveltekit:states': { view: 'updated' },
+  })
+  retryPos = { ...retryPos, browserState: retryLive }
+  retryClock.advance(PASSIVE_HISTORY_RETRY_MS)
+  expect(retryCommitted.length, 'retry succeeded').toBe(1)
+  expect(retryCommitted[0].orderHash).toBe('h_retry_router')
+  expect(retryCommitted[0]['sveltekit:history'], 'retry took updated live router key 2 (not stale 1)').toBe(2)
+  expect(retryCommitted[0]['sveltekit:states'], 'retry took updated live router states').toEqual({ view: 'updated' })
+  expect(
+    Object.prototype.hasOwnProperty.call(retryCommitted[0], 'router:extra'),
+    'retry did NOT resurrect deleted foreign key',
+  ).toBe(false)
+  // Direct preserveForeignKeys also drops stale foreign keys from proposal and takes current live ones
+  const refreshed = preserveForeignKeys(
+    retryLive,
+    entry(3, '#q', { orderHash: 'h_x', 'sveltekit:history': 1, 'router:extra': 'stale' }),
+  )
+  expect(refreshed['sveltekit:history']).toBe(2)
+  expect(Object.prototype.hasOwnProperty.call(refreshed, 'router:extra')).toBe(false)
+  // Changing an app field on browserState during retry wait still rejects the retry
+  retryCommitted.length = 0
+  retryFail = 1
+  expect(retryWriter.schedule(entry(3, '#q', { orderHash: 'h_retry_app_change', final: true }))).toBe(true)
+  retryClock.advance(PASSIVE_HISTORY_DELAY_MS)
+  expect(retryWriter.hasPending()).toBe(true)
+  retryPos = {
+    ...retryPos,
+    browserState: entry(3, '#other_app_query', { orderHash: 'h0', final: true, 'sveltekit:history': 3 }),
+  }
+  retryClock.advance(PASSIVE_HISTORY_RETRY_MS)
+  expect(retryCommitted, 'retry still rejects changed app base').toEqual([])
+  expect(retryWriter.hasPending()).toBe(false)
+
+  // WebKit path (key === null on both sides) matches when owner, run, index and browserState agree
+  pos = { unsettled: false, positionUnknown: false, owner: OWNER, run: 1, index: 3, key: null, browserState: base }
+  expect(
+    pendingMatchesPosition(
+      { owner: OWNER, run: 1, index: 3, key: null, base: entryBase(base), entry: base, retried: false, deadline: 250 },
+      pos,
+    ),
+  ).toBe(true)
+  expect(writer.schedule(entry(3, '#q', { orderHash: 'h_webkit', final: true }))).toBe(true)
+  clock.advance(PASSIVE_HISTORY_DELAY_MS)
+  expect(committed.map(e => e.orderHash)).toEqual(['h_webkit'])
+
+  // current() returns null without reading browser position when nothing is pending (avoids allocation on every idle scroll)
+  let idleReads = 0
+  const idleWriter = createPendingHistoryWriter({
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    readPosition: () => {
+      idleReads++
+      return pos
+    },
+    commit: () => {},
+    onRateLimitWarn: () => {},
+  })
+  expect(idleWriter.current()).toBeNull()
+  expect(idleReads, 'idle current() performs zero readPosition calls').toBe(0)
+})
+
+test('pending history writer contains passive rate-limit refusal (warn once, at most one delayed retry), propagates non-rate-limit errors, and preserves takeFor across stop return', () => {
+  const clock = makeFakeClock()
+  let browserState: unknown = entry(1, '#q', { orderHash: 'h0', final: true })
+  const session = new SessionEntries()
+  session.set(1, browserState as HistoryEntry)
+  let pos: HistoryPosition = { unsettled: false, positionUnknown: false, owner: OWNER, run: 1, index: 1, key: 'k1', browserState }
+  let failNext = 0
+  let failErr: unknown = new DOMException('Attempt to use history.replaceState() more than 100 times per 10 seconds', 'SecurityError')
+  let attempts = 0
+  const warns: unknown[] = []
+  const writer = createPendingHistoryWriter({
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    readPosition: () => ({ ...pos, browserState }),
+    commit: e => {
+      attempts++
+      if (failNext > 0) {
+        failNext--
+        throw failErr
+      }
+      browserState = { ...e }
+      session.set(e.index, { ...e })
+    },
+    onRateLimitWarn: err => warns.push(err),
+  })
+
+  // 1. Refused once -> session copy stays at h0, warns once, delayed retry succeeds after 10.1 s
+  failNext = 1
+  writer.schedule(entry(1, '#q', { orderHash: 'h1', final: true }))
+  clock.advance(PASSIVE_HISTORY_DELAY_MS)
+  expect(attempts).toBe(1)
+  expect(warns.length).toBe(1)
+  expect(session.get(1)?.orderHash, 'session copy uncommitted on refusal').toBe('h0')
+  expect(writer.hasPending(), 'single delayed retry armed').toBe(true)
+
+  // Overlapping reorder during retry wait refreshes payload without restarting retry timer
+  clock.advance(5_000)
+  writer.schedule(entry(1, '#q', { orderHash: 'h1_newer', final: true }))
+  clock.advance(PASSIVE_HISTORY_RETRY_MS - 5_000)
+  expect(attempts).toBe(2)
+  expect(session.get(1)?.orderHash, 'retry committed latest h1_newer').toBe('h1_newer')
+  expect(writer.hasPending()).toBe(false)
+
+  // 2. Repeated refusal -> at most ONE retry, still warned only once
+  failNext = 5
+  const attemptsBefore = attempts
+  writer.schedule(entry(1, '#q', { orderHash: 'h2', final: true }))
+  clock.advance(PASSIVE_HISTORY_DELAY_MS)
+  clock.advance(PASSIVE_HISTORY_RETRY_MS)
+  clock.advance(PASSIVE_HISTORY_RETRY_MS * 3)
+  expect(attempts - attemptsBefore, 'initial attempt + 1 retry only').toBe(2)
+  expect(warns.length, 'warned once across repeated refusals').toBe(1)
+  expect(writer.hasPending()).toBe(false)
+  expect(session.get(1)?.orderHash, 'session copy unchanged when retry refused').toBe('h1_newer')
+
+  // 3. noteRefused (from passive scroll/macro timer) warns once and retries at most once
+  failNext = 0
+  const beforeScroll = attempts
+  expect(writer.noteRefused(entry(1, '#q', { orderHash: 'h1_newer', scrollPosition: 777, final: true }), failErr)).toBe(true)
+  expect(writer.hasPending()).toBe(true)
+  clock.advance(PASSIVE_HISTORY_RETRY_MS)
+  expect(attempts - beforeScroll).toBe(1)
+  expect(session.get(1)?.scrollPosition).toBe(777)
+  expect(warns.length).toBe(1)
+
+  // 4. Non-rate-limit SecurityError (e.g. cross-origin) is NEVER swallowed
+  failNext = 1
+  failErr = new DOMException('A history state object with URL cannot be created in a document with origin', 'SecurityError')
+  writer.schedule(entry(1, '#q', { orderHash: 'h_cross', final: true }))
+  expect(() => clock.advance(PASSIVE_HISTORY_DELAY_MS)).toThrow(/cannot be created in a document with origin/)
+  expect(writer.hasPending()).toBe(false)
+
+  // 5. takeFor captures held entry's pending proposal across a stop and cancels timer immediately
+  failNext = 0
+  writer.schedule(entry(1, '#q', { orderHash: 'h_stop', final: true }))
+  const taken = writer.takeFor(OWNER, 1, 1, 'k1')
+  expect(taken?.entry.orderHash).toBe('h_stop')
+  expect(writer.hasPending()).toBe(false)
+  expect(clock.pendingCount()).toBe(0)
+  // Mismatched takeFor returns null
+  writer.schedule(entry(1, '#q', { orderHash: 'h_stop2', final: true }))
+  expect(writer.takeFor(OWNER, 1, 1, 'wrong_key')).toBeNull()
+  expect(writer.hasPending()).toBe(false)
+
+  // 6. Stop/resume across refusal must preserve deadline and retry budget (250 ms and 10,350 ms only)
+  const stopClock = makeFakeClock()
+  let stopBrowser: unknown = entry(1, '#q', { orderHash: 'h0', final: true })
+  const stopAttemptTimes: number[] = []
+  const stopPos: HistoryPosition = {
+    unsettled: false,
+    positionUnknown: false,
+    owner: OWNER,
+    run: 1,
+    index: 1,
+    key: 'k1',
+    browserState: stopBrowser,
+  }
+  const stopWriter = createPendingHistoryWriter({
+    setTimer: stopClock.setTimer,
+    clearTimer: stopClock.clearTimer,
+    now: stopClock.now,
+    readPosition: () => ({ ...stopPos, browserState: stopBrowser }),
+    commit: () => {
+      stopAttemptTimes.push(stopClock.now())
+      throw new DOMException('Attempt to use history.replaceState() more than 100 times per 10 seconds', 'SecurityError')
+    },
+    onRateLimitWarn: () => {},
+  })
+  stopWriter.schedule(entry(1, '#q', { orderHash: 'h_stop_retry', final: true }))
+  stopClock.advance(250)
+  expect(stopAttemptTimes).toEqual([250])
+  stopClock.advance(10)
+  const heldAfterRefusal = stopWriter.takeFor(OWNER, 1, 1, 'k1')
+  expect(heldAfterRefusal?.retried).toBe(true)
+  expect(heldAfterRefusal?.deadline).toBe(10_350)
+  stopClock.advance(40)
+  expect(stopWriter.resume(heldAfterRefusal!)).toBe(true)
+  stopClock.advance(300) // t=600: no attempt at 550 ms
+  expect(stopAttemptTimes).toEqual([250])
+  stopClock.advance(15_000) // crosses 10,350 ms; retry refused -> stops (no 10,650 or 20,450)
+  expect(stopAttemptTimes, 'stop/resume preserves retry deadline and budget (250 and 10,350 only)').toEqual([250, 10_350])
+  expect(stopWriter.hasPending()).toBe(false)
+
+  // 7. Account exit (resetAccount) invalidates detached work still held in a stopWork closure
+  const exitClock = makeFakeClock()
+  let exitAttempts = 0
+  const exitPos: HistoryPosition = {
+    unsettled: false,
+    positionUnknown: false,
+    owner: OWNER,
+    run: 1,
+    index: 1,
+    key: 'k1',
+    browserState: entry(1, '#q', { orderHash: 'h0', final: true }),
+  }
+  const exitWriter = createPendingHistoryWriter({
+    setTimer: exitClock.setTimer,
+    clearTimer: exitClock.clearTimer,
+    now: exitClock.now,
+    readPosition: () => exitPos,
+    commit: () => {
+      exitAttempts++
+    },
+    onRateLimitWarn: () => {},
+  })
+  exitWriter.schedule(entry(1, '#q', { orderHash: 'h_exit', final: true }))
+  const detached = exitWriter.takeFor(OWNER, 1, 1, 'k1')
+  expect(detached).not.toBeNull()
+  exitWriter.resetAccount()
+  expect(exitWriter.resume(detached!), 'detached closure rejected after account exit').toBe(false)
+  expect(exitWriter.hasPending()).toBe(false)
+  expect(exitClock.pendingCount()).toBe(0)
+  exitClock.advance(15_000)
+  expect(exitAttempts).toBe(0)
+})
+
+test('displayedMatchesPosition tracks the shown view per exact owned entry position independently of timers', () => {
+  const pos: HistoryPosition = {
+    unsettled: false,
+    positionUnknown: false,
+    owner: OWNER,
+    run: 1,
+    index: 1,
+    key: 'k1',
+    browserState: entry(1, '#q', { orderHash: 'h0' }),
+  }
+  const view = { owner: OWNER, run: 1, index: 1, key: 'k1', editorText: '#q', orderHash: 'h1' }
+  expect(displayedMatchesPosition(view, pos)).toBe(true)
+  expect(displayedMatchesPosition(null, pos)).toBe(false)
+  expect(displayedMatchesPosition(view, { ...pos, unsettled: true })).toBe(false)
+  expect(displayedMatchesPosition(view, { ...pos, positionUnknown: true })).toBe(false)
+  expect(displayedMatchesPosition(view, { ...pos, owner: '|bob|' })).toBe(false)
+  expect(displayedMatchesPosition(view, { ...pos, run: 2 })).toBe(false)
+  expect(displayedMatchesPosition(view, { ...pos, index: 2 })).toBe(false)
+  expect(displayedMatchesPosition(view, { ...pos, key: 'k1_reused' })).toBe(false)
+  expect(displayedMatchesPosition({ ...view, key: null }, { ...pos, key: null })).toBe(true)
+  expect(displayedMatchesPosition({ ...view, key: null }, { ...pos, key: 'k1' })).toBe(false)
+})
+
+test('UncommittedRestores validates owner, run, index, key and unchanged browser base, invalidates cleanly, and Way 2 keeps a 120-add growing-fold burst at 1 write', () => {
+  const restores = new UncommittedRestores()
+  const base1 = entry(1, '#q', {
+    orderHash: 'h0',
+    hideIndex: 5,
+    unsavedTimes: [{ id: 'a', time: 999 }],
+    scrollPosition: 612,
+    scrollBase: 612,
+    final: true,
+  })
+  const pos1: HistoryPosition = {
+    unsettled: false,
+    positionUnknown: false,
+    owner: OWNER,
+    run: 1,
+    index: 1,
+    key: 'k1',
+    browserState: base1,
+  }
+  const prop1 = entry(1, '#q', {
+    orderHash: 'h1',
+    hideIndex: 6,
+    unsavedTimes: [],
+    scrollPosition: 850,
+    scrollBase: 612,
+    final: true,
+  })
+  restores.record(pos1, prop1)
+
+  // Validated return to unchanged base succeeds and never matches another destination index/key/base
+  expect(restores.readFor({ unsettled: false, positionUnknown: false, owner: OWNER, run: 1, index: 0, key: 'k0', browserState: entry(0, '') })).toBeNull()
+  expect(restores.readFor(pos1)).toEqual({
+    orderHash: 'h1',
+    hideIndex: 6,
+    unsavedTimes: [],
+    scrollPosition: 850,
+    scrollBase: 612,
+  })
+  // Scroll update merges into held entry without changing base validation
+  restores.updateScroll(pos1, { scrollPosition: 910, scrollBase: 612 })
+  expect(restores.readFor(pos1)?.scrollPosition).toBe(910)
+
+  // Invalidations: mismatched owner, run, key, or modified browser base reject & drop the sidecar
+  const badChecks: [string, string | null, number, string | null, unknown][] = [
+    ['different owner', '|bob|', 1, 'k1', base1],
+    ['different run', OWNER, 2, 'k1', base1],
+    ['different key', OWNER, 1, 'k1_reused', base1],
+    ['mutated browser base', OWNER, 1, 'k1', { ...base1, hideIndex: 99 }],
+  ]
+  for (const [why, o, r, k, st] of badChecks) {
+    restores.record(pos1, prop1)
+    expect(restores.readFor({ unsettled: false, positionUnknown: false, owner: o, run: r, index: 1, key: k, browserState: st }), why).toBeNull()
+    expect(restores.size(), `dropped on mismatch: ${why}`).toBe(0)
+  }
+
+  // delete (replacement), truncate (push), clear (account exit)
+  restores.record(pos1, prop1)
+  restores.delete(1)
+  expect(restores.readFor(pos1)).toBeNull()
+
+  restores.record(pos1, prop1)
+  restores.truncate(1)
+  expect(restores.size()).toBe(0)
+
+  restores.record(pos1, prop1)
+  restores.clear()
+  expect(restores.size()).toBe(0)
+
+  // Compare Way 1 vs Way 2 across 120 adds arriving ahead of an expanded fold of 6 items (10 seeded)
+  let ids = Array.from({ length: 10 }, (_, i) => `seed_${i}`)
+  let hideIndex = 6
+  let way1SyncWrites = 0
+  const clock = makeFakeClock()
+  let browserState: HistoryEntry = entry(0, '', { orderHash: 'h_init', hideIndex: 6, final: true })
+  const posBurst: HistoryPosition = {
+    unsettled: false,
+    positionUnknown: false,
+    owner: OWNER,
+    run: 1,
+    index: 0,
+    key: null,
+    browserState,
+  }
+  const way2Committed: HistoryEntry[] = []
+  const writer = createPendingHistoryWriter({
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    readPosition: () => ({ ...posBurst, browserState }),
+    commit: e => {
+      browserState = { ...e }
+      way2Committed.push(e)
+    },
+    onRateLimitWarn: () => {},
+  })
+  const way2Restores = new UncommittedRestores()
+  for (let i = 0; i < 120; i++) {
+    const prevIds = ids
+    const prevHide = hideIndex
+    ids = [`burst_${i}`, ...ids]
+    const idxMap = new Map(ids.map((id, idx) => [id, idx]))
+    hideIndex = preserveExpandedHideIndex(prevHide, prevIds, idxMap, ids.length)
+    if (hideIndex !== prevHide) way1SyncWrites++
+    const next = entry(0, '', { orderHash: `h_${i}`, hideIndex, final: true })
+    if (writer.schedule(next)) way2Restores.record({ ...posBurst, browserState }, next)
+  }
+  expect(hideIndex, 'growing fold advances by all 120 adds').toBe(126)
+  expect(way1SyncWrites, 'Way 1 (synchronous hideIndex writes) would issue 120 writes').toBe(120)
+  expect(way2Committed.length, 'Way 2 emits 0 writes before 250 ms').toBe(0)
+  // Native Back+Forward before flush still restores 126 via UncommittedRestores
+  expect(way2Restores.readFor({ unsettled: false, positionUnknown: false, owner: OWNER, run: 1, index: 0, key: null, browserState })?.hideIndex).toBe(126)
+  // Letting the 250 ms timer fire commits in exactly 1 native replaceState
+  clock.advance(PASSIVE_HISTORY_DELAY_MS)
+  expect(way2Committed.length, 'Way 2 commits whole 120-add growing-fold burst in 1 write').toBe(1)
+  expect(way2Committed[0].hideIndex).toBe(126)
+
+  // Departure flush merges live scroll stamp into pending proposal
+  const dep = entry(1, '#q', { orderHash: 'h_rank', scrollPosition: 612, scrollBase: 612, final: true })
+  let depBrowser: HistoryEntry = entry(1, '#q', { orderHash: 'h_old', scrollPosition: 612, scrollBase: 612, final: true })
+  const depCommitted: HistoryEntry[] = []
+  const depWriter = createPendingHistoryWriter({
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    readPosition: () => ({
+      unsettled: false,
+      positionUnknown: false,
+      owner: OWNER,
+      run: 1,
+      index: 1,
+      key: 'k1',
+      browserState: depBrowser,
+    }),
+    commit: e => {
+      depBrowser = { ...e }
+      depCommitted.push(e)
+    },
+    onRateLimitWarn: () => {},
+  })
+  depWriter.schedule(dep)
+  expect(depWriter.flush({ scrollPosition: 800, scrollBase: 612 })).toBe(true)
+  expect(depCommitted.length).toBe(1)
+  expect(depCommitted[0].orderHash).toBe('h_rank')
+  expect(depCommitted[0].scrollPosition).toBe(800)
+})
+
+test('currentHistoryView prefers pending over owned+held, applies subsequent scroll patch last, and preserves grown fold, empty unsavedTimes, and post-change order before retiring hold', () => {
+  const restores = new UncommittedRestores()
+  const base = entry(1, '#q', {
+    orderHash: 'h0',
+    hideIndex: 2,
+    unsavedTimes: [{ id: 'a', time: 999 }],
+    scrollPosition: 612,
+    scrollBase: 612,
+    final: true,
+  })
+  const pos: HistoryPosition = {
+    unsettled: false,
+    positionUnknown: false,
+    owner: OWNER,
+    run: 1,
+    index: 1,
+    key: 'k1',
+    browserState: base,
+  }
+  const prop = entry(1, '#q', {
+    orderHash: 'h1',
+    hideIndex: 3,
+    unsavedTimes: [],
+    scrollPosition: 780,
+    scrollBase: 612,
+    final: true,
+  })
+  restores.record(pos, prop)
+
+  // Prefer valid pending over owned+held
+  const pendingProp = entry(1, '#q', { orderHash: 'h2', hideIndex: 4, final: true })
+  const held = restores.readFor(pos)
+  expect(currentHistoryView(pendingProp, base, held)).toBe(pendingProp)
+  expect(currentHistoryView(null, null, held)).toBeNull()
+
+  // After Forward (pending === null): owned browser entry + validated hold carries hideIndex=3,
+  // unsavedTimes=[], orderHash='h1', and scrollPosition=780 without mutating browser copy `base`
+  const resolved = currentHistoryView(null, base, held)!
+  expect(resolved.hideIndex).toBe(3)
+  expect(resolved.unsavedTimes).toEqual([])
+  expect(resolved.orderHash).toBe('h1')
+  expect(resolved.scrollPosition).toBe(780)
+  expect(base.hideIndex, 'browser copy untouched until native commit').toBe(2)
+  expect(base.unsavedTimes, 'browser copy unsavedTimes untouched until native commit').toEqual([{ id: 'a', time: 999 }])
+
+  // Subsequent scroll-only write applies patch last, commits corrected view, then retires hold
+  const committed = updatedEntry(resolved, { scrollPosition: 840, scrollBase: 612 })
+  expect(committed.hideIndex).toBe(3)
+  expect(committed.unsavedTimes).toEqual([])
+  expect(committed.orderHash).toBe('h1')
+  expect(committed.scrollPosition).toBe(840)
+  restores.delete(1)
+  expect(restores.readFor({ ...pos, browserState: committed })).toBeNull()
+})
+
+test('UncommittedRestores keeps corrections on the right query, shares live identity checks, and retains refused scrolledToTop clearing', () => {
+  const baseA = entry(3, '#A', {
+    orderHash: 'hA0',
+    hideIndex: 5,
+    unsavedTimes: [{ id: 'a', time: 100 }],
+    scrollPosition: 612,
+    scrollBase: 612,
+    final: true,
+  })
+  const posA: HistoryPosition = {
+    unsettled: false,
+    positionUnknown: false,
+    owner: OWNER,
+    run: 1,
+    index: 3,
+    key: 'k3',
+    browserState: baseA,
+  }
+  const propA = entry(3, '#A', {
+    orderHash: 'hA1',
+    hideIndex: 6,
+    unsavedTimes: [],
+    scrollPosition: 720,
+    scrollBase: 612,
+    final: true,
+  })
+  const propB = entry(3, '#B', {
+    orderHash: 'hB1',
+    hideIndex: 2,
+    unsavedTimes: [{ id: 'b', time: 200 }],
+    scrollPosition: 100,
+    scrollBase: 612,
+    final: true,
+  })
+  const propB2 = entry(3, '#B', {
+    orderHash: 'hB2',
+    hideIndex: 3,
+    unsavedTimes: [],
+    scrollPosition: 120,
+    scrollBase: 612,
+    final: true,
+  })
+
+  // 1. Cross-query refused passive select (A -> B) and follow-on rank on pending B must NEVER record B's fields against A
+  const emptyRestores = new UncommittedRestores()
+  emptyRestores.record(posA, propB)
+  expect(emptyRestores.readFor(posA), 'cross-query refusal B on committed A records no hold').toBeNull()
+
+  const restoresWithA = new UncommittedRestores()
+  restoresWithA.record(posA, propA)
+  restoresWithA.record(posA, propB)
+  restoresWithA.record(posA, propB2)
+  expect(restoresWithA.readFor(posA), 'cross-query refusal B and follow-on rank leave valid A hold intact').toEqual({
+    orderHash: 'hA1',
+    hideIndex: 6,
+    unsavedTimes: [],
+    scrollPosition: 720,
+    scrollBase: 612,
+  })
+
+  // 2. Shared live identity check rejects browserState with mismatched owner, run, or index even if sameEntryBase fields agree
+  const wrongRunBase = { ...baseA, run: 99 }
+  expect(restoresWithA.readFor({ ...posA, browserState: wrongRunBase }), 'readFor rejects browserState with mismatched run').toBeNull()
+
+  const restoresCheck = new UncommittedRestores()
+  restoresCheck.record(posA, propA)
+  const wrongOwnerBase = { ...baseA, owner: '|bob|' }
+  expect(restoresCheck.readFor({ ...posA, browserState: wrongOwnerBase }), 'readFor rejects browserState with mismatched owner').toBeNull()
+
+  const restoresUpd = new UncommittedRestores()
+  restoresUpd.record(posA, propA)
+  restoresUpd.updateScroll({ ...posA, browserState: { ...baseA, index: 99 } }, { scrollPosition: 999, scrollBase: 612 })
+  expect(restoresUpd.readFor(posA), 'updateScroll invalidates hold on mismatched browserState index').toBeNull()
+
+  // 3. Refused clearing of scrolledToTop (Up -> scroll away -> refusal -> return to top -> Back+Forward before retry)
+  const upBase = entry(2, '#q', {
+    orderHash: 'hU0',
+    scrolledToTop: true,
+    scrollPosition: 612,
+    scrollBase: 612,
+    final: true,
+  })
+  const upPos: HistoryPosition = {
+    unsettled: false,
+    positionUnknown: false,
+    owner: OWNER,
+    run: 1,
+    index: 2,
+    key: 'k2',
+    browserState: upBase,
+  }
+  const upRestores = new UncommittedRestores()
+  const clearedProposal = updatedEntry(upBase, { scrolledToTop: false })
+  upRestores.record(upPos, clearedProposal)
+  const heldUp = upRestores.readFor(upPos)
+  const resolvedUp = currentHistoryView(null, upBase, heldUp)
+  expect(resolvedUp?.scrolledToTop, 'refused clearing of scrolledToTop stays false after Back+Forward').toBe(false)
+  expect(upBase.scrolledToTop, 'committed browser copy remains untouched until native success').toBe(true)
+})
+
+test('pending history writer ignores late invalidated timer callbacks after cancel or re-arm', () => {
+  const captured: Array<{ id: number; fn: () => void; cleared: boolean }> = []
+  let nextId = 1
+  const base = entry(1, '#q', { orderHash: 'h0', final: true })
+  let pos: HistoryPosition = {
+    unsettled: false,
+    positionUnknown: false,
+    owner: OWNER,
+    run: 1,
+    index: 1,
+    key: 'k1',
+    browserState: base,
+  }
+  let failNext = 0
+  const committed: HistoryEntry[] = []
+  const writer = createPendingHistoryWriter({
+    setTimer: fn => {
+      const rec = { id: nextId++, fn, cleared: false }
+      captured.push(rec)
+      return rec.id
+    },
+    clearTimer: handle => {
+      const rec = captured.find(c => c.id === handle)
+      if (rec) rec.cleared = true
+    },
+    readPosition: () => pos,
+    commit: e => {
+      if (failNext > 0) {
+        failNext--
+        throw new DOMException('Attempt to use history.replaceState() more than 100 times per 10 seconds', 'SecurityError')
+      }
+      committed.push(e)
+    },
+    onRateLimitWarn: () => {},
+  })
+
+  // Case 1: cancel() clears timer and increments timerGen; late firing of raw callback is ignored
+  expect(writer.schedule(entry(1, '#q', { orderHash: 'h_cancelled', final: true }))).toBe(true)
+  expect(captured.length).toBe(1)
+  writer.cancel()
+  expect(captured[0].cleared, 'cancel() called clearTimer').toBe(true)
+  captured[0].fn()
+  expect(committed, 'late invalidated callback after cancel() commits nothing').toEqual([])
+  expect(writer.hasPending()).toBe(false)
+
+  // Case 2: superseded timer after refusal/re-arm; invoking earlier callback directly does not fire retry early
+  failNext = 1
+  expect(writer.schedule(entry(1, '#q', { orderHash: 'h_rearm', final: true }))).toBe(true)
+  const firstRec = captured[1]
+  firstRec.fn() // attempt 1 refuses and re-arms retry as captured[2]
+  expect(captured.length).toBe(3)
+  expect(committed.length).toBe(0)
+  expect(writer.hasPending()).toBe(true)
+  // Late duplicate invocation of firstRec must be ignored by timerGen guard
+  firstRec.fn()
+  expect(committed, 'late callback from earlier generation ignored after re-arm').toEqual([])
+  expect(writer.hasPending()).toBe(true)
+  // Live retry callback (captured[2]) still succeeds cleanly
+  captured[2].fn()
+  expect(committed.map(e => e.orderHash)).toEqual(['h_rearm'])
+})
+
+test('Point 7 fast checks: reuse validated base/proposal across 120 adds, share scroll stamp across 250ms rank flush, and skip geometry reads when flush is idle', () => {
+  // (7a) Reuse one validated base and proposal instead of recopying both time arrays on every add
+  const clockA = makeFakeClock()
+  let baseMaps = 0
+  let propMaps = 0
+  const baseTimes = [{ id: 't0', time: 100 }]
+  const origBaseMap = baseTimes.map.bind(baseTimes)
+  baseTimes.map = ((...args: Parameters<typeof origBaseMap>) => {
+    baseMaps++
+    return origBaseMap(...args)
+  }) as typeof baseTimes.map
+  const base = entry(1, '#q', { orderHash: 'h0', hideIndex: 5, unsavedTimes: baseTimes, final: true })
+  const posA: HistoryPosition = {
+    unsettled: false,
+    positionUnknown: false,
+    owner: OWNER,
+    run: 1,
+    index: 1,
+    key: 'k1',
+    browserState: base,
+  }
+  const writerA = createPendingHistoryWriter({
+    setTimer: clockA.setTimer,
+    clearTimer: clockA.clearTimer,
+    now: clockA.now,
+    readPosition: () => posA,
+    commit: () => {},
+    onRateLimitWarn: () => {},
+  })
+  const restoresA = new UncommittedRestores()
+  for (let i = 1; i <= 120; i++) {
+    const times = [{ id: `p${i}`, time: 200 + i }]
+    const origMap = times.map.bind(times)
+    times.map = ((...args: Parameters<typeof origMap>) => {
+      propMaps++
+      return origMap(...args)
+    }) as typeof times.map
+    const prop = entry(1, '#q', { orderHash: `h${i}`, hideIndex: 5 + i, unsavedTimes: times, final: true })
+    expect(writerA.schedule(prop)).toBe(true)
+    const active = writerA.current(posA)!
+    expect(restoresA.record(posA, active, writerA.currentBase(posA) ?? undefined, true)).toBe(true)
+  }
+  expect([baseMaps, propMaps], '7a: base copied once and each proposal copied once across 120 adds').toEqual([1, 120])
+
+  // (7b) Share the scroll stamp: rank at 0 ms (pos=612), scroll at 100 ms (pos=800),
+  // rank flush at 250 ms carries 800 (does not revert to 612 before 350 ms scroll write)
+  const clockB = makeFakeClock()
+  let browserB: HistoryEntry = entry(1, '#q', { orderHash: 'h0', scrollPosition: 612, scrollBase: 612, final: true })
+  const committedB: HistoryEntry[] = []
+  const readPosB = (): HistoryPosition => ({
+    unsettled: false,
+    positionUnknown: false,
+    owner: OWNER,
+    run: 1,
+    index: 1,
+    key: 'k1',
+    browserState: browserB,
+  })
+  const restoresB = new UncommittedRestores()
+  const writerB = createPendingHistoryWriter({
+    setTimer: clockB.setTimer,
+    clearTimer: clockB.clearTimer,
+    now: clockB.now,
+    readPosition: readPosB,
+    commit: e => {
+      browserB = { ...e }
+      restoresB.delete(e.index)
+      committedB.push(e)
+    },
+    onRateLimitWarn: () => {},
+  })
+  const rankProp = entry(1, '#q', { orderHash: 'h1', scrollPosition: 612, scrollBase: 612, final: true })
+  expect(writerB.schedule(rankProp)).toBe(true)
+  restoresB.record(readPosB(), writerB.current(readPosB())!, writerB.currentBase(readPosB()) ?? undefined, true)
+  clockB.advance(100)
+  const scrollStamp800 = { scrollPosition: 800, scrollBase: 612 }
+  writerB.updateScroll(scrollStamp800)
+  restoresB.updateScroll(readPosB(), scrollStamp800)
+  let scrollWriteRan = false
+  clockB.setTimer(() => {
+    scrollWriteRan = true
+    const next = updatedEntry(browserB, scrollStamp800)
+    browserB = { ...next }
+    committedB.push(next)
+  }, 250)
+  clockB.advance(150)
+  expect(scrollWriteRan, '7b premise: scroll timer has not fired yet at t=250 ms').toBe(false)
+  expect(committedB.length, '7b: rank flush committed at t=250 ms').toBe(1)
+  expect(browserB.scrollPosition, '7b: rank flush at 250 ms carried shared scroll stamp 800').toBe(800)
+  expect(browserB.orderHash).toBe('h1')
+  clockB.advance(100)
+  expect(scrollWriteRan, '7b: scroll write ran at t=350 ms').toBe(true)
+  expect(browserB.scrollPosition).toBe(800)
+
+  // (7c) Guard departure geometry reads when idle or stale
+  const clockC = makeFakeClock()
+  let geomReads = 0
+  const readDeparture = () => {
+    geomReads++
+    return { scrollPosition: 777, scrollBase: 612 }
+  }
+  let posC: HistoryPosition = {
+    unsettled: false,
+    positionUnknown: false,
+    owner: OWNER,
+    run: 1,
+    index: 1,
+    key: 'k1',
+    browserState: entry(1, '#q', { orderHash: 'h0', final: true }),
+  }
+  const committedC: HistoryEntry[] = []
+  const writerC = createPendingHistoryWriter({
+    setTimer: clockC.setTimer,
+    clearTimer: clockC.clearTimer,
+    now: clockC.now,
+    readPosition: () => posC,
+    commit: e => committedC.push(e),
+    onRateLimitWarn: () => {},
+  })
+  expect(writerC.flush(readDeparture)).toBe(false)
+  expect(geomReads, '7c: idle flush performed 0 geometry reads').toBe(0)
+  writerC.schedule(entry(1, '#q', { orderHash: 'h_stale', final: true }))
+  posC = { ...posC, key: 'k_other' }
+  expect(writerC.flush(readDeparture)).toBe(false)
+  expect(geomReads, '7c: stale flush performed 0 geometry reads').toBe(0)
+  posC = { ...posC, key: 'k1' }
+  writerC.schedule(entry(1, '#q', { orderHash: 'h_live', final: true }))
+  expect(writerC.flush(readDeparture)).toBe(true)
+  expect(geomReads, '7c: active flush performed exactly 1 geometry read').toBe(1)
+  expect(committedC.map(e => ({ orderHash: e.orderHash, scrollPosition: e.scrollPosition }))).toEqual([
+    { orderHash: 'h_live', scrollPosition: 777 },
+  ])
+})
+
+function extractRouteFunction(name: string): string {
+  const src = readFileSync(resolve(process.cwd(), 'src/routes/index.svelte'), 'utf8')
+  const sig = `function ${name}()`
+  const start = src.indexOf(sig)
+  if (start < 0) throw new Error(`${sig} not found in src/routes/index.svelte`)
+  const open = src.indexOf('{', start)
+  let depth = 0
+  for (let i = open; i < src.length; i++) {
+    const ch = src[i]
+    if (ch === '{') depth++
+    else if (ch === '}') {
+      depth--
+      if (depth === 0) {
+        return src.slice(start, i + 1).replace(/\(i: number\)/g, '(i)')
+      }
+    }
+  }
+  throw new Error(`unterminated ${sig}`)
+}
+
+test('Down checks where Back will actually land using previous entry held position/base (both directions, no hold, stale key, read-only)', () => {
+  const fnSource = extractRouteFunction('scrollBackWithHistory')
+  const runDown = (opts: {
+    previous: HistoryEntry
+    current: HistoryEntry
+    restores: UncommittedRestores
+    headerTop: number
+    scrollTop: number
+    prevKey: string | null
+  }) => {
+    const sessionStateHistory = new SessionEntries()
+    sessionStateHistory.set(opts.previous.index, opts.previous)
+    sessionStateHistory.set(opts.current.index, opts.current)
+    let backCalls = 0
+    let scrollBackPending = false
+    const pendingHistory = {
+      flush: () => false,
+      cancel: () => {},
+    }
+    const runner = new Function(
+      'sessionStateHistory',
+      'sessionStateHistoryIndex',
+      'currentOwnedView',
+      'historyOffEntry',
+      'historyUnsettled',
+      'positionUnknown',
+      'historyOwner',
+      'sessionRun',
+      'isClient',
+      'previousHistoryKey',
+      'uncommittedRestores',
+      'headerdiv',
+      'adjustedScrollPosition',
+      'pageTop',
+      'scroller',
+      'scrolledToTop',
+      'editorText',
+      'noteReaderScroll',
+      'pendingHistory',
+      'liveScrollDeparture',
+      'scrollBackPending',
+      'scrollBackTimer',
+      'history',
+      `return (${fnSource})()`,
+    )
+    const navigated = runner(
+      sessionStateHistory,
+      opts.current.index,
+      () => opts.current,
+      () => false,
+      () => false,
+      false,
+      OWNER,
+      1,
+      true,
+      () => opts.prevKey,
+      opts.restores,
+      true,
+      adjustedScrollPosition,
+      () => opts.headerTop,
+      { scrollTop: opts.scrollTop },
+      () => Math.abs(opts.scrollTop - opts.headerTop) <= 2,
+      opts.current.editorText,
+      () => {},
+      pendingHistory,
+      () => undefined,
+      scrollBackPending,
+      undefined,
+      { back: () => void backCalls++ },
+    ) as boolean
+    return { navigated, backCalls }
+  }
+
+  // Direction 1: header 612, Up from 752 creates marked entry 6 -> Back to 5, scroll above header
+  // to 512, remote reorder holds { scrollPosition: 512, scrollBase: 612 }, Forward before timers
+  // -> Down at 612 must NOT go Back up to 512
+  const prevBelow = entry(5, '#q', { orderHash: 'h5', scrollPosition: 752, scrollBase: 612, final: true })
+  const upEntry = entry(6, '#q', { orderHash: 'h5', scrollPosition: 612, scrollBase: 612, scrolledToTop: true, final: true })
+  const restores1 = new UncommittedRestores()
+  const pos5Below: HistoryPosition = {
+    unsettled: false,
+    positionUnknown: false,
+    owner: OWNER,
+    run: 1,
+    index: 5,
+    key: 'k5',
+    browserState: prevBelow,
+  }
+  restores1.record(pos5Below, entry(5, '#q', { orderHash: 'h5_remote', scrollPosition: 512, scrollBase: 612, final: true }))
+  const dir1 = runDown({ previous: prevBelow, current: upEntry, restores: restores1, headerTop: 612, scrollTop: 612, prevKey: 'k5' })
+  expect(dir1, 'direction 1: held 512 above header 612 prevents Down from going Back up to 512').toEqual({ navigated: false, backCalls: 0 })
+  expect(prevBelow.scrollPosition, 'committed previous entry untouched').toBe(752)
+
+  // Direction 2 (reversed 512 and 752): entry 5 saved at 512 above header, Back to 5, scroll below
+  // header to 752, remote reorder holds { scrollPosition: 752, scrollBase: 612 }, Forward -> Down
+  // at 612 MUST go Back down to 752
+  const prevAbove = entry(5, '#q', { orderHash: 'h5', scrollPosition: 512, scrollBase: 612, final: true })
+  const restores2 = new UncommittedRestores()
+  const pos5Above: HistoryPosition = {
+    unsettled: false,
+    positionUnknown: false,
+    owner: OWNER,
+    run: 1,
+    index: 5,
+    key: 'k5',
+    browserState: prevAbove,
+  }
+  restores2.record(pos5Above, entry(5, '#q', { orderHash: 'h5_remote', scrollPosition: 752, scrollBase: 612, final: true }))
+  const dir2 = runDown({ previous: prevAbove, current: upEntry, restores: restores2, headerTop: 612, scrollTop: 612, prevKey: 'k5' })
+  expect(dir2, 'direction 2: held 752 below header 612 restores valid Down undo').toEqual({ navigated: true, backCalls: 1 })
+
+  // Adjusted scrollBase consulted together with held scrollPosition (header shifts 612 -> 650)
+  const dir1Shifted = runDown({ previous: prevBelow, current: upEntry, restores: restores1, headerTop: 650, scrollTop: 650, prevKey: 'k5' })
+  expect(dir1Shifted, 'shifted header 650: adjusted held 550 <= 652 still declines Back').toEqual({ navigated: false, backCalls: 0 })
+  const dir2Shifted = runDown({ previous: prevAbove, current: upEntry, restores: restores2, headerTop: 650, scrollTop: 650, prevKey: 'k5' })
+  expect(dir2Shifted, 'shifted header 650: adjusted held 790 > 652 still allows Back').toEqual({ navigated: true, backCalls: 1 })
+
+  // No hold: falls back to saved position in both directions
+  const emptyRestores = new UncommittedRestores()
+  expect(
+    runDown({ previous: prevBelow, current: upEntry, restores: emptyRestores, headerTop: 612, scrollTop: 612, prevKey: 'k5' }),
+    'no hold with saved 752 goes Back',
+  ).toEqual({ navigated: true, backCalls: 1 })
+  expect(
+    runDown({ previous: prevAbove, current: upEntry, restores: emptyRestores, headerTop: 612, scrollTop: 612, prevKey: 'k5' }),
+    'no hold with saved 512 declines Back',
+  ).toEqual({ navigated: false, backCalls: 0 })
+
+  // Stale predecessor key: falls back to saved 752 WITHOUT deleting the real hold (read-only lookup)
+  const stale = runDown({ previous: prevBelow, current: upEntry, restores: restores1, headerTop: 612, scrollTop: 612, prevKey: 'k5_stale' })
+  expect(stale, 'stale predecessor key falls back to saved 752').toEqual({ navigated: true, backCalls: 1 })
+  expect(restores1.readFor(pos5Below)?.scrollPosition, 'stale Down check left real hold intact for pop validation').toBe(512)
+
+  // WebKit / no Navigation API (null keys on both record and predecessor lookup)
+  const restoresNullKey = new UncommittedRestores()
+  const pos5NullKey: HistoryPosition = { ...pos5Below, key: null }
+  restoresNullKey.record(pos5NullKey, entry(5, '#q', { orderHash: 'h5_remote', scrollPosition: 512, scrollBase: 612, final: true }))
+  expect(
+    runDown({ previous: prevBelow, current: upEntry, restores: restoresNullKey, headerTop: 612, scrollTop: 612, prevKey: null }),
+    'null key (no Navigation API) still consults held position',
+  ).toEqual({ navigated: false, backCalls: 0 })
+
+  // previousEntryKey helper matches navigation.entries()[navigation.currentEntry.index - 1]?.key
+  expect(
+    previousEntryKey({ currentEntry: { index: 2 }, entries: () => [{ key: 'k0' }, { key: 'k1' }, { key: 'k2' }] }),
+  ).toBe('k1')
+  expect(previousEntryKey({ currentEntry: { index: 0 }, entries: () => [{ key: 'k0' }] })).toBeNull()
+  expect(previousEntryKey(undefined)).toBeNull()
+})
+
+test('exhausted cross-query refusal keeps B on current reads without timer/flush/return-data, commits B as a whole on next scroll, and drops on cancel/traversal/supersession/account-change', () => {
+  const clock = makeFakeClock()
+  const baseA = entry(3, '#A', {
+    orderHash: 'hA',
+    hideIndex: 12,
+    scrollPosition: 752,
+    scrollBase: 612,
+    final: true,
+  })
+  const propB = entry(3, '#B', {
+    orderHash: 'hB',
+    hideIndex: 1,
+    scrollPosition: 612,
+    scrollBase: 612,
+    final: true,
+  })
+  let browser: HistoryEntry = { ...baseA }
+  let curIndex = 3
+  let curKey: string | null = 'k3'
+  let failNext = 0
+  const attempts: { at: number; editorText: string; scrollPosition?: number; hideIndex?: number; ok: boolean }[] = []
+  const restores = new UncommittedRestores()
+
+  const readPos = (): HistoryPosition => ({
+    unsettled: false,
+    positionUnknown: false,
+    owner: OWNER,
+    run: 1,
+    index: curIndex,
+    key: curKey,
+    browserState: browser,
+  })
+
+  const writer = createPendingHistoryWriter({
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    now: clock.now,
+    readPosition: readPos,
+    commit: e => {
+      if (failNext > 0) {
+        failNext--
+        attempts.push({ at: clock.now(), editorText: e.editorText, scrollPosition: e.scrollPosition, hideIndex: e.hideIndex, ok: false })
+        throw new DOMException('Attempt to use history.replaceState() more than 100 times per 10 seconds', 'SecurityError')
+      }
+      browser = { ...e }
+      restores.delete(e.index)
+      attempts.push({ at: clock.now(), editorText: e.editorText, scrollPosition: e.scrollPosition, hideIndex: e.hideIndex, ok: true })
+    },
+    onRateLimitWarn: () => {},
+  })
+
+  const currentView = () => currentHistoryView(writer.current(), browser, restores.readFor(readPos()))
+
+  const attemptPassiveReplace = (state: HistoryEntry) => {
+    try {
+      if (failNext > 0) {
+        failNext--
+        attempts.push({ at: clock.now(), editorText: state.editorText, scrollPosition: state.scrollPosition, hideIndex: state.hideIndex, ok: false })
+        throw new DOMException('Attempt to use history.replaceState() more than 100 times per 10 seconds', 'SecurityError')
+      }
+      browser = { ...state }
+      restores.delete(state.index)
+      writer.cancel()
+      attempts.push({ at: clock.now(), editorText: state.editorText, scrollPosition: state.scrollPosition, hideIndex: state.hideIndex, ok: true })
+    } catch (e) {
+      if (isHistoryRateLimitError(e)) {
+        if (writer.noteRefused(state, e)) {
+          const pos = readPos()
+          const active = writer.current(pos)
+          if (active) restores.record(pos, active, writer.currentBase(pos) ?? undefined, true)
+        }
+        return
+      }
+      throw e
+    }
+  }
+
+  // Case 1: Two refusals (t=0 and retry at t=10,100) through idle -> no pending flag, no flush,
+  // no extra retry, no B in A's return data; then scroll on B at t=10,351 commits B as a whole
+  failNext = 2
+  attemptPassiveReplace(propB)
+  expect(attempts.length, 'attempt 1 refused at t=0').toBe(1)
+  expect(writer.hasPending(), 'single retry armed after attempt 1').toBe(true)
+  expect(restores.readFor(readPos()), 'cross-query B never enters A return data').toBeNull()
+
+  clock.advance(PASSIVE_HISTORY_RETRY_MS)
+  expect(attempts.length, 'attempt 2 (retry) refused at t=10,100').toBe(2)
+  expect(attempts.every(a => !a.ok), 'both attempts refused').toBe(true)
+  expect(writer.hasPending(), 'no pending flag after retry exhaustion').toBe(false)
+  expect(writer.flush(), 'no departure flush for exhausted cross-query proposal').toBe(false)
+  expect(restores.readFor(readPos()), 'A return data stays empty after exhaustion').toBeNull()
+  expect(browser.editorText, 'browser still holds committed A').toBe('#A')
+
+  // Advance 251 ms (no extra retry fires), then scroll on B to 688 px commits B as a whole
+  clock.advance(251)
+  expect(attempts.length, 'no extra retry scheduled after exhaustion').toBe(2)
+  const scrollBase = currentView()!
+  attemptPassiveReplace(updatedEntry(scrollBase, { scrollPosition: 688, scrollBase: 612 }))
+  expect(browser.editorText, 'scroll after retry exhaustion commits B as a whole, never A').toBe('#B')
+  expect(browser.scrollPosition, 'committed B carries new scroll 688').toBe(688)
+  expect(browser.hideIndex, 'committed B carries B fold').toBe(1)
+  expect(browser.orderHash, 'committed B carries B orderHash').toBe('hB')
+  expect(writer.current(), 'successful commit drops exhausted ref').toBeNull()
+
+  // Case 2: Traversal before scroll after exhaustion still reopens A (and drops exhausted ref)
+  browser = { ...baseA }
+  failNext = 2
+  attemptPassiveReplace(propB)
+  clock.advance(PASSIVE_HISTORY_RETRY_MS)
+  expect(writer.hasPending()).toBe(false)
+  expect(writer.current()?.editorText, 'exhausted B readable before traversal').toBe('#B')
+  // Traverse away (Back cancels writer; even without cancel, mismatched index/key rejects)
+  curIndex = 2
+  curKey = 'k2'
+  expect(writer.current(), 'traversal to another entry drops exhausted ref').toBeNull()
+  curIndex = 3
+  curKey = 'k3'
+  expect(writer.current(), 'returning after traversal does not revive exhausted B').toBeNull()
+  expect(restores.readFor(readPos()), 'return data for A stays clean').toBeNull()
+  expect(browser.editorText, 'Forward reopens committed A').toBe('#A')
+  expect(browser.scrollPosition).toBe(752)
+
+  // Case 3: Show more after exhaustion commits B fold without mutating A
+  browser = { ...baseA }
+  failNext = 2
+  attemptPassiveReplace(propB)
+  clock.advance(PASSIVE_HISTORY_RETRY_MS)
+  attemptPassiveReplace(updatedEntry(currentView()!, { hideIndex: 5 }))
+  expect(browser.editorText, 'Show more after exhaustion commits B').toBe('#B')
+  expect(browser.hideIndex, 'Show more carries new fold on B').toBe(5)
+
+  // Case 4: Dropped on explicit cancel, supersession (browser base changed), and account reset
+  browser = { ...baseA }
+  failNext = 2
+  attemptPassiveReplace(propB)
+  clock.advance(PASSIVE_HISTORY_RETRY_MS)
+  writer.cancel()
+  expect(writer.current(), 'cancel() drops exhausted ref').toBeNull()
+
+  failNext = 2
+  attemptPassiveReplace(propB)
+  clock.advance(PASSIVE_HISTORY_RETRY_MS)
+  browser = entry(3, '#C', { orderHash: 'hC', scrollPosition: 612, scrollBase: 612, final: true })
+  expect(writer.current(), 'superseding browser state drops exhausted ref').toBeNull()
+
+  browser = { ...baseA }
+  failNext = 2
+  attemptPassiveReplace(propB)
+  clock.advance(PASSIVE_HISTORY_RETRY_MS)
+  writer.resetAccount()
+  expect(writer.current(), 'resetAccount() drops exhausted ref').toBeNull()
 })
