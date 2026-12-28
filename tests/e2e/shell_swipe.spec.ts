@@ -894,6 +894,365 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
       await waitSettledTraversal(page, '')
       await performSwipe(page, cdp, 1)
       await waitSettledTraversal(page, '#sw_b')
+      // Tap-only SVG opt-in and compatibility mouse guard inside a real item (Chromium Body layout)
+      const svgItemText = [
+        '#sw_b/svg Tap-only SVG equivalence item.',
+        '',
+        '```_html',
+        '<div id="e2e-svg-dot" class="dot" _clickable _cache_key="e2e-svg-dot"><script>',
+        'var dot = document.getElementById("e2e-svg-dot")',
+        'if (dot && !dot.querySelector("svg")) {',
+        '  var SVG = "http://www.w3.org/2000/svg"',
+        '  var XLINK = "http://www.w3.org/1999/xlink"',
+        '  var XHTML = "http://www.w3.org/1999/xhtml"',
+        '  var mk = function (tag, attrs) {',
+        '    var el = document.createElementNS(SVG, tag)',
+        '    if (attrs) for (var k in attrs) el.setAttribute(k, attrs[k])',
+        '    return el',
+        '  }',
+        '  var svg = mk("svg", { width: "300", height: "170", viewBox: "0 0 300 170", style: "display:block" })',
+        '  if (window.__e2eSvgMarked) svg.setAttribute("data-shell-swipe", "tap")',
+        '  svg.appendChild(mk("polygon", { class: "bg", points: "0,0 300,0 300,170 0,170", fill: "#181818" }))',
+        '  var nodeG = mk("g", { class: "node" })',
+        '  var tipA = mk("a", { class: "svg-tip" })',
+        '  tipA.setAttributeNS(XLINK, "xlink:title", "Node A tooltip")',
+        '  tipA.appendChild(mk("rect", { x: "100", y: "10", width: "100", height: "46", fill: "#2a3b4c" }))',
+        '  var nt = mk("text", { x: "150", y: "38", "text-anchor": "middle", fill: "#eee" })',
+        '  nt.textContent = "Node A"',
+        '  tipA.appendChild(nt)',
+        '  nodeG.appendChild(tipA)',
+        '  nodeG.addEventListener("click", function () {',
+        '    window.__e2eSvgCounts = window.__e2eSvgCounts || { modals: 0, links: 0, editors: 0 }',
+        '    window.__e2eSvgCounts.modals++',
+        '    window._modal("e2e-svg-node-modal", { confirm: "OK", background: "confirm" })',
+        '  })',
+        '  svg.appendChild(nodeG)',
+        '  var hrefA = mk("a", { class: "svg-href-link", href: "https://example.com/svg" })',
+        '  hrefA.appendChild(mk("rect", { x: "10", y: "66", width: "85", height: "40", fill: "#3a2a4c" }))',
+        '  var ht = mk("text", { x: "52", y: "91", "text-anchor": "middle", fill: "#eee" })',
+        '  ht.textContent = "href"',
+        '  hrefA.appendChild(ht)',
+        '  hrefA.addEventListener("click", function (ev) {',
+        '    ev.preventDefault()',
+        '    window.__e2eSvgCounts = window.__e2eSvgCounts || { modals: 0, links: 0, editors: 0 }',
+        '    window.__e2eSvgCounts.links++',
+        '  })',
+        '  svg.appendChild(hrefA)',
+        '  var xlinkA = mk("a", { class: "svg-xlink-link" })',
+        '  xlinkA.setAttributeNS(XLINK, "xlink:href", "https://example.com/xlink")',
+        '  xlinkA.appendChild(mk("rect", { x: "107", y: "66", width: "86", height: "40", fill: "#4c3a2a" }))',
+        '  var xt = mk("text", { x: "150", y: "91", "text-anchor": "middle", fill: "#eee" })',
+        '  xt.textContent = "xlink"',
+        '  xlinkA.appendChild(xt)',
+        '  xlinkA.addEventListener("click", function (ev) {',
+        '    ev.preventDefault()',
+        '    window.__e2eSvgCounts = window.__e2eSvgCounts || { modals: 0, links: 0, editors: 0 }',
+        '    window.__e2eSvgCounts.links++',
+        '  })',
+        '  svg.appendChild(xlinkA)',
+        '  var fo = mk("foreignObject", { class: "svg-fo", x: "205", y: "66", width: "85", height: "40" })',
+        '  var foDiv = document.createElementNS(XHTML, "div")',
+        '  foDiv.setAttribute("style", "width:85px;height:40px;line-height:40px;text-align:center;background:#2a4c3a;color:#eee;")',
+        '  foDiv.textContent = "fo"',
+        '  fo.appendChild(foDiv)',
+        '  svg.appendChild(fo)',
+        '  dot._clickable = function (ev) { return !!(ev.target && ev.target.closest(".node, a")) }',
+        '  dot.appendChild(svg)',
+        '}',
+        '</script></div>',
+        '```',
+        '',
+        'Ordinary eligible prose below the tap-only SVG for swipe partner testing.',
+      ].join('\n')
+
+      await page.evaluate(text => {
+        const w = window as unknown as {
+          __e2eSvgMarked?: boolean
+          __e2eSvgCounts?: { modals: number; links: number; editors: number }
+          __e2eSvgObs?: MutationObserver
+        }
+        w.__e2eSvgMarked = false
+        w.__e2eSvgCounts = { modals: 0, links: 0, editors: 0 }
+        const itemsRoot = document.querySelector('.items')
+        if (itemsRoot) {
+          w.__e2eSvgObs?.disconnect()
+          const obs = new MutationObserver(() => {
+            if (itemsRoot.querySelector('.super-container.editing, .item .editor')) w.__e2eSvgCounts!.editors++
+          })
+          obs.observe(itemsRoot, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] })
+          w.__e2eSvgObs = obs
+        }
+        window._create(text)
+      }, svgItemText)
+      await waitAllSaved(page)
+      await expect
+        .poll(
+          () =>
+            page.evaluate(() => {
+              const dot = document.getElementById('e2e-svg-dot')
+              return !!dot?.querySelector('svg .node') && !dot.querySelector('script')
+            }),
+          { message: 'tap-only SVG item rendered and cached', timeout: 15_000 },
+        )
+        .toBe(true)
+
+      const scrollSvgIntoView = async () => {
+        const targetY = await page.evaluate(() => {
+          const dot = document.getElementById('e2e-svg-dot')
+          if (!dot) return null
+          const r = dot.getBoundingClientRect()
+          const cur = document.body.scrollTop
+          const maxY = Math.max(0, document.body.scrollHeight - document.body.clientHeight)
+          return Math.max(0, Math.min(maxY, Math.round(cur + r.top - 180)))
+        })
+        expect(targetY, 'premise: #e2e-svg-dot visible to scroll into view').not.toBeNull()
+        await scrollAndRecord(page, targetY!, 'body')
+      }
+
+      const readSvgHits = async () =>
+        page.evaluate(() => {
+          const XLINK = 'http://www.w3.org/1999/xlink'
+          const dot = document.getElementById('e2e-svg-dot') as HTMLElement | null
+          const svg = dot?.querySelector('svg') as SVGSVGElement | null
+          if (!dot || !svg) return null
+          const r = svg.getBoundingClientRect()
+          const pt = (sx: number, sy: number) => {
+            const x = Math.round(r.left + sx)
+            const y = Math.round(r.top + sy)
+            return { x, y, hit: document.elementFromPoint(x, y) }
+          }
+          const node = pt(150, 33)
+          const bgCenter = pt(150, 142)
+          const href = pt(52, 86)
+          const bgLeft = pt(52, 142)
+          const xlink = pt(150, 86)
+          const fo = pt(247, 86)
+          const bgRight = pt(247, 142)
+          const tipA = node.hit?.closest('a') ?? null
+          const hrefA = href.hit?.closest('a') ?? null
+          const xlinkA = xlink.hit?.closest('a') ?? null
+          return {
+            mode: window._scroller_mode,
+            marked: svg.getAttribute('data-shell-swipe'),
+            directClickableParent: svg.parentElement === dot && dot.hasAttribute('_clickable'),
+            noHScroll: dot.scrollWidth <= dot.clientWidth,
+            nodeOk: !!node.hit?.closest('.node') && !!tipA && tipA.hasAttributeNS(XLINK, 'title') && !tipA.hasAttribute('href') && !tipA.hasAttributeNS(XLINK, 'href'),
+            bgCenterOk: !!bgCenter.hit?.classList.contains('bg'),
+            bgLeftOk: !!bgLeft.hit?.classList.contains('bg'),
+            bgRightOk: !!bgRight.hit?.classList.contains('bg'),
+            hrefOk: !!hrefA && hrefA.hasAttribute('href'),
+            xlinkOk: !!xlinkA && xlinkA.hasAttributeNS(XLINK, 'href') && !xlinkA.hasAttribute('href'),
+            foOk: !!fo.hit?.closest('foreignObject'),
+            node: { x: node.x, y: node.y },
+            bgCenter: { x: bgCenter.x, y: bgCenter.y },
+            href: { x: href.x, y: href.y },
+            bgLeft: { x: bgLeft.x, y: bgLeft.y },
+            xlink: { x: xlink.x, y: xlink.y },
+            fo: { x: fo.x, y: fo.y },
+            bgRight: { x: bgRight.x, y: bgRight.y },
+          }
+        })
+
+      const readSvgActions = () =>
+        page.evaluate(() => {
+          const c = (window as unknown as { __e2eSvgCounts?: { modals: number; links: number; editors: number } }).__e2eSvgCounts
+          return {
+            modals: c?.modals ?? -1,
+            links: c?.links ?? -1,
+            editors: c?.editors ?? -1,
+            openEditors: document.querySelectorAll('.items .super-container.editing, .items .item .editor').length,
+            modalVisible: !!document.querySelector('.background.visible'),
+          }
+        })
+
+      const curIdx = () =>
+        page.evaluate(() => (window as unknown as { navigation: { currentEntry: { index: number } } }).navigation.currentEntry.index)
+
+      try {
+        await scrollSvgIntoView()
+        const unmarkedHits = await readSvgHits()
+        expect(unmarkedHits, 'premise: unmarked equivalent SVG hit-testable inside item').toBeTruthy()
+        expect({
+          mode: unmarkedHits!.mode,
+          marked: unmarkedHits!.marked,
+          directClickableParent: unmarkedHits!.directClickableParent,
+          noHScroll: unmarkedHits!.noHScroll,
+          nodeOk: unmarkedHits!.nodeOk,
+          bgCenterOk: unmarkedHits!.bgCenterOk,
+          bgLeftOk: unmarkedHits!.bgLeftOk,
+          bgRightOk: unmarkedHits!.bgRightOk,
+          hrefOk: unmarkedHits!.hrefOk,
+          xlinkOk: unmarkedHits!.xlinkOk,
+          foOk: unmarkedHits!.foOk,
+        }, 'premise: unmarked SVG geometry and hit targets').toEqual({
+          mode: 'body',
+          marked: null,
+          directClickableParent: true,
+          noHScroll: true,
+          nodeOk: true,
+          bgCenterOk: true,
+          bgLeftOk: true,
+          bgRightOk: true,
+          hrefOk: true,
+          xlinkOk: true,
+          foOk: true,
+        })
+
+        // 1. Identical start on UNMARKED SVG is refused (stays on #sw_b, zero modal/edit)
+        const unmarkedScrolls = await waitScrollQuiet(page)
+        await cdpTwoFingerSwipe(cdp, { x: unmarkedHits!.node.x, y1: unmarkedHits!.node.y, y2: unmarkedHits!.bgCenter.y }, [
+          { dx: 30, dy: 0 },
+          { dx: 60, dy: 0 },
+          { dx: 95, dy: 0 },
+        ])
+        await page.waitForTimeout(150)
+        expect({ key: await curKey(), scrolls: await scrollCount(page) }, 'unmarked SVG rejects two-finger swipe').toEqual({
+          key: bKey,
+          scrolls: unmarkedScrolls,
+        })
+        expect(await readSvgActions(), 'unmarked refusal triggers zero modal/edit/link actions').toEqual({
+          modals: 0, links: 0, editors: 0, openEditors: 0, modalVisible: false,
+        })
+
+        // 2. Mark the exact same outer SVG with data-shell-swipe="tap"
+        await page.evaluate(() => {
+          ;(window as unknown as { __e2eSvgMarked?: boolean }).__e2eSvgMarked = true
+          document.querySelector('#e2e-svg-dot > svg')?.setAttribute('data-shell-swipe', 'tap')
+        })
+        const markedHits = await readSvgHits()
+        expect(markedHits?.marked, 'outer SVG carries data-shell-swipe="tap"').toBe('tap')
+        expect(markedHits?.node, 'identical coordinates for marked start').toEqual(unmarkedHits!.node)
+        expect(markedHits?.bgCenter, 'identical bg coordinates for marked start').toEqual(unmarkedHits!.bgCenter)
+
+        // 3. Refusals inside marked SVG: both SVG link forms (href and xlink:href) and foreignObject
+        for (const [label, start] of [
+          ['a[href]', { x: markedHits!.href.x, y1: markedHits!.href.y, y2: markedHits!.bgLeft.y }],
+          ['a[xlink:href]', { x: markedHits!.xlink.x, y1: markedHits!.xlink.y, y2: markedHits!.bgCenter.y }],
+          ['foreignObject', { x: markedHits!.fo.x, y1: markedHits!.fo.y, y2: markedHits!.bgRight.y }],
+        ] as const) {
+          const sBefore = await waitScrollQuiet(page)
+          await cdpTwoFingerSwipe(cdp, start, [{ dx: 30, dy: 0 }, { dx: 60, dy: 0 }, { dx: 95, dy: 0 }])
+          await page.waitForTimeout(150)
+          expect({ key: await curKey(), scrolls: await scrollCount(page) }, `marked SVG still refuses ${label}`).toEqual({
+            key: bKey,
+            scrolls: sBefore,
+          })
+          expect(await readSvgActions(), `${label} refusal triggers zero modal/edit/link actions`).toEqual({
+            modals: 0, links: 0, editors: 0, openEditors: 0, modalVisible: false,
+          })
+        }
+
+        // 4. Short cancellation on marked SVG (node-first and blank-bg-first) stays on #sw_b with zero modal/edit
+        const shortScrolls1 = await waitScrollQuiet(page)
+        await cdpTwoFingerSwipe(cdp, { x: markedHits!.node.x, y1: markedHits!.node.y, y2: markedHits!.bgCenter.y }, [
+          { dx: 15, dy: 0 },
+          { dx: 25, dy: 0 },
+        ])
+        await page.waitForTimeout(150)
+        expect({ key: await curKey(), scrolls: await scrollCount(page) }, 'short swipe on marked SVG cancels without navigating').toEqual({
+          key: bKey,
+          scrolls: shortScrolls1,
+        })
+        expect(await readSvgActions(), 'short cancellation (node first) triggers zero modal/edit').toEqual({
+          modals: 0, links: 0, editors: 0, openEditors: 0, modalVisible: false,
+        })
+
+        const shortScrolls2 = await waitScrollQuiet(page)
+        await cdpTwoFingerSwipe(cdp, { x: markedHits!.node.x, y1: markedHits!.bgCenter.y, y2: markedHits!.node.y }, [
+          { dx: 4, dy: 0 },
+        ])
+        await page.waitForTimeout(150)
+        expect({ key: await curKey(), scrolls: await scrollCount(page) }, 'tiny two-finger cancel on blank SVG bg stays on entry').toEqual({
+          key: bKey,
+          scrolls: shortScrolls2,
+        })
+        expect(await readSvgActions(), 'short cancellation (blank bg first) triggers zero modal/edit').toEqual({
+          modals: 0, links: 0, editors: 0, openEditors: 0, modalVisible: false,
+        })
+
+        // 5. Identical marked start (tooltip-only xlink:title node + blank bg) performs one adjacent Back
+        const idxBeforeBack = await curIdx()
+        await waitScrollQuiet(page)
+        await cdpTwoFingerSwipe(cdp, { x: markedHits!.node.x, y1: markedHits!.node.y, y2: markedHits!.bgCenter.y }, [
+          { dx: 30, dy: 0 },
+          { dx: 60, dy: 0 },
+          { dx: 95, dy: 0 },
+        ])
+        await waitSettledTraversal(page, '')
+        await page.waitForTimeout(150)
+        expect(await curIdx(), 'marked SVG swipe moves exactly one adjacent Back step').toBe(idxBeforeBack - 1)
+        expect(await readSvgActions(), 'Back swipe triggers zero modal/edit actions').toEqual({
+          modals: 0, links: 0, editors: 0, openEditors: 0, modalVisible: false,
+        })
+
+        // 6. Recheck hits after Back on Entry A and perform one adjacent Forward from the marked SVG
+        await scrollSvgIntoView()
+        const afterBackHits = await readSvgHits()
+        expect(afterBackHits, 'SVG re-hit-tested after Back navigation').toBeTruthy()
+        expect({
+          marked: afterBackHits!.marked,
+          directClickableParent: afterBackHits!.directClickableParent,
+          nodeOk: afterBackHits!.nodeOk,
+          bgCenterOk: afterBackHits!.bgCenterOk,
+        }, 'post-Back SVG hit targets valid').toEqual({
+          marked: 'tap',
+          directClickableParent: true,
+          nodeOk: true,
+          bgCenterOk: true,
+        })
+        await waitScrollQuiet(page)
+        await cdpTwoFingerSwipe(cdp, { x: afterBackHits!.node.x, y1: afterBackHits!.node.y, y2: afterBackHits!.bgCenter.y }, [
+          { dx: -30, dy: 0 },
+          { dx: -60, dy: 0 },
+          { dx: -95, dy: 0 },
+        ])
+        await waitSettledTraversal(page, '#sw_b')
+        await page.waitForTimeout(150)
+        expect(await curIdx(), 'marked SVG swipe moves exactly one adjacent Forward step').toBe(idxBeforeBack)
+        expect(await curKey(), 'Forward returns to Entry B').toBe(bKey)
+        expect(await readSvgActions(), 'Forward swipe triggers zero modal/edit actions').toEqual({
+          modals: 0, links: 0, editors: 0, openEditors: 0, modalVisible: false,
+        })
+
+        // 7. Recheck hits after Forward navigation, then tap node once -> exactly one modal, zero editor
+        const afterFwdHits = await readSvgHits()
+        expect(afterFwdHits, 'SVG re-hit-tested after Forward navigation').toBeTruthy()
+        expect({
+          marked: afterFwdHits!.marked,
+          directClickableParent: afterFwdHits!.directClickableParent,
+          nodeOk: afterFwdHits!.nodeOk,
+          bgCenterOk: afterFwdHits!.bgCenterOk,
+          hrefOk: afterFwdHits!.hrefOk,
+          xlinkOk: afterFwdHits!.xlinkOk,
+        }, 'post-Forward SVG hit targets valid').toEqual({
+          marked: 'tap',
+          directClickableParent: true,
+          nodeOk: true,
+          bgCenterOk: true,
+          hrefOk: true,
+          xlinkOk: true,
+        })
+        await cdpTap(cdp, afterFwdHits!.node.x, afterFwdHits!.node.y)
+        await expect(page.locator('.background.visible .modal')).toContainText('e2e-svg-node-modal', { timeout: 5_000 })
+        expect(await readSvgActions(), 'next node tap opens exactly one modal with zero editor').toEqual({
+          modals: 1, links: 0, editors: 0, openEditors: 0, modalVisible: true,
+        })
+        await page.keyboard.press('Escape')
+        await expect(page.locator('.background.visible')).toBeHidden({ timeout: 5_000 })
+
+        // Restore Entry A scroll (aBodyPos) and return to Entry B (#sw_b) for subsequent sections
+        await performSwipe(page, cdp, -1)
+        await waitSettledTraversal(page, '')
+        await scrollAndRecord(page, aBodyPos, 'body')
+        await performSwipe(page, cdp, 1)
+        await waitSettledTraversal(page, '#sw_b')
+      } finally {
+        await page.evaluate(() => {
+          const w = window as unknown as { __e2eSvgObs?: MutationObserver }
+          w.__e2eSvgObs?.disconnect()
+          delete w.__e2eSvgObs
+        })
+      }
     }
 
     // 1e. Draft refusal: start at headerTop so focus + insertText scroll nothing, isolating the draft guard

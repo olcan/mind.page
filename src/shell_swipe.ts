@@ -217,7 +217,7 @@ const EXCLUDED_START_SELECTOR =
   '.log-summary, .deps-summary, .dependents-summary, .deps-title, .dependents-title, ' +
   'code[data-tag-link], code[data-command-link], .lc-header, .lc-uncertain, .lc-close, .lc-fold, ' +
   '.column-padding, .column.hidden, .super-container.hidden, ' +
-  'a[href], button, input, select, textarea, summary, label, audio, video, canvas, svg, iframe, frame, object, embed, ' +
+  'a[href], button, input, select, textarea, summary, label, audio, video, canvas, iframe, frame, object, embed, foreignObject, ' +
   '[contenteditable]:not([contenteditable="false" i]), [role="button"], [role="link"], [role="menuitem"], [role="checkbox"], [role="radio"], [role="switch"], [role="slider"], [role="textbox"], [role="combobox"], [role="tab"], [tabindex]:not([tabindex="-1"])'
 
 export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeController {
@@ -226,11 +226,11 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
   const safe = (fn: () => void) => { try { fn() } catch {} }
   type PairTargets = { readonly idA: number; readonly targetA: EventTarget | null; readonly idB: number; readonly targetB: EventTarget | null; revealed: boolean; cueSide: SwipeDirection | null; cueProg: number }
   type PendingHalf =
-    | { readonly kind: 'start'; readonly time: number; readonly arr: number; readonly te: TouchEvent; readonly s0: TouchSample; readonly s1: TouchSample; readonly t0: EventTarget; readonly t1: EventTarget; readonly needS: TouchSample; readonly needT: EventTarget; readonly changed: readonly TouchSample[]; readonly eligWhy: SwipeReason | null; readonly eligible: boolean }
+    | { readonly kind: 'start'; readonly time: number; readonly arr: number; readonly te: TouchEvent; readonly s0: TouchSample; readonly s1: TouchSample; readonly t0: EventTarget; readonly t1: EventTarget; readonly needS: TouchSample; readonly needT: EventTarget; readonly changed: readonly TouchSample[]; readonly eligWhy: SwipeReason | null; readonly eligible: boolean; readonly svgWaived: boolean }
     | { readonly kind: 'end'; readonly time: number; readonly arr: number; readonly te: TouchEvent; readonly end: TouchSample; readonly remId: number; readonly remTarget: EventTarget }
   let state: SwipeState = IDLE_SWIPE_STATE, startToken: string | null = null, startScroll: number[] | null = null, oneHadSel = false
   let pairTargets: PairTargets | null = null, pending: PendingHalf | null = null
-  let busyId = 0, nextBusyId = 0, destroyed = false, composing = false, lastScrollTime = -Infinity
+  let busyId = 0, nextBusyId = 0, destroyed = false, composing = false, suppressMouse = false, lastScrollTime = -Infinity
   let cueTimer: number | null = null, cueRun = 0, cueMode: 'none' | 'preview' | 'cancel' = 'none'
   const clearCueTimer = () => {
     cueRun++
@@ -356,6 +356,7 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     const openPh = pending?.kind === 'start' ? 'idle' : state.phase
     flushPending(true)
     composing = false
+    suppressMouse = false
     state = IDLE_SWIPE_STATE
     oneHadSel = false
     detachPair()
@@ -381,24 +382,58 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
   }
   const snapDiff = (a: number[], b: number[]): 'snap_scale' | 'snap_pos' | null =>
     Math.abs(a[8] - b[8]) > 0.001 ? 'snap_scale' : a.some((v, i) => i < 8 && Math.abs(v - b[i]) > 0.5) ? 'snap_pos' : null
-  const targetRefusal = (target: EventTarget | null): 'target_out' | 'target_ctrl' | 'target_hscroll' | null => {
+  const XLINK_NS = 'http://www.w3.org/1999/xlink'
+  const hasLinkAnchor = (el: Element): boolean => {
+    for (let a = el.closest('a'); a; a = a.parentElement?.closest('a') ?? null) {
+      if (a.hasAttribute?.('href') || a.hasAttributeNS?.(XLINK_NS, 'href') || a.hasAttribute?.('xlink:href')) return true
+    }
+    return false
+  }
+  const classifyTarget = (target: EventTarget | null): { readonly refusal: 'target_out' | 'target_ctrl' | 'target_hscroll' | null; readonly svgWaived: boolean } => {
     const root = deps.getContentRoot(), el = target instanceof Element ? target : (target as Node | null)?.parentElement ?? null
-    if (!root || !el || !el.isConnected || !root.contains(el)) return 'target_out'
-    if (el.closest(EXCLUDED_START_SELECTOR)) return 'target_ctrl'
+    if (!root || !el || !el.isConnected || !root.contains(el)) return { refusal: 'target_out', svgWaived: false }
+    if (el.closest(EXCLUDED_START_SELECTOR) || hasLinkAnchor(el)) return { refusal: 'target_ctrl', svgWaived: false }
     const mark = el.closest('mark')
     const clickable = el.closest('[_clickable]')
-    if (clickable && (
-      mark || clickable !== (win as Window & { _todoer_windows?: { light?: { el?: Element } } })._todoer_windows?.light?.el ||
-      !clickable.matches('.content[data-todoer-line-dim]') ||
-      clickable.parentElement?.closest('[_clickable]')
-    )) return 'target_ctrl'
-    if (mark && (!(win as Window & { _todoer_touch_watch?: unknown })._todoer_touch_watch ||
-      !mark.closest('.todoer-widget > .list > .list-item-container[data-id] > .list-item'))) return 'target_ctrl'
+    const svg = el.closest('svg')
+    let svgWaived = false
+    if (svg) {
+      const host = svg.parentElement
+      if (
+        mark ||
+        !svg.matches('svg[data-shell-swipe="tap"]') ||
+        !host ||
+        host.closest('svg') ||
+        !host.matches('[_clickable]') ||
+        clickable !== host ||
+        host.parentElement?.closest('[_clickable]')
+      ) return { refusal: 'target_ctrl', svgWaived: false }
+      svgWaived = true
+    } else {
+      if (clickable && (
+        mark || clickable !== (win as Window & { _todoer_windows?: { light?: { el?: Element } } })._todoer_windows?.light?.el ||
+        !clickable.matches('.content[data-todoer-line-dim]') ||
+        clickable.parentElement?.closest('[_clickable]')
+      )) return { refusal: 'target_ctrl', svgWaived: false }
+      if (mark && (!(win as Window & { _todoer_touch_watch?: unknown })._todoer_touch_watch ||
+        !mark.closest('.todoer-widget > .list > .list-item-container[data-id] > .list-item'))) return { refusal: 'target_ctrl', svgWaived: false }
+    }
     for (let cur: Element | null = el; cur && cur !== doc.body && cur !== doc.documentElement; cur = cur.parentElement) {
       const ox = win.getComputedStyle(cur).overflowX
-      if (ox === 'scroll' || ((ox === 'auto' || ox === 'overlay') && cur.scrollWidth > cur.clientWidth + 1)) return 'target_hscroll'
+      if (ox === 'scroll' || ((ox === 'auto' || ox === 'overlay') && cur.scrollWidth > cur.clientWidth + 1)) {
+        return { refusal: 'target_hscroll', svgWaived: false }
+      }
     }
-    return null
+    return { refusal: null, svgWaived }
+  }
+  const checkPairStart = (time: number, t0: EventTarget | null, t1: EventTarget | null, latchedSel = false) => {
+    const envWhy = envRefusal(time, latchedSel)
+    if (envWhy) return { eligWhy: envWhy as SwipeReason | null, eligible: false, svgWaived: false }
+    const r0 = classifyTarget(t0)
+    if (r0.refusal) return { eligWhy: r0.refusal as SwipeReason | null, eligible: false, svgWaived: false }
+    const r1 = classifyTarget(t1)
+    if (r1.refusal) return { eligWhy: r1.refusal as SwipeReason | null, eligible: false, svgWaived: false }
+    return { eligWhy: null as SwipeReason | null, eligible: true, svgWaived: r0.svgWaived || r1.svgWaived }
   }
   const sample = (list?: TouchList | null): TouchSample[] => (list ? Array.from(list, t => ({ id: t.identifier, x: t.clientX, y: t.clientY })) : [])
   const runTraverse = (direction: SwipeDirection, at = now(), token: string | null = null, fromPair = false): SwipeReason | null => {
@@ -458,9 +493,18 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     }
     if (why) showCancel(pair, why)
   }
+  const onCompatMouse = (isClick: boolean) => (e: Event) => {
+    if (!suppressMouse || !e.isTrusted) return
+    if (isClick && !((e as MouseEvent).detail > 0)) return
+    e.preventDefault()
+    e.stopPropagation()
+    e.stopImmediatePropagation?.()
+    if (isClick) suppressMouse = false
+  }
   const onTouch = (type: 'touchstart' | 'touchmove' | 'touchend') => (e: Event) => {
     const te = e as TouchEvent
     if (!te.isTrusted) return
+    if (type === 'touchstart' && (te.touches?.length ?? 0) === 1) suppressMouse = false
     const arr = obs ? now() : 0
     if (pending) {
       const p = pending, time = eventTime(te), touches = sample(te.touches), changed = type === 'touchmove' ? [] : sample(te.changedTouches)
@@ -472,6 +516,7 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
           state = step.state
           if (state.phase === 'tracking') {
             hideCue()
+            suppressMouse = p.svgWaived
             pairTargets = { idA: p.s0.id, targetA: p.t0, idB: p.s1.id, targetB: p.t1, revealed: false, cueSide: null, cueProg: 0 }
           } else {
             detachPair()
@@ -504,9 +549,9 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
       const s0 = touches[0], s1 = touches[1], t0 = te.touches[0]?.target ?? null, t1 = te.touches[1]?.target ?? null, ch = changed[0], chT = te.changedTouches[0]?.target ?? null
       const match0 = sameSample(ch, s0) && chT === t0, match1 = sameSample(ch, s1) && chT === t1
       if (finite(s0) && finite(s1) && s0.id !== s1.id && t0 !== null && t1 !== null && t0 !== t1 && (match0 || match1)) {
-        const eligWhy = envRefusal(time) ?? targetRefusal(t0) ?? targetRefusal(t1), eligible = eligWhy === null
+        const { eligWhy, eligible, svgWaived } = checkPairStart(time, t0, t1)
         if (eligible) { startToken = deps.getEntryToken(); startScroll = readScroll() }
-        pending = { kind: 'start', time, arr, te, s0, s1, t0, t1, needS: match0 ? s1 : s0, needT: match0 ? t1 : t0, changed, eligWhy, eligible }
+        pending = { kind: 'start', time, arr, te, s0, s1, t0, t1, needS: match0 ? s1 : s0, needT: match0 ? t1 : t0, changed, eligWhy, eligible, svgWaived }
         return
       }
     }
@@ -515,10 +560,9 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
       if (ch.id === pairTargets.idA && chT === pairTargets.targetA) { hidePreview(); pending = { kind: 'end', time, arr, te, end: ch, remId: pairTargets.idB, remTarget: pairTargets.targetB }; return }
       if (ch.id === pairTargets.idB && chT === pairTargets.targetB) { hidePreview(); pending = { kind: 'end', time, arr, te, end: ch, remId: pairTargets.idA, remTarget: pairTargets.targetA }; return }
     }
-    let eligWhy: SwipeReason | null = null, eligible = false
+    let eligWhy: SwipeReason | null = null, eligible = false, svgWaived = false
     if (type === 'touchstart' && touches.length === 2 && ((state.phase === 'idle' && changed.length === 2) || (state.phase === 'one' && changed.length === 1))) {
-      eligWhy = envRefusal(time, state.phase === 'one' && oneHadSel) ?? targetRefusal(te.touches[0].target) ?? targetRefusal(te.touches[1].target)
-      eligible = eligWhy === null
+      ;({ eligWhy, eligible, svgWaived } = checkPairStart(time, te.touches[0].target, te.touches[1].target, state.phase === 'one' && oneHadSel))
       if (eligible) { startToken = deps.getEntryToken(); startScroll = readScroll() }
     }
     const step = stepSwipeSequence(
@@ -530,6 +574,7 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     else if (state.phase !== 'one') oneHadSel = false
     if ((prev.phase === 'idle' || prev.phase === 'one') && state.phase === 'tracking') {
       hideCue()
+      suppressMouse = svgWaived
       pairTargets = { idA: touches[0].id, targetA: te.touches[0]?.target ?? null, idB: touches[1].id, targetB: te.touches[1]?.target ?? null, revealed: false, cueSide: null, cueProg: 0 }
     }
     const why = step.reason === 'ineligible' ? (eligWhy ?? 'route') : step.reason
@@ -557,16 +602,18 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     if (state.phase !== 'idle') { state = stepSwipeSequence(state, { type: 'scroll' }).state; oneHadSel = false; cancelPair(kind) }
     if (obs && (prev.phase !== 'idle' || wasPendingStart)) safe(() => obs.onScroll?.(kind, prev))
   }
-  const pc: AddEventListenerOptions = { capture: true, passive: true }, pa: AddEventListenerOptions = { passive: true }
+  const pc: AddEventListenerOptions = { capture: true, passive: true }, pa: AddEventListenerOptions = { passive: true }, cap: AddEventListenerOptions = { capture: true }
   const binds: [EventTarget, string, EventListener, AddEventListenerOptions?][] = [
     [win, 'touchstart', onTouch('touchstart'), pc], [win, 'touchmove', onTouch('touchmove'), pc], [win, 'touchend', onTouch('touchend'), pc],
+    [win, 'pointerdown', e => { const pe = e as PointerEvent; if (pe.isTrusted && (pe.pointerType === 'mouse' || pe.pointerType === 'pen')) suppressMouse = false }, pc],
+    [win, 'mousedown', onCompatMouse(false), cap], [win, 'click', onCompatMouse(true), cap],
     [win, 'choose', e => {
       if (state.phase === 'one' && e.target instanceof Element && e.target.matches('.todoer-widget > .list')) state = REJECTED
     }, pc],
     [win, 'touchcancel', e => { const te = e as TouchEvent; if (te.isTrusted) { const wasPendingStart = pending?.kind === 'start'; flushPending(true); const prev = wasPendingStart ? IDLE_SWIPE_STATE : state; state = stepSwipeSequence(state, { type: 'cancel', touches: sample(te.touches) }).state; oneHadSel = false; cancelPair('cancel'); if (obs) safe(() => obs.onCancel?.(te, prev, state)) } }, pc],
     [win, 'scroll', onScrollOrScale('scroll'), pc], [win, 'popstate', () => clearAttempt('reset_pop'), pc],
     [win, 'compositionstart', () => { composing = true; clearAttempt('reset_comp') }, pc], [win, 'compositionend', () => { composing = false }, pc],
-    [win, 'blur', () => { composing = false; clearAttempt('reset_blur') }], [win, 'pagehide', () => { busyId = 0; closeAttempt('hide', 'reset_hide') }],
+    [win, 'blur', () => { composing = false; suppressMouse = false; clearAttempt('reset_blur') }], [win, 'pagehide', () => { busyId = 0; closeAttempt('hide', 'reset_hide') }],
     [doc, 'visibilitychange', () => { if (doc.visibilityState !== 'visible') closeAttempt('hide', 'reset_vis') }],
   ]
   if (win.visualViewport) binds.push([win.visualViewport, 'scroll', onScrollOrScale('vp_scroll'), pa], [win.visualViewport, 'resize', onScrollOrScale('vp_resize'), pa])

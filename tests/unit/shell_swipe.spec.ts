@@ -2417,7 +2417,8 @@ function makeTodoMarkEnv(opts: { watch?: boolean } = {}) {
     raw: string,
   ): boolean => {
     const s = raw.trim()
-    if (!s || /\s|>|\+|~/.test(s) || s.includes(':not(')) return false
+    const noNot = s.replace(/:not\([^)]*\)/g, '')
+    if (!s || /\s|>|\+|~/.test(noNot)) return false
     let rest = s
     const tagM = /^[a-z]+/i.exec(rest)
     if (tagM) {
@@ -2434,6 +2435,15 @@ function makeTodoMarkEnv(opts: { watch?: boolean } = {}) {
         if (!m || !(m[1] in el.attrs)) return false
         if (m[2] !== undefined && el.attrs[m[1]] !== m[2]) return false
         rest = rest.slice(m[0].length)
+      } else if (rest.startsWith(':not(')) {
+        const m = /^:not\(\[([a-z0-9_-]+)(?:="([^"]*)"(?:\s+(i))?)?\]\)/i.exec(rest)
+        if (!m) return false
+        if (m[1] in el.attrs) {
+          if (m[2] === undefined) return false
+          const eq = m[3] ? el.attrs[m[1]].toLowerCase() === m[2].toLowerCase() : el.attrs[m[1]] === m[2]
+          if (eq) return false
+        }
+        rest = rest.slice(m[0].length)
       } else return false
     }
     return true
@@ -2444,6 +2454,7 @@ function makeTodoMarkEnv(opts: { watch?: boolean } = {}) {
     tag?: string
     classes?: string[]
     attrs?: Record<string, string>
+    nsAttrs?: Record<string, Record<string, string>>
     parent?: HTMLElement | null
     todoRow?: boolean
     todoList?: boolean
@@ -2458,6 +2469,7 @@ function makeTodoMarkEnv(opts: { watch?: boolean } = {}) {
       classes: new Set(cfg.classes ?? []),
       attrs: cfg.attrs ?? {},
     }
+    const nsAttrs = cfg.nsAttrs ?? {}
     const matchesSel = (sel: string): boolean =>
       sel.split(',').some(part => {
         const s = part.trim()
@@ -2471,6 +2483,10 @@ function makeTodoMarkEnv(opts: { watch?: boolean } = {}) {
     el.clientWidth = cfg.clientWidth ?? 390
     el._overflowX = cfg.overflowX ?? 'visible'
     el._inRoot = cfg.inRoot ?? true
+    el.getAttribute = (name: string) => (name in shape.attrs ? shape.attrs[name] : null)
+    el.hasAttribute = (name: string) => name in shape.attrs
+    el.hasAttributeNS = (ns: string | null, local: string) =>
+      ns === null ? local in shape.attrs : !!(nsAttrs[ns] && local in nsAttrs[ns])
     el.matches = matchesSel
     el.closest = (sel: string) => {
       for (
@@ -3451,5 +3467,648 @@ test('swipe cue: restart during yellow at 0, 490, 620, and 749 ms clears at admi
       p.e.advance(1); expect(p.visible, `${kind} 750`).toBe(false)
       p.e.ctrl.destroy()
     }
+  })
+})
+
+const XLINK_NS = 'http://www.w3.org/1999/xlink'
+
+test('tap-only svg: allows root, node, edge, background, and tooltip-only xlink:title with prose either way or both inside across simultaneous, staggered, and split starts', async () => {
+  await withFakeElement(async () => {
+    const e = makeTodoMarkEnv({ watch: false })
+    const prose = e.makeEl({ tag: 'p' })
+    const host = e.makeEl({ tag: 'div', classes: ['dot'], attrs: { _clickable: '' } })
+    const svg = e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' }, parent: host })
+    const bg = e.makeEl({ tag: 'polygon', parent: svg })
+    const nodeG = e.makeEl({ tag: 'g', classes: ['node'], parent: svg })
+    const tipNsA = e.makeEl({ tag: 'a', nsAttrs: { [XLINK_NS]: { title: 'Node tooltip' } }, parent: nodeG })
+    const nodeShape = e.makeEl({ tag: 'ellipse', parent: tipNsA })
+    const nodeLabel = e.makeEl({ tag: 'text', parent: tipNsA })
+    const nodeText = { parentElement: nodeLabel } as unknown as HTMLElement
+    const edgeG = e.makeEl({ tag: 'g', classes: ['edge'], parent: svg })
+    const tipAttrA = e.makeEl({ tag: 'a', attrs: { 'xlink:title': 'Edge tooltip' }, parent: edgeG })
+    const edgePath = e.makeEl({ tag: 'path', parent: tipAttrA })
+    const useGlyph = e.makeEl({ tag: 'use', nsAttrs: { [XLINK_NS]: { href: '#glyph' } }, parent: nodeG })
+
+    const host2 = e.makeEl({ tag: 'div', classes: ['dot'], attrs: { _clickable: '' } })
+    const svg2 = e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' }, parent: host2 })
+    const node2 = e.makeEl({ tag: 'ellipse', parent: svg2 })
+
+    const pairs: ReadonlyArray<[HTMLElement, HTMLElement, string]> = [
+      [svg, prose, 'root+prose'],
+      [prose, svg, 'prose+root'],
+      [nodeShape, prose, 'node+prose'],
+      [prose, nodeLabel, 'prose+nodeLabel'],
+      [nodeText, prose, 'textNode+prose'],
+      [edgePath, prose, 'edge+prose'],
+      [prose, edgePath, 'prose+edge'],
+      [bg, prose, 'bg+prose'],
+      [prose, bg, 'prose+bg'],
+      [useGlyph, prose, 'use+prose'],
+      [nodeShape, edgePath, 'node+edge'],
+      [svg, bg, 'root+bg'],
+      [bg, nodeLabel, 'bg+node'],
+      [nodeShape, node2, 'svg1+svg2'],
+    ]
+
+    let expectedSteps = 0
+    for (const [a, b, label] of pairs) {
+      for (const shape of ['sim', 'staggered', 'split'] as const) {
+        const before = e.traversed.length
+        if (shape === 'split') e.splitSwipeRight(a, b)
+        else e.swipeRight(a, b, shape === 'sim')
+        await e.flush()
+        expectedSteps++
+        expect(e.traversed.length - before, `${label}/${shape} one step`).toBe(1)
+        expect(e.traversed.at(-1), `${label}/${shape} Back`).toBe('k0')
+      }
+    }
+    expect(e.traversed.length).toBe(expectedSteps)
+    expect(e.reasons).toEqual([])
+    e.ctrl.destroy()
+  })
+})
+
+test('tap-only svg: rejects missing or wrong marker, replaced svg, wrong parent, host padding, and siblings on either finger', async () => {
+  await withFakeElement(async () => {
+    const e = makeTodoMarkEnv({ watch: false })
+    const prose = e.makeEl({ tag: 'p' })
+
+    const goodHost = e.makeEl({ tag: 'div', classes: ['dot'], attrs: { _clickable: '' } })
+    const goodSvg = e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' }, parent: goodHost })
+    const goodNode = e.makeEl({ tag: 'ellipse', parent: goodSvg })
+    const hostSibling = e.makeEl({ tag: 'p', parent: goodHost })
+
+    // Replacing the marked svg with a fresh unmarked svg removes permission
+    e.swipeRight(goodNode, prose, true)
+    await e.flush()
+    expect(e.traversed).toEqual(['k0'])
+    e.traversed.length = 0
+    const replacedSvg = e.makeEl({ tag: 'svg', parent: goodHost })
+    const replacedNode = e.makeEl({ tag: 'ellipse', parent: replacedSvg })
+
+    const unmarkedHost = e.makeEl({ tag: 'div', attrs: { _clickable: '' } })
+    const unmarkedSvg = e.makeEl({ tag: 'svg', parent: unmarkedHost })
+    const unmarkedNode = e.makeEl({ tag: 'ellipse', parent: unmarkedSvg })
+    const grapherSvg = e.makeEl({ tag: 'svg' })
+    const grapherNode = e.makeEl({ tag: 'rect', parent: grapherSvg })
+
+    const wrongMarkers = ['', 'TAP', 'swipe', 'tap ', '1'].map(v => {
+      const h = e.makeEl({ tag: 'div', attrs: { _clickable: '' } })
+      const s = e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': v }, parent: h })
+      return e.makeEl({ tag: 'rect', parent: s })
+    })
+
+    const markerOnHost = e.makeEl({ tag: 'div', attrs: { _clickable: '', 'data-shell-swipe': 'tap' } })
+    const unmarkedUnderMarkedHost = e.makeEl({ tag: 'svg', parent: markerOnHost })
+    const unmarkedUnderMarkedHostNode = e.makeEl({ tag: 'rect', parent: unmarkedUnderMarkedHost })
+
+    const plainParent = e.makeEl({ tag: 'div' })
+    const noClickableParentSvg = e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' }, parent: plainParent })
+    const noClickableParentNode = e.makeEl({ tag: 'rect', parent: noClickableParentSvg })
+    const orphanSvg = e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' } })
+
+    const outerClickable = e.makeEl({ tag: 'div', attrs: { _clickable: '' } })
+    const middleWrapper = e.makeEl({ tag: 'div', parent: outerClickable })
+    const indirectParentSvg = e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' }, parent: middleWrapper })
+    const indirectParentNode = e.makeEl({ tag: 'rect', parent: indirectParentSvg })
+
+    const bads = [
+      replacedSvg,
+      replacedNode,
+      unmarkedSvg,
+      unmarkedNode,
+      grapherSvg,
+      grapherNode,
+      ...wrongMarkers,
+      unmarkedUnderMarkedHost,
+      unmarkedUnderMarkedHostNode,
+      noClickableParentSvg,
+      noClickableParentNode,
+      orphanSvg,
+      indirectParentSvg,
+      indirectParentNode,
+      goodHost,
+      hostSibling,
+    ]
+
+    for (const bad of bads) {
+      e.swipeRight(bad, prose, true)
+      await e.flush()
+      e.swipeRight(prose, bad, false)
+      await e.flush()
+      e.splitSwipeRight(goodNode, bad)
+      await e.flush()
+      e.splitSwipeRight(bad, goodNode)
+      await e.flush()
+    }
+    expect(e.traversed).toEqual([])
+    expect(e.reasons).toEqual(Array(bads.length * 4).fill('target_ctrl'))
+    e.ctrl.destroy()
+  })
+})
+
+test('tap-only svg: preserves nested or enclosing svg and _clickable, foreignObject, both svg link forms, canvas, frames, controls, marks, editors, and separate Todoer exceptions on either finger', async () => {
+  await withFakeElement(async () => {
+    const e = makeTodoMarkEnv({ watch: true })
+    const prose = e.makeEl({ tag: 'p' })
+    const mkMarked = (parent?: HTMLElement | null, hostExtra: Parameters<typeof e.makeEl>[0] = {}, svgExtra: Parameters<typeof e.makeEl>[0] = {}) => {
+      const host = e.makeEl({
+        tag: 'div',
+        ...hostExtra,
+        attrs: { _clickable: '', ...(hostExtra.attrs ?? {}) },
+        parent: parent ?? null,
+      })
+      const svg = e.makeEl({
+        tag: 'svg',
+        ...svgExtra,
+        attrs: { 'data-shell-swipe': 'tap', ...(svgExtra.attrs ?? {}) },
+        parent: host,
+      })
+      return { host, svg }
+    }
+
+    const { svg } = mkMarked()
+    const goodNode = e.makeEl({ tag: 'ellipse', parent: svg })
+
+    // Nested / enclosing SVG
+    const innerUnmarkedSvg = e.makeEl({ tag: 'svg', parent: svg })
+    const innerUnmarkedRect = e.makeEl({ tag: 'rect', parent: innerUnmarkedSvg })
+    const innerClickableG = e.makeEl({ tag: 'g', attrs: { _clickable: '' }, parent: svg })
+    const innerMarkedSvg = e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' }, parent: innerClickableG })
+    const innerMarkedRect = e.makeEl({ tag: 'rect', parent: innerMarkedSvg })
+    const enclosingUnmarkedSvg = e.makeEl({ tag: 'svg' })
+    const underEnclosingUnmarked = e.makeEl({ tag: 'rect', parent: mkMarked(enclosingUnmarkedSvg).svg })
+    const enclosingMarkedHost = e.makeEl({ tag: 'div', attrs: { _clickable: '' } })
+    const enclosingMarkedSvg = e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' }, parent: enclosingMarkedHost })
+    const underEnclosingMarked = e.makeEl({ tag: 'rect', parent: mkMarked(enclosingMarkedSvg).svg })
+
+    // Nested / enclosing _clickable (including Todoer lit item above host)
+    const clickableSvg = mkMarked(null, {}, { attrs: { _clickable: '' } }).svg
+    const clickableSvgChild = e.makeEl({ tag: 'rect', parent: clickableSvg })
+    const clickableDesc = e.makeEl({ tag: 'g', attrs: { _clickable: '' }, parent: svg })
+    const clickableDescChild = e.makeEl({ tag: 'ellipse', parent: clickableDesc })
+    const outerClickable = e.makeEl({ tag: 'div', attrs: { _clickable: '' } })
+    const underOuterClickable = e.makeEl({ tag: 'rect', parent: mkMarked(outerClickable).svg })
+    const litHost = e.makeEl({ tag: 'div', classes: ['content'], attrs: { _clickable: '', 'data-todoer-line-dim': '' } })
+    Object.assign(e.win, { _todoer_windows: { light: { el: litHost } } })
+    const underLitHost = e.makeEl({ tag: 'rect', parent: mkMarked(litHost).svg })
+
+    // foreignObject
+    const fo = e.makeEl({ tag: 'foreignObject', parent: svg })
+    const foChild = e.makeEl({ tag: 'div', parent: fo })
+
+    // Actual SVG links: href, xlink:href (namespaced & literal), empty xlink:href, and outer link wrapping tooltip-only <a>
+    const hrefA = e.makeEl({ tag: 'a', attrs: { href: 'https://example.com' }, parent: svg })
+    const hrefText = e.makeEl({ tag: 'text', parent: hrefA })
+    const xlinkNsA = e.makeEl({ tag: 'a', nsAttrs: { [XLINK_NS]: { href: 'https://example.com' } }, parent: svg })
+    const xlinkNsEllipse = e.makeEl({ tag: 'ellipse', parent: xlinkNsA })
+    const xlinkAttrA = e.makeEl({ tag: 'a', attrs: { 'xlink:href': 'https://example.com' }, parent: svg })
+    const xlinkEmptyA = e.makeEl({ tag: 'a', nsAttrs: { [XLINK_NS]: { href: '' } }, parent: svg })
+    const nestedTipInsideLink = e.makeEl({ tag: 'a', nsAttrs: { [XLINK_NS]: { title: 'inner tip' } }, parent: xlinkNsA })
+    const nestedTipChild = e.makeEl({ tag: 'text', parent: nestedTipInsideLink })
+    const outerHrefA = e.makeEl({ tag: 'a', attrs: { href: 'https://example.com' } })
+    const underOuterHref = e.makeEl({ tag: 'rect', parent: mkMarked(outerHrefA).svg })
+    const outerXlinkA = e.makeEl({ tag: 'a', nsAttrs: { [XLINK_NS]: { href: 'https://example.com' } } })
+    const underOuterXlink = e.makeEl({ tag: 'rect', parent: mkMarked(outerXlinkA).svg })
+
+    // Canvas, frames, controls, marks, editors on descendants, svg itself, host, or enclosing ancestors
+    const innerVetoes = ([
+      { tag: 'canvas' },
+      { tag: 'iframe' },
+      { tag: 'frame' },
+      { tag: 'object' },
+      { tag: 'embed' },
+      { tag: 'button' },
+      { tag: 'input' },
+      { tag: 'select' },
+      { tag: 'textarea' },
+      { tag: 'summary' },
+      { tag: 'label' },
+      { tag: 'audio' },
+      { tag: 'video' },
+      { tag: 'g', attrs: { role: 'button' } },
+      { tag: 'g', attrs: { role: 'link' } },
+      { tag: 'g', attrs: { tabindex: '0' } },
+      { tag: 'g', attrs: { contenteditable: 'true' } },
+      { tag: 'mark', classes: ['label'] },
+      { tag: 'code', attrs: { 'data-tag-link': '#x' } },
+      { tag: 'code', attrs: { 'data-command-link': '/x' } },
+      { tag: 'div', classes: ['editor'] },
+    ] as Parameters<typeof e.makeEl>[0][]).map(o => e.makeEl({ parent: svg, ...o }))
+
+    const svgRoleBtn = mkMarked(null, {}, { attrs: { role: 'button' } }).svg
+    const svgTab0 = mkMarked(null, {}, { attrs: { tabindex: '0' } }).svg
+    const hostEditor = e.makeEl({ tag: 'rect', parent: mkMarked(null, { classes: ['editor'] }).svg })
+    const outerEditor = e.makeEl({ tag: 'div', classes: ['editor'] })
+    const underOuterEditor = e.makeEl({ tag: 'rect', parent: mkMarked(outerEditor).svg })
+    const outerCanvas = e.makeEl({ tag: 'canvas' })
+    const underOuterCanvas = e.makeEl({ tag: 'rect', parent: mkMarked(outerCanvas).svg })
+    const outerIframe = e.makeEl({ tag: 'iframe' })
+    const underOuterIframe = e.makeEl({ tag: 'rect', parent: mkMarked(outerIframe).svg })
+    const outerMark = e.makeEl({ tag: 'mark', classes: ['label'] })
+    const underOuterMark = e.makeEl({ tag: 'rect', parent: mkMarked(outerMark).svg })
+
+    // Todoer row-mark exception must not compose with tap-only svg (either nesting order)
+    const todoRow = e.makeEl({ tag: 'div', classes: ['list-item'], todoRow: true })
+    const todoRowMark = e.makeEl({ tag: 'mark', classes: ['label'], parent: todoRow })
+    const svgUnderTodoRowMark = e.makeEl({ tag: 'rect', parent: mkMarked(todoRowMark).svg })
+    const todoRowInsideSvg = e.makeEl({ tag: 'div', classes: ['list-item'], todoRow: true, parent: svg })
+    const todoRowMarkInsideSvg = e.makeEl({ tag: 'mark', classes: ['label'], parent: todoRowInsideSvg })
+
+    const bads = [
+      innerUnmarkedSvg,
+      innerUnmarkedRect,
+      innerMarkedSvg,
+      innerMarkedRect,
+      underEnclosingUnmarked,
+      underEnclosingMarked,
+      clickableSvg,
+      clickableSvgChild,
+      clickableDesc,
+      clickableDescChild,
+      underOuterClickable,
+      underLitHost,
+      fo,
+      foChild,
+      hrefA,
+      hrefText,
+      xlinkNsA,
+      xlinkNsEllipse,
+      xlinkAttrA,
+      xlinkEmptyA,
+      nestedTipInsideLink,
+      nestedTipChild,
+      underOuterHref,
+      underOuterXlink,
+      ...innerVetoes,
+      svgRoleBtn,
+      svgTab0,
+      hostEditor,
+      underOuterEditor,
+      underOuterCanvas,
+      underOuterIframe,
+      underOuterMark,
+      svgUnderTodoRowMark,
+      todoRowMarkInsideSvg,
+    ]
+
+    for (const bad of bads) {
+      e.swipeRight(bad, prose, true)
+      await e.flush()
+      e.swipeRight(prose, bad, false)
+      await e.flush()
+      e.splitSwipeRight(goodNode, bad)
+      await e.flush()
+      e.splitSwipeRight(bad, goodNode)
+      await e.flush()
+    }
+    expect(e.traversed).toEqual([])
+    expect(e.reasons).toEqual(Array(bads.length * 4).fill('target_ctrl'))
+    e.ctrl.destroy()
+  })
+})
+
+test('tap-only svg: enforces horizontal scrolling on svg, direct _clickable host, and enclosing ancestors on either finger', async () => {
+  await withFakeElement(async () => {
+    const e = makeTodoMarkEnv({ watch: false })
+    const prose = e.makeEl({ tag: 'p' })
+
+    const scrollHost = e.makeEl({ tag: 'div', attrs: { _clickable: '' }, overflowX: 'auto', scrollWidth: 640, clientWidth: 390 })
+    const scrollHostNode = e.makeEl({ tag: 'ellipse', parent: e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' }, parent: scrollHost }) })
+
+    const alwaysScrollHost = e.makeEl({ tag: 'div', attrs: { _clickable: '' }, overflowX: 'scroll', scrollWidth: 390, clientWidth: 390 })
+    const alwaysScrollHostNode = e.makeEl({ tag: 'ellipse', parent: e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' }, parent: alwaysScrollHost }) })
+
+    const outerScroller = e.makeEl({ tag: 'div', overflowX: 'auto', scrollWidth: 640, clientWidth: 390 })
+    const underOuterScrollerHost = e.makeEl({ tag: 'div', attrs: { _clickable: '' }, parent: outerScroller })
+    const underOuterScrollerNode = e.makeEl({ tag: 'ellipse', parent: e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' }, parent: underOuterScrollerHost }) })
+
+    const plainHost = e.makeEl({ tag: 'div', attrs: { _clickable: '' } })
+    const scrollSvg = e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' }, overflowX: 'scroll', parent: plainHost })
+    const scrollSvgNode = e.makeEl({ tag: 'ellipse', parent: scrollSvg })
+
+    const bads = [scrollHostNode, alwaysScrollHostNode, underOuterScrollerNode, scrollSvgNode]
+    e.resetStyleReads()
+    for (const bad of bads) {
+      e.swipeRight(bad, prose, true)
+      await e.flush()
+      e.swipeRight(prose, bad, false)
+      await e.flush()
+      e.splitSwipeRight(bad, prose)
+      await e.flush()
+    }
+    expect(e.traversed).toEqual([])
+    expect(e.reasons).toEqual(Array(bads.length * 3).fill('target_hscroll'))
+    expect(e.getStyleReads()).toBeGreaterThan(0)
+
+    // Non-overflowing overflow-x: auto host allows swipe
+    const fitHost = e.makeEl({ tag: 'div', attrs: { _clickable: '' }, overflowX: 'auto', scrollWidth: 390, clientWidth: 390 })
+    const fitNode = e.makeEl({ tag: 'ellipse', parent: e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' }, parent: fitHost }) })
+    e.reasons.length = 0
+    e.swipeRight(fitNode, prose, true)
+    await e.flush()
+    expect(e.traversed).toEqual(['k0'])
+    expect(e.reasons).toEqual([])
+    e.ctrl.destroy()
+  })
+})
+
+function emitMouse(
+  win: ReturnType<typeof makeTodoMarkEnv>['win'],
+  type: 'mousedown' | 'click',
+  opts: { isTrusted?: boolean; detail?: number } = {},
+) {
+  let prevented = false, stopped = false, immediateStopped = false
+  win.emit(type, {
+    type,
+    isTrusted: opts.isTrusted ?? true,
+    detail: opts.detail ?? 1,
+    preventDefault: () => { prevented = true },
+    stopPropagation: () => { stopped = true },
+    stopImmediatePropagation: () => { immediateStopped = true },
+  })
+  return { prevented, stopped, immediateStopped }
+}
+
+const SUPPRESSED = { prevented: true, stopped: true, immediateStopped: true }
+const PASSED = { prevented: false, stopped: false, immediateStopped: false }
+
+test('tap-only svg mouse guard: suppresses trusted mousedown and nonzero-detail click before final lift, after traversal and popstate, and after cancellations across simultaneous, staggered, and split starts', async () => {
+  await withFakeElement(async () => {
+    const e = makeTodoMarkEnv({ watch: false })
+    const prose = e.makeEl({ tag: 'p' })
+    const host = e.makeEl({ tag: 'div', classes: ['dot'], attrs: { _clickable: '' } })
+    const svg = e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' }, parent: host })
+    const node = e.makeEl({ tag: 'ellipse', parent: svg })
+    const bg = e.makeEl({ tag: 'polygon', parent: svg })
+
+    // Touch and pointerdown listeners stay passive capture; mousedown/click are capture
+    for (const ev of ['touchstart', 'touchmove', 'touchend', 'touchcancel', 'pointerdown']) {
+      const hs = e.win.listeners.get(ev) ?? []
+      expect(hs.length, `${ev} registered once`).toBe(1)
+      expect(hs[0].opt, `${ev} passive capture`).toEqual({ capture: true, passive: true })
+    }
+    for (const ev of ['mousedown', 'click']) {
+      const hs = e.win.listeners.get(ev) ?? []
+      expect(hs.length, `${ev} registered once`).toBe(1)
+      expect(hs[0].opt, `${ev} capture`).toEqual({ capture: true })
+    }
+
+    const startPair = (a: HTMLElement, b: HTMLElement, shape: 'sim' | 'staggered' | 'split') => {
+      const a0 = e.mkTouch(1, 100, 200, a)
+      const b0 = e.mkTouch(2, 100, 260, b)
+      if (shape === 'sim') {
+        e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [a0, b0] })
+      } else if (shape === 'staggered') {
+        e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0], changedTouches: [a0] })
+        e.advance(10)
+        e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [b0] })
+      } else {
+        const ts0 = e.getClock()
+        e.win.emit('touchstart', { isTrusted: true, timeStamp: ts0, touches: [a0, b0], changedTouches: [a0] })
+        e.win.emit('touchstart', { isTrusted: true, timeStamp: ts0, touches: [a0, b0], changedTouches: [b0] })
+      }
+      return { a0, b0 }
+    }
+
+    // 1. Armed at admission before either lift, and suppresses compatibility events before final lift (staggered lift)
+    for (const [a, b, label] of [[node, prose, 'node+prose'], [prose, node, 'prose+node'], [node, bg, 'node+bg']] as const) {
+      for (const shape of ['sim', 'staggered', 'split'] as const) {
+        startPair(a, b, shape)
+        // Before either lift
+        expect(emitMouse(e.win, 'mousedown'), `${label}/${shape} mousedown before lift`).toEqual(SUPPRESSED)
+        e.advance(60)
+        const a2 = e.mkTouch(1, 180, 200, a)
+        const b2 = e.mkTouch(2, 180, 260, b)
+        e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [a2, b2] })
+        e.advance(20)
+        // First finger lifts while second remains down
+        e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [b2], changedTouches: [a2] })
+        expect(emitMouse(e.win, 'mousedown'), `${label}/${shape} mousedown before final lift`).toEqual(SUPPRESSED)
+        expect(emitMouse(e.win, 'click', { detail: 1 }), `${label}/${shape} click before final lift`).toEqual(SUPPRESSED)
+        // Suppressed click cleared the guard
+        expect(emitMouse(e.win, 'mousedown'), `${label}/${shape} mousedown after cleared`).toEqual(PASSED)
+        expect(emitMouse(e.win, 'click', { detail: 1 }), `${label}/${shape} click after cleared`).toEqual(PASSED)
+        // Complete final lift
+        e.advance(20)
+        e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [b2] })
+        await e.flush()
+      }
+    }
+    expect(e.traversed.length).toBe(9)
+
+    // 2. After completed traversal and history retargeting (popstate), and without any timed blackout expiry
+    for (const shape of ['sim', 'staggered', 'split'] as const) {
+      const before = e.traversed.length
+      if (shape === 'split') e.splitSwipeRight(node, prose)
+      else e.swipeRight(prose, node, shape === 'sim')
+      await e.flush()
+      expect(e.traversed.length - before, `${shape} traversed`).toBe(1)
+      e.win.emit('popstate')
+      e.advance(5000)
+      expect(emitMouse(e.win, 'mousedown'), `${shape} mousedown after popstate`).toEqual(SUPPRESSED)
+      expect(emitMouse(e.win, 'click', { detail: 1 }), `${shape} click after popstate`).toEqual(SUPPRESSED)
+      expect(emitMouse(e.win, 'click', { detail: 1 }), `${shape} second click passes`).toEqual(PASSED)
+    }
+
+    // 3. After every cancellation kind: short, reversal, third finger, scroll, touchcancel, compositionstart
+    const cancelKinds = ['short', 'rev', 'third', 'scroll', 'cancel', 'comp'] as const
+    for (const kind of cancelKinds) {
+      const { a0, b0 } = startPair(node, prose, 'sim')
+      e.advance(30)
+      if (kind === 'short') {
+        const a1 = e.mkTouch(1, 130, 200, node), b1 = e.mkTouch(2, 130, 260, prose)
+        e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [a1, b1] })
+        e.advance(20)
+        e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a1, b1] })
+      } else if (kind === 'rev') {
+        e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 160, 200, node), e.mkTouch(2, 160, 260, prose)] })
+        e.advance(20)
+        const a1 = e.mkTouch(1, 140, 200, node), b1 = e.mkTouch(2, 140, 260, prose)
+        e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [a1, b1] })
+        e.advance(20)
+        e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a1, b1] })
+      } else if (kind === 'third') {
+        const c0 = e.mkTouch(3, 100, 320, prose)
+        e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0, c0], changedTouches: [c0] })
+        e.advance(20)
+        e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a0, b0, c0] })
+      } else if (kind === 'scroll') {
+        e.win.emit('scroll', { timeStamp: e.getClock() })
+        e.advance(20)
+        e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a0, b0] })
+      } else if (kind === 'cancel') {
+        e.win.emit('touchcancel', { isTrusted: true, timeStamp: e.getClock(), touches: [] })
+      } else {
+        e.win.emit('compositionstart')
+        e.win.emit('compositionend')
+        e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a0, b0] })
+      }
+      expect(emitMouse(e.win, 'mousedown'), `${kind} mousedown suppressed`).toEqual(SUPPRESSED)
+      expect(emitMouse(e.win, 'click', { detail: 2 }), `${kind} nonzero-detail click suppressed`).toEqual(SUPPRESSED)
+      expect(emitMouse(e.win, 'click', { detail: 1 }), `${kind} next click passes`).toEqual(PASSED)
+      e.advance(SWIPE.recentScrollMs + 20)
+    }
+
+    e.ctrl.destroy()
+  })
+})
+
+test('tap-only svg mouse guard: clears on suppressed click, fresh single touch, mouse/pen pointerdown, blur, pagehide, hidden visibility, and destroy', async () => {
+  await withFakeElement(async () => {
+    const e = makeTodoMarkEnv({ watch: false })
+    const prose = e.makeEl({ tag: 'p' })
+    const host = e.makeEl({ tag: 'div', classes: ['dot'], attrs: { _clickable: '' } })
+    const svg = e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' }, parent: host })
+    const node = e.makeEl({ tag: 'ellipse', parent: svg })
+
+    const arm = async () => {
+      e.swipeRight(node, prose, true)
+      await e.flush()
+      // Confirm armed via mousedown (mousedown does not clear the guard)
+      expect(emitMouse(e.win, 'mousedown'), 'premise: guard armed').toEqual(SUPPRESSED)
+    }
+
+    // 1. Suppressed click
+    await arm()
+    expect(emitMouse(e.win, 'click', { detail: 1 })).toEqual(SUPPRESSED)
+    expect(emitMouse(e.win, 'mousedown')).toEqual(PASSED)
+    expect(emitMouse(e.win, 'click', { detail: 1 })).toEqual(PASSED)
+
+    // 2. Fresh single touch
+    await arm()
+    const single = e.mkTouch(9, 120, 220, node)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [single], changedTouches: [single] })
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [single] })
+    expect(emitMouse(e.win, 'mousedown'), 'fresh single touch clears mousedown').toEqual(PASSED)
+    expect(emitMouse(e.win, 'click', { detail: 1 }), 'fresh single touch clears click').toEqual(PASSED)
+
+    // 3. Mouse pointerdown
+    await arm()
+    e.win.emit('pointerdown', { isTrusted: true, pointerType: 'mouse' })
+    expect(emitMouse(e.win, 'mousedown'), 'mouse pointerdown clears mousedown').toEqual(PASSED)
+    expect(emitMouse(e.win, 'click', { detail: 1 }), 'mouse pointerdown clears click').toEqual(PASSED)
+
+    // 4. Pen pointerdown
+    await arm()
+    e.win.emit('pointerdown', { isTrusted: true, pointerType: 'pen' })
+    expect(emitMouse(e.win, 'mousedown'), 'pen pointerdown clears mousedown').toEqual(PASSED)
+    expect(emitMouse(e.win, 'click', { detail: 1 }), 'pen pointerdown clears click').toEqual(PASSED)
+
+    // 5. Window blur
+    await arm()
+    e.win.emit('blur')
+    expect(emitMouse(e.win, 'mousedown'), 'blur clears mousedown').toEqual(PASSED)
+    expect(emitMouse(e.win, 'click', { detail: 1 }), 'blur clears click').toEqual(PASSED)
+
+    // 6. pagehide
+    await arm()
+    e.win.emit('pagehide')
+    expect(emitMouse(e.win, 'mousedown'), 'pagehide clears mousedown').toEqual(PASSED)
+    expect(emitMouse(e.win, 'click', { detail: 1 }), 'pagehide clears click').toEqual(PASSED)
+
+    // 7. visibilitychange (visible does not clear; hidden clears)
+    await arm()
+    e.doc.visibilityState = 'visible'
+    e.doc.emit('visibilitychange')
+    expect(emitMouse(e.win, 'mousedown'), 'visible visibilitychange keeps armed').toEqual(SUPPRESSED)
+    e.doc.visibilityState = 'hidden'
+    e.doc.emit('visibilitychange')
+    e.doc.visibilityState = 'visible'
+    expect(emitMouse(e.win, 'mousedown'), 'hidden visibility clears mousedown').toEqual(PASSED)
+    expect(emitMouse(e.win, 'click', { detail: 1 }), 'hidden visibility clears click').toEqual(PASSED)
+
+    // 8. destroy() clears and detaches all listeners
+    await arm()
+    e.ctrl.destroy()
+    for (const hs of e.win.listeners.values()) expect(hs).toEqual([])
+    expect(emitMouse(e.win, 'mousedown'), 'destroy removes guard').toEqual(PASSED)
+    expect(emitMouse(e.win, 'click', { detail: 1 }), 'destroy removes guard').toEqual(PASSED)
+  })
+})
+
+test('tap-only svg mouse guard: preserves keyboard and scripted clicks, ignores untrusted or touch clear events, and does not arm on non-waived or refused starts', async () => {
+  await withFakeElement(async () => {
+    const e = makeTodoMarkEnv({ watch: true })
+    const prose = e.makeEl({ tag: 'p' })
+    const host = e.makeEl({ tag: 'div', classes: ['dot'], attrs: { _clickable: '' } })
+    const svg = e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' }, parent: host })
+    const node = e.makeEl({ tag: 'ellipse', parent: svg })
+
+    // Arm via split start
+    e.splitSwipeRight(prose, node)
+    await e.flush()
+
+    // Keyboard click (trusted, detail === 0) passes and leaves guard armed
+    expect(emitMouse(e.win, 'click', { isTrusted: true, detail: 0 }), 'keyboard click passes').toEqual(PASSED)
+    // Scripted clicks and mousedown (untrusted) pass and leave guard armed
+    expect(emitMouse(e.win, 'mousedown', { isTrusted: false, detail: 1 }), 'scripted mousedown passes').toEqual(PASSED)
+    expect(emitMouse(e.win, 'click', { isTrusted: false, detail: 1 }), 'scripted click detail=1 passes').toEqual(PASSED)
+    expect(emitMouse(e.win, 'click', { isTrusted: false, detail: 0 }), 'scripted click detail=0 passes').toEqual(PASSED)
+    // Touch pointerdown and untrusted mouse/pen pointerdown and untrusted single touch do not clear
+    e.win.emit('pointerdown', { isTrusted: true, pointerType: 'touch', isPrimary: true })
+    e.win.emit('pointerdown', { isTrusted: true, pointerType: 'touch', isPrimary: false })
+    e.win.emit('pointerdown', { isTrusted: false, pointerType: 'mouse' })
+    e.win.emit('pointerdown', { isTrusted: false, pointerType: 'pen' })
+    const untrusted = e.mkTouch(7, 100, 200, node)
+    e.win.emit('touchstart', { isTrusted: false, timeStamp: e.getClock(), touches: [untrusted], changedTouches: [untrusted] })
+    // Guard is still armed for the pending compatibility events
+    expect(emitMouse(e.win, 'mousedown'), 'still armed after bypasses').toEqual(SUPPRESSED)
+    expect(emitMouse(e.win, 'click', { detail: 1 }), 'compat click still suppressed').toEqual(SUPPRESSED)
+
+    // Non-waived starts do not arm: plain prose, Todoer lit item, Todoer row mark
+    e.swipeRight(prose, prose, true)
+    await e.flush()
+    expect(emitMouse(e.win, 'mousedown'), 'plain prose does not arm').toEqual(PASSED)
+    expect(emitMouse(e.win, 'click', { detail: 1 }), 'plain prose does not arm').toEqual(PASSED)
+
+    const lit = e.makeEl({ tag: 'div', classes: ['content'], attrs: { _clickable: '', 'data-todoer-line-dim': '' } })
+    Object.assign(e.win, { _todoer_windows: { light: { el: lit } } })
+    e.swipeRight(lit, prose, true)
+    await e.flush()
+    expect(emitMouse(e.win, 'mousedown'), 'lit item does not arm').toEqual(PASSED)
+    expect(emitMouse(e.win, 'click', { detail: 1 }), 'lit item does not arm').toEqual(PASSED)
+
+    const row = e.makeEl({ tag: 'div', classes: ['list-item'], todoRow: true })
+    const rowMark = e.makeEl({ tag: 'mark', classes: ['label'], parent: row })
+    e.swipeRight(rowMark, prose, true)
+    await e.flush()
+    expect(emitMouse(e.win, 'mousedown'), 'todo row mark does not arm').toEqual(PASSED)
+    expect(emitMouse(e.win, 'click', { detail: 1 }), 'todo row mark does not arm').toEqual(PASSED)
+
+    // Refused marked-SVG starts do not arm: sep_min, target_ctrl (partner button), target_hscroll, abandoned split half-1
+    const s1 = e.mkTouch(1, 100, 200, node), s2 = e.mkTouch(2, 103, 200, node)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s1, s2], changedTouches: [s1, s2] })
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock() + 10, touches: [], changedTouches: [s1, s2] })
+    expect(emitMouse(e.win, 'mousedown'), 'sep_min refusal does not arm').toEqual(PASSED)
+
+    const btn = e.makeEl({ tag: 'button' })
+    e.swipeRight(node, btn, true)
+    await e.flush()
+    expect(emitMouse(e.win, 'mousedown'), 'target_ctrl refusal does not arm').toEqual(PASSED)
+
+    const scrollHost = e.makeEl({ tag: 'div', attrs: { _clickable: '' }, overflowX: 'scroll' })
+    const scrollNode = e.makeEl({ tag: 'ellipse', parent: e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' }, parent: scrollHost }) })
+    e.swipeRight(scrollNode, prose, true)
+    await e.flush()
+    expect(emitMouse(e.win, 'mousedown'), 'target_hscroll refusal does not arm').toEqual(PASSED)
+
+    const halfA = e.mkTouch(1, 100, 200, node), halfB = e.mkTouch(2, 100, 260, prose)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [halfA, halfB], changedTouches: [halfA] })
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [halfA, halfB] })
+    expect(emitMouse(e.win, 'mousedown'), 'abandoned split half-1 does not arm').toEqual(PASSED)
+
+    // Simultaneous non-waived prose swipe clears any stale armed guard from a prior waived swipe
+    e.swipeRight(node, prose, true)
+    await e.flush()
+    expect(emitMouse(e.win, 'mousedown'), 'premise: armed before prose swipe').toEqual(SUPPRESSED)
+    e.swipeRight(prose, prose, true)
+    await e.flush()
+    expect(emitMouse(e.win, 'mousedown'), 'non-waived simultaneous swipe clears stale guard').toEqual(PASSED)
+    expect(emitMouse(e.win, 'click', { detail: 1 }), 'non-waived simultaneous swipe clears stale guard').toEqual(PASSED)
+
+    e.ctrl.destroy()
   })
 })
