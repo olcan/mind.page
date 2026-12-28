@@ -24,7 +24,7 @@ export const TAP_CUE_REASON_TEXT: Readonly<Record<PushTapCueReason, string>> = O
   dialog: 'Dialog was open',
   timeout: 'Timed out',
   unavailable: 'Item unavailable',
-  check: 'Check didn’t pass',
+  check: 'Couldn’t verify sync',
   alerts_off: 'Alerts off',
   sync_stopped: 'Sync stopped',
 })

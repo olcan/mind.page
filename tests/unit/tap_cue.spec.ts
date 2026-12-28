@@ -664,7 +664,7 @@ test('tap cue (point 3): fixed words for waiting, live replacement, plain/reason
     dialog: 'Dialog was open',
     timeout: 'Timed out',
     unavailable: 'Item unavailable',
-    check: 'Check didn’t pass',
+    check: 'Couldn’t verify sync',
     alerts_off: 'Alerts off',
     sync_stopped: 'Sync stopped',
   }
@@ -756,12 +756,12 @@ test('tap cue (point 3): notice expiry at 2,999 vs 3,000 visible ms, hide/return
   // 5. Stale generation ignored; early wakeup re-arms without premature clear
   cue.onEvent({ state: 'cancelled', generation: 8, reason: 'check' })
   cue.onEvent({ state: 'clear', generation: 7 }) // stale generation must NOT clear gen 8
-  expect(cue.current()?.text).toBe('Alert jump cancelled · Check didn’t pass')
+  expect(cue.current()?.text).toBe('Alert jump cancelled · Couldn’t verify sync')
   await clock.jumpAndFireNext(clock.now() + 1_000) // early timer firing at +1,000 ms
-  expect(cue.current()?.text).toBe('Alert jump cancelled · Check didn’t pass')
+  expect(cue.current()?.text).toBe('Alert jump cancelled · Couldn’t verify sync')
   expect(clock.activeCount()).toBe(1)
   await clock.advance(1_999)
-  expect(cue.current()?.text).toBe('Alert jump cancelled · Check didn’t pass')
+  expect(cue.current()?.text).toBe('Alert jump cancelled · Couldn’t verify sync')
   await clock.advance(1)
   expect(cue.current()).toBeNull()
 
