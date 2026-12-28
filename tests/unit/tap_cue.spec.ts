@@ -84,6 +84,8 @@ function extractRouteBlockerEnv() {
   let itemScanCount = 0
   let ownStateCalls = 0
   let currentStateCalls = 0
+  let lastOwnState: HistoryEntry | null = null
+  let lastCurrentState: (HistoryEntry | { index: number; editorText: string; final?: boolean }) | null = null
   const clock = createClock(10_000)
 
   const env = {
@@ -166,7 +168,9 @@ function extractRouteBlockerEnv() {
 
   const ownState = (): HistoryEntry | null => {
     ownStateCalls++
-    return ownEntry(env.browserState, env.historyOwner) ? (env.browserState as HistoryEntry) : null
+    const state = ownEntry(env.browserState, env.historyOwner) ? (env.browserState as HistoryEntry) : null
+    lastOwnState = state
+    return state
   }
   const currentOwnedView = (): HistoryEntry | null => {
     const pending = pendingHistory.current()
@@ -179,11 +183,12 @@ function extractRouteBlockerEnv() {
   }
   const currentState = () => {
     currentStateCalls++
-    return (
+    const state: HistoryEntry | { index: number; editorText: string; final?: boolean } =
       currentOwnedView() ??
       env.sessionStateHistory.get(env.sessionStateHistoryIndex) ??
       { index: env.sessionStateHistoryIndex, editorText: '' }
-    )
+    lastCurrentState = state
+    return state
   }
 
   const itemsProxy = new Proxy([] as typeof env.rawItems, {
@@ -314,10 +319,14 @@ function extractRouteBlockerEnv() {
       itemScanCount = 0
       ownStateCalls = 0
       currentStateCalls = 0
+      lastOwnState = null
+      lastCurrentState = null
     },
     getScans: () => itemScanCount,
     getOwnStateCalls: () => ownStateCalls,
     getCurrentStateCalls: () => currentStateCalls,
+    getLastOwnState: () => lastOwnState,
+    getLastCurrentState: () => lastCurrentState,
   }
 }
 
@@ -325,7 +334,7 @@ test('tap settled (point 2): route guard admits settled nonfinal text for taps o
   const r = extractRouteBlockerEnv()
   expect(r.wiredName).toBe('tapBlockerReason')
 
-  const reset = (text = 'Draft Query ', finalVal: boolean | undefined = false) => {
+  const reset = (text = 'Draft Query ', finalVal = false) => {
     r.pendingHistory.cancel()
     r.pendingHistory.resetAccount()
     r.uncommittedRestores.clear()
@@ -344,8 +353,7 @@ test('tap settled (point 2): route guard admits settled nonfinal text for taps o
     r.env.sessionStateHistoryIndex = 3
     r.env.sessionEntryKey = 'k3'
     r.env.currentKey = 'k3'
-    const owned = makeOwnedEntry(text, finalVal === undefined ? {} : { final: finalVal })
-    if (finalVal === undefined) delete owned.final
+    const owned = makeOwnedEntry(text, { final: finalVal })
     r.env.browserState = owned
     r.env.sessionStateHistory = new SessionEntries()
     r.env.sessionStateHistory.set(3, { ...owned })
@@ -371,12 +379,36 @@ test('tap settled (point 2): route guard admits settled nonfinal text for taps o
     r.env.deferredRemoteChanges = new Set<string>()
   }
 
+  const expectAbsentFinal = (state: { final?: boolean } | null, context: string) => {
+    expect(state, `${context}: received non-null state`).not.toBeNull()
+    expect(
+      { hasFinal: 'final' in state!, final: state!.final },
+      `${context}: final property absent on state received by guard`,
+    ).toEqual({ hasFinal: false, final: undefined })
+  }
+
   // 1. Paired tap pass vs background veto on settled nonblank nonfinal text (false & absent final, trailing spaces, ZWSP in textarea, two-null keys, displayedView hash/null/other-pos)
-  const nonfinalPassPairs: Array<[string, () => void]> = [
+  const nonfinalPassPairs: Array<[string, () => void, boolean?]> = [
     ['final=false plain text', () => reset('#target', false)],
-    ['absent final plain text', () => reset('#target', undefined)],
+    [
+      'absent final plain text',
+      () => {
+        reset('#target', false)
+        delete r.env.browserState!.final
+        delete r.env.sessionStateHistory.get(3)!.final
+      },
+      true,
+    ],
     ['final=false mixed case with trailing space', () => reset('Mixed Case Draft ', false)],
-    ['absent final mixed case with trailing space', () => reset('Mixed Case Draft ', undefined)],
+    [
+      'absent final mixed case with trailing space',
+      () => {
+        reset('Mixed Case Draft ', false)
+        delete r.env.browserState!.final
+        delete r.env.sessionStateHistory.get(3)!.final
+      },
+      true,
+    ],
     [
       'editor-added U+200B in textarea only',
       () => {
@@ -415,17 +447,20 @@ test('tap settled (point 2): route guard admits settled nonfinal text for taps o
       },
     ],
   ]
-  for (const [label, setup] of nonfinalPassPairs) {
+  for (const [label, setup, absentFinal] of nonfinalPassPairs) {
     setup()
     r.resetCounts()
     expect(r.wiredProbe('tap'), `tap pass (${label})`).toBeNull()
     expect([r.getScans(), r.getOwnStateCalls(), r.getCurrentStateCalls()], `tap counts (${label})`).toEqual([1, 1, 0])
+    if (absentFinal) expectAbsentFinal(r.getLastOwnState(), `tap (${label})`)
     r.resetCounts()
     expect(r.wiredProbe(), `default purpose pass (${label})`).toBeNull()
     expect([r.getScans(), r.getOwnStateCalls(), r.getCurrentStateCalls()], `default counts (${label})`).toEqual([1, 1, 0])
+    if (absentFinal) expectAbsentFinal(r.getLastOwnState(), `default (${label})`)
     r.resetCounts()
     expect(r.wiredProbe('background'), `background veto (${label})`).toBe('mindbox_text')
     expect([r.getScans(), r.getOwnStateCalls(), r.getCurrentStateCalls()], `background counts (${label})`).toEqual([0, 0, 1])
+    if (absentFinal) expectAbsentFinal(r.getLastCurrentState(), `background (${label})`)
   }
 
   // 2. Single-override failure table on matched nonblank nonfinal defaults (each overrides one condition; editor & modal also set to prove MindBox short-circuits with 0 scans)
@@ -456,6 +491,7 @@ test('tap settled (point 2): route guard admits settled nonfinal text for taps o
         r.env.win._mindboxApplied = 'Draft Query \u200B'
         r.env.sessionHistory = ['Draft Query \u200B', '/_push on']
         r.env.browserState!.editorText = 'Draft Query \u200B'
+        r.env.displayedView!.editorText = 'Draft Query \u200B'
       },
       'mindbox_text',
     ],
@@ -496,7 +532,7 @@ test('tap settled (point 2): route guard admits settled nonfinal text for taps o
   }
 
   // 3. Precedence, launch, whitespace, zero-width, final entries, recall on both final values
-  const precedenceCases: Array<[string, () => void, PushTapBlockerReason]> = [
+  const precedenceCases: Array<[string, () => void, PushTapBlockerReason, PushTapBlockerReason?]> = [
     [
       'pending debounce beats mismatch & launch',
       () => {
@@ -578,6 +614,16 @@ test('tap settled (point 2): route guard admits settled nonfinal text for taps o
       'mindbox_text',
     ],
     [
+      'active recall over distinct draft blocks tap and background on settled final entry',
+      () => {
+        reset('#recalled', true)
+        r.env.sessionHistory = ['Distinct Draft ', '#recalled']
+        r.env.sessionHistoryIndex = 1
+      },
+      'mindbox_text',
+      'mindbox_text',
+    ],
+    [
       'pending flag beats active recall on final entry',
       () => {
         reset('#recalled', true)
@@ -614,17 +660,22 @@ test('tap settled (point 2): route guard admits settled nonfinal text for taps o
       'mindbox_mismatch',
     ],
   ]
-  for (const [label, setup, want] of precedenceCases) {
+  for (const [label, setup, want, wantBackground] of precedenceCases) {
     setup()
     r.env.rawItems = [{ editing: true }]
     r.env.modalVisible = true
     r.resetCounts()
     expect(r.wiredProbe('tap'), `precedence (${label})`).toBe(want)
     expect(r.getScans(), `precedence (${label}) 0 scans`).toBe(0)
+    if (wantBackground !== undefined) {
+      r.resetCounts()
+      expect(r.wiredProbe('background'), `precedence background (${label})`).toBe(wantBackground)
+      expect([r.getScans(), r.getOwnStateCalls(), r.getCurrentStateCalls()], `precedence background counts (${label})`).toEqual([0, 0, 1])
+    }
   }
 
   // 4. Blank, launch, and ordinary matching final cases keep existing behavior for both tap and background
-  const sharedPassCases: Array<[string, () => void, [number, number]]> = [
+  const sharedPassCases: Array<[string, () => void, [number, number], boolean?]> = [
     [
       'empty launch skips retained final history',
       () => {
@@ -709,10 +760,13 @@ test('tap settled (point 2): route guard admits settled nonfinal text for taps o
     [
       'matching whitespace with ZWSP passes after launch with absent final (uses currentState)',
       () => {
-        reset('  ', undefined)
+        reset('  ', false)
+        delete r.env.browserState!.final
+        delete r.env.sessionStateHistory.get(3)!.final
         r.env.editorText = ' \u200B '
       },
       [0, 1],
+      true,
     ],
     [
       'matching empty text passes after launch with absent history (uses currentState)',
@@ -724,14 +778,16 @@ test('tap settled (point 2): route guard admits settled nonfinal text for taps o
       [0, 1],
     ],
   ]
-  for (const [label, setup, [wantOwnTap, wantCurTap]] of sharedPassCases) {
+  for (const [label, setup, [wantOwnTap, wantCurTap], absentFinal] of sharedPassCases) {
     setup()
     r.resetCounts()
     expect(r.wiredProbe('tap'), `tap pass (${label})`).toBeNull()
     expect([r.getScans(), r.getOwnStateCalls(), r.getCurrentStateCalls()], `tap counts (${label})`).toEqual([1, wantOwnTap, wantCurTap])
+    if (absentFinal) expectAbsentFinal(wantOwnTap ? r.getLastOwnState() : r.getLastCurrentState(), `tap (${label})`)
     r.resetCounts()
     expect(r.wiredProbe('background'), `background pass (${label})`).toBeNull()
     expect(r.getScans(), `background scan (${label})`).toBe(1)
+    if (absentFinal) expectAbsentFinal(r.getLastCurrentState(), `background (${label})`)
   }
 
   // 5. Admitted nonfinal tap and empty launch still continue through editor and dialog checks (0 or 1 item scan)
@@ -2053,4 +2109,3 @@ test('tap cue (round 66 blocking 1c): throwing or absent setPointerCapture and l
   expect(legacy.cue.holdBounds()).toBeNull()
   expect(legacy.clock.activeCount()).toBe(0)
 })
-
