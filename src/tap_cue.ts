@@ -16,7 +16,10 @@ export const TAP_CUE_TEXT = Object.freeze({
 
 export const TAP_CUE_REASON_TEXT: Readonly<Record<PushTapCueReason, string>> = Object.freeze({
   input: 'Input or navigation',
-  mindbox: 'MindBox busy',
+  mindbox: 'MindBox update pending',
+  mindbox_mismatch: 'MindBox text didn’t match',
+  mindbox_launch: 'MindBox text at startup',
+  mindbox_text: 'To keep MindBox text',
   editor: 'Editor was open',
   dialog: 'Dialog was open',
   timeout: 'Timed out',

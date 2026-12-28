@@ -976,6 +976,7 @@ test('disclosure & explicitly retained Playwright trace inspection + deliberate-
 const FIXTURE_ALERT_KEY_B64 = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8='
 type TapTestWin = Window & {
   _mindboxApplied?: string
+  _mindboxDebounced?: boolean
   _editor_change_pending?: boolean
   _history_update_pending?: boolean
   _popstate_scroll_pending?: boolean
@@ -1223,6 +1224,129 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
     }
 
     const waitTwoFrames = (p: Page) => p.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+
+    const assertSettledMindboxCancelsTap = async (opts: {
+      page: Page
+      layout: 'body' | 'page'
+      tapId: string
+      draft: string
+      targetItemId: string
+      waitExpiry: boolean
+      checkServerChecks: boolean
+    }) => {
+      const { page, layout, tapId, draft, targetItemId, waitExpiry, checkServerChecks } = opts
+      expect(
+        await page.evaluate(() => [window._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
+        `${layout}: expected scroller layout before settled MindBox case`,
+      ).toEqual(layout === 'page' ? ['page', 'page'] : ['body', null])
+
+      await ensureMindboxFocused(page)
+      await mindbox(page).fill(draft)
+      await expect.poll(() => page.evaluate(() => {
+        const w = window as TapTestWin
+        const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+        const state = history.state as { editorText?: string; final?: boolean } | null
+        return [
+          ta.value.replace(/\u200B/g, ''),
+          (w._mindboxApplied ?? '').replace(/\u200B/g, ''),
+          (state?.editorText ?? '').replace(/\u200B/g, ''),
+          state?.final,
+          Boolean(w._editor_change_pending),
+          Boolean(w._mindboxDebounced),
+          Boolean(w._history_update_pending),
+        ]
+      }), { timeout: 15_000 }).toEqual([draft, draft, draft, false, false, false, false])
+
+      await page.evaluate(() => {
+        const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+        ta.focus({ preventScroll: true })
+        ta.setSelectionRange(2, 7)
+      })
+      const base = await page.evaluate(() => {
+        const w = window as TapTestWin
+        const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+        return {
+          takes: w.__pushV2Fake!.counts().takeTap,
+          claims: w.__pushV2Fake!.counts().claimTap,
+          checks: w.__tapServerChecks ?? 0,
+          idx: w._history_index ?? 0,
+          activeId: document.activeElement?.id ?? '',
+          selStart: ta.selectionStart,
+          selEnd: ta.selectionEnd,
+          text: ta.value.replace(/\u200B/g, ''),
+          applied: (w._mindboxApplied ?? '').replace(/\u200B/g, ''),
+        }
+      })
+      expect(
+        [base.activeId, base.selStart, base.selEnd, base.text, base.applied],
+        `${layout}: settled MindBox focus/range baseline before queueing tap`,
+      ).toEqual(['textarea-mindbox', 2, 7, draft, draft])
+
+      await page.evaluate(([tid, itemId]) => {
+        ;(window as TapTestWin).__pushV2Fake!.queueTap(tid, itemId)
+      }, [tapId, targetItemId] as const)
+      await expect.poll(
+        () => page.evaluate(prev => (window as TapTestWin).__pushV2Fake!.counts().takeTap - prev, base.takes),
+        { timeout: 10_000 },
+      ).toBe(1)
+
+      const cue = page.locator('.tap-cue')
+      const cueText = page.locator('.tap-cue .tap-cue-text')
+      await expect(cueText, `${layout}: settled MindBox cancellation shows words`).toBeVisible({ timeout: 5_000 })
+      await expect(cueText, `${layout}: settled MindBox cancellation wording`).toHaveText('Alert jump cancelled · To keep MindBox text')
+      await expect(cue).toHaveAttribute('role', 'status')
+      await expect(cue).toHaveAttribute('aria-live', 'polite')
+      await expect(cue).toHaveAttribute('aria-atomic', 'true')
+      await waitTwoFrames(page)
+
+      const after = await page.evaluate(tid => {
+        const w = window as TapTestWin
+        const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+        return {
+          checks: w.__tapServerChecks ?? 0,
+          claims: w.__pushV2Fake!.counts().claimTap,
+          targetSelected: document.querySelector(`.column:not(.hidden) .container.target[data-item-id="${tid}"]`) !== null,
+          activeId: document.activeElement?.id ?? '',
+          selStart: ta.selectionStart,
+          selEnd: ta.selectionEnd,
+          text: ta.value.replace(/\u200B/g, ''),
+          applied: (w._mindboxApplied ?? '').replace(/\u200B/g, ''),
+          idx: w._history_index ?? -1,
+        }
+      }, targetItemId)
+      if (checkServerChecks) expect(after.checks, `${layout}: zero server checks on settled MindBox cancellation`).toBe(base.checks)
+      expect(
+        [after.claims, after.targetSelected, after.activeId, after.selStart, after.selEnd, after.text, after.applied, after.idx],
+        `${layout}: settled MindBox cancellation leaves claim, selection, focus, range, text, applied and index untouched`,
+      ).toEqual([base.claims, false, 'textarea-mindbox', 2, 7, draft, draft, base.idx])
+
+      await page.evaluate(() => (window as TapTestWin)._mindbox_clear?.())
+      await expect.poll(() => page.evaluate(() => {
+        const w = window as TapTestWin
+        const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+        return [
+          ta.value.replace(/\u200B/g, ''),
+          (w._mindboxApplied ?? '').replace(/\u200B/g, ''),
+          Boolean(w._editor_change_pending),
+          Boolean(w._mindboxDebounced),
+          Boolean(w._history_update_pending),
+        ]
+      }), { timeout: 10_000 }).toEqual(['', '', false, false, false])
+      await waitTwoFrames(page)
+      const afterClear = await page.evaluate(tid => {
+        const w = window as TapTestWin
+        return {
+          checks: w.__tapServerChecks ?? 0,
+          claims: w.__pushV2Fake!.counts().claimTap,
+          targetSelected: document.querySelector(`.column:not(.hidden) .container.target[data-item-id="${tid}"]`) !== null,
+        }
+      }, targetItemId)
+      if (checkServerChecks) expect(afterClear.checks, `${layout}: clearing MindBox adds no server check`).toBe(base.checks)
+      expect([afterClear.claims, afterClear.targetSelected], `${layout}: clearing MindBox never revives cancelled tap`).toEqual([base.claims, false])
+      if (waitExpiry) {
+        await expect(cue, `${layout}: settled MindBox cancellation expires after 3 visible seconds`).toHaveCount(0, { timeout: 6_000 })
+      }
+    }
 
     const resetUnderEvents = () =>
       page1.evaluate(() => {
@@ -1479,34 +1603,16 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
       return [w._history_index, w._mindboxApplied, w._popstate_scroll_pending, w._history_update_pending]
     }), { timeout: 15_000 }).toEqual([beforeBody.idx, beforeBody.q, false, false])
 
-    // Draft in MindBox cancels jump immediately with visible cue; focus, draft and history stay intact; clearing draft does nothing
-    await ensureMindboxFocused(page1)
-    await mindbox(page1).fill('unsaved mindbox draft')
-    const idxAtDraft = await page1.evaluate(() => (window as TapTestWin)._history_index ?? 0)
-    const takesBeforeDraft = await page1.evaluate(() => (window as TapTestWin).__pushV2Fake!.counts().takeTap)
-    await page1.evaluate(([tid, itemId]) => {
-      ;(window as TapTestWin).__pushV2Fake!.queueTap(tid, itemId)
-    }, [makeSentinelId(32), targetId] as const)
-    await expect.poll(() => page1.evaluate(prev => (window as TapTestWin).__pushV2Fake!.counts().takeTap - prev, takesBeforeDraft), { timeout: 10_000 }).toBe(1)
-    await expect(cueText1, 'direct MindBox draft cancellation shows words').toBeVisible({ timeout: 5_000 })
-    await expect(cueText1).toHaveText('Alert jump cancelled · MindBox busy')
-    await expect(cue1).toHaveAttribute('role', 'status')
-    await expect(cue1).toHaveAttribute('aria-live', 'polite')
-    await expect(cue1).toHaveAttribute('aria-atomic', 'true')
-    await waitTwoFrames(page1)
-    expect(await page1.evaluate(() => {
-      const w = window as TapTestWin
-      return [
-        w.__pushV2Fake!.counts().claimTap,
-        document.activeElement?.id ?? '',
-        (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value.replace(/\u200B/g, ''),
-        w._history_index,
-      ]
-    })).toEqual([1, 'textarea-mindbox', 'unsaved mindbox draft', idxAtDraft])
-    await page1.evaluate(() => (window as TapTestWin)._mindbox_clear?.())
-    await waitTwoFrames(page1)
-    expect(await page1.evaluate(() => (window as TapTestWin).__pushV2Fake!.counts().claimTap)).toBe(1)
-    await expect(cue1, 'MindBox cancellation expires after 3 visible seconds').toHaveCount(0, { timeout: 6_000 })
+    // Settled nonfinal MindBox text cancels jump directly in Body layout (page layout off); focus, range, text, applied and history stay intact; clearing does not revive
+    await assertSettledMindboxCancelsTap({
+      page: page1,
+      layout: 'body',
+      tapId: makeSentinelId(32),
+      draft: 'unsaved mindbox draft',
+      targetItemId: targetId,
+      waitExpiry: true,
+      checkServerChecks: true,
+    })
 
     // Re-establish #push_tap_other settled before dialog and row-press checks
     await expect(async () => {
@@ -2082,8 +2188,30 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
     await page2.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
     expect(await page2.evaluate(() => {
       const w = window as TapTestWin
-      return [Boolean(w._launch_fragment_done), w._mindboxApplied ?? '', w.__pushV2Fake!.counts().claimTap, w.__pushV2Fake!.claimedTapIds(), Boolean(w._modal_visible?.())]
-    }), 'no early claim while _launch_fragment_gate holds retained query').toEqual([false, '', 0, [], false])
+      const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+      const state = history.state as { editorText?: string; final?: boolean; index?: number } | null
+      return [
+        Boolean(w._launch_fragment_done),
+        (state?.editorText ?? '').replace(/\u200B/g, '').trim(),
+        state?.final,
+        state?.index ?? -1,
+        ta.value.replace(/\u200B/g, ''),
+        w._mindboxApplied ?? '',
+        w.__pushV2Fake!.counts().claimTap,
+        w.__pushV2Fake!.claimedTapIds(),
+        Boolean(w._modal_visible?.()),
+      ]
+    }), 'retained final entry with empty box & applied text and no early claim while _launch_fragment_gate holds').toEqual([
+      false,
+      beforePage.q,
+      true,
+      beforePage.idx,
+      '',
+      '',
+      0,
+      [],
+      false,
+    ])
 
     // Release _launch_fragment_gate -> retained #push_tap_other applies, then exactly one claim & selection, cue clears
     await page2.evaluate(() => (window as TapTestWin)._release_launch_fragment?.())
@@ -2147,12 +2275,24 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
     })
     await expect(page2.locator(`.column:not(.hidden) .container.target[data-item-id="${targetId}"]`)).toBeVisible({ timeout: 5_000 })
 
-    // One Back step returns to #push_tap_other in Page layout
+    // One Back step returns to #push_tap_other (final) in Page layout
     await page2.goBack()
     await expect.poll(() => page2.evaluate(() => {
       const w = window as TapTestWin
-      return [w._history_index, (w._mindboxApplied ?? '').trim(), w._popstate_scroll_pending, w._history_update_pending]
-    }), { timeout: 15_000 }).toEqual([beforePage.idx, beforePage.q, false, false])
+      const state = history.state as { editorText?: string; final?: boolean } | null
+      return [w._history_index, (w._mindboxApplied ?? '').trim(), state?.final, w._popstate_scroll_pending, w._history_update_pending]
+    }), { timeout: 15_000 }).toEqual([beforePage.idx, beforePage.q, true, false, false])
+
+    // Settled nonfinal MindBox text cancels jump directly in Page layout after repeat and Back (no extra expiry sleep)
+    await assertSettledMindboxCancelsTap({
+      page: page2,
+      layout: 'page',
+      tapId: makeSentinelId(43),
+      draft: 'unsaved mindbox draft',
+      targetItemId: targetId,
+      waitExpiry: false,
+      checkServerChecks: false,
+    })
     await ctx2.close()
     expect(pageErrors, 'no uncaught page errors across Body and Page runs').toEqual([])
   } finally {

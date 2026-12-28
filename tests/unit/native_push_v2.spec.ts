@@ -2266,7 +2266,7 @@ test('bg refresh point 4b: hostile IDs, args, vetoes, host errors, and held race
     h => { h.syncActive = false }, h => { h.launchDone = false },
     h => { h.notebookReady = false }, h => { h.inBlockedLifecycle = true },
     h => { h.inSignOutOrDeparture = true }, h => { h.hasBlocker = true },
-    h => { h.hasBlocker = 'mindbox' }, h => { h.hasBlocker = 'editor' }, h => { h.hasBlocker = 'dialog' },
+    h => { h.hasBlocker = 'mindbox' }, h => { h.hasBlocker = 'mindbox_mismatch' }, h => { h.hasBlocker = 'mindbox_launch' }, h => { h.hasBlocker = 'mindbox_text' }, h => { h.hasBlocker = 'editor' }, h => { h.hasBlocker = 'dialog' },
     h => { h.hasBgBlocker = true },
   ]
   for (const v of vetoes) {
@@ -2404,8 +2404,11 @@ test('tap cue (point 1): silence on empty/malformed/expired/unbound/bg and no wa
   expect(hSilent.tapCueEvents, 'empty/malformed/expired/error-without-wait earn no cue').toEqual([])
 
   // 3. Pre-reply blocker at trigger (including closed before reply, throwing probe -> null): direct cancellation, NO waiting flash
-  const blockerCases: Array<[string, () => boolean | 'mindbox' | 'editor' | 'dialog' | null, string | null]> = [
+  const blockerCases: Array<[string, () => boolean | PushTapBlockerReason | null, PushTapBlockerReason | null]> = [
     ['mindbox', () => 'mindbox', 'mindbox'],
+    ['mindbox_mismatch', () => 'mindbox_mismatch', 'mindbox_mismatch'],
+    ['mindbox_launch', () => 'mindbox_launch', 'mindbox_launch'],
+    ['mindbox_text', () => 'mindbox_text', 'mindbox_text'],
     ['editor', () => 'editor', 'editor'],
     ['dialog', () => 'dialog', 'dialog'],
     ['boolean true', () => true, null],
@@ -2425,7 +2428,22 @@ test('tap cue (point 1): silence on empty/malformed/expired/unbound/bg and no wa
       { state: 'cancelled', reason: wantReason },
     ])
     expect([h.serverCheckCalls, h.counts.claimTap, h.selectedIds.length]).toEqual([0, 0, 0])
+    h.ctrl.onTapStateChange()
+    await flushMicrotasks()
+    expect([h.serverCheckCalls, h.counts.claimTap, h.selectedIds.length], `blocker at trigger (${label}): no revival`).toEqual([0, 0, 0])
   }
+
+  // 3b. Clear control: ordinary successful tap work counts (1 take, 1 check, 1 claim, 1 selection, 3 lookups, 8 blocker probes)
+  const hClearOk = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  let clearProbeCount = 0
+  let clearResolveCount = 0
+  hClearOk.setHasBlocker(() => { clearProbeCount++; return null })
+  hClearOk.setResolveTarget(id => { clearResolveCount++; return { kind: 'ready', localId: `local-${id}` } })
+  hClearOk.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true })))
+  hClearOk.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect([hClearOk.counts.takeTap, hClearOk.serverCheckCalls, hClearOk.counts.claimTap, hClearOk.selectedIds.length, clearResolveCount, clearProbeCount]).toEqual([1, 1, 1, 1, 3, 8])
+  expect(stripGen(hClearOk.tapCueEvents)).toEqual([{ state: 'waiting', replaced: false }, { state: 'clear' }])
 
   // 4. Transient dialog/editor/mindbox and input/nav during active & trailing pull; first observed wins; later genuine wake starts clean
   const hActivePull = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
@@ -2469,6 +2487,118 @@ test('tap cue (point 1): silence on empty/malformed/expired/unbound/bg and no wa
   ca2.resolve({ tap: LITERAL_TAP })
   await flushMicrotasks()
   expect(stripGen(hCleanAfter.tapCueEvents), 'later wake after input starts clean and succeeds').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'clear' },
+  ])
+
+  // 4a. Representative first-reason preservation: blocker before input, input before blocker, plain cancel before input,
+  //     trailing pull blocker before input, and cancel during pending check with late success ignored, no revival & fresh wake
+  const hBlkThenInput = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const gBi = deferred<unknown>()
+  let biActive = true
+  hBlkThenInput.setHasBlocker(() => (biActive ? 'mindbox_text' : null))
+  hBlkThenInput.setOnBridge(req => (req.op === 'takeTap' ? gBi.promise : Promise.resolve({ claimed: true })))
+  hBlkThenInput.ctrl.onPushTapEvent()
+  biActive = false
+  hBlkThenInput.ctrl.onUserInput()
+  gBi.resolve({ tap: LITERAL_TAP })
+  await flushMicrotasks()
+  expect(stripGen(hBlkThenInput.tapCueEvents), 'trigger mindbox_text then input keeps mindbox_text').toEqual([
+    { state: 'cancelled', reason: 'mindbox_text' },
+  ])
+  expect([hBlkThenInput.serverCheckCalls, hBlkThenInput.counts.claimTap, hBlkThenInput.selectedIds.length]).toEqual([0, 0, 0])
+
+  const hInputThenBlk = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const gIb = deferred<unknown>()
+  hInputThenBlk.setOnBridge(req => (req.op === 'takeTap' ? gIb.promise : Promise.resolve({ claimed: true })))
+  hInputThenBlk.ctrl.onPushTapEvent()
+  hInputThenBlk.ctrl.onUserInput()
+  hInputThenBlk.ctrl.onBlockerStateChange('mindbox')
+  gIb.resolve({ tap: LITERAL_TAP })
+  await flushMicrotasks()
+  expect(stripGen(hInputThenBlk.tapCueEvents), 'input then mindbox during pull keeps input').toEqual([
+    { state: 'cancelled', reason: 'input' },
+  ])
+
+  const hPlainThenInput = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const gPi = deferred<unknown>()
+  hPlainThenInput.setOnBridge(req => (req.op === 'takeTap' ? gPi.promise : Promise.resolve({ claimed: true })))
+  hPlainThenInput.ctrl.onPushTapEvent()
+  hPlainThenInput.ctrl.onBlockerStateChange()
+  hPlainThenInput.ctrl.onUserInput()
+  gPi.resolve({ tap: LITERAL_TAP })
+  await flushMicrotasks()
+  expect(stripGen(hPlainThenInput.tapCueEvents), 'plain cancel then input during pull keeps plain cancel').toEqual([
+    { state: 'cancelled', reason: null },
+  ])
+
+  const hTrailLaunch = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const tl1 = deferred<unknown>(), tl2 = deferred<unknown>()
+  let tln = 0
+  let tlLaunch = false
+  hTrailLaunch.setHasBlocker(() => (tlLaunch ? 'mindbox_launch' : null))
+  hTrailLaunch.setOnBridge(req =>
+    req.op === 'takeTap'
+      ? (++tln === 1 ? tl1.promise : tln === 2 ? tl2.promise : Promise.resolve({ tap: makeTap(hTrailLaunch.clock, ID3, 'todo-456') }))
+      : Promise.resolve({ claimed: true }),
+  )
+  void hTrailLaunch.ctrl.pullTap()
+  hTrailLaunch.ctrl.onUserInput()
+  tlLaunch = true
+  hTrailLaunch.ctrl.onPushTapEvent()
+  tlLaunch = false
+  hTrailLaunch.ctrl.onUserInput()
+  tl1.resolve({ tap: null })
+  await flushMicrotasks()
+  tl2.resolve({ tap: LITERAL_TAP })
+  await flushMicrotasks()
+  expect(stripGen(hTrailLaunch.tapCueEvents), 'trailing pull preserves trigger mindbox_launch over later input').toEqual([
+    { state: 'cancelled', reason: 'mindbox_launch' },
+  ])
+  expect([hTrailLaunch.serverCheckCalls, hTrailLaunch.counts.claimTap, hTrailLaunch.selectedIds.length]).toEqual([0, 0, 0])
+  hTrailLaunch.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  expect([hTrailLaunch.serverCheckCalls, hTrailLaunch.counts.claimTap, hTrailLaunch.selectedIds.length], 'trailing mindbox_launch does not revive').toEqual([0, 0, 0])
+  hTrailLaunch.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(hTrailLaunch.selectedIds, 'fresh wake after trailing cancel succeeds').toEqual(['local-todo-456'])
+  expect(stripGen(hTrailLaunch.tapCueEvents)).toEqual([
+    { state: 'cancelled', reason: 'mindbox_launch' },
+    { state: 'waiting', replaced: false },
+    { state: 'clear' },
+  ])
+
+  const hCheckCancel = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const chkGate = deferred<boolean>()
+  let ccChecks = 0
+  let ccTakes = 0
+  hCheckCancel.setServerCheck(() => (++ccChecks === 1 ? chkGate.promise : Promise.resolve(true)))
+  hCheckCancel.setOnBridge(req =>
+    req.op === 'takeTap'
+      ? Promise.resolve({ tap: makeTap(hCheckCancel.clock, ++ccTakes === 1 ? ID2 : ID3, ccTakes === 1 ? 'todo-123' : 'todo-456') })
+      : Promise.resolve({ claimed: true }),
+  )
+  hCheckCancel.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  hCheckCancel.hasBlocker = 'mindbox_mismatch'
+  hCheckCancel.ctrl.onTapStateChange()
+  chkGate.resolve(true)
+  await flushMicrotasks()
+  expect(stripGen(hCheckCancel.tapCueEvents), 'cancel during pending check emits mindbox_mismatch and ignores late success').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: 'mindbox_mismatch' },
+  ])
+  expect([hCheckCancel.counts.claimTap, hCheckCancel.selectedIds.length]).toEqual([0, 0])
+  hCheckCancel.hasBlocker = null
+  hCheckCancel.ctrl.onTapStateChange()
+  await flushMicrotasks()
+  expect([hCheckCancel.counts.claimTap, hCheckCancel.selectedIds.length], 'cleared blocker after check cancel does not revive').toEqual([0, 0])
+  hCheckCancel.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(hCheckCancel.selectedIds, 'fresh wake after check cancel succeeds').toEqual(['local-todo-456'])
+  expect(stripGen(hCheckCancel.tapCueEvents)).toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: 'mindbox_mismatch' },
     { state: 'waiting', replaced: false },
     { state: 'clear' },
   ])
@@ -2785,6 +2915,8 @@ test('tap cue (point 1): claim failures, post-claim rechecks, uninterrupted sele
     ['now missing target', h => { h.setResolveTarget(() => ({ kind: 'missing' })) }, null],
     ['now cancelled target', h => { h.setResolveTarget(() => ({ kind: 'cancel' })) }, 'unavailable'],
     ['now editor open', h => { h.hasBlocker = 'editor' }, 'editor'],
+    ['now mindbox_text', h => { h.hasBlocker = 'mindbox_text' }, 'mindbox_text'],
+    ['now mindbox_mismatch', h => { h.hasBlocker = 'mindbox_mismatch' }, 'mindbox_mismatch'],
   ]
   for (const [label, mutate, wantReason] of postClaimCases) {
     const h = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })

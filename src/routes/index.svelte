@@ -8153,21 +8153,23 @@
     if (pushController.canUseBasicContext()) deletedSavedIds.add(savedId)
     pushController.onItemDeleted(savedId)
   }
-  function hasMindboxDraft(): boolean {
-    if (editorChangePending || window['_mindboxDebounced'] || mindboxComposing) return true
+  function mindboxBlockerReason(): PushTapBlockerReason | null {
+    if (editorChangePending || window['_mindboxDebounced'] || mindboxComposing) return 'mindbox'
     const liveText = removeZWSP(editorText ?? '')
     const box = textArea(-1)
     const boxText = box ? removeZWSP(box.value ?? '') : liveText
-    if (boxText !== liveText && boxText !== '') return true
-    if (typeof window['_mindboxApplied'] === 'string' && removeZWSP(window['_mindboxApplied']) !== liveText) return true
-    if (window['_launch_fragment_done'] !== true) return liveText !== '' || boxText !== ''
+    if (boxText !== liveText && boxText !== '') return 'mindbox_mismatch'
+    if (typeof window['_mindboxApplied'] === 'string' && removeZWSP(window['_mindboxApplied']) !== liveText) return 'mindbox_mismatch'
+    if (window['_launch_fragment_done'] !== true) return liveText !== '' || boxText !== '' ? 'mindbox_launch' : null
     const cur = currentState()
     const held = removeZWSP(cur?.editorText ?? '')
-    if (liveText !== held) return true
-    return liveText.trim() !== '' && (cur as { final?: boolean } | null | undefined)?.final !== true
+    if (liveText !== held) return 'mindbox_mismatch'
+    if (sessionHistoryIndex > 0) return 'mindbox_text'
+    return liveText.trim() !== '' && (cur as { final?: boolean } | null | undefined)?.final !== true ? 'mindbox_text' : null
   }
   function tapBlockerReason(): PushTapBlockerReason | null {
-    if (hasMindboxDraft()) return 'mindbox'
+    const mindbox = mindboxBlockerReason()
+    if (mindbox) return mindbox
     if (editingItems.length > 0 || items.some(item => item.editing || item.composing)) return 'editor'
     if (_modal_visible() || !!document.getElementById(SCROLLER_CHOOSER_ID)) return 'dialog'
     return null

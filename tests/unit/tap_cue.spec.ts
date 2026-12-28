@@ -2,8 +2,15 @@ import { expect, test } from '@playwright/test'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import ts from 'typescript'
-import type { PushTapBlockerReason } from '../../src/native_push.js'
-import { INPUT_EVENTS } from '../../src/history_entries.js'
+import {
+  PUSH_TAP_TTL_MS,
+  createNativePushController,
+  type NativePushRequest,
+  type PushTapBlockerReason,
+  type PushTapCueState,
+} from '../../src/native_push.js'
+import type { KdfSessionKeys } from '../../src/kdf_session.js'
+import { INPUT_EVENTS, writeMode } from '../../src/history_entries.js'
 import { SCROLLER_CHOOSER_ID } from '../../src/scroller_trial.js'
 import { removeZWSP } from '../../src/zwsp.js'
 import {
@@ -34,7 +41,7 @@ function readRouteScriptAndTemplate() {
 
 function extractRouteBlockerEnv() {
   const { script } = readRouteScriptAndTemplate()
-  const start = script.indexOf('  function hasMindboxDraft(): boolean {')
+  const start = script.indexOf('  function mindboxBlockerReason(): PushTapBlockerReason | null {')
   const end = script.indexOf('  function isBgStoreVisibleOnOwner(', start)
   if (start < 0 || end < 0) throw new Error('blocker functions not found in src/routes/index.svelte')
   const blockTs = script.slice(start, end)
@@ -57,6 +64,7 @@ function extractRouteBlockerEnv() {
       _launch_fragment_done: true,
     } as Record<string, unknown>,
     curState: { editorText: '', final: true } as { editorText?: string; final?: boolean } | null,
+    sessionHistoryIndex: 0,
     editingItems: [] as number[],
     rawItems: [] as Array<{ editing?: boolean; composing?: boolean; remoteConflict?: boolean; pendingRemoteBase?: unknown }>,
     modalVisible: false,
@@ -96,6 +104,7 @@ function extractRouteBlockerEnv() {
       get editorChangePending() { return env.editorChangePending },
       get mindboxComposing() { return env.mindboxComposing },
       get editorText() { return env.editorText },
+      get sessionHistoryIndex() { return env.sessionHistoryIndex },
       get editingItems() { return env.editingItems },
       get serverOpsInFlight() { return env.serverOpsInFlight },
       get pushProfileReadsInFlight() { return env.pushProfileReadsInFlight },
@@ -144,6 +153,7 @@ test('tap cue (point 2): route tap check derives mindbox/editor/dialog directly 
     r.env.boxValue = ''
     r.env.win._mindboxApplied = ''
     r.env.curState = { editorText: '', final: true }
+    r.env.sessionHistoryIndex = 0
     r.env.editingItems = []
     r.env.rawItems = [{}]
     r.env.modalVisible = false
@@ -160,40 +170,410 @@ test('tap cue (point 2): route tap check derives mindbox/editor/dialog directly 
   expect(r.wiredProbe()).toBeNull()
   expect(r.getScans(), 'single items.some scan when unblocked').toBe(1)
 
-  // 2. MindBox busy variants -> 'mindbox' with 0 item scans; pre-launch matches applied & final history so line 8048 cannot short-circuit 8049
-  const mindboxCases: Array<[string, () => void]> = [
-    ['pending debounce', () => { r.env.editorChangePending = true }],
-    ['debounced flag', () => { r.env.win._mindboxDebounced = true }],
-    ['composition', () => { r.env.mindboxComposing = true }],
+  // 2. MindBox variants -> exact fixed reason with 0 item scans (precedence preserved over later MindBox checks, editor and dialog)
+  const mindboxCases: Array<[string, () => void, PushTapBlockerReason]> = [
+    // Pending flags win first, even with empty box and even when mismatch/launch/history/editor/dialog also hold
+    ['pending debounce (empty box)', () => { r.env.editorChangePending = true }, 'mindbox'],
     [
-      'pre-launch nonempty',
+      'pending debounce beats mismatch & launch',
+      () => {
+        r.env.editorChangePending = true
+        r.env.win._launch_fragment_done = false
+        r.env.editorText = '#a'
+        r.env.boxValue = '#b'
+        r.env.win._mindboxApplied = '#c'
+        r.env.curState = { editorText: '#d', final: false }
+      },
+      'mindbox',
+    ],
+    ['debounced flag (empty box)', () => { r.env.win._mindboxDebounced = true }, 'mindbox'],
+    [
+      'debounced flag beats mismatch & launch',
+      () => {
+        r.env.win._mindboxDebounced = true
+        r.env.win._launch_fragment_done = false
+        r.env.editorText = '#a'
+        r.env.boxValue = '#b'
+      },
+      'mindbox',
+    ],
+    ['composition (empty box)', () => { r.env.mindboxComposing = true }, 'mindbox'],
+    [
+      'composition beats mismatch & launch',
+      () => {
+        r.env.mindboxComposing = true
+        r.env.win._launch_fragment_done = false
+        r.env.editorText = '#a'
+        r.env.win._mindboxApplied = '#b'
+      },
+      'mindbox',
+    ],
+    // Mismatch before launch: different nonempty textarea or string _mindboxApplied
+    [
+      'different nonempty textarea beats launch',
       () => {
         r.env.win._launch_fragment_done = false
-        r.env.editorText = 'draft'
-        r.env.boxValue = 'draft'
-        r.env.win._mindboxApplied = 'draft'
-        r.env.curState = { editorText: 'draft', final: true }
+        r.env.editorText = '#a'
+        r.env.boxValue = '#b'
+        r.env.win._mindboxApplied = '#a'
+        r.env.curState = { editorText: '#a', final: true }
       },
+      'mindbox_mismatch',
     ],
     [
-      'non-final search',
+      'space-only nonempty textarea vs empty live text',
       () => {
-        r.env.editorText = 'q'
-        r.env.boxValue = 'q'
-        r.env.win._mindboxApplied = 'q'
-        r.env.curState = { editorText: 'q', final: false }
+        r.env.win._launch_fragment_done = false
+        r.env.editorText = ''
+        r.env.boxValue = ' '
+        r.env.win._mindboxApplied = ''
       },
+      'mindbox_mismatch',
+    ],
+    [
+      'different string _mindboxApplied beats launch',
+      () => {
+        r.env.win._launch_fragment_done = false
+        r.env.editorText = '#a'
+        r.env.boxValue = '#a'
+        r.env.win._mindboxApplied = '#b'
+        r.env.curState = { editorText: '#a', final: true }
+      },
+      'mindbox_mismatch',
+    ],
+    [
+      'empty live/box vs nonempty string _mindboxApplied',
+      () => {
+        r.env.win._launch_fragment_done = false
+        r.env.editorText = ''
+        r.env.boxValue = ''
+        r.env.win._mindboxApplied = '#stale'
+      },
+      'mindbox_mismatch',
+    ],
+    // Startup / unfinished launch with live or box text present (even spaces)
+    [
+      'pre-launch nonempty matching everywhere',
+      () => {
+        r.env.win._launch_fragment_done = false
+        r.env.editorText = '#retained'
+        r.env.boxValue = '#retained'
+        r.env.win._mindboxApplied = '#retained'
+        r.env.curState = { editorText: '#retained', final: true }
+      },
+      'mindbox_launch',
+    ],
+    [
+      'pre-launch spaces only',
+      () => {
+        r.env.win._launch_fragment_done = false
+        r.env.editorText = '   '
+        r.env.boxValue = '   '
+        r.env.win._mindboxApplied = '   '
+        r.env.curState = { editorText: '   ', final: true }
+      },
+      'mindbox_launch',
+    ],
+    [
+      'pre-launch empty textarea falls through box check to launch when live text present',
+      () => {
+        r.env.win._launch_fragment_done = false
+        r.env.editorText = ' '
+        r.env.boxValue = ''
+        r.env.win._mindboxApplied = ' '
+      },
+      'mindbox_launch',
+    ],
+    [
+      'pre-launch undefined flag with live text',
+      () => {
+        r.env.win._launch_fragment_done = undefined
+        r.env.editorText = '#target'
+        r.env.boxValue = '#target'
+        r.env.win._mindboxApplied = '#target'
+      },
+      'mindbox_launch',
+    ],
+    // After launch: live text differs from history (including live empty box)
+    [
+      'after launch live differs from final history',
+      () => {
+        r.env.editorText = '#a'
+        r.env.boxValue = '#a'
+        r.env.win._mindboxApplied = '#a'
+        r.env.curState = { editorText: '#b', final: true }
+      },
+      'mindbox_mismatch',
+    ],
+    [
+      'after launch live empty box differs from nonempty history',
+      () => {
+        r.env.editorText = ''
+        r.env.boxValue = ''
+        r.env.win._mindboxApplied = ''
+        r.env.curState = { editorText: '#old', final: true }
+      },
+      'mindbox_mismatch',
+    ],
+    [
+      'after launch live nonempty vs missing history state',
+      () => {
+        r.env.editorText = '#a'
+        r.env.boxValue = '#a'
+        r.env.win._mindboxApplied = '#a'
+        r.env.curState = null
+      },
+      'mindbox_mismatch',
+    ],
+    [
+      'after launch live whitespace differs from empty history',
+      () => {
+        r.env.editorText = ' '
+        r.env.boxValue = ' '
+        r.env.win._mindboxApplied = ' '
+        r.env.curState = { editorText: '', final: true }
+      },
+      'mindbox_mismatch',
+    ],
+    // Settled matching nonblank text with final !== true (false or absent)
+    [
+      'settled matching nonblank text with final false',
+      () => {
+        r.env.editorText = '#target'
+        r.env.boxValue = '#target'
+        r.env.win._mindboxApplied = '#target'
+        r.env.curState = { editorText: '#target', final: false }
+      },
+      'mindbox_text',
+    ],
+    [
+      'settled matching nonblank text with absent final',
+      () => {
+        r.env.editorText = '#target'
+        r.env.boxValue = '#target'
+        r.env.win._mindboxApplied = '#target'
+        r.env.curState = { editorText: '#target' }
+      },
+      'mindbox_text',
+    ],
+    [
+      'empty textarea falls through to settled nonfinal text',
+      () => {
+        r.env.editorText = '#target'
+        r.env.boxValue = ''
+        r.env.win._mindboxApplied = '#target'
+        r.env.curState = { editorText: '#target', final: false }
+      },
+      'mindbox_text',
+    ],
+    [
+      'absent textarea defaults to live text and hits settled nonfinal text',
+      () => {
+        r.env.editorText = '#target'
+        r.env.boxValue = null
+        r.env.win._mindboxApplied = '#target'
+        r.env.curState = { editorText: '#target', final: false }
+      },
+      'mindbox_text',
+    ],
+    // Active recall blocks even on a settled matching final entry, while still yielding to earlier conditions
+    [
+      'active recall on settled final entry',
+      () => {
+        r.env.editorText = '#recalled'
+        r.env.boxValue = '#recalled'
+        r.env.win._mindboxApplied = '#recalled'
+        r.env.curState = { editorText: '#recalled', final: true }
+        r.env.sessionHistoryIndex = 1
+      },
+      'mindbox_text',
+    ],
+    [
+      'pending flag beats active recall on final entry',
+      () => {
+        r.env.editorChangePending = true
+        r.env.editorText = '#recalled'
+        r.env.boxValue = '#recalled'
+        r.env.win._mindboxApplied = '#recalled'
+        r.env.curState = { editorText: '#recalled', final: true }
+        r.env.sessionHistoryIndex = 1
+      },
+      'mindbox',
+    ],
+    [
+      'box mismatch beats active recall on final entry',
+      () => {
+        r.env.editorText = '#recalled'
+        r.env.boxValue = '#other'
+        r.env.win._mindboxApplied = '#recalled'
+        r.env.curState = { editorText: '#recalled', final: true }
+        r.env.sessionHistoryIndex = 1
+      },
+      'mindbox_mismatch',
+    ],
+    [
+      'pre-launch text beats active recall',
+      () => {
+        r.env.win._launch_fragment_done = false
+        r.env.editorText = '#recalled'
+        r.env.boxValue = '#recalled'
+        r.env.win._mindboxApplied = '#recalled'
+        r.env.curState = { editorText: '#recalled', final: true }
+        r.env.sessionHistoryIndex = 1
+      },
+      'mindbox_launch',
+    ],
+    [
+      'history mismatch beats active recall on final entry',
+      () => {
+        r.env.editorText = '#recalled'
+        r.env.boxValue = '#recalled'
+        r.env.win._mindboxApplied = '#recalled'
+        r.env.curState = { editorText: '#stale', final: true }
+        r.env.sessionHistoryIndex = 1
+      },
+      'mindbox_mismatch',
     ],
   ]
-  for (const [label, setup] of mindboxCases) {
+  for (const [label, setup, want] of mindboxCases) {
     reset()
     r.env.rawItems = [{ editing: true }]
     r.env.modalVisible = true
     setup()
     r.resetScans()
-    expect(r.wiredProbe(), `mindbox (${label})`).toBe('mindbox')
+    expect(r.wiredProbe(), `mindbox (${label})`).toBe(want)
     expect(r.getScans(), `mindbox (${label}) short-circuits without scanning items`).toBe(0)
   }
+
+  // 2b. MindBox pass-through cases -> null (1 scan), including empty launch over retained history, zero-width, empty/absent box, spaces after launch
+  const passCases: Array<[string, () => void]> = [
+    [
+      'empty launch skips retained final history',
+      () => {
+        r.env.win._launch_fragment_done = false
+        r.env.curState = { editorText: '#retained', final: true }
+      },
+    ],
+    [
+      'empty launch skips retained nonfinal history',
+      () => {
+        r.env.win._launch_fragment_done = false
+        r.env.curState = { editorText: '#retained', final: false }
+      },
+    ],
+    [
+      'empty launch with absent textarea skips retained history',
+      () => {
+        r.env.win._launch_fragment_done = false
+        r.env.boxValue = null
+        r.env.curState = { editorText: '#retained', final: true }
+      },
+    ],
+    [
+      'zero-width-only text during launch counts as empty',
+      () => {
+        r.env.win._launch_fragment_done = false
+        r.env.editorText = '\u200B'
+        r.env.boxValue = '\u200B'
+        r.env.win._mindboxApplied = '\u200B'
+        r.env.curState = { editorText: '#retained', final: true }
+      },
+    ],
+    [
+      'same settled target after launch with final true passes',
+      () => {
+        r.env.editorText = '#target'
+        r.env.boxValue = '#target'
+        r.env.win._mindboxApplied = '#target'
+        r.env.curState = { editorText: '#target', final: true }
+      },
+    ],
+    [
+      'empty textarea differs from live text alone and falls through on final entry',
+      () => {
+        r.env.editorText = '#target'
+        r.env.boxValue = ''
+        r.env.win._mindboxApplied = '#target'
+        r.env.curState = { editorText: '#target', final: true }
+      },
+    ],
+    [
+      'absent textarea defaults to live text on final entry',
+      () => {
+        r.env.editorText = '#target'
+        r.env.boxValue = null
+        r.env.win._mindboxApplied = '#target'
+        r.env.curState = { editorText: '#target', final: true }
+      },
+    ],
+    [
+      'non-string _mindboxApplied is ignored',
+      () => {
+        r.env.editorText = '#target'
+        r.env.boxValue = '#target'
+        r.env.win._mindboxApplied = undefined
+        r.env.curState = { editorText: '#target', final: true }
+      },
+    ],
+    [
+      'zero-width spaces stripped on every comparison',
+      () => {
+        r.env.editorText = '#target\u200B'
+        r.env.boxValue = '\u200B#target'
+        r.env.win._mindboxApplied = '#tar\u200Bget'
+        r.env.curState = { editorText: '#target\u200B', final: true }
+      },
+    ],
+    [
+      'matching whitespace alone passes after launch even when final is false',
+      () => {
+        r.env.editorText = '   '
+        r.env.boxValue = '   '
+        r.env.win._mindboxApplied = '   '
+        r.env.curState = { editorText: '   ', final: false }
+      },
+    ],
+    [
+      'matching whitespace with zero-width space passes after launch with absent final',
+      () => {
+        r.env.editorText = ' \u200B '
+        r.env.boxValue = '  '
+        r.env.win._mindboxApplied = '  '
+        r.env.curState = { editorText: '  ' }
+      },
+    ],
+    [
+      'matching empty text passes after launch with absent history',
+      () => {
+        r.env.curState = null
+      },
+    ],
+  ]
+  for (const [label, setup] of passCases) {
+    reset()
+    setup()
+    r.resetScans()
+    expect(r.wiredProbe(), `pass (${label})`).toBeNull()
+    expect(r.getScans(), `pass (${label}) falls through to single item scan`).toBe(1)
+  }
+
+  // 2c. Empty launch falls through on null to editor and dialog checks even during launch
+  reset()
+  r.env.win._launch_fragment_done = false
+  r.env.curState = { editorText: '#retained', final: true }
+  r.env.rawItems = [{ editing: true }]
+  r.env.modalVisible = true
+  r.resetScans()
+  expect(r.wiredProbe(), 'empty launch falls through to editor').toBe('editor')
+  expect(r.getScans()).toBe(1)
+
+  reset()
+  r.env.win._launch_fragment_done = false
+  r.env.curState = { editorText: '#retained', final: true }
+  r.env.modalVisible = true
+  r.resetScans()
+  expect(r.wiredProbe(), 'empty launch falls through to dialog').toBe('dialog')
+  expect(r.getScans()).toBe(1)
 
   // 3. Editor open variants -> 'editor' with 0 or 1 scan (never rescans)
   for (const [label, setup, expectedScans] of [
@@ -276,7 +656,10 @@ test('tap cue (point 3): fixed words for waiting, live replacement, plain/reason
 
   const expectedReasons: Record<string, string> = {
     input: 'Input or navigation',
-    mindbox: 'MindBox busy',
+    mindbox: 'MindBox update pending',
+    mindbox_mismatch: 'MindBox text didn’t match',
+    mindbox_launch: 'MindBox text at startup',
+    mindbox_text: 'To keep MindBox text',
     editor: 'Editor was open',
     dialog: 'Dialog was open',
     timeout: 'Timed out',
@@ -1112,4 +1495,417 @@ test('tap cue (round 66 blocking 1c): throwing or absent setPointerCapture and l
   expect(legacy.cue.hasPress(), 'legacy mousedown without PointerEvent acquires no unreleasable hold').toBe(false)
   expect(legacy.cue.holdBounds()).toBeNull()
   expect(legacy.clock.activeCount()).toBe(0)
+})
+
+
+test('tap cue (point 3 recall): active recall over draft D pushed final by Ctrl+Alt+Up blocks jump with settled-text wording so Next still retrieves D', async () => {
+  const { script } = readRouteScriptAndTemplate()
+  const sliceBlock = (fromAnchor: string, toAnchor: string, label: string) => {
+    const s = script.indexOf(fromAnchor)
+    const e = script.indexOf(toAnchor, s)
+    if (s < 0 || e < 0) throw new Error(`${label} not found in src/routes/index.svelte`)
+    return script.slice(s, e)
+  }
+
+  const scrollTs = sliceBlock(
+    '  function scrollToTopWithHistory({',
+    '  // clear the MindBox and scroll to the header as ONE history step',
+    'scrollToTopWithHistory',
+  )
+  const recordTs = sliceBlock(
+    '  function recordSessionHistory(text: string, replaceFrom?: string) {',
+    '  // invoke a MindBox listener hook',
+    'recordSessionHistory',
+  )
+  const blockerTs = sliceBlock(
+    '  function mindboxBlockerReason(): PushTapBlockerReason | null {',
+    '  function isBgStoreVisibleOnOwner(',
+    'mindboxBlockerReason/tapBlockerReason',
+  )
+  const navTs = sliceBlock(
+    '  function onPrevItem(inc = -1) {',
+    '  let lastScrollTime = 0',
+    'onPrevItem/onNextItem',
+  )
+  const js = ts.transpileModule([scrollTs, recordTs, blockerTs, navTs].join('\n'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText
+
+  type HistEntry = { editorText: string; final: boolean; scrollPosition?: number; scrollBase?: number; scrolledToTop?: boolean }
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 8; i++) await Promise.resolve()
+  }
+
+  let itemScanCount = 0
+  const rawItems: Array<{ editing?: boolean; composing?: boolean }> = [{}]
+  const itemsProxy = new Proxy(rawItems, {
+    get(_target, prop) {
+      if (prop === 'some') {
+        return (fn: (item: (typeof rawItems)[number], idx: number, arr: typeof rawItems) => boolean) => {
+          itemScanCount++
+          return rawItems.some(fn)
+        }
+      }
+      return Reflect.get(rawItems, prop)
+    },
+  })
+
+  const historyStack: HistEntry[] = [{ editorText: '', final: true, scrollPosition: 100 }]
+  let historyIndex = 0
+  const box = { value: '', selectionStart: 0, selectionEnd: 0, focused: true, focus() { this.focused = true }, blur() { this.focused = false } }
+  const scroller = { scrollTop: 100, scrollHeight: 2000, clientHeight: 700 }
+  const win: Record<string, unknown> = {
+    _mindboxDebounced: false,
+    _mindboxApplied: '',
+    _launch_fragment_done: true,
+  }
+
+  const factory = new Function(
+    'items',
+    'removeZWSP',
+    'SCROLLER_CHOOSER_ID',
+    'writeMode',
+    'historyStack',
+    'getHistIdx',
+    'setHistIdx',
+    'box',
+    'scroller',
+    'win',
+    `
+    const window = win
+    const document = {
+      get activeElement() { return box.focused ? box : null },
+      getElementById: () => null,
+    }
+    const _ = { cloneDeep: v => structuredClone(v) }
+    const headerdiv = {}
+    let editorText = ''
+    let editorChangePending = false
+    let mindboxComposing = false
+    let editingItems = []
+    let focusedItem = -1
+    let hideIndex = 0
+    let sessionHistory = []
+    let sessionHistoryIndex = 0
+    let lastEditorChangeTime = Infinity
+    let explicitScrollQuery = null
+    let forceNewStateOnEditorChange = false
+    let finalizeStateOnEditorChange = false
+    let replaceStateOnEditorChange = false
+    let headerScrolled = true
+    const textArea = i => (i === -1 ? box : null)
+    const _modal_visible = () => false
+    const hasPendingUnloadWork = () => false
+    const saveTasks = { count: () => 0 }
+    const serverOpsInFlight = 0
+    const pushProfileReadsInFlight = 0
+    const deferredRemoteChanges = new Set()
+    const pageTop = () => 100
+    const scrolledToTop = () => scroller.scrollTop <= pageTop()
+    const scrollTo = top => { scroller.scrollTop = top }
+    const noteReaderScroll = () => {}
+    const forgetMindboxRestore = () => {}
+    const historyOffEntry = () => false
+    const launchKeeps = () => false
+    const scrollStamp = pos => ({ scrollPosition: pos, scrollBase: pageTop() })
+    const updatedEntry = (base, patch) => ({ ...base, ...patch })
+    const currentState = () => historyStack[getHistIdx()]
+    const replaceState = next => { historyStack[getHistIdx()] = structuredClone(next) }
+    const pushState = next => {
+      const nextIdx = getHistIdx() + 1
+      historyStack.length = nextIdx
+      historyStack.push(structuredClone(next))
+      setHistIdx(nextIdx)
+    }
+    const updateState = patch => replaceState(updatedEntry(currentState(), patch))
+    const tick = () => Promise.resolve()
+    const editItem = () => {}
+    let nextChangeUser = true
+    function onEditorChange(text) {
+      editorText = text
+      box.value = text
+      if (text != sessionHistory[sessionHistoryIndex]) {
+        recordSessionHistory(text)
+      }
+      window['_mindboxDebounced'] = false
+      window['_mindboxApplied'] = text
+      const shown = currentState()
+      const mode = writeMode({
+        user: nextChangeUser,
+        launch: false,
+        force: forceNewStateOnEditorChange,
+        replace: replaceStateOnEditorChange,
+        same: text === shown?.editorText,
+        final: !!shown?.final,
+        first: false,
+        unknown: false,
+        fragment: false,
+      })
+      const next = { editorText: text, final: finalizeStateOnEditorChange, scrollPosition: scroller.scrollTop }
+      if (mode === 'push') pushState(next)
+      else if (mode === 'replace') replaceState(next)
+      else if (mode === 'update') replaceState({ ...next, final: !!shown?.final })
+      forceNewStateOnEditorChange = false
+      finalizeStateOnEditorChange = false
+      replaceStateOnEditorChange = false
+    }
+    ${js}
+    function submitSubmission(text) {
+      sessionHistoryIndex = 0
+      const trimmed = text.trim()
+      if (sessionHistory[0] != trimmed) {
+        if (sessionHistory.length === 0) sessionHistory = [trimmed]
+        else sessionHistory[0] = trimmed
+      }
+      if (sessionHistory[0].trim() && (sessionHistory.length === 1 || sessionHistory[0] != sessionHistory[1])) {
+        sessionHistory.unshift(sessionHistory[0])
+      }
+    }
+    function selectTargetQuery(query) {
+      box.blur()
+      forceNewStateOnEditorChange = true
+      finalizeStateOnEditorChange = true
+      nextChangeUser = true
+      onEditorChange(query)
+      return true
+    }
+    function goBack() {
+      const idx = getHistIdx()
+      if (idx <= 0) return false
+      setHistIdx(idx - 1)
+      nextChangeUser = false
+      onEditorChange(historyStack[idx - 1].editorText)
+      nextChangeUser = true
+      return true
+    }
+    return {
+      submitSubmission,
+      typeDraft: text => { nextChangeUser = true; onEditorChange(text) },
+      onPrevItem: () => { nextChangeUser = true; onPrevItem() },
+      onNextItem: () => { nextChangeUser = true; onNextItem() },
+      scrollToTopWithHistory: () => scrollToTopWithHistory(),
+      tapBlockerReason: () => tapBlockerReason(),
+      selectTargetQuery,
+      goBack,
+      snap: () => ({
+        editorText,
+        boxValue: box.value,
+        applied: window['_mindboxApplied'],
+        curState: structuredClone(currentState()),
+        historyIndex: getHistIdx(),
+        sessionHistory: [...sessionHistory],
+        sessionHistoryIndex,
+      }),
+    }
+  `,
+  ) as (...args: unknown[]) => {
+    submitSubmission: (text: string) => void
+    typeDraft: (text: string) => void
+    onPrevItem: () => void
+    onNextItem: () => void
+    scrollToTopWithHistory: () => boolean
+    tapBlockerReason: () => PushTapBlockerReason | null
+    selectTargetQuery: (query: string) => boolean
+    goBack: () => boolean
+    snap: () => {
+      editorText: string
+      boxValue: string
+      applied: unknown
+      curState: HistEntry
+      historyIndex: number
+      sessionHistory: string[]
+      sessionHistoryIndex: number
+    }
+  }
+
+  const replay = factory(
+    itemsProxy,
+    removeZWSP,
+    SCROLLER_CHOOSER_ID,
+    writeMode,
+    historyStack,
+    () => historyIndex,
+    (n: number) => { historyIndex = n },
+    box,
+    scroller,
+    win,
+  )
+
+  const R = '#recalled'
+  const D = 'unsaved recall draft'
+  const T = '#alert_target'
+  const TAP1_ID = '00000000-0000-4000-8000-000000000051'
+  const TAP2_ID = '00000000-0000-4000-8000-000000000052'
+  const ENROLL_ID = '00000000-0000-4000-8000-000000000001'
+  const BG_ID = '00000000-0000-4000-8000-000000000053'
+
+  // 1. Previous submission R, then type draft D -> recall is [D, R] at index 0
+  replay.submitSubmission(R)
+  replay.typeDraft(D)
+  expect(replay.snap().sessionHistory).toEqual([D, R])
+  expect(replay.snap().sessionHistoryIndex).toBe(0)
+
+  // 2. Press Cmd+Up at start of MindBox -> recall R over D ([D, R] at index 1, nonfinal entry)
+  replay.onPrevItem()
+  await flushMicrotasks()
+  expect(replay.snap().editorText).toBe(R)
+  expect(replay.snap().curState.final).toBe(false)
+  expect(replay.snap().sessionHistory).toEqual([D, R])
+  expect(replay.snap().sessionHistoryIndex).toBe(1)
+
+  // 3. Scroll down and press Ctrl+Alt+Up -> pushes a FINAL copy at the top while recall stays [D, R] at index 1
+  scroller.scrollTop = 420
+  expect(replay.scrollToTopWithHistory(), 'Ctrl+Alt+Up scrolls to top and pushes final copy').toBe(true)
+  const beforeTap = replay.snap()
+  expect(beforeTap.editorText).toBe(R)
+  expect(beforeTap.boxValue).toBe(R)
+  expect(beforeTap.applied).toBe(R)
+  expect(beforeTap.curState.editorText).toBe(R)
+  expect(beforeTap.curState.final).toBe(true)
+  expect(beforeTap.curState.scrolledToTop).toBe(true)
+  expect(beforeTap.sessionHistory).toEqual([D, R])
+  expect(beforeTap.sessionHistoryIndex).toBe(1)
+
+  // Wire real createNativePushController with extracted tapBlockerReason and selectItem
+  const clock = createClock(1_800_000_010_000)
+  const key = await crypto.subtle.importKey('raw', new Uint8Array(32).fill(7), 'AES-GCM', false, ['encrypt', 'decrypt'])
+  const kdfKeys: KdfSessionKeys = { uid: OWNER, salt: 'test-salt', key, v0Secret: 'v0' }
+  const docObj = { tag: 'doc-recall' }
+  const userObj = { uid: OWNER }
+  const authObj = { currentUser: userObj }
+  const cueEvents: PushTapCueState[] = []
+  let serverChecks = 0
+  let claimCalls = 0
+  let bgTakes = 0
+  const selectedIds: string[] = []
+  let pageHidden = false
+  let pendingTapId = TAP1_ID
+  const bridge = Object.freeze({
+    version: 2 as const,
+    handler: {
+      postMessage: (req: NativePushRequest) => {
+        if (req.op === 'takeTap') {
+          const nowMs = clock.now()
+          return Promise.resolve({
+            tap: {
+              tapId: pendingTapId,
+              id: 'todo-target',
+              enrollmentId: ENROLL_ID,
+              tappedAtMs: nowMs,
+              expiresAtMs: nowMs + PUSH_TAP_TTL_MS,
+            },
+          })
+        }
+        if (req.op === 'claimTap') {
+          claimCalls++
+          return Promise.resolve({ claimed: true })
+        }
+        if (req.op === 'takeBackgroundTarget') {
+          bgTakes++
+          return Promise.resolve({ id: 'todo-target' })
+        }
+        return Promise.resolve({ error: 'denied' })
+      },
+    },
+  })
+  const ctrl = createNativePushController({
+    ownerUid: OWNER,
+    now: clock.now,
+    monoNow: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: id => clock.clearTimer(id as number | undefined),
+    document: () => docObj,
+    bridge: () => bridge,
+    auth: () => authObj,
+    authStateReceived: () => true,
+    confirmedUid: () => OWNER,
+    actingUid: () => OWNER,
+    signedIn: () => true,
+    isWritablePersonal: () => true,
+    pageReady: () => true,
+    inBlockedLifecycle: () => false,
+    inSignOutOrDeparture: () => false,
+    kdfEnabled: () => true,
+    kdfGeneration: () => 1,
+    kdfCurrent: () => kdfKeys,
+    profileStore: {
+      readServer: () => Promise.resolve({ exists: false, data: undefined, fromCache: false, hasPendingWrites: false }),
+      runTransaction: () => Promise.reject(new Error('unused')),
+      deleteSentinel: () => null,
+    },
+    notebookReady: () => true,
+    launchDone: () => win._launch_fragment_done === true,
+    serverConfirmed: () => true,
+    serverCurrent: () => true,
+    pageVisible: () => !pageHidden,
+    pageHidden: () => pageHidden,
+    online: () => true,
+    syncActive: () => true,
+    serverCheck: () => {
+      serverChecks++
+      return Promise.resolve(true)
+    },
+    hasDraftOrEditorOrModal: () => replay.tapBlockerReason(),
+    hasBackgroundBlocker: () => false,
+    resolveTapTarget: id => ({ kind: 'ready', localId: `local-${id}` }),
+    selectTapTarget: localId => {
+      selectedIds.push(localId)
+      return replay.selectTargetQuery(T)
+    },
+    onTapCue: ev => cueEvents.push(ev),
+    watchItemDoc: () => () => {},
+  })
+
+  // 4. Alert tap arrives for different item T; without recall veto, jump + Back turns [D, R]@1 -> [T, R]@0 -> [R, R]@0
+  itemScanCount = 0
+  ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  const afterTapSnap = replay.snap()
+  const jumped = afterTapSnap.historyIndex > beforeTap.historyIndex
+  if (jumped) replay.goBack()
+  const afterBackSnap = replay.snap()
+
+  // 5. Press Next (Cmd+Down): must still retrieve draft D
+  replay.onNextItem()
+  await flushMicrotasks()
+  const afterNext = replay.snap()
+  expect(
+    afterNext.editorText,
+    `Next must still retrieve draft D (jumped=${jumped}, afterTap=${JSON.stringify(afterTapSnap.sessionHistory)}@${afterTapSnap.sessionHistoryIndex}, afterBack=${JSON.stringify(afterBackSnap.sessionHistory)}@${afterBackSnap.sessionHistoryIndex}, claims=${claimCalls}, selected=${JSON.stringify(selectedIds)})`,
+  ).toBe(D)
+  expect(afterNext.boxValue).toBe(D)
+  expect(afterNext.applied).toBe(D)
+  expect(afterNext.sessionHistory).toEqual([D, R])
+  expect(afterNext.sessionHistoryIndex).toBe(0)
+  expect(afterTapSnap.historyIndex, 'cancelled jump never pushed a history entry').toBe(beforeTap.historyIndex)
+  expect([serverChecks, claimCalls, selectedIds.length, itemScanCount]).toEqual([0, 0, 0, 0])
+  expect(cueEvents.map(ev => (ev.state === 'cancelled' ? { state: ev.state, reason: ev.reason } : { state: ev.state }))).toEqual([
+    { state: 'cancelled', reason: 'mindbox_text' },
+  ])
+  const lastCue = cueEvents[0]
+  expect(lastCue.state === 'cancelled' ? formatTapCueText(lastCue) : '').toBe('Alert jump cancelled · To keep MindBox text')
+
+  // 6. Background refresh stays strict when active recall holds on a settled final entry
+  replay.onPrevItem()
+  await flushMicrotasks()
+  scroller.scrollTop = 420
+  expect(replay.scrollToTopWithHistory()).toBe(true)
+  expect(replay.snap().curState.final).toBe(true)
+  expect(replay.snap().sessionHistoryIndex).toBe(1)
+  pageHidden = true
+  itemScanCount = 0
+  const bgRes = await ctrl.runBackgroundRefresh(BG_ID, { expiresAtMs: clock.now() + 3_000, budgetMs: 3_000 }, 0)
+  pageHidden = false
+  expect(bgRes.outcome, 'background refresh skips when active recall holds on final entry').toBe('skip')
+  expect([bgTakes, itemScanCount]).toEqual([0, 0])
+
+  // 7. Control: once user leaves recall and settles on a final target (index 0), a fresh alert tap opens T
+  replay.selectTargetQuery('#settled_other')
+  expect(replay.snap().sessionHistoryIndex).toBe(0)
+  expect(replay.snap().curState.final).toBe(true)
+  pendingTapId = TAP2_ID
+  ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect([serverChecks, claimCalls, selectedIds]).toEqual([1, 1, ['local-todo-target']])
+  expect(replay.snap().editorText).toBe(T)
 })

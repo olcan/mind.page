@@ -391,6 +391,9 @@ export type PushProfileStore = { readServer: (uid: string) => Promise<PushProfil
 export const PUSH_TAP_CUE_REASONS = [
   'input',
   'mindbox',
+  'mindbox_mismatch',
+  'mindbox_launch',
+  'mindbox_text',
   'editor',
   'dialog',
   'timeout',
@@ -400,7 +403,13 @@ export const PUSH_TAP_CUE_REASONS = [
   'sync_stopped',
 ] as const
 export type PushTapCueReason = (typeof PUSH_TAP_CUE_REASONS)[number]
-export type PushTapBlockerReason = 'mindbox' | 'editor' | 'dialog'
+export type PushTapBlockerReason =
+  | 'mindbox'
+  | 'mindbox_mismatch'
+  | 'mindbox_launch'
+  | 'mindbox_text'
+  | 'editor'
+  | 'dialog'
 export type PushTapCueState =
   | { readonly state: 'waiting'; readonly generation: number; readonly replaced: boolean }
   | { readonly state: 'cancelled'; readonly generation: number; readonly reason: PushTapCueReason | null }
@@ -523,7 +532,13 @@ export function createNativePushController(deps: PushControllerDeps) {
   const fmtStatus = (state: NativePushState | 'unknown', match: PushAccountMatch, opts?: PushStatusFormatOptions): string =>
     formatPushStatus(state, match, { mode: opts?.mode, accountMode: opts?.accountMode, suffix: opts?.suffix ?? (stopFailedSticky && (state === 'off' || state === 'unknown') ? 'stop-failed' : undefined) })
 
-  const isTapBlockerReason = (v: unknown): v is PushTapBlockerReason => v === 'mindbox' || v === 'editor' || v === 'dialog'
+  const isTapBlockerReason = (v: unknown): v is PushTapBlockerReason =>
+    v === 'mindbox' ||
+    v === 'mindbox_mismatch' ||
+    v === 'mindbox_launch' ||
+    v === 'mindbox_text' ||
+    v === 'editor' ||
+    v === 'dialog'
   const emitTapCue = (
     next:
       | { readonly state: 'waiting'; readonly replaced: boolean }
