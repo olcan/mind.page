@@ -151,7 +151,7 @@ async function makeV2Harness(init: {
   const hiddenIdx: HiddenIndex = { byId: new Map(), byName: new Map(), quarantined: new Set() }
   const watches: Array<{ docId: string; unsubbed: boolean; emit: (s: BgDocSnapshot) => void; err: (e?: unknown) => void }> = []
   let hasBlocker: boolean | PushTapBlockerReason | null = false
-  let hasBlockerFn: () => boolean | PushTapBlockerReason | null = () => hasBlocker
+  let hasBlockerFn: (purpose: 'tap' | 'background') => boolean | PushTapBlockerReason | null = () => hasBlocker
   let resolveTarget: (savedId: string) => PushTapTargetResult = id => ({ kind: 'ready', localId: `local-${id}` })
   let serverCheckFn: () => Promise<boolean> = () => Promise.resolve(true)
   const selectedIds: string[] = []
@@ -288,7 +288,7 @@ async function makeV2Harness(init: {
       return () => { w.unsubbed = true }
     },
     serverCheck: () => { serverCheckCalls++; return serverCheckFn() },
-    hasDraftOrEditorOrModal: () => hasBlockerFn(),
+    hasDraftOrEditorOrModal: (purpose: 'tap' | 'background') => hasBlockerFn(purpose),
     resolveTapTarget: id => resolveTarget(id),
     selectTapTarget: localId => selectTargetFn(localId),
     onTapCue: ev => {
@@ -331,7 +331,7 @@ async function makeV2Harness(init: {
     hiddenIdx, watches,
     tapCueEvents,
     set hasBlocker(v: boolean | PushTapBlockerReason | null) { hasBlocker = v },
-    setHasBlocker: (fn: () => boolean | PushTapBlockerReason | null) => { hasBlockerFn = fn },
+    setHasBlocker: (fn: (purpose: 'tap' | 'background') => boolean | PushTapBlockerReason | null) => { hasBlockerFn = fn },
     setResolveTarget: (fn: (id: string) => PushTapTargetResult) => { resolveTarget = fn },
     setSelectTarget: (fn: (localId: string) => boolean) => { selectTargetFn = fn },
     setOnTapCue: (fn: ((ev: PushTapCueState) => void) | null) => { onTapCueHook = fn },
@@ -2275,14 +2275,28 @@ test('bg refresh point 4b: hostile IDs, args, vetoes, host errors, and held race
     expect(await bgRun(h)).toEqual(bgEq('skip'))
     expect([h.counts.takeBackgroundTarget, h.watches.length]).toEqual([0, 0])
   }
+  const hSettledNonfinalBg = await mkBg()
+  const bgPurposes: Array<'tap' | 'background'> = []
+  hSettledNonfinalBg.setHasBlocker(purpose => {
+    bgPurposes.push(purpose)
+    return purpose === 'tap' ? null : 'mindbox_text'
+  })
+  expect(await bgRun(hSettledNonfinalBg), 'settled nonfinal guard skips background refresh').toEqual(bgEq('skip'))
+  expect([hSettledNonfinalBg.counts.takeBackgroundTarget, hSettledNonfinalBg.watches.length]).toEqual([0, 0])
+  expect(bgPurposes.length).toBeGreaterThan(0)
+  expect(bgPurposes.every(p => p === 'background'), 'background refresh probes with background purpose only').toBe(true)
+
   const hQuietBg = await mkBg()
-  hQuietBg.hasBlocker = null
+  const quietBgPurposes: Array<'tap' | 'background'> = []
+  hQuietBg.setHasBlocker(purpose => { quietBgPurposes.push(purpose); return null })
   const quietBgP = bgRun(hQuietBg)
   await flushMicrotasks()
   expect(hQuietBg.counts.takeBackgroundTarget, 'quiet null blocker reaches takeBackgroundTarget').toBe(1)
   hQuietBg.watches[0].emit(bgSrv(vDoc('quiet')))
   hQuietBg.ctrl.onSnapshotsInSync()
   expect(await quietBgP).toEqual(bgEq('no_change'))
+  expect(quietBgPurposes.length).toBeGreaterThan(0)
+  expect(quietBgPurposes.every(p => p === 'background'), 'quiet background refresh probes with background purpose only').toBe(true)
   expect(await bgRun(await mkBg({ v: 1 }))).toEqual(bgEq('skip'))
   const hTap = await mkBg()
   hTap.setServerCheck(() => deferred<boolean>().promise)
@@ -2433,17 +2447,47 @@ test('tap cue (point 1): silence on empty/malformed/expired/unbound/bg and no wa
     expect([h.serverCheckCalls, h.counts.claimTap, h.selectedIds.length], `blocker at trigger (${label}): no revival`).toEqual([0, 0, 0])
   }
 
-  // 3b. Clear control: ordinary successful tap work counts (1 take, 1 check, 1 claim, 1 selection, 3 lookups, 8 blocker probes)
+  // 3b. Clear control & settled nonfinal tap guard: 1 take, 1 check, 1 claim, 1 selection, 3 lookups, 8 tap probes; same guard blocks background refresh
   const hClearOk = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
-  let clearProbeCount = 0
+  const clearPurposes: Array<'tap' | 'background'> = []
   let clearResolveCount = 0
-  hClearOk.setHasBlocker(() => { clearProbeCount++; return null })
+  hClearOk.setHasBlocker(purpose => { clearPurposes.push(purpose); return null })
   hClearOk.setResolveTarget(id => { clearResolveCount++; return { kind: 'ready', localId: `local-${id}` } })
   hClearOk.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : Promise.resolve({ claimed: true })))
   hClearOk.ctrl.onPushTapEvent()
   await flushMicrotasks()
-  expect([hClearOk.counts.takeTap, hClearOk.serverCheckCalls, hClearOk.counts.claimTap, hClearOk.selectedIds.length, clearResolveCount, clearProbeCount]).toEqual([1, 1, 1, 1, 3, 8])
+  expect([hClearOk.counts.takeTap, hClearOk.serverCheckCalls, hClearOk.counts.claimTap, hClearOk.selectedIds.length, clearResolveCount]).toEqual([1, 1, 1, 1, 3])
+  expect(clearPurposes, 'clear control sends eight tap probes').toEqual(Array(8).fill('tap'))
   expect(stripGen(hClearOk.tapCueEvents)).toEqual([{ state: 'waiting', replaced: false }, { state: 'clear' }])
+
+  const hPurpose = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  const purposeLog: Array<'tap' | 'background'> = []
+  let purposeResolves = 0
+  const sharedGuard = (purpose: 'tap' | 'background'): PushTapBlockerReason | null => {
+    purposeLog.push(purpose)
+    return purpose === 'tap' ? null : 'mindbox_text'
+  }
+  hPurpose.setHasBlocker(sharedGuard)
+  hPurpose.setResolveTarget(id => { purposeResolves++; return { kind: 'ready', localId: `local-${id}` } })
+  hPurpose.setOnBridge(req =>
+    req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP })
+      : req.op === 'claimTap' ? Promise.resolve({ claimed: true })
+        : Promise.resolve({ id: 'todo-1' }),
+  )
+  hPurpose.pageHidden = true
+  hPurpose.pageVisible = false
+  const bgSkipped = await hPurpose.ctrl.runBackgroundRefresh(ID1, { expiresAtMs: hPurpose.clock.wallMs + 3_000, budgetMs: 3_000 }, 0)
+  expect(bgSkipped, 'shared tap-only guard blocks background refresh before any take or watch').toEqual({ attemptId: ID1, outcome: 'skip' })
+  expect([hPurpose.counts.takeBackgroundTarget, hPurpose.watches.length]).toEqual([0, 0])
+  expect(purposeLog).toEqual(['background'])
+  purposeLog.length = 0
+  hPurpose.pageHidden = false
+  hPurpose.pageVisible = true
+  hPurpose.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect([hPurpose.counts.takeTap, hPurpose.serverCheckCalls, hPurpose.counts.claimTap, hPurpose.selectedIds.length, purposeResolves]).toEqual([1, 1, 1, 1, 3])
+  expect(purposeLog, 'shared guard admits uninterrupted tap with eight tap probes').toEqual(Array(8).fill('tap'))
+  expect(stripGen(hPurpose.tapCueEvents)).toEqual([{ state: 'waiting', replaced: false }, { state: 'clear' }])
 
   // 4. Transient dialog/editor/mindbox and input/nav during active & trailing pull; first observed wins; later genuine wake starts clean
   const hActivePull = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
@@ -2578,18 +2622,20 @@ test('tap cue (point 1): silence on empty/malformed/expired/unbound/bg and no wa
       ? Promise.resolve({ tap: makeTap(hCheckCancel.clock, ++ccTakes === 1 ? ID2 : ID3, ccTakes === 1 ? 'todo-123' : 'todo-456') })
       : Promise.resolve({ claimed: true }),
   )
+  let checkBlocked: PushTapBlockerReason | null = null
+  hCheckCancel.setHasBlocker(purpose => (purpose === 'tap' ? checkBlocked : 'mindbox_text'))
   hCheckCancel.ctrl.onPushTapEvent()
   await flushMicrotasks()
-  hCheckCancel.hasBlocker = 'mindbox_mismatch'
+  checkBlocked = 'mindbox_mismatch'
   hCheckCancel.ctrl.onTapStateChange()
+  checkBlocked = null
   chkGate.resolve(true)
   await flushMicrotasks()
-  expect(stripGen(hCheckCancel.tapCueEvents), 'cancel during pending check emits mindbox_mismatch and ignores late success').toEqual([
+  expect(stripGen(hCheckCancel.tapCueEvents), 'cancel during pending check emits mindbox_mismatch and ignores late success even when cleared before resolution').toEqual([
     { state: 'waiting', replaced: false },
     { state: 'cancelled', reason: 'mindbox_mismatch' },
   ])
   expect([hCheckCancel.counts.claimTap, hCheckCancel.selectedIds.length]).toEqual([0, 0])
-  hCheckCancel.hasBlocker = null
   hCheckCancel.ctrl.onTapStateChange()
   await flushMicrotasks()
   expect([hCheckCancel.counts.claimTap, hCheckCancel.selectedIds.length], 'cleared blocker after check cancel does not revive').toEqual([0, 0])
@@ -2933,6 +2979,30 @@ test('tap cue (point 1): claim failures, post-claim rechecks, uninterrupted sele
     ])
     expect(h.selectedIds).toEqual([])
   }
+
+  const hPostPurpose = await makeV2Harness({ version: 2, clock: new FakeClock(1_800_000_010_000, 10_000) })
+  let tapAdmitted = true
+  const postPurposes: Array<'tap' | 'background'> = []
+  hPostPurpose.setHasBlocker(purpose => {
+    postPurposes.push(purpose)
+    if (purpose !== 'tap') return 'mindbox_text'
+    return tapAdmitted ? null : 'mindbox_text'
+  })
+  const postClaimGate = deferred<unknown>()
+  hPostPurpose.setOnBridge(req => (req.op === 'takeTap' ? Promise.resolve({ tap: LITERAL_TAP }) : postClaimGate.promise))
+  hPostPurpose.ctrl.onPushTapEvent()
+  await flushMicrotasks()
+  expect(hPostPurpose.counts.claimTap).toBe(1)
+  tapAdmitted = false
+  postClaimGate.resolve({ claimed: true })
+  await flushMicrotasks()
+  expect(stripGen(hPostPurpose.tapCueEvents), 'losing tap eligibility after claim cancels permanently with zero selections').toEqual([
+    { state: 'waiting', replaced: false },
+    { state: 'cancelled', reason: 'mindbox_text' },
+  ])
+  expect(hPostPurpose.selectedIds).toEqual([])
+  expect(postPurposes.length).toBeGreaterThan(0)
+  expect(postPurposes.every(p => p === 'tap')).toBe(true)
 
   // 3. Selection outcomes: true -> clear, false -> interrupted, throw -> interrupted;
   //    proves exactly 1 selector entry, deadline timer already detached on entry, and no cue callback before selectTapTarget

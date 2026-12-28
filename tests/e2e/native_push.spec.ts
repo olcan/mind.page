@@ -984,6 +984,11 @@ type TapTestWin = Window & {
   _launch_fragment_done?: boolean
   _launch_fragment_gate?: Promise<void>
   _release_launch_fragment?: () => void
+  _mindbox_history?: string[]
+  _mindbox_history_index?: number
+  _page_top?: () => number
+  _scroller?: () => HTMLElement
+  _scroll_to?: (y: number) => void
   _mindbox_clear?: () => boolean
   _modal?: (content: string, options?: Record<string, unknown>) => Promise<unknown>
   _modal_close?: () => Promise<unknown>
@@ -1225,126 +1230,503 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
 
     const waitTwoFrames = (p: Page) => p.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
 
-    const assertSettledMindboxCancelsTap = async (opts: {
+    const assertSettledMindboxTapFlow = async (opts: {
       page: Page
       layout: 'body' | 'page'
-      tapId: string
       draft: string
       targetItemId: string
-      waitExpiry: boolean
+      targetQuery: string
+      successTapId: string
       checkServerChecks: boolean
+      refusePushTapId?: string
+      recallTapId?: string
     }) => {
-      const { page, layout, tapId, draft, targetItemId, waitExpiry, checkServerChecks } = opts
+      const {
+        page,
+        layout,
+        draft,
+        targetItemId,
+        targetQuery,
+        successTapId,
+        checkServerChecks,
+        refusePushTapId,
+        recallTapId,
+      } = opts
+
       expect(
         await page.evaluate(() => [window._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
         `${layout}: expected scroller layout before settled MindBox case`,
       ).toEqual(layout === 'page' ? ['page', 'page'] : ['body', null])
 
+      const readDraftState = () =>
+        page.evaluate(() => {
+          const w = window as TapTestWin
+          const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+          const state = history.state as { editorText?: string; final?: boolean; index?: number; run?: number } | null
+          const browserIdx = state?.index ?? -1
+          const histIdx = w._history_index ?? -2
+          return {
+            box: ta.value.replace(/\u200B/g, ''),
+            applied: w._mindboxApplied ?? null,
+            slot0: w._mindbox_history?.[0] ?? null,
+            browser: state?.editorText ?? null,
+            final: state?.final,
+            recallIdx: w._mindbox_history_index ?? -1,
+            idxMatch: browserIdx === histIdx,
+            browserIdx,
+            histIdx,
+            run: typeof state?.run === 'number' ? state.run : -1,
+            editorPending: Boolean(w._editor_change_pending),
+            debounced: Boolean(w._mindboxDebounced),
+            histPending: Boolean(w._history_update_pending),
+            popPending: Boolean(w._popstate_scroll_pending),
+          }
+        })
+
+      const pollSettledDraft = async (label: string, wantIdx?: number, wantRun?: number) => {
+        await expect.poll(readDraftState, { message: `${layout}: ${label}`, timeout: 15_000 }).toEqual(
+          expect.objectContaining({
+            box: draft,
+            applied: draft,
+            slot0: draft,
+            browser: draft,
+            final: false,
+            recallIdx: 0,
+            idxMatch: true,
+            editorPending: false,
+            debounced: false,
+            histPending: false,
+            popPending: false,
+            ...(wantIdx !== undefined ? { browserIdx: wantIdx, histIdx: wantIdx } : {}),
+            ...(wantRun !== undefined ? { run: wantRun } : {}),
+          }),
+        )
+        const snap = await page.evaluate(() => {
+          const w = window as TapTestWin
+          const state = history.state as { index?: number; run?: number } | null
+          const c = w.__pushV2Fake!.counts()
+          return {
+            idx: w._history_index ?? -1,
+            browserIdx: state?.index ?? -1,
+            run: typeof state?.run === 'number' ? state.run : -1,
+            takes: c.takeTap,
+            claims: c.claimTap,
+            badReq: c.badReq,
+            claimedCount: w.__pushV2Fake!.claimedTapIds().length,
+            checks: w.__tapServerChecks ?? 0,
+          }
+        })
+        expect(snap.browserIdx, `${layout}: ${label} browser index equals _history_index`).toBe(snap.idx)
+        expect(snap.run, `${layout}: ${label} valid run`).toBeGreaterThan(0)
+        return snap
+      }
+
       await ensureMindboxFocused(page)
       await mindbox(page).fill(draft)
-      await expect.poll(() => page.evaluate(() => {
-        const w = window as TapTestWin
-        const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
-        const state = history.state as { editorText?: string; final?: boolean } | null
-        return [
-          ta.value.replace(/\u200B/g, ''),
-          (w._mindboxApplied ?? '').replace(/\u200B/g, ''),
-          (state?.editorText ?? '').replace(/\u200B/g, ''),
-          state?.final,
-          Boolean(w._editor_change_pending),
-          Boolean(w._mindboxDebounced),
-          Boolean(w._history_update_pending),
-        ]
-      }), { timeout: 15_000 }).toEqual([draft, draft, draft, false, false, false, false])
-
-      await page.evaluate(() => {
-        const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
-        ta.focus({ preventScroll: true })
-        ta.setSelectionRange(2, 7)
-      })
-      const base = await page.evaluate(() => {
-        const w = window as TapTestWin
-        const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
-        return {
-          takes: w.__pushV2Fake!.counts().takeTap,
-          claims: w.__pushV2Fake!.counts().claimTap,
-          checks: w.__tapServerChecks ?? 0,
-          idx: w._history_index ?? 0,
-          activeId: document.activeElement?.id ?? '',
-          selStart: ta.selectionStart,
-          selEnd: ta.selectionEnd,
-          text: ta.value.replace(/\u200B/g, ''),
-          applied: (w._mindboxApplied ?? '').replace(/\u200B/g, ''),
-        }
-      })
-      expect(
-        [base.activeId, base.selStart, base.selEnd, base.text, base.applied],
-        `${layout}: settled MindBox focus/range baseline before queueing tap`,
-      ).toEqual(['textarea-mindbox', 2, 7, draft, draft])
-
-      await page.evaluate(([tid, itemId]) => {
-        ;(window as TapTestWin).__pushV2Fake!.queueTap(tid, itemId)
-      }, [tapId, targetItemId] as const)
-      await expect.poll(
-        () => page.evaluate(prev => (window as TapTestWin).__pushV2Fake!.counts().takeTap - prev, base.takes),
-        { timeout: 10_000 },
-      ).toBe(1)
+      const initial = await pollSettledDraft('settled nonfinal D before tap')
 
       const cue = page.locator('.tap-cue')
       const cueText = page.locator('.tap-cue .tap-cue-text')
-      await expect(cueText, `${layout}: settled MindBox cancellation shows words`).toBeVisible({ timeout: 5_000 })
-      await expect(cueText, `${layout}: settled MindBox cancellation wording`).toHaveText('Alert jump cancelled · To keep MindBox text')
-      await expect(cue).toHaveAttribute('role', 'status')
-      await expect(cue).toHaveAttribute('aria-live', 'polite')
-      await expect(cue).toHaveAttribute('aria-atomic', 'true')
-      await waitTwoFrames(page)
 
-      const after = await page.evaluate(tid => {
-        const w = window as TapTestWin
-        const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
-        return {
-          checks: w.__tapServerChecks ?? 0,
-          claims: w.__pushV2Fake!.counts().claimTap,
-          targetSelected: document.querySelector(`.column:not(.hidden) .container.target[data-item-id="${tid}"]`) !== null,
-          activeId: document.activeElement?.id ?? '',
-          selStart: ta.selectionStart,
-          selEnd: ta.selectionEnd,
-          text: ta.value.replace(/\u200B/g, ''),
-          applied: (w._mindboxApplied ?? '').replace(/\u200B/g, ''),
-          idx: w._history_index ?? -1,
+      // Body-only: refuse just the destination history.pushState once and prove D and indices recover intact
+      if (refusePushTapId) {
+        await page.evaluate(wantTarget => {
+          const w = window as TapTestWin & {
+            __tapOrigPushState?: typeof history.pushState
+            __tapPushRefusals?: number
+          }
+          const orig = history.pushState.bind(history)
+          w.__tapOrigPushState = orig
+          w.__tapPushRefusals = 0
+          history.pushState = function (data: unknown, unused: string, url?: string | URL | null) {
+            const st = data as { editorText?: string } | null
+            if (st?.editorText === wantTarget) {
+              try {
+                w.__tapPushRefusals = (w.__tapPushRefusals ?? 0) + 1
+                throw new DOMException('Attempt to use history.pushState() more than 100 times per 10 seconds', 'SecurityError')
+              } finally {
+                history.pushState = orig
+                w.__tapOrigPushState = undefined
+              }
+            }
+            return orig(data, unused, url)
+          }
+        }, targetQuery)
+        try {
+          await page.evaluate(([tid, itemId]) => {
+            ;(window as TapTestWin).__pushV2Fake!.queueTap(tid, itemId)
+          }, [refusePushTapId, targetItemId] as const)
+          await expect(cueText, `${layout}: refused destination push shows interruption notice`).toHaveText('Alert jump interrupted', { timeout: 15_000 })
+        } finally {
+          await page.evaluate(() => {
+            const w = window as TapTestWin & { __tapOrigPushState?: typeof history.pushState }
+            if (w.__tapOrigPushState) {
+              history.pushState = w.__tapOrigPushState
+              w.__tapOrigPushState = undefined
+            }
+          })
         }
-      }, targetItemId)
-      if (checkServerChecks) expect(after.checks, `${layout}: zero server checks on settled MindBox cancellation`).toBe(base.checks)
-      expect(
-        [after.claims, after.targetSelected, after.activeId, after.selStart, after.selEnd, after.text, after.applied, after.idx],
-        `${layout}: settled MindBox cancellation leaves claim, selection, focus, range, text, applied and index untouched`,
-      ).toEqual([base.claims, false, 'textarea-mindbox', 2, 7, draft, draft, base.idx])
+        const afterRefuse = await pollSettledDraft('recovered D after refused destination push', initial.idx, initial.run)
+        const refuseCounts = await page.evaluate(
+          ([tid, prevClaimedCount]) => {
+            const w = window as TapTestWin & { __tapPushRefusals?: number }
+            return {
+              refusals: w.__tapPushRefusals ?? 0,
+              newClaims: w.__pushV2Fake!.claimedTapIds().slice(prevClaimedCount),
+              targetSelected: document.querySelector(`.column:not(.hidden) .container.target[data-item-id="${tid}"]`) !== null,
+            }
+          },
+          [targetItemId, initial.claimedCount] as const,
+        )
+        expect(refuseCounts.refusals, `${layout}: exactly one destination push refusal`).toBe(1)
+        expect(afterRefuse.takes - initial.takes, `${layout}: one take on refused push`).toBe(1)
+        expect(afterRefuse.claims - initial.claims, `${layout}: one claim on refused push`).toBe(1)
+        expect(refuseCounts.newClaims, `${layout}: matching claim id on refused push`).toEqual([refusePushTapId])
+        expect(afterRefuse.badReq - initial.badReq, `${layout}: zero bad requests on refused push`).toBe(0)
+        if (checkServerChecks) {
+          expect(afterRefuse.checks - initial.checks, `${layout}: one server check on refused push`).toBe(1)
+        }
+        expect(refuseCounts.targetSelected, `${layout}: alert target not selected after refused push`).toBe(false)
 
-      await page.evaluate(() => (window as TapTestWin)._mindbox_clear?.())
-      await expect.poll(() => page.evaluate(() => {
-        const w = window as TapTestWin
-        const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
-        return [
-          ta.value.replace(/\u200B/g, ''),
-          (w._mindboxApplied ?? '').replace(/\u200B/g, ''),
-          Boolean(w._editor_change_pending),
-          Boolean(w._mindboxDebounced),
-          Boolean(w._history_update_pending),
-        ]
-      }), { timeout: 10_000 }).toEqual(['', '', false, false, false])
-      await waitTwoFrames(page)
-      const afterClear = await page.evaluate(tid => {
-        const w = window as TapTestWin
-        return {
-          checks: w.__tapServerChecks ?? 0,
-          claims: w.__pushV2Fake!.counts().claimTap,
-          targetSelected: document.querySelector(`.column:not(.hidden) .container.target[data-item-id="${tid}"]`) !== null,
-        }
-      }, targetItemId)
-      if (checkServerChecks) expect(afterClear.checks, `${layout}: clearing MindBox adds no server check`).toBe(base.checks)
-      expect([afterClear.claims, afterClear.targetSelected], `${layout}: clearing MindBox never revives cancelled tap`).toEqual([base.claims, false])
-      if (waitExpiry) {
-        await expect(cue, `${layout}: settled MindBox cancellation expires after 3 visible seconds`).toHaveCount(0, { timeout: 6_000 })
+        // Refocus MindBox before the fresh success tap
+        await page.evaluate(() => {
+          const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+          ta.focus({ preventScroll: true })
+        })
+        expect(await page.evaluate(() => document.activeElement?.id ?? ''), `${layout}: MindBox refocused after refusal`).toBe('textarea-mindbox')
+      }
+
+      // Fresh tap succeeds over settled nonfinal D, pushing one final step
+      const beforeSuccess = await pollSettledDraft('settled D before success tap', initial.idx, initial.run)
+      await page.evaluate(([tid, itemId]) => {
+        ;(window as TapTestWin).__pushV2Fake!.queueTap(tid, itemId)
+      }, [successTapId, targetItemId] as const)
+      await expect.poll(
+        () =>
+          page.evaluate(
+            ([prevTakes, prevClaims, prevBad, prevClaimedCount, prevChecks, wantChecks]) => {
+              const w = window as TapTestWin
+              const c = w.__pushV2Fake!.counts()
+              const state = history.state as { editorText?: string; final?: boolean; index?: number; run?: number } | null
+              return {
+                takeDelta: c.takeTap - prevTakes,
+                claimDelta: c.claimTap - prevClaims,
+                badReqDelta: c.badReq - prevBad,
+                newClaims: w.__pushV2Fake!.claimedTapIds().slice(prevClaimedCount),
+                checkDelta: wantChecks ? (w.__tapServerChecks ?? 0) - prevChecks : 1,
+                applied: w._mindboxApplied ?? null,
+                browser: state?.editorText ?? null,
+                final: state?.final,
+                browserIdx: state?.index ?? -1,
+                histIdx: w._history_index ?? -2,
+                run: typeof state?.run === 'number' ? state.run : -1,
+                editorPending: Boolean(w._editor_change_pending),
+                debounced: Boolean(w._mindboxDebounced),
+                histPending: Boolean(w._history_update_pending),
+                popPending: Boolean(w._popstate_scroll_pending),
+              }
+            },
+            [
+              beforeSuccess.takes,
+              beforeSuccess.claims,
+              beforeSuccess.badReq,
+              beforeSuccess.claimedCount,
+              beforeSuccess.checks,
+              checkServerChecks,
+            ] as const,
+          ),
+        { message: `${layout}: tap opens target over settled nonfinal D`, timeout: 20_000 },
+      ).toEqual({
+        takeDelta: 1,
+        claimDelta: 1,
+        badReqDelta: 0,
+        newClaims: [successTapId],
+        checkDelta: 1,
+        applied: targetQuery,
+        browser: targetQuery,
+        final: true,
+        browserIdx: beforeSuccess.idx + 1,
+        histIdx: beforeSuccess.idx + 1,
+        run: beforeSuccess.run,
+        editorPending: false,
+        debounced: false,
+        histPending: false,
+        popPending: false,
+      })
+      await expect(
+        page.locator(`.column:not(.hidden) .container.target[data-item-id="${targetItemId}"]`),
+        `${layout}: target item selected after tap over settled D`,
+      ).toBeVisible({ timeout: 15_000 })
+      await expect(cue, `${layout}: cue cleared on selection over settled D`).toHaveCount(0, { timeout: 5_000 })
+
+      // One real Back restores exact D, run, index, recall index 0, and nonfinal state
+      await page.goBack()
+      await pollSettledDraft('real Back restores exact D, run, index and nonfinal state', beforeSuccess.idx, beforeSuccess.run)
+
+      // Body-only: recall real previous submission R ('/_push on') over D, scroll away, Ctrl+Alt+Up -> final R at recall index 1 -> tap cancels -> Ctrl+Down retrieves D without revival -> clear
+      if (recallTapId) {
+        const recalledText = '/_push on'
+        expect(
+          await page.evaluate(() => {
+            const w = window as TapTestWin
+            return [w._mindbox_history?.[0], w._mindbox_history?.[1], w._mindbox_history_index]
+          }),
+          `${layout}: slot 0 holds D and slot 1 holds earlier /_push on`,
+        ).toEqual([draft, recalledText, 0])
+
+        await page.evaluate(() => {
+          const w = window as TapTestWin
+          w._scroll_to?.(w._page_top?.() ?? 0)
+          const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+          ta.focus({ preventScroll: true })
+          ta.setSelectionRange(0, 0)
+        })
+        await expect.poll(
+          () =>
+            page.evaluate(() => {
+              const w = window as TapTestWin
+              const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+              const top = w._page_top?.() ?? 0
+              const curTop = w._scroller?.().scrollTop ?? -1
+              return [
+                Math.abs(curTop - top) <= 2,
+                document.activeElement?.id ?? '',
+                ta.selectionStart,
+                ta.selectionEnd,
+                Boolean(w._history_update_pending),
+              ]
+            }),
+          { timeout: 10_000 },
+        ).toEqual([true, 'textarea-mindbox', 0, 0, false])
+
+        await page.keyboard.press('Control+ArrowUp')
+        await expect.poll(
+          () =>
+            page.evaluate(() => {
+              const w = window as TapTestWin
+              const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+              const state = history.state as { editorText?: string; final?: boolean } | null
+              return [
+                ta.value.replace(/\u200B/g, ''),
+                w._mindboxApplied ?? null,
+                w._mindbox_history_index ?? -1,
+                w._mindbox_history?.[0] ?? null,
+                state?.editorText ?? null,
+                state?.final,
+                Boolean(w._editor_change_pending),
+                Boolean(w._mindboxDebounced),
+                Boolean(w._history_update_pending),
+              ]
+            }),
+          { message: `${layout}: Ctrl+Up recalls real previous submission R over D`, timeout: 10_000 },
+        ).toEqual([recalledText, recalledText, 1, draft, recalledText, false, false, false, false])
+
+        const idxBeforeFinal = await page.evaluate(() => (window as TapTestWin)._history_index ?? -1)
+        const scrollAway = await page.evaluate(() => {
+          const w = window as TapTestWin
+          const sc = w._scroller!()
+          const top = w._page_top!()
+          const maxScroll = Math.max(0, sc.scrollHeight - sc.clientHeight)
+          const target = maxScroll >= top + 80 ? top + 80 : 0
+          w._scroll_to!(target)
+          return { top, target }
+        })
+        expect(Math.abs(scrollAway.target - scrollAway.top), `${layout}: scrolled away from header`).toBeGreaterThan(20)
+        await expect.poll(
+          () =>
+            page.evaluate(top => {
+              const w = window as TapTestWin
+              return Math.abs((w._scroller?.().scrollTop ?? top) - top) > 20
+            }, scrollAway.top),
+          { timeout: 10_000 },
+        ).toBe(true)
+
+        await page.keyboard.press('Control+Alt+ArrowUp')
+        await expect.poll(
+          () =>
+            page.evaluate(() => {
+              const w = window as TapTestWin
+              const state = history.state as { editorText?: string; final?: boolean; index?: number } | null
+              const top = w._page_top?.() ?? 0
+              const curTop = w._scroller?.().scrollTop ?? -1
+              return [
+                w._history_index ?? -1,
+                state?.index ?? -2,
+                state?.editorText ?? null,
+                state?.final,
+                w._mindbox_history_index ?? -1,
+                w._mindbox_history?.[0] ?? null,
+                Math.abs(curTop - top) <= 2,
+                Boolean(w._editor_change_pending),
+                Boolean(w._mindboxDebounced),
+                Boolean(w._history_update_pending),
+                Boolean(w._popstate_scroll_pending),
+              ]
+            }),
+          { message: `${layout}: Ctrl+Alt+Up pushes final R at recall index 1`, timeout: 10_000 },
+        ).toEqual([
+          idxBeforeFinal + 1,
+          idxBeforeFinal + 1,
+          recalledText,
+          true,
+          1,
+          draft,
+          true,
+          false,
+          false,
+          false,
+          false,
+        ])
+
+        await page.evaluate(() => {
+          const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+          ta.focus({ preventScroll: true })
+          ta.setSelectionRange(2, 6)
+        })
+        const recallBase = await page.evaluate(() => {
+          const w = window as TapTestWin
+          const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+          const c = w.__pushV2Fake!.counts()
+          return {
+            takes: c.takeTap,
+            claims: c.claimTap,
+            badReq: c.badReq,
+            checks: w.__tapServerChecks ?? 0,
+            idx: w._history_index ?? -1,
+            activeId: document.activeElement?.id ?? '',
+            selStart: ta.selectionStart,
+            selEnd: ta.selectionEnd,
+            text: ta.value.replace(/\u200B/g, ''),
+            applied: w._mindboxApplied ?? null,
+            recallIdx: w._mindbox_history_index ?? -1,
+          }
+        })
+        expect(
+          [recallBase.activeId, recallBase.selStart, recallBase.selEnd, recallBase.text, recallBase.applied, recallBase.recallIdx],
+          `${layout}: recall focus/range baseline on final R`,
+        ).toEqual(['textarea-mindbox', 2, 6, recalledText, recalledText, 1])
+
+        await page.evaluate(([tid, itemId]) => {
+          ;(window as TapTestWin).__pushV2Fake!.queueTap(tid, itemId)
+        }, [recallTapId, targetItemId] as const)
+        await expect.poll(
+          () => page.evaluate(prev => (window as TapTestWin).__pushV2Fake!.counts().takeTap - prev, recallBase.takes),
+          { timeout: 10_000 },
+        ).toBe(1)
+
+        await expect(cueText, `${layout}: active recall on final R cancels tap`).toBeVisible({ timeout: 5_000 })
+        await expect(cueText, `${layout}: active recall cancellation wording`).toHaveText('Alert jump cancelled · To keep MindBox text')
+        await expect(cue).toHaveAttribute('role', 'status')
+        await expect(cue).toHaveAttribute('aria-live', 'polite')
+        await expect(cue).toHaveAttribute('aria-atomic', 'true')
+        await waitTwoFrames(page)
+
+        const afterRecall = await page.evaluate(tid => {
+          const w = window as TapTestWin
+          const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+          const c = w.__pushV2Fake!.counts()
+          return {
+            checks: w.__tapServerChecks ?? 0,
+            claims: c.claimTap,
+            badReq: c.badReq,
+            targetSelected: document.querySelector(`.column:not(.hidden) .container.target[data-item-id="${tid}"]`) !== null,
+            activeId: document.activeElement?.id ?? '',
+            selStart: ta.selectionStart,
+            selEnd: ta.selectionEnd,
+            text: ta.value.replace(/\u200B/g, ''),
+            applied: w._mindboxApplied ?? null,
+            recallIdx: w._mindbox_history_index ?? -1,
+            idx: w._history_index ?? -1,
+          }
+        }, targetItemId)
+        expect(afterRecall.checks, `${layout}: zero server checks on recall cancellation`).toBe(recallBase.checks)
+        expect(
+          [
+            afterRecall.claims,
+            afterRecall.badReq,
+            afterRecall.targetSelected,
+            afterRecall.activeId,
+            afterRecall.selStart,
+            afterRecall.selEnd,
+            afterRecall.text,
+            afterRecall.applied,
+            afterRecall.recallIdx,
+            afterRecall.idx,
+          ],
+          `${layout}: recall cancellation leaves claim, badReq, target, focus, range, text, applied, recallIdx and index untouched`,
+        ).toEqual([
+          recallBase.claims,
+          recallBase.badReq,
+          false,
+          'textarea-mindbox',
+          2,
+          6,
+          recalledText,
+          recalledText,
+          1,
+          recallBase.idx,
+        ])
+
+        // At header with caret at end, Ctrl+Down retrieves D at recall index 0 without reviving the cancelled tap
+        await page.evaluate(() => {
+          const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+          ta.focus({ preventScroll: true })
+          ta.setSelectionRange(ta.value.length, ta.value.length)
+        })
+        await page.keyboard.press('Control+ArrowDown')
+        await expect.poll(
+          () =>
+            page.evaluate(() => {
+              const w = window as TapTestWin
+              const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+              const state = history.state as { editorText?: string } | null
+              return [
+                ta.value.replace(/\u200B/g, ''),
+                w._mindboxApplied ?? null,
+                w._mindbox_history?.[0] ?? null,
+                w._mindbox_history_index ?? -1,
+                state?.editorText ?? null,
+                Boolean(w._editor_change_pending),
+                Boolean(w._mindboxDebounced),
+                Boolean(w._history_update_pending),
+              ]
+            }),
+          { message: `${layout}: Ctrl+Down retrieves exact D at slot 0`, timeout: 10_000 },
+        ).toEqual([draft, draft, draft, 0, draft, false, false, false])
+        await waitTwoFrames(page)
+        const afterNext = await page.evaluate(tid => {
+          const w = window as TapTestWin
+          const c = w.__pushV2Fake!.counts()
+          return {
+            checks: w.__tapServerChecks ?? 0,
+            claims: c.claimTap,
+            badReq: c.badReq,
+            targetSelected: document.querySelector(`.column:not(.hidden) .container.target[data-item-id="${tid}"]`) !== null,
+          }
+        }, targetItemId)
+        expect(
+          [afterNext.checks, afterNext.claims, afterNext.badReq, afterNext.targetSelected],
+          `${layout}: retrieving D via Ctrl+Down never revives cancelled tap`,
+        ).toEqual([recallBase.checks, recallBase.claims, recallBase.badReq, false])
+
+        // Clear MindBox before the dialog step and let the single Body cancellation notice expire
+        await page.evaluate(() => (window as TapTestWin)._mindbox_clear?.())
+        await expect.poll(
+          () =>
+            page.evaluate(() => {
+              const w = window as TapTestWin
+              const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+              return [
+                ta.value.replace(/\u200B/g, ''),
+                w._mindboxApplied ?? null,
+                Boolean(w._editor_change_pending),
+                Boolean(w._mindboxDebounced),
+                Boolean(w._history_update_pending),
+              ]
+            }),
+          { timeout: 10_000 },
+        ).toEqual(['', '', false, false, false])
+        await expect(cue, `${layout}: recall cancellation expires after 3 visible seconds`).toHaveCount(0, { timeout: 6_000 })
       }
     }
 
@@ -1603,14 +1985,16 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
       return [w._history_index, w._mindboxApplied, w._popstate_scroll_pending, w._history_update_pending]
     }), { timeout: 15_000 }).toEqual([beforeBody.idx, beforeBody.q, false, false])
 
-    // Settled nonfinal MindBox text cancels jump directly in Body layout (page layout off); focus, range, text, applied and history stay intact; clearing does not revive
-    await assertSettledMindboxCancelsTap({
+    // Settled nonfinal MindBox text in Body layout (page layout off): refused destination push recovers D; fresh tap opens target; Back restores exact D; active recall on final R cancels tap and Ctrl+Down retrieves D
+    await assertSettledMindboxTapFlow({
       page: page1,
       layout: 'body',
-      tapId: makeSentinelId(32),
-      draft: 'unsaved mindbox draft',
+      draft: 'Body Mixed Draft ',
       targetItemId: targetId,
-      waitExpiry: true,
+      targetQuery: '#push_tap_body_target',
+      refusePushTapId: makeSentinelId(51),
+      successTapId: makeSentinelId(52),
+      recallTapId: makeSentinelId(53),
       checkServerChecks: true,
     })
 
@@ -2283,14 +2667,14 @@ test('V2 enrollment, tap snapshot application, Back step, and draft guard in Bod
       return [w._history_index, (w._mindboxApplied ?? '').trim(), state?.final, w._popstate_scroll_pending, w._history_update_pending]
     }), { timeout: 15_000 }).toEqual([beforePage.idx, beforePage.q, true, false, false])
 
-    // Settled nonfinal MindBox text cancels jump directly in Page layout after repeat and Back (no extra expiry sleep)
-    await assertSettledMindboxCancelsTap({
+    // Settled nonfinal MindBox text in Page layout after reload, repeat and Back: tap opens target and Back restores exact D
+    await assertSettledMindboxTapFlow({
       page: page2,
       layout: 'page',
-      tapId: makeSentinelId(43),
-      draft: 'unsaved mindbox draft',
+      draft: 'Page Mixed Draft ',
       targetItemId: targetId,
-      waitExpiry: false,
+      targetQuery: '#push_tap_body_target',
+      successTapId: makeSentinelId(54),
       checkServerChecks: false,
     })
     await ctx2.close()

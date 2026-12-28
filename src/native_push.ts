@@ -403,6 +403,7 @@ export const PUSH_TAP_CUE_REASONS = [
   'sync_stopped',
 ] as const
 export type PushTapCueReason = (typeof PUSH_TAP_CUE_REASONS)[number]
+export type PushBlockerPurpose = 'tap' | 'background'
 export type PushTapBlockerReason =
   | 'mindbox'
   | 'mindbox_mismatch'
@@ -429,7 +430,7 @@ export type PushControllerDeps = {
   profileStore: PushProfileStore
   notebookReady?: () => boolean; launchDone?: () => boolean
   serverConfirmed?: () => boolean; serverCurrent?: () => boolean; pageVisible?: () => boolean; serverCheck?: () => Promise<boolean>
-  hasDraftOrEditorOrModal?: () => boolean | PushTapBlockerReason | null; resolveTapTarget?: (savedId: string) => PushTapTargetResult; selectTapTarget?: (localId: string) => boolean
+  hasDraftOrEditorOrModal?: (purpose: PushBlockerPurpose) => boolean | PushTapBlockerReason | null; resolveTapTarget?: (savedId: string) => PushTapTargetResult; selectTapTarget?: (localId: string) => boolean
   onTapCue?: PushTapCueObserver
   pageHidden?: () => boolean; online?: () => boolean; syncActive?: () => boolean
   hasBackgroundBlocker?: () => boolean; latestReceipt?: () => BgReceipt
@@ -936,7 +937,7 @@ export function createNativePushController(deps: PushControllerDeps) {
   const safeOnline = () => { try { return deps.online ? !!deps.online() : true } catch { return false } }
   const safeSyncActive = () => { try { return deps.syncActive ? !!deps.syncActive() : deps.pageReady() } catch { return false } }
   const safeHasBgBlocker = () => {
-    try { return safeHasBlocker() || (deps.hasBackgroundBlocker ? !!deps.hasBackgroundBlocker() : false) } catch { return true }
+    try { return probeBlocker('background').blocked || (deps.hasBackgroundBlocker ? !!deps.hasBackgroundBlocker() : false) } catch { return true }
   }
   const safeLatestReceipt = (): BgReceipt => {
     try {
@@ -1232,17 +1233,16 @@ export function createNativePushController(deps: PushControllerDeps) {
       flushBadge()
     } catch {}
   }
-  const probeBlocker = (): { readonly blocked: boolean; readonly reason: PushTapBlockerReason | null } => {
+  const probeBlocker = (purpose: PushBlockerPurpose = 'tap'): { readonly blocked: boolean; readonly reason: PushTapBlockerReason | null } => {
     try {
       if (!deps.hasDraftOrEditorOrModal) return { blocked: false, reason: null }
-      const v = deps.hasDraftOrEditorOrModal()
+      const v = deps.hasDraftOrEditorOrModal(purpose)
       if (!v) return { blocked: false, reason: null }
       return { blocked: true, reason: isTapBlockerReason(v) ? v : null }
     } catch {
       return { blocked: true, reason: null }
     }
   }
-  const safeHasBlocker = () => probeBlocker().blocked
   const safeResolveTarget = (id: string): ResolvedTapTarget => {
     try {
       if (!deps.resolveTapTarget) return { kind: 'cancel', unavailable: false }

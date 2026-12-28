@@ -123,6 +123,7 @@
   import {
     NATIVE_PUSH_BADGE_EVENT, NATIVE_PUSH_EVENT, NATIVE_PUSH_TAP_EVENT, PUSH_MESSAGES,
     createNativePushController, formatPushStatus, parsePushCommand, readNativePushBridge,
+    type PushBlockerPurpose,
     type PushTapBlockerReason,
     type PushTapTargetResult,
   } from '../native_push'
@@ -8308,7 +8309,7 @@
     if (pushController.canUseBasicContext()) deletedSavedIds.add(savedId)
     pushController.onItemDeleted(savedId)
   }
-  function mindboxBlockerReason(): PushTapBlockerReason | null {
+  function mindboxBlockerReason(purpose: PushBlockerPurpose = 'tap'): PushTapBlockerReason | null {
     if (editorChangePending || window['_mindboxDebounced'] || mindboxComposing) return 'mindbox'
     const liveText = removeZWSP(editorText ?? '')
     const box = textArea(-1)
@@ -8316,14 +8317,44 @@
     if (boxText !== liveText && boxText !== '') return 'mindbox_mismatch'
     if (typeof window['_mindboxApplied'] === 'string' && removeZWSP(window['_mindboxApplied']) !== liveText) return 'mindbox_mismatch'
     if (window['_launch_fragment_done'] !== true) return liveText !== '' || boxText !== '' ? 'mindbox_launch' : null
-    const cur = currentState()
+    const nonblank = liveText.trim() !== ''
+    const owned = purpose === 'tap' && nonblank ? ownState() : null
+    const cur = purpose === 'tap' && nonblank ? owned : currentState()
     const held = removeZWSP(cur?.editorText ?? '')
     if (liveText !== held) return 'mindbox_mismatch'
     if (sessionHistoryIndex > 0) return 'mindbox_text'
-    return liveText.trim() !== '' && (cur as { final?: boolean } | null | undefined)?.final !== true ? 'mindbox_text' : null
+    if (!nonblank || (cur as { final?: boolean } | null | undefined)?.final === true) return null
+    if (
+      purpose === 'tap' &&
+      owned !== null &&
+      !!box &&
+      removeZWSP(box.value ?? '') === editorText &&
+      typeof window['_mindboxApplied'] === 'string' &&
+      window['_mindboxApplied'] === editorText &&
+      sessionHistoryIndex === 0 &&
+      sessionHistory[0] === editorText &&
+      owned.editorText === editorText &&
+      !historyOffEntry() &&
+      !launchQueryKept &&
+      !fragmentPosition &&
+      !narrating &&
+      !stopPending &&
+      !scrollBackPending &&
+      !skipScrollForPopState &&
+      !scrollToTopOnPopState &&
+      !popStateScrollPending &&
+      owned.run === sessionRun &&
+      owned.index === sessionStateHistoryIndex &&
+      historyKey() === sessionEntryKey &&
+      owned.id === undefined &&
+      (!displayedMatchesPosition(displayedView, readHistoryPosition()) || displayedView?.editorText === editorText)
+    ) {
+      return null
+    }
+    return 'mindbox_text'
   }
-  function tapBlockerReason(): PushTapBlockerReason | null {
-    const mindbox = mindboxBlockerReason()
+  function tapBlockerReason(purpose: PushBlockerPurpose = 'tap'): PushTapBlockerReason | null {
+    const mindbox = mindboxBlockerReason(purpose)
     if (mindbox) return mindbox
     if (editingItems.length > 0 || items.some(item => item.editing || item.composing)) return 'editor'
     if (_modal_visible() || !!document.getElementById(SCROLLER_CHOOSER_ID)) return 'dialog'
@@ -8367,12 +8398,38 @@
     return { kind: 'ready', localId: item.id }
   }
   function selectItemAsTap(localId: string): boolean {
+    const startIndex = sessionStateHistoryIndex
+    const startRun = sessionRun
+    const startText = editorText
     const outer = inputCarried
     const prevSelecting = selectingNativeTap
     inputCarried = true
     selectingNativeTap = true
     try {
       return selectItem(localId)
+    } catch (e) {
+      const live = ownState()
+      if (
+        sessionStateHistoryIndex === startIndex + 1 &&
+        sessionRun === startRun &&
+        startText.trim() !== '' &&
+        live !== null &&
+        live.final !== true &&
+        live.editorText === startText &&
+        live.run === startRun &&
+        live.index === startIndex &&
+        historyKey() === sessionEntryKey
+      ) {
+        sessionStateHistoryIndex = startIndex
+        lastEditorChangeTime = 0
+        ignoreStateOnEditorChange = true
+        try {
+          onEditorChange(startText, true)
+        } finally {
+          ignoreStateOnEditorChange = false
+        }
+      }
+      throw e
     } finally {
       selectingNativeTap = prevSelecting
       inputCarried = outer
