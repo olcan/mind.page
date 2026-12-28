@@ -1,22 +1,23 @@
 // Sync sign (`sync_sign`): pure timing and state-machine decisions for the route's fixed, top
-// status overlay on signed-in personal notebooks ("Waiting for sync…" in neutral, yellow, or
-// orange on a rejected check, plus Offline, Sync stopped, and a brief green "Synced in …"
-// confirmation after a wake check, visible startup wait, or shown loss of contact resolves with
-// a server-confirming latest receipt and no vetoed pending work).
-// Silence can mean no known delay, a dismissed message for the current episode (surviving ticks
-// and neutral-to-yellow escalation, resurfacing on rejection, fresh check, Offline, or Stopped),
-// or a stall/sleep without visibility changes; "Synced in …" reports only that this tab processed
-// its latest server snapshot with no known unsaved notebook edits, deferred conflicts, or tracked
-// server ops.
+// status overlay on signed-in personal notebooks ("Waiting for sync…" in neutral below 3 s or
+// yellow from 3 s, orange "Sync check unsuccessful" on a retryable wake refusal, Offline, Sync
+// stopped, persistent red failure, brief neutral "Found unsaved item changes" when only passive
+// item changes remain, and brief green "Synced in …" confirmation when a wake or shown wait
+// resolves with a server-confirming latest receipt and no vetoed pending work).
+// Ordinary work stays quiet through 9,999 foreground ms and appears directly in yellow at 10 s;
+// only wake checks, existing unresolved work on return, unconfirmed cached launches, and recovery
+// from displayed Offline use the 500 ms early rule. Silence can mean quiet ordinary work, a
+// dismissed message for the current episode, or a stall/sleep without visibility changes.
 import type { Receipt } from './live_signal.js'
 import { normalizeSyncFailureLabel, SYNC_FAILURE_TEXT, type SyncFailureLabel, type SyncWorkNotice, type SyncWorkTracker } from './sync_work.js'
 
 export const SYNC_SIGN_DELAY_MS = 500
 export const SYNC_SIGN_UNCONFIRMED_MS = 3_000
+export const SYNC_SIGN_ORDINARY_MS = 10_000
 export const SYNC_SIGN_CHECKED_MS = 2_000
-export type SyncSignKind = 'checking' | 'offline' | 'unconfirmed' | 'stopped' | 'failed' | 'checked'
+export type SyncSignKind = 'checking' | 'offline' | 'unconfirmed' | 'stopped' | 'failed' | 'checked' | 'unsaved'
 export type SyncPendingWork = boolean | 'item'
-type SyncSignMessage = 'waiting' | 'rejected' | 'offline' | 'stopped' | 'failed' | 'checked'
+type SyncSignMessage = 'waiting' | 'rejected' | 'offline' | 'stopped' | 'failed' | 'checked' | 'unsaved'
 const messageOf = (kind: SyncSignKind, isRejected: boolean): SyncSignMessage =>
   kind === 'checking' || (kind === 'unconfirmed' && !isRejected) ? 'waiting'
   : kind === 'unconfirmed' ? 'rejected'
@@ -36,10 +37,10 @@ export const SYNC_SIGN_TEXT: Readonly<Record<SyncSignKind, string>> = Object.fre
   stopped: 'Sync stopped',
   failed: 'Sync failed',
   checked: 'Synced in',
+  unsaved: 'Found unsaved item changes',
 })
 export const SYNC_SIGN_WAIT_TEXT = Object.freeze({
-  default: 'Waiting for sync…',
-  item: 'An item has unsaved changes',
+  rejected: 'Sync check unsuccessful',
   syncing: 'Syncing…',
   lastSync: 'Last sync',
   checkFailed: 'Sync check failed',
@@ -96,31 +97,34 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
   let latestReceipt: Receipt = { n: 0, current: false }
   let inCache = false, cacheReceiptN = 0, failedReceiptN = 0
   let attemptId = 0, wakeState: 'idle' | 'pending' | 'awaiting_sync' = 'idle'
-  let doubt = false, sawCacheSinceDoubt = false, unconfirmed = false, rejected = false
-  let episodeAt: number | null = null
+  let doubt = false, sawCacheSinceDoubt = false, rejected = false
+  let waitActive = false
   let episodeId = 1
   let shown = false
+  let earlyDisplay = false
+  let offlineDisplayed = false
   let waitCarriedMs = 0
   let waitSince: number | null = null
   let endingDue = false
   let sequenceShown = false
-  let workBlocked: SyncPendingWork = false
+  let workBlocked = false
   let guardRecheck = false
   let shownFailure: { readonly label: string; readonly episode: number } | null = null
   let checkId = 1
   let failedCheckId: number | null = null
   let failedWorkDraining = false
-  let greenMode: 'none' | 'green' | 'last_sync' = 'none'
-  let greenRemainingMs = 0
-  let greenDisplayedAt: number | null = null
+  let resultMode: 'none' | 'green' | 'unsaved' | 'last_sync' = 'none'
+  let resultRemainingMs = 0
+  let resultDisplayedAt: number | null = null
   let greenElapsedText = ''
-  let greenNeedsRevalidate = false
+  let resultNeedsRevalidate = false
   let dismissed: { episode: number; message: SyncSignMessage } | null = null
   let timer: Timer | undefined
   let timerAt: number | null = null
   let currentState: SyncSignState | null = null
 
   const isFailedCheck = () => failedCheckId === checkId
+  const displayThresholdMs = () => (earlyDisplay || !confirmed ? SYNC_SIGN_DELAY_MS : SYNC_SIGN_ORDINARY_MS)
   const syncFailedWorkDraining = () => {
     if (failedWorkDraining && (deps.work?.activeCount() ?? 0) === 0) failedWorkDraining = false
   }
@@ -181,61 +185,71 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
     attemptId++
     if (wakeState === 'idle') return
     wakeState = 'idle'
-    if (fromHide) { doubt = true; sawCacheSinceDoubt = inCache; unconfirmed = true; clearTimer() }
+    if (fromHide) { doubt = true; sawCacheSinceDoubt = inCache; clearTimer() }
   }
 
-  const clearGreen = () => {
-    greenMode = 'none'
-    greenRemainingMs = 0
-    greenDisplayedAt = null
+  const clearResult = () => {
+    resultMode = 'none'
+    resultRemainingMs = 0
+    resultDisplayedAt = null
     greenElapsedText = ''
-    greenNeedsRevalidate = false
+    resultNeedsRevalidate = false
   }
-  const syncGreenBudget = (t: number) => {
-    if (greenMode === 'none') return
-    if (greenDisplayedAt !== null) {
-      greenRemainingMs = Math.max(0, greenRemainingMs - Math.max(0, t - greenDisplayedAt))
-      greenDisplayedAt = t
+  const syncResultBudget = (t: number) => {
+    if (resultMode === 'none') return
+    if (resultDisplayedAt !== null) {
+      resultRemainingMs = Math.max(0, resultRemainingMs - Math.max(0, t - resultDisplayedAt))
+      resultDisplayedAt = t
     }
-    if (greenRemainingMs <= 0) clearGreen()
+    if (resultRemainingMs <= 0) clearResult()
   }
-  const pauseGreen = (t: number) => {
-    if (greenMode === 'none') return
-    if (greenDisplayedAt !== null) {
-      greenRemainingMs = Math.max(0, greenRemainingMs - Math.max(0, t - greenDisplayedAt))
-      greenDisplayedAt = null
+  const pauseResult = (t: number) => {
+    if (resultMode === 'none') return
+    if (resultDisplayedAt !== null) {
+      resultRemainingMs = Math.max(0, resultRemainingMs - Math.max(0, t - resultDisplayedAt))
+      resultDisplayedAt = null
     }
-    if (greenRemainingMs <= 0) {
-      clearGreen()
+    if (resultRemainingMs <= 0) {
+      clearResult()
       return
     }
-    if (greenMode === 'green') greenNeedsRevalidate = true
+    if (resultMode === 'green' || resultMode === 'unsaved') resultNeedsRevalidate = true
   }
   const startGreen = (t: number, elapsedMs: number) => {
     greenElapsedText = formatElapsed(elapsedMs, true)
-    greenMode = 'green'
-    greenRemainingMs = SYNC_SIGN_CHECKED_MS
-    greenDisplayedAt = t
-    greenNeedsRevalidate = false
+    resultMode = 'green'
+    resultRemainingMs = SYNC_SIGN_CHECKED_MS
+    resultDisplayedAt = t
+    resultNeedsRevalidate = false
+  }
+  const startUnsaved = (t: number) => {
+    greenElapsedText = ''
+    resultMode = 'unsaved'
+    resultRemainingMs = SYNC_SIGN_CHECKED_MS
+    resultDisplayedAt = t
+    resultNeedsRevalidate = false
   }
   const demoteGreenToLastSync = (t: number) => {
-    syncGreenBudget(t)
-    if (greenMode === 'green') {
-      greenMode = 'last_sync'
-      greenNeedsRevalidate = false
+    syncResultBudget(t)
+    if (resultMode === 'green') {
+      resultMode = 'last_sync'
+      resultNeedsRevalidate = false
+      if (eligible && visible && !suppressed && resultDisplayedAt === null) resultDisplayedAt = t
+    } else if (resultMode === 'unsaved') {
+      clearResult()
     }
   }
   const activeLastSync = (t: number): { readonly note: string; readonly until: number } | null => {
-    syncGreenBudget(t)
-    if (greenMode !== 'last_sync' || greenRemainingMs <= 0) return null
-    if (greenDisplayedAt === null) greenDisplayedAt = t
-    return { note: `${SYNC_SIGN_WAIT_TEXT.lastSync} · ${greenElapsedText}`, until: t + greenRemainingMs }
+    syncResultBudget(t)
+    if (resultMode !== 'last_sync' || resultRemainingMs <= 0) return null
+    if (resultDisplayedAt === null) resultDisplayedAt = t
+    return { note: `${SYNC_SIGN_WAIT_TEXT.lastSync} · ${greenElapsedText}`, until: t + resultRemainingMs }
   }
 
   const resetWaitDisplay = () => {
-    episodeAt = null
+    waitActive = false
     shown = false
-    unconfirmed = false
+    earlyDisplay = false
     rejected = false
     dismissed = null
     guardRecheck = false
@@ -269,7 +283,7 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
   const checkCompletion = (
     dismissedFailureLabel?: string,
   ):
-    | { readonly kind: 'incomplete' | 'blocked' | 'debt_acknowledged' | 'complete' }
+    | { readonly kind: 'incomplete' | 'blocked' | 'unsaved' | 'debt_acknowledged' | 'complete' }
     | { readonly kind: 'failed'; readonly failure: { readonly label: string; readonly episode: number } } => {
     const failedLatest = isFailedLatestReceipt()
     const uncertainNow = !confirmed || (!current && !failedLatest) || doubt || wakeState !== 'idle'
@@ -293,7 +307,8 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
         }
         return { kind: 'failed', failure: surfaceFailure(safeDebt) }
       }
-      workBlocked = pending
+      if (pending === 'item') return { kind: 'unsaved' }
+      workBlocked = true
       return { kind: 'blocked' }
     }
     return { kind: 'complete' }
@@ -303,8 +318,12 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
     if (destroyed) return clearTimer()
     const canDisplay = eligible && visible && !suppressed
     const t = now()
-    if (!eligible) clearGreen()
-    else if (!canDisplay) pauseGreen(t)
+    if (!eligible) clearResult()
+    else if (!canDisplay) pauseResult(t)
+    else if (resultMode === 'last_sync') {
+      if (resultDisplayedAt === null) resultDisplayedAt = t
+      syncResultBudget(t)
+    }
     const hasActiveWorkWhileRed = () =>
       online &&
       (!confirmed ||
@@ -313,8 +332,99 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
         (deps.work?.activeCount() ?? 0) > 0 ||
         (deps.work?.rawOpsCount() ?? 0) > 0 ||
         !!deps.hasActiveWork?.())
+    const renderFailure = (
+      failure: { readonly label: string; readonly episode: number },
+      allowLastSync = true,
+    ) => {
+      const busy = hasActiveWorkWhileRed()
+      const lastSync = !allowLastSync || busy ? null : activeLastSync(t)
+      const note = busy ? SYNC_SIGN_WAIT_TEXT.syncing : lastSync?.note
+      if (lastSync) armAt(lastSync.until, t)
+      else clearTimer()
+      return emit(
+        note
+          ? {
+              kind: 'failed',
+              text: failure.label,
+              elapsed: '',
+              episode: failure.episode,
+              rejected: false,
+              secondary: note,
+            }
+          : {
+              kind: 'failed',
+              text: failure.label,
+              elapsed: '',
+              episode: failure.episode,
+              rejected: false,
+            },
+      )
+    }
+    const finishResult = (mode: 'checked' | 'unsaved', elapsedMs = 0) => {
+      clearWait()
+      clearEnding()
+      resetWaitDisplay()
+      episodeId++
+      if (mode === 'unsaved') {
+        startUnsaved(t)
+        armAt(t + resultRemainingMs, t)
+        showState('unsaved', SYNC_SIGN_TEXT.unsaved)
+      } else {
+        startGreen(t, elapsedMs)
+        armAt(t + resultRemainingMs, t)
+        showState('checked', `${SYNC_SIGN_TEXT.checked} ${greenElapsedText}`)
+      }
+    }
+    const publishResult = (mode: 'checked' | 'unsaved') => {
+      clearWait()
+      resetWaitDisplay()
+      resultDisplayedAt = t
+      armAt(t + resultRemainingMs, t)
+      showState(mode, mode === 'unsaved' ? SYNC_SIGN_TEXT.unsaved : `${SYNC_SIGN_TEXT.checked} ${greenElapsedText}`)
+    }
+    const handoffToWaitIfUnconfirmed = () => {
+      if (!latestConfirmed || inCache || wakeState !== 'idle' || doubt) {
+        if (!waitActive) {
+          waitActive = true
+          episodeId++
+          rejected = false
+        }
+        waitSince ??= t
+      }
+    }
+    const revalidatePausedResult = (mode: 'unsaved' | 'green'): 'continue' | 'returned' | 'blocked' => {
+      if (!resultNeedsRevalidate) return 'continue'
+      resultNeedsRevalidate = false
+      const pending = hasPendingWork()
+      const debt = pending ? deps.readFailedDebt?.() : null
+      if (debt !== undefined && debt !== null) {
+        renderFailure(surfaceFailure(debt), mode === 'green')
+        return 'returned'
+      }
+      if (pending === true) {
+        if (mode === 'green') demoteGreenToLastSync(t)
+        else clearResult()
+        workBlocked = true
+        if (!waitActive) {
+          waitActive = true
+          episodeId++
+          rejected = false
+        }
+        waitSince ??= t
+        return 'blocked'
+      }
+      if (mode === 'unsaved') {
+        if (pending !== 'item') clearResult()
+        return 'continue'
+      }
+      if (pending === 'item') {
+        finishResult('unsaved')
+        return 'returned'
+      }
+      return 'continue'
+    }
     if (stopped) {
-      clearGreen()
+      clearResult()
       clearTimer()
       if (!canDisplay) return emit(null)
       if (isDismissed('stopped')) return emit(null)
@@ -323,47 +433,33 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
     }
     if (shownFailure !== null) {
       demoteGreenToLastSync(t)
-      if (!isFailedCheck()) {
+      if (isFailedCheck()) {
+        resetWaitDisplay()
+      } else {
         const completion = fromTimer ? { kind: 'incomplete' as const } : checkCompletion(shownFailure.label)
-        if (completion.kind === 'complete' || completion.kind === 'debt_acknowledged') {
+        if (
+          completion.kind === 'complete' ||
+          completion.kind === 'debt_acknowledged' ||
+          completion.kind === 'unsaved'
+        ) {
           clearEnding()
           clearWait()
           resetWaitDisplay()
           failedCheckId = checkId
           failedWorkDraining = false
-        } else if (completion.kind !== 'failed' && canDisplay && online) {
-          episodeAt ??= t
-          waitSince ??= t
-          if (Math.max(0, t - episodeAt) >= SYNC_SIGN_DELAY_MS) endingDue = true
+        } else if (completion.kind !== 'failed' && online) {
+          waitActive = true
+          if (canDisplay) {
+            waitSince ??= t
+            if (waitElapsed(t) >= displayThresholdMs()) endingDue = true
+          }
         }
       }
       if (!canDisplay) {
         clearTimer()
         return emit(null)
       }
-      const busy = hasActiveWorkWhileRed()
-      const lastSync = busy ? null : activeLastSync(t)
-      const note = busy ? SYNC_SIGN_WAIT_TEXT.syncing : lastSync?.note
-      if (lastSync) armAt(lastSync.until, t)
-      else clearTimer()
-      return emit(
-        note
-          ? {
-              kind: 'failed',
-              text: shownFailure.label,
-              elapsed: '',
-              episode: shownFailure.episode,
-              rejected: false,
-              secondary: note,
-            }
-          : {
-              kind: 'failed',
-              text: shownFailure.label,
-              elapsed: '',
-              episode: shownFailure.episode,
-              rejected: false,
-            },
-      )
+      return renderFailure(shownFailure)
     }
     if (!online) {
       demoteGreenToLastSync(t)
@@ -377,6 +473,7 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
       }
       shown = true
       sequenceShown = true
+      offlineDisplayed = true
       if (!isFailedCheck()) endingDue = true
       dismissed = null
       const lastSync = activeLastSync(t)
@@ -385,199 +482,106 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
       return showState('offline', SYNC_SIGN_TEXT.offline, '', false, lastSync?.note)
     }
     const failedLatest = isFailedLatestReceipt()
+    const pendingWrite = latestReceipt.n > 0 && !failedLatest && !latestConfirmed
     const uncertain = !confirmed || (!current && !failedLatest) || doubt || wakeState !== 'idle'
     const hasTrackedWork = (deps.work?.activeCount() ?? 0) > 0 || (deps.work?.rawOpsCount() ?? 0) > 0
-    if (greenMode === 'green') {
-      if (!canDisplay) {
-        clearTimer()
-        return emit(null)
-      }
-      syncGreenBudget(t)
-      if (greenMode === 'green') {
-        const hasActiveProducerWork = !!deps.hasActiveWork?.()
-        const cleanGreen =
-          !endingDue && confirmed && !inCache && !doubt && wakeState === 'idle' && !hasTrackedWork && !hasActiveProducerWork
-        if (cleanGreen && current && latestConfirmed) {
-          let blockedOnRevalidate = false
-          if (greenNeedsRevalidate) {
-            greenNeedsRevalidate = false
-            const pending = hasPendingWork()
-            if (pending) {
-              const debt = deps.readFailedDebt?.()
-              if (debt !== undefined && debt !== null) {
-                const failure = surfaceFailure(debt)
-                const busy = hasActiveWorkWhileRed()
-                const lastSync = busy ? null : activeLastSync(t)
-                const note = busy ? SYNC_SIGN_WAIT_TEXT.syncing : lastSync?.note
-                if (lastSync) armAt(lastSync.until, t)
-                else clearTimer()
-                return emit(
-                  note
-                    ? {
-                        kind: 'failed',
-                        text: failure.label,
-                        elapsed: '',
-                        episode: failure.episode,
-                        rejected: false,
-                        secondary: note,
-                      }
-                    : {
-                        kind: 'failed',
-                        text: failure.label,
-                        elapsed: '',
-                        episode: failure.episode,
-                        rejected: false,
-                      },
-                )
-              }
-              demoteGreenToLastSync(t)
-              workBlocked = pending
-              if (episodeAt === null) {
-                episodeAt = t
-                episodeId++
-                rejected = false
-              }
-              waitSince ??= t
-              shown = true
-              sequenceShown = true
-              if (!isFailedCheck()) endingDue = true
-              blockedOnRevalidate = true
-            }
-          }
-          if (!blockedOnRevalidate) {
+    const hasPendingNow = () => !latestConfirmed || hasTrackedWork || !!workBlocked || !!deps.hasActiveWork?.()
+    if (!canDisplay) {
+      if (isFailedCheck()) {
+        clearWait()
+        resetWaitDisplay()
+      } else if (!uncertain) {
+        if (!endingDue && waitActive && !hasPendingNow() && guardRecheck && !fromTimer) {
+          guardRecheck = false
+          checkCompletion()
+        }
+        const stillBlocked = hasPendingNow()
+        if (!stillBlocked) {
+          if (!sequenceShown) {
             clearWait()
+            clearEnding()
             resetWaitDisplay()
-            greenDisplayedAt = t
-            armAt(t + greenRemainingMs, t)
-            showState('checked', `${SYNC_SIGN_TEXT.checked} ${greenElapsedText}`)
+            if (resultMode === 'last_sync') clearResult()
+          }
+        } else if (pendingWrite && !waitActive) {
+          waitActive = true
+          episodeId++
+          rejected = false
+          if (visible && eligible && !confirmed) waitSince = t
+        }
+      } else if (!waitActive && (latestReceipt.n > 0 || doubt)) {
+        waitActive = true
+        episodeId++
+        rejected = false
+        if (visible && eligible && !confirmed) waitSince = t
+      }
+      clearTimer()
+      return emit(null)
+    }
+    if (resultMode === 'unsaved' || resultMode === 'green') {
+      const mode = resultMode
+      syncResultBudget(t)
+      if (resultMode === mode) {
+        const hasActiveProducerWork = !!deps.hasActiveWork?.()
+        const cleanResult =
+          !endingDue && confirmed && !inCache && !doubt && wakeState === 'idle' && !hasTrackedWork && !hasActiveProducerWork
+        if (cleanResult && current && latestConfirmed) {
+          const outcome = revalidatePausedResult(mode)
+          if (outcome === 'returned') return
+          if (outcome === 'continue' && resultMode === mode) {
+            publishResult(mode === 'unsaved' ? 'unsaved' : 'checked')
             return
           }
-        } else if (cleanGreen && !current) {
-          if (episodeAt === null) {
-            episodeAt = t
-            waitSince ??= t
-          }
-          if (Math.max(0, t - episodeAt) < SYNC_SIGN_DELAY_MS) {
-            greenDisplayedAt = t
-            armAt(Math.min(t + greenRemainingMs, episodeAt + SYNC_SIGN_DELAY_MS), t)
+        } else if (mode === 'green' && !resultNeedsRevalidate && cleanResult && !current) {
+          if (!waitActive) waitActive = true
+          waitSince ??= t
+          const metaElapsed = waitElapsed(t)
+          if (metaElapsed < SYNC_SIGN_DELAY_MS) {
+            resultDisplayedAt = t
+            armAt(Math.min(t + resultRemainingMs, t + (SYNC_SIGN_DELAY_MS - metaElapsed)), t)
             showState('checked', `${SYNC_SIGN_TEXT.checked} ${greenElapsedText}`)
             return
           }
           demoteGreenToLastSync(t)
-          shown = true
-          sequenceShown = true
-          if (!isFailedCheck()) endingDue = true
         } else {
-          demoteGreenToLastSync(t)
-          if (hasTrackedWork || hasActiveProducerWork || !latestConfirmed || inCache || wakeState !== 'idle' || doubt) {
-            if (episodeAt === null) {
-              episodeAt = t
-              episodeId++
-              rejected = false
-            }
-            waitSince ??= t
-            shown = true
-            sequenceShown = true
-            if (!isFailedCheck()) endingDue = true
-          }
+          if (mode === 'green') demoteGreenToLastSync(t)
+          else clearResult()
+          handoffToWaitIfUnconfirmed()
         }
       }
     }
     if (!uncertain) {
-      if (isFailedCheck() || (!endingDue && episodeAt === null)) {
+      if (isFailedCheck() || (!endingDue && !waitActive)) {
         clearWait()
         resetWaitDisplay()
-        if (greenMode === 'last_sync') clearGreen()
+        if (resultMode === 'last_sync') clearResult()
         clearTimer()
         emit(null)
         return
       }
-      const hasPendingNow = () => !latestConfirmed || hasTrackedWork || !!workBlocked || !!deps.hasActiveWork?.()
-      if (!endingDue && episodeAt !== null && !hasPendingNow() && guardRecheck && !fromTimer) {
+      if (!endingDue && waitActive && !hasPendingNow() && guardRecheck && !fromTimer) {
         guardRecheck = false
         const rechecked = checkCompletion()
-        if (rechecked.kind === 'failed') {
-          const busy = hasActiveWorkWhileRed()
-          const lastSync = busy ? null : activeLastSync(t)
-          const note = busy ? SYNC_SIGN_WAIT_TEXT.syncing : lastSync?.note
-          if (lastSync) armAt(lastSync.until, t)
-          else clearTimer()
-          return emit(
-            note
-              ? {
-                  kind: 'failed',
-                  text: rechecked.failure.label,
-                  elapsed: '',
-                  episode: rechecked.failure.episode,
-                  rejected: false,
-                  secondary: note,
-                }
-              : {
-                  kind: 'failed',
-                  text: rechecked.failure.label,
-                  elapsed: '',
-                  episode: rechecked.failure.episode,
-                  rejected: false,
-                },
-          )
-        }
+        if (rechecked.kind === 'failed') return renderFailure(rechecked.failure)
       }
       const stillBlocked = hasPendingNow()
       if (!endingDue && !stillBlocked) {
         clearWait()
         resetWaitDisplay()
-        if (greenMode === 'last_sync') clearGreen()
-        clearTimer()
-        emit(null)
-        return
-      }
-      if (!canDisplay) {
-        if (!sequenceShown && !stillBlocked) {
-          clearWait()
-          clearEnding()
-          resetWaitDisplay()
-          if (greenMode === 'last_sync') clearGreen()
-        }
+        if (resultMode === 'last_sync') clearResult()
         clearTimer()
         emit(null)
         return
       }
       if (!fromTimer && endingDue) {
         const completion = checkCompletion()
-        if (completion.kind === 'failed') {
-          const busy = hasActiveWorkWhileRed()
-          const lastSync = busy ? null : activeLastSync(t)
-          const note = busy ? SYNC_SIGN_WAIT_TEXT.syncing : lastSync?.note
-          if (lastSync) armAt(lastSync.until, t)
-          else clearTimer()
-          return emit(
-            note
-              ? {
-                  kind: 'failed',
-                  text: completion.failure.label,
-                  elapsed: '',
-                  episode: completion.failure.episode,
-                  rejected: false,
-                  secondary: note,
-                }
-              : {
-                  kind: 'failed',
-                  text: completion.failure.label,
-                  elapsed: '',
-                  episode: completion.failure.episode,
-                  rejected: false,
-                },
-          )
+        if (completion.kind === 'failed') return renderFailure(completion.failure)
+        if (completion.kind === 'unsaved') {
+          finishResult('unsaved')
+          return
         }
         if (completion.kind === 'complete') {
-          const frozen = waitElapsed(t)
-          clearWait()
-          clearEnding()
-          resetWaitDisplay()
-          episodeId++
-          startGreen(t, frozen)
-          armAt(t + greenRemainingMs, t)
-          showState('checked', `${SYNC_SIGN_TEXT.checked} ${greenElapsedText}`)
+          finishResult('checked', waitElapsed(t))
           return
         }
       }
@@ -588,28 +592,18 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
       clearTimer()
       return emit(null)
     }
-    if (!canDisplay) {
-      if (uncertain && episodeAt === null && (latestReceipt.n > 0 || doubt)) {
-        episodeAt = t
-        episodeId++
-        rejected = false
-        if (visible && eligible && !confirmed) waitSince = t
-      }
-      clearTimer()
-      return emit(null)
-    }
-    if (episodeAt === null) {
-      episodeAt = t
+    if (!waitActive) {
+      waitActive = true
       episodeId++
       rejected = false
     }
     waitSince ??= t
-    const checkElapsed = Math.max(0, t - episodeAt)
-    if (checkElapsed >= SYNC_SIGN_UNCONFIRMED_MS) unconfirmed = true
-    const hasInterruptedGreen = greenMode === 'last_sync' && greenRemainingMs > 0
-    if (unconfirmed || shown || hasInterruptedGreen || checkElapsed >= SYNC_SIGN_DELAY_MS) {
-      const kind: SyncSignKind = unconfirmed ? 'unconfirmed' : 'checking'
-      const isRejected = unconfirmed && rejected
+    const totalElapsed = waitElapsed(t)
+    const threshold = displayThresholdMs()
+    if (shown || rejected || totalElapsed >= threshold) {
+      const isRejected = rejected
+      const isYellow = totalElapsed >= SYNC_SIGN_UNCONFIRMED_MS
+      const kind: SyncSignKind = isRejected || isYellow ? 'unconfirmed' : 'checking'
       if (isDismissed(messageOf(kind, isRejected))) {
         clearTimer()
         return emit(null)
@@ -618,24 +612,16 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
       sequenceShown = true
       if (!isFailedCheck()) endingDue = true
       dismissed = null
-      const totalElapsed = waitElapsed(t)
       const unit = formatElapsed(totalElapsed, false)
       const nextTick = nextElapsedTickAt(t - totalElapsed, totalElapsed)
-      const baseDeadline = unconfirmed ? nextTick : Math.min(nextTick, episodeAt + SYNC_SIGN_UNCONFIRMED_MS)
+      const yellowAt = t + (SYNC_SIGN_UNCONFIRMED_MS - totalElapsed)
+      const baseDeadline = !isRejected && !isYellow ? Math.min(nextTick, yellowAt) : nextTick
       const lastSync = activeLastSync(t)
       armAt(lastSync ? Math.min(baseDeadline, lastSync.until) : baseDeadline, t)
-      const waitText =
-        workBlocked === 'item' &&
-        !uncertain &&
-        latestConfirmed &&
-        !inCache &&
-        !hasTrackedWork &&
-        (fromTimer || !deps.hasActiveWork?.())
-          ? SYNC_SIGN_WAIT_TEXT.item
-          : SYNC_SIGN_TEXT[kind]
+      const waitText = isRejected ? SYNC_SIGN_WAIT_TEXT.rejected : SYNC_SIGN_TEXT[kind]
       return showState(kind, waitText, unit ? ` ${unit}` : '', isRejected, lastSync?.note)
     }
-    armAt(episodeAt + SYNC_SIGN_DELAY_MS, t)
+    armAt(t + (threshold - totalElapsed), t)
     emit(null)
   }
 
@@ -646,6 +632,7 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
       reconcile(false)
       return
     }
+    if (resultMode === 'unsaved') clearResult()
     syncFailedWorkDraining()
     clearWorkBlocked()
     reconcile(false)
@@ -657,7 +644,12 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
 
   return {
     state: (): SyncSignState | null => currentState,
-    waitingOnWork: (): boolean => workBlocked !== false,
+    hasLiveGreen: (): boolean => resultMode === 'green',
+    invalidateGreen: () => {
+      if (destroyed || resultMode !== 'green') return
+      clearResult()
+      reconcile()
+    },
     setContext: (next: SyncSignContext) => {
       if (destroyed) return
       const wasDisplayable = eligible && visible && !suppressed
@@ -667,15 +659,34 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
       const nextDisplayable = eligible && visible && !suppressed
       if (!eligible) {
         clearWait()
-        clearGreen()
+        resetWaitDisplay()
+        clearResult()
       } else if (hiding || (wasDisplayable && !nextDisplayable)) {
         const t = now()
-        pauseGreen(t)
+        pauseResult(t)
         if (hasDismissedWait()) clearWait()
         else pauseWait(t)
       }
       if (hiding) invalidateWake(true)
       if (nextDisplayable && !wasDisplayable) clearWorkBlocked()
+      if (
+        returning &&
+        eligible &&
+        online &&
+        !stopped &&
+        !isFailedCheck() &&
+        !hasDismissedWait()
+      ) {
+        const failedLatest = isFailedLatestReceipt()
+        const hasUnresolved =
+          waitActive ||
+          !confirmed ||
+          (!current && !failedLatest) ||
+          (latestReceipt.n > 0 && !failedLatest && !latestConfirmed) ||
+          doubt ||
+          wakeState !== 'idle'
+        if (hasUnresolved) earlyDisplay = true
+      }
       if (stopped && returning) {
         dismissed = null
         episodeId++
@@ -686,24 +697,44 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
       if (destroyed || stopped) return
       if (nextOnline === online) return reconcile()
       online = nextOnline
+      const t = now()
       if (!online) {
         checkId++
         failedWorkDraining = false
         invalidateWake(false)
         doubt = latestReceipt.n > 0
         sawCacheSinceDoubt = inCache
+        offlineDisplayed = false
+        if (hasDismissedWait()) {
+          clearWait()
+          resetWaitDisplay()
+        } else {
+          pauseWait(t)
+        }
+        rejected = false
+        episodeId++
       } else {
+        const fromDisplayedOffline = offlineDisplayed
+        offlineDisplayed = false
         workBlocked = false
-        if (!sequenceShown) endingDue = false
+        rejected = false
+        episodeId++
+        dismissed = null
+        if (fromDisplayedOffline) {
+          clearWait()
+          waitActive = true
+          earlyDisplay = true
+          shown = true
+          sequenceShown = true
+          if (!isFailedCheck()) endingDue = true
+          if (visible && eligible && (!suppressed || !confirmed)) waitSince = t
+        } else if (shownFailure === null) {
+          waitActive = true
+          if (visible && eligible && (!suppressed || !confirmed)) waitSince ??= t
+        } else if (waitActive && visible && eligible && !suppressed) {
+          waitSince ??= t
+        }
       }
-      clearWait()
-      const t = now()
-      unconfirmed = false
-      rejected = false
-      episodeAt = t
-      episodeId++
-      dismissed = null
-      if (online && visible && eligible && (!suppressed || !confirmed)) waitSince = t
       clearTimer()
       reconcile()
     },
@@ -735,7 +766,6 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
         sawCacheSinceDoubt = false
         if (wakeState === 'idle') {
           doubt = false
-          unconfirmed = false
           rejected = false
         }
       }
@@ -745,12 +775,14 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
     onConfirmed: () => {
       if (!destroyed && !stopped) {
         confirmed = true
+        if (!(eligible && visible && !suppressed) && waitSince !== null) pauseWait(now())
         clearWorkBlocked()
         reconcile()
       }
     },
     onWorkChange: () => {
       if (!destroyed && !stopped) {
+        if (resultMode === 'unsaved') clearResult()
         clearWorkBlocked()
         reconcile()
       }
@@ -759,18 +791,15 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
       if (destroyed || stopped) return
       const id = ++attemptId
       const t = now()
-      const interruptingVisibleGreen = greenMode === 'green' && eligible && visible && !suppressed
-      if (greenMode === 'green') demoteGreenToLastSync(t)
-      const keepShown =
-        interruptingVisibleGreen ||
-        (currentState !== null && currentState.kind !== 'checked' && currentState.kind !== 'failed')
+      if (resultMode === 'green' || resultMode === 'unsaved') demoteGreenToLastSync(t)
       const wasDismissed = hasDismissedWait()
-      const pastUnconfirmed = unconfirmed || (episodeAt !== null && Math.max(0, t - episodeAt) >= SYNC_SIGN_UNCONFIRMED_MS)
-      if (episodeAt === null || pastUnconfirmed || !visible) episodeAt = t
+      const keepShown = !wasDismissed && shown
       if (wasDismissed) {
-        waitCarriedMs = 0
-        waitSince = online && eligible && visible && !suppressed ? Math.max(episodeAt, waitSince ?? t) : null
+        clearWait()
+        waitActive = false
       }
+      const displayableNow = online && eligible && visible && !suppressed
+      const carryUnderFailure = shownFailure !== null && !isFailedCheck() && waitActive
       episodeId++
       dismissed = null
       workBlocked = false
@@ -787,20 +816,22 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
           shownFailure = { label: normalizeSyncFailureLabel(debt), episode: episodeId }
         } else {
           endingDue = true
+          waitActive = true
+          if (displayableNow) waitSince ??= t
+          shown = keepShown
         }
       } else {
-        const displayableNow = online && eligible && visible && !suppressed
-        waitCarriedMs = 0
-        waitSince = displayableNow ? t : null
-        episodeAt = displayableNow ? t : null
+        if (!carryUnderFailure) clearWait()
+        waitActive = carryUnderFailure || displayableNow
+        if (displayableNow) waitSince ??= t
         endingDue = true
+        shown = false
       }
       wakeState = 'pending'
       doubt = true
       sawCacheSinceDoubt = inCache
-      unconfirmed = false
+      earlyDisplay = true
       rejected = false
-      shown = keepShown
       clearTimer()
       Promise.resolve(read).then(
         () => {
@@ -829,7 +860,6 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
           }
           doubt = true
           sawCacheSinceDoubt = inCache
-          unconfirmed = true
           rejected = true
           shown = true
           clearTimer()
@@ -850,14 +880,14 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
       if (destroyed || currentState === null) return
       const currentMessage = messageOf(currentState.kind, currentState.rejected)
       if (target && (messageOf(target.kind, target.rejected) !== currentMessage || target.episode !== currentState.episode)) return
-      if (currentState.kind === 'checked') {
-        clearGreen()
+      if (currentState.kind === 'checked' || currentState.kind === 'unsaved') {
+        clearResult()
         return reconcile()
       }
       if (currentState.kind === 'failed') {
         const dismissedLabel = shownFailure?.label
         shownFailure = null
-        clearGreen()
+        clearResult()
         workBlocked = false
         guardRecheck = false
         if (isFailedCheck()) {
@@ -867,12 +897,16 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
           return reconcile()
         }
         const completion = checkCompletion(dismissedLabel)
-        if (completion.kind === 'complete' || completion.kind === 'debt_acknowledged') {
+        if (
+          completion.kind === 'complete' ||
+          completion.kind === 'debt_acknowledged' ||
+          completion.kind === 'unsaved'
+        ) {
           clearEnding()
           clearWait()
           resetWaitDisplay()
         } else if (completion.kind !== 'failed') {
-          if (episodeAt !== null && Math.max(0, now() - episodeAt) >= SYNC_SIGN_DELAY_MS) {
+          if (waitActive && waitElapsed(now()) >= displayThresholdMs()) {
             endingDue = true
           } else if (completion.kind === 'incomplete') {
             guardRecheck = true
@@ -881,7 +915,7 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
         return reconcile()
       }
       dismissed = { episode: currentState.episode, message: currentMessage }
-      clearGreen()
+      clearResult()
       clearEnding()
       reconcile()
     },
@@ -890,15 +924,15 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
         stopped = true
         current = false
         latestConfirmed = false
-        rejected = false
+        offlineDisplayed = false
         shownFailure = null
         failedCheckId = null
         failedWorkDraining = false
         clearEnding()
-        clearGreen()
-        dismissed = null
+        clearResult()
         episodeId++
         clearWait()
+        resetWaitDisplay()
         invalidateWake(false)
         clearTimer()
         reconcile()
@@ -906,12 +940,14 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
     },
     onRecovery: () => {
       if (!destroyed) {
+        offlineDisplayed = false
         shownFailure = null
         failedCheckId = null
         failedWorkDraining = false
         clearEnding()
-        clearGreen()
+        clearResult()
         clearWait()
+        resetWaitDisplay()
         invalidateWake(false)
         clearTimer()
         reconcile()
@@ -929,11 +965,12 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
         failedReceiptN = 0
         doubt = false
         sawCacheSinceDoubt = false
+        offlineDisplayed = false
         shownFailure = null
         failedCheckId = null
         failedWorkDraining = false
         clearEnding()
-        clearGreen()
+        clearResult()
         clearWait()
         resetWaitDisplay()
         invalidateWake(false)
@@ -947,11 +984,13 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
       attemptId++
       wakeState = 'idle'
       rejected = false
+      offlineDisplayed = false
+      earlyDisplay = false
       shownFailure = null
       failedCheckId = null
       failedWorkDraining = false
       clearEnding()
-      clearGreen()
+      clearResult()
       clearWait()
       clearTimer()
     },

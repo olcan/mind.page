@@ -973,7 +973,7 @@
       }
       // also update & save in attr, but async to allow changes to be combined/batched
       this._update_attr_async('editable')
-      if (changed && syncSign.waitingOnWork() && !changedAttrs(_item)) syncWork.notifyChange()
+      if (changed && syncSign.hasLiveGreen() && changedAttrs(_item)) syncSign.invalidateGreen()
     }
 
     get pushable(): boolean {
@@ -1031,7 +1031,7 @@
       }
       // also update & save in attr, but async to allow changes to be combined/batched
       this._update_attr_async('shared')
-      if (changed && syncSign.waitingOnWork() && !changedAttrs(_item)) syncWork.notifyChange()
+      if (changed && syncSign.hasLiveGreen() && changedAttrs(_item)) syncSign.invalidateGreen()
     }
 
     // unshare item under key (unique at user level)
@@ -1048,7 +1048,7 @@
       if (!_item.shared.keys.length) _item.shared = null // no longer shared
       // also update & save in attr, but async to allow changes to be combined/batched
       this._update_attr_async('shared')
-      if ((hadKey || hadIndex) && syncSign.waitingOnWork() && !changedAttrs(_item)) syncWork.notifyChange()
+      if ((hadKey || hadIndex) && syncSign.hasLiveGreen() && changedAttrs(_item)) syncSign.invalidateGreen()
     }
 
     // dispatch task to update to this.attr[prop] iff it differs from this[prop]
@@ -1597,7 +1597,6 @@
         )
         return false
       }
-      const wasUnsaved = !!(options['skip_save'] ?? this.editing) && syncSign.waitingOnWork() && unsaved(__item)
       if (type.trim()) {
         // typed-block writes run the block primitives over the GRAMMAR VIEW and restore
         // the raw vault_result envelopes (review 149 §2): a malformed candidate can
@@ -1650,7 +1649,7 @@
           onEditorChange(editorText) // item time/text has changed
         })
       )
-      if (options['skip_save'] && wasUnsaved && syncSign.waitingOnWork() && !unsaved(__item)) syncWork.notifyChange()
+      if (options['skip_save'] && syncSign.hasLiveGreen() && unsaved(__item)) syncSign.invalidateGreen()
       return true // the synchronous write path completed: accepted
     }
 
@@ -6153,15 +6152,25 @@
     clearTimer: id => clearTimeout(id),
     online: isClient ? navigator.onLine : true,
     context: { eligible: false, visible: !isClient || document.visibilityState == 'visible', suppressed: true },
-    hasPendingWork: () =>
-      syncWork.rawOpsCount() > 0 ||
-      deferredRemoteChanges.size > 0 ||
-      blindFailures.hasAny() ||
-      deleteHolds.hasUnsettled() ||
-      reloadHolds.size > 0 ||
-      hasOwedHiddenState() ||
-      (!signedOut && hiddenIngress.gate() !== 'writable') ||
-      (processed && items.some(unsaved) ? 'item' : false),
+    hasPendingWork: () => {
+      if (
+        syncWork.rawOpsCount() > 0 ||
+        deferredRemoteChanges.size > 0 ||
+        blindFailures.hasAny() ||
+        deleteHolds.hasUnsettled() ||
+        reloadHolds.size > 0 ||
+        hasOwedHiddenState() ||
+        (!signedOut && hiddenIngress.gate() !== 'writable')
+      )
+        return true
+      if (!processed) return false
+      let passive = false
+      for (const item of items) {
+        if (itemWritePending(item)) return true
+        if (!passive && unsaved(item)) passive = true
+      }
+      return passive ? 'item' : false
+    },
     hasActiveWork: () => !signedOut && hiddenPersistence.isSavingAppState(),
     readFailedDebt: () =>
       !signedOut && hiddenPersistence.hasFailedAppState()
@@ -11635,7 +11644,6 @@
       // do not stack a second delete dialog or delete behind an open modal
       if (deleteConfirmPending || modal.visible()) {
         item.editing = true
-        notifyIfItemClean(item)
         return
       }
       // if this item has items under it in the tree, ask in the app's modal before deleting
@@ -11643,7 +11651,6 @@
       if (descendants.length) {
         item.editing = true
         confirmDeleteWithDescendants(index, { fromEditor: true, descendants })
-        notifyIfItemClean(item)
         return
       }
       // no items under it: preserve existing single-item delete behavior
@@ -11659,7 +11666,6 @@
       if (!deleteItem(index, confirm_delete, confirm_msg)) {
         textArea(item.index)?.focus() // refocus on editor
         item.editing = true
-        notifyIfItemClean(item)
       }
       return // item deleted (or kept open on cancel)
     }
@@ -11756,13 +11762,12 @@
     // );
   }
 
-  function notifyIfItemClean(item) {
-    if (item && syncSign.waitingOnWork() && !unsaved(item)) syncWork.notifyChange()
-  }
-
   function onItemEdited(index: number, text: string) {
     lastEditTime = Date.now()
-    notifyIfItemClean(items[index])
+    if (syncSign.hasLiveGreen()) {
+      const item = items[index]
+      if (item && unsaved(item)) syncSign.invalidateGreen()
+    }
   }
 
   // `own_editor`: the run was asked for from THIS item's own editor (its edit menu's Run, its Option+Enter):
@@ -11950,7 +11955,6 @@
     const runItem = () => {
       const index = indexFromId.get(item.id)
       if (index === undefined) return // item deleted
-      const wasUnsaved = syncSign.waitingOnWork() && unsaved(item)
       // ONE range for the whole run: the editor's selection as it stands once a held-back remote
       // change is in, by raw characters and with its direction. the run writes the editor twice
       // (the old output cleared, then the new one in), and a range read again at the second write
@@ -11975,7 +11979,7 @@
       followSelection(item, selection)
       lastEditorChangeTime = 0 // force immediate update (editor should not be focused but just in case)
       onEditorChange(editorText) // item time/text has changed
-      if (wasUnsaved && syncSign.waitingOnWork() && !unsaved(item)) syncWork.notifyChange()
+      if (syncSign.hasLiveGreen() && unsaved(item)) syncSign.invalidateGreen()
       return jsout // can be promise
     }
     // run immediately if touch_first == false OR if item is editing (so touch is redundant)
@@ -12277,28 +12281,26 @@
     if (!force && !item.editing) return
     if (!force && item.composing) {
       item.pendingRemoteBase ??= baseText
-      return
+    } else {
+      const liveIndex = indexFromId.get(item.id)
+      const textarea = liveIndex === undefined ? null : textArea(liveIndex)
+      const prevValue = textarea ? textarea.value : item.editorText
+      const decision = decideRemoteEditorUpdate(
+        removeZWSP(baseText ?? ''),
+        prevValue == null ? null : removeZWSP(prevValue),
+        removeZWSP(item.text ?? '')
+      )
+      if (decision.kind === 'conflict') {
+        item.remoteConflict = true
+      } else if (decision.kind === 'take') {
+        const nextValue = insertZWSP(removeZWSP(decision.text))
+        item.editorText = nextValue
+        if (textarea && textarea.value !== nextValue) textarea.value = nextValue
+      } else if (decision.kind !== 'keep') {
+        writeOpenEditorText(item, decision.text, decision.mapOffset)
+      }
     }
-    const liveIndex = indexFromId.get(item.id)
-    const textarea = liveIndex === undefined ? null : textArea(liveIndex)
-    const prevValue = textarea ? textarea.value : item.editorText
-    const decision = decideRemoteEditorUpdate(
-      removeZWSP(baseText ?? ''),
-      prevValue == null ? null : removeZWSP(prevValue),
-      removeZWSP(item.text ?? '')
-    )
-    if (decision.kind === 'keep') return
-    if (decision.kind === 'conflict') {
-      item.remoteConflict = true
-      return
-    }
-    if (decision.kind === 'take') {
-      const nextValue = insertZWSP(removeZWSP(decision.text))
-      item.editorText = nextValue
-      if (textarea && textarea.value !== nextValue) textarea.value = nextValue
-      return
-    }
-    writeOpenEditorText(item, decision.text, decision.mapOffset)
+    if (syncSign.hasLiveGreen() && unsaved(item)) syncSign.invalidateGreen()
   }
 
   // applies a remote change held back during an active IME composition immediately before the
@@ -12322,13 +12324,11 @@
       if (item.editing) {
         flushPendingRemoteToOpenEditor(item)
         items = items
-        if (!unsaved(item)) syncWork.notifyChange()
       } else {
         item.pendingRemoteBase = null
       }
-    } else if (!composing && item.editing) {
-      notifyIfItemClean(item)
     }
+    if (!composing && item.editing && syncSign.hasLiveGreen() && unsaved(item)) syncSign.invalidateGreen()
   }
 
   function restoreItemEditor(id) {
@@ -17600,10 +17600,10 @@
   }
 
   function itemAttrChanged(id, remote) {
-    if (!remote) {
+    if (!remote && syncSign.hasLiveGreen()) {
       const targetIndex = indexFromId.get(id)
       const target = targetIndex === undefined ? null : items[targetIndex]
-      if (target?.editing && !changedAttrs(target)) syncWork.notifyChange()
+      if (target?.editing && changedAttrs(target)) syncSign.invalidateGreen()
     }
     // invoke _on_attr_change(id, remote) on all listener (or self) items
     items.forEach(item => {
@@ -18157,7 +18157,7 @@
 {/if}
 {#if syncSignState}
   <div class="top-status-stack" use:observeTopStatusHeight={{ kind: 'sync', active: true, key: syncSignState.text }}>
-    <div class="sync-sign" class:checking={syncSignState.kind === 'checking'} class:warn={syncSignState.kind === 'offline' || (syncSignState.kind === 'unconfirmed' && !syncSignState.rejected)} class:rejected={syncSignState.kind === 'unconfirmed' && syncSignState.rejected} class:failed={syncSignState.kind === 'failed'} class:stopped={syncSignState.kind === 'stopped'} class:checked={syncSignState.kind === 'checked'} role="status" aria-live="polite"><span class="sync-sign-text"><span class="sync-sign-label">{syncSignState.text}</span>{#if syncSignState.elapsed}<span class="sync-sign-elapsed" aria-hidden="true">{syncSignState.elapsed}</span>{/if}{#if syncSignState.secondary}<span class="sync-sign-secondary"> · {syncSignState.secondary}</span>{/if}</span><button type="button" class="sync-sign-dismiss" aria-label="Dismiss sync message" on:pointerdown={onSyncSignPointerDown} on:pointercancel={clearSyncSignPress} on:mousedown|preventDefault={onSyncSignMouseDown} on:touchstart|nonpassive|preventDefault={onSyncSignTouchStart} on:touchend|preventDefault={onSyncSignTouchEnd} on:touchcancel={clearSyncSignPress} on:click|stopPropagation={onSyncSignClick} on:keydown={e => onOverlayButtonKeyDown(e, dismissSyncSignFromKey)} on:keyup={onPageHideButtonKeyUp}></button></div>
+    <div class="sync-sign" class:checking={syncSignState.kind === 'checking'} class:unsaved={syncSignState.kind === 'unsaved'} class:warn={syncSignState.kind === 'offline' || (syncSignState.kind === 'unconfirmed' && !syncSignState.rejected)} class:rejected={syncSignState.kind === 'unconfirmed' && syncSignState.rejected} class:failed={syncSignState.kind === 'failed'} class:stopped={syncSignState.kind === 'stopped'} class:checked={syncSignState.kind === 'checked'} role="status" aria-live="polite"><span class="sync-sign-text"><span class="sync-sign-label">{syncSignState.text}</span>{#if syncSignState.elapsed}<span class="sync-sign-elapsed" aria-hidden="true">{syncSignState.elapsed}</span>{/if}{#if syncSignState.secondary}<span class="sync-sign-secondary"> · {syncSignState.secondary}</span>{/if}</span><button type="button" class="sync-sign-dismiss" aria-label="Dismiss sync message" on:pointerdown={onSyncSignPointerDown} on:pointercancel={clearSyncSignPress} on:mousedown|preventDefault={onSyncSignMouseDown} on:touchstart|nonpassive|preventDefault={onSyncSignTouchStart} on:touchend|preventDefault={onSyncSignTouchEnd} on:touchcancel={clearSyncSignPress} on:click|stopPropagation={onSyncSignClick} on:keydown={e => onOverlayButtonKeyDown(e, dismissSyncSignFromKey)} on:keyup={onPageHideButtonKeyUp}></button></div>
   </div>
 {/if}
 {#if tapCueState || tapCueHold !== null}
@@ -18717,7 +18717,7 @@
   .sync-sign > span { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sync-sign-dismiss { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; cursor: pointer; touch-action: none; -webkit-tap-highlight-color: transparent; }
   .sync-sign-dismiss:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
-  .sync-sign.checking { background: rgba(255, 255, 255, 0.08); box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.14); color: #f2f4f8; }
+  .sync-sign.checking, .sync-sign.unsaved { background: rgba(255, 255, 255, 0.08); box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.14); color: #f2f4f8; }
   .sync-sign.warn { background: rgba(240, 205, 50, 0.24); box-shadow: inset 0 -1px 0 rgba(240, 205, 50, 0.40); color: #fff8cc; }
   .sync-sign.rejected { background: rgba(245, 115, 35, 0.28); box-shadow: inset 0 -1px 0 rgba(245, 115, 35, 0.44); color: #ffe8d6; }
   .sync-sign.failed { background: rgba(230, 70, 70, 0.30); box-shadow: inset 0 -1px 0 rgba(230, 70, 70, 0.46); color: #ffe2e2; }

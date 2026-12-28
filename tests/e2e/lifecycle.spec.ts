@@ -3369,7 +3369,7 @@ test('wake nudge: in the phone app with the released default, an unavailable rej
     await navigator.locks?.query?.()
   })
   await expect(page.locator('.sync-sign.rejected:not(.warn):not(.checking)'), 'unavailable rejection shows orange .rejected class').toBeVisible({ timeout: 5_000 })
-  await expect(page.locator('.sync-sign.rejected .sync-sign-label')).toHaveText('Waiting for sync…')
+  await expect(page.locator('.sync-sign.rejected .sync-sign-label')).toHaveText('Sync check unsuccessful')
   await expect.poll(() => page.evaluate(() => window._wake_nudge?.outcome ?? null), { timeout: 5_000 }).toBe('held')
   const nudge = await page.evaluate(() => window._wake_nudge)
   expect(nudge?.reason, 'released default holds unavailable restart').toBe('the restart is off')
@@ -6780,7 +6780,7 @@ test('sync sign: passive look, fixed placement, top-bar blocking, focus/typing/s
         await expect.poll(() => page.evaluate(() => (window as any).__e2e_first_deferred), { timeout: 5_000 }).toBe(true)
         await expect(page.locator('.sync-sign.checking .sync-sign-elapsed')).toHaveText(/^ [12]s$/, { timeout: 3_000 })
         await page.evaluate(() => void (window as any).__e2e_reject_first({ code: 'unavailable' }))
-        const orangeInfo = await assertSignGeometry('rejected', 'Waiting for sync…', /^ \d+s$/, false)
+        const orangeInfo = await assertSignGeometry('rejected', 'Sync check unsuccessful', /^ \d+s$/, false)
         const oRgb = orangeInfo.backgroundColor.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/)
         expect(oRgb, `${shotTag}: orange bar has rgb`).not.toBeNull()
         expect(Number(oRgb![1]), `${shotTag}: orange R high`).toBeGreaterThan(200)
@@ -7115,6 +7115,7 @@ test('sync sign: honest endings across old Body (Page off) and Page layouts — 
   const secret = secretFor(ADMIN, 'sync-sign-look-secret')
   const baseId = `e2e_sync_honest_${Date.now()}`
   const createdIds: string[] = []
+  const historyItemIds: string[] = []
   let refusedDeletes = 0
 
   try {
@@ -7144,7 +7145,7 @@ test('sync sign: honest endings across old Body (Page off) and Page layouts — 
         if (msg.type() === 'warning') warns.push(msg.text())
       })
 
-      const writeAck = await installWriteAckHold(page, itemId)
+      const writeAck = await installWriteAckHold(page, itemId, true)
       try {
         await installDeferredFirstInstanceRead(page)
         await page.addInitScript(
@@ -7195,17 +7196,43 @@ test('sync sign: honest endings across old Body (Page off) and Page layouts — 
         await expect.poll(() => page.evaluate(() => window._server_confirmed && window._server_current), { timeout: 15_000 }).toBe(true)
         await expect(page.locator('.sync-sign'), `${layout}: clean start silent`).toHaveCount(0)
 
-        // Transition counter: counts exact non-checked -> checked transitions (immune to unrelated DOM mutations)
+        // Full transition observer: records every visible class, label, elapsed, secondary, and absence from before each action
+        type SignTraceEvent = {
+          readonly cls: string
+          readonly label: string
+          readonly elapsed: string
+          readonly secondary: string
+        } | null
         await page.evaluate(() => {
-          const tracker = { wasChecked: false, greenTransitions: 0 }
+          const readCurrent = () => {
+            const el = document.querySelector<HTMLElement>('.sync-sign')
+            if (!el) return null
+            return {
+              cls: Array.from(el.classList).sort().join(' '),
+              label: el.querySelector('.sync-sign-label')?.textContent ?? '',
+              elapsed: el.querySelector('.sync-sign-elapsed')?.textContent ?? '',
+              secondary: el.querySelector('.sync-sign-secondary')?.textContent ?? '',
+            }
+          }
+          const initial = readCurrent()
+          const tracker = {
+            wasChecked: !!initial && initial.cls.split(' ').includes('checked'),
+            greenTransitions: 0,
+            lastKey: JSON.stringify(initial),
+            events: [] as Array<ReturnType<typeof readCurrent>>,
+          }
           ;(window as any).__e2e_sync_honest_tracker = tracker
           const sample = () => {
-            const el = document.querySelector<HTMLElement>('.sync-sign')
-            const isChecked = !!el && el.classList.contains('checked')
+            const cur = readCurrent()
+            const isChecked = !!cur && cur.cls.split(' ').includes('checked')
             if (isChecked && !tracker.wasChecked) tracker.greenTransitions++
             tracker.wasChecked = isChecked
+            const key = JSON.stringify(cur)
+            if (key !== tracker.lastKey) {
+              tracker.lastKey = key
+              tracker.events.push(cur)
+            }
           }
-          sample()
           const obs = new MutationObserver(sample)
           obs.observe(document.body, {
             childList: true,
@@ -7216,14 +7243,33 @@ test('sync sign: honest endings across old Body (Page off) and Page layouts — 
           })
           ;(window as any).__e2e_sync_honest_obs = obs
         })
-        const resetGreenCount = () =>
+        const resetSignTrace = () =>
           page.evaluate(() => {
+            const el = document.querySelector<HTMLElement>('.sync-sign')
+            const cur = el
+              ? {
+                  cls: Array.from(el.classList).sort().join(' '),
+                  label: el.querySelector('.sync-sign-label')?.textContent ?? '',
+                  elapsed: el.querySelector('.sync-sign-elapsed')?.textContent ?? '',
+                  secondary: el.querySelector('.sync-sign-secondary')?.textContent ?? '',
+                }
+              : null
             const tracker = (window as any).__e2e_sync_honest_tracker
             tracker.greenTransitions = 0
-            tracker.wasChecked = !!document.querySelector('.sync-sign.checked')
+            tracker.wasChecked = !!cur && cur.cls.split(' ').includes('checked')
+            tracker.lastKey = JSON.stringify(cur)
+            tracker.events = []
           })
-        const readGreenCount = () =>
-          page.evaluate(() => (window as any).__e2e_sync_honest_tracker.greenTransitions as number)
+        const resetGreenCount = resetSignTrace
+        const readSignTrace = () =>
+          page.evaluate(() => {
+            const tracker = (window as any).__e2e_sync_honest_tracker
+            return {
+              greenTransitions: tracker.greenTransitions as number,
+              events: tracker.events as SignTraceEvent[],
+            }
+          })
+        const readGreenCount = async () => (await readSignTrace()).greenTransitions
 
         const runCleanWake = async () => {
           const prev = await page.evaluate(() => window._wake_nudge?.time ?? 0)
@@ -7237,58 +7283,132 @@ test('sync sign: honest endings across old Body (Page off) and Page layouts — 
             .toBe('ok')
         }
 
-        const waitSignLabel = page.locator('.sync-sign:not(.rejected):not(.failed):not(.stopped):not(.checked) .sync-sign-label')
-        const greenSignLabel = page.locator('.sync-sign.checked:not(.checking):not(.warn):not(.rejected):not(.failed):not(.stopped) .sync-sign-label')
-        const failedSign = page.locator('.sync-sign.failed:not(.checking):not(.warn):not(.rejected):not(.stopped):not(.checked)')
+        const waitSignLabel = page.locator('.sync-sign:not(.rejected):not(.failed):not(.stopped):not(.checked):not(.unsaved) .sync-sign-label')
+        const unsavedSignLabel = page.locator(
+          '.sync-sign.unsaved:not(.checking):not(.warn):not(.rejected):not(.failed):not(.stopped):not(.checked) .sync-sign-label',
+        )
+        const greenSignLabel = page.locator('.sync-sign.checked:not(.checking):not(.warn):not(.rejected):not(.failed):not(.stopped):not(.unsaved) .sync-sign-label')
+        const failedSign = page.locator('.sync-sign.failed:not(.checking):not(.warn):not(.rejected):not(.stopped):not(.checked):not(.unsaved)')
+
+        // Non-invasive snapshot receipt observer on window._server_current (route sets false at onReceipt and true at onApplied)
+        await page.evaluate(() => {
+          let current = window._server_current
+          const obs = { receiptDrops: 0, appliedRises: 0 }
+          ;(window as any).__e2e_receipt_obs = obs
+          Object.defineProperty(window, '_server_current', {
+            configurable: true,
+            enumerable: true,
+            get: () => current,
+            set: (next: boolean) => {
+              current = next
+              if (next === false) obs.receiptDrops++
+              else if (next === true) obs.appliedRises++
+            },
+          })
+        })
+        const readReceiptObs = () =>
+          page.evaluate(() => ({ ...(window as any).__e2e_receipt_obs }) as { receiptDrops: number; appliedRises: number })
+
+        // 0. Ordinary held write past the old 500 ms grace BEFORE runCleanWake:
+        //    proves page received and applied the pending-write snapshot (receiptDrops & appliedRises increment),
+        //    holds past 500 ms, releases, proves confirming snapshot arrival, and requires complete silence throughout
+        const ORDINARY_EDITED = `${LABEL}\nordinary edit past old 500 ms grace`
+        await resetSignTrace()
+        await page.evaluate(() => {
+          const obs = (window as any).__e2e_receipt_obs
+          obs.receiptDrops = 0
+          obs.appliedRises = 0
+        })
+        writeAck.hold()
+        await page.evaluate(([l, text]) => void window._item(l, true)!.write(text, ''), [LABEL, ORDINARY_EDITED] as const)
+        await expect
+          .poll(async () => {
+            const obs = await readReceiptObs()
+            return obs.receiptDrops >= 1 && obs.appliedRises >= 1
+          }, { timeout: 10_000 })
+          .toBe(true)
+        await expect.poll(serverText, { timeout: 10_000 }).toBe(ORDINARY_EDITED)
+        expect(await saveState(page, LABEL), `${layout}: ordinary write awaiting ack after page snapshot receipt`).toEqual({
+          saving: true,
+          savedText: INITIAL,
+        })
+        const heldReceiptAt = await page.evaluate(() => performance.now())
+        await expect
+          .poll(() => page.evaluate(t0 => performance.now() - t0 >= 800, heldReceiptAt), { timeout: 5_000 })
+          .toBe(true)
+        expect(await saveState(page, LABEL), `${layout}: still awaiting ack past old 500 ms grace`).toEqual({
+          saving: true,
+          savedText: INITIAL,
+        })
+        await expect(page.locator('.sync-sign'), `${layout}: ordinary held write stays silent past 500 ms`).toHaveCount(0)
+
+        const preReleaseDrops = (await readReceiptObs()).receiptDrops
+        writeAck.release()
+        await expect.poll(() => saveState(page, LABEL), { timeout: 10_000 }).toEqual({
+          saving: false,
+          savedText: ORDINARY_EDITED,
+        })
+        await expect
+          .poll(async () => (await readReceiptObs()).receiptDrops > preReleaseDrops, { timeout: 10_000 })
+          .toBe(true)
+        await expect.poll(() => page.evaluate(() => window._server_current), { timeout: 10_000 }).toBe(true)
+        await expect(page.locator('.sync-sign'), `${layout}: ordinary write settlement stays silent`).toHaveCount(0)
+        expect(await readSignTrace(), `${layout}: zero flashes or green across ordinary held write before runCleanWake`).toEqual({
+          greenTransitions: 0,
+          events: [],
+        })
 
         // 1. Held write ack through visible wait barrier -> zero early green -> release -> ONE green transition after both proofs
-        await resetGreenCount()
+        await resetSignTrace()
         writeAck.hold()
         await page.evaluate(([l, text]) => void window._item(l, true)!.write(text, ''), [LABEL, EDITED] as const)
         await expect.poll(serverText, { timeout: 10_000 }).toBe(EDITED)
-        expect(await saveState(page, LABEL), `${layout}: write awaiting ack`).toEqual({ saving: true, savedText: INITIAL })
+        expect(await saveState(page, LABEL), `${layout}: write awaiting ack`).toEqual({
+          saving: true,
+          savedText: ORDINARY_EDITED,
+        })
 
         await runCleanWake()
-        await expect(waitSignLabel, `${layout}: held write ack reaches visible Waiting for sync…`).toHaveText('Waiting for sync…', {
-          timeout: 4_000,
-        })
+        await expect(waitSignLabel, `${layout}: held write ack reaches visible Waiting for sync…`).toBeVisible({ timeout: 4_000 })
+        await expect(waitSignLabel, `${layout}: held write ack text`).toHaveText('Waiting for sync…', { timeout: 4_000 })
         expect(await readGreenCount(), `${layout}: zero early green while write ack is held`).toBe(0)
 
         writeAck.release()
         await expect.poll(() => saveState(page, LABEL), { timeout: 10_000 }).toEqual({ saving: false, savedText: EDITED })
         await expect.poll(() => page.evaluate(() => window._server_current), { timeout: 10_000 }).toBe(true)
-        await expect(greenSignLabel, `${layout}: releasing held write ack earns visible green`).toHaveText(/^Synced in (<1s|\d+[smh])$/, {
+        await expect(greenSignLabel, `${layout}: releasing held write ack earns visible green`).toBeVisible({ timeout: 5_000 })
+        await expect(greenSignLabel, `${layout}: releasing held write ack text`).toHaveText(/^Synced in (<1s|\d+[smh])$/, {
           timeout: 5_000,
         })
         await expect(page.locator('.sync-sign'), `${layout}: green expires cleanly after held write`).toHaveCount(0, { timeout: 5_000 })
         expect(await readGreenCount(), `${layout}: exactly one green transition after held write settles`).toBe(1)
 
         // 2. Opaque reload hold (moved out of retired green2 block) through visible wait barrier -> zero early green -> release -> ONE green transition
-        await resetGreenCount()
+        await resetSignTrace()
         await page.evaluate(() => {
           ;(window as any).__e2e_honest_release = (window as any)._hold_reload('e2e-honest-hold', 'hold')
         })
         await runCleanWake()
-        await expect(waitSignLabel, `${layout}: reload hold reaches visible Waiting for sync…`).toHaveText('Waiting for sync…', {
-          timeout: 4_000,
-        })
+        await expect(waitSignLabel, `${layout}: reload hold reaches visible Waiting for sync…`).toBeVisible({ timeout: 4_000 })
+        await expect(waitSignLabel, `${layout}: reload hold text`).toHaveText('Waiting for sync…', { timeout: 4_000 })
         expect(await readGreenCount(), `${layout}: zero early green while reload hold is active`).toBe(0)
 
         await page.evaluate(() => {
           ;(window as any).__e2e_honest_release?.()
           delete (window as any).__e2e_honest_release
         })
-        await expect(greenSignLabel, `${layout}: releasing reload hold earns visible green`).toHaveText(/^Synced in (<1s|\d+[smh])$/, {
+        await expect(greenSignLabel, `${layout}: releasing reload hold earns visible green`).toBeVisible({ timeout: 5_000 })
+        await expect(greenSignLabel, `${layout}: releasing reload hold text`).toHaveText(/^Synced in (<1s|\d+[smh])$/, {
           timeout: 5_000,
         })
         await expect(page.locator('.sync-sign'), `${layout}: green expires cleanly after reload hold`).toHaveCount(0, { timeout: 5_000 })
         expect(await readGreenCount(), `${layout}: exactly one green transition after reload hold releases`).toBe(1)
 
-        // 2b. Old Body (Page off) skipped-save round trip -> visible "An item has unsaved changes", zero early green,
-        //     and restoring saved text with skip_save releases immediately to ONE green transition
+        // 2b. Old Body (Page off) skipped-save round trip -> visible neutral .unsaved "Found unsaved item changes" without seconds,
+        //     zero green, local restoration on skip_save revert, clean expiry, zero late green, and unchanged server text
         if (layout === 'body') {
           const SKIP_SAVED = `${LABEL}\nunsaved skip_save edit`
-          await resetGreenCount()
+          await resetSignTrace()
           await page.evaluate(
             ([l, text]) => {
               const handle = window._item(l, true) as {
@@ -7305,13 +7425,12 @@ test('sync sign: honest endings across old Body (Page off) and Page layouts — 
           expect(await page.evaluate(l => window._item(l, true)?.text ?? '', LABEL)).toBe(SKIP_SAVED)
 
           await runCleanWake()
-          await expect(waitSignLabel, `${layout}: skip_save edit reaches visible item-unsaved bar`).toBeVisible({
-            timeout: 4_000,
-          })
-          await expect(waitSignLabel, `${layout}: skip_save edit shows An item has unsaved changes`).toHaveText(
-            'An item has unsaved changes',
+          await expect(unsavedSignLabel, `${layout}: skip_save edit shows visible .unsaved label`).toBeVisible({ timeout: 4_000 })
+          await expect(unsavedSignLabel, `${layout}: skip_save edit shows Found unsaved item changes`).toHaveText(
+            'Found unsaved item changes',
             { timeout: 4_000 },
           )
+          await expect(page.locator('.sync-sign.unsaved .sync-sign-elapsed'), `${layout}: skip_save unsaved has no seconds`).toHaveCount(0)
           expect(await readGreenCount(), `${layout}: zero early green while skip_save edit is unsaved`).toBe(0)
 
           await page.evaluate(
@@ -7323,18 +7442,151 @@ test('sync sign: honest endings across old Body (Page off) and Page layouts — 
             },
             [LABEL, EDITED] as const,
           )
-          await expect(greenSignLabel, `${layout}: skip_save revert earns visible green`).toBeVisible({
-            timeout: 5_000,
-          })
-          await expect(greenSignLabel, `${layout}: skip_save revert shows Synced in elapsed`).toHaveText(
-            /^Synced in (<1s|\d+[smh])$/,
-            { timeout: 5_000 },
+          expect(await page.evaluate(l => window._item(l, true)?.text ?? '', LABEL), `${layout}: skip_save revert restores local text`).toBe(
+            EDITED,
           )
-          await expect(page.locator('.sync-sign'), `${layout}: green expires cleanly after skip_save revert`).toHaveCount(0, {
+          expect(await saveState(page, LABEL), `${layout}: skip_save revert keeps item clean without writing`).toEqual({
+            saving: false,
+            savedText: EDITED,
+          })
+          await expect(page.locator('.sync-sign'), `${layout}: unsaved result expires cleanly after skip_save revert`).toHaveCount(0, {
             timeout: 5_000,
           })
-          expect(await readGreenCount(), `${layout}: exactly one green transition after skip_save revert`).toBe(1)
+          expect(await readGreenCount(), `${layout}: zero late green after skip_save revert`).toBe(0)
           expect(await serverText(), `${layout}: skip_save round trip never wrote to server`).toBe(EDITED)
+        }
+
+        // 2c. Both layouts (old Body with Page off AND Page): Create blank item, await ack + history, leave open,
+        //     earn clean wake green, type one real key while green -> immediate removal, wake with draft -> visible
+        //     neutral .unsaved without seconds, preserved value/focus/selection, expiry, and zero late green
+        {
+          const priorIds = await page.evaluate(() => (window.__items as any[]).map(it => it.id as string))
+          await focusMindbox(page)
+          await mindbox(page).fill('')
+          await page.locator('.header .editor .buttons .button.create').click()
+
+          let blankInfo: { id: string; savedId: string } | null = null
+          await expect
+            .poll(
+              async () => {
+                blankInfo = await page.evaluate(existing => {
+                  const found = (window.__items as any[]).find(
+                    it => !existing.includes(it.id) && it.editing === true && typeof it.savedId === 'string' && !it.saving && it.savedText === '',
+                  )
+                  return found ? { id: String(found.id), savedId: String(found.savedId) } : null
+                }, priorIds)
+                return blankInfo
+              },
+              { timeout: 15_000 },
+            )
+            .not.toBeNull()
+          const blankLocalId = blankInfo!.id
+          const blankSavedId = blankInfo!.savedId
+          createdIds.push(blankSavedId)
+          historyItemIds.push(blankSavedId)
+
+          // Await history doc on server AND settled current stream
+          await expect
+            .poll(async () => (await firestore().collection('history').where('item', '==', blankSavedId).get()).size, {
+              timeout: 15_000,
+            })
+            .toBeGreaterThanOrEqual(1)
+          await expect.poll(() => page.evaluate(() => window._server_current), { timeout: 10_000 }).toBe(true)
+
+          const blankTextarea = page.locator(`#textarea-${blankLocalId}`)
+          await expect(blankTextarea, `${layout}: blank item editor is visible`).toBeVisible({ timeout: 5_000 })
+          await expect(blankTextarea, `${layout}: blank item editor is focused`).toBeFocused({ timeout: 5_000 })
+          await expect(blankTextarea, `${layout}: blank item editor starts empty`).toHaveValue('')
+
+          // Clean wake with untouched open blank editor -> earns visible green
+          await resetSignTrace()
+          await runCleanWake()
+          await expect(greenSignLabel, `${layout}: clean wake with open blank editor earns visible green`).toBeVisible({ timeout: 5_000 })
+          await expect(greenSignLabel, `${layout}: clean wake green text`).toHaveText(/^Synced in (<1s|\d+[smh])$/, { timeout: 5_000 })
+          const greenSeenAt = await page.evaluate(() => performance.now())
+
+          // Type ONE real key while green is live -> checks real Svelte binding order and removes green immediately
+          await expect(blankTextarea, `${layout}: blank editor still focused before typing`).toBeFocused()
+          await page.keyboard.type('x')
+          await expect(page.locator('.sync-sign'), `${layout}: typing one key during live green removes green immediately`).toHaveCount(0, {
+            timeout: 1_500,
+          })
+          const clearElapsedMs = await page.evaluate(t0 => performance.now() - t0, greenSeenAt)
+          expect(clearElapsedMs, `${layout}: green cleared well before 2 s natural expiry`).toBeLessThan(1_200)
+
+          const readEditorState = () =>
+            blankTextarea.evaluate(el => {
+              const ta = el as HTMLTextAreaElement
+              return {
+                value: ta.value,
+                focused: document.activeElement === ta,
+                start: ta.selectionStart,
+                end: ta.selectionEnd,
+              }
+            })
+          expect(await readEditorState(), `${layout}: editor value/focus/selection after typing one key`).toEqual({
+            value: 'x',
+            focused: true,
+            start: 1,
+            end: 1,
+          })
+
+          // Wake with open draft -> brief neutral .unsaved without seconds, preserved value/focus/selection, expiry, no late green
+          await resetSignTrace()
+          await runCleanWake()
+          await expect(unsavedSignLabel, `${layout}: wake with open draft shows visible .unsaved label`).toBeVisible({ timeout: 4_000 })
+          await expect(unsavedSignLabel, `${layout}: wake with open draft text`).toHaveText('Found unsaved item changes', {
+            timeout: 4_000,
+          })
+          await expect(page.locator('.sync-sign.unsaved .sync-sign-elapsed'), `${layout}: .unsaved shows no seconds`).toHaveCount(0)
+          const unsavedBg = await page
+            .locator('.sync-sign.unsaved')
+            .evaluate(el => getComputedStyle(el).backgroundColor)
+          const uRgb = unsavedBg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/)
+          expect(uRgb, `${layout}: .unsaved bar has numeric rgb`).not.toBeNull()
+          expect(Math.abs(Number(uRgb![1]) - Number(uRgb![2])), `${layout}: .unsaved tint is neutral (R≈G)`).toBeLessThan(25)
+          expect(Math.abs(Number(uRgb![2]) - Number(uRgb![3])), `${layout}: .unsaved tint is neutral (G≈B)`).toBeLessThan(25)
+
+          expect(await readEditorState(), `${layout}: value/focus/selection preserved while .unsaved is visible`).toEqual({
+            value: 'x',
+            focused: true,
+            start: 1,
+            end: 1,
+          })
+          await expect(page.locator('.sync-sign'), `${layout}: .unsaved expires cleanly`).toHaveCount(0, { timeout: 5_000 })
+          expect(await readEditorState(), `${layout}: value/focus/selection preserved after .unsaved expiry`).toEqual({
+            value: 'x',
+            focused: true,
+            start: 1,
+            end: 1,
+          })
+
+          const draftTrace = await readSignTrace()
+          expect(draftTrace.greenTransitions, `${layout}: zero green transitions on wake with open draft`).toBe(0)
+          expect(
+            draftTrace.events.some(
+              ev => ev !== null && ev.cls.split(' ').includes('unsaved') && ev.label === 'Found unsaved item changes' && ev.elapsed === '',
+            ),
+            `${layout}: observer recorded neutral .unsaved without seconds`,
+          ).toBe(true)
+
+          // Revert via real Backspace and verify zero late green
+          await page.keyboard.press('Backspace')
+          await expect(blankTextarea, `${layout}: Backspace reverts draft to empty`).toHaveValue('')
+          await expect(page.locator('.sync-sign'), `${layout}: reverting open draft stays silent`).toHaveCount(0)
+          expect(await readGreenCount(), `${layout}: zero late green after Backspace revert`).toBe(0)
+
+          // Remove blank test item via server delete so Step 3 starts with zero open drafts
+          await firestore().collection('items').doc(blankSavedId).delete()
+          await expect
+            .poll(
+              () => page.evaluate(sid => !(window.__items as any[]).some(it => it.savedId === sid), blankSavedId),
+              { timeout: 10_000 },
+            )
+            .toBe(true)
+          await expect.poll(() => page.evaluate(() => window._server_current), { timeout: 10_000 }).toBe(true)
+          await focusMindbox(page)
+          await mindbox(page).fill('')
         }
 
         // 3. Controlled failure (permission-denied wake refusal) through dismissal -> red Sync check failed, fixed stack parent,
@@ -7405,6 +7657,14 @@ test('sync sign: honest endings across old Body (Page off) and Page layouts — 
       await firestore().collection('items').doc(id).delete().catch(() => {
         refusedDeletes++
       })
+    }
+    for (const itemId of historyItemIds) {
+      const snaps = await firestore().collection('history').where('item', '==', itemId).get().catch(() => null)
+      if (snaps) {
+        for (const docSnap of snaps.docs) {
+          await docSnap.ref.delete().catch(() => {})
+        }
+      }
     }
   }
   expect(refusedDeletes, 'cleanup deletes accepted').toBe(0)
@@ -7562,10 +7822,12 @@ test('sync sign: keyboard dismiss with visible focus, press spanning tick vs esc
         await page.waitForTimeout(3_100)
         await expect(page.locator('.sync-sign'), `${layout}: dismissed waiting stays hidden past 3 s yellow`).toHaveCount(0)
         await page.evaluate(() => void (window as any).__e2e_reject_first({ code: 'unavailable' }))
+        const orangeBackLabel = page.locator('.sync-sign.rejected:not(.warn):not(.checking):not(.failed) .sync-sign-label')
+        await expect(orangeBackLabel, `${layout}: orange rejection brings dismissed bar back (visible)`).toBeVisible({ timeout: 5_000 })
         await expect(
-          page.locator('.sync-sign.rejected:not(.warn):not(.checking):not(.failed) .sync-sign-label'),
+          orangeBackLabel,
           `${layout}: orange rejection brings dismissed bar back`
-        ).toHaveText('Waiting for sync…', { timeout: 5_000 })
+        ).toHaveText('Sync check unsuccessful', { timeout: 5_000 })
         await expect(page.locator('.sync-sign.rejected .sync-sign-elapsed')).toHaveText(/^ \d+s$/)
         await page.mouse.click(dismBox.x + dismBox.width / 2, dismBox.y + dismBox.height / 2)
         await expect(page.locator('.sync-sign')).toHaveCount(0, { timeout: 5_000 })
@@ -7601,16 +7863,18 @@ test('sync sign: keyboard dismiss with visible focus, press spanning tick vs esc
         await page.mouse.move(clearPt.x, clearPt.y)
         await page.mouse.down()
         await page.evaluate(() => void (window as any).__e2e_reject_first({ code: 'unavailable' }))
+        const orangePressLabel = page.locator('.sync-sign.rejected:not(.warn):not(.checking):not(.failed) .sync-sign-label')
+        await expect(orangePressLabel, `${layout}: rejects to orange during press (visible)`).toBeVisible({ timeout: 3_500 })
         await expect(
-          page.locator('.sync-sign.rejected:not(.warn):not(.checking):not(.failed) .sync-sign-label'),
+          orangePressLabel,
           `${layout}: rejects to orange during press`
-        ).toHaveText('Waiting for sync…', { timeout: 3_500 })
+        ).toHaveText('Sync check unsuccessful', { timeout: 3_500 })
         await page.mouse.up()
         await page.waitForTimeout(200)
         await expect(
           page.locator('.sync-sign.rejected .sync-sign-label'),
           `${layout}: press started on neutral waiting does NOT dismiss replacement orange bar`
-        ).toHaveText('Waiting for sync…')
+        ).toHaveText('Sync check unsuccessful')
         await expect(mindbox(page), `${layout}: press spanning rejection did not clear draft`).toHaveValue('keep draft')
 
         // 3d. Press spanning waiting -> red terminal failure (permission-denied) over covered Clear:

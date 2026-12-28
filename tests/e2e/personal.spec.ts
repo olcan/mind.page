@@ -6115,8 +6115,7 @@ test('first hidden store save rejected as unavailable retries automatically on r
       clearTimeout(offlineTimer)
     }
     await expect.poll(() => page.evaluate(() => window._server_current), { timeout: 5_000 }).toBe(false)
-    await expect(page.locator('.sync-sign:not(.rejected):not(.checked):not(.stopped)'), 'sign warns when Listen drops without browser offline event').toBeVisible({ timeout: 5_000 })
-    await expect(page.locator('.sync-sign .sync-sign-label')).toHaveText('Waiting for sync…')
+    await expect(page.locator('.sync-sign'), 'transient Listen loss stays quiet before 10 s without browser offline event').toHaveCount(0)
 
     // First save of the hidden store while confirmation cannot reach the server.
     await page.evaluate(l => void (window._item(l)!.global_store.v = 42), label)
