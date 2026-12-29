@@ -5367,3 +5367,715 @@ test('shift recorder: event wiring and visible-reference survival in Body and Pa
     await cleanupAccount(adminSnapshot)
   }
 })
+
+test('Body partial-list row anchor keeps surviving row steady across rebuilds while leaving controls and Page layout untouched', async ({
+  browser,
+  browserName,
+}) => {
+  test.setTimeout(180_000)
+  const adminSnapshot = await snapshotAccount(ADMIN.uid)
+  let settling = false
+  const pageErrors: string[] = []
+  const isAbort = makeWebKitAbortFilter(browserName, () => settling)
+  const ctx = await browser.newContext({ viewport: { width: 430, height: 844 }, hasTouch: true })
+  const page = await ctx.newPage()
+  page.on('pageerror', err => void (!isAbort(err) && pageErrors.push(err.message)))
+  const cdp = browserName === 'chromium' ? await ctx.newCDPSession(page) : null
+
+  type RowAnchorItem = {
+    id: string
+    saved_id?: string
+    text: string
+    _global_store: { _todoer?: Record<string, unknown> }
+    write: (t: string, m: string) => void
+    save_global_store: (opts?: Record<string, unknown>) => void
+    eval: (code: string) => unknown
+  }
+  type ScrollSpyState = {
+    writesAtRender: number[]
+    writesAfterRender: number[]
+    docElWrites: number[]
+    afterFired: boolean
+    cleanup: () => void
+  }
+  type RowAnchorWin = {
+    _todoer_after_render?: ((wg?: Element) => void) | undefined
+    _body_row_anchor_ready?: () => boolean
+    _history_update_pending?: boolean
+    _popstate_scroll_pending?: boolean
+    _editor_change_pending?: boolean
+    _history_index: number
+    _item: (ref: string, silent?: boolean) => RowAnchorItem | null
+    __raSpy?: ScrollSpyState
+  }
+  type FrameSnap = {
+    anchorTop: number | null
+    nextTop: number | null
+    scrollTop: number
+    vpOffsetTop: number
+    vpHeight: number
+    vpScale: number
+    rowCount: number
+    anchorIdx: number
+    anchorUnique: boolean
+    nextUnique: boolean
+    listHeight: number
+    listTop: number
+    listBottom: number
+    headBottom: number | null
+  }
+  type SampleResult = {
+    before: FrameSnap
+    after: FrameSnap
+    f1: FrameSnap
+    f2: FrameSnap
+    f3: FrameSnap
+    settle: FrameSnap
+    writesAtRender: number[]
+    writesAfterRender: number[]
+    docElWrites: number[]
+  }
+  type Action = 'insert_above' | 'remove_above' | 'insert_below' | 'cross_anchor'
+
+  const MAIN_WIDGET_SEL = '.column:not(.hidden):not(.multi-column) .super-container:not(.hidden) .todoer-widget'
+
+  const installScrollSpy = () =>
+    page.evaluate(() => {
+      const w = window as unknown as RowAnchorWin
+      w.__raSpy?.cleanup()
+      const proto = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop')
+        ? Element.prototype
+        : HTMLElement.prototype
+      const desc = Object.getOwnPropertyDescriptor(proto, 'scrollTop')!
+      const docEl = document.scrollingElement
+      const state: ScrollSpyState = {
+        writesAtRender: [],
+        writesAfterRender: [],
+        docElWrites: [],
+        afterFired: false,
+        cleanup: () => {
+          delete (document.body as unknown as Record<string, unknown>).scrollTop
+          if (docEl && docEl !== document.body) delete (docEl as unknown as Record<string, unknown>).scrollTop
+          delete w._todoer_after_render
+          delete w.__raSpy
+        },
+      }
+      Object.defineProperty(document.body, 'scrollTop', {
+        configurable: true,
+        get() { return desc.get!.call(this) },
+        set(v: number) {
+          const prev = desc.get!.call(this) as number
+          ;(state.afterFired ? state.writesAfterRender : state.writesAtRender).push(Math.round((v - prev) * 100) / 100)
+          desc.set!.call(this, v)
+        },
+      })
+      if (docEl && docEl !== document.body) {
+        Object.defineProperty(docEl, 'scrollTop', {
+          configurable: true,
+          get() { return desc.get!.call(this) },
+          set(v: number) {
+            const prev = desc.get!.call(this) as number
+            state.docElWrites.push(Math.round((v - prev) * 100) / 100)
+            desc.set!.call(this, v)
+          },
+        })
+      }
+      w.__raSpy = state
+    })
+
+  const cleanupScrollSpy = () =>
+    page.evaluate(() => {
+      ;(window as unknown as RowAnchorWin).__raSpy?.cleanup()
+    })
+
+  const waitStableFrames = async (n = 2) => {
+    const settled = await page.evaluate(
+      count =>
+        new Promise<boolean>(resolve => {
+          const scroller = () => window._scroller?.() ?? document.body
+          let stable = 0
+          let prevS = scroller().scrollTop
+          let prevH = window.visualViewport?.height ?? window.innerHeight
+          let prevOff = window.visualViewport?.offsetTop ?? 0
+          let guard = 0
+          const step = () => {
+            guard++
+            const s = scroller().scrollTop
+            const h = window.visualViewport?.height ?? window.innerHeight
+            const off = window.visualViewport?.offsetTop ?? 0
+            if (Math.abs(s - prevS) < 0.5 && Math.abs(h - prevH) < 0.5 && Math.abs(off - prevOff) < 0.5) stable++
+            else stable = 0
+            prevS = s
+            prevH = h
+            prevOff = off
+            if (stable >= count) resolve(true)
+            else if (guard >= 30) resolve(false)
+            else requestAnimationFrame(step)
+          }
+          requestAnimationFrame(step)
+        }),
+      n,
+    )
+    expect(settled, `scroll and viewport settled within 30 frames (${n} stable frames)`).toBe(true)
+  }
+
+  const waitRowAnchorReady = async (mode: 'body' | 'page') => {
+    await expect
+      .poll(
+        () =>
+          page.evaluate(m => {
+            const w = window as unknown as RowAnchorWin
+            if (m === 'body') return w._body_row_anchor_ready?.() === true && !w._history_update_pending
+            return (
+              w._body_row_anchor_ready?.() === false &&
+              !w._history_update_pending &&
+              !w._popstate_scroll_pending &&
+              !w._editor_change_pending
+            )
+          }, mode),
+        { timeout: 15_000 },
+      )
+      .toBe(true)
+    await waitStableFrames(2)
+  }
+
+  const positionPartialList = async (mode: 'body' | 'page', targetIdx = 6, clipPx = 10) => {
+    const pos = await page.evaluate(
+      ({ sel, idx, clip }) => {
+        const list = document.querySelector<HTMLElement>(`${sel} > .list`)
+        const scroller = window._scroller?.() ?? document.body
+        if (!list) return null
+        const rows = Array.from(list.children).filter(
+          (e): e is HTMLElement => e.classList.contains('list-item-container') && !!e.getAttribute('data-id'),
+        )
+        if (rows.length <= idx + 1) return null
+        const target = rows[idx]
+        const next = rows[idx + 1]
+        const r = target.getBoundingClientRect()
+        window._scroll_to?.(Math.max((window._page_top?.() ?? 0) + 40, scroller.scrollTop + r.top + clip))
+        return { anchorId: target.getAttribute('data-id')!, nextId: next.getAttribute('data-id')! }
+      },
+      { sel: MAIN_WIDGET_SEL, idx: targetIdx, clip: clipPx },
+    )
+    expect(pos, `${mode}: positioned partial list`).toBeTruthy()
+    await waitRowAnchorReady(mode)
+    const verify = await page.evaluate(
+      ({ sel, anchorId }) => {
+        const list = document.querySelector<HTMLElement>(`${sel} > .list`)
+        if (!list) return null
+        const vv = window.visualViewport
+        const vpTop = vv?.offsetTop ?? 0
+        const lr = list.getBoundingClientRect()
+        const rows = Array.from(list.children).filter(
+          (e): e is HTMLElement => e.classList.contains('list-item-container') && !!e.getAttribute('data-id'),
+        )
+        const ids = rows.map(e => e.getAttribute('data-id')!)
+        const topmost = rows.find(e => {
+          const r = e.getBoundingClientRect()
+          return r.height > 0 && r.width > 0 && r.bottom > vpTop
+        })
+        const tr = topmost?.getBoundingClientRect()
+        return {
+          listCrossesTop: lr.top < vpTop && lr.bottom > vpTop,
+          topmostId: topmost?.getAttribute('data-id') ?? null,
+          clipped: !!tr && tr.top < vpTop && tr.bottom > vpTop,
+          unique: ids.filter(id => id === anchorId).length === 1,
+          vpScale: vv?.scale ?? 1,
+          vpOffsetTop: vpTop,
+        }
+      },
+      { sel: MAIN_WIDGET_SEL, anchorId: pos!.anchorId },
+    )
+    expect(verify, `${mode}: anchor geometry verified`).toBeTruthy()
+    expect(verify!.listCrossesTop, `${mode}: .list crosses visible top`).toBe(true)
+    expect(verify!.topmostId, `${mode}: actual unique topmost intersecting row matches target`).toBe(pos!.anchorId)
+    expect(verify!.clipped, `${mode}: topmost intersecting row is clipped at visible top`).toBe(true)
+    expect(verify!.unique, `${mode}: anchor data-id is unique`).toBe(true)
+    expect(Math.abs(verify!.vpScale - 1), `${mode}: unzoomed viewport`).toBeLessThan(0.01)
+    expect(Math.abs(verify!.vpOffsetTop), `${mode}: zero visualViewport offsetTop`).toBeLessThan(1)
+    return pos!
+  }
+
+  const runRebuildSample = async (anchorId: string, nextId: string, action: Action): Promise<SampleResult> => {
+    await installScrollSpy()
+    try {
+      return await page.evaluate(
+        ({ sel, aId, nId, act }) =>
+          new Promise<SampleResult>((resolve, reject) => {
+            const w = window as unknown as RowAnchorWin
+            const spy = w.__raSpy!
+            const scroller = () => window._scroller?.() ?? document.body
+            const mainWidget = document.querySelector<HTMLElement>(sel)
+            const snap = (): FrameSnap => {
+              const list = mainWidget?.querySelector<HTMLElement>(':scope > .list')
+              const vv = window.visualViewport
+              const vpOffsetTop = vv?.offsetTop ?? 0
+              const vpHeight = vv?.height ?? window.innerHeight
+              const vpScale = vv?.scale ?? 1
+              const rows = list
+                ? Array.from(list.children).filter(
+                    (e): e is HTMLElement => e.classList.contains('list-item-container') && !!e.getAttribute('data-id'),
+                  )
+                : []
+              const ids = rows.map(e => e.getAttribute('data-id')!)
+              const aIdx = ids.indexOf(aId)
+              const aUnique = aIdx >= 0 && ids.lastIndexOf(aId) === aIdx
+              const nIdx = ids.indexOf(nId)
+              const nUnique = nIdx >= 0 && ids.lastIndexOf(nId) === nIdx
+              const aTopRaw = aUnique ? rows[aIdx].getBoundingClientRect().top - vpOffsetTop : null
+              const nTopRaw = nUnique ? rows[nIdx].getBoundingClientRect().top - vpOffsetTop : null
+              const lr = list?.getBoundingClientRect()
+              const hr = rows[0]?.getBoundingClientRect()
+              return {
+                anchorTop: aTopRaw != null && Number.isFinite(aTopRaw) ? aTopRaw : null,
+                nextTop: nTopRaw != null && Number.isFinite(nTopRaw) ? nTopRaw : null,
+                scrollTop: scroller().scrollTop,
+                vpOffsetTop,
+                vpHeight,
+                vpScale,
+                rowCount: rows.length,
+                anchorIdx: aIdx,
+                anchorUnique: aUnique,
+                nextUnique: nUnique,
+                listHeight: lr?.height ?? 0,
+                listTop: (lr?.top ?? 0) - vpOffsetTop,
+                listBottom: (lr?.bottom ?? 0) - vpOffsetTop,
+                headBottom: hr ? hr.bottom - vpOffsetTop : null,
+              }
+            }
+
+            const before = snap()
+            const matchesExpectedChange = (afterSnap: FrameSnap): boolean => {
+              if (act === 'insert_above') return afterSnap.rowCount === before.rowCount + 1 && afterSnap.anchorIdx === before.anchorIdx + 1
+              if (act === 'remove_above') return afterSnap.rowCount === before.rowCount - 1 && afterSnap.anchorIdx === before.anchorIdx - 1
+              if (act === 'insert_below') return afterSnap.rowCount === before.rowCount + 1 && afterSnap.anchorIdx === before.anchorIdx
+              return afterSnap.rowCount === before.rowCount && afterSnap.anchorIdx === before.anchorIdx + 1
+            }
+
+            const timer = setTimeout(() => {
+              spy.cleanup()
+              reject(new Error(`timed out waiting for _todoer_after_render on ${act}`))
+            }, 15_000)
+
+            w._todoer_after_render = (wg?: Element) => {
+              if (!mainWidget || wg !== mainWidget) return
+              if (spy.afterFired) return
+              const after = snap()
+              if (!matchesExpectedChange(after)) return
+              spy.afterFired = true
+              clearTimeout(timer)
+              requestAnimationFrame(() => {
+                const f1 = snap()
+                requestAnimationFrame(() => {
+                  const f2 = snap()
+                  requestAnimationFrame(() => {
+                    const f3 = snap()
+                    setTimeout(() => {
+                      requestAnimationFrame(() => {
+                        const settle = snap()
+                        const res: SampleResult = {
+                          before,
+                          after,
+                          f1,
+                          f2,
+                          f3,
+                          settle,
+                          writesAtRender: [...spy.writesAtRender],
+                          writesAfterRender: [...spy.writesAfterRender],
+                          docElWrites: [...spy.docElWrites],
+                        }
+                        spy.cleanup()
+                        resolve(res)
+                      })
+                    }, 150)
+                  })
+                })
+              })
+            }
+
+            try {
+              const pinnedId = mainWidget?.closest('.super-container')?.id.slice(16) ?? ''
+              const pinItem = pinnedId ? w._item(pinnedId, true) : null
+              if (!pinItem) throw new Error('pinned todoer item not found')
+              const gs = (pinItem._global_store._todoer ??= {})
+              const curStored = String(gs['#todo'] ?? '')
+                .split(',')
+                .filter(Boolean)
+
+              if (act === 'insert_above') {
+                const above = w._item('#ra_above', true)!
+                gs['#todo'] = curStored.filter(id => id !== above.saved_id && id !== above.id).join(',')
+                above.write(above.text.replace('#note', '#todo'), '')
+              } else if (act === 'remove_above') {
+                const above = w._item('#ra_above', true)!
+                above.write(above.text.replace('#todo', '#note'), '')
+              } else if (act === 'insert_below') {
+                const below = w._item('#ra_below', true)!
+                const sid = below.saved_id ?? below.id
+                gs['#todo'] = [...curStored.filter(id => id !== sid), sid].join(',')
+                below.write(below.text.replace('#note', '#todo'), '')
+              } else {
+                const mover = w._item('#ra_t13', true)!
+                const sid = mover.saved_id ?? mover.id
+                gs['#todo'] = [sid, ...curStored.filter(id => id !== sid)].join(',')
+                w._item('#todoer', true)!.eval('_rerender_todoer_widgets()')
+              }
+            } catch (err) {
+              clearTimeout(timer)
+              spy.cleanup()
+              reject(err)
+            }
+          }),
+        { sel: MAIN_WIDGET_SEL, aId: anchorId, nId: nextId, act: action },
+      )
+    } finally {
+      await cleanupScrollSpy()
+    }
+  }
+
+  const namedFramesOf = (s: SampleResult) =>
+    [
+      ['after', s.after],
+      ['f1', s.f1],
+      ['f2', s.f2],
+      ['f3', s.f3],
+      ['settle', s.settle],
+    ] as const
+
+  const deltas = (s: SampleResult) => {
+    const r = (v: number | null) => (v == null ? null : Math.round(v * 100) / 100)
+    const frames = namedFramesOf(s).map(([, f]) => f)
+    return {
+      dAnchor: frames.map(f => (f.anchorTop == null || s.before.anchorTop == null ? null : r(f.anchorTop - s.before.anchorTop))),
+      dNext: frames.map(f => (f.nextTop == null || s.before.nextTop == null ? null : r(f.nextTop - s.before.nextTop))),
+      ds: frames.map(f => r(f.scrollTop - s.before.scrollTop)),
+      dw: r(s.after.listHeight - s.before.listHeight),
+      writesAtRender: s.writesAtRender,
+      writesAfterRender: s.writesAfterRender,
+      docElWrites: s.docElWrites,
+    }
+  }
+
+  const assertViewportAndRows = (s: SampleResult, label: string, steadyPx?: number) => {
+    for (const [k, f] of [['before', s.before] as const, ...namedFramesOf(s)]) {
+      expect(Math.abs(f.vpScale - 1), `${label} ${k}: vpScale steady`).toBeLessThan(0.01)
+      expect(Math.abs(f.vpOffsetTop), `${label} ${k}: vpOffsetTop zero`).toBeLessThan(1)
+      expect(Math.abs(f.vpHeight - s.before.vpHeight), `${label} ${k}: vpHeight steady`).toBeLessThanOrEqual(1)
+      expect(f.anchorUnique, `${label} ${k}: anchor row present exactly once`).toBe(true)
+      expect(f.nextUnique, `${label} ${k}: next row present exactly once`).toBe(true)
+      expect(typeof f.anchorTop === 'number' && Number.isFinite(f.anchorTop), `${label} ${k}: finite anchorTop`).toBe(true)
+      expect(typeof f.nextTop === 'number' && Number.isFinite(f.nextTop), `${label} ${k}: finite nextTop`).toBe(true)
+    }
+    if (steadyPx !== undefined) {
+      for (const [k, f] of namedFramesOf(s)) {
+        expect(Math.abs((f.anchorTop as number) - (s.before.anchorTop as number)), `${label} ${k}: anchor stayed within ${steadyPx} px`).toBeLessThanOrEqual(steadyPx)
+        expect(Math.abs((f.nextTop as number) - (s.before.nextTop as number)), `${label} ${k}: next visible row stayed within ${steadyPx} px`).toBeLessThanOrEqual(steadyPx)
+      }
+    }
+  }
+
+  const assertSignedHold = (s: SampleResult, label: string, sign: 1 | -1) => {
+    const d = deltas(s)
+    assertViewportAndRows(s, label, 1.5)
+    expect(s.after.rowCount, `${label}: row count delta ${sign}`).toBe(s.before.rowCount + sign)
+    expect(s.after.anchorIdx, `${label}: anchor index delta ${sign}`).toBe(s.before.anchorIdx + sign)
+    expect(sign * (s.after.listHeight - s.before.listHeight), `${label}: list height changed`).toBeGreaterThan(15)
+    const offscreenEdge = sign === 1 ? s.after.headBottom : s.before.headBottom
+    expect(typeof offscreenEdge === 'number' && offscreenEdge < 0, `${label}: head row offscreen above`).toBe(true)
+    expect(s.writesAtRender.length, `${label}: single synchronous scrollTop write`).toBe(1)
+    expect(sign * s.writesAtRender[0], `${label}: write matches sign`).toBeGreaterThan(15)
+    expect(s.writesAfterRender, `${label}: zero second correction writes`).toEqual([])
+    for (const dsVal of d.ds.slice(1)) {
+      expect(Math.abs(dsVal! - d.ds[0]!), `${label}: scroll steady across frames and settle`).toBeLessThanOrEqual(1)
+    }
+    return d
+  }
+
+  const assertZeroWrites = (s: SampleResult, label: string, { checkDocEl = false, steady = false } = {}) => {
+    assertViewportAndRows(s, label, steady ? 1.5 : undefined)
+    expect(s.writesAtRender, `${label}: zero body.scrollTop writes`).toEqual([])
+    expect(s.writesAfterRender, `${label}: zero later body writes`).toEqual([])
+    if (checkDocEl) expect(s.docElWrites, `${label}: zero scrollingElement.scrollTop manual writes`).toEqual([])
+    return deltas(s)
+  }
+
+  const syncStoredOrder = async (order: string[] | null) => {
+    const out = await page.evaluate(
+      ({ sel, ord }) => {
+        const w = window as unknown as RowAnchorWin
+        const targetOrder =
+          ord ??
+          Array.from({ length: 18 }, (_, i) => {
+            const it = w._item(`#ra_t${String(i + 1).padStart(2, '0')}`, true)!
+            return it.saved_id ?? it.id
+          })
+        for (const lbl of ['#ra_above', '#ra_below']) {
+          const it = w._item(lbl, true)!
+          if (it.text.includes('#todo')) it.write(it.text.replace('#todo', '#note'), '')
+        }
+        const pinnedId = document.querySelector(sel)?.closest('.super-container')?.id.slice(16) ?? ''
+        const pinItem = w._item(pinnedId, true)!
+        ;(pinItem._global_store._todoer ??= {})['#todo'] = targetOrder.join(',')
+        pinItem.save_global_store({ invalidate_elem_cache: false })
+        w._item('#todoer', true)!.eval('_rerender_todoer_widgets()')
+        return targetOrder
+      },
+      { sel: MAIN_WIDGET_SEL, ord: order },
+    )
+    await expect(page.locator('.todoer-widget').first().locator('.list > .list-item-container')).toHaveCount(18, {
+      timeout: 15_000,
+    })
+    await waitAllSaved(page)
+    return out
+  }
+
+  try {
+    await prepareAdminPersonal(page, '/')
+    expect(await install(page, 'todoer'), '/_install todoer').toBeNull()
+    await waitAllSaved(page)
+    settling = true
+    await page.reload()
+    await waitForApp(page)
+    settling = false
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    await expect.poll(() => page.evaluate(() => window.__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+
+    await page.evaluate(() => (window._item('#todoer') as unknown as { eval: (s: string) => void }).eval('create_pinned_item()'))
+    await expect.poll(() => page.locator('.todoer-widget').count(), { timeout: 30_000 }).toBeGreaterThanOrEqual(1)
+    await waitAllSaved(page)
+
+    const notes: string[] = []
+    for (let i = 12; i >= 1; i--) {
+      const idx = String(i).padStart(2, '0')
+      const lines = Array.from({ length: 6 }, (_, l) => `Line ${l + 1} of row anchor filler ${idx}.`).join('\n')
+      notes.push(`#ra_fill_${idx}\n${lines}`)
+    }
+    notes.push('#ra_above\n#note offscreen head toggle item')
+    notes.push('#ra_below\n#note tail toggle item below anchor')
+    for (let i = 18; i >= 1; i--) {
+      const idx = String(i).padStart(2, '0')
+      notes.push(`#ra_t${idx}\n#todo standing task ${idx}`)
+    }
+    await page.evaluate(async texts => {
+      for (const t of texts) {
+        window._create(t)
+        await new Promise(r => setTimeout(r, 5))
+      }
+    }, notes)
+    await waitAllSaved(page)
+    await revealAllItems(page, '#ra_fill_12')
+    const baseOrder = await syncStoredOrder(null)
+
+    // ---- Phase 1: OLD Body layout (page layout off) ----
+    const bodyLayout = await page.evaluate(() => [
+      window._scroller_mode,
+      document.documentElement.dataset.scroller ?? null,
+    ])
+    expect(bodyLayout, 'Phase 1 runs in OLD Body layout').toEqual(['body', null])
+
+    const posBody = await positionPartialList('body', 6, 10)
+
+    // 1a. Insert offscreen above clipped anchor (+ sign)
+    const bodyIns = await runRebuildSample(posBody.anchorId, posBody.nextId, 'insert_above')
+    console.log(`[row_anchor][${browserName}][body][insert_above] ${JSON.stringify(deltas(bodyIns))}`)
+    assertSignedHold(bodyIns, 'body insert_above', 1)
+
+    // 1b. Remove offscreen above clipped anchor (- sign)
+    await waitRowAnchorReady('body')
+    const bodyRem = await runRebuildSample(posBody.anchorId, posBody.nextId, 'remove_above')
+    console.log(`[row_anchor][${browserName}][body][remove_above] ${JSON.stringify(deltas(bodyRem))}`)
+    assertSignedHold(bodyRem, 'body remove_above', -1)
+
+    // 1c. Below-anchor control: tail growth produces zero manual writes and steady rows
+    await waitRowAnchorReady('body')
+    const bodyBelow = await runRebuildSample(posBody.anchorId, posBody.nextId, 'insert_below')
+    console.log(`[row_anchor][${browserName}][body][insert_below] ${JSON.stringify(deltas(bodyBelow))}`)
+    assertZeroWrites(bodyBelow, 'body insert_below', { steady: true })
+    expect(bodyBelow.after.rowCount, 'body insert_below: row count +1').toBe(bodyBelow.before.rowCount + 1)
+    expect(bodyBelow.after.anchorIdx, 'body insert_below: anchor index unchanged').toBe(bodyBelow.before.anchorIdx)
+    expect(bodyBelow.after.listHeight - bodyBelow.before.listHeight, 'body insert_below: list grew').toBeGreaterThan(15)
+    await syncStoredOrder(baseOrder)
+    await positionPartialList('body', 6, 10)
+
+    // 1d. Cross-anchor control: survivor crossing from below anchor to head produces zero writes
+    const bodyCross = await runRebuildSample(posBody.anchorId, posBody.nextId, 'cross_anchor')
+    const bodyCrossD = assertZeroWrites(bodyCross, 'body cross_anchor')
+    console.log(`[row_anchor][${browserName}][body][cross_anchor] ${JSON.stringify(bodyCrossD)}`)
+    expect(bodyCross.after.rowCount, 'body cross_anchor: row count unchanged').toBe(bodyCross.before.rowCount)
+    expect(bodyCross.after.anchorIdx, 'body cross_anchor: anchor shifted down by 1 slot').toBe(bodyCross.before.anchorIdx + 1)
+    expect(bodyCrossD.dAnchor[0], 'body cross_anchor: ordinary reorder moved anchor naturally').toBeGreaterThan(15)
+    await syncStoredOrder(baseOrder)
+    await positionPartialList('body', 6, 10)
+
+    // 1e. Focused field guard: focused MindBox textarea yields (zero manual writes)
+    await page.evaluate(() => { document.getElementById('textarea-mindbox')?.focus({ preventScroll: true }) })
+    expect(await page.evaluate(() => document.activeElement?.tagName), 'focused textarea').toBe('TEXTAREA')
+    const bodyField = await runRebuildSample(posBody.anchorId, posBody.nextId, 'insert_above')
+    console.log(`[row_anchor][${browserName}][body][focused_field] ${JSON.stringify(assertZeroWrites(bodyField, 'body focused_field'))}`)
+    expect(bodyField.after.rowCount, 'body focused_field: rebuild ran').toBe(bodyField.before.rowCount + 1)
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+    await syncStoredOrder(baseOrder)
+    await positionPartialList('body', 6, 10)
+
+    // 1f. Active touch guard: finger down below the list yields (zero manual writes)
+    const touchY = await page.evaluate(sel => {
+      const lb = document.querySelector<HTMLElement>(`${sel} > .list`)?.getBoundingClientRect().bottom ?? 350
+      return Math.min(window.innerHeight - 40, Math.max(400, Math.round(lb + 40)))
+    }, MAIN_WIDGET_SEL)
+    if (cdp) {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 215, y: touchY, id: 1 }] })
+    } else {
+      await page.evaluate(y => {
+        const ts = new Event('touchstart', { bubbles: true, cancelable: true })
+        Object.defineProperty(ts, 'touches', { value: [{ identifier: 1, clientX: 215, clientY: y }] })
+        window.dispatchEvent(ts)
+      }, touchY)
+    }
+    expect(
+      await page.evaluate(() => (window as unknown as RowAnchorWin)._body_row_anchor_ready?.()),
+      'body active_touch: route check reports not ready under finger',
+    ).toBe(false)
+    const bodyTouch = await runRebuildSample(posBody.anchorId, posBody.nextId, 'insert_above')
+    console.log(`[row_anchor][${browserName}][body][active_touch] ${JSON.stringify(assertZeroWrites(bodyTouch, 'body active_touch'))}`)
+    expect(bodyTouch.after.rowCount, 'body active_touch: rebuild ran').toBe(bodyTouch.before.rowCount + 1)
+    if (cdp) {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    } else {
+      await page.evaluate(() => {
+        const te = new Event('touchend', { bubbles: true, cancelable: true })
+        Object.defineProperty(te, 'touches', { value: [] })
+        window.dispatchEvent(te)
+      })
+    }
+    await syncStoredOrder(baseOrder)
+    await positionPartialList('body', 6, 10)
+
+    // 1g. Real Back restoration: 19-row target-widget rebuild during live history.back() yields and Back restores saved scroll
+    const entry0 = await page.evaluate(() => ({
+      idx: (window as unknown as RowAnchorWin)._history_index,
+      scroll: document.body.scrollTop,
+    }))
+    await page.keyboard.press('Control+Alt+ArrowUp')
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as RowAnchorWin)._history_index), { timeout: 10_000 })
+      .toBe(entry0.idx + 1)
+    await waitRowAnchorReady('body')
+    await page.evaluate(y => window._scroll_to?.(y), entry0.scroll + 52)
+    await waitRowAnchorReady('body')
+
+    await installScrollSpy()
+    const backRes = await (async () => {
+      try {
+        return await page.evaluate(
+          sel =>
+            new Promise<{
+              renders: { popPending: boolean; ready: boolean; rowCount: number; writes: number[] }[]
+              finalIdx: number
+              finalScroll: number
+              rowCount: number
+            }>((resolve, reject) => {
+              const w = window as unknown as RowAnchorWin
+              const spy = w.__raSpy!
+              const mainWidget = document.querySelector<HTMLElement>(sel)
+              const renders: { popPending: boolean; ready: boolean; rowCount: number; writes: number[] }[] = []
+              const onPop = () => {
+                window.removeEventListener('popstate', onPop)
+                const pinnedId = mainWidget?.closest('.super-container')?.id.slice(16) ?? ''
+                const pinItem = w._item(pinnedId, true)!
+                const above = w._item('#ra_above', true)!
+                const gs = (pinItem._global_store._todoer ??= {})
+                gs['#todo'] = String(gs['#todo'] ?? '')
+                  .split(',')
+                  .filter(id => id && id !== above.saved_id && id !== above.id)
+                  .join(',')
+                above.write(above.text.replace('#note', '#todo'), '')
+                w._item('#todoer', true)!.eval('_rerender_todoer_widgets()')
+                const waitDone = () => {
+                  if (w._popstate_scroll_pending) return void requestAnimationFrame(waitDone)
+                  requestAnimationFrame(() => {
+                    requestAnimationFrame(() => {
+                      clearTimeout(timer)
+                      const curList = mainWidget?.querySelector(':scope > .list')
+                      const rowCount = curList ? curList.children.length : 0
+                      const finalIdx = w._history_index
+                      const finalScroll = document.body.scrollTop
+                      spy.cleanup()
+                      resolve({ renders, finalIdx, finalScroll, rowCount })
+                    })
+                  })
+                }
+                requestAnimationFrame(waitDone)
+              }
+              const timer = setTimeout(() => {
+                window.removeEventListener('popstate', onPop)
+                spy.cleanup()
+                reject(new Error('timed out waiting for real Back restoration'))
+              }, 15_000)
+              w._todoer_after_render = (wg?: Element) => {
+                if (!mainWidget || wg !== mainWidget) return
+                const curList = mainWidget.querySelector(':scope > .list')
+                renders.push({
+                  popPending: !!w._popstate_scroll_pending,
+                  ready: w._body_row_anchor_ready?.() === true,
+                  rowCount: curList ? curList.children.length : 0,
+                  writes: [...spy.writesAtRender, ...spy.writesAfterRender],
+                })
+              }
+              window.addEventListener('popstate', onPop)
+              history.back()
+            }),
+          MAIN_WIDGET_SEL,
+        )
+      } finally {
+        await cleanupScrollSpy()
+      }
+    })()
+    console.log(`[row_anchor][${browserName}][body][real_back] ${JSON.stringify({ entry0, backRes })}`)
+    expect(
+      backRes.renders.some(r => r.popPending && !r.ready && r.rowCount === 19 && r.writes.length === 0),
+      'body real_back: 19-row target-widget rebuild ran during pending Back with readiness false and zero writes',
+    ).toBe(true)
+    for (const r of backRes.renders) expect(r.writes, 'body real_back: zero manual body.scrollTop writes').toEqual([])
+    expect(backRes.rowCount, 'body real_back: offscreen insert landed').toBe(19)
+    expect(backRes.finalIdx, 'body real_back: restored entry 0 index').toBe(entry0.idx)
+    expect(Math.abs(backRes.finalScroll - entry0.scroll), 'body real_back: restored entry 0 scroll').toBeLessThanOrEqual(2)
+    await syncStoredOrder(baseOrder)
+
+    // ---- Phase 2: Page layout control (no manual write; do not require future engines to jump) ----
+    settling = true
+    const chooser = await launchScroller(page)
+    await chooser.locator('[data-scroller-choice="page"]').click()
+    await waitForApp(page)
+    settling = false
+    await expect(chooser).toHaveCount(0)
+    await expect.poll(() => page.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+    await revealAllItems(page, '#ra_fill_12')
+    await expect(page.locator('.todoer-widget').first().locator('.list > .list-item-container')).toHaveCount(18, {
+      timeout: 30_000,
+    })
+
+    const pageLayout = await page.evaluate(() => [
+      window._scroller_mode,
+      document.documentElement.dataset.scroller ?? null,
+      (window as unknown as RowAnchorWin)._body_row_anchor_ready?.() ?? null,
+    ])
+    expect(pageLayout, 'Phase 2 runs in Page layout with Body row-anchor readiness off').toEqual(['page', 'page', false])
+
+    const posPage = await positionPartialList('page', 6, 10)
+    const pageIns = await runRebuildSample(posPage.anchorId, posPage.nextId, 'insert_above')
+    console.log(`[row_anchor][${browserName}][page][insert_above] ${JSON.stringify(assertZeroWrites(pageIns, 'page insert_above', { checkDocEl: true }))}`)
+    expect(pageIns.after.rowCount, 'page insert_above: row count +1').toBe(pageIns.before.rowCount + 1)
+    expect(pageIns.after.anchorIdx, 'page insert_above: anchor index +1').toBe(pageIns.before.anchorIdx + 1)
+
+    await waitRowAnchorReady('page')
+    const pageRem = await runRebuildSample(posPage.anchorId, posPage.nextId, 'remove_above')
+    console.log(`[row_anchor][${browserName}][page][remove_above] ${JSON.stringify(assertZeroWrites(pageRem, 'page remove_above', { checkDocEl: true }))}`)
+    expect(pageRem.after.rowCount, 'page remove_above: row count -1').toBe(pageRem.before.rowCount - 1)
+    expect(pageRem.after.anchorIdx, 'page remove_above: anchor index -1').toBe(pageRem.before.anchorIdx - 1)
+
+    expect(pageErrors, 'no unexpected pageerrors').toEqual([])
+  } finally {
+    await ctx.close()
+    await cleanupAccount(adminSnapshot)
+  }
+})
