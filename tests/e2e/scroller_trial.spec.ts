@@ -1177,11 +1177,95 @@ test('tasks fixture (Body -> Page -> Body): physical scroll owner, 250 ms save, 
     await expectSelected('#tr_a', trALocalId!, 'k walks from #tr_b up to newly first 0.09/0.70 ask #tr_a')
     await page.keyboard.press('j')
     await expectSelected('#tr_b', trBLocalId!, 'j walks back from 0.09/0.70 ask #tr_a down to #tr_b')
-    // Restore bare #tr_a before unsnoozing so main-list decision glyph check stays unchanged
+    // Page-layout contrary outcomes with pulls (+3p with -0.63 on later #tr_b vs +2p with +1.20 on earlier #tr_a),
+    // waiting for the new pull marks/names before asserting unchanged order, scored-copy walk, and restore before unsnoozing
+    expect(await page.evaluate(() => window._scroller_mode), 'Page mode still active for snoozed pull outcomes').toBe('page')
     await page.evaluate(() => {
+      ;(window._item('#tr_a', true) as any).write('#tr_a 2p (pull:+1.20,for:lease)\n#todo first standing todo item', '')
+      ;(window._item('#tr_b', true) as any).write('#tr_b 3p (pull:-0.63,for:lease)\n#todo second standing todo item', '')
+    })
+    const snzPullB = snzRowB.locator('mark.score.pull')
+    const snzPtsB = snzRowB.locator('mark.score.pull + mark.score')
+    const snzPullA = snzRowA.locator('mark.score.pull')
+    const snzPtsA = snzRowA.locator('mark.score.pull + mark.score')
+    await expect(snzPullB, 'snoozed Page #tr_b shows Δ -0.63 pull mark').toBeVisible({ timeout: 15_000 })
+    await expect(snzPullB).toHaveText('Δ -0.63')
+    await expect(snzPullB).toHaveAttribute('title', 'Pull minus 0.63 points away from lease')
+    await expect(snzPullB).toHaveAccessibleName('Pull minus 0.63 points away from lease')
+    await expect(snzPtsB, 'snoozed Page #tr_b shows paired +3 mark after pull').toBeVisible()
+    await expect(snzPtsB).toHaveText('+3')
+    await expect(snzPtsB).toHaveAccessibleName('Score plus 3 points')
+    await expect(snzPullA, 'snoozed Page #tr_a shows Δ +1.20 pull mark').toBeVisible({ timeout: 15_000 })
+    await expect(snzPullA).toHaveText('Δ +1.20')
+    await expect(snzPullA).toHaveAttribute('title', 'Pull plus 1.20 points toward lease')
+    await expect(snzPullA).toHaveAccessibleName('Pull plus 1.20 points toward lease')
+    await expect(snzPtsA, 'snoozed Page #tr_a shows paired +2 mark after pull').toBeVisible()
+    await expect(snzPtsA).toHaveText('+2')
+    await expect(snzPtsA).toHaveAccessibleName('Score plus 2 points')
+    await expect(snzRowB.locator('mark.score'), 'snoozed Page #tr_b has exactly pull and points marks').toHaveCount(2)
+    await expect(snzRowA.locator('mark.score'), 'snoozed Page #tr_a has exactly pull and points marks').toHaveCount(2)
+    await expect(snzRowB, 'snoozed Page #tr_b strips pull group from row words').not.toContainText('(pull:')
+    await expect(snzRowA, 'snoozed Page #tr_a strips pull group from row words').not.toContainText('(pull:')
+    await expect.poll(scoredOrderPage, { message: 'Page +3p #tr_b with -0.63 pull beats +2p #tr_a with +1.20 pull', timeout: 15_000 }).toEqual(['#tr_b', '#tr_a'])
+    expect(
+      await page.evaluate(() => {
+        const ws = [...document.querySelectorAll('.todoer-widget')]
+        const idsIn = (i: number) => [...ws[i]!.querySelectorAll('.list > .list-item-container[data-id]')].map(el => window._item(el.getAttribute('data-id')!, true)?.name ?? null)
+        return { main: idsIn(0).filter(n => n === '#tr_a' || n === '#tr_b'), del: idsIn(1).filter(n => n === '#tr_a' || n === '#tr_b'), scored: idsIn(2) }
+      }),
+      'scored widget remains sole mounted copy for pull outcomes so _row_sequence follows scored order',
+    ).toEqual({ main: [], del: [], scored: ['#tr_b', '#tr_a'] })
+    await expectSelected('#tr_b', trBLocalId!, '#tr_b stays selected on contrary pull outcomes in Page layout')
+    await page.keyboard.press('j')
+    await expectSelected('#tr_a', trALocalId!, 'j walks from +3p/-0.63 #tr_b down to +2p/+1.20 #tr_a in Page layout')
+    await page.keyboard.press('k')
+    await expectSelected('#tr_b', trBLocalId!, 'k walks back from +2p/+1.20 #tr_a up to +3p/-0.63 #tr_b in Page layout')
+    // Flip pull sign and option on #tr_b only; wait for new accessible name before asserting unchanged order and j/k walk
+    await page.evaluate(() => {
+      ;(window._item('#tr_b', true) as any).write('#tr_b 3p (pull:+0.63,for:buy)\n#todo second standing todo item', '')
+    })
+    await expect(snzPullB).toHaveText('Δ +0.63', { timeout: 15_000 })
+    await expect(snzPullB).toHaveAttribute('title', 'Pull plus 0.63 points toward buy')
+    await expect(snzPullB).toHaveAccessibleName('Pull plus 0.63 points toward buy')
+    await expect(snzPtsB).toHaveText('+3')
+    await expect(snzPtsB).toHaveAccessibleName('Score plus 3 points')
+    expect(await scoredOrderPage(), 'flipping pull sign and option on #tr_b keeps scored order unchanged').toEqual(['#tr_b', '#tr_a'])
+    expect(
+      await page.evaluate(() => {
+        const ws = [...document.querySelectorAll('.todoer-widget')]
+        const idsIn = (i: number) => [...ws[i]!.querySelectorAll('.list > .list-item-container[data-id]')].map(el => window._item(el.getAttribute('data-id')!, true)?.name ?? null)
+        return { main: idsIn(0).filter(n => n === '#tr_a' || n === '#tr_b'), del: idsIn(1).filter(n => n === '#tr_a' || n === '#tr_b'), scored: idsIn(2) }
+      }),
+      'scored widget stays sole mounted copy after pull flip in Page layout',
+    ).toEqual({ main: [], del: [], scored: ['#tr_b', '#tr_a'] })
+    await expectSelected('#tr_b', trBLocalId!, '#tr_b retains selection after pull flip in Page layout')
+    await page.keyboard.press('j')
+    await expectSelected('#tr_a', trALocalId!, 'j walks from flipped #tr_b down to #tr_a in Page layout')
+    await page.keyboard.press('k')
+    await expectSelected('#tr_b', trBLocalId!, 'k walks back from #tr_a up to flipped #tr_b in Page layout')
+    // Restore both #tr_b and bare #tr_a before unsnoozing so main-list decision glyph check stays unchanged
+    await page.evaluate(() => {
+      ;(window._item('#tr_b', true) as any).write('#tr_b (stake:0.60,odds:15%) #decision\n#todo second standing todo item', '')
       ;(window._item('#tr_a', true) as any).write('#tr_a #decision\n#todo first standing todo item', '')
     })
+    await expect(snzRowB.locator('mark.score.pull'), 'restored #tr_b drops pull mark before unsnoozing').toHaveCount(0, { timeout: 15_000 })
+    await expect(snzRowA.locator('mark.score.pull'), 'restored #tr_a drops pull mark before unsnoozing').toHaveCount(0, { timeout: 15_000 })
     await expect.poll(scoredOrderPage, { message: 'restored bare #tr_a drops behind #tr_b before unsnoozing', timeout: 15_000 }).toEqual(['#tr_b', '#tr_a'])
+    // Page-layout someday repeat (`∞ ×2`) in the existing scored sequence, with word status line on selected target
+    await writeStore('e2e-scroller-tr-a', `global_store_${trAId}`, { _todoer: { snoozed: Number.MAX_SAFE_INTEGER, snooze_count: 2 } }, ADMIN, ADMIN_SECRET)
+    const snzAgeA = snzRowA.locator('mark.age')
+    await expect(snzAgeA, 'Page scored row shows ∞ ×2 for repeated someday').toHaveText('∞ ×2', { timeout: 15_000 })
+    await expect(snzAgeA.locator('.someday-glyph'), 'Page someday repeat wraps glyph span visibly').toBeVisible()
+    await expect(snzAgeA.locator('.someday-glyph')).toHaveText('∞')
+    await expect(snzAgeA).toHaveAttribute('role', 'img')
+    await expect(snzAgeA).toHaveAttribute('title', 'someday\nsnoozed 2 times')
+    await expect(snzAgeA).toHaveAccessibleName('someday, snoozed 2 times')
+    expect(await scoredOrderPage(), 'someday repeat bare decision #tr_a stays behind dated #tr_b in Page scored list').toEqual(['#tr_b', '#tr_a'])
+    await page.keyboard.press('j')
+    await expectSelected('#tr_a', trALocalId!, 'j walks to someday ×2 #tr_a in Page layout')
+    const trAMeta = page.locator(`#super-container-${trALocalId} > .item-meta`)
+    await expect(trAMeta, 'Page selected someday ×2 status line shows word form').toHaveText('someday ×2 · decision', { timeout: 10_000 })
+    await expect(trAMeta).toHaveAttribute('title', 'someday\nsnoozed 2 times\ndecision')
     await waitAllSaved(page)
     await page.evaluate(() => {
       ;(window as any).MindBox.set('')

@@ -6806,6 +6806,62 @@ test('worker notification "Snooze" focuses window, selects todo, and opens the s
   })
 })
 
+const cleanupFixtures = async (page: Page, localIds: string[], serverIds: Iterable<string>, label: string): Promise<number> => {
+  await userSet(page, '')
+  const allIdle = () =>
+    page.evaluate(() => window.__items.every((item: any) => item.savedId && !item.saving && !item.saveTask && !item.unackedWrites?.length))
+  await expect.poll(allIdle, { timeout: 30_000 }).toBe(true)
+  for (const lid of localIds) {
+    await page.evaluate(id => window._item('id:' + id, true)?.delete(false), lid)
+  }
+  const sids = [...serverIds]
+  const remaining = async () => {
+    const localLeft = await page.evaluate(ids => ids.filter(id => window._item('id:' + id, true) != null), localIds)
+    const snaps = await Promise.all(sids.map(id => firestore().collection('items').doc(id).get()))
+    const serverLeft = sids.filter((_, i) => snaps[i]!.exists)
+    return { localLeft, serverLeft }
+  }
+  // Let browser delete(false) commits finish on Firestore before any Admin fallback,
+  // propagating read/evaluate failures and reporting any remaining IDs before fallback
+  let pollReadErr: unknown = null
+  try {
+    await expect
+      .poll(
+        async () => {
+          try {
+            const cur = await remaining()
+            pollReadErr = null
+            return cur.localLeft.length === 0 && cur.serverLeft.length === 0
+          } catch (err) {
+            pollReadErr = err
+            throw err
+          }
+        },
+        { timeout: 10_000 },
+      )
+      .toBe(true)
+  } catch (err) {
+    if (pollReadErr) throw pollReadErr
+    if (!/Timed out|toBe\(true\)/.test(String(err))) throw err
+  }
+  const left = await remaining()
+  if (left.localLeft.length > 0 || left.serverLeft.length > 0) {
+    console.log('CLEANUP_FALLBACK_REMAINING', label, JSON.stringify(left))
+  }
+  let refusedDeletes = 0
+  for (const sid of left.serverLeft) {
+    try {
+      await firestore().collection('items').doc(sid).delete()
+    } catch {
+      refusedDeletes++
+    }
+  }
+  await expect
+    .poll(remaining, { message: `${label} removed locally and on server`, timeout: 15_000 })
+    .toEqual({ localLeft: [], serverLeft: [] })
+  return refusedDeletes
+}
+
 // BIN BUTTONS, j/k ROW KEYS, SELECT-NEXT AFTER ACTIONS, AND SELECTED ROW BAR (2026-11-24):
 // runs in a desktop context with `hasTouch: false` (this spec's file-level `test.use` enables touch
 // for phase c4, which would otherwise make `(pointer: coarse)` true) so wide/narrow desktop layout
@@ -10652,15 +10708,26 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         await expect(askSdRow.locator('mark.age'), 'someday ask mark visible in scored snoozed widget').toBeVisible({ timeout: 15_000 })
         await expect(askSdRow.locator('mark.age'), 'someday ask rendered as ∞ in scored snoozed widget').toHaveText('∞', { timeout: 15_000 })
 
-        const measureAskRow = (sel: string, word: string, rtl = false) =>
+        type PairSpec = { primarySel: string; secondarySel: string; omittedPattern: string }
+        const ASK_PAIR: PairSpec = {
+          primarySel: ':scope > mark.score.ask',
+          secondarySel: ':scope > mark.score.swing',
+          omittedPattern: '(?:ask:|swing:)',
+        }
+        const PULL_PAIR: PairSpec = {
+          primarySel: ':scope > mark.score.pull',
+          secondarySel: ':scope > mark.score.pull + mark.score',
+          omittedPattern: '(?:pull:|for:)',
+        }
+        const measureAskRow = (sel: string, word: string, rtl = false, pair: PairSpec = ASK_PAIR) =>
           page.evaluate(
-            ([selector, targetWord, isRtl]) => {
+            ([selector, targetWord, isRtl, primarySel, secondarySel, omittedPattern]) => {
               const c = document.querySelector(selector) as HTMLElement | null
               if (!c || !c.isConnected) return null
               const row = c.querySelector(':scope > .list-item') as HTMLElement | null
               const age = row?.querySelector(':scope > mark.age') as HTMLElement | null
-              const askEl = row?.querySelector(':scope > mark.score.ask') as HTMLElement | null
-              const swEl = row?.querySelector(':scope > mark.score.swing') as HTMLElement | null
+              const askEl = row?.querySelector(primarySel) as HTMLElement | null
+              const swEl = row?.querySelector(secondarySel) as HTMLElement | null
               const bell = row?.querySelector(':scope > mark.waits') as HTMLElement | null
               const txtBox = (row?.querySelector(':scope > .rtl-text, :scope > .ltr-text') as HTMLElement | null) ?? row
               const tag = [...(row?.querySelectorAll('mark:not(.age):not(.waits):not(.score)') ?? [])].find(m => m.textContent === '#todo') as HTMLElement | null
@@ -10715,10 +10782,30 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
               const clipRight = isRtl
                 ? Math.min(tx.right, r.right - rowPadRight)
                 : Math.min(tx.right - (txtOverflow ? charW : 0), r.right - rowPadRight)
+              const rowClipLeft = r.left + rowPadLeft
+              const rowClipRight = r.right - rowPadRight
+              let ageClipped = false
+              if (age && ag) {
+                const glyph = age.querySelector(':scope > .someday-glyph') as HTMLElement | null
+                const gRect = glyph ? glyph.getBoundingClientRect() : null
+                const tailNode = [...age.childNodes].find(
+                  n => n.nodeType === Node.TEXT_NODE && (n.textContent ?? '').trim().length > 0,
+                ) as Text | undefined
+                let tailRect: DOMRect | null = null
+                if (tailNode) {
+                  const tr = document.createRange()
+                  tr.selectNodeContents(tailNode)
+                  tailRect = tr.getBoundingClientRect()
+                }
+                const ageBoxes = [ag, ...(gRect ? [gRect] : []), ...(tailRect ? [tailRect] : [])]
+                ageClipped = ageBoxes.some(
+                  b => b.width <= 0 || b.height <= 0 || b.left < rowClipLeft - 0.5 || b.right > rowClipRight + 0.5,
+                )
+              }
               const rd = (n: number) => Math.round(n * 10) / 10
               return {
                 rowW: rd(r.width), rowH: rd(r.height),
-                ageW: ag ? rd(ag.width) : 0, ageClipped: age ? age.scrollWidth > age.clientWidth + 1 : false,
+                ageW: ag ? rd(ag.width) : 0, ageClipped,
                 askW: rd(ak.width), askClipped: askEl.scrollWidth > askEl.clientWidth + 1,
                 swingShown: swShown, swingVisHidden: swVisHidden, swingW: sw ? rd(sw.width) : 0, swingClipped: swShown ? swEl.scrollWidth > swEl.clientWidth + 1 : false,
                 bellW: bl ? rd(bl.width) : 0,
@@ -10737,10 +10824,10 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
                 hitWord: !!wordRect && hit(wordRect, txtBox),
                 tagInClip: tg.left >= clipLeft - 0.5 && tg.right <= clipRight + 0.5,
                 wordInClip: !!wordRect && wordRect.width > 0 && wordRect.left >= clipLeft - 0.5 && wordRect.right <= clipRight + 0.5,
-                omitsPair: !/(?:ask:|swing:)/.test(txtBox.textContent ?? ''),
+                omitsPair: !new RegExp(omittedPattern).test(txtBox.textContent ?? ''),
               }
             },
-            [sel, word, rtl] as const,
+            [sel, word, rtl, pair.primarySel, pair.secondarySel, pair.omittedPattern] as const,
           )
 
         await page.setViewportSize({ width: 360, height: 800 })
@@ -10865,32 +10952,143 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         expect(sd2360!.ageW, '∞ ×2 mark wider than bare ∞ at 360 px').toBeGreaterThan(sd360!.ageW)
         expect(sd2360!.rowH, 'someday ×2 row keeps same height as non-someday row at 360 px').toBeCloseTo(suf360!.rowH, 1)
         console.log('ASK_SOMEDAY_360_METRICS', JSON.stringify({ sd360, sd2360 }))
+
+        // 5) Reuse the same ask fixtures for narrow pull checks: rearm bell on askDel, test 320/360 px
+        // age+bell (paired points visually hidden with computed name preserved; extreme pair bounded),
+        // 361/420 px (both marks visible), 360 px age-alone after bell clear, prefix & suffix at 360 px,
+        // and long `∞ ×2` Someday prefix with large feasible pair at 360 px and 361 px
+        await writeStore(
+          'e2e-ask-del-store',
+          `global_store_${askDel.sid}`,
+          { _agent: { state: { held: 'agent', reason: 'delegated', epoch: 1, rev: 3, surfaced: 1, updated: Date.now() - 3_600_000 } } },
+          BIN_USER,
+          BIN_SECRET,
+        )
+        await page.evaluate(
+          ([delId, prefId, sufId, sdId]) => {
+            ;(window._item('id:' + delId, true) as any).write('#bl_ask_del_proj_long_name 3p (pull:+0.63,for:lease)\n#todo site permit review across multiple agencies and sites', '')
+            ;(window._item('id:' + prefId, true) as any).write('#bl_ask_pref_long_project_alpha_beta_gamma Open on time 3p #todo (pull:-0.63,for:lease)', '')
+            ;(window._item('id:' + sufId, true) as any).write('#todo Open on time 3p permit approval deadline across every county office bl_ask_suf_sentinel (pull:+0.63,for:lease)', '')
+            ;(window._item('id:' + sdId, true) as any).write('#bl_ask_sd_long_project_alpha_beta_gamma Open on time 900719925474.09p #todo (pull:+900719925474.09,for:lease)', '')
+          },
+          [askDel.lid, askPref.lid, askSuf.lid, askSd.lid] as const,
+        )
+        await expect(askDelRow.locator('mark.age'), 'reused delegated pull age rendered').toHaveText('1h', { timeout: 15_000 })
+        await expect(askDelRow.locator('mark.waits'), 'rearmed bell rendered on delegated pull row').toHaveText('checkin', { timeout: 15_000 })
+        await expect(askDelRow.locator('mark.score.pull'), 'delegated pull mark rendered').toHaveText('Δ +0.63', { timeout: 15_000 })
+        await expect(askDelRow.locator('mark.score.pull')).toHaveAccessibleName('Pull plus 0.63 points toward lease')
+        await expect(askDelRow.locator('mark.score.pull + mark.score')).toHaveAccessibleName('Score plus 3 points')
+        await expect(askPrefRow.locator('mark.score.pull'), 'prefix pull mark rendered').toHaveText('Δ -0.63', { timeout: 15_000 })
+        await expect(askPrefRow.locator('mark.score.pull')).toHaveAccessibleName('Pull minus 0.63 points away from lease')
+        await expect(askPrefRow.locator('mark.score.pull + mark.score')).toHaveAccessibleName('Score plus 3 points')
+        await expect(askSufRow.locator('mark.score.pull'), 'suffix pull mark rendered').toHaveText('Δ +0.63', { timeout: 15_000 })
+        await expect(askSufRow.locator('mark.score.pull')).toHaveAccessibleName('Pull plus 0.63 points toward lease')
+        await expect(askSufRow.locator('mark.score.pull + mark.score')).toHaveAccessibleName('Score plus 3 points')
+        await expect(askSdRow.locator('mark.age'), 'someday ×2 age retained for pull boundary').toHaveText('∞ ×2', { timeout: 15_000 })
+        await expect(askSdRow.locator('mark.score.pull')).toHaveAccessibleName('Pull plus 900719925474.09 points toward lease', { timeout: 15_000 })
+        await expect(askSdRow.locator('mark.score.pull + mark.score')).toHaveAccessibleName('Score plus 900719925474.09 points')
+
+        // 320 px delegated pull with age+bell: paired points visually hidden, computed accessible name preserved
+        await page.setViewportSize({ width: 320, height: 800 })
+        await expect(askDelRow.locator('mark.score.pull + mark.score'), '320 px hidden paired points keep accessible name').toHaveAccessibleName('Score plus 3 points')
+        const pullDel320 = await measureAskRow(askDelSel, 'site', false, PULL_PAIR)
+        expect(pullDel320, `320px pull del age+bell: ${JSON.stringify(pullDel320)}`).toMatchObject({
+          swingShown: false, swingVisHidden: true, askClipped: false, oneLine: true, ordered: true,
+          hitAge: true, hitAsk: true, hitBell: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+
+        // 360 px delegated pull with age+bell (normal and extreme feasible pair)
+        await page.setViewportSize({ width: 360, height: 800 })
+        await expect(askDelRow.locator('mark.score.pull + mark.score'), '360 px hidden paired points keep accessible name').toHaveAccessibleName('Score plus 3 points')
+        const pullDel360 = await measureAskRow(askDelSel, 'site', false, PULL_PAIR)
+        expect(pullDel360, `360px pull del age+bell: ${JSON.stringify(pullDel360)}`).toMatchObject({
+          swingShown: false, swingVisHidden: true, askClipped: false, oneLine: true, ordered: true,
+          hitAge: true, hitAsk: true, hitBell: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+        await page.evaluate(id => {
+          ;(window._item('id:' + id, true) as any).write('#bl_ask_del_proj_long_name 900719925474.09p (pull:+900719925474.09,for:lease)\n#todo site permit review across multiple agencies and sites', '')
+        }, askDel.lid)
+        await expect(askDelRow.locator('mark.score.pull')).toHaveAccessibleName('Pull plus 900719925474.09 points toward lease', { timeout: 10_000 })
+        await expect(askDelRow.locator('mark.score.pull + mark.score')).toHaveAccessibleName('Score plus 900719925474.09 points')
+        const pullDel360Max = await measureAskRow(askDelSel, 'site', false, PULL_PAIR)
+        expect(pullDel360Max, `360px pull del max+bell: ${JSON.stringify(pullDel360Max)}`).toMatchObject({
+          swingShown: false, swingVisHidden: true, askClipped: true, oneLine: true, ordered: true,
+          hitAge: true, hitAsk: true, hitBell: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+        await page.evaluate(id => {
+          ;(window._item('id:' + id, true) as any).write('#bl_ask_del_proj_long_name 3p (pull:+0.63,for:lease)\n#todo site permit review across multiple agencies and sites', '')
+        }, askDel.lid)
+        await expect(askDelRow.locator('mark.score.pull')).toHaveText('Δ +0.63', { timeout: 10_000 })
+
+        // 360 px prefix, suffix, and long `∞ ×2` Someday prefix with large feasible pair
+        const pullPref360 = await measureAskRow(askPrefSel, 'time', true, PULL_PAIR)
+        expect(pullPref360, `360px pull pref: ${JSON.stringify(pullPref360)}`).toMatchObject({
+          rtl: true, txtOverflow: true, swingShown: true, swingVisHidden: false, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
+          hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+        const pullSuf360 = await measureAskRow(askSufSel, 'Open', false, PULL_PAIR)
+        expect(pullSuf360, `360px pull suf: ${JSON.stringify(pullSuf360)}`).toMatchObject({
+          rtl: false, txtOverflow: true, swingShown: true, swingVisHidden: false, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
+          hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+        const pullSd2360 = await measureAskRow(askSdSel, 'time', true, PULL_PAIR)
+        expect(pullSd2360, `360px pull someday x2 max prefix: ${JSON.stringify(pullSd2360)}`).toMatchObject({
+          rtl: true, txtOverflow: true, swingShown: true, swingVisHidden: false, ageClipped: false, askClipped: true, swingClipped: true, oneLine: true, ordered: true,
+          hitAge: true, hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+        expect(pullSd2360!.rowH, 'someday ×2 pull row keeps same height as suffix pull row at 360 px').toBeCloseTo(pullSuf360!.rowH, 1)
+
+        // 361 px boundary: delegated age+bell restores paired points AND long `∞ ×2` Someday prefix stays bounded
+        await page.setViewportSize({ width: 361, height: 800 })
+        const pullDel361 = await measureAskRow(askDelSel, 'site', false, PULL_PAIR)
+        expect(pullDel361, `361px pull del age+bell: ${JSON.stringify(pullDel361)}`).toMatchObject({
+          swingShown: true, swingVisHidden: false, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
+          hitAge: true, hitAsk: true, hitSwing: true, hitBell: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+        const pullSd2361 = await measureAskRow(askSdSel, 'time', true, PULL_PAIR)
+        expect(pullSd2361, `361px pull someday x2 max prefix: ${JSON.stringify(pullSd2361)}`).toMatchObject({
+          rtl: true, txtOverflow: true, swingShown: true, swingVisHidden: false, ageClipped: false, askClipped: true, swingClipped: true, oneLine: true, ordered: true,
+          hitAge: true, hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+
+        // 420 px: delegated age+bell keeps both marks visible
+        await page.setViewportSize({ width: 420, height: 800 })
+        const pullDel420 = await measureAskRow(askDelSel, 'site', false, PULL_PAIR)
+        expect(pullDel420, `420px pull del age+bell: ${JSON.stringify(pullDel420)}`).toMatchObject({
+          swingShown: true, swingVisHidden: false, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
+          hitAge: true, hitAsk: true, hitSwing: true, hitBell: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+
+        // Back to 360 px: paired points hide again; click bell to clear -> age alone shows both marks immediately
+        await page.setViewportSize({ width: 360, height: 800 })
+        await expect.poll(() => measureAskRow(askDelSel, 'site', false, PULL_PAIR).then(m => m?.swingVisHidden), { timeout: 5_000 }).toBe(true)
+        await askDelRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
+        await askDelRow.locator('mark.waits').click()
+        await expect(askDelRow.locator('mark.waits'), 'bell cleared on 360 px delegated pull row').toHaveCount(0, { timeout: 10_000 })
+        const pullDel360Cleared = await measureAskRow(askDelSel, 'site', false, PULL_PAIR)
+        expect(pullDel360Cleared, `360px pull del age-only: ${JSON.stringify(pullDel360Cleared)}`).toMatchObject({
+          swingShown: true, swingVisHidden: false, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
+          hitAge: true, hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+        console.log(
+          'PULL_NARROW_METRICS',
+          JSON.stringify({
+            pullDel320,
+            pullDel360,
+            pullDel360Max,
+            pullDel361,
+            pullDel420,
+            pullDel360Cleared,
+            pullPref360,
+            pullSuf360,
+            pullSd2360,
+            pullSd2361,
+          }),
+        )
       } finally {
-        await userSet(page, '')
-        const allIdle = () => page.evaluate(() => window.__items.every((item: any) => item.savedId && !item.saving && !item.saveTask && !item.unackedWrites?.length))
-        await expect.poll(allIdle, { timeout: 30_000 }).toBe(true)
-        for (const lid of askLocalIds) {
-          await page.evaluate(id => window._item('id:' + id, true)?.delete(false), lid)
-        }
-        const serverCleared = async () => {
-          const allGone = await page.evaluate(ids => ids.every(id => window._item('id:' + id, true) == null), askLocalIds)
-          if (!allGone) return false
-          const snaps = await Promise.all([...askCreatedSids].map(id => firestore().collection('items').doc(id).get()))
-          return snaps.every(s => !s.exists)
-        }
-        // Let the browser's own delete(false) commits finish on Firestore before any admin fallback delete
-        await expect.poll(serverCleared, { timeout: 10_000 }).toBe(true).catch(() => {})
-        for (const sid of askCreatedSids) {
-          try {
-            const ref = firestore().collection('items').doc(sid)
-            if ((await ref.get()).exists) await ref.delete()
-          } catch {
-            askRefusedDeletes++
-          }
-        }
-        await expect.poll(serverCleared, { message: '360 px ask fixtures and stores removed locally and on server', timeout: 15_000 }).toBe(true)
+        askRefusedDeletes = await cleanupFixtures(page, askLocalIds, askCreatedSids, '360 px ask/pull fixtures and stores')
       }
-      expect(askRefusedDeletes, 'no server-side cleanup delete refused for 360 px ask fixtures').toBe(0)
+      expect(askRefusedDeletes, 'no server-side cleanup delete refused for 360 px ask/pull fixtures').toBe(0)
     } finally {
       await page.setViewportSize({ width: 1280, height: 800 })
       await userSet(page, '')
@@ -11362,29 +11560,81 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
       await phoneAskBell.tap({ timeout: 5_000 })
       await expect(phoneAskBell, 'real .tap() on bell keeps bell clear action on phone ask row').toHaveCount(0, { timeout: 10_000 })
     } finally {
-      await userSet(page, '')
-      await expect
-        .poll(() => page.evaluate(() => window.__items.every((item: any) => item.savedId && !item.saving && !item.saveTask && !item.unackedWrites?.length)), { timeout: 30_000 })
-        .toBe(true)
-      await page.evaluate(id => window._item('id:' + id, true)?.delete(false), phoneAskId)
-      const phoneServerCleared = async () => {
-        const localGone = await page.evaluate(id => window._item('id:' + id, true) == null, phoneAskId)
-        if (!localGone) return false
-        const snaps = await Promise.all([...phoneAskCreatedIds].map(id => firestore().collection('items').doc(id).get()))
-        return snaps.every(s => !s.exists)
-      }
-      await expect.poll(phoneServerCleared, { timeout: 10_000 }).toBe(true).catch(() => {})
-      for (const id of phoneAskCreatedIds) {
-        try {
-          const ref = firestore().collection('items').doc(id)
-          if ((await ref.get()).exists) await ref.delete()
-        } catch {
-          phoneAskRefusedDeletes++
-        }
-      }
-      await expect.poll(phoneServerCleared, { message: 'phone ask fixture and store removed locally and on server', timeout: 15_000 }).toBe(true)
+      phoneAskRefusedDeletes = await cleanupFixtures(page, [phoneAskId], phoneAskCreatedIds, 'phone ask fixture and store')
     }
     expect(phoneAskRefusedDeletes, 'no server-side cleanup delete refused for phone ask fixture').toBe(0)
+
+    // Mobile touch (hover: none) at 390x844 for pull row: real .tap() on EACH visible mark (`Δ +0.63` and `+3`),
+    // resetting target between taps, verifying target ID, original selection slice, full comparison in view,
+    // independent #todo and bell actions, and shared server cleanup
+    let phonePullRefusedDeletes = 0
+    const phonePullCreatedIds = new Set<string>()
+    const phonePullLine = '#bl_phone_pull Open on time 3p #todo (pull:+0.63,for:lease)'
+    const phonePullPrefix = '#bl_phone_pull Open on time 3p #todo'
+    await page.evaluate(line => void window._create(line), phonePullLine)
+    await expect.poll(() => savedId(page, '#bl_phone_pull'), { timeout: 30_000 }).toBeTruthy()
+    const phonePullSid = (await savedId(page, '#bl_phone_pull'))!
+    phonePullCreatedIds.add(phonePullSid)
+    const phonePullId = (await page.evaluate(() => window._item('#bl_phone_pull', true)?.id ?? null))!
+    try {
+      phonePullCreatedIds.add('e2e-phone-pull-store')
+      await writeStore(
+        'e2e-phone-pull-store',
+        `global_store_${phonePullSid}`,
+        { _agent: { state: { held: 'owner', reason: 'question', epoch: 1, rev: 2, surfaced: 1, updated: Date.now() } } },
+        BIN_USER,
+        BIN_SECRET,
+      )
+      const phonePullRow = page.locator(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${phonePullId}"]`)
+      const phonePullMark = phonePullRow.locator('mark.score.pull')
+      const phonePullPts = phonePullRow.locator('mark.score.pull + mark.score')
+      const phonePullBell = phonePullRow.locator('mark.waits')
+      await expect(phonePullMark, 'phone pull mark shows Δ +0.63').toHaveText('Δ +0.63', { timeout: 15_000 })
+      await expect(phonePullMark).toHaveAttribute('title', 'Pull plus 0.63 points toward lease')
+      await expect(phonePullMark).toHaveAccessibleName('Pull plus 0.63 points toward lease')
+      await expect(phonePullPts, 'phone paired points mark shows +3').toHaveText('+3', { timeout: 15_000 })
+      await expect(phonePullPts).toHaveAccessibleName('Score plus 3 points')
+      await expect(phonePullBell, 'phone pull row shows question bell').toHaveText('question', { timeout: 15_000 })
+      const phone2Id = (await page.evaluate(() => window._item('#bl_phone_2', true)?.id ?? null))!
+      const verifyPhonePullSelected = async (message: string) => {
+        await phoneWaitSelected('#bl_phone_pull', phonePullId, message)
+        await expect.poll(
+          () => page.evaluate(id => {
+            const target = document.querySelector('.container.target') as HTMLElement | null
+            if (!target || target.getAttribute('data-item-id') !== id) return null
+            const sel = target.getAttribute('data-selection') ?? ''
+            const [s, e] = sel.split(',').map(Number)
+            const raw = (window._item('#bl_phone_pull', true) as any)?.text ?? ''
+            const p = document.querySelector(`#super-container-${id} .item > .content > p`) as HTMLElement | null
+            if (!p) return null
+            const r = p.getBoundingClientRect()
+            const text = (p.textContent ?? '').replace(/\s+/g, ' ').trim()
+            return {
+              slice: Number.isFinite(s) && Number.isFinite(e) ? raw.slice(s, e) : null,
+              hasFullLine: text === 'bl_phone_pull Open on time 3p todo (pull:+0.63,for:lease)',
+              inView: r.width > 0 && r.height > 0 && r.left >= -0.5 && r.right <= window.innerWidth + 0.5 && r.top >= 0 && r.bottom <= window.innerHeight + 0.5,
+            }
+          }, phonePullId),
+          { message: `${message} (source slice & comparison in view)`, timeout: 5_000 },
+        ).toEqual({ slice: phonePullPrefix, hasFullLine: true, inView: true })
+      }
+      await phonePullRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
+      await phonePullMark.tap({ timeout: 5_000 })
+      await verifyPhonePullSelected('real .tap() on phone pull mark selects #bl_phone_pull')
+      await phoneResetTarget('#bl_phone_2', phone2Id)
+      await phonePullRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
+      await phonePullPts.tap({ timeout: 5_000 })
+      await verifyPhonePullSelected('real .tap() on phone paired points mark selects #bl_phone_pull')
+      await phonePullRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
+      await phonePullRow.locator('mark', { hasText: /^#todo$/ }).tap({ timeout: 5_000 })
+      await expect.poll(phoneBoxNow, { message: 'real .tap() on #todo tag keeps tag action on phone pull row', timeout: 5_000 }).toBe('#todo')
+      await phonePullRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
+      await phonePullBell.tap({ timeout: 5_000 })
+      await expect(phonePullBell, 'real .tap() on bell keeps bell clear action on phone pull row').toHaveCount(0, { timeout: 10_000 })
+    } finally {
+      phonePullRefusedDeletes = await cleanupFixtures(page, [phonePullId], phonePullCreatedIds, 'phone pull fixture and store')
+    }
+    expect(phonePullRefusedDeletes, 'no server-side cleanup delete refused for phone pull fixture').toBe(0)
 
     // Maximum 10-button selection on phone (belled saved todo + history + second window peer):
     // 10 buttons (406 px) exceed 390 px and 375 px viewports, so `dnd` drops first while all 9

@@ -29,6 +29,36 @@ test.describe.configure({ mode: 'serial' })
 test.setTimeout(300_000)
 test.use({ hasTouch: true }) // preserved from tasks.spec.ts so every moved row runs under the same context defaults
 
+const parseCssRgba = (color: string): [number, number, number, number] => {
+  const m = color.match(/^rgba?\(\s*(\d+(?:\.\d+)?),\s*(\d+(?:\.\d+)?),\s*(\d+(?:\.\d+)?)(?:,\s*([0-9.]+))?\s*\)$/)
+  if (!m) throw new Error(`unrecognized CSS color format: ${JSON.stringify(color)}`)
+  return [+m[1]!, +m[2]!, +m[3]!, m[4] == null ? 1 : +m[4]!]
+}
+const compositeOver = (fg: [number, number, number, number], bg: [number, number, number]): [number, number, number] => [
+  fg[0] * fg[3] + bg[0] * (1 - fg[3]),
+  fg[1] * fg[3] + bg[1] * (1 - fg[3]),
+  fg[2] * fg[3] + bg[2] * (1 - fg[3]),
+]
+const relativeLuminance = (rgb: [number, number, number]): number => {
+  const lin = (c: number) => {
+    const x = c / 255
+    return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4)
+  }
+  return 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+}
+const contrastOverStack = (fgCss: string, bgStack: string[]): number => {
+  if (!bgStack.length) throw new Error('contrastOverStack requires at least one opaque base background')
+  const base = parseCssRgba(bgStack[0]!)
+  if (base[3] < 1) throw new Error(`opaque base background required, got: ${JSON.stringify(bgStack[0])}`)
+  let bg: [number, number, number] = [base[0], base[1], base[2]]
+  for (let i = 1; i < bgStack.length; i++) {
+    bg = compositeOver(parseCssRgba(bgStack[i]!), bg)
+  }
+  const fg = compositeOver(parseCssRgba(fgCss), bg)
+  const [l1, l2] = [relativeLuminance(fg), relativeLuminance(bg)].sort((a, b) => b - a)
+  return (l1! + 0.05) / (l2! + 0.05)
+}
+
 // the inline /vault command-link row's account: #chat/vault installed alone (no #todoer drag)
 const VAULT_LINK_USER: TestUser = { uid: 'tasks_vault_link_e2e', displayName: 'Tasks Vault Link', email: 'tasks_vault_link@e2e.test' }
 // the shared _chat_command row's account: #chat installed alone with a made-up #chat/stub command
@@ -1019,6 +1049,50 @@ test('snooze dialog offers someday, puts someday rows at the bottom of the snooz
     await page.keyboard.press('s')
     await expect(snoozeDlg, 's opens snooze dialog on #sp_later').toBeVisible({ timeout: 5_000 })
     await expect(somedayBtn, 'snooze dialog shows someday button').toBeVisible({ timeout: 5_000 })
+    // Custom date-field + snooze-button height parity (wide 1280 px, 390 px, and forced-tall field)
+    const measureCustomRow = () =>
+      snoozeDlg.evaluate(dlg => {
+        const inp = dlg.querySelector('.custom input[type="datetime-local"]') as HTMLElement
+        const btn = dlg.querySelector('.custom .button.snooze') as HTMLElement
+        const rd = (r: DOMRect) => ({
+          top: +(r.top.toFixed(2)),
+          height: +(r.height.toFixed(2)),
+          bottom: +(r.bottom.toFixed(2)),
+        })
+        return { vw: window.innerWidth, inp: rd(inp.getBoundingClientRect()), btn: rd(btn.getBoundingClientRect()) }
+      })
+    const customWide = await measureCustomRow()
+    let custom390: { vw: number; inp: { top: number; height: number; bottom: number }; btn: { top: number; height: number; bottom: number } }
+    await page.setViewportSize({ width: 390, height: 800 })
+    try {
+      custom390 = await measureCustomRow()
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 800 })
+    }
+    const customTall = await snoozeDlg.evaluate(dlg => {
+      const inp = dlg.querySelector('.custom input[type="datetime-local"]') as HTMLElement
+      const btn = dlg.querySelector('.custom .button.snooze') as HTMLElement
+      const prevHeight = inp.style.height
+      try {
+        inp.style.height = '54px'
+        const rd = (r: DOMRect) => ({
+          top: +(r.top.toFixed(2)),
+          height: +(r.height.toFixed(2)),
+          bottom: +(r.bottom.toFixed(2)),
+        })
+        return { vw: window.innerWidth, inp: rd(inp.getBoundingClientRect()), btn: rd(btn.getBoundingClientRect()) }
+      } finally {
+        inp.style.height = prevHeight
+      }
+    })
+    console.log('SNOOZE_CUSTOM_ROW_METRICS', JSON.stringify({ wide: customWide, w390: custom390, tall: customTall }))
+    expect(Math.abs(customWide.btn.top - customWide.inp.top), `wide custom button top matches input: ${JSON.stringify(customWide)}`).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(customWide.btn.bottom - customWide.inp.bottom), `wide custom button bottom matches input: ${JSON.stringify(customWide)}`).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(custom390.btn.top - custom390.inp.top), `390 px custom button top matches input: ${JSON.stringify(custom390)}`).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(custom390.btn.bottom - custom390.inp.bottom), `390 px custom button bottom matches input: ${JSON.stringify(custom390)}`).toBeLessThanOrEqual(0.5)
+    expect(customTall.inp.height, `forced-tall input grew: ${JSON.stringify(customTall)}`).toBeGreaterThanOrEqual(53.5)
+    expect(Math.abs(customTall.btn.top - customTall.inp.top), `taller input custom button top matches input: ${JSON.stringify(customTall)}`).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(customTall.btn.bottom - customTall.inp.bottom), `taller input custom button bottom matches input: ${JSON.stringify(customTall)}`).toBeLessThanOrEqual(0.5)
     await expect(somedayBtn, 'someday button accessible name stays word').toHaveAccessibleName('someday')
     await expect(somedayGlyph, 'someday button glyph is visible').toBeVisible()
     await expect(somedayGlyph, 'someday button glyph text is ∞').toHaveText('∞')
@@ -1088,7 +1162,49 @@ test('snooze dialog offers someday, puts someday rows at the bottom of the snooz
       [noteGeo.wider, noteGeo.left <= 1, noteGeo.under, noteGeo.boxOnWords <= 1.5, Math.abs(((await lineOf(snoozeDlg.locator('.notify label'))) ?? -99) - ((await lineOf(somedayBtn)) ?? 99)) <= 1],
       'the note (wider than the words) starts where the words start, under the box\'s line; the box stays on the words\' line; the group is centred against someday'
     ).toEqual([true, true, true, true, true])
-    await somedayBtn.click()
+    // With the longest hint already visible, verify horizontal bounds of checkbox, hint, and someday button at 360 px
+    await page.setViewportSize({ width: 360, height: 800 })
+    try {
+      const notify360 = await snoozeDlg.evaluate(dlg => {
+        const modal = (dlg.closest('.modal') ?? dlg) as HTMLElement
+        const mCs = getComputedStyle(modal)
+        const mRect = modal.getBoundingClientRect()
+        const innerLeft = mRect.left + (parseFloat(mCs.paddingLeft) || 0)
+        const innerRight = mRect.right - (parseFloat(mCs.paddingRight) || 0)
+        const label = dlg.querySelector('.notify label') as HTMLElement
+        const box = dlg.querySelector('.notify input[type="checkbox"]') as HTMLElement
+        const hint = dlg.querySelector('.notify .hint') as HTMLElement
+        const btn = dlg.querySelector('.notify .button[data-label="someday"]') as HTMLElement
+        const rd = (r: DOMRect) => ({ left: +(r.left.toFixed(1)), right: +(r.right.toFixed(1)), top: +(r.top.toFixed(1)), bottom: +(r.bottom.toFixed(1)), width: +(r.width.toFixed(1)), height: +(r.height.toFixed(1)) })
+        return {
+          vw: window.innerWidth,
+          modalLeft: +(mRect.left.toFixed(1)),
+          modalRight: +(mRect.right.toFixed(1)),
+          innerLeft: +(innerLeft.toFixed(1)),
+          innerRight: +(innerRight.toFixed(1)),
+          innerWidth: +((innerRight - innerLeft).toFixed(1)),
+          box: rd(box.getBoundingClientRect()),
+          hint: rd(hint.getBoundingClientRect()),
+          label: rd(label.getBoundingClientRect()),
+          btn: rd(btn.getBoundingClientRect()),
+        }
+      })
+      console.log('SOMEDAY_MODAL_360_METRICS', JSON.stringify(notify360))
+      expect(notify360.vw, 'narrow modal check runs at 360 px viewport').toBe(360)
+      expect(notify360.box.left, `checkbox fits inside modal padding at 360 px: ${JSON.stringify(notify360)}`).toBeGreaterThanOrEqual(notify360.innerLeft - 0.5)
+      expect(notify360.hint.left, `hint fits inside modal padding at 360 px: ${JSON.stringify(notify360)}`).toBeGreaterThanOrEqual(notify360.innerLeft - 0.5)
+      expect(notify360.label.left, `label fits inside modal padding at 360 px: ${JSON.stringify(notify360)}`).toBeGreaterThanOrEqual(notify360.innerLeft - 0.5)
+      expect(notify360.box.right, `checkbox does not overlap hint at 360 px: ${JSON.stringify(notify360)}`).toBeLessThan(notify360.hint.left)
+      expect(notify360.hint.right, `hint does not overlap someday button at 360 px: ${JSON.stringify(notify360)}`).toBeLessThan(notify360.btn.left)
+      expect(notify360.btn.right, `someday button fits inside modal padding at 360 px: ${JSON.stringify(notify360)}`).toBeLessThanOrEqual(notify360.innerRight + 0.5)
+      expect(
+        Math.abs((notify360.btn.top + notify360.btn.bottom) / 2 - (notify360.label.top + notify360.label.bottom) / 2),
+        `notify group stays centered on one line at 360 px: ${JSON.stringify(notify360)}`,
+      ).toBeLessThanOrEqual(1.5)
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 800 })
+    }
+    await somedayGlyph.click()
     await expect(snoozeDlg, 'clicking someday closes snooze dialog').toBeHidden({ timeout: 5_000 })
     await expect.poll(() => page.evaluate(() => !(window as any)._todoer_bin_busy), { timeout: 5_000 }).toBe(true)
     const afterLater = Date.now()
@@ -1552,9 +1668,10 @@ test('targeted snoozed todo shows upper-right orange mark without changing heigh
     await expect(somedayMark).toHaveAccessibleName('someday')
     await somedayMark.click()
     const somedayMeta = page.locator(`#super-container-${somedayId} > .item-meta`)
-    await expect(somedayMeta, 'selecting snoozed row shows ∞ mark').toBeVisible({ timeout: 15_000 })
-    await expect(somedayMeta).toHaveText('∞')
+    await expect(somedayMeta, 'selecting snoozed row shows someday word in status line').toBeVisible({ timeout: 15_000 })
+    await expect(somedayMeta, 'someday status line restores word form').toHaveText('someday')
     await expect(somedayMeta).toHaveAttribute('title', 'someday')
+    await expect(somedayMark, 'someday snoozed row mark keeps ∞ glyph').toHaveText('∞')
     // let _select_item's MindBox.select_in_target(_update_dom()) finish before switching target to #sm_plain
     await page.evaluate(() => (window as any)._update_dom())
     await userSet(page, '#sm_plain')
@@ -2048,6 +2165,119 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
     await expect(snzScoredWidget.locator(`.list-item-container.selected[data-id="${targetId}"]`), 'reordered target retains selected row mark').toHaveCount(1)
     expect(await page.evaluate(() => (window as any).MindBox.get()), 'reordered target retains window selection').toBe(`#sc_target id:${belowId}`)
 
+    // Pull mark in old Body layout: edit snoozed #sc_target remotely at fixed 10p against 3p #sc_pos,
+    // flipping only the pull (-0.63 -> +0.63 -> removed); wait for the new mark/name BEFORE asserting
+    // unchanged order across both scored and mixed copies, retained selection, badge, height, and source
+    expect(
+      await page.evaluate(() => [(window as any)._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
+      'old Body layout active for pull Body checks',
+    ).toEqual(['body', null])
+
+    const checkPullPills = async (
+      id: string,
+      pullText: string,
+      pullLabel: string,
+      scoreCls: RegExp,
+      scoreText: string,
+      scoreLabel: string,
+    ) => {
+      for (const w of [snzScoredWidget, snzAllWidget]) {
+        const row = w.locator(`.list-item-container[data-id="${id}"]`)
+        const pills = row.locator('mark.score')
+        await expect(pills, 'pull outcome shows two .score marks in both copies').toHaveCount(2, { timeout: 15_000 })
+        const pullPill = pills.nth(0)
+        const ptsPill = pills.nth(1)
+        await expect(pullPill).toHaveClass(/\bpull\b/)
+        await expect(pullPill).not.toHaveClass(/\bdecision\b/)
+        await expect(pullPill).toBeVisible()
+        await expect(pullPill).toHaveText(pullText, { timeout: 15_000 })
+        await expect(pullPill).toHaveAttribute('role', 'img')
+        await expect(pullPill).toHaveAttribute('title', pullLabel)
+        await expect(pullPill).toHaveAccessibleName(pullLabel, { timeout: 15_000 })
+        await expect(ptsPill).toHaveClass(scoreCls)
+        await expect(ptsPill).not.toHaveClass(/\bpull\b/)
+        await expect(ptsPill).toBeVisible()
+        await expect(ptsPill).toHaveText(scoreText)
+        await expect(ptsPill).toHaveAttribute('role', 'img')
+        await expect(ptsPill).toHaveAttribute('title', scoreLabel)
+        await expect(ptsPill).toHaveAccessibleName(scoreLabel)
+        const rowState = await row.locator('.list-item').evaluate(li => {
+          const ag = li.querySelector(':scope > mark.age')?.getBoundingClientRect()
+          const pl = li.querySelector(':scope > mark.score.pull')?.getBoundingClientRect()
+          const sc = li.querySelector(':scope > mark.score.pull + mark.score')?.getBoundingClientRect()
+          return {
+            ordered: !!ag && !!pl && !!sc && ag.right < pl.left && pl.right < sc.left,
+            words: (li.textContent ?? '').replace(/\s+/g, ' '),
+          }
+        })
+        expect(rowState.ordered, 'marks sit in DOM/visual order age, pull, points').toBe(true)
+        expect(rowState.words, 'row words omit score token and pull group').not.toMatch(/\b10p\b|pull:|for:/)
+      }
+    }
+
+    const pullNegLine = '#sc_target #todo 10p baseline height and live score target (pull:-0.63,for:lease)'
+    await page2.evaluate(l => {
+      ;(window._item('#sc_target') as any).write(l + '\nextra line below for stable box height', '')
+    }, pullNegLine)
+    await checkPullPills(targetId, 'Δ -0.63', 'Pull minus 0.63 points away from lease', /\bpos\b/, '+10', 'Score plus 10 points')
+    expect(await rowIdsOf(snzScoredWidget), 'negative pull on 10p keeps same-day 10p ahead of 3p').toEqual([negId, targetId, posId, zeroId])
+    expect(await rowIdsOf(snzUnscoredWidget), 'scored pull target stays out of scored:false').toEqual([unscSnzId])
+    expect(
+      (await rowIdsOf(snzAllWidget)).filter(i => i === targetId).length,
+      'pull target appears once in mixed snoozed list',
+    ).toBe(1)
+    await expect(snzScoredWidget.locator(`.list-item-container.selected[data-id="${targetId}"]`), 'pull add retains selected row').toHaveCount(1)
+    expect(await page.evaluate(() => (window as any).MindBox.get()), 'pull add retains window selection').toBe(`#sc_target id:${belowId}`)
+    await expect(meta1, 'pull add keeps snooze countdown and score badge unchanged (no pull mirror)').toHaveText('3y9d · +10')
+    expect(await measureTargetGeometry(page, targetId, belowId), 'pull add keeps target height unchanged').toEqual(geoBefore)
+    expect(
+      await page.evaluate(() => (window._item('#sc_target', true) as any)?.text?.split('\n')[0]),
+      'raw source keeps pull group intact',
+    ).toBe(pullNegLine)
+    // Standalone 3p control keeps solo score mark without role/aria-label
+    const soloPosPill = snzScoredWidget.locator(`.list-item-container[data-id="${posId}"] mark.score`)
+    await expect(soloPosPill).toHaveCount(1)
+    await expect(soloPosPill).toHaveText('+3')
+    await expect(soloPosPill).toHaveAttribute('title', 'score: +3')
+    expect(await soloPosPill.getAttribute('role'), 'standalone points mark keeps no role').toBeNull()
+
+    // Flip only the pull (-0.63 -> +0.63) at fixed 10p
+    const pullPosLine = '#sc_target #todo 10p baseline height and live score target (pull:+0.63,for:lease)'
+    await page2.evaluate(l => {
+      ;(window._item('#sc_target') as any).write(l + '\nextra line below for stable box height', '')
+    }, pullPosLine)
+    await checkPullPills(targetId, 'Δ +0.63', 'Pull plus 0.63 points toward lease', /\bpos\b/, '+10', 'Score plus 10 points')
+    expect(await rowIdsOf(snzScoredWidget), 'flipping pull keeps same-day 10p ahead of 3p').toEqual([negId, targetId, posId, zeroId])
+    expect(await rowIdsOf(snzUnscoredWidget)).toEqual([unscSnzId])
+    await expect(snzScoredWidget.locator(`.list-item-container.selected[data-id="${targetId}"]`)).toHaveCount(1)
+    expect(await page.evaluate(() => (window as any).MindBox.get())).toBe(`#sc_target id:${belowId}`)
+    await expect(meta1).toHaveText('3y9d · +10')
+    expect(await measureTargetGeometry(page, targetId, belowId), 'flipping pull keeps height unchanged').toEqual(geoBefore)
+    expect(await page.evaluate(() => (window._item('#sc_target', true) as any)?.text?.split('\n')[0])).toBe(pullPosLine)
+
+    // Remove pull -> drops mark.score.pull, restores solo +10 mark without role/aria-label, order/selection/badge/height unchanged
+    const pullRemovedLine = '#sc_target #todo 10p baseline height and live score target'
+    await page2.evaluate(l => {
+      ;(window._item('#sc_target') as any).write(l + '\nextra line below for stable box height', '')
+    }, pullRemovedLine)
+    for (const w of [snzScoredWidget, snzAllWidget]) {
+      const row = w.locator(`.list-item-container[data-id="${targetId}"]`)
+      await expect(row.locator('mark.score.pull'), 'removing pull drops pull mark').toHaveCount(0, { timeout: 15_000 })
+      const solo = row.locator('mark.score')
+      await expect(solo).toHaveCount(1)
+      await expect(solo).toHaveText('+10')
+      await expect(solo).toHaveAttribute('title', 'score: +10')
+      expect(await solo.getAttribute('role'), 'restored solo points mark drops role').toBeNull()
+      expect(await solo.getAttribute('aria-label'), 'restored solo points mark drops aria-label').toBeNull()
+    }
+    expect(await rowIdsOf(snzScoredWidget), 'removing pull keeps order unchanged').toEqual([negId, targetId, posId, zeroId])
+    expect(await rowIdsOf(snzUnscoredWidget)).toEqual([unscSnzId])
+    await expect(snzScoredWidget.locator(`.list-item-container.selected[data-id="${targetId}"]`)).toHaveCount(1)
+    expect(await page.evaluate(() => (window as any).MindBox.get())).toBe(`#sc_target id:${belowId}`)
+    await expect(meta1).toHaveText('3y9d · +10')
+    expect(await measureTargetGeometry(page, targetId, belowId), 'removing pull keeps height unchanged').toEqual(geoBefore)
+    expect(await page.evaluate(() => (window._item('#sc_target', true) as any)?.text?.split('\n')[0])).toBe(pullRemovedLine)
+
     // Edit in page2 to remove score while snoozed -> score drops live, row moves from scored:true to scored:false without reload, height unchanged
     await page2.evaluate(() => {
       ;(window._item('#sc_target') as any).write('#sc_target #todo baseline height and live score target\nextra line below for stable box height', '')
@@ -2247,44 +2477,31 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
     expect(await measureTargetGeometry(page, targetId, belowId)).toEqual(geoBefore)
 
     const pairColors = await snzScoredWidget.evaluate((w, [pid, nid]) => {
-      const parse = (s: string) => {
-        const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/)
-        return m ? [+m[1], +m[2], +m[3], m[4] == null ? 1 : +m[4]] : [0, 0, 0, 1]
-      }
-      const over = (fg: number[], bg: number[]) => [0, 1, 2].map(i => fg[i]! * fg[3]! + bg[i]! * (1 - fg[3]!))
-      const lum = (rgb: number[]) => {
-        const lin = (c: number) => {
-          const x = c / 255
-          return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4)
-        }
-        return 0.2126 * lin(rgb[0]!) + 0.7152 * lin(rgb[1]!) + 0.0722 * lin(rgb[2]!)
-      }
-      const cr = (a: number[], b: number[]) => {
-        const [l1, l2] = [lum(a), lum(b)].sort((x, y) => y - x)
-        return +((l1! + 0.05) / (l2! + 0.05)).toFixed(2)
-      }
-      const rowBg = parse(getComputedStyle(w.closest('.container') ?? w).backgroundColor)
-      const decEl = w.querySelector(`.list-item-container[data-id="${pid}"] mark.score.decision`) as HTMLElement
-      const oddsEl = w.querySelector(`.list-item-container[data-id="${pid}"] mark.score.decision + mark.score`) as HTMLElement
+      const containerBg = getComputedStyle(w.closest('.container') ?? w).backgroundColor
+      const posBox = w.querySelector(`.list-item-container[data-id="${pid}"]`) as HTMLElement
+      const posRow = posBox.querySelector('.list-item') as HTMLElement
+      const decEl = posBox.querySelector('mark.score.decision') as HTMLElement
+      const oddsEl = posBox.querySelector('mark.score.decision + mark.score') as HTMLElement
       const negEl = w.querySelector(`.list-item-container[data-id="${nid}"] mark.score.neg`) as HTMLElement
-      const ageEl = w.querySelector(`.list-item-container[data-id="${pid}"] mark.age`) as HTMLElement
-      const [decCs, oddsCs, negCs, ageCs] = [decEl, oddsEl, negEl, ageEl].map(e => getComputedStyle(e))
+      const ageEl = posBox.querySelector('mark.age') as HTMLElement
+      const [posBoxCs, posRowCs, decCs, oddsCs, negCs, ageCs] = [posBox, posRow, decEl, oddsEl, negEl, ageEl].map(e => getComputedStyle(e))
       return {
+        containerBg, posItemBg: posBoxCs.backgroundColor, posRowBg: posRowCs.backgroundColor,
         decColor: decCs.color, decBg: decCs.backgroundColor,
         oddsColor: oddsCs.color, oddsBg: oddsCs.backgroundColor,
-        oddsContrastVsRow: cr(over(parse(oddsCs.color), rowBg), rowBg),
         negColor: negCs.color, negBg: negCs.backgroundColor,
         ageColor: ageCs.color,
       }
     }, [posId, negId] as const)
+    const oddsContrastVsRow = contrastOverStack(pairColors.oddsColor, [pairColors.containerBg, pairColors.posItemBg, pairColors.posRowBg, pairColors.oddsBg])
     expect(pairColors, `decision odds and unchanged sibling mark colors: ${JSON.stringify(pairColors)}`).toMatchObject({
       decColor: 'rgb(190, 160, 255)', decBg: 'rgba(190, 160, 255, 0.15)',
       oddsColor: 'rgba(190, 160, 255, 0.8)', oddsBg: 'rgba(0, 0, 0, 0)',
       negColor: 'rgb(242, 139, 130)', negBg: 'rgba(242, 139, 130, 0.15)',
       ageColor: 'rgb(255, 170, 68)',
     })
-    expect(pairColors.oddsContrastVsRow, 'decision odds contrast >= 4.5 against row background').toBeGreaterThanOrEqual(4.5)
-    console.log('S2_COLOR_E2E_METRICS', JSON.stringify(pairColors))
+    expect(oddsContrastVsRow, `decision odds contrast (${oddsContrastVsRow}) >= 4.5: ${JSON.stringify(pairColors)}`).toBeGreaterThanOrEqual(4.5)
+    console.log('S2_COLOR_E2E_METRICS', JSON.stringify({ ...pairColors, oddsContrastVsRow }))
 
     // Click each of the two marks on #sc_pos (stake mark and odds mark) and the mark on #sc_target
     const waitSelectedTarget = async (name: string, id: string) => {
@@ -2337,7 +2554,7 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
     await userSet(page, `#sc_zero id:${belowId}`)
     await expect(page.locator(`#super-container-${zeroId}`)).toBeVisible({ timeout: 15_000 })
     await expect(page.locator(`#super-container-${belowId}`)).toBeVisible({ timeout: 15_000 })
-    await expect(zeroMeta, 'ordinary Someday #sc_zero target badge is time-only ∞').toHaveText('∞', { timeout: 15_000 })
+    await expect(zeroMeta, 'ordinary Someday #sc_zero target status line shows word someday').toHaveText('someday', { timeout: 15_000 })
     await expect(zeroMeta).toHaveAttribute('title', 'someday')
     const zeroGeoBefore = await measureTargetGeometry(page, zeroId, belowId)
 
@@ -2367,57 +2584,143 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
       await expect(swingPill).toHaveAttribute('title', 'Swing 1.20 points')
       await expect(swingPill).toHaveAccessibleName('Swing 1.20 points')
       const styleAndWords = await w.locator(`.list-item-container[data-id="${zeroId}"] .list-item`).evaluate(row => {
-        const parse = (s: string) => {
-          const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/)
-          return m ? [+m[1], +m[2], +m[3], m[4] == null ? 1 : +m[4]] : [0, 0, 0, 1]
-        }
-        const over = (fg: number[], bg: number[]) => [0, 1, 2].map(i => fg[i]! * fg[3]! + bg[i]! * (1 - fg[3]!))
-        const lum = (rgb: number[]) => {
-          const lin = (c: number) => {
-            const x = c / 255
-            return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4)
-          }
-          return 0.2126 * lin(rgb[0]!) + 0.7152 * lin(rgb[1]!) + 0.0722 * lin(rgb[2]!)
-        }
-        const cr = (a: number[], b: number[]) => {
-          const [l1, l2] = [lum(a), lum(b)].sort((x, y) => y - x)
-          return +((l1! + 0.05) / (l2! + 0.05)).toFixed(2)
-        }
-        const box = row.closest('.container') as HTMLElement | null
-        const rowBg = parse(getComputedStyle(box ?? row).backgroundColor)
+        const containerBg = getComputedStyle((row.closest('.container') ?? row) as HTMLElement).backgroundColor
+        const itemContainer = row.closest('.list-item-container') as HTMLElement
         const askEl = row.querySelector('mark.score.ask') as HTMLElement
         const swEl = row.querySelector('mark.score.swing') as HTMLElement
-        const askCs = getComputedStyle(askEl)
-        const swCs = getComputedStyle(swEl)
-        const askFg = parse(askCs.color)
-        const askPillBg = over(parse(askCs.backgroundColor), rowBg)
-        const swFg = over(parse(swCs.color), rowBg)
+        const [itemCs, rowCs, askCs, swCs] = [itemContainer, row, askEl, swEl].map(e => getComputedStyle(e))
         return {
           rtl: row.classList.contains('rtl'),
+          containerBg,
+          itemBg: itemCs.backgroundColor,
+          rowBg: rowCs.backgroundColor,
           askColor: askCs.color,
           askBg: askCs.backgroundColor,
-          askContrastVsRow: cr(over(askFg, rowBg), rowBg),
-          askContrastVsPill: cr(over(askFg, askPillBg), askPillBg),
           swingColor: swCs.color,
           swingBg: swCs.backgroundColor,
-          swingContrastVsRow: cr(swFg, rowBg),
           text: (row.textContent ?? '').replace(/\s+/g, ' '),
         }
       })
+      const askRowStack = [styleAndWords.containerBg, styleAndWords.itemBg, styleAndWords.rowBg]
+      const askContrastVsRow = contrastOverStack(styleAndWords.askColor, askRowStack)
+      const askContrastVsPill = contrastOverStack(styleAndWords.askColor, [...askRowStack, styleAndWords.askBg])
+      const swingContrastVsRow = contrastOverStack(styleAndWords.swingColor, [...askRowStack, styleAndWords.swingBg])
       expect(styleAndWords.rtl, 'prefix ask row keeps rtl layout').toBe(true)
       expect(styleAndWords.askColor, 'ask mark uses rose foreground').toBe('rgb(240, 140, 190)')
       expect(styleAndWords.askBg, 'ask mark uses tinted rose pill background').toBe('rgba(240, 140, 190, 0.15)')
-      expect(styleAndWords.askContrastVsRow, 'ask mark contrast >= 4.5 against row background').toBeGreaterThanOrEqual(4.5)
-      expect(styleAndWords.askContrastVsPill, 'ask mark contrast >= 4.5 against own pill').toBeGreaterThanOrEqual(4.5)
+      expect(askContrastVsRow, `ask mark contrast (${askContrastVsRow}) >= 4.5: ${JSON.stringify(styleAndWords)}`).toBeGreaterThanOrEqual(4.5)
+      expect(askContrastVsPill, `ask mark contrast vs own pill (${askContrastVsPill}) >= 4.5: ${JSON.stringify(styleAndWords)}`).toBeGreaterThanOrEqual(4.5)
       expect(styleAndWords.swingColor, 'swing mark pairs with question rose tint').toBe('rgba(240, 140, 190, 0.8)')
       expect(styleAndWords.swingBg, 'swing mark has no filled pill').toBe('rgba(0, 0, 0, 0)')
-      expect(styleAndWords.swingContrastVsRow, 'swing mark contrast >= 4.5 against row background').toBeGreaterThanOrEqual(4.5)
+      expect(swingContrastVsRow, `swing mark contrast (${swingContrastVsRow}) >= 4.5: ${JSON.stringify(styleAndWords)}`).toBeGreaterThanOrEqual(4.5)
       expect(styleAndWords.text).toContain('Will the permit arrive?')
       expect(styleAndWords.text).not.toMatch(/ask:|swing:/)
     }
-    await expect(zeroMeta, 'Someday ask target badge stays time-only ∞ (no mirror)').toHaveText('∞', { timeout: 15_000 })
+    await expect(zeroMeta, 'Someday ask target status line stays word someday (no mirror)').toHaveText('someday', { timeout: 15_000 })
     await expect(zeroMeta).toHaveAttribute('title', 'someday')
     expect(await measureTargetGeometry(page, zeroId, belowId), 'Someday ask keeps item height and below item unchanged').toEqual(zeroGeoBefore)
+
+    // Verify computed colours, fork absence on pull, and >= 4.5 contrast on undimmed rows showing
+    // positive pull (+10) and negative pull (-2) beside decision (0.49, 14%) and question (? 0.00, 1.20)
+    await page2.evaluate(() => {
+      ;(window._item('#sc_neg') as any).write('#sc_neg #todo negative risk -2p (pull:-0.63,for:lease)', '')
+      ;(window._item('#sc_target') as any).write('#sc_target #todo 10p baseline height and live score target (pull:+0.63,for:lease)\nextra line below for stable box height', '')
+    })
+    await expect(snzScoredWidget.locator(`.list-item-container[data-id="${negId}"] mark.score.pull`)).toHaveAccessibleName('Pull minus 0.63 points away from lease', { timeout: 15_000 })
+    await expect(snzScoredWidget.locator(`.list-item-container[data-id="${targetId}"] mark.score.pull`)).toHaveAccessibleName('Pull plus 0.63 points toward lease', { timeout: 15_000 })
+    const pullColors = await snzScoredWidget.evaluate((w, [tid, nid, pid, zid]) => {
+      const containerBg = getComputedStyle(w.closest('.container') ?? w).backgroundColor
+      const box = (id: string) => w.querySelector(`.list-item-container[data-id="${id}"]`) as HTMLElement
+      const q = (id: string, sel: string) => box(id).querySelector(sel) as HTMLElement
+      const posBox = box(tid), negBox = box(nid)
+      const posRow = q(tid, '.list-item'), negRow = q(nid, '.list-item')
+      const posPull = q(tid, 'mark.score.pull')
+      const posPts = q(tid, 'mark.score.pull + mark.score.pos')
+      const negPull = q(nid, 'mark.score.pull')
+      const negPts = q(nid, 'mark.score.pull + mark.score.neg')
+      const decEl = q(pid, 'mark.score.decision')
+      const askEl = q(zid, 'mark.score.ask')
+      const snoozeBin = w.querySelector('.bin.snooze') as HTMLElement | null
+      let dragOverSnooze: Record<string, string | boolean> | null = null
+      if (snoozeBin) {
+        const wasEmpty = snoozeBin.children.length === 0
+        const ph = document.createElement('div')
+        try {
+          snoozeBin.appendChild(ph)
+          posBox.classList.add('sortable-drag')
+          negBox.classList.add('sortable-drag')
+          dragOverSnooze = {
+            wasEmpty,
+            posContainer: getComputedStyle(posBox).color,
+            posPull: getComputedStyle(posPull).color,
+            posPts: getComputedStyle(posPts).color,
+            negContainer: getComputedStyle(negBox).color,
+            negPull: getComputedStyle(negPull).color,
+            negPts: getComputedStyle(negPts).color,
+          }
+        } finally {
+          posBox.classList.remove('sortable-drag')
+          negBox.classList.remove('sortable-drag')
+          ph.remove()
+        }
+      }
+      const [posBoxCs, posRowCs, negBoxCs, negRowCs, ppCs, pPtsCs, npCs, nPtsCs, decCs, askCs] = [
+        posBox, posRow, negBox, negRow, posPull, posPts, negPull, negPts, decEl, askEl,
+      ].map(e => getComputedStyle(e))
+      return {
+        containerBg,
+        posItemBg: posBoxCs.backgroundColor, posRowBg: posRowCs.backgroundColor,
+        negItemBg: negBoxCs.backgroundColor, negRowBg: negRowCs.backgroundColor,
+        pullColor: ppCs.color, pullBg: ppCs.backgroundColor,
+        pullBefore: getComputedStyle(posPull, '::before').content,
+        decBefore: getComputedStyle(decEl, '::before').content,
+        negPullColor: npCs.color, negPullBg: npCs.backgroundColor,
+        posPtsColor: pPtsCs.color, posPtsBg: pPtsCs.backgroundColor,
+        negPtsColor: nPtsCs.color, negPtsBg: nPtsCs.backgroundColor,
+        decColor: decCs.color, askColor: askCs.color,
+        dragOverSnooze,
+      }
+    }, [targetId, negId, posId, zeroId] as const)
+    const posRowStack = [pullColors.containerBg, pullColors.posItemBg, pullColors.posRowBg]
+    const negRowStack = [pullColors.containerBg, pullColors.negItemBg, pullColors.negRowBg]
+    const pullContrastVsRow = contrastOverStack(pullColors.pullColor, posRowStack)
+    const pullContrastVsPill = contrastOverStack(pullColors.pullColor, [...posRowStack, pullColors.pullBg])
+    const posPtsContrastVsRow = contrastOverStack(pullColors.posPtsColor, [...posRowStack, pullColors.posPtsBg])
+    const negPtsContrastVsRow = contrastOverStack(pullColors.negPtsColor, [...negRowStack, pullColors.negPtsBg])
+    expect(pullColors.dragOverSnooze, `dragged over snooze bin adopts #fa4 on pull, paired signed points, and container: ${JSON.stringify(pullColors.dragOverSnooze)}`).toEqual({
+      wasEmpty: true,
+      posContainer: 'rgb(255, 170, 68)',
+      posPull: 'rgb(255, 170, 68)',
+      posPts: 'rgb(255, 170, 68)',
+      negContainer: 'rgb(255, 170, 68)',
+      negPull: 'rgb(255, 170, 68)',
+      negPts: 'rgb(255, 170, 68)',
+    })
+    expect(pullColors, `pull/paired-points/decision/ask colors: ${JSON.stringify(pullColors)}`).toMatchObject({
+      pullColor: 'rgb(190, 160, 255)', pullBg: 'rgba(190, 160, 255, 0.15)',
+      pullBefore: 'none', decBefore: '""',
+      negPullColor: 'rgb(190, 160, 255)', negPullBg: 'rgba(190, 160, 255, 0.15)',
+      posPtsColor: 'rgba(136, 221, 153, 0.8)', posPtsBg: 'rgba(0, 0, 0, 0)',
+      negPtsColor: 'rgba(242, 139, 130, 0.8)', negPtsBg: 'rgba(0, 0, 0, 0)',
+      decColor: 'rgb(190, 160, 255)', askColor: 'rgb(240, 140, 190)',
+    })
+    expect(pullContrastVsRow, `pull contrast vs row (${pullContrastVsRow}): ${JSON.stringify(pullColors)}`).toBeGreaterThanOrEqual(4.5)
+    expect(pullContrastVsPill, `pull contrast vs pill (${pullContrastVsPill}): ${JSON.stringify(pullColors)}`).toBeGreaterThanOrEqual(4.5)
+    expect(posPtsContrastVsRow, `paired +pts contrast vs row (${posPtsContrastVsRow}): ${JSON.stringify(pullColors)}`).toBeGreaterThanOrEqual(4.5)
+    expect(negPtsContrastVsRow, `paired -pts contrast vs row (${negPtsContrastVsRow}): ${JSON.stringify(pullColors)}`).toBeGreaterThanOrEqual(4.5)
+    console.log(
+      'S2_PULL_COLOR_E2E_METRICS',
+      JSON.stringify({ ...pullColors, pullContrastVsRow, pullContrastVsPill, posPtsContrastVsRow, negPtsContrastVsRow }),
+    )
+    if (process.env.PULL_SCREENSHOT_PATH) {
+      await snzScoredWidget.scrollIntoViewIfNeeded()
+      await snzScoredWidget.screenshot({ path: process.env.PULL_SCREENSHOT_PATH })
+    }
+    await page2.evaluate(() => {
+      ;(window._item('#sc_neg') as any).write('#sc_neg #todo negative risk -2p', '')
+      ;(window._item('#sc_target') as any).write('#sc_target #todo live target (stake:0.49) #decision\nextra line below for stable box height', '')
+    })
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'restored decision #sc_target and plain #sc_neg after pull color check', timeout: 15_000 }).toEqual([zeroId, negId, targetId, posId])
 
     const waitSelectedZeroSource = async () => {
       await waitSelectedTarget('#sc_zero', zeroId)
@@ -2452,7 +2755,7 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
     for (const w of [snzUnscoredWidget, snzAllWidget]) {
       await expect(w.locator(`.list-item-container[data-id="${zeroId}"] mark.score`), 'malformed ask drops both score marks').toHaveCount(0)
     }
-    await expect(zeroMeta, 'malformed Someday ask target badge stays time-only ∞').toHaveText('∞', { timeout: 15_000 })
+    await expect(zeroMeta, 'malformed Someday ask target status line stays word someday').toHaveText('someday', { timeout: 15_000 })
     await expect(zeroMeta).toHaveAttribute('title', 'someday')
     expect(await measureTargetGeometry(page, zeroId, belowId), 'malformed Someday ask keeps height unchanged').toEqual(zeroGeoBefore)
 
