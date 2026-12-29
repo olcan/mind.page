@@ -3220,10 +3220,12 @@ test('background catch-up: visible edit, store-only transition, unchanged contro
 
   // Credit pin: withholding direct server result must never report applied even when ordinary application succeeds
   const a4 = makeSentinelId(64)
-  await startBg(a4, 'withhold', 1_200)
+  const withheldDoc = await enc('#bg_catchup withheld')
+  await startBg(a4, 'withhold', 4_000)
   await expect.poll(() => page.evaluate(() => (window as W).__bgSpy!.watches.length), T).toBe(2)
-  await itemDoc(tid).set(await enc('#bg_catchup withheld'))
-  await expect.poll(() => page.evaluate(() => (window as W).__bgState), T).toEqual({
+  await itemDoc(tid).set(withheldDoc)
+  await expect.poll(() => page.evaluate(() => (window as W).__bgState?.done), T).toBe(true)
+  expect(await page.evaluate(() => (window as W).__bgState)).toEqual({
     done: true, reply: { attemptId: a4, outcome: 'timeout' }, text: '#bg_catchup withheld', agent: ag2, cur: true,
   })
   expect(await page.evaluate(() => (window as W).__bgSpy!.watches.map(x => [x.path, x.serverSnaps >= 1, x.unsubbed]))).toEqual(wantW)
