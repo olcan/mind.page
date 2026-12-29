@@ -324,8 +324,25 @@ test('direct typed reads and dependency prefixes are memoized, evaluation script
   // dependent: a transient read (eval_macros with replace_items) must run the macro ONCE
   await page.evaluate(() => void window._create('#e2e_memo_macrodep <<++window.__e2e_counter>>\n```js\nconst E2E_MACRO_VALUE = "$name"\n```'))
   await page.evaluate(() => void window._create('#e2e_memo_macrouser #_e2e_memo_macrodep\n```js\nconst E2E_MACRO_USER = 1\n```'))
+  // a $cid-only dependency (plain, escaped, and adjacent $cid tokens) and a code-macro dependency
+  // (fallback) to pin debug_store replay and non-repetition across memo clear, edit, and id swap
+  const cidDep = (n: number) =>
+    `#e2e_memo_ciddep\n\`\`\`js\nconst E2E_CID_VER = ${n}\nconst E2E_CID_VAL = "$cid"\nconst E2E_CID_ESC = "\\\\$cid"\nconst E2E_CID_ADJ = "$cid$cid"\n\`\`\``
+  await page.evaluate(t => void window._create(t), cidDep(1))
+  await page.evaluate(() =>
+    void window._create('#e2e_memo_ciduser #_e2e_memo_ciddep\n```js\nconst E2E_CID_OWN = "$cid"\nconst E2E_CID_OWN_ESC = "\\\\$cid"\nconst E2E_CID_OWN_ADJ = "$cid$cid"\n```'),
+  )
+  await page.evaluate(() =>
+    void window._create('#e2e_memo_cmacdep\n```js\nconst E2E_CMAC = @{ ++window.__e2e_dbg_dep_cmac; JSON.stringify("cmac_ok") }@\n```'),
+  )
+  await page.evaluate(() => void window._create('#e2e_memo_cmacuser #_e2e_memo_cmacdep\n```js\nE2E_CMAC\n```'))
+  const allFixtureNames = [
+    '#e2e_memo_user', '#e2e_memo_dep', '#e2e_memo_tokendep', '#e2e_memo_tokenuser',
+    '#e2e_memo_incl', '#e2e_memo_macrodep', '#e2e_memo_macrouser',
+    '#e2e_memo_ciddep', '#e2e_memo_ciduser', '#e2e_memo_cmacdep', '#e2e_memo_cmacuser',
+  ]
   await expect
-    .poll(() => page.evaluate(() => ['#e2e_memo_user', '#e2e_memo_dep', '#e2e_memo_tokendep', '#e2e_memo_tokenuser', '#e2e_memo_incl', '#e2e_memo_macrodep', '#e2e_memo_macrouser'].every(n => !!window._item(n, true)?.saved_id)), {
+    .poll(() => page.evaluate(names => names.every(n => !!window._item(n, true)?.saved_id), allFixtureNames), {
       timeout: 30_000,
     })
     .toBe(true)
@@ -432,6 +449,187 @@ test('direct typed reads and dependency prefixes are memoized, evaluation script
   expect(whole.removed, 'the regex selector removed the dependency block').not.toContain('const E2E_MEMO')
   expect(whole.kept, 'the string selector matched no block').toContain('const E2E_MEMO = 1')
   expect(whole.after, 'whole-item reads touch no prefix memo counter').toEqual(whole.before)
+  // debug_store pins (captured BEFORE memo clear, dependency edit, and same-label id swap; first
+  // reads of the delayed slots happen AFTER all three mutations below): discovery without
+  // formatting, default 'other', replacement before execution even on throw, skip_eval isolation,
+  // live-source parity on token-free / $cid-only / fallback paths, sync & async, macro/callback
+  // non-repetition, and bound hostile vs. unbound cyclic context
+  const dbgSetup = await page.evaluate(async () => {
+    const w = window as any
+    w.__e2e_dbg_macro = 0
+    w.__e2e_dbg_dep_cmac = 0
+    w.__e2e_dbg_cid_cb = 0
+    const user = w._item('#e2e_memo_user')
+    const incl = w._item('#e2e_memo_incl')
+    const cidUser = w._item('#e2e_memo_ciduser')
+    const tokUser = w._item('#e2e_memo_tokenuser')
+    const cmacUser = w._item('#e2e_memo_cmacuser')
+    // discovery without formatting + default 'other' + replacement + throwing replacement + skip_eval
+    const skipFreshBefore = Object.prototype.hasOwnProperty.call(w.__item(cidUser.id), 'debug_store')
+    cidUser.eval('E2E_CID_VER', { trigger: 'e2e_dbg_skip_fresh', skip_eval: true, cid: 'cid_skip' })
+    const skipFreshAfter = Object.prototype.hasOwnProperty.call(w.__item(cidUser.id), 'debug_store')
+    user.eval('E2E_MEMO') // default trigger 'other'
+    const otherDesc = Object.getOwnPropertyDescriptor(user.debug_store, 'other')
+    const memoSnap = () => ({ read: { ...w._read_memo }, prefix: { ...w._deps_prefix_memo } })
+    const discBefore = memoSnap()
+    const hasOtherKey = Object.keys(user.debug_store).includes('other')
+    const discAfter = memoSnap()
+    user.eval('E2E_MEMO + 1', { trigger: 'e2e_dbg_rep' })
+    user.eval('E2E_MEMO + 2', { trigger: 'e2e_dbg_rep' })
+    const repText = String(user.debug_store['e2e_dbg_rep'])
+    let threwMsg = ''
+    try { user.eval('throw new Error("e2e_dbg_boom")', { trigger: 'e2e_dbg_rep' }) } catch (e: any) { threwMsg = String(e?.message ?? e) }
+    const boomText = String(user.debug_store['e2e_dbg_rep'])
+    user.eval('E2E_SKIP_NEW', { trigger: 'e2e_dbg_skip_new', skip_eval: true })
+    user.eval('E2E_SKIP_OVER', { trigger: 'e2e_dbg_rep', skip_eval: true })
+    const skipNewListed = Object.keys(user.debug_store).includes('e2e_dbg_skip_new')
+    const afterSkipOver = String(user.debug_store['e2e_dbg_rep'])
+    // capture exact live scripts pushed to _item_eval_js_full WITHOUT reading any delayed debug slot
+    const live: Record<string, string> = {}
+    const origArr = (w._item_eval_js_full ??= [])
+    const origPush = origArr.push
+    let capKey = ''
+    origArr.push = function (...a: any[]) {
+      if (capKey === 'delayed' && typeof a[0] === 'string' && a[0].includes("const __trigger = 'e2e_dbg_delayed';")) live[capKey] = a[0]
+      else if (capKey && capKey !== 'delayed' && typeof a[0] === 'string') live[capKey] = a[0]
+      return origPush.apply(this, a)
+    }
+    const capture = <T,>(k: string, fn: () => T): T => {
+      capKey = k
+      try { return fn() } finally { capKey = '' }
+    }
+    let nestedOut: any
+    let asyncOut: any
+    const cidVals: Record<string, any> = {}
+    try {
+      // pass inner source via a variable so outer incl.eval does not consume @{...}@ before user.eval runs
+      w.__e2e_dbg_inner_src = 'const E2E_M = @{ ++window.__e2e_dbg_macro; "10" }@; window.__e2e_dbg_run = [E2E_MEMO, E2E_MEMO_ID, E2E_OWN_NAME, E2E_M]; window.__e2e_dbg_run'
+      nestedOut = capture('delayed', () =>
+        incl.eval('window._item("#e2e_memo_user").eval(window.__e2e_dbg_inner_src, { trigger: "e2e_dbg_delayed" })', { trigger: 'e2e_dbg_outer' }),
+      )
+      asyncOut = await capture('async_delayed', () =>
+        user.eval('return [E2E_MEMO, E2E_MEMO_ID]', { trigger: 'e2e_dbg_async_delayed', async: true, async_simple: true }),
+      )
+      const cidExpr = 'window.__e2e_cid_run = [E2E_CID_VAL, E2E_CID_ESC, E2E_CID_ADJ, E2E_CID_OWN, E2E_CID_OWN_ESC, E2E_CID_OWN_ADJ, E2E_CID_VER]; window.__e2e_cid_run'
+      cidVals.a = capture('cid_a', () => cidUser.eval(cidExpr, { trigger: 'e2e_cid_a', cid: 'cid_alpha' }))
+      cidVals.b = capture('cid_b', () => cidUser.eval(cidExpr, { trigger: 'e2e_cid_b', cid: 'cid_beta' }))
+      cidVals.none = capture('cid_none', () => cidUser.eval(cidExpr, { trigger: 'e2e_cid_none' }))
+      cidVals.cb = capture('cid_cb', () =>
+        cidUser.eval(cidExpr, { trigger: 'e2e_cid_cb', cid: () => { w.__e2e_dbg_cid_cb++; return 'cid_cb' } }),
+      )
+      cidVals.unusual = capture('cid_unusual', () => cidUser.eval(cidExpr, { trigger: 'e2e_cid_unusual', cid: 'cid $& 1' }))
+      cidVals.async = await capture('cid_async', () =>
+        cidUser.eval('return [E2E_CID_VAL, E2E_CID_ADJ, E2E_CID_VER]', { trigger: 'e2e_cid_async', cid: 'cid_async', async: true, async_simple: true }),
+      )
+      cidVals.fbTok = capture('fb_tok', () => tokUser.eval('E2E_DEP_NAME', { trigger: 'e2e_fb_tok' }))
+      cidVals.fbCmac = capture('fb_cmac', () => cmacUser.eval('E2E_CMAC', { trigger: 'e2e_fb_cmac' }))
+      w.__e2e_dbg_tojson = 0
+      const hostileCtx = ['cid-hostile', "#a'b\"c\\d\ne</script>@{1+1}@$id```", { toJSON() { w.__e2e_dbg_tojson++; return 'lazy-json' } }]
+      cidVals.hostile = capture('cid_hostile', () =>
+        cidUser.eval('window.__e2e_cid_ctx_run = [E2E_CID_VAL, __eval_context[0], __eval_context[1]]; window.__e2e_cid_ctx_run', {
+          trigger: 'e2e_cid_hostile', cid: 'cid_ctx', bind_context: true, context: hostileCtx,
+        }),
+      )
+      Object.keys(cidUser.debug_store) // discovery must not trigger lazy toJSON formatting
+      const cyc = Object.create(null)
+      cyc.self = cyc
+      cidVals.cyc = capture('cid_cyc', () =>
+        cidUser.eval('[E2E_CID_VAL, 1 + 1]', { trigger: 'e2e_cid_cyc', cid: 'cid_cyc', context: cyc }),
+      )
+      // round 91 live-eval cases: (1) macro mutating options.cid to callback and getter call count,
+      // (2) trigger macro generating DEPS_MARK before the real dependency insertion boundary
+      w.__e2e_cid_mut_calls = 0
+      w.__e2e_cid_mut_opts = { trigger: 'e2e_cid_mut', cid: 'abc' }
+      w.__e2e_cid_mut_cb = (0, eval)("() => { window.__e2e_cid_mut_calls++; return 'changed' }")
+      try {
+        cidVals.mut = String(capture('cid_mut', () =>
+          cidUser.eval('const z = @{(window.__e2e_cid_mut_opts.cid = window.__e2e_cid_mut_cb, 0)}@; E2E_CID_VAL', w.__e2e_cid_mut_opts),
+        ))
+      } catch (e: any) {
+        cidVals.mut = `ERR: ${e?.name ?? ''}: ${e?.message ?? e}`
+      }
+      const cidMutCalls = w.__e2e_cid_mut_calls
+      w.__e2e_cid_getter_calls = 0
+      const cidGetterOpts = { trigger: 'e2e_cid_getter', get cid() { return 'c' + ++w.__e2e_cid_getter_calls } }
+      cidVals.getter = String(capture('cid_getter', () => cidUser.eval('E2E_CID_VAL', cidGetterOpts)))
+      const cidGetterCalls = w.__e2e_cid_getter_calls
+      let trigGetterCalls = 0
+      cidUser.eval('E2E_CID_VAL', { cid: 'x', skip_eval: true, get trigger() { trigGetterCalls++; return 'e2e_trig_cnt' } })
+      const markTrigger = '@{String.fromCharCode(0,1,100,101,112,115,1,0)}@'
+      let markTriggerSkipVal: string
+      try {
+        const skipScript: string = cidUser.eval('E2E_CID_VAL', { cid: 'x', trigger: markTrigger, skip_eval: true })
+        markTriggerSkipVal = String((0, eval)(skipScript))
+      } catch (e: any) {
+        markTriggerSkipVal = `ERR: ${e?.name ?? ''}: ${e?.message ?? e}`
+      }
+      let markTriggerEvalVal: string
+      try {
+        markTriggerEvalVal = String(capture('cid_mark_trigger', () => cidUser.eval('E2E_CID_VAL', { cid: 'x', trigger: markTrigger })))
+      } catch (e: any) {
+        markTriggerEvalVal = `ERR: ${e?.name ?? ''}: ${e?.message ?? e}`
+      }
+      cidVals.regressions = {
+        cidMutVal: cidVals.mut, cidMutCalls,
+        cidGetterVal: cidVals.getter, cidGetterCalls,
+        trigGetterCalls, markTriggerSkipVal, markTriggerEvalVal,
+      }
+      // round 93: token-free dependency path with an expandable header token must keep small-template cid order
+      cidVals.tokenFreeHeaderCid = user.eval('"$cid"', {
+        trigger: '$name',
+        cid: (_match: string, _offset: number, source: string) => (source.includes('const E2E_MEMO = 1') ? 'full' : 'short'),
+      })
+    } finally {
+      origArr.push = origPush
+    }
+    w.__e2e_dbg_live = live
+    return {
+      skipFreshBefore, skipFreshAfter, hasOtherKey, discUnchanged: JSON.stringify(discBefore) === JSON.stringify(discAfter),
+      otherDesc: otherDesc ? { hasGet: typeof otherDesc.get === 'function', hasSet: otherDesc.set !== undefined, enumerable: otherDesc.enumerable, configurable: otherDesc.configurable } : null,
+      repHas2: repText.includes('E2E_MEMO + 2') && !repText.includes('E2E_MEMO + 1'),
+      threwMsg, boomReplaced: boomText.includes('e2e_dbg_boom') && !boomText.includes('E2E_MEMO + 2'),
+      skipNewListed, afterSkipSame: afterSkipOver === boomText,
+      nestedOut, asyncOut, cidVals,
+      macroCount: w.__e2e_dbg_macro, depCmacCount: w.__e2e_dbg_dep_cmac, cidCbCount: w.__e2e_dbg_cid_cb,
+      toJsonBeforeRead: w.__e2e_dbg_tojson,
+    }
+  })
+  expect(dbgSetup.skipFreshBefore).toBe(false)
+  expect(dbgSetup.skipFreshAfter, 'skip_eval creates no debug_store on a fresh item').toBe(false)
+  expect(dbgSetup.hasOtherKey).toBe(true)
+  expect(dbgSetup.discUnchanged, 'Object.keys discovery does no memo/read formatting').toBe(true)
+  expect(dbgSetup.otherDesc).toEqual({ hasGet: true, hasSet: false, enumerable: true, configurable: true })
+  expect(dbgSetup.repHas2, 'later eval replaces debug slot').toBe(true)
+  expect(dbgSetup.threwMsg).toBe('e2e_dbg_boom')
+  expect(dbgSetup.boomReplaced, 'throwing eval replaces debug slot before execution').toBe(true)
+  expect(dbgSetup.skipNewListed, 'skip_eval creates no slot').toBe(false)
+  expect(dbgSetup.afterSkipSame, 'skip_eval does not overwrite existing slot').toBe(true)
+  expect(dbgSetup.nestedOut).toEqual([1, depId, '#e2e_memo_user', 10])
+  expect(dbgSetup.asyncOut).toEqual([1, depId])
+  expect(dbgSetup.cidVals.a).toEqual(['cid_alpha', '\\$cid', 'cid_alphacid_alpha', 'cid_alpha', '\\$cid', 'cid_alphacid_alpha', 1])
+  expect(dbgSetup.cidVals.b).toEqual(['cid_beta', '\\$cid', 'cid_betacid_beta', 'cid_beta', '\\$cid', 'cid_betacid_beta', 1])
+  expect(dbgSetup.cidVals.none).toEqual(['$cid', '\\$cid', '$cid$cid', '$cid', '\\$cid', '$cid$cid', 1])
+  expect(dbgSetup.cidVals.cb).toEqual(['cid_cb', '\\$cid', 'cid_cbcid_cb', 'cid_cb', '\\$cid', 'cid_cbcid_cb', 1])
+  expect(dbgSetup.cidVals.unusual).toEqual(['cid $& 1', '\\$cid', 'cid $& 1cid $& 1', 'cid $& 1', '\\$cid', 'cid $& 1cid $& 1', 1])
+  expect(dbgSetup.cidVals.async).toEqual(['cid_async', 'cid_asynccid_async', 1])
+  expect(dbgSetup.cidVals.fbTok).toBe('#e2e_memo_tokenuser')
+  expect(dbgSetup.cidVals.fbCmac).toBe('cmac_ok')
+  expect(dbgSetup.cidVals.hostile).toEqual(['cid_ctx', 'cid-hostile', "#a'b\"c\\d\ne</script>@{1+1}@$id```"])
+  expect(dbgSetup.cidVals.cyc).toEqual(['cid_cyc', 2])
+  expect(dbgSetup.cidVals.regressions, 'round 91 live-eval cases: cid mutation/getter and marker-generating trigger').toEqual({
+    cidMutVal: 'changed',
+    cidMutCalls: 6,
+    cidGetterVal: 'c3',
+    cidGetterCalls: 3,
+    trigGetterCalls: 3,
+    markTriggerSkipVal: 'x',
+    markTriggerEvalVal: 'x',
+  })
+  expect(dbgSetup.cidVals.tokenFreeHeaderCid, 'round 93: token-free path with expandable header keeps small template for cid callback').toBe('short')
+  expect(dbgSetup.macroCount).toBe(1)
+  expect(dbgSetup.depCmacCount).toBe(1)
+  expect(dbgSetup.cidCbCount).toBeGreaterThan(0)
+  expect(dbgSetup.toJsonBeforeRead, 'bound context toJSON does not run during eval or key discovery').toBe(0)
   // the budget: a prefix over the live budget is assembled and returned but not stored (oversize),
   // an insertion that would exceed the budget clears the map first, and entries and chars track
   // what is stored (new read options make new keys, i.e. misses, without changing the text much)
@@ -485,9 +683,123 @@ test('direct typed reads and dependency prefixes are memoized, evaluation script
   expect(twinId).not.toBe(depId)
   await expect.poll(deep, { timeout: 30_000 }).toContain(`const E2E_MEMO_ID = "${twinId}"`)
   expect(await deep(), 'the deleted original is gone from the deep read').not.toContain(depId)
+  // also edit #e2e_memo_ciddep so delayed $cid debug reads prove they keep the old version literal
+  await page.evaluate(t => window._item('#e2e_memo_ciddep')!.write(t, ''), cidDep(2))
+  await expect.poll(() => page.evaluate(() => window._item('#e2e_memo_ciduser')!.read_deep('js', { replace_ids: true })), { timeout: 30_000 }).toContain('const E2E_CID_VER = 2')
+  // FIRST and SECOND reads of all delayed debug slots AFTER memo clear, dependency edits, and
+  // same-label id swap, plus Run replay through #_debug
+  const dbgVerify = await page.evaluate(({ oldDepId, newTwinId, cbBefore }) => {
+    const w = window as any
+    const live: Record<string, string> = w.__e2e_dbg_live
+    const parseDebug = (raw: string) => {
+      const m = raw.match(/^`eval\(…\)` on ([^\n]+)\n```js_input\n([\s\S]+)\n```$/)
+      if (!m) return { ok: false, stack: '', numberedOk: false, body: '' }
+      const lines = m[2].split('\n')
+      let numberedOk = true
+      const bodyLines = lines.map((l, i) => {
+        const pfx = `/*${i + 1}*/ `
+        if (!l.startsWith(pfx)) numberedOk = false
+        return l.slice(pfx.length)
+      })
+      return { ok: true, stack: m[1], numberedOk, body: bodyLines.join('\n') }
+    }
+    const replay = (debugText: string) => {
+      const beforeIds = new Set((w.__items as any[]).map(i => i.id))
+      w._create('#_debug ' + debugText, { run: true, save: false })
+      const created = (w.__items as any[]).find(i => !beforeIds.has(i.id))
+      if (created) w._item(created.id, true)?.delete(false)
+    }
+    const memoSnap = () => ({ read: { ...w._read_memo }, prefix: { ...w._deps_prefix_memo } })
+    const beforeRead = memoSnap()
+    const checkSlot = (itemName: string, trig: string, liveKey: string, expectStack: string, checkExactLive: boolean) => {
+      const ds = w._item(itemName).debug_store
+      const r1 = String(ds[trig])
+      const r2 = String(ds[trig])
+      const p = parseDebug(r1)
+      return {
+        r1,
+        sameTwice: r1 === r2,
+        ok: p.ok,
+        numberedOk: p.numberedOk,
+        stackMatch: p.stack === expectStack,
+        exactLive: checkExactLive ? p.body === live[liveKey] : null,
+        body: p.body,
+      }
+    }
+    const slots = {
+      delayed: checkSlot('#e2e_memo_user', 'e2e_dbg_delayed', 'delayed', '#e2e_memo_user < #e2e_memo_incl', true),
+      asyncDelayed: checkSlot('#e2e_memo_user', 'e2e_dbg_async_delayed', 'async_delayed', '#e2e_memo_user', true),
+      cidA: checkSlot('#e2e_memo_ciduser', 'e2e_cid_a', 'cid_a', '#e2e_memo_ciduser', true),
+      cidB: checkSlot('#e2e_memo_ciduser', 'e2e_cid_b', 'cid_b', '#e2e_memo_ciduser', true),
+      cidNone: checkSlot('#e2e_memo_ciduser', 'e2e_cid_none', 'cid_none', '#e2e_memo_ciduser', true),
+      cidCb: checkSlot('#e2e_memo_ciduser', 'e2e_cid_cb', 'cid_cb', '#e2e_memo_ciduser', true),
+      cidUnusual: checkSlot('#e2e_memo_ciduser', 'e2e_cid_unusual', 'cid_unusual', '#e2e_memo_ciduser', true),
+      cidAsync: checkSlot('#e2e_memo_ciduser', 'e2e_cid_async', 'cid_async', '#e2e_memo_ciduser', true),
+      fbTok: checkSlot('#e2e_memo_tokenuser', 'e2e_fb_tok', 'fb_tok', '#e2e_memo_tokenuser', true),
+      fbCmac: checkSlot('#e2e_memo_cmacuser', 'e2e_fb_cmac', 'fb_cmac', '#e2e_memo_cmacuser', true),
+      cidHostile: checkSlot('#e2e_memo_ciduser', 'e2e_cid_hostile', 'cid_hostile', '#e2e_memo_ciduser', false),
+      cidCyc: checkSlot('#e2e_memo_ciduser', 'e2e_cid_cyc', 'cid_cyc', '#e2e_memo_ciduser', true),
+      cidMut: checkSlot('#e2e_memo_ciduser', 'e2e_cid_mut', 'cid_mut', '#e2e_memo_ciduser', true),
+      cidGetter: checkSlot('#e2e_memo_ciduser', 'e2e_cid_getter', 'cid_getter', '#e2e_memo_ciduser', true),
+      cidMarkTrigger: checkSlot('#e2e_memo_ciduser', '@{String.fromCharCode(0,1,100,101,112,115,1,0)}@', 'cid_mark_trigger', '#e2e_memo_ciduser', true),
+    }
+    const afterRead = memoSnap()
+    // exercise Run on delayed token-free slot, $cid slot, and bound hostile context slot
+    w.__e2e_dbg_run = null
+    replay(slots.delayed.r1)
+    const runDelayed = w.__e2e_dbg_run
+    w.__e2e_cid_run = null
+    replay(slots.cidA.r1)
+    const runCidA = w.__e2e_cid_run
+    w.__e2e_cid_ctx_run = null
+    replay(slots.cidHostile.r1)
+    const runCidHostile = w.__e2e_cid_ctx_run
+    return {
+      memoUnchanged: JSON.stringify(beforeRead) === JSON.stringify(afterRead),
+      slotSummary: Object.fromEntries(Object.entries(slots).map(([k, s]) => [k, { sameTwice: s.sameTwice, ok: s.ok, numberedOk: s.numberedOk, stackMatch: s.stackMatch, exactLive: s.exactLive }])),
+      delayedHasOld: slots.delayed.body.includes('const E2E_MEMO = 1') && slots.delayed.body.includes(`const E2E_MEMO_ID = "${oldDepId}"`) && !slots.delayed.body.includes('const E2E_MEMO = 2') && !slots.delayed.body.includes(newTwinId) && slots.delayed.body.includes("(() => {\n'use strict';"),
+      asyncHasWrapper: slots.asyncDelayed.body.includes("(async () => {\n'use strict';") && slots.cidAsync.body.includes("(async () => {\n'use strict';"),
+      cidAHasOld: slots.cidA.body.includes('const E2E_CID_VER = 1') && !slots.cidA.body.includes('const E2E_CID_VER = 2'),
+      cycNoBind: !slots.cidCyc.body.includes('__eval_context'),
+      hostileInlined: slots.cidHostile.body.includes('const __eval_context = ["cid-hostile"') && slots.cidHostile.body.includes('"lazy-json"') && !slots.cidHostile.body.includes('window._item_eval_context'),
+      toJsonAfterRead: w.__e2e_dbg_tojson,
+      macroAfter: w.__e2e_dbg_macro,
+      depCmacAfter: w.__e2e_dbg_dep_cmac,
+      cidCbUnchanged: w.__e2e_dbg_cid_cb === cbBefore,
+      cidMutBodyChanged: slots.cidMut.body.includes('const E2E_CID_VAL = "changed"'),
+      cidMutCallsAfter: w.__e2e_cid_mut_calls,
+      cidGetterBodyC3: slots.cidGetter.body.includes('const E2E_CID_VAL = "c3"'),
+      cidGetterCallsAfter: w.__e2e_cid_getter_calls,
+      cidMarkBodyOk:
+        slots.cidMarkTrigger.body.includes('const E2E_CID_VAL = "x"') &&
+        slots.cidMarkTrigger.body.includes(`const __trigger = '${String.fromCharCode(0, 1, 100, 101, 112, 115, 1, 0)}';`),
+      runDelayed,
+      runCidA,
+      runCidHostile,
+    }
+  }, { oldDepId: depId, newTwinId: twinId, cbBefore: dbgSetup.cidCbCount })
+  expect(dbgVerify.memoUnchanged, 'reading debug slots never looks up readMemo or depsPrefixMemo').toBe(true)
+  expect(dbgVerify.slotSummary).toEqual(Object.fromEntries(Object.keys(dbgVerify.slotSummary).map(k => [k, { sameTwice: true, ok: true, numberedOk: true, stackMatch: true, exactLive: k === 'cidHostile' ? null : true }])))
+  expect(dbgVerify.toJsonAfterRead, 'bound context toJSON runs lazily once per getter read (twice)').toBe(2)
+  expect(dbgVerify.delayedHasOld, 'delayed read keeps old literals, old depId, and sync wrapper').toBe(true)
+  expect(dbgVerify.asyncHasWrapper, 'async delayed reads keep async wrapper').toBe(true)
+  expect(dbgVerify.cidAHasOld, 'delayed $cid read keeps old dep version after edit').toBe(true)
+  expect(dbgVerify.cycNoBind, 'unbound cyclic context omits __eval_context').toBe(true)
+  expect(dbgVerify.hostileInlined, 'bound hostile context inlines serialized tuple').toBe(true)
+  expect(dbgVerify.macroAfter, 'reading debug slot never repeats own code_macro effect').toBe(1)
+  expect(dbgVerify.depCmacAfter, 'reading fallback debug slot never repeats dep code_macro effect').toBe(1)
+  expect(dbgVerify.cidCbUnchanged, 'reading callback-cid debug slot never repeats skipEscaped callback').toBe(true)
+  expect(dbgVerify.cidMutBodyChanged, 'delayed debug read of macro-mutated cid slot shows callback output').toBe(true)
+  expect(dbgVerify.cidMutCallsAfter, 'reading macro-mutated cid debug slot twice keeps callback count at 6').toBe(6)
+  expect(dbgVerify.cidGetterBodyC3, 'delayed debug read of getter cid slot shows c3').toBe(true)
+  expect(dbgVerify.cidGetterCallsAfter, 'reading getter cid debug slot twice keeps getter count at 3').toBe(3)
+  expect(dbgVerify.cidMarkBodyOk, 'delayed debug read of marker-trigger slot keeps valid trigger and deps').toBe(true)
+  expect(dbgVerify.runDelayed).toEqual([1, depId, '#e2e_memo_user', 10])
+  expect(dbgVerify.runCidA).toEqual(['cid_alpha', '\\$cid', 'cid_alphacid_alpha', 'cid_alpha', '\\$cid', 'cid_alphacid_alpha', 1])
+  expect(dbgVerify.runCidHostile).toEqual(['cid_ctx', 'cid-hostile', "#a'b\"c\\d\ne</script>@{1+1}@$id```"])
   // cleanup once the twin has its saved id (it was created moments ago)
   await expect.poll(() => page.evaluate(() => window._item('#e2e_memo_dep', true)?.saved_id ?? null), { timeout: 30_000 }).toBeTruthy()
-  const ids = await page.evaluate(() => ['#e2e_memo_user', '#e2e_memo_dep', '#e2e_memo_tokendep', '#e2e_memo_tokenuser', '#e2e_memo_incl', '#e2e_memo_macrodep', '#e2e_memo_macrouser'].map(n => window._item(n)!.saved_id))
+  const ids = await page.evaluate(names => names.map(n => window._item(n)!.saved_id), allFixtureNames)
   for (const id of ids) await firestore().collection('items').doc(id!).delete()
 })
 

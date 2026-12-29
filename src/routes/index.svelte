@@ -816,16 +816,22 @@
   }
   if (typeof window != 'undefined') window['_deps_prefix_memo'] = depsPrefixStats
   // the memoized dependency part of a typed deep read (see the comment above): the text, its memo
-  // key (null when the read is not memoizable) and whether it carries a code macro or a $ token
-  // (recorded once per memo key: eval() runs its replacement passes over the item's own part and
-  // the code only when it does not); used by read() and eval()
-  const PER_EVALUATION_TOKENS = /@\{|\$id|\$name|\$hash|\$deephash|\$cid/
+  // key (null when the read is not memoizable) and its per-evaluation token class ('none' for
+  // token-free, 'cid' when $cid is the only dependency token, 'other' for code macros or earlier
+  // $ tokens; recorded once per memo key); used by read() and eval()
+  type DepsTokenKind = 'none' | 'cid' | 'other'
+  const EARLIER_EVAL_TOKENS = /@\{|\$id|\$name|\$hash|\$deephash/
+  const CID_TOKEN = /\$cid/
+  const PLAIN_CID = /^[A-Za-z0-9_.:-]+$/
   const DEPS_MARK = '\u0000\u0001deps\u0001\u0000' // stands in for the dependency part while the passes run
-  const depsPrefixTokens = new Map<string, boolean>()
-  function depsPrefix(item, type: string, options: object): { text: string; key: string | null; tokens: boolean } {
+  const EVAL_CONTEXT_BINDING = 'const __eval_context = window._item_eval_context[window._item_eval_context.length - 1];'
+  const depsPrefixTokens = new Map<string, DepsTokenKind>()
+  const classifyDepsTokens = (text: string): DepsTokenKind =>
+    EARLIER_EVAL_TOKENS.test(text) ? 'other' : CID_TOKEN.test(text) ? 'cid' : 'none'
+  function depsPrefix(item, type: string, options: object): { text: string; key: string | null; tokens: DepsTokenKind } {
     const key = depsPrefixKey(item, type, options)
     let text = key ? depsPrefixMemo.get(key) : undefined
-    let tokens: boolean | undefined = key ? depsPrefixTokens.get(key) : undefined
+    let tokens: DepsTokenKind | undefined = key ? depsPrefixTokens.get(key) : undefined
     if (text !== undefined) depsPrefixStats.hits++
     else {
       const parts = []
@@ -844,10 +850,47 @@
       text = parts.filter(s => s).join('\n')
       if (key) {
         depsPrefixStats.misses++
-        if (depsPrefixStore(key, text)) depsPrefixTokens.set(key, (tokens = PER_EVALUATION_TOKENS.test(text)))
+        if (depsPrefixStore(key, text)) depsPrefixTokens.set(key, (tokens = classifyDepsTokens(text)))
       }
     }
-    return { text, key, tokens: tokens ?? PER_EVALUATION_TOKENS.test(text) }
+    return { text, key, tokens: tokens ?? classifyDepsTokens(text) }
+  }
+
+  // shared assembly for live execution and lazy debug_store reads: splices the immutable
+  // dependency prefix at DEPS_MARK and (on the narrow $cid-only path) runs the same escaped $cid
+  // replacement over the whole spliced script; top-level factory avoids closing over eval()'s frame
+  function assembleEvalScript(template: string, deps: string, cid: string | undefined): string {
+    let text = template
+    if (deps) {
+      const at = text.indexOf(DEPS_MARK)
+      if (at >= 0) text = text.slice(0, at) + deps + text.slice(at + DEPS_MARK.length)
+    }
+    if (cid) text = text.replace(/\$cid/g, skipEscaped(cid))
+    return text
+  }
+
+  function makeDebugGetter(
+    template: string,
+    deps: string,
+    cid: string | undefined,
+    stack: string,
+    debug_context: unknown
+  ): () => string {
+    return () => {
+      let text = assembleEvalScript(template, deps, cid)
+      if (debug_context !== undefined) {
+        // inline the serialized tuple only in the lazy debug script so /debug remains
+        // self-contained on Run (which passes no context); escape $ and @ because debug runs
+        // still repeat the macro and $token passes above
+        const literal = JSON.stringify(debug_context)
+          .replace(/\$/g, '\\u0024')
+          .replace(/@/g, '\\u0040')
+          .replace(/\u2028/g, '\\u2028')
+          .replace(/\u2029/g, '\\u2029')
+        text = text.replace(EVAL_CONTEXT_BINDING, () => `const __eval_context = ${literal};`)
+      }
+      return appendBlock(`\`eval(…)\` on ${stack}`, 'js_input', addLineNumbers(text))
+    }
   }
 
   class _Item {
@@ -1860,8 +1903,8 @@
       )
 
       const evaljs_orig = evaljs // original evaljs passed to eval()
-      const context_binding = 'const __eval_context = window._item_eval_context[window._item_eval_context.length - 1];'
-      let deps_unreplaced = '' // a token-free dependency part, spliced in at DEPS_MARK after the replacement passes
+      let deps_unreplaced = '' // shared dependency part spliced in at DEPS_MARK on token-free or $cid-only paths
+      let deps_needs_cid = false
 
       // no wrapping or context prefix in debug mode (since already self-contained and wrapped)
       if (!options['debug']) {
@@ -1931,9 +1974,11 @@
             read_options['include_deps'] && !read_options['eval_macros'] && !read_options['replace_items']
               ? depsPrefix(items[this.index], type, _.merge({}, read_options, { include_deps: false }))
               : null
-          if (!deps || deps.tokens || !deps.text.trim()) evaljs = [this.read_deep(type, prefix_read_options), evaljs].join(';\n').trim()
+          if (!deps || deps.tokens === 'other' || !deps.text.trim())
+            evaljs = [this.read_deep(type, prefix_read_options), evaljs].join(';\n').trim()
           else {
             deps_unreplaced = deps.text.replace(/^\s+/, '') // the whole-prefix trim removed its leading whitespace
+            deps_needs_cid = deps.tokens === 'cid'
             const prefix = this.read(type, Object.assign({}, read_options, { deps_placeholder: DEPS_MARK }))
             evaljs = [prefix, evaljs].join(';\n').trim()
           }
@@ -1948,22 +1993,23 @@
         // (a re-render, a repeated hook or run with constant code) skips the parse of the whole
         // prefix, 0.6 ms of a 0.9 ms evaluation at desktop speed on a 1600-item corpus; the
         // script's top level declares only consts and the expression
+        // sync wrapper default (scoping AND performance, e.g. benchmark(()=>Math.random()) is 10-20x faster)
+        let wrapper_open = "(() => {\n'use strict';"
+        let wrapper_close = '})()'
         if (async) {
           // async wrapper
           if (options['async_simple']) {
             // use light-weight wrapper without output/logging into item
             // note this also disables running state, error handling, cache invalidation, etc
-            evaljs = ['(async () => {', "'use strict';", evaljs, '})()'].join('\n')
-          } else evaljs = ['_this.start(async () => {', "'use strict';", evaljs, '}) // _this.start'].join('\n')
-        } else {
-          // sync wrapper
-          // wrap evaljs in anonymous function for scoping AND performance
-          // e.g. benchmark(()=>Math.random()) is 10-20x faster with this wrapper
-          evaljs = ['(() => {', "'use strict';", evaljs, '})()'].join('\n')
+            wrapper_open = "(async () => {\n'use strict';"
+          } else {
+            wrapper_open = "_this.start(async () => {\n'use strict';"
+            wrapper_close = '}) // _this.start'
+          }
         }
 
-        if (options['trigger']) evaljs = [`const __trigger = '${options['trigger']}';`, evaljs].join('\n')
-        evaljs = [
+        const trigger_line = options['trigger'] ? [`const __trigger = '${options['trigger']}';`] : []
+        const header = [
           'undefined;',
           `const _id = '${this.id}';`,
           `const _name = '${this.name}';`,
@@ -1973,11 +2019,23 @@
           'const __this = __item(_id);',
           // capture options.context synchronously at script entry (only when requested by
           // bind_context) so async items/deps still see their arguments after eval() pops the stack
-          !options['bind_context'] ? [] : [context_binding],
-          evaljs,
+          !options['bind_context'] ? [] : [EVAL_CONTEXT_BINDING],
+          trigger_line,
+          wrapper_open,
         ]
           .flat()
           .join('\n')
+        // if the built header holds DEPS_MARK, or (on the new $cid dependency path) holds an earlier
+        // token/macro that could expand into DEPS_MARK before the splice, restore the full prefix
+        // BEFORE substitutions so macros run once and never collide with DEPS_MARK; on the older
+        // token-free path, keep the original small-template order (a macro generating DEPS_MARK there
+        // was already a limitation on master)
+        if (deps_unreplaced && (header.includes(DEPS_MARK) || (deps_needs_cid && EARLIER_EVAL_TOKENS.test(header)))) {
+          evaljs = deps_unreplaced + evaljs.slice(DEPS_MARK.length)
+          deps_unreplaced = ''
+          deps_needs_cid = false
+        }
+        evaljs = [header, evaljs, wrapper_close].join('\n')
       }
 
       // evaluate inline @{code_macros}@
@@ -2007,44 +2065,42 @@
       evaljs = evaljs.replace(/\$name/g, skipEscaped(this.name))
       evaljs = evaljs.replace(/\$hash/g, skipEscaped(this.hash))
       evaljs = evaljs.replace(/\$deephash/g, skipEscaped(this.deephash))
-      if (options['cid']) evaljs = evaljs.replace(/\$cid/g, skipEscaped(options['cid']))
-
-      // the token-free dependency part, at its place in the script (see the prefix step above)
-      if (deps_unreplaced) {
-        const at = evaljs.indexOf(DEPS_MARK)
-        evaljs = evaljs.slice(0, at) + deps_unreplaced + evaljs.slice(at + DEPS_MARK.length)
+      // retain the substituted template and shared dependency prefix before splicing so lazy
+      // debug_store getters assemble the identical script on demand without retaining evaljs
+      let debug_template = evaljs
+      let debug_deps = ''
+      let debug_cid: string | undefined = undefined
+      if (deps_needs_cid) {
+        evaljs = assembleEvalScript(evaljs, deps_unreplaced, undefined)
+        if (options['cid']) {
+          const cid = options['cid']
+          evaljs = evaljs.replace(/\$cid/g, skipEscaped(cid))
+          if (typeof cid === 'string' && PLAIN_CID.test(cid)) {
+            debug_deps = deps_unreplaced
+            debug_cid = cid
+          } else debug_template = evaljs
+        } else debug_deps = deps_unreplaced
+      } else {
+        if (options['cid']) evaljs = evaljs.replace(/\$cid/g, skipEscaped(options['cid']))
+        debug_template = evaljs
+        if (deps_unreplaced) {
+          evaljs = assembleEvalScript(evaljs, deps_unreplaced, undefined)
+          debug_deps = deps_unreplaced
+        }
       }
 
       // if skipping eval, just return the js code
       if (options['skip_eval']) return evaljs
 
       // store eval text under item.debug_store[trigger] for debugging, including a reverse stack string
-      let stack = evalStack
+      const stack = evalStack
         .map(id => item(id).name)
         .concat(this.name)
         .reverse()
         .join(' < ')
-      // the stored text is built on demand (a numbered copy of the whole prefix on every
-      // evaluation was a fifth of an evaluation's cost, tmp/init_perf): an enumerable getter, so
-      // the store lists its triggers and reads as before
-      const debug_text = evaljs
       const debug_context = !options['debug'] && options['bind_context'] ? options['context'] : undefined
       Object.defineProperty(this.debug_store, options['trigger'] || 'other', {
-        get: () => {
-          let text = debug_text
-          if (debug_context !== undefined) {
-            // inline the serialized tuple only in the lazy debug script so /debug remains
-            // self-contained on Run (which passes no context); escape $ and @ because debug runs
-            // still repeat the macro and $token passes above
-            const literal = JSON.stringify(debug_context)
-              .replace(/\$/g, '\\u0024')
-              .replace(/@/g, '\\u0040')
-              .replace(/\u2028/g, '\\u2028')
-              .replace(/\u2029/g, '\\u2029')
-            text = text.replace(context_binding, () => `const __eval_context = ${literal};`)
-          }
-          return appendBlock(`\`eval(…)\` on ${stack}`, 'js_input', addLineNumbers(text))
-        },
+        get: makeDebugGetter(debug_template, debug_deps, debug_cid, stack, debug_context),
         enumerable: true,
         configurable: true,
       })
