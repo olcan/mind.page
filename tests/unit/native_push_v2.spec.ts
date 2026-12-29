@@ -4,6 +4,9 @@ import { importV1Key } from '../../src/crypto.js'
 import type { HiddenIndex, HiddenWrapper } from '../../src/hidden.js'
 import type { BgDocSnapshot, BgReceipt } from '../../src/native_push_bg.js'
 import type { KdfSessionKeys } from '../../src/kdf_session.js'
+import { raisesLiveSignal, receiveSnapshot, type Receipt } from '../../src/live_signal.js'
+import { serverConfirmed } from '../../src/snapshot.js'
+import { SYNC_SIGN_ORDINARY_MS, createSyncSign, type SyncSignState } from '../../src/sync_sign.js'
 import {
   NATIVE_PUSH_FIELD,
   PUSH_MAX_CIPHERTEXT_CHARS,
@@ -1963,7 +1966,10 @@ test('5.4 badge: values, obsolete/unready/invalid, tabled blockers, stale twice,
     oldScans++
     return 2
   })
-  hOld.ctrl.setBadgeSource()
+  await hOld.waitSettled()
+  hOld.ctrl.onCurrentSnapshot() // denied post cleared dirty -> current alone stays silent
+  expect([oldScans, hOld.counts.badge]).toEqual([1, 1])
+  hOld.ctrl.setBadgeSource() // explicit wake retries
   hOld.ctrl.setBadgeSource()
   await hOld.waitSettled()
   expect([
@@ -1977,6 +1983,191 @@ test('5.4 badge: values, obsolete/unready/invalid, tabled blockers, stale twice,
   hOld.ctrl.onAccountDeparture()
   hOld.ctrl.onPushBadgeEvent()
   expect([oldScans, hOld.counts.badge]).toEqual([3, 3])
+})
+
+test('5.4 badge live update: stale hash stops reads until fresh registration posts newest count including zero with no duplicate scan', async () => {
+  const h = await makeV2Harness({ version: 2 })
+  let liveHash = 'v1'
+  let liveCount = 2
+  let v1Scans = 0
+  let v2Scans = 0
+  let v3Scans = 0
+  const makeReader = (boundHash: string, onScan: () => void) => () => {
+    onScan()
+    if (liveHash !== boundHash) return undefined
+    return liveCount
+  }
+
+  h.ctrl.setBadgeSource(makeReader('v1', () => { v1Scans++ }))
+  await h.waitSettled()
+  expect([v1Scans, h.bridgeCalls.filter(c => c.op === 'badge')]).toEqual([
+    1,
+    [{ op: 'badge', uid: OWNER, count: 2 }],
+  ])
+
+  // Live update invalidates v1 reader; first wake drops it and three rounds of minute marks,
+  // current callbacks, native wakes and visible returns stay silent
+  liveHash = 'v2'
+  liveCount = 3
+  const perRound: Array<[number, number]> = []
+  for (let i = 0; i < 3; i++) {
+    h.ctrl.setBadgeSource()
+    h.ctrl.onCurrentSnapshot()
+    h.ctrl.onPushBadgeEvent()
+    h.ctrl.onVisibleReturn()
+    await h.waitSettled()
+    perRound.push([v1Scans, h.counts.badge])
+  }
+  expect(perRound).toEqual([[2, 1], [2, 1], [2, 1]])
+
+  // Fresh v2 registration while not yet current withholds scan/post, then posts newest count once
+  h.serverCurrent = false
+  h.ctrl.setBadgeSource(makeReader('v2', () => { v2Scans++ }))
+  expect([v2Scans, h.counts.badge]).toEqual([0, 1])
+  h.serverCurrent = true
+  h.ctrl.onCurrentSnapshot()
+  h.ctrl.onCurrentSnapshot()
+  await h.waitSettled()
+  expect([v2Scans, h.bridgeCalls.filter(c => c.op === 'badge')]).toEqual([
+    1,
+    [
+      { op: 'badge', uid: OWNER, count: 2 },
+      { op: 'badge', uid: OWNER, count: 3 },
+    ],
+  ])
+
+  // Count drops to zero while not current -> one scan and one zero post on first current callback, none on second
+  liveCount = 0
+  h.serverCurrent = false
+  h.ctrl.setBadgeSource()
+  expect([v2Scans, h.counts.badge]).toEqual([1, 2])
+  h.serverCurrent = true
+  h.ctrl.onCurrentSnapshot()
+  h.ctrl.onCurrentSnapshot()
+  await h.waitSettled()
+  expect([v2Scans, h.bridgeCalls.filter(c => c.op === 'badge')]).toEqual([
+    2,
+    [
+      { op: 'badge', uid: OWNER, count: 2 },
+      { op: 'badge', uid: OWNER, count: 3 },
+      { op: 'badge', uid: OWNER, count: 0 },
+    ],
+  ])
+
+  // Second live update straight into count 0: stale v2 drops, fresh v3 posts 0 once, second current stays silent
+  liveHash = 'v3'
+  h.ctrl.setBadgeSource()
+  expect([v2Scans, h.counts.badge]).toEqual([3, 3])
+  h.ctrl.setBadgeSource(makeReader('v3', () => { v3Scans++ }))
+  h.ctrl.onCurrentSnapshot()
+  await h.waitSettled()
+  expect([v3Scans, h.bridgeCalls.filter(c => c.op === 'badge')]).toEqual([
+    1,
+    [
+      { op: 'badge', uid: OWNER, count: 2 },
+      { op: 'badge', uid: OWNER, count: 3 },
+      { op: 'badge', uid: OWNER, count: 0 },
+      { op: 'badge', uid: OWNER, count: 0 },
+    ],
+  ])
+})
+
+test('5.4 badge sync interplay: prior confirmation with applied pending write posts while sign waits, cache-only interval with same draft withholds', async () => {
+  const clock = new FakeClock(CLOCK, 10_000)
+  const h = await makeV2Harness({ version: 2, clock, serverConfirmed: false, serverCurrent: false })
+  h.pageReady = false
+  let pendingDraft = false
+  let latestSign: SyncSignState | null = null
+  const sign = createSyncSign({
+    now: () => clock.monoMs,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    online: true,
+    context: { eligible: true, visible: true, suppressed: false },
+    hasPendingWork: () => (pendingDraft ? 'item' : false),
+    onChange: s => { latestSign = s },
+  })
+  try {
+    let latestReceipt: Receipt = { n: 0, current: false }
+    let isServerCurrent = false
+    const setCurrent = (v: boolean) => { isServerCurrent = v; h.serverCurrent = v }
+    const receive = (fromCache: boolean, hasPendingWrites: boolean) => {
+      latestReceipt = receiveSnapshot(latestReceipt, fromCache)
+      const receipt = latestReceipt
+      setCurrent(false)
+      sign.onReceipt(receipt)
+      return { receipt, confirms: serverConfirmed({ fromCache, hasPendingWrites }) }
+    }
+    const applySealed = (snap: { receipt: Receipt; confirms: boolean }) => {
+      if (snap.confirms) {
+        h.serverConfirmed = true
+        h.pageReady = true
+        sign.onConfirmed()
+      }
+      if (snap.receipt.current && raisesLiveSignal({ applied: snap.receipt, latest: latestReceipt, stopped: false })) {
+        setCurrent(true)
+        h.ctrl.onCurrentSnapshot() // flushed BEFORE syncSign.onApplied (index.svelte 13658-13662)
+        sign.onApplied(snap.receipt, snap.confirms)
+      }
+    }
+
+    let liveCount: number | null = 2
+    let scans = 0
+    h.ctrl.setBadgeSource(() => {
+      scans++
+      return liveCount
+    })
+
+    // Before first confirmation, an applied pending write (confirms=false) still keeps pageReady=false and blocks posting
+    const preConfirmPending = receive(false, true)
+    expect(preConfirmPending.confirms).toBe(false)
+    applySealed(preConfirmPending)
+    await h.waitSettled()
+    expect([scans, h.counts.badge]).toEqual([0, 0])
+
+    // Initial server confirmation enables pageReady and posts the initial count
+    const firstConfirm = receive(false, false)
+    expect(firstConfirm.confirms).toBe(true)
+    applySealed(firstConfirm)
+    await h.waitSettled()
+    expect([scans, latestSign, h.bridgeCalls.filter(c => c.op === 'badge')]).toEqual([
+      1,
+      null,
+      [{ op: 'badge', uid: OWNER, count: 2 }],
+    ])
+
+    // Cache-only interval with an open draft: sign waits and badge is withheld (dirty preserved)
+    pendingDraft = true
+    liveCount = 1
+    const cacheSnap = receive(true, true)
+    expect(raisesLiveSignal({ applied: cacheSnap.receipt, latest: latestReceipt, stopped: false })).toBe(false)
+    h.ctrl.setBadgeSource()
+    applySealed(cacheSnap)
+    clock.advance(SYNC_SIGN_ORDINARY_MS + 1_000)
+    await h.waitSettled()
+    expect([scans, h.counts.badge, isServerCurrent]).toEqual([1, 1, false])
+    expect((latestSign as SyncSignState | null)?.kind).toBe('unconfirmed')
+    expect((latestSign as SyncSignState | null)?.text).toBe('Waiting for sync…')
+
+    // Applied non-cache snapshot with the same pending write: latestConfirmed stays false so sign still waits,
+    // while serverCurrent rises and flushes the badge once (no duplicate scan on a second current callback)
+    const appliedPending = receive(false, true)
+    expect(appliedPending.confirms).toBe(false)
+    applySealed(appliedPending)
+    h.ctrl.onCurrentSnapshot()
+    await h.waitSettled()
+    expect([scans, h.bridgeCalls.filter(c => c.op === 'badge')]).toEqual([
+      2,
+      [
+        { op: 'badge', uid: OWNER, count: 2 },
+        { op: 'badge', uid: OWNER, count: 1 },
+      ],
+    ])
+    expect((latestSign as SyncSignState | null)?.kind).toBe('unconfirmed')
+    expect((latestSign as SyncSignState | null)?.text).toBe('Waiting for sync…')
+  } finally {
+    sign.destroy()
+  }
 })
 
 test('bg refresh blocker 1: ordinary V2 tap on build 13 calls only takeTap and claimTap and emits nothing new', async () => {
