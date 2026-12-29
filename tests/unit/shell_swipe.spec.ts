@@ -617,7 +617,7 @@ test('controller: busy flag, committed/finished rejections, throws, composition,
     let releaseHeld: (() => void) | null = null
     const traversed: string[] = []
     let entriesCalls = 0
-    const vv = Object.assign(new FakeTarget(), { scale: 1, offsetLeft: 0, offsetTop: 0 })
+    const vv = Object.assign(new FakeTarget(), { width: 390, height: 844, scale: 1, offsetLeft: 0, offsetTop: 0 })
     const body = { scrollLeft: 0, scrollTop: 100 }
     const de = { scrollLeft: 0, scrollTop: 0 }
 
@@ -704,6 +704,8 @@ test('controller: busy flag, committed/finished rejections, throws, composition,
     const doc = Object.assign(new FakeTarget(), { visibilityState: 'visible', body, documentElement: de })
     const win = Object.assign(new FakeTarget(), {
       location: { origin: 'https://olcan.com' },
+      innerWidth: 390,
+      innerHeight: 844,
       navigation: nav,
       visualViewport: vv,
       scrollX: 0,
@@ -1225,7 +1227,7 @@ function makeDiagEnv(opts: {
   const timers: DiagTimerEntry[] = []
   const lines: string[] = []
   const traversed: string[] = []
-  const vv = Object.assign(new DiagFakeTarget(), { scale: 1, offsetLeft: 0, offsetTop: 0 })
+  const vv = Object.assign(new DiagFakeTarget(), { width: 390, height: 844, scale: 1, offsetLeft: 0, offsetTop: 0 })
   const body = { scrollLeft: 0, scrollTop: 100 }
   const de = { scrollLeft: 0, scrollTop: 0 }
 
@@ -1298,6 +1300,8 @@ function makeDiagEnv(opts: {
   const doc = Object.assign(new DiagFakeTarget(), { visibilityState: 'visible', body, documentElement: de })
   const win = Object.assign(new DiagFakeTarget(), {
     location: { origin: 'https://olcan.com' },
+    innerWidth: 390,
+    innerHeight: 844,
     visualViewport: vv,
     navigation: nav,
     scrollX: 0,
@@ -2300,8 +2304,10 @@ test('onCommit fires once on committed fulfillment for fromPair only while curre
       }
       const win = Object.assign(new CommitTarget(), {
         location: { origin: 'https://olcan.com' },
+        innerWidth: 390,
+        innerHeight: 844,
         navigation: nav,
-        visualViewport: Object.assign(new CommitTarget(), { offsetLeft: 0, offsetTop: 0, scale: 1 }),
+        visualViewport: Object.assign(new CommitTarget(), { width: 390, height: 844, offsetLeft: 0, offsetTop: 0, scale: 1 }),
           scrollX: 0, scrollY: 0,
           getSelection: () => ({ isCollapsed: true }),
           getComputedStyle: () => ({ overflowX: 'visible' }),
@@ -2408,7 +2414,7 @@ function makeTodoMarkEnv(opts: { watch?: boolean } = {}) {
   let styleReads = 0
   const traversed: string[] = []
   const reasons: SwipeReason[] = []
-  const vv = Object.assign(new DiagFakeTarget(), { scale: 1, offsetLeft: 0, offsetTop: 0 })
+  const vv = Object.assign(new DiagFakeTarget(), { width: 390, height: 844, scale: 1, offsetLeft: 0, offsetTop: 0 })
   const body = { scrollLeft: 0, scrollTop: 100 }
   const de = { scrollLeft: 0, scrollTop: 0 }
 
@@ -2525,6 +2531,8 @@ function makeTodoMarkEnv(opts: { watch?: boolean } = {}) {
   })
   const win = Object.assign(new DiagFakeTarget(), {
     location: { origin: 'https://olcan.com' },
+    innerWidth: 390,
+    innerHeight: 844,
     navigation: nav,
     visualViewport: vv,
     scrollX: 0,
@@ -4110,5 +4118,1560 @@ test('tap-only svg mouse guard: preserves keyboard and scripted clicks, ignores 
     expect(emitMouse(e.win, 'click', { detail: 1 }), 'non-waived simultaneous swipe clears stale guard').toEqual(PASSED)
 
     e.ctrl.destroy()
+  })
+})
+
+type EdgeVp = { readonly width?: number; readonly scale?: number; readonly offsetLeft?: number; readonly offsetTop?: number; readonly innerWidth?: number }
+const STD_VP: EdgeVp = { width: 390, scale: 1, offsetLeft: 0, offsetTop: 0, innerWidth: 390 }
+const edgeDown = (
+  time: number,
+  touches: TouchSample[],
+  changed: TouchSample[] = touches,
+  eligible = true,
+  viewport: EdgeVp | null | undefined = STD_VP,
+): SwipeInput =>
+  ({ type: 'touchstart', time, touches, changed, eligible, viewport })
+
+const singleEdgeSwipe = (
+  x0: number,
+  dx: number,
+  dy = 0,
+  endTime = 200,
+  vp: EdgeVp | null | undefined = STD_VP,
+  eligible = true,
+  id = 1,
+  t0 = 0,
+): SwipeInput[] => [
+  edgeDown(t0, [t(id, x0, 200)], [t(id, x0, 200)], eligible, vp),
+  move(t0 + Math.round(endTime / 2), [t(id, x0 + dx / 2, 200 + dy / 2)]),
+  move(t0 + endTime - 10, [t(id, x0 + dx, 200 + dy)]),
+  up(t0 + endTime, [], [t(id, x0 + dx, 200 + dy)]),
+]
+
+const EDGE_REDUCER_TABLE: ReadonlyArray<{ name: string; inputs: SwipeInput[]; expected: SwipeDirection[]; reasons?: SwipeReason[] }> = [
+  // Band edges on both sides: just inside, on, and outside 24 px
+  { name: 'left band at x=0 -> Back (-1)', inputs: singleEdgeSwipe(0, 60), expected: [-1] },
+  { name: 'left band inside at x=12 -> Back (-1)', inputs: singleEdgeSwipe(12, 60), expected: [-1] },
+  { name: 'left band inclusive at x=24 -> Back (-1)', inputs: singleEdgeSwipe(24, 60), expected: [-1] },
+  { name: 'left band outside at x=-0.1 -> ignored', inputs: singleEdgeSwipe(-0.1, 80), expected: [] },
+  { name: 'left band outside at x=24.1 -> ignored', inputs: singleEdgeSwipe(24.1, 80), expected: [] },
+  { name: 'left band outside at x=25 -> ignored', inputs: singleEdgeSwipe(25, 80), expected: [] },
+  { name: 'central start at x=180 -> ignored', inputs: singleEdgeSwipe(180, 80), expected: [] },
+  { name: 'right band inclusive at x=width-24 (366) -> Forward (+1)', inputs: singleEdgeSwipe(366, -60), expected: [1] },
+  { name: 'right band inside at x=378 -> Forward (+1)', inputs: singleEdgeSwipe(378, -60), expected: [1] },
+  { name: 'right band inclusive at x=width (390) -> Forward (+1)', inputs: singleEdgeSwipe(390, -60), expected: [1] },
+  { name: 'right band outside at x=width-24.1 (365.9) -> ignored', inputs: singleEdgeSwipe(365.9, -80), expected: [] },
+  { name: 'right band outside at x=width-25 (365) -> ignored', inputs: singleEdgeSwipe(365, -80), expected: [] },
+  { name: 'right band outside at x=width+0.1 (390.1) -> ignored', inputs: singleEdgeSwipe(390.1, -80), expected: [] },
+  // Never acquire edge mid-stroke
+  {
+    name: 'never acquire left edge mid-stroke (30 -> 10 -> 90) -> ignored',
+    inputs: [edgeDown(0, [t(1, 30, 200)]), move(40, [t(1, 10, 200)]), move(100, [t(1, 90, 200)]), up(140, [], [t(1, 90, 200)])],
+    expected: [],
+  },
+  {
+    name: 'never acquire right edge mid-stroke (350 -> 380 -> 300) -> ignored',
+    inputs: [edgeDown(0, [t(1, 350, 200)]), move(40, [t(1, 380, 200)]), move(100, [t(1, 300, 200)]), up(140, [], [t(1, 300, 200)])],
+    expected: [],
+  },
+  // Visual viewport geometry at rest: missing, nonfinite, overlapping, displaced, pinch zoom, rounding/alignment
+  { name: 'missing viewport -> ignored', inputs: singleEdgeSwipe(10, 80, 0, 200, null), expected: [] },
+  { name: 'nonfinite viewport width (NaN) -> ignored', inputs: singleEdgeSwipe(10, 80, 0, 200, { ...STD_VP, width: Number.NaN }), expected: [] },
+  { name: 'nonfinite viewport scale (Infinity) -> ignored', inputs: singleEdgeSwipe(10, 80, 0, 200, { ...STD_VP, scale: Number.POSITIVE_INFINITY }), expected: [] },
+  { name: 'nonfinite viewport offsetLeft (NaN) -> ignored', inputs: singleEdgeSwipe(10, 80, 0, 200, { ...STD_VP, offsetLeft: Number.NaN }), expected: [] },
+  { name: 'nonfinite viewport offsetTop (NaN) -> ignored', inputs: singleEdgeSwipe(10, 80, 0, 200, { ...STD_VP, offsetTop: Number.NaN }), expected: [] },
+  { name: 'overlapping bands at width=48 -> ignored', inputs: singleEdgeSwipe(24, 80, 0, 200, { width: 48, scale: 1, offsetLeft: 0, offsetTop: 0, innerWidth: 48 }), expected: [] },
+  { name: 'overlapping bands at width=40 -> ignored', inputs: singleEdgeSwipe(10, 80, 0, 200, { width: 40, scale: 1, offsetLeft: 0, offsetTop: 0, innerWidth: 40 }), expected: [] },
+  { name: 'narrow non-overlapping width=49 left x=24 -> Back (-1)', inputs: singleEdgeSwipe(24, 60, 0, 200, { width: 49, scale: 1, offsetLeft: 0, offsetTop: 0, innerWidth: 49 }), expected: [-1] },
+  { name: 'narrow non-overlapping width=49 right x=25 -> Forward (+1)', inputs: singleEdgeSwipe(25, -60, 0, 200, { width: 49, scale: 1, offsetLeft: 0, offsetTop: 0, innerWidth: 49 }), expected: [1] },
+  { name: 'narrow non-overlapping width=49 gap x=24.5 -> ignored', inputs: singleEdgeSwipe(24.5, 80, 0, 200, { width: 49, scale: 1, offsetLeft: 0, offsetTop: 0, innerWidth: 49 }), expected: [] },
+  { name: 'horizontally displaced offsetLeft=1 -> ignored', inputs: singleEdgeSwipe(10, 80, 0, 200, { ...STD_VP, offsetLeft: 1 }), expected: [] },
+  { name: 'horizontally displaced offsetLeft=-0.6 -> ignored', inputs: singleEdgeSwipe(10, 80, 0, 200, { ...STD_VP, offsetLeft: -0.6 }), expected: [] },
+  { name: 'offsetLeft within 0.5 tolerance -> Back (-1)', inputs: singleEdgeSwipe(10, 80, 0, 200, { ...STD_VP, offsetLeft: 0.5 }), expected: [-1] },
+  { name: 'scale within 0.01 tolerance (1.0095) -> Back (-1)', inputs: singleEdgeSwipe(10, 80, 0, 200, { ...STD_VP, scale: 1.0095 }), expected: [-1] },
+  { name: 'scale within 0.01 tolerance (0.9905) -> Forward (+1)', inputs: singleEdgeSwipe(380, -80, 0, 200, { ...STD_VP, scale: 0.9905 }), expected: [1] },
+  { name: 'pinch zoom beyond 0.01 tolerance (1.011) -> ignored', inputs: singleEdgeSwipe(10, 80, 0, 200, { ...STD_VP, scale: 1.011 }), expected: [] },
+  { name: 'pinch zoom beyond 0.01 tolerance (0.989) -> ignored', inputs: singleEdgeSwipe(380, -80, 0, 200, { ...STD_VP, scale: 0.989 }), expected: [] },
+  { name: 'rounded innerWidth (390) with subpixel vv.width (389.6) at x=365.6 -> Forward (+1)', inputs: singleEdgeSwipe(365.6, -60, 0, 200, { width: 389.6, scale: 1, offsetLeft: 0, offsetTop: 0, innerWidth: 390 }), expected: [1] },
+  { name: 'rounded innerWidth (390) with subpixel vv.width (390.4) at x=390.4 -> Forward (+1)', inputs: singleEdgeSwipe(390.4, -60, 0, 200, { width: 390.4, scale: 1, offsetLeft: 0, offsetTop: 0, innerWidth: 390 }), expected: [1] },
+  { name: 'scaled aligned width (innerWidth=390, vv.width=386.5, scale=1.009) at x=362.5 -> Forward (+1)', inputs: singleEdgeSwipe(362.5, -60, 0, 200, { width: 386.5, scale: 1.009, offsetLeft: 0, offsetTop: 0, innerWidth: 390 }), expected: [1] },
+  { name: 'misaligned vv.width (320 vs innerWidth 390) -> ignored', inputs: singleEdgeSwipe(10, 80, 0, 200, { width: 320, scale: 1, offsetLeft: 0, offsetTop: 0, innerWidth: 390 }), expected: [] },
+  // Distance, duration, ratio, maxVert, early vertical drift
+  { name: 'left edge 59 px -> short', inputs: singleEdgeSwipe(10, 59), expected: [], reasons: ['short'] },
+  { name: 'left edge 59.9 px -> short', inputs: singleEdgeSwipe(10, 59.9), expected: [], reasons: ['short'] },
+  { name: 'right edge -59 px -> short', inputs: singleEdgeSwipe(380, -59), expected: [], reasons: ['short'] },
+  { name: 'right edge -59.9 px -> short', inputs: singleEdgeSwipe(380, -59.9), expected: [], reasons: ['short'] },
+  { name: 'left edge exact 1000 ms -> Back (-1)', inputs: singleEdgeSwipe(10, 70, 0, 1000), expected: [-1] },
+  { name: 'left edge 1001 ms -> max_ms', inputs: singleEdgeSwipe(10, 70, 0, 1001), expected: [], reasons: ['max_ms'] },
+  { name: 'right edge exact 1000 ms -> Forward (+1)', inputs: singleEdgeSwipe(380, -70, 0, 1000), expected: [1] },
+  { name: 'right edge 1001 ms -> max_ms', inputs: singleEdgeSwipe(380, -70, 0, 1001), expected: [], reasons: ['max_ms'] },
+  { name: 'left edge exact 3:1 ratio (60 dx, 20 dy) -> Back (-1)', inputs: singleEdgeSwipe(10, 60, 20), expected: [-1] },
+  { name: 'left edge worse than 3:1 (60 dx, 21 dy) -> ignored', inputs: singleEdgeSwipe(10, 60, 21), expected: [] },
+  { name: 'right edge exact 3:1 ratio (-60 dx, 20 dy) -> Forward (+1)', inputs: singleEdgeSwipe(380, -60, 20), expected: [1] },
+  { name: 'right edge worse than 3:1 (-60 dx, 21 dy) -> ignored', inputs: singleEdgeSwipe(380, -60, 21), expected: [] },
+  { name: 'left edge exact maxVert 56 (180 dx, 56 dy) -> Back (-1)', inputs: singleEdgeSwipe(10, 180, 56), expected: [-1] },
+  { name: 'left edge over maxVert 56 (180 dx, 57 dy) -> ignored', inputs: singleEdgeSwipe(10, 180, 57), expected: [] },
+  { name: 'right edge exact maxVert 56 (-180 dx, 56 dy) -> Forward (+1)', inputs: singleEdgeSwipe(380, -180, 56), expected: [1] },
+  { name: 'right edge over maxVert 56 (-180 dx, 57 dy) -> ignored', inputs: singleEdgeSwipe(380, -180, 57), expected: [] },
+  {
+    name: 'early per-sample vertical limit (23 dx, 13 dy) -> ignored',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), move(30, [t(1, 33, 213)]), move(100, [t(1, 100, 213)]), up(140, [], [t(1, 100, 213)])],
+    expected: [],
+  },
+  // Fixed direction by edge and 8 px first-clear-movement abandon
+  { name: 'left edge going outward (-80) -> ignored', inputs: singleEdgeSwipe(20, -80), expected: [] },
+  { name: 'right edge going outward (+80) -> ignored', inputs: singleEdgeSwipe(370, 80), expected: [] },
+  {
+    name: 'left edge outward first movement (-8, 0) abandons even if reversed to +80',
+    inputs: [edgeDown(0, [t(1, 20, 200)]), move(20, [t(1, 12, 200)]), move(80, [t(1, 100, 200)]), up(120, [], [t(1, 100, 200)])],
+    expected: [],
+  },
+  {
+    name: 'right edge outward first movement (+8, 0) abandons even if reversed to -80',
+    inputs: [edgeDown(0, [t(1, 370, 200)]), move(20, [t(1, 378, 200)]), move(80, [t(1, 290, 200)]), up(120, [], [t(1, 290, 200)])],
+    expected: [],
+  },
+  {
+    name: 'left edge predominantly vertical first movement (0, 8) abandons even at scroll limit',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), move(20, [t(1, 10, 208)]), move(80, [t(1, 90, 208)]), up(120, [], [t(1, 90, 208)])],
+    expected: [],
+  },
+  {
+    name: 'left edge diagonal-vertical first movement (5, 7, hypot 8.6) abandons',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), move(20, [t(1, 15, 207)]), move(80, [t(1, 90, 207)]), up(120, [], [t(1, 90, 207)])],
+    expected: [],
+  },
+  {
+    name: 'right edge predominantly vertical first movement (0, -8) abandons even at scroll limit',
+    inputs: [edgeDown(0, [t(1, 380, 200)]), move(20, [t(1, 380, 192)]), move(80, [t(1, 300, 192)]), up(120, [], [t(1, 300, 192)])],
+    expected: [],
+  },
+  {
+    name: 'right edge diagonal-vertical first movement (-5, 7, hypot 8.6) abandons',
+    inputs: [edgeDown(0, [t(1, 380, 200)]), move(20, [t(1, 375, 207)]), move(80, [t(1, 300, 207)]), up(120, [], [t(1, 300, 207)])],
+    expected: [],
+  },
+  {
+    name: 'sub-8 px wobble (-4, 0 then 0, 5) followed by clean inward move -> Back (-1)',
+    inputs: [edgeDown(0, [t(1, 12, 200)]), move(15, [t(1, 8, 200)]), move(30, [t(1, 12, 205)]), move(60, [t(1, 20, 205)]), move(110, [t(1, 80, 205)]), up(140, [], [t(1, 80, 205)])],
+    expected: [-1],
+  },
+  {
+    name: 'inward horizontal first clear movement (8, 2) -> Back (-1)',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), move(20, [t(1, 18, 202)]), move(90, [t(1, 70, 202)]), up(120, [], [t(1, 70, 202)])],
+    expected: [-1],
+  },
+  // Peak vertical excursion and reversal
+  {
+    name: 'peak vertical excursion (70, 22) then lift (61, 0) -> ratio refusal',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), move(50, [t(1, 80, 222)]), up(100, [], [t(1, 71, 200)])],
+    expected: [],
+    reasons: ['ratio'],
+  },
+  {
+    name: 'reversal > 10 px (+70 -> +59 -> +90) -> rev refusal',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), move(50, [t(1, 80, 200)]), move(80, [t(1, 69, 200)]), move(120, [t(1, 100, 200)]), up(150, [], [t(1, 100, 200)])],
+    expected: [],
+    reasons: ['rev'],
+  },
+  {
+    name: 'retreat within 10 px (+70 -> +60 lift) -> Back (-1)',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), move(60, [t(1, 80, 200)]), up(100, [], [t(1, 70, 200)])],
+    expected: [-1],
+  },
+  {
+    name: 'lift reversal in changedTouches (+80 -> +69) -> rev refusal',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), move(60, [t(1, 90, 200)]), up(100, [], [t(1, 79, 200)])],
+    expected: [],
+    reasons: ['rev'],
+  },
+  // Final-only (no touchmove) success and failures
+  {
+    name: 'final-only left edge lift without move (+60) -> Back (-1)',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), up(120, [], [t(1, 70, 200)])],
+    expected: [-1],
+  },
+  {
+    name: 'final-only right edge lift without move (-60) -> Forward (+1)',
+    inputs: [edgeDown(0, [t(1, 380, 200)]), up(120, [], [t(1, 320, 200)])],
+    expected: [1],
+  },
+  {
+    name: 'final-only short (+59) -> short',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), up(120, [], [t(1, 69, 200)])],
+    expected: [],
+    reasons: ['short'],
+  },
+  {
+    name: 'final-only bad ratio (+60, 21) -> vert',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), up(120, [], [t(1, 70, 221)])],
+    expected: [],
+    reasons: ['vert'],
+  },
+  {
+    name: 'final-only outward (-70) -> rev',
+    inputs: [edgeDown(0, [t(1, 20, 200)]), up(120, [], [t(1, -50, 200)])],
+    expected: [],
+    reasons: ['rev'],
+  },
+  {
+    name: 'final-only vertical (0, 70) -> vert',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), up(120, [], [t(1, 10, 270)])],
+    expected: [],
+    reasons: ['vert'],
+  },
+  {
+    name: 'final-only too slow (1001 ms) -> max_ms',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), up(1001, [], [t(1, 70, 200)])],
+    expected: [],
+    reasons: ['max_ms'],
+  },
+  // Bad lists, identities, nonfinite samples, ordered event times, nobody left down, ineligible, recovery
+  {
+    name: 'mismatched id on touchmove -> bad_list',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), move(40, [t(2, 80, 200)]), up(80, [], [t(1, 80, 200)])],
+    expected: [],
+    reasons: ['bad_list'],
+  },
+  {
+    name: 'mismatched id on touchend -> bad_end',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), move(40, [t(1, 80, 200)]), up(80, [], [t(2, 80, 200)])],
+    expected: [],
+    reasons: ['bad_end'],
+  },
+  {
+    name: 'nonfinite sample on touchmove -> bad_list',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), move(40, [t(1, Number.NaN, 200)]), up(80, [], [t(1, 80, 200)])],
+    expected: [],
+    reasons: ['bad_list'],
+  },
+  {
+    name: 'nonfinite sample on touchend -> bad_end',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), move(40, [t(1, 80, 200)]), up(80, [], [t(1, Number.POSITIVE_INFINITY, 200)])],
+    expected: [],
+    reasons: ['bad_end'],
+  },
+  {
+    name: 'out-of-order move timestamp (100 -> 150 -> 140) -> bad_time',
+    inputs: [edgeDown(100, [t(1, 10, 200)]), move(150, [t(1, 40, 200)]), move(140, [t(1, 80, 200)]), up(180, [], [t(1, 80, 200)])],
+    expected: [],
+    reasons: ['bad_time'],
+  },
+  {
+    name: 'out-of-order lift timestamp (100 -> 150 -> 149) -> bad_time',
+    inputs: [edgeDown(100, [t(1, 10, 200)]), move(150, [t(1, 80, 200)]), up(149, [], [t(1, 80, 200)])],
+    expected: [],
+    reasons: ['bad_time'],
+  },
+  {
+    name: 'NaN timestamp on lift -> bad_time',
+    inputs: [edgeDown(100, [t(1, 10, 200)]), move(150, [t(1, 80, 200)]), up(Number.NaN, [], [t(1, 80, 200)])],
+    expected: [],
+    reasons: ['bad_time'],
+  },
+  {
+    name: 'nobody left down: remaining touch at lift -> bad_end',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), move(40, [t(1, 80, 200)]), up(80, [t(2, 200, 200)], [t(1, 80, 200)]), up(100, [], [t(2, 200, 200)])],
+    expected: [],
+    reasons: ['bad_end'],
+  },
+  {
+    name: 'empty changedTouches on lift -> bad_end',
+    inputs: [edgeDown(0, [t(1, 10, 200)]), move(40, [t(1, 80, 200)]), up(80, [], [])],
+    expected: [],
+    reasons: ['bad_end'],
+  },
+  {
+    name: 'ineligible edge start -> ignored',
+    inputs: singleEdgeSwipe(10, 80, 0, 200, STD_VP, false),
+    expected: [],
+  },
+  {
+    name: 'fresh edge swipe succeeds after rejected single',
+    inputs: [
+      edgeDown(0, [t(1, 10, 200)]),
+      move(40, [t(1, 80, 200)]),
+      move(60, [t(1, 60, 200)]),
+      up(80, [], [t(1, 60, 200)]),
+      ...singleEdgeSwipe(380, -70, 0, 150, STD_VP, true, 2, 200),
+    ],
+    expected: [1],
+  },
+]
+
+for (const row of EDGE_REDUCER_TABLE) {
+  test(`edge reducer: ${row.name}`, () => {
+    let state: SwipeState = IDLE_SWIPE_STATE
+    const actions: SwipeDirection[] = []
+    const reasons: SwipeReason[] = []
+    for (const input of row.inputs) {
+      const step = stepSwipeSequence(state, input)
+      state = step.state
+      if (step.action !== null) actions.push(step.action)
+      if (step.reason !== null) reasons.push(step.reason)
+    }
+    expect(actions).toEqual(row.expected)
+    expect(state).toEqual(IDLE_SWIPE_STATE)
+    if (row.reasons) expect(reasons).toEqual(row.reasons)
+  })
+}
+
+test('edge reducer: crossing 60 px alone on touchmove emits no action until sole lift', () => {
+  let state = stepSwipeSequence(IDLE_SWIPE_STATE, edgeDown(0, [t(1, 10, 200)])).state
+  const m1 = stepSwipeSequence(state, move(40, [t(1, 70, 200)]))
+  expect(m1.action).toBeNull()
+  const m2 = stepSwipeSequence(m1.state, move(80, [t(1, 110, 200)]))
+  expect(m2.action).toBeNull()
+  const lift = stepSwipeSequence(m2.state, up(100, [], [t(1, 110, 200)]))
+  expect(lift).toEqual({ state: IDLE_SWIPE_STATE, action: -1, reason: null })
+})
+
+const EDGE_PAIR_REDUCER_TABLE: ReadonlyArray<{ name: string; inputs: SwipeInput[]; expected: SwipeDirection[]; reasons?: SwipeReason[] }> = [
+  // Within both limits (exact 12 px and exact 150 ms): discards single, uses pair clock and pair direction
+  {
+    name: 'pair promotes at exact 12 px and 150 ms, overrides left edge to Forward (+1), and resets pair clock',
+    inputs: [
+      edgeDown(0, [t(1, 10, 200)]),
+      move(150, [t(1, 22, 200)]),
+      edgeDown(150, [t(1, 22, 200), t(2, 22, 260)], [t(2, 22, 260)]),
+      move(700, [t(1, -18, 200), t(2, -18, 260)]),
+      up(1150, [], [t(1, -48, 200), t(2, -48, 260)]), // 1150 - 150 = 1000 ms (from pair start, > 1000 from finger 1)
+    ],
+    expected: [1],
+  },
+  {
+    name: 'pair promotes after 8 px vertical edge abandon while still within 12 px and 150 ms',
+    inputs: [
+      edgeDown(0, [t(1, 10, 200)]),
+      move(20, [t(1, 10, 208)]),
+      edgeDown(40, [t(1, 10, 208), t(2, 10, 268)], [t(2, 10, 268)]),
+      move(100, [t(1, 80, 208), t(2, 80, 268)]),
+      up(140, [], [t(1, 80, 208), t(2, 80, 268)]),
+    ],
+    expected: [-1],
+  },
+  {
+    name: 'pair promotes after 8 px outward edge abandon while still within 12 px and 150 ms',
+    inputs: [
+      edgeDown(0, [t(1, 20, 200)]),
+      move(20, [t(1, 12, 200)]),
+      edgeDown(40, [t(1, 12, 200), t(2, 12, 260)], [t(2, 12, 260)]),
+      move(100, [t(1, 82, 200), t(2, 82, 260)]),
+      up(140, [], [t(1, 82, 200), t(2, 82, 260)]),
+    ],
+    expected: [-1],
+  },
+  {
+    name: 'pair promotes when single start was ineligible (eligible=false on finger 1, eligible=true on pair)',
+    inputs: [
+      edgeDown(0, [t(1, 10, 200)], [t(1, 10, 200)], false),
+      edgeDown(30, [t(1, 10, 200), t(2, 10, 260)], [t(2, 10, 260)], true),
+      move(100, [t(1, 80, 200), t(2, 80, 260)]),
+      up(140, [], [t(1, 80, 200), t(2, 80, 260)]),
+    ],
+    expected: [-1],
+  },
+  // Past either limit: retires pairing permanently while valid edge stroke continues
+  {
+    name: 'past 12 px (12.1 px) retires pairing while valid left edge stroke continues to Back (-1)',
+    inputs: [
+      edgeDown(0, [t(1, 10, 200)]),
+      move(20, [t(1, 22.1, 200)]),
+      move(100, [t(1, 75, 200)]),
+      up(140, [], [t(1, 75, 200)]),
+    ],
+    expected: [-1],
+  },
+  {
+    name: 'past 150 ms (151 ms) retires pairing while valid right edge stroke continues to Forward (+1)',
+    inputs: [
+      edgeDown(0, [t(1, 380, 200)]),
+      move(151, [t(1, 378, 200)]),
+      move(260, [t(1, 310, 200)]),
+      up(300, [], [t(1, 310, 200)]),
+    ],
+    expected: [1],
+  },
+  {
+    name: 'moving out past 12 px (15 px) and back within 12 px (5 px) latches pairable=false: second finger rejected and never yields single',
+    inputs: [
+      edgeDown(0, [t(1, 10, 200)]),
+      move(20, [t(1, 25, 200)]),
+      move(40, [t(1, 15, 200)]),
+      edgeDown(50, [t(1, 15, 200), t(2, 15, 260)], [t(2, 15, 260)]),
+      up(70, [t(1, 15, 200)], [t(2, 15, 260)]),
+      move(120, [t(1, 90, 200)]),
+      up(150, [], [t(1, 90, 200)]),
+    ],
+    expected: [],
+    reasons: ['extra_start'],
+  },
+  {
+    name: 'waiting past 150 ms (151 ms) then adding second finger rejected and never yields single',
+    inputs: [
+      edgeDown(0, [t(1, 10, 200)]),
+      move(151, [t(1, 12, 200)]),
+      edgeDown(160, [t(1, 12, 200), t(2, 12, 260)], [t(2, 12, 260)]),
+      up(180, [t(1, 12, 200)], [t(2, 12, 260)]),
+      move(240, [t(1, 90, 200)]),
+      up(280, [], [t(1, 90, 200)]),
+    ],
+    expected: [],
+    reasons: ['extra_start'],
+  },
+  // Second-down sample itself exceeds 12 px or 150 ms
+  {
+    name: 'second-down sample exceeding 12 px (12.1 px) rejects pair and never yields single',
+    inputs: [
+      edgeDown(0, [t(1, 10, 200)]),
+      edgeDown(40, [t(1, 22.1, 200), t(2, 22.1, 260)], [t(2, 22.1, 260)]),
+      up(60, [t(1, 22.1, 200)], [t(2, 22.1, 260)]),
+      move(120, [t(1, 90, 200)]),
+      up(150, [], [t(1, 90, 200)]),
+    ],
+    expected: [],
+    reasons: ['pre_move'],
+  },
+  {
+    name: 'second-down sample exceeding 150 ms (151 ms) rejects pair and never yields single',
+    inputs: [
+      edgeDown(0, [t(1, 10, 200)]),
+      edgeDown(151, [t(1, 10, 200), t(2, 10, 260)], [t(2, 10, 260)]),
+      up(170, [t(1, 10, 200)], [t(2, 10, 260)]),
+      move(220, [t(1, 90, 200)]),
+      up(260, [], [t(1, 90, 200)]),
+    ],
+    expected: [],
+    reasons: ['pair_gap'],
+  },
+  {
+    name: 'out-of-order second-down timestamp after move (100 -> 140 -> 130) -> bad_time and never yields single',
+    inputs: [
+      edgeDown(100, [t(1, 10, 200)]),
+      move(140, [t(1, 15, 200)]),
+      edgeDown(130, [t(1, 15, 200), t(2, 15, 260)], [t(2, 15, 260)]),
+      up(160, [t(1, 15, 200)], [t(2, 15, 260)]),
+      move(200, [t(1, 90, 200)]),
+      up(220, [], [t(1, 90, 200)]),
+    ],
+    expected: [],
+    reasons: ['bad_time'],
+  },
+  // Refused second, third finger, failed pair, or remaining finger after lift never yields single
+  {
+    name: 'refused second finger (ineligible pair) never falls back to single',
+    inputs: [
+      edgeDown(0, [t(1, 10, 200)], [t(1, 10, 200)], true),
+      edgeDown(30, [t(1, 10, 200), t(2, 10, 260)], [t(2, 10, 260)], false),
+      up(50, [t(1, 10, 200)], [t(2, 10, 260)]),
+      move(120, [t(1, 90, 200)]),
+      up(150, [], [t(1, 90, 200)]),
+    ],
+    expected: [],
+    reasons: ['ineligible'],
+  },
+  {
+    name: 'third finger during edge stroke rejects through all-up and never yields single',
+    inputs: [
+      edgeDown(0, [t(1, 10, 200)]),
+      move(30, [t(1, 40, 200)]),
+      edgeDown(40, [t(1, 40, 200), t(2, 40, 260), t(3, 40, 320)], [t(2, 40, 260), t(3, 40, 320)]),
+      up(60, [t(1, 40, 200)], [t(2, 40, 260), t(3, 40, 320)]),
+      move(100, [t(1, 100, 200)]),
+      up(130, [], [t(1, 100, 200)]),
+    ],
+    expected: [],
+    reasons: ['third'],
+  },
+  {
+    name: 'failed pair (sep_min) rejects through all-up and remaining edge finger never yields single',
+    inputs: [
+      edgeDown(0, [t(1, 10, 200)]),
+      edgeDown(20, [t(1, 10, 200), t(2, 10, 205)], [t(2, 10, 205)]),
+      up(40, [t(1, 10, 200)], [t(2, 10, 205)]),
+      move(100, [t(1, 90, 200)]),
+      up(130, [], [t(1, 90, 200)]),
+    ],
+    expected: [],
+    reasons: ['sep_min'],
+  },
+  {
+    name: 'failed pair (first lift short) rejects through all-up and remaining edge finger never yields single',
+    inputs: [
+      edgeDown(0, [t(1, 10, 200)]),
+      edgeDown(20, [t(1, 10, 200), t(2, 10, 260)], [t(2, 10, 260)]),
+      move(60, [t(1, 40, 200), t(2, 40, 260)]),
+      up(80, [t(1, 40, 200)], [t(2, 40, 260)]),
+      move(120, [t(1, 100, 200)]),
+      up(150, [], [t(1, 100, 200)]),
+    ],
+    expected: [],
+    reasons: ['short'],
+  },
+  {
+    name: 'failed pair (staggered lift_drift) never yields single',
+    inputs: [
+      edgeDown(0, [t(1, 10, 200)]),
+      edgeDown(20, [t(1, 10, 200), t(2, 10, 260)], [t(2, 10, 260)]),
+      move(80, [t(1, 80, 200), t(2, 80, 260)]),
+      up(100, [t(1, 80, 200)], [t(2, 80, 260)]),
+      move(120, [t(1, 120, 200)]),
+      up(140, [], [t(1, 120, 200)]),
+    ],
+    expected: [],
+    reasons: ['lift_drift'],
+  },
+  {
+    name: 'recovery: fresh edge swipe succeeds after rejected late-second sequence reaches all-up',
+    inputs: [
+      edgeDown(0, [t(1, 10, 200)]),
+      move(30, [t(1, 30, 200)]),
+      edgeDown(40, [t(1, 30, 200), t(2, 30, 260)], [t(2, 30, 260)]),
+      up(60, [], [t(1, 30, 200), t(2, 30, 260)]),
+      ...singleEdgeSwipe(10, 70, 0, 150, STD_VP, true, 3, 200),
+    ],
+    expected: [-1],
+  },
+]
+
+for (const row of EDGE_PAIR_REDUCER_TABLE) {
+  test(`edge pairing reducer: ${row.name}`, () => {
+    let state: SwipeState = IDLE_SWIPE_STATE
+    const actions: SwipeDirection[] = []
+    const reasons: SwipeReason[] = []
+    for (const input of row.inputs) {
+      const step = stepSwipeSequence(state, input)
+      state = step.state
+      if (step.action !== null) actions.push(step.action)
+      if (step.reason !== null) reasons.push(step.reason)
+    }
+    expect(actions).toEqual(row.expected)
+    expect(state).toEqual(IDLE_SWIPE_STATE)
+    if (row.reasons) expect(reasons).toEqual(row.reasons)
+  })
+}
+
+test('edge pairing controller: single continues past 12 px and 150 ms with zero waiting timer, and pair promotion refreshes token, snapshots, and clock', async () => {
+  await withFakeElement(async () => {
+    const e = makeDiagEnv({ advanceCurrentEntry: true })
+    // 1. Single edge swipe past 12 px and 150 ms traverses immediately with zero waiting timer
+    const s0 = e.mkTouch(1, 10, 200, e.elA)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s0], changedTouches: [s0] })
+    expect(e.timers.length, 'no waiting timer on edge touchstart').toBe(0)
+    e.advance(160) // past 150 ms
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 35, 200, e.elA)] })
+    e.advance(80)
+    const sEnd = e.mkTouch(1, 80, 200, e.elA)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [sEnd] })
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [sEnd] })
+    await e.flush()
+    expect(e.traversed, 'left edge single traverses Back').toEqual(['k0'])
+    expect(e.timers.length, 'zero waiting timers without cue').toBe(0)
+
+    // 2. Right edge single traverses Forward
+    const r0 = e.mkTouch(2, 380, 200, e.elA)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [r0], changedTouches: [r0] })
+    e.advance(50)
+    const rEnd = e.mkTouch(2, 310, 200, e.elA)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [rEnd] })
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [rEnd] })
+    await e.flush()
+    expect(e.traversed, 'right edge single traverses Forward').toEqual(['k0', 'k1'])
+
+    // 3. Pair promotion within 12 px and 150 ms discards single and captures fresh token, snapshots, and pair clock
+    const p1 = e.mkTouch(3, 10, 200, e.elA)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [p1], changedTouches: [p1] })
+    e.advance(150) // exact 150 ms boundary
+    // Token and scroll change silently before finger 2 lands (pair must take fresh token & scroll!)
+    e.setToken('owner\x00k1\x001\x000\x002\x000\x00https://olcan.com/')
+    e.body.scrollTop = 140
+    const p1m = e.mkTouch(3, 22, 200, e.elA) // exact 12 px boundary
+    const p2 = e.mkTouch(4, 22, 260, e.elB)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [p1m, p2], changedTouches: [p2] })
+    e.advance(950) // 1100 ms since finger 1 (> 1000), 950 ms since pair start (<= 1000)
+    const p1e = e.mkTouch(3, -48, 200, e.elA) // goes LEFT (Forward +1), opposite to left edge!
+    const p2e = e.mkTouch(4, -48, 260, e.elB)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [p1e, p2e] })
+    e.advance(50) // exact 1000 ms from pair start
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [p1e, p2e] })
+    await e.flush()
+    expect(e.traversed, 'promoted pair uses fresh token, scroll snapshot, direction, and pair clock').toEqual(['k0', 'k1', 'k2'])
+
+    e.ctrl.destroy()
+  })
+})
+
+test('edge pairing controller: late or refused second, out-and-back, mismatched target, and failed pair never yield a single', async () => {
+  await withFakeElement(async () => {
+    const e = makeDiagEnv({ advanceCurrentEntry: false })
+    // 1. Move out past 12 px (15 px) and back within 12 px (5 px), then second finger lands -> no pair check, rejected through all-up
+    const f1 = e.mkTouch(1, 10, 200, e.elA)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [f1], changedTouches: [f1] })
+    e.advance(20)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 25, 200, e.elA)] })
+    e.advance(20)
+    const f1Back = e.mkTouch(1, 15, 200, e.elA)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [f1Back] })
+    const routeBeforeLate = e.getRouteRefusalCalls()
+    const styleBeforeLate = e.getStyleReads()
+    e.advance(10)
+    const f2 = e.mkTouch(2, 15, 260, e.elB)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [f1Back, f2], changedTouches: [f2] })
+    expect(e.getRouteRefusalCalls(), 'late second skips checkPairStart route check').toBe(routeBeforeLate)
+    expect(e.getStyleReads(), 'late second skips checkPairStart style check').toBe(styleBeforeLate)
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [f1Back], changedTouches: [f2] })
+    e.advance(40)
+    const f1Far = e.mkTouch(1, 95, 200, e.elA)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [f1Far] })
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [f1Far] })
+    await e.flush()
+    expect(e.traversed, 'out-and-back late second yields neither pair nor single').toEqual([])
+
+    // 2. Refused second finger (ineligible target) discards edge single and never falls back
+    const r1 = e.mkTouch(3, 10, 200, e.elA)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [r1], changedTouches: [r1] })
+    e.advance(20)
+    const r2 = e.mkTouch(4, 10, 260, e.elCtrl)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [r1, r2], changedTouches: [r2] })
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [r1], changedTouches: [r2] })
+    e.advance(40)
+    const r1End = e.mkTouch(3, 95, 200, e.elA)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [r1End] })
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [r1End] })
+    await e.flush()
+    expect(e.traversed, 'refused second finger never falls back to single').toEqual([])
+
+    // 3. Mismatched target on touchmove or touchend rejects single
+    const m1 = e.mkTouch(5, 10, 200, e.elA)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [m1], changedTouches: [m1] })
+    e.advance(30)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(5, 50, 200, e.elB)] })
+    e.advance(30)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e.mkTouch(5, 90, 200, e.elA)] })
+    await e.flush()
+    expect(e.traversed, 'mismatched target on move rejects single').toEqual([])
+
+    const m2 = e.mkTouch(6, 10, 200, e.elA)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [m2], changedTouches: [m2] })
+    e.advance(40)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(6, 80, 200, e.elA)] })
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e.mkTouch(6, 90, 200, e.elB)] })
+    await e.flush()
+    expect(e.traversed, 'mismatched target on lift rejects single').toEqual([])
+
+    // 4. First-selection latch preserved across edge finger 1 -> pair promotion
+    e.setSelCollapsed(false)
+    const q1 = e.mkTouch(7, 10, 200, e.elA)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [q1], changedTouches: [q1] })
+    e.advance(20)
+    e.setSelCollapsed(true)
+    const q2 = e.mkTouch(8, 10, 260, e.elB)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [q1, q2], changedTouches: [q2] })
+    e.advance(60)
+    const q1e = e.mkTouch(7, 90, 200, e.elA), q2e = e.mkTouch(8, 90, 260, e.elB)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [q1e, q2e] })
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [q1e, q2e] })
+    await e.flush()
+    expect(e.traversed, 'first-selection latch blocks promoted pair').toEqual([])
+
+    // 5. Fresh edge single succeeds after all rejections
+    const ok0 = e.mkTouch(9, 10, 200, e.elA)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [ok0], changedTouches: [ok0] })
+    e.advance(40)
+    const ok1 = e.mkTouch(9, 80, 200, e.elA)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [ok1] })
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [ok1] })
+    await e.flush()
+    expect(e.traversed, 'fresh edge single recovers cleanly').toEqual(['k0'])
+
+    e.ctrl.destroy()
+  })
+})
+
+test('edge targets: singles exclude todoer list, lit line, watched mark, tap-only svg, controls, links, overflow, and outside root while pairs still succeed on pair-only targets', async () => {
+  await withFakeElement(async () => {
+    const e = makeTodoMarkEnv({ watch: true })
+    const prose = e.makeEl({ tag: 'p' })
+    const outEl = e.makeEl({ tag: 'p', inRoot: false })
+    const discEl = e.makeEl({ tag: 'p' })
+    ;(discEl as unknown as { isConnected: boolean }).isConnected = false
+    const btn = e.makeEl({ tag: 'button' })
+    const link = e.makeEl({ tag: 'a', attrs: { href: 'https://example.com' } })
+    const editor = e.makeEl({ tag: 'div', classes: ['editor'] })
+    const editorChild = e.makeEl({ tag: 'textarea', parent: editor })
+    const hscrollParent = e.makeEl({ tag: 'div', overflowX: 'auto', scrollWidth: 600, clientWidth: 390 })
+    const hscrollChild = e.makeEl({ tag: 'p', parent: hscrollParent })
+    const plainMark = e.makeEl({ tag: 'mark' })
+    const plainClickable = e.makeEl({ tag: 'div', attrs: { _clickable: '' } })
+    const plainSvg = e.makeEl({ tag: 'svg' })
+
+    // Pair-only targets that MUST refuse singles yet still admit pairs (even starting on the edge!)
+    const todoList = e.makeEl({ tag: 'div', classes: ['list'], todoList: true })
+    const todoRow = e.makeEl({ tag: 'div', classes: ['list-item'], parent: todoList, todoRow: true })
+    const todoRowText = e.makeEl({ tag: 'span', parent: todoRow })
+    const todoRowMark = e.makeEl({ tag: 'mark', classes: ['label'], parent: todoRow })
+    const litLine = e.makeEl({ tag: 'div', classes: ['content'], attrs: { _clickable: '', 'data-todoer-line-dim': '' } })
+    const litChild = e.makeEl({ tag: 'span', parent: litLine })
+    Object.assign(e.win, { _todoer_windows: { light: { el: litLine } } })
+    const svgHost = e.makeEl({ tag: 'div', classes: ['dot'], attrs: { _clickable: '' } })
+    const tapSvg = e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' }, parent: svgHost })
+    const svgNode = e.makeEl({ tag: 'ellipse', parent: tapSvg })
+
+    const singleRight = (target: EventTarget) => {
+      const s0 = e.mkTouch(1, 10, 200, target)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s0], changedTouches: [s0] })
+      e.advance(40)
+      const s1 = e.mkTouch(1, 85, 200, target)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [s1] })
+      e.advance(20)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [s1] })
+    }
+    const edgeStaggeredPair = (t1: HTMLElement, t2: HTMLElement) => {
+      const a0 = e.mkTouch(1, 10, 200, t1), b0 = e.mkTouch(2, 10, 260, t2)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0], changedTouches: [a0] })
+      e.advance(10)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [b0] })
+      e.advance(50)
+      const a1 = e.mkTouch(1, 85, 200, t1), b1 = e.mkTouch(2, 85, 260, t2)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [a1, b1] })
+      e.advance(20)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a1, b1] })
+    }
+
+    // Eligible prose and text node child inside itemsdiv succeed
+    singleRight(prose)
+    await e.flush()
+    expect(e.traversed, 'plain prose inside itemsdiv succeeds').toEqual(['k0'])
+    const textNode = { parentElement: prose } as unknown as EventTarget
+    singleRight(textNode)
+    await e.flush()
+    expect(e.traversed.length, 'text node inside eligible prose succeeds').toBe(2)
+
+    // Every excluded target refuses a single edge swipe
+    const refusedTargets: Array<[string, HTMLElement]> = [
+      ['outside root', outEl],
+      ['disconnected', discEl],
+      ['button', btn],
+      ['link', link],
+      ['editor child', editorChild],
+      ['horizontal overflow', hscrollChild],
+      ['plain mark', plainMark],
+      ['plain _clickable', plainClickable],
+      ['plain svg', plainSvg],
+      ['sortable todoer list row text', todoRowText],
+      ['watched todoer row mark', todoRowMark],
+      ['lit todoer line child', litChild],
+      ['tap-only svg node', svgNode],
+    ]
+    for (const [label, target] of refusedTargets) {
+      const before = e.traversed.length
+      singleRight(target)
+      await e.flush()
+      expect(e.traversed.length, `single refused on ${label}`).toBe(before)
+    }
+
+    // Pair STILL succeeds on all four pair-only targets even when finger 1 starts inside the 24 px edge band
+    for (const [label, t1, t2] of [
+      ['todoer list row', todoRowText, prose],
+      ['watched todoer row mark', todoRowMark, prose],
+      ['lit todoer line', litChild, prose],
+      ['tap-only svg', svgNode, prose],
+    ] as const) {
+      const before = e.traversed.length
+      edgeStaggeredPair(t1, t2)
+      await e.flush()
+      expect(e.traversed.length, `pair promoted from edge succeeds on ${label}`).toBe(before + 1)
+    }
+
+    // choose event on .todoer-widget > .list during a live single vetoes it and cleans up active preview/snapshots
+    const hides: number[] = []
+    const e2 = makeDiagEnv({
+      cue: { show: () => true, update: () => {}, cancel: () => true, hide: () => { hides.push(1) } },
+    })
+    const live0 = e2.mkTouch(1, 10, 200, e2.elA)
+    e2.win.emit('touchstart', { isTrusted: true, timeStamp: e2.getClock(), touches: [live0], changedTouches: [live0] })
+    e2.advance(30)
+    e2.win.emit('touchmove', { isTrusted: true, timeStamp: e2.getClock(), touches: [e2.mkTouch(1, 45, 200, e2.elA)] })
+    const fakeList = Object.create(Element.prototype) as Record<string, unknown>
+    fakeList.matches = (sel: string) => sel === TODO_LIST_SELECTOR
+    e2.win.emit('choose', { isTrusted: false, target: fakeList })
+    e2.advance(30)
+    e2.win.emit('touchmove', { isTrusted: true, timeStamp: e2.getClock(), touches: [e2.mkTouch(1, 90, 200, e2.elA)] })
+    e2.advance(20)
+    e2.win.emit('touchend', { isTrusted: true, timeStamp: e2.getClock(), touches: [], changedTouches: [e2.mkTouch(1, 90, 200, e2.elA)] })
+    await e2.flush()
+    expect(e2.traversed, 'choose veto rejects live edge single').toEqual([])
+    e2.ctrl.destroy()
+
+    e.ctrl.destroy()
+  })
+})
+
+test('edge scrolling wins: recentScrollMs, captured scroll, visualViewport scroll/resize, Body/Page snapshots, and silent width change', async () => {
+  await withFakeElement(async () => {
+    const e = makeDiagEnv()
+    const doLeftEdge = (mid?: () => void) => {
+      const s0 = e.mkTouch(1, 10, 200, e.elA)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s0], changedTouches: [s0] })
+      e.advance(40)
+      const s1 = e.mkTouch(1, 80, 200, e.elA)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [s1] })
+      mid?.()
+      e.advance(20)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [s1] })
+    }
+
+    const de = e.doc.documentElement
+    // Body layout (body.scrollTop = 250, win.scrollY = 0) succeeds first
+    e.body.scrollTop = 250
+    e.win.scrollY = 0
+    de.scrollTop = 0
+    doLeftEdge()
+    await e.flush()
+    expect(e.traversed.length, 'Body layout edge swipe succeeds').toBe(1)
+
+    // Page layout (body.scrollTop = 0, win.scrollY = 250, de.scrollTop = 250) succeeds second
+    e.body.scrollTop = 0
+    e.win.scrollY = 250
+    de.scrollTop = 250
+    doLeftEdge()
+    await e.flush()
+    expect(e.traversed.length, 'Page layout edge swipe succeeds').toBe(2)
+
+    // Recent scroll veto (< 150 ms refused, >= 150 ms allowed)
+    e.win.emit('scroll', { timeStamp: e.getClock() })
+    e.advance(SWIPE.recentScrollMs - 1)
+    doLeftEdge()
+    await e.flush()
+    expect(e.traversed.length, 'within 150 ms of scroll refused').toBe(2)
+    e.advance(10)
+    doLeftEdge()
+    await e.flush()
+    expect(e.traversed.length, 'after 150 ms cooldown succeeds').toBe(3)
+
+    // Captured scroll, vv.scroll, vv.resize mid-stroke cancel single
+    for (const [label, fire] of [
+      ['window scroll', () => e.win.emit('scroll', { timeStamp: e.getClock() })],
+      ['vv scroll', () => e.vv.emit('scroll', { timeStamp: e.getClock() })],
+      ['vv resize', () => e.vv.emit('resize', { timeStamp: e.getClock() })],
+    ] as const) {
+      const before = e.traversed.length
+      doLeftEdge(fire)
+      await e.flush()
+      expect(e.traversed.length, `${label} mid-stroke vetoes single`).toBe(before)
+      e.advance(SWIPE.recentScrollMs + 10)
+    }
+
+    // Silent snapshot diffs at dispatch: body, documentElement, window, vv offsets, vv scale, AND width (vv.width & win.innerWidth)
+    const snapCases: Array<[string, () => void, () => void]> = [
+      ['body.scrollTop', () => { e.body.scrollTop = 10 }, () => { e.body.scrollTop = 0 }],
+      ['de.scrollTop', () => { de.scrollTop = 260 }, () => { de.scrollTop = 250 }],
+      ['win.scrollY', () => { e.win.scrollY = 260 }, () => { e.win.scrollY = 250 }],
+      ['vv.offsetLeft', () => { e.vv.offsetLeft = 2 }, () => { e.vv.offsetLeft = 0 }],
+      ['vv.scale', () => { e.vv.scale = 1.005 }, () => { e.vv.scale = 1 }],
+      ['vv.width change', () => { e.vv.width = 388 }, () => { e.vv.width = 390 }],
+      ['win.innerWidth change', () => { e.win.innerWidth = 388 }, () => { e.win.innerWidth = 390 }],
+    ]
+    for (const [label, mut, restore] of snapCases) {
+      const before = e.traversed.length
+      doLeftEdge(mut)
+      await e.flush()
+      restore()
+      expect(e.traversed.length, `silent ${label} diff vetoes single dispatch`).toBe(before)
+    }
+
+    e.ctrl.destroy()
+  })
+})
+
+test('edge selection and editing: text field range, selectionchange latch, settled MindBox caret without blur, and lifecycle resets', async () => {
+  await withFakeElement(async () => {
+    const e = makeDiagEnv()
+    // Verify passive capture selectionchange listener registered on doc
+    const selHs = e.doc.listeners.get('selectionchange') ?? []
+    expect(selHs.length, 'selectionchange registered once on doc').toBe(1)
+    expect(selHs[0].opt, 'selectionchange is passive capture').toEqual({ capture: true, passive: true })
+
+    let blurCalls = 0
+    const mindboxEl = {
+      tagName: 'TEXTAREA',
+      selectionStart: 3 as number | null,
+      selectionEnd: 3 as number | null,
+      blur: () => { blurCalls++ },
+    }
+    ;(e.doc as unknown as { activeElement: unknown }).activeElement = mindboxEl
+
+    const doLeftEdge = (mid?: () => void) => {
+      const s0 = e.mkTouch(1, 10, 200, e.elA)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s0], changedTouches: [s0] })
+      e.advance(40)
+      const s1 = e.mkTouch(1, 80, 200, e.elA)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [s1] })
+      mid?.()
+      e.advance(20)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [s1] })
+    }
+
+    // 1. Settled focused MindBox with caret (selectionStart === selectionEnd) and no draft is ALLOWED and never blurred
+    doLeftEdge()
+    await e.flush()
+    expect(e.traversed.length, 'settled focused MindBox with caret succeeds').toBe(1)
+    expect(blurCalls, 'MindBox is never blurred to qualify').toBe(0)
+
+    // 2. Noncollapsed selection inside focused text field (while window.getSelection().isCollapsed === true) refused at down and dispatch
+    mindboxEl.selectionStart = 1
+    mindboxEl.selectionEnd = 5
+    doLeftEdge()
+    await e.flush()
+    expect(e.traversed.length, 'focused text field selection at down refused').toBe(1)
+
+    mindboxEl.selectionStart = 3
+    mindboxEl.selectionEnd = 3
+    doLeftEdge(() => { mindboxEl.selectionStart = 0; mindboxEl.selectionEnd = 4 })
+    await e.flush()
+    expect(e.traversed.length, 'focused text field selection at dispatch refused').toBe(1)
+    mindboxEl.selectionStart = 3
+    mindboxEl.selectionEnd = 3
+
+    // 3. selectionchange observing noncollapsed window selection during stroke is latched even if collapsed before lift
+    doLeftEdge(() => {
+      e.setSelCollapsed(false)
+      e.doc.emit('selectionchange')
+      e.setSelCollapsed(true)
+    })
+    await e.flush()
+    expect(e.traversed.length, 'latched window selectionchange range vetoes single').toBe(1)
+    expect(e.lines.at(-1), 'latched selectionchange reports sel').toBe('sel')
+
+    // 4. selectionchange observing focused text field range during stroke is latched even if collapsed before lift
+    doLeftEdge(() => {
+      mindboxEl.selectionStart = 1
+      mindboxEl.selectionEnd = 4
+      e.doc.emit('selectionchange')
+      mindboxEl.selectionStart = 4
+      mindboxEl.selectionEnd = 4
+    })
+    await e.flush()
+    expect(e.traversed.length, 'latched text-field selectionchange range vetoes single').toBe(1)
+    expect(e.lines.at(-1), 'latched text-field selection reports sel').toBe('sel')
+
+    // 5. Collapsed selectionchange during stroke does NOT veto; idle selectionchange does NOT leak
+    e.setSelCollapsed(false)
+    e.doc.emit('selectionchange') // while idle -> ignored
+    e.setSelCollapsed(true)
+    doLeftEdge(() => { e.doc.emit('selectionchange') }) // collapsed -> fine
+    await e.flush()
+    expect(e.traversed.length, 'collapsed selectionchange does not veto').toBe(2)
+
+    // 6. Non-text activeElement (null / throwing selectionStart) does not throw and allows swipe
+    ;(e.doc as unknown as { activeElement: unknown }).activeElement = {
+      get selectionStart() { throw new Error('InvalidStateError') },
+      get selectionEnd() { throw new Error('InvalidStateError') },
+    }
+    doLeftEdge()
+    await e.flush()
+    expect(e.traversed.length, 'throwing activeElement selectionStart handled safely').toBe(3)
+    ;(e.doc as unknown as { activeElement: unknown }).activeElement = mindboxEl
+
+    // 7. Composition, blur, pagehide, visibilitychange, touchcancel, popstate all cancel edge single cleanly
+    for (const [label, fire, cleanup] of [
+      ['compositionstart', () => e.win.emit('compositionstart'), () => e.win.emit('compositionend')],
+      ['blur', () => e.win.emit('blur'), () => {}],
+      ['pagehide', () => e.win.emit('pagehide'), () => {}],
+      ['visibilitychange', () => { e.doc.visibilityState = 'hidden'; e.doc.emit('visibilitychange') }, () => { e.doc.visibilityState = 'visible' }],
+      ['touchcancel', () => e.win.emit('touchcancel', { isTrusted: true, touches: [] }), () => {}],
+      ['popstate', () => e.win.emit('popstate'), () => {}],
+    ] as const) {
+      const before = e.traversed.length
+      doLeftEdge(fire)
+      cleanup()
+      await e.flush()
+      expect(e.traversed.length, `${label} resets edge single`).toBe(before)
+    }
+
+    // Fresh recovery works afterwards
+    doLeftEdge()
+    await e.flush()
+    expect(e.traversed.length, 'fresh single succeeds after lifecycle resets').toBe(4)
+
+    e.ctrl.destroy()
+  })
+})
+
+test('edge cue: reveals once at 20 px with 3:1 ratio, single entries snapshot, progress/retreat, silent expiry, yellow cancellations, cue-failure isolation, choose cleanup, and untouched edge tap leaves yellow alone', async () => {
+  await withFakeElement(async () => {
+    const startSingle = (p: ReturnType<typeof makeCuePair>, x0 = 10, id = 1) => {
+      const s0 = p.e.mkTouch(id, x0, 200, p.e.elA)
+      p.e.win.emit('touchstart', { isTrusted: true, timeStamp: p.e.getClock(), touches: [s0], changedTouches: [s0] })
+      return { x0, id }
+    }
+    const moveSingle = (p: ReturnType<typeof makeCuePair>, s: { x0: number; id: number }, dx: number, dy = 0, dt = 10) => {
+      p.e.advance(dt)
+      p.e.win.emit('touchmove', { isTrusted: true, timeStamp: p.e.getClock(), touches: [p.e.mkTouch(s.id, s.x0 + dx, 200 + dy, p.e.elA)] })
+    }
+    const endSingle = async (p: ReturnType<typeof makeCuePair>, s: { x0: number; id: number }, dx: number, dy = 0, dt = 10) => {
+      p.e.advance(dt)
+      const endT = p.e.mkTouch(s.id, s.x0 + dx, 200 + dy, p.e.elA)
+      p.e.win.emit('touchend', { isTrusted: true, timeStamp: p.e.getClock(), touches: [], changedTouches: [endT] })
+      await p.e.flush()
+    }
+
+    // 1. Reveal at 20 px 3:1, single contact progress, clamp, retreat, yellow on rev, and untouched edge tap leaves yellow alone
+    {
+      const p = makeCuePair({ advanceCurrentEntry: true })
+      const s = startSingle(p, 10, 1)
+      expect({ shows: p.shows.length, reveals: p.reveals, entries: p.entries, timers: p.e.timers.length }).toEqual({ shows: 0, reveals: 0, entries: 0, timers: 0 })
+      moveSingle(p, s, 19, 0)
+      moveSingle(p, s, 20, 7) // 20 < 3 * 7 -> not yet 3:1
+      expect({ shows: p.shows.length, reveals: p.reveals, visible: p.visible }).toEqual({ shows: 0, reveals: 0, visible: false })
+      moveSingle(p, s, 21, 7) // 21 >= 3 * 7 -> reveals once!
+      expect(p.shows).toEqual([{ side: -1, backText: '1', fwdText: '1', backTone: 'ok', fwdTone: null, progress: 1 / 40 }])
+      expect({ reveals: p.reveals, entries: p.entries, visible: p.visible }).toEqual({ reveals: 1, entries: 1, visible: true })
+      moveSingle(p, s, 40, 0) // maxAbsY=7 -> denom = max(60, 21) - 20 = 40 -> (40-20)/40 = 0.5
+      moveSingle(p, s, 40, 0) // unchanged -> no duplicate update write
+      moveSingle(p, s, 60, 0)
+      moveSingle(p, s, 80, 0) // clamped at 1 -> no duplicate write
+      expect(p.updates).toEqual([0.5, 1])
+      expect(p.entries, 'counts read once across all moves').toBe(1)
+      // Retreat within 10 px shrinks progress; retreat > 10 px turns yellow 'went back'
+      moveSingle(p, s, 70, 0) // 10 px retreat -> still valid, progress stays 1 (70 >= 60)
+      await endSingle(p, s, 70, 0)
+      expect({ traversed: p.e.traversed, reveals: p.reveals, commits: p.commits, entries: p.entries }).toEqual({
+        traversed: ['k0'], reveals: 1, commits: 1, entries: 2,
+      })
+
+      // Right edge lights Forward (+1)
+      const r = startSingle(p, 380, 2)
+      moveSingle(p, r, -30, 0)
+      expect(p.shows[1]).toEqual({ side: 1, backText: '0', fwdText: '2', backTone: null, fwdTone: 'ok', progress: 0.25 })
+      // Cancel short -> yellow 'too short'
+      await endSingle(p, r, -30, 0)
+      const yellowTimer = p.e.timers.at(-1)!
+      expect({ tone: p.tone, text: p.cancels.at(-1)?.text, side: p.cancels.at(-1)?.side }).toEqual({
+        tone: 'cancel', text: 'too short', side: 1,
+      })
+
+      // Untouched tap inside the 24 px edge band leaves existing yellow alone and does not fire reveal/commit
+      p.e.advance(200)
+      const tap = startSingle(p, 12, 3)
+      await endSingle(p, tap, 2, 0, 20)
+      expect({ tone: p.tone, visible: p.visible, cleared: yellowTimer.cleared, reveals: p.reveals, commits: p.commits }).toEqual({
+        tone: 'cancel', visible: true, cleared: false, reveals: 2, commits: 1,
+      })
+      p.e.advance(529)
+      expect(p.visible, 'yellow still visible at 749 ms').toBe(true)
+      p.e.advance(1)
+      expect(p.visible, 'yellow clears at 750 ms').toBe(false)
+      p.e.ctrl.destroy()
+    }
+
+    // 2. Remaining 1000 ms silent expiry, exact 1000 ms lift still traverses, 1001 ms lift shows yellow 'too slow'
+    {
+      const p = makeCuePair({ advanceCurrentEntry: true })
+      const s = startSingle(p, 10, 1)
+      moveSingle(p, s, 30, 0, 120)
+      expect(p.e.timers.length).toBe(1)
+      p.e.advance(880) // exact 1000 ms -> preview expires silently
+      expect({ visible: p.visible, cancels: p.cancels.length }).toEqual({ visible: false, cancels: 0 })
+      await endSingle(p, s, 75, 0, 0) // lift at exact 1000 ms still traverses!
+      expect({ traversed: p.e.traversed, cancels: p.cancels.length, commits: p.commits }).toEqual({ traversed: ['k0'], cancels: 0, commits: 1 })
+      p.e.ctrl.destroy()
+    }
+    {
+      const p = makeCuePair()
+      const s = startSingle(p, 10, 1)
+      moveSingle(p, s, 30, 0, 120)
+      p.e.advance(881) // 1001 ms
+      expect(p.visible).toBe(false)
+      await endSingle(p, s, 75, 0, 0)
+      expect({ tone: p.tone, text: p.cancels.at(-1)?.text, traversed: p.e.traversed }).toEqual({
+        tone: 'cancel', text: 'too slow', traversed: [],
+      })
+      p.e.ctrl.destroy()
+    }
+
+    // 3. Yellow cancellation for edge-specific and shared refusals (rev, vert, extra_start, scroll, vp_resize, token, snap_pos, sel, route_draft, no_neighbor)
+    const cancelRows: Array<[string, string, (p: ReturnType<typeof makeCuePair>) => Promise<void> | void]> = [
+      ['rev', 'went back', p => { const s = startSingle(p); moveSingle(p, s, 50); moveSingle(p, s, 39) }],
+      ['vert', 'not level', p => { const s = startSingle(p); moveSingle(p, s, 30); moveSingle(p, s, 60, 60) }],
+      ['extra_start', 'extra touch', p => {
+        const s = startSingle(p); moveSingle(p, s, 35)
+        const f1 = p.e.mkTouch(1, 45, 200, p.e.elA), f2 = p.e.mkTouch(2, 45, 260, p.e.elB)
+        p.e.advance(10); p.e.win.emit('touchstart', { isTrusted: true, timeStamp: p.e.getClock(), touches: [f1, f2], changedTouches: [f2] })
+      }],
+      ['vp_resize', 'page moved', p => { const s = startSingle(p); moveSingle(p, s, 30); p.e.vv.emit('resize', { timeStamp: p.e.getClock() }) }],
+      ['width snap_pos', 'page moved', async p => { const s = startSingle(p); moveSingle(p, s, 60); p.e.vv.width = 385; await endSingle(p, s, 75) }],
+      ['token', 'page changed', async p => { const s = startSingle(p); moveSingle(p, s, 60); p.e.setToken('changed'); await endSingle(p, s, 75) }],
+      ['sel latch', 'not ready', async p => {
+        const s = startSingle(p); moveSingle(p, s, 60)
+        p.e.setSelCollapsed(false); p.e.doc.emit('selectionchange'); p.e.setSelCollapsed(true)
+        await endSingle(p, s, 75)
+      }],
+      ['route_draft', 'not ready', async p => { const s = startSingle(p); moveSingle(p, s, 60); p.e.setRouteWhy('route_draft'); await endSingle(p, s, 75) }],
+      ['no_neighbor', 'nothing there', async p => { const s = startSingle(p, 380); moveSingle(p, s, -60); await endSingle(p, s, -75) }],
+    ]
+    for (const [name, expectedText, drive] of cancelRows) {
+      const p = makeCuePair(name === 'no_neighbor' ? { navMode: 'back-only' } : {})
+      await drive(p)
+      expect({ n: p.cancels.length, tone: p.tone, text: p.cancels[0]?.text, traversed: p.e.traversed }, name).toEqual({
+        n: 1, tone: 'cancel', text: expectedText, traversed: [],
+      })
+      p.e.ctrl.destroy()
+    }
+
+    // 4. Cue failure isolation (throwing cue.show / returning false) does not block single swipe traversal
+    for (const mode of ['throw', 'false'] as const) {
+      const e = makeDiagEnv({
+        advanceCurrentEntry: true,
+        cue: {
+          show: () => { if (mode === 'throw') throw new Error('cue-boom'); return false },
+          update: () => {},
+          cancel: () => true,
+          hide: () => {},
+        },
+      })
+      const s0 = e.mkTouch(1, 10, 200, e.elA)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s0], changedTouches: [s0] })
+      e.advance(30)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 45, 200, e.elA)] })
+      e.advance(30)
+      const sEnd = e.mkTouch(1, 85, 200, e.elA)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [sEnd] })
+      await e.flush()
+      expect(e.traversed, `single still traverses when cue.show ${mode}`).toEqual(['k0'])
+      e.ctrl.destroy()
+    }
+
+    // 5. choose on .todoer-widget > .list during revealed single hides active preview cleanly
+    {
+      const p = makeCuePair()
+      const s = startSingle(p, 10, 1)
+      moveSingle(p, s, 35, 0)
+      expect(p.visible, 'premise: single preview visible before choose').toBe(true)
+      const fakeList = Object.create(Element.prototype) as Record<string, unknown>
+      fakeList.matches = (sel: string) => sel === TODO_LIST_SELECTOR
+      p.e.win.emit('choose', { isTrusted: false, target: fakeList })
+      expect(p.visible, 'choose hides active single preview').toBe(false)
+      await endSingle(p, s, 85, 0)
+      expect(p.e.traversed).toEqual([])
+      p.e.ctrl.destroy()
+    }
+  })
+})
+
+test('edge dispatch: route checked at admission and dispatch, fresh neighbor lookup, onCommit for single only (not ctrl.traverse), and cross-mode busy', async () => {
+  await withFakeElement(async () => {
+    // 1. Fresh neighbor lookup at dispatch (changed after reveal) + onCommit fires once for single, zero for ctrl.traverse
+    const live: NavEntryLike[] = [
+      { key: 'k0', index: 0, url: 'https://olcan.com/', sameDocument: true },
+      { key: 'k1', index: 1, url: 'https://olcan.com/#cur', sameDocument: true },
+      { key: 'k2', index: 2, url: 'https://olcan.com/#fwd', sameDocument: true },
+    ]
+    const p = makeCuePair({ navEntries: live, curEntry: live[1], advanceCurrentEntry: true })
+    expect(p.e.ctrl.traverse(1), 'emulator shortcut traverses without onCommit').toBe(true)
+    await p.e.flush()
+    expect({ traversed: p.e.traversed, commits: p.commits }).toEqual({ traversed: ['k2'], commits: 0 })
+
+    // Now single edge swipe Back from k2 -> reveal sees k1, then k1 replaced with k1_fresh before lift
+    const s0 = p.e.mkTouch(1, 10, 200, p.e.elA)
+    p.e.win.emit('touchstart', { isTrusted: true, timeStamp: p.e.getClock(), touches: [s0], changedTouches: [s0] })
+    p.e.advance(30)
+    p.e.win.emit('touchmove', { isTrusted: true, timeStamp: p.e.getClock(), touches: [p.e.mkTouch(1, 40, 200, p.e.elA)] })
+    live[1] = { key: 'k1_fresh', index: 1, url: 'https://olcan.com/#fresh', sameDocument: true }
+    p.e.advance(30)
+    const sEnd = p.e.mkTouch(1, 85, 200, p.e.elA)
+    p.e.win.emit('touchend', { isTrusted: true, timeStamp: p.e.getClock(), touches: [], changedTouches: [sEnd] })
+    await p.e.flush()
+    expect(p.e.traversed, 'single freshly resolves neighbor at dispatch').toEqual(['k2', 'k1_fresh'])
+    expect(p.commits, 'onCommit fires once for confirmed single commit').toBe(1)
+    p.e.ctrl.destroy()
+
+    // 2. Route checked at admission (refused at start even if cleared before lift) and at dispatch
+    const e = makeDiagEnv({ advanceCurrentEntry: false })
+    e.setRouteWhy('route_draft')
+    const d0 = e.mkTouch(1, 10, 200, e.elA)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [d0], changedTouches: [d0] })
+    e.setRouteWhy(null)
+    e.advance(40)
+    const d1 = e.mkTouch(1, 85, 200, e.elA)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [d1] })
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [d1] })
+    await e.flush()
+    expect(e.traversed, 'route refusal at admission blocks single even if cleared before lift').toEqual([])
+
+    // 3. Cross-mode busy: held pair blocks single; held single blocks pair; both recover once settled
+    e.setTraverseMode('hold')
+    e.swipe(80) // pair starts held traversal
+    expect(e.traversed.length).toBe(1)
+    // Single while pair is busy -> blocked
+    const b0 = e.mkTouch(2, 10, 200, e.elA)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [b0], changedTouches: [b0] })
+    e.advance(40)
+    const b1 = e.mkTouch(2, 85, 200, e.elA)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [b1] })
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [b1] })
+    await e.flush()
+    expect(e.traversed.length, 'held pair busy flag blocks single').toBe(1)
+    e.releaseHeld()
+    await e.flush()
+
+    // Single starts held traversal -> pair while single is busy is blocked
+    const c0 = e.mkTouch(3, 10, 200, e.elA)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [c0], changedTouches: [c0] })
+    e.advance(40)
+    const c1 = e.mkTouch(3, 85, 200, e.elA)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [c1] })
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [c1] })
+    expect(e.traversed.length, 'single starts held traversal').toBe(2)
+    e.swipe(80) // pair while single is busy -> blocked
+    expect(e.traversed.length, 'held single busy flag blocks pair').toBe(2)
+    e.releaseHeld()
+    await e.flush()
+    e.setTraverseMode('ok')
+    e.swipe(80)
+    await e.flush()
+    expect(e.traversed.length, 'pair works again after single traversal settles').toBe(3)
+    e.ctrl.destroy()
+  })
+})
+
+test('edge mouse guard: arms at first qualifying 20 px sample (including lift-only, cue-independent), survives cancellation and retargeting, preserves taps/keyboard/scripted, and clears to a working tap', async () => {
+  await withFakeElement(async () => {
+    const e = makeDiagEnv({ cue: undefined }) // cue is null/undefined -> guard MUST still arm!
+    const emit = (type: 'mousedown' | 'click', opts: { isTrusted?: boolean; detail?: number } = {}) =>
+      emitMouse(e.win as unknown as ReturnType<typeof makeTodoMarkEnv>['win'], type, opts)
+
+    // 1. Untouched edge tap (< 20 px) does NOT arm mouse guard -> clicks work normally
+    const tap0 = e.mkTouch(1, 10, 200, e.elA)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [tap0], changedTouches: [tap0] })
+    e.advance(20)
+    const tap1 = e.mkTouch(1, 29, 200, e.elA) // 19 px < 20 px
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [tap1] })
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [tap1] })
+    expect(emit('mousedown'), 'edge tap < 20 px passes mousedown').toEqual(PASSED)
+    expect(emit('click', { detail: 1 }), 'edge tap < 20 px passes click').toEqual(PASSED)
+
+    // 2. Bad-ratio 20 px sample (20 dx, 7 dy -> < 3:1) does NOT arm mouse guard
+    const bad0 = e.mkTouch(2, 10, 200, e.elA)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [bad0], changedTouches: [bad0] })
+    e.advance(20)
+    const bad1 = e.mkTouch(2, 30, 207, e.elA)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [bad1] })
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [bad1] })
+    expect(emit('mousedown'), 'non-3:1 20 px sample does not arm').toEqual(PASSED)
+    expect(emit('click', { detail: 1 }), 'non-3:1 20 px sample does not arm').toEqual(PASSED)
+
+    // 3. Qualifying 20 px sample arms guard independent of cue, survives cancellation & popstate retargeting, suppresses compat click, then fresh tap works
+    const g0 = e.mkTouch(3, 10, 200, e.elA)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [g0], changedTouches: [g0] })
+    e.advance(20)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(3, 30, 200, e.elA)] })
+    // Cancel via reversal + retarget via popstate
+    e.advance(20)
+    const gRev = e.mkTouch(3, 19, 200, e.elA)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [gRev] })
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [gRev] })
+    e.win.emit('popstate')
+    // Keyboard click (detail 0) and scripted click (isTrusted false) preserved without clearing guard
+    expect(emit('click', { detail: 0 }), 'keyboard click preserved').toEqual(PASSED)
+    expect(emit('click', { isTrusted: false, detail: 1 }), 'scripted click preserved').toEqual(PASSED)
+    expect(emit('mousedown', { isTrusted: false }), 'scripted mousedown preserved').toEqual(PASSED)
+    // Retargeted trusted mousedown & positive-detail click suppressed, then next click/tap works
+    expect(emit('mousedown'), 'retargeted mousedown suppressed after cancel').toEqual(SUPPRESSED)
+    expect(emit('click', { detail: 1 }), 'retargeted click suppressed after cancel').toEqual(SUPPRESSED)
+    expect(emit('mousedown'), 'cleared after consumed click').toEqual(PASSED)
+    expect(emit('click', { detail: 1 }), 'subsequent tap works').toEqual(PASSED)
+
+    // 4. Lift-only qualifying sample (full >= 60 px AND short 25 px without touchmove) arms before dispatch/end
+    const lo0 = e.mkTouch(4, 10, 200, e.elA)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [lo0], changedTouches: [lo0] })
+    e.advance(60)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e.mkTouch(4, 80, 200, e.elA)] })
+    await e.flush()
+    expect(e.traversed, 'lift-only single traversed').toEqual(['k0'])
+    expect(emit('mousedown'), 'lift-only full swipe armed mousedown guard').toEqual(SUPPRESSED)
+    expect(emit('click', { detail: 1 }), 'lift-only full swipe armed click guard').toEqual(SUPPRESSED)
+
+    const los0 = e.mkTouch(5, 10, 200, e.elA)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [los0], changedTouches: [los0] })
+    e.advance(40)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [e.mkTouch(5, 35, 200, e.elA)] })
+    expect(emit('mousedown'), 'lift-only 25 px swipe armed mousedown guard').toEqual(SUPPRESSED)
+    expect(emit('click', { detail: 1 }), 'lift-only 25 px swipe armed click guard').toEqual(SUPPRESSED)
+
+    // 5. Clears on fresh single touchstart (then tap passes), mouse/pen pointerdown, blur, pagehide, hidden visibility, destroy
+    const armSingle = () => {
+      const a0 = e.mkTouch(6, 10, 200, e.elA)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0], changedTouches: [a0] })
+      e.advance(20)
+      const a1 = e.mkTouch(6, 35, 200, e.elA)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [a1] })
+      e.advance(20)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a1] })
+    }
+    const clearCases: Array<[string, () => void, () => void]> = [
+      ['fresh single touch', () => {
+        const f = e.mkTouch(7, 15, 200, e.elA)
+        e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [f], changedTouches: [f] })
+        e.advance(10)
+        e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [f] })
+      }, () => {}],
+      ['mouse pointerdown', () => e.win.emit('pointerdown', { isTrusted: true, pointerType: 'mouse' }), () => {}],
+      ['pen pointerdown', () => e.win.emit('pointerdown', { isTrusted: true, pointerType: 'pen' }), () => {}],
+      ['blur', () => e.win.emit('blur'), () => {}],
+      ['pagehide', () => e.win.emit('pagehide'), () => {}],
+      ['hidden visibility', () => { e.doc.visibilityState = 'hidden'; e.doc.emit('visibilitychange') }, () => { e.doc.visibilityState = 'visible' }],
+    ]
+    for (const [label, clearFn, restore] of clearCases) {
+      armSingle()
+      clearFn()
+      expect(emit('mousedown'), `${label} clears mousedown guard`).toEqual(PASSED)
+      expect(emit('click', { detail: 1 }), `${label} clears click guard`).toEqual(PASSED)
+      restore()
+    }
+
+    armSingle()
+    e.ctrl.destroy()
+    expect(emit('mousedown'), 'destroy clears guard').toEqual(PASSED)
+    expect(emit('click', { detail: 1 }), 'destroy clears guard').toEqual(PASSED)
+  })
+})
+
+test('edge cost: central starts reject via innerWidth before any visualViewport, ancestor walk, style, snapshot, or route call; moves do zero layout/route reads and read counts once at reveal', async () => {
+  await withFakeElement(async () => {
+    let clock = 10_000
+    const counts = {
+      innerWidth: 0,
+      vvProp: 0,
+      vvWidth: 0,
+      vvScale: 0,
+      vvOffsetLeft: 0,
+      vvOffsetTop: 0,
+      scrollGetters: 0,
+      getContentRoot: 0,
+      rootContains: 0,
+      closest: 0,
+      style: 0,
+      elDim: 0,
+      route: 0,
+      token: 0,
+      entries: 0,
+    }
+    const zeroCounts = () => ({ ...counts })
+    const resetCounts = () => {
+      for (const k of Object.keys(counts) as Array<keyof typeof counts>) counts[k] = 0
+    }
+
+    const vvBase = new DiagFakeTarget()
+    let vvW = 390, vvS = 1, vvOL = 0, vvOT = 0
+    Object.defineProperties(vvBase, {
+      width: { get: () => { counts.vvWidth++; return vvW } },
+      height: { get: () => 844 },
+      scale: { get: () => { counts.vvScale++; return vvS } },
+      offsetLeft: { get: () => { counts.vvOffsetLeft++; return vvOL } },
+      offsetTop: { get: () => { counts.vvOffsetTop++; return vvOT } },
+    })
+
+    const body = {}
+    Object.defineProperties(body, {
+      scrollLeft: { get: () => { counts.scrollGetters++; return 0 } },
+      scrollTop: { get: () => { counts.scrollGetters++; return 120 } },
+    })
+    const de = {}
+    Object.defineProperties(de, {
+      scrollLeft: { get: () => { counts.scrollGetters++; return 0 } },
+      scrollTop: { get: () => { counts.scrollGetters++; return 0 } },
+    })
+
+    const makeSpyEl = (isButton = false) => {
+      const el = Object.create(Element.prototype) as Record<string, unknown>
+      el.isConnected = true
+      el.parentElement = null
+      el._inRoot = true
+      Object.defineProperties(el, {
+        scrollWidth: { get: () => { counts.elDim++; return 390 } },
+        clientWidth: { get: () => { counts.elDim++; return 390 } },
+      })
+      el.closest = (sel: string) => {
+        counts.closest++
+        if (isButton && sel.includes('button')) return el
+        return null
+      }
+      return el as unknown as HTMLElement
+    }
+    const prose = makeSpyEl(false)
+    const btn = makeSpyEl(true)
+    const root = {
+      contains: (n: unknown) => {
+        counts.rootContains++
+        return !!(n as { _inRoot?: boolean })?._inRoot
+      },
+    } as unknown as HTMLElement
+
+    const traversed: string[] = []
+    const nav: NavigationLike = {
+      currentEntry: { key: 'k1', index: 1 },
+      entries: () => {
+        counts.entries++
+        return [
+          { key: 'k0', index: 0, url: 'https://olcan.com/', sameDocument: true },
+          { key: 'k1', index: 1, url: 'https://olcan.com/#cur', sameDocument: true },
+          { key: 'k2', index: 2, url: 'https://olcan.com/#fwd', sameDocument: true },
+        ]
+      },
+      traverseTo: (key: string) => {
+        traversed.push(key)
+        return { committed: Promise.resolve(), finished: Promise.resolve() }
+      },
+    }
+
+    const doc = Object.assign(new DiagFakeTarget(), { visibilityState: 'visible', body, documentElement: de, activeElement: null })
+    const win = Object.assign(new DiagFakeTarget(), {
+      location: { origin: 'https://olcan.com' },
+      navigation: nav,
+      getSelection: () => ({ isCollapsed: true }),
+      getComputedStyle: () => {
+        counts.style++
+        return { overflowX: 'visible' }
+      },
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+    })
+    let winIW = 390
+    Object.defineProperties(win, {
+      innerWidth: { get: () => { counts.innerWidth++; return winIW } },
+      visualViewport: { get: () => { counts.vvProp++; return vvBase } },
+      scrollX: { get: () => { counts.scrollGetters++; return 0 } },
+      scrollY: { get: () => { counts.scrollGetters++; return 0 } },
+    })
+
+    const cueShows: SwipeCueShow[] = []
+    const ctrl = createShellSwipeController({
+      win: win as unknown as Window,
+      doc: doc as unknown as Document,
+      getContentRoot: () => { counts.getContentRoot++; return root },
+      getRouteRefusal: () => { counts.route++; return null },
+      getEntryToken: () => { counts.token++; return 'tok1' },
+      now: () => clock,
+      cue: { show: c => { cueShows.push(c); return true }, update: () => {}, cancel: () => true, hide: () => {} },
+    })
+    const mk = (id: number, x: number, y: number, target: HTMLElement = prose) => ({ identifier: id, clientX: x, clientY: y, target })
+
+    // 1. Ordinary central starts (x = 180, 25, 350, 400): rejected by innerWidth alone with ZERO visualViewport/walk/style/snapshot/route/entries reads
+    for (const x0 of [180, 25, 350, 400]) {
+      resetCounts()
+      const s0 = mk(1, x0, 200)
+      win.emit('touchstart', { isTrusted: true, timeStamp: clock, touches: [s0], changedTouches: [s0] })
+      expect(zeroCounts(), `central start x=${x0}`).toEqual({
+        innerWidth: 1, vvProp: 0, vvWidth: 0, vvScale: 0, vvOffsetLeft: 0, vvOffsetTop: 0,
+        scrollGetters: 0, getContentRoot: 0, rootContains: 0, closest: 0, style: 0, elDim: 0,
+        route: 0, token: 0, entries: 0,
+      })
+      resetCounts()
+      for (const dy of [10, 40, 80, 120]) {
+        clock += 20
+        win.emit('touchmove', { isTrusted: true, timeStamp: clock, touches: [mk(1, x0, 200 + dy)] })
+      }
+      clock += 20
+      win.emit('touchend', { isTrusted: true, timeStamp: clock, touches: [], changedTouches: [mk(1, x0, 320)] })
+      expect(zeroCounts(), `central moves + lift x=${x0}`).toEqual({
+        innerWidth: 0, vvProp: 0, vvWidth: 0, vvScale: 0, vvOffsetLeft: 0, vvOffsetTop: 0,
+        scrollGetters: 0, getContentRoot: 0, rootContains: 0, closest: 0, style: 0, elDim: 0,
+        route: 0, token: 0, entries: 0,
+      })
+    }
+
+    // 1b. Negative x (-5): rejected before even innerWidth
+    resetCounts()
+    const neg = mk(1, -5, 200)
+    win.emit('touchstart', { isTrusted: true, timeStamp: clock, touches: [neg], changedTouches: [neg] })
+    win.emit('touchend', { isTrusted: true, timeStamp: clock + 10, touches: [], changedTouches: [neg] })
+    expect(zeroCounts(), 'negative x does zero reads').toEqual({
+      innerWidth: 0, vvProp: 0, vvWidth: 0, vvScale: 0, vvOffsetLeft: 0, vvOffsetTop: 0,
+      scrollGetters: 0, getContentRoot: 0, rootContains: 0, closest: 0, style: 0, elDim: 0,
+      route: 0, token: 0, entries: 0,
+    })
+
+    // 2. Plausible right-edge miss (x = 365, 1 px outside 366): checks vv once, then ZERO walk/style/snapshot/route/entries
+    resetCounts()
+    const miss = mk(2, 365, 200)
+    win.emit('touchstart', { isTrusted: true, timeStamp: clock, touches: [miss], changedTouches: [miss] })
+    win.emit('touchend', { isTrusted: true, timeStamp: clock + 10, touches: [], changedTouches: [miss] })
+    expect(zeroCounts(), 'plausible right-edge miss stops before target/route/snapshot').toEqual({
+      innerWidth: 1, vvProp: 1, vvWidth: 1, vvScale: 1, vvOffsetLeft: 1, vvOffsetTop: 1,
+      scrollGetters: 0, getContentRoot: 0, rootContains: 0, closest: 0, style: 0, elDim: 0,
+      route: 0, token: 0, entries: 0,
+    })
+
+    // 3. Edge tap on a button at x = 12: stops at closest(), ZERO style/elDim/route/snapshot/entries
+    resetCounts()
+    const btnStart = mk(3, 12, 200, btn)
+    win.emit('touchstart', { isTrusted: true, timeStamp: clock, touches: [btnStart], changedTouches: [btnStart] })
+    win.emit('touchend', { isTrusted: true, timeStamp: clock + 20, touches: [], changedTouches: [btnStart] })
+    expect({ style: counts.style, elDim: counts.elDim, route: counts.route, scrollGetters: counts.scrollGetters, token: counts.token, entries: counts.entries }, 'edge tap on button skips style/route/snapshots').toEqual({
+      style: 0, elDim: 0, route: 0, scrollGetters: 0, token: 0, entries: 0,
+    })
+
+    // 4. Full valid left-edge single swipe: single viewport read at down (reused for snapshot), ZERO layout/route/snapshot reads on all moves, counts read ONCE at reveal
+    resetCounts()
+    const e0 = mk(4, 12, 200, prose)
+    win.emit('touchstart', { isTrusted: true, timeStamp: clock, touches: [e0], changedTouches: [e0] })
+    expect({ innerWidth: counts.innerWidth, vvProp: counts.vvProp, vvWidth: counts.vvWidth, vvScale: counts.vvScale, vvOffsetLeft: counts.vvOffsetLeft, vvOffsetTop: counts.vvOffsetTop, route: counts.route, token: counts.token, entries: counts.entries }, 'edge start reads viewport once and skips entries').toEqual({
+      innerWidth: 1, vvProp: 1, vvWidth: 1, vvScale: 1, vvOffsetLeft: 1, vvOffsetTop: 1, route: 1, token: 1, entries: 0,
+    })
+
+    resetCounts()
+    clock += 20; win.emit('touchmove', { isTrusted: true, timeStamp: clock, touches: [mk(4, 22, 200, prose)] }) // pre-reveal (+10)
+    expect(zeroCounts(), 'pre-reveal edge move does zero reads').toEqual({
+      innerWidth: 0, vvProp: 0, vvWidth: 0, vvScale: 0, vvOffsetLeft: 0, vvOffsetTop: 0,
+      scrollGetters: 0, getContentRoot: 0, rootContains: 0, closest: 0, style: 0, elDim: 0,
+      route: 0, token: 0, entries: 0,
+    })
+
+    clock += 20; win.emit('touchmove', { isTrusted: true, timeStamp: clock, touches: [mk(4, 34, 200, prose)] }) // reveal (+22)
+    expect(zeroCounts(), 'reveal edge move reads nav.entries once and nothing else').toEqual({
+      innerWidth: 0, vvProp: 0, vvWidth: 0, vvScale: 0, vvOffsetLeft: 0, vvOffsetTop: 0,
+      scrollGetters: 0, getContentRoot: 0, rootContains: 0, closest: 0, style: 0, elDim: 0,
+      route: 0, token: 0, entries: 1,
+    })
+
+    resetCounts()
+    for (const dx of [40, 60, 80]) {
+      clock += 20
+      win.emit('touchmove', { isTrusted: true, timeStamp: clock, touches: [mk(4, 12 + dx, 200, prose)] })
+    }
+    expect(zeroCounts(), 'post-reveal edge moves do zero reads including zero entries').toEqual({
+      innerWidth: 0, vvProp: 0, vvWidth: 0, vvScale: 0, vvOffsetLeft: 0, vvOffsetTop: 0,
+      scrollGetters: 0, getContentRoot: 0, rootContains: 0, closest: 0, style: 0, elDim: 0,
+      route: 0, token: 0, entries: 0,
+    })
+
+    clock += 20
+    win.emit('touchend', { isTrusted: true, timeStamp: clock, touches: [], changedTouches: [mk(4, 92, 200, prose)] })
+    await Promise.resolve()
+    expect(traversed, 'edge swipe traversed once').toEqual(['k0'])
+    expect({ entries: counts.entries, route: counts.route, token: counts.token, style: counts.style, closest: counts.closest }, 'dispatch reads entries/route/token once and zero style/closest').toEqual({
+      entries: 1, route: 1, token: 1, style: 0, closest: 0,
+    })
+    expect(cueShows.length).toBe(1)
+
+    // Keep linter happy about mutable let vars used by getters
+    expect([vvW, vvS, vvOL, vvOT, winIW]).toEqual([390, 1, 0, 0, 390])
+    ctrl.destroy()
   })
 })

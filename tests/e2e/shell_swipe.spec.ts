@@ -367,6 +367,64 @@ async function findReadingSpot(page: Page): Promise<{ x: number; y1: number; y2:
   return spot!
 }
 
+async function findEdgeReadingSpot(page: Page, side: 'left' | 'right'): Promise<{ x: number; y: number; width: number }> {
+  const spot = await page.evaluate(
+    async ({ sel, edge, band }) => {
+      await new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r())))
+      const w = window.visualViewport?.width ?? window.innerWidth
+      const headerBottom = document.querySelector('.header')?.getBoundingClientRect().bottom ?? 0
+      const minY = Math.max(headerBottom + 30, 140)
+      const maxY = window.innerHeight - 180
+      const xs = edge === 'left' ? [16, 12, 20, 8, 24] : [Math.floor(w - 16), Math.floor(w - 12), Math.floor(w - 20), Math.floor(w - 8), Math.ceil(w - 24)]
+      const itemsRoot = document.querySelector('.items')
+      const hasHScroll = (el: Element) => {
+        for (let cur: Element | null = el; cur && cur !== document.body && cur !== document.documentElement; cur = cur.parentElement) {
+          const ox = getComputedStyle(cur).overflowX
+          if (ox === 'scroll' || ((ox === 'auto' || ox === 'overlay') && cur.scrollWidth > cur.clientWidth + 1)) return true
+        }
+        return false
+      }
+      for (const y of [minY + 20, minY + 40, minY + 80, minY + 120, minY + 200, minY + 280, minY + 360]) {
+        if (y > maxY) continue
+        for (const x of xs) {
+          if (edge === 'left' ? (x < 0 || x > band) : (x < w - band || x > w)) continue
+          const hit = document.elementFromPoint(x, y)
+          if (
+            hit && itemsRoot?.contains(hit) && hit.closest('.item') &&
+            !hit.closest(sel) && !hit.closest('svg, .todoer-widget > .list') && !hasHScroll(hit)
+          ) {
+            return { x, y, width: w }
+          }
+        }
+      }
+      return null
+    },
+    { sel: REAL_CONTROL_SELECTOR, edge: side, band: SWIPE.edgeBand },
+  )
+  expect(spot, `found hit-testable ${side}-edge reading spot inside .items`).toBeTruthy()
+  if (side === 'left') expect(spot!.x).toBeLessThanOrEqual(SWIPE.edgeBand)
+  else expect(spot!.x).toBeGreaterThanOrEqual(spot!.width - SWIPE.edgeBand)
+  return spot!
+}
+
+async function cdpOneFingerSwipe(
+  cdp: CDPSession,
+  start: { x: number; y: number },
+  steps: ReadonlyArray<{ dx: number; dy: number }>,
+) {
+  await cdp.send('Input.dispatchTouchEvent', {
+    type: 'touchStart',
+    touchPoints: [{ x: start.x, y: start.y, id: 1 }],
+  })
+  for (const s of steps) {
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchMove',
+      touchPoints: [{ x: start.x + s.dx, y: start.y + s.dy, id: 1 }],
+    })
+  }
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+}
+
 async function runScrollAndReturnCheck(
   page: Page,
   cdp: CDPSession,
@@ -553,7 +611,16 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
   await ctx.addInitScript(() => {
     Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' })
     Object.defineProperty(window, 'webkit', {
-      value: { messageHandlers: { mindPageAuthV1: { postMessage: () => Promise.resolve({ error: 'cancelled' }) } } },
+      value: {
+        messageHandlers: {
+          mindPageAuthV1: { postMessage: () => Promise.resolve({ error: 'cancelled' }) },
+          mindPageHapticV1: {
+            postMessage: (word: unknown) => {
+              ;((window as unknown as { __haptics?: unknown[] }).__haptics ??= []).push(word)
+            },
+          },
+        },
+      },
       configurable: true,
     })
   })
@@ -736,6 +803,166 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
     await waitSettledTraversal(page, '')
     await performSwipe(page, cdp, 1)
     await waitSettledTraversal(page, '#sw_b')
+
+    // 1b2. One-finger edge swipe in Body layout (Chromium Input.dispatchTouchEvent)
+    if (cdp) {
+      const navInfo = () =>
+        page.evaluate(() => {
+          const nav = (window as unknown as { navigation: { currentEntry: { key: string; index: number }; entries: () => { key: string }[] } }).navigation
+          const cur = nav.currentEntry
+          const entries = nav.entries()
+          return {
+            key: cur.key,
+            index: cur.index,
+            prevKey: entries[cur.index - 1]?.key ?? null,
+            bodyTop: document.body.scrollTop,
+            winY: window.scrollY,
+            query: (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value,
+            openEditors: document.querySelectorAll('.items .super-container.editing, .items .item .editor').length,
+          }
+        })
+      const bodyBefore = await navInfo()
+      expect(bodyBefore.prevKey, 'premise: adjacent Back entry exists before edge swipe').toBeTruthy()
+
+      // Negative control: central one-finger swipe (outside 24 px bands) does nothing
+      const centerSpot = await findReadingSpot(page)
+      await takeHaptics(page)
+      const centerScrolls = await waitScrollQuiet(page)
+      await cdpOneFingerSwipe(cdp, { x: centerSpot.x, y: centerSpot.y1 }, [{ dx: 30, dy: 0 }, { dx: 60, dy: 0 }, { dx: 95, dy: 0 }])
+      await page.waitForTimeout(150)
+      expect({ key: (await navInfo()).key, scrolls: await scrollCount(page), haptics: await takeHaptics(page), openEditors: (await navInfo()).openEditors }, 'central one-finger swipe outside 24 px bands does nothing').toEqual({
+        key: bodyBefore.key,
+        scrolls: centerScrolls,
+        haptics: [],
+        openEditors: 0,
+      })
+
+      // Body Back from left edge (verified actual hit after redraw; one adjacent key, restored query, Body scroll, window fixed, no editor, reveal+commit lights only)
+      const leftBodySpot = await findEdgeReadingSpot(page, 'left')
+      await takeHaptics(page)
+      await waitScrollQuiet(page)
+      await cdpOneFingerSwipe(cdp, leftBodySpot, [{ dx: 30, dy: 0 }, { dx: 60, dy: 0 }, { dx: 95, dy: 0 }])
+      await waitSettledTraversal(page, '')
+      await page.waitForTimeout(100)
+      const bodyEdgeBack = await navInfo()
+      expect(bodyEdgeBack.key, 'Body edge Back lands on exact adjacent entry key').toBe(bodyBefore.prevKey)
+      expect(bodyEdgeBack.index, 'Body edge Back steps by exactly 1').toBe(bodyBefore.index - 1)
+      expect(bodyEdgeBack.query, 'Body edge Back restores Entry A query').toBe('')
+      expect(Math.abs(bodyEdgeBack.bodyTop - aBodyPos), `Body edge Back scroll ${bodyEdgeBack.bodyTop} vs ${aBodyPos}`).toBeLessThanOrEqual(2)
+      expect(bodyEdgeBack.winY, 'Body edge Back keeps window.scrollY at 0').toBe(0)
+      expect(bodyEdgeBack.openEditors, 'Body edge Back opens no accidental editor').toBe(0)
+      expect(await takeHaptics(page), 'Body edge Back emits reveal + commit lights with no extra tick').toEqual(['light', 'light'])
+
+      // Body Forward from right edge (re-verified actual hit after redraw on Entry A)
+      const rightBodySpot = await findEdgeReadingSpot(page, 'right')
+      await takeHaptics(page)
+      await waitScrollQuiet(page)
+      await cdpOneFingerSwipe(cdp, rightBodySpot, [{ dx: -30, dy: 0 }, { dx: -60, dy: 0 }, { dx: -95, dy: 0 }])
+      await waitSettledTraversal(page, '#sw_b')
+      await page.waitForTimeout(100)
+      const bodyEdgeFwd = await navInfo()
+      expect(bodyEdgeFwd.key, 'Body edge Forward returns to exact Entry B key').toBe(bodyBefore.key)
+      expect(bodyEdgeFwd.index, 'Body edge Forward steps by exactly 1').toBe(bodyBefore.index)
+      expect(bodyEdgeFwd.query, 'Body edge Forward restores Entry B query').toBe('#sw_b')
+      expect(Math.abs(bodyEdgeFwd.bodyTop - bBodyPos), `Body edge Forward scroll ${bodyEdgeFwd.bodyTop} vs ${bBodyPos}`).toBeLessThanOrEqual(2)
+      expect(bodyEdgeFwd.winY, 'Body edge Forward keeps window.scrollY at 0').toBe(0)
+      expect(bodyEdgeFwd.openEditors, 'Body edge Forward opens no accidental editor').toBe(0)
+      expect(await takeHaptics(page), 'Body edge Forward emits reveal + commit lights with no extra tick').toEqual(['light', 'light'])
+
+      // Real edge vertical scroll in Body mode (scrolling wins: Body moves, window fixed, no nav, no editor, no tick)
+      const scrollEdgeSpot = await findEdgeReadingSpot(page, 'left')
+      await takeHaptics(page)
+      const edgeScrollCountBefore = await waitScrollQuiet(page)
+      const edgeScrollTopBefore = (await navInfo()).bodyTop
+      await cdpOneFingerSwipe(cdp, scrollEdgeSpot, [{ dx: 0, dy: 25 }, { dx: 0, dy: 60 }, { dx: 0, dy: 100 }, { dx: 0, dy: 140 }])
+      await page.waitForTimeout(150)
+      const afterEdgeScroll = await navInfo()
+      expect(afterEdgeScroll.bodyTop, 'real edge vertical drag scrolls Body').toBeLessThan(edgeScrollTopBefore - 10)
+      expect(afterEdgeScroll.winY, 'Body edge vertical scroll keeps window.scrollY at 0').toBe(0)
+      expect(await scrollCount(page), 'real edge vertical drag delivered scroll events').toBeGreaterThan(edgeScrollCountBefore)
+      expect(afterEdgeScroll.key, 'real edge vertical scroll does not navigate').toBe(bodyBefore.key)
+      expect(afterEdgeScroll.openEditors, 'real edge vertical scroll opens no editor').toBe(0)
+      expect(await takeHaptics(page), 'real edge vertical scroll emits no swipe ticks').toEqual([])
+      await waitScrollQuiet(page, 350)
+      await scrollAndRecord(page, bBodyPos, 'body')
+
+      // Horizontal overflow box at the left edge (scrollLeft === 0) refuses one-finger edge swipe
+      const edgeHSpot = await page.evaluate(s => {
+        const host =
+          document.elementFromPoint(s.x, s.y)?.closest<HTMLElement>('.item') ??
+          document.querySelector<HTMLElement>('.column:not(.hidden) .super-container:not(.hidden) .item')!
+        const box = document.createElement('div')
+        box.id = 'e2e-edge-hscroll-box'
+        box.style.cssText = `position:fixed;left:0;top:${Math.max(120, s.y - 20)}px;width:220px;height:100px;overflow-x:auto;z-index:2;background:#111;`
+        const inner = document.createElement('div')
+        inner.style.cssText = 'width:800px;height:100px;'
+        inner.textContent = 'wide edge horizontal content'
+        box.appendChild(inner)
+        host.appendChild(box)
+        const r = box.getBoundingClientRect()
+        const x = 12, y = Math.round(r.top + 40)
+        const hit = document.elementFromPoint(x, y)
+        return { x, y, sl: box.scrollLeft, sw: box.scrollWidth, cw: box.clientWidth, inside: box.contains(hit) }
+      }, scrollEdgeSpot)
+      expect(edgeHSpot.inside && edgeHSpot.sl === 0 && edgeHSpot.sw > edgeHSpot.cw, 'premise: edge overflow box hit at x=12, scrollLeft=0').toBe(true)
+      await takeHaptics(page)
+      const edgeHScrolls = await waitScrollQuiet(page)
+      await cdpOneFingerSwipe(cdp, { x: edgeHSpot.x, y: edgeHSpot.y }, [{ dx: 30, dy: 0 }, { dx: 60, dy: 0 }, { dx: 95, dy: 0 }])
+      await page.waitForTimeout(150)
+      expect({ key: (await navInfo()).key, scrolls: await scrollCount(page), haptics: await takeHaptics(page) }, 'edge horizontal overflow refuses one-finger swipe').toEqual({
+        key: bodyBefore.key,
+        scrolls: edgeHScrolls,
+        haptics: [],
+      })
+      await page.evaluate(() => document.getElementById('e2e-edge-hscroll-box')?.remove())
+
+      // Draft retention: live draft in focused MindBox blocks one-finger edge swipe and retains draft
+      await scrollAndRecord(page, bodyMetrics.headerTop, 'body')
+      const edgeDraftScrolls = await waitScrollQuiet(page)
+      const edgeDraftSpot = await findEdgeReadingSpot(page, 'left')
+      await page.evaluate(() => {
+        const ta = document.getElementById('textarea-mindbox') as HTMLTextAreaElement
+        ta.focus({ preventScroll: true })
+        ta.setSelectionRange(ta.value.length, ta.value.length)
+      })
+      await page.keyboard.insertText(' draft')
+      await takeHaptics(page)
+      await cdpOneFingerSwipe(cdp, edgeDraftSpot, [{ dx: 30, dy: 0 }, { dx: 60, dy: 0 }, { dx: 95, dy: 0 }])
+      await page.waitForTimeout(150)
+      const afterEdgeDraft = await navInfo()
+      expect({ key: afterEdgeDraft.key, query: afterEdgeDraft.query, openEditors: afterEdgeDraft.openEditors, scrolls: await scrollCount(page), haptics: await takeHaptics(page) }, 'edge swipe during draft stays on entry and retains draft').toEqual({
+        key: bodyBefore.key,
+        query: '#sw_b draft',
+        openEditors: 0,
+        scrolls: edgeDraftScrolls,
+        haptics: [],
+      })
+      for (let i = 0; i < 6; i++) await page.keyboard.press('Backspace')
+      await expect(mindbox(page)).toHaveValue('#sw_b')
+      await expect.poll(() => page.evaluate(() => !(window as unknown as { _editor_change_pending?: boolean })._editor_change_pending), { timeout: 10_000 }).toBe(true)
+      await page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).blur())
+      await scrollAndRecord(page, bBodyPos, 'body')
+
+      // Cancelled edge swipe (> 20 px, short) opens no accidental editor and emits reveal light only; fresh tap opens editor cleanly
+      const cancelTapSpot = await findEdgeReadingSpot(page, 'left')
+      await takeHaptics(page)
+      await waitScrollQuiet(page)
+      await cdpOneFingerSwipe(cdp, cancelTapSpot, [{ dx: 15, dy: 0 }, { dx: 32, dy: 0 }])
+      await page.waitForTimeout(150)
+      expect({ key: (await navInfo()).key, openEditors: (await navInfo()).openEditors, haptics: await takeHaptics(page) }, 'cancelled edge swipe > 20 px suppresses accidental editor with reveal tick only').toEqual({
+        key: bodyBefore.key,
+        openEditors: 0,
+        haptics: ['light'],
+      })
+      await cdpTap(cdp, cancelTapSpot.x, cancelTapSpot.y)
+      await expect.poll(() => page.evaluate(() => document.querySelectorAll('.items .super-container.editing, .items .item .editor').length), { timeout: 5_000 }).toBe(1)
+      await page.keyboard.press('Escape')
+      await expect.poll(() => page.evaluate(() => document.querySelectorAll('.items .super-container.editing, .items .item .editor').length), { timeout: 5_000 }).toBe(0)
+      await page.evaluate(() => (window as unknown as { _update_dom: () => Promise<void> })._update_dom())
+      await waitScrollQuiet(page, 350)
+      await page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).blur())
+      await scrollAndRecord(page, bBodyPos, 'body')
+    }
 
     // 1c. Untrusted synthetic touch events ignored in BOTH engines (WebKit forbids `new Touch`, so attach `touches` on Event)
     const untrustedScrollsBefore = await waitScrollQuiet(page)
@@ -1584,6 +1811,74 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
       const pageKey = await page.evaluate(() => (window as unknown as { navigation: { currentEntry: { key: string } } }).navigation.currentEntry.key)
       const spot = await findReadingSpot(page)
       await runScrollAndReturnCheck(page, cdp, spot, bPagePos, 'page', pageKey, 'Page mode scrolling wins')
+
+      // 2c. One-finger edge swipe in Page layout (Page moves with body fixed, both ways + real edge scroll)
+      const pageNavInfo = () =>
+        page.evaluate(() => {
+          const nav = (window as unknown as { navigation: { currentEntry: { key: string; index: number }; entries: () => { key: string }[] } }).navigation
+          const cur = nav.currentEntry
+          const entries = nav.entries()
+          return {
+            key: cur.key,
+            index: cur.index,
+            prevKey: entries[cur.index - 1]?.key ?? null,
+            winY: window.scrollY,
+            rootTop: document.scrollingElement?.scrollTop ?? -1,
+            bodyTop: document.body.scrollTop,
+            query: (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value,
+            openEditors: document.querySelectorAll('.items .super-container.editing, .items .item .editor').length,
+          }
+        })
+      const pageBefore = await pageNavInfo()
+      expect(pageBefore.prevKey, 'premise: Page mode adjacent Back entry exists').toBeTruthy()
+
+      const leftPageSpot = await findEdgeReadingSpot(page, 'left')
+      await takeHaptics(page)
+      await waitScrollQuiet(page)
+      await cdpOneFingerSwipe(cdp, leftPageSpot, [{ dx: 30, dy: 0 }, { dx: 60, dy: 0 }, { dx: 95, dy: 0 }])
+      await waitSettledTraversal(page, '')
+      await page.waitForTimeout(100)
+      const pageEdgeBack = await pageNavInfo()
+      expect(pageEdgeBack.key, 'Page edge Back lands on exact adjacent key').toBe(pageBefore.prevKey)
+      expect(pageEdgeBack.index, 'Page edge Back steps by 1').toBe(pageBefore.index - 1)
+      expect(pageEdgeBack.query, 'Page edge Back restores Entry A query').toBe('')
+      expect(Math.abs(pageEdgeBack.winY - aPagePos), `Page edge Back window.scrollY ${pageEdgeBack.winY} vs ${aPagePos}`).toBeLessThanOrEqual(2)
+      expect(Math.abs(pageEdgeBack.rootTop - aPagePos), 'Page edge Back scrollingElement.scrollTop matches').toBeLessThanOrEqual(2)
+      expect(pageEdgeBack.bodyTop, 'Page edge Back keeps body.scrollTop at 0').toBe(0)
+      expect(pageEdgeBack.openEditors, 'Page edge Back opens no accidental editor').toBe(0)
+      expect(await takeHaptics(page), 'Page edge Back emits reveal + commit lights with no extra tick').toEqual(['light', 'light'])
+
+      const rightPageSpot = await findEdgeReadingSpot(page, 'right')
+      await takeHaptics(page)
+      await waitScrollQuiet(page)
+      await cdpOneFingerSwipe(cdp, rightPageSpot, [{ dx: -30, dy: 0 }, { dx: -60, dy: 0 }, { dx: -95, dy: 0 }])
+      await waitSettledTraversal(page, '#sw_b')
+      await page.waitForTimeout(100)
+      const pageEdgeFwd = await pageNavInfo()
+      expect(pageEdgeFwd.key, 'Page edge Forward returns to exact Entry B key').toBe(pageBefore.key)
+      expect(pageEdgeFwd.index, 'Page edge Forward steps by 1').toBe(pageBefore.index)
+      expect(pageEdgeFwd.query, 'Page edge Forward restores Entry B query').toBe('#sw_b')
+      expect(Math.abs(pageEdgeFwd.winY - bPagePos), `Page edge Forward window.scrollY ${pageEdgeFwd.winY} vs ${bPagePos}`).toBeLessThanOrEqual(2)
+      expect(Math.abs(pageEdgeFwd.rootTop - bPagePos), 'Page edge Forward scrollingElement.scrollTop matches').toBeLessThanOrEqual(2)
+      expect(pageEdgeFwd.bodyTop, 'Page edge Forward keeps body.scrollTop at 0').toBe(0)
+      expect(pageEdgeFwd.openEditors, 'Page edge Forward opens no accidental editor').toBe(0)
+      expect(await takeHaptics(page), 'Page edge Forward emits reveal + commit lights with no extra tick').toEqual(['light', 'light'])
+
+      // Real edge vertical scroll in Page mode (window moves, body fixed at 0)
+      const pageScrollEdgeSpot = await findEdgeReadingSpot(page, 'left')
+      await takeHaptics(page)
+      const pageEdgeScrollsBefore = await waitScrollQuiet(page)
+      const pageEdgeWinYBefore = (await pageNavInfo()).winY
+      await cdpOneFingerSwipe(cdp, pageScrollEdgeSpot, [{ dx: 0, dy: 25 }, { dx: 0, dy: 60 }, { dx: 0, dy: 100 }, { dx: 0, dy: 140 }])
+      await page.waitForTimeout(150)
+      const afterPageEdgeScroll = await pageNavInfo()
+      expect(afterPageEdgeScroll.winY, 'real edge vertical drag scrolls Page window').toBeLessThan(pageEdgeWinYBefore - 10)
+      expect(afterPageEdgeScroll.bodyTop, 'Page edge vertical scroll keeps body.scrollTop at 0').toBe(0)
+      expect(await scrollCount(page), 'Page edge vertical scroll delivered scroll events').toBeGreaterThan(pageEdgeScrollsBefore)
+      expect(afterPageEdgeScroll.key, 'Page edge vertical scroll does not navigate').toBe(pageBefore.key)
+      expect(afterPageEdgeScroll.openEditors, 'Page edge vertical scroll opens no editor').toBe(0)
+      expect(await takeHaptics(page), 'Page edge vertical scroll emits no swipe ticks').toEqual([])
+      await waitScrollQuiet(page, 350)
     }
 
     // ---- Phase 3: Unmarked browser (nothing attached, nothing happens) -------------------------
@@ -1623,6 +1918,10 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
         // Fixed bounded wait: 150 ms bounds any erroneous same-document traverseTo on an unmarked browser.
         await unmarked.waitForTimeout(150)
         expect(await scrollCount(unmarked), 'unmarked swipe produced no scroll event').toBe(unmarkedScrollsBefore)
+        const edgeSpot = await findEdgeReadingSpot(unmarked, 'left')
+        await cdpOneFingerSwipe(unmarkedCdp, edgeSpot, [{ dx: 30, dy: 0 }, { dx: 60, dy: 0 }, { dx: 95, dy: 0 }])
+        await unmarked.waitForTimeout(150)
+        expect(await scrollCount(unmarked), 'unmarked one-finger edge swipe produced no scroll event').toBe(unmarkedScrollsBefore)
       }
       const afterUnmarked = await unmarked.evaluate(() => ({
         key: (window as unknown as { navigation: { currentEntry: { key: string } } }).navigation.currentEntry.key,
