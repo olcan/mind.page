@@ -3,7 +3,14 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import ts from 'typescript'
 import { createDeleteHoldController, holdOwnerDelete } from '../../src/delete_hold.js'
-import { createSaveTaskCounter } from '../../src/sync_green_diag.js'
+import { createSaveTaskCounter, isPersonalOwner, type PersonalOwnerState } from '../../src/sync_green_diag.js'
+import {
+  SYNC_WAIT_DIAG_END_MS,
+  SYNC_WAIT_DIAG_RE,
+  createSyncWaitDiag,
+  parseSyncWaitDiagLine,
+  readSyncWaitRouteFacts,
+} from '../../src/sync_wait_diag.js'
 import { hasChangedAttrs, hasPendingItemWrite, hasUnsavedAttr } from '../../src/unsaved_list.js'
 import { stripAttrToken } from '../../src/item_attr.js'
 import { decideRemoteEditorUpdate } from '../../src/editor_merge.js'
@@ -354,9 +361,42 @@ function extractRouteSyncSignCallbacks() {
       'DEFERRED_APPLY_FAILED',
       'syncSignState',
       'clearSyncSignPress',
+      'syncWaitDiag',
       'Date',
       'setTimeout',
       'clearTimeout',
+    ],
+    snippet,
+  )
+}
+
+function extractRouteSyncWaitDiagFactory() {
+  const start = ROUTE_SOURCE.indexOf('  const syncWaitDiag = createSyncWaitDiag({')
+  const end = ROUTE_SOURCE.indexOf('\n  const syncSign = createSyncSign({', start)
+  if (start < 0 || end < 0) throw new Error('syncWaitDiag block not found in src/routes/index.svelte')
+  const snippet = ROUTE_SOURCE.slice(start, end) + '\nreturn syncWaitDiag'
+  return compileRouteFragment(
+    [
+      'createSyncWaitDiag',
+      'readSyncWaitRouteFacts',
+      'Date',
+      'isPersonalOwnerNow',
+      'warnDiagnostic',
+      'syncWork',
+      'signedOut',
+      'hiddenPersistence',
+      'hasOwedHiddenState',
+      'hiddenIngress',
+      'deferredRemoteChanges',
+      'blindFailures',
+      'deleteHolds',
+      'processed',
+      'items',
+      'itemWritePending',
+      'editorUnsaved',
+      'reloadHolds',
+      'isClient',
+      'window',
     ],
     snippet,
   )
@@ -408,7 +448,17 @@ function extractCompositionFlushFactory() {
   )
 }
 
+function extractRouteHoldReloadFactory() {
+  const start = ROUTE_SOURCE.indexOf('  const reloadHolds = new Set<')
+  const end = ROUTE_SOURCE.indexOf('\n  // scoped reload holds for owner deletes', start)
+  if (start < 0 || end < 0) throw new Error('holdReload block not found in src/routes/index.svelte')
+  const snippet = ROUTE_SOURCE.slice(start, end) + '\nreturn { reloadHolds, holdReload }'
+  return compileRouteFragment(['syncWork'], snippet)
+}
+
+const makeRouteHoldReload = extractRouteHoldReloadFactory()
 const makeRouteSyncSign = extractRouteSyncSignCallbacks()
+const makeRouteSyncWaitDiag = extractRouteSyncWaitDiagFactory()
 const runRouteBatchLanded = extractBatchLandedFactory()
 
 function createRouteSyncSign(opts: {
@@ -429,6 +479,7 @@ function createRouteSyncSign(opts: {
   context?: SyncSignContext
   onGuardCheck?: () => void
   onActivityCheck?: () => void
+  syncWaitDiag?: { onLongWait: (snap: any) => void }
 }): ReturnType<typeof createSyncSign> {
   const ingress = opts.ingress ?? createHiddenIngress()
   const hiddenPersistence = opts.hiddenPersistence ?? {
@@ -483,6 +534,7 @@ function createRouteSyncSign(opts: {
     DEFERRED_APPLY_FAILED,
     null,
     () => {},
+    opts.syncWaitDiag ?? { onLongWait: () => {} },
     { now: opts.clock.now },
     opts.clock.setTimer,
     opts.clock.clearTimer,
@@ -6069,6 +6121,368 @@ test('extracted route: two items in both orders (pending write outranks passive 
   }
 })
 
+test('extracted route (round 74 fast proof): saved nonempty draft quiet through 461 s and quick receipt; contrast simulated pending write and missed in-sync callback', async () => {
+  const makeOnItemEdited = extractOnItemEditedFactory()
+  const { itemWritePending, unsaved } = makeRouteUnsaved(
+    removeZWSP,
+    hasChangedAttrs,
+    hasPendingItemWrite,
+    hasUnsavedAttr,
+    stripAttrToken,
+    false,
+    false,
+    lodash,
+  )
+  const makeSavedItem = (id: string, text = 'saved nonempty body') => ({
+    id,
+    savedId: id as string | null,
+    text,
+    savedText: text,
+    editing: false,
+    editorText: null as string | null,
+    saving: false,
+    saveTask: undefined as unknown,
+    unackedWrites: [] as unknown[],
+    editable: true,
+    shared: null,
+    attr: { editable: true },
+    savedAttr: { editable: true },
+  })
+
+  // 1. Saved, nonempty draft edited via real onItemEdited(0, ...) held through 9,999, 10,000,
+  //    and 461,000 ms without a wake, and across a quick ordinary receipt -> ZERO emissions
+  {
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    const history: Array<SyncSignState | null> = []
+    const item = makeSavedItem('saved-1', '#note\nexisting saved text')
+    const items = [item]
+    const sign = createRouteSyncSign({
+      clock,
+      syncWork,
+      items,
+      itemWritePending,
+      unsaved,
+      onChange: s => history.push(s),
+    })
+    const onItemEdited = makeOnItemEdited(0, items, unsaved, syncWork, sign)
+    let receipt: Receipt = { n: 0, current: false }
+    const nextReceipt = (fromCache: boolean) => {
+      receipt = receiveSnapshot(receipt, fromCache)
+      sign.onReceipt(receipt)
+      return receipt
+    }
+
+    const r0 = nextReceipt(false)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+    history.length = 0
+
+    // Open saved item and type a draft through the real edit handler
+    item.editing = true
+    item.editorText = '#note\nexisting saved text + typed draft'
+    onItemEdited(0, item.editorText)
+
+    await clock.advance(SYNC_SIGN_ORDINARY_MS - 1)
+    expect(sign.state(), 'saved nonempty draft silent at 9,999 ms').toBeNull()
+    await clock.advance(1)
+    expect(sign.state(), 'saved nonempty draft silent at 10,000 ms').toBeNull()
+    await clock.advance(461_000 - SYNC_SIGN_ORDINARY_MS)
+    expect(sign.state(), 'saved nonempty draft silent at 461,000 ms (7m41s)').toBeNull()
+    expect(history, 'zero emissions across 461 s draft hold without wake').toEqual([])
+    expect(clock.activeCount()).toBe(0)
+
+    // Quick ordinary receipt while draft remains open -> still zero emissions through 461,000 ms
+    const rQuick = nextReceipt(false)
+    await clock.advance(120)
+    sign.onApplied(rQuick, true)
+    await clock.advance(SYNC_SIGN_ORDINARY_MS - 1)
+    expect(sign.state()).toBeNull()
+    await clock.advance(1)
+    expect(sign.state()).toBeNull()
+    await clock.advance(461_000 - SYNC_SIGN_ORDINARY_MS)
+    expect(sign.state()).toBeNull()
+    expect(history, 'zero emissions across quick ordinary receipt and 461 s draft hold').toEqual([])
+    expect(clock.activeCount()).toBe(0)
+  }
+
+  // 2. Contrast: simulated pending write without a wake (both latestConfirmed=false and simulated
+  //    tracked save + item.saving=true) stays quiet at 9,999 ms, shows yellow 10s at 10,000 ms,
+  //    and counts to 7m at 461,000 ms
+  for (const mode of ['unconfirmed-receipt', 'item-saving-on-receipt'] as const) {
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    const history: Array<SyncSignState | null> = []
+    const item = makeSavedItem('pending-1', '#note\nexisting saved text')
+    const items = [item]
+    const sign = createRouteSyncSign({
+      clock,
+      syncWork,
+      items,
+      itemWritePending,
+      unsaved,
+      onChange: s => history.push(s),
+    })
+    const onItemEdited = makeOnItemEdited(0, items, unsaved, syncWork, sign)
+    let receipt: Receipt = { n: 0, current: false }
+    const nextReceipt = (fromCache: boolean) => {
+      receipt = receiveSnapshot(receipt, fromCache)
+      sign.onReceipt(receipt)
+      return receipt
+    }
+
+    const r0 = nextReceipt(false)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+    history.length = 0
+
+    item.editing = true
+    item.editorText = '#note\nexisting saved text + draft'
+    onItemEdited(0, item.editorText)
+
+    let finishSave: (() => void) | null = null
+    if (mode === 'unconfirmed-receipt') {
+      // Simulated server receipt with pending write overlay: current=true while latestConfirmed=false
+      const rPending = nextReceipt(false)
+      sign.onApplied(rPending, false)
+    } else {
+      // Simulated tracked save task + item.saving overlapping a confirming receipt: task holds wait past 10 s, then real itemWritePending vetoes completion after task drains
+      const rApply = nextReceipt(false)
+      finishSave = syncWork.begin()
+      item.saving = true
+      sign.onApplied(rApply, true)
+    }
+
+    await clock.advance(SYNC_SIGN_ORDINARY_MS - 1)
+    expect(sign.state(), `${mode}: quiet at 9,999 ms`).toBeNull()
+    await clock.advance(1)
+    expect(sign.state()?.kind, `${mode}: yellow at 10,000 ms`).toBe('unconfirmed')
+    expect(sign.state()?.text).toBe(SYNC_SIGN_TEXT.unconfirmed)
+    expect(sign.state()?.elapsed).toBe(' 10s')
+
+    if (finishSave) {
+      await clock.advance(5_000)
+      finishSave()
+      expect(sign.state()?.kind, `${mode}: itemWritePending vetoes completion after task drains`).toBe('unconfirmed')
+      await clock.advance(461_000 - (SYNC_SIGN_ORDINARY_MS + 5_000))
+    } else {
+      await clock.advance(461_000 - SYNC_SIGN_ORDINARY_MS)
+    }
+    expect(sign.state()?.kind, `${mode}: still waiting at 461 s`).toBe('unconfirmed')
+    expect(sign.state()?.text).toBe(SYNC_SIGN_TEXT.unconfirmed)
+    expect(sign.state()?.elapsed).toBe(' 7m')
+
+    if (mode === 'unconfirmed-receipt') {
+      const rConfirm = nextReceipt(false)
+      sign.onApplied(rConfirm, true)
+    } else {
+      // Simulated save settlement
+      item.saving = false
+      syncWork.notifyChange()
+    }
+    expect(sign.state()?.kind, `${mode}: resolves to brief unsaved notice when open draft remains`).toBe('unsaved')
+    expect(sign.state()?.text).toBe(SYNC_SIGN_TEXT.unsaved)
+    expect(sign.state()?.elapsed).toBe('')
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+    expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+  }
+
+  // 3. Contrast: missed onSnapshotsInSync callback on extracted route with open draft (no hold,
+  //    no pending write) still counts to 7m at 461 s across confirming receipts
+  {
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    const history: Array<SyncSignState | null> = []
+    const item = makeSavedItem('missed-cb-1', '#note\nsaved body')
+    item.editing = true
+    item.editorText = '#note\nsaved body + draft'
+    const items = [item]
+    const sign = createRouteSyncSign({
+      clock,
+      syncWork,
+      items,
+      itemWritePending,
+      unsaved,
+      onChange: s => history.push(s),
+    })
+    let receipt: Receipt = { n: 0, current: false }
+    const nextReceipt = (fromCache: boolean) => {
+      receipt = receiveSnapshot(receipt, fromCache)
+      sign.onReceipt(receipt)
+      return receipt
+    }
+    const r0 = nextReceipt(false)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+    history.length = 0
+
+    const w = deferred<void>()
+    sign.onWakeStart(w.promise)
+    await clock.advance(1_292)
+    w.resolve()
+    await clock.flushMicrotasks()
+    for (let i = 0; i < 6; i++) {
+      await clock.advance(10_000)
+      const rNext = nextReceipt(false)
+      sign.onApplied(rNext, true)
+    }
+    await clock.advance(461_000 - (1_292 + 6 * 10_000))
+    expect(sign.state()?.kind, 'missed onSnapshotsInSync callback reaches 7m wait').toBe('unconfirmed')
+    expect(sign.state()?.text).toBe(SYNC_SIGN_TEXT.unconfirmed)
+    expect(sign.state()?.elapsed).toBe(' 7m')
+
+    sign.onSnapshotsInSync()
+    expect(sign.state()?.kind).toBe('unsaved')
+    expect(sign.state()?.text).toBe(SYNC_SIGN_TEXT.unsaved)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+    expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+    expect(clock.activeCount()).toBe(0)
+  }
+})
+
+// Round 74 part 1 create/hold/return matrix using the REAL extracted route holdReload (5672-79)
+// and makeRouteUnsaved predicates, with simulated create/save state changes and simulated pusher
+// hold acquisition/release; no-hold runs the exact same create and save sequence without a hold
+for (const order of ['hold-first', 'draft-first', 'no-hold'] as const) {
+  test(`extracted route (round 74 fast proof): simulated create/save + open draft + return [${order}]`, async () => {
+    const makeOnItemEdited = extractOnItemEditedFactory()
+    const { itemWritePending, unsaved } = makeRouteUnsaved(
+      removeZWSP,
+      hasChangedAttrs,
+      hasPendingItemWrite,
+      hasUnsavedAttr,
+      stripAttrToken,
+      false,
+      false,
+      lodash,
+    )
+    const clock = createClock()
+    const syncWork = createSyncWorkTracker()
+    const { reloadHolds, holdReload } = makeRouteHoldReload(syncWork)
+    const history: Array<SyncSignState | null> = []
+    // Simulated unsaved create state before savedId is assigned
+    const item = {
+      id: 'session-new-1',
+      savedId: null as string | null,
+      text: '#created\ninitial body',
+      savedText: '',
+      editing: true,
+      editorText: '#created\ninitial body' as string | null,
+      saving: true,
+      saveTask: undefined as unknown,
+      unackedWrites: [] as unknown[],
+      editable: true,
+      shared: null,
+      attr: { editable: true },
+      savedAttr: { editable: true },
+    }
+    const items = [item]
+    const sign = createRouteSyncSign({
+      clock,
+      syncWork,
+      reloadHolds,
+      items,
+      itemWritePending,
+      unsaved,
+      onChange: s => history.push(s),
+    })
+    const onItemEdited = makeOnItemEdited(0, items, unsaved, syncWork, sign)
+    let receipt: Receipt = { n: 0, current: false }
+    const nextReceipt = (fromCache: boolean) => {
+      receipt = receiveSnapshot(receipt, fromCache)
+      sign.onReceipt(receipt)
+      return receipt
+    }
+
+    const r0 = nextReceipt(false)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+    history.length = 0
+
+    // Simulated pusher input: auto-push takes a real route reload hold before savedId is assigned (absent in no-hold)
+    const releaseHold = order === 'no-hold' ? null : holdReload(item.id, '#created')
+    expect(sign.state(), `${order}: taking reload hold is silent`).toBeNull()
+
+    // Simulated save completion: savedId assigned, saving cleared, confirming save receipt applied, open draft typed
+    item.savedId = 'doc-created-1'
+    item.savedText = item.text
+    item.saving = false
+    const rSaved = nextReceipt(false)
+    sign.onApplied(rSaved, true)
+    item.editorText = '#created\ninitial body + further draft'
+    onItemEdited(0, item.editorText)
+    expect(sign.state(), `${order}: finished save + open draft stays silent without wake`).toBeNull()
+    expect(history).toEqual([])
+
+    // Hide for 54,098 ms, return, start wake read, resolve read at 1,292 ms, deliver snapshots-in-sync
+    sign.setContext({ eligible: true, visible: false, suppressed: false })
+    await clock.advance(54_098)
+    sign.setContext(LIVE)
+    const w = deferred<void>()
+    sign.onWakeStart(w.promise)
+    await clock.advance(1_292)
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+
+    if (order === 'no-hold') {
+      expect(sign.state()?.kind, 'no-hold: identical create/save sequence ends immediately with unsaved result').toBe('unsaved')
+      expect(sign.state()?.text).toBe(SYNC_SIGN_TEXT.unsaved)
+      expect(sign.state()?.elapsed).toBe('')
+      await clock.advance(SYNC_SIGN_CHECKED_MS)
+      expect(sign.state()).toBeNull()
+      expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+      expect(clock.activeCount()).toBe(0)
+      return
+    }
+
+    // Six more confirming applications and in-sync notifications across the foreground wait
+    for (let i = 0; i < 6; i++) {
+      await clock.advance(10_000)
+      const rNext = nextReceipt(false)
+      sign.onApplied(rNext, true)
+      sign.onSnapshotsInSync()
+    }
+
+    await clock.advance(461_000 - (1_292 + 6 * 10_000))
+    expect(sign.state()?.kind, `${order}: reproduced 7m wait at 461 s`).toBe('unconfirmed')
+    expect(sign.state()?.text).toBe(SYNC_SIGN_TEXT.unconfirmed)
+    expect(sign.state()?.elapsed).toBe(' 7m')
+    expect(sign.state()?.rejected).toBe(false)
+
+    if (order === 'hold-first') {
+      // Simulated pusher release via the real extracted route release callback (notifies syncWork on last release)
+      releaseHold!()
+      expect(sign.state()?.kind, 'hold-first: real route hold release ends with unsaved notice').toBe('unsaved')
+      expect(sign.state()?.text).toBe(SYNC_SIGN_TEXT.unsaved)
+      expect(sign.state()?.elapsed).toBe('')
+      await clock.advance(SYNC_SIGN_CHECKED_MS)
+      expect(sign.state()).toBeNull()
+      // Reverting draft via real edit handler after expiry earns zero late green
+      item.editorText = item.text
+      onItemEdited(0, item.editorText)
+      syncWork.notifyChange()
+      await clock.advance(5_000)
+      expect(sign.state()).toBeNull()
+      expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+    } else {
+      // Reverting draft via real edit handler while hold stands keeps 7m wait; real route release earns Synced in 7m
+      item.editorText = item.text
+      onItemEdited(0, item.editorText)
+      expect(sign.state()?.kind).toBe('unconfirmed')
+      expect(sign.state()?.elapsed).toBe(' 7m')
+      releaseHold!()
+      expect(sign.state()?.kind, 'draft-first: real route hold release earns Synced in 7m').toBe('checked')
+      expect(sign.state()?.text).toBe('Synced in 7m')
+      await clock.advance(SYNC_SIGN_CHECKED_MS)
+      expect(sign.state()).toBeNull()
+    }
+    expect(clock.activeCount()).toBe(0)
+  })
+}
+
 test('extracted route: first edit during live green invalidates via changed item only (input, composition, staged attrs, skip_save, Run), hidden revalidation, notice expiry, observed cleanup, and counted comparisons', async () => {
   const makeOnItemEdited = extractOnItemEditedFactory()
   const makeEditableObj = extractSetEditableFactory()
@@ -6756,7 +7170,7 @@ test('round 70 must-fix 5: quick revert B->A via onItemEdited 20 ms into Found u
   sign.onReceipt(r0)
   sign.onConfirmed()
   sign.onApplied(r0, true)
-  const onItemEdited = extractOnItemEditedFactory()(items, () => {}, unsaved, syncWork, sign)
+  const onItemEdited = extractOnItemEditedFactory()(0, items, unsaved, syncWork, sign)
 
   const armsBeforeWake = clock.totalTimersArmed()
   const w = deferred<void>()
@@ -7194,4 +7608,538 @@ test('round 72 control: unresolved blind failure still resurfaces red on wake an
   expect(sign.state()?.kind, 'unresolved blind failure resurfaces red instead of green').toBe('failed')
   expect(sign.state()?.text).toBe(SYNC_FAILURE_TEXT.apply)
   expect(history.filter(s => s?.kind === 'checked')).toHaveLength(0)
+})
+
+test('extracted route (round 74 point 2): wait1 diagnostic emits one bounded line at 60 s across 7m wait and replacement read, samples current predicates independently of latched workBlocked, enforces cap/expiry/owner exclusion, and scans once per line with zero keystroke scans', async () => {
+  const OWNER = 'owner_diag_test'
+  const makeOwner = (patch: Partial<PersonalOwnerState> = {}): PersonalOwnerState => ({
+    ownerUid: OWNER,
+    authStateReceived: true,
+    confirmedUid: OWNER,
+    currentUid: OWNER,
+    actingUid: OWNER,
+    signedIn: true,
+    fixed: false,
+    sharedOrigin: false,
+    admin: false,
+    anonymous: false,
+    readonly: false,
+    signingIn: false,
+    signingOut: false,
+    signedOut: false,
+    accountLeft: false,
+    ...patch,
+  })
+  const { editorUnsaved, itemWritePending, unsaved } = makeRouteUnsaved(
+    removeZWSP,
+    hasChangedAttrs,
+    hasPendingItemWrite,
+    hasUnsavedAttr,
+    stripAttrToken,
+    false,
+    false,
+    lodash,
+  )
+  const makeItem = (id: string, text = '#note\nsaved body') => ({
+    id,
+    savedId: id as string | null,
+    text,
+    savedText: text,
+    editing: false,
+    editorText: null as string | null,
+    saving: false,
+    saveTask: undefined as unknown,
+    unackedWrites: [] as unknown[],
+    editable: true,
+    shared: null,
+    attr: { editable: true },
+    savedAttr: { editable: true },
+  })
+  const makeOnItemEdited = extractOnItemEditedFactory()
+
+  // 1. Create/hold/return 7m scenario + replacement read -> emits ONE valid wait1 line at 60 s,
+  //    single pass over items & holds, zero keystroke scans
+  {
+    const clock = createClock()
+    let wallNow = SYNC_WAIT_DIAG_END_MS - 3_600_000
+    const syncWork = createSyncWorkTracker()
+    const { reloadHolds, holdReload } = makeRouteHoldReload(syncWork)
+    const deferrals = new Map<string, number>()
+    const blindFailures = createBlindFailureTracker(() => syncWork.notifyChange())
+    const deleteHolds = { hasUnsettled: () => false }
+    const hiddenIngress = createHiddenIngress()
+    const hiddenPersistence = {
+      owesAppState: () => false,
+      hasFailedAppState: () => false,
+      isSavingAppState: () => false,
+    }
+    const items = [makeItem('i-open', '#open\nbody'), makeItem('i-closed', '#closed\nbody')]
+    const item = items[0]
+    item.editing = true
+    item.editorText = '#open\nbody + draft'
+    let itemWriteChecks = 0
+    let draftChecks = 0
+    const warns: string[] = []
+    const syncWaitDiag = makeRouteSyncWaitDiag(
+      createSyncWaitDiag,
+      readSyncWaitRouteFacts,
+      { now: () => wallNow },
+      () => isPersonalOwner(makeOwner()),
+      (line: string) => warns.push(line),
+      syncWork,
+      false,
+      hiddenPersistence,
+      () => hiddenPersistence.owesAppState(),
+      hiddenIngress,
+      deferrals,
+      blindFailures,
+      deleteHolds,
+      true,
+      items,
+      (it: any) => {
+        itemWriteChecks++
+        return itemWritePending(it)
+      },
+      (it: any) => {
+        draftChecks++
+        return editorUnsaved(it)
+      },
+      reloadHolds,
+      true,
+      {
+        _pusher_holds: {
+          held: Object.assign(Object.create(null), { 'i-open': () => {} }),
+          waiting: Object.assign(Object.create(null), { 'i-open': 1 }),
+          pushing: Object.create(null),
+        },
+      },
+    )
+    const sign = createRouteSyncSign({
+      clock,
+      syncWork,
+      reloadHolds,
+      deferrals,
+      blindFailures,
+      deleteHolds,
+      ingress: hiddenIngress,
+      hiddenPersistence,
+      items,
+      itemWritePending,
+      unsaved,
+      syncWaitDiag,
+    })
+    const onItemEdited = makeOnItemEdited(0, items, unsaved, syncWork, sign)
+    let receipt: Receipt = { n: 0, current: false }
+    const nextReceipt = (fromCache: boolean) => {
+      receipt = receiveSnapshot(receipt, fromCache)
+      sign.onReceipt(receipt)
+      return receipt
+    }
+    const r0 = nextReceipt(false)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    // 100 idle keystrokes -> zero diagnostic scans and zero warnings
+    for (let i = 0; i < 100; i++) {
+      item.editorText = `#open\nbody + draft ${i}`
+      onItemEdited(0, item.editorText)
+    }
+    expect(itemWriteChecks).toBe(0)
+    expect(draftChecks).toBe(0)
+    expect(warns).toEqual([])
+
+    const releaseHold1 = holdReload(item.id, '#open')
+    sign.setContext({ eligible: true, visible: false, suppressed: false })
+    await clock.advance(54_098)
+    sign.setContext(LIVE)
+    const w = deferred<void>()
+    sign.onWakeStart(w.promise)
+    await clock.advance(1_292)
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+
+    await clock.advance(60_000 - 1_292 - 1)
+    expect(warns, 'no line before 60 s').toEqual([])
+    await clock.advance(1)
+    expect(warns, 'exact single wait1 line at 60 s').toHaveLength(1)
+    expect(warns[0].length).toBeLessThan(200)
+    expect(SYNC_WAIT_DIAG_RE.test(warns[0])).toBe(true)
+    expect(itemWriteChecks, 'one pass over 2 items').toBe(2)
+    expect(draftChecks, 'only open item checked for dirty draft').toBe(1)
+    expect(parseSyncWaitDiagLine(warns[0])).toMatchObject({
+      ageMs: 60_000,
+      confirmed: true,
+      current: true,
+      latestConfirmed: true,
+      inCache: false,
+      doubt: false,
+      wakePhase: 'idle',
+      endingDue: true,
+      workBlocked: true,
+      activeTasks: false,
+      rawOps: false,
+      hiddenSaving: false,
+      hiddenOwed: false,
+      hiddenGate: 'writable',
+      deferred: false,
+      blind: false,
+      deleteCommand: false,
+      pendingWrite: false,
+      openEditor: true,
+      dirtyDraft: true,
+      holdOpen: 'w',
+      holdOther: '-',
+    })
+
+    // Replacement read + 6 confirming receipts through 461 s -> still only 1 line and no second scan
+    const w2 = deferred<void>()
+    sign.onWakeStart(w2.promise)
+    w2.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    for (let i = 0; i < 6; i++) {
+      await clock.advance(10_000)
+      const rNext = nextReceipt(false)
+      sign.onApplied(rNext, true)
+      sign.onSnapshotsInSync()
+    }
+    await clock.advance(461_000 - 120_000)
+    expect(sign.state()?.elapsed).toBe(' 7m')
+    expect(warns).toHaveLength(1)
+    expect(itemWriteChecks).toBe(2)
+
+    // 2. Latched workBlocked with NO remaining cause (hold dropped silently without notifyChange):
+    //    finish episode 1, start episode 2, latch workBlocked, silently remove hold before 60 s -> wb=1 with rho=- rhe=-
+    releaseHold1()
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+
+    const hold2 = { id: 'closed-item', name: '#closed' }
+    reloadHolds.add(hold2)
+    const w3 = deferred<void>()
+    sign.onWakeStart(w3.promise)
+    w3.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync() // latches workBlocked=true because hold2 is present
+    reloadHolds.delete(hold2) // dropped WITHOUT notifyChange() -> latch stays true while current predicate is clear
+    item.editing = false
+    item.editorText = null
+    await clock.advance(60_000)
+    expect(warns).toHaveLength(2)
+    expect(parseSyncWaitDiagLine(warns[1])).toMatchObject({
+      ageMs: 60_000,
+      workBlocked: true,
+      pendingWrite: false,
+      openEditor: false,
+      dirtyDraft: false,
+      holdOpen: '-',
+      holdOther: '-',
+    })
+
+    // 3. Third episode emits 3rd line; 4th episode hits per-load cap of 3 with zero extra scan
+    syncWork.notifyChange()
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    const releaseHold3 = holdReload('i-closed', '#closed')
+    const w4 = deferred<void>()
+    sign.onWakeStart(w4.promise)
+    w4.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(60_000)
+    expect(warns).toHaveLength(3)
+    expect(parseSyncWaitDiagLine(warns[2])).toMatchObject({ holdOpen: '-', holdOther: 'u' })
+
+    const checksAtCap = itemWriteChecks
+    releaseHold3()
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    holdReload('i-closed', '#closed')
+    const w5 = deferred<void>()
+    sign.onWakeStart(w5.promise)
+    w5.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(60_000)
+    expect(warns, 'per-load cap of 3 holds').toHaveLength(3)
+    expect(itemWriteChecks, 'capped wait performs zero scans').toBe(checksAtCap)
+    expect(warns.reduce((n, l) => n + l.length, 0)).toBeLessThanOrEqual(597)
+  }
+
+  // 4. Route owner exclusions (other-user, readonly, shared-origin; full owner table including signingOut/accountLeft is in sync_green_diag.spec.ts) and expiry -> zero lines, zero scans
+  for (const mode of ['other-user', 'readonly', 'shared-origin', 'expired'] as const) {
+    const clock = createClock()
+    const wallNow = mode === 'expired' ? SYNC_WAIT_DIAG_END_MS : SYNC_WAIT_DIAG_END_MS - 1_000
+    const syncWork = createSyncWorkTracker()
+    const reloadHolds = new Set([{ id: 'h1', name: '#h1' }])
+    const items = [makeItem('h1')]
+    let scans = 0
+    const warns: string[] = []
+    const ownerPatch: Partial<PersonalOwnerState> =
+      mode === 'other-user'
+        ? { currentUid: 'visitor', actingUid: 'visitor', confirmedUid: 'visitor' }
+        : mode === 'readonly'
+          ? { readonly: true }
+          : mode === 'shared-origin'
+            ? { sharedOrigin: true }
+            : {}
+    const syncWaitDiag = makeRouteSyncWaitDiag(
+      createSyncWaitDiag,
+      readSyncWaitRouteFacts,
+      { now: () => wallNow },
+      () => isPersonalOwner(makeOwner(ownerPatch)),
+      (line: string) => warns.push(line),
+      syncWork,
+      false,
+      { owesAppState: () => false, hasFailedAppState: () => false, isSavingAppState: () => false },
+      () => false,
+      createHiddenIngress(),
+      new Map<string, number>(),
+      createBlindFailureTracker(),
+      { hasUnsettled: () => false },
+      true,
+      items,
+      (it: any) => {
+        scans++
+        return itemWritePending(it)
+      },
+      editorUnsaved,
+      reloadHolds,
+      true,
+      {},
+    )
+    const sign = createRouteSyncSign({ clock, syncWork, reloadHolds, items, itemWritePending, unsaved, syncWaitDiag })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(r0)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    const w = deferred<void>()
+    sign.onWakeStart(w.promise)
+    w.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(60_000)
+    expect(warns, `${mode}: emits zero lines`).toEqual([])
+    expect(scans, `${mode}: performs zero scans`).toBe(0)
+  }
+
+  // 5. Getter safety at window, map, and entry levels (with and without holds) + pre-cap owner/cutoff recheck
+  {
+    const runRouteDiagAt60s = async (opts: {
+      readonly withHold: boolean
+      readonly isClient?: boolean
+      readonly windowObj: Record<string, unknown>
+      readonly onSampleItem?: () => void
+      readonly isOwnerNow?: () => boolean
+      readonly wallNow?: () => number
+    }) => {
+      const clock = createClock()
+      const syncWork = createSyncWorkTracker()
+      const reloadHolds = new Set<{ id: string; name: string }>()
+      const items = [makeItem('i-open', '#open\nbody')]
+      items[0].editing = true
+      items[0].editorText = '#open\nbody + draft'
+      if (opts.withHold) reloadHolds.add({ id: 'i-open', name: '#open' })
+      const warns: string[] = []
+      const syncWaitDiag = makeRouteSyncWaitDiag(
+        createSyncWaitDiag,
+        readSyncWaitRouteFacts,
+        { now: opts.wallNow ?? (() => SYNC_WAIT_DIAG_END_MS - 1_000) },
+        opts.isOwnerNow ?? (() => isPersonalOwner(makeOwner())),
+        (line: string) => warns.push(line),
+        syncWork,
+        false,
+        { owesAppState: () => false, hasFailedAppState: () => false, isSavingAppState: () => false },
+        () => false,
+        createHiddenIngress(),
+        new Map<string, number>(),
+        createBlindFailureTracker(),
+        { hasUnsettled: () => false },
+        true,
+        items,
+        (it: any) => {
+          opts.onSampleItem?.()
+          return itemWritePending(it)
+        },
+        editorUnsaved,
+        reloadHolds,
+        opts.isClient ?? true,
+        opts.windowObj,
+      )
+      const sign = createRouteSyncSign({ clock, syncWork, reloadHolds, items, itemWritePending, unsaved, syncWaitDiag })
+      const r0 = receiveSnapshot({ n: 0, current: false }, false)
+      sign.onReceipt(r0)
+      sign.onConfirmed()
+      sign.onApplied(r0, true)
+
+      const w = deferred<void>()
+      sign.onWakeStart(w.promise)
+      w.resolve()
+      await clock.flushMicrotasks()
+      if (opts.withHold) sign.onSnapshotsInSync()
+      await clock.advance(60_000)
+      return { warns, diag: syncWaitDiag }
+    }
+
+    // 5a. Zero holds (missing in-sync callback) + throwing getter on window._pusher_holds -> 0 calls, line emitted with rho=- rhe=-
+    for (const throws of [true, false] as const) {
+      let winGetterCalls = 0
+      const win: Record<string, unknown> = {}
+      Object.defineProperty(win, '_pusher_holds', {
+        configurable: true,
+        get() {
+          winGetterCalls++
+          if (throws) throw new Error('window getter boom')
+          return { held: {}, waiting: {}, pushing: {} }
+        },
+      })
+      const { warns } = await runRouteDiagAt60s({ withHold: false, windowObj: win })
+      expect(winGetterCalls, `no-hold window getter (throws=${throws}) must not run`).toBe(0)
+      expect(warns, `no-hold window getter (throws=${throws}) still emits wait1 line`).toHaveLength(1)
+      expect(parseSyncWaitDiagLine(warns[0])).toMatchObject({ wakePhase: 'awaiting_sync', holdOpen: '-', holdOther: '-' })
+    }
+
+    // 5b. With hold + getter on window._pusher_holds (throwing and non-throwing) -> 0 calls, line emitted with rho=u
+    for (const throws of [true, false] as const) {
+      let winGetterCalls = 0
+      const win: Record<string, unknown> = {}
+      Object.defineProperty(win, '_pusher_holds', {
+        configurable: true,
+        get() {
+          winGetterCalls++
+          if (throws) throw new Error('window getter boom')
+          return {
+            held: Object.assign(Object.create(null), { 'i-open': () => {} }),
+            waiting: Object.assign(Object.create(null), { 'i-open': 1 }),
+            pushing: Object.create(null),
+          }
+        },
+      })
+      const { warns } = await runRouteDiagAt60s({ withHold: true, windowObj: win })
+      expect(winGetterCalls, `with-hold window getter (throws=${throws}) must not run`).toBe(0)
+      expect(warns, `with-hold window getter (throws=${throws}) still emits wait1 line`).toHaveLength(1)
+      expect(parseSyncWaitDiagLine(warns[0])).toMatchObject({ holdOpen: 'u', holdOther: '-' })
+    }
+
+    // Non-client (isClient=false) with hold + window getter -> 0 calls, line emitted with rho=u
+    {
+      let nonClientCalls = 0
+      const win: Record<string, unknown> = {}
+      Object.defineProperty(win, '_pusher_holds', {
+        configurable: true,
+        get() {
+          nonClientCalls++
+          throw new Error('non-client getter boom')
+        },
+      })
+      const { warns } = await runRouteDiagAt60s({ withHold: true, isClient: false, windowObj: win })
+      expect(nonClientCalls, 'non-client must not touch window._pusher_holds').toBe(0)
+      expect(warns).toHaveLength(1)
+      expect(parseSyncWaitDiagLine(warns[0])).toMatchObject({ holdOpen: 'u', holdOther: '-' })
+    }
+
+    // 5c. With hold + getter on each map (_pusher_holds.held / waiting / pushing) -> 0 calls, line emitted with rho=u
+    for (const mapKey of ['held', 'waiting', 'pushing'] as const) {
+      let mapGetterCalls = 0
+      const holdsObj: Record<string, unknown> = {
+        held: Object.assign(Object.create(null), { 'i-open': () => {} }),
+        waiting: Object.assign(Object.create(null), { 'i-open': 1 }),
+        pushing: Object.create(null),
+      }
+      Object.defineProperty(holdsObj, mapKey, {
+        configurable: true,
+        get() {
+          mapGetterCalls++
+          return Object.assign(Object.create(null), { 'i-open': mapKey === 'held' ? () => {} : 1 })
+        },
+      })
+      const { warns } = await runRouteDiagAt60s({ withHold: true, windowObj: { _pusher_holds: holdsObj } })
+      expect(mapGetterCalls, `map getter on ${mapKey} must not run`).toBe(0)
+      expect(warns, `map getter on ${mapKey} still emits wait1 line`).toHaveLength(1)
+      expect(parseSyncWaitDiagLine(warns[0])).toMatchObject({ holdOpen: 'u', holdOther: '-' })
+    }
+
+    // 5d. With hold + getter on an entry (held[id], waiting[id], pushing[id]) -> 0 calls, line emitted with rho=u
+    for (const entryMap of ['held', 'waiting', 'pushing'] as const) {
+      let entryGetterCalls = 0
+      const held = Object.create(null) as Record<string, unknown>
+      const waiting = Object.create(null) as Record<string, unknown>
+      const pushing = Object.create(null) as Record<string, unknown>
+      if (entryMap === 'held') {
+        Object.defineProperty(held, 'i-open', {
+          configurable: true,
+          get() {
+            entryGetterCalls++
+            return () => {}
+          },
+        })
+        waiting['i-open'] = 1
+      } else if (entryMap === 'waiting') {
+        held['i-open'] = () => {}
+        Object.defineProperty(waiting, 'i-open', {
+          configurable: true,
+          get() {
+            entryGetterCalls++
+            return 1
+          },
+        })
+      } else {
+        held['i-open'] = () => {}
+        Object.defineProperty(pushing, 'i-open', {
+          configurable: true,
+          get() {
+            entryGetterCalls++
+            return 1
+          },
+        })
+      }
+      const { warns } = await runRouteDiagAt60s({
+        withHold: true,
+        windowObj: { _pusher_holds: { held, waiting, pushing } },
+      })
+      expect(entryGetterCalls, `entry getter on ${entryMap}[id] must not run`).toBe(0)
+      expect(warns, `entry getter on ${entryMap}[id] still emits wait1 line`).toHaveLength(1)
+      expect(parseSyncWaitDiagLine(warns[0])).toMatchObject({ holdOpen: 'u', holdOther: '-' })
+    }
+
+    // Known waiting=1 with getter on pushing[id] -> 0 getter calls and preserves wu (not plain w)
+    {
+      let pushEntryGetterCalls = 0
+      const held = Object.assign(Object.create(null), { 'i-open': () => {} })
+      const waiting = Object.assign(Object.create(null), { 'i-open': 1 })
+      const pushing = Object.create(null) as Record<string, unknown>
+      Object.defineProperty(pushing, 'i-open', {
+        configurable: true,
+        get() {
+          pushEntryGetterCalls++
+          return 1
+        },
+      })
+      const { warns } = await runRouteDiagAt60s({
+        withHold: true,
+        windowObj: { _pusher_holds: { held, waiting, pushing } },
+      })
+      expect(pushEntryGetterCalls, 'pushing[id] getter must not run').toBe(0)
+      expect(warns).toHaveLength(1)
+      expect(parseSyncWaitDiagLine(warns[0])).toMatchObject({ holdOpen: 'wu', holdOther: '-' })
+    }
+
+    // 5e. Pre-cap / pre-warn recheck: owner turning false or clock crossing cutoff during sampling aborts without charging cap
+    for (const reason of ['owner-lost', 'cutoff-crossed'] as const) {
+      let owner = true
+      let wall = SYNC_WAIT_DIAG_END_MS - 1_000
+      const { warns, diag } = await runRouteDiagAt60s({
+        withHold: true,
+        windowObj: {},
+        isOwnerNow: () => owner && isPersonalOwner(makeOwner()),
+        wallNow: () => wall,
+        onSampleItem: () => {
+          if (reason === 'owner-lost') owner = false
+          else wall = SYNC_WAIT_DIAG_END_MS
+        },
+      })
+      expect(warns, `${reason}: recheck before warn suppresses emission`).toEqual([])
+      expect(diag.emittedCount(), `${reason}: recheck before cap does not charge cap`).toBe(0)
+    }
+  }
 })

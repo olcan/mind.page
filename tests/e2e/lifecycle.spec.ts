@@ -7358,6 +7358,127 @@ test('sync sign: honest endings across old Body (Page off) and Page layouts — 
           events: [],
         })
 
+        // 0b. Old Body (Page off) BEFORE first forced wake: observe from before opening the existing saved item,
+        //     type one real key, spend one real interval just past 10 s (never repeated in Page), retain focus,
+        //     selection, draft, and unchanged saved text with zero sign transitions, then revert and close cleanly
+        if (layout === 'body') {
+          const existingId = await page.evaluate(l => window._item(l, true)?.id ?? '', LABEL)
+          expect(existingId, 'body: existing saved item id found').toBeTruthy()
+          expect(await saveState(page, LABEL), 'body: existing item clean before opening').toEqual({
+            saving: false,
+            savedText: ORDINARY_EDITED,
+          })
+
+          // Observe every sync-sign transition from BEFORE selecting and opening the existing saved item
+          await resetSignTrace()
+          await expect(page.locator('.sync-sign'), 'body: silent before opening existing item').toHaveCount(0)
+
+          await focusMindbox(page)
+          await mindbox(page).fill(LABEL)
+          const existingPara = page.locator(`#item-${existingId} p`).first()
+          await expect(existingPara, 'body: existing saved item visible before opening').toBeVisible({ timeout: 5_000 })
+          const clickPos = await page.evaluate(id => {
+            const root = document.querySelector(`#item-${id} .content`)
+            if (!root) return null
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+            let node: Text | null
+            while ((node = walker.nextNode() as Text | null)) {
+              if (!node.parentElement?.closest('mark') && node.textContent?.includes('ordinary edit')) {
+                const range = document.createRange()
+                range.selectNodeContents(node)
+                const r = range.getBoundingClientRect()
+                return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+              }
+            }
+            return null
+          }, existingId)
+          expect(clickPos, 'body: plain text node found inside existing saved item').not.toBeNull()
+          await page.mouse.click(clickPos!.x, clickPos!.y)
+          const existingTextarea = page.locator(`#textarea-${existingId}`)
+          await expect(existingTextarea, 'body: existing saved item editor opens').toBeVisible({ timeout: 5_000 })
+          await expect(existingTextarea, 'body: existing saved item editor focused').toBeFocused({ timeout: 5_000 })
+          await expect(existingTextarea, 'body: existing saved item editor holds saved text').toHaveValue(ORDINARY_EDITED)
+
+          const readExistingEditor = () =>
+            existingTextarea.evaluate(el => {
+              const ta = el as HTMLTextAreaElement
+              return {
+                value: ta.value,
+                focused: document.activeElement === ta,
+                start: ta.selectionStart,
+                end: ta.selectionEnd,
+              }
+            })
+          const beforeKey = await readExistingEditor()
+          expect(beforeKey.focused, 'body: existing editor focused before real key').toBe(true)
+          expect(beforeKey.start, 'body: caret collapsed before real key').toBe(beforeKey.end)
+
+          const expectedDraft =
+            ORDINARY_EDITED.slice(0, beforeKey.start) + '!' + ORDINARY_EDITED.slice(beforeKey.end)
+          const expectedCaret = beforeKey.start + 1
+          await page.keyboard.type('!')
+          expect(await readExistingEditor(), 'body: focus, selection, and draft immediately after real key').toEqual({
+            value: expectedDraft,
+            focused: true,
+            start: expectedCaret,
+            end: expectedCaret,
+          })
+          expect(await saveState(page, LABEL), 'body: saved text unchanged immediately after real key').toEqual({
+            saving: false,
+            savedText: ORDINARY_EDITED,
+          })
+
+          // One real interval in old Body just past 10 s (SYNC_SIGN_ORDINARY_MS = 10,000 ms), never repeated in Page
+          const draftTypedAt = await page.evaluate(() => performance.now())
+          await expect
+            .poll(() => page.evaluate(t0 => performance.now() - t0 >= 10_200, draftTypedAt), { timeout: 15_000 })
+            .toBe(true)
+
+          await expect(page.locator('.sync-sign'), 'body: existing saved draft stays silent past 10 s without wake').toHaveCount(0)
+          expect(await readSignTrace(), 'body: zero sync-sign transitions from before open through > 10 s draft hold').toEqual({
+            greenTransitions: 0,
+            events: [],
+          })
+          expect(await readExistingEditor(), 'body: focus, selection, and draft retained past 10 s').toEqual({
+            value: expectedDraft,
+            focused: true,
+            start: expectedCaret,
+            end: expectedCaret,
+          })
+          expect(await saveState(page, LABEL), 'body: saved text unchanged and not saving past 10 s').toEqual({
+            saving: false,
+            savedText: ORDINARY_EDITED,
+          })
+          expect(await serverText(), 'body: server text unchanged past 10 s').toBe(ORDINARY_EDITED)
+
+          await page.keyboard.press('Backspace')
+          expect(await readExistingEditor(), 'body: Backspace reverts draft while keeping focus and selection').toEqual({
+            value: ORDINARY_EDITED,
+            focused: true,
+            start: beforeKey.start,
+            end: beforeKey.start,
+          })
+          await page.keyboard.press('Escape')
+          await expect(existingTextarea, 'body: Escape closes reverted editor cleanly').toHaveCount(0, { timeout: 5_000 })
+          await expect(page.locator('.sync-sign'), 'body: closing reverted editor stays silent').toHaveCount(0)
+          expect(
+            await readSignTrace(),
+            'body: zero sync-sign transitions across open -> type -> > 10 s hold -> Backspace -> Escape',
+          ).toEqual({
+            greenTransitions: 0,
+            events: [],
+          })
+          expect(await saveState(page, LABEL), 'body: saved text unchanged after revert and close').toEqual({
+            saving: false,
+            savedText: ORDINARY_EDITED,
+          })
+          expect(await serverText(), 'body: server text unchanged after revert and close').toBe(ORDINARY_EDITED)
+          await focusMindbox(page)
+          await mindbox(page).fill('')
+          await mindbox(page).blur()
+          await expect(mindbox(page)).not.toBeFocused()
+        }
+
         // 1. Held write ack through visible wait barrier -> zero early green -> release -> ONE green transition after both proofs
         await resetSignTrace()
         writeAck.hold()

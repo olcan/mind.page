@@ -6147,6 +6147,28 @@
   const clearSyncSignPress = () => { pressedSyncSign = null; pressedSyncSignTouchId = null }
   const saveTasks = createSaveTaskCounter()
   const blindFailures = createBlindFailureTracker(() => syncWork.notifyChange())
+  const syncWaitDiag = createSyncWaitDiag({
+    now: Date.now,
+    isOwner: isPersonalOwnerNow,
+    warn: warnDiagnostic,
+    sampleRoute: () =>
+      readSyncWaitRouteFacts({
+        activeTasks: syncWork.activeCount() > 0,
+        rawOps: syncWork.rawOpsCount() > 0,
+        hiddenSaving: !signedOut && hiddenPersistence.isSavingAppState(),
+        hiddenOwed: hasOwedHiddenState(),
+        hiddenGate: signedOut ? 'writable' : hiddenIngress.gate(),
+        deferred: deferredRemoteChanges.size > 0,
+        blind: blindFailures.hasAny(),
+        deleteCommand: deleteHolds.hasUnsettled(),
+        processed,
+        items,
+        itemWritePending,
+        editorUnsaved,
+        reloadHolds,
+        pusherHost: isClient && reloadHolds.size > 0 ? window : undefined,
+      }),
+  })
   const syncSign = createSyncSign({
     now: Date.now,
     setTimer: (fn, ms) => setTimeout(fn, ms),
@@ -6183,6 +6205,7 @@
             : null,
     work: syncWork,
     onChange: next => { syncSignState = next; if (!next) clearSyncSignPress() },
+    onLongWait: syncWaitDiag.onLongWait,
   })
   const resetSyncState = () => {
     blindFailures.reset()
@@ -13129,6 +13152,7 @@
     wrapServerOp,
   } from '../sync_work'
   import { createSaveTaskCounter, isPersonalOwner } from '../sync_green_diag'
+  import { createSyncWaitDiag, readSyncWaitRouteFacts } from '../sync_wait_diag'
   import {
     bindShiftDom,
     createShiftHost,

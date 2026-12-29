@@ -3,6 +3,7 @@ import { receiveSnapshot, type Receipt } from '../../src/live_signal.js'
 import {
   SYNC_SIGN_CHECKED_MS,
   SYNC_SIGN_DELAY_MS,
+  SYNC_SIGN_LONG_WAIT_MS,
   SYNC_SIGN_ORDINARY_MS,
   SYNC_SIGN_TEXT,
   SYNC_SIGN_UNCONFIRMED_MS,
@@ -10,6 +11,7 @@ import {
   createSyncSign,
   type SyncSignContext,
   type SyncSignKind,
+  type SyncSignLongWait,
   type SyncSignState,
 } from '../../src/sync_sign.js'
 import { createSyncWorkTracker, SYNC_FAILURE_TEXT, type SyncFailureLabel } from '../../src/sync_work.js'
@@ -4133,6 +4135,43 @@ test('admission: overlapping receipts and work, pending writes, transient cache 
     expect(history).toEqual([])
     expect(clock.activeCount()).toBe(0)
   }
+
+  // 5. Missed onSnapshotsInSync callback after wake read resolves at 1,292 ms counts to 7m and settles Synced in 7m
+  {
+    const clock = createClock()
+    const work = createSyncWorkTracker()
+    let receipt: Receipt = { n: 0, current: false }
+    const sign = createSyncSign({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      online: true,
+      context: LIVE,
+      work,
+    })
+    receipt = receiveSnapshot(receipt, false)
+    sign.onReceipt(receipt)
+    sign.onConfirmed()
+    sign.onApplied(receipt, true)
+    const w = deferred()
+    sign.onWakeStart(w.promise)
+    await clock.advance(1_292)
+    w.resolve()
+    await clock.flushMicrotasks()
+    for (let i = 0; i < 6; i++) {
+      await clock.advance(5_000)
+      receipt = receiveSnapshot(receipt, false)
+      sign.onReceipt(receipt)
+      sign.onApplied(receipt, true)
+    }
+    await clock.advance(461_000 - (1_292 + 6 * 5_000))
+    expectView(sign.state(), 'unconfirmed', SYNC_SIGN_TEXT.unconfirmed, ' 7m')
+    sign.onSnapshotsInSync()
+    expectView(sign.state(), 'checked', 'Synced in 7m', '')
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    expect(sign.state()).toBeNull()
+    expect(clock.activeCount()).toBe(0)
+  }
 })
 
 test('admission: ordinary work interrupting green retires green quietly without wait or second green; fast metadata keeps budget; Last sync only on warranted message', async () => {
@@ -6051,4 +6090,312 @@ test('round 72 control: real new wake under red A keeps 500 ms early rule after 
     'checked:Synced in <1s',
     null,
   ])
+})
+
+test('long-wait diagnostic hook: fires once at >= 60 s shown Waiting, stays single across replacement read and hide/return, resets on clearWait, handles late tick, excludes dismissed/rejected/red/suppressed, captures every sign flag, and keeps behavior identical', async () => {
+  // 1. Single emission at 60 s (zero at 59,999 ms), single across replacement read + hide/return, reset on clearWait
+  {
+    const clock = createClock()
+    const work = createSyncWorkTracker()
+    const snaps: SyncSignLongWait[] = []
+    const historyWith: Array<SyncSignState | null> = []
+    const historyWithout: Array<SyncSignState | null> = []
+    let blocked = true
+    let rWith: Receipt = { n: 0, current: false }
+    let rWithout: Receipt = { n: 0, current: false }
+
+    const sign = createSyncSign({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      online: true,
+      context: LIVE,
+      hasPendingWork: () => blocked,
+      work,
+      onChange: s => historyWith.push(s),
+      onLongWait: snap => snaps.push(snap),
+    })
+    const clockCtrl = createClock()
+    const workCtrl = createSyncWorkTracker()
+    const signCtrl = createSyncSign({
+      now: clockCtrl.now,
+      setTimer: clockCtrl.setTimer,
+      clearTimer: clockCtrl.clearTimer,
+      online: true,
+      context: LIVE,
+      hasPendingWork: () => blocked,
+      work: workCtrl,
+      onChange: s => historyWithout.push(s),
+    })
+
+    rWith = receiveSnapshot(rWith, false)
+    sign.onReceipt(rWith)
+    sign.onConfirmed()
+    sign.onApplied(rWith, true)
+    rWithout = receiveSnapshot(rWithout, false)
+    signCtrl.onReceipt(rWithout)
+    signCtrl.onConfirmed()
+    signCtrl.onApplied(rWithout, true)
+    historyWith.length = 0
+    historyWithout.length = 0
+
+    const w1 = deferred()
+    const w1Ctrl = deferred()
+    sign.onWakeStart(w1.promise)
+    signCtrl.onWakeStart(w1Ctrl.promise)
+    w1.resolve()
+    w1Ctrl.resolve()
+    await clock.flushMicrotasks()
+    await clockCtrl.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    signCtrl.onSnapshotsInSync()
+
+    await clock.advance(SYNC_SIGN_LONG_WAIT_MS - 1)
+    await clockCtrl.advance(SYNC_SIGN_LONG_WAIT_MS - 1)
+    expect(snaps, 'zero long-wait snapshots at 59,999 ms').toEqual([])
+
+    await clock.advance(1)
+    await clockCtrl.advance(1)
+    expect(snaps, 'exactly one snapshot at 60,000 ms').toEqual([
+      {
+        ageMs: 60_000,
+        confirmed: true,
+        current: true,
+        latestConfirmed: true,
+        inCache: false,
+        doubt: false,
+        wakePhase: 'idle',
+        endingDue: true,
+        workBlocked: true,
+      },
+    ])
+    expect(clock.activeDeadlines()).toEqual(clockCtrl.activeDeadlines())
+
+    // Replacement wake changes episode while keeping age -> MUST NOT emit a second diagnostic
+    await clock.advance(10_000)
+    await clockCtrl.advance(10_000)
+    const w2 = deferred()
+    const w2Ctrl = deferred()
+    sign.onWakeStart(w2.promise)
+    signCtrl.onWakeStart(w2Ctrl.promise)
+    w2.resolve()
+    w2Ctrl.resolve()
+    await clock.flushMicrotasks()
+    await clockCtrl.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    signCtrl.onSnapshotsInSync()
+    await clock.advance(60_000)
+    await clockCtrl.advance(60_000)
+    expect(snaps, 'replacement wake keeps single snapshot').toHaveLength(1)
+
+    // Hide and return while keeping age -> MUST NOT emit a second diagnostic
+    sign.setContext({ eligible: true, visible: false, suppressed: false })
+    signCtrl.setContext({ eligible: true, visible: false, suppressed: false })
+    await clock.advance(30_000)
+    await clockCtrl.advance(30_000)
+    sign.setContext(LIVE)
+    signCtrl.setContext(LIVE)
+    await clock.advance(60_000)
+    await clockCtrl.advance(60_000)
+    expect(snaps, 'hide/return keeps single snapshot').toHaveLength(1)
+
+    // Conclude -> clearWait resets latch so a later independent wait emits again
+    blocked = false
+    work.notifyChange()
+    workCtrl.notifyChange()
+    expectView(sign.state(), 'checked', 'Synced in 3m', '')
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+    await clockCtrl.advance(SYNC_SIGN_CHECKED_MS)
+    expect(historyWith, 'diagnostic hook causes zero state-history difference').toEqual(historyWithout)
+
+    // Second independent wait after clearWait emits a fresh snapshot
+    blocked = true
+    const w3 = deferred()
+    sign.onWakeStart(w3.promise)
+    await clock.advance(SYNC_SIGN_LONG_WAIT_MS)
+    expect(snaps).toHaveLength(2)
+    expect(snaps[1]).toEqual({
+      ageMs: 60_000,
+      confirmed: true,
+      current: true,
+      latestConfirmed: true,
+      inCache: false,
+      doubt: true,
+      wakePhase: 'pending',
+      endingDue: true,
+      workBlocked: false,
+    })
+
+    // Displayed Offline -> reconnect calls clearWait -> resets latch for post-offline wait
+    sign.setOnline(false)
+    expectView(sign.state(), 'offline', SYNC_SIGN_TEXT.offline, '')
+    sign.setOnline(true)
+    await clock.advance(SYNC_SIGN_LONG_WAIT_MS)
+    expect(snaps).toHaveLength(3)
+    expect(snaps[2].ageMs).toBe(60_000)
+  }
+
+  // 2. Late tick: jumps straight past 60 s (e.g. 73,450 ms) without firing intermediate 60 s timer -> fires once with real age
+  {
+    let now = 1_000
+    const pending: Array<() => void> = []
+    const snaps: SyncSignLongWait[] = []
+    const sign = createSyncSign({
+      now: () => now,
+      setTimer: fn => {
+        pending.length = 0
+        pending.push(fn)
+        return 1
+      },
+      clearTimer: () => {
+        pending.length = 0
+      },
+      online: true,
+      context: LIVE,
+      onLongWait: snap => snaps.push(snap),
+    })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(r0)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    const w = deferred()
+    sign.onWakeStart(w.promise)
+    now += 73_450
+    pending.shift()?.()
+    expect(snaps).toHaveLength(1)
+    expect(snaps[0].ageMs).toBe(73_450)
+    now += 60_000
+    pending.shift()?.()
+    expect(snaps, 'subsequent tick after late tick does not re-emit').toHaveLength(1)
+  }
+
+  // 3. Exclusions: dismissed before 60 s, suppressed/hidden at 60 s, orange rejected at 60 s, and persistent red
+  {
+    const clock = createClock()
+    const work = createSyncWorkTracker()
+    const snaps: SyncSignLongWait[] = []
+    const sign = createSyncSign({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      online: true,
+      context: LIVE,
+      work,
+      onLongWait: snap => snaps.push(snap),
+    })
+    const r0 = receiveSnapshot({ n: 0, current: false }, false)
+    sign.onReceipt(r0)
+    sign.onConfirmed()
+    sign.onApplied(r0, true)
+
+    // Dismissed wait before 60 s never emits
+    const wDismiss = deferred()
+    sign.onWakeStart(wDismiss.promise)
+    await clock.advance(10_000)
+    sign.dismiss(sign.state()!)
+    await clock.advance(60_000)
+    expect(snaps, 'dismissed wait never emits').toEqual([])
+
+    // Rejected orange wait past 60 s does NOT emit while orange; fresh wake carrying >= 60 s DOES emit once
+    const wRej = deferred()
+    sign.onWakeStart(wRej.promise)
+    await clock.advance(5_000)
+    wRej.reject({ code: 'unavailable' })
+    await clock.flushMicrotasks()
+    await clock.advance(60_000)
+    expect(sign.state()?.rejected).toBe(true)
+    expect(snaps, 'orange Sync check unsuccessful never emits Waiting diagnostic').toEqual([])
+
+    const wFresh = deferred()
+    sign.onWakeStart(wFresh.promise)
+    expect(sign.state()?.rejected).toBe(false)
+    expect(sign.state()?.text).toBe(SYNC_SIGN_TEXT.unconfirmed)
+    expect(snaps, 'fresh wake showing Waiting with carried >= 60 s emits once').toHaveLength(1)
+    expect(snaps[0].ageMs).toBe(65_000)
+
+    // Resolve and check suppressed exclusion until displayable
+    wFresh.resolve()
+    await clock.flushMicrotasks()
+    sign.onSnapshotsInSync()
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+
+    const wSup = deferred()
+    sign.onWakeStart(wSup.promise)
+    await clock.advance(59_000)
+    sign.setContext({ eligible: true, visible: true, suppressed: true })
+    await clock.advance(20_000)
+    expect(snaps, 'suppressed wait never emits').toHaveLength(1)
+    sign.setContext(LIVE)
+    await clock.advance(1_000)
+    expect(snaps, 'resumed wait emits once foreground age hits 60 s').toHaveLength(2)
+    expect(snaps[1].ageMs).toBe(60_000)
+
+    // Persistent red with independent >= 60 s check does not emit under red, then emits on dismiss
+    work.reportFailure(SYNC_FAILURE_TEXT.save, work.generation())
+    const red = sign.state()!
+    expect(red.kind).toBe('failed')
+    const wUnderRed = deferred()
+    sign.onWakeStart(wUnderRed.promise)
+    await clock.advance(65_000)
+    expect(snaps, 'never emits while red failure is displayed').toHaveLength(2)
+    sign.dismiss(red)
+    expect(snaps, 'emits once Waiting actually appears after red dismissal').toHaveLength(3)
+    expect(snaps[2].ageMs).toBe(65_000)
+  }
+
+  // 4. Remaining sign-flag values: unconfirmed cached launch (cf=0 cu=0 lc=0 ca=1), awaiting_sync (wp=awaiting_sync)
+  {
+    const clock = createClock()
+    const snaps: SyncSignLongWait[] = []
+    const sign = createSyncSign({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      online: true,
+      context: LIVE,
+      onLongWait: snap => snaps.push(snap),
+    })
+    const rCache = receiveSnapshot({ n: 0, current: false }, true)
+    sign.onReceipt(rCache)
+    await clock.advance(SYNC_SIGN_LONG_WAIT_MS)
+    expect(snaps).toEqual([
+      {
+        ageMs: 60_000,
+        confirmed: false,
+        current: false,
+        latestConfirmed: false,
+        inCache: true,
+        doubt: false,
+        wakePhase: 'idle',
+        endingDue: true,
+        workBlocked: false,
+      },
+    ])
+
+    // Confirm and verify awaiting_sync phase
+    const rServer = receiveSnapshot(rCache, false)
+    sign.onReceipt(rServer)
+    sign.onConfirmed()
+    sign.onApplied(rServer, true)
+    await clock.advance(SYNC_SIGN_CHECKED_MS)
+
+    const wAwait = deferred()
+    sign.onWakeStart(wAwait.promise)
+    wAwait.resolve()
+    await clock.flushMicrotasks()
+    await clock.advance(SYNC_SIGN_LONG_WAIT_MS)
+    expect(snaps).toHaveLength(2)
+    expect(snaps[1]).toEqual({
+      ageMs: 60_000,
+      confirmed: true,
+      current: true,
+      latestConfirmed: true,
+      inCache: false,
+      doubt: true,
+      wakePhase: 'awaiting_sync',
+      endingDue: true,
+      workBlocked: false,
+    })
+  }
 })

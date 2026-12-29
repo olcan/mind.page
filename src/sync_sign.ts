@@ -15,6 +15,7 @@ export const SYNC_SIGN_DELAY_MS = 500
 export const SYNC_SIGN_UNCONFIRMED_MS = 3_000
 export const SYNC_SIGN_ORDINARY_MS = 10_000
 export const SYNC_SIGN_CHECKED_MS = 2_000
+export const SYNC_SIGN_LONG_WAIT_MS = 60_000
 export type SyncSignKind = 'checking' | 'offline' | 'unconfirmed' | 'stopped' | 'failed' | 'checked' | 'unsaved'
 export type SyncPendingWork = boolean | 'item'
 type SyncSignMessage = 'waiting' | 'rejected' | 'offline' | 'stopped' | 'failed' | 'checked' | 'unsaved'
@@ -56,6 +57,18 @@ const isTerminalCheckRefusal = (e: unknown): boolean => {
   const code = typeof (e as { code?: unknown } | null)?.code === 'string' ? (e as { code: string }).code : ''
   return TERMINAL_CHECK_CODES.has(code)
 }
+export type SyncSignWakePhase = 'idle' | 'pending' | 'awaiting_sync'
+export type SyncSignLongWait = {
+  readonly ageMs: number
+  readonly confirmed: boolean
+  readonly current: boolean
+  readonly latestConfirmed: boolean
+  readonly inCache: boolean
+  readonly doubt: boolean
+  readonly wakePhase: SyncSignWakePhase
+  readonly endingDue: boolean
+  readonly workBlocked: boolean
+}
 export type SyncSignContext = { eligible: boolean; visible: boolean; suppressed: boolean }
 export type SyncSignDeps<Timer = ReturnType<typeof setTimeout>> = {
   now?: () => number
@@ -68,6 +81,7 @@ export type SyncSignDeps<Timer = ReturnType<typeof setTimeout>> = {
   readFailedDebt?: () => SyncFailureLabel | null
   work?: SyncWorkTracker
   onChange?: (state: SyncSignState | null) => void
+  onLongWait?: (snapshot: SyncSignLongWait) => void
 }
 
 function formatElapsed(ms: number, underOne: boolean): string {
@@ -105,6 +119,7 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
   let offlineDisplayed = false
   let waitCarriedMs = 0
   let waitSince: number | null = null
+  let longWaitNoted = false
   let endingDue = false
   let sequenceShown = false
   let workBlocked = false
@@ -180,7 +195,7 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
   const hasDismissedWait = () => isDismissed('waiting') || isDismissed('rejected')
   const waitElapsed = (t: number) => waitCarriedMs + (waitSince === null ? 0 : Math.max(0, t - waitSince))
   const pauseWait = (t: number) => { waitCarriedMs = waitElapsed(t); waitSince = null }
-  const clearWait = () => { waitCarriedMs = 0; waitSince = null }
+  const clearWait = () => { waitCarriedMs = 0; waitSince = null; longWaitNoted = false }
   const invalidateWake = (fromHide: boolean) => {
     attemptId++
     if (wakeState === 'idle') return
@@ -619,7 +634,31 @@ export function createSyncSign<Timer = ReturnType<typeof setTimeout>>(deps: Sync
       const lastSync = activeLastSync(t)
       armAt(lastSync ? Math.min(baseDeadline, lastSync.until) : baseDeadline, t)
       const waitText = isRejected ? SYNC_SIGN_WAIT_TEXT.rejected : SYNC_SIGN_TEXT[kind]
-      return showState(kind, waitText, unit ? ` ${unit}` : '', isRejected, lastSync?.note)
+      showState(kind, waitText, unit ? ` ${unit}` : '', isRejected, lastSync?.note)
+      if (
+        !destroyed &&
+        !isRejected &&
+        totalElapsed >= SYNC_SIGN_LONG_WAIT_MS &&
+        !longWaitNoted &&
+        currentState !== null &&
+        messageOf(currentState.kind, currentState.rejected) === 'waiting'
+      ) {
+        longWaitNoted = true
+        try {
+          deps.onLongWait?.({
+            ageMs: totalElapsed,
+            confirmed,
+            current,
+            latestConfirmed,
+            inCache,
+            doubt,
+            wakePhase: wakeState,
+            endingDue,
+            workBlocked,
+          })
+        } catch {}
+      }
+      return
     }
     armAt(t + (threshold - totalElapsed), t)
     emit(null)
