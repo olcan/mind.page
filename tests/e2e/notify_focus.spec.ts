@@ -1,4 +1,4 @@
-import { chromium, expect, test, type BrowserContext, type Page } from '@playwright/test'
+import { chromium, expect, test, type BrowserContext, type Page, type Request, type TestInfo } from '@playwright/test'
 import { OFFLINE_BROWSER_ARGS } from '../../src/e2e_lanes.js'
 import { isolateEmulatorWebChannelPosts } from './emulator_webchannel.js'
 import {
@@ -49,9 +49,59 @@ const allSaved = (p: Page) =>
 
 const mainWidget = (p: Page) => p.locator('.column:not(.hidden) .super-container:not(.hidden) .todoer-widget').first()
 
-async function loaded(p: Page) {
+type ConfirmPollSample = {
+  timeOrigin: number
+  vis: 'visible' | 'hidden' | 'other'
+  loadingVisible: boolean | null
+  initTime: number | null
+  rendered: boolean | null
+  serverCurrent: boolean | null
+  serverConfirmed: boolean | null
+  disableSync: boolean
+  hasInstance: boolean
+  startMs: number | null
+  syncTime: number | null
+  instanceReloaded: boolean | null
+  navReload: boolean
+}
+
+async function loaded(p: Page, onPoll?: (sample: ConfirmPollSample) => void) {
   await waitForApp(p)
-  await expect.poll(() => p.evaluate(() => (window as any)._server_confirmed), { timeout: 30_000 }).toBe(true)
+  if (!onPoll) {
+    await expect.poll(() => p.evaluate(() => (window as any)._server_confirmed), { timeout: 30_000 }).toBe(true)
+    return
+  }
+  await expect
+    .poll(
+      async () => {
+        const sample = await p.evaluate((): ConfirmPollSample => {
+          const w = window as any
+          const inst = w._instance && typeof w._instance === 'object' ? w._instance : null
+          const vis =
+            document.visibilityState === 'visible' ? 'visible' : document.visibilityState === 'hidden' ? 'hidden' : 'other'
+          const nav = performance.getEntriesByType?.('navigation')?.[0] as PerformanceNavigationTiming | undefined
+          return {
+            timeOrigin: Math.round(performance.timeOrigin),
+            vis,
+            loadingVisible: document.querySelector('#sapper > .loading')?.classList.contains('visible') ?? null,
+            initTime: typeof w._init_time === 'number' ? w._init_time : null,
+            rendered: typeof w.__rendered === 'boolean' ? w.__rendered : null,
+            serverCurrent: typeof w._server_current === 'boolean' ? w._server_current : null,
+            serverConfirmed: typeof w._server_confirmed === 'boolean' ? w._server_confirmed : null,
+            disableSync: Boolean(w._disable_sync),
+            hasInstance: inst !== null,
+            startMs: typeof inst?.start_ms === 'number' ? inst.start_ms : null,
+            syncTime: typeof inst?.sync_time === 'number' ? inst.sync_time : null,
+            instanceReloaded: inst ? inst.reloaded != null : null,
+            navReload: nav?.type === 'reload',
+          }
+        })
+        onPoll(sample)
+        return sample.serverConfirmed
+      },
+      { timeout: 30_000 },
+    )
+    .toBe(true)
 }
 
 async function initPhoneContext(context: BrowserContext, user: TestUser) {
@@ -327,10 +377,308 @@ test('clearing a waiting row keeps focus out of a scrolled iOS window, pre-loss 
   }
 })
 
+type FixedConsoleKind =
+  | 'first_snapshot_cache'
+  | 'first_snapshot_current'
+  | 'first_snapshot_wait'
+  | 'first_snapshot_unexpected'
+  | 'initialized'
+  | 'synchronized'
+  | 'server_confirmed'
+  | 'corpus_settled_confirmed'
+  | 'corpus_settled_offline'
+  | 'corpus_settled_timeout'
+  | 'welcome_unconfirmed'
+  | 'ingress_stopped'
+  | 'sync_disabled'
+  | 'auth_reloading'
+  | 'init_failed'
+  | 'receipt_failed'
+  | 'prep_failed'
+  | 'apply_failed'
+  | 'evidence_failed'
+  | 'authority_revoked_cache'
+  | 'authority_revoked'
+  | 'prefetch_failed'
+
+const CONFIRM_DIAG_MAX_POLL_CHANGES = 6
+const CONFIRM_DIAG_MAX_EVENTS_PER_WIN = 16
+const CONFIRM_DIAG_MAX_BYTES = 8_192
+
+function matchFixedConsoleEvent(type: string, raw: string): FixedConsoleKind | null {
+  const body = raw.replace(/^\[\d+ms\]\s+/, '')
+  if (type === 'debug') {
+    if (/^received first snapshot \(\d+ items, cache\)$/.test(body)) return 'first_snapshot_cache'
+    if (/^received first snapshot \(\d+ items, current\)$/.test(body)) return 'first_snapshot_current'
+    if (body === 'ignoring first snapshot from cache (waiting for server) ...') return 'first_snapshot_wait'
+    if (/^initialized \d+ items$/.test(body)) return 'initialized'
+    if (/^synchronized \d+ items$/.test(body)) return 'synchronized'
+    if (body === 'server-confirmed corpus') return 'server_confirmed'
+    if (body === 'corpus settled: confirmed') return 'corpus_settled_confirmed'
+    if (body === 'corpus settled: offline') return 'corpus_settled_offline'
+    if (body === 'corpus settled: timeout') return 'corpus_settled_timeout'
+    if (body === 'hidden-index authority revoked: cached revision') return 'authority_revoked_cache'
+    return null
+  }
+  if (type === 'warning') {
+    if (body.startsWith('welcome hooks on an unconfirmed corpus after ')) return 'welcome_unconfirmed'
+    if (body.startsWith('hidden ingress STOPPED for this page: ')) return 'ingress_stopped'
+    if (body === 'ignoring firestore snapshot due to _disable_sync') return 'sync_disabled'
+    if (body === 'auth state modified, reloading ...') return 'auth_reloading'
+    if (body === 'hidden-index authority revoked: cached revision') return 'authority_revoked_cache'
+    if (body.startsWith('hidden-index authority revoked')) return 'authority_revoked'
+    return null
+  }
+  if (type === 'error') {
+    if (body === 'first snapshot with initialization already started (unexpected)') return 'first_snapshot_unexpected'
+    if (body.startsWith('initialization failed:')) return 'init_failed'
+    if (body.startsWith('remote change receipt failed:')) return 'receipt_failed'
+    if (body.startsWith('remote change preparation failed:')) return 'prep_failed'
+    if (body.startsWith('could not apply remote change:')) return 'apply_failed'
+    if (body.startsWith('could not establish final state for remote change:')) return 'evidence_failed'
+    if (body.startsWith('could not load hidden items from server')) return 'prefetch_failed'
+  }
+  return null
+}
+
+function createBConfirmCapture(a: Page, b: Page, emulatorHost: string, testInfo: TestInfo) {
+  const t0Epoch = Date.now()
+  const t0Perf = performance.now()
+  const t0Iso = new Date(t0Epoch).toISOString()
+  const nowMs = () => Math.round(performance.now() - t0Perf)
+  const relMs = (epoch: number | null) => (epoch !== null && epoch > 0 ? Math.round(epoch - t0Epoch) : null)
+
+  type Counter = { count: number; firstMs: number | null; lastMs: number | null }
+  type ConsoleCounter = { total: number; unknown: number; firstMs: number | null; lastMs: number | null }
+  type ChannelSummary = {
+    reqs: number
+    open: number
+    failCount: number
+    lastReqMs: number | null
+    lastStatus: number | null
+    lastStatusMs: number | null
+    lastFailMs: number | null
+  }
+  type PollRecord = ConfirmPollSample & { tMs: number; n: number; initTimeRelMs: number | null; syncTimeRelMs: number | null }
+  type FixedEvent = { tMs: number; seq: number; win: 'A' | 'B'; kind: FixedConsoleKind }
+
+  const mkCounter = (): Counter => ({ count: 0, firstMs: null, lastMs: null })
+  const bump = (c: Counter, t: number) => {
+    c.count++
+    if (c.firstMs === null) c.firstMs = t
+    c.lastMs = t
+  }
+  const mkConsoleCounter = (): ConsoleCounter => ({ total: 0, unknown: 0, firstMs: null, lastMs: null })
+  const bumpConsole = (c: ConsoleCounter, t: number, known: boolean) => {
+    c.total++
+    if (!known) c.unknown++
+    if (c.firstMs === null) c.firstMs = t
+    c.lastMs = t
+  }
+  const mkChannel = (): ChannelSummary => ({
+    reqs: 0,
+    open: 0,
+    failCount: 0,
+    lastReqMs: null,
+    lastStatus: null,
+    lastStatusMs: null,
+    lastFailMs: null,
+  })
+  const mkWin = () => ({
+    loadCount: 0,
+    pageErrors: mkCounter(),
+    crashes: mkCounter(),
+    consoleErrors: mkConsoleCounter(),
+    consoleWarnings: mkConsoleCounter(),
+  })
+
+  const windows = { A: mkWin(), B: mkWin() }
+  const net = {
+    A: { Listen: mkChannel(), Write: mkChannel() },
+    B: { Listen: mkChannel(), Write: mkChannel() },
+  }
+  const events = {
+    A: { head: [] as FixedEvent[], tail: [] as FixedEvent[], dropped: 0 },
+    B: { head: [] as FixedEvent[], tail: [] as FixedEvent[], dropped: 0 },
+  }
+  let eventSeq = 0
+  const pushEvent = (win: 'A' | 'B', kind: FixedConsoleKind, tMs: number) => {
+    const bucket = events[win]
+    const item: FixedEvent = { tMs, seq: ++eventSeq, win, kind }
+    const half = CONFIRM_DIAG_MAX_EVENTS_PER_WIN / 2
+    if (bucket.head.length < half) {
+      bucket.head.push(item)
+      return
+    }
+    bucket.tail.push(item)
+    if (bucket.tail.length > half) {
+      bucket.tail.shift()
+      bucket.dropped++
+    }
+  }
+
+  let bGotoMs: number | null = null
+  let bLoadedStartMs: number | null = null
+  let pollCount = 0
+  let pollRepeats = 0
+  let pollChangeCount = 0
+  let lastSig = ''
+  let pollFirst: PollRecord | null = null
+  let pollLast: PollRecord | null = null
+  const pollChanges: PollRecord[] = []
+  const seenOrigins = new Set<number>()
+  let disableSyncSeen = false
+  let navReloadSeen = false
+  let instanceReloadedSeen = false
+  let attached = false
+
+  const escapedHost = emulatorHost.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const channelRe = new RegExp(`^http://${escapedHost}/google\\.firestore\\.v1\\.Firestore/(Listen|Write)/channel(?:\\?|$)`)
+  const activeReqs = new WeakMap<Request, 'Listen' | 'Write'>()
+  const failedReqs = new WeakSet<Request>()
+
+  for (const [win, p] of [['A', a], ['B', b]] as const) {
+    p.on('load', () => {
+      windows[win].loadCount++
+    })
+    p.on('pageerror', () => bump(windows[win].pageErrors, nowMs()))
+    p.on('crash', () => bump(windows[win].crashes, nowMs()))
+    p.on('console', msg => {
+      const t = nowMs()
+      const type = msg.type()
+      const kind = matchFixedConsoleEvent(type, msg.text())
+      if (kind) pushEvent(win, kind, t)
+      if (type === 'error') bumpConsole(windows[win].consoleErrors, t, kind !== null)
+      else if (type === 'warning') bumpConsole(windows[win].consoleWarnings, t, kind !== null)
+    })
+    p.on('request', req => {
+      const m = channelRe.exec(req.url())
+      if (!m) return
+      const ch = m[1] as 'Listen' | 'Write'
+      const s = net[win][ch]
+      s.reqs++
+      s.open++
+      s.lastReqMs = nowMs()
+      activeReqs.set(req, ch)
+    })
+    p.on('response', res => {
+      const req = res.request()
+      const ch = activeReqs.get(req)
+      if (!ch) return
+      const t = nowMs()
+      const s = net[win][ch]
+      s.lastStatus = res.status()
+      s.lastStatusMs = t
+      if (res.status() >= 400 && !failedReqs.has(req)) {
+        failedReqs.add(req)
+        s.failCount++
+        s.lastFailMs = t
+      }
+    })
+    p.on('requestfinished', req => {
+      const ch = activeReqs.get(req)
+      if (!ch) return
+      const s = net[win][ch]
+      if (s.open > 0) s.open--
+      activeReqs.delete(req)
+    })
+    p.on('requestfailed', req => {
+      const ch = activeReqs.get(req)
+      if (!ch) return
+      const s = net[win][ch]
+      if (s.open > 0) s.open--
+      activeReqs.delete(req)
+      if (!failedReqs.has(req)) {
+        failedReqs.add(req)
+        s.failCount++
+        s.lastFailMs = nowMs()
+      }
+    })
+  }
+
+  return {
+    markBGoto() {
+      bGotoMs = nowMs()
+    },
+    markBLoadedStart() {
+      bLoadedStartMs = nowMs()
+    },
+    recordPoll(sample: ConfirmPollSample) {
+      const tMs = nowMs()
+      pollCount++
+      seenOrigins.add(sample.timeOrigin)
+      if (sample.disableSync) disableSyncSeen = true
+      if (sample.navReload) navReloadSeen = true
+      if (sample.instanceReloaded === true) instanceReloadedSeen = true
+      const rec: PollRecord = {
+        tMs,
+        n: pollCount,
+        ...sample,
+        initTimeRelMs: relMs(sample.initTime),
+        syncTimeRelMs: relMs(sample.syncTime),
+      }
+      const sig = JSON.stringify(sample)
+      if (pollFirst === null) {
+        pollFirst = rec
+        lastSig = sig
+      } else if (sig !== lastSig) {
+        pollChangeCount++
+        if (pollChanges.length < CONFIRM_DIAG_MAX_POLL_CHANGES) pollChanges.push(rec)
+        lastSig = sig
+      } else {
+        pollRepeats++
+      }
+      pollLast = rec
+    },
+    async attachOnFailure() {
+      if (attached) return
+      attached = true
+      try {
+        const core = {
+          version: 2,
+          t0Iso,
+          bGotoMs,
+          bLoadedStartMs,
+          failedAtMs: nowMs(),
+          reloaded: seenOrigins.size > 1 || navReloadSeen || instanceReloadedSeen || windows.B.loadCount > 1,
+          disableSyncSeen,
+          poll: {
+            count: pollCount,
+            repeats: pollRepeats,
+            changeCount: pollChangeCount,
+            distinctOrigins: seenOrigins.size,
+            first: pollFirst,
+            last: pollLast,
+          },
+          windows,
+          net,
+        }
+        const mergedEvents = [...events.A.head, ...events.A.tail, ...events.B.head, ...events.B.tail]
+          .sort((x, y) => x.tMs - y.tMs || x.seq - y.seq)
+          .map(({ tMs, win, kind }) => ({ tMs, win, kind }))
+        const full = {
+          ...core,
+          poll: { ...core.poll, changes: pollChanges },
+          events: { items: mergedEvents, dropped: { A: events.A.dropped, B: events.B.dropped } },
+        }
+        let json = JSON.stringify(full)
+        if (Buffer.byteLength(json, 'utf8') > CONFIRM_DIAG_MAX_BYTES) {
+          json = JSON.stringify({ ...core, omittedOptional: true })
+        }
+        await testInfo.attach('notify-focus-b-confirm-diag.json', {
+          body: Buffer.from(json, 'utf8'),
+          contentType: 'application/json',
+        })
+      } catch {}
+    },
+  }
+}
+
 test('accepting a notification open gives the showing iOS window app focus while queries and quiet actions keep focus unchanged', async ({
   context: laneContext,
 }, testInfo) => {
   const swBrowser = await chromium.launch({ channel: 'chromium', args: OFFLINE_BROWSER_ARGS })
+  let failed = false
   try {
     const context = await swBrowser.newContext({
       ...IPHONE_CTX,
@@ -344,6 +692,7 @@ test('accepting a notification open gives the showing iOS window app focus while
     const b = await context.newPage()
     const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8080'
     await Promise.all([isolateEmulatorWebChannelPosts(a, emulatorHost), isolateEmulatorWebChannelPosts(b, emulatorHost)])
+    const diag = createBConfirmCapture(a, b, emulatorHost, testInfo)
     const pageErrors: string[] = []
     for (const [tag, p] of [['A', a], ['B', b]] as const) {
       p.on('dialog', d => void d.accept())
@@ -372,8 +721,15 @@ test('accepting a notification open gives the showing iOS window app focus while
     const chatId = (await a.evaluate(() => (window as any)._item('#nf_open_chat/0', true)?.saved_id ?? null)) as string
     const todoId = (await a.evaluate(() => (window as any)._item('#nf_open_todo', true)?.saved_id ?? null)) as string
 
-    await b.goto(a.url().replace(/[?#].*$/, ''))
-    await loaded(b)
+    diag.markBGoto()
+    try {
+      await b.goto(a.url().replace(/[?#].*$/, ''))
+      diag.markBLoadedStart()
+      await loaded(b, s => diag.recordPoll(s))
+    } catch (err) {
+      await diag.attachOnFailure()
+      throw err
+    }
     await waitRelay(b)
     await expect
       .poll(() => b.evaluate(id => !!(window as any)._item('#todoer', true)?.store?.notify_seen?.[(window as any)._item('id:' + id, true)?.id ?? ''], todoId), { timeout: 30_000 })
@@ -613,8 +969,15 @@ test('accepting a notification open gives the showing iOS window app focus while
     await assertFocusOwner(b, a, '2f: page-owned _notify_click focuses B')
 
     expect(pageErrors, 'no page errors').toEqual([])
+  } catch (err) {
+    failed = true
+    throw err
   } finally {
-    await swBrowser.close()
+    try {
+      await swBrowser.close()
+    } catch (closeErr) {
+      if (!failed) throw closeErr
+    }
   }
 })
 
