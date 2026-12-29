@@ -4064,6 +4064,14 @@ test('startup safety: sign-out while chooser waits restarts anonymous in Body, a
       }, secretFor(ALICE, 'alice-scroller-mismatch'))
       await signIn(alicePage, ALICE, '/')
       await waitForApp(alicePage)
+      const anchorText = '#alice_startup_anchor keeps Alice account non-empty'
+      await alicePage.evaluate(text => window._create(text), anchorText)
+      await waitWritesSettled(alicePage, '#alice_startup_anchor')
+      const anchorId = await alicePage.evaluate(() => window._item('#alice_startup_anchor', true)?.saved_id ?? null)
+      expect(anchorId, 'Alice anchor item saved').toBeTruthy()
+      const anchorDoc = await firestore().collection('items').doc(String(anchorId)).get()
+      expect(anchorDoc.exists, 'Alice anchor item committed to emulator').toBe(true)
+      expect(typeof anchorDoc.data()?.cipher, 'Alice anchor item is encrypted in emulator').toBe('string')
       const seededPrefRaw = JSON.stringify({ v: 1, hideTopEdge: false, hideModalBackdrop: false, attempt: null })
       await alicePage.evaluate(([pubUid, prefKey, raw]) => {
         localStorage.setItem('mindpage_user', JSON.stringify({ uid: pubUid, email: 'owner@mind.page' }))
@@ -4077,9 +4085,26 @@ test('startup safety: sign-out while chooser waits restarts anonymous in Body, a
       const secretInput = alicePage.locator('.background.visible #modal-input')
       await expect.poll(() => alicePage.evaluate(() => window._init_time > 0).catch(() => false), { timeout: 30_000 }).toBe(true)
       await expect(secretInput).toBeVisible({ timeout: 15_000 })
+      await expect(
+        alicePage.locator('.background.visible .modal'),
+        'existing-phrase prompt shown for Alice',
+      ).toContainText('Enter your secret phrase:')
       await secretInput.fill('alice-scroller-mismatch')
       await alicePage.keyboard.press('Enter')
       await waitForApp(alicePage)
+      await expect(alicePage.locator('.background.visible'), 'secret phrase modal closed after unlock').toBeHidden({
+        timeout: 15_000,
+      })
+      expect(
+        await alicePage.evaluate(() => ({
+          storedSecret: localStorage.getItem('mindpage_secret'),
+          anchorText: window._item('#alice_startup_anchor', true)?.text ?? null,
+        })),
+        'Alice unlock completed with stored secret and decrypted anchor item',
+      ).toEqual({
+        storedSecret: secretFor(ALICE, 'alice-scroller-mismatch'),
+        anchorText,
+      })
       settling = false
       alicePage.off('console', onAliceConsole)
       expect(
