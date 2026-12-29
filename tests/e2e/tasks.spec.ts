@@ -10271,8 +10271,9 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       ).toEqual([true, true, true])
       expect(await measureScore320(), '320 px row with countdown, decision, bell stays one line and clickable').toEqual({ oneLine: true, ordered: true, hitBell: true, hitTag: true })
       // 320 px decision marks with countdown, bell, lead, and #todo:
-      // measure 99.99, 100.00, max accepted 900719925474.09, and 99.99 + 100% odds (logging every
-      // mark width, tag right edge, and first useful word `alpha`) before checking all four
+      // measure 99.99, 100.00, max accepted 900719925474.09, and 99.99 + 100% odds against
+      // .ltr-text's actual clipping edge (accounting for ellipsis: protecting `#todo` and the
+      // un-ellipsed useful prefix `alp` of `alpha`, since `alpha`'s tail hits the ellipsis)
       const setLtrDecision = async (group: string) => {
         await page.evaluate(([id, grp]) => {
           const it = window._item('id:' + id, true) as any
@@ -10288,14 +10289,18 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         const od = row?.querySelector(':scope > mark.score:not(.decision)') as HTMLElement | null
         const bell = row?.querySelector(':scope > mark.waits') as HTMLElement | null
         const lead = row?.querySelector(':scope > .ltr-lead') as HTMLElement | null
+        const txtBox = row?.querySelector(':scope > .ltr-text') as HTMLElement | null
         const tag = [...(row?.querySelectorAll('mark:not(.age):not(.waits):not(.score)') ?? [])].find(m => m.textContent === '#todo') as HTMLElement | null
         const plain = row?.closest('.list')?.querySelector('.list-item > mark.age:not(.wake)')?.parentElement?.getBoundingClientRect()
-        if (!row || !age || !sc || !bell || !tag || !plain) return null
+        if (!row || !age || !sc || !bell || !tag || !plain || !txtBox) return null
         row.scrollIntoView({ block: 'center' })
         const glyph = getComputedStyle(sc, '::before')
-        const [r, a, s, b, t] = [row, age, sc, bell, tag].map(e => e.getBoundingClientRect())
-        const odShown = !!od && getComputedStyle(od).display !== 'none' && od.getBoundingClientRect().width > 0
-        const o = odShown ? od!.getBoundingClientRect() : null
+        const [r, a, s, b, t, tx] = [row, age, sc, bell, tag, txtBox].map(e => e.getBoundingClientRect())
+        const odCs = od ? getComputedStyle(od) : null
+        const odRect = od ? od.getBoundingClientRect() : null
+        const odVisHidden = !!od && !!odCs && !!odRect && odCs.display !== 'none' && odCs.visibility !== 'hidden' && odCs.position === 'absolute' && /inset\(50%\)/.test(odCs.clipPath) && odRect.width <= 1.5 && odRect.height <= 1.5
+        const odShown = !!od && !!odCs && !!odRect && odCs.display !== 'none' && !odVisHidden && odRect.width > 2
+        const o = odShown ? odRect : null
         const ld = lead ? lead.getBoundingClientRect() : null
         const hit = (x: DOMRect, el: HTMLElement) => {
           if (x.width <= 0 || x.height <= 0) return false
@@ -10310,7 +10315,12 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         const afterText = tag.nextSibling
         let alphaRect: DOMRect | null = null
         let alpRect: DOMRect | null = null
+        let charW = 0
         if (afterText && afterText.nodeType === Node.TEXT_NODE && (afterText.textContent ?? '').startsWith(' alpha')) {
+          const rOne = document.createRange()
+          rOne.setStart(afterText, 1)
+          rOne.setEnd(afterText, 2)
+          charW = rOne.getBoundingClientRect().width
           const rFull = document.createRange()
           rFull.setStart(afterText, 1)
           rFull.setEnd(afterText, 6)
@@ -10320,12 +10330,15 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
           rStart.setEnd(afterText, 4)
           alpRect = rStart.getBoundingClientRect()
         }
+        const txtOverflow = txtBox.scrollWidth > txtBox.clientWidth + 0.5
+        const rowPadRight = parseFloat(getComputedStyle(row).paddingRight) || 0
+        const clipRight = Math.min(tx.right - (txtOverflow ? charW : 0), r.right - rowPadRight)
         const rd = (n: number) => Math.round(n * 10) / 10
         return {
-          rowW: rd(r.width), rowRight: rd(r.right),
+          rowW: rd(r.width), rowRight: rd(r.right), clipRight: rd(clipRight), txtOverflow,
           ageW: rd(a.width),
           stakeW: rd(s.width), stakeRight: rd(s.right),
-          oddsPresent: !!od, oddsShown: odShown, oddsW: o ? rd(o.width) : 0, oddsRight: o ? rd(o.right) : null,
+          oddsPresent: !!od, oddsShown: odShown, oddsVisHidden: odVisHidden, oddsW: o ? rd(o.width) : 0, oddsRight: o ? rd(o.right) : null,
           bellW: rd(b.width), bellRight: rd(b.right),
           leadW: ld ? rd(ld.width) : 0,
           tagLeft: rd(t.left), tagRight: rd(t.right), tagW: rd(t.width),
@@ -10333,16 +10346,17 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
           alpRight: alpRect ? rd(alpRect.right) : null,
           mask: parseFloat(glyph.width) > 4 && parseFloat(glyph.height) > 4 && /svg/.test(glyph.maskImage || glyph.webkitMaskImage || ''),
           oneLine: Math.abs(r.height - plain.height) <= 1.5 && Math.abs(a.top - t.top) <= 2 && Math.abs(b.top - t.top) <= 2 && Math.abs(s.top - t.top) <= 2,
-          ordered: a.right < s.left && (!o || (s.right < o.left && o.right < b.left)) && s.right < b.left && b.right < t.left && t.right <= r.right + 0.5,
+          ordered: a.right < s.left && (!o || (s.right < o.left && o.right < b.left)) && s.right < b.left && b.right < t.left && t.right <= clipRight + 0.5,
           hitStake: hit(s, sc),
           hitOdds: o && od ? hit(o, od) : null,
           hitBell: hit(b, bell),
           hitTag: hit(t, tag),
           hitTagRight: hitRight(t, tag),
+          hitAlp: !!alpRect && hit(alpRect, txtBox),
           stakeUnclipped: sc.scrollWidth <= sc.clientWidth + 1,
-          tagInRow: t.right <= r.right + 0.5,
-          alphaFits: !!alphaRect && alphaRect.width > 0 && alphaRect.left >= t.right && alphaRect.right <= r.right + 0.5,
-          alpFits: !!alpRect && alpRect.width > 0 && alpRect.left >= t.right && alpRect.right <= r.right + 0.5,
+          tagInRow: t.right <= clipRight + 0.5,
+          alphaFits: !!alphaRect && alphaRect.width > 0 && alphaRect.left >= t.right && alphaRect.right <= clipRight + 0.5,
+          alpFits: !!alpRect && alpRect.width > 0 && alpRect.left >= t.right && alpRect.right <= clipRight + 0.5,
         }
       }, ltrNamedItemId)
 
@@ -10364,65 +10378,94 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
           await expect(oddsPill, `320 px ${label} row keeps odds mark in DOM`).toHaveCount(1)
           await expect(oddsPill).toHaveText(`${expOdds}%`)
           await expect(oddsPill).toHaveAttribute('title', `${expOdds} percent chance of coming up`)
-          await expect(oddsPill).toHaveAttribute('aria-label', `${expOdds} percent chance of coming up`)
-          await expect(oddsPill, '320 px crowded age+bell row gives up secondary odds mark via CSS layout').toBeHidden()
+          await expect(oddsPill, '320 px visually-hidden odds mark keeps accessible name in accessibility tree').toHaveAccessibleName(`${expOdds} percent chance of coming up`)
+          await expect.poll(
+            () => oddsPill.evaluate(el => {
+              const cs = getComputedStyle(el)
+              const r = el.getBoundingClientRect()
+              return cs.display !== 'none' && cs.position === 'absolute' && /inset\(50%\)/.test(cs.clipPath) && r.width <= 1.5 && r.height <= 1.5
+            }),
+            { message: '320 px crowded age+bell row visually hides secondary odds mark via CSS layout', timeout: 5_000 },
+          ).toBe(true)
         }
-        const m = await measureDecision320()
-        ltrMeasurements[label] = m
-        console.log(`[320px ltr ${label}] ${JSON.stringify(m)}`)
+        ltrMeasurements[label] = await measureDecision320()
       }
 
-      // Check every 320 px variant keeps fork mask, one line, stake, bell, whole #todo tag, and first useful word (`alp` of `alpha`, matching measureLtrNamed's 3-char range);
-      // `99.99` and `100.00` keep unclipped stakes, `99.99+100%` yields odds first while keeping `99.99` unclipped and full `alpha`
+      // Check every 320 px variant keeps fork mask, one line, stake, bell, whole #todo tag, and the protected
+      // useful prefix (`alp` of `alpha`, measured against .ltr-text's actual clipping edge with ellipsis accounted
+      // for — at 320 px the tail of `alpha` reaches the ellipsis while `alp` stays un-ellipsed and hit-testable)
       for (const label of ['99.99', '100.00', 'max', '99.99+100%'] as const) {
-        const m = ltrMeasurements[label]!
-        expect(m, `320 px ltr ${label} measured`).not.toBeNull()
-        expect(
-          { mask: m.mask, oneLine: m.oneLine, ordered: m.ordered, hitStake: m.hitStake, hitBell: m.hitBell, hitTag: m.hitTag, hitTagRight: m.hitTagRight, tagInRow: m.tagInRow, alpFits: m.alpFits },
-          `320 px ltr ${label} keeps fork mask, one line, stake, bell, whole #todo tag, and first useful word alpha`
-        ).toEqual({ mask: true, oneLine: true, ordered: true, hitStake: true, hitBell: true, hitTag: true, hitTagRight: true, tagInRow: true, alpFits: true })
+        const m = ltrMeasurements[label]
+        expect(m, `320 px ltr ${label} keeps fork mask, one line, stake, bell, whole #todo tag, and un-ellipsed prefix alp: ${JSON.stringify(m)}`).toMatchObject({
+          mask: true, oneLine: true, ordered: true, hitStake: true, hitBell: true, hitTag: true, hitTagRight: true, hitAlp: true, tagInRow: true, alpFits: true,
+        })
       }
-      expect(ltrMeasurements['99.99']!.alphaFits, '320 px 99.99 fits full alpha').toBe(true)
-      expect(ltrMeasurements['99.99+100%']!.alphaFits, '320 px 99.99+100% fits full alpha once odds gives way').toBe(true)
-      expect(ltrMeasurements['99.99']!.stakeUnclipped, '320 px 99.99 stake is unclipped').toBe(true)
-      expect(ltrMeasurements['100.00']!.stakeUnclipped, '320 px 100.00 stake is unclipped').toBe(true)
-      expect(ltrMeasurements['99.99+100%']!.stakeUnclipped, '320 px 99.99+100% keeps stake unclipped when odds gives way').toBe(true)
-      expect(ltrMeasurements['99.99+100%']!.oddsShown, '320 px crowded age+bell row yields chance mark first').toBe(false)
+      expect(ltrMeasurements['99.99'], `320 px 99.99 stake is unclipped: ${JSON.stringify(ltrMeasurements['99.99'])}`).toMatchObject({ stakeUnclipped: true })
+      expect(ltrMeasurements['100.00'], `320 px 100.00 stake is unclipped: ${JSON.stringify(ltrMeasurements['100.00'])}`).toMatchObject({ stakeUnclipped: true })
+      expect(
+        ltrMeasurements['99.99+100%'],
+        `320 px 99.99+100% keeps stake unclipped and visually hides chance mark first: ${JSON.stringify(ltrMeasurements['99.99+100%'])}`,
+      ).toMatchObject({ stakeUnclipped: true, oddsShown: false, oddsVisHidden: true })
 
-      // Widening back to 420 px restores the chance mark on the same row while keeping bell, #todo, and `alpha`
+      // Widening back to 420 px restores the chance mark on the same row while keeping bell, #todo, and un-ellipsed prefix `alp` of `alpha`
       await page.setViewportSize({ width: 420, height: 800 })
       await expect(oddsPill, '420 px ltr row shows 100% odds pill again').toBeVisible({ timeout: 5_000 })
       await expect(oddsPill).toHaveAccessibleName('100 percent chance of coming up')
       const ltr420Both = await measureDecision320()
-      console.log(`[420px ltr 99.99+100%] ${JSON.stringify(ltr420Both)}`)
       expect(
-        ltr420Both && { mask: ltr420Both.mask, oneLine: ltr420Both.oneLine, ordered: ltr420Both.ordered, oddsShown: ltr420Both.oddsShown, hitStake: ltr420Both.hitStake, hitOdds: ltr420Both.hitOdds, hitBell: ltr420Both.hitBell, hitTag: ltr420Both.hitTag, hitTagRight: ltr420Both.hitTagRight, alphaFits: ltr420Both.alphaFits },
-        '420 px ltr row shows both 99.99 and 100% with bell, #todo, and alpha'
-      ).toEqual({ mask: true, oneLine: true, ordered: true, oddsShown: true, hitStake: true, hitOdds: true, hitBell: true, hitTag: true, hitTagRight: true, alphaFits: true })
-      const waitSelectedTarget = async (id: string) => {
-        await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-item-id') ?? null), { timeout: 5_000 }).toBe(id)
-        await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-selection') ?? null), { timeout: 5_000 }).toBeTruthy()
+        ltr420Both,
+        `420 px ltr row shows both 99.99 and 100% with bell, #todo, and un-ellipsed prefix alp: ${JSON.stringify(ltr420Both)}`,
+      ).toMatchObject({
+        mask: true, oneLine: true, ordered: true, oddsShown: true, hitStake: true, hitOdds: true, hitBell: true, hitTag: true, hitTagRight: true, hitAlp: true, alpFits: true,
+      })
+      const waitSelectedTarget = async (label: string, id: string, message: string) => {
+        await expect.poll(boxNow, { message, timeout: 5_000 }).toBe(label)
+        await expect.poll(
+          () => page.evaluate(tid => {
+            const t = document.querySelector('.container.target')
+            return !!t && t.getAttribute('data-item-id') === tid && !!t.getAttribute('data-selection')
+          }, id),
+          { message: `${message} (target & selection)`, timeout: 5_000 },
+        ).toBe(true)
+      }
+      const clearSelectedTarget = async (prevId: string) => {
+        await userSet(page, '')
+        await expect.poll(boxNow, { timeout: 5_000 }).toBe('')
+        await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-item-id') ?? null), { timeout: 5_000 }).not.toBe(prevId)
       }
       await ltrNamedRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
       await oddsPill.click()
-      await expect.poll(boxNow, { message: 'clicking 420 px decision odds pill selects the row', timeout: 5_000 }).toBe(ltrNamedLabel)
-      await waitSelectedTarget(ltrNamedItemId)
-      await userSet(page, '')
-      await expect.poll(boxNow, { timeout: 5_000 }).toBe('')
-      await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-item-id') ?? null), { timeout: 5_000 }).not.toBe(ltrNamedItemId)
+      await waitSelectedTarget(ltrNamedLabel, ltrNamedItemId, 'clicking 420 px decision odds pill selects the row')
+      await clearSelectedTarget(ltrNamedItemId)
 
       await page.setViewportSize({ width: 320, height: 800 })
-      await expect(oddsPill, 'returning to 320 px yields odds mark again on crowded age+bell row').toBeHidden({ timeout: 5_000 })
+      await expect.poll(
+        () => oddsPill.evaluate(el => {
+          const cs = getComputedStyle(el)
+          const r = el.getBoundingClientRect()
+          return cs.display !== 'none' && cs.position === 'absolute' && /inset\(50%\)/.test(cs.clipPath) && r.width <= 1.5 && r.height <= 1.5
+        }),
+        { message: 'returning to 320 px visually hides odds mark again on crowded age+bell row', timeout: 5_000 },
+      ).toBe(true)
       await ltrNamedRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
       await decisionPill.click()
-      await expect.poll(boxNow, { message: 'clicking 320 px decision stake pill selects the row', timeout: 5_000 }).toBe(ltrNamedLabel)
-      await waitSelectedTarget(ltrNamedItemId)
+      await waitSelectedTarget(ltrNamedLabel, ltrNamedItemId, 'clicking 320 px decision stake pill selects the row')
       await ltrNamedRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
       await ltrNamedRow.locator('mark', { hasText: /^#todo$/ }).click()
       await expect.poll(boxNow, { message: 'clicking #todo tag on 320 px stake+odds row keeps tag action', timeout: 5_000 }).toBe('#todo')
       await ltrNamedRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
       await ltrNamedRow.locator('mark.waits').click()
       await expect(ltrNamedRow.locator('mark.waits'), 'clicking bell on 320 px stake+odds row keeps bell clear action').toHaveCount(0, { timeout: 10_000 })
+      // Age-only check at 320 px: clearing the bell immediately restores the chance mark visibly
+      await expect.poll(
+        () => oddsPill.evaluate(el => {
+          const cs = getComputedStyle(el)
+          const r = el.getBoundingClientRect()
+          return cs.display !== 'none' && cs.position !== 'absolute' && r.width > 10 && r.height > 8
+        }),
+        { message: 'clearing bell at 320 px immediately restores decision chance mark on age-only row', timeout: 5_000 },
+      ).toBe(true)
+      await expect(oddsPill).toHaveAccessibleName('100 percent chance of coming up')
 
       // Prefix decision row at 320 px: `(stake:12.34)` and widest `(stake:99.99,odds:100%)`, with checked server cleanup
       let prefRefusedDeletes = 0
@@ -10451,9 +10494,14 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
           const hit = (x: DOMRect, el: HTMLElement) => { const h = document.elementFromPoint((x.left + x.right) / 2, (x.top + x.bottom) / 2); return !!h && (h === el || el.contains(h)) }
           const hitRight = (x: DOMRect, el: HTMLElement) => { const h = document.elementFromPoint(x.right - 2, (x.top + x.bottom) / 2); return !!h && (h === el || el.contains(h)) }
           let wordRect: DOMRect | null = null
+          let charW = 0
           for (const node of [...txt.childNodes]) {
             if (node.nodeType === Node.TEXT_NODE && (node.textContent ?? '').includes('Choose')) {
               const idx = node.textContent!.indexOf('Choose')
+              const rOne = document.createRange()
+              rOne.setStart(node, idx)
+              rOne.setEnd(node, idx + 1)
+              charW = rOne.getBoundingClientRect().width
               const rng = document.createRange()
               rng.setStart(node, idx)
               rng.setEnd(node, idx + 6)
@@ -10461,9 +10509,12 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
               break
             }
           }
+          const txtOverflow = txt.scrollWidth > txt.clientWidth + 0.5
+          const rowPadLeft = parseFloat(getComputedStyle(row).paddingLeft) || 0
+          const clipLeft = Math.max(tx.left + (txtOverflow ? charW : 0), r.left + rowPadLeft)
           const rd = (n: number) => Math.round(n * 10) / 10
           return {
-            rowW: rd(r.width), rowRight: rd(r.right),
+            rowW: rd(r.width), rowRight: rd(r.right), clipLeft: rd(clipLeft), txtOverflow,
             stakeW: rd(s.width), stakeRight: rd(s.right),
             oddsPresent: !!od, oddsShown: odShown, oddsW: o ? rd(o.width) : 0, oddsRight: o ? rd(o.right) : null,
             tagLeft: rd(tg.left), tagRight: rd(tg.right),
@@ -10476,7 +10527,8 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
             hitOdds: o && od ? hit(o, od) : null,
             hitTag: hit(tg, tag),
             hitTagRight: hitRight(tg, tag),
-            wordFits: !!wordRect && wordRect.width > 0 && wordRect.left >= tx.left - 0.5 && wordRect.right <= tg.left + 0.5,
+            hitWord: !!wordRect && hit(wordRect, txt),
+            wordFits: !!wordRect && wordRect.width > 0 && wordRect.left >= clipLeft - 0.5 && wordRect.right <= tg.left + 0.5,
             omitsGroup: !/(?:stake|odds|#decision)/.test(txt.textContent ?? '') && (txt.textContent ?? '').includes('Choose a site'),
           }
         })
@@ -10484,11 +10536,10 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         await expect(prefPill).toHaveAttribute('title', 'Decision stake 12.34 points')
         await expect(prefPill).toHaveAccessibleName('Decision stake 12.34 points')
         const pref12 = await measurePref320()
-        console.log(`[320px pref 12.34] ${JSON.stringify(pref12)}`)
         expect(
-          pref12 && { rtl: pref12.rtl, mask: pref12.mask, oneLine: pref12.oneLine, ordered: pref12.ordered, hitScore: pref12.hitScore, hitTag: pref12.hitTag, hitTagRight: pref12.hitTagRight, wordFits: pref12.wordFits, omitsGroup: pref12.omitsGroup },
-          '320 px prefix decision row keeps rtl layout, fork mask, one line, hit targets, first useful word, and clean title'
-        ).toEqual({ rtl: true, mask: true, oneLine: true, ordered: true, hitScore: true, hitTag: true, hitTagRight: true, wordFits: true, omitsGroup: true })
+          pref12,
+          `320 px prefix decision row keeps rtl layout, fork mask, one line, hit targets, first useful word, and clean title: ${JSON.stringify(pref12)}`,
+        ).toMatchObject({ rtl: true, mask: true, oneLine: true, ordered: true, hitScore: true, hitTag: true, hitTagRight: true, hitWord: true, wordFits: true, omitsGroup: true })
         // Widest both marks on prefix row at 320 px: `(stake:99.99,odds:100%)`
         await page.evaluate(id => {
           ;(window._item('id:' + id, true) as any)?.write?.('#bl_pref_dec Choose a site #todo (stake:99.99,odds:100%) #decision', '')
@@ -10499,22 +10550,17 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         await expect(prefOdds).toHaveAttribute('title', '100 percent chance of coming up')
         await expect(prefOdds).toHaveAccessibleName('100 percent chance of coming up')
         const prefBoth = await measurePref320()
-        console.log(`[320px pref 99.99+100%] ${JSON.stringify(prefBoth)}`)
         expect(
-          prefBoth && { rtl: prefBoth.rtl, mask: prefBoth.mask, oneLine: prefBoth.oneLine, ordered: prefBoth.ordered, oddsShown: prefBoth.oddsShown, hitScore: prefBoth.hitScore, hitOdds: prefBoth.hitOdds, hitTag: prefBoth.hitTag, hitTagRight: prefBoth.hitTagRight, wordFits: prefBoth.wordFits, omitsGroup: prefBoth.omitsGroup },
-          '320 px prefix decision row with 99.99 + 100% keeps both marks, rtl layout, fork mask, one line, hit targets, first useful word, and clean title'
-        ).toEqual({ rtl: true, mask: true, oneLine: true, ordered: true, oddsShown: true, hitScore: true, hitOdds: true, hitTag: true, hitTagRight: true, wordFits: true, omitsGroup: true })
+          prefBoth,
+          `320 px prefix decision row with 99.99 + 100% keeps both marks, rtl layout, fork mask, one line, hit targets, first useful word, and clean title: ${JSON.stringify(prefBoth)}`,
+        ).toMatchObject({ rtl: true, mask: true, oneLine: true, ordered: true, oddsShown: true, hitScore: true, hitOdds: true, hitTag: true, hitTagRight: true, hitWord: true, wordFits: true, omitsGroup: true })
         await prefRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
         await prefPill.click()
-        await expect.poll(boxNow, { message: 'clicking 320 px prefix decision stake pill selects #bl_pref_dec', timeout: 5_000 }).toBe('#bl_pref_dec')
-        await waitSelectedTarget(prefDecId)
-        await userSet(page, '')
-        await expect.poll(boxNow, { timeout: 5_000 }).toBe('')
-        await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-item-id') ?? null), { timeout: 5_000 }).not.toBe(prefDecId)
+        await waitSelectedTarget('#bl_pref_dec', prefDecId, 'clicking 320 px prefix decision stake pill selects #bl_pref_dec')
+        await clearSelectedTarget(prefDecId)
         await prefRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
         await prefOdds.click()
-        await expect.poll(boxNow, { message: 'clicking 320 px prefix decision odds pill selects #bl_pref_dec', timeout: 5_000 }).toBe('#bl_pref_dec')
-        await waitSelectedTarget(prefDecId)
+        await waitSelectedTarget('#bl_pref_dec', prefDecId, 'clicking 320 px prefix decision odds pill selects #bl_pref_dec')
         await prefRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
         await prefRow.locator('mark', { hasText: /^#todo$/ }).click()
         await expect.poll(boxNow, { message: 'clicking #todo on 320 px prefix decision row sets MindBox to #todo', timeout: 5_000 }).toBe('#todo')
@@ -10537,6 +10583,296 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         }, { message: '320 px prefix decision removed locally and on server', timeout: 15_000 }).toBe(true)
       }
       expect(prefRefusedDeletes, 'no server-side cleanup delete refused for 320 px prefix decision').toBe(0)
+
+      // 360 px / 420 px Ask narrow checks:
+      // bare delegated age + bell (hides swing visually while keeping accessible name; extreme ask capped;
+      // restores at 420 px and immediately on bell clear at 360 px; extreme ask+swing both bounded),
+      // long prefix (left ellipsis clipping edge + hit-test tag & adjacent word `winter?`),
+      // long suffix (right ellipsis clipping edge + hit-test tag & adjacent word `permit`),
+      // and both Someday forms (`someday` and `someday ×2`, without bell) measured at 360 px
+      let askRefusedDeletes = 0
+      const askCreatedSids = new Set<string>()
+      const askLocalIds: string[] = []
+      const createAskFixture = async (marker: string, text: string) => {
+        await page.evaluate(t => void window._create(t), text)
+        await expect.poll(() => findSaved(marker), { message: `360 px ask fixture ${marker} saved`, timeout: 30_000 }).toBeTruthy()
+        const sid = (await findSaved(marker))!
+        askCreatedSids.add(sid)
+        const lid = (await page.evaluate(m => window.__items.find(i => (i.savedText ?? '').includes(m))?.id ?? null, marker))!
+        askLocalIds.push(lid)
+        return { sid, lid }
+      }
+      const askHost = await createAskFixture(
+        '#bl_ask_snz_host',
+        '#bl_ask_snz_host #_pin\n<<todoer_widget({snoozed: true, scored: true})>>\n#_todoer',
+      )
+      const askDel = await createAskFixture(
+        '#bl_ask_del_proj',
+        '#bl_ask_del_proj_long_name (ask:0.20,swing:1.20)\n#todo site permit review across multiple agencies and sites',
+      )
+      const askPref = await createAskFixture(
+        '#bl_ask_pref_long',
+        '#bl_ask_pref_long_project_alpha_beta_gamma Will the permit arrive before winter? #todo (ask:0.20,swing:1.20)',
+      )
+      const askSuf = await createAskFixture(
+        'bl_ask_suf_sentinel',
+        '#todo permit approval deadline across every county office bl_ask_suf_sentinel (ask:0.20,swing:1.20)',
+      )
+      const askSd = await createAskFixture(
+        'bl_ask_sd_sentinel',
+        '#todo permit approval deadline across every county office bl_ask_sd_sentinel (ask:0.20,swing:1.20)',
+      )
+      try {
+        askCreatedSids.add('e2e-ask-del-store')
+        askCreatedSids.add('e2e-ask-sd-store')
+        await writeStore(
+          'e2e-ask-del-store',
+          `global_store_${askDel.sid}`,
+          { _agent: { state: { held: 'agent', reason: 'delegated', epoch: 1, rev: 2, surfaced: 1, updated: Date.now() - 3_600_000 } } },
+          BIN_USER,
+          BIN_SECRET,
+        )
+        await writeStore(
+          'e2e-ask-sd-store',
+          `global_store_${askSd.sid}`,
+          { _todoer: { snoozed: Number.MAX_SAFE_INTEGER, snooze_count: 1 } },
+          BIN_USER,
+          BIN_SECRET,
+        )
+        const askDelSel = `.column:not(.hidden) .todoer-widget .list-item-container[data-id="${askDel.lid}"]`
+        const askPrefSel = `.column:not(.hidden) .todoer-widget .list-item-container[data-id="${askPref.lid}"]`
+        const askSufSel = `.column:not(.hidden) .todoer-widget .list-item-container[data-id="${askSuf.lid}"]`
+        const askSdSel = `#super-container-${askHost.lid} .todoer-widget .list-item-container[data-id="${askSd.lid}"]`
+        const askDelRow = page.locator(askDelSel)
+        const askPrefRow = page.locator(askPrefSel)
+        const askSufRow = page.locator(askSufSel)
+        const askSdRow = page.locator(askSdSel)
+        await expect(askDelRow.locator('mark.age'), 'bare delegated ask age rendered').toHaveText('1h', { timeout: 15_000 })
+        await expect(askDelRow.locator('mark.waits'), 'delegated ask checkin bell rendered').toHaveText('checkin', { timeout: 15_000 })
+        await expect(askSdRow.locator('mark.age'), 'someday ask rendered in scored snoozed widget').toHaveText('someday', { timeout: 15_000 })
+
+        const measureAskRow = (sel: string, word: string, rtl = false) =>
+          page.evaluate(
+            ([selector, targetWord, isRtl]) => {
+              const c = document.querySelector(selector) as HTMLElement | null
+              if (!c || !c.isConnected) return null
+              const row = c.querySelector(':scope > .list-item') as HTMLElement | null
+              const age = row?.querySelector(':scope > mark.age') as HTMLElement | null
+              const askEl = row?.querySelector(':scope > mark.score.ask') as HTMLElement | null
+              const swEl = row?.querySelector(':scope > mark.score.swing') as HTMLElement | null
+              const bell = row?.querySelector(':scope > mark.waits') as HTMLElement | null
+              const txtBox = (row?.querySelector(':scope > .rtl-text, :scope > .ltr-text') as HTMLElement | null) ?? row
+              const tag = [...(row?.querySelectorAll('mark:not(.age):not(.waits):not(.score)') ?? [])].find(m => m.textContent === '#todo') as HTMLElement | null
+              if (!row || !askEl || !swEl || !txtBox || !tag) return null
+              row.scrollIntoView({ block: 'center' })
+              const [r, ak, tg, tx] = [row, askEl, tag, txtBox].map(e => e.getBoundingClientRect())
+              const ag = age ? age.getBoundingClientRect() : null
+              const bl = bell ? bell.getBoundingClientRect() : null
+              const swCs = getComputedStyle(swEl)
+              const swRect = swEl.getBoundingClientRect()
+              const swVisHidden =
+                swCs.display !== 'none' &&
+                swCs.visibility !== 'hidden' &&
+                swCs.position === 'absolute' &&
+                /inset\(50%\)/.test(swCs.clipPath) &&
+                swRect.width <= 1.5 &&
+                swRect.height <= 1.5
+              const swShown = swCs.display !== 'none' && !swVisHidden && swRect.width > 2
+              const sw = swShown ? swRect : null
+              const hit = (x: DOMRect, el: HTMLElement) => {
+                if (x.width <= 0 || x.height <= 0) return false
+                const h = document.elementFromPoint((x.left + x.right) / 2, (x.top + x.bottom) / 2)
+                return !!h && (h === el || el.contains(h))
+              }
+              const hitRight = (x: DOMRect, el: HTMLElement) => {
+                if (x.width <= 2 || x.height <= 0) return false
+                const h = document.elementFromPoint(x.right - 2, (x.top + x.bottom) / 2)
+                return !!h && (h === el || el.contains(h))
+              }
+              let wordRect: DOMRect | null = null
+              let charW = 0
+              for (const node of [...txtBox.childNodes]) {
+                if (node.nodeType === Node.TEXT_NODE && (node.textContent ?? '').includes(targetWord)) {
+                  const idx = node.textContent!.indexOf(targetWord)
+                  const rOne = document.createRange()
+                  rOne.setStart(node, idx)
+                  rOne.setEnd(node, idx + 1)
+                  charW = rOne.getBoundingClientRect().width
+                  const rng = document.createRange()
+                  rng.setStart(node, idx)
+                  rng.setEnd(node, idx + targetWord.length)
+                  wordRect = rng.getBoundingClientRect()
+                  break
+                }
+              }
+              const txtOverflow = txtBox.scrollWidth > txtBox.clientWidth + 0.5
+              const rowPadLeft = parseFloat(getComputedStyle(row).paddingLeft) || 0
+              const rowPadRight = parseFloat(getComputedStyle(row).paddingRight) || 0
+              const clipLeft = isRtl
+                ? Math.max(tx.left + (txtOverflow ? charW : 0), r.left + rowPadLeft)
+                : Math.max(tx.left, r.left + rowPadLeft)
+              const clipRight = isRtl
+                ? Math.min(tx.right, r.right - rowPadRight)
+                : Math.min(tx.right - (txtOverflow ? charW : 0), r.right - rowPadRight)
+              const rd = (n: number) => Math.round(n * 10) / 10
+              return {
+                rowW: rd(r.width), rowH: rd(r.height),
+                ageW: ag ? rd(ag.width) : 0,
+                askW: rd(ak.width), askClipped: askEl.scrollWidth > askEl.clientWidth + 1,
+                swingShown: swShown, swingVisHidden: swVisHidden, swingW: sw ? rd(sw.width) : 0, swingClipped: swShown ? swEl.scrollWidth > swEl.clientWidth + 1 : false,
+                bellW: bl ? rd(bl.width) : 0,
+                tagLeft: rd(tg.left), tagRight: rd(tg.right),
+                wordLeft: wordRect ? rd(wordRect.left) : null, wordRight: wordRect ? rd(wordRect.right) : null,
+                clipLeft: rd(clipLeft), clipRight: rd(clipRight), txtOverflow,
+                rtl: row.classList.contains('rtl'),
+                oneLine: r.height <= 30 && Math.abs(ak.top - tg.top) <= 2.5 && (!sw || Math.abs(sw.top - tg.top) <= 2.5) && (!ag || Math.abs(ag.top - tg.top) <= 2.5) && (!bl || Math.abs(bl.top - tg.top) <= 2.5),
+                ordered: (!ag || ag.right < ak.left) && (!sw || ak.right < sw.left) && (!bl || (sw ? sw.right < bl.left : ak.right < bl.left)) && (bl ? bl.right < tg.left : sw ? sw.right < tg.left : ak.right < tg.left),
+                hitAsk: hit(ak, askEl),
+                hitSwing: sw ? hit(sw, swEl) : null,
+                hitBell: bl && bell ? hit(bl, bell) : null,
+                hitTag: hit(tg, tag),
+                hitTagRight: hitRight(tg, tag),
+                hitWord: !!wordRect && hit(wordRect, txtBox),
+                tagInClip: tg.left >= clipLeft - 0.5 && tg.right <= clipRight + 0.5,
+                wordInClip: !!wordRect && wordRect.width > 0 && wordRect.left >= clipLeft - 0.5 && wordRect.right <= clipRight + 0.5,
+                omitsPair: !/(?:ask:|swing:)/.test(txtBox.textContent ?? ''),
+              }
+            },
+            [sel, word, rtl] as const,
+          )
+
+        await page.setViewportSize({ width: 360, height: 800 })
+        // 1) Bare delegated age + bell at 360 px: swing visually hidden (accessible name preserved), ask/bell/#todo/`site` protected
+        await expect(askDelRow.locator('mark.score.ask')).toHaveAccessibleName('Question, value of knowing 0.20 points')
+        await expect(askDelRow.locator('mark.score.swing')).toHaveAccessibleName('Swing 1.20 points')
+        const del360 = await measureAskRow(askDelSel, 'site', false)
+        expect(del360, `360px ask del age+bell: ${JSON.stringify(del360)}`).toMatchObject({
+          swingShown: false, swingVisHidden: true, askClipped: false, oneLine: true, ordered: true,
+          hitAsk: true, hitBell: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+
+        // Extreme widths on crowded 360 px age+bell row: ask bounded, swing visually hidden with full accessible name
+        await page.evaluate(id => {
+          ;(window._item('id:' + id, true) as any).write('#bl_ask_del_proj_long_name (ask:900719925474.09,swing:900719925474.09)\n#todo site permit review across multiple agencies and sites', '')
+        }, askDel.lid)
+        await expect(askDelRow.locator('mark.score.ask')).toHaveAccessibleName('Question, value of knowing 900719925474.09 points', { timeout: 10_000 })
+        await expect(askDelRow.locator('mark.score.swing')).toHaveAccessibleName('Swing 900719925474.09 points')
+        const del360Max = await measureAskRow(askDelSel, 'site', false)
+        expect(del360Max, `360px ask del max+bell: ${JSON.stringify(del360Max)}`).toMatchObject({
+          swingShown: false, swingVisHidden: true, askClipped: true, oneLine: true, ordered: true,
+          hitAsk: true, hitBell: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+
+        // Restore 0.20/1.20 and widen to 420 px -> swing restores visibly
+        await page.evaluate(id => {
+          ;(window._item('id:' + id, true) as any).write('#bl_ask_del_proj_long_name (ask:0.20,swing:1.20)\n#todo site permit review across multiple agencies and sites', '')
+        }, askDel.lid)
+        await expect(askDelRow.locator('mark.score.ask')).toHaveText('? 0.20', { timeout: 10_000 })
+        await page.setViewportSize({ width: 420, height: 800 })
+        const del420 = await measureAskRow(askDelSel, 'site', false)
+        expect(del420, `420px ask del age+bell: ${JSON.stringify(del420)}`).toMatchObject({
+          swingShown: true, swingVisHidden: false, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
+          hitAsk: true, hitSwing: true, hitBell: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+
+        // Back to 360 px: swing hides visually again; clear bell -> swing returns immediately on bare-age row; test extreme pair both bounded
+        await page.setViewportSize({ width: 360, height: 800 })
+        await expect.poll(() => measureAskRow(askDelSel, 'site', false).then(m => m?.swingVisHidden), { timeout: 5_000 }).toBe(true)
+        await askDelRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
+        await askDelRow.locator('mark.waits').click()
+        await expect(askDelRow.locator('mark.waits'), 'bell cleared on 360 px delegated ask row').toHaveCount(0, { timeout: 10_000 })
+        const del360Cleared = await measureAskRow(askDelSel, 'site', false)
+        expect(del360Cleared, `360px ask del age-only: ${JSON.stringify(del360Cleared)}`).toMatchObject({
+          swingShown: true, swingVisHidden: false, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
+          hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+        await page.evaluate(id => {
+          ;(window._item('id:' + id, true) as any).write('#bl_ask_del_proj_long_name (ask:900719925474.09,swing:900719925474.09)\n#todo site permit review across multiple agencies and sites', '')
+        }, askDel.lid)
+        await expect(askDelRow.locator('mark.score.ask')).toHaveAccessibleName('Question, value of knowing 900719925474.09 points', { timeout: 10_000 })
+        const del360BothMax = await measureAskRow(askDelSel, 'site', false)
+        expect(del360BothMax, `360px ask del age-only max: ${JSON.stringify(del360BothMax)}`).toMatchObject({
+          swingShown: true, askClipped: true, swingClipped: true, oneLine: true, ordered: true,
+          hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+
+        // 2) Long prefix row at 360 px (left ellipsis clipping edge + hit-test tag & adjacent word `winter?`)
+        const pref360 = await measureAskRow(askPrefSel, 'winter?', true)
+        expect(pref360, `360px ask pref: ${JSON.stringify(pref360)}`).toMatchObject({
+          rtl: true, txtOverflow: true, swingShown: true, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
+          hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+        await page.evaluate(id => {
+          ;(window._item('id:' + id, true) as any).write('#bl_ask_pref_long_project_alpha_beta_gamma Will the permit arrive before winter? #todo (ask:900719925474.09,swing:900719925474.09)', '')
+        }, askPref.lid)
+        await expect(askPrefRow.locator('mark.score.ask')).toHaveAccessibleName('Question, value of knowing 900719925474.09 points', { timeout: 10_000 })
+        const pref360Max = await measureAskRow(askPrefSel, 'winter?', true)
+        expect(pref360Max, `360px ask pref max: ${JSON.stringify(pref360Max)}`).toMatchObject({
+          rtl: true, txtOverflow: true, swingShown: true, askClipped: true, swingClipped: true, oneLine: true, ordered: true,
+          hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+
+        // 3) Long suffix row at 360 px (inline right ellipsis clipping edge + hit-test tag & adjacent word `permit`)
+        const suf360 = await measureAskRow(askSufSel, 'permit', false)
+        expect(suf360, `360px ask suf: ${JSON.stringify(suf360)}`).toMatchObject({
+          rtl: false, txtOverflow: true, swingShown: true, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
+          hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+        await page.evaluate(id => {
+          ;(window._item('id:' + id, true) as any).write('#todo permit approval deadline across every county office bl_ask_suf_sentinel (ask:900719925474.09,swing:900719925474.09)', '')
+        }, askSuf.lid)
+        await expect(askSufRow.locator('mark.score.ask')).toHaveAccessibleName('Question, value of knowing 900719925474.09 points', { timeout: 10_000 })
+        const suf360Max = await measureAskRow(askSufSel, 'permit', false)
+        expect(suf360Max, `360px ask suf max: ${JSON.stringify(suf360Max)}`).toMatchObject({
+          rtl: false, txtOverflow: true, swingShown: true, askClipped: true, swingClipped: true, oneLine: true, ordered: true,
+          hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+
+        // 4) Both Someday forms (`someday` and `someday ×2`, without bell) at 360 px: measure both marks and useful word
+        const sd360 = await measureAskRow(askSdSel, 'permit', false)
+        expect(sd360, `360px ask someday: ${JSON.stringify(sd360)}`).toMatchObject({
+          swingShown: true, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
+          hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+        await writeStore(
+          'e2e-ask-sd-store',
+          `global_store_${askSd.sid}`,
+          { _todoer: { snoozed: Number.MAX_SAFE_INTEGER, snooze_count: 2 } },
+          BIN_USER,
+          BIN_SECRET,
+        )
+        await expect(askSdRow.locator('mark.age'), 'someday ×2 rendered').toHaveText('someday ×2', { timeout: 15_000 })
+        const sd2360 = await measureAskRow(askSdSel, 'permit', false)
+        expect(sd2360, `360px ask someday x2: ${JSON.stringify(sd2360)}`).toMatchObject({
+          swingShown: true, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
+          hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+      } finally {
+        await userSet(page, '')
+        const allIdle = () => page.evaluate(() => window.__items.every((item: any) => item.savedId && !item.saving && !item.saveTask && !item.unackedWrites?.length))
+        await expect.poll(allIdle, { timeout: 30_000 }).toBe(true)
+        for (const lid of askLocalIds) {
+          await page.evaluate(id => window._item('id:' + id, true)?.delete(false), lid)
+        }
+        const serverCleared = async () => {
+          const allGone = await page.evaluate(ids => ids.every(id => window._item('id:' + id, true) == null), askLocalIds)
+          if (!allGone) return false
+          const snaps = await Promise.all([...askCreatedSids].map(id => firestore().collection('items').doc(id).get()))
+          return snaps.every(s => !s.exists)
+        }
+        // Let the browser's own delete(false) commits finish on Firestore before any admin fallback delete
+        await expect.poll(serverCleared, { timeout: 10_000 }).toBe(true).catch(() => {})
+        for (const sid of askCreatedSids) {
+          try {
+            const ref = firestore().collection('items').doc(sid)
+            if ((await ref.get()).exists) await ref.delete()
+          } catch {
+            askRefusedDeletes++
+          }
+        }
+        await expect.poll(serverCleared, { message: '360 px ask fixtures and stores removed locally and on server', timeout: 15_000 }).toBe(true)
+      }
+      expect(askRefusedDeletes, 'no server-side cleanup delete refused for 360 px ask fixtures').toBe(0)
     } finally {
       await page.setViewportSize({ width: 1280, height: 800 })
       await userSet(page, '')
@@ -10845,6 +11181,22 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
     // two marks (stake and odds) selects the row and brings the full line into view, while #todo
     // tag and bell keep their actions; await saves and verify server-side cleanup
     expect(await page.evaluate(() => matchMedia('(hover: none)').matches), 'phone touch context matches (hover: none)').toBe(true)
+    const phoneBoxNow = () => page.evaluate(() => (window as any).MindBox.get().trim())
+    const phoneWaitSelected = async (name: string, id: string, message: string) => {
+      await expect.poll(phoneBoxNow, { message, timeout: 5_000 }).toBe(name)
+      await expect.poll(
+        () => page.evaluate(tid => {
+          const t = document.querySelector('.container.target')
+          return !!t && t.getAttribute('data-item-id') === tid && !!t.getAttribute('data-selection')
+        }, id),
+        { message: `${message} (target & selection)`, timeout: 5_000 },
+      ).toBe(true)
+    }
+    const phoneResetTarget = async (name: string, id: string) => {
+      await userSet(page, name)
+      await expect.poll(phoneBoxNow, { timeout: 5_000 }).toBe(name)
+      await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-item-id') ?? null), { timeout: 5_000 }).toBe(id)
+    }
     let phoneRefusedDeletes = 0
     const phoneCreatedIds = new Set<string>()
     await page.evaluate(() => void window._create('#bl_phone_dec Choose a site #todo (stake:0.49,odds:14%) #decision'))
@@ -10887,26 +11239,18 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
           inView: r.width > 0 && r.height > 0 && r.left >= -0.5 && r.right <= window.innerWidth + 0.5 && r.top >= 0 && r.bottom <= window.innerHeight + 0.5,
         }
       }, phoneDecId)
-      const phoneWaitSelected = async (id: string) => {
-        await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-item-id') ?? null), { timeout: 5_000 }).toBe(id)
-        await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-selection') ?? null), { timeout: 5_000 }).toBeTruthy()
-      }
       await phoneDecRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
       await phoneDecPill.tap({ timeout: 5_000 })
-      await expect.poll(() => page.evaluate(() => (window as any).MindBox.get().trim()), { message: 'real .tap() on phone stake pill selects #bl_phone_dec', timeout: 5_000 }).toBe('#bl_phone_dec')
-      await phoneWaitSelected(phoneDecId)
+      await phoneWaitSelected('#bl_phone_dec', phoneDecId, 'real .tap() on phone stake pill selects #bl_phone_dec')
       await expect.poll(phoneLineInView, { message: 'tapping phone stake pill brings full decision line into view', timeout: 5_000 }).toEqual({ hasFullLine: true, inView: true })
-      await userSet(page, '#bl_phone_2')
-      await expect.poll(() => page.evaluate(() => (window as any).MindBox.get().trim()), { timeout: 5_000 }).toBe('#bl_phone_2')
-      await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-item-id') ?? null), { timeout: 5_000 }).toBe(phone2Id)
+      await phoneResetTarget('#bl_phone_2', phone2Id)
       await phoneDecRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
       await phoneDecOdds.tap({ timeout: 5_000 })
-      await expect.poll(() => page.evaluate(() => (window as any).MindBox.get().trim()), { message: 'real .tap() on phone odds pill selects #bl_phone_dec', timeout: 5_000 }).toBe('#bl_phone_dec')
-      await phoneWaitSelected(phoneDecId)
+      await phoneWaitSelected('#bl_phone_dec', phoneDecId, 'real .tap() on phone odds pill selects #bl_phone_dec')
       await expect.poll(phoneLineInView, { message: 'tapping phone odds pill brings full decision line into view', timeout: 5_000 }).toEqual({ hasFullLine: true, inView: true })
       await phoneDecRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
       await phoneDecRow.locator('mark', { hasText: /^#todo$/ }).tap({ timeout: 5_000 })
-      await expect.poll(() => page.evaluate(() => (window as any).MindBox.get().trim()), { message: 'real .tap() on #todo tag keeps tag action on phone', timeout: 5_000 }).toBe('#todo')
+      await expect.poll(phoneBoxNow, { message: 'real .tap() on #todo tag keeps tag action on phone', timeout: 5_000 }).toBe('#todo')
       await phoneDecRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
       await phoneDecBell.tap({ timeout: 5_000 })
       await expect(phoneDecBell, 'real .tap() on bell keeps bell clear action on phone').toHaveCount(0, { timeout: 10_000 })
@@ -10931,6 +11275,98 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
       }, { message: 'phone decision fixture and store removed locally and on server', timeout: 15_000 }).toBe(true)
     }
     expect(phoneRefusedDeletes, 'no server-side cleanup delete refused for phone decision fixture').toBe(0)
+
+    // Mobile touch (hover: none) at 390x844 for ask row: real .tap() on EACH visible mark (`? 0.20` and `1.20`),
+    // resetting target between taps, verifying selected source text in view, separate #todo and bell actions, and server cleanup
+    let phoneAskRefusedDeletes = 0
+    const phoneAskCreatedIds = new Set<string>()
+    const phoneAskLine = '#bl_phone_ask Will the permit arrive? #todo (ask:0.20,swing:1.20)'
+    const phoneAskPrefix = '#bl_phone_ask Will the permit arrive? #todo'
+    await page.evaluate(line => void window._create(line), phoneAskLine)
+    await expect.poll(() => savedId(page, '#bl_phone_ask'), { timeout: 30_000 }).toBeTruthy()
+    const phoneAskSid = (await savedId(page, '#bl_phone_ask'))!
+    phoneAskCreatedIds.add(phoneAskSid)
+    const phoneAskId = (await page.evaluate(() => window._item('#bl_phone_ask', true)?.id ?? null))!
+    try {
+      phoneAskCreatedIds.add('e2e-phone-ask-store')
+      await writeStore(
+        'e2e-phone-ask-store',
+        `global_store_${phoneAskSid}`,
+        { _agent: { state: { held: 'owner', reason: 'question', epoch: 1, rev: 2, surfaced: 1, updated: Date.now() } } },
+        BIN_USER,
+        BIN_SECRET,
+      )
+      const phoneAskRow = page.locator(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${phoneAskId}"]`)
+      const phoneAskPill = phoneAskRow.locator('mark.score.ask')
+      const phoneAskSwing = phoneAskRow.locator('mark.score.swing')
+      const phoneAskBell = phoneAskRow.locator('mark.waits')
+      await expect(phoneAskPill, 'phone ask value pill shows ? 0.20').toHaveText('? 0.20', { timeout: 15_000 })
+      await expect(phoneAskPill).toHaveAttribute('title', 'Question, value of knowing 0.20 points')
+      await expect(phoneAskPill).toHaveAccessibleName('Question, value of knowing 0.20 points')
+      await expect(phoneAskSwing, 'phone ask swing pill shows 1.20').toHaveText('1.20', { timeout: 15_000 })
+      await expect(phoneAskSwing).toHaveAttribute('title', 'Swing 1.20 points')
+      await expect(phoneAskSwing).toHaveAccessibleName('Swing 1.20 points')
+      await expect(phoneAskBell, 'phone ask row shows question bell').toHaveText('question', { timeout: 15_000 })
+      const phone2Id = (await page.evaluate(() => window._item('#bl_phone_2', true)?.id ?? null))!
+      const verifyPhoneAskSelected = async (message: string) => {
+        await phoneWaitSelected('#bl_phone_ask', phoneAskId, message)
+        await expect.poll(
+          () => page.evaluate(id => {
+            const target = document.querySelector('.container.target') as HTMLElement | null
+            if (!target || target.getAttribute('data-item-id') !== id) return null
+            const sel = target.getAttribute('data-selection') ?? ''
+            const [s, e] = sel.split(',').map(Number)
+            const raw = (window._item('#bl_phone_ask', true) as any)?.text ?? ''
+            const p = document.querySelector(`#super-container-${id} .item > .content > p`) as HTMLElement | null
+            if (!p) return null
+            const r = p.getBoundingClientRect()
+            const text = (p.textContent ?? '').replace(/\s+/g, ' ').trim()
+            return {
+              slice: Number.isFinite(s) && Number.isFinite(e) ? raw.slice(s, e) : null,
+              hasFullLine: text === 'bl_phone_ask Will the permit arrive? todo (ask:0.20,swing:1.20)',
+              inView: r.width > 0 && r.height > 0 && r.left >= -0.5 && r.right <= window.innerWidth + 0.5 && r.top >= 0 && r.bottom <= window.innerHeight + 0.5,
+            }
+          }, phoneAskId),
+          { message: `${message} (source slice & in view)`, timeout: 5_000 },
+        ).toEqual({ slice: phoneAskPrefix, hasFullLine: true, inView: true })
+      }
+      await phoneAskRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
+      await phoneAskPill.tap({ timeout: 5_000 })
+      await verifyPhoneAskSelected('real .tap() on phone ask pill selects #bl_phone_ask')
+      await phoneResetTarget('#bl_phone_2', phone2Id)
+      await phoneAskRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
+      await phoneAskSwing.tap({ timeout: 5_000 })
+      await verifyPhoneAskSelected('real .tap() on phone swing pill selects #bl_phone_ask')
+      await phoneAskRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
+      await phoneAskRow.locator('mark', { hasText: /^#todo$/ }).tap({ timeout: 5_000 })
+      await expect.poll(phoneBoxNow, { message: 'real .tap() on #todo tag keeps tag action on phone ask row', timeout: 5_000 }).toBe('#todo')
+      await phoneAskRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
+      await phoneAskBell.tap({ timeout: 5_000 })
+      await expect(phoneAskBell, 'real .tap() on bell keeps bell clear action on phone ask row').toHaveCount(0, { timeout: 10_000 })
+    } finally {
+      await userSet(page, '')
+      await expect
+        .poll(() => page.evaluate(() => window.__items.every((item: any) => item.savedId && !item.saving && !item.saveTask && !item.unackedWrites?.length)), { timeout: 30_000 })
+        .toBe(true)
+      await page.evaluate(id => window._item('id:' + id, true)?.delete(false), phoneAskId)
+      const phoneServerCleared = async () => {
+        const localGone = await page.evaluate(id => window._item('id:' + id, true) == null, phoneAskId)
+        if (!localGone) return false
+        const snaps = await Promise.all([...phoneAskCreatedIds].map(id => firestore().collection('items').doc(id).get()))
+        return snaps.every(s => !s.exists)
+      }
+      await expect.poll(phoneServerCleared, { timeout: 10_000 }).toBe(true).catch(() => {})
+      for (const id of phoneAskCreatedIds) {
+        try {
+          const ref = firestore().collection('items').doc(id)
+          if ((await ref.get()).exists) await ref.delete()
+        } catch {
+          phoneAskRefusedDeletes++
+        }
+      }
+      await expect.poll(phoneServerCleared, { message: 'phone ask fixture and store removed locally and on server', timeout: 15_000 }).toBe(true)
+    }
+    expect(phoneAskRefusedDeletes, 'no server-side cleanup delete refused for phone ask fixture').toBe(0)
 
     // Maximum 10-button selection on phone (belled saved todo + history + second window peer):
     // 10 buttons (406 px) exceed 390 px and 375 px viewports, so `dnd` drops first while all 9

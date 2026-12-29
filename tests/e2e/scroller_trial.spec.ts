@@ -1124,6 +1124,64 @@ test('tasks fixture (Body -> Page -> Body): physical scroll owner, 250 ms save, 
     await expect.poll(() => mindbox(page).inputValue(), { message: 'j walks from #tr_b down to bare #tr_a in Page layout', timeout: 5_000 }).toBe('#tr_a')
     await page.keyboard.press('k')
     await expect.poll(() => mindbox(page).inputValue(), { message: 'k walks back from bare #tr_a up to #tr_b in Page layout', timeout: 5_000 }).toBe('#tr_b')
+    // Page-layout ask vs weighted decision (exact 900 tie flipped by editing ONLY the ask),
+    // verifying selected item ID, j/k navigation controlled by the scored copy, and restore before unsnoozing
+    expect(await page.evaluate(() => window._scroller_mode), 'Page mode still active for snoozed ask vs decision').toBe('page')
+    const [trALocalId, trBLocalId] = await page.evaluate(() => [
+      window._item('#tr_a', true)?.id ?? null,
+      window._item('#tr_b', true)?.id ?? null,
+    ])
+    const targetItemId = () => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-item-id') ?? null)
+    const expectSelected = async (name: string, id: string, msg: string) => {
+      await expect.poll(() => mindbox(page).inputValue(), { message: msg, timeout: 5_000 }).toBe(name)
+      await expect.poll(targetItemId, { message: `${msg} (target id)`, timeout: 5_000 }).toBe(id)
+    }
+    await page.evaluate(() => {
+      ;(window._item('#tr_b', true) as any).write('#tr_b (stake:0.60,odds:15%) #decision\n#todo second standing todo item', '')
+      ;(window._item('#tr_a', true) as any).write('#tr_a (ask:0.09,swing:0.50)\n#todo first standing todo item', '')
+    })
+    await expect.poll(scoredOrderPage, { message: 'Page 0.60@15% #tr_b beats 0.09/0.50 ask #tr_a at 900 tie', timeout: 15_000 }).toEqual(['#tr_b', '#tr_a'])
+    expect(
+      await page.evaluate(() => {
+        const ws = [...document.querySelectorAll('.todoer-widget')]
+        const idsIn = (i: number) => [...ws[i]!.querySelectorAll('.list > .list-item-container[data-id]')].map(el => window._item(el.getAttribute('data-id')!, true)?.name ?? null)
+        return { main: idsIn(0).filter(n => n === '#tr_a' || n === '#tr_b'), del: idsIn(1).filter(n => n === '#tr_a' || n === '#tr_b'), scored: idsIn(2) }
+      }),
+      'scored widget is the sole mounted copy holding #tr_a and #tr_b so _row_sequence follows scored order',
+    ).toEqual({ main: [], del: [], scored: ['#tr_b', '#tr_a'] })
+    const snzAskA = snzRowA.locator('mark.score.ask')
+    const snzSwingA = snzRowA.locator('mark.score.swing')
+    await expect(snzAskA, 'snoozed Page #tr_a shows ? 0.09 ask mark').toBeVisible()
+    await expect(snzAskA).toHaveText('? 0.09')
+    await expect(snzAskA).toHaveAttribute('title', 'Question, value of knowing 0.09 points')
+    await expect(snzAskA).toHaveAccessibleName('Question, value of knowing 0.09 points')
+    await expect(snzSwingA, 'snoozed Page #tr_a shows 0.50 swing mark').toBeVisible()
+    await expect(snzSwingA).toHaveText('0.50')
+    await expect(snzSwingA).toHaveAttribute('title', 'Swing 0.50 points')
+    await expect(snzSwingA).toHaveAccessibleName('Swing 0.50 points')
+    await expectSelected('#tr_b', trBLocalId!, '#tr_b stays selected before ask flip in Page layout')
+    await page.keyboard.press('j')
+    await expectSelected('#tr_a', trALocalId!, 'j walks from 0.60@15% #tr_b down to 0.09/0.50 ask #tr_a')
+    await page.keyboard.press('k')
+    await expectSelected('#tr_b', trBLocalId!, 'k walks back from 0.09/0.50 ask #tr_a up to #tr_b')
+    // Flip order by editing ONLY the ask (#tr_a swing 0.50 -> 0.70 beats 0.60@15% at 900 tie)
+    await page.evaluate(() => {
+      ;(window._item('#tr_a', true) as any).write('#tr_a (ask:0.09,swing:0.70)\n#todo first standing todo item', '')
+    })
+    await expect.poll(scoredOrderPage, { message: 'Page 0.09/0.70 ask #tr_a overtakes 0.60@15% #tr_b by editing only the ask', timeout: 15_000 }).toEqual(['#tr_a', '#tr_b'])
+    await expect(snzSwingA).toHaveText('0.70')
+    await expect(snzSwingA).toHaveAttribute('title', 'Swing 0.70 points')
+    await expect(snzSwingA).toHaveAccessibleName('Swing 0.70 points')
+    await expectSelected('#tr_b', trBLocalId!, '#tr_b retains selection after ask flip in Page layout')
+    await page.keyboard.press('k')
+    await expectSelected('#tr_a', trALocalId!, 'k walks from #tr_b up to newly first 0.09/0.70 ask #tr_a')
+    await page.keyboard.press('j')
+    await expectSelected('#tr_b', trBLocalId!, 'j walks back from 0.09/0.70 ask #tr_a down to #tr_b')
+    // Restore bare #tr_a before unsnoozing so main-list decision glyph check stays unchanged
+    await page.evaluate(() => {
+      ;(window._item('#tr_a', true) as any).write('#tr_a #decision\n#todo first standing todo item', '')
+    })
+    await expect.poll(scoredOrderPage, { message: 'restored bare #tr_a drops behind #tr_b before unsnoozing', timeout: 15_000 }).toEqual(['#tr_b', '#tr_a'])
     await waitAllSaved(page)
     await page.evaluate(() => {
       ;(window as any).MindBox.set('')

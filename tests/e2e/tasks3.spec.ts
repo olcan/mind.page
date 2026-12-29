@@ -2154,19 +2154,130 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
     // Click each of the two marks on #sc_pos (stake mark and odds mark) and the mark on #sc_target
     const waitSelectedTarget = async (name: string, id: string) => {
       await expect.poll(() => page.evaluate(() => (window as any).MindBox.get()), { timeout: 10_000 }).toBe(name)
-      await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-item-id') ?? null), { timeout: 10_000 }).toBe(id)
-      await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-selection') ?? null), { timeout: 10_000 }).toBeTruthy()
+      await expect.poll(
+        () => page.evaluate(tid => {
+          const t = document.querySelector('.container.target')
+          return !!t && t.getAttribute('data-item-id') === tid && !!t.getAttribute('data-selection')
+        }, id),
+        { timeout: 10_000 },
+      ).toBe(true)
     }
-    await userSet(page, '#sc_quoted')
-    await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-item-id') ?? null), { timeout: 10_000 }).toBe(quotedId)
+    const resetToQuoted = async () => {
+      await userSet(page, '#sc_quoted')
+      await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-item-id') ?? null), { timeout: 10_000 }).toBe(quotedId)
+    }
+    await resetToQuoted()
     await rowMark(posId, 'mark.score.decision', snzScoredWidget).click()
     await waitSelectedTarget('#sc_pos', posId)
-    await userSet(page, '#sc_quoted')
-    await expect.poll(() => page.evaluate(() => document.querySelector('.container.target')?.getAttribute('data-item-id') ?? null), { timeout: 10_000 }).toBe(quotedId)
+    await resetToQuoted()
     await rowMark(posId, 'mark.score:not(.decision)', snzScoredWidget).click()
     await waitSelectedTarget('#sc_pos', posId)
     await rowMark(targetId, 'mark.score.decision', snzScoredWidget).click()
     await waitSelectedTarget('#sc_target', targetId)
+
+    // Someday question `(ask:V,swing:S)` in Body layout via remote edits on exact Someday `#sc_zero`:
+    // ordinary prefix (moves to scored:false), complete zero-value pair (moves first among scored:true,
+    // stays once at end of mixed, shows both marks in both copies, real mark clicks select raw source,
+    // height stable, time-only target badge), then malformed pair (returns to scored:false)
+    expect(
+      await page.evaluate(() => [(window as any)._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
+      'old Body layout still active before ask checks',
+    ).toEqual(['body', null])
+
+    const writeRemoteZero = async (line: string) => {
+      await page2.evaluate(l => {
+        ;(window._item('#sc_zero') as any).write(l, '')
+      }, line)
+      await expect.poll(() => page.evaluate(() => (window._item('#sc_zero', true) as any)?.text), { timeout: 15_000 }).toBe(line)
+    }
+    const zeroMeta = page.locator(`#super-container-${zeroId} > .item-meta`)
+    const zeroPlainPrefix = '#sc_zero Will the permit arrive? #todo'
+    const zeroAskPrefix = '#sc_zero Will the permit arrive? #todo (ask:0,swing:1.20)'
+    const zeroBadPrefix = '#sc_zero Will the permit arrive? #todo (ask:0.20)'
+
+    await writeRemoteZero(zeroPlainPrefix)
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'ordinary prefix #sc_zero leaves scored:true live', timeout: 15_000 }).toEqual([negId, targetId, posId])
+    await expect.poll(() => rowIdsOf(snzUnscoredWidget), { message: 'ordinary prefix #sc_zero moves into scored:false live', timeout: 15_000 }).toEqual([unscSnzId, zeroId])
+    await expect.poll(() => rowIdsOf(snzAllWidget).then(ids => [ids.filter(i => i === zeroId).length, ids[ids.length - 1]]), { message: 'ordinary prefix #sc_zero stays once at end of mixed', timeout: 15_000 }).toEqual([1, zeroId])
+    await userSet(page, `#sc_zero id:${belowId}`)
+    await expect(page.locator(`#super-container-${zeroId}`)).toBeVisible({ timeout: 15_000 })
+    await expect(page.locator(`#super-container-${belowId}`)).toBeVisible({ timeout: 15_000 })
+    await expect(zeroMeta, 'ordinary Someday #sc_zero target badge is time-only someday').toHaveText('someday', { timeout: 15_000 })
+    const zeroGeoBefore = await measureTargetGeometry(page, zeroId, belowId)
+
+    await writeRemoteZero(zeroAskPrefix)
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'Someday zero-value ask #sc_zero moves first among scored:true (above dated rows)', timeout: 15_000 }).toEqual([zeroId, negId, targetId, posId])
+    await expect.poll(() => rowIdsOf(snzUnscoredWidget), { message: 'Someday zero-value ask #sc_zero leaves scored:false live', timeout: 15_000 }).toEqual([unscSnzId])
+    await expect.poll(() => rowIdsOf(snzAllWidget).then(ids => [ids.filter(i => i === zeroId).length, ids[ids.length - 1]]), { message: 'Someday zero-value ask #sc_zero stays once at end of mixed', timeout: 15_000 }).toEqual([1, zeroId])
+    for (const w of [snzScoredWidget, snzAllWidget]) {
+      const pills = w.locator(`.list-item-container[data-id="${zeroId}"] mark.score`)
+      await expect(pills, 'ask row renders two .score marks in both copies').toHaveCount(2)
+      const askPill = pills.nth(0)
+      const swingPill = pills.nth(1)
+      await expect(askPill).toHaveClass(/\bask\b/)
+      await expect(askPill).toBeVisible()
+      await expect(askPill).toHaveText('? 0.00')
+      await expect(askPill).toHaveAttribute('title', 'Question, value of knowing 0.00 points')
+      await expect(askPill).toHaveAccessibleName('Question, value of knowing 0.00 points')
+      await expect(swingPill).toHaveClass(/\bswing\b/)
+      await expect(swingPill).toBeVisible()
+      await expect(swingPill).toHaveText('1.20')
+      await expect(swingPill).toHaveAttribute('title', 'Swing 1.20 points')
+      await expect(swingPill).toHaveAccessibleName('Swing 1.20 points')
+      const styleAndWords = await w.locator(`.list-item-container[data-id="${zeroId}"] .list-item`).evaluate(row => {
+        const askEl = row.querySelector('mark.score.ask') as HTMLElement
+        const swEl = row.querySelector('mark.score.swing') as HTMLElement
+        return {
+          rtl: row.classList.contains('rtl'),
+          askColor: getComputedStyle(askEl).color,
+          swingColor: getComputedStyle(swEl).color,
+          text: (row.textContent ?? '').replace(/\s+/g, ' '),
+        }
+      })
+      expect(styleAndWords.rtl, 'prefix ask row keeps rtl layout').toBe(true)
+      expect(styleAndWords.askColor, 'ask mark uses teal foreground').toBe('rgb(112, 214, 224)')
+      expect(styleAndWords.swingColor, 'swing mark uses quieter grey foreground').toBe('rgb(144, 144, 144)')
+      expect(styleAndWords.text).toContain('Will the permit arrive?')
+      expect(styleAndWords.text).not.toMatch(/ask:|swing:/)
+    }
+    await expect(zeroMeta, 'Someday ask target badge stays time-only someday (no mirror)').toHaveText('someday', { timeout: 15_000 })
+    expect(await measureTargetGeometry(page, zeroId, belowId), 'Someday ask keeps item height and below item unchanged').toEqual(zeroGeoBefore)
+
+    const waitSelectedZeroSource = async () => {
+      await waitSelectedTarget('#sc_zero', zeroId)
+      const picked = await page.evaluate(() => {
+        const sel = document.querySelector('.container.target')?.getAttribute('data-selection') ?? ''
+        const [s, e] = sel.split(',').map(Number)
+        const raw = (window._item('#sc_zero', true) as any)?.text ?? ''
+        return { raw, slice: Number.isFinite(s) && Number.isFinite(e) ? raw.slice(s, e) : null }
+      })
+      expect(picked, 'clicking ask or swing mark selects raw prefix source while keeping raw pair intact').toEqual({
+        raw: zeroAskPrefix,
+        slice: zeroPlainPrefix,
+      })
+    }
+    for (const [copy, sel] of [
+      [snzScoredWidget, 'mark.score.ask'],
+      [snzScoredWidget, 'mark.score.swing'],
+      [snzAllWidget, 'mark.score.ask'],
+    ] as const) {
+      await resetToQuoted()
+      await rowMark(zeroId, sel, copy).click()
+      await waitSelectedZeroSource()
+    }
+
+    await userSet(page, `#sc_zero id:${belowId}`)
+    await expect(page.locator(`#super-container-${zeroId}`)).toBeVisible({ timeout: 15_000 })
+    await expect(page.locator(`#super-container-${belowId}`)).toBeVisible({ timeout: 15_000 })
+    await writeRemoteZero(zeroBadPrefix)
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'malformed ask #sc_zero leaves scored:true live', timeout: 15_000 }).toEqual([negId, targetId, posId])
+    await expect.poll(() => rowIdsOf(snzUnscoredWidget), { message: 'malformed ask #sc_zero returns to scored:false live', timeout: 15_000 }).toEqual([unscSnzId, zeroId])
+    await expect.poll(() => rowIdsOf(snzAllWidget).then(ids => [ids.filter(i => i === zeroId).length, ids[ids.length - 1]]), { message: 'malformed ask #sc_zero stays once at end of mixed', timeout: 15_000 }).toEqual([1, zeroId])
+    for (const w of [snzUnscoredWidget, snzAllWidget]) {
+      await expect(w.locator(`.list-item-container[data-id="${zeroId}"] mark.score`), 'malformed ask drops both score marks').toHaveCount(0)
+    }
+    await expect(zeroMeta, 'malformed Someday ask target badge stays time-only someday').toHaveText('someday', { timeout: 15_000 })
+    expect(await measureTargetGeometry(page, zeroId, belowId), 'malformed Someday ask keeps height unchanged').toEqual(zeroGeoBefore)
 
     await page2.close()
     expect(errors, 'no console errors or pageerrors in scored todos row').toEqual([])
