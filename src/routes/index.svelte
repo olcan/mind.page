@@ -585,6 +585,7 @@
     window['_page_top'] = pageTop
     window['_scroller'] = () => scroller
     window['_scroller_mode'] = pageScrollMode ? 'page' : 'body'
+    window['_body_row_anchor_ready'] = bodyRowAnchorReady
     Object.defineProperty(window, '_reader_scroll_seq', { get: () => readerScrollSeq, configurable: true })
     Object.defineProperty(window, '_last_reader_scroll_time', { get: () => lastReaderScrollTime, configurable: true })
     if (pageScrollMode) {
@@ -3909,9 +3910,80 @@
         },
         { capture: true, passive: true }
       )
+    if (!pageScrollMode) {
+      const passiveCap = { capture: true, passive: true }
+      const onRowAnchorTouch = (e: TouchEvent) => {
+        rowAnchorTouches = e.touches?.length ?? 0
+        rowAnchorTouchTime = Date.now()
+      }
+      const clearRowAnchorContacts = () => {
+        rowAnchorTouches = 0
+        rowAnchorPointers.clear()
+      }
+      for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel'])
+        window.addEventListener(type, onRowAnchorTouch, passiveCap)
+      window.addEventListener(
+        'pointerdown',
+        (e: PointerEvent) => {
+          if (typeof e.pointerId === 'number') rowAnchorPointers.add(e.pointerId)
+          rowAnchorInputTime = Date.now()
+        },
+        passiveCap
+      )
+      for (const type of ['pointerup', 'pointercancel'])
+        window.addEventListener(
+          type,
+          (e: PointerEvent) => {
+            if (typeof e.pointerId === 'number') rowAnchorPointers.delete(e.pointerId)
+            rowAnchorInputTime = Date.now()
+          },
+          passiveCap
+        )
+      window.addEventListener('keydown', () => { rowAnchorInputTime = Date.now() }, passiveCap)
+      window.addEventListener('blur', e => { if (e.target === window) clearRowAnchorContacts() }, passiveCap)
+      window.addEventListener('pagehide', clearRowAnchorContacts, passiveCap)
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState !== 'visible') clearRowAnchorContacts()
+      }, passiveCap)
+    }
     window['_user_input'] = userInput
     window['_carry_input'] = carryInput
     window['_carry_channel_input'] = carryChannelInput
+  }
+  let rowAnchorTouches = 0
+  let rowAnchorTouchTime = 0
+  const rowAnchorPointers = new Set<number>()
+  let rowAnchorInputTime = 0
+  function bodyRowAnchorReady(): boolean {
+    if (pageScrollMode || scroller !== document.body || document.visibilityState !== 'visible') return false
+    if (rowAnchorTouches > 0 || rowAnchorPointers.size > 0) return false
+    const now = Date.now()
+    if (
+      now - rowAnchorTouchTime < 500 ||
+      now - rowAnchorInputTime < 500 ||
+      now - lastReaderScrollTime < 500 ||
+      now - lastScrollTime < 500 ||
+      now - lastEditTime < 500 ||
+      now - lastResizeTime < 500
+    ) return false
+    if (
+      !initialized || !processed || !rendered || !headerScrolled ||
+      loadingVisible || renderingVisibleItems || disableScrollingOnLayout ||
+      modal?.visible() || deleteConfirmPending ||
+      signingIn || signInRecovery || nativeSignIn !== null || nativeSignInPhase !== null ||
+      signingOut || signedOut || reloading || reloading_after_restore || nativeNeedsReload ||
+      isNativeGuarded() || pageRecovering() || !!recoveryPrompt || clearingFirestoreCache ||
+      firestore_shutdown_prompted || ingressStopped || !!(window as unknown as RelayWindowLike)._notification_account_left ||
+      historyOffEntry() || scrollBackPending || popStateScrollPending || skipScrollForPopState || scrollToTopOnPopState ||
+      historyUpdatePending || pendingHistory.hasPending() || !!stopPending || stopWork.length > 0 ||
+      editorChangePending || launchQueryPending || launchQueryKept || !!collapsedToggle ||
+      editingItems.length > 0 || focusedItem >= 0 ||
+      !(totalItemHeight > 0) || !(lastDocumentWidth > 0) ||
+      !(appliedZoom > 0) || (zoom?.text ?? '') !== lastAppliedZoom || Math.abs((zoom?.factor ?? 1) - appliedZoom) >= 0.001
+    ) return false
+    if (document.getElementById(SCROLLER_CHOOSER_ID)) return false
+    if (getDocumentWidth() !== lastDocumentWidth) return false
+    return !items.some(item => item.editing || item.composing)
   }
   // THE LAUNCH'S QUERY (reviews 0 and 1 of phantom_steps, blocker 3): a non-empty address has its query applied
   // after the welcome and the frames that follow initialization, and the page shows its first view until then
