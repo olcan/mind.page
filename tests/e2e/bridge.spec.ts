@@ -6829,28 +6829,477 @@ test('clicking a command link with MindBox focused keeps the link in view across
   const modal = page.locator('.modal')
   const linkSelector = (cmd: string) =>
     `.column:not(.hidden) .super-container:not(.hidden) code.command-link[data-command-link="${cmd}"]`
-  const measure = (cmd: string) =>
-    page.evaluate(sel => {
-      const link = document.querySelector(sel) as HTMLElement | null
-      const box = document.getElementById('textarea-mindbox') as HTMLElement | null
-      const rect = link?.getBoundingClientRect() ?? null
-      const boxRect = box?.getBoundingClientRect() ?? null
-      const ae = document.activeElement as HTMLElement | null
-      return {
-        linkTop: rect ? Math.round(rect.top * 100) / 100 : null,
-        mindboxBottom: boxRect ? Math.round(boxRect.bottom * 100) / 100 : null,
-        active: ae ? `${ae.tagName}${ae.id ? '#' + ae.id : ''}` : null,
+  type ScrollSnapshot = {
+    winX: number
+    winY: number
+    docX: number | null
+    docY: number | null
+    bodyX: number | null
+    bodyY: number | null
+    scrollerX?: number
+    scrollerY?: number
+  }
+  type ViewportSnapshot = {
+    innerW: number
+    innerH: number
+    vv: {
+      w: number
+      h: number
+      offX: number
+      offY: number
+      pageX: number
+      pageY: number
+      scale: number
+    } | null
+  }
+  type RecordedEvent =
+    | { kind: 'scroll'; dt: number; source: string; target: string; pos: ScrollSnapshot }
+    | { kind: 'focusin' | 'focusout'; dt: number; target: string; related: string; active: string }
+    | { kind: 'resize'; dt: number; source: 'window' | 'visualViewport'; viewport: ViewportSnapshot }
+    | {
+        kind: 'layout-shift'
+        dt: number
+        startDt: number
+        value: number
+        hadRecentInput: boolean
+        sources: Array<{ node: string; prevX: number | null; prevY: number | null; currX: number | null; currY: number | null }>
       }
-    }, linkSelector(cmd))
+  type CommandClickRecording = {
+    sizeLabel: string
+    mode: string
+    scroller: string
+    origin: 'click' | 'install'
+    clickDelayMs: number | null
+    startDt: number
+    endMs: number
+    layoutShiftSupported: boolean
+    initPos: ScrollSnapshot
+    initViewport: ViewportSnapshot
+    initActive: string
+    entries: RecordedEvent[]
+    dropped: number
+    drainError: string | null
+  }
+  type MeasureSample = {
+    linkTop: number | null
+    mindboxBottom: number | null
+    active: string | null
+    t: number
+    bodyScrollLeft: number | null
+    bodyScrollTop: number | null
+  }
+  type MeasureResult = MeasureSample & {
+    recording?: CommandClickRecording | null
+    recordingError?: string | null
+  }
+  type MeasureMode = { mode: 'plain' } | { mode: 'start'; sizeLabel: string } | { mode: 'finish' }
+  const measure = (cmd: string, recMode: MeasureMode = { mode: 'plain' }): Promise<MeasureResult> =>
+    page.evaluate(
+      ({ sel, mode }) => {
+        const w = window as any
+        const r2 = (n: number) => Math.round(n * 100) / 100
+        const link = document.querySelector(sel) as HTMLElement | null
+        const box = document.getElementById('textarea-mindbox') as HTMLElement | null
+        const rect = link?.getBoundingClientRect() ?? null
+        const boxRect = box?.getBoundingClientRect() ?? null
+        const ae = document.activeElement as HTMLElement | null
+        const body = document.body
+        const rawT = performance.now()
+        const sample: MeasureSample = {
+          linkTop: rect ? r2(rect.top) : null,
+          mindboxBottom: boxRect ? r2(boxRect.bottom) : null,
+          active: ae ? `${ae.tagName}${ae.id ? '#' + ae.id : ''}` : null,
+          t: r2(rawT),
+          bodyScrollLeft: body ? r2(body.scrollLeft) : null,
+          bodyScrollTop: body ? r2(body.scrollTop) : null,
+        }
+
+        if (mode.mode === 'plain') return sample
+
+        if (mode.mode === 'finish') {
+          let recording: CommandClickRecording | null = null
+          let recordingError: string | null = null
+          try {
+            const rec = w.__e2e_cmd_scroll_rec as { stop: (finishT?: number) => CommandClickRecording } | undefined
+            if (rec) recording = rec.stop(rawT)
+            else recordingError = 'recorder was not armed'
+          } catch (err) {
+            delete w.__e2e_cmd_scroll_rec
+            recordingError = String((err as Error)?.message ?? err)
+          }
+          return { ...sample, recording, recordingError }
+        }
+
+        if (w.__e2e_cmd_scroll_rec) {
+          try {
+            w.__e2e_cmd_scroll_rec.stop()
+          } catch {
+            delete w.__e2e_cmd_scroll_rec
+          }
+        }
+
+        const MAX_ENTRIES = 200
+        const describeNode = (node: EventTarget | null | undefined): string => {
+          if (!node) return 'null'
+          if (node === window) return 'WINDOW'
+          if (node === document) return 'DOCUMENT'
+          if (node instanceof Element) return `${node.tagName}${node.id ? `#${node.id}` : ''}`
+          return 'NODE'
+        }
+        const appScroller = (w._scroller?.() as HTMLElement | null | undefined) ?? null
+        const readScroll = (): ScrollSnapshot => {
+          const docEl = document.scrollingElement ?? document.documentElement
+          const b = document.body
+          const snap: ScrollSnapshot = {
+            winX: r2(window.scrollX),
+            winY: r2(window.scrollY),
+            docX: docEl ? r2(docEl.scrollLeft) : null,
+            docY: docEl ? r2(docEl.scrollTop) : null,
+            bodyX: b ? r2(b.scrollLeft) : null,
+            bodyY: b ? r2(b.scrollTop) : null,
+          }
+          if (appScroller && appScroller !== b && appScroller !== docEl) {
+            snap.scrollerX = r2(appScroller.scrollLeft)
+            snap.scrollerY = r2(appScroller.scrollTop)
+          }
+          return snap
+        }
+        const readViewport = (): ViewportSnapshot => {
+          const vv = window.visualViewport
+          return {
+            innerW: window.innerWidth,
+            innerH: window.innerHeight,
+            vv: vv
+              ? {
+                  w: r2(vv.width),
+                  h: r2(vv.height),
+                  offX: r2(vv.offsetLeft),
+                  offY: r2(vv.offsetTop),
+                  pageX: r2(vv.pageLeft),
+                  pageY: r2(vv.pageTop),
+                  scale: r2(vv.scale),
+                }
+              : null,
+          }
+        }
+
+        type RawEntry =
+          | { kind: 'scroll'; t: number; source: string; target: string; pos: ScrollSnapshot }
+          | { kind: 'focusin' | 'focusout'; t: number; target: string; related: string; active: string }
+          | { kind: 'resize'; t: number; source: 'window' | 'visualViewport'; viewport: ViewportSnapshot }
+          | {
+              kind: 'layout-shift'
+              t: number
+              startTime: number
+              value: number
+              hadRecentInput: boolean
+              sources: Array<{ node: string; prevX: number | null; prevY: number | null; currX: number | null; currY: number | null }>
+            }
+
+        const rawEntries: RawEntry[] = []
+        let dropped = 0
+        const installT = rawT
+        let clickT: number | null = null
+        const initPos = readScroll()
+        const initViewport = readViewport()
+        const initActive = describeNode(ae)
+        const cleanups: Array<() => void> = []
+        let layoutObserver: PerformanceObserver | null = null
+        let layoutShiftSupported = false
+
+        type LayoutShiftSourceLike = { node?: Node | null; previousRect?: DOMRectReadOnly; currentRect?: DOMRectReadOnly }
+        type LayoutShiftEntryLike = PerformanceEntry & {
+          value?: number
+          hadRecentInput?: boolean
+          sources?: ReadonlyArray<LayoutShiftSourceLike>
+        }
+        const recordLayoutShifts = (list: ReadonlyArray<PerformanceEntry>) => {
+          const now = performance.now()
+          for (const raw of list) {
+            if (rawEntries.length >= MAX_ENTRIES) {
+              dropped++
+              continue
+            }
+            const entry = raw as LayoutShiftEntryLike
+            const sources = Array.isArray(entry.sources)
+              ? entry.sources.slice(0, 5).map(src => ({
+                  node: describeNode(src.node ?? null),
+                  prevX: src.previousRect ? r2(src.previousRect.left) : null,
+                  prevY: src.previousRect ? r2(src.previousRect.top) : null,
+                  currX: src.currentRect ? r2(src.currentRect.left) : null,
+                  currY: src.currentRect ? r2(src.currentRect.top) : null,
+                }))
+              : []
+            rawEntries.push({
+              kind: 'layout-shift',
+              t: now,
+              startTime: entry.startTime,
+              value: Math.round((entry.value ?? 0) * 10000) / 10000,
+              hadRecentInput: Boolean(entry.hadRecentInput),
+              sources,
+            })
+          }
+        }
+
+        try {
+          const onClickClock = () => {
+            if (clickT === null) clickT = performance.now()
+          }
+          window.addEventListener('click', onClickClock, { capture: true, passive: true, once: true })
+          cleanups.push(() => window.removeEventListener('click', onClickClock, true))
+
+          const scrollTargets: Array<{ target: EventTarget; name: string }> = [
+            { target: document, name: 'document' },
+            { target: window, name: 'window' },
+          ]
+          const addScrollTarget = (target: EventTarget | null | undefined, name: string) => {
+            if (!target) return
+            const existing = scrollTargets.find(item => item.target === target)
+            if (existing) {
+              existing.name = `${existing.name}+${name}`
+              return
+            }
+            scrollTargets.push({ target, name })
+          }
+          addScrollTarget(document.body, 'body')
+          addScrollTarget(appScroller, 'scroller')
+          for (const item of scrollTargets) {
+            const onScroll = (e: Event) => {
+              if (rawEntries.length >= MAX_ENTRIES) {
+                dropped++
+                return
+              }
+              rawEntries.push({ kind: 'scroll', t: performance.now(), source: item.name, target: describeNode(e.target), pos: readScroll() })
+            }
+            item.target.addEventListener('scroll', onScroll, { passive: true })
+            cleanups.push(() => item.target.removeEventListener('scroll', onScroll))
+          }
+
+          for (const kind of ['focusin', 'focusout'] as const) {
+            const onFocus = (e: Event) => {
+              if (rawEntries.length >= MAX_ENTRIES) {
+                dropped++
+                return
+              }
+              const fe = e as FocusEvent
+              rawEntries.push({
+                kind,
+                t: performance.now(),
+                target: describeNode(fe.target),
+                related: describeNode(fe.relatedTarget),
+                active: describeNode(document.activeElement),
+              })
+            }
+            document.addEventListener(kind, onFocus, { capture: true, passive: true })
+            cleanups.push(() => document.removeEventListener(kind, onFocus, true))
+          }
+
+          const onWindowResize = () => {
+            if (rawEntries.length >= MAX_ENTRIES) {
+              dropped++
+              return
+            }
+            rawEntries.push({ kind: 'resize', t: performance.now(), source: 'window', viewport: readViewport() })
+          }
+          window.addEventListener('resize', onWindowResize, { passive: true })
+          cleanups.push(() => window.removeEventListener('resize', onWindowResize))
+
+          const vv = window.visualViewport
+          if (vv) {
+            const onVvResize = () => {
+              if (rawEntries.length >= MAX_ENTRIES) {
+                dropped++
+                return
+              }
+              rawEntries.push({ kind: 'resize', t: performance.now(), source: 'visualViewport', viewport: readViewport() })
+            }
+            vv.addEventListener('resize', onVvResize, { passive: true })
+            cleanups.push(() => vv.removeEventListener('resize', onVvResize))
+          }
+
+          if (
+            typeof PerformanceObserver === 'function' &&
+            Array.isArray(PerformanceObserver.supportedEntryTypes) &&
+            PerformanceObserver.supportedEntryTypes.includes('layout-shift')
+          ) {
+            try {
+              layoutObserver = new PerformanceObserver(list => recordLayoutShifts(list.getEntries()))
+              layoutObserver.observe({ type: 'layout-shift', buffered: false })
+              layoutShiftSupported = true
+            } catch {
+              layoutObserver = null
+            }
+          }
+        } catch (err) {
+          for (const fn of cleanups.splice(0)) {
+            try {
+              fn()
+            } catch {
+              // best-effort listener cleanup
+            }
+          }
+          ;(layoutObserver as PerformanceObserver | null)?.disconnect()
+          throw err
+        }
+
+        const size = mode.sizeLabel
+        w.__e2e_cmd_scroll_rec = {
+          stop(finishT?: number): CommandClickRecording {
+            delete w.__e2e_cmd_scroll_rec
+            for (const fn of cleanups.splice(0)) {
+              try {
+                fn()
+              } catch {
+                // best-effort listener cleanup
+              }
+            }
+            let drainError: string | null = null
+            if (layoutObserver) {
+              try {
+                const pending = typeof layoutObserver.takeRecords === 'function' ? layoutObserver.takeRecords() : []
+                recordLayoutShifts(pending)
+              } catch (err) {
+                drainError = String((err as Error)?.message ?? err)
+              } finally {
+                layoutObserver.disconnect()
+                layoutObserver = null
+              }
+            }
+            const originT = clickT ?? installT
+            const entries: RecordedEvent[] = rawEntries.map(entry => {
+              const dt = r2(entry.t - originT)
+              if (entry.kind === 'layout-shift') {
+                return {
+                  kind: 'layout-shift',
+                  dt,
+                  startDt: r2(entry.startTime - originT),
+                  value: entry.value,
+                  hadRecentInput: entry.hadRecentInput,
+                  sources: entry.sources,
+                }
+              }
+              if (entry.kind === 'scroll') {
+                return { kind: 'scroll', dt, source: entry.source, target: entry.target, pos: entry.pos }
+              }
+              if (entry.kind === 'resize') {
+                return { kind: 'resize', dt, source: entry.source, viewport: entry.viewport }
+              }
+              return { kind: entry.kind, dt, target: entry.target, related: entry.related, active: entry.active }
+            })
+            return {
+              sizeLabel: size,
+              mode: String(w._scroller_mode ?? 'unknown'),
+              scroller: describeNode(appScroller),
+              origin: clickT !== null ? 'click' : 'install',
+              clickDelayMs: clickT !== null ? r2(clickT - installT) : null,
+              startDt: r2(installT - originT),
+              endMs: r2((finishT ?? performance.now()) - originT),
+              layoutShiftSupported,
+              initPos,
+              initViewport,
+              initActive,
+              entries,
+              dropped,
+              drainError,
+            }
+          },
+        }
+        return sample
+      },
+      { sel: linkSelector(cmd), mode: recMode },
+    )
   const clickAt = async (sel: string) => {
     const box = (await page.locator(sel).boundingBox())!
     await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
   }
-  const assertWithin2px = (actual: number | null, expected: number, msg: string) => {
-    expect(actual, `${msg}: link is still drawn`).not.toBeNull()
-    expect(Math.abs(actual! - expected), `${msg} (got ${actual}, expected ${expected})`).toBeLessThanOrEqual(2)
+  const disarmRecorder = async () => {
+    if (page.isClosed()) return
+    await page
+      .evaluate(() => {
+        const w = window as any
+        try {
+          w.__e2e_cmd_scroll_rec?.stop?.()
+        } catch {
+          delete w.__e2e_cmd_scroll_rec
+        }
+      })
+      .catch(() => null)
   }
-  const placeAndFocus = async (cmd: string, label: string) => {
+  const fmtSignedMs = (ms: number) => `${ms >= 0 ? '+' : ''}${ms.toFixed(2)}ms`
+  const fmtScroll = (p: ScrollSnapshot) => {
+    const parts = [
+      `body=(x:${p.bodyX ?? 'null'},y:${p.bodyY ?? 'null'})`,
+      `doc=(x:${p.docX ?? 'null'},y:${p.docY ?? 'null'})`,
+      `win=(x:${p.winX},y:${p.winY})`,
+    ]
+    if (p.scrollerX !== undefined && p.scrollerY !== undefined) parts.push(`scroller=(x:${p.scrollerX},y:${p.scrollerY})`)
+    return parts.join(' ')
+  }
+  const fmtViewport = (v: ViewportSnapshot) => {
+    const vv = v.vv
+      ? `vv=${v.vv.w}x${v.vv.h} off=(${v.vv.offX},${v.vv.offY}) page=(${v.vv.pageX},${v.vv.pageY}) s=${v.vv.scale}`
+      : 'vv=none'
+    return `inner=${v.innerW}x${v.innerH} ${vv}`
+  }
+  const fmtSample = (label: string, s: MeasureSample, dt?: number | null, extra?: string) => {
+    const dtPart = dt !== undefined && dt !== null ? `(${fmtSignedMs(dt)})` : ''
+    const body = `body=(x:${s.bodyScrollLeft ?? 'null'},y:${s.bodyScrollTop ?? 'null'})`
+    return `  ${label} t=${s.t.toFixed(2)}ms${dtPart} linkTop=${s.linkTop} mindboxBottom=${s.mindboxBottom} ${body} active=${s.active}${extra ? ` | ${extra}` : ''}`
+  }
+  const formatFailureDetail = (sizeLabel: string, before: MeasureSample, after: MeasureResult) => {
+    const rec = after.recording
+    if (!rec) {
+      const reason = after.recordingError ?? 'no recording collected'
+      return [`recording[${sizeLabel}] collection failed: ${reason}`, fmtSample('start', before), fmtSample('finish', after)].join('\n')
+    }
+    const origin = rec.origin === 'click' ? `click(+${rec.clickDelayMs?.toFixed(2) ?? '0.00'}ms)` : 'install'
+    const initExtra = [
+      `doc=(x:${rec.initPos.docX ?? 'null'},y:${rec.initPos.docY ?? 'null'})`,
+      `win=(x:${rec.initPos.winX},y:${rec.initPos.winY})`,
+      ...(rec.initPos.scrollerX !== undefined && rec.initPos.scrollerY !== undefined
+        ? [`scroller=(x:${rec.initPos.scrollerX},y:${rec.initPos.scrollerY})`]
+        : []),
+      fmtViewport(rec.initViewport),
+    ].join(' ')
+    const lines = [
+      `recording[${rec.sizeLabel}] mode=${rec.mode} scroller=${rec.scroller} origin=${origin} end=${fmtSignedMs(rec.endMs)} entries=${rec.entries.length} dropped=${rec.dropped} layoutShift=${rec.layoutShiftSupported ? 'on' : 'off'}${rec.drainError ? ` drainError=${rec.drainError}` : ''}`,
+      fmtSample('start', before, rec.startDt, initExtra),
+    ]
+    if (!rec.entries.length) {
+      lines.push('  (no events recorded)')
+    } else {
+      for (const e of rec.entries) {
+        if (e.kind === 'scroll') {
+          lines.push(`  ${fmtSignedMs(e.dt)} scroll(${e.source} target=${e.target}) ${fmtScroll(e.pos)}`)
+        } else if (e.kind === 'focusin' || e.kind === 'focusout') {
+          lines.push(`  ${fmtSignedMs(e.dt)} ${e.kind} ${e.target} related=${e.related} active=${e.active}`)
+        } else if (e.kind === 'resize') {
+          lines.push(`  ${fmtSignedMs(e.dt)} resize(${e.source}) ${fmtViewport(e.viewport)}`)
+        } else if (e.kind === 'layout-shift') {
+          const srcs = e.sources.map(s => `${s.node}(${s.prevX},${s.prevY}->${s.currX},${s.currY})`).join(',')
+          lines.push(
+            `  ${fmtSignedMs(e.dt)} layout-shift val=${e.value} recentInput=${e.hadRecentInput} start=${fmtSignedMs(e.startDt)}${srcs ? ` sources=[${srcs}]` : ''}`,
+          )
+        }
+      }
+    }
+    lines.push(fmtSample('finish', after, rec.endMs))
+    return lines.join('\n')
+  }
+  const assertWithin2px = (
+    actual: number | null,
+    expected: number,
+    msg: string,
+    evidence?: { sizeLabel: string; before: MeasureSample; after: MeasureResult },
+  ) => {
+    const detail =
+      evidence && !(actual !== null && Math.abs(actual - expected) <= 2)
+        ? `\n${formatFailureDetail(evidence.sizeLabel, evidence.before, evidence.after)}`
+        : ''
+    expect(actual, `${msg}: link is still drawn${detail}`).not.toBeNull()
+    expect(Math.abs(actual! - expected), `${msg} (got ${actual}, expected ${expected})${detail}`).toBeLessThanOrEqual(2)
+  }
+  const placeAndFocus = async (cmd: string, label: string, recordSize?: string) => {
     const sel = linkSelector(cmd)
     await expect(page.locator(sel)).toBeVisible({ timeout: 10_000 })
     await expect
@@ -6880,10 +7329,15 @@ test('clicking a command link with MindBox focused keeps the link in view across
       .toBe(true)
     await focusMindboxInPlace(page)
     await settled(page)
-    const snap = await measure(cmd)
-    expect(snap.linkTop, `${label} premise: link is drawn`).not.toBeNull()
-    expect(snap.mindboxBottom, `${label} premise: MindBox is above the viewport`).toBeLessThan(0)
-    expect(snap.active, `${label} premise: MindBox focused immediately before tap`).toBe('TEXTAREA#textarea-mindbox')
+    const snap = await measure(cmd, recordSize ? { mode: 'start', sizeLabel: recordSize } : { mode: 'plain' })
+    try {
+      expect(snap.linkTop, `${label} premise: link is drawn`).not.toBeNull()
+      expect(snap.mindboxBottom, `${label} premise: MindBox is above the viewport`).toBeLessThan(0)
+      expect(snap.active, `${label} premise: MindBox focused immediately before tap`).toBe('TEXTAREA#textarea-mindbox')
+    } catch (err) {
+      if (recordSize) await disarmRecorder()
+      throw err
+    }
     return snap
   }
   const waitMindSyncStale = async () => {
@@ -6983,13 +7437,17 @@ test('clicking a command link with MindBox focused keeps the link in view across
     let expectedRuns = 0
     const runCases = async (sizeLabel: string) => {
       // 1. Real Cancel: link stays in place and MindBox keeps off-screen focus
-      const cancelBefore = await placeAndFocus(NOOP_CMD, `${sizeLabel} Cancel`)
+      const cancelBefore = await placeAndFocus(NOOP_CMD, `${sizeLabel} Cancel`, sizeLabel)
       await clickAt(linkSelector(NOOP_CMD))
       await expect(modal).toBeVisible({ timeout: 5_000 })
       await expect(modal).toContainText('Run this command?', { timeout: 5_000 })
       await settled(page)
-      const cancelOpen = await measure(NOOP_CMD)
-      assertWithin2px(cancelOpen.linkTop, cancelBefore.linkTop!, `${sizeLabel} Cancel while dialog open`)
+      const cancelOpen = await measure(NOOP_CMD, { mode: 'finish' })
+      assertWithin2px(cancelOpen.linkTop, cancelBefore.linkTop!, `${sizeLabel} Cancel while dialog open`, {
+        sizeLabel,
+        before: cancelBefore,
+        after: cancelOpen,
+      })
       await clickAt('.modal .button.cancel')
       await expect(modal).toBeHidden({ timeout: 5_000 })
       await settled(page)
@@ -7000,13 +7458,17 @@ test('clicking a command link with MindBox focused keeps the link in view across
       expect(await page.evaluate(() => (window as any).__e2e_cmd_scroll_ran), `${sizeLabel} Cancel runs nothing`).toBe(expectedRuns)
 
       // 2. Confirmed command with no layout effect: link stays in place and MindBox keeps focus
-      const runBefore = await placeAndFocus(NOOP_CMD, `${sizeLabel} Run`)
+      const runBefore = await placeAndFocus(NOOP_CMD, `${sizeLabel} Run`, sizeLabel)
       await clickAt(linkSelector(NOOP_CMD))
       await expect(modal).toBeVisible({ timeout: 5_000 })
       await expect(modal).toContainText('Run this command?', { timeout: 5_000 })
       await settled(page)
-      const runOpen = await measure(NOOP_CMD)
-      assertWithin2px(runOpen.linkTop, runBefore.linkTop!, `${sizeLabel} Run while dialog open`)
+      const runOpen = await measure(NOOP_CMD, { mode: 'finish' })
+      assertWithin2px(runOpen.linkTop, runBefore.linkTop!, `${sizeLabel} Run while dialog open`, {
+        sizeLabel,
+        before: runBefore,
+        after: runOpen,
+      })
       await clickAt('.modal .button.confirm')
       await expect(modal).toBeHidden({ timeout: 5_000 })
       expectedRuns++
@@ -7022,13 +7484,17 @@ test('clicking a command link with MindBox focused keeps the link in view across
       // 3. One-tap `/_update mind_sync`: MindBox focus asserted immediately before tap; both the
       //    progress dialog close and the Updated OK close keep the link in place
       await waitMindSyncStale()
-      const tapBefore = await placeAndFocus(UPDATE_CMD, `${sizeLabel} one-tap update`)
+      const tapBefore = await placeAndFocus(UPDATE_CMD, `${sizeLabel} one-tap update`, sizeLabel)
       await clickAt(linkSelector(UPDATE_CMD))
       await expect(modal).toBeVisible({ timeout: 15_000 })
       await expect(modal).toContainText('Updated #mind_sync', { timeout: 15_000 })
       await settled(page)
-      const tapModal = await measure(UPDATE_CMD)
-      assertWithin2px(tapModal.linkTop, tapBefore.linkTop!, `${sizeLabel} one-tap update after progress dialog closes`)
+      const tapModal = await measure(UPDATE_CMD, { mode: 'finish' })
+      assertWithin2px(tapModal.linkTop, tapBefore.linkTop!, `${sizeLabel} one-tap update after progress dialog closes`, {
+        sizeLabel,
+        before: tapBefore,
+        after: tapModal,
+      })
       await clickAt('.modal .button.confirm')
       const skip = modal.locator('.button.cancel', { hasText: 'Skip' })
       await expect.poll(async () => (await modal.isHidden()) || (await skip.isVisible()), { timeout: 5_000 }).toBe(true)
@@ -7055,7 +7521,7 @@ test('clicking a command link with MindBox focused keeps the link in view across
       await waitWritesSettled(page, '#mind_sync')
     }
 
-    // Desktop (1280x800) and phone width (390x844) on the same signed-in page
+    // Desktop (1280x720) and phone width (390x844) on the same signed-in page
     await runCases('desktop')
     const prevLayouts = await page.evaluate(() => (window as any).__layoutCount as number)
     await page.setViewportSize({ width: 390, height: 844 })
@@ -7072,6 +7538,12 @@ test('clicking a command link with MindBox focused keeps the link in view across
   } finally {
     const labels = [ITEM, CMD_ITEM, '#mind_sync']
     const ids = await page.evaluate(ls => {
+      const w = window as any
+      try {
+        w.__e2e_cmd_scroll_rec?.stop?.()
+      } catch {
+        delete w.__e2e_cmd_scroll_rec
+      }
       const out: string[] = []
       for (const l of ls) {
         const it = window._item(l, true) as any
