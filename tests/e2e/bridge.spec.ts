@@ -3236,7 +3236,7 @@ test('declining the large-write confirmation on /_update or replacing /_install 
   const pageErrors: string[] = []
   page.on('pageerror', err => pageErrors.push(err.message))
 
-  expect(await page.evaluate(() => (window as any)._server_confirmed), 'premise: corpus is server-confirmed').toBe(true)
+  await expect.poll(() => page.evaluate(() => (window as any)._server_confirmed), { message: 'premise: corpus is server-confirmed', timeout: 30_000 }).toBe(true)
   const THRESHOLD = 512 * 1024
   expect(
     await page.evaluate(() => (window as any)._write_confirm_length?.whole),
