@@ -1004,15 +1004,58 @@ test('snooze dialog offers someday, puts someday rows at the bottom of the snooz
       })
       .toBe(true)
 
-    const snoozeDlg = page.locator('.snooze-modal')
-    const somedayBtn = snoozeDlg.locator('.notify .button', { hasText: /^someday$/ })
+    expect(
+      await page.evaluate(() => [(window as any)._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
+      'old Body layout active for snooze dialog someday check',
+    ).toEqual(['body', null])
 
-    // 1. Open dialog on #sp_later: "someday" is visible; even with notify checked, choosing it omits notify
+    const snoozeDlg = page.locator('.snooze-modal')
+    const somedayBtn = snoozeDlg.locator('.notify .button[data-label="someday"]')
+    const somedayGlyph = somedayBtn.locator('.someday-glyph')
+
+    // 1. Open dialog on #sp_later: glyph + "someday" label are both visible; accessible name stays "someday"; even with notify checked, choosing it omits notify
     await selectRow('#sp_later')
     const beforeLater = Date.now()
     await page.keyboard.press('s')
     await expect(snoozeDlg, 's opens snooze dialog on #sp_later').toBeVisible({ timeout: 5_000 })
     await expect(somedayBtn, 'snooze dialog shows someday button').toBeVisible({ timeout: 5_000 })
+    await expect(somedayBtn, 'someday button accessible name stays word').toHaveAccessibleName('someday')
+    await expect(somedayGlyph, 'someday button glyph is visible').toBeVisible()
+    await expect(somedayGlyph, 'someday button glyph text is ∞').toHaveText('∞')
+    await expect(somedayGlyph, 'someday button glyph is aria-hidden').toHaveAttribute('aria-hidden', 'true')
+    const btnCheck = await somedayBtn.evaluate(btn => {
+      const sp = btn.querySelector('.someday-glyph') as HTMLElement | null
+      const txtNode = [...btn.childNodes].find(n => n.nodeType === Node.TEXT_NODE && (n.textContent ?? '').trim() === 'someday') as Text | undefined
+      if (!sp || !txtNode) return null
+      const rng = document.createRange()
+      rng.selectNodeContents(txtNode)
+      const rBtn = btn.getBoundingClientRect()
+      const rSp = sp.getBoundingClientRect()
+      const rTxt = rng.getBoundingClientRect()
+      const hit = (r: DOMRect, el: Element) => {
+        const h = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+        return !!h && (h === el || el.contains(h))
+      }
+      const ink = (el: Element, ch: string) => {
+        const cs = getComputedStyle(el)
+        const ctx = document.createElement('canvas').getContext('2d')!
+        ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`
+        const m = ctx.measureText(ch)
+        return { h: +(m.actualBoundingBoxAscent + m.actualBoundingBoxDescent).toFixed(2), w: +(m.actualBoundingBoxLeft + m.actualBoundingBoxRight).toFixed(2) }
+      }
+      const g = ink(sp, '∞'), lx = ink(btn, 'x'), ux = ink(btn, 'X'), dg = ink(btn, '3')
+      return {
+        glyphVisible: rSp.width > 0 && rSp.height > 0 && hit(rSp, sp),
+        labelVisible: rTxt.width > 0 && rTxt.height > 0 && hit(rTxt, btn),
+        glyphBeforeLabel: rSp.right < rTxt.left,
+        btnH: Math.round(rBtn.height),
+        glyphInk: g, xInk: lx, capInk: ux, digitInk: dg,
+        sizeOk: g.h >= lx.h && g.h <= ux.h && g.w >= dg.w,
+      }
+    })
+    expect(btnCheck, `someday button glyph & label visibility and ink size: ${JSON.stringify(btnCheck)}`).toMatchObject({
+      glyphVisible: true, labelVisible: true, glyphBeforeLabel: true, btnH: 46, sizeOk: true,
+    })
     // on the notify box's line
     const lineOf = async (locator: any) => {
       const box = await locator.boundingBox()
@@ -1051,9 +1094,15 @@ test('snooze dialog offers someday, puts someday rows at the bottom of the snooz
     const afterLater = Date.now()
 
     await expect.poll(() => mainRowNames().then(r => !r.includes('#sp_later')), { message: '#sp_later left main list', timeout: 15_000 }).toBe(true)
-    await expect.poll(() => snoozedRows().then(r => r.map(x => [x.name, x.markText, x.markTitle])), { message: '#sp_later in snoozed list labelled someday', timeout: 15_000 }).toEqual([
-      ['#sp_later', 'someday', 'someday'],
+    await expect.poll(() => snoozedRows().then(r => r.map(x => [x.name, x.markText, x.markTitle])), { message: '#sp_later in snoozed list labelled ∞ with someday title', timeout: 15_000 }).toEqual([
+      ['#sp_later', '∞', 'someday'],
     ])
+    const laterAge = page.locator('.column:not(.hidden) .todoer-widget .list-item-container', { hasText: 'revisit this old idea someday' }).locator('mark.age')
+    await expect(laterAge, '#sp_later someday mark visible').toBeVisible()
+    await expect(laterAge.locator('.someday-glyph'), '#sp_later row glyph span visible').toBeVisible()
+    await expect(laterAge.locator('.someday-glyph'), '#sp_later row glyph span text is ∞').toHaveText('∞')
+    await expect(laterAge, '#sp_later someday mark carries role="img"').toHaveAttribute('role', 'img')
+    await expect(laterAge, '#sp_later someday mark accessible name is someday').toHaveAccessibleName('someday')
     let laterFirst = 0
     await expect
       .poll(
@@ -1079,7 +1128,7 @@ test('snooze dialog offers someday, puts someday rows at the bottom of the snooz
     await page.keyboard.press('s')
     await expect(snoozeDlg, 's opens snooze dialog on #sp_dated').toBeVisible({ timeout: 5_000 })
     await expect
-      .poll(() => page.evaluate(() => [...document.querySelectorAll('.snooze-modal .lit')].map(el => el.textContent?.trim() ?? '')), {
+      .poll(() => page.evaluate(() => [...document.querySelectorAll('.snooze-modal .lit')].map(el => el.getAttribute('data-label') || el.textContent?.trim() || '')), {
         message: 'remembered someday choice opens lit',
         timeout: 5_000,
       })
@@ -1105,8 +1154,49 @@ test('snooze dialog offers someday, puts someday rows at the bottom of the snooz
       .toEqual([
         ['#sp_repeat', '3h'],
         ['#sp_dated', '28d'],
-        ['#sp_later', 'someday'],
+        ['#sp_later', '∞'],
       ])
+    const rowMetrics = await page.evaluate(() => {
+      const w = [...document.querySelectorAll('.column:not(.hidden) .todoer-widget')].find(
+        (el: any) => !el.closest('#cache-div, .super-container.hidden') && !!el._snoozed && !el._delegated,
+      )
+      const rows = [...(w?.querySelectorAll('.list > .list-item-container[data-id]') ?? [])]
+      const findByName = (name: string) => rows.find(r => (window._item(r.getAttribute('data-id')!, true) as any)?.name === name) as HTMLElement | undefined
+      const dated = findByName('#sp_dated')
+      const later = findByName('#sp_later')
+      if (!dated || !later) return null
+      const dLi = dated.querySelector(':scope > .list-item') as HTMLElement
+      const lLi = later.querySelector(':scope > .list-item') as HTMLElement
+      const dAge = dLi.querySelector(':scope > mark.age') as HTMLElement
+      const lAge = lLi.querySelector(':scope > mark.age') as HTMLElement
+      const lSp = lAge.querySelector(':scope > .someday-glyph') as HTMLElement | null
+      const dTodo = [...dLi.querySelectorAll('mark:not(.age):not(.waits):not(.score)')].find(m => m.textContent === '#todo') as HTMLElement | null
+      const lTodo = [...lLi.querySelectorAll('mark:not(.age):not(.waits):not(.score)')].find(m => m.textContent === '#todo') as HTMLElement | null
+      if (!lSp || !dTodo || !lTodo) return null
+      const ink = (el: Element, ch: string) => {
+        const cs = getComputedStyle(el)
+        const ctx = document.createElement('canvas').getContext('2d')!
+        ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`
+        const m = ctx.measureText(ch)
+        return { h: +(m.actualBoundingBoxAscent + m.actualBoundingBoxDescent).toFixed(2), w: +(m.actualBoundingBoxLeft + m.actualBoundingBoxRight).toFixed(2) }
+      }
+      const g = ink(lSp, '∞'), lx = ink(dAge, 'x'), ux = ink(dAge, 'X'), dg = ink(dAge, '3')
+      const [rDLi, rLLi, rDAge, rLAge, rDTodo, rLTodo] = [dLi, lLi, dAge, lAge, dTodo, lTodo].map(e => e.getBoundingClientRect())
+      return {
+        glyphInk: g, xInk: lx, capInk: ux, digitInk: dg,
+        sizeOk: g.h >= lx.h && g.h <= ux.h && g.w >= dg.w,
+        datedRowH: +rDLi.height.toFixed(2), somedayRowH: +rLLi.height.toFixed(2),
+        datedAgeH: +rDAge.height.toFixed(2), somedayAgeH: +rLAge.height.toFixed(2),
+        datedAgeTop: +(rDAge.top - rDLi.top).toFixed(2), somedayAgeTop: +(rLAge.top - rLLi.top).toFixed(2),
+        datedTodoTop: +(rDTodo.top - rDLi.top).toFixed(2), somedayTodoTop: +(rLTodo.top - rLLi.top).toFixed(2),
+      }
+    })
+    expect(rowMetrics, `someday row ink size and geometry vs dated: ${JSON.stringify(rowMetrics)}`).toMatchObject({ sizeOk: true })
+    expect(rowMetrics!.somedayRowH, 'someday row keeps same height as dated row').toBeCloseTo(rowMetrics!.datedRowH, 1)
+    expect(rowMetrics!.somedayAgeH, 'someday mark keeps same height as dated mark').toBeCloseTo(rowMetrics!.datedAgeH, 1)
+    expect(rowMetrics!.somedayAgeTop, 'someday mark keeps same top offset as dated mark').toBeCloseTo(rowMetrics!.datedAgeTop, 1)
+    expect(rowMetrics!.somedayTodoTop, 'someday row #todo baseline matches dated row').toBeCloseTo(rowMetrics!.datedTodoTop, 1)
+    console.log('S2_GLYPH_E2E_METRICS', JSON.stringify({ btnCheck, rowMetrics }))
     let repeatFirst = 0
     await expect
       .poll(
@@ -1148,7 +1238,7 @@ test('snooze dialog offers someday, puts someday rows at the bottom of the snooz
       .toEqual([
         { name: '#sp_repeat', text: '6h ×2', hasHistoryTitle: true },
         { name: '#sp_dated', text: '28d', hasHistoryTitle: false },
-        { name: '#sp_later', text: 'someday', hasHistoryTitle: false },
+        { name: '#sp_later', text: '∞', hasHistoryTitle: false },
       ])
     await expect
       .poll(
@@ -1455,11 +1545,16 @@ test('targeted snoozed todo shows upper-right orange mark without changing heigh
 
     // Selecting a row in the snoozed list by clicking its mark.age targets it and shows someday mark; main-list question todo shows none
     const somedayMark = page.locator(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${somedayId}"] > .list-item mark.age`)
-    await expect(somedayMark, 'someday snoozed row renders someday text at first render').toHaveText('someday')
+    await expect(somedayMark, 'someday snoozed row mark visible at first render').toBeVisible()
+    await expect(somedayMark, 'someday snoozed row renders ∞ glyph at first render').toHaveText('∞')
+    await expect(somedayMark).toHaveAttribute('title', 'someday')
+    await expect(somedayMark).toHaveAttribute('role', 'img')
+    await expect(somedayMark).toHaveAccessibleName('someday')
     await somedayMark.click()
     const somedayMeta = page.locator(`#super-container-${somedayId} > .item-meta`)
-    await expect(somedayMeta, 'selecting snoozed row shows someday mark').toBeVisible({ timeout: 15_000 })
-    await expect(somedayMeta).toHaveText('someday')
+    await expect(somedayMeta, 'selecting snoozed row shows ∞ mark').toBeVisible({ timeout: 15_000 })
+    await expect(somedayMeta).toHaveText('∞')
+    await expect(somedayMeta).toHaveAttribute('title', 'someday')
     // let _select_item's MindBox.select_in_target(_update_dom()) finish before switching target to #sm_plain
     await page.evaluate(() => (window as any)._update_dom())
     await userSet(page, '#sm_plain')
@@ -2151,6 +2246,46 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
     expect(await page.evaluate(() => (window as any).MindBox.get())).toBe(`#sc_target id:${belowId}`)
     expect(await measureTargetGeometry(page, targetId, belowId)).toEqual(geoBefore)
 
+    const pairColors = await snzScoredWidget.evaluate((w, [pid, nid]) => {
+      const parse = (s: string) => {
+        const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/)
+        return m ? [+m[1], +m[2], +m[3], m[4] == null ? 1 : +m[4]] : [0, 0, 0, 1]
+      }
+      const over = (fg: number[], bg: number[]) => [0, 1, 2].map(i => fg[i]! * fg[3]! + bg[i]! * (1 - fg[3]!))
+      const lum = (rgb: number[]) => {
+        const lin = (c: number) => {
+          const x = c / 255
+          return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * lin(rgb[0]!) + 0.7152 * lin(rgb[1]!) + 0.0722 * lin(rgb[2]!)
+      }
+      const cr = (a: number[], b: number[]) => {
+        const [l1, l2] = [lum(a), lum(b)].sort((x, y) => y - x)
+        return +((l1! + 0.05) / (l2! + 0.05)).toFixed(2)
+      }
+      const rowBg = parse(getComputedStyle(w.closest('.container') ?? w).backgroundColor)
+      const decEl = w.querySelector(`.list-item-container[data-id="${pid}"] mark.score.decision`) as HTMLElement
+      const oddsEl = w.querySelector(`.list-item-container[data-id="${pid}"] mark.score.decision + mark.score`) as HTMLElement
+      const negEl = w.querySelector(`.list-item-container[data-id="${nid}"] mark.score.neg`) as HTMLElement
+      const ageEl = w.querySelector(`.list-item-container[data-id="${pid}"] mark.age`) as HTMLElement
+      const [decCs, oddsCs, negCs, ageCs] = [decEl, oddsEl, negEl, ageEl].map(e => getComputedStyle(e))
+      return {
+        decColor: decCs.color, decBg: decCs.backgroundColor,
+        oddsColor: oddsCs.color, oddsBg: oddsCs.backgroundColor,
+        oddsContrastVsRow: cr(over(parse(oddsCs.color), rowBg), rowBg),
+        negColor: negCs.color, negBg: negCs.backgroundColor,
+        ageColor: ageCs.color,
+      }
+    }, [posId, negId] as const)
+    expect(pairColors, `decision odds and unchanged sibling mark colors: ${JSON.stringify(pairColors)}`).toMatchObject({
+      decColor: 'rgb(190, 160, 255)', decBg: 'rgba(190, 160, 255, 0.15)',
+      oddsColor: 'rgba(190, 160, 255, 0.8)', oddsBg: 'rgba(0, 0, 0, 0)',
+      negColor: 'rgb(242, 139, 130)', negBg: 'rgba(242, 139, 130, 0.15)',
+      ageColor: 'rgb(255, 170, 68)',
+    })
+    expect(pairColors.oddsContrastVsRow, 'decision odds contrast >= 4.5 against row background').toBeGreaterThanOrEqual(4.5)
+    console.log('S2_COLOR_E2E_METRICS', JSON.stringify(pairColors))
+
     // Click each of the two marks on #sc_pos (stake mark and odds mark) and the mark on #sc_target
     const waitSelectedTarget = async (name: string, id: string) => {
       await expect.poll(() => page.evaluate(() => (window as any).MindBox.get()), { timeout: 10_000 }).toBe(name)
@@ -2202,7 +2337,8 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
     await userSet(page, `#sc_zero id:${belowId}`)
     await expect(page.locator(`#super-container-${zeroId}`)).toBeVisible({ timeout: 15_000 })
     await expect(page.locator(`#super-container-${belowId}`)).toBeVisible({ timeout: 15_000 })
-    await expect(zeroMeta, 'ordinary Someday #sc_zero target badge is time-only someday').toHaveText('someday', { timeout: 15_000 })
+    await expect(zeroMeta, 'ordinary Someday #sc_zero target badge is time-only ∞').toHaveText('∞', { timeout: 15_000 })
+    await expect(zeroMeta).toHaveAttribute('title', 'someday')
     const zeroGeoBefore = await measureTargetGeometry(page, zeroId, belowId)
 
     await writeRemoteZero(zeroAskPrefix)
@@ -2210,6 +2346,12 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
     await expect.poll(() => rowIdsOf(snzUnscoredWidget), { message: 'Someday zero-value ask #sc_zero leaves scored:false live', timeout: 15_000 }).toEqual([unscSnzId])
     await expect.poll(() => rowIdsOf(snzAllWidget).then(ids => [ids.filter(i => i === zeroId).length, ids[ids.length - 1]]), { message: 'Someday zero-value ask #sc_zero stays once at end of mixed', timeout: 15_000 }).toEqual([1, zeroId])
     for (const w of [snzScoredWidget, snzAllWidget]) {
+      const ageMark = w.locator(`.list-item-container[data-id="${zeroId}"] mark.age`)
+      await expect(ageMark).toBeVisible()
+      await expect(ageMark).toHaveText('∞')
+      await expect(ageMark).toHaveAttribute('title', 'someday')
+      await expect(ageMark).toHaveAttribute('role', 'img')
+      await expect(ageMark).toHaveAccessibleName('someday')
       const pills = w.locator(`.list-item-container[data-id="${zeroId}"] mark.score`)
       await expect(pills, 'ask row renders two .score marks in both copies').toHaveCount(2)
       const askPill = pills.nth(0)
@@ -2225,22 +2367,56 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
       await expect(swingPill).toHaveAttribute('title', 'Swing 1.20 points')
       await expect(swingPill).toHaveAccessibleName('Swing 1.20 points')
       const styleAndWords = await w.locator(`.list-item-container[data-id="${zeroId}"] .list-item`).evaluate(row => {
+        const parse = (s: string) => {
+          const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/)
+          return m ? [+m[1], +m[2], +m[3], m[4] == null ? 1 : +m[4]] : [0, 0, 0, 1]
+        }
+        const over = (fg: number[], bg: number[]) => [0, 1, 2].map(i => fg[i]! * fg[3]! + bg[i]! * (1 - fg[3]!))
+        const lum = (rgb: number[]) => {
+          const lin = (c: number) => {
+            const x = c / 255
+            return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4)
+          }
+          return 0.2126 * lin(rgb[0]!) + 0.7152 * lin(rgb[1]!) + 0.0722 * lin(rgb[2]!)
+        }
+        const cr = (a: number[], b: number[]) => {
+          const [l1, l2] = [lum(a), lum(b)].sort((x, y) => y - x)
+          return +((l1! + 0.05) / (l2! + 0.05)).toFixed(2)
+        }
+        const box = row.closest('.container') as HTMLElement | null
+        const rowBg = parse(getComputedStyle(box ?? row).backgroundColor)
         const askEl = row.querySelector('mark.score.ask') as HTMLElement
         const swEl = row.querySelector('mark.score.swing') as HTMLElement
+        const askCs = getComputedStyle(askEl)
+        const swCs = getComputedStyle(swEl)
+        const askFg = parse(askCs.color)
+        const askPillBg = over(parse(askCs.backgroundColor), rowBg)
+        const swFg = over(parse(swCs.color), rowBg)
         return {
           rtl: row.classList.contains('rtl'),
-          askColor: getComputedStyle(askEl).color,
-          swingColor: getComputedStyle(swEl).color,
+          askColor: askCs.color,
+          askBg: askCs.backgroundColor,
+          askContrastVsRow: cr(over(askFg, rowBg), rowBg),
+          askContrastVsPill: cr(over(askFg, askPillBg), askPillBg),
+          swingColor: swCs.color,
+          swingBg: swCs.backgroundColor,
+          swingContrastVsRow: cr(swFg, rowBg),
           text: (row.textContent ?? '').replace(/\s+/g, ' '),
         }
       })
       expect(styleAndWords.rtl, 'prefix ask row keeps rtl layout').toBe(true)
-      expect(styleAndWords.askColor, 'ask mark uses teal foreground').toBe('rgb(112, 214, 224)')
-      expect(styleAndWords.swingColor, 'swing mark uses quieter grey foreground').toBe('rgb(144, 144, 144)')
+      expect(styleAndWords.askColor, 'ask mark uses rose foreground').toBe('rgb(240, 140, 190)')
+      expect(styleAndWords.askBg, 'ask mark uses tinted rose pill background').toBe('rgba(240, 140, 190, 0.15)')
+      expect(styleAndWords.askContrastVsRow, 'ask mark contrast >= 4.5 against row background').toBeGreaterThanOrEqual(4.5)
+      expect(styleAndWords.askContrastVsPill, 'ask mark contrast >= 4.5 against own pill').toBeGreaterThanOrEqual(4.5)
+      expect(styleAndWords.swingColor, 'swing mark pairs with question rose tint').toBe('rgba(240, 140, 190, 0.8)')
+      expect(styleAndWords.swingBg, 'swing mark has no filled pill').toBe('rgba(0, 0, 0, 0)')
+      expect(styleAndWords.swingContrastVsRow, 'swing mark contrast >= 4.5 against row background').toBeGreaterThanOrEqual(4.5)
       expect(styleAndWords.text).toContain('Will the permit arrive?')
       expect(styleAndWords.text).not.toMatch(/ask:|swing:/)
     }
-    await expect(zeroMeta, 'Someday ask target badge stays time-only someday (no mirror)').toHaveText('someday', { timeout: 15_000 })
+    await expect(zeroMeta, 'Someday ask target badge stays time-only ∞ (no mirror)').toHaveText('∞', { timeout: 15_000 })
+    await expect(zeroMeta).toHaveAttribute('title', 'someday')
     expect(await measureTargetGeometry(page, zeroId, belowId), 'Someday ask keeps item height and below item unchanged').toEqual(zeroGeoBefore)
 
     const waitSelectedZeroSource = async () => {
@@ -2276,7 +2452,8 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
     for (const w of [snzUnscoredWidget, snzAllWidget]) {
       await expect(w.locator(`.list-item-container[data-id="${zeroId}"] mark.score`), 'malformed ask drops both score marks').toHaveCount(0)
     }
-    await expect(zeroMeta, 'malformed Someday ask target badge stays time-only someday').toHaveText('someday', { timeout: 15_000 })
+    await expect(zeroMeta, 'malformed Someday ask target badge stays time-only ∞').toHaveText('∞', { timeout: 15_000 })
+    await expect(zeroMeta).toHaveAttribute('title', 'someday')
     expect(await measureTargetGeometry(page, zeroId, belowId), 'malformed Someday ask keeps height unchanged').toEqual(zeroGeoBefore)
 
     await page2.close()

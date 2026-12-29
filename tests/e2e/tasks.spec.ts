@@ -10589,7 +10589,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
       // restores at 420 px and immediately on bell clear at 360 px; extreme ask+swing both bounded),
       // long prefix (left ellipsis clipping edge + hit-test tag & adjacent word `winter?`),
       // long suffix (right ellipsis clipping edge + hit-test tag & adjacent word `permit`),
-      // and both Someday forms (`someday` and `someday ×2`, without bell) measured at 360 px
+      // and both Someday forms (`∞` and `∞ ×2`, without bell) measured at 360 px
       let askRefusedDeletes = 0
       const askCreatedSids = new Set<string>()
       const askLocalIds: string[] = []
@@ -10649,7 +10649,8 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         const askSdRow = page.locator(askSdSel)
         await expect(askDelRow.locator('mark.age'), 'bare delegated ask age rendered').toHaveText('1h', { timeout: 15_000 })
         await expect(askDelRow.locator('mark.waits'), 'delegated ask checkin bell rendered').toHaveText('checkin', { timeout: 15_000 })
-        await expect(askSdRow.locator('mark.age'), 'someday ask rendered in scored snoozed widget').toHaveText('someday', { timeout: 15_000 })
+        await expect(askSdRow.locator('mark.age'), 'someday ask mark visible in scored snoozed widget').toBeVisible({ timeout: 15_000 })
+        await expect(askSdRow.locator('mark.age'), 'someday ask rendered as ∞ in scored snoozed widget').toHaveText('∞', { timeout: 15_000 })
 
         const measureAskRow = (sel: string, word: string, rtl = false) =>
           page.evaluate(
@@ -10717,7 +10718,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
               const rd = (n: number) => Math.round(n * 10) / 10
               return {
                 rowW: rd(r.width), rowH: rd(r.height),
-                ageW: ag ? rd(ag.width) : 0,
+                ageW: ag ? rd(ag.width) : 0, ageClipped: age ? age.scrollWidth > age.clientWidth + 1 : false,
                 askW: rd(ak.width), askClipped: askEl.scrollWidth > askEl.clientWidth + 1,
                 swingShown: swShown, swingVisHidden: swVisHidden, swingW: sw ? rd(sw.width) : 0, swingClipped: swShown ? swEl.scrollWidth > swEl.clientWidth + 1 : false,
                 bellW: bl ? rd(bl.width) : 0,
@@ -10727,6 +10728,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
                 rtl: row.classList.contains('rtl'),
                 oneLine: r.height <= 30 && Math.abs(ak.top - tg.top) <= 2.5 && (!sw || Math.abs(sw.top - tg.top) <= 2.5) && (!ag || Math.abs(ag.top - tg.top) <= 2.5) && (!bl || Math.abs(bl.top - tg.top) <= 2.5),
                 ordered: (!ag || ag.right < ak.left) && (!sw || ak.right < sw.left) && (!bl || (sw ? sw.right < bl.left : ak.right < bl.left)) && (bl ? bl.right < tg.left : sw ? sw.right < tg.left : ak.right < tg.left),
+                hitAge: ag && age ? hit(ag, age) : null,
                 hitAsk: hit(ak, askEl),
                 hitSwing: sw ? hit(sw, swEl) : null,
                 hitBell: bl && bell ? hit(bl, bell) : null,
@@ -10828,12 +10830,21 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
           hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
         })
 
-        // 4) Both Someday forms (`someday` and `someday ×2`, without bell) at 360 px: measure both marks and useful word
+        // 4) Both Someday forms (`∞` and `∞ ×2`, without bell) at 360 px: assert glyph visible and measure widths
+        const sdAgeMark = askSdRow.locator('mark.age')
+        await expect(sdAgeMark, '∞ mark visible at 360 px').toBeVisible()
+        await expect(sdAgeMark.locator('.someday-glyph'), '∞ glyph span visible at 360 px').toBeVisible()
+        await expect(sdAgeMark, '∞ mark text at 360 px').toHaveText('∞')
+        await expect(sdAgeMark, '∞ mark title at 360 px').toHaveAttribute('title', 'someday')
+        await expect(sdAgeMark, '∞ mark role at 360 px').toHaveAttribute('role', 'img')
+        await expect(sdAgeMark, '∞ mark accessible name at 360 px').toHaveAccessibleName('someday')
         const sd360 = await measureAskRow(askSdSel, 'permit', false)
         expect(sd360, `360px ask someday: ${JSON.stringify(sd360)}`).toMatchObject({
-          swingShown: true, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
-          hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+          swingShown: true, ageClipped: false, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
+          hitAge: true, hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
         })
+        expect(sd360!.ageW, '∞ mark has positive visible width at 360 px').toBeGreaterThan(0)
+        expect(sd360!.rowH, 'someday row keeps same height as non-someday row at 360 px').toBeCloseTo(suf360!.rowH, 1)
         await writeStore(
           'e2e-ask-sd-store',
           `global_store_${askSd.sid}`,
@@ -10841,12 +10852,19 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
           BIN_USER,
           BIN_SECRET,
         )
-        await expect(askSdRow.locator('mark.age'), 'someday ×2 rendered').toHaveText('someday ×2', { timeout: 15_000 })
+        await expect(sdAgeMark, '∞ ×2 rendered').toHaveText('∞ ×2', { timeout: 15_000 })
+        await expect(sdAgeMark, '∞ ×2 mark visible at 360 px').toBeVisible()
+        await expect(sdAgeMark, '∞ ×2 mark title at 360 px').toHaveAttribute('title', 'someday\nsnoozed 2 times')
+        await expect(sdAgeMark, '∞ ×2 mark role at 360 px').toHaveAttribute('role', 'img')
+        await expect(sdAgeMark, '∞ ×2 mark accessible name at 360 px').toHaveAccessibleName('someday, snoozed 2 times')
         const sd2360 = await measureAskRow(askSdSel, 'permit', false)
         expect(sd2360, `360px ask someday x2: ${JSON.stringify(sd2360)}`).toMatchObject({
-          swingShown: true, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
-          hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+          swingShown: true, ageClipped: false, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
+          hitAge: true, hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
         })
+        expect(sd2360!.ageW, '∞ ×2 mark wider than bare ∞ at 360 px').toBeGreaterThan(sd360!.ageW)
+        expect(sd2360!.rowH, 'someday ×2 row keeps same height as non-someday row at 360 px').toBeCloseTo(suf360!.rowH, 1)
+        console.log('ASK_SOMEDAY_360_METRICS', JSON.stringify({ sd360, sd2360 }))
       } finally {
         await userSet(page, '')
         const allIdle = () => page.evaluate(() => window.__items.every((item: any) => item.savedId && !item.saving && !item.saveTask && !item.unackedWrites?.length))
