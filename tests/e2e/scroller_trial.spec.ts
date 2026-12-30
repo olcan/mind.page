@@ -5423,15 +5423,80 @@ test('Body partial-list row anchor keeps surviving row steady across rebuilds wh
     afterFired: boolean
     cleanup: () => void
   }
+  type TodoerReaderState = {
+    touches?: number
+    touched?: number
+    moved?: number
+    timer?: unknown
+    held?: Set<unknown>
+  }
+  type RowAnchorWidget = HTMLElement & {
+    _heightHeld?: boolean
+    _orderAfterDrag?: unknown
+    _dndRefused?: boolean
+    _storage_key?: string | null
+  }
+  type RowAnchorList = HTMLElement & {
+    _todoer_touch_press?: boolean
+  }
+  type ScrollGuardRecord = {
+    ready: boolean | null
+    scrollerMode: string | null
+    scrollerIsBody: boolean
+    visibilityState: DocumentVisibilityState
+    lastReaderScrollAgeMs: number | null
+    readerScrollSeq: number | null
+    historyUpdatePending: boolean
+    popstateScrollPending: boolean
+    editorChangePending: boolean
+    modalVisible: boolean
+    layoutPending: boolean
+    rendered: boolean
+    chooserOpen: boolean
+    anyItemEditing: boolean | null
+    todoerReader: {
+      present: boolean
+      touches: number
+      touchedAgeMs: number | null
+      movedAgeMs: number | null
+      readerScrolling: boolean
+      heldCount: number
+      hasTimer: boolean
+    }
+    todoerWindowsHold: boolean
+    todoerScrollHold: boolean
+    todoerTouchDisarmed: boolean
+    todoerLastReleaseAgeMs: number | null
+    widgetHeightHeld: boolean
+    widgetOrderAfterDrag: boolean
+    widgetDndRefused: boolean
+    widgetStorageKey: string | null
+    listTouchPress: boolean
+    activeTag: string | null
+  }
   type RowAnchorWin = {
     _todoer_after_render?: ((wg?: Element) => void) | undefined
     _body_row_anchor_ready?: () => boolean
+    _scroller_mode?: string | null
+    _scroller?: () => HTMLElement | null
+    _last_reader_scroll_time?: number
+    _reader_scroll_seq?: number
     _history_update_pending?: boolean
     _popstate_scroll_pending?: boolean
     _editor_change_pending?: boolean
+    _modal_visible?: () => boolean
+    __layoutPending?: boolean
+    __rendered?: boolean
+    __items?: { editing?: boolean; composing?: boolean }[]
+    _todoer_reader?: TodoerReaderState
+    _todoer_windows?: { hold?: unknown } | null
+    _todoer_scroll_hold?: unknown
+    _todoer_touch_watch?: { disarmed?: boolean } | null
+    _todoer_last_release?: number
     _history_index: number
     _item: (ref: string, silent?: boolean) => RowAnchorItem | null
     __raSpy?: ScrollSpyState
+    __raReadGuards?: () => ScrollGuardRecord
   }
   type FrameSnap = {
     anchorTop: number | null
@@ -5459,6 +5524,7 @@ test('Body partial-list row anchor keeps surviving row steady across rebuilds wh
     writesAtRender: number[]
     writesAfterRender: number[]
     docElWrites: number[]
+    guards: ScrollGuardRecord
   }
   type Action = 'insert_above' | 'remove_above' | 'insert_below' | 'cross_anchor'
 
@@ -5544,24 +5610,100 @@ test('Body partial-list row anchor keeps surviving row steady across rebuilds wh
     expect(settled, `scroll and viewport settled within 30 frames (${n} stable frames)`).toBe(true)
   }
 
-  const waitRowAnchorReady = async (mode: 'body' | 'page') => {
-    await expect
-      .poll(
-        () =>
-          page.evaluate(m => {
-            const w = window as unknown as RowAnchorWin
-            if (m === 'body') return w._body_row_anchor_ready?.() === true && !w._history_update_pending
-            return (
-              w._body_row_anchor_ready?.() === false &&
-              !w._history_update_pending &&
-              !w._popstate_scroll_pending &&
-              !w._editor_change_pending
-            )
-          }, mode),
-        { timeout: 15_000 },
-      )
-      .toBe(true)
+  const READY_TIMEOUT_MS = 15_000
+
+  const ensureGuardReader = () =>
+    page.evaluate(
+      ({ sel, chooserId }) => {
+        const w = window as unknown as RowAnchorWin
+        if (w.__raReadGuards) return
+        w.__raReadGuards = (): ScrollGuardRecord => {
+          const now = Date.now()
+          const widget = document.querySelector<RowAnchorWidget>(sel)
+          const list = widget?.querySelector<RowAnchorList>(':scope > .list') ?? null
+          const r = w._todoer_reader
+          const touchedAgeMs = r && r.touched && r.touched > 0 ? now - r.touched : null
+          const movedAgeMs = r && r.moved && r.moved > 0 ? now - r.moved : null
+          const readerScrolling =
+            !!r && ((!!r.touches && r.touches > 0 && now - (r.touched ?? 0) < 10_000) || now - (r.moved ?? 0) < 150)
+          const lastReaderScroll = w._last_reader_scroll_time ?? 0
+          const lastRelease = w._todoer_last_release ?? 0
+          return {
+            ready: w._body_row_anchor_ready?.() ?? null,
+            scrollerMode: w._scroller_mode ?? null,
+            scrollerIsBody: (w._scroller?.() ?? document.body) === document.body,
+            visibilityState: document.visibilityState,
+            lastReaderScrollAgeMs: lastReaderScroll > 0 ? now - lastReaderScroll : null,
+            readerScrollSeq: w._reader_scroll_seq ?? null,
+            historyUpdatePending: !!w._history_update_pending,
+            popstateScrollPending: !!w._popstate_scroll_pending,
+            editorChangePending: !!w._editor_change_pending,
+            modalVisible: !!w._modal_visible?.(),
+            layoutPending: !!w.__layoutPending,
+            rendered: !!w.__rendered,
+            chooserOpen: !!document.getElementById(chooserId),
+            anyItemEditing: Array.isArray(w.__items) ? w.__items.some(it => !!it.editing || !!it.composing) : null,
+            todoerReader: {
+              present: !!r,
+              touches: r?.touches ?? 0,
+              touchedAgeMs,
+              movedAgeMs,
+              readerScrolling,
+              heldCount: r?.held?.size ?? 0,
+              hasTimer: r?.timer != null,
+            },
+            todoerWindowsHold: !!w._todoer_windows?.hold,
+            todoerScrollHold: !!w._todoer_scroll_hold,
+            todoerTouchDisarmed: !!w._todoer_touch_watch?.disarmed,
+            todoerLastReleaseAgeMs: lastRelease > 0 ? now - lastRelease : null,
+            widgetHeightHeld: !!widget?._heightHeld,
+            widgetOrderAfterDrag: !!widget?._orderAfterDrag,
+            widgetDndRefused: !!widget?._dndRefused,
+            widgetStorageKey: widget?._storage_key ?? null,
+            listTouchPress: !!list?._todoer_touch_press,
+            activeTag: document.activeElement?.tagName ?? null,
+          }
+        }
+      },
+      { sel: MAIN_WIDGET_SEL, chooserId: SCROLLER_CHOOSER_ID },
+    )
+
+  const isGuardsReady = (mode: 'body' | 'page', g: ScrollGuardRecord) =>
+    mode === 'body'
+      ? g.ready === true &&
+        !g.historyUpdatePending &&
+        !g.popstateScrollPending &&
+        !g.editorChangePending &&
+        !g.todoerReader.readerScrolling
+      : g.ready === false && !g.historyUpdatePending && !g.popstateScrollPending && !g.editorChangePending
+
+  const pollRowAnchorReady = async (mode: 'body' | 'page', label: string) => {
+    await ensureGuardReader()
+    let lastGuards: ScrollGuardRecord | null = null
+    try {
+      await expect
+        .poll(
+          async () => {
+            lastGuards = await page.evaluate(() => (window as unknown as RowAnchorWin).__raReadGuards!())
+            return isGuardsReady(mode, lastGuards)
+          },
+          { timeout: READY_TIMEOUT_MS },
+        )
+        .toBe(true)
+    } catch {
+      expect(
+        false,
+        `${label}: row-anchor readiness did not return within ${READY_TIMEOUT_MS} ms (mode=${mode}, guards=${JSON.stringify(lastGuards)})`,
+      ).toBe(true)
+    }
+    return lastGuards!
+  }
+
+  const waitRowAnchorReady = async (mode: 'body' | 'page', label: string = mode) => {
     await waitStableFrames(2)
+    await pollRowAnchorReady(mode, label)
+    await waitStableFrames(2)
+    await pollRowAnchorReady(mode, `${label} after settle`)
   }
 
   const positionPartialList = async (mode: 'body' | 'page', targetIdx = 6, clipPx = 10) => {
@@ -5583,7 +5725,7 @@ test('Body partial-list row anchor keeps surviving row steady across rebuilds wh
       { sel: MAIN_WIDGET_SEL, idx: targetIdx, clip: clipPx },
     )
     expect(pos, `${mode}: positioned partial list`).toBeTruthy()
-    await waitRowAnchorReady(mode)
+    await waitRowAnchorReady(mode, `${mode} position`)
     const verify = await page.evaluate(
       ({ sel, anchorId }) => {
         const list = document.querySelector<HTMLElement>(`${sel} > .list`)
@@ -5621,14 +5763,45 @@ test('Body partial-list row anchor keeps surviving row steady across rebuilds wh
     return pos!
   }
 
-  const runRebuildSample = async (anchorId: string, nextId: string, action: Action): Promise<SampleResult> => {
+  const runRebuildSample = async (
+    anchorId: string,
+    nextId: string,
+    action: Action,
+    readyMode: 'body' | 'page' | null = null,
+    label: string = action,
+  ): Promise<SampleResult> => {
+    await ensureGuardReader()
     await installScrollSpy()
     try {
-      return await page.evaluate(
-        ({ sel, aId, nId, act }) =>
-          new Promise<SampleResult>((resolve, reject) => {
-            const w = window as unknown as RowAnchorWin
-            const spy = w.__raSpy!
+      const out = await page.evaluate(
+        async ({ sel, aId, nId, act, mode, readyTimeout }): Promise<SampleResult | { timedOut: true; guards: ScrollGuardRecord }> => {
+          const w = window as unknown as RowAnchorWin
+          const spy = w.__raSpy!
+          const readGuards = w.__raReadGuards!
+          const readyNow = (g: ScrollGuardRecord): boolean =>
+            mode === 'body'
+              ? g.ready === true &&
+                !g.historyUpdatePending &&
+                !g.popstateScrollPending &&
+                !g.editorChangePending &&
+                !g.todoerReader.readerScrolling
+              : g.ready === false && !g.historyUpdatePending && !g.popstateScrollPending && !g.editorChangePending
+          let guards = readGuards()
+          if (mode !== null && !readyNow(guards)) {
+            const deadline = Date.now() + readyTimeout
+            while (!readyNow(guards)) {
+              if (Date.now() >= deadline) {
+                spy.cleanup()
+                return { timedOut: true, guards }
+              }
+              await new Promise(r => setTimeout(r, 25))
+              guards = readGuards()
+            }
+          }
+          spy.writesAtRender.length = 0
+          spy.writesAfterRender.length = 0
+          spy.docElWrites.length = 0
+          return await new Promise<SampleResult>((resolve, reject) => {
             const scroller = () => window._scroller?.() ?? document.body
             const mainWidget = document.querySelector<HTMLElement>(sel)
             const snap = (): FrameSnap => {
@@ -5679,7 +5852,7 @@ test('Body partial-list row anchor keeps surviving row steady across rebuilds wh
 
             const timer = setTimeout(() => {
               spy.cleanup()
-              reject(new Error(`timed out waiting for _todoer_after_render on ${act}`))
+              reject(new Error(`timed out waiting for _todoer_after_render on ${act} (guards=${JSON.stringify(guards)})`))
             }, 15_000)
 
             w._todoer_after_render = (wg?: Element) => {
@@ -5708,6 +5881,7 @@ test('Body partial-list row anchor keeps surviving row steady across rebuilds wh
                           writesAtRender: [...spy.writesAtRender],
                           writesAfterRender: [...spy.writesAfterRender],
                           docElWrites: [...spy.docElWrites],
+                          guards,
                         }
                         spy.cleanup()
                         resolve(res)
@@ -5750,9 +5924,18 @@ test('Body partial-list row anchor keeps surviving row steady across rebuilds wh
               spy.cleanup()
               reject(err)
             }
-          }),
-        { sel: MAIN_WIDGET_SEL, aId: anchorId, nId: nextId, act: action },
+          })
+        },
+        { sel: MAIN_WIDGET_SEL, aId: anchorId, nId: nextId, act: action, mode: readyMode, readyTimeout: READY_TIMEOUT_MS },
       )
+      if ('timedOut' in out) {
+        expect(
+          out.timedOut,
+          `${label}: row-anchor readiness did not return within ${READY_TIMEOUT_MS} ms just before ${action} (mode=${readyMode}, guards=${JSON.stringify(out.guards)})`,
+        ).toBe(false)
+        throw new Error(`${label}: row-anchor readiness timed out`)
+      }
+      return out
     } finally {
       await cleanupScrollSpy()
     }
@@ -5778,49 +5961,55 @@ test('Body partial-list row anchor keeps surviving row steady across rebuilds wh
       writesAtRender: s.writesAtRender,
       writesAfterRender: s.writesAfterRender,
       docElWrites: s.docElWrites,
+      guards: s.guards,
     }
   }
 
+  const guardNote = (s: SampleResult) => `guards=${JSON.stringify(s.guards)}`
+
   const assertViewportAndRows = (s: SampleResult, label: string, steadyPx?: number) => {
+    const gn = guardNote(s)
     for (const [k, f] of [['before', s.before] as const, ...namedFramesOf(s)]) {
-      expect(Math.abs(f.vpScale - 1), `${label} ${k}: vpScale steady`).toBeLessThan(0.01)
-      expect(Math.abs(f.vpOffsetTop), `${label} ${k}: vpOffsetTop zero`).toBeLessThan(1)
-      expect(Math.abs(f.vpHeight - s.before.vpHeight), `${label} ${k}: vpHeight steady`).toBeLessThanOrEqual(1)
-      expect(f.anchorUnique, `${label} ${k}: anchor row present exactly once`).toBe(true)
-      expect(f.nextUnique, `${label} ${k}: next row present exactly once`).toBe(true)
-      expect(typeof f.anchorTop === 'number' && Number.isFinite(f.anchorTop), `${label} ${k}: finite anchorTop`).toBe(true)
-      expect(typeof f.nextTop === 'number' && Number.isFinite(f.nextTop), `${label} ${k}: finite nextTop`).toBe(true)
+      expect(Math.abs(f.vpScale - 1), `${label} ${k}: vpScale steady (${gn})`).toBeLessThan(0.01)
+      expect(Math.abs(f.vpOffsetTop), `${label} ${k}: vpOffsetTop zero (${gn})`).toBeLessThan(1)
+      expect(Math.abs(f.vpHeight - s.before.vpHeight), `${label} ${k}: vpHeight steady (${gn})`).toBeLessThanOrEqual(1)
+      expect(f.anchorUnique, `${label} ${k}: anchor row present exactly once (${gn})`).toBe(true)
+      expect(f.nextUnique, `${label} ${k}: next row present exactly once (${gn})`).toBe(true)
+      expect(typeof f.anchorTop === 'number' && Number.isFinite(f.anchorTop), `${label} ${k}: finite anchorTop (${gn})`).toBe(true)
+      expect(typeof f.nextTop === 'number' && Number.isFinite(f.nextTop), `${label} ${k}: finite nextTop (${gn})`).toBe(true)
     }
     if (steadyPx !== undefined) {
       for (const [k, f] of namedFramesOf(s)) {
-        expect(Math.abs((f.anchorTop as number) - (s.before.anchorTop as number)), `${label} ${k}: anchor stayed within ${steadyPx} px`).toBeLessThanOrEqual(steadyPx)
-        expect(Math.abs((f.nextTop as number) - (s.before.nextTop as number)), `${label} ${k}: next visible row stayed within ${steadyPx} px`).toBeLessThanOrEqual(steadyPx)
+        expect(Math.abs((f.anchorTop as number) - (s.before.anchorTop as number)), `${label} ${k}: anchor stayed within ${steadyPx} px (${gn})`).toBeLessThanOrEqual(steadyPx)
+        expect(Math.abs((f.nextTop as number) - (s.before.nextTop as number)), `${label} ${k}: next visible row stayed within ${steadyPx} px (${gn})`).toBeLessThanOrEqual(steadyPx)
       }
     }
   }
 
   const assertSignedHold = (s: SampleResult, label: string, sign: 1 | -1) => {
     const d = deltas(s)
+    const gn = guardNote(s)
     assertViewportAndRows(s, label, 1.5)
-    expect(s.after.rowCount, `${label}: row count delta ${sign}`).toBe(s.before.rowCount + sign)
-    expect(s.after.anchorIdx, `${label}: anchor index delta ${sign}`).toBe(s.before.anchorIdx + sign)
-    expect(sign * (s.after.listHeight - s.before.listHeight), `${label}: list height changed`).toBeGreaterThan(15)
+    expect(s.after.rowCount, `${label}: row count delta ${sign} (${gn})`).toBe(s.before.rowCount + sign)
+    expect(s.after.anchorIdx, `${label}: anchor index delta ${sign} (${gn})`).toBe(s.before.anchorIdx + sign)
+    expect(sign * (s.after.listHeight - s.before.listHeight), `${label}: list height changed (${gn})`).toBeGreaterThan(15)
     const offscreenEdge = sign === 1 ? s.after.headBottom : s.before.headBottom
-    expect(typeof offscreenEdge === 'number' && offscreenEdge < 0, `${label}: head row offscreen above`).toBe(true)
-    expect(s.writesAtRender.length, `${label}: single synchronous scrollTop write`).toBe(1)
-    expect(sign * s.writesAtRender[0], `${label}: write matches sign`).toBeGreaterThan(15)
-    expect(s.writesAfterRender, `${label}: zero second correction writes`).toEqual([])
+    expect(typeof offscreenEdge === 'number' && offscreenEdge < 0, `${label}: head row offscreen above (${gn})`).toBe(true)
+    expect(s.writesAtRender.length, `${label}: single synchronous scrollTop write (${gn})`).toBe(1)
+    expect(sign * s.writesAtRender[0], `${label}: write matches sign (${gn})`).toBeGreaterThan(15)
+    expect(s.writesAfterRender, `${label}: zero second correction writes (${gn})`).toEqual([])
     for (const dsVal of d.ds.slice(1)) {
-      expect(Math.abs(dsVal! - d.ds[0]!), `${label}: scroll steady across frames and settle`).toBeLessThanOrEqual(1)
+      expect(Math.abs(dsVal! - d.ds[0]!), `${label}: scroll steady across frames and settle (${gn})`).toBeLessThanOrEqual(1)
     }
     return d
   }
 
   const assertZeroWrites = (s: SampleResult, label: string, { checkDocEl = false, steady = false } = {}) => {
+    const gn = guardNote(s)
     assertViewportAndRows(s, label, steady ? 1.5 : undefined)
-    expect(s.writesAtRender, `${label}: zero body.scrollTop writes`).toEqual([])
-    expect(s.writesAfterRender, `${label}: zero later body writes`).toEqual([])
-    if (checkDocEl) expect(s.docElWrites, `${label}: zero scrollingElement.scrollTop manual writes`).toEqual([])
+    expect(s.writesAtRender, `${label}: zero body.scrollTop writes (${gn})`).toEqual([])
+    expect(s.writesAfterRender, `${label}: zero later body writes (${gn})`).toEqual([])
+    if (checkDocEl) expect(s.docElWrites, `${label}: zero scrollingElement.scrollTop manual writes (${gn})`).toEqual([])
     return deltas(s)
   }
 
@@ -5901,19 +6090,19 @@ test('Body partial-list row anchor keeps surviving row steady across rebuilds wh
     const posBody = await positionPartialList('body', 6, 10)
 
     // 1a. Insert offscreen above clipped anchor (+ sign)
-    const bodyIns = await runRebuildSample(posBody.anchorId, posBody.nextId, 'insert_above')
+    const bodyIns = await runRebuildSample(posBody.anchorId, posBody.nextId, 'insert_above', 'body', 'body insert_above')
     console.log(`[row_anchor][${browserName}][body][insert_above] ${JSON.stringify(deltas(bodyIns))}`)
     assertSignedHold(bodyIns, 'body insert_above', 1)
 
     // 1b. Remove offscreen above clipped anchor (- sign)
     await waitRowAnchorReady('body')
-    const bodyRem = await runRebuildSample(posBody.anchorId, posBody.nextId, 'remove_above')
+    const bodyRem = await runRebuildSample(posBody.anchorId, posBody.nextId, 'remove_above', 'body', 'body remove_above')
     console.log(`[row_anchor][${browserName}][body][remove_above] ${JSON.stringify(deltas(bodyRem))}`)
     assertSignedHold(bodyRem, 'body remove_above', -1)
 
     // 1c. Below-anchor control: tail growth produces zero manual writes and steady rows
     await waitRowAnchorReady('body')
-    const bodyBelow = await runRebuildSample(posBody.anchorId, posBody.nextId, 'insert_below')
+    const bodyBelow = await runRebuildSample(posBody.anchorId, posBody.nextId, 'insert_below', 'body', 'body insert_below')
     console.log(`[row_anchor][${browserName}][body][insert_below] ${JSON.stringify(deltas(bodyBelow))}`)
     assertZeroWrites(bodyBelow, 'body insert_below', { steady: true })
     expect(bodyBelow.after.rowCount, 'body insert_below: row count +1').toBe(bodyBelow.before.rowCount + 1)
@@ -5923,7 +6112,7 @@ test('Body partial-list row anchor keeps surviving row steady across rebuilds wh
     await positionPartialList('body', 6, 10)
 
     // 1d. Cross-anchor control: survivor crossing from below anchor to head produces zero writes
-    const bodyCross = await runRebuildSample(posBody.anchorId, posBody.nextId, 'cross_anchor')
+    const bodyCross = await runRebuildSample(posBody.anchorId, posBody.nextId, 'cross_anchor', 'body', 'body cross_anchor')
     const bodyCrossD = assertZeroWrites(bodyCross, 'body cross_anchor')
     console.log(`[row_anchor][${browserName}][body][cross_anchor] ${JSON.stringify(bodyCrossD)}`)
     expect(bodyCross.after.rowCount, 'body cross_anchor: row count unchanged').toBe(bodyCross.before.rowCount)
@@ -5935,7 +6124,7 @@ test('Body partial-list row anchor keeps surviving row steady across rebuilds wh
     // 1e. Focused field guard: focused MindBox textarea yields (zero manual writes)
     await page.evaluate(() => { document.getElementById('textarea-mindbox')?.focus({ preventScroll: true }) })
     expect(await page.evaluate(() => document.activeElement?.tagName), 'focused textarea').toBe('TEXTAREA')
-    const bodyField = await runRebuildSample(posBody.anchorId, posBody.nextId, 'insert_above')
+    const bodyField = await runRebuildSample(posBody.anchorId, posBody.nextId, 'insert_above', 'body', 'body focused_field')
     console.log(`[row_anchor][${browserName}][body][focused_field] ${JSON.stringify(assertZeroWrites(bodyField, 'body focused_field'))}`)
     expect(bodyField.after.rowCount, 'body focused_field: rebuild ran').toBe(bodyField.before.rowCount + 1)
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
@@ -5960,7 +6149,7 @@ test('Body partial-list row anchor keeps surviving row steady across rebuilds wh
       await page.evaluate(() => (window as unknown as RowAnchorWin)._body_row_anchor_ready?.()),
       'body active_touch: route check reports not ready under finger',
     ).toBe(false)
-    const bodyTouch = await runRebuildSample(posBody.anchorId, posBody.nextId, 'insert_above')
+    const bodyTouch = await runRebuildSample(posBody.anchorId, posBody.nextId, 'insert_above', null, 'body active_touch')
     console.log(`[row_anchor][${browserName}][body][active_touch] ${JSON.stringify(assertZeroWrites(bodyTouch, 'body active_touch'))}`)
     expect(bodyTouch.after.rowCount, 'body active_touch: rebuild ran').toBe(bodyTouch.before.rowCount + 1)
     if (cdp) {
@@ -6087,13 +6276,13 @@ test('Body partial-list row anchor keeps surviving row steady across rebuilds wh
     expect(pageLayout, 'Phase 2 runs in Page layout with Body row-anchor readiness off').toEqual(['page', 'page', false])
 
     const posPage = await positionPartialList('page', 6, 10)
-    const pageIns = await runRebuildSample(posPage.anchorId, posPage.nextId, 'insert_above')
+    const pageIns = await runRebuildSample(posPage.anchorId, posPage.nextId, 'insert_above', 'page', 'page insert_above')
     console.log(`[row_anchor][${browserName}][page][insert_above] ${JSON.stringify(assertZeroWrites(pageIns, 'page insert_above', { checkDocEl: true }))}`)
     expect(pageIns.after.rowCount, 'page insert_above: row count +1').toBe(pageIns.before.rowCount + 1)
     expect(pageIns.after.anchorIdx, 'page insert_above: anchor index +1').toBe(pageIns.before.anchorIdx + 1)
 
     await waitRowAnchorReady('page')
-    const pageRem = await runRebuildSample(posPage.anchorId, posPage.nextId, 'remove_above')
+    const pageRem = await runRebuildSample(posPage.anchorId, posPage.nextId, 'remove_above', 'page', 'page remove_above')
     console.log(`[row_anchor][${browserName}][page][remove_above] ${JSON.stringify(assertZeroWrites(pageRem, 'page remove_above', { checkDocEl: true }))}`)
     expect(pageRem.after.rowCount, 'page remove_above: row count -1').toBe(pageRem.before.rowCount - 1)
     expect(pageRem.after.anchorIdx, 'page remove_above: anchor index -1').toBe(pageRem.before.anchorIdx - 1)
