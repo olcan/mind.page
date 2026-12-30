@@ -2246,7 +2246,7 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
     await page2.evaluate(l => {
       ;(window._item('#sc_target') as any).write(l + '\nextra line below for stable box height', '')
     }, pullPosLine)
-    await checkPullPills(targetId, 'Δ +0.63', 'Pull plus 0.63 points toward lease', /\bpos\b/, '+10', 'Score plus 10 points')
+    await checkPullPills(targetId, '0.63 lease', 'Pull 0.63 points toward lease', /\bpos\b/, '+10', 'Score plus 10 points')
     expect(await rowIdsOf(snzScoredWidget), 'flipping pull keeps same-day 10p ahead of 3p').toEqual([negId, targetId, posId, zeroId])
     expect(await rowIdsOf(snzUnscoredWidget)).toEqual([unscSnzId])
     await expect(snzScoredWidget.locator(`.list-item-container.selected[data-id="${targetId}"]`)).toHaveCount(1)
@@ -2627,7 +2627,7 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
       ;(window._item('#sc_target') as any).write('#sc_target #todo 10p baseline height and live score target (pull:+0.63,for:lease)\nextra line below for stable box height', '')
     })
     await expect(snzScoredWidget.locator(`.list-item-container[data-id="${negId}"] mark.score.pull`)).toHaveAccessibleName('Pull minus 0.63 points away from lease', { timeout: 15_000 })
-    await expect(snzScoredWidget.locator(`.list-item-container[data-id="${targetId}"] mark.score.pull`)).toHaveAccessibleName('Pull plus 0.63 points toward lease', { timeout: 15_000 })
+    await expect(snzScoredWidget.locator(`.list-item-container[data-id="${targetId}"] mark.score.pull`)).toHaveAccessibleName('Pull 0.63 points toward lease', { timeout: 15_000 })
     const pullColors = await snzScoredWidget.evaluate((w, [tid, nid, pid, zid]) => {
       const containerBg = getComputedStyle(w.closest('.container') ?? w).backgroundColor
       const box = (id: string) => w.querySelector(`.list-item-container[data-id="${id}"]`) as HTMLElement

@@ -10736,6 +10736,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
               const [r, ak, tg, tx] = [row, askEl, tag, txtBox].map(e => e.getBoundingClientRect())
               const ag = age ? age.getBoundingClientRect() : null
               const bl = bell ? bell.getBoundingClientRect() : null
+              const askCs = getComputedStyle(askEl)
               const swCs = getComputedStyle(swEl)
               const swRect = swEl.getBoundingClientRect()
               const swVisHidden =
@@ -10806,7 +10807,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
               return {
                 rowW: rd(r.width), rowH: rd(r.height),
                 ageW: ag ? rd(ag.width) : 0, ageClipped,
-                askW: rd(ak.width), askClipped: askEl.scrollWidth > askEl.clientWidth + 1,
+                askW: rd(ak.width), askClipped: askEl.scrollWidth > askEl.clientWidth + 1, askEllipsis: askCs.textOverflow === 'ellipsis' && askCs.overflowX === 'clip',
                 swingShown: swShown, swingVisHidden: swVisHidden, swingW: sw ? rd(sw.width) : 0, swingClipped: swShown ? swEl.scrollWidth > swEl.clientWidth + 1 : false,
                 bellW: bl ? rd(bl.width) : 0,
                 tagLeft: rd(tg.left), tagRight: rd(tg.right),
@@ -10964,90 +10965,107 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
           BIN_USER,
           BIN_SECRET,
         )
+        const longPullAlias = 'north-industrial-waterfront-campus-lease'
+        const longPullSpoken = 'north industrial waterfront campus lease'
+        expect(longPullAlias.length, '40-character pull alias fixture').toBe(40)
         await page.evaluate(
-          ([delId, prefId, sufId, sdId]) => {
-            ;(window._item('id:' + delId, true) as any).write('#bl_ask_del_proj_long_name 3p (pull:+0.63,for:lease)\n#todo site permit review across multiple agencies and sites', '')
+          ([delId, prefId, sufId, sdId, longAlias]) => {
+            ;(window._item('id:' + delId, true) as any).write('#bl_ask_del_proj_long_name 3p (pull:0.63,for:yes)\n#todo site permit review across multiple agencies and sites', '')
             ;(window._item('id:' + prefId, true) as any).write('#bl_ask_pref_long_project_alpha_beta_gamma Open on time 3p #todo (pull:-0.63,for:lease)', '')
-            ;(window._item('id:' + sufId, true) as any).write('#todo Open on time 3p permit approval deadline across every county office bl_ask_suf_sentinel (pull:+0.63,for:lease)', '')
+            ;(window._item('id:' + sufId, true) as any).write(`#todo Open on time 3p permit approval deadline across every county office bl_ask_suf_sentinel (pull:0.63,for:${longAlias})`, '')
             ;(window._item('id:' + sdId, true) as any).write('#bl_ask_sd_long_project_alpha_beta_gamma Open on time 900719925474.09p #todo (pull:+900719925474.09,for:lease)', '')
           },
-          [askDel.lid, askPref.lid, askSuf.lid, askSd.lid] as const,
+          [askDel.lid, askPref.lid, askSuf.lid, askSd.lid, longPullAlias] as const,
         )
         await expect(askDelRow.locator('mark.age'), 'reused delegated pull age rendered').toHaveText('1h', { timeout: 15_000 })
         await expect(askDelRow.locator('mark.waits'), 'rearmed bell rendered on delegated pull row').toHaveText('checkin', { timeout: 15_000 })
-        await expect(askDelRow.locator('mark.score.pull'), 'delegated pull mark rendered').toHaveText('Δ +0.63', { timeout: 15_000 })
-        await expect(askDelRow.locator('mark.score.pull')).toHaveAccessibleName('Pull plus 0.63 points toward lease')
+        await expect(askDelRow.locator('mark.score.pull'), 'delegated pull mark visible').toBeVisible({ timeout: 15_000 })
+        await expect(askDelRow.locator('mark.score.pull'), 'delegated pull mark rendered').toHaveText('0.63 yes', { timeout: 15_000 })
+        await expect(askDelRow.locator('mark.score.pull')).toHaveAttribute('title', 'Pull 0.63 points toward yes')
+        await expect(askDelRow.locator('mark.score.pull')).toHaveAccessibleName('Pull 0.63 points toward yes')
         await expect(askDelRow.locator('mark.score.pull + mark.score')).toHaveAccessibleName('Score plus 3 points')
+        await expect(askPrefRow.locator('mark.score.pull'), 'prefix pull mark visible').toBeVisible({ timeout: 15_000 })
         await expect(askPrefRow.locator('mark.score.pull'), 'prefix pull mark rendered').toHaveText('Δ -0.63', { timeout: 15_000 })
         await expect(askPrefRow.locator('mark.score.pull')).toHaveAccessibleName('Pull minus 0.63 points away from lease')
         await expect(askPrefRow.locator('mark.score.pull + mark.score')).toHaveAccessibleName('Score plus 3 points')
-        await expect(askSufRow.locator('mark.score.pull'), 'suffix pull mark rendered').toHaveText('Δ +0.63', { timeout: 15_000 })
-        await expect(askSufRow.locator('mark.score.pull')).toHaveAccessibleName('Pull plus 0.63 points toward lease')
+        await expect(askSufRow.locator('mark.score.pull'), 'suffix 40-char pull mark visible').toBeVisible({ timeout: 15_000 })
+        await expect(askSufRow.locator('mark.score.pull'), 'suffix 40-char pull mark rendered').toHaveText(`0.63 ${longPullSpoken}`, { timeout: 15_000 })
+        await expect(askSufRow.locator('mark.score.pull')).toHaveAttribute('title', `Pull 0.63 points toward ${longPullSpoken}`)
+        await expect(askSufRow.locator('mark.score.pull')).toHaveAccessibleName(`Pull 0.63 points toward ${longPullSpoken}`)
         await expect(askSufRow.locator('mark.score.pull + mark.score')).toHaveAccessibleName('Score plus 3 points')
         await expect(askSdRow.locator('mark.age'), 'someday ×2 age retained for pull boundary').toHaveText('∞ ×2', { timeout: 15_000 })
-        await expect(askSdRow.locator('mark.score.pull')).toHaveAccessibleName('Pull plus 900719925474.09 points toward lease', { timeout: 15_000 })
+        await expect(askSdRow.locator('mark.score.pull'), 'extreme pull mark visible').toBeVisible({ timeout: 15_000 })
+        await expect(askSdRow.locator('mark.score.pull')).toHaveAccessibleName('Pull 900719925474.09 points toward lease', { timeout: 15_000 })
         await expect(askSdRow.locator('mark.score.pull + mark.score')).toHaveAccessibleName('Score plus 900719925474.09 points')
 
-        // 320 px delegated pull with age+bell: paired points visually hidden, computed accessible name preserved
+        // 320 px delegated pull with age+bell: short alias fits in full, paired points visually hidden, computed accessible name preserved
         await page.setViewportSize({ width: 320, height: 800 })
+        await expect(askDelRow.locator('mark.score.pull'), '320 px short pull mark visible').toBeVisible()
+        await expect(askDelRow.locator('mark.score.pull')).toHaveAccessibleName('Pull 0.63 points toward yes')
         await expect(askDelRow.locator('mark.score.pull + mark.score'), '320 px hidden paired points keep accessible name').toHaveAccessibleName('Score plus 3 points')
         const pullDel320 = await measureAskRow(askDelSel, 'site', false, PULL_PAIR)
         expect(pullDel320, `320px pull del age+bell: ${JSON.stringify(pullDel320)}`).toMatchObject({
-          swingShown: false, swingVisHidden: true, askClipped: false, oneLine: true, ordered: true,
+          swingShown: false, swingVisHidden: true, askClipped: false, askEllipsis: true, oneLine: true, ordered: true,
           hitAge: true, hitAsk: true, hitBell: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
         })
 
-        // 360 px delegated pull with age+bell (normal and extreme feasible pair)
+        // 360 px delegated pull with age+bell (short alias fits, and separate extreme feasible pair truncates)
         await page.setViewportSize({ width: 360, height: 800 })
+        await expect(askDelRow.locator('mark.score.pull'), '360 px short pull mark visible').toBeVisible()
         await expect(askDelRow.locator('mark.score.pull + mark.score'), '360 px hidden paired points keep accessible name').toHaveAccessibleName('Score plus 3 points')
         const pullDel360 = await measureAskRow(askDelSel, 'site', false, PULL_PAIR)
         expect(pullDel360, `360px pull del age+bell: ${JSON.stringify(pullDel360)}`).toMatchObject({
-          swingShown: false, swingVisHidden: true, askClipped: false, oneLine: true, ordered: true,
+          swingShown: false, swingVisHidden: true, askClipped: false, askEllipsis: true, oneLine: true, ordered: true,
           hitAge: true, hitAsk: true, hitBell: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
         })
         await page.evaluate(id => {
           ;(window._item('id:' + id, true) as any).write('#bl_ask_del_proj_long_name 900719925474.09p (pull:+900719925474.09,for:lease)\n#todo site permit review across multiple agencies and sites', '')
         }, askDel.lid)
-        await expect(askDelRow.locator('mark.score.pull')).toHaveAccessibleName('Pull plus 900719925474.09 points toward lease', { timeout: 10_000 })
+        await expect(askDelRow.locator('mark.score.pull')).toBeVisible({ timeout: 10_000 })
+        await expect(askDelRow.locator('mark.score.pull')).toHaveAccessibleName('Pull 900719925474.09 points toward lease', { timeout: 10_000 })
         await expect(askDelRow.locator('mark.score.pull + mark.score')).toHaveAccessibleName('Score plus 900719925474.09 points')
         const pullDel360Max = await measureAskRow(askDelSel, 'site', false, PULL_PAIR)
         expect(pullDel360Max, `360px pull del max+bell: ${JSON.stringify(pullDel360Max)}`).toMatchObject({
-          swingShown: false, swingVisHidden: true, askClipped: true, oneLine: true, ordered: true,
+          swingShown: false, swingVisHidden: true, askClipped: true, askEllipsis: true, oneLine: true, ordered: true,
           hitAge: true, hitAsk: true, hitBell: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
         })
         await page.evaluate(id => {
-          ;(window._item('id:' + id, true) as any).write('#bl_ask_del_proj_long_name 3p (pull:+0.63,for:lease)\n#todo site permit review across multiple agencies and sites', '')
+          ;(window._item('id:' + id, true) as any).write('#bl_ask_del_proj_long_name 3p (pull:0.63,for:yes)\n#todo site permit review across multiple agencies and sites', '')
         }, askDel.lid)
-        await expect(askDelRow.locator('mark.score.pull')).toHaveText('Δ +0.63', { timeout: 10_000 })
+        await expect(askDelRow.locator('mark.score.pull')).toBeVisible({ timeout: 10_000 })
+        await expect(askDelRow.locator('mark.score.pull')).toHaveText('0.63 yes', { timeout: 10_000 })
 
-        // 360 px prefix, suffix, and long `∞ ×2` Someday prefix with large feasible pair
+        // 360 px prefix (legacy negative), suffix (40-char alias overflows with ellipsis), and long `∞ ×2` Someday prefix with large feasible pair
         const pullPref360 = await measureAskRow(askPrefSel, 'time', true, PULL_PAIR)
         expect(pullPref360, `360px pull pref: ${JSON.stringify(pullPref360)}`).toMatchObject({
-          rtl: true, txtOverflow: true, swingShown: true, swingVisHidden: false, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
+          rtl: true, txtOverflow: true, swingShown: true, swingVisHidden: false, askClipped: false, askEllipsis: true, swingClipped: false, oneLine: true, ordered: true,
           hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
         })
+        await expect(askSufRow.locator('mark.score.pull'), '360 px 40-char suffix pull mark visible').toBeVisible()
+        await expect(askSufRow.locator('mark.score.pull')).toHaveAccessibleName(`Pull 0.63 points toward ${longPullSpoken}`)
         const pullSuf360 = await measureAskRow(askSufSel, 'Open', false, PULL_PAIR)
-        expect(pullSuf360, `360px pull suf: ${JSON.stringify(pullSuf360)}`).toMatchObject({
-          rtl: false, txtOverflow: true, swingShown: true, swingVisHidden: false, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
+        expect(pullSuf360, `360px pull suf 40-char: ${JSON.stringify(pullSuf360)}`).toMatchObject({
+          rtl: false, txtOverflow: true, swingShown: true, swingVisHidden: false, askClipped: true, askEllipsis: true, swingClipped: false, oneLine: true, ordered: true,
           hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
         })
         const pullSd2360 = await measureAskRow(askSdSel, 'time', true, PULL_PAIR)
         expect(pullSd2360, `360px pull someday x2 max prefix: ${JSON.stringify(pullSd2360)}`).toMatchObject({
-          rtl: true, txtOverflow: true, swingShown: true, swingVisHidden: false, ageClipped: false, askClipped: true, swingClipped: true, oneLine: true, ordered: true,
+          rtl: true, txtOverflow: true, swingShown: true, swingVisHidden: false, ageClipped: false, askClipped: true, askEllipsis: true, swingClipped: true, oneLine: true, ordered: true,
           hitAge: true, hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
         })
         expect(pullSd2360!.rowH, 'someday ×2 pull row keeps same height as suffix pull row at 360 px').toBeCloseTo(pullSuf360!.rowH, 1)
 
         // 361 px boundary: delegated age+bell restores paired points AND long `∞ ×2` Someday prefix stays bounded
         await page.setViewportSize({ width: 361, height: 800 })
+        await expect(askDelRow.locator('mark.score.pull'), '361 px short pull mark visible').toBeVisible()
         const pullDel361 = await measureAskRow(askDelSel, 'site', false, PULL_PAIR)
         expect(pullDel361, `361px pull del age+bell: ${JSON.stringify(pullDel361)}`).toMatchObject({
-          swingShown: true, swingVisHidden: false, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
+          swingShown: true, swingVisHidden: false, askClipped: false, askEllipsis: true, swingClipped: false, oneLine: true, ordered: true,
           hitAge: true, hitAsk: true, hitSwing: true, hitBell: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
         })
         const pullSd2361 = await measureAskRow(askSdSel, 'time', true, PULL_PAIR)
         expect(pullSd2361, `361px pull someday x2 max prefix: ${JSON.stringify(pullSd2361)}`).toMatchObject({
-          rtl: true, txtOverflow: true, swingShown: true, swingVisHidden: false, ageClipped: false, askClipped: true, swingClipped: true, oneLine: true, ordered: true,
+          rtl: true, txtOverflow: true, swingShown: true, swingVisHidden: false, ageClipped: false, askClipped: true, askEllipsis: true, swingClipped: true, oneLine: true, ordered: true,
           hitAge: true, hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
         })
 
@@ -11055,8 +11073,18 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         await page.setViewportSize({ width: 420, height: 800 })
         const pullDel420 = await measureAskRow(askDelSel, 'site', false, PULL_PAIR)
         expect(pullDel420, `420px pull del age+bell: ${JSON.stringify(pullDel420)}`).toMatchObject({
-          swingShown: true, swingVisHidden: false, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
+          swingShown: true, swingVisHidden: false, askClipped: false, askEllipsis: true, swingClipped: false, oneLine: true, ordered: true,
           hitAge: true, hitAsk: true, hitSwing: true, hitBell: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+
+        // 600 px (> 480 px): 40-char alias stays capped with ellipsis at the 10.1ch bound while keeping accessible name and row usable
+        await page.setViewportSize({ width: 600, height: 800 })
+        await expect(askSufRow.locator('mark.score.pull'), '600 px 40-char suffix pull mark visible').toBeVisible()
+        await expect(askSufRow.locator('mark.score.pull')).toHaveAccessibleName(`Pull 0.63 points toward ${longPullSpoken}`)
+        const pullSuf600 = await measureAskRow(askSufSel, 'Open', false, PULL_PAIR)
+        expect(pullSuf600, `600px pull suf 40-char: ${JSON.stringify(pullSuf600)}`).toMatchObject({
+          rtl: false, swingShown: true, swingVisHidden: false, askClipped: true, askEllipsis: true, swingClipped: false, oneLine: true, ordered: true,
+          hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
         })
 
         // Back to 360 px: paired points hide again; click bell to clear -> age alone shows both marks immediately
@@ -11067,8 +11095,70 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         await expect(askDelRow.locator('mark.waits'), 'bell cleared on 360 px delegated pull row').toHaveCount(0, { timeout: 10_000 })
         const pullDel360Cleared = await measureAskRow(askDelSel, 'site', false, PULL_PAIR)
         expect(pullDel360Cleared, `360px pull del age-only: ${JSON.stringify(pullDel360Cleared)}`).toMatchObject({
-          swingShown: true, swingVisHidden: false, askClipped: false, swingClipped: false, oneLine: true, ordered: true,
+          swingShown: true, swingVisHidden: false, askClipped: false, askEllipsis: true, swingClipped: false, oneLine: true, ordered: true,
           hitAge: true, hitAsk: true, hitSwing: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+
+        // 480 px and 481 px boundary comparison on the named delegated row with idle wake (`15m 12h`
+        // + clock), uncleared `checkin` bell, large points (`900719925474.09p`), and small pull
+        // with the 40-char alias (`pull:0.63`)
+        await saved()
+        await writeStore(
+          (await storeDocId(`global_store_${askDel.sid}`, BIN_USER, BIN_SECRET)) ?? 'e2e-ask-del-store',
+          `global_store_${askDel.sid}`,
+          {
+            _agent: {
+              state: {
+                held: 'agent',
+                reason: 'delegated',
+                project: true,
+                epoch: 2,
+                rev: 10,
+                surfaced: 2,
+                surfaced_at: Date.now(),
+                updated: Date.now() - (15 * 60 + 5) * 1000,
+                wake: Date.now() + 11.5 * 3_600_000,
+              },
+            },
+          },
+          BIN_USER,
+          BIN_SECRET,
+        )
+        await page.evaluate(
+          ([delId, longAlias]) => {
+            ;(window._item('id:' + delId, true) as any).write(
+              `#bl_ask_del_proj_long_name 900719925474.09p (pull:0.63,for:${longAlias})\n#todo site permit review across multiple agencies and sites`,
+              '',
+            )
+          },
+          [askDel.lid, longPullAlias] as const,
+        )
+        await page.setViewportSize({ width: 480, height: 800 })
+        await expect(askDelRow.locator('mark.age.wake:not(.busy)'), '480 px delegated pull row shows 15m 12h idle wake').toHaveText('15m 12h', { timeout: 15_000 })
+        await expect(askDelRow.locator('mark.waits'), '480 px delegated pull row shows uncleared checkin bell').toBeVisible({ timeout: 15_000 })
+        await expect(askDelRow.locator('mark.waits')).toHaveText('checkin', { timeout: 15_000 })
+        await expect(askDelRow.locator('mark.score.pull'), '480 px delegated pull mark visible').toBeVisible({ timeout: 15_000 })
+        await expect(askDelRow.locator('mark.score.pull')).toHaveAccessibleName(`Pull 0.63 points toward ${longPullSpoken}`, { timeout: 15_000 })
+        await expect(askDelRow.locator('mark.score.pull + mark.score'), '480 px delegated paired points visible').toBeVisible({ timeout: 15_000 })
+        await expect(askDelRow.locator('mark.score.pull + mark.score')).toHaveAccessibleName('Score plus 900719925474.09 points', { timeout: 15_000 })
+        const pullDel480 = await measureAskRow(askDelSel, 'site', false, PULL_PAIR)
+
+        await page.setViewportSize({ width: 481, height: 800 })
+        await expect(askDelRow.locator('mark.waits'), '481 px delegated pull row shows uncleared checkin bell').toBeVisible()
+        await expect(askDelRow.locator('mark.score.pull'), '481 px delegated pull mark visible').toBeVisible()
+        await expect(askDelRow.locator('mark.score.pull')).toHaveAccessibleName(`Pull 0.63 points toward ${longPullSpoken}`)
+        await expect(askDelRow.locator('mark.score.pull + mark.score'), '481 px delegated paired points visible').toBeVisible()
+        await expect(askDelRow.locator('mark.score.pull + mark.score')).toHaveAccessibleName('Score plus 900719925474.09 points')
+        const pullDel481 = await measureAskRow(askDelSel, 'site', false, PULL_PAIR)
+
+        console.log('PULL_480_481_METRICS', JSON.stringify({ pullDel480, pullDel481 }))
+        expect(pullDel480, `480px pull del wake+bell+40char+maxpts: ${JSON.stringify(pullDel480)}`).toMatchObject({
+          swingShown: true, swingVisHidden: false, askClipped: true, askEllipsis: true, oneLine: true, ordered: true,
+          hitAge: true, hitAsk: true, hitSwing: true, hitBell: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+        expect(pullDel481, `481px pull del wake+bell+40char+maxpts: ${JSON.stringify(pullDel481)}`).toMatchObject({
+          swingShown: true, swingVisHidden: false, askClipped: true, askEllipsis: true, oneLine: true, ordered: true,
+          hitAge: true, hitAsk: true, hitSwing: true, hitBell: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
         })
         console.log(
           'PULL_NARROW_METRICS',
@@ -11079,8 +11169,11 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
             pullDel361,
             pullDel420,
             pullDel360Cleared,
+            pullDel480,
+            pullDel481,
             pullPref360,
             pullSuf360,
+            pullSuf600,
             pullSd2360,
             pullSd2361,
           }),
@@ -11564,7 +11657,7 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
     }
     expect(phoneAskRefusedDeletes, 'no server-side cleanup delete refused for phone ask fixture').toBe(0)
 
-    // Mobile touch (hover: none) at 390x844 for pull row: real .tap() on EACH visible mark (`Δ +0.63` and `+3`),
+    // Mobile touch (hover: none) at 390x844 for pull row: real .tap() on EACH visible mark (`0.63 lease` and `+3`),
     // resetting target between taps, verifying target ID, original selection slice, full comparison in view,
     // independent #todo and bell actions, and shared server cleanup
     let phonePullRefusedDeletes = 0
@@ -11589,9 +11682,10 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
       const phonePullMark = phonePullRow.locator('mark.score.pull')
       const phonePullPts = phonePullRow.locator('mark.score.pull + mark.score')
       const phonePullBell = phonePullRow.locator('mark.waits')
-      await expect(phonePullMark, 'phone pull mark shows Δ +0.63').toHaveText('Δ +0.63', { timeout: 15_000 })
-      await expect(phonePullMark).toHaveAttribute('title', 'Pull plus 0.63 points toward lease')
-      await expect(phonePullMark).toHaveAccessibleName('Pull plus 0.63 points toward lease')
+      await expect(phonePullMark, 'phone pull mark visible').toBeVisible({ timeout: 15_000 })
+      await expect(phonePullMark, 'phone pull mark shows 0.63 lease').toHaveText('0.63 lease', { timeout: 15_000 })
+      await expect(phonePullMark).toHaveAttribute('title', 'Pull 0.63 points toward lease')
+      await expect(phonePullMark).toHaveAccessibleName('Pull 0.63 points toward lease')
       await expect(phonePullPts, 'phone paired points mark shows +3').toHaveText('+3', { timeout: 15_000 })
       await expect(phonePullPts).toHaveAccessibleName('Score plus 3 points')
       await expect(phonePullBell, 'phone pull row shows question bell').toHaveText('question', { timeout: 15_000 })
