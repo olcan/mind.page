@@ -13281,6 +13281,7 @@
   } from '../sync_work'
   import { createSaveTaskCounter, isPersonalOwner } from '../sync_green_diag'
   import { createSyncWaitDiag, readSyncWaitRouteFacts } from '../sync_wait_diag'
+  import { createMacroCount } from '../macro_count'
   import {
     bindShiftDom,
     createShiftHost,
@@ -15295,6 +15296,17 @@
       const macroExpansionQuantum = 25 // time for macros in single quantum (before going idle)
       const slowMacroWarningThreshold = 250 // warn about macros taking longer than this
       let firstPassExpansionDone = false
+      const macroCount = createMacroCount({
+        now: () => performance.now(),
+        wallNow: () => Date.now(),
+        isEligible: () => window.self === window.top && isPersonalOwnerNow(),
+        isHidden: () =>
+          (typeof document !== 'undefined' && document.visibilityState !== 'visible') ||
+          !!(instance && instance.hidden_time > 0),
+        shell: () => nativeShellAtLoad,
+        platform: () => (typeof navigator !== 'undefined' ? navigator.platform : undefined),
+        warn: warnDiagnostic,
+      })
       function expandMacros() {
         if (
           !initialized || // not initialized yet
@@ -15306,6 +15318,8 @@
         let expansions = 0
         let errors = 0
         let index = 0
+        let yielded = false
+        const counting = macroCount.beginScan()
         for (const item of items) {
           index = item.index
           if (item.expanded?.error) continue // had errors in last expansion, need manual re-eval (render or read)
@@ -15313,17 +15327,23 @@
           // init or reset macro expansion state via item.read w/ eval_macros:true
           // note the reset conditions here (deephash, version, etc) should match those in toHTML in Item.svelte
           if (!item.expanded || item.expanded.deephash != item.deephash || item.expanded.version != item.version) {
-            if (Date.now() - start > macroExpansionQuantum) break // out of time for another expansion
+            if (Date.now() - start > macroExpansionQuantum) {
+              yielded = true
+              break // out of time for another expansion
+            }
             try {
               const macro_start = Date.now()
               _item(item.id).read('', { eval_macros: true }) // sets item.expanded directly
               const macro_time = Date.now() - macro_start
               if (macro_time > slowMacroWarningThreshold)
                 console.warn(`slow macros (${macro_time}ms) in item ${item.name}`)
-            } catch (e) {} // errors already logged
+            } catch (e) {
+              errors++
+            } // errors already logged
             expansions++
           }
         }
+        if (counting) macroCount.endScan(yielded, items.length, expansions, errors)
         // if (expansions) {
         //   ;(firstPassExpansionDone ? console.debug : init_log)(
         //     `expanded macros in ${index + 1}/${items.length} items ` + `(+${expansions} in ${Date.now() - start}ms)`

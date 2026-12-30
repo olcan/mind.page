@@ -35,7 +35,7 @@ export type WakeTraceFetchHandle = {
 export const isWakeTraceActiveAt = (wallMs: number): boolean =>
   typeof wallMs === 'number' && Number.isFinite(wallMs) && wallMs < WAKE_TRACE_END_MS
 
-function normPlatform(platform: unknown): string {
+export function normPlatform(platform: unknown): string {
   if (typeof platform !== 'string') return 'oth'
   if (platform === 'iPhone') return 'iph'
   if (platform === 'iPad') return 'ipa'
