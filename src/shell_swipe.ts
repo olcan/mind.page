@@ -302,7 +302,7 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
   const { win, doc } = deps, obs = deps.observer ?? null, cue = deps.cue ?? null
   const now = deps.now ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()))
   const safe = (fn: () => void) => { try { fn() } catch {} }
-  type ActiveGesture = { readonly kind: 'pair' | 'single'; readonly idA: number; readonly targetA: EventTarget | null; readonly idB: number; readonly targetB: EventTarget | null; revealed: boolean; cueSide: SwipeDirection | null; cueProg: number; hadSel: boolean }
+  type ActiveGesture = { readonly kind: 'pair' | 'single'; readonly idA: number; readonly targetA: EventTarget | null; readonly idB: number; readonly targetB: EventTarget | null; revealed: boolean; cueSide: SwipeDirection | null; cueProg: number; hadSel: boolean; deferredMaxMs: boolean }
   type PendingHalf =
     | { readonly kind: 'start'; readonly time: number; readonly arr: number; readonly te: TouchEvent; readonly s0: TouchSample; readonly s1: TouchSample; readonly t0: EventTarget; readonly t1: EventTarget; readonly needS: TouchSample; readonly needT: EventTarget; readonly changed: readonly TouchSample[]; readonly eligWhy: SwipeReason | null; readonly eligible: boolean; readonly svgWaived: boolean }
     | { readonly kind: 'end'; readonly time: number; readonly arr: number; readonly te: TouchEvent; readonly end: TouchSample; readonly remId: number; readonly remTarget: EventTarget }
@@ -346,10 +346,10 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     } catch {}
     if (!shown) hideCue(true)
   }
-  const updateCue = (startTime: number, side: SwipeDirection, p: number, qualified: boolean, time: number) => {
+  const updateCue = (side: SwipeDirection, p: number, qualified: boolean) => {
     if (!cue || !active || active.hadSel) return
     if (active.revealed) {
-      if (cueMode !== 'preview' || cueTimer === null) return
+      if (cueMode !== 'preview') return
       if (p !== active.cueProg) {
         try {
           cue.update(p)
@@ -367,12 +367,6 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     if (doc.visibilityState !== 'visible') return
     const counts = readCueCounts(win)
     clearCueTimer()
-    const run = ++cueRun
-    try {
-      cueTimer = win.setTimeout(() => { if (cueRun === run) hideCue() }, Math.max(0, SWIPE.maxMs - (time - startTime)))
-    } catch {
-      return
-    }
     cueMode = 'preview'
     let shown = false
     try {
@@ -626,6 +620,12 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     e.stopImmediatePropagation?.()
     if (isClick) suppressMouse = false
   }
+  const isFreshStart = (touches: readonly TouchSample[], changed: readonly TouchSample[]): boolean => {
+    if (touches.length === 1 && changed.length === 1) return finite(touches[0]) && sameSample(changed[0], touches[0])
+    if (touches.length !== 2 || changed.length !== 2 || !finite(touches[0]) || !finite(touches[1]) || touches[0].id === touches[1].id) return false
+    const c0 = byId(changed, touches[0].id), c1 = byId(changed, touches[1].id)
+    return !!c0 && !!c1 && sameSample(c0, touches[0]) && sameSample(c1, touches[1])
+  }
   const onTouch = (type: 'touchstart' | 'touchmove' | 'touchend') => (e: Event) => {
     const te = e as TouchEvent
     if (!te.isTrusted) return
@@ -642,7 +642,7 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
           if (state.phase === 'tracking') {
             hideCue()
             suppressMouse = p.svgWaived
-            active = { kind: 'pair', idA: p.s0.id, targetA: p.t0, idB: p.s1.id, targetB: p.t1, revealed: false, cueSide: null, cueProg: 0, hadSel: false }
+            active = { kind: 'pair', idA: p.s0.id, targetA: p.t0, idB: p.s1.id, targetB: p.t1, revealed: false, cueSide: null, cueProg: 0, hadSel: false, deferredMaxMs: false }
           } else {
             detachActive()
           }
@@ -669,7 +669,14 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     }
     if (type === 'touchmove' && (state.phase === 'idle' || state.phase === 'rejected')) { if (obs) safe(() => obs.onSkipMove?.(te)); return }
     if (type === 'touchend' && state.phase === 'idle' && (te.touches?.length ?? 0) === 0) { if (obs) safe(() => obs.onIdleEnd?.()); return }
-    const prev = state, time = eventTime(te), touches = sample(te.touches), changed = type === 'touchmove' ? [] : sample(te.changedTouches)
+    const time = eventTime(te), touches = sample(te.touches), changed = type === 'touchmove' ? [] : sample(te.changedTouches)
+    if (type === 'touchstart' && state.phase !== 'idle' && Number.isFinite(time) && isFreshStart(touches, changed)) {
+      state = IDLE_SWIPE_STATE
+      oneHadSel = false
+      detachActive()
+      hidePreview()
+    }
+    const prev = state
     if (type === 'touchstart' && state.phase === 'idle' && touches.length === 2 && changed.length === 1 && Number.isFinite(time)) {
       const s0 = touches[0], s1 = touches[1], t0 = te.touches[0]?.target ?? null, t1 = te.touches[1]?.target ?? null, ch = changed[0], chT = te.changedTouches[0]?.target ?? null
       const match0 = sameSample(ch, s0) && chT === t0, match1 = sameSample(ch, s1) && chT === t1
@@ -710,9 +717,9 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     if ((prev.phase === 'idle' || prev.phase === 'one') && state.phase === 'tracking') {
       hideCue()
       suppressMouse = svgWaived
-      active = { kind: 'pair', idA: touches[0].id, targetA: te.touches[0]?.target ?? null, idB: touches[1].id, targetB: te.touches[1]?.target ?? null, revealed: false, cueSide: null, cueProg: 0, hadSel: false }
+      active = { kind: 'pair', idA: touches[0].id, targetA: te.touches[0]?.target ?? null, idB: touches[1].id, targetB: te.touches[1]?.target ?? null, revealed: false, cueSide: null, cueProg: 0, hadSel: false, deferredMaxMs: false }
     } else if (prev.phase === 'idle' && isLiveSingle(state)) {
-      active = { kind: 'single', idA: touches[0].id, targetA: te.touches[0]?.target ?? null, idB: -1, targetB: null, revealed: false, cueSide: null, cueProg: 0, hadSel: false }
+      active = { kind: 'single', idA: touches[0].id, targetA: te.touches[0]?.target ?? null, idB: -1, targetB: null, revealed: false, cueSide: null, cueProg: 0, hadSel: false, deferredMaxMs: false }
     }
     const why = step.reason === 'ineligible' ? (eligWhy ?? 'route') : step.reason
     if (obs) safe(() => obs.onTouch?.(type, te, prev, state, time, arr, touches, changed, why, step.action))
@@ -722,19 +729,25 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     } else if (state.phase === 'lifting') {
       if (type === 'touchend') hidePreview()
     } else if (state.phase === 'tracking') {
-      if (type === 'touchmove') updateCue(state.startTime, state.sign > 0 ? -1 : 1, cueProgress(state), qualifyReason(state, CUE_DIST) === null, time)
+      if (type === 'touchmove') updateCue(state.sign > 0 ? -1 : 1, cueProgress(state), qualifyReason(state, CUE_DIST) === null)
     } else if (isLiveSingle(state)) {
       if (type === 'touchmove') {
         const qualified = qualifyContact(state.edge.c, CUE_DIST) === null
         if (qualified && active?.kind === 'single' && !active.hadSel) suppressMouse = true
-        updateCue(state.time, state.edge.direction, singleCueProgress(state.edge.c), qualified, time)
+        updateCue(state.edge.direction, singleCueProgress(state.edge.c), qualified)
       }
     } else {
       if (type === 'touchend' && isLiveSingle(prev) && active?.kind === 'single' && !active.hadSel && touches.length === 0 && !targetMismatch && step.reason === 'short' && changed.length === 1 && changed[0].id === prev.id && finite(changed[0])) {
         const endEdge = stepEdge(prev.edge, changed[0], prev.time, time)
         if (typeof endEdge !== 'string' && qualifyContact(endEdge.c, CUE_DIST) === null) suppressMouse = true
       }
-      cancelActive(why)
+      if (type === 'touchmove' && why === 'max_ms' && state.phase === 'rejected' && active && active.cueSide !== null && cueMode === 'preview') {
+        startToken = null
+        startScroll = null
+        active.deferredMaxMs = true
+      } else {
+        cancelActive(why ?? (type === 'touchend' && active?.deferredMaxMs ? 'max_ms' : null))
+      }
     }
   }
   const onScrollOrScale = (kind: 'scroll' | 'vp_scroll' | 'vp_resize') => (e: Event) => {
@@ -761,7 +774,7 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     [win, 'pointerdown', e => { const pe = e as PointerEvent; if (pe.isTrusted && (pe.pointerType === 'mouse' || pe.pointerType === 'pen')) suppressMouse = false }, pc],
     [win, 'mousedown', onCompatMouse(false), cap], [win, 'click', onCompatMouse(true), cap],
     [win, 'choose', e => {
-      if (state.phase === 'one' && e.target instanceof Element && e.target.matches('.todoer-widget > .list')) {
+      if ((state.phase === 'one' || (active?.kind === 'single' && active.deferredMaxMs)) && e.target instanceof Element && e.target.matches('.todoer-widget > .list')) {
         state = REJECTED; oneHadSel = false; cancelActive(null)
       }
     }, pc],
