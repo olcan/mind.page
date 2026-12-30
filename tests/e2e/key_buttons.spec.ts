@@ -3822,6 +3822,7 @@ test.describe('wide touch single-row bar', () => {
     phone = await phoneCtx.newPage()
     phone.on('pageerror', err => void pageErrors.push(err.message))
     await loadAdmin(phone)
+    expect(await phone.evaluate(() => window._scroller_mode), 'fresh touch context uses body layout').toBe('body')
     await expect.poll(() => phone.evaluate(() => (window as any)._key_buttons?.disposed === false), { timeout: 15_000 }).toBe(true)
     await expect(phone.locator('.todoer-widget').first()).toBeVisible({ timeout: 15_000 })
     await expect(phone.locator(PILL)).toBeVisible({ timeout: 15_000 })
@@ -4163,8 +4164,9 @@ test.describe('wide touch single-row bar', () => {
       cls: string[]
       panel: Box | null
       sheet: Box | null
-      phase: { text: string; box: Box | null; cls: string[] }
-      target: { text: string; box: Box | null; cls: string[] }
+      head: Box | null
+      phase: { text: string; box: Box | null; cls: string[]; scrollW: number; clientW: number }
+      target: { text: string; box: Box | null; cls: string[]; title: string | null; scrollW: number; clientW: number }
       status: {
         hidden: boolean
         box: Box | null
@@ -4200,6 +4202,7 @@ test.describe('wide touch single-row bar', () => {
         const cls = (el: Element | null) => ((el as HTMLElement | null)?.className ?? '').split(/\s+/).filter(Boolean)
         const panel = document.querySelector('.talker-panel') as HTMLElement | null
         const sheet = document.querySelector('.talker-sheet') as HTMLElement | null
+        const head = panel?.querySelector('.talker-head') as HTMLElement | null
         const phase = panel?.querySelector('.talker-phase') as HTMLElement | null
         const target = panel?.querySelector('.talker-target') as HTMLElement | null
         const status = panel?.querySelector('.talker-status') as HTMLElement | null
@@ -4240,8 +4243,22 @@ test.describe('wide touch single-row bar', () => {
           cls: cls(panel),
           panel: box(panel),
           sheet: box(sheet),
-          phase: { text: phase?.textContent ?? '', box: box(phase), cls: cls(phase) },
-          target: { text: target?.textContent ?? '', box: box(target), cls: cls(target) },
+          head: box(head),
+          phase: {
+            text: phase?.textContent ?? '',
+            box: box(phase),
+            cls: cls(phase),
+            scrollW: phase?.scrollWidth ?? 0,
+            clientW: phase?.clientWidth ?? 0,
+          },
+          target: {
+            text: target?.textContent ?? '',
+            box: box(target),
+            cls: cls(target),
+            title: target?.getAttribute('title') ?? null,
+            scrollW: target?.scrollWidth ?? 0,
+            clientW: target?.clientWidth ?? 0,
+          },
           status: {
             hidden: status ? !!status.hidden : true,
             box: box(status),
@@ -4267,8 +4284,15 @@ test.describe('wide touch single-row bar', () => {
         }
       })
 
-    const assertWideRow = (p: PanelSnap, ctx: string, expectedBarH: number) => {
+    const assertWideRow = (
+      p: PanelSnap,
+      ctx: string,
+      expectedBarH: number,
+      order: 'ordinary' | 'waiting' = 'ordinary'
+    ) => {
       expect(p.cls, `${ctx}: has docked & wide`).toEqual(expect.arrayContaining(['docked', 'wide']))
+      if (order === 'waiting') expect(p.cls, `${ctx}: has waiting class`).toContain('waiting')
+      else expect(p.cls, `${ctx}: has no waiting class`).not.toContain('waiting')
       expect(p.panel, `${ctx}: panel visible`).not.toBeNull()
       expect(p.sheet, `${ctx}: sheet visible`).not.toBeNull()
       expect(Math.round(p.panel!.height), `${ctx}: one row of 46 px`).toBe(46)
@@ -4290,11 +4314,27 @@ test.describe('wide touch single-row bar', () => {
       for (let i = 0; i < sorted.length - 1; i++) {
         expect(sorted[i].box.right, `${ctx}: ${sorted[i].id} does not overlap ${sorted[i + 1].id}`).toBeLessThanOrEqual(sorted[i + 1].box.left + 0.5)
       }
-      // Target sits strictly between left actions and right group
-      const leftMax = Math.max(...sorted.filter(b => b.kind === 'action').map(b => b.box.right))
+      // Ordinary order: actions left of destination left of right group; waiting order: both context lines left of Stop left of right group
+      const actionBoxes = sorted.filter(b => b.kind === 'action').map(b => b.box)
+      const actionMin = Math.min(...actionBoxes.map(b => b.left))
+      const actionMax = Math.max(...actionBoxes.map(b => b.right))
       const rightMin = Math.min(...sorted.filter(b => b.kind !== 'action').map(b => b.box.left))
-      expect(p.target.box!.left, `${ctx}: destination right of actions`).toBeGreaterThanOrEqual(leftMax - 0.5)
-      expect(p.target.box!.right, `${ctx}: destination left of right group`).toBeLessThanOrEqual(rightMin + 0.5)
+      if (order === 'waiting') {
+        expect(p.phase.box, `${ctx}: Waiting word visible`).not.toBeNull()
+        expect(p.phase.box!.left, `${ctx}: phase inside panel`).toBeGreaterThanOrEqual(p.panel!.left - 0.5)
+        expect(p.phase.box!.right, `${ctx}: phase left of destination`).toBeLessThanOrEqual(p.target.box!.left + 0.5)
+        expect(p.target.box!.right, `${ctx}: destination left of Stop waiting`).toBeLessThanOrEqual(actionMin + 0.5)
+        if (!p.status.hidden) {
+          expect(p.status.box, `${ctx}: status visible`).not.toBeNull()
+          expect(p.status.box!.left, `${ctx}: status inside panel`).toBeGreaterThanOrEqual(p.panel!.left - 0.5)
+          expect(p.status.box!.right, `${ctx}: status left of Stop waiting`).toBeLessThanOrEqual(actionMin + 0.5)
+          expect(p.status.box!.top, `${ctx}: status below line 1`).toBeGreaterThanOrEqual(p.target.box!.bottom - 1)
+        }
+        expect(actionMax, `${ctx}: Stop waiting left of right group`).toBeLessThanOrEqual(rightMin + 0.5)
+      } else {
+        expect(p.target.box!.left, `${ctx}: destination right of actions`).toBeGreaterThanOrEqual(actionMax - 0.5)
+        expect(p.target.box!.right, `${ctx}: destination left of right group`).toBeLessThanOrEqual(rightMin + 0.5)
+      }
     }
 
     try {
@@ -4317,6 +4357,14 @@ test.describe('wide touch single-row bar', () => {
         expect(Math.abs(p.sheet!.top - p.panel!.top), '651 sheet meets panel top').toBeLessThanOrEqual(1)
       }).toPass({ timeout: 5_000 })
 
+      const idleSwitchesByW: Record<number, Record<string, Box>> = {}
+      const assertSwitchesMatch = (sw: Record<string, Box>, ref: Record<string, Box>, ctx: string) => {
+        for (const k of Object.keys(ref)) {
+          expect(sw[k], `${ctx}: switch ${k} present`).toBeDefined()
+          expect(Math.abs(sw[k].left - ref[k].left), `${ctx}: switch ${k} left unchanged`).toBeLessThanOrEqual(1)
+          expect(Math.abs(sw[k].right - ref[k].right), `${ctx}: switch ${k} right unchanged`).toBeLessThanOrEqual(1)
+        }
+      }
       for (const [w, expectWords] of [
         [652, false],
         [669, false],
@@ -4340,6 +4388,7 @@ test.describe('wide touch single-row bar', () => {
             expect([mediaBtn.lblVisible, pocketBtn.lblVisible], `${w}: Media & Pocket as icons`).toEqual([false, false])
             expect([Math.round(mediaBtn.face!.width), Math.round(pocketBtn.face!.width)], `${w}: Media & Pocket 32 px circles`).toEqual([32, 32])
           }
+          idleSwitchesByW[w] = p.switches
         }).toPass({ timeout: 5_000 })
       }
 
@@ -4452,19 +4501,43 @@ test.describe('wide touch single-row bar', () => {
         expect(p.status.aria, 'wide status aria-label exposes detail alongside disclosure').toBe('Finishing. Show full message')
       }).toPass({ timeout: 5_000 })
 
-      // (c) Waiting (Stop waiting clear of actual Stop-and-send & Tell-with-Play hit boxes; checked vs Draft below too)
+      // (c) Waiting (context left, Stop waiting middle-right; both Stop waiting & capped live label clear of all 4 send boxes)
+      const WAIT_LONG_SINGLE = '#e2e_wide_single_segment_long_destination_name'
+      const WAIT_LONG_STATUS =
+        'Waiting for the agent to finish checking every test file in the repository and writing the full report...'
       let stopWaitBox!: Box
-      await setState({ open: true, phase: 'waiting', finalizing: false, chatId: 'c-w', chatName: WIDE_LONG, finalText: '', interimText: '', status: 'Waiting for the agent to finish checking every test file in the repository...' })
+      let waitTargetBox!: Box
+      await setState({
+        open: true,
+        phase: 'waiting',
+        finalizing: false,
+        chatId: longThread!.id,
+        chatName: WAIT_LONG_SINGLE,
+        finalText: '',
+        interimText: '',
+        status: WAIT_LONG_STATUS,
+      })
       await expect(async () => {
         const b = await readBar()
         const p = await readPanel()
-        assertWideRow(p, 'waiting@652', b.kb.pill_height)
+        assertWideRow(p, 'waiting@652', b.kb.pill_height, 'waiting')
         assertSwitchesUnmoved(p.switches, 'waiting@652')
         const stopWait = p.buttons.find(x => x.id === 'cancel')!
         expect(stopWait.aria, 'waiting button says Stop waiting').toBe('Stop waiting')
+        expect(stopWait.cls, 'Stop waiting drops old after-send class').not.toContain('after-send')
+        expect(p.phase.text, 'waiting state word').toBe('Waiting')
+        expect(p.phase.scrollW, 'Waiting word unclipped at 652').toBeLessThanOrEqual(p.phase.clientW)
+        expect(p.target.cls, 'waiting live label is tappable').toContain('tappable')
+        expect(p.target.title, 'waiting live label keeps full title').toBe('Go to ' + WAIT_LONG_SINGLE)
+        expect(p.target.scrollW, 'long single-segment label overflows cleanly within cap at 652').toBeGreaterThan(p.target.clientW)
+        expect(p.target.box!.width, 'waiting label capped at col1 - 200 at 652').toBeLessThanOrEqual(p.head!.width - 200 + 1)
         expect(stopWait.box.left, 'Stop waiting sits clear of Stop and send').toBeGreaterThan(stopAndSendBox.right)
         expect(stopWait.box.left, 'Stop waiting sits clear of Tell with Play').toBeGreaterThan(tellWithPlayBox.right)
+        expect(p.target.box!.left, 'waiting live label sits clear of Stop and send').toBeGreaterThan(stopAndSendBox.right)
+        expect(p.target.box!.left, 'waiting live label sits clear of Tell with Play').toBeGreaterThan(tellWithPlayBox.right)
+        expect(p.status.l2BodyCls, 'overflowing waiting status fades right at 652').toContain('fade-right')
         stopWaitBox = stopWait.box
+        waitTargetBox = p.target.box!
       }).toPass({ timeout: 5_000 })
 
       // (d) Reading paused live (densest row: Resume + Back + Next + Stop + Talk + Close)
@@ -4513,6 +4586,8 @@ test.describe('wide touch single-row bar', () => {
         expect(discard.box.left - asNew.box.right, 'Discard apart from As new').toBeGreaterThanOrEqual(14)
         expect(stopWaitBox.left, 'Stop waiting clears draft Send').toBeGreaterThan(send.box.right)
         expect(stopWaitBox.left, 'Stop waiting clears draft As new').toBeGreaterThan(asNew.box.right)
+        expect(waitTargetBox.left, 'waiting live label clears draft Send').toBeGreaterThan(send.box.right)
+        expect(waitTargetBox.left, 'waiting live label clears draft As new').toBeGreaterThan(asNew.box.right)
         expect(p.status.l2BodyCls, 'long draft fades right').toContain('fade-right')
       }).toPass({ timeout: 5_000 })
 
@@ -4520,6 +4595,211 @@ test.describe('wide touch single-row bar', () => {
       await expect(async () => {
         const p = await readPanel()
         expect(p.status.l2BodyCls, 'short draft does NOT fade').not.toContain('fade-right')
+      }).toPass({ timeout: 5_000 })
+
+      // 2b. Waiting width sweep (651/652, 669x951, 759/760, 951x669), 669 fit/overflow/review/label-tap, and waiting fold/resize/restore
+      await setState({
+        open: true,
+        phase: 'waiting',
+        finalizing: false,
+        draft: '',
+        quote: '',
+        chatId: longThread!.id,
+        chatName: WAIT_LONG_SINGLE,
+        status: WAIT_LONG_STATUS,
+      })
+
+      await phone.setViewportSize({ width: 651, height: 420 })
+      await expect(async () => {
+        const b = await readBar()
+        const p = await readPanel()
+        expect(p.vw).toBe(651)
+        expect(p.cls, 'wait@651 falls back to narrow docked').not.toContain('wide')
+        expect(p.cls, 'wait@651 drops waiting wide class').not.toContain('waiting')
+        expect(p.panel!.height, 'wait@651 narrow panel > 46').toBeGreaterThan(46)
+        expect(Math.abs(p.panel!.bottom - (p.vh - b.kb.pill_height)), 'wait@651 docked on bar').toBeLessThanOrEqual(1)
+        expect(Math.abs(p.sheet!.top - p.panel!.top), 'wait@651 sheet meets panel top').toBeLessThanOrEqual(1)
+      }).toPass({ timeout: 5_000 })
+
+      await phone.setViewportSize({ width: 652, height: 420 })
+      await expect(async () => {
+        const b = await readBar()
+        const p = await readPanel()
+        expect(p.vw).toBe(652)
+        assertWideRow(p, 'wait-sweep@652', b.kb.pill_height, 'waiting')
+        assertSwitchesMatch(p.switches, idleSwitchesByW[652], 'wait-sweep@652')
+        expect(p.cls, 'wait@652 icons only').not.toContain('wide-words')
+        expect(p.phase.scrollW, 'Waiting unclipped at 652').toBeLessThanOrEqual(p.phase.clientW)
+      }).toPass({ timeout: 5_000 })
+
+      // 669x951: long single-component label + overflowing status, review open/close, representative fit + fade removal, deliberate label tap
+      await phone.setViewportSize({ width: 669, height: 951 })
+      await expect(async () => {
+        const b = await readBar()
+        const p = await readPanel()
+        expect([p.vw, p.vh]).toEqual([669, 951])
+        assertWideRow(p, 'wait-long@669x951', b.kb.pill_height, 'waiting')
+        assertSwitchesMatch(p.switches, idleSwitchesByW[669], 'wait-long@669x951')
+        const mediaBtn = p.buttons.find(x => x.id === 'media')!
+        const pocketBtn = p.buttons.find(x => x.id === 'pocket')!
+        expect(p.cls, 'wait@669 icons only').not.toContain('wide-words')
+        expect([mediaBtn.lblVisible, pocketBtn.lblVisible], 'wait@669 Media & Pocket icons').toEqual([false, false])
+        expect(p.phase.text, 'wait@669 state word').toBe('Waiting')
+        expect(p.phase.scrollW, 'wait@669 Waiting unclipped').toBeLessThanOrEqual(p.phase.clientW)
+        expect(p.target.scrollW, 'wait@669 long single-component label overflows bounded cap').toBeGreaterThan(p.target.clientW)
+        expect(p.target.box!.width, 'wait@669 label respects col1 - 200 cap').toBeLessThanOrEqual(p.head!.width - 200 + 1)
+        expect(p.target.title, 'wait@669 full label title preserved').toBe('Go to ' + WAIT_LONG_SINGLE)
+        expect(p.status.l2BodyCls, 'wait@669 overflowing status fades right').toContain('fade-right')
+      }).toPass({ timeout: 5_000 })
+
+      // Open review for full status above the row, then close it
+      await tapCenter('.talker-status')
+      await expect(async () => {
+        const b = await readBar()
+        const rev = await phone.evaluate(() => {
+          const panel = document.querySelector('.talker-panel') as HTMLElement
+          const tx = panel.querySelector('.talker-transcript') as HTMLElement
+          const head = panel.querySelector('.talker-head') as HTMLElement
+          const status = panel.querySelector('.talker-status') as HTMLElement
+          return {
+            open: panel.classList.contains('review-open'),
+            txHidden: tx.hidden,
+            txText: tx.textContent ?? '',
+            txRect: tx.getBoundingClientRect(),
+            headRect: head.getBoundingClientRect(),
+            panelRect: panel.getBoundingClientRect(),
+            expanded: status.getAttribute('aria-expanded'),
+          }
+        })
+        expect([rev.open, rev.txHidden, rev.expanded], 'wait@669 review opened').toEqual([true, false, 'true'])
+        expect(rev.txText, 'wait@669 review shows full status').toBe(WAIT_LONG_STATUS)
+        expect(rev.txRect.bottom, 'wait@669 review spans above row').toBeLessThanOrEqual(rev.headRect.top + 1)
+        expect(rev.txRect.width, 'wait@669 review spans full panel width').toBeGreaterThanOrEqual(rev.panelRect.width - 26)
+        assertDocked(b, b.kb.pill_height, 'wait@669 sheet covers open review')
+      }).toPass({ timeout: 5_000 })
+
+      await tapCenter('.talker-status')
+      await expect(async () => {
+        const b = await readBar()
+        const p = await readPanel()
+        expect(p.cls, 'wait@669 review closed').not.toContain('review-open')
+        assertWideRow(p, 'wait-closed@669x951', b.kb.pill_height, 'waiting')
+      }).toPass({ timeout: 5_000 })
+
+      // Representative label and agent status fit at 669; right fade removed on fit
+      await setState({ chatId: longThread!.id, chatName: '#chat/vault/99', status: 'vault/default is reading the note...' })
+      await expect(async () => {
+        const b = await readBar()
+        const p = await readPanel()
+        assertWideRow(p, 'wait-fit@669x951', b.kb.pill_height, 'waiting')
+        expect(p.phase.scrollW, 'wait-fit@669 Waiting fits').toBeLessThanOrEqual(p.phase.clientW)
+        expect(p.target.text, 'wait-fit@669 representative label text').toBe('#chat/vault/99')
+        expect(p.target.scrollW, 'wait-fit@669 representative label fits without clipping').toBeLessThanOrEqual(p.target.clientW)
+        expect(p.status.l2Text, 'wait-fit@669 representative status text').toBe('vault/default is reading the note...')
+        expect(p.status.l2BodyCls, 'wait-fit@669 right fade removed when status fits').not.toContain('fade-right')
+      }).toPass({ timeout: 5_000 })
+
+      // Deliberate label tap during waiting navigates via real fixture ID + _voice_talk_goto spy, keeping waiting & closed review
+      await clearBox()
+      await checkBar(s => {
+        expect([s.vw, s.vh], 'wait@669 before deliberate label tap').toEqual([669, 951])
+        expect(s.kb.pill_height, 'wait@669 1-row bar before label tap').toBe(floorRow)
+        assertDocked(s, floorRow, 'wait@669 panel docked before label tap')
+      })
+      await phone.evaluate(() => {
+        const w = window as any
+        w.__vr6_orig_goto = w._voice_talk_goto
+        w.__vr6_goto_calls = [] as unknown[][]
+        w._voice_talk_goto = (ref: unknown, opts?: unknown) => {
+          w.__vr6_goto_calls.push([ref, opts])
+          return typeof w.__vr6_orig_goto == 'function' ? w.__vr6_orig_goto(ref, opts) : false
+        }
+      })
+      await tapCenter('.talker-target')
+      await expect.poll(() => query(phone), { message: 'wait@669 deliberate label tap navigates to WIDE_LONG', timeout: 5_000 }).toBe(WIDE_LONG)
+      expect(
+        await phone.evaluate(() => [
+          (window as any).__vr6_goto_calls,
+          (window as any)._talker.state.phase,
+          document.querySelector('.talker-panel')!.classList.contains('review-open'),
+        ]),
+        'deliberate label tap invoked _voice_talk_goto with real fixture ID without disturbing waiting or opening review'
+      ).toEqual([[[longThread!.id, undefined]], 'waiting', false])
+      await phone.evaluate(() => {
+        const w = window as any
+        if ('__vr6_orig_goto' in w) {
+          w._voice_talk_goto = w.__vr6_orig_goto
+          delete w.__vr6_orig_goto
+        }
+        delete w.__vr6_goto_calls
+      })
+
+      // Restore long single-segment label for 759/760/951x669 sweep
+      await setState({ chatId: longThread!.id, chatName: WAIT_LONG_SINGLE, status: WAIT_LONG_STATUS })
+      for (const [w, h, expectWords] of [
+        [759, 420, false],
+        [760, 420, true],
+        [951, 669, true],
+      ] as const) {
+        await phone.setViewportSize({ width: w, height: h })
+        await expect(async () => {
+          const b = await readBar()
+          const p = await readPanel()
+          expect([p.vw, p.vh]).toEqual([w, h])
+          assertWideRow(p, `wait-sweep@${w}x${h}`, b.kb.pill_height, 'waiting')
+          if (idleSwitchesByW[w]) assertSwitchesMatch(p.switches, idleSwitchesByW[w], `wait-sweep@${w}x${h}`)
+          const mediaBtn = p.buttons.find(x => x.id === 'media')!
+          const pocketBtn = p.buttons.find(x => x.id === 'pocket')!
+          if (expectWords) {
+            expect(p.cls, `wait@${w}: wide-words class`).toContain('wide-words')
+            expect([mediaBtn.lblVisible, pocketBtn.lblVisible], `wait@${w}: Media & Pocket words`).toEqual([true, true])
+          } else {
+            expect(p.cls, `wait@${w}: no wide-words class`).not.toContain('wide-words')
+            expect([mediaBtn.lblVisible, pocketBtn.lblVisible], `wait@${w}: Media & Pocket icons`).toEqual([false, false])
+            expect([Math.round(mediaBtn.face!.width), Math.round(pocketBtn.face!.width)], `wait@${w}: 32 px circles`).toEqual([32, 32])
+          }
+          expect(p.phase.scrollW, `wait@${w}: Waiting unclipped`).toBeLessThanOrEqual(p.phase.clientW)
+          expect(p.target.box!.width, `wait@${w}: label capped at col1 - 200`).toBeLessThanOrEqual(p.head!.width - 200 + 1)
+        }).toPass({ timeout: 5_000 })
+      }
+
+      // Fold, resize (narrow & back to wide), and restore during waiting; then ordinary order on idle
+      await checkBar(s => assertOneRow(s, '951x669 bar laid out before wait fold'))
+      await tapCenter(PILL)
+      await expect(async () => {
+        const b = await readBar()
+        const p = await readPanel()
+        expect([b.panel, b.sheet, b.kb.pill_on], 'folded during waiting').toEqual([null, null, false])
+        expect([p.pill.mark, p.pill.hasWaitPath], 'folded waiting mark').toEqual(['wait', true])
+      }).toPass({ timeout: 5_000 })
+
+      await resizeCheck(651, 420, s => assertOneRow(s, '651x420 bar laid out before narrow wait restore'))
+      await tapCenter(PILL)
+      await expect(async () => {
+        const b = await readBar()
+        const p = await readPanel()
+        expect(p.cls, 'restored narrow waiting drops wide').not.toContain('wide')
+        expect(p.cls, 'restored narrow waiting drops waiting').not.toContain('waiting')
+        expect(p.panel!.height, 'restored narrow waiting > 46').toBeGreaterThan(46)
+        assertDocked(b, b.kb.pill_height, 'restored narrow waiting docked')
+      }).toPass({ timeout: 5_000 })
+
+      await tapCenter(PILL)
+      await resizeCheck(669, 951, s => assertOneRow(s, '669x951 bar laid out before wide wait restore'))
+      await tapCenter(PILL)
+      await expect(async () => {
+        const b = await readBar()
+        const p = await readPanel()
+        assertWideRow(p, 'wait-restored@669x951', b.kb.pill_height, 'waiting')
+        assertSwitchesMatch(p.switches, idleSwitchesByW[669], 'wait-restored@669x951')
+      }).toPass({ timeout: 5_000 })
+
+      await setState({ phase: 'idle', status: '' })
+      await expect(async () => {
+        const b = await readBar()
+        const p = await readPanel()
+        assertWideRow(p, 'idle-after-wait@669x951', b.kb.pill_height, 'ordinary')
+        assertSwitchesMatch(p.switches, idleSwitchesByW[669], 'idle-after-wait@669x951')
       }).toPass({ timeout: 5_000 })
 
       // 3. Folded with toolbar at 44 px and 88 px + marks (live rec vs starting/finishing, wait, read, draft)
@@ -4589,10 +4869,16 @@ test.describe('wide touch single-row bar', () => {
       expect(pageErrors, 'no page errors').toEqual([])
     } finally {
       await phone.evaluate(() => {
-        if ('__vr6_orig_ready' in (window as any)) {
-          ;(window as any)._voice_ready = (window as any).__vr6_orig_ready
-          delete (window as any).__vr6_orig_ready
+        const w = window as any
+        if ('__vr6_orig_ready' in w) {
+          w._voice_ready = w.__vr6_orig_ready
+          delete w.__vr6_orig_ready
         }
+        if ('__vr6_orig_goto' in w) {
+          w._voice_talk_goto = w.__vr6_orig_goto
+          delete w.__vr6_orig_goto
+        }
+        delete w.__vr6_goto_calls
       })
       await closePanelIfOpen()
       await clearBox()
@@ -4633,7 +4919,13 @@ test.describe('wide touch single-row bar', () => {
           ;(window as any).__vr7_creates = [] as string[]
           window._create = (async (text: string) => {
             ;(window as any).__vr7_creates.push(text)
-            return { id: bIt.id, saved_id: bIt.saved_id, label: '#chat/vault/99', name: '#chat/vault/99', text }
+            return {
+              id: bIt.id,
+              saved_id: bIt.saved_id,
+              label: '#e2e_wide_very_long_single_segment_created_chat_label',
+              name: '#e2e_wide_very_long_single_segment_created_chat_label',
+              text,
+            }
           }) as typeof window._create
           t.state = {
             ...t.state,
@@ -4810,7 +5102,88 @@ test.describe('wide touch single-row bar', () => {
         }
       })
 
-      await tapCenter('[data-talker-action="send_draft_new"]')
+      // Save a point inside the upper half of As new, away from the 23 px line seam
+      const repeatTap = {
+        x: beforeSend.asNew.left + beforeSend.asNew.width / 2,
+        y: beforeSend.asNew.top + beforeSend.asNew.height * 0.25,
+      }
+      expect(repeatTap.y, 'repeat point sits inside upper half of As new, away from line seam').toBeLessThan(
+        beforeSend.asNew.top + 18
+      )
+      await phone.evaluate(() => {
+        const w = window as any
+        w.__vr7_orig_goto = w._voice_talk_goto
+        w.__vr7_gotos = [] as unknown[][]
+        w._voice_talk_goto = (ref: unknown, opts?: unknown) => {
+          w.__vr7_gotos.push([ref, opts])
+          return typeof w.__vr7_orig_goto == 'function' ? w.__vr7_orig_goto(ref, opts) : false
+        }
+      })
+
+      await phone.touchscreen.tap(repeatTap.x, repeatTap.y)
+      await expect
+        .poll(
+          () =>
+            phone.evaluate(() => {
+              const t = (window as any)._talker
+              return (
+                t?.state?.phase === 'waiting' &&
+                !!t?.state?.chatId &&
+                !!document.querySelector('.talker-panel [data-talker-action="cancel"]')
+              )
+            }),
+          { message: 'waiting installed after As new tap', timeout: 5_000 }
+        )
+        .toBe(true)
+
+      const queryBeforeRepeat = await query(phone)
+      // Witness an immediate repeat tap at the exact same coordinates in waiting (no sleep, no retry)
+      await phone.evaluate(() => {
+        const w = window as any
+        w.__vr7_wait_touches = [] as { phase: string; hitCancel: boolean; hitTarget: boolean }[]
+        w.__vr7_touch_handler = (e: TouchEvent) => {
+          const el = e.target as Element | null
+          w.__vr7_wait_touches.push({
+            phase: w._talker?.state?.phase ?? '',
+            hitCancel: !!el?.closest?.('[data-talker-action="cancel"]'),
+            hitTarget: !!el?.closest?.('.talker-target'),
+          })
+        }
+        document.addEventListener('touchstart', w.__vr7_touch_handler, true)
+      })
+      await phone.touchscreen.tap(repeatTap.x, repeatTap.y)
+      const repeatWitness = await phone.evaluate(() => {
+        const w = window as any
+        if (w.__vr7_touch_handler) {
+          document.removeEventListener('touchstart', w.__vr7_touch_handler, true)
+          delete w.__vr7_touch_handler
+        }
+        return {
+          touches: w.__vr7_wait_touches.slice(),
+          creates: w.__vr7_creates.slice(),
+          phase: w._talker.state.phase,
+          gotos: w.__vr7_gotos.slice(),
+          reviewOpen: document.querySelector('.talker-panel')?.classList.contains('review-open') ?? false,
+        }
+      })
+      expect(repeatWitness.touches, 'second touch witnessed in waiting without hitting Stop or live label').toEqual([
+        { phase: 'waiting', hitCancel: false, hitTarget: false },
+      ])
+      expect(repeatWitness.creates, 'As new sent kept quote & words once').toEqual([`/vault [voice] "${draftQuote}" ${draftWords}`])
+      expect(repeatWitness.phase, 'repeat tap kept waiting').toBe('waiting')
+      expect(repeatWitness.gotos, 'repeat tap did not call _voice_talk_goto').toEqual([])
+      expect(await query(phone), 'repeat tap did not navigate from created chat').toBe(queryBeforeRepeat)
+
+      // Close any disclosure opened by the repeat tap before the 46 px assertion
+      if (repeatWitness.reviewOpen) {
+        await tapCenter('.talker-status')
+        await expect
+          .poll(() => phone.evaluate(() => document.querySelector('.talker-panel')?.classList.contains('review-open') ?? false), {
+            timeout: 5_000,
+          })
+          .toBe(false)
+      }
+
       await expect(async () => {
         const b = await readBar()
         const after = await phone.evaluate(() => {
@@ -4824,21 +5197,33 @@ test.describe('wide touch single-row bar', () => {
             switches[(el as HTMLElement).dataset.talkerSwitch!] = r(el)
           }
           const swBtn = panel.querySelector('[data-talker-action="cancel"]') as HTMLElement | null
+          const tgt = panel.querySelector('.talker-target') as HTMLElement | null
+          const st = panel.querySelector('.talker-status') as HTMLElement | null
           return {
             phase: (window as any)._talker.state.phase,
+            hasWaitingClass: panel.classList.contains('waiting'),
             creates: (window as any).__vr7_creates.slice(),
             stopWaitLabel: swBtn?.getAttribute('aria-label') ?? null,
             stopWaitBox: swBtn ? r(swBtn) : null,
+            targetBox: tgt ? r(tgt) : null,
+            statusBox: st ? r(st) : null,
             panelH: Math.round(panel.getBoundingClientRect().height),
             switches,
           }
         })
-        expect(after.phase, 'entered waiting').toBe('waiting')
+        expect(after.phase, 'still waiting').toBe('waiting')
+        expect(after.hasWaitingClass, 'wide waiting panel carries waiting class').toBe(true)
         expect(after.creates, 'As new sent kept quote & words once').toEqual([`/vault [voice] "${draftQuote}" ${draftWords}`])
         expect(after.stopWaitLabel, 'waiting button reads Stop waiting').toBe('Stop waiting')
         expect(after.stopWaitBox, 'Stop waiting visible').not.toBeNull()
+        expect(after.targetBox, 'waiting live label visible').not.toBeNull()
+        expect(after.statusBox, 'waiting status visible').not.toBeNull()
         expect(after.stopWaitBox!.left, 'Stop waiting sits clear of where Send was').toBeGreaterThan(beforeSend.send.right)
         expect(after.stopWaitBox!.left, 'Stop waiting sits clear of where As new was').toBeGreaterThan(beforeSend.asNew.right)
+        expect(after.targetBox!.left, 'waiting live label sits clear of where Send was').toBeGreaterThan(beforeSend.send.right)
+        expect(after.targetBox!.left, 'waiting live label sits clear of where As new was').toBeGreaterThan(beforeSend.asNew.right)
+        expect(after.targetBox!.right, 'waiting live label sits left of Stop waiting').toBeLessThanOrEqual(after.stopWaitBox!.left + 0.5)
+        expect(after.statusBox!.right, 'waiting status sits left of Stop waiting').toBeLessThanOrEqual(after.stopWaitBox!.left + 0.5)
         expect(after.panelH, 'waiting stays 46 px row').toBe(46)
         for (const k of Object.keys(beforeSend.switches)) {
           expect(Math.abs(after.switches[k].left - beforeSend.switches[k].left), `switch ${k} left unchanged on Send->wait`).toBeLessThanOrEqual(1)
@@ -4848,17 +5233,37 @@ test.describe('wide touch single-row bar', () => {
       }).toPass({ timeout: 5_000 })
 
       await tapCenter('[data-talker-action="cancel"]')
-      await expect.poll(() => phone.evaluate(() => (window as any)._talker.state.phase), { timeout: 5_000 }).toBe('idle')
+      await expect
+        .poll(
+          () =>
+            phone.evaluate(() => [
+              (window as any)._talker.state.phase,
+              document.querySelector('.talker-panel')?.classList.contains('waiting') ?? false,
+            ]),
+          { timeout: 5_000 }
+        )
+        .toEqual(['idle', false])
       await tapCenter('.talker-close')
       await checkBar(s => expect([s.panel, s.sheet, s.kb.pill_on]).toEqual([null, null, false]))
       expect(pageErrors, 'no page errors').toEqual([])
     } finally {
       await phone.evaluate(() => {
-        if ((window as any).__vr7_orig_create) {
-          window._create = (window as any).__vr7_orig_create
-          delete (window as any).__vr7_orig_create
+        const w = window as any
+        if (w.__vr7_touch_handler) {
+          document.removeEventListener('touchstart', w.__vr7_touch_handler, true)
+          delete w.__vr7_touch_handler
         }
-        delete (window as any).__vr7_creates
+        if ('__vr7_orig_goto' in w) {
+          w._voice_talk_goto = w.__vr7_orig_goto
+          delete w.__vr7_orig_goto
+        }
+        if (w.__vr7_orig_create) {
+          window._create = w.__vr7_orig_create
+          delete w.__vr7_orig_create
+        }
+        delete w.__vr7_creates
+        delete w.__vr7_gotos
+        delete w.__vr7_wait_touches
       })
       await closePanelIfOpen()
       await clearBox()
