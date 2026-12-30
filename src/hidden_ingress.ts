@@ -1,6 +1,10 @@
 // the hidden INGRESS COORDINATOR — the design in the vault repo,
 // notes/design/mind_page_hidden_ingress_coordinator.md. that document is normative;
-// this module implements its pure surface and adds nothing beyond it.
+// this module implements its pure surface and adds nothing beyond it, except one optional
+// test-only authority probe object passed to `createHiddenIngress`: only when supplied, its
+// `read` function is set once to return a fresh copy of `{ authorityBasisReceipt,
+// invalidatedThrough, receiptSeq }` (emulator hosts only; `authorityUsable()` remains the sole
+// public authority read).
 //
 // PURE: no firestore, no index, no owner, no crypto. the listener feeds it deliveries and the
 // writer consumes its gate, waits, authority and exact echoes. every schedule in the design's
@@ -55,6 +59,18 @@ export type AuthorityLease = {
   fail(): void
 }
 
+export type AuthorityOrdinals = {
+  authorityBasisReceipt: number
+  invalidatedThrough: number
+  receiptSeq: number
+}
+
+// test-only probe exception (emulator hosts only): only when supplied, `read` is set once to
+// return a fresh copy of the three authority ordinals; the returned coordinator API is unchanged
+export type HiddenIngressAuthorityProbe = {
+  read?: () => AuthorityOrdinals
+}
+
 type Delivery = {
   seq: number
   phase: Phase
@@ -88,7 +104,7 @@ type EchoWaiter = {
 
 type Waiter<T> = { resolve: (value: T) => void }
 
-export function createHiddenIngress() {
+export function createHiddenIngress(authorityProbe?: HiddenIngressAuthorityProbe) {
   // cells persist for the page lifetime once created: proving no writer or waiter still
   // references one just to reference-count and recreate it would be needless ABA machinery.
   // inspection (receiptFrontier, hasOutstanding) and echo arming deliberately NEVER allocate
@@ -102,6 +118,12 @@ export function createHiddenIngress() {
   let authorityBasisReceipt = 0
   let invalidatedThrough = 0
   let authorityTail: Promise<void> = Promise.resolve()
+  if (authorityProbe)
+    authorityProbe.read = () => ({
+      authorityBasisReceipt,
+      invalidatedThrough,
+      receiptSeq,
+    })
 
   // ---- the gate, derived by scanning cells (no cached counters without a measured problem) ----
   function gate(): Gate {

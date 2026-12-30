@@ -598,6 +598,147 @@ test('authority overtaking: an older candidate cannot make authority usable afte
   expect(c.authorityUsable(), 'basis (receipt 1) <= invalidatedThrough (receipt 2)').toBe(false)
 })
 
+type AuthorityProbe = {
+  read?: () => { authorityBasisReceipt: number; invalidatedThrough: number; receiptSeq: number }
+}
+
+test('authority probe: zero sentinels, equality, delayed advancement, and later invalidation', async () => {
+  const probe: AuthorityProbe = {}
+  const c = createHiddenIngress(probe)
+  expect(typeof probe.read, 'probe.read attached when probe is supplied').toBe('function')
+  expect(probe.read!()).toEqual({ authorityBasisReceipt: 0, invalidatedThrough: 0, receiptSeq: 0 })
+  expect(c.gate()).toBe('writable')
+  expect(c.authorityUsable()).toBe(false)
+
+  // equality: own-receipt revoke then seal leaves basis == invalidatedThrough
+  const eqProbe: AuthorityProbe = {}
+  const cEq = createHiddenIngress(eqProbe)
+  const eq = cEq.reserveAuthority(true)
+  eq.revoke()
+  expect(eqProbe.read!()).toEqual({ authorityBasisReceipt: 0, invalidatedThrough: 1, receiptSeq: 1 })
+  eq.seal()
+  await eq.done
+  expect(eqProbe.read!()).toEqual({ authorityBasisReceipt: 1, invalidatedThrough: 1, receiptSeq: 1 })
+  expect(cEq.gate()).toBe('writable')
+  expect(cEq.authorityUsable()).toBe(false)
+
+  // delayed advancement: sealed newer candidate waits behind an unsettled older slot
+  const delayProbe: AuthorityProbe = {}
+  const cDelay = createHiddenIngress(delayProbe)
+  const older = cDelay.reserveAuthority(false)
+  const newer = cDelay.reserveAuthority(true)
+  newer.seal()
+  await checkpoint()
+  expect(delayProbe.read!()).toEqual({ authorityBasisReceipt: 0, invalidatedThrough: 0, receiptSeq: 2 })
+  expect(cDelay.authorityUsable()).toBe(false)
+  older.revoke()
+  expect(delayProbe.read!()).toEqual({ authorityBasisReceipt: 0, invalidatedThrough: 1, receiptSeq: 2 })
+  older.seal()
+  await newer.done
+  expect(delayProbe.read!()).toEqual({ authorityBasisReceipt: 2, invalidatedThrough: 1, receiptSeq: 2 })
+  expect(cDelay.authorityUsable()).toBe(true)
+
+  // later preserve, callback revoke, recovery, outside invalidateAuthority, and failed candidate
+  const preserved = cDelay.reserveAuthority(false)
+  preserved.seal()
+  await preserved.done
+  expect(delayProbe.read!()).toEqual({ authorityBasisReceipt: 2, invalidatedThrough: 1, receiptSeq: 3 })
+  expect(cDelay.authorityUsable()).toBe(true)
+
+  const cached = cDelay.reserveAuthority(false)
+  cached.revoke()
+  expect(delayProbe.read!()).toEqual({ authorityBasisReceipt: 2, invalidatedThrough: 4, receiptSeq: 4 })
+  expect(cDelay.authorityUsable()).toBe(false)
+  cached.seal()
+  await cached.done
+  expect(delayProbe.read!()).toEqual({ authorityBasisReceipt: 2, invalidatedThrough: 4, receiptSeq: 4 })
+
+  const recovered = cDelay.reserveAuthority(true)
+  recovered.seal()
+  await recovered.done
+  expect(delayProbe.read!()).toEqual({ authorityBasisReceipt: 5, invalidatedThrough: 4, receiptSeq: 5 })
+  expect(cDelay.authorityUsable()).toBe(true)
+
+  cDelay.invalidateAuthority()
+  expect(delayProbe.read!()).toEqual({ authorityBasisReceipt: 5, invalidatedThrough: 6, receiptSeq: 6 })
+  expect(cDelay.authorityUsable()).toBe(false)
+
+  const recoveredAgain = cDelay.reserveAuthority(true)
+  recoveredAgain.seal()
+  await recoveredAgain.done
+  expect(delayProbe.read!()).toEqual({ authorityBasisReceipt: 7, invalidatedThrough: 6, receiptSeq: 7 })
+  expect(cDelay.authorityUsable()).toBe(true)
+
+  const failed = cDelay.reserveAuthority(true)
+  failed.fail()
+  await failed.done
+  expect(delayProbe.read!()).toEqual({ authorityBasisReceipt: 7, invalidatedThrough: 8, receiptSeq: 8 })
+  expect(cDelay.authorityUsable()).toBe(false)
+})
+
+test('authority probe: valid basis suppressed by pending and blocked deliveries then restored by healing, and returned sample is a fresh copy', async () => {
+  const probe: AuthorityProbe = {}
+  const c = createHiddenIngress(probe)
+  const c1 = c.reserveAuthority(true)
+  c1.seal()
+  await c1.done
+  expect(probe.read!()).toEqual({ authorityBasisReceipt: 1, invalidatedThrough: 0, receiptSeq: 1 })
+  expect(c.gate()).toBe('writable')
+  expect(c.authorityUsable()).toBe(true)
+
+  // pending delivery suppresses usability while basis remains ahead of invalidatedThrough
+  const g = gatedApply()
+  const pending = c.open('d')
+  pending.ready(g.apply)
+  await g.started.promise
+  expect(probe.read!()).toEqual({ authorityBasisReceipt: 1, invalidatedThrough: 0, receiptSeq: 1 })
+  expect(c.gate()).toBe('pending')
+  expect(c.authorityUsable()).toBe(false)
+  g.gate.resolve()
+  expect(await pending.done).toBe('applied')
+  expect(probe.read!()).toEqual({ authorityBasisReceipt: 1, invalidatedThrough: 0, receiptSeq: 1 })
+  expect(c.gate()).toBe('writable')
+  expect(c.authorityUsable()).toBe(true)
+
+  // blocked delivery suppresses usability while basis remains valid; healing restores it
+  const bad = c.open('d')
+  bad.ready(failing)
+  expect(await bad.done).toBe('blocked')
+  expect(probe.read!()).toEqual({ authorityBasisReceipt: 1, invalidatedThrough: 0, receiptSeq: 1 })
+  expect(c.gate()).toBe('blocked')
+  expect(c.authorityUsable()).toBe(false)
+  const heal = c.open('d')
+  heal.ready(applied)
+  expect(await heal.done).toBe('applied')
+  expect(probe.read!()).toEqual({ authorityBasisReceipt: 1, invalidatedThrough: 0, receiptSeq: 1 })
+  expect(c.gate()).toBe('writable')
+  expect(c.authorityUsable()).toBe(true)
+
+  // mutating a returned sample has no effect on internal ordinals or subsequent reads
+  const sample = probe.read!()
+  sample.authorityBasisReceipt = 999
+  sample.invalidatedThrough = 888
+  sample.receiptSeq = 777
+  const next = probe.read!()
+  expect(next).not.toBe(sample)
+  expect(next).toEqual({ authorityBasisReceipt: 1, invalidatedThrough: 0, receiptSeq: 1 })
+  expect(c.authorityUsable()).toBe(true)
+
+  // returned coordinator API surface stays unchanged
+  expect(Object.keys(c).sort()).toEqual([
+    'armEcho',
+    'authorityUsable',
+    'gate',
+    'hasOutstanding',
+    'invalidateAuthority',
+    'open',
+    'receiptFrontier',
+    'reserveAuthority',
+    'whenActionable',
+    'whenWritable',
+  ])
+})
+
 // NOTE the three "adapter finalizer" schedules that were here are DELETED (round 59). They
 // defined a local copy of the production sweep and tested the copy: deleting handedOff.add() in
 // index.svelte left all three green, and the mutation that "verified" them mutated the copy. A

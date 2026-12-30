@@ -13261,12 +13261,12 @@
   // nothing here reaches the bundle. it exists to type the ONE seam where an SDK value enters a
   // discriminated contract (the allocation call below)
   import type { DocumentChange } from 'firebase/firestore'
-  import { createHiddenIngress } from '../hidden_ingress'
+  import { createHiddenIngress, type HiddenIngressAuthorityProbe } from '../hidden_ingress'
   import { createRecordAllocator } from '../hidden_listener_records'
   import { nextRenderChunk } from '../render_pace'
   import { createHiddenCorpus, commitOrStop, type CorpusRun } from '../hidden_corpus'
   import { adoptFreshFixedSecret, adoptValidatedSecret, resolveFixedOwnerSecret } from '../secret'
-  import { pushableAfterRemoteModify, serverConfirmed, snapshotDecision } from '../snapshot'
+  import { pushableAfterRemoteModify, serverConfirmed, snapshotDecision, type AuthorityPolicy, type SnapshotDecision } from '../snapshot'
   import { attrSaveStep, settleCorpus, WELCOME_CONFIRMATION_TIMEOUT_MS } from '../welcome'
   import { raisesLiveSignal, receiveSnapshot, type Receipt } from '../live_signal'
   import { createSyncSign, type SyncSignState } from '../sync_sign'
@@ -13530,7 +13530,19 @@
   // receipt basis compared against an invalidation frontier), the received/applied generation
   // pair (now open/terminal deliveries, which the gate reads directly), and the dirty-id map
   // (now retained blocked deliveries, healed by a strictly higher same-cell success)
-  const hiddenIngress = createHiddenIngress()
+  type AuthorityDecisionSample = {
+    receiptN: number
+    fromCache: boolean
+    hasPendingWrites: boolean
+    action: SnapshotDecision['action']
+    policy: AuthorityPolicy | null
+  }
+  const authorityProbeEnabled = isClient && isEmulatorLocation(location.hostname, location.port)
+  const hiddenAuthorityProbe: HiddenIngressAuthorityProbe | undefined = authorityProbeEnabled ? {} : undefined
+  let initAuthorityDecision: AuthorityDecisionSample | null = null
+  let latestAuthorityDecision: AuthorityDecisionSample | null = null
+  let lastCompletedSnapshotN = 0
+  const hiddenIngress = createHiddenIngress(hiddenAuthorityProbe)
   // the listener's completion records and the global blind lane (see hidden_listener_records.ts)
   // the corpus seam: one settle-only tail, one active-producer boundary, one pending-hidden-id
   // membership window (see src/hidden_corpus.ts)
@@ -13704,6 +13716,27 @@
   // would otherwise be invisible to a create's confirmation, duplicating it) and no unhealed
   // block (a skipped hidden record leaves the index unable to claim completeness)
   const hiddenAuthorityUsable = () => hiddenIngress.authorityUsable()
+  onMount(() => {
+    const readOrdinals = hiddenAuthorityProbe?.read
+    if (!authorityProbeEnabled || !readOrdinals) return
+    const readAuthorityState = () => ({
+      ...readOrdinals(),
+      gate: hiddenIngress.gate(),
+      ingressStopped,
+      lastCompletedSnapshotN,
+      initDecision: initAuthorityDecision ? { ...initAuthorityDecision } : null,
+      latestDecision: latestAuthorityDecision ? { ...latestAuthorityDecision } : null,
+    })
+    Object.defineProperty(window, '__hiddenAuthorityState', {
+      value: readAuthorityState,
+      writable: false,
+      configurable: true,
+      enumerable: false,
+    })
+    return () => {
+      delete window['__hiddenAuthorityState']
+    }
+  })
 
 
   // the corpus is SERVER-CONFIRMED once a current server revision of the account has been applied
@@ -13781,6 +13814,7 @@
     // the store cascades that unusable authority deferred run again first (see
     // cascadeStoreDelete): their names stay out of the report while they do
     void lease.done.then(() => {
+      if (authorityProbeEnabled) lastCompletedSnapshotN = receipt.n
       if (!hiddenAuthorityUsable()) return
       retryStoreCascades()
       runOwedStoreCleanups().catch(console.error)
@@ -15921,6 +15955,17 @@
             }
             const decision = snapshotDecision(facts)
             const action = decision.action
+            if (authorityProbeEnabled) {
+              const sample: AuthorityDecisionSample = {
+                receiptN: snapReceipt.n,
+                fromCache: facts.fromCache,
+                hasPendingWrites: facts.hasPendingWrites,
+                action,
+                policy: 'policy' in decision ? decision.policy : null,
+              }
+              latestAuthorityDecision = sample
+              if (action == 'initialize' && !initAuthorityDecision) initAuthorityDecision = sample
+            }
             // a current server revision: once applied (in lease order, see reserveHiddenAuthority)
             // it confirms the corpus for item code that compares texts with an external source
             const confirmsServer = serverConfirmed(facts)

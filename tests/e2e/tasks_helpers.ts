@@ -1,4 +1,4 @@
-import { expect, type Page } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 import { mkdirSync } from 'fs'
 import { resolve } from 'path'
 import { firestore, waitForApp, type TestUser } from './helpers.js'
@@ -108,9 +108,46 @@ export async function rewriteText(id: string, edit: (text: string) => string, se
 export const read = (page: Page, name: string) => page.evaluate(name => window._item(name, true)?.read('') ?? null, name)
 export const savedId = (page: Page, name: string) => page.evaluate(name => window._item(name, true)?.saved_id ?? null, name)
 
+const AUTHORITY_STATE_UNAVAILABLE = 'unavailable'
+
 export const loaded = async (page: Page) => {
   await waitForApp(page)
-  await expect.poll(() => page.evaluate(() => (window as any).__hiddenAuthoritative), { timeout: 30_000 }).toBe(true)
+  let lastFailed: unknown = null
+  try {
+    await expect
+      .poll(
+        async () => {
+          const result = await page.evaluate(unavailable => {
+            const w = window as any
+            const authoritative = w.__hiddenAuthoritative
+            if (authoritative === true) return true
+            let state: unknown = unavailable
+            if (typeof w.__hiddenAuthorityState === 'function') {
+              try {
+                state = w.__hiddenAuthorityState()
+              } catch {
+                state = unavailable
+              }
+            }
+            return { authoritative, state }
+          }, AUTHORITY_STATE_UNAVAILABLE)
+          if (result !== true) lastFailed = result
+          return result
+        },
+        { message: 'hidden-index authority (__hiddenAuthoritative)', timeout: 30_000 },
+      )
+      .toBe(true)
+  } catch (err) {
+    if (lastFailed !== null) {
+      try {
+        await test.info().attach('hidden-authority-timeout.json', {
+          body: JSON.stringify(lastFailed, null, 2),
+          contentType: 'application/json',
+        })
+      } catch {}
+    }
+    throw err
+  }
 }
 
 export const top = (page: Page) => page.evaluate(() => document.body.scrollTop)
