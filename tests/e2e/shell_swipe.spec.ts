@@ -97,11 +97,22 @@ type CueSnap = {
 }
 type CueEndSnap = CueSnap & { touches: number }
 type CueHoldSnap = CueSnap & { elapsed: number }
+type CueReasonSnap = CueSnap & { elapsed: number; reasonAt: number; animDelay: number; animDuration: number; animFill: string }
+type CueHoldState = {
+  elapsed: number; firstReason: CueReasonSnap | null; reasonCount: number; hideBeforeReason: number
+  cleanedAt: number | null; moveCount: number; startTs: number | null; lastMoveTs: number | null
+  moveAfterReasonCount: number; lastMoveAfterReasonAt: number | null; sameAnim: boolean; dataReason: string | null; backP: string
+}
 type CueProbeResult = {
   moveCount: number; hiddenMoves: number; moves: CueSnap[]; lastHaptics: unknown[]
-  startTs?: number | null
+  startTs?: number | null; firstReason?: CueReasonSnap | null; reasonCount?: number; hideBeforeReason?: number
+  cleanedAt?: number | null; lastMoveTs?: number | null; moveAfterReasonCount?: number; lastMoveAfterReasonAt?: number | null
   firstEnd: CueEndSnap | null; lastEnd: CueEndSnap | null; lastCancel?: CueEndSnap | null; cancelAnim: CueAnimSnap | null
 }
+const HOLD_CLEAN = { visible: false, dataShow: null, dataReason: null, backActive: null, fwdActive: null, animCount: 0 }
+const HOLD_GREEN_BACK = { visible: true, dataShow: '1', wrapOpacity: '1', dataReason: null, backActive: '1', fwdActive: null, backTone: 'ok', fwdTone: null, backP: '0.5', animCount: 0, afterContent: 'none', haptics: ['light'] }
+const HOLD_YELLOW_SLOW = { visible: true, dataShow: '1', dataReason: 'too slow', backActive: '1', fwdActive: null, backTone: 'cancel', fwdTone: null, backP: '0.5', afterContent: '"too slow"', animCount: 1, animDelay: 500, animDuration: 250, animFill: 'forwards', haptics: ['light'] }
+const HOLD_GONE_END = { visible: false, dataShow: null, dataReason: null, backActive: null, fwdActive: null, haptics: ['light'] }
 
 function parseRgba(bg: string): [number, number, number, number] {
   const m = bg.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)$/)
@@ -188,8 +199,39 @@ async function startCueProbe(page: Page): Promise<void> {
     }
     const moves: CueSnap[] = []
     let moveCount = 0, hiddenMoves = 0, lastKey = '', lastHaptics: unknown[] = []
-    let startTs: number | null = null
+    let startTs: number | null = null, lastMoveTs: number | null = null
+    let seenShow = false, hideBeforeReason = 0, reasonCount = 0
+    let firstReason: CueReasonSnap | null = null, firstAnim: Animation | null = null, cleanedAt: number | null = null
+    let moveAfterReasonCount = 0, lastMoveAfterReasonAt: number | null = null
     let firstEnd: CueEndSnap | null = null, lastEnd: CueEndSnap | null = null, lastCancel: CueEndSnap | null = null, cancelAnim: CueAnimSnap | null = null
+    const mo = wrap
+      ? new MutationObserver(records => {
+          const curShow = wrap.getAttribute('data-show')
+          const curReason = wrap.getAttribute('data-reason')
+          if (seenShow && !firstReason && (curShow !== '1' || records.some(m => m.attributeName === 'data-show' && m.oldValue === null))) hideBeforeReason++
+          if (curShow === '1') seenShow = true
+          const reasonRecs = records.filter(m => m.attributeName === 'data-reason')
+          if (reasonRecs.length > 0 && curReason !== null) {
+            const adds = reasonRecs.filter(m => m.oldValue === null).length
+            reasonCount += adds > 0 ? adds : 1
+            if (!firstReason) {
+              const anims = wrap.getAnimations?.() ?? []
+              firstAnim = anims[0] ?? null
+              const timing = firstAnim?.effect?.getComputedTiming()
+              const reasonAt = performance.now()
+              firstReason = Object.assign(readSnap(true), {
+                elapsed: startTs !== null ? reasonAt - startTs : -1,
+                reasonAt,
+                animDelay: Number(timing?.delay ?? -1),
+                animDuration: Number(timing?.duration ?? -1),
+                animFill: String(timing?.fill ?? ''),
+              })
+            }
+          }
+          if (firstReason && cleanedAt === null && curShow === null) cleanedAt = performance.now()
+        })
+      : null
+    if (wrap && mo) mo.observe(wrap, { attributes: true, attributeFilter: ['data-reason', 'data-show'], attributeOldValue: true })
     const sampleCancelAnim = () => {
       if (!wrap?.hasAttribute('data-reason')) return
       const anims = wrap.getAnimations?.() ?? []
@@ -211,6 +253,8 @@ async function startCueProbe(page: Page): Promise<void> {
     const onMove = (e: Event) => {
       if (!e.isTrusted) return
       moveCount++
+      lastMoveTs = (e as TouchEvent).timeStamp
+      if (firstReason !== null) { moveAfterReasonCount++; lastMoveAfterReasonAt = performance.now() }
       lastHaptics = readHaptics()
       const shown = !!wrap && (wrap.getAttribute('data-show') === '1' || getComputedStyle(wrap).visibility === 'visible')
       if (!shown) { hiddenMoves++; lastKey = 'hidden'; return }
@@ -236,10 +280,25 @@ async function startCueProbe(page: Page): Promise<void> {
     window.addEventListener('touchmove', onMove, opt)
     window.addEventListener('touchend', onEnd, opt)
     window.addEventListener('touchcancel', onCancel, opt)
-    ;(window as unknown as { __cueProbe?: { read: () => CueProbeResult; sample: () => CueHoldSnap; off: () => void } }).__cueProbe = {
-      read: () => ({ moveCount, hiddenMoves, moves, lastHaptics, startTs, firstEnd, lastEnd, lastCancel, cancelAnim }),
+    ;(window as unknown as { __cueProbe?: { read: () => CueProbeResult; sample: () => CueHoldSnap; hold: () => CueHoldState; off: () => void } }).__cueProbe = {
+      read: () => ({
+        moveCount, hiddenMoves, moves, lastHaptics, startTs, firstReason, reasonCount, hideBeforeReason,
+        cleanedAt, lastMoveTs, moveAfterReasonCount, lastMoveAfterReasonAt, firstEnd, lastEnd, lastCancel, cancelAnim,
+      }),
       sample: () => Object.assign(readSnap(true), { elapsed: startTs !== null ? performance.now() - startTs : -1 }),
+      hold: () => {
+        const anims = wrap?.getAnimations?.() ?? []
+        return {
+          elapsed: startTs !== null ? performance.now() - startTs : -1,
+          firstReason, reasonCount, hideBeforeReason, cleanedAt, moveCount, startTs, lastMoveTs,
+          moveAfterReasonCount, lastMoveAfterReasonAt,
+          sameAnim: firstAnim !== null && anims.length === 1 && anims[0] === firstAnim,
+          dataReason: wrap?.getAttribute('data-reason') ?? null,
+          backP: back?.style.getPropertyValue('--p') ?? '',
+        }
+      },
       off: () => {
+        mo?.disconnect()
         window.removeEventListener('touchstart', onStart, opt)
         window.removeEventListener('touchmove', onMove, opt)
         window.removeEventListener('touchend', onEnd, opt)
@@ -254,6 +313,14 @@ async function sampleCueProbe(page: Page): Promise<CueHoldSnap> {
     const w = window as unknown as { __cueProbe?: { sample: () => CueHoldSnap } }
     if (!w.__cueProbe) throw new Error('cue probe not started')
     return w.__cueProbe.sample()
+  })
+}
+
+async function readCueHold(page: Page): Promise<CueHoldState> {
+  return page.evaluate(() => {
+    const w = window as unknown as { __cueProbe?: { hold: () => CueHoldState } }
+    if (!w.__cueProbe) throw new Error('cue probe not started')
+    return w.__cueProbe.hold()
   })
 }
 
@@ -1013,10 +1080,8 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
       await page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).blur())
       await scrollAndRecord(page, bBodyPos, 'body')
 
-      // 1b3. Held two-finger pair in Body layout (Page off): preview stays visible past 1000 ms until late lift -> 'too slow' + cleanup
-      await expect.poll(() => readCueCleanup(page), { timeout: 5_000, intervals: [50, 100] }).toEqual({
-        visible: false, dataShow: null, dataReason: null, backActive: null, fwdActive: null, animCount: 0,
-      })
+      // 1b3. Held two-finger pair in Body layout (Page off): green Back at 40 px -> yellow 'too slow' and fade while held -> two lifts leave it gone
+      await expect.poll(() => readCueCleanup(page), { timeout: 5_000, intervals: [50, 100] }).toEqual(HOLD_CLEAN)
       expect(await page.evaluate(() => window._scroller_mode), 'held pair sequence runs in Body layout').toBe('body')
       const holdBodyBefore = await navInfo()
       const holdPairSpot = await findReadingSpot(page)
@@ -1037,40 +1102,31 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
           { x: holdPairSpot.x + 40, y: holdPairSpot.y2, id: 2 },
         ],
       })
-      expect(await sampleCueProbe(page), 'premise: Body pair preview revealed before hold').toMatchObject({
-        visible: true, dataShow: '1', wrapOpacity: '1', dataReason: null, backActive: '1', backTone: 'ok', backP: '0.5', haptics: ['light'],
-      })
+      expect(await sampleCueProbe(page), 'premise: Body pair green Back at 40 px, progress 0.5, one light').toMatchObject(HOLD_GREEN_BACK)
       await expect
-        .poll(async () => (await sampleCueProbe(page)).elapsed, { message: 'held Body pair past SWIPE.maxMs', timeout: 5_000, intervals: [50, 100] })
-        .toBeGreaterThanOrEqual(SWIPE.maxMs + 150)
-      const heldBodyLive = await sampleCueProbe(page)
-      expect(heldBodyLive.elapsed, 'Body pair sampled while held strictly past 1000 ms').toBeGreaterThanOrEqual(SWIPE.maxMs + 150)
-      expect(heldBodyLive, 'Body pair preview stays visible at opacity 1 with active Back side and no reason while held past limit').toMatchObject({
-        visible: true, dataShow: '1', wrapOpacity: '1', dataReason: null,
-        backActive: '1', fwdActive: null, backTone: 'ok', fwdTone: null, backP: '0.5',
-        animCount: 0, afterContent: 'none', haptics: ['light'],
+        .poll(async () => (await readCueHold(page)).firstReason !== null, { message: 'Body pair turns yellow while held', timeout: 5_000, intervals: [25, 50] })
+        .toBe(true)
+      const bodyHeldYellow = await readCueHold(page)
+      expect(bodyHeldYellow.firstReason, 'Body pair yellow latched while held before further input').toMatchObject(HOLD_YELLOW_SLOW)
+      expect({ reasonCount: bodyHeldYellow.reasonCount, hideBeforeReason: bodyHeldYellow.hideBeforeReason }, 'Body pair transitions directly with one reason').toEqual({
+        reasonCount: 1, hideBeforeReason: 0,
       })
+      await expect.poll(() => readCueCleanup(page), { message: 'Body pair yellow cleans up while held', timeout: 5_000, intervals: [50, 100] }).toEqual(HOLD_CLEAN)
+      const bodyCleanedHold = await readCueHold(page)
+      expect(bodyCleanedHold.cleanedAt, 'Body pair cleaned up while held').not.toBeNull()
+      expect(bodyCleanedHold.cleanedAt! - bodyHeldYellow.firstReason!.reasonAt, 'Body pair held full fade before cleanup').toBeGreaterThanOrEqual(700)
       await cdp.send('Input.dispatchTouchEvent', {
         type: 'touchEnd',
         touchPoints: [{ x: holdPairSpot.x + 40, y: holdPairSpot.y2, id: 2 }],
       })
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
       const heldBodyCue = await finishCueProbe(page)
-      expect(heldBodyCue.firstEnd, 'Body pair late first lift immediately shows yellow too slow').toMatchObject({
-        touches: 1, visible: true, dataShow: '1', dataReason: 'too slow',
-        backActive: '1', fwdActive: null, backTone: 'cancel', fwdTone: null, backP: '0.5', haptics: ['light'],
+      expect(heldBodyCue.firstEnd, 'Body pair first lift leaves cue gone').toMatchObject({ touches: 1, ...HOLD_GONE_END })
+      expect(heldBodyCue.lastEnd, 'Body pair second lift leaves cue gone').toMatchObject({ touches: 0, ...HOLD_GONE_END })
+      expect({ reasonCount: heldBodyCue.reasonCount, hideBeforeReason: heldBodyCue.hideBeforeReason }, 'Body pair lifts trigger no repeat').toEqual({
+        reasonCount: 1, hideBeforeReason: 0,
       })
-      expect(heldBodyCue.lastEnd, 'Body pair trailing lift preserves yellow too slow').toMatchObject({
-        touches: 0, visible: true, dataShow: '1', dataReason: 'too slow',
-        backActive: '1', fwdActive: null, backTone: 'cancel', fwdTone: null, backP: '0.5', haptics: ['light'],
-      })
-      expect(heldBodyCue.cancelAnim, 'Body pair too slow runs 500+250 ms fade').toMatchObject({
-        count: 1, delay: 500, duration: 250, fill: 'forwards',
-      })
-      expect([heldBodyCue.cancelAnim!.op490, heldBodyCue.cancelAnim!.op625, heldBodyCue.cancelAnim!.op750].map(v => Math.round(v * 100) / 100), 'Body pair too slow fade curve').toEqual([1, 0.5, 0])
-      await expect.poll(() => readCueCleanup(page), { message: 'Body pair too slow cleans up', timeout: 5_000, intervals: [50, 100] }).toEqual({
-        visible: false, dataShow: null, dataReason: null, backActive: null, fwdActive: null, animCount: 0,
-      })
+      expect(await readCueCleanup(page), 'Body pair stays clean after both lifts').toEqual(HOLD_CLEAN)
       const afterHoldBody = await navInfo()
       expect(afterHoldBody.key, 'Body held pair leaves entry key unchanged').toBe(holdBodyBefore.key)
       expect(afterHoldBody.query, 'Body held pair leaves query unchanged').toBe(holdBodyBefore.query)
@@ -1996,11 +2052,9 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
       expect(await takeHaptics(page), 'Page edge vertical scroll emits no swipe ticks').toEqual([])
       await waitScrollQuiet(page, 350)
 
-      // 2d. Held edge single in Page layout: preview stays visible past 1000 ms before and after a late move (past another 750 ms), then real touchCancel -> 'interrupted' + cleanup
+      // 2d. Held edge single in Page layout: green Back at 40 px -> yellow 'too slow' while held -> trusted late move leaves original cleanup deadline alone -> real touchCancel leaves it gone
       await scrollAndRecord(page, bPagePos, 'page')
-      await expect.poll(() => readCueCleanup(page), { timeout: 5_000, intervals: [50, 100] }).toEqual({
-        visible: false, dataShow: null, dataReason: null, backActive: null, fwdActive: null, animCount: 0,
-      })
+      await expect.poll(() => readCueCleanup(page), { timeout: 5_000, intervals: [50, 100] }).toEqual(HOLD_CLEAN)
       expect(await page.evaluate(() => window._scroller_mode), 'held edge single sequence runs in Page layout').toBe('page')
       const holdPageBefore = await pageNavInfo()
       const holdEdgeSpot = await findEdgeReadingSpot(page, 'left')
@@ -2015,52 +2069,47 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
         type: 'touchMove',
         touchPoints: [{ x: holdEdgeSpot.x + 40, y: holdEdgeSpot.y, id: 1 }],
       })
-      expect(await sampleCueProbe(page), 'premise: Page edge single preview revealed before hold').toMatchObject({
-        visible: true, dataShow: '1', wrapOpacity: '1', dataReason: null, backActive: '1', backTone: 'ok', backP: '0.5', haptics: ['light'],
-      })
+      expect(await sampleCueProbe(page), 'premise: Page edge single green Back at 40 px, progress 0.5, one light').toMatchObject(HOLD_GREEN_BACK)
       await expect
-        .poll(async () => (await sampleCueProbe(page)).elapsed, { message: 'held Page edge single past SWIPE.maxMs before late move', timeout: 5_000, intervals: [50, 100] })
-        .toBeGreaterThanOrEqual(SWIPE.maxMs + 150)
-      const heldPageBeforeMove = await sampleCueProbe(page)
-      expect(heldPageBeforeMove.elapsed, 'Page edge single sampled past 1000 ms before late move').toBeGreaterThanOrEqual(SWIPE.maxMs + 150)
-      expect(heldPageBeforeMove, 'Page edge single stays visible at opacity 1 with active Back side and no reason before late move').toMatchObject({
-        visible: true, dataShow: '1', wrapOpacity: '1', dataReason: null,
-        backActive: '1', fwdActive: null, backTone: 'ok', fwdTone: null, backP: '0.5',
-        animCount: 0, afterContent: 'none', haptics: ['light'],
+        .poll(async () => (await readCueHold(page)).firstReason !== null, { message: 'Page edge single turns yellow while held', timeout: 5_000, intervals: [25, 50] })
+        .toBe(true)
+      const pageHeldYellow = await readCueHold(page)
+      expect(pageHeldYellow.firstReason, 'Page edge single yellow latched while held before further input').toMatchObject(HOLD_YELLOW_SLOW)
+      expect({ reasonCount: pageHeldYellow.reasonCount, hideBeforeReason: pageHeldYellow.hideBeforeReason }, 'Page edge single transitions directly with one reason').toEqual({
+        reasonCount: 1, hideBeforeReason: 0,
       })
-      // Late move past 1000 ms freezes preview without starting yellow or fade
+      // Trusted late move after yellow starts must be received, keep progress/animation untouched, and leave original cleanup deadline alone
       await cdp.send('Input.dispatchTouchEvent', {
         type: 'touchMove',
         touchPoints: [{ x: holdEdgeSpot.x + 70, y: holdEdgeSpot.y, id: 1 }],
       })
-      const heldPageAfterMove = await sampleCueProbe(page)
-      expect(heldPageAfterMove, 'Page edge single stays frozen preview immediately after late move').toMatchObject({
-        visible: true, dataShow: '1', wrapOpacity: '1', dataReason: null,
-        backActive: '1', fwdActive: null, backTone: 'ok', fwdTone: null, backP: '0.5',
-        animCount: 0, afterContent: 'none', haptics: ['light'],
-      })
       await expect
-        .poll(async () => (await sampleCueProbe(page)).elapsed, { message: 'held Page edge single stays steady > 850 ms after late move', timeout: 5_000, intervals: [50, 100] })
-        .toBeGreaterThanOrEqual(heldPageAfterMove.elapsed + 850)
-      const heldPageStillUp = await sampleCueProbe(page)
-      expect(heldPageStillUp, 'Page edge single remains visible at opacity 1 past another 750 ms after late move').toMatchObject({
-        visible: true, dataShow: '1', wrapOpacity: '1', dataReason: null,
-        backActive: '1', fwdActive: null, backTone: 'ok', fwdTone: null, backP: '0.5',
-        animCount: 0, afterContent: 'none', haptics: ['light'],
+        .poll(async () => (await readCueHold(page)).moveAfterReasonCount, { message: 'Page received trusted late move after yellow started', timeout: 2_000, intervals: [15, 25] })
+        .toBe(1)
+      const pageAfterMove = await readCueHold(page)
+      expect(pageAfterMove.moveCount, 'Page received second trusted move').toBeGreaterThanOrEqual(2)
+      expect(pageAfterMove.moveAfterReasonCount, 'Page received trusted late move after yellow started').toBe(1)
+      expect(pageAfterMove.lastMoveTs! - pageAfterMove.startTs!, 'Page trusted late move stamped past maxMs').toBeGreaterThan(SWIPE.maxMs)
+      expect({ reasonCount: pageAfterMove.reasonCount, hideBeforeReason: pageAfterMove.hideBeforeReason }, 'Page late move triggers no repeat').toEqual({
+        reasonCount: 1, hideBeforeReason: 0,
       })
+      expect(pageAfterMove.cleanedAt, 'Page late move arrives while yellow is still active').toBeNull()
+      expect({ sameAnim: pageAfterMove.sameAnim, dataReason: pageAfterMove.dataReason, backP: pageAfterMove.backP }, 'Page late move keeps same animation and frozen progress').toEqual({
+        sameAnim: true, dataReason: 'too slow', backP: '0.5',
+      })
+      await expect.poll(() => readCueCleanup(page), { message: 'Page edge single yellow cleans up on original deadline while held', timeout: 5_000, intervals: [50, 100] }).toEqual(HOLD_CLEAN)
+      const pageCleanedHold = await readCueHold(page)
+      expect(pageCleanedHold.cleanedAt, 'Page edge single cleaned up while held').not.toBeNull()
+      const pageYellowMs = pageCleanedHold.cleanedAt! - pageHeldYellow.firstReason!.reasonAt
+      expect(pageYellowMs, 'Page held full fade before cleanup').toBeGreaterThanOrEqual(700)
+      expect(pageYellowMs, 'Page late move leaves original cleanup deadline alone').toBeLessThan(1400)
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] })
       const heldPageCue = await finishCueProbe(page)
-      expect(heldPageCue.lastCancel, 'Page edge single real touchCancel immediately shows yellow interrupted').toMatchObject({
-        touches: 0, visible: true, dataShow: '1', dataReason: 'interrupted',
-        backActive: '1', fwdActive: null, backTone: 'cancel', fwdTone: null, backP: '0.5', haptics: ['light'],
+      expect(heldPageCue.lastCancel, 'Page edge single real touchCancel leaves cue gone').toMatchObject({ touches: 0, ...HOLD_GONE_END, animCount: 0 })
+      expect({ reasonCount: heldPageCue.reasonCount, hideBeforeReason: heldPageCue.hideBeforeReason, moveAfterReasonCount: heldPageCue.moveAfterReasonCount }, 'Page touchCancel triggers no repeat').toEqual({
+        reasonCount: 1, hideBeforeReason: 0, moveAfterReasonCount: 1,
       })
-      expect(heldPageCue.cancelAnim, 'Page edge single interrupted runs 500+250 ms fade').toMatchObject({
-        count: 1, delay: 500, duration: 250, fill: 'forwards',
-      })
-      expect([heldPageCue.cancelAnim!.op490, heldPageCue.cancelAnim!.op625, heldPageCue.cancelAnim!.op750].map(v => Math.round(v * 100) / 100), 'Page edge single interrupted fade curve').toEqual([1, 0.5, 0])
-      await expect.poll(() => readCueCleanup(page), { message: 'Page edge single interrupted cleans up', timeout: 5_000, intervals: [50, 100] }).toEqual({
-        visible: false, dataShow: null, dataReason: null, backActive: null, fwdActive: null, animCount: 0,
-      })
+      expect(await readCueCleanup(page), 'Page edge single stays clean after touchCancel').toEqual(HOLD_CLEAN)
       const afterHoldPage = await pageNavInfo()
       expect(afterHoldPage.key, 'Page held edge single leaves entry key unchanged').toBe(holdPageBefore.key)
       expect(afterHoldPage.query, 'Page held edge single leaves query unchanged').toBe(holdPageBefore.query)
