@@ -3061,6 +3061,686 @@ async function runTodoerTwoFingerRow(
       expect(await takeHaptics(page), `${mode}: scroll starting on todo row emits nothing`).toEqual([])
       await scrollAndRecord(page, aPos2, mode)
 
+      // 6c. Single-finger edge swipes over live Body todoer rows (round 162):
+      //     reuses this case's setup, history, touch, cue, and click/drag probes.
+      if (mode === 'body') {
+        const edgeCheckSpot = (await readTodoerSpot())!
+        const vw = await page.evaluate(() => window.visualViewport?.width ?? window.innerWidth)
+        for (const [name, pt] of [['pA', edgeCheckSpot.pA], ['pB', edgeCheckSpot.pB], ['pC', edgeCheckSpot.pC]] as const) {
+          expect(pt, `body: existing drag start ${name} present`).toBeTruthy()
+          expect(pt!.x, `body: existing drag start ${name} outside left 24 px edge band`).toBeGreaterThan(SWIPE.edgeBand)
+          expect(pt!.x, `body: existing drag start ${name} outside right 24 px edge band`).toBeLessThan(vw - SWIPE.edgeBand)
+        }
+
+        const leftPlainMarker = 'Plain left edge row text'
+        const rightPlainMarker = 'Right edge plain text spanning all the way'
+        const tempEdgeIds = await page.evaluate(
+          async ({ leftText, rightText }) => {
+            const ids: string[] = []
+            for (const text of [leftText, rightText]) {
+              const created = window._create(text) as unknown as { id?: string } | null
+              if (created?.id) ids.push(created.id)
+              await new Promise(r => setTimeout(r, 15))
+            }
+            return ids
+          },
+          {
+            leftText: `${leftPlainMarker} #todo`,
+            rightText: `- #todo ${rightPlainMarker} across the viewport to reach the far right edge`,
+          },
+        )
+        expect(tempEdgeIds.length, 'body edge: created left-plain and suffix right-plain/left-tag edge rows').toBe(2)
+        await waitAllSaved(page)
+        await expect.poll(async () => (await rowOrder()).length, { timeout: 15_000 }).toBe(5)
+
+        const readNavKeys = () =>
+          page.evaluate(() => {
+            const nav = (window as unknown as {
+              navigation?: { currentEntry?: { index?: number; key?: string }; entries?: () => { key?: string }[] }
+            }).navigation
+            const idx = nav?.currentEntry?.index ?? -1
+            const entries = nav?.entries?.() ?? []
+            return {
+              key: nav?.currentEntry?.key ?? null,
+              prevKey: idx > 0 ? (entries[idx - 1]?.key ?? null) : null,
+              nextKey: idx >= 0 && idx + 1 < entries.length ? (entries[idx + 1]?.key ?? null) : null,
+            }
+          })
+        const waitExactNav = async (expectedKey: string, expectedQuery: string, label: string) => {
+          await expect
+            .poll(
+              () => page.evaluate(() => (window as unknown as { navigation?: { currentEntry?: { key?: string } } }).navigation?.currentEntry?.key ?? null),
+              { message: `${label}: exact adjacent history key`, timeout: 15_000 },
+            )
+            .toBe(expectedKey)
+          await waitSettledTraversal(page, expectedQuery)
+        }
+        const readListBins = (targetPage: Page) =>
+          targetPage.evaluate(() => {
+            const w = document.querySelector<HTMLElement>('.todoer-widget')
+            const order = w
+              ? Array.from(w.querySelectorAll<HTMLElement>('.list > .list-item-container:not(.sortable-fallback)')).map(
+                  el => el.getAttribute('data-id') ?? '',
+                )
+              : []
+            const bins = w ? Array.from(w.querySelectorAll<HTMLElement>(':scope > .bin')) : []
+            return {
+              order,
+              binCount: bins.length,
+              binsEmpty: bins.length > 0 && bins.every(b => b.children.length === 0),
+            }
+          })
+
+        type EdgeProbe = {
+          deliveredX: number | null
+          deliveredInRow: boolean
+          deliveredInMark: boolean
+          deliveredMarkTitle: string | null
+          deliveredMarkHasOnclick: boolean
+          choose: number
+          start: number
+          draggingSeen: boolean
+          tagClicks: number
+          rowClicks: number
+          cueShown: boolean
+        }
+        const startEdgeProbe = (targetPage: Page) =>
+          targetPage.evaluate(() => {
+            const w = window as unknown as { __bodyEdgeProbe?: { read: () => EdgeProbe; off: () => void } }
+            w.__bodyEdgeProbe?.off()
+            const widget = document.querySelector<HTMLElement>('.todoer-widget')
+            const cue = document.querySelector<HTMLElement>('.swipe-cue')
+            const state: EdgeProbe = {
+              deliveredX: null,
+              deliveredInRow: false,
+              deliveredInMark: false,
+              deliveredMarkTitle: null,
+              deliveredMarkHasOnclick: false,
+              choose: 0,
+              start: 0,
+              draggingSeen: !!widget?.classList.contains('dragging'),
+              tagClicks: 0,
+              rowClicks: 0,
+              cueShown: cue?.getAttribute('data-show') === '1',
+            }
+            const onTouchStart = (e: Event) => {
+              const te = e as TouchEvent
+              if (!te.isTrusted || state.deliveredX !== null || te.touches.length !== 1) return
+              const t = te.touches[0]
+              state.deliveredX = t.clientX
+              const el = t.target instanceof Element ? t.target : (t.target as Node | null)?.parentElement ?? null
+              state.deliveredInRow = !!el?.closest('.todoer-widget > .list > .list-item-container[data-id] > .list-item')
+              const m = el?.closest('mark') ?? null
+              state.deliveredInMark = !!m
+              state.deliveredMarkTitle = m?.getAttribute('title') ?? null
+              state.deliveredMarkHasOnclick = typeof (m as unknown as { onclick?: unknown } | null)?.onclick === 'function'
+            }
+            const onChoose = (e: Event) => {
+              if (e.target instanceof Element && e.target.matches('.todoer-widget > .list')) state.choose++
+            }
+            const onStart = (e: Event) => {
+              if (e.target instanceof Element && e.target.matches('.todoer-widget > .list')) state.start++
+            }
+            const onClick = (e: Event) => {
+              if (!(e.target instanceof Element) || !e.target.closest('.todoer-widget > .list > .list-item-container[data-id] > .list-item')) return
+              if (e.target.closest('mark')) state.tagClicks++
+              else state.rowClicks++
+            }
+            const moW = widget
+              ? new MutationObserver(() => {
+                  if (widget.classList.contains('dragging')) state.draggingSeen = true
+                })
+              : null
+            if (widget && moW) moW.observe(widget, { attributes: true, attributeFilter: ['class'] })
+            const moC = cue
+              ? new MutationObserver(() => {
+                  if (cue.getAttribute('data-show') === '1') state.cueShown = true
+                })
+              : null
+            if (cue && moC) moC.observe(cue, { attributes: true, attributeFilter: ['data-show'] })
+            window.addEventListener('touchstart', onTouchStart, { capture: true, passive: true })
+            document.addEventListener('choose', onChoose, true)
+            document.addEventListener('start', onStart, true)
+            document.addEventListener('click', onClick, true)
+            w.__bodyEdgeProbe = {
+              read: () => ({ ...state }),
+              off: () => {
+                moW?.disconnect()
+                moC?.disconnect()
+                window.removeEventListener('touchstart', onTouchStart, true)
+                document.removeEventListener('choose', onChoose, true)
+                document.removeEventListener('start', onStart, true)
+                document.removeEventListener('click', onClick, true)
+              },
+            }
+          })
+        const finishEdgeProbe = (targetPage: Page) =>
+          targetPage.evaluate(() => {
+            const w = window as unknown as { __bodyEdgeProbe?: { read: () => EdgeProbe; off: () => void } }
+            const res = w.__bodyEdgeProbe!.read()
+            w.__bodyEdgeProbe?.off()
+            delete w.__bodyEdgeProbe
+            return res
+          })
+
+        const readEdgeRows = (targetPage: Page) =>
+          targetPage.evaluate(
+            ({ band, sel, leftMarker, rightMarker }) => {
+              const width = window.visualViewport?.width ?? window.innerWidth
+              const w = document.querySelector<HTMLElement>('.todoer-widget')
+              if (!w) return null
+              const items = Array.from(w.querySelectorAll<HTMLElement>('.list > .list-item-container[data-id] > .list-item'))
+              const leftItem = items.find(el => (el.textContent ?? '').includes(leftMarker)) ?? null
+              const rightItem = items.find(el => (el.textContent ?? '').includes(rightMarker)) ?? null
+              const findPlain = (item: HTMLElement | null, side: 'left' | 'right') => {
+                if (!item) return null
+                const r = item.getBoundingClientRect()
+                if (r.bottom <= 40 || r.top >= window.innerHeight - 20) return null
+                const y = Math.round(r.top + Math.min(12, r.height / 2))
+                const xs =
+                  side === 'left'
+                    ? [Math.max(Math.ceil(r.left + 3), 8), Math.min(Math.floor(r.left + 8), band), 16, 20, band]
+                    : [Math.min(Math.floor(r.right - 3), width - 4), Math.max(Math.ceil(r.right - 8), width - band), width - 16, width - 20, Math.ceil(width - band)]
+                for (const x of xs) {
+                  if (side === 'left' ? (x < 0 || x > band) : (x < width - band || x > width)) continue
+                  const hit = document.elementFromPoint(x, y)
+                  if (hit && item.contains(hit) && !hit.closest(sel)) return { x, y }
+                }
+                return null
+              }
+              const findActionTag = (item: HTMLElement | null) => {
+                const mark = item?.querySelector<HTMLElement>('mark[title="#todo"]') ?? null
+                if (!mark) return null
+                const r = mark.getBoundingClientRect()
+                const y = Math.round(r.top + r.height / 2)
+                const x = Math.min(Math.max(Math.ceil(r.left + 4), 8), Math.min(Math.floor(r.right - 2), band))
+                const hit = document.elementFromPoint(x, y)
+                if (!hit || !mark.contains(hit) || x > band) return null
+                return { x, y, hasOnclick: typeof (mark as unknown as { onclick?: unknown }).onclick === 'function' }
+              }
+              const leftPlain = findPlain(leftItem, 'left')
+              let otherRowY: number | null = null
+              if (leftPlain) {
+                let bestDist = 0
+                for (const el of items) {
+                  if (el === leftItem) continue
+                  const r = el.getBoundingClientRect()
+                  const y = Math.round(r.top + r.height / 2)
+                  const dist = Math.abs(y - leftPlain.y)
+                  if (dist > bestDist && y > 40 && y < window.innerHeight - 20) {
+                    bestDist = dist
+                    otherRowY = y
+                  }
+                }
+              }
+              const list = w.querySelector<HTMLElement>(':scope > .list') as (HTMLElement & { _todoer_yield_edge?: unknown }) | null
+              return {
+                width,
+                hasHook: typeof list?._todoer_yield_edge === 'function',
+                leftPlain,
+                rightPlain: findPlain(rightItem, 'right'),
+                leftTag: findActionTag(rightItem),
+                otherRowY,
+              }
+            },
+            { band: SWIPE.edgeBand, sel: REAL_CONTROL_SELECTOR, leftMarker: leftPlainMarker, rightMarker: rightPlainMarker },
+          )
+
+        try {
+          // Establish clean adjacent Back (#tw_prose) and Forward (#tw_dest) around Entry A ('') at aPos2
+          await asUser(page, q => void (window._item(q, true) as unknown as { select: () => boolean }).select(), '#tw_prose')
+          await waitSettledTraversal(page, '#tw_prose')
+          await asUser(page, () => void window._mindbox_reset!())
+          await waitSettledTraversal(page, '')
+          await scrollAndRecord(page, aPos2, 'body')
+          await asUser(page, q => void (window._item(q, true) as unknown as { select: () => boolean }).select(), '#tw_dest')
+          await waitSettledTraversal(page, '#tw_dest')
+          await page.goBack()
+          await waitSettledTraversal(page, '')
+          await scrollAndRecord(page, aPos2, 'body')
+
+          const baseNav = await readNavKeys()
+          expect(baseNav.key && baseNav.prevKey && baseNav.nextKey, 'body edge: adjacent Back and Forward keys present').toBeTruthy()
+          const baseListBins = await readListBins(page)
+          expect(baseListBins.binsEmpty, 'body edge: bins start empty').toBe(true)
+
+          // 6c-1. Both directions on plain row: left edge -> Back (#tw_prose), right edge -> Forward (#tw_dest)
+          for (const dir of [
+            { side: 'left' as const, dx: [30, 60, 95], targetKey: baseNav.prevKey!, targetQuery: '#tw_prose', returnDir: 1 as const },
+            { side: 'right' as const, dx: [-30, -60, -95], targetKey: baseNav.nextKey!, targetQuery: '#tw_dest', returnDir: -1 as const },
+          ]) {
+            const rows = (await readEdgeRows(page))!
+            const pt = dir.side === 'left' ? rows.leftPlain : rows.rightPlain
+            expect(pt, `body edge: ${dir.side} plain row edge point found`).toBeTruthy()
+            await waitScrollQuiet(page)
+            await startEdgeProbe(page)
+            await cdpOneFingerSwipe(cdp, pt!, dir.dx.map(dx => ({ dx, dy: 0 })))
+            await waitExactNav(dir.targetKey, dir.targetQuery, `body edge ${dir.side} plain row (hasHook=${rows.hasHook})`)
+            const probe = await finishEdgeProbe(page)
+            expect(probe.deliveredInRow, `body edge ${dir.side}: delivered target inside row`).toBe(true)
+            expect(probe.deliveredInMark, `body edge ${dir.side}: plain row target not inside mark`).toBe(false)
+            if (dir.side === 'left') expect(probe.deliveredX!, 'body edge left: delivered x <= 24').toBeLessThanOrEqual(SWIPE.edgeBand)
+            else expect(probe.deliveredX!, 'body edge right: delivered x >= vw - 24').toBeGreaterThanOrEqual(rows.width - SWIPE.edgeBand)
+            expect(
+              { choose: probe.choose, start: probe.start, draggingSeen: probe.draggingSeen, tagClicks: probe.tagClicks, rowClicks: probe.rowClicks, cueShown: probe.cueShown },
+              `body edge ${dir.side} plain row: zero choose/drag/clicks and cue shown`,
+            ).toEqual({ choose: 0, start: 0, draggingSeen: false, tagClicks: 0, rowClicks: 0, cueShown: true })
+            expect(await dragClean(), `body edge ${dir.side} plain row: clean state`).toEqual(cleanExpected)
+
+            await performSwipe(page, cdp, dir.returnDir)
+            await waitExactNav(baseNav.key!, '', `body edge return from ${dir.side}`)
+            await scrollAndRecord(page, aPos2, 'body')
+            expect(await readListBins(page), `body edge ${dir.side}: list order and bins unchanged`).toEqual(baseListBins)
+          }
+
+          // 6c-2. Real tag with its own onclick inside left edge band -> Back (#tw_prose), not tag navigation
+          const tagRows = (await readEdgeRows(page))!
+          expect(tagRows.leftTag?.hasOnclick, 'body edge: real action tag mark found inside left edge band with own onclick').toBe(true)
+          await waitScrollQuiet(page)
+          await startEdgeProbe(page)
+          await cdpOneFingerSwipe(cdp, tagRows.leftTag!, [{ dx: 30, dy: 0 }, { dx: 60, dy: 0 }, { dx: 95, dy: 0 }])
+          await waitExactNav(baseNav.prevKey!, '#tw_prose', 'body edge left action tag')
+          const tagProbe = await finishEdgeProbe(page)
+          expect(tagProbe.deliveredX!, 'body edge action tag: delivered x <= 24').toBeLessThanOrEqual(SWIPE.edgeBand)
+          expect(tagProbe, 'body edge action tag: delivered on real onclick mark with zero choose/drag/clicks').toMatchObject({
+            deliveredInRow: true,
+            deliveredInMark: true,
+            deliveredMarkTitle: '#todo',
+            deliveredMarkHasOnclick: true,
+            choose: 0,
+            start: 0,
+            draggingSeen: false,
+            tagClicks: 0,
+            rowClicks: 0,
+            cueShown: true,
+          })
+          expect(await dragClean(), 'body edge action tag: clean state').toEqual(cleanExpected)
+          await performSwipe(page, cdp, 1)
+          await waitExactNav(baseNav.key!, '', 'body edge return from action tag')
+          await scrollAndRecord(page, aPos2, 'body')
+          expect(await readListBins(page), 'body edge action tag: list order and bins unchanged').toEqual(baseListBins)
+
+          // 6c-3. Short cancelled edge stroke (> 20 px, < 60 px) suppresses tag click with no nav/grab, then fresh tap on the tag works
+          const cancelRows = (await readEdgeRows(page))!
+          await waitScrollQuiet(page)
+          await startEdgeProbe(page)
+          await startCueProbe(page)
+          await cdpOneFingerSwipe(cdp, cancelRows.leftTag!, [{ dx: 15, dy: 0 }, { dx: 32, dy: 0 }])
+          const cancelCue = await finishCueProbe(page)
+          const cancelProbe = await finishEdgeProbe(page)
+          expect(cancelCue.lastEnd?.dataReason, 'body edge short cancel: yellow too short cancel').toBe('too short')
+          expect(cancelProbe.deliveredX!, 'body edge short cancel: delivered x <= 24').toBeLessThanOrEqual(SWIPE.edgeBand)
+          expect(cancelProbe, 'body edge short cancel: zero choose/drag/clicks').toMatchObject({
+            deliveredInMark: true,
+            deliveredMarkTitle: '#todo',
+            choose: 0,
+            start: 0,
+            draggingSeen: false,
+            tagClicks: 0,
+            rowClicks: 0,
+          })
+          expect(await readNavKeys(), 'body edge short cancel: stayed on Entry A').toMatchObject({ key: baseNav.key })
+          expect(await mindbox(page).inputValue(), 'body edge short cancel: query unchanged').toBe('')
+          expect(await readListBins(page), 'body edge short cancel: list and bins unchanged').toEqual(baseListBins)
+          // Fresh tap on the real action tag immediately runs its onclick (MindBox -> #todo)
+          await cdpTap(cdp, cancelRows.leftTag!.x, cancelRows.leftTag!.y)
+          await waitSettledTraversal(page, '#todo')
+          await page.goBack()
+          await waitExactNav(baseNav.key!, '', 'body edge return after fresh tag tap')
+          await scrollAndRecord(page, aPos2, 'body')
+          const navAfterTagTap = await readNavKeys()
+          expect(navAfterTagTap.prevKey, 'body edge: Back key still intact after fresh tag tap').toBe(baseNav.prevKey)
+
+          // 6c-4. Early second contact after a 10 px lead inside left edge band promotes cleanly to a pair (Back to #tw_prose)
+          const pairRows = (await readEdgeRows(page))!
+          expect(pairRows.leftPlain && pairRows.otherRowY, 'body edge early pair: row points ready').toBeTruthy()
+          await waitScrollQuiet(page)
+          await startEdgeProbe(page)
+          await cdp.send('Input.dispatchTouchEvent', {
+            type: 'touchStart',
+            touchPoints: [{ x: pairRows.leftPlain!.x, y: pairRows.leftPlain!.y, id: 1 }],
+          })
+          await cdp.send('Input.dispatchTouchEvent', {
+            type: 'touchMove',
+            touchPoints: [{ x: pairRows.leftPlain!.x + 10, y: pairRows.leftPlain!.y, id: 1 }],
+          })
+          await cdp.send('Input.dispatchTouchEvent', {
+            type: 'touchStart',
+            touchPoints: [
+              { x: pairRows.leftPlain!.x + 10, y: pairRows.leftPlain!.y, id: 1 },
+              { x: pairRows.leftPlain!.x + 10, y: pairRows.otherRowY!, id: 2 },
+            ],
+          })
+          for (const dx of [60, 120]) {
+            await cdp.send('Input.dispatchTouchEvent', {
+              type: 'touchMove',
+              touchPoints: [
+                { x: pairRows.leftPlain!.x + 10 + dx, y: pairRows.leftPlain!.y, id: 1 },
+                { x: pairRows.leftPlain!.x + 10 + dx, y: pairRows.otherRowY!, id: 2 },
+              ],
+            })
+          }
+          await cdp.send('Input.dispatchTouchEvent', {
+            type: 'touchEnd',
+            touchPoints: [{ x: pairRows.leftPlain!.x + 130, y: pairRows.otherRowY!, id: 2 }],
+          })
+          await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+          await waitExactNav(baseNav.prevKey!, '#tw_prose', 'body edge early second contact pair')
+          const pairProbe = await finishEdgeProbe(page)
+          expect(pairProbe.deliveredX!, 'body edge early pair: delivered x <= 24').toBeLessThanOrEqual(SWIPE.edgeBand)
+          expect(pairProbe, 'body edge early pair: zero choose/drag/clicks').toMatchObject({
+            deliveredInRow: true,
+            choose: 0,
+            start: 0,
+            draggingSeen: false,
+            tagClicks: 0,
+            rowClicks: 0,
+          })
+          expect(await dragClean(), 'body edge early pair: clean state').toEqual(cleanExpected)
+          await performSwipe(page, cdp, 1)
+          await waitExactNav(baseNav.key!, '', 'body edge return from early pair')
+          await scrollAndRecord(page, aPos2, 'body')
+          expect(await readListBins(page), 'body edge early pair: list and bins unchanged').toEqual(baseListBins)
+
+          // 6c-5. Confirmed veto (unsaved draft in #tw_prose editor): no navigation, draft intact, hook not called -> row grabs normally
+          const vetoSpot = (await readTodoerSpot())!
+          expect(vetoSpot.off, 'body edge draft veto: off-list prose spot found').toBeTruthy()
+          await cdpTap(cdp, vetoSpot.off!.x, vetoSpot.off!.y)
+          const proseEd = page.locator(`#textarea-${vetoSpot.off!.proseId}`)
+          await expect(proseEd, 'body edge draft veto: prose editor visible').toBeVisible({ timeout: 10_000 })
+          await proseEd.fill((await proseEd.inputValue()) + ' unsaved_draft')
+          await scrollAndRecord(page, aPos2, 'body')
+          const vetoRows = (await readEdgeRows(page))!
+          expect(vetoRows.leftPlain, 'body edge draft veto: left plain edge point visible').toBeTruthy()
+          await waitScrollQuiet(page)
+          await startEdgeProbe(page)
+          await cdp.send('Input.dispatchTouchEvent', {
+            type: 'touchStart',
+            touchPoints: [{ x: vetoRows.leftPlain!.x, y: vetoRows.leftPlain!.y, id: 1 }],
+          })
+          await cdp.send('Input.dispatchTouchEvent', {
+            type: 'touchMove',
+            touchPoints: [{ x: vetoRows.leftPlain!.x + 14, y: vetoRows.leftPlain!.y, id: 1 }],
+          })
+          await cdp.send('Input.dispatchTouchEvent', {
+            type: 'touchMove',
+            touchPoints: [{ x: vetoRows.leftPlain!.x + 24, y: vetoRows.leftPlain!.y, id: 1 }],
+          })
+          await expect
+            .poll(() => page.evaluate(() => document.querySelector('.todoer-widget')?.classList.contains('dragging') ?? false), {
+              message: 'body edge draft veto: unyielded row starts drag',
+              timeout: 5_000,
+            })
+            .toBe(true)
+          await cdp.send('Input.dispatchTouchEvent', {
+            type: 'touchMove',
+            touchPoints: [{ x: vetoRows.leftPlain!.x + 85, y: vetoRows.leftPlain!.y, id: 1 }],
+          })
+          await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+          await expect
+            .poll(() => page.evaluate(() => document.querySelector('.todoer-widget')?.classList.contains('dragging') ?? false), {
+              timeout: 5_000,
+            })
+            .toBe(false)
+          const vetoProbe = await finishEdgeProbe(page)
+          expect(vetoProbe.deliveredX!, 'body edge draft veto: delivered x <= 24').toBeLessThanOrEqual(SWIPE.edgeBand)
+          expect(vetoProbe.deliveredInRow, 'body edge draft veto: delivered inside row').toBe(true)
+          expect(vetoProbe.choose, 'body edge draft veto: row chosen').toBeGreaterThanOrEqual(1)
+          expect(vetoProbe.start, 'body edge draft veto: drag started').toBeGreaterThanOrEqual(1)
+          expect(vetoProbe.draggingSeen, 'body edge draft veto: widget entered dragging').toBe(true)
+          expect(vetoProbe.cueShown, 'body edge draft veto: no swipe cue shown').toBe(false)
+          expect(await readNavKeys(), 'body edge draft veto: stayed on Entry A').toMatchObject({ key: baseNav.key })
+          expect(await mindbox(page).inputValue(), 'body edge draft veto: query unchanged').toBe('')
+          expect(await proseEd.inputValue(), 'body edge draft veto: unsaved draft retained').toContain('unsaved_draft')
+          expect(await readListBins(page), 'body edge draft veto: list and bins unchanged').toEqual(baseListBins)
+          await proseEd.focus()
+          await page.keyboard.press('Escape')
+          if (await page.locator('.background.visible .modal .button.confirm').isVisible({ timeout: 1_500 }).catch(() => false)) {
+            await page.locator('.background.visible .modal .button.confirm').click()
+          }
+          await expect(proseEd, 'body edge draft veto: editor closed cleanly').toBeHidden({ timeout: 10_000 })
+          await scrollAndRecord(page, aPos2, 'body')
+          expect(await dragClean(), 'body edge draft veto: clean after discard').toEqual(cleanExpected)
+
+          // 6c-6. Long hold (>= 250 ms) inside left edge band still starts delayed drag and vetoes swipe
+          const holdRows = (await readEdgeRows(page))!
+          await waitScrollQuiet(page)
+          await startEdgeProbe(page)
+          await cdp.send('Input.dispatchTouchEvent', {
+            type: 'touchStart',
+            touchPoints: [{ x: holdRows.leftPlain!.x, y: holdRows.leftPlain!.y, id: 1 }],
+          })
+          await expect
+            .poll(
+              () => page.evaluate(() => !!(window as unknown as { Sortable?: { dragged?: Element | null } }).Sortable?.dragged?.classList?.contains('sortable-chosen')),
+              { message: 'body edge long hold: Sortable chose row after 250 ms delay', timeout: 5_000 },
+            )
+            .toBe(true)
+          await cdp.send('Input.dispatchTouchEvent', {
+            type: 'touchMove',
+            touchPoints: [{ x: holdRows.leftPlain!.x + 24, y: holdRows.leftPlain!.y, id: 1 }],
+          })
+          await expect
+            .poll(() => page.evaluate(() => document.querySelector('.todoer-widget')?.classList.contains('dragging') ?? false), {
+              message: 'body edge long hold: delayed drag entered dragging',
+              timeout: 5_000,
+            })
+            .toBe(true)
+          await cdp.send('Input.dispatchTouchEvent', {
+            type: 'touchMove',
+            touchPoints: [{ x: holdRows.leftPlain!.x + 85, y: holdRows.leftPlain!.y, id: 1 }],
+          })
+          await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+          await expect
+            .poll(() => page.evaluate(() => document.querySelector('.todoer-widget')?.classList.contains('dragging') ?? false), {
+              timeout: 5_000,
+            })
+            .toBe(false)
+          const holdProbe = await finishEdgeProbe(page)
+          expect(holdProbe.deliveredX!, 'body edge long hold: delivered x <= 24').toBeLessThanOrEqual(SWIPE.edgeBand)
+          expect(holdProbe.deliveredInRow, 'body edge long hold: delivered inside row').toBe(true)
+          expect(holdProbe.choose, 'body edge long hold: row chosen').toBeGreaterThanOrEqual(1)
+          expect(holdProbe.start, 'body edge long hold: drag started').toBeGreaterThanOrEqual(1)
+          expect(holdProbe.draggingSeen, 'body edge long hold: dragging seen').toBe(true)
+          expect(holdProbe.cueShown, 'body edge long hold: no swipe cue shown').toBe(false)
+          expect(await readNavKeys(), 'body edge long hold: stayed on Entry A').toMatchObject({ key: baseNav.key })
+          expect(await readListBins(page), 'body edge long hold: list and bins unchanged').toEqual(baseListBins)
+          expect(await dragClean(), 'body edge long hold: clean after drop').toEqual(cleanExpected)
+
+          // 6c-7. Vertical scroll starting inside left edge band works in BOTH directions (up and down) with zero grab/nav
+          for (const dir of [
+            { name: 'finger up (scroll down)', startOffset: 0, dy: [-16, -32, -48, -64], expectDeltaSign: 1 },
+            { name: 'finger down (scroll up)', startOffset: 90, dy: [16, 32, 48, 60], expectDeltaSign: -1 },
+          ]) {
+            await scrollAndRecord(page, aPos2 + dir.startOffset, 'body')
+            const edgeScrollPt = await page.evaluate(band => {
+              const w = document.querySelector<HTMLElement>('.todoer-widget')
+              if (!w) return null
+              const items = Array.from(w.querySelectorAll<HTMLElement>('.list > .list-item-container[data-id] > .list-item'))
+              for (let i = items.length - 1; i >= 0; i--) {
+                const r = items[i].getBoundingClientRect()
+                if (r.top < 50 || r.bottom > window.innerHeight - 80) continue
+                const y = Math.round(r.top + r.height / 2)
+                const x = Math.min(Math.max(Math.ceil(r.left + 4), 8), band)
+                const hit = document.elementFromPoint(x, y)
+                if (hit && items[i].contains(hit)) return { x, y }
+              }
+              return null
+            }, SWIPE.edgeBand)
+            expect(edgeScrollPt, `body edge vertical scroll (${dir.name}): visible edge row point found`).toBeTruthy()
+            await waitScrollQuiet(page)
+            const beforeTop = await page.evaluate(() => document.body.scrollTop)
+            await page.evaluate(() => {
+              const w = window as unknown as { __edgeVScroll?: { scrolled: boolean; ended: boolean } }
+              const s = { scrolled: false, ended: false }
+              w.__edgeVScroll = s
+              const onScroll = () => { s.scrolled = true }
+              const onEnd = () => {
+                s.ended = true
+                document.body.removeEventListener('scroll', onScroll)
+                document.body.removeEventListener('scrollend', onEnd)
+              }
+              document.body.addEventListener('scroll', onScroll, { passive: true })
+              document.body.addEventListener('scrollend', onEnd, { passive: true })
+            })
+            await startEdgeProbe(page)
+            // Step at real frame cadence with a stationary settle point before lift so Chromium does not inject a synthetic fling
+            const nextFrame = () => page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => r())))
+            await cdp.send('Input.dispatchTouchEvent', {
+              type: 'touchStart',
+              touchPoints: [{ x: edgeScrollPt!.x, y: edgeScrollPt!.y, id: 1 }],
+            })
+            for (const dy of dir.dy) {
+              await nextFrame()
+              await cdp.send('Input.dispatchTouchEvent', {
+                type: 'touchMove',
+                touchPoints: [{ x: edgeScrollPt!.x, y: edgeScrollPt!.y + dy, id: 1 }],
+              })
+            }
+            const lastDy = dir.dy[dir.dy.length - 1]
+            await nextFrame()
+            await nextFrame()
+            await cdp.send('Input.dispatchTouchEvent', {
+              type: 'touchMove',
+              touchPoints: [{ x: edgeScrollPt!.x, y: edgeScrollPt!.y + lastDy, id: 1 }],
+            })
+            await nextFrame()
+            await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+            await expect
+              .poll(() => page.evaluate(() => (window as unknown as { __edgeVScroll?: { scrolled: boolean; ended: boolean } }).__edgeVScroll), {
+                message: `body edge vertical scroll (${dir.name}) settled`,
+                timeout: 5_000,
+              })
+              .toEqual({ scrolled: true, ended: true })
+            await waitScrollQuiet(page)
+            const afterTop = await page.evaluate(() => document.body.scrollTop)
+            const vProbe = await finishEdgeProbe(page)
+            expect((afterTop - beforeTop) * dir.expectDeltaSign, `body edge vertical scroll (${dir.name}) moved scrollTop`).toBeGreaterThan(10)
+            expect(vProbe.deliveredX!, `body edge vertical scroll (${dir.name}): delivered x <= 24`).toBeLessThanOrEqual(SWIPE.edgeBand)
+            expect(vProbe, `body edge vertical scroll (${dir.name}): zero choose/drag/clicks`).toMatchObject({
+              deliveredInRow: true,
+              choose: 0,
+              start: 0,
+              draggingSeen: false,
+              tagClicks: 0,
+              rowClicks: 0,
+              cueShown: false,
+            })
+            expect(await readNavKeys(), `body edge vertical scroll (${dir.name}): no navigation`).toMatchObject({ key: baseNav.key })
+          }
+          await scrollAndRecord(page, aPos2, 'body')
+
+          // 6c-8. Unmarked shell (no data-mindpage-edges, no native webkit handler): edge quick sideways touch grabs row as today
+          const plainCtx = await browser.newContext({
+            viewport: { width: 390, height: 844 },
+            isMobile: true,
+            hasTouch: true,
+            userAgent: IPHONE_UA,
+          })
+          await plainCtx.grantPermissions(['local-network-access'])
+          await plainCtx.addInitScript(installScrollObserver)
+          const plainPage = await plainCtx.newPage()
+          plainPage.on('dialog', d => void d.accept())
+          const plainCdp = await plainCtx.newCDPSession(plainPage)
+          try {
+            expect(await interceptMindItems(plainPage), 'body edge unmarked: mind.items local checkout required').toBe(true)
+            await plainPage.goto('/')
+            await plainPage.evaluate(secret => {
+              localStorage.setItem('mindpage_github_token', 'e2e-local')
+              localStorage.setItem('mindpage_secret', secret)
+              localStorage.setItem('mindpage_kdf', 'off')
+            }, ADMIN_SECRET)
+            await signInRecovering(plainPage, ADMIN, '/')
+            await waitForApp(plainPage)
+            await expect.poll(() => plainPage.evaluate(() => window._server_confirmed), { timeout: 30_000 }).toBe(true)
+            const unmarkedEnv = await plainPage.evaluate(() => ({
+              mode: window._scroller_mode,
+              marked: document.documentElement.hasAttribute('data-mindpage-edges'),
+              hasNativeAuth: !!(window as unknown as { webkit?: { messageHandlers?: { mindPageAuthV1?: unknown } } }).webkit?.messageHandlers?.mindPageAuthV1,
+            }))
+            expect(unmarkedEnv, 'body edge unmarked: Body layout with swipe not live').toEqual({
+              mode: 'body',
+              marked: false,
+              hasNativeAuth: false,
+            })
+            await expect
+              .poll(() => plainPage.locator('.todoer-widget:first-of-type .list > .list-item-container').count(), { timeout: 20_000 })
+              .toBe(5)
+            await revealAllItems(plainPage)
+            const plainHeaderTop = await plainPage.evaluate(() => (document.querySelector('.header') as HTMLElement).offsetTop)
+            await asUser(plainPage, q => void (window._item(q, true) as unknown as { select: () => boolean }).select(), '#tw_prose')
+            await waitSettledTraversal(plainPage, '#tw_prose')
+            await asUser(plainPage, () => void window._mindbox_reset!())
+            await waitSettledTraversal(plainPage, '')
+            await scrollAndRecord(plainPage, plainHeaderTop, 'body')
+            const plainNavBefore = await plainPage.evaluate(() => (window as unknown as { navigation?: { currentEntry?: { key?: string } } }).navigation?.currentEntry?.key ?? null)
+            const plainRows = (await readEdgeRows(plainPage))!
+            expect(plainRows.leftPlain, 'body edge unmarked: left plain edge point found').toBeTruthy()
+            await waitScrollQuiet(plainPage)
+            await startEdgeProbe(plainPage)
+            await plainCdp.send('Input.dispatchTouchEvent', {
+              type: 'touchStart',
+              touchPoints: [{ x: plainRows.leftPlain!.x, y: plainRows.leftPlain!.y, id: 1 }],
+            })
+            await plainCdp.send('Input.dispatchTouchEvent', {
+              type: 'touchMove',
+              touchPoints: [{ x: plainRows.leftPlain!.x + 14, y: plainRows.leftPlain!.y, id: 1 }],
+            })
+            await plainCdp.send('Input.dispatchTouchEvent', {
+              type: 'touchMove',
+              touchPoints: [{ x: plainRows.leftPlain!.x + 24, y: plainRows.leftPlain!.y, id: 1 }],
+            })
+            await expect
+              .poll(() => plainPage.evaluate(() => document.querySelector('.todoer-widget')?.classList.contains('dragging') ?? false), {
+                message: 'body edge unmarked: quick sideways edge touch grabs row',
+                timeout: 5_000,
+              })
+              .toBe(true)
+            await plainCdp.send('Input.dispatchTouchEvent', {
+              type: 'touchMove',
+              touchPoints: [{ x: plainRows.leftPlain!.x + 85, y: plainRows.leftPlain!.y, id: 1 }],
+            })
+            await plainCdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+            await expect
+              .poll(() => plainPage.evaluate(() => document.querySelector('.todoer-widget')?.classList.contains('dragging') ?? false), {
+                timeout: 5_000,
+              })
+              .toBe(false)
+            const plainProbe = await finishEdgeProbe(plainPage)
+            expect(plainProbe.deliveredX!, 'body edge unmarked: delivered x <= 24').toBeLessThanOrEqual(SWIPE.edgeBand)
+            expect(plainProbe.deliveredInRow, 'body edge unmarked: delivered inside row').toBe(true)
+            expect(plainProbe.choose, 'body edge unmarked: row chosen').toBeGreaterThanOrEqual(1)
+            expect(plainProbe.start, 'body edge unmarked: drag started').toBeGreaterThanOrEqual(1)
+            expect(plainProbe.draggingSeen, 'body edge unmarked: widget entered dragging').toBe(true)
+            expect(await plainPage.evaluate(() => (window as unknown as { navigation?: { currentEntry?: { key?: string } } }).navigation?.currentEntry?.key ?? null), 'body edge unmarked: no navigation').toBe(plainNavBefore)
+            expect(await mindbox(plainPage).inputValue(), 'body edge unmarked: query unchanged').toBe('')
+          } finally {
+            await plainCdp.detach().catch(() => {})
+            await plainCtx.close()
+          }
+        } finally {
+          if (await page.locator('.container.editing').count()) {
+            await page.keyboard.press('Escape')
+            if (await page.locator('.background.visible .modal .button.confirm').isVisible({ timeout: 1_000 }).catch(() => false)) {
+              await page.locator('.background.visible .modal .button.confirm').click()
+            }
+          }
+          await page.evaluate(ids => {
+            for (const id of ids) {
+              const it = window._item(id, true) as unknown as { delete?: (confirm: boolean) => void } | null
+              it?.delete?.(false)
+            }
+          }, tempEdgeIds)
+          await waitAllSaved(page)
+          if ((await mindbox(page).inputValue()) !== '') {
+            await asUser(page, () => void window._mindbox_reset!())
+            await waitSettledTraversal(page, '')
+          }
+          await scrollAndRecord(page, aPos2, 'body')
+          await expect.poll(rowOrder, { timeout: 10_000 }).toEqual(['#tw_b', '#tw_a', '#tw_c'])
+        }
+      }
+
       // 7. Page & item haptics with real CDP touches in active layout (Body or Page)
       await page.evaluate(text => void window._create(text), [
         '#tw_haptic_note #tw_dest [go dest](#tw_dest) [**ext**](https://example.invalid/haptic)',
