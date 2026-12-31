@@ -41,6 +41,7 @@
   export let focused = false
   export let editable = true
   export let showButtons = false
+  export let touchButtons = false
   export let cancelOnDelete = false
   export let createOnAnyModifiers = false
   export let clearOnShiftBackspace = false
@@ -92,6 +93,7 @@
   import { collectLinkDefs, highlightLinks } from '../editor_links'
   import { inertCandidateSpan, scanInert } from '../inert'
   import { isRecentDownKey, isRecentPageDownKey, isRecentPageUpKey, isRecentUpKey } from '../recent_descendant'
+  import { createMindboxButtonTouchController } from '../mindbox_button_touch'
 
   const placeholder = ' '
   let spellcheck = false
@@ -1114,6 +1116,44 @@
     clear()
   }
 
+  const buttonTouch =
+    typeof window !== 'undefined' && typeof document !== 'undefined'
+      ? createMindboxButtonTouchController({
+          win: window,
+          doc: document,
+          isEnabled: () => touchButtons && showButtons && editable,
+        })
+      : null
+
+  function bindTouchButton(node: HTMLElement, params: { enabled: boolean; kind: 'create' | 'clear' }) {
+    let detach: (() => void) | null = null
+    let attached = false
+    const sync = (enabled: boolean, kind: 'create' | 'clear') => {
+      if (enabled === attached) return
+      detach?.()
+      detach = null
+      attached = false
+      if (enabled && buttonTouch) {
+        detach = buttonTouch.attach(node, {
+          isEligible: kind === 'clear' ? () => editable && text.length > 0 && Boolean(textarea?.value) : () => editable,
+          onActivate: kind === 'clear' ? onClear : onCreate,
+        })
+        attached = true
+      }
+    }
+    sync(params.enabled, params.kind)
+    return {
+      update(next: { enabled: boolean; kind: 'create' | 'clear' }) {
+        sync(next.enabled, next.kind)
+      },
+      destroy() {
+        detach?.()
+        detach = null
+        attached = false
+      },
+    }
+  }
+
   function onImage(e) {
     e.stopPropagation()
     e.preventDefault()
@@ -1476,6 +1516,7 @@
   }
 
   onDestroy(() => {
+    buttonTouch?.destroy()
     unsubOwnCaret?.()
     clearOwnCaret()
     document.removeEventListener('selectionchange', onSelectionChange)
@@ -1548,9 +1589,9 @@
     <!-- we cancel the click at the parent (.buttons), which works if it doesn't shrink during the click -->
     <div class="buttons" class:focused on:click={cancel}>
       <!-- on:mousedown keeps focus on textarea and generally works better (e.g. allows us to refocus on iOS without going outside of scope of click handler) but we have to cancel subsequent click to avoid side effects (e.g. focus going back to editor after creating a new item) -->
-      <div class="button create" data-haptic="tap" on:mousedown={onCreate}>create</div>
+      <div class="button create" data-haptic="tap" use:bindTouchButton={{ enabled: touchButtons, kind: 'create' }} on:mousedown={onCreate}>create</div>
       <div class="button image" data-haptic="tap" on:mousedown={onImage}>+img</div>
-      <div class="button clear" class:clearable={text.length} data-haptic={text.length ? 'tap' : 'off'} on:mousedown={onClear}>clear</div>
+      <div class="button clear" class:clearable={text.length} data-haptic={text.length ? 'tap' : 'off'} use:bindTouchButton={{ enabled: touchButtons, kind: 'clear' }} on:mousedown={onClear}>clear</div>
     </div>
   {/if}
 </div>

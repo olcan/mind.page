@@ -18246,6 +18246,7 @@
                   bind:text={editorText}
                   bind:focused={editorFocused}
                   showButtons={true}
+                  touchButtons={swipeCueShell}
                   cancelOnDelete={true}
                   createOnAnyModifiers={true}
                   clearOnShiftBackspace={true}
