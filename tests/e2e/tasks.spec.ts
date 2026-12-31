@@ -4686,6 +4686,7 @@ test('a cleared waiting reply and a completed todo leave the saved order and ret
 type SwNotifyDiagCard = { tag: string; timestamp: number | null; title: string; item: unknown; source: unknown; requireInteraction: boolean }
 type SwNotifyDiagEvent = {
   recvMs: number
+  phase: string
   kind: string
   page?: string
   doc?: string
@@ -4748,8 +4749,8 @@ async function createSwNotifyRecorder(context: BrowserContext, testInfo: TestInf
   let lastAttachError: string | null = null
 
   const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err))
-  const push = (ev: Omit<SwNotifyDiagEvent, 'recvMs'>) => {
-    events.push({ recvMs: Date.now() - t0, ...ev })
+  const push = (ev: Omit<SwNotifyDiagEvent, 'recvMs' | 'phase'>) => {
+    events.push({ recvMs: Date.now() - t0, phase: currentPhase, ...ev })
     if (events.length > SW_DIAG_MAX_EVENTS) events.shift()
   }
   const pushQuery = (q: SwNotifyDiagQuery) => {
@@ -5234,6 +5235,21 @@ async function createSwNotifyRecorder(context: BrowserContext, testInfo: TestInf
   const recordDialog = (p: Page, dialog: Dialog, action: 'accept' | 'dismiss') => {
     push({ kind: 'dialog', page: pageIdOf(p), detail: { type: dialog.type(), action, message: dialog.message().slice(0, 140) } })
   }
+  const recordPageEvent = (
+    p: Page,
+    kind: string,
+    detail: Record<string, unknown>,
+    meta?: { doc?: string | null; srcMs?: number; srcEpochMs?: number },
+  ) => {
+    push({
+      kind,
+      page: pageIdOf(p),
+      ...(meta?.doc ? { doc: meta.doc } : {}),
+      ...(typeof meta?.srcMs === 'number' ? { srcMs: meta.srcMs } : {}),
+      ...(typeof meta?.srcEpochMs === 'number' ? { srcEpochMs: meta.srcEpochMs } : {}),
+      detail,
+    })
+  }
   const setPhase = (phase: string) => {
     currentPhase = phase
   }
@@ -5285,7 +5301,7 @@ async function createSwNotifyRecorder(context: BrowserContext, testInfo: TestInf
     }
   }
 
-  return { recordDialog, setPhase, setWorker, swNotifications, dispatchClick, captureFailureOnce, getLastAttachError: () => lastAttachError }
+  return { recordDialog, recordPageEvent, setPhase, setWorker, swNotifications, dispatchClick, captureFailureOnce, getLastAttachError: () => lastAttachError }
 }
 
 // SERVICE-WORKER DESKTOP NOTIFICATIONS (protocol v2: hello handshake; outlive page reload;
@@ -5617,9 +5633,10 @@ test('a worker notification survives reload, holds clicks across startup and col
 
       // 4b. /notify test <name> through the worker's path: hold the command's 5000 ms timer,
       //     assert nothing shows at once, release it, and assert the worker card and relayed click
+      diag.setPhase('step4b_notify_test')
       await userSet(page2, '')
       await expect.poll(() => box(page2!), { timeout: 5_000 }).toBe('')
-      await page2.evaluate(() => {
+      const holdInstall = await page2.evaluate(() => {
         const w = window as any
         const held: { id: number; ms: number; cb: (...args: unknown[]) => void; args: unknown[] }[] = (w.__rk_held = [])
         const origSet = (w.__rk_origSet = window.setTimeout)
@@ -5631,19 +5648,99 @@ test('a worker notification survives reload, holds clicks across startup and col
           const i = held.findIndex(h => h.id == id)
           i >= 0 ? held.splice(i, 1) : origClear(id)
         }
+        return {
+          holdMs: 5000,
+          baseId: nextId,
+          heldCount: held.length,
+          doc: typeof w.__e2eNotifyDiagDoc === 'string' ? w.__e2eNotifyDiagDoc : null,
+          srcMs: typeof performance?.now === 'function' ? Math.round(performance.now()) : undefined,
+          srcEpochMs: Date.now(),
+        }
       })
+      diag.recordPageEvent(
+        page2,
+        'timer_hold_install',
+        { holdMs: holdInstall.holdMs, baseId: holdInstall.baseId, heldCount: holdInstall.heldCount },
+        { doc: holdInstall.doc, srcMs: holdInstall.srcMs, srcEpochMs: holdInstall.srcEpochMs },
+      )
       try {
         expect(await command(page2, `/notify test ${SW_TODO}`), '/notify test <name> accepted on worker page').toBeNull()
         expect(await swNotifications(`todoer:${todoId}`), 'worker /notify test <name> shows nothing at once').toEqual([])
-        expect(await page2.evaluate(() => (window as any).__rk_held.map((h: any) => h.ms)), 'worker /notify test <name> arms one 5000 ms timer').toEqual([5000])
-        await page2.evaluate(() => {
+        const heldRead = await page2.evaluate(() => {
+          const w = window as any
+          const timers = (w.__rk_held as { id: number; ms: number }[]).map(h => ({ id: h.id, ms: h.ms }))
+          return {
+            count: timers.length,
+            ids: timers.map(h => h.id),
+            delays: timers.map(h => h.ms),
+            doc: typeof w.__e2eNotifyDiagDoc === 'string' ? w.__e2eNotifyDiagDoc : null,
+            srcMs: typeof performance?.now === 'function' ? Math.round(performance.now()) : undefined,
+            srcEpochMs: Date.now(),
+          }
+        })
+        diag.recordPageEvent(
+          page2,
+          'timer_hold_read',
+          { count: heldRead.count, ids: heldRead.ids, delays: heldRead.delays },
+          { doc: heldRead.doc, srcMs: heldRead.srcMs, srcEpochMs: heldRead.srcEpochMs },
+        )
+        expect(heldRead.delays, 'worker /notify test <name> arms one 5000 ms timer').toEqual([5000])
+        const holdRelease = await page2.evaluate(() => {
           const w = window as any
           if (w.__rk_origSet) window.setTimeout = w.__rk_origSet
           if (w.__rk_origClear) window.clearTimeout = w.__rk_origClear
           delete w.__rk_origSet
           delete w.__rk_origClear
-          for (const h of w.__rk_held.splice(0)) h.cb(...h.args)
+          const items = w.__rk_held.splice(0) as { id: number; ms: number; cb: (...args: unknown[]) => void; args: unknown[] }[]
+          const ids: number[] = []
+          const delays: number[] = []
+          const started = typeof performance?.now === 'function' ? performance.now() : null
+          const srcEpochMs = Date.now()
+          let threw = false
+          let threwId: number | null = null
+          let error: string | null = null
+          for (const h of items) {
+            ids.push(h.id)
+            delays.push(h.ms)
+            try {
+              h.cb(...h.args)
+            } catch (err) {
+              threw = true
+              threwId = h.id
+              error = err instanceof Error ? err.message : String(err)
+              break
+            }
+          }
+          const dtMs = started !== null ? Math.round(performance.now() - started) : undefined
+          return {
+            queuedCount: items.length,
+            count: ids.length,
+            ids,
+            delays,
+            threw,
+            threwId,
+            error,
+            dtMs,
+            doc: typeof w.__e2eNotifyDiagDoc === 'string' ? w.__e2eNotifyDiagDoc : null,
+            srcMs: started !== null ? Math.round(started) : undefined,
+            srcEpochMs,
+          }
         })
+        diag.recordPageEvent(
+          page2,
+          'timer_hold_release',
+          {
+            queuedCount: holdRelease.queuedCount,
+            count: holdRelease.count,
+            ids: holdRelease.ids,
+            delays: holdRelease.delays,
+            threw: holdRelease.threw,
+            ...(holdRelease.threw ? { threwId: holdRelease.threwId, error: holdRelease.error } : {}),
+            ...(typeof holdRelease.dtMs === 'number' ? { dtMs: holdRelease.dtMs } : {}),
+          },
+          { doc: holdRelease.doc, srcMs: holdRelease.srcMs, srcEpochMs: holdRelease.srcEpochMs },
+        )
+        if (holdRelease.threw) throw new Error(`released timer ${holdRelease.threwId} threw: ${holdRelease.error}`)
       } finally {
         await page2.evaluate(() => {
           const w = window as any
@@ -5654,7 +5751,6 @@ test('a worker notification survives reload, holds clicks across startup and col
           delete w.__rk_held
         })
       }
-      diag.setPhase('step4b_notify_test')
       await expect
         .poll(() => swNotifications(diagTag), { message: 'worker /notify test <name> shows notification when its timer fires', timeout: 15_000 })
         .toEqual(expectedProposal)
