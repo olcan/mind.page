@@ -8537,6 +8537,50 @@ test('quoted phrase search finds adjacent words, highlights as one stretch, open
       })
     await expect.poll(() => readHighlights(ADJ), { message: 'phrase highlighted as one stretch' }).toEqual(['Cobalt Lantern'])
 
+    const readVisiblePhraseResults = () =>
+      page.evaluate(() => {
+        const isShown = (e: Element | null) => !!e && e.getClientRects().length > 0
+        const shown = [...document.querySelectorAll('.column:not(.hidden) .super-container:not(.hidden) > .container')].filter(isShown)
+        return {
+          listedLabels: shown.map(c => (c.querySelector('mark.label') as HTMLElement | null)?.innerText ?? ''),
+          matchingLabels: shown
+            .filter(c => isShown(c.querySelector('.button.index.matching')))
+            .map(c => (c.querySelector('mark.label') as HTMLElement | null)?.innerText ?? ''),
+          highlights: shown.flatMap(c =>
+            [...c.querySelectorAll('span.highlight')].filter(isShown).map(s => s.textContent ?? ''),
+          ),
+        }
+      })
+
+    const straightView = await readVisiblePhraseResults()
+    expect(straightView.matchingLabels, 'straight-quoted phrase marks ADJ alone as matching').toEqual(['e2e_pt_adj'])
+    expect(straightView.listedLabels, 'straight-quoted phrase lists ADJ').toContain('e2e_pt_adj')
+    expect(straightView.highlights, 'straight-quoted phrase highlights Cobalt Lantern').toEqual(['Cobalt Lantern'])
+    const visibleHighlights = page.locator('.column:not(.hidden) .super-container:not(.hidden) span.highlight')
+    await expect(visibleHighlights).toHaveText(['Cobalt Lantern'])
+    await expect(visibleHighlights).toBeVisible()
+
+    // Same phrase typed with curly double quotes (U+201C / U+201D): same visible items listed and same words highlighted
+    await blur(page)
+    await userSet(page, '')
+    await expect
+      .poll(
+        async () => {
+          const view = await readVisiblePhraseResults()
+          return { matchingLabels: view.matchingLabels, highlights: view.highlights }
+        },
+        { message: 'clearing box clears listed matches and visible highlights before curly-quote search' },
+      )
+      .toEqual({ matchingLabels: [], highlights: [] })
+    await focusMindbox(page)
+    await mindbox(page).pressSequentially('\u201ccobalt lantern\u201d')
+    await expect(mindbox(page)).toHaveValue('\u201ccobalt lantern\u201d')
+    await expect
+      .poll(readVisiblePhraseResults, { message: 'curly-quoted phrase lists the same items and marks the same words as straight quotes' })
+      .toEqual(straightView)
+    await expect(visibleHighlights).toHaveText(['Cobalt Lantern'])
+    await expect(visibleHighlights).toBeVisible()
+
     // 3. Quoted tag-like phrases do not count as tags or target the tag item;
     //    quoted regex:/id:/metacharacter/hostile-markup phrases stay plain text; leading / still disables search
     await blur(page)

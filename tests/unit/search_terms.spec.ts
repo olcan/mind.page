@@ -68,3 +68,119 @@ test('in-place hash masking preserves newlines, indentation, and tag boundaries 
   expect(parseTags(parseSearch('"list #todo" #real').unquoted).all).toEqual(['#real'])
   expect(parseTags(parseSearch('"#todo list"').unquoted).all).toEqual([])
 })
+
+test('curly, low, and angled double quotes open and close phrases in any combination', () => {
+  const variants = ['\u201c', '\u201d', '\u201e', '\u00ab', '\u00bb']
+  for (const q of variants) {
+    const asOpener = `${q}blue door" tail`
+    const openParsed = parseSearch(asOpener)
+    expect(openParsed, JSON.stringify(asOpener)).toEqual({ terms: ['"blue"door', 'tail'], unquoted: asOpener })
+    expect(openParsed.unquoted.length).toBe(asOpener.length)
+    expect(termText(openParsed.terms[0])).toBe('blue door')
+
+    const asCloser = `"blue door${q} tail`
+    const closeParsed = parseSearch(asCloser)
+    expect(closeParsed, JSON.stringify(asCloser)).toEqual({ terms: ['"blue"door', 'tail'], unquoted: asCloser })
+    expect(closeParsed.unquoted.length).toBe(asCloser.length)
+    expect(termText(closeParsed.terms[0])).toBe('blue door')
+
+    const solo = `${q}solo${q}`
+    const soloParsed = parseSearch(solo)
+    expect(soloParsed, JSON.stringify(solo)).toEqual({ terms: ['"solo'], unquoted: solo })
+    expect(termText(soloParsed.terms[0])).toBe('solo')
+
+    expect(parseSearch(`${q}${q}`), JSON.stringify(`${q}${q}`)).toEqual({ terms: [], unquoted: `${q}${q}` })
+    expect(parseSearch(q), JSON.stringify(q)).toEqual({ terms: [], unquoted: q })
+  }
+
+  const keyboardPairs = [
+    '\u201cblue door\u201d',
+    '\u201dblue door\u201d',
+    '\u201eblue door\u201c',
+    '\u00abblue door\u00bb',
+    '\u00bbblue door\u00ab',
+    '\u201cblue door"',
+    '"blue door\u201d',
+    '\u201cblue door',
+    '\u00abblue   door',
+  ]
+  for (const input of keyboardPairs) {
+    const parsed = parseSearch(input)
+    expect(parsed, JSON.stringify(input)).toEqual({ terms: ['"blue"door'], unquoted: input })
+    expect(parsed.unquoted.length).toBe(input.length)
+    expect(termText(parsed.terms[0])).toBe('blue door')
+  }
+})
+
+test('variant quotes mid-word, at end of word, side by side, with hashes, and single quotes left plain', () => {
+  const midAndEnd = 'o\u201cclock 5\u201d 5\u201d monitor foo\u00bb bar\u201e baz\u00ab'
+  const midParsed = parseSearch(midAndEnd)
+  expect(midParsed).toEqual({
+    terms: ['o\u201cclock', '5\u201d', '5\u201d', 'monitor', 'foo\u00bb', 'bar\u201e', 'baz\u00ab'],
+    unquoted: midAndEnd,
+  })
+  expect(midParsed.unquoted.length).toBe(midAndEnd.length)
+  for (const term of midParsed.terms) expect(termText(term)).toBe(term)
+
+  const sideBySide = '\u201ca b\u201d\u201cc d\u201d'
+  const sideParsed = parseSearch(sideBySide)
+  expect(sideParsed).toEqual({ terms: ['"a"b', '"c"d'], unquoted: sideBySide })
+  expect(sideParsed.unquoted.length).toBe(sideBySide.length)
+  expect(sideParsed.terms.map(termText)).toEqual(['a b', 'c d'])
+
+  const mixedAdjacent = '\u00aba b\u00bb"c d"'
+  const mixedParsed = parseSearch(mixedAdjacent)
+  expect(mixedParsed).toEqual({ terms: ['"a"b', '"c"d'], unquoted: mixedAdjacent })
+  expect(mixedParsed.unquoted.length).toBe(mixedAdjacent.length)
+  expect(mixedParsed.terms.map(termText)).toEqual(['a b', 'c d'])
+
+  const beforeToken = '\u201cx\u201did:saved1'
+  const beforeParsed = parseSearch(beforeToken)
+  expect(beforeParsed).toEqual({ terms: ['"x', 'id:saved1'], unquoted: beforeToken })
+  expect(beforeParsed.terms.map(termText)).toEqual(['x', 'id:saved1'])
+
+  const emptyAndSpace = '\u201c\u201d \u201c   \u201d #own'
+  const emptyParsed = parseSearch(emptyAndSpace)
+  expect(emptyParsed).toEqual({ terms: ['#own'], unquoted: emptyAndSpace })
+  expect(emptyParsed.unquoted.length).toBe(emptyAndSpace.length)
+
+  const hashInside = '\u201clist #todo\u201d #real'
+  const hashParsed = parseSearch(hashInside)
+  expect(hashParsed).toEqual({ terms: ['"list"#todo', '#real'], unquoted: '\u201clist _todo\u201d #real' })
+  expect(hashParsed.unquoted.length).toBe(hashInside.length)
+  expect(parseTags(hashParsed.unquoted).all).toEqual(['#real'])
+  expect(termText(hashParsed.terms[0])).toBe('list #todo')
+
+  const hashFirst = '\u201c#todo list\u201d'
+  const hashFirstParsed = parseSearch(hashFirst)
+  expect(hashFirstParsed).toEqual({ terms: ['"#todo"list'], unquoted: '\u201c_todo list\u201d' })
+  expect(hashFirstParsed.unquoted.length).toBe(hashFirst.length)
+  expect(parseTags(hashFirstParsed.unquoted).all).toEqual([])
+  expect(termText(hashFirstParsed.terms[0])).toBe('#todo list')
+
+  const openHash = '\u201c#open tag'
+  const openHashParsed = parseSearch(openHash)
+  expect(openHashParsed).toEqual({ terms: ['"#open"tag'], unquoted: '\u201c_open tag' })
+  expect(openHashParsed.unquoted.length).toBe(openHash.length)
+  expect(parseTags(openHashParsed.unquoted).all).toEqual([])
+  expect(termText(openHashParsed.terms[0])).toBe('#open tag')
+
+  const emptyBeforeTag = '\u201c\u201d#_todo'
+  const emptyBeforeTagParsed = parseSearch(emptyBeforeTag)
+  expect(emptyBeforeTagParsed).toEqual({ terms: ['#_todo'], unquoted: emptyBeforeTag })
+  expect(parseTags(emptyBeforeTagParsed.unquoted).all).toEqual([])
+
+  for (const input of [
+    "'blue door'",
+    '\u2018blue door\u2019',
+    '\u201ablue door\u2018',
+    '\u2039blue door\u203a',
+    "it's don\u2019t",
+  ]) {
+    const oldSplit = input.split(/\s+/).filter(Boolean)
+    const parsed = parseSearch(input)
+    expect(parsed, JSON.stringify(input)).toEqual({ terms: oldSplit, unquoted: input })
+    expect(parsed.unquoted.length).toBe(input.length)
+    for (const term of parsed.terms) expect(termText(term)).toBe(term)
+  }
+})
