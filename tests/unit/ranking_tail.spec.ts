@@ -5,6 +5,7 @@ import _ from 'lodash'
 import { preserveExpandedHideIndex } from '../../src/hide_index.js'
 import { comparePinTerm } from '../../src/pin_sort.js'
 import { layoutItems, type LayoutConfig } from '../../src/layout.js'
+import { createTargetDepartureState, resetTargetDeparture, type TargetDepartureState } from '../../src/target_departure.js'
 
 // the REAL ranking step of onEditorChange (index.svelte, extracted by its first and last lines): the dummy
 // item pushed to mark where the "tail" starts (the items ranked by time alone), the sort, and the check
@@ -30,6 +31,8 @@ const FREE = [
   'lastRankedQuery',
   'regroupTimeRowsPending',
   'comparePinTerm',
+  'targetDeparture',
+  'resetTargetDeparture',
 ]
 
 const QUERY = '#t'
@@ -83,7 +86,7 @@ const child = () => item('child', NOW - 48 * HOUR, { ...matching, uniqueLabel: Q
 const grandchild = () =>
   item('grandchild', NOW - 24 * HOUR, { ...matching, uniqueLabel: QUERY + '/a/b', target_nesting: -2 })
 
-type RankOptions = { text?: string; lastRankedQuery?: string | null; context?: string[]; listing?: string[] }
+type RankOptions = { text?: string; lastRankedQuery?: string | null; context?: string[]; listing?: string[]; targetDeparture?: TargetDepartureState }
 
 // runs the step over `items` (ranked in place) and returns the index its tail starts at, the next
 // lastRankedQuery, what it logged, and the two things it made: the dummy (as pushed) and the comparator
@@ -94,6 +97,7 @@ function rank(
     lastRankedQuery = text,
     context = text == '#log' ? [] : [text],
     listing = text == '#log' ? [] : [text],
+    targetDeparture = createTargetDepartureState(),
   }: RankOptions = {},
 ) {
   const made: { dummy?: any; compare?: (a: any, b: any) => number } = {}
@@ -113,8 +117,17 @@ function rank(
     lastRankedQuery,
     false,
     comparePinTerm,
+    targetDeparture,
+    resetTargetDeparture,
   )
-  return { tailIndex, lastRankedQuery: nextRankedQuery as string, errors, dummy: made.dummy, compare: made.compare! }
+  return {
+    tailIndex,
+    lastRankedQuery: nextRankedQuery as string,
+    errors,
+    dummy: made.dummy,
+    compare: made.compare!,
+    targetDeparture,
+  }
 }
 
 test('a running item ranks by its own time in the tail with no comparator rank of its own', () => {
@@ -194,6 +207,7 @@ test('an edited log item moves up with the edited items once the ranked query ch
   const atLogItems = [oldLog, editedLog, newLog, errItem, editedNonLog, pinnedMatch]
   const atLog = rank(atLogItems, { text: '#log', lastRankedQuery: 'old query' })
   expect(atLog.errors).toEqual([])
+  expect(atLog.targetDeparture.gen, 'query change resets target departure generation').toBe(1)
   expect(atLogItems.map(i => i.id)).toEqual(['pinned-match', 'edited-log', 'edited-non-log', 'new-log', 'old-log', 'err'])
   expect(atLog.dummy.editingPromoted, 'dummy defines editingPromoted').toBe(false)
   expect(atLog.compare(editedLog, atLog.dummy), 'promoted edited log ranks above dummy').toBeLessThan(0)
@@ -1351,6 +1365,7 @@ const popStateRestoreFn = new Function(
   'hideIndex',
   'hideIndexExpanded',
   'allowNoTargetScroll',
+  'targetDeparture',
   'runEditorChange',
   `let restoredScrollQuery = null
 let lastEditorChangeTime = Infinity
@@ -1380,6 +1395,7 @@ type FullInput = {
   idMatchIds?: string[]
   keep_times?: boolean
   lastRankedQuery?: string | null
+  targetDeparture?: TargetDepartureState
   hideIndex?: number
   hideIndexExpanded?: boolean
   ignoreStateOnEditorChange?: boolean
@@ -1428,6 +1444,8 @@ const liveFullPass = new Function(
   'console',
   'comparePinTerm',
   'preserveExpandedHideIndex',
+  'targetDeparture',
+  'resetTargetDeparture',
   'restart',
   `const Date = { now: () => curNow }
 let regroupTimeRowsPending = false
@@ -1489,6 +1507,7 @@ function runLiveFull(state: FullInput): FullResult {
   const curNow = state.now ?? NOW
   const context = state.context ?? (state.text == '#log' || !state.text ? [] : [state.text])
   const listing = state.listing ?? (state.text == '#log' || !state.text ? [] : [state.text])
+  const targetDeparture = state.targetDeparture ?? createTargetDepartureState()
   const exec = (
     curItems: any[],
     curText: string,
@@ -1525,6 +1544,8 @@ function runLiveFull(state: FullInput): FullResult {
       log,
       comparePinTerm,
       preserveExpandedHideIndex,
+      targetDeparture,
+      resetTargetDeparture,
       (nextItems: any[], nextText: string, nextKeep: boolean, nextLastQ: string, carriedModified: boolean) =>
         exec(nextItems, nextText, nextKeep, nextLastQ, carriedModified),
     )
@@ -2743,6 +2764,7 @@ function runRealPopStateRestore(opts: {
   now: number
   skipScroll?: boolean
 }) {
+  const targetDeparture = createTargetDepartureState()
   return popStateRestoreFn(
     opts.items,
     opts.editorText,
@@ -2751,6 +2773,7 @@ function runRealPopStateRestore(opts: {
     opts.hideIndex,
     opts.hideIndexExpanded,
     true,
+    targetDeparture,
     (
       text: string,
       keep_times: boolean,
@@ -2772,6 +2795,7 @@ function runRealPopStateRestore(opts: {
         sessionTime: opts.sessionTime,
         now: opts.now,
         layoutConfig: oneColLayout,
+        targetDeparture,
       }),
   ) as FullResult & { allowNoTargetScroll: boolean }
 }

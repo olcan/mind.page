@@ -2619,11 +2619,13 @@
     noteReaderScroll()
     if (!push) {
       scrollTo(headerTop)
+      markTargetDeparted(targetDeparture)
       if (headerScrolled) updateState(scrollStamp(headerTop))
       return true
     }
     if (historyOffEntry() || launchKeeps()) {
       scrollTo(headerTop) // no entry where the session has no place in the browser's history
+      markTargetDeparted(targetDeparture)
       return true
     }
     // a query still debouncing (typed within 500 ms with the MindBox focused) is settled first, so
@@ -2644,6 +2646,7 @@
     })
     pushState(top)
     scrollTo(targetTop)
+    markTargetDeparted(targetDeparture)
     return true
   }
 
@@ -2770,6 +2773,7 @@
     // to) moves nothing and gets no entry (review 0 B1: a push per press otherwise)
     if (y == null || Math.abs(y - scroller.scrollTop) <= 2) return false
     noteReaderScroll()
+    resetTargetDeparture(targetDeparture)
     if (historyOffEntry() || launchKeeps()) {
       scrollTo(y) // no entry where the session has no place in the browser's history
       return true
@@ -2794,6 +2798,7 @@
     //       <100% keeps the delta at 0 while pinch zoom and old-iOS keyboard height deltas hold)
     const dest =
       y + scrollOffset(innerHeight, document.body.offsetHeight, document.documentElement.clientWidth, visualViewport)
+    cancelTargetScrollInput(targetDeparture)
     shiftHost?.active?.noteAppJump()
     if (pageScrollMode && announce) window.dispatchEvent(new Event(JUMP_EVENT))
     scroller.scrollTo(0, dest)
@@ -2870,6 +2875,7 @@
       Math.abs(scroller.scrollTop - prevHeaderTop) <= 2 &&
       Math.abs(scroller.scrollTop - nextHeaderTop) > 0.5
     ) {
+      cancelTargetScrollInput(targetDeparture)
       shiftHost?.active?.noteAppJump()
       scroller.scrollTo(0, nextHeaderTop)
     }
@@ -3130,6 +3136,7 @@
       // scrollTo's offset undershoots headerTop and a later resize alone does not re-lay
       // out; try scrolling straight to the header once and keep the landing check below
       if (translucent && scroller.scrollTop < headerTop - 2) {
+        cancelTargetScrollInput(targetDeparture)
         scroller.scrollTo(0, headerTop)
       }
       // 2px tolerance, not 1: scrollTo lands a FRACTIONAL scrollTop (device-pixel
@@ -3206,10 +3213,12 @@
         restoredScrollQuery = null
         if (restored && target) lastScrolledTarget = target.id
       }
-      const moved = target?.mover && (target.id != lastScrolledTarget || renderingVisibleItems)
-      if (target && (moved || reflowCorrecting())) {
+      const moved = !!(target?.mover && (target.id != lastScrolledTarget || renderingVisibleItems))
+      const dispatchTime = Date.now()
+      const departedAtDispatch = scroller ? checkTargetDeparture(targetDeparture, scroller.scrollTop, dispatchTime) : targetDeparture.departed
+      if (target && shouldScrollLayoutTarget({ moved, departed: departedAtDispatch, reflowCorrecting: reflowCorrecting() })) {
         // console.debug('target moved')
-        const dispatchTime = Date.now()
+        const dispatchGen = targetDeparture.gen
         const explicit = restored || explicitScrollQuery === editorText // an explicit scroll, or a restore's, won for this query
         const dispatchActive = document.activeElement
         const withholdAtDispatch = shouldWithholdTargetScroll({
@@ -3221,15 +3230,25 @@
         })
         update_dom().then(() => {
           // if (lastScrollTime > dispatchTime) return // cancel on scroll since dispatch
+          if (targetDeparture.gen !== dispatchGen) return // navigation superseded while the layout flushed
           if (readerScrolledSince()) return
-          if (!moved && !reflowCorrecting()) return // the correction superseded while the layout flushed
+          const flushTime = Date.now()
+          const departedAtFlush = scroller ? checkTargetDeparture(targetDeparture, scroller.scrollTop, flushTime) : targetDeparture.departed
+          if (
+            !shouldScrollLayoutTarget({
+              moved,
+              departed: departedAtFlush,
+              reflowCorrecting: reflowCorrecting(),
+            })
+          )
+            return // departed or correction superseded while the layout flushed
           // console.debug('scrolling to target')
           const flushActive = document.activeElement
           const withhold =
             withholdAtDispatch ||
             shouldWithholdTargetScroll({
               queryChanged,
-              now: Date.now(),
+              now: flushTime,
               widthChangeTime,
               activeElement: flushActive,
               inDialog: Boolean(modal?.contains(flushActive)),
@@ -3962,6 +3981,7 @@
         type,
         e => {
           noteReaderScroll((!ios && !android) || e.isTrusted)
+          if (scroller) noteTargetScrollInput(targetDeparture, scroller.scrollTop, Date.now())
           if (e.isTrusted) pushController.onUserInput()
         },
         { capture: true, passive: true }
@@ -4649,6 +4669,7 @@
       if (queryChanged) {
         lastRankedQuery = rankedQuery
         regroupTimeRowsPending = true
+        resetTargetDeparture(targetDeparture)
         items.forEach(item => {
           if (item.log && item.editing) item.editingPromoted = true
         })
@@ -5279,7 +5300,8 @@
   // nothing is painted yet: the target is scrolled to there, where it stands in a shown column (one
   // that is still being measured, in the hidden column, has no place yet), and again two frames later
   // as before, which moves nothing where the first scroll was right
-  function scrollToNewTarget() {
+  function scrollToNewTarget(navBefore?: number) {
+    if (navBefore === undefined || targetDeparture.gen === navBefore) resetTargetDeparture(targetDeparture)
     tick().then(() => {
       if (document.querySelector('.column:not(.hidden) .super-container.target')) scrollToTarget()
     })
@@ -5356,11 +5378,12 @@
     tick().then(() => editor.setSelection(editorText.length, editorText.length))
     lastEditorChangeTime = 0 // disable debounce even if editor focused
     // maintain item times if altKey is held, e.g. with arrow-based navigation considered somehwat less "intentional"
+    const navBefore = targetDeparture.gen
     onEditorChange(editorText, e.altKey /* keep_times */)
 
     if (narrating) return
     // scroll to target item if needed
-    if (items.some(item => item.target)) scrollToNewTarget()
+    if (items.some(item => item.target)) scrollToNewTarget(navBefore)
   }
 
   function onLinkClick(id: string, href: string, e: MouseEvent) {
@@ -5406,6 +5429,7 @@
   function handleFragment(fragment): boolean {
     // if fragment matches an item (by id or label), navigate to that item
     const index = indexFromId.get(fragment.substring(1).replace(/^id:/, ''))
+    const navBefore = targetDeparture.gen
     let unique = false
     if (index !== undefined) {
       unique = true
@@ -5423,7 +5447,7 @@
       onEditorChange(fragment + ' ')
     } else return false // the fragment names no item
     // if fragment matches a unique item, scroll to that item if needed
-    if (unique) scrollToNewTarget()
+    if (unique) scrollToNewTarget(navBefore)
     return true
   }
 
@@ -5702,6 +5726,7 @@
     lastEditorChangeTime = 0 // disable debounce even if editor focused
     ignoreStateOnEditorChange = true // do not update history when going back
     restoredHideIndex = typeof state.hideIndex == 'number' ? state.hideIndex : 0
+    const restoreGenBefore = targetDeparture.gen
     try {
       onEditorChange(editorText, true /* keep_times */)
     } finally {
@@ -5738,7 +5763,12 @@
       const scrollBase = state.scrollBase
       const token = popStateScrollToken
       popStateScrollPending = true // no departure is read off the departed view before the early scroll lands (onScroll)
+      let restoreReset = false
       const applyScroll = () => {
+        if (!restoreReset) {
+          restoreReset = true
+          resetTargetDeparture(targetDeparture, targetDeparture.gen === restoreGenBefore)
+        }
         const headerTop = pageTop()
         scrollTo(
           toTop
@@ -10886,6 +10916,7 @@
   let lastReaderScrollTime = 0 // reader's own scroll input (wheel, touchmove, scroll keys, app key scrolls)
   let readerScrollSeq = 0 // monotonic count of noteReaderScroll calls (unaffected by onScroll's 250 ms clamp/inertia extension)
   const scrollFocus = createScrollFocusState()
+  const targetDeparture = createTargetDepartureState()
   function noteReaderScroll(trustedFocus = (!ios && !android) || focusInputActive()) {
     const now = Date.now()
     lastReaderScrollTime = now
@@ -11505,6 +11536,7 @@
       editorText = contextLabel // can be ''
     }
     lastEditorChangeTime = 0 // disable debounce even if editor focused
+    const navBefore = targetDeparture.gen
     onEditorChange(editorText)
     if (item.running || item.acting) notifyRunningChange()
     if (
@@ -11517,6 +11549,7 @@
       focusedItem < 0 &&
       items.some(item => item.target)
     ) {
+      if (targetDeparture.gen === navBefore) resetTargetDeparture(targetDeparture)
       // scroll to the backed-up parent target as the arrow keys do (no history entry added;
       // yield if the query moves on, another item editor gains focus, a popstate restore is
       // pending, or the reader scrolls during the DOM wait)
@@ -12346,6 +12379,7 @@
     const item = items[index]
     textArea(-1)?.blur()
     forgetMindboxRestore()
+    const navBefore = targetDeparture.gen
     if (!isSelected(item)) {
       if (userInput() && headerScrolled && !popStateScrollPending) updateState(scrollStamp(scroller.scrollTop))
       forceNewStateOnEditorChange = true // a new entry, like a tag's click
@@ -12353,8 +12387,10 @@
       tick().then(() => editor.setSelection(editorText.length, editorText.length))
       lastEditorChangeTime = 0 // disable debounce even if editor focused
       onEditorChange(selectName(item))
+    } else {
+      resetTargetDeparture(targetDeparture)
     }
-    if (!narrating) scrollToNewTarget()
+    if (!narrating) scrollToNewTarget(navBefore)
     return true
   }
 
@@ -12731,6 +12767,7 @@
     // we also ignore scroll events (for focusing) during initial render (while rendered=false)
     // does not appear to be possible to shift-focus-on-scroll on macos
     const now = Date.now()
+    checkTargetDeparture(targetDeparture, scrollTop, now)
     if (shouldFocusOnScroll(scrollFocus, { rendered, focused, now, lastScrollTime, lastResizeTime })) focus()
     lastScrollTime = now
     if (lastReaderScrollTime > 0 && lastScrollTime - lastReaderScrollTime < 250) lastReaderScrollTime = lastScrollTime
@@ -13248,6 +13285,15 @@
     type PassiveReloadRecord,
     type PendingFocus,
   } from '../scroll_focus'
+  import {
+    cancelTargetScrollInput,
+    checkTargetDeparture,
+    createTargetDepartureState,
+    markTargetDeparted,
+    noteTargetScrollInput,
+    resetTargetDeparture,
+    shouldScrollLayoutTarget,
+  } from '../target_departure'
   import {
     DEFAULT_INSTALL_OWNER,
     DEFAULT_INSTALL_REPO,
@@ -16490,6 +16536,7 @@
           const target = e.target as Element | null
           if (target?.closest?.('textarea, input, [contenteditable]:not([contenteditable="false" i])')) return
           noteReaderScroll()
+          if (scroller) noteTargetScrollInput(targetDeparture, scroller.scrollTop, Date.now())
         })
         Promise.resolve(initialization).then(() => {
           if ((!ios && !android) || shouldFocusOnInit(passiveReloadFocus, getGlobalFocusIndex()))
@@ -16809,8 +16856,11 @@
         // if toggle is too far down, bring it to ~upper-middle of page, snapping to header
         const toggleTop = scrollTopOf(toggle)
         if (toggleTop > scroller.scrollTop + visualViewport.height - 200) {
+          const prevTop = scroller.scrollTop
+          const dest = Math.max(pageTop(), toggleTop - visualViewport.height / 4)
           noteReaderScroll()
-          scrollTo(Math.max(pageTop(), toggleTop - visualViewport.height / 4))
+          scrollTo(dest)
+          if (Math.abs(dest - prevTop) > 2) markTargetDeparted(targetDeparture)
         }
         toggle.dispatchEvent(new Event('click'))
       }
@@ -16826,6 +16876,8 @@
         const top = pageTop()
         const y = target ? Math.max(top, scrollTopOf(target) - visualViewport.height / 4) : top
         if (Math.abs(y - scroller.scrollTop) > 2) noteReaderScroll()
+        if (target) resetTargetDeparture(targetDeparture)
+        else if (Math.abs(y - scroller.scrollTop) > 2) markTargetDeparted(targetDeparture)
         scrollTo(y)
         return
       }
@@ -16981,9 +17033,10 @@
             const childLabel = labels[selectedIndex]
             lastEditorChangeTime = 0 // force immediate update
             forceNewStateOnEditorChange = true // add to history like click-based nav
+            const navBefore = targetDeparture.gen
             onEditorChange(childLabel + ' ', true) // keep_times for consistency w/ mousedown w/ altKey:true
             // note since we are using onEditorChange, we need to handle scrolling as needed
-            scrollToNewTarget()
+            scrollToNewTarget(navBefore)
             return
           }
         }
@@ -17011,9 +17064,10 @@
         if (integerChild) {
           lastEditorChangeTime = 0 // force immediate update
           forceNewStateOnEditorChange = true // add to history like click-based nav
+          const navBefore = targetDeparture.gen
           onEditorChange(integerChild + ' ', true) // keep_times for consistency w/ mousedown w/ altKey:true
           // note since we are using onEditorChange, we need to handle scrolling as needed
-          scrollToNewTarget()
+          scrollToNewTarget(navBefore)
           return
         }
         // we require nested children unless target is marked _context, because otherwise going "down" into non-nested children gets confusing since the target would not appear as context; note however target may not be treated as context if there are multiple nested children with the same label
@@ -17051,9 +17105,10 @@
           if (childLabel) {
             lastEditorChangeTime = 0 // force immediate update
             forceNewStateOnEditorChange = true // add to history like click-based nav
+            const navBefore = targetDeparture.gen
             onEditorChange(childLabel + ' ', true) // keep_times for consistency w/ mousedown w/ altKey:true
             // note since we are using onEditorChange, we need to handle scrolling as needed
-            scrollToNewTarget()
+            scrollToNewTarget(navBefore)
             return
           }
 
@@ -17122,9 +17177,10 @@
         forceNewStateOnEditorChange = true // add to history like click-based nav
         finalizeStateOnEditorChange = true // keep the step if the user types after it
         tick().then(() => editor.setSelection(editorText.length, editorText.length))
+        const navBefore = targetDeparture.gen
         onEditorChange(walk.query, true) // keep_times for consistency w/ mousedown w/ altKey:true
         // note since we are using onEditorChange, we need to handle scrolling as needed
-        scrollToNewTarget()
+        scrollToNewTarget(navBefore)
       }
       if (isRecentDownKey(key, e)) {
         const { item: next, walk } = stepRecentWalk(items, editorText, recentWalk, queryOf, hasUniqueLabel, selectedId)
@@ -17179,8 +17235,9 @@
           if (!lastContext && !_exists(targetLabel)) {
             lastEditorChangeTime = 0 // force immediate update
             forceNewStateOnEditorChange = true // add to history like click-based nav
+            const navBefore = targetDeparture.gen
             onEditorChange(parentLabel + ' ', true) // keep_times for consistency w/ mousedown w/ altKey:true
-            scrollToNewTarget()
+            scrollToNewTarget(navBefore)
             return
           }
         } else if (contextLabel) {
@@ -17310,8 +17367,11 @@
       // creates) keeps the header scroll and MindBox focus
       if (!createsEmptyEditor) {
         if (!scrolledToTop()) {
+          const prevTop = scroller.scrollTop
+          const dest = pageTop()
           if (!creates) noteReaderScroll()
-          scrollTo(pageTop())
+          scrollTo(dest)
+          if (!creates && Math.abs(dest - prevTop) > 2) markTargetDeparted(targetDeparture)
         }
         tick().then(() => textArea(-1).focus())
       }
