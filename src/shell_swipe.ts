@@ -502,16 +502,33 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     }
     return false
   }
-  const classifyTarget = (target: EventTarget | null, allowWaivers = true): { readonly refusal: 'target_out' | 'target_ctrl' | 'target_hscroll' | null; readonly svgWaived: boolean } => {
+  const TODO_LIST_SEL = '.todoer-widget > .list'
+  const TODO_ROW_SEL = '.todoer-widget > .list > .list-item-container[data-id] > .list-item'
+  const classifyTarget = (target: EventTarget | null, allowWaivers = true): { readonly refusal: 'target_out' | 'target_ctrl' | 'target_hscroll' | null; readonly svgWaived: boolean; readonly todoList: Element | null } => {
     const root = deps.getContentRoot(), el = target instanceof Element ? target : (target as Node | null)?.parentElement ?? null
-    if (!root || !el || !el.isConnected || !root.contains(el)) return { refusal: 'target_out', svgWaived: false }
-    if (el.closest(EXCLUDED_START_SELECTOR) || hasLinkAnchor(el)) return { refusal: 'target_ctrl', svgWaived: false }
+    if (!root || !el || !el.isConnected || !root.contains(el)) return { refusal: 'target_out', svgWaived: false, todoList: null }
+    if (el.closest(EXCLUDED_START_SELECTOR) || hasLinkAnchor(el)) return { refusal: 'target_ctrl', svgWaived: false, todoList: null }
     const mark = el.closest('mark')
     const clickable = el.closest('[_clickable]')
     const svg = el.closest('svg')
     let svgWaived = false
+    let todoList: Element | null = null
     if (!allowWaivers) {
-      if (mark || clickable || svg || el.closest('.todoer-widget > .list')) return { refusal: 'target_ctrl', svgWaived: false }
+      if (clickable || svg) return { refusal: 'target_ctrl', svgWaived: false, todoList: null }
+      const list = el.closest(TODO_LIST_SEL)
+      if (list) {
+        const row = el.closest(TODO_ROW_SEL)
+        if (
+          !row ||
+          row.closest(TODO_LIST_SEL) !== list ||
+          (mark && (el.closest('mark.waits') || mark.closest(TODO_ROW_SEL) !== row || row.parentElement?.closest('mark')))
+        ) {
+          return { refusal: 'target_ctrl', svgWaived: false, todoList: null }
+        }
+        todoList = list
+      } else if (mark) {
+        return { refusal: 'target_ctrl', svgWaived: false, todoList: null }
+      }
     } else if (svg) {
       const host = svg.parentElement
       if (
@@ -522,24 +539,24 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
         !host.matches('[_clickable]') ||
         clickable !== host ||
         host.parentElement?.closest('[_clickable]')
-      ) return { refusal: 'target_ctrl', svgWaived: false }
+      ) return { refusal: 'target_ctrl', svgWaived: false, todoList: null }
       svgWaived = true
     } else {
       if (clickable && (
         mark || clickable !== (win as Window & { _todoer_windows?: { light?: { el?: Element } } })._todoer_windows?.light?.el ||
         !clickable.matches('.content[data-todoer-line-dim]') ||
         clickable.parentElement?.closest('[_clickable]')
-      )) return { refusal: 'target_ctrl', svgWaived: false }
+      )) return { refusal: 'target_ctrl', svgWaived: false, todoList: null }
       if (mark && (!(win as Window & { _todoer_touch_watch?: unknown })._todoer_touch_watch ||
-        !mark.closest('.todoer-widget > .list > .list-item-container[data-id] > .list-item'))) return { refusal: 'target_ctrl', svgWaived: false }
+        !mark.closest(TODO_ROW_SEL))) return { refusal: 'target_ctrl', svgWaived: false, todoList: null }
     }
     for (let cur: Element | null = el; cur && cur !== doc.body && cur !== doc.documentElement; cur = cur.parentElement) {
       const ox = win.getComputedStyle(cur).overflowX
       if (ox === 'scroll' || ((ox === 'auto' || ox === 'overlay') && cur.scrollWidth > cur.clientWidth + 1)) {
-        return { refusal: 'target_hscroll', svgWaived: false }
+        return { refusal: 'target_hscroll', svgWaived: false, todoList: null }
       }
     }
-    return { refusal: null, svgWaived }
+    return { refusal: null, svgWaived, todoList }
   }
   const checkPairStart = (time: number, t0: EventTarget | null, t1: EventTarget | null, latchedSel = false) => {
     const envWhy = envRefusal(time, latchedSel)
@@ -562,8 +579,19 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
   }
   const checkSingleStart = (time: number, t0: EventTarget | null, latchedSel: boolean): boolean => {
     if (busyId !== 0 || composing || latchedSel || !Number.isFinite(time) || time - lastScrollTime < SWIPE.recentScrollMs) return false
-    if (classifyTarget(t0, false).refusal !== null) return false
-    return deps.getRouteRefusal ? deps.getRouteRefusal() === null : !!deps.canSwipe?.()
+    const { refusal, todoList } = classifyTarget(t0, false)
+    if (refusal !== null) return false
+    const routeOk = deps.getRouteRefusal ? deps.getRouteRefusal() === null : !!deps.canSwipe?.()
+    if (!routeOk) return false
+    if (todoList) {
+      try {
+        const yieldEdge = (todoList as Element & { _todoer_yield_edge?: unknown })._todoer_yield_edge
+        return typeof yieldEdge === 'function' && yieldEdge.call(todoList) === true
+      } catch {
+        return false
+      }
+    }
+    return true
   }
   const sample = (list?: TouchList | null): TouchSample[] => (list ? Array.from(list, t => ({ id: t.identifier, x: t.clientX, y: t.clientY })) : [])
   const runTraverse = (direction: SwipeDirection, at = now(), token: string | null = null, fromGesture = false, latchedSel = false): SwipeReason | null => {

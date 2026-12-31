@@ -4934,6 +4934,854 @@ test('edge targets: singles exclude todoer list, lit line, watched mark, tap-onl
   })
 })
 
+function makeRealAncestryTodoEnv(opts: {
+  watch?: boolean
+  cue?: SwipeCueView | null
+  getRouteRefusal?: () => RouteSwipeRefusal | null
+  canSwipe?: () => boolean
+  holdTraverse?: boolean
+} = {}) {
+  let clock = 1000
+  let vvReads = 0
+  let vvScale = 1
+  let vvOffsetLeft = 0
+  let selectionCollapsed = true
+  const traversed: string[] = []
+  const pendingResolvers: Array<() => void> = []
+
+  type ElShape = {
+    tag: string
+    classes: Set<string>
+    attrs: Record<string, string>
+  }
+  const shapes = new WeakMap<object, ElShape>()
+
+  const matchesCompound = (el: object, raw: string): boolean => {
+    const shape = shapes.get(el)
+    if (!shape) return false
+    const s = raw.trim()
+    const noNot = s.replace(/:not\([^)]*\)/g, '')
+    if (!s || /\s|>|\+|~/.test(noNot)) return false
+    let rest = s
+    const tagM = /^[a-z]+/i.exec(rest)
+    if (tagM) {
+      if (shape.tag !== tagM[0].toLowerCase()) return false
+      rest = rest.slice(tagM[0].length)
+    }
+    while (rest) {
+      if (rest.startsWith('.')) {
+        const m = /^\.([a-z0-9_-]+)/i.exec(rest)
+        if (!m || !shape.classes.has(m[1])) return false
+        rest = rest.slice(m[0].length)
+      } else if (rest.startsWith('[')) {
+        const m = /^\[([a-z0-9_-]+)(?:="([^"]*)")?\]/i.exec(rest)
+        if (!m || !(m[1] in shape.attrs)) return false
+        if (m[2] !== undefined && shape.attrs[m[1]] !== m[2]) return false
+        rest = rest.slice(m[0].length)
+      } else if (rest.startsWith(':not(')) {
+        const m = /^:not\(\[([a-z0-9_-]+)(?:="([^"]*)"(?:\s+(i))?)?\]\)/i.exec(rest)
+        if (!m) return false
+        if (m[1] in shape.attrs) {
+          if (m[2] === undefined) return false
+          const eq = m[3] ? shape.attrs[m[1]].toLowerCase() === m[2].toLowerCase() : shape.attrs[m[1]] === m[2]
+          if (eq) return false
+        }
+        rest = rest.slice(m[0].length)
+      } else return false
+    }
+    return true
+  }
+
+  const matchesChain = (start: Record<string, unknown>, rawBranch: string): boolean => {
+    const parts = rawBranch.split('>').map(p => p.trim())
+    if (parts.some(p => !p)) return false
+    let cur: Record<string, unknown> | null = start
+    for (let i = parts.length - 1; i >= 0; i--) {
+      if (!cur || !matchesCompound(cur, parts[i])) return false
+      if (i > 0) cur = (cur.parentElement as Record<string, unknown> | null) ?? null
+    }
+    return true
+  }
+
+  type RealElCfg = {
+    inRoot?: boolean
+    connected?: boolean
+    tag?: string
+    classes?: string[]
+    attrs?: Record<string, string>
+    nsAttrs?: Record<string, Record<string, string>>
+    parent?: HTMLElement | null
+    overflowX?: string
+    scrollWidth?: number
+    clientWidth?: number
+  }
+  const makeEl = (cfg: RealElCfg = {}): HTMLElement => {
+    const el = Object.create(Element.prototype) as Record<string, unknown>
+    const shape: ElShape = {
+      tag: (cfg.tag ?? 'div').toLowerCase(),
+      classes: new Set(cfg.classes ?? []),
+      attrs: cfg.attrs ?? {},
+    }
+    shapes.set(el, shape)
+    const nsAttrs = cfg.nsAttrs ?? {}
+    const matchesSel = (sel: string): boolean => sel.split(',').some(branch => matchesChain(el, branch.trim()))
+    el.isConnected = cfg.connected ?? true
+    el.parentElement = cfg.parent ?? null
+    el.scrollWidth = cfg.scrollWidth ?? 390
+    el.clientWidth = cfg.clientWidth ?? 390
+    el._overflowX = cfg.overflowX ?? 'visible'
+    el._inRoot = cfg.inRoot ?? true
+    el.getAttribute = (name: string) => (name in shape.attrs ? shape.attrs[name] : null)
+    el.hasAttribute = (name: string) => name in shape.attrs
+    el.hasAttributeNS = (ns: string | null, local: string) =>
+      ns === null ? local in shape.attrs : !!(nsAttrs[ns] && local in nsAttrs[ns])
+    el.matches = matchesSel
+    el.closest = (sel: string) => {
+      for (
+        let cur: Record<string, unknown> | null = el;
+        cur;
+        cur = (cur.parentElement as Record<string, unknown> | null) ?? null
+      ) {
+        if (typeof cur.matches === 'function' && (cur.matches as (q: string) => boolean)(sel)) {
+          return cur
+        }
+      }
+      return null
+    }
+    return el as unknown as HTMLElement
+  }
+
+  const makeTodoList = (parent: HTMLElement | null = null, hook?: unknown) => {
+    const widget = makeEl({ tag: 'div', classes: ['todoer-widget'], parent })
+    const list = makeEl({ tag: 'div', classes: ['list'], parent: widget })
+    if (hook !== undefined) {
+      ;(list as unknown as Record<string, unknown>)._todoer_yield_edge = hook
+    }
+    const container = makeEl({
+      tag: 'div',
+      classes: ['list-item-container'],
+      attrs: { 'data-id': 'item-1' },
+      parent: list,
+    })
+    const row = makeEl({ tag: 'div', classes: ['list-item'], parent: container })
+    const span = makeEl({ tag: 'span', parent: row })
+    const textNode = { parentElement: span } as unknown as EventTarget
+    const tagMark = makeEl({ tag: 'mark', classes: ['label'], attrs: { 'data-haptic': 'tap' }, parent: row })
+    const actionTagMark = makeEl({
+      tag: 'mark',
+      classes: ['label'],
+      attrs: { title: '#work', 'data-haptic': 'tap' },
+      parent: row,
+    })
+    ;(actionTagMark as unknown as Record<string, unknown>).onclick = () => {}
+    const ageMark = makeEl({ tag: 'mark', classes: ['age'], parent: row })
+    const ageInner = makeEl({ tag: 'span', parent: ageMark })
+    const scoreMark = makeEl({ tag: 'mark', classes: ['score', 'hinge'], attrs: { role: 'img' }, parent: row })
+    return { widget, list, container, row, span, textNode, tagMark, actionTagMark, ageMark, ageInner, scoreMark }
+  }
+
+  const vvTarget = new DiagFakeTarget()
+  const vv = Object.defineProperties(vvTarget, {
+    width: { configurable: true, get: () => 390 },
+    height: { configurable: true, get: () => 844 },
+    scale: { configurable: true, get: () => vvScale },
+    offsetLeft: { configurable: true, get: () => vvOffsetLeft },
+    offsetTop: { configurable: true, get: () => 0 },
+  })
+  const root = {
+    contains: (n: unknown) => !!(n as { _inRoot?: boolean })?._inRoot,
+  } as unknown as HTMLElement
+  const nav: NavigationLike = {
+    currentEntry: { key: 'k1', index: 1 },
+    entries: () => [
+      { key: 'k0', index: 0, url: 'https://olcan.com/', sameDocument: true },
+      { key: 'k1', index: 1, url: 'https://olcan.com/#cur', sameDocument: true },
+      { key: 'k2', index: 2, url: 'https://olcan.com/#fwd', sameDocument: true },
+    ],
+    traverseTo: (key: string) => {
+      traversed.push(key)
+      if (opts.holdTraverse) {
+        let resolveFn: () => void = () => {}
+        const p = new Promise<void>(r => { resolveFn = r })
+        pendingResolvers.push(resolveFn)
+        return { committed: p, finished: p }
+      }
+      return { committed: Promise.resolve(), finished: Promise.resolve() }
+    },
+  }
+  const doc = Object.assign(new DiagFakeTarget(), {
+    visibilityState: 'visible',
+    body: { scrollLeft: 0, scrollTop: 0 },
+    documentElement: { scrollLeft: 0, scrollTop: 0 },
+  })
+  const win = Object.assign(new DiagFakeTarget(), {
+    location: { origin: 'https://olcan.com' },
+    innerWidth: 390,
+    innerHeight: 844,
+    navigation: nav,
+    scrollX: 0,
+    scrollY: 0,
+    getSelection: () => ({ isCollapsed: selectionCollapsed }),
+    getComputedStyle: (el: { _overflowX?: string }) => ({ overflowX: el._overflowX ?? 'visible' }),
+    ...(opts.watch ? { _todoer_touch_watch: { disarmed: false, gen: 1 } } : {}),
+  })
+  Object.defineProperty(win, 'visualViewport', {
+    configurable: true,
+    get() {
+      vvReads++
+      return vv
+    },
+  })
+  const ctrl = createShellSwipeController({
+    win: win as unknown as Window,
+    doc: doc as unknown as Document,
+    getContentRoot: () => root,
+    ...(opts.getRouteRefusal ? { getRouteRefusal: opts.getRouteRefusal } : {}),
+    canSwipe: opts.canSwipe ?? (() => true),
+    getEntryToken: () => 'owner\x00k1\x001\x000\x001\x000\x00https://olcan.com/',
+    now: () => clock,
+    cue: opts.cue,
+  })
+  const mkTouch = (id: number, x: number, y: number, target: unknown) => ({
+    identifier: id,
+    clientX: x,
+    clientY: y,
+    target,
+  })
+  const edgeSwipe = (target: EventTarget, side: 'left' | 'right' = 'left') => {
+    const x0 = side === 'left' ? 10 : 380
+    const x1 = side === 'left' ? 85 : 305
+    const s0 = mkTouch(1, x0, 200, target)
+    win.emit('touchstart', { isTrusted: true, timeStamp: clock, touches: [s0], changedTouches: [s0] })
+    clock += 40
+    const s1 = mkTouch(1, x1, 200, target)
+    win.emit('touchmove', { isTrusted: true, timeStamp: clock, touches: [s1] })
+    clock += 20
+    win.emit('touchend', { isTrusted: true, timeStamp: clock, touches: [], changedTouches: [s1] })
+  }
+  const edgeStaggeredPair = (t1: EventTarget, t2: EventTarget, leadDx = 0, leadDt = 10) => {
+    const a0 = mkTouch(1, 10, 200, t1)
+    win.emit('touchstart', { isTrusted: true, timeStamp: clock, touches: [a0], changedTouches: [a0] })
+    if (leadDx !== 0) {
+      clock += Math.floor(leadDt / 2)
+      const aMid = mkTouch(1, 10 + leadDx, 200, t1)
+      win.emit('touchmove', { isTrusted: true, timeStamp: clock, touches: [aMid] })
+      clock += leadDt - Math.floor(leadDt / 2)
+      const b0 = mkTouch(2, 10 + leadDx, 260, t2)
+      win.emit('touchstart', { isTrusted: true, timeStamp: clock, touches: [aMid, b0], changedTouches: [b0] })
+    } else {
+      clock += leadDt
+      const b0 = mkTouch(2, 10, 260, t2)
+      win.emit('touchstart', { isTrusted: true, timeStamp: clock, touches: [a0, b0], changedTouches: [b0] })
+    }
+    clock += 50
+    const a1 = mkTouch(1, 95, 200, t1)
+    const b1 = mkTouch(2, 95, 260, t2)
+    win.emit('touchmove', { isTrusted: true, timeStamp: clock, touches: [a1, b1] })
+    clock += 20
+    win.emit('touchend', { isTrusted: true, timeStamp: clock, touches: [], changedTouches: [a1, b1] })
+  }
+  const flush = async () => {
+    await Promise.resolve()
+    await Promise.resolve()
+  }
+  return {
+    win,
+    doc,
+    ctrl,
+    traversed,
+    pendingResolvers,
+    makeEl,
+    makeTodoList,
+    mkTouch,
+    edgeSwipe,
+    edgeStaggeredPair,
+    flush,
+    getClock: () => clock,
+    advance: (ms: number) => { clock += ms },
+    getVvReads: () => vvReads,
+    resetVvReads: () => { vvReads = 0 },
+    setViewport: (scale: number, offsetLeft: number) => { vvScale = scale; vvOffsetLeft = offsetLeft },
+    setSelectionCollapsed: (v: boolean) => { selectionCollapsed = v },
+  }
+}
+
+test('edge todoer hook: real container ancestry, old vs new lists, and all exclusions', async () => {
+  await withFakeElement(async () => {
+    const e = makeRealAncestryTodoEnv({ watch: true })
+    const coopReceivers: unknown[] = []
+    const siblingReceivers: unknown[] = []
+    const coop = e.makeTodoList(null, function (this: unknown) {
+      coopReceivers.push(this)
+      return true
+    })
+    const siblingCoop = e.makeTodoList(null, function (this: unknown) {
+      siblingReceivers.push(this)
+      return true
+    })
+    const oldList = e.makeTodoList() // no _todoer_yield_edge hook (old item version)
+    const prose = e.makeEl({ tag: 'p' })
+
+    // 1. Admitted targets on the cooperating list succeed on BOTH edges with 1 hook call on that exact list
+    const admitted: Array<[string, EventTarget]> = [
+      ['plain list-item', coop.row],
+      ['nested span', coop.span],
+      ['text node inside row', coop.textNode],
+      ['ordinary own-name tag mark', coop.tagMark],
+      ['ordinary tag mark with own onclick', coop.actionTagMark],
+      ['age mark', coop.ageMark],
+      ['nested span inside age mark', coop.ageInner],
+      ['score mark (role=img)', coop.scoreMark],
+    ]
+    for (const side of ['left', 'right'] as const) {
+      const expectedKey = side === 'left' ? 'k0' : 'k2'
+      for (const [label, target] of admitted) {
+        const before = e.traversed.length
+        coopReceivers.length = 0
+        siblingReceivers.length = 0
+        e.edgeSwipe(target, side)
+        await e.flush()
+        expect(e.traversed.slice(before), `${side} edge admits ${label}`).toEqual([expectedKey])
+        expect(coopReceivers, `${side} edge ${label} calls touched list hook once with list as this`).toEqual([coop.list])
+        expect(siblingReceivers, `${side} edge ${label} never calls sibling list hook`).toEqual([])
+      }
+    }
+
+    // 2. Old and new lists side by side: old list (no hook) refuses singles yet still admits pairs from the edge
+    for (const [label, target] of [
+      ['old list row text', oldList.span],
+      ['old list ordinary mark', oldList.tagMark],
+    ] as const) {
+      const before = e.traversed.length
+      coopReceivers.length = 0
+      e.edgeSwipe(target, 'left')
+      await e.flush()
+      expect(e.traversed.length, `${label} refuses single`).toBe(before)
+      expect(coopReceivers, `${label} never calls cooperating sibling hook`).toEqual([])
+      e.edgeStaggeredPair(target, prose)
+      await e.flush()
+      expect(e.traversed.slice(before), `${label} still promotes edge pair`).toEqual(['k0'])
+    }
+
+    // 3. Every excluded target on the cooperating list refuses single AND makes ZERO hook calls
+    const waitsMark = e.makeEl({ tag: 'mark', classes: ['waits'], parent: coop.row })
+    const waitsSpan = e.makeEl({ tag: 'span', parent: waitsMark })
+    const waitsText = { parentElement: waitsSpan } as unknown as EventTarget
+    const nestedMarkInWaits = e.makeEl({ tag: 'mark', classes: ['label'], parent: waitsMark })
+    const rowHref = e.makeEl({ tag: 'a', attrs: { href: 'https://example.com' }, parent: coop.row })
+    const rowHrefSpan = e.makeEl({ tag: 'span', parent: rowHref })
+    const rowXlinkAttr = e.makeEl({ tag: 'a', attrs: { 'xlink:href': 'https://example.com' }, parent: coop.row })
+    const rowXlinkNs = e.makeEl({
+      tag: 'a',
+      nsAttrs: { 'http://www.w3.org/1999/xlink': { href: 'https://example.com' } },
+      parent: coop.row,
+    })
+    const rowBtn = e.makeEl({ tag: 'button', parent: coop.row })
+    const rowInput = e.makeEl({ tag: 'input', parent: coop.row })
+    const rowTagLink = e.makeEl({ tag: 'code', attrs: { 'data-tag-link': '#x' }, parent: coop.row })
+    const rowRoleBtn = e.makeEl({ tag: 'span', attrs: { role: 'button' }, parent: coop.row })
+    const rowTabbable = e.makeEl({ tag: 'span', attrs: { tabindex: '0' }, parent: coop.row })
+    const rowSvg = e.makeEl({ tag: 'svg', parent: coop.row })
+    const tapHost = e.makeEl({ tag: 'div', attrs: { _clickable: '' }, parent: coop.row })
+    const tapSvg = e.makeEl({ tag: 'svg', attrs: { 'data-shell-swipe': 'tap' }, parent: tapHost })
+    const rowClickable = e.makeEl({ tag: 'div', attrs: { _clickable: '' }, parent: coop.row })
+    const litLine = e.makeEl({
+      tag: 'div',
+      classes: ['content'],
+      attrs: { _clickable: '', 'data-todoer-line-dim': '' },
+      parent: coop.row,
+    })
+    Object.assign(e.win, { _todoer_windows: { light: { el: litLine } } })
+    const litChild = e.makeEl({ tag: 'span', parent: litLine })
+    const bin = e.makeEl({ tag: 'div', classes: ['done', 'bin'], attrs: { _clickable: '' }, parent: coop.widget })
+    const dndRow = e.makeEl({ tag: 'div', classes: ['dnd-row'], attrs: { _clickable: '' }, parent: coop.widget })
+    const dndItem = e.makeEl({ tag: 'div', classes: ['list-item'], parent: dndRow })
+    const dndMark = e.makeEl({ tag: 'mark', classes: ['dnd'], parent: dndItem })
+    const markOutsideRowInContainer = e.makeEl({ tag: 'mark', classes: ['label'], parent: coop.container })
+    const noIdContainer = e.makeEl({ tag: 'div', classes: ['list-item-container'], parent: coop.list })
+    const noIdRow = e.makeEl({ tag: 'div', classes: ['list-item'], parent: noIdContainer })
+    const directRowUnderList = e.makeEl({ tag: 'div', classes: ['list-item'], parent: coop.list })
+    const strayMark = e.makeEl({ tag: 'mark', classes: ['label'] })
+
+    // Wrapped .list (not a direct child of .todoer-widget): mark inside it refuses with 0 calls; plain row never invokes its hook
+    const wrappedWidget = e.makeEl({ tag: 'div', classes: ['todoer-widget'] })
+    const wrapperDiv = e.makeEl({ tag: 'div', parent: wrappedWidget })
+    const wrappedList = e.makeEl({ tag: 'div', classes: ['list'], parent: wrapperDiv })
+    let wrappedCalls = 0
+    ;(wrappedList as unknown as Record<string, unknown>)._todoer_yield_edge = () => {
+      wrappedCalls++
+      return true
+    }
+    const wrappedContainer = e.makeEl({
+      tag: 'div',
+      classes: ['list-item-container'],
+      attrs: { 'data-id': 'w1' },
+      parent: wrappedList,
+    })
+    const wrappedRow = e.makeEl({ tag: 'div', classes: ['list-item'], parent: wrappedContainer })
+    const wrappedMark = e.makeEl({ tag: 'mark', classes: ['label'], parent: wrappedRow })
+
+    // Unrelated <mark> wrapping an entire .todoer-widget refuses row text inside it with 0 hook calls
+    const outerMark = e.makeEl({ tag: 'mark' })
+    const underOuterMarkCalls: unknown[] = []
+    const underOuterMark = e.makeTodoList(outerMark, function (this: unknown) {
+      underOuterMarkCalls.push(this)
+      return true
+    })
+
+    // Horizontally scrollable ancestor around a cooperating list refuses with 0 hook calls
+    const hscroller = e.makeEl({ tag: 'div', overflowX: 'auto', scrollWidth: 600, clientWidth: 390 })
+    const hscrollCalls: unknown[] = []
+    const hscrollTodo = e.makeTodoList(hscroller, function (this: unknown) {
+      hscrollCalls.push(this)
+      return true
+    })
+
+    // Nested .todoer-widget > .list inside an outer .list-item: inner list gap refuses with 0 calls on both; inner row calls inner hook only
+    const innerCalls: unknown[] = []
+    const innerTodo = e.makeTodoList(coop.row, function (this: unknown) {
+      innerCalls.push(this)
+      return true
+    })
+
+    const refusedTargets: Array<[string, EventTarget]> = [
+      ['mark.waits', waitsMark],
+      ['span inside mark.waits', waitsSpan],
+      ['text node inside mark.waits', waitsText],
+      ['ordinary mark nested inside mark.waits', nestedMarkInWaits],
+      ['row a[href]', rowHref],
+      ['span inside row a[href]', rowHrefSpan],
+      ['row a[xlink:href]', rowXlinkAttr],
+      ['row a with xlink NS href', rowXlinkNs],
+      ['row button', rowBtn],
+      ['row input', rowInput],
+      ['row code[data-tag-link]', rowTagLink],
+      ['row [role=button]', rowRoleBtn],
+      ['row [tabindex=0]', rowTabbable],
+      ['row plain svg', rowSvg],
+      ['row tap svg inside _clickable', tapSvg],
+      ['row _clickable', rowClickable],
+      ['row lit line child', litChild],
+      ['widget bin', bin],
+      ['widget dnd-row item', dndItem],
+      ['widget dnd-row mark', dndMark],
+      ['list gap (.list)', coop.list],
+      ['container gap (.list-item-container)', coop.container],
+      ['mark outside .list-item inside container', markOutsideRowInContainer],
+      ['row missing container data-id', noIdRow],
+      ['row direct child of .list without container', directRowUnderList],
+      ['unrelated plain mark', strayMark],
+      ['mark under non-direct .list', wrappedMark],
+      ['row inside widget wrapped by unrelated mark', underOuterMark.span],
+      ['row inside horizontally scrollable ancestor', hscrollTodo.span],
+      ['nested inner list gap', innerTodo.list],
+    ]
+    for (const [label, target] of refusedTargets) {
+      const before = e.traversed.length
+      coopReceivers.length = 0
+      underOuterMarkCalls.length = 0
+      hscrollCalls.length = 0
+      innerCalls.length = 0
+      wrappedCalls = 0
+      e.edgeSwipe(target, 'left')
+      await e.flush()
+      expect(e.traversed.length, `excluded target refuses single: ${label}`).toBe(before)
+      expect(
+        coopReceivers.length + underOuterMarkCalls.length + hscrollCalls.length + innerCalls.length + wrappedCalls,
+        `excluded target makes zero hook calls: ${label}`,
+      ).toBe(0)
+    }
+
+    // Valid inner row inside nested todoer calls ONLY the inner list's hook (never the outer list's)
+    const beforeInner = e.traversed.length
+    coopReceivers.length = 0
+    innerCalls.length = 0
+    e.edgeSwipe(innerTodo.span, 'left')
+    await e.flush()
+    expect(e.traversed.slice(beforeInner), 'valid inner nested row traverses').toEqual(['k0'])
+    expect(innerCalls, 'inner list hook called once with inner list').toEqual([innerTodo.list])
+    expect(coopReceivers, 'outer list hook not called for inner row').toEqual([])
+
+    // Non-direct .list plain row is not a todoer list -> never invokes wrappedList._todoer_yield_edge
+    wrappedCalls = 0
+    e.edgeSwipe(wrappedRow, 'left')
+    await e.flush()
+    expect(wrappedCalls, 'non-direct .list hook is never called').toBe(0)
+
+    expect(siblingCoop.list).toBeTruthy()
+    e.ctrl.destroy()
+  })
+})
+
+test('edge todoer hook: call discipline, viewport reads, non-literal/throwing hooks, and pairing preservation', async () => {
+  await withFakeElement(async () => {
+    let routeRefusal: RouteSwipeRefusal | null = null
+    const e = makeRealAncestryTodoEnv({
+      watch: true,
+      getRouteRefusal: () => routeRefusal,
+      holdTraverse: true,
+    })
+    let hookCalls = 0
+    const coop = e.makeTodoList(null, () => {
+      hookCalls++
+      return true
+    })
+    const prose = e.makeEl({ tag: 'p' })
+
+    // 1. Central starts skip visualViewport reads AND make 0 hook calls
+    for (const x0 of [100, 195, 290]) {
+      e.resetVvReads()
+      hookCalls = 0
+      const c0 = e.mkTouch(1, x0, 200, coop.span)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [c0], changedTouches: [c0] })
+      e.advance(30)
+      const c1 = e.mkTouch(1, x0 + 80, 200, coop.span)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [c1] })
+      e.advance(20)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [c1] })
+      expect(e.getVvReads(), `central start x=${x0} skips visualViewport`).toBe(0)
+      expect(hookCalls, `central start x=${x0} makes zero hook calls`).toBe(0)
+    }
+
+    // 2. Near-right miss (x = 365, 1 px outside 366): reads visualViewport due to slack (557-559) and makes 0 hook calls
+    e.resetVvReads()
+    hookCalls = 0
+    const miss0 = e.mkTouch(1, 365, 200, coop.span)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [miss0], changedTouches: [miss0] })
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [miss0] })
+    expect(e.getVvReads(), 'near-right miss reads visualViewport').toBe(1)
+    expect(hookCalls, 'near-right miss makes zero hook calls').toBe(0)
+
+    // 3. Zoomed or panned viewport, route refusals, env refusals, untrusted start, prose, and pairs make 0 hook calls
+    //    Also test a throwing getter on _todoer_yield_edge to verify rejected starts never even look up the property.
+    let getterReads = 0
+    const getterList = e.makeTodoList()
+    Object.defineProperty(getterList.list, '_todoer_yield_edge', {
+      configurable: true,
+      get() {
+        getterReads++
+        throw new Error('getter boom')
+      },
+    })
+
+    const checkNoCall = (label: string, run: () => void) => {
+      hookCalls = 0
+      getterReads = 0
+      run()
+      expect(hookCalls, `${label}: zero hook calls`).toBe(0)
+      expect(getterReads, `${label}: zero getter lookups`).toBe(0)
+    }
+
+    // Zoomed & panned
+    e.setViewport(1.5, 0)
+    checkNoCall('zoomed viewport', () => { e.edgeSwipe(coop.span); e.edgeSwipe(getterList.span) })
+    e.setViewport(1, 10)
+    checkNoCall('panned viewport', () => { e.edgeSwipe(coop.span); e.edgeSwipe(getterList.span) })
+    e.setViewport(1, 0)
+
+    // Route refusals
+    for (const r of ['route_draft', 'route_ready', 'route_hist'] as const) {
+      routeRefusal = r
+      checkNoCall(`route refusal ${r}`, () => { e.edgeSwipe(coop.span); e.edgeSwipe(getterList.span) })
+    }
+    routeRefusal = null
+
+    // Composing
+    e.win.emit('compositionstart')
+    checkNoCall('composing', () => { e.edgeSwipe(coop.span); e.edgeSwipe(getterList.span) })
+    e.win.emit('compositionend')
+
+    // Non-collapsed selection
+    e.setSelectionCollapsed(false)
+    checkNoCall('selection active', () => { e.edgeSwipe(coop.span); e.edgeSwipe(getterList.span) })
+    e.setSelectionCollapsed(true)
+
+    // Recent scroll (< 150 ms)
+    e.win.emit('scroll', { timeStamp: e.getClock() })
+    e.advance(50)
+    checkNoCall('recent scroll', () => { e.edgeSwipe(coop.span); e.edgeSwipe(getterList.span) })
+    e.advance(200)
+
+    // Untrusted touchstart
+    checkNoCall('untrusted touchstart', () => {
+      const u0 = e.mkTouch(1, 10, 200, coop.span)
+      e.win.emit('touchstart', { isTrusted: false, timeStamp: e.getClock(), touches: [u0], changedTouches: [u0] })
+      const u1 = e.mkTouch(1, 10, 200, getterList.span)
+      e.win.emit('touchstart', { isTrusted: false, timeStamp: e.getClock(), touches: [u1], changedTouches: [u1] })
+    })
+
+    // Plain prose beside list
+    checkNoCall('plain prose beside list', () => { e.edgeSwipe(prose) })
+    while (e.pendingResolvers.length) e.pendingResolvers.shift()!()
+    await e.flush()
+
+    // Simultaneous 2-finger pair and split 2-finger pair at x = 10 on cooperating row -> 0 hook calls
+    checkNoCall('simultaneous pair at edge', () => {
+      const a0 = e.mkTouch(1, 10, 200, coop.span), b0 = e.mkTouch(2, 10, 260, getterList.span)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [a0, b0] })
+      e.advance(50)
+      const a1 = e.mkTouch(1, 90, 200, coop.span), b1 = e.mkTouch(2, 90, 260, getterList.span)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [a1, b1] })
+      e.advance(20)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a1, b1] })
+    })
+    while (e.pendingResolvers.length) e.pendingResolvers.shift()!()
+    await e.flush()
+
+    checkNoCall('split pair at edge', () => {
+      const ts = e.getClock()
+      const a0 = e.mkTouch(1, 10, 200, coop.span), b0 = e.mkTouch(2, 10, 260, getterList.span)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: ts, touches: [a0, b0], changedTouches: [a0] })
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: ts, touches: [a0, b0], changedTouches: [b0] })
+      e.advance(50)
+      const a1 = e.mkTouch(1, 90, 200, coop.span), b1 = e.mkTouch(2, 90, 260, getterList.span)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [a1, b1] })
+      e.advance(20)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a1, b1] })
+    })
+    while (e.pendingResolvers.length) e.pendingResolvers.shift()!()
+    await e.flush()
+
+    // Busy (in-flight traversal): start one valid swipe on coop (1 call), hold it open, then try again -> 0 calls while busy, and moves/end never call hook
+    hookCalls = 0
+    const s0 = e.mkTouch(1, 10, 200, coop.span)
+    e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [s0], changedTouches: [s0] })
+    expect(hookCalls, 'called once at touchstart').toBe(1)
+    e.advance(30)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, 40, 200, coop.span)] })
+    e.advance(30)
+    const s2 = e.mkTouch(1, 90, 200, coop.span)
+    e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [s2] })
+    expect(hookCalls, 'touchmove never calls hook').toBe(1)
+    e.advance(20)
+    e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [s2] })
+    expect(hookCalls, 'touchend never calls hook').toBe(1)
+    // Traversal is now in-flight (busyId !== 0)
+    checkNoCall('busy traversal in flight', () => { e.edgeSwipe(coop.span); e.edgeSwipe(getterList.span) })
+    while (e.pendingResolvers.length) e.pendingResolvers.shift()!()
+    await e.flush()
+
+    // canSwipe: false fallback (when getRouteRefusal is absent) makes 0 hook calls
+    const eNoRefusal = makeRealAncestryTodoEnv({ watch: true, canSwipe: () => false })
+    let canSwipeHookCalls = 0
+    const csTodo = eNoRefusal.makeTodoList(null, () => {
+      canSwipeHookCalls++
+      return true
+    })
+    eNoRefusal.edgeSwipe(csTodo.span)
+    await eNoRefusal.flush()
+    expect(canSwipeHookCalls, 'canSwipe=false makes zero hook calls').toBe(0)
+    eNoRefusal.ctrl.destroy()
+
+    // 4. Missing, malformed, falsy/non-literal-true, and throwing hooks refuse single cleanly AND preserve ordinary pairing
+    const eBad = makeRealAncestryTodoEnv({ watch: true })
+    const badProse = eBad.makeEl({ tag: 'p' })
+    const badCases: Array<[string, (list: HTMLElement) => void]> = [
+      ['missing hook', () => {}],
+      ['boolean true property', list => { ;(list as unknown as Record<string, unknown>)._todoer_yield_edge = true }],
+      ['null property', list => { ;(list as unknown as Record<string, unknown>)._todoer_yield_edge = null }],
+      ['number property', list => { ;(list as unknown as Record<string, unknown>)._todoer_yield_edge = 42 }],
+      ['object property', list => { ;(list as unknown as Record<string, unknown>)._todoer_yield_edge = {} }],
+      ['returns false', list => { ;(list as unknown as Record<string, unknown>)._todoer_yield_edge = () => false }],
+      ['returns 1', list => { ;(list as unknown as Record<string, unknown>)._todoer_yield_edge = () => 1 }],
+      ['returns "true"', list => { ;(list as unknown as Record<string, unknown>)._todoer_yield_edge = () => 'true' }],
+      ['returns {}', list => { ;(list as unknown as Record<string, unknown>)._todoer_yield_edge = () => ({}) }],
+      ['returns undefined', list => { ;(list as unknown as Record<string, unknown>)._todoer_yield_edge = () => undefined }],
+      ['returns Promise(true)', list => { ;(list as unknown as Record<string, unknown>)._todoer_yield_edge = () => Promise.resolve(true) }],
+      [
+        'throwing getter',
+        list => {
+          Object.defineProperty(list, '_todoer_yield_edge', {
+            configurable: true,
+            get() {
+              throw new Error('getter threw')
+            },
+          })
+        },
+      ],
+      [
+        'throwing function',
+        list => {
+          ;(list as unknown as Record<string, unknown>)._todoer_yield_edge = () => {
+            throw new Error('hook threw')
+          }
+        },
+      ],
+    ]
+    for (const [label, configure] of badCases) {
+      const t = eBad.makeTodoList()
+      configure(t.list)
+      const beforeSingle = eBad.traversed.length
+      expect(() => eBad.edgeSwipe(t.span), `no throw on single: ${label}`).not.toThrow()
+      await eBad.flush()
+      expect(eBad.traversed.length, `refuses single: ${label}`).toBe(beforeSingle)
+      expect(() => eBad.edgeStaggeredPair(t.span, badProse), `no throw on staggered pair: ${label}`).not.toThrow()
+      await eBad.flush()
+      expect(eBad.traversed.slice(beforeSingle), `preserves ordinary pair: ${label}`).toEqual(['k0'])
+    }
+
+    eBad.ctrl.destroy()
+    e.ctrl.destroy()
+  })
+})
+
+test('edge todoer hook: delayed choice veto, pair promotion vs late finger, and click suppression vs taps', async () => {
+  await withFakeElement(async () => {
+    const cueEvents: string[] = []
+    const e = makeRealAncestryTodoEnv({
+      watch: true,
+      cue: {
+        show: () => { cueEvents.push('show'); return true },
+        update: () => { cueEvents.push('update') },
+        cancel: () => { cueEvents.push('cancel'); return true },
+        hide: () => { cueEvents.push('hide') },
+      },
+    })
+    let hookCalls = 0
+    const coop = e.makeTodoList(null, () => {
+      hookCalls++
+      return true
+    })
+    const prose = e.makeEl({ tag: 'p' })
+
+    // 1. Delayed choice veto (pre-reveal at +15 px AND post-reveal at +30 px) silently rejects without cue cancel, then recovers
+    for (const [label, midX, expectShow] of [
+      ['pre-reveal delayed choice', 25, false],
+      ['post-reveal delayed choice', 40, true],
+    ] as const) {
+      cueEvents.length = 0
+      hookCalls = 0
+      const before = e.traversed.length
+      const t0 = e.mkTouch(1, 10, 200, coop.span)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [t0], changedTouches: [t0] })
+      e.advance(30)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [e.mkTouch(1, midX, 200, coop.span)] })
+      e.advance(220)
+      e.win.emit('choose', { isTrusted: false, target: coop.list })
+      e.advance(30)
+      const tEnd = e.mkTouch(1, 95, 200, coop.span)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [tEnd] })
+      e.advance(20)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [tEnd] })
+      await e.flush()
+      expect(hookCalls, `${label}: hook called once`).toBe(1)
+      expect(e.traversed.length, `${label}: no traversal`).toBe(before)
+      expect(cueEvents.includes('cancel'), `${label}: silent reject (no cue cancel)`).toBe(false)
+      expect(cueEvents.includes('show'), `${label}: cue show state`).toBe(expectShow)
+      if (expectShow) expect(cueEvents.includes('hide'), `${label}: hides revealed cue`).toBe(true)
+    }
+    // Clean recovery after delayed choice
+    const beforeRec = e.traversed.length
+    e.edgeSwipe(coop.span)
+    await e.flush()
+    expect(e.traversed.slice(beforeRec), 'recovers after delayed choice veto').toEqual(['k0'])
+
+    // 2. Pair promotion from a yielded cooperating edge start: 11 px lead within 150 ms promotes cleanly with 1 total hook call
+    for (const [label, t2] of [
+      ['second finger on prose', prose],
+      ['second finger on cooperating row', coop.row],
+    ] as const) {
+      hookCalls = 0
+      const before = e.traversed.length
+      e.edgeStaggeredPair(coop.span, t2, 11, 40)
+      await e.flush()
+      expect(hookCalls, `pair promotion (${label}): hook called once at finger 1 only`).toBe(1)
+      expect(e.traversed.slice(before), `pair promotion (${label}): traverses`).toEqual(['k0'])
+    }
+
+    // 3. Late second finger (> 12 px pre-move OR > 150 ms gap) rejects and NEVER revives the single after lift
+    for (const [label, leadDx, leadDt] of [
+      ['pre-move > 12 px', 15, 40],
+      ['gap > 150 ms', 5, 160],
+    ] as const) {
+      hookCalls = 0
+      const before = e.traversed.length
+      const a0 = e.mkTouch(1, 10, 200, coop.span)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0], changedTouches: [a0] })
+      e.advance(leadDt)
+      const a1 = e.mkTouch(1, 10 + leadDx, 200, coop.span)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [a1] })
+      const b0 = e.mkTouch(2, 10 + leadDx, 260, prose)
+      e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a1, b0], changedTouches: [b0] })
+      // Lift finger 2, then keep dragging finger 1 well past 60 px and lift
+      e.advance(20)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [a1], changedTouches: [b0] })
+      e.advance(30)
+      const a2 = e.mkTouch(1, 95, 200, coop.span)
+      e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [a2] })
+      e.advance(20)
+      e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a2] })
+      await e.flush()
+      expect(hookCalls, `late finger (${label}): hook called once`).toBe(1)
+      expect(e.traversed.length, `late finger (${label}): never revives single`).toBe(before)
+    }
+
+    // 4. Click suppression & ordinary tap preservation on cooperating row and action tag (cue: null -> cue-independent)
+    const eClick = makeRealAncestryTodoEnv({ watch: true, cue: null })
+    const cTodo = eClick.makeTodoList(null, () => true)
+    const emit = (type: 'mousedown' | 'click', opts: { isTrusted?: boolean; detail?: number } = {}) =>
+      emitMouse(eClick.win as unknown as ReturnType<typeof makeTodoMarkEnv>['win'], type, opts)
+
+    for (const [label, target] of [
+      ['row span', cTodo.span],
+      ['tag mark with own onclick', cTodo.actionTagMark],
+    ] as const) {
+      // Ordinary 0 px tap -> preserved
+      const tap0 = eClick.mkTouch(1, 10, 200, target)
+      eClick.win.emit('touchstart', { isTrusted: true, timeStamp: eClick.getClock(), touches: [tap0], changedTouches: [tap0] })
+      eClick.advance(20)
+      eClick.win.emit('touchend', { isTrusted: true, timeStamp: eClick.getClock(), touches: [], changedTouches: [tap0] })
+      expect(emit('mousedown'), `${label}: ordinary tap passes mousedown`).toEqual(PASSED)
+      expect(emit('click', { detail: 1 }), `${label}: ordinary tap passes click`).toEqual(PASSED)
+
+      // Aborted short movement (< 20 px) -> preserved
+      const sm0 = eClick.mkTouch(2, 10, 200, target)
+      eClick.win.emit('touchstart', { isTrusted: true, timeStamp: eClick.getClock(), touches: [sm0], changedTouches: [sm0] })
+      eClick.advance(20)
+      const sm1 = eClick.mkTouch(2, 22, 200, target)
+      eClick.win.emit('touchmove', { isTrusted: true, timeStamp: eClick.getClock(), touches: [sm1] })
+      eClick.advance(20)
+      eClick.win.emit('touchend', { isTrusted: true, timeStamp: eClick.getClock(), touches: [], changedTouches: [sm1] })
+      expect(emit('mousedown'), `${label}: 12 px aborted move passes mousedown`).toEqual(PASSED)
+      expect(emit('click', { detail: 1 }), `${label}: 12 px aborted move passes click`).toEqual(PASSED)
+
+      // Qualifying move (>= 20 px and 3:1) followed by cancellation (reverse) suppresses trusted compat click, passes detail=0 & untrusted, and a fresh tap recovers
+      const q0 = eClick.mkTouch(3, 10, 200, target)
+      eClick.win.emit('touchstart', { isTrusted: true, timeStamp: eClick.getClock(), touches: [q0], changedTouches: [q0] })
+      eClick.advance(20)
+      eClick.win.emit('touchmove', { isTrusted: true, timeStamp: eClick.getClock(), touches: [eClick.mkTouch(3, 34, 200, target)] })
+      eClick.advance(20)
+      const qRev = eClick.mkTouch(3, 20, 200, target)
+      eClick.win.emit('touchmove', { isTrusted: true, timeStamp: eClick.getClock(), touches: [qRev] })
+      eClick.advance(20)
+      eClick.win.emit('touchend', { isTrusted: true, timeStamp: eClick.getClock(), touches: [], changedTouches: [qRev] })
+      expect(emit('click', { detail: 0 }), `${label}: keyboard detail=0 passes`).toEqual(PASSED)
+      expect(emit('click', { isTrusted: false, detail: 1 }), `${label}: untrusted click passes`).toEqual(PASSED)
+      expect(emit('mousedown'), `${label}: qualifying cancelled stroke suppresses compat mousedown`).toEqual(SUPPRESSED)
+      expect(emit('click', { detail: 1 }), `${label}: qualifying cancelled stroke suppresses compat click`).toEqual(SUPPRESSED)
+
+      // Fresh tap right after cancelled stroke works cleanly (also clears even if prior click wasn't dispatched)
+      const q2 = eClick.mkTouch(4, 10, 200, target)
+      eClick.win.emit('touchstart', { isTrusted: true, timeStamp: eClick.getClock(), touches: [q2], changedTouches: [q2] })
+      eClick.advance(20)
+      const q2End = eClick.mkTouch(4, 34, 200, target) // qualifying lift on short cancel (no intermediate 20 px move)
+      eClick.win.emit('touchend', { isTrusted: true, timeStamp: eClick.getClock(), touches: [], changedTouches: [q2End] })
+      expect(emit('mousedown'), `${label}: qualifying short lift suppresses compat mousedown`).toEqual(SUPPRESSED)
+      // Start fresh tap without consuming prior click: single touchstart clears suppressMouse
+      const f0 = eClick.mkTouch(5, 10, 200, target)
+      eClick.win.emit('touchstart', { isTrusted: true, timeStamp: eClick.getClock(), touches: [f0], changedTouches: [f0] })
+      eClick.advance(20)
+      eClick.win.emit('touchend', { isTrusted: true, timeStamp: eClick.getClock(), touches: [], changedTouches: [f0] })
+      expect(emit('mousedown'), `${label}: fresh tap after cancelled stroke passes mousedown`).toEqual(PASSED)
+      expect(emit('click', { detail: 1 }), `${label}: fresh tap after cancelled stroke passes click`).toEqual(PASSED)
+    }
+
+    eClick.ctrl.destroy()
+    e.ctrl.destroy()
+  })
+})
+
 test('edge scrolling wins: recentScrollMs, captured scroll, visualViewport scroll/resize, Body/Page snapshots, and silent width change', async () => {
   await withFakeElement(async () => {
     const e = makeDiagEnv()
