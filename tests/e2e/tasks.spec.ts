@@ -10708,7 +10708,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
         await expect(askSdRow.locator('mark.age'), 'someday ask mark visible in scored snoozed widget').toBeVisible({ timeout: 15_000 })
         await expect(askSdRow.locator('mark.age'), 'someday ask rendered as ∞ in scored snoozed widget').toHaveText('∞', { timeout: 15_000 })
 
-        type PairSpec = { primarySel: string; secondarySel: string; omittedPattern: string }
+        type PairSpec = { primarySel: string; secondarySel?: string; omittedPattern: string }
         const ASK_PAIR: PairSpec = {
           primarySel: ':scope > mark.score.ask',
           secondarySel: ':scope > mark.score.swing',
@@ -10719,6 +10719,10 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
           secondarySel: ':scope > mark.score.pull + mark.score',
           omittedPattern: '(?:pull:|for:)',
         }
+        const HINGE_SINGLE: PairSpec = {
+          primarySel: ':scope > mark.score.hinge',
+          omittedPattern: 'hinge:',
+        }
         const measureAskRow = (sel: string, word: string, rtl = false, pair: PairSpec = ASK_PAIR) =>
           page.evaluate(
             ([selector, targetWord, isRtl, primarySel, secondarySel, omittedPattern]) => {
@@ -10727,26 +10731,28 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
               const row = c.querySelector(':scope > .list-item') as HTMLElement | null
               const age = row?.querySelector(':scope > mark.age') as HTMLElement | null
               const askEl = row?.querySelector(primarySel) as HTMLElement | null
-              const swEl = row?.querySelector(secondarySel) as HTMLElement | null
+              const swEl = secondarySel ? (row?.querySelector(secondarySel) as HTMLElement | null) : null
               const bell = row?.querySelector(':scope > mark.waits') as HTMLElement | null
               const txtBox = (row?.querySelector(':scope > .rtl-text, :scope > .ltr-text') as HTMLElement | null) ?? row
               const tag = [...(row?.querySelectorAll('mark:not(.age):not(.waits):not(.score)') ?? [])].find(m => m.textContent === '#todo') as HTMLElement | null
-              if (!row || !askEl || !swEl || !txtBox || !tag) return null
+              if (!row || !askEl || (secondarySel && !swEl) || !txtBox || !tag) return null
               row.scrollIntoView({ block: 'center' })
               const [r, ak, tg, tx] = [row, askEl, tag, txtBox].map(e => e.getBoundingClientRect())
               const ag = age ? age.getBoundingClientRect() : null
               const bl = bell ? bell.getBoundingClientRect() : null
               const askCs = getComputedStyle(askEl)
-              const swCs = getComputedStyle(swEl)
-              const swRect = swEl.getBoundingClientRect()
+              const swCs = swEl ? getComputedStyle(swEl) : null
+              const swRect = swEl ? swEl.getBoundingClientRect() : null
               const swVisHidden =
+                !!swCs &&
+                !!swRect &&
                 swCs.display !== 'none' &&
                 swCs.visibility !== 'hidden' &&
                 swCs.position === 'absolute' &&
                 /inset\(50%\)/.test(swCs.clipPath) &&
                 swRect.width <= 1.5 &&
                 swRect.height <= 1.5
-              const swShown = swCs.display !== 'none' && !swVisHidden && swRect.width > 2
+              const swShown = !!swCs && !!swRect && swCs.display !== 'none' && !swVisHidden && swRect.width > 2
               const sw = swShown ? swRect : null
               const hit = (x: DOMRect, el: HTMLElement) => {
                 if (x.width <= 0 || x.height <= 0) return false
@@ -10807,8 +10813,8 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
               return {
                 rowW: rd(r.width), rowH: rd(r.height),
                 ageW: ag ? rd(ag.width) : 0, ageClipped,
-                askW: rd(ak.width), askClipped: askEl.scrollWidth > askEl.clientWidth + 1, askEllipsis: askCs.textOverflow === 'ellipsis' && askCs.overflowX === 'clip',
-                swingShown: swShown, swingVisHidden: swVisHidden, swingW: sw ? rd(sw.width) : 0, swingClipped: swShown ? swEl.scrollWidth > swEl.clientWidth + 1 : false,
+                askW: rd(ak.width), askInClip: ak.width > 0 && ak.height > 0 && ak.left >= rowClipLeft - 0.5 && ak.right <= rowClipRight + 0.5, askClipped: askEl.scrollWidth > askEl.clientWidth + 1, askEllipsis: askCs.textOverflow === 'ellipsis' && askCs.overflowX === 'clip',
+                swingShown: swShown, swingVisHidden: swVisHidden, swingW: sw ? rd(sw.width) : 0, swingClipped: swShown && swEl ? swEl.scrollWidth > swEl.clientWidth + 1 : false,
                 bellW: bl ? rd(bl.width) : 0,
                 tagLeft: rd(tg.left), tagRight: rd(tg.right),
                 wordLeft: wordRect ? rd(wordRect.left) : null, wordRight: wordRect ? rd(wordRect.right) : null,
@@ -10818,7 +10824,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
                 ordered: (!ag || ag.right < ak.left) && (!sw || ak.right < sw.left) && (!bl || (sw ? sw.right < bl.left : ak.right < bl.left)) && (bl ? bl.right < tg.left : sw ? sw.right < tg.left : ak.right < tg.left),
                 hitAge: ag && age ? hit(ag, age) : null,
                 hitAsk: hit(ak, askEl),
-                hitSwing: sw ? hit(sw, swEl) : null,
+                hitSwing: sw && swEl ? hit(sw, swEl) : null,
                 hitBell: bl && bell ? hit(bl, bell) : null,
                 hitTag: hit(tg, tag),
                 hitTagRight: hitRight(tg, tag),
@@ -10828,7 +10834,7 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
                 omitsPair: !new RegExp(omittedPattern).test(txtBox.textContent ?? ''),
               }
             },
-            [sel, word, rtl, pair.primarySel, pair.secondarySel, pair.omittedPattern] as const,
+            [sel, word, rtl, pair.primarySel, pair.secondarySel ?? '', pair.omittedPattern] as const,
           )
 
         await page.setViewportSize({ width: 360, height: 800 })
@@ -11008,6 +11014,39 @@ test('bin buttons on wide and narrow windows, j/k row keys, select-next after ac
           swingShown: false, swingVisHidden: true, askClipped: false, askEllipsis: true, oneLine: true, ordered: true,
           hitAge: true, hitAsk: true, hitBell: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
         })
+
+        // 320 px crowded delegated answered row (age + Ans 0.69 + bell + #todo + `site`), plus ceiling cap with ellipsis
+        await page.evaluate(id => {
+          ;(window._item('id:' + id, true) as any).write('#bl_ask_del_proj_long_name (hinge:0.69)\n#todo site permit review across multiple agencies and sites', '')
+        }, askDel.lid)
+        const hingeDelMark = askDelRow.locator('mark.score.hinge')
+        await expect(hingeDelMark, '320 px delegated hinge mark visible').toBeVisible({ timeout: 10_000 })
+        await expect(hingeDelMark).toHaveText('Ans 0.69', { timeout: 10_000 })
+        await expect(hingeDelMark).toHaveAttribute('role', 'img')
+        await expect(hingeDelMark).toHaveAttribute('title', 'Answered. Changing one answer moved the decision gap by up to 0.69 points in the scenarios tested, rounded.')
+        await expect(hingeDelMark).toHaveAccessibleName('Answered. Changing one answer moved the decision gap by up to 0.69 points in the scenarios tested, rounded.')
+        await expect(askDelRow.locator('mark.score'), '320 px answered row renders exactly one .score mark').toHaveCount(1)
+        const hingeDel320 = await measureAskRow(askDelSel, 'site', false, HINGE_SINGLE)
+        expect(hingeDel320, `320px hinge del age+bell: ${JSON.stringify(hingeDel320)}`).toMatchObject({
+          swingShown: false, swingVisHidden: false, askInClip: true, askClipped: false, askEllipsis: true, oneLine: true, ordered: true,
+          hitAge: true, hitAsk: true, hitBell: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+        await page.evaluate(id => {
+          ;(window._item('id:' + id, true) as any).write('#bl_ask_del_proj_long_name (hinge:900719925474.09)\n#todo site permit review across multiple agencies and sites', '')
+        }, askDel.lid)
+        await expect(hingeDelMark, '320 px ceiling hinge mark visible').toBeVisible({ timeout: 10_000 })
+        await expect(hingeDelMark).toHaveAccessibleName('Answered. Changing one answer moved the decision gap by up to 900719925474.09 points in the scenarios tested, rounded.', { timeout: 10_000 })
+        const hingeDel320Max = await measureAskRow(askDelSel, 'site', false, HINGE_SINGLE)
+        expect(hingeDel320Max, `320px hinge del max+bell: ${JSON.stringify(hingeDel320Max)}`).toMatchObject({
+          swingShown: false, swingVisHidden: false, askInClip: true, askClipped: true, askEllipsis: true, oneLine: true, ordered: true,
+          hitAge: true, hitAsk: true, hitBell: true, hitTag: true, hitTagRight: true, hitWord: true, tagInClip: true, wordInClip: true, omitsPair: true,
+        })
+        console.log('HINGE_320_METRICS', JSON.stringify({ hingeDel320, hingeDel320Max }))
+        await page.evaluate(id => {
+          ;(window._item('id:' + id, true) as any).write('#bl_ask_del_proj_long_name 3p (pull:0.63,for:yes)\n#todo site permit review across multiple agencies and sites', '')
+        }, askDel.lid)
+        await expect(askDelRow.locator('mark.score.pull'), 'restored 320 px pull mark before 360 px checks').toBeVisible({ timeout: 10_000 })
+        await expect(askDelRow.locator('mark.score.pull')).toHaveText('0.63 yes', { timeout: 10_000 })
 
         // 360 px delegated pull with age+bell (short alias fits, and separate extreme feasible pair truncates)
         await page.setViewportSize({ width: 360, height: 800 })
@@ -11729,6 +11768,65 @@ test('bin buttons on a phone touch page: 32 px corner buttons, second row lined 
       phonePullRefusedDeletes = await cleanupFixtures(page, [phonePullId], phonePullCreatedIds, 'phone pull fixture and store')
     }
     expect(phonePullRefusedDeletes, 'no server-side cleanup delete refused for phone pull fixture').toBe(0)
+
+    // Phone touch tap on answered-question mark (`mark.score.hinge`) selects row with raw line
+    const phoneHingeCreatedIds = new Set<string>()
+    let phoneHingeRefusedDeletes = 0
+    const phoneHingeLine = '#bl_phone_hinge #todo Permit approved (hinge:0.69)'
+    const phoneHingeRawSlice = '#todo Permit approved (hinge:0.69)'
+    await page.evaluate(line => void window._create(line), phoneHingeLine)
+    await expect.poll(() => savedId(page, '#bl_phone_hinge'), { timeout: 30_000 }).toBeTruthy()
+    const phoneHingeSid = (await savedId(page, '#bl_phone_hinge'))!
+    phoneHingeCreatedIds.add(phoneHingeSid)
+    const phoneHingeId = (await page.evaluate(() => window._item('#bl_phone_hinge', true)?.id ?? null))!
+    try {
+      const phoneHingeRow = page.locator(`.column:not(.hidden) .todoer-widget .list-item-container[data-id="${phoneHingeId}"]`)
+      const phoneHingeMark = phoneHingeRow.locator('mark.score.hinge')
+      await expect(phoneHingeMark, 'phone hinge mark visible').toBeVisible({ timeout: 15_000 })
+      await expect(phoneHingeMark, 'phone hinge mark shows Ans 0.69').toHaveText('Ans 0.69', { timeout: 15_000 })
+      await expect(phoneHingeMark).toHaveAttribute('role', 'img')
+      await expect(phoneHingeMark).toHaveAttribute('title', 'Answered. Changing one answer moved the decision gap by up to 0.69 points in the scenarios tested, rounded.')
+      await expect(phoneHingeMark).toHaveAccessibleName('Answered. Changing one answer moved the decision gap by up to 0.69 points in the scenarios tested, rounded.')
+      await expect(phoneHingeRow.locator('mark.score'), 'phone answered row has one .score mark').toHaveCount(1)
+      await expect(phoneHingeRow, 'phone answered row omits (hinge: from row words').not.toContainText('(hinge:')
+      const phoneHingeBox = await phoneHingeRow.locator('.list-item').evaluate(row => {
+        const el = row.querySelector('mark.score.hinge') as HTMLElement
+        const rr = row.getBoundingClientRect()
+        const hr = el.getBoundingClientRect()
+        return { fits: hr.width > 0 && hr.height > 0 && hr.left >= rr.left - 0.5 && hr.right <= rr.right + 0.5, clipped: el.scrollWidth > el.clientWidth + 1 }
+      })
+      expect(phoneHingeBox, 'phone hinge mark fits unclipped inside row').toEqual({ fits: true, clipped: false })
+      const phone2IdHinge = (await page.evaluate(() => window._item('#bl_phone_2', true)?.id ?? null))!
+      await phoneResetTarget('#bl_phone_2', phone2IdHinge)
+      await phoneHingeRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
+      await phoneHingeMark.tap({ timeout: 5_000 })
+      await phoneWaitSelected('#bl_phone_hinge', phoneHingeId, 'real .tap() on phone hinge mark selects #bl_phone_hinge')
+      await expect.poll(
+        () => page.evaluate(id => {
+          const target = document.querySelector('.container.target') as HTMLElement | null
+          if (!target || target.getAttribute('data-item-id') !== id) return null
+          const sel = target.getAttribute('data-selection') ?? ''
+          const [s, e] = sel.split(',').map(Number)
+          const raw = (window._item('#bl_phone_hinge', true) as any)?.text ?? ''
+          const p = document.querySelector(`#super-container-${id} .item > .content > p`) as HTMLElement | null
+          if (!p) return null
+          const r = p.getBoundingClientRect()
+          const text = (p.textContent ?? '').replace(/\s+/g, ' ').trim()
+          return {
+            slice: Number.isFinite(s) && Number.isFinite(e) ? raw.slice(s, e) : null,
+            hasFullLine: text === 'bl_phone_hinge todo Permit approved (hinge:0.69)',
+            inView: r.width > 0 && r.height > 0 && r.left >= -0.5 && r.right <= window.innerWidth + 0.5 && r.top >= 0 && r.bottom <= window.innerHeight + 0.5,
+          }
+        }, phoneHingeId),
+        { message: 'real .tap() on phone hinge mark selects raw suffix line in view', timeout: 5_000 },
+      ).toEqual({ slice: phoneHingeRawSlice, hasFullLine: true, inView: true })
+      await phoneHingeRow.evaluate(el => el.scrollIntoView({ block: 'center' }))
+      await phoneHingeRow.locator('mark', { hasText: /^#todo$/ }).tap({ timeout: 5_000 })
+      await expect.poll(phoneBoxNow, { message: 'real .tap() on #todo tag keeps tag action on phone hinge row', timeout: 5_000 }).toBe('#todo')
+    } finally {
+      phoneHingeRefusedDeletes = await cleanupFixtures(page, [phoneHingeId], phoneHingeCreatedIds, 'phone hinge fixture and store')
+    }
+    expect(phoneHingeRefusedDeletes, 'no server-side cleanup delete refused for phone hinge fixture').toBe(0)
 
     // Maximum 10-button selection on phone (belled saved todo + history + second window peer):
     // 10 buttons (406 px) exceed 390 px and 375 px viewports, so `dnd` drops first while all 9

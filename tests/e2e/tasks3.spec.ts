@@ -2745,9 +2745,92 @@ test('scored todos show tinted row pills, omit score from row words, split snooz
       await waitSelectedZeroSource()
     }
 
+    // Someday answered question `(hinge:N)` between the live ask and invalid states (suffix text
+    // so stripping is observable): moves from first (ask) to after all dated peers (ordinary
+    // Someday), stays once at end of mixed, paints one visible `mark.score.hinge` (`Ans 0.69`, then
+    // `Ans 0.00`), keeps raw selection and time-only target badge, then leaves scored on invalidation
+    const zeroHingeSuffix = '#sc_zero #todo Permit approved (hinge:0.69)'
+    const zeroHingeRawLine = '#todo Permit approved (hinge:0.69)'
+    const zeroHingeZeroSuffix = '#sc_zero #todo Permit approved (hinge:0)'
+    const zeroBadHingeSuffix = '#sc_zero #todo Permit approved (hinge:0.69,turns:yes)'
+    const hingeLabel = (v: string) =>
+      `Answered. Changing one answer moved the decision gap by up to ${v} points in the scenarios tested, rounded.`
+    await writeRemoteZero(zeroHingeSuffix)
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'Someday answered #sc_zero moves from first to after all dated peers in scored:true', timeout: 15_000 }).toEqual([negId, targetId, posId, zeroId])
+    await expect.poll(() => rowIdsOf(snzUnscoredWidget), { message: 'Someday answered #sc_zero stays out of scored:false', timeout: 15_000 }).toEqual([unscSnzId])
+    await expect.poll(() => rowIdsOf(snzAllWidget).then(ids => [ids.filter(i => i === zeroId).length, ids[ids.length - 1]]), { message: 'Someday answered #sc_zero stays once at end of mixed', timeout: 15_000 }).toEqual([1, zeroId])
+    for (const w of [snzScoredWidget, snzAllWidget]) {
+      const ageMark = w.locator(`.list-item-container[data-id="${zeroId}"] mark.age`)
+      await expect(ageMark).toBeVisible()
+      await expect(ageMark).toHaveText('∞')
+      await expect(ageMark).toHaveAttribute('title', 'someday')
+      await expect(ageMark).toHaveAttribute('role', 'img')
+      await expect(ageMark).toHaveAccessibleName('someday')
+      const pills = w.locator(`.list-item-container[data-id="${zeroId}"] mark.score`)
+      await expect(pills, 'answered row renders one .score mark in both copies').toHaveCount(1)
+      const hingePill = pills.nth(0)
+      await expect(hingePill).toHaveClass(/\bhinge\b/)
+      await expect(hingePill).toBeVisible()
+      await expect(hingePill).toHaveText('Ans 0.69')
+      await expect(hingePill).toHaveAttribute('role', 'img')
+      await expect(hingePill).toHaveAttribute('title', hingeLabel('0.69'))
+      await expect(hingePill).toHaveAccessibleName(hingeLabel('0.69'))
+      const boxAndWords = await w.locator(`.list-item-container[data-id="${zeroId}"] .list-item`).evaluate(row => {
+        const el = row.querySelector('mark.score.hinge') as HTMLElement
+        const rr = row.getBoundingClientRect()
+        const hr = el.getBoundingClientRect()
+        const cs = getComputedStyle(el)
+        return {
+          fits: hr.width > 0 && hr.height > 0 && hr.left >= rr.left - 0.5 && hr.right <= rr.right + 0.5,
+          clipped: el.scrollWidth > el.clientWidth + 1,
+          ellipsis: cs.textOverflow === 'ellipsis' && cs.overflowX === 'clip',
+          text: (row.textContent ?? '').replace(/\s+/g, ' '),
+        }
+      })
+      expect(boxAndWords.fits, `hinge mark box fits inside row: ${JSON.stringify(boxAndWords)}`).toBe(true)
+      expect(boxAndWords.clipped, `Ans 0.69 not clipped: ${JSON.stringify(boxAndWords)}`).toBe(false)
+      expect(boxAndWords.ellipsis, `hinge mark joins pull 10.1ch clip/ellipsis rule: ${JSON.stringify(boxAndWords)}`).toBe(true)
+      expect(boxAndWords.text).toContain('Permit approved')
+      expect(boxAndWords.text).not.toMatch(/hinge:/)
+    }
+    for (const copy of [snzScoredWidget, snzAllWidget]) {
+      await resetToQuoted()
+      await rowMark(zeroId, 'mark.score.hinge', copy).click()
+      await waitSelectedTarget('#sc_zero', zeroId)
+      const picked = await page.evaluate(() => {
+        const sel = document.querySelector('.container.target')?.getAttribute('data-selection') ?? ''
+        const [s, e] = sel.split(',').map(Number)
+        const raw = (window._item('#sc_zero', true) as any)?.text ?? ''
+        return { raw, slice: Number.isFinite(s) && Number.isFinite(e) ? raw.slice(s, e) : null }
+      })
+      expect(picked, 'clicking hinge mark selects raw suffix source while keeping raw group intact').toEqual({
+        raw: zeroHingeSuffix,
+        slice: zeroHingeRawLine,
+      })
+    }
+    await writeRemoteZero(zeroHingeZeroSuffix)
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'Someday zero answer #sc_zero stays after dated peers in scored:true', timeout: 15_000 }).toEqual([negId, targetId, posId, zeroId])
+    for (const w of [snzScoredWidget, snzAllWidget]) {
+      const hingePill = w.locator(`.list-item-container[data-id="${zeroId}"] mark.score.hinge`)
+      await expect(hingePill).toBeVisible()
+      await expect(hingePill).toHaveText('Ans 0.00')
+      await expect(hingePill).toHaveAttribute('title', hingeLabel('0.00'))
+      await expect(hingePill).toHaveAccessibleName(hingeLabel('0.00'))
+      await expect(w.locator(`.list-item-container[data-id="${zeroId}"] .list-item`)).not.toContainText('hinge:')
+    }
     await userSet(page, `#sc_zero id:${belowId}`)
     await expect(page.locator(`#super-container-${zeroId}`)).toBeVisible({ timeout: 15_000 })
     await expect(page.locator(`#super-container-${belowId}`)).toBeVisible({ timeout: 15_000 })
+    await expect(zeroMeta, 'Someday answered #sc_zero target status line stays word someday (no mirror)').toHaveText('someday', { timeout: 15_000 })
+    await expect(zeroMeta).toHaveAttribute('title', 'someday')
+    await writeRemoteZero(zeroBadHingeSuffix)
+    await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'invalid hinge #sc_zero leaves scored:true live', timeout: 15_000 }).toEqual([negId, targetId, posId])
+    await expect.poll(() => rowIdsOf(snzUnscoredWidget), { message: 'invalid hinge #sc_zero returns to scored:false live', timeout: 15_000 }).toEqual([unscSnzId, zeroId])
+    await expect.poll(() => rowIdsOf(snzAllWidget).then(ids => [ids.filter(i => i === zeroId).length, ids[ids.length - 1]]), { message: 'invalid hinge #sc_zero stays once at end of mixed', timeout: 15_000 }).toEqual([1, zeroId])
+    for (const w of [snzUnscoredWidget, snzAllWidget]) {
+      await expect(w.locator(`.list-item-container[data-id="${zeroId}"] mark.score`), 'invalid hinge drops score mark').toHaveCount(0)
+      await expect(w.locator(`.list-item-container[data-id="${zeroId}"] .list-item`), 'invalid hinge stays literal in suffix row words').toContainText('(hinge:0.69,turns:yes)')
+    }
     await writeRemoteZero(zeroBadPrefix)
     await expect.poll(() => rowIdsOf(snzScoredWidget), { message: 'malformed ask #sc_zero leaves scored:true live', timeout: 15_000 }).toEqual([negId, targetId, posId])
     await expect.poll(() => rowIdsOf(snzUnscoredWidget), { message: 'malformed ask #sc_zero returns to scored:false live', timeout: 15_000 }).toEqual([unscSnzId, zeroId])
