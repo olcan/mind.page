@@ -4159,7 +4159,8 @@
     font-size: 110%;
     font-weight: 600;
   }
-  .item > :global(.menu p a),
+  /* (.content.: keep all four 2px margins over .content :first-child / :last-child below) */
+  .item > :global(.content.menu p a),
   .item > :global(.menu p mark:not(.hidden, .child-tag)) {
     flex: 1 1 auto;
     display: flex;
