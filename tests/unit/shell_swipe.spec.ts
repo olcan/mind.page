@@ -13,6 +13,7 @@ import {
   type SwipeCueView,
   type SwipeDirection,
   type SwipeInput,
+  type SwipeKind,
   type SwipeObserver,
   type SwipeReason,
   type SwipeState,
@@ -1210,6 +1211,7 @@ function makeDiagEnv(opts: {
   onReveal?: () => void
   onCommit?: () => void
   useRouteRefusal?: boolean
+  getRouteRefusal?: (kind?: SwipeKind) => RouteSwipeRefusal | null
 } = {}) {
   let clock = 10_000
   let styleReads = 0
@@ -1218,6 +1220,8 @@ function makeDiagEnv(opts: {
   let tokenReads = 0
   let nowCalls = 0
   let routeWhy: RouteSwipeRefusal | null = null
+  let routeRefusalFn = opts.getRouteRefusal ?? null
+  const routeRefusalKinds: Array<SwipeKind | undefined> = []
   let canSwipeFlag = true
   let token = 'owner\x00k1\x001\x000\x001\x000\x00https://olcan.com/'
   let selCollapsed = true
@@ -1325,9 +1329,10 @@ function makeDiagEnv(opts: {
     onReset: w => { lines.push(w) },
     onDispatch: (_p, w) => { lines.push(w) },
   }
-  const readRouteRefusal = (): RouteSwipeRefusal | null => {
+  const readRouteRefusal = (kind?: SwipeKind): RouteSwipeRefusal | null => {
     routeRefusalCalls++
-    return routeWhy
+    routeRefusalKinds.push(kind)
+    return routeRefusalFn ? routeRefusalFn(kind) : routeWhy
   }
   const ctrl = createShellSwipeController({
     win: win as unknown as Window,
@@ -1386,6 +1391,9 @@ function makeDiagEnv(opts: {
     resetEntriesCalls: () => { entriesCalls = 0 },
     getRouteRefusalCalls: () => routeRefusalCalls,
     resetRouteRefusalCalls: () => { routeRefusalCalls = 0 },
+    setRouteRefusal: (fn: ((kind?: SwipeKind) => RouteSwipeRefusal | null) | null) => { routeRefusalFn = fn },
+    getRouteRefusalKinds: () => [...routeRefusalKinds],
+    resetRouteRefusalKinds: () => { routeRefusalKinds.length = 0 },
     getTokenReads: () => tokenReads,
     resetTokenReads: () => { tokenReads = 0 },
     getNowCalls: () => nowCalls,
@@ -4937,7 +4945,7 @@ test('edge targets: singles exclude todoer list, lit line, watched mark, tap-onl
 function makeRealAncestryTodoEnv(opts: {
   watch?: boolean
   cue?: SwipeCueView | null
-  getRouteRefusal?: () => RouteSwipeRefusal | null
+  getRouteRefusal?: (kind?: SwipeKind) => RouteSwipeRefusal | null
   canSwipe?: () => boolean
   holdTraverse?: boolean
 } = {}) {
@@ -7430,6 +7438,424 @@ test('swipe hold: post-reveal timer failure on expiry hides cue and leaves gestu
         traversed: ['k0'], commits: 1, visible: false,
       })
       p.e.ctrl.destroy()
+    }
+  })
+})
+
+test('route refusal kind: passes pair, single, and undefined through admission, promotion, split, release, direct traverse, and late vetoes', async () => {
+  await withFakeElement(async () => {
+    const startSplitPair = (p: ReturnType<typeof makeCuePair>, x0 = 150) => {
+      const t0 = p.e.getClock()
+      const a0 = p.e.mkTouch(1, x0, 200, p.e.elA)
+      const b0 = p.e.mkTouch(2, x0, 260, p.e.elB)
+      p.emit('touchstart', [a0, b0], [a0], t0)
+      p.emit('touchstart', [a0, b0], [b0], t0)
+      return { x0 }
+    }
+    const endSplitPair = async (p: ReturnType<typeof makeCuePair>, x0: number, dx: number) => {
+      p.e.advance(20)
+      const tEnd = p.e.getClock()
+      const a1 = p.e.mkTouch(1, x0 + dx, 200, p.e.elA)
+      const b1 = p.e.mkTouch(2, x0 + dx, 260, p.e.elB)
+      p.emit('touchend', [], [a1], tEnd)
+      p.emit('touchend', [], [b1], tEnd)
+      await p.e.flush()
+    }
+
+    type RouteState = { editing: boolean; composing: boolean; mindboxDraft: boolean }
+    const makeModelRoute = (state: RouteState) => (kind?: SwipeKind): RouteSwipeRefusal | null => {
+      if (state.composing) return 'route_draft'
+      if (kind !== 'pair' && state.editing) return 'route_draft'
+      if (state.mindboxDraft) return 'route_draft'
+      return null
+    }
+
+    // 1. Exact kind sequence across admission, promotion, split, release, and direct command
+    type KindRow = {
+      name: string
+      initial?: Partial<RouteState>
+      run: (p: ReturnType<typeof makeCuePair>, state: RouteState) => Promise<void> | void
+      kinds: Array<SwipeKind | undefined>
+      traversed: string[]
+      cancelText?: string | null
+      lastLine?: string
+    }
+    const kindRows: KindRow[] = [
+      {
+        name: 'simultaneous pair passes pair at admission and dispatch',
+        run: async p => {
+          p.start(150, 1, 2)
+          p.move(35)
+          await p.end(80)
+        },
+        kinds: ['pair', 'pair'],
+        traversed: ['k0'],
+      },
+      {
+        name: 'staggered pair lift passes pair at admission and dispatch',
+        run: async p => {
+          p.start(150, 1, 2)
+          p.move(35)
+          p.move(80)
+          p.e.advance(20)
+          const [a, b] = p.pair(80)
+          p.emit('touchend', [b], [a])
+          p.e.advance(20)
+          p.emit('touchend', [], [b])
+          await p.e.flush()
+        },
+        kinds: ['pair', 'pair'],
+        traversed: ['k0'],
+      },
+      {
+        name: 'split 2/1 pair start and end pass pair once at admission and once at dispatch',
+        run: async p => {
+          const { x0 } = startSplitPair(p, 150)
+          p.e.advance(20)
+          p.emit('touchmove', [p.e.mkTouch(1, x0 + 35, 200, p.e.elA), p.e.mkTouch(2, x0 + 35, 260, p.e.elB)])
+          await endSplitPair(p, x0, 80)
+        },
+        kinds: ['pair', 'pair'],
+        traversed: ['k0'],
+      },
+      {
+        name: 'central single promoted by early second finger skips single route check and uses pair',
+        run: async p => {
+          const a0 = p.e.mkTouch(1, 150, 200, p.e.elA)
+          p.emit('touchstart', [a0], [a0])
+          p.e.advance(20)
+          const b0 = p.e.mkTouch(2, 150, 260, p.e.elB)
+          p.emit('touchstart', [a0, b0], [b0])
+          p.e.advance(20)
+          p.emit('touchmove', [p.e.mkTouch(1, 185, 200, p.e.elA), p.e.mkTouch(2, 185, 260, p.e.elB)])
+          p.e.advance(20)
+          const a1 = p.e.mkTouch(1, 230, 200, p.e.elA)
+          const b1 = p.e.mkTouch(2, 230, 260, p.e.elB)
+          p.emit('touchend', [], [a1, b1])
+          await p.e.flush()
+        },
+        kinds: ['pair', 'pair'],
+        traversed: ['k0'],
+      },
+      {
+        name: 'edge single passes single at admission and dispatch (left Back)',
+        run: async p => {
+          const s = startEdgeCue(p, 10, 1)
+          moveEdgeCue(p, s, 35)
+          await endEdgeCue(p, s, 80)
+        },
+        kinds: ['single', 'single'],
+        traversed: ['k0'],
+      },
+      {
+        name: 'edge single passes single at admission and dispatch (right Forward)',
+        run: async p => {
+          const s = startEdgeCue(p, 380, 1)
+          moveEdgeCue(p, s, -35)
+          await endEdgeCue(p, s, -80)
+        },
+        kinds: ['single', 'single'],
+        traversed: ['k2'],
+      },
+      {
+        name: 'admitted edge single promoted by early second finger passes single then pair then pair',
+        run: async p => {
+          const a0 = p.e.mkTouch(1, 10, 200, p.e.elA)
+          p.emit('touchstart', [a0], [a0])
+          p.e.advance(20)
+          const b0 = p.e.mkTouch(2, 10, 260, p.e.elB)
+          p.emit('touchstart', [a0, b0], [b0])
+          p.e.advance(20)
+          p.emit('touchmove', [p.e.mkTouch(1, 45, 200, p.e.elA), p.e.mkTouch(2, 45, 260, p.e.elB)])
+          p.e.advance(20)
+          const a1 = p.e.mkTouch(1, 90, 200, p.e.elA)
+          const b1 = p.e.mkTouch(2, 90, 260, p.e.elB)
+          p.emit('touchend', [], [a1, b1])
+          await p.e.flush()
+        },
+        kinds: ['single', 'pair', 'pair'],
+        traversed: ['k0'],
+      },
+      {
+        name: 'direct ctrl.traverse passes undefined and stays conservative when an item editor is open',
+        initial: { editing: true },
+        run: async p => {
+          expect(p.e.ctrl.traverse(-1)).toBe(false)
+          await p.e.flush()
+        },
+        kinds: [undefined],
+        traversed: [],
+      },
+      {
+        name: 'direct ctrl.traverse passes undefined and traverses when idle',
+        run: async p => {
+          expect(p.e.ctrl.traverse(-1)).toBe(true)
+          await p.e.flush()
+        },
+        kinds: [undefined],
+        traversed: ['k0'],
+      },
+      {
+        name: 'open item editor blocks edge single silently at admission',
+        initial: { editing: true },
+        run: async p => {
+          const s = startEdgeCue(p, 10, 1)
+          moveEdgeCue(p, s, 35)
+          await endEdgeCue(p, s, 80)
+          expect(p.reveals, 'blocked single reveals no cue').toBe(0)
+        },
+        kinds: ['single'],
+        traversed: [],
+        cancelText: null,
+      },
+      {
+        name: 'open item editor admits split 2/1 pair start and end',
+        initial: { editing: true },
+        run: async p => {
+          const { x0 } = startSplitPair(p, 150)
+          p.e.advance(20)
+          p.emit('touchmove', [p.e.mkTouch(1, x0 + 35, 200, p.e.elA), p.e.mkTouch(2, x0 + 35, 260, p.e.elB)])
+          await endSplitPair(p, x0, 80)
+        },
+        kinds: ['pair', 'pair'],
+        traversed: ['k0'],
+      },
+      {
+        name: 'open item editor admits simultaneous pair Back and Forward',
+        initial: { editing: true },
+        run: async p => {
+          p.start(150, 1, 2)
+          p.move(35)
+          await p.end(80)
+          p.start(250, 3, 4)
+          p.move(-35)
+          await p.end(-80)
+        },
+        kinds: ['pair', 'pair', 'pair', 'pair'],
+        traversed: ['k0', 'k2'],
+      },
+      {
+        name: 'open item editor blocks edge first finger as single, then early second finger promotes to pair and traverses',
+        initial: { editing: true },
+        run: async p => {
+          const a0 = p.e.mkTouch(1, 10, 200, p.e.elA)
+          p.emit('touchstart', [a0], [a0])
+          p.e.advance(20)
+          const b0 = p.e.mkTouch(2, 10, 260, p.e.elB)
+          p.emit('touchstart', [a0, b0], [b0])
+          p.e.advance(20)
+          p.emit('touchmove', [p.e.mkTouch(1, 45, 200, p.e.elA), p.e.mkTouch(2, 45, 260, p.e.elB)])
+          p.e.advance(20)
+          const a1 = p.e.mkTouch(1, 90, 200, p.e.elA)
+          const b1 = p.e.mkTouch(2, 90, 260, p.e.elB)
+          p.emit('touchend', [], [a1, b1])
+          await p.e.flush()
+        },
+        kinds: ['single', 'pair', 'pair'],
+        traversed: ['k0'],
+      },
+      {
+        name: 'late veto: item editor opens during admitted edge single -> dispatch passes single and cancels with not ready',
+        run: async (p, state) => {
+          const s = startEdgeCue(p, 10, 1)
+          moveEdgeCue(p, s, 35)
+          state.editing = true
+          await endEdgeCue(p, s, 80)
+        },
+        kinds: ['single', 'single'],
+        traversed: [],
+        cancelText: 'not ready',
+        lastLine: 'route_draft',
+      },
+      {
+        name: 'promoted pair ignores late item editor opening before lift because detached kind is pair',
+        run: async (p, state) => {
+          const a0 = p.e.mkTouch(1, 10, 200, p.e.elA)
+          p.emit('touchstart', [a0], [a0])
+          p.e.advance(20)
+          const b0 = p.e.mkTouch(2, 10, 260, p.e.elB)
+          p.emit('touchstart', [a0, b0], [b0])
+          p.e.advance(20)
+          p.emit('touchmove', [p.e.mkTouch(1, 45, 200, p.e.elA), p.e.mkTouch(2, 45, 260, p.e.elB)])
+          state.editing = true
+          p.e.advance(20)
+          const a1 = p.e.mkTouch(1, 90, 200, p.e.elA)
+          const b1 = p.e.mkTouch(2, 90, 260, p.e.elB)
+          p.emit('touchend', [], [a1, b1])
+          await p.e.flush()
+        },
+        kinds: ['single', 'pair', 'pair'],
+        traversed: ['k0'],
+      },
+      {
+        name: 'late veto: item.composing during pair with open editor vetoes at dispatch with not ready',
+        initial: { editing: true },
+        run: async (p, state) => {
+          p.start(150, 1, 2)
+          p.move(35)
+          state.composing = true
+          await p.end(80)
+        },
+        kinds: ['pair', 'pair'],
+        traversed: [],
+        cancelText: 'not ready',
+        lastLine: 'route_draft',
+      },
+      {
+        name: 'late veto: MindBox draft during pair with open editor vetoes at dispatch with not ready',
+        initial: { editing: true },
+        run: async (p, state) => {
+          p.start(150, 1, 2)
+          p.move(35)
+          state.mindboxDraft = true
+          await p.end(80)
+        },
+        kinds: ['pair', 'pair'],
+        traversed: [],
+        cancelText: 'not ready',
+        lastLine: 'route_draft',
+      },
+      {
+        name: 'late veto: compositionstart event during pair with open editor cancels immediately with not ready',
+        initial: { editing: true },
+        run: async p => {
+          p.start(150, 1, 2)
+          p.move(35)
+          p.e.win.emit('compositionstart')
+          await p.end(80)
+          p.e.win.emit('compositionend')
+        },
+        kinds: ['pair'],
+        traversed: [],
+        cancelText: 'not ready',
+        lastLine: 'reset_comp',
+      },
+    ]
+
+    for (const row of kindRows) {
+      const state: RouteState = {
+        editing: row.initial?.editing ?? false,
+        composing: row.initial?.composing ?? false,
+        mindboxDraft: row.initial?.mindboxDraft ?? false,
+      }
+      const p = makeCuePair({
+        obs: true,
+        getRouteRefusal: makeModelRoute(state),
+      })
+      await row.run(p, state)
+      expect(p.e.getRouteRefusalKinds(), `${row.name}: kinds`).toEqual(row.kinds)
+      expect(p.e.traversed, `${row.name}: traversed`).toEqual(row.traversed)
+      if (row.cancelText !== undefined) {
+        expect(p.cancels.at(-1)?.text ?? null, `${row.name}: cancel text`).toBe(row.cancelText)
+      }
+      if (row.lastLine !== undefined) {
+        expect(p.e.lines.at(-1), `${row.name}: observer reason`).toBe(row.lastLine)
+      }
+      p.e.ctrl.destroy()
+    }
+
+    // 2. Focused item editor textarea: collapsed caret succeeds with zero blur calls; selection vetoes at start and dispatch
+    {
+      const state: RouteState = { editing: true, composing: false, mindboxDraft: false }
+      const p = makeCuePair({ obs: true, getRouteRefusal: makeModelRoute(state) })
+      let blurCalls = 0
+      const itemTextarea = {
+        tagName: 'TEXTAREA',
+        selectionStart: 4,
+        selectionEnd: 4,
+        blur: () => {
+          blurCalls++
+        },
+      }
+      ;(p.e.doc as unknown as { activeElement: unknown }).activeElement = itemTextarea
+      p.start(150, 1, 2)
+      p.move(35)
+      await p.end(80)
+      expect(p.e.traversed, 'focused item textarea with collapsed caret traverses on pair').toEqual(['k0'])
+      expect(blurCalls, 'recognizer never blurs focused item textarea').toBe(0)
+
+      itemTextarea.selectionStart = 1
+      itemTextarea.selectionEnd = 4
+      p.start(150, 3, 4)
+      p.move(35)
+      await p.end(80)
+      expect(p.e.traversed, 'focused item textarea with non-collapsed selection blocked at admission').toEqual(['k0'])
+
+      itemTextarea.selectionStart = 4
+      itemTextarea.selectionEnd = 4
+      p.start(150, 5, 6)
+      p.move(35)
+      itemTextarea.selectionStart = 0
+      itemTextarea.selectionEnd = 3
+      await p.end(80)
+      expect(p.e.traversed, 'focused item textarea selection at dispatch blocked').toEqual(['k0'])
+      expect(p.cancels.at(-1)?.text, 'selection at dispatch cancels with not ready').toBe('not ready')
+      p.e.ctrl.destroy()
+    }
+
+    // 3. Todoer cooperating row with open item editor: single stays blocked with zero hook calls, early pair traverses with zero hook calls, and textarea/.editor contact refuses
+    {
+      let editing = true
+      let composing = false
+      const routeKinds: Array<SwipeKind | undefined> = []
+      const e = makeRealAncestryTodoEnv({
+        watch: true,
+        getRouteRefusal: kind => {
+          routeKinds.push(kind)
+          return composing || (kind !== 'pair' && editing) ? 'route_draft' : null
+        },
+      })
+      let hookCalls = 0
+      const coop = e.makeTodoList(null, () => {
+        hookCalls++
+        return true
+      })
+      const editorBox = e.makeEl({ tag: 'div', classes: ['editor'] })
+      const editorTextarea = e.makeEl({ tag: 'textarea', parent: editorBox })
+      const editMenu = e.makeEl({ tag: 'div', classes: ['edit-menu'] })
+      const prose = e.makeEl({ tag: 'p' })
+
+      // Single left-edge stroke on cooperating Todoer row while item editor is open -> 0 hook calls, 0 traversals
+      e.edgeSwipe(coop.span, 'left')
+      await e.flush()
+      expect(hookCalls, 'open editor blocks single before _todoer_yield_edge').toBe(0)
+      expect(routeKinds, 'single check saw single kind').toEqual(['single'])
+      expect(e.traversed, 'single did not traverse with open editor').toEqual([])
+
+      // Early second finger promotes to pair -> 0 hook calls, 1 Back traversal
+      routeKinds.length = 0
+      e.edgeStaggeredPair(coop.span, prose)
+      await e.flush()
+      expect(hookCalls, 'promoted pair on cooperating row makes 0 hook calls').toBe(0)
+      expect(routeKinds, 'promoted pair saw single then pair then pair').toEqual(['single', 'pair', 'pair'])
+      expect(e.traversed, 'promoted pair traverses Back with open editor').toEqual(['k0'])
+
+      // Pair with either contact on textarea, .editor, or .edit-menu stays refused
+      for (const badTarget of [editorTextarea, editorBox, editMenu]) {
+        const before = e.traversed.length
+        const a0 = e.mkTouch(1, 120, 200, prose)
+        const b0 = e.mkTouch(2, 120, 260, badTarget)
+        e.win.emit('touchstart', { isTrusted: true, timeStamp: e.getClock(), touches: [a0, b0], changedTouches: [a0, b0] })
+        e.advance(40)
+        const a1 = e.mkTouch(1, 200, 200, prose)
+        const b1 = e.mkTouch(2, 200, 260, badTarget)
+        e.win.emit('touchmove', { isTrusted: true, timeStamp: e.getClock(), touches: [a1, b1] })
+        e.advance(20)
+        e.win.emit('touchend', { isTrusted: true, timeStamp: e.getClock(), touches: [], changedTouches: [a1, b1] })
+        await e.flush()
+        expect(e.traversed.length, 'editor/textarea/edit-menu contact refuses pair').toBe(before)
+      }
+
+      // Positive control: once editing is false, left-edge stroke on cooperating row calls hook once and traverses
+      editing = false
+      composing = false
+      routeKinds.length = 0
+      e.edgeSwipe(coop.span, 'left')
+      await e.flush()
+      expect(hookCalls, 'idle single on cooperating row calls _todoer_yield_edge once').toBe(1)
+      expect(routeKinds, 'idle single saw single at start and dispatch').toEqual(['single', 'single'])
+      expect(e.traversed, 'idle single traverses Back').toEqual(['k0', 'k0'])
+      e.ctrl.destroy()
     }
   })
 })

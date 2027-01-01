@@ -25,6 +25,93 @@ import {
 } from './helpers.js'
 import { focusMindbox, focusMindboxInPlace, mindbox, savedId, settled, userSet, visible } from './editor_helpers.js'
 
+// Shared inert-frame policy audit (design §2.2a and wiki_links 2.7 / B1): checks allowed
+// elements, zero `on*` handler attributes, ordinary http(s)/mailto links, and that every
+// `data-wiki-link` anchor matches ONLY the exact form permitted by `(window._wiki_links,
+// window._wiki_link_policy)` (editor link, configured web fallback with `target="_blank"` and
+// `rel="noopener"`, or unavailable link with `data-wiki-link-action="unavailable"` and no
+// target/rel). Used by all inert-frame audit rows so none drifts or accepts wider shapes.
+const countFrameViolations = (page: Page, label: string, insideContent = true) =>
+  page.evaluate(
+    ({ name, inContent }) => {
+      const elem = window._item(name, true)?.elem
+      const root = inContent ? elem?.querySelector('.content') : elem
+      if (!root) return 0
+      const allowed = [
+        'DIV', 'P', 'PRE', 'CODE', 'SPAN', 'A', 'UL', 'OL', 'LI', 'BLOCKQUOTE',
+        'EM', 'STRONG', 'DEL', 'HR', 'BR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+        'TABLE', 'THEAD', 'TBODY', 'TR', 'TH', 'TD',
+      ]
+      const config = (window as any)._wiki_links
+      const policy = (window as any)._wiki_link_policy
+      const scheme = typeof config?.url == 'string' ? config.url.trim().toLowerCase() : ''
+      const fallbackActive = Boolean(
+        policy?.mobileDevice && (scheme.startsWith('vscode://') || scheme.startsWith('vscode-insiders://'))
+      )
+      return [...root.querySelectorAll('.vault-result *')].filter(el => {
+        if (!allowed.includes(el.tagName)) return true
+        if ([...el.attributes].some(a => a.name.toLowerCase().startsWith('on'))) return true
+        if (el.tagName != 'A') return false
+        if (el.hasAttribute('data-wiki-link')) {
+          if (!config || typeof config.url != 'string') return true
+          const href = el.getAttribute('href') ?? ''
+          const title = el.getAttribute('title') ?? ''
+          if (!href || !title) return true
+          const sig = [...el.attributes].map(a => a.name.toLowerCase()).sort().join(',')
+          const [head, tail] = config.url.split('{link}')
+          const editorHrefOk =
+            tail === undefined
+              ? href.startsWith(head + '?path=')
+              : href.startsWith(head) &&
+                href.endsWith(tail) &&
+                /^[A-Za-z0-9_-]+$/.test(href.slice(head.length, href.length - tail.length))
+          let webHrefOk = false
+          if (typeof config.web == 'string' && config.web.includes('{path}')) {
+            const parts = config.web.split('{path}')
+            if (
+              parts.length === 2 &&
+              /^https:\/\//i.test(parts[0]) &&
+              href.startsWith(parts[0]) &&
+              href.endsWith(parts[1])
+            ) {
+              const mid = href.slice(parts[0].length, href.length - parts[1].length)
+              const segs = mid.split('/')
+              if (
+                mid.length > 0 &&
+                !/[?#\s\\]/.test(mid) &&
+                segs.every(s => s !== '' && s !== '.' && s !== '..')
+              ) {
+                try {
+                  const expected = new URL(config.web.replace('{path}', 'wikilinkplaceholder'))
+                  const actual = new URL(href)
+                  const prefix = expected.pathname.slice(0, expected.pathname.indexOf('wikilinkplaceholder'))
+                  webHrefOk =
+                    actual.protocol === 'https:' &&
+                    actual.origin === expected.origin &&
+                    actual.pathname.startsWith(prefix) &&
+                    !actual.username &&
+                    !actual.password &&
+                    !actual.search &&
+                    !actual.hash
+                } catch {
+                  webHrefOk = false
+                }
+              }
+            }
+          }
+          if (!fallbackActive) return !(sig === 'data-wiki-link,href,title' && editorHrefOk)
+          if (sig === 'data-wiki-link,href,rel,target,title')
+            return !(webHrefOk && el.getAttribute('target') === '_blank' && el.getAttribute('rel') === 'noopener')
+          if (sig === 'data-wiki-link,data-wiki-link-action,href,title')
+            return !(el.getAttribute('data-wiki-link-action') === 'unavailable' && editorHrefOk)
+          return true
+        }
+        return !/^(?:https?|mailto):/i.test(el.getAttribute('href') ?? '')
+      }).length
+    },
+    { name: label, inContent: insideContent }
+  )
+
 test('a canonical reply renders as inert markdown: structure, admitted links, literal grammar', async ({ page }) => {
   // design §2.2a amended 2026-09-05 (owner): the dead frame shows the decoded body as Markdown
   // STRUCTURE under the vault renderer's policy (src/inert_markdown.ts), assigned by innerHTML;
@@ -4007,37 +4094,15 @@ test('inert regions render dead: valid decoded text and malformed candidates', a
   )
   await page.evaluate(() => void (location.hash = '#e2e_vault_valid'))
   await expect.poll(() => page.evaluate(() => !!window._item('#e2e_vault_valid', true)?.elem), { timeout: 15_000 }).toBe(true)
-  const state = (name: string) =>
-    page.evaluate(name => {
+  const state = async (name: string) => ({
+    frameViolations: await countFrameViolations(page, name, false),
+    ...(await page.evaluate(name => {
       const item = window._item(name, true) as any
       return {
         pwned: (window as any)._pwned ?? null,
         runnable: !!item?.runnable,
         tags: (item?.tags ?? []).join(' '),
         rendered: item?.elem?.querySelector('.content')?.textContent ?? '',
-        // the dead frame holds the inert-markdown policy's html only (design §2.2a, amended
-        // 2026-09-05): every element is one the policy emits, none carries an event-handler
-        // attribute, and no anchor has a non-http(s)/mailto destination -- any other element or
-        // attribute means decoded bytes reached the html grammar
-        frameViolations: [...(item?.elem?.querySelectorAll('.vault-result *') ?? [])].filter(el => {
-          const allowed = ['DIV', 'P', 'PRE', 'CODE', 'SPAN', 'A', 'UL', 'OL', 'LI', 'BLOCKQUOTE', 'EM', 'STRONG', 'DEL', 'HR', 'BR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TABLE', 'THEAD', 'TBODY', 'TR', 'TH', 'TD']
-          if (!allowed.includes(el.tagName)) return true
-          if ([...el.attributes].some(a => a.name.startsWith('on'))) return true
-          if (el.tagName != 'A') return false
-          // the wiki links exception (design wiki_links 2.7): the app-built anchor under the
-          // setting, its href the configured handler's query, no target or rel
-          if (el.hasAttribute('data-wiki-link')) {
-            const config = (window as any)._wiki_links
-            // its href is the app's own under the setting: the url with `{link}` replaced by
-            // base64url text and nothing after it, else `url?path=`
-            const href = el.getAttribute('href') ?? ''
-            const [head, tail] = String(config?.url).split('{link}')
-            const packed = href.startsWith(head) && href.endsWith(tail ?? '') && /^[A-Za-z0-9_-]+$/.test(href.slice(head.length, href.length - (tail ?? '').length))
-            const built = tail === undefined ? href.startsWith(head + '?path=') : packed
-            return !config || !built || el.hasAttribute('target') || el.hasAttribute('rel')
-          }
-          return !/^(?:https?|mailto):/i.test(el.getAttribute('href') ?? '')
-        }).length,
         frameText: item?.elem?.querySelector('.vault-result')?.textContent ?? '',
         frameChildren: item?.elem?.querySelector('.vault-result')?.children.length ?? -1,
         frameRendered: item?.elem?.querySelector('.vault-result')?.hasAttribute('data-inert-rendered') ?? null,
@@ -4051,7 +4116,8 @@ test('inert regions render dead: valid decoded text and malformed candidates', a
         messages:
           (window.__items.find(entry => entry.labelText == name) as any)?.lctext?.match(/<<user>>/g)?.length ?? 0,
       }
-    }, name)
+    }, name)),
+  })
   const valid = await state('#e2e_vault_valid')
   expect(valid.pwned, 'no macro/script/handler/link executed').toBeNull()
   expect(valid.runnable, 'decoded input block did not make the item runnable').toBe(false)
@@ -4150,45 +4216,26 @@ test('inert regions render dead: valid decoded text and malformed candidates', a
     await page.evaluate(text => void window._create(text), `${hashName}\n${rc.lines.join('\n')}`)
     await page.evaluate(name => void (location.hash = name), hashName)
     await expect.poll(() => page.evaluate(name => !!window._item(name, true)?.elem, hashName), { timeout: 15_000 }).toBe(true)
-    const r = await page.evaluate(name => {
-      const content = window._item(name, true)?.elem?.querySelector('.content') as HTMLElement
-      return {
-        rendered: content?.textContent ?? '',
-        frames: [...(content?.querySelectorAll('.vault-result') ?? [])].length,
-        // THE §1 invariant: a dead-frame element must NEVER sit inside a code block (that
-        // is exactly what Marked would escape as markup), and no code text may contain the
-        // injected class name
-        framesInCode: [...(content?.querySelectorAll('pre code .vault-result') ?? [])].length,
-        codeText: [...(content?.querySelectorAll('pre code') ?? [])].map(c => c.textContent).join(''),
-        // candidate bytes never create candidate-supplied elements/attributes (review 183 §1.3):
-        // the frame's children are the inert-markdown policy's html only (design §2.2a, amended
-        // 2026-09-05): allowed elements, no handler attributes, no non-http(s)/mailto anchor
-        frameViolations: [...(content?.querySelectorAll('.vault-result *') ?? [])].filter(el => {
-          const allowed = ['DIV', 'P', 'PRE', 'CODE', 'SPAN', 'A', 'UL', 'OL', 'LI', 'BLOCKQUOTE', 'EM', 'STRONG', 'DEL', 'HR', 'BR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TABLE', 'THEAD', 'TBODY', 'TR', 'TH', 'TD']
-          if (!allowed.includes(el.tagName)) return true
-          if ([...el.attributes].some(a => a.name.startsWith('on'))) return true
-          if (el.tagName != 'A') return false
-          // the wiki links exception (design wiki_links 2.7): the app-built anchor under the
-          // setting, its href the configured handler's query, no target or rel
-          if (el.hasAttribute('data-wiki-link')) {
-            const config = (window as any)._wiki_links
-            // its href is the app's own under the setting: the url with `{link}` replaced by
-            // base64url text and nothing after it, else `url?path=`
-            const href = el.getAttribute('href') ?? ''
-            const [head, tail] = String(config?.url).split('{link}')
-            const packed = href.startsWith(head) && href.endsWith(tail ?? '') && /^[A-Za-z0-9_-]+$/.test(href.slice(head.length, href.length - (tail ?? '').length))
-            const built = tail === undefined ? href.startsWith(head + '?path=') : packed
-            return !config || !built || el.hasAttribute('target') || el.hasAttribute('rel')
-          }
-          return !/^(?:https?|mailto):/i.test(el.getAttribute('href') ?? '')
-        }).length,
-        // review 186 §4.1: a marker must never survive into a URL attribute (raw or
-        // percent-encoded -- the ascii 'vault_result_v1:' substring survives encodeURI)
-        markerUrls: [...(content?.querySelectorAll('img, a') ?? [])].filter(el =>
-          ((el.getAttribute('src') ?? '') + (el.getAttribute('href') ?? '')).includes('vault_result_v1')
-        ).length,
-      }
-    }, hashName)
+    const r = {
+      frameViolations: await countFrameViolations(page, hashName, true),
+      ...(await page.evaluate(name => {
+        const content = window._item(name, true)?.elem?.querySelector('.content') as HTMLElement
+        return {
+          rendered: content?.textContent ?? '',
+          frames: [...(content?.querySelectorAll('.vault-result') ?? [])].length,
+          // THE §1 invariant: a dead-frame element must NEVER sit inside a code block (that
+          // is exactly what Marked would escape as markup), and no code text may contain the
+          // injected class name
+          framesInCode: [...(content?.querySelectorAll('pre code .vault-result') ?? [])].length,
+          codeText: [...(content?.querySelectorAll('pre code') ?? [])].map(c => c.textContent).join(''),
+          // review 186 §4.1: a marker must never survive into a URL attribute (raw or
+          // percent-encoded -- the ascii 'vault_result_v1:' substring survives encodeURI)
+          markerUrls: [...(content?.querySelectorAll('img, a') ?? [])].filter(el =>
+            ((el.getAttribute('src') ?? '') + (el.getAttribute('href') ?? '')).includes('vault_result_v1')
+          ).length,
+        }
+      }, hashName)),
+    }
     // invariants that hold for EVERY placement Marked chooses (review 182 §1):
     expect(r.rendered, `${rc.name}: no marker leaks into rendered text`).not.toContain('vault_result_v1:')
     expect(r.framesInCode, `${rc.name}: no dead-frame element inside a code block`).toBe(0)
@@ -4730,8 +4777,9 @@ test('wiki links: the owner text and the inert frame link under the setting, on,
     await expect.poll(() => page.evaluate(name => !!window._item(name, true)?.elem?.querySelector('.content'), name), { timeout: 15_000 }).toBe(true)
   }
   // the anchors of an item's content (a frame's included) and the text of the content
-  const state = (name: string) =>
-    page.evaluate(name => {
+  const state = async (name: string) => ({
+    frameViolations: await countFrameViolations(page, name, true),
+    ...(await page.evaluate(name => {
       const content = window._item(name, true)?.elem?.querySelector('.content') as HTMLElement
       return {
         text: content?.textContent ?? '',
@@ -4745,26 +4793,9 @@ test('wiki links: the owner text and the inert frame link under the setting, on,
         })),
         marks: [...(content?.querySelectorAll('a[data-wiki-link] mark') ?? [])].length,
         code: [...(content?.querySelectorAll('code') ?? [])].map(c => c.textContent),
-        // the frame audit of the rows above (design 2.7), over these rows' frames
-        frameViolations: [...(content?.querySelectorAll('.vault-result *') ?? [])].filter(el => {
-          const allowed = ['DIV', 'P', 'PRE', 'CODE', 'SPAN', 'A', 'UL', 'OL', 'LI', 'BLOCKQUOTE', 'EM', 'STRONG', 'DEL', 'HR', 'BR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TABLE', 'THEAD', 'TBODY', 'TR', 'TH', 'TD']
-          if (!allowed.includes(el.tagName)) return true
-          if ([...el.attributes].some(a => a.name.startsWith('on'))) return true
-          if (el.tagName != 'A') return false
-          if (el.hasAttribute('data-wiki-link')) {
-            const config = (window as any)._wiki_links
-            // its href is the app's own under the setting: the url with `{link}` replaced by
-            // base64url text and nothing after it, else `url?path=`
-            const href = el.getAttribute('href') ?? ''
-            const [head, tail] = String(config?.url).split('{link}')
-            const packed = href.startsWith(head) && href.endsWith(tail ?? '') && /^[A-Za-z0-9_-]+$/.test(href.slice(head.length, href.length - (tail ?? '').length))
-            const built = tail === undefined ? href.startsWith(head + '?path=') : packed
-            return !config || !built || el.hasAttribute('target') || el.hasAttribute('rel')
-          }
-          return !/^(?:https?|mailto):/i.test(el.getAttribute('href') ?? '')
-        }).length,
       }
-    }, name)
+    }, name)),
+  })
   await shown('#e2e_wiki_hidden') // rendered and cached without the setting
   await shown('#e2e_wiki_owner')
   const off = await state('#e2e_wiki_owner')
@@ -5191,6 +5222,806 @@ test('wiki links: the settings item, its command, the store, and the first rende
         .catch(() => [] as string[])
       for (const id of settled) createdDocs.add(id)
     }
+    let deleteErr: unknown = null
+    for (const id of createdDocs) {
+      try {
+        await firestore().collection('items').doc(id).delete()
+      } catch (e) {
+        deleteErr ??= e
+      }
+    }
+    if (deleteErr) throw deleteErr
+  }
+})
+
+// Phone/tablet wiki-link fallback (design wiki_links B1-B3): one focused phone-context row in
+// the old Body layout covering typed /wiki_links commands, owner content, inert body and its
+// collapsed summary, live web change and clear without editing items, locally intercepted web
+// taps, unavailable taps with default navigation cancelled and exactly one fixed modal, a
+// dynamically inserted unavailable anchor inside a stop-propagation container, and a desktop
+// pin over the same items; followed by a short desktop-class iPad case with maxTouchPoints > 1.
+test('wiki links on a phone: web fallback, unavailable modal, collapsed summary, live web updates, dynamic widget stop, and desktop pin', async ({ browser }) => {
+  const IPHONE_UA =
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1'
+  const MAC_UA =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15'
+  const EDITOR_URL = 'vscode-insiders://editor.example/link/{link}'
+  const EDITOR_ROOT = '/Users/dev/repo'
+  const WEB_1 = 'https://example.test/org/repo/blob/main/{path}'
+  const WEB_2 = 'https://alt.example.test/team/vault/blob/main/{path}'
+
+  // Hand-written fixed expected URLs (never computed by src/wiki_links.ts)
+  const FIXED_WEB_1_DOCS_X = 'https://example.test/org/repo/blob/main/docs/x.md'
+  const FIXED_WEB_1_TOOL_PY = 'https://example.test/org/repo/blob/main/bin/tool.py'
+  const FIXED_WEB_1_DOCS_Y = 'https://example.test/org/repo/blob/main/docs/y.md'
+  const FIXED_WEB_2_DOCS_X = 'https://alt.example.test/team/vault/blob/main/docs/x.md'
+  const FIXED_WEB_2_TOOL_PY = 'https://alt.example.test/team/vault/blob/main/bin/tool.py'
+  const FIXED_WEB_2_DOCS_Y = 'https://alt.example.test/team/vault/blob/main/docs/y.md'
+  const FIXED_EDITOR_DOCS_X =
+    'vscode-insiders://editor.example/link/eyJ2IjoxLCJwYXRoIjoiZG9jcy94Iiwicm9vdCI6Ii9Vc2Vycy9kZXYvcmVwbyJ9'
+  const FIXED_EDITOR_TOOL_PY =
+    'vscode-insiders://editor.example/link/eyJ2IjoxLCJwYXRoIjoiYmluL3Rvb2wucHkiLCJyb290IjoiL1VzZXJzL2Rldi9yZXBvIn0'
+  const FIXED_EDITOR_DOCS_Y =
+    'vscode-insiders://editor.example/link/eyJ2IjoxLCJwYXRoIjoiZG9jcy95Iiwicm9vdCI6Ii9Vc2Vycy9kZXYvcmVwbyJ9'
+  const FIXED_EDITOR_DIFF_T =
+    'vscode-insiders://editor.example/link/eyJ2IjoxLCJwYXRoIjoid29ya3RyZWVzL3QiLCJyb290IjoiL1VzZXJzL2Rldi9yZXBvIiwidmlldyI6ImRpZmYifQ'
+  const FIXED_MODAL_TEXT =
+    'This link opens a file in the editor on a computer. It cannot open on this device.'
+
+  const OWNER = '#e2e_wphone_owner'
+  const REPLY = '#e2e_wphone_reply'
+  const GROUP = 'wphonegroup'
+
+  const phoneCtx = await browser.newContext({
+    viewport: { width: 375, height: 667 },
+    isMobile: true,
+    hasTouch: true,
+    userAgent: IPHONE_UA,
+  })
+  await phoneCtx.addInitScript(() => {
+    Object.defineProperty(Navigator.prototype, 'platform', { configurable: true, get: () => 'iPhone' })
+    Object.defineProperty(Navigator.prototype, 'maxTouchPoints', { configurable: true, get: () => 5 })
+  })
+  const interceptedWebUrls: string[] = []
+  const interceptHandler = async (route: import('@playwright/test').Route) => {
+    interceptedWebUrls.push(route.request().url())
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/html; charset=utf-8',
+      body: '<!doctype html><title>intercepted</title><p id="hit">ok</p>',
+    })
+  }
+  await phoneCtx.route('https://example.test/**', interceptHandler)
+  await phoneCtx.route('https://alt.example.test/**', interceptHandler)
+
+  const phonePage = await phoneCtx.newPage()
+  const pageErrors: string[] = []
+  phonePage.on('pageerror', e => pageErrors.push(String(e)))
+  const alerts: string[] = []
+  phonePage.on('dialog', dialog => {
+    if (dialog.type() != 'alert') {
+      void dialog.accept()
+      return
+    }
+    alerts.push(dialog.message())
+    void dialog.dismiss()
+  })
+
+  let desktopCtx: Awaited<ReturnType<typeof browser.newContext>> | null = null
+  const createdDocs = new Set<string>()
+  const createdLabels = ['#wiki_links', OWNER, REPLY]
+
+  // Helper: settle an element into the center of the phone viewport and confirm hit-test before a real tap
+  const tapPointOf = async (p: Page, cssSelector: string) => {
+    let last: { x: number; y: number } | null = null
+    for (let i = 0; i < 40; i++) {
+      const probe = await p.evaluate(sel => {
+        const el = document.querySelector(sel) as HTMLElement | null
+        if (!el) return null
+        el.scrollIntoView({ block: 'center', inline: 'center' })
+        const r = el.getBoundingClientRect()
+        if (r.width <= 0 || r.height <= 0) return null
+        const x = Math.round(r.left + r.width / 2)
+        const y = Math.round(r.top + r.height / 2)
+        if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) return null
+        const hit = document.elementFromPoint(x, y)
+        return { x, y, hitOk: Boolean(hit && (el === hit || el.contains(hit))) }
+      }, cssSelector)
+      if (probe && probe.hitOk && last && last.x === probe.x && last.y === probe.y) return { x: probe.x, y: probe.y }
+      last = probe && probe.hitOk ? { x: probe.x, y: probe.y } : null
+      await p.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => r())))
+    }
+    throw new Error(`could not settle tap point for ${cssSelector}`)
+  }
+
+  // Helper: real tap on a web fallback anchor that must open the intercepted destination in a new page
+  const tapWebAnchor = async (p: Page, cssSelector: string, expectedUrl: string) => {
+    const pt = await tapPointOf(p, cssSelector)
+    const popupPromise = p.waitForEvent('popup')
+    await p.touchscreen.tap(pt.x, pt.y)
+    const popup = await popupPromise
+    await popup.waitForLoadState('domcontentloaded')
+    expect(popup.url(), `popup reached intercepted ${expectedUrl}`).toBe(expectedUrl)
+    expect(await popup.locator('#hit').textContent()).toBe('ok')
+    await popup.close()
+    expect(interceptedWebUrls).toContain(expectedUrl)
+    expect(await p.locator('.background.visible').count(), 'web tap opened no modal').toBe(0)
+  }
+
+  // Helper: real tap on an unavailable anchor that must cancel default navigation synchronously,
+  // keep the page URL unchanged, and show exactly one modal with FIXED_MODAL_TEXT
+  const tapUnavailableAnchor = async (p: Page, cssSelector: string, label: string) => {
+    const urlBefore = p.url()
+    const pt = await tapPointOf(p, cssSelector)
+    // Keep a reference to the dispatched MouseEvent so we read `ev.defaultPrevented` AFTER full
+    // dispatch completes (distinguishing a missing `preventDefault()` from a bubbling-phase delegate).
+    await p.evaluate(() => {
+      ;(window as any).__e2eUnavailEv = null
+      const onCap = (e: MouseEvent) => {
+        const el = e.target instanceof Element ? e.target : e.target instanceof Node ? e.target.parentElement : null
+        const a = el?.closest('a[data-wiki-link][data-wiki-link-action="unavailable"]')
+        if (!a) return
+        ;(window as any).__e2eUnavailEv = e
+        document.removeEventListener('click', onCap, true)
+      }
+      document.addEventListener('click', onCap, true)
+    })
+    await p.touchscreen.tap(pt.x, pt.y)
+    await expect
+      .poll(() => p.evaluate(() => Boolean((window as any).__e2eUnavailEv)), { message: `${label}: tap event observed`, timeout: 10_000 })
+      .toBe(true)
+    await expect(p.locator('.background.visible .modal'), `${label}: modal shown`).toBeVisible({ timeout: 5_000 })
+    expect(await p.locator('.background.visible .modal').count(), `${label}: one visible modal`).toBe(1)
+    expect((await p.locator('.background.visible .modal').textContent())?.trim(), `${label}: fixed modal text`).toBe(
+      FIXED_MODAL_TEXT
+    )
+    const defaultPrevented = await p.evaluate(() => Boolean((window as any).__e2eUnavailEv?.defaultPrevented))
+    expect(defaultPrevented, `${label}: default navigation cancelled synchronously`).toBe(true)
+    expect(p.url(), `${label}: page address unchanged`).toBe(urlBefore)
+    // Dismiss modal with a real tap on the backdrop outside the modal box and verify no second queued modal opens
+    await p.touchscreen.tap(5, 5)
+    await expect(p.locator('.background.visible'), `${label}: modal dismissed`).toBeHidden({ timeout: 5_000 })
+    await p.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+    expect(await p.locator('.background.visible').count(), `${label}: no second modal queued`).toBe(0)
+  }
+
+  // Helper: type a command into the MindBox search box and submit with Shift+Enter
+  const typeCommand = async (line: string) => {
+    await phonePage.evaluate(() => {
+      document.body.scrollTop = 0
+    })
+    if (!(await mindbox(phonePage).evaluate(el => document.activeElement === el))) await focusMindbox(phonePage)
+    await mindbox(phonePage).fill(line)
+    const before = alerts.length
+    await phonePage.keyboard.press('Shift+Enter')
+    await expect
+      .poll(() => alerts.length, { message: `${line} answered`, timeout: 15_000 })
+      .toBeGreaterThan(before)
+    return alerts[alerts.length - 1]
+  }
+
+  const showQuery = async (q: string, waitLabel: string) => {
+    await phonePage.evaluate(q => void (window as any).MindBox.set(q), q)
+    await expect
+      .poll(
+        () =>
+          phonePage.evaluate(lbl => {
+            const id = window._item(lbl, true)?.id
+            return Boolean(
+              id &&
+                document.querySelector(
+                  `.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${id}"] .content`
+                )
+            )
+          }, waitLabel),
+        { message: `${waitLabel} shown under ${q}`, timeout: 15_000 }
+      )
+      .toBe(true)
+  }
+
+  const readAnchors = (p: Page, label: string, scopeSelector: string) =>
+    p.evaluate(
+      ({ lbl, scope }) => {
+        const id = window._item(lbl, true)?.id
+        const container = id
+          ? document.querySelector(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${id}"]`)
+          : null
+        const root = scope ? container?.querySelector(scope) : container?.querySelector('.content')
+        return [...(root?.querySelectorAll('a[data-wiki-link]') ?? [])].map(a => ({
+          href: a.getAttribute('href'),
+          title: a.getAttribute('title'),
+          text: a.textContent,
+          target: a.getAttribute('target'),
+          rel: a.getAttribute('rel'),
+          action: a.getAttribute('data-wiki-link-action'),
+          attributes: [...a.attributes].map(x => x.name).sort(),
+        }))
+      },
+      { lbl: label, scope: scopeSelector }
+    )
+
+  try {
+    await loadAdmin(phonePage)
+    // Precondition 1: old Body layout (never Page scroller)
+    expect(
+      await phonePage.evaluate(() => [window._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
+      'runs in the old Body layout'
+    ).toEqual(['body', null])
+    // Precondition 2: iPhone navigator inputs actually read by the policy (not viewport alone)
+    expect(
+      await phonePage.evaluate(() => ({
+        userAgent: navigator.userAgent,
+        platform: navigator.platform,
+        maxTouchPoints: navigator.maxTouchPoints,
+        policy: (window as any)._wiki_link_policy,
+      })),
+      'iPhone navigator inputs and computed transient policy'
+    ).toEqual({
+      userAgent: IPHONE_UA,
+      platform: 'iPhone',
+      maxTouchPoints: 5,
+      policy: { mobileDevice: true },
+    })
+
+    // Install #wiki_links from our own mind.items checkout and create owner + inert reply fixtures
+    expect(await install(phonePage, 'wiki_links')).toBeNull()
+    await phonePage.evaluate(
+      ({ owner, reply, group }) => {
+        window._create(
+          `${owner} ${group} owner [[docs/x|guide]] and [[bin/tool.py]] and [[worktrees/t#diff|proposal]] and [[../etc/passwd]]`
+        )
+        window._create(
+          `${reply} ${group} reply\n<!--inert-->\nsee [[docs/y|reply guide]] and [[worktrees/t#diff|reply diff]] and [[../x]]\n<!--/inert-->`
+        )
+      },
+      { owner: OWNER, reply: REPLY, group: GROUP }
+    )
+    for (const lbl of createdLabels) {
+      await expect.poll(() => savedId(phonePage, lbl), { message: `${lbl} saved`, timeout: 30_000 }).toBeTruthy()
+      createdDocs.add((await savedId(phonePage, lbl))!)
+    }
+
+    // Configure editor handler + initial web fallback by typing commands into the MindBox
+    expect(await typeCommand(`/wiki_links ${EDITOR_URL} ${EDITOR_ROOT}`)).toBe(
+      `wiki links: ${EDITOR_URL} under ${EDITOR_ROOT}`
+    )
+    expect(await typeCommand(`/wiki_links web ${WEB_1}`)).toBe(
+      `wiki links: ${EDITOR_URL} under ${EDITOR_ROOT} (web: ${WEB_1})`
+    )
+
+    // Record item deephashes before any web change to prove items are never edited
+    const hashesBefore = await phonePage.evaluate(
+      ({ owner, reply }) => ({
+        ownerText: window._item(owner, true)?.text,
+        replyText: window._item(reply, true)?.text,
+        ownerHash: (window._item(owner, true) as any)?.deephash,
+        replyHash: (window._item(reply, true) as any)?.deephash,
+      }),
+      { owner: OWNER, reply: REPLY }
+    )
+
+    // 1. Owner content: web fallback for file links, unavailable for packed #diff, refused literal
+    await showQuery(OWNER, OWNER)
+    await expect
+      .poll(() => readAnchors(phonePage, OWNER, ''), { timeout: 15_000 })
+      .toEqual([
+        {
+          href: FIXED_WEB_1_DOCS_X,
+          title: 'docs/x',
+          text: 'guide',
+          target: '_blank',
+          rel: 'noopener',
+          action: null,
+          attributes: ['data-wiki-link', 'href', 'rel', 'target', 'title'],
+        },
+        {
+          href: FIXED_WEB_1_TOOL_PY,
+          title: 'bin/tool.py',
+          text: 'bin/tool.py',
+          target: '_blank',
+          rel: 'noopener',
+          action: null,
+          attributes: ['data-wiki-link', 'href', 'rel', 'target', 'title'],
+        },
+        {
+          href: FIXED_EDITOR_DIFF_T,
+          title: 'diff of worktrees/t',
+          text: 'proposal',
+          target: null,
+          rel: null,
+          action: 'unavailable',
+          attributes: ['data-wiki-link', 'data-wiki-link-action', 'href', 'title'],
+        },
+      ])
+    expect(
+      await phonePage.evaluate(lbl => window._item(lbl, true)?.elem?.querySelector('.content')?.textContent ?? '', OWNER)
+    ).toContain('[[../etc/passwd]]')
+
+    const ownerId = await phonePage.evaluate(lbl => window._item(lbl, true)!.id, OWNER)
+    const ownerSel = `.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${ownerId}"]`
+    await tapWebAnchor(phonePage, `${ownerSel} a[data-wiki-link][title="docs/x"]`, FIXED_WEB_1_DOCS_X)
+    await tapUnavailableAnchor(phonePage, `${ownerSel} a[data-wiki-link][data-wiki-link-action="unavailable"]`, 'owner diff')
+
+    // 2. Inert body (selected -> block open): strict frame audit + real taps on web and unavailable anchors
+    await showQuery(REPLY, REPLY)
+    const replyId = await phonePage.evaluate(lbl => window._item(lbl, true)!.id, REPLY)
+    const replySel = `.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${replyId}"]`
+    await expect
+      .poll(
+        () =>
+          phonePage.evaluate(sel => {
+            const block = document.querySelector(`${sel} .inert-block`)
+            const frame = block?.querySelector(':scope > .vault-result')
+            return Boolean(block && !block.classList.contains('closed') && frame && frame.getClientRects().length > 0)
+          }, replySel),
+        { message: 'reply inert block open when selected', timeout: 15_000 }
+      )
+      .toBe(true)
+    expect(await countFrameViolations(phonePage, REPLY, true), 'phone inert body audit').toBe(0)
+    expect(await readAnchors(phonePage, REPLY, '.vault-result')).toEqual([
+      {
+        href: FIXED_WEB_1_DOCS_Y,
+        title: 'docs/y',
+        text: 'reply guide',
+        target: '_blank',
+        rel: 'noopener',
+        action: null,
+        attributes: ['data-wiki-link', 'href', 'rel', 'target', 'title'],
+      },
+      {
+        href: FIXED_EDITOR_DIFF_T,
+        title: 'diff of worktrees/t',
+        text: 'reply diff',
+        target: null,
+        rel: null,
+        action: 'unavailable',
+        attributes: ['data-wiki-link', 'data-wiki-link-action', 'href', 'title'],
+      },
+    ])
+    expect(
+      await phonePage.evaluate(sel => document.querySelector(`${sel} .vault-result`)?.textContent ?? '', replySel)
+    ).toContain('[[../x]]')
+    await tapWebAnchor(phonePage, `${replySel} .vault-result a[data-wiki-link][title="docs/y"]`, FIXED_WEB_1_DOCS_Y)
+    await tapUnavailableAnchor(
+      phonePage,
+      `${replySel} .vault-result a[data-wiki-link][data-wiki-link-action="unavailable"]`,
+      'inert body diff'
+    )
+
+    // 3. Collapsed summary (listed under group tag, not selected -> .inert-block.closed, .inert-status visible)
+    await showQuery(GROUP, REPLY)
+    await expect
+      .poll(
+        () =>
+          phonePage.evaluate(sel => {
+            const container = document.querySelector(sel)
+            const block = container?.querySelector('.inert-block')
+            const toggle = block?.querySelector(':scope > .inert-line > .inert-toggle')
+            const status = block?.querySelector(':scope > .inert-line > .inert-status')
+            const frame = block?.querySelector(':scope > .vault-result')
+            return {
+              selected: Boolean(container?.classList.contains('target')),
+              says: toggle?.getAttribute('aria-expanded') ?? null,
+              statusShown: Boolean(status && status.getClientRects().length > 0),
+              frameShown: Boolean(frame && frame.getClientRects().length > 0),
+            }
+          }, replySel),
+        { message: 'reply inert block collapsed under group query', timeout: 15_000 }
+      )
+      .toEqual({ selected: false, says: 'false', statusShown: true, frameShown: false })
+    expect(await readAnchors(phonePage, REPLY, '.inert-line .inert-status')).toEqual([
+      {
+        href: FIXED_WEB_1_DOCS_Y,
+        title: 'docs/y',
+        text: 'reply guide',
+        target: '_blank',
+        rel: 'noopener',
+        action: null,
+        attributes: ['data-wiki-link', 'href', 'rel', 'target', 'title'],
+      },
+      {
+        href: FIXED_EDITOR_DIFF_T,
+        title: 'diff of worktrees/t',
+        text: 'reply diff',
+        target: null,
+        rel: null,
+        action: 'unavailable',
+        attributes: ['data-wiki-link', 'data-wiki-link-action', 'href', 'title'],
+      },
+    ])
+    await tapUnavailableAnchor(
+      phonePage,
+      `${replySel} .inert-line .inert-status a[data-wiki-link][data-wiki-link-action="unavailable"]`,
+      'collapsed summary diff'
+    )
+
+    // 4. Change `web` via typed command WITHOUT editing items: owner, inert body, and collapsed summary follow
+    expect(await typeCommand(`/wiki_links web ${WEB_2}`)).toBe(
+      `wiki links: ${EDITOR_URL} under ${EDITOR_ROOT} (web: ${WEB_2})`
+    )
+    await showQuery(GROUP, REPLY)
+    await expect
+      .poll(() => readAnchors(phonePage, OWNER, '').then(a => a.map(x => x.href)), { timeout: 15_000 })
+      .toEqual([FIXED_WEB_2_DOCS_X, FIXED_WEB_2_TOOL_PY, FIXED_EDITOR_DIFF_T])
+    await expect
+      .poll(() => readAnchors(phonePage, REPLY, '.inert-line .inert-status').then(a => a.map(x => x.href)), { timeout: 15_000 })
+      .toEqual([FIXED_WEB_2_DOCS_Y, FIXED_EDITOR_DIFF_T])
+    await expect
+      .poll(() => readAnchors(phonePage, REPLY, '.vault-result').then(a => a.map(x => x.href)), { timeout: 15_000 })
+      .toEqual([FIXED_WEB_2_DOCS_Y, FIXED_EDITOR_DIFF_T])
+    expect(await countFrameViolations(phonePage, REPLY, true), 'inert audit after web change').toBe(0)
+    await tapWebAnchor(
+      phonePage,
+      `${replySel} .inert-line .inert-status a[data-wiki-link][title="docs/y"]`,
+      FIXED_WEB_2_DOCS_Y
+    )
+
+    // 5. Clear `web` via typed `/wiki_links web off` WITHOUT editing items: file links flip to unavailable
+    expect(await typeCommand('/wiki_links web off')).toBe(`wiki links: ${EDITOR_URL} under ${EDITOR_ROOT}`)
+    await showQuery(GROUP, REPLY)
+    await expect
+      .poll(() => readAnchors(phonePage, OWNER, ''), { timeout: 15_000 })
+      .toEqual([
+        {
+          href: FIXED_EDITOR_DOCS_X,
+          title: 'docs/x',
+          text: 'guide',
+          target: null,
+          rel: null,
+          action: 'unavailable',
+          attributes: ['data-wiki-link', 'data-wiki-link-action', 'href', 'title'],
+        },
+        {
+          href: FIXED_EDITOR_TOOL_PY,
+          title: 'bin/tool.py',
+          text: 'bin/tool.py',
+          target: null,
+          rel: null,
+          action: 'unavailable',
+          attributes: ['data-wiki-link', 'data-wiki-link-action', 'href', 'title'],
+        },
+        {
+          href: FIXED_EDITOR_DIFF_T,
+          title: 'diff of worktrees/t',
+          text: 'proposal',
+          target: null,
+          rel: null,
+          action: 'unavailable',
+          attributes: ['data-wiki-link', 'data-wiki-link-action', 'href', 'title'],
+        },
+      ])
+    await expect
+      .poll(() => readAnchors(phonePage, REPLY, '.inert-line .inert-status'), { timeout: 15_000 })
+      .toEqual([
+        {
+          href: FIXED_EDITOR_DOCS_Y,
+          title: 'docs/y',
+          text: 'reply guide',
+          target: null,
+          rel: null,
+          action: 'unavailable',
+          attributes: ['data-wiki-link', 'data-wiki-link-action', 'href', 'title'],
+        },
+        {
+          href: FIXED_EDITOR_DIFF_T,
+          title: 'diff of worktrees/t',
+          text: 'reply diff',
+          target: null,
+          rel: null,
+          action: 'unavailable',
+          attributes: ['data-wiki-link', 'data-wiki-link-action', 'href', 'title'],
+        },
+      ])
+    expect(await countFrameViolations(phonePage, REPLY, true), 'inert audit after web off').toBe(0)
+    expect(
+      await phonePage.evaluate(
+        ({ owner, reply }) => ({
+          ownerText: window._item(owner, true)?.text,
+          replyText: window._item(reply, true)?.text,
+          ownerHash: (window._item(owner, true) as any)?.deephash,
+          replyHash: (window._item(reply, true) as any)?.deephash,
+        }),
+        { owner: OWNER, reply: REPLY }
+      ),
+      'items were never edited across web changes'
+    ).toEqual(hashesBefore)
+    await tapUnavailableAnchor(phonePage, `${ownerSel} a[data-wiki-link][title="docs/x"]`, 'owner file after web off')
+
+    // 6. Dynamically inserted marked unavailable anchor inside a container whose click handler stops propagation
+    await phonePage.evaluate(() => {
+      ;(window as any).__e2eDynamicStopHits = 0
+      const box = document.createElement('div')
+      box.id = 'e2e_wiki_dynamic_widget'
+      box.style.cssText = 'position:fixed;left:24px;top:120px;z-index:900;background:#222;padding:12px;'
+      box.innerHTML = (window as any)._wiki_link_html('docs/x', 'dynamic widget link')
+      const a = box.querySelector('a[data-wiki-link]')!
+      a.addEventListener('click', e => {
+        ;(window as any).__e2eDynamicStopHits++
+        e.stopPropagation()
+      })
+      box.addEventListener('click', e => {
+        ;(window as any).__e2eDynamicStopHits++
+        e.stopPropagation()
+      })
+      document.body.appendChild(box)
+    })
+    expect(
+      await phonePage.evaluate(() => {
+        const a = document.querySelector('#e2e_wiki_dynamic_widget a[data-wiki-link]')!
+        return {
+          href: a.getAttribute('href'),
+          action: a.getAttribute('data-wiki-link-action'),
+          target: a.getAttribute('target'),
+          rel: a.getAttribute('rel'),
+        }
+      })
+    ).toEqual({ href: FIXED_EDITOR_DOCS_X, action: 'unavailable', target: null, rel: null })
+    await tapUnavailableAnchor(
+      phonePage,
+      '#e2e_wiki_dynamic_widget a[data-wiki-link]',
+      'dynamic stop-propagation widget anchor'
+    )
+    expect(
+      await phonePage.evaluate(() => (window as any).__e2eDynamicStopHits),
+      'capture delegate stopped propagation before widget click handlers ran'
+    ).toBe(0)
+    await phonePage.evaluate(() => document.getElementById('e2e_wiki_dynamic_widget')?.remove())
+
+    // Wait for all item saves to settle on the server before opening the desktop context over the same items
+    await expect
+      .poll(
+        () =>
+          phonePage.evaluate(
+            labels => labels.every(l => {
+              const it = window._item(l, true) as any
+              return Boolean(it && it.saved_id && !it.saving)
+            }),
+            createdLabels
+          ),
+        { timeout: 30_000 }
+      )
+      .toBe(true)
+
+    // 7. Desktop pin: the same items in a desktop context render the existing editor form, byte for byte
+    desktopCtx = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      isMobile: false,
+      hasTouch: false,
+      userAgent: MAC_UA,
+    })
+    await desktopCtx.addInitScript(() => {
+      Object.defineProperty(Navigator.prototype, 'platform', { configurable: true, get: () => 'MacIntel' })
+      Object.defineProperty(Navigator.prototype, 'maxTouchPoints', { configurable: true, get: () => 0 })
+    })
+    const desktopPage = await desktopCtx.newPage()
+    desktopPage.on('pageerror', e => pageErrors.push('desktop: ' + String(e)))
+    await loadAdmin(desktopPage)
+    expect(
+      await desktopPage.evaluate(() => [window._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
+      'desktop pin runs in the old Body layout'
+    ).toEqual(['body', null])
+    expect(
+      await desktopPage.evaluate(() => ({
+        userAgent: navigator.userAgent,
+        platform: navigator.platform,
+        maxTouchPoints: navigator.maxTouchPoints,
+        policy: (window as any)._wiki_link_policy,
+      })),
+      'desktop navigator inputs and computed transient policy'
+    ).toEqual({
+      userAgent: MAC_UA,
+      platform: 'MacIntel',
+      maxTouchPoints: 0,
+      policy: { mobileDevice: false },
+    })
+    const desktopConfig = { url: EDITOR_URL, root: EDITOR_ROOT, web: WEB_1 }
+    expect(await desktopPage.evaluate(cfg => (window as any)._set_wiki_links(cfg), desktopConfig)).toEqual(desktopConfig)
+    // Raw builder seam output: exact existing editor form byte for byte
+    expect(
+      await desktopPage.evaluate(() => (window as any)._wiki_link_html('docs/x', 'guide')),
+      'desktop raw anchor string byte-for-byte identical to existing editor form'
+    ).toBe(`<a href="${FIXED_EDITOR_DOCS_X}" title="docs/x" data-wiki-link>guide</a>`)
+    await desktopPage.evaluate(q => void (window as any).MindBox.set(q), GROUP)
+    await expect
+      .poll(() => readAnchors(desktopPage, OWNER, ''), { timeout: 15_000 })
+      .toEqual([
+        {
+          href: FIXED_EDITOR_DOCS_X,
+          title: 'docs/x',
+          text: 'guide',
+          target: null,
+          rel: null,
+          action: null,
+          attributes: ['data-wiki-link', 'href', 'title'],
+        },
+        {
+          href: FIXED_EDITOR_TOOL_PY,
+          title: 'bin/tool.py',
+          text: 'bin/tool.py',
+          target: null,
+          rel: null,
+          action: null,
+          attributes: ['data-wiki-link', 'href', 'title'],
+        },
+        {
+          href: FIXED_EDITOR_DIFF_T,
+          title: 'diff of worktrees/t',
+          text: 'proposal',
+          target: null,
+          rel: null,
+          action: null,
+          attributes: ['data-wiki-link', 'href', 'title'],
+        },
+      ])
+    await expect
+      .poll(() => readAnchors(desktopPage, REPLY, '.vault-result'), { timeout: 15_000 })
+      .toEqual([
+        {
+          href: FIXED_EDITOR_DOCS_Y,
+          title: 'docs/y',
+          text: 'reply guide',
+          target: null,
+          rel: null,
+          action: null,
+          attributes: ['data-wiki-link', 'href', 'title'],
+        },
+        {
+          href: FIXED_EDITOR_DIFF_T,
+          title: 'diff of worktrees/t',
+          text: 'reply diff',
+          target: null,
+          rel: null,
+          action: null,
+          attributes: ['data-wiki-link', 'href', 'title'],
+        },
+      ])
+    expect(await countFrameViolations(desktopPage, REPLY, true), 'desktop inert audit').toBe(0)
+    expect(pageErrors, 'zero uncaught page errors').toEqual([])
+  } finally {
+    await desktopCtx?.close().catch(() => {})
+    await phoneCtx.close().catch(() => {})
+    let deleteErr: unknown = null
+    for (const id of createdDocs) {
+      try {
+        await firestore().collection('items').doc(id).delete()
+      } catch (e) {
+        deleteErr ??= e
+      }
+    }
+    if (deleteErr) throw deleteErr
+  }
+})
+
+// Desktop-class iPadOS input: Macintosh UA + MacIntel platform + injected maxTouchPoints > 1
+// (plain Chromium `hasTouch: true` reports maxTouchPoints === 1). Verifies the same mobile
+// fallback and unavailable modal behavior in the old Body layout.
+test('wiki links on a desktop-class iPad: Macintosh UA with maxTouchPoints > 1 uses web fallback and unavailable modal', async ({ browser }) => {
+  const IPAD_DESKTOP_UA =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15'
+  const EDITOR_URL = 'vscode-insiders://editor.example/link/{link}'
+  const EDITOR_ROOT = '/Users/dev/repo'
+  const WEB_1 = 'https://example.test/org/repo/blob/main/{path}'
+  const FIXED_WEB_DOCS_X = 'https://example.test/org/repo/blob/main/docs/x.md'
+  const FIXED_EDITOR_DIFF_T =
+    'vscode-insiders://editor.example/link/eyJ2IjoxLCJwYXRoIjoid29ya3RyZWVzL3QiLCJyb290IjoiL1VzZXJzL2Rldi9yZXBvIiwidmlldyI6ImRpZmYifQ'
+  const FIXED_MODAL_TEXT =
+    'This link opens a file in the editor on a computer. It cannot open on this device.'
+  const LABEL = '#e2e_wipad_owner'
+
+  const ipadCtx = await browser.newContext({
+    viewport: { width: 1024, height: 768 },
+    isMobile: false,
+    hasTouch: true,
+    userAgent: IPAD_DESKTOP_UA,
+  })
+  await ipadCtx.addInitScript(() => {
+    Object.defineProperty(Navigator.prototype, 'platform', { configurable: true, get: () => 'MacIntel' })
+    Object.defineProperty(Navigator.prototype, 'maxTouchPoints', { configurable: true, get: () => 5 })
+  })
+  const intercepted: string[] = []
+  await ipadCtx.route('https://example.test/**', async route => {
+    intercepted.push(route.request().url())
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/html; charset=utf-8',
+      body: '<!doctype html><title>intercepted</title><p id="hit">ok</p>',
+    })
+  })
+  const page = await ipadCtx.newPage()
+  const createdDocs = new Set<string>()
+  try {
+    await loadAdmin(page)
+    expect(
+      await page.evaluate(() => [window._scroller_mode, document.documentElement.getAttribute('data-scroller')]),
+      'iPad case runs in the old Body layout'
+    ).toEqual(['body', null])
+    expect(
+      await page.evaluate(() => ({
+        userAgent: navigator.userAgent,
+        platform: navigator.platform,
+        maxTouchPoints: navigator.maxTouchPoints,
+        policy: (window as any)._wiki_link_policy,
+      })),
+      'desktop-class iPad navigator inputs with maxTouchPoints > 1'
+    ).toEqual({
+      userAgent: IPAD_DESKTOP_UA,
+      platform: 'MacIntel',
+      maxTouchPoints: 5,
+      policy: { mobileDevice: true },
+    })
+    await page.evaluate(
+      cfg => void (window as any)._set_wiki_links(cfg),
+      { url: EDITOR_URL, root: EDITOR_ROOT, web: WEB_1 }
+    )
+    await page.evaluate(
+      lbl => void window._create(`${lbl} ipad [[docs/x|guide]] and [[worktrees/t#diff|proposal]]`),
+      LABEL
+    )
+    await expect.poll(() => savedId(page, LABEL), { timeout: 30_000 }).toBeTruthy()
+    createdDocs.add((await savedId(page, LABEL))!)
+    await page.evaluate(lbl => {
+      location.hash = lbl
+    }, LABEL)
+    await expect
+      .poll(
+        () =>
+          page.evaluate(lbl => {
+            const id = window._item(lbl, true)?.id
+            const el = id
+              ? document.querySelector(`.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${id}"]`)
+              : null
+            return [...(el?.querySelectorAll('a[data-wiki-link]') ?? [])].map(a => ({
+              href: a.getAttribute('href'),
+              target: a.getAttribute('target'),
+              rel: a.getAttribute('rel'),
+              action: a.getAttribute('data-wiki-link-action'),
+            }))
+          }, LABEL),
+        { timeout: 15_000 }
+      )
+      .toEqual([
+        { href: FIXED_WEB_DOCS_X, target: '_blank', rel: 'noopener', action: null },
+        { href: FIXED_EDITOR_DIFF_T, target: null, rel: null, action: 'unavailable' },
+      ])
+    const itemId = await page.evaluate(lbl => window._item(lbl, true)!.id, LABEL)
+    const itemSel = `.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${itemId}"]`
+    // Real tap on web link -> popup reaches intercepted destination
+    const webPt = await page.evaluate(sel => {
+      const el = document.querySelector(sel) as HTMLElement
+      el.scrollIntoView({ block: 'center', inline: 'center' })
+      const r = el.getBoundingClientRect()
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+    }, `${itemSel} a[data-wiki-link][title="docs/x"]`)
+    const popupPromise = page.waitForEvent('popup')
+    await page.touchscreen.tap(webPt.x, webPt.y)
+    const popup = await popupPromise
+    await popup.waitForLoadState('domcontentloaded')
+    expect(popup.url()).toBe(FIXED_WEB_DOCS_X)
+    await popup.close()
+    expect(intercepted).toContain(FIXED_WEB_DOCS_X)
+    // Real tap on diff link -> default navigation cancelled and fixed modal shown
+    const diffPt = await page.evaluate(sel => {
+      const el = document.querySelector(sel) as HTMLElement
+      el.scrollIntoView({ block: 'center', inline: 'center' })
+      const r = el.getBoundingClientRect()
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+    }, `${itemSel} a[data-wiki-link][data-wiki-link-action="unavailable"]`)
+    await page.evaluate(() => {
+      ;(window as any).__e2eIpadTap = null
+      const onCap = (e: MouseEvent) => {
+        const el = e.target instanceof Element ? e.target : e.target instanceof Node ? e.target.parentElement : null
+        if (!el?.closest('a[data-wiki-link][data-wiki-link-action="unavailable"]')) return
+        ;(window as any).__e2eIpadTap = e.defaultPrevented
+        document.removeEventListener('click', onCap, true)
+      }
+      document.addEventListener('click', onCap, true)
+    })
+    await page.touchscreen.tap(diffPt.x, diffPt.y)
+    await expect.poll(() => page.evaluate(() => (window as any).__e2eIpadTap), { timeout: 10_000 }).toBe(true)
+    await expect(page.locator('.background.visible .modal')).toBeVisible({ timeout: 5_000 })
+    expect((await page.locator('.background.visible .modal').textContent())?.trim()).toBe(FIXED_MODAL_TEXT)
+  } finally {
+    await ipadCtx.close().catch(() => {})
     let deleteErr: unknown = null
     for (const id of createdDocs) {
       try {

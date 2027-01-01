@@ -20,6 +20,7 @@ export type SwipeState =
   | { readonly phase: 'tracking'; readonly a: Contact; readonly b: Contact; readonly sep0: number; readonly ang0: number; readonly startTime: number; readonly sign: -1 | 0 | 1 }
   | { readonly phase: 'lifting'; readonly direction: SwipeDirection; readonly sign: -1 | 1; readonly startTime: number; readonly liftTime: number; readonly remId: number; readonly remX: number; readonly remY: number }
   | { readonly phase: 'rejected' }
+export type SwipeKind = 'pair' | 'single'
 export type RouteSwipeRefusal = 'route_ready' | 'route_hist' | 'route_draft'
 export type SwipeReason =
   | 'bad_list' | 'bad_end' | 'ineligible' | 'sep_min' | 'pre_move' | 'pair_gap' | 'bad_time' | 'max_ms' | 'stagger_ms'
@@ -41,7 +42,7 @@ export type NavigationLike = { readonly currentEntry?: NavEntryLike | null; read
 export type SwipeCueTone = 'ok' | 'no' | null
 export type SwipeCueShow = { readonly side: SwipeDirection; readonly backText: string; readonly fwdText: string; readonly backTone: SwipeCueTone; readonly fwdTone: SwipeCueTone; readonly progress: number }
 export type SwipeCueView = { readonly show: (cue: SwipeCueShow) => boolean | void; readonly update: (progress: number) => void; readonly cancel: (side: SwipeDirection, progress: number, text: string) => boolean | void; readonly hide: () => void }
-export type ShellSwipeDeps = { readonly win: Window; readonly doc: Document; readonly getContentRoot: () => HTMLElement | null; readonly canSwipe?: () => boolean; readonly getEntryToken: () => string; readonly now?: () => number; readonly getRouteRefusal?: () => RouteSwipeRefusal | null; readonly observer?: SwipeObserver | null; readonly cue?: SwipeCueView | null; readonly onReveal?: () => void; readonly onCommit?: () => void }
+export type ShellSwipeDeps = { readonly win: Window; readonly doc: Document; readonly getContentRoot: () => HTMLElement | null; readonly canSwipe?: () => boolean; readonly getEntryToken: () => string; readonly now?: () => number; readonly getRouteRefusal?: (kind?: SwipeKind) => RouteSwipeRefusal | null; readonly observer?: SwipeObserver | null; readonly cue?: SwipeCueView | null; readonly onReveal?: () => void; readonly onCommit?: () => void }
 export type ShellSwipeController = { readonly traverse: (direction: number) => boolean; readonly destroy: () => void }
 
 export const SWIPE = Object.freeze({
@@ -302,7 +303,7 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
   const { win, doc } = deps, obs = deps.observer ?? null, cue = deps.cue ?? null
   const now = deps.now ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()))
   const safe = (fn: () => void) => { try { fn() } catch {} }
-  type ActiveGesture = { readonly kind: 'pair' | 'single'; readonly idA: number; readonly targetA: EventTarget | null; readonly idB: number; readonly targetB: EventTarget | null; revealed: boolean; cueSide: SwipeDirection | null; cueProg: number; hadSel: boolean }
+  type ActiveGesture = { readonly kind: SwipeKind; readonly idA: number; readonly targetA: EventTarget | null; readonly idB: number; readonly targetB: EventTarget | null; revealed: boolean; cueSide: SwipeDirection | null; cueProg: number; hadSel: boolean }
   type PendingHalf =
     | { readonly kind: 'start'; readonly time: number; readonly arr: number; readonly te: TouchEvent; readonly s0: TouchSample; readonly s1: TouchSample; readonly t0: EventTarget; readonly t1: EventTarget; readonly needS: TouchSample; readonly needT: EventTarget; readonly changed: readonly TouchSample[]; readonly eligWhy: SwipeReason | null; readonly eligible: boolean; readonly svgWaived: boolean }
     | { readonly kind: 'end'; readonly time: number; readonly arr: number; readonly te: TouchEvent; readonly end: TouchSample; readonly remId: number; readonly remTarget: EventTarget }
@@ -460,7 +461,7 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
       return false
     }
   }
-  const envRefusal = (at = now(), latchedSel = false): SwipeReason | null => {
+  const envRefusal = (at = now(), latchedSel = false, kind?: SwipeKind): SwipeReason | null => {
     const scale = win.visualViewport?.scale
     if (busyId !== 0) return 'busy'
     if (composing) return 'comp'
@@ -468,7 +469,7 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     if (latchedSel || hasSelection()) return 'sel'
     if (!Number.isFinite(at)) return 'bad_time'
     if (at - lastScrollTime < SWIPE.recentScrollMs) return 'recent_scroll'
-    if (deps.getRouteRefusal) return deps.getRouteRefusal()
+    if (deps.getRouteRefusal) return deps.getRouteRefusal(kind)
     return deps.canSwipe?.() ? null : 'route'
   }
   const readScroll = (withWidth = false, pre?: EdgeViewport | null) => {
@@ -559,7 +560,7 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     return { refusal: null, svgWaived, todoList }
   }
   const checkPairStart = (time: number, t0: EventTarget | null, t1: EventTarget | null, latchedSel = false) => {
-    const envWhy = envRefusal(time, latchedSel)
+    const envWhy = envRefusal(time, latchedSel, 'pair')
     if (envWhy) return { eligWhy: envWhy as SwipeReason | null, eligible: false, svgWaived: false }
     const r0 = classifyTarget(t0)
     if (r0.refusal) return { eligWhy: r0.refusal as SwipeReason | null, eligible: false, svgWaived: false }
@@ -581,7 +582,7 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     if (busyId !== 0 || composing || latchedSel || !Number.isFinite(time) || time - lastScrollTime < SWIPE.recentScrollMs) return false
     const { refusal, todoList } = classifyTarget(t0, false)
     if (refusal !== null) return false
-    const routeOk = deps.getRouteRefusal ? deps.getRouteRefusal() === null : !!deps.canSwipe?.()
+    const routeOk = deps.getRouteRefusal ? deps.getRouteRefusal('single') === null : !!deps.canSwipe?.()
     if (!routeOk) return false
     if (todoList) {
       try {
@@ -594,10 +595,10 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     return true
   }
   const sample = (list?: TouchList | null): TouchSample[] => (list ? Array.from(list, t => ({ id: t.identifier, x: t.clientX, y: t.clientY })) : [])
-  const runTraverse = (direction: SwipeDirection, at = now(), token: string | null = null, fromGesture = false, latchedSel = false): SwipeReason | null => {
+  const runTraverse = (direction: SwipeDirection, at = now(), token: string | null = null, fromGesture = false, latchedSel = false, kind?: SwipeKind): SwipeReason | null => {
     let nav: NavigationLike | undefined, targetKey: string | null = null
     try {
-      const envWhy = envRefusal(at, latchedSel)
+      const envWhy = envRefusal(at, latchedSel, kind)
       if (envWhy) { if (fromGesture && obs) safe(() => obs.onDispatch?.('disp', envWhy)); return envWhy }
       nav = (win as unknown as { navigation?: NavigationLike }).navigation
       if (!nav || typeof nav.entries !== 'function' || typeof nav.traverseTo !== 'function') {
@@ -640,7 +641,7 @@ export function createShellSwipeController(deps: ShellSwipeDeps): ShellSwipeCont
     try {
       const curSnap = token !== null && snap !== null && token === deps.getEntryToken() ? readScroll(withWidth) : null
       const sd = curSnap && snap ? snapDiff(snap, curSnap) : null
-      if (curSnap && !sd) why = runTraverse(action, time, token, true, hadSel)
+      if (curSnap && !sd) why = runTraverse(action, time, token, true, hadSel, act?.kind)
       else {
         const dispWhy: SwipeReason = sd ?? 'token'
         why = dispWhy

@@ -96,7 +96,13 @@
   import { plainQuote } from '../plain_quote'
   import { scrollOffset } from '../scroll_offset'
   import { parseZoomValue, type ZoomValue } from '../zoom_value'
-  import { parseWikiLinksConfig, wikiLinkHtml, wikiLinkRegExp } from '../wiki_links'
+  import {
+    handleUnavailableWikiLinkClick,
+    parseWikiLinksConfig,
+    wikiLinkDevicePolicy,
+    wikiLinkHtml,
+    wikiLinkRegExp,
+  } from '../wiki_links'
   import {
     HIDDEN_UNSAVED_ENTRY,
     hasChangedAttrs,
@@ -129,7 +135,7 @@
   } from '../native_push'
   import { NATIVE_PUSH_BG_REFRESH_FN } from '../native_push_bg'
   import { createTapCue, type TapCueBounds, type TapCueView } from '../tap_cue'
-  import { createShellSwipeController, type NavigationLike, type RouteSwipeRefusal, type SwipeCueView } from '../shell_swipe'
+  import { createShellSwipeController, type NavigationLike, type RouteSwipeRefusal, type SwipeCueView, type SwipeKind } from '../shell_swipe'
   import {
     HAPTICS_MESSAGES, createHapticGlobal, installHaptics, parseHapticsCommand,
     postHaptic, readHapticsPreference, writeHapticsPreference,
@@ -612,6 +618,13 @@
     // the html cache, the memoized expansion and any retained element of every item, rendered
     // now or shown later, miss; an equal value changes nothing. Returns the accepted config,
     // null for a clearing, undefined for a refused value (which is kept out)
+    // device facts read ONCE per page load and never saved; every rendering adapter reads the
+    // same transient policy from window['_wiki_link_policy']
+    window['_wiki_link_policy'] = wikiLinkDevicePolicy({
+      userAgent: navigator.userAgent,
+      platform: navigator.platform,
+      maxTouchPoints: navigator.maxTouchPoints,
+    })
     window['_wiki_links'] = null
     window['_wiki_links_epoch'] = 0 // the number of applied changes (a witness reads it)
     window['_set_wiki_links'] = (value: unknown) => {
@@ -630,11 +643,14 @@
       if (processed) items = items // trigger svelte render
       return config
     }
-    // the ONE anchor form and the grammar for renderers outside the app (the todoer's rows, the
+    // the anchor builder and the grammar for renderers outside the app (the todoer's rows, the
     // #vault item's cells, the projection renderer): null without the setting or for a refused
-    // target, so the caller keeps its text
+    // target, so the caller keeps its text; receives the same per-page device policy
     window['_wiki_link_html'] = (target: string, text?: string | null, options?: { refs?: boolean }) =>
-      wikiLinkHtml(window['_wiki_links'], target, text, options)
+      wikiLinkHtml(window['_wiki_links'], target, text, {
+        refs: options?.refs,
+        policy: window['_wiki_link_policy'] ?? null,
+      })
     window['_wiki_link_regexp'] = wikiLinkRegExp
     // marks that item code puts left of items' numbers and in their edit menus (src/item_marks.ts):
     // null/undefined clears, a string marks every item with that tooltip, `[defaultTitle, overrides]`
@@ -8710,7 +8726,7 @@
   let swipeCueEl: HTMLDivElement | null = null, swipeBackEl: HTMLSpanElement | null = null, swipeFwdEl: HTMLSpanElement | null = null
   onMount(() => {
     if (!nativeShellAtLoad || !document.documentElement.hasAttribute('data-mindpage-edges')) return
-    const routeRefusal = (): RouteSwipeRefusal | null => {
+    const routeRefusal = (kind?: SwipeKind): RouteSwipeRefusal | null => {
       if (!(nativeShellAtLoad && document.documentElement.hasAttribute('data-mindpage-edges') &&
           window.self === window.top && !fixed && !isSharedOrigin(hostname) && isAllowedNativeSignInUrl(location.href) &&
           document.defaultView === window && document.visibilityState === 'visible' &&
@@ -8722,7 +8738,7 @@
           !firestore_shutdown_prompted && !ingressStopped && !(window as unknown as RelayWindowLike)._notification_account_left)) return 'route_ready'
       if (historyUnsettled() || scrollBackPending || popStateScrollPending || historyUpdatePending || pendingHistory.hasPending() || stopPending || editorChangePending || launchQueryKept) return 'route_hist'
       const held = removeZWSP(currentState().editorText ?? ''), box = textArea(-1)
-      return !items.some(item => item.editing || item.composing) && removeZWSP(editorText) === held && (!box || removeZWSP(box.value) === held) ? null : 'route_draft'
+      return !items.some(item => item.composing || (kind !== 'pair' && item.editing)) && removeZWSP(editorText) === held && (!box || removeZWSP(box.value) === held) ? null : 'route_draft'
     }
     const createSwipeCueView = (wrap: HTMLDivElement, back: HTMLSpanElement, fwd: HTMLSpanElement): SwipeCueView => {
       let active: HTMLSpanElement | null = null, fade: Animation | null = null
@@ -8785,6 +8801,25 @@
   onMount(() => {
     const ctrl = installHaptics(window, document, { fixed })
     return () => ctrl.destroy()
+  })
+  // Route-owned capture-phase click delegate for unavailable wiki links: runs before widget
+  // stop-propagation handlers, cancels navigation synchronously, and opens the fixed modal.
+  onMount(() => {
+    let unavailableWikiLinkModalPending = false
+    const onUnavailableWikiLinkClick = (e: MouseEvent) => {
+      handleUnavailableWikiLinkClick(e, message => {
+        if (modal && !modal.visible() && !unavailableWikiLinkModalPending) {
+          unavailableWikiLinkModalPending = true
+          _modal_alert(message).finally(() => {
+            unavailableWikiLinkModalPending = false
+          })
+        }
+      })
+    }
+    document.addEventListener('click', onUnavailableWikiLinkClick, true)
+    return () => {
+      document.removeEventListener('click', onUnavailableWikiLinkClick, true)
+    }
   })
   // maps a session outcome for every consumer that can own or join a REQUIRED prompt (review 88
   // §2.5): 'cancelled' signs out once and rejects with the legacy message (callers often swallow

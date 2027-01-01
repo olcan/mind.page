@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test'
 import { createRequire } from 'node:module'
 import { decodeEntities, grammarRefs, highlightCode, inertChildTags, renderInertMarkdown } from '../../src/inert_markdown.js'
+import { wikiLinkDevicePolicy, type WikiLinkPolicy, type WikiLinksConfig } from '../../src/wiki_links.js'
 // parseTags (the app's own parser, which the tag links' rows are read back with) reads the lodash
 // global `_` at call time
 ;(globalThis as any)._ = createRequire(import.meta.url)('lodash')
@@ -190,6 +191,261 @@ test('wiki links: the app-built anchor under the setting, text without it or for
     delete g.window
   }
   expect(html('see [[docs/x]]')).toContain('see &#91;&#91;docs&#47;x&#93;&#93;') // unconfigured: text
+})
+
+// Strict inert anchor audit for the three wiki-link forms (design wiki_links 2.7 / B1):
+// parses every `<a ...>` tag in rendered inert html, checks no `on*` handlers, and verifies
+// each `data-wiki-link` anchor matches ONLY the one form permitted by `(config, policy)`
+// including the configured web destination (never merely any marked HTTPS link).
+function auditInertAnchors(
+  rendered: string,
+  config: WikiLinksConfig | null,
+  policy: WikiLinkPolicy | null
+): string[] {
+  const violations: string[] = []
+  const decodeRefs = (s: string) => s.replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+  const scheme = (config?.url ?? '').trim().toLowerCase()
+  const fallbackActive = Boolean(
+    policy?.mobileDevice && (scheme.startsWith('vscode://') || scheme.startsWith('vscode-insiders://'))
+  )
+  for (const m of rendered.matchAll(/<a\b([^>]*)>/gi)) {
+    const rawAttrs = m[1]
+    const attrs = new Map<string, string>()
+    for (const am of rawAttrs.matchAll(/\s([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:="([^"]*)")?/g)) {
+      const name = am[1].toLowerCase()
+      if (attrs.has(name)) violations.push(`duplicate attr ${name}`)
+      attrs.set(name, am[2] ?? '')
+    }
+    const names = [...attrs.keys()].sort()
+    if (names.some(n => n.startsWith('on'))) {
+      violations.push(`handler attr on anchor: ${rawAttrs}`)
+      continue
+    }
+    const href = decodeRefs(attrs.get('href') ?? '')
+    if (!attrs.has('data-wiki-link')) {
+      if (!/^(?:https?|mailto):/i.test(href)) violations.push(`non-http(s)/mailto anchor: ${href}`)
+      if (attrs.get('target') !== '_blank' || attrs.get('rel') !== 'noopener')
+        violations.push(`ordinary inert anchor missing target/rel: ${rawAttrs}`)
+      continue
+    }
+    if (!config) {
+      violations.push(`wiki anchor emitted without config: ${rawAttrs}`)
+      continue
+    }
+    const title = decodeRefs(attrs.get('title') ?? '')
+    if (!href || !title) {
+      violations.push(`wiki anchor missing href or title: ${rawAttrs}`)
+      continue
+    }
+    const [head, tail] = config.url.split('{link}')
+    const editorHrefOk =
+      tail === undefined
+        ? href.startsWith(head + '?path=')
+        : href.startsWith(head) &&
+          href.endsWith(tail) &&
+          /^[A-Za-z0-9_-]+$/.test(href.slice(head.length, href.length - tail.length))
+    let webHrefOk = false
+    if (typeof config.web == 'string' && config.web.includes('{path}')) {
+      const parts = config.web.split('{path}')
+      if (parts.length === 2 && /^https:\/\//i.test(parts[0]) && href.startsWith(parts[0]) && href.endsWith(parts[1])) {
+        const mid = href.slice(parts[0].length, href.length - parts[1].length)
+        const segs = mid.split('/')
+        if (mid.length > 0 && !/[?#\s\\]/.test(mid) && segs.every(s => s !== '' && s !== '.' && s !== '..')) {
+          try {
+            const expected = new URL(config.web.replace('{path}', 'wikilinkplaceholder'))
+            const actual = new URL(href)
+            const prefix = expected.pathname.slice(0, expected.pathname.indexOf('wikilinkplaceholder'))
+            webHrefOk =
+              actual.protocol === 'https:' &&
+              actual.origin === expected.origin &&
+              actual.pathname.startsWith(prefix) &&
+              !actual.username &&
+              !actual.password &&
+              !actual.search &&
+              !actual.hash
+          } catch {
+            webHrefOk = false
+          }
+        }
+      }
+    }
+    const sig = names.join(',')
+    if (!fallbackActive) {
+      if (!(sig === 'data-wiki-link,href,title' && editorHrefOk)) violations.push(`invalid editor form: ${rawAttrs}`)
+    } else if (sig === 'data-wiki-link,href,rel,target,title') {
+      if (!(webHrefOk && attrs.get('target') === '_blank' && attrs.get('rel') === 'noopener'))
+        violations.push(`invalid web form: ${rawAttrs}`)
+    } else if (sig === 'data-wiki-link,data-wiki-link-action,href,title') {
+      if (!(attrs.get('data-wiki-link-action') === 'unavailable' && editorHrefOk))
+        violations.push(`invalid unavailable form: ${rawAttrs}`)
+    } else {
+      violations.push(`unrecognized wiki anchor shape (${sig}): ${rawAttrs}`)
+    }
+  }
+  return violations
+}
+
+test('wiki links: inert audit recognizes the exact three forms with fixed expected URL vectors and rejects wider shapes', () => {
+  const g = globalThis as unknown as { window?: Record<string, unknown> }
+  const prevWindow = g.window
+  const mobile = wikiLinkDevicePolicy({
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1',
+    platform: 'iPhone',
+    maxTouchPoints: 5,
+  })
+  const desktop = wikiLinkDevicePolicy({
+    userAgent:
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15',
+    platform: 'MacIntel',
+    maxTouchPoints: 0,
+  })
+  const packedWithWeb: WikiLinksConfig = {
+    url: 'vscode-insiders://editor.example/link/{link}',
+    root: '/Users/dev/repo',
+    web: 'https://example.test/org/repo/blob/main/{path}',
+  }
+  const packedNoWeb: WikiLinksConfig = {
+    url: 'vscode-insiders://editor.example/link/{link}',
+    root: '/Users/dev/repo',
+  }
+  const queryWithWeb: WikiLinksConfig = {
+    url: 'vscode://editor.example/file',
+    root: '/Users/dev/repo',
+    web: 'https://example.test/org/repo/blob/main/{path}',
+  }
+  const customWithWeb: WikiLinksConfig = {
+    url: 'obsidian://open',
+    web: 'https://example.test/org/repo/blob/main/{path}',
+  }
+
+  // Hand-written fixed expected anchors (never computed by wikiLinkUrl / wikiLinkWebUrl / wikiLinkHtml)
+  const FIXED_EDITOR_DOCS_X =
+    '<a href="vscode&#45;insiders&#58;&#47;&#47;editor&#46;example&#47;link&#47;eyJ2IjoxLCJwYXRoIjoiZG9jcy94Iiwicm9vdCI6Ii9Vc2Vycy9kZXYvcmVwbyJ9" title="docs&#47;x" data-wiki-link>the guide</a>'
+  const FIXED_WEB_DOCS_X =
+    '<a href="https&#58;&#47;&#47;example&#46;test&#47;org&#47;repo&#47;blob&#47;main&#47;docs&#47;x&#46;md" title="docs&#47;x" data-wiki-link target="_blank" rel="noopener">the guide</a>'
+  const FIXED_WEB_TOOL_PY =
+    '<a href="https&#58;&#47;&#47;example&#46;test&#47;org&#47;repo&#47;blob&#47;main&#47;bin&#47;tool&#46;py" title="bin&#47;tool&#46;py" data-wiki-link target="_blank" rel="noopener">bin&#47;tool&#46;py</a>'
+  const FIXED_WEB_PCT =
+    '<a href="https&#58;&#47;&#47;example&#46;test&#47;org&#47;repo&#47;blob&#47;main&#47;notes&#47;100&#37;2525&#46;md" title="notes&#47;100&#37;25" data-wiki-link target="_blank" rel="noopener">pct</a>'
+  const FIXED_UNAVAIL_DIFF =
+    '<a href="vscode&#45;insiders&#58;&#47;&#47;editor&#46;example&#47;link&#47;eyJ2IjoxLCJwYXRoIjoid29ya3RyZWVzL3QiLCJyb290IjoiL1VzZXJzL2Rldi9yZXBvIiwidmlldyI6ImRpZmYifQ" title="diff of worktrees&#47;t" data-wiki-link data-wiki-link-action="unavailable">the proposal</a>'
+  const FIXED_UNAVAIL_DOCS_X =
+    '<a href="vscode&#45;insiders&#58;&#47;&#47;editor&#46;example&#47;link&#47;eyJ2IjoxLCJwYXRoIjoiZG9jcy94Iiwicm9vdCI6Ii9Vc2Vycy9kZXYvcmVwbyJ9" title="docs&#47;x" data-wiki-link data-wiki-link-action="unavailable">the guide</a>'
+  const FIXED_WEB_LEGACY_DIFF =
+    '<a href="https&#58;&#47;&#47;example&#46;test&#47;org&#47;repo&#47;blob&#47;main&#47;worktrees&#47;t&#46;md" title="worktrees&#47;t" data-wiki-link target="_blank" rel="noopener">the proposal</a>'
+  const FIXED_CUSTOM_EDITOR =
+    '<a href="obsidian&#58;&#47;&#47;open&#63;path&#61;docs&#37;2Fx" title="docs&#47;x" data-wiki-link>the guide</a>'
+
+  try {
+    // 1. Desktop policy + packed + web: existing editor form
+    g.window = { _wiki_links: packedWithWeb, _wiki_link_policy: desktop }
+    const deskOut = html('see [[docs/x|the guide]] and [ext](https://other.example/page)')
+    expect(deskOut).toContain(FIXED_EDITOR_DOCS_X)
+    expect(auditInertAnchors(deskOut, packedWithWeb, desktop)).toEqual([])
+
+    // 2. Mobile + packed + web: web fallback for files, unavailable for packed diff, refused & model vscode: stay text
+    g.window = { _wiki_links: packedWithWeb, _wiki_link_policy: mobile }
+    const mobWebOut = html(
+      'see [[docs/x|the guide]], [[bin/tool.py]], [[notes/100%25|pct]], [[worktrees/t#diff|the proposal]], [[../x]], [bad](vscode://editor.example/file?path=docs/x), [ext](https://other.example/page)'
+    )
+    expect(mobWebOut).toContain(FIXED_WEB_DOCS_X)
+    expect(mobWebOut).toContain(FIXED_WEB_TOOL_PY)
+    expect(mobWebOut).toContain(FIXED_WEB_PCT)
+    expect(mobWebOut).toContain(FIXED_UNAVAIL_DIFF)
+    expect(mobWebOut).toContain('&#91;&#91;&#46;&#46;&#47;x&#93;&#93;')
+    expect(mobWebOut).toContain('bad (vscode&#58;&#47;&#47;editor&#46;example&#47;file&#63;path&#61;docs&#47;x)')
+    expect(mobWebOut.match(/<a /g)).toHaveLength(5)
+    expect(auditInertAnchors(mobWebOut, packedWithWeb, mobile)).toEqual([])
+
+    // 3. Mobile + packed without web: file link becomes unavailable with fixed editor href
+    g.window = { _wiki_links: packedNoWeb, _wiki_link_policy: mobile }
+    const mobNoWebOut = html('see [[docs/x|the guide]] and [[worktrees/t#diff|the proposal]]')
+    expect(mobNoWebOut).toContain(FIXED_UNAVAIL_DOCS_X)
+    expect(mobNoWebOut).toContain(FIXED_UNAVAIL_DIFF)
+    expect(auditInertAnchors(mobNoWebOut, packedNoWeb, mobile)).toEqual([])
+
+    // 4. Mobile + legacy query + web: #diff drops fragment and becomes web fallback
+    g.window = { _wiki_links: queryWithWeb, _wiki_link_policy: mobile }
+    const mobQueryOut = html('see [[worktrees/t#diff|the proposal]]')
+    expect(mobQueryOut).toContain(FIXED_WEB_LEGACY_DIFF)
+    expect(auditInertAnchors(mobQueryOut, queryWithWeb, mobile)).toEqual([])
+
+    // 5. Mobile + non-vscode handler + web: keeps existing editor form
+    g.window = { _wiki_links: customWithWeb, _wiki_link_policy: mobile }
+    const mobCustomOut = html('see [[docs/x|the guide]]')
+    expect(mobCustomOut).toContain(FIXED_CUSTOM_EDITOR)
+    expect(auditInertAnchors(mobCustomOut, customWithWeb, mobile)).toEqual([])
+  } finally {
+    if (prevWindow === undefined) delete g.window
+    else g.window = prevWindow
+  }
+
+  // Negative audit checks: the audit must NOT accept arbitrary marked HTTPS links, wrong attrs, or handlers
+  for (const [label, forged, cfg, pol] of [
+    [
+      'marked HTTPS link to unconfigured host',
+      '<a href="https://evil.example/org/repo/blob/main/docs/x.md" title="docs/x" data-wiki-link target="_blank" rel="noopener">x</a>',
+      packedWithWeb,
+      mobile,
+    ],
+    [
+      'marked web link with dot-segment traversal',
+      '<a href="https://example.test/org/repo/blob/main/../../secret" title="x" data-wiki-link target="_blank" rel="noopener">x</a>',
+      packedWithWeb,
+      mobile,
+    ],
+    [
+      'marked web link missing rel=noopener',
+      '<a href="https://example.test/org/repo/blob/main/docs/x.md" title="docs/x" data-wiki-link target="_blank">x</a>',
+      packedWithWeb,
+      mobile,
+    ],
+    [
+      'marked web link with rel=opener',
+      '<a href="https://example.test/org/repo/blob/main/docs/x.md" title="docs/x" data-wiki-link target="_blank" rel="opener">x</a>',
+      packedWithWeb,
+      mobile,
+    ],
+    [
+      'marked web link with inline onclick',
+      '<a href="https://example.test/org/repo/blob/main/docs/x.md" title="docs/x" data-wiki-link target="_blank" rel="noopener" onclick="alert(1)">x</a>',
+      packedWithWeb,
+      mobile,
+    ],
+    [
+      'marked unavailable link carrying target=_blank',
+      '<a href="vscode-insiders://editor.example/link/eyJ2IjoxLCJwYXRoIjoiZG9jcy94Iiwicm9vdCI6Ii9Vc2Vycy9kZXYvcmVwbyJ9" title="docs/x" data-wiki-link data-wiki-link-action="unavailable" target="_blank">x</a>',
+      packedNoWeb,
+      mobile,
+    ],
+    [
+      'marked unavailable link with inline onclick',
+      '<a href="vscode-insiders://editor.example/link/eyJ2IjoxLCJwYXRoIjoiZG9jcy94Iiwicm9vdCI6Ii9Vc2Vycy9kZXYvcmVwbyJ9" title="docs/x" data-wiki-link data-wiki-link-action="unavailable" onclick="alert(1)">x</a>',
+      packedNoWeb,
+      mobile,
+    ],
+    [
+      'marked unavailable link with wrong action value',
+      '<a href="vscode-insiders://editor.example/link/eyJ2IjoxLCJwYXRoIjoiZG9jcy94Iiwicm9vdCI6Ii9Vc2Vycy9kZXYvcmVwbyJ9" title="docs/x" data-wiki-link data-wiki-link-action="other">x</a>',
+      packedNoWeb,
+      mobile,
+    ],
+    [
+      'bare editor link on mobile under vscode-insiders',
+      '<a href="vscode-insiders://editor.example/link/eyJ2IjoxLCJwYXRoIjoiZG9jcy94Iiwicm9vdCI6Ii9Vc2Vycy9kZXYvcmVwbyJ9" title="docs/x" data-wiki-link>x</a>',
+      packedWithWeb,
+      mobile,
+    ],
+    [
+      'web fallback form emitted on desktop',
+      '<a href="https://example.test/org/repo/blob/main/docs/x.md" title="docs/x" data-wiki-link target="_blank" rel="noopener">x</a>',
+      packedWithWeb,
+      desktop,
+    ],
+  ] as const) {
+    expect(auditInertAnchors(forged, cfg, pol).length, label).toBeGreaterThan(0)
+  }
 })
 
 test('fenced code: plain without a highlighter, filtered spans with one', () => {

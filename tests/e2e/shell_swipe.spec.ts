@@ -1855,6 +1855,399 @@ test('shell swipe restores query and scroll', async ({ browser, browserName }) =
     await resizeViewport(page, 390, 844)
     await scrollAndRecord(page, bBodyPos, 'body')
 
+    // 1e4. Two-finger swipe in Body layout with an open saved item editor (Chromium real multi-touch):
+    // single-finger edge stroke and pair contact on textarea stay refused; two reading-content contacts
+    // traverse Back and Forward by one exact step without blurring, focusing, saving, or losing the draft.
+    if (cdp) {
+      expect(await page.evaluate(() => window._scroller_mode), '1e4: Body layout active').toBe('body')
+      await page.evaluate(y => window._scroll_to(y), bodyMetrics.headerTop)
+      await waitScrollQuiet(page)
+
+      const beforeOpen = await page.evaluate(() => {
+        const list = window.__items as unknown as Array<{
+          id: string
+          label?: string
+          savedId?: string
+          text?: string
+          savedText?: string
+          editing?: boolean
+          saving?: boolean
+          saveSeq?: number
+        }>
+        const target = list.find(it => it.label === '#sw_b')
+        return target
+          ? {
+              id: target.id,
+              savedId: target.savedId ?? null,
+              savedText: target.savedText ?? '',
+              text: target.text ?? '',
+              editing: !!target.editing,
+              saving: !!target.saving,
+              saveSeq: target.saveSeq ?? 0,
+            }
+          : null
+      })
+      expect(beforeOpen, '1e4: saved #sw_b item found').toBeTruthy()
+      expect(beforeOpen!.savedId, '1e4: #sw_b is a saved item').toBeTruthy()
+      expect(beforeOpen!.text, '1e4: #sw_b clean before opening').toBe(beforeOpen!.savedText)
+      expect(beforeOpen!.editing, '1e4: #sw_b closed before opening').toBe(false)
+      expect(beforeOpen!.saving, '1e4: #sw_b not saving before opening').toBe(false)
+
+      const editId = beforeOpen!.id
+      const originalSavedText = beforeOpen!.savedText
+      const originalSaveSeq = beforeOpen!.saveSeq
+
+      const openPt = await centerOf(
+        page,
+        `.column:not(.hidden) .super-container:not(.hidden) > .container[data-item-id="${editId}"] .item p`,
+      )
+      await cdpTap(cdp, openPt.x, openPt.y)
+
+      const editTa = page.locator(`#textarea-${editId}`)
+      await expect(editTa, '1e4: item editor textarea visible after tap').toBeVisible({ timeout: 10_000 })
+      await expect(editTa, '1e4: item editor textarea focused after tap').toBeFocused({ timeout: 10_000 })
+
+      const draftMarker = ' [swipe_edit_draft]'
+      const caretBeforeType = await page.evaluate(id => {
+        const ta = document.getElementById(`textarea-${id}`) as HTMLTextAreaElement
+        return { start: ta.selectionStart, end: ta.selectionEnd }
+      }, editId)
+      expect(caretBeforeType.start, '1e4: collapsed caret before typing').toBe(caretBeforeType.end)
+
+      await page.keyboard.insertText(draftMarker)
+      await waitScrollQuiet(page)
+
+      const readEditState = () =>
+        page.evaluate(id => {
+          const strip = (s: string) => s.replace(/\u200b/g, '')
+          const nav = (
+            window as unknown as {
+              navigation: {
+                currentEntry: { key: string; index: number }
+                entries: () => Array<{ key: string; index: number }>
+              }
+            }
+          ).navigation
+          const cur = nav.currentEntry
+          const entries = nav.entries()
+          const prev = entries[cur.index - 1] ?? null
+          const w = window as unknown as {
+            _history?: Array<{ editorText?: string; scrollPosition?: number }>
+            _history_index: number
+          }
+          const histCur = w._history?.[w._history_index] ?? null
+          const histPrev = w._history?.[w._history_index - 1] ?? null
+          const list = window.__items as unknown as Array<{
+            id: string
+            editing?: boolean
+            composing?: boolean
+            text?: string
+            savedText?: string
+            editorText?: string
+            saving?: boolean
+            saveTask?: unknown
+            unackedWrites?: unknown[]
+            saveSeq?: number
+          }>
+          const item = list.find(it => it.id === id) ?? null
+          const ta = document.getElementById(`textarea-${id}`) as HTMLTextAreaElement | null
+          const taRect = ta ? ta.getBoundingClientRect() : null
+          const taVisible = !!ta && !!taRect && taRect.width > 0 && taRect.height > 0 && getComputedStyle(ta).visibility !== 'hidden'
+          return {
+            key: cur.key,
+            index: cur.index,
+            prevKey: prev?.key ?? null,
+            prevIndex: prev?.index ?? null,
+            histIndex: w._history_index,
+            histCurQuery: histCur?.editorText ?? null,
+            histCurScroll: histCur?.scrollPosition ?? null,
+            histPrevQuery: histPrev?.editorText ?? null,
+            histPrevScroll: histPrev?.scrollPosition ?? null,
+            query: (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).value,
+            bodyTop: document.body.scrollTop,
+            winY: window.scrollY,
+            activeId: document.activeElement?.id ?? null,
+            editing: !!item?.editing,
+            composing: !!item?.composing,
+            taVisible,
+            domDraft: ta ? strip(ta.value) : null,
+            modelDraft: typeof item?.editorText === 'string' ? strip(item.editorText) : null,
+            itemText: item?.text ?? null,
+            savedText: item?.savedText ?? null,
+            saveSeq: item ? (item.saveSeq ?? 0) : -1,
+            saving: !!item?.saving || !!item?.saveTask || !!item?.unackedWrites?.length,
+            selStart: ta ? ta.selectionStart : -1,
+            selEnd: ta ? ta.selectionEnd : -1,
+          }
+        }, editId)
+
+      const typedState = await readEditState()
+      expect(typedState.activeId, '1e4: item textarea focused after typing draft').toBe(`textarea-${editId}`)
+      expect(typedState.selStart, '1e4: collapsed caret after typing draft').toBe(typedState.selEnd)
+      expect(typedState.domDraft, '1e4: draft present in DOM textarea').toContain(draftMarker)
+      expect(typedState.modelDraft, '1e4: draft present in item.editorText').toBe(typedState.domDraft)
+      expect(typedState.savedText, '1e4: savedText unchanged after typing draft').toBe(originalSavedText)
+      expect(typedState.itemText, '1e4: item.text unchanged after typing draft').toBe(originalSavedText)
+      expect(typedState.saveSeq, '1e4: no save triggered by typing draft').toBe(originalSaveSeq)
+
+      const expectedDraft = typedState.domDraft!
+      const expectedCaret = typedState.selStart
+
+      // Position Entry B so the textarea bottom sits in the upper viewport (hit-testable) while reading
+      // prose stands below it, at a recorded scroll offset distinct from Entry A's aBodyPos.
+      const bEditTarget = await page.evaluate(
+        ({ id, aPos, headerTop }) => {
+          const ta = document.getElementById(`textarea-${id}`) as HTMLTextAreaElement
+          const r = ta.getBoundingClientRect()
+          const bottomDoc = document.body.scrollTop + r.bottom
+          const maxY = document.body.scrollHeight - document.body.clientHeight - 100
+          const clamp = (y: number) => Math.max(headerTop, Math.min(maxY, Math.round(y)))
+          const c1 = clamp(bottomDoc - 240)
+          if (Math.abs(c1 - aPos) >= 180) return c1
+          const c2 = clamp(bottomDoc - 340)
+          if (Math.abs(c2 - aPos) >= 180) return c2
+          return clamp(bottomDoc - 140)
+        },
+        { id: editId, aPos: aBodyPos, headerTop: bodyMetrics.headerTop },
+      )
+      expect(Math.abs(bEditTarget - aBodyPos), '1e4: Entry B edit scroll target distinct from Entry A').toBeGreaterThanOrEqual(150)
+      const bEditPos = await scrollAndRecord(page, bEditTarget, 'body')
+
+      // Recheck adjacent keys, queries, recorded offsets, focus, and caret AFTER opening and settling
+      const settledEdit = await readEditState()
+      expect(settledEdit.prevKey, '1e4: adjacent Back entry key exists after opening').toBeTruthy()
+      expect(settledEdit.key, '1e4: current and adjacent Back keys are distinct').not.toBe(settledEdit.prevKey)
+      expect(settledEdit.index, '1e4: adjacent Back entry is index - 1').toBe(settledEdit.prevIndex! + 1)
+      expect(settledEdit.histPrevQuery, '1e4: adjacent Back entry query is Entry A').toBe('')
+      expect(settledEdit.histCurQuery, '1e4: current entry query is Entry B').toBe('#sw_b')
+      expect(Math.abs((settledEdit.histPrevScroll ?? -1) - aBodyPos), '1e4: Entry A recorded scroll offset intact').toBeLessThanOrEqual(2)
+      expect(Math.abs((settledEdit.histCurScroll ?? -1) - bEditPos), '1e4: Entry B recorded scroll offset settled').toBeLessThanOrEqual(2)
+      expect(Math.abs((settledEdit.histCurScroll ?? 0) - (settledEdit.histPrevScroll ?? 0)), '1e4: adjacent recorded offsets distinct').toBeGreaterThanOrEqual(150)
+      expect(settledEdit.activeId, '1e4: textarea stayed focused after scroll settle').toBe(`textarea-${editId}`)
+      expect([settledEdit.selStart, settledEdit.selEnd], '1e4: collapsed caret intact after scroll settle').toEqual([expectedCaret, expectedCaret])
+
+      const bEditKey = settledEdit.key
+      const bEditIndex = settledEdit.index
+      const aEditKey = settledEdit.prevKey!
+
+      // Verified textarea + prose contact pair for refusal check
+      const taAndProse = await page.evaluate(
+        ({ id, sel }) => {
+          const ta = document.getElementById(`textarea-${id}`) as HTMLTextAreaElement | null
+          const itemsRoot = document.querySelector('.items')
+          if (!ta || !itemsRoot) return null
+          const headerBottom = document.querySelector('.header')?.getBoundingClientRect().bottom ?? 0
+          const r = ta.getBoundingClientRect()
+          const x = Math.round(r.left + r.width / 2)
+          const minTaY = Math.max(Math.ceil(headerBottom) + 10, Math.ceil(r.top) + 12, 20)
+          const maxTaY = Math.min(Math.floor(r.bottom) - 12, window.innerHeight - 160)
+          let taY: number | null = null
+          for (let y = maxTaY; y >= minTaY; y -= 12) {
+            if (document.elementFromPoint(x, y) === ta) {
+              taY = y
+              break
+            }
+          }
+          if (taY === null) return null
+          let proseY: number | null = null
+          for (let y = Math.max(Math.ceil(r.bottom) + 24, taY + 60); y <= window.innerHeight - 80; y += 20) {
+            const hit = document.elementFromPoint(x, y)
+            if (hit && itemsRoot.contains(hit) && !hit.closest(sel)) {
+              proseY = y
+              break
+            }
+          }
+          return proseY !== null ? { x, taY, proseY } : null
+        },
+        { id: editId, sel: REAL_CONTROL_SELECTOR },
+      )
+      expect(taAndProse, '1e4: verified textarea contact and reading-prose contact in viewport').toBeTruthy()
+
+      await page.evaluate(() => {
+        const nav = (window as unknown as { navigation: EventTarget }).navigation
+        const w = window as unknown as { __e2eEditNavCount?: number; __e2eEditNavOff?: () => void }
+        w.__e2eEditNavCount = 0
+        const onNav = () => {
+          w.__e2eEditNavCount = (w.__e2eEditNavCount ?? 0) + 1
+        }
+        nav.addEventListener('navigate', onNav)
+        w.__e2eEditNavOff = () => {
+          nav.removeEventListener('navigate', onNav)
+          delete w.__e2eEditNavOff
+        }
+      })
+
+      try {
+        // Refusal 1: two-finger swipe with one contact on the open textarea -> refused
+        await takeHaptics(page)
+        await waitScrollQuiet(page)
+        await cdpTwoFingerSwipe(
+          cdp,
+          { x: taAndProse!.x, y1: taAndProse!.taY, y2: taAndProse!.proseY },
+          [
+            { dx: 30, dy: 0 },
+            { dx: 60, dy: 0 },
+            { dx: 90, dy: 0 },
+          ],
+        )
+        await page.waitForTimeout(150)
+        const afterTaRefusal = await readEditState()
+        const taNavEvents = await page.evaluate(() => (window as unknown as { __e2eEditNavCount?: number }).__e2eEditNavCount ?? -1)
+        expect(taNavEvents, '1e4: textarea contact triggers zero navigate events').toBe(0)
+        expect(afterTaRefusal.key, '1e4: textarea contact stays on Entry B').toBe(bEditKey)
+        expect(afterTaRefusal.index, '1e4: textarea contact index unchanged').toBe(bEditIndex)
+        expect(afterTaRefusal.query, '1e4: textarea contact query unchanged').toBe('#sw_b')
+        expect(Math.abs(afterTaRefusal.bodyTop - bEditPos), '1e4: textarea contact scroll unchanged').toBeLessThanOrEqual(2)
+        expect(afterTaRefusal.editing, '1e4: textarea contact keeps item editing').toBe(true)
+        expect(afterTaRefusal.domDraft, '1e4: textarea contact keeps DOM draft').toBe(expectedDraft)
+        expect(afterTaRefusal.modelDraft, '1e4: textarea contact keeps model draft').toBe(expectedDraft)
+        expect(afterTaRefusal.savedText, '1e4: textarea contact leaves savedText unchanged').toBe(originalSavedText)
+        expect(afterTaRefusal.saveSeq, '1e4: textarea contact triggers no save').toBe(originalSaveSeq)
+        expect(afterTaRefusal.activeId, '1e4: textarea contact keeps focus on item textarea').toBe(`textarea-${editId}`)
+        expect([afterTaRefusal.selStart, afterTaRefusal.selEnd], '1e4: textarea contact keeps collapsed caret').toEqual([expectedCaret, expectedCaret])
+        expect(await takeHaptics(page), '1e4: textarea contact emits no haptics').toEqual([])
+        expect(await readCueCleanup(page), '1e4: textarea contact shows no cue').toEqual(HOLD_CLEAN)
+
+        // Refusal 2: one-finger left-edge swipe on reading prose while item editor is open -> refused
+        const edgeEditSpot = await findEdgeReadingSpot(page, 'left')
+        await takeHaptics(page)
+        await waitScrollQuiet(page)
+        await cdpOneFingerSwipe(cdp, edgeEditSpot, [
+          { dx: 30, dy: 0 },
+          { dx: 60, dy: 0 },
+          { dx: 95, dy: 0 },
+        ])
+        await page.waitForTimeout(150)
+        const afterEdgeRefusal = await readEditState()
+        const edgeNavEvents = await page.evaluate(() => (window as unknown as { __e2eEditNavCount?: number }).__e2eEditNavCount ?? -1)
+        expect(edgeNavEvents, '1e4: single-finger edge swipe while editing triggers zero navigate events').toBe(0)
+        expect(afterEdgeRefusal.key, '1e4: single-finger edge swipe stays on Entry B').toBe(bEditKey)
+        expect(afterEdgeRefusal.editing, '1e4: single-finger edge swipe keeps item editing').toBe(true)
+        expect(afterEdgeRefusal.domDraft, '1e4: single-finger edge swipe keeps DOM draft').toBe(expectedDraft)
+        expect(afterEdgeRefusal.modelDraft, '1e4: single-finger edge swipe keeps model draft').toBe(expectedDraft)
+        expect(afterEdgeRefusal.savedText, '1e4: single-finger edge swipe leaves savedText unchanged').toBe(originalSavedText)
+        expect(afterEdgeRefusal.saveSeq, '1e4: single-finger edge swipe triggers no save').toBe(originalSaveSeq)
+        expect(afterEdgeRefusal.activeId, '1e4: single-finger edge swipe keeps focus on item textarea').toBe(`textarea-${editId}`)
+        expect([afterEdgeRefusal.selStart, afterEdgeRefusal.selEnd], '1e4: single-finger edge swipe keeps collapsed caret').toEqual([expectedCaret, expectedCaret])
+        expect(await takeHaptics(page), '1e4: single-finger edge swipe emits no haptics').toEqual([])
+        expect(await readCueCleanup(page), '1e4: single-finger edge swipe shows no cue').toEqual(HOLD_CLEAN)
+      } finally {
+        await page.evaluate(() => (window as unknown as { __e2eEditNavOff?: () => void }).__e2eEditNavOff?.())
+      }
+
+      const findEditReadingPair = async (label: string): Promise<{ x: number; y1: number; y2: number }> => {
+        const spot = await page.evaluate(sel => {
+          const itemsRoot = document.querySelector('.items')
+          if (!itemsRoot) return null
+          const headerBottom = document.querySelector('.header')?.getBoundingClientRect().bottom ?? 0
+          const minY = Math.max(Math.ceil(headerBottom) + 30, 140)
+          const maxY = window.innerHeight - 100
+          const ok = (el: Element | null) => !!el && itemsRoot.contains(el) && !el.closest(sel)
+          for (let y = minY + 20; y + 60 <= maxY; y += 20) {
+            const x = 180
+            if (ok(document.elementFromPoint(x, y)) && ok(document.elementFromPoint(x, y + 60))) {
+              return { x, y1: y, y2: y + 60 }
+            }
+          }
+          return null
+        }, REAL_CONTROL_SELECTOR)
+        expect(spot, `${label}: two verified reading-content hits in viewport`).toBeTruthy()
+        return spot!
+      }
+
+      // Two verified reading hits -> Back one exact step to Entry A
+      const backEditSpot = await findEditReadingPair('1e4 Back')
+      await takeHaptics(page)
+      await waitScrollQuiet(page)
+      await cdpTwoFingerSwipe(cdp, backEditSpot, [
+        { dx: 30, dy: 0 },
+        { dx: 60, dy: 0 },
+        { dx: 90, dy: 0 },
+      ])
+      await waitSettledTraversal(page, '')
+      const afterBack = await readEditState()
+      expect(afterBack.key, '1e4 Back: landed on exact adjacent Entry A key').toBe(aEditKey)
+      expect(afterBack.index, '1e4 Back: stepped back by exactly 1').toBe(bEditIndex - 1)
+      expect(afterBack.query, '1e4 Back: restored Entry A query').toBe('')
+      expect(Math.abs(afterBack.bodyTop - aBodyPos), `1e4 Back: Body scroll ${afterBack.bodyTop} vs ${aBodyPos}`).toBeLessThanOrEqual(2)
+      expect(afterBack.winY, '1e4 Back: window.scrollY stays 0').toBe(0)
+      expect(afterBack.editing, '1e4 Back: same item by ID still editing').toBe(true)
+      expect(afterBack.taVisible, '1e4 Back: item textarea still rendered and visible').toBe(true)
+      expect(afterBack.domDraft, '1e4 Back: draft intact in DOM').toBe(expectedDraft)
+      expect(afterBack.modelDraft, '1e4 Back: draft intact in item.editorText').toBe(expectedDraft)
+      expect(afterBack.savedText, '1e4 Back: savedText unchanged').toBe(originalSavedText)
+      expect(afterBack.itemText, '1e4 Back: item.text unchanged').toBe(originalSavedText)
+      expect(afterBack.saveSeq, '1e4 Back: no save occurred').toBe(originalSaveSeq)
+      expect(afterBack.saving, '1e4 Back: no pending save').toBe(false)
+      expect(afterBack.activeId, '1e4 Back: focus stayed on item textarea without refocusing').toBe(`textarea-${editId}`)
+      expect([afterBack.selStart, afterBack.selEnd], '1e4 Back: collapsed caret intact without refocusing').toEqual([expectedCaret, expectedCaret])
+      expect(await takeHaptics(page), '1e4 Back: reveal + commit lights').toEqual(['light', 'light'])
+
+      // Two verified reading hits on Entry A -> Forward one exact step back to Entry B
+      const fwdEditSpot = await findEditReadingPair('1e4 Forward')
+      await takeHaptics(page)
+      await waitScrollQuiet(page)
+      await cdpTwoFingerSwipe(cdp, fwdEditSpot, [
+        { dx: -30, dy: 0 },
+        { dx: -60, dy: 0 },
+        { dx: -90, dy: 0 },
+      ])
+      await waitSettledTraversal(page, '#sw_b')
+      const afterFwd = await readEditState()
+      expect(afterFwd.key, '1e4 Forward: returned to exact Entry B key').toBe(bEditKey)
+      expect(afterFwd.index, '1e4 Forward: stepped forward by exactly 1').toBe(bEditIndex)
+      expect(afterFwd.query, '1e4 Forward: restored Entry B query').toBe('#sw_b')
+      expect(Math.abs(afterFwd.bodyTop - bEditPos), `1e4 Forward: Body scroll ${afterFwd.bodyTop} vs ${bEditPos}`).toBeLessThanOrEqual(2)
+      expect(afterFwd.winY, '1e4 Forward: window.scrollY stays 0').toBe(0)
+      expect(afterFwd.editing, '1e4 Forward: same item by ID still editing').toBe(true)
+      expect(afterFwd.taVisible, '1e4 Forward: item textarea still rendered and visible').toBe(true)
+      expect(afterFwd.domDraft, '1e4 Forward: draft intact in DOM').toBe(expectedDraft)
+      expect(afterFwd.modelDraft, '1e4 Forward: draft intact in item.editorText').toBe(expectedDraft)
+      expect(afterFwd.savedText, '1e4 Forward: savedText unchanged').toBe(originalSavedText)
+      expect(afterFwd.itemText, '1e4 Forward: item.text unchanged').toBe(originalSavedText)
+      expect(afterFwd.saveSeq, '1e4 Forward: no save occurred').toBe(originalSaveSeq)
+      expect(afterFwd.saving, '1e4 Forward: no pending save').toBe(false)
+      expect(afterFwd.activeId, '1e4 Forward: focus stayed on item textarea without refocusing').toBe(`textarea-${editId}`)
+      expect([afterFwd.selStart, afterFwd.selEnd], '1e4 Forward: collapsed caret intact without refocusing').toEqual([expectedCaret, expectedCaret])
+      expect(await takeHaptics(page), '1e4 Forward: reveal + commit lights').toEqual(['light', 'light'])
+
+      // Ordinary browser history parity in the same open-editor fixture (goBack / goForward)
+      await page.goBack()
+      await waitSettledTraversal(page, '')
+      const histBack = await readEditState()
+      expect(histBack.key, '1e4 ordinary Back: same Entry A key as swipe').toBe(afterBack.key)
+      expect(Math.abs(histBack.bodyTop - afterBack.bodyTop), `1e4 ordinary Back scroll ${histBack.bodyTop} vs swipe ${afterBack.bodyTop}`).toBeLessThanOrEqual(2)
+      expect(histBack.activeId, '1e4 ordinary Back: same focus as swipe').toBe(afterBack.activeId)
+      expect([histBack.selStart, histBack.selEnd], '1e4 ordinary Back: same caret as swipe').toEqual([afterBack.selStart, afterBack.selEnd])
+      expect(histBack.domDraft, '1e4 ordinary Back: draft intact').toBe(expectedDraft)
+      expect(histBack.saveSeq, '1e4 ordinary Back: no save').toBe(originalSaveSeq)
+
+      await page.goForward()
+      await waitSettledTraversal(page, '#sw_b')
+      const histFwd = await readEditState()
+      expect(histFwd.key, '1e4 ordinary Forward: same Entry B key as swipe').toBe(afterFwd.key)
+      expect(Math.abs(histFwd.bodyTop - afterFwd.bodyTop), `1e4 ordinary Forward scroll ${histFwd.bodyTop} vs swipe ${afterFwd.bodyTop}`).toBeLessThanOrEqual(2)
+      expect(histFwd.activeId, '1e4 ordinary Forward: same focus as swipe').toBe(afterFwd.activeId)
+      expect([histFwd.selStart, histFwd.selEnd], '1e4 ordinary Forward: same caret as swipe').toEqual([afterFwd.selStart, afterFwd.selEnd])
+      expect(histFwd.domDraft, '1e4 ordinary Forward: draft intact').toBe(expectedDraft)
+      expect(histFwd.saveSeq, '1e4 ordinary Forward: no save').toBe(originalSaveSeq)
+
+      // Cleanup: discard draft (text stays originalSavedText; discard may save soft-touched timestamp)
+      await page.keyboard.press('Escape')
+      await expect(page.locator('.background.visible .modal .button.confirm'), '1e4 cleanup: discard confirm dialog visible').toBeVisible({ timeout: 5_000 })
+      await page.locator('.background.visible .modal .button.confirm').click()
+      await expect(editTa, '1e4 cleanup: item editor closed after discard').toBeHidden({ timeout: 10_000 })
+      await waitAllSaved(page)
+      const afterDiscard = await readEditState()
+      expect(afterDiscard.editing, '1e4 cleanup: item no longer editing').toBe(false)
+      expect(afterDiscard.savedText, '1e4 cleanup: savedText unchanged after discard').toBe(originalSavedText)
+      expect(afterDiscard.itemText, '1e4 cleanup: item.text unchanged after discard').toBe(originalSavedText)
+      await page.evaluate(() => (window as unknown as { _update_dom: () => Promise<void> })._update_dom())
+      await waitScrollQuiet(page)
+      await page.evaluate(() => (document.getElementById('textarea-mindbox') as HTMLTextAreaElement).blur())
+      await scrollAndRecord(page, bBodyPos, 'body')
+    }
+
     // 1f. Intervening unnamed fragment crossing (must not strand on positionUnknown)
     await performSwipe(page, cdp, -1)
     await waitSettledTraversal(page, '')

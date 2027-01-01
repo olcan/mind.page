@@ -986,6 +986,7 @@
     // below; the exclusions are the tag pass's (code spans, html, macros), so a span inside
     // inline code keeps its brackets
     const wikiConfig = window['_wiki_links'] ?? null
+    const wikiPolicy = window['_wiki_link_policy'] ?? null
     const wikiMasked: string[] = []
     const wikiMaskRegex = wikiConfig ? new RegExp(tagRegexExclusions + '|' + wikiLinkRegExp().source, 'gs') : null
     let insideBlock = false
@@ -1300,7 +1301,8 @@
     marked.use({ renderer }) // note a bare renderer instance is silently ignored by marked.use
     // the wiki links extension (src/wiki_links.ts), only under the setting: an unconfigured
     // account renders exactly as before
-    if (wikiConfig) marked.use({ extensions: [wikiLinkExtension(() => wikiConfig)] })
+    if (wikiConfig)
+      marked.use({ extensions: [wikiLinkExtension(() => wikiConfig, { getPolicy: () => wikiPolicy })] })
     // the INERT extension (bridge reviews 182-184): an inline tokenizer for the grammar
     // markers of THIS render's claimed regions. Marked runs inline tokenizers wherever it
     // lexes ORDINARY TEXT (a paragraph, list item, blockquote, heading, table cell) but

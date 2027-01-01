@@ -207,7 +207,13 @@ marked.use(markedExtendedTables())
 // wiki links (src/wiki_links.ts): item code that parses markdown through the global instance
 // gets the links under the account's setting, which the getter reads at parse time (inert
 // without one)
-marked.use({ extensions: [wikiLinkExtension(() => window['_wiki_links'] ?? null)] })
+marked.use({
+  extensions: [
+    wikiLinkExtension(() => window['_wiki_links'] ?? null, {
+      getPolicy: () => window['_wiki_link_policy'] ?? null,
+    }),
+  ],
+})
 window['marked'] = marked // global instance w/ extended tables and wiki links enabled
 
 // import/expose jupyter services under window.jupyter

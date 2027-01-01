@@ -22,7 +22,54 @@
 
 import type { TokenizerAndRendererExtension } from 'marked'
 
-export type WikiLinksConfig = { url: string; root?: string }
+export type WikiLinksConfig = { url: string; root?: string; web?: string }
+
+// Navigator fields used to compute the transient per-page device policy.
+export type WikiLinkDevice = {
+  userAgent?: string | null
+  platform?: string | null
+  maxTouchPoints?: number | null
+}
+
+// Transient device policy passed into renderers; never stored in account config.
+export type WikiLinkPolicy = { readonly mobileDevice: boolean }
+
+// Explicit action attribute and fixed message for the unavailable form on mobile devices.
+export const WIKI_LINK_UNAVAILABLE_ATTR = 'data-wiki-link-action'
+export const WIKI_LINK_UNAVAILABLE_VALUE = 'unavailable'
+export const WIKI_LINK_UNAVAILABLE_SELECTOR = `a[data-wiki-link][${WIKI_LINK_UNAVAILABLE_ATTR}="${WIKI_LINK_UNAVAILABLE_VALUE}"]`
+export const WIKI_LINK_UNAVAILABLE_MESSAGE =
+  'This link opens a file in the editor on a computer. It cannot open on this device.'
+
+// Capture-phase click handler for the unavailable wiki-link form alone: cancels navigation and
+// stops propagation synchronously before opening the fixed explanatory modal. Ordinary editor
+// and web fallback anchors do not match and continue through their existing handlers.
+export function handleUnavailableWikiLinkClick(
+  event: {
+    defaultPrevented?: boolean
+    button?: number
+    target?: EventTarget | null
+    preventDefault(): void
+    stopPropagation(): void
+  },
+  showModal: (message: string) => void
+): boolean {
+  if (event.defaultPrevented) return false
+  if (typeof event.button == 'number' && event.button !== 0) return false
+  const target = event.target as {
+    closest?: (selector: string) => unknown
+    parentElement?: { closest?: (selector: string) => unknown } | null
+  } | null | undefined
+  const anchor =
+    typeof target?.closest == 'function'
+      ? target.closest(WIKI_LINK_UNAVAILABLE_SELECTOR)
+      : target?.parentElement?.closest?.(WIKI_LINK_UNAVAILABLE_SELECTOR)
+  if (!anchor) return false
+  event.preventDefault()
+  event.stopPropagation()
+  showModal(WIKI_LINK_UNAVAILABLE_MESSAGE)
+  return true
+}
 
 // the grammar: an optional `!` (an embed in the vault; the same link here), a target without
 // brackets, pipes or newlines (a lone bracket allowed), an optional display text after a pipe
@@ -126,17 +173,115 @@ function refsHtml(text: string): string {
   return out
 }
 
-// the ONE anchor form: the target's path resolved by the handler (with its view where the
-// setting's url packs one, wikiLinkUrl), the path as the tooltip (`diff of <path>` when the
-// link carries the diff view: the view ASKED for, since the handler decides what opens), the
-// display text (the target as written without one), attributes and text through the html
-// escape or, with `refs`, the inert policy's carrier; null without a config or for a refused
-// target (the caller keeps its text)
+const WEB_PATH_PLACE = '{path}'
+const FALLBACK_EDITOR_SCHEMES = new Set(['vscode:', 'vscode-insiders:'])
+
+// Extracts the lowercase scheme with trailing `:` from a URL or bare scheme, else null.
+function wikiLinkScheme(schemeOrUrl: string | null | undefined): string | null {
+  if (typeof schemeOrUrl != 'string') return null
+  const trimmed = schemeOrUrl.trim().toLowerCase()
+  if (!trimmed) return null
+  const sep = trimmed.indexOf('://')
+  if (sep > 0) return trimmed.slice(0, sep + 1)
+  if (/^[a-z][a-z0-9+.-]*:?$/.test(trimmed)) return trimmed.endsWith(':') ? trimmed : trimmed + ':'
+  return null
+}
+
+function isFallbackEditorScheme(schemeOrUrl: string | null | undefined): boolean {
+  const scheme = wikiLinkScheme(schemeOrUrl)
+  return scheme !== null && FALLBACK_EDITOR_SCHEMES.has(scheme)
+}
+
+// Device policy helper: true for iPhone, iPad (including desktop-class iPadOS with touch points),
+// iPod, and Android; false for Mac and touch Windows/Linux laptops.
+export function isMobileWikiLinkDevice(device: WikiLinkDevice | null | undefined): boolean {
+  if (!device) return false
+  const ua = typeof device.userAgent == 'string' ? device.userAgent : ''
+  const platform = typeof device.platform == 'string' ? device.platform : ''
+  const touchPoints = typeof device.maxTouchPoints == 'number' ? device.maxTouchPoints : 0
+  if (/\b(?:iPhone|iPad|iPod|Android)\b/i.test(ua)) return true
+  if (/^(?:iPhone|iPad|iPod)\b/i.test(platform)) return true
+  if ((platform === 'MacIntel' || /\bMacintosh\b/i.test(ua)) && touchPoints > 1) return true
+  return false
+}
+
+// Computes the transient per-page device policy from navigator fields once per page.
+export function wikiLinkDevicePolicy(device: WikiLinkDevice | null | undefined): WikiLinkPolicy {
+  return Object.freeze({ mobileDevice: isMobileWikiLinkDevice(device) })
+}
+
+// Pure policy predicate over navigator fields and the setting's scheme (or handler URL):
+// automatic fallback applies only on mobile devices and only for `vscode:` / `vscode-insiders:`.
+export function shouldFallbackWikiLink(
+  device: WikiLinkDevice | null | undefined,
+  scheme: string | null | undefined
+): boolean {
+  return isFallbackEditorScheme(scheme) && isMobileWikiLinkDevice(device)
+}
+
+// Strict HTTPS validation for `web`: fixed nonempty host, no userinfo, query, fragment,
+// whitespace, controls, quotes, angle brackets or backslashes, and exactly one `{path}`
+// inside the parsed pathname (checked by substituting harmless tokens into a URL parser).
+function webTemplateOk(web: string): boolean {
+  if (!web) return false
+  if (!/^https:\/\/[^/]/i.test(web)) return false
+  if (/[\s"'<>\\?#\u0000-\u001f\u007f-\u009f]/.test(web)) return false
+  const slash = web.indexOf('/', 8)
+  if (slash < 0) return false
+  const rawAuthority = web.slice(8, slash)
+  if (rawAuthority.includes('@')) return false
+  const at = web.indexOf(WEB_PATH_PLACE)
+  if (at < 0 || web.indexOf(WEB_PATH_PLACE, at + WEB_PATH_PLACE.length) >= 0) return false
+  let token = 'wikilinkpathplaceholder'
+  while (web.includes(token)) token += 'x'
+  const sample = web.replace(WEB_PATH_PLACE, () => token)
+  if (/[{}]/.test(sample)) return false
+  const nested = web.replace(WEB_PATH_PLACE, () => token + '/nested')
+  let parsed: URL
+  let parsedNested: URL
+  try {
+    parsed = new URL(sample)
+    parsedNested = new URL(nested)
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'https:' || parsedNested.protocol !== 'https:') return false
+  if (!parsed.hostname || parsed.username || parsed.password) return false
+  if (parsedNested.username || parsedNested.password) return false
+  if (parsed.search || parsed.hash || parsedNested.search || parsedNested.hash) return false
+  if (parsedNested.origin !== parsed.origin) return false
+  const pathAt = parsed.pathname.indexOf(token)
+  if (pathAt < 0 || parsed.pathname.indexOf(token, pathAt + token.length) >= 0) return false
+  if (parsedNested.pathname !== parsed.pathname.replace(token, () => token + '/nested')) return false
+  return true
+}
+
+// Builds the configured HTTPS web fallback URL for an accepted repository-relative path:
+// appends `.md` when the last segment has no dot (best-effort heuristic; worktree prefixes are
+// never stripped), encodes each segment once (never decoding literal `%`), and never includes
+// `root` or the packed editor payload. Returns null if `config.web` is absent or invalid.
+export function wikiLinkWebUrl(config: WikiLinksConfig, path: string): string | null {
+  if (!config.web || !webTemplateOk(config.web)) return null
+  const segments = path.split('/')
+  const lastIndex = segments.length - 1
+  if (!segments[lastIndex].includes('.')) segments[lastIndex] += '.md'
+  const encoded = segments.map(segment => encodeURIComponent(segment)).join('/')
+  return config.web.replace(WEB_PATH_PLACE, () => encoded)
+}
+
+// The anchor builder for all three forms (all carry `data-wiki-link` and no inline handler):
+// - Existing editor link (default, or with no mobile fallback active): existing href, title,
+//   and marker; no target, rel or handler. Byte-for-byte identical when `policy` is omitted.
+// - Web fallback (mobile fallback active, file link, valid `config.web`): configured HTTPS
+//   href, title, marker, `target="_blank" rel="noopener"`; no inline handler.
+// - Unavailable (mobile fallback active, effective diff view or no `config.web`): retains the
+//   existing href, title, and marker, adds `data-wiki-link-action="unavailable"`; no target,
+//   rel or inline handler.
 export function wikiLinkHtml(
   config: WikiLinksConfig | null | undefined,
   target: string,
   text?: string | null,
-  { refs = false }: { refs?: boolean } = {}
+  { refs = false, policy = null }: { refs?: boolean; policy?: WikiLinkPolicy | null } = {}
 ): string | null {
   if (!config) return null
   const parts = wikiLinkParts(target)
@@ -146,7 +291,18 @@ export function wikiLinkHtml(
   const carrier = refs ? refsHtml : escapeHtml
   const shown = (text ?? '').trim() || target.trim()
   const title = view === 'diff' ? 'diff of ' + path : path
-  return `<a href="${carrier(wikiLinkUrl(config, path, view))}" title="${carrier(title)}" data-wiki-link>${carrier(shown)}</a>`
+  const editorHref = wikiLinkUrl(config, path, view)
+  const useFallback = Boolean(policy?.mobileDevice && isFallbackEditorScheme(config.url))
+  if (!useFallback) {
+    return `<a href="${carrier(editorHref)}" title="${carrier(title)}" data-wiki-link>${carrier(shown)}</a>`
+  }
+  if (view !== 'diff') {
+    const webHref = wikiLinkWebUrl(config, path)
+    if (webHref) {
+      return `<a href="${carrier(webHref)}" title="${carrier(title)}" data-wiki-link target="_blank" rel="noopener">${carrier(shown)}</a>`
+    }
+  }
+  return `<a href="${carrier(editorHref)}" title="${carrier(title)}" data-wiki-link ${WIKI_LINK_UNAVAILABLE_ATTR}="${WIKI_LINK_UNAVAILABLE_VALUE}">${carrier(shown)}</a>`
 }
 
 // the Marked inline extension. Without a config it is inert (`start` finds nothing, so Marked's
@@ -157,7 +313,10 @@ export function wikiLinkHtml(
 // inline tokenizer inside a code span or a code block, so code keeps its brackets
 export function wikiLinkExtension(
   getConfig: () => WikiLinksConfig | null | undefined,
-  { refs = false }: { refs?: boolean } = {}
+  {
+    refs = false,
+    getPolicy,
+  }: { refs?: boolean; getPolicy?: () => WikiLinkPolicy | null | undefined } = {}
 ): TokenizerAndRendererExtension {
   return {
     name: 'wikiLink',
@@ -174,7 +333,10 @@ export function wikiLinkExtension(
       return { type: 'wikiLink', raw: m[0], target: m[2], text: m[3] }
     },
     renderer(token) {
-      const html = wikiLinkHtml(getConfig(), token['target'], token['text'], { refs })
+      const html = wikiLinkHtml(getConfig(), token['target'], token['text'], {
+        refs,
+        policy: getPolicy?.() ?? null,
+      })
       return html ?? (refs ? refsHtml : escapeHtml)(token.raw)
     },
   }
@@ -184,11 +346,13 @@ export function wikiLinkExtension(
 // letters, digits, `+`, `.` and `-`, then no whitespace, quotes, `<`, `>`, `?` or `#`, since the
 // query is the app's; the owner's trusted configuration, an editor's protocol or any other
 // handler they choose), `root` an optional absolute path the handler resolves against (any
-// non-empty text without control characters; without it the handler uses its own roots);
-// other keys are dropped, anything else is null. The url may hold the placeholder `{link}`
-// ONCE, in its path (after the host's slash): it selects the packed form of wikiLinkUrl. A
-// second one, or one in the host, is refused. Any other brace is a character of the url like
-// every other, as before: `{x}`, `{LINK}` or a lone `{` is written out as it stands
+// non-empty text without control characters; without it the handler uses its own roots),
+// `web` an optional HTTPS template with a fixed host and one `{path}` placeholder in its
+// pathname for mobile fallback; other keys are dropped, anything else is null. The url may hold
+// the placeholder `{link}` ONCE, in its path (after the host's slash): it selects the packed
+// form of wikiLinkUrl. A second one, or one in the host, is refused. Any other brace is a
+// character of the url like every other, as before: `{x}`, `{LINK}` or a lone `{` is written
+// out as it stands
 const URL_FORM = /^[a-z][a-z0-9+.-]*:\/\/[^\s"'<>?#]+$/i
 // the placeholder at most once, and then behind the first slash after the host
 function linkPlaceOk(url: string): boolean {
@@ -199,16 +363,24 @@ function linkPlaceOk(url: string): boolean {
   return slash >= 0 && at > slash && url.indexOf(LINK_PLACE, at + 1) < 0
 }
 // the editor's augmentation (src/zwsp.ts inserts U+200B, and only U+200B, into long url runs so
-// they wrap) is dropped from both values: a value stored before the command path stripped it
+// they wrap) is dropped from all three values: a value stored before the command path stripped it
 // holds those characters. Nothing else is touched: a zero-width joiner in a root (a joined
 // emoji in a directory name) or a byte-order mark is that name, not the editor's
 export function parseWikiLinksConfig(value: unknown): WikiLinksConfig | null {
   if (!value || typeof value != 'object') return null
-  let { url, root } = value as Record<string, unknown>
+  let { url, root, web } = value as Record<string, unknown>
   if (typeof url == 'string') url = url.replaceAll('\u200b', '')
   if (typeof root == 'string') root = root.replaceAll('\u200b', '')
+  if (typeof web == 'string') web = web.replaceAll('\u200b', '')
   if (typeof url != 'string' || !URL_FORM.test(url) || !linkPlaceOk(url)) return null
-  if (root === undefined || root === null || root === '') return { url }
-  if (typeof root != 'string' || /[\u0000-\u001f\u007f]/.test(root)) return null
-  return { url, root }
+  const out: WikiLinksConfig = { url }
+  if (root !== undefined && root !== null && root !== '') {
+    if (typeof root != 'string' || /[\u0000-\u001f\u007f]/.test(root)) return null
+    out.root = root
+  }
+  if (web !== undefined && web !== null && web !== '') {
+    if (typeof web != 'string' || !webTemplateOk(web)) return null
+    out.web = web
+  }
+  return out
 }
